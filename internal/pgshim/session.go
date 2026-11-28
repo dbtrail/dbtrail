@@ -30,6 +30,10 @@ type session struct {
 	// connection's context, which ends when the client leaves.
 	bound *Binding
 	ctx   context.Context
+	// drain is what the port's shutdown and the command loop share so the
+	// client is told 57P01 before it is closed (drain_3320.go); nil on a
+	// port without a login of its own, whose connections close as before.
+	drain *drain
 	// tx is the transaction status ReadyForQuery reports: 'I' idle, 'T' in
 	// a transaction block, 'E' in a failed one. The port keeps no
 	// transaction of its own (every statement reads the copy as it is); the

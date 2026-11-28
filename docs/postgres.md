@@ -3078,6 +3078,32 @@ The reasons, with the MySQL port's names where they mean the same:
 Here `answers_the_same` counts the statements the copy answered: the ones it
 answers as PostgreSQL does and whose plan on the source is expensive.
 
+### When the PostgreSQL router stops
+
+When the router stops (an upgrade, `docker compose up -d` with a new image,
+`docker stop`), the PostgreSQL port ends its connections the way PostgreSQL
+does, with `FATAL 57P01 terminating connection due to administrator command`,
+so a driver or a pool sees the server going away on purpose rather than a
+broken network. A connection waiting for its next statement is told at once.
+A statement already running has 5 seconds to finish and is answered; one
+still running after that is stopped, on the copy or by a cancel request to
+your PostgreSQL, and answered with `57P01`. A connection whose login was not
+yet confirmed is closed, as before: it was never let in. The router logs one
+line with what it did:
+
+```text
+level=INFO msg="pgshim: the port shut down; its connections were told so (57P01)" connections=6 told=5 statements_finished=1 statements_stopped=0 closed_without_a_word=0 not_told_write_failed=0 closed_before_login=1 grace=5s
+```
+
+`told` counts the connections the `57P01` reached. `closed_without_a_word`
+counts statements that did not stop 2 seconds after they were told to, and
+`not_told_write_failed` connections the `57P01` could not be written to (the
+client had left, or read nothing for a second); either makes the line a
+warning, and the first is also logged on its own with the connection's
+user, database and address. The whole shutdown fits inside Docker's
+10-second stop. A pool in front of the port opens new connections once the
+router is back.
+
 ### When capture stops saving its state
 
 Whether a table's copy is current is decided from capture's record of the
