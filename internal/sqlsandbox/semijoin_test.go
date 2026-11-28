@@ -119,7 +119,7 @@ func TestSemijoinFilters(t *testing.T) {
 		// supplier and nation are a group only through an =; here an
 		// inequality alone, so supplier has no filter of its group.
 		{name: "small tables joined by an inequality only", sql: "SELECT count(*) AS n FROM stock, supplier, nation, order_line WHERE ol_i_id = s_i_id AND mod((s_w_id * s_i_id), 100) = su_suppkey AND su_nationkey < n_nationkey AND n_name = 'Peru'"},
-		{name: "the large table with its schema and no alias", sql: "SELECT count(*) AS n FROM main.order_line, item WHERE main.order_line.ol_i_id = i_id AND i_data LIKE '%bb'"},
+		{name: "the large table with its schema and no alias", sql: "SELECT count(*) AS n FROM main.order_line, item WHERE ol_i_id = i_id AND i_data LIKE '%bb'"},
 		{name: "the group's only filter holds a subquery", sql: "SELECT count(*) AS n FROM order_line, item WHERE ol_i_id = i_id AND i_data IN (SELECT 'xxbb')"},
 		{name: "the = holds a subquery", sql: "SELECT count(*) AS n FROM order_line, item WHERE ol_i_id = i_id + (SELECT 0) AND i_data LIKE '%bb'"},
 		{name: "an explicit JOIN", sql: "SELECT count(*) AS n FROM order_line JOIN item ON ol_i_id = i_id WHERE i_data LIKE '%bb'"},
