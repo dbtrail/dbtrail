@@ -192,7 +192,7 @@ func TestDrain_aStatementPastTheGraceIsStoppedWith57P01(t *testing.T) {
 	if code := pgCode(err); code != "57P01" {
 		t.Fatalf("the stopped statement's client read %v (code %q), want SQLSTATE 57P01", err, code)
 	}
-	if took > drainGrace+drainHardStop+time.Second {
+	if took > drainGrace+drainHardStop+drainWrite {
 		t.Errorf("the shutdown took %v, past the grace and the hard stop", took)
 	}
 	if l := logs.String(); !strings.Contains(l, "statements_stopped=1") {
@@ -220,5 +220,101 @@ func TestDrain_aConnectionBeforeLoginIsClosedAtOnce(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "told so") {
 		t.Errorf("a connection that never logged in was counted as told:\n%s", logs.String())
+	}
+}
+
+// The production values fit Docker's 10 s stop, with room for the rest of the
+// router's shutdown: a change to any of them that would not is caught here.
+func TestDrain_fitsDockerStop(t *testing.T) {
+	if defaultDrainGrace != 5*time.Second {
+		t.Errorf("the grace is %v; docs/postgres.md says 5 s", defaultDrainGrace)
+	}
+	if total := defaultDrainGrace + drainHardStop + drainWrite; total > 9*time.Second {
+		t.Errorf("the shutdown can take %v, past what fits in Docker's 10 s stop", total)
+	}
+}
+
+// A shutdown that lands while a login is still being checked closes that
+// connection at once, before the client is told it is in, and the log counts
+// it apart.
+func TestDrain_aShutdownDuringLoginClosesBeforeTheClientIsLetIn(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	p := &portLogin{run: answer(oneColumn)}
+	login := func(ctx context.Context, user, database string, password *Password, kick func()) (*Binding, *Error) {
+		close(entered)
+		<-release
+		return p.login(ctx, user, database, password, kick)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuf{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = Serve(ctx, ln, Config{Login: login, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	}()
+	dialed := make(chan error, 1)
+	go func() {
+		cfg, _ := pgx.ParseConfig(fmt.Sprintf("postgres://app:%s@%s/orders", portPassword, ln.Addr()))
+		cc, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ccancel()
+		c, err := pgx.ConnectConfig(cc, cfg)
+		if err == nil {
+			_ = c.Close(context.Background())
+		}
+		dialed <- err
+	}()
+	<-entered
+	cancel()
+	_ = ln.Close()
+	close(release)
+	if err := <-dialed; err == nil {
+		t.Error("the client was let in although the port shut down during its login")
+	}
+	<-done
+	if l := logs.String(); !strings.Contains(l, "closed_before_login=1") || !strings.Contains(l, "told=0") {
+		t.Errorf("the shutdown's line does not count the connection closed during its login:\n%s", l)
+	}
+}
+
+// A statement that does not stop when told is not waited for past the hard
+// stop: its connection is closed, a warning names it, and the line says so.
+func TestDrain_aStatementThatIgnoresTheCutIsClosedAndWarned(t *testing.T) {
+	defer func(g time.Duration) { drainGrace = g }(drainGrace)
+	drainGrace = 100 * time.Millisecond
+	started := make(chan struct{})
+	never := make(chan struct{})
+	var freeOnce sync.Once
+	free := func() { freeOnce.Do(func() { close(never) }) }
+	t.Cleanup(free)
+	p := &portLogin{run: func(context.Context, string, RunOptions) (sqlsandbox.Result, error) {
+		close(started)
+		<-never // ignores its context
+		return sqlsandbox.Result{}, nil
+	}}
+	addr, logs, stop := drainPort(t, p)
+	conn := dialAt(t, addr)
+	go func() { _, _ = conn.Exec(context.Background(), "SELECT 1") }()
+	<-started
+	stopped := make(chan time.Duration, 1)
+	go func() { stopped <- stop() }()
+	deadline := time.Now().Add(drainGrace + drainHardStop + 3*time.Second)
+	for !strings.Contains(logs.String(), "did not stop when the port shut down") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no warning for the statement that ignored the cut:\n%s", logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if l := logs.String(); !strings.Contains(l, "user=app") || !strings.Contains(l, "database=orders") {
+		t.Errorf("the warning does not name the connection:\n%s", l)
+	}
+	<-stopped
+	free()
+	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "closed_without_a_word=1") {
+		t.Errorf("the shutdown's line is not a warning counting the connection closed without a word:\n%s", l)
 	}
 }

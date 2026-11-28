@@ -299,7 +299,12 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	defer stop()
 	stopClose := context.AfterFunc(connCtx, func() { _ = c.Close() })
 	defer stopClose()
-	preLogin := context.AfterFunc(ctx, stop)
+	preLogin := context.AfterFunc(ctx, func() {
+		if drained != nil {
+			drained.beforeLogin.Add(1)
+		}
+		stop()
+	})
 	defer preLogin()
 
 	// A client has this long to log in. A socket that connects and says
@@ -399,6 +404,23 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	target, release := cancels.register()
 	defer release()
 	sess.cancelTarget = target
+	// From the moment the client is told its login succeeded, the port's
+	// shutdown tells it before closing (drain_3320.go). One that began
+	// already closed this connection: the client was never let in.
+	if !preLogin() {
+		return
+	}
+	sess.drain = newDrain(stop, cutStatements, drained, logger, "remote", c.RemoteAddr().String(), "user", user, "database", database)
+	sess.drain.enter() // held while the login is confirmed; the loop gives it back
+	speak := context.AfterFunc(ctx, func() { sess.drain.shutdown(be) })
+	defer func() {
+		// A shutdown that began runs to its end before the connection's
+		// last defers do, so the port's Serve returns once it has spoken.
+		if !speak() {
+			<-sess.drain.ended
+		}
+	}()
+	defer sess.drain.leave()
 	sendSASLFinal(be, password)
 	be.Send(&pgproto3.AuthenticationOk{})
 	// The start-up message's settings, as PostgreSQL applies them: after the
@@ -412,22 +434,7 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	if err := be.Flush(); err != nil {
 		return
 	}
-	// Logged in: from here the port's shutdown tells the client before it
-	// closes the connection. If it already began, the client is told now.
-	if !preLogin() {
-		return
-	}
-	sess.drain = newDrain(stop, cutStatements, drained)
-	if drained == nil {
-		sess.drain.stats = &drainStats{}
-	}
-	speak := context.AfterFunc(ctx, func() { sess.drain.shutdown(sess) })
 	commandLoop(be, sess)
-	// A shutdown that began runs to its end before the connection's last
-	// defers do, so the port's Serve returns only once it has spoken.
-	if !speak() {
-		<-sess.drain.ended
-	}
 }
 
 // loginTimeout is how long a client has, from connecting, to send its

@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 // What a connection hears when the port shuts down (#3320).
@@ -17,45 +19,65 @@ import (
 // docker compose up -d) read on the client's side as a broken network: EOF
 // in the middle of whatever it was doing.
 //
-// A connection that has logged in now ends the same way PostgreSQL's does:
-// one waiting for its next message is told 57P01 and closed; one running a
-// statement has drainGrace to finish it, and is then told. A statement still
-// running after that is stopped, answered with 57P01, and the connection is
-// told and closed. A connection that has not logged in yet is closed as
-// before: there is no session to tell.
+// A connection that has been told its login succeeded now ends the same way
+// PostgreSQL's does: one waiting for its next message is told 57P01 and
+// closed; one running a statement has drainGrace to finish it, and is then
+// told. A statement still running after that is stopped (on the copy, or by
+// a cancel request to the source), answered with 57P01, and the connection is
+// told and closed. One that does not give the connection back drainHardStop
+// later is closed without a word, and that is logged as a warning. A
+// connection that has not been told its login succeeded is closed at once,
+// as before: it was never let in. The whole shutdown stays inside Docker's
+// 10 s stop: drainGrace + drainHardStop + drainWrite (TestDrain_fitsDockerStop).
 
-// drainGrace is how long a statement already running when the port shuts down
-// has to finish. Under docker stop's 10 s, so the port says what it has to
-// before Docker kills it. A variable so a test can shorten it.
-var drainGrace = 5 * time.Second
+// The production values; tests lower drainGrace, never these.
+const (
+	defaultDrainGrace = 5 * time.Second
+	drainHardStop     = 2 * time.Second
+	// drainWrite bounds the 57P01 itself: a client that reads nothing does
+	// not hold the shutdown for the port's 60 s write timeout.
+	drainWrite = time.Second
+)
 
-// drainHardStop is how long a stopped statement has to give its connection
-// back before the socket is closed without a word.
-var drainHardStop = 2 * time.Second
+// drainGrace is how long a statement already running when the port shuts
+// down has to finish. A variable so a test can shorten it.
+var drainGrace = defaultDrainGrace
 
 // errAdminShutdown is the cause of a statement the port's shutdown stopped.
 var errAdminShutdown = errors.New("terminating connection due to administrator command")
 
+// adminShutdown says whether ctx was ended by the port's shutdown.
+func adminShutdown(ctx context.Context) bool {
+	return ctx != nil && errors.Is(context.Cause(ctx), errAdminShutdown)
+}
+
 // drainStats counts what a shutdown did, for the one line it logs.
 type drainStats struct {
-	told     atomic.Int64 // connections told 57P01
-	waited   atomic.Int64 // of them, running a statement that ended in the grace
-	stopped  atomic.Int64 // of them, running a statement that was stopped
-	unspoken atomic.Int64 // closed without a word: the statement did not give the connection back
+	told        atomic.Int64 // connections the 57P01 reached
+	waited      atomic.Int64 // of them, running a statement that ended in the grace
+	stopped     atomic.Int64 // of them, running a statement that was stopped
+	unspoken    atomic.Int64 // closed without a word: the statement did not give the connection back
+	writeFailed atomic.Int64 // the 57P01 could not be written (the client had left, or read nothing)
+	beforeLogin atomic.Int64 // closed before their login was confirmed, as before
 }
 
 func (d *drainStats) log(logger *slog.Logger) {
 	if d == nil {
 		return
 	}
-	told, unspoken := d.told.Load(), d.unspoken.Load()
-	if told == 0 && unspoken == 0 {
+	told, unspoken, failed, before := d.told.Load(), d.unspoken.Load(), d.writeFailed.Load(), d.beforeLogin.Load()
+	if told+unspoken+failed+before == 0 {
 		return
 	}
-	logger.Info("pgshim: the port shut down; its connections were told so (57P01)",
-		"connections", told+unspoken, "told", told,
+	args := []any{"connections", told + unspoken + failed + before, "told", told,
 		"statements_finished", d.waited.Load(), "statements_stopped", d.stopped.Load(),
-		"closed_without_a_word", unspoken, "grace", drainGrace)
+		"closed_without_a_word", unspoken, "not_told_write_failed", failed, "closed_before_login", before,
+		"grace", drainGrace}
+	if unspoken+failed > 0 {
+		logger.Warn("pgshim: the port shut down; some connections could not be told so (57P01)", args...)
+		return
+	}
+	logger.Info("pgshim: the port shut down; its connections were told so (57P01)", args...)
 }
 
 // drain holds a session between messages and the port's shutdown: the
@@ -63,20 +85,26 @@ func (d *drainStats) log(logger *slog.Logger) {
 // speak, so the two never write to the client at once.
 type drain struct {
 	gate    chan struct{}           // full while one side holds it
-	done    chan struct{}           // closed once the shutdown has spoken
+	done    chan struct{}           // closed once the shutdown took the session
 	ended   chan struct{}           // closed once the shutdown has run to its end
 	holding bool                    // the command loop holds gate (its goroutine only)
 	stop    func()                  // closes the connection
 	cut     context.CancelCauseFunc // stops the session's statements
 	stats   *drainStats
+	logger  *slog.Logger
+	who     []any // remote and user, for a warning about this connection
 }
 
-func newDrain(stop func(), cut context.CancelCauseFunc, stats *drainStats) *drain {
-	return &drain{gate: make(chan struct{}, 1), done: make(chan struct{}), ended: make(chan struct{}), stop: stop, cut: cut, stats: stats}
+func newDrain(stop func(), cut context.CancelCauseFunc, stats *drainStats, logger *slog.Logger, who ...any) *drain {
+	if stats == nil {
+		stats = &drainStats{}
+	}
+	return &drain{gate: make(chan struct{}, 1), done: make(chan struct{}), ended: make(chan struct{}),
+		stop: stop, cut: cut, stats: stats, logger: logger, who: who}
 }
 
-// enter is the command loop taking the session for a message it received;
-// false when the port is shutting down and the message is not to be handled.
+// enter is the command loop taking the session for what it is about to write
+// or handle; false when the port is shutting down and it is not to be done.
 func (d *drain) enter() bool {
 	if d == nil {
 		return true
@@ -114,7 +142,7 @@ func (d *drain) leave() {
 // shutdown runs once, when the port's context ends: it waits for the
 // statement running, if any, up to drainGrace, stops it past that, then tells
 // the client and closes the connection.
-func (d *drain) shutdown(s *session) {
+func (d *drain) shutdown(be *pgproto3.Backend) {
 	defer close(d.ended)
 	select {
 	case d.gate <- struct{}{}:
@@ -133,6 +161,8 @@ func (d *drain) shutdown(s *session) {
 				d.stats.stopped.Add(1)
 			case <-hard.C:
 				d.stats.unspoken.Add(1)
+				d.logger.Warn("pgshim: a statement did not stop when the port shut down; its connection is closed without being told why",
+					append([]any{"waited", drainGrace + drainHardStop}, d.who...)...)
 				close(d.done)
 				d.stop()
 				return
@@ -140,8 +170,16 @@ func (d *drain) shutdown(s *session) {
 		}
 	}
 	close(d.done)
-	sendFatal(s.be, "57P01", errAdminShutdown.Error())
-	d.stats.told.Add(1)
+	// The 57P01 has drainWrite to leave: past it the connection is closed.
+	cutWrite := time.AfterFunc(drainWrite, d.stop)
+	be.Send(&pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01", Message: errAdminShutdown.Error()})
+	err := be.Flush()
+	cutWrite.Stop()
+	if err != nil {
+		d.stats.writeFailed.Add(1)
+	} else {
+		d.stats.told.Add(1)
+	}
 	d.stop()
 	// gate stays held: the command loop's next enter sees done and returns.
 }

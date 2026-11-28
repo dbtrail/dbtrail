@@ -393,7 +393,7 @@ func (s *session) fallTo(reason string) {
 // Only for a statement routed to the copy on a connection that can reach
 // its source.
 func (s *session) copyFallback(err error, perr *pgErr) string {
-	if !s.canFallBack() || perr == nil || perr.code == "57014" {
+	if !s.canFallBack() || perr == nil || perr.code == "57014" || perr.code == "57P01" {
 		return ""
 	}
 	var behind *sqlsandbox.BehindSourceError
@@ -401,7 +401,7 @@ func (s *session) copyFallback(err error, perr *pgErr) string {
 	var tooBig *sqlsandbox.JoinTooBigError
 	var stopped *stoppedErr
 	switch {
-	case errors.As(err, &stopped), errors.Is(err, errCanceledByUser), errors.Is(err, errStatementTimeout):
+	case errors.As(err, &stopped), errors.Is(err, errCanceledByUser), errors.Is(err, errStatementTimeout), errors.Is(err, errAdminShutdown):
 		return ""
 	case errors.As(err, &tooBig):
 		// Refused by the copy's join check before it ran (joinstats.go): the
