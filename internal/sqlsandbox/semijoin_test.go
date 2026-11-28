@@ -199,7 +199,9 @@ func sjRows(t *testing.T, conn *sql.Conn, statement string) string {
 // The rule's choices on the tables and conditions alone (by index), with no
 // DuckDB.
 func TestSemijoinPicks(t *testing.T) {
-	eq := func(tables, left, right []int) sjCond { return sjCond{tables: tables, eq: true, left: left, right: right} }
+	eq := func(tables, left, right []int) sjCond {
+		return sjCond{tables: tables, eq: true, left: left, right: right}
+	}
 	filter := func(table int) sjCond { return sjCond{tables: []int{table}} }
 	for _, tc := range []struct {
 		name  string
@@ -252,7 +254,7 @@ func TestSemijoinPicks(t *testing.T) {
 			conds: []sjCond{eq([]int{0, 1, 2}, []int{0}, []int{1, 2}), filter(1), filter(2)}},
 		{name: "small on both sides", rows: []float64{6e7, 1e4, 1e4, 6e6},
 			conds: []sjCond{eq([]int{1, 2}, []int{1}, []int{2}), filter(2), eq([]int{0, 3}, []int{0}, []int{3}), eq([]int{0, 1}, []int{0}, []int{1})},
-			want: []semijoinPick{{big: 0, cond: 3, bigLeft: true, group: []int{1, 2}, groupConds: []int{0, 1}, small: 1}}},
+			want:  []semijoinPick{{big: 0, cond: 3, bigLeft: true, group: []int{1, 2}, groupConds: []int{0, 1}, small: 1}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := semijoinPicks(tc.rows, tc.conds)
@@ -268,7 +270,9 @@ func TestSemijoinPicks(t *testing.T) {
 func TestSemijoinFilters_failedStepKeepsTheStatement(t *testing.T) {
 	conn := sjConn(t)
 	ctx := context.Background()
-	facts := func(string) (tableFacts, error) { return tableFacts{}, fmt.Errorf("the value 'secret' is not a number") }
+	facts := func(string) (tableFacts, error) {
+		return tableFacts{}, fmt.Errorf("the value 'secret' is not a number")
+	}
 	got := semijoinFilters(ctx, conn, sjQ9, false, facts)
 	if got.text != sjQ9 || got.added != 0 || !strings.HasPrefix(got.note, semijoinFailedNote) {
 		t.Fatalf("got %+v", got)
