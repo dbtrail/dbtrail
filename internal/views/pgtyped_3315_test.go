@@ -35,6 +35,13 @@ var typedRel = baseline.PGRelation{OID: 33150, PrimaryKey: []string{"id", "k"}, 
 	{Name: "p", TypeOID: 1700, TypeMod: (2<<16 | 2) + 4, Type: "numeric(2,2)", Ordinal: 12},
 	{Name: "select", TypeOID: 23, TypeMod: -1, Type: "integer", Ordinal: 13},
 	{Name: "t", TypeOID: 25, TypeMod: -1, Type: "text", Ordinal: 14},
+	{Name: "bo", TypeOID: 16, TypeMod: -1, Type: "boolean", Ordinal: 15},
+	{Name: "ts", TypeOID: 1114, TypeMod: -1, Type: "timestamp without time zone", Ordinal: 16},
+	{Name: "tz", TypeOID: 1184, TypeMod: -1, Type: "timestamp with time zone", Ordinal: 17},
+	{Name: "tm", TypeOID: 1083, TypeMod: -1, Type: "time without time zone", Ordinal: 18},
+	{Name: "f", TypeOID: 701, TypeMod: -1, Type: "double precision", Ordinal: 19},
+	{Name: "iv", TypeOID: 1186, TypeMod: -1, Type: "interval", Ordinal: 20},
+	{Name: "ch", TypeOID: 1042, TypeMod: 5 + 4, Type: "character(5)", Ordinal: 21},
 }}
 
 func typedColNames() []string {
@@ -50,14 +57,14 @@ const N = "\x00NULL"
 
 func typedRows() [][]string {
 	return [][]string{
-		{"1", "a|b", "0", "0", "0", "0", "1970-01-01", "00000000-0000-0000-0000-000000000000", "0.00", "0", "0.0000", "0.50", "0", "plain"},
-		{"2", `back\slash`, "32767", "2147483647", "9223372036854775807", "4294967295", "9999-12-31", "ffffffff-ffff-ffff-ffff-ffffffffffff", "9999999999.99", "999999999999999", "1234567890123456789012345678901234.5678", "0.99", "7", "x"},
-		{"3", "", "-32768", "-2147483648", "-9223372036854775808", "16384", "0001-01-01", "12345678-9abc-def0-1234-56789abcdef0", "-9999999999.99", "-15", "-9999999999999999999999999999999999.9999", "-0.01", "-7", ""},
-		{"4", "n", N, N, N, N, N, N, N, N, N, N, N, N},
-		{"5", "inf", "1", "1", "1", "1", "infinity", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "0.05", "1", "0.0001", "0.01", "1", "y"},
-		{"6", "ninf", "-1", "-1", "-1", "2", "-infinity", "aaaaaaaa-bbbb-cccc-dddd-000000000000", "-0.05", "-1", "-0.0001", "-0.01", "-1", "z"},
-		{"7", "big", "2", "2", "2", "3", "10000-01-01", "aaaaaaaa-bbbb-cccc-dddd-111111111111", "1.50", "2", "1.5000", "0.10", "2", "w"},
-		{"8", "leap", "3", "3", "3", "4", "2024-02-29", "aaaaaaaa-bbbb-cccc-dddd-222222222222", "3.00", "3", "3.0000", "0.30", "3", "v"},
+		{"1", "a|b", "0", "0", "0", "0", "1970-01-01", "00000000-0000-0000-0000-000000000000", "0.00", "0", "0.0000", "0.50", "0", "plain", "t", "2024-01-02 03:04:05", "2024-01-02 03:04:05+00", "00:00:00", "1", "1 year 2 mons 3 days 04:05:06", "ab   "},
+		{"2", `back\slash`, "32767", "2147483647", "9223372036854775807", "4294967295", "9999-12-31", "ffffffff-ffff-ffff-ffff-ffffffffffff", "9999999999.99", "999999999999999", "1234567890123456789012345678901234.5678", "0.99", "7", "x", "f", "10000-01-01 00:00:00", "294247-01-10 04:00:54.775806+00", "23:59:59.999999", "1e+20", "-1 years +3 days", "abcde"},
+		{"3", "", "-32768", "-2147483648", "-9223372036854775808", "16384", "0001-01-01", "12345678-9abc-def0-1234-56789abcdef0", "-9999999999.99", "-15", "-9999999999999999999999999999999999.9999", "-0.01", "-7", "", "t", "0001-01-01 00:00:00", "0001-01-01 00:00:00+00", "12:34:56.5", "-0", "00:00:00", "     "},
+		{"4", "n", N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N},
+		{"5", "inf", "1", "1", "1", "1", "infinity", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "0.05", "1", "0.0001", "0.01", "1", "y", "f", "infinity", "infinity", "01:02:03", "Infinity", "1 day", "x    "},
+		{"6", "ninf", "-1", "-1", "-1", "2", "-infinity", "aaaaaaaa-bbbb-cccc-dddd-000000000000", "-0.05", "-1", "-0.0001", "-0.01", "-1", "z", "t", "-infinity", "-infinity", "12:34:56.000001", "NaN", "-00:00:01", "y    "},
+		{"7", "big", "2", "2", "2", "3", "10000-01-01", "aaaaaaaa-bbbb-cccc-dddd-111111111111", "1.50", "2", "1.5000", "0.10", "2", "w", "f", "294247-01-10 04:00:54.775806", "1880-01-01 00:00:00+00", "12:00:00", "1.5", "3 mons", "z    "},
+		{"8", "leap", "3", "3", "3", "4", "2024-02-29", "aaaaaaaa-bbbb-cccc-dddd-222222222222", "3.00", "3", "3.0000", "0.30", "3", "v", "t", "2024-02-29 12:00:00.123456", "2024-02-29 12:00:00.5+00", "06:00:00.12", "0.1", "1 year", "w    "},
 	}
 }
 
@@ -267,14 +274,14 @@ func typedTail(t *testing.T, rows ...[]string) string {
 // file of the same COPY, with the same pairs and the same tail beside it.
 func TestPGTypedViewSameAsText(t *testing.T) {
 	changes := map[string][]string{
-		pgdelta.KeyOf([]string{"1", "a|b"}):        {"1", "a|b", "5", "6", "7", "8", "2000-01-01", "12345678-9abc-def0-1234-56789abcdef0", "-0.05", "8", "8.0000", "0.20", "9", "changed"},
+		pgdelta.KeyOf([]string{"1", "a|b"}):        {"1", "a|b", "5", "6", "7", "8", "2000-01-01", "12345678-9abc-def0-1234-56789abcdef0", "-0.05", "8", "8.0000", "0.20", "9", "changed", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "11:11:11", "2.5", "2 days", "chg  "},
 		pgdelta.KeyOf([]string{"2", `back\slash`}): nil,
-		pgdelta.KeyOf([]string{"99", "new"}):       {"99", "new", N, "1", N, "1", "infinity", N, "12.34", N, "0.0000", N, N, "inserted"},
+		pgdelta.KeyOf([]string{"99", "new"}):       {"99", "new", N, "1", N, "1", "infinity", N, "12.34", N, "0.0000", N, N, "inserted", N, "infinity", N, "00:00:00", N, N, N},
 	}
 	tail := typedTail(t,
-		[]string{"3", "", "1", "1", "1", "1", "2024-02-29", N, "0.01", "1", "1.0000", "0.01", "1", "tail"},
+		[]string{"3", "", "1", "1", "1", "1", "2024-02-29", N, "0.01", "1", "1.0000", "0.01", "1", "tail", "t", "2024-02-29 00:00:00", "2024-02-29 00:00:00+00", "23:00:00", "3", "1 day", "tl   "},
 		[]string{"5", "inf", "DEL"},
-		[]string{"100", "t", "2", "2", "2", "2", "10000-01-01", N, N, N, N, N, N, "tail new"},
+		[]string{"100", "t", "2", "2", "2", "2", "10000-01-01", N, N, N, N, N, N, "tail new", "f", N, "-infinity", N, N, N, N},
 	)
 	for _, tc := range []struct {
 		name     string
@@ -293,7 +300,7 @@ func TestPGTypedViewSameAsText(t *testing.T) {
 				}
 				tbl := typedTable(t, base)
 				if typed {
-					if len(tbl.PGStored) != 10 {
+					if len(tbl.PGStored) != 14 {
 						t.Fatalf("the footer of the typed file says %d stored columns: %v", len(tbl.PGStored), tbl.PGStored)
 					}
 				}
@@ -325,7 +332,7 @@ func TestPGTypedViewSameAsText(t *testing.T) {
 // view as it fails the text file's: an error, never a NULL.
 func TestPGTypedViewRefusesAsText(t *testing.T) {
 	bc := map[string][]string{
-		pgdelta.KeyOf([]string{"1", "a|b"}): {"1", "a|b", "5", "6", "7", "8", "2000-01-01 BC", N, N, N, N, N, N, "bc"},
+		pgdelta.KeyOf([]string{"1", "a|b"}): {"1", "a|b", "5", "6", "7", "8", "2000-01-01 BC", N, N, N, N, N, N, "bc", N, N, N, N, N, N, N},
 	}
 	for _, typed := range []bool{false, true} {
 		root := t.TempDir()
@@ -371,15 +378,28 @@ func TestPGTypedFileRowNumbers(t *testing.T) {
 // Every reader that reads a file's columns as PostgreSQL's text gets the
 // text file's bytes from the typed file: the following views'
 // (pgdelta.FollowStateSQL), a fold's (pgdelta.TextStateSQL) and the readers
-// of whole rows (baseline.PGScanSource).
+// of whole rows (baseline.PGScanSource). Under any time zone: a fold run on
+// a host whose zone is not UTC writes the text PostgreSQL wrote.
 func TestPGTypedReadsAsText(t *testing.T) {
+	for _, zone := range pgTypedZones {
+		t.Run("zone "+zone, func(t *testing.T) { pgTypedReadsAsTextUnder(t, zone) })
+	}
+}
+
+func pgTypedReadsAsTextUnder(t *testing.T, zone string) {
 	ctx := context.Background()
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	changes := map[string][]string{pgdelta.KeyOf([]string{"99", "new"}): {"99", "new", N, "1", N, "1", "infinity", N, "12.34", N, "0.0000", N, N, "inserted"}}
+	db.SetMaxOpenConns(1)
+	if zone != "" {
+		if _, err := db.Exec("SET TimeZone = " + sqlString(zone)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changes := map[string][]string{pgdelta.KeyOf([]string{"99", "new"}): {"99", "new", N, "1", N, "1", "infinity", N, "12.34", N, "0.0000", N, N, "inserted", N, "infinity", N, "00:00:00", N, N, N}}
 	read := func(q string) ([]string, []string) {
 		t.Helper()
 		rows, err := db.QueryContext(ctx, q)
@@ -460,20 +480,65 @@ var pgTypedCorpus = map[string][]string{
 	"DECIMAL(38,4)":  {"1234567890123456789012345678901234.5678", "-9999999999999999999999999999999999.9999", "0.0001", "99999999999999999999999999999999999.0000"},
 	"DECIMAL(38,0)":  {"99999999999999999999999999999999999999", "-99999999999999999999999999999999999999", "100000000000000000000000000000000000000"},
 	"DECIMAL(38,37)": {"9.9999999999999999999999999999999999999", "-0.0000000000000000000000000000000000001"},
+	"BOOLEAN":        {"t", "f", "true", "false", "T", "F", "1", "0", "yes", "on", " t", "t ", ""},
+	"TIME": {"00:00:00", "23:59:59.999999", "12:34:56.5", "12:34:56.000001", "12:34:56.12", "01:02:03",
+		"24:00:00", "12:34:56.50", "12:34:56.120000", "12:34:56.", "12:34:56.1234567", "12:34:60", "12:60:00", "25:00:00",
+		"1:02:03", "12:34", " 12:34:56", "12:34:56 ", "12:34:56+00", "", "allballs", "12:34:5a"},
+	"TIMESTAMP": {"2024-01-02 03:04:05", "2024-01-02 03:04:05.5", "2024-01-02 03:04:05.000001", "2024-01-02 03:04:05.123456",
+		"1970-01-01 00:00:00", "1969-12-31 23:59:59.999999", "0001-01-01 00:00:00", "2024-02-29 12:00:00",
+		"9999-12-31 23:59:59.999999", "10000-01-01 00:00:00", "294247-01-10 04:00:54.775806", "infinity", "-infinity",
+		"294247-01-10 04:00:54.775807", "294276-12-31 23:59:59.999999", "2024-01-02 03:04:05.50", "2024-01-02 03:04:05.100000",
+		"2024-01-02 03:04:05.1234567", "2024-01-02 24:00:00", "2024-01-02 03:04:60", "2023-02-29 00:00:00",
+		"2024-01-02T03:04:05", "2024-01-02  03:04:05", "2024-01-02 03:04", "2024-01-02", "0044-03-15 00:00:00 BC",
+		"0001-01-01 00:00:00 BC", "2024-01-02 03:04:05+00", " 2024-01-02 03:04:05", "2024-01-02 03:04:05 ", "Infinity",
+		"infinity ", "infinity 00:00:00", "", "01000-01-01 00:00:00"},
+	"TIMESTAMPTZ": {"2024-01-02 03:04:05+00", "2024-01-02 03:04:05.12+00", "1880-01-01 00:00:00+00", "0001-01-01 00:00:00+00",
+		"10000-01-01 00:00:00+00", "294247-01-10 04:00:54.775806+00", "infinity", "-infinity", "294247-01-10 04:00:54.775807+00",
+		"2024-01-02 03:04:05", "2024-01-02 03:04:05+00:00", "2024-01-02 03:04:05-00", "2024-01-02 03:04:05+05:30",
+		"2024-01-02 03:04:05+05:30:15", "2024-01-02 03:04:05-05", "2024-01-02 03:04:05.50+00", "2024-01-02 03:04:05 +00",
+		"2024-01-02 03:04:05+00 BC", "0044-03-15 00:00:00+00 BC", "2024-01-02 03:04:05 UTC", "2024-01-02 24:00:00+00",
+		"infinity+00", "+00", ""},
+}
+
+// The time zones the text of a stored value is read under: the engine's
+// default (this host's), and two that are not UTC, one of them with a
+// historical offset that has seconds (Bogota before 1914, -04:56:16). The
+// text of a timestamptz must not depend on it.
+var pgTypedZones = []string{"", "America/Bogota", "Asia/Kolkata"}
+
+// duckTypeName is the name typeof gives a stored type.
+func duckTypeName(as string) string {
+	if as == "TIMESTAMPTZ" {
+		return "TIMESTAMP WITH TIME ZONE"
+	}
+	return as
 }
 
 // The writer and the views' casts agree on every edge case: a value the
 // writer stores typed is the value the cast reads its text as, and renders
-// back as that text; a text the cast refuses, the writer does not store
-// typed. (The writer also leaves to a text file some text the cast would
-// take, a "+1" or " 1": PostgreSQL never writes them, and a table written
-// as text reads through the cast as before.)
+// back as that text (baseline.PGTextSQL, under every time zone); a text the
+// cast refuses, the writer does not store typed. The writer leaves to a
+// text file exactly the text the cast would take and not render back the
+// same, a "+1", a " 1" or a "true": PostgreSQL never writes them, and a
+// table written as text reads through the cast as before.
 func TestPGTypedAgreesWithTheViewsCasts(t *testing.T) {
+	for _, zone := range pgTypedZones {
+		t.Run("zone "+zone, func(t *testing.T) { pgTypedAgreesUnder(t, zone) })
+	}
+}
+
+func pgTypedAgreesUnder(t *testing.T, zone string) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if zone != "" {
+		if _, err := db.Exec("SET TimeZone = " + sqlString(zone)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dir := t.TempDir()
 	n := 0
 	for as, raws := range pgTypedCorpus {
@@ -493,9 +558,14 @@ func TestPGTypedAgreesWithTheViewsCasts(t *testing.T) {
 			if werr != nil && !errors.Is(werr, baseline.ErrPGNotTyped) {
 				t.Fatalf("%s %q: %v", as, raw, werr)
 			}
-			var cast sql.NullString
-			cerr := db.QueryRow("SELECT CAST(" + expr + " AS VARCHAR) FROM (SELECT " + sqlString(raw) + "::VARCHAR AS v)").Scan(&cast)
+			var cast, castText sql.NullString
+			cerr := db.QueryRow("SELECT CAST(c AS VARCHAR), " + baseline.PGTextSQL("c") + " FROM (SELECT " + expr + " AS c FROM (SELECT " + sqlString(raw) + "::VARCHAR AS v))").Scan(&cast, &castText)
 			if werr != nil {
+				// Left to a text file: the cast refuses it, or reads it
+				// as a value whose text is another.
+				if cerr == nil && castText.Valid && castText.String == raw {
+					t.Errorf("%s %q: the cast reads it and renders it back the same, and the writer does not store it", as, raw)
+				}
 				continue
 			}
 			if cerr != nil {
@@ -504,7 +574,7 @@ func TestPGTypedAgreesWithTheViewsCasts(t *testing.T) {
 			}
 			var stored, text sql.NullString
 			var same bool
-			q := "SELECT CAST(v AS VARCHAR), CAST(v AS VARCHAR), v IS NOT DISTINCT FROM (" + strings.ReplaceAll(expr, `"v"`, sqlString(raw)+"::VARCHAR") + ") FROM read_parquet('" + typedPath + "')"
+			q := "SELECT CAST(v AS VARCHAR), " + baseline.PGTextSQL("v") + ", v IS NOT DISTINCT FROM (" + strings.ReplaceAll(expr, `"v"`, sqlString(raw)+"::VARCHAR") + ") FROM read_parquet('" + typedPath + "')"
 			if err := db.QueryRow(q).Scan(&stored, &text, &same); err != nil {
 				t.Fatalf("%s %q: %v", as, raw, err)
 			}
@@ -515,9 +585,46 @@ func TestPGTypedAgreesWithTheViewsCasts(t *testing.T) {
 				t.Errorf("%s %q: the stored value reads back as %v", as, raw, text)
 			}
 			var typ string
-			if err := db.QueryRow("SELECT typeof(v) FROM read_parquet('" + typedPath + "')").Scan(&typ); err != nil || typ != as {
+			if err := db.QueryRow("SELECT typeof(v) FROM read_parquet('" + typedPath + "')").Scan(&typ); err != nil || typ != duckTypeName(as) {
 				t.Errorf("%s %q: the file holds a %s (%v)", as, raw, typ, err)
 			}
+		}
+	}
+}
+
+// float4, float8 and interval stay text (baseline.PGTypedAs): the engine
+// writes their values back in other words than PostgreSQL does, so a
+// reader that needs PostgreSQL's text could not get it from a stored value.
+// Each text here is PostgreSQL's own, under the settings a snapshot is
+// written with (extra_float_digits 3, IntervalStyle postgres).
+func TestPGFloatAndIntervalStayText(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for as, raws := range map[string][]string{
+		"DOUBLE":   {"1", "-0", "NaN", "Infinity", "-Infinity", "1e+15"},
+		"FLOAT":    {"1", "-0", "NaN", "Infinity", "1e+15"},
+		"INTERVAL": {"1 year 2 mons", "3 mons", "-1 years +3 days"},
+	} {
+		for _, raw := range raws {
+			var back string
+			q := "SELECT " + baseline.PGTextSQL("CAST(replace("+sqlString(raw)+", '+', '') AS "+as+")")
+			if as != "INTERVAL" {
+				q = "SELECT " + baseline.PGTextSQL("CAST("+sqlString(raw)+" AS "+as+")")
+			}
+			if err := db.QueryRow(q).Scan(&back); err != nil {
+				t.Fatalf("%s %q: %v", as, raw, err)
+			}
+			if back == raw {
+				t.Errorf("%s %q renders back as PostgreSQL writes it: the type could be stored typed", as, raw)
+			}
+		}
+	}
+	for _, c := range []baseline.PGColumn{{TypeOID: 700, TypeMod: -1}, {TypeOID: 701, TypeMod: -1}, {TypeOID: 1186, TypeMod: -1}, {TypeOID: 1266, TypeMod: -1}, {TypeOID: 1042, TypeMod: 9}} {
+		if as := baseline.PGTypedAs(c); as != "" {
+			t.Errorf("type %d is stored as %s", c.TypeOID, as)
 		}
 	}
 }
@@ -527,10 +634,10 @@ func TestPGTypedAgreesWithTheViewsCasts(t *testing.T) {
 // stores columns typed or not, and whichever kind it was written over.
 func TestPGTypedFollowingViewSameAsText(t *testing.T) {
 	changes := map[string][]string{
-		pgdelta.KeyOf([]string{"99", "new"}): {"99", "new", N, "1", N, "1", "infinity", "aaaaaaaa-bbbb-cccc-dddd-333333333333", "12.34", N, "0.0000", N, N, "inserted"},
+		pgdelta.KeyOf([]string{"99", "new"}): {"99", "new", N, "1", N, "1", "infinity", "aaaaaaaa-bbbb-cccc-dddd-333333333333", "12.34", N, "0.0000", N, N, "inserted", "t", "2024-01-01 00:00:00", "2024-01-01 00:00:00+00", "01:00:00", "1", "1 day", "q    "},
 		// Text no typed column could hold: a following view reads it as
 		// the text it is, over either kind of file.
-		pgdelta.KeyOf([]string{"1", "a|b"}): {"1", "a|b", "1", "1", "1", "1", "0044-03-15 BC", "aaaaaaaa-bbbb-cccc-dddd-444444444444", "NaN", "NaN", "NaN", N, "1", "bc"},
+		pgdelta.KeyOf([]string{"1", "a|b"}): {"1", "a|b", "1", "1", "1", "1", "0044-03-15 BC", "aaaaaaaa-bbbb-cccc-dddd-444444444444", "NaN", "NaN", "NaN", N, "1", "bc", "x", "0044-03-15 00:00:00 BC", "0044-03-15 00:00:00+00 BC", "25:00:00", "1.0", "1 day", "bc   "},
 	}
 	root := t.TempDir()
 	mk := func(stamp string, typed bool) string {

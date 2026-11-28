@@ -339,13 +339,22 @@ func looksLikeJSONContainer(b []byte) bool {
 // cannot import (baseline's tests import it); a test holds the two equal.
 const pgTypedColumnsKey = "bintrail.pg_typed_columns"
 
+// pgAllTextSQL is baseline.PGAllTextSQL(""): every column of a PostgreSQL
+// source's snapshot file as PostgreSQL's text, whatever the file stores
+// typed. A test holds the two equal.
+const pgAllTextSQL = "CASE typeof(COLUMNS(*))" +
+	" WHEN 'BOOLEAN' THEN CASE CAST(COLUMNS(*) AS BOOLEAN) WHEN true THEN 't' WHEN false THEN 'f' END" +
+	" WHEN 'TIMESTAMP WITH TIME ZONE' THEN CASE WHEN CAST(COLUMNS(*) AS VARCHAR) IN ('infinity', '-infinity') THEN CAST(COLUMNS(*) AS VARCHAR)" +
+	" ELSE CAST(make_timestamp(epoch_us(CAST(COLUMNS(*) AS TIMESTAMPTZ))) AS VARCHAR) || '+00' END" +
+	" ELSE CAST(COLUMNS(*) AS VARCHAR) END"
+
 // pgScanSource is baseline.PGScanSource: parquet_scan(lit), or, for a file
 // of a PostgreSQL source that stores columns typed (#3315), the same with
 // every column as PostgreSQL's text, so a snapshot read returns what it
 // returned from a file of text.
 func pgScanSource(ctx context.Context, db *sql.DB, lit string) (string, error) {
 	var n, other int
-	if err := db.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE NOT starts_with(decode(value), '{\"v\":1,')) FROM parquet_kv_metadata("+lit+") WHERE key = '"+pgTypedColumnsKey+"'").Scan(&n, &other); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE NOT (starts_with(decode(value), '{\"v\":1,') OR starts_with(decode(value), '{\"v\":2,'))) FROM parquet_kv_metadata("+lit+") WHERE key = '"+pgTypedColumnsKey+"'").Scan(&n, &other); err != nil {
 		return "", fmt.Errorf("read the footer of %s: %w", lit, err)
 	}
 	if n == 0 {
@@ -356,5 +365,5 @@ func pgScanSource(ctx context.Context, db *sql.DB, lit string) (string, error) {
 		// only of the types it stores itself.
 		return "", fmt.Errorf("%s stores columns as their type in a way this version does not read; update DBTrail to read it", lit)
 	}
-	return "(SELECT CAST(COLUMNS(*) AS VARCHAR) FROM parquet_scan(" + lit + "))", nil
+	return "(SELECT " + pgAllTextSQL + " FROM parquet_scan(" + lit + "))", nil
 }

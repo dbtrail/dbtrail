@@ -39,6 +39,7 @@ func TestPGScanSourceReadsTypedFilesAsText(t *testing.T) {
 	}{
 		{nil, "INTEGER"},
 		{map[string]string{pgTypedColumnsKey: `{"v":1,"columns":{"n":"INTEGER"}}`}, "VARCHAR"},
+		{map[string]string{pgTypedColumnsKey: `{"v":2,"columns":{"n":"INTEGER"}}`}, "VARCHAR"},
 	} {
 		src, err := pgScanSource(context.Background(), db, "'"+write(tc.md)+"'")
 		if err != nil {
@@ -53,7 +54,7 @@ func TestPGScanSourceReadsTypedFilesAsText(t *testing.T) {
 		}
 	}
 	// A list of another version is refused, never read through the cast.
-	if _, err := pgScanSource(context.Background(), db, "'"+write(map[string]string{pgTypedColumnsKey: `{"v":2,"columns":{"n":"INTEGER"}}`})+"'"); err == nil {
+	if _, err := pgScanSource(context.Background(), db, "'"+write(map[string]string{pgTypedColumnsKey: `{"v":3,"columns":{"n":"INTEGER"}}`})+"'"); err == nil {
 		t.Fatal("a list of another version was read")
 	}
 }

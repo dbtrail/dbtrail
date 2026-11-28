@@ -3548,6 +3548,9 @@ the value itself instead of as text:
 - `date`, `infinity` and `-infinity` included
 - `uuid`
 - `numeric(p,s)` up to 38 digits, with a scale below its precision
+- `boolean`
+- `timestamp` and `timestamptz`, `infinity` and `-infinity` included
+- `time`
 
 The views read such a column with the same type and the same values as from
 text, so nothing changes in what a statement answers. The files are smaller
@@ -3561,10 +3564,21 @@ Some columns stay text all the same:
   find their rows by;
 - every column of a table with no primary key;
 - every column of a table that holds a value that would not read back as the
-  same text, such as a `date` before the common era or `NaN` in a `numeric`.
-  The table is then written as text, as before, and the log says which
-  column held such a value;
+  same text, such as a `date` or a `timestamp` before the common era, `NaN`
+  in a `numeric`, the time `24:00:00`, or a `timestamp` after
+  294247-01-10, past what the copy's engine holds. The table is then
+  written as text, as before, and the log says which column held such a
+  value;
 - `numeric(p,p)` (no digit before the point) and every type not listed above.
+  Among them `real`, `double precision` and `interval`: the copy's engine
+  writes their values back in other words than PostgreSQL does (`1.0` for
+  `1`, `nan` for `NaN`, `3 months` for `3 mons`), so their text could not
+  be read back from the value. A `char(n)` stays text with its padding,
+  which is how it is read already.
+
+A `timestamptz` reads back as PostgreSQL writes it under `TimeZone` UTC,
+the setting a snapshot is taken with, whatever time zone the session that
+reads the file is in.
 
 A snapshot can hold tables of both kinds, and old snapshots, written as
 text, read as before. A table that a refresh writes again in full is written
@@ -3574,7 +3588,9 @@ every column as text.
 Only this version and later read such a file as before. After upgrading,
 write again any views file that follows `current` or the newest snapshot
 (`bintrail views` without `--pin-snapshot`): one written by an older version
-reads the stored columns as their type. A DBTrail older than this one must
+reads the stored columns as their type, and one written by the version
+before this one reads a stored `boolean` as `true` and `false` and a stored
+`timestamptz` in the reading session's time zone. A DBTrail older than this one must
 not read the snapshots this one writes; until every reader is upgraded, set
 `BINTRAIL_PG_TYPED_COPY=0` where snapshots are taken.
 

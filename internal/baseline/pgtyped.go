@@ -28,14 +28,21 @@ import (
 //
 // A column is stored typed only when its type has one spelling for each
 // value, and the engine that reads the file spells that value back the same
-// way: the integers, oid, date, uuid, and a numeric with a precision and a
-// scale below it. So a reader that needs PostgreSQL's text of a stored
-// column gets it with CAST(column AS VARCHAR), byte for byte (PGTextSQL),
-// and every reader that compares, carries or writes text again goes on
-// working on text. The writer checks it value by value: the text a value is
-// written from must be the one it renders back to (pgTypedValue), and a
-// value that is not (a date before the common era, a numeric NaN) is not
-// written typed. The table is then written as text, as before.
+// way: the integers, oid, date, uuid, a numeric with a precision and a
+// scale below it, boolean, timestamp, timestamptz and time. So a reader
+// that needs PostgreSQL's text of a stored column gets it byte for byte
+// with PGTextSQL: CAST(column AS VARCHAR) for most, t and f for a boolean,
+// and for a timestamptz its UTC time and +00, as PostgreSQL writes it under
+// TimeZone UTC (the cast would write it in the reading session's zone).
+// Every reader that compares, carries or writes text again goes on working
+// on text. The writer checks it value by value: the text a value is written
+// from must be the one it renders back to (pgTypedValueOf), and a value that
+// is not (a date before the common era, a numeric NaN, the time 24:00:00) is
+// not written typed. The table is then written as text, as before.
+//
+// float4, float8 and interval stay text: the engine writes 1 as 1.0, NaN as
+// nan and 3 mons as 3 months, so their PostgreSQL text could not be read
+// back from a stored value. timetz stays text too.
 //
 // The primary key's columns stay text in every file: the key a change
 // carries is that text (pgdelta.KeyOf), and the pairs beside a file find
@@ -47,10 +54,14 @@ import (
 // views read the column as (PGCast.As).
 const MetaKeyPGTypedColumns = "bintrail.pg_typed_columns"
 
-// pgTypedVersion is the version of MetaKeyPGTypedColumns this build writes
-// and reads. A file of another version may hold types this build would read
-// through other rules, so it is refused (ParsePGTypedColumns).
-const pgTypedVersion = 1
+// pgTypedVersion is the newest version of MetaKeyPGTypedColumns this build
+// writes and reads. Version 1 holds the whole numbers, oid, date, uuid and
+// numeric; version 2 adds boolean, timestamp, timestamptz and time, whose
+// text a build of version 1 would read wrong (it reads every stored column
+// back with CAST AS VARCHAR). A list is written as the lowest version that
+// holds its types, so a file with none of the new ones still reads in a
+// build of version 1, and a newer version is refused (ParsePGTypedColumns).
+const pgTypedVersion = 2
 
 // PGTypedDisableEnv turns the typed columns off when set to 0, false, no or
 // off: every column is then written as text, as before #3315.
@@ -70,7 +81,8 @@ func PGTypedAs(c PGColumn) string {
 		return ""
 	}
 	switch c.TypeOID {
-	case pgOIDInt2, pgOIDInt4, pgOIDInt8, pgOIDOID, pgOIDDate, pgOIDUUID:
+	case pgOIDInt2, pgOIDInt4, pgOIDInt8, pgOIDOID, pgOIDDate, pgOIDUUID,
+		pgOIDBool, pgOIDTimestamp, pgOIDTimestamptz, pgOIDTime:
 		return pgCastOf(c)
 	case pgOIDNumeric:
 		as := pgCastOf(c)
@@ -124,9 +136,18 @@ func PGTypedColumns(rel PGRelation) map[string]string {
 	return out
 }
 
-// EncodePGTypedColumns is the footer value for columns.
+// EncodePGTypedColumns is the footer value for columns, of the lowest
+// version that holds every one of their types.
 func EncodePGTypedColumns(columns map[string]string) (string, error) {
-	b, err := json.Marshal(pgTypedValue{V: pgTypedVersion, Columns: columns})
+	v := 1
+	for name, as := range columns {
+		kind, err := pgTypedKindOf(as)
+		if err != nil {
+			return "", fmt.Errorf("encode %s: column %q: %w", MetaKeyPGTypedColumns, name, err)
+		}
+		v = max(v, kind.version())
+	}
+	b, err := json.Marshal(pgTypedValue{V: v, Columns: columns})
 	if err != nil {
 		return "", fmt.Errorf("encode %s: %w", MetaKeyPGTypedColumns, err)
 	}
@@ -145,15 +166,21 @@ func ParsePGTypedColumns(s string) (map[string]string, error) {
 	if err := json.Unmarshal([]byte(s), &v); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", MetaKeyPGTypedColumns, err)
 	}
-	if v.V != pgTypedVersion {
-		return nil, fmt.Errorf("parse %s: version %d, and this build reads version %d; a newer DBTrail wrote this file", MetaKeyPGTypedColumns, v.V, pgTypedVersion)
+	if v.V < 1 || v.V > pgTypedVersion {
+		return nil, fmt.Errorf("parse %s: version %d, and this build reads versions 1 to %d; a newer DBTrail wrote this file", MetaKeyPGTypedColumns, v.V, pgTypedVersion)
 	}
 	for name, as := range v.Columns {
 		if name == "" {
 			return nil, fmt.Errorf("parse %s: a column with no name", MetaKeyPGTypedColumns)
 		}
-		if _, err := pgTypedKindOf(as); err != nil {
+		kind, err := pgTypedKindOf(as)
+		if err != nil {
 			return nil, fmt.Errorf("parse %s: column %q: %w", MetaKeyPGTypedColumns, name, err)
+		}
+		if kind.version() > v.V {
+			// No build writes it: a build of that version would read the
+			// column through rules it does not have.
+			return nil, fmt.Errorf("parse %s: column %q is stored as %s, which version %d does not hold", MetaKeyPGTypedColumns, name, as, v.V)
 		}
 	}
 	return v.Columns, nil
@@ -179,10 +206,28 @@ func CheckPGTypedColumns(rel PGRelation, typed map[string]string) error {
 
 // PGTextSQL is the SQL of column q's PostgreSQL text, for a column of a
 // PostgreSQL source's snapshot file whether the file holds it as text or
-// typed: CAST to VARCHAR, which is the text itself for a text column and the
-// text the value was written from for a stored one (pgTypedValue checks it
-// when it writes).
-func PGTextSQL(q string) string { return "CAST(" + q + " AS VARCHAR)" }
+// typed: the text itself for a text column, and the text the value was
+// written from for a stored one (pgTypedValueOf checks it when it writes).
+//
+// It is one expression for a column of any type, chosen by the type the
+// column has where it is read (typeof, which the engine folds to a constant
+// when it plans the statement): so it reads every column of a file whose
+// list of stored columns it does not know, and reads alike the files of
+// several snapshots. CAST AS VARCHAR for most types; t and f for a boolean,
+// as PostgreSQL writes it; and for a timestamptz the time in UTC and +00,
+// as PostgreSQL writes it under TimeZone UTC, whatever the zone of the
+// session that reads it (a CAST would write the session's zone, and drop
+// the seconds of an offset such as Bogota's -04:56:16 before 1914): its
+// microseconds read as a TIMESTAMP, which no zone touches. The
+// branches of the other types are never run for a column, so their casts,
+// which a column of another type could not take, are never applied to one.
+func PGTextSQL(q string) string {
+	return "CASE typeof(" + q + ")" +
+		" WHEN 'BOOLEAN' THEN CASE CAST(" + q + " AS BOOLEAN) WHEN true THEN 't' WHEN false THEN 'f' END" +
+		" WHEN 'TIMESTAMP WITH TIME ZONE' THEN CASE WHEN CAST(" + q + " AS VARCHAR) IN ('infinity', '-infinity') THEN CAST(" + q + " AS VARCHAR)" +
+		" ELSE CAST(make_timestamp(epoch_us(CAST(" + q + " AS TIMESTAMPTZ))) AS VARCHAR) || '+00' END" +
+		" ELSE CAST(" + q + " AS VARCHAR) END"
+}
 
 // PGAllTextSQL is the select list that reads every column of a PostgreSQL
 // source's snapshot file as PostgreSQL's text, under its own name and in the
@@ -197,7 +242,9 @@ func PGAllTextSQL(qualifier string, except ...string) string {
 	if len(except) > 0 {
 		star += " EXCLUDE (" + strings.Join(except, ", ") + ")"
 	}
-	return "CAST(COLUMNS(" + star + ") AS VARCHAR)"
+	// Every COLUMNS of the expression is the same, so the engine expands
+	// them together, one column at a time, under the column's own name.
+	return PGTextSQL("COLUMNS(" + star + ")")
 }
 
 // PGScanSource is the FROM source a reader of every column of the snapshot
@@ -263,7 +310,19 @@ const (
 	pgKindDate
 	pgKindUUID
 	pgKindDecimal
+	pgKindBool
+	pgKindTimestamp
+	pgKindTimestamptz
+	pgKindTime
 )
+
+// version is the first version of MetaKeyPGTypedColumns that holds kind.
+func (k pgTypedKind) version() int {
+	if k >= pgKindBool {
+		return 2
+	}
+	return 1
+}
 
 // pgTypedKindOf is the kind of a stored type. A DECIMAL is any precision and
 // scale pgTypedValue takes.
@@ -281,6 +340,14 @@ func pgTypedKindOf(as string) (pgTypedKind, error) {
 		return pgKindDate, nil
 	case "UUID":
 		return pgKindUUID, nil
+	case "BOOLEAN":
+		return pgKindBool, nil
+	case "TIMESTAMP":
+		return pgKindTimestamp, nil
+	case "TIMESTAMPTZ":
+		return pgKindTimestamptz, nil
+	case "TIME":
+		return pgKindTime, nil
 	}
 	if p, s, ok := pgDecimalOf(as); ok && s < p {
 		return pgKindDecimal, nil
@@ -336,6 +403,15 @@ func pgTypedNode(as string) (parquet.Node, error) {
 		return delta(parquet.Date()), nil
 	case pgKindUUID:
 		return parquet.Optional(parquet.UUID()), nil
+	case pgKindBool:
+		return parquet.Optional(parquet.Leaf(parquet.BooleanType)), nil
+	case pgKindTimestamptz:
+		// isAdjustedToUTC: the engine reads it as a TIMESTAMPTZ.
+		return delta(parquet.Timestamp(parquet.Microsecond)), nil
+	case pgKindTimestamp:
+		return delta(parquet.Leaf(pgLocalTimestamp{parquet.Timestamp(parquet.Microsecond).Type()})), nil
+	case pgKindTime:
+		return delta(parquet.Leaf(pgLocalTime{parquet.Time(parquet.Microsecond).Type()})), nil
 	}
 	p, s, _ := pgDecimalOf(as)
 	switch {
@@ -390,6 +466,23 @@ func pgTypedValueOf(kind pgTypedKind, precision, scale int, raw string) (parquet
 		return parquet.FixedLenByteArrayValue(b), true
 	case pgKindDecimal:
 		return pgDecimalValue(precision, scale, raw)
+	case pgKindBool:
+		switch raw {
+		case "t":
+			return parquet.BooleanValue(true), true
+		case "f":
+			return parquet.BooleanValue(false), true
+		}
+		return parquet.Value{}, false
+	case pgKindTimestamp:
+		us, ok := pgTimestampMicros(raw)
+		return parquet.Int64Value(us), ok
+	case pgKindTimestamptz:
+		us, ok := pgTimestamptzMicros(raw)
+		return parquet.Int64Value(us), ok
+	case pgKindTime:
+		us, ok := pgClockMicros(raw)
+		return parquet.Int64Value(us), ok
 	}
 	return parquet.Value{}, false
 }
@@ -421,7 +514,8 @@ func pgDateDays(raw string) (int32, bool) {
 	if days <= pgDateNegInfinity || days >= pgDateInfinity {
 		return 0, false
 	}
-	if pgDateText(int32(days)) != raw {
+	var buf [16]byte
+	if string(appendPGDate(buf[:0], int32(days))) != raw {
 		// 2023-02-29 lands on 2023-03-01: not the text it was read from.
 		return 0, false
 	}
@@ -436,8 +530,40 @@ func pgDateText(days int32) string {
 	case pgDateNegInfinity:
 		return "-infinity"
 	}
+	return string(appendPGDate(nil, days))
+}
+
+// appendPGDate is pgDateText appended to b, without the work of a format:
+// the writer renders every value it stores, millions to a table.
+func appendPGDate(b []byte, days int32) []byte {
+	switch days {
+	case pgDateInfinity:
+		return append(b, "infinity"...)
+	case pgDateNegInfinity:
+		return append(b, "-infinity"...)
+	}
 	y, m, d := civilFromDays(int64(days))
-	return fmt.Sprintf("%04d-%02d-%02d", y, m, d)
+	if y < 0 {
+		// Never a value the writer stores (pgDateDays takes no year
+		// before 1): spelled anyway, so it cannot pass for one.
+		return fmt.Appendf(b, "%04d-%02d-%02d", y, m, d)
+	}
+	b = appendZeroPadded(b, y, 4)
+	b = append(b, '-')
+	b = appendZeroPadded(b, int64(m), 2)
+	b = append(b, '-')
+	return appendZeroPadded(b, int64(d), 2)
+}
+
+// appendZeroPadded appends n, not negative, with zeros before it to width
+// digits.
+func appendZeroPadded(b []byte, n int64, width int) []byte {
+	var tmp [20]byte
+	digits := strconv.AppendInt(tmp[:0], n, 10)
+	for i := len(digits); i < width; i++ {
+		b = append(b, '0')
+	}
+	return append(b, digits...)
 }
 
 // daysFromCivil is the days since 1970-01-01 of a date of the proleptic
@@ -637,6 +763,17 @@ func pgTypedText(kind pgTypedKind, scale int, v parquet.Value) string {
 		return pgDateText(v.Int32())
 	case pgKindUUID:
 		return pgUUIDText(v.ByteArray())
+	case pgKindBool:
+		if v.Boolean() {
+			return "t"
+		}
+		return "f"
+	case pgKindTimestamp:
+		return pgTimestampText(v.Int64())
+	case pgKindTimestamptz:
+		return pgTimestamptzText(v.Int64())
+	case pgKindTime:
+		return pgClockText(v.Int64())
 	case pgKindDecimal:
 		var n *big.Int
 		switch v.Kind() {
