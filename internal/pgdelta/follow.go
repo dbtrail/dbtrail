@@ -113,7 +113,10 @@ func FollowStateSQL(base, deadGlob, rowsGlob, basePath string) string {
 		" WHERE " + followNameFilter(basePath, NewSuffix) +
 		" UNION ALL BY NAME SELECT NULL::VARCHAR AS " + KeyColumn + ", NULL::VARCHAR AS " + OpColumn + ", NULL::VARCHAR AS " + SeqColumn + " WHERE false)"
 	return "SELECT " + baseline.PGAllTextSQL("bintrail_b", "file_row_number") + " FROM read_parquet(" + base + ", file_row_number=true" + noHive + ") AS bintrail_b" +
-		// A join, as StateSQLTyped takes them away, and for its reason.
+		// A join, as StateSQLTyped takes them away, so both reads have one
+		// form. Here it changes no plan: this read gives every column as
+		// text, so no filter reaches the base's read, and NOT EXISTS was
+		// planned as this join already.
 		" ANTI JOIN (" + dead + ") AS bintrail_d ON bintrail_d." + pos + " = bintrail_b.file_row_number" +
 		" UNION ALL BY NAME SELECT bintrail_n.* EXCLUDE (" + KeyColumn + ", " + OpColumn + ", " + SeqColumn + ", filename)" +
 		" FROM " + src + " AS bintrail_n" +

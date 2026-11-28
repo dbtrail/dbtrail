@@ -20,8 +20,8 @@ import (
 // file names, and with a plan the engine keeps when a filter reaches the
 // read of a typed base. The form this replaced, NOT EXISTS, was planned
 // over a typed base as a grouping of every row number of the base before
-// the join: on 60,000,000 rows it took a report from 1.3 s to 1.9 s where
-// the same base read without it took 0.9 s.
+// the join (a DELIM join), which made a report over a typed base with a
+// pair beside it slower than over the same rows as text.
 
 const antiRows = 1030
 
@@ -172,24 +172,30 @@ func TestDeadRowsPlanOverATypedBase(t *testing.T) {
 	if err := writeDead(deadPath, []int64{1, 2, 3}, nil); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := duck(t).QueryContext(context.Background(), "EXPLAIN SELECT sum(v) FROM ("+StateSQL(base, []string{deadPath}, nil)+") WHERE v BETWEEN 1 AND 500")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan strings.Builder
-	for rows.Next() {
-		var k, p string
-		if err := rows.Scan(&k, &p); err != nil {
+	// The pinned read only: a following read gives every column as text,
+	// no filter reaches the base, and either form is planned as a join.
+	for name, q := range map[string]string{
+		"pinned": "SELECT sum(v) FROM (" + StateSQL(base, []string{deadPath}, nil) + ") WHERE v BETWEEN 1 AND 500",
+	} {
+		rows, err := duck(t).QueryContext(context.Background(), "EXPLAIN "+q)
+		if err != nil {
 			t.Fatal(err)
 		}
-		plan.WriteString(p)
-	}
-	if strings.Contains(plan.String(), "DELIM") {
-		t.Fatalf("the dead rows are taken away through a grouping of the base's rows:\n%s", plan.String())
-	}
-	if !strings.Contains(plan.String(), "ANTI") {
-		t.Fatalf("no anti join in the plan:\n%s", plan.String())
+		var plan strings.Builder
+		for rows.Next() {
+			var k, p string
+			if err := rows.Scan(&k, &p); err != nil {
+				t.Fatal(err)
+			}
+			plan.WriteString(p)
+		}
+		rows.Close()
+		if strings.Contains(plan.String(), "DELIM") {
+			t.Errorf("%s: the dead rows are taken away through a grouping of the base's rows:\n%s", name, plan.String())
+		}
+		if !strings.Contains(plan.String(), "ANTI") {
+			t.Errorf("%s: no anti join in the plan:\n%s", name, plan.String())
+		}
 	}
 }
 
