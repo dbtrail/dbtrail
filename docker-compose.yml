@@ -940,8 +940,9 @@ services:
       BINTRAIL_MEMORY_SHARE: ${PG_ROUTER_MEMORY_SHARE:-}
       # How many statements run at once, with how many threads each, and how
       # many clients may be connected. Unset, the defaults above; the threads
-      # are then the vCPUs over the statements at once (workers plus one),
-      # rounded up, and a number set here is used exactly as it is.
+      # are then the vCPUs over the workers, rounded up (the one kept for
+      # short statements gets as many), and a number set here is used exactly
+      # as it is.
       BINTRAIL_PG_ROUTER_WORKERS: ${PG_ROUTER_WORKERS:-}
       BINTRAIL_PG_ROUTER_THREADS: ${PG_ROUTER_THREADS:-}
       BINTRAIL_PG_ROUTER_MAX_CONNECTIONS: ${PG_ROUTER_MAX_CONNECTIONS:-}

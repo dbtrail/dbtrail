@@ -1568,17 +1568,16 @@ mode): on a 16GB machine, set `--workers 2`.
 
 The threads of each statement are worked out from the machine unless
 `--threads` gives a number: the vCPUs this process may use shared among the
-statements that can run on the copy at once (`--workers` plus the one kept for
-short statements), rounded up, between 1 and 16. So with the default 4
-workers, 8 vCPUs give 2 threads each and 16 give 4; with `--workers 2`, 8
-vCPUs give 3. The vCPUs are what the Go runtime counts for the process
-(`GOMAXPROCS`): the CPUs it may run on and, in a container, its CPU limit,
+`--workers`, rounded up, between 1 and 16. The worker kept for short
+statements gets the same number. So with the default 4 workers, 8 vCPUs give
+2 threads each and 16 give 4; with `--workers 2`, 8 vCPUs give 4. The vCPUs are what the Go runtime counts for the
+process (`GOMAXPROCS`): the CPUs it may run on and, in a container, its CPU limit,
 rounded up and, on a machine with 2 CPUs or more, never below 2 (a limit of
 1 or 1.5 CPUs counts as 2); a `GOMAXPROCS` set in the environment is
 used as it is. It is worked out once, at start; the start-up lines say the
 number and where it came from. More threads let one statement use more
 memory: a large join that fits its `--sql-memory` at 2 threads may spill to
-disk, or fail, at 13 on a 64 vCPU machine; lower `--threads` or raise
+disk, or fail, at 16 on a 64 vCPU machine; lower `--threads` or raise
 `--sql-memory` for it.
 
 Why vCPUs and not cores, and why round up: the reports are CPU-bound, and a
@@ -1592,6 +1591,16 @@ of 4 on Graviton); on a full machine the reports together kept the same pace
 there, and on Intel with hyperthreads more threads finished more. The statements the router passes to your
 PostgreSQL are kept fast by the workers' lower CPU priority (below), not by
 leaving cores free.
+
+Why the worker kept for short statements is not counted: it is almost never
+busy, since what it runs reads one table, joins nothing and ends in
+milliseconds. Counting it gave a vCPU's worth to a worker that sat idle. With
+`--workers 2` on 8 vCPUs and two heavy reports running all the time, 3
+threads each kept 6 of the 8 vCPUs busy and left the machine about 30 % idle,
+and the median report took 4.7 s instead of 3.8 s with 4. When the kept
+worker does run beside the reports, the vCPUs are over-subscribed for a
+moment, by a quarter with the default 4 workers and up to twice with
+`--workers 1`; 12 threads on 8 vCPUs cost nothing measurable.
 
 Capture comes first on the cores. The compose service and the packaged
 systemd unit run this process at a lower CPU priority than capture
@@ -1623,7 +1632,7 @@ only), each worker competes as a group of its own and the step has no effect.
 | `--tls-cert` | `BINTRAIL_PG_ROUTER_TLS_CERT` | none: a certificate made up at start | The certificate (PEM, its chain after it) a client that asks for TLS gets. Requires `--tls-key` |
 | `--tls-key` | `BINTRAIL_PG_ROUTER_TLS_KEY` | none | Its private key (PEM, not encrypted with a passphrase) |
 | `--workers` | `BINTRAIL_PG_ROUTER_WORKERS` | 4 | How many statements run on the copy at once (1 to 16). The rest wait their turn. The copy has one worker more, kept for statements that read one table and join nothing, so it runs up to this plus 1 at once ([why](#the-copys-worker-for-short-statements)) |
-| `--threads` | `BINTRAIL_PG_ROUTER_THREADS` | `auto` | Threads each statement may use (1 to 16), or `auto`: the vCPUs over `--workers` plus 1, rounded up ([above](#sql-on-the-copy-from-psql)) |
+| `--threads` | `BINTRAIL_PG_ROUTER_THREADS` | `auto` | Threads each statement may use (1 to 16), or `auto`: the vCPUs over `--workers`, rounded up ([above](#sql-on-the-copy-from-psql)) |
 | `--sql-memory` | `BINTRAIL_CONSOLE_SQL_MEMORY` | 2GB, or the value saved in the web interface | Memory each statement may use |
 | `--max-connections` | `BINTRAIL_PG_ROUTER_MAX_CONNECTIONS` | 256 | Clients connected at once (1 to 1024). One more is refused with an error |
 | `--max-source-connections` | `BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS` | 16 | Connections to the servers' own PostgreSQL held at once, every server together (1 to 1024). A client holds one while a statement the source answers, its plan, or its transaction block runs there; past the limit the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused (`53300`) |
@@ -2918,8 +2927,14 @@ takes a second alone took 13 to 31 seconds under 30 connections.
   once) is a little smaller. To spend no more than before, give the router
   one worker less (`--workers`, `PG_ROUTER_WORKERS` in the compose `.env`):
   the copy then runs as many statements at once as before, one of them kept
-  for short statements, and the reports run one fewer at a time. There is no
-  setting that removes the extra worker.
+  for short statements, and the reports run one fewer at a time. With
+  `--threads auto`, fewer workers also means more threads each (the vCPUs
+  are shared among `--workers`), so set `--threads` too to keep the threads
+  as they were, for example `--threads 2` on 8 vCPUs. There is no setting
+  that removes the extra worker. With `--threads auto` the extra worker is
+  not counted when the vCPUs are shared, so while it runs beside the reports
+  there are more threads than vCPUs for a moment: a quarter more with the
+  default 4 workers, twice as many with `--workers 1`.
 - The port's own checks (a `SET` checked on the copy) and its reads of the
   copy's columns do not wait among the reports.
 
