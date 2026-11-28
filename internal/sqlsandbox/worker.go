@@ -230,7 +230,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 	// The order the join check chose travels with an engine error too, so
 	// the parent does not run the same plan again (oomretry.go).
 	ranOrder, ranTables := "", ""
-	ranImplied, ranSemijoin := 0, 0
+	ranImplied, ranSemijoin, ranSemijoinNote := 0, 0, ""
 	defer func() {
 		if ranOrder != "" && res.Error != nil && res.Error.Kind == errQuery {
 			res.JoinOrder, res.JoinOrderTables = ranOrder, ranTables
@@ -240,8 +240,14 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		if res.Error != nil && res.Error.Kind == errQuery && ranImplied > 0 {
 			res.ImpliedInFilters = ranImplied
 		}
-		if res.Error != nil && res.Error.Kind == errQuery && ranSemijoin > 0 {
+		// The semijoin filters (semijoin.go) with any error: the count, so
+		// the parent can say the text was not the client's, and the note of
+		// a step that did not work, which the parent logs.
+		if res.Error != nil && ranSemijoin > 0 {
 			res.SemijoinFilters = ranSemijoin
+		}
+		if res.Error != nil && res.SemijoinFiltersNote == "" {
+			res.SemijoinFiltersNote = ranSemijoinNote
 		}
 	}()
 	if sess.err != nil {
@@ -428,6 +434,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			impliedIn()
 		}
 		var check joinCheck
+		orderLine := ""
 		if job.KeepJoinOrder {
 			check = checkJoinsWritten(ctx, conn, runSQL, job.JoinNDV)
 		} else {
@@ -446,14 +453,17 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			ranOrder, ranTables = joinOrderConnected, res.JoinOrderTables
 			// The order written's line, so the parent does not run it again
 			// in another order after the kernel stops it (oomretry.go).
-			fmt.Fprintln(stderr, joinOrderConnectedLine+res.JoinOrderTables)
+			// Written after the semijoin step below, whose own queries are
+			// not the statement's.
+			orderLine = joinOrderConnectedLine + res.JoinOrderTables
 		case check.written:
 			res.JoinOrder = joinOrderWritten
 			ranOrder = joinOrderWritten
 			// Said on stderr too, before the statement runs: a worker the
 			// kernel stops leaves no answer, and the parent reads this line
-			// to know which order it ran in (oomretry.go).
-			fmt.Fprintln(stderr, joinOrderWrittenLine)
+			// to know which order it ran in (oomretry.go). After the
+			// semijoin step below, as the connected order's.
+			orderLine = joinOrderWrittenLine
 		case check.skipped != "":
 			res.JoinCheckSkipped = check.skipped
 		}
@@ -470,8 +480,11 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 				return sessionErr("%s: %v", disabledOptimizersSQL(true, job.SkipCommonSubplan), sj.err)
 			}
 			runSQL = sj.text
-			res.SemijoinFilters, res.SemijoinFiltersNote = sj.added, sj.note
-			ranSemijoin = sj.added
+			res.SemijoinFilters, res.SemijoinFiltersNote, res.SemijoinFiltersLeftOut = sj.added, sj.note, sj.leftOut
+			ranSemijoin, ranSemijoinNote = sj.added, sj.note
+		}
+		if orderLine != "" {
+			fmt.Fprintln(stderr, orderLine)
 		}
 	} else if job.JoinOrderByShape && !job.KeepJoinOrder {
 		// The join order by shape (shapeorder.go, Session.JoinOrderByShape),

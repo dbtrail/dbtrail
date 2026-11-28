@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"sort"
+	"time"
 )
 
 // The filters a join with a filtered small table implies (semijoin
@@ -44,7 +46,7 @@ import (
 //
 //   - a table is small when DuckDB estimates it at most 1% of the rows of
 //     the largest table of the FROM (semijoinSmallShare), and more than 0;
-//   - the small tables the conditions join among themselves form groups;
+//   - the small tables an = joins among themselves form groups;
 //     a group counts when one of its conditions names one table of it
 //     alone (a filter), and no condition taken holds a subquery;
 //   - each condition large.expr = small.expr, each side naming one table,
@@ -110,7 +112,18 @@ type semijoinRewrite struct {
 	added int
 	note  string
 	err   error
+	// leftOut: why filters that were made were left out (the join check
+	// found the plan with them dangerous), a fixed text.
+	leftOut string
 }
+
+// semijoinLeftOutDanger is semijoinRewrite.leftOut for a plan the join
+// check found dangerous with the filters.
+const semijoinLeftOutDanger = "with them a join is estimated far past its inputs"
+
+// semijoinCountTimeout bounds the count of a small side (semijoinFilters),
+// which runs before the statement and is not the statement's.
+const semijoinCountTimeout = 10 * time.Second
 
 // sjCond is what the rule reads of one condition of the WHERE: the FROM
 // tables it names (by index), whether it holds a subquery, and for an =
@@ -168,8 +181,12 @@ func semijoinPicks(rows []float64, conds []sjCond) []semijoinPick {
 		}
 		return i
 	}
+	// Only an = joins two small tables into a group: the group is read
+	// and counted before the statement runs (semijoinFilters), and a
+	// condition of another kind between two of them could be a cross
+	// product.
 	for _, c := range conds {
-		if c.sub || len(c.tables) < 2 || !allSmall(c.tables) {
+		if !c.eq || c.sub || len(c.tables) < 2 || !allSmall(c.tables) {
 			continue
 		}
 		for _, t := range c.tables[1:] {
@@ -353,7 +370,10 @@ func holds(e any, class string) bool {
 // place of the FROM, otherwise the filters join the WHERE. facts says what
 // each FROM table holds, read in the session's own optimizers. It never
 // fails: a statement it does not rewrite comes back byte for byte.
-func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixed bool, facts func(ref string) (tableFacts, error)) semijoinRewrite {
+//
+// danger, when not nil, judges the plan of each count of a small side
+// before it runs (the join check's rule); nil runs them unjudged.
+func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixed bool, facts func(ref string) (tableFacts, error), danger func(plan []byte) (string, error)) semijoinRewrite {
 	keep := semijoinRewrite{text: statement}
 	failed := func(step string) semijoinRewrite {
 		return semijoinRewrite{text: statement, note: semijoinFailedNote + ": " + step}
@@ -423,6 +443,23 @@ func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixe
 		rows[i] = info[i].rows
 	}
 	picks := semijoinPicks(rows, conds)
+	// A large table named with its schema and no alias is left alone: in
+	// a fixed order its subquery takes the table's name, and a column the
+	// statement names schema.table.column would no longer bind.
+	kept := picks[:0]
+	for _, p := range picks {
+		t := tables[p.big].node
+		if a, _ := t["alias"].(string); a == "" {
+			if s, _ := t["schema_name"].(string); s != "" {
+				continue
+			}
+			if c, _ := t["catalog_name"].(string); c != "" {
+				continue
+			}
+		}
+		kept = append(kept, p)
+	}
+	picks = kept
 	if len(picks) == 0 {
 		return keep
 	}
@@ -508,11 +545,27 @@ func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixe
 		if !ok {
 			return failed("the count of the small side could not be written")
 		}
-		var kept int64
-		if err := conn.QueryRowContext(ctx, text).Scan(&kept); err != nil {
+		// The count runs before the statement: judged first as the join
+		// check judges a statement, and bounded in time.
+		if danger != nil {
+			plan, err := explainJSON(ctx, conn, text)
+			if err != nil {
+				return failed("the count of the small side could not be planned")
+			}
+			if d, err := danger(plan); err != nil {
+				return failed("the plan of the count of the small side could not be read")
+			} else if d != "" {
+				continue
+			}
+		}
+		var count int64
+		cctx, cancel := context.WithTimeout(ctx, semijoinCountTimeout)
+		err := conn.QueryRowContext(cctx, text).Scan(&count)
+		cancel()
+		if err != nil {
 			return failed("the small side could not be counted")
 		}
-		if float64(kept)*2 > rows[p.small] {
+		if float64(count)*2 > rows[p.small] {
 			continue
 		}
 		in := cloneJSON(tpl.in).(map[string]any)
@@ -596,7 +649,7 @@ func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixe
 // the session's own optimizers, and the order written put back after. The
 // new text's plan is judged as the check judged the statement's: a
 // dangerous one, or one that cannot be read, runs the statement as it was.
-func checkSemijoins(ctx context.Context, conn *sql.Conn, statement string, ndv map[string]float64, fixed, skipCommonSubplan bool) semijoinRewrite {
+func checkSemijoins(ctx context.Context, conn *sql.Conn, statement string, ndv map[string]float64, fixed, skipCommonSubplan bool) (out semijoinRewrite) {
 	failed := func(step string) semijoinRewrite {
 		return semijoinRewrite{text: statement, note: semijoinFailedNote + ": " + step}
 	}
@@ -606,7 +659,17 @@ func checkSemijoins(ctx context.Context, conn *sql.Conn, statement string, ndv m
 			return failed("the session's own optimizers could not be set")
 		}
 	}
-	rw := semijoinFilters(ctx, conn, statement, fixed, sessionTableFacts(ctx, conn))
+	rw := func() (rw semijoinRewrite) {
+		// A panic of the rewrite is a step that did not work: the
+		// statement runs as it came, in the order picked.
+		defer func() {
+			if r := recover(); r != nil {
+				rw = failed(fmt.Sprintf("the rewrite stopped (%T)", r))
+			}
+		}()
+		return semijoinFilters(ctx, conn, statement, fixed, sessionTableFacts(ctx, conn),
+			func(plan []byte) (string, error) { return joinDanger(plan, ndv) })
+	}()
 	if fixed {
 		if _, err := conn.ExecContext(ctx, disabledOptimizersSQL(true, skipCommonSubplan)); err != nil {
 			// Not in the order the check picked: the statement must not run.
@@ -625,8 +688,7 @@ func checkSemijoins(ctx context.Context, conn *sql.Conn, statement string, ndv m
 	case err != nil:
 		return failed("the plan of the statement with the filters could not be read")
 	case danger != "":
-		slog.Debug("sql on the copy: the filters a join with a filtered small table implies were left out; with them a join is estimated far past its inputs")
-		return semijoinRewrite{text: statement}
+		return semijoinRewrite{text: statement, leftOut: semijoinLeftOutDanger}
 	}
 	return rw
 }
@@ -643,5 +705,7 @@ func logSemijoinFilters(out wireResult) {
 		slog.Info("sql on the copy: a statement failed in the engine with the filters its joins with filtered small tables imply added", "added", out.SemijoinFilters)
 	case out.SemijoinFilters > 0:
 		slog.Debug("sql on the copy: added the filters the joins of a statement with filtered small tables imply", "added", out.SemijoinFilters)
+	case out.SemijoinFiltersLeftOut != "":
+		slog.Debug("sql on the copy: the filters a join with a filtered small table implies were left out", "why", out.SemijoinFiltersLeftOut)
 	}
 }

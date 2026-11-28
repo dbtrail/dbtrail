@@ -116,6 +116,10 @@ func TestSemijoinFilters(t *testing.T) {
 		{name: "the large side names two tables", sql: "SELECT count(*) AS n FROM order_line, customer, item WHERE ol_c_id = c_id AND ol_i_id + c_id - c_id = i_id AND i_data LIKE '%bb'"},
 		{name: "the small side names two tables", sql: "SELECT count(*) AS n FROM order_line, item, supplier WHERE i_id = su_suppkey AND ol_i_id = i_id + su_nationkey - su_nationkey AND i_data LIKE '%bb'"},
 		{name: "an inequality, not an =", sql: "SELECT count(*) AS n FROM order_line, item WHERE ol_i_id < i_id AND i_data LIKE '%bb'"},
+		// supplier and nation are a group only through an =; here an
+		// inequality alone, so supplier has no filter of its group.
+		{name: "small tables joined by an inequality only", sql: "SELECT count(*) AS n FROM stock, supplier, nation, order_line WHERE ol_i_id = s_i_id AND mod((s_w_id * s_i_id), 100) = su_suppkey AND su_nationkey < n_nationkey AND n_name = 'Peru'"},
+		{name: "the large table with its schema and no alias", sql: "SELECT count(*) AS n FROM main.order_line, item WHERE main.order_line.ol_i_id = i_id AND i_data LIKE '%bb'"},
 		{name: "the group's only filter holds a subquery", sql: "SELECT count(*) AS n FROM order_line, item WHERE ol_i_id = i_id AND i_data IN (SELECT 'xxbb')"},
 		{name: "the = holds a subquery", sql: "SELECT count(*) AS n FROM order_line, item WHERE ol_i_id = i_id + (SELECT 0) AND i_data LIKE '%bb'"},
 		{name: "an explicit JOIN", sql: "SELECT count(*) AS n FROM order_line JOIN item ON ol_i_id = i_id WHERE i_data LIKE '%bb'"},
@@ -132,7 +136,7 @@ func TestSemijoinFilters(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, fixed := range []bool{false, true} {
-				got := semijoinFilters(ctx, conn, tc.sql, fixed, sessionTableFacts(ctx, conn))
+				got := semijoinFilters(ctx, conn, tc.sql, fixed, sessionTableFacts(ctx, conn), nil)
 				if got.note != "" {
 					t.Fatalf("fixed=%v: note %q", fixed, got.note)
 				}
@@ -265,6 +269,43 @@ func TestSemijoinPicks(t *testing.T) {
 	}
 }
 
+// A count of a small side whose plan the join check finds dangerous is not
+// run, and its filter is not added.
+func TestSemijoinFilters_dangerousCountIsNotRun(t *testing.T) {
+	conn := sjConn(t)
+	ctx := context.Background()
+	calls := 0
+	danger := func([]byte) (string, error) { calls++; return "made up", nil }
+	got := semijoinFilters(ctx, conn, sjQ9, false, sessionTableFacts(ctx, conn), danger)
+	if got.text != sjQ9 || got.added != 0 || got.note != "" || calls != 1 {
+		t.Fatalf("got %+v after %d plans judged", got, calls)
+	}
+}
+
+// A panic of the rewrite is a step that did not work: the statement runs as
+// it came, and the order written is back in place.
+func TestCheckSemijoins_panicKeepsTheStatement(t *testing.T) {
+	conn := sjConn(t)
+	ctx := context.Background()
+	if _, err := conn.ExecContext(ctx, disabledOptimizersSQL(true, true)); err != nil {
+		t.Fatal(err)
+	}
+	old := joinDanger
+	t.Cleanup(func() { joinDanger = old })
+	joinDanger = func([]byte, map[string]float64) (string, error) { panic("boom") }
+	got := checkSemijoins(ctx, conn, sjQ21, map[string]float64{"s_i_id": 500}, true, true)
+	if got.text != sjQ21 || got.added != 0 || !strings.HasPrefix(got.note, semijoinFailedNote) || got.err != nil {
+		t.Fatalf("got %+v", got)
+	}
+	var off string
+	if err := conn.QueryRowContext(ctx, "SELECT current_setting('disabled_optimizers')").Scan(&off); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(off, "join_order") {
+		t.Errorf("disabled_optimizers after: %q", off)
+	}
+}
+
 // A step that does not work leaves the statement as it is, with a fixed
 // note: here, the tables' facts cannot be read.
 func TestSemijoinFilters_failedStepKeepsTheStatement(t *testing.T) {
@@ -273,7 +314,7 @@ func TestSemijoinFilters_failedStepKeepsTheStatement(t *testing.T) {
 	facts := func(string) (tableFacts, error) {
 		return tableFacts{}, fmt.Errorf("the value 'secret' is not a number")
 	}
-	got := semijoinFilters(ctx, conn, sjQ9, false, facts)
+	got := semijoinFilters(ctx, conn, sjQ9, false, facts, nil)
 	if got.text != sjQ9 || got.added != 0 || !strings.HasPrefix(got.note, semijoinFailedNote) {
 		t.Fatalf("got %+v", got)
 	}
@@ -297,7 +338,7 @@ func TestCheckSemijoins_dangerousPlanKeepsTheStatement(t *testing.T) {
 		return "", nil
 	}
 	got := checkSemijoins(ctx, conn, sjQ9, ndv, false, false)
-	if got.text != sjQ9 || got.added != 0 || got.note != "" {
+	if got.text != sjQ9 || got.added != 0 || got.note != "" || got.leftOut != semijoinLeftOutDanger {
 		t.Fatalf("dangerous: %+v", got)
 	}
 	joinDanger = func([]byte, map[string]float64) (string, error) { return "", fmt.Errorf("unreadable plan") }
@@ -472,6 +513,7 @@ func TestLogSemijoinFilters(t *testing.T) {
 		{wireResult{SemijoinFiltersNote: semijoinFailedNote + ": the statement could not be parsed"}, "WARN", "could not be parsed"},
 		{wireResult{SemijoinFilters: 2, Error: &wireError{Kind: errQuery, Message: "Conversion Error: 'secret'"}}, "INFO", "added=2"},
 		{wireResult{SemijoinFilters: 1}, "DEBUG", "added=1"},
+		{wireResult{SemijoinFiltersLeftOut: semijoinLeftOutDanger}, "DEBUG", "left out"},
 		{wireResult{}, "", ""},
 	} {
 		var buf bytes.Buffer

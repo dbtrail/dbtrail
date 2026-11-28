@@ -152,6 +152,9 @@ type wireResult struct {
 	// text that holds nothing of the statement.
 	SemijoinFilters     int    `json:"semijoin_filters,omitempty"`
 	SemijoinFiltersNote string `json:"semijoin_filters_note,omitempty"`
+	// SemijoinFiltersLeftOut: the filters were made and left out, because
+	// the join check found the plan with them dangerous (logged at debug).
+	SemijoinFiltersLeftOut string `json:"semijoin_filters_left_out,omitempty"`
 	// ResidentBytes is the memory the worker holds after the statement, its
 	// DuckDB closed; 0 where the platform does not say. Sent by a worker that
 	// stays for another job (wireJob.More).
