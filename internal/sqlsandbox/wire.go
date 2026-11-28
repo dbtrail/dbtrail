@@ -145,6 +145,16 @@ type wireResult struct {
 	// holds nothing of the statement.
 	ImpliedInFilters     int    `json:"implied_in_filters,omitempty"`
 	ImpliedInFiltersNote string `json:"implied_in_filters_note,omitempty"`
+	// SemijoinFilters is how many filters a join with a filtered small
+	// table implies were added to the text that ran (semijoin.go), under
+	// the join check with Session.ImpliedInFilters; SemijoinFiltersNote why
+	// it ran as it was when a step of adding them did not work, a fixed
+	// text that holds nothing of the statement.
+	SemijoinFilters     int    `json:"semijoin_filters,omitempty"`
+	SemijoinFiltersNote string `json:"semijoin_filters_note,omitempty"`
+	// SemijoinFiltersLeftOut: the filters were made and left out, because
+	// the join check found the plan with them dangerous (logged at debug).
+	SemijoinFiltersLeftOut string `json:"semijoin_filters_left_out,omitempty"`
 	// ResidentBytes is the memory the worker holds after the statement, its
 	// DuckDB closed; 0 where the platform does not say. Sent by a worker that
 	// stays for another job (wireJob.More).

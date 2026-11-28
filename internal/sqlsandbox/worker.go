@@ -230,7 +230,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 	// The order the join check chose travels with an engine error too, so
 	// the parent does not run the same plan again (oomretry.go).
 	ranOrder, ranTables := "", ""
-	ranImplied := 0
+	ranImplied, ranSemijoin, ranSemijoinNote := 0, 0, ""
 	defer func() {
 		if ranOrder != "" && res.Error != nil && res.Error.Kind == errQuery {
 			res.JoinOrder, res.JoinOrderTables = ranOrder, ranTables
@@ -239,6 +239,15 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		// so the parent can say the text was not the client's.
 		if res.Error != nil && res.Error.Kind == errQuery && ranImplied > 0 {
 			res.ImpliedInFilters = ranImplied
+		}
+		// The semijoin filters (semijoin.go) with any error: the count, so
+		// the parent can say the text was not the client's, and the note of
+		// a step that did not work, which the parent logs.
+		if res.Error != nil && ranSemijoin > 0 {
+			res.SemijoinFilters = ranSemijoin
+		}
+		if res.Error != nil && res.SemijoinFiltersNote == "" {
+			res.SemijoinFiltersNote = ranSemijoinNote
 		}
 	}()
 	if sess.err != nil {
@@ -443,6 +452,8 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			ranOrder, ranTables = joinOrderConnected, res.JoinOrderTables
 			// The order written's line, so the parent does not run it again
 			// in another order after the kernel stops it (oomretry.go).
+			// Before the semijoin step below too: a worker stopped there must
+			// not be retried in the order written, which the check refused.
 			fmt.Fprintln(stderr, joinOrderConnectedLine+res.JoinOrderTables)
 		case check.written:
 			res.JoinOrder = joinOrderWritten
@@ -453,6 +464,22 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			fmt.Fprintln(stderr, joinOrderWrittenLine)
 		case check.skipped != "":
 			res.JoinCheckSkipped = check.skipped
+		}
+		// The filters the statement's joins with filtered small tables
+		// imply (semijoin.go), once the order is picked: in the order
+		// written when the check put it in place or the statement asked
+		// for it (KeepJoinOrder: a shape the port remembers ran out of
+		// memory or was slow in the copy's order), in the copy's own order
+		// otherwise. Not when the check could not be made: the new plan
+		// could not be judged either.
+		if job.ImpliedInFilters && check.skipped == "" {
+			sj := checkSemijoins(ctx, conn, runSQL, job.JoinNDV, check.written || job.KeepJoinOrder, job.SkipCommonSubplan)
+			if sj.err != nil {
+				return sessionErr("%s: %v", disabledOptimizersSQL(true, job.SkipCommonSubplan), sj.err)
+			}
+			runSQL = sj.text
+			res.SemijoinFilters, res.SemijoinFiltersNote, res.SemijoinFiltersLeftOut = sj.added, sj.note, sj.leftOut
+			ranSemijoin, ranSemijoinNote = sj.added, sj.note
 		}
 	} else if job.JoinOrderByShape && !job.KeepJoinOrder {
 		// The join order by shape (shapeorder.go, Session.JoinOrderByShape),
