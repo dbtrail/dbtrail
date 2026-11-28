@@ -818,8 +818,8 @@ type PGWriter struct {
 	sourceOrder []int
 	// Until the file is opened (pw nil): the schema without the text
 	// columns' nodes, the rows held, each text column's values seen.
-	group    parquet.Group
-	opts     []parquet.WriterOption
+	group     parquet.Group
+	opts      []parquet.WriterOption
 	held      []parquet.Row
 	heldBytes int
 	// distinct are a text column's values seen, nil once there are too
@@ -845,6 +845,9 @@ const pgDictionarySampleRows = 100_000
 // pgDictionarySampleBytes bounds the text the sample holds: a table of wide
 // rows decides on fewer rows, and holds no more than this at a time.
 const pgDictionarySampleBytes = 64 << 20
+
+// pgHeldCellBytes is what a held value costs besides its bytes.
+const pgHeldCellBytes = 24
 
 // pgDictionaryMaxDistinct is the share of distinct values, among the values
 // sampled that are not NULL, above which a text column is written without a dictionary: one
@@ -911,8 +914,10 @@ func NewPGWriter(path string, names []string, typed map[string]string, cfg Write
 	}
 	w := &PGWriter{file: f, cols: wcols, sourceOrder: order, group: group, opts: opts, distinct: distinct,
 		overflow: make([]bool, len(sorted)), nonNull: make([]int, len(sorted))}
-	if len(typed) == 0 {
-		// Every column text: no dictionary, so nothing to sample.
+	hasText := slices.ContainsFunc(wcols, func(c pgWriterColumn) bool { return c.kind == 0 })
+	if len(typed) == 0 || !hasText {
+		// Every column text, which gets no dictionary, or none: nothing
+		// to sample.
 		w.overflow = slices.Repeat([]bool{true}, len(sorted))
 		if err := w.open(); err != nil {
 			f.Close()
@@ -987,13 +992,20 @@ func (w *PGWriter) WriteRow(values []string, nulls []bool) error {
 		row[i] = v.Level(0, 1, i)
 	}
 	if w.pw == nil {
+		// What the row holds counts whatever the column: a value's cell
+		// and, for text, its bytes.
+		w.heldBytes += len(row) * pgHeldCellBytes
 		for i, d := range w.distinct {
-			if d == nil || row[i].IsNull() {
+			if w.cols[i].kind != 0 || row[i].IsNull() {
 				continue
 			}
 			v := row[i].ByteArray()
-			w.nonNull[i]++
 			w.heldBytes += len(v)
+			if d == nil {
+				continue
+			}
+			w.nonNull[i]++
+			w.heldBytes += len(v) // the copy the count keeps
 			d[string(v)] = struct{}{}
 			if float64(len(d)) > pgDictionaryMaxDistinct*pgDictionarySampleRows {
 				// More than any sample takes: no dictionary, and no

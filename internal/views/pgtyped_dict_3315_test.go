@@ -28,6 +28,33 @@ func TestPGTextColumnsDictionaryByColumn(t *testing.T) {
 	}
 }
 
+// A table whose every column is stored typed holds nothing back: its rows
+// are written as they come.
+func TestPGWriterEveryColumnTyped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.parquet")
+	w, err := baseline.NewPGWriter(path, []string{"a", "b"}, map[string]string{"a": "INTEGER", "b": "BOOLEAN"}, baseline.WriterConfig{Compression: "none", RowGroupSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		if err := w.WriteRow([]string{strconv.Itoa(i), "t"}, []bool{false, false}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n, groups int
+	if err := db.QueryRow("SELECT (SELECT count(*) FROM read_parquet('"+path+"')), (SELECT count(DISTINCT row_group_id) FROM parquet_metadata('"+path+"'))").Scan(&n, &groups); err != nil || n != 25 || groups != 3 {
+		t.Fatalf("%d rows, %d row groups (%v)", n, groups, err)
+	}
+}
+
 func pgTextColumnsDictionary(t *testing.T, n int, typed map[string]string) {
 	path := filepath.Join(t.TempDir(), "t.parquet")
 	w, err := baseline.NewPGWriter(path, []string{"id", "k", "n", "t", "u", "s"}, typed, baseline.WriterConfig{Compression: "zstd", RowGroupSize: 50_000,
@@ -81,6 +108,10 @@ func pgTextColumnsDictionary(t *testing.T, n int, typed map[string]string) {
 	rows.Close()
 	if seen != 6 {
 		t.Fatalf("%d columns in the file", seen)
+	}
+	var groups int
+	if err := db.QueryRow("SELECT count(DISTINCT row_group_id) FROM parquet_metadata('" + path + "')").Scan(&groups); err != nil || groups != (n+49_999)/50_000 {
+		t.Fatalf("%d row groups (%v), want %d", groups, err, (n+49_999)/50_000)
 	}
 	var count, distinctU, nullT, misplaced int
 	var x, set string
