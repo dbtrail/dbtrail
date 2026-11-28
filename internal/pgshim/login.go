@@ -277,7 +277,7 @@ func (s *session) runOptions() RunOptions {
 }
 
 // handleLoginConn runs one connection of a port with a login of its own.
-func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, cancels *cancelRegistry, logger *slog.Logger, place *connPlace) {
+func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, cancels *cancelRegistry, logger *slog.Logger, place *connPlace, drained *drainStats) {
 	// The first defer, so the last to run: one connection's panic is logged
 	// with its stack and ends that connection, not the process the port
 	// shares with every other one.
@@ -291,10 +291,16 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	// The socket is read on a goroutine of its own (shim.WatchConn), so a
 	// client that hangs up in the middle of a statement ends connCtx at once
 	// and its statement stops, instead of running to the end for nobody.
-	wc, connCtx, stop := shim.WatchConn(ctx, c)
+	//
+	// The connection does not end with the port's context (#3320): until it
+	// has logged in it is closed at once when the port shuts down, as
+	// before; once it has, the shutdown tells it so (drain_3320.go).
+	wc, connCtx, stop := shim.WatchConn(context.WithoutCancel(ctx), c)
 	defer stop()
 	stopClose := context.AfterFunc(connCtx, func() { _ = c.Close() })
 	defer stopClose()
+	preLogin := context.AfterFunc(ctx, stop)
+	defer preLogin()
 
 	// A client has this long to log in. A socket that connects and says
 	// nothing, or stops at the password, would otherwise hold one of the
@@ -374,7 +380,11 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 		logger.Info("pgshim login took too long", "user", user, "database", database, "remote", c.RemoteAddr())
 		return
 	}
-	sess := &session{be: be, bound: bound, ctx: connCtx, logger: logger, budget: cfg.ResultBudget}
+	// The session's statements run under a context the shutdown can stop
+	// without closing the socket, so the client is told why.
+	stmtCtx, cutStatements := context.WithCancelCause(connCtx)
+	defer cutStatements(nil)
+	sess := &session{be: be, bound: bound, ctx: stmtCtx, logger: logger, budget: cfg.ResultBudget}
 	if bound.TimeTravel != nil {
 		// The engine's statements end with the connection, as free SQL's do.
 		bound.TimeTravel.BindConnContext(connCtx)
@@ -402,7 +412,22 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	if err := be.Flush(); err != nil {
 		return
 	}
+	// Logged in: from here the port's shutdown tells the client before it
+	// closes the connection. If it already began, the client is told now.
+	if !preLogin() {
+		return
+	}
+	sess.drain = newDrain(stop, cutStatements, drained)
+	if drained == nil {
+		sess.drain.stats = &drainStats{}
+	}
+	speak := context.AfterFunc(ctx, func() { sess.drain.shutdown(sess) })
 	commandLoop(be, sess)
+	// A shutdown that began runs to its end before the connection's last
+	// defers do, so the port's Serve returns only once it has spoken.
+	if !speak() {
+		<-sess.drain.ended
+	}
 }
 
 // loginTimeout is how long a client has, from connecting, to send its
