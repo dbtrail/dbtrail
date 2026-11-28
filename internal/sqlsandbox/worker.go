@@ -230,7 +230,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 	// The order the join check chose travels with an engine error too, so
 	// the parent does not run the same plan again (oomretry.go).
 	ranOrder, ranTables := "", ""
-	ranImplied := 0
+	ranImplied, ranSemijoin := 0, 0
 	defer func() {
 		if ranOrder != "" && res.Error != nil && res.Error.Kind == errQuery {
 			res.JoinOrder, res.JoinOrderTables = ranOrder, ranTables
@@ -239,6 +239,9 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		// so the parent can say the text was not the client's.
 		if res.Error != nil && res.Error.Kind == errQuery && ranImplied > 0 {
 			res.ImpliedInFilters = ranImplied
+		}
+		if res.Error != nil && res.Error.Kind == errQuery && ranSemijoin > 0 {
+			res.SemijoinFilters = ranSemijoin
 		}
 	}()
 	if sess.err != nil {
@@ -453,6 +456,21 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			fmt.Fprintln(stderr, joinOrderWrittenLine)
 		case check.skipped != "":
 			res.JoinCheckSkipped = check.skipped
+		}
+		// The filters the statement's joins with filtered small tables
+		// imply (semijoin.go), once the order is picked: in the order
+		// written when the check put it in place, in the copy's own order
+		// otherwise. Not when the client asked for the order written, nor
+		// when the check could not be made (the new plan could not be
+		// judged either).
+		if job.ImpliedInFilters && !job.KeepJoinOrder && check.skipped == "" {
+			sj := checkSemijoins(ctx, conn, runSQL, job.JoinNDV, check.written, job.SkipCommonSubplan)
+			if sj.err != nil {
+				return sessionErr("%s: %v", disabledOptimizersSQL(true, job.SkipCommonSubplan), sj.err)
+			}
+			runSQL = sj.text
+			res.SemijoinFilters, res.SemijoinFiltersNote = sj.added, sj.note
+			ranSemijoin = sj.added
 		}
 	} else if job.JoinOrderByShape && !job.KeepJoinOrder {
 		// The join order by shape (shapeorder.go, Session.JoinOrderByShape),
