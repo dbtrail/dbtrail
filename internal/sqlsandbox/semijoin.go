@@ -66,7 +66,8 @@ import (
 //   - in the copy's own order, beside the WHERE's other conditions, where
 //     DuckDB places it as it places every filter: Q9 runs so;
 //   - in a fixed order (the check's order written or connected order: Q5,
-//     Q21), DuckDB does not move a filter past a join it does not reorder,
+//     Q21; or the order written a statement asks for, Session.KeepJoinOrder,
+//     which the PostgreSQL port sets for a shape it remembers), DuckDB does not move a filter past a join it does not reorder,
 //     and the IN would sit above the whole chain; so the large table is
 //     read through a subquery in its own place of the FROM, under its own
 //     name: FROM l1, orders, (SELECT * FROM stock WHERE ... IN (...)) AS

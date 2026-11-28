@@ -327,8 +327,9 @@ type Session struct {
 	// the order, the filter a join with a filtered small table implies on
 	// the large table it joins (semijoin.go): CH-benCHmark Q9 gets ol_i_id
 	// IN (SELECT i_id FROM item WHERE i_data LIKE '%bb'). In the copy's own
-	// order the filter joins the WHERE; in the order written the large
-	// table is read through a subquery in its place of the FROM. The new
+	// order the filter joins the WHERE; in the order written (the check's,
+	// or KeepJoinOrder's) the large table is read through a subquery in its
+	// place of the FROM. The new
 	// text's plan is judged by the check, and a statement it cannot rewrite
 	// runs as it is. Result.SemijoinFilters says how many were added.
 	ImpliedInFilters bool

@@ -459,12 +459,13 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		}
 		// The filters the statement's joins with filtered small tables
 		// imply (semijoin.go), once the order is picked: in the order
-		// written when the check put it in place, in the copy's own order
-		// otherwise. Not when the client asked for the order written, nor
-		// when the check could not be made (the new plan could not be
-		// judged either).
-		if job.ImpliedInFilters && !job.KeepJoinOrder && check.skipped == "" {
-			sj := checkSemijoins(ctx, conn, runSQL, job.JoinNDV, check.written, job.SkipCommonSubplan)
+		// written when the check put it in place or the statement asked
+		// for it (KeepJoinOrder: a shape the port remembers ran out of
+		// memory or was slow in the copy's order), in the copy's own order
+		// otherwise. Not when the check could not be made: the new plan
+		// could not be judged either.
+		if job.ImpliedInFilters && check.skipped == "" {
+			sj := checkSemijoins(ctx, conn, runSQL, job.JoinNDV, check.written || job.KeepJoinOrder, job.SkipCommonSubplan)
 			if sj.err != nil {
 				return sessionErr("%s: %v", disabledOptimizersSQL(true, job.SkipCommonSubplan), sj.err)
 			}

@@ -388,12 +388,51 @@ func TestWorker_semijoinFilters(t *testing.T) {
 		t.Errorf("rows %v, want %v", res.Rows, want5.Rows)
 	}
 
-	// A client that asks for the order written: left alone.
+	// A statement that asks for the order written (KeepJoinOrder): the
+	// fixed form too.
 	joinDanger = old
 	keep := job(sjQ9, true, ndv)
 	keep.KeepJoinOrder = true
+	res = runJob(keep, nil, os.Stderr)
+	if res.Error != nil || res.SemijoinFilters != 1 || res.SemijoinFiltersNote != "" {
+		t.Fatalf("KeepJoinOrder: %+v %d %q", res.Error, res.SemijoinFilters, res.SemijoinFiltersNote)
+	}
+	if !reflect.DeepEqual(res.Rows, want.Rows) {
+		t.Errorf("KeepJoinOrder rows %v, want %v", res.Rows, want.Rows)
+	}
+	// Without the join check, nothing even in the order written.
+	keep.JoinNDV = nil
 	if res := runJob(keep, nil, os.Stderr); res.Error != nil || res.SemijoinFilters != 0 {
-		t.Fatalf("KeepJoinOrder: %+v %d", res.Error, res.SemijoinFilters)
+		t.Fatalf("KeepJoinOrder without the check: %+v %d", res.Error, res.SemijoinFilters)
+	}
+}
+
+// The accepted risk, on purpose: the filter computes the large side's
+// expression on rows the join never reached. bo.s is text that is a number
+// on every row the join with other keeps, and 'abc' on others; in the order
+// written the cast is computed on the joined rows only, and the statement
+// answers. With the filter the cast meets 'abc' and the copy fails the
+// statement, as the error kind the port sends to the source; the count of
+// filters travels with the error, so the parent can say the text was not
+// the client's.
+func TestWorker_semijoinFiltersEngineError(t *testing.T) {
+	dir := t.TempDir()
+	views := strings.Join([]string{
+		`CREATE VIEW bo AS SELECT range::INT AS id, CASE WHEN range < 99000 THEN (range % 300)::VARCHAR ELSE 'abc' END AS s FROM range(100000)`,
+		`CREATE VIEW other AS SELECT range::INT AS id FROM range(50000)`,
+		`CREATE VIEW so AS SELECT range::INT AS k, (range % 10 = 1)::INT AS f FROM range(300)`,
+	}, ";\n") + ";"
+	statement := "SELECT count(*) AS n FROM other, bo, so WHERE other.id = bo.id AND CAST(bo.s AS INTEGER) = so.k AND so.f = 1"
+	job := func(implied bool) wireJob {
+		return wireJob{CopyDirs: []string{dir}, ViewsSQL: views, SQL: statement, ImpliedInFilters: implied, KeepJoinOrder: true,
+			JoinNDV: map[string]float64{"id": 50000}, SkipCommonSubplan: true, Threads: 1, MemoryLimit: "256MB", MaxRows: 1000, MaxResultBytes: 1 << 20}
+	}
+	if want := runJob(job(false), nil, os.Stderr); want.Error != nil {
+		t.Fatalf("as written: %+v", want.Error)
+	}
+	res := runJob(job(true), nil, os.Stderr)
+	if res.Error == nil || res.Error.Kind != errQuery || res.SemijoinFilters != 1 {
+		t.Fatalf("with the filter: %+v %d", res.Error, res.SemijoinFilters)
 	}
 }
 
