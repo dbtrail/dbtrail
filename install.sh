@@ -37,7 +37,7 @@ RELEASE_API="https://api.github.com/repos/dbtrail/dbtrail/releases/latest"
 HEALTH_URL="http://127.0.0.1:${PORT}/api/healthz"
 CONSOLE_URL="http://127.0.0.1:${PORT}"
 START_PAGE="https://www.dbtrail.com/docs/quickstart/"
-START_PG="https://www.dbtrail.com/docs/postgres/"
+START_PG="https://www.dbtrail.com/docs/postgresql/quickstart/"
 # The promise of the MySQL path (#2637); the README's header speaks to both
 # paths and has its own (#3319). test/installer pins both.
 PROMISE="Heavy MySQL queries, from minutes to seconds."

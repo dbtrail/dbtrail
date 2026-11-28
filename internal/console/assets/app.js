@@ -15263,7 +15263,7 @@ function buildConnect(servers, tokStatus, minted) {
 // MySQL port.
 const PG_CLIENTS_TITLE = "PostgreSQL clients";
 const PG_CLIENTS_SUB = "Read your copy from a PostgreSQL client, on the PostgreSQL port.";
-const PG_CLIENTS_DOCS = "guides/query-with-a-postgres-client";
+const PG_CLIENTS_DOCS = "postgresql/connect";
 const PG_MEMORY_RESTART = "That is SQL in this console. The PostgreSQL port takes this setting when the PostgreSQL router starts: after a change, restart it to apply it there. One started with its own memory (--sql-memory) keeps that one.";
 
 // sqlClientsNavName is what the sidebar and the command palette call the
@@ -18675,13 +18675,13 @@ function buildServerForm(offered, familyLine) {
     el("label", { class: "check" }, el("input", { type: "checkbox", name: "forward_capture", disabled: !mayWrite }), el("span", { text: PG_FORWARD_ASK })),
     mayWrite ? null : el("p", { class: "form-hint", text: "Changing it needs permission to change servers." }),
     el("p", { class: "form-hint", id: "pg-forward-hint", text: PG_FORWARD_HINT }),
-    docsMore("guides/query-with-a-postgres-client", "with-the-user-dbtrail-already-connects-with", "what the box changes"),
+    docsMore("postgresql/forwarding", "with-the-user-dbtrail-already-connects-with", "what the box changes"),
     el("button", { class: "form-adv-summary", type: "button", id: "route-own-open", text: "Advanced: use a separate forwarding user",
       onclick: () => { form.dataset.routeOwn = "1"; applyFlavor(form); form.elements.route_user.focus(); } })), "postgres"));
   mon.append(tagFlavor(el("div", { id: "route-extra" }), "mysql mariadb postgres"));
   mon.append(tagFlavor(el("p", { class: "form-hint", text: FORWARDING_HINT }), "mysql mariadb"));
   mon.append(tagFlavor(el("div", { class: "pg-forward" }, el("p", { class: "form-hint", text: FORWARDING_HINT_PG }),
-    docsMore("guides/query-with-a-postgres-client", "with-a-forwarding-user-of-its-own", "a forwarding user of its own")), "postgres-own"));
+    docsMore("postgresql/forwarding", "with-a-forwarding-user-of-its-own", "a forwarding user of its own")), "postgres-own"));
   mon.append(el("p", { class: "form-hint", text: "Leave the S3 fields blank for AWS. They apply to the Archive and Snapshots locations set on this server, for uploads and reads alike, not to the default Snapshots location DBTrail was started with. A bucket has one store and one pair of keys, so two servers sharing a bucket must agree. Clearing the access key removes both keys." }));
   // The source user is the #1 friction point — spell out the grant inline,
   // never behind a <details>. REPLICATION SLAVE/CLIENT drive the stream;
