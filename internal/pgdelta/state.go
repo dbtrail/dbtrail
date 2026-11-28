@@ -46,8 +46,15 @@ func StateSQLTyped(base string, dead, rows []string, newReplace string) string {
 	var b strings.Builder
 	b.WriteString("SELECT bintrail_b.* EXCLUDE (file_row_number) FROM read_parquet(" + file(base) + ", file_row_number=true" + noHive + ") AS bintrail_b")
 	if len(dead) > 0 {
-		b.WriteString(" WHERE NOT EXISTS (SELECT 1 FROM read_parquet(" + list(dead) + noHive + ") AS bintrail_d" +
-			` WHERE bintrail_d."` + baseline.TableDeltaPosColumn + `" = bintrail_b.file_row_number)`)
+		// A join, not NOT EXISTS: over a base that stores columns typed
+		// (#3315) a filter reaches the base's read, and the engine then
+		// planned NOT EXISTS as a grouping of every row number of the base
+		// before the join (a DELIM join), which on 60,000,000 rows made a
+		// report slower than over text. The same rows either way: a row
+		// number named twice takes its row away once, and one past the
+		// base's last row takes nothing.
+		b.WriteString(" ANTI JOIN read_parquet(" + list(dead) + noHive + ") AS bintrail_d" +
+			` ON bintrail_d."` + baseline.TableDeltaPosColumn + `" = bintrail_b.file_row_number`)
 	}
 	if len(rows) > 0 {
 		src := "read_parquet(" + list(rows) + ", union_by_name=true" + noHive + ")"
