@@ -12,7 +12,7 @@ import (
 const pgPromise = "Heavy PostgreSQL reports, on a copy of your tables."
 
 // The start page of the PostgreSQL path.
-const pgStartPage = "https://www.dbtrail.com/docs/postgres/"
+const pgStartPage = "https://www.dbtrail.com/docs/postgresql/quickstart/"
 
 // otherDatabaseRE finds a database other than PostgreSQL named in the
 // installer's own text. People who come for PostgreSQL leave when its
