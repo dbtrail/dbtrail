@@ -665,10 +665,15 @@ func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, ro
 		case err == nil:
 			written = true
 		case isPGNotTyped(err):
-			slog.Warn("a PostgreSQL table holds a value a column the snapshot stores as its type has no single spelling for; it is folded with every column as text", "file", base)
+			slog.Warn("a PostgreSQL table holds a value a column the snapshot stores as its type has no single spelling for; it is folded with every column as text", "file", base, "error", err)
 			os.Remove(tmp)
+		case ctx.Err() != nil:
+			return fail(ctx.Err())
 		default:
-			return fail(fmt.Errorf("fold the delta into its file: %w", localWriteErr(err)))
+			// The text fold is what this did before: written as text,
+			// and the log says why.
+			slog.Warn("a PostgreSQL table could not be folded with its typed columns; it is folded with every column as text", "file", base, "error", err)
+			os.Remove(tmp)
 		}
 	}
 	if !written {

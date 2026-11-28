@@ -27,8 +27,11 @@ const PGNotTypedMark = "bintrail: a value that is not stored typed"
 // The two refusals before it are of text the cast reads back the same and
 // the copy does not read (its views refuse them): 24:00:00, and a date
 // before the common era.
+//
+// The error names the column (q), never its value: a row's contents do not
+// go into a log.
 func PGTypedFromTextSQL(q, as string) string {
-	notTyped := "error('" + PGNotTypedMark + "')"
+	notTyped := "error(" + sqlQuoteLiteral(PGNotTypedMark+": column "+q) + ")"
 	var refuse string
 	switch kind, _ := pgTypedKindOf(as); kind {
 	case pgKindDate, pgKindTimestamp, pgKindTimestamptz:

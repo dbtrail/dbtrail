@@ -157,7 +157,7 @@ func pgRetypeFile(ctx context.Context, path, shape string, tuning duckdbutil.Tun
 	q := fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s'%s%s)", pgTypedFoldSQL(src, typed), pgSQLLit(tmp), ParquetWriterCompression, pgTypedParquetOptions, pgKVMetadata(md))
 	if _, err := duck.ExecContext(ctx, q); err != nil {
 		if isPGNotTyped(err) {
-			slog.Warn("a PostgreSQL table holds a value a column the snapshot stores as its type has no single spelling for; it is written with every column as text", "path", path)
+			slog.Warn("a PostgreSQL table holds a value a column the snapshot stores as its type has no single spelling for; it is written with every column as text", "path", path, "error", err)
 			return false, nil
 		}
 		return false, fmt.Errorf("write the table with its typed columns: %w", localWriteErr(err))

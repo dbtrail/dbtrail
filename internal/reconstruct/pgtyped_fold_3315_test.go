@@ -304,7 +304,6 @@ func TestPGFoldWritesTyped(t *testing.T) {
 		t.Fatalf("the text fold reads otherwise:\n%s", strings.Join(got, "\n"))
 	}
 
-
 	// After the fold: the key index over the typed file finds every key at
 	// the row the file holds it at, which a read of its key columns finds.
 	// (The order a fold writes its rows in is the engine's, typed or not:
@@ -491,6 +490,12 @@ func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 		if err != nil || len(at) != 2 {
 			t.Errorf("%s: positions %v, %v", name, at, err)
 		}
+		for key, row := range at {
+			var id string
+			if err := duck.QueryRow("SELECT "+baseline.PGTextSQL("id")+" FROM read_parquet('"+p+"', file_row_number=true) WHERE file_row_number = ?", row).Scan(&id); err != nil || id != key {
+				t.Errorf("%s: key %s at row %d, which holds %q (%v)", name, key, row, id, err)
+			}
+		}
 	}
 	// A change no typed column holds: the table is written as text.
 	odd := run(true, changes("24:00:00"))
@@ -527,6 +532,26 @@ func TestPGRetypeFileReadsItsOwnFile(t *testing.T) {
 	}
 	if _, ok := footerKey(t, duck, pgdelta.GlobLiteral(orders), baseline.MetaKeyPGTypedColumns); ok {
 		t.Fatal("orders was written too")
+	}
+}
+
+// A file whose footer records another shape than the fold's is refused,
+// and left as it is: the merge then publishes it as text.
+func TestPGRetypeFileRefusesAnotherShape(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "public", "orders.parquet")
+	writeFoldBase(t, path, false, foldRows())
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := foldRel
+	other.OID++
+	shape, _ := other.Encode()
+	if ok, err := pgRetypeFile(context.Background(), path, shape, duckdbutil.Tuning{}); err == nil || ok {
+		t.Fatalf("another shape: %v %v", ok, err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatal("the refused file was changed")
 	}
 }
 

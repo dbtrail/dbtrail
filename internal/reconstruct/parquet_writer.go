@@ -311,6 +311,9 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		// file. The text file is whole and right: if writing it typed
 		// fails, it is published as it is, and the log says why.
 		if _, err := pgRetypeFile(ctx, path, in.SourceBaseline.Metadata.PGRelation, in.DuckDBTuning); err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			slog.Warn("a PostgreSQL table could not be written with its typed columns; it is published with every column as text",
 				"schema", in.Schema, "table", in.Table, "error", err)
 		}

@@ -58,7 +58,7 @@ func pgTypedFromTextUnder(t *testing.T, zone string) {
 			var typ string
 			gerr := db.QueryRow("SELECT "+baseline.PGTextSQL("g")+", typeof(g) FROM (SELECT "+expr+" AS g FROM (SELECT "+sqlString(raw)+"::VARCHAR AS v))").Scan(&text, &typ)
 			if werr != nil {
-				if gerr == nil || !strings.Contains(gerr.Error(), baseline.PGNotTypedMark) {
+				if gerr == nil || !strings.Contains(gerr.Error(), baseline.PGNotTypedMark+`: column "v"`) {
 					t.Errorf("%s %q: the writer leaves it to text and the fold reads it: %v %v", as, raw, text, gerr)
 				}
 				continue
@@ -71,7 +71,7 @@ func pgTypedFromTextUnder(t *testing.T, zone string) {
 				t.Errorf("%s %q: the fold reads it as %s %v", as, raw, typ, text)
 			}
 			var same bool
-			if err := db.QueryRow("SELECT v IS NOT DISTINCT FROM (" + strings.ReplaceAll(expr, `"v"`, sqlString(raw)+"::VARCHAR") + ") FROM read_parquet('" + path + "')").Scan(&same); err != nil || !same {
+			if err := db.QueryRow("SELECT v IS NOT DISTINCT FROM (" + baseline.PGTypedFromTextSQL("("+sqlString(raw)+"::VARCHAR)", as) + ") FROM read_parquet('" + path + "')").Scan(&same); err != nil || !same {
 				t.Errorf("%s %q: the fold's value is not the writer's (%v)", as, raw, err)
 			}
 		}
