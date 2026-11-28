@@ -224,7 +224,7 @@ func CheckPGTypedColumns(rel PGRelation, typed map[string]string) error {
 func PGTextSQL(q string) string {
 	return "CASE typeof(" + q + ")" +
 		" WHEN 'BOOLEAN' THEN CASE CAST(" + q + " AS BOOLEAN) WHEN true THEN 't' WHEN false THEN 'f' END" +
-		" WHEN 'TIMESTAMP WITH TIME ZONE' THEN CASE WHEN CAST(" + q + " AS VARCHAR) IN ('infinity', '-infinity') THEN CAST(" + q + " AS VARCHAR)" +
+		" WHEN 'TIMESTAMP WITH TIME ZONE' THEN CASE WHEN CAST(" + q + " AS TIMESTAMPTZ) IN ('infinity'::TIMESTAMPTZ, '-infinity'::TIMESTAMPTZ) THEN CAST(" + q + " AS VARCHAR)" +
 		" ELSE CAST(make_timestamp(epoch_us(CAST(" + q + " AS TIMESTAMPTZ))) AS VARCHAR) || '+00' END" +
 		" ELSE CAST(" + q + " AS VARCHAR) END"
 }
@@ -749,8 +749,7 @@ func allDigits(s string) bool {
 }
 
 // pgTypedText is a stored value back as PostgreSQL's text: what the file's
-// reader gets with CAST(column AS VARCHAR), written here for the writer's own
-// tests.
+// reader gets with PGTextSQL, written here for the writer's own tests.
 func pgTypedText(kind pgTypedKind, scale int, v parquet.Value) string {
 	switch kind {
 	case pgKindInt16, pgKindInt32:

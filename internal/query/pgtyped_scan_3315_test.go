@@ -53,6 +53,28 @@ func TestPGScanSourceReadsTypedFilesAsText(t *testing.T) {
 			t.Fatalf("%v: %s %s", tc.md, id, typ)
 		}
 	}
+	// A stored boolean and timestamptz read as PostgreSQL wrote them, under
+	// a session zone that is not UTC.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("SET TimeZone = 'America/Bogota'"); err != nil {
+		t.Fatal(err)
+	}
+	typedPath := filepath.Join(t.TempDir(), "typed.parquet")
+	if _, err := db.Exec("COPY (SELECT '1' AS id, true AS b, TIMESTAMPTZ '1880-01-01 00:00:00+00' AS z, 'infinity'::TIMESTAMPTZ AS i) TO '" + typedPath +
+		"' (FORMAT PARQUET, KV_METADATA {'" + pgTypedColumnsKey + "': '{\"v\":2,\"columns\":{\"b\":\"BOOLEAN\",\"z\":\"TIMESTAMPTZ\",\"i\":\"TIMESTAMPTZ\"}}'})"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := pgScanSource(context.Background(), db, "'"+typedPath+"'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b, z, inf string
+	if err := db.QueryRow("SELECT b, z, i FROM "+src).Scan(&b, &z, &inf); err != nil {
+		t.Fatal(err)
+	}
+	if b != "t" || z != "1880-01-01 00:00:00+00" || inf != "infinity" {
+		t.Fatalf("read %q %q %q", b, z, inf)
+	}
 	// A list of another version is refused, never read through the cast.
 	if _, err := pgScanSource(context.Background(), db, "'"+write(map[string]string{pgTypedColumnsKey: `{"v":3,"columns":{"n":"INTEGER"}}`})+"'"); err == nil {
 		t.Fatal("a list of another version was read")

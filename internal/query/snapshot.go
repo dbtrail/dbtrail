@@ -344,7 +344,7 @@ const pgTypedColumnsKey = "bintrail.pg_typed_columns"
 // typed. A test holds the two equal.
 const pgAllTextSQL = "CASE typeof(COLUMNS(*))" +
 	" WHEN 'BOOLEAN' THEN CASE CAST(COLUMNS(*) AS BOOLEAN) WHEN true THEN 't' WHEN false THEN 'f' END" +
-	" WHEN 'TIMESTAMP WITH TIME ZONE' THEN CASE WHEN CAST(COLUMNS(*) AS VARCHAR) IN ('infinity', '-infinity') THEN CAST(COLUMNS(*) AS VARCHAR)" +
+	" WHEN 'TIMESTAMP WITH TIME ZONE' THEN CASE WHEN CAST(COLUMNS(*) AS TIMESTAMPTZ) IN ('infinity'::TIMESTAMPTZ, '-infinity'::TIMESTAMPTZ) THEN CAST(COLUMNS(*) AS VARCHAR)" +
 	" ELSE CAST(make_timestamp(epoch_us(CAST(COLUMNS(*) AS TIMESTAMPTZ))) AS VARCHAR) || '+00' END" +
 	" ELSE CAST(COLUMNS(*) AS VARCHAR) END"
 

@@ -180,9 +180,9 @@ func writePGCastNote(b *strings.Builder, in Input) {
 		b.WriteString("-- statement that reads it. Columns of any other type stay text and are named\n")
 		b.WriteString("-- below.\n")
 		if pgAnyStored(in) {
-			b.WriteString("-- Some files store whole number, oid, date, uuid, numeric, boolean, timestamp\n")
-			b.WriteString("-- and time columns as their type instead of as text; the views read those as\n")
-			b.WriteString("-- they are, with the same types and the same values.\n")
+			b.WriteString("-- Some files store whole number, oid, date, uuid, numeric, boolean, timestamp,\n")
+			b.WriteString("-- timestamptz and time columns as their type instead of as text; the views\n")
+			b.WriteString("-- read those as they are, with the same types and the same values.\n")
 		}
 		return
 	}
