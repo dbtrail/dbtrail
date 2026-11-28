@@ -139,7 +139,7 @@ func addPGRouterFlags(cmd *cobra.Command) {
 	f.String("mcp-token-file", "", "Path to the managed MCP token file, when it is not the default: for the same reason as --auth-file. Env BINTRAIL_CONSOLE_MCP_TOKEN_FILE.")
 	f.String("sql-memory", "", "Memory each statement on the copy may use, e.g. 4GB; default 2GB, at least 512MB. Unset, the memory saved in the web interface is used, read when this starts. Env BINTRAIL_CONSOLE_SQL_MEMORY.")
 	f.Int("workers", defaultPGRouterWorkers, fmt.Sprintf("How many statements run on the copy at once, 1 to %d. The rest wait their turn. Env BINTRAIL_PG_ROUTER_WORKERS.", maxPGRouterWorkers))
-	f.String("threads", pgRouterThreadsAuto, fmt.Sprintf("How many threads each statement may use, 1 to %d, or auto: the vCPUs this process may use (its container's CPU limit included) shared among the statements that can run at once (--workers plus the one kept for short statements), rounded up; empty is auto too. Env BINTRAIL_PG_ROUTER_THREADS.", maxPGRouterThreads))
+	f.String("threads", pgRouterThreadsAuto, fmt.Sprintf("How many threads each statement may use, 1 to %d, or auto: the vCPUs this process may use (its container's CPU limit included) shared among the --workers, rounded up, with the same for the one kept for short statements; empty is auto too. Env BINTRAIL_PG_ROUTER_THREADS.", maxPGRouterThreads))
 	f.Int("max-connections", defaultPGRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with an error. Env BINTRAIL_PG_ROUTER_MAX_CONNECTIONS.", maxPGRouterMaxConns))
 	f.Int("max-source-connections", defaultPGRouterMaxSourceConns, fmt.Sprintf("How many connections to the servers' own PostgreSQL this process holds at once, across every server, 1 to %d. A client holds one while a statement the source answers, or its transaction block, runs there; past the limit, the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused with an error (53300). Env BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS.", maxPGRouterMaxSourceConns))
 	f.String("status-addr", "", "Address to serve the port's status on (host:port, e.g. 127.0.0.1:9092): /status, as JSON, says per server which side answered each statement and why, and /metrics this process's Prometheus metrics. Empty: none. It asks for no password. Env BINTRAIL_PG_ROUTER_STATUS_ADDR.")
@@ -239,7 +239,10 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 	if st.Workers, err = num("workers", "BINTRAIL_PG_ROUTER_WORKERS", 1, maxPGRouterWorkers, "how many statements run on the copy at once"); err != nil {
 		return st, err
 	}
-	threadsFlag, _ := f.GetString("threads")
+	threadsFlag, err := f.GetString("threads")
+	if err != nil {
+		return st, err
+	}
 	if st.Threads, st.ThreadsVCPUs, err = pgRouterThreadsFrom(threadsFlag, f.Changed("threads"), "BINTRAIL_PG_ROUTER_THREADS", st.Workers); err != nil {
 		return st, err
 	}

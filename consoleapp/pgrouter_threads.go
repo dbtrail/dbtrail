@@ -14,8 +14,18 @@ const pgRouterThreadsAuto = "auto"
 
 // pgAutoThreads is how many threads each statement on the copy gets when the
 // operator did not set them: the vCPUs this process may use shared among the
-// statements that can run at once (slots: --workers plus the one kept for
-// short statements), rounded up, from 1 to maxPGRouterThreads.
+// --workers, rounded up, from 1 to maxPGRouterThreads. The worker kept for
+// short statements (pgCopySlots) gets the same number and is not counted.
+//
+// Not counted because it is almost never busy: it holds a statement whose plan
+// reads one table and joins nothing, which ends in milliseconds. Counting it
+// (vCPUs over --workers + 1, the rule of v0.153.0) left a vCPU's worth idle
+// on every machine: with --workers 2 on 8 vCPUs and the reports of a
+// CH-benCHmark load running all the time, 3 threads each kept 6 of the 8 busy,
+// the machine stayed 31 % idle, and the median report took 4.7 s instead of
+// the 3.8 s it took at 4. When the kept worker does run beside the reports,
+// the vCPUs are a little over-subscribed, which cost nothing measurable (12
+// threads on 8 vCPUs); falling short did.
 //
 // vCPUs, not physical cores, and rounded up: on Intel with two hyperthreads
 // per core, 3 reports at once ran 72.8 a minute at 6 threads each on 16
@@ -24,9 +34,15 @@ const pgRouterThreadsAuto = "auto"
 // The workers run below the router's CPU priority (BINTRAIL_SQL_WORKER_NICE),
 // which is what keeps the short statements it passes on from waiting behind
 // them, so filling every vCPU is safe.
-func pgAutoThreads(vcpus, slots int) int {
-	vcpus, slots = max(vcpus, 1), max(slots, 1)
-	return min(max((vcpus+slots-1)/slots, 1), maxPGRouterThreads)
+func pgAutoThreads(vcpus, workers int) int {
+	return min(pgAutoThreadsUncapped(vcpus, workers), maxPGRouterThreads)
+}
+
+// pgAutoThreadsUncapped is pgAutoThreads before the ceiling, which the
+// start-up words compare with it to say when the ceiling cut the value.
+func pgAutoThreadsUncapped(vcpus, workers int) int {
+	vcpus, workers = max(vcpus, 1), max(workers, 1)
+	return max((vcpus+workers-1)/workers, 1)
 }
 
 // pgRouterVCPUs is what pgAutoThreads divides: GOMAXPROCS, which the Go
@@ -42,7 +58,7 @@ var pgRouterVCPUs = func() int { return runtime.GOMAXPROCS(0) }
 // pgRouterThreadsFrom reads --threads, or the variable env
 // (BINTRAIL_PG_ROUTER_THREADS) when the flag was not given: auto (the
 // default; also empty, in any case and with spaces) works them out for
-// workers statements at once (pgAutoThreads) from vcpus, which it returns;
+// workers (pgAutoThreads) from vcpus, which it returns;
 // a whole number from 1 to maxPGRouterThreads is used exactly as it is, read
 // as each source always read it (the flag as Go's integer flags do, so 010
 // is 8; the variable in base 10). vcpus is 0 when the number was given.
@@ -56,7 +72,7 @@ func pgRouterThreadsFrom(flagValue string, flagChanged bool, env string, workers
 	v := strings.TrimSpace(raw)
 	if v == "" || strings.EqualFold(v, pgRouterThreadsAuto) {
 		vcpus = pgRouterVCPUs()
-		return pgAutoThreads(vcpus, pgCopySlots(workers)), vcpus, nil
+		return pgAutoThreads(vcpus, workers), vcpus, nil
 	}
 	const what = "how many threads each statement may use"
 	var n int64
@@ -81,9 +97,9 @@ func pgRouterThreadsFrom(flagValue string, flagChanged bool, env string, workers
 }
 
 // pgRouterThreadsWords says how the threads were set, for the start-up lines:
-// "3 threads (auto: 8 vCPUs over 3 statements at once)", with ", at most 16"
-// when the ceiling cut it and GOMAXPROCS named when the environment set it,
-// or "4 threads".
+// "4 threads (auto at start: 8 vCPUs over 2 workers; the one kept for short
+// statements uses as many)", with ", at most 16" when the ceiling cut it and
+// GOMAXPROCS named when the environment set it, or "4 threads".
 func pgRouterThreadsWords(st pgRouterSettings) string {
 	if !st.ThreadsAuto {
 		return countOfThreads(st.Threads)
@@ -97,9 +113,14 @@ func pgRouterThreadsWords(st pgRouterSettings) string {
 	if g, err := strconv.Atoi(os.Getenv("GOMAXPROCS")); err == nil && g > 0 && g == st.ThreadsVCPUs {
 		cpus = fmt.Sprintf("GOMAXPROCS=%d", g)
 	}
+	workers := max(st.Workers, 1)
 	capped := ""
-	if slots := pgCopySlots(st.Workers); (st.ThreadsVCPUs+slots-1)/slots > maxPGRouterThreads {
+	if pgAutoThreadsUncapped(st.ThreadsVCPUs, workers) > maxPGRouterThreads {
 		capped = fmt.Sprintf(", at most %d", maxPGRouterThreads)
 	}
-	return fmt.Sprintf("%s (auto at start: %s over %s at once, the workers and the one kept for short statements%s)", countOfThreads(st.Threads), cpus, countOfStatements(pgCopySlots(st.Workers)), capped)
+	ofWorkers := fmt.Sprintf("%d workers", workers)
+	if workers == 1 {
+		ofWorkers = "1 worker"
+	}
+	return fmt.Sprintf("%s (auto at start: %s over %s%s; the one kept for short statements uses as many)", countOfThreads(st.Threads), cpus, ofWorkers, capped)
 }
