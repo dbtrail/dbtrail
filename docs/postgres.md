@@ -2505,7 +2505,7 @@ written (the join check's, or one the port remembers for the shape) the
 large table is read through a subquery in its place of the `FROM`. It is
 added after the join check picks the order, and the check judges the new
 plan before it runs. On a frozen copy of 200 warehouses (DuckDB 1.5.6, 3
-threads) CH-benCHmark Q9 went from 14.3 to 6.9 s of CPU, Q5 from 14.4 to 9.4
+threads) CH-benCHmark Q9 went from 14.1 to 6.9 s of CPU, Q5 from 14.4 to 9.4
 s and Q21 from 14.6 to 11.7 s, with the same answers. Left as it is: a
 statement with an explicit `JOIN`, a subquery in `FROM`, `WITH`, an `OR`
 among the conditions of its `WHERE`, `*`, a placeholder or `random()`; a

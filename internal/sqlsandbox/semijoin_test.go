@@ -277,7 +277,7 @@ func TestSemijoinFilters_dangerousCountIsNotRun(t *testing.T) {
 	calls := 0
 	danger := func([]byte) (string, error) { calls++; return "made up", nil }
 	got := semijoinFilters(ctx, conn, sjQ9, false, sessionTableFacts(ctx, conn), danger)
-	if got.text != sjQ9 || got.added != 0 || got.note != "" || calls != 1 {
+	if got.text != sjQ9 || got.added != 0 || got.note != "" || got.leftOut != semijoinLeftOutCount || calls != 1 {
 		t.Fatalf("got %+v after %d plans judged", got, calls)
 	}
 }
@@ -296,6 +296,11 @@ func TestCheckSemijoins_panicKeepsTheStatement(t *testing.T) {
 	got := checkSemijoins(ctx, conn, sjQ21, map[string]float64{"s_i_id": 500}, true, true)
 	if got.text != sjQ21 || got.added != 0 || !strings.HasPrefix(got.note, semijoinFailedNote) || got.err != nil {
 		t.Fatalf("got %+v", got)
+	}
+	// Where it stopped, in this package's code (the made-up joinDanger of
+	// this test is in semijoin_test.go).
+	if !strings.Contains(got.note, "semijoin_test.go:") {
+		t.Errorf("note %q does not say where", got.note)
 	}
 	var off string
 	if err := conn.QueryRowContext(ctx, "SELECT current_setting('disabled_optimizers')").Scan(&off); err != nil {

@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -26,8 +30,8 @@ import (
 //
 //	Q9:  ... AND ol_i_id IN (SELECT i_id FROM item WHERE i_data LIKE '%bb')
 //
-// On a copy of 200 warehouses (DuckDB 1.5.6, 3 threads) Q9 went from 14.3
-// to 6.9 s of CPU, Q5 from 14.5 to 9.5 s and Q21 from 14.7 to 11.7 s, with
+// On a copy of 200 warehouses (DuckDB 1.5.6, 3 threads) Q9 went from 14.1
+// to 6.9 s of CPU, Q5 from 14.4 to 9.4 s and Q21 from 14.6 to 11.7 s, with
 // the same answers.
 //
 // The filter is implied: in a FROM of cross products every condition of
@@ -121,8 +125,13 @@ type semijoinRewrite struct {
 // check found dangerous with the filters.
 const semijoinLeftOutDanger = "with them a join is estimated far past its inputs"
 
-// semijoinCountTimeout bounds the count of a small side (semijoinFilters),
-// which runs before the statement and is not the statement's.
+// semijoinLeftOutCount is semijoinRewrite.leftOut when every filter was
+// dropped because the plan of its count was found dangerous.
+const semijoinLeftOutCount = "the count of a small side is estimated far past its inputs"
+
+// semijoinCountTimeout bounds all the counts of small sides of one
+// statement together (semijoinFilters): they run before the statement and
+// are not the statement's.
 const semijoinCountTimeout = 10 * time.Second
 
 // sjCond is what the rule reads of one condition of the WHERE: the FROM
@@ -517,6 +526,11 @@ func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixe
 	// The filters, by the large table each one filters.
 	adds := map[int][]any{}
 	var order []int
+	// One time bound for all the counts, and each count once.
+	cctx, cancel := context.WithTimeout(ctx, semijoinCountTimeout)
+	defer cancel()
+	counted := map[string]int64{}
+	dangerousCounts := 0
 	for _, p := range picks {
 		cmp := conjuncts[p.cond].(map[string]any)
 		bigSide, smallSide := cmp["left"], cmp["right"]
@@ -547,23 +561,27 @@ func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixe
 		}
 		// The count runs before the statement: judged first as the join
 		// check judges a statement, and bounded in time.
-		if danger != nil {
-			plan, err := explainJSON(ctx, conn, text)
-			if err != nil {
-				return failed("the count of the small side could not be planned")
+		count, seen := counted[text]
+		if !seen {
+			if danger != nil {
+				plan, err := explainJSON(ctx, conn, text)
+				if err != nil {
+					return failed("the count of the small side could not be planned")
+				}
+				if d, err := danger(plan); err != nil {
+					return failed("the plan of the count of the small side could not be read")
+				} else if d != "" {
+					dangerousCounts++
+					continue
+				}
 			}
-			if d, err := danger(plan); err != nil {
-				return failed("the plan of the count of the small side could not be read")
-			} else if d != "" {
-				continue
+			if err := conn.QueryRowContext(cctx, text).Scan(&count); err != nil {
+				if cctx.Err() != nil {
+					return failed("the counts of the small sides took longer than " + semijoinCountTimeout.String())
+				}
+				return failed("the small side could not be counted")
 			}
-		}
-		var count int64
-		cctx, cancel := context.WithTimeout(ctx, semijoinCountTimeout)
-		err := conn.QueryRowContext(cctx, text).Scan(&count)
-		cancel()
-		if err != nil {
-			return failed("the small side could not be counted")
+			counted[text] = count
 		}
 		if float64(count)*2 > rows[p.small] {
 			continue
@@ -584,6 +602,9 @@ func semijoinFilters(ctx context.Context, conn *sql.Conn, statement string, fixe
 		added += len(adds[b])
 	}
 	if added == 0 {
+		if dangerousCounts > 0 {
+			keep.leftOut = semijoinLeftOutCount
+		}
 		return keep
 	}
 	if fixed {
@@ -664,7 +685,7 @@ func checkSemijoins(ctx context.Context, conn *sql.Conn, statement string, ndv m
 		// statement runs as it came, in the order picked.
 		defer func() {
 			if r := recover(); r != nil {
-				rw = failed(fmt.Sprintf("the rewrite stopped (%T)", r))
+				rw = failed(fmt.Sprintf("the rewrite stopped (%T at %s)", r, panicSite()))
 			}
 		}()
 		return semijoinFilters(ctx, conn, statement, fixed, sessionTableFacts(ctx, conn),
@@ -691,6 +712,23 @@ func checkSemijoins(ctx context.Context, conn *sql.Conn, statement string, ndv m
 		return semijoinRewrite{text: statement, leftOut: semijoinLeftOutDanger}
 	}
 	return rw
+}
+
+// panicSite is the file and line of this package's code where the panic
+// being recovered was raised: fixed text, nothing of the statement.
+func panicSite() string {
+	pc := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(3, pc)])
+	for {
+		f, more := frames.Next()
+		if strings.Contains(f.Function, "/internal/sqlsandbox.") && !strings.Contains(f.Function, "panicSite") &&
+			!strings.Contains(f.Function, "checkSemijoins.func") {
+			return filepath.Base(f.File) + ":" + strconv.Itoa(f.Line)
+		}
+		if !more {
+			return "unknown"
+		}
+	}
 }
 
 // logSemijoinFilters says what the rule did with out's statement: a
