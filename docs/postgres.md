@@ -2489,6 +2489,32 @@ list, a `CASE`, `HAVING` or the `ON` of an outer join. Only the copy's text
 changes; the source, the client and the audit record keep the statement as
 written.
 
+**A large table joined to a filtered small one gets the filter the join
+implies.** When a statement of tables listed with commas joins a large table
+to a small one that a literal filters, for example `order_line` to `item`
+with `i_data LIKE '%bb'`, the copy runs it with
+`ol_i_id IN (SELECT i_id FROM item WHERE i_data LIKE '%bb')` added for the
+large table, so the large table is cut as it is read instead of at the last
+join. A table counts as small when the copy estimates it at 1% of the
+largest table's rows or less; the small tables the conditions join among
+themselves count as one group, with all their own conditions (Q21's
+`supplier` and `nation`). The filter is added only when both sides of the
+join are numbers and the group keeps at most half of the small table's
+rows. In the copy's own join order it is added to the `WHERE`; in the order
+written (the join check's, or one the port remembers for the shape) the
+large table is read through a subquery in its place of the `FROM`. It is
+added after the join check picks the order, and the check judges the new
+plan before it runs. On a frozen copy of 200 warehouses (DuckDB 1.5.6, 3
+threads) CH-benCHmark Q9 went from 14.3 to 6.9 s of CPU, Q5 from 14.4 to 9.4
+s and Q21 from 14.6 to 11.7 s, with the same answers. Left as it is: a
+statement with an explicit `JOIN`, a subquery in `FROM`, `WITH`, an `OR`
+among the conditions of its `WHERE`, `*`, a placeholder or `random()`; a
+join on text or dates; a small side whose filter holds a subquery. The
+filter computes the large table's side of the join on rows the join would
+not have reached, so an expression that fails on one of them (an integer
+overflow, a cast of text) makes the copy fail the statement, and the port
+sends it to the source, as for any statement the copy does not answer.
+
 **A statement that runs out of memory on the copy is tried once more in the
 order written.** When the copy's engine fails a statement with its
 `Out of Memory Error` in its own join order, the port runs it again on the
