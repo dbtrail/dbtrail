@@ -218,8 +218,8 @@ func TestDrain_aConnectionBeforeLoginIsClosedAtOnce(t *testing.T) {
 	if _, err := c.Read(make([]byte, 1)); err == nil {
 		t.Error("the connection that never logged in is still open after the shutdown")
 	}
-	if strings.Contains(logs.String(), "told so") {
-		t.Errorf("a connection that never logged in was counted as told:\n%s", logs.String())
+	if l := logs.String(); !strings.Contains(l, "told=0") || !strings.Contains(l, "closed_before_login=1") {
+		t.Errorf("the connection that never logged in is not counted apart, as closed before its login:\n%s", l)
 	}
 }
 
@@ -312,8 +312,10 @@ func TestDrain_aStatementThatIgnoresTheCutIsClosedAndWarned(t *testing.T) {
 	if l := logs.String(); !strings.Contains(l, "user=app") || !strings.Contains(l, "database=orders") {
 		t.Errorf("the warning does not name the connection:\n%s", l)
 	}
-	<-stopped
+	// The statement is let go now: the port's Serve waits for its
+	// connection's goroutine, which the statement still holds.
 	free()
+	<-stopped
 	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "closed_without_a_word=1") {
 		t.Errorf("the shutdown's line is not a warning counting the connection closed without a word:\n%s", l)
 	}
