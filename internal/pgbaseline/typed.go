@@ -1,10 +1,7 @@
 package pgbaseline
 
 import (
-	"log/slog"
 	"os"
-	"strings"
-	"sync"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 )
@@ -19,20 +16,6 @@ func typedColumnsOf(t tableInfo) map[string]string {
 	return baseline.PGTypedColumns(baseline.PGRelation{OID: t.OID, Columns: t.Shape, PrimaryKey: t.PrimaryKey})
 }
 
-var typedCopyWarn sync.Once
-
-// typedCopyOn reads BINTRAIL_PG_TYPED_COPY: on unless 0, false, no or off.
-// Another value keeps it on, with one warning.
-func typedCopyOn(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "0", "false", "no", "off":
-		return false
-	case "", "1", "true", "yes", "on":
-		return true
-	}
-	typedCopyWarn.Do(func() {
-		slog.Warn("pgbaseline: "+baseline.PGTypedDisableEnv+" is not one of 0, false, no, off, 1, true, yes or on; snapshots store columns as their type, as by default",
-			"value", raw)
-	})
-	return true
-}
+// typedCopyOn reads BINTRAIL_PG_TYPED_COPY: baseline.PGTypedCopyOn, which a
+// fold reads too.
+func typedCopyOn(raw string) bool { return baseline.PGTypedCopyOn(raw) }

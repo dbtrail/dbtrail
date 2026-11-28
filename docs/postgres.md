@@ -3581,8 +3581,11 @@ the setting a snapshot is taken with, whatever time zone the session that
 reads the file is in.
 
 A snapshot can hold tables of both kinds, and old snapshots, written as
-text, read as before. A table that a refresh writes again in full is written
-as text. Setting `BINTRAIL_PG_TYPED_COPY=0` (or `false`, `no`, `off`) stores
+text, read as before. A table that a refresh writes again in full, from its
+file and the changes since, is written with the same columns typed and by
+the same rules as a new snapshot of it, whether the file it starts from was
+text or typed: it is text only if a value in it would not read back as the
+same text, or with `BINTRAIL_PG_TYPED_COPY=0`. Setting `BINTRAIL_PG_TYPED_COPY=0` (or `false`, `no`, `off`) stores
 every column as text.
 
 Only this version and later read such a file as before. After upgrading,

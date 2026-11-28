@@ -305,6 +305,16 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("close snapshot writer for %s.%s: %w", in.Schema, in.Table, err)
 	}
+	if in.PG {
+		// The columns a snapshot of the table stores as their type, so a
+		// fold keeps them (#3315), before the key index is tied to the
+		// file. The text file is whole and right: if writing it typed
+		// fails, it is published as it is, and the log says why.
+		if _, err := pgRetypeFile(ctx, path, in.SourceBaseline.Metadata.PGRelation, in.DuckDBTuning); err != nil {
+			slog.Warn("a PostgreSQL table could not be written with its typed columns; it is published with every column as text",
+				"schema", in.Schema, "table", in.Table, "error", err)
+		}
+	}
 	rep.Files = []string{filepath.Join(in.Schema, in.Table+".parquet")}
 	rep.RowsWritten = w.Rows()
 	// The key index beside the published file (#2496): an accelerator for
