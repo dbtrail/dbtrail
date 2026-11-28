@@ -66,6 +66,16 @@ func TestCorrectRows_aJoinOverAUnion(t *testing.T) {
 		// One input with no estimate: what DuckDB took the UNION to be is not
 		// known, and the join's own estimate stands in, as before.
 		{"one input has none", join("220", unionPlanNode("UNION", "", "", deadRows(), read(""))), 5000},
+		// An estimate of 0 is no estimate (the order written gives a bare file
+		// read 0): the same.
+		{"one input estimated at 0", join("220", unionPlanNode("UNION", "", "", deadRows(), read("0"))), 5000},
+		// Both inputs UNIONs: the join is raised by the most either was, as
+		// any node is (5,100 / 1,100 each).
+		{"both inputs", unionPlanNode("HASH_JOIN", "INNER", "300",
+			unionPlanNode("UNION", "", "", deadRows(), read("100")), unionPlanNode("UNION", "", "", deadRows(), read("100"))), 300 * 5100.0 / 1100},
+		// A node of two inputs that is not a join (a materialized CTE) keeps
+		// the rule of one input.
+		{"not a join", unionPlanNode("CTE", "", "220", unionPlanNode("UNION", "", "", deadRows(), read("100")), read("50")), 5100},
 		// A UNION inside a UNION: DuckDB's is the sum of the sums.
 		{"nested", join("300", unionPlanNode("UNION", "", "", unionPlanNode("UNION", "", "", deadRows(), read("100")), read("400"))), 300 * 5500.0 / 1500},
 		// A UNION of one input is that input.
