@@ -27,6 +27,8 @@ const (
 	typedTbl    = "pgbaseline_it_typed_3315"
 	typedTblBC  = "pgbaseline_it_typed_bc_3315"
 	typedTblNoK = "pgbaseline_it_typed_nokey_3315"
+	typedTbl24  = "pgbaseline_it_typed_24h_3315"
+	typedTblFar = "pgbaseline_it_typed_far_3315"
 )
 
 // A snapshot stores a table's whole numbers, oid, date, uuid and numeric
@@ -46,7 +48,7 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 	dropAll := func() {
 		bg := context.Background()
 		_, _ = setup.Exec(bg, "DROP PUBLICATION IF EXISTS "+typedPub)
-		for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK} {
+		for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar} {
 			_, _ = setup.Exec(bg, "DROP TABLE IF EXISTS "+tbl)
 		}
 		_, _ = setup.Exec(bg, "SELECT pg_drop_replication_slot($1) WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name=$1)", typedSlot)
@@ -61,20 +63,33 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 	}
 	exec(`CREATE TABLE ` + typedTbl + ` (id bigint, k text, a int2, b int4, c int8, o oid, d date, u uuid,
 		n numeric(12,2), n0 numeric(15,0), w numeric(38,4), p numeric(2,2), nf numeric, "select" int4, "Mixed Case" date, t text,
+		bo boolean, ts timestamp, ts3 timestamp(3), tz timestamptz, tm time, f float8, f4 float4, iv interval, ch char(5),
 		PRIMARY KEY (k, id))`)
 	exec(`INSERT INTO ` + typedTbl + ` VALUES
-		(1, 'a|b', 0, 0, 0, 0, '1970-01-01', '00000000-0000-0000-0000-000000000000', 0, 0, 0, 0.5, 1.5, 0, '2024-02-29', 'plain'),
-		(2, 'back\slash', 32767, 2147483647, 9223372036854775807, 4294967295, '9999-12-31', 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF', 9999999999.99, 999999999999999, 1234567890123456789012345678901234.5678, 0.99, 1e20, 7, '10000-01-01', 'x'),
-		(3, '', -32768, -2147483648, -9223372036854775808, 16384, '0001-01-01', '12345678-9abc-def0-1234-56789abcdef0', -9999999999.99, -15, -0.0001, -0.01, -0.5, -7, 'infinity', ''),
-		(4, 'n', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
-		(5, 'inf', 1, 1, 1, 1, 'infinity', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 0.05, 1, 1.5, 0.01, 'NaN', 1, '-infinity', 'y'),
-		(6, 'ninf', -1, -1, -1, 2, '-infinity', 'aaaaaaaa-bbbb-cccc-dddd-000000000000', -0.05, -1, 0, -0.01, 0, -1, '5874897-12-31', 'z')`)
+		(1, 'a|b', 0, 0, 0, 0, '1970-01-01', '00000000-0000-0000-0000-000000000000', 0, 0, 0, 0.5, 1.5, 0, '2024-02-29', 'plain',
+			true, '2024-01-02 03:04:05', '2024-01-02 03:04:05.123', '2024-01-02 03:04:05+00', '00:00:00', 1, 1, '1 year 2 mons 3 days 04:05:06', 'ab'),
+		(2, 'back\slash', 32767, 2147483647, 9223372036854775807, 4294967295, '9999-12-31', 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF', 9999999999.99, 999999999999999, 1234567890123456789012345678901234.5678, 0.99, 1e20, 7, '10000-01-01', 'x',
+			false, '10000-01-01 00:00:00', '2024-01-02 03:04:05.1', '2024-01-02 03:04:05.5+05:30', '23:59:59.999999', 1e20, 0.1, '-1 years 3 days', 'abcde'),
+		(3, '', -32768, -2147483648, -9223372036854775808, 16384, '0001-01-01', '12345678-9abc-def0-1234-56789abcdef0', -9999999999.99, -15, -0.0001, -0.01, -0.5, -7, 'infinity', '',
+			true, '0001-01-01 00:00:00', '1999-12-31 23:59:59.999', '1880-01-01 00:00:00+00', '12:34:56.5', '-0', '-0', '00:00:00', ''),
+		(4, 'n', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+		(5, 'inf', 1, 1, 1, 1, 'infinity', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 0.05, 1, 1.5, 0.01, 'NaN', 1, '-infinity', 'y',
+			false, 'infinity', 'infinity', 'infinity', '01:02:03', 'NaN', 'Infinity', '1 day', 'x'),
+		(6, 'ninf', -1, -1, -1, 2, '-infinity', 'aaaaaaaa-bbbb-cccc-dddd-000000000000', -0.05, -1, 0, -0.01, 0, -1, '5874897-12-31', 'z',
+			true, '-infinity', '-infinity', '-infinity', '12:34:56.000001', 'Infinity', 'NaN', '-00:00:01', 'y')`)
 	exec(`CREATE TABLE ` + typedTblBC + ` (id int PRIMARY KEY, d date, b int4)`)
 	exec(`INSERT INTO ` + typedTblBC + ` VALUES (1, '2024-01-01', 1), (2, '0044-03-15 BC', 2)`)
 	exec(`CREATE TABLE ` + typedTblNoK + ` (a int4, d date)`)
 	exec(`ALTER TABLE ` + typedTblNoK + ` REPLICA IDENTITY FULL`)
 	exec(`INSERT INTO ` + typedTblNoK + ` VALUES (1, '2024-01-01')`)
-	exec(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s, %s", typedPub, typedTbl, typedTblBC, typedTblNoK))
+	// 24:00:00 is a time of day PostgreSQL holds and the copy does not
+	// read; a timestamp past 294247-01-10 is one PostgreSQL holds and the
+	// copy's engine does not. Both tables are written as text.
+	exec(`CREATE TABLE ` + typedTbl24 + ` (id int PRIMARY KEY, tm time, bo boolean)`)
+	exec(`INSERT INTO ` + typedTbl24 + ` VALUES (1, '12:00:00', true), (2, '24:00:00', false)`)
+	exec(`CREATE TABLE ` + typedTblFar + ` (id int PRIMARY KEY, ts timestamp, tz timestamptz)`)
+	exec(`INSERT INTO ` + typedTblFar + ` VALUES (1, '2024-01-01 00:00:00', '2024-01-01 00:00:00+00'), (2, '294276-12-31 23:59:59', '2024-01-01 00:00:00+00')`)
+	exec(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s, %s, %s, %s", typedPub, typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar))
 
 	run := func(off bool) string {
 		t.Helper()
@@ -101,11 +116,12 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{"a": "SMALLINT", "b": "INTEGER", "c": "BIGINT", "o": "UINTEGER", "d": "DATE", "u": "UUID",
-		"n": "DECIMAL(12,2)", "n0": "DECIMAL(15,0)", "w": "DECIMAL(38,4)", "select": "INTEGER", "Mixed Case": "DATE"}
+		"n": "DECIMAL(12,2)", "n0": "DECIMAL(15,0)", "w": "DECIMAL(38,4)", "select": "INTEGER", "Mixed Case": "DATE",
+		"bo": "BOOLEAN", "ts": "TIMESTAMP", "ts3": "TIMESTAMP", "tz": "TIMESTAMPTZ", "tm": "TIME"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("stored typed: %v, want %v", got, want)
 	}
-	for _, p := range []string{path(typedDir, typedTblBC), path(typedDir, typedTblNoK), path(textDir, typedTbl), path(textDir, typedTblBC)} {
+	for _, p := range []string{path(typedDir, typedTblBC), path(typedDir, typedTblNoK), path(typedDir, typedTbl24), path(typedDir, typedTblFar), path(textDir, typedTbl), path(textDir, typedTblBC)} {
 		if v, ok := readParquetMetadata(t, p)[baseline.MetaKeyPGTypedColumns]; ok {
 			t.Errorf("%s stores columns typed (%s), want every column as text", p, v)
 		}
@@ -113,7 +129,7 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 
 	// The views of both snapshots, as the copy writes them for its own
 	// session: the same columns, types and rows.
-	for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK} {
+	for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar} {
 		var shapes, rows [2][]string
 		for i, dir := range []string{textDir, typedDir} {
 			p := path(dir, tbl)
@@ -137,7 +153,7 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 			}
 			// A NaN and a date before the common era fail the read of the
 			// column that holds them, in both: those columns are left out.
-			skip := map[string]bool{"nf": tbl == typedTbl, "d": tbl == typedTblBC}
+			skip := map[string]bool{"nf": tbl == typedTbl, "d": tbl == typedTblBC, "tm": tbl == typedTbl24, "ts": tbl == typedTblFar}
 			shapes[i], rows[i] = describeAndRead(t, db, tbl, skip)
 			if tbl == typedTblBC {
 				if _, err := db.Query(`SELECT d FROM public."` + tbl + `"`); err == nil || !strings.Contains(err.Error(), "before the common era") {

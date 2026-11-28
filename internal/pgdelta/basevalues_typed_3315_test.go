@@ -15,12 +15,21 @@ import (
 func TestBaseValuesOfTypedColumns(t *testing.T) {
 	db := duck(t)
 	ctx := context.Background()
-	cols := []string{"id", "n", "d", "u", "big"}
-	typed := map[string]string{"n": "DECIMAL(38,4)", "d": "DATE", "u": "UUID", "big": "BIGINT"}
+	cols := []string{"id", "n", "d", "u", "big", "bo", "ts", "tz", "tm"}
+	typed := map[string]string{"n": "DECIMAL(38,4)", "d": "DATE", "u": "UUID", "big": "BIGINT",
+		"bo": "BOOLEAN", "ts": "TIMESTAMP", "tz": "TIMESTAMPTZ", "tm": "TIME"}
 	rows := [][]string{
-		{"1", "-9999999999999999999999999999999999.9999", "infinity", "12345678-9abc-def0-1234-56789abcdef0", "-9223372036854775808"},
-		{"2", "0.0001", "10000-01-01", "00000000-0000-0000-0000-000000000000", "0"},
-		{"3", "", "", "", ""},
+		{"1", "-9999999999999999999999999999999999.9999", "infinity", "12345678-9abc-def0-1234-56789abcdef0", "-9223372036854775808",
+			"t", "infinity", "-infinity", "23:59:59.999999"},
+		{"2", "0.0001", "10000-01-01", "00000000-0000-0000-0000-000000000000", "0",
+			"f", "2024-01-02 03:04:05.5", "1880-01-01 00:00:00+00", "00:00:00"},
+		{"3", "", "", "", "", "", "", "", ""},
+	}
+	// Under a zone that is not UTC, and whose offset in 1880 has seconds:
+	// a timestamptz's text is PostgreSQL's under UTC all the same.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("SET TimeZone = 'America/Bogota'"); err != nil {
+		t.Fatal(err)
 	}
 	var got [2]map[string]map[string]*string
 	for i, asTyped := range []bool{false, true} {
@@ -54,7 +63,7 @@ func TestBaseValuesOfTypedColumns(t *testing.T) {
 		if err := w.Close(); err != nil {
 			t.Fatal(err)
 		}
-		got[i], err = BaseValuesOf(ctx, db, path, []string{"id"}, []string{"1", "2", "3"}, []string{"n", "d", "u", "big"}, 0)
+		got[i], err = BaseValuesOf(ctx, db, path, []string{"id"}, []string{"1", "2", "3"}, []string{"n", "d", "u", "big", "bo", "ts", "tz", "tm"}, 0)
 		if err != nil {
 			t.Fatalf("typed %v: %v", asTyped, err)
 		}
@@ -62,7 +71,11 @@ func TestBaseValuesOfTypedColumns(t *testing.T) {
 	if !reflect.DeepEqual(got[0], got[1]) {
 		t.Fatalf("the typed file gives other text:\n%v\n%v", got[0], got[1])
 	}
-	if d := got[1]["1"]["d"]; d == nil || *d != "infinity" {
-		t.Fatalf("d = %v", d)
+	for key, want := range map[string]map[string]string{"1": {"d": "infinity", "bo": "t", "tz": "-infinity"}, "2": {"bo": "f", "tz": "1880-01-01 00:00:00+00", "ts": "2024-01-02 03:04:05.5"}} {
+		for col, v := range want {
+			if got := got[1][key][col]; got == nil || *got != v {
+				t.Errorf("key %s, %s = %v, want %s", key, col, got, v)
+			}
+		}
 	}
 }

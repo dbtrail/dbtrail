@@ -55,7 +55,7 @@ func TestPGTypedUnusableListRefusedByReaders(t *testing.T) {
 	_ = stored
 	path := filepath.Join(t.TempDir(), "t.parquet")
 	w, err := baseline.NewWriter(path, []baseline.Column{{Name: "id", RawText: true}}, baseline.WriterConfig{Compression: "none", RowGroupSize: 2,
-		Metadata: map[string]string{baseline.MetaKeyPGTypedColumns: `{"v":2,"columns":{"n":"TIMESTAMP"}}`}})
+		Metadata: map[string]string{baseline.MetaKeyPGTypedColumns: `{"v":3,"columns":{"n":"TIMESTAMP"}}`}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestPGTypedUnusableListRefusedByReaders(t *testing.T) {
 			t.Fatalf("%s: %v", v, err)
 		}
 	}
-	for _, v := range []string{`{"v":2,"columns":{"n":"INTEGER"}}`, `{"v":1,"columns":{"id":"INTEGER"}}`, `{"v":1,"columns":{"n":"BIGINT"}}`} {
+	for _, v := range []string{`{"v":3,"columns":{"n":"INTEGER"}}`, `{"v":1,"columns":{"id":"INTEGER"}}`, `{"v":1,"columns":{"n":"BIGINT"}}`, `{"v":2,"columns":{"n":"BOOLEAN"}}`} {
 		md.PGTypedColumns = v
 		if _, err := checkPGFoldable("public", "t", md); err == nil {
 			t.Fatalf("%s: a fold starts from it", v)
@@ -91,9 +91,12 @@ func TestPGTypedUnusableListRefusedByReaders(t *testing.T) {
 // The row a single-row reconstruct starts from is the same text from a file
 // that stores columns typed as from the text file of the same rows.
 func TestReadBaselineRowsTypedPG(t *testing.T) {
-	cols := []string{"id", "n", "d", "u"}
-	typed := map[string]string{"n": "DECIMAL(12,2)", "d": "DATE", "u": "UUID"}
-	rows := [][]string{{"1", "1.50", "-infinity", "12345678-9abc-def0-1234-56789abcdef0"}, {"2", "-0.05", "10000-01-01", "00000000-0000-0000-0000-000000000000"}}
+	cols := []string{"id", "n", "d", "u", "bo", "ts", "tz", "tm"}
+	typed := map[string]string{"n": "DECIMAL(12,2)", "d": "DATE", "u": "UUID", "bo": "BOOLEAN", "ts": "TIMESTAMP", "tz": "TIMESTAMPTZ", "tm": "TIME"}
+	rows := [][]string{
+		{"1", "1.50", "-infinity", "12345678-9abc-def0-1234-56789abcdef0", "t", "infinity", "2024-01-02 03:04:05.12+00", "12:34:56.5"},
+		{"2", "-0.05", "10000-01-01", "00000000-0000-0000-0000-000000000000", "f", "0001-01-01 00:00:00", "1880-01-01 00:00:00+00", "00:00:00"},
+	}
 	text, stored := writePGTypedPair(t, cols, typed, rows)
 	for _, id := range []string{"1", "2"} {
 		a, err := ReadBaselineRows(context.Background(), text, map[string]string{"id": id}, 1)
