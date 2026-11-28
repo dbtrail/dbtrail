@@ -927,8 +927,9 @@ from the vCPUs the service may use (the container's CPU limit included): the
 vCPUs over `PG_ROUTER_WORKERS`, rounded up, and the one kept for short
 statements gets as many. That is 2 threads on 8 vCPUs and 4 on 16 with the
 default 4 workers, and 4 on 8 vCPUs with 2 workers. The kept worker is not
-counted because it is almost never busy; when it is, the vCPUs are a little
-over-subscribed, which costs far less than idle ones. A number in
+counted because it is almost never busy; when it is, the vCPUs are
+over-subscribed for a moment (by a quarter with 4 workers), which cost nothing
+measurable in a test of 12 threads on 8 vCPUs, while idle vCPUs did. A number in
 `PG_ROUTER_THREADS` is used exactly as it is. Each statement may take the
 SQL memory (2GB unless set), so four at once can take 8GB, plus the recent
 changes fresh mode holds for each server in fresh mode: on a machine with

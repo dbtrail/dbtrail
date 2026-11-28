@@ -1570,8 +1570,8 @@ The threads of each statement are worked out from the machine unless
 `--threads` gives a number: the vCPUs this process may use shared among the
 `--workers`, rounded up, between 1 and 16. The worker kept for short
 statements gets the same number. So with the default 4 workers, 8 vCPUs give
-2 threads each and 16 give 4; with `--workers 2`, 8 vCPUs give 4. The vCPUs are what the Go runtime counts for the process
-(`GOMAXPROCS`): the CPUs it may run on and, in a container, its CPU limit,
+2 threads each and 16 give 4; with `--workers 2`, 8 vCPUs give 4. The vCPUs are what the Go runtime counts for the
+process (`GOMAXPROCS`): the CPUs it may run on and, in a container, its CPU limit,
 rounded up and, on a machine with 2 CPUs or more, never below 2 (a limit of
 1 or 1.5 CPUs counts as 2); a `GOMAXPROCS` set in the environment is
 used as it is. It is worked out once, at start; the start-up lines say the
@@ -1598,8 +1598,9 @@ milliseconds. Counting it gave a vCPU's worth to a worker that sat idle. With
 `--workers 2` on 8 vCPUs and two heavy reports running all the time, 3
 threads each kept 6 of the 8 vCPUs busy and left the machine about 30 % idle,
 and the median report took 4.7 s instead of 3.8 s with 4. When the kept
-worker does run beside the reports, the vCPUs are a little over-subscribed
-for a moment, which costs nothing measurable.
+worker does run beside the reports, the vCPUs are over-subscribed for a
+moment, by a quarter with the default 4 workers and up to twice with
+`--workers 1`; 12 threads on 8 vCPUs cost nothing measurable.
 
 Capture comes first on the cores. The compose service and the packaged
 systemd unit run this process at a lower CPU priority than capture
@@ -2926,10 +2927,14 @@ takes a second alone took 13 to 31 seconds under 30 connections.
   once) is a little smaller. To spend no more than before, give the router
   one worker less (`--workers`, `PG_ROUTER_WORKERS` in the compose `.env`):
   the copy then runs as many statements at once as before, one of them kept
-  for short statements, and the reports run one fewer at a time. There is no
-  setting that removes the extra worker. With `--threads auto` the vCPUs are
-  shared among `--workers` only, so while the extra worker runs beside the
-  reports there are a few more threads than vCPUs for a moment.
+  for short statements, and the reports run one fewer at a time. With
+  `--threads auto`, fewer workers also means more threads each (the vCPUs
+  are shared among `--workers`), so set `--threads` too to keep the threads
+  as they were, for example `--threads 2` on 8 vCPUs. There is no setting
+  that removes the extra worker. With `--threads auto` the extra worker is
+  not counted when the vCPUs are shared, so while it runs beside the reports
+  there are more threads than vCPUs for a moment: a quarter more with the
+  default 4 workers, twice as many with `--workers 1`.
 - The port's own checks (a `SET` checked on the copy) and its reads of the
   copy's columns do not wait among the reports.
 

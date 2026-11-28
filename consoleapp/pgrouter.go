@@ -243,10 +243,9 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 	if err != nil {
 		return st, err
 	}
-	if st.Threads, st.ThreadsVCPUs, err = pgRouterThreadsFrom(threadsFlag, f.Changed("threads"), "BINTRAIL_PG_ROUTER_THREADS", st.Workers); err != nil {
+	if st.Threads, st.ThreadsVCPUs, st.ThreadsAuto, err = pgRouterThreadsFrom(threadsFlag, f.Changed("threads"), "BINTRAIL_PG_ROUTER_THREADS", st.Workers); err != nil {
 		return st, err
 	}
-	st.ThreadsAuto = st.ThreadsVCPUs > 0
 	if st.MaxConns, err = num("max-connections", "BINTRAIL_PG_ROUTER_MAX_CONNECTIONS", 1, maxPGRouterMaxConns, "how many clients may be connected at once"); err != nil {
 		return st, err
 	}

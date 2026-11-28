@@ -90,8 +90,10 @@ func TestPGRouterThreadsFrom(t *testing.T) {
 		{"lots", true, "", 4, 0, false, `--threads "lots" is not a whole number or auto`},
 	} {
 		t.Setenv("BINTRAIL_PG_ROUTER_THREADS", c.env)
-		got, vcpus, err := pgRouterThreadsFrom(c.flag, c.changed, "BINTRAIL_PG_ROUTER_THREADS", c.workers)
-		auto := vcpus > 0
+		got, vcpus, auto, err := pgRouterThreadsFrom(c.flag, c.changed, "BINTRAIL_PG_ROUTER_THREADS", c.workers)
+		if auto != (vcpus > 0) {
+			t.Errorf("%+v: auto %v with %d vCPUs counted", c, auto, vcpus)
+		}
 		if auto && vcpus != 8 {
 			t.Errorf("%+v: auto from %d vCPUs, want the 8 counted", c, vcpus)
 		}

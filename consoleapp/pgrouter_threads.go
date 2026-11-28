@@ -24,8 +24,9 @@ const pgRouterThreadsAuto = "auto"
 // CH-benCHmark load running all the time, 3 threads each kept 6 of the 8 busy,
 // the machine stayed 31 % idle, and the median report took 4.7 s instead of
 // the 3.8 s it took at 4. When the kept worker does run beside the reports,
-// the vCPUs are a little over-subscribed, which cost nothing measurable (12
-// threads on 8 vCPUs); falling short did.
+// the vCPUs are over-subscribed by (workers+1)/workers, a quarter with the
+// default 4 and twice with 1; 12 threads on 8 vCPUs cost nothing measurable,
+// and falling short did.
 //
 // vCPUs, not physical cores, and rounded up: on Intel with two hyperthreads
 // per core, 3 reports at once ran 72.8 a minute at 6 threads each on 16
@@ -61,8 +62,9 @@ var pgRouterVCPUs = func() int { return runtime.GOMAXPROCS(0) }
 // workers (pgAutoThreads) from vcpus, which it returns;
 // a whole number from 1 to maxPGRouterThreads is used exactly as it is, read
 // as each source always read it (the flag as Go's integer flags do, so 010
-// is 8; the variable in base 10). vcpus is 0 when the number was given.
-func pgRouterThreadsFrom(flagValue string, flagChanged bool, env string, workers int) (threads, vcpus int, err error) {
+// is 8; the variable in base 10). auto says which it was; vcpus is 0 when
+// the number was given.
+func pgRouterThreadsFrom(flagValue string, flagChanged bool, env string, workers int) (threads, vcpus int, auto bool, err error) {
 	raw, name := flagValue, "--threads"
 	if !flagChanged {
 		if v := os.Getenv(env); strings.TrimSpace(v) != "" {
@@ -72,7 +74,7 @@ func pgRouterThreadsFrom(flagValue string, flagChanged bool, env string, workers
 	v := strings.TrimSpace(raw)
 	if v == "" || strings.EqualFold(v, pgRouterThreadsAuto) {
 		vcpus = pgRouterVCPUs()
-		return pgAutoThreads(vcpus, workers), vcpus, nil
+		return pgAutoThreads(vcpus, workers), vcpus, true, nil
 	}
 	const what = "how many threads each statement may use"
 	var n int64
@@ -86,14 +88,14 @@ func pgRouterThreadsFrom(flagValue string, flagChanged bool, env string, workers
 	}
 	if convErr != nil {
 		if name == "--threads" {
-			return 0, 0, fmt.Errorf("--threads %q is not a whole number or auto: it is %s", v, what)
+			return 0, 0, false, fmt.Errorf("--threads %q is not a whole number or auto: it is %s", v, what)
 		}
-		return 0, 0, fmt.Errorf("%s=%q is not a whole number or auto: it is %s", name, raw, what)
+		return 0, 0, false, fmt.Errorf("%s=%q is not a whole number or auto: it is %s", name, raw, what)
 	}
 	if n < 1 || n > maxPGRouterThreads {
-		return 0, 0, fmt.Errorf("%s must be between 1 and %d, or auto: it is %s", name, maxPGRouterThreads, what)
+		return 0, 0, false, fmt.Errorf("%s must be between 1 and %d, or auto: it is %s", name, maxPGRouterThreads, what)
 	}
-	return int(n), 0, nil
+	return int(n), 0, false, nil
 }
 
 // pgRouterThreadsWords says how the threads were set, for the start-up lines:
