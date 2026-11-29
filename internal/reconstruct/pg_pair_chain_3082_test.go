@@ -220,7 +220,7 @@ func TestPGFoldChainIntoFile(t *testing.T) {
 		dead, rows = append(dead, d), append(rows, r)
 	}
 	dst := filepath.Join(dir, "next", "public", "orders.parquet")
-	folded, total, err := pgFoldPairIntoFile(ctx, duck, base, dead, rows, dst, map[string]string{"k": "v"})
+	folded, total, err := pgFoldPairIntoFile(ctx, duck, base, dead, rows, []string{"id"}, dst, map[string]string{"k": "v"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,8 +265,14 @@ func TestPGFoldChainIntoFile(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := pgFoldPairIntoFile(ctx, duck, base, dead, append(rows, twice), dst, nil); err == nil || !strings.Contains(err.Error(), "twice") {
-		t.Fatalf("a pair holding a key twice: %v; want a refusal", err)
+	// Refused by the check of one row per key, before the file is written;
+	// without the key columns, by the count's own check of the pairs.
+	var dup *pgDuplicateKeysError
+	if _, _, err := pgFoldPairIntoFile(ctx, duck, base, dead, append(rows, twice), []string{"id"}, dst, nil); !errors.As(err, &dup) || dup.keys != 1 {
+		t.Fatalf("a pair holding a key twice: %v; want a refusal for one key", err)
+	}
+	if _, _, err := pgFoldPairIntoFile(ctx, duck, base, dead, append(rows, twice), nil, dst, nil); err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Fatalf("a pair holding a key twice, no key columns: %v; want a refusal", err)
 	}
 }
 
