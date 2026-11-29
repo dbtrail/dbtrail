@@ -2813,15 +2813,19 @@ What this is and is not:
   session it opens for as long as the MySQL connection lives, and keeps no
   password. That login works **over TLS only**, through
   `caching_sha2_password`; the port always offers TLS, and `mysql` uses it by
-  default. Without TLS it gets error 1045 saying to encrypt (`--ssl-mode=REQUIRED`;
-  for a driver, its TLS option: `tls=skip-verify` in Go, `ssl=...` in PyMySQL).
+  default; give a driver its TLS option. Without TLS it gets the same error 1045
+  as a wrong password (the router's log says it was refused for not using TLS),
+  so the answer does not tell the console's username apart.
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
   mysql-connector-python and the Go driver. The connection is bound to no
   server and answers replication statements only (in this version, every
   replication statement it reads answers error 1235: running them comes
   next); anything else gets 1227. Five failed logins from one address within
   a minute block that address for the rest of the minute, on top of the web
-  interface's own limit. A server cannot be named like the console login, and
+  interface's own limit; past 30 failures from every address together, each
+  login waits a little longer before it is checked (up to 3 seconds), and is
+  never refused for it, so nobody can keep the real admin out from addresses
+  of their own. A server cannot be named like the console login, and
   a username that also names a server (a hand-edited file) turns this login
   off, with a line in the router's log. Since the router sends the password
   to the web interface, give an address on the same machine, a private
@@ -2830,7 +2834,9 @@ What this is and is not:
   listened on the port and no login opened it, the access token included.
   With `--console-url` set, the router listens while the port is off too, and
   takes the web console's login alone, over TLS, for replication statements
-  alone; every other login gets error 1045 saying the port is off. Without
+  alone. Every other username goes down the same path and gets the same
+  error 1045 as a wrong password, after about the same time, so the console's
+  username cannot be found by trying names. Without
   `--console-url`, nothing changes: the port is closed while it is off.
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
