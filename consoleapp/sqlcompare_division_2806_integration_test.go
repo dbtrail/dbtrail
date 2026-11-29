@@ -17,12 +17,16 @@ import (
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
-// #2806 against a real MySQL: under routing, a division with / and an AVG
-// are answered by MySQL, which returns a DECIMAL with div_precision_increment
-// more digits than the operand (k / 7 is 0.1429) where the copy divides as a
-// DOUBLE (0.14285714285714285). A SUM of whole numbers is answered by the
-// copy, typed DECIMAL as MySQL types it. Since #2920 an AVG of a whole-number
-// column alone is the copy's exact average (sqlcompare_avg_2920).
+// #2806 against a real MySQL: MySQL's division of whole numbers and DECIMALs
+// is a DECIMAL with div_precision_increment more digits than the dividend
+// (k / 7 is 0.1429) where the copy's own / is a DOUBLE (0.14285714285714285).
+// Under routing the copy is sent each division it can read as its macro,
+// which divides as MySQL does (sqlcompare_divisioncopy): those are the
+// copy's, with MySQL's text and types; a DOUBLE side, FLOOR and CEIL of a
+// quotient, and a placeholder stay on MySQL. A SUM of whole numbers is
+// answered by the copy, typed DECIMAL as MySQL types it. Since #2920 an AVG
+// of a whole-number column alone is the copy's exact average
+// (sqlcompare_avg_2920).
 func TestIntegrationSQLCompareDivisionRouted(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	divisionRouted(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
@@ -179,19 +183,20 @@ func divisionRouted(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		textOnly bool
 		why      string
 	}{
-		{stmt: "SELECT side, k / 7 FROM ev ORDER BY k", who: "live", why: "the issue's case"},
-		{stmt: "SELECT side, k/7, -k / 7, k / -7 FROM ev ORDER BY k", who: "live", why: "signs, no spaces"},
-		{stmt: "SELECT side, k / 0, k / z FROM ev ORDER BY k", who: "live", why: "by zero"},
-		{stmt: "SELECT side, b / 3, u / 3, ui / 7 FROM ev ORDER BY k", who: "live", why: "BIGINT, UNSIGNED"},
-		{stmt: "SELECT side, dc / 3, dc / dc FROM ev ORDER BY k", who: "live", why: "a DECIMAL"},
+		{stmt: "SELECT side, k / 7 FROM ev ORDER BY k", who: "copy", why: "the issue's case"},
+		{stmt: "SELECT side, k/7, -k / 7, k / -7 FROM ev ORDER BY k", who: "copy", why: "signs, no spaces"},
+		{stmt: "SELECT side, k / 0, k / z FROM ev ORDER BY k", who: "copy", why: "by zero"},
+		{stmt: "SELECT side, b / 3, u / 3, ui / 7 FROM ev ORDER BY k", who: "", why: "BIGINT, UNSIGNED"},
+		{stmt: "SELECT side, dc / 3, dc / dc FROM ev ORDER BY k", who: "copy", why: "a DECIMAL"},
 		{stmt: "SELECT side, dbl / 2 FROM ev ORDER BY k", who: "live", why: "a DOUBLE"},
-		{stmt: "SELECT side, k / 7.0, k / 2e0 FROM ev ORDER BY k", who: "live", why: "a decimal and a double literal"},
-		{stmt: "SELECT side, YEAR(dt) / 7, DATEDIFF(dt2, dt) / 7 FROM ev ORDER BY k", who: "live", why: "a function's whole number"},
+		{stmt: "SELECT side, k / 7.0, k / 2e0 FROM ev ORDER BY k", who: "live", why: "a decimal and a double literal: the double keeps the statement off the copy's macro"},
+		{stmt: "SELECT side, k / 7.0 FROM ev ORDER BY k", who: "copy", why: "a decimal literal"},
+		{stmt: "SELECT side, YEAR(dt) / 7, DATEDIFF(dt2, dt) / 7 FROM ev ORDER BY k", who: "", why: "a function's whole number"},
 		{stmt: "SELECT side, FLOOR(k / 7), CEIL(k / 3) FROM ev ORDER BY k", who: "live", why: "FLOOR of a quotient, selected"},
-		{stmt: "SELECT side, b FROM ev WHERE k / 3 > 1 ORDER BY k", who: "live", why: "in WHERE"},
-		{stmt: "SELECT side, b FROM ev ORDER BY k / 3, b", who: "live", why: "in ORDER BY"},
+		{stmt: "SELECT side, b FROM ev WHERE k / 3 > 1 ORDER BY k", who: "copy", why: "in WHERE"},
+		{stmt: "SELECT side, b FROM ev ORDER BY k / 3, b", who: "copy", why: "in ORDER BY"},
 		{stmt: "SELECT side, k / ? FROM ev ORDER BY k", args: []any{7}, who: "live", why: "prepared"},
-		{stmt: "SELECT MIN(side), SUM(k) / COUNT(*) FROM ev", who: "live", why: "SUM over COUNT"},
+		{stmt: "SELECT MIN(side), SUM(k) / COUNT(*) FROM ev", who: "copy", why: "SUM over COUNT"},
 		{stmt: "SELECT MIN(side), AVG(k), AVG(b), AVG(u), AVG(dc), AVG(dbl) FROM ev", who: "live", why: "AVG"},
 		{stmt: "SELECT MIN(side), AVG(z) FROM ev WHERE k IS NULL", who: "copy", why: "AVG of NULLs: a whole-number column, the copy's exact average since #2920"},
 		{stmt: "SELECT MIN(side), avg (k) FROM ev", who: "copy", why: "AVG with a space, over a whole-number column (#2920)"},
