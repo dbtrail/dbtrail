@@ -1286,6 +1286,10 @@ type routingHandler struct {
 	// the server's global character sets.
 	collation     uint16
 	globalSession bool
+	// replication refuses the replication statements that change something,
+	// on every connection, before anything else reads them (#3257,
+	// replica_gate.go).
+	replication replicationGate
 }
 
 // changeTicket is what a change of user's credential opens: the server whose
@@ -1307,6 +1311,7 @@ func (r *routingHandler) ChangeUserCredential(user string) (server.Credential, b
 // ChangeUser implements shim.UserChanger: the connection is bound to user as
 // a new connection with ticket's credential would be.
 func (r *routingHandler) ChangeUser(user, schema string, ticket any) error {
+	r.replication.reset()
 	t, ok := ticket.(changeTicket)
 	if !ok || r.rebind == nil {
 		return gomysql.NewError(gomysql.ER_UNKNOWN_COM_ERROR, "changing the user of this connection is not supported")
@@ -1324,6 +1329,7 @@ func (r *routingHandler) ChangeUserCollation(id uint16) {
 // afresh to its user and the server it opened, with the login epoch as it is
 // now, so a login revoked since refuses it.
 func (r *routingHandler) ResetConnection() error {
+	r.replication.reset()
 	if r.rebind == nil || r.credentials == nil {
 		return gomysql.NewError(gomysql.ER_UNKNOWN_COM_ERROR, "resetting this connection is not supported")
 	}
@@ -1427,6 +1433,12 @@ func (r *routingHandler) ReleaseResult() {
 }
 
 func (r *routingHandler) HandleQuery(query string) (*gomysql.Result, error) {
+	// First, on every kind of connection: a replication statement that
+	// changes something never reaches the copy, the read-only screen or the
+	// source (#3257).
+	if res, handled, err := r.replication.screen(query); handled {
+		return res, err
+	}
 	if r.monitor {
 		return monitorAnswer(query)
 	}
@@ -1440,6 +1452,9 @@ func (r *routingHandler) HandleQuery(query string) (*gomysql.Result, error) {
 // embedded EmptyHandler's own versions refuse them and write the statement
 // and its arguments to the process log, which nothing here should do.
 func (r *routingHandler) HandleStmtPrepare(query string) (int, int, any, error) {
+	if err := r.replication.screenPrepare(query); err != nil {
+		return 0, 0, nil, err
+	}
 	if r.inner == nil {
 		return 0, 0, nil, r.unresolved()
 	}
