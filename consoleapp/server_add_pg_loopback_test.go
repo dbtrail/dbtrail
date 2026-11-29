@@ -37,6 +37,7 @@ func TestServerAddPGLoopbackInContainerUsesTheSuggestion(t *testing.T) {
 			if err := runServerAdd(context.Background(), c, pgAddIn(tc.host, tc.port), false, &out); err != nil {
 				t.Fatalf("err = %v\n%s", err, out.String())
 			}
+			t.Logf("what the command printed:\n%s", out.String())
 			if got := d.bodies["POST /api/servers/identify-postgres"]; got["source_host"] != tc.host || got["source_port"] != tc.port {
 				t.Errorf("identify body = %v, want the address as typed", got)
 			}

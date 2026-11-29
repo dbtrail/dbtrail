@@ -81,6 +81,7 @@ func TestBuildPGReport_loopbackInAContainer(t *testing.T) {
 		t.Fatalf("checks = %+v, want the connection alone", r.Checks)
 	}
 	c := r.Checks[0]
+	t.Logf("detail: %s\nremediation:\n%s", c.Detail, c.Remediation)
 	if c.Status != doctor.StatusFail || c.Kind != doctor.KindLoopbackInContainer {
 		t.Fatalf("got %+v, want a failed connection of kind %s", c, doctor.KindLoopbackInContainer)
 	}
