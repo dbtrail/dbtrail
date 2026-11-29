@@ -495,3 +495,62 @@ func TestAdminNotLockedOut(t *testing.T) {
 		t.Error("logins the console never answered were counted as failures")
 	}
 }
+
+// adminConsoleOn is adminConsole with the MySQL port turned on (a token).
+func adminConsoleOn(t *testing.T) *console.Server {
+	t.Helper()
+	dir := t.TempDir()
+	if err := console.SetAuthPassword(dir+"/auth.yaml", "admin", "Adm1n-pass"); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := console.LoadRegistry(dir + "/servers.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Registry: reg, AuthPath: dir + "/auth.yaml", Token: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// TestAdminCredentialPortOn: with the port on, the console login's username
+// still gets the admin credential, and the decoy is off (every other
+// username logs in as it always has).
+func TestAdminCredentialPortOn(t *testing.T) {
+	srv := adminConsoleOn(t)
+	a := newAdminLogin(srv, "http://127.0.0.1:1")
+	creds := flashbackCreds{srv: srv, admin: a}
+	if cred, found, login, _ := creds.credentialWithLogin("admin"); !found || login != console.AdminLoginKey || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD {
+		t.Errorf("port on, the admin: %+v %v %q", cred, found, login)
+	}
+	if cred, _, _, _ := creds.credentialWithLogin("shop"); cred.AuthPluginName != gomysql.AUTH_NATIVE_PASSWORD {
+		t.Errorf("port on, another username got %q, want mysql_native_password as before", cred.AuthPluginName)
+	}
+	if a.auth.Decoy("anyone") {
+		t.Error("port on, and every username is sent down the admin's path")
+	}
+	off, _ := adminConsole(t, "admin", "Adm1n-pass", "")
+	if !newAdminLogin(off, "http://127.0.0.1:1").auth.Decoy("anyone") {
+		t.Error("port off, and the decoy is not on")
+	}
+}
+
+// TestDecoysCountForTheirAddress: a decoy's failure counts against its own
+// address, as a wrong admin password does.
+func TestDecoysCountForTheirAddress(t *testing.T) {
+	prev := shim.DecoyDelay
+	shim.DecoyDelay = 0
+	defer func() { shim.DecoyDelay = prev }()
+	a := newAdminLogin(nil, "http://127.0.0.1:1")
+	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, "x", "h", "YES")
+	for i := 0; i < adminLoginFailures; i++ {
+		_ = a.decoyFail(tcpAddr("10.7.0.1"), "ghost", denied)
+	}
+	if _, _, _, refused := a.reserve("10.7.0.1"); !refused {
+		t.Error("five decoys from one address did not use up its attempts")
+	}
+	if _, _, _, refused := a.reserve("10.7.0.2"); refused {
+		t.Error("another address is refused for them")
+	}
+}
