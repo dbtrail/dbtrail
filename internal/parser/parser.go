@@ -716,10 +716,24 @@ func handleRows(
 		// degraded snapshot EXCLUDED by validation (#1051) it names the
 		// exclusion reason and the real fix (give the table a PK / InnoDB),
 		// not the non-converging "re-run `bintrail snapshot`" (#1199).
-		logger.Warn("table not in snapshot — skipping",
-			"file", filename,
-			"pos", binlogEv.Header.LogPos,
-			"error", err)
+		//
+		// A validation-excluded table is logged once per snapshot (#3369):
+		// since the first snapshot leaves such tables out, a busy key-less
+		// table is the common case, and a line per row event would flood the
+		// log. Every skip is still counted below.
+		exclusionReason, excludedByValidation := resolver.ExclusionReason(schema, table)
+		if !excludedByValidation {
+			logger.Warn("table not in snapshot — skipping",
+				"file", filename,
+				"pos", binlogEv.Header.LogPos,
+				"error", err)
+		} else if resolver.FirstExcludedSkip(schema, table) {
+			logger.Warn("table not in snapshot — skipping",
+				"file", filename,
+				"pos", binlogEv.Header.LogPos,
+				"error", err,
+				"note", "later row events of this table are skipped without a log line until the next schema snapshot; capture health counts every one")
+		}
 		// File-index path only: an at-or-after-snapshot skip is a stale
 		// snapshot (e.g. a table created by a DDL earlier in this same file
 		// whose consumer-side resolver swap landed too late for these buffered
@@ -729,11 +743,10 @@ func handleRows(
 		// like the system schemas: it is absent from the snapshot on purpose
 		// and re-snapshotting excludes it again, so failing the file would pin
 		// it behind a remediation that cannot converge (#1199) — its skips
-		// stay visible via the per-event WARN above and the skip tally below
+		// stay visible via the WARN above (once per table and snapshot, #3369) and the skip tally below
 		// (persisted on the stream; run-scoped + end-of-run summary in file
 		// mode, which has no capture ledger by design — an empty stream_state
 		// is file mode's "no capture ran" marker).
-		exclusionReason, excludedByValidation := resolver.ExclusionReason(schema, table)
 		if gapTracker != nil && !excludedByValidation && !isSnapshotExcludedSchema(schema) && !eventPredatesSnapshot(binlogEv, resolver) {
 			if gapTracker.record(fmt.Sprintf("%s.%s not in snapshot %d at %s:%d", schema, table, schemaVersion, filename, binlogEv.Header.LogPos)) {
 				logger.Error("schema gap: skipping rows for a table absent from the snapshot at-or-after snapshot time — the snapshot is stale; this file will be marked failed (run `bintrail snapshot`, then re-index)",

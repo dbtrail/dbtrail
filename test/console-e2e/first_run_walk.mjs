@@ -658,7 +658,7 @@ async function reloadMidConnect() {
 }
 
 // A server added once the first one exists: the same steps without Sign in.
-async function addAnotherServer(runName, user, block, onRefused) {
+async function addAnotherServer(runName, user, block, onRefused, afterStart) {
   await toOverview();
   startRun(runName);
   outOfBrowser("create the capture user " + user + ": run the permissions block on MySQL", () => srcSQL(blockFor(block, user)));
@@ -678,6 +678,7 @@ async function addAnotherServer(runName, user, block, onRefused) {
   }
   if (outcome !== "started") throw new Error(runName + ": capture did not start: " + outcome + ": " + (await page.locator("#server-form").innerText()));
   await measure("save-result", "step");
+  if (afterStart) await afterStart();
   const name = await startedName();
   const id = await serverId(name);
   await waitCaptureSettled(id);
@@ -693,19 +694,35 @@ async function noPrimaryKey(block) {
   // The person's own table, already on their MySQL before DBTrail arrives.
   srcSQL("CREATE TABLE shop.audit_log (happened_at DATETIME NOT NULL, actor VARCHAR(64), action VARCHAR(64));\n" +
     "INSERT INTO shop.audit_log VALUES (NOW(), 'ana', 'login'), (NOW(), 'bo', 'export'), (NOW(), 'ana', 'logout');\n");
-  await addAnotherServer("no-primary-key", "dbtrail3", block, async () => {
-    // What the refusal asks for: SQL on the database. When it offers more
+  // Since #3369 a table without a key does not stop capture: the schema
+  // snapshot leaves it out and captures the other tables, and the result
+  // says so as a warning with the statement that fixes it. The refusal
+  // screen this run used to measure no longer happens, which is the product
+  // getting better, so its absence is recorded as such.
+  const fix = async (where) => {
+    // What the warning asks for: SQL on the database. When it offers more
     // than one statement for the same table, the person has to pick one.
-    const alters = await page.evaluate(() => Array.from(document.querySelectorAll("#connect-lights pre, #connect-lights code"))
-      .filter((p) => p.getClientRects().length && /ALTER TABLE/i.test(p.innerText)).length);
-    // Always say what was seen, zero included: capture WAS refused for a
-    // table with no primary key, so a screen with no statement on it means
-    // this reading lost its footing, not that the choice went away.
+    const alters = await page.evaluate((sel) => Array.from(document.querySelectorAll(sel))
+      .filter((p) => p.getClientRects().length && /ALTER TABLE/i.test(p.innerText)).length, where);
+    // Always say what was seen, zero included: a screen with no statement on
+    // it means this reading lost its footing, not that the choice went away.
     rec({ kind: "forced_choice_probe", what: "which ALTER TABLE form to run", count: alters });
     if (alters >= 2) rec({ kind: "forced_choice", label: "which of " + alters + " ALTER TABLE forms to run" });
     outOfBrowser("add a primary key to shop.audit_log on MySQL", () =>
       srcSQL("ALTER TABLE shop.audit_log ADD COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST;\n"));
-  });
+  };
+  let refused = false;
+  await addAnotherServer("no-primary-key", "dbtrail3", block,
+    async () => { refused = true; await fix("#connect-lights pre, #connect-lights code"); },
+    async () => {
+      if (refused) return;
+      rec({ kind: "condition_absent", what: "error", why: "capture started for the other tables, with the table without a key as a warning" });
+      const text = await page.locator("#connect-result").innerText();
+      if (!/shop`?\.`?audit_log/.test(text) || !/Other tables are captured/.test(text)) {
+        throw new Error("no-primary-key: the start does not name the table left out and say the others are captured: " + text);
+      }
+      await fix("#connect-result pre, #connect-result code");
+    });
 }
 
 // ── main ───────────────────────────────────────────────────────────────────

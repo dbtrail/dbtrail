@@ -48,8 +48,8 @@ func TestIntegrationDoctorUnsaved_namesTablesWithoutAKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := checkNamed(t, r, doctor.PrimaryKeyCheckName)
-	if c.Status != "fail" || c.Kind != doctor.KindNoPrimaryKey {
-		t.Fatalf("status/kind = %s/%q, want fail/%q: a new server refuses at the first schema read", c.Status, c.Kind, doctor.KindNoPrimaryKey)
+	if c.Status != "warn" || c.Kind != doctor.KindNoPrimaryKey {
+		t.Fatalf("status/kind = %s/%q, want warn/%q: the first schema read leaves the table out and captures `keyed` (#3369)", c.Status, c.Kind, doctor.KindNoPrimaryKey)
 	}
 	if want := []string{name + ".loose"}; !slices.Equal(c.Subjects, want) {
 		t.Errorf("subjects = %v, want %v", c.Subjects, want)

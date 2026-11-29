@@ -19763,8 +19763,11 @@ function connectNotice(res) {
         lines: ["Capture started for " + res.name + ". Changes appear within a minute."],
         content: [newServerPortBlock(res), opt, all].filter(Boolean), button: "OK" };
     }
+    // Named like the clean start: a table left out is the common warning
+    // (#3369), and the person must still read that capture started.
     return { tone: "warn", title: "Capture started", summary: "Capture started, with " + count(warns.length, "warning", "warnings"),
-      lines: [warns.length === 1 ? "Check this when you can:" : "Check these when you can:"],
+      lines: ["Capture started for " + res.name + ". Changes appear within a minute.",
+        warns.length === 1 ? "Check this when you can:" : "Check these when you can:"],
       content: [newServerPortBlock(res), connectFindings(warns), opt, all].filter(Boolean), button: "OK" };
   }
   if (res.error) {
@@ -19836,6 +19839,12 @@ function connectFindingParts(c, inLight) {
       const code = statements.filter(Boolean).join("\n");
       const byHand = subjects.filter((_, i) => !statements[i]);
       const pk = c.kind === "no_primary_key";
+      // A warning is a table left out while the others are captured (#3369);
+      // a failure is a scope where no table can be captured, so nothing
+      // starts. The card says which, and how a fixed table gets in.
+      const after = c.status === "warn"
+        ? "Other tables are captured. Once fixed, this one is too, from its next change."
+        : "No table here can be captured yet, so capture does not start.";
       return {
         // Under the keys light its title already says what is wrong, so the
         // card starts at what to run; the notice after a start has no title.
@@ -19843,7 +19852,7 @@ function connectFindingParts(c, inLight) {
           : "DBTrail cannot capture a table without a primary key." + (code ? " Run this on the server to add one:" : ""))
           : "DBTrail captures InnoDB tables only." + (code ? " Run this on the server at a quiet moment, since it rewrites each table:" : ""),
         code,
-        note: byHand.length ? (pk ? "Add a primary key by hand to: " : "Convert by hand: ") + byHand.join(", ") : "",
+        note: (byHand.length ? (pk ? "Add a primary key by hand to: " : "Convert by hand: ") + byHand.join(", ") + ". " : "") + after,
       };
     }
   }
