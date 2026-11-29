@@ -460,8 +460,13 @@ func TestPerform_retryReArchivesAFileOfAnotherSize(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cycle %d: %v", cycle, err)
 		}
-		fx.assertNoLoss(t, fmt.Sprintf("cycle %d", cycle))
 		t.Logf("cycle %d: dropped=%d deferred=%d uploads=%d", cycle, res.Dropped, res.Deferred, fx.s3.uploads)
+		// This hour holds one row: once dropped, S3 must hold it.
+		if !partitionExists(t, db, dbName, fx.part) {
+			if got := fx.s3.objectRows(t); got != 1 {
+				t.Fatalf("cycle %d: dropped while S3 holds %d rows, want 1", cycle, got)
+			}
+		}
 		if res.Dropped == 1 {
 			if cycle != 2 {
 				t.Errorf("dropped in cycle %d, want 2 (cycle 1's stamp is refused, cycle 2 archives again)", cycle)
