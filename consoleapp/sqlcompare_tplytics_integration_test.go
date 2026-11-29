@@ -19,8 +19,12 @@ import (
 // COUNT(*), 2) and the like): under routing those are the copy's since the
 // copy divides as MySQL does, with MySQL's text and types. Q04 and Q13 must
 // be the copy's, without being let past any veto, and MySQL's answer to the
-// byte; for every report the log says who answered it and why, and an
-// answer the copy gave without being let past a veto must be MySQL's.
+// byte. Q13 is no longer kept on MySQL by its divisions: the copy cannot
+// tell the fractional seconds MySQL declares a derived table's date column
+// with (period_start), and declines it for that. For every report the log
+// says who answered it and why, and an answer the copy gave without being
+// let past a veto must be MySQL's values (a plain INT column is a BIGINT
+// on the copy, known and apart).
 func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	var version string
@@ -154,11 +158,19 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 			t.Errorf("%s: routed %.300s / live %.300s", r.id, got, want)
 			continue
 		}
-		if (r.id == "Q04" || r.id == "Q13") && (added != "expensive_plan" && added != "tables_unchanged") {
-			t.Errorf("%s: answered under %q, want the copy's, let past no veto", r.id, added)
+		if r.id == "Q04" {
+			if added != "expensive_plan" && added != "tables_unchanged" {
+				t.Errorf("%s: answered under %q, want the copy's, let past no veto", r.id, added)
+			}
+			if !same {
+				t.Errorf("%s: not MySQL's answer to the byte", r.id)
+			}
 		}
-		if (r.id == "Q04" || r.id == "Q13") && !same {
-			t.Errorf("%s: not MySQL's answer to the byte", r.id)
+		if r.id == "Q13" && added == "veto" {
+			// Its divisions are the copy's; what keeps it on MySQL is that
+			// the copy cannot tell the fractional seconds MySQL declares a
+			// derived table's date column with (period_start, #2849).
+			t.Errorf("%s: kept on MySQL by a veto, want its divisions the copy's", r.id)
 		}
 		if copyAnswered && added != "heavy_on_copy" && !sameValues {
 			t.Errorf("%s: the copy answered without being let past a veto, and not with MySQL's answer", r.id)
