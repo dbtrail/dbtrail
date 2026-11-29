@@ -65,8 +65,10 @@ func (x *pgTailSource) nothingCapturedSince(ctx context.Context, tables []views.
 	}
 	ctx, cancel := context.WithTimeout(ctx, pgNothingCapturedTimeout)
 	defer cancel()
-	sent, sentOK, err := reconstruct.PGSentThrough(ctx, x.b.db)
-	if err != nil || !sentOK {
+	// A position not recorded (no capture, none received yet, a stale save)
+	// is 0, short of every floor: cut refuses a snapshot that records none.
+	sent, _, err := reconstruct.PGSentThrough(ctx, x.b.db)
+	if err != nil {
 		return false
 	}
 	for _, t := range tables {
