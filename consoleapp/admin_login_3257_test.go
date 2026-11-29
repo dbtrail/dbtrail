@@ -264,8 +264,8 @@ func TestAdminCredentialOffered(t *testing.T) {
 	if _, _, login, _ := creds.credentialWithLogin("Admin"); login == console.AdminLoginKey {
 		t.Error("a username in another case got the admin credential (MySQL compares usernames by case)")
 	}
-	if cred, found, login, _ := creds.credentialWithLogin("shop"); !found || login != "" || fmt.Sprint(cred.Passwords) != fmt.Sprint(shim.RefusedCredential("").Passwords) {
-		t.Errorf("with the port off, a server's name got %+v %v %q; want the credential nothing matches", cred, found, login)
+	if cred, found, login, _ := creds.credentialWithLogin("shop"); !found || login != "" || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD {
+		t.Errorf("with the port off, a server's name got %+v %v %q; want the admin's path, as a decoy", cred, found, login)
 	}
 	if (flashbackCreds{srv: srv}).admin.ready() {
 		t.Error("no console address, and the admin login is ready")
@@ -333,15 +333,27 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 	if _, err := admin.Exec("SELECT * FROM orders"); !errors.As(err, &me) || me.Number != 1227 {
 		t.Errorf("a query on the admin connection: %v, want 1227", err)
 	}
-	if err := open("admin", pw, "false").Ping(); !errors.As(err, &me) || me.Number != 1045 || !strings.Contains(me.Message, "encrypted") {
-		t.Errorf("the admin without TLS: %v, want 1045 asking for encryption", err)
+	if err := open("admin", pw, "false").Ping(); !errors.As(err, &me) || me.Number != 1045 || !strings.Contains(me.Message, "Access denied for user 'admin'") {
+		t.Errorf("the admin without TLS: %v, want the generic 1045", err)
 	}
 	if err := open("admin", "wrong", "skip-verify").Ping(); !errors.As(err, &me) || me.Number != 1045 {
 		t.Errorf("a wrong password: %v, want 1045", err)
 	}
-	for _, u := range []string{"shop", "nobody"} {
-		if err := open(u, pw, "false").Ping(); !errors.As(err, &me) || me.Number != 1045 || !strings.Contains(me.Message, "turned off") {
-			t.Errorf("%s with the port off: %v, want 1045 saying the port is off", u, err)
+	// With the port off the admin is the only login and cannot be told apart:
+	// an unknown user and a server's name get the admin's wrong-password
+	// answer, word for word but the username, with TLS and without it.
+	norm := func(user string, err error) string {
+		if !errors.As(err, &me) {
+			return fmt.Sprintf("not a MySQL error: %v", err)
+		}
+		return fmt.Sprintf("%d %s", me.Number, strings.ReplaceAll(me.Message, "'"+user+"'", "'U'"))
+	}
+	for _, tlsParam := range []string{"skip-verify", "false"} {
+		bad := norm("admin", open("admin", "Wr0ng-1", tlsParam).Ping())
+		for _, u := range []string{"shop", "nobody"} {
+			if got := norm(u, open(u, "Wr0ng-1", tlsParam).Ping()); got != bad {
+				t.Errorf("tls=%s, port off: %s answers %q, the admin with a wrong password %q", tlsParam, u, got, bad)
+			}
 		}
 	}
 
@@ -356,7 +368,7 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 		want string
 	}{
 		{"mysql 8.4", []string{"mysql:8.4", "mysql", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "-e", "SHOW REPLICA STATUS"}, "1235"},
-		{"mysql 8.4 no TLS", []string{"mysql:8.4", "mysql", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "--ssl-mode=DISABLED", "-e", "SELECT 1"}, "encrypted connection"},
+		{"mysql 8.4 no TLS", []string{"mysql:8.4", "mysql", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "--ssl-mode=DISABLED", "-e", "SELECT 1"}, "Access denied"},
 		{"mariadb 11.4", []string{"mariadb:11.4", "mariadb", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "--ssl", "--skip-ssl-verify-server-cert", "-e", "START SLAVE"}, "1235"},
 	} {
 		out, _ := exec.Command("docker", append([]string{"run", "--rm", "--network", "host"}, c.args...)...).CombinedOutput()
@@ -390,5 +402,45 @@ func TestRouterPortOpensForTheAdmin(t *testing.T) {
 	none, _ := adminConsole(t, "shop", "Adm1n-pass", "shop") // a colliding login is not ready
 	if (&routerPort{srv: none, cfg: flashbackConfig{Admin: newAdminLogin(none, "http://127.0.0.1:1")}}).open() {
 		t.Error("the console login cannot log in, and the router listens")
+	}
+}
+
+// TestAdminLoginLimitParallel: attempts are reserved before the console is
+// asked, so handshakes in parallel cannot pass the limit; and every address
+// together is capped too.
+func TestAdminLoginLimitParallel(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		time.Sleep(100 * time.Millisecond)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer ts.Close()
+	run := func(n int, host func(i int) string) int {
+		mu.Lock()
+		calls = 0
+		mu.Unlock()
+		a := newAdminLogin(nil, ts.URL)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_, _ = a.verify(tcpAddr(host(i)), "admin", "Wr0ng-guess-77")
+			}(i)
+		}
+		wg.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		return calls
+	}
+	if got := run(40, func(int) string { return "10.1.0.1" }); got != adminLoginFailures {
+		t.Errorf("40 parallel logins from one address reached the console %d times, want %d", got, adminLoginFailures)
+	}
+	if got := run(100, func(i int) string { return fmt.Sprintf("10.2.%d.%d", i/250, i%250+1) }); got != adminLoginGlobal {
+		t.Errorf("100 parallel logins from 100 addresses reached the console %d times, want the router's cap %d", got, adminLoginGlobal)
 	}
 }
