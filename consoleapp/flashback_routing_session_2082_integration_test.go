@@ -823,9 +823,17 @@ func TestIntegrationFlashbackRoutedSessionMariaDB(t *testing.T) {
 	if got, want := rig.scan(t, c, "copy"), inZone(t, "Etc/GMT+5"); !reflect.DeepEqual(got, want) {
 		t.Errorf("after EXECUTE IMMEDIATE: %v, want -05:00's %v", got, want)
 	}
-	must(c, "BEGIN NOT ATOMIC SET time_zone = '+09:00'; END")
+	// A compound statement is refused on a port that forwards writes (#3257):
+	// it can run SQL the port cannot read. The session stays as it was.
+	if _, err := c.ExecContext(context.Background(), "BEGIN NOT ATOMIC SET time_zone = '+09:00'; END"); mysqlCode(err) != 1235 {
+		t.Errorf("BEGIN NOT ATOMIC ... END on a read-write port: %v, want 1235", err)
+	}
+	if got, want := rig.scan(t, c, "copy"), inZone(t, "Etc/GMT+5"); !reflect.DeepEqual(got, want) {
+		t.Errorf("after the refused BEGIN NOT ATOMIC: %v, want -05:00's %v as before", got, want)
+	}
+	must(c, "SET time_zone = '+09:00'")
 	if got, want := rig.scan(t, c, "copy"), inZone(t, "Asia/Tokyo"); !reflect.DeepEqual(got, want) {
-		t.Errorf("after BEGIN NOT ATOMIC ... END: %v, want +09:00's %v", got, want)
+		t.Errorf("under +09:00: %v, want %v", got, want)
 	}
 	// MariaDB's own modes that change an answer.
 	for _, mode := range []string{"EMPTY_STRING_IS_NULL", "TIME_ROUND_FRACTIONAL", "PAD_CHAR_TO_FULL_LENGTH", "ORACLE"} {

@@ -2776,6 +2776,36 @@ What this is and is not:
     forwarding account above is for. Refusals are counted as
     `route="refused"`, `reason="read_only"`, and the **Connect a SQL
     client** panel says which mode the port is in.
+- **Replication statements never reach your MySQL.** `CHANGE REPLICATION
+  SOURCE TO` / `CHANGE MASTER TO`, `CHANGE REPLICATION FILTER`, `START` and
+  `STOP REPLICA` / `SLAVE` and `RESET REPLICA` / `SLAVE` are answered by the
+  port itself, with MySQL's error 1227 ("you need (at least one of) the
+  SUPER or REPLICATION_SLAVE_ADMIN privilege(s)"), on every connection and
+  whether the port is read-only or not. Before, with `--route-read-only=false`
+  they were forwarded to the source as written, password included. The rule
+  is conservative: a statement is refused when its words (`CHANGE MASTER`,
+  `CHANGE REPLICATION`, `START` / `STOP` / `RESET` followed by `REPLICA`,
+  `SLAVE`, `REPLICATION` or `GROUP_REPLICATION`) appear anywhere in it: after a
+  label, inside a compound statement or a `SET STATEMENT ... FOR`, inside an
+  executable comment, in any statement of a multi-statement packet, and
+  inside a quoted value, read as MySQL builds it (`'CHANGE ' 'MASTER TO ...'`,
+  hex and bit literals, UTF-16). So a row's text that holds those words
+  (`INSERT ... VALUES ('remember to stop slave first')`) is refused too, with
+  an error that says why; send such a statement to your MySQL directly.
+  `SHOW REPLICA STATUS` changes nothing and is forwarded as before. With
+  `--route-read-only=false` the port also refuses, with error 1235, what it
+  cannot read: a `PREPARE ... FROM @variable` or from an expression, MariaDB's
+  `EXECUTE IMMEDIATE` of anything but a literal, and MariaDB's compound
+  statements (`BEGIN NOT ATOMIC`, `IF`, `CASE`, `LOOP`, `REPEAT`, `WHILE`,
+  `FOR`). With the read-only screen on, every `PREPARE`, `EXECUTE` and
+  compound statement is refused already (1290).
+  **This screen reads text; it is not the guard.** A stored routine that
+  runs a replication statement, or SQL built in pieces it cannot follow, is
+  outside what any text screen sees. The guard is the forwarding account:
+  give it no `REPLICATION_SLAVE_ADMIN`, no `SUPER` and no `ALL PRIVILEGES`.
+  The web interface reads what that account holds, as `SHOW GRANTS` says
+  (`GET /api/servers/{id}/route-grants`, where `SUPER` and
+  `REPLICATION_SLAVE_ADMIN` are listed under `other`).
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects
