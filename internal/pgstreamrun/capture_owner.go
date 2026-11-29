@@ -72,9 +72,11 @@ func isLockWaitTimeout(err error) bool {
 // does, so it is handled as errCaptureOwnerChanged (errors.Is matches both).
 type ownerBusyError struct{ err error }
 
+// Error is plain words, as the console shows it; the lock wait error stays
+// reachable through Unwrap.
 func (e *ownerBusyError) Error() string {
-	return fmt.Sprintf("pgstreamrun: another capture run held the capture owner for more than %ds (its start cleanup), so this one stops without writing; "+
-		"the run that holds the capture resumes from the last position saved: %v", ownerLockWaitSeconds, e.err)
+	return fmt.Sprintf("pgstreamrun: another capture run is starting on this index and kept the capture for more than %d seconds, so this one stops without saving its position; "+
+		"the run that holds the capture now resumes from the last position saved", ownerLockWaitSeconds)
 }
 
 func (e *ownerBusyError) Unwrap() []error { return []error{errCaptureOwnerChanged, e.err} }
@@ -183,7 +185,14 @@ func withOwner(ctx context.Context, db *sql.DB, token, step, what string, work f
 			dropConn(conn)
 		}
 	}()
-	for _, q := range []string{fmt.Sprintf("SET SESSION wait_timeout = %d, innodb_lock_wait_timeout = %d", ownedSaveIdleSeconds, ownerLockWaitSeconds), "START TRANSACTION"} {
+	// The session's own values are kept and put back, not the server's: a
+	// DSN may set either (go-sql-driver sends its unknown parameters as
+	// SET), and the connection goes back to the pool after.
+	for _, q := range []string{
+		"SET @bt_owner_wait = @@SESSION.wait_timeout, @bt_owner_lock_wait = @@SESSION.innodb_lock_wait_timeout",
+		fmt.Sprintf("SET SESSION wait_timeout = %d, innodb_lock_wait_timeout = %d", ownedSaveIdleSeconds, ownerLockWaitSeconds),
+		"START TRANSACTION",
+	} {
 		if _, err := conn.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("pgstreamrun: start the transaction to %s: %w", what, err)
 		}
@@ -200,7 +209,7 @@ func withOwner(ctx context.Context, db *sql.DB, token, step, what string, work f
 	}
 	// The short wait was for the owner row only: work waits on its own rows
 	// as any index write does.
-	if _, err := conn.ExecContext(ctx, "SET SESSION innodb_lock_wait_timeout = @@GLOBAL.innodb_lock_wait_timeout"); err != nil {
+	if _, err := conn.ExecContext(ctx, "SET SESSION innodb_lock_wait_timeout = @bt_owner_lock_wait"); err != nil {
 		return fmt.Errorf("pgstreamrun: start the transaction to %s: %w", what, err)
 	}
 	if beforeWrite != nil {
@@ -214,7 +223,7 @@ func withOwner(ctx context.Context, db *sql.DB, token, step, what string, work f
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return fmt.Errorf("pgstreamrun: commit the transaction to %s: %w", what, err)
 	}
-	if _, err := conn.ExecContext(ctx, "SET SESSION wait_timeout = @@GLOBAL.wait_timeout"); err != nil {
+	if _, err := conn.ExecContext(ctx, "SET SESSION wait_timeout = @bt_owner_wait"); err != nil {
 		return nil // committed; the deferred drop only discards the connection
 	}
 	done = true

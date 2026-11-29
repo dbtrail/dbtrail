@@ -1601,11 +1601,13 @@ func loadStreamStatePG(db *sql.DB) (*pgStreamState, error) {
 // COMMIT, so the run that claims next reads the position after this cleanup.
 //
 // The saved position and its event are read before that transaction, so it
-// holds no lock on stream_state through the DELETE. Nothing changes them in
-// between without the check refusing: the position is written only by the
-// run that owns the capture, which is this one until another claims it, and
-// a claim in between makes the check fail. What the transaction keeps through
-// the DELETE is the owner row (and the table's metadata lock).
+// holds no lock on stream_state through the DELETE. A capture changes them
+// in between only by saving, which only the run that owns the capture does:
+// this one, until another claims it, and a claim in between makes the check
+// fail. The one writer that does not go through the owner row, `bintrail-pg
+// reset` (clearCheckpoint), is to be run with capture stopped. What the
+// transaction keeps through the DELETE is the owner row (and the table's
+// metadata lock).
 //
 // It runs under the run's ctx and no write timeout, as before it was fenced:
 // with no event recorded it reads the whole table. A run that claims

@@ -323,7 +323,9 @@ func (j *monitorJob) streamHooks() *streamrun.Hooks {
 // No OnGapAutoAdvance: a lost PG slot is fatal (pgstreamrun.One returns it and
 // the supervisor reconnects), not a continue-after-loss — the durable
 // gap_lost_detail persisted by the capturer is re-hydrated by Start instead.
-// Its one phase is the creation of the replication slot (#3178).
+// Its phases are the creation of the replication slot (#3178) and, before
+// that, the wait for another run's start cleanup on the index
+// (resume_cleanup_waiting, while the claim of the capture waits on it).
 func (j *monitorJob) pgStreamHooks() *pgstreamrun.Hooks {
 	return &pgstreamrun.Hooks{
 		OnCheckpoint:      j.progressIfConnected,

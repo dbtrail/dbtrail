@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/streamrun"
 	"github.com/dbtrail/dbtrail/internal/testutil"
@@ -363,4 +364,98 @@ func TestIntegrationPGOneStopsWhenTheCaptureIsTakenBeforeItsCleanup(t *testing.T
 	if got := pgCount(t, db); got != 2 {
 		t.Errorf("the index holds %d row(s), want both", got)
 	}
+}
+
+// A claim's try lowers its session's lock wait; that connection is discarded,
+// so no later statement of the pool runs with the short wait.
+func TestIntegrationPGClaimLeavesNoShortLockWaitInThePool(t *testing.T) {
+	db := lockIndex(t)
+	db.SetMaxOpenConns(1) // the next statement gets the claim's connection if it went back
+	var before int
+	if err := db.QueryRow(`SELECT @@SESSION.innodb_lock_wait_timeout`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before == ownerLockWaitSeconds {
+		t.Fatalf("the index's lock wait is already %d; the test needs another", before)
+	}
+	mustClaim(t, db)
+	var after int
+	if err := db.QueryRow(`SELECT @@SESSION.innodb_lock_wait_timeout`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Errorf("after a claim the pool's connection waits %d s for locks, want %d", after, before)
+	}
+}
+
+// A save and a start cleanup lower the lock wait only for the owner row: the
+// DELETE runs with the wait the connection had (here the DSN's), and the
+// connection goes back to the pool with its own values, not the server's.
+func TestIntegrationPGOwnerTransactionKeepsTheSessionsOwnWaits(t *testing.T) {
+	main, name := testutil.CreateTestDB(t)
+	ctx := context.Background()
+	if err := indexer.CreateIndexTables(ctx, main, 4, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	db, err := config.Connect(testutil.BaseDSN() + "/" + name + "?innodb_lock_wait_timeout=120&wait_timeout=600")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	session := func(t *testing.T, when string) {
+		t.Helper()
+		var lockWait, idle int
+		if err := db.QueryRow(`SELECT @@SESSION.innodb_lock_wait_timeout, @@SESSION.wait_timeout`).Scan(&lockWait, &idle); err != nil {
+			t.Fatal(err)
+		}
+		if lockWait != 120 || idle != 600 {
+			t.Errorf("%s: the connection waits %d s for locks and %d s idle, want the DSN's 120 and 600", when, lockWait, idle)
+		}
+	}
+	session(t, "before")
+	a := mustClaim(t, db)
+	leftAt(t, main, 0x100, 1)
+	leftAt(t, main, 0x200, 2)
+	if err := saveCheckpointPG(db, &pgStreamState{serverID: 91, owner: a, eventsIndexed: 1}, 0x100); err != nil {
+		t.Fatal(err)
+	}
+	session(t, "after a save")
+
+	// The wait the cleanup's connection has when its DELETE runs, read from
+	// another connection (the one connection of db is inside the cleanup).
+	prev := beforeWrite
+	t.Cleanup(func() { beforeWrite = prev })
+	var during []string
+	beforeWrite = func(step string) {
+		if step != "cleanup" {
+			return
+		}
+		rs, err := main.Query(`SELECT v.VARIABLE_VALUE FROM performance_schema.variables_by_thread v
+			JOIN performance_schema.user_variables_by_thread u ON u.THREAD_ID = v.THREAD_ID AND u.VARIABLE_NAME = 'bt_owner_lock_wait'
+			JOIN performance_schema.threads th ON th.THREAD_ID = v.THREAD_ID
+			WHERE v.VARIABLE_NAME = 'innodb_lock_wait_timeout' AND th.PROCESSLIST_DB = ?`, name)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer rs.Close()
+		for rs.Next() {
+			var v string
+			if err := rs.Scan(&v); err != nil {
+				t.Error(err)
+				return
+			}
+			during = append(during, v)
+		}
+	}
+	n, _, err := deleteEventsPastCheckpointPG(ctx, db, a, 0x100)
+	beforeWrite = prev
+	if err != nil || n != 1 {
+		t.Fatalf("the cleanup removed %d row(s), %v; want the 1 past 100", n, err)
+	}
+	if len(during) != 1 || during[0] != "120" {
+		t.Errorf("the cleanup's DELETE ran with a lock wait of %v, want [120], the connection's own", during)
+	}
+	session(t, "after a cleanup")
 }
