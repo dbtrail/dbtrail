@@ -263,7 +263,7 @@ func TestPGFoldWritesTyped(t *testing.T) {
 			dead, rows = append(dead, d), append(rows, r)
 		}
 		expect = stateSet(t, duck, pgdelta.TextStateSQL(base, dead, rows))
-		folded, total, err := pgFoldPairIntoFile(ctx, duck, base, dead, rows, filepath.Join(dir, "next", "public", "orders.parquet"), md)
+		folded, total, err := pgFoldPairIntoFile(ctx, duck, base, dead, rows, ordersKey, filepath.Join(dir, "next", "public", "orders.parquet"), md)
 		if err != nil {
 			t.Fatalf("typed base %v: %v", typedBase, err)
 		}
@@ -409,7 +409,7 @@ func TestPGFoldOfAnUntypableValueIsText(t *testing.T) {
 		writeFoldBase(t, base, true, foldRows())
 		d, r := writeFoldPair(t, duck, base, 0, map[string][]string{"1": row})
 		expect := stateSet(t, duck, pgdelta.TextStateSQL(base, []string{d}, []string{r}))
-		folded, _, err := pgFoldPairIntoFile(ctx, duck, base, []string{d}, []string{r}, filepath.Join(dir, "next", "public", "orders.parquet"), md)
+		folded, _, err := pgFoldPairIntoFile(ctx, duck, base, []string{d}, []string{r}, ordersKey, filepath.Join(dir, "next", "public", "orders.parquet"), md)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
