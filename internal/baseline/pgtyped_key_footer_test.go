@@ -216,7 +216,7 @@ func TestCheckPGTypedColumnsKey(t *testing.T) {
 // value written before version 3, byte for byte.
 func TestEncodePGTypedList(t *testing.T) {
 	cols := map[string]string{"a": "INTEGER", "d": "DATE"}
-	old, err := EncodePGTypedColumns(cols)
+	old, err := EncodePGTypedList(cols, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,5 +328,74 @@ func TestPGTypedListTypesAreTheWriters(t *testing.T) {
 	}
 	if MetaKeyPGTypedColumns != pgtypedlist.MetaKey {
 		t.Fatalf("%q is not %q", MetaKeyPGTypedColumns, pgtypedlist.MetaKey)
+	}
+}
+
+// Which key columns a snapshot stores typed: an int2, int4 or int8 key
+// column, never a key column of another type, and each one is listed under
+// "key" by the list a writer writes.
+func TestPGTypedColumnsKeyColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rel  PGRelation
+		want map[string]string
+		list string
+	}{
+		{"a bigint key", PGRelation{OID: 1, PrimaryKey: []string{"id"}, Columns: []PGColumn{
+			{Name: "id", TypeOID: pgOIDInt8, TypeMod: -1}, {Name: "t", TypeOID: pgOIDText, TypeMod: -1}}},
+			map[string]string{"id": "BIGINT"}, `{"v":3,"columns":{"id":"BIGINT"},"key":["id"]}`},
+		{"a key of an int and text", PGRelation{OID: 2, PrimaryKey: []string{"w", "k"}, Columns: []PGColumn{
+			{Name: "k", TypeOID: pgOIDText, TypeMod: -1}, {Name: "w", TypeOID: pgOIDInt4, TypeMod: -1}, {Name: "n", TypeOID: pgOIDInt2, TypeMod: -1}}},
+			map[string]string{"w": "INTEGER", "n": "SMALLINT"}, `{"v":3,"columns":{"n":"SMALLINT","w":"INTEGER"},"key":["w"]}`},
+		{"every key column an integer, a name to quote", PGRelation{OID: 3, PrimaryKey: []string{"Mixed Case", "b"}, Columns: []PGColumn{
+			{Name: "Mixed Case", TypeOID: pgOIDInt2, TypeMod: -1}, {Name: "b", TypeOID: pgOIDInt8, TypeMod: -1}}},
+			map[string]string{"Mixed Case": "SMALLINT", "b": "BIGINT"}, `{"v":3,"columns":{"Mixed Case":"SMALLINT","b":"BIGINT"},"key":["Mixed Case","b"]}`},
+		// Keys of other types stay text; the other columns are stored as
+		// before, under the list of before.
+		{"a uuid key", PGRelation{OID: 4, PrimaryKey: []string{"u"}, Columns: []PGColumn{
+			{Name: "u", TypeOID: pgOIDUUID, TypeMod: -1}, {Name: "a", TypeOID: pgOIDInt4, TypeMod: -1}}},
+			map[string]string{"a": "INTEGER"}, `{"v":1,"columns":{"a":"INTEGER"}}`},
+		{"a numeric(p,0) key", PGRelation{OID: 5, PrimaryKey: []string{"n"}, Columns: []PGColumn{
+			{Name: "n", TypeOID: pgOIDNumeric, TypeMod: numericMod(15, 0)}, {Name: "d", TypeOID: pgOIDDate, TypeMod: -1}}},
+			map[string]string{"d": "DATE"}, `{"v":1,"columns":{"d":"DATE"}}`},
+		{"oid and date keys", PGRelation{OID: 6, PrimaryKey: []string{"o", "d"}, Columns: []PGColumn{
+			{Name: "o", TypeOID: pgOIDOID, TypeMod: -1}, {Name: "d", TypeOID: pgOIDDate, TypeMod: -1}, {Name: "b", TypeOID: pgOIDBool, TypeMod: -1}}},
+			map[string]string{"b": "BOOLEAN"}, `{"v":2,"columns":{"b":"BOOLEAN"}}`},
+		{"a domain over an integer as the key", PGRelation{OID: 7, PrimaryKey: []string{"id"}, Columns: []PGColumn{
+			{Name: "id", TypeOID: 70000, TypeMod: -1}}}, nil, ""},
+		{"an integer key in a table with two names that differ only in case", PGRelation{OID: 8, PrimaryKey: []string{"id"}, Columns: []PGColumn{
+			{Name: "id", TypeOID: pgOIDInt8, TypeMod: -1}, {Name: "A", TypeOID: pgOIDText, TypeMod: -1}, {Name: "a", TypeOID: pgOIDText, TypeMod: -1}}}, nil, ""},
+		{"no primary key", PGRelation{OID: 9, Columns: []PGColumn{{Name: "id", TypeOID: pgOIDInt8, TypeMod: -1}}}, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PGTypedColumns(tc.rel)
+			if len(got) != len(tc.want) {
+				t.Fatalf("stores %v, want %v", got, tc.want)
+			}
+			for k, v := range tc.want {
+				if got[k] != v {
+					t.Fatalf("stores %v, want %v", got, tc.want)
+				}
+			}
+			if len(got) == 0 {
+				return
+			}
+			enc, err := EncodePGTypedFor(tc.rel.PrimaryKey, got)
+			if err != nil || enc != tc.list {
+				t.Fatalf("the list is %s, %v; want %s", enc, err, tc.list)
+			}
+			// What a writer writes, a reader of this version takes.
+			l, err := ParsePGTypedColumns(enc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckPGTypedColumns(tc.rel, l); err != nil {
+				t.Fatalf("the list the writer writes does not agree with the shape: %v", err)
+			}
+		})
+	}
+	// A key column the list does not store is not under "key".
+	if enc, err := EncodePGTypedFor([]string{"id", "k"}, map[string]string{"a": "INTEGER"}); err != nil || enc != `{"v":1,"columns":{"a":"INTEGER"}}` {
+		t.Fatalf("%s, %v", enc, err)
 	}
 }

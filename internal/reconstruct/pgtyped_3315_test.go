@@ -22,7 +22,7 @@ func writePGTypedPair(t *testing.T, cols []string, typed map[string]string, rows
 		}
 		var err error
 		if asTyped {
-			enc, _ := baseline.EncodePGTypedColumns(typed)
+			enc, _ := baseline.EncodePGTypedList(typed, nil)
 			w, err = baseline.NewPGWriter(path, cols, typed, baseline.WriterConfig{Compression: "none", RowGroupSize: 2,
 				Metadata: map[string]string{baseline.MetaKeyPGTypedColumns: enc}})
 		} else {

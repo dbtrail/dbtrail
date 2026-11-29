@@ -28,7 +28,7 @@ CPU and memory do different jobs for SQL on the copy. The CPU decides how fast r
 
 Almost all of that CPU is the SQL engine. In a profile of an 8 vCPU machine running the PostgreSQL router under a CH-benCHmark load (0.152.0, [#3321](https://github.com/dbtrail/dbtrail/issues/3321)), the processes that run SQL on the copy took 94 % of the CPU. About 25 % of the machine went to turning the copy's text columns back into numbers, dates and times, and 23 % to joining tables. DBTrail's own code, the network and the hop through the router took under 3 % together.
 
-A PostgreSQL snapshot now stores whole number, `date`, `uuid` and `numeric(p,s)` columns as their type instead of as text (the primary key's columns stay text), so reports on them skip that conversion ([postgres.md](postgres.md#columns-a-snapshot-stores-as-their-type)). In a test on a 6-million-row table, one report went from about 220 ms to about 115 ms. The measurements below were taken before this change, on a copy where every column is text.
+A PostgreSQL snapshot now stores whole number, `date`, `uuid` and `numeric(p,s)` columns as their type instead of as text (of the primary key, only its whole number columns), so reports on them skip that conversion ([postgres.md](postgres.md#columns-a-snapshot-stores-as-their-type)). In a test on a 6-million-row table, one report went from about 220 ms to about 115 ms. The measurements below were taken before this change, on a copy where every column is text.
 
 #### Which machine
 

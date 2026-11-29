@@ -10,8 +10,9 @@ import (
 func numericMod(p, s int) int32 { return int32((p<<16)|s) + 4 }
 
 // Which columns a snapshot file stores typed (#3315): the whole numbers,
-// oid, date, uuid and a numeric with a precision and a scale below it, and
-// never a key column, an array, a domain or a table with no primary key.
+// oid, date, uuid and a numeric with a precision and a scale below it; of
+// the key only the whole numbers; never an array, a domain or a table with
+// no primary key.
 func TestPGTypedColumns(t *testing.T) {
 	rel := PGRelation{OID: 1, PrimaryKey: []string{"id", "k"}, Columns: []PGColumn{
 		{Name: "id", TypeOID: pgOIDInt8, TypeMod: -1},
@@ -48,7 +49,10 @@ func TestPGTypedColumns(t *testing.T) {
 	}}
 	got := PGTypedColumns(rel)
 	want := map[string]string{
-		"a": "SMALLINT", "b": "INTEGER", "c": "BIGINT", "o": "UINTEGER", "d": "DATE", "u": "UUID",
+		// The key (id bigint, k text): its integer part is stored typed,
+		// its text part stays text.
+		"id": "BIGINT",
+		"a":  "SMALLINT", "b": "INTEGER", "c": "BIGINT", "o": "UINTEGER", "d": "DATE", "u": "UUID",
 		"n": "DECIMAL(12,2)", "n0": "DECIMAL(15,0)", "n38": "DECIMAL(38,37)", "select": "INTEGER",
 		"ts": "TIMESTAMP", "ts3": "TIMESTAMP", "tz": "TIMESTAMPTZ", "tm": "TIME", "bo": "BOOLEAN",
 	}
@@ -81,7 +85,7 @@ func TestPGTypedColumns(t *testing.T) {
 // this build does not store is refused.
 func TestPGTypedColumnsFooter(t *testing.T) {
 	in := map[string]string{"a": "INTEGER", "n": "DECIMAL(12,2)", "Mixed Case|x": "DATE"}
-	enc, err := EncodePGTypedColumns(in)
+	enc, err := EncodePGTypedList(in, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +109,7 @@ func TestPGTypedColumnsFooter(t *testing.T) {
 		if err := json.Unmarshal([]byte(cols), &m); err != nil {
 			t.Fatal(err)
 		}
-		enc, err := EncodePGTypedColumns(m)
+		enc, err := EncodePGTypedList(m, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

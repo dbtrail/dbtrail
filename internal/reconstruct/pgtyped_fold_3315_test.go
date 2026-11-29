@@ -82,8 +82,39 @@ func foldFooter(t *testing.T, md map[string]string) map[string]string {
 	return out
 }
 
+// writeFoldBaseOld writes the table's file at path as a snapshot of the
+// versions before integer keys were stored typed wrote it: the columns
+// that version stored typed, the key id as text, under a list of version 2.
+func writeFoldBaseOld(t *testing.T, path string, rows [][]string) {
+	t.Helper()
+	cols := baseline.PGTypedColumns(foldRel)
+	delete(cols, "id")
+	enc, err := baseline.EncodePGTypedList(cols, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(enc, `{"v":2,`) {
+		t.Fatalf("the old list is written as %s", enc)
+	}
+	w, err := baseline.NewPGWriter(path, foldCols, cols, baseline.WriterConfig{Compression: "none", RowGroupSize: 2,
+		Metadata: foldFooter(t, map[string]string{baseline.MetaKeyPGTypedColumns: enc})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		v, n := foldSplit(r)
+		if err := w.WriteRow(v, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // writeFoldBase writes the table's file at path, every column as text or,
-// typed, the columns a snapshot stores typed (with their footer key).
+// typed, the columns a snapshot of this version stores typed, its integer
+// key among them, with their footer key.
 func writeFoldBase(t *testing.T, path string, typed bool, rows [][]string) {
 	t.Helper()
 	var w interface {
@@ -93,7 +124,7 @@ func writeFoldBase(t *testing.T, path string, typed bool, rows [][]string) {
 	var err error
 	if typed {
 		cols := baseline.PGTypedColumns(foldRel)
-		enc, eerr := baseline.EncodePGTypedColumns(cols)
+		enc, eerr := baseline.EncodePGTypedFor(foldRel.PrimaryKey, cols)
 		if eerr != nil {
 			t.Fatal(eerr)
 		}
@@ -250,10 +281,18 @@ func TestPGFoldWritesTyped(t *testing.T) {
 	}
 	// The footer a fold writes: the snapshot's own, as a fold is given it.
 	md := foldFooter(t, map[string]string{"k": "v"})
-	fold := func(typedBase bool) (folded string, expect []string) {
+	// The base a fold starts from: text, typed as a snapshot of this
+	// version writes it, or typed as one of the versions before (its key
+	// as text, a list of version 2).
+	const baseText, baseNew, baseOld = 0, 1, 2
+	fold := func(kind int) (folded string, expect []string) {
 		dir := t.TempDir()
 		base := filepath.Join(dir, "public", "orders.parquet")
-		writeFoldBase(t, base, typedBase, foldRows())
+		if kind == baseOld {
+			writeFoldBaseOld(t, base, foldRows())
+		} else {
+			writeFoldBase(t, base, kind == baseNew, foldRows())
+		}
 		var dead, rows []string
 		for seq, c := range foldChanges {
 			d, r := writeFoldPair(t, duck, base, seq, c)
@@ -262,19 +301,22 @@ func TestPGFoldWritesTyped(t *testing.T) {
 		expect = stateSet(t, duck, pgdelta.TextStateSQL(base, dead, rows))
 		folded, total, err := pgFoldPairIntoFile(ctx, duck, base, dead, rows, ordersKey, filepath.Join(dir, "next", "public", "orders.parquet"), md)
 		if err != nil {
-			t.Fatalf("typed base %v: %v", typedBase, err)
+			t.Fatalf("base %d: %v", kind, err)
 		}
 		if total != int64(len(expect)) {
-			t.Fatalf("typed base %v: %d rows, want %d", typedBase, total, len(expect))
+			t.Fatalf("base %d: %d rows, want %d", kind, total, len(expect))
 		}
 		return folded, expect
 	}
-	fromText, expect := fold(false)
-	fromTyped, expectTyped := fold(true)
-	if !reflect.DeepEqual(expect, expectTyped) {
-		t.Fatalf("the chains leave other text:\n%s\n%s", strings.Join(expect, "\n"), strings.Join(expectTyped, "\n"))
+	fromText, expect := fold(baseText)
+	fromTyped, expectTyped := fold(baseNew)
+	// A base of a version before this one folds as well, into a file of
+	// this version: its key typed, under a list of version 3.
+	fromOld, expectOld := fold(baseOld)
+	if !reflect.DeepEqual(expect, expectTyped) || !reflect.DeepEqual(expect, expectOld) {
+		t.Fatalf("the chains leave other text:\n%s\n%s\n%s", strings.Join(expect, "\n"), strings.Join(expectTyped, "\n"), strings.Join(expectOld, "\n"))
 	}
-	for name, p := range map[string]string{"text base": fromText, "typed base": fromTyped} {
+	for name, p := range map[string]string{"text base": fromText, "typed base": fromTyped, "base of a version before": fromOld} {
 		requireRereadable(t, name, p, foldTypedList)
 		if got, _ := footerKey(t, duck, p, "k"); got != "v" {
 			t.Errorf("%s: the footer lost a key: %q", name, got)
@@ -283,6 +325,10 @@ func TestPGFoldWritesTyped(t *testing.T) {
 		if err := duck.QueryRow("SELECT typeof(b), typeof(tz), typeof(t) FROM read_parquet('" + p + "') LIMIT 1").Scan(&b, &tz, &tx); err != nil || b != "BOOLEAN" || tz != "TIMESTAMP WITH TIME ZONE" || tx != "VARCHAR" {
 			t.Errorf("%s: the fold holds b %s, tz %s, t %s (%v)", name, b, tz, tx, err)
 		}
+		var id string
+		if err := duck.QueryRow("SELECT typeof(id) FROM read_parquet('" + p + "') LIMIT 1").Scan(&id); err != nil || id != "INTEGER" {
+			t.Errorf("%s: the fold holds the key id as %s (%v)", name, id, err)
+		}
 		if got := fileSet(t, duck, p); !reflect.DeepEqual(got, expect) {
 			t.Errorf("%s: the folded file reads otherwise than the chain left it:\n%s\nwant\n%s", name, strings.Join(got, "\n"), strings.Join(expect, "\n"))
 		}
@@ -290,7 +336,7 @@ func TestPGFoldWritesTyped(t *testing.T) {
 
 	// The same fold with typed columns off: text, at the same row numbers.
 	t.Setenv(baseline.PGTypedDisableEnv, "0")
-	asText, _ := fold(true)
+	asText, _ := fold(baseNew)
 	t.Setenv(baseline.PGTypedDisableEnv, "")
 	if _, ok := footerKey(t, duck, asText, baseline.MetaKeyPGTypedColumns); ok {
 		t.Fatalf("BINTRAIL_PG_TYPED_COPY=0: the fold stores columns typed")
@@ -423,15 +469,19 @@ func TestPGFoldOfAnUntypableValueIsText(t *testing.T) {
 // with the same rows as with typed columns off, and its key index.
 func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 	str := func(s string) any { return s }
-	// The base is written as text, typed, or typed with its integer key
-	// stored as a number under a list of version 3.
-	const textBase, typedBase, keyTypedBase = 0, 1, 2
+	// The base is written as text, typed as a snapshot of this version
+	// writes it, typed with its integer key under a list written by hand,
+	// or typed as a version before this one wrote it (key as text, v2).
+	const textBase, typedBase, keyTypedBase, oldBase = 0, 1, 2, 3
 	run := func(base int, changes map[string]*query.ResultRow) string {
 		t.Helper()
 		src := filepath.Join(t.TempDir(), "public", "orders.parquet")
-		if base == keyTypedBase {
+		switch base {
+		case keyTypedBase:
 			writeFoldBaseKeyTyped(t, src, foldRows())
-		} else {
+		case oldBase:
+			writeFoldBaseOld(t, src, foldRows())
+		default:
 			writeFoldBase(t, src, base == typedBase, foldRows())
 		}
 		srcMeta, err := baseline.ReadParquetMetadata(src)
@@ -468,6 +518,7 @@ func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 		return rows
 	}
 	fromText, fromTyped, fromKeyTyped := run(textBase, changes("11:11:11")), run(typedBase, changes("11:11:11")), run(keyTypedBase, changes("11:11:11"))
+	fromOld := run(oldBase, changes("11:11:11"))
 	t.Setenv(baseline.PGTypedDisableEnv, "off")
 	asText := run(typedBase, changes("11:11:11"))
 	t.Setenv(baseline.PGTypedDisableEnv, "")
@@ -480,7 +531,7 @@ func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 	if len(want) != 5 {
 		t.Fatalf("the merge leaves %d rows, want 5:\n%s", len(want), strings.Join(want, "\n"))
 	}
-	for name, p := range map[string]string{"text base": fromText, "typed base": fromTyped, "key typed base": fromKeyTyped} {
+	for name, p := range map[string]string{"text base": fromText, "typed base": fromTyped, "key typed base": fromKeyTyped, "base of a version before": fromOld} {
 		requireRereadable(t, name, p, foldTypedList)
 		if got, ok := footerKey(t, duck, p, baseline.MetaKeyPGRelation); !ok || got != foldFooter(t, nil)[baseline.MetaKeyPGRelation] {
 			t.Errorf("%s: the merge lost the table's shape", name)

@@ -504,7 +504,8 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 		// The footer a table file carries: the run's own, without the keys
 		// of a pair.
 		stepAt = time.Now()
-		folded, total, ferr := pgFoldPair(ctx, duck, src, deadFiles, rowsFiles, pgKeyCheck{in.Schema, in.Table, keyCols}, dst, snapshotFileMetadata(in))
+		foldCtx, typedNote := withPGTypedFallbackNote(ctx)
+		folded, total, ferr := pgFoldPair(foldCtx, duck, src, deadFiles, rowsFiles, pgKeyCheck{in.Schema, in.Table, keyCols}, dst, snapshotFileMetadata(in))
 		steps.foldPair = time.Since(stepAt)
 		// The pair goes before the file takes its place: a table file with
 		// the pair of another beside it must never be in a folder.
@@ -524,6 +525,9 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 				os.Remove(folded)
 			} else {
 				pgdelta.WriteKeyIndexBeside(ctx, in.Schema, in.Table, dst, keyCols, in.DuckDBTuning)
+				if rep != nil {
+					rep.PGTypedFallback = typedNote.String()
+				}
 			}
 		}
 		if ferr != nil {
@@ -778,7 +782,11 @@ func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, ro
 		if err != nil {
 			return fail(err)
 		}
-		switch err := copyTo(pgTypedFoldSQL(state, typed), pgTypedParquetOptions, mdTyped); {
+		err = pgTypedWriteFault()
+		if err == nil {
+			err = copyTo(pgTypedFoldSQL(state, typed), pgTypedParquetOptions, mdTyped)
+		}
+		switch {
 		case err == nil:
 			written = true
 		case isPGNotTyped(err):
@@ -787,9 +795,10 @@ func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, ro
 		case ctx.Err() != nil:
 			return fail(ctx.Err())
 		default:
-			// The text fold is what this did before: written as text,
-			// and the log says why.
+			// The text fold is what this did before: written as text;
+			// the log says why, and so does the table's report.
 			slog.Warn("a PostgreSQL table could not be folded with its typed columns; it is folded with every column as text", "file", base, "error", err)
+			notePGTypedFallback(ctx, "folded with every column as text: "+err.Error())
 			os.Remove(tmp)
 		}
 	}

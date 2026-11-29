@@ -543,3 +543,64 @@ func TestPGTailKeys(t *testing.T) {
 		t.Fatalf("the tail's keys are not matched as they are:\n%s", plain)
 	}
 }
+
+// Under a pair (an anti join by file row number) and a tail (an anti join
+// by key), the pinned view's filter on a key column the file stores as a
+// number reaches the reader of the file, so the reader can skip row groups
+// by it; and the rows read are the ones the view holds, none skipped
+// wrongly. With the key as text, nothing reaches the reader.
+func TestPGTypedKeyFilterReachesTheReader(t *testing.T) {
+	c := keyCases()[0] // every key column an integer
+	tail := writeKeyTail(t, c)
+	for _, tc := range []struct {
+		name       string
+		pair, tail bool
+	}{{"alone", false, false}, {"pair", true, false}, {"tail", false, true}, {"pair and tail", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, typed := range []bool{false, true} {
+				root := t.TempDir()
+				base := writeKeyBase(t, root, c, typed)
+				if tc.pair {
+					writeKeyPair(t, base, c)
+				}
+				tbl := typedTable(t, base)
+				if tc.tail {
+					tbl.Tail = &TableTail{Paths: []string{tail}, PK: c.rel.PrimaryKey}
+				}
+				db := execViews(t, pgPairGenerate(root, FollowNone, tbl))
+				var plan strings.Builder
+				rows, err := db.Query("EXPLAIN SELECT * FROM public.orders WHERE no_o_id = 2")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for rows.Next() {
+					var k, v string
+					if err := rows.Scan(&k, &v); err != nil {
+						t.Fatal(err)
+					}
+					plan.WriteString(v)
+				}
+				rows.Close()
+				reaches := strings.Contains(plan.String(), "no_o_id=2")
+				if reaches != typed {
+					t.Fatalf("typed %v: the filter reaches the file's reader %v:\n%s", typed, reaches, plan.String())
+				}
+				// The rows the filter keeps, and the whole view, as the
+				// case works them out.
+				var n int
+				if err := db.QueryRow("SELECT count(*) FROM public.orders WHERE no_o_id = 2").Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				want := 0
+				for _, k := range c.wantKeys(tc.pair, tc.tail, false) {
+					if strings.HasSuffix(k, "|2") {
+						want++
+					}
+				}
+				if n != want {
+					t.Fatalf("typed %v: %d rows with no_o_id = 2, want %d", typed, n, want)
+				}
+			}
+		})
+	}
+}
