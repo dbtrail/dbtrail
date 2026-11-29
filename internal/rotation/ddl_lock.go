@@ -38,9 +38,10 @@ var (
 // or a transaction left open after reading or writing it.
 var errTableBusy = errors.New("binlog_events was in use every time the statement was tried")
 
-// errChangedWhileWaiting: a partition that matched its archive before the
-// first attempt to drop it did not match before a later one.
-var errChangedWhileWaiting = errors.New("the partition received rows while its drop waited for the table")
+// errChangedWhileWaiting: a partition that matched its archive when its drop
+// began no longer did at a later check: one made with the table locked right
+// before the DROP, or one before a retry.
+var errChangedWhileWaiting = errors.New("the partition no longer holds what its archive holds")
 
 // alterBinlogEvents runs one ALTER of binlog_events without letting it wait
 // in front of capture: see ddlLockWait. It returns errTableBusy (wrapped)
@@ -50,18 +51,28 @@ var errChangedWhileWaiting = errors.New("the partition received rows while its d
 // stillSafe, when not nil, runs before every attempt after the first and its
 // error ends the retries: a caller that checked something before the ALTER
 // checks it again, because the pause lets other statements change the table.
+// It runs before the ALTER asks for the table, so it narrows the time in
+// which the table can change unseen and does not close it: a caller whose
+// check must hold at the moment of the ALTER uses dropUnderTableLock.
 func alterBinlogEvents(ctx context.Context, db *sql.DB, q string, stillSafe func(context.Context) error) error {
-	for attempt := 1; ; attempt++ {
-		if attempt > 1 && stillSafe != nil {
+	return retryOnLockWait(ctx, db, stillSafe, func() error { return alterOnce(ctx, db, q) })
+}
+
+// retryOnLockWait runs attempt up to ddlLockAttempts times, pausing
+// ddlLockPause between them, for as long as it fails with a lock wait
+// timeout. stillSafe is as in alterBinlogEvents.
+func retryOnLockWait(ctx context.Context, db *sql.DB, stillSafe func(context.Context) error, attempt func() error) error {
+	for n := 1; ; n++ {
+		if n > 1 && stillSafe != nil {
 			if err := stillSafe(ctx); err != nil {
 				return err
 			}
 		}
-		err := alterOnce(ctx, db, q)
+		err := attempt()
 		if err == nil || !isLockWaitTimeout(err) {
 			return err
 		}
-		if attempt >= ddlLockAttempts {
+		if n >= ddlLockAttempts {
 			return fmt.Errorf("%w (%d attempts, %s each): %v%s", errTableBusy, ddlLockAttempts, ddlLockWait, err, typeIndexBuildNote(ctx, db))
 		}
 		select {
@@ -77,20 +88,133 @@ func alterBinlogEvents(ctx context.Context, db *sql.DB, q string, stillSafe func
 // setting is the session's, and the next statement to borrow the connection
 // would wait under it.
 func alterOnce(ctx context.Context, db *sql.DB, q string) error {
-	conn, err := db.Conn(ctx)
+	conn, err := lockWaitConn(ctx, db)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		_ = conn.Close()
-	}()
-	secs := max(1, int(ddlLockWait/time.Second))
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", secs)); err != nil {
-		return fmt.Errorf("set lock_wait_timeout: %w", err)
-	}
+	defer discardConn(conn)
 	_, err = conn.ExecContext(ctx, q)
 	return err
+}
+
+// lockWaitConn takes a connection of its own out of the pool and sets its
+// lock_wait_timeout to ddlLockWait. The caller ends it with discardConn.
+func lockWaitConn(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	secs := max(1, int(ddlLockWait/time.Second))
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", secs)); err != nil {
+		discardConn(conn)
+		return nil, fmt.Errorf("set lock_wait_timeout: %w", err)
+	}
+	return conn, nil
+}
+
+// discardConn closes conn for good instead of giving it back to the pool:
+// its session settings, and any table lock it still holds, end with it.
+func discardConn(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = conn.Close()
+}
+
+// lockedCheckLimit bounds the check that runs while dropUnderTableLock holds
+// binlog_events: every write to the table, capture's included, waits for it.
+// The server stops the statement at this limit (a cancelled context would
+// only close the socket, and the server would finish the statement with the
+// lock still held). A variable so a test can shorten it.
+var lockedCheckLimit = 10 * time.Second
+
+// errLockedCheckTooSlow: the check that runs with the table locked passed
+// lockedCheckLimit. Nothing was dropped.
+var errLockedCheckTooSlow = errors.New("the last check before the drop took too long with the table locked")
+
+// errNoLockTables: the index account may not lock binlog_events.
+var errNoLockTables = errors.New("the index account is not allowed to lock binlog_events (LOCK TABLES privilege)")
+
+// dropUnderTableLock runs q, an ALTER of binlog_events in database dbName,
+// right after check approves the table, with no write to the table possible
+// in between: one connection locks the table for writing, runs check on that
+// connection, runs q, and ends.
+//
+// This is what closes the gap a check run before the ALTER leaves open
+// (alterBinlogEvents). Between the end of such a check and the moment the
+// ALTER holds the table, a write can commit: an INSERT that runs then, or a
+// transaction that was already open, whose rows a check cannot see, and that
+// commits while the ALTER waits for it. The lock request waits for that
+// transaction the same way, and the check then sees its rows.
+//
+// The lock is asked for like an ALTER (ddlLockWait, ddlLockAttempts, and
+// stillSafe before each retry). While it is held, writes to the table wait
+// for check and q, so check must be quick: it is cut at lockedCheckLimit
+// when it uses limitedSelectHint, and that ends the attempts with
+// errLockedCheckTooSlow (wrapped in errTableBusy, so the drop waits for the
+// next cycle like one that found the table in use).
+//
+// An account without the privilege to lock the table gets errNoLockTables
+// before anything is changed.
+func dropUnderTableLock(ctx context.Context, db *sql.DB, dbName, q string, stillSafe func(context.Context) error, check func(context.Context, *sql.Conn) error) error {
+	return retryOnLockWait(ctx, db, stillSafe, func() error {
+		conn, err := lockWaitConn(ctx, db)
+		if err != nil {
+			return err
+		}
+		defer discardConn(conn)
+		if beforeTableLock != nil {
+			beforeTableLock()
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("LOCK TABLES `%s`.`binlog_events` WRITE", dbName)); err != nil {
+			if isAccessDenied(err) {
+				return fmt.Errorf("%w: %v", errNoLockTables, err)
+			}
+			return err
+		}
+		if err := check(ctx, conn); err != nil {
+			if isQueryTimeout(err) {
+				return fmt.Errorf("%w: %w (%s)", errTableBusy, errLockedCheckTooSlow, lockedCheckLimit)
+			}
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, "UNLOCK TABLES")
+		return err
+	})
+}
+
+// beforeTableLock runs right before dropUnderTableLock asks for the table:
+// a seam for tests that write to the partition between the last check made
+// without the lock and the one made with it. Nil in production.
+var beforeTableLock func()
+
+// limitedSelectHint is the hint that makes the server stop a SELECT at
+// lockedCheckLimit. It goes right after the SELECT keyword.
+func limitedSelectHint() string {
+	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) */", max(1, lockedCheckLimit.Milliseconds()))
+}
+
+// isQueryTimeout reports whether err is the server stopping a SELECT at its
+// MAX_EXECUTION_TIME (3024).
+func isQueryTimeout(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == 3024
+}
+
+// isAccessDenied reports whether err is the server refusing a statement for
+// lack of a privilege: 1044 for a database, 1142 for a table, 1227 for a
+// global one.
+func isAccessDenied(err error) bool {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) {
+		return false
+	}
+	switch me.Number {
+	case 1044, 1142, 1227:
+		return true
+	}
+	return false
 }
 
 // isLockWaitTimeout reports whether err is MySQL's 1205, which is what a

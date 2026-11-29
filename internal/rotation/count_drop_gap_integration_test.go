@@ -1,0 +1,257 @@
+//go:build integration
+
+package rotation
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/testutil"
+)
+
+// The drop of an archived partition checks the partition against its
+// archive, then drops it. Rows that commit into the partition between the
+// two are in no archive, so the check and the DROP run as one step: the
+// table is locked for writing, checked, and dropped on one connection.
+
+// archivedRotationTable is an index with one partition two days old holding
+// one row, and the options of a cycle that archives it and then drops it.
+func archivedRotationTable(t *testing.T) (db *sql.DB, dbName, name, at string, opts Options) {
+	t.Helper()
+	db, dbName = testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+	old := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Hour)
+	testutil.SetupPartitionedTable(t, db, dbName, []time.Time{old})
+	at = old.Add(30 * time.Minute).Format("2006-01-02 15:04:05")
+	testutil.InsertEvent(t, db, "binlog.000001", 100, 200, at, nil, "testdb", "users", 1, "1", nil, nil, []byte(`{"id":1}`))
+	opts = Options{RetainDur: 24 * time.Hour, ArchiveDir: t.TempDir(), BintrailID: "test-uuid-gap",
+		ArchiveCompression: "zstd", Format: "json", NoReplace: true}
+	return db, dbName, old.Format("p_2006010215"), at, opts
+}
+
+func insertLateRow(db *sql.DB, dbName, at, pk string) error {
+	_, err := db.Exec("INSERT INTO `"+dbName+"`.binlog_events (binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values) VALUES ('binlog.000001', 300, 400, ?, 'testdb', 'users', 1, ?)", at, pk)
+	return err
+}
+
+// assertKeptAndDiscarded checks the outcome of a cycle that found the
+// partition changed right before its drop: nothing dropped, one deferred,
+// the partition and all its rows still in the index, and its archive_state
+// row gone so the next cycle archives it again.
+func assertKeptAndDiscarded(t *testing.T, db *sql.DB, dbName, name string, res Result, wantRows int) {
+	t.Helper()
+	if res.Dropped != 0 || res.Deferred != 1 {
+		t.Errorf("cycle = %+v, want nothing dropped and 1 deferred", res)
+	}
+	if got := partitionList(t, db, dbName); !strings.Contains(got, name) {
+		t.Fatalf("partitions = %s, want %s still there", got, name)
+	}
+	var rows int
+	if err := db.QueryRow("SELECT COUNT(*) FROM `" + dbName + "`.binlog_events").Scan(&rows); err != nil || rows != wantRows {
+		t.Fatalf("rows in the index = %d (%v), want %d: the late one is in no archive", rows, err, wantRows)
+	}
+	var states int
+	if err := db.QueryRow("SELECT COUNT(*) FROM archive_state WHERE partition_name = ?", name).Scan(&states); err != nil || states != 0 {
+		t.Errorf("archive_state rows for %s = %d (%v), want none: its archive lacks the late row", name, states, err)
+	}
+}
+
+// The case only a check made with the table locked can see: a transaction
+// opened before the cycle writes a row into the partition and has not
+// committed when the partition is counted, so no count sees the row. It
+// commits while the drop waits for the table. A DROP that waited instead of
+// the lock would run right after that commit and erase the row.
+func TestPerform_transactionCommittingWhileTheDropWaitsIsNotDropped(t *testing.T) {
+	db, dbName, name, at, opts := archivedRotationTable(t)
+	shortDDLLock(t, 5)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	if _, err := tx.Exec("INSERT INTO `"+dbName+"`.binlog_events (binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values) VALUES ('binlog.000001', 300, 400, ?, 'testdb', 'users', 1, '2')", at); err != nil {
+		t.Fatal(err)
+	}
+	committed := make(chan error, 1)
+	go func() {
+		waitForALTERWaiting(t, db, dbName)
+		committed <- tx.Commit()
+	}()
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v, want no error", err)
+	}
+	select {
+	case err := <-committed:
+		if err != nil {
+			t.Fatalf("the open transaction did not commit: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the open transaction never committed")
+	}
+	assertKeptAndDiscarded(t, db, dbName, name, res, 2)
+
+	// The next cycle archives the partition with the row and drops it.
+	res, err = Perform(context.Background(), db, dbName, opts)
+	if err != nil || res.Dropped != 1 {
+		t.Fatalf("next cycle = %+v, %v, want the partition dropped", res, err)
+	}
+	var archived sql.NullInt64
+	if err := db.QueryRow("SELECT row_count FROM archive_state WHERE partition_name = ?", name).Scan(&archived); err != nil || archived.Int64 != 2 {
+		t.Errorf("archived row_count = %v (%v), want 2", archived, err)
+	}
+}
+
+// A row committed after the last count made without the lock and before
+// the lock is taken.
+func TestPerform_rowWrittenBetweenTheCountAndTheDropIsNotDropped(t *testing.T) {
+	db, dbName, name, at, opts := archivedRotationTable(t)
+	var hookErr error
+	beforeTableLock = func() { hookErr = insertLateRow(db, dbName, at, "2") }
+	t.Cleanup(func() { beforeTableLock = nil })
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v, want no error", err)
+	}
+	if hookErr != nil {
+		t.Fatalf("the late row was not written: %v", hookErr)
+	}
+	assertKeptAndDiscarded(t, db, dbName, name, res, 2)
+}
+
+// A capture that restarts deletes what it indexed past its saved position
+// and indexes it again with new event_ids. When one row goes and another
+// comes, the count is what was archived and the rows are not: the archived
+// row is gone and the new one is in no archive.
+func TestPerform_rowReplacedWithTheSameCountIsNotDropped(t *testing.T) {
+	db, dbName, name, at, opts := archivedRotationTable(t)
+	var hookErr error
+	beforeTableLock = func() {
+		if _, err := db.Exec("DELETE FROM `" + dbName + "`.binlog_events WHERE pk_values = '1'"); err != nil {
+			hookErr = err
+			return
+		}
+		hookErr = insertLateRow(db, dbName, at, "1")
+	}
+	t.Cleanup(func() { beforeTableLock = nil })
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v, want no error", err)
+	}
+	if hookErr != nil {
+		t.Fatalf("the row was not replaced: %v", hookErr)
+	}
+	assertKeptAndDiscarded(t, db, dbName, name, res, 1)
+}
+
+// Nothing writes to the partition: it is dropped, through the lock, once.
+func TestPerform_unchangedArchivedPartitionIsDroppedUnderTheLock(t *testing.T) {
+	db, dbName, name, _, opts := archivedRotationTable(t)
+	locks := 0
+	beforeTableLock = func() { locks++ }
+	t.Cleanup(func() { beforeTableLock = nil })
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v", err)
+	}
+	if res.Dropped != 1 || res.Deferred != 0 || locks != 1 {
+		t.Errorf("cycle = %+v after %d lock request(s), want the partition dropped through one", res, locks)
+	}
+	if got := partitionList(t, db, dbName); strings.Contains(got, name) {
+		t.Errorf("partitions = %s, want %s dropped", got, name)
+	}
+}
+
+// An index account without LOCK TABLES still rotates, as it did before the
+// lock: refusing would let the index grow until its disk fills. It is told
+// what that leaves open.
+func TestPerform_accountWithoutLockTablesStillDropsAndIsWarned(t *testing.T) {
+	root, dbName, name, _, opts := archivedRotationTable(t)
+	user := "rotgap_nolock_" + fmt.Sprint(time.Now().UnixNano()%1_000_000)
+	testutil.MustExec(t, root, "CREATE USER '"+user+"'@'%' IDENTIFIED BY 'nolock-pw'")
+	t.Cleanup(func() { _, _ = root.Exec("DROP USER '" + user + "'@'%'") })
+	testutil.MustExec(t, root, "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX ON `"+dbName+"`.* TO '"+user+"'@'%'")
+
+	cfg, err := mysql.ParseDSN(testutil.IntegrationDSN(dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.User, cfg.Passwd = user, "nolock-pw"
+	// A new account's first login over plain TCP needs the server's key.
+	cfg.AllowPublicKeyRetrieval = true
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec("LOCK TABLES `" + dbName + "`.`binlog_events` WRITE"); err == nil || !isAccessDenied(err) {
+		t.Fatalf("LOCK TABLES as the restricted account: %v, want access denied", err)
+	}
+
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform as an account without LOCK TABLES: %v, want no error", err)
+	}
+	if res.Dropped != 1 || res.Deferred != 0 {
+		t.Errorf("cycle = %+v, want the partition dropped", res)
+	}
+	if got := partitionList(t, root, dbName); strings.Contains(got, name) {
+		t.Errorf("partitions = %s, want %s dropped", got, name)
+	}
+	t.Logf("log:\n%s", logs.String())
+	if !strings.Contains(logs.String(), "GRANT LOCK TABLES ON <index database>.* TO <index account>") {
+		t.Errorf("log does not tell the operator what to grant:\n%s", logs.String())
+	}
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		if strings.Contains(line, "may not lock") && strings.Contains(line, "MySQL") {
+			t.Errorf("the warning names MySQL, which a PostgreSQL user must not see: %s", line)
+		}
+	}
+}
+
+// The check made with the table locked holds up every write to it, so the
+// server stops it at lockedCheckLimit, and the drop waits for the next cycle
+// with the archive kept: it was not found stale.
+func TestDropArchivedPartition_slowLockedCheckWaitsForTheNextCycle(t *testing.T) {
+	db, dbName, name, _, _ := archivedRotationTable(t)
+	// Enough rows that counting them takes more than a millisecond.
+	for range 17 {
+		testutil.MustExec(t, db, "INSERT INTO `"+dbName+"`.binlog_events (binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values) SELECT binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values FROM `"+dbName+"`.binlog_events")
+	}
+	old := lockedCheckLimit
+	lockedCheckLimit = time.Millisecond
+	t.Cleanup(func() { lockedCheckLimit = old })
+
+	unchanged := func(ctx context.Context, q rowQuerier, limited bool) error {
+		_, err := partitionShapeOf(ctx, q, dbName, name, limited)
+		return err
+	}
+	start := time.Now()
+	err := dropArchivedPartition(context.Background(), db, dbName, name, nil, unchanged)
+	if !errors.Is(err, errTableBusy) || !errors.Is(err, errLockedCheckTooSlow) {
+		t.Fatalf("err = %v, want errTableBusy and errLockedCheckTooSlow", err)
+	}
+	t.Logf("gave up after %s: %v", time.Since(start), err)
+	if got := partitionList(t, db, dbName); !strings.Contains(got, name) {
+		t.Fatalf("partitions = %s, want %s still there", got, name)
+	}
+}
