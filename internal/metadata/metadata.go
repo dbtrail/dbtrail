@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -150,6 +151,34 @@ type Resolver struct {
 	// Nil when the snapshot recorded no exclusions (strict snapshots always)
 	// or the constructor has no index DB to read them from.
 	excluded map[string]string
+	// skipLogged holds the excluded tables whose skipped row events were
+	// already logged under this snapshot (FirstExcludedSkip, #3369).
+	// skipLoggedMu protects it and only it; nothing else is locked while it
+	// is held, so it has no place in any lock order.
+	skipLoggedMu sync.Mutex
+	skipLogged   map[string]bool
+}
+
+// FirstExcludedSkip reports whether this is the first skipped row event of
+// the validation-excluded table schema.table under this resolver, and records
+// that it was seen. The parser logs the skip of an excluded table only then
+// (#3369): since the first snapshot leaves such tables out, a busy log table
+// without a key is the common case, and one warning per row event would flood
+// the capture log from the first minute. Every skip is still counted in the
+// capture ledger. A new snapshot is a new resolver, so the table is logged
+// again once per snapshot. Safe for concurrent use.
+func (r *Resolver) FirstExcludedSkip(schema, table string) bool {
+	key := schema + "." + table
+	r.skipLoggedMu.Lock()
+	defer r.skipLoggedMu.Unlock()
+	if r.skipLogged[key] {
+		return false
+	}
+	if r.skipLogged == nil {
+		r.skipLogged = make(map[string]bool)
+	}
+	r.skipLogged[key] = true
+	return true
 }
 
 // NewResolver loads all table metadata for the given snapshot from the index
