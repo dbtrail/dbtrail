@@ -187,13 +187,13 @@ func TestAdminConnectionAnswers(t *testing.T) {
 	}
 	for q, want := range map[string]uint16{
 		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='h' FOR CHANNEL 'x'": gomysql.ER_NOT_SUPPORTED_YET,
-		"START REPLICA":                                                gomysql.ER_NOT_SUPPORTED_YET,
-		"SHOW REPLICA STATUS":                                          gomysql.ER_NOT_SUPPORTED_YET,
-		"CHANGE REPLICATION SOURCE TO SOURCE_PORT='3306'":              1064,
-		"START REPLICA FOR CHANNEL ' x '":                              3076,
-		"SELECT * FROM orders":                                         gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
-		"select $$":                                                    gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
-		"SELECT 1; START REPLICA":                                      gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
+		"START REPLICA":       gomysql.ER_NOT_SUPPORTED_YET,
+		"SHOW REPLICA STATUS": gomysql.ER_NOT_SUPPORTED_YET,
+		"CHANGE REPLICATION SOURCE TO SOURCE_PORT='3306'": 1064,
+		"START REPLICA FOR CHANNEL ' x '":                 3076,
+		"SELECT * FROM orders":                            gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
+		"select $$":                                       gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
+		"SELECT 1; START REPLICA":                         gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
 	} {
 		_, err := r.HandleQuery(q)
 		if code(err) != want {
