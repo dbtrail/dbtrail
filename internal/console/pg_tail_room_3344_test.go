@@ -208,6 +208,109 @@ func TestTailKeeper_roomFromIdleTails(t *testing.T) {
 		}
 	})
 
+	// A tail forgotten to make room is not built again by the follower until
+	// a statement asks for it: its ask still stood (the follower keeps every
+	// table asked in its 15 minutes), so the next update built it again and
+	// read its window from the index for nothing (found by a TLA+ model of
+	// the budget, drafts outside the repo).
+	followerKeeper := func(f *fakeIndex, bytes int64) *keeper {
+		kp := newKeeper(f, bytes, 5*time.Minute)
+		kp.k.pub.auto = true
+		kp.k.pub.running = true // no follower goroutine: the test steps it
+		return kp
+	}
+	building := func(k *tailKeeper, name string) bool {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		_, entry := k.tables[key(name)]
+		return k.builds[key(name)] != nil || entry
+	}
+	asked := func(k *tailKeeper, name string) bool {
+		_, ok := k.statementAsks()[key(name)]
+		return ok
+	}
+
+	t.Run("a tail forgotten to make room is not built again for no statement", func(t *testing.T) {
+		f := &fakeIndex{}
+		f.add("orders", "1")
+		f.add("orders", "2")
+		f.add("customers", "1")
+		kp := followerKeeper(f, 2500)
+		orders, customers := keeperTable("orders"), keeperTable("customers")
+		kp.k.published([]views.BaselineTable{orders})
+		settled(t, ctx, kp.k, orders)
+		kp.clock = kp.clock.Add(6 * time.Minute)
+		kp.k.published([]views.BaselineTable{customers})
+		// The follower's updates: both tables are on its list.
+		settled(t, ctx, kp.k, orders, customers)
+		if held, _, _ := state(kp.k, "orders"); held {
+			t.Fatal("orders still holds its tail")
+		}
+		if asked(kp.k, "orders") {
+			t.Fatal("orders, forgotten to make room, kept its ask: the follower builds it again")
+		}
+		if _, err := kp.k.refresh(ctx, []views.BaselineTable{orders, customers}); err != nil {
+			t.Fatal(err)
+		}
+		if building(kp.k, "orders") {
+			t.Fatal("the follower's next update built orders again, with no statement asking for it")
+		}
+		kp.k.settle()
+		if held, _, _ := state(kp.k, "customers"); !held {
+			t.Fatal("customers lost its tail")
+		}
+		// A statement asks again: it is built (and, customers being read just
+		// now, refused for memory, as before).
+		kp.k.published([]views.BaselineTable{orders})
+		settled(t, ctx, kp.k, orders, customers)
+		if _, _, why := state(kp.k, "orders"); !strings.Contains(why, "memory") {
+			t.Fatalf("orders asked again: refusal = %q, want it built and refused for memory", why)
+		}
+	})
+
+	t.Run("a tail forgotten while the update advances is not built in that update", func(t *testing.T) {
+		f := &fakeIndex{}
+		f.add("orders", "1")
+		f.add("orders", "2")
+		f.add("customers", "1")
+		kp := followerKeeper(f, 3500)
+		orders, customers := keeperTable("orders"), keeperTable("customers")
+		kp.k.published([]views.BaselineTable{orders})
+		settled(t, ctx, kp.k, orders)
+		kp.clock = kp.clock.Add(6 * time.Minute)
+		kp.k.published([]views.BaselineTable{customers})
+		settled(t, ctx, kp.k, orders, customers) // 3000 fits
+		f.add("customers", "2")
+		f.add("customers", "3")
+		f.add("orders", "3")
+		// One update: the advance forgets orders to let customers grow, and
+		// the same update must not start orders' build.
+		if _, err := kp.k.refresh(ctx, []views.BaselineTable{orders, customers}); err != nil {
+			t.Fatal(err)
+		}
+		forgotten := !building(kp.k, "orders")
+		kp.k.settle()
+		if !forgotten {
+			t.Fatal("orders, forgotten by the advance, was built again in the same update")
+		}
+		if held, frozen, why := state(kp.k, "customers"); !held || frozen {
+			t.Fatalf("customers held %v frozen %v (%q); want it advancing", held, frozen, why)
+		}
+	})
+
+	t.Run("with roomIdle 0 a followed table with no ask is still read", func(t *testing.T) {
+		// Every keeper but PostgreSQL's: nothing is forgotten to make room,
+		// so the asks do not filter what an update reads.
+		f := &fakeIndex{}
+		f.add("orders", "1")
+		kp := newKeeper(f, 100_000, 0)
+		kp.k.pub.auto = true
+		kp.k.pub.running = true
+		if got := settled(t, ctx, kp.k, keeperTable("orders")); len(got) != 1 {
+			t.Fatalf("orders has no tail with roomIdle 0: %+v", got)
+		}
+	})
+
 	t.Run("the room is made where a tail is judged under the lock too", func(t *testing.T) {
 		// install and advance judge through overBudgetLocked; a build's own
 		// judge made the room in every case above, so this one is direct.
