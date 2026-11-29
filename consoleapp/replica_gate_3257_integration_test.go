@@ -108,6 +108,8 @@ func TestIntegrationReplicationStatementsNeverReachTheSource(t *testing.T) {
 		t.Fatalf("the read-write port did not forward the write: %q, %v", status, err)
 	}
 
+	ro := openFlashback(t, roAddr, ent.ID, "tok", srcName)
+	defer ro.Close()
 	ch := "FOR CHANNEL '" + channel + "'"
 	statements := []string{
 		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='leaked.invalid', SOURCE_PASSWORD='pw-3257' " + ch,
@@ -142,7 +144,7 @@ func TestIntegrationReplicationStatementsNeverReachTheSource(t *testing.T) {
 		db   *sql.DB
 	}{
 		{"read-write", rw},
-		{"read-only", openFlashback(t, roAddr, ent.ID, "tok", srcName)},
+		{"read-only", ro},
 	} {
 		port.db.SetMaxOpenConns(1)
 		for _, q := range statements {
@@ -166,6 +168,23 @@ func TestIntegrationReplicationStatementsNeverReachTheSource(t *testing.T) {
 	denied("multi-statement", err)
 	if err := srcDB.QueryRow("SELECT status FROM orders WHERE id = 2").Scan(&status); err != nil || status != "live" {
 		t.Errorf("the packet holding a replication statement ran part of it on the source: id 2 is %q, %v", status, err)
+	}
+
+	// SQL built at run time (security review): the read-write port refuses a
+	// PREPARE FROM a variable, which it cannot read; the read-only port keeps
+	// its own refusal of every PREPARE (1290).
+	if _, err := srcDB.Exec("SET @x = 1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []struct {
+		db   *sql.DB
+		code uint16
+	}{{rw, 1235}, {ro, 1290}} {
+		_, err := p.db.Exec("PREPARE p FROM @s")
+		var me *drivermysql.MySQLError
+		if !errors.As(err, &me) || me.Number != p.code {
+			t.Errorf("PREPARE p FROM @s: got %v, want error %d", err, p.code)
+		}
 	}
 
 	// SHOW WARNINGS after the refusal reads it again, as on MySQL; one

@@ -91,3 +91,32 @@ func TestReplicationGateShowWarnings(t *testing.T) {
 		}
 	}
 }
+
+// TestReplicationGateUnreadSQL: on a port that forwards writes, a PREPARE
+// FROM a variable is refused, since no screen can read what it would run
+// (security review of #3257). With the read-only screen on, the connection
+// answers it as before: that screen refuses every PREPARE itself (1290).
+func TestReplicationGateUnreadSQL(t *testing.T) {
+	const q = "PREPARE p FROM @s"
+	rw := &routingHandler{fail: errors.New("bind failed")}
+	_, err := rw.HandleQuery(q)
+	var me *gomysql.MyError
+	if !errors.As(err, &me) || me.Code != gomysql.ER_NOT_SUPPORTED_YET || !strings.Contains(me.Message, "PREPARE") {
+		t.Fatalf("%q on a read-write port: %v, want error 1235", q, err)
+	}
+	res, err := rw.HandleQuery("SHOW WARNINGS")
+	if err != nil || len(res.Values) != 1 || res.Values[0][1].AsInt64() != gomysql.ER_NOT_SUPPORTED_YET {
+		t.Errorf("SHOW WARNINGS after it = %+v, %v; want the 1235 row", res, err)
+	}
+	if _, _, _, err := rw.HandleStmtPrepare("EXECUTE IMMEDIATE @s"); !errors.As(err, &me) || me.Code != gomysql.ER_NOT_SUPPORTED_YET {
+		t.Errorf("EXECUTE IMMEDIATE @s prepared on a read-write port: %v, want 1235", err)
+	}
+	ro := &routingHandler{fail: errors.New("bind failed"), replication: replicationGate{readOnly: true}}
+	if _, err := ro.HandleQuery(q); err == nil || err.Error() != "bind failed" {
+		t.Errorf("%q on a read-only port = %v, want it to reach the connection (whose screen refuses it)", q, err)
+	}
+	// A PREPARE of a literal is read, and passes when it is not one of them.
+	if _, err := rw.HandleQuery("PREPARE p FROM 'SELECT 1'"); err == nil || err.Error() != "bind failed" {
+		t.Errorf("PREPARE of a plain literal = %v, want it to reach the connection", err)
+	}
+}

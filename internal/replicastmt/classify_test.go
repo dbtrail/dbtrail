@@ -53,11 +53,17 @@ func TestChanges(t *testing.T) {
 		{"after an unterminated string", "STOP REPLICA; SELECT 'open", true},
 		{"before an unterminated comment", "START SLAVE; /* open", true},
 		// Strings and quoted names are not keywords.
-		{"in a string", "SELECT 'CHANGE MASTER TO'", false},
-		{"in a double-quoted string", `SELECT "start replica"`, false},
+		// A literal that IS a replication statement can be run later (SET,
+		// SELECT ... INTO, := put it in a variable); one that only mentions
+		// the words is an application's data.
+		{"literal that is the statement", "SELECT 'CHANGE MASTER TO'", true},
+		{"double-quoted literal statement", `SELECT "start replica"`, true},
+		{"literal mentions the words", "INSERT INTO notes VALUES ('remember to stop slave first')", false},
+		{"literal mentions change master", "SELECT 'please change master password'", false},
 		{"quoted names", "SELECT `change` `master` FROM t", false},
-		{"semicolon inside a string", "SELECT 'a;START REPLICA'", false},
-		{"doubled quote", "SELECT 'it''s; START REPLICA'", false},
+		{"second statement in a literal", "SELECT 'a;START REPLICA'", true},
+		{"doubled quote", "SELECT 'it''s; START REPLICA'", true},
+		{"doubled quote, no statement", "SELECT 'it''s; not START REPLICA'", false},
 		// A backslash: every reading. Under NO_BACKSLASH_ESCAPES the string
 		// ends at \' and START REPLICA is code.
 		{"backslash reading", `SELECT 'a\'; START REPLICA; SELECT '`, true},
@@ -74,7 +80,23 @@ func TestChanges(t *testing.T) {
 		{"prepare hex literal", "PREPARE s FROM X'5354415254205245504c494341'", true},
 		{"set 0x literal", "SET @s = 0x53544f5020534c415645", true},
 		{"escaped letters", `PREPARE s FROM 'ST\ART REPLICA'`, true},
-		{"hex in a select", "SELECT X'5354415254205245504c494341'", false},
+		{"hex in a select", "SELECT X'5354415254205245504c494341'", true},
+		// What MySQL makes of a literal (security review of #3257).
+		{"adjacent strings", "SET @s = 'CHANGE REPLICATION' ' SOURCE TO SOURCE_HOST=1'", true},
+		{"adjacent strings split a word", "SET @s = 'CHA' 'NGE MASTER TO'", true},
+		{"adjacent with a comment", "SET @s = 'STA' /* x */ 'RT SLAVE'", true},
+		{"adjacent with a newline comment", "SET @s = 'STA' -- x\n 'RT SLAVE'", true},
+		{"introducer", "SET @s = _utf8mb4'STA' 'RT SLAVE'", true},
+		{"national string", "SET @s = N'STOP SLAVE'", true},
+		{"bit literal", "SET @s = b'0101001101010100010011110101000000100000010100110100110001000001010101100100010" + "1'", true},
+		{"0b literal", "SET @s = 0b01010011010101000100111101010000001000000101001101001100010000010101011001000101", true},
+		{"utf16 hex", "SET @s = _utf16 0x0053005400410052005400200053004c004100560045", true},
+		{"utf16 hex padded", "SET @s = _utf16 X'0053005400410052005400200053004c00410056004500'", true},
+		{"nul bytes in a string", "SET @s = 'S\x00T\x00O\x00P\x00 \x00S\x00L\x00A\x00V\x00E'", true},
+		{"literal in DO", "DO (SELECT 'STOP SLAVE' INTO @x)", true},
+		{"literal in CALL", "CALL run_it('RESET REPLICA ALL')", true},
+		{"assignment in a select", "SELECT @s := 'START REPLICA'", true},
+		{"assignment elsewhere", "SELECT id, @s := 'STOP REPLICA' FROM t", true},
 		// Reads and other statements are not.
 		{"show replica status", "SHOW REPLICA STATUS", false},
 		{"show slave status", "SHOW SLAVE STATUS FOR CHANNEL 'x'", false},
@@ -86,7 +108,6 @@ func TestChanges(t *testing.T) {
 		{"change in a select", "SELECT `change`, master FROM t", false},
 		{"start column", "SELECT start, stop FROM t", false},
 		{"set names", "SET NAMES 'utf8mb4'", false},
-		{"select string not into", "SELECT 'START SLAVE'", false},
 		{"start group replication", "START GROUP_REPLICATION", false},
 		{"empty", "", false},
 		{"only spaces", "   \n\t", false},
@@ -104,6 +125,39 @@ func TestChanges(t *testing.T) {
 				t.Errorf("mayHold(%q) = false, and the full read finds a replication statement", r.text)
 			}
 		})
+	}
+}
+
+// TestRunsUnreadSQL: SQL built at run time is SQL no screen can read
+// (security review of #3257).
+func TestRunsUnreadSQL(t *testing.T) {
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		{"PREPARE p FROM @s", true},
+		{"prepare p from @s; execute p", true},
+		{"SET @s = CONCAT('CHANGE ', 'MASTER TO'); PREPARE p FROM @s; EXECUTE p", true},
+		{"PREPARE p FROM CONCAT('STA', 'RT SLAVE')", true},
+		{"PREPARE p FROM 'SELECT 1' 'x' + 1", true},
+		{"EXECUTE IMMEDIATE @s", true},
+		{"EXECUTE IMMEDIATE CONCAT('a', 'b')", true},
+		{"EXECUTE IMMEDIATE", true},
+		{"PREPARE p FROM 'PREPARE q FROM @s'", true},
+		{"/*!50000 PREPARE p FROM @s */", true},
+		{"PREPARE p FROM 'SELECT 1'", false},
+		{"PREPARE p FROM 'SELECT ' '1'", false},
+		{"PREPARE p FROM _utf8mb4'SELECT 1'", false},
+		{"PREPARE p FROM X'53454c4543542031'", false},
+		{"EXECUTE IMMEDIATE 'SELECT ?' USING 1", false},
+		{"EXECUTE p USING @a", false},
+		{"SELECT 1", false},
+		{"SELECT 'prepare p from @s'", false},
+		{"", false},
+	} {
+		if got := RunsUnreadSQL(c.text); got != c.want {
+			t.Errorf("RunsUnreadSQL(%q) = %v, want %v", c.text, got, c.want)
+		}
 	}
 }
 

@@ -2776,6 +2776,29 @@ What this is and is not:
     forwarding account above is for. Refusals are counted as
     `route="refused"`, `reason="read_only"`, and the **Connect a SQL
     client** panel says which mode the port is in.
+- **Replication statements never reach your MySQL.** `CHANGE REPLICATION
+  SOURCE TO` / `CHANGE MASTER TO`, `CHANGE REPLICATION FILTER`, `START` and
+  `STOP REPLICA` / `SLAVE` and `RESET REPLICA` / `SLAVE` are answered by the
+  port itself, with MySQL's error 1227 ("you need (at least one of) the
+  SUPER or REPLICATION_SLAVE_ADMIN privilege(s)"), on every connection and
+  whether the port is read-only or not. Before, with `--route-read-only=false`
+  they were forwarded to the source as written, password included. The port
+  reads them every way MySQL could: inside executable comments, in any
+  statement of a multi-statement packet, and in a literal that holds one
+  (`PREPARE s FROM 'START REPLICA'`, `SET @s = 'CHANGE ' 'MASTER TO ...'`,
+  hex and bit literals). A literal that only mentions the words, such as a
+  row's text, is not refused. `SHOW REPLICA STATUS` changes nothing and is
+  forwarded as before. With `--route-read-only=false` the port also refuses a
+  `PREPARE ... FROM @variable` (and MariaDB's `EXECUTE IMMEDIATE` of anything
+  but a literal), with error 1235: it cannot read what that would run. With
+  the read-only screen on, every `PREPARE` is refused already (1290).
+  **This screen reads text; it is not the guard.** A stored routine that
+  runs a replication statement, or SQL built in pieces it cannot follow, is
+  outside what any text screen sees. The guard is the forwarding account:
+  give it no `REPLICATION_SLAVE_ADMIN`, no `SUPER` and no `ALL PRIVILEGES`.
+  The web interface reads what that account holds, as `SHOW GRANTS` says
+  (`GET /api/servers/{id}/route-grants`, where `SUPER` and
+  `REPLICATION_SLAVE_ADMIN` are listed under `other`).
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects

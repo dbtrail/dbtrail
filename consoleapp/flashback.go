@@ -338,7 +338,7 @@ func takeFlashbackPlace(sem chan struct{}, pre *preLoginSet, logger *slog.Logger
 // reveals the target. Commands are dispatched sequentially in this goroutine
 // strictly after that, so no synchronisation is needed.
 func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, mysrv *server.Server, creds server.AuthenticationHandler, gate *shim.Gate, cfg flashbackConfig, logger *slog.Logger) {
-	proxy := &routingHandler{}
+	proxy := &routingHandler{replication: replicationGate{readOnly: cfg.RouteReadOnly}}
 	// The first defer, so the last to run: by then this connection's own
 	// defers have closed the client's socket, dropped the upstream connection
 	// and given back its slot, as they do when it ends any other way.
