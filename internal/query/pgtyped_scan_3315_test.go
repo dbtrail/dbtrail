@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -40,6 +41,7 @@ func TestPGScanSourceReadsTypedFilesAsText(t *testing.T) {
 		{nil, "INTEGER"},
 		{map[string]string{pgTypedColumnsKey: `{"v":1,"columns":{"n":"INTEGER"}}`}, "VARCHAR"},
 		{map[string]string{pgTypedColumnsKey: `{"v":2,"columns":{"n":"INTEGER"}}`}, "VARCHAR"},
+		{map[string]string{pgTypedColumnsKey: `{"v":3,"columns":{"n":"INTEGER"}}`}, "VARCHAR"},
 	} {
 		src, err := pgScanSource(context.Background(), db, "'"+write(tc.md)+"'")
 		if err != nil {
@@ -76,7 +78,41 @@ func TestPGScanSourceReadsTypedFilesAsText(t *testing.T) {
 		t.Fatalf("read %q %q %q", b, z, inf)
 	}
 	// A list of another version is refused, never read through the cast.
-	if _, err := pgScanSource(context.Background(), db, "'"+write(map[string]string{pgTypedColumnsKey: `{"v":3,"columns":{"n":"INTEGER"}}`})+"'"); err == nil {
-		t.Fatal("a list of another version was read")
+	for _, v := range []string{`{"v":4,"columns":{"n":"INTEGER"}}`, `{"v":0,"columns":{"n":"INTEGER"}}`, `{"columns":{"n":"INTEGER"}}`, `{"v":30,"columns":{"n":"INTEGER"}}`, `not json`} {
+		_, err := pgScanSource(context.Background(), db, "'"+write(map[string]string{pgTypedColumnsKey: v})+"'")
+		if err == nil || !strings.Contains(err.Error(), "update DBTrail") {
+			t.Fatalf("%s: %v", v, err)
+		}
+		t.Logf("%s: %v", v, err)
+	}
+	// A file of version 3 that stores its integer key typed reads the key
+	// as PostgreSQL's text, the extremes of a bigint too.
+	keyPath := filepath.Join(t.TempDir(), "key.parquet")
+	if _, err := db.Exec("COPY (SELECT * FROM (VALUES (BIGINT '-9223372036854775808', 'min'), (BIGINT '9223372036854775807', 'max'), (BIGINT '0', 'zero')) v(id, t)) TO '" + keyPath +
+		"' (FORMAT PARQUET, KV_METADATA {'" + pgTypedColumnsKey + "': '{\"v\":3,\"columns\":{\"id\":\"BIGINT\"},\"key\":[\"id\"]}'})"); err != nil {
+		t.Fatal(err)
+	}
+	src, err = pgScanSource(context.Background(), db, "'"+keyPath+"'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	krows, err := db.Query("SELECT id, typeof(id), t FROM " + src + " ORDER BY t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer krows.Close()
+	var got []string
+	for krows.Next() {
+		var id, typ, name string
+		if err := krows.Scan(&id, &typ, &name); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, name+"="+id+":"+typ)
+	}
+	if err := krows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"max=9223372036854775807:VARCHAR", "min=-9223372036854775808:VARCHAR", "zero=0:VARCHAR"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("read %v, want %v", got, want)
 	}
 }

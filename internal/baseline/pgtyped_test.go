@@ -86,10 +86,10 @@ func TestPGTypedColumnsFooter(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := ParsePGTypedColumns(enc)
-	if err != nil || len(got) != 3 || got["Mixed Case|x"] != "DATE" {
+	if err != nil || len(got.Columns) != 3 || got.Columns["Mixed Case|x"] != "DATE" || got.Key != nil {
 		t.Fatalf("got %v, %v", got, err)
 	}
-	if got, err := ParsePGTypedColumns(""); err != nil || got != nil {
+	if got, err := ParsePGTypedColumns(""); err != nil || got.Columns != nil || got.Key != nil {
 		t.Fatalf("empty: %v, %v", got, err)
 	}
 	// A list of the first version's types is written as the first
@@ -113,12 +113,12 @@ func TestPGTypedColumnsFooter(t *testing.T) {
 			t.Errorf("%s is written as %s, want %s", cols, enc, want)
 		}
 		back, err := ParsePGTypedColumns(enc)
-		if err != nil || len(back) != len(m) {
+		if err != nil || len(back.Columns) != len(m) {
 			t.Errorf("%s: read back %v, %v", enc, back, err)
 		}
 	}
 	for _, bad := range []string{
-		`{"v":3,"columns":{"a":"INTEGER"}}`,
+		`{"v":4,"columns":{"a":"INTEGER"}}`,
 		`{"v":0,"columns":{"a":"INTEGER"}}`,
 		// A type of the second version in a list of the first: no build
 		// writes it, and a build of the first version would read it.
@@ -141,11 +141,11 @@ func TestPGTypedColumnsFooter(t *testing.T) {
 	rel := PGRelation{OID: 1, PrimaryKey: []string{"id"}, Columns: []PGColumn{
 		{Name: "id", TypeOID: pgOIDInt8, TypeMod: -1}, {Name: "a", TypeOID: pgOIDInt4, TypeMod: -1}, {Name: "t", TypeOID: pgOIDText, TypeMod: -1},
 	}}
-	if err := CheckPGTypedColumns(rel, map[string]string{"a": "INTEGER"}); err != nil {
+	if err := CheckPGTypedColumns(rel, PGTypedList{Columns: map[string]string{"a": "INTEGER"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []map[string]string{{"a": "BIGINT"}, {"id": "BIGINT"}, {"t": "INTEGER"}, {"gone": "INTEGER"}} {
-		if err := CheckPGTypedColumns(rel, bad); err == nil {
+		if err := CheckPGTypedColumns(rel, PGTypedList{Columns: bad}); err == nil {
 			t.Errorf("%v agrees with the shape", bad)
 		}
 	}
@@ -326,7 +326,8 @@ func TestApplyPGTypedUnusable(t *testing.T) {
 	for value, unusable := range map[string]bool{
 		`{"v":1,"columns":{"a":"INTEGER"}}`: false,
 		`{"v":2,"columns":{"a":"INTEGER"}}`: false,
-		`{"v":3,"columns":{"a":"INTEGER"}}`: true,
+		`{"v":3,"columns":{"a":"INTEGER"}}`: false,
+		`{"v":4,"columns":{"a":"INTEGER"}}`: true,
 		`{"v":1,"columns":{"a":"BIGINT"}}`:  true,
 		`{"v":1,"columns":{"id":"BIGINT"}}`: true,
 	} {

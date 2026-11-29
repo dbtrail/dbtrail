@@ -18,8 +18,8 @@ import (
 // view then reads the key as it is from the file, and as its type from the
 // rows beside the file (the .pgnew files and a tail), which are text: each
 // key must still name one row, the newest. These tests write the same rows
-// with the key as text and typed (setting PGStored by hand, as a footer that
-// lists a key column would), and ask both views for the same rows.
+// with the key as text and typed (its footer a list of version 3 that names
+// the key, which no writer writes yet), and ask both views for the same rows.
 
 // keyCase is one table of these tests.
 type keyCase struct {
@@ -104,9 +104,9 @@ func keyCases() []keyCase {
 	}
 }
 
-// writeKeyBase writes the case's file under root as a snapshot writes it,
-// its footer naming the columns it stores typed other than the key. Typed,
-// the key columns of c.keyTyped are stored as their type too.
+// writeKeyBase writes the case's file under root as a snapshot writes it.
+// Typed, it stores the columns a snapshot stores typed and the key columns
+// of c.keyTyped, its footer listing them all and the key under "key".
 func writeKeyBase(t *testing.T, root string, c keyCase, typed bool) string {
 	t.Helper()
 	path := filepath.Join(root, "2026-04-30T03-00-00Z", "public", "orders.parquet")
@@ -120,19 +120,22 @@ func writeKeyBase(t *testing.T, root string, c keyCase, typed bool) string {
 	md := map[string]string{baseline.MetaKeyPGRelation: shape}
 	stored := map[string]string{}
 	if typed {
-		if cols := baseline.PGTypedColumns(c.rel); len(cols) > 0 {
-			enc, err := baseline.EncodePGTypedColumns(cols)
-			if err != nil {
-				t.Fatal(err)
-			}
-			md[baseline.MetaKeyPGTypedColumns] = enc
-			for k, as := range cols {
-				stored[k] = as
-			}
-		}
-		for k, as := range c.keyTyped {
+		for k, as := range baseline.PGTypedColumns(c.rel) {
 			stored[k] = as
 		}
+		key := make([]string, 0, len(c.keyTyped))
+		for k, as := range c.keyTyped {
+			stored[k] = as
+			key = append(key, k)
+		}
+		enc, err := baseline.EncodePGTypedList(stored, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(enc, `{"v":3,`) {
+			t.Fatalf("the list is written as %s", enc)
+		}
+		md[baseline.MetaKeyPGTypedColumns] = enc
 	}
 	w, err := baseline.NewPGWriter(path, c.cols(), stored, baseline.WriterConfig{Compression: "none", RowGroupSize: 3, Metadata: md})
 	if err != nil {
@@ -432,13 +435,14 @@ func TestPGTypedKeyViewSameAsText(t *testing.T) {
 							t.Fatalf("the file's footer is not read: %+v", tbl)
 						}
 						if typed {
-							// As a footer that lists the key would say.
-							if tbl.PGStored == nil {
-								tbl.PGStored = map[string]string{}
-							}
+							// The footer's list, read by the footer scan, holds the key.
 							for k, as := range c.keyTyped {
-								tbl.PGStored[k] = as
+								if tbl.PGStored[k] != as {
+									t.Fatalf("the footer scan reads key column %s as stored %q, want %q (%v)", k, tbl.PGStored[k], as, tbl.PGStored)
+								}
 							}
+						} else if tbl.PGStored != nil {
+							t.Fatalf("the text file stores %v", tbl.PGStored)
 						}
 						for _, pc := range tbl.PGCasts {
 							if want, ok := c.keyTyped[pc.Name]; ok && pc.As != want {

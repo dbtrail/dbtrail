@@ -351,10 +351,13 @@ const pgAllTextSQL = "CASE typeof(COLUMNS(*))" +
 // pgScanSource is baseline.PGScanSource: parquet_scan(lit), or, for a file
 // of a PostgreSQL source that stores columns typed (#3315), the same with
 // every column as PostgreSQL's text, so a snapshot read returns what it
-// returned from a file of text.
+// returned from a file of text. It tells the list's version by its first
+// bytes, which the writer writes first: versions 1 to 3 (version 3 may
+// store integer key columns typed, whose text the cast gives back as
+// PostgreSQL wrote it).
 func pgScanSource(ctx context.Context, db *sql.DB, lit string) (string, error) {
 	var n, other int
-	if err := db.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE NOT (starts_with(decode(value), '{\"v\":1,') OR starts_with(decode(value), '{\"v\":2,'))) FROM parquet_kv_metadata("+lit+") WHERE key = '"+pgTypedColumnsKey+"'").Scan(&n, &other); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE NOT (starts_with(decode(value), '{\"v\":1,') OR starts_with(decode(value), '{\"v\":2,') OR starts_with(decode(value), '{\"v\":3,'))) FROM parquet_kv_metadata("+lit+") WHERE key = '"+pgTypedColumnsKey+"'").Scan(&n, &other); err != nil {
 		return "", fmt.Errorf("read the footer of %s: %w", lit, err)
 	}
 	if n == 0 {
