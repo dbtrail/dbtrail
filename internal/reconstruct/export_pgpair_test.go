@@ -93,33 +93,87 @@ func WithoutPGPairCheck(t *testing.T) {
 	t.Cleanup(func() { pgPairCheckOff = prev })
 }
 
-// CountPGChainChecks counts, for one test, the checks of a chain read beside
-// a previous file whose last pair is not marked checked (pgPrevPairOf), and
-// forgets the chains found sound before it.
+// CountPGChainChecks counts, for one test, the checks of a chain whose last
+// pair is not marked checked (pgChainSound), and forgets the chains found
+// sound before it.
 func CountPGChainChecks(t *testing.T) *int {
 	t.Helper()
-	prev, n := pgPrevChainCheck, new(int)
-	pgPrevChainCheck = func(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck) error {
+	prev, n := pgUnmarkedCheck, new(int)
+	pgUnmarkedCheck = func(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck) error {
 		*n++
 		return prev(ctx, duck, base, dead, rows, key)
 	}
 	pgCheckedChains.Clear()
-	t.Cleanup(func() { pgPrevChainCheck = prev; pgCheckedChains.Clear() })
+	t.Cleanup(func() { pgUnmarkedCheck = prev; pgCheckedChains.Clear() })
 	return n
 }
 
-// CancelOnPGPositions cancels, for one test, the given context right after
-// the next pair finds its rows: the check before the pair is published runs
-// on a cancelled context.
-func CancelOnPGPositions(t *testing.T, cancel func()) {
+// FailPGChainChecks makes, for one test, every check of a chain's keys fail
+// to run, as the engine running out of memory or disk would: no count is
+// known.
+func FailPGChainChecks(t *testing.T) {
 	t.Helper()
-	prev := pgBasePositionsOf
-	pgBasePositionsOf = func(ctx context.Context, db *sql.DB, basePath string, keyColumns []string, keys []string) (map[string]int64, error) {
-		found, err := prev(ctx, db, basePath, keyColumns, keys)
-		cancel()
-		return found, err
+	prevPair, prevUnmarked := pgChainCheck, pgUnmarkedCheck
+	fail := func(context.Context, *sql.DB, string, []string, []string, pgKeyCheck) error {
+		return &pgChainKeysError{err: errors.New("Out of Memory Error: could not allocate block (test)")}
 	}
-	t.Cleanup(func() { pgBasePositionsOf = prev })
+	pgChainCheck, pgUnmarkedCheck = fail, fail
+	pgCheckedChains.Clear()
+	t.Cleanup(func() { pgChainCheck, pgUnmarkedCheck = prevPair, prevUnmarked; pgCheckedChains.Clear() })
+}
+
+// CancelInPGPairCheck cancels, for one test, the given context from inside
+// the check of a pair before it is published, and counts those checks.
+func CancelInPGPairCheck(t *testing.T, cancel func()) *int {
+	t.Helper()
+	prev, n := pgChainCheck, new(int)
+	pgChainCheck = func(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck) error {
+		*n++
+		cancel()
+		return prev(ctx, duck, base, dead, rows, key)
+	}
+	t.Cleanup(func() { pgChainCheck = prev })
+	return n
+}
+
+// CancelInPGUnmarkedCheck cancels, for one test, the given context from
+// inside the check of an unmarked chain, and counts those checks.
+func CancelInPGUnmarkedCheck(t *testing.T, cancel func()) *int {
+	t.Helper()
+	prev, n := pgUnmarkedCheck, new(int)
+	pgUnmarkedCheck = func(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck) error {
+		*n++
+		cancel()
+		return prev(ctx, duck, base, dead, rows, key)
+	}
+	pgCheckedChains.Clear()
+	t.Cleanup(func() { pgUnmarkedCheck = prev; pgCheckedChains.Clear() })
+	return n
+}
+
+// FailPGUnmakeOnce makes, for one test, the first removal of a file a pair
+// write made (writePGPair's unmake) fail, leaving the file there.
+func FailPGUnmakeOnce(t *testing.T) {
+	t.Helper()
+	prev, done := pgRemoveMade, false
+	pgRemoveMade = func(name string) error {
+		if !done {
+			done = true
+			return errors.New("remove failed (test)")
+		}
+		return prev(name)
+	}
+	t.Cleanup(func() { pgRemoveMade = prev })
+}
+
+// OmitPGPairRows makes, for one test, every pair written without the count
+// of rows its footer records, as an earlier build or an update whose count
+// did not add up writes it.
+func OmitPGPairRows(t *testing.T) {
+	t.Helper()
+	prev := pgPairOmitRows
+	pgPairOmitRows = true
+	t.Cleanup(func() { pgPairOmitRows = prev })
 }
 
 // WithoutPGPairCheckOff ends, within a test, what WithoutPGPairCheck began:

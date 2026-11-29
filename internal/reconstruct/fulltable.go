@@ -486,6 +486,11 @@ type TableReport struct {
 	// dropped changes of since its rows were read (pgskips.go), says why the
 	// table was published as it was instead of brought up to date.
 	NotCovered string
+	// PGChainFault, on a PostgreSQL table, says why it was written again in
+	// full, row by row, instead of as its file and a delta: a pair, a fold or
+	// the delta beside the previous file held keys wrongly, or could not be
+	// checked (pgChainKeysError). Empty when nothing of the kind happened.
+	PGChainFault string
 
 	// TableDelta is true when the table was published as its previous file
 	// plus a chain of deltas beside it instead of being rewritten (#1638,

@@ -136,7 +136,8 @@ func TestReconstructTables_PGPairCheckedLongHealthyChain(t *testing.T) {
 }
 
 // A cancel while the pair is checked stops the update with the cancel, and
-// leaves no pair in the snapshot's folder.
+// leaves no pair in the snapshot's folder. The cancel comes from inside the
+// check itself, so the test needs the check to be there.
 func TestReconstructTables_PGPairCheckCancelled(t *testing.T) {
 	r := newChainRig(t)
 	f := r.f
@@ -145,15 +146,15 @@ func TestReconstructTables_PGPairCheckCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	reconstruct.SetPGTableDeltas(t, true)
-	reconstruct.CancelOnPGPositions(t, cancel)
+	checks := reconstruct.CancelInPGPairCheck(t, cancel)
 	logs := dupLogs(t)
 	at := f.at(14 * time.Minute)
 	_, err := reconstruct.ReconstructTables(ctx, reconstruct.FullTableConfig{
 		IndexDSN: f.dsn, BaselineSrc: r.on, Tables: []string{"public.orders"}, At: at, OutputDir: r.on,
 		OutputFormat: reconstruct.OutputFormatParquet, CarryForwardUnchanged: true, Parallelism: 1, ChainStartFloor: f.base,
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("%v; want the cancel", err)
+	if !errors.Is(err, context.Canceled) || *checks != 1 {
+		t.Fatalf("%v after %d checks; want the cancel from inside the one check", err, *checks)
 	}
 	// A cancel is not a pair that failed its check.
 	if strings.Contains(logs.String(), "the pair is not published") {
@@ -252,7 +253,7 @@ func TestReconstructTables_PGPairUnmarkedChain(t *testing.T) {
 		}
 		at2 := f.at(18 * time.Minute)
 		_, _, _, err := f.run(r.on, pgRun{at: at2, carry: true, chainFloor: f.base})
-		if err == nil || !strings.Contains(err.Error(), "it is not published as it is") {
+		if !errors.Is(err, reconstruct.ErrPGBadChain) || !strings.Contains(err.Error(), "so it is not published") {
 			t.Fatalf("%v; want the chain refused", err)
 		}
 		if _, serr := os.Stat(f.tableFile(r.on, at2)); serr == nil {
