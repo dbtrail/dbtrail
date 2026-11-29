@@ -70,8 +70,8 @@ func pgSampleCut(t *testing.T, names []string, typed map[string]string, limit in
 // The sample counts a text column's bytes whether or not the column can
 // still get a dictionary: a wide value per row stops it long before
 // pgDictionarySampleRows, both while its values are counted for a
-// dictionary (each counted twice, the row's and the count's) and after
-// there are too many of them (once). A column whose values repeat still
+// dictionary (each new one counted twice, the row's and the count's, a
+// repeated one once) and after there are too many of them (once). A column whose values repeat still
 // gets its dictionary and one of a value per row none.
 func TestPGSampleBoundedByWideText(t *testing.T) {
 	const wide = 64 << 10
@@ -88,6 +88,20 @@ func TestPGSampleBoundedByWideText(t *testing.T) {
 			t.Fatalf("sample cut at row %d, want about %d", cut, want)
 		}
 		if !dict["k"] || dict["j"] {
+			t.Fatalf("dictionaries %v", dict)
+		}
+	})
+
+	t.Run("repeating", func(t *testing.T) {
+		// j's three wide values repeat: each row holds its own, the count
+		// one copy of each.
+		cut, dict := pgSampleCut(t, names, typed, 5_000, func(i int) ([]string, []bool) {
+			return []string{strconv.Itoa(i), "k" + strconv.Itoa(i%3), big(i % 3)}, []bool{false, false, false}
+		})
+		if want := pgDictionarySampleBytes / wide; cut < want*9/10 || cut > want+1 {
+			t.Fatalf("sample cut at row %d, want about %d", cut, want)
+		}
+		if !dict["k"] || !dict["j"] {
 			t.Fatalf("dictionaries %v", dict)
 		}
 	})
@@ -156,10 +170,10 @@ func TestPGSampleCountsTypedColumns(t *testing.T) {
 	nulls := make([]bool, len(names))
 	cut, dict := pgSampleCut(t, names, typed, pgDictionarySampleRows, func(int) ([]string, []bool) { return values, nulls })
 	// Per row: the row, a cell for each column, 16 bytes for each UUID and wide
-	// DECIMAL, and t's byte twice (the row's and the count's). t's one
-	// value is a key of its count once.
-	perRow := pgHeldRowBytes + len(names)*pgHeldCellBytes + 150*16 + 2
-	if want := (pgDictionarySampleBytes - pgDistinctKeyBytes + perRow - 1) / perRow; cut != want {
+	// DECIMAL, and t's byte. t's one value is a key of its count, with its
+	// copy, once.
+	perRow := pgHeldRowBytes + len(names)*pgHeldCellBytes + 150*16 + 1
+	if want := (pgDictionarySampleBytes - pgDistinctKeyBytes - 1 + perRow - 1) / perRow; cut != want {
 		t.Fatalf("sample cut at row %d, want %d (%d bytes a row)", cut, want, perRow)
 	}
 	if !dict["t"] {

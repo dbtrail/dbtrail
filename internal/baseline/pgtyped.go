@@ -1021,11 +1021,11 @@ func (w *PGWriter) WriteRow(values []string, nulls []bool) error {
 			}
 			v := row[i].ByteArray()
 			w.nonNull[i]++
-			w.heldBytes += len(v) // the copy the count keeps
 			n := len(d)
 			d[string(v)] = struct{}{}
 			if len(d) > n {
-				w.heldBytes += pgDistinctKeyBytes
+				// A value new to the count: the copy it keeps, and its key.
+				w.heldBytes += len(v) + pgDistinctKeyBytes
 			}
 			if float64(len(d)) > pgDictionaryMaxDistinct*pgDictionarySampleRows {
 				// More than any sample takes: no dictionary, and no
