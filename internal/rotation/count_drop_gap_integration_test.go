@@ -243,7 +243,9 @@ func TestPerform_slowLockedCountDefersOnlyThatPartition(t *testing.T) {
 	testutil.InitIndexTables(t, db)
 	big := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Hour)
 	small := big.Add(time.Hour)
-	testutil.SetupPartitionedTable(t, db, dbName, []time.Time{big, small})
+	// The current hour too: the add after the drops starts after the newest
+	// partition, and with the small one the newest it would add it again.
+	testutil.SetupPartitionedTable(t, db, dbName, []time.Time{big, small, time.Now().UTC().Truncate(time.Hour)})
 	testutil.InsertEvent(t, db, "binlog.000001", 100, 200, big.Add(30*time.Minute).Format("2006-01-02 15:04:05"), nil, "testdb", "users", 1, "1", nil, nil, []byte(`{"id":1}`))
 	// Enough rows that counting them takes more than a millisecond.
 	for range 17 {
