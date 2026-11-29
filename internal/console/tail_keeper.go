@@ -282,7 +282,13 @@ type tailKeeper struct {
 	budget  tailBudget
 	keepOld time.Duration
 	idle    time.Duration
-	now     func() time.Time
+	// roomIdle, when not 0, lets a tail that needs room in the bytes budget
+	// take it from the tails no statement asked for in that long, least
+	// recently asked first, before it is refused or frozen (#3344). The
+	// PostgreSQL keeper sets it (pg_tail_wire.go); 0 leaves the budget to
+	// whichever tails took it first, until idle forgets them.
+	roomIdle time.Duration
+	now      func() time.Time
 
 	mark tailMark
 	// through is the latest time of a mark folded, not the newest mark's
@@ -290,6 +296,10 @@ type tailKeeper struct {
 	// early time, and everything folded before it is still folded.
 	through time.Time
 	tables  map[string]*tailEntry
+	// reading is the tables of the refresh under way, for a keeper with no
+	// follower (pub.auto off): a statement's own, which makeRoomLocked must
+	// not forget while it advances the others; nil between refreshes.
+	reading map[string]bool
 	// drops counts dropAll: an update that dropped every tail before it
 	// failed leaves nothing a published view may still stand for.
 	drops   uint64
@@ -445,6 +455,15 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 		}
 	}
 	read = k.now().Sub(start)
+	if k.roomIdle > 0 && k.statementAsks() == nil {
+		// With a follower a statement's ask (published) already protects its
+		// tables, and this refresh's are every table followed, read or not.
+		k.reading = map[string]bool{}
+		for _, t := range tables {
+			k.reading[tailKey(t.Schema, t.Table)] = true
+		}
+		defer func() { k.reading = nil }()
+	}
 	if why == "" && newest.ID > k.mark.ID && k.mark.ID != 0 {
 		err := k.advance(ctx, newest.ID)
 		switch {
@@ -577,6 +596,11 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 		}
 		for key, evs := range byTable {
 			e := entries[key]
+			if e == nil {
+				// Forgotten by an earlier table's judge in this page, to
+				// make room for it (makeRoomLocked).
+				continue
+			}
 			if err := e.tail.Apply(evs); err != nil {
 				k.refuse(e, "its changes could not be folded: "+err.Error())
 				continue
@@ -981,15 +1005,142 @@ func (f *tailFloor) admits(at query.BinlogPos, id uint64) bool {
 // the bytes bound is over it and every other table's tail together, so the
 // table that folds past it is the one that stops, whichever it is.
 func (k *tailKeeper) overBudgetLocked(key string, tail tailTable) string {
+	if k.roomIdle > 0 && tail.Keys() <= k.budget.Keys {
+		k.makeRoomLocked(key, tail.Bytes())
+	}
 	return k.judge(tail, k.heldBytesLocked(key))
 }
 
 // judgeAgainst is the judge for a build and its catch-up, which run without
 // k.mu: others is what the other tables' tails held when the caller last
 // looked under the lock, and tail is the build's own, which no one else
-// touches. Reads nothing of the keeper's.
+// touches. It reads nothing of the keeper's, except when tail is over the
+// bytes budget and idle tails may make room for it (roomIdle): it then
+// takes the lock to count, not forget, what they hold (roomFor), and judges
+// against the rest. They are forgotten only at install, against the tail's
+// final size (overBudgetLocked): a tail that grows past even that room is
+// refused there, and the idle ones were not thrown away while it grew.
 func (k *tailKeeper) judgeAgainst(others int64) func(key string, tail tailTable) string {
-	return func(_ string, tail tailTable) string { return k.judge(tail, others) }
+	return func(key string, tail tailTable) string {
+		why := k.judge(tail, others)
+		if why != "" && k.roomIdle > 0 && tail.Keys() <= k.budget.Keys {
+			others = k.roomFor(key)
+			why = k.judge(tail, others)
+		}
+		return why
+	}
+}
+
+// roomFor is what the tails of tables other than key hold, less what the
+// idle ones among them hold (idleTailsLocked), under the lock for a caller
+// without it.
+func (k *tailKeeper) roomFor(key string) int64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, free := k.idleTailsLocked(key)
+	return k.heldBytesLocked(key) - free
+}
+
+// idleTail is a tail makeRoomLocked may forget, and when a statement last
+// asked for it.
+type idleTail struct {
+	key string
+	e   *tailEntry
+	at  time.Time
+}
+
+// idleTailsLocked is the tails of tables other than except that no statement
+// asked for in roomIdle, least recently asked first, and the bytes they hold;
+// under k.mu.
+func (k *tailKeeper) idleTailsLocked(except string) ([]idleTail, int64) {
+	if k.roomIdle <= 0 {
+		return nil, 0
+	}
+	cutoff := k.now().Add(-k.roomIdle)
+	asked := k.statementAsks()
+	var idle []idleTail
+	var free int64
+	for key, e := range k.tables {
+		if key == except || e.tail == nil || e.refused != "" || k.reading[key] {
+			continue
+		}
+		at := e.used
+		if asked != nil {
+			at = asked[key] // zero: no statement asked within the follower's idle
+		}
+		if at.Before(cutoff) {
+			idle = append(idle, idleTail{key, e, at})
+			free += e.tail.Bytes()
+		}
+	}
+	slices.SortFunc(idle, func(a, b idleTail) int { return a.at.Compare(b.at) })
+	return idle, free
+}
+
+// makeRoomLocked forgets, least recently asked first, the tails of tables
+// other than except that no statement asked for in roomIdle, until need
+// bytes fit in the budget beside what the others hold (#3344); under k.mu.
+// Without it a budget filled by one workload's tails stays theirs until idle
+// forgets them, and a table read since has none: its statements read the
+// copy as of its snapshot, or go to the source. It forgets none when all of
+// them would not make the room: the refusal stands as before, and no tail is
+// thrown away for nothing. A forgotten tail keeps its files for keepOld, like
+// one forgetIdle forgets, and the next statement over it builds it again.
+func (k *tailKeeper) makeRoomLocked(except string, need int64) {
+	if k.roomIdle <= 0 || k.budget.Bytes <= 0 {
+		return
+	}
+	held := k.heldBytesLocked(except)
+	if need+held <= k.budget.Bytes {
+		return
+	}
+	idle, free := k.idleTailsLocked(except)
+	if need+held-free > k.budget.Bytes {
+		return
+	}
+	for _, it := range idle {
+		if need+held <= k.budget.Bytes {
+			break
+		}
+		bytes := it.e.tail.Bytes()
+		held -= bytes
+		k.drop(it.e)
+		delete(k.tables, it.key)
+		slog.Info("Engine Routing: a tail no statement read for a while was forgotten to make room for another table's",
+			"table", it.e.table.Schema+"."+it.e.table.Table, "for", strings.Replace(except, "\x00", ".", 1),
+			"unread_for", unreadFor(k.now(), it.at), "freed_mib", bytes>>20)
+	}
+}
+
+// statementAsks is when a statement last asked for each table, for a keeper
+// whose follower keeps the tails up to date (pub.auto): there every update
+// sets used, a statement's or the follower's, and the follower updates every
+// table a statement asked for in its own idle (tailFollowIdle, 15 minutes),
+// so used says nothing of what statements read. nil for a keeper with no
+// follower, whose updates are all statements' and whose used says it. Takes
+// pub.mu under k.mu, the order a statement's published never reverses: it
+// holds pub.mu alone.
+func (k *tailKeeper) statementAsks() map[string]time.Time {
+	p := &k.pub
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.auto {
+		return nil
+	}
+	out := make(map[string]time.Time, len(p.asked))
+	for key, a := range p.asked {
+		out[key] = a.at
+	}
+	return out
+}
+
+// unreadFor is how long since at, for the log line; "a while" when at is
+// zero (no statement asked within the follower's own idle).
+func unreadFor(now, at time.Time) string {
+	if at.IsZero() {
+		return "a while"
+	}
+	return now.Sub(at).Round(time.Second).String()
 }
 
 // judge says why tail is over a budget given others, the bytes the other
@@ -1085,11 +1236,12 @@ func (k *tailKeeper) build(ctx context.Context, src tailSource, t views.Baseline
 	}
 	var foldErr error
 	var budgetWhy string
+	judge := k.judgeAgainst(others)
 	why, err = src.Fill(ctx, t, upTo, func(page []query.ResultRow) error {
 		if foldErr = tail.Apply(page); foldErr != nil {
 			return foldErr
 		}
-		if budgetWhy = k.judgeAgainst(others)(tailKey(t.Schema, t.Table), tail); budgetWhy != "" {
+		if budgetWhy = judge(tailKey(t.Schema, t.Table), tail); budgetWhy != "" {
 			return errTailBudget
 		}
 		return nil
