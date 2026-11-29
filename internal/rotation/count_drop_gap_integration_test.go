@@ -9,12 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/dbtrail/dbtrail/internal/archive"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -254,5 +257,45 @@ func TestDropArchivedPartition_slowLockedCheckWaitsForTheNextCycle(t *testing.T)
 	t.Logf("gave up after %s: %v", time.Since(start), err)
 	if got := partitionList(t, db, dbName); !strings.Contains(got, name) {
 		t.Fatalf("partitions = %s, want %s still there", got, name)
+	}
+}
+
+// An archive_state row that does not record its file's newest event (written
+// before max_event_id existed, or registered without reading the file) is
+// not trusted for a drop: the count alone cannot tell a replaced row. The
+// archive is discarded and the next cycle writes and records it again.
+func TestPerform_archiveWithoutItsNewestEventIsArchivedAgain(t *testing.T) {
+	db, dbName, name, _, opts := archivedRotationTable(t)
+	opts.Retry = true
+	outPath, err := HiveArchivePath(opts.ArchiveDir, opts.BintrailID, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archive.ArchivePartition(context.Background(), db, dbName, name, outPath, opts.ArchiveCompression); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustExec(t, db, `INSERT INTO archive_state (partition_name, bintrail_id, local_path, file_size_bytes, row_count)
+		VALUES (?, ?, ?, ?, 1)`, name, opts.BintrailID, outPath, fi.Size())
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v", err)
+	}
+	assertKeptAndDiscarded(t, db, dbName, name, res, 1)
+
+	res, err = Perform(context.Background(), db, dbName, opts)
+	if err != nil || res.Dropped != 1 {
+		t.Fatalf("next cycle = %+v, %v, want the partition archived again and dropped", res, err)
+	}
+	var newest sql.NullInt64
+	if err := db.QueryRow("SELECT max_event_id FROM archive_state WHERE partition_name = ?", name).Scan(&newest); err != nil || !newest.Valid || newest.Int64 == 0 {
+		t.Errorf("max_event_id = %v (%v), want the file's newest event recorded", newest, err)
 	}
 }
