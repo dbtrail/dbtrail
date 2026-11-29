@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	drivermysql "github.com/go-sql-driver/mysql"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
+	drivermysql "github.com/go-sql-driver/mysql"
 )
 
 type adminTestCreds struct{}
