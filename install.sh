@@ -735,7 +735,8 @@ cli_link() {
 }
 browser_alt() {
   say "${B}Prefer a browser?${RST} Open ${B}${CONSOLE_URL}${RST}, create a username and password,"
-  say "and click + Add server${1}. The same steps follow there."
+  say "and click + Add server${1}."
+  say "The same steps follow there."
   say "On a remote machine, such as a cloud server, that address answers on that machine"
   say "only. Open a tunnel from your own computer, then open it in your browser there:"
   say "  ssh -L ${PORT}:127.0.0.1:${PORT} <user>@<this machine's address>"
