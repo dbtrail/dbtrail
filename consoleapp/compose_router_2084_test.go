@@ -68,6 +68,14 @@ func TestComposeRouter_agreesWithTheCaptureService(t *testing.T) {
 			t.Errorf("%s is %v on the router and %v on %s", name, router.Environment[name], capture.Environment[name], composeService)
 		}
 	}
+	// The console login on the port (#3257): the router checks it with the
+	// capture service's web interface, at its name and listen port.
+	if got, want := fmt.Sprint(router.Environment["BINTRAIL_ROUTER_CONSOLE_URL"]), "${ROUTER_CONSOLE_URL-http://"+composeService+":8090}"; got != want {
+		t.Errorf("BINTRAIL_ROUTER_CONSOLE_URL = %s, want %s", got, want)
+	}
+	if l := fmt.Sprint(capture.Environment["BINTRAIL_CONSOLE_LISTEN"]); !strings.HasSuffix(l, ":8090") {
+		t.Errorf("the capture service listens on %s; BINTRAIL_ROUTER_CONSOLE_URL names port 8090", l)
+	}
 	// Settings of the capture service that do not apply to the router are
 	// not handed to it: it would say so at every start.
 	for _, name := range []string{"BINTRAIL_CONSOLE_SQL_MAX_IN_FLIGHT", "BINTRAIL_CONSOLE_ROUTE_MAX_COPY_AGE", "BINTRAIL_METRICS_ADDR", "BINTRAIL_CONSOLE_LISTEN"} {
