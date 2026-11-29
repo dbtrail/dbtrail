@@ -115,6 +115,8 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT db.round(k / 7, 2) FROM t", "", "a stored function called round"},
 		{"SELECT `round`(k / 7, 2) FROM t", "", "a quoted name called round"},
 		{"SELECT ROUND(k / 7, -1) FROM t", "", "ROUND to tens"},
+		{"SELECT ROUND(k / 7, 5) FROM t", "", "ROUND past 4 decimals: MySQL stops at the printed ones, MariaDB does not"},
+		{"SELECT ROUND(k / 7, 04) FROM t", "SELECT _bintrail_div_round(k, 7, 4) FROM t", "ROUND to 4, written with a zero"},
 		{"SELECT ROUND(k / 7, a) FROM t", "", "ROUND to a column's decimals"},
 		{"SELECT ROUND(k / 7 / 3, 6) FROM t", "SELECT ROUND(_bintrail_div(k, 7) / 3, 6) FROM t", "ROUND of a quotient of a quotient past 4 decimals: the outer one left"},
 		{"SELECT ROUND(k / 7 / 3, 2) FROM t", "SELECT _bintrail_div_round(_bintrail_div(k, 7), 3, 2) FROM t", "ROUND of a quotient of a quotient to 4 decimals or fewer"},

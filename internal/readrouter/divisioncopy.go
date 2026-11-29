@@ -20,9 +20,9 @@ import (
 //   - _bintrail_div_shown(n, d), the printed quotient: a whole column of the
 //     outermost select list, a whole GROUP BY or ORDER BY item;
 //   - _bintrail_div_round(n, d, k): ROUND(n / d, k), the division its whole
-//     first argument and k a whole number written in the statement (none is
-//     0), which MySQL rounds from the inner quotient to k decimals but no
-//     more than it prints;
+//     first argument and k a whole number from 0 to 4 written in the
+//     statement (none is 0), which MySQL and MariaDB round from the inner
+//     quotient to k decimals;
 //   - _bintrail_div(n, d), the inner quotient: in arithmetic; compared in
 //     WHERE, HAVING or a CASE's WHEN; an argument of SUM, MIN, MAX, ABS,
 //     COALESCE, IFNULL, NULLIF, GREATEST or LEAST; a whole column of a
@@ -820,10 +820,11 @@ func divRoundCall(bl string, p *divPlan, open, rb int, leftSlash bool) {
 		return
 	}
 	n, err := strconv.Atoi(k)
-	if err != nil || n > 30 || leftSlash && n > 4 {
-		// A dividend that holds a division: the copy's scale for it is the
-		// inner decimals, MySQL's the printed ones plus 4, and they agree
-		// on how far ROUND goes only up to 4 decimals.
+	if err != nil || n > 4 {
+		// Past the quotient's printed decimals (the dividend's scale plus 4,
+		// so never fewer than 4) MySQL rounds to those (ROUND(2 / 3, 6) is
+		// 0.6667) and MariaDB to k (0.666667, MariaDB 11.4): up to 4 both
+		// round the inner quotient to k, which the macro does.
 		return
 	}
 	_, nameAt := divWordBefore(bl, lastNonSpace(bl, open))

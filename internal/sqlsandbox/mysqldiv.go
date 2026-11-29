@@ -25,7 +25,9 @@ package sqlsandbox
 //     dividend's scale plus 4 decimals: 0.6667.
 //   - _bintrail_div_round(n, d, k) is ROUND(n / d, k) as MySQL rounds it:
 //     the inner quotient rounded half away from zero to k decimals, but to
-//     no more than the printed ones (ROUND(2 / 3, 6) is 0.6667 on MySQL).
+//     no more than the printed ones (ROUND(2 / 3, 6) is 0.6667 on MySQL;
+//     MariaDB 11.4 rounds to the 6, so the router writes it only for k up
+//     to 4, which is never more than the printed ones).
 //
 // The router (readrouter's division rewrite) decides which one a division
 // is given by where it stands, and the copy then writes the same text as
