@@ -368,7 +368,7 @@ func TestIntegrationOrphanCheckpointWrite_noLostRows(t *testing.T) {
 			if err := withShortWriteDeadline(func() error { return saveCheckpoint(earlier, checkpointAt(600)) }); err == nil {
 				t.Fatal("setup: the earlier run's checkpoint write went through")
 			}
-			waitOrphan(t, db, id, "\n\t\tINSERT INTO stream_state")
+			waitOrphan(t, db, id, "INSERT INTO stream_state")
 
 			// The next start: look, read the checkpoint, clean up past it, die.
 			type result struct {
