@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -180,6 +181,10 @@ func init() {
 // for a rotation of the same index to finish. A var so tests can shorten it.
 var reconcileLockWait = 2 * time.Minute
 
+// reconcileAfterLock runs right after a repair or prune takes the rotation
+// lock: a seam for tests. Nil in production.
+var reconcileAfterLock func()
+
 func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 	if !cliutil.IsValidOutputFormat(arcFormat) {
 		return fmt.Errorf("invalid --format %q; must be text or json", arcFormat)
@@ -203,6 +208,7 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 	// would describe two different files. The dry run stays lock-free, so a
 	// cron monitor never waits on a rotation, nor makes one wait.
 	var db *sql.DB
+	var lock *rotation.Lock
 	if arcRepair || arcPrune {
 		cfg, err := mysql.ParseDSN(arcIndexDSN)
 		if err != nil {
@@ -216,11 +222,14 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("connect index database: %w", err)
 		}
 		defer db.Close()
-		lock, err := rotation.AcquireLock(ctx, db, cfg.DBName, reconcileLockWait)
+		lock, err = rotation.AcquireLock(ctx, db, cfg.DBName, reconcileLockWait)
 		if err != nil {
 			return err
 		}
 		defer lock.Release()
+		if reconcileAfterLock != nil {
+			reconcileAfterLock()
+		}
 	}
 
 	var files []archive.ScannedFile
@@ -284,10 +293,21 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 	if arcRepair {
 		report.Actions = addInsertContent(ctx, report.Actions, arcDeep, arcRegion)
 	}
-	executed, execErrs := executeReconcileActions(ctx, db, report.Actions, arcRepair, arcPrune)
+	// The lock sat idle through the scan, which on a large S3 archive takes
+	// minutes: every write confirms it first.
+	var held func(context.Context) error
+	if lock != nil {
+		held = lock.Check
+	}
+	executed, execErrs := executeReconcileActions(ctx, db, report.Actions, arcRepair, arcPrune, held)
 
 	if err := writeReconcileReport(os.Stdout, arcFormat, &report, deepUnverified, executed, execErrs, arcRepair, arcPrune); err != nil {
 		return fmt.Errorf("write report: %w", err)
+	}
+	for _, err := range execErrs {
+		if errors.Is(err, rotation.ErrLockLost) {
+			return fmt.Errorf("stopped after %d action(s): %w", executed, err)
+		}
 	}
 	if len(execErrs) > 0 {
 		return fmt.Errorf("%d reconcile action(s) failed", len(execErrs))
@@ -685,9 +705,24 @@ func addInsertContent(ctx context.Context, actions []archive.Action, deep bool, 
 // prune actions under --prune. Returns the number executed and any errors
 // (one entry per failed action; execution continues past failures so a
 // single bad row doesn't abort a large repair).
-func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.Action, repair, prune bool) (int, []error) {
+//
+// held, when not nil, confirms the rotation lock before each write; a lock
+// that is gone ends the run there, with that error last in the list, since
+// a rotation may be changing the rows the remaining actions were computed
+// from.
+func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.Action, repair, prune bool, held func(context.Context) error) (int, []error) {
 	executed := 0
 	var errs []error
+	confirm := func() bool {
+		if held == nil {
+			return true
+		}
+		if err := held(ctx); err != nil {
+			errs = append(errs, err)
+			return false
+		}
+		return true
+	}
 	for _, a := range actions {
 		switch a.Kind {
 		case archive.ActionInsert, archive.ActionUpdate, archive.ActionArchiveShort:
@@ -697,6 +732,9 @@ func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.
 			if !repair {
 				continue
 			}
+			if !confirm() {
+				return executed, errs
+			}
 			if err := applyUpsert(ctx, db, a); err != nil {
 				errs = append(errs, fmt.Errorf("%s %s/%s: %w", a.Kind, a.PartitionName, a.BintrailID, err))
 				continue
@@ -705,6 +743,9 @@ func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.
 		case archive.ActionPrune:
 			if !prune {
 				continue
+			}
+			if !confirm() {
+				return executed, errs
 			}
 			if _, err := db.ExecContext(ctx,
 				`DELETE FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,

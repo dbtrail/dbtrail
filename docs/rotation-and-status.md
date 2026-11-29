@@ -812,7 +812,9 @@ When the lock is taken:
 - **`bintrail rotate`** waits up to 2 minutes, then exits non-zero without changing anything. The message names the MySQL connection that holds the lock, and its user and host when your account can see that session in the process list. Under `--daemon` the cycle logs that error and the next one tries again;
 - **`archive reconcile --repair` / `--prune`** waits the same way. It takes the lock before it scans, so the files it reads and the rows it writes describe the same state; while it scans a large S3 archive, rotation of that index waits. A dry run (neither flag) takes no lock.
 
-A rotation checks that it still holds the lock before each `DROP PARTITION`, before discarding a stale archive, and before each S3 upload. If its lock connection died, it stops there with an error. A step already running when the connection dies, such as an upload, finishes.
+A rotation checks that it still holds the lock before each `DROP PARTITION`, before discarding a stale archive, and before each S3 upload; a repair or prune checks before each row it writes. If its lock connection died, it stops there with an error. A step already running when the connection dies, such as an archive file being written or an upload, finishes.
+
+The lock only protects an index whose rotators all run a release that takes it. A daemon from an older release next to a newer `bintrail rotate` still rotates without asking.
 
 ## Automating Rotation
 

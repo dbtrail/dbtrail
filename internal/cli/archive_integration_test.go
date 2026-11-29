@@ -85,7 +85,7 @@ func TestArchiveReconcileRebuild(t *testing.T) {
 		t.Fatal("dry-run drift must be a non-nil Err (cron exit contract)")
 	}
 
-	executed, errs := executeReconcileActions(ctx, db, rep.Actions, true /*repair*/, false)
+	executed, errs := executeReconcileActions(ctx, db, rep.Actions, true /*repair*/, false, nil)
 	if len(errs) != 0 || executed != 1 {
 		t.Fatalf("repair: executed=%d errs=%v", executed, errs)
 	}
@@ -188,7 +188,7 @@ func TestArchiveReconcilePruneGates(t *testing.T) {
 		t.Fatalf("exactly the old local orphan must be prunable, got %+v", rep)
 	}
 
-	executed, errs := executeReconcileActions(ctx, db, rep.Actions, false, true /*prune*/)
+	executed, errs := executeReconcileActions(ctx, db, rep.Actions, false, true /*prune*/, nil)
 	if len(errs) != 0 || executed != 1 {
 		t.Fatalf("prune: executed=%d errs=%v", executed, errs)
 	}
@@ -301,7 +301,7 @@ func TestArchiveReconcileRecordsTheColumnSet(t *testing.T) {
 	rep := archive.Diff(files, rows, archive.DiffOptions{
 		ScannedLocal: true, PruneMinAge: time.Hour, Now: time.Now().UTC(),
 	})
-	if executed, errs := executeReconcileActions(ctx, db, rep.Actions, true, false); len(errs) != 0 || executed != 1 {
+	if executed, errs := executeReconcileActions(ctx, db, rep.Actions, true, false, nil); len(errs) != 0 || executed != 1 {
 		t.Fatalf("repair: executed=%d errs=%v", executed, errs)
 	}
 
