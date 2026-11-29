@@ -23,7 +23,7 @@ This recursively walks the source directory and uploads every `*.parquet` file t
 | `--source` | Yes | — | Local directory containing Parquet files |
 | `--destination` | Yes | — | S3 destination URL (e.g. `s3://my-bucket/archives/`) |
 | `--region` | No | SDK default | AWS region override |
-| `--retry` | No | `false` | Skip files that already exist in S3 (checked via `HeadObject`) |
+| `--retry` | No | `false` | Skip files that already exist in S3 with the same size (checked via `HeadObject`); an object of another size is replaced |
 | `--index-dsn` | No | — | MySQL DSN for the index database; updates `archive_state` with S3 metadata |
 | `--format` | No | `text` | Output format: `text` or `json` |
 
@@ -423,9 +423,9 @@ bintrail upload \
 
 1. **Walk**: Recursively scans `--source` for `*.parquet` files
 2. **Key construction**: For each file, computes the S3 key by taking the path relative to `--source` and prepending the prefix from `--destination`
-3. **Retry check** (if `--retry`): Issues a `HeadObject` request — skips the file if it already exists in S3
+3. **Retry check** (if `--retry`): Issues a `HeadObject` request — skips the file if an object of the same size already exists in S3. An object of another size is an older upload (for example of an archive `rotate` wrote again since) and is replaced
 4. **Upload**: Streams the file through the AWS SDK multipart Uploader — files above ~5 MiB upload as multipart (per-part retry), smaller files as a single `PutObject`
-5. **DB update** (if `--index-dsn`): For files matching the Hive archive path pattern, updates `archive_state` with the S3 bucket, key, and upload timestamp
+5. **DB update** (if `--index-dsn`): For files matching the Hive archive path pattern, updates `archive_state` with the S3 bucket, key, and upload timestamp. Files skipped by `--retry` are recorded the same way. A row is updated only while it still records the size the file had when its upload began (or no size at all): a partition `rotate` archived again during the upload is left waiting for the next upload, with a warning, instead of being marked as uploaded with the older bytes
 
 ---
 

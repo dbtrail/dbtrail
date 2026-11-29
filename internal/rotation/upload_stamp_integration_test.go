@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/archive"
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/storage"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -23,30 +25,51 @@ import (
 type fakeS3 struct {
 	mu      sync.Mutex
 	rows    map[string]int64
+	sizes   map[string]int64
 	uploads int
+	heads   int
 	fail    bool
 }
 
 func installFakeS3(t *testing.T) *fakeS3 {
 	t.Helper()
-	f := &fakeS3{rows: map[string]int64{}}
-	prev := uploadFileFunc
+	f := &fakeS3{rows: map[string]int64{}, sizes: map[string]int64{}}
+	prev, prevHead := uploadFileFunc, headObjectSizeFunc
 	uploadFileFunc = func(ctx context.Context, client *s3.Client, path, bucket, key string) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.fail {
 			return fmt.Errorf("simulated S3 upload failure")
 		}
-		n, err := archive.ValidateArchiveFile(path)
-		if err != nil {
-			return fmt.Errorf("fake S3: unreadable upload %s: %w", path, err)
+		if err := f.put(bucket+"/"+key, path); err != nil {
+			return err
 		}
-		f.rows[bucket+"/"+key] = n
 		f.uploads++
 		return nil
 	}
-	t.Cleanup(func() { uploadFileFunc = prev })
+	headObjectSizeFunc = func(ctx context.Context, client *s3.Client, bucket, key string) (int64, bool, bool, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.heads++
+		size, ok := f.sizes[bucket+"/"+key]
+		return size, ok, ok, nil
+	}
+	t.Cleanup(func() { uploadFileFunc, headObjectSizeFunc = prev, prevHead })
 	return f
+}
+
+// put records the file at path as the object at key. Called with f.mu held.
+func (f *fakeS3) put(key, path string) error {
+	n, err := archive.ValidateArchiveFile(path)
+	if err != nil {
+		return fmt.Errorf("fake S3: unreadable upload %s: %w", path, err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	f.rows[key], f.sizes[key] = n, fi.Size()
+	return nil
 }
 
 // objectRows is the row count of the one object the fake holds.
@@ -122,6 +145,9 @@ func newUploadedButKept(t *testing.T) *stampFixture {
 	}
 	if fx.s3.uploads != 1 {
 		t.Fatalf("a --retry cycle over a verified, uploaded archive uploaded again: %d uploads, want 1", fx.s3.uploads)
+	}
+	if fx.s3.heads == 0 {
+		t.Fatal("the --retry cycle trusted the stamp without checking the S3 object")
 	}
 	end()
 
@@ -231,5 +257,119 @@ func TestPerform_reArchiveClearsUploadStamp_runWithoutS3(t *testing.T) {
 	fx.assertNoLoss(t, "after the loop cycle")
 	if res.Dropped != 1 {
 		t.Errorf("the loop cycle dropped %d partitions, want 1: the hour must not stay blocked", res.Dropped)
+	}
+}
+
+// captureStdout runs fn with os.Stdout redirected and returns what it wrote.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := os.Stdout
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		var b []byte
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			b = append(b, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
+		done <- string(b)
+	}()
+	defer func() { os.Stdout = prev }()
+	fn()
+	w.Close()
+	os.Stdout = prev
+	return <-done
+}
+
+// The documented flow without S3 in rotate: `bintrail rotate --archive-dir`
+// (no --retry) archives and drops, and a separate `bintrail upload
+// --index-dsn` uploads and stamps. An hour whose drop was put off has to drop
+// on a later run: a re-archive of the same rows keeps the stamp. Only the
+// first re-archive, which wrote the late row, clears it. The advice printed
+// for the waiting hour names the upload this flow uses.
+func TestPerform_rotateWithoutS3PlusSeparateUploadDrops(t *testing.T) {
+	fx := newUploadedButKept(t)
+	ctx := context.Background()
+	localOnly := fx.loopOpts
+	localOnly.ArchiveS3, localOnly.Retry, localOnly.PruneLocalAfterUpload = "", false, false
+	localOnly.Format = "text"
+	key, err := storage.BuildS3Key(fx.loopOpts.ArchiveDir, fx.outPath, "prefix/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload := func() {
+		fx.s3.mu.Lock()
+		err := fx.s3.put("fake-bucket/"+key, fx.outPath)
+		fx.s3.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.MustExec(t, fx.db, `UPDATE archive_state SET s3_bucket = ?, s3_key = ?, s3_uploaded_at = UTC_TIMESTAMP() WHERE partition_name = ? AND bintrail_id = ?`,
+			"fake-bucket", key, fx.part, fx.loopOpts.BintrailID)
+	}
+
+	for round := 1; round <= 3; round++ {
+		var res Result
+		out := captureStdout(t, func() {
+			var err error
+			res, err = Perform(ctx, fx.db, fx.dbName, localOnly)
+			if err != nil {
+				t.Errorf("round %d rotate: %v", round, err)
+			}
+		})
+		fx.assertNoLoss(t, fmt.Sprintf("round %d", round))
+		if !partitionExists(t, fx.db, fx.dbName, fx.part) {
+			if round != 2 {
+				t.Errorf("dropped in round %d, want round 2 (round 1 archives the late row and must wait for its upload)", round)
+			}
+			return
+		}
+		if round == 1 {
+			t.Logf("round 1 output:\n%s", out)
+			if !strings.Contains(out, "bintrail upload") || !strings.Contains(out, "--index-dsn") {
+				t.Errorf("the pending-upload advice does not name the separate upload this flow uses:\n%s", out)
+			}
+		}
+		if round >= 2 {
+			t.Fatalf("round %d: a re-archive of the same rows cleared the stamp of their upload (deferred=%d, stamped=%v)", round, res.Deferred, fx.stamped(t))
+		}
+		upload()
+	}
+}
+
+// A stamp that names an older object (left by a build before this check,
+// or by a run that raced a re-archive) must not be trusted by --retry: the
+// HEAD shows the object is not the local file, and the file is uploaded
+// before the drop.
+func TestPerform_retryChecksTheStampedObjectIsTheLocalFile(t *testing.T) {
+	fx := newUploadedButKept(t)
+	ctx := context.Background()
+	localOnly := fx.loopOpts
+	localOnly.ArchiveS3, localOnly.Retry, localOnly.PruneLocalAfterUpload = "", false, false
+	if _, err := Perform(ctx, fx.db, fx.dbName, localOnly); err != nil {
+		t.Fatal(err)
+	}
+	// The stale stamp: S3 still holds the 1-row object.
+	testutil.MustExec(t, fx.db, `UPDATE archive_state SET s3_uploaded_at = UTC_TIMESTAMP() WHERE partition_name = ? AND bintrail_id = ?`, fx.part, fx.loopOpts.BintrailID)
+
+	before := fx.s3.uploads
+	res, err := Perform(ctx, fx.db, fx.dbName, fx.loopOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.assertNoLoss(t, "loop cycle over a stale stamp")
+	if fx.s3.uploads != before+1 {
+		t.Errorf("uploads %d → %d: the file must be uploaded again when the stamped object is not it", before, fx.s3.uploads)
+	}
+	if res.Dropped != 1 {
+		t.Errorf("dropped %d, want 1 after the upload", res.Dropped)
 	}
 }

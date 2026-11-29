@@ -130,7 +130,9 @@ bintrail rotate \
 
 With `--retry`:
 - **Local Parquet files**: Partitions whose Parquet file already exists on disk are skipped.
-- **S3 uploads**: Partitions whose `s3_uploaded_at` is already recorded in the `archive_state` table are skipped.
+- **S3 uploads**: Partitions whose `s3_uploaded_at` is already recorded in the `archive_state` table are skipped, once a `HeadObject` shows the object at the key has the local file's size. An object of another size, or one that cannot be checked, is uploaded again: the stamp says an upload happened, not that it was of this file.
+
+When a partition is archived again into a file with other rows or another size, its `s3_uploaded_at` is cleared, so the partition is not dropped until that file is uploaded (by `rotate` with `--archive-s3`, or by `bintrail upload --index-dsn`). Archiving the same rows again keeps the stamp.
 
 This makes the command safe to re-run without re-archiving or re-uploading partitions that already succeeded.
 
@@ -284,10 +286,31 @@ Safety rules worth knowing:
   whole prefix), pass `--trust-empty-scan=local|s3` naming the emptied
   backend — the vouch is per-backend so it can never disarm the gate for the
   other one, and every prune it enabled is marked in the report's reason.
-- **No phantom pending uploads:** when reconcile confirms an S3 object, it
-  stamps `s3_uploaded_at` — a row with `s3_bucket` set but no stamp reads as
-  an upload still in flight, which makes `rotate` refuse to drop that
-  partition.
+- **No phantom pending uploads:** when reconcile confirms an S3 object of
+  the archive file, it stamps `s3_uploaded_at`. A row with `s3_bucket` set
+  but no stamp reads as an upload still in flight, which makes `rotate`
+  refuse to drop that partition. The stamp is written only if the row still
+  records the file size reconcile read, so a partition archived again while
+  reconcile ran is not stamped with the older object.
+- **Only an upload of the file is stamped:** the S3 object must have the
+  size of the archive file (the local file when it was scanned, and the size
+  the row records), and the same row count when both footers were read
+  (`--deep`). Otherwise:
+  - with the local file present, an existing stamp is cleared (`--repair`)
+    and, until the file is uploaded, the row is reported as
+    `stamp-withheld`;
+  - with no local copy and no stamp, it is reported as `stamp-withheld`: if
+    the partition is still in the index, the next `rotate --retry` with
+    `--archive-s3` archives and uploads it again;
+  - with no local copy and a stamp, it is reported as `archive-short`: the
+    object does not hold the rows the row records, and reconcile cannot
+    repair that. Under `--deep`, `--repair` records what the object holds,
+    so the registry stops claiming rows the archive does not have (and
+    rotation, if the partition is still in the index, archives it again
+    because the counts no longer match).
+
+  Both kinds keep the exit code non-zero until they are resolved; both are
+  counted in `--format json` (`stamp_withheld`, `archive_short`).
 
 ## Status Command
 

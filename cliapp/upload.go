@@ -1,6 +1,9 @@
 package cliapp
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"io/fs"
@@ -107,12 +110,17 @@ func runUpload(cmd *cobra.Command, args []string) error {
 	var uploaded, skipped int
 
 	// Collect uploaded file info for optional archive_state updates.
-	type uploadedFile struct {
-		s3Key      string
-		bintrailID string
-		partName   string
-	}
 	var dbUpdates []uploadedFile
+	// record keeps an archive file for the archive_state update, with the
+	// size it had before its upload began.
+	record := func(path, key string, size int64) {
+		if uplIndexDSN == "" {
+			return
+		}
+		if bintrailID, partName := archive.ParseArchivePath(path); bintrailID != "" && partName != "" {
+			dbUpdates = append(dbUpdates, uploadedFile{s3Key: key, bintrailID: bintrailID, partName: partName, size: size})
+		}
+	}
 
 	err = walkUploadable(uplSource, func(path string) error {
 		key, err := storage.BuildS3Key(uplSource, path, prefix)
@@ -120,15 +128,37 @@ func runUpload(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
+		// The size before the upload starts: what archive_state must still
+		// record for the stamp to name this file (see stampUploads).
+		fi, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		size := fi.Size()
+
 		if uplRetry {
-			exists, err := storage.S3ObjectExists(ctx, client, bucket, key)
+			// Skipped only when the object is this file: uploads send the
+			// bytes unchanged, so it has the file's size. An archive that
+			// rotate wrote again since the last upload is sent again;
+			// skipping it on the older object's presence left its
+			// partition waiting for an upload forever.
+			osize, known, exists, err := storage.S3ObjectSize(ctx, client, bucket, key)
 			if err != nil {
 				return err
 			}
-			if exists {
+			if exists && known && osize == size {
 				slog.Info("skipping existing S3 object (--retry)", "bucket", bucket, "key", key)
 				skipped++
+				// Already uploaded: with --index-dsn its row is stamped
+				// like an upload's, so an upload whose stamp was refused
+				// (the file changed while it was sent) is not skipped
+				// unstamped forever.
+				record(path, key, size)
 				return nil
+			}
+			if exists {
+				slog.Info("S3 object is not this file (--retry); uploading it again",
+					"bucket", bucket, "key", key, "object_bytes", osize, "file_bytes", size, "object_size_known", known)
 			}
 		}
 
@@ -142,16 +172,7 @@ func runUpload(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(os.Stdout, "uploaded %s → s3://%s/%s\n", path, bucket, key)
 		}
 
-		if uplIndexDSN != "" {
-			bintrailID, partName := archive.ParseArchivePath(path)
-			if bintrailID != "" && partName != "" {
-				dbUpdates = append(dbUpdates, uploadedFile{
-					s3Key:      key,
-					bintrailID: bintrailID,
-					partName:   partName,
-				})
-			}
-		}
+		record(path, key, size)
 
 		return nil
 	})
@@ -168,23 +189,9 @@ func runUpload(cmd *cobra.Command, args []string) error {
 		}
 		defer db.Close()
 
-		for _, u := range dbUpdates {
-			res, err := db.ExecContext(ctx,
-				`UPDATE archive_state
-					SET s3_bucket = ?, s3_key = ?, s3_uploaded_at = UTC_TIMESTAMP()
-				WHERE partition_name = ? AND bintrail_id = ?`,
-				bucket, u.s3Key, u.partName, u.bintrailID,
-			)
-			if err != nil {
-				return fmt.Errorf("update archive_state for %s: %w", u.partName, err)
-			}
-			n, _ := res.RowsAffected()
-			if n > 0 {
-				dbUpdated++
-			} else {
-				slog.Warn("archive_state row not found, skipping DB update",
-					"partition", u.partName, "bintrail_id", u.bintrailID)
-			}
+		dbUpdated, err = stampUploads(ctx, db, bucket, dbUpdates)
+		if err != nil {
+			return err
 		}
 		slog.Info("archive_state updated", "rows", dbUpdated)
 	}
@@ -223,6 +230,61 @@ func runUpload(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// uploadedFile is an archive file sent (or found already sent) by `bintrail
+// upload`, for its archive_state stamp.
+type uploadedFile struct {
+	s3Key      string
+	bintrailID string
+	partName   string
+	size       int64 // the file's size before its upload began
+}
+
+// stampUploads records each file's upload in archive_state. A row is stamped
+// only while it still records the size the file had when its upload began:
+// rotate archives a partition again into the same path, and a stamp written
+// after that, for the bytes sent before, would name an older object as the
+// upload of the new file, which a later drop then trusts. A row with no size
+// recorded (NULL or 0) has nothing to compare and is stamped as before.
+func stampUploads(ctx context.Context, db *sql.DB, bucket string, files []uploadedFile) (int, error) {
+	updated := 0
+	for _, u := range files {
+		res, err := db.ExecContext(ctx,
+			`UPDATE archive_state
+				SET s3_bucket = ?, s3_key = ?, s3_uploaded_at = UTC_TIMESTAMP()
+			WHERE partition_name = ? AND bintrail_id = ?
+			  AND (file_size_bytes = ? OR file_size_bytes IS NULL OR file_size_bytes = 0)`,
+			bucket, u.s3Key, u.partName, u.bintrailID, u.size,
+		)
+		if err != nil {
+			return updated, fmt.Errorf("update archive_state for %s: %w", u.partName, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated++
+			continue
+		}
+		// Nothing changed: no row, a row of another file, or a row already
+		// holding these values (a second stamp within the same second).
+		var recorded sql.NullInt64
+		err = db.QueryRowContext(ctx,
+			`SELECT file_size_bytes FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
+			u.partName, u.bintrailID).Scan(&recorded)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			slog.Warn("archive_state row not found, skipping DB update",
+				"partition", u.partName, "bintrail_id", u.bintrailID)
+		case err != nil:
+			return updated, fmt.Errorf("read archive_state for %s: %w", u.partName, err)
+		case !recorded.Valid || recorded.Int64 == 0 || recorded.Int64 == u.size:
+			updated++
+		default:
+			slog.Warn("archive_state records a different file for this partition than the one uploaded (it was archived again during the upload); not marked as uploaded, so its drop waits: run the upload again",
+				"partition", u.partName, "bintrail_id", u.bintrailID,
+				"recorded_bytes", recorded.Int64, "uploaded_bytes", u.size)
+		}
+	}
+	return updated, nil
 }
 
 // walkUploadable calls fn with every file under root that `bintrail upload`

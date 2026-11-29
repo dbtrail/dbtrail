@@ -38,6 +38,9 @@ type mockS3 struct {
 	// support.
 	condUnsupported bool
 
+	// headNoLength makes HeadObject answer without a ContentLength.
+	headNoLength bool
+
 	// condConflict makes PutObject reject If-None-Match with the 409
 	// ConditionalRequestConflict AWS documents for a write racing another
 	// conditional write to the same key, instead of the more common 412
@@ -106,10 +109,14 @@ func (m *mockS3) HeadObject(_ context.Context, input *s3.HeadObjectInput, _ ...f
 	if m.headErr != nil {
 		return nil, m.headErr
 	}
-	if _, ok := m.objects[*input.Key]; !ok {
+	data, ok := m.objects[*input.Key]
+	if !ok {
 		return nil, &types.NotFound{Message: aws.String("not found")}
 	}
-	return &s3.HeadObjectOutput{}, nil
+	if m.headNoLength {
+		return &s3.HeadObjectOutput{}, nil
+	}
+	return &s3.HeadObjectOutput{ContentLength: aws.Int64(int64(len(data)))}, nil
 }
 
 func (m *mockS3) DeleteObject(_ context.Context, input *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {

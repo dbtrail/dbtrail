@@ -299,14 +299,25 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						// would skip it. A newer archived_at only makes
 						// `archive reconcile --prune-min-age` wait longer.
 						//
-						// s3_uploaded_at is cleared for the same reason: this
-						// upsert runs only when a new file was just written,
-						// and a stamp left by an earlier upload describes the
-						// earlier file. Kept, it let a --retry run skip the
-						// upload, drop the partition against the older, smaller
-						// object in S3 and prune the only full copy. Cleared,
-						// the row reads as a pending upload until this file is
-						// uploaded, which is what keeps the drop waiting.
+						//
+						// s3_uploaded_at: a stamp left by an earlier upload
+						// describes the earlier file. When the new file holds
+						// other rows or has another size, the stamp is cleared:
+						// kept, it let a --retry run skip the upload, drop the
+						// partition against the older, smaller object in S3 and
+						// prune the only full copy. Cleared, the row reads as a
+						// pending upload until this file is uploaded, which
+						// keeps the drop waiting. A file with the same rows and
+						// size keeps it, so a rotate without --retry followed by
+						// a separate `bintrail upload` still drops on the next
+						// run instead of clearing the stamp every time.
+						//
+						// The assignment must stay FIRST: MySQL applies the
+						// assignments of ON DUPLICATE KEY UPDATE left to right,
+						// and a column named after its own assignment reads the
+						// new value. After row_count and file_size_bytes it
+						// would compare the new values with themselves and
+						// never clear.
 						newestFile, newestPos := archive.NewestColumns(newest)
 						if _, err := db.ExecContext(ctx,
 							`INSERT INTO archive_state
@@ -314,12 +325,12 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 								 max_event_id, max_binlog_file, max_start_pos)
 							VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 							ON DUPLICATE KEY UPDATE
+								s3_uploaded_at = IF(row_count <=> VALUES(row_count) AND file_size_bytes <=> VALUES(file_size_bytes), s3_uploaded_at, NULL),
 								local_path = VALUES(local_path),
 								file_size_bytes = VALUES(file_size_bytes),
 								row_count = VALUES(row_count),
 								s3_bucket = COALESCE(VALUES(s3_bucket), s3_bucket),
 								s3_key = COALESCE(VALUES(s3_key), s3_key),
-								s3_uploaded_at = NULL,
 								min_event_ts = VALUES(min_event_ts),
 								max_event_ts = VALUES(max_event_ts),
 								column_set = VALUES(column_set),
@@ -345,11 +356,25 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							).Scan(&uploadedAt)
 							switch {
 							case err == nil && uploadedAt.Valid:
-								slog.Info("skipping existing S3 upload (--retry)", "partition", name)
-								if opts.Format != "json" {
-									fmt.Fprintf(os.Stdout, "skipped S3 upload for %s (already uploaded)\n", name)
+								// The stamp says an upload happened, not that
+								// it was of this file: a row stamped before the
+								// file was written again, or by a run that
+								// raced one, names an older object. Only an
+								// object of the local file's size is trusted.
+								same, why, herr := s3ObjectIsLocalFile(ctx, s3Client, s3Bucket, s3Key, outPath)
+								if herr != nil && ctx.Err() != nil {
+									return Result{}, fmt.Errorf("check S3 object for %s: %w", name, herr)
 								}
-								skipUpload = true
+								if same {
+									slog.Info("skipping existing S3 upload (--retry)", "partition", name)
+									if opts.Format != "json" {
+										fmt.Fprintf(os.Stdout, "skipped S3 upload for %s (already uploaded)\n", name)
+									}
+									skipUpload = true
+								} else {
+									slog.Warn("archive_state says this partition was uploaded, but the S3 object is not this archive file; uploading it again",
+										"partition", name, "bucket", s3Bucket, "key", s3Key, "reason", why)
+								}
 							case err != nil && !errors.Is(err, sql.ErrNoRows):
 								return Result{}, fmt.Errorf("check S3 upload state for %s: %w", name, err)
 							}
@@ -402,7 +427,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							"partition", name, "pending_sources", strings.Join(pendingBy, ","))
 						if opts.Format != "json" {
 							fmt.Fprintf(os.Stdout, "skipped drop for %s (pending S3 upload for %s)\n", name, strings.Join(pendingBy, ", "))
-							fmt.Fprintf(os.Stdout, "  run 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>' with that source's values to retry\n")
+							fmt.Fprint(os.Stdout, pendingUploadAdvice)
 						}
 						// A still-pending upload is an undropped partition too — count it
 						// so the loop escalates rather than reporting a healthy cycle.
@@ -551,7 +576,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							"partition", name, "pending_sources", strings.Join(pendingBy, ","))
 						if opts.Format != "json" {
 							fmt.Fprintf(os.Stdout, "skipped drop for %s (pending S3 upload for %s)\n", name, strings.Join(pendingBy, ", "))
-							fmt.Fprintf(os.Stdout, "  run 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>' with that source's values to retry\n")
+							fmt.Fprint(os.Stdout, pendingUploadAdvice)
 						}
 						// Counted like the archive branch's skip (#2094): an
 						// hour held by an upload that never completes must
@@ -672,6 +697,44 @@ func dropLevel(opts Options) slog.Level {
 		return slog.LevelDebug
 	}
 	return slog.LevelInfo
+}
+
+// pendingUploadAdvice is what a run that leaves a partition for a pending
+// upload tells the operator: either way of uploading clears it, the one
+// rotate does itself and the separate `bintrail upload` of a run that
+// archives without S3.
+const pendingUploadAdvice = "  upload it with that source's values, either 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>'\n" +
+	"  or 'bintrail upload --source <archive dir> --destination s3://... --index-dsn ...'; the next rotate then drops it\n"
+
+// headObjectSizeFunc reads an S3 object's size. A variable so tests answer
+// for the fake bucket.
+var headObjectSizeFunc = func(ctx context.Context, client *s3.Client, bucket, key string) (int64, bool, bool, error) {
+	return storage.S3ObjectSize(ctx, client, bucket, key)
+}
+
+// s3ObjectIsLocalFile reports whether the object at bucket/key has the size
+// of the local file at path: uploads send the file's bytes unchanged, so an
+// upload of this file has exactly its size. Anything that cannot be compared
+// (no object, no length, a failed HEAD, an unreadable local file) is false
+// with the reason; the caller uploads again, which costs one upload and
+// never a row. The HEAD error is returned too, so a cancelled run stops.
+func s3ObjectIsLocalFile(ctx context.Context, client *s3.Client, bucket, key, path string) (bool, string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, "local archive file unreadable: " + err.Error(), nil
+	}
+	size, known, exists, err := headObjectSizeFunc(ctx, client, bucket, key)
+	switch {
+	case err != nil:
+		return false, "could not read the S3 object: " + err.Error(), err
+	case !exists:
+		return false, "no S3 object at the key", nil
+	case !known:
+		return false, "the S3 object's size is not known", nil
+	case size != fi.Size():
+		return false, fmt.Sprintf("S3 object is %d bytes, the archive file %d", size, fi.Size()), nil
+	}
+	return true, "", nil
 }
 
 // uploadFileFunc is the function used to upload a file to S3. It defaults to
