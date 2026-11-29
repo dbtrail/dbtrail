@@ -1257,8 +1257,7 @@ func checkPrimaryKeys(db *sql.DB, schemas []string, snapshot snapshotState) Chec
 		// recovery over data they still hold, and they hold none.
 		Remediation: "These tables are NOT captured. bintrail identifies a row by its primary key,\n" +
 			"and a table without one is left out rather than captured without identity:\n" +
-			"the schema snapshot records it as left out, its row events are skipped, and\n" +
-			"every other table is captured.\n\n" +
+			"the schema snapshot records it as left out and its row events are skipped.\n\n" +
 			"So this is not degraded recovery for those tables. There is no history for\n" +
 			"them at all, and none of it can be recovered later by adding the key: only\n" +
 			"changes made AFTER the key exists are captured.\n\n" +

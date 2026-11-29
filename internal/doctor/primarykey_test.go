@@ -275,6 +275,10 @@ func TestCheckPrimaryKeys_failsOnlyWhenNothingIsLeftBeforeTheFirstSnapshot(t *te
 				t.Errorf("%s: remediation still says %q:\n%s", tc.name, old, got.Remediation)
 			}
 		}
+		// A scope with nothing left must not read "every other table is captured".
+		if tc.want == StatusFail && strings.Contains(got.Remediation, "every other table is captured") {
+			t.Errorf("%s: nothing is left to capture, and the remediation says every other table is captured:\n%s", tc.name, got.Remediation)
+		}
 		// And it says how a fixed table gets in.
 		if !strings.Contains(got.Remediation, "captures the table from its next change") {
 			t.Errorf("%s: remediation does not say how the table gets in:\n%s", tc.name, got.Remediation)
