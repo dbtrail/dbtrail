@@ -5,8 +5,10 @@
 # running the integration suite a second time. The rules, in order:
 #
 #   1. ci.yml on a push to main, on the tagged commit.
-#   2. The same on its parent, when the tagged commit only touches
-#      docs/CHANGELOG.md and docs/changelog.d/ (the release commit).
+#   2. The same on its parent, when the tagged commit is a release commit
+#      (scripts/release-commit.sh: it modifies docs/CHANGELOG.md and only
+#      removes docs/changelog.d entries). main's CI cancels its own run on
+#      such a commit, so its parent's run is the one that tested the tree.
 #   3. Only for a tag whose message says "urgent": the CI of the merged pull
 #      request that made either of those commits.
 #
@@ -19,15 +21,29 @@ set -euo pipefail
 wait_minutes="${WAIT_MINUTES:-80}"
 
 # The commits whose CI may vouch for this tag.
+# scripts/release-commit.sh decides what a release commit is, for this
+# script and for ci.yml alike: main's CI cancels its own run on such a
+# commit, so the run that tested its tree is its parent's. The commit's own
+# run still counts when it exists and passed (it ran in full: a push that
+# brought other commits with it is not cancelled).
 commits=("$SHA")
-files="$(gh api "repos/$REPO/commits/$SHA" --jq '.files[].filename')"
-parents="$(gh api "repos/$REPO/commits/$SHA" --jq '.parents | length')"
-if [ -n "$files" ] && [ "$parents" = 1 ] \
-  && ! grep -qvE '^docs/CHANGELOG\.md$|^docs/changelog\.d/' <<< "$files"; then
-  parent="$(gh api "repos/$REPO/commits/$SHA" --jq '.parents[0].sha')"
-  commits+=("$parent")
-  echo "The tagged commit only touches the changelog: its parent $parent counts too."
-fi
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+set +e
+REPO="$REPO" SHA="$SHA" bash "$here/release-commit.sh"
+release_commit=$?
+set -e
+case "$release_commit" in
+  0)
+    parent="$(gh api "repos/$REPO/commits/$SHA" --jq '.parents[0].sha')"
+    commits+=("$parent")
+    echo "The tagged commit is a release commit: its parent $parent counts too."
+    ;;
+  1) ;;
+  *)
+    echo "FATAL: could not tell whether $SHA is a release commit (GitHub did not answer). Re-run this job." >&2
+    exit 1
+    ;;
+esac
 
 # An annotated tag carries a message; a lightweight one does not.
 urgent=0

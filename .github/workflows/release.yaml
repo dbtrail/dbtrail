@@ -21,10 +21,11 @@ jobs:
   #
   # Which run counts, in order:
   #   1. ci.yml on a push to main, on the tagged commit itself.
-  #   2. The same on its parent, when the tagged commit only touches the
-  #      changelog (docs/CHANGELOG.md, docs/changelog.d/): the release commit
-  #      the release-oss steps make. That run is usually done already, so the
-  #      release starts at once.
+  #   2. The same on its parent, when the tagged commit is the release
+  #      commit the release-oss steps make (scripts/release-commit.sh: it
+  #      modifies docs/CHANGELOG.md and only removes docs/changelog.d
+  #      entries). main's CI cancels its own run on that commit, and the
+  #      parent's run is usually done already, so the release starts at once.
   #   3. Only for a tag whose message says "urgent": the CI of the pull
   #      request that made the commit (or its parent, as in 2). A pull request
   #      runs fewer versions than main, so this is a risk taken on purpose,
@@ -103,8 +104,18 @@ jobs:
       - name: Install syft
         uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
 
-      - name: Run tests
-        run: go test ./...
+      # Not the unit tests again: main's CI ran them, with -race, on this
+      # tree or (for the release commit) on its parent, and the job
+      # main-ci-passed above does not let this job start until that run
+      # passed. The release commit changes only docs/CHANGELOG.md and removes
+      # docs/changelog.d entries, and the one package whose tests read those
+      # files is test/installer (it scans every docs/*.md and docs/*/*.md for
+      # sentences that must appear in one page only). main's CI does not run
+      # on the release commit (ci.yml, job release-commit), so this is the
+      # only place that package runs on the tagged changelog. A new test that
+      # reads docs/CHANGELOG.md belongs in that package, or gets a line here.
+      - name: Tests that read the changelog
+        run: go test ./test/installer/ -count=1
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

@@ -116,6 +116,56 @@ jobs:
       - name: What this pull request touched on the MySQL path
         run: sh scripts/mysql-path-touched.sh "origin/${BASE_REF}" | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # A push of the release commit to main cancels this run. That commit (the
+  # "Bump version" one) only moves the changelog entries from
+  # docs/changelog.d/ into docs/CHANGELOG.md, so the full CI on it, about 500
+  # runner minutes, tested again the tree its parent's run had just tested,
+  # and nothing read the result. What counts as a release commit is exact and
+  # lives in scripts/release-commit.sh; a commit that adds an entry, edits the
+  # changelog alone, or comes in one push with other commits is not one and
+  # gets the full CI. The release still waits for a passing run: its parent's
+  # (scripts/release-wait-for-ci.sh, same definition), and release.yaml runs
+  # the tests that read the changelog on the tagged tree.
+  #
+  # Cancelled, not skipped, on purpose. A run whose jobs were skipped ends
+  # green, and a green run on main would close the ci-red-main alert issue
+  # while main is red, and would vouch for the commit in a release. A
+  # cancelled run says nothing either way: ci-red-main.sh steps over it, and
+  # the release counts only a passing run. Nothing hangs on branch
+  # protection: the release commit is pushed straight to main, not merged.
+  #
+  # If this job cannot tell or cannot cancel, the run goes on in full: the
+  # failure costs runner minutes, never a test.
+  release-commit:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cancel this run if the push is only the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set +e
+          bash scripts/release-commit.sh
+          verdict=$?
+          set -e
+          if [ "$verdict" != 0 ]; then
+            echo "The full CI runs."
+            exit 0
+          fi
+          echo "Cancelling this run: the release waits for the CI of the parent commit instead."
+          gh run cancel "$RUN_ID" -R "$REPO" \
+            || echo "::warning::Could not cancel run $RUN_ID; the full CI runs instead."
+
   changes:
     runs-on: ubuntu-22.04
     permissions:
@@ -1641,3 +1691,7 @@ jobs:
         run: bash scripts/pg-console-tests.sh --self-test
       - name: Test images come from the mirror, not Docker Hub (ci.yml, managed-pg-smoke.yml)
         run: bash scripts/check-test-image-registry.sh
+      - name: What counts as a release commit (ci.yml release-commit, release-wait-for-ci.sh)
+        run: |
+          shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh
+          bash scripts/release-commit_test.sh
