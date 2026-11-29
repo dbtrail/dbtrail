@@ -36,6 +36,21 @@ func TestPGScanSourceSameVersionsAsBaselines(t *testing.T) {
 		{`{"v":0,"columns":{"n":"INTEGER"}}`, false},
 		{`{"columns":{"n":"INTEGER"}}`, false},
 		{`not json`, false},
+		// Lists of a version this build reads that are not well formed:
+		// both readers refuse them, neither reads past the version.
+		{`{"v":3,"columns":{"u":"UUID"},"key":["u"]}`, false},
+		{`{"v":3,"columns":{"n":"DECIMAL(15,0)"},"key":["n"]}`, false},
+		{`{"v":3,"columns":{"id":"BIGINT"},"key":"id"}`, false},
+		{`{"v":3,"columns":{"id":"BIGINT"},"key":["id","id"]}`, false},
+		{`{"v":3,"columns":{"n":"INTEGER"},"key":["id"]}`, false},
+		{`{"v":3,"columns":{"n":"DOUBLE"}}`, false},
+		{`{"v":3,"columns":`, false},
+		{`{"v":2,"columns":{"id":"BIGINT"},"key":["id"]}`, false},
+		{`{"v":2,"columns":{"n":"INTEGER"},"key":null}`, false},
+		{`{"v":1,"columns":{"n":"BOOLEAN"}}`, false},
+		{`{"v":1,"columns":{"":"INTEGER"}}`, false},
+		{`{"v":3,"columns":{"n":"INTEGER"},"key":null}`, true},
+		{`{"v":3,"columns":{"n":"INTEGER"},"key":[]}`, true},
 	} {
 		path := filepath.Join(t.TempDir(), "t.parquet")
 		lit := strings.ReplaceAll(tc.value, "'", "''")

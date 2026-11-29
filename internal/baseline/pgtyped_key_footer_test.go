@@ -1,9 +1,12 @@
 package baseline
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/dbtrail/dbtrail/internal/pgtypedlist"
 )
 
 // Version 3 of MetaKeyPGTypedColumns may name integer primary key columns
@@ -72,6 +75,11 @@ func TestParsePGTypedColumnsVersion3Refused(t *testing.T) {
 		{`{"v":2,"columns":{"id":"BIGINT"},"key":["id"]}`, `version 2`},
 		{`{"v":1,"columns":{"id":"BIGINT"},"key":["id"]}`, `version 1`},
 		{`{"v":2,"columns":{"a":"INTEGER"},"key":[]}`, `version 2`},
+		// One rule for the field in a list of version 1 or 2: present at
+		// all, even as null, is refused, as [] is.
+		{`{"v":2,"columns":{"a":"INTEGER"},"key":null}`, `version 2 has a "key" field`},
+		{`{"v":1,"columns":{"a":"INTEGER"},"key":null}`, `version 1 has a "key" field`},
+		{`{"v":1,"key":[]}`, `version 1 has a "key" field`},
 		// A newer version: refused for its version, whatever else it holds,
 		// so the reader is told to update and not that the JSON is wrong.
 		{`{"v":4,"columns":{"a":"INTEGER"}}`, `a newer DBTrail wrote this file`},
@@ -172,6 +180,31 @@ func TestCheckPGTypedColumnsKey(t *testing.T) {
 	if err := CheckPGTypedColumns(folded, list(map[string]string{"id": "BIGINT"}, "id")); err == nil {
 		t.Error("a table with two names that differ only in case stores its key typed")
 	}
+	// Each refusal of a key column says its cause.
+	ghost := PGRelation{OID: 5, PrimaryKey: []string{"id", "ghost"}, Columns: []PGColumn{{Name: "id", TypeOID: pgOIDInt8, TypeMod: -1}}}
+	uuidKey := PGRelation{OID: 6, PrimaryKey: []string{"u"}, Columns: []PGColumn{{Name: "u", TypeOID: pgOIDUUID, TypeMod: -1, Type: "uuid"}}}
+	noName := PGRelation{OID: 7, PrimaryKey: []string{"u"}, Columns: []PGColumn{{Name: "u", TypeOID: pgOIDNumeric, TypeMod: -1}}}
+	for _, tc := range []struct {
+		rel  PGRelation
+		l    PGTypedList
+		says string
+	}{
+		{ghost, list(map[string]string{"ghost": "BIGINT"}, "ghost"), `key column "ghost" as BIGINT, and the table's shape has no column of that name`},
+		{folded, list(map[string]string{"id": "BIGINT"}, "id"), `two column names that differ only in case`},
+		{uuidKey, list(map[string]string{"u": "BIGINT"}, "u"), `its type in the table's shape (uuid) is not a whole number`},
+		{noName, list(map[string]string{"u": "INTEGER"}, "u"), `(type oid 1700) is not a whole number`},
+		{keyRel, list(map[string]string{"id": "INTEGER"}, "id"), `key column "id" as INTEGER, and the table's shape stores it as BIGINT`},
+		{keyRel, list(map[string]string{"id": "BIGINT"}), `without listing it under "key"`},
+		{keyRel, list(map[string]string{"a": "INTEGER"}, "a"), `names "a" as a key column`},
+	} {
+		err := CheckPGTypedColumns(tc.rel, tc.l)
+		if err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%+v: refused with %v, want it to say %q", tc.l, err, tc.says)
+		}
+		if err != nil && strings.Contains(err.Error(), `as ""`) {
+			t.Errorf("%+v: the refusal names no type: %v", tc.l, err)
+		}
+	}
 	nokey := keyRel
 	nokey.PrimaryKey = nil
 	if err := CheckPGTypedColumns(nokey, list(map[string]string{"id": "BIGINT"}, "id")); err == nil {
@@ -258,5 +291,42 @@ func TestApplyPGTypedKey(t *testing.T) {
 				t.Errorf("%s: %s stored as %q, want %q", value, k, f.PGStored[k], as)
 			}
 		}
+	}
+}
+
+// The list's reader (pgtypedlist) and this package's writer take the same
+// type names: every name the writer stores a column as reads in a list, and
+// no other does, for the same widest decimal.
+func TestPGTypedListTypesAreTheWriters(t *testing.T) {
+	names := []string{"SMALLINT", "INTEGER", "BIGINT", "UINTEGER", "DATE", "UUID", "BOOLEAN", "TIMESTAMP", "TIMESTAMPTZ", "TIME",
+		"DECIMAL(12,2)", "DECIMAL(15,0)", "DECIMAL(38,37)", "DECIMAL(38,0)", "DECIMAL(2,2)", "DECIMAL(39,2)", "DECIMAL(12, 2)", "DECIMAL(0,0)",
+		"DECIMAL(1,0)", "DECIMAL(12,2", "decimal(12,2)", "VARCHAR", "DOUBLE", "FLOAT", "INTERVAL", "TIMETZ", "HUGEINT", "timestamp", "", " INTEGER"}
+	for _, as := range names {
+		_, kerr := pgTypedKindOf(as)
+		v, lerr := pgtypedlist.TypeVersion(as)
+		if (kerr == nil) != (lerr == nil) {
+			t.Errorf("%q: the writer takes it %v, the list %v", as, kerr == nil, lerr == nil)
+		}
+		if kerr == nil {
+			kind, _ := pgTypedKindOf(as)
+			want := 1
+			if kind >= pgKindBool {
+				want = 2
+			}
+			if v != want {
+				t.Errorf("%q: the list holds it from version %d, want %d", as, v, want)
+			}
+		}
+	}
+	for _, p := range []int{MaxDuckDBDecimalPrecision, MaxDuckDBDecimalPrecision + 1} {
+		as := fmt.Sprintf("DECIMAL(%d,2)", p)
+		_, kerr := pgTypedKindOf(as)
+		_, lerr := pgtypedlist.TypeVersion(as)
+		if (kerr == nil) != (lerr == nil) {
+			t.Errorf("%s: the writer takes it %v, the list %v", as, kerr == nil, lerr == nil)
+		}
+	}
+	if MetaKeyPGTypedColumns != pgtypedlist.MetaKey {
+		t.Fatalf("%q is not %q", MetaKeyPGTypedColumns, pgtypedlist.MetaKey)
 	}
 }

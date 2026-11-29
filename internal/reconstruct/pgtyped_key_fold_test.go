@@ -13,6 +13,44 @@ import (
 	"github.com/dbtrail/dbtrail/internal/pgdelta"
 )
 
+// foldTypedList is the list a fold or a merge of this version writes for
+// foldRel, written out by hand: every column a snapshot stores typed but the
+// key, at the lowest version that holds them (2, for the boolean).
+const foldTypedList = `{"v":2,"columns":{"b":"BOOLEAN","d":"DATE","n":"DECIMAL(12,2)","tm":"TIME","ts":"TIMESTAMP","tz":"TIMESTAMPTZ"}}`
+
+// requireRereadable fails t unless the file a fold or a merge wrote at path
+// can be read again by this version as a base: its footer lists want (""
+// for none), a fold starts from it, and the footer scan the views read it
+// through takes its list.
+func requireRereadable(t *testing.T, name, path, want string) {
+	t.Helper()
+	dm, err := baseline.ReadParquetMetadata(path)
+	if err != nil {
+		t.Fatalf("%s: read the footer of %s: %v", name, path, err)
+	}
+	if dm.PGTypedColumns != want {
+		t.Errorf("%s: the footer lists %q, want %q", name, dm.PGTypedColumns, want)
+	}
+	if _, err := checkPGFoldable("public", "orders", dm); err != nil {
+		t.Errorf("%s: a fold does not start from the file written: %v", name, err)
+	}
+	footers, err := baseline.TableFootersFor(context.Background(), []string{path})
+	if err != nil {
+		t.Fatalf("%s: footer scan: %v", name, err)
+	}
+	if len(footers) != 1 {
+		t.Fatalf("%s: the footer scan read %d files: %v", name, len(footers), footers)
+	}
+	for _, f := range footers {
+		if f.PGTypedUnusable != "" || f.PGRelation == nil {
+			t.Errorf("%s: the footer scan cannot use the file: unusable %q, shape %v", name, f.PGTypedUnusable, f.PGRelation != nil)
+		}
+		if (want == "") != (len(f.PGStored) == 0) {
+			t.Errorf("%s: the footer scan stores %v, the list is %q", name, f.PGStored, want)
+		}
+	}
+}
+
 // writeFoldBaseKeyTyped writes the table's file at path as a snapshot of a
 // version that stores the integer key typed would: the columns a snapshot
 // stores typed and the key id, its footer a list of version 3 naming id
@@ -59,11 +97,8 @@ func TestPGFoldOfABaseWithItsKeyTyped(t *testing.T) {
 	}
 	defer duck.Close()
 	duck.SetMaxOpenConns(1)
-	md := map[string]string{baseline.MetaKeyPGRelation: foldFooter(t, nil)[baseline.MetaKeyPGRelation]}
-	wantKey, err := baseline.EncodePGTypedColumns(baseline.PGTypedColumns(foldRel))
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The footer a fold writes: the snapshot's own, as a fold is given it.
+	md := foldFooter(t, nil)
 
 	keyedDir := t.TempDir()
 	keyed := filepath.Join(keyedDir, "public", "orders.parquet")
@@ -129,9 +164,7 @@ func TestPGFoldOfABaseWithItsKeyTyped(t *testing.T) {
 		if got := fileSet(t, duck, p); !reflect.DeepEqual(got, expect) {
 			t.Errorf("%s: the folded file reads otherwise than the chain left it:\n%s\nwant\n%s", name, strings.Join(got, "\n"), strings.Join(expect, "\n"))
 		}
-		if got, _ := footerKey(t, duck, p, baseline.MetaKeyPGTypedColumns); got != wantKey {
-			t.Errorf("%s: the fold's list is %q, want %q", name, got, wantKey)
-		}
+		requireRereadable(t, name, p, foldTypedList)
 		if err := duck.QueryRow("SELECT typeof(id) FROM read_parquet('" + p + "') LIMIT 1").Scan(&typ); err != nil || typ != "VARCHAR" {
 			t.Errorf("%s: the fold holds id as %s (%v)", name, typ, err)
 		}
@@ -140,5 +173,82 @@ func TestPGFoldOfABaseWithItsKeyTyped(t *testing.T) {
 	// again (9): five keys, each once.
 	if len(expect) != 5 {
 		t.Fatalf("the chain leaves %d rows, want 5:\n%s", len(expect), strings.Join(expect, "\n"))
+	}
+}
+
+// The row a single-row reconstruct starts from is the same from a file that
+// stores its bigint key as a number (a list of version 3) as from the text
+// file of the same rows, the extremes of a bigint too; and a key spelled
+// otherwise than PostgreSQL writes it (01, +1, " 1", -0) is no row of
+// either: the key is matched as text, never as a number.
+func TestReadBaselineRowsKeyTypedPG(t *testing.T) {
+	cols := []string{"id", "n", "t"}
+	rows := [][]string{
+		{"1", "10", "one"},
+		{"0", "0", "zero"},
+		{"-9223372036854775808", "-2147483648", "min"},
+		{"9223372036854775807", "2147483647", "max"},
+	}
+	dir := t.TempDir()
+	textPath := filepath.Join(dir, "text.parquet")
+	bc := make([]baseline.Column, len(cols))
+	for i, c := range cols {
+		bc[i] = baseline.Column{Name: c, RawText: true}
+	}
+	tw, err := baseline.NewWriter(textPath, bc, baseline.WriterConfig{Compression: "none", RowGroupSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := map[string]string{"id": "BIGINT", "n": "INTEGER"}
+	enc, err := baseline.EncodePGTypedList(typed, []string{"id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enc != `{"v":3,"columns":{"id":"BIGINT","n":"INTEGER"},"key":["id"]}` {
+		t.Fatalf("the list is written as %s", enc)
+	}
+	keyPath := filepath.Join(dir, "key.parquet")
+	kw, err := baseline.NewPGWriter(keyPath, cols, typed, baseline.WriterConfig{Compression: "none", RowGroupSize: 2,
+		Metadata: map[string]string{baseline.MetaKeyPGTypedColumns: enc}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		for _, w := range []interface{ WriteRow([]string, []bool) error }{tw, kw} {
+			if err := w.WriteRow(r, make([]bool, len(r))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := kw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, r := range rows {
+		a, err := ReadBaselineRows(ctx, textPath, map[string]string{"id": r[0]}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := ReadBaselineRows(ctx, keyPath, map[string]string{"id": r[0]}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a) != 1 || !reflect.DeepEqual(a, b) {
+			t.Fatalf("id %s: text file %#v, key typed file %#v", r[0], a, b)
+		}
+	}
+	for _, id := range []string{"01", "+1", " 1", "1 ", "-0", "00", "1.0"} {
+		for name, p := range map[string]string{"text file": textPath, "key typed file": keyPath} {
+			got, err := ReadBaselineRows(ctx, p, map[string]string{"id": id}, 1)
+			if err != nil {
+				t.Fatalf("%s, id %q: %v", name, id, err)
+			}
+			if len(got) != 0 {
+				t.Errorf("%s: id %q finds %#v", name, id, got)
+			}
+		}
 	}
 }

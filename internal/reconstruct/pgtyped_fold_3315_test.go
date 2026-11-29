@@ -248,11 +248,8 @@ func TestPGFoldWritesTyped(t *testing.T) {
 	if _, err := duck.Exec("SET TimeZone = 'America/Bogota'"); err != nil {
 		t.Fatal(err)
 	}
-	md := map[string]string{baseline.MetaKeyPGRelation: foldFooter(t, nil)[baseline.MetaKeyPGRelation], "k": "v"}
-	wantKey, err := baseline.EncodePGTypedColumns(baseline.PGTypedColumns(foldRel))
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The footer a fold writes: the snapshot's own, as a fold is given it.
+	md := foldFooter(t, map[string]string{"k": "v"})
 	fold := func(typedBase bool) (folded string, expect []string) {
 		dir := t.TempDir()
 		base := filepath.Join(dir, "public", "orders.parquet")
@@ -278,9 +275,7 @@ func TestPGFoldWritesTyped(t *testing.T) {
 		t.Fatalf("the chains leave other text:\n%s\n%s", strings.Join(expect, "\n"), strings.Join(expectTyped, "\n"))
 	}
 	for name, p := range map[string]string{"text base": fromText, "typed base": fromTyped} {
-		if got, _ := footerKey(t, duck, p, baseline.MetaKeyPGTypedColumns); got != wantKey {
-			t.Errorf("%s: the fold's list of typed columns is %q, want %q", name, got, wantKey)
-		}
+		requireRereadable(t, name, p, foldTypedList)
 		if got, _ := footerKey(t, duck, p, "k"); got != "v" {
 			t.Errorf("%s: the footer lost a key: %q", name, got)
 		}
@@ -300,6 +295,7 @@ func TestPGFoldWritesTyped(t *testing.T) {
 	if _, ok := footerKey(t, duck, asText, baseline.MetaKeyPGTypedColumns); ok {
 		t.Fatalf("BINTRAIL_PG_TYPED_COPY=0: the fold stores columns typed")
 	}
+	requireRereadable(t, "typed columns off", asText, "")
 	if got := fileSet(t, duck, asText); !reflect.DeepEqual(got, expect) {
 		t.Fatalf("the text fold reads otherwise:\n%s", strings.Join(got, "\n"))
 	}
@@ -427,10 +423,17 @@ func TestPGFoldOfAnUntypableValueIsText(t *testing.T) {
 // with the same rows as with typed columns off, and its key index.
 func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 	str := func(s string) any { return s }
-	run := func(typedBase bool, changes map[string]*query.ResultRow) string {
+	// The base is written as text, typed, or typed with its integer key
+	// stored as a number under a list of version 3.
+	const textBase, typedBase, keyTypedBase = 0, 1, 2
+	run := func(base int, changes map[string]*query.ResultRow) string {
 		t.Helper()
 		src := filepath.Join(t.TempDir(), "public", "orders.parquet")
-		writeFoldBase(t, src, typedBase, foldRows())
+		if base == keyTypedBase {
+			writeFoldBaseKeyTyped(t, src, foldRows())
+		} else {
+			writeFoldBase(t, src, base == typedBase, foldRows())
+		}
 		srcMeta, err := baseline.ReadParquetMetadata(src)
 		if err != nil {
 			t.Fatal(err)
@@ -441,7 +444,7 @@ func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 			SnapshotDir: snapDir, SnapshotAt: at, PG: true, PGCutLSN: 0x1000, PGDeltaSince: at.Add(-time.Hour),
 			SourceBaseline: baselineMeta{Path: src, Time: at.Add(-12 * time.Hour), Metadata: srcMeta}}
 		if err := mergeBaselineIntoParquet(context.Background(), in, &TableReport{Schema: "public", Table: "orders"}); err != nil {
-			t.Fatalf("typed base %v: %v", typedBase, err)
+			t.Fatalf("base %d: %v", base, err)
 		}
 		return filepath.Join(snapDir, "public", "orders.parquet")
 	}
@@ -459,24 +462,26 @@ func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer duck.Close()
-	wantKey, _ := baseline.EncodePGTypedColumns(baseline.PGTypedColumns(foldRel))
 	sorted := func(p string) []string {
 		rows := foldText(t, duck, "SELECT "+baseline.PGAllTextSQL("")+" FROM read_parquet('"+p+"')")
 		sort.Strings(rows)
 		return rows
 	}
-	fromText, fromTyped := run(false, changes("11:11:11")), run(true, changes("11:11:11"))
+	fromText, fromTyped, fromKeyTyped := run(textBase, changes("11:11:11")), run(typedBase, changes("11:11:11")), run(keyTypedBase, changes("11:11:11"))
 	t.Setenv(baseline.PGTypedDisableEnv, "off")
-	asText := run(true, changes("11:11:11"))
+	asText := run(typedBase, changes("11:11:11"))
 	t.Setenv(baseline.PGTypedDisableEnv, "")
 	if _, ok := footerKey(t, duck, asText, baseline.MetaKeyPGTypedColumns); ok {
 		t.Fatal("typed columns off: the merge stores columns typed")
 	}
+	requireRereadable(t, "typed columns off", asText, "")
 	want := sorted(asText)
-	for name, p := range map[string]string{"text base": fromText, "typed base": fromTyped} {
-		if got, _ := footerKey(t, duck, p, baseline.MetaKeyPGTypedColumns); got != wantKey {
-			t.Errorf("%s: the merge's list of typed columns is %q, want %q", name, got, wantKey)
-		}
+	// Five rows, 2 deleted, 9 inserted: five keys, each once.
+	if len(want) != 5 {
+		t.Fatalf("the merge leaves %d rows, want 5:\n%s", len(want), strings.Join(want, "\n"))
+	}
+	for name, p := range map[string]string{"text base": fromText, "typed base": fromTyped, "key typed base": fromKeyTyped} {
+		requireRereadable(t, name, p, foldTypedList)
 		if got, ok := footerKey(t, duck, p, baseline.MetaKeyPGRelation); !ok || got != foldFooter(t, nil)[baseline.MetaKeyPGRelation] {
 			t.Errorf("%s: the merge lost the table's shape", name)
 		}
@@ -498,7 +503,7 @@ func TestMergeBaselineIntoParquet_PGTyped(t *testing.T) {
 		}
 	}
 	// A change no typed column holds: the table is written as text.
-	odd := run(true, changes("24:00:00"))
+	odd := run(typedBase, changes("24:00:00"))
 	if _, ok := footerKey(t, duck, odd, baseline.MetaKeyPGTypedColumns); ok {
 		t.Fatal("24:00:00: the merge stores columns typed")
 	}

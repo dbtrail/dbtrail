@@ -3,7 +3,6 @@ package baseline
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/parquet-go/parquet-go"
+
+	"github.com/dbtrail/dbtrail/internal/pgtypedlist"
 )
 
 // A PostgreSQL source's snapshot file holds every value as the text
@@ -52,46 +53,22 @@ import (
 // back as its text (PGTextSQL). No writer writes one yet.
 
 // MetaKeyPGTypedColumns lists, on a PostgreSQL source's snapshot file, the
-// columns the file holds as their type and not as text. The value is JSON:
-// {"v":1,"columns":{"<name>":"<DuckDB type>",...}}, each type the one the
-// views read the column as (PGCast.As). From version 3 it may also hold
-// "key":["<name>",...]: the primary key columns among them (PGTypedList).
+// columns the file holds as their type and not as text, each type the one
+// the views read the column as (PGCast.As). Its value is read and written by
+// internal/pgtypedlist, the one reader of it (internal/query reads it there
+// too), which says the format and its versions. It is written out, as every
+// footer key of this package is (the footer readers' test finds them in the
+// source); a test holds it equal to pgtypedlist.MetaKey.
 const MetaKeyPGTypedColumns = "bintrail.pg_typed_columns"
-
-// pgTypedVersion is the newest version of MetaKeyPGTypedColumns this build
-// writes and reads. Version 1 holds the whole numbers, oid, date, uuid and
-// numeric; version 2 adds boolean, timestamp, timestamptz and time, whose
-// text a build of version 1 would read wrong (it reads every stored column
-// back with CAST AS VARCHAR). A list is written as the lowest version that
-// holds its types, so a file with none of the new ones still reads in a
-// build of version 1, and a newer version is refused (ParsePGTypedColumns).
-// Version 3 adds primary key columns stored typed, listed under "key": a
-// build of version 2 refuses a key column in the list (CheckPGTypedColumns),
-// and one of version 1 or 2 refuses version 3 itself, so no build before it
-// reads such a file's key through rules it does not have.
-const pgTypedVersion = 3
-
-// pgTypedKeyVersion is the first version of MetaKeyPGTypedColumns that may
-// name a primary key column.
-const pgTypedKeyVersion = 3
 
 // PGTypedDisableEnv turns the typed columns off when set to 0, false, no or
 // off: every column is then written as text, as before #3315.
 const PGTypedDisableEnv = "BINTRAIL_PG_TYPED_COPY"
 
-type pgTypedValue struct {
-	V       int               `json:"v"`
-	Columns map[string]string `json:"columns"`
-	Key     []string          `json:"key,omitempty"`
-}
-
 // PGTypedList is a MetaKeyPGTypedColumns value read: the columns a file
 // stores as their type, by name, and which of them are primary key columns
 // (Key, sorted; none before version 3).
-type PGTypedList struct {
-	Columns map[string]string
-	Key     []string
-}
+type PGTypedList = pgtypedlist.List
 
 // pgTypedKeyAs is the type primary key column c is stored as when a file
 // holds it typed, or "" when a key column of its type always stays text:
@@ -105,14 +82,13 @@ func pgTypedKeyAs(c PGColumn) string {
 	return ""
 }
 
-// pgTypedKeyType says whether as, a type in a list of stored columns, is one
-// a primary key column may be stored as (pgTypedKeyAs).
-func pgTypedKeyType(as string) bool {
-	switch as {
-	case "SMALLINT", "INTEGER", "BIGINT":
-		return true
+// pgTypeName is c's type for a message: its name as the shape recorded it,
+// or its oid when the shape recorded none.
+func pgTypeName(c PGColumn) string {
+	if c.Type != "" {
+		return c.Type
 	}
-	return false
+	return fmt.Sprintf("type oid %d", c.TypeOID)
 }
 
 // pgTypedTable says whether a file of rel may store any column typed: rel
@@ -197,108 +173,19 @@ func EncodePGTypedColumns(columns map[string]string) (string, error) {
 
 // EncodePGTypedList is the footer value for columns, of which key are the
 // primary key columns, of the lowest version that holds them: version 3
-// when key names any. Each name of key must be one of columns, stored as a
-// type a key column may be stored as (pgTypedKeyAs), so a writer cannot
-// write a list the readers refuse.
+// when key names any (pgtypedlist.Encode). Each name of key must be one of
+// columns, stored as a whole number, so a writer cannot write a list the
+// readers refuse.
 func EncodePGTypedList(columns map[string]string, key []string) (string, error) {
-	v := 1
-	for name, as := range columns {
-		kind, err := pgTypedKindOf(as)
-		if err != nil {
-			return "", fmt.Errorf("encode %s: column %q: %w", MetaKeyPGTypedColumns, name, err)
-		}
-		v = max(v, kind.version())
-	}
-	var sorted []string
-	if len(key) > 0 {
-		v = max(v, pgTypedKeyVersion)
-		sorted = slices.Clone(key)
-		sort.Strings(sorted)
-		if err := checkPGTypedKey(columns, sorted); err != nil {
-			return "", fmt.Errorf("encode %s: %w", MetaKeyPGTypedColumns, err)
-		}
-	}
-	b, err := json.Marshal(pgTypedValue{V: v, Columns: columns, Key: sorted})
-	if err != nil {
-		return "", fmt.Errorf("encode %s: %w", MetaKeyPGTypedColumns, err)
-	}
-	return string(b), nil
+	return pgtypedlist.Encode(columns, key)
 }
 
-// ParsePGTypedColumns reads a MetaKeyPGTypedColumns value: the stored
-// columns, by name, and which of them are primary key columns. An empty
-// value is no column. A value of another version, one that names a type
-// this build does not store, or a key column that is not one of the stored
-// columns or not stored as a whole number, is an error: the file would be
-// read through the wrong rules. The version is read first, so a newer one
-// is refused for being newer whatever shape the rest has.
+// ParsePGTypedColumns reads a MetaKeyPGTypedColumns value
+// (pgtypedlist.Parse): the stored columns, by name, and which of them are
+// primary key columns. An error is a list the file would be read wrong
+// through; CheckPGTypedColumns then holds a list read to the table's shape.
 func ParsePGTypedColumns(s string) (PGTypedList, error) {
-	if strings.TrimSpace(s) == "" {
-		return PGTypedList{}, nil
-	}
-	var version struct {
-		V int `json:"v"`
-	}
-	if err := json.Unmarshal([]byte(s), &version); err != nil {
-		return PGTypedList{}, fmt.Errorf("parse %s: %w", MetaKeyPGTypedColumns, err)
-	}
-	if version.V < 1 || version.V > pgTypedVersion {
-		return PGTypedList{}, fmt.Errorf("parse %s: version %d, and this build reads versions 1 to %d; a newer DBTrail wrote this file", MetaKeyPGTypedColumns, version.V, pgTypedVersion)
-	}
-	var v pgTypedValue
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
-		return PGTypedList{}, fmt.Errorf("parse %s: %w", MetaKeyPGTypedColumns, err)
-	}
-	for name, as := range v.Columns {
-		if name == "" {
-			return PGTypedList{}, fmt.Errorf("parse %s: a column with no name", MetaKeyPGTypedColumns)
-		}
-		kind, err := pgTypedKindOf(as)
-		if err != nil {
-			return PGTypedList{}, fmt.Errorf("parse %s: column %q: %w", MetaKeyPGTypedColumns, name, err)
-		}
-		if kind.version() > v.V {
-			// No build writes it: a build of that version would read the
-			// column through rules it does not have.
-			return PGTypedList{}, fmt.Errorf("parse %s: column %q is stored as %s, which version %d does not hold", MetaKeyPGTypedColumns, name, as, v.V)
-		}
-	}
-	if v.Key != nil && v.V < pgTypedKeyVersion {
-		// No build writes it, and a build of that version would read the
-		// key column as it reads the others.
-		return PGTypedList{}, fmt.Errorf("parse %s: version %d names key columns, which only version %d and later hold", MetaKeyPGTypedColumns, v.V, pgTypedKeyVersion)
-	}
-	var key []string
-	if len(v.Key) > 0 {
-		key = slices.Clone(v.Key)
-		sort.Strings(key)
-		if err := checkPGTypedKey(v.Columns, key); err != nil {
-			return PGTypedList{}, fmt.Errorf("parse %s: %w", MetaKeyPGTypedColumns, err)
-		}
-	}
-	return PGTypedList{Columns: v.Columns, Key: key}, nil
-}
-
-// checkPGTypedKey refuses key, sorted, the key columns of a list of stored
-// columns, when one has no name, is named twice, is not one of columns, or
-// is stored as a type no key column is stored as.
-func checkPGTypedKey(columns map[string]string, key []string) error {
-	for i, name := range key {
-		if name == "" {
-			return fmt.Errorf("a key column with no name")
-		}
-		if i > 0 && key[i-1] == name {
-			return fmt.Errorf("key column %q is named twice", name)
-		}
-		as, ok := columns[name]
-		if !ok {
-			return fmt.Errorf("key column %q is not one of the columns stored as their type", name)
-		}
-		if !pgTypedKeyType(as) {
-			return fmt.Errorf("key column %q is stored as %s, and a key column is stored typed only as a whole number", name, as)
-		}
-	}
-	return nil
+	return pgtypedlist.Parse(s)
 }
 
 // CheckPGTypedColumns refuses a list of stored columns that does not agree
@@ -342,12 +229,19 @@ func CheckPGTypedColumns(rel PGRelation, l PGTypedList) error {
 		if !listed[name] {
 			return fmt.Errorf("%s names key column %q as %s without listing it under \"key\"", MetaKeyPGTypedColumns, name, as)
 		}
-		keyAs := ""
-		if c, ok := byName[name]; ok && pgTypedTable(rel) {
-			keyAs = pgTypedKeyAs(c)
+		c, ok := byName[name]
+		if !ok {
+			return fmt.Errorf("%s names key column %q as %s, and the table's shape has no column of that name", MetaKeyPGTypedColumns, name, as)
 		}
-		if keyAs == "" || keyAs != as {
-			return fmt.Errorf("%s names key column %q as %s, and the table's shape stores it as %q", MetaKeyPGTypedColumns, name, as, keyAs)
+		if !pgTypedTable(rel) {
+			return fmt.Errorf("%s names key column %q as %s, and the table has two column names that differ only in case, so every column of it is stored as text", MetaKeyPGTypedColumns, name, as)
+		}
+		keyAs := pgTypedKeyAs(c)
+		if keyAs == "" {
+			return fmt.Errorf("%s names key column %q as %s, and its type in the table's shape (%s) is not a whole number, so the key column is stored as text", MetaKeyPGTypedColumns, name, as, pgTypeName(c))
+		}
+		if keyAs != as {
+			return fmt.Errorf("%s names key column %q as %s, and the table's shape stores it as %s", MetaKeyPGTypedColumns, name, as, keyAs)
 		}
 	}
 	for k := range listed {
@@ -469,14 +363,6 @@ const (
 	pgKindTimestamptz
 	pgKindTime
 )
-
-// version is the first version of MetaKeyPGTypedColumns that holds kind.
-func (k pgTypedKind) version() int {
-	if k >= pgKindBool {
-		return 2
-	}
-	return 1
-}
 
 // pgTypedKindOf is the kind of a stored type. A DECIMAL is any precision and
 // scale pgTypedValue takes.
