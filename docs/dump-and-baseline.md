@@ -562,7 +562,7 @@ baseline refresh to 2026-05-01T12:00:00Z
 
   mydb.orders  refreshed
   mydb.users   refused-gap
-               └─ reconstruct: stamped capture gap at 2026-04-20T06:00:00Z falls inside …
+               └─ reconstruct: stamped capture gap: a recorded capture loss overlaps the reconstruction window …
 
 NOTHING was published: a snapshot mixing refreshed and stale tables under one anchor
 would be worse than no refresh. Fix or exclude the tables above (--tables) and retry.

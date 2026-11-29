@@ -395,7 +395,8 @@ Results are **per table**, one of:
 - **inconclusive** — verify could not prove the table either way, and this is
   **never reported as a failure**. Causes include: no predecessor baseline yet,
   the index is behind the baseline anchor, an unsupported primary key, a coverage
-  gap, a recorded permanent loss (`gap_lost_at`) inside the window, a
+  gap, a recorded permanent loss that overlaps the window (any row of
+  `capture_losses`, or `gap_lost_at`), a
   digest-contract skew between a pre-pin baseline and the current scan
   (regenerate the baseline — see below), or a value class this version cannot yet
   compare.

@@ -785,6 +785,15 @@ had not yet streamed, so the discarded LSN is stamped into
 exactly as after a slot invalidation. After a reset, re-seed the baseline and
 re-run `bintrail-pg stream`.
 
+**Every loss keeps its own record.** `gap_lost_at` holds one moment, the newest
+detection. Each loss is also a row of the `capture_losses` table, from the last
+change capture had indexed to the detection, and a later loss (a reset after a
+lost slot, say) adds a row instead of replacing it. A lost slot is detected again
+each time the capture restarts; that moves `gap_lost_at` forward, and only
+extends the end of the loss's row, so its start never moves. Reconstruct, export,
+the MCP `reconstruct` tool and the web interface refuse a window that overlaps any
+row.
+
 ### Index rotation and retention
 
 The index table `binlog_events` is split into **hourly partitions**. New hours

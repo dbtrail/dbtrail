@@ -8,6 +8,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	drivermysql "github.com/go-sql-driver/mysql"
 )
 
 // The detectMariaDBGTIDGap unit tests sqlmock the three MariaDB gap-detection
@@ -451,6 +452,7 @@ func advancedTestState() *streamState {
 // carries gap_lost_at, the checkpoint's UPDATE arm starts with mode.
 const (
 	stampStmtRE      = `(?s)INSERT INTO stream_state.*gap_lost_at`
+	lossRowStmtRE    = `(?s)INSERT INTO capture_losses`
 	checkpointStmtRE = `(?s)INSERT INTO stream_state.*ON DUPLICATE KEY UPDATE\s+mode\s+= VALUES\(mode\)`
 )
 
@@ -465,6 +467,7 @@ func TestPersistGapAutoAdvance_stampsBeforeAdvance(t *testing.T) {
 	}
 	defer db.Close()
 
+	mock.ExpectExec(lossRowStmtRE).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(stampStmtRE).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(checkpointStmtRE).
@@ -496,6 +499,7 @@ func TestPersistGapAutoAdvance_stampIsUpsert(t *testing.T) {
 	}
 	defer db.Close()
 
+	mock.ExpectExec(lossRowStmtRE).WithArgs("events lost", "events lost").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(`(?s)INSERT INTO stream_state\s+\(id, mode,.*gap_lost_at, gap_lost_detail\)`+
 		`.*ON DUPLICATE KEY UPDATE\s+`+
 		`gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = VALUES\(gap_lost_detail\),\s+gap_acked_at\s+= NULL\s*$`).
@@ -526,6 +530,7 @@ func TestPersistGapAutoAdvance_abortsOnStampFailure(t *testing.T) {
 	}
 	defer db.Close()
 
+	mock.ExpectExec(lossRowStmtRE).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(stampStmtRE).
 		WillReturnError(errors.New("index DB transient error"))
 	// No ExpectExec for the checkpoint upsert — the checkpoint must not be advanced.
@@ -535,5 +540,42 @@ func TestPersistGapAutoAdvance_abortsOnStampFailure(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("checkpoint advance must be skipped when the stamp fails: %v", err)
+	}
+}
+
+// The loss row comes before the register stamp and the advance, and its
+// failure stops both: an advanced checkpoint with no record of the window it
+// skipped is the loss the record exists for. A table that does not exist (an
+// account that may not create it) is the one exception: the register stamp
+// is then the whole record, as before the table existed, and capture is not
+// kept from restarting.
+func TestPersistGapAutoAdvance_lossRowFirst(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		lossErr error
+		wantErr bool
+	}{
+		{"a failed loss row stops the stamp and the advance", errors.New("index DB transient error"), true},
+		{"a missing table falls back to the register", &drivermysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatalf("sqlmock: %v", err)
+			}
+			defer db.Close()
+			mock.ExpectExec(lossRowStmtRE).WillReturnError(c.lossErr)
+			if !c.wantErr {
+				mock.ExpectExec(stampStmtRE).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(checkpointStmtRE).WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			err = persistGapAutoAdvance(db, advancedTestState(), "events lost")
+			if (err != nil) != c.wantErr {
+				t.Fatalf("persistGapAutoAdvance = %v, want error: %v", err, c.wantErr)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Errorf("expectations: %v", err)
+			}
+		})
 	}
 }

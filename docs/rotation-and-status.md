@@ -409,6 +409,15 @@ When data was permanently lost, a loud banner follows the section:
 This banner is also how an index-only `status` surfaces a lost or invalidated
 PostgreSQL replication slot (#532) after the capture process has exited.
 
+**Every loss is kept, with its time window.** `gap_lost_at` holds one moment:
+when the newest loss was detected, which is after its events were lost. Each loss
+is also its own row in the `capture_losses` table, from the last event capture
+had indexed when the loss was recorded to the detection. Reconstruct,
+`verify --check recover`, `export`, the MCP `reconstruct` tool and the web
+interface refuse a window that overlaps any row, so a loss noticed after the
+window ended is still refused, and so is an earlier loss whose `gap_lost_at` a
+later one replaced. The banner and `--fail-on-gap` still read `gap_lost_at`.
+
 **Acknowledging a loss.** Stopping the server in the web interface is the
 acknowledgement. It records when the loss was acknowledged
 (`stream_state.gap_acked_at`) and leaves the loss itself on record

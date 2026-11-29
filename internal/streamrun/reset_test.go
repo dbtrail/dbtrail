@@ -113,6 +113,7 @@ func TestPersistResetDiscard_jumpStampsBeforeCheckpoint(t *testing.T) {
 	}
 	defer db.Close()
 
+	mock.ExpectExec(lossRowStmtRE).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(stampStmtRE).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
@@ -167,6 +168,7 @@ func TestPersistResetDiscard_hookSkippedOnPersistFailure(t *testing.T) {
 	}
 	defer db.Close()
 
+	mock.ExpectExec(lossRowStmtRE).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(stampStmtRE).
 		WillReturnError(errors.New("index DB down"))
 
