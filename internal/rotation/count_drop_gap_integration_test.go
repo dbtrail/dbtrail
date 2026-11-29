@@ -232,16 +232,14 @@ func TestPerform_slowLockedCountDefersOnlyThatPartition(t *testing.T) {
 	}
 	testutil.InsertEvent(t, db, "binlog.000001", 300, 400, small.Add(30*time.Minute).Format("2006-01-02 15:04:05"), nil, "testdb", "users", 1, "2", nil, nil, []byte(`{"id":2}`))
 	// A 1 ms bound for the big partition's locked count only (the oldest is
-	// dropped first): the small one's must not be stopped by chance.
+	// dropped first, and its bound is set before its lock is asked for): the
+	// small one's must not be stopped by chance.
 	floor, ceiling := lockedCheckFloor, lockedCheckCeiling
+	lockedCheckFloor, lockedCheckCeiling = time.Millisecond, time.Millisecond
 	locks := 0
 	beforeTableLock = func() {
 		locks++
-		if locks == 1 {
-			lockedCheckFloor, lockedCheckCeiling = time.Millisecond, time.Millisecond
-		} else {
-			lockedCheckFloor, lockedCheckCeiling = floor, ceiling
-		}
+		lockedCheckFloor, lockedCheckCeiling = floor, ceiling
 	}
 	t.Cleanup(func() { beforeTableLock, lockedCheckFloor, lockedCheckCeiling = nil, floor, ceiling })
 
