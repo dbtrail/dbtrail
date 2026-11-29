@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -187,7 +188,9 @@ func TestInstaller_aCleanRunSpeaksTheWordList(t *testing.T) {
 	// The default run, and the successful runs that print extra lines: a
 	// port chosen by hand (the start page shows how) and a metrics port
 	// moved because 9090 was taken.
-	for _, env := range [][]string{nil, {"DBTRAIL_PORT=8091"}, {"BUSY_PORTS=9090"}} {
+	// Without the dbtrail command the steps are the web interface's, so
+	// that run is read too.
+	for _, env := range [][]string{nil, {"DBTRAIL_PORT=8091"}, {"BUSY_PORTS=9090"}, {"STUB_NO_CLI=1"}} {
 		t.Run(strings.Join(append([]string{"default"}, env...), " "), func(t *testing.T) {
 			cleanRunSpeaksTheWordList(t, env...)
 		})
@@ -251,21 +254,24 @@ func cleanRunSpeaksTheWordList(t *testing.T, env ...string) {
 			}
 		}
 	}
-	for _, want := range []string{
+	wants := []string{
 		promise,
 		startPage,
 		"your MySQL",
 		"host and port",
-		"Find it",
-		"I ran it",
-		"Read database now",
-		"MySQL clients",
-		"Turn on",
 		"5. Heavy query.",
 		"a MySQL login that can create users",
 		"Docker volumes",
 		"docker compose down",
-	} {
+	}
+	// With the dbtrail command the steps are its commands; without it, the
+	// web interface's buttons, named as the screens name them.
+	if slices.Contains(env, "STUB_NO_CLI=1") {
+		wants = append(wants, "Find it", "I ran it", "Read database now", "MySQL clients", "Turn on")
+	} else {
+		wants = append(wants, "/dbtrail server add -h <host> -u dbtrail -p", "/dbtrail snapshot run <name>", "/dbtrail port status", "Prefer a browser?")
+	}
+	for _, want := range wants {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("the clean install does not say %q:\n%s", want, r.out)
 		}

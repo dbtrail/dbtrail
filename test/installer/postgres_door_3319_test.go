@@ -47,10 +47,11 @@ func otherDatabaseLines(out, dir string) []string {
 
 // Every successful path the stand-ins reach: the default, a port chosen by
 // hand, 9090 taken (metrics move), 3309 taken (no other port is published,
-// and nothing is said about it) and 5433 taken (the PostgreSQL port is not
-// published, and the steps say how to publish another).
+// and nothing is said about it), 5433 taken (the PostgreSQL port is not
+// published, and the steps say how to publish another) and the dbtrail
+// command not downloaded (the steps are then the web interface's).
 func TestInstallerPostgres_namesNoOtherDatabase(t *testing.T) {
-	for _, env := range [][]string{nil, {"DBTRAIL_PORT=8091"}, {"BUSY_PORTS=9090"}, {"BUSY_PORTS=3309"}, {"BUSY_PORTS=5433"}} {
+	for _, env := range [][]string{nil, {"DBTRAIL_PORT=8091"}, {"BUSY_PORTS=9090"}, {"BUSY_PORTS=3309"}, {"BUSY_PORTS=5433"}, {"STUB_NO_CLI=1"}} {
 		t.Run(strings.Join(append([]string{"postgres"}, env...), " "), func(t *testing.T) {
 			r := pgRun(t, env...)
 			for _, h := range otherDatabaseLines(r.out, r.dir) {
@@ -72,11 +73,24 @@ func TestInstallerPostgres_namesNoOtherDatabase(t *testing.T) {
 
 // What the end text says on the PostgreSQL path: its promise, its start
 // page, what to prepare, the five steps ending on the heavy report through
-// the PostgreSQL port, and the forwarding box (without it the port does not
-// answer for the server, #3254).
+// the PostgreSQL port, and the forwarding question (without it the port does
+// not answer for the server, #3254). With the dbtrail command the steps are
+// its commands; without it, the web interface's, with the forwarding box.
 func TestInstallerPostgres_saysItsOwnSteps(t *testing.T) {
-	r := pgRun(t)
-	for _, want := range []string{
+	for _, cli := range []bool{true, false} {
+		t.Run(map[bool]string{true: "with the command", false: "without the command"}[cli], func(t *testing.T) {
+			var env []string
+			if !cli {
+				env = append(env, "STUB_NO_CLI=1")
+			}
+			pgSaysItsOwnSteps(t, cli, pgRun(t, env...))
+		})
+	}
+}
+
+func pgSaysItsOwnSteps(t *testing.T, cli bool, r run) {
+	t.Helper()
+	wants := []string{
 		pgPromise,
 		pgStartPage,
 		"Every step in detail: ",
@@ -85,16 +99,24 @@ func TestInstallerPostgres_saysItsOwnSteps(t *testing.T) {
 		"wal_level = logical",
 		"REPLICA IDENTITY FULL",
 		"Open the full form, and pick PostgreSQL",
-		"Leave ticked the box",
-		"Read database now",
 		"4. PostgreSQL port.",
-		"PostgreSQL clients",
 		"psql line",
 		"5. Heavy report.",
-		"server add --flavor postgres",
 		"Docker volumes",
 		"docker compose down",
-	} {
+	}
+	if cli {
+		wants = append(wants,
+			"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>",
+			"may send to your PostgreSQL, read-only",
+			"/dbtrail snapshot run <name>",
+			"/dbtrail port status",
+			"Prefer a browser?",
+		)
+	} else {
+		wants = append(wants, "Leave ticked the box", "Read database now", "PostgreSQL clients")
+	}
+	for _, want := range wants {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("the install for PostgreSQL does not say %q:\n%s", want, r.out)
 		}

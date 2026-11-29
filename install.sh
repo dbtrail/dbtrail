@@ -721,12 +721,63 @@ fi
 say ""
 fg 14 170 110 32; printf '%s✓ DBTrail is up.%s\n' "$B" "$RST"   # green check
 say ""
+# With the dbtrail command here, the steps are commands to copy and paste,
+# and the web interface comes after them as the other way. Without it, the
+# steps are the web interface's, as before.
+cli_link() {
+  case "$DIR" in
+    /*) say "To type just dbtrail instead, link it once:" ;;
+    *)  say "The commands above work from the folder you ran this installer in. To type just"
+        say "dbtrail from any folder, link it once:" ;;
+  esac
+  say "  sudo ln -s \"$PWD/dbtrail\" /usr/local/bin/dbtrail"
+  say ""
+}
+browser_alt() {
+  say "${B}Prefer a browser?${RST} Open ${B}${CONSOLE_URL}${RST}, create a username and password,"
+  say "and click + Add server${1}. The same steps follow there."
+  say "On a remote machine, such as a cloud server, that address answers on that machine"
+  say "only. Open a tunnel from your own computer, then open it in your browser there:"
+  say "  ssh -L ${PORT}:127.0.0.1:${PORT} <user>@<this machine's address>"
+  say ""
+}
 # An installation for PostgreSQL servers (install-postgres.sh): its own five
 # steps, in the words of docs/postgres.md and of the web interface's
 # PostgreSQL clients page, and no other database named (#3319).
 if [ "$FOR" = postgres ]; then
 say "Have at hand: the ${B}host and port${RST} of your PostgreSQL, its dbname, and"
 say "${B}a PostgreSQL login that can create roles${RST} and publications."
+if [ -n "$CLI" ]; then
+say ""
+say "${B}Next steps${RST}, from this terminal. Copy and paste each command, no browser needed."
+say "  ${B}1. Prepare your PostgreSQL, once.${RST} wal_level = logical, REPLICA IDENTITY FULL"
+say "     on your tables, a publication of them, and a dbtrail role. Every command,"
+say "     ready to copy: ${START_PG}"
+say "  ${B}2. Connect.${RST} It asks for the dbtrail role's password, then checks the rest."
+say "       ${DIR}/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>"
+say "     It asks once whether the PostgreSQL port may send to your PostgreSQL, read-only,"
+say "     a SELECT the copy does not answer. Enter is yes. Without it, the port does not"
+say "     answer for this server. The first time, it turns the port on and shows the psql"
+say "     line and its password. Keep the password: it is shown only once."
+say "     Your PostgreSQL runs on this same machine? Use host ${B}host.docker.internal${RST}"
+say "     (on Linux, it must listen on more than 127.0.0.1)."
+say "  ${B}3. First copy.${RST} DBTrail reads every table once. <name> is the server's name,"
+say "     which ${DIR}/dbtrail server list shows."
+say "       ${DIR}/dbtrail snapshot run <name>"
+say "  ${B}4. PostgreSQL port.${RST} This shows the psql line again, any time:"
+say "       ${DIR}/dbtrail port status"
+if [ -n "${PGPORT_SKIP:-}" ]; then
+  say "     Port 5433 was taken, so this machine does not publish it yet. In the pg-router's"
+  say "     'ports:' line, publish another free port, such as 127.0.0.1:5434:5433,"
+  say "     then use that number after port= in the psql line."
+fi
+say "  ${B}5. Heavy report.${RST} Run that psql line in a terminal, then a total or a ranking"
+say "     over one of your big tables. DBTrail answers it from the copy, without"
+say "     slowing down your PostgreSQL."
+say "  All the commands: ${DIR}/dbtrail --help"
+cli_link
+browser_alt ", then Open the full form, and pick PostgreSQL"
+else
 say "Prepare it once, first: wal_level = logical, REPLICA IDENTITY FULL on your"
 say "tables, a publication of them, and a dbtrail role. Every command: ${START_PG}"
 say ""
@@ -757,26 +808,39 @@ say "  ${B}5. Heavy report.${RST} Run that psql line in a terminal, then a total
 say "     over one of your big tables. DBTrail answers it from the copy, without"
 say "     slowing down your PostgreSQL."
 say ""
-if [ -n "$CLI" ]; then
-  say "${B}Or from this terminal${RST}, with no browser. The same steps as commands, once your"
-  say "PostgreSQL is prepared:"
-  say "  ${DIR}/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <name>"
-  say "  ${DIR}/dbtrail snapshot run <name>                  ${DIM}# first copy${RST}"
-  say "  ${DIR}/dbtrail --help"
-  say "server add asks once whether the PostgreSQL port may send to your PostgreSQL, read-only,"
-  say "a SELECT the copy does not answer (Enter is yes), and prints the psql line to query it."
-  case "$DIR" in
-    /*) say "To type just dbtrail instead, link it once:" ;;
-    *)  say "The commands above work from the folder you ran this installer in. To type just"
-        say "dbtrail from any folder, link it once:" ;;
-  esac
-  say "  sudo ln -s \"$PWD/dbtrail\" /usr/local/bin/dbtrail"
-  say ""
 fi
 else
 say "Have at hand: the ${B}host and port${RST} of your MySQL server,"
 say "and ${B}a MySQL login that can create users${RST} and grant them privileges."
 say ""
+if [ -n "$CLI" ]; then
+say "${B}Next steps${RST}, from this terminal. Copy and paste each command, no browser needed."
+say "  ${B}1. Create DBTrail's user.${RST} ${DIR}/dbtrail server add --help shows the SQL"
+say "     that creates it. Run that SQL on your MySQL with that login."
+say "  ${B}2. Connect.${RST} It asks for that user's password, then checks the rest."
+say "       ${DIR}/dbtrail server add -h <host> -u dbtrail -p"
+say "     The first time, it turns the MySQL port on and shows the mysql line and its"
+say "     password. Keep the password: it is shown only once."
+say "     Your MySQL runs on this same machine? Use host ${B}host.docker.internal${RST}"
+say "     (on Linux, that MySQL must listen on more than 127.0.0.1)."
+say "  ${B}3. First copy.${RST} DBTrail reads every table once. Writes may wait while it starts,"
+say "     so pick a quiet time. <name> is the server's name, which"
+say "     ${DIR}/dbtrail server list shows."
+say "       ${DIR}/dbtrail snapshot run <name>"
+say "  ${B}4. MySQL port.${RST} This shows the mysql line again, any time:"
+say "       ${DIR}/dbtrail port status"
+if [ -n "${SQLPORT_SKIP:-}" ]; then
+  say "     Port 3309 was taken, so this machine does not publish it yet. In the router's"
+  say "     'ports:' line, publish another free port, such as 127.0.0.1:3310:3309,"
+  say "     then use that number after -P in the mysql line."
+fi
+say "  ${B}5. Heavy query.${RST} Run that mysql line in a terminal, then a total or a ranking"
+say "     over one of your big tables. DBTrail answers it from the copy, without"
+say "     slowing down your MySQL. The start page below has one to try."
+say "  All the commands: ${DIR}/dbtrail --help"
+cli_link
+browser_alt ""
+else
 say "${B}Next steps${RST}"
 say "  ${B}1. Sign in.${RST} Open ${B}${CONSOLE_URL}${RST} and create a username and password."
 say "     Installed on a remote machine, such as a cloud server? That address answers"
@@ -802,20 +866,6 @@ say "  ${B}5. Heavy query.${RST} Run that mysql line in a terminal, then a total
 say "     over one of your big tables. DBTrail answers it from the copy, without"
 say "     slowing down your MySQL. The start page below has one to try."
 say ""
-if [ -n "$CLI" ]; then
-  say "${B}Or from this terminal${RST}, with no browser. The same steps as commands."
-  say "First create the dbtrail user on your MySQL: ${DIR}/dbtrail server add --help shows the SQL."
-  say "  ${DIR}/dbtrail server add -h <host> -u dbtrail -p   ${DIM}# connect your MySQL; turns the MySQL port on${RST}"
-  say "  ${DIR}/dbtrail snapshot run <name>                  ${DIM}# first copy${RST}"
-  say "  ${DIR}/dbtrail port status                          ${DIM}# the mysql line to query it${RST}"
-  say "  ${DIR}/dbtrail --help"
-  case "$DIR" in
-    /*) say "To type just dbtrail instead, link it once:" ;;
-    *)  say "The commands above work from the folder you ran this installer in. To type just"
-        say "dbtrail from any folder, link it once:" ;;
-  esac
-  say "  sudo ln -s \"$PWD/dbtrail\" /usr/local/bin/dbtrail"
-  say ""
 fi
 say "${B}A PostgreSQL server instead?${RST} This installation then takes PostgreSQL servers only."
 say "Prepare it first (logical replication, a publication, and the dbtrail user with"
