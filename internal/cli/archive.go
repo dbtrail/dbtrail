@@ -760,17 +760,13 @@ func reconcileExecuteErr(rep *archive.Report, deepUnverified int, repair, prune 
 	if !prune {
 		pendingPrunes = rep.Prunes
 	}
-	// An archive-short is addressed only by a --repair that had something
-	// read to record; a stamp-withheld never is, until the upload happens.
-	short := 0
-	for _, a := range rep.Actions {
-		if a.Kind == archive.ActionArchiveShort && (!repair || len(a.Changes) == 0) {
-			short++
-		}
-	}
-	if pendingRepairs+pendingPrunes+rep.SkippedUnverified+rep.SkippedRecent+rep.StampWithheld+short > 0 {
-		return fmt.Errorf("drift remains: %d insert/update(s) (need --repair), %d prune candidate(s) (need --prune), %d unverified, %d too recent, %d upload(s) not of this file, %d archive(s) short of their rows",
-			pendingRepairs, pendingPrunes, rep.SkippedUnverified, rep.SkippedRecent, rep.StampWithheld, short)
+	// An archive-short is never addressed: --repair records what the object
+	// holds, after which every later run is in sync, so this run's exit code
+	// is the one signal a cron sees of rows that are in no archive. A
+	// stamp-withheld is not addressed either, until the upload happens.
+	if pendingRepairs+pendingPrunes+rep.SkippedUnverified+rep.SkippedRecent+rep.StampWithheld+rep.ArchiveShort > 0 {
+		return fmt.Errorf("drift remains: %d insert/update(s) (need --repair), %d prune candidate(s) (need --prune), %d unverified, %d too recent, %d upload(s) not of this file, %d archive(s) whose S3 object is not the file the row describes (see the report: it is the only record once --repair has run)",
+			pendingRepairs, pendingPrunes, rep.SkippedUnverified, rep.SkippedRecent, rep.StampWithheld, rep.ArchiveShort)
 	}
 	if deepUnverified > 0 {
 		return fmt.Errorf("%d file(s) could not be deep-verified (Parquet footer probe failed)", deepUnverified)
@@ -798,6 +794,9 @@ type reconcileActionJSON struct {
 	Partition  string `json:"partition"`
 	BintrailID string `json:"bintrail_id"`
 	Reason     string `json:"reason,omitempty"`
+	// Changes are the column writes the action carries (executed under
+	// --repair), so a consumer keeps what an archive-short recorded.
+	Changes map[string]any `json:"changes,omitempty"`
 }
 
 func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepUnverified, executed int, execErrs []error, repair, prune bool) error {
@@ -809,9 +808,16 @@ func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepU
 			InSync: rep.InSync, Executed: executed,
 		}
 		for _, a := range rep.Actions {
-			j.Actions = append(j.Actions, reconcileActionJSON{
+			ja := reconcileActionJSON{
 				Kind: string(a.Kind), Partition: a.PartitionName, BintrailID: a.BintrailID, Reason: a.Reason,
-			})
+			}
+			if len(a.Changes) > 0 {
+				ja.Changes = make(map[string]any, len(a.Changes))
+				for _, c := range a.Changes {
+					ja.Changes[c.Column] = c.Value
+				}
+			}
+			j.Actions = append(j.Actions, ja)
 		}
 		for _, e := range execErrs {
 			j.Errors = append(j.Errors, e.Error())
@@ -833,7 +839,7 @@ func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepU
 		fmt.Fprintf(w, ", %d S3 object(s) not the upload of their file", rep.StampWithheld)
 	}
 	if rep.ArchiveShort > 0 {
-		fmt.Fprintf(w, ", %d archive(s) short of their rows", rep.ArchiveShort)
+		fmt.Fprintf(w, ", %d archive(s) whose S3 object is not the file the row describes", rep.ArchiveShort)
 	}
 	fmt.Fprintln(w)
 	for _, a := range rep.Actions {

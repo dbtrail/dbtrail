@@ -303,14 +303,27 @@ Safety rules worth knowing:
     the partition is still in the index, the next `rotate --retry` with
     `--archive-s3` archives and uploads it again;
   - with no local copy and a stamp, it is reported as `archive-short`: the
-    object does not hold the rows the row records, and reconcile cannot
-    repair that. Under `--deep`, `--repair` records what the object holds,
-    so the registry stops claiming rows the archive does not have (and
-    rotation, if the partition is still in the index, archives it again
-    because the counts no longer match).
+    object is not the archive the row describes. When it is smaller, the
+    reason says how many rows the row recorded and how many the object
+    holds (`--deep` reads that count); the difference is in no archive, and
+    reconcile cannot bring it back. When it is bigger, the reason says so:
+    it is likely a later archive of the partition. Under `--deep`,
+    `--repair` records what the object holds, so the registry stops
+    claiming rows the archive does not have (and rotation, if the partition
+    is still in the index, archives it again because the counts no longer
+    match).
 
-  Both kinds keep the exit code non-zero until they are resolved; both are
-  counted in `--format json` (`stamp_withheld`, `archive_short`).
+  `stamp-withheld` keeps the exit code non-zero until the upload happens.
+  `archive-short` makes the run that finds it exit non-zero, `--repair`
+  included. After `--repair` has recorded the object, later runs are in sync
+  and say nothing more, so **that run's report is the only record of the
+  rows that are missing**: keep it (`--format json` carries the reason and
+  the values `--repair` wrote under `changes`). Both are counted in
+  `--format json` (`stamp_withheld`, `archive_short`).
+- **Size is the only witness without `--deep`:** reconcile and
+  `bintrail upload --retry` tell an upload of a file from another file by
+  its size alone, unless `--deep` reads the row counts too. Two archives of
+  one partition with the same size and different rows are not told apart.
 
 ## Status Command
 

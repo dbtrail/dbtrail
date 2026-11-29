@@ -133,3 +133,97 @@ func TestRunUploadRetryComparesSizeAndStampsSkipped(t *testing.T) {
 		}
 	}
 }
+
+// An older copy of an archive in the upload folder: the index records a
+// 20-byte file, stamped, and S3 holds it. `upload --retry --index-dsn` from a
+// folder with a 10-byte copy must leave the object alone; a plain upload
+// (no --retry) replaces it as it always has, and the row's stamp, which named
+// the object now gone, is cleared so the drop waits for the recorded file.
+func TestRunUploadOlderCopyNeverHidesBehindTheStamp(t *testing.T) {
+	const key = "pre/bintrail_id=abc/event_date=2026-06-05/event_hour=10/events.parquet"
+	for _, retry := range []bool{true, false} {
+		db, dbName := testutil.CreateTestDB(t)
+		testutil.InitIndexTables(t, db)
+		src := t.TempDir()
+		p := filepath.Join(src, "bintrail_id=abc", "event_date=2026-06-05", "event_hour=10", "events.parquet")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("0123456789"), 0o644); err != nil { // the older 10-byte copy
+			t.Fatal(err)
+		}
+		testutil.MustExec(t, db, `INSERT INTO archive_state (partition_name, bintrail_id, local_path, file_size_bytes, row_count, s3_bucket, s3_key, s3_uploaded_at)
+			VALUES ('p_2026060510', 'abc', '/elsewhere/x.parquet', 20, 4, 'bkt', ?, '2026-06-05 12:00:00')`, key)
+		objects := map[string]int64{key: 20}
+		var put []string
+		prevSize, prevPut := uploadObjectSizeFunc, uploadFileFn
+		uploadObjectSizeFunc = func(_ context.Context, _ *s3.Client, _, k string) (int64, bool, bool, error) {
+			size, ok := objects[k]
+			return size, ok, ok, nil
+		}
+		uploadFileFn = func(_ context.Context, _ *s3.Client, path, _, k string) error {
+			put = append(put, k)
+			fi, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			objects[k] = fi.Size()
+			return nil
+		}
+		prev := [...]any{uplSource, uplDestination, uplRegion, uplIndexDSN, uplFormat, uplRetry}
+		uplSource, uplDestination, uplRegion = src, "s3://bkt/pre/", "us-east-1"
+		uplIndexDSN, uplFormat, uplRetry = testutil.IntegrationDSN(dbName), "json", retry
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		err := runUpload(cmd, nil)
+		uploadObjectSizeFunc, uploadFileFn = prevSize, prevPut
+		uplSource, uplDestination, uplRegion = prev[0].(string), prev[1].(string), prev[2].(string)
+		uplIndexDSN, uplFormat, uplRetry = prev[3].(string), prev[4].(string), prev[5].(bool)
+		if err != nil {
+			t.Fatalf("retry=%v: runUpload: %v", retry, err)
+		}
+		var at sql.NullTime
+		if err := db.QueryRow(`SELECT s3_uploaded_at FROM archive_state WHERE partition_name = 'p_2026060510'`).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("retry=%v: put=%v object=%d bytes stamp=%v", retry, put, objects[key], at.Valid)
+		if retry {
+			if len(put) != 0 || objects[key] != 20 {
+				t.Errorf("--retry replaced the recorded 20-byte archive with a 10-byte copy: put=%v object=%d", put, objects[key])
+			}
+			if !at.Valid {
+				t.Error("--retry cleared the stamp of an object it left in place")
+			}
+			continue
+		}
+		if objects[key] == 10 && at.Valid {
+			t.Error("a plain upload replaced the stamped object with another file and left the stamp naming it")
+		}
+	}
+}
+
+// stampUploads clears the stamp only of a row whose key this upload replaced.
+func TestStampUploadsClearsOnlyTheReplacedKey(t *testing.T) {
+	db, _ := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+	for _, r := range []struct{ part, key string }{{"p_2026060510", "k10"}, {"p_2026060511", "other"}} {
+		testutil.MustExec(t, db, `INSERT INTO archive_state (partition_name, bintrail_id, local_path, file_size_bytes, row_count, s3_bucket, s3_key, s3_uploaded_at)
+			VALUES (?, 'abc', '/a/x.parquet', 20, 2, 'bkt', ?, '2026-06-05 12:00:00')`, r.part, r.key)
+	}
+	files := []uploadedFile{
+		{s3Key: "k10", bintrailID: "abc", partName: "p_2026060510", size: 10, sent: true},
+		{s3Key: "k11", bintrailID: "abc", partName: "p_2026060511", size: 10, sent: true},
+	}
+	if n, err := stampUploads(context.Background(), db, "bkt", files); err != nil || n != 0 {
+		t.Fatalf("n=%d err=%v, want 0 nil", n, err)
+	}
+	for part, want := range map[string]bool{"p_2026060510": false, "p_2026060511": true} {
+		var at sql.NullTime
+		if err := db.QueryRow(`SELECT s3_uploaded_at FROM archive_state WHERE partition_name = ?`, part).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		if at.Valid != want {
+			t.Errorf("%s stamp = %v, want %v", part, at.Valid, want)
+		}
+	}
+}

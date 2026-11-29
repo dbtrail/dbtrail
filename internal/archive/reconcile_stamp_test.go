@@ -256,6 +256,9 @@ func TestReconcileMismatchReasons(t *testing.T) {
 	old := s3File(part, id, "bkt", key, 100)
 	oldDeep := old
 	oldDeep.RowCount = nInt(1)
+	bigger := s3File(part, id, "bkt", key, 900)
+	biggerDeep := bigger
+	biggerDeep.RowCount = nInt(5)
 	s3only := DiffOptions{ScannedS3: true, PruneMinAge: time.Hour, Now: tNow}
 	deep := DiffOptions{ScannedS3: true, ScannedLocal: true, Deep: true, PruneMinAge: time.Hour, Now: tNow}
 	for _, tc := range []struct {
@@ -268,8 +271,10 @@ func TestReconcileMismatchReasons(t *testing.T) {
 		{"local file, not stamped", []ScannedFile{loc, old}, row(false), bothScanned(), []string{"still to be uploaded", "bintrail upload --index-dsn"}},
 		{"local file, stamped", []ScannedFile{loc, old}, row(true), bothScanned(), []string{"so it is cleared", "bintrail upload --index-dsn"}},
 		{"no local file scanned, not stamped", []ScannedFile{old}, row(false), s3only, []string{"no local copy was scanned", "still in the index", "cannot repair"}},
-		{"no local file found, stamped", []ScannedFile{old}, row(true), bothScanned(), []string{"does not hold the rows", "no local copy was found", "cannot repair", "--deep"}},
-		{"no local file found, stamped, --deep", []ScannedFile{oldDeep}, row(true), deep, []string{"cannot repair", "records what the object holds (100 bytes, 1 rows)"}},
+		{"no local file found, stamped", []ScannedFile{old}, row(true), bothScanned(), []string{"it is smaller", "does not hold every row", "No local copy was found", "cannot repair", "--deep"}},
+		{"no local file found, stamped, --deep", []ScannedFile{oldDeep}, row(true), deep, []string{"the row recorded 2 rows, the S3 object holds 1: 1 rows are in no archive", "cannot bring them back", "records what the object holds (100 bytes, 1 rows)", "only record"}},
+		{"no local file found, stamped, bigger object", []ScannedFile{bigger}, row(true), bothScanned(), []string{"it is bigger", "likely a later archive"}},
+		{"no local file found, stamped, bigger object, --deep", []ScannedFile{biggerDeep}, row(true), deep, []string{"holds more rows (5) than the row records (2)", "likely a later archive"}},
 	} {
 		rep := Diff(tc.files, []StateRow{tc.row}, tc.opts)
 		var all []string
@@ -282,6 +287,9 @@ func TestReconcileMismatchReasons(t *testing.T) {
 			if !strings.Contains(text, w) {
 				t.Errorf("%s: report lacks %q:\n%s", tc.name, w, text)
 			}
+		}
+		if strings.Contains(tc.name, "bigger") && (strings.Contains(text, "in no archive") || strings.Contains(text, "smaller")) {
+			t.Errorf("%s: a bigger object is reported as a loss:\n%s", tc.name, text)
 		}
 		if strings.Contains(text, "--archive-s3 to upload the current file") {
 			t.Errorf("%s: old advice still printed", tc.name)
@@ -408,6 +416,29 @@ func TestDiffStampsAreGuarded(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("%s: no stamp written: %+v", tc.name, rep.Actions)
+		}
+	}
+}
+
+// The run that finds a short archive is the only record of the loss once
+// --repair has recorded the object, so its reason states the count.
+func TestArchiveShortNamesTheLostRows(t *testing.T) {
+	const part, id = "p_2026060510", "abc"
+	row := StateRow{PartitionName: part, BintrailID: id, FileSizeBytes: nInt(200), RowCount: nInt(1000),
+		S3Bucket: nStr("bkt"), S3Key: nStr("k"), S3UploadedAt: nTime(tOld), ArchivedAt: tOld}
+	obj := s3File(part, id, "bkt", "k", 100)
+	obj.RowCount = nInt(400)
+	rep := Diff([]ScannedFile{obj}, []StateRow{row}, DiffOptions{ScannedS3: true, Deep: true, PruneMinAge: time.Hour, Now: tNow})
+	if rep.ArchiveShort != 1 {
+		t.Fatalf("want one archive-short, got %+v", rep)
+	}
+	for _, a := range rep.Actions {
+		if a.Kind != ActionArchiveShort {
+			continue
+		}
+		t.Logf("reason: %s", a.Reason)
+		if !strings.Contains(a.Reason, "the row recorded 1000 rows, the S3 object holds 400: 600 rows are in no archive") {
+			t.Errorf("reason does not state the loss: %s", a.Reason)
 		}
 	}
 }

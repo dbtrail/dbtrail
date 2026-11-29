@@ -47,8 +47,10 @@ func TestReconcileReportsTheStampKinds(t *testing.T) {
 		summaryWords string
 	}{
 		{"stamp withheld", withheld, true, "1 S3 object(s) not the upload of their file"},
-		{"archive short, no footer", short, true, "1 archive(s) short of their rows"},
-		{"archive short, footer read", shortDeep, false, "1 archive(s) short of their rows"},
+		{"archive short, no footer", short, true, "1 archive(s) whose S3 object is not the file the row describes"},
+		// Exits non-zero even though --repair records the object: later
+		// runs are in sync, so this run is the only signal of the loss.
+		{"archive short, footer read", shortDeep, true, "1 archive(s) whose S3 object is not the file the row describes"},
 	} {
 		if tc.rep.Err() == nil {
 			t.Errorf("%s: dry run must exit non-zero", tc.name)
@@ -75,12 +77,27 @@ func TestReconcileReportsTheStampKinds(t *testing.T) {
 		var got struct {
 			StampWithheld int `json:"stamp_withheld"`
 			ArchiveShort  int `json:"archive_short"`
+			Actions       []struct {
+				Kind    string         `json:"kind"`
+				Changes map[string]any `json:"changes"`
+			} `json:"actions"`
 		}
 		if err := json.Unmarshal(js.Bytes(), &got); err != nil {
 			t.Fatal(err)
 		}
 		if got.StampWithheld != tc.rep.StampWithheld || got.ArchiveShort != tc.rep.ArchiveShort {
 			t.Errorf("%s: json counts %+v, want %d/%d", tc.name, got, tc.rep.StampWithheld, tc.rep.ArchiveShort)
+		}
+		if tc.name == "archive short, footer read" {
+			found := false
+			for _, a := range got.Actions {
+				if a.Kind == "archive-short" && a.Changes["row_count"] == float64(1) && a.Changes["file_size_bytes"] == float64(100) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("%s: json does not carry what --repair records: %s", tc.name, js.String())
+			}
 		}
 	}
 

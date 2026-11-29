@@ -194,7 +194,7 @@ func (r *Report) Err() error {
 	if pending == 0 {
 		return nil
 	}
-	return fmt.Errorf("archive_state drift: %d insert(s), %d update(s), %d prune candidate(s), %d unverified, %d too recent, %d upload(s) not of this file, %d archive(s) short of their rows",
+	return fmt.Errorf("archive_state drift: %d insert(s), %d update(s), %d prune candidate(s), %d unverified, %d too recent, %d upload(s) not of this file, %d archive(s) whose S3 object is not the file the row describes",
 		r.Inserts, r.Updates, r.Prunes, r.SkippedUnverified, r.SkippedRecent, r.StampWithheld, r.ArchiveShort)
 }
 
@@ -514,7 +514,7 @@ func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOption
 			extra = &Action{Kind: ActionStampWithheld, PartitionName: k.partition, BintrailID: k.bintrailID,
 				Reason: withheld + "; it is not recorded as the upload of the file the row describes, and no local copy " + localWord + ". If the partition is still in the index, the next `bintrail rotate --retry` with --archive-s3 archives and uploads it again; if it is not, reconcile cannot repair this"}
 		case withheld != "":
-			extra = archiveShortAction(k, withheld, localWord, s3f)
+			extra = archiveShortAction(k, row, localWord, s3f)
 		case s3f != nil && (!rowHasS3 || row.S3Bucket.String != s3f.S3Bucket || !row.S3Key.Valid || row.S3Key.String != s3f.S3Key):
 			a.Changes = append(a.Changes,
 				FieldChange{"s3_bucket", s3f.S3Bucket},
@@ -587,19 +587,49 @@ func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOption
 // partition is still in the index; both outcomes are named. The object's
 // size and row count are recorded only when its footer was read: a size
 // alone would turn the report green while row_count still claims rows the
-// archive does not hold.
-func archiveShortAction(k key, mismatch, localWord string, s3f *ScannedFile) *Action {
+// archive does not hold. Once recorded, later runs are in sync, so the run
+// that found it is the only report of the loss: its reason says how many
+// rows are gone, and the command exits non-zero for it even under --repair.
+//
+// The object can also be BIGGER than the row records (a later archive of the
+// partition uploaded over the key while the row kept the earlier one): that
+// is not a loss the counts show, and it says so.
+func archiveShortAction(k key, row *StateRow, localWord string, s3f *ScannedFile) *Action {
 	a := &Action{Kind: ActionArchiveShort, PartitionName: k.partition, BintrailID: k.bintrailID}
-	reason := mismatch + "; the S3 object does not hold the rows this row records and no local copy " + localWord +
-		", so reconcile cannot repair this. If the partition is still in the index, rotation archives and uploads it again"
-	if s3f.RowCount.Valid {
-		a.Changes = []FieldChange{{"file_size_bytes", s3f.SizeBytes}, {"row_count", s3f.RowCount.Int64}}
-		reason += "; --repair records what the object holds (" + fmt.Sprintf("%d bytes, %d rows", s3f.SizeBytes, s3f.RowCount.Int64) + ")"
+	recordedRows, objectRows := row.RowCount, s3f.RowCount
+	var reason string
+	switch {
+	case recordedRows.Valid && objectRows.Valid && objectRows.Int64 < recordedRows.Int64:
+		reason = fmt.Sprintf("the row recorded %d rows, the S3 object holds %d: %d rows are in no archive. No local copy %s, so reconcile cannot bring them back; if the partition is still in the index, rotation archives and uploads it again",
+			recordedRows.Int64, objectRows.Int64, recordedRows.Int64-objectRows.Int64, localWord)
+	case recordedRows.Valid && objectRows.Valid && objectRows.Int64 > recordedRows.Int64:
+		reason = fmt.Sprintf("the S3 object holds more rows (%d) than the row records (%d): it is not the archive the row describes, likely a later archive of this partition uploaded over it. No local copy %s to compare",
+			objectRows.Int64, recordedRows.Int64, localWord)
+	case recordedRows.Valid && objectRows.Valid:
+		reason = fmt.Sprintf("the S3 object holds as many rows as the row records (%d) but is %d bytes, not %d: it is another file than the one the row describes. No local copy %s to compare",
+			objectRows.Int64, s3f.SizeBytes, row.FileSizeBytes.Int64, localWord)
+	case s3f.SizeBytes < row.FileSizeBytes.Int64:
+		reason = fmt.Sprintf("the S3 object is %d bytes but the archive the row describes is %d: it is smaller, so it likely does not hold every row the row records (%s). No local copy %s, so reconcile cannot repair this; if the partition is still in the index, rotation archives and uploads it again",
+			s3f.SizeBytes, row.FileSizeBytes.Int64, rowsWord(recordedRows), localWord)
+	default:
+		reason = fmt.Sprintf("the S3 object is %d bytes but the archive the row describes is %d: it is bigger, so it is not that archive, likely a later archive of this partition uploaded over it. No local copy %s to compare",
+			s3f.SizeBytes, row.FileSizeBytes.Int64, localWord)
+	}
+	if objectRows.Valid {
+		a.Changes = []FieldChange{{"file_size_bytes", s3f.SizeBytes}, {"row_count", objectRows.Int64}}
+		reason += fmt.Sprintf("; --repair records what the object holds (%d bytes, %d rows), after which this report is the only record of the difference", s3f.SizeBytes, objectRows.Int64)
 	} else {
-		reason += "; run with --deep to read the object's row count, and --repair then records what it holds"
+		reason += "; run with --deep to read how many rows the object holds, and --repair then records it"
 	}
 	a.Reason = reason
 	return a
+}
+
+func rowsWord(n sql.NullInt64) string {
+	if !n.Valid {
+		return "row count not recorded"
+	}
+	return fmt.Sprintf("%d rows", n.Int64)
 }
 
 // s3ObjectMismatch reports why the scanned S3 object cannot be the upload of

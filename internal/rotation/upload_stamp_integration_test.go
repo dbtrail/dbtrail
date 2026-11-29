@@ -29,6 +29,9 @@ type fakeS3 struct {
 	uploads int
 	heads   int
 	fail    bool
+	// during runs inside each upload, after the file is recorded: what
+	// another process does to the index while the upload is in flight.
+	during func()
 }
 
 func installFakeS3(t *testing.T) *fakeS3 {
@@ -45,6 +48,9 @@ func installFakeS3(t *testing.T) *fakeS3 {
 			return err
 		}
 		f.uploads++
+		if f.during != nil {
+			f.during()
+		}
 		return nil
 	}
 	headObjectSizeFunc = func(ctx context.Context, client *s3.Client, bucket, key string) (int64, bool, bool, error) {
@@ -371,5 +377,52 @@ func TestPerform_retryChecksTheStampedObjectIsTheLocalFile(t *testing.T) {
 	}
 	if res.Dropped != 1 {
 		t.Errorf("dropped %d, want 1 after the upload", res.Dropped)
+	}
+}
+
+// Two rotations of one index at once (the daemon and a manual run): while A
+// uploads its 1-row archive, B archives the hour again with a late row. A's
+// stamp must not land on B's row, or A's count check reads B's row_count,
+// matches the live partition and drops against the 1-row object A sent.
+func TestPerform_uploadStampRefusedWhenTheRowChangedDuringTheUpload(t *testing.T) {
+	ctx := context.Background()
+	db, dbName := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+	if err := indexer.EnsureSchema(db); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	h1 := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Hour)
+	testutil.SetupPartitionedTable(t, db, dbName, []time.Time{h1})
+	testutil.InsertEvent(t, db, "binlog.000001", 100, 200, h1.Add(10*time.Minute).Format("2006-01-02 15:04:05"), nil,
+		"shop", "orders", 1, "1", nil, nil, []byte(`{"id":1}`))
+	fx := &stampFixture{db: db, dbName: dbName, hour: h1, part: indexer.PartitionName(h1), s3: installFakeS3(t)}
+	const bintrailID = "57a3b001-dead-beef-dead-beefdeadbeef"
+	fx.loopOpts = Options{
+		RetainDur: 24 * time.Hour, ArchiveDir: t.TempDir(),
+		ArchiveS3: "s3://fake-bucket/prefix/", ArchiveS3Region: "us-east-1",
+		BintrailID: bintrailID, ArchiveCompression: "zstd", Format: "json", NoReplace: true,
+		Retry: true, PruneLocalAfterUpload: true,
+	}
+	fx.s3.during = func() {
+		fx.s3.during = nil
+		// B: a late row, archived again into a 2-row file of another size.
+		testutil.InsertEvent(t, db, "binlog.000001", 1500, 1600, h1.Add(40*time.Minute).Format("2006-01-02 15:04:05"), nil,
+			"shop", "orders", 2, "1", nil, nil, []byte(`{"id":1,"v":2}`))
+		testutil.MustExec(t, db, `UPDATE archive_state SET row_count = 2, file_size_bytes = file_size_bytes + 77, s3_uploaded_at = NULL
+			WHERE partition_name = ? AND bintrail_id = ?`, fx.part, bintrailID)
+	}
+	res, err := Perform(ctx, db, dbName, fx.loopOpts)
+	if err != nil {
+		t.Fatalf("Perform: %v", err)
+	}
+	fx.assertNoLoss(t, "A's cycle")
+	if res.Dropped != 0 || !partitionExists(t, db, dbName, fx.part) {
+		t.Fatalf("A dropped the hour after B archived it again (dropped %d)", res.Dropped)
+	}
+	if fx.stamped(t) {
+		t.Error("A stamped B's row with its own upload")
+	}
+	if res.Deferred == 0 {
+		t.Error("the refused stamp must count as deferred")
 	}
 }
