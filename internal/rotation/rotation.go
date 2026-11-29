@@ -525,7 +525,9 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 					if err != nil {
 						return Result{}, fmt.Errorf("read archived row count for %s: %w", name, err)
 					}
-					live, err := partitionShapeOf(ctx, db, dbName, name, false)
+					countStart := time.Now()
+					live, err := partitionShapeOf(ctx, db, dbName, name, 0)
+					countTook := time.Since(countStart)
 					if err != nil {
 						return Result{}, fmt.Errorf("recount partition %s before drop: %w", name, err)
 					}
@@ -549,9 +551,14 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 					// locked and drops in the same breath (dropUnderTableLock).
 					// unchanged is that check; stillSafe repeats it without the
 					// lock before each retry, so a partition that changes while
-					// the table stays in use stops the retries (#2280).
-					unchanged := func(ctx context.Context, q rowQuerier, limited bool) error {
-						live, err := partitionShapeOf(ctx, q, dbName, name, limited)
+					// the table stays in use stops the retries (#2280). With the
+					// lock, it is bounded by what the count above took.
+					unchanged := func(ctx context.Context, q rowQuerier, locked bool) error {
+						var limit time.Duration
+						if locked {
+							limit = lockedCheckLimit(countTook)
+						}
+						live, err := partitionShapeOf(ctx, q, dbName, name, limit)
 						if err != nil {
 							return fmt.Errorf("recount partition %s before drop: %w", name, err)
 						}
@@ -571,6 +578,21 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							}
 							if err := discardStaleArchive(ctx, db, lock, name, opts.BintrailID, outPath); err != nil {
 								return Result{}, err
+							}
+							deferredCount++
+							continue
+						}
+						if errors.Is(err, errLockedCheckTooSlow) {
+							// Only this partition is too large to count while
+							// the table is locked: its archive stays, and the
+							// partitions after it and the add go on. The next
+							// cycle tries again, with a bound from its own
+							// count; a partition that never fits keeps being
+							// deferred, which the loop escalates.
+							slog.Warn("rotation: counting this partition with the index table locked took too long, so it was not dropped; its archive is kept and the next cycle tries again",
+								"partition", name, "limit", lockedCheckLimit(countTook), "error", err)
+							if opts.Format != "json" {
+								fmt.Fprintf(os.Stdout, "skipped drop for %s (counting it with the table locked took over %s; the next run tries again)\n", name, lockedCheckLimit(countTook))
 							}
 							deferredCount++
 							continue
@@ -946,13 +968,13 @@ type rowQuerier interface {
 // partitionShapeOf returns the live row count and highest event_id of a
 // single binlog_events partition. Used by the archive-then-drop path to
 // re-check, right before DROP PARTITION, that the partition still holds what
-// was archived (the archive→drop TOCTOU, issue #779). limited adds the hint
-// that stops the statement at lockedCheckLimit, for the check that runs with
-// the table locked.
-func partitionShapeOf(ctx context.Context, q rowQuerier, dbName, partition string, limited bool) (partitionShape, error) {
+// was archived (the archive→drop TOCTOU, issue #779). A limit above zero
+// adds the hint that makes the server stop the statement after it, for the
+// check that runs with the table locked.
+func partitionShapeOf(ctx context.Context, q rowQuerier, dbName, partition string, limit time.Duration) (partitionShape, error) {
 	hint := ""
-	if limited {
-		hint = limitedSelectHint() + " "
+	if limit > 0 {
+		hint = limitedSelectHint(limit) + " "
 	}
 	stmt := fmt.Sprintf("SELECT %sCOUNT(*), COALESCE(MAX(event_id), 0) FROM `%s`.`binlog_events` PARTITION (`%s`)", hint, dbName, partition)
 	var p partitionShape
@@ -1147,10 +1169,11 @@ func dropPartitions(ctx context.Context, db *sql.DB, dbName string, names []stri
 // retry. Like dropPartitions, it records the drop first and asks held before
 // the record and before every attempt.
 //
-// An index account without the privilege to lock the table gets the drop as
-// it ran before the lock existed: unchanged on the pool before each retry and
-// a plain ALTER, with a warning that says what that leaves open. Refusing to
-// drop instead would let the index grow until its disk fills.
+// An index server that refuses the lock (most often: the index account
+// lacks the LOCK TABLES privilege) gets the drop as it ran before the lock
+// existed: unchanged on the pool before each retry and a plain ALTER, with a
+// warning that says what that leaves open. Refusing to drop instead would let
+// the index grow until its disk fills.
 func dropArchivedPartition(ctx context.Context, db *sql.DB, dbName, name string, held func(context.Context) error, unchanged func(context.Context, rowQuerier, bool) error) error {
 	if held != nil {
 		if err := held(ctx); err != nil {
@@ -1172,10 +1195,10 @@ func dropArchivedPartition(ctx context.Context, db *sql.DB, dbName, name string,
 	err := dropUnderTableLock(ctx, db, dbName, q, stillSafe, func(ctx context.Context, conn *sql.Conn) error {
 		return unchanged(ctx, conn, true)
 	})
-	if !errors.Is(err, errNoLockTables) {
+	if !errors.Is(err, errTableLockRefused) {
 		return err
 	}
-	slog.Warn("rotation: the index account may not lock binlog_events, so the drop of an archived partition runs without its last check and the drop being one step; a row written into the partition between them is dropped without being in the archive. Grant it with GRANT LOCK TABLES ON <index database>.* TO <index account>",
+	slog.Warn("rotation: the index server refused to lock binlog_events, so the last check of an archived partition and its drop are two steps; a row written into the partition between them is dropped without being in the archive. If the index account lacks the privilege, grant it with GRANT LOCK TABLES ON <index database>.* TO <index account>",
 		"db", dbName, "partition", name, "error", err)
 	if err := stillSafe(ctx); err != nil {
 		return err

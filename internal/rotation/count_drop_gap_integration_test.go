@@ -3,7 +3,6 @@
 package rotation
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -120,6 +119,7 @@ func TestPerform_transactionCommittingWhileTheDropWaitsIsNotDropped(t *testing.T
 // the lock is taken.
 func TestPerform_rowWrittenBetweenTheCountAndTheDropIsNotDropped(t *testing.T) {
 	db, dbName, name, at, opts := archivedRotationTable(t)
+	opts.Format = "text"
 	var hookErr error
 	beforeTableLock = func() { hookErr = insertLateRow(db, dbName, at, "2") }
 	t.Cleanup(func() { beforeTableLock = nil })
@@ -184,7 +184,7 @@ func TestPerform_unchangedArchivedPartitionIsDroppedUnderTheLock(t *testing.T) {
 // what that leaves open.
 func TestPerform_accountWithoutLockTablesStillDropsAndIsWarned(t *testing.T) {
 	root, dbName, name, _, opts := archivedRotationTable(t)
-	user := "rotgap_nolock_" + fmt.Sprint(time.Now().UnixNano()%1_000_000)
+	user := fmt.Sprintf("rot_nolock_%d", time.Now().UnixNano()%1_000_000)
 	testutil.MustExec(t, root, "CREATE USER '"+user+"'@'%' IDENTIFIED BY 'nolock-pw'")
 	t.Cleanup(func() { _, _ = root.Exec("DROP USER '" + user + "'@'%'") })
 	testutil.MustExec(t, root, "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX ON `"+dbName+"`.* TO '"+user+"'@'%'")
@@ -202,15 +202,12 @@ func TestPerform_accountWithoutLockTablesStillDropsAndIsWarned(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if _, err := db.Exec("LOCK TABLES `" + dbName + "`.`binlog_events` WRITE"); err == nil || !isAccessDenied(err) {
-		t.Fatalf("LOCK TABLES as the restricted account: %v, want access denied", err)
+	var me *mysql.MySQLError
+	if _, err := db.Exec("LOCK TABLES `" + dbName + "`.`binlog_events` WRITE"); !errors.As(err, &me) || me.Number != 1044 {
+		t.Fatalf("LOCK TABLES as the restricted account: %v, want access denied (1044)", err)
 	}
 
-	var logs bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-
+	logs := captureSlog(t)
 	res, err := Perform(context.Background(), db, dbName, opts)
 	if err != nil {
 		t.Fatalf("Perform as an account without LOCK TABLES: %v, want no error", err)
@@ -221,42 +218,72 @@ func TestPerform_accountWithoutLockTablesStillDropsAndIsWarned(t *testing.T) {
 	if got := partitionList(t, root, dbName); strings.Contains(got, name) {
 		t.Errorf("partitions = %s, want %s dropped", got, name)
 	}
-	t.Logf("log:\n%s", logs.String())
-	if !strings.Contains(logs.String(), "GRANT LOCK TABLES ON <index database>.* TO <index account>") {
-		t.Errorf("log does not tell the operator what to grant:\n%s", logs.String())
+	const advice = "grant it with GRANT LOCK TABLES ON <index database>.* TO <index account>"
+	if logs.count(slog.LevelWarn, advice) != 1 {
+		t.Errorf("want one warning telling the operator what to grant")
 	}
-	for line := range strings.SplitSeq(logs.String(), "\n") {
-		if strings.Contains(line, "may not lock") && strings.Contains(line, "MySQL") {
-			t.Errorf("the warning names MySQL, which a PostgreSQL user must not see: %s", line)
+	logs.mu.Lock()
+	for _, r := range logs.records {
+		if strings.Contains(r.Message, advice) {
+			t.Logf("level=%s msg=%q", r.Level, r.Message)
+			if strings.Contains(r.Message, "MySQL") {
+				t.Errorf("the warning names MySQL, which a PostgreSQL user must not see: %s", r.Message)
+			}
 		}
 	}
+	logs.mu.Unlock()
 }
 
 // The check made with the table locked holds up every write to it, so the
-// server stops it at lockedCheckLimit, and the drop waits for the next cycle
-// with the archive kept: it was not found stale.
-func TestDropArchivedPartition_slowLockedCheckWaitsForTheNextCycle(t *testing.T) {
-	db, dbName, name, _, _ := archivedRotationTable(t)
+// server stops it at its bound. Only that partition waits for the next
+// cycle, with its archive kept (it was not found stale); the partitions
+// after it are dropped and future partitions are added, as in any cycle.
+func TestPerform_slowLockedCountDefersOnlyThatPartition(t *testing.T) {
+	db, dbName := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+	big := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Hour)
+	small := big.Add(time.Hour)
+	testutil.SetupPartitionedTable(t, db, dbName, []time.Time{big, small})
+	testutil.InsertEvent(t, db, "binlog.000001", 100, 200, big.Add(30*time.Minute).Format("2006-01-02 15:04:05"), nil, "testdb", "users", 1, "1", nil, nil, []byte(`{"id":1}`))
 	// Enough rows that counting them takes more than a millisecond.
 	for range 17 {
 		testutil.MustExec(t, db, "INSERT INTO `"+dbName+"`.binlog_events (binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values) SELECT binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values FROM `"+dbName+"`.binlog_events")
 	}
-	old := lockedCheckLimit
-	lockedCheckLimit = time.Millisecond
-	t.Cleanup(func() { lockedCheckLimit = old })
+	testutil.InsertEvent(t, db, "binlog.000001", 300, 400, small.Add(30*time.Minute).Format("2006-01-02 15:04:05"), nil, "testdb", "users", 1, "2", nil, nil, []byte(`{"id":2}`))
+	// A 1 ms bound for the big partition's locked count only (the oldest is
+	// dropped first): the small one's must not be stopped by chance.
+	floor, ceiling := lockedCheckFloor, lockedCheckCeiling
+	locks := 0
+	beforeTableLock = func() {
+		locks++
+		if locks == 1 {
+			lockedCheckFloor, lockedCheckCeiling = time.Millisecond, time.Millisecond
+		} else {
+			lockedCheckFloor, lockedCheckCeiling = floor, ceiling
+		}
+	}
+	t.Cleanup(func() { beforeTableLock, lockedCheckFloor, lockedCheckCeiling = nil, floor, ceiling })
 
-	unchanged := func(ctx context.Context, q rowQuerier, limited bool) error {
-		_, err := partitionShapeOf(ctx, q, dbName, name, limited)
-		return err
+	bigName, smallName := big.Format("p_2006010215"), small.Format("p_2006010215")
+	opts := Options{RetainDur: 24 * time.Hour, ArchiveDir: t.TempDir(), BintrailID: "test-uuid-slow",
+		ArchiveCompression: "zstd", Format: "text", AddFuture: 3, NoReplace: true}
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v, want no error", err)
 	}
-	start := time.Now()
-	err := dropArchivedPartition(context.Background(), db, dbName, name, nil, unchanged)
-	if !errors.Is(err, errTableBusy) || !errors.Is(err, errLockedCheckTooSlow) {
-		t.Fatalf("err = %v, want errTableBusy and errLockedCheckTooSlow", err)
+	if locks != 2 {
+		t.Errorf("the table was locked %d time(s), want once per partition", locks)
 	}
-	t.Logf("gave up after %s: %v", time.Since(start), err)
-	if got := partitionList(t, db, dbName); !strings.Contains(got, name) {
-		t.Fatalf("partitions = %s, want %s still there", got, name)
+	if res.Dropped != 1 || res.Deferred != 1 || res.AddSkipped != 0 || res.Added == 0 {
+		t.Errorf("cycle = %+v, want the small partition dropped, the big one deferred, and future partitions added", res)
+	}
+	got := partitionList(t, db, dbName)
+	if !strings.Contains(got, bigName) || strings.Contains(got, smallName) {
+		t.Fatalf("partitions = %s, want %s kept and %s dropped", got, bigName, smallName)
+	}
+	var rows sql.NullInt64
+	if err := db.QueryRow("SELECT row_count FROM archive_state WHERE partition_name = ?", bigName).Scan(&rows); err != nil || rows.Int64 != 1<<17 {
+		t.Errorf("archive of %s: row_count = %v (%v), want it kept with %d rows", bigName, rows, err, 1<<17)
 	}
 }
 

@@ -119,19 +119,38 @@ func discardConn(conn *sql.Conn) {
 	_ = conn.Close()
 }
 
-// lockedCheckLimit bounds the check that runs while dropUnderTableLock holds
-// binlog_events: every write to the table, capture's included, waits for it.
-// The server stops the statement at this limit (a cancelled context would
-// only close the socket, and the server would finish the statement with the
-// lock still held). A variable so a test can shorten it.
-var lockedCheckLimit = 10 * time.Second
+// The check that runs while dropUnderTableLock holds binlog_events is bounded:
+// every write to the table, capture's included, waits for it. The server stops
+// the statement at the bound (a cancelled context would only close the
+// socket, and the server would finish the statement with the lock still
+// held). The bound is twice what the same check took just before without the
+// lock, and at least lockedCheckFloor and at most lockedCheckCeiling: a
+// partition too large to count in lockedCheckFloor is still dropped, and no
+// count holds capture up for more than lockedCheckCeiling. Variables so a
+// test can shorten them.
+var (
+	lockedCheckFloor   = 10 * time.Second
+	lockedCheckCeiling = 60 * time.Second
+)
 
-// errLockedCheckTooSlow: the check that runs with the table locked passed
-// lockedCheckLimit. Nothing was dropped.
+// lockedCheckLimit is the bound for a check whose unlocked run took took.
+// Whole seconds from one second up, so the bound reads plainly where it is
+// printed.
+func lockedCheckLimit(took time.Duration) time.Duration {
+	limit := min(max(2*took, lockedCheckFloor), lockedCheckCeiling)
+	if limit >= time.Second {
+		limit = limit.Round(time.Second)
+	}
+	return limit
+}
+
+// errLockedCheckTooSlow: the check that runs with the table locked passed its
+// bound. Nothing was dropped.
 var errLockedCheckTooSlow = errors.New("the last check before the drop took too long with the table locked")
 
-// errNoLockTables: the index account may not lock binlog_events.
-var errNoLockTables = errors.New("the index account is not allowed to lock binlog_events (LOCK TABLES privilege)")
+// errTableLockRefused: the index server refused to lock binlog_events, most
+// often because the index account lacks the LOCK TABLES privilege.
+var errTableLockRefused = errors.New("the index server refused to lock binlog_events")
 
 // dropUnderTableLock runs q, an ALTER of binlog_events in database dbName,
 // right after check approves the table, with no write to the table possible
@@ -147,13 +166,12 @@ var errNoLockTables = errors.New("the index account is not allowed to lock binlo
 //
 // The lock is asked for like an ALTER (ddlLockWait, ddlLockAttempts, and
 // stillSafe before each retry). While it is held, writes to the table wait
-// for check and q, so check must be quick: it is cut at lockedCheckLimit
-// when it uses limitedSelectHint, and that ends the attempts with
-// errLockedCheckTooSlow (wrapped in errTableBusy, so the drop waits for the
-// next cycle like one that found the table in use).
+// for check and q, so check must be quick: a check that the server stops at
+// its bound (see lockedCheckLimit) ends the attempts with
+// errLockedCheckTooSlow, and nothing is dropped.
 //
-// An account without the privilege to lock the table gets errNoLockTables
-// before anything is changed.
+// Any refusal of the lock by the server other than a lock wait timeout ends
+// with errTableLockRefused before anything is changed.
 func dropUnderTableLock(ctx context.Context, db *sql.DB, dbName, q string, stillSafe func(context.Context) error, check func(context.Context, *sql.Conn) error) error {
 	return retryOnLockWait(ctx, db, stillSafe, func() error {
 		conn, err := lockWaitConn(ctx, db)
@@ -165,14 +183,15 @@ func dropUnderTableLock(ctx context.Context, db *sql.DB, dbName, q string, still
 			beforeTableLock()
 		}
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("LOCK TABLES `%s`.`binlog_events` WRITE", dbName)); err != nil {
-			if isAccessDenied(err) {
-				return fmt.Errorf("%w: %v", errNoLockTables, err)
+			var me *mysql.MySQLError
+			if errors.As(err, &me) && !isLockWaitTimeout(err) {
+				return fmt.Errorf("%w: %v", errTableLockRefused, err)
 			}
 			return err
 		}
 		if err := check(ctx, conn); err != nil {
 			if isQueryTimeout(err) {
-				return fmt.Errorf("%w: %w (%s)", errTableBusy, errLockedCheckTooSlow, lockedCheckLimit)
+				return fmt.Errorf("%w: %v", errLockedCheckTooSlow, err)
 			}
 			return err
 		}
@@ -189,10 +208,10 @@ func dropUnderTableLock(ctx context.Context, db *sql.DB, dbName, q string, still
 // without the lock and the one made with it. Nil in production.
 var beforeTableLock func()
 
-// limitedSelectHint is the hint that makes the server stop a SELECT at
-// lockedCheckLimit. It goes right after the SELECT keyword.
-func limitedSelectHint() string {
-	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) */", max(1, lockedCheckLimit.Milliseconds()))
+// limitedSelectHint is the hint that makes the server stop a SELECT after
+// limit. It goes right after the SELECT keyword.
+func limitedSelectHint(limit time.Duration) string {
+	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) */", max(1, limit.Milliseconds()))
 }
 
 // isQueryTimeout reports whether err is the server stopping a SELECT at its
@@ -202,47 +221,4 @@ func limitedSelectHint() string {
 func isQueryTimeout(err error) bool {
 	var me *mysql.MySQLError
 	return errors.As(err, &me) && (me.Number == 3024 || me.Number == 1317)
-}
-
-// isAccessDenied reports whether err is the server refusing a statement for
-// lack of a privilege: 1044 for a database, 1142 for a table, 1227 for a
-// global one.
-func isAccessDenied(err error) bool {
-	var me *mysql.MySQLError
-	if !errors.As(err, &me) {
-		return false
-	}
-	switch me.Number {
-	case 1044, 1142, 1227:
-		return true
-	}
-	return false
-}
-
-// isLockWaitTimeout reports whether err is MySQL's 1205, which is what a
-// statement gets when lock_wait_timeout ends its wait for a metadata lock.
-func isLockWaitTimeout(err error) bool {
-	var me *mysql.MySQLError
-	return errors.As(err, &me) && me.Number == 1205
-}
-
-// typeIndexBuildNote names an idx_type_lookup build the server is running on
-// this index, the one cause of a busy table that lasts for minutes on
-// purpose: the online build holds binlog_events for its whole run, so every
-// rotation statement meanwhile gives up. "" when there is none, or when it
-// cannot tell (the busy error stands on its own).
-func typeIndexBuildNote(ctx context.Context, db *sql.DB) string {
-	id, secs, found, err := indexer.TypeIndexBuildRunning(ctx, db)
-	if err != nil || !found {
-		return ""
-	}
-	note := fmt.Sprintf("; the online build of index %s (thread %d, running for %s) holds the table, and rotation resumes after it",
-		indexer.TypeIndexName, id, time.Duration(secs)*time.Second)
-	var hours sql.NullInt64
-	if err := db.QueryRowContext(ctx, `SELECT FLOOR((MAX(CAST(PARTITION_DESCRIPTION AS SIGNED)) - TO_SECONDS(UTC_TIMESTAMP())) / 3600)
-		FROM information_schema.PARTITIONS
-		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'binlog_events' AND PARTITION_DESCRIPTION <> 'MAXVALUE'`).Scan(&hours); err == nil && hours.Valid {
-		note += fmt.Sprintf("; the partitions ahead cover about %d more hour(s) before rows land in p_future", max(hours.Int64, 0))
-	}
-	return note
 }

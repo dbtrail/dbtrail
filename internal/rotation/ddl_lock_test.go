@@ -28,35 +28,47 @@ func TestIsLockWaitTimeout(t *testing.T) {
 	}
 }
 
-func TestIsQueryTimeoutAndAccessDenied(t *testing.T) {
+func TestIsQueryTimeout(t *testing.T) {
 	timeout := &mysql.MySQLError{Number: 3024, Message: "Query execution was interrupted, maximum statement execution time exceeded"}
 	for name, c := range map[string]struct {
-		err             error
-		timeout, denied bool
+		err  error
+		want bool
 	}{
-		"3024":              {timeout, true, false},
-		"3024 wrapped":      {fmt.Errorf("count: %w", timeout), true, false},
-		"1317 interrupted":  {&mysql.MySQLError{Number: 1317, Message: "Query execution was interrupted"}, true, false},
-		"1044 database":     {&mysql.MySQLError{Number: 1044}, false, true},
-		"1142 table":        {fmt.Errorf("lock: %w", &mysql.MySQLError{Number: 1142}), false, true},
-		"1227 global":       {&mysql.MySQLError{Number: 1227}, false, true},
-		"1205 is neither":   {&mysql.MySQLError{Number: 1205}, false, false},
-		"1045 login is not": {&mysql.MySQLError{Number: 1045}, false, false},
-		"not a MySQL error": {errors.New("Access denied"), false, false},
-		"nil":               {nil, false, false},
+		"3024":              {timeout, true},
+		"3024 wrapped":      {fmt.Errorf("count: %w", timeout), true},
+		"1317 interrupted":  {&mysql.MySQLError{Number: 1317, Message: "Query execution was interrupted"}, true},
+		"1205 is not":       {&mysql.MySQLError{Number: 1205}, false},
+		"1044 is not":       {&mysql.MySQLError{Number: 1044}, false},
+		"not a MySQL error": {errors.New("Query execution was interrupted"), false},
+		"nil":               {nil, false},
 	} {
-		if got := isQueryTimeout(c.err); got != c.timeout {
-			t.Errorf("%s: isQueryTimeout = %v, want %v", name, got, c.timeout)
+		if got := isQueryTimeout(c.err); got != c.want {
+			t.Errorf("%s: isQueryTimeout = %v, want %v", name, got, c.want)
 		}
-		if got := isAccessDenied(c.err); got != c.denied {
-			t.Errorf("%s: isAccessDenied = %v, want %v", name, got, c.denied)
+	}
+}
+
+// The bound of the count made with the table locked: twice the unlocked
+// count, between the floor and the ceiling, in whole seconds.
+func TestLockedCheckLimit(t *testing.T) {
+	for _, c := range []struct {
+		took, want time.Duration
+	}{
+		{0, 10 * time.Second},
+		{250 * time.Millisecond, 10 * time.Second},
+		{5 * time.Second, 10 * time.Second},
+		{6200 * time.Millisecond, 12 * time.Second},
+		{29 * time.Second, 58 * time.Second},
+		{31 * time.Second, 60 * time.Second},
+		{10 * time.Minute, 60 * time.Second},
+	} {
+		if got := lockedCheckLimit(c.took); got != c.want {
+			t.Errorf("unlocked count took %s: limit = %s, want %s", c.took, got, c.want)
 		}
 	}
 }
 
 func TestLimitedSelectHint(t *testing.T) {
-	old := lockedCheckLimit
-	t.Cleanup(func() { lockedCheckLimit = old })
 	for _, c := range []struct {
 		limit time.Duration
 		want  string
@@ -66,8 +78,7 @@ func TestLimitedSelectHint(t *testing.T) {
 		// 0 would mean no limit to the server: never sent.
 		{0, "/*+ MAX_EXECUTION_TIME(1) */"},
 	} {
-		lockedCheckLimit = c.limit
-		if got := limitedSelectHint(); got != c.want {
+		if got := limitedSelectHint(c.limit); got != c.want {
 			t.Errorf("limit %s: hint = %q, want %q", c.limit, got, c.want)
 		}
 	}
