@@ -120,3 +120,20 @@ func TestDivMacros_overColumnsAndRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestDivMacros_probeNullType(t *testing.T) {
+	f := newCopyFixture(t)
+	r := newTestRunner(t, testLimits())
+	for _, stmt := range []string{
+		"SELECT typeof(_bintrail_div_shown(7, 0)), typeof(_bintrail_div(7, 0)), _bintrail_div_shown(7, 0)",
+		"SELECT _bintrail_div_shown(id, 0), typeof(_bintrail_div_shown(id, 0)) FROM shop.orders",
+		"SELECT _bintrail_div_shown(id, z) FROM (SELECT id, 0 AS z FROM shop.orders) t",
+		"SELECT CAST(NULL AS DECIMAL(38,4))",
+		"SELECT round(CAST(NULL AS DECIMAL(38,9)), 4)",
+	} {
+		job := f.job(stmt)
+		job.Session = Session{MySQLClock: true}
+		res, err := r.Run(context.Background(), job)
+		t.Logf("%s\n  cols=%v rows=%v err=%v", stmt, res.Columns, res.Rows, err)
+	}
+}
