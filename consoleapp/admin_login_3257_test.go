@@ -365,3 +365,30 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestAdminNotByChangeUser: a connection cannot change its user to the
+// console's login: that login is checked by the console on a new connection
+// only.
+func TestAdminNotByChangeUser(t *testing.T) {
+	srv, _ := adminConsole(t, "admin", "Adm1n-pass", "shop")
+	creds := flashbackCreds{srv: srv, admin: newAdminLogin(srv, "http://127.0.0.1:1")}
+	if _, found, _ := changeUserCredential(creds, 0, "admin"); found {
+		t.Error("COM_CHANGE_USER to the console's login was offered a credential")
+	}
+}
+
+// TestRouterPortOpensForTheAdmin: with the MySQL port turned off, the router
+// listens only when the console's login can log in (#3257).
+func TestRouterPortOpensForTheAdmin(t *testing.T) {
+	srv, _ := adminConsole(t, "admin", "Adm1n-pass", "shop")
+	if (&routerPort{srv: srv}).open() {
+		t.Error("the port is off and no admin login, and the router listens")
+	}
+	if !(&routerPort{srv: srv, cfg: flashbackConfig{Admin: newAdminLogin(srv, "http://127.0.0.1:1")}}).open() {
+		t.Error("the port is off with the admin login ready, and the router does not listen")
+	}
+	none, _ := adminConsole(t, "shop", "Adm1n-pass", "shop") // a colliding login is not ready
+	if (&routerPort{srv: none, cfg: flashbackConfig{Admin: newAdminLogin(none, "http://127.0.0.1:1")}}).open() {
+		t.Error("the console login cannot log in, and the router listens")
+	}
+}

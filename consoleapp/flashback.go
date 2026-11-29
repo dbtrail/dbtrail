@@ -452,15 +452,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 		// The epoch before the credential, and one reading for the
 		// credential and the server a login password opens: the handshake's
 		// rule (connCreds, bindFlashbackHandler).
-		epoch := srv.LoginEpoch()
-		lc := &connCreds{AuthenticationHandler: creds}
-		cred, found, _ := lc.GetCredential(user)
-		if lc.loginServer == console.AdminLoginKey {
-			// The console's login is checked by the console, on a new
-			// connection only: a change of user does not go through that.
-			return server.Credential{}, false, nil
-		}
-		return cred, found, changeTicket{loginServer: lc.loginServer, epoch: epoch}
+		return changeUserCredential(creds, srv.LoginEpoch(), user)
 	}
 	proxy.rebind = func(user, schema string, t changeTicket) error {
 		proxy.untrack()
@@ -1761,4 +1753,18 @@ func (c *flashbackControl) boundAddr() net.Addr {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.bound
+}
+
+// changeUserCredential is the credential a COM_CHANGE_USER to user is checked
+// against, with the ticket its binding uses: the handshake's rule
+// (connCreds, bindFlashbackHandler), epoch read before the credential. The
+// web console's login is never one (#3257): the console checks it, on a new
+// connection only, and a change of user does not go through that check.
+func changeUserCredential(creds server.AuthenticationHandler, epoch uint64, user string) (server.Credential, bool, any) {
+	lc := &connCreds{AuthenticationHandler: creds}
+	cred, found, _ := lc.GetCredential(user)
+	if lc.loginServer == console.AdminLoginKey {
+		return server.Credential{}, false, nil
+	}
+	return cred, found, changeTicket{loginServer: lc.loginServer, epoch: epoch}
 }
