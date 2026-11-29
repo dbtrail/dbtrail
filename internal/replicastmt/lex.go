@@ -81,6 +81,16 @@ func isWordByte(c byte) bool {
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
+// wordAt reports whether text[j] goes on a word. A lone 0xA0 (latin1's
+// no-break space, which MySQL reads as white space) ends one; 0xA0 after a
+// byte above 0x7f is the second byte of a UTF-8 letter (à is C3 A0).
+func wordAt(text string, j int) bool {
+	if text[j] == 0xa0 && (j == 0 || text[j-1] < 0x80) {
+		return false
+	}
+	return isWordByte(text[j])
+}
+
 // lex splits text into tokens under one reading. It stops at the first
 // construct that never closes and reports it in state; the tokens before it
 // are kept, since a server running a multi-statement text has run the
@@ -178,10 +188,10 @@ func lex(text string, o lexOptions) lexResult {
 					j++
 				}
 			}
-			if j < n && isWordByte(text[j]) {
+			if j < n && wordAt(text, j) {
 				// 1e5, 0x0C, 3abc: not a plain number; one word, which no
 				// replication grammar accepts where a number goes.
-				for j < n && isWordByte(text[j]) {
+				for j < n && wordAt(text, j) {
 					j++
 				}
 				r.toks = append(r.toks, token{tokWord, strings.ToLower(text[i:j])})
@@ -191,7 +201,7 @@ func lex(text string, o lexOptions) lexResult {
 			i = j
 		case isWordByte(c):
 			j := i
-			for j < n && isWordByte(text[j]) {
+			for j < n && wordAt(text, j) {
 				j++
 			}
 			r.toks = append(r.toks, token{tokWord, strings.ToLower(text[i:j])})
