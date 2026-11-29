@@ -38,6 +38,13 @@ type pgTableInput struct {
 	baselinePath  string
 	snapshotTime  time.Time
 	bmeta         baseline.DumpMetadata
+	// rowByRow: the table is written row by row by the merge, never as its
+	// file and a pair. Set for a run from the file's floor after the chain
+	// beside the file turned out to hold a key twice, or a key it deletes
+	// (pgChainKeysError):
+	// a pair written again would be found the same way the one that missed
+	// a row was.
+	rowByRow bool
 }
 
 // reconstructPGTable is ReconstructTable for a PostgreSQL table in Parquet
@@ -104,6 +111,7 @@ func reconstructPGTable(ctx context.Context, cfg FullTableConfig, p pgTableInput
 			}
 			slog.Info("the table delta beside the previous file is not continued by this update; the changes are read again from where the file starts",
 				"schema", p.schema, "table", p.table, "baseline", p.baselinePath, "reason", declined)
+			p.rowByRow = prev.duplicateKeys
 		}
 	}
 	out, _, err := reconstructPGTableWindow(ctx, cfg, p, rep, start, nil)
@@ -431,7 +439,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if left, n := fold.pgResidualToast(1); n > 0 {
 		return nil, "", pgToastResidueErr(schema, table, left[0], n-1)
 	}
-	tryPair := fromPair == "" && pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap)
+	tryPair := fromPair == "" && !p.rowByRow && pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap)
 	foldPair := prev != nil && fromPair != "" && fold.Spill == nil && capGap == nil
 	if tryPair || foldPair {
 		written, perr := writePGPair(ctx, in, fold, rep, prev, fromPair, start)
@@ -464,11 +472,23 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			tmp = cfg.snapshotDir
 		}
 		materializeAt := time.Now()
-		merged, done, merr := materializePGBaseWithPair(ctx, p.baselinePath, prev, cfg.DuckDBTuning, tmp, cfg.SpaceCheck)
+		merged, done, merr := materializePGBaseWithPair(ctx, p.baselinePath, prev, pgKeyCheck{schema, table, pgKeyNames(pkCols)}, cfg.DuckDBTuning, tmp, cfg.SpaceCheck)
 		materialize := time.Since(materializeAt)
 		if merr != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, "", cerr
+			}
+			var bad *pgChainKeysError
+			if errors.As(merr, &bad) {
+				// The chain itself cannot be trusted (or could not be
+				// checked): the table is written row by row from its file
+				// and every change since it, with no pair
+				// (pgTableInput.rowByRow).
+				prev.duplicateKeys = true
+				slog.Warn("the delta beside a table's previous file holds some keys more than once, keeps rows it deletes, spells its keys unlike the file, or could not be checked; it is not used, and the table is written row by row from its file and every change since it. "+
+					"The snapshots published with this delta since the pair that went wrong may have shown rows too many or rows already deleted",
+					append(append([]any{"schema", schema, "table", table}, bad.logAttrs()...), "error", merr)...)
+				return nil, fmt.Sprintf("%s; and the file and its delta hold some keys wrongly: %v", fromPair, merr), nil
 			}
 			slog.Warn("a table could not be written from its previous file and the delta beside it; every change since the file is read instead",
 				"schema", schema, "table", table, "error", merr)

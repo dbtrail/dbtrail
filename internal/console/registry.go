@@ -392,6 +392,9 @@ type Registry struct {
 	// reservedUser, when set, is the port's monitor login username
 	// (Server.monitorUser): no server may be named it. Called under mu.
 	reservedUser func() string
+	// reservedLogin, when set, is the web console's login username, which
+	// the MySQL port takes for its admin connection (#3257).
+	reservedLogin func() string
 	// migration is what MigrateProcessBaselineLocation did at this start.
 	// Guarded by mu.
 	migration LocationMigration
@@ -1192,6 +1195,14 @@ func (r *Registry) setReservedUser(f func() string) {
 	r.mu.Unlock()
 }
 
+// setReservedLogin makes f the console login's username, which no server
+// may be named either. f is called under r.mu, so it must not take it.
+func (r *Registry) setReservedLogin(f func() string) {
+	r.mu.Lock()
+	r.reservedLogin = f
+	r.mu.Unlock()
+}
+
 // underLock runs f with the registry's lock held, over its entries: a change
 // elsewhere decided against them (the monitor login) cannot race a server
 // added or a login saved in between. f must not call the registry.
@@ -1223,6 +1234,11 @@ func (r *Registry) checkName(name, selfID string) error {
 	if r.reservedUser != nil && renamed {
 		if u := r.reservedUser(); u != "" && strings.EqualFold(u, name) {
 			return fmt.Errorf("%w: %q is the MySQL port's monitor login", ErrPortLoginConflict, name)
+		}
+	}
+	if r.reservedLogin != nil && renamed {
+		if u := r.reservedLogin(); u != "" && strings.EqualFold(u, name) {
+			return fmt.Errorf("%w: %q is the web console's login, which the MySQL port takes for its admin connection", ErrPortLoginConflict, name)
 		}
 	}
 	for _, e := range r.file.Servers {

@@ -35,6 +35,7 @@ var errReplicationDenied = gomysql.NewError(gomysql.ER_SPECIFIC_ACCESS_DENIED_ER
 const replicationDeniedText = "Access denied; you need (at least one of) the SUPER or REPLICATION_SLAVE_ADMIN privilege(s) for this operation. " +
 	"DBTrail's MySQL port does not send replication statements to your MySQL, and it refuses any statement whose text holds the words of one " +
 	"(CHANGE MASTER, CHANGE REPLICATION, START or STOP REPLICA or SLAVE, RESET REPLICA), a quoted value included. " +
+	"The web console's login may run them, over an encrypted connection, on a router given the web interface's address (BINTRAIL_ROUTER_CONSOLE_URL). " +
 	"Add, start and stop the databases DBTrail records in the web interface, or with bintrail-console server add, server start and server stop"
 
 // errUnreadSQL answers a PREPARE ... FROM a variable or an expression, and a

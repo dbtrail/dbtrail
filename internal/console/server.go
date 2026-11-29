@@ -1076,6 +1076,7 @@ func New(cfg Config) (*Server, error) {
 
 	if cfg.Registry != nil {
 		cfg.Registry.setReservedUser(s.monitorUser)
+		cfg.Registry.setReservedLogin(s.ConsoleLoginUser)
 	}
 	s.warnBootFamily()
 	s.mux = s.buildHandler()

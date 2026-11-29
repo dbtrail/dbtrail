@@ -97,6 +97,7 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.String("token", "", "Access token: one more password for the port, beside the one created in the web interface. It does not open the port: the port is open while the MySQL port is turned on in the web interface, and closed when it is turned off there. Env BINTRAIL_CONSOLE_TOKEN.")
 	f.String("servers-file", "", "Path to the server registry the web interface manages (default ~/.config/bintrail/console-servers.yaml). Read, never written. Env BINTRAIL_CONSOLE_SERVERS.")
 	f.String("auth-file", "", "Path to the web interface auth file, when it is not the default: only so a statement cannot read it through a copy directory that contains it. Env BINTRAIL_CONSOLE_AUTH.")
+	f.String("console-url", "", "Address of the web interface (bintrail-console watch), e.g. http://127.0.0.1:8090: given it, the web console's login may log in to the MySQL port, over an encrypted connection, to run replication statements (CHANGE REPLICATION SOURCE TO, START REPLICA, ...), also while the port is turned off. The router sends the password the client typed to the web interface's own login, so give an address on this machine, on a private network (the Docker Compose stack's http://bintrail:8090), or https. Empty: no login may run them. Env BINTRAIL_ROUTER_CONSOLE_URL.")
 	f.String("mcp-token-file", "", "Path to the managed MCP token file, when it is not the default: for the same reason as --auth-file. Env BINTRAIL_CONSOLE_MCP_TOKEN_FILE.")
 	f.String("sql-memory", "", "Memory each statement on the copy may use, e.g. 4GB; default 2GB, at least 512MB. Fewer statements run at once when each may use more, unless --concurrency sets the number. Unset, the memory saved in the web interface (Settings, MySQL clients) is used, read when the router starts: a change there takes effect when the router is restarted, since how many statements run at once was worked out from it. Env BINTRAIL_CONSOLE_SQL_MEMORY.")
 	f.String("concurrency", "", "How many statements run on the copy at once, 1 to 64, like innodb_thread_concurrency on a MySQL server. Empty or 0: worked out from the vCPUs and the memory this process may use (one statement per two vCPUs). A number above that is taken as said: each statement gets fewer threads, down to one, and the startup lines warn when the number can ask for more memory than there is. A higher number also divides the temporary disk statements may use past their memory into more shares, and keeps that many idle worker processes ready. The rest wait their turn. Env BINTRAIL_ROUTER_CONCURRENCY.")
@@ -114,12 +115,15 @@ func addRouterFlags(cmd *cobra.Command) {
 // routerSettings is what the router starts with, flags and environment
 // resolved.
 type routerSettings struct {
-	Listen         string
-	MetricsAddr    string
-	Token          string
-	ServersFile    string
-	AuthFile       string
-	MCPTokenFile   string
+	Listen       string
+	MetricsAddr  string
+	Token        string
+	ServersFile  string
+	AuthFile     string
+	MCPTokenFile string
+	// ConsoleURL is the web interface's address for the console login on the
+	// port (#3257), "" when none.
+	ConsoleURL     string
 	SQLMemory      string // "" = the default; else "<n>MiB"
 	SQLPortMaxRows int
 	// Concurrency is how many statements run on the copy at once as the
@@ -161,6 +165,10 @@ func routerSettingsFrom(cmd *cobra.Command) (routerSettings, error) {
 		ServersFile:  str("servers-file", "BINTRAIL_CONSOLE_SERVERS"),
 		AuthFile:     str("auth-file", "BINTRAIL_CONSOLE_AUTH"),
 		MCPTokenFile: str("mcp-token-file", "BINTRAIL_CONSOLE_MCP_TOKEN_FILE"),
+	}
+	var urlErr error
+	if st.ConsoleURL, urlErr = checkConsoleURL("BINTRAIL_ROUTER_CONSOLE_URL (--console-url)", str("console-url", "BINTRAIL_ROUTER_CONSOLE_URL")); urlErr != nil {
+		return st, urlErr
 	}
 	if st.ServersFile == "" {
 		st.ServersFile = console.DefaultRegistryPath()
@@ -740,7 +748,7 @@ func (p *routerPort) listening() string {
 // take, which there is only while the switch saved in the web interface is
 // on (console.Config.FlashbackFollowsSwitch).
 func (p *routerPort) open() bool {
-	return len(p.srv.FlashbackPasswords()) > 0
+	return len(p.srv.FlashbackPasswords()) > 0 || p.cfg.Admin.ready()
 }
 
 func (p *routerPort) serve(ctx context.Context) error {
@@ -1125,6 +1133,9 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	}
 
 	cfg := routerPortConfig(st, srv.FlashbackRoutingOn)
+	if st.ConsoleURL != "" {
+		cfg.Admin = newAdminLogin(srv, st.ConsoleURL)
+	}
 	_, statErr := os.Stat(st.ServersFile)
 	fmt.Fprint(os.Stderr, routerStartupLines(routerStartup{
 		Listen: st.Listen, Pool: pool, MemoryLimit: memoryLimit, MemoryFrom: memoryFrom, MemoryErr: savedErr, Cfg: cfg,
@@ -1138,6 +1149,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	}
 	fmt.Fprint(os.Stderr, routerFreshnessLine(console.SQLModeSetting()))
 	fmt.Fprint(os.Stderr, routerFreshServersLine(srv.FreshServerNames(), pool.Workers, pool.FreshWorkers))
+	fmt.Fprint(os.Stderr, routerAdminLine(st.ConsoleURL))
 	fmt.Fprint(os.Stderr, awsKeysLine)
 	port := &routerPort{srv: srv, addr: st.Listen, cfg: cfg, poll: console.DefaultFollowInterval, out: os.Stderr}
 	return port.serve(ctx)

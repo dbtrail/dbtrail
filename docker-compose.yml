@@ -680,8 +680,10 @@ services:
     extra_hosts:
       - "host.docker.internal:${HOST_GATEWAY:-host-gateway}"
     command: ["router"]
-    # On the host loopback. Nothing listens behind it until the MySQL port is
-    # turned on in the web interface. For another machine, open a tunnel, or
+    # On the host loopback. Until the MySQL port is turned on in the web
+    # interface, only the web console's login can log in behind it, over an
+    # encrypted connection, to run replication statements (CHANGE REPLICATION
+    # SOURCE TO, START REPLICA, ...); every other login is refused. For another machine, open a tunnel, or
     # widen to "3309:3309" behind a firewall: the port's password reads every
     # server. If 3309 is taken on this machine, delete the whole `ports:` line
     # below (install.sh does it for you). It is one line on purpose: a
@@ -711,6 +713,11 @@ services:
       BINTRAIL_S3_ENDPOINT: ${BINTRAIL_S3_ENDPOINT:-}
       BINTRAIL_S3_PATH_STYLE: ${BINTRAIL_S3_PATH_STYLE:-}
       BINTRAIL_CONSOLE_TOKEN: ${CONSOLE_TOKEN:-}
+      # Where the web interface answers inside the stack, so the web console's
+      # login can log in to the MySQL port to run replication statements: the
+      # router checks its password there. ROUTER_CONSOLE_URL= (empty) in .env
+      # leaves nobody able to run them.
+      BINTRAIL_ROUTER_CONSOLE_URL: ${ROUTER_CONSOLE_URL-http://bintrail:8090}
       # The same three paths the `bintrail` service is given: the servers it
       # routes for, and the two files a statement must never read through a
       # copy directory that contains them.
