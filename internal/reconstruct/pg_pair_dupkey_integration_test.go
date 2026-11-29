@@ -143,9 +143,13 @@ func pgPairFoldFaultEarlierPair(t *testing.T, del bool) {
 	}
 	reconstruct.SetPGTableDeltas(t, true)
 	reconstruct.LosePGPositionOnce(t, "1")
+	// Published unchecked but marked checked: only the fold's and the slow
+	// path's own checks are left to find it.
+	reconstruct.SkipPGPairCheckKeepMark(t)
 	if _, _, _, err := f.run(r.on, pgRun{at: at1, carry: true, chainFloor: f.base}); err != nil {
 		t.Fatal(err)
 	}
+	reconstruct.WithoutPGPairCheckOff(t)
 	if r.pairs(at1) != 1 {
 		t.Fatalf("%d pairs after the first update; want the pair that missed a row", r.pairs(at1))
 	}

@@ -1823,6 +1823,7 @@ func dirExists(path string) bool {
 func foldRunCounts(rec console.BaselineRunRecord, tables, refused int, reuse reuseTally) console.BaselineRunRecord {
 	rec.Tables, rec.Refused = tables, refused
 	rec.Carried, rec.CarriedCopied = reuse.reused, reuse.copied
+	rec.ChainFaults = reuse.chainFaults
 	return rec
 }
 
@@ -1888,6 +1889,7 @@ func applyFoldStatus(st *console.BaselineStatus, tables, refused int, reuse reus
 	st.RefusedTables, st.RefusedTablesOmitted = refusedTablesIn(err)
 	st.Carried = reuse.reused
 	st.CarriedCopied = reuse.copied
+	st.ChainFaults = reuse.chainFaults
 	// Set on BOTH branches, never left from a previous run: this is what the
 	// scheduled watcher reads to decide whether a full backup is still owed,
 	// and a stale true there is a skipped backup.
@@ -2104,6 +2106,9 @@ func refreshFoldConfig(req refreshRequest, at time.Time, tableList []string) rec
 type reuseTally struct {
 	reused int
 	copied int
+	// chainFaults counts the tables written row by row because the delta
+	// beside their file held keys wrongly or could not be checked.
+	chainFaults int
 	// The four below are the fold's measured cost, carried on the same value
 	// because it already travels from the per-table reports to the call site
 	// that reports the run, and they are what the overrun warning names
@@ -2145,6 +2150,9 @@ func countReuse(reports []*reconstruct.TableReport) (tally reuseTally) {
 			continue
 		}
 		tally.pg = tally.pg || rep.PG
+		if rep.PGChainFault != "" {
+			tally.chainFaults++
+		}
 		if rep.CarriedForward {
 			tally.reused++
 			if !rep.CarriedByLink {

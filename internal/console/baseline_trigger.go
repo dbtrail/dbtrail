@@ -264,6 +264,8 @@ type BaselineStatus struct {
 	// without it a run that reused every file and a run that rewrote every
 	// file report identically.
 	Carried int `json:"carried,omitempty"`
+	// ChainFaults: see BaselineRunRecord.ChainFaults.
+	ChainFaults int `json:"chain_faults,omitempty"`
 	// CarriedCopied narrows Carried to the reuses that fell back to a full
 	// byte copy (no hard link, so no disk saved). Without the split the UI
 	// confirmed a disk saving the daemon log denied (#1578).

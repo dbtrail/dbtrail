@@ -230,7 +230,11 @@ func TestReconstructTables_PGPairFoldFaultsKeyDeclaredOutOfOrder(t *testing.T) {
 				change(0x700, 12*time.Minute)
 				r.run(r.off, at1, false)
 				reconstruct.LosePGPositionOnce(t, "2|19")
+				// Published unchecked but marked checked: only the fold's
+				// and the slow path's own checks are left to find it.
+				reconstruct.SkipPGPairCheckKeepMark(t)
 				r.run(r.on, at1, true)
+				reconstruct.WithoutPGPairCheckOff(t)
 				if r.pairs(r.on, at1) != 1 {
 					t.Fatalf("%d pairs after the first update; want the one that missed a row", r.pairs(r.on, at1))
 				}
@@ -281,5 +285,37 @@ func TestReconstructTables_PGPairFoldFaultsKeyDeclaredOutOfOrder(t *testing.T) {
 				t.Fatalf("%d folds by the engine; want none and a warning with %s:\n%s", *folds, want, line)
 			}
 		})
+	}
+}
+
+// A chain beside public.kv's file from a build before the check of each
+// pair, sound, is checked once when it is read, with the key built in the
+// table's order (a, b) though it is declared (b, a): carried as it is at the
+// updates after, checked once, and no warning.
+func TestReconstructTables_PGUnmarkedChainKeyDeclaredOutOfOrder(t *testing.T) {
+	checks := reconstruct.CountPGChainChecks(t)
+	r := newKVRig(t)
+	r.event(0x700, 12*time.Minute, 2, "2", "19", s("changed"))
+	reconstruct.WithoutPGPairCheck(t)
+	at1 := r.f.at(14 * time.Minute)
+	if _, got := r.update(at1); r.pairs(r.on, at1) != 1 || got["2|19"] != "changed" {
+		t.Fatalf("%d pairs, 2|19=%q; want the unmarked pair", r.pairs(r.on, at1), got["2|19"])
+	}
+	reconstruct.WithoutPGPairCheckOff(t)
+	logs := dupLogs(t)
+	for _, at := range []time.Time{r.f.at(16 * time.Minute), r.f.at(18 * time.Minute)} {
+		rep, _ := r.update(at)
+		if !rep.CarriedForward || r.pairs(r.on, at) != 1 {
+			t.Fatalf("carried %v, %d pairs; want the file and its pair carried", rep.CarriedForward, r.pairs(r.on, at))
+		}
+	}
+	if *checks != 1 {
+		t.Fatalf("the unmarked chain was checked %d times; want once", *checks)
+	}
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "level=WARN") && !strings.Contains(l, "capture is behind the requested point") ||
+			strings.Contains(l, "level=ERROR") {
+			t.Fatalf("a warning on a sound chain: %s", l)
+		}
 	}
 }
