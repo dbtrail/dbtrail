@@ -136,6 +136,16 @@ When a partition is archived again into a file with other rows or another size, 
 
 This makes the command safe to re-run without re-archiving or re-uploading partitions that already succeeded.
 
+### A partition that changes after it was archived
+
+Rows can reach a partition after it was archived. Capture can write events with an old timestamp into it, for example when it catches up after a stop, or a transaction that was open during the archive can commit. Capture can also delete rows from it: when capture restarts, it removes what it indexed after its last saved position and indexes those events again, under new event IDs, and an event read again can land in a different partition than the first time. Dropping such a partition would lose rows that are in no archive.
+
+So before it drops an archived partition, rotation compares the partition with what `archive_state` recorded for its archive: the row count and the highest event ID. If either differs, the partition stays, its archive is discarded, the command prints `skipped drop for ...`, and the next run archives the partition again. Any row indexed after the archive has a higher event ID than every row in it, so a deleted row and a new one in its place are caught even when the count is the same. The one change this misses takes rows deleted from the partition plus the same number of rows that commit late with event IDs handed out before the archive, none of them the highest.
+
+The last comparison and the drop happen in one step. Rotation locks `binlog_events` for writing (`LOCK TABLES ... WRITE`), compares on that connection, drops the partition, and releases the lock. No write can land between the comparison and the drop. The lock is requested the same way as any other rotation statement: it waits up to 2 seconds, and if the table is in use it gives up and retries, up to 5 times. While the lock is held, capture's inserts and other statements on `binlog_events` wait for the count. The count runs right after an unlocked count of the same partition, so its pages are already in memory. On the test machine it took about 0.25 seconds per million rows. The server stops the locked count after 10 seconds, and the partition then stays until the next run, with its archive kept.
+
+`LOCK TABLES` needs the `LOCK TABLES` privilege on the index database. `GRANT ALL ON <index database>.*` includes it. An index account without it still rotates, but the comparison and the drop are then two separate steps, as they were before this lock was added. Each drop logs a warning that names the `GRANT` to run.
+
 ### Archive state tracking
 
 Each archived partition is recorded in the `archive_state` table (created by `bintrail init`). This table tracks:
