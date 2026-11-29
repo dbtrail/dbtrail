@@ -330,8 +330,11 @@ func TestPGLoopbackSuggest(t *testing.T) {
 		t.Errorf("a login refusal: %q, want none (a database answered)", got)
 	}
 	// A dial error of no kind worth a retry (here, one no kind names).
+	// A PostgreSQL of its own answers at the retry address, so only the
+	// kind can keep the suggestion away.
 	odd := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("something else")}
-	if got := PGLoopbackSuggest("127.0.0.1", "5432", odd, retry); got != "" {
+	other := listenPG(t, []byte("N"))
+	if got := PGLoopbackSuggest("127.0.0.1", "5432", odd, func(string, string) string { return other.Addr().String() }); got != "" {
 		t.Errorf("a dial error of no named kind: %q, want none", got)
 	}
 	if got := PGLoopbackSuggest("127.0.0.1", "5432", refused(), nil); got != "" {
