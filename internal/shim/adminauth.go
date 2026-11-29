@@ -44,10 +44,20 @@ type AdminAuth struct {
 	// Release ends a ticket Verify returned, for a connection that does not
 	// live to use it (its handshake failed after the password was checked).
 	Release func(ticket any)
-	// Refuse, when set, is asked about every other user before its password
-	// is compared: a non-nil error is that login's answer (the port turned
-	// off, which only the admin may log in to).
-	Refuse func(user string) error
+	// Decoy, when set and true for user, sends a user that is not the admin
+	// down the admin's own path: the same plugin, the same TLS demand, the
+	// same full authentication and the same refusal, after about the time
+	// the admin's check takes. The port turned off sets it for every user:
+	// the admin is then the only login, and must not be told apart from a
+	// username that does not exist.
+	Decoy func(user string) bool
+	// DecoyFail answers a decoy once its password is read (with denied, the
+	// admin's own wrong-password answer, as a rule), so it can be counted
+	// and limited like the admin's attempts. nil: denied after DecoyDelay.
+	DecoyFail func(remote net.Addr, user string, denied error) error
+	// OnRefusedTLS is told about an admin-path login refused for having no
+	// TLS: the client reads the generic 1045, the operator reads why.
+	OnRefusedTLS func(remote net.Addr)
 
 	def server.DefaultAuthenticationProvider
 
@@ -83,36 +93,22 @@ func AdminCredential() server.Credential {
 	return server.Credential{Passwords: []string{adminPlaceholder}, AuthPluginName: mysql.AUTH_CACHING_SHA2_PASSWORD}
 }
 
-// RefusedCredential is a credential no password matches, under plugin: what
-// the port offers a user it refuses (AdminAuth.Refuse says why), so the
-// handshake reaches the refusal instead of go-mysql's "no such user".
-func RefusedCredential(plugin string) server.Credential {
-	if plugin == "" {
-		plugin = mysql.AUTH_NATIVE_PASSWORD
-	}
-	return server.Credential{Passwords: []string{adminPlaceholder}, AuthPluginName: plugin}
-}
-
-// ErrAdminNeedsTLS is the admin's refusal on a connection that is not
-// encrypted.
-var ErrAdminNeedsTLS = mysql.NewError(mysql.ER_ACCESS_DENIED_ERROR,
-	"the web console's login needs an encrypted connection on this port: connect with --ssl-mode=REQUIRED, or your driver's TLS option (tls=skip-verify for a certificate the client cannot verify)")
-
 // Validate implements server.AuthenticationProvider.
 func (a *AdminAuth) Validate(method string) bool { return a.def.Validate(method) }
 
 // Authenticate implements server.AuthenticationProvider.
 func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) error {
-	if plugin != mysql.AUTH_CACHING_SHA2_PASSWORD || a.IsAdmin == nil || !a.IsAdmin(c.GetUser()) {
-		if a.Refuse != nil {
-			if err := a.Refuse(c.GetUser()); err != nil {
-				return err
-			}
-		}
+	admin := plugin == mysql.AUTH_CACHING_SHA2_PASSWORD && a.IsAdmin != nil && a.IsAdmin(c.GetUser())
+	decoy := !admin && plugin == mysql.AUTH_CACHING_SHA2_PASSWORD && a.Decoy != nil && a.Decoy(c.GetUser())
+	if !admin && !decoy {
 		return a.def.Authenticate(c, plugin, data)
 	}
+	denied := mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, c.GetUser(), remoteIP(c.RemoteAddr()), "YES")
 	if _, ok := c.Conn.Conn.(*tls.Conn); !ok {
-		return ErrAdminNeedsTLS
+		if a.OnRefusedTLS != nil {
+			a.OnRefusedTLS(c.RemoteAddr())
+		}
+		return denied
 	}
 	// AuthMoreData "perform full authentication": over TLS the client sends
 	// its password as it is, ended by a NUL.
@@ -124,6 +120,13 @@ func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) err
 		return err
 	}
 	password := strings.TrimSuffix(string(pkt), "\x00")
+	if decoy {
+		if a.DecoyFail != nil {
+			return a.DecoyFail(c.RemoteAddr(), c.GetUser(), denied)
+		}
+		time.Sleep(DecoyDelay)
+		return denied
+	}
 	ticket, err := a.Verify(c.RemoteAddr(), c.GetUser(), password)
 	if err != nil {
 		return err
@@ -165,6 +168,21 @@ func (a *AdminAuth) Take(conn *server.Conn) (any, bool) {
 		delete(a.tickets, conn.ConnectionID())
 	}
 	return t.ticket, ok
+}
+
+// DecoyDelay is about what the admin's check takes (the console's bcrypt
+// compare, about 250ms, and a request), so a decoy is not told apart by its
+// time either.
+var DecoyDelay = 300 * time.Millisecond
+
+func remoteIP(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(a.String()); err == nil {
+		return h
+	}
+	return a.String()
 }
 
 // NewMySQLServerWithAdmin is NewMySQLServerWithTLS with admin installed as

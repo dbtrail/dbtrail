@@ -1236,9 +1236,9 @@ func (f flashbackCreds) credentialWithLogin(username string) (server.Credential,
 	if len(passwords) == 0 {
 		if f.admin != nil && len(f.srv.FlashbackPasswords()) == 0 {
 			// The port is off and listens for the console's login alone (#3257):
-			// a credential nothing matches, so the handshake reaches the
-			// refusal that says the port is off (shim.AdminAuth.Refuse).
-			return shim.RefusedCredential(plugin), true, "", nil
+			// every username takes the admin's path, and is refused the way a
+			// wrong admin password is (shim.AdminAuth.Decoy).
+			return shim.AdminCredential(), true, "", nil
 		}
 		return server.Credential{}, false, "", nil
 	}

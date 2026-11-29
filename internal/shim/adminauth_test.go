@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,6 +97,7 @@ func adminQuery(addr, user, pw, tlsParam string) error {
 func TestAdminAuth(t *testing.T) {
 	const pw = `Adm1n;pw'"\x`
 	var seen []string
+	var refusedTLS atomic.Int32
 	var mu sync.Mutex
 	auth := &AdminAuth{
 		IsAdmin: func(u string) bool { return u == "admin" },
@@ -108,6 +110,7 @@ func TestAdminAuth(t *testing.T) {
 			}
 			return "session-" + user, nil
 		},
+		OnRefusedTLS: func(net.Addr) { refusedTLS.Add(1) },
 	}
 	addr, taken := adminPort(t, auth)
 
@@ -116,8 +119,11 @@ func TestAdminAuth(t *testing.T) {
 	}
 	var me *drivermysql.MySQLError
 	err := adminQuery(addr, "admin", pw, "false")
-	if !errors.As(err, &me) || me.Number != 1045 || !strings.Contains(me.Message, "encrypted connection") {
-		t.Errorf("the admin without TLS: %v, want 1045 asking for encryption", err)
+	if !errors.As(err, &me) || me.Number != 1045 || !strings.Contains(me.Message, "Access denied for user 'admin'") {
+		t.Errorf("the admin without TLS: %v, want the generic 1045", err)
+	}
+	if refusedTLS.Load() != 1 {
+		t.Errorf("OnRefusedTLS told %d times, want once", refusedTLS.Load())
 	}
 	if err := adminQuery(addr, "admin", "nope", "skip-verify"); !errors.As(err, &me) || me.Number != 1045 {
 		t.Errorf("the admin with a wrong password: %v, want 1045", err)
@@ -172,5 +178,47 @@ func TestAdminTicketsExpire(t *testing.T) {
 	}
 	if len(a.tickets) != 1 {
 		t.Errorf("%d tickets kept, want 1", len(a.tickets))
+	}
+}
+
+// TestAdminAuthDecoy (#3257): with Decoy on, a username that is not the
+// admin's goes down the admin's path and gets the admin's wrong-password
+// answer, word for word but the username, over TLS and without it; Verify
+// is never asked about it.
+func TestAdminAuthDecoy(t *testing.T) {
+	prev := DecoyDelay
+	DecoyDelay = 10 * time.Millisecond
+	defer func() { DecoyDelay = prev }()
+	var verified []string
+	var mu sync.Mutex
+	auth := &AdminAuth{
+		IsAdmin: func(u string) bool { return u == "admin" },
+		Decoy:   func(string) bool { return true },
+		Verify: func(remote net.Addr, user, _ string) (any, error) {
+			mu.Lock()
+			verified = append(verified, user)
+			mu.Unlock()
+			return nil, mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, user, remoteIP(remote), "YES")
+		},
+	}
+	addr, _ := adminPort(t, auth)
+	norm := func(err error) string {
+		var me *drivermysql.MySQLError
+		if !errors.As(err, &me) {
+			return fmt.Sprintf("not a MySQL error: %v", err)
+		}
+		return fmt.Sprintf("%d %s", me.Number, strings.NewReplacer("'admin'", "'U'", "'ghost'", "'U'").Replace(me.Message))
+	}
+	for _, tlsParam := range []string{"skip-verify", "false"} {
+		a := norm(adminQuery(addr, "admin", "wrong", tlsParam))
+		g := norm(adminQuery(addr, "ghost", "wrong", tlsParam))
+		if a != g || !strings.HasPrefix(a, "1045 Access denied for user 'U'") {
+			t.Errorf("tls=%s: the admin answers %q and an unknown user %q; want the same 1045", tlsParam, a, g)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(verified) != 1 || verified[0] != "admin" {
+		t.Errorf("Verify was asked about %v, want the admin's TLS login only", verified)
 	}
 }
