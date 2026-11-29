@@ -65,7 +65,7 @@ func newDivRoutedPort(t *testing.T, srcName, sourceDSN string, tables []orderTab
 		t.Fatal(err)
 	}
 	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Token: "tok", Registry: reg, StatementShape: readrouter.Fingerprint,
-		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: time.Hour, ScanRows: 2}})
+		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: time.Hour, CostThreshold: 1, ScanRows: 2}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func newDivRoutedPort(t *testing.T, srcName, sourceDSN string, tables []orderTab
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan struct{})
 	go func() {
-		_ = serveFlashback(ctx, srv, ln, flashbackConfig{RouteMaxCopyAge: time.Hour, RoutePolicy: readrouter.Policy{ScanRows: 2}})
+		_ = serveFlashback(ctx, srv, ln, flashbackConfig{RouteMaxCopyAge: time.Hour, RoutePolicy: readrouter.Policy{CostThreshold: 1, ScanRows: 2}})
 		close(served)
 	}()
 	t.Cleanup(func() { cancel(); <-served })
@@ -146,7 +146,11 @@ func samePrinted(got, want string) bool {
 		for i, n := range names {
 			names[i], _, _ = strings.Cut(n, "/")
 		}
-		return strings.Join(names, " "), strings.Split(strings.TrimPrefix(s, head), ", ")
+		var cells []string
+		for _, row := range strings.Split(strings.TrimSpace(strings.TrimPrefix(s, head)), ") (") {
+			cells = append(cells, strings.Split(strings.Trim(row, "()"), ", ")...)
+		}
+		return strings.Join(names, " "), cells
 	}
 	gh, gc := strip(got)
 	wh, wc := strip(want)
@@ -224,7 +228,7 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{stmt: "SELECT MIN(side), SUM(k) / COUNT(*), ROUND(SUM(dc) / COUNT(*), 2), ROUND(100.0 * SUM(CASE WHEN k > 2 THEN 1 ELSE 0 END) / COUNT(*), 3) FROM ev", who: "copy", why: "SUM over COUNT, the report's shapes"},
 		{stmt: "SELECT s, ROUND(1.0 * l / o, 2), ROUND(100.0 * r / o, 2) FROM (SELECT MIN(side) AS s, SUM(k) AS l, COUNT(*) AS o, SUM(CASE WHEN g = 3 THEN 1 ELSE 0 END) AS r FROM ev) b", who: "copy", why: "Q13's: a derived table's columns"},
 		{stmt: "SELECT side, b FROM ev WHERE k / 3 > 1 ORDER BY k", who: "copy", why: "in WHERE"},
-		{stmt: "SELECT side, k FROM ev WHERE k IS NOT NULL ORDER BY k / 3 DESC, k", who: "copy", why: "in ORDER BY"},
+		{stmt: "SELECT side, k / 3 FROM ev WHERE k IS NOT NULL ORDER BY k / 3 DESC, k", who: "copy", why: "in ORDER BY"},
 		{stmt: "SELECT MIN(side), g / 3 AS q, COUNT(*) FROM ev GROUP BY q ORDER BY q", who: "copy", why: "GROUP BY its alias"},
 		{stmt: "SELECT DISTINCT side, k / 7 FROM ev WHERE k IS NOT NULL ORDER BY 2", who: "copy", why: "DISTINCT"},
 		{stmt: "SELECT side, k / 7 * 100, 1 - k / 7, k / 7 / 3 FROM ev ORDER BY k", who: "printed", why: "the inner quotient in arithmetic"},
