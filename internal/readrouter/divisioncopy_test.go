@@ -56,7 +56,7 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT k / 7 * 100 FROM t", "SELECT _bintrail_div(k, 7) * 100 FROM t", "arithmetic"},
 		{"SELECT 1 - k / 7 FROM t", "SELECT 1 - _bintrail_div(k, 7) FROM t", "a minus before: binary"},
 		{"SELECT a - -k / 7 FROM t", "SELECT a - _bintrail_div(-k, 7) FROM t", "a binary and a unary minus"},
-		{"SELECT a * -k / 7 FROM t", "SELECT _bintrail_div(a * -k, 7) FROM t", "a product with a sign"},
+		{"SELECT a * -k / 7 FROM t", "SELECT _bintrail_div_shown(a * -k, 7) FROM t", "a product with a sign"},
 		{"SELECT k / 7 / 3 FROM t", "SELECT _bintrail_div(_bintrail_div(k, 7), 3) FROM t", "a quotient divided again: left to right, the outer one inner too"},
 		{"SELECT k / (a / b) FROM t", "SELECT _bintrail_div_shown(k, (_bintrail_div(a, b))) FROM t", "a quotient divisor: printed by the dividend's scale, inner decimals from both"},
 		{"SELECT CASE WHEN a THEN 1 ELSE 2 END, k / 7 FROM t", "SELECT CASE WHEN a THEN 1 ELSE 2 END, _bintrail_div_shown(k, 7) FROM t", "a CASE column before"},
