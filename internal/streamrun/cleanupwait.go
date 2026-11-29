@@ -10,6 +10,10 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	drivermysql "github.com/go-sql-driver/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/indexer"
 )
 
 // This file is the look BEFORE the resume-time cleanup (#1708). It never
@@ -21,6 +25,24 @@ import (
 // its locks. The next start launched a second DELETE, which waited on those
 // locks and failed at innodb_lock_wait_timeout (50 s) with an error that named
 // a lock and not the cause. Every further restart added one more orphan.
+//
+// A batch INSERT does the same. A write that passes --write-timeout ends the
+// run (indexer.ErrWriteDeadline) and the restart loop starts a new one, but the
+// INSERT keeps executing inside MySQL with the row locks of every row it has
+// written so far. The new run's cleanup DELETE then waited on those locks and
+// failed at the lock timeout, and the main source of `watch` stopped on that
+// error. So the look waits for an earlier run's batch INSERT too.
+//
+// Waiting also keeps the index CORRECT, not only alive. An orphan INSERT that
+// waits on a gap lock does not block the cleanup DELETE (gap locks do not
+// conflict with it), so without the wait the cleanup ran first, the replay
+// re-inserted the same rows, and when the lock went away the orphan landed as
+// well: every row of that batch indexed twice. And an orphan checkpoint write
+// (the upsert into stream_state) that waits on a lock let the next start read
+// the OLDER checkpoint, clean up past it, and die; when the orphan landed, the
+// start after that resumed from the NEWER one, and the rows between the two
+// were gone for good. So the look runs twice: before the saved checkpoint is
+// read (every kind of statement below), and again right before the cleanup.
 
 // DefaultResumeCleanupWait is how long a start waits for an earlier cleanup
 // before giving up. The longest cleanup measured is about 30 minutes (#1690,
@@ -66,6 +88,9 @@ type EarlierCleanupError struct {
 	Waited time.Duration
 	// Count is how many such statements were running at the last look.
 	Count int
+	// Statement names what the oldest of them is (earlierStatementKind):
+	// a cleanup, an index write or a checkpoint write.
+	Statement string
 }
 
 func (e *EarlierCleanupError) Error() string {
@@ -73,10 +98,14 @@ func (e *EarlierCleanupError) Error() string {
 	if e.Count > 1 {
 		others = fmt.Sprintf(" (and %d more)", e.Count-1)
 	}
+	what := ErrEarlierCleanupRunning.Error()
+	if e.Statement != "" && e.Statement != kindCleanup {
+		what = article(e.Statement) + " from an earlier run is still running on the index"
+	}
 	return fmt.Sprintf("%s: connection id %d%s, running for %s; waited %s and capture did not start. "+
 		"Let it finish, or end it on the index server with KILL %d, then start capture again. "+
 		"Raise --cleanup-wait-timeout to wait longer",
-		ErrEarlierCleanupRunning.Error(), e.ConnectionID, others,
+		what, e.ConnectionID, others,
 		e.Running.Round(time.Second), e.Waited.Round(time.Second), e.ConnectionID)
 }
 
@@ -135,7 +164,74 @@ func isResumeCleanupStatement(info string) bool {
 	return strings.HasPrefix(rest, cleanupStmtPosition)
 }
 
-// earlierCleanups picks, from one read of the process list, the cleanups other
+// isOrphanBatchInsert reports whether a process list statement is a batch
+// INSERT of this capture: the exact statement indexer.InsertBatch sends, with
+// its whole column list. Strict for the same reason as the cleanup's
+// recognizer: a match makes a start WAIT. Another INSERT into binlog_events
+// (another column list, INSERT IGNORE, INSERT ... SELECT, REPLACE, a
+// schema-qualified table) does not match, and neither does a statement cut
+// short before VALUES.
+func isOrphanBatchInsert(info string) bool {
+	s := strings.ToUpper(strings.Join(strings.Fields(info), " "))
+	rest, ok := strings.CutPrefix(s, orphanInsertPrefix)
+	if !ok {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimPrefix(rest, " "), "(")
+}
+
+// orphanInsertPrefix is indexer.BatchInsertPrefix as the process list shows it
+// once whitespace is collapsed and case is folded.
+var orphanInsertPrefix = strings.ToUpper(strings.Join(strings.Fields(indexer.BatchInsertPrefix()), " "))
+
+// checkpointStmtPrefix is how both checkpoint writers of this package
+// (saveCheckpoint and persistGapAutoAdvance) begin, once whitespace is
+// collapsed and case is folded: the upsert into stream_state with its first
+// twelve columns. TestCheckpointRecognizerMatchesTheRealStatements feeds the
+// real statements through isOrphanCheckpointWrite.
+const checkpointStmtPrefix = "INSERT INTO STREAM_STATE (ID, MODE, BINLOG_FILE, BINLOG_POSITION, GTID_SET, FLAVOR, " +
+	"EVENTS_INDEXED, LAST_EVENT_TIME, LAST_CHECKPOINT, SERVER_ID, BINTRAIL_ID, SOURCE_IDENTITY, "
+
+// isOrphanCheckpointWrite reports whether a process list statement is a
+// checkpoint write of this capture. Strict as the others: another statement on
+// stream_state (an acknowledgement UPDATE, another column list) does not
+// match, and neither does one cut short inside the column list.
+func isOrphanCheckpointWrite(info string) bool {
+	s := strings.ToUpper(strings.Join(strings.Fields(info), " "))
+	return strings.HasPrefix(s, checkpointStmtPrefix)
+}
+
+// The kinds of statement the look waits for.
+const (
+	kindCleanup    = "cleanup"
+	kindIndexWrite = "index write"
+	kindCheckpoint = "checkpoint write"
+)
+
+// earlierStatementKind names a process list statement the look waits for, or
+// returns "" for one it does not.
+func earlierStatementKind(info string) string {
+	switch {
+	case isResumeCleanupStatement(info):
+		return kindCleanup
+	case isOrphanBatchInsert(info):
+		return kindIndexWrite
+	case isOrphanCheckpointWrite(info):
+		return kindCheckpoint
+	}
+	return ""
+}
+
+// article puts "a" or "an" before a kind.
+func article(kind string) string {
+	if kind == kindIndexWrite {
+		return "an " + kind
+	}
+	return "a " + kind
+}
+
+// earlierCleanups picks, from one read of the process list, the cleanups (and
+// the batch INSERTs and checkpoint writes, earlierStatementKind) other
 // connections are running as the same user on the same database as the
 // connection that did the read. Oldest first.
 //
@@ -167,7 +263,7 @@ func earlierCleanups(rows []processRow) ([]processRow, error) {
 		if !r.DB.Valid || r.DB.String != self.DB.String {
 			continue
 		}
-		if !r.Info.Valid || !isResumeCleanupStatement(r.Info.String) {
+		if !r.Info.Valid || earlierStatementKind(r.Info.String) == "" {
 			continue
 		}
 		found = append(found, r)
@@ -218,13 +314,38 @@ func processListProbe(db *sql.DB) cleanupProbe {
 
 // cleanupWaitDetail is the short qualifier a supervisor shows beside the
 // waiting phase.
-func cleanupWaitDetail(found []processRow) string {
+func cleanupWaitDetail(found []processRow) string { return waitDetail(found, true) }
+
+// waitDetail is cleanupWaitDetail, with or without the kind of statement (the
+// printed line names it already).
+func waitDetail(found []processRow, withKind bool) string {
 	d := fmt.Sprintf("connection %d, running for %s", found[0].ID, (time.Duration(found[0].Seconds) * time.Second).String())
+	if k := rowKind(found[0]); withKind && k != kindCleanup {
+		d += ", " + article(k)
+	}
 	if len(found) > 1 {
 		d += fmt.Sprintf(", and %d more", len(found)-1)
 	}
 	return d
 }
+
+// waitAllowance says how long this look may wait. A look whose start already
+// spent its --cleanup-wait-timeout gets the smallest ceiling, which reads as
+// "1ns" and means no wait at all.
+func waitAllowance(ceiling time.Duration) string {
+	if ceiling < time.Millisecond {
+		return "no wait left in this start's --cleanup-wait-timeout"
+	}
+	return "waiting for it, up to " + ceiling.Round(time.Millisecond).String()
+}
+
+// rowKind is earlierStatementKind of a row the look found.
+func rowKind(r processRow) string {
+	return earlierStatementKind(r.Info.String)
+}
+
+// waitNoun names what the start waits for, for the lines it prints.
+func waitNoun(r processRow) string { return article(rowKind(r)) }
 
 // waitForEarlierCleanup returns nil when the resume-time cleanup may start:
 // no earlier one is running, or the look could not be done. It returns an
@@ -271,29 +392,31 @@ func waitForEarlierCleanup(ctx context.Context, probe cleanupProbe, hooks *Hooks
 		case err != nil:
 			failures++
 			if last == nil || failures >= cleanupProbeMaxFailures {
-				slog.Warn("could not look for an earlier resume cleanup on the index; starting the cleanup without the look",
+				slog.Warn("could not look for earlier writes to the index (an earlier run's cleanup, batch INSERT or checkpoint write); starting without the look",
 					"error", err, "failed_looks", failures)
 				if last != nil {
 					announce("", "")
 				}
 				return nil
 			}
-			slog.Warn("could not look again for the earlier resume cleanup; still waiting", "error", err, "failed_looks", failures)
+			slog.Warn("could not look again for the earlier write to the index; still waiting", "error", err, "failed_looks", failures)
 		case len(found) == 0:
 			if last != nil {
 				announce("", "")
 				waited := time.Since(started).Round(time.Second)
-				fmt.Printf("Cleanup: the earlier cleanup finished after a %s wait ✓\n", waited)
-				slog.Info("the earlier resume cleanup finished; starting this run's cleanup", "waited", waited)
+				noun := rowKind(last[0])
+				fmt.Printf("Cleanup: the earlier %s finished after a %s wait ✓\n", noun, waited)
+				slog.Info("the earlier statement finished; starting this run's cleanup", "statement", noun, "waited", waited)
 			}
 			return nil
 		default:
 			failures = 0
 			if last == nil {
-				fmt.Printf("Cleanup: a cleanup from a previous run is still running on the index (%s); waiting for it, up to %s\n",
-					cleanupWaitDetail(found), ceiling)
-				slog.Warn("a resume cleanup from a previous run is still running on the index; waiting for it instead of starting another",
-					"connection_id", found[0].ID, "running_seconds", found[0].Seconds, "count", len(found), "ceiling", ceiling)
+				fmt.Printf("Cleanup: %s from a previous run is still running on the index (%s); %s\n",
+					waitNoun(found[0]), waitDetail(found, false), waitAllowance(ceiling))
+				slog.Warn("a statement from a previous run is still running on the index; waiting for it before this run's cleanup",
+					"statement", waitNoun(found[0]), "connection_id", found[0].ID, "running_seconds", found[0].Seconds,
+					"count", len(found), "wait_left", ceiling.Round(time.Millisecond))
 			}
 			last = found
 			announce(PhaseResumeCleanupWaiting, cleanupWaitDetail(found))
@@ -306,6 +429,7 @@ func waitForEarlierCleanup(ctx context.Context, probe cleanupProbe, hooks *Hooks
 				Running:      time.Duration(last[0].Seconds) * time.Second,
 				Waited:       waited,
 				Count:        len(last),
+				Statement:    rowKind(last[0]),
 			}
 		}
 		// Never sleep past the ceiling: the last look lands on it.
@@ -318,15 +442,74 @@ func waitForEarlierCleanup(ctx context.Context, probe cleanupProbe, hooks *Hooks
 	}
 }
 
-// awaitEarlierCleanup is waitForEarlierCleanup as One calls it. stopped means
-// the stream was stopped while it waited, and One returns without an error:
-// the operator asked for the stop, nothing of this run had started, and there
-// is no position to flush.
-func awaitEarlierCleanup(ctx context.Context, db *sql.DB, hooks *Hooks) (stopped bool, err error) {
-	err = waitForEarlierCleanup(ctx, processListProbe(db), hooks, ResumeCleanupWait, resumeCleanupPoll)
+// lookBudget is the wait one pass of One may spend in its looks: the look
+// before the saved checkpoint is read and the one before the cleanup share
+// --cleanup-wait-timeout, so a start never waits twice the ceiling. Not safe
+// for concurrent use; one pass looks from one goroutine.
+type lookBudget struct {
+	ceiling time.Duration
+	spent   time.Duration
+	probe   func(*sql.DB) cleanupProbe
+	poll    time.Duration
+}
+
+func newLookBudget() *lookBudget {
+	return &lookBudget{ceiling: ResumeCleanupWait, probe: lookProbe, poll: resumeCleanupPoll}
+}
+
+// lookProbe is how a pass reads the process list; a seam so a test of One can
+// script what the looks see.
+var lookProbe = processListProbe
+
+// await is waitForEarlierCleanup as One calls it. stopped means the stream was
+// stopped while it waited, and One returns without an error: the operator
+// asked for the stop, nothing of this run had started, and there is no
+// position to flush. A ceiling of zero turns the look off. Once the budget is
+// spent a later look still reads the process list once, and fails at once if
+// an earlier statement is still there.
+func (b *lookBudget) await(ctx context.Context, db *sql.DB, hooks *Hooks) (stopped bool, err error) {
+	if b.ceiling <= 0 {
+		return false, nil
+	}
+	start := time.Now()
+	remaining := max(b.ceiling-b.spent, time.Nanosecond)
+	err = waitForEarlierCleanup(ctx, b.probe(db), hooks, remaining, b.poll)
+	b.spent += time.Since(start)
+	var ec *EarlierCleanupError
+	if errors.As(err, &ec) {
+		ec.Waited = b.spent // the whole wait of this start, not only this look's share
+	}
 	if err != nil && ctx.Err() != nil && !errors.Is(err, ErrEarlierCleanupRunning) {
 		slog.Info("stopped while waiting for an earlier resume cleanup; capture had not started")
 		return true, nil
 	}
 	return false, err
+}
+
+// ErrResumeCleanupLockWait tags a resume cleanup that failed because MySQL ran
+// out of innodb_lock_wait_timeout waiting for row locks another connection
+// holds on binlog_events, or picked the cleanup as the victim of a deadlock
+// with such a connection. The look above waits for the statements it can see;
+// this is what is left when the lock holder is one it cannot (a transaction
+// that is no longer executing a statement, so the process list shows no text,
+// or a batch INSERT that started between the look and the DELETE). Nothing of
+// the run was written yet, so starting again is safe: the next start looks
+// and cleans up again. Callers match it with errors.Is; the text may change.
+var ErrResumeCleanupLockWait = errors.New("the resume cleanup could not get row locks another index connection holds")
+
+// ER_LOCK_WAIT_TIMEOUT and ER_LOCK_DEADLOCK.
+const (
+	mysqlErrLockWaitTimeout = 1205
+	mysqlErrLockDeadlock    = 1213
+)
+
+// resumeCleanupFailure is the error One returns when the resume cleanup fails.
+// A lock wait timeout or a deadlock carries ErrResumeCleanupLockWait as well
+// as the server's own error, so the number still reaches whoever reads it.
+func resumeCleanupFailure(err error) error {
+	var my *drivermysql.MySQLError
+	if errors.As(err, &my) && (my.Number == mysqlErrLockWaitTimeout || my.Number == mysqlErrLockDeadlock) {
+		return fmt.Errorf("failed to dedup events since checkpoint: %w: %w", ErrResumeCleanupLockWait, err)
+	}
+	return fmt.Errorf("failed to dedup events since checkpoint: %w", err)
 }
