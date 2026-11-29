@@ -20,6 +20,11 @@ import (
 // name, "default" for the boot entry) is the same selector the /mcp path
 // uses, so the frontend derives it from the server list it already holds.
 type flashbackStatusDTO struct {
+	// TLSFingerprint is the SHA-256 fingerprint of the certificate DBTrail made
+	// for the port (#3257), which the router serves unless it is given one of
+	// the operator's (--tls-cert); "" when none was made. A client checks the
+	// port against it: GET /api/flashback/cert is the file.
+	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 	// Enabled: this process bound the port (Config.FlashbackListen). False on
 	// the standalone serve, which owns no such port, and on a watch daemon
 	// that did not opt in.
@@ -155,6 +160,9 @@ func (s *Server) flashbackStatus() flashbackStatusDTO {
 	fb.mu.Unlock()
 
 	dto := flashbackStatusDTO{CanManage: manageable, Error: lastErr}
+	if _, fp, err := s.PortCertificate(); err == nil {
+		dto.TLSFingerprint = fp
+	}
 	if !startup {
 		dto.HasPassword, dto.PasswordCreatedAt = saved.Password != "", saved.PasswordCreatedAt
 		// The file's own word, as flashbackManageable reads it: the router
@@ -210,6 +218,22 @@ func (s *Server) flashbackStatus() flashbackStatusDTO {
 // route; classified settings:read (it is daemon configuration, not row data).
 func (s *Server) handleFlashbackGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.flashbackStatus())
+}
+
+// handleFlashbackCert serves GET /api/flashback/cert: the certificate DBTrail
+// made for the MySQL port, as PEM, for a client to check the port against
+// (--ssl-mode=VERIFY_CA --ssl-ca=<this file>). It is public; its key is not
+// served. 404 when none was made (an older capture process, or a folder it
+// could not write).
+func (s *Server) handleFlashbackCert(w http.ResponseWriter, r *http.Request) {
+	data, fp, err := s.PortCertificate()
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "DBTrail made no certificate for the MySQL port here: the router serves one it makes up at start, which no client can check, unless it is given one (--tls-cert)")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Header().Set("X-Dbtrail-Fingerprint", fp)
+	_, _ = w.Write(data)
 }
 
 // flashbackChangeDTO answers a change to the port: its new state and, in the

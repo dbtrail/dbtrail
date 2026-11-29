@@ -103,6 +103,7 @@ var registeredAPIPatterns = []struct{ method, pattern string }{
 	{"POST", "/api/mcp-token"},
 	{"DELETE", "/api/mcp-token"},
 	{"GET", "/api/flashback"},
+	{"GET", "/api/flashback/cert"},
 	{"GET", "/api/router"},
 	{"GET", "/api/pg-router"},
 	{"POST", "/api/sql"},

@@ -744,7 +744,7 @@ var docs = map[string]Doc{
 	"BINTRAIL_ROUTER_TLS_CERT": {
 		Group:   "router",
 		Text:    "Certificate file (PEM, with its chain after it if any) the MySQL port offers to clients that ask for encryption, so they can verify it (ssl-mode VERIFY_CA or VERIFY_IDENTITY). Must be set together with router-tls-key; read only when the router starts.",
-		Default: "none: clients that ask for encryption get a certificate made up at start that they cannot verify",
+		Default: "none: the port serves the certificate DBTrail made for it, the same across restarts (bintrail-console port cert prints it for clients to check)",
 		Example: "/etc/dbtrail/tls/router.crt",
 		ReadBy:  "router",
 	},

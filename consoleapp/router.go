@@ -105,7 +105,7 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.Int("max-connections", defaultRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with error 1040 (Too many connections), as a MySQL server at its max_connections does. Env BINTRAIL_ROUTER_MAX_CONNECTIONS.", maxRouterMaxConns))
 	f.Int("sql-port-max-rows", console.DefaultSQLPortMaxRows, "Most rows one statement returns; a result with more is refused with error 1104, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
 	f.Bool("statement-table", false, "Keep a table of every statement shape each side answered, with how many times, how long and how many failed (values blanked, table and column names kept), and publish it on --metrics-addr /status, which asks for no password: whoever reaches that address then reads the names of the tables and columns your clients query. The web interface shows it only to sessions with no data profile. Env BINTRAIL_ROUTER_STATEMENT_TABLE.")
-	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port still encrypts for a client that asks, with a certificate made up at start that no client can verify. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
+	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port serves the certificate DBTrail made for it (beside the port's settings, the same across restarts; bintrail-console port cert prints it for clients to check), or, with none made, one made up at start that no client can verify. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
 	f.String("tls-key", "", "Private key file (PEM, not encrypted) of --tls-cert. Requires --tls-cert. Env BINTRAIL_ROUTER_TLS_KEY.")
 	f.Bool("route-read-only", true, "On unless set to false (--route-read-only=false, BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0). Refuse every statement that is not a read, and never send it to the source. It reads the statement's text, so it cannot see a stored function that writes: the forwarding account's grants are the guard for that. Env BINTRAIL_CONSOLE_ROUTE_READ_ONLY.")
 	f.Float64("route-cost-threshold", def.CostThreshold, "A SELECT whose plan query_cost is at least this goes to the copy (a point lookup costs about 1; a full scan over 200k rows about 20000). 0 disables the cost rule. Env BINTRAIL_CONSOLE_ROUTE_COST_THRESHOLD.")
@@ -1078,6 +1078,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	certLine := routerUseMadeCert(&st)
 	startedWithMemory := st.SQLMemory != ""
 	memoryFrom, savedErr := routerMemory(&st, sqlSettingsFilePath(st.ServersFile))
 	memoryLimit := st.SQLMemory
@@ -1150,7 +1151,36 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	fmt.Fprint(os.Stderr, routerFreshnessLine(console.SQLModeSetting()))
 	fmt.Fprint(os.Stderr, routerFreshServersLine(srv.FreshServerNames(), pool.Workers, pool.FreshWorkers))
 	fmt.Fprint(os.Stderr, routerAdminLine(st.ConsoleURL))
+	fmt.Fprint(os.Stderr, certLine)
 	fmt.Fprint(os.Stderr, awsKeysLine)
 	port := &routerPort{srv: srv, addr: st.Listen, cfg: cfg, poll: console.DefaultFollowInterval, out: os.Stderr}
 	return port.serve(ctx)
+}
+
+// routerUseMadeCert serves the certificate the capture process made for the
+// port (#3257) when the router was given none of the operator's, and says
+// which certificate the port serves, with its SHA-256 fingerprint, so a
+// client can be told what to check. With neither, the port makes one up at
+// start, as before, and the line says that no client can check it.
+func routerUseMadeCert(st *routerSettings) string {
+	source := "the operator's (--tls-cert)"
+	if st.TLS == nil {
+		certPath, keyPath := console.PortCertPaths(filepath.Dir(st.ServersFile))
+		if _, err := os.Stat(certPath); err != nil {
+			return "MySQL port TLS: a certificate made up at start, which no client can check, so a password sent over it (the web console's login) could be read by whoever sits in the middle. " +
+				"Start the capture service from this version, which makes one for good, or give the router one (--tls-cert, --tls-key).\n"
+		}
+		t, err := shim.LoadPortTLS(certPath, keyPath)
+		if err != nil {
+			slog.Warn("router: the certificate DBTrail made for the MySQL port cannot be used; one is made up at start instead", "cert", certPath, "error", err)
+			return "MySQL port TLS: a certificate made up at start, since " + certPath + " cannot be used (see the log).\n"
+		}
+		st.TLS = t
+		source = "the one DBTrail made for this port, " + certPath
+	}
+	if len(st.TLS.Config.Certificates) == 0 || len(st.TLS.Config.Certificates[0].Certificate) == 0 {
+		return ""
+	}
+	return "MySQL port TLS certificate: " + source + ". SHA-256 fingerprint " + console.CertFingerprint(st.TLS.Config.Certificates[0].Certificate[0]) +
+		". Give clients this certificate to check the port against (bintrail-console port cert prints it), as docs/time-travel-sql.md shows for mysql, mariadb, Python and Go.\n"
 }
