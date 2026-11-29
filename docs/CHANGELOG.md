@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.154.1] - 2026-11-29
+
+- **PostgreSQL router: a tail forgotten to make room is built again only when a statement asks for it** (#3344). Since 0.154.0 a table's recent changes held in memory may be forgotten when no statement read it for 5 minutes and another table needs the room. Its table stayed on the list the keeper refreshes for 15 minutes after the last statement over it, so the next refresh read its changes from the index again, for no statement, and could take the room of another idle table in turn. It now leaves that list when it is forgotten, and the next statement over it builds it again.
+
 ## [0.154.0] - 2026-11-29
 
 - **The router's `--concurrency` help says vCPUs, not cores** (#3328). With the number unset the MySQL router runs one statement per two vCPUs, as the Go runtime counts them, so on an Intel instance with two hyperthreads per core that is one per core. The flag help, `docs/option-reference.md` and the sample `dbtrail.cnf` said "two cores". Nothing changes in what the router does.
