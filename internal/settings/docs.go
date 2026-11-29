@@ -727,6 +727,13 @@ var docs = map[string]Doc{
 		Example: "30s",
 		ReadBy:  "router",
 	},
+	"BINTRAIL_ROUTER_CONSOLE_URL": {
+		Group:   "router",
+		Text:    "Address of the web interface (bintrail-console watch), such as http://127.0.0.1:8090. Given it, the web console's login may log in to the MySQL port, over an encrypted connection, to run replication statements (CHANGE REPLICATION SOURCE TO, START REPLICA, ...), also while the port is turned off; the router checks that password with the web interface. Give an address on the same machine, on a private network, or https: the password travels there.",
+		Default: "none: no login may run replication statements on the port",
+		Example: "http://127.0.0.1:8090",
+		ReadBy:  "router",
+	},
 	"BINTRAIL_ROUTER_STATEMENT_TABLE": {
 		Group:   "router",
 		Text:    "When true, the router keeps a table of every statement shape each side answered (how many times, how long, how many failed; values blanked but table and column names kept) and publishes it on the metrics address. That address has no password, so anyone who reaches it can read the table and column names your clients query.",
