@@ -523,12 +523,15 @@ func TestCopyParts_division(t *testing.T) {
 		t.Fatal("the routing port's copy options do not write the division as the copy's macro")
 	}
 	for stmt, want := range map[string]string{
-		"SELECT k / 7 FROM t WHERE id = ?":             "SELECT _bintrail_div_shown(k, 7) FROM t WHERE id = ?",
-		"SELECT ROUND(k / 7, 2) FROM t WHERE id > ?":   "SELECT _bintrail_div_round(k, 7, 2) FROM t WHERE id > ?",
-		"SELECT ? * k / 7 FROM t":                      "",
-		"SELECT ?, a + k / 7 FROM t":                   "",
-		"SELECT k / ? FROM t":                          "",
-		"SELECT a FROM t WHERE id = ? AND k / 3 > 1":   "SELECT a FROM t WHERE id = ? AND _bintrail_div(k, 3) > 1",
+		"SELECT k / 7 FROM t WHERE id = ?":           "SELECT _bintrail_div_shown(k, 7) FROM t WHERE id = ?",
+		"SELECT ROUND(k / 7, 2) FROM t WHERE id > ?": "SELECT _bintrail_div_round(k, 7, 2) FROM t WHERE id > ?",
+		"SELECT a FROM t WHERE k / 3 > 1 AND id = ?": "SELECT a FROM t WHERE _bintrail_div(k, 3) > 1 AND id = ?",
+		"SELECT ? * k / 7 FROM t":                    "",
+		"SELECT ?, a + k / 7 FROM t":                 "",
+		"SELECT k / ? FROM t":                        "",
+		// The piece after the placeholder does not say which clause it is
+		// in: a join's ON compares the printed quotient on MySQL.
+		"SELECT a FROM t WHERE id = ? AND k / 3 > 1": "",
 	} {
 		out, refusal := copyParts(splitPlaceholders(stmt, false), o)
 		if want == "" {
