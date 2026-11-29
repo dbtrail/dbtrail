@@ -2813,7 +2813,10 @@ What this is and is not:
   session it opens for as long as the MySQL connection lives, and keeps no
   password. That login works **over TLS only**, through
   `caching_sha2_password`; the port always offers TLS, and `mysql` uses it by
-  default; give a driver its TLS option. Without TLS it gets the same error 1045
+  default; give a driver its TLS option, and have every client check the
+  port's certificate (see "TLS on the port": `bintrail-console port cert` and
+  `--ssl-mode=VERIFY_CA`): without that check, whoever sits in the middle
+  could read the console's password. Without TLS it gets the same error 1045
   as a wrong password (the router's log says it was refused for not using TLS),
   so the answer does not tell the console's username apart.
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
