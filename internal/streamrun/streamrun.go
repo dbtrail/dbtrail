@@ -715,6 +715,12 @@ func persistGapAutoAdvance(db *sql.DB, advanced *streamState, gapMessage string)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), indexer.WriteTimeout)
 	defer cancel()
+	// The loss row first, while stream_state still holds the checkpoint the
+	// loss starts from (its lost_from); the register stamp and the advance
+	// only after it is durable.
+	if err := recordCaptureLoss(ctx, db, gapMessage); err != nil {
+		return fmt.Errorf("failed to persist gap-loss record before auto-advance: %w", err)
+	}
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO stream_state
 		    (id, mode, binlog_file, binlog_position, gtid_set, flavor,

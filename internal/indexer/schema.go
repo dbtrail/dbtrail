@@ -84,6 +84,7 @@ func CreateIndexTables(ctx context.Context, db *sql.DB, partitions int, encrypt 
 		{"fk_constraints", ddlFKConstraints},
 		{"snapshot_id_seq", metadata.DDLSnapshotIDSeq},
 		{"capture_owner", ddlCaptureOwner},
+		{"capture_losses", ddlCaptureLosses},
 	}
 	for _, t := range ddls {
 		if _, err := db.Exec(t.ddl); err != nil {
@@ -365,4 +366,28 @@ const ddlCaptureOwner = `CREATE TABLE IF NOT EXISTS capture_owner (
     owner      CHAR(32) NOT NULL COMMENT 'the token of the capture run that may save the position in stream_state (#3114); each run writes a new one when it starts, and a save that names another changes nothing',
     claimed_at DATETIME(6) NOT NULL COMMENT 'when that run claimed it (UTC)',
     CONSTRAINT capture_owner_one_row CHECK (id = 1)
+) ENGINE=InnoDB`
+
+// ─── Capture losses ───────────────────────────────────────────────────────────
+
+// ddlCaptureLosses keeps every permanent capture loss, each with the stretch of
+// time its events can lie in. stream_state.gap_lost_at holds one moment, the
+// newest detection, which a later loss overwrites; the readers that decide
+// whether a time window is complete (reconstruct, verify, export, the MCP
+// tool, the console) read this table instead, next to that register.
+//
+// One row per incident. incident_key is the hash of lost_from and detail, so a
+// capture that detects the same loss again (a lost PostgreSQL replication slot,
+// retried by the supervisor; a gap re-detected after the checkpoint save
+// failed) extends lost_at on the same row instead of adding one. Source-neutral:
+// every source family writes it.
+const ddlCaptureLosses = `CREATE TABLE IF NOT EXISTS capture_losses (
+    id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    lost_from    DATETIME        DEFAULT NULL COMMENT 'the newest time capture still had when the loss was recorded: the older of stream_state.last_event_time and last_checkpoint; the lost events come after it; NULL = unknown, so the loss may reach back to the start of the index',
+    lost_at      DATETIME        NOT NULL COMMENT 'when the loss was last detected (index clock, UTC); the lost events come before it',
+    detected_at  DATETIME        NOT NULL COMMENT 'when the loss was first detected (index clock, UTC); never moved by a later detection of the same loss',
+    detail       TEXT            DEFAULT NULL COMMENT 'human-readable description of the loss, as stream_state.gap_lost_detail had it',
+    incident_key CHAR(64)        NOT NULL COMMENT 'SHA-256 of lost_from and detail: a repeated detection of one loss updates its row',
+    UNIQUE KEY uk_incident (incident_key),
+    INDEX idx_lost_at (lost_at)
 ) ENGINE=InnoDB`

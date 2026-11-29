@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/status"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -40,9 +42,22 @@ func TestClearCheckpoint_Integration(t *testing.T) {
 		t.Fatalf("seed checkpoint: %v", err)
 	}
 
+	// The last change the discarded capture indexed: the loss starts there.
+	t0 := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	if _, err := db.ExecContext(ctx, `UPDATE stream_state SET last_event_time = ? WHERE id = 1`, t0); err != nil {
+		t.Fatal(err)
+	}
+
 	res, err := clearCheckpoint(ctx, db)
 	if err != nil || res.tableMissing || res.rows != 1 {
 		t.Fatalf("clear real checkpoint = (%+v, %v), want rows=1", res, err)
+	}
+	// The discard is its own row in capture_losses, starting at the change
+	// the old checkpoint held, read before the stamp cleared it.
+	losses, _, err := status.LoadCaptureLosses(ctx, db)
+	if err != nil || len(losses) != 1 || losses[0].Detail != res.lossDetail ||
+		!losses[0].From.Valid || !losses[0].From.Time.Equal(t0) {
+		t.Fatalf("capture_losses after the reset = %+v (err %v), want one row from %v", losses, err, t0)
 	}
 	// The stamp of when capture was last caught up was about the slot the
 	// reset drops (#2845).
@@ -97,6 +112,23 @@ func TestClearCheckpoint_Integration(t *testing.T) {
 	readBack()
 	if !gapAt.Valid || gapDetail.String != resetDetail {
 		t.Errorf("no-checkpoint clear erased/altered the loss record: at=%v detail=%q", gapAt, gapDetail.String)
+	}
+
+	// An index without capture_losses (reset does not migrate): the register
+	// stamp still lands, as it did before the table existed.
+	if _, err := db.ExecContext(ctx, "DROP TABLE capture_losses"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE stream_state SET binlog_position = 99, gap_lost_detail = 'x' WHERE id = 1"); err != nil {
+		t.Fatal(err)
+	}
+	res4, err := clearCheckpoint(ctx, db)
+	if err != nil || res4.lossDetail == "" {
+		t.Fatalf("clear without capture_losses = (%+v, %v), want the register stamped", res4, err)
+	}
+	readBack()
+	if gapDetail.String != res4.lossDetail {
+		t.Errorf("register not stamped without capture_losses: %q", gapDetail.String)
 	}
 
 	if _, err := db.ExecContext(ctx, "DROP TABLE stream_state"); err != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/cli"
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/pgcapture"
+	"github.com/dbtrail/dbtrail/internal/pgstreamrun"
 )
 
 var resetCmd = &cobra.Command{
@@ -283,6 +284,13 @@ func clearCheckpoint(ctx context.Context, db *sql.DB) (clearOutcome, error) {
 	detail := fmt.Sprintf(
 		"checkpoint discarded via `bintrail-pg reset`: was LSN %s; the replication slot is (or was already) dropped and will be recreated, so events past that LSN not yet streamed by the old slot are permanently lost",
 		pglogrepl.LSN(pos))
+	// The discarded range goes to capture_losses first, in this transaction
+	// and while the row still holds the checkpoint it starts from; the stamp
+	// below clears that checkpoint. An index that does not have the table yet
+	// (reset does not migrate) keeps only the register stamp, as before.
+	if _, err := pgstreamrun.RecordCaptureLoss(ctx, tx, detail); err != nil {
+		return clearOutcome{}, err
+	}
 	// The stamp withdraws any acknowledgement of an earlier loss in the same
 	// statement (gap_acked_at = NULL): this discard is a new loss, and it must
 	// not be born acknowledged.

@@ -5,35 +5,34 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/status"
 )
 
-// gapInWindow reports whether a recorded capture-gap timestamp falls inside
-// (since, until] — the reconstruction window a baseline+delta replay covers.
-// Extracted so the boundary logic is unit-testable without a *sql.DB.
-func gapInWindow(gapAt, since, until time.Time) bool {
-	return gapAt.After(since) && !gapAt.After(until)
-}
-
-// CaptureGap describes what stream_state says about PERMANENT capture loss
+// CaptureGap describes what the index says about PERMANENT capture loss
 // relative to one reconstruction window. A non-nil value means the fold over
-// that window cannot be asserted complete — either a stamped loss falls inside
-// it, or the index cannot answer the question at all.
+// that window cannot be asserted complete — either a recorded loss can hold
+// events from it, or the index cannot answer the question at all.
 type CaptureGap struct {
 	// Unevaluable is true when gap state was never readable: a legacy index
 	// whose stream_state predates the gap_lost_* columns (#765), read before
 	// any migrating command ran. status reports that as "not evaluated" rather
 	// than a clean verdict (internal/status/status.go, GapColumnsPresent); the
 	// same honesty applies here — absent data is not evidence of no loss.
-	// At/Detail are zero in this case.
+	// At/From/Detail are zero in this case.
 	Unevaluable bool
-	// At is the stamped moment capture permanently lost events, and Detail the
-	// supplementary human-readable context (may be empty). Set only when
-	// Unevaluable is false.
+	// At is the newest detection among the losses that overlap the window,
+	// and From the oldest time any of them can reach back to: the lost events
+	// lie between From and At. From is zero when a loss has no known start
+	// (it may reach back to the start of the index). Detail is the losses'
+	// human-readable context, joined (may be empty), and Losses how many
+	// recorded losses overlap. Set only when Unevaluable is false.
 	At     time.Time
+	From   time.Time
 	Detail string
+	Losses int
 	// Since/Until are the reconstruction window the gap was evaluated against.
 	Since, Until time.Time
 }
@@ -52,17 +51,36 @@ func (g *CaptureGap) Reason() string {
 	if detail == "" {
 		detail = "no detail recorded"
 	}
-	return fmt.Sprintf("stamped capture gap at %s falls inside the reconstruction window %s — the index permanently lost events after that point (%s), and no archive can refill them",
-		g.At.UTC().Format(time.RFC3339), window, detail)
+	at := g.At.UTC().Format(time.RFC3339)
+	var span string
+	switch {
+	case g.From.IsZero():
+		span = "at some point before " + at
+	case g.From.Equal(g.At):
+		span = "at " + at
+	default:
+		span = "between " + g.From.UTC().Format(time.RFC3339) + " and " + at
+	}
+	what := "a recorded capture loss overlaps"
+	if g.Losses > 1 {
+		what = fmt.Sprintf("%d recorded capture losses overlap", g.Losses)
+	}
+	return fmt.Sprintf("stamped capture gap: %s the reconstruction window %s — the index permanently lost events %s (%s), and no archive can refill them",
+		what, window, span, detail)
 }
 
-// CaptureGapStatus evaluates stream_state's permanent-loss record (#765)
-// against the (since, until] reconstruction window and reports the finding
-// WITHOUT deciding what to do about it — CheckCaptureGap is the strict/allow
-// policy on top, and surfaces that need to both refuse and, when overridden,
-// carry the finding into their payload (the MCP reconstruct tool) call this
+// CaptureGapStatus evaluates the index's permanent-loss record (#765) against
+// the (since, until] reconstruction window and reports the finding WITHOUT
+// deciding what to do about it — CheckCaptureGap is the strict/allow policy
+// on top, and surfaces that need to both refuse and, when overridden, carry
+// the finding into their payload (the MCP reconstruct tool) call this
 // directly. A nil result means "no permanent loss in scope, and that verdict
 // was actually evaluated".
+//
+// The record is every row of capture_losses plus the stream_state register
+// (gap_lost_at), see status.LossesInWindow. Each row is a stretch of time, not
+// the moment the loss was noticed: a loss detected after the window ended can
+// still hold the window's events, and a later loss never erases an earlier one.
 //
 // An operator's ACKNOWLEDGEMENT of the loss (stream_state.gap_acked_at, stamped
 // when the source is stopped in the console) is deliberately not consulted: it
@@ -75,28 +93,59 @@ func CaptureGapStatus(ctx context.Context, db *sql.DB, since, until time.Time) (
 	if err != nil {
 		return nil, fmt.Errorf("check stream_state capture gap: %w", err)
 	}
-	// A nil state is an EMPTY stream_state — no streaming daemon ever ran
-	// against this index (file-mode indexing only). That is a genuine "no loss
-	// to record", not an unknown: there is no capture whose continuity could
-	// have broken. Do not fold it into the Unevaluable arm below.
-	if ss == nil {
-		return nil, nil
-	}
 	// The gap_lost_* columns were absent, so LoadStreamState fell back to the
 	// base column set and GapLostAt is invalid for a reason that has nothing to
 	// do with whether a gap happened. Checked BEFORE GapLostAt.Valid: reading
 	// that field first is exactly the silent no-op this arm exists to close.
-	if !ss.GapColumnsPresent {
+	if ss != nil && !ss.GapColumnsPresent {
 		return &CaptureGap{Unevaluable: true, Since: since, Until: until}, nil
 	}
-	if !ss.GapLostAt.Valid {
+	// Read even when stream_state is empty: a loss row is evidence on its own
+	// (the MySQL stream writes it before it seeds a missing stream_state row).
+	// A missing table is an index no build with it has migrated: the register
+	// is then the whole record, read below as before.
+	losses, _, err := status.LoadCaptureLosses(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("check capture losses: %w", err)
+	}
+	// A nil state with no loss row is an EMPTY stream_state — no streaming
+	// daemon ever ran against this index (file-mode indexing only). That is a
+	// genuine "no loss to record", not an unknown: there is no capture whose
+	// continuity could have broken.
+	found := status.LossesInWindow(ss, losses, since, until, false)
+	if len(found) == 0 {
 		return nil, nil
 	}
-	gapAt := ss.GapLostAt.Time
-	if !gapInWindow(gapAt, since, until) {
-		return nil, nil
+	return gapFromLosses(found, since, until), nil
+}
+
+// gapFromLosses folds the overlapping losses into one finding: the widest
+// stretch they cover, and every distinct detail.
+func gapFromLosses(found []status.CaptureLoss, since, until time.Time) *CaptureGap {
+	g := &CaptureGap{Since: since, Until: until, Losses: len(found)}
+	fromKnown := true
+	var details []string
+	seen := make(map[string]bool, len(found))
+	for i, l := range found {
+		if i == 0 || l.At.After(g.At) {
+			g.At = l.At
+		}
+		switch {
+		case !l.From.Valid:
+			fromKnown = false
+		case i == 0 || l.From.Time.Before(g.From):
+			g.From = l.From.Time
+		}
+		if d := strings.TrimSpace(l.Detail); d != "" && !seen[d] {
+			seen[d] = true
+			details = append(details, d)
+		}
 	}
-	return &CaptureGap{At: gapAt, Detail: ss.GapLostDetail.String, Since: since, Until: until}, nil
+	if !fromKnown {
+		g.From = time.Time{}
+	}
+	g.Detail = strings.Join(details, "; ")
+	return g
 }
 
 // CheckCaptureGap consults stream_state.gap_lost_at/gap_lost_detail (#765) —
@@ -141,11 +190,24 @@ func CheckCaptureGapStatus(ctx context.Context, db *sql.DB, schema, table string
 	if allowGaps {
 		slog.Warn("reconstruct: "+gap.Reason()+"; output may be incomplete, proceeding due to --allow-gaps",
 			"schema", schema, "table", table,
-			"gap_lost_at", gap.At.UTC().Format(time.RFC3339), "detail", gap.Detail,
+			"gap_lost_at", gap.At.UTC().Format(time.RFC3339), "gap_lost_from", lossFromAttr(gap), "detail", gap.Detail,
 			"gap_evaluable", !gap.Unevaluable,
 			"window_since", since.UTC().Format(time.RFC3339), "window_until", until.UTC().Format(time.RFC3339))
 		return gap, nil
 	}
 	return nil, fmt.Errorf("reconstruct: %s for %s.%s; pass --allow-gaps to proceed with a known-incomplete reconstruction: %w",
 		gap.Reason(), schema, table, ErrCaptureGap)
+}
+
+// lossFromAttr is the log value for a finding's From: empty when unevaluable,
+// "unknown" when a loss has no known start.
+func lossFromAttr(g *CaptureGap) string {
+	switch {
+	case g.Unevaluable:
+		return ""
+	case g.From.IsZero():
+		return "unknown"
+	default:
+		return g.From.UTC().Format(time.RFC3339)
+	}
 }

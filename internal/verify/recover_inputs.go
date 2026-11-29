@@ -298,40 +298,63 @@ func captureGapInWindow(ctx context.Context, db *sql.DB, since, until time.Time)
 	if err != nil {
 		return captureGapUnknown, "", fmt.Errorf("read stream_state: %w", err)
 	}
-	v, why := classifyCaptureGap(ss, since, until)
+	if ss != nil && !ss.GapColumnsPresent {
+		v, why := classifyCaptureGap(ss, nil, since, until)
+		return v, why, nil
+	}
+	// A missing capture_losses table is an index no build with it has
+	// migrated: the register is then the whole record, as before.
+	losses, _, err := status.LoadCaptureLosses(ctx, db)
+	if err != nil {
+		return captureGapUnknown, "", err
+	}
+	v, why := classifyCaptureGap(ss, losses, since, until)
 	return v, why, nil
 }
 
-// classifyCaptureGap is the pure half of captureGapInWindow. It reads GapLostAt
-// only: an operator's acknowledgement (GapAckedAt) silences the alarm and
-// leaves the loss on record, so an acknowledged loss inside the window is
-// still inconclusive.
-func classifyCaptureGap(ss *status.StreamStateInfo, since, until time.Time) (captureGapVerdict, string) {
+// classifyCaptureGap is the pure half of captureGapInWindow. It reads the
+// recorded losses (capture_losses rows, each a stretch of time) and the
+// stream_state register (GapLostAt, one moment) through
+// status.LossesInWindow. An operator's acknowledgement (GapAckedAt) silences
+// the alarm and leaves the loss on record, so an acknowledged loss inside the
+// window is still inconclusive.
+func classifyCaptureGap(ss *status.StreamStateInfo, losses []status.CaptureLoss, since, until time.Time) (captureGapVerdict, string) {
 	switch {
-	case ss == nil:
-		// No stream_state row at all: no streaming daemon ever checkpointed
-		// against this index (a file-mode `bintrail index`), so there is no
-		// stamped loss to find. That is knowledge, unlike a legacy index whose
-		// record exists but cannot be read.
-		return captureGapNoneStamped, ""
-	case !ss.GapColumnsPresent:
+	case ss != nil && !ss.GapColumnsPresent:
 		return captureGapUnknown, "this index predates the stream_state.gap_lost_at/gap_lost_detail columns, so a recorded permanent loss cannot be ruled out"
-	case !ss.GapLostAt.Valid:
+	case ss == nil && len(losses) == 0:
+		// No stream_state row and no loss row: no streaming daemon ever
+		// checkpointed against this index (a file-mode `bintrail index`), so
+		// there is no recorded loss to find. That is knowledge, unlike a
+		// legacy index whose record exists but cannot be read.
 		return captureGapNoneStamped, ""
 	}
 
-	at := ss.GapLostAt.Time
-	// Inclusive on BOTH ends, unlike reconstruct.gapInWindow's (since, until]:
-	// a loss stamped exactly at Since still means the events at the window's
-	// oldest edge are gone, and this gate is fail-safe by construction.
-	if at.Before(since) || at.After(until) {
+	// Inclusive on BOTH ends, unlike reconstruct's (since, until]: a loss
+	// detected exactly at Since still means the events at the window's oldest
+	// edge are gone, and this gate is fail-safe by construction.
+	found := status.LossesInWindow(ss, losses, since, until, true)
+	if len(found) == 0 {
 		return captureGapNoneStamped, ""
 	}
-	msg := fmt.Sprintf("the index recorded a permanent capture loss at %s (stream_state.gap_lost_at), inside this window", at.UTC().Format(time.RFC3339))
-	if d := strings.TrimSpace(ss.GapLostDetail.String); d != "" {
-		msg += ": " + d
+	var parts []string
+	for _, l := range found {
+		at := l.At.UTC().Format(time.RFC3339)
+		var part string
+		switch {
+		case !l.From.Valid:
+			part = "a permanent capture loss at some point before " + at
+		case l.From.Time.Equal(l.At):
+			part = "a permanent capture loss at " + at
+		default:
+			part = "a permanent capture loss between " + l.From.Time.UTC().Format(time.RFC3339) + " and " + at
+		}
+		if d := strings.TrimSpace(l.Detail); d != "" {
+			part += " (" + d + ")"
+		}
+		parts = append(parts, part)
 	}
-	return captureGapStamped, msg
+	return captureGapStamped, "the index recorded " + strings.Join(parts, "; ") + ", overlapping this window"
 }
 
 // dropSnapshotRows filters out EventSnapshot rows in place-ish (a fresh slice

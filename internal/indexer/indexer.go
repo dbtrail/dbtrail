@@ -1051,6 +1051,32 @@ func EnsureSchema(db *sql.DB) error {
 	// No row reads as an index whose drops are unknown, which is what an
 	// index this build did not create is; a row here would vouch for drops
 	// an older rotate never recorded.
+	// capture_losses keeps every permanent capture loss with the stretch of
+	// time its events can lie in (stream_state.gap_lost_at keeps one moment,
+	// which the next loss overwrites). Created here, never filled here: a loss
+	// stamped by an older build lives only in that register, and the readers
+	// keep reading it, so nothing has to be copied.
+	hasCaptureLosses, err := tableExists(db, "capture_losses")
+	if err != nil {
+		return err
+	}
+	// An account without CREATE (a read-only console, MCP server or query
+	// DSN) keeps working: the readers treat a missing table as "only the
+	// register", exactly what they read before, and the capture daemon,
+	// which writes the index, creates it when it starts.
+	if !hasCaptureLosses {
+		if _, err := db.Exec(ddlCaptureLosses); err != nil {
+			var mysqlErr *mysql.MySQLError
+			if !errors.As(err, &mysqlErr) || (mysqlErr.Number != 1142 && mysqlErr.Number != 1044) {
+				return fmt.Errorf("failed to create capture_losses: %w", err)
+			}
+			captureLossesWarn.Do(func() {
+				slog.Warn("could not create capture_losses; only the newest capture loss will be checked against a time window; "+
+					"run any bintrail command once with an account that has CREATE on the index database to add it",
+					"error", err)
+			})
+		}
+	}
 	hasPartitionHistory, err := tableExists(db, "partition_history")
 	if err != nil {
 		return err
@@ -1084,6 +1110,10 @@ func EnsureSchema(db *sql.DB) error {
 // snapshotIndexWarn keeps the missing-ALTER warning to once per process:
 // EnsureSchema runs on every command and, in the console, per request.
 var snapshotIndexWarn sync.Once
+
+// captureLossesWarn is snapshotIndexWarn's sibling for a capture_losses table
+// the account could not create.
+var captureLossesWarn sync.Once
 
 // ensureIndex runs an idempotent ALTER TABLE ADD INDEX: checks
 // information_schema.STATISTICS, bails out if the index exists, and swallows

@@ -36,8 +36,8 @@ func TestClassifyCaptureGap_acknowledgedLossChangesNothing(t *testing.T) {
 			if !state(c.at, true).GapAcknowledged() {
 				t.Fatal("fixture: the loss must read as acknowledged")
 			}
-			plain, whyPlain := classifyCaptureGap(state(c.at, false), since, until)
-			acked, whyAcked := classifyCaptureGap(state(c.at, true), since, until)
+			plain, whyPlain := classifyCaptureGap(state(c.at, false), nil, since, until)
+			acked, whyAcked := classifyCaptureGap(state(c.at, true), nil, since, until)
 			if plain != c.want {
 				t.Fatalf("unacknowledged = %v, want %v", plain, c.want)
 			}

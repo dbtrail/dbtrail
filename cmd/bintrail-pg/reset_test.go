@@ -222,6 +222,11 @@ func TestClearCheckpoint_RealCheckpointStampsLoss(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
+	// The discarded range goes to capture_losses first, while the row still
+	// holds the checkpoint it starts from.
+	mock.ExpectExec(`INSERT INTO capture_losses`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
 	// The stamp withdraws any acknowledgement of an earlier loss in the SAME
 	// statement: the discard is a new loss and must not be born acknowledged.
 	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+gap_acked_at\s+= NULL,\s+binlog_file`).
@@ -266,6 +271,11 @@ func TestClearCheckpoint_IndexWithoutGapAckedAt(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
+	// The discarded range goes to capture_losses first, while the row still
+	// holds the checkpoint it starts from.
+	mock.ExpectExec(`INSERT INTO capture_losses`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+gap_acked_at`).
 		WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_acked_at' in 'field list'"})
 	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+binlog_file`).
@@ -302,6 +312,7 @@ func TestClearCheckpoint_StampFailureIsNotRetried(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(7)))
+	mock.ExpectExec(`INSERT INTO capture_losses`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at`).WillReturnError(errors.New("lock wait timeout"))
 	mock.ExpectRollback()
 
@@ -426,5 +437,49 @@ func TestIsTableMissingErr(t *testing.T) {
 	}
 	if isTableMissingErr(errors.New("plain")) {
 		t.Error("a plain error is not table-missing")
+	}
+}
+
+// TestClearCheckpoint_LossRowBeforeStamp: the discarded range is written to
+// capture_losses in the reset's transaction, before the stamp that clears the
+// checkpoint it starts from. An index that does not have the table yet (reset
+// does not migrate) still gets the register stamp; any other failure of the
+// loss row fails the reset, so nothing is cleared without a record of it.
+func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		lossErr error
+		wantErr bool
+	}{
+		{"table missing: the register alone, as before", &mysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"}, false},
+		{"any other failure fails the reset", errors.New("lock wait timeout"), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatalf("sqlmock: %v", err)
+			}
+			defer db.Close()
+			mock.ExpectBegin()
+			mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
+				WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
+			mock.ExpectExec(`INSERT INTO capture_losses`).WillReturnError(c.lossErr)
+			if c.wantErr {
+				mock.ExpectRollback()
+			} else {
+				mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at`).WillReturnResult(sqlmock.NewResult(0, 1))
+				for _, col := range []string{"caught_up_at", "pg_caught_up_source_at", "pg_capture_from_lsn"} {
+					mock.ExpectExec(`UPDATE stream_state SET ` + col + ` = NULL WHERE id = 1`).WillReturnResult(sqlmock.NewResult(0, 1))
+				}
+				mock.ExpectCommit()
+			}
+			res, err := clearCheckpoint(context.Background(), db)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("clearCheckpoint = (%+v, %v), want error: %v", res, err, c.wantErr)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Errorf("expectations: %v", err)
+			}
+		})
 	}
 }

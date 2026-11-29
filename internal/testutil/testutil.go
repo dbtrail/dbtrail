@@ -431,6 +431,21 @@ func InitIndexTables(t *testing.T, db *sql.DB) {
 		CONSTRAINT single_row CHECK (id = 1)
 	) ENGINE=InnoDB`)
 
+	// capture_losses: every permanent capture loss with the stretch of time
+	// its events can lie in. Hand-inlined like snapshot_id_seq below (the
+	// indexer package's tests import this one); keep it in step with
+	// indexer.ddlCaptureLosses.
+	MustExec(t, db, `CREATE TABLE IF NOT EXISTS capture_losses (
+		id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		lost_from    DATETIME        DEFAULT NULL,
+		lost_at      DATETIME        NOT NULL,
+		detected_at  DATETIME        NOT NULL,
+		detail       TEXT            DEFAULT NULL,
+		incident_key CHAR(64)        NOT NULL,
+		UNIQUE KEY uk_incident (incident_key),
+		INDEX idx_lost_at (lost_at)
+	) ENGINE=InnoDB`)
+
 	MustExec(t, db, serverid.DDLBintrailServers)
 	MustExec(t, db, serverid.DDLBintrailServerChanges)
 

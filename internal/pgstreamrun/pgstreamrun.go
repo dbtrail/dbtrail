@@ -573,6 +573,14 @@ var ackCheckpoint = (*pgcapture.Capturer).AckCommitted
 // supervisor re-invokes One, and ensureSlot re-detects the lost slot at startup, which
 // reaches this stamp on that next run.
 func persistSlotLostPG(db *sql.DB, serverID uint32, detail string, logger *slog.Logger) {
+	// The loss row first, while stream_state still holds the checkpoint the
+	// loss starts from. A retry of the same lost slot finds the same row and
+	// extends it, so the first detection is never pushed later (the register
+	// below is, by design: it holds the newest detection).
+	if _, err := RecordCaptureLoss(context.Background(), db, detail); err != nil {
+		logger.Error("pgstreamrun: could not record the lost slot in capture_losses; a time window before its newest detection will not be refused",
+			"error", err, "detail", detail)
+	}
 	_, err := db.Exec(`
 		INSERT INTO stream_state (id, mode, flavor, server_id, last_checkpoint, gap_lost_at, gap_lost_detail)
 		VALUES (1, 'gtid', ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)
