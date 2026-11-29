@@ -1016,25 +1016,65 @@ func (k *tailKeeper) overBudgetLocked(key string, tail tailTable) string {
 // looked under the lock, and tail is the build's own, which no one else
 // touches. It reads nothing of the keeper's, except when tail is over the
 // bytes budget and idle tails may make room for it (roomIdle): it then
-// takes the lock to forget them (roomFor) and goes on from what is left.
+// takes the lock to count, not forget, what they hold (roomFor), and judges
+// against the rest. They are forgotten only at install, against the tail's
+// final size (overBudgetLocked): a tail that grows past even that room is
+// refused there, and the idle ones were not thrown away while it grew.
 func (k *tailKeeper) judgeAgainst(others int64) func(key string, tail tailTable) string {
 	return func(key string, tail tailTable) string {
 		why := k.judge(tail, others)
 		if why != "" && k.roomIdle > 0 && tail.Keys() <= k.budget.Keys {
-			others = k.roomFor(key, tail.Bytes())
+			others = k.roomFor(key)
 			why = k.judge(tail, others)
 		}
 		return why
 	}
 }
 
-// roomFor is makeRoomLocked under the lock, for a caller without it: what
-// the other tables' tails hold after.
-func (k *tailKeeper) roomFor(key string, need int64) int64 {
+// roomFor is what the tails of tables other than key hold, less what the
+// idle ones among them hold (idleTailsLocked), under the lock for a caller
+// without it.
+func (k *tailKeeper) roomFor(key string) int64 {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.makeRoomLocked(key, need)
-	return k.heldBytesLocked(key)
+	_, free := k.idleTailsLocked(key)
+	return k.heldBytesLocked(key) - free
+}
+
+// idleTail is a tail makeRoomLocked may forget, and when a statement last
+// asked for it.
+type idleTail struct {
+	key string
+	e   *tailEntry
+	at  time.Time
+}
+
+// idleTailsLocked is the tails of tables other than except that no statement
+// asked for in roomIdle, least recently asked first, and the bytes they hold;
+// under k.mu.
+func (k *tailKeeper) idleTailsLocked(except string) ([]idleTail, int64) {
+	if k.roomIdle <= 0 {
+		return nil, 0
+	}
+	cutoff := k.now().Add(-k.roomIdle)
+	asked := k.statementAsks()
+	var idle []idleTail
+	var free int64
+	for key, e := range k.tables {
+		if key == except || e.tail == nil || e.refused != "" || k.reading[key] {
+			continue
+		}
+		at := e.used
+		if asked != nil {
+			at = asked[key] // zero: no statement asked within the follower's idle
+		}
+		if at.Before(cutoff) {
+			idle = append(idle, idleTail{key, e, at})
+			free += e.tail.Bytes()
+		}
+	}
+	slices.SortFunc(idle, func(a, b idleTail) int { return a.at.Compare(b.at) })
+	return idle, free
 }
 
 // makeRoomLocked forgets, least recently asked first, the tails of tables
@@ -1054,32 +1094,10 @@ func (k *tailKeeper) makeRoomLocked(except string, need int64) {
 	if need+held <= k.budget.Bytes {
 		return
 	}
-	type idleTail struct {
-		key string
-		e   *tailEntry
-		at  time.Time
-	}
-	cutoff := k.now().Add(-k.roomIdle)
-	asked := k.statementAsks()
-	var idle []idleTail
-	var free int64
-	for key, e := range k.tables {
-		if key == except || e.tail == nil || e.refused != "" || k.reading[key] {
-			continue
-		}
-		at := e.used
-		if asked != nil {
-			at = asked[key] // zero: no statement asked within the follower's idle
-		}
-		if at.Before(cutoff) {
-			idle = append(idle, idleTail{key, e, at})
-			free += e.tail.Bytes()
-		}
-	}
+	idle, free := k.idleTailsLocked(except)
 	if need+held-free > k.budget.Bytes {
 		return
 	}
-	slices.SortFunc(idle, func(a, b idleTail) int { return a.at.Compare(b.at) })
 	for _, it := range idle {
 		if need+held <= k.budget.Bytes {
 			break
