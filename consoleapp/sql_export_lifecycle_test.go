@@ -496,6 +496,7 @@ func triggerAndFinish(t *testing.T, sup *baselineSupervisor, serverID string) st
 		t.Fatal(err)
 	}
 	st := waitForTerminalState(t, func() console.BaselineStatus { return sup.SQLExportStatus(serverID) })
+	waitForSQLExportBuilds(t, sup)
 	if st.State != "succeeded" {
 		t.Fatalf("build = %+v, want succeeded", st)
 	}
@@ -503,6 +504,28 @@ func triggerAndFinish(t *testing.T, sup *baselineSupervisor, serverID string) st
 	dir := sup.exportRuns[serverID].dir
 	sup.mu.Unlock()
 	return dir
+}
+
+// waitForSQLExportBuilds waits until every goroutine TriggerSQLExport
+// started on sup has returned. A build's status turns terminal before its
+// goroutine is done: a failed build's directory is removed after
+// (removeFailedSQLExport, which reads removeStagedBuildFn), then the
+// snapshot folder is let go and the prune after a publish runs. A test that
+// returns at the terminal status restores the package seams under that
+// tail, a data race seen on CI in
+// TestSQLExportRemoval_triggerMidRemovalKeepsTheNewBuild.
+func waitForSQLExportBuilds(t *testing.T, sup *baselineSupervisor) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		sup.exportBuilds.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a .sql build's goroutine did not return after its status turned terminal")
+	}
 }
 
 // TestSQLExportRealBuild_stampsDeadlineAndDownloads drives the full path a
@@ -716,6 +739,7 @@ func TestSQLExportPanic_removesTheBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := waitForTerminalState(t, func() console.BaselineStatus { return sup.SQLExportStatus("srv1") })
+	waitForSQLExportBuilds(t, sup)
 	if st.State != "failed" {
 		t.Fatalf("state = %s, want failed", st.State)
 	}
@@ -866,6 +890,7 @@ func TestSQLExportRemoval_triggerMidRemovalKeepsTheNewBuild(t *testing.T) {
 	}
 	close(gate)
 	waitForTerminalState(t, func() console.BaselineStatus { return sup.SQLExportStatus("srv1") })
+	waitForSQLExportBuilds(t, sup)
 }
 
 // TestSQLExportPreBuildWipe_stuckPreviousBuildStaysVisibleAndRetried: when

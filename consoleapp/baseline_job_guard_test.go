@@ -161,6 +161,11 @@ func TestBaselineJobGoroutines_survivePanicAndReportFailure(t *testing.T) {
 				t.Fatalf("trigger: %v", err)
 			}
 			st := waitForTerminalState(t, func() console.BaselineStatus { return tc.read(sup, serverID) })
+			if tc.name == "sql export" {
+				// Its goroutine still removes the failed build after the
+				// status turns terminal, through a seam later tests replace.
+				waitForSQLExportBuilds(t, sup)
+			}
 
 			if st.State != "failed" {
 				t.Errorf("state = %q, want failed: a job whose goroutine died must not report anything else", st.State)
