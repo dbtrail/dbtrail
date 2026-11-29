@@ -99,6 +99,15 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 		case r.DeltaCompacted != "":
 			deltaDetail[k] = "written again in full: " + r.DeltaCompacted
 		}
+		// Written right, as text, where a snapshot stores columns typed:
+		// said beside whatever else the detail says, so the table's lost
+		// speed is seen where the update is reported.
+		if r.PGTypedFallback != "" {
+			if deltaDetail[k] != "" {
+				deltaDetail[k] += "; "
+			}
+			deltaDetail[k] += r.PGTypedFallback
+		}
 	}
 
 	out := make([]RefreshOutcome, 0, len(tables))

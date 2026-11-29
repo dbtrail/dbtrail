@@ -316,6 +316,7 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 			}
 			slog.Warn("a PostgreSQL table could not be written with its typed columns; it is published with every column as text",
 				"schema", in.Schema, "table", in.Table, "error", err)
+			rep.PGTypedFallback = "written with every column as text: " + err.Error()
 		}
 	}
 	rep.Files = []string{filepath.Join(in.Schema, in.Table+".parquet")}
@@ -332,7 +333,8 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		}
 		keyidx.WriteBeside(ctx, in.Schema, in.Table, path, keys, in.DuckDBTuning)
 	}
-	// A PostgreSQL table's own key index (#3085), for its text key.
+	// A PostgreSQL table's own key index (#3085): it holds each key's text,
+	// whether the file stores the key as text or as a number.
 	if in.PG && len(in.PKCols) > 0 {
 		pgdelta.WriteKeyIndexBeside(ctx, in.Schema, in.Table, path, pgKeyNames(in.PKCols), in.DuckDBTuning)
 	}
@@ -340,9 +342,10 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 }
 
 // wantKeyIndex says whether a file the merge wrote gets a key index built:
-// a PostgreSQL baseline stores its key as text, which the index cannot hold,
-// so no DuckDB session is opened to find that out (it gets the index of
-// pgdelta instead); a table with no key has nothing to index.
+// a PostgreSQL baseline gets the index of pgdelta instead, which holds its
+// key's text whether the file stores the key as text or as a number, so no
+// DuckDB session is opened for this one; a table with no key has nothing to
+// index.
 func wantKeyIndex(in mergeInput) bool {
 	return !in.PG && len(in.PKCols) > 0
 }

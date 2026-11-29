@@ -20,8 +20,12 @@ import (
 func onlyRigWarnings(t *testing.T, logs string) {
 	t.Helper()
 	for _, l := range strings.Split(logs, "\n") {
+		// The rig's table declares id integer and holds the key "x|y"
+		// (pairRows): a rewrite of it cannot store the key as a number
+		// (#3383), and is written as text by rule, which it says.
 		if strings.Contains(l, "level=WARN") && !strings.Contains(l, "capture is behind the requested point") &&
-			!strings.Contains(l, "possible gap between baseline and this table's first indexed event") {
+			!strings.Contains(l, "possible gap between baseline and this table's first indexed event") &&
+			!strings.Contains(l, "has no single spelling for; it is written with every column as text") {
 			t.Fatalf("a warning on a chain with no fault: %s", l)
 		}
 	}

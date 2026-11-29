@@ -1635,17 +1635,23 @@ func pgBaselineConfig(req console.BaselineRequest, outputDir string) (pgbaseline
 		return pgbaseline.Config{}, err
 	}
 	return pgbaseline.Config{
-		QueryDSN:    req.SourceDSN,
-		ReplDSN:     replDSN,
-		SlotName:    req.Slot,
-		Publication: req.Publication,
-		Filters:     cliutil.BuildIndexFilters(strings.Join(req.Schemas, ","), ""),
-		OutputDir:   outputDir,
-		Compression: "zstd",
-		WriterID:    snapshotWriterID(req),
-		Parallelism: pgFullReadTables,
+		QueryDSN:     req.SourceDSN,
+		ReplDSN:      replDSN,
+		SlotName:     req.Slot,
+		Publication:  req.Publication,
+		Filters:      cliutil.BuildIndexFilters(strings.Join(req.Schemas, ","), ""),
+		OutputDir:    outputDir,
+		Compression:  "zstd",
+		WriterID:     snapshotWriterID(req),
+		Parallelism:  pgFullReadTables,
+		RowGroupSize: pgFullReadRowGroupSize,
 	}, nil
 }
+
+// pgFullReadRowGroupSize is the rows per row group of a PostgreSQL full
+// read's files: 0, pgbaseline's own default. A seam: a test sets it small,
+// so a table of a few rows spans several row groups the readers may skip.
+var pgFullReadRowGroupSize = 0
 
 // pgFullReadTables is how many tables a PostgreSQL full read started by the
 // daemon copies at once, each on a connection of its own to the source

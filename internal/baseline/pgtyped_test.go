@@ -85,7 +85,7 @@ func TestPGTypedColumns(t *testing.T) {
 // this build does not store is refused.
 func TestPGTypedColumnsFooter(t *testing.T) {
 	in := map[string]string{"a": "INTEGER", "n": "DECIMAL(12,2)", "Mixed Case|x": "DATE"}
-	enc, err := EncodePGTypedColumns(in)
+	enc, err := EncodePGTypedList(in, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestPGTypedColumnsFooter(t *testing.T) {
 		if err := json.Unmarshal([]byte(cols), &m); err != nil {
 			t.Fatal(err)
 		}
-		enc, err := EncodePGTypedColumns(m)
+		enc, err := EncodePGTypedList(m, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -3678,7 +3678,13 @@ not read the snapshots this one writes; until every reader is upgraded, set
 
 A file whose key is stored as a number says so in its footer. DBTrail
 0.154.1 and earlier refuse such a file with a message to update DBTrail or
-take a new snapshot; they never read the key as text. A
+take a new snapshot; they never read the key as text. So going back to
+0.154.1 or earlier leaves every table whose primary key has a `smallint`,
+`integer` or `bigint` column unreadable there, not only the tables that
+stored other columns typed, until that version takes a new snapshot. A
+full read taken with `BINTRAIL_PG_TYPED_COPY=0` before going back avoids
+it; an update with the switch off does not, as it leaves the table's file
+as it is beside its changes. A
 snapshot of an older version, its key as text, reads as before, and the
 first refresh that writes the table again stores its whole number key as a
 number, with nothing to do by hand.

@@ -171,14 +171,6 @@ func PGTypedColumns(rel PGRelation) map[string]string {
 	return out
 }
 
-// EncodePGTypedColumns is the footer value for columns, none of them a
-// primary key column, of the lowest version that holds every one of their
-// types: EncodePGTypedList with no key. A writer writes with
-// EncodePGTypedFor, which names the key columns a list holds.
-func EncodePGTypedColumns(columns map[string]string) (string, error) {
-	return EncodePGTypedList(columns, nil)
-}
-
 // EncodePGTypedList is the footer value for columns, of which key are the
 // primary key columns, of the lowest version that holds them: version 3
 // when key names any (pgtypedlist.Encode). Each name of key must be one of
@@ -218,9 +210,13 @@ func ParsePGTypedColumns(s string) (PGTypedList, error) {
 // beside a file find its rows by their key's text, so a disagreement would
 // read a column as another type than the table's.
 //
-// The key columns are checked here on their own, not by PGTypedColumns,
-// which leaves the key out of what a file of this build stores: a list may
-// name less than it does (an older file), never more.
+// The key columns are checked on their own, by their own rule
+// (pgTypedKeyAs) and against "key", rather than by comparing with what
+// PGTypedColumns gives: a key column stored typed is the one column whose
+// text the pairs beside a file match rows by, so it must be both of a type
+// whose text has one spelling and listed as a key column, which a list
+// written before version 3 never does. A list may name less than
+// PGTypedColumns gives (a file of an older version), never more.
 func CheckPGTypedColumns(rel PGRelation, l PGTypedList) error {
 	if len(l.Columns) == 0 && len(l.Key) == 0 {
 		return nil

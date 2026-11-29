@@ -216,7 +216,7 @@ func TestCheckPGTypedColumnsKey(t *testing.T) {
 // value written before version 3, byte for byte.
 func TestEncodePGTypedList(t *testing.T) {
 	cols := map[string]string{"a": "INTEGER", "d": "DATE"}
-	old, err := EncodePGTypedColumns(cols)
+	old, err := EncodePGTypedList(cols, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

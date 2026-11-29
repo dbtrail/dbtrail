@@ -89,7 +89,7 @@ func writeFoldBaseOld(t *testing.T, path string, rows [][]string) {
 	t.Helper()
 	cols := baseline.PGTypedColumns(foldRel)
 	delete(cols, "id")
-	enc, err := baseline.EncodePGTypedColumns(cols)
+	enc, err := baseline.EncodePGTypedList(cols, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

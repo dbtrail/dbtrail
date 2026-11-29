@@ -515,6 +515,15 @@ type TableReport struct {
 	// the window's changes were on disk (#2126); zero for a pair written from
 	// memory, and for a rewrite.
 	DeltaSpillPasses int
+	// PGTypedFallback, on a PostgreSQL table, says why it was written with
+	// every column as text when a snapshot of it stores some typed (#3315,
+	// #3383): writing it typed failed for a reason that is not one of its
+	// values, so the table is right but loses what its typed columns and key
+	// make faster until the next write. Empty when it was written typed,
+	// when nothing of it is stored typed, or when a value of it has no single
+	// spelling as its type (the table is then text by rule, as a snapshot of
+	// it is).
+	PGTypedFallback string
 	// LookupDuration and LookupRows are what locating the base rows the
 	// window touched cost (#2496): the time spent in that lookup and the
 	// base rows it examined (the matches when the keys were joined in
