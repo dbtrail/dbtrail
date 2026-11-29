@@ -108,10 +108,10 @@ var (
 	divHaving = regexp.MustCompile(`(?i)\bhaving\b`)
 	// divClauseEnd ends a GROUP BY or a HAVING clause.
 	divClauseEnd = regexp.MustCompile(`(?i)\b(?:having|order[\s\v]+by|limit|window|union|intersect|except|for|into|lock)\b|[;)]`)
-	// divBacktickName and backtickNameAtEnd are a name in backticks, anywhere
-	// and at the end; divSelectWord is SELECT.
+	// divBacktickName and divBacktickNameAtEnd are a name in backticks,
+	// anywhere and at the end; divSelectWord is SELECT.
 	divBacktickName      = regexp.MustCompile("`[^`]*`")
-	backtickNameAtEnd = regexp.MustCompile("`[^`]*`$")
+	divBacktickNameAtEnd = regexp.MustCompile("`[^`]*`$")
 	divSelectWord        = regexp.MustCompile(`(?i)\bselect\b`)
 	// castNull is a side that is a NULL written as a CAST.
 	castNull = regexp.MustCompile(`(?i)^(?:cast|convert)[\s\v]*\([\s\v]*null\b`)
@@ -1009,7 +1009,7 @@ func divSlashAliases(bl string) []string {
 				continue
 			}
 			toks := nameToken.FindAllString(text, -1)
-			if q := backtickNameAtEnd.FindString(text); q != "" {
+			if q := divBacktickNameAtEnd.FindString(text); q != "" {
 				out = append(out, q[1:len(q)-1])
 			} else if len(toks) > 0 {
 				out = append(out, unquote(toks[len(toks)-1]))

@@ -56,7 +56,8 @@ func TestRoundVeto(t *testing.T) {
 		"SELECT ROUND(SUM(price), 2) FROM t":                   true,
 		"SELECT ROUND(AVG(total), 2) FROM t":                   true, // a DOUBLE on the copy
 		"SELECT ROUND(SUM(qty * total), 2) FROM t":             true, // an expression
-		"SELECT ROUND(total / 3, 2) FROM t":                    true,
+		"SELECT ROUND(total / 3, 2) FROM t":                    false, // the copy's division macro checks its sides (divisioncopy.go)
+		"SELECT ROUND(total / 3 * 2, 2) FROM t":                true,
 		"SELECT ROUND(total * 1.0) FROM t":                     true,
 		"SELECT ROUND(CASE WHEN id > 1 THEN total END) FROM t": true,
 		"SELECT ROUND(ROUND(total, 2), 1) FROM t":              true, // a call: its type is not read

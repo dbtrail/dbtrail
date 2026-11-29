@@ -137,4 +137,3 @@ func TestDivMacros_overColumnsAndRefusals(t *testing.T) {
 		}
 	}
 }
-

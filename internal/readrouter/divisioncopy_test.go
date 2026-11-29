@@ -137,11 +137,11 @@ func TestWrapDivisions(t *testing.T) {
 func TestVetoOpts_divisionLeft(t *testing.T) {
 	o := CopyOptions{MySQLDivision: true, MySQLAvg: true}
 	for stmt, vetoed := range map[string]bool{
-		"SELECT k / 7 FROM t":                       false,
-		"SELECT ROUND(SUM(a) / COUNT(*), 2) FROM t": false,
-		"SELECT FLOOR(k / 7) FROM t":                true,
-		"SELECT k / ? FROM t":                       true,
-		"SELECT k / 7, FLOOR(k / 7) FROM t":         true,
+		"SELECT k / 7 FROM t":                                                  false,
+		"SELECT ROUND(SUM(a) / COUNT(*), 2) FROM t":                            false,
+		"SELECT FLOOR(k / 7) FROM t":                                           true,
+		"SELECT k / ? FROM t":                                                  true,
+		"SELECT k / 7, FLOOR(k / 7) FROM t":                                    true,
 		"SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(ts) / 3600) * 3600) FROM t": false,
 	} {
 		got := VetoOpts(stmt, o)
@@ -177,11 +177,11 @@ func TestVetoOpts_divisionLeft(t *testing.T) {
 func TestRoundVeto_ofAQuotient(t *testing.T) {
 	for stmt, ok := range map[string]bool{
 		"SELECT ROUND(1.0 * l / o, 2) FROM (SELECT SUM(x) AS l, COUNT(*) AS o FROM t) b": true,
-		"SELECT ROUND(SUM(dbl) / COUNT(*), 2) FROM t":                                  true,
-		"SELECT ROUND(k / 7 * 100, 2) FROM t":                                          false,
-		"SELECT ROUND(k / 7, a) FROM t":                                                false,
-		"SELECT a FROM t ORDER BY ROUND(k / 7, 2)":                                     false,
-		"SELECT ROUND(k / 7, 2), ROUND(dbl, 2) FROM t":                                 false,
+		"SELECT ROUND(SUM(dbl) / COUNT(*), 2) FROM t":                                    true,
+		"SELECT ROUND(k / 7 * 100, 2) FROM t":                                            false,
+		"SELECT ROUND(k / 7, a) FROM t":                                                  false,
+		"SELECT a FROM t ORDER BY ROUND(k / 7, 2)":                                       false,
+		"SELECT ROUND(k / 7, 2), ROUND(dbl, 2) FROM t":                                   false,
 	} {
 		if got := RoundVeto(Shape(stmt), []string{"k", "x"}, []string{"dbl", "a"}); (got == "") != ok {
 			t.Errorf("RoundVeto(%q) = %q, want let through %v", stmt, got, ok)
