@@ -1,6 +1,7 @@
 package consoleapp
 
 import (
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-mysql-org/go-mysql/client"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 	drivermysql "github.com/go-sql-driver/mysql"
 
@@ -63,6 +65,18 @@ func TestStartStopNoSource(t *testing.T) {
 	}
 	if w := warnings(t, db); len(w) != 1 || w[0] != "Note 3084 Replication thread(s) for channel '' are already stopped." {
 		t.Errorf("its warnings: %q", w)
+	}
+	// The OK packet says how many rows SHOW WARNINGS lists.
+	c, err := client.Connect(addr, "admin", pw, "", func(c *client.Conn) error {
+		c.SetTLSConfig(&tls.Config{InsecureSkipVerify: true})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if res, err := c.Execute("STOP REPLICA"); err != nil || res.Warnings != 1 {
+		t.Errorf("STOP REPLICA over go-mysql's client: %+v %v, want 1 warning in the OK packet", res, err)
 	}
 	if code, _ := execErr(db, "START ALL SLAVES"); code != 0 {
 		t.Errorf("START ALL SLAVES with no source: %d, want OK", code)
