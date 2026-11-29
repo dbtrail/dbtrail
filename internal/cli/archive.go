@@ -655,7 +655,10 @@ func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.
 	var errs []error
 	for _, a := range actions {
 		switch a.Kind {
-		case archive.ActionInsert, archive.ActionUpdate:
+		case archive.ActionInsert, archive.ActionUpdate, archive.ActionArchiveShort:
+			if len(a.Changes) == 0 {
+				continue // an archive-short with nothing read to record
+			}
 			if !repair {
 				continue
 			}
@@ -687,22 +690,36 @@ func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.
 func applyUpsert(ctx context.Context, db *sql.DB, a archive.Action) error {
 	cols := []string{"partition_name", "bintrail_id"}
 	vals := []any{a.PartitionName, a.BintrailID}
-	var updates []string
+	var updates, guard []string
+	var guardArgs []any
 	for _, c := range a.Changes {
 		if !reconcileColumns[c.Column] {
 			return fmt.Errorf("column %q is not reconcile-writable", c.Column)
 		}
 		cols = append(cols, c.Column)
 		vals = append(vals, c.Value)
+		if c.Column == "s3_uploaded_at" && c.Value != nil && a.StampGuarded {
+			// The stamp holds only if the row still records the file
+			// size Diff read (archive.Action.StampGuarded). FIRST in the
+			// list: assignments run left to right and file_size_bytes may
+			// be rewritten by this same statement.
+			guard = append(guard, "s3_uploaded_at = IF(file_size_bytes <=> ?, VALUES(s3_uploaded_at), s3_uploaded_at)")
+			var size any
+			if a.StampGuardSize.Valid {
+				size = a.StampGuardSize.Int64
+			}
+			guardArgs = append(guardArgs, size)
+			continue
+		}
 		updates = append(updates, fmt.Sprintf("%s = VALUES(%s)", c.Column, c.Column))
 	}
 	q := fmt.Sprintf(
 		"INSERT INTO archive_state (%s) VALUES (%s) ON DUPLICATE KEY UPDATE %s",
 		strings.Join(cols, ", "),
 		strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", "),
-		strings.Join(updates, ", "),
+		strings.Join(append(guard, updates...), ", "),
 	)
-	_, err := db.ExecContext(ctx, q, vals...)
+	_, err := db.ExecContext(ctx, q, append(vals, guardArgs...)...)
 	return err
 }
 
@@ -743,9 +760,13 @@ func reconcileExecuteErr(rep *archive.Report, deepUnverified int, repair, prune 
 	if !prune {
 		pendingPrunes = rep.Prunes
 	}
-	if pendingRepairs+pendingPrunes+rep.SkippedUnverified+rep.SkippedRecent > 0 {
-		return fmt.Errorf("drift remains: %d insert/update(s) (need --repair), %d prune candidate(s) (need --prune), %d unverified, %d too recent",
-			pendingRepairs, pendingPrunes, rep.SkippedUnverified, rep.SkippedRecent)
+	// An archive-short is never addressed: --repair records what the object
+	// holds, after which every later run is in sync, so this run's exit code
+	// is the one signal a cron sees of rows that are in no archive. A
+	// stamp-withheld is not addressed either, until the upload happens.
+	if pendingRepairs+pendingPrunes+rep.SkippedUnverified+rep.SkippedRecent+rep.StampWithheld+rep.ArchiveShort > 0 {
+		return fmt.Errorf("drift remains: %d insert/update(s) (need --repair), %d prune candidate(s) (need --prune), %d unverified, %d too recent, %d upload(s) not of this file, %d archive(s) whose S3 object is not the file the row describes (see the report: it is the only record once --repair has run)",
+			pendingRepairs, pendingPrunes, rep.SkippedUnverified, rep.SkippedRecent, rep.StampWithheld, rep.ArchiveShort)
 	}
 	if deepUnverified > 0 {
 		return fmt.Errorf("%d file(s) could not be deep-verified (Parquet footer probe failed)", deepUnverified)
@@ -760,6 +781,8 @@ type reconcileReportJSON struct {
 	Updates        int                   `json:"updates"`
 	Prunes         int                   `json:"prune_candidates"`
 	Skipped        int                   `json:"skipped"`
+	StampWithheld  int                   `json:"stamp_withheld"`
+	ArchiveShort   int                   `json:"archive_short"`
 	DeepUnverified int                   `json:"deep_unverified"`
 	InSync         int                   `json:"in_sync"`
 	Executed       int                   `json:"executed"`
@@ -771,6 +794,9 @@ type reconcileActionJSON struct {
 	Partition  string `json:"partition"`
 	BintrailID string `json:"bintrail_id"`
 	Reason     string `json:"reason,omitempty"`
+	// Changes are the column writes the action carries (executed under
+	// --repair), so a consumer keeps what an archive-short recorded.
+	Changes map[string]any `json:"changes,omitempty"`
 }
 
 func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepUnverified, executed int, execErrs []error, repair, prune bool) error {
@@ -778,12 +804,20 @@ func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepU
 		j := reconcileReportJSON{
 			Inserts: rep.Inserts, Updates: rep.Updates, Prunes: rep.Prunes,
 			Skipped: rep.SkippedUnverified + rep.SkippedRecent, DeepUnverified: deepUnverified,
+			StampWithheld: rep.StampWithheld, ArchiveShort: rep.ArchiveShort,
 			InSync: rep.InSync, Executed: executed,
 		}
 		for _, a := range rep.Actions {
-			j.Actions = append(j.Actions, reconcileActionJSON{
+			ja := reconcileActionJSON{
 				Kind: string(a.Kind), Partition: a.PartitionName, BintrailID: a.BintrailID, Reason: a.Reason,
-			})
+			}
+			if len(a.Changes) > 0 {
+				ja.Changes = make(map[string]any, len(a.Changes))
+				for _, c := range a.Changes {
+					ja.Changes[c.Column] = c.Value
+				}
+			}
+			j.Actions = append(j.Actions, ja)
 		}
 		for _, e := range execErrs {
 			j.Errors = append(j.Errors, e.Error())
@@ -797,8 +831,17 @@ func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepU
 	if repair || prune {
 		mode = "execute"
 	}
-	fmt.Fprintf(w, "archive reconcile (%s): %d in sync, %d to insert, %d to update, %d prune candidate(s), %d skipped\n",
+	fmt.Fprintf(w, "archive reconcile (%s): %d in sync, %d to insert, %d to update, %d prune candidate(s), %d skipped",
 		mode, rep.InSync, rep.Inserts, rep.Updates, rep.Prunes, rep.SkippedUnverified+rep.SkippedRecent)
+	// Named only when present, so the line every existing report prints is
+	// unchanged.
+	if rep.StampWithheld > 0 {
+		fmt.Fprintf(w, ", %d S3 object(s) not the upload of their file", rep.StampWithheld)
+	}
+	if rep.ArchiveShort > 0 {
+		fmt.Fprintf(w, ", %d archive(s) whose S3 object is not the file the row describes", rep.ArchiveShort)
+	}
+	fmt.Fprintln(w)
 	for _, a := range rep.Actions {
 		fmt.Fprintf(w, "  [%s] %s / %s: %s\n", a.Kind, a.PartitionName, a.BintrailID, a.Reason)
 	}

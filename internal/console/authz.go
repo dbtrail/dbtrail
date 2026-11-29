@@ -250,6 +250,7 @@ var apiRoutePerms = []routePerm{
 	{"GET", "/api/sql-settings", ext.PermSettingsRead},
 	{"PUT", "/api/sql-settings", ext.PermSettingsWrite},
 	{"GET", "/api/flashback", ext.PermSettingsRead},
+	{"GET", "/api/flashback/cert", ext.PermSettingsRead},
 	// A router's numbers (#2318), read from the router by this process:
 	// counts, times and its settings, shown beside the port's on the same
 	// page, so the same tier. No row data and no account's name.

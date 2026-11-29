@@ -2588,6 +2588,9 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		LocalAccessPath: console.LocalAccessPath(opts.AuthFile),
 		MCPTokenPath:    opts.MCPTokenFile,
 		FlashbackPath:   flashbackFilePath(opts),
+		// The MySQL port's certificate, made once beside the port's settings
+		// and served by the router (#3257).
+		PortCertCreate: true,
 		// The SQL memory saved in the web interface (#2210), beside the
 		// servers file like the port's setting.
 		SQLSettingsPath: sqlSettingsFilePath(opts.ServersFile),

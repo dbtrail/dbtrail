@@ -2813,7 +2813,10 @@ What this is and is not:
   session it opens for as long as the MySQL connection lives, and keeps no
   password. That login works **over TLS only**, through
   `caching_sha2_password`; the port always offers TLS, and `mysql` uses it by
-  default; give a driver its TLS option. Without TLS it gets the same error 1045
+  default; give a driver its TLS option, and have every client check the
+  port's certificate (see "TLS on the port": `bintrail-console port cert` and
+  `--ssl-mode=VERIFY_CA`): without that check, whoever sits in the middle
+  could read the console's password. Without TLS it gets the same error 1045
   as a wrong password (the router's log says it was refused for not using TLS),
   so the answer does not tell the console's username apart.
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
@@ -3804,12 +3807,57 @@ address at it.
 #### TLS on the port
 
 **What a client gets with nothing set.** The port offers TLS to every client
-that asks for it, with a certificate the router makes up when it starts. The
-`mysql` client asks by default (`--ssl-mode=PREFERRED`), so its rows travel
-encrypted, and `--ssl-mode=REQUIRED` connects too. What no client can do is
-verify that certificate: `--ssl-mode=VERIFY_CA` and `VERIFY_IDENTITY` are
-refused, so a client cannot tell the port from something in the middle that
-impersonates it.
+that asks for it. With no certificate of yours, it serves the one DBTrail made
+for it: the capture service makes it once, keeps it beside the port's settings
+(`console-mysql-port-cert.pem` and its key, both readable by the service's
+account only), and the router serves it, so it stays the same across
+restarts. The router's startup lines, `bintrail-console port status` and the
+**Connect a SQL client** panel give its SHA-256 fingerprint.
+
+**Have your client check it.** A client that does not check the certificate is
+encrypted, but cannot tell the port from something in the middle that
+impersonates it, and that something could read every password the client
+sends, the web console's own login included. Get the file once (it is public;
+its key never leaves the service):
+
+```sh
+bintrail-console port cert > dbtrail-port.pem     # with Docker Compose: ./dbtrail port cert > dbtrail-port.pem
+```
+
+and give it to the client as the CA to check the port against:
+
+```sh
+mysql   -h 127.0.0.1 -P 3309 -u shop -p --ssl-mode=VERIFY_CA --ssl-ca=dbtrail-port.pem
+mariadb -h 127.0.0.1 -P 3309 -u shop -p --ssl-ca=dbtrail-port.pem --ssl-verify-server-cert
+```
+
+```python
+import pymysql
+conn = pymysql.connect(host="127.0.0.1", port=3309, user="shop", password="...",
+                       ssl={"ca": "dbtrail-port.pem"})
+```
+
+```go
+pool := x509.NewCertPool()
+pem, _ := os.ReadFile("dbtrail-port.pem")
+pool.AppendCertsFromPEM(pem)
+mysql.RegisterTLSConfig("dbtrail", &tls.Config{RootCAs: pool})
+db, _ := sql.Open("mysql", "shop:...(127.0.0.1:3309)/?tls=dbtrail")
+```
+
+The certificate names `localhost`, `127.0.0.1`, `::1` and the name of the
+machine (or container) the capture service runs on. `VERIFY_CA` checks that
+the certificate is this one and not the name, so it works from any address;
+a client that also checks the name (`--ssl-verify-server-cert` in `mariadb`,
+PyMySQL and Go given a CA) works on those names, and for any other address
+needs a certificate of your own that names it (below). Without the file, a
+client can still compare the fingerprint the server shows it with the one
+above. Clients that do not check (`--ssl-mode=REQUIRED`, `PREFERRED`) stay
+encrypted, and that is all.
+
+A router older than this version, or one whose capture service could not
+write the files, makes a certificate up at every start, as before: no client
+can check it, and its startup lines say so.
 
 **A certificate of your own.** Start the router with a certificate and its
 key, both PEM files:

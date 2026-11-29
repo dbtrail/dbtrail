@@ -923,7 +923,7 @@ When true, the router keeps a table of every statement shape each side answered 
 
 Certificate file (PEM, with its chain after it if any) the MySQL port offers to clients that ask for encryption, so they can verify it (ssl-mode VERIFY_CA or VERIFY_IDENTITY). Must be set together with router-tls-key; read only when the router starts.
 
-- Default: none: clients that ask for encryption get a certificate made up at start that they cannot verify.
+- Default: none: the port serves the certificate DBTrail made for it, the same across restarts (bintrail-console port cert prints it for clients to check).
 - Example: `router-tls-cert = /etc/dbtrail/tls/router.crt`
 - Environment variable: `BINTRAIL_ROUTER_TLS_CERT`
 - Read by: router.

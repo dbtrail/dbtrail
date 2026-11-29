@@ -54,8 +54,8 @@ func (st *footerScan) applyPGTyped() {
 				"path", file, "error", err)
 			continue
 		}
-		if len(typed) > 0 {
-			f.PGStored = typed
+		if len(typed.Columns) > 0 {
+			f.PGStored = typed.Columns
 			st.footers[file] = f
 		}
 	}

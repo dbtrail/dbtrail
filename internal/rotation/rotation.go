@@ -212,7 +212,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						if verified {
 							skipped = true
 						} else {
-							slog.Warn("existing archive file failed verification (truncated or unrecorded); re-archiving",
+							slog.Warn("existing archive file failed verification (truncated, unrecorded, or not the file archive_state records); re-archiving",
 								"partition", name, "file", outPath)
 						}
 					}
@@ -298,6 +298,26 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						// after its snapshot. Keeping the first attempt's time
 						// would skip it. A newer archived_at only makes
 						// `archive reconcile --prune-min-age` wait longer.
+						//
+						//
+						// s3_uploaded_at: a stamp left by an earlier upload
+						// describes the earlier file. When the new file holds
+						// other rows or has another size, the stamp is cleared:
+						// kept, it let a --retry run skip the upload, drop the
+						// partition against the older, smaller object in S3 and
+						// prune the only full copy. Cleared, the row reads as a
+						// pending upload until this file is uploaded, which
+						// keeps the drop waiting. A file with the same rows and
+						// size keeps it, so a rotate without --retry followed by
+						// a separate `bintrail upload` still drops on the next
+						// run instead of clearing the stamp every time.
+						//
+						// The assignment must stay FIRST: MySQL applies the
+						// assignments of ON DUPLICATE KEY UPDATE left to right,
+						// and a column named after its own assignment reads the
+						// new value. After row_count and file_size_bytes it
+						// would compare the new values with themselves and
+						// never clear.
 						newestFile, newestPos := archive.NewestColumns(newest)
 						if _, err := db.ExecContext(ctx,
 							`INSERT INTO archive_state
@@ -305,6 +325,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 								 max_event_id, max_binlog_file, max_start_pos)
 							VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 							ON DUPLICATE KEY UPDATE
+								s3_uploaded_at = IF(row_count <=> VALUES(row_count) AND file_size_bytes <=> VALUES(file_size_bytes), s3_uploaded_at, NULL),
 								local_path = VALUES(local_path),
 								file_size_bytes = VALUES(file_size_bytes),
 								row_count = VALUES(row_count),
@@ -335,17 +356,37 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							).Scan(&uploadedAt)
 							switch {
 							case err == nil && uploadedAt.Valid:
-								slog.Info("skipping existing S3 upload (--retry)", "partition", name)
-								if opts.Format != "json" {
-									fmt.Fprintf(os.Stdout, "skipped S3 upload for %s (already uploaded)\n", name)
+								// The stamp says an upload happened, not that
+								// it was of this file: a row stamped before the
+								// file was written again, or by a run that
+								// raced one, names an older object. Only an
+								// object of the local file's size is trusted.
+								same, why, herr := s3ObjectIsLocalFile(ctx, s3Client, s3Bucket, s3Key, outPath)
+								if herr != nil && ctx.Err() != nil {
+									return Result{}, fmt.Errorf("check S3 object for %s: %w", name, herr)
 								}
-								skipUpload = true
+								if same {
+									slog.Info("skipping existing S3 upload (--retry)", "partition", name)
+									if opts.Format != "json" {
+										fmt.Fprintf(os.Stdout, "skipped S3 upload for %s (already uploaded)\n", name)
+									}
+									skipUpload = true
+								} else {
+									slog.Warn("archive_state says this partition was uploaded, but the S3 object is not this archive file; uploading it again",
+										"partition", name, "bucket", s3Bucket, "key", s3Key, "reason", why)
+								}
 							case err != nil && !errors.Is(err, sql.ErrNoRows):
 								return Result{}, fmt.Errorf("check S3 upload state for %s: %w", name, err)
 							}
 						}
 
 						if !skipUpload {
+							// The size of what is about to be sent: the stamp
+							// below holds only while the row still records it.
+							var sentSize int64
+							if fi, err := os.Stat(outPath); err == nil {
+								sentSize = fi.Size()
+							}
 							if err := uploadFileFunc(ctx, s3Client, outPath, s3Bucket, s3Key); err != nil {
 								// Propagate context cancellation (e.g. SIGINT in daemon mode)
 								// instead of logging a misleading S3 warning for every remaining partition.
@@ -365,13 +406,22 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 								deferredCount++
 								continue
 							}
-							if _, err := db.ExecContext(ctx,
-								`UPDATE archive_state
-									SET s3_bucket = ?, s3_key = ?, s3_uploaded_at = UTC_TIMESTAMP()
-								WHERE partition_name = ? AND bintrail_id = ?`,
-								s3Bucket, s3Key, name, opts.BintrailID,
-							); err != nil {
+							stamped, recorded, err := stampRotationUpload(ctx, db, name, opts.BintrailID, s3Bucket, s3Key, sentSize)
+							if err != nil {
 								return Result{}, fmt.Errorf("update archive state S3 info for %s: %w", name, err)
+							}
+							if !stamped {
+								// Another rotation archived the partition again
+								// while this one uploaded: the row describes its
+								// file, and the count check below would read its
+								// row_count and drop against the object just sent.
+								slog.Warn("archive_state records a different file for this partition than the one just uploaded (another rotation archived it again meanwhile); not marking it uploaded and not dropping it",
+									"partition", name, "uploaded_bytes", sentSize, "recorded_bytes", recorded)
+								if opts.Format != "json" {
+									fmt.Fprintf(os.Stdout, "skipped drop for %s (archived again while it was uploaded; the next run archives and uploads it again)\n", name)
+								}
+								deferredCount++
+								continue
 							}
 							slog.Info("uploaded archive to S3", "partition", name, "bucket", s3Bucket, "key", s3Key)
 							if opts.Format != "json" {
@@ -392,7 +442,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							"partition", name, "pending_sources", strings.Join(pendingBy, ","))
 						if opts.Format != "json" {
 							fmt.Fprintf(os.Stdout, "skipped drop for %s (pending S3 upload for %s)\n", name, strings.Join(pendingBy, ", "))
-							fmt.Fprintf(os.Stdout, "  run 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>' with that source's values to retry\n")
+							fmt.Fprint(os.Stdout, pendingUploadAdvice)
 						}
 						// A still-pending upload is an undropped partition too — count it
 						// so the loop escalates rather than reporting a healthy cycle.
@@ -541,7 +591,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							"partition", name, "pending_sources", strings.Join(pendingBy, ","))
 						if opts.Format != "json" {
 							fmt.Fprintf(os.Stdout, "skipped drop for %s (pending S3 upload for %s)\n", name, strings.Join(pendingBy, ", "))
-							fmt.Fprintf(os.Stdout, "  run 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>' with that source's values to retry\n")
+							fmt.Fprint(os.Stdout, pendingUploadAdvice)
 						}
 						// Counted like the archive branch's skip (#2094): an
 						// hour held by an upload that never completes must
@@ -662,6 +712,80 @@ func dropLevel(opts Options) slog.Level {
 		return slog.LevelDebug
 	}
 	return slog.LevelInfo
+}
+
+// stampRotationUpload records the upload of a file of sentSize bytes. It
+// stamps only while the row still records that size (or none): two rotations
+// of one index can run at once (the daemon and a manual run), and a stamp
+// written after the other one archived the partition again would name this
+// upload as the upload of its file. It returns whether the row was stamped
+// and, when it was not, the size the row records (-1: no row).
+func stampRotationUpload(ctx context.Context, db *sql.DB, partition, bintrailID, bucket, key string, sentSize int64) (bool, int64, error) {
+	res, err := db.ExecContext(ctx,
+		`UPDATE archive_state
+			SET s3_bucket = ?, s3_key = ?, s3_uploaded_at = UTC_TIMESTAMP()
+		WHERE partition_name = ? AND bintrail_id = ?
+		  AND (file_size_bytes = ? OR file_size_bytes IS NULL OR file_size_bytes = 0)`,
+		bucket, key, partition, bintrailID, sentSize)
+	if err != nil {
+		return false, 0, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, 0, nil
+	}
+	// No change: a row of another file, no row, or a row that already held
+	// these values (a second stamp within the same second).
+	var recorded sql.NullInt64
+	err = db.QueryRowContext(ctx,
+		`SELECT file_size_bytes FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
+		partition, bintrailID).Scan(&recorded)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, -1, nil
+	case err != nil:
+		return false, 0, err
+	case !recorded.Valid || recorded.Int64 == 0 || recorded.Int64 == sentSize:
+		return true, 0, nil
+	}
+	return false, recorded.Int64, nil
+}
+
+// pendingUploadAdvice is what a run that leaves a partition for a pending
+// upload tells the operator: either way of uploading clears it, the one
+// rotate does itself and the separate `bintrail upload` of a run that
+// archives without S3.
+const pendingUploadAdvice = "  upload it with that source's values, either 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>'\n" +
+	"  or 'bintrail upload --source <archive dir> --destination s3://... --index-dsn ...'; the next rotate then drops it\n"
+
+// headObjectSizeFunc reads an S3 object's size. A variable so tests answer
+// for the fake bucket.
+var headObjectSizeFunc = func(ctx context.Context, client *s3.Client, bucket, key string) (int64, bool, bool, error) {
+	return storage.S3ObjectSize(ctx, client, bucket, key)
+}
+
+// s3ObjectIsLocalFile reports whether the object at bucket/key has the size
+// of the local file at path: uploads send the file's bytes unchanged, so an
+// upload of this file has exactly its size. Anything that cannot be compared
+// (no object, no length, a failed HEAD, an unreadable local file) is false
+// with the reason; the caller uploads again, which costs one upload and
+// never a row. The HEAD error is returned too, so a cancelled run stops.
+func s3ObjectIsLocalFile(ctx context.Context, client *s3.Client, bucket, key, path string) (bool, string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, "local archive file unreadable: " + err.Error(), nil
+	}
+	size, known, exists, err := headObjectSizeFunc(ctx, client, bucket, key)
+	switch {
+	case err != nil:
+		return false, "could not read the S3 object: " + err.Error(), err
+	case !exists:
+		return false, "no S3 object at the key", nil
+	case !known:
+		return false, "the S3 object's size is not known", nil
+	case size != fi.Size():
+		return false, fmt.Sprintf("S3 object is %d bytes, the archive file %d", size, fi.Size()), nil
+	}
+	return true, "", nil
 }
 
 // uploadFileFunc is the function used to upload a file to S3. It defaults to
@@ -792,12 +916,13 @@ func fileExists(path string) bool {
 // file has no valid footer, even though its size is greater than zero). A
 // missing archive_state row or a footer/row-count mismatch both mean the
 // file cannot be trusted, so this returns false and the caller re-archives.
+// (3) When the row records a file size, the file must have it.
 func verifiedExistingArchive(ctx context.Context, db *sql.DB, outPath, partition, bintrailID string) (bool, error) {
-	var recordedRows sql.NullInt64
+	var recordedRows, recordedSize sql.NullInt64
 	err := db.QueryRowContext(ctx,
-		`SELECT row_count FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
+		`SELECT row_count, file_size_bytes FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
 		partition, bintrailID,
-	).Scan(&recordedRows)
+	).Scan(&recordedRows, &recordedSize)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
@@ -806,6 +931,17 @@ func verifiedExistingArchive(ctx context.Context, db *sql.DB, outPath, partition
 	}
 	if !recordedRows.Valid {
 		return false, nil
+	}
+	// The size too, when the row records one: the same rows written by
+	// another run (another compression, or a rotation that crossed this
+	// one) are another file. Trusted, its upload's stamp is refused on the
+	// size every cycle and the partition is put off forever; re-archived,
+	// the row describes the file again.
+	if recordedSize.Valid && recordedSize.Int64 > 0 {
+		fi, err := os.Stat(outPath)
+		if err != nil || fi.Size() != recordedSize.Int64 {
+			return false, nil
+		}
 	}
 	fileRows, err := archive.ValidateArchiveFile(outPath)
 	if err != nil {

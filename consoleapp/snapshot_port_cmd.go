@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -40,6 +41,7 @@ var portCmd = &cobra.Command{
   bintrail-console port on            turn it on; prints the password, once
   bintrail-console port status
   bintrail-console port new-password  replace the password
+  bintrail-console port cert          print its TLS certificate, for clients to check it
   bintrail-console port routing on    send what the copy cannot answer to MySQL
   bintrail-console port mode shop fast  answer shop from its last snapshot alone
   bintrail-console port max-behind shop 5m  past 5 minutes behind its source, MySQL answers shop
@@ -199,6 +201,7 @@ command says what is saved, not what that router applies.`,
 		portVerb("off", "Turn the MySQL port off", func(ctx context.Context, c *ctlClient, w io.Writer) error {
 			return runPortSet(ctx, c, false, w)
 		}),
+		portVerb("cert", "Print the MySQL port's certificate, for a client to check the port against (--ssl-mode=VERIFY_CA --ssl-ca=<file>)", runPortCert),
 		portVerb("status", "Say whether the MySQL port is on, and where it answers", runPortStatus),
 		portVerb("new-password", "Replace the MySQL port's password. The old one stops working", runPortNewPassword),
 		routing,
@@ -385,6 +388,7 @@ type ctlPort struct {
 	Error             string `json:"error"`
 	Notice            string `json:"notice"`
 	Password          string `json:"password"`
+	TLSFingerprint    string `json:"tls_fingerprint"`
 }
 
 // portAnswer asks about the port. An answer that does not say whether the
@@ -513,6 +517,7 @@ func printPortPG(out io.Writer, p ctlPort, db string) {
 }
 
 func printPort(out io.Writer, p ctlPort, user string) {
+	defer printPortFingerprint(out, p)
 	if !*p.Enabled {
 		fmt.Fprintln(out, "The MySQL port is off. Turn it on:  bintrail-console port on")
 		return
@@ -775,4 +780,49 @@ func runPortMode(ctx context.Context, c *ctlClient, name, want string, wait time
 		case <-time.After(portModePoll):
 		}
 	}
+}
+
+// printPortFingerprint says which certificate the port serves, when DBTrail
+// made one (#3257): the router serves it unless it was given its own.
+func printPortFingerprint(out io.Writer, p ctlPort) {
+	if p.TLSFingerprint == "" {
+		return
+	}
+	fmt.Fprintf(out, "Its TLS certificate, the one DBTrail made for it unless the router was given its own (--tls-cert), has the SHA-256 fingerprint\n  %s\nGive clients the certificate to check the port against:  bintrail-console port cert > dbtrail-port.pem\n", p.TLSFingerprint)
+}
+
+// runPortCert prints the certificate DBTrail made for the MySQL port, as PEM
+// on stdout, so it can go straight into a file a client is given
+// (--ssl-ca), and its fingerprint on stderr.
+func runPortCert(ctx context.Context, c *ctlClient, out io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/api/flashback/cert", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("DBTrail at %s does not answer: %w", c.base, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return errors.New("DBTrail made no certificate for the MySQL port: the router serves one it makes up at every start, which no client can check. Restart the capture service from this version, or give the router a certificate of your own (--tls-cert, --tls-key) and give clients its CA")
+	default:
+		return fmt.Errorf("DBTrail answered %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	fp, err := console.PEMFingerprint(data)
+	if err != nil {
+		return fmt.Errorf("DBTrail answered something that is not a certificate: %w", err)
+	}
+	if _, err := out.Write(data); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "SHA-256 fingerprint %s. The router serves this certificate unless it was given its own (--tls-cert).\n", fp)
+	return nil
 }
