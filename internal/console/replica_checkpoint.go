@@ -93,13 +93,19 @@ func (s *Server) ReplicaCheckpoint(ctx context.Context, id string) (ReplicaCheck
 		return ReplicaCheckpoint{}, ErrReplicaUnknown
 	}
 	if err != nil {
-		return ReplicaCheckpoint{}, errors.New(config.ScrubDSNText(err.Error(), e.DSN, e.SourceDSN))
+		return ReplicaCheckpoint{}, scrubbedFor(e, err)
 	}
 	cp, err := readReplicaCheckpoint(ctx, b.db, b.dbName, time.Now)
 	if err != nil {
-		return ReplicaCheckpoint{}, errors.New(config.ScrubDSNText(err.Error(), e.DSN, e.SourceDSN))
+		return ReplicaCheckpoint{}, scrubbedFor(e, err)
 	}
 	return cp, nil
+}
+
+// scrubbedFor is err without e's index or source credentials: it goes to a
+// MySQL client's SHOW REPLICA STATUS row.
+func scrubbedFor(e ServerEntry, err error) error {
+	return errors.New(config.ScrubDSNText(err.Error(), e.DSN, e.SourceDSN))
 }
 
 // mysqlErrNumber is the MySQL error number in err, 0 when none.

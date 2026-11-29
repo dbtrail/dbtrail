@@ -1,6 +1,10 @@
 package console
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 // TestSourceServerIDOf (#3257): the source's server_id for Source_Server_Id,
 // from the checkpoint file's identity first, else MariaDB's identity.
@@ -23,5 +27,16 @@ func TestSourceServerIDOf(t *testing.T) {
 		if got := sourceServerIDOf(c.file, c.identity); got != c.want {
 			t.Errorf("sourceServerIDOf(%q, %q) = %d, want %d", c.file, c.identity, got, c.want)
 		}
+	}
+}
+
+// TestReplicaCheckpointErrorScrubbed: an error that repeats the index's or
+// the source's connection, or their passwords, reaches the client without
+// them.
+func TestReplicaCheckpointErrorScrubbed(t *testing.T) {
+	e := ServerEntry{DSN: "root:Idx-secret@tcp(127.0.0.1:1)/idx", SourceDSN: "dbtrail:Src-pass@tcp(db1:3306)/"}
+	err := scrubbedFor(e, errors.New("open root:Idx-secret@tcp(127.0.0.1:1)/idx: refused; the source said Src-pass is wrong; Idx-secret again"))
+	if msg := err.Error(); strings.Contains(msg, "Idx-secret") || strings.Contains(msg, "Src-pass") || !strings.Contains(msg, "refused") {
+		t.Errorf("scrubbed: %q", msg)
 	}
 }
