@@ -638,7 +638,7 @@ func sessionTableFacts(ctx context.Context, conn *sql.Conn) func(ref string) (ta
 		if err := json.Unmarshal(plan, &roots); err != nil || len(roots) == 0 {
 			return tableFacts{}, fmt.Errorf("its plan could not be read")
 		}
-		f.rows = correctRows(&roots[0])
+		f.rows = correctRows(&roots[0], nil)
 		return f, nil
 	}
 }
