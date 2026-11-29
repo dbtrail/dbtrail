@@ -528,6 +528,9 @@ func TestReplicaChannels(t *testing.T) {
 	} {
 		got, err := replicaChannels(parseShow(t, c.text), servers)
 		code, msg := myErr(err)
+		if err != nil {
+			t.Logf("%s -> ERROR %d: %s", c.text, code, msg)
+		}
 		if c.code != 0 {
 			if code != c.code || !strings.Contains(msg, c.msgHas) {
 				t.Errorf("%q: %d %q, want %d %q", c.text, code, msg, c.code, c.msgHas)
@@ -540,7 +543,9 @@ func TestReplicaChannels(t *testing.T) {
 	}
 	// Two names a channel cannot tell apart.
 	_, err := replicaChannels(parseShow(t, "SHOW REPLICA STATUS FOR CHANNEL 'shop'"), append(servers, src("5", "Shop", "mysql")))
-	if code, msg := myErr(err); code != 1235 || !strings.Contains(msg, "'shop' and 'Shop'") {
+	code, msg := myErr(err)
+	t.Logf("two sources shop and Shop -> ERROR %d: %s", code, msg)
+	if code != 1235 || !strings.Contains(msg, "'shop' and 'Shop'") {
 		t.Errorf("two sources named shop and Shop: %d %q", code, msg)
 	}
 	if got, err := replicaChannels(parseShow(t, "SHOW REPLICA STATUS"), nil); err != nil || len(got) != 0 {
@@ -690,6 +695,7 @@ func TestReplicaStatusEndToEnd(t *testing.T) {
 	if shop.host != "db1" || shop.port != 3307 || shop.io != "Connecting" || shop.sqlRun != "Yes" || shop.behind.Valid || shop.doDB != "shop" || shop.sslAllowed != "Yes" {
 		t.Errorf("shop's row: %+v", shop)
 	}
+	t.Logf("shop's Last_IO_Error over the wire: %s", shop.lastIOError)
 	if !strings.Contains(shop.lastIOError, "the source refused the connection") || !strings.Contains(shop.lastIOError, "cannot read this source's index") {
 		t.Errorf("shop's Last_IO_Error = %q; want the capture's error and why the index was not read", shop.lastIOError)
 	}
@@ -804,7 +810,9 @@ func TestReplicaStatusAPIErrors(t *testing.T) {
 	} {
 		set(c.status)
 		_, err := a.showReplicaStatus(c.sess, st)
-		if code, msg := myErr(err); code != c.code || !strings.Contains(msg, c.has) {
+		code, msg := myErr(err)
+		t.Logf("web interface status %d -> ERROR %d: %s", c.status, code, msg)
+		if code != c.code || !strings.Contains(msg, c.has) {
 			t.Errorf("status %d: %d %q, want %d %q", c.status, code, msg, c.code, c.has)
 		}
 	}
@@ -816,12 +824,15 @@ func TestReplicaStatusAPIErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("a refused capture state -> Last_IO_Error: %s", cell(t, res.Resultset, 0, "Last_IO_Error"))
 	if got := cell(t, res.Resultset, 0, "Last_IO_Error"); !strings.Contains(got, "capture state") || !strings.Contains(got, "read-only") {
 		t.Errorf("a refused capture state: Last_IO_Error = %q", got)
 	}
 	// Nobody answers.
 	dead := newAdminLogin(srv, "http://127.0.0.1:1")
-	if code, msg := myErr(func() error { _, err := dead.showReplicaStatus(sess, st); return err }()); code != 1593 || !strings.Contains(msg, "does not answer at http://127.0.0.1:1") {
+	code, msg := myErr(func() error { _, err := dead.showReplicaStatus(sess, st); return err }())
+	t.Logf("no web interface -> ERROR %d: %s", code, msg)
+	if code != 1593 || !strings.Contains(msg, "does not answer at http://127.0.0.1:1") {
 		t.Errorf("no web interface: %d %q", code, msg)
 	}
 }
