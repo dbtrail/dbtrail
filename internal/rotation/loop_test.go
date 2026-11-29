@@ -120,6 +120,9 @@ func TestLoopOptions(t *testing.T) {
 	if !o.ProtectUnarchived {
 		t.Error("ProtectUnarchived must be armed — without it the built-in rotation drops unarchived data")
 	}
+	if o.SlowCountDeferrals != 2 {
+		t.Errorf("SlowCountDeferrals = %d, want 2: the loop defers a partition too large to count with the table locked twice, then drops it in two steps", o.SlowCountDeferrals)
+	}
 	if o.QuietEmpty {
 		t.Error("QuietEmpty must be off unless the probe found a writerless index empty (#1715)")
 	}

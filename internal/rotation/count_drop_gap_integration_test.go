@@ -184,28 +184,7 @@ func TestPerform_unchangedArchivedPartitionIsDroppedUnderTheLock(t *testing.T) {
 // what that leaves open.
 func TestPerform_accountWithoutLockTablesStillDropsAndIsWarned(t *testing.T) {
 	root, dbName, name, _, opts := archivedRotationTable(t)
-	user := fmt.Sprintf("rot_nolock_%d", time.Now().UnixNano()%1_000_000)
-	testutil.MustExec(t, root, "CREATE USER '"+user+"'@'%' IDENTIFIED BY 'nolock-pw'")
-	t.Cleanup(func() { _, _ = root.Exec("DROP USER '" + user + "'@'%'") })
-	testutil.MustExec(t, root, "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX ON `"+dbName+"`.* TO '"+user+"'@'%'")
-
-	cfg, err := mysql.ParseDSN(testutil.IntegrationDSN(dbName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.User, cfg.Passwd = user, "nolock-pw"
-	// A new account's first login with caching_sha2_password needs TLS or
-	// the server's key: the server's own certificate, when it has one.
-	cfg.TLSConfig = "preferred"
-	db, err := sql.Open("mysql", cfg.FormatDSN())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	var me *mysql.MySQLError
-	if _, err := db.Exec("LOCK TABLES `" + dbName + "`.`binlog_events` WRITE"); !errors.As(err, &me) || me.Number != 1044 {
-		t.Fatalf("LOCK TABLES as the restricted account: %v, want access denied (1044)", err)
-	}
+	db := accountWithoutLockTables(t, root, dbName)
 
 	logs := captureSlog(t)
 	res, err := Perform(context.Background(), db, dbName, opts)
@@ -268,7 +247,7 @@ func TestPerform_slowLockedCountDefersOnlyThatPartition(t *testing.T) {
 
 	bigName, smallName := big.Format("p_2006010215"), small.Format("p_2006010215")
 	opts := Options{RetainDur: 24 * time.Hour, ArchiveDir: t.TempDir(), BintrailID: "test-uuid-slow",
-		ArchiveCompression: "zstd", Format: "text", AddFuture: 3, NoReplace: true}
+		ArchiveCompression: "zstd", Format: "text", AddFuture: 3, NoReplace: true, SlowCountDeferrals: 3}
 	res, err := Perform(context.Background(), db, dbName, opts)
 	if err != nil {
 		t.Fatalf("Perform: %v, want no error", err)
@@ -289,13 +268,11 @@ func TestPerform_slowLockedCountDefersOnlyThatPartition(t *testing.T) {
 	}
 }
 
-// An archive_state row that does not record its file's newest event (written
-// before max_event_id existed, or registered without reading the file) is
-// not trusted for a drop: the count alone cannot tell a replaced row. The
-// archive is discarded and the next cycle writes and records it again.
-func TestPerform_archiveWithoutItsNewestEventIsArchivedAgain(t *testing.T) {
-	db, dbName, name, _, opts := archivedRotationTable(t)
-	opts.Retry = true
+// restoredArchive writes the partition's archive file and registers it the
+// way restore-index and reconcile --repair do: row count and size, no newest
+// event (#2152 leaves it unrecorded on purpose).
+func restoredArchive(t *testing.T, db *sql.DB, dbName, name string, opts Options) {
+	t.Helper()
 	outPath, err := HiveArchivePath(opts.ArchiveDir, opts.BintrailID, name)
 	if err != nil {
 		t.Fatal(err)
@@ -303,7 +280,8 @@ func TestPerform_archiveWithoutItsNewestEventIsArchivedAgain(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := archive.ArchivePartition(context.Background(), db, dbName, name, outPath, opts.ArchiveCompression); err != nil {
+	st, err := archive.ArchivePartition(context.Background(), db, dbName, name, outPath, opts.ArchiveCompression)
+	if err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(outPath)
@@ -311,20 +289,209 @@ func TestPerform_archiveWithoutItsNewestEventIsArchivedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.MustExec(t, db, `INSERT INTO archive_state (partition_name, bintrail_id, local_path, file_size_bytes, row_count)
-		VALUES (?, ?, ?, ?, 1)`, name, opts.BintrailID, outPath, fi.Size())
+		VALUES (?, ?, ?, ?, ?)`, name, opts.BintrailID, outPath, fi.Size(), st.Rows)
+}
+
+// A row that records no newest event takes it from the verified file, so a
+// partition restore-index loaded back is dropped against its archive instead
+// of archived and uploaded again; the row still records none, so snapshot
+// updates keep reading the file.
+func TestPerform_archiveWithoutItsNewestEventIsComparedWithTheFile(t *testing.T) {
+	db, dbName, name, _, opts := archivedRotationTable(t)
+	opts.Retry = true
+	restoredArchive(t, db, dbName, name, opts)
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v", err)
+	}
+	if res.Dropped != 1 || res.Deferred != 0 {
+		t.Fatalf("cycle = %+v, want the partition dropped against its file", res)
+	}
+	var newest sql.NullInt64
+	if err := db.QueryRow("SELECT max_event_id FROM archive_state WHERE partition_name = ?", name).Scan(&newest); err != nil || newest.Valid {
+		t.Errorf("max_event_id = %v (%v), want it still unrecorded", newest, err)
+	}
+}
+
+// The file's newest event is compared like a recorded one: a row replaced
+// after the file was written keeps the count and is still caught.
+func TestPerform_archiveWithoutItsNewestEventStillCatchesAReplacedRow(t *testing.T) {
+	db, dbName, name, at, opts := archivedRotationTable(t)
+	opts.Retry = true
+	restoredArchive(t, db, dbName, name, opts)
+	testutil.MustExec(t, db, "DELETE FROM `"+dbName+"`.binlog_events WHERE pk_values = '1'")
+	if err := insertLateRow(db, dbName, at, "1"); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := Perform(context.Background(), db, dbName, opts)
 	if err != nil {
 		t.Fatalf("Perform: %v", err)
 	}
 	assertKeptAndDiscarded(t, db, dbName, name, res, 1)
+}
 
-	res, err = Perform(context.Background(), db, dbName, opts)
-	if err != nil || res.Dropped != 1 {
-		t.Fatalf("next cycle = %+v, %v, want the partition archived again and dropped", res, err)
+// bigPartitionTable is an index with one partition three days old holding
+// 2^17 rows, enough that counting them takes more than a millisecond, and a
+// partition for the current hour.
+func bigPartitionTable(t *testing.T) (*sql.DB, string, string) {
+	t.Helper()
+	db, dbName := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+	big := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Hour)
+	testutil.SetupPartitionedTable(t, db, dbName, []time.Time{big, time.Now().UTC().Truncate(time.Hour)})
+	testutil.InsertEvent(t, db, "binlog.000001", 100, 200, big.Add(30*time.Minute).Format("2006-01-02 15:04:05"), nil, "testdb", "users", 1, "1", nil, nil, []byte(`{"id":1}`))
+	for range 17 {
+		testutil.MustExec(t, db, "INSERT INTO `"+dbName+"`.binlog_events (binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values) SELECT binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values FROM `"+dbName+"`.binlog_events")
 	}
-	var newest sql.NullInt64
-	if err := db.QueryRow("SELECT max_event_id FROM archive_state WHERE partition_name = ?", name).Scan(&newest); err != nil || !newest.Valid || newest.Int64 == 0 {
-		t.Errorf("max_event_id = %v (%v), want the file's newest event recorded", newest, err)
+	return db, dbName, big.Format("p_2006010215")
+}
+
+func oneMillisecondLockedCount(t *testing.T) {
+	t.Helper()
+	floor, ceiling := lockedCheckFloor, lockedCheckCeiling
+	lockedCheckFloor, lockedCheckCeiling = time.Millisecond, time.Millisecond
+	t.Cleanup(func() { lockedCheckFloor, lockedCheckCeiling = floor, ceiling })
+}
+
+// A partition whose count with the table locked never fits is not deferred
+// forever: the loop defers it SlowCountDeferrals cycles in a row, then drops
+// it in two steps; the rotate command (zero) drops it so at once.
+func TestPerform_slowLockedCountIsDroppedInTwoStepsAfterItsDeferrals(t *testing.T) {
+	oneMillisecondLockedCount(t)
+	for _, deferrals := range []int{0, 2} {
+		t.Run(fmt.Sprint("deferrals=", deferrals), func(t *testing.T) {
+			db, dbName, name := bigPartitionTable(t)
+			opts := Options{RetainDur: 24 * time.Hour, ArchiveDir: t.TempDir(), BintrailID: "test-uuid-slow2",
+				ArchiveCompression: "zstd", Format: "text", NoReplace: true, Retry: true, SlowCountDeferrals: deferrals}
+			logs := captureSlog(t)
+			for cycle := 1; cycle <= deferrals+1; cycle++ {
+				res, err := Perform(context.Background(), db, dbName, opts)
+				if err != nil {
+					t.Fatalf("cycle %d: %v", cycle, err)
+				}
+				wantDropped := 0
+				if cycle == deferrals+1 {
+					wantDropped = 1
+				}
+				if res.Dropped != wantDropped || res.Deferred != 1-wantDropped {
+					t.Fatalf("cycle %d = %+v, want %d dropped", cycle, res, wantDropped)
+				}
+			}
+			if got := partitionList(t, db, dbName); strings.Contains(got, name) {
+				t.Errorf("partitions = %s, want %s dropped", got, name)
+			}
+			if logs.count(slog.LevelWarn, "so it is dropped with its last check and the drop as two steps") != 1 {
+				t.Error("want one warning saying the partition is dropped in two steps")
+			}
+			if logs.count(slog.LevelWarn, "so it was not dropped; its archive is kept") != deferrals {
+				t.Errorf("want %d warning(s) of a deferred partition", deferrals)
+			}
+		})
 	}
+}
+
+// In the two-step drop the check runs right before the ALTER: a row written
+// before it is seen, and the partition is kept.
+func TestPerform_rowWrittenBeforeTheTwoStepDropIsNotDropped(t *testing.T) {
+	root, dbName, name, at, opts := archivedRotationTable(t)
+	db := accountWithoutLockTables(t, root, dbName)
+	var hookErr error
+	beforeTableLock = func() { hookErr = insertLateRow(root, dbName, at, "2") }
+	t.Cleanup(func() { beforeTableLock = nil })
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v", err)
+	}
+	if hookErr != nil {
+		t.Fatalf("the late row was not written: %v", hookErr)
+	}
+	assertKeptAndDiscarded(t, root, dbName, name, res, 2)
+}
+
+// A lock request killed while it waits is asked again, not taken for a
+// refusal: the partition is dropped under the lock, with no warning.
+func TestPerform_killedLockRequestIsAskedAgain(t *testing.T) {
+	db, dbName, name, _, opts := archivedRotationTable(t)
+	shortDDLLock(t, 5)
+	end := holdRead(t, db, dbName)
+	killed := make(chan error, 1)
+	go func() {
+		waitForALTERWaiting(t, db, dbName)
+		var id int64
+		err := db.QueryRow("SELECT ID FROM information_schema.PROCESSLIST WHERE INFO LIKE ?", "LOCK TABLES `"+dbName+"`%").Scan(&id)
+		if err == nil {
+			_, err = db.Exec(fmt.Sprintf("KILL QUERY %d", id))
+		}
+		end()
+		killed <- err
+	}()
+	logs := captureSlog(t)
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if kerr := <-killed; kerr != nil {
+		t.Fatalf("could not kill the lock request: %v", kerr)
+	}
+	if err != nil {
+		t.Fatalf("Perform: %v, want the request asked again", err)
+	}
+	if res.Dropped != 1 {
+		t.Errorf("cycle = %+v, want the partition dropped", res)
+	}
+	if got := partitionList(t, db, dbName); strings.Contains(got, name) {
+		t.Errorf("partitions = %s, want %s dropped", got, name)
+	}
+	if logs.count(slog.LevelWarn, "refused to lock") != 0 {
+		t.Error("a killed lock request was taken for a refusal")
+	}
+}
+
+// The drop succeeded and only the UNLOCK failed: the partition is gone and
+// the cycle says so, instead of failing on a lock the closed connection
+// releases anyway.
+func TestPerform_failedUnlockAfterTheDropIsIgnored(t *testing.T) {
+	db, dbName, name, _, opts := archivedRotationTable(t)
+	prev := unlockTables
+	unlockTables = func(context.Context, *sql.Conn) error { return errors.New("unlock failed") }
+	t.Cleanup(func() { unlockTables = prev })
+
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil {
+		t.Fatalf("Perform: %v, want no error", err)
+	}
+	if res.Dropped != 1 {
+		t.Errorf("cycle = %+v, want the partition dropped", res)
+	}
+	if got := partitionList(t, db, dbName); strings.Contains(got, name) {
+		t.Errorf("partitions = %s, want %s dropped", got, name)
+	}
+}
+
+// accountWithoutLockTables opens dbName as a new account with every privilege
+// rotation uses on it except LOCK TABLES.
+func accountWithoutLockTables(t *testing.T, root *sql.DB, dbName string) *sql.DB {
+	t.Helper()
+	user := fmt.Sprintf("rot_nolock_%d", time.Now().UnixNano()%1_000_000)
+	testutil.MustExec(t, root, "CREATE USER '"+user+"'@'%' IDENTIFIED BY 'nolock-pw'")
+	t.Cleanup(func() { _, _ = root.Exec("DROP USER '" + user + "'@'%'") })
+	testutil.MustExec(t, root, "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX ON `"+dbName+"`.* TO '"+user+"'@'%'")
+	cfg, err := mysql.ParseDSN(testutil.IntegrationDSN(dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.User, cfg.Passwd = user, "nolock-pw"
+	// A new account's first login with caching_sha2_password needs TLS or
+	// the server's key: the server's own certificate, when it has one.
+	cfg.TLSConfig = "preferred"
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var me *mysql.MySQLError
+	if _, err := db.Exec("LOCK TABLES `" + dbName + "`.`binlog_events` WRITE"); !errors.As(err, &me) || me.Number != 1044 {
+		t.Fatalf("LOCK TABLES as the restricted account: %v, want access denied (1044)", err)
+	}
+	return db
 }

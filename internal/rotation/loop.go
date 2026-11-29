@@ -347,6 +347,12 @@ func loopOptions(retain time.Duration, retainRaw string, s Settings, t RotateTar
 		Format:            "json",
 		ProtectUnarchived: true,
 		QuietEmpty:        quietEmpty,
+		// An archived partition too large to count with the table locked is
+		// deferred twice, then dropped in two steps on the third cycle in a
+		// row (about two hours at the default 1h interval): a passing spike
+		// on the index server gets two more tries, a partition that never
+		// fits does not fill the disk.
+		SlowCountDeferrals: 2,
 	}
 	if t.ArchiveS3 != "" {
 		o.ArchiveDir = t.ArchiveDir

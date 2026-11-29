@@ -6,6 +6,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -69,7 +71,7 @@ func retryOnLockWait(ctx context.Context, db *sql.DB, stillSafe func(context.Con
 			}
 		}
 		err := attempt()
-		if err == nil || !isLockWaitTimeout(err) {
+		if err == nil || !(isLockWaitTimeout(err) || errors.Is(err, errLockInterrupted)) {
 			return err
 		}
 		if n >= ddlLockAttempts {
@@ -148,9 +150,66 @@ func lockedCheckLimit(took time.Duration) time.Duration {
 // bound. Nothing was dropped.
 var errLockedCheckTooSlow = errors.New("the last check before the drop took too long with the table locked")
 
-// errTableLockRefused: the index server refused to lock binlog_events, most
-// often because the index account lacks the LOCK TABLES privilege.
+// errLockedCheckStopped: the check that runs with the table locked was
+// stopped before its bound, by a KILL QUERY or a server shutting down.
+// Nothing was dropped.
+var errLockedCheckStopped = errors.New("the last check before the drop was stopped before its time limit")
+
+// errTableLockRefused: the index server refused to lock binlog_events: the
+// index account lacks the LOCK TABLES privilege, or the server does not
+// allow the statement (see lockRefused).
 var errTableLockRefused = errors.New("the index server refused to lock binlog_events")
+
+// errLockInterrupted: the lock request ended on an error that says nothing
+// about the table or the account (a deadlock, a KILL QUERY): it is tried
+// again like a lock wait timeout.
+var errLockInterrupted = errors.New("the request to lock binlog_events was interrupted")
+
+// lockRefused reports whether err, from LOCK TABLES, means the server will
+// not lock the table for this account at all, so asking again is useless:
+// a missing privilege (1044 database, 1142 table, 1227 global), a statement
+// the server does not support (1235), or a Percona XtraDB Cluster in
+// pxc_strict_mode=ENFORCING, which refuses LOCK TABLES with a generic 1105
+// that names the mode. Every other error is not a refusal.
+func lockRefused(err error) bool {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) {
+		return false
+	}
+	switch me.Number {
+	case 1044, 1142, 1227, 1235:
+		return true
+	case 1105:
+		return strings.Contains(me.Message, "pxc_strict_mode")
+	}
+	return false
+}
+
+// lockInterrupted reports whether err, from LOCK TABLES, is one to try
+// again: a deadlock (1213) or the statement killed while it waited (1317).
+func lockInterrupted(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && (me.Number == 1213 || me.Number == 1317)
+}
+
+// lockedCheckFailure names why the check made with the table locked failed,
+// when the server stopped it: errLockedCheckTooSlow when it ran to limit
+// (3024, or a 1317 at the limit, which is what 8.0 returns for a COUNT(*)
+// it reads with a parallel scan), errLockedCheckStopped when a 1317 came
+// before it. nil when err is not the server stopping the statement.
+func lockedCheckFailure(err error, took, limit time.Duration) error {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) {
+		return nil
+	}
+	switch {
+	case me.Number == 3024, me.Number == 1317 && took >= limit*9/10:
+		return fmt.Errorf("%w (%s): %v", errLockedCheckTooSlow, limit, err)
+	case me.Number == 1317:
+		return fmt.Errorf("%w (after %s of %s): %v", errLockedCheckStopped, took.Round(time.Millisecond), limit, err)
+	}
+	return nil
+}
 
 // dropUnderTableLock runs q, an ALTER of binlog_events in database dbName,
 // right after check approves the table, with no write to the table possible
@@ -165,14 +224,16 @@ var errTableLockRefused = errors.New("the index server refused to lock binlog_ev
 // transaction the same way, and the check then sees its rows.
 //
 // The lock is asked for like an ALTER (ddlLockWait, ddlLockAttempts, and
-// stillSafe before each retry). While it is held, writes to the table wait
-// for check and q, so check must be quick: a check that the server stops at
-// its bound (see lockedCheckLimit) ends the attempts with
-// errLockedCheckTooSlow, and nothing is dropped.
+// stillSafe before each retry), and a deadlock or a KILL of the request is
+// tried again the same way. While the lock is held, every statement on the
+// table, reads included, waits for check and q, so check gets limit, which
+// it must pass to the server (limitedSelectHint): a check that the server
+// stops ends the attempts with errLockedCheckTooSlow or
+// errLockedCheckStopped, and nothing is dropped.
 //
-// Any refusal of the lock by the server other than a lock wait timeout ends
-// with errTableLockRefused before anything is changed.
-func dropUnderTableLock(ctx context.Context, db *sql.DB, dbName, q string, stillSafe func(context.Context) error, check func(context.Context, *sql.Conn) error) error {
+// A refusal of the lock (lockRefused) ends with errTableLockRefused before
+// anything is changed. Any other error is returned as it is.
+func dropUnderTableLock(ctx context.Context, db *sql.DB, dbName, q string, stillSafe func(context.Context) error, limit time.Duration, check func(context.Context, *sql.Conn, time.Duration) error) error {
 	return retryOnLockWait(ctx, db, stillSafe, func() error {
 		conn, err := lockWaitConn(ctx, db)
 		if err != nil {
@@ -183,24 +244,38 @@ func dropUnderTableLock(ctx context.Context, db *sql.DB, dbName, q string, still
 			beforeTableLock()
 		}
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("LOCK TABLES `%s`.`binlog_events` WRITE", dbName)); err != nil {
-			var me *mysql.MySQLError
-			if errors.As(err, &me) && !isLockWaitTimeout(err) {
+			switch {
+			case lockRefused(err):
 				return fmt.Errorf("%w: %v", errTableLockRefused, err)
+			case lockInterrupted(err):
+				return fmt.Errorf("%w: %v", errLockInterrupted, err)
 			}
 			return err
 		}
-		if err := check(ctx, conn); err != nil {
-			if isQueryTimeout(err) {
-				return fmt.Errorf("%w: %v", errLockedCheckTooSlow, err)
+		start := time.Now()
+		if err := check(ctx, conn, limit); err != nil {
+			if stopped := lockedCheckFailure(err, time.Since(start), limit); stopped != nil {
+				return stopped
 			}
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, q); err != nil {
 			return err
 		}
-		_, err = conn.ExecContext(ctx, "UNLOCK TABLES")
-		return err
+		// The partition is gone. An UNLOCK that fails changes nothing: the
+		// connection is discarded, and the lock ends with it.
+		if err := unlockTables(ctx, conn); err != nil {
+			slog.Debug("rotation: UNLOCK TABLES after the drop failed; the connection is discarded, which releases the lock", "error", err)
+		}
+		return nil
 	})
+}
+
+// unlockTables releases the table lock of conn. A variable so a test can
+// make it fail.
+var unlockTables = func(ctx context.Context, conn *sql.Conn) error {
+	_, err := conn.ExecContext(ctx, "UNLOCK TABLES")
+	return err
 }
 
 // beforeTableLock runs right before dropUnderTableLock asks for the table:
@@ -212,15 +287,6 @@ var beforeTableLock func()
 // limit. It goes right after the SELECT keyword.
 func limitedSelectHint(limit time.Duration) string {
 	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) */", max(1, limit.Milliseconds()))
-}
-
-// isQueryTimeout reports whether err is the server stopping a SELECT at its
-// MAX_EXECUTION_TIME: 3024, or 1317 ("interrupted"), which is what 8.0
-// returns for a COUNT(*) it reads with a parallel scan. 1317 is also a KILL
-// QUERY of the statement, which asks for the same: let the table go.
-func isQueryTimeout(err error) bool {
-	var me *mysql.MySQLError
-	return errors.As(err, &me) && (me.Number == 3024 || me.Number == 1317)
 }
 
 // isLockWaitTimeout reports whether err is MySQL's 1205, which is what a

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -93,6 +94,16 @@ type Options struct {
 	// one-shot command waits a bounded time. Either way a lock still held
 	// is a *BusyError and the cycle changes nothing.
 	LockWait time.Duration
+	// SlowCountDeferrals is how many cycles in a row may defer an archived
+	// partition whose count with the table locked passes its bound, before
+	// the next one drops it the way it was dropped before that lock: the
+	// last check and the DROP as two steps, with a warning. The count is kept
+	// in this process (see slowCounts), so it means something only to a
+	// caller that runs Perform again in the same process: the built-in loop
+	// sets it; the explicit rotate command leaves it zero, which drops in two
+	// steps at the first such count instead of deferring the partition
+	// forever, one run after another.
+	SlowCountDeferrals int
 }
 
 // afterLock runs right after a cycle takes its lock: a seam for tests that
@@ -525,6 +536,21 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 					if err != nil {
 						return Result{}, fmt.Errorf("read archived row count for %s: %w", name, err)
 					}
+					if skipped && archived.Rows.Valid && !archived.MaxEventID.Valid {
+						// A row that records no newest event (written by
+						// restore-index or reconcile --repair, which leave it
+						// unrecorded on purpose, #2152, or before the column)
+						// describes the file verified above, so the file says
+						// what its newest event is. Read for this comparison
+						// only: recording it would hide the file from
+						// snapshot updates.
+						if c, rerr := archive.ReadContent(ctx, outPath); rerr == nil {
+							archived.MaxEventID = sql.NullInt64{Int64: int64(c.EventID), Valid: true}
+						} else {
+							slog.Warn("could not read the newest event of an archive whose record lacks it; the partition is archived again",
+								"partition", name, "file", outPath, "error", rerr)
+						}
+					}
 					countStart := time.Now()
 					live, err := partitionShapeOf(ctx, db, dbName, name, 0)
 					countTook := time.Since(countStart)
@@ -553,11 +579,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 					// lock before each retry, so a partition that changes while
 					// the table stays in use stops the retries (#2280). With the
 					// lock, it is bounded by what the count above took.
-					unchanged := func(ctx context.Context, q rowQuerier, locked bool) error {
-						var limit time.Duration
-						if locked {
-							limit = lockedCheckLimit(countTook)
-						}
+					unchanged := func(ctx context.Context, q rowQuerier, limit time.Duration) error {
 						live, err := partitionShapeOf(ctx, q, dbName, name, limit)
 						if err != nil {
 							return fmt.Errorf("recount partition %s before drop: %w", name, err)
@@ -567,8 +589,43 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						}
 						return nil
 					}
-					if err := dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged); err != nil {
+					slowKey := dbName + "\x00" + name
+					err = dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged, lockedCheckLimit(countTook), false)
+					if errors.Is(err, errLockedCheckTooSlow) {
+						if n := slowCounts.note(slowKey); n > opts.SlowCountDeferrals {
+							// Deferred for as long as allowed: dropping it in
+							// two steps is a small risk to one partition,
+							// keeping it forever fills the disk.
+							slog.Warn("rotation: counting this partition with the index table locked takes too long, so it is dropped with its last check and the drop as two steps; a row written into the partition between them is dropped without being in the archive",
+								"partition", name, "limit", lockedCheckLimit(countTook), "slow_counts_in_a_row", n, "error", err)
+							if opts.Format != "json" {
+								fmt.Fprintf(os.Stdout, "dropping %s without the table lock (counting it with the table locked took over %s, %d time(s) in a row)\n", name, lockedCheckLimit(countTook), n)
+							}
+							err = dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged, 0, true)
+						} else {
+							// Only this partition: its archive stays, and the
+							// partitions after it and the add go on.
+							slog.Warn("rotation: counting this partition with the index table locked took too long, so it was not dropped; its archive is kept and the next cycle tries again",
+								"partition", name, "limit", lockedCheckLimit(countTook), "slow_counts_in_a_row", n, "drops_without_the_lock_after", opts.SlowCountDeferrals, "error", err)
+							if opts.Format != "json" {
+								fmt.Fprintf(os.Stdout, "skipped drop for %s (counting it with the table locked took over %s; the next run tries again)\n", name, lockedCheckLimit(countTook))
+							}
+							deferredCount++
+							continue
+						}
+					}
+					if errors.Is(err, errLockedCheckStopped) {
+						slog.Warn("rotation: the count of this partition with the index table locked was stopped before its time limit (a KILL QUERY, or the server shutting down), so it was not dropped; its archive is kept and the next cycle tries again",
+							"partition", name, "error", err)
+						if opts.Format != "json" {
+							fmt.Fprintf(os.Stdout, "skipped drop for %s (its count with the table locked was stopped; the next run tries again)\n", name)
+						}
+						deferredCount++
+						continue
+					}
+					if err != nil {
 						if errors.Is(err, errChangedWhileWaiting) {
+							slowCounts.forget(slowKey)
 							// The archive is as stale as one the count above
 							// refuses, and is discarded the same way.
 							slog.Warn("partition changed right before its drop; deferring drop and discarding the stale archive for re-archive next cycle",
@@ -578,21 +635,6 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							}
 							if err := discardStaleArchive(ctx, db, lock, name, opts.BintrailID, outPath); err != nil {
 								return Result{}, err
-							}
-							deferredCount++
-							continue
-						}
-						if errors.Is(err, errLockedCheckTooSlow) {
-							// Only this partition is too large to count while
-							// the table is locked: its archive stays, and the
-							// partitions after it and the add go on. The next
-							// cycle tries again, with a bound from its own
-							// count; a partition that never fits keeps being
-							// deferred, which the loop escalates.
-							slog.Warn("rotation: counting this partition with the index table locked took too long, so it was not dropped; its archive is kept and the next cycle tries again",
-								"partition", name, "limit", lockedCheckLimit(countTook), "error", err)
-							if opts.Format != "json" {
-								fmt.Fprintf(os.Stdout, "skipped drop for %s (counting it with the table locked took over %s; the next run tries again)\n", name, lockedCheckLimit(countTook))
 							}
 							deferredCount++
 							continue
@@ -613,6 +655,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						}
 						return Result{}, fmt.Errorf("failed to drop partition %s: %w", name, err)
 					}
+					slowCounts.forget(slowKey)
 					droppedCount++
 					slog.Log(ctx, dropLevel(opts), "dropped partition", "db", dbName, "partition", name)
 					if opts.Format != "json" {
@@ -1164,17 +1207,19 @@ func dropPartitions(ctx context.Context, db *sql.DB, dbName string, names []stri
 
 // dropArchivedPartition drops one archived partition only while it still
 // holds what its archive holds. unchanged checks that: it runs on the
-// connection that holds binlog_events locked for writing, right before the
-// DROP on that connection (dropUnderTableLock), and on the pool before each
-// retry. Like dropPartitions, it records the drop first and asks held before
-// the record and before every attempt.
+// connection that holds binlog_events locked for writing, bounded by limit,
+// right before the DROP on that connection (dropUnderTableLock), and on the
+// pool, unbounded, before each retry. Like dropPartitions, it records the
+// drop first and asks held before the record and before every attempt.
 //
-// An index server that refuses the lock (most often: the index account
-// lacks the LOCK TABLES privilege) gets the drop as it ran before the lock
-// existed: unchanged on the pool before each retry and a plain ALTER, with a
-// warning that says what that leaves open. Refusing to drop instead would let
-// the index grow until its disk fills.
-func dropArchivedPartition(ctx context.Context, db *sql.DB, dbName, name string, held func(context.Context) error, unchanged func(context.Context, rowQuerier, bool) error) error {
+// twoStep, and an index server that refuses the lock (most often: the index
+// account lacks the LOCK TABLES privilege), get the drop as it ran before
+// the lock existed: unchanged on the pool right before the first attempt
+// and before each retry, and a plain ALTER. A refused lock also logs a
+// warning that says what that leaves open; a caller that asks for twoStep
+// says why. Refusing to drop instead would let the index grow until its disk
+// fills.
+func dropArchivedPartition(ctx context.Context, db *sql.DB, dbName, name string, held func(context.Context) error, unchanged func(context.Context, rowQuerier, time.Duration) error, limit time.Duration, twoStep bool) error {
 	if held != nil {
 		if err := held(ctx); err != nil {
 			return err
@@ -1190,20 +1235,51 @@ func dropArchivedPartition(ctx context.Context, db *sql.DB, dbName, name string,
 				return err
 			}
 		}
-		return unchanged(ctx, db, false)
+		return unchanged(ctx, db, 0)
 	}
-	err := dropUnderTableLock(ctx, db, dbName, q, stillSafe, func(ctx context.Context, conn *sql.Conn) error {
-		return unchanged(ctx, conn, true)
-	})
-	if !errors.Is(err, errTableLockRefused) {
-		return err
+	if !twoStep {
+		err := dropUnderTableLock(ctx, db, dbName, q, stillSafe, limit, func(ctx context.Context, conn *sql.Conn, limit time.Duration) error {
+			return unchanged(ctx, conn, limit)
+		})
+		if !errors.Is(err, errTableLockRefused) {
+			return err
+		}
+		slog.Warn("rotation: the index server refused to lock binlog_events, so the last check of an archived partition and its drop are two steps; a row written into the partition between them is dropped without being in the archive. If the index account lacks the privilege, grant it with GRANT LOCK TABLES ON <index database>.* TO <index account>",
+			"db", dbName, "partition", name, "error", err)
 	}
-	slog.Warn("rotation: the index server refused to lock binlog_events, so the last check of an archived partition and its drop are two steps; a row written into the partition between them is dropped without being in the archive. If the index account lacks the privilege, grant it with GRANT LOCK TABLES ON <index database>.* TO <index account>",
-		"db", dbName, "partition", name, "error", err)
 	if err := stillSafe(ctx); err != nil {
 		return err
 	}
 	return alterBinlogEvents(ctx, db, q, stillSafe)
+}
+
+// slowCounts holds, per index database and partition, how many cycles in a
+// row this process deferred the drop because the count with the table locked
+// passed its bound (Options.SlowCountDeferrals). In memory on purpose: the
+// built-in loop runs in one long-lived process, and a restart only gives a
+// partition its few deferred cycles again; persisting it would need a new
+// column for a counter that only shortens a wait.
+var slowCounts = &slowCountStreaks{n: map[string]int{}}
+
+type slowCountStreaks struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// note counts one more slow count for key and returns the streak.
+func (s *slowCountStreaks) note(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.n[key]++
+	return s.n[key]
+}
+
+// forget ends key's streak: the partition was dropped, or its archive was
+// discarded and it is archived and counted again.
+func (s *slowCountStreaks) forget(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.n, key)
 }
 
 // discardStaleArchive drops the archive of a partition that received rows
