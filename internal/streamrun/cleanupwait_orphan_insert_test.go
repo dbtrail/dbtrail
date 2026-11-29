@@ -244,8 +244,8 @@ func TestResumeCleanupFailure(t *testing.T) {
 		if !strings.HasPrefix(got.Error(), "failed to dedup events since checkpoint: ") {
 			t.Errorf("%s: text = %q", c.name, got)
 		}
-		var my *drivermysql.MySQLError
-		if c.want && (!errors.As(got, &my) || my.Number != 1205) {
+		var my, in *drivermysql.MySQLError
+		if c.want && (!errors.As(got, &my) || !errors.As(c.err, &in) || my.Number != in.Number) {
 			t.Errorf("%s: the server's error number does not reach the caller: %v", c.name, got)
 		}
 	}
