@@ -1008,7 +1008,8 @@ func TestConnectScreenWiring(t *testing.T) {
 	if o := out.OptionalOnly; o.Card != "notice-inline ok" || len(o.Result) < 2 || !strings.Contains(o.Result[1], "Capture started for db7") {
 		t.Errorf("a start with only optional improvements: %+v; want the ok card, no warning", o)
 	}
-	if m := out.Mixed; m.Card != "notice-inline warn" || len(m.Result) < 2 || m.Result[1] != "Check this when you can:" || m.Lights[len(m.Lights)-1] != "warn:Other checks" {
+	if m := out.Mixed; m.Card != "notice-inline warn" || len(m.Result) < 3 || !strings.Contains(m.Result[1], "Capture started for ") ||
+		m.Result[2] != "Check this when you can:" || m.Lights[len(m.Lights)-1] != "warn:Other checks" {
 		t.Errorf("one real warning beside an optional one: %+v", m)
 	}
 	if sf := out.StartFailed; sf.Step != "3" || sf.Scheduled != 0 || len(sf.Result) != 3 || sf.Result[0] != "Capture did not start" || sf.Submit != "Check again" {

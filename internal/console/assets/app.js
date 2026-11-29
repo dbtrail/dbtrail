@@ -19754,8 +19754,11 @@ function connectNotice(res) {
         lines: ["Capture started for " + res.name + ". Changes appear within a minute."],
         content: [newServerPortBlock(res), opt, all].filter(Boolean), button: "OK" };
     }
+    // Named like the clean start: a table left out is the common warning
+    // (#3369), and the person must still read that capture started.
     return { tone: "warn", title: "Capture started", summary: "Capture started, with " + count(warns.length, "warning", "warnings"),
-      lines: [warns.length === 1 ? "Check this when you can:" : "Check these when you can:"],
+      lines: ["Capture started for " + res.name + ". Changes appear within a minute.",
+        warns.length === 1 ? "Check this when you can:" : "Check these when you can:"],
       content: [newServerPortBlock(res), connectFindings(warns), opt, all].filter(Boolean), button: "OK" };
   }
   if (res.error) {
