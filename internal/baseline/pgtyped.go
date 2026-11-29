@@ -850,6 +850,10 @@ const pgDictionarySampleBytes = 64 << 20
 // pgHeldCellBytes is what a held value costs besides its bytes.
 const pgHeldCellBytes = 24
 
+// pgHeldRowBytes is what a held row costs besides its cells: its slice in
+// the rows held.
+const pgHeldRowBytes = 24
+
 // pgDistinctKeyBytes is what a value a column's count keeps costs besides
 // its bytes: the key's string and its slot in the map, at the map's
 // emptiest, just after it grows.
@@ -1002,7 +1006,7 @@ func (w *PGWriter) WriteRow(values []string, nulls []bool) error {
 		// cell and the bytes it holds besides (a text's, a UUID's, a wide
 		// DECIMAL's), the column typed or text, with a dictionary to come
 		// or not.
-		w.heldBytes += len(row) * pgHeldCellBytes
+		w.heldBytes += pgHeldRowBytes + len(row)*pgHeldCellBytes
 		for i, d := range w.distinct {
 			if row[i].IsNull() {
 				continue

@@ -155,10 +155,10 @@ func TestPGSampleCountsTypedColumns(t *testing.T) {
 	}
 	nulls := make([]bool, len(names))
 	cut, dict := pgSampleCut(t, names, typed, pgDictionarySampleRows, func(int) ([]string, []bool) { return values, nulls })
-	// Per row: a cell for each column, 16 bytes for each UUID and wide
+	// Per row: the row, a cell for each column, 16 bytes for each UUID and wide
 	// DECIMAL, and t's byte twice (the row's and the count's). t's one
 	// value is a key of its count once.
-	perRow := len(names)*pgHeldCellBytes + 150*16 + 2
+	perRow := pgHeldRowBytes + len(names)*pgHeldCellBytes + 150*16 + 2
 	if want := (pgDictionarySampleBytes - pgDistinctKeyBytes + perRow - 1) / perRow; cut != want {
 		t.Fatalf("sample cut at row %d, want %d (%d bytes a row)", cut, want, perRow)
 	}
@@ -168,7 +168,7 @@ func TestPGSampleCountsTypedColumns(t *testing.T) {
 }
 
 // A NULL holds its cell and nothing else, whatever the column: a table of
-// NULLs is cut by its cells alone.
+// NULLs is cut by its rows and cells alone.
 func TestPGSampleNulls(t *testing.T) {
 	var names []string
 	typed := map[string]string{}
@@ -183,7 +183,7 @@ func TestPGSampleNulls(t *testing.T) {
 	values := make([]string, len(names))
 	nulls := slices.Repeat([]bool{true}, len(names))
 	cut, dict := pgSampleCut(t, names, typed, pgDictionarySampleRows, func(int) ([]string, []bool) { return values, nulls })
-	perRow := len(names) * pgHeldCellBytes
+	perRow := pgHeldRowBytes + len(names)*pgHeldCellBytes
 	if want := (pgDictionarySampleBytes + perRow - 1) / perRow; cut != want {
 		t.Fatalf("sample cut at row %d, want %d", cut, want)
 	}
@@ -205,5 +205,31 @@ func TestPGSampleNarrowRowsByRows(t *testing.T) {
 	}
 	if !dict["k"] || dict["u"] {
 		t.Fatalf("dictionaries %v", dict)
+	}
+}
+
+// Each value a text column's count keeps for the first time costs its key
+// besides its bytes: narrow text columns of a value per row are cut by the
+// keys, before any of them has too many values for a dictionary.
+func TestPGSampleCountsDistinctKeys(t *testing.T) {
+	names := []string{"id"}
+	for i := range 20 {
+		names = append(names, fmt.Sprintf("t%02d", i))
+	}
+	nulls := make([]bool, len(names))
+	cut, _ := pgSampleCut(t, names, map[string]string{"id": "INTEGER"}, pgDictionarySampleRows, func(i int) ([]string, []bool) {
+		values := slices.Repeat([]string{fmt.Sprintf("%08d", i)}, len(names))
+		values[0] = strconv.Itoa(i)
+		return values, nulls
+	})
+	// Per row: the row, a cell for each column, and for each text column
+	// its 8 bytes twice (the row's and the count's) and a new key.
+	perRow := pgHeldRowBytes + len(names)*pgHeldCellBytes + 20*(8+8+pgDistinctKeyBytes)
+	want := (pgDictionarySampleBytes + perRow - 1) / perRow
+	if over := int(pgDictionaryMaxDistinct * pgDictionarySampleRows); want >= over {
+		t.Fatalf("test shape: cut %d not before a column overflows at %d", want, over)
+	}
+	if cut != want {
+		t.Fatalf("sample cut at row %d, want %d (%d bytes a row)", cut, want, perRow)
 	}
 }
