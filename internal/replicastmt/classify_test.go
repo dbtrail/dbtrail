@@ -68,6 +68,9 @@ func TestChanges(t *testing.T) {
 		// A backslash: every reading. Under NO_BACKSLASH_ESCAPES the string
 		// ends at \' and START REPLICA is code.
 		{"backslash reading", `SELECT 'a\'; START REPLICA; SELECT '`, true},
+		// Only under NO_BACKSLASH_ESCAPES does the string end at \', leaving a hex
+		// literal that spells START REPLICA.
+		{"backslash reading hides hex", `SELECT 'a\' X'5354415254205245504c494341'`, true},
 		{"backslash harmless", `SELECT 'a\\b'`, false},
 		// Compound statements and dynamic SQL with the text in a literal.
 		{"mariadb compound", "BEGIN NOT ATOMIC CHANGE MASTER TO MASTER_HOST='h'; END", true},
