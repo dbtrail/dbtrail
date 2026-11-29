@@ -872,7 +872,7 @@ say "${B}A PostgreSQL server instead?${RST} This installation then takes Postgre
 say "Prepare it first (logical replication, a publication, and the dbtrail user with"
 say "SELECT on your tables): ${START_PG}"
 if [ -n "$CLI" ]; then
-  say "Then add it with + Add server (Open the full form, and pick PostgreSQL), or from this terminal:"
+  say "Then add it from this terminal, or with + Add server (Open the full form, and pick PostgreSQL):"
   say "  ${DIR}/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <db> --publication <name>"
   say "It then asks once whether the PostgreSQL port may forward with that user, read-only and only to the copy's tables (Enter is yes)."
 else
