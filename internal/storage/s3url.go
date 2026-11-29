@@ -340,6 +340,32 @@ func S3ObjectExists(ctx context.Context, client *s3.Client, bucket, key string) 
 	return true, nil
 }
 
+// S3ObjectSize is S3ObjectExists that also returns the object's size: exists
+// false (and no error) on 404. A HEAD that answers without a length reports
+// known false, so a caller comparing sizes treats it as not comparable
+// rather than as an empty object.
+func S3ObjectSize(ctx context.Context, client s3.HeadObjectAPIClient, bucket, key string) (size int64, known, exists bool, err error) {
+	out, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		var nf *types.NotFound
+		if errors.As(err, &nf) {
+			return 0, false, false, nil
+		}
+		var re *smithyhttp.ResponseError
+		if errors.As(err, &re) && re.Response.StatusCode == 404 {
+			return 0, false, false, nil
+		}
+		return 0, false, false, fmt.Errorf("head s3://%s/%s: %w", bucket, key, err)
+	}
+	if out.ContentLength == nil {
+		return 0, false, true, nil
+	}
+	return *out.ContentLength, true, true, nil
+}
+
 // uploadReader streams body to s3://bucket/key via the AWS SDK managed
 // Uploader. The Uploader transparently switches to a multipart upload for
 // bodies larger than its part size (~5 MiB, retried and checksummed per part)

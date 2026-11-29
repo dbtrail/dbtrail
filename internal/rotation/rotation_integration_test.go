@@ -130,10 +130,18 @@ func TestPerformRotation_PendingS3BlocksDrop(t *testing.T) {
 
 	outPath1, _ := HiveArchivePath(archiveDir, bintrailID, indexer.PartitionName(h1))
 	outPath2, _ := HiveArchivePath(archiveDir, bintrailID, indexer.PartitionName(h2))
-	os.MkdirAll(filepath.Dir(outPath1), 0o755)
-	os.MkdirAll(filepath.Dir(outPath2), 0o755)
-	os.WriteFile(outPath1, []byte("parquet-data"), 0o644)
-	os.WriteFile(outPath2, []byte("parquet-data"), 0o644)
+	// Real archives of the two partitions, so --retry verifies them against
+	// their recorded row_count and skips re-archiving. A file that does not
+	// verify is archived again, and a re-archive clears the upload stamp:
+	// h2 would then wait for an upload of the new file instead of dropping.
+	for _, p := range []struct {
+		name, path string
+	}{{indexer.PartitionName(h1), outPath1}, {indexer.PartitionName(h2), outPath2}} {
+		os.MkdirAll(filepath.Dir(p.path), 0o755)
+		if _, err := archive.ArchivePartition(context.Background(), db, dbName, p.name, p.path, "none"); err != nil {
+			t.Fatalf("pre-archive %s: %v", p.name, err)
+		}
+	}
 
 	// Insert archive_state: first partition has pending S3, second is complete.
 	testutil.MustExec(t, db, `INSERT INTO archive_state
