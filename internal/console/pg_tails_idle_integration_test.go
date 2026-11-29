@@ -236,6 +236,13 @@ func TestIntegrationPGNoteStaysWhenItIsTrue(t *testing.T) {
 			setup: quiet,
 		},
 		{
+			// A snapshot published over a known loss of captured changes: no
+			// tail may start from it, whatever the index holds.
+			name:  "no change, a snapshot published over a known loss",
+			edit:  func(md map[string]string) { md[baseline.MetaKeyCaptureGap] = "lost" },
+			setup: quiet,
+		},
+		{
 			// The table entered capture after its snapshot's position: its
 			// changes between the two were never captured.
 			name: "no change, and the table entered capture after the snapshot",
