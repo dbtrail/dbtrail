@@ -534,7 +534,7 @@ func TestIntegrationPGLockLostResumeCleanupRemovesNothing_3114(t *testing.T) {
 		VALUES (1, 'gtid', '0/100', 256, 'postgres', 2, UTC_TIMESTAMP(), 91)`)
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(streamrun.ErrStopWithoutFlush)
-	if _, _, err := deleteEventsPastCheckpointPG(ctx, db, 0x100); !errors.Is(err, context.Canceled) {
+	if _, _, err := deleteEventsPastCheckpointPG(ctx, db, mustClaim(t, db), 0x100); !errors.Is(err, context.Canceled) {
 		t.Errorf("the cleanup returned %v, want it refused by the cancellation", err)
 	}
 	if n := pgCount(t, db); n != 2 {
