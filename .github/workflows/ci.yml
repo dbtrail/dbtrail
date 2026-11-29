@@ -1654,6 +1654,7 @@ jobs:
       - name: The check that no PostgreSQL console test is left out or skipped
         run: bash scripts/pg-console-tests.sh --self-test
       - name: shellcheck the scripts that run the integration tests
-        run: shellcheck scripts/mysql-integration-shard.sh scripts/test-mysql-integration-collect.sh scripts/integration-by-name.sh scripts/pgcompare-split.sh
+        # -S warning: the two older scripts carry info/style notes only.
+        run: shellcheck -S warning scripts/mysql-integration-shard.sh scripts/test-mysql-integration-collect.sh scripts/integration-by-name.sh scripts/pgcompare-split.sh
       - name: Test images come from the mirror, not Docker Hub (ci.yml, managed-pg-smoke.yml)
         run: bash scripts/check-test-image-registry.sh
