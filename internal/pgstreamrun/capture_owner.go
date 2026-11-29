@@ -93,10 +93,10 @@ func saveOwned(db *sql.DB, token, stmt string, args ...any) error {
 // the capture since. what names the write in its errors; step is the
 // beforeWrite step, run once the row is held.
 //
-// The only lock taken before the owner row is none, and the work locks only
-// what comes after it (stream_state, binlog_events): a claim locks the owner
-// row alone, and the index writer never locks it, so no two writers wait on
-// each other in opposite orders.
+// Nothing is locked before the owner row, and work locks only stream_state or
+// binlog_events after it. A claim locks the owner row alone and the index
+// writer never locks it, so no two writers take these locks in opposite
+// orders.
 func withOwner(ctx context.Context, db *sql.DB, token, step, what string, work func(conn *sql.Conn) error) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
