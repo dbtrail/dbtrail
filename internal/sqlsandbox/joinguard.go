@@ -116,9 +116,17 @@ type planNode struct {
 // the check. So here an anti join keeps the larger of its inputs (it never
 // keeps more), a UNION is the sum of its inputs (DuckDB writes none of its
 // own), and any other node keeps DuckDB's estimate times the most any of its
-// inputs was raised, so a filter's selectivity stands; a node over an input
-// that has no estimate of DuckDB's (a UNION) is raised to that input's.
-// Without anti joins nothing changes.
+// inputs was raised, so a filter's selectivity stands; a node of one input
+// over an input that has no estimate of DuckDB's (a UNION) is raised to that
+// input's, since its own estimate is DuckDB's of that input (the projection
+// a view writes over it). A join over a UNION is raised by how far the UNION
+// passes what DuckDB took it to be, the sum of its inputs' estimates
+// (duckDBRows), because the join's own estimate is already past the join's
+// selectivity: over a snapshot file that stores its columns typed (#3315)
+// the view writes no cast between them, DuckDB drops the projection, and
+// raising CH-benCHmark Q17's join by its own estimate took a subquery of 2.5
+// million rows for 12.4 million and sent Q17 to the source. Without anti
+// joins nothing changes.
 func correctRows(n *planNode) float64 {
 	own := estimatedRows(n)
 	if len(n.Children) == 0 {
@@ -140,8 +148,13 @@ func correctRows(n *planNode) float64 {
 		}
 	default:
 		raise := 0.0
+		join := len(n.Children) > 1 && (strings.Contains(n.Name, "JOIN") || n.Name == "CROSS_PRODUCT")
 		for i := range n.Children {
-			switch theirs := estimatedRows(&n.Children[i]); {
+			theirs := estimatedRows(&n.Children[i])
+			if join {
+				theirs = duckDBRows(&n.Children[i])
+			}
+			switch {
 			case in[i] <= 0:
 			case theirs > 0:
 				raise = math.Max(raise, in[i]/theirs)
@@ -155,6 +168,26 @@ func correctRows(n *planNode) float64 {
 		}
 	}
 	return n.rows
+}
+
+// duckDBRows is what DuckDB took n to be: its estimate, and for a UNION
+// without one (DuckDB writes none) the sum of its inputs', each taken the
+// same way. 0 when that is not known, a UNION with an input of no estimate
+// among them.
+func duckDBRows(n *planNode) float64 {
+	own := estimatedRows(n)
+	if own > 0 || n.Name != "UNION" || len(n.Children) == 0 {
+		return own
+	}
+	sum := 0.0
+	for i := range n.Children {
+		r := duckDBRows(&n.Children[i])
+		if r <= 0 {
+			return 0
+		}
+		sum += r
+	}
+	return sum
 }
 
 // planJoinDanger says which join of plan, the JSON array EXPLAIN (FORMAT
