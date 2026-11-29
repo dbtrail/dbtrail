@@ -65,6 +65,10 @@ type lexOptions struct {
 	// latin1 the server reads 0xA0 as a space, so `--` opens a comment there;
 	// under utf8mb4 it does not. Changes reads it both ways.
 	dashHighCode bool
+	// noStrings: a quote is only a punctuation mark and what it encloses is
+	// read as code. The conservative reading of Changes: a replication
+	// statement inside any quoted value is seen, however the quotes pair up.
+	noStrings bool
 }
 
 type lexResult struct {
@@ -142,7 +146,7 @@ func lex(text string, o lexOptions) lexResult {
 			} else {
 				i += nl + 1
 			}
-		case c == '\'' || c == '"':
+		case (c == '\'' || c == '"') && !o.noStrings:
 			esc := o.escSingle
 			if c == '"' {
 				esc = o.escDouble

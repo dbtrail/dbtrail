@@ -53,20 +53,18 @@ func TestChanges(t *testing.T) {
 		{"after an unterminated string", "STOP REPLICA; SELECT 'open", true},
 		{"before an unterminated comment", "START SLAVE; /* open", true},
 		// Strings and quoted names are not keywords.
-		// A literal that IS a replication statement can be run later (SET,
-		// SELECT ... INTO, := put it in a variable); one that only mentions
-		// the words is an application's data.
+		// Quoted values: the rule is conservative. A literal can be run later
+		// (SET, SELECT ... INTO, := put it in a variable), so the words in
+		// one refuse the statement, an application's text included.
 		{"literal that is the statement", "SELECT 'CHANGE MASTER TO'", true},
 		{"double-quoted literal statement", `SELECT "start replica"`, true},
-		{"literal mentions the words", "INSERT INTO notes VALUES ('remember to stop slave first')", false},
-		{"literal mentions change master", "SELECT 'please change master password'", false},
+		{"literal mentions the words", "INSERT INTO notes VALUES ('remember to stop slave first')", true},
+		{"literal mentions change master", "SELECT 'please change master password'", true},
 		{"quoted names", "SELECT `change` `master` FROM t", false},
 		{"second statement in a literal", "SELECT 'a;START REPLICA'", true},
-		// Run as SQL, this literal opens a string at "it's" that never closes:
-		// a syntax error, nothing runs.
-		{"doubled quote", "SELECT 'it''s; START REPLICA'", false},
+		{"doubled quote", "SELECT 'it''s; START REPLICA'", true},
 		{"doubled quote closed", "SELECT 'x ''it''''s''; START REPLICA'", true},
-		{"doubled quote, no statement", "SELECT 'it''s; not START REPLICA'", false},
+		{"doubled quote, words only", "SELECT 'it''s; not START REPLICA'", true},
 		// A backslash: every reading. Under NO_BACKSLASH_ESCAPES the string
 		// ends at \' and START REPLICA is code.
 		{"backslash reading", `SELECT 'a\'; START REPLICA; SELECT '`, true},
@@ -100,6 +98,17 @@ func TestChanges(t *testing.T) {
 		{"literal in CALL", "CALL run_it('RESET REPLICA ALL')", true},
 		{"assignment in a select", "SELECT @s := 'START REPLICA'", true},
 		{"assignment elsewhere", "SELECT id, @s := 'STOP REPLICA' FROM t", true},
+		// Second review: wherever the words are.
+		{"set statement for", "SET STATEMENT max_statement_time=1 FOR START SLAVE", true},
+		{"label and compound", "lbl: BEGIN NOT ATOMIC STOP SLAVE; END", true},
+		{"if block", "IF 1 THEN START SLAVE; END IF", true},
+		{"while block", "WHILE 0 DO RESET REPLICA ALL; END WHILE", true},
+		{"loop with label", "l: LOOP CHANGE MASTER TO MASTER_HOST='h'; LEAVE l; END LOOP", true},
+		{"case block", "CASE WHEN 1 THEN STOP REPLICA; END CASE", true},
+		{"prepare of set statement", "PREPARE s FROM 'SET STATEMENT x=1 FOR STOP SLAVE'", true},
+		{"prepare of a compound", "PREPARE s FROM 'BEGIN NOT ATOMIC STOP SLAVE; END'", true},
+		{"execute immediate of a label", "EXECUTE IMMEDIATE 'l: BEGIN NOT ATOMIC START SLAVE; END'", true},
+		{"reset replication words", "RESET REPLICATION", true},
 		// Reads and other statements are not.
 		{"show replica status", "SHOW REPLICA STATUS", false},
 		{"show slave status", "SHOW SLAVE STATUS FOR CHANNEL 'x'", false},
@@ -111,7 +120,8 @@ func TestChanges(t *testing.T) {
 		{"change in a select", "SELECT `change`, master FROM t", false},
 		{"start column", "SELECT start, stop FROM t", false},
 		{"set names", "SET NAMES 'utf8mb4'", false},
-		{"start group replication", "START GROUP_REPLICATION", false},
+		{"start group replication", "START GROUP_REPLICATION", true},
+		{"stop group replication", "stop group_replication", true},
 		{"empty", "", false},
 		{"only spaces", "   \n\t", false},
 		{"only a comment", "/* */", false},
@@ -155,7 +165,26 @@ func TestRunsUnreadSQL(t *testing.T) {
 		{"EXECUTE IMMEDIATE 'SELECT ?' USING 1", false},
 		{"EXECUTE p USING @a", false},
 		{"SELECT 1", false},
-		{"SELECT 'prepare p from @s'", false},
+		// Conservative: a literal holding such a PREPARE counts too.
+		{"SELECT 'prepare p from @s'", true},
+		// Anywhere, and MariaDB compound statements (second review).
+		{"SELECT 1; prepare p from @v", true},
+		{"BEGIN NOT ATOMIC PREPARE p FROM @s; END", true},
+		{"l: BEGIN NOT ATOMIC SELECT 1; END", true},
+		{"BEGIN NOT ATOMIC SELECT 1; END", true},
+		{"IF 1 THEN SELECT 1; END IF", true},
+		{"WHILE 0 DO SELECT 1; END WHILE", true},
+		{"REPEAT SELECT 1; UNTIL 1 END REPEAT", true},
+		{"FOR i IN 1..2 DO SELECT 1; END FOR", true},
+		{"x: LOOP LEAVE x; END LOOP", true},
+		{"CASE WHEN 1 THEN SELECT 1; END CASE", true},
+		{"SELECT 1 FROM t WHERE x = 1; EXECUTE IMMEDIATE @s", true},
+		{"BEGIN", false},
+		{"begin work", false},
+		{"SELECT CASE WHEN 1 THEN 2 END", false},
+		{"SELECT IF(1, 2, 3), IFNULL(a, 0) FROM t", false},
+		{"SELECT '10:00'", false},
+		{"SELECT * FROM t FOR UPDATE", false},
 		{"", false},
 	} {
 		if got := RunsUnreadSQL(c.text); got != c.want {

@@ -33,14 +33,16 @@ import (
 var errReplicationDenied = gomysql.NewError(gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR, replicationDeniedText)
 
 const replicationDeniedText = "Access denied; you need (at least one of) the SUPER or REPLICATION_SLAVE_ADMIN privilege(s) for this operation. " +
-	"DBTrail's MySQL port does not send replication statements to your MySQL: add, start and stop the databases DBTrail records in the web interface, " +
-	"or with bintrail-console server add, server start and server stop"
+	"DBTrail's MySQL port does not send replication statements to your MySQL, and it refuses any statement whose text holds the words of one " +
+	"(CHANGE MASTER, CHANGE REPLICATION, START or STOP REPLICA or SLAVE, RESET REPLICA), a quoted value included. " +
+	"Add, start and stop the databases DBTrail records in the web interface, or with bintrail-console server add, server start and server stop"
 
 // errUnreadSQL answers a PREPARE ... FROM a variable or an expression, and a
 // MariaDB EXECUTE IMMEDIATE of one, on a port that forwards writes.
 var errUnreadSQL = gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET, unreadSQLText)
 
-const unreadSQLText = "DBTrail's MySQL port does not forward a PREPARE ... FROM a variable or an expression, nor an EXECUTE IMMEDIATE of one: " +
+const unreadSQLText = "DBTrail's MySQL port does not forward a PREPARE ... FROM a variable or an expression, an EXECUTE IMMEDIATE of one, " +
+	"or a compound statement (BEGIN NOT ATOMIC, IF, CASE, LOOP, REPEAT, WHILE, FOR): " +
 	"it cannot read the statement that would run, which could be a replication statement. Write the statement itself: PREPARE s FROM '...'"
 
 // replicationShowWarningsRE: the SHOW WARNINGS a client sends after the

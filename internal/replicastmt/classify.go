@@ -7,34 +7,32 @@ import (
 
 // Changes reports whether text holds a replication statement that changes
 // something (CHANGE REPLICATION SOURCE / MASTER / FILTER, START, STOP or
-// RESET of a replica, in MySQL's or MariaDB's words) anywhere a server could
-// run it. SHOW ... STATUS changes nothing and is not one.
+// RESET of a replica, START / STOP GROUP_REPLICATION, in MySQL's or MariaDB's
+// words), read conservatively: getting it wrong means refusing too much,
+// never letting one through.
 //
-// It is the screen in front of the port's forwarding, so it reads the text
-// every way a server could:
+// The rule is simple on purpose. A pair of replication words (CHANGE then
+// MASTER or REPLICATION; START, STOP or RESET then REPLICA, SLAVE,
+// REPLICATION or GROUP_REPLICATION; START / STOP ALL SLAVES / REPLICAS)
+// anywhere in the text refuses it, whatever the statement starts with and
+// wherever the words are: after a label, inside a MariaDB compound statement
+// or a SET STATEMENT ... FOR, in any statement of a multi-statement packet,
+// inside an executable comment, inside a quoted value. The text is read
+// every way a server could read it: each of the four readings of a
+// backslash, `--` before a byte above 0x7f as a comment and as code, the
+// statements before a quote that never closes, and once more with quotes
+// read as mere punctuation, so a quoted value's words count however the
+// quotes pair up. Every literal is also read as MySQL builds it, and the
+// result read again by the same rule (to maxNesting): adjacent strings
+// joined ('CHANGE MAS' 'TER TO ...', with an introducer or a comment
+// between), hex (X'..', 0x..) and bit (b'..', 0b..) literals decoded, and
+// NUL bytes dropped, which is how ASCII spelled in UTF-16 or UTF-32 reads.
 //
-//   - every statement of a multi-statement text, not only the first;
-//   - an executable comment's content as code, since the server whose
-//     version passes its number runs it;
-//   - each of the four readings of a backslash (NO_BACKSLASH_ESCAPES or not,
-//     for '...' and for "..."), and `--` before a byte above 0x7f as a
-//     comment and as code (latin1 against utf8mb4);
-//   - the statements before a quote or comment that never closes: on a
-//     multi-statement text the server has run those;
-//   - the replication words anywhere in a statement, not only at its start,
-//     so a compound statement (MariaDB's BEGIN NOT ATOMIC ... END) is seen;
-//   - every literal of every statement, read as SQL, since a later PREPARE
-//     or EXECUTE can run what a SET, a SELECT ... INTO, a := or a DO put in a
-//     variable. A literal is what MySQL makes of it: adjacent strings joined
-//     ('CHANGE MAS' 'TER TO ...', with an introducer or a comment between),
-//     hex (X'..', 0x..) and bit (b'..', 0b..) literals decoded, and NUL bytes
-//     also dropped, which is how ASCII spelled in UTF-16 or UTF-32 reads.
-//     Inside a literal only a statement that STARTS with a replication verb
-//     counts, so the text of an application's row ("remember to stop slave
-//     first") is not refused.
+// So the text of an application's row that holds the words ("remember to
+// stop slave first") is refused too, with an error that says why.
 //
-// What it cannot see is SQL built in pieces at run time (CONCAT into a
-// variable, then PREPARE FROM it, which RunsUnreadSQL reports) or inside a
+// What no text screen can see is SQL built in pieces at run time (CONCAT
+// into a variable, then PREPARE FROM it: RunsUnreadSQL) or run inside a
 // stored routine. The guard for those is the account the port forwards
 // with: it must not hold REPLICATION_SLAVE_ADMIN or SUPER.
 func Changes(text string) bool {
@@ -44,30 +42,29 @@ func Changes(text string) bool {
 	return changes(text, 0)
 }
 
-// RunsUnreadSQL reports whether text holds a PREPARE ... FROM whose
-// statement is not a literal (FROM @variable; MariaDB also takes an
-// expression) or a MariaDB EXECUTE IMMEDIATE of anything but a literal: the
-// statement it would run is built at run time, and no screen of the text can
-// read it. Literals are read through, so a PREPARE inside a PREPARE's
-// literal counts too.
+// RunsUnreadSQL reports whether text holds, anywhere and inside any literal,
+// SQL whose statement is built at run time, which no screen of the text can
+// read: a PREPARE whose FROM is not one literal (FROM @variable; MariaDB also
+// takes an expression), an EXECUTE IMMEDIATE of anything but one literal, or
+// a MariaDB compound statement (BEGIN NOT ATOMIC, IF, CASE, LOOP, REPEAT,
+// WHILE, FOR, with or without a label).
 func RunsUnreadSQL(text string) bool {
-	if !mayHide(text) && !hasWordFold(text, "prepare") && !hasWordFold(text, "immediate") {
+	if !mayHide(text) && strings.IndexByte(text, ':') < 0 && !hasAnyWordFold(text, unreadWords) {
 		return false
 	}
 	return unread(text, 0)
 }
+
+// unreadWords are the words without which RunsUnreadSQL has nothing to find.
+var unreadWords = []string{"prepare", "immediate", "begin", "if", "case", "loop", "repeat", "while", "for"}
 
 // maxNesting bounds how deep literals inside literals are read (a PREPARE of
 // a PREPARE...): past it, nothing more is learned.
 const maxNesting = 3
 
 func changes(text string, depth int) bool {
-	return eachStatement(text, func(stmt []token) bool {
-		if depth == 0 || firstWord(stmt) == "begin" {
-			if changesOne(stmt) {
-				return true
-			}
-		} else if startsChanging(stmt) {
+	return eachStatement(text, true, func(stmt []token) bool {
+		if changesOne(stmt) {
 			return true
 		}
 		if depth < maxNesting {
@@ -82,14 +79,11 @@ func changes(text string, depth int) bool {
 }
 
 func unread(text string, depth int) bool {
-	return eachStatement(text, func(stmt []token) bool {
-		if unreadSource(stmt) {
+	return eachStatement(text, false, func(stmt []token) bool {
+		if unreadAnywhere(stmt) || compoundStart(stmt) {
 			return true
 		}
-		// The literal of a PREPARE or an EXECUTE IMMEDIATE is run; one
-		// elsewhere is only run through a PREPARE FROM a variable, which is
-		// refused itself.
-		if w := firstWord(stmt); depth < maxNesting && (w == "prepare" || w == "execute") {
+		if depth < maxNesting {
 			for _, s := range literals(stmt) {
 				if unread(s, depth+1) {
 					return true
@@ -101,14 +95,20 @@ func unread(text string, depth int) bool {
 }
 
 // eachStatement calls f on every statement of text under every reading,
-// until f says true.
-func eachStatement(text string, f func([]token) bool) bool {
+// until f says true. bare adds the reading with quotes as punctuation.
+func eachStatement(text string, bare bool, f func([]token) bool) bool {
+	quotes := []bool{false}
+	if bare {
+		quotes = []bool{false, true}
+	}
 	for _, r := range readings(text) {
 		for _, dash := range []bool{false, true} {
-			res := lex(text, lexOptions{escSingle: r[0], escDouble: r[1], execAsCode: true, dashHighCode: dash})
-			for _, stmt := range splitStatements(res.toks) {
-				if f(stmt) {
-					return true
+			for _, noStrings := range quotes {
+				res := lex(text, lexOptions{escSingle: r[0], escDouble: r[1], execAsCode: true, dashHighCode: dash, noStrings: noStrings})
+				for _, stmt := range splitStatements(res.toks) {
+					if f(stmt) {
+						return true
+					}
 				}
 			}
 		}
@@ -209,17 +209,6 @@ func hasFold(text string, i int, word string) bool {
 	return true
 }
 
-// hasWordFold reports whether word appears anywhere in text, ignoring ASCII
-// case.
-func hasWordFold(text, word string) bool {
-	for i := 0; i+len(word) <= len(text); i++ {
-		if text[i]|0x20 == word[0] && hasFold(text, i, word) {
-			return true
-		}
-	}
-	return false
-}
-
 // splitStatements cuts a token list at its top-level semicolons.
 func splitStatements(toks []token) [][]token {
 	var out [][]token
@@ -238,13 +227,6 @@ func splitStatements(toks []token) [][]token {
 	return out
 }
 
-func firstWord(stmt []token) string {
-	if len(stmt) > 0 && stmt[0].kind == tokWord {
-		return stmt[0].val
-	}
-	return ""
-}
-
 // opensChanging reports whether the words at i open a changing replication
 // statement: two adjacent words, a third for START/STOP ALL.
 func opensChanging(stmt []token, i int) bool {
@@ -260,20 +242,15 @@ func opensChanging(stmt []token, i int) bool {
 		case "master", "replication":
 			return true
 		}
-	case "start", "stop":
+	case "start", "stop", "reset":
 		switch w(i + 1) {
-		case "replica", "slave":
+		case "replica", "slave", "replication", "group_replication":
 			return true
 		case "all":
 			switch w(i + 2) {
 			case "slaves", "replicas":
 				return true
 			}
-		}
-	case "reset":
-		switch w(i + 1) {
-		case "replica", "slave":
-			return true
 		}
 	}
 	return false
@@ -289,8 +266,21 @@ func changesOne(stmt []token) bool {
 	return false
 }
 
-// startsChanging: stmt itself is a changing replication statement.
-func startsChanging(stmt []token) bool { return opensChanging(stmt, 0) }
+// hasAnyWordFold reports whether any of words appears in text as a whole
+// word (no word byte on either side), ignoring ASCII case.
+func hasAnyWordFold(text string, words []string) bool {
+	for i := 0; i < len(text); i++ {
+		if i > 0 && isWordByte(text[i-1]) {
+			continue
+		}
+		for _, w := range words {
+			if text[i]|0x20 == w[0] && hasFold(text, i, w) && (i+len(w) == len(text) || !isWordByte(text[i+len(w)])) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // literalAt reads the literal that starts at token i, as MySQL makes it:
 // adjacent strings joined, an introducer (_utf8mb4, N) or a prefix (X, B)
@@ -357,28 +347,53 @@ func literals(stmt []token) []string {
 	return out
 }
 
-// unreadSource: stmt is a PREPARE whose FROM is not one literal, or an
-// EXECUTE IMMEDIATE whose statement is not one literal.
-func unreadSource(stmt []token) bool {
-	switch firstWord(stmt) {
-	case "prepare":
-		for i := 1; i < len(stmt); i++ {
-			if stmt[i].kind == tokWord && stmt[i].val == "from" {
-				return !onlyLiteral(stmt, i+1)
+// unreadAnywhere: somewhere in stmt, a PREPARE ... FROM is followed by
+// anything but one literal that ends the statement, or an EXECUTE IMMEDIATE
+// by anything but one literal (then the end, or USING). Wherever it is: after
+// a label, inside a compound statement, after other words.
+func unreadAnywhere(stmt []token) bool {
+	isWord := func(i int, w string) bool { return i < len(stmt) && stmt[i].kind == tokWord && stmt[i].val == w }
+	for i := range stmt {
+		switch {
+		case isWord(i, "prepare"):
+			for j := i + 1; j < len(stmt); j++ {
+				if isWord(j, "from") {
+					if !onlyLiteral(stmt, j+1) {
+						return true
+					}
+					break
+				}
 			}
-		}
-	case "execute":
-		if len(stmt) > 1 && stmt[1].kind == tokWord && stmt[1].val == "immediate" {
-			// EXECUTE IMMEDIATE '...' [USING ...]
-			if len(stmt) <= 2 {
+		case isWord(i, "execute") && isWord(i+1, "immediate"):
+			if i+2 >= len(stmt) {
 				return true
 			}
-			_, next, ok := literalAt(stmt, 2)
-			if !ok {
+			_, next, ok := literalAt(stmt, i+2)
+			if !ok || next < len(stmt) && !isWord(next, "using") {
 				return true
 			}
-			return next < len(stmt) && !(stmt[next].kind == tokWord && stmt[next].val == "using")
 		}
+	}
+	return false
+}
+
+// compoundStart: stmt opens a MariaDB compound statement outside a stored
+// program (BEGIN NOT ATOMIC, IF, CASE, LOOP, REPEAT, WHILE, FOR), with or
+// without a label in front. None of those words opens any other statement
+// (BEGIN alone and BEGIN WORK are transaction control and pass).
+func compoundStart(stmt []token) bool {
+	i := 0
+	if len(stmt) > 1 && stmt[0].kind == tokWord && isPunct(stmt[1], ":") {
+		i = 2
+	}
+	if i >= len(stmt) || stmt[i].kind != tokWord {
+		return false
+	}
+	switch stmt[i].val {
+	case "if", "case", "loop", "repeat", "while", "for":
+		return true
+	case "begin":
+		return i+1 < len(stmt) && stmt[i+1].kind == tokWord && stmt[i+1].val == "not"
 	}
 	return false
 }

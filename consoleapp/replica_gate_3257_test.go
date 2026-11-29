@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/readrouter"
 )
 
 func wantDenied(t *testing.T, what string, err error) {
@@ -67,12 +69,11 @@ func TestReplicationGateShowWarnings(t *testing.T) {
 		t.Fatal("RESET REPLICA ALL was not refused")
 	}
 	res, err := r.HandleQuery("show warnings;")
-	if err != nil || res == nil || res.Resultset == nil || len(res.Values) != 1 {
+	if err != nil || res == nil || res.Resultset == nil || len(res.RowDatas) != 1 {
 		t.Fatalf("SHOW WARNINGS after the refusal = %+v, %v", res, err)
 	}
-	row := res.Values[0]
-	if string(row[0].AsString()) != "Error" || row[1].AsInt64() != 1227 || !strings.Contains(string(row[2].AsString()), "REPLICATION_SLAVE_ADMIN") {
-		t.Errorf("the warning row = %v %v %q", row[0].Value(), row[1].Value(), row[2].Value())
+	if row := string(res.RowDatas[0]); !strings.Contains(row, "Error") || !strings.Contains(row, "1227") || !strings.Contains(row, "REPLICATION_SLAVE_ADMIN") {
+		t.Errorf("the warning row = %q, want Error 1227 and the refusal", row)
 	}
 	// Read once: the next SHOW WARNINGS is the connection's again.
 	if _, err := r.HandleQuery("SHOW WARNINGS"); err == nil || err.Error() != "bind failed" {
@@ -105,7 +106,7 @@ func TestReplicationGateUnreadSQL(t *testing.T) {
 		t.Fatalf("%q on a read-write port: %v, want error 1235", q, err)
 	}
 	res, err := rw.HandleQuery("SHOW WARNINGS")
-	if err != nil || len(res.Values) != 1 || res.Values[0][1].AsInt64() != gomysql.ER_NOT_SUPPORTED_YET {
+	if err != nil || res == nil || res.Resultset == nil || len(res.RowDatas) != 1 || !strings.Contains(string(res.RowDatas[0]), "1235") {
 		t.Errorf("SHOW WARNINGS after it = %+v, %v; want the 1235 row", res, err)
 	}
 	if _, _, _, err := rw.HandleStmtPrepare("EXECUTE IMMEDIATE @s"); !errors.As(err, &me) || me.Code != gomysql.ER_NOT_SUPPORTED_YET {
@@ -118,5 +119,33 @@ func TestReplicationGateUnreadSQL(t *testing.T) {
 	// A PREPARE of a literal is read, and passes when it is not one of them.
 	if _, err := rw.HandleQuery("PREPARE p FROM 'SELECT 1'"); err == nil || err.Error() != "bind failed" {
 		t.Errorf("PREPARE of a plain literal = %v, want it to reach the connection", err)
+	}
+}
+
+// TestReplicationGateCompound: MariaDB's compound statements can run SQL the
+// screen cannot read. The read-only screen refuses them already (its answer
+// is kept there); a port that forwards writes refuses them with 1235.
+func TestReplicationGateCompound(t *testing.T) {
+	forms := []string{
+		"BEGIN NOT ATOMIC SELECT 1; END",
+		"l: BEGIN NOT ATOMIC SELECT 1; END",
+		"IF 1 THEN SELECT 1; END IF",
+		"WHILE 0 DO SELECT 1; END WHILE",
+		"REPEAT SELECT 1; UNTIL 1 END REPEAT",
+		"FOR i IN 1..2 DO SELECT 1; END FOR",
+		"CASE WHEN 1 THEN SELECT 1; END CASE",
+		"PREPARE p FROM @s",
+		"EXECUTE IMMEDIATE @s",
+	}
+	for _, q := range forms {
+		if readrouter.ReadOnlyRefusal(q) == "" {
+			t.Errorf("%q: the read-only screen lets it through, so the gate must refuse it on a read-only port too", q)
+		}
+		rw := &routingHandler{fail: errors.New("bind failed")}
+		_, err := rw.HandleQuery(q)
+		var me *gomysql.MyError
+		if !errors.As(err, &me) || me.Code != gomysql.ER_NOT_SUPPORTED_YET {
+			t.Errorf("%q on a read-write port: %v, want 1235", q, err)
+		}
 	}
 }
