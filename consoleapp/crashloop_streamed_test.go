@@ -184,6 +184,16 @@ func TestStreamClock_longestPassCounts(t *testing.T) {
 	if d := c.streamedFor(base.Add(20 * time.Minute)); d != 20*time.Minute {
 		t.Errorf("one pass still streaming: %s, want 20m", d)
 	}
+	// The longest closed pass, not the last one: a long pass, then a short
+	// one that is also closed before the failure.
+	c.reset()
+	c.cur = base
+	c.endPass(base.Add(3 * time.Hour))
+	c.cur = base.Add(3*time.Hour + time.Minute)
+	c.endPass(base.Add(3*time.Hour + 2*time.Minute))
+	if d := c.streamedFor(base.Add(3*time.Hour + 5*time.Minute)); d != 3*time.Hour {
+		t.Errorf("long pass then a short closed one: %s, want the 3h of the long pass", d)
+	}
 }
 
 // Supervised sources: the clock is the job's progress in THIS run.
