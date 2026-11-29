@@ -278,9 +278,10 @@ func TestStartLowered_aPanicInTheStartIsAnError(t *testing.T) {
 // reached), and the real lowering is what the TestWorkerNice tests check.
 func TestStartLowered_theMainThreadsPathLowersAnotherThread(t *testing.T) {
 	before := oneNice(t, os.Getpid())
-	if before+2 > maxNice {
+	if before >= maxNice {
 		t.Skipf("this process already runs at nice %d", before)
 	}
+	lowered := min(before+2, maxNice)
 	origMain, origSet := onMainThread, setThreadNice
 	t.Cleanup(func() { onMainThread, setThreadNice = origMain, origSet })
 	outer := make(chan int, 1)
@@ -305,14 +306,35 @@ func TestStartLowered_theMainThreadsPathLowersAnotherThread(t *testing.T) {
 	if niceErr != nil || err != nil {
 		t.Fatalf("niceErr %v, err %v", niceErr, err)
 	}
-	held := <-outer
+	var held int
+	select {
+	case held = <-outer:
+	default:
+		t.Fatal("startLowered never asked whether it was on the main thread")
+	}
 	if startTid == held {
 		t.Fatalf("the start ran on the thread that took the main thread's path (%d)", held)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := []setCall{{startTid, before + 2}}
+	want := []setCall{{startTid, lowered}}
 	if !slices.Equal(set, want) {
-		t.Errorf("priorities set %v, want only the start's thread %d lowered to nice %d (the held thread is %d)", set, startTid, before+2, held)
+		t.Errorf("priorities set %v, want only the start's thread %d lowered to nice %d (the held thread is %d)", set, startTid, lowered, held)
+	}
+	// The thread the start ran on was locked and never unlocked, so the
+	// runtime ends it: a lowered thread left to the scheduler would run this
+	// process's other work at the lower priority. The main thread is the one
+	// exception, parked instead of ended, which is the case the fake above
+	// lets happen.
+	if startTid != os.Getpid() {
+		task := filepath.Join("/proc/self/task", strconv.Itoa(startTid))
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(task); errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("thread %d, where the start ran, is still there 2s after it: it went back to the scheduler instead of ending", startTid)
+			}
+		}
 	}
 }
