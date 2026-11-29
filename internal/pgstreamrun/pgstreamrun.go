@@ -344,9 +344,27 @@ func One(ctx context.Context, cfg Config) error {
 	if lostCaptureLock(ctx) {
 		return streamrun.ErrStopWithoutFlush
 	}
-	owner, err := claimCaptureOwner(ctx, indexDB)
+	// A start cleanup of another run may hold the claim back for long; the
+	// console says so meanwhile (the phase MySQL capture shows for an
+	// earlier run's writes), instead of a lock wait error.
+	claimPhase, _ := phaseHooks(cfg.Hooks)
+	owner, err := claimCaptureOwnerWaiting(ctx, indexDB, func(on bool) {
+		if on {
+			logger.Info("pgstreamrun: waiting for another capture run's start cleanup on the index to finish before taking over the capture")
+		}
+		if claimPhase != nil {
+			if on {
+				claimPhase(streamrun.PhaseResumeCleanupWaiting)
+			} else {
+				claimPhase("")
+			}
+		}
+	})
 	if err != nil {
 		return err
+	}
+	if beforeWrite != nil {
+		beforeWrite("claimed")
 	}
 
 	saved, err := loadStreamStatePG(indexDB)
@@ -366,9 +384,11 @@ func One(ctx context.Context, cfg Config) error {
 
 	// What the index holds past the position this run starts from is about
 	// to arrive again (deleteEventsPastCheckpointPG). Before the capturer
-	// exists: nothing new is indexed while this runs.
+	// exists: nothing new is indexed while this runs. Fenced by the owner: a
+	// run that took over meanwhile ends this one here, with
+	// errCaptureOwnerChanged as from a refused save, and nothing removed.
 	if saved != nil {
-		n, floor, err := deleteEventsPastCheckpointPG(ctx, indexDB, startLSN)
+		n, floor, err := deleteEventsPastCheckpointPG(ctx, indexDB, owner, startLSN)
 		if err != nil {
 			return err
 		}
@@ -494,8 +514,8 @@ func reportCaptureFailure(logger *slog.Logger, loopErr, capErr error) {
 // captures next. A batch that was already in flight is removed by that run's
 // start when it reached the index first (deleteEventsPastCheckpointPG, with a
 // saved position) or recognized on arrival (firstRunResend, with none). One
-// that reaches the index after the start cleanup stays a duplicate: only the
-// position is fenced (capture_owner.go).
+// that reaches the index after the start cleanup stays a duplicate: the
+// position and the start cleanup are fenced, rows are not (capture_owner.go).
 func lostCaptureLock(ctx context.Context) bool {
 	return errors.Is(context.Cause(ctx), streamrun.ErrStopWithoutFlush)
 }
@@ -510,8 +530,10 @@ func recordSlotLoss(ctx context.Context, db *sql.DB, serverID uint32, detail str
 
 // beforeWrite, when a test sets it, runs just before the checkpoint commits
 // its rows ("commit"), writes its position ("save"; "owned" once the save
-// holds the capture owner row) and acknowledges it to the slot ("ack"), before
-// a schema record ("ddl"), a record of a table that left
+// holds the capture owner row) and acknowledges it to the slot ("ack"), once
+// the start claimed the capture ("claimed", before its cleanup checks the
+// owner) and once that cleanup holds the owner row ("cleanup", before its
+// DELETE), before a schema record ("ddl"), a record of a table that left
 // the publication ("left"), the health reading ("health"), the check of a
 // row against the index on a run with no saved position ("recognize") and on
 // a resumed one ("resend"), and once a commit was handled ("received"), so a
@@ -1567,7 +1589,32 @@ func loadStreamStatePG(db *sql.DB) (*pgStreamState, error) {
 // and stopped before that transaction's commit (a part made visible past the
 // writer's caps, kept by a stop). Left, they would make the next start
 // believe the table's part is held (resendHeldRow) and drop the rest of it.
-func deleteEventsPastCheckpointPG(ctx context.Context, db *sql.DB, lsn uint64) (removed int64, atFloor uint64, err error) {
+//
+// The DELETE runs only while owner owns the capture (capture_owner.go), in
+// one transaction that holds the owner row from the check to the COMMIT, and
+// returns errCaptureOwnerChanged, removing nothing, once another run claimed
+// it. Without that, a run that stalled between its claim and this DELETE
+// (a paused process, a slow read, the statement in transit) and lost its lock
+// meanwhile would remove what the run that took over had indexed past this
+// run's position: rows whose position that run had saved and acknowledged to
+// the slot, so PostgreSQL never sends them again. A claim waits for the
+// COMMIT, so the run that claims next reads the position after this cleanup.
+//
+// The saved position and its event are read before that transaction, so it
+// holds no lock on stream_state through the DELETE. A capture changes them
+// in between only by saving, which only the run that owns the capture does:
+// this one, until another claims it, and a claim in between makes the check
+// fail. The one writer that does not go through the owner row, `bintrail-pg
+// reset` (clearCheckpoint), is to be run with capture stopped. What the
+// transaction keeps through the DELETE is the owner row (and the table's
+// metadata lock).
+//
+// It runs under the run's ctx and no write timeout, as before it was fenced:
+// with no event recorded it reads the whole table. A run that claims
+// meanwhile waits for it in tries of ownerLockWaitSeconds, as long as its
+// context lives, and says so (claimCaptureOwnerWaiting); a save by an earlier
+// run gives up after one try and stops that run.
+func deleteEventsPastCheckpointPG(ctx context.Context, db *sql.DB, owner string, lsn uint64) (removed int64, atFloor uint64, err error) {
 	if lsn == 0 {
 		return 0, 0, nil
 	}
@@ -1585,12 +1632,18 @@ func deleteEventsPastCheckpointPG(ctx context.Context, db *sql.DB, lsn uint64) (
 		}
 		where, args = `event_id > ? AND start_pos `+op+` ?`, []any{floor.Int64, lsn}
 	}
-	res, err := db.ExecContext(ctx, `DELETE FROM binlog_events WHERE `+where, args...)
+	err = withOwner(ctx, db, owner, "cleanup", "remove the changes indexed past "+pglogrepl.LSN(lsn).String(), func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `DELETE FROM binlog_events WHERE `+where, args...)
+		if err != nil {
+			return fmt.Errorf("pgstreamrun: remove the changes indexed past %s: %w", pglogrepl.LSN(lsn), err)
+		}
+		removed, err = res.RowsAffected()
+		return err
+	})
 	if err != nil {
-		return 0, 0, fmt.Errorf("pgstreamrun: remove the changes indexed past %s: %w", pglogrepl.LSN(lsn), err)
+		return 0, 0, err
 	}
-	removed, err = res.RowsAffected()
-	return removed, atFloor, err
+	return removed, atFloor, nil
 }
 
 // loadCaptureSkipsPG reads the persisted capture-skip counters (the PostgreSQL
