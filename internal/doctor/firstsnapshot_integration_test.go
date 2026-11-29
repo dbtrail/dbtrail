@@ -63,7 +63,9 @@ func TestPrimaryKeyFindingFailsOnlyWhenNothingIsLeft(t *testing.T) {
 		t.Errorf("a key-less table beside a good one refuses boot: %v", err)
 	}
 
+	t.Logf("WARN, a table left to capture:\n%s\n\n%s", pk(t, first).Detail, pk(t, first).Remediation)
 	nothing := Build(t.Context(), source, testutil.IntegrationDSN(absent), badName, 0)
+	t.Logf("FAIL, nothing left to capture:\n%s\n\n%s", pk(t, nothing).Detail, pk(t, nothing).Remediation)
 	if got := pk(t, nothing); got.Status != StatusFail || !strings.Contains(got.Remediation, "no table in scope can be captured") {
 		t.Errorf("nothing left to capture, index absent: %v (%s), want FAIL saying so", got.Status, got.Remediation)
 	}
