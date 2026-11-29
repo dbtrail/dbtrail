@@ -190,7 +190,7 @@ func TestAdminConnectionAnswers(t *testing.T) {
 	for q, want := range map[string]uint16{
 		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='h' FOR CHANNEL 'x'": gomysql.ER_NOT_SUPPORTED_YET,
 		"START REPLICA":       gomysql.ER_NOT_SUPPORTED_YET,
-		"STOP REPLICA":        gomysql.ER_NOT_SUPPORTED_YET,
+		"STOP REPLICA":  gomysql.ER_NOT_SUPPORTED_YET,
 		"CHANGE REPLICATION SOURCE TO SOURCE_PORT='3306'": 1064,
 		"START REPLICA FOR CHANNEL ' x '":                 3076,
 		"SELECT * FROM orders":                            gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
