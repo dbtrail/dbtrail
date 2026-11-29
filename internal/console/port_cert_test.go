@@ -88,6 +88,7 @@ func portCertGet(t *testing.T, srv *Server, path string) *http.Response {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	req.Header.Set("Authorization", "Bearer tok")
+	req.Host = "127.0.0.1"
 	req.RemoteAddr = net.JoinHostPort("127.0.0.1", "5000")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)

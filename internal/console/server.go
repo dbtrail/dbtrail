@@ -738,10 +738,10 @@ type Server struct {
 	// Password login: authPath is the credential file (re-read per login so a
 	// live `user set-password` applies without restart); passwordCfg is its
 	// boot-time existence, which drives the bind gate and the printed banner.
-	authPath     string
+	authPath string
 	// portCertDir is where the MySQL port's certificate is (PortCertPaths), ""
 	// when the server has no port settings file.
-	portCertDir string
+	portCertDir  string
 	passwordCfg  bool
 	allowSetup   bool // assert a non-loopback bind is access-controlled (compose)
 	sessions     *sessionStore
