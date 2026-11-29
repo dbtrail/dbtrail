@@ -80,6 +80,11 @@ type BaselineRunRecord struct {
 	// exactly the thing an operator looks back at when sizing a disk or an
 	// interval, and by then the live status is gone.
 	Carried int `json:"carried,omitempty"`
+	// ChainFaults counts the PostgreSQL tables written again in full, row by
+	// row, because the delta beside their file held keys wrongly or could
+	// not be checked (reconstruct.TableReport.PGChainFault): the run
+	// published, and this is the record that it had to.
+	ChainFaults int `json:"chain_faults,omitempty"`
 	// CarriedCopied narrows Carried to the reuses published as full byte
 	// copies (no hard link, no disk saved) — see BaselineStatus.CarriedCopied.
 	// S3Copied counts tables copied inside S3 from the previous snapshot

@@ -10386,6 +10386,8 @@ const REFUSED_TABLE_WORDS = {
   "refused-ddl": ["schema changed", "Needs a new read of this table."],
   "refused-gap": ["changes missing", "Needs a full snapshot."],
   "refused-renumbered": ["binary log started again", "Needs a full snapshot."],
+  "refused-bad-chain": ["delta holds keys wrongly", "Needs a full read of this table; a snapshot schedule takes one in place of the update, at most once a day."],
+  "refused-unverified": ["delta could not be checked", "Nothing is known to be wrong; the next update checks it again."],
   "refused": ["refused", ""],
 };
 
