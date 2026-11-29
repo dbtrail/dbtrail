@@ -69,15 +69,18 @@ CREATE OR REPLACE TEMP MACRO _bintrail_div_uns(x) AS (
 CREATE OR REPLACE TEMP MACRO _bintrail_div_unit(f) AS (
   round(CAST(_bintrail_div_pow10(18 - f) AS DECIMAL(19,0)) * CAST(0.000000000000000001 AS DECIMAL(18,18)), f)
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_div(n, d) AS (
+CREATE OR REPLACE TEMP MACRO _bintrail_div_core(n, d) AS (
   CAST(sign(_bintrail_div_uns(n)) * sign(_bintrail_div_uns(d))
       * ((abs(_bintrail_div_uns(n)) * _bintrail_div_pow10(_bintrail_div_scale(d) + _bintrail_div_frac(n, d) - _bintrail_div_scale(n)))
-         // nullif(abs(_bintrail_div_uns(d)), 0)) AS DECIMAL(38,0))
+         // greatest(abs(_bintrail_div_uns(d)), 1)) AS DECIMAL(38,0))
     * _bintrail_div_unit(_bintrail_div_frac(n, d))
 );
+CREATE OR REPLACE TEMP MACRO _bintrail_div(n, d) AS (
+  CASE WHEN d = 0 THEN NULL ELSE _bintrail_div_core(n, d) END
+);
 CREATE OR REPLACE TEMP MACRO _bintrail_div_shown(n, d) AS (
-  round(_bintrail_div(n, d), least(_bintrail_div_scale(n) + 4, 30))
+  CASE WHEN d = 0 THEN NULL ELSE round(_bintrail_div_core(n, d), least(_bintrail_div_scale(n) + 4, 30)) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_round(n, d, k) AS (
-  round(_bintrail_div(n, d), least(k, _bintrail_div_scale(n) + 4))
+  CASE WHEN d = 0 THEN NULL ELSE round(_bintrail_div_core(n, d), least(k, _bintrail_div_scale(n) + 4)) END
 );`

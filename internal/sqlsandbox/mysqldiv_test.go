@@ -128,8 +128,10 @@ func TestDivMacros_probeNullType(t *testing.T) {
 		"SELECT typeof(_bintrail_div_shown(7, 0)), typeof(_bintrail_div(7, 0)), _bintrail_div_shown(7, 0)",
 		"SELECT _bintrail_div_shown(id, 0), typeof(_bintrail_div_shown(id, 0)) FROM shop.orders",
 		"SELECT _bintrail_div_shown(id, z) FROM (SELECT id, 0 AS z FROM shop.orders) t",
-		"SELECT CAST(NULL AS DECIMAL(38,4))",
-		"SELECT round(CAST(NULL AS DECIMAL(38,9)), 4)",
+		"SELECT _bintrail_div(id, 0), _bintrail_div(id, 0) * 2, _bintrail_div_round(id, 0, 2), _bintrail_div(7, 0), _bintrail_div_round(7, 0, 2) FROM shop.orders",
+		"SELECT sum(_bintrail_div(id, 0)), max(_bintrail_div(id, 0)), coalesce(_bintrail_div(id, 0), 0), sum(_bintrail_div(id, 3)) FROM shop.orders",
+		"SELECT _bintrail_div_shown(id, CAST(NULL AS INTEGER)), _bintrail_div_shown(CAST(NULL AS INTEGER), id) FROM shop.orders",
+		"SELECT _bintrail_div_shown(1.0 * count(*), nullif(sum(CASE WHEN id > 5 THEN 1 ELSE 0 END), 0)) FROM shop.orders",
 	} {
 		job := f.job(stmt)
 		job.Session = Session{MySQLClock: true}
