@@ -107,7 +107,7 @@ func TestOne_EndToEnd_PostgresToIndexToRecovery(t *testing.T) {
 	mustExec(fmt.Sprintf("UPDATE %s SET small_col='changed' WHERE id=1", tbl)) // big_col untouched
 
 	// Wait until both row events are indexed (flushed on the 200ms ticker).
-	waitFor(t, 15*time.Second, func() bool {
+	waitForWhileRunning(t, 15*time.Second, runErr, func() bool {
 		var n int
 		if err := indexDB.QueryRow("SELECT COUNT(*) FROM binlog_events WHERE table_name = ?", tbl).Scan(&n); err != nil {
 			return false
@@ -1412,6 +1412,25 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string)
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+// waitForWhileRunning is waitFor for a condition that a running capture
+// makes true: if the capture ends first, it fails at once with what the
+// capture returned, instead of timing out with no word of why nothing came.
+func waitForWhileRunning(t *testing.T, timeout time.Duration, ended <-chan error, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		select {
+		case err := <-ended:
+			t.Fatalf("waiting for %s: the capture ended first, with %v", what, err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	t.Fatalf("timed out waiting for %s (the capture was still running)", what)
 }
 
 func lenOf(v any) int {

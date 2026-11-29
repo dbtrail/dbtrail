@@ -316,7 +316,7 @@ func TestPlanJoinDanger_tailViewsAreTakenAtTheirTablesRows(t *testing.T) {
 	if err := json.Unmarshal(planOf(t, stock), &roots); err != nil {
 		t.Fatal(err)
 	}
-	if rows := correctRows(&roots[0]); rows < 20000000 || rows > 20200000 {
+	if rows := correctRows(&roots[0], nil); rows < 20000000 || rows > 20200000 {
 		t.Errorf("the stock view: %.0f rows, want about its table's 20 million", rows)
 	}
 	// A filter over such a view keeps its selectivity.
@@ -324,7 +324,7 @@ func TestPlanJoinDanger_tailViewsAreTakenAtTheirTablesRows(t *testing.T) {
 	if err := json.Unmarshal(planOf(t, filtered), &roots); err != nil {
 		t.Fatal(err)
 	}
-	if rows := correctRows(&roots[0]); rows < 2000000 || rows > 2020000 {
+	if rows := correctRows(&roots[0], nil); rows < 2000000 || rows > 2020000 {
 		t.Errorf("a tenth of the stock view: %.0f rows", rows)
 	}
 	// Without anti joins nothing is raised.
@@ -332,7 +332,7 @@ func TestPlanJoinDanger_tailViewsAreTakenAtTheirTablesRows(t *testing.T) {
 	if err := json.Unmarshal(plain, &roots); err != nil {
 		t.Fatal(err)
 	}
-	if rows := correctRows(&roots[0]); rows != 5 {
+	if rows := correctRows(&roots[0], nil); rows != 5 {
 		t.Errorf("a plain projection: %.0f", rows)
 	}
 }
