@@ -641,29 +641,45 @@ func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, ro
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", 0, err
 	}
-	lit := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
-	keys := make([]string, 0, len(md))
-	for k := range md {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	kv := make([]string, 0, len(keys))
-	for _, k := range keys {
-		kv = append(kv, lit(k)+": "+lit(md[k]))
-	}
 	tmp := dst + ".tmp-fold"
 	fail := func(err error) (string, int64, error) {
 		os.Remove(tmp)
 		return "", 0, err
 	}
-	meta := ""
-	if len(kv) > 0 {
-		meta = ", KV_METADATA {" + strings.Join(kv, ", ") + "}"
+	state := pgdelta.TextStateSQL(base, dead, rows)
+	copyTo := func(sel, options string, md map[string]string) error {
+		_, err := duck.ExecContext(ctx, fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s'%s%s)",
+			sel, pgSQLLit(tmp), ParquetWriterCompression, options, pgKVMetadata(md)))
+		return err
 	}
-	q := fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s'%s)",
-		pgdelta.TextStateSQL(base, dead, rows), lit(tmp), ParquetWriterCompression, meta)
-	if _, err := duck.ExecContext(ctx, q); err != nil {
-		return fail(fmt.Errorf("fold the delta into its file: %w", localWriteErr(err)))
+	// Typed, as a snapshot of the table would be (#3315), unless a value
+	// of it is not one a typed column holds with the same text: then as
+	// text, as the snapshot would be.
+	written := false
+	if typed := pgFoldTypedColumns(md[baseline.MetaKeyPGRelation]); len(typed) > 0 {
+		mdTyped, err := withPGTyped(md, typed)
+		if err != nil {
+			return fail(err)
+		}
+		switch err := copyTo(pgTypedFoldSQL(state, typed), pgTypedParquetOptions, mdTyped); {
+		case err == nil:
+			written = true
+		case isPGNotTyped(err):
+			slog.Warn("a PostgreSQL table holds a value a column the snapshot stores as its type has no single spelling for; it is folded with every column as text", "file", base, "error", err)
+			os.Remove(tmp)
+		case ctx.Err() != nil:
+			return fail(ctx.Err())
+		default:
+			// The text fold is what this did before: written as text,
+			// and the log says why.
+			slog.Warn("a PostgreSQL table could not be folded with its typed columns; it is folded with every column as text", "file", base, "error", err)
+			os.Remove(tmp)
+		}
+	}
+	if !written {
+		if err := copyTo(state, "", md); err != nil {
+			return fail(fmt.Errorf("fold the delta into its file: %w", localWriteErr(err)))
+		}
 	}
 	got, want, err := pgPairRowCount(ctx, duck, tmp, base, dead, rows)
 	if err != nil {
