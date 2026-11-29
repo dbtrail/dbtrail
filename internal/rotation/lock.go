@@ -60,7 +60,7 @@ var ErrBusy = errors.New("another rotation of this index is running")
 // ErrLockLost: the cycle's lock connection no longer holds the lock (the
 // connection died or was killed), so the cycle stopped before its next
 // destructive step. Another rotator may hold the lock by now.
-var ErrLockLost = errors.New("this rotation lost its lock on the index and stopped before its next destructive step")
+var ErrLockLost = errors.New("the index's rotation lock was lost (its connection ended, or another session holds it now); stopped before the next change")
 
 // BusyError is ErrBusy with what is known about the holder.
 type BusyError struct {
