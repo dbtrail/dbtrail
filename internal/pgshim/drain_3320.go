@@ -44,7 +44,9 @@ const (
 var drainGrace = defaultDrainGrace
 
 // drainWaitHook, when set by a test, runs as a shutdown starts to wait for a
-// session the command loop holds. nil in production.
+// session the command loop holds. nil in production. It is one variable for
+// the whole package: a test that sets it must not run beside another (no
+// t.Parallel), or the two would take each other's hook.
 var drainWaitHook func()
 
 // errAdminShutdown is the cause of a statement the port's shutdown stopped.
@@ -98,7 +100,10 @@ type drain struct {
 	// the answer, ends the statement's context, gives gate back), so a
 	// shutdown that begins then waits for gate although the client already
 	// has, or is being sent, everything it asked for: that wait is for no
-	// statement, and is not counted as one that finished in the grace.
+	// statement, and is not counted as one that finished in the grace. A
+	// message that sends no ReadyForQuery (a Parse, Bind or Execute before
+	// the client's Sync) never sets it, so a shutdown that waits for one
+	// still counts a statement that finished.
 	replied atomic.Bool
 	stop    func()                  // closes the connection
 	cut     context.CancelCauseFunc // stops the session's statements
