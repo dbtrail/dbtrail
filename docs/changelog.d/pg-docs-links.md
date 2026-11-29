@@ -1,1 +1,0 @@
-- **Links to the PostgreSQL documentation point at its own section** (dbtrail.com/docs/postgresql/). The web interface's PostgreSQL clients page and the forwarding box of a PostgreSQL server's form link `postgresql/connect` and `postgresql/forwarding`; the README and `install-postgres.sh`'s next steps link the PostgreSQL quickstart. The old addresses redirect.
