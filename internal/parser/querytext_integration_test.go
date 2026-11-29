@@ -5,6 +5,8 @@ package parser_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -82,7 +84,13 @@ func TestParseFile_queryTextCapture(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	testutil.CopyMySQLDataFile(t, currentBinlog, filepath.Join(tmpDir, currentBinlog))
+	cpCmd := exec.Command("docker", "cp",
+		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
+		filepath.Join(tmpDir, currentBinlog),
+	)
+	if out, err := cpCmd.CombinedOutput(); err != nil {
+		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
+	}
 
 	p := parser.New(tmpDir, resolver, parser.Filters{
 		Schemas: map[string]bool{sourceName: true},
@@ -222,7 +230,13 @@ func TestParseFile_queryTextMidTransactionToggle(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	testutil.CopyMySQLDataFile(t, currentBinlog, filepath.Join(tmpDir, currentBinlog))
+	cpCmd := exec.Command("docker", "cp",
+		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
+		filepath.Join(tmpDir, currentBinlog),
+	)
+	if out, err := cpCmd.CombinedOutput(); err != nil {
+		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
+	}
 
 	p := parser.New(tmpDir, resolver, parser.Filters{
 		Schemas: map[string]bool{sourceName: true},

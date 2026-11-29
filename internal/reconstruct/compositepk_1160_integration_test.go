@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -99,7 +100,12 @@ func TestCompositeIntBinaryPKBaselineJoin_endToEnd(t *testing.T) {
 
 	// Parse the real binlog and index it — where composite pk_values is minted.
 	tmpDir := t.TempDir()
-	testutil.CopyMySQLDataFile(t, currentBinlog, filepath.Join(tmpDir, currentBinlog))
+	cp := exec.Command("docker", "cp",
+		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
+		filepath.Join(tmpDir, currentBinlog))
+	if out, err := cp.CombinedOutput(); err != nil {
+		t.Fatalf("docker cp %s: %v\n%s", currentBinlog, err, out)
+	}
 	p := parser.New(tmpDir, res, parser.Filters{Schemas: map[string]bool{sourceName: true}}, nil)
 	evCh := make(chan event.Event, 100)
 	parseErr := make(chan error, 1)
