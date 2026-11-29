@@ -358,7 +358,7 @@ func oneMillisecondLockedCount(t *testing.T) {
 // it in two steps; the rotate command (zero) drops it so at once.
 func TestPerform_slowLockedCountIsDroppedInTwoStepsAfterItsDeferrals(t *testing.T) {
 	oneMillisecondLockedCount(t)
-	for _, deferrals := range []int{0, 2} {
+	for _, deferrals := range []int{0, 3} {
 		t.Run(fmt.Sprint("deferrals=", deferrals), func(t *testing.T) {
 			db, dbName, name := bigPartitionTable(t)
 			opts := Options{RetainDur: 24 * time.Hour, ArchiveDir: t.TempDir(), BintrailID: "test-uuid-slow2",
