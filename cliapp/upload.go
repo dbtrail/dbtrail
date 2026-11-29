@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/spf13/cobra"
 
 	"github.com/dbtrail/dbtrail/internal/archive"
@@ -142,7 +143,7 @@ func runUpload(cmd *cobra.Command, args []string) error {
 			// rotate wrote again since the last upload is sent again;
 			// skipping it on the older object's presence left its
 			// partition waiting for an upload forever.
-			osize, known, exists, err := storage.S3ObjectSize(ctx, client, bucket, key)
+			osize, known, exists, err := uploadObjectSizeFunc(ctx, client, bucket, key)
 			if err != nil {
 				return err
 			}
@@ -162,7 +163,7 @@ func runUpload(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		if err := storage.UploadFile(ctx, client, path, bucket, key); err != nil {
+		if err := uploadFileFn(ctx, client, path, bucket, key); err != nil {
 			return err
 		}
 		slog.Debug("uploaded", "file", path, "bucket", bucket, "key", key)
@@ -231,6 +232,15 @@ func runUpload(cmd *cobra.Command, args []string) error {
 
 	return nil
 }
+
+// The S3 calls of `bintrail upload`, variables so a test answers for a fake
+// bucket.
+var (
+	uploadObjectSizeFunc = func(ctx context.Context, client *s3.Client, bucket, key string) (int64, bool, bool, error) {
+		return storage.S3ObjectSize(ctx, client, bucket, key)
+	}
+	uploadFileFn = storage.UploadFile
+)
 
 // uploadedFile is an archive file sent (or found already sent) by `bintrail
 // upload`, for its archive_state stamp.
