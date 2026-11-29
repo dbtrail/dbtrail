@@ -64,8 +64,11 @@ func TestReconstructTables_PGPairCheckedBeforeItIsPublished(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.closing {
-				// The chain is past its age at the update after the fault.
-				reconstruct.SetPGChainMaxAge(t, 25*time.Minute)
+				// The file's rows stand at 9 minutes: the faulty pair's
+				// update (26) sees a chain of 17 minutes, which may still
+				// grow, and the update after it (30) would see one of 21,
+				// which ends. The faulty pair is the chain's last.
+				reconstruct.SetPGChainMaxAge(t, 20*time.Minute)
 			}
 			r := newChainRig(t)
 			f := r.f
