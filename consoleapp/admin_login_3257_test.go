@@ -21,6 +21,7 @@ import (
 	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/shim"
 )
 
 func TestCheckConsoleURL(t *testing.T) {
@@ -263,8 +264,8 @@ func TestAdminCredentialOffered(t *testing.T) {
 	if _, found, _, _ := creds.credentialWithLogin("Admin"); found {
 		t.Error("a username in another case got the admin credential (MySQL compares usernames by case)")
 	}
-	if _, found, _, _ := creds.credentialWithLogin("shop"); found {
-		t.Error("with the port off, a server's name got a credential")
+	if cred, found, login, _ := creds.credentialWithLogin("shop"); !found || login != "" || fmt.Sprint(cred.Passwords) != fmt.Sprint(shim.RefusedCredential("").Passwords) {
+		t.Errorf("with the port off, a server's name got %+v %v %q; want the credential nothing matches", cred, found, login)
 	}
 	if (flashbackCreds{srv: srv}).admin.ready() {
 		t.Error("no console address, and the admin login is ready")
@@ -338,8 +339,10 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 	if err := open("admin", "wrong", "skip-verify").Ping(); !errors.As(err, &me) || me.Number != 1045 {
 		t.Errorf("a wrong password: %v, want 1045", err)
 	}
-	if err := open("shop", pw, "skip-verify").Ping(); !errors.As(err, &me) || me.Number != 1045 {
-		t.Errorf("a server's name with the port off: %v, want 1045 as today", err)
+	for _, u := range []string{"shop", "nobody"} {
+		if err := open(u, pw, "false").Ping(); !errors.As(err, &me) || me.Number != 1045 || !strings.Contains(me.Message, "turned off") {
+			t.Errorf("%s with the port off: %v, want 1045 saying the port is off", u, err)
+		}
 	}
 
 	if _, err := exec.LookPath("docker"); err != nil {

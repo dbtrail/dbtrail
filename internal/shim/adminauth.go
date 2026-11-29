@@ -44,6 +44,10 @@ type AdminAuth struct {
 	// Release ends a ticket Verify returned, for a connection that does not
 	// live to use it (its handshake failed after the password was checked).
 	Release func(ticket any)
+	// Refuse, when set, is asked about every other user before its password
+	// is compared: a non-nil error is that login's answer (the port turned
+	// off, which only the admin may log in to).
+	Refuse func(user string) error
 
 	def server.DefaultAuthenticationProvider
 
@@ -79,6 +83,16 @@ func AdminCredential() server.Credential {
 	return server.Credential{Passwords: []string{adminPlaceholder}, AuthPluginName: mysql.AUTH_CACHING_SHA2_PASSWORD}
 }
 
+// RefusedCredential is a credential no password matches, under plugin: what
+// the port offers a user it refuses (AdminAuth.Refuse says why), so the
+// handshake reaches the refusal instead of go-mysql's "no such user".
+func RefusedCredential(plugin string) server.Credential {
+	if plugin == "" {
+		plugin = mysql.AUTH_NATIVE_PASSWORD
+	}
+	return server.Credential{Passwords: []string{adminPlaceholder}, AuthPluginName: plugin}
+}
+
 // ErrAdminNeedsTLS is the admin's refusal on a connection that is not
 // encrypted.
 var ErrAdminNeedsTLS = mysql.NewError(mysql.ER_ACCESS_DENIED_ERROR,
@@ -90,6 +104,11 @@ func (a *AdminAuth) Validate(method string) bool { return a.def.Validate(method)
 // Authenticate implements server.AuthenticationProvider.
 func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) error {
 	if plugin != mysql.AUTH_CACHING_SHA2_PASSWORD || a.IsAdmin == nil || !a.IsAdmin(c.GetUser()) {
+		if a.Refuse != nil {
+			if err := a.Refuse(c.GetUser()); err != nil {
+				return err
+			}
+		}
 		return a.def.Authenticate(c, plugin, data)
 	}
 	if _, ok := c.Conn.Conn.(*tls.Conn); !ok {
