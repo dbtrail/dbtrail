@@ -116,7 +116,7 @@ func (r *resumeRig) startRun() (stop func(), ended <-chan error) {
 	runErr := make(chan error, 1)
 	go func() { runErr <- pgstreamrun.One(runCtx, r.cfg) }()
 	r.running = runErr
-	waitForWhileRunning(r.t, 20*time.Second, runErr, r.slotActive, "replication slot active")
+	waitFor(r.t, 20*time.Second, r.slotActive, "replication slot active")
 	return func() {
 		r.t.Helper()
 		cancel()
