@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -376,6 +377,10 @@ type Config struct {
 	// setting and password in (#2101). Empty = this console keeps none, and
 	// the port can only be set where DBTrail is started.
 	FlashbackPath string
+	// PortCertCreate makes the MySQL port's certificate beside FlashbackPath
+	// when there is none (#3257): the capture process, which owns that
+	// folder, sets it; the router reads the files and never writes them.
+	PortCertCreate bool
 	// FlashbackFollowsSwitch: this process does not bind the port from the
 	// web interface's routes; it follows FlashbackPath (the router, #2341).
 	// The saved switch then gates the passwords too: while it is off, none
@@ -734,6 +739,9 @@ type Server struct {
 	// live `user set-password` applies without restart); passwordCfg is its
 	// boot-time existence, which drives the bind gate and the printed banner.
 	authPath     string
+	// portCertDir is where the MySQL port's certificate is (PortCertPaths), ""
+	// when the server has no port settings file.
+	portCertDir string
 	passwordCfg  bool
 	allowSetup   bool // assert a non-loopback bind is access-controlled (compose)
 	sessions     *sessionStore
@@ -1079,6 +1087,16 @@ func New(cfg Config) (*Server, error) {
 		cfg.Registry.setReservedLogin(s.ConsoleLoginUser)
 	}
 	s.warnBootFamily()
+	if cfg.FlashbackPath != "" {
+		s.portCertDir = filepath.Dir(cfg.FlashbackPath)
+		if cfg.PortCertCreate {
+			if made, err := EnsurePortCert(s.portCertDir); err != nil {
+				slog.Warn("console: the MySQL port's certificate could not be made; the router serves one it makes up at start, which no client can check", "dir", s.portCertDir, "error", err)
+			} else if made {
+				slog.Info("console: made the MySQL port's certificate, kept for good beside its settings", "dir", s.portCertDir)
+			}
+		}
+	}
 	s.mux = s.buildHandler()
 	// What each server's switch saved before this process started (#2546).
 	// The router reads it again on every registry reading; a switch flipped
@@ -1292,6 +1310,7 @@ func (s *Server) buildHandler() http.Handler {
 	api.HandleFunc("GET /api/sql-settings", s.handleSQLSettingsGet)
 	api.HandleFunc("PUT /api/sql-settings", s.recordAction("sql-settings", s.handleSQLSettingsPut))
 	api.HandleFunc("GET /api/flashback", s.handleFlashbackGet)
+	api.HandleFunc("GET /api/flashback/cert", s.handleFlashbackCert)
 	api.HandleFunc("GET /api/router", s.handleRouterGet)
 	api.HandleFunc("GET /api/pg-router", s.handlePGRouterGet)
 	api.HandleFunc("PUT /api/flashback", s.handleFlashbackPut)

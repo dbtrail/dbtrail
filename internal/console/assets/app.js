@@ -16608,6 +16608,13 @@ function sqlClientPanel(servers, fb, reveal, live, rt, split) {
     reveal ? null : el("p", { class: "form-hint", text: "Password: the one shown when it was created" +
       (fb.password_created_at ? ", " + utcLabel(fb.password_created_at) : "") + ". It cannot be shown again." }),
     el("p", { class: "form-hint", text: "This password reads every schema on every server in the sidebar." }),
+    // The certificate DBTrail made for the port (#3257): a client that
+    // checks it cannot be read by whoever sits in the middle.
+    fb.tls_fingerprint ? el("p", { class: "form-hint cn-tls-fp" }, "TLS certificate, SHA-256 fingerprint ",
+      el("code", { text: fb.tls_fingerprint }),
+      ": the one DBTrail made for this port, unless the router was given its own. Have your client check it, so nobody in the middle can read a password: get the file with ",
+      el("code", { text: "bintrail-console port cert > dbtrail-port.pem" }), " and connect with ",
+      el("code", { text: "--ssl-mode=VERIFY_CA --ssl-ca=dbtrail-port.pem" }), ".") : null,
     el("p", { class: "form-hint", text: "It is not an account on your MySQL: DBTrail made it, and it opens only this port. What a statement the port sends on to your MySQL may do is up to that server's forwarding account, under Engine Routing below." }),
     el("p", { class: "form-hint" }, "Ask for a table as it was: ",
       el("code", { text: "SELECT * FROM _flashback.orders AS OF '10 minutes ago' WHERE id = 1;" }),
