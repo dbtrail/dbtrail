@@ -149,9 +149,15 @@ func captureAnswerHolds(e ServerEntry) bool {
 // about the server's forwarding is forgotten: the account (forwardDSNOf),
 // or, on a server with no account of its own, the answer about the capture
 // account, which decides whether anything is forwarded at all. With an
-// account of its own the answer changes nothing the port does.
+// account of its own the answer changes nothing the port does. On a MySQL or
+// MariaDB server the TLS to the source too (#3257): the port reaches the
+// source over the TLS capture uses, and a connection opened under the old
+// settings would keep them.
 func forwardChanged(old, next ServerEntry) bool {
 	if forwardDSNOf(old) != forwardDSNOf(next) {
+		return true
+	}
+	if !old.IsPostgres() && old.SourceSSL() != next.SourceSSL() {
 		return true
 	}
 	return !ownForwardAccount(old) && !ownForwardAccount(next) && captureAnswerHolds(old) != captureAnswerHolds(next)
