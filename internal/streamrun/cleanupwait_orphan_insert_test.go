@@ -229,7 +229,7 @@ func TestResumeCleanupFailure(t *testing.T) {
 	}{
 		{"lock wait timeout", lockWait, true},
 		{"lock wait timeout, wrapped", errors.Join(errors.New("delete events since checkpoint binlog.000042:5000"), lockWait), true},
-		{"deadlock", &drivermysql.MySQLError{Number: 1213, Message: "Deadlock found"}, false},
+		{"deadlock", &drivermysql.MySQLError{Number: 1213, Message: "Deadlock found"}, true},
 		{"too many connections", &drivermysql.MySQLError{Number: 1040, Message: "Too many connections"}, false},
 		{"a text that only reads like it", errors.New("Error 1205 (HY000): Lock wait timeout exceeded"), false},
 		{"connection gone", errors.New("invalid connection"), false},
@@ -369,7 +369,7 @@ func TestOneLooksBeforeReadingTheCheckpoint(t *testing.T) {
 			continue
 		}
 		found++
-		if i < 3 || !strings.Contains(lines[i-3], "awaitEarlierCleanup(ctx, indexDB, cfg.Hooks); stopped || err != nil {") ||
+		if i < 3 || !strings.Contains(lines[i-3], "looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {") ||
 			strings.TrimSpace(lines[i-2]) != "return err" || strings.TrimSpace(lines[i-1]) != "}" {
 			t.Errorf("streamrun.go:%d reads the saved checkpoint without looking for an earlier run's writes first", i+1)
 		}

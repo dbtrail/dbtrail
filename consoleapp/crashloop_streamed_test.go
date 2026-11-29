@@ -252,3 +252,86 @@ func TestRunMainStream_cleanupLockWaitRestarts(t *testing.T) {
 		t.Fatalf("err=%v runs=%d, want the stream restarted once and then fine", err, calls)
 	}
 }
+
+// An idle main source never indexes a batch: its ticker checkpoint is its only
+// liveness, and it alone must mark the clock.
+func TestWithStreamClock_checkpointAloneMarks(t *testing.T) {
+	var c streamClock
+	h := withStreamClock(nil, &c)
+	h.OnCheckpoint()
+	if c.since().IsZero() {
+		t.Fatal("a checkpoint with no batch did not mark the run as streaming")
+	}
+}
+
+// One's own restarts (a cut transaction) start a new pass: OnRunStart resets
+// the clock, and the caller's OnRunStart still fires.
+func TestWithStreamClock_runStartResets(t *testing.T) {
+	var c streamClock
+	var callers atomic.Int32
+	h := withStreamClock(&streamrun.Hooks{OnRunStart: func() { callers.Add(1) }}, &c)
+	h.OnCheckpoint()
+	h.OnRunStart()
+	if !c.since().IsZero() {
+		t.Error("a new pass kept the streaming of the pass before it")
+	}
+	if callers.Load() != 1 {
+		t.Errorf("the caller's OnRunStart fired %d times, want 1", callers.Load())
+	}
+}
+
+// The case QA found: inside ONE call of One, a first pass streams, then a pass
+// One starts by itself waits past monitorHealthyReset in the look and fails
+// with the tagged lock wait. That must not count as a healthy run. Scaled
+// constants; with the clock not reset per pass this restarts forever.
+//
+// Must not t.Parallel(): mutates the policy globals and mainStreamFn.
+func TestRunMainStream_innerPassThatNeverStreamedDoesNotReset(t *testing.T) {
+	shrinkMonitorBackoff(t)
+	monitorHealthyReset = 5 * time.Millisecond
+	monitorGiveUpAfter = 60 * time.Millisecond
+	prev := mainStreamFn
+	t.Cleanup(func() { mainStreamFn = prev })
+	tagged := fmt.Errorf("failed to dedup events since checkpoint: %w: %w", streamrun.ErrResumeCleanupLockWait, realIndexRefusal(t, 1205))
+	var calls atomic.Int32
+	mainStreamFn = func(ctx context.Context, cfg streamrun.Config) error {
+		calls.Add(1)
+		cfg.Hooks.OnRunStart() // first pass
+		cfg.Hooks.OnCheckpoint()
+		cfg.Hooks.OnRunStart()            // One restarts itself after a cut transaction
+		time.Sleep(10 * time.Millisecond) // the new pass waits in the look
+		return tagged
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := runMainStreamWithWriteDeadlineRetry(ctx, streamrun.Config{})
+	if ctx.Err() != nil {
+		t.Fatalf("still restarting after %d calls: a pass that never streamed counted the pass before it", calls.Load())
+	}
+	if !errors.Is(err, streamrun.ErrResumeCleanupLockWait) {
+		t.Fatalf("gave up with %v", err)
+	}
+}
+
+// Supervised twin: a pass One starts by itself clears the job's clock, and the
+// next checkpoint sets it again although the job never left running.
+func TestMonitorJob_newPassResetsTheClock(t *testing.T) {
+	job := &monitorJob{}
+	job.beginRun()
+	hooks := job.streamHooks()
+	hooks.OnCheckpoint()
+	if job.streamedSince().IsZero() {
+		t.Fatal("the first checkpoint did not mark the run")
+	}
+	hooks.OnRunStart()
+	if !job.streamedSince().IsZero() {
+		t.Fatal("a new pass kept the streaming of the pass before it")
+	}
+	if st := job.snapshot(); st.State != "running" {
+		t.Fatalf("state %q; the job stays running across One's own restart", st.State)
+	}
+	hooks.OnCheckpoint()
+	if job.streamedSince().IsZero() {
+		t.Error("a checkpoint of the new pass did not mark it, because the job was already running")
+	}
+}

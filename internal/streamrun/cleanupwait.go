@@ -382,14 +382,14 @@ func waitForEarlierCleanup(ctx context.Context, probe cleanupProbe, hooks *Hooks
 		case err != nil:
 			failures++
 			if last == nil || failures >= cleanupProbeMaxFailures {
-				slog.Warn("could not look for an earlier resume cleanup on the index; starting the cleanup without the look",
+				slog.Warn("could not look for earlier writes to the index (an earlier run's cleanup, batch INSERT or checkpoint write); starting without the look",
 					"error", err, "failed_looks", failures)
 				if last != nil {
 					announce("", "")
 				}
 				return nil
 			}
-			slog.Warn("could not look again for the earlier resume cleanup; still waiting", "error", err, "failed_looks", failures)
+			slog.Warn("could not look again for the earlier write to the index; still waiting", "error", err, "failed_looks", failures)
 		case len(found) == 0:
 			if last != nil {
 				announce("", "")
@@ -432,12 +432,39 @@ func waitForEarlierCleanup(ctx context.Context, probe cleanupProbe, hooks *Hooks
 	}
 }
 
-// awaitEarlierCleanup is waitForEarlierCleanup as One calls it. stopped means
-// the stream was stopped while it waited, and One returns without an error:
-// the operator asked for the stop, nothing of this run had started, and there
-// is no position to flush.
-func awaitEarlierCleanup(ctx context.Context, db *sql.DB, hooks *Hooks) (stopped bool, err error) {
-	err = waitForEarlierCleanup(ctx, processListProbe(db), hooks, ResumeCleanupWait, resumeCleanupPoll)
+// lookBudget is the wait one pass of One may spend in its looks: the look
+// before the saved checkpoint is read and the one before the cleanup share
+// --cleanup-wait-timeout, so a start never waits twice the ceiling. Not safe
+// for concurrent use; one pass looks from one goroutine.
+type lookBudget struct {
+	ceiling time.Duration
+	spent   time.Duration
+	probe   func(*sql.DB) cleanupProbe
+	poll    time.Duration
+}
+
+func newLookBudget() *lookBudget {
+	return &lookBudget{ceiling: ResumeCleanupWait, probe: processListProbe, poll: resumeCleanupPoll}
+}
+
+// await is waitForEarlierCleanup as One calls it. stopped means the stream was
+// stopped while it waited, and One returns without an error: the operator
+// asked for the stop, nothing of this run had started, and there is no
+// position to flush. A ceiling of zero turns the look off. Once the budget is
+// spent a later look still reads the process list once, and fails at once if
+// an earlier statement is still there.
+func (b *lookBudget) await(ctx context.Context, db *sql.DB, hooks *Hooks) (stopped bool, err error) {
+	if b.ceiling <= 0 {
+		return false, nil
+	}
+	start := time.Now()
+	remaining := max(b.ceiling-b.spent, time.Nanosecond)
+	err = waitForEarlierCleanup(ctx, b.probe(db), hooks, remaining, b.poll)
+	b.spent += time.Since(start)
+	var ec *EarlierCleanupError
+	if errors.As(err, &ec) {
+		ec.Waited = b.spent // the whole wait of this start, not only this look's share
+	}
 	if err != nil && ctx.Err() != nil && !errors.Is(err, ErrEarlierCleanupRunning) {
 		slog.Info("stopped while waiting for an earlier resume cleanup; capture had not started")
 		return true, nil
@@ -447,23 +474,27 @@ func awaitEarlierCleanup(ctx context.Context, db *sql.DB, hooks *Hooks) (stopped
 
 // ErrResumeCleanupLockWait tags a resume cleanup that failed because MySQL ran
 // out of innodb_lock_wait_timeout waiting for row locks another connection
-// holds on binlog_events. The look above waits for the statements it can see;
+// holds on binlog_events, or picked the cleanup as the victim of a deadlock
+// with such a connection. The look above waits for the statements it can see;
 // this is what is left when the lock holder is one it cannot (a transaction
 // that is no longer executing a statement, so the process list shows no text,
 // or a batch INSERT that started between the look and the DELETE). Nothing of
 // the run was written yet, so starting again is safe: the next start looks
 // and cleans up again. Callers match it with errors.Is; the text may change.
-var ErrResumeCleanupLockWait = errors.New("the resume cleanup timed out waiting for row locks another index connection holds")
+var ErrResumeCleanupLockWait = errors.New("the resume cleanup could not get row locks another index connection holds")
 
-// mysqlErrLockWaitTimeout is ER_LOCK_WAIT_TIMEOUT.
-const mysqlErrLockWaitTimeout = 1205
+// ER_LOCK_WAIT_TIMEOUT and ER_LOCK_DEADLOCK.
+const (
+	mysqlErrLockWaitTimeout = 1205
+	mysqlErrLockDeadlock    = 1213
+)
 
 // resumeCleanupFailure is the error One returns when the resume cleanup fails.
-// A lock wait timeout carries ErrResumeCleanupLockWait as well as the server's
-// own error, so the number still reaches whoever reads it.
+// A lock wait timeout or a deadlock carries ErrResumeCleanupLockWait as well
+// as the server's own error, so the number still reaches whoever reads it.
 func resumeCleanupFailure(err error) error {
 	var my *drivermysql.MySQLError
-	if errors.As(err, &my) && my.Number == mysqlErrLockWaitTimeout {
+	if errors.As(err, &my) && (my.Number == mysqlErrLockWaitTimeout || my.Number == mysqlErrLockDeadlock) {
 		return fmt.Errorf("failed to dedup events since checkpoint: %w: %w", ErrResumeCleanupLockWait, err)
 	}
 	return fmt.Errorf("failed to dedup events since checkpoint: %w", err)

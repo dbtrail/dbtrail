@@ -103,7 +103,7 @@ func mainStreamRestarts(err error) bool {
 }
 
 // withStreamClock returns a copy of hooks whose OnCheckpoint and OnIndexed also
-// mark clock. Both fire only from the stream loop, so the first of them is
+// mark clock, and whose OnRunStart resets it. Both fire only from the stream loop, so the first of them is
 // when the run started capturing. The caller's hooks are not modified: the
 // copy chains to them.
 func withStreamClock(hooks *streamrun.Hooks, clock *streamClock) *streamrun.Hooks {
@@ -111,7 +111,16 @@ func withStreamClock(hooks *streamrun.Hooks, clock *streamClock) *streamrun.Hook
 	if hooks != nil {
 		h = *hooks
 	}
-	onCheckpoint, onIndexed := h.OnCheckpoint, h.OnIndexed
+	onCheckpoint, onIndexed, onRunStart := h.OnCheckpoint, h.OnIndexed, h.OnRunStart
+	// Every pass of One starts the clock again, including the passes One
+	// starts by itself after a cut transaction: a pass that waits and fails
+	// before it streams must not count the streaming of the pass before it.
+	h.OnRunStart = func() {
+		clock.reset()
+		if onRunStart != nil {
+			onRunStart()
+		}
+	}
 	h.OnCheckpoint = func() {
 		clock.mark()
 		if onCheckpoint != nil {

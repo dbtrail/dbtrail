@@ -131,8 +131,8 @@ type monitorJob struct {
 	// lastProgress is when the stream last proved liveness (checkpoint saved
 	// or batch flushed) — feeds the derived "stalled" state.
 	lastProgress time.Time
-	// streamedAt is when the current run first proved liveness (its move from
-	// pending to running); zero while it has not. The run loop's
+	// streamedAt is when the current pass of the stream first proved liveness
+	// (its first checkpoint or indexed batch); zero while it has not. The run loop's
 	// crashLoopPolicy measures healthy uptime from it, never from the launch:
 	// a start that waited in the resume cleanup and never streamed is not a
 	// healthy run.
@@ -195,6 +195,15 @@ func (j *monitorJob) beginRun() {
 	j.mu.Unlock()
 }
 
+// newPass forgets when the stream last started capturing. Wired to
+// streamrun's OnRunStart, which also fires on the passes One starts by itself
+// after a cut transaction.
+func (j *monitorJob) newPass() {
+	j.mu.Lock()
+	j.streamedAt = time.Time{}
+	j.mu.Unlock()
+}
+
 // streamedSince is when the current run started capturing; zero if it has not.
 func (j *monitorJob) streamedSince() time.Time {
 	j.mu.Lock()
@@ -220,10 +229,13 @@ func (j *monitorJob) progress() {
 	j.lastProgress = time.Now().UTC()
 	if j.state == "pending" {
 		j.state, j.lastErr, j.since = "running", "", j.lastProgress
-		if j.streamedAt.IsZero() {
-			j.streamedAt = j.lastProgress
-		}
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
+	}
+	// The first proof of liveness of this pass (a restart One starts by
+	// itself keeps the job running, so this is not only the move out of
+	// pending).
+	if j.streamedAt.IsZero() {
+		j.streamedAt = j.lastProgress
 	}
 	j.mu.Unlock()
 }
@@ -314,6 +326,7 @@ func (j *monitorJob) streamHooks() *streamrun.Hooks {
 		OnSourceConnected: j.markSourceConnected,
 		OnPhase:           j.setPhase,
 		OnPhaseDetail:     j.setPhaseDetail,
+		OnRunStart:        j.newPass,
 	}
 }
 
