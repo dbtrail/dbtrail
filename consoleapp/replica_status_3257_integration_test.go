@@ -108,7 +108,11 @@ func TestIntegrationReplicaStatus_3257(t *testing.T) {
 		env, dsn string
 		maria    bool
 	}
-	refs := []ref{{env: "BINTRAIL_TEST_DSN", dsn: testutil.BaseDSN()}}
+	base := testutil.BaseDSN()
+	if !strings.Contains(base, "/") {
+		base += "/"
+	}
+	refs := []ref{{env: "BINTRAIL_TEST_DSN", dsn: base}}
 	if d := os.Getenv("BINTRAIL_TEST_MYSQL84_DSN"); d != "" {
 		refs = append(refs, ref{env: "BINTRAIL_TEST_MYSQL84_DSN", dsn: d})
 	}
