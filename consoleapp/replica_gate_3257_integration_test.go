@@ -199,7 +199,6 @@ func TestIntegrationReplicationStatementsNeverReachTheSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
 	_, err = conn.ExecContext(context.Background(), "START REPLICA")
 	denied("START REPLICA before SHOW WARNINGS", err)
 	var level, msg string
@@ -207,6 +206,8 @@ func TestIntegrationReplicationStatementsNeverReachTheSource(t *testing.T) {
 	if err := conn.QueryRowContext(context.Background(), "SHOW WARNINGS").Scan(&level, &code, &msg); err != nil || code != 1227 || level != "Error" {
 		t.Errorf("SHOW WARNINGS after the refusal = %s %d %q, %v; want Error 1227", level, code, msg, err)
 	}
+	// Given back: the pool holds one connection.
+	conn.Close()
 
 	// SHOW REPLICA STATUS changes nothing and goes on to the source as
 	// before: the source has no channel, so no row, and no error.
