@@ -17,8 +17,8 @@ import (
 // text with its parameters written in), run through the routed port and on
 // the source over the same small data. Most divide (ROUND(100.0 * x /
 // COUNT(*), 2) and the like): under routing those are the copy's since the
-// copy divides as MySQL does, with MySQL's text and types. Q04 and Q13 must
-// be the copy's, without being let past any veto, and MySQL's answer to the
+// copy divides as MySQL does, with MySQL's text and types. Q04 must be
+// the copy's, without being let past any veto, and MySQL's answer to the
 // byte. Q13 is no longer kept on MySQL by its divisions: the copy cannot
 // tell the fractional seconds MySQL declares a derived table's date column
 // with (period_start), and declines it for that. For every report the log
