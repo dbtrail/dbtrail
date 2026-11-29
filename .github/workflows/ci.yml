@@ -220,6 +220,10 @@ jobs:
               - 'scripts/go-mod-download.sh'
               - '.github/actions/**'
               - 'scripts/mysql-integration-shard.sh'
+              # How the MariaDB-source job and internal/pgcompare's two parts
+              # run their tests: a change to either must run those jobs.
+              - 'scripts/integration-by-name.sh'
+              - 'scripts/pgcompare-split.sh'
               # Which of the console's tests need a PostgreSQL, and the
               # check that each ran: a change to it must run both jobs that
               # call it.
@@ -322,7 +326,8 @@ jobs:
   # scripts/mysql-integration-shard.sh: the last shard takes every package the
   # others do not name, so a new package can never go unrun. One package runs
   # in three shards, split by test name; the `integration` job checks that the
-  # three parts add up to the package.
+  # three parts add up to the package. Five shards since 2026-11-29: with
+  # three, shards 1 and 3 took 24 to 27 minutes and set the length of the run.
   #
   # These cells are NOT the required checks. `integration (8.0)` and
   # `integration (8.4)` are (`integration (9.7)` runs the same way but branch
@@ -356,7 +361,7 @@ jobs:
         # Must list 1..SHARD_COUNT of scripts/mysql-integration-shard.sh: the
         # script refuses a shard past its count, and the `integration` job
         # fails when a shard's result is missing.
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
 
     env:
       # Matches internal/testutil.DefaultDSN — set explicitly to mirror the
@@ -510,13 +515,14 @@ jobs:
           docker logs bintrail-test-mysql-gtid >&2 || true
           exit 1
 
-      # The real mydumper, in the shard that runs the rest of consoleapp:
+      # The real mydumper, in the shard that runs the rest of consoleapp
+      # (SPLIT_REST_SHARD in scripts/mysql-integration-shard.sh, the last one):
       # TestIntegrationFirstCopyWithTheRealMydumper makes a first copy of this
       # cell's MySQL with it (on 9.7 that copy needs the console's
       # explain_format session setting, #2211). The version and checksum are
       # the ones the console image and the MariaDB job pin.
       - name: Install mydumper (1.0.3-1)
-        if: env.RUN == 'true' && matrix.shard == 3
+        if: env.RUN == 'true' && matrix.shard == 5
         run: |
           wget -q https://github.com/mydumper/mydumper/releases/download/v1.0.3-1/mydumper_1.0.3-1.jammy_amd64.deb -O /tmp/mydumper.deb
           echo "9f7fb46c03e1a721e86d71c42a3fe3bd88f1a7b0ec80fa91c7736826f7f1e6f4  /tmp/mydumper.deb" | sha256sum -c -
@@ -557,7 +563,7 @@ jobs:
           BINTRAIL_TEST_GTID_SOURCE_DSN: ${{ matrix.shard == 2 && 'root:testroot@tcp(127.0.0.1:13316)' || '' }}
           BINTRAIL_REQUIRE_GTID_SOURCE: ${{ matrix.shard == 2 && '1' || '' }}
           # The shard that installs mydumper: the first-copy test must run there.
-          BINTRAIL_REQUIRE_MYDUMPER: ${{ matrix.shard == 3 && '1' || '' }}
+          BINTRAIL_REQUIRE_MYDUMPER: ${{ matrix.shard == 5 && '1' || '' }}
         run: |
           mkdir -p /tmp/mysql-it-shard
           bash scripts/mysql-integration-shard.sh run ${{ matrix.shard }} /tmp/mysql-it-shard/mysql-it.out
@@ -646,8 +652,9 @@ jobs:
         if: env.RUN == 'true'
         run: bash scripts/mysql-integration-shard.sh collect /tmp/mysql-it-shards "${{ matrix.mysql }}" /tmp/mysql-it.out
 
-      # One package (consoleapp) runs in three shards, split by test name: two
-      # shards each run the tests one pattern matches, the third the rest. Over
+      # One package (consoleapp) runs in three of the shards, split by test
+      # name: two shards each run the tests one pattern matches, a third the
+      # rest. Over
       # all the logs together, every test its binary lists must have run exactly
       # once, so a change to the split can neither drop a test nor run it
       # twice (scripts/mysql-integration-shard.sh, SPLIT_PKG).
@@ -841,15 +848,19 @@ jobs:
           sudo apt-get install -y -qq /tmp/mydumper.deb
           mydumper --version
 
-      # -run selects the MariaDB-named tests across all packages; -p 1 serializes
-      # so the shared binlog window stays single-writer (same rationale as the
-      # MySQL integration job).
+      # The MariaDB-named tests across all packages, one package at a time so
+      # the shared binlog window stays single-writer (same rationale as the
+      # MySQL integration job): what `go test -race -p 1 -run <pattern> ./...`
+      # does, but scripts/integration-by-name.sh builds every test binary
+      # first, in parallel. `-p 1` built them one by one, about 8 of this
+      # job's 26 minutes.
       #
       # Tests pick themselves by NAME here, so a rename, a build-tag drift or a
       # skip would drop them from this job and it would still exit 0. The
       # tripwire below asserts the key MariaDB-source tests actually PASSED
-      # (-v prints the --- PASS lines; pipefail keeps go test's exit code
-      # through the tee), the same guard the MySQL job carries.
+      # (the binaries run with -test.v and print the --- PASS lines; the
+      # script fails the step when any package fails), the same guard the
+      # MySQL job carries.
       #
       # -timeout: consoleapp's MariaDB batteries plan every statement as
       # expensive, so the copy is tried for each one a veto used to keep on
@@ -859,7 +870,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           set -o pipefail
-          go test -tags=integration -race -p 1 -count=1 -v -timeout 25m -run 'MariaDB|Mariadb|mariadb|Flavor|FourColumns' ./... 2>&1 | tee /tmp/mariadb-it.out
+          bash scripts/integration-by-name.sh 'MariaDB|Mariadb|mariadb|Flavor|FourColumns' 25m /tmp/mariadb-it.out
           for name in \
             TestStreamLoop_liveReplication_mariadb \
             TestStreamLoop_mariadbResumeDedupDoesNotDeleteIndexedRows \
@@ -1147,12 +1158,19 @@ jobs:
     # more for the char(n) battery) and ran after all the others. Same
     # servers and the same version rule as that job: one version (18) on a
     # pull request, all four on main, nightly and dispatch.
+    #
+    # In two parts since 2026-11-29, each on its own runner: one package of
+    # about 23 minutes set the length of the run. Part 1 runs
+    # TestIntegrationPGCompare, part 2 every other test; each part fails
+    # unless every test of its half passed exactly once
+    # (scripts/pgcompare-split.sh).
     needs: changes
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         postgres: ["15", "16", "17", "18"]
+        part: [1, 2]
     env:
       BINTRAIL_TEST_DSN: "root:testroot@tcp(127.0.0.1:13306)"
       BINTRAIL_TEST_PG_DSN: "postgres://postgres:testpg@127.0.0.1:15432/pgtest?sslmode=disable"
@@ -1221,13 +1239,9 @@ jobs:
           docker logs bintrail-test-postgres >&2 || true
           exit 1
 
-      - name: PostgreSQL source-against-copy comparison
+      - name: PostgreSQL source-against-copy comparison (part ${{ matrix.part }})
         if: env.RUN == 'true'
-        run: |
-          set -o pipefail
-          go test -tags=integration -race -p 1 -count=1 -v -timeout 30m ./internal/pgcompare/ 2>&1 | tee /tmp/pgcompare-it.out
-          grep -q -- '--- PASS: TestIntegrationPGCompare' /tmp/pgcompare-it.out \
-            || { echo "FATAL: the PostgreSQL source-against-copy comparison did not run — false-green tripwire" >&2; exit 1; }
+        run: bash scripts/pgcompare-split.sh ${{ matrix.part }} /tmp/pgcompare-it.out
 
   integration-postgres-extensions:
     # Extension-type round-trip coverage (#1210): PostGIS geometry/geography
@@ -1639,5 +1653,7 @@ jobs:
         run: bash scripts/test-mysql-integration-collect.sh
       - name: The check that no PostgreSQL console test is left out or skipped
         run: bash scripts/pg-console-tests.sh --self-test
+      - name: shellcheck the scripts that run the integration tests
+        run: shellcheck scripts/mysql-integration-shard.sh scripts/test-mysql-integration-collect.sh scripts/integration-by-name.sh scripts/pgcompare-split.sh
       - name: Test images come from the mirror, not Docker Hub (ci.yml, managed-pg-smoke.yml)
         run: bash scripts/check-test-image-registry.sh
