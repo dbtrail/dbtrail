@@ -21,7 +21,6 @@ import (
 	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/console"
-	"github.com/dbtrail/dbtrail/internal/shim"
 )
 
 func TestCheckConsoleURL(t *testing.T) {
