@@ -849,6 +849,17 @@
 # Read by: router.
 #router-metrics-addr = 127.0.0.1:9091
 
+# Address of the web interface (bintrail-console watch), such as
+# http://127.0.0.1:8090. Given it, the web console's login may log in to the
+# MySQL port, over an encrypted connection, to run replication statements
+# (CHANGE REPLICATION SOURCE TO, START REPLICA, ...), also while the port is
+# turned off; the router checks that password with the web interface. Give an
+# address on the same machine, on a private network, or https: the password
+# travels there.
+# Default: none: no login may run replication statements on the port.
+# Read by: router.
+#router-console-url = http://127.0.0.1:8090
+
 # How many statements run on the copy at the same time, 1 to 64 (similar to
 # innodb_thread_concurrency). Empty or 0 lets the router work it out from the
 # vCPUs and memory it may use, one statement per two vCPUs; the rest wait
