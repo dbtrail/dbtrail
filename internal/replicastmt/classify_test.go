@@ -1,6 +1,9 @@
 package replicastmt
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestChanges is the screen in front of the port's forwarding (#3257): each
 // row is a text and whether a server could run a replication statement that
@@ -223,6 +226,79 @@ func TestShow(t *testing.T) {
 	} {
 		if got := Show(text); got != want {
 			t.Errorf("Show(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// propertyBases are the forms of the three security reviews of #3257, and
+// plain reads beside them.
+var propertyBases = []struct {
+	text    string
+	changes bool // the full read refuses it as a replication statement
+	unread  bool // the full read reports SQL it cannot read
+}{
+	{"CHANGE REPLICATION SOURCE TO SOURCE_HOST='h'", true, false},
+	{"CHANGE MASTER TO MASTER_HOST='h'", true, false},
+	{"START REPLICA", true, false},
+	{"STOP SLAVE", true, false},
+	{"RESET REPLICA ALL", true, false},
+	{"START GROUP_REPLICATION", true, false},
+	{"SET @s = 'CHA' 'NGE MASTER TO'", true, false},
+	{"SET @s = _utf8mb4'STA' /* x */ 'RT SLAVE'", true, false},
+	{"SET @s = X'5354415254205245504c494341'", true, false},
+	{"SET @s = 0b01010011010101000100111101010000001000000101001101001100010000010101011001000101", true, false},
+	{"SET @s = _utf16 0x0053005400410052005400200053004c004100560045", true, false},
+	{"DO (SELECT 'STOP SLAVE' INTO @x)", true, false},
+	{"SET STATEMENT max_statement_time=1 FOR START SLAVE", true, false},
+	{"l: BEGIN NOT ATOMIC STOP SLAVE; END", true, true},
+	{"PREPARE p FROM @s", false, true},
+	{"EXECUTE IMMEDIATE @s", false, true},
+	{"BEGIN NOT ATOMIC SELECT 1; END", false, true},
+	{"WHILE 0 DO SELECT 1; END WHILE", false, true},
+	{"SELECT 1", false, false},
+	{"SELECT name FROM t WHERE id = 1", false, false},
+}
+
+// propertyWrappers put a base where the fast path could miss it: executable
+// comments with and without a version, bytes above 0x7f against the words,
+// comments, labels, a second statement.
+var propertyWrappers = []string{
+	"%s", "/*!80023 %s */", "/*!80023%s*/", "/*!%s*/", "/*M!100500 %s */", "/*M!%s*/",
+	"\xa0%s", "x\xa0%s", "%s\xa0", "\xc3\xa9%s", "SELECT 1;\xa0%s", "-- c\n%s", "/* c */%s",
+	"SELECT 1; %s", "/*!50000 SELECT 1; */ %s",
+}
+
+// TestFastPathNeverStricter (security review of #3257): whatever the full
+// read refuses, the fast path sends to it. Every base under every wrapper,
+// and with every space between its words turned into latin1's 0xA0.
+func TestFastPathNeverStricter(t *testing.T) {
+	for _, b := range propertyBases {
+		for _, w := range propertyWrappers {
+			for _, base := range []string{b.text, strings.ReplaceAll(b.text, " ", "\xa0")} {
+				text := strings.Replace(w, "%s", base, 1)
+				if changes(text, 0) && !mayHold(text) {
+					t.Errorf("mayHold(%q) = false, and the full read refuses it", text)
+				}
+				if unread(text, 0) && !mayUnread(text) {
+					t.Errorf("mayUnread(%q) = false, and the full read reports it", text)
+				}
+			}
+		}
+	}
+}
+
+// TestExecutableCommentsAreCode: the full read enters /*! */ and /*M! */,
+// with a version number or without, as the server runs their content.
+func TestExecutableCommentsAreCode(t *testing.T) {
+	for _, b := range propertyBases {
+		for _, w := range []string{"/*!80023 %s */", "/*!80023%s*/", "/*!%s*/", "/*M!100500 %s */", "/*M!%s*/"} {
+			text := strings.Replace(w, "%s", b.text, 1)
+			if b.changes && !Changes(text) {
+				t.Errorf("Changes(%q) = false, want the content read as code", text)
+			}
+			if b.unread && !RunsUnreadSQL(text) {
+				t.Errorf("RunsUnreadSQL(%q) = false, want the content read as code", text)
+			}
 		}
 	}
 }

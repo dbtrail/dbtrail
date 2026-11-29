@@ -49,10 +49,17 @@ func Changes(text string) bool {
 // a MariaDB compound statement (BEGIN NOT ATOMIC, IF, CASE, LOOP, REPEAT,
 // WHILE, FOR, with or without a label).
 func RunsUnreadSQL(text string) bool {
-	if !mayHide(text) && strings.IndexByte(text, ':') < 0 && !hasAnyWordFold(text, unreadWords) {
+	if !mayUnread(text) {
 		return false
 	}
 	return unread(text, 0)
+}
+
+// mayUnread is RunsUnreadSQL's fast path, never stricter than the full read:
+// the words as plain substrings (no word boundaries: MySQL cuts words its own
+// way under latin1 and utf8mb4), a label's colon, or anything mayHide names.
+func mayUnread(text string) bool {
+	return mayHide(text) || strings.IndexByte(text, ':') >= 0 || hasAnyFold(text, unreadWords)
 }
 
 // unreadWords are the words without which RunsUnreadSQL has nothing to find.
@@ -144,16 +151,21 @@ func mayHold(text string) bool {
 }
 
 // mayHide reports whether text holds a way to spell a word without writing
-// it: a backslash escape inside a string ('ST\ART'), a hex or bit literal
-// (X'..', 0x.., b'..', 0b..), a NUL byte (UTF-16 and UTF-32 text), or two
-// quoted strings with only white space or comments between them, which
-// MySQL joins into one. Allocation-free.
+// it, or that the fast path might read differently from the full one: a
+// backslash escape inside a string ('ST\ART'), a hex or bit literal (X'..',
+// 0x.., b'..', 0b..), a NUL byte (UTF-16 and UTF-32 text), two quoted
+// strings with only white space or comments between them (MySQL joins
+// them), an executable comment (/*! and /*M!, whose content the server
+// runs), or any byte above 0x7f (where MySQL cuts a word depends on the
+// character set). Each sends the text to the full read. Allocation-free.
 func mayHide(text string) bool {
 	n := len(text)
 	for i := 0; i < n; i++ {
 		c := text[i]
 		switch {
-		case c == '\\' || c == 0:
+		case c == '\\' || c == 0 || c >= 0x80:
+			return true
+		case c == '/' && i+2 < n && text[i+1] == '*' && (text[i+2] == '!' || i+3 < n && text[i+2]|0x20 == 'm' && text[i+3] == '!'):
 			return true
 		case (c|0x20 == 'x' || c|0x20 == 'b') && i+1 < n && text[i+1] == '\'':
 			return true
@@ -266,15 +278,12 @@ func changesOne(stmt []token) bool {
 	return false
 }
 
-// hasAnyWordFold reports whether any of words appears in text as a whole
-// word (no word byte on either side), ignoring ASCII case.
-func hasAnyWordFold(text string, words []string) bool {
+// hasAnyFold reports whether any of words appears anywhere in text, as a
+// substring, ignoring ASCII case.
+func hasAnyFold(text string, words []string) bool {
 	for i := 0; i < len(text); i++ {
-		if i > 0 && isWordByte(text[i-1]) {
-			continue
-		}
 		for _, w := range words {
-			if text[i]|0x20 == w[0] && hasFold(text, i, w) && (i+len(w) == len(text) || !isWordByte(text[i+len(w)])) {
+			if text[i]|0x20 == w[0] && hasFold(text, i, w) {
 				return true
 			}
 		}
