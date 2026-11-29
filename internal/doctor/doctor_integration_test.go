@@ -88,8 +88,9 @@ func TestIndexChecksWithAbsentDatabase(t *testing.T) {
 //
 // It also pins the advisory contract with no index to ask: with no index DSN
 // the first-snapshot state is unknown, and the check must not be the FAIL that
-// refuses `up` (#1766 grades a finding FAIL only while the index's first
-// snapshot is known to be pending; TestPrimaryKeyFindingFailsOnlyBeforeTheFirstSnapshot).
+// refuses `up` (#3369 grades a finding FAIL only while the index's first
+// snapshot is known to be pending and no table is left to capture;
+// TestPrimaryKeyFindingFailsOnlyWhenNothingIsLeft).
 func TestBuildRegistersThePrimaryKeyCheck(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 

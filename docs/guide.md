@@ -600,6 +600,14 @@ bintrail snapshot \
   --index-dsn  "user:pass@tcp(127.0.0.1:3306)/binlog_index"
 ```
 
+**Tables without a primary key:** DBTrail captures InnoDB tables that have a primary key. A table without one, or on another engine, is left out of the schema snapshot, the first one included, and every other table is captured. The snapshot records each table it left out; the capture log names them (`schema snapshot LEFT OUT tables that have no primary key or are not InnoDB`), `bintrail snapshot` lists them with the statement that fixes each, and `bintrail status` (section "Tables captured") and `bintrail doctor` show the same statements. When no table in scope can be captured, the snapshot refuses and capture does not start: `no table in scope can be captured, refusing to write an empty snapshot`. To capture a left-out table, give it a primary key (and use InnoDB):
+
+```sql
+ALTER TABLE shop.audit_log ADD COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST;
+```
+
+A running `stream` (or the daemon) reads that `ALTER TABLE`, takes a new schema snapshot by itself and captures the table from its next change. For `bintrail index` without `--source-dsn`, run `bintrail snapshot` again first. Changes made to the table before it had its key are not kept.
+
 **Health check:** Run `status` at any time to see indexed files, partition sizes, and event counts:
 
 ```sh

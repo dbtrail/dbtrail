@@ -104,9 +104,27 @@ type SnapshotStats struct {
 	FKCount     int
 	// ExcludedTables lists "schema.table" names that failed validation
 	// (non-InnoDB or no explicit primary key) and were left OUT of the
-	// snapshot by TakeSnapshotExcludingInvalid (#1051). Sorted. Always nil
-	// from the strict TakeSnapshot, which errors on the same condition.
+	// snapshot by TakeSnapshotExcludingInvalid (#1051) or TakeCaptureSnapshot
+	// (#3369). Sorted. Always nil from the strict TakeSnapshot, which errors
+	// on the same condition.
 	ExcludedTables []string
+	// Excluded is ExcludedTables with each table's names kept apart (a name
+	// may itself hold a dot, so "schema.table" cannot be split back), the
+	// reason recorded in snapshot_exclusions, and the free column name a
+	// primary key would take. Same order as ExcludedTables.
+	Excluded []ExcludedTable
+}
+
+// ExcludedTable is one table a snapshot left out, as snapshot_exclusions
+// records it.
+type ExcludedTable struct {
+	Schema, Table string
+	// Reason is the recorded reason: ExclusionReasonNotInnoDB,
+	// ExclusionReasonNoPrimaryKey, or both joined by ExclusionReasonSeparator.
+	Reason string
+	// PKColumn is a column name the table does not already use, for the
+	// primary key it would take; empty when only its engine is wrong.
+	PKColumn string
 }
 
 // ─── Resolver ────────────────────────────────────────────────────────────────
@@ -943,7 +961,7 @@ type fkRow struct {
 // merge their rows under one id (#844) — and, unlike an earlier
 // MAX(snapshot_id)+1 FOR UPDATE design, can't deadlock each other either.
 func TakeSnapshot(sourceDB, indexDB *sql.DB, schemas []string) (SnapshotStats, error) {
-	stats, err := takeSnapshot(sourceDB, indexDB, schemas, false)
+	stats, err := takeSnapshot(sourceDB, indexDB, schemas, snapshotStrict)
 	if err == nil {
 		recordSourceFKLoggingBestEffort(sourceDB, indexDB)
 	}
@@ -1226,7 +1244,8 @@ func explicitPeriodTables(sourceDB *sql.DB, schemas []string) (map[string]bool, 
 }
 
 // TakeSnapshotExcludingInvalid is the degraded-validation variant of
-// TakeSnapshot used by the stream's DDL auto-snapshot hook (#1051). Where
+// TakeSnapshot used by the stream's DDL auto-snapshot hook (#1051), the
+// file-mode DDL hook and the console's schema re-read. Where
 // TakeSnapshot rejects the whole snapshot when ANY base table in scope is not
 // InnoDB or lacks an explicit primary key, this variant EXCLUDES those tables
 // from the snapshot (their fk_constraints rows are kept — see the comment at
@@ -1240,16 +1259,53 @@ func explicitPeriodTables(sourceDB *sql.DB, schemas []string) (map[string]bool, 
 //
 // Every OTHER failure — source unreachable, empty scope, index write error,
 // even "all tables in scope are invalid" — still errors, preserving the #760
-// fail-loud contract for real snapshot failures. `bintrail snapshot` and
-// initial setup keep the strict TakeSnapshot: refusing to START capture
-// against an unsupported schema is a good preflight.
+// fail-loud contract for real snapshot failures. The first snapshot and
+// `bintrail snapshot` use TakeCaptureSnapshot, which degrades the same way
+// (#3369).
 func TakeSnapshotExcludingInvalid(sourceDB, indexDB *sql.DB, schemas []string) (SnapshotStats, error) {
-	stats, err := takeSnapshot(sourceDB, indexDB, schemas, true)
+	stats, err := takeSnapshot(sourceDB, indexDB, schemas, snapshotExclude)
 	if err == nil {
 		recordSourceFKLoggingBestEffort(sourceDB, indexDB)
 	}
 	return stats, err
 }
+
+// TakeCaptureSnapshot is the snapshot capture starts from (#3369): the first
+// one EnsureResolver takes, and the one `bintrail snapshot` takes. It leaves
+// out the tables TakeSnapshotExcludingInvalid leaves out, records them the
+// same way, and keeps the rest. Before #3369 the first snapshot was the strict
+// TakeSnapshot, so one table without a primary key (often a log table nobody
+// reads) kept capture from starting for every other table, while the snapshot
+// after any schema change already left that table out.
+//
+// It is stricter than TakeSnapshotExcludingInvalid in one place: it refuses
+// when no BASE table is left to capture, even if views are. A view has
+// columns in information_schema.COLUMNS and so would keep the snapshot
+// non-empty, but nothing is ever captured from one: written, that snapshot
+// would start a capture that captures nothing, with no error anywhere. The
+// DDL hook keeps the older rule on purpose, since refusing there stops a
+// capture that is already running.
+func TakeCaptureSnapshot(sourceDB, indexDB *sql.DB, schemas []string) (SnapshotStats, error) {
+	stats, err := takeSnapshot(sourceDB, indexDB, schemas, snapshotForCapture)
+	if err == nil {
+		recordSourceFKLoggingBestEffort(sourceDB, indexDB)
+	}
+	return stats, err
+}
+
+// snapshotMode is how takeSnapshot treats a table it cannot capture.
+type snapshotMode int
+
+const (
+	// snapshotStrict refuses the whole snapshot (TakeSnapshot).
+	snapshotStrict snapshotMode = iota
+	// snapshotExclude leaves the table out and refuses only when no column at
+	// all is left (TakeSnapshotExcludingInvalid, the DDL hook).
+	snapshotExclude
+	// snapshotForCapture leaves the table out and refuses when no base table
+	// is left (TakeCaptureSnapshot, #3369).
+	snapshotForCapture
+)
 
 // TablesWithoutPrimaryKey reports the tables the snapshot would refuse (strict)
 // or exclude (degraded) for having no primary key, as "schema.table", sorted.
@@ -1282,7 +1338,7 @@ func TablesTheSnapshotRefuses(sourceDB *sql.DB, schemas []string) (noPK, nonInno
 		// caller decides what to say; it must not be the reassuring answer.
 		return nil, nil, ErrNoColumnsVisible
 	}
-	nonInnoDB, noPK, _, err = invalidTables(sourceDB, schemas, columns)
+	nonInnoDB, noPK, _, _, err = invalidTables(sourceDB, schemas, columns)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1328,16 +1384,35 @@ type RefusedTable struct {
 // full, sorted by schema.table as both of its lists are. Same classifier call, same column read: the setup check that
 // uses it cannot drift from the snapshot it predicts.
 func RefusedTables(sourceDB *sql.DB, schemas []string) ([]RefusedTable, error) {
+	scope, err := SnapshotTables(sourceDB, schemas)
+	return scope.Refused, err
+}
+
+// SnapshotScope is what a snapshot of one scope would do with its tables:
+// leave out the Refused ones and capture Capturable base tables.
+type SnapshotScope struct {
+	Refused []RefusedTable
+	// Capturable counts the base tables in scope that are not refused, views
+	// not included. Zero with Refused non-empty is the scope the snapshot
+	// capture starts from refuses whole (TakeCaptureSnapshot, #3369).
+	Capturable int
+}
+
+// SnapshotTables is RefusedTables with the count of tables left to capture,
+// from the same column read and the same classifier call, so a setup check
+// can tell "these are left out" from "nothing is left" exactly as the
+// snapshot will (#3369).
+func SnapshotTables(sourceDB *sql.DB, schemas []string) (SnapshotScope, error) {
 	columns, err := fetchColumnRows(sourceDB, schemas)
 	if err != nil {
-		return nil, err
+		return SnapshotScope{}, err
 	}
 	if len(columns) == 0 {
-		return nil, ErrNoColumnsVisible
+		return SnapshotScope{}, ErrNoColumnsVisible
 	}
-	nonInnoDB, noPK, _, err := invalidTables(sourceDB, schemas, columns)
+	nonInnoDB, noPK, _, baseTableCount, err := invalidTables(sourceDB, schemas, columns)
 	if err != nil {
-		return nil, err
+		return SnapshotScope{}, err
 	}
 	type named struct {
 		schema, table string
@@ -1380,7 +1455,7 @@ func RefusedTables(sourceDB *sql.DB, schemas []string) ([]RefusedTable, error) {
 		}
 		out = append(out, rt)
 	}
-	return out, nil
+	return SnapshotScope{Refused: out, Capturable: max(baseTableCount-len(reasons), 0)}, nil
 }
 
 // ErrNoColumnsVisible marks a source whose information_schema.COLUMNS answered
@@ -1444,7 +1519,7 @@ func fetchColumnRows(sourceDB *sql.DB, schemas []string) ([]columnRow, error) {
 	return columns, nil
 }
 
-func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, excludeInvalid bool) (SnapshotStats, error) {
+func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode) (SnapshotStats, error) {
 	// ── 1. Query information_schema on the source server ─────────────────────
 	var (
 		query string
@@ -1506,7 +1581,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, excludeInvalid bo
 	}
 
 	// ── 1b. Validate: all tables must be InnoDB with explicit PKs ────────────
-	nonInnoDB, noPK, versionedTables, err := invalidTables(sourceDB, schemas, columns)
+	nonInnoDB, noPK, versionedTables, baseTableCount, err := invalidTables(sourceDB, schemas, columns)
 	if err != nil {
 		return SnapshotStats{}, err
 	}
@@ -1515,7 +1590,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, excludeInvalid bo
 		exclusions     []snapshotExclusion
 	)
 	if len(nonInnoDB) > 0 || len(noPK) > 0 {
-		if !excludeInvalid {
+		if mode == snapshotStrict {
 			return SnapshotStats{}, validationError(nonInnoDB, noPK)
 		}
 		// Degraded mode (#1051): drop the offending tables from the snapshot
@@ -1560,12 +1635,11 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, excludeInvalid bo
 				exclusions[i].pkColumn = SuggestPKColumn(columnsByKey[key])
 			}
 		}
-		if len(columns) == 0 {
+		if len(columns) == 0 || (mode == snapshotForCapture && baseTableCount <= len(reasonByKey)) {
 			// Nothing capturable remains — an empty snapshot would silently
 			// blind the resolver to every table, so this stays a hard error.
-			return SnapshotStats{}, fmt.Errorf(
-				"every table in scope failed validation, refusing to write an empty snapshot: %w",
-				validationError(nonInnoDB, noPK))
+			// For capture, views left over do not count (TakeCaptureSnapshot).
+			return SnapshotStats{}, nothingToCaptureError(nonInnoDB, noPK)
 		}
 		sort.Slice(exclusions, func(i, j int) bool {
 			return exclusions[i].schema+"."+exclusions[i].table < exclusions[j].schema+"."+exclusions[j].table
@@ -1573,6 +1647,10 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, excludeInvalid bo
 		for _, e := range exclusions {
 			excludedTables = append(excludedTables, e.schema+"."+e.table)
 		}
+	}
+	var excluded []ExcludedTable
+	for _, e := range exclusions {
+		excluded = append(excluded, ExcludedTable{Schema: e.schema, Table: e.table, Reason: e.reason, PKColumn: e.pkColumn})
 	}
 
 	// ── 1b-bis. Synthesize the HIDDEN period columns of implicitly
@@ -1785,6 +1863,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, excludeInvalid bo
 		ColumnCount:    len(columns),
 		FKCount:        fkCount,
 		ExcludedTables: excludedTables,
+		Excluded:       excluded,
 	}, nil
 }
 
@@ -1865,8 +1944,11 @@ func queryFKConstraints(sourceDB *sql.DB, schemas []string) ([]fkRow, error) {
 // (TakeSnapshotExcludingInvalid, #1051) — err is reserved for probe failures.
 // The third return lists the system-versioned tables the scan saw (#1272),
 // in the query's schema/table ORDER — NOT re-sorted like the violation
-// lists; addImplicitPeriodColumns' determinism rides that ordering.
-func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (nonInnoDBTables, noPKTables []string, versioned []tableRef, err error) {
+// lists; addImplicitPeriodColumns' determinism rides that ordering. The
+// fourth counts the base tables in scope, views not included, so a caller
+// can tell whether any table is left to capture once the violations are out
+// (#3369).
+func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (nonInnoDBTables, noPKTables []string, versioned []tableRef, baseTableCount int, err error) {
 	var (
 		tabQuery string
 		tabArgs  []any
@@ -1902,7 +1984,7 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 
 	tabRows, err := sourceDB.Query(tabQuery, tabArgs...)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to query information_schema.TABLES: %w", err)
+		return nil, nil, nil, 0, fmt.Errorf("failed to query information_schema.TABLES: %w", err)
 	}
 	defer tabRows.Close()
 
@@ -1913,7 +1995,7 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 		var schemaName, tableName, tableType string
 		var engine sql.NullString
 		if err := tabRows.Scan(&schemaName, &tableName, &engine, &tableType); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to scan table row: %w", err)
+			return nil, nil, nil, 0, fmt.Errorf("failed to scan table row: %w", err)
 		}
 		key := schemaName + "." + tableName
 		baseTables[key] = struct{}{}
@@ -1925,7 +2007,7 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 		}
 	}
 	if err := tabRows.Err(); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to iterate tables: %w", err)
+		return nil, nil, nil, 0, fmt.Errorf("failed to iterate tables: %w", err)
 	}
 
 	// Build the set of tables that have at least one PK column.
@@ -1946,7 +2028,7 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 
 	sort.Strings(nonInnoDB)
 	sort.Strings(noPK)
-	return nonInnoDB, noPK, versioned, nil
+	return nonInnoDB, noPK, versioned, len(baseTables), nil
 }
 
 // validationError renders invalidTables' findings as the strict-mode snapshot
@@ -1961,6 +2043,26 @@ func validationError(nonInnoDB, noPK []string) error {
 	}
 	return fmt.Errorf(
 		"snapshot validation failed — bintrail requires all tables to use InnoDB with an explicit primary key\n%s",
+		strings.Join(msgs, "\n"),
+	)
+}
+
+// nothingToCaptureError is the refusal when a snapshot that leaves tables
+// out has no table left: there is nothing to capture, and an empty snapshot
+// would start a capture that captures nothing.
+func nothingToCaptureError(nonInnoDB, noPK []string) error {
+	var msgs []string
+	if len(nonInnoDB) > 0 {
+		msgs = append(msgs, fmt.Sprintf("tables not using InnoDB: %s", strings.Join(nonInnoDB, ", ")))
+	}
+	if len(noPK) > 0 {
+		msgs = append(msgs, fmt.Sprintf("tables without a primary key: %s", strings.Join(noPK, ", ")))
+	}
+	return fmt.Errorf(
+		"no table in scope can be captured, refusing to write an empty snapshot: "+
+			"bintrail captures InnoDB tables with a primary key, and every table in scope lacks one or the other\n%s\n"+
+			"Give at least one of them a primary key on InnoDB (`bintrail doctor` prints the statement for each), "+
+			"or capture schemas that hold such a table",
 		strings.Join(msgs, "\n"),
 	)
 }
@@ -2351,8 +2453,32 @@ func CascadeParentRulesInIndex(indexDB *sql.DB, schema, table string) (onDelete,
 	return onDelete, onUpdate, nil
 }
 
+// ExcludedTablesWarning is the log line for tables the first schema snapshot
+// left out (#3369). It says what happens to them, that every other table is
+// captured, and how one gets in: a primary key on InnoDB, after which a
+// running capture reads the ALTER TABLE, takes a new snapshot by itself and
+// captures the table from its next change.
+const ExcludedTablesWarning = "schema snapshot LEFT OUT tables that have no primary key or are not InnoDB: " +
+	"their changes are NOT captured, every other table is. " +
+	"To capture one, give it a primary key (and use InnoDB): a running capture reads that ALTER TABLE, " +
+	"takes a new schema snapshot by itself and captures the table from its next change " +
+	"(changes made before then are not kept). For `bintrail index` without --source-dsn, run `bintrail snapshot` again first. " +
+	"`bintrail doctor` and `bintrail status` print the statement for each table"
+
+// DescribeExcluded renders excluded tables for a log attribute:
+// "schema.table (reason)", comma separated, in the given order.
+func DescribeExcluded(excluded []ExcludedTable) string {
+	parts := make([]string, 0, len(excluded))
+	for _, e := range excluded {
+		parts = append(parts, e.Schema+"."+e.Table+" ("+e.Reason+")")
+	}
+	return strings.Join(parts, ", ")
+}
+
 // EnsureResolver returns a Resolver loaded from the latest snapshot, taking a
-// new snapshot automatically if none exists (requires sourceDB != nil).
+// new snapshot automatically if none exists (requires sourceDB != nil). That
+// first snapshot leaves out tables it cannot capture and warns about them
+// (TakeCaptureSnapshot, #3369); it refuses only when no table is left.
 func EnsureResolver(indexDB, sourceDB *sql.DB, schemas []string) (*Resolver, error) {
 	var snapshotID int
 	if err := indexDB.QueryRow(
@@ -2368,12 +2494,17 @@ func EnsureResolver(indexDB, sourceDB *sql.DB, schemas []string) (*Resolver, err
 					"run `bintrail snapshot` first or add --source-dsn for auto-snapshot")
 		}
 		fmt.Println("No snapshot found; taking schema snapshot automatically...")
-		stats, err := TakeSnapshot(sourceDB, indexDB, schemas)
+		stats, err := TakeCaptureSnapshot(sourceDB, indexDB, schemas)
 		if err != nil {
 			return nil, fmt.Errorf("auto-snapshot failed: %w", err)
 		}
 		fmt.Printf("  snapshot_id=%d, tables=%d, columns=%d\n",
 			stats.SnapshotID, stats.TableCount, stats.ColumnCount)
+		if len(stats.Excluded) > 0 {
+			fmt.Printf("  left out of capture: %d table(s), see the warning\n", len(stats.Excluded))
+			slog.Warn(ExcludedTablesWarning, "excluded_tables", DescribeExcluded(stats.Excluded),
+				"snapshot_id", stats.SnapshotID)
+		}
 		snapshotID = stats.SnapshotID
 	}
 

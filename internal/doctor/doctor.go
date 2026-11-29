@@ -242,11 +242,13 @@ func ForConsole() BuildOption {
 	return func(c *buildConfig) { c.console = true }
 }
 
-// snapshotState is what the index says about its first schema snapshot, the
-// one step where a table without a primary key stops capture for every table
-// (#1766). metadata.EnsureResolver takes that snapshot when schema_snapshots
-// holds none, and TakeSnapshot refuses it whole on such a table. Later
-// snapshots, after a schema change, exclude the table and keep the rest.
+// snapshotState is what the index says about its first schema snapshot.
+// metadata.EnsureResolver takes that snapshot when schema_snapshots holds
+// none. Since #3369 it leaves out a table without a primary key (or not on
+// InnoDB) and captures the rest, like every later snapshot, so the state
+// matters for one case only: when NO table in scope can be captured, the
+// first snapshot refuses and capture never starts (#1766 graded every finding
+// a FAIL here, when the first snapshot still refused whole).
 type snapshotState int
 
 const (
@@ -1161,8 +1163,10 @@ func checkFKCascades(db *sql.DB, schemas []string) CheckResult {
 const pkNameLimit = 10
 
 // PrimaryKeyCheckName is the check that reports tables with no primary key.
-// Its FAIL (only while the first snapshot is pending) refuses boot in both
-// daemons, like any other FAIL: the stream would refuse a moment later anyway.
+// Its FAIL (only while the first snapshot is pending AND no table in scope is
+// left to capture) refuses boot in both daemons, like any other FAIL: the
+// stream would refuse a moment later anyway. Otherwise it is a WARN, and
+// capture starts for the other tables (#3369).
 const PrimaryKeyCheckName = "Every table has a PRIMARY KEY"
 
 // checkPrimaryKeys reports tables the snapshot will not capture for lack of a
@@ -1178,17 +1182,19 @@ const PrimaryKeyCheckName = "Every table has a PRIMARY KEY"
 // MariaDB's SYSTEM VERSIONED tables, which is the one shape where the data
 // loss is total (#1272).
 //
-// A finding is a FAIL while the index's first snapshot is still to be taken
-// (#1766): that snapshot refuses whole, so nothing is captured for ANY table
-// until every one has a key, and a warning let the web interface say "started"
-// over a stream that never would. Once a snapshot exists the finding is a WARN,
-// since later snapshots exclude the table and capture the rest, and failing
-// then would refuse to restart a server that captures fine. Unknown (no index
-// to ask) stays a WARN, and so does this check's own query error: a transient
-// information_schema error must not stop capture on a healthy source, the trade
-// checkIndexCapacity already refused to make.
+// A finding is a WARN: every snapshot, the first included since #3369, leaves
+// the table out and captures the rest. It is a FAIL only while the index's
+// first snapshot is still to be taken AND no table in scope is left to capture
+// once the refused ones are out, counted over BOTH kinds (a MyISAM table and a
+// key-less one are, together, a whole scope that neither check sees alone):
+// that first snapshot then refuses, and a warning would let the web interface
+// say "started" over a stream that never would. Unknown (no index to ask)
+// stays a WARN, and so does this check's own query error: a transient
+// information_schema error must not stop capture on a healthy source, the
+// trade checkIndexCapacity already refused to make.
 func checkPrimaryKeys(db *sql.DB, schemas []string, snapshot snapshotState) CheckResult {
-	refused, err := metadata.RefusedTables(db, schemas)
+	scope, err := metadata.SnapshotTables(db, schemas)
+	refused := scope.Refused
 	// Only the tables that need a KEY are this check's; one that is merely on
 	// the wrong engine is checkInnoDB's. A table that is both is named here,
 	// and its statement fixes both, exactly as the Overview card's does.
@@ -1216,8 +1222,8 @@ func checkPrimaryKeys(db *sql.DB, schemas []string, snapshot snapshotState) Chec
 			Status: StatusWarn,
 			Detail: "could not be checked: " + err.Error(),
 			Remediation: "This check is advisory and does not block capture. The snapshot applies the\n" +
-				"same rule itself and will refuse or exclude a table with no primary key when\n" +
-				"it runs, so the gap is reported either way, later and less conveniently.\n\n" +
+				"same rule itself and leaves out a table with no primary key when it runs,\n" +
+				"so the gap is reported either way, later and less conveniently.\n\n" +
 				"The account needs to read information_schema.COLUMNS and\n" +
 				"information_schema.TABLES for the monitored schemas.",
 		}
@@ -1233,11 +1239,11 @@ func checkPrimaryKeys(db *sql.DB, schemas []string, snapshot snapshotState) Chec
 	if len(tables) > len(names) {
 		detail += fmt.Sprintf(", and %d more", len(tables)-len(names))
 	}
-	scope := ""
+	scopeFlag := ""
 	if len(schemas) > 0 {
-		scope = " --schemas " + strings.Join(schemas, ",")
+		scopeFlag = " --schemas " + strings.Join(schemas, ",")
 	}
-	status, verdict := firstSnapshotVerdict(snapshot, "they do")
+	status, verdict := firstSnapshotVerdict(snapshot, scope.Capturable)
 	return CheckResult{
 		Name:       PrimaryKeyCheckName,
 		Status:     status,
@@ -1250,10 +1256,9 @@ func checkPrimaryKeys(db *sql.DB, schemas []string, snapshot snapshotState) Chec
 		// wrong in the reassuring direction: the operator reads it as degraded
 		// recovery over data they still hold, and they hold none.
 		Remediation: "These tables are NOT captured. bintrail identifies a row by its primary key,\n" +
-			"and a table without one is refused rather than captured without identity:\n\n" +
-			"  - taking the first snapshot REFUSES outright, and the stream does not start\n" +
-			"  - a later snapshot, after a schema change, EXCLUDES them and skips their\n" +
-			"    row events, capturing every other table\n\n" +
+			"and a table without one is left out rather than captured without identity:\n" +
+			"the schema snapshot records it as left out, its row events are skipped, and\n" +
+			"every other table is captured.\n\n" +
 			"So this is not degraded recovery for those tables. There is no history for\n" +
 			"them at all, and none of it can be recovered later by adding the key: only\n" +
 			"changes made AFTER the key exists are captured.\n\n" +
@@ -1263,40 +1268,50 @@ func checkPrimaryKeys(db *sql.DB, schemas []string, snapshot snapshotState) Chec
 			"When no column qualifies, add a surrogate key, which is what InnoDB is\n" +
 			"already keeping internally and invisibly:\n\n" +
 			"  ALTER TABLE <schema>.<table> ADD COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST;\n\n" +
+			"Once a table has its key, a running capture reads the ALTER TABLE, takes a\n" +
+			"new schema snapshot by itself and captures the table from its next change.\n" +
+			"With nothing capturing, run `bintrail snapshot` again.\n\n" +
 			"To list them all yourself, in the same scope this check used:\n\n" +
-			"  bintrail doctor --source-dsn <dsn>" + scope + "\n\n" +
+			"  bintrail doctor --source-dsn <dsn>" + scopeFlag + "\n\n" +
 			verdict,
 	}
 }
 
-// firstSnapshotVerdict grades a finding the snapshot refuses (a table with no
-// primary key, a table not on InnoDB) by where the index stands (#1766), and
-// says why in the remediation's last lines. until completes "Capture cannot
-// start until ...".
-func firstSnapshotVerdict(snapshot snapshotState, until string) (CheckStatus, string) {
-	switch snapshot {
-	case snapshotPending:
-		return StatusFail, "Capture cannot start until " + until + ". This index has no schema snapshot\n" +
-			"yet, and the first one refuses such a table, so no table at all would be\n" +
-			"captured."
-	case snapshotTaken:
-		return StatusWarn, "This index already has a schema snapshot, so this does not stop capture,\n" +
-			"but these tables are not captured."
+// firstSnapshotVerdict grades a finding the snapshot leaves out (a table with
+// no primary key, a table not on InnoDB) by where the index stands and by how
+// many tables are left to capture (#3369), and says why in the remediation's
+// last lines. capturable counts the base tables in scope that are refused for
+// NEITHER reason.
+func firstSnapshotVerdict(snapshot snapshotState, capturable int) (CheckStatus, string) {
+	if capturable == 0 {
+		switch snapshot {
+		case snapshotPending:
+			return StatusFail, "Capture cannot start: no table in scope can be captured. This index has no\n" +
+				"schema snapshot yet, and the first one refuses when it would capture\n" +
+				"nothing. Fix at least one table, or capture schemas that hold such a table."
+		case snapshotTaken:
+			return StatusWarn, "No table in scope can be captured. This index already has a schema\n" +
+				"snapshot, so this does not stop a running capture, but nothing new is captured."
+		}
+		return StatusWarn, "No table in scope can be captured. This check is advisory: it does not block\n" +
+			"anything. The first schema snapshot refuses, when it runs."
 	}
-	return StatusWarn, "This check is advisory: it does not block anything. The snapshot is what\n" +
-		"refuses, when it runs."
+	return StatusWarn, "This does not stop capture: the schema snapshot leaves these tables out and\n" +
+		"every other table is captured."
 }
 
 // InnoDBCheckName is the check that reports tables not on InnoDB, the other
 // kind the snapshot refuses beside a missing primary key.
 const InnoDBCheckName = "Every table uses InnoDB"
 
-// checkInnoDB reports tables the snapshot refuses for not being on InnoDB,
-// graded like checkPrimaryKeys (#1766): a FAIL while the first snapshot is
-// pending, since that snapshot refuses whole, a WARN otherwise, and a WARN on
-// its own query error. Same classifier as the snapshot, for the same reason.
+// checkInnoDB reports tables the snapshot leaves out for not being on InnoDB,
+// graded like checkPrimaryKeys (#3369): a FAIL only while the first snapshot
+// is pending and no table in scope is left to capture, a WARN otherwise, and a
+// WARN on its own query error. Same classifier as the snapshot, for the same
+// reason.
 func checkInnoDB(db *sql.DB, schemas []string, snapshot snapshotState) CheckResult {
-	refused, err := metadata.RefusedTables(db, schemas)
+	scope, err := metadata.SnapshotTables(db, schemas)
+	refused := scope.Refused
 	// Every table not on InnoDB, keyed or not, with the Overview card's own
 	// statement for it (#1803): engine only when the key is already there,
 	// engine and key in one statement when it is not.
@@ -1328,7 +1343,7 @@ func checkInnoDB(db *sql.DB, schemas []string, snapshot snapshotState) CheckResu
 	if len(tables) > len(names) {
 		detail += fmt.Sprintf(", and %d more", len(tables)-len(names))
 	}
-	status, verdict := firstSnapshotVerdict(snapshot, "they are on InnoDB")
+	status, verdict := firstSnapshotVerdict(snapshot, scope.Capturable)
 	return CheckResult{
 		Name:       InnoDBCheckName,
 		Status:     status,
@@ -1339,6 +1354,8 @@ func checkInnoDB(db *sql.DB, schemas []string, snapshot snapshotState) CheckResu
 		Remediation: "These tables are NOT captured: bintrail reads row changes from InnoDB tables\n" +
 			"only. Convert each one (it rewrites the table, so pick a quiet moment):\n\n" +
 			"  ALTER TABLE <schema>.<table> ENGINE=InnoDB;\n\n" +
+			"Once a table is on InnoDB, a running capture reads the ALTER TABLE, takes a\n" +
+			"new schema snapshot by itself and captures the table from its next change.\n\n" +
 			verdict,
 	}
 }

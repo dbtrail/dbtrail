@@ -91,6 +91,9 @@ func TestConnectFindingsSayEveryKind(t *testing.T) {
 		checks[k] = c
 	}
 	checks["unknown"] = DoctorCheck{Kind: "", Status: "fail", Name: "Something new"}
+	// #3369: a key-less table beside capturable ones is a WARN (capture
+	// starts for the rest); a FAIL means nothing in scope can be captured.
+	checks["pkWarn"] = DoctorCheck{Kind: doctor.KindNoPrimaryKey, Status: "warn", Subjects: []string{"shop.audit_log"}, Statements: []string{pkStmt}}
 	// A privilege fix with no code block still shows the fix, never a colon
 	// with nothing under it.
 	checks["privNoCode"] = DoctorCheck{Kind: doctor.KindMissingPrivilege, Status: "fail", Subjects: []string{"SELECT"}, Remediation: "Ask your DBA for SELECT."}
@@ -168,6 +171,26 @@ func TestConnectFindingsSayEveryKind(t *testing.T) {
 	}
 	if p := got[doctor.KindNoPrimaryKey]; p.Code != pkStmt || !strings.Contains(p.Note, "shop.odd") {
 		t.Errorf("no primary key: code %q (want the card's %q), note %q (want shop.odd named)", p.Code, pkStmt, p.Note)
+	}
+	if p := got["pkWarn"]; p == nil || !strings.Contains(p.Note, "Other tables are captured") || !strings.Contains(p.Note, "from its next change") {
+		t.Errorf("a key-less table left out while the others are captured does not say so: %+v", p)
+	}
+	if p := got[doctor.KindNoPrimaryKey]; !strings.Contains(p.Note, "capture does not start") || strings.Contains(p.Note, "Other tables are captured") {
+		t.Errorf("a scope with nothing to capture does not say capture does not start: note %q", p.Note)
+	}
+	if p := got[doctor.KindNotInnoDB]; !strings.Contains(p.Note, "Other tables are captured") {
+		t.Errorf("not InnoDB, a warning: note %q does not say the other tables are captured", p.Note)
+	}
+	for _, k := range []string{"pkWarn", doctor.KindNoPrimaryKey, doctor.KindNotInnoDB} {
+		if p := got[k]; p != nil {
+			t.Logf("%s note: %s", k, p.Note)
+			if p.Words > 40 {
+				t.Errorf("%s: %d words with its note, over 40", k, p.Words)
+			}
+			if len(p.Banned) > 0 {
+				t.Errorf("%s: banned words %v", k, p.Banned)
+			}
+		}
 	}
 	if p := got[doctor.KindNotInnoDB]; p.Code != engStmt {
 		t.Errorf("not InnoDB: code %q, want %q", p.Code, engStmt)

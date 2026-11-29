@@ -421,7 +421,9 @@ How it behaves:
   test. On a new server you are typing, it runs the source half of the startup
   checks Save runs (connection, binlog settings, grants, tables without a
   primary key or not on InnoDB) on the database as typed, and saves and starts nothing, so Test
-  cannot pass a database that Save would refuse. The index checks are left to
+  cannot pass a database that Save would refuse. A table without a primary key, or not on InnoDB,
+  is a warning: Save starts capture for the other tables and leaves that one out until it is
+  fixed. It refuses only when no table in the database can be captured. The index checks are left to
   Save, because one of them creates a probe database. On a saved server it
   probes the index: ping, MySQL version, latency, whether the database looks
   like a DBTrail index, and whether its schema is current. Testing a saved server

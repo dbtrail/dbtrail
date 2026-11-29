@@ -194,35 +194,70 @@ func TestCheckPrimaryKeys_capBoundaries(t *testing.T) {
 	}
 }
 
-// pkFinding feeds the classifier one table with no key, so every case below
-// grades the same finding and only the snapshot state varies.
-func pkFinding(t *testing.T) (*sql.DB, func()) {
+// scopeCase is one scope fed to the classifier: COLUMNS rows (a view has
+// columns and no TABLES row) and TABLES rows with their engine.
+type scopeCase struct {
+	cols   [][3]string // schema, table, COLUMN_KEY
+	tables [][3]string // schema, table, ENGINE
+}
+
+func (c scopeCase) db(t *testing.T) (*sql.DB, func()) {
 	t.Helper()
 	db, mock, done := pkDB(t)
-	mock.ExpectQuery("information_schema.COLUMNS").
-		WillReturnRows(colRows([3]string{"shop", "audit_log", ""}))
-	mock.ExpectQuery("information_schema.TABLES").
-		WillReturnRows(tabRows([3]string{"shop", "audit_log", "BASE TABLE"}))
+	mock.ExpectQuery("information_schema.COLUMNS").WillReturnRows(colRows(c.cols...))
+	mock.ExpectQuery("information_schema.TABLES").WillReturnRows(tabRowsEngine(c.tables...))
 	return db, done
 }
 
-// #1766: before the first schema snapshot, a table without a key stops
-// capture for EVERY table (that snapshot refuses whole), so the finding is a
-// FAIL: a warning let the web interface say "started" over a stream that
-// never would. After it, later snapshots leave the table out and capture the
-// rest, so failing would refuse to restart a server that captures fine.
-func TestCheckPrimaryKeys_failsOnlyBeforeTheFirstSnapshot(t *testing.T) {
+var (
+	// One key-less table beside one that is fine: capture starts for the
+	// other (#3369).
+	oneOfTwo = scopeCase{
+		cols:   [][3]string{{"shop", "audit_log", ""}, {"shop", "orders", "PRI"}},
+		tables: [][3]string{{"shop", "audit_log", "InnoDB"}, {"shop", "orders", "InnoDB"}},
+	}
+	// The only table has no key: nothing is left to capture.
+	allKeyless = scopeCase{
+		cols:   [][3]string{{"shop", "audit_log", ""}},
+		tables: [][3]string{{"shop", "audit_log", "InnoDB"}},
+	}
+	// One key-less table and one MyISAM table: each check sees one of two,
+	// and together they are the whole scope.
+	keylessAndMyISAM = scopeCase{
+		cols:   [][3]string{{"shop", "audit_log", ""}, {"shop", "legacy", "PRI"}},
+		tables: [][3]string{{"shop", "audit_log", "InnoDB"}, {"shop", "legacy", "MyISAM"}},
+	}
+	// A key-less table and a view: the view keeps the snapshot non-empty, and
+	// nothing is ever captured from it.
+	keylessAndView = scopeCase{
+		cols:   [][3]string{{"shop", "audit_log", ""}, {"shop", "v_orders", ""}},
+		tables: [][3]string{{"shop", "audit_log", "InnoDB"}},
+	}
+)
+
+// #3369: the first schema snapshot leaves a key-less table out and captures
+// the rest, like every later one, so the finding is a WARN whatever the state
+// of the index. It is a FAIL only before the first snapshot and only when no
+// table is left to capture: that snapshot refuses, and a warning would let
+// the web interface say "started" over a stream that never would.
+func TestCheckPrimaryKeys_failsOnlyWhenNothingIsLeftBeforeTheFirstSnapshot(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
+		scope scopeCase
 		state snapshotState
 		want  CheckStatus
 		says  string
 	}{
-		{"first snapshot pending", snapshotPending, StatusFail, "so no table at all would be\ncaptured"},
-		{"snapshot already taken", snapshotTaken, StatusWarn, "this does not stop capture,\nbut these tables are not captured"},
-		{"no index to ask", snapshotUnknown, StatusWarn, "This check is advisory"},
+		{"one of two, first snapshot pending", oneOfTwo, snapshotPending, StatusWarn, "every other table is captured"},
+		{"one of two, snapshot taken", oneOfTwo, snapshotTaken, StatusWarn, "every other table is captured"},
+		{"one of two, no index to ask", oneOfTwo, snapshotUnknown, StatusWarn, "every other table is captured"},
+		{"all key-less, first snapshot pending", allKeyless, snapshotPending, StatusFail, "Capture cannot start: no table in scope can be captured"},
+		{"all key-less, snapshot taken", allKeyless, snapshotTaken, StatusWarn, "does not stop a running capture"},
+		{"all key-less, no index to ask", allKeyless, snapshotUnknown, StatusWarn, "This check is advisory"},
+		{"key-less plus MyISAM, first snapshot pending", keylessAndMyISAM, snapshotPending, StatusFail, "no table in scope can be captured"},
+		{"key-less plus a view, first snapshot pending", keylessAndView, snapshotPending, StatusFail, "no table in scope can be captured"},
 	} {
-		db, done := pkFinding(t)
+		db, done := tc.scope.db(t)
 		got := checkPrimaryKeys(db, nil, tc.state)
 		done()
 		if got.Status != tc.want {
@@ -233,6 +268,16 @@ func TestCheckPrimaryKeys_failsOnlyBeforeTheFirstSnapshot(t *testing.T) {
 		}
 		if !strings.Contains(got.Detail, "shop.audit_log") {
 			t.Errorf("%s: detail %q does not name the table", tc.name, got.Detail)
+		}
+		// Nothing may claim the old behavior any more.
+		for _, old := range []string{"REFUSES outright", "stream does not start", "no table at all would be"} {
+			if strings.Contains(got.Remediation, old) {
+				t.Errorf("%s: remediation still says %q:\n%s", tc.name, old, got.Remediation)
+			}
+		}
+		// And it says how a fixed table gets in.
+		if !strings.Contains(got.Remediation, "captures the table from its next change") {
+			t.Errorf("%s: remediation does not say how the table gets in:\n%s", tc.name, got.Remediation)
 		}
 	}
 }
@@ -285,11 +330,10 @@ func tabRowsEngine(rows ...[3]string) *sqlmock.Rows {
 	return r
 }
 
-// The snapshot refuses a table that is not on InnoDB exactly as it refuses one
-// with no key, so it is graded the same way (#1766): a FAIL before the first
-// snapshot, a WARN after, and a PASS when every table is on InnoDB. Without
-// it, Test connection on a new server said the database was ready over a
-// MyISAM table that stops capture.
+// The snapshot leaves out a table that is not on InnoDB exactly as it leaves
+// out one with no key, so it is graded the same way (#3369): a FAIL only
+// before the first snapshot with nothing left to capture, a WARN otherwise,
+// and a PASS when every table is on InnoDB.
 func TestCheckInnoDB_gradedLikeTheMissingKey(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -297,14 +341,21 @@ func TestCheckInnoDB_gradedLikeTheMissingKey(t *testing.T) {
 		state  snapshotState
 		want   CheckStatus
 	}{
-		{"MyISAM before the first snapshot", "MyISAM", snapshotPending, StatusFail},
-		{"MyISAM after it", "MyISAM", snapshotTaken, StatusWarn},
-		{"MyISAM, no index to ask", "MyISAM", snapshotUnknown, StatusWarn},
+		{"the only table MyISAM, before the first snapshot", "MyISAM", snapshotPending, StatusFail},
+		{"the only table MyISAM, after it", "MyISAM", snapshotTaken, StatusWarn},
+		{"the only table MyISAM, no index to ask", "MyISAM", snapshotUnknown, StatusWarn},
+		{"MyISAM beside a good table, before the first snapshot", "MyISAM+", snapshotPending, StatusWarn},
 		{"InnoDB", "InnoDB", snapshotPending, StatusPass},
 	} {
 		db, mock, done := pkDB(t)
-		mock.ExpectQuery("information_schema.COLUMNS").WillReturnRows(colRows([3]string{"shop", "legacy", "PRI"}))
-		mock.ExpectQuery("information_schema.TABLES").WillReturnRows(tabRowsEngine([3]string{"shop", "legacy", tc.engine}))
+		cols := [][3]string{{"shop", "legacy", "PRI"}}
+		tables := [][3]string{{"shop", "legacy", strings.TrimSuffix(tc.engine, "+")}}
+		if strings.HasSuffix(tc.engine, "+") {
+			cols = append(cols, [3]string{"shop", "orders", "PRI"})
+			tables = append(tables, [3]string{"shop", "orders", "InnoDB"})
+		}
+		mock.ExpectQuery("information_schema.COLUMNS").WillReturnRows(colRows(cols...))
+		mock.ExpectQuery("information_schema.TABLES").WillReturnRows(tabRowsEngine(tables...))
 		got := checkInnoDB(db, nil, tc.state)
 		done()
 		if got.Status != tc.want {

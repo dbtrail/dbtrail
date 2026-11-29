@@ -118,8 +118,10 @@ Amazon ECS too.
   MySQL: [When the router stops](docs/time-travel-sql.md#when-the-router-stops).
   History starts the day you install it. Keep your replicas and your backups.
 - **Needs a ROW binlog with full row images** (`binlog_format=ROW`,
-  `binlog_row_image=FULL`), and a primary key on every InnoDB table. The
-  connect form checks the binlog settings and shows the fix.
+  `binlog_row_image=FULL`). The connect form checks the binlog settings and
+  shows the fix. A table is captured when it is InnoDB with a primary key; a
+  table without one is left out and named with its fix, and the other tables
+  are captured.
 - **Some schema changes re-read a table.** Adding or dropping a column, or a
   `TRUNCATE`, makes DBTrail read that table again, with a short lock.
 - **Row history needs a bucket to last.** Without S3 it keeps 48 hours. The

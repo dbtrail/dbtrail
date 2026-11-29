@@ -158,8 +158,9 @@ func runUp(cmd *cobra.Command, args []string) error {
 // would silently change what blocks `up` or swallow the disk-full signal.
 //
 // A missing primary key or a table not on InnoDB is fatal like any FAIL: it
-// fails only while the first snapshot is pending (#1766), when the stream
-// would refuse on the same finding a moment later.
+// fails only while the first snapshot is pending and no table in scope is
+// left to capture (#3369), when the stream would refuse a moment later.
+// Otherwise it is a warning, and capture starts for the other tables.
 func upPreflightOutcome(r *doctor.Report) (fatal error, warnCapacity bool) {
 	if err := r.ErrExcluding(doctor.CapacityCheckName); err != nil {
 		return err, false

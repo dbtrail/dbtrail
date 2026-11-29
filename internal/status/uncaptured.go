@@ -1,7 +1,8 @@
 // Package status — this file reports which tables capture does NOT cover
-// (#1802). A schema snapshot taken after capture started (the stream's DDL
-// hook, the console's schema re-read, file-mode indexing) leaves out a table it
-// cannot key: no primary key, or not InnoDB. The exclusion is recorded in
+// (#1802). A schema snapshot (the first one since #3369, and every one after:
+// the stream's DDL hook, the console's schema re-read, file-mode indexing,
+// `bintrail snapshot`) leaves out a table it cannot key: no primary key, or
+// not InnoDB. The exclusion is recorded in
 // snapshot_exclusions, and until #1802 the only other trace was one line in
 // the capture log, so a table created after capture started stopped being
 // captured with nothing on any screen saying so.
