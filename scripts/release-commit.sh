@@ -19,10 +19,11 @@
 # Anything else is not a release commit, and gets the full CI. That includes
 # a commit that ADDS a file under docs/changelog.d/ (a pull request's entry),
 # a commit that edits docs/CHANGELOG.md alone, a rename, and a merge commit.
-# test/installer reads every docs/*.md and docs/*/*.md, so changelog text
-# can fail a test (#2921 was a docs change that broke main): those commits
-# keep their CI. The one shape skipped here is tested at release instead
-# (release.yaml runs test/installer on the tagged tree).
+# Changelog text can fail a test (test/installer and cliapp scan the
+# repository's .md files; #2921 was a docs change that broke main): those
+# commits keep their CI. The one shape skipped here is tested at release
+# instead: release.yaml runs those tests on the tagged tree, and
+# scripts/check-changelog-readers.sh keeps that list complete.
 #
 # Usage: REPO=owner/name SHA=<commit> [BEFORE=<sha>] scripts/release-commit.sh
 #   BEFORE, when given, is the commit the push moved main from (the push

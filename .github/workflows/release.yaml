@@ -40,6 +40,10 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
+    outputs:
+      # "main" when main's CI vouched for the tree, "pull-request" when only
+      # an urgent tag's pull request CI did. The release job reads it below.
+      vouched-by: ${{ steps.wait.outputs.vouched-by }}
     steps:
       # The script below lives in the repository: without a checkout the
       # runner has no scripts/ and the job fails at once (v0.141.0).
@@ -47,6 +51,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Wait for the CI that tested this commit
+        id: wait
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -104,18 +109,30 @@ jobs:
       - name: Install syft
         uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
 
-      # Not the unit tests again: main's CI ran them, with -race, on this
-      # tree or (for the release commit) on its parent, and the job
-      # main-ci-passed above does not let this job start until that run
-      # passed. The release commit changes only docs/CHANGELOG.md and removes
-      # docs/changelog.d entries, and the one package whose tests read those
-      # files is test/installer (it scans every docs/*.md and docs/*/*.md for
-      # sentences that must appear in one page only). main's CI does not run
-      # on the release commit (ci.yml, job release-commit), so this is the
-      # only place that package runs on the tagged changelog. A new test that
-      # reads docs/CHANGELOG.md belongs in that package, or gets a line here.
+      # Not the unit tests again when main's CI vouched for this tree: it ran
+      # them, with -race, on the tagged commit or, for the release commit, on
+      # its parent, and main-ci-passed does not let this job start until that
+      # run passed. The release commit changes only the text of
+      # docs/CHANGELOG.md (and removes docs/changelog.d entries), and main's CI
+      # does not run on it (ci.yml, job release-commit), so the tests that can
+      # read that text run here, on the tagged tree. Which ones: every test
+      # file that names the changelog or walks the repository's .md files;
+      # scripts/check-changelog-readers.sh fails CI when that set changes
+      # without this list.
       - name: Tests that read the changelog
-        run: go test ./test/installer/ -count=1
+        if: needs.main-ci-passed.outputs.vouched-by == 'main'
+        run: |
+          go test ./test/installer/ -count=1
+          go test ./cliapp/ -count=1 -run 'MarkdownPages|PublishedPages'
+
+      # An urgent tag can pass on a pull request's CI alone, and a pull
+      # request's CI skips the unit tests when its paths cannot reach them,
+      # and tested the pull request's head, not main's merge. So the unit
+      # tests run here unless main's CI vouched for the tree: also when the
+      # output is missing for any reason, so nothing here fails open.
+      - name: Unit tests (the tree was not tested by main's CI)
+        if: needs.main-ci-passed.outputs.vouched-by != 'main'
+        run: go test ./... -count=1
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

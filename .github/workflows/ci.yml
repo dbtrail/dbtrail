@@ -125,7 +125,8 @@ jobs:
   # changelog alone, or comes in one push with other commits is not one and
   # gets the full CI. The release still waits for a passing run: its parent's
   # (scripts/release-wait-for-ci.sh, same definition), and release.yaml runs
-  # the tests that read the changelog on the tagged tree.
+  # the tests that read the changelog on the tagged tree
+  # (scripts/check-changelog-readers.sh keeps that list complete).
   #
   # Cancelled, not skipped, on purpose. A run whose jobs were skipped ends
   # green, and a green run on main would close the ci-red-main alert issue
@@ -1693,8 +1694,9 @@ jobs:
         run: bash scripts/check-test-image-registry.sh
       - name: What counts as a release commit (ci.yml release-commit, release-wait-for-ci.sh)
         run: |
-          shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh
+          shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh scripts/check-changelog-readers.sh
           bash scripts/release-commit_test.sh
+          bash scripts/check-changelog-readers.sh
       - name: TEMPORARY - release-commit.sh against real commits
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1703,7 +1705,7 @@ jobs:
           set +e
           for want in "691001db 0" "f6aac30c 0" "b81b3370 0" "c93d72e6 1" "0c40c19c 1"; do
             c="${want% *}"; w="${want#* }"
-            SHA="$(git rev-parse "$c" 2>/dev/null || echo "$c")" bash scripts/release-commit.sh; got=$?
+            SHA="$c" bash scripts/release-commit.sh; got=$?
             echo "commit $c exit $got want $w"; [ "$got" = "$w" ] || bad=1
           done
           p="$(gh api repos/$REPO/commits/691001db --jq '.parents[0].sha')"

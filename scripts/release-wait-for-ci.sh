@@ -56,14 +56,17 @@ if [ "${tag_object%% *}" = tag ]; then
   fi
 fi
 
-# Each check is "<what>|<query>": the query lists ci.yml runs, newest first.
+# Each check is "<who>|<what>|<query>": who vouches ("main" or
+# "pull-request", written to the step's output as vouched-by, which tells the
+# release job whether it must run the unit tests itself), what to print, and
+# the query that lists ci.yml runs, newest first.
 checks=()
 for c in "${commits[@]}"; do
-  checks+=("main's CI on $c|repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$c&event=push&branch=main&per_page=1")
+  checks+=("main|main's CI on $c|repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$c&event=push&branch=main&per_page=1")
   if [ "$urgent" = 1 ]; then
     head="$(gh api "repos/$REPO/commits/$c/pulls" --jq '[.[] | select(.merged_at != null)][0].head.sha // empty')"
     if [ -n "$head" ]; then
-      checks+=("the pull request's CI on $head (merged as $c)|repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&per_page=1")
+      checks+=("pull-request|the pull request's CI on $head (merged as $c)|repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&per_page=1")
     fi
   fi
 done
@@ -72,14 +75,19 @@ deadline=$(( $(date +%s) + wait_minutes * 60 ))
 while :; do
   finished_bad=0
   for check in "${checks[@]}"; do
-    what="${check%%|*}"
+    who="${check%%|*}"
+    rest="${check#*|}"
+    what="${rest%%|*}"
     # A failed call is asked again on the next round, not a verdict: one
     # moment without the API must not stop a release that waited an hour.
-    state="$(gh api "${check#*|}" --jq '.workflow_runs[0] | if . == null then "none" else .status + " " + (.conclusion // "") + " " + .html_url end')" \
+    state="$(gh api "${rest#*|}" --jq '.workflow_runs[0] | if . == null then "none" else .status + " " + (.conclusion // "") + " " + .html_url end')" \
       || state="unknown (the GitHub API did not answer)"
     case "$state" in
       "completed success "*)
         echo "Passed: $what (${state##* })."
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "vouched-by=$who" >> "$GITHUB_OUTPUT"
+        fi
         exit 0
         ;;
       completed*)
