@@ -132,7 +132,7 @@ const MON_PHASES = {
   resume_cleanup: { text: "CLEANING UP", title: "clearing changes the previous run had already saved, so they are not counted twice; capture starts when it finishes. On a large index this takes minutes." },
   // #1708: no cleanup of this run has started. One from an earlier run is
   // still running on the index, and a second one would only fail on its locks.
-  resume_cleanup_waiting: { text: "WAITING FOR CLEANUP", title: "an earlier cleanup is still running on the index; capture starts when it finishes." },
+  resume_cleanup_waiting: { text: "WAITING FOR EARLIER WRITES", title: "an earlier run's write to the index is still running; capture starts when it finishes." },
   // #2105: another DBTrail process (an older copy during a deployment, or a
   // second installation on the same index) is capturing this server. This
   // one starts on its own when that one stops.
@@ -2014,9 +2014,9 @@ function ovFlowModel(inp) {
       title: "Capture stopped" + (lastIndexed ? " " + lastIndexed : ""),
       lines: sameId ? sameReplicationIdLines(!!mon.retrying)
         : earlierCleanup
-        ? ["An earlier cleanup is still running on the index. " + (mon.retrying
+        ? ["An earlier run's write to the index is still running. " + (mon.retrying
           ? "DBTrail checks again on its own, and capture starts when it finishes."
-          : "Capture stays stopped. Start it from Servers once the cleanup finishes.")].concat(mon.last_error ? [mon.last_error] : [])
+          : "Capture stays stopped. Start it from Servers once it finishes.")].concat(mon.last_error ? [mon.last_error] : [])
         : [mon.last_error || "DBTrail reported no error text."],
       raw: sameId ? (mon.last_error || "") : "",
       actions: earlierCleanup || (sameId && mon.retrying) ? [{ label: "Details", run: "status" }]

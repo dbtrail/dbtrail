@@ -131,6 +131,13 @@ type monitorJob struct {
 	// lastProgress is when the stream last proved liveness (checkpoint saved
 	// or batch flushed) — feeds the derived "stalled" state.
 	lastProgress time.Time
+	// streamed measures how long the current run captured, pass by pass
+	// (streamClock): from each pass's first proof of liveness (checkpoint or
+	// indexed batch) to its end. The run loop's
+	// crashLoopPolicy measures healthy uptime from it, never from the launch:
+	// a start that waited in the resume cleanup and never streamed is not a
+	// healthy run.
+	streamed streamClock
 	// sourceConnected: this run's stream has opened the source connection
 	// (the OnSourceConnected hook). Every new run starts false.
 	sourceConnected bool
@@ -180,6 +187,21 @@ func (j *monitorJob) set(state, lastErr string) {
 	j.mu.Unlock()
 }
 
+// beginRun marks the start of one run of the stream: pending, and not yet
+// streamed.
+func (j *monitorJob) beginRun() {
+	j.set("pending", "")
+	j.streamed.reset()
+}
+
+// newPass ends the current pass of the stream. Wired to streamrun's
+// OnRunStart, which also fires on the passes One starts by itself after a cut
+// transaction.
+func (j *monitorJob) newPass() { j.streamed.endPass(time.Now()) }
+
+// streamedFor is the longest pass of the current run, up to now.
+func (j *monitorJob) streamedFor(now time.Time) time.Duration { return j.streamed.streamedFor(now) }
+
 // storedState returns the raw state-machine value (pending|running|failed|
 // stopped) without the derived stalled/lost_position presentation — for
 // callers that need goroutine liveness, not operator-facing health.
@@ -201,6 +223,10 @@ func (j *monitorJob) progress() {
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
 	}
 	j.mu.Unlock()
+	// The first proof of liveness of this pass (a restart One starts by
+	// itself keeps the job running, so this is not only the move out of
+	// pending).
+	j.streamed.mark()
 }
 
 // setRetrying stores a failure the run loop will retry after its backoff.
@@ -289,6 +315,7 @@ func (j *monitorJob) streamHooks() *streamrun.Hooks {
 		OnSourceConnected: j.markSourceConnected,
 		OnPhase:           j.setPhase,
 		OnPhaseDetail:     j.setPhaseDetail,
+		OnRunStart:        j.newPass,
 	}
 }
 
@@ -1045,8 +1072,7 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 	}
 	var policy crashLoopPolicy
 	for {
-		job.set("pending", "")
-		started := time.Now()
+		job.beginRun()
 		// A run stops writing the moment the lock is lost (#2105): another
 		// process may hold it by now and be capturing the same source.
 		runCtx, cancelRun := context.WithCancelCause(ctx)
@@ -1072,7 +1098,8 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 			return
 		}
 		scrubbed := config.ScrubDSNError(err, e.SourceDSN, e.DSN)
-		delay, looping, giveUp := policy.failed(started, time.Now())
+		now := time.Now()
+		delay, looping, giveUp := policy.failed(job.streamedFor(now), now)
 		if giveUp {
 			slog.Error("monitored stream crash-looped past the give-up threshold; not retrying",
 				"server", e.Name, "entry", e.ID, "looping_for", looping.Round(time.Minute), "error", scrubbed)

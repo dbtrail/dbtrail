@@ -2385,6 +2385,12 @@ type Hooks struct {
 	// OnPhase, again whenever the detail changes, and with "" when the phase
 	// ends. It is text to show, never to decide on.
 	OnPhaseDetail func(detail string)
+	// OnRunStart fires at the start of every pass of One, including the
+	// passes One starts by itself after a transaction cut by a disconnect.
+	// A restart policy that measures a run's healthy time from its first
+	// checkpoint resets that clock here: a pass that waits and never streams
+	// must not inherit the streaming of the pass before it.
+	OnRunStart func()
 	// OnFlavorResolved fires once per run with the flavor the stream will
 	// capture as, right after the source was asked what it is. A caller that
 	// hands the flavor to other work (extension source jobs) takes it from
@@ -2504,6 +2510,9 @@ func One(ctx context.Context, cfg Config) error {
 	quick := 0
 	for {
 		started := time.Now()
+		if cfg.Hooks != nil && cfg.Hooks.OnRunStart != nil {
+			cfg.Hooks.OnRunStart()
+		}
 		err := oneRunFn(ctx, cfg)
 		if err == nil || ctx.Err() != nil || !errors.Is(err, parser.ErrResentCutTransaction) {
 			return err
@@ -2802,6 +2811,18 @@ func oneRun(ctx context.Context, cfg Config) error {
 	filters := cfg.Deps.BuildIndexFilters(cfg.Schemas, cfg.Tables)
 
 	// ── 6. Determine start position ───────────────────────────────────────────
+	// One budget for every look of this pass: together they wait at most
+	// --cleanup-wait-timeout, not that much each.
+	looks := newLookBudget()
+	// Wait first for statements an earlier run of this capture left executing
+	// on the index (cleanupwait.go). A checkpoint write still waiting on a lock
+	// would land AFTER this read, and the resume would then clean up past an
+	// older checkpoint than the one that wins: the rows between the two are
+	// lost for good. A batch INSERT still waiting would land after the replay
+	// and index its rows twice.
+	if stopped, err := looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {
+		return err
+	}
 	saved, err := loadStreamState(indexDB)
 	if err != nil {
 		return fmt.Errorf("failed to load stream state: %w", err)
@@ -3279,7 +3300,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 	if saved != nil && saved.mode == mode && mode == "position" && positionRenumbered {
 		// Still waits for a delete an earlier run left executing (#1708): it
 		// can hold locks this run's first inserts would queue behind.
-		if stopped, err := awaitEarlierCleanup(ctx, indexDB, cfg.Hooks); stopped || err != nil {
+		if stopped, err := looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {
 			return err
 		}
 		warn, line := positionCleanupSkipNotice(positionPastEnd, saved.binlogFile, saved.binlogPos, startFile, startPos)
@@ -3296,14 +3317,14 @@ func oneRun(ctx context.Context, cfg Config) error {
 			warnPurgeAdvanceCleanup(saved.binlogFile, saved.binlogPos, startFile, startPos)
 		}
 		warnFloorlessCleanup(saved.dedupFloorID)
-		if stopped, err := awaitEarlierCleanup(ctx, indexDB, cfg.Hooks); stopped || err != nil {
+		if stopped, err := looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {
 			return err
 		}
 		done := beginResumeCleanup(cfg.Hooks, mode, "replay start", startFile, uint64(startPos))
 		n, err := deleteEventsSinceCheckpoint(indexDB, startFile, uint64(startPos), saved.dedupFloorID)
 		done(n, err)
 		if err != nil {
-			return fmt.Errorf("failed to dedup events since checkpoint: %w", err)
+			return resumeCleanupFailure(err)
 		}
 	} else if saved != nil && saved.mode == mode && mode == "gtid" {
 		if gtidRenumbered {
@@ -3312,7 +3333,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 			// again, and its positions say nothing about the new one. Nothing is
 			// deleted; the capture loss stamped above reports the break. Still
 			// waits for a delete an earlier run left executing (#1708).
-			if stopped, err := awaitEarlierCleanup(ctx, indexDB, cfg.Hooks); stopped || err != nil {
+			if stopped, err := looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {
 				return err
 			}
 			slog.Warn("dedup-on-resume: skipped; the source's GTID numbering went backwards, so every indexed "+
@@ -3328,14 +3349,14 @@ func oneRun(ctx context.Context, cfg Config) error {
 				"already-captured rows below the purge floor); see docs/streaming.md")
 		} else {
 			warnFloorlessCleanup(saved.dedupFloorID)
-			if stopped, err := awaitEarlierCleanup(ctx, indexDB, cfg.Hooks); stopped || err != nil {
+			if stopped, err := looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {
 				return err
 			}
 			done := beginResumeCleanup(cfg.Hooks, mode, "saved checkpoint", saved.binlogFile, saved.binlogPos)
 			n, err := deleteEventsSinceCheckpointGTID(indexDB, saved.binlogFile, saved.binlogPos, accGTID, cfg.Flavor, saved.dedupFloorID)
 			done(n, err)
 			if err != nil {
-				return fmt.Errorf("failed to dedup events since checkpoint: %w", err)
+				return resumeCleanupFailure(err)
 			}
 		}
 	}

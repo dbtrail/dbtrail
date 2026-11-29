@@ -46,35 +46,45 @@ var mainStreamFn = streamrun.One
 // documented accepted-duplicate window (#500) applies to a restart here exactly
 // as it does to a restart by hand.
 //
-// Only indexer.ErrWriteDeadline re-arms the loop; every other error returns
-// unchanged, exactly as before. That is not a shortcut, it is the point: an
+// Three failures re-arm the loop: indexer.ErrWriteDeadline, a transaction cut
+// by a disconnect that One gave up on, and a resume cleanup that ran out of
+// lock wait (streamrun.ErrResumeCleanupLockWait). The last one is the second
+// half of the same incident: the INSERT that passed the deadline keeps running
+// inside MySQL with its row locks, and the restart's cleanup DELETE waits on
+// them. streamrun waits for such a statement first when it can see it; when it
+// cannot, the cleanup fails at the lock timeout before anything of the run was
+// written, and starting again is safe. A lock wait timeout ANYWHERE ELSE (a
+// batch INSERT) is not tagged and still ends the daemon. Every other error
+// returns unchanged, exactly as before. That is not a shortcut, it is the point: an
 // un-indexable event must still abort loudly rather than spin (#652), and an
 // index that is genuinely gone fails One() at connect with a different error, so
 // this loop cannot sit on a dead link.
 func runMainStreamWithWriteDeadlineRetry(ctx context.Context, cfg streamrun.Config) error {
 	var policy crashLoopPolicy
+	var clock streamClock
+	cfg.Hooks = withStreamClock(cfg.Hooks, &clock)
 	for {
-		started := time.Now()
+		clock.reset()
 		err := mainStreamFn(ctx, cfg)
 		// ctx.Err() first: on shutdown One's final checkpoint flush can hit the
 		// same deadline, and that is a stopping daemon, not a stall to ride out.
 		// A transaction cut by a disconnect is normally restarted by One
 		// itself; this catches the case where One gave up after its quick
 		// restarts, so the daemon rides it out instead of stopping.
-		if err == nil || ctx.Err() != nil ||
-			(!errors.Is(err, indexer.ErrWriteDeadline) && !errors.Is(err, parser.ErrResentCutTransaction)) {
+		if err == nil || ctx.Err() != nil || !mainStreamRestarts(err) {
 			return err
 		}
 		// Circuit breaker. The give-up path is the OLD behaviour, unchanged and
 		// undiluted: the same error, with the same three remedies, ends the
 		// daemon. Retrying only moves when that happens, never whether.
-		delay, looping, giveUp := policy.failed(started, time.Now())
+		now := time.Now()
+		delay, looping, giveUp := policy.failed(clock.streamedFor(now), now)
 		if giveUp {
 			slog.Error("main source stream kept exhausting the index write deadline; giving up and stopping capture",
 				"looping_for", looping.Round(time.Minute), "error", err)
 			return err
 		}
-		slog.Warn("main source stream hit the index write deadline; restarting capture from its last checkpoint",
+		slog.Warn("main source stream failed with a restartable index error; restarting capture from its last checkpoint",
 			"delay", delay, "error", err)
 		select {
 		case <-time.After(delay):
@@ -84,4 +94,45 @@ func runMainStreamWithWriteDeadlineRetry(ctx context.Context, cfg streamrun.Conf
 			return err
 		}
 	}
+}
+
+// mainStreamRestarts is the list of failures the main source's loop restarts.
+func mainStreamRestarts(err error) bool {
+	return errors.Is(err, indexer.ErrWriteDeadline) ||
+		errors.Is(err, parser.ErrResentCutTransaction) ||
+		errors.Is(err, streamrun.ErrResumeCleanupLockWait)
+}
+
+// withStreamClock returns a copy of hooks whose OnCheckpoint and OnIndexed also
+// mark clock, and whose OnRunStart ends the clock's current pass. Both marks
+// fire only from the stream loop, so the first of a pass is when that pass
+// started capturing. The caller's hooks are not modified: the copy chains to
+// them.
+func withStreamClock(hooks *streamrun.Hooks, clock *streamClock) *streamrun.Hooks {
+	h := streamrun.Hooks{}
+	if hooks != nil {
+		h = *hooks
+	}
+	onCheckpoint, onIndexed, onRunStart := h.OnCheckpoint, h.OnIndexed, h.OnRunStart
+	// Every pass of One closes the pass before it, including the passes One
+	// starts by itself after a cut transaction (streamClock).
+	h.OnRunStart = func() {
+		clock.endPass(time.Now())
+		if onRunStart != nil {
+			onRunStart()
+		}
+	}
+	h.OnCheckpoint = func() {
+		clock.mark()
+		if onCheckpoint != nil {
+			onCheckpoint()
+		}
+	}
+	h.OnIndexed = func(n int64) {
+		clock.mark()
+		if onIndexed != nil {
+			onIndexed(n)
+		}
+	}
+	return &h
 }
