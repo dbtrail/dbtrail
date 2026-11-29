@@ -32,7 +32,7 @@ func TestIntegrationDropPartitions_recordsTheDropFirst_2606(t *testing.T) {
 	second := indexer.PartitionName(hour.Add(time.Hour))
 	third := indexer.PartitionName(hour.Add(2 * time.Hour))
 
-	if err := dropPartitions(ctx, db, dbName, []string{third}, nil); err != nil {
+	if err := dropPartitions(ctx, db, dbName, []string{third}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if exists(third) {
@@ -48,7 +48,7 @@ func TestIntegrationDropPartitions_recordsTheDropFirst_2606(t *testing.T) {
 
 	// The record cannot be written: the drop does not run.
 	testutil.MustExec(t, db, "ALTER TABLE partition_history DROP COLUMN dropped_below_unix")
-	if err := dropPartitions(ctx, db, dbName, []string{second}, nil); err == nil {
+	if err := dropPartitions(ctx, db, dbName, []string{second}, nil, nil); err == nil {
 		t.Error("a drop whose record failed returned no error")
 	}
 	if !exists(second) {

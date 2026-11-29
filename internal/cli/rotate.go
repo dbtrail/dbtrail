@@ -89,6 +89,11 @@ func init() {
 	BindCommandEnv(rotateCmd)
 }
 
+// rotateLockWait is how long `rotate` waits for another rotation of the same
+// index (the built-in loop, another rotate, an archive repair) to finish
+// before it gives up with a non-zero exit. A var so tests can shorten it.
+var rotateLockWait = 2 * time.Minute
+
 // errNoArchiveBintrailID is the precondition error from resolveArchiveBintrailID
 // when no archive bintrail_id can be determined (no CLI flag, no stream_state id,
 // no BINTRAIL_ID env). It is a PERMANENT misconfiguration that can never self-heal
@@ -231,6 +236,7 @@ func runRotate(cmd *cobra.Command, args []string) error {
 			ArchiveS3Region:    rotArchiveS3Region,
 			Retry:              rotRetry,
 			Format:             rotFormat,
+			LockWait:           rotateLockWait,
 			// ProtectUnarchived stays false: the explicit rotate command drops
 			// exactly what the operator asked for (the guard is built-in
 			// rotation's, set by up's loop).

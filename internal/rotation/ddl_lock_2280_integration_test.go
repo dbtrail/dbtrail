@@ -107,7 +107,7 @@ func TestAlterBinlogEvents_givesUpInsteadOfHoldingUpWrites(t *testing.T) {
 	}()
 
 	start := time.Now()
-	err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil)
+	err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil, nil)
 	took := time.Since(start)
 	if !errors.Is(err, errTableBusy) {
 		t.Fatalf("dropPartitions under a running read: err = %v, want errTableBusy", err)
@@ -139,7 +139,7 @@ func TestAlterBinlogEvents_retriesUntilTheReadEnds(t *testing.T) {
 	end := holdRead(t, db, dbName)
 	time.AfterFunc(1500*time.Millisecond, end) // during the second attempt
 	name := old.Format("p_2006010215")
-	if err := dropPartitions(context.Background(), db, dbName, []string{name}, nil); err != nil {
+	if err := dropPartitions(context.Background(), db, dbName, []string{name}, nil, nil); err != nil {
 		t.Fatalf("dropPartitions: %v, want the drop to go through once the read ended", err)
 	}
 	if got := partitionList(t, db, dbName); strings.Contains(got, name) {
@@ -156,7 +156,7 @@ func TestAlterBinlogEvents_doesNotLeaveItsLockWaitInThePool(t *testing.T) {
 	if err := db.QueryRow("SELECT @@GLOBAL.lock_wait_timeout").Scan(&global); err != nil {
 		t.Fatal(err)
 	}
-	if err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil); err != nil {
+	if err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var session int
@@ -173,7 +173,7 @@ func TestAlterBinlogEvents_otherErrorsAreNotRetried(t *testing.T) {
 	db, dbName, _ := rotationTable(t)
 	shortDDLLock(t, 5)
 	start := time.Now()
-	err := dropPartitions(context.Background(), db, dbName, []string{"p_1999010100"}, nil)
+	err := dropPartitions(context.Background(), db, dbName, []string{"p_1999010100"}, nil, nil)
 	if err == nil || errors.Is(err, errTableBusy) {
 		t.Fatalf("dropping a partition that does not exist: err = %v, want MySQL's own error", err)
 	}
@@ -192,7 +192,7 @@ func TestAlterBinlogEvents_stopsWhenTheContextEnds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	err := dropPartitions(ctx, db, dbName, []string{old.Format("p_2006010215")}, nil)
+	err := dropPartitions(ctx, db, dbName, []string{old.Format("p_2006010215")}, nil, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want the context's", err)
 	}
@@ -304,7 +304,7 @@ func TestAlterBinlogEvents_checksAgainBeforeEachRetry(t *testing.T) {
 
 	end := holdRead(t, db, dbName)
 	start := time.Now()
-	err := dropPartitions(context.Background(), db, dbName, []string{name}, check)
+	err := dropPartitions(context.Background(), db, dbName, []string{name}, nil, check)
 	if !errors.Is(err, refused) {
 		t.Fatalf("err = %v, want the check's own error", err)
 	}
@@ -318,7 +318,7 @@ func TestAlterBinlogEvents_checksAgainBeforeEachRetry(t *testing.T) {
 	// The first attempt follows the caller's own check: it is not repeated.
 	end()
 	calls.Store(0)
-	if err := dropPartitions(context.Background(), db, dbName, []string{name}, check); err != nil || calls.Load() != 0 {
+	if err := dropPartitions(context.Background(), db, dbName, []string{name}, nil, check); err != nil || calls.Load() != 0 {
 		t.Errorf("free table: err = %v after %d check(s), want the drop with no check", err, calls.Load())
 	}
 }
