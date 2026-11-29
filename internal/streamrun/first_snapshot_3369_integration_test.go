@@ -80,8 +80,9 @@ func TestIntegrationFirstSnapshotLeavesOutAKeylessTable_3369(t *testing.T) {
 		WHERE schema_name = ? AND table_name = 'audit_log'`, sourceName).Scan(&pk, &after); err != nil {
 		t.Fatalf("the write after the key was not captured as one event: %v (events: %d)", err, count("audit_log"))
 	}
-	if after != "after the key" || pk != "1" {
-		t.Errorf("audit_log event = pk %q msg %q, want pk 1 'after the key'", pk, after)
+	// The ALTER numbers the row already there 1, so the new row is 2.
+	if after != "after the key" || pk != "2" {
+		t.Errorf("audit_log event = pk %q msg %q, want pk 2 'after the key'", pk, after)
 	}
 
 	// The first snapshot recorded the exclusion.

@@ -4,9 +4,12 @@ package metadata
 
 import (
 	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
@@ -20,6 +23,11 @@ func exclusionsOf(t *testing.T, indexDB *sql.DB, snapshotID int) map[string]stri
 	t.Helper()
 	out := map[string]string{}
 	rows, err := indexDB.Query("SELECT schema_name, table_name, reason FROM snapshot_exclusions WHERE snapshot_id = ?", snapshotID)
+	var me *mysql.MySQLError
+	if errors.As(err, &me) && me.Number == 1146 {
+		// Created on the first exclusion only: no table, nothing left out.
+		return out
+	}
 	if err != nil {
 		t.Fatalf("read snapshot_exclusions: %v", err)
 	}
