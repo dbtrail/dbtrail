@@ -196,10 +196,12 @@ func limitedSelectHint() string {
 }
 
 // isQueryTimeout reports whether err is the server stopping a SELECT at its
-// MAX_EXECUTION_TIME (3024).
+// MAX_EXECUTION_TIME: 3024, or 1317 ("interrupted"), which is what 8.0
+// returns for a COUNT(*) it reads with a parallel scan. 1317 is also a KILL
+// QUERY of the statement, which asks for the same: let the table go.
 func isQueryTimeout(err error) bool {
 	var me *mysql.MySQLError
-	return errors.As(err, &me) && me.Number == 3024
+	return errors.As(err, &me) && (me.Number == 3024 || me.Number == 1317)
 }
 
 // isAccessDenied reports whether err is the server refusing a statement for

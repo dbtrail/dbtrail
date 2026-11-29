@@ -36,6 +36,7 @@ func TestIsQueryTimeoutAndAccessDenied(t *testing.T) {
 	}{
 		"3024":              {timeout, true, false},
 		"3024 wrapped":      {fmt.Errorf("count: %w", timeout), true, false},
+		"1317 interrupted":  {&mysql.MySQLError{Number: 1317, Message: "Query execution was interrupted"}, true, false},
 		"1044 database":     {&mysql.MySQLError{Number: 1044}, false, true},
 		"1142 table":        {fmt.Errorf("lock: %w", &mysql.MySQLError{Number: 1142}), false, true},
 		"1227 global":       {&mysql.MySQLError{Number: 1227}, false, true},
