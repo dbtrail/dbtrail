@@ -209,9 +209,9 @@ func runUpload(cmd *cobra.Command, args []string) error {
 	}
 
 	// Update archive_state if --index-dsn was provided and we have matching files.
-	var dbUpdated int
+	var dbUpdated, stampsCleared int
 	if db != nil && len(dbUpdates) > 0 {
-		dbUpdated, err = stampUploads(ctx, db, bucket, dbUpdates)
+		dbUpdated, stampsCleared, err = stampUploads(ctx, db, bucket, dbUpdates)
 		if err != nil {
 			return err
 		}
@@ -231,15 +231,20 @@ func runUpload(cmd *cobra.Command, args []string) error {
 			Skipped     int    `json:"skipped"`
 			Destination string `json:"destination"`
 			DBUpdated   int    `json:"archive_state_updated,omitempty"`
+			Cleared     int    `json:"stamps_cleared,omitempty"`
 			DurationMs  int64  `json:"duration_ms"`
 		}{
 			Uploaded:    uploaded,
 			Skipped:     skipped,
 			Destination: uplDestination,
 			DBUpdated:   dbUpdated,
+			Cleared:     stampsCleared,
 			DurationMs:  duration.Milliseconds(),
 		}
-		return cliutil.OutputJSON(result)
+		if err := cliutil.OutputJSON(result); err != nil {
+			return err
+		}
+		return stampsClearedErr(stampsCleared)
 	}
 
 	fmt.Printf("Upload complete.\n")
@@ -250,8 +255,22 @@ func runUpload(cmd *cobra.Command, args []string) error {
 	if dbUpdated > 0 {
 		fmt.Printf("  db updated: %d archive_state rows\n", dbUpdated)
 	}
+	if stampsCleared > 0 {
+		fmt.Printf("  stamps cleared: %d archive_state rows (see the warnings)\n", stampsCleared)
+	}
 
-	return nil
+	return stampsClearedErr(stampsCleared)
+}
+
+// stampsClearedErr makes an upload that replaced a partition's recorded
+// archive in S3 exit non-zero: the files were sent, but S3 no longer holds
+// the archive the index records for those partitions, and a warning in a log
+// is too easy to miss for that.
+func stampsClearedErr(n int) error {
+	if n == 0 {
+		return nil
+	}
+	return fmt.Errorf("upload replaced the S3 object of %d partition(s) with a file that is not the archive archive_state records; their upload stamps were cleared, so they are not dropped until the recorded archive is uploaded again. If such a partition was already dropped, S3 now holds an older copy than the recorded one", n)
 }
 
 // The S3 calls of `bintrail upload`, variables so a test answers for a fake
@@ -275,8 +294,8 @@ type uploadedFile struct {
 
 // replaceObjectWith decides whether --retry replaces an S3 object of another
 // size with the archive file at path: only when the index's row for that
-// partition records this file's size, or records no size. With no index, a
-// path outside the archive layout, or no row, it answers no (skip, as
+// partition records this file's size. With no index, a path outside the
+// archive layout, no row, or a row with no size, it answers no (skip, as
 // before). why says what was decided on.
 func replaceObjectWith(ctx context.Context, db *sql.DB, path string, size int64) (bool, string, error) {
 	if db == nil {
@@ -296,7 +315,10 @@ func replaceObjectWith(ctx context.Context, db *sql.DB, path string, size int64)
 	case err != nil:
 		return false, "", fmt.Errorf("read archive_state for %s: %w", partName, err)
 	case !recorded.Valid || recorded.Int64 == 0:
-		return true, "the index records no size for this archive", nil
+		// Nothing to tell the copies apart with, so the object stays: an
+		// older copy replacing it would be stamped (stampUploads accepts a
+		// row with no size) without a word.
+		return false, "the index records no size for this archive, so it cannot tell which copy is the archive", nil
 	case recorded.Int64 == size:
 		return true, "the index records this file's size", nil
 	}
@@ -309,8 +331,9 @@ func replaceObjectWith(ctx context.Context, db *sql.DB, path string, size int64)
 // after that, for the bytes sent before, would name an older object as the
 // upload of the new file, which a later drop then trusts. A row with no size
 // recorded (NULL or 0) has nothing to compare and is stamped as before.
-func stampUploads(ctx context.Context, db *sql.DB, bucket string, files []uploadedFile) (int, error) {
-	updated := 0
+//
+// It also returns how many stamps it cleared (see the default case below).
+func stampUploads(ctx context.Context, db *sql.DB, bucket string, files []uploadedFile) (updated, cleared int, err error) {
 	for _, u := range files {
 		res, err := db.ExecContext(ctx,
 			`UPDATE archive_state
@@ -320,7 +343,7 @@ func stampUploads(ctx context.Context, db *sql.DB, bucket string, files []upload
 			bucket, u.s3Key, u.partName, u.bintrailID, u.size,
 		)
 		if err != nil {
-			return updated, fmt.Errorf("update archive_state for %s: %w", u.partName, err)
+			return updated, cleared, fmt.Errorf("update archive_state for %s: %w", u.partName, err)
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			updated++
@@ -337,7 +360,7 @@ func stampUploads(ctx context.Context, db *sql.DB, bucket string, files []upload
 			slog.Warn("archive_state row not found, skipping DB update",
 				"partition", u.partName, "bintrail_id", u.bintrailID)
 		case err != nil:
-			return updated, fmt.Errorf("read archive_state for %s: %w", u.partName, err)
+			return updated, cleared, fmt.Errorf("read archive_state for %s: %w", u.partName, err)
 		case !recorded.Valid || recorded.Int64 == 0 || recorded.Int64 == u.size:
 			updated++
 		case !u.sent:
@@ -349,22 +372,23 @@ func stampUploads(ctx context.Context, db *sql.DB, bucket string, files []upload
 			// row does not describe: the stamp the row carries, if it names
 			// this key, names an object that is gone. Cleared, the drop of
 			// the partition waits for an upload of the recorded file.
-			cleared, err := db.ExecContext(ctx,
+			res, err := db.ExecContext(ctx,
 				`UPDATE archive_state SET s3_uploaded_at = NULL
 				WHERE partition_name = ? AND bintrail_id = ? AND s3_bucket = ? AND s3_key = ? AND s3_uploaded_at IS NOT NULL`,
 				u.partName, u.bintrailID, bucket, u.s3Key)
 			if err != nil {
-				return updated, fmt.Errorf("clear archive_state stamp for %s: %w", u.partName, err)
+				return updated, cleared, fmt.Errorf("clear archive_state stamp for %s: %w", u.partName, err)
 			}
 			msg := "the uploaded file is not the archive archive_state records for this partition (an older copy, or the partition was archived again during the upload); not marked as uploaded"
-			if n, _ := cleared.RowsAffected(); n > 0 {
-				msg += ". It replaced the object the partition's upload stamp named, so that stamp was cleared: the partition is not dropped until the recorded file is uploaded again"
+			if n, _ := res.RowsAffected(); n > 0 {
+				cleared++
+				msg += ". It replaced the object the partition's upload stamp named, so that stamp was cleared: the partition is not dropped until the recorded file is uploaded again. If the partition was already dropped, S3 now holds an older copy than the recorded one"
 			}
 			slog.Warn(msg, "partition", u.partName, "bintrail_id", u.bintrailID,
 				"recorded_bytes", recorded.Int64, "uploaded_bytes", u.size)
 		}
 	}
-	return updated, nil
+	return updated, cleared, nil
 }
 
 // walkUploadable calls fn with every file under root that `bintrail upload`

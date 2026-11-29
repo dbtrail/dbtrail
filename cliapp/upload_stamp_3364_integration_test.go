@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -46,7 +47,7 @@ func TestStampUploadsOnlyTheFileItSent(t *testing.T) {
 		{s3Key: "k13", bintrailID: "abc", partName: "p_2026060513", size: 200},
 		{s3Key: "k14", bintrailID: "abc", partName: "p_2026060514", size: 200}, // no row
 	}
-	n, err := stampUploads(ctx, db, "bkt", files)
+	n, _, err := stampUploads(ctx, db, "bkt", files)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +61,7 @@ func TestStampUploadsOnlyTheFileItSent(t *testing.T) {
 	}
 	// A second stamp of the same file within the same second changes
 	// nothing in the row and still counts as stamped.
-	n, err = stampUploads(ctx, db, "bkt", files[:1])
+	n, _, err = stampUploads(ctx, db, "bkt", files[:1])
 	if err != nil || n != 1 {
 		t.Errorf("re-stamp: n=%d err=%v, want 1 nil", n, err)
 	}
@@ -139,9 +140,23 @@ func TestRunUploadRetryComparesSizeAndStampsSkipped(t *testing.T) {
 // folder with a 10-byte copy must leave the object alone; a plain upload
 // (no --retry) replaces it as it always has, and the row's stamp, which named
 // the object now gone, is cleared so the drop waits for the recorded file.
+//
+// A row with no size recorded (NULL or 0) cannot tell the copies apart, so
+// --retry leaves the object alone there too: replacing it would be stamped
+// without a word, since a row with no size accepts any stamp.
 func TestRunUploadOlderCopyNeverHidesBehindTheStamp(t *testing.T) {
 	const key = "pre/bintrail_id=abc/event_date=2026-06-05/event_hour=10/events.parquet"
-	for _, retry := range []bool{true, false} {
+	for _, tc := range []struct {
+		name    string
+		retry   bool
+		rowSize any
+	}{
+		{"retry, row records 20", true, 20},
+		{"retry, row records no size", true, nil},
+		{"retry, row records 0", true, 0},
+		{"plain, row records 20", false, 20},
+	} {
+		retry := tc.retry
 		db, dbName := testutil.CreateTestDB(t)
 		testutil.InitIndexTables(t, db)
 		src := t.TempDir()
@@ -153,7 +168,7 @@ func TestRunUploadOlderCopyNeverHidesBehindTheStamp(t *testing.T) {
 			t.Fatal(err)
 		}
 		testutil.MustExec(t, db, `INSERT INTO archive_state (partition_name, bintrail_id, local_path, file_size_bytes, row_count, s3_bucket, s3_key, s3_uploaded_at)
-			VALUES ('p_2026060510', 'abc', '/elsewhere/x.parquet', 20, 4, 'bkt', ?, '2026-06-05 12:00:00')`, key)
+			VALUES ('p_2026060510', 'abc', '/elsewhere/x.parquet', ?, 4, 'bkt', ?, '2026-06-05 12:00:00')`, tc.rowSize, key)
 		objects := map[string]int64{key: 20}
 		var put []string
 		prevSize, prevPut := uploadObjectSizeFunc, uploadFileFn
@@ -179,25 +194,30 @@ func TestRunUploadOlderCopyNeverHidesBehindTheStamp(t *testing.T) {
 		uploadObjectSizeFunc, uploadFileFn = prevSize, prevPut
 		uplSource, uplDestination, uplRegion = prev[0].(string), prev[1].(string), prev[2].(string)
 		uplIndexDSN, uplFormat, uplRetry = prev[3].(string), prev[4].(string), prev[5].(bool)
-		if err != nil {
-			t.Fatalf("retry=%v: runUpload: %v", retry, err)
-		}
 		var at sql.NullTime
-		if err := db.QueryRow(`SELECT s3_uploaded_at FROM archive_state WHERE partition_name = 'p_2026060510'`).Scan(&at); err != nil {
-			t.Fatal(err)
+		if qerr := db.QueryRow(`SELECT s3_uploaded_at FROM archive_state WHERE partition_name = 'p_2026060510'`).Scan(&at); qerr != nil {
+			t.Fatal(qerr)
 		}
-		t.Logf("retry=%v: put=%v object=%d bytes stamp=%v", retry, put, objects[key], at.Valid)
+		t.Logf("%s: err=%v put=%v object=%d bytes stamp=%v", tc.name, err, put, objects[key], at.Valid)
 		if retry {
+			if err != nil {
+				t.Errorf("%s: runUpload: %v", tc.name, err)
+			}
 			if len(put) != 0 || objects[key] != 20 {
-				t.Errorf("--retry replaced the recorded 20-byte archive with a 10-byte copy: put=%v object=%d", put, objects[key])
+				t.Errorf("%s: --retry replaced the 20-byte object with a 10-byte copy: put=%v object=%d", tc.name, put, objects[key])
 			}
 			if !at.Valid {
-				t.Error("--retry cleared the stamp of an object it left in place")
+				t.Errorf("%s: --retry cleared the stamp of an object it left in place", tc.name)
 			}
 			continue
 		}
 		if objects[key] == 10 && at.Valid {
-			t.Error("a plain upload replaced the stamped object with another file and left the stamp naming it")
+			t.Errorf("%s: a plain upload replaced the stamped object with another file and left the stamp naming it", tc.name)
+		}
+		// Replacing the recorded archive is not a clean upload: it exits
+		// non-zero and says what S3 now holds.
+		if err == nil || !strings.Contains(err.Error(), "S3 now holds an older copy than the recorded one") {
+			t.Errorf("%s: want a non-zero exit naming the older copy, got %v", tc.name, err)
 		}
 	}
 }
@@ -214,8 +234,8 @@ func TestStampUploadsClearsOnlyTheReplacedKey(t *testing.T) {
 		{s3Key: "k10", bintrailID: "abc", partName: "p_2026060510", size: 10, sent: true},
 		{s3Key: "k11", bintrailID: "abc", partName: "p_2026060511", size: 10, sent: true},
 	}
-	if n, err := stampUploads(context.Background(), db, "bkt", files); err != nil || n != 0 {
-		t.Fatalf("n=%d err=%v, want 0 nil", n, err)
+	if n, cleared, err := stampUploads(context.Background(), db, "bkt", files); err != nil || n != 0 || cleared != 1 {
+		t.Fatalf("n=%d cleared=%d err=%v, want 0 1 nil", n, cleared, err)
 	}
 	for part, want := range map[string]bool{"p_2026060510": false, "p_2026060511": true} {
 		var at sql.NullTime

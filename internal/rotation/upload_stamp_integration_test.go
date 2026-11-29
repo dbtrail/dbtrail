@@ -426,3 +426,48 @@ func TestPerform_uploadStampRefusedWhenTheRowChangedDuringTheUpload(t *testing.T
 		t.Error("the refused stamp must count as deferred")
 	}
 }
+
+// The local file holds the rows the row records but is another file than
+// the one it records (what a run with another compression that died before
+// its INSERT, or two crossing rotations, leave). --retry must not trust it:
+// its upload's stamp is refused on the size, and trusting it again each
+// cycle put the hour off forever, uploading every time. Re-archived, the row
+// describes the file and the hour drops.
+func TestPerform_retryReArchivesAFileOfAnotherSize(t *testing.T) {
+	ctx := context.Background()
+	db, dbName := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+	if err := indexer.EnsureSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	h1 := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Hour)
+	testutil.SetupPartitionedTable(t, db, dbName, []time.Time{h1})
+	testutil.InsertEvent(t, db, "binlog.000001", 100, 200, h1.Add(10*time.Minute).Format("2006-01-02 15:04:05"), nil,
+		"shop", "orders", 1, "1", nil, nil, []byte(`{"id":1}`))
+	fx := &stampFixture{db: db, dbName: dbName, hour: h1, part: indexer.PartitionName(h1), s3: installFakeS3(t)}
+	const id = "57a3b0cc-dead-beef-dead-beefdeadbeef"
+	fx.loopOpts = Options{RetainDur: 24 * time.Hour, ArchiveDir: t.TempDir(),
+		ArchiveS3: "s3://fake-bucket/prefix/", ArchiveS3Region: "us-east-1",
+		BintrailID: id, ArchiveCompression: "zstd", Format: "json", NoReplace: true,
+		Retry: true, PruneLocalAfterUpload: true}
+	fx.s3.during = func() {
+		fx.s3.during = nil
+		// Another run recorded the same rows in a file of another size.
+		testutil.MustExec(t, db, `UPDATE archive_state SET file_size_bytes = file_size_bytes + 7 WHERE partition_name = ? AND bintrail_id = ?`, fx.part, id)
+	}
+	for cycle := 1; cycle <= 3; cycle++ {
+		res, err := Perform(ctx, db, dbName, fx.loopOpts)
+		if err != nil {
+			t.Fatalf("cycle %d: %v", cycle, err)
+		}
+		fx.assertNoLoss(t, fmt.Sprintf("cycle %d", cycle))
+		t.Logf("cycle %d: dropped=%d deferred=%d uploads=%d", cycle, res.Dropped, res.Deferred, fx.s3.uploads)
+		if res.Dropped == 1 {
+			if cycle != 2 {
+				t.Errorf("dropped in cycle %d, want 2 (cycle 1's stamp is refused, cycle 2 archives again)", cycle)
+			}
+			return
+		}
+	}
+	t.Fatalf("the hour is still put off after 3 cycles and %d uploads", fx.s3.uploads)
+}

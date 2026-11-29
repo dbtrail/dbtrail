@@ -212,7 +212,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						if verified {
 							skipped = true
 						} else {
-							slog.Warn("existing archive file failed verification (truncated or unrecorded); re-archiving",
+							slog.Warn("existing archive file failed verification (truncated, unrecorded, or not the file archive_state records); re-archiving",
 								"partition", name, "file", outPath)
 						}
 					}
@@ -418,7 +418,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 								slog.Warn("archive_state records a different file for this partition than the one just uploaded (another rotation archived it again meanwhile); not marking it uploaded and not dropping it",
 									"partition", name, "uploaded_bytes", sentSize, "recorded_bytes", recorded)
 								if opts.Format != "json" {
-									fmt.Fprintf(os.Stdout, "skipped drop for %s (archived again while it was uploaded; the next run uploads the new file)\n", name)
+									fmt.Fprintf(os.Stdout, "skipped drop for %s (archived again while it was uploaded; the next run archives and uploads it again)\n", name)
 								}
 								deferredCount++
 								continue
@@ -916,12 +916,13 @@ func fileExists(path string) bool {
 // file has no valid footer, even though its size is greater than zero). A
 // missing archive_state row or a footer/row-count mismatch both mean the
 // file cannot be trusted, so this returns false and the caller re-archives.
+// (3) When the row records a file size, the file must have it.
 func verifiedExistingArchive(ctx context.Context, db *sql.DB, outPath, partition, bintrailID string) (bool, error) {
-	var recordedRows sql.NullInt64
+	var recordedRows, recordedSize sql.NullInt64
 	err := db.QueryRowContext(ctx,
-		`SELECT row_count FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
+		`SELECT row_count, file_size_bytes FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
 		partition, bintrailID,
-	).Scan(&recordedRows)
+	).Scan(&recordedRows, &recordedSize)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
@@ -930,6 +931,17 @@ func verifiedExistingArchive(ctx context.Context, db *sql.DB, outPath, partition
 	}
 	if !recordedRows.Valid {
 		return false, nil
+	}
+	// The size too, when the row records one: the same rows written by
+	// another run (another compression, or a rotation that crossed this
+	// one) are another file. Trusted, its upload's stamp is refused on the
+	// size every cycle and the partition is put off forever; re-archived,
+	// the row describes the file again.
+	if recordedSize.Valid && recordedSize.Int64 > 0 {
+		fi, err := os.Stat(outPath)
+		if err != nil || fi.Size() != recordedSize.Int64 {
+			return false, nil
+		}
 	}
 	fileRows, err := archive.ValidateArchiveFile(outPath)
 	if err != nil {

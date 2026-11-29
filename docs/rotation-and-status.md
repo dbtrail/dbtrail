@@ -320,10 +320,11 @@ Safety rules worth knowing:
   rows that are missing**: keep it (`--format json` carries the reason and
   the values `--repair` wrote under `changes`). Both are counted in
   `--format json` (`stamp_withheld`, `archive_short`).
-- **Size is the only witness without `--deep`:** reconcile and
-  `bintrail upload --retry` tell an upload of a file from another file by
-  its size alone, unless `--deep` reads the row counts too. Two archives of
-  one partition with the same size and different rows are not told apart.
+- **Size is the only witness:** `rotate --retry` and `bintrail upload
+  --retry` tell an upload of a file from another file by its size alone,
+  and so does reconcile unless `--deep` reads the row counts too (only
+  reconcile has `--deep`). Two archives of one partition with the same size
+  and different rows are not told apart.
 
 ## Status Command
 
