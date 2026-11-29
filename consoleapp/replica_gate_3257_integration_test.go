@@ -210,9 +210,17 @@ func TestIntegrationReplicationStatementsNeverReachTheSource(t *testing.T) {
 	conn.Close()
 
 	// SHOW REPLICA STATUS changes nothing and goes on to the source as
-	// before: the source has no channel, so no row, and no error.
+	// before: the port answers what the source answers (no channel, so no
+	// row; MySQL 8.4 and later answer SHOW SLAVE STATUS with 1064).
 	for _, q := range []string{"SHOW REPLICA STATUS", "SHOW SLAVE STATUS"} {
+		_, direct := srcDB.Exec(q)
 		rows, err := rw.Query(q)
+		if direct != nil {
+			if mysqlCode(err) != mysqlCode(direct) {
+				t.Errorf("%q on the port: %v; the source itself answers %v", q, err, direct)
+			}
+			continue
+		}
 		if err != nil {
 			t.Errorf("%q on the port: %v, want the source's answer", q, err)
 			continue
