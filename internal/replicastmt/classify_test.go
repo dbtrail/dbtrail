@@ -62,7 +62,10 @@ func TestChanges(t *testing.T) {
 		{"literal mentions change master", "SELECT 'please change master password'", false},
 		{"quoted names", "SELECT `change` `master` FROM t", false},
 		{"second statement in a literal", "SELECT 'a;START REPLICA'", true},
-		{"doubled quote", "SELECT 'it''s; START REPLICA'", true},
+		// Run as SQL, this literal opens a string at "it's" that never closes:
+		// a syntax error, nothing runs.
+		{"doubled quote", "SELECT 'it''s; START REPLICA'", false},
+		{"doubled quote closed", "SELECT 'x ''it''''s''; START REPLICA'", true},
 		{"doubled quote, no statement", "SELECT 'it''s; not START REPLICA'", false},
 		// A backslash: every reading. Under NO_BACKSLASH_ESCAPES the string
 		// ends at \' and START REPLICA is code.
