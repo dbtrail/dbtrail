@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -263,36 +265,76 @@ func TestStartLowered_aPanicInTheStartIsAnError(t *testing.T) {
 }
 
 // The process's main thread is never the one lowered: the runtime parks that
-// thread instead of ending it. The main thread's path is taken here from the
-// test's own locked thread, which must come out of it untouched while the
-// start runs, lowered, on another one.
+// thread instead of ending it. The main thread's path is taken here from
+// whatever thread startLowered's outer goroutine locks, which must not be
+// lowered while the start runs, lowered, on another one.
+//
+// The lowering is recorded, not made. The faked check sends whatever thread
+// the outer goroutine lands on down the main thread's path, so the real main
+// thread is not held: the goroutine that lowers can land on it, and the
+// runtime then parks it at the lower priority for the rest of the test
+// binary, which every later read of this process's threads sees. With the
+// real check that cannot happen (the main thread is either held or never
+// reached), and the real lowering is what the TestWorkerNice tests check.
 func TestStartLowered_theMainThreadsPathLowersAnotherThread(t *testing.T) {
-	orig := onMainThread
-	t.Cleanup(func() { onMainThread = orig })
+	before := oneNice(t, os.Getpid())
+	if before >= maxNice {
+		t.Skipf("this process already runs at nice %d", before)
+	}
+	lowered := min(before+2, maxNice)
+	origMain, origSet := onMainThread, setThreadNice
+	t.Cleanup(func() { onMainThread, setThreadNice = origMain, origSet })
 	outer := make(chan int, 1)
 	onMainThread = func() bool { outer <- syscall.Gettid(); return true }
+	type setCall struct{ tid, nice int }
+	var (
+		mu  sync.Mutex
+		set []setCall
+	)
+	setThreadNice = func(tid, nice int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		set = append(set, setCall{tid, nice})
+		return nil
+	}
 
-	var startTid, startNice int
+	var startTid int
 	niceErr, err := startLowered(2, func() error {
 		startTid = syscall.Gettid()
-		startNice, _ = threadNice(startTid)
 		return nil
 	})
 	if niceErr != nil || err != nil {
 		t.Fatalf("niceErr %v, err %v", niceErr, err)
 	}
-	held := <-outer
+	var held int
+	select {
+	case held = <-outer:
+	default:
+		t.Fatal("startLowered never asked whether it was on the main thread")
+	}
 	if startTid == held {
 		t.Fatalf("the start ran on the thread that took the main thread's path (%d)", held)
 	}
-	before := oneNice(t, os.Getpid())
-	if startNice != min(before+2, maxNice) {
-		t.Errorf("the start ran at nice %d, want %d", startNice, min(before+2, maxNice))
+	mu.Lock()
+	defer mu.Unlock()
+	want := []setCall{{startTid, lowered}}
+	if !slices.Equal(set, want) {
+		t.Errorf("priorities set %v, want only the start's thread %d lowered to nice %d (the held thread is %d)", set, startTid, lowered, held)
 	}
-	if n, err := threadNice(held); err == nil && n != before {
-		t.Errorf("the held thread %d is at nice %d after its path, want %d", held, n, before)
-	}
-	if after := oneNice(t, os.Getpid()); after != before {
-		t.Errorf("this process's threads moved from nice %d to %d", before, after)
+	// The thread the start ran on was locked and never unlocked, so the
+	// runtime ends it: a lowered thread left to the scheduler would run this
+	// process's other work at the lower priority. The main thread is the one
+	// exception, parked instead of ended, which is the case the fake above
+	// lets happen.
+	if startTid != os.Getpid() {
+		task := filepath.Join("/proc/self/task", strconv.Itoa(startTid))
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(task); errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("thread %d, where the start ran, is still there 2s after it: it went back to the scheduler instead of ending", startTid)
+			}
+		}
 	}
 }
