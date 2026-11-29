@@ -144,7 +144,7 @@ func TestPGFoldOfABaseWithItsKeyTyped(t *testing.T) {
 			dead, rows = append(dead, d), append(rows, r)
 		}
 		expect := stateSet(t, duck, pgdelta.TextStateSQL(base, dead, rows))
-		folded, total, err := pgFoldPairIntoFile(ctx, duck, base, dead, rows, filepath.Join(filepath.Dir(filepath.Dir(base)), "next", "public", "orders.parquet"), md)
+		folded, total, err := pgFoldPairIntoFile(ctx, duck, base, dead, rows, ordersKey, filepath.Join(filepath.Dir(filepath.Dir(base)), "next", "public", "orders.parquet"), md)
 		if err != nil {
 			t.Fatalf("fold of %s: %v", base, err)
 		}
