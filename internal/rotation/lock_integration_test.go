@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -219,52 +220,63 @@ func TestIntegrationRotationLock_otherIndexIsNotBlocked(t *testing.T) {
 	}
 }
 
-// The lock connection is killed mid-cycle: the cycle stops before its DROP
-// and before the drop record, in both branches.
-func TestIntegrationRotationLock_lostLockStopsBeforeTheDrop(t *testing.T) {
-	for _, archiving := range []bool{false, true} {
-		name := "drop-only"
-		if archiving {
-			name = "archiving"
+// killLockConn kills l's connection from db and waits until the server has
+// torn the session down and freed the lock: what a network cut or a KILL by
+// a DBA does to a rotation mid-cycle.
+func killLockConn(t *testing.T, db *sql.DB, l *Lock) {
+	t.Helper()
+	var id int64
+	if err := l.conn.QueryRowContext(context.Background(), "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+		t.Errorf("CONNECTION_ID: %v", err)
+		return
+	}
+	if _, err := db.Exec(fmt.Sprintf("KILL %d", id)); err != nil {
+		t.Errorf("KILL %d: %v", id, err)
+		return
+	}
+	for range 100 {
+		var holder sql.NullInt64
+		if err := db.QueryRow("SELECT IS_USED_LOCK(?)", l.name).Scan(&holder); err == nil && !holder.Valid {
+			return
 		}
-		t.Run(name, func(t *testing.T) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Error("the killed lock connection still holds the lock after 5 s")
+}
+
+// The lock connection is killed mid-cycle: the cycle stops before its DROP
+// and before the drop record, in each branch, and before its S3 upload.
+func TestIntegrationRotationLock_lostLockStopsBeforeTheDrop(t *testing.T) {
+	for _, mode := range []string{"drop-only", "archiving", "uploading"} {
+		t.Run(mode, func(t *testing.T) {
 			db, dbName, old := rotationTable(t)
 			oldName := indexer.PartitionName(old)
-			// One event in the old hour, so the archiving branch has a file
-			// to write and reaches its drop.
+			// One event in the old hour, so the archiving branches have a
+			// file to write and reach their upload and drop.
 			testutil.InsertEvent(t, db, "binlog.000001", 100, 200, old.Add(time.Minute).Format("2006-01-02 15:04:05"), nil,
 				"testdb", "orders", 1, "42", nil, nil, []byte(`{"id":42}`))
-			afterLock = func(ctx context.Context, l *Lock) {
-				var id int64
-				if err := l.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
-					t.Errorf("CONNECTION_ID: %v", err)
-					return
-				}
-				if _, err := db.Exec(fmt.Sprintf("KILL %d", id)); err != nil {
-					t.Errorf("KILL %d: %v", id, err)
-					return
-				}
-				// Until the server has torn the session down and freed the lock.
-				for range 100 {
-					var holder sql.NullInt64
-					if err := db.QueryRow("SELECT IS_USED_LOCK(?)", l.name).Scan(&holder); err == nil && !holder.Valid {
-						return
-					}
-					time.Sleep(50 * time.Millisecond)
-				}
-				t.Error("the killed lock connection still holds the lock after 5 s")
-			}
+			afterLock = func(_ context.Context, l *Lock) { killLockConn(t, db, l) }
 			t.Cleanup(func() { afterLock = nil })
 
 			opts := dropOnlyOptions()
-			if archiving {
+			var s3 *fakeS3
+			switch mode {
+			case "archiving":
 				opts.ArchiveDir, opts.BintrailID, opts.ArchiveCompression = t.TempDir(), "11111111-2222-3333-4444-555555555555", "zstd"
+			case "uploading":
+				s3 = installFakeS3(t)
+				opts.ArchiveDir, opts.BintrailID, opts.ArchiveCompression = t.TempDir(), "11111111-2222-3333-4444-555555555555", "zstd"
+				opts.ArchiveS3, opts.ArchiveS3Region = "s3://fake-bucket/prefix/", "us-east-1"
+				opts.Retry, opts.PruneLocalAfterUpload = true, true
 			}
 			res, err := Perform(context.Background(), db, dbName, opts)
 			if !errors.Is(err, ErrLockLost) {
 				t.Fatalf("err = %v (dropped %d), want ErrLockLost", err, res.Dropped)
 			}
 			t.Logf("stopped with: %v", err)
+			if s3 != nil && s3.uploads != 0 {
+				t.Errorf("%d upload(s) to S3 after the cycle lost its lock", s3.uploads)
+			}
 			if !strings.Contains(partitionList(t, db, dbName), oldName) {
 				t.Errorf("%s was dropped after the cycle lost its lock", oldName)
 			}
@@ -276,6 +288,42 @@ func TestIntegrationRotationLock_lostLockStopsBeforeTheDrop(t *testing.T) {
 				t.Errorf("a drop was recorded (dropped below %v) after the cycle lost its lock", h.DroppedBelow)
 			}
 		})
+	}
+}
+
+// Discarding a stale archive deletes a row and a file that, once the lock is
+// lost, may be another rotator's: it confirms the lock first and leaves both.
+func TestIntegrationRotationLock_lostLockKeepsTheArchiveOnDiscard(t *testing.T) {
+	db, dbName, old := rotationTable(t)
+	name := indexer.PartitionName(old)
+	const id = "11111111-2222-3333-4444-555555555555"
+	if err := indexer.EnsureArchiveStateSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustExec(t, db, "INSERT INTO archive_state (partition_name, bintrail_id, local_path, row_count) VALUES (?, ?, 'x', 1)", name, id)
+	outPath := filepath.Join(t.TempDir(), "events.parquet")
+	if err := os.WriteFile(outPath, []byte("another rotator's archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := AcquireLock(context.Background(), db, dbName, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	killLockConn(t, db, lock)
+
+	if err := discardStaleArchive(context.Background(), db, lock, name, id, outPath); !errors.Is(err, ErrLockLost) {
+		t.Fatalf("discard with a lost lock: err = %v, want ErrLockLost", err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM archive_state WHERE partition_name = ?", name).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Error("the archive_state row was deleted by a cycle that had lost its lock")
+	}
+	if _, err := os.Stat(outPath); err != nil {
+		t.Errorf("the archive file was removed by a cycle that had lost its lock: %v", err)
 	}
 }
 
