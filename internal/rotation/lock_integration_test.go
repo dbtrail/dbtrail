@@ -1,0 +1,308 @@
+//go:build integration
+
+package rotation
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/testutil"
+)
+
+// Edge cases of the cross-process rotation lock, written before the code:
+//   - two rotators of one index: the second changes nothing while the first
+//     holds the lock (drop-only and archiving alike, no staging file);
+//   - the built-in loop skips the cycle and counts one step left undone;
+//   - a one-shot command waits a bounded time, then names the holder;
+//   - the lock connection dies mid-cycle: no DROP and no drop record after;
+//   - the holder dies: MySQL frees the lock with its connection, and the next
+//     rotator gets it;
+//   - two indexes on one server do not wait for each other;
+//   - two sources (bintrail_ids) archiving into one index share the lock on
+//     purpose: the partitions they drop are the same table's.
+
+// holdRotationLock takes dbName's rotation lock on a connection of its own,
+// as another process would, and returns that connection's id and a func that
+// closes the connection (which frees the lock).
+func holdRotationLock(t *testing.T, db *sql.DB, dbName string) (int64, func()) {
+	t.Helper()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, id int64
+	if err := conn.QueryRowContext(context.Background(), "SELECT GET_LOCK(?, 0), CONNECTION_ID()", LockName(dbName)).Scan(&got, &id); err != nil {
+		t.Fatal(err)
+	}
+	if got != 1 {
+		t.Fatalf("GET_LOCK = %d, want the lock free at the start", got)
+	}
+	closed := false
+	end := func() {
+		if !closed {
+			closed = true
+			_ = conn.Close()
+		}
+	}
+	t.Cleanup(end)
+	return id, end
+}
+
+func dropOnlyOptions() Options {
+	return Options{RetainDur: 24 * time.Hour, RetainRaw: "24h", NoReplace: true, Format: "json"}
+}
+
+// pauseFirstCycle makes the first Perform that takes the lock stop right
+// after it, until the returned release func runs. holderID receives that
+// cycle's lock connection id.
+func pauseFirstCycle(t *testing.T) (holderID <-chan int64, release func()) {
+	t.Helper()
+	ids := make(chan int64, 1)
+	gate := make(chan struct{})
+	var calls atomic.Int32
+	afterLock = func(ctx context.Context, l *Lock) {
+		if calls.Add(1) != 1 {
+			return
+		}
+		var id int64
+		if err := l.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+			t.Errorf("CONNECTION_ID on the lock connection: %v", err)
+		}
+		ids <- id
+		<-gate
+	}
+	released := false
+	release = func() {
+		if !released {
+			released = true
+			close(gate)
+		}
+	}
+	t.Cleanup(func() { release(); afterLock = nil })
+	return ids, release
+}
+
+func filesUnder(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			out = append(out, p)
+		}
+		return nil
+	})
+	return out
+}
+
+// While one cycle holds the lock, a second cycle of the same index drops
+// nothing, archives nothing and writes no staging file: at once with no wait
+// (the loop's way), and after its bounded wait naming the holder (the
+// command's). Once the first one ends, the second one runs.
+func TestIntegrationRotationLock_secondCycleChangesNothing(t *testing.T) {
+	db, dbName, old := rotationTable(t)
+	oldName := indexer.PartitionName(old)
+	ids, release := pauseFirstCycle(t)
+
+	first := make(chan error, 1)
+	var firstRes Result
+	go func() {
+		var err error
+		firstRes, err = Perform(context.Background(), db, dbName, dropOnlyOptions())
+		first <- err
+	}()
+	var holder int64
+	select {
+	case holder = <-ids:
+	case err := <-first:
+		t.Fatalf("the first cycle ended before taking the lock: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first cycle did not take the lock within 10 s")
+	}
+	before := partitionList(t, db, dbName)
+
+	// The loop's way: one attempt.
+	_, err := Perform(context.Background(), db, dbName, dropOnlyOptions())
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("second drop-only cycle: err = %v, want ErrBusy", err)
+	}
+
+	// The command's way, archiving: a bounded wait, then the holder named.
+	archiveDir := t.TempDir()
+	opts := dropOnlyOptions()
+	opts.ArchiveDir, opts.BintrailID, opts.ArchiveCompression = archiveDir, "11111111-2222-3333-4444-555555555555", "zstd"
+	opts.LockWait = 1500 * time.Millisecond
+	start := time.Now()
+	_, err = Perform(context.Background(), db, dbName, opts)
+	took := time.Since(start)
+	var busy *BusyError
+	if !errors.As(err, &busy) {
+		t.Fatalf("second archiving cycle: err = %v, want a *BusyError", err)
+	}
+	t.Logf("refusal: %v", err)
+	if took < opts.LockWait {
+		t.Errorf("gave up after %s, before its wait of %s", took, opts.LockWait)
+	}
+	if busy.HolderID != holder {
+		t.Errorf("named holder %d, want the first cycle's lock connection %d", busy.HolderID, holder)
+	}
+	if !strings.Contains(err.Error(), "connection ") || busy.Waited < opts.LockWait {
+		t.Errorf("refusal %q does not name the holder or the wait", err)
+	}
+	if after := partitionList(t, db, dbName); after != before {
+		t.Errorf("partitions changed while another cycle held the lock: %s -> %s", before, after)
+	}
+	if f := filesUnder(t, archiveDir); len(f) != 0 {
+		t.Errorf("the refused cycle wrote %v", f)
+	}
+	var rows int
+	if err := db.QueryRow("SELECT COUNT(*) FROM archive_state").Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Errorf("archive_state has %d row(s) after a refused cycle", rows)
+	}
+
+	release()
+	if err := <-first; err != nil {
+		t.Fatalf("first cycle: %v", err)
+	}
+	if firstRes.Dropped != 1 || strings.Contains(partitionList(t, db, dbName), oldName) {
+		t.Errorf("first cycle dropped %d, partitions %s; want %s dropped", firstRes.Dropped, partitionList(t, db, dbName), oldName)
+	}
+	// Freed at the end of the cycle: the next one takes it at once.
+	if _, err := Perform(context.Background(), db, dbName, dropOnlyOptions()); err != nil {
+		t.Errorf("a cycle after the first one ended: %v", err)
+	}
+}
+
+// A lock held by a connection that dies is freed with it.
+func TestIntegrationRotationLock_holderDiesFreesIt(t *testing.T) {
+	db, dbName, old := rotationTable(t)
+	_, end := holdRotationLock(t, db, dbName)
+	if _, err := Perform(context.Background(), db, dbName, dropOnlyOptions()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("err = %v, want ErrBusy while another connection holds it", err)
+	}
+	end()
+	opts := dropOnlyOptions()
+	opts.LockWait = 5 * time.Second // the server tears the dead session down a moment later
+	res, err := Perform(context.Background(), db, dbName, opts)
+	if err != nil || res.Dropped != 1 {
+		t.Fatalf("after the holder's connection closed: dropped %d, err %v; want %s dropped", res.Dropped, err, indexer.PartitionName(old))
+	}
+}
+
+// Another index on the same server has its own lock.
+func TestIntegrationRotationLock_otherIndexIsNotBlocked(t *testing.T) {
+	db, dbName, _ := rotationTable(t)
+	db2, dbName2, _ := rotationTable(t)
+	holdRotationLock(t, db, dbName)
+	res, err := Perform(context.Background(), db2, dbName2, dropOnlyOptions())
+	if err != nil || res.Dropped != 1 {
+		t.Fatalf("index %s while %s's lock is held: dropped %d, err %v", dbName2, dbName, res.Dropped, err)
+	}
+}
+
+// The lock connection is killed mid-cycle: the cycle stops before its DROP
+// and before the drop record, in both branches.
+func TestIntegrationRotationLock_lostLockStopsBeforeTheDrop(t *testing.T) {
+	for _, archiving := range []bool{false, true} {
+		name := "drop-only"
+		if archiving {
+			name = "archiving"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, dbName, old := rotationTable(t)
+			oldName := indexer.PartitionName(old)
+			// One event in the old hour, so the archiving branch has a file
+			// to write and reaches its drop.
+			testutil.InsertEvent(t, db, "binlog.000001", 100, 200, old.Add(time.Minute).Format("2006-01-02 15:04:05"), nil,
+				"testdb", "orders", 1, "42", nil, nil, []byte(`{"id":42}`))
+			afterLock = func(ctx context.Context, l *Lock) {
+				var id int64
+				if err := l.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+					t.Errorf("CONNECTION_ID: %v", err)
+					return
+				}
+				if _, err := db.Exec(fmt.Sprintf("KILL %d", id)); err != nil {
+					t.Errorf("KILL %d: %v", id, err)
+					return
+				}
+				// Until the server has torn the session down and freed the lock.
+				for range 100 {
+					var holder sql.NullInt64
+					if err := db.QueryRow("SELECT IS_USED_LOCK(?)", l.name).Scan(&holder); err == nil && !holder.Valid {
+						return
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				t.Error("the killed lock connection still holds the lock after 5 s")
+			}
+			t.Cleanup(func() { afterLock = nil })
+
+			opts := dropOnlyOptions()
+			if archiving {
+				opts.ArchiveDir, opts.BintrailID, opts.ArchiveCompression = t.TempDir(), "11111111-2222-3333-4444-555555555555", "zstd"
+			}
+			res, err := Perform(context.Background(), db, dbName, opts)
+			if !errors.Is(err, ErrLockLost) {
+				t.Fatalf("err = %v (dropped %d), want ErrLockLost", err, res.Dropped)
+			}
+			t.Logf("stopped with: %v", err)
+			if !strings.Contains(partitionList(t, db, dbName), oldName) {
+				t.Errorf("%s was dropped after the cycle lost its lock", oldName)
+			}
+			h, err := indexer.ReadPartitionHistory(context.Background(), db, dbName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !h.DroppedBelow.IsZero() {
+				t.Errorf("a drop was recorded (dropped below %v) after the cycle lost its lock", h.DroppedBelow)
+			}
+		})
+	}
+}
+
+// The built-in loop finds the lock taken: it skips the cycle without a
+// failure, counts one step left undone, and rotates on the next one.
+func TestIntegrationRotationLock_loopSkipsTheCycle(t *testing.T) {
+	db, dbName, old := rotationTable(t)
+	oldName := indexer.PartitionName(old)
+	_, end := holdRotationLock(t, db, dbName)
+	s := Settings{Enabled: true, Retain: 24 * time.Hour, RetainRaw: "24h", Interval: time.Hour, AddFuture: 1, Explicit: true}
+	target := RotateTarget{DSN: testutil.IntegrationDSN(dbName)}
+
+	before := partitionList(t, db, dbName)
+	deferred, err := rotateOneIndex(context.Background(), target, s)
+	if err != nil || deferred != 1 {
+		t.Fatalf("loop cycle while the lock is held: deferred %d, err %v; want 1 deferred and no failure", deferred, err)
+	}
+	if after := partitionList(t, db, dbName); after != before {
+		t.Errorf("the skipped loop cycle changed partitions: %s -> %s", before, after)
+	}
+
+	end()
+	var dropped bool
+	for range 50 { // the server frees the lock a moment after the close
+		deferred, err = rotateOneIndex(context.Background(), target, s)
+		if err != nil {
+			t.Fatalf("loop cycle after the holder left: %v", err)
+		}
+		if !strings.Contains(partitionList(t, db, dbName), oldName) {
+			dropped = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !dropped {
+		t.Errorf("the loop never dropped %s once the lock was free", oldName)
+	}
+}

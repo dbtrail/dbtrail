@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/go-sql-driver/mysql"
 	"github.com/parquet-go/parquet-go"
 	"github.com/spf13/cobra"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/rotation"
 	"github.com/dbtrail/dbtrail/internal/storage"
 )
 
@@ -174,6 +176,10 @@ func init() {
 	archiveCmd.AddCommand(archiveReconcileCmd)
 }
 
+// reconcileLockWait is how long `archive reconcile --repair/--prune` waits
+// for a rotation of the same index to finish. A var so tests can shorten it.
+var reconcileLockWait = 2 * time.Minute
+
 func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 	if !cliutil.IsValidOutputFormat(arcFormat) {
 		return fmt.Errorf("invalid --format %q; must be text or json", arcFormat)
@@ -189,6 +195,33 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	ctx := cmd.Context()
+
+	// A repair or a prune writes archive_state, which rotation reads to
+	// decide what it may drop: it runs under the index's rotation lock, so
+	// no rotation runs between this scan and these writes. Taken BEFORE the
+	// scan: rows and files read while a rotation re-archived a partition
+	// would describe two different files. The dry run stays lock-free, so a
+	// cron monitor never waits on a rotation, nor makes one wait.
+	var db *sql.DB
+	if arcRepair || arcPrune {
+		cfg, err := mysql.ParseDSN(arcIndexDSN)
+		if err != nil {
+			return fmt.Errorf("invalid --index-dsn: %w", err)
+		}
+		if cfg.DBName == "" {
+			return fmt.Errorf("--index-dsn must include a database name (e.g. user:pass@tcp(host:3306)/binlog_index)")
+		}
+		db, err = config.Connect(arcIndexDSN)
+		if err != nil {
+			return fmt.Errorf("connect index database: %w", err)
+		}
+		defer db.Close()
+		lock, err := rotation.AcquireLock(ctx, db, cfg.DBName, reconcileLockWait)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
+	}
 
 	var files []archive.ScannedFile
 	if arcDir != "" {
@@ -206,11 +239,13 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 		files = append(files, remote...)
 	}
 
-	db, err := config.Connect(arcIndexDSN)
-	if err != nil {
-		return fmt.Errorf("connect index database: %w", err)
+	if db == nil {
+		db, err = config.Connect(arcIndexDSN)
+		if err != nil {
+			return fmt.Errorf("connect index database: %w", err)
+		}
+		defer db.Close()
 	}
-	defer db.Close()
 
 	// reconcile reads and writes archive_state columns this build knows about,
 	// so it migrates THAT TABLE first — the same rule the read paths adopted

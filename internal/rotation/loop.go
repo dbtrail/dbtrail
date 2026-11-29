@@ -466,6 +466,16 @@ func rotateOneIndex(ctx context.Context, t RotateTarget, s Settings) (int, error
 	}
 
 	res, err := Perform(ctx, db, cfg.DBName, loopOptions(retain, retainRaw, s, t, quietEmpty))
+	if errors.Is(err, ErrBusy) && ctx.Err() == nil {
+		// Another rotator is working on this index (an operator's rotate,
+		// an archive repair, another daemon): this cycle changes nothing
+		// and the next tick tries again. Counted as one step left undone,
+		// not as a healthy cycle: a holder that never lets go keeps the
+		// index from shrinking, and the escalation must see that.
+		slog.Warn("built-in rotation: another rotation of this index is running; skipping this cycle, the next one tries again",
+			"db", cfg.DBName, "detail", config.ScrubDSNText(err.Error(), dsn))
+		return 1, nil
+	}
 	if err != nil && ctx.Err() == nil {
 		slog.Warn("built-in rotation cycle failed",
 			"db", cfg.DBName, "error", config.ScrubDSNText(err.Error(), dsn))

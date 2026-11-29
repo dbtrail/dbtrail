@@ -278,7 +278,9 @@ Safety rules worth knowing:
   row during an `--archive-dir`-only run is reported as *unverified*, never
   pruned — and repair never touches the columns of a backend it didn't scan.
 - **Concurrency margin:** rows younger than `--prune-min-age` (default `1h`)
-  are never pruned; a concurrent `rotate` may still be mid-write.
+  are never pruned. A repair or prune waits for any rotation of the index to
+  finish (see "One Rotation at a Time"); the margin also covers a rotation
+  run by an older release that takes no lock.
 - **Empty scans prove nothing:** a scanned backend whose scan finds *zero*
   layout files anywhere looks identical whether the path was mistyped or the
   backend was legitimately emptied, so its rows are reported *unverified* and
@@ -797,6 +799,20 @@ An index created before this record existed carries none, and that absence is ho
 The exemption from the upgrade guard is about the history, not about the record: an index created empty and then FILLED with older history (`restore-index` rebuilding it from the archives, or `bintrail index` over months of old binlog files) holds partitions older than its own record, so the guard still refuses to drop them until you choose a retention. Setting `--rotate-retain` (or `BINTRAIL_ROTATE_RETAIN`, or the web interface's rotation settings) overrides the record everywhere; an unreadable record falls back to the same 30 days and logs why.
 
 If rotation makes no progress it should have — failing, deferring partitions to a stalled archiving flow, waiting on an S3 upload that does not complete, or any mix of these — for 3 consecutive cycles, the loop escalates to an explicit Error in the logs: the index is growing unbounded and needs attention. The explicit `bintrail rotate` command is unaffected by all of the above: it keeps its unguarded, operator-asked-for-it semantics.
+
+## One Rotation at a Time
+
+Everything that rotates an index takes the same lock first, so two of them never work on one index at once: the built-in loop of `bintrail up`, `bintrail-console watch` and `bintrail-pg stream`, `bintrail rotate` (one-shot or `--daemon`), and `bintrail archive reconcile` with `--repair` or `--prune`. Without it, two rotations could archive the same partition into the same staging file, or one could drop a partition against an S3 copy the other had just replaced with a smaller one.
+
+The lock covers one index database, whichever sources archive into it: a dropped partition belongs to the whole `binlog_events` table. Two index databases never wait for each other. It is a MySQL named lock (`GET_LOCK`), which needs no privilege. Its name is `bintrail_rotate_` followed by the first 40 hex characters of the SHA-256 of the lowercased database name, so an operator can find the holder with `SELECT IS_USED_LOCK('<name>')`. MySQL frees it when the holder's connection closes, so a rotation that crashes leaves nothing to clean up.
+
+When the lock is taken:
+
+- the **built-in loop** skips that index for this cycle, logs a warning, and tries again on its next tick. The skip counts as a step left undone, so a lock that is never released reaches the loop's escalation after 3 cycles;
+- **`bintrail rotate`** waits up to 2 minutes, then exits non-zero without changing anything. The message names the MySQL connection that holds the lock, and its user and host when your account can see that session in the process list. Under `--daemon` the cycle logs that error and the next one tries again;
+- **`archive reconcile --repair` / `--prune`** waits the same way. It takes the lock before it scans, so the files it reads and the rows it writes describe the same state; while it scans a large S3 archive, rotation of that index waits. A dry run (neither flag) takes no lock.
+
+A rotation checks that it still holds the lock before each `DROP PARTITION`, before discarding a stale archive, and before each S3 upload. If its lock connection died, it stops there with an error. A step already running when the connection dies, such as an upload, finishes.
 
 ## Automating Rotation
 
