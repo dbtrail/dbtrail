@@ -78,6 +78,43 @@ func TestDrain_aShutdownAfterTheAnswerCountsNoStatement(t *testing.T) {
 	}
 }
 
+// The shutdown read the answer's mark, and before it waited the loop gave
+// the session back and took it for the client's next statement: that one is
+// still counted.
+func TestDrain_aStatementTakenBeforeTheShutdownWaitsIsCounted(t *testing.T) {
+	defer func(h func()) { drainWaitHook = h }(drainWaitHook)
+	reached, resume := make(chan struct{}), make(chan struct{})
+	drainWaitHook = func() {
+		close(reached)
+		<-resume
+	}
+	be, srv := pipeBackend(t)
+	stats := &drainStats{}
+	d := newDrain(func() { _ = srv.Close() }, func(error) {}, stats, slog.New(slog.DiscardHandler))
+	d.enter()
+	d.answered()
+	go d.shutdown(be)
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shutdown never started waiting for the session the loop holds")
+	}
+	d.leave()
+	if !d.enter() {
+		t.Fatal("the loop could not take the session for the next statement")
+	}
+	close(resume)
+	d.leave()
+	select {
+	case <-d.ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shutdown did not end after the loop gave the session back")
+	}
+	if got := stats.waited.Load(); got != 1 {
+		t.Errorf("statements_finished = %d, want 1: the shutdown waited for the next statement", got)
+	}
+}
+
 // The next message clears what the last answer set: a statement running
 // after an earlier answer is counted when a shutdown waits for it.
 func TestDrain_theNextMessageIsNotTakenForAnswered(t *testing.T) {

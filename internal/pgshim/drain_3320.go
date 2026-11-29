@@ -105,6 +105,11 @@ type drain struct {
 	// the client's Sync) never sets it, so a shutdown that waits for one
 	// still counts a statement that finished.
 	replied atomic.Bool
+	// entered counts the messages the command loop took the session for. A
+	// shutdown that read replied set skips its count only if no message was
+	// taken in between: the loop can give the session back and take it for
+	// the client's next statement before the shutdown starts to wait.
+	entered atomic.Uint64
 	stop    func()                  // closes the connection
 	cut     context.CancelCauseFunc // stops the session's statements
 	stats   *drainStats
@@ -127,8 +132,10 @@ func (d *drain) enter() bool {
 		return true
 	}
 	// Cleared before gate is taken: a shutdown that finds gate held by
-	// this message must not read the previous answer's mark.
+	// this message must not read the previous answer's mark. Counted after
+	// the clear, so a shutdown that reads this count then reads the clear.
 	d.replied.Store(false)
+	d.entered.Add(1)
 	select {
 	case <-d.done:
 		return false
@@ -179,7 +186,12 @@ func (d *drain) shutdown(be *pgproto3.Backend) {
 		// Read as the shutdown begins: a statement that is still being
 		// answered now is one the grace waits for, whatever the loop has
 		// done by the time it gives the session back.
+		seq := d.entered.Load()
 		answeredBefore := d.replied.Load()
+		// counted says whether the wait is for a statement: one was still
+		// being answered as the shutdown began, or the loop took the
+		// session for another message since.
+		counted := func() bool { return !answeredBefore || d.entered.Load() != seq }
 		if hook := drainWaitHook; hook != nil {
 			hook()
 		}
@@ -187,7 +199,7 @@ func (d *drain) shutdown(be *pgproto3.Backend) {
 		select {
 		case d.gate <- struct{}{}:
 			t.Stop()
-			if !answeredBefore {
+			if counted() {
 				d.stats.waited.Add(1)
 			}
 		case <-t.C:
@@ -196,7 +208,7 @@ func (d *drain) shutdown(be *pgproto3.Backend) {
 			select {
 			case d.gate <- struct{}{}:
 				hard.Stop()
-				if !answeredBefore {
+				if counted() {
 					d.stats.stopped.Add(1)
 				}
 			case <-hard.C:
