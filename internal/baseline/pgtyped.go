@@ -796,11 +796,39 @@ func pgTypedText(kind pgTypedKind, scale int, v parquet.Value) string {
 // The rows, their order and the row groups are Writer's, so a file written
 // typed holds every row at the row number the text file of the same COPY
 // would (file_row_number, which a table delta names its rows by).
+//
+// In a file that stores columns typed, a text column is written with a
+// dictionary when its values repeat (pgDictionaryColumns), which the writer
+// tells from the table's first
+// pgDictionarySampleRows rows (or as many as fill pgDictionarySampleBytes):
+// it holds them until then, and opens the file after. The choice holds for
+// the whole file: a column whose values repeat in the first rows and not
+// later keeps its dictionary, which the Parquet library does not drop. Without a dictionary the Parquet library writes a string
+// DELTA_LENGTH_BYTE_ARRAY, and a read of the key columns (a fresh view's join
+// against its tail) spent most of its time decoding them; with one for a
+// column whose every value differs, the file came out nearly twice the size.
+// A file of text alone is written without, as before: the Parquet library
+// writes a column's dictionary indices uncompressed (in the second version
+// of its data pages, the only one the engine reads back with these
+// encodings), and with them that file came out larger than without.
 type PGWriter struct {
 	pw          *parquet.Writer
 	file        *os.File
 	cols        []pgWriterColumn
 	sourceOrder []int
+	// Until the file is opened (pw nil): the schema without the text
+	// columns' nodes, the rows held, each text column's values seen.
+	group     parquet.Group
+	opts      []parquet.WriterOption
+	held      []parquet.Row
+	heldBytes int
+	// distinct are a text column's values seen, nil once there are too
+	// many for a dictionary (overflow) and for a stored column; nonNull
+	// counts its values that are not NULL.
+	distinct []map[string]struct{}
+	overflow []bool
+	nonNull  []int
+	md       map[string]string
 }
 
 type pgWriterColumn struct {
@@ -809,6 +837,23 @@ type pgWriterColumn struct {
 	precision int
 	scale     int
 }
+
+// pgDictionarySampleRows is how many of a table's first rows decide which
+// text columns get a dictionary.
+const pgDictionarySampleRows = 100_000
+
+// pgDictionarySampleBytes bounds the text the sample holds: a table of wide
+// rows decides on fewer rows, and holds no more than this at a time.
+const pgDictionarySampleBytes = 64 << 20
+
+// pgHeldCellBytes is what a held value costs besides its bytes.
+const pgHeldCellBytes = 24
+
+// pgDictionaryMaxDistinct is the share of distinct values, among the values
+// sampled that are not NULL, above which a text column is written without a dictionary: one
+// that holds a value per row (a random code, a unique id) takes as much
+// space in the dictionary as without it, plus an index per row.
+const pgDictionaryMaxDistinct = 0.5
 
 // NewPGWriter creates the file at path for the columns names (the table's
 // order, as the rows give their values), storing typed's columns typed.
@@ -821,12 +866,13 @@ func NewPGWriter(path string, names []string, typed map[string]string, cfg Write
 	sorted, order := sortColumnsForParquet(cols)
 	group := make(parquet.Group, len(sorted))
 	wcols := make([]pgWriterColumn, len(sorted))
+	distinct := make([]map[string]struct{}, len(sorted))
 	used := 0
 	for i, c := range sorted {
 		wcols[i] = pgWriterColumn{name: c.Name}
 		as, ok := typed[c.Name]
 		if !ok {
-			group[c.Name] = parquet.Optional(parquet.String())
+			distinct[i] = map[string]struct{}{}
 			continue
 		}
 		used++
@@ -859,14 +905,65 @@ func NewPGWriter(path string, names []string, typed map[string]string, cfg Write
 	if err != nil {
 		return nil, fmt.Errorf("create parquet file: %w", err)
 	}
-	opts := []parquet.WriterOption{parquet.NewSchema("row", group), parquet.MaxRowsPerRowGroup(int64(cfg.RowGroupSize))}
+	opts := []parquet.WriterOption{parquet.MaxRowsPerRowGroup(int64(cfg.RowGroupSize))}
 	for k, v := range cfg.Metadata {
 		opts = append(opts, parquet.KeyValueMetadata(k, v))
 	}
 	if codec := resolveCodec(cfg.Compression); codec != nil {
 		opts = append(opts, parquet.Compression(codec))
 	}
-	return &PGWriter{pw: parquet.NewWriter(f, opts...), file: f, cols: wcols, sourceOrder: order}, nil
+	w := &PGWriter{file: f, cols: wcols, sourceOrder: order, group: group, opts: opts, distinct: distinct,
+		overflow: make([]bool, len(sorted)), nonNull: make([]int, len(sorted))}
+	hasText := slices.ContainsFunc(wcols, func(c pgWriterColumn) bool { return c.kind == 0 })
+	if len(typed) == 0 || !hasText {
+		// Every column text, which gets no dictionary, or none: nothing
+		// to sample.
+		w.overflow = slices.Repeat([]bool{true}, len(sorted))
+		if err := w.open(); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
+	return w, nil
+}
+
+// pgDictionaryColumns are the text columns, of the rows sampled, written
+// with a dictionary: each whose distinct values are at most
+// pgDictionaryMaxDistinct of its values that are not NULL (every one, with
+// none at all).
+func (w *PGWriter) pgDictionaryColumns() []bool {
+	out := make([]bool, len(w.cols))
+	for i, c := range w.cols {
+		out[i] = c.kind == 0 && !w.overflow[i] && float64(len(w.distinct[i])) <= pgDictionaryMaxDistinct*float64(max(w.nonNull[i], 1))
+	}
+	return out
+}
+
+// open decides the text columns' encoding from the rows held, opens the
+// file and writes them.
+func (w *PGWriter) open() error {
+	dict := w.pgDictionaryColumns()
+	for i, c := range w.cols {
+		if c.kind != 0 {
+			continue
+		}
+		if dict[i] {
+			w.group[c.name] = parquet.Optional(parquet.Encoded(parquet.String(), &parquet.RLEDictionary))
+		} else {
+			w.group[c.name] = parquet.Optional(parquet.String())
+		}
+	}
+	w.pw = parquet.NewWriter(w.file, append([]parquet.WriterOption{parquet.NewSchema("row", w.group)}, w.opts...)...)
+	for k, v := range w.md {
+		w.pw.SetKeyValueMetadata(k, v)
+	}
+	held := w.held
+	w.held, w.distinct, w.md, w.heldBytes = nil, nil, nil, 0
+	if len(held) == 0 {
+		return nil
+	}
+	_, err := w.pw.WriteRows(held)
+	return err
 }
 
 // WriteRow writes one row, its values in the table's order. A value of a
@@ -894,15 +991,66 @@ func (w *PGWriter) WriteRow(values []string, nulls []bool) error {
 		}
 		row[i] = v.Level(0, 1, i)
 	}
+	if w.pw == nil {
+		// What the row holds counts whatever the column: a value's cell
+		// and, for text, its bytes.
+		w.heldBytes += len(row) * pgHeldCellBytes
+		for i, d := range w.distinct {
+			if w.cols[i].kind != 0 || row[i].IsNull() {
+				continue
+			}
+			v := row[i].ByteArray()
+			w.heldBytes += len(v)
+			if d == nil {
+				continue
+			}
+			w.nonNull[i]++
+			w.heldBytes += len(v) // the copy the count keeps
+			d[string(v)] = struct{}{}
+			if float64(len(d)) > pgDictionaryMaxDistinct*pgDictionarySampleRows {
+				// More than any sample takes: no dictionary, and no
+				// more values kept to count.
+				w.distinct[i], w.overflow[i] = nil, true
+			}
+		}
+		w.held = append(w.held, row)
+		if len(w.held) < pgDictionarySampleRows && w.heldBytes < pgDictionarySampleBytes {
+			return nil
+		}
+		return w.open()
+	}
 	_, err := w.pw.WriteRows([]parquet.Row{row})
 	return err
 }
 
 // SetMetadata is Writer.SetMetadata.
-func (w *PGWriter) SetMetadata(key, value string) { w.pw.SetKeyValueMetadata(key, value) }
+func (w *PGWriter) SetMetadata(key, value string) {
+	if w.pw == nil {
+		if w.md == nil {
+			w.md = map[string]string{}
+		}
+		w.md[key] = value
+		return
+	}
+	w.pw.SetKeyValueMetadata(key, value)
+}
 
-// Close flushes and closes the file.
+// Abort closes the file without writing what it holds, for a file its
+// caller removes: the rows held are dropped, not encoded.
+func (w *PGWriter) Abort() {
+	w.held, w.distinct = nil, nil
+	w.file.Close()
+}
+
+// Close flushes and closes the file: a table of fewer rows than the sample
+// is written here.
 func (w *PGWriter) Close() error {
+	if w.pw == nil {
+		if err := w.open(); err != nil {
+			w.file.Close()
+			return fmt.Errorf("write parquet rows: %w", err)
+		}
+	}
 	if err := w.pw.Close(); err != nil {
 		w.file.Close()
 		return fmt.Errorf("close parquet writer: %w", err)

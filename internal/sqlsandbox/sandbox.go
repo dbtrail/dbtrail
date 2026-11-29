@@ -322,6 +322,16 @@ type Session struct {
 	// the join order by shape otherwise. A statement it cannot rewrite runs
 	// as it is. Result.ImpliedInFilters says how many were added. Off,
 	// nothing changes.
+	//
+	// Under the join check (JoinNDV) it also adds, after the check picks
+	// the order, the filter a join with a filtered small table implies on
+	// the large table it joins (semijoin.go): CH-benCHmark Q9 gets ol_i_id
+	// IN (SELECT i_id FROM item WHERE i_data LIKE '%bb'). In the copy's own
+	// order the filter joins the WHERE; in the order written (the check's,
+	// or KeepJoinOrder's) the large table is read through a subquery in its
+	// place of the FROM. The new
+	// text's plan is judged by the check, and a statement it cannot rewrite
+	// runs as it is. Result.SemijoinFilters says how many were added.
 	ImpliedInFilters bool
 	// RetryOutOfMemoryInWrittenOrder runs a statement that failed with the
 	// engine's out of memory error in the copy's own join order once more
@@ -567,6 +577,9 @@ type Result struct {
 	// ImpliedInFilters is how many filters Session.ImpliedInFilters added
 	// to the text that ran.
 	ImpliedInFilters int `json:"-"`
+	// SemijoinFilters is how many filters a join with a filtered small
+	// table implies were added to the text that ran (semijoin.go).
+	SemijoinFilters int `json:"-"`
 	// Note is a sentence the caller adds for the reader, set by the parent
 	// and never by the worker (#2210: the answer came from an earlier copy).
 	Note string `json:"-"`
@@ -2214,6 +2227,7 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 	}
 	logJoinOrderByShapeNote(out)
 	logImpliedInFilters(out)
+	logSemijoinFilters(out)
 	if out.Error != nil {
 		switch out.Error.Kind {
 		case errRefused:
@@ -2251,6 +2265,7 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 		}}
 	res.JoinOrderByShape = out.JoinOrderByShape
 	res.ImpliedInFilters = out.ImpliedInFilters
+	res.SemijoinFilters = out.SemijoinFilters
 	if out.JoinOrderByShape == JoinOrderByShapeConnected {
 		slog.Info("sql on the copy: a statement whose FROM is a list of tables ran with its tables in a connected order, picked by the shape of its FROM before it ran",
 			"order", out.JoinOrderTables)

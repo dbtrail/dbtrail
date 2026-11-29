@@ -1568,17 +1568,16 @@ mode): on a 16GB machine, set `--workers 2`.
 
 The threads of each statement are worked out from the machine unless
 `--threads` gives a number: the vCPUs this process may use shared among the
-statements that can run on the copy at once (`--workers` plus the one kept for
-short statements), rounded up, between 1 and 16. So with the default 4
-workers, 8 vCPUs give 2 threads each and 16 give 4; with `--workers 2`, 8
-vCPUs give 3. The vCPUs are what the Go runtime counts for the process
-(`GOMAXPROCS`): the CPUs it may run on and, in a container, its CPU limit,
+`--workers`, rounded up, between 1 and 16. The worker kept for short
+statements gets the same number. So with the default 4 workers, 8 vCPUs give
+2 threads each and 16 give 4; with `--workers 2`, 8 vCPUs give 4. The vCPUs are what the Go runtime counts for the
+process (`GOMAXPROCS`): the CPUs it may run on and, in a container, its CPU limit,
 rounded up and, on a machine with 2 CPUs or more, never below 2 (a limit of
 1 or 1.5 CPUs counts as 2); a `GOMAXPROCS` set in the environment is
 used as it is. It is worked out once, at start; the start-up lines say the
 number and where it came from. More threads let one statement use more
 memory: a large join that fits its `--sql-memory` at 2 threads may spill to
-disk, or fail, at 13 on a 64 vCPU machine; lower `--threads` or raise
+disk, or fail, at 16 on a 64 vCPU machine; lower `--threads` or raise
 `--sql-memory` for it.
 
 Why vCPUs and not cores, and why round up: the reports are CPU-bound, and a
@@ -1592,6 +1591,16 @@ of 4 on Graviton); on a full machine the reports together kept the same pace
 there, and on Intel with hyperthreads more threads finished more. The statements the router passes to your
 PostgreSQL are kept fast by the workers' lower CPU priority (below), not by
 leaving cores free.
+
+Why the worker kept for short statements is not counted: it is almost never
+busy, since what it runs reads one table, joins nothing and ends in
+milliseconds. Counting it gave a vCPU's worth to a worker that sat idle. With
+`--workers 2` on 8 vCPUs and two heavy reports running all the time, 3
+threads each kept 6 of the 8 vCPUs busy and left the machine about 30 % idle,
+and the median report took 4.7 s instead of 3.8 s with 4. When the kept
+worker does run beside the reports, the vCPUs are over-subscribed for a
+moment, by a quarter with the default 4 workers and up to twice with
+`--workers 1`; 12 threads on 8 vCPUs cost nothing measurable.
 
 Capture comes first on the cores. The compose service and the packaged
 systemd unit run this process at a lower CPU priority than capture
@@ -1623,7 +1632,7 @@ only), each worker competes as a group of its own and the step has no effect.
 | `--tls-cert` | `BINTRAIL_PG_ROUTER_TLS_CERT` | none: a certificate made up at start | The certificate (PEM, its chain after it) a client that asks for TLS gets. Requires `--tls-key` |
 | `--tls-key` | `BINTRAIL_PG_ROUTER_TLS_KEY` | none | Its private key (PEM, not encrypted with a passphrase) |
 | `--workers` | `BINTRAIL_PG_ROUTER_WORKERS` | 4 | How many statements run on the copy at once (1 to 16). The rest wait their turn. The copy has one worker more, kept for statements that read one table and join nothing, so it runs up to this plus 1 at once ([why](#the-copys-worker-for-short-statements)) |
-| `--threads` | `BINTRAIL_PG_ROUTER_THREADS` | `auto` | Threads each statement may use (1 to 16), or `auto`: the vCPUs over `--workers` plus 1, rounded up ([above](#sql-on-the-copy-from-psql)) |
+| `--threads` | `BINTRAIL_PG_ROUTER_THREADS` | `auto` | Threads each statement may use (1 to 16), or `auto`: the vCPUs over `--workers`, rounded up ([above](#sql-on-the-copy-from-psql)) |
 | `--sql-memory` | `BINTRAIL_CONSOLE_SQL_MEMORY` | 2GB, or the value saved in the web interface | Memory each statement may use |
 | `--max-connections` | `BINTRAIL_PG_ROUTER_MAX_CONNECTIONS` | 256 | Clients connected at once (1 to 1024). One more is refused with an error |
 | `--max-source-connections` | `BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS` | 16 | Connections to the servers' own PostgreSQL held at once, every server together (1 to 1024). A client holds one while a statement the source answers, its plan, or its transaction block runs there; past the limit the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused (`53300`) |
@@ -2489,6 +2498,32 @@ list, a `CASE`, `HAVING` or the `ON` of an outer join. Only the copy's text
 changes; the source, the client and the audit record keep the statement as
 written.
 
+**A large table joined to a filtered small one gets the filter the join
+implies.** When a statement of tables listed with commas joins a large table
+to a small one that a literal filters, for example `order_line` to `item`
+with `i_data LIKE '%bb'`, the copy runs it with
+`ol_i_id IN (SELECT i_id FROM item WHERE i_data LIKE '%bb')` added for the
+large table, so the large table is cut as it is read instead of at the last
+join. A table counts as small when the copy estimates it at 1% of the
+largest table's rows or less; the small tables the conditions join among
+themselves count as one group, with all their own conditions (Q21's
+`supplier` and `nation`). The filter is added only when both sides of the
+join are numbers and the group keeps at most half of the small table's
+rows. In the copy's own join order it is added to the `WHERE`; in the order
+written (the join check's, or one the port remembers for the shape) the
+large table is read through a subquery in its place of the `FROM`. It is
+added after the join check picks the order, and the check judges the new
+plan before it runs. On a frozen copy of 200 warehouses (DuckDB 1.5.6, 3
+threads) CH-benCHmark Q9 went from 14.1 to 6.9 s of CPU, Q5 from 14.4 to 9.4
+s and Q21 from 14.6 to 11.7 s, with the same answers. Left as it is: a
+statement with an explicit `JOIN`, a subquery in `FROM`, `WITH`, an `OR`
+among the conditions of its `WHERE`, `*`, a placeholder or `random()`; a
+join on text or dates; a small side whose filter holds a subquery. The
+filter computes the large table's side of the join on rows the join would
+not have reached, so an expression that fails on one of them (an integer
+overflow, a cast of text) makes the copy fail the statement, and the port
+sends it to the source, as for any statement the copy does not answer.
+
 **A statement that runs out of memory on the copy is tried once more in the
 order written.** When the copy's engine fails a statement with its
 `Out of Memory Error` in its own join order, the port runs it again on the
@@ -2918,8 +2953,14 @@ takes a second alone took 13 to 31 seconds under 30 connections.
   once) is a little smaller. To spend no more than before, give the router
   one worker less (`--workers`, `PG_ROUTER_WORKERS` in the compose `.env`):
   the copy then runs as many statements at once as before, one of them kept
-  for short statements, and the reports run one fewer at a time. There is no
-  setting that removes the extra worker.
+  for short statements, and the reports run one fewer at a time. With
+  `--threads auto`, fewer workers also means more threads each (the vCPUs
+  are shared among `--workers`), so set `--threads` too to keep the threads
+  as they were, for example `--threads 2` on 8 vCPUs. There is no setting
+  that removes the extra worker. With `--threads auto` the extra worker is
+  not counted when the vCPUs are shared, so while it runs beside the reports
+  there are more threads than vCPUs for a moment: a quarter more with the
+  default 4 workers, twice as many with `--workers 1`.
 - The port's own checks (a `SET` checked on the copy) and its reads of the
   copy's columns do not wait among the reports.
 
@@ -3077,6 +3118,32 @@ The reasons, with the MySQL port's names where they mean the same:
 
 Here `answers_the_same` counts the statements the copy answered: the ones it
 answers as PostgreSQL does and whose plan on the source is expensive.
+
+### When the PostgreSQL router stops
+
+When the router stops (an upgrade, `docker compose up -d` with a new image,
+`docker stop`), the PostgreSQL port ends its connections the way PostgreSQL
+does, with `FATAL 57P01 terminating connection due to administrator command`,
+so a driver or a pool sees the server going away on purpose rather than a
+broken network. A connection waiting for its next statement is told at once.
+A statement already running has 5 seconds to finish and is answered; one
+still running after that is stopped, on the copy or by a cancel request to
+your PostgreSQL, and answered with `57P01`. A connection whose login was not
+yet confirmed is closed, as before: it was never let in. The router logs one
+line with what it did:
+
+```text
+level=INFO msg="pgshim: the port shut down; its connections were told so (57P01)" connections=6 told=5 statements_finished=1 statements_stopped=0 closed_without_a_word=0 not_told_write_failed=0 closed_before_login=1 grace=5s
+```
+
+`told` counts the connections the `57P01` reached. `closed_without_a_word`
+counts statements that did not stop 2 seconds after they were told to, and
+`not_told_write_failed` connections the `57P01` could not be written to (the
+client had left, or read nothing for a second); either makes the line a
+warning, and the first is also logged on its own with the connection's
+user, database and address. The whole shutdown fits inside Docker's
+10-second stop. A pool in front of the port opens new connections once the
+router is back.
 
 ### When capture stops saving its state
 
@@ -3554,7 +3621,9 @@ the value itself instead of as text:
 
 The views read such a column with the same type and the same values as from
 text, so nothing changes in what a statement answers. The files are smaller
-and the reads faster. Every reader that needs PostgreSQL's text (recovery,
+and the reads faster. In such a file, a text column whose values repeat
+(the key's columns, often) is written with a dictionary, chosen from the
+table's first rows; a column with a value per row is not. Every reader that needs PostgreSQL's text (recovery,
 reconstruct, refreshes, a views file that follows later snapshots) gets
 exactly the text the value was written from.
 

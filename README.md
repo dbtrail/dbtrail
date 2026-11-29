@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgr
 psql "host=<dbtrail host> port=5433 dbname=shop user=app sslmode=require"
 ```
 
-[dbtrail.com/postgresql](https://www.dbtrail.com/postgresql/) · [Get started with PostgreSQL](https://www.dbtrail.com/docs/postgres/)
+[dbtrail.com/postgresql](https://www.dbtrail.com/postgresql/) · [Get started with PostgreSQL](https://www.dbtrail.com/docs/postgresql/quickstart/)
 
 ## MySQL and MariaDB
 

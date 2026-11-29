@@ -6,26 +6,40 @@ import (
 	"testing"
 )
 
-// #3321: with --threads auto, the vCPUs shared among the statements that can
-// run at once (workers plus the one kept for short statements), rounded up.
+// #3321: with --threads auto, the vCPUs shared among the --workers, rounded
+// up. The worker kept for short statements is not counted: it gets as many
+// threads as the others.
 func TestPGAutoThreads(t *testing.T) {
-	for _, c := range []struct{ vcpus, slots, want int }{
-		{8, 5, 2},   // the defaults on the recommended machine: 2, as before
-		{8, 3, 3},   // --workers 2 on 8 vCPUs, the boards' shape
-		{16, 5, 4},  // 16 vCPUs, default workers
-		{16, 3, 6},  // 16 vCPUs, --workers 2: the measured best on c7i.4xlarge
-		{4, 2, 2},   // --workers 1 on 4 vCPUs
-		{2, 3, 1},   // a CPU limit of 1.5, which GOMAXPROCS rounds up to 2
-		{1, 5, 1},   // one vCPU
-		{2, 17, 1},  // more statements at once than vCPUs: one thread each
-		{64, 2, 16}, // never past --threads' own ceiling
+	for _, c := range []struct{ vcpus, workers, want int }{
+		{8, 4, 2},   // the defaults on the recommended machine: 2, as before
+		{8, 2, 4},   // --workers 2 on 8 vCPUs, the boards' shape: 4, not 3
+		{16, 4, 4},  // 16 vCPUs, default workers
+		{16, 2, 8},  // 16 vCPUs, --workers 2
+		{5, 4, 2},   // a division that is not even rounds up
+		{4, 4, 1},   // as many workers as vCPUs: one thread each
+		{8, 1, 8},   // one worker gets every vCPU
+		{4, 1, 4},   // one worker on 4 vCPUs
+		{1, 1, 1},   // one vCPU, one worker
+		{1, 4, 1},   // one vCPU
+		{2, 4, 1},   // a CPU limit of 1.5, which GOMAXPROCS rounds up to 2
+		{2, 16, 1},  // more workers than vCPUs: one thread each
+		{3, 16, 1},  // more workers than vCPUs, an odd count
+		{32, 2, 16}, // exactly the ceiling
+		{64, 1, 16}, // never past --threads' own ceiling
+		{64, 4, 16}, // 64 vCPUs, default workers
 		{0, 0, 1},   // nothing known: one thread, never zero
 	} {
-		if got := pgAutoThreads(c.vcpus, c.slots); got != c.want {
-			t.Errorf("pgAutoThreads(%d vCPUs, %d at once) = %d, want %d", c.vcpus, c.slots, got, c.want)
+		got := pgAutoThreads(c.vcpus, c.workers)
+		if got != c.want {
+			t.Errorf("pgAutoThreads(%d vCPUs, %d workers) = %d, want %d", c.vcpus, c.workers, got, c.want)
 		}
-		if got := pgAutoThreads(c.vcpus, c.slots); c.vcpus >= c.slots && c.slots > 0 && got*c.slots < c.vcpus && got < maxPGRouterThreads {
-			t.Errorf("%d vCPUs, %d at once: %d threads each leave vCPUs idle", c.vcpus, c.slots, got)
+		// The rule itself: below the ceiling, the workers' threads cover
+		// every vCPU, and they never pass the vCPUs by a whole worker's worth.
+		if c.vcpus > 0 && c.workers > 0 && got < maxPGRouterThreads && got*c.workers < c.vcpus {
+			t.Errorf("%d vCPUs, %d workers: %d threads each leave vCPUs idle", c.vcpus, c.workers, got)
+		}
+		if c.vcpus > 0 && c.workers > 0 && got > 1 && (got-1)*c.workers >= c.vcpus {
+			t.Errorf("%d vCPUs, %d workers: %d threads each, one fewer would still fill them", c.vcpus, c.workers, got)
 		}
 	}
 }
@@ -51,19 +65,23 @@ func TestPGRouterThreadsFrom(t *testing.T) {
 	}{
 		{"auto", false, "", 4, 2, true, ""},
 		{"auto", false, "   ", 4, 2, true, ""},
-		{"auto", false, "auto", 2, 3, true, ""},
-		{"auto", false, " AUTO ", 2, 3, true, ""},
+		{"auto", false, "auto", 2, 4, true, ""},
+		{"auto", false, " AUTO ", 2, 4, true, ""},
+		{"auto", false, "auto", 1, 8, true, ""},  // one worker takes every vCPU
+		{"auto", false, "auto", 16, 1, true, ""}, // more workers than vCPUs
 		{"auto", false, "4", 1, 4, false, ""},
 		{"auto", false, " 4 ", 2, 4, false, ""},
 		{"auto", false, "1", 16, 1, false, ""},
 		{"3", true, "5", 2, 3, false, ""},
-		{"auto", true, "5", 2, 3, true, ""},
+		{"auto", true, "5", 2, 4, true, ""},
 		{"16", true, "", 4, 16, false, ""},
+		{"16", true, "", 1, 16, false, ""}, // a set number is not cut to the vCPUs
+		{"auto", false, "12", 2, 12, false, ""}, // nor raised or lowered from what auto would give
 		{"010", true, "", 4, 8, false, ""}, // the flag reads as Go's integer flags always did
 		{"0x4", true, "", 4, 4, false, ""},
 		{"auto", false, "010", 4, 10, false, ""}, // the variable, in base 10 as before
 		{"", true, "", 4, 2, true, ""},
-		{" ", true, "", 2, 3, true, ""},
+		{" ", true, "", 2, 4, true, ""},
 		{"auto", false, "0", 4, 0, false, "BINTRAIL_PG_ROUTER_THREADS must be between 1 and 16, or auto"},
 		{"auto", false, "17", 4, 0, false, "BINTRAIL_PG_ROUTER_THREADS must be between 1 and 16, or auto"},
 		{"auto", false, "many", 4, 0, false, `BINTRAIL_PG_ROUTER_THREADS="many" is not a whole number or auto`},
@@ -72,8 +90,10 @@ func TestPGRouterThreadsFrom(t *testing.T) {
 		{"lots", true, "", 4, 0, false, `--threads "lots" is not a whole number or auto`},
 	} {
 		t.Setenv("BINTRAIL_PG_ROUTER_THREADS", c.env)
-		got, vcpus, err := pgRouterThreadsFrom(c.flag, c.changed, "BINTRAIL_PG_ROUTER_THREADS", c.workers)
-		auto := vcpus > 0
+		got, vcpus, auto, err := pgRouterThreadsFrom(c.flag, c.changed, "BINTRAIL_PG_ROUTER_THREADS", c.workers)
+		if auto != (vcpus > 0) {
+			t.Errorf("%+v: auto %v with %d vCPUs counted", c, auto, vcpus)
+		}
 		if auto && vcpus != 8 {
 			t.Errorf("%+v: auto from %d vCPUs, want the 8 counted", c, vcpus)
 		}
@@ -96,9 +116,19 @@ func TestPGRouterSettings_threadsAutoByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := pgAutoThreads(runtime.GOMAXPROCS(0), pgCopySlots(st.Workers))
+	// Only the wiring: the process's own GOMAXPROCS reaches the rule, which
+	// the tests above pin with numbers written out.
+	want := pgAutoThreads(runtime.GOMAXPROCS(0), st.Workers)
 	if !st.ThreadsAuto || st.Threads != want || st.ThreadsVCPUs != runtime.GOMAXPROCS(0) {
 		t.Fatalf("default threads: %+v, want auto %d", st, want)
+	}
+	t.Logf("GOMAXPROCS %d, %d workers: %s", runtime.GOMAXPROCS(0), st.Workers, pgRouterThreadsWords(st))
+	// The divisor is --workers, not --workers + 1: on 8 vCPUs with 2 workers
+	// the two give 4 and 3.
+	setVCPUs(t, 8)
+	st, err = pgRouterSettingsFrom(pgRouterTestCmd(t, "--workers", "2"))
+	if err != nil || !st.ThreadsAuto || st.Threads != 4 {
+		t.Fatalf("8 vCPUs, --workers 2: %+v, %v, want 4 threads", st, err)
 	}
 	st, err = pgRouterSettingsFrom(pgRouterTestCmd(t, "--threads", "4", "--workers", "1"))
 	if err != nil || st.ThreadsAuto || st.Threads != 4 || st.Workers != 1 {
@@ -106,36 +136,64 @@ func TestPGRouterSettings_threadsAutoByDefault(t *testing.T) {
 	}
 }
 
+// A GOMAXPROCS the operator gave the process is the vCPU count auto divides,
+// read through the runtime as in production (not the test's stub), and the
+// start-up words name it.
+func TestPGRouterSettings_threadsFromOperatorGOMAXPROCS(t *testing.T) {
+	clearPGRouterEnv(t)
+	prev := runtime.GOMAXPROCS(6)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	t.Setenv("GOMAXPROCS", "6")
+	st, err := pgRouterSettingsFrom(pgRouterTestCmd(t, "--workers", "2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ThreadsAuto || st.ThreadsVCPUs != 6 || st.Threads != 3 {
+		t.Fatalf("GOMAXPROCS=6, --workers 2: %+v, want 3 threads from 6", st)
+	}
+	if w := pgRouterThreadsWords(st); w != "3 threads (auto at start: GOMAXPROCS=6 over 2 workers; the one kept for short statements uses as many)" {
+		t.Errorf("words: %q", w)
+	}
+	// A number set beside it is still used as it is.
+	st, err = pgRouterSettingsFrom(pgRouterTestCmd(t, "--workers", "2", "--threads", "5"))
+	if err != nil || st.ThreadsAuto || st.Threads != 5 {
+		t.Fatalf("GOMAXPROCS=6, --threads 5: %+v, %v", st, err)
+	}
+}
+
 // The start-up lines say whether the threads were worked out and from what.
 func TestPGRouterThreadsWords(t *testing.T) {
 	t.Setenv("GOMAXPROCS", "")
-	auto := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 3, ThreadsAuto: true, ThreadsVCPUs: 8})
-	if auto != "3 threads (auto at start: 8 vCPUs over 3 statements at once, the workers and the one kept for short statements)" {
+	auto := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 4, ThreadsAuto: true, ThreadsVCPUs: 8})
+	if auto != "4 threads (auto at start: 8 vCPUs over 2 workers; the one kept for short statements uses as many)" {
 		t.Errorf("auto: %q", auto)
 	}
-	if capped := pgRouterThreadsWords(pgRouterSettings{Workers: 1, Threads: 16, ThreadsAuto: true, ThreadsVCPUs: 64}); capped != "16 threads (auto at start: 64 vCPUs over 2 statements at once, the workers and the one kept for short statements, at most 16)" {
+	if capped := pgRouterThreadsWords(pgRouterSettings{Workers: 1, Threads: 16, ThreadsAuto: true, ThreadsVCPUs: 64}); capped != "16 threads (auto at start: 64 vCPUs over 1 worker, at most 16; the one kept for short statements uses as many)" {
 		t.Errorf("capped: %q", capped)
 	}
-	if exact := pgRouterThreadsWords(pgRouterSettings{Workers: 1, Threads: 16, ThreadsAuto: true, ThreadsVCPUs: 32}); strings.Contains(exact, "at most") {
+	if exact := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 16, ThreadsAuto: true, ThreadsVCPUs: 32}); strings.Contains(exact, "at most") {
 		t.Errorf("32 vCPUs over 2 is 16 exactly, not cut: %q", exact)
 	}
+	if over := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 16, ThreadsAuto: true, ThreadsVCPUs: 33}); !strings.Contains(over, "at most 16") {
+		t.Errorf("33 vCPUs over 2 is 17, cut: %q", over)
+	}
 	t.Setenv("GOMAXPROCS", "6")
-	if g := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 2, ThreadsAuto: true, ThreadsVCPUs: 6}); !strings.Contains(g, "GOMAXPROCS=6 over 3 statements") {
+	if g := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 3, ThreadsAuto: true, ThreadsVCPUs: 6}); !strings.Contains(g, "GOMAXPROCS=6 over 2 workers") {
 		t.Errorf("GOMAXPROCS from the environment: %q", g)
 	}
 	t.Setenv("GOMAXPROCS", "abc")
-	if g := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 3, ThreadsAuto: true, ThreadsVCPUs: 8}); strings.Contains(g, "GOMAXPROCS") {
+	if g := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 4, ThreadsAuto: true, ThreadsVCPUs: 8}); strings.Contains(g, "GOMAXPROCS") {
 		t.Errorf("a GOMAXPROCS Go ignored is named: %q", g)
 	}
 	t.Setenv("GOMAXPROCS", "")
-	if one := pgRouterThreadsWords(pgRouterSettings{Workers: 4, Threads: 1, ThreadsAuto: true, ThreadsVCPUs: 1}); !strings.Contains(one, "1 vCPU over") {
+	if one := pgRouterThreadsWords(pgRouterSettings{Workers: 4, Threads: 1, ThreadsAuto: true, ThreadsVCPUs: 1}); one != "1 thread (auto at start: 1 vCPU over 4 workers; the one kept for short statements uses as many)" {
 		t.Errorf("one vCPU: %q", one)
 	}
 	if set := pgRouterThreadsWords(pgRouterSettings{Workers: 2, Threads: 4}); set != "4 threads" {
 		t.Errorf("set: %q", set)
 	}
-	out := pgRouterStartupLines(pgRouterSettings{Listen: "127.0.0.1:5433", Workers: 2, Threads: 3, ThreadsAuto: true, ThreadsVCPUs: 8, MaxConns: 16}, "2GB", "the default", nil, 1, true)
-	if !strings.Contains(out, "3 threads (auto at start: 8 vCPUs over 3 statements at once") || !strings.Contains(out, "while --threads is auto") {
+	out := pgRouterStartupLines(pgRouterSettings{Listen: "127.0.0.1:5433", Workers: 2, Threads: 4, ThreadsAuto: true, ThreadsVCPUs: 8, MaxConns: 16}, "2GB", "the default", nil, 1, true)
+	if !strings.Contains(out, "4 threads (auto at start: 8 vCPUs over 2 workers;") || !strings.Contains(out, "while --threads is auto") {
 		t.Errorf("the start-up lines do not say how the threads were set:\n%s", out)
 	}
 }

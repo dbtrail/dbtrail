@@ -123,7 +123,14 @@ func Serve(ctx context.Context, ln net.Listener, cfg Config) error {
 	cancels := newCancelRegistry()
 
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	// What the shutdown told the connections, logged once they all ended.
+	drained := &drainStats{}
+	defer func() {
+		wg.Wait()
+		if ctx.Err() != nil {
+			drained.log(logger)
+		}
+	}()
 
 	var sem chan struct{}
 	if cfg.MaxConns > 0 {
@@ -185,7 +192,7 @@ func Serve(ctx context.Context, ln net.Listener, cfg Config) error {
 					<-sem
 				}
 			}()
-			handleConn(ctx, c, cfg, pt, cancels, logger, place)
+			handleConn(ctx, c, cfg, pt, cancels, logger, place, drained)
 		}(conn)
 	}
 }
@@ -242,9 +249,9 @@ func nextBackoff(cur time.Duration) time.Duration {
 
 // handleConn runs one connection: startup negotiation (TLS when the port has
 // it), the SCRAM login, then the command loop over its own shim.Handler.
-func handleConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, cancels *cancelRegistry, logger *slog.Logger, place *connPlace) {
+func handleConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, cancels *cancelRegistry, logger *slog.Logger, place *connPlace, drained *drainStats) {
 	if cfg.Login != nil {
-		handleLoginConn(ctx, c, cfg, pt, cancels, logger, place)
+		handleLoginConn(ctx, c, cfg, pt, cancels, logger, place, drained)
 		return
 	}
 	defer c.Close()
@@ -362,16 +369,24 @@ func commandLoop(be *pgproto3.Backend, sess *session) {
 	// The connection to the source, if one was opened, ends with the
 	// client's (forward.go).
 	defer sess.closeSource()
+	// The session is the loop's while it handles a message, the port's
+	// shutdown's while it speaks (drain_3320.go).
+	defer sess.drain.leave()
 	for {
+		sess.drain.leave()
 		msg, rerr := be.Receive()
 		if rerr != nil {
 			var big *pgproto3.ExceededMaxBodyLenErr
-			if errors.As(rerr, &big) {
+			if errors.As(rerr, &big) && sess.drain.enter() {
 				// Said before the connection closes, not cut without a word:
-				// the rest of the message cannot be read past.
+				// the rest of the message cannot be read past. Under the
+				// session's gate, so it never crosses the shutdown's 57P01.
 				sendFatal(be, "54000", fmt.Sprintf("a message of %d bytes is larger than the %d MB this port takes in one statement; send a shorter one", big.ActualBodyLen, maxStatementMessage>>20))
 			}
 			return // client disconnect / read error
+		}
+		if !sess.drain.enter() {
+			return // the port is shutting down and told the client so
 		}
 		// A connection to the source kept since the last answer is the
 		// session's again before anything of this message is done

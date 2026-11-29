@@ -1184,6 +1184,9 @@ func stoppedError(ctx context.Context) *pgErr {
 		return &pgErr{"57014", errCanceledByUser.Error()}
 	case errors.Is(cause, errStatementTimeout):
 		return &pgErr{"57014", errStatementTimeout.Error()}
+	case errors.Is(cause, errAdminShutdown):
+		// The port is shutting down and stopped the statement (#3320).
+		return &pgErr{"57P01", errAdminShutdown.Error()}
 	}
 	return nil
 }

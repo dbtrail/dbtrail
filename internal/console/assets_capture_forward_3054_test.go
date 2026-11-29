@@ -423,8 +423,8 @@ const look = (f) => ({ box: on(f, "forward_capture"), ticked: !!f.elements.forwa
 		t.Errorf("the hint of a server that hides tables reads %q", got.HintHides)
 	}
 	wantLinks := []string{
-		"https://dbtrail.com/docs/guides/query-with-a-postgres-client/#with-the-user-dbtrail-already-connects-with | Read more: what the box changes",
-		"https://dbtrail.com/docs/guides/query-with-a-postgres-client/#with-a-forwarding-user-of-its-own | Read more: a forwarding user of its own",
+		"https://dbtrail.com/docs/postgresql/forwarding/#with-the-user-dbtrail-already-connects-with | Read more: what the box changes",
+		"https://dbtrail.com/docs/postgresql/forwarding/#with-a-forwarding-user-of-its-own | Read more: a forwarding user of its own",
 	}
 	if !reflect.DeepEqual(got.Links, wantLinks) {
 		t.Errorf("the form's links = %q\nwant %q", got.Links, wantLinks)

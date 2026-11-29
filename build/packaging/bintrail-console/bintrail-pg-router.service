@@ -41,7 +41,7 @@ Delegate=yes
 # It only matters while the machine's cores are all busy.
 CPUWeight=25
 # Unless told otherwise: four statements at once, each with this machine's
-# vCPUs shared among the five that can run (BINTRAIL_PG_ROUTER_WORKERS and
+# vCPUs shared among the four, rounded up (BINTRAIL_PG_ROUTER_WORKERS and
 # BINTRAIL_PG_ROUTER_THREADS in the settings file). A CPUQuota counts as the
 # vCPUs: 400% gives each statement 1 thread unless the threads are set. For a
 # ceiling on the whole service, `systemctl edit bintrail-pg-router` and set,

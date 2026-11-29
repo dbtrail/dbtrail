@@ -423,7 +423,7 @@ func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.
 			for _, s := range []string{
 				"dbtrail server add --help shows the SQL",
 				"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <db> --publication <name>\nIt then asks once whether the PostgreSQL port may forward with that user, read-only and only to the copy's tables (Enter is yes).\n",
-				"https://www.dbtrail.com/docs/postgres/",
+				"https://www.dbtrail.com/docs/postgresql/quickstart/",
 				"SELECT on your tables",
 				`sudo ln -s "` + r.dir + `/dbtrail" /usr/local/bin/dbtrail`,
 				"ssh -L " + port + ":127.0.0.1:" + port + " <user>@",
@@ -454,7 +454,7 @@ func TestInstaller_withoutTheDbtrailCommandStillInstalls(t *testing.T) {
 	if strings.Contains(r.out, "/dbtrail server add") || strings.Contains(r.out, "./dbtrail user") || strings.Contains(r.out, "ln -s") {
 		t.Errorf("the end text shows commands that are not there:\n%s", r.out)
 	}
-	if !strings.Contains(r.out, "https://www.dbtrail.com/docs/postgres/") {
+	if !strings.Contains(r.out, "https://www.dbtrail.com/docs/postgresql/quickstart/") {
 		t.Errorf("without the command, the end text no longer names the PostgreSQL page:\n%s", r.out)
 	}
 	if !strings.Contains(r.out, "bintrail-console user set-password") {
