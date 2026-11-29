@@ -416,12 +416,15 @@ func insertAction(k key, local, s3f *ScannedFile) (Action, string) {
 // Backends NOT scanned this run are never touched.
 func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOptions) (Action, bool, string) {
 	a := Action{Kind: ActionUpdate, PartitionName: k.partition, BintrailID: k.bintrailID}
+	// Both witnesses when both exist: the rows are read after the scans, so
+	// a rotate that archives the partition again while S3 is being listed
+	// leaves a local scan of the earlier file and a row of the new one.
 	var withheld string
 	if opts.ScannedS3 && s3f != nil {
-		switch {
-		case local != nil:
+		if local != nil {
 			withheld = s3ObjectMismatch(local.SizeBytes, local.RowCount, s3f)
-		case row.FileSizeBytes.Valid && row.FileSizeBytes.Int64 > 0:
+		}
+		if withheld == "" && row.FileSizeBytes.Valid && row.FileSizeBytes.Int64 > 0 {
 			withheld = s3ObjectMismatch(row.FileSizeBytes.Int64, row.RowCount, s3f)
 		}
 	}

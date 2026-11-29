@@ -132,6 +132,18 @@ func TestDiffWithholdsStampFromAnotherFilesObject(t *testing.T) {
 		}
 	})
 
+	t.Run("re-archived during the S3 listing: the local scan saw the earlier file, the row the new one", func(t *testing.T) {
+		earlierLocal := localFile(part, id, path, 100, 1)
+		earlierLocal.ColumnSet = "cs"
+		rep := Diff([]ScannedFile{earlierLocal, oldObject()}, []StateRow{rearchived()}, bothScanned())
+		if _, ok := stampChange(rep); ok {
+			t.Fatalf("stamped an object the row says is not its file: %+v", rep.Actions)
+		}
+		if withheldReason(rep) == "" {
+			t.Errorf("the withheld stamp must be reported: %+v", rep.Actions)
+		}
+	})
+
 	t.Run("deep: same size, the footers disagree on the rows", func(t *testing.T) {
 		obj := oldObject()
 		obj.SizeBytes = 200
