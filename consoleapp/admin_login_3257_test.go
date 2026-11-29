@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/shim"
 )
 
 func TestCheckConsoleURL(t *testing.T) {
@@ -345,7 +347,7 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 		if !errors.As(err, &me) {
 			return fmt.Sprintf("not a MySQL error: %v", err)
 		}
-		return fmt.Sprintf("%d %s", me.Number, strings.ReplaceAll(me.Message, "'"+user+"'", "'U'"))
+		return fmt.Sprintf("%d %s", me.Number, regexp.MustCompile(`@'[^']*'`).ReplaceAllString(strings.ReplaceAll(me.Message, "'"+user+"'", "'U'"), "@'H'"))
 	}
 	for _, tlsParam := range []string{"skip-verify", "false"} {
 		bad := norm("admin", open("admin", "Wr0ng-1", tlsParam).Ping())
@@ -443,7 +445,53 @@ func TestAdminLoginLimitParallel(t *testing.T) {
 	if got := run(40, func(int) string { return "10.1.0.1" }); got != adminLoginFailures {
 		t.Errorf("40 parallel logins from one address reached the console %d times, want %d", got, adminLoginFailures)
 	}
-	if got := run(100, func(i int) string { return fmt.Sprintf("10.2.%d.%d", i/250, i%250+1) }); got != adminLoginGlobal {
-		t.Errorf("100 parallel logins from 100 addresses reached the console %d times, want the router's cap %d", got, adminLoginGlobal)
+	// From many addresses nothing is refused before the console: the router
+	// only slows them down, so nobody can keep the real admin out this way.
+	if got := run(100, func(i int) string { return fmt.Sprintf("10.2.%d.%d", i/250, i%250+1) }); got != 100 {
+		t.Errorf("100 parallel logins from 100 addresses reached the console %d times, want every one", got)
+	}
+}
+
+// TestAdminNotLockedOut (security review of #3257): good logins give their
+// attempt back, and failures from other addresses (decoys, wrong passwords)
+// slow the admin down without keeping them out.
+func TestAdminNotLockedOut(t *testing.T) {
+	const pw = "s3cret-Adm1n"
+	fc := &fakeConsole{}
+	ts := httptest.NewServer(fc.handler(pw))
+	defer ts.Close()
+	a := newAdminLogin(nil, ts.URL)
+	for i := 0; i < 20; i++ {
+		if _, err := a.verify(tcpAddr("10.9.0.1"), "admin", pw); err != nil {
+			t.Fatalf("good login %d in a row: %v", i+1, err)
+		}
+	}
+	prev := shim.DecoyDelay
+	shim.DecoyDelay = 0
+	defer func() { shim.DecoyDelay = prev }()
+	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, "x", "h", "YES")
+	var wg sync.WaitGroup
+	for i := 0; i < 1000; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = a.decoyFail(tcpAddr(fmt.Sprintf("10.8.%d.%d", i/200, i%200+1)), "ghost", denied)
+		}(i)
+	}
+	wg.Wait()
+	start := time.Now()
+	if _, err := a.verify(tcpAddr("10.9.0.1"), "admin", pw); err != nil {
+		t.Fatalf("after 1000 decoys from other addresses the admin cannot log in: %v", err)
+	}
+	if d := time.Since(start); d > adminLoginMaxDelay+2*time.Second {
+		t.Errorf("the admin waited %s, past the router's longest delay %s", d, adminLoginMaxDelay)
+	}
+	// The console not answering is not a failure of the admin's.
+	ts.Close()
+	for i := 0; i < adminLoginFailures+2; i++ {
+		_, _ = a.verify(tcpAddr("10.9.0.2"), "admin", pw)
+	}
+	if _, _, _, refused := a.reserve("10.9.0.2"); refused {
+		t.Error("logins the console never answered were counted as failures")
 	}
 }

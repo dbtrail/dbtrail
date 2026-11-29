@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -212,7 +213,7 @@ func TestAdminAuthDecoy(t *testing.T) {
 		if !errors.As(err, &me) {
 			return fmt.Sprintf("not a MySQL error: %v", err)
 		}
-		return fmt.Sprintf("%d %s", me.Number, strings.NewReplacer("'admin'", "'U'", "'ghost'", "'U'").Replace(me.Message))
+		return fmt.Sprintf("%d %s", me.Number, hostPortRE.ReplaceAllString(strings.NewReplacer("'admin'", "'U'", "'ghost'", "'U'").Replace(me.Message), "@'H'"))
 	}
 	for _, tlsParam := range []string{"skip-verify", "false"} {
 		a := norm(adminQuery(addr, "admin", "wrong", tlsParam))
@@ -227,6 +228,10 @@ func TestAdminAuthDecoy(t *testing.T) {
 		t.Errorf("Verify was asked about %v, want the admin's TLS login only", verified)
 	}
 }
+
+// hostPortRE is the client's address in an access-denied message: its port
+// changes with every connection.
+var hostPortRE = regexp.MustCompile(`@'[^']*'`)
 
 type decoyCreds struct{ adminTestCreds }
 

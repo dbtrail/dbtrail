@@ -41,11 +41,15 @@ const adminLoginTimeout = 15 * time.Second
 const (
 	adminLoginFailures = 5
 	adminLoginWindow   = time.Minute
-	// adminLoginGlobal caps the attempts the router lets through from every
-	// address together in a window, so many addresses cannot add up to a
-	// guessing rate the console's own per-address limit (which sees them all
-	// as the router) would then turn on every admin.
-	adminLoginGlobal = 30
+	// adminLoginGlobal is how many failed attempts from every address together
+	// the router lets through in a window at full speed; past it each login
+	// waits, longer the more failures there are (adminLoginStep per failure,
+	// up to adminLoginMaxDelay), before the console is asked. It never refuses:
+	// a refusal there would let anyone, from addresses of their own, keep the
+	// real admin out. The refusal is per address.
+	adminLoginGlobal   = 30
+	adminLoginStep     = 100 * time.Millisecond
+	adminLoginMaxDelay = 3 * time.Second
 )
 
 // adminLogin is the router's half of the console login. One per port.
@@ -163,11 +167,12 @@ func remoteHost(remote net.Addr) string {
 
 // reserve takes one login attempt for host, atomically, BEFORE the console is
 // asked: logins in flight count, so a burst of parallel handshakes cannot
-// pass the limit between a check and its count. It refuses when host has
-// used up its attempts in the window, or when the router has, from every
-// address together (adminLoginGlobal). done(true) gives the attempt back (a
-// login that worked); done(false) keeps it, as a failure.
-func (a *adminLogin) reserve(host string) (done func(ok bool), wait time.Duration, refused bool) {
+// pass the limit between a check and its count. It refuses only when host
+// itself has used up its attempts in the window; failures from every
+// address together only slow every login down (delay). done(true) keeps the
+// attempt as a failure; done(false) gives it back: a login that worked, or
+// one the console never answered.
+func (a *adminLogin) reserve(host string) (done func(failed bool), delay, wait time.Duration, refused bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
@@ -187,14 +192,14 @@ func (a *adminLogin) reserve(host string) (done func(ok bool), wait time.Duratio
 		total += len(kept)
 	}
 	if mine := a.failures[host]; len(mine) >= adminLoginFailures {
-		return nil, adminLoginWindow - now.Sub(mine[0]), true
+		return nil, 0, adminLoginWindow - now.Sub(mine[0]), true
 	}
-	if total >= adminLoginGlobal {
-		return nil, adminLoginWindow, true
+	if over := total - adminLoginGlobal + 1; over > 0 {
+		delay = min(time.Duration(over)*adminLoginStep, adminLoginMaxDelay)
 	}
 	a.failures[host] = append(a.failures[host], now)
-	return func(ok bool) {
-		if !ok {
+	return func(failed bool) {
+		if failed {
 			return
 		}
 		a.mu.Lock()
@@ -206,7 +211,7 @@ func (a *adminLogin) reserve(host string) (done func(ok bool), wait time.Duratio
 				break
 			}
 		}
-	}, 0, false
+	}, delay, 0, false
 }
 
 // verify is shim.AdminAuth.Verify: the console's own login, from the router.
@@ -214,13 +219,19 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 	host := remoteHost(remote)
 	// go-mysql's own wrong-password words, the address with its port.
 	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, user, fmt.Sprint(remote), "YES")
-	done, wait, refused := a.reserve(host)
+	done, delay, wait, refused := a.reserve(host)
 	if refused {
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
 			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))
 	}
-	succeeded := false
-	defer func() { done(succeeded) }()
+	// Kept as a failure only when the console said the password is wrong (or
+	// refused for its own limit); given back when it said yes or did not
+	// answer.
+	failed := false
+	defer func() { done(failed) }()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	body, err := json.Marshal(map[string]string{"username": user, "password": password})
 	if err != nil {
 		return nil, denied
@@ -253,9 +264,11 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 		slog.Warn("router: the web console accepted a login on the MySQL port and sent no session", "console", a.base)
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR, "the web console accepted the login and opened no session; see the router's log")
 	case resp.StatusCode == http.StatusTooManyRequests:
+		failed = true
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
 			"too many failed logins with the web console's login; try again in "+retryAfter(resp)+"s")
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		failed = true
 		slog.Warn("router: a login with the web console's username on the MySQL port failed", "user", user, "remote", host)
 		return nil, denied
 	default:
@@ -313,12 +326,12 @@ func routerAdminLine(consoleURL string) string {
 // while the port is off, counted and limited like a wrong admin password and
 // answered after the same time and with the same words.
 func (a *adminLogin) decoyFail(remote net.Addr, user string, denied error) error {
-	done, wait, refused := a.reserve(remoteHost(remote))
+	done, delay, wait, refused := a.reserve(remoteHost(remote))
 	if refused {
 		return gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
 			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))
 	}
-	time.Sleep(shim.DecoyDelay)
-	done(false)
+	time.Sleep(delay + shim.DecoyDelay)
+	done(true)
 	return denied
 }
