@@ -206,7 +206,10 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 	switch {
 	case resp.StatusCode == http.StatusOK:
 		for _, c := range resp.Cookies() {
-			if c.Name == consoleSessionCookie && c.Value != "" {
+			// The console names its cookie after the port it answers on when that
+			// is not its default one (bintrail_session_<port>), and reads it back
+			// by the same name: kept as sent.
+			if (c.Name == consoleSessionCookie || strings.HasPrefix(c.Name, consoleSessionCookie+"_")) && c.Value != "" {
 				slog.Info("router: the web console's login logged in to the MySQL port", "user", user, "remote", host)
 				return &adminSession{user: user, remote: host, cookie: &http.Cookie{Name: c.Name, Value: c.Value}}, nil
 			}
