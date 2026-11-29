@@ -194,6 +194,23 @@ func writeKeyPair(t *testing.T, base string, c keyCase) {
 // writeKeyTail writes the case's tail: one segment of text rows.
 func writeKeyTail(t *testing.T, c keyCase) string {
 	t.Helper()
+	return writeKeySegment(t, c, c.tailUp, c.tailDel)
+}
+
+// secondSegment is a newer tail segment over writeKeyTail's: it deletes the
+// first key that one inserts and writes the second again, changed.
+func (c keyCase) secondSegment() (ups, dels [][]string) {
+	again := append([]string(nil), c.tailUp[1]...)
+	if last := len(again) - 1; last >= len(c.rel.PrimaryKey) {
+		again[last] = "again"
+	}
+	return [][]string{again}, [][]string{c.tailUp[0][:len(c.rel.PrimaryKey)]}
+}
+
+// writeKeySegment writes one tail segment of text rows: ups, then the keys
+// of dels deleted.
+func writeKeySegment(t *testing.T, c keyCase, ups, dels [][]string) string {
+	t.Helper()
 	cols := make([]baseline.Column, len(c.rel.Columns))
 	for i, col := range c.rel.Columns {
 		cols[i] = baseline.Column{Name: col.Name, RawText: true}
@@ -213,10 +230,10 @@ func writeKeyTail(t *testing.T, c keyCase) string {
 			t.Fatal(err)
 		}
 	}
-	for _, r := range c.tailUp {
+	for _, r := range ups {
 		write(r, baseline.TableDeltaOpUpsert)
 	}
-	for _, k := range c.tailDel {
+	for _, k := range dels {
 		r := make([]string, len(c.rel.Columns))
 		copy(r, k)
 		for i := len(k); i < len(r); i++ {
@@ -232,7 +249,7 @@ func writeKeyTail(t *testing.T, c keyCase) string {
 
 // wantKeys is the keys the view must hold, worked out here from the case:
 // the file's, then the pair's, then the tail's.
-func (c keyCase) wantKeys(pair, tail bool) []string {
+func (c keyCase) wantKeys(pair, tail, second bool) []string {
 	keys := map[string]bool{}
 	for _, r := range c.rows {
 		keys[c.keyOf(r)] = true
@@ -250,6 +267,15 @@ func (c keyCase) wantKeys(pair, tail bool) []string {
 			delete(keys, c.keyOf(k))
 		}
 		for _, r := range c.tailUp {
+			keys[c.keyOf(r)] = true
+		}
+	}
+	if second {
+		ups, dels := c.secondSegment()
+		for _, k := range dels {
+			delete(keys, c.keyOf(k))
+		}
+		for _, r := range ups {
 			keys[c.keyOf(r)] = true
 		}
 	}
@@ -301,10 +327,13 @@ func TestPGTypedKeyViewSameAsText(t *testing.T) {
 	for _, c := range keyCases() {
 		t.Run(c.name, func(t *testing.T) {
 			tail := writeKeyTail(t, c)
+			ups, dels := c.secondSegment()
+			second := writeKeySegment(t, c, ups, dels)
 			for _, tc := range []struct {
-				name       string
-				pair, tail bool
-			}{{"alone", false, false}, {"pair", true, false}, {"tail", false, true}, {"pair and tail", true, true}} {
+				name               string
+				pair, tail, second bool
+			}{{"alone", false, false, false}, {"pair", true, false, false}, {"tail", false, true, false}, {"pair and tail", true, true, false},
+				{"two tail segments", false, true, true}, {"pair and two tail segments", true, true, true}} {
 				t.Run(tc.name, func(t *testing.T) {
 					var shapes, rows, keys [2][]string
 					var sqls [2]string
@@ -334,6 +363,9 @@ func TestPGTypedKeyViewSameAsText(t *testing.T) {
 						}
 						if tc.tail {
 							tbl.Tail = &TableTail{Paths: []string{tail}, PK: c.rel.PrimaryKey}
+							if tc.second {
+								tbl.Tail.Paths = append(tbl.Tail.Paths, second)
+							}
 						}
 						sqls[i] = pgPairGenerate(root, FollowNone, tbl)
 						db := execViews(t, sqls[i])
@@ -353,7 +385,7 @@ func TestPGTypedKeyViewSameAsText(t *testing.T) {
 							t.Fatalf("key column %s reads as %s, want %s", name, ty, want)
 						}
 					}
-					want := c.wantKeys(tc.pair, tc.tail)
+					want := c.wantKeys(tc.pair, tc.tail, tc.second)
 					for i := range keys {
 						if !reflect.DeepEqual(keys[i], want) {
 							t.Fatalf("typed %v: the view's keys\n%q\nwant\n%q\n--- sql ---\n%s", i == 1, keys[i], want, sqls[i])
