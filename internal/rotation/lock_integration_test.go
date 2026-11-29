@@ -30,12 +30,19 @@ import (
 //   - two sources (bintrail_ids) archiving into one index share the lock on
 //     purpose: the partitions they drop are the same table's.
 
-// holdRotationLock takes dbName's rotation lock on a connection of its own,
-// as another process would, and returns that connection's id and a func that
-// closes the connection (which frees the lock).
-func holdRotationLock(t *testing.T, db *sql.DB, dbName string) (int64, func()) {
+// holdRotationLock takes dbName's rotation lock on a pool of its own, as
+// another process would, and returns that session's id and a func that
+// closes the pool, which ends the session and so frees the lock. Its own
+// pool, not db's: closing a *sql.Conn only returns it to its pool, and a
+// cycle that then draws the same session from db would find the lock its
+// own (GET_LOCK is re-entrant within a session).
+func holdRotationLock(t *testing.T, _ *sql.DB, dbName string) (int64, func()) {
 	t.Helper()
-	conn, err := db.Conn(context.Background())
+	pool, err := sql.Open("mysql", testutil.IntegrationDSN(dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pool.Conn(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +58,7 @@ func holdRotationLock(t *testing.T, db *sql.DB, dbName string) (int64, func()) {
 		if !closed {
 			closed = true
 			_ = conn.Close()
+			_ = pool.Close()
 		}
 	}
 	t.Cleanup(end)
