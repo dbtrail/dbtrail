@@ -131,6 +131,12 @@ type monitorJob struct {
 	// lastProgress is when the stream last proved liveness (checkpoint saved
 	// or batch flushed) — feeds the derived "stalled" state.
 	lastProgress time.Time
+	// streamedAt is when the current run first proved liveness (its move from
+	// pending to running); zero while it has not. The run loop's
+	// crashLoopPolicy measures healthy uptime from it, never from the launch:
+	// a start that waited in the resume cleanup and never streamed is not a
+	// healthy run.
+	streamedAt time.Time
 	// sourceConnected: this run's stream has opened the source connection
 	// (the OnSourceConnected hook). Every new run starts false.
 	sourceConnected bool
@@ -180,6 +186,22 @@ func (j *monitorJob) set(state, lastErr string) {
 	j.mu.Unlock()
 }
 
+// beginRun marks the start of one run of the stream: pending, and not yet
+// streamed.
+func (j *monitorJob) beginRun() {
+	j.set("pending", "")
+	j.mu.Lock()
+	j.streamedAt = time.Time{}
+	j.mu.Unlock()
+}
+
+// streamedSince is when the current run started capturing; zero if it has not.
+func (j *monitorJob) streamedSince() time.Time {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.streamedAt
+}
+
 // storedState returns the raw state-machine value (pending|running|failed|
 // stopped) without the derived stalled/lost_position presentation — for
 // callers that need goroutine liveness, not operator-facing health.
@@ -198,6 +220,9 @@ func (j *monitorJob) progress() {
 	j.lastProgress = time.Now().UTC()
 	if j.state == "pending" {
 		j.state, j.lastErr, j.since = "running", "", j.lastProgress
+		if j.streamedAt.IsZero() {
+			j.streamedAt = j.lastProgress
+		}
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
 	}
 	j.mu.Unlock()
@@ -1045,8 +1070,7 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 	}
 	var policy crashLoopPolicy
 	for {
-		job.set("pending", "")
-		started := time.Now()
+		job.beginRun()
 		// A run stops writing the moment the lock is lost (#2105): another
 		// process may hold it by now and be capturing the same source.
 		runCtx, cancelRun := context.WithCancelCause(ctx)
@@ -1072,7 +1096,7 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 			return
 		}
 		scrubbed := config.ScrubDSNError(err, e.SourceDSN, e.DSN)
-		delay, looping, giveUp := policy.failed(started, time.Now())
+		delay, looping, giveUp := policy.failed(job.streamedSince(), time.Now())
 		if giveUp {
 			slog.Error("monitored stream crash-looped past the give-up threshold; not retrying",
 				"server", e.Name, "entry", e.ID, "looping_for", looping.Round(time.Minute), "error", scrubbed)

@@ -2802,6 +2802,15 @@ func oneRun(ctx context.Context, cfg Config) error {
 	filters := cfg.Deps.BuildIndexFilters(cfg.Schemas, cfg.Tables)
 
 	// ── 6. Determine start position ───────────────────────────────────────────
+	// Wait first for statements an earlier run of this capture left executing
+	// on the index (cleanupwait.go). A checkpoint write still waiting on a lock
+	// would land AFTER this read, and the resume would then clean up past an
+	// older checkpoint than the one that wins: the rows between the two are
+	// lost for good. A batch INSERT still waiting would land after the replay
+	// and index its rows twice.
+	if stopped, err := awaitEarlierCleanup(ctx, indexDB, cfg.Hooks); stopped || err != nil {
+		return err
+	}
 	saved, err := loadStreamState(indexDB)
 	if err != nil {
 		return fmt.Errorf("failed to load stream state: %w", err)
@@ -3303,7 +3312,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 		n, err := deleteEventsSinceCheckpoint(indexDB, startFile, uint64(startPos), saved.dedupFloorID)
 		done(n, err)
 		if err != nil {
-			return fmt.Errorf("failed to dedup events since checkpoint: %w", err)
+			return resumeCleanupFailure(err)
 		}
 	} else if saved != nil && saved.mode == mode && mode == "gtid" {
 		if gtidRenumbered {
@@ -3335,7 +3344,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 			n, err := deleteEventsSinceCheckpointGTID(indexDB, saved.binlogFile, saved.binlogPos, accGTID, cfg.Flavor, saved.dedupFloorID)
 			done(n, err)
 			if err != nil {
-				return fmt.Errorf("failed to dedup events since checkpoint: %w", err)
+				return resumeCleanupFailure(err)
 			}
 		}
 	}

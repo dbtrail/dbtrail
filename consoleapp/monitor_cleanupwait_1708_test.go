@@ -22,11 +22,12 @@ func earlierCleanupErr() error {
 	return &streamrun.EarlierCleanupError{ConnectionID: 812, Running: 14 * time.Minute, Waited: time.Hour, Count: 1}
 }
 
-// lockWaitErr is what a second cleanup returned before #1708, wrapped the way
-// One wraps it.
+// lockWaitErr is what a cleanup that ran out of lock wait returns, wrapped the
+// way One wraps it (streamrun.resumeCleanupFailure; its own tests pin that
+// shape against the function).
 func lockWaitErr() error {
 	raw := &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded; try restarting transaction"}
-	return fmt.Errorf("failed to dedup events since checkpoint: %w",
+	return fmt.Errorf("failed to dedup events since checkpoint: %w: %w", streamrun.ErrResumeCleanupLockWait,
 		fmt.Errorf("delete events since checkpoint binlog.000042:5000: %w", raw))
 }
 
@@ -179,9 +180,12 @@ func TestMonitorRun_gaveUpKeepsTheCode(t *testing.T) {
 // it (#1708). Nothing here changes the policy; it records it.
 //
 //	a source added from the interface : retried with backoff, either error
-//	the source given on the command line : NOT retried, either error. Its loop
-//	    restarts on indexer.ErrWriteDeadline only, and neither the lock
-//	    timeout nor the ceiling failure is one. The daemon exits.
+//	the source given on the command line : the lock timeout of the cleanup is
+//	    retried under the same crash-loop policy (nothing of the run was
+//	    written; the INSERT that passed the write deadline is the usual lock
+//	    holder). The ceiling failure is NOT retried: the start already waited
+//	    the whole --cleanup-wait-timeout, and the daemon exits with the
+//	    connection to KILL.
 func TestRestartPolicyForAFailedCleanup(t *testing.T) {
 	oldBase, oldCap := monitorBackoffBase, monitorBackoffCap
 	monitorBackoffBase, monitorBackoffCap = time.Millisecond, time.Millisecond
@@ -189,21 +193,32 @@ func TestRestartPolicyForAFailedCleanup(t *testing.T) {
 	defer func() { monitorBackoffBase, monitorBackoffCap, mainStreamFn = oldBase, oldCap, oldMain }()
 
 	for _, c := range []struct {
-		name string
-		err  error
+		name         string
+		err          error
+		mainRestarts bool
 	}{
-		{"lock wait timeout", lockWaitErr()},
-		{"ceiling failure", earlierCleanupErr()},
+		{"lock wait timeout", lockWaitErr(), true},
+		{"ceiling failure", earlierCleanupErr(), false},
 	} {
 		if errors.Is(c.err, indexer.ErrWriteDeadline) {
 			t.Errorf("%s is tagged as a write deadline", c.name)
 		}
 
 		var mainRuns atomic.Int32
-		mainStreamFn = func(context.Context, streamrun.Config) error { mainRuns.Add(1); return c.err }
+		mainStreamFn = func(context.Context, streamrun.Config) error {
+			if mainRuns.Add(1) == 1 {
+				return c.err
+			}
+			return nil
+		}
 		got := runMainStreamWithWriteDeadlineRetry(context.Background(), streamrun.Config{})
-		if !errors.Is(got, c.err) || mainRuns.Load() != 1 {
-			t.Errorf("%s, main source: ran %d times and returned %v; today it runs once and the daemon exits with the error",
+		if c.mainRestarts {
+			if got != nil || mainRuns.Load() != 2 {
+				t.Errorf("%s, main source: ran %d times and returned %v; want one restart and then fine",
+					c.name, mainRuns.Load(), got)
+			}
+		} else if !errors.Is(got, c.err) || mainRuns.Load() != 1 {
+			t.Errorf("%s, main source: ran %d times and returned %v; want one run and the daemon exits with the error",
 				c.name, mainRuns.Load(), got)
 		}
 
