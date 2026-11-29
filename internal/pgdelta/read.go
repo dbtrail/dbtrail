@@ -47,8 +47,9 @@ func BasePositions(ctx context.Context, db *sql.DB, basePath string, keyColumns 
 	}
 	cols := make([]string, len(keyColumns))
 	for i, c := range keyColumns {
-		// As text, whatever the file holds: a key column is never stored
-		// typed (#3315), and if one were, its text is what a key is.
+		// As text, whatever the file holds: a key column the file stores as
+		// its type (an integer) gives back the text it was written from,
+		// which is what a key is.
 		cols[i] = baseline.PGTextSQL(`"` + strings.ReplaceAll(c, `"`, `""`) + `"`)
 	}
 	rows, err := db.QueryContext(ctx, "SELECT file_row_number, "+strings.Join(cols, ", ")+
@@ -229,12 +230,20 @@ func basePositionsOf(ctx context.Context, db *sql.DB, basePath string, keyColumn
 // keyTextSQL is the SQL of a row's key built from its key columns (quoted,
 // in the key's order) as KeyOf builds it: each part escaped as
 // event.EscapePKValue escapes it, the backslash first, joined by a pipe.
-// NULL when a key column is NULL. The join and the key index's build share
-// it, so the two cannot spell a key differently.
+// NULL when a key column is NULL. The join, the key index's build and the
+// room the build asks for share it, so none of them can spell a key
+// differently.
+//
+// Each part is the column's PostgreSQL text (baseline.PGTextSQL), the same
+// text BasePositions and the reads of rows by number give: a key column the
+// file stores as its type, an integer, is spelled back as the text it was
+// written from, and one stored as text is read as it is. The engine refuses
+// replace() over an integer, so without it a file with an integer key
+// stored typed would have no key found in it.
 func keyTextSQL(quoted []string) string {
 	parts := make([]string, len(quoted))
 	for i, q := range quoted {
-		parts[i] = `replace(replace(` + q + `, '\', '\\'), '|', '\|')`
+		parts[i] = `replace(replace(` + baseline.PGTextSQL(q) + `, '\', '\\'), '|', '\|')`
 	}
 	return strings.Join(parts, " || '|' || ")
 }
