@@ -104,20 +104,20 @@ func TestIntegrationReplicaStatus_3257(t *testing.T) {
 	}
 
 	// The columns, against real servers.
-	type ref struct {
-		env, dsn string
-		maria    bool
+	type ref struct{ env, dsn string }
+	// Each address as the CI and the test box give them, without the slash
+	// before the database name.
+	slash := func(d string) string {
+		if !strings.Contains(d, "/") {
+			d += "/"
+		}
+		return d
 	}
-	base := testutil.BaseDSN()
-	if !strings.Contains(base, "/") {
-		base += "/"
-	}
-	refs := []ref{{env: "BINTRAIL_TEST_DSN", dsn: base}}
-	if d := os.Getenv("BINTRAIL_TEST_MYSQL84_DSN"); d != "" {
-		refs = append(refs, ref{env: "BINTRAIL_TEST_MYSQL84_DSN", dsn: d})
-	}
-	if d := os.Getenv("BINTRAIL_TEST_MARIADB_DSN"); d != "" {
-		refs = append(refs, ref{env: "BINTRAIL_TEST_MARIADB_DSN", dsn: d, maria: true})
+	refs := []ref{{env: "BINTRAIL_TEST_DSN", dsn: slash(testutil.BaseDSN())}}
+	for _, env := range []string{"BINTRAIL_TEST_MYSQL84_DSN", "BINTRAIL_TEST_MARIADB_DSN"} {
+		if d := os.Getenv(env); d != "" {
+			refs = append(refs, ref{env: env, dsn: slash(d)})
+		}
 	}
 	for _, r := range refs {
 		real, err := sql.Open("mysql", r.dsn)
@@ -128,9 +128,10 @@ func TestIntegrationReplicaStatus_3257(t *testing.T) {
 		if err := real.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
 			t.Fatalf("%s: %v", r.env, err)
 		}
+		// What the server is, by what it says, not by the variable's name.
 		queries := []string{"SHOW REPLICA STATUS"}
 		switch {
-		case r.maria:
+		case strings.Contains(strings.ToLower(version), "mariadb"):
 			queries = []string{"SHOW SLAVE '' STATUS", "SHOW REPLICA '' STATUS", "SHOW ALL SLAVES STATUS"}
 		case !strings.HasPrefix(version, "8.4") && !strings.HasPrefix(version, "9."):
 			queries = append(queries, "SHOW SLAVE STATUS")
