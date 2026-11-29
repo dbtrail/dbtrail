@@ -48,7 +48,7 @@ package sqlsandbox
 const divMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_div_scale(x) AS (
   CASE WHEN typeof(x) LIKE 'DECIMAL(%' THEN CAST(regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) AS INTEGER)
   WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT') THEN 0
-  ELSE error('the copy cannot divide this as MySQL does: a side of the division is not a whole number or a DECIMAL') END
+  ELSE CAST('the copy cannot divide this as MySQL does: a side of the division is not a whole number or a DECIMAL' AS INTEGER) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_up9(s) AS ((s + 8) // 9 * 9);
 CREATE OR REPLACE TEMP MACRO _bintrail_div_inner(sn, sd) AS (
@@ -57,7 +57,7 @@ CREATE OR REPLACE TEMP MACRO _bintrail_div_inner(sn, sd) AS (
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_frac(n, d) AS (
   CASE WHEN _bintrail_div_inner(_bintrail_div_scale(n), _bintrail_div_scale(d)) > 18
-    THEN error('the copy cannot divide this as MySQL does: the quotient has more than 18 decimals')
+    THEN CAST('the copy cannot divide this as MySQL does: the quotient has more than 18 inner decimals' AS INTEGER)
   ELSE _bintrail_div_inner(_bintrail_div_scale(n), _bintrail_div_scale(d)) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_pow10(e) AS (
