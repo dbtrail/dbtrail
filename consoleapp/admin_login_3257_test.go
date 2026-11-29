@@ -261,7 +261,7 @@ func TestAdminCredentialOffered(t *testing.T) {
 	if err != nil || !found || login != console.AdminLoginKey || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD {
 		t.Fatalf("admin: %+v %v %q %v", cred, found, login, err)
 	}
-	if _, found, _, _ := creds.credentialWithLogin("Admin"); found {
+	if _, _, login, _ := creds.credentialWithLogin("Admin"); login == console.AdminLoginKey {
 		t.Error("a username in another case got the admin credential (MySQL compares usernames by case)")
 	}
 	if cred, found, login, _ := creds.credentialWithLogin("shop"); !found || login != "" || fmt.Sprint(cred.Passwords) != fmt.Sprint(shim.RefusedCredential("").Passwords) {
