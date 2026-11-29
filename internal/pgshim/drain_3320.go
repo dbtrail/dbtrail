@@ -43,6 +43,10 @@ const (
 // down has to finish. A variable so a test can shorten it.
 var drainGrace = defaultDrainGrace
 
+// drainWaitHook, when set by a test, runs as a shutdown starts to wait for a
+// session the command loop holds. nil in production.
+var drainWaitHook func()
+
 // errAdminShutdown is the cause of a statement the port's shutdown stopped.
 var errAdminShutdown = errors.New("terminating connection due to administrator command")
 
@@ -84,10 +88,18 @@ func (d *drainStats) log(logger *slog.Logger) {
 // command loop takes gate while it handles a message, the shutdown takes it to
 // speak, so the two never write to the client at once.
 type drain struct {
-	gate    chan struct{}           // full while one side holds it
-	done    chan struct{}           // closed once the shutdown took the session
-	ended   chan struct{}           // closed once the shutdown has run to its end
-	holding bool                    // the command loop holds gate (its goroutine only)
+	gate    chan struct{} // full while one side holds it
+	done    chan struct{} // closed once the shutdown took the session
+	ended   chan struct{} // closed once the shutdown has run to its end
+	holding bool          // the command loop holds gate (its goroutine only)
+	// replied is set once the command loop has queued the ReadyForQuery that
+	// ends its answer, and cleared when it takes the session for the next
+	// message. The loop still holds gate for a moment after that (it flushes
+	// the answer, ends the statement's context, gives gate back), so a
+	// shutdown that begins then waits for gate although the client already
+	// has, or is being sent, everything it asked for: that wait is for no
+	// statement, and is not counted as one that finished in the grace.
+	replied atomic.Bool
 	stop    func()                  // closes the connection
 	cut     context.CancelCauseFunc // stops the session's statements
 	stats   *drainStats
@@ -109,6 +121,9 @@ func (d *drain) enter() bool {
 	if d == nil {
 		return true
 	}
+	// Cleared before gate is taken: a shutdown that finds gate held by
+	// this message must not read the previous answer's mark.
+	d.replied.Store(false)
 	select {
 	case <-d.done:
 		return false
@@ -129,6 +144,15 @@ func (d *drain) enter() bool {
 	return true
 }
 
+// answered records that the command loop has queued the ReadyForQuery that
+// ends its answer to the client (see replied).
+func (d *drain) answered() {
+	if d == nil {
+		return
+	}
+	d.replied.Store(true)
+}
+
 // leave gives the session back, before the command loop waits for the next
 // message, and when it returns.
 func (d *drain) leave() {
@@ -147,18 +171,29 @@ func (d *drain) shutdown(be *pgproto3.Backend) {
 	select {
 	case d.gate <- struct{}{}:
 	default:
+		// Read as the shutdown begins: a statement that is still being
+		// answered now is one the grace waits for, whatever the loop has
+		// done by the time it gives the session back.
+		answeredBefore := d.replied.Load()
+		if hook := drainWaitHook; hook != nil {
+			hook()
+		}
 		t := time.NewTimer(drainGrace)
 		select {
 		case d.gate <- struct{}{}:
 			t.Stop()
-			d.stats.waited.Add(1)
+			if !answeredBefore {
+				d.stats.waited.Add(1)
+			}
 		case <-t.C:
 			d.cut(errAdminShutdown)
 			hard := time.NewTimer(drainHardStop)
 			select {
 			case d.gate <- struct{}{}:
 				hard.Stop()
-				d.stats.stopped.Add(1)
+				if !answeredBefore {
+					d.stats.stopped.Add(1)
+				}
 			case <-hard.C:
 				d.stats.unspoken.Add(1)
 				d.logger.Warn("pgshim: a statement did not stop when the port shut down; its connection is closed without being told why",

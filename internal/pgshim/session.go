@@ -241,6 +241,7 @@ func (s *session) welcome() {
 		s.be.Send(&pgproto3.BackendKeyData{ProcessID: t.pid, SecretKey: append([]byte(nil), t.key[:]...)})
 	}
 	s.be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	s.drain.answered()
 }
 
 // txStatus is the status ReadyForQuery reports.
@@ -963,5 +964,8 @@ func (s *session) readyFlush() error {
 	s.parkIdleSource()
 	s.reportChanges()
 	s.be.Send(&pgproto3.ReadyForQuery{TxStatus: s.txStatus()})
+	// Before the flush, so a client that has read the answer cannot see a
+	// shutdown count it as a statement still running (drain_3320.go).
+	s.drain.answered()
 	return s.be.Flush()
 }
