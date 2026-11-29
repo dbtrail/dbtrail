@@ -296,6 +296,10 @@ type tailKeeper struct {
 	// early time, and everything folded before it is still folded.
 	through time.Time
 	tables  map[string]*tailEntry
+	// reading is the tables of the refresh under way, for a keeper with no
+	// follower (pub.auto off): a statement's own, which makeRoomLocked must
+	// not forget while it advances the others; nil between refreshes.
+	reading map[string]bool
 	// drops counts dropAll: an update that dropped every tail before it
 	// failed leaves nothing a published view may still stand for.
 	drops   uint64
@@ -451,6 +455,15 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 		}
 	}
 	read = k.now().Sub(start)
+	if k.roomIdle > 0 && k.statementAsks() == nil {
+		// With a follower a statement's ask (published) already protects its
+		// tables, and this refresh's are every table followed, read or not.
+		k.reading = map[string]bool{}
+		for _, t := range tables {
+			k.reading[tailKey(t.Schema, t.Table)] = true
+		}
+		defer func() { k.reading = nil }()
+	}
 	if why == "" && newest.ID > k.mark.ID && k.mark.ID != 0 {
 		err := k.advance(ctx, newest.ID)
 		switch {
@@ -1044,20 +1057,29 @@ func (k *tailKeeper) makeRoomLocked(except string, need int64) {
 	type idleTail struct {
 		key string
 		e   *tailEntry
+		at  time.Time
 	}
 	cutoff := k.now().Add(-k.roomIdle)
+	asked := k.statementAsks()
 	var idle []idleTail
 	var free int64
 	for key, e := range k.tables {
-		if key != except && e.tail != nil && e.refused == "" && e.used.Before(cutoff) {
-			idle = append(idle, idleTail{key, e})
+		if key == except || e.tail == nil || e.refused != "" || k.reading[key] {
+			continue
+		}
+		at := e.used
+		if asked != nil {
+			at = asked[key] // zero: no statement asked within the follower's idle
+		}
+		if at.Before(cutoff) {
+			idle = append(idle, idleTail{key, e, at})
 			free += e.tail.Bytes()
 		}
 	}
 	if need+held-free > k.budget.Bytes {
 		return
 	}
-	slices.SortFunc(idle, func(a, b idleTail) int { return a.e.used.Compare(b.e.used) })
+	slices.SortFunc(idle, func(a, b idleTail) int { return a.at.Compare(b.at) })
 	for _, it := range idle {
 		if need+held <= k.budget.Bytes {
 			break
@@ -1068,8 +1090,39 @@ func (k *tailKeeper) makeRoomLocked(except string, need int64) {
 		delete(k.tables, it.key)
 		slog.Info("Engine Routing: a tail no statement read for a while was forgotten to make room for another table's",
 			"table", it.e.table.Schema+"."+it.e.table.Table, "for", strings.Replace(except, "\x00", ".", 1),
-			"unread_for", k.now().Sub(it.e.used).Round(time.Second), "freed_mib", bytes>>20)
+			"unread_for", unreadFor(k.now(), it.at), "freed_mib", bytes>>20)
 	}
+}
+
+// statementAsks is when a statement last asked for each table, for a keeper
+// whose follower keeps the tails up to date (pub.auto): there every update
+// sets used, a statement's or the follower's, and the follower updates every
+// table a statement asked for in its own idle (tailFollowIdle, 15 minutes),
+// so used says nothing of what statements read. nil for a keeper with no
+// follower, whose updates are all statements' and whose used says it. Takes
+// pub.mu under k.mu, the order a statement's published never reverses: it
+// holds pub.mu alone.
+func (k *tailKeeper) statementAsks() map[string]time.Time {
+	p := &k.pub
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.auto {
+		return nil
+	}
+	out := make(map[string]time.Time, len(p.asked))
+	for key, a := range p.asked {
+		out[key] = a.at
+	}
+	return out
+}
+
+// unreadFor is how long since at, for the log line; "a while" when at is
+// zero (no statement asked within the follower's own idle).
+func unreadFor(now, at time.Time) string {
+	if at.IsZero() {
+		return "a while"
+	}
+	return now.Sub(at).Round(time.Second).String()
 }
 
 // judge says why tail is over a budget given others, the bytes the other

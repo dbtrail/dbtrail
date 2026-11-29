@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dbtrail/dbtrail/internal/views"
 )
 
 // TestTailKeeper_roomFromIdleTails (#3344): with roomIdle set (the
@@ -176,6 +178,90 @@ func TestTailKeeper_roomFromIdleTails(t *testing.T) {
 		}
 		if held, _, _ := state(kp.k, "orders"); held {
 			t.Fatal("orders, unread for 6 minutes, still holds its tail")
+		}
+	})
+
+	t.Run("with a follower, only a statement's ask counts as a read", func(t *testing.T) {
+		// The follower refreshes every table a statement asked for in its
+		// own idle (15 minutes), and each refresh sets used: what says a
+		// table is read is the statement's ask (published), not used.
+		f := &fakeIndex{}
+		f.add("orders", "1")
+		f.add("orders", "2")
+		f.add("customers", "1")
+		kp := newKeeper(f, 2500, 5*time.Minute)
+		kp.k.pub.auto = true
+		kp.k.pub.running = true // no follower goroutine: the test steps it
+		orders, customers := keeperTable("orders"), keeperTable("customers")
+		kp.k.published([]views.BaselineTable{orders})
+		settled(t, ctx, kp.k, orders)
+		kp.clock = kp.clock.Add(6 * time.Minute)
+		settled(t, ctx, kp.k, orders) // the follower's update: no statement
+		kp.k.published([]views.BaselineTable{customers})
+		got := settled(t, ctx, kp.k, orders, customers) // the follower again
+		if _, ok := got[key("customers")]; !ok {
+			_, _, why := state(kp.k, "customers")
+			t.Fatalf("customers has no tail (%q): orders, which no statement asked for in 6 minutes, kept its room", why)
+		}
+		if held, _, _ := state(kp.k, "orders"); held {
+			t.Fatal("orders still holds its tail")
+		}
+	})
+
+	t.Run("the room is made where a tail is judged under the lock too", func(t *testing.T) {
+		// install and advance judge through overBudgetLocked; a build's own
+		// judge made the room in every case above, so this one is direct.
+		f := &fakeIndex{}
+		f.add("orders", "1")
+		f.add("orders", "2")
+		f.add("customers", "1")
+		kp := newKeeper(f, 100_000, 5*time.Minute)
+		settled(t, ctx, kp.k, keeperTable("orders"))
+		kp.clock = kp.clock.Add(6 * time.Minute)
+		settled(t, ctx, kp.k, keeperTable("customers"))
+		kp.k.mu.Lock()
+		kp.k.budget.Bytes = 2500
+		why := kp.k.overBudgetLocked(key("customers"), kp.k.tables[key("customers")].tail)
+		_, ordersKept := kp.k.tables[key("orders")]
+		kp.k.mu.Unlock()
+		if why != "" || ordersKept {
+			t.Fatalf("over budget %q, orders kept %v; want room made from idle orders", why, ordersKept)
+		}
+	})
+
+	t.Run("a fold goes on past a table forgotten earlier in its page", func(t *testing.T) {
+		f := &fakeIndex{}
+		f.add("orders", "1")
+		f.add("customers", "1")
+		kp := newKeeper(f, 100_000, 5*time.Minute)
+		settled(t, ctx, kp.k, keeperTable("orders"), keeperTable("customers"))
+		f.add("orders", "2")
+		f.add("customers", "2")
+		newest, err := f.Newest(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kp.k.mu.Lock()
+		defer kp.k.mu.Unlock()
+		entries := map[string]*tailEntry{}
+		for k, e := range kp.k.tables {
+			entries[k] = e
+		}
+		// Whichever table is judged first forgets the other, as
+		// makeRoomLocked would: the other is then nil in the same page.
+		judge := func(key string, _ tailTable) string {
+			for other := range entries {
+				if other != key {
+					delete(entries, other)
+				}
+			}
+			return ""
+		}
+		if err := kp.k.fold(ctx, kp.k.src, entries, kp.k.mark, newest.ID, judge, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("entries left = %d, want 1", len(entries))
 		}
 	})
 }
