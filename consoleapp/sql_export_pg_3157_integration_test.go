@@ -106,6 +106,7 @@ func TestIntegrationPGSQLExport(t *testing.T) {
 			st = sup.SQLExportStatus(e.ID)
 			return st.State == "succeeded" || st.State == "failed", st.State
 		})
+		waitForSQLExportBuilds(t, sup)
 		return st
 	}
 

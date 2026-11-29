@@ -41,7 +41,7 @@ func correctedRows(t *testing.T, root map[string]any) float64 {
 	if err := json.Unmarshal(planOf(t, root), &roots); err != nil {
 		t.Fatal(err)
 	}
-	return correctRows(&roots[0])
+	return correctRows(&roots[0], nil)
 }
 
 // deadRows is a table's file (5,000 rows) anti-joined with its dead rows, which

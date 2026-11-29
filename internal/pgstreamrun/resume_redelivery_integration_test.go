@@ -31,6 +31,9 @@ type resumeRig struct {
 	cfg   pgstreamrun.Config
 	slot  string
 	tbl   string
+	// running is the result of the capture started last, for the waits
+	// that need it running.
+	running <-chan error
 }
 
 func newResumeRig(t *testing.T, name string, batch int) *resumeRig {
@@ -112,6 +115,7 @@ func (r *resumeRig) startRun() (stop func(), ended <-chan error) {
 	r.t.Cleanup(cancel)
 	runErr := make(chan error, 1)
 	go func() { runErr <- pgstreamrun.One(runCtx, r.cfg) }()
+	r.running = runErr
 	waitFor(r.t, 20*time.Second, r.slotActive, "replication slot active")
 	return func() {
 		r.t.Helper()
@@ -142,7 +146,7 @@ func (r *resumeRig) rowLSN(id int) uint64 {
 func (r *resumeRig) waitSavedAt(id int) uint64 {
 	r.t.Helper()
 	var lsn uint64
-	waitFor(r.t, 20*time.Second, func() bool {
+	waitForWhileRunning(r.t, 20*time.Second, r.running, func() bool {
 		lsn = r.rowLSN(id)
 		return lsn != 0 && r.saved() == lsn
 	}, fmt.Sprintf("id %d indexed and the position saved at its transaction", id))
