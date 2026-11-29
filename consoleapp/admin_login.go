@@ -212,7 +212,8 @@ func (a *adminLogin) reserve(host string) (done func(ok bool), wait time.Duratio
 // verify is shim.AdminAuth.Verify: the console's own login, from the router.
 func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error) {
 	host := remoteHost(remote)
-	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, user, host, "YES")
+	// go-mysql's own wrong-password words, the address with its port.
+	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, user, fmt.Sprint(remote), "YES")
 	done, wait, refused := a.reserve(host)
 	if refused {
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,

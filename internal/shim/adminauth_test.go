@@ -40,6 +40,10 @@ func (adminTestHandler) HandleQuery(string) (*mysql.Result, error) {
 // adminPort serves a port with auth on 127.0.0.1 and returns its address and
 // the tickets each admin connection took.
 func adminPort(t *testing.T, auth *AdminAuth) (string, func() []any) {
+	return adminPortWith(t, auth, adminTestCreds{})
+}
+
+func adminPortWith(t *testing.T, auth *AdminAuth, creds server.AuthenticationHandler) (string, func() []any) {
 	t.Helper()
 	srv, err := NewMySQLServerWithAdmin("", nil, auth)
 	if err != nil {
@@ -60,7 +64,7 @@ func adminPort(t *testing.T, auth *AdminAuth) (string, func() []any) {
 			}
 			go func() {
 				defer c.Close()
-				conn, err := NewConn(c, srv, adminTestCreds{}, adminTestHandler{})
+				conn, err := NewConn(c, srv, creds, adminTestHandler{})
 				if err != nil {
 					return
 				}
@@ -198,10 +202,11 @@ func TestAdminAuthDecoy(t *testing.T) {
 			mu.Lock()
 			verified = append(verified, user)
 			mu.Unlock()
-			return nil, mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, user, remoteIP(remote), "YES")
+			return nil, mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, user, remote.String(), "YES")
 		},
 	}
-	addr, _ := adminPort(t, auth)
+	// The port off: every username is offered the admin's credential.
+	addr, _ := adminPortWith(t, auth, decoyCreds{})
 	norm := func(err error) string {
 		var me *drivermysql.MySQLError
 		if !errors.As(err, &me) {
@@ -221,4 +226,10 @@ func TestAdminAuthDecoy(t *testing.T) {
 	if len(verified) != 1 || verified[0] != "admin" {
 		t.Errorf("Verify was asked about %v, want the admin's TLS login only", verified)
 	}
+}
+
+type decoyCreds struct{ adminTestCreds }
+
+func (decoyCreds) GetCredential(string) (server.Credential, bool, error) {
+	return AdminCredential(), true, nil
 }

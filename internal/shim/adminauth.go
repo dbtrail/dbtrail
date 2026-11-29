@@ -103,7 +103,9 @@ func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) err
 	if !admin && !decoy {
 		return a.def.Authenticate(c, plugin, data)
 	}
-	denied := mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, c.GetUser(), remoteIP(c.RemoteAddr()), "YES")
+	// Word for word go-mysql's own wrong-password answer (the client's
+	// address with its port), so no login is told apart by its words.
+	denied := mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, c.GetUser(), c.RemoteAddr().String(), "YES")
 	if _, ok := c.Conn.Conn.(*tls.Conn); !ok {
 		if a.OnRefusedTLS != nil {
 			a.OnRefusedTLS(c.RemoteAddr())
@@ -174,16 +176,6 @@ func (a *AdminAuth) Take(conn *server.Conn) (any, bool) {
 // compare, about 250ms, and a request), so a decoy is not told apart by its
 // time either.
 var DecoyDelay = 300 * time.Millisecond
-
-func remoteIP(a net.Addr) string {
-	if a == nil {
-		return ""
-	}
-	if h, _, err := net.SplitHostPort(a.String()); err == nil {
-		return h
-	}
-	return a.String()
-}
 
 // NewMySQLServerWithAdmin is NewMySQLServerWithTLS with admin installed as
 // the authentication provider. nil admin is NewMySQLServerWithTLS.
