@@ -2821,9 +2821,10 @@ What this is and is not:
   so the answer does not tell the console's username apart.
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
   mysql-connector-python and the Go driver. The connection is bound to no
-  server and answers replication statements only (in this version, every
-  replication statement it reads answers error 1235: running them comes
-  next); anything else gets 1227. Five failed logins from one address within
+  server and answers replication statements only (in this version it runs
+  `SHOW REPLICA STATUS`, below; every other replication statement it reads
+  answers error 1235: running them comes next); anything else gets 1227.
+  Five failed logins from one address within
   a minute block that address for the rest of the minute, on top of the web
   interface's own limit; past 30 failures from every address together, each
   login waits a little longer before it is checked (up to 3 seconds), and is
@@ -2841,6 +2842,53 @@ What this is and is not:
   error 1045 as a wrong password, after about the same time, so the console's
   username cannot be found by trying names. Without
   `--console-url`, nothing changes: the port is closed while it is off.
+- **`SHOW REPLICA STATUS` on the web console's login.** It answers one row
+  per MySQL or MariaDB source DBTrail records, with the columns a replica
+  answers with, in MySQL's order and with its types, so a tool reads them by
+  name or by position:
+  - `SHOW REPLICA STATUS` with MySQL 8.0.22+'s names (`Source_*`,
+    `Replica_*`), the same 60 columns MySQL 8.0 and 8.4 send;
+  - `SHOW SLAVE STATUS` with the old names (`Master_*`, `Slave_*`), as
+    MySQL 8.0 answers it;
+  - `SHOW SLAVE 'name' STATUS` (MariaDB's syntax) with MariaDB's 54 columns,
+    and `SHOW ALL SLAVES STATUS` with its 62, the connection's name first.
+
+  The channel is the server's name in DBTrail, compared ignoring case as
+  MySQL compares channels; `Channel_Name` shows it as it is saved. With no
+  channel (or `FOR CHANNEL ''`) every source is listed, none when there is
+  none; a channel that names none gets MySQL's 3074 (`Replica channel 'x'
+  does not exist.`), or MariaDB's 1617 for MariaDB's syntax; a PostgreSQL
+  source is never listed, and naming one gets 1235. The router asks the web
+  interface (with the login's session) for the sources and what capture is
+  doing, and reads each source's saved position from its index itself:
+  - `Replica_IO_Running` is `Yes` while capture reads the source,
+    `Connecting` while it starts or waits to connect again, `No` when it is
+    stopped or gave up; `Replica_SQL_Running` is `Yes` whenever capture is
+    not stopped (DBTrail reads and records in one step).
+  - `Seconds_Behind_Source` is `NULL` unless capture reads the source; then
+    0 when it was caught up within the last minute, else how old the newest
+    recorded change is.
+  - `Source_Log_File` / `Read_Source_Log_Pos` (and `Exec_Source_Log_Pos`,
+    the same) are the saved position, `Retrieved_Gtid_Set` /
+    `Executed_Gtid_Set` the saved GTID set in GTID mode, `Auto_Position` 1
+    then; `Source_UUID` and `Source_Server_Id` the source's, when the index
+    knows them.
+  - `Last_IO_Errno` / `Last_IO_Error` (and `Last_Errno` / `Last_Error`) say
+    capture's error, a loss of events, or why a part of the row could not
+    be read (its index does not answer), as error 1593; one source's
+    trouble never fails the whole statement.
+  - `Replicate_Do_DB` is the schemas the source records, when only some.
+  - The TLS columns come from the source's `ssl_mode`, `ssl_ca`, `ssl_cert`
+    and `ssl_key`: `Source_SSL_Allowed` is `Yes` for `required`,
+    `verify-ca` and `verify-identity`, `Source_SSL_Verify_Server_Cert` `Yes`
+    for `verify-identity`.
+  - `Connect_Retry` is 15, the first wait before capture connects again (it
+    doubles from there up to 5 minutes); `Source_Retry_Count` 0: capture
+    counts no attempts, and gives up after 6 hours of failing.
+    There is no relay log, so its columns are empty or 0.
+
+  No column holds a password. On a connection opened with a server's name
+  the statement goes to that server's MySQL, as before.
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects

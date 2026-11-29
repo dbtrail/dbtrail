@@ -248,8 +248,9 @@ const (
 )
 
 // replicaConnectRetry is Connect_Retry: the first wait before capture
-// connects again after a failure (it doubles from there, up to 5 minutes).
-const replicaConnectRetry = 15
+// connects again after a failure (it doubles from there, up to
+// monitorBackoffCap).
+const replicaConnectRetry = uint64(monitorBackoffBase / time.Second)
 
 // ioRunning is Replica_IO_Running for a capture state: Yes while it reads
 // the source, Connecting while it is starting or waiting to retry, No when
@@ -397,7 +398,7 @@ func replicaValues(src replicaSource, mariadb bool) map[string]any {
 		"Source_Host":                   src.host,
 		"Source_User":                   src.user,
 		"Source_Port":                   uint64(src.port),
-		"Connect_Retry":                 uint64(replicaConnectRetry),
+		"Connect_Retry":                 replicaConnectRetry,
 		"Source_Log_File":               cp.BinlogFile,
 		"Read_Source_Log_Pos":           cp.BinlogPos,
 		"Relay_Log_File":                "",
