@@ -118,8 +118,13 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 	want := map[string]string{"a": "SMALLINT", "b": "INTEGER", "c": "BIGINT", "o": "UINTEGER", "d": "DATE", "u": "UUID",
 		"n": "DECIMAL(12,2)", "n0": "DECIMAL(15,0)", "w": "DECIMAL(38,4)", "select": "INTEGER", "Mixed Case": "DATE",
 		"bo": "BOOLEAN", "ts": "TIMESTAMP", "ts3": "TIMESTAMP", "tz": "TIMESTAMPTZ", "tm": "TIME"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("stored typed: %v, want %v", got, want)
+	if !reflect.DeepEqual(got.Columns, want) {
+		t.Fatalf("stored typed: %v, want %v", got.Columns, want)
+	}
+	// The key columns (k text, id bigint) stay text: no key under "key",
+	// and a list of the version before key columns.
+	if got.Key != nil || !strings.HasPrefix(enc, `{"v":2,`) {
+		t.Fatalf("the snapshot's list names key columns: %s", enc)
 	}
 	for _, p := range []string{path(typedDir, typedTblBC), path(typedDir, typedTblNoK), path(typedDir, typedTbl24), path(typedDir, typedTblFar), path(textDir, typedTbl), path(textDir, typedTblBC)} {
 		if v, ok := readParquetMetadata(t, p)[baseline.MetaKeyPGTypedColumns]; ok {

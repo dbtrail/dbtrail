@@ -55,7 +55,7 @@ func TestPGTypedUnusableListRefusedByReaders(t *testing.T) {
 	_ = stored
 	path := filepath.Join(t.TempDir(), "t.parquet")
 	w, err := baseline.NewWriter(path, []baseline.Column{{Name: "id", RawText: true}}, baseline.WriterConfig{Compression: "none", RowGroupSize: 2,
-		Metadata: map[string]string{baseline.MetaKeyPGTypedColumns: `{"v":3,"columns":{"n":"TIMESTAMP"}}`}})
+		Metadata: map[string]string{baseline.MetaKeyPGTypedColumns: `{"v":4,"columns":{"n":"TIMESTAMP"}}`}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,13 +74,18 @@ func TestPGTypedUnusableListRefusedByReaders(t *testing.T) {
 	if _, err := checkPGFoldable("public", "t", md); err != nil {
 		t.Fatalf("a file of text: %v", err)
 	}
-	for _, v := range []string{`{"v":1,"columns":{"n":"INTEGER"}}`} {
+	for _, v := range []string{`{"v":1,"columns":{"n":"INTEGER"}}`, `{"v":3,"columns":{"n":"INTEGER"}}`,
+		`{"v":3,"columns":{"id":"INTEGER","n":"INTEGER"},"key":["id"]}`} {
 		md.PGTypedColumns = v
 		if _, err := checkPGFoldable("public", "t", md); err != nil {
 			t.Fatalf("%s: %v", v, err)
 		}
 	}
-	for _, v := range []string{`{"v":3,"columns":{"n":"INTEGER"}}`, `{"v":1,"columns":{"id":"INTEGER"}}`, `{"v":1,"columns":{"n":"BIGINT"}}`, `{"v":2,"columns":{"n":"BOOLEAN"}}`} {
+	for _, v := range []string{`{"v":4,"columns":{"n":"INTEGER"}}`, `{"v":1,"columns":{"id":"INTEGER"}}`, `{"v":1,"columns":{"n":"BIGINT"}}`, `{"v":2,"columns":{"n":"BOOLEAN"}}`,
+		// A key column stored typed and not listed under "key", one of
+		// another type than its shape's, and "key" naming a column that is
+		// not of the key.
+		`{"v":3,"columns":{"id":"INTEGER"}}`, `{"v":3,"columns":{"id":"BIGINT"},"key":["id"]}`, `{"v":3,"columns":{"n":"INTEGER"},"key":["n"]}`} {
 		md.PGTypedColumns = v
 		if _, err := checkPGFoldable("public", "t", md); err == nil {
 			t.Fatalf("%s: a fold starts from it", v)

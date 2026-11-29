@@ -22,6 +22,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/pgtypedlist"
 	"github.com/dbtrail/dbtrail/internal/snapshotdir"
 )
 
@@ -335,9 +336,9 @@ func looksLikeJSONContainer(b []byte) bool {
 	return false
 }
 
-// pgTypedColumnsKey is baseline.MetaKeyPGTypedColumns, which this package
-// cannot import (baseline's tests import it); a test holds the two equal.
-const pgTypedColumnsKey = "bintrail.pg_typed_columns"
+// pgTypedColumnsKey is baseline.MetaKeyPGTypedColumns (pgtypedlist.MetaKey);
+// a test holds the two equal.
+const pgTypedColumnsKey = pgtypedlist.MetaKey
 
 // pgAllTextSQL is baseline.PGAllTextSQL(""): every column of a PostgreSQL
 // source's snapshot file as PostgreSQL's text, whatever the file stores
@@ -351,19 +352,36 @@ const pgAllTextSQL = "CASE typeof(COLUMNS(*))" +
 // pgScanSource is baseline.PGScanSource: parquet_scan(lit), or, for a file
 // of a PostgreSQL source that stores columns typed (#3315), the same with
 // every column as PostgreSQL's text, so a snapshot read returns what it
-// returned from a file of text.
+// returned from a file of text. It reads the list with pgtypedlist.Parse,
+// the reader baseline's uses, so the two read and refuse the same lists; a
+// test holds them to it.
 func pgScanSource(ctx context.Context, db *sql.DB, lit string) (string, error) {
-	var n, other int
-	if err := db.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE NOT (starts_with(decode(value), '{\"v\":1,') OR starts_with(decode(value), '{\"v\":2,'))) FROM parquet_kv_metadata("+lit+") WHERE key = '"+pgTypedColumnsKey+"'").Scan(&n, &other); err != nil {
+	rows, err := db.QueryContext(ctx, "SELECT decode(value) FROM parquet_kv_metadata("+lit+") WHERE key = '"+pgTypedColumnsKey+"'")
+	if err != nil {
 		return "", fmt.Errorf("read the footer of %s: %w", lit, err)
 	}
-	if n == 0 {
+	var values []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			rows.Close()
+			return "", fmt.Errorf("read the footer of %s: %w", lit, err)
+		}
+		values = append(values, v)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("read the footer of %s: %w", lit, err)
+	}
+	if len(values) == 0 {
 		return "parquet_scan(" + lit + ")", nil
 	}
-	if other > 0 {
-		// Another version of the list: this build checked the rendering
-		// only of the types it stores itself.
-		return "", fmt.Errorf("%s stores columns as their type in a way this version does not read; update DBTrail to read it", lit)
+	for _, v := range values {
+		if _, err := pgtypedlist.Parse(v); err != nil {
+			// This build checked the rendering only of the types it
+			// stores itself.
+			return "", fmt.Errorf("%s stores columns as their type in a way this version does not read (%v); update DBTrail to read it", lit, err)
+		}
 	}
 	return "(SELECT " + pgAllTextSQL + " FROM parquet_scan(" + lit + "))", nil
 }
