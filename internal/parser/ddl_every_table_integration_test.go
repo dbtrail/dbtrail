@@ -5,8 +5,6 @@ package parser_test
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,12 +43,7 @@ func TestParseFile_everyTableADropOrRenameNames(t *testing.T) {
 	after := time.Now().UTC().Add(time.Minute)
 
 	tmpDir := t.TempDir()
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog))
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 	p := parser.New(tmpDir, nil, parser.Filters{Schemas: map[string]bool{sourceName: true}}, nil)
 	events := make(chan parser.Event, 100)
 	errCh := make(chan error, 1)

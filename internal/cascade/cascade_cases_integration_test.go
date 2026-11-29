@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -453,12 +452,7 @@ func TestSynthesizeVictims_selfRefAndCompositePK(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cp := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog))
-	if out, cperr := cp.CombinedOutput(); cperr != nil {
-		t.Fatalf("docker cp %s: %v\n%s", currentBinlog, cperr, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	p := parser.New(tmpDir, resolver, parser.Filters{Schemas: map[string]bool{sourceName: true}}, nil)
 	idx := indexer.New(indexDB, 100)
@@ -618,12 +612,7 @@ func captureAndIndex(t *testing.T, sourceDB, indexDB *sql.DB, resolver *metadata
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cp := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog))
-	if out, e := cp.CombinedOutput(); e != nil {
-		t.Fatalf("docker cp %s: %v\n%s", currentBinlog, e, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 	p := parser.New(tmpDir, resolver, parser.Filters{Schemas: map[string]bool{sourceName: true}}, nil)
 	idx := indexer.New(indexDB, 100)
 	events := make(chan parser.Event, 256)
@@ -862,12 +851,7 @@ func TestSynthesizeVictims_setNullGuardProtectsRepointedRow(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cp := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog))
-	if out, cperr := cp.CombinedOutput(); cperr != nil {
-		t.Fatalf("docker cp %s: %v\n%s", currentBinlog, cperr, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 	p := parser.New(tmpDir, resolver, parser.Filters{Schemas: map[string]bool{sourceName: true}}, nil)
 	idx := indexer.New(indexDB, 100)
 	events := make(chan parser.Event, 256)

@@ -466,8 +466,10 @@ jobs:
             "${TEST_IMAGES}/library/mysql:${{ matrix.mysql }}"
 
       # Start MySQL as a manually-named container rather than a `services:`
-      # block. The integration tests `docker cp` raw binlog files out of a
-      # container named exactly `bintrail-test-mysql`, and they need ROW-format
+      # block. The integration tests copy raw binlog files out of a
+      # container named exactly `bintrail-test-mysql` (with `docker exec cat`:
+      # `docker cp` cannot read the --tmpfs data directory, see
+      # testutil.CopyContainerDataFile), and they need ROW-format
       # binlogs with a known basename — neither of which a `services:` block can
       # provide (service containers get auto-generated names and can't take
       # command-line args). This mirrors the local setup in CONTRIBUTING.md so
@@ -479,6 +481,7 @@ jobs:
         # server without them, and GTID capture has its own server below.
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:${{ matrix.mysql }}" \
@@ -537,6 +540,7 @@ jobs:
         if: env.RUN == 'true' && matrix.shard == 2
         run: |
           docker run -d --name bintrail-test-mysql-gtid \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13316:3306 \
             "${TEST_IMAGES}/library/mysql:${{ matrix.mysql }}" \
@@ -618,6 +622,40 @@ jobs:
         run: |
           mkdir -p /tmp/mysql-it-shard
           bash scripts/mysql-integration-shard.sh run ${{ matrix.shard }} /tmp/mysql-it-shard/mysql-it.out
+
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). This step says how much
+      # memory that data took, against what the runner has, and FAILS when a
+      # server's data directory is not on tmpfs (an image that moves its data
+      # directory would otherwise bring the slow disk back without a word) or
+      # when a server is no longer running (killed for memory, say).
+      # PostgreSQL before 18 keeps its data in /var/lib/postgresql/data, its
+      # own volume, so those containers mount that path too; 18 keeps it under
+      # /var/lib/postgresql/18, which the first mount already covers.
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          bad=0
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^bintrail-test-'); do
+            echo "$c: $(docker inspect -f 'state={{.State.Status}} oom-killed={{.State.OOMKilled}}' "$c")"
+            if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
+              echo "::error::$c is not running at the end of the job"
+              bad=1
+              continue
+            fi
+            for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do
+              docker exec "$c" test -d "$d" || continue
+              fs="$(docker exec "$c" df --output=fstype "$d" | tail -n 1 | tr -d ' ')"
+              echo "$c: $d on $fs, $(docker exec "$c" du -sh "$d" | cut -f1)"
+              if [ "$fs" != tmpfs ]; then
+                echo "::error::$c keeps $d on $fs, not in memory: mount it with --tmpfs in its docker run"
+                bad=1
+              fi
+            done
+          done
+          free -m
+          exit "$bad"
 
       # What the `integration` job reads: this shard's test log, how its tests
       # step ended and whether its S3 store started. Written even when the
@@ -812,6 +850,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -838,6 +877,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mariadb \
+            --tmpfs /var/lib/mysql \
             -e MARIADB_ROOT_PASSWORD=testroot \
             -p 13307:3306 \
             "${TEST_IMAGES}/library/mariadb:${{ matrix.mariadb }}" \
@@ -867,6 +907,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mariadb-scratch \
+            --tmpfs /var/lib/mysql \
             -e MARIADB_ROOT_PASSWORD=testroot \
             -p 13309:3306 \
             "${TEST_IMAGES}/library/mariadb:${{ matrix.mariadb }}"
@@ -985,6 +1026,40 @@ jobs:
               || { echo "FATAL: $name did not run and pass in the MariaDB-source job (false-green tripwire)" >&2; exit 1; }
           done
 
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). This step says how much
+      # memory that data took, against what the runner has, and FAILS when a
+      # server's data directory is not on tmpfs (an image that moves its data
+      # directory would otherwise bring the slow disk back without a word) or
+      # when a server is no longer running (killed for memory, say).
+      # PostgreSQL before 18 keeps its data in /var/lib/postgresql/data, its
+      # own volume, so those containers mount that path too; 18 keeps it under
+      # /var/lib/postgresql/18, which the first mount already covers.
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          bad=0
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^bintrail-test-'); do
+            echo "$c: $(docker inspect -f 'state={{.State.Status}} oom-killed={{.State.OOMKilled}}' "$c")"
+            if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
+              echo "::error::$c is not running at the end of the job"
+              bad=1
+              continue
+            fi
+            for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do
+              docker exec "$c" test -d "$d" || continue
+              fs="$(docker exec "$c" df --output=fstype "$d" | tail -n 1 | tr -d ' ')"
+              echo "$c: $d on $fs, $(docker exec "$c" du -sh "$d" | cut -f1)"
+              if [ "$fs" != tmpfs ]; then
+                echo "::error::$c keeps $d on $fs, not in memory: mount it with --tmpfs in its docker run"
+                bad=1
+              fi
+            done
+          done
+          free -m
+          exit "$bad"
+
   integration-postgres-source:
     # PostgreSQL-as-source (#534). Like integration-mariadb-source, this pairs a
     # NEW PostgreSQL SOURCE container with the existing MySQL INDEX container
@@ -1059,6 +1134,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -1085,6 +1161,8 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-postgres \
+            --tmpfs /var/lib/postgresql \
+            ${{ matrix.postgres != '18' && '--tmpfs /var/lib/postgresql/data' || '' }} \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \
@@ -1143,6 +1221,8 @@ jobs:
         if: env.RUN == 'true' && (matrix.postgres == '16' || matrix.postgres == '18')
         run: |
           docker run -d --name bintrail-test-postgres-tls \
+            --tmpfs /var/lib/postgresql \
+            ${{ matrix.postgres != '18' && '--tmpfs /var/lib/postgresql/data' || '' }} \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15433:5432 \
@@ -1202,6 +1282,40 @@ jobs:
               || { echo "FATAL: psql $major did not run the catalog test against the PostgreSQL port" >&2; exit 1; }
           done
 
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). This step says how much
+      # memory that data took, against what the runner has, and FAILS when a
+      # server's data directory is not on tmpfs (an image that moves its data
+      # directory would otherwise bring the slow disk back without a word) or
+      # when a server is no longer running (killed for memory, say).
+      # PostgreSQL before 18 keeps its data in /var/lib/postgresql/data, its
+      # own volume, so those containers mount that path too; 18 keeps it under
+      # /var/lib/postgresql/18, which the first mount already covers.
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          bad=0
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^bintrail-test-'); do
+            echo "$c: $(docker inspect -f 'state={{.State.Status}} oom-killed={{.State.OOMKilled}}' "$c")"
+            if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
+              echo "::error::$c is not running at the end of the job"
+              bad=1
+              continue
+            fi
+            for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do
+              docker exec "$c" test -d "$d" || continue
+              fs="$(docker exec "$c" df --output=fstype "$d" | tail -n 1 | tr -d ' ')"
+              echo "$c: $d on $fs, $(docker exec "$c" du -sh "$d" | cut -f1)"
+              if [ "$fs" != tmpfs ]; then
+                echo "::error::$c keeps $d on $fs, not in memory: mount it with --tmpfs in its docker run"
+                bad=1
+              fi
+            done
+          done
+          free -m
+          exit "$bad"
+
   integration-pgcompare:
     # internal/pgcompare on its own runner, at the same time as
     # integration-postgres-source: it was the slowest package of that job
@@ -1252,6 +1366,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -1275,6 +1390,8 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-postgres \
+            --tmpfs /var/lib/postgresql \
+            ${{ matrix.postgres != '18' && '--tmpfs /var/lib/postgresql/data' || '' }} \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \
@@ -1293,6 +1410,40 @@ jobs:
       - name: PostgreSQL source-against-copy comparison (part ${{ matrix.part }})
         if: env.RUN == 'true'
         run: bash scripts/pgcompare-split.sh ${{ matrix.part }} /tmp/pgcompare-it.out
+
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). This step says how much
+      # memory that data took, against what the runner has, and FAILS when a
+      # server's data directory is not on tmpfs (an image that moves its data
+      # directory would otherwise bring the slow disk back without a word) or
+      # when a server is no longer running (killed for memory, say).
+      # PostgreSQL before 18 keeps its data in /var/lib/postgresql/data, its
+      # own volume, so those containers mount that path too; 18 keeps it under
+      # /var/lib/postgresql/18, which the first mount already covers.
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          bad=0
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^bintrail-test-'); do
+            echo "$c: $(docker inspect -f 'state={{.State.Status}} oom-killed={{.State.OOMKilled}}' "$c")"
+            if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
+              echo "::error::$c is not running at the end of the job"
+              bad=1
+              continue
+            fi
+            for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do
+              docker exec "$c" test -d "$d" || continue
+              fs="$(docker exec "$c" df --output=fstype "$d" | tail -n 1 | tr -d ' ')"
+              echo "$c: $d on $fs, $(docker exec "$c" du -sh "$d" | cut -f1)"
+              if [ "$fs" != tmpfs ]; then
+                echo "::error::$c keeps $d on $fs, not in memory: mount it with --tmpfs in its docker run"
+                bad=1
+              fi
+            done
+          done
+          free -m
+          exit "$bad"
 
   integration-postgres-extensions:
     # Extension-type round-trip coverage (#1210): PostGIS geometry/geography
@@ -1358,6 +1509,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -1384,6 +1536,8 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-postgres \
+            --tmpfs /var/lib/postgresql \
+            --tmpfs /var/lib/postgresql/data \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \
@@ -1410,6 +1564,40 @@ jobs:
             -run 'TestOne_PGExtensionTypeRoundTripMatrix' ./internal/pgstreamrun/ 2>&1 | tee /tmp/pgext-it.out
           grep -q -- '--- PASS: TestOne_PGExtensionTypeRoundTripMatrix' /tmp/pgext-it.out \
             || { echo "FATAL: PG extension-type round-trip test did not run — false-green tripwire" >&2; exit 1; }
+
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). This step says how much
+      # memory that data took, against what the runner has, and FAILS when a
+      # server's data directory is not on tmpfs (an image that moves its data
+      # directory would otherwise bring the slow disk back without a word) or
+      # when a server is no longer running (killed for memory, say).
+      # PostgreSQL before 18 keeps its data in /var/lib/postgresql/data, its
+      # own volume, so those containers mount that path too; 18 keeps it under
+      # /var/lib/postgresql/18, which the first mount already covers.
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          bad=0
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^bintrail-test-'); do
+            echo "$c: $(docker inspect -f 'state={{.State.Status}} oom-killed={{.State.OOMKilled}}' "$c")"
+            if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
+              echo "::error::$c is not running at the end of the job"
+              bad=1
+              continue
+            fi
+            for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do
+              docker exec "$c" test -d "$d" || continue
+              fs="$(docker exec "$c" df --output=fstype "$d" | tail -n 1 | tr -d ' ')"
+              echo "$c: $d on $fs, $(docker exec "$c" du -sh "$d" | cut -f1)"
+              if [ "$fs" != tmpfs ]; then
+                echo "::error::$c keeps $d on $fs, not in memory: mount it with --tmpfs in its docker run"
+                bad=1
+              fi
+            done
+          done
+          free -m
+          exit "$bad"
 
   console-e2e:
     # Headless-Chrome regression guard for the console SPA: go test never

@@ -4,8 +4,6 @@ package parser_test
 
 import (
 	"context"
-	"fmt"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -60,13 +58,7 @@ func TestParseFile_unsignedIntegers(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog),
-	)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	p := parser.New(tmpDir, res, parser.Filters{Schemas: map[string]bool{sourceName: true}}, nil)
 	events := make(chan parser.Event, 50)
