@@ -1459,8 +1459,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			}
 			if missing == "" && tails != nil && pgPortStatement(ctx) {
 				// The PostgreSQL port's statement read without tails for
-				// no reason a client is told (#3116): one now.
-				missing = pgTailsUnsaid(tailsKnown, tailTables, readTables, allTailed, statement)
+				// no reason a client is told (#3116): one now, unless nothing
+				// was captured since the snapshot (pg_nothing_captured.go).
+				missing = pgTailsUnsaidFor(ctx, tails, tailsKnown, tailTables, readTables, allTailed, statement)
 			}
 			if missing != "" {
 				if ctx.Err() != nil {
