@@ -842,12 +842,18 @@ type pgWriterColumn struct {
 // text columns get a dictionary.
 const pgDictionarySampleRows = 100_000
 
-// pgDictionarySampleBytes bounds the text the sample holds: a table of wide
-// rows decides on fewer rows, and holds no more than this at a time.
+// pgDictionarySampleBytes bounds what the sample holds, every column's
+// values and the text columns' counts: a table of wide rows decides on
+// fewer rows, and holds no more than this at a time.
 const pgDictionarySampleBytes = 64 << 20
 
 // pgHeldCellBytes is what a held value costs besides its bytes.
 const pgHeldCellBytes = 24
+
+// pgDistinctKeyBytes is what a value a column's count keeps costs besides
+// its bytes: the key's string and its slot in the map, at the map's
+// emptiest, just after it grows.
+const pgDistinctKeyBytes = 48
 
 // pgDictionaryMaxDistinct is the share of distinct values, among the values
 // sampled that are not NULL, above which a text column is written without a dictionary: one
@@ -992,21 +998,31 @@ func (w *PGWriter) WriteRow(values []string, nulls []bool) error {
 		row[i] = v.Level(0, 1, i)
 	}
 	if w.pw == nil {
-		// What the row holds counts whatever the column: a value's cell
-		// and, for text, its bytes.
+		// What the row holds counts whatever the column: every value's
+		// cell and the bytes it holds besides (a text's, a UUID's, a wide
+		// DECIMAL's), the column typed or text, with a dictionary to come
+		// or not.
 		w.heldBytes += len(row) * pgHeldCellBytes
 		for i, d := range w.distinct {
-			if w.cols[i].kind != 0 || row[i].IsNull() {
+			if row[i].IsNull() {
+				continue
+			}
+			switch row[i].Kind() {
+			case parquet.ByteArray, parquet.FixedLenByteArray:
+				w.heldBytes += len(row[i].ByteArray())
+			}
+			if d == nil {
+				// Typed, or a text column past a dictionary.
 				continue
 			}
 			v := row[i].ByteArray()
-			w.heldBytes += len(v)
-			if d == nil {
-				continue
-			}
 			w.nonNull[i]++
 			w.heldBytes += len(v) // the copy the count keeps
+			n := len(d)
 			d[string(v)] = struct{}{}
+			if len(d) > n {
+				w.heldBytes += pgDistinctKeyBytes
+			}
 			if float64(len(d)) > pgDictionaryMaxDistinct*pgDictionarySampleRows {
 				// More than any sample takes: no dictionary, and no
 				// more values kept to count.
