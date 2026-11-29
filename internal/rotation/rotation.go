@@ -298,6 +298,15 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						// after its snapshot. Keeping the first attempt's time
 						// would skip it. A newer archived_at only makes
 						// `archive reconcile --prune-min-age` wait longer.
+						//
+						// s3_uploaded_at is cleared for the same reason: this
+						// upsert runs only when a new file was just written,
+						// and a stamp left by an earlier upload describes the
+						// earlier file. Kept, it let a --retry run skip the
+						// upload, drop the partition against the older, smaller
+						// object in S3 and prune the only full copy. Cleared,
+						// the row reads as a pending upload until this file is
+						// uploaded, which is what keeps the drop waiting.
 						newestFile, newestPos := archive.NewestColumns(newest)
 						if _, err := db.ExecContext(ctx,
 							`INSERT INTO archive_state
@@ -310,6 +319,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 								row_count = VALUES(row_count),
 								s3_bucket = COALESCE(VALUES(s3_bucket), s3_bucket),
 								s3_key = COALESCE(VALUES(s3_key), s3_key),
+								s3_uploaded_at = NULL,
 								min_event_ts = VALUES(min_event_ts),
 								max_event_ts = VALUES(max_event_ts),
 								column_set = VALUES(column_set),
