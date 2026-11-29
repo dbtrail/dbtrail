@@ -214,27 +214,27 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		who  string
 		why  string
 	}{
-		{stmt: "SELECT side, k / 7, -k / 7, k / -7, (k / 7) AS r FROM ev ORDER BY id", who: "copy", why: "whole numbers and signs"},
-		{stmt: "SELECT side, k / 0, k / z, k / NULLIF(z, 0), z / k FROM ev ORDER BY id", who: "copy", why: "by zero, NULL"},
-		{stmt: "SELECT side, b / 3, b / 7, b / k FROM ev ORDER BY id", who: "copy", why: "BIGINT at its limits"},
-		{stmt: "SELECT side, dc / 3, dc / dc, dc / k FROM ev ORDER BY id", who: "copy", why: "a DECIMAL(10,2)"},
-		{stmt: "SELECT side, d5 / 3, d6 / 3, k / d6, dc / d5, d6 / d6 FROM ev ORDER BY id", who: "copy", why: "scales 5 and 6: 9 and 18 inner decimals"},
-		{stmt: "SELECT side, k / 7.0, k / 7.000000, 1.5 / k FROM ev ORDER BY id", who: "copy", why: "decimal literals"},
-		{stmt: "SELECT side, ROUND(k / 7, 2), ROUND(k / 7, 6), ROUND(k / 7), ROUND(dc / 3, 1), ROUND(-k / 7, 3), ROUND(d6 / 7, 12) FROM ev ORDER BY id", who: "copy", why: "ROUND"},
+		{stmt: "SELECT side, k / 7, -k / 7, k / -7, (k / 7) AS r FROM ev ORDER BY k", who: "copy", why: "whole numbers and signs"},
+		{stmt: "SELECT side, k / 0, k / z, k / NULLIF(z, 0), z / k FROM ev ORDER BY k", who: "copy", why: "by zero, NULL"},
+		{stmt: "SELECT side, b / 3, b / 7, b / k FROM ev ORDER BY k", who: "copy", why: "BIGINT at its limits"},
+		{stmt: "SELECT side, dc / 3, dc / dc, dc / k FROM ev ORDER BY k", who: "copy", why: "a DECIMAL(10,2)"},
+		{stmt: "SELECT side, d5 / 3, d6 / 3, k / d6, dc / d5, d6 / d6 FROM ev ORDER BY k", who: "copy", why: "scales 5 and 6: 9 and 18 inner decimals"},
+		{stmt: "SELECT side, k / 7.0, k / 7.000000, 1.5 / k FROM ev ORDER BY k", who: "copy", why: "decimal literals"},
+		{stmt: "SELECT side, ROUND(k / 7, 2), ROUND(k / 7, 6), ROUND(k / 7), ROUND(dc / 3, 1), ROUND(-k / 7, 3), ROUND(d6 / 7, 12) FROM ev ORDER BY k", who: "copy", why: "ROUND"},
 		{stmt: "SELECT MIN(side), SUM(k) / COUNT(*), ROUND(SUM(dc) / COUNT(*), 2), ROUND(100.0 * SUM(CASE WHEN k > 2 THEN 1 ELSE 0 END) / COUNT(*), 3) FROM ev", who: "copy", why: "SUM over COUNT, the report's shapes"},
-		{stmt: "SELECT MIN(s), ROUND(1.0 * l / o, 2), ROUND(100.0 * r / o, 2) FROM (SELECT MIN(side) AS s, SUM(k) AS l, COUNT(*) AS o, SUM(CASE WHEN g = 3 THEN 1 ELSE 0 END) AS r FROM ev) b", who: "copy", why: "Q13's: a derived table's columns"},
-		{stmt: "SELECT side, b FROM ev WHERE k / 3 > 1 ORDER BY id", who: "copy", why: "in WHERE"},
-		{stmt: "SELECT side, k FROM ev WHERE k IS NOT NULL ORDER BY k / 3 DESC, id", who: "copy", why: "in ORDER BY"},
+		{stmt: "SELECT s, ROUND(1.0 * l / o, 2), ROUND(100.0 * r / o, 2) FROM (SELECT MIN(side) AS s, SUM(k) AS l, COUNT(*) AS o, SUM(CASE WHEN g = 3 THEN 1 ELSE 0 END) AS r FROM ev) b", who: "copy", why: "Q13's: a derived table's columns"},
+		{stmt: "SELECT side, b FROM ev WHERE k / 3 > 1 ORDER BY k", who: "copy", why: "in WHERE"},
+		{stmt: "SELECT side, k FROM ev WHERE k IS NOT NULL ORDER BY k / 3 DESC, k", who: "copy", why: "in ORDER BY"},
 		{stmt: "SELECT MIN(side), g / 3 AS q, COUNT(*) FROM ev GROUP BY q ORDER BY q", who: "copy", why: "GROUP BY its alias"},
 		{stmt: "SELECT DISTINCT side, k / 7 FROM ev WHERE k IS NOT NULL ORDER BY 2", who: "copy", why: "DISTINCT"},
-		{stmt: "SELECT side, k / 7 * 100, 1 - k / 7, k / 7 / 3 FROM ev ORDER BY id", who: "printed", why: "the inner quotient in arithmetic"},
+		{stmt: "SELECT side, k / 7 * 100, 1 - k / 7, k / 7 / 3 FROM ev ORDER BY k", who: "printed", why: "the inner quotient in arithmetic"},
 		{stmt: "SELECT MIN(side), SUM(k / 3), MAX(dc / 7) FROM ev", who: "printed", why: "SUM and MAX of a quotient"},
 
-		{stmt: "SELECT side, FLOOR(k / 7), CEIL(k / 3) FROM ev ORDER BY id", who: "live", why: "FLOOR and CEIL: a BIGINT on MySQL"},
-		{stmt: "SELECT side, CONCAT(k / 7) FROM ev ORDER BY id", who: "live", why: "the quotient as text"},
-		{stmt: "SELECT side, CASE WHEN k > 0 THEN k / 7 ELSE 0 END FROM ev ORDER BY id", who: "live", why: "a CASE's value"},
-		{stmt: "SELECT side, dbl / 2, k / 2e0 FROM ev ORDER BY id", who: "live", why: "a DOUBLE side"},
-		{stmt: "SELECT side, k / ? FROM ev ORDER BY id", args: []any{7}, who: "live", why: "a placeholder"},
+		{stmt: "SELECT side, FLOOR(k / 7), CEIL(k / 3) FROM ev ORDER BY k", who: "live", why: "FLOOR and CEIL: a BIGINT on MySQL"},
+		{stmt: "SELECT side, CONCAT(k / 7) FROM ev ORDER BY k", who: "live", why: "the quotient as text"},
+		{stmt: "SELECT side, CASE WHEN k > 0 THEN k / 7 ELSE 0 END FROM ev ORDER BY k", who: "live", why: "a CASE's value"},
+		{stmt: "SELECT side, dbl / 2, k / 2e0 FROM ev ORDER BY k", who: "live", why: "a DOUBLE side"},
+		{stmt: "SELECT side, k / ? FROM ev ORDER BY k", args: []any{7}, who: "live", why: "a placeholder"},
 	}
 	asText := func(dsn string) string { return strings.Replace(dsn, "parseTime=true", "parseTime=false", 1) }
 	routedText := openRaw(t, asText(withZone(port.portDSN, "+00:00")))
@@ -273,7 +273,7 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	// macro refuses the side, and the copy answers with its own /, a DOUBLE
 	// as MySQL's, counted as let past the division's veto.
 	mark := heavyMark(t, port.srv, port.entID)
-	got := scaledAnswer(routedText, "SELECT side, dbl / 2 FROM ev ORDER BY id")
+	got := scaledAnswer(routedText, "SELECT side, dbl / 2 FROM ev ORDER BY k")
 	if added := mark(); !strings.Contains(got, "(copy,") || !strings.Contains(added, "heavy_on_copy") {
 		t.Errorf("an expensive statement with a DOUBLE divided: %s (%s), want the copy's answer counted heavy_on_copy", got, added)
 	}
@@ -343,13 +343,13 @@ func divisionPrepared(t *testing.T, port divRoutedPort, sourceDSN string) {
 		args []any
 		who  string
 	}{
-		{"SELECT side, k / 7, -k / 7, dc / 3, d6 / 3 FROM ev WHERE id > ? ORDER BY id", []any{int64(0)}, "copy"},
-		{"SELECT side, ROUND(k / 7, 2), ROUND(dc / d5, 4), k / 0 FROM ev WHERE dbl > ? ORDER BY id", []any{float64(-100)}, "copy"},
+		{"SELECT side, k / 7, -k / 7, dc / 3, d6 / 3 FROM ev WHERE id > ? ORDER BY k", []any{int64(0)}, "copy"},
+		{"SELECT side, ROUND(k / 7, 2), ROUND(dc / d5, 4), k / 0 FROM ev WHERE dbl > ? ORDER BY k", []any{float64(-100)}, "copy"},
 		{"SELECT side, SUM(k) / COUNT(*), ROUND(100.0 * SUM(CASE WHEN g = 3 THEN 1 ELSE 0 END) / COUNT(*), 2) FROM ev WHERE id > ? GROUP BY side", []any{int64(0)}, "copy"},
-		{"SELECT side, k / ? FROM ev ORDER BY id", []any{int64(7)}, "live"},
-		{"SELECT side, k / ? FROM ev ORDER BY id", []any{float64(7)}, "live"},
-		{"SELECT side, dbl / 2 FROM ev WHERE id > ? ORDER BY id", []any{int64(0)}, "live"},
-		{"SELECT side, FLOOR(k / 7) FROM ev WHERE id > ? ORDER BY id", []any{int64(0)}, "live"},
+		{"SELECT side, k / ? FROM ev ORDER BY k", []any{int64(7)}, "live"},
+		{"SELECT side, k / ? FROM ev ORDER BY k", []any{float64(7)}, "live"},
+		{"SELECT side, dbl / 2 FROM ev WHERE id > ? ORDER BY k", []any{int64(0)}, "live"},
+		{"SELECT side, FLOOR(k / 7) FROM ev WHERE id > ? ORDER BY k", []any{int64(0)}, "live"},
 	} {
 		// Twice: the second execution is the one a client that cached the
 		// first one's columns reads.

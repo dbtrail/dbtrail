@@ -35,7 +35,13 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 	const n = `\N`
 	var district, item, customer, orders, orderLine, stock [][]string
 	itoa := strconv.Itoa
-	money := func(cents int) string { return fmt.Sprintf("%d.%02d", cents/100, cents%100) }
+	money := func(cents int) string {
+		sign := ""
+		if cents < 0 {
+			sign, cents = "-", -cents
+		}
+		return fmt.Sprintf("%s%d.%02d", sign, cents/100, cents%100)
+	}
 	for i := 1; i <= 60; i++ {
 		data := "plain item data"
 		if i%7 == 0 {
