@@ -590,25 +590,26 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						return nil
 					}
 					slowKey := dbName + "\x00" + name
-					err = dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged, lockedCheckLimit(countTook), false)
+					limit := lockedCheckLimit(countTook)
+					err = dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged, limit, false)
 					if errors.Is(err, errLockedCheckTooSlow) {
 						if n := slowCounts.note(slowKey); n > opts.SlowCountDeferrals {
 							// Deferred for as long as allowed: dropping it in
 							// two steps is a small risk to one partition,
 							// keeping it forever fills the disk.
 							slog.Warn("rotation: counting this partition with the index table locked takes too long, so it is dropped with its last check and the drop as two steps; a row written into the partition between them is dropped without being in the archive",
-								"partition", name, "limit", lockedCheckLimit(countTook), "slow_counts_in_a_row", n, "error", err)
+								"partition", name, "limit", limit, "slow_counts_in_a_row", n, "error", err)
 							if opts.Format != "json" {
-								fmt.Fprintf(os.Stdout, "dropping %s without the table lock (counting it with the table locked took over %s, %d time(s) in a row)\n", name, lockedCheckLimit(countTook), n)
+								fmt.Fprintf(os.Stdout, "dropping %s without the table lock (counting it with the table locked took over %s, %d time(s) in a row)\n", name, limit, n)
 							}
 							err = dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged, 0, true)
 						} else {
 							// Only this partition: its archive stays, and the
 							// partitions after it and the add go on.
 							slog.Warn("rotation: counting this partition with the index table locked took too long, so it was not dropped; its archive is kept and the next cycle tries again",
-								"partition", name, "limit", lockedCheckLimit(countTook), "slow_counts_in_a_row", n, "drops_without_the_lock_after", opts.SlowCountDeferrals, "error", err)
+								"partition", name, "limit", limit, "slow_counts_in_a_row", n, "drops_without_the_lock_after", opts.SlowCountDeferrals, "error", err)
 							if opts.Format != "json" {
-								fmt.Fprintf(os.Stdout, "skipped drop for %s (counting it with the table locked took over %s; the next run tries again)\n", name, lockedCheckLimit(countTook))
+								fmt.Fprintf(os.Stdout, "skipped drop for %s (counting it with the table locked took over %s; the next run tries again)\n", name, limit)
 							}
 							deferredCount++
 							continue
