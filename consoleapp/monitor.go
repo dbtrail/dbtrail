@@ -430,6 +430,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			SlotName:    e.SourceSlot,
 			Publication: e.SourcePublication,
 			Schemas:     e.Schemas,
+			// The MySQL checks' retry, for a 127.0.0.1 typed in a container:
+			// the same host on the same port (the DSN's, never empty: a
+			// PostgreSQL DSN with none is 5432).
+			LoopbackRetry: m.loopbackRetry,
 		})
 	default:
 		opts = append(opts, doctor.ForConsole(), doctor.WithLoopbackRetry(m.loopbackRetry), doctor.WithSourceSSL(e.SourceSSL()))

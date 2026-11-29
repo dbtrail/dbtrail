@@ -127,6 +127,8 @@ var apiRoutePerms = []routePerm{
 	// Step 1 of connecting (#1953): it dials an address the caller typed, so
 	// a read-only session must not have it (it would map the network).
 	{"POST", "/api/servers/identify", permForDraftRoutes},
+	// Its PostgreSQL sibling dials an address the caller typed too.
+	{"POST", "/api/servers/identify-postgres", permForDraftRoutes},
 	{"GET", "/api/servers/draft", permForDraftRoutes},
 	{"PUT", "/api/servers/draft", permForDraftRoutes},
 	{"DELETE", "/api/servers/draft", permForDraftRoutes},

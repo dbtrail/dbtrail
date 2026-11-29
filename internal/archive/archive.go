@@ -133,6 +133,15 @@ func ColumnSetOf(names []string) string {
 //
 // On error the partial .tmp output file is removed before returning.
 func ArchivePartition(ctx context.Context, db *sql.DB, dbName, partition, outputPath, compression string) (Stats, error) {
+	return ArchivePartitionChecked(ctx, db, dbName, partition, outputPath, compression, nil)
+}
+
+// ArchivePartitionChecked is ArchivePartition with a last question before the
+// rename: when beforeRename returns an error, the finished temp file is
+// removed instead of put in place, and that error is returned. Rotation asks
+// there whether it still holds its lock, since outputPath may by then be
+// another rotation's archive.
+func ArchivePartitionChecked(ctx context.Context, db *sql.DB, dbName, partition, outputPath, compression string, beforeRename func(context.Context) error) (Stats, error) {
 	tmpPath := outputPath + ".tmp"
 	cfg := baseline.WriterConfig{
 		Compression:  compression,
@@ -295,6 +304,12 @@ func ArchivePartition(ctx context.Context, db *sql.DB, dbName, partition, output
 	if err := w.Close(); err != nil {
 		os.Remove(tmpPath) //nolint
 		return stats, fmt.Errorf("close writer: %w", err)
+	}
+	if beforeRename != nil {
+		if err := beforeRename(ctx); err != nil {
+			os.Remove(tmpPath) //nolint
+			return stats, err
+		}
 	}
 	if err := os.Rename(tmpPath, outputPath); err != nil {
 		os.Remove(tmpPath) //nolint
