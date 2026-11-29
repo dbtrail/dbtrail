@@ -113,27 +113,24 @@ func holdGapLock(t *testing.T, db *sql.DB) (release func()) {
 	return release
 }
 
-// waitOrphan blocks until the look, as the index user, sees thread id
-// executing a statement of the given kind.
-func waitOrphan(t *testing.T, db *sql.DB, id uint64, kind string) {
+// waitOrphan blocks until thread id is executing a statement that starts with
+// prefix. Deliberately NOT through the look's recognizer: a test that set up
+// its orphan with the code under test would fail in setup, never on the
+// assertion it exists for, when the recognizer breaks.
+func waitOrphan(t *testing.T, db *sql.DB, id uint64, prefix string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		rows, err := processListProbe(db)(context.Background())
-		if err != nil {
+		var info sql.NullString
+		err := db.QueryRow(`SELECT INFO FROM information_schema.PROCESSLIST WHERE ID = ?`, id).Scan(&info)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			t.Fatal(err)
 		}
-		found, err := earlierCleanups(rows)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, r := range found {
-			if r.ID == id && rowKind(r) == kind {
-				return
-			}
+		if info.Valid && len(info.String) >= len(prefix) && info.String[:len(prefix)] == prefix {
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the look never saw thread %d running %s; rows: %+v", id, article(kind), rows)
+			t.Fatalf("thread %d is not running %q (info %q)", id, prefix, info.String)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -242,7 +239,7 @@ func TestIntegrationOrphanBatchInsert_gapLockDoesNotDuplicate(t *testing.T) {
 	if err := withShortWriteDeadline(w.CommitComplete); !errors.Is(err, indexer.ErrWriteDeadline) {
 		t.Fatalf("setup: the earlier run's write did not pass its deadline: %v", err)
 	}
-	waitOrphan(t, db, id, kindIndexWrite)
+	waitOrphan(t, db, id, "INSERT INTO binlog_events")
 
 	// The next start, checkpoint at 200: look, clean up, replay 2..5.
 	look := lookInBackground(db)
@@ -300,7 +297,7 @@ func TestIntegrationOrphanBatchInsert_spilledTransactionIsWaitedFor(t *testing.T
 		t.Fatalf("setup: the spilled write did not pass its deadline: %v", err)
 	}
 	w.Close()
-	waitOrphan(t, db, id, kindIndexWrite)
+	waitOrphan(t, db, id, "INSERT INTO binlog_events")
 
 	look := lookInBackground(db)
 	assertStillWaiting(t, look, "an orphan INSERT inside an index transaction")
@@ -371,7 +368,7 @@ func TestIntegrationOrphanCheckpointWrite_noLostRows(t *testing.T) {
 			if err := withShortWriteDeadline(func() error { return saveCheckpoint(earlier, checkpointAt(600)) }); err == nil {
 				t.Fatal("setup: the earlier run's checkpoint write went through")
 			}
-			waitOrphan(t, db, id, kindCheckpoint)
+			waitOrphan(t, db, id, "\n\t\tINSERT INTO stream_state")
 
 			// The next start: look, read the checkpoint, clean up past it, die.
 			type result struct {
