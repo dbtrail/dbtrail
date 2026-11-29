@@ -101,10 +101,10 @@ func TestStartStopOneSource(t *testing.T) {
 	}
 	// Already running: MySQL's note, MariaDB's for MariaDB's syntax.
 	for q, want := range map[string]string{
-		"START REPLICA":                    "Note 3083 Replication thread(s) for channel 'Shop' are already runnning.",
-		"START SLAVE FOR CHANNEL 'SHOP'":   "Note 3083 Replication thread(s) for channel 'Shop' are already runnning.",
-		"START SLAVE 'shop'":               "Note 1254 Slave is already running",
-		"START REPLICA IO_THREAD":          "Warning 1235 DBTrail reads and records in one step, so START REPLICA IO_THREAD starts its capture whole",
+		"START REPLICA":                  "Note 3083 Replication thread(s) for channel 'Shop' are already runnning.",
+		"START SLAVE FOR CHANNEL 'SHOP'": "Note 3083 Replication thread(s) for channel 'Shop' are already runnning.",
+		"START SLAVE 'shop'":             "Note 1254 Slave is already running",
+		"START REPLICA IO_THREAD":        "Warning 1235 DBTrail reads and records in one step, so START REPLICA IO_THREAD starts its capture whole",
 	} {
 		if code, msg := execErr(db, q); code != 0 {
 			t.Errorf("%s: %d %q", q, code, msg)
@@ -135,7 +135,7 @@ func TestStartStopOneSource(t *testing.T) {
 		t.Error("the stop did not clear the intent")
 	}
 	for q, want := range map[string]string{
-		"STOP REPLICA":     "Note 3084 Replication thread(s) for channel 'Shop' are already stopped.",
+		"STOP REPLICA":      "Note 3084 Replication thread(s) for channel 'Shop' are already stopped.",
 		"STOP SLAVE 'Shop'": "Note 1255 Slave already has been stopped",
 	} {
 		execErr(db, q)
