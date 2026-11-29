@@ -85,6 +85,16 @@ func TestIntegrationPGIdleCaptureReachesTheSnapshot(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = idx.Close() })
 
+	// What the index records of the capture, for the reader of a failure:
+	// whether a row is there at all, and what it holds.
+	t.Cleanup(func() {
+		var flavor, sentAt, last sql.NullString
+		var pos, sent sql.NullInt64
+		err := idx.QueryRow(`SELECT flavor, binlog_position, pg_sent_through_lsn, CAST(pg_sent_through_at AS CHAR), CAST(last_checkpoint AS CHAR) FROM stream_state WHERE id = 1`).
+			Scan(&flavor, &pos, &sent, &sentAt, &last)
+		t.Logf("stream_state: err=%v flavor=%v binlog_position=%v pg_sent_through_lsn=%v pg_sent_through_at=%v last_checkpoint=%v",
+			err, flavor, pos, sent, sentAt, last)
+	})
 	// No write. The capture has carried no transaction, so it records no
 	// checkpoint event (the tails' keeper reads nothing), and the index
 	// holds no change.
