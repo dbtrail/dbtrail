@@ -974,8 +974,14 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	// worth fixing without asking, a 127.0.0.1 typed for a DBTrail that runs
 	// in a container, where that address is the container itself. --flavor
 	// overrides the flavor it finds, not the question. Not a PostgreSQL:
-	// the question is asked in MySQL's protocol.
+	// the question is asked in MySQL's protocol. A PostgreSQL's loopback is
+	// asked about on its own route (pgAddLoopback).
 	pg := in.Flavor == console.FlavorPostgres
+	if pg {
+		if err := pgAddLoopback(ctx, c, &in, out); err != nil {
+			return err
+		}
+	}
 	if !pg {
 		var id doctor.Identification
 		err := c.do(ctx, http.MethodPost, "/api/servers/identify",

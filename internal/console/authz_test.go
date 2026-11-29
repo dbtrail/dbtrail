@@ -54,6 +54,7 @@ var registeredAPIPatterns = []struct{ method, pattern string }{
 	{"POST", "/api/servers/test"},
 	{"POST", "/api/servers/check"},
 	{"POST", "/api/servers/identify"},
+	{"POST", "/api/servers/identify-postgres"},
 	{"GET", "/api/servers/draft"},
 	{"PUT", "/api/servers/draft"},
 	{"DELETE", "/api/servers/draft"},

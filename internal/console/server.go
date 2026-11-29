@@ -601,6 +601,12 @@ type Server struct {
 	// identifyFn replaces the probe in tests (nil: the real greeting read).
 	identify        identifyThrottle
 	identifyFn      func(ctx context.Context, host, port string) (doctor.Identification, error)
+	// identifyPG is identify for a PostgreSQL's address (identify_pg_api.go),
+	// a throttle of its own: one address probed as MySQL is not answered
+	// with a PostgreSQL's finding, or the other way round. identifyPGFn
+	// replaces its probe in tests.
+	identifyPG   identifyThrottle
+	identifyPGFn func(ctx context.Context, host, port string) (doctor.Identification, error)
 	baselineRestore BaselineRestorer
 	// backupSchedules: non-nil only on a watch daemon with a baseline
 	// supervisor (see Config.BackupSchedules).
@@ -1210,6 +1216,7 @@ func (s *Server) buildHandler() http.Handler {
 	// and the half-filled form kept while somebody goes to run the SQL on it.
 	api.HandleFunc("POST /api/servers/check", s.handleServersCheck)
 	api.HandleFunc("POST /api/servers/identify", s.handleServersIdentify)
+	api.HandleFunc("POST /api/servers/identify-postgres", s.handleServersIdentifyPG)
 	api.HandleFunc("GET /api/servers/draft", s.handleConnectDraftGet)
 	api.HandleFunc("PUT /api/servers/draft", s.handleConnectDraftPut)
 	api.HandleFunc("DELETE /api/servers/draft", s.handleConnectDraftDelete)
