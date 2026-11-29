@@ -773,7 +773,13 @@ func copyTable(ctx context.Context, conn *pgx.Conn, t tableInfo, outPath string,
 	var closed bool
 	defer func() {
 		if !closed {
-			_ = w.Close()
+			// The file is removed: a writer that holds rows drops them
+			// rather than encode them first (baseline.PGWriter).
+			if a, ok := w.(interface{ Abort() }); ok {
+				a.Abort()
+			} else {
+				_ = w.Close()
+			}
 			if err := os.Remove(outPath); err != nil && !os.IsNotExist(err) {
 				logger.Warn("pgbaseline: failed to remove partial file", "path", outPath, "error", err)
 			}

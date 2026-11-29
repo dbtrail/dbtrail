@@ -3621,7 +3621,9 @@ the value itself instead of as text:
 
 The views read such a column with the same type and the same values as from
 text, so nothing changes in what a statement answers. The files are smaller
-and the reads faster. Every reader that needs PostgreSQL's text (recovery,
+and the reads faster. In such a file, a text column whose values repeat
+(the key's columns, often) is written with a dictionary, chosen from the
+table's first rows; a column with a value per row is not. Every reader that needs PostgreSQL's text (recovery,
 reconstruct, refreshes, a views file that follows later snapshots) gets
 exactly the text the value was written from.
 
