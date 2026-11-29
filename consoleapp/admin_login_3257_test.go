@@ -356,6 +356,10 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 		}
 	}
 
+	// The logins above used up this address's attempts on purpose.
+	cfg.Admin.mu.Lock()
+	cfg.Admin.failures = map[string][]time.Time{}
+	cfg.Admin.mu.Unlock()
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Log("no docker: the mysql and mariadb clients are not tried")
 		return
