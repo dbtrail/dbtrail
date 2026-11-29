@@ -33,7 +33,7 @@ func TestCrashLoopPolicy_runThatNeverStreamedDoesNotReset(t *testing.T) {
 	now := time.Now()
 	for i := range 100 {
 		now = now.Add(2 * time.Hour) // the start waited, then failed
-		delay, looping, giveUp := p.failed(time.Time{}, now)
+		delay, looping, giveUp := p.failed(0, now)
 		if giveUp {
 			if looping < monitorGiveUpAfter {
 				t.Fatalf("gave up after %s, before the %s threshold", looping, monitorGiveUpAfter)
@@ -51,10 +51,9 @@ func TestCrashLoopPolicy_runThatNeverStreamedDoesNotReset(t *testing.T) {
 func TestCrashLoopPolicy_shortStreamAfterALongWaitDoesNotReset(t *testing.T) {
 	var p crashLoopPolicy
 	now := time.Now()
-	p.failed(time.Time{}, now) // a first failure starts the loop
+	p.failed(0, now) // a first failure starts the loop
 	now = now.Add(time.Hour)
-	streamed := now.Add(-time.Minute) // waited 59 minutes, streamed one
-	_, looping, _ := p.failed(streamed, now)
+	_, looping, _ := p.failed(time.Minute, now) // waited 59 minutes, streamed one
 	if looping != time.Hour {
 		t.Errorf("looping = %s, want 1h: one minute of streaming must not reset the breaker", looping)
 	}
@@ -63,9 +62,9 @@ func TestCrashLoopPolicy_shortStreamAfterALongWaitDoesNotReset(t *testing.T) {
 func TestCrashLoopPolicy_longStreamStillResets(t *testing.T) {
 	var p crashLoopPolicy
 	now := time.Now()
-	p.failed(time.Time{}, now)
+	p.failed(0, now)
 	now = now.Add(5 * time.Hour)
-	delay, looping, giveUp := p.failed(now.Add(-monitorHealthyReset-time.Second), now)
+	delay, looping, giveUp := p.failed(monitorHealthyReset+time.Second, now)
 	if giveUp || looping != 0 || delay != monitorBackoffBase {
 		t.Errorf("delay %s, looping %s, giveUp %v; a run that streamed past %s must reset the loop",
 			delay, looping, giveUp, monitorHealthyReset)
@@ -139,28 +138,23 @@ func TestRunMainStream_runThatStreamedResetsTheBreaker(t *testing.T) {
 func TestWithStreamClock(t *testing.T) {
 	var c streamClock
 	h := withStreamClock(nil, &c)
-	if !c.since().IsZero() {
+	if c.streamedFor(time.Now()) != 0 {
 		t.Fatal("a new clock reads as streamed")
 	}
-	before := time.Now()
 	h.OnIndexed(1)
-	first := c.since()
-	if first.Before(before) || first.After(time.Now()) {
-		t.Fatalf("marked at %s", first)
-	}
-	time.Sleep(2 * time.Millisecond)
-	h.OnCheckpoint()
-	if !c.since().Equal(first) {
-		t.Error("a later checkpoint moved the start of streaming")
+	time.Sleep(5 * time.Millisecond)
+	h.OnCheckpoint() // a later mark of the same pass does not move its start
+	if d := c.streamedFor(time.Now()); d < 5*time.Millisecond {
+		t.Fatalf("streamed for %s, want at least the 5ms since the first mark", d)
 	}
 	c.reset()
-	if !c.since().IsZero() {
-		t.Error("reset kept the old run's start")
+	if c.streamedFor(time.Now()) != 0 {
+		t.Error("reset kept the old run")
 	}
 
 	orig := &streamrun.Hooks{OnFlavorResolved: func(string) {}}
 	h = withStreamClock(orig, &c)
-	if orig.OnCheckpoint != nil || orig.OnIndexed != nil {
+	if orig.OnCheckpoint != nil || orig.OnIndexed != nil || orig.OnRunStart != nil {
 		t.Error("the caller's hooks were modified")
 	}
 	if h.OnFlavorResolved == nil {
@@ -168,29 +162,50 @@ func TestWithStreamClock(t *testing.T) {
 	}
 }
 
-// Supervised sources: the clock is the job's move to running in THIS run.
-func TestMonitorJob_streamedSince(t *testing.T) {
+// The clock's pass arithmetic at real durations, fake clock.
+func TestStreamClock_longestPassCounts(t *testing.T) {
+	var c streamClock
+	base := time.Now()
+	c.cur = base
+	c.endPass(base.Add(3 * time.Hour)) // a pass streamed three hours, then was cut
+	c.cur = base.Add(3*time.Hour + time.Minute)
+	if d := c.streamedFor(base.Add(3*time.Hour + 5*time.Minute)); d != 3*time.Hour {
+		t.Errorf("long pass then a short one: %s, want the 3h of the long pass", d)
+	}
+	c.reset()
+	c.cur = base
+	c.endPass(base.Add(time.Minute)) // streamed one minute
+	c.endPass(base.Add(time.Hour))   // the next pass waited and never streamed
+	if d := c.streamedFor(base.Add(time.Hour)); d != time.Minute {
+		t.Errorf("short pass then a pass that never streamed: %s, want 1m", d)
+	}
+	c.reset()
+	c.cur = base
+	if d := c.streamedFor(base.Add(20 * time.Minute)); d != 20*time.Minute {
+		t.Errorf("one pass still streaming: %s, want 20m", d)
+	}
+}
+
+// Supervised sources: the clock is the job's progress in THIS run.
+func TestMonitorJob_streamedFor(t *testing.T) {
 	job := &monitorJob{}
 	job.beginRun()
-	if !job.streamedSince().IsZero() {
+	if job.streamedFor(time.Now()) != 0 {
 		t.Fatal("a pending run reads as streamed")
 	}
 	job.setPhase(streamrun.PhaseResumeCleanupWaiting)
-	if !job.streamedSince().IsZero() {
+	if job.streamedFor(time.Now()) != 0 {
 		t.Fatal("waiting in the cleanup counts as streaming")
 	}
 	job.progress()
-	first := job.streamedSince()
-	if first.IsZero() {
-		t.Fatal("the first checkpoint did not mark the run as streaming")
-	}
+	time.Sleep(2 * time.Millisecond)
 	job.progress()
-	if !job.streamedSince().Equal(first) {
-		t.Error("a later checkpoint moved the start of streaming")
+	if d := job.streamedFor(time.Now()); d < 2*time.Millisecond {
+		t.Fatalf("streamed for %s; a later checkpoint moved the start of the pass", d)
 	}
 	job.beginRun()
-	if !job.streamedSince().IsZero() {
-		t.Error("a new run kept the old run's start")
+	if job.streamedFor(time.Now()) != 0 {
+		t.Error("a new run kept the old run")
 	}
 }
 
@@ -259,21 +274,25 @@ func TestWithStreamClock_checkpointAloneMarks(t *testing.T) {
 	var c streamClock
 	h := withStreamClock(nil, &c)
 	h.OnCheckpoint()
-	if c.since().IsZero() {
+	if c.streamedFor(time.Now().Add(time.Millisecond)) == 0 {
 		t.Fatal("a checkpoint with no batch did not mark the run as streaming")
 	}
 }
 
-// One's own restarts (a cut transaction) start a new pass: OnRunStart resets
-// the clock, and the caller's OnRunStart still fires.
-func TestWithStreamClock_runStartResets(t *testing.T) {
+// One's own restarts (a cut transaction) end a pass: the pass is kept, a new
+// one starts unmarked, and the caller's OnRunStart still fires.
+func TestWithStreamClock_runStartEndsThePass(t *testing.T) {
 	var c streamClock
 	var callers atomic.Int32
 	h := withStreamClock(&streamrun.Hooks{OnRunStart: func() { callers.Add(1) }}, &c)
 	h.OnCheckpoint()
+	time.Sleep(5 * time.Millisecond)
 	h.OnRunStart()
-	if !c.since().IsZero() {
-		t.Error("a new pass kept the streaming of the pass before it")
+	c.mu.Lock()
+	cur, best := c.cur, c.best
+	c.mu.Unlock()
+	if !cur.IsZero() || best < 5*time.Millisecond {
+		t.Errorf("after a new pass: current %v, longest %s; want the old pass kept and the new one unmarked", cur, best)
 	}
 	if callers.Load() != 1 {
 		t.Errorf("the caller's OnRunStart fired %d times, want 1", callers.Load())
@@ -313,25 +332,131 @@ func TestRunMainStream_innerPassThatNeverStreamedDoesNotReset(t *testing.T) {
 	}
 }
 
-// Supervised twin: a pass One starts by itself clears the job's clock, and the
-// next checkpoint sets it again although the job never left running.
-func TestMonitorJob_newPassResetsTheClock(t *testing.T) {
+// Supervised twin: a pass One starts by itself ends the pass before it, and
+// the next checkpoint marks the new pass although the job never left running.
+func TestMonitorJob_newPassEndsThePass(t *testing.T) {
 	job := &monitorJob{}
 	job.beginRun()
 	hooks := job.streamHooks()
 	hooks.OnCheckpoint()
-	if job.streamedSince().IsZero() {
-		t.Fatal("the first checkpoint did not mark the run")
-	}
+	time.Sleep(5 * time.Millisecond)
 	hooks.OnRunStart()
-	if !job.streamedSince().IsZero() {
-		t.Fatal("a new pass kept the streaming of the pass before it")
+	job.streamed.mu.Lock()
+	cur, best := job.streamed.cur, job.streamed.best
+	job.streamed.mu.Unlock()
+	if !cur.IsZero() || best < 5*time.Millisecond {
+		t.Fatalf("after a new pass: current %v, longest %s", cur, best)
 	}
 	if st := job.snapshot(); st.State != "running" {
 		t.Fatalf("state %q; the job stays running across One's own restart", st.State)
 	}
 	hooks.OnCheckpoint()
-	if job.streamedSince().IsZero() {
+	job.streamed.mu.Lock()
+	cur = job.streamed.cur
+	job.streamed.mu.Unlock()
+	if cur.IsZero() {
 		t.Error("a checkpoint of the new pass did not mark it, because the job was already running")
+	}
+}
+
+// QA's regression, main source: a pass that streamed past monitorHealthyReset,
+// then a cut transaction, then a short pass that fails. The run is healthy and
+// the slow flap restarts forever. Scaled constants. With a clock that only
+// counts the last pass this gives up.
+//
+// Must not t.Parallel(): mutates the policy globals and mainStreamFn.
+func TestRunMainStream_longPassThenShortPassIsHealthy(t *testing.T) {
+	shrinkMonitorBackoff(t)
+	monitorHealthyReset = 20 * time.Millisecond
+	monitorGiveUpAfter = 60 * time.Millisecond
+	prev := mainStreamFn
+	t.Cleanup(func() { mainStreamFn = prev })
+	deadlineErr := realWriteDeadlineError(t)
+	var calls atomic.Int32
+	mainStreamFn = func(ctx context.Context, cfg streamrun.Config) error {
+		if calls.Add(1) > 12 {
+			return nil
+		}
+		cfg.Hooks.OnRunStart()
+		cfg.Hooks.OnCheckpoint()
+		time.Sleep(25 * time.Millisecond) // a long healthy pass
+		cfg.Hooks.OnRunStart()            // cut transaction: One restarts itself
+		cfg.Hooks.OnCheckpoint()
+		time.Sleep(2 * time.Millisecond) // a short pass
+		return deadlineErr
+	}
+	if err := runMainStreamWithWriteDeadlineRetry(context.Background(), streamrun.Config{}); err != nil {
+		t.Fatalf("gave up after %d runs whose first pass streamed past the healthy threshold: %v", calls.Load(), err)
+	}
+}
+
+// QA's regression, supervised source.
+func TestMonitorRun_longPassThenShortPassIsHealthy(t *testing.T) {
+	oldGiveUp, oldBase, oldCap, oldHealthy := monitorGiveUpAfter, monitorBackoffBase, monitorBackoffCap, monitorHealthyReset
+	monitorGiveUpAfter = 60 * time.Millisecond
+	monitorBackoffBase = time.Millisecond
+	monitorBackoffCap = 2 * time.Millisecond
+	monitorHealthyReset = 20 * time.Millisecond
+	defer func() {
+		monitorGiveUpAfter, monitorBackoffBase, monitorBackoffCap, monitorHealthyReset = oldGiveUp, oldBase, oldCap, oldHealthy
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &monitorSupervisor{baseCtx: ctx, jobs: map[string]*monitorJob{}}
+	job := &monitorJob{cancel: cancel, done: make(chan struct{})}
+	job.set("pending", "")
+	hooks := job.streamHooks()
+	m.wg.Add(1)
+	go m.run(ctx, job, console.ServerEntry{ID: "e5", Name: "cut"}, console.FlavorMySQL, func(c context.Context) error {
+		hooks.OnRunStart()
+		hooks.OnCheckpoint()
+		time.Sleep(25 * time.Millisecond)
+		hooks.OnRunStart()
+		hooks.OnCheckpoint()
+		time.Sleep(2 * time.Millisecond)
+		return errors.New("flap")
+	})
+	time.Sleep(400 * time.Millisecond)
+	if st := job.snapshot(); strings.Contains(st.LastError, "gave up") {
+		t.Fatalf("breaker tripped although every run had a long healthy pass: %+v", st)
+	}
+	cancel()
+	<-job.done
+}
+
+// The case fixed before, supervised: a pass streams briefly, the next pass One
+// starts by itself waits past monitorHealthyReset and fails. Not healthy.
+func TestMonitorRun_innerPassThatNeverStreamedDoesNotReset(t *testing.T) {
+	oldGiveUp, oldBase, oldCap, oldHealthy := monitorGiveUpAfter, monitorBackoffBase, monitorBackoffCap, monitorHealthyReset
+	monitorGiveUpAfter = 60 * time.Millisecond
+	monitorBackoffBase = time.Millisecond
+	monitorBackoffCap = 2 * time.Millisecond
+	monitorHealthyReset = 5 * time.Millisecond
+	defer func() {
+		monitorGiveUpAfter, monitorBackoffBase, monitorBackoffCap, monitorHealthyReset = oldGiveUp, oldBase, oldCap, oldHealthy
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &monitorSupervisor{baseCtx: ctx, jobs: map[string]*monitorJob{}}
+	job := &monitorJob{cancel: cancel, done: make(chan struct{})}
+	job.set("pending", "")
+	hooks := job.streamHooks()
+	m.wg.Add(1)
+	go m.run(ctx, job, console.ServerEntry{ID: "e6", Name: "waits"}, console.FlavorMySQL, func(c context.Context) error {
+		hooks.OnRunStart()
+		hooks.OnCheckpoint()
+		hooks.OnRunStart()
+		time.Sleep(10 * time.Millisecond) // > monitorHealthyReset, never streamed
+		return errors.New("lock wait")
+	})
+	select {
+	case <-job.done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-job.done
+		t.Fatal("still restarting: a pass that never streamed borrowed the streaming of the pass before it")
+	}
+	if st := job.snapshot(); !strings.Contains(st.LastError, "gave up") {
+		t.Fatalf("%+v, want given up", st)
 	}
 }

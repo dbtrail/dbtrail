@@ -1,7 +1,7 @@
 package consoleapp
 
 import (
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -9,9 +9,9 @@ import (
 // sources (monitorSupervisor.run) and the daemon's main source
 // (runMainStreamWithWriteDeadlineRetry): exponential backoff plus a circuit
 // breaker, in ONE implementation so the two cannot drift apart. It holds no
-// clock of its own — callers pass when the run started STREAMING and the current
-// time — so the arithmetic is testable at real constants without sleeping
-// through them.
+// clock of its own — callers pass how long the run STREAMED and the current time
+// — so the arithmetic is testable at real constants without sleeping through
+// them.
 type crashLoopPolicy struct {
 	attempt int
 	// since is the first FAILURE of the current loop; zero means not looping.
@@ -21,10 +21,11 @@ type crashLoopPolicy struct {
 // failed records one failed run and returns how long to wait before restarting,
 // how long the current loop has been going, and whether to stop retrying.
 //
-// streamed is when the run started capturing: its first checkpoint or batch
-// written, which streamrun reports only from the stream loop, after the
-// resume cleanup and StartSync. Zero means the run never got there.
-func (p *crashLoopPolicy) failed(streamed, now time.Time) (delay, looping time.Duration, giveUp bool) {
+// streamedFor is the longest a pass of the run captured without a break
+// (streamClock.streamedFor): from its first checkpoint or batch written, which
+// streamrun reports only from the stream loop, after the resume cleanup and
+// StartSync, to the end of that pass. Zero means no pass got there.
+func (p *crashLoopPolicy) failed(streamedFor time.Duration, now time.Time) (delay, looping time.Duration, giveUp bool) {
 	// A run that streamed for longer than monitorHealthyReset was not part of a
 	// crash loop, so it clears both the backoff and the breaker clock.
 	//
@@ -40,7 +41,7 @@ func (p *crashLoopPolicy) failed(streamed, now time.Time) (delay, looping time.D
 	// pins it: across such a cycle capture is up for all but the backoff, and
 	// stopping capture outright would be worse than the flap. The breaker exists
 	// for a FAST crash loop, where restarting achieves nothing.
-	if !streamed.IsZero() && now.Sub(streamed) > monitorHealthyReset {
+	if streamedFor > monitorHealthyReset {
 		p.attempt = 0
 		p.since = time.Time{}
 	}
@@ -74,21 +75,62 @@ func (p *crashLoopPolicy) failed(streamed, now time.Time) (delay, looping time.D
 	return shifted, looping, false
 }
 
-// streamClock records when one run of a stream started capturing, for
-// crashLoopPolicy.failed. The hooks that mark it fire on the stream's own
-// goroutine; the restart loop reads it after the run returned.
-type streamClock struct{ at atomic.Int64 }
+// streamClock measures how long one run of a stream captured, for
+// crashLoopPolicy.failed. A run is one call of streamrun.One, which can hold
+// several passes: One restarts itself after a transaction cut by a disconnect
+// (Hooks.OnRunStart fires on every pass). Each pass is measured from its own
+// first checkpoint or batch to its end, and the run counts its LONGEST pass:
+//
+//   - a pass that streamed for hours and was then cut keeps the run healthy,
+//     even when the pass after it fails within minutes (a slow flapper with
+//     real streaming restarts forever, on purpose);
+//   - a pass that never streamed counts zero, so a pass that waits in the
+//     resume cleanup for an hour and fails does not borrow the minute of
+//     streaming of the pass before it.
+//
+// The hooks that feed it fire on the stream's goroutine and the restart loop
+// reads it after the run returned, hence the mutex.
+type streamClock struct {
+	mu   sync.Mutex
+	cur  time.Time     // first streaming mark of the current pass; zero if none yet
+	best time.Duration // longest streaming of an ended pass of this run
+}
 
-// mark records the first call of the run; later calls change nothing.
-func (c *streamClock) mark() { c.at.CompareAndSwap(0, time.Now().UnixNano()) }
-
-// since is when the run started capturing; zero if it never did.
-func (c *streamClock) since() time.Time {
-	if ns := c.at.Load(); ns != 0 {
-		return time.Unix(0, ns)
+// mark records that the current pass is capturing; the first call of a pass
+// counts.
+func (c *streamClock) mark() {
+	c.mu.Lock()
+	if c.cur.IsZero() {
+		c.cur = time.Now()
 	}
-	return time.Time{}
+	c.mu.Unlock()
+}
+
+// endPass closes the current pass at now (One is starting another).
+func (c *streamClock) endPass(now time.Time) {
+	c.mu.Lock()
+	if !c.cur.IsZero() {
+		c.best = max(c.best, now.Sub(c.cur))
+		c.cur = time.Time{}
+	}
+	c.mu.Unlock()
+}
+
+// streamedFor is the longest pass of the run, the current one counted up to
+// now; zero if no pass streamed.
+func (c *streamClock) streamedFor(now time.Time) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d := c.best
+	if !c.cur.IsZero() {
+		d = max(d, now.Sub(c.cur))
+	}
+	return d
 }
 
 // reset starts a new run.
-func (c *streamClock) reset() { c.at.Store(0) }
+func (c *streamClock) reset() {
+	c.mu.Lock()
+	c.cur, c.best = time.Time{}, 0
+	c.mu.Unlock()
+}

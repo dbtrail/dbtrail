@@ -131,12 +131,13 @@ type monitorJob struct {
 	// lastProgress is when the stream last proved liveness (checkpoint saved
 	// or batch flushed) — feeds the derived "stalled" state.
 	lastProgress time.Time
-	// streamedAt is when the current pass of the stream first proved liveness
-	// (its first checkpoint or indexed batch); zero while it has not. The run loop's
+	// streamed measures how long the current run captured, pass by pass
+	// (streamClock): from each pass's first proof of liveness (checkpoint or
+	// indexed batch) to its end. The run loop's
 	// crashLoopPolicy measures healthy uptime from it, never from the launch:
 	// a start that waited in the resume cleanup and never streamed is not a
 	// healthy run.
-	streamedAt time.Time
+	streamed streamClock
 	// sourceConnected: this run's stream has opened the source connection
 	// (the OnSourceConnected hook). Every new run starts false.
 	sourceConnected bool
@@ -190,26 +191,16 @@ func (j *monitorJob) set(state, lastErr string) {
 // streamed.
 func (j *monitorJob) beginRun() {
 	j.set("pending", "")
-	j.mu.Lock()
-	j.streamedAt = time.Time{}
-	j.mu.Unlock()
+	j.streamed.reset()
 }
 
-// newPass forgets when the stream last started capturing. Wired to
-// streamrun's OnRunStart, which also fires on the passes One starts by itself
-// after a cut transaction.
-func (j *monitorJob) newPass() {
-	j.mu.Lock()
-	j.streamedAt = time.Time{}
-	j.mu.Unlock()
-}
+// newPass ends the current pass of the stream. Wired to streamrun's
+// OnRunStart, which also fires on the passes One starts by itself after a cut
+// transaction.
+func (j *monitorJob) newPass() { j.streamed.endPass(time.Now()) }
 
-// streamedSince is when the current run started capturing; zero if it has not.
-func (j *monitorJob) streamedSince() time.Time {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.streamedAt
-}
+// streamedFor is the longest pass of the current run, up to now.
+func (j *monitorJob) streamedFor(now time.Time) time.Duration { return j.streamed.streamedFor(now) }
 
 // storedState returns the raw state-machine value (pending|running|failed|
 // stopped) without the derived stalled/lost_position presentation — for
@@ -231,13 +222,11 @@ func (j *monitorJob) progress() {
 		j.state, j.lastErr, j.since = "running", "", j.lastProgress
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
 	}
+	j.mu.Unlock()
 	// The first proof of liveness of this pass (a restart One starts by
 	// itself keeps the job running, so this is not only the move out of
 	// pending).
-	if j.streamedAt.IsZero() {
-		j.streamedAt = j.lastProgress
-	}
-	j.mu.Unlock()
+	j.streamed.mark()
 }
 
 // setRetrying stores a failure the run loop will retry after its backoff.
@@ -1109,7 +1098,8 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 			return
 		}
 		scrubbed := config.ScrubDSNError(err, e.SourceDSN, e.DSN)
-		delay, looping, giveUp := policy.failed(job.streamedSince(), time.Now())
+		now := time.Now()
+		delay, looping, giveUp := policy.failed(job.streamedFor(now), now)
 		if giveUp {
 			slog.Error("monitored stream crash-looped past the give-up threshold; not retrying",
 				"server", e.Name, "entry", e.ID, "looping_for", looping.Round(time.Minute), "error", scrubbed)

@@ -384,12 +384,28 @@ func TestOneLooksBeforeReadingTheCheckpoint(t *testing.T) {
 func TestWaitLines(t *testing.T) {
 	for _, info := range []string{stmtFloor, realBatchInsert(t, 2), realCheckpointWrites(t)[0]} {
 		found := []processRow{{ID: 812, Seconds: 40, Info: nstr(info)}}
-		line := fmt.Sprintf("Cleanup: %s from a previous run is still running on the index (%s); waiting for it, up to %s",
-			waitNoun(found[0]), waitDetail(found, false), time.Hour)
+		line := fmt.Sprintf("Cleanup: %s from a previous run is still running on the index (%s); %s",
+			waitNoun(found[0]), waitDetail(found, false), waitAllowance(time.Hour))
 		if strings.Count(line, rowKind(found[0])) != 1 {
 			t.Errorf("the line names the statement more than once: %s", line)
 		}
 		t.Logf("line:   %s", line)
 		t.Logf("detail: %s", cleanupWaitDetail(found))
+	}
+}
+
+func TestWaitAllowance(t *testing.T) {
+	for _, c := range []struct {
+		ceiling time.Duration
+		want    string
+	}{
+		{time.Hour, "waiting for it, up to 1h0m0s"},
+		{1500 * time.Millisecond, "waiting for it, up to 1.5s"},
+		{299*time.Millisecond + 400*time.Microsecond, "waiting for it, up to 299ms"},
+		{time.Nanosecond, "no wait left in this start's --cleanup-wait-timeout"},
+	} {
+		if got := waitAllowance(c.ceiling); got != c.want {
+			t.Errorf("%s: %q, want %q", c.ceiling, got, c.want)
+		}
 	}
 }

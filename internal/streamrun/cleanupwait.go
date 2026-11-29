@@ -329,6 +329,16 @@ func waitDetail(found []processRow, withKind bool) string {
 	return d
 }
 
+// waitAllowance says how long this look may wait. A look whose start already
+// spent its --cleanup-wait-timeout gets the smallest ceiling, which reads as
+// "1ns" and means no wait at all.
+func waitAllowance(ceiling time.Duration) string {
+	if ceiling < time.Millisecond {
+		return "no wait left in this start's --cleanup-wait-timeout"
+	}
+	return "waiting for it, up to " + ceiling.Round(time.Millisecond).String()
+}
+
 // rowKind is earlierStatementKind of a row the look found.
 func rowKind(r processRow) string {
 	return earlierStatementKind(r.Info.String)
@@ -402,11 +412,11 @@ func waitForEarlierCleanup(ctx context.Context, probe cleanupProbe, hooks *Hooks
 		default:
 			failures = 0
 			if last == nil {
-				fmt.Printf("Cleanup: %s from a previous run is still running on the index (%s); waiting for it, up to %s\n",
-					waitNoun(found[0]), waitDetail(found, false), ceiling)
+				fmt.Printf("Cleanup: %s from a previous run is still running on the index (%s); %s\n",
+					waitNoun(found[0]), waitDetail(found, false), waitAllowance(ceiling))
 				slog.Warn("a statement from a previous run is still running on the index; waiting for it before this run's cleanup",
 					"statement", waitNoun(found[0]), "connection_id", found[0].ID, "running_seconds", found[0].Seconds,
-					"count", len(found), "ceiling", ceiling)
+					"count", len(found), "wait_left", ceiling.Round(time.Millisecond))
 			}
 			last = found
 			announce(PhaseResumeCleanupWaiting, cleanupWaitDetail(found))
@@ -444,8 +454,12 @@ type lookBudget struct {
 }
 
 func newLookBudget() *lookBudget {
-	return &lookBudget{ceiling: ResumeCleanupWait, probe: processListProbe, poll: resumeCleanupPoll}
+	return &lookBudget{ceiling: ResumeCleanupWait, probe: lookProbe, poll: resumeCleanupPoll}
 }
+
+// lookProbe is how a pass reads the process list; a seam so a test of One can
+// script what the looks see.
+var lookProbe = processListProbe
 
 // await is waitForEarlierCleanup as One calls it. stopped means the stream was
 // stopped while it waited, and One returns without an error: the operator

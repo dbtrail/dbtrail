@@ -77,7 +77,8 @@ func runMainStreamWithWriteDeadlineRetry(ctx context.Context, cfg streamrun.Conf
 		// Circuit breaker. The give-up path is the OLD behaviour, unchanged and
 		// undiluted: the same error, with the same three remedies, ends the
 		// daemon. Retrying only moves when that happens, never whether.
-		delay, looping, giveUp := policy.failed(clock.since(), time.Now())
+		now := time.Now()
+		delay, looping, giveUp := policy.failed(clock.streamedFor(now), now)
 		if giveUp {
 			slog.Error("main source stream kept exhausting the index write deadline; giving up and stopping capture",
 				"looping_for", looping.Round(time.Minute), "error", err)
@@ -103,20 +104,20 @@ func mainStreamRestarts(err error) bool {
 }
 
 // withStreamClock returns a copy of hooks whose OnCheckpoint and OnIndexed also
-// mark clock, and whose OnRunStart resets it. Both fire only from the stream loop, so the first of them is
-// when the run started capturing. The caller's hooks are not modified: the
-// copy chains to them.
+// mark clock, and whose OnRunStart ends the clock's current pass. Both marks
+// fire only from the stream loop, so the first of a pass is when that pass
+// started capturing. The caller's hooks are not modified: the copy chains to
+// them.
 func withStreamClock(hooks *streamrun.Hooks, clock *streamClock) *streamrun.Hooks {
 	h := streamrun.Hooks{}
 	if hooks != nil {
 		h = *hooks
 	}
 	onCheckpoint, onIndexed, onRunStart := h.OnCheckpoint, h.OnIndexed, h.OnRunStart
-	// Every pass of One starts the clock again, including the passes One
-	// starts by itself after a cut transaction: a pass that waits and fails
-	// before it streams must not count the streaming of the pass before it.
+	// Every pass of One closes the pass before it, including the passes One
+	// starts by itself after a cut transaction (streamClock).
 	h.OnRunStart = func() {
-		clock.reset()
+		clock.endPass(time.Now())
 		if onRunStart != nil {
 			onRunStart()
 		}
