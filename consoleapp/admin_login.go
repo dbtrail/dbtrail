@@ -102,6 +102,12 @@ func newAdminLogin(srv *console.Server, base string) *adminLogin {
 			a.logout(s)
 		}
 	}}
+	a.auth.Refuse = func(string) error {
+		if srv != nil && len(srv.FlashbackPasswords()) == 0 {
+			return errPortOff
+		}
+		return nil
+	}
 	return a
 }
 
@@ -129,6 +135,11 @@ func (a *adminLogin) username() string {
 	}
 	return u
 }
+
+// errPortOff answers every login but the console's while the MySQL port is
+// turned off: the port listens then for the console's login alone.
+var errPortOff = gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
+	"the MySQL port is turned off: turn it on in the web interface (Settings, MySQL clients) or with bintrail-console port on. While it is off only the web console's login may log in, to run replication statements")
 
 // ready: the console login can log in to the port now.
 func (a *adminLogin) ready() bool { return a != nil && a.username() != "" }

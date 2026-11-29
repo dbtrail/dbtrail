@@ -1242,6 +1242,12 @@ func (f flashbackCreds) credentialWithLogin(username string) (server.Credential,
 		passwords, loginServer = passwords[:len(passwords)-1], ""
 	}
 	if len(passwords) == 0 {
+		if f.admin != nil && len(f.srv.FlashbackPasswords()) == 0 {
+			// The port is off and listens for the console's login alone (#3257):
+			// a credential nothing matches, so the handshake reaches the
+			// refusal that says the port is off (shim.AdminAuth.Refuse).
+			return shim.RefusedCredential(plugin), true, "", nil
+		}
 		return server.Credential{}, false, "", nil
 	}
 	return server.Credential{Passwords: passwords, AuthPluginName: plugin}, true, loginServer, nil
