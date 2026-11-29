@@ -336,9 +336,9 @@ func TestReplicaValuesByState(t *testing.T) {
 		{name: "unknown state", mon: console.MonitorStatus{State: "weird"}, io: "No", sql: "No", ioState: "", behind: "NULL", errno: "0"},
 		{name: "pending", mon: console.MonitorStatus{State: "pending", Phase: "resume_cleanup"}, io: "Connecting", sql: "Yes", ioState: ioConnectingMySQL, behind: "NULL", errno: "0", sqlStateHas: "removing the events"},
 		{name: "failed, retrying", mon: console.MonitorStatus{State: "failed", Retrying: true, LastError: "dial tcp: connection refused", Since: since.Format(time.RFC3339)},
-			io: "Connecting", sql: "Yes", ioState: ioConnectingMySQL, behind: "NULL", errno: "1593", errHas: "connection refused", errTime: since.Local().Format("060102 15:04:05")},
+			io: "Connecting", sql: "Yes", ioState: ioConnectingMySQL, behind: "NULL", errno: "1593", errHas: "connection refused", errTime: since.Local().Format("060102 15:04:05"), sqlStateHas: sqlWaitingMySQL},
 		{name: "failed, given up", mon: console.MonitorStatus{State: "failed", LastError: "gave up after 6h"}, io: "No", sql: "No", ioState: "", behind: "NULL", errno: "1593", errHas: "gave up"},
-		{name: "lost position", mon: console.MonitorStatus{State: "lost_position", LastError: "events lost between a and b"}, io: "Yes", sql: "Yes", ioState: ioWaitingMySQL, behind: "3", errno: "1593", errHas: "events lost"},
+		{name: "lost position", mon: console.MonitorStatus{State: "lost_position", LastError: "events lost between a and b"}, io: "Yes", sql: "Yes", ioState: ioWaitingMySQL, behind: "3", errno: "1593", errHas: "events lost", sqlStateHas: sqlWaitingMySQL},
 		{name: "stalled", mon: console.MonitorStatus{State: "stalled", LastError: "no progress for 5m0s"}, io: "Yes", sql: "Yes", ioState: ioWaitingMySQL, behind: "3", errno: "0", sqlStateHas: "no progress for 5m0s"},
 	} {
 		rs := showRows(t, shapeReplica, replicaSource{name: "shop", host: "db1", user: "dbtrail", port: 3306, monitor: c.mon, checkpoint: cp})
@@ -639,7 +639,7 @@ func TestReplicaStatusEndToEnd(t *testing.T) {
 	addr, _, added := replicaConsole(t, pw, []console.ServerEntry{
 		{Name: "shop", DSN: "root:secret-idx@tcp(127.0.0.1:1)/idx_shop", SourceDSN: "dbtrail:Src-pass@tcp(db1:3307)/", Schemas: "shop", SSLMode: "required"},
 		{Name: "Billing", DSN: "root:secret-idx@tcp(127.0.0.1:1)/idx_billing", SourceDSN: "dbtrail:Src-pass@tcp(db2:3306)/", Flavor: console.FlavorMariaDB},
-		{Name: "pg1", DSN: "root:secret-idx@tcp(127.0.0.1:1)/idx_pg", SourceDSN: "postgres://u:p@pg:5432/app", Flavor: console.FlavorPostgres},
+		{Name: "viewonly", DSN: "root:secret-idx@tcp(127.0.0.1:1)/idx_view"},
 	}, mon, true)
 	mon.mu.Lock()
 	mon.states[added[0].ID] = console.MonitorStatus{State: "failed", Retrying: true, LastError: "the source refused the connection"}
@@ -684,7 +684,7 @@ func TestReplicaStatusEndToEnd(t *testing.T) {
 	}
 	rows.Close()
 	if len(out) != 2 || out[0].channel != "Billing" || out[1].channel != "shop" {
-		t.Fatalf("rows %+v; want Billing and shop, and no PostgreSQL source", out)
+		t.Fatalf("rows %+v; want Billing and shop, and not the server with no source", out)
 	}
 	shop := out[1]
 	if shop.host != "db1" || shop.port != 3307 || shop.io != "Connecting" || shop.sqlRun != "Yes" || shop.behind.Valid || shop.doDB != "shop" || shop.sslAllowed != "Yes" {
@@ -711,9 +711,6 @@ func TestReplicaStatusEndToEnd(t *testing.T) {
 	if err := db.QueryRow("SHOW WARNINGS").Scan(&level, &code, &msg); err != nil || code != 3074 {
 		t.Errorf("SHOW WARNINGS after it: %v %d %q", err, code, msg)
 	}
-	if _, err := db.Exec("SHOW REPLICA STATUS FOR CHANNEL 'pg1'"); !errors.As(err, &me) || me.Number != 1235 {
-		t.Errorf("a PostgreSQL channel: %v, want 1235", err)
-	}
 	if _, err := db.Exec("START REPLICA"); !errors.As(err, &me) || me.Number != 1235 {
 		t.Errorf("START REPLICA: %v, want 1235 (not yet)", err)
 	}
@@ -732,6 +729,33 @@ func TestReplicaStatusEndToEnd(t *testing.T) {
 		if len(cols) != n || k == 0 {
 			t.Errorf("%s: %d columns, %d rows; want %d columns", q, len(cols), k, n)
 		}
+	}
+}
+
+// TestReplicaStatusPostgreSQL: an installation of PostgreSQL sources lists
+// none, and names its sources as channels only to say what they are.
+func TestReplicaStatusPostgreSQL(t *testing.T) {
+	const pw = "Adm1n-pass"
+	addr, _, _ := replicaConsole(t, pw, []console.ServerEntry{
+		{Name: "pg1", DSN: "root:secret-idx@tcp(127.0.0.1:1)/idx_pg", SourceDSN: "postgres://u:p@pg:5432/app", Flavor: console.FlavorPostgres},
+	}, &stubMonitor{}, true)
+	db := openAdmin(t, addr, pw)
+	rows, err := db.Query("SHOW REPLICA STATUS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols, _ := rows.Columns()
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	rows.Close()
+	if n != 0 || len(cols) != 60 {
+		t.Errorf("PostgreSQL sources only: %d rows, %d columns; want MySQL's empty set", n, len(cols))
+	}
+	var me *drivermysql.MySQLError
+	if _, err := db.Exec("SHOW REPLICA STATUS FOR CHANNEL 'PG1'"); !errors.As(err, &me) || me.Number != 1235 || !strings.Contains(me.Message, "PostgreSQL") {
+		t.Errorf("a PostgreSQL channel: %v, want 1235", err)
 	}
 }
 
