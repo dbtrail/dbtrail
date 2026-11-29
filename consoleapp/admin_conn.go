@@ -22,9 +22,9 @@ var errAdminOnly = gomysql.NewError(gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
 		"(CHANGE REPLICATION SOURCE TO, START REPLICA, STOP REPLICA, SHOW REPLICA STATUS); log in with a server's name to query it")
 
 // errAdminNotYet answers a replication statement this version reads and
-// does not run yet: every one but SHOW REPLICA STATUS.
+// does not run yet: CHANGE and RESET.
 var errAdminNotYet = gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET,
-	"this version of DBTrail reads this replication statement and does not run it yet (it runs SHOW REPLICA STATUS): "+
+	"this version of DBTrail reads this replication statement and does not run it yet (it runs SHOW REPLICA STATUS, START REPLICA and STOP REPLICA): "+
 		"add, start and stop the databases DBTrail records in the web interface, or with bintrail-console server add, server start and server stop")
 
 // errAdminPrepared answers a replication statement sent as a prepared
@@ -32,25 +32,39 @@ var errAdminNotYet = gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET,
 var errAdminPrepared = gomysql.NewError(gomysql.ER_UNSUPPORTED_PS,
 	"This command is not supported in the prepared statement protocol yet: send replication statements as text")
 
+// adminNote is one row SHOW WARNINGS lists after a statement: its level
+// (Note, Warning or Error), code and message.
+type adminNote struct {
+	level string
+	code  uint16
+	msg   string
+}
+
+// adminFailure is a statement's error and the rows SHOW WARNINGS lists after
+// it (each failed check of a START, the notes of the channels that were
+// started before one failed).
+type adminFailure struct {
+	*gomysql.MyError
+	more []adminNote
+}
+
+func (f *adminFailure) Unwrap() error { return f.MyError }
+
 // adminAnswer is what the admin connection answers query with.
 func (r *routingHandler) adminAnswer(query string) (*gomysql.Result, error) {
-	if last := r.adminLast; last != nil && replicationShowWarningsRE.MatchString(query) {
-		r.adminLast = nil
-		rs, err := gomysql.BuildSimpleTextResultset([]string{"Level", "Code", "Message"},
-			[][]any{{"Error", int64(last.Code), last.Message}})
-		if err != nil {
-			return nil, err
-		}
-		return &gomysql.Result{Status: gomysql.SERVER_STATUS_AUTOCOMMIT, Resultset: rs}, nil
-	}
-	r.adminLast = nil
 	if replicationShowWarningsRE.MatchString(query) {
-		rs, err := gomysql.BuildSimpleTextResultset([]string{"Level", "Code", "Message"}, nil)
+		var rows [][]any
+		for _, n := range r.adminDiag {
+			rows = append(rows, []any{n.level, int64(n.code), n.msg})
+		}
+		r.adminDiag = nil
+		rs, err := gomysql.BuildSimpleTextResultset([]string{"Level", "Code", "Message"}, rows)
 		if err != nil {
 			return nil, err
 		}
 		return &gomysql.Result{Status: gomysql.SERVER_STATUS_AUTOCOMMIT, Resultset: rs}, nil
 	}
+	r.adminDiag = nil
 	if res, ok := shim.SysVarAnswer(query); ok {
 		return res, nil
 	}
@@ -63,33 +77,53 @@ func (r *routingHandler) adminAnswer(query string) (*gomysql.Result, error) {
 	if shim.IsHandshakeNoise(query) {
 		return &gomysql.Result{Status: gomysql.SERVER_STATUS_AUTOCOMMIT}, nil
 	}
-	res, err := r.adminStatement(query)
+	res, notes, err := r.adminStatement(query)
 	var me *gomysql.MyError
 	if errors.As(err, &me) {
-		r.adminLast = me
+		r.adminDiag = []adminNote{{"Error", me.Code, me.Message}}
+		var f *adminFailure
+		if errors.As(err, &f) {
+			r.adminDiag = append(r.adminDiag, f.more...)
+			err = f.MyError
+		}
+		return nil, err
+	}
+	r.adminDiag = notes
+	if err == nil && res == nil {
+		res = &gomysql.Result{Status: gomysql.SERVER_STATUS_AUTOCOMMIT}
+	}
+	if res != nil {
+		res.Warnings = uint16(min(len(notes), 65535))
 	}
 	return res, err
 }
 
 // adminStatement answers a statement that is not the client's own chatter:
-// SHOW REPLICA STATUS and its spellings; the reader's refusal for a
-// replication statement it cannot read; errAdminNotYet for one it reads and
-// this version does not run; errAdminOnly for anything else.
-func (r *routingHandler) adminStatement(query string) (*gomysql.Result, error) {
+// SHOW REPLICA STATUS and its spellings, START and STOP REPLICA; the
+// reader's refusal for a replication statement it cannot read;
+// errAdminNotYet for one it reads and this version does not run;
+// errAdminOnly for anything else. notes are what SHOW WARNINGS lists after
+// a statement that ran.
+func (r *routingHandler) adminStatement(query string) (*gomysql.Result, []adminNote, error) {
 	st, err := replicastmt.Parse(query)
 	var re *replicastmt.Error
 	switch {
-	case err == nil && st.Verb == replicastmt.VerbShow:
+	case err == nil && (st.Verb == replicastmt.VerbShow || st.Verb == replicastmt.VerbStart || st.Verb == replicastmt.VerbStop):
 		if r.adminVia == nil {
-			return nil, gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, "Fatal error: this connection has no web interface to ask")
+			return nil, nil, gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, "Fatal error: this connection has no web interface to ask")
 		}
-		return r.adminVia.showReplicaStatus(r.admin, st)
+		if st.Verb == replicastmt.VerbShow {
+			res, err := r.adminVia.showReplicaStatus(r.admin, st)
+			return res, nil, err
+		}
+		notes, err := r.adminVia.startStopReplica(r.admin, st)
+		return nil, notes, err
 	case err == nil:
-		return nil, errAdminNotYet
+		return nil, nil, errAdminNotYet
 	case errors.As(err, &re):
-		return nil, gomysql.NewError(re.Code, re.Message)
+		return nil, nil, gomysql.NewError(re.Code, re.Message)
 	}
-	return nil, errAdminOnly
+	return nil, nil, errAdminOnly
 }
 
 // adminPrepare answers COM_STMT_PREPARE on the admin connection.
