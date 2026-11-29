@@ -29,6 +29,8 @@ const (
 	typedTblNoK = "pgbaseline_it_typed_nokey_3315"
 	typedTbl24  = "pgbaseline_it_typed_24h_3315"
 	typedTblFar = "pgbaseline_it_typed_far_3315"
+	typedTblBig = "pgbaseline_it_typed_bigkey"
+	typedTblIT  = "pgbaseline_it_typed_intkey_text"
 )
 
 // A snapshot stores a table's whole numbers, oid, date, uuid and numeric
@@ -48,7 +50,7 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 	dropAll := func() {
 		bg := context.Background()
 		_, _ = setup.Exec(bg, "DROP PUBLICATION IF EXISTS "+typedPub)
-		for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar} {
+		for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar, typedTblBig, typedTblIT} {
 			_, _ = setup.Exec(bg, "DROP TABLE IF EXISTS "+tbl)
 		}
 		_, _ = setup.Exec(bg, "SELECT pg_drop_replication_slot($1) WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name=$1)", typedSlot)
@@ -89,7 +91,13 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 	exec(`INSERT INTO ` + typedTbl24 + ` VALUES (1, '12:00:00', true), (2, '24:00:00', false)`)
 	exec(`CREATE TABLE ` + typedTblFar + ` (id int PRIMARY KEY, ts timestamp, tz timestamptz)`)
 	exec(`INSERT INTO ` + typedTblFar + ` VALUES (1, '2024-01-01 00:00:00', '2024-01-01 00:00:00+00'), (2, '294276-12-31 23:59:59', '2024-01-01 00:00:00+00')`)
-	exec(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s, %s, %s, %s", typedPub, typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar))
+	// A bigint key alone, its extremes and zero among its values.
+	exec(`CREATE TABLE ` + typedTblBig + ` (id bigint PRIMARY KEY, v text)`)
+	exec(`INSERT INTO ` + typedTblBig + ` VALUES (-9223372036854775808, 'min'), (0, 'zero'), (1, 'one'), (9223372036854775807, 'max')`)
+	// A key of an integer then text, the text holding | and \.
+	exec(`CREATE TABLE ` + typedTblIT + ` (id int, k text, v text, PRIMARY KEY (id, k))`)
+	exec(`INSERT INTO ` + typedTblIT + ` VALUES (-2147483648, 'a|b', 'min'), (0, '', 'zero'), (1, 'back\slash', 'one'), (1, 'a|b', 'one again'), (2147483647, 'x', 'max')`)
+	exec(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s, %s, %s, %s, %s, %s", typedPub, typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar, typedTblBig, typedTblIT))
 
 	run := func(off bool) string {
 		t.Helper()
@@ -115,16 +123,57 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"a": "SMALLINT", "b": "INTEGER", "c": "BIGINT", "o": "UINTEGER", "d": "DATE", "u": "UUID",
+	want := map[string]string{"id": "BIGINT", "a": "SMALLINT", "b": "INTEGER", "c": "BIGINT", "o": "UINTEGER", "d": "DATE", "u": "UUID",
 		"n": "DECIMAL(12,2)", "n0": "DECIMAL(15,0)", "w": "DECIMAL(38,4)", "select": "INTEGER", "Mixed Case": "DATE",
 		"bo": "BOOLEAN", "ts": "TIMESTAMP", "ts3": "TIMESTAMP", "tz": "TIMESTAMPTZ", "tm": "TIME"}
 	if !reflect.DeepEqual(got.Columns, want) {
 		t.Fatalf("stored typed: %v, want %v", got.Columns, want)
 	}
-	// The key columns (k text, id bigint) stay text: no key under "key",
-	// and a list of the version before key columns.
-	if got.Key != nil || !strings.HasPrefix(enc, `{"v":2,`) {
-		t.Fatalf("the snapshot's list names key columns: %s", enc)
+	// Of the key (k text, id bigint), id is stored as a number and listed
+	// under "key" (a list of version 3); k stays text.
+	if !reflect.DeepEqual(got.Key, []string{"id"}) || !strings.HasPrefix(enc, `{"v":3,`) {
+		t.Fatalf("the snapshot's list does not name its key column: %s", enc)
+	}
+	// Each table whose key is stored typed: the file holds the key as a
+	// number, its list agrees with the table's shape, and the footer scan
+	// the views read it through takes it.
+	for tbl, want := range map[string]string{typedTbl: "BIGINT", typedTblBig: "BIGINT", typedTblIT: "INTEGER"} {
+		p := path(typedDir, tbl)
+		md := readParquetMetadata(t, p)
+		l, err := baseline.ParsePGTypedColumns(md[baseline.MetaKeyPGTypedColumns])
+		if err != nil || !reflect.DeepEqual(l.Key, []string{"id"}) {
+			t.Fatalf("%s: the list %q reads as %+v, %v", tbl, md[baseline.MetaKeyPGTypedColumns], l, err)
+		}
+		rel, ok, err := baseline.ParsePGRelation(md[baseline.MetaKeyPGRelation])
+		if err != nil || !ok {
+			t.Fatalf("%s: shape %v %v", tbl, ok, err)
+		}
+		if err := baseline.CheckPGTypedColumns(rel, l); err != nil {
+			t.Fatalf("%s: %v", tbl, err)
+		}
+		footers, err := baseline.TableFootersFor(ctx, []string{p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range footers {
+			if f.PGTypedUnusable != "" || f.PGStored["id"] != want {
+				t.Fatalf("%s: the footer scan: unusable %q, stored %v", tbl, f.PGTypedUnusable, f.PGStored)
+			}
+		}
+		db, err := sql.Open("duckdb", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var typ string
+		err = db.QueryRow("SELECT typeof(id) FROM read_parquet('" + p + "') LIMIT 1").Scan(&typ)
+		db.Close()
+		if err != nil || typ != want {
+			t.Fatalf("%s: the file holds id as %s (%v)", tbl, typ, err)
+		}
+	}
+	// With typed columns off the key is text too.
+	if v, ok := readParquetMetadata(t, path(textDir, typedTblBig))[baseline.MetaKeyPGTypedColumns]; ok {
+		t.Errorf("typed columns off: the bigint key table stores %s", v)
 	}
 	for _, p := range []string{path(typedDir, typedTblBC), path(typedDir, typedTblNoK), path(typedDir, typedTbl24), path(typedDir, typedTblFar), path(textDir, typedTbl), path(textDir, typedTblBC)} {
 		if v, ok := readParquetMetadata(t, p)[baseline.MetaKeyPGTypedColumns]; ok {
@@ -134,7 +183,7 @@ func TestPGBaseline_TypedColumns(t *testing.T) {
 
 	// The views of both snapshots, as the copy writes them for its own
 	// session: the same columns, types and rows.
-	for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar} {
+	for _, tbl := range []string{typedTbl, typedTblBC, typedTblNoK, typedTbl24, typedTblFar, typedTblBig, typedTblIT} {
 		var shapes, rows [2][]string
 		for i, dir := range []string{textDir, typedDir} {
 			p := path(dir, tbl)

@@ -45,12 +45,14 @@ import (
 // nan and 3 mons as 3 months, so their PostgreSQL text could not be read
 // back from a stored value. timetz stays text too.
 //
-// The primary key's columns stay text in every file this build writes: the
-// key a change carries is that text (pgdelta.KeyOf), and the pairs beside a
-// file find their rows by it. A list of version 3 may name an integer key
-// column stored as its type (int2, int4 or int8, whose text has one
-// spelling for each value), listed again under "key"; the readers spell it
-// back as its text (PGTextSQL). No writer writes one yet.
+// A primary key column is stored typed only when it is int2, int4 or int8,
+// whose text has one spelling for each value (pgTypedKeyAs); every other key
+// column stays text. The key a change carries is that text (pgdelta.KeyOf),
+// and the pairs beside a file find their rows by it, so every reader that
+// matches a key spells a stored one back as its text (PGTextSQL). A file
+// that stores a key column typed says so in its list, under "key"
+// (version 3, EncodePGTypedFor): a build before it refuses the file instead
+// of reading its key as text.
 
 // MetaKeyPGTypedColumns lists, on a PostgreSQL source's snapshot file, the
 // columns the file holds as their type and not as text, each type the one
@@ -138,9 +140,11 @@ func PGTypedAs(c PGColumn) string {
 }
 
 // PGTypedColumns are the columns of rel a snapshot file stores typed, by
-// name: every column PGTypedAs gives a type, but the primary key's. A table
-// with no primary key recorded stores none: its rows are told apart by
-// other columns, which must stay text.
+// name: every column PGTypedAs gives a type, but of the primary key only
+// the whole numbers (pgTypedKeyAs). A table with no primary key recorded
+// stores none: its rows are told apart by other columns, which must stay
+// text. A writer writes its list with EncodePGTypedFor, which names the
+// key columns among them.
 func PGTypedColumns(rel PGRelation) map[string]string {
 	if !pgTypedTable(rel) {
 		return nil
@@ -152,6 +156,9 @@ func PGTypedColumns(rel PGRelation) map[string]string {
 	out := map[string]string{}
 	for _, c := range rel.Columns {
 		if key[c.Name] {
+			if as := pgTypedKeyAs(c); as != "" {
+				out[c.Name] = as
+			}
 			continue
 		}
 		if as := PGTypedAs(c); as != "" {
@@ -166,7 +173,8 @@ func PGTypedColumns(rel PGRelation) map[string]string {
 
 // EncodePGTypedColumns is the footer value for columns, none of them a
 // primary key column, of the lowest version that holds every one of their
-// types: EncodePGTypedList with no key.
+// types: EncodePGTypedList with no key. A writer writes with
+// EncodePGTypedFor, which names the key columns a list holds.
 func EncodePGTypedColumns(columns map[string]string) (string, error) {
 	return EncodePGTypedList(columns, nil)
 }
@@ -178,6 +186,20 @@ func EncodePGTypedColumns(columns map[string]string) (string, error) {
 // readers refuse.
 func EncodePGTypedList(columns map[string]string, key []string) (string, error) {
 	return pgtypedlist.Encode(columns, key)
+}
+
+// EncodePGTypedFor is the footer value a writer writes for columns, the
+// columns of a table whose primary key is primaryKey that its file stores
+// typed: those of the key are listed under "key" (version 3), so no file
+// stores a key column typed under a list that does not say so.
+func EncodePGTypedFor(primaryKey []string, columns map[string]string) (string, error) {
+	var key []string
+	for _, k := range primaryKey {
+		if _, ok := columns[k]; ok {
+			key = append(key, k)
+		}
+	}
+	return EncodePGTypedList(columns, key)
 }
 
 // ParsePGTypedColumns reads a MetaKeyPGTypedColumns value

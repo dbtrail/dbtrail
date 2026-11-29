@@ -744,7 +744,7 @@ func copyTable(ctx context.Context, conn *pgx.Conn, t tableInfo, outPath string,
 	}
 	var w rowWriter
 	if len(typed) > 0 {
-		enc, err := baseline.EncodePGTypedColumns(typed)
+		enc, err := baseline.EncodePGTypedFor(t.PrimaryKey, typed)
 		if err != nil {
 			return 0, err
 		}

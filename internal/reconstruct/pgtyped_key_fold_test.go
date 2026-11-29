@@ -14,9 +14,9 @@ import (
 )
 
 // foldTypedList is the list a fold or a merge of this version writes for
-// foldRel, written out by hand: every column a snapshot stores typed but the
-// key, at the lowest version that holds them (2, for the boolean).
-const foldTypedList = `{"v":2,"columns":{"b":"BOOLEAN","d":"DATE","n":"DECIMAL(12,2)","tm":"TIME","ts":"TIMESTAMP","tz":"TIMESTAMPTZ"}}`
+// foldRel, written out by hand: every column a snapshot stores typed, the
+// integer key id among them and listed under "key" (version 3).
+const foldTypedList = `{"v":3,"columns":{"b":"BOOLEAN","d":"DATE","id":"INTEGER","n":"DECIMAL(12,2)","tm":"TIME","ts":"TIMESTAMP","tz":"TIMESTAMPTZ"},"key":["id"]}`
 
 // requireRereadable fails t unless the file a fold or a merge wrote at path
 // can be read again by this version as a base: its footer lists want (""
@@ -86,9 +86,9 @@ func writeFoldBaseKeyTyped(t *testing.T, path string, rows [][]string) {
 // A fold whose base stores its integer key typed (a footer of version 3)
 // starts (checkPGFoldable), finds the rows its pairs change by their key's
 // text, with the key index and without, and leaves the same rows as the
-// fold of the same base written as text: none twice, none lost. This
-// version writes the folded file with the key as text again, under the list
-// it writes for any table.
+// fold of the same base written as text: none twice, none lost. Both
+// folds write the key typed, as a snapshot of this version does, under a
+// list of version 3.
 func TestPGFoldOfABaseWithItsKeyTyped(t *testing.T) {
 	ctx := context.Background()
 	duck, err := sql.Open("duckdb", "")
@@ -165,7 +165,7 @@ func TestPGFoldOfABaseWithItsKeyTyped(t *testing.T) {
 			t.Errorf("%s: the folded file reads otherwise than the chain left it:\n%s\nwant\n%s", name, strings.Join(got, "\n"), strings.Join(expect, "\n"))
 		}
 		requireRereadable(t, name, p, foldTypedList)
-		if err := duck.QueryRow("SELECT typeof(id) FROM read_parquet('" + p + "') LIMIT 1").Scan(&typ); err != nil || typ != "VARCHAR" {
+		if err := duck.QueryRow("SELECT typeof(id) FROM read_parquet('" + p + "') LIMIT 1").Scan(&typ); err != nil || typ != "INTEGER" {
 			t.Errorf("%s: the fold holds id as %s (%v)", name, typ, err)
 		}
 	}

@@ -3627,10 +3627,19 @@ table's first rows; a column with a value per row is not. Every reader that need
 reconstruct, refreshes, a views file that follows later snapshots) gets
 exactly the text the value was written from.
 
+The columns of the primary key are stored as their type only when they are
+`smallint`, `integer` or `bigint`. A filter or a join on such a key can
+then skip the parts of the file whose values it cannot match, which it
+cannot do on text. The changes after the snapshot find their rows by the
+key's text, and a whole number has one text for each value, so every
+reader that matches a key writes the stored number back as that text. A key
+of text and a number, such as `(k text, id bigint)`, stores `id` as a
+number and keeps `k` as text.
+
 Some columns stay text all the same:
 
-- the columns of the primary key, which the changes after the snapshot
-  find their rows by;
+- the columns of the primary key of any other type (`uuid`, `numeric`,
+  `date`, text...);
 - every column of a table with no primary key;
 - every column of a table that holds a value that would not read back as the
   same text, such as a `date` or a `timestamp` before the common era, `NaN`
@@ -3666,6 +3675,13 @@ before this one reads a stored `boolean` as `true` and `false` and a stored
 `timestamptz` in the reading session's time zone. A DBTrail older than this one must
 not read the snapshots this one writes; until every reader is upgraded, set
 `BINTRAIL_PG_TYPED_COPY=0` where snapshots are taken.
+
+A file whose key is stored as a number says so in its footer. DBTrail
+0.154.1 and earlier refuse such a file with a message to update DBTrail or
+take a new snapshot; they never read the key as text. A
+snapshot of an older version, its key as text, reads as before, and the
+first refresh that writes the table again stores its whole number key as a
+number, with nothing to do by hand.
 
 ---
 

@@ -102,7 +102,7 @@ func writeTypedBase(t *testing.T, root string, typed bool, rows [][]string) stri
 	var w writer
 	if typed {
 		cols := baseline.PGTypedColumns(typedRel)
-		enc, err := baseline.EncodePGTypedColumns(cols)
+		enc, err := baseline.EncodePGTypedFor(typedRel.PrimaryKey, cols)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -300,7 +300,8 @@ func TestPGTypedViewSameAsText(t *testing.T) {
 				}
 				tbl := typedTable(t, base)
 				if typed {
-					if len(tbl.PGStored) != 14 {
+					// 14 columns of before and the key's integer part, id.
+					if len(tbl.PGStored) != 15 || tbl.PGStored["id"] != "BIGINT" {
 						t.Fatalf("the footer of the typed file says %d stored columns: %v", len(tbl.PGStored), tbl.PGStored)
 					}
 				}
@@ -654,6 +655,12 @@ func TestPGTypedFollowingViewSameAsText(t *testing.T) {
 		return snap
 	}
 	textSnap, typedSnap := mk("2026-04-30T03-00-00Z", false), mk("2026-04-30T04-00-00Z", true)
+	// The typed snapshot stores its key's integer part as a number: the
+	// following view reads it, through union_by_name, beside the text of
+	// the pairs.
+	if typed := typedTable(t, filepath.Join(typedSnap, "public", "orders.parquet")); typed.PGStored["id"] != "BIGINT" {
+		t.Fatalf("the typed snapshot stores %v", typed.PGStored)
+	}
 	point := func(snap string) {
 		cur := filepath.Join(root, baseline.CurrentLinkName)
 		os.Remove(cur)
@@ -686,6 +693,17 @@ func TestPGTypedFollowingViewSameAsText(t *testing.T) {
 		if !strings.HasSuffix(c, " VARCHAR") {
 			t.Fatalf("a following view reads %s", c)
 		}
+	}
+	// Following the newest snapshot, the typed one: the same rows, every
+	// column text.
+	newest := typedTable(t, filepath.Join(typedSnap, "public", "orders.parquet"))
+	db := execViews(t, pgPairGenerate(root, FollowNewest, newest))
+	rows, err := viewRows(db)
+	if err != nil {
+		t.Fatalf("following the newest snapshot: %v", err)
+	}
+	if shape := viewShape(t, db); !reflect.DeepEqual(shape, shapes[0]) || !reflect.DeepEqual(rows, got[0]) {
+		t.Fatalf("following the newest snapshot:\n%v\n%v\n%s\n%s", shapes[0], shape, strings.Join(got[0], "\n"), strings.Join(rows, "\n"))
 	}
 }
 

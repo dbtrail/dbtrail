@@ -67,9 +67,19 @@ func isPGNotTyped(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "Invalid Input Error: "+baseline.PGNotTypedMark)
 }
 
-// withPGTyped is md with the footer key that lists typed.
+// withPGTyped is md with the footer key that lists typed, its key columns
+// (of the shape md records) listed under "key" (baseline.EncodePGTypedFor).
 func withPGTyped(md map[string]string, typed map[string]string) (map[string]string, error) {
-	enc, err := baseline.EncodePGTypedColumns(typed)
+	rel, ok, err := baseline.ParsePGRelation(md[baseline.MetaKeyPGRelation])
+	if err != nil {
+		return nil, fmt.Errorf("the table's recorded shape: %w", err)
+	}
+	if !ok && len(typed) > 0 {
+		// pgFoldTypedColumns gives none without a shape: no caller gets
+		// here, and a list whose key columns are unknown is never written.
+		return nil, fmt.Errorf("columns stored typed with no recorded shape to name the key columns among them")
+	}
+	enc, err := baseline.EncodePGTypedFor(rel.PrimaryKey, typed)
 	if err != nil {
 		return nil, err
 	}

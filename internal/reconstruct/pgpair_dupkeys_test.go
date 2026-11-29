@@ -322,11 +322,38 @@ func TestPGChainKeyFaults(t *testing.T) {
 			[]pair{{[]dupChange{{gone: []string{`a|b\c`}, at: -1}}}},
 			0, 0, 1, 1},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
+	// Each case runs on a file of text and, when every key value of its
+	// file is a whole number, again on a file that stores the key columns
+	// as numbers, as a snapshot stores an integer key: the check reads the
+	// key as text either way.
+	type run struct {
+		i        int
+		keyTyped bool
+	}
+	var runs []run
+	for i, c := range cases {
+		runs = append(runs, run{i, false})
+		if dupIntKeys(c.cols, c.keyCols, c.base) {
+			runs = append(runs, run{i, true})
+		}
+	}
+	if len(runs) < len(cases)+10 {
+		t.Fatalf("only %d of %d cases run with the key stored as a number", len(runs)-len(cases), len(cases))
+	}
+	for _, r := range runs {
+		c := cases[r.i]
+		name := c.name
+		if r.keyTyped {
+			name += ", the key stored as a number"
+		}
+		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			base := filepath.Join(dir, "public", "orders.parquet")
-			writeDupBase(t, base, c.cols, c.base...)
+			if r.keyTyped {
+				writeDupBaseKeyTyped(t, base, c.cols, c.keyCols, c.base...)
+			} else {
+				writeDupBase(t, base, c.cols, c.base...)
+			}
 			var dead, rows []string
 			for seq, p := range c.pairs {
 				d, r := writeDupPair(t, base, seq, c.cols, c.keyCols, p.changes...)
