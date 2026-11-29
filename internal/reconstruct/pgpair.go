@@ -116,6 +116,34 @@ var (
 // count from it; a pair without one is a chain an update does not continue.
 const pgPairMetaKeyRows = "bintrail.pgdelta_rows"
 
+// pgPairMetaKeyChecked is "1" on both files of a pair whose chain (the
+// pairs before it and itself) passed pgChainKeyFaults before it was
+// published. A chain whose last pair has it is not checked again when it is
+// read; one without it, from a build before the check, is checked once
+// (pgPrevPairOf).
+const pgPairMetaKeyChecked = "bintrail.pgdelta_keys_checked"
+
+// pgPairCheckOff turns the check of each pair off, as a build before it
+// wrote pairs: a test reaches an unmarked chain with it.
+var pgPairCheckOff = false
+
+// pgPairMarkAnyway marks a pair checked though pgPairCheckOff skipped its
+// check: a test reaches, with it, a chain that holds a key wrongly and that
+// nothing checks before it ends, which is what the checks of a fold and of
+// the slow path's starting file are left for.
+var pgPairMarkAnyway = false
+
+// pgPrevChainCheck is pgChainKeyFaults as pgPrevPairOf calls it, a seam a
+// test counts the checks through.
+var pgPrevChainCheck = pgChainKeyFaults
+
+// pgCheckedChains holds the unmarked chains found sound in this process,
+// keyed by the file they were written for and their last pair's write
+// (pgPrevPair.base, .run): a chain carried forward unchanged is the same
+// files at every update, and is not checked again while it is. Only chains
+// from a build before the check get here, and those end, so it stays small.
+var pgCheckedChains sync.Map
+
 // pgPairEligible is the part of the decision that opens no file: whether a
 // PostgreSQL table that changed may be published as its previous file and a
 // pair, on top of what carrying a file forward already requires.
@@ -403,6 +431,12 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 	if counted {
 		md[pgPairMetaKeyRows] = strconv.FormatInt(rowsAfter, 10)
 	}
+	// A pair is published only once the chain it ends has been checked
+	// (below), so its footer can say so before the check runs: one that
+	// fails it is removed.
+	if !pgPairCheckOff || pgPairMarkAnyway {
+		md[pgPairMetaKeyChecked] = "1"
+	}
 	// The chain this run leaves, or folds: the pairs before, then this
 	// window's, which a window with no change has none of.
 	var deadFiles, rowsFiles []string
@@ -513,6 +547,36 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 		return true, nil
 	}
 
+	// The chain this pair ends, held to one row per key it changes and none
+	// per key it deletes before anything of it is linked into the folder
+	// (pgChainKeyFaults): a pair that fails is never in a snapshot. The
+	// chain before it passed the same check when it was published, or when
+	// it was read (pgPrevPairOf), so the fault is this pair's own. The table
+	// is then written row by row instead: from the file and the chain before
+	// (the caller checks that chain again), or, for a first pair, from the
+	// file and every change since it.
+	if !pgPairCheckOff {
+		stepAt = time.Now()
+		cerr := pgChainKeyFaults(ctx, duck, src, deadFiles, rowsFiles, pgKeyCheck{in.Schema, in.Table, keyCols})
+		steps.keyCheck = time.Since(stepAt)
+		if cerr != nil {
+			if uerr := unmake(); uerr != nil {
+				return false, errors.Join(cerr, uerr)
+			}
+			if xerr := ctx.Err(); xerr != nil {
+				return false, xerr
+			}
+			var bad *pgChainKeysError
+			if !errors.As(cerr, &bad) {
+				bad = &pgChainKeysError{err: cerr}
+			}
+			slog.Warn("a table's delta pair holds some keys more than once, keeps rows it deletes, spells its keys unlike the file, or could not be checked; the pair is not published and the table is written row by row instead. No snapshot was published with it",
+				append(append([]any{"schema", in.Schema, "table", in.Table, "pair", seq}, bad.logAttrs()...),
+					append([]any{"error", cerr}, steps.attrs(false)...)...)...)
+			return false, nil
+		}
+	}
+
 	// From here the table is published or the table fails: the pairs before
 	// are linked beside the new pair, then the file, after which a full
 	// merge would write through it. Every one of them was checked against
@@ -610,6 +674,9 @@ type pgPairSteps struct {
 	pairWrite  time.Duration
 	carry      time.Duration
 	foldPair   time.Duration
+	// keyCheck is the check of the chain a pair ends, before it is
+	// published (pgChainKeyFaults).
+	keyCheck time.Duration
 }
 
 // attrs is the steps as a log line's fields, in milliseconds, and total_ms
@@ -620,6 +687,9 @@ func (s pgPairSteps) attrs(ending bool) []any {
 		"fetch_ms", s.fetch.Milliseconds(), "fold_ms", s.fold.Milliseconds(),
 		"positions_ms", s.positions.Milliseconds(), "pair_write_ms", s.pairWrite.Milliseconds(),
 		"carry_ms", s.carry.Milliseconds(),
+	}
+	if s.keyCheck > 0 {
+		a = append(a, "key_check_ms", s.keyCheck.Milliseconds())
 	}
 	if s.indexBuilt > 0 {
 		a = append(a, "lookup_index_built_ms", s.indexBuilt.Milliseconds())
@@ -867,48 +937,55 @@ func materializePGBaseWithPair(ctx context.Context, basePath string, prev *pgPre
 // there). Reading from the file's floor is always right, so nothing here is
 // an error.
 //
-// columns are the file's, as its footer records them.
-func pgPrevPairOf(ctx context.Context, cfg FullTableConfig, srcPath string, bmeta baseline.DumpMetadata, columns []string) (prev *pgPrevPair, why string) {
+// columns are the file's, as its footer records them; keyColumns its key's,
+// in the order the index writes a key in.
+//
+// A chain whose last pair is not marked checked (pgPairMetaKeyChecked), as
+// a build before the check of each pair wrote it, is checked here, once per
+// process (pgCheckedChains). bad is true when it fails: the table must then
+// be written row by row from its file and every change since it, and the
+// chain neither continued nor carried forward as it is.
+func pgPrevPairOf(ctx context.Context, cfg FullTableConfig, srcPath string, bmeta baseline.DumpMetadata, columns, keyColumns []string) (prev *pgPrevPair, why string, bad bool) {
 	if !pgTableDeltas() || cfg.OutputFormat != OutputFormatParquet || strings.HasPrefix(srcPath, "s3://") {
-		return nil, ""
+		return nil, "", false
 	}
 	names, err := pgPairBeside(srcPath)
 	if err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	if len(names) == 0 {
-		return nil, ""
+		return nil, "", false
 	}
 	dir := filepath.Dir(srcPath)
 	table := strings.TrimSuffix(pgTableFile(srcPath), ".parquet")
 	chain, err := pgdelta.ChainOf(table, names)
 	if err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	// pgPairBeside held the chain to the snapshot's record: the names say a
 	// chain is whole up to its last pair, only the record that the last
 	// pairs are all there.
 	duck, err := sql.Open("duckdb", "")
 	if err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	defer duck.Close()
 	applyDuckDBTuning(ctx, duck, cfg.DuckDBTuning)
 	fi, err := os.Stat(srcPath)
 	if err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	baseRows, err := pgdelta.BaseRows(ctx, duck, srcPath)
 	if err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	baseID, err := pgdelta.BaseID(bmeta, fi.Size(), baseRows)
 	if err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	footer, err := pgdelta.CheckChain(ctx, duck, dir, chain, baseID, columns)
 	if err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	last := chain.Pairs[len(chain.Pairs)-1]
 	p := &pgPrevPair{seq: last.Seq, run: footer[pgdelta.MetaKeyRun], base: baseID}
@@ -917,7 +994,7 @@ func pgPrevPairOf(ctx context.Context, cfg FullTableConfig, srcPath string, bmet
 		p.rows = append(p.rows, filepath.Join(dir, pr.New))
 	}
 	if p.meta, err = baseline.ReadParquetMetadata(p.rows[len(p.rows)-1]); err != nil {
-		return nil, err.Error()
+		return nil, err.Error(), false
 	}
 	// What the next pair is published beside is checked against the
 	// snapshot's record of its files, as a file carried forward is: a
@@ -926,7 +1003,7 @@ func pgPrevPairOf(ctx context.Context, cfg FullTableConfig, srcPath string, bmet
 	for i := range p.dead {
 		for _, f := range []string{p.dead[i], p.rows[i]} {
 			if err := baselineintegrity.ValidateLocalFileOnce(f); err != nil {
-				return nil, fmt.Sprintf("the delta beside the previous file does not pass the snapshot's record of it: %v", err)
+				return nil, fmt.Sprintf("the delta beside the previous file does not pass the snapshot's record of it: %v", err), false
 			}
 		}
 	}
@@ -936,13 +1013,13 @@ func pgPrevPairOf(ctx context.Context, cfg FullTableConfig, srcPath string, bmet
 	// (the file's own line). One of its own it cannot have: no pair is
 	// written over a loss. Anything else is not a pair of this file's.
 	case p.meta.CaptureGap != bmeta.CaptureGap:
-		return nil, "the delta beside the previous file records another loss of captured changes than its file"
+		return nil, "the delta beside the previous file records another loss of captured changes than its file", false
 	case p.meta.LSN == 0 || p.meta.LSN < bmeta.LSN || p.meta.PGDeltaSince == "" || p.meta.SnapshotTimestamp.IsZero():
-		return nil, "the delta beside the previous file does not record where its window ended"
+		return nil, "the delta beside the previous file does not record where its window ended", false
 	case perr != nil || n < 0:
 		// Written by an earlier version, or by an update whose count did not
 		// add up: the window from the file's floor counts the table again.
-		return nil, "the delta beside the previous file does not record how many rows the table holds"
+		return nil, "the delta beside the previous file does not record how many rows the table holds", false
 	}
 	p.tableRows = n
 	// A chain that is whole and already too long or too large beside its
@@ -953,7 +1030,7 @@ func pgPrevPairOf(ctx context.Context, cfg FullTableConfig, srcPath string, bmet
 		for _, f := range []string{p.dead[i], p.rows[i]} {
 			st, serr := os.Stat(f)
 			if serr != nil {
-				return nil, fmt.Sprintf("could not size the delta beside the previous file: %v", serr)
+				return nil, fmt.Sprintf("could not size the delta beside the previous file: %v", serr), false
 			}
 			p.size += st.Size()
 		}
@@ -963,10 +1040,28 @@ func pgPrevPairOf(ctx context.Context, cfg FullTableConfig, srcPath string, bmet
 	// from its chain start.
 	start, serr := pgRowsStart(bmeta)
 	if serr != nil || start.IsZero() {
-		return nil, "the previous file does not record a time its rows stand at that can be read"
+		return nil, "the previous file does not record a time its rows stand at that can be read", false
 	}
 	p.over = pgChainOver(last.Seq, p.size-fi.Size(), fi.Size(), cfg.At.Sub(start))
-	return p, ""
+	// A chain from a build that published pairs unchecked: checked now,
+	// before it is continued, folded or carried forward.
+	if footer[pgPairMetaKeyChecked] != "1" {
+		memo := p.base + "|" + p.run
+		if _, sound := pgCheckedChains.Load(memo); !sound {
+			if len(keyColumns) == 0 {
+				return nil, "the delta beside the previous file was written before each pair was checked, and the file records no key to check it by", false
+			}
+			schema := filepath.Base(dir)
+			if err := pgPrevChainCheck(ctx, duck, srcPath, p.dead, p.rows, pgKeyCheck{schema, table, keyColumns}); err != nil {
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr.Error(), false
+				}
+				return nil, "the delta beside the previous file, written before each pair was checked, " + err.Error(), true
+			}
+			pgCheckedChains.Store(memo, true)
+		}
+	}
+	return p, "", false
 }
 
 // pgChainAgainstManifest says why the chain beside the table file at

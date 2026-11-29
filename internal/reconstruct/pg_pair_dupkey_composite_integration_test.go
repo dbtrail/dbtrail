@@ -230,7 +230,11 @@ func TestReconstructTables_PGPairFoldFaultsKeyDeclaredOutOfOrder(t *testing.T) {
 				change(0x700, 12*time.Minute)
 				r.run(r.off, at1, false)
 				reconstruct.LosePGPositionOnce(t, "2|19")
+				// Published unchecked but marked checked: only the fold's
+				// and the slow path's own checks are left to find it.
+				reconstruct.SkipPGPairCheckKeepMark(t)
 				r.run(r.on, at1, true)
+				reconstruct.WithoutPGPairCheckOff(t)
 				if r.pairs(r.on, at1) != 1 {
 					t.Fatalf("%d pairs after the first update; want the one that missed a row", r.pairs(r.on, at1))
 				}

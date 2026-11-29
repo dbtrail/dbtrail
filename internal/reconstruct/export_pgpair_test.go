@@ -82,3 +82,60 @@ func SkewPGFoldTotal(t *testing.T) *int {
 	t.Cleanup(func() { pgFoldPair = prev })
 	return n
 }
+
+// WithoutPGPairCheck makes, for one test, every pair written as a build
+// before the check of each pair wrote it: not checked before it is
+// published, and not marked checked in its footer.
+func WithoutPGPairCheck(t *testing.T) {
+	t.Helper()
+	prev := pgPairCheckOff
+	pgPairCheckOff = true
+	t.Cleanup(func() { pgPairCheckOff = prev })
+}
+
+// CountPGChainChecks counts, for one test, the checks of a chain read beside
+// a previous file whose last pair is not marked checked (pgPrevPairOf), and
+// forgets the chains found sound before it.
+func CountPGChainChecks(t *testing.T) *int {
+	t.Helper()
+	prev, n := pgPrevChainCheck, new(int)
+	pgPrevChainCheck = func(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck) error {
+		*n++
+		return prev(ctx, duck, base, dead, rows, key)
+	}
+	pgCheckedChains.Clear()
+	t.Cleanup(func() { pgPrevChainCheck = prev; pgCheckedChains.Clear() })
+	return n
+}
+
+// CancelOnPGPositions cancels, for one test, the given context right after
+// the next pair finds its rows: the check before the pair is published runs
+// on a cancelled context.
+func CancelOnPGPositions(t *testing.T, cancel func()) {
+	t.Helper()
+	prev := pgBasePositionsOf
+	pgBasePositionsOf = func(ctx context.Context, db *sql.DB, basePath string, keyColumns []string, keys []string) (map[string]int64, error) {
+		found, err := prev(ctx, db, basePath, keyColumns, keys)
+		cancel()
+		return found, err
+	}
+	t.Cleanup(func() { pgBasePositionsOf = prev })
+}
+
+// WithoutPGPairCheckOff ends, within a test, what WithoutPGPairCheck began:
+// the pairs written after it are checked and marked again.
+func WithoutPGPairCheckOff(t *testing.T) {
+	t.Helper()
+	pgPairCheckOff, pgPairMarkAnyway = false, false
+}
+
+// SkipPGPairCheckKeepMark makes, for one test, every pair published
+// unchecked but marked checked, until WithoutPGPairCheckOff: a chain that
+// says it was checked and was not, which only the fold's and the slow
+// path's own checks then find.
+func SkipPGPairCheckKeepMark(t *testing.T) {
+	t.Helper()
+	prevOff, prevMark := pgPairCheckOff, pgPairMarkAnyway
+	pgPairCheckOff, pgPairMarkAnyway = true, true
+	t.Cleanup(func() { pgPairCheckOff, pgPairMarkAnyway = prevOff, prevMark })
+}
