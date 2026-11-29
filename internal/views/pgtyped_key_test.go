@@ -1,0 +1,369 @@
+package views
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/pgdelta"
+)
+
+// A file may store a table's integer key columns as their type. A pinned
+// view then reads the key as it is from the file, and as its type from the
+// rows beside the file (the .pgnew files and a tail), which are text: each
+// key must still name one row, the newest. These tests write the same rows
+// with the key as text and typed (setting PGStored by hand, as a footer that
+// lists a key column would), and ask both views for the same rows.
+
+// keyCase is one table of these tests.
+type keyCase struct {
+	name string
+	rel  baseline.PGRelation
+	// keyTyped is what the typed file stores each integer key column as.
+	keyTyped map[string]string
+	rows     [][]string
+	// pair is the pair's changes by key parts: a row, or nil to delete.
+	pairUp  [][]string
+	pairDel [][]string
+	// tail is the tail's rows: upserts, and the keys it deletes.
+	tailUp  [][]string
+	tailDel [][]string
+}
+
+func (c keyCase) cols() []string {
+	out := make([]string, len(c.rel.Columns))
+	for i, col := range c.rel.Columns {
+		out[i] = col.Name
+	}
+	return out
+}
+
+func (c keyCase) keyOf(row []string) string {
+	return pgdelta.KeyOf(row[:len(c.rel.PrimaryKey)])
+}
+
+func keyCases() []keyCase {
+	newOrder := baseline.PGRelation{OID: 33600, PrimaryKey: []string{"no_w_id", "no_d_id", "no_o_id"}, Collations: true, Columns: []baseline.PGColumn{
+		{Name: "no_w_id", TypeOID: 23, TypeMod: -1, Type: "integer", NotNull: true, Ordinal: 1},
+		{Name: "no_d_id", TypeOID: 21, TypeMod: -1, Type: "smallint", NotNull: true, Ordinal: 2},
+		{Name: "no_o_id", TypeOID: 20, TypeMod: -1, Type: "bigint", NotNull: true, Ordinal: 3},
+	}}
+	intText := baseline.PGRelation{OID: 33601, PrimaryKey: []string{"id"}, Collations: true, Columns: []baseline.PGColumn{
+		{Name: "id", TypeOID: 20, TypeMod: -1, Type: "bigint", NotNull: true, Ordinal: 1},
+		{Name: "t", TypeOID: 25, TypeMod: -1, Type: "text", Ordinal: 2},
+	}}
+	return []keyCase{
+		{
+			name: "every column an integer key", rel: newOrder,
+			keyTyped: map[string]string{"no_w_id": "INTEGER", "no_d_id": "SMALLINT", "no_o_id": "BIGINT"},
+			rows: [][]string{{"1", "1", "1"}, {"1", "1", "2"}, {"1", "2", "1"}, {"2", "1", "1"},
+				{"-2147483648", "-32768", "-9223372036854775808"}, {"2147483647", "32767", "9223372036854775807"}, {"0", "0", "0"}},
+			pairUp:  [][]string{{"5", "5", "5"}, {"1", "2", "1"}},
+			pairDel: [][]string{{"1", "1", "2"}, {"-2147483648", "-32768", "-9223372036854775808"}},
+			tailUp:  [][]string{{"2", "1", "1"}, {"9", "9", "9"}, {"-9", "-9", "-9"}},
+			tailDel: [][]string{{"0", "0", "0"}},
+		},
+		{
+			name: "an integer key and text", rel: intText,
+			keyTyped: map[string]string{"id": "BIGINT"},
+			rows: [][]string{{"1", "a|b"}, {"2", `back\slash`}, {"0", ""}, {"-1", N}, {"10", "01"},
+				{"-9223372036854775808", "min"}, {"9223372036854775807", "max"}},
+			pairUp:  [][]string{{"1", "changed"}, {"3", "new"}},
+			pairDel: [][]string{{"2"}, {"0"}},
+			tailUp:  [][]string{{"10", "tail"}, {"11", N}, {"12", "x|y"}},
+			tailDel: [][]string{{"-1"}},
+		},
+		{
+			name: "a key of an integer and text", rel: typedRel,
+			keyTyped: map[string]string{"id": "BIGINT"},
+			rows:     typedRows(),
+			pairUp: [][]string{
+				{"1", "a|b", "5", "6", "7", "8", "2000-01-01", "12345678-9abc-def0-1234-56789abcdef0", "-0.05", "8", "8.0000", "0.20", "9", "changed", "f", "2000-01-01 00:00:00", "2000-01-01 00:00:00+00", "11:11:11", "2.5", "2 days", "chg  "},
+				{"99", "new", N, "1", N, "1", "infinity", N, "12.34", N, "0.0000", N, N, "inserted", N, "infinity", N, "00:00:00", N, N, N},
+			},
+			pairDel: [][]string{{"2", `back\slash`}},
+			tailUp: [][]string{
+				{"3", "", "1", "1", "1", "1", "2024-02-29", N, "0.01", "1", "1.0000", "0.01", "1", "tail", "t", "2024-02-29 00:00:00", "2024-02-29 00:00:00+00", "23:00:00", "3", "1 day", "tl   "},
+				{"100", "t", "2", "2", "2", "2", "10000-01-01", N, N, N, N, N, N, "tail new", "f", N, "-infinity", N, N, N, N},
+				// The key of a row the file holds, with another text part.
+				{"1", "A|B", N, N, N, N, N, N, N, N, N, N, N, "same id", N, N, N, N, N, N, N},
+			},
+			tailDel: [][]string{{"5", "inf"}},
+		},
+	}
+}
+
+// writeKeyBase writes the case's file under root as a snapshot writes it,
+// its footer naming the columns it stores typed other than the key. Typed,
+// the key columns of c.keyTyped are stored as their type too.
+func writeKeyBase(t *testing.T, root string, c keyCase, typed bool) string {
+	t.Helper()
+	path := filepath.Join(root, "2026-04-30T03-00-00Z", "public", "orders.parquet")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shape, err := c.rel.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := map[string]string{baseline.MetaKeyPGRelation: shape}
+	stored := map[string]string{}
+	if typed {
+		if cols := baseline.PGTypedColumns(c.rel); len(cols) > 0 {
+			enc, err := baseline.EncodePGTypedColumns(cols)
+			if err != nil {
+				t.Fatal(err)
+			}
+			md[baseline.MetaKeyPGTypedColumns] = enc
+			for k, as := range cols {
+				stored[k] = as
+			}
+		}
+		for k, as := range c.keyTyped {
+			stored[k] = as
+		}
+	}
+	w, err := baseline.NewPGWriter(path, c.cols(), stored, baseline.WriterConfig{Compression: "none", RowGroupSize: 3, Metadata: md})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range c.rows {
+		v, n := splitNulls(r)
+		if err := w.WriteRow(v, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writeKeyPair writes the case's pair beside base, the changed keys looked
+// up in the base as a fold looks them up.
+func writeKeyPair(t *testing.T, base string, c keyCase) {
+	t.Helper()
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	changes := map[string][]string{}
+	for _, r := range c.pairUp {
+		changes[c.keyOf(r)] = r
+	}
+	for _, k := range c.pairDel {
+		changes[c.keyOf(k)] = nil
+	}
+	keys := make([]string, 0, len(changes))
+	for k := range changes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	at, err := pgdelta.BasePositions(context.Background(), db, base, c.rel.PrimaryKey, func(k string) bool { _, ok := changes[k]; return ok })
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = pgdelta.WritePair(pgdelta.PairInput{
+		BasePath: base, Seq: 0, Base: "base-1", Run: "run-0",
+		Columns: c.cols(), KeyColumns: c.rel.PrimaryKey, Positions: at,
+		Changes: func(yield func(pgdelta.Change) error) error {
+			for _, k := range keys {
+				ch := pgdelta.Change{Key: k, Delete: changes[k] == nil}
+				if !ch.Delete {
+					ch.Values, ch.Nulls = splitNulls(changes[k])
+				}
+				if err := yield(ch); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("WritePair: %v", err)
+	}
+}
+
+// writeKeyTail writes the case's tail: one segment of text rows.
+func writeKeyTail(t *testing.T, c keyCase) string {
+	t.Helper()
+	cols := make([]baseline.Column, len(c.rel.Columns))
+	for i, col := range c.rel.Columns {
+		cols[i] = baseline.Column{Name: col.Name, RawText: true}
+	}
+	tcols, err := baseline.TableDeltaColumns(cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "1-public.orders.parquet")
+	w, err := baseline.NewWriter(path, tcols, baseline.WriterConfig{Compression: "none", RowGroupSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(r []string, op string) {
+		vals, nulls := splitNulls(r)
+		if err := w.WriteRow(append(vals, c.keyOf(r), op), append(nulls, false, false)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range c.tailUp {
+		write(r, baseline.TableDeltaOpUpsert)
+	}
+	for _, k := range c.tailDel {
+		r := make([]string, len(c.rel.Columns))
+		copy(r, k)
+		for i := len(k); i < len(r); i++ {
+			r[i] = N
+		}
+		write(r, baseline.TableDeltaOpDelete)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// wantKeys is the keys the view must hold, worked out here from the case:
+// the file's, then the pair's, then the tail's.
+func (c keyCase) wantKeys(pair, tail bool) []string {
+	keys := map[string]bool{}
+	for _, r := range c.rows {
+		keys[c.keyOf(r)] = true
+	}
+	if pair {
+		for _, k := range c.pairDel {
+			delete(keys, c.keyOf(k))
+		}
+		for _, r := range c.pairUp {
+			keys[c.keyOf(r)] = true
+		}
+	}
+	if tail {
+		for _, k := range c.tailDel {
+			delete(keys, c.keyOf(k))
+		}
+		for _, r := range c.tailUp {
+			keys[c.keyOf(r)] = true
+		}
+	}
+	out := make([]string, 0, len(keys))
+	for k := range keys {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// viewKeys is the key of every row of the view, built from the text of its
+// key columns.
+func viewKeys(t *testing.T, db *sql.DB, pk []string) []string {
+	t.Helper()
+	cols := make([]string, len(pk))
+	for i, c := range pk {
+		cols[i] = "CAST(" + quoteIdent(c) + " AS VARCHAR)"
+	}
+	rows, err := db.Query("SELECT " + strings.Join(cols, ", ") + " FROM public.orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		parts := make([]string, len(pk))
+		ptrs := make([]any, len(pk))
+		for i := range parts {
+			ptrs[i] = &parts[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, pgdelta.KeyOf(parts))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// The view over a file that stores its integer key typed holds the same
+// rows, of the same types, as the view over the text file: alone, with a
+// pair, with a tail, and with both. A key the tail changes is one row, never
+// the file's and the tail's (one too many), and never none.
+func TestPGTypedKeyViewSameAsText(t *testing.T) {
+	for _, c := range keyCases() {
+		t.Run(c.name, func(t *testing.T) {
+			tail := writeKeyTail(t, c)
+			for _, tc := range []struct {
+				name       string
+				pair, tail bool
+			}{{"alone", false, false}, {"pair", true, false}, {"tail", false, true}, {"pair and tail", true, true}} {
+				t.Run(tc.name, func(t *testing.T) {
+					var shapes, rows, keys [2][]string
+					var sqls [2]string
+					for i, typed := range []bool{false, true} {
+						root := t.TempDir()
+						base := writeKeyBase(t, root, c, typed)
+						if tc.pair {
+							writeKeyPair(t, base, c)
+						}
+						tbl := typedTable(t, base)
+						if tbl.PGTypedUnusable != "" || len(tbl.PGCasts) == 0 {
+							t.Fatalf("the file's footer is not read: %+v", tbl)
+						}
+						if typed {
+							// As a footer that lists the key would say.
+							if tbl.PGStored == nil {
+								tbl.PGStored = map[string]string{}
+							}
+							for k, as := range c.keyTyped {
+								tbl.PGStored[k] = as
+							}
+						}
+						for _, pc := range tbl.PGCasts {
+							if want, ok := c.keyTyped[pc.Name]; ok && pc.As != want {
+								t.Fatalf("the view casts key column %s to %s, the file stores it as %s", pc.Name, pc.As, want)
+							}
+						}
+						if tc.tail {
+							tbl.Tail = &TableTail{Paths: []string{tail}, PK: c.rel.PrimaryKey}
+						}
+						sqls[i] = pgPairGenerate(root, FollowNone, tbl)
+						db := execViews(t, sqls[i])
+						shapes[i] = viewShape(t, db)
+						var err error
+						if rows[i], err = viewRows(db); err != nil {
+							t.Fatalf("typed %v: %v\n%s", typed, err, sqls[i])
+						}
+						keys[i] = viewKeys(t, db, c.rel.PrimaryKey)
+					}
+					if !reflect.DeepEqual(shapes[0], shapes[1]) {
+						t.Fatalf("the view's columns differ:\ntext  %v\ntyped %v", shapes[0], shapes[1])
+					}
+					for _, s := range shapes[1] {
+						name, ty, _ := strings.Cut(s, " ")
+						if want, ok := c.keyTyped[name]; ok && ty != want {
+							t.Fatalf("key column %s reads as %s, want %s", name, ty, want)
+						}
+					}
+					want := c.wantKeys(tc.pair, tc.tail)
+					for i := range keys {
+						if !reflect.DeepEqual(keys[i], want) {
+							t.Fatalf("typed %v: the view's keys\n%q\nwant\n%q\n--- sql ---\n%s", i == 1, keys[i], want, sqls[i])
+						}
+					}
+					if !reflect.DeepEqual(rows[0], rows[1]) {
+						t.Fatalf("the view's rows differ:\ntext\n%s\ntyped\n%s\n--- typed sql ---\n%s", strings.Join(rows[0], "\n"), strings.Join(rows[1], "\n"), sqls[1])
+					}
+				})
+			}
+		})
+	}
+}

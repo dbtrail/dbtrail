@@ -35,8 +35,33 @@ func pgTypedTailBody(t BaselineTable) string {
 		for i, p := range t.Tail.Paths {
 			segs[i] = sqlString(fileGlob(p))
 		}
-		return pgTailChainStateSQL(published, segs, t.Tail.PK, replace, pgNewReplace(t))
+		return pgTailChainStateSQL(published, segs, t.Tail.PK, replace, pgNewReplace(t), pgTailKeys(t, t.Tail.PK))
 	})
+}
+
+// pgTailKeys is the select list of a tail's key columns as the published
+// state holds them: a key column t's file stores as its type (an integer)
+// read from the tail's text through the cast its other rows take
+// (pgTextParts), every other one as it is. "" when no key column is stored
+// typed.
+func pgTailKeys(t BaselineTable, pk []string) string {
+	casts := map[string]string{}
+	for _, p := range pgTextParts(t) {
+		casts[p.name] = p.expr
+	}
+	items := make([]string, len(pk))
+	typed := false
+	for i, c := range pk {
+		if expr, ok := casts[c]; ok {
+			items[i], typed = expr+" AS "+quoteIdent(c), true
+			continue
+		}
+		items[i] = quoteIdent(c)
+	}
+	if !typed {
+		return ""
+	}
+	return strings.Join(items, ", ")
 }
 
 // pgTailChainStateSQL is baseline.TableTailChainStateSQL with segReplace
@@ -45,7 +70,12 @@ func pgTypedTailBody(t BaselineTable) string {
 // Empty, it is TableTailChainStateSQL to the byte. It is that function's SQL
 // written again for the PostgreSQL views, so the MySQL views' is not touched;
 // a key's row is still the one in the newest segment that carries it.
-func pgTailChainStateSQL(state string, segs []string, pk []string, replace, segReplace string) string {
+//
+// tailKeys (pgTailKeys), when not "", is the select list the tail's keys are
+// read through where they are matched against the published state, whose
+// key columns the file may store as their type: each side then compares
+// the same type. Between segments, text is matched with text.
+func pgTailChainStateSQL(state string, segs []string, pk []string, replace, segReplace, tailKeys string) string {
 	if segReplace == "" || len(segs) == 0 {
 		return baseline.TableTailChainStateSQL(state, segs, pk, replace)
 	}
@@ -58,9 +88,12 @@ func pgTailChainStateSQL(state string, segs []string, pk []string, replace, segR
 		keys[i] = quoteIdent(c)
 	}
 	using := strings.Join(keys, ", ")
+	if tailKeys == "" {
+		tailKeys = using
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "SELECT %s FROM (SELECT bintrail_state.* FROM (%s) bintrail_state ANTI JOIN (SELECT %s FROM read_parquet([%s])) bintrail_tail USING (%s)",
-		star, state, using, strings.Join(segs, ", "), using)
+		star, state, tailKeys, strings.Join(segs, ", "), using)
 	for i, seg := range segs {
 		fmt.Fprintf(&b, " UNION ALL BY NAME SELECT * REPLACE (%s) FROM (SELECT bintrail_seg.* EXCLUDE (\"%s\", \"%s\") FROM read_parquet(%s) bintrail_seg",
 			segReplace, baseline.TableDeltaPKColumn, baseline.TableDeltaOpColumn, seg)

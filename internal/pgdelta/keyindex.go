@@ -294,7 +294,7 @@ func BuildKeyIndex(ctx context.Context, basePath string, keyColumns []string, tu
 			return res, fmt.Errorf("%w: the file has no key column %s", errKeyIndexPermanent, c)
 		}
 	}
-	if reason := keyIndexSpaceShort(ctx, db, basePath, keyColumns, bind.Rows); reason != "" {
+	if reason := keyIndexSpaceShort(ctx, db, basePath, quoted, bind.Rows); reason != "" {
 		res.Skipped, res.Warn = reason, true
 		return res, nil
 	}
@@ -345,22 +345,24 @@ func BuildKeyIndex(ctx context.Context, basePath string, keyColumns []string, tu
 }
 
 // keyIndexSpaceShort says why a build would not fit, or "": the index and
-// the sort's spill, each about the key columns' bytes and a number per row,
-// against the free space of the file's folder and of the spill's, summed
-// when they are one file system, with keyidx.FreeMargin kept free. Space
-// that cannot be measured lets the build through.
-func keyIndexSpaceShort(ctx context.Context, db *sql.DB, basePath string, keyColumns []string, rows int64) string {
-	in := make([]string, len(keyColumns))
-	for i, c := range keyColumns {
-		in[i] = quote(c)
-	}
-	var keyBytes int64
-	if err := db.QueryRowContext(ctx, "SELECT coalesce(sum(total_uncompressed_size), 0) FROM parquet_metadata("+file(basePath)+
-		") WHERE path_in_schema IN ("+strings.Join(in, ", ")+")").Scan(&keyBytes); err != nil {
-		slog.Debug("PostgreSQL key index: the key columns' size cannot be read; building anyway", "path", basePath, "error", err)
+// the sort's spill, each about the text of the keys (keyTextSQL over the
+// key columns, quoted) and a number per row, against the free space of the
+// file's folder and of the spill's, summed when they are one file system,
+// with keyidx.FreeMargin kept free. Space that cannot be measured lets the
+// build through.
+//
+// The text is measured, not the bytes the file stores the key columns in:
+// an integer stored as its type, or a text column stored with a dictionary,
+// takes far fewer bytes in the file than the text the index holds and the
+// sort spills. Measuring reads the key columns once more, which costs about
+// a tenth of the build's sort.
+func keyIndexSpaceShort(ctx context.Context, db *sql.DB, basePath string, quoted []string, rows int64) string {
+	var keyBytes sql.NullInt64
+	if err := db.QueryRowContext(ctx, "SELECT sum(octet_length(encode("+keyTextSQL(quoted)+"))) FROM read_parquet("+file(basePath)+noHive+")").Scan(&keyBytes); err != nil {
+		slog.Debug("PostgreSQL key index: the size of the keys' text cannot be read; building anyway", "path", basePath, "error", err)
 		return ""
 	}
-	need := keyBytes + rows*12
+	need := keyBytes.Int64 + rows*12
 	short := func(dir string, need int64, what string) string {
 		free, total, err := keyIndexDiskSpace(dir)
 		if err != nil || total == 0 {

@@ -144,7 +144,7 @@ func pgPairStateBodyOf(in Input, t BaselineTable) (body string, ok bool) {
 			for i, p := range t.Tail.Paths {
 				segs[i] = sqlString(fileGlob(p))
 			}
-			return pgTailChainStateSQL(state, segs, t.Tail.PK, replace, pgNewReplace(t))
+			return pgTailChainStateSQL(state, segs, t.Tail.PK, replace, pgNewReplace(t), pgTailKeys(t, t.Tail.PK))
 		}
 		if replace == "" {
 			return state
