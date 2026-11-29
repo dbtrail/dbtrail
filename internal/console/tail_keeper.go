@@ -492,9 +492,20 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 	if err != nil {
 		return nil, err
 	}
+	// A table makeRoomLocked forgot has no ask left (forgetAskLocked): the
+	// follower listed it before, and building it again here would read its
+	// window from the index for no statement. The next statement that asks
+	// for it builds it.
+	var asks map[string]time.Time
+	if k.roomIdle > 0 {
+		asks = k.statementAsks()
+	}
 	out := map[string]tailView{}
 	for _, t := range tables {
 		key := tailKey(t.Schema, t.Table)
+		if _, ok := asks[key]; asks != nil && !ok {
+			continue
+		}
 		e := k.entryFor(key, t, changed[key])
 		if e == nil || e.refused != "" {
 			continue
@@ -1106,6 +1117,7 @@ func (k *tailKeeper) makeRoomLocked(except string, need int64) {
 		held -= bytes
 		k.drop(it.e)
 		delete(k.tables, it.key)
+		k.forgetAskLocked(it.key)
 		slog.Info("Engine Routing: a tail no statement read for a while was forgotten to make room for another table's",
 			"table", it.e.table.Schema+"."+it.e.table.Table, "for", strings.Replace(except, "\x00", ".", 1),
 			"unread_for", unreadFor(k.now(), it.at), "freed_mib", bytes>>20)
@@ -1132,6 +1144,20 @@ func (k *tailKeeper) statementAsks() map[string]time.Time {
 		out[key] = a.at
 	}
 	return out
+}
+
+// forgetAskLocked drops key's ask, under k.mu, for a tail makeRoomLocked
+// forgot: no statement asked for it in roomIdle, and while the ask stood the
+// follower kept it on its list for up to its own idle and built it again at
+// its next update, reading the table's window from the index for nothing
+// (and, past roomIdle, taking another idle tail's room). Without the ask the
+// follower leaves it, and the next statement that asks for it builds it.
+// Takes pub.mu under k.mu, as statementAsks does.
+func (k *tailKeeper) forgetAskLocked(key string) {
+	p := &k.pub
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.asked, key)
 }
 
 // unreadFor is how long since at, for the log line; "a while" when at is
