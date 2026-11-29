@@ -1,0 +1,85 @@
+package sqlsandbox
+
+// divMacros are MySQL's division of exact numbers for the copy, the routing
+// port's spelling of n / d (readrouter.CopyOptions.MySQLDivision). MySQL
+// divides two whole numbers or DECIMALs as a DECIMAL: k / 7 over an INT is
+// 0.1429, and DuckDB divides them as a DOUBLE, 0.14285714285714285: another
+// type, which a client that prepared the statement against MySQL is not
+// ready for, and another text.
+//
+// MySQL (strings/decimal.c, do_div_mod; measured on MySQL 8.0.46) works the
+// quotient out to more decimals than it prints, and cuts it there, toward
+// zero: each side's scale is rounded up to a multiple of 9, the
+// div_precision_increment of 4 is added less what that rounding added, and
+// the sum is rounded up to a multiple of 9 again. 2 / 3 is 0.666666666
+// inside (9 decimals), 2.000000 / 3 and 1.00 / 3.000 are worked out to 18.
+// It prints the quotient rounded half away from zero to the dividend's scale
+// plus 4 (2 / 3 is 0.6667, 1.25 / 3 is 0.416667, 2.000000 / 3 is
+// 0.6666666667), and uses that printed value to group, sort, partition and
+// remove duplicates by, and the inner one everywhere else: in arithmetic,
+// a comparison, SUM, ROUND, and what a derived table hands on.
+//
+//   - _bintrail_div(n, d) is the inner quotient, a DECIMAL(38, f) with f
+//     MySQL's inner decimals: 2 / 3 is 0.666666666, -2 / 3 -0.666666666.
+//   - _bintrail_div_shown(n, d) is the printed one, a DECIMAL with the
+//     dividend's scale plus 4 decimals: 0.6667.
+//   - _bintrail_div_round(n, d, k) is ROUND(n / d, k) as MySQL rounds it:
+//     the inner quotient rounded half away from zero to k decimals, but to
+//     no more than the printed ones (ROUND(2 / 3, 6) is 0.6667 on MySQL).
+//
+// The router (readrouter's division rewrite) decides which one a division
+// is given by where it stands, and the copy then writes the same text as
+// MySQL wherever it is printed or rounded.
+//
+// Each side must be a whole number or a DECIMAL. What else a side is (a
+// DOUBLE, a FLOAT, text, a date) is told from its type in the engine, so a
+// name the router cannot type (a derived table's column) is checked too, and
+// it fails the statement while the engine prepares it, before any row: the
+// number of decimals is worked out from the types (_bintrail_div_scale)
+// inside round(), whose second argument the engine evaluates then. The
+// router sends a statement the copy refused to MySQL. So does one whose
+// quotient would need more than 18 inner decimals, or whose sides or
+// quotient pass what 128 bits hold. A divisor of zero is NULL, as MySQL
+// answers it in a SELECT, where the engine answers infinity; a NULL side is
+// NULL.
+//
+// Installed with avgMacros, for a client that writes MySQL
+// (Session.MySQLClock); TEMP, as they are.
+const divMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_div_scale(x) AS (
+  CASE WHEN typeof(x) LIKE 'DECIMAL(%' THEN CAST(regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) AS INTEGER)
+  WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT') THEN 0
+  ELSE error('the copy cannot divide this as MySQL does: a side of the division is not a whole number or a DECIMAL') END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_up9(s) AS ((s + 8) // 9 * 9);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_inner(sn, sd) AS (
+  _bintrail_div_up9(_bintrail_div_up9(sn) + _bintrail_div_up9(sd)
+    + greatest(0, 4 - (_bintrail_div_up9(sn) - sn) - (_bintrail_div_up9(sd) - sd)))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_frac(n, d) AS (
+  CASE WHEN _bintrail_div_inner(_bintrail_div_scale(n), _bintrail_div_scale(d)) > 18
+    THEN error('the copy cannot divide this as MySQL does: the quotient has more than 18 decimals')
+  ELSE _bintrail_div_inner(_bintrail_div_scale(n), _bintrail_div_scale(d)) END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_pow10(e) AS (
+  [CAST(1 AS HUGEINT), 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000, 100000000000000000000, 1000000000000000000000, 10000000000000000000000, 100000000000000000000000, 1000000000000000000000000, 10000000000000000000000000, 100000000000000000000000000, 1000000000000000000000000000, 10000000000000000000000000000, 100000000000000000000000000000, 1000000000000000000000000000000, 10000000000000000000000000000000, 100000000000000000000000000000000, 1000000000000000000000000000000000, 10000000000000000000000000000000000, 100000000000000000000000000000000000, 1000000000000000000000000000000000000][e + 1]
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_uns(x) AS (
+  CAST(x * _bintrail_div_pow10(_bintrail_div_scale(x)) AS HUGEINT)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_unit(f) AS (
+  round(CAST(_bintrail_div_pow10(18 - f) AS DECIMAL(19,0)) * CAST(0.000000000000000001 AS DECIMAL(18,18)), f)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div(n, d) AS (
+  CASE WHEN n IS NULL OR d IS NULL OR d = 0 THEN NULL
+  ELSE CAST(sign(_bintrail_div_uns(n)) * sign(_bintrail_div_uns(d))
+      * ((abs(_bintrail_div_uns(n)) * _bintrail_div_pow10(_bintrail_div_scale(d) + _bintrail_div_frac(n, d) - _bintrail_div_scale(n)))
+         // abs(_bintrail_div_uns(d))) AS DECIMAL(38,0))
+    * _bintrail_div_unit(_bintrail_div_frac(n, d))
+  END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_shown(n, d) AS (
+  round(_bintrail_div(n, d), least(_bintrail_div_scale(n) + 4, 30))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_round(n, d, k) AS (
+  round(_bintrail_div(n, d), least(k, _bintrail_div_scale(n) + 4))
+);`
