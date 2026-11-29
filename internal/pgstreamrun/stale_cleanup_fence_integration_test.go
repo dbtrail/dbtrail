@@ -310,8 +310,8 @@ func TestIntegrationPGClaimWaitsForALongStartCleanup(t *testing.T) {
 }
 
 // Through One's start: another run claims the capture between this run's
-// claim and its cleanup. The run stops with errCaptureOwnerChanged before it
-// reaches the source, and the rows past its position stay.
+// claim and its cleanup. The run stops there with errCaptureOwnerChanged,
+// before it reaches the source, and the rows past its position stay.
 func TestIntegrationPGOneStopsWhenTheCaptureIsTakenBeforeItsCleanup(t *testing.T) {
 	db, name := testutil.CreateTestDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -326,7 +326,12 @@ func TestIntegrationPGOneStopsWhenTheCaptureIsTakenBeforeItsCleanup(t *testing.T
 	prev := beforeWrite
 	t.Cleanup(func() { beforeWrite = prev })
 	var stole sync.Once
+	var mu sync.Mutex
+	var steps []string
 	beforeWrite = func(step string) {
+		mu.Lock()
+		steps = append(steps, step)
+		mu.Unlock()
 		if step == "claimed" {
 			stole.Do(func() {
 				if _, err := claimCaptureOwner(context.Background(), db); err != nil {
@@ -347,6 +352,13 @@ func TestIntegrationPGOneStopsWhenTheCaptureIsTakenBeforeItsCleanup(t *testing.T
 	})
 	if !errors.Is(err, errCaptureOwnerChanged) {
 		t.Errorf("One returned %v, want errCaptureOwnerChanged from its cleanup", err)
+	}
+	// The stop is the cleanup's: a run that went on would reach the stream
+	// loop, whose last save ("commit", "save") is refused with the same error.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(steps) != 1 || steps[0] != "claimed" {
+		t.Errorf("One went through the steps %v, want only [claimed]: it must stop at its cleanup", steps)
 	}
 	if got := pgCount(t, db); got != 2 {
 		t.Errorf("the index holds %d row(s), want both", got)
