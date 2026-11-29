@@ -191,8 +191,9 @@ func TestPerform_accountWithoutLockTablesStillDropsAndIsWarned(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.User, cfg.Passwd = user, "nolock-pw"
-	// A new account's first login over plain TCP needs the server's key.
-	cfg.AllowPublicKeyRetrieval = true
+	// A new account's first login with caching_sha2_password needs TLS or
+	// the server's key: the server's own certificate, when it has one.
+	cfg.TLSConfig = "preferred"
 	db, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
 		t.Fatal(err)
