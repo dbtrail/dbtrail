@@ -460,13 +460,20 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 		// The footer a table file carries: the run's own, without the keys
 		// of a pair.
 		stepAt = time.Now()
-		folded, total, ferr := pgFoldPair(ctx, duck, src, deadFiles, rowsFiles, keyCols, dst, snapshotFileMetadata(in))
+		folded, total, ferr := pgFoldPair(ctx, duck, src, deadFiles, rowsFiles, pgKeyCheck{in.Schema, in.Table, keyCols}, dst, snapshotFileMetadata(in))
 		steps.foldPair = time.Since(stepAt)
 		// The pair goes before the file takes its place: a table file with
 		// the pair of another beside it must never be in a folder.
 		if uerr := unmake(); uerr != nil {
 			os.Remove(folded)
 			return false, uerr
+		}
+		// The rows read whole meet the count the chain carried, or the file
+		// is not published: a count that does not add up is a chain that
+		// does not say what the table holds.
+		if ferr == nil && counted && total != rowsAfter {
+			os.Remove(folded)
+			ferr = fmt.Errorf("the table written in full from its file and its delta holds %s, and the delta recorded %d", plural(total, "row"), rowsAfter)
 		}
 		if ferr == nil {
 			if ferr = os.Rename(folded, dst); ferr != nil {
@@ -484,20 +491,15 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 				// The fold is thrown away; the caller writes the table row
 				// by row from the file and the chain before this update,
 				// which it first checks for the same fault.
-				slog.Warn("a table's delta folded into its file would hold some keys more than once or keep rows it deletes; the fold is thrown away and the table is written row by row instead",
-					append([]any{"schema", in.Schema, "table", in.Table, "duplicate_keys", bad.twice, "extra_rows", bad.extra,
-						"deleted_keys_kept", bad.gone, "deleted_rows_kept", bad.goneRows,
-						"reason", end, "error", ferr}, steps.attrs(true)...)...)
+				slog.Warn("a table's delta, folded into its file, holds some keys more than once, keeps rows it deletes, or spells its keys unlike the file; the fold is thrown away and the table is written row by row instead. "+
+					"If the fault is in a pair an earlier update published, the snapshots published with this delta since that pair may have shown rows too many or rows already deleted",
+					append(append([]any{"schema", in.Schema, "table", in.Table}, bad.logAttrs()...),
+						append([]any{"reason", end, "error", ferr}, steps.attrs(true)...)...)...)
 				return false, nil
 			}
 			slog.Warn("a table's delta could not be folded into its file by the engine; the table is written row by row instead",
 				append([]any{"schema", in.Schema, "table", in.Table, "reason", end, "error", ferr}, steps.attrs(true)...)...)
 			return false, nil
-		}
-		// The rows read whole meet the count the chain carried.
-		if counted && total != rowsAfter {
-			slog.Error("PostgreSQL table delta: the table written in full from its file and its delta holds another count of rows than the delta recorded",
-				"schema", in.Schema, "table", in.Table, "rows", total, "recorded", rowsAfter)
 		}
 		rep.BaselineRows = total - int64(puts)
 		rep.UpdatesApplied, rep.InsertsEmitted, rep.DeletesSkipped = int64(replaced), int64(puts-replaced), int64(removed)
@@ -650,15 +652,15 @@ var pgBasePositionsOf = pgdelta.BasePositionsOf
 // The table is held to its count (pgPairRowCount). A row number the file
 // does not have, or a key a pair holds twice, leaves no file. Before the
 // file is written, the table is held to one row per key it changes and none
-// per key it deletes (keyColumns): a row of the file the chain replaces or
+// per key it deletes (key): a row of the file the chain replaces or
 // deletes and its .pgdead does not take away would be there with the count
 // adding up, and that is a *pgChainKeysError, with no file
 // (pgChainKeyFaults). A chain that
 // names the wrong rows of the file with the right count is not caught by
 // either: that is what the pair's own writer and the snapshot's record of
 // its files are for.
-func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, rows, keyColumns []string, dst string, md map[string]string) (folded string, total int64, err error) {
-	if err := pgChainKeyFaults(ctx, duck, base, dead, rows, keyColumns); err != nil {
+func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck, dst string, md map[string]string) (folded string, total int64, err error) {
+	if err := pgChainKeyFaults(ctx, duck, base, dead, rows, key); err != nil {
 		return "", 0, err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -803,10 +805,10 @@ type pgPrevPair struct {
 // chain together.
 //
 // The chain is held to one row per key it changes and none per key it
-// deletes (keyColumns, pgChainKeyFaults) before anything is written: a chain
+// deletes (key, pgChainKeyFaults) before anything is written: a chain
 // that would not is a *pgChainKeysError, and the table is then not written
 // from it at all.
-func materializePGBaseWithPair(ctx context.Context, basePath string, prev *pgPrevPair, keyColumns []string, tuning duckdbutil.Tuning, dir string, spaceCheck func(string, int64) error) (string, func(), error) {
+func materializePGBaseWithPair(ctx context.Context, basePath string, prev *pgPrevPair, key pgKeyCheck, tuning duckdbutil.Tuning, dir string, spaceCheck func(string, int64) error) (string, func(), error) {
 	if err := baselineintegrity.ValidateLocalFileOnce(basePath); err != nil {
 		return "", nil, err
 	}
@@ -831,7 +833,7 @@ func materializePGBaseWithPair(ctx context.Context, basePath string, prev *pgPre
 	}
 	defer duck.Close()
 	applyDuckDBTuning(ctx, duck, tuning)
-	if err := pgChainKeyFaults(ctx, duck, basePath, prev.dead, prev.rows, keyColumns); err != nil {
+	if err := pgChainKeyFaults(ctx, duck, basePath, prev.dead, prev.rows, key); err != nil {
 		cleanup()
 		return "", nil, err
 	}

@@ -472,7 +472,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			tmp = cfg.snapshotDir
 		}
 		materializeAt := time.Now()
-		merged, done, merr := materializePGBaseWithPair(ctx, p.baselinePath, prev, pgKeyNames(pkCols), cfg.DuckDBTuning, tmp, cfg.SpaceCheck)
+		merged, done, merr := materializePGBaseWithPair(ctx, p.baselinePath, prev, pgKeyCheck{schema, table, pgKeyNames(pkCols)}, cfg.DuckDBTuning, tmp, cfg.SpaceCheck)
 		materialize := time.Since(materializeAt)
 		if merr != nil {
 			if cerr := ctx.Err(); cerr != nil {
@@ -480,13 +480,14 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			}
 			var bad *pgChainKeysError
 			if errors.As(merr, &bad) {
-				// The chain itself holds a key wrongly: the table is written
-				// row by row from its file and every change since it, with
-				// no pair (pgTableInput.rowByRow).
+				// The chain itself cannot be trusted (or could not be
+				// checked): the table is written row by row from its file
+				// and every change since it, with no pair
+				// (pgTableInput.rowByRow).
 				prev.duplicateKeys = true
-				slog.Warn("the delta beside a table's previous file would hold some keys more than once or keep rows it deletes; it is not used, and the table is written row by row from its file and every change since it",
-					"schema", schema, "table", table, "duplicate_keys", bad.twice, "extra_rows", bad.extra,
-					"deleted_keys_kept", bad.gone, "deleted_rows_kept", bad.goneRows, "error", merr)
+				slog.Warn("the delta beside a table's previous file holds some keys more than once, keeps rows it deletes, spells its keys unlike the file, or could not be checked; it is not used, and the table is written row by row from its file and every change since it. "+
+					"The snapshots published with this delta since the pair that went wrong may have shown rows too many or rows already deleted",
+					append(append([]any{"schema", schema, "table", table}, bad.logAttrs()...), "error", merr)...)
 				return nil, fmt.Sprintf("%s; and the file and its delta hold some keys wrongly: %v", fromPair, merr), nil
 			}
 			slog.Warn("a table could not be written from its previous file and the delta beside it; every change since the file is read instead",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,6 +14,23 @@ import (
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/pgdelta"
 )
+
+// ordersKey is the key check of the test table public.orders (id, status).
+var ordersKey = pgKeyCheck{schema: "public", table: "orders", columns: []string{"id"}}
+
+// filesIn is the names in dir; none when it is not there.
+func filesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
 
 // dupRow is a row of a test table: nil is a NULL.
 type dupRow []*string
@@ -285,6 +303,20 @@ func TestPGChainKeyFaults(t *testing.T) {
 			[]dupRow{{sp("ñandú"), sp("a")}, {sp("日本"), sp("b")}, {sp("Ñ"), sp("c")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("ñandú"), sp("a1")}, at: -1}, {gone: []string{"日本"}, at: -1}, {row: dupRow{sp("ñ"), sp("new")}, at: -1}}}},
 			1, 1, 1, 1},
+		{"a change that missed the row, then a delete that missed it too", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
+			[]pair{
+				{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: -1}}},
+				{[]dupChange{{gone: []string{"1"}, at: -1}}},
+			},
+			0, 0, 1, 1},
+		{"a delete that missed the row, then a change that missed it too", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
+			[]pair{
+				{[]dupChange{{gone: []string{"1"}, at: -1}}},
+				{[]dupChange{{row: dupRow{sp("1"), sp("back")}, at: -1}}},
+			},
+			1, 1, 0, 0},
 		{"a deleted key with a pipe, missed", two, idOnly,
 			[]dupRow{{sp(`a|b\c`), sp("a")}},
 			[]pair{{[]dupChange{{gone: []string{`a|b\c`}, at: -1}}}},
@@ -300,7 +332,7 @@ func TestPGChainKeyFaults(t *testing.T) {
 				d, r := writeDupPair(t, base, seq, c.cols, c.keyCols, p.changes...)
 				dead, rows = append(dead, d), append(rows, r)
 			}
-			err := pgChainKeyFaults(ctx, duck, base, dead, rows, c.keyCols)
+			err := pgChainKeyFaults(ctx, duck, base, dead, rows, pgKeyCheck{columns: c.keyCols})
 			var dup *pgChainKeysError
 			wrong := c.keys > 0 || c.gone > 0
 			switch {
@@ -315,10 +347,13 @@ func TestPGChainKeyFaults(t *testing.T) {
 			// The fold refuses exactly the chains the check refuses, and
 			// writes no file for them.
 			dst := filepath.Join(dir, "next", "public", "orders.parquet")
-			folded, _, ferr := pgFoldPairIntoFile(ctx, duck, base, dead, rows, c.keyCols, dst, nil)
+			folded, _, ferr := pgFoldPairIntoFile(ctx, duck, base, dead, rows, pgKeyCheck{columns: c.keyCols}, dst, nil)
 			if wrong {
 				if !errors.As(ferr, &dup) || folded != "" {
 					t.Fatalf("the fold of a chain holding a key wrongly: %q, %v; want no file and the error", folded, ferr)
+				}
+				if left := filesIn(t, filepath.Dir(dst)); len(left) > 0 {
+					t.Fatalf("a refused fold left %v", left)
 				}
 				if !strings.Contains(ferr.Error(), "was not taken away") {
 					t.Fatalf("the error says %q", ferr)
@@ -347,11 +382,11 @@ func TestPGChainKeyFaultsWithoutKeyIndex(t *testing.T) {
 	writeDupBase(t, base, cols, dupRow{sp("1"), sp("a")}, dupRow{sp("2"), sp("b")})
 	d, r := writeDupPair(t, base, 0, cols, []string{"id"}, dupChange{row: dupRow{sp("2"), sp("b1")}, at: -1})
 	var dup *pgChainKeysError
-	if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, []string{"id"}); !errors.As(err, &dup) || dup.twice != 1 {
+	if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, ordersKey); !errors.As(err, &dup) || dup.twice != 1 {
 		t.Fatalf("%v; want one key held twice", err)
 	}
 	d, r = writeDupPair(t, base, 1, cols, []string{"id"}, dupChange{gone: []string{"1"}, at: -1})
-	if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, []string{"id"}); !errors.As(err, &dup) || dup.gone != 1 {
+	if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, ordersKey); !errors.As(err, &dup) || dup.gone != 1 {
 		t.Fatalf("%v; want one deleted key kept", err)
 	}
 }
@@ -377,7 +412,7 @@ func TestMaterializePGBaseWithPairRefusesADuplicateKey(t *testing.T) {
 		writeDupBase(t, sub, cols, dupRow{sp("1"), sp("a")}, dupRow{sp("2"), sp("b")})
 		d, r := writeDupPair(t, sub, 0, cols, []string{"id"}, dupChange{row: dupRow{sp("1"), sp("a1")}, at: at})
 		prev := &pgPrevPair{dead: []string{d}, rows: []string{r}}
-		path, done, err := materializePGBaseWithPair(ctx, sub, prev, []string{"id"}, duckdbutil.Tuning{}, t.TempDir(), nil)
+		path, done, err := materializePGBaseWithPair(ctx, sub, prev, ordersKey, duckdbutil.Tuning{}, t.TempDir(), nil)
 		var dup *pgChainKeysError
 		if lose {
 			if !errors.As(err, &dup) || path != "" {
@@ -406,9 +441,136 @@ func TestPGChainKeysErrorText(t *testing.T) {
 		{pgChainKeysError{twice: 2, extra: 3}, "the table file and its delta together hold 2 keys more than once (3 rows too many): a row the delta replaces or deletes was not taken away from the file"},
 		{pgChainKeysError{gone: 1, goneRows: 1}, "the table file and its delta together still hold 1 key the delta deletes (1 row): a row the delta replaces or deletes was not taken away from the file"},
 		{pgChainKeysError{twice: 1, extra: 1, gone: 2, goneRows: 2}, "the table file and its delta together hold 1 key more than once (1 row too many) and still hold 2 keys the delta deletes (2 rows): a row the delta replaces or deletes was not taken away from the file"},
+		{pgChainKeysError{unbuiltChain: 2, unbuiltFile: 1}, "the table file and its delta together spell their keys differently (2 rows of the delta and 1 row of the file the delta takes away have no key the other side holds), so their key could not be built"},
+		{pgChainKeysError{err: errors.New("boom")}, "the keys of the table file and its delta could not be checked: boom"},
 	} {
 		if got := c.e.Error(); got != c.want {
 			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
+	}
+}
+
+// The check is not blind to its own cause: when the keys of the file and of
+// the chain are not spelled alike, the join that finds a key held twice or
+// a deleted row kept finds nothing, and that is no sign of a clean chain.
+// The rows of the chain that put a row must make the key they are filed
+// under, and the rows of the file a .pgdead takes away must have a key of
+// the chain; either one missing is an error, which sends the table the slow
+// way.
+func TestPGChainKeyFaultsSpelling(t *testing.T) {
+	ctx := context.Background()
+	duck, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duck.Close()
+	abv := []string{"a", "b", "v"}
+	cases := []struct {
+		name        string
+		cols, check []string
+		base        []dupRow
+		changes     []dupChange
+		// chain, file: the rows not spelled alike on each side.
+		chain, file int64
+	}{
+		{"the key's columns in the order the key is declared, not the table's", abv, []string{"b", "a"},
+			[]dupRow{{sp("1"), sp("x"), sp("v")}, {sp("2"), sp("y"), sp("v")}},
+			[]dupChange{{row: dupRow{sp("1"), sp("x"), sp("new")}, at: 0}, {gone: []string{"2", "y"}, at: 1}},
+			1, 2},
+		{"a value the file writes otherwise (1.50, and the change 1.5)", []string{"id", "status"}, []string{"id"},
+			[]dupRow{{sp("1.50"), sp("a")}},
+			[]dupChange{{row: dupRow{sp("1.5"), sp("new")}, at: 0}},
+			0, 1},
+		{"a delete of a value the file writes otherwise", []string{"id", "status"}, []string{"id"},
+			[]dupRow{{sp("1.50"), sp("a")}},
+			[]dupChange{{gone: []string{"1.5"}, at: 0}},
+			0, 1},
+		{"spelled alike, every side", abv, []string{"a", "b"},
+			[]dupRow{{sp("1"), sp("x"), sp("v")}, {sp("2"), sp("y"), sp("v")}},
+			[]dupChange{{row: dupRow{sp("1"), sp("x"), sp("new")}, at: 0}, {gone: []string{"2", "y"}, at: 1}},
+			0, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			base := filepath.Join(dir, "public", "t.parquet")
+			writeDupBase(t, base, c.cols, c.base...)
+			keyCols := c.check
+			if len(c.cols) == 3 {
+				keyCols = []string{"a", "b"}
+			}
+			d, r := writeDupPair(t, base, 0, c.cols, keyCols, c.changes...)
+			err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, pgKeyCheck{columns: c.check})
+			var bad *pgChainKeysError
+			if c.chain == 0 && c.file == 0 {
+				if err != nil {
+					t.Fatalf("%v; want no error", err)
+				}
+				return
+			}
+			if !errors.As(err, &bad) || bad.unbuiltChain != c.chain || bad.unbuiltFile != c.file {
+				t.Fatalf("%v (%+v); want %d rows of the chain and %d of the file not spelled alike", err, bad, c.chain, c.file)
+			}
+			if !strings.Contains(err.Error(), "could not be built") {
+				t.Fatalf("the error says %q", err)
+			}
+		})
+	}
+}
+
+// A check that cannot be made stops the fold and the slow path's starting
+// file alike, with nothing left behind, and is a *pgChainKeysError, so the
+// table is written row by row from its file; no key columns is such a check.
+func TestPGChainKeyFaultsCheckThatFails(t *testing.T) {
+	ctx := context.Background()
+	duck, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duck.Close()
+	cols := []string{"id", "status"}
+	for _, key := range []pgKeyCheck{{columns: []string{"no_existe"}}, {columns: nil}} {
+		dir := t.TempDir()
+		base := filepath.Join(dir, "public", "orders.parquet")
+		writeDupBase(t, base, cols, dupRow{sp("1"), sp("a")})
+		d, r := writeDupPair(t, base, 0, cols, []string{"id"}, dupChange{row: dupRow{sp("1"), sp("a1")}, at: 0})
+		var bad *pgChainKeysError
+		if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, key); !errors.As(err, &bad) || bad.err == nil {
+			t.Fatalf("key %v: %v; want a check that could not be made", key.columns, err)
+		}
+		dst := filepath.Join(dir, "next", "public", "orders.parquet")
+		folded, _, err := pgFoldPairIntoFile(ctx, duck, base, []string{d}, []string{r}, key, dst, nil)
+		if !errors.As(err, &bad) || folded != "" || len(filesIn(t, filepath.Dir(dst))) > 0 {
+			t.Fatalf("key %v: the fold gave %q, %v, and left %v; want the error and no file", key.columns, folded, err, filesIn(t, filepath.Dir(dst)))
+		}
+		work := t.TempDir()
+		path, done, err := materializePGBaseWithPair(ctx, base, &pgPrevPair{dead: []string{d}, rows: []string{r}}, key, duckdbutil.Tuning{}, work, nil)
+		if !errors.As(err, &bad) || path != "" || done != nil || len(filesIn(t, work)) > 0 {
+			t.Fatalf("key %v: the starting file gave %q, %v, and left %v; want the error and nothing", key.columns, path, err, filesIn(t, work))
+		}
+	}
+}
+
+// A key the file already held twice is logged with the table it is in.
+func TestPGChainKeyFaultsNamesTheTableOfAKeyTheFileHeldTwice(t *testing.T) {
+	logs := captureLogs(t)
+	ctx := context.Background()
+	duck, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duck.Close()
+	cols := []string{"id", "status"}
+	base := filepath.Join(t.TempDir(), "shop", "orders.parquet")
+	writeDupBase(t, base, cols, dupRow{sp("1"), sp("a")}, dupRow{sp("1"), sp("b")})
+	d, r := writeDupPair(t, base, 0, cols, []string{"id"}, dupChange{row: dupRow{sp("1"), sp("c")}, at: 0})
+	if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, pgKeyCheck{schema: "shop", table: "orders", columns: []string{"id"}}); err != nil {
+		t.Fatal(err)
+	}
+	line := logs.String()
+	for _, want := range []string{"already holds some keys more than once", "schema=shop", "table=orders", "keys=1"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the log does not say %q:\n%s", want, line)
 		}
 	}
 }

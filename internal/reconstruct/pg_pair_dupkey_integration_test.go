@@ -5,6 +5,8 @@ package reconstruct_test
 import (
 	"bytes"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -95,7 +97,8 @@ func TestReconstructTables_PGPairFoldDuplicateKeyThisWindow(t *testing.T) {
 				counts = []string{"duplicate_keys=0", "deleted_keys_kept=1", "deleted_rows_kept=1"}
 			}
 			line := logs.String()
-			for _, want := range append([]string{"would hold some keys more than once or keep rows it deletes; the fold is thrown away and the table is written row by row instead",
+			for _, want := range append([]string{"the fold is thrown away and the table is written row by row instead",
+				"may have shown rows too many or rows already deleted",
 				"table=orders"}, counts...) {
 				if !strings.Contains(line, want) {
 					t.Fatalf("the log does not say %q:\n%s", want, line)
@@ -167,8 +170,9 @@ func pgPairFoldFaultEarlierPair(t *testing.T, del bool) {
 		counts = []string{"deleted_keys_kept=1", "deleted_rows_kept=1"}
 	}
 	for _, want := range append([]string{
-		"would hold some keys more than once or keep rows it deletes; the fold is thrown away",
-		"would hold some keys more than once or keep rows it deletes; it is not used, and the table is written row by row from its file and every change since it",
+		"the fold is thrown away and the table is written row by row instead",
+		"it is not used, and the table is written row by row from its file and every change since it",
+		"since the pair that went wrong may have shown rows too many or rows already deleted",
 		"table=orders"}, counts...) {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the log does not say %q:\n%s", want, line)
@@ -207,5 +211,46 @@ func TestReconstructTables_PGPairFoldDeletedAndPutBack(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "more than once") {
 		t.Fatalf("a warning for a chain that holds every key rightly:\n%s", logs)
+	}
+}
+
+// A fold whose rows do not meet the count the chain carried is not
+// published: it is a chain that does not say what the table holds. The
+// table is written row by row instead, and the engine's file is gone.
+func TestReconstructTables_PGPairFoldCountOff(t *testing.T) {
+	reconstruct.SetPGChainMaxAge(t, 6*time.Minute)
+	skewed := reconstruct.SkewPGFoldTotal(t)
+	r := newChainRig(t)
+	f := r.f
+	f.event(0x700, 12*time.Minute, 2, "1", s("one"))
+	f.checkpoint(0x700)
+	at1 := f.at(14 * time.Minute)
+	rep, got, footer := r.update(at1)
+	r.checkChain(at1, r.taken, 1, rep, got, footer)
+	f.event(0x800, 15*time.Minute, 2, "3", s("three"))
+	f.checkpoint(0x800)
+	logs := dupLogs(t)
+	at2 := f.at(18 * time.Minute)
+	rep, got, _ = r.update(at2)
+	r.checkWrittenInFull(at2, rep, got)
+	if *skewed != 1 || rep.DeltaCompacted == "" {
+		t.Fatalf("%d folds by the engine, reason %q; want the one fold, thrown away, and the table written from the file and the delta", *skewed, rep.DeltaCompacted)
+	}
+	for _, want := range []string{"could not be folded into its file by the engine; the table is written row by row instead", "and the delta recorded"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("the log does not say %q:\n%s", want, logs)
+		}
+	}
+	for _, n := range r.f.pairFiles(r.on, at2) {
+		t.Fatalf("%s is left in the snapshot folder", n)
+	}
+	entries, err := os.ReadDir(filepath.Dir(r.f.tableFile(r.on, at2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("%s is left in the snapshot folder", e.Name())
+		}
 	}
 }

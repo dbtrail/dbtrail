@@ -31,11 +31,11 @@ func SetPGChainMaxAge(t *testing.T, d time.Duration) {
 func CountPGFoldsByEngine(t *testing.T, on bool) *int {
 	t.Helper()
 	prev, n := pgFoldPair, new(int)
-	pgFoldPair = func(ctx context.Context, duck *sql.DB, base string, dead, rows, keyColumns []string, dst string, md map[string]string) (string, int64, error) {
+	pgFoldPair = func(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck, dst string, md map[string]string) (string, int64, error) {
 		if !on {
 			return "", 0, errors.New("the engine's fold is turned off for this test")
 		}
-		folded, total, err := prev(ctx, duck, base, dead, rows, keyColumns, dst, md)
+		folded, total, err := prev(ctx, duck, base, dead, rows, key, dst, md)
 		if err == nil {
 			*n++
 		}
@@ -63,4 +63,22 @@ func LosePGPositionOnce(t *testing.T, key string) {
 		return found, err
 	}
 	t.Cleanup(func() { pgBasePositionsOf = prev })
+}
+
+// SkewPGFoldTotal makes, for one test, every fold by the engine report one
+// row more than it wrote, as a chain whose recorded count is wrong would
+// meet it; the folds are counted.
+func SkewPGFoldTotal(t *testing.T) *int {
+	t.Helper()
+	prev, n := pgFoldPair, new(int)
+	pgFoldPair = func(ctx context.Context, duck *sql.DB, base string, dead, rows []string, key pgKeyCheck, dst string, md map[string]string) (string, int64, error) {
+		folded, total, err := prev(ctx, duck, base, dead, rows, key, dst, md)
+		if err == nil {
+			*n++
+			total++
+		}
+		return folded, total, err
+	}
+	t.Cleanup(func() { pgFoldPair = prev })
+	return n
 }
