@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/testutil"
@@ -216,10 +218,60 @@ func TestIntegrationPGNoteStaysWhenItIsTrue(t *testing.T) {
 			},
 		},
 	}
+	type footerCase struct {
+		name  string
+		edit  func(md map[string]string)
+		setup func(r *pgTailRig, tbl views.BaselineTable)
+	}
+	quiet := func(r *pgTailRig, tbl views.BaselineTable) {
+		r.position(pgTailFloor + 0x100)
+		r.sentThrough(pgTailFloor + 0x100)
+	}
+	footers := []footerCase{
+		{
+			// A full read whose rows reach a position past what capture has
+			// read of the source: changes between the two may be missing.
+			name:  "no change, a full read past what capture has read",
+			edit:  func(md map[string]string) { md[baseline.MetaKeyPGAnchorLSN] = strconv.FormatUint(pgTailFloor+0x200, 10) },
+			setup: quiet,
+		},
+		{
+			// The table entered capture after its snapshot's position: its
+			// changes between the two were never captured.
+			name: "no change, and the table entered capture after the snapshot",
+			setup: func(r *pgTailRig, tbl views.BaselineTable) {
+				quiet(r, tbl)
+				testutil.MustExec(r.t, r.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query)
+					VALUES (UTC_TIMESTAMP(), ?, ?, 'public', ?, ?, ?)`,
+					pgLSN(pgTailFloor+0x80), pgTailFloor+0x80, tbl.Table, string(event.DDLCreateTable),
+					event.InferredDDLPrefix+" oid=16500; */ CREATE TABLE public."+tbl.Table+" (first seen in the stream: created, or added to the publication)")
+			},
+		},
+		{
+			// The snapshot's window starts hours before the index's first
+			// partition: a change there is not in the index.
+			name: "no change in the index, and hours of the window it does not hold",
+			edit: func(md map[string]string) {
+				md[baseline.MetaKeyPGDeltaSince] = time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour).Format(time.RFC3339)
+			},
+			setup: quiet,
+		},
+	}
+	for _, fc := range footers {
+		cases = append(cases, struct {
+			name     string
+			setup    func(r *pgTailRig, tbl views.BaselineTable)
+			captured bool
+		}{name: fc.name, setup: fc.setup, captured: true})
+	}
+	edits := map[string]func(md map[string]string){}
+	for _, fc := range footers {
+		edits[fc.name] = fc.edit
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newPGIdleRig(t, tc.captured)
-			tbl := r.table(nil, [2]string{"1", "one"})
+			tbl := r.table(edits[tc.name], [2]string{"1", "one"})
 			tc.setup(r, tbl)
 			heavy := pgIdleRun(t, r, pgIdleStatement(tbl), false)
 			if heavy.err != nil || heavy.rows != "[[1=one]]" || !strings.Contains(heavy.note, pgIdleUnsaid) {
