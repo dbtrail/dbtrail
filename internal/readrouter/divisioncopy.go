@@ -108,11 +108,11 @@ var (
 	divHaving = regexp.MustCompile(`(?i)\bhaving\b`)
 	// divClauseEnd ends a GROUP BY or a HAVING clause.
 	divClauseEnd = regexp.MustCompile(`(?i)\b(?:having|order[\s\v]+by|limit|window|union|intersect|except|for|into|lock)\b|[;)]`)
-	// backtickName and backtickNameAtEnd are a name in backticks, anywhere
-	// and at the end; selectWord is SELECT.
-	backtickName      = regexp.MustCompile("`[^`]*`")
+	// divBacktickName and backtickNameAtEnd are a name in backticks, anywhere
+	// and at the end; divSelectWord is SELECT.
+	divBacktickName      = regexp.MustCompile("`[^`]*`")
 	backtickNameAtEnd = regexp.MustCompile("`[^`]*`$")
-	selectWord        = regexp.MustCompile(`(?i)\bselect\b`)
+	divSelectWord        = regexp.MustCompile(`(?i)\bselect\b`)
 	// castNull is a side that is a NULL written as a CAST.
 	castNull = regexp.MustCompile(`(?i)^(?:cast|convert)[\s\v]*\([\s\v]*null\b`)
 )
@@ -990,7 +990,7 @@ func divClauseNames(bl string, re *regexp.Regexp) map[string]bool {
 		for _, tok := range nameToken.FindAllString(body, -1) {
 			out[sameName(unquote(strings.Trim(tok, "`")))] = true
 		}
-		for _, tok := range backtickName.FindAllString(body, -1) {
+		for _, tok := range divBacktickName.FindAllString(body, -1) {
 			out[sameName(tok[1:len(tok)-1])] = true
 		}
 	}
@@ -1001,7 +1001,7 @@ func divClauseNames(bl string, re *regexp.Regexp) map[string]bool {
 // select of the statement, that holds a slash.
 func divSlashAliases(bl string) []string {
 	var out []string
-	for _, m := range selectWord.FindAllStringIndex(bl, -1) {
+	for _, m := range divSelectWord.FindAllStringIndex(bl, -1) {
 		items, _ := selectItems(bl, m[1])
 		for _, it := range items {
 			text := strings.TrimSpace(bl[it[0]:it[1]])
