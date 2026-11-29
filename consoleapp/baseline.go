@@ -182,6 +182,12 @@ type baselineSupervisor struct {
 	// refresh's own status: a test waits on it before it restores a seam
 	// they read.
 	postRefresh sync.WaitGroup
+	// exportBuilds counts the goroutines TriggerSQLExport started that have
+	// not returned. Their status turns terminal before they end (a failed
+	// build is removed after it, then the snapshot folder is let go and the
+	// prune after a publish runs), so a test waits on this, not on the
+	// status, before it returns or swaps a package seam they read.
+	exportBuilds sync.WaitGroup
 	// exportRuns is each server's CURRENT build: its directory (unique per
 	// build; see sqlExportRoot for why builds never share a path), the
 	// downloads streaming it, and the removal it is owed.

@@ -233,6 +233,8 @@ func TestSQLExportTrigger_stampsInstant(t *testing.T) {
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if sup.SQLExportStatus("srv1").State != "running" {
+				// The status is terminal before the build's goroutine ends.
+				waitForSQLExportBuilds(t, sup)
 				return
 			}
 			time.Sleep(20 * time.Millisecond)

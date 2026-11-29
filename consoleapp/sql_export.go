@@ -169,7 +169,9 @@ func (s *baselineSupervisor) TriggerSQLExport(req console.SQLExportRequest) erro
 	// that folder stands still until it ends (#2678). Registered before the
 	// goroutine exists.
 	end := baseline.BeginRead(req.BaselineSrc, "a .sql build")
+	s.exportBuilds.Add(1)
 	go func() {
+		defer s.exportBuilds.Done() // first registered, so it runs last
 		// When the build lets go of the folder it has held still, the
 		// folder is over its count: applied now, not at the next snapshot.
 		defer s.pruneAfterPublish(req.BaselineSrc)
