@@ -190,7 +190,7 @@ func TestAdminConnectionAnswers(t *testing.T) {
 	for q, want := range map[string]uint16{
 		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='h' FOR CHANNEL 'x'": gomysql.ER_NOT_SUPPORTED_YET,
 		"START REPLICA":       gomysql.ER_NOT_SUPPORTED_YET,
-		"SHOW REPLICA STATUS": gomysql.ER_NOT_SUPPORTED_YET,
+		"STOP REPLICA":        gomysql.ER_NOT_SUPPORTED_YET,
 		"CHANGE REPLICATION SOURCE TO SOURCE_PORT='3306'": 1064,
 		"START REPLICA FOR CHANNEL ' x '":                 3076,
 		"SELECT * FROM orders":                            gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
@@ -328,8 +328,8 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 		t.Fatalf("the admin over TLS, with the port off: %v", err)
 	}
 	var me *drivermysql.MySQLError
-	if _, err := admin.Exec("SHOW REPLICA STATUS"); !errors.As(err, &me) || me.Number != 1235 {
-		t.Errorf("SHOW REPLICA STATUS on the admin connection: %v, want 1235 (not yet)", err)
+	if _, err := admin.Exec("START REPLICA"); !errors.As(err, &me) || me.Number != 1235 {
+		t.Errorf("START REPLICA on the admin connection: %v, want 1235 (not yet)", err)
 	}
 	if _, err := admin.Exec("SELECT * FROM orders"); !errors.As(err, &me) || me.Number != 1227 {
 		t.Errorf("a query on the admin connection: %v, want 1227", err)
@@ -372,7 +372,7 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"mysql 8.4", []string{"mysql:8.4", "mysql", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "-e", "SHOW REPLICA STATUS"}, "1235"},
+		{"mysql 8.4", []string{"mysql:8.4", "mysql", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "-e", "START REPLICA"}, "1235"},
 		{"mysql 8.4 no TLS", []string{"mysql:8.4", "mysql", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "--ssl-mode=DISABLED", "-e", "SELECT 1"}, "Access denied"},
 		{"mariadb 11.4", []string{"mariadb:11.4", "mariadb", "-h127.0.0.1", "-P" + port, "-uadmin", "-p" + pw, "--ssl", "--skip-ssl-verify-server-cert", "-e", "START SLAVE"}, "1235"},
 	} {

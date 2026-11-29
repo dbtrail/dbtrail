@@ -22,9 +22,9 @@ var errAdminOnly = gomysql.NewError(gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
 		"(CHANGE REPLICATION SOURCE TO, START REPLICA, STOP REPLICA, SHOW REPLICA STATUS); log in with a server's name to query it")
 
 // errAdminNotYet answers a replication statement this version reads and
-// does not run yet.
+// does not run yet: every one but SHOW REPLICA STATUS.
 var errAdminNotYet = gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET,
-	"this version of DBTrail reads this replication statement and does not run it yet: "+
+	"this version of DBTrail reads this replication statement and does not run it yet (it runs SHOW REPLICA STATUS): "+
 		"add, start and stop the databases DBTrail records in the web interface, or with bintrail-console server add, server start and server stop")
 
 // errAdminPrepared answers a replication statement sent as a prepared
@@ -57,27 +57,33 @@ func (r *routingHandler) adminAnswer(query string) (*gomysql.Result, error) {
 	if shim.IsHandshakeNoise(query) {
 		return &gomysql.Result{Status: gomysql.SERVER_STATUS_AUTOCOMMIT}, nil
 	}
-	err := adminStatementError(query)
+	res, err := r.adminStatement(query)
 	var me *gomysql.MyError
 	if errors.As(err, &me) {
 		r.adminLast = me
 	}
-	return nil, err
+	return res, err
 }
 
-// adminStatementError is the answer to a statement that is not the client's
-// own chatter: the reader's refusal for a replication statement it cannot
-// read, errAdminNotYet for one it reads, errAdminOnly for anything else.
-func adminStatementError(query string) error {
-	_, err := replicastmt.Parse(query)
+// adminStatement answers a statement that is not the client's own chatter:
+// SHOW REPLICA STATUS and its spellings; the reader's refusal for a
+// replication statement it cannot read; errAdminNotYet for one it reads and
+// this version does not run; errAdminOnly for anything else.
+func (r *routingHandler) adminStatement(query string) (*gomysql.Result, error) {
+	st, err := replicastmt.Parse(query)
 	var re *replicastmt.Error
 	switch {
+	case err == nil && st.Verb == replicastmt.VerbShow:
+		if r.adminVia == nil {
+			return nil, gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, "Fatal error: this connection has no web interface to ask")
+		}
+		return r.adminVia.showReplicaStatus(r.admin, st)
 	case err == nil:
-		return errAdminNotYet
+		return nil, errAdminNotYet
 	case errors.As(err, &re):
-		return gomysql.NewError(re.Code, re.Message)
+		return nil, gomysql.NewError(re.Code, re.Message)
 	}
-	return errAdminOnly
+	return nil, errAdminOnly
 }
 
 // adminPrepare answers COM_STMT_PREPARE on the admin connection.

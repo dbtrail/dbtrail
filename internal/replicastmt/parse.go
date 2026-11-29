@@ -43,6 +43,11 @@ type Statement struct {
 	// FOR CHANNEL '' (the default channel, given) from no channel at all.
 	Channel      string
 	ChannelGiven bool
+	// ConnectionName: the channel was named MariaDB's way, in front of TO or
+	// STATUS or after REPLICA/SLAVE, not with FOR CHANNEL. MySQL does not take
+	// that syntax, so only a MariaDB client sends it, and SHOW SLAVE 'x'
+	// STATUS answers with MariaDB's columns.
+	ConnectionName bool
 	// All: START / STOP ALL SLAVES, SHOW ALL SLAVES STATUS (MariaDB).
 	All bool
 	// ResetAll: RESET REPLICA ALL.
@@ -345,7 +350,11 @@ func (p *parser) connectionName(st *Statement, stop ...string) error {
 		return nil
 	}
 	p.i++
-	return setChannel(st, t.val)
+	if err := setChannel(st, t.val); err != nil {
+		return err
+	}
+	st.ConnectionName = true
+	return nil
 }
 
 func setChannel(st *Statement, name string) error {

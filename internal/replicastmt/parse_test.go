@@ -92,6 +92,30 @@ func TestParseMariaDB(t *testing.T) {
 	}
 }
 
+// TestParseConnectionName (#3257): a channel named MariaDB's way is told
+// apart from FOR CHANNEL, since SHOW SLAVE 'x' STATUS answers with MariaDB's
+// columns and SHOW SLAVE STATUS FOR CHANNEL 'x' with MySQL's.
+func TestParseConnectionName(t *testing.T) {
+	for text, want := range map[string]bool{
+		"SHOW SLAVE 'C1' STATUS":             true,
+		"show replica 'c1' status":           true,
+		"SHOW SLAVE `c1` STATUS":             true,
+		"SHOW SLAVE c1 STATUS":               true,
+		"SHOW SLAVE '' STATUS":               true,
+		"START SLAVE 'c1'":                   true,
+		"CHANGE MASTER 'c1' TO MASTER_HOST='h'": true,
+		"SHOW SLAVE STATUS FOR CHANNEL 'c1'": false,
+		"SHOW REPLICA STATUS":                false,
+		"SHOW ALL SLAVES STATUS":             false,
+		"START REPLICA FOR CHANNEL 'c1'":     false,
+	} {
+		st := mustParse(t, text)
+		if st.ConnectionName != want {
+			t.Errorf("Parse(%q).ConnectionName = %v, want %v", text, st.ConnectionName, want)
+		}
+	}
+}
+
 func TestParseStartStopResetShow(t *testing.T) {
 	cases := []struct {
 		text string

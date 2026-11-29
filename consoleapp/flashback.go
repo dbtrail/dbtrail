@@ -417,7 +417,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 		if t, ok := cfg.Admin.auth.Take(mysqlConn); ok {
 			s, _ := t.(*adminSession)
 			defer cfg.Admin.logout(s)
-			proxy.admin = s
+			proxy.admin, proxy.adminVia = s, cfg.Admin
 			proxy.user, proxy.loginServer = mysqlConn.GetUser(), console.AdminLoginKey
 			session := shim.NewSession(mysqlConn, proxy)
 			for {
@@ -1337,6 +1337,9 @@ type routingHandler struct {
 	// for SHOW WARNINGS.
 	admin     *adminSession
 	adminLast *gomysql.MyError
+	// adminVia is the port's console login, which asks the web interface
+	// what an admin connection's statements need; nil on any other.
+	adminVia *adminLogin
 	// replication refuses the replication statements that change something,
 	// on every connection, before anything else reads them (#3257,
 	// replica_gate.go).
