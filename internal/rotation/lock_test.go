@@ -1,8 +1,11 @@
 package rotation
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -60,7 +63,7 @@ func TestBusyErrorText(t *testing.T) {
 		t.Log(e.Error())
 	}
 	msg := full.Error()
-	for _, want := range []string{`"binlog_index"`, "MySQL connection 4821", "bintrail@10.0.3.7:51122", "after waiting 2m0s", "nothing was changed", full.Lock} {
+	for _, want := range []string{`"binlog_index"`, "index connection 4821", "bintrail@10.0.3.7:51122", "after waiting 2m0s", "nothing was changed", full.Lock} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message %q lacks %q", msg, want)
 		}
@@ -68,4 +71,48 @@ func TestBusyErrorText(t *testing.T) {
 	if m := bare.Error(); !strings.Contains(m, "another session holds") || strings.Contains(m, "waiting") {
 		t.Errorf("bare message = %q", m)
 	}
+}
+
+// A cycle skipped because another rotator holds the index's lock is a step
+// left undone, not a failed rotation: a webhook and the health gauge must not
+// call a running operator rotate a failure.
+func TestRunCycle_busyIsDeferredNotFailed(t *testing.T) {
+	prev := rotateIndex
+	rotateIndex = func(context.Context, RotateTarget, Settings) (int, error) {
+		return 1, &BusyError{DBName: "idx", Lock: LockName("idx"), HolderID: 7}
+	}
+	t.Cleanup(func() { rotateIndex = prev })
+	deferred, failed := runCycle(context.Background(), Settings{}, func() []RotateTarget { return []RotateTarget{{DSN: "a"}} })
+	if failed || deferred != 1 {
+		t.Errorf("runCycle over a busy index: deferred %d, failed %v; want 1 deferred, not failed", deferred, failed)
+	}
+}
+
+// A new index whose first rotation found the lock taken is tried again by
+// the per-minute probe (#2412), instead of waiting for the full cycle.
+func TestStartLoop_aNewTargetFoundBusyIsTriedAgain(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	prev := rotateIndex
+	rotateIndex = func(_ context.Context, rt RotateTarget, _ Settings) (int, error) {
+		if rt.DSN != "late" {
+			return 0, nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return 1, &BusyError{DBName: "late", Lock: LockName("late")}
+		}
+		return 0, nil
+	}
+	t.Cleanup(func() { rotateIndex = prev })
+	var n atomic.Int32
+	startHourlyLoop(t, func() []RotateTarget {
+		if n.Add(1) < 3 {
+			return nil
+		}
+		return []RotateTarget{{DSN: "late"}}
+	})
+	waitFor(t, "the new index found busy was not tried again", func() bool { mu.Lock(); defer mu.Unlock(); return calls == 2 })
 }

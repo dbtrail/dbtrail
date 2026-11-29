@@ -99,6 +99,10 @@ type Options struct {
 // hold a cycle there. Nil in production.
 var afterLock func(context.Context, *Lock)
 
+// beforeArchiveRecord runs right before a cycle confirms its lock for the
+// archive_state write: a seam for tests. Nil in production.
+var beforeArchiveRecord func()
+
 // Perform executes one full rotation cycle against an open DB connection,
 // reading every setting from opts so daemon and one-shot modes share identical
 // rotation logic.
@@ -244,7 +248,9 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							fmt.Fprintf(os.Stdout, "skipped partition %s (already archived) → %s\n", name, outPath)
 						}
 					} else {
-						st, aerr := archive.ArchivePartition(ctx, db, dbName, name, outPath, opts.ArchiveCompression)
+						// The rename replaces whatever archive is at outPath,
+						// which after a lost lock may be another rotator's.
+						st, aerr := archive.ArchivePartitionChecked(ctx, db, dbName, name, outPath, opts.ArchiveCompression, lock.Check)
 						if aerr != nil {
 							return Result{}, fmt.Errorf("archive partition %s: %w", name, aerr)
 						}
@@ -341,6 +347,14 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						// would compare the new values with themselves and
 						// never clear.
 						newestFile, newestPos := archive.NewestColumns(newest)
+						if beforeArchiveRecord != nil {
+							beforeArchiveRecord()
+						}
+						// The row decides what this and every other rotator
+						// trusts and drops: written only under the lock.
+						if err := lock.Check(ctx); err != nil {
+							return Result{}, err
+						}
 						if _, err := db.ExecContext(ctx,
 							`INSERT INTO archive_state
 								(partition_name, bintrail_id, local_path, file_size_bytes, row_count, s3_bucket, s3_key, min_event_ts, max_event_ts, column_set,

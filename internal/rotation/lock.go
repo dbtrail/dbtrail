@@ -66,7 +66,7 @@ var ErrLockLost = errors.New("the index's rotation lock was lost (its connection
 type BusyError struct {
 	DBName string
 	Lock   string
-	// HolderID is the holder's MySQL connection id; 0 when the lock was
+	// HolderID is the holder's connection id on the index server; 0 when the lock was
 	// freed between the attempt and the question.
 	HolderID int64
 	// Holder describes the holder's session (user, host, how long in its
@@ -80,7 +80,7 @@ type BusyError struct {
 func (e *BusyError) Error() string {
 	who := "another session"
 	if e.HolderID != 0 {
-		who = fmt.Sprintf("MySQL connection %d", e.HolderID)
+		who = fmt.Sprintf("index connection %d", e.HolderID)
 		if e.Holder != "" {
 			who += " (" + e.Holder + ")"
 		}

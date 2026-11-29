@@ -274,6 +274,27 @@ func TestIntegrationRotationLock_lostLockStopsBeforeTheDrop(t *testing.T) {
 				t.Fatalf("err = %v (dropped %d), want ErrLockLost", err, res.Dropped)
 			}
 			t.Logf("stopped with: %v", err)
+			if mode != "drop-only" {
+				// The lock is checked before the archive is renamed into
+				// place and before its archive_state row is written.
+				out, err := HiveArchivePath(opts.ArchiveDir, opts.BintrailID, oldName)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(out); err == nil {
+					t.Errorf("the archive %s was put in place after the cycle lost its lock", out)
+				}
+				if _, err := os.Stat(out + ".tmp"); err == nil {
+					t.Errorf("the temp file %s.tmp was left behind", out)
+				}
+				var rows int
+				if err := db.QueryRow("SELECT COUNT(*) FROM archive_state").Scan(&rows); err != nil {
+					t.Fatal(err)
+				}
+				if rows != 0 {
+					t.Errorf("archive_state has %d row(s) written after the cycle lost its lock", rows)
+				}
+			}
 			if s3 != nil && s3.uploads != 0 {
 				t.Errorf("%d upload(s) to S3 after the cycle lost its lock", s3.uploads)
 			}
@@ -338,8 +359,12 @@ func TestIntegrationRotationLock_loopSkipsTheCycle(t *testing.T) {
 
 	before := partitionList(t, db, dbName)
 	deferred, err := rotateOneIndex(context.Background(), target, s)
-	if err != nil || deferred != 1 {
-		t.Fatalf("loop cycle while the lock is held: deferred %d, err %v; want 1 deferred and no failure", deferred, err)
+	if !errors.Is(err, ErrBusy) || deferred != 1 {
+		t.Fatalf("loop cycle while the lock is held: deferred %d, err %v; want 1 deferred and ErrBusy (the new-index probe retries on it)", deferred, err)
+	}
+	// The full cycle counts it as a step left undone, not as a failure.
+	if d, failed := runCycle(context.Background(), s, func() []RotateTarget { return []RotateTarget{target} }); failed || d != 1 {
+		t.Errorf("runCycle while the lock is held: deferred %d, failed %v; want 1 deferred, not failed", d, failed)
 	}
 	if after := partitionList(t, db, dbName); after != before {
 		t.Errorf("the skipped loop cycle changed partitions: %s -> %s", before, after)
@@ -349,7 +374,7 @@ func TestIntegrationRotationLock_loopSkipsTheCycle(t *testing.T) {
 	var dropped bool
 	for range 50 { // the server frees the lock a moment after the close
 		deferred, err = rotateOneIndex(context.Background(), target, s)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrBusy) {
 			t.Fatalf("loop cycle after the holder left: %v", err)
 		}
 		if !strings.Contains(partitionList(t, db, dbName), oldName) {
@@ -360,5 +385,112 @@ func TestIntegrationRotationLock_loopSkipsTheCycle(t *testing.T) {
 	}
 	if !dropped {
 		t.Errorf("the loop never dropped %s once the lock was free", oldName)
+	}
+}
+
+// The lock is lost after the archive file was put in place: the
+// archive_state row, which every rotator trusts, is not written.
+func TestIntegrationRotationLock_lostLockWritesNoArchiveRow(t *testing.T) {
+	db, dbName, old := rotationTable(t)
+	testutil.InsertEvent(t, db, "binlog.000001", 100, 200, old.Add(time.Minute).Format("2006-01-02 15:04:05"), nil,
+		"testdb", "orders", 1, "42", nil, nil, []byte(`{"id":42}`))
+	var held *Lock
+	afterLock = func(_ context.Context, l *Lock) { held = l }
+	beforeArchiveRecord = func() { killLockConn(t, db, held) }
+	t.Cleanup(func() { afterLock, beforeArchiveRecord = nil, nil })
+
+	opts := dropOnlyOptions()
+	opts.ArchiveDir, opts.BintrailID, opts.ArchiveCompression = t.TempDir(), "11111111-2222-3333-4444-555555555555", "zstd"
+	_, err := Perform(context.Background(), db, dbName, opts)
+	if !errors.Is(err, ErrLockLost) {
+		t.Fatalf("err = %v, want ErrLockLost", err)
+	}
+	var rows int
+	if err := db.QueryRow("SELECT COUNT(*) FROM archive_state").Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Errorf("archive_state has %d row(s) written after the cycle lost its lock", rows)
+	}
+	if !strings.Contains(partitionList(t, db, dbName), indexer.PartitionName(old)) {
+		t.Error("the partition was dropped after the cycle lost its lock")
+	}
+}
+
+// The lock is lost while a drop waits for the table: the retry after the
+// pause confirms the lock first and does not drop.
+func TestIntegrationRotationLock_lostLockStopsTheDropRetry(t *testing.T) {
+	db, dbName, old := rotationTable(t)
+	name := indexer.PartitionName(old)
+	shortDDLLock(t, 3)
+	ddlLockPause = 3 * time.Second // the lock is lost during this pause
+	end := holdRead(t, db, dbName)
+	lock, err := AcquireLock(context.Background(), db, dbName, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	// The first attempt gives up after its 1 s wait for the table (1205);
+	// during the pause the lock connection dies and the table frees up, so
+	// a retry that did not ask would drop.
+	time.AfterFunc(1500*time.Millisecond, func() {
+		killLockConn(t, db, lock)
+		end()
+	})
+	err = dropPartitions(context.Background(), db, dbName, []string{name}, lock.Check, nil)
+	if !errors.Is(err, ErrLockLost) {
+		t.Fatalf("dropPartitions: err = %v, want ErrLockLost from the retry", err)
+	}
+	if !strings.Contains(partitionList(t, db, dbName), name) {
+		t.Errorf("%s was dropped by a retry after the lock was lost", name)
+	}
+}
+
+// The lock is released under the cycle (a proxy that changed backends would
+// do it) and another session takes it: Check reports it lost even though the
+// lock is held, by someone else.
+func TestIntegrationRotationLock_checkSeesAnotherHolder(t *testing.T) {
+	db, dbName, _ := rotationTable(t)
+	l, err := AcquireLock(context.Background(), db, dbName, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Release()
+	if err := l.Check(context.Background()); err != nil {
+		t.Fatalf("Check while holding it: %v", err)
+	}
+	if _, err := l.conn.ExecContext(context.Background(), "DO RELEASE_LOCK(?)", l.name); err != nil {
+		t.Fatal(err)
+	}
+	holdRotationLock(t, db, dbName)
+	err = l.Check(context.Background())
+	t.Logf("Check with another holder: %v", err)
+	if !errors.Is(err, ErrLockLost) {
+		t.Fatalf("Check = %v, want ErrLockLost", err)
+	}
+}
+
+// A server or account whose sessions have a short wait_timeout (here 2 s,
+// set on this pool's sessions only, through the DSN) must not end the lock
+// session while a cycle archives and uploads.
+func TestIntegrationRotationLock_survivesAShortWaitTimeout(t *testing.T) {
+	_, dbName, _ := rotationTable(t)
+	short, err := sql.Open("mysql", testutil.IntegrationDSN(dbName)+"&wait_timeout=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer short.Close()
+	var pooled int
+	if err := short.QueryRow("SELECT @@SESSION.wait_timeout").Scan(&pooled); err != nil || pooled != 2 {
+		t.Fatalf("the test pool's wait_timeout = %d (%v), want 2", pooled, err)
+	}
+	l, err := AcquireLock(context.Background(), short, dbName, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Release()
+	time.Sleep(4 * time.Second)
+	if err := l.Check(context.Background()); err != nil {
+		t.Fatalf("after 4 s idle with a 2 s wait_timeout: %v", err)
 	}
 }
