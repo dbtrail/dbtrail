@@ -3087,8 +3087,9 @@ What this is and is not:
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
   mysql-connector-python and the Go driver. The connection is bound to no
   server and answers replication statements only (in this version it runs
-  `SHOW REPLICA STATUS`, below; every other replication statement it reads
-  answers error 1235: running them comes next); anything else gets 1227.
+  `SHOW REPLICA STATUS`, `START REPLICA` and `STOP REPLICA`, below; `CHANGE
+  REPLICATION SOURCE TO` and `RESET REPLICA` answer error 1235: running them
+  comes next); anything else gets 1227.
   Five failed logins from one address within
   a minute block that address for the rest of the minute, on top of the web
   interface's own limit; past 30 failures from every address together, each
@@ -3154,6 +3155,34 @@ What this is and is not:
 
   No column holds a password. On a connection opened with a server's name
   the statement goes to that server's MySQL, as before.
+- **`START REPLICA` and `STOP REPLICA` on the web console's login.** They are
+  the web interface's Start and Stop buttons, asked of it with the login's
+  session: `START` runs the startup checks again and starts capture, `STOP`
+  stops it; both record what was asked, so a restart keeps it. With no
+  channel they act on every MySQL and MariaDB source, as MySQL does;
+  `START SLAVE 'name'`, `START ALL SLAVES` and `STOP ALL SLAVES` are read as
+  MariaDB writes them. The answers are MySQL's and MariaDB's, word for word:
+  - with no source, `START REPLICA` is error 1200, `STOP REPLICA` a note 3084;
+  - a source already running gives note 3083 (`... are already runnning.`,
+    MySQL's spelling), or 1254 for MariaDB's syntax; one already stopped note
+    3084, or 1255; the `ALL SLAVES` forms give 1937 / 1938 per source;
+  - a channel that names none: 3074, or 1617 for MariaDB's syntax.
+  - A source whose startup checks fail is not started: error 1593 names the
+    first failed check and its fix, and `SHOW WARNINGS` lists every one. With
+    several sources, the others are still started, and the error says how many
+    failed.
+  - `IO_THREAD` or `SQL_THREAD` alone act on capture whole, with a warning:
+    DBTrail reads and records in one step.
+  - `UNTIL`, and `USER` / `PASSWORD` / `DEFAULT_AUTH` / `PLUGIN_DIR`, get error
+    1235; the password is never repeated.
+  - A capture that is failing and will retry on its own counts as running.
+  - `STOP` on a source that lost events acknowledges the loss, as the Stop
+    button does, and says so in a note: the loss stays recorded and still
+    refuses a reconstruction across it.
+
+  Two admin connections on one router starting or stopping the same channel
+  take turns. A `START` waits up to two minutes for the checks; past that the
+  error says the start may still be happening.
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects
