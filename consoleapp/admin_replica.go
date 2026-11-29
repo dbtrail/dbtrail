@@ -65,8 +65,10 @@ func (a *adminLogin) apiError(resp *http.Response, err error) error {
 		return gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR,
 			"Fatal error: this connection's web console session has ended; connect again to log in")
 	case http.StatusForbidden:
+		// The login's permissions, or a web interface that does not run
+		// capture: its own words say which.
 		return gomysql.NewError(gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
-			"Access denied: the web interface does not let this login do this"+suffix(msg))
+			"Access denied: DBTrail's web interface answered 403"+suffix(msg))
 	}
 	return gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR,
 		fmt.Sprintf("Fatal error: DBTrail's web interface answered %d%s", resp.StatusCode, suffix(msg)))
