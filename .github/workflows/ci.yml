@@ -1697,19 +1697,3 @@ jobs:
           shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh scripts/check-changelog-readers.sh
           bash scripts/release-commit_test.sh
           bash scripts/check-changelog-readers.sh
-      - name: TEMPORARY - release-commit.sh against real commits
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          set +e
-          for want in "691001db 0" "f6aac30c 0" "b81b3370 0" "c93d72e6 1" "0c40c19c 1"; do
-            c="${want% *}"; w="${want#* }"
-            SHA="$c" bash scripts/release-commit.sh; got=$?
-            echo "commit $c exit $got want $w"; [ "$got" = "$w" ] || bad=1
-          done
-          p="$(gh api repos/$REPO/commits/691001db --jq '.parents[0].sha')"
-          SHA=691001db BEFORE="$p" bash scripts/release-commit.sh; echo "with parent as before: $? want 0"
-          SHA=691001db BEFORE=0000000000000000000000000000000000000000 bash scripts/release-commit.sh; echo "with zeros as before: $? want 1"
-          REPO="$REPO" SHA=$(gh api repos/$REPO/commits/691001db --jq .sha) TAG=v0.154.0 WAIT_MINUTES=1 GH_TOKEN="$GH_TOKEN" timeout 120 bash scripts/release-wait-for-ci.sh; echo "wait script exit $?"
-          exit "${bad:-0}"
