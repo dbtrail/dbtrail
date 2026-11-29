@@ -632,8 +632,9 @@ jobs:
         run: |
           for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
             # df names the filesystem: it must say tmpfs. PostgreSQL before 18
-            # keeps its data in /var/lib/postgresql/data, its own volume, which
-            # is why the PostgreSQL containers mount both paths.
+            # keeps its data in /var/lib/postgresql/data, its own volume, so
+            # those containers mount that path too; 18 keeps it under
+            # /var/lib/postgresql/18, which the first mount already covers.
             docker exec "$c" sh -c 'for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do [ -d "$d" ] && df -h "$d" | tail -n 1 && du -sh "$d"; done 2>/dev/null' | sed "s|^|$c: |" || true
           done
           free -m
@@ -1016,8 +1017,9 @@ jobs:
         run: |
           for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
             # df names the filesystem: it must say tmpfs. PostgreSQL before 18
-            # keeps its data in /var/lib/postgresql/data, its own volume, which
-            # is why the PostgreSQL containers mount both paths.
+            # keeps its data in /var/lib/postgresql/data, its own volume, so
+            # those containers mount that path too; 18 keeps it under
+            # /var/lib/postgresql/18, which the first mount already covers.
             docker exec "$c" sh -c 'for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do [ -d "$d" ] && df -h "$d" | tail -n 1 && du -sh "$d"; done 2>/dev/null' | sed "s|^|$c: |" || true
           done
           free -m
@@ -1124,7 +1126,7 @@ jobs:
         run: |
           docker run -d --name bintrail-test-postgres \
             --tmpfs /var/lib/postgresql \
-            --tmpfs /var/lib/postgresql/data \
+            ${{ matrix.postgres != '18' && '--tmpfs /var/lib/postgresql/data' || '' }} \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \
@@ -1184,7 +1186,7 @@ jobs:
         run: |
           docker run -d --name bintrail-test-postgres-tls \
             --tmpfs /var/lib/postgresql \
-            --tmpfs /var/lib/postgresql/data \
+            ${{ matrix.postgres != '18' && '--tmpfs /var/lib/postgresql/data' || '' }} \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15433:5432 \
@@ -1253,8 +1255,9 @@ jobs:
         run: |
           for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
             # df names the filesystem: it must say tmpfs. PostgreSQL before 18
-            # keeps its data in /var/lib/postgresql/data, its own volume, which
-            # is why the PostgreSQL containers mount both paths.
+            # keeps its data in /var/lib/postgresql/data, its own volume, so
+            # those containers mount that path too; 18 keeps it under
+            # /var/lib/postgresql/18, which the first mount already covers.
             docker exec "$c" sh -c 'for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do [ -d "$d" ] && df -h "$d" | tail -n 1 && du -sh "$d"; done 2>/dev/null' | sed "s|^|$c: |" || true
           done
           free -m
@@ -1334,7 +1337,7 @@ jobs:
         run: |
           docker run -d --name bintrail-test-postgres \
             --tmpfs /var/lib/postgresql \
-            --tmpfs /var/lib/postgresql/data \
+            ${{ matrix.postgres != '18' && '--tmpfs /var/lib/postgresql/data' || '' }} \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \
@@ -1363,8 +1366,9 @@ jobs:
         run: |
           for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
             # df names the filesystem: it must say tmpfs. PostgreSQL before 18
-            # keeps its data in /var/lib/postgresql/data, its own volume, which
-            # is why the PostgreSQL containers mount both paths.
+            # keeps its data in /var/lib/postgresql/data, its own volume, so
+            # those containers mount that path too; 18 keeps it under
+            # /var/lib/postgresql/18, which the first mount already covers.
             docker exec "$c" sh -c 'for d in /var/lib/mysql /var/lib/postgresql/data /var/lib/postgresql; do [ -d "$d" ] && df -h "$d" | tail -n 1 && du -sh "$d"; done 2>/dev/null' | sed "s|^|$c: |" || true
           done
           free -m
