@@ -290,15 +290,15 @@ func divUnarySigns(bl string, s int) int {
 }
 
 // divEndsOperand reports whether what stands right before p ends an
-// operand: a name, a number, a closing parenthesis or quote. A keyword does
-// not.
+// operand: a name, a number, a placeholder, a closing parenthesis or quote.
+// A keyword does not.
 func divEndsOperand(bl string, p int) bool {
 	q := lastNonSpace(bl, p)
 	if q < 0 {
 		return false
 	}
 	switch c := bl[q]; {
-	case c == ')' || c == '`' || c == '"' || c == '\'':
+	case c == ')' || c == '`' || c == '"' || c == '\'' || c == '?':
 		return true
 	case wordByte(c):
 		k := q
