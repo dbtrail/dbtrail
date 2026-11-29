@@ -15,9 +15,9 @@ set -euo pipefail
 # <file> <what the release runs for it>
 READERS=(
   # Globs docs/*.md and docs/*/*.md for sentences one page may carry.
-  "test/installer/wordlist_test.go|go test ./test/installer/"
+  "test/installer/wordlist_test.go|go test ./test/installer/ -count=1"
   # Walks every .md of the repository for runnable passwords (#2921).
-  "cliapp/docspassword_test.go|go test ./cliapp/ -run 'MarkdownPages|PublishedPages'"
+  "cliapp/docspassword_test.go|go test ./cliapp/ -count=1 -run 'MarkdownPages|PublishedPages'"
   # Names the changelog in a comment only; reads docs/console.md and its
   # sibling by path, never the changelog. Nothing to run at release.
   "internal/console/assets_backuprefresh_test.go|-"
@@ -40,5 +40,19 @@ if [ "$found" != "$want" ]; then
   comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$found") | sed 's/^/  /' >&2
   exit 1
 fi
-echo "check-changelog-readers: the ${#READERS[@]} test files that can read the changelog are the ones listed:"
+# And the release really runs each command: the list and release.yaml must
+# not drift apart, or a reader would stop running at release while this
+# check stayed green.
+missing=0
+for r in "${READERS[@]}"; do
+  cmd="${r#*|}"
+  [ "$cmd" = - ] && continue
+  if ! grep -qF -- "$cmd" .github/workflows/release.yaml; then
+    echo "check-changelog-readers: release.yaml does not run '$cmd' (for ${r%%|*})" >&2
+    missing=1
+  fi
+done
+[ "$missing" = 0 ] || exit 1
+
+echo "check-changelog-readers: the ${#READERS[@]} test files that can read the changelog are the ones listed, and release.yaml runs them:"
 for r in "${READERS[@]}"; do printf '  %s -> %s\n' "${r%%|*}" "${r#*|}"; done

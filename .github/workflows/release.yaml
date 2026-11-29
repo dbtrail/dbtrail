@@ -117,7 +117,7 @@ jobs:
       # does not run on it (ci.yml, job release-commit), so the tests that can
       # read that text run here, on the tagged tree. Which ones: every test
       # file that names the changelog or walks the repository's .md files;
-      # scripts/check-changelog-readers.sh fails CI when that set changes
+      # scripts/check-changelog-readers.sh fails CI when that set changes, or
       # without this list.
       - name: Tests that read the changelog
         if: needs.main-ci-passed.outputs.vouched-by == 'main'
