@@ -115,15 +115,15 @@ func addRouterFlags(cmd *cobra.Command) {
 // routerSettings is what the router starts with, flags and environment
 // resolved.
 type routerSettings struct {
-	Listen         string
-	MetricsAddr    string
-	Token          string
-	ServersFile    string
-	AuthFile       string
-	MCPTokenFile   string
+	Listen       string
+	MetricsAddr  string
+	Token        string
+	ServersFile  string
+	AuthFile     string
+	MCPTokenFile string
 	// ConsoleURL is the web interface's address for the console login on the
 	// port (#3257), "" when none.
-	ConsoleURL string
+	ConsoleURL     string
 	SQLMemory      string // "" = the default; else "<n>MiB"
 	SQLPortMaxRows int
 	// Concurrency is how many statements run on the copy at once as the
