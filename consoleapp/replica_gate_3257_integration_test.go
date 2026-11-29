@@ -170,12 +170,18 @@ func TestIntegrationReplicationStatementsNeverReachTheSource(t *testing.T) {
 		t.Errorf("the packet holding a replication statement ran part of it on the source: id 2 is %q, %v", status, err)
 	}
 
+	// The rule is conservative: a row's text that holds the words is refused
+	// too, says why, and never reaches the source.
+	_, err = rw.Exec("INSERT INTO orders VALUES (9, 'remember to stop slave first')")
+	denied("a row's text", err)
+	var rows9 int
+	if err := srcDB.QueryRow("SELECT count(*) FROM orders WHERE id = 9").Scan(&rows9); err != nil || rows9 != 0 {
+		t.Errorf("the refused INSERT reached the source: %d rows, %v", rows9, err)
+	}
+
 	// SQL built at run time (security review): the read-write port refuses a
 	// PREPARE FROM a variable, which it cannot read; the read-only port keeps
 	// its own refusal of every PREPARE (1290).
-	if _, err := srcDB.Exec("SET @x = 1"); err != nil {
-		t.Fatal(err)
-	}
 	for _, p := range []struct {
 		db   *sql.DB
 		code uint16
