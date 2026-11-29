@@ -56,13 +56,15 @@ func partitionList(t *testing.T, db *sql.DB, dbName string) string {
 	return strings.Join(names, ",")
 }
 
-// waitForALTERWaiting returns once an ALTER is waiting for the table, so what
-// the caller does next arrives behind it. It only reports: it runs in
-// goroutines.
+// waitForALTERWaiting returns once a rotation statement is waiting for the
+// table, so what the caller does next arrives behind it: an ALTER, or the
+// LOCK TABLES that the drop of an archived partition asks for before its
+// ALTER. It only reports: it runs in goroutines.
 func waitForALTERWaiting(t *testing.T, db *sql.DB, dbName string) {
 	for range 200 {
 		var n int
-		err := db.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND INFO LIKE ?", "ALTER TABLE `"+dbName+"`%").Scan(&n)
+		err := db.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND (INFO LIKE ? OR INFO LIKE ?)",
+			"ALTER TABLE `"+dbName+"`%", "LOCK TABLES `"+dbName+"`%").Scan(&n)
 		if err == nil && n > 0 {
 			return
 		}
