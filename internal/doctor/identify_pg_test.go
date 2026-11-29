@@ -229,6 +229,41 @@ func TestIdentifyPG_aRemoteHostIsNeverMoved(t *testing.T) {
 	}
 }
 
+// A host that is not this machine and refuses the connection (an address
+// of this machine's network, not its loopback): the kind that would earn a
+// loopback its retry, and still never retried.
+func TestIdentifyPG_aRefusingRemoteAddressIsNeverMoved(t *testing.T) {
+	ip := nonLoopbackIPv4(t)
+	alt := listenPG(t, []byte("N"))
+	calls := 0
+	got, err := identifyPG(t.Context(), ip, closedPort(t), fastPGProbe, retryTo(alt.Addr().String(), &calls))
+	if err != nil {
+		t.Skipf("%s refused nothing here: %v", ip, err)
+	}
+	if got.Kind != KindPortClosed && got.Kind != KindTimeout && got.Kind != "" {
+		t.Logf("kind %q", got.Kind)
+	}
+	if calls != 0 || got.Kind == KindLoopbackInContainer || got.Suggest != "" {
+		t.Errorf("%s: got %+v after %d retry lookups; a remote address is never moved", ip, got, calls)
+	}
+}
+
+// nonLoopbackIPv4 is an IPv4 address of this machine that is not loopback.
+func nonLoopbackIPv4(t *testing.T) string {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Skip(err)
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
+			return n.IP.String()
+		}
+	}
+	t.Skip("this machine has no IPv4 address but loopback")
+	return ""
+}
+
 // The port: empty is PostgreSQL's, a port typed with the host is that one,
 // and two that disagree are refused before anything is dialed.
 func TestIdentifyPG_ports(t *testing.T) {
@@ -293,6 +328,11 @@ func TestPGLoopbackSuggest(t *testing.T) {
 	}
 	if got := PGLoopbackSuggest("127.0.0.1", "5432", errors.New("password authentication failed"), retry); got != "" {
 		t.Errorf("a login refusal: %q, want none (a database answered)", got)
+	}
+	// A dial error of no kind worth a retry (here, one no kind names).
+	odd := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("something else")}
+	if got := PGLoopbackSuggest("127.0.0.1", "5432", odd, retry); got != "" {
+		t.Errorf("a dial error of no named kind: %q, want none", got)
 	}
 	if got := PGLoopbackSuggest("127.0.0.1", "5432", refused(), nil); got != "" {
 		t.Errorf("no retry: %q, want none", got)
