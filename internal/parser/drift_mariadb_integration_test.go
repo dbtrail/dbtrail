@@ -5,8 +5,6 @@ package parser_test
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,13 +82,7 @@ func TestParseFile_schemaDrift_mariadb(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mariadb:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog),
-	)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		testutil.SkipOrFailMariaDB(t, "docker cp %s from bintrail-test-mariadb failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mariadb", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	p := parser.New(tmpDir, staleResolver, parser.Filters{
 		Schemas: map[string]bool{sourceName: true},

@@ -410,8 +410,10 @@ jobs:
             "${TEST_IMAGES}/library/mysql:${{ matrix.mysql }}"
 
       # Start MySQL as a manually-named container rather than a `services:`
-      # block. The integration tests `docker cp` raw binlog files out of a
-      # container named exactly `bintrail-test-mysql`, and they need ROW-format
+      # block. The integration tests copy raw binlog files out of a
+      # container named exactly `bintrail-test-mysql` (with `docker exec cat`:
+      # `docker cp` cannot read the --tmpfs data directory, see
+      # testutil.CopyContainerDataFile), and they need ROW-format
       # binlogs with a known basename — neither of which a `services:` block can
       # provide (service containers get auto-generated names and can't take
       # command-line args). This mirrors the local setup in CONTRIBUTING.md so
@@ -423,6 +425,7 @@ jobs:
         # server without them, and GTID capture has its own server below.
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:${{ matrix.mysql }}" \
@@ -481,6 +484,7 @@ jobs:
         if: env.RUN == 'true' && matrix.shard == 2
         run: |
           docker run -d --name bintrail-test-mysql-gtid \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13316:3306 \
             "${TEST_IMAGES}/library/mysql:${{ matrix.mysql }}" \
@@ -561,6 +565,18 @@ jobs:
         run: |
           mkdir -p /tmp/mysql-it-shard
           bash scripts/mysql-integration-shard.sh run ${{ matrix.shard }} /tmp/mysql-it-shard/mysql-it.out
+
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). How much memory that
+      # data took by the end, against what the runner has:
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
+            docker exec "$c" sh -c 'du -sh /var/lib/mysql /var/lib/postgresql 2>/dev/null' | sed "s|^|$c: |" || true
+          done
+          free -m
 
       # What the `integration` job reads: this shard's test log, how its tests
       # step ended and whether its S3 store started. Written even when the
@@ -754,6 +770,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -780,6 +797,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mariadb \
+            --tmpfs /var/lib/mysql \
             -e MARIADB_ROOT_PASSWORD=testroot \
             -p 13307:3306 \
             "${TEST_IMAGES}/library/mariadb:${{ matrix.mariadb }}" \
@@ -809,6 +827,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mariadb-scratch \
+            --tmpfs /var/lib/mysql \
             -e MARIADB_ROOT_PASSWORD=testroot \
             -p 13309:3306 \
             "${TEST_IMAGES}/library/mariadb:${{ matrix.mariadb }}"
@@ -923,6 +942,18 @@ jobs:
               || { echo "FATAL: $name did not run and pass in the MariaDB-source job (false-green tripwire)" >&2; exit 1; }
           done
 
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). How much memory that
+      # data took by the end, against what the runner has:
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
+            docker exec "$c" sh -c 'du -sh /var/lib/mysql /var/lib/postgresql 2>/dev/null' | sed "s|^|$c: |" || true
+          done
+          free -m
+
   integration-postgres-source:
     # PostgreSQL-as-source (#534). Like integration-mariadb-source, this pairs a
     # NEW PostgreSQL SOURCE container with the existing MySQL INDEX container
@@ -997,6 +1028,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -1023,6 +1055,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-postgres \
+            --tmpfs /var/lib/postgresql \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \
@@ -1081,6 +1114,7 @@ jobs:
         if: env.RUN == 'true' && (matrix.postgres == '16' || matrix.postgres == '18')
         run: |
           docker run -d --name bintrail-test-postgres-tls \
+            --tmpfs /var/lib/postgresql \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15433:5432 \
@@ -1140,6 +1174,18 @@ jobs:
               || { echo "FATAL: psql $major did not run the catalog test against the PostgreSQL port" >&2; exit 1; }
           done
 
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). How much memory that
+      # data took by the end, against what the runner has:
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
+            docker exec "$c" sh -c 'du -sh /var/lib/mysql /var/lib/postgresql 2>/dev/null' | sed "s|^|$c: |" || true
+          done
+          free -m
+
   integration-pgcompare:
     # internal/pgcompare on its own runner, at the same time as
     # integration-postgres-source: it was the slowest package of that job
@@ -1183,6 +1229,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -1206,6 +1253,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-postgres \
+            --tmpfs /var/lib/postgresql \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \
@@ -1228,6 +1276,18 @@ jobs:
           go test -tags=integration -race -p 1 -count=1 -v -timeout 30m ./internal/pgcompare/ 2>&1 | tee /tmp/pgcompare-it.out
           grep -q -- '--- PASS: TestIntegrationPGCompare' /tmp/pgcompare-it.out \
             || { echo "FATAL: the PostgreSQL source-against-copy comparison did not run — false-green tripwire" >&2; exit 1; }
+
+      # The test servers keep their data in memory (--tmpfs): the runner's
+      # disk made the MySQL-bound packages 2 to 7 times slower, enough for a
+      # 15-minute package timeout (run 46184576018). How much memory that
+      # data took by the end, against what the runner has:
+      - name: Memory the test servers' data took
+        if: ${{ !cancelled() && env.RUN == 'true' }}
+        run: |
+          for c in $(docker ps --format '{{.Names}}' | grep '^bintrail-test-'); do
+            docker exec "$c" sh -c 'du -sh /var/lib/mysql /var/lib/postgresql 2>/dev/null' | sed "s|^|$c: |" || true
+          done
+          free -m
 
   integration-postgres-extensions:
     # Extension-type round-trip coverage (#1210): PostGIS geometry/geography
@@ -1293,6 +1353,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
             -e MYSQL_ROOT_PASSWORD=testroot \
             -p 13306:3306 \
             "${TEST_IMAGES}/library/mysql:8.4" \
@@ -1319,6 +1380,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           docker run -d --name bintrail-test-postgres \
+            --tmpfs /var/lib/postgresql \
             -e POSTGRES_PASSWORD=testpg \
             -e POSTGRES_DB=pgtest \
             -p 15432:5432 \

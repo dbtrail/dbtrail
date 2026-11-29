@@ -7,7 +7,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -113,12 +112,7 @@ func TestCascadeRecoverySpike(t *testing.T) {
 
 	// ── Parse + index the binlog into binlog_events ──
 	tmpDir := t.TempDir()
-	cp := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog))
-	if out, cperr := cp.CombinedOutput(); cperr != nil {
-		t.Fatalf("docker cp %s: %v\n%s", currentBinlog, cperr, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	p := parser.New(tmpDir, resolver, parser.Filters{
 		Schemas: map[string]bool{sourceName: true},
