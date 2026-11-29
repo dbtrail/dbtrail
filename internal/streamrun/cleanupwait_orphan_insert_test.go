@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -375,5 +376,20 @@ func TestOneLooksBeforeReadingTheCheckpoint(t *testing.T) {
 	}
 	if found != 1 {
 		t.Errorf("found %d reads of the saved checkpoint in One, want 1", found)
+	}
+}
+
+// TestWaitLines prints the lines an operator reads, from real statements, and
+// pins that the printed line names the statement once.
+func TestWaitLines(t *testing.T) {
+	for _, info := range []string{stmtFloor, realBatchInsert(t, 2), realCheckpointWrites(t)[0]} {
+		found := []processRow{{ID: 812, Seconds: 40, Info: nstr(info)}}
+		line := fmt.Sprintf("Cleanup: %s from a previous run is still running on the index (%s); waiting for it, up to %s",
+			waitNoun(found[0]), waitDetail(found, false), time.Hour)
+		if strings.Count(line, rowKind(found[0])) != 1 {
+			t.Errorf("the line names the statement more than once: %s", line)
+		}
+		t.Logf("line:   %s", line)
+		t.Logf("detail: %s", cleanupWaitDetail(found))
 	}
 }

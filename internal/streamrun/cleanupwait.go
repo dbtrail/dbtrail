@@ -314,9 +314,13 @@ func processListProbe(db *sql.DB) cleanupProbe {
 
 // cleanupWaitDetail is the short qualifier a supervisor shows beside the
 // waiting phase.
-func cleanupWaitDetail(found []processRow) string {
+func cleanupWaitDetail(found []processRow) string { return waitDetail(found, true) }
+
+// waitDetail is cleanupWaitDetail, with or without the kind of statement (the
+// printed line names it already).
+func waitDetail(found []processRow, withKind bool) string {
 	d := fmt.Sprintf("connection %d, running for %s", found[0].ID, (time.Duration(found[0].Seconds) * time.Second).String())
-	if k := rowKind(found[0]); k != kindCleanup {
+	if k := rowKind(found[0]); withKind && k != kindCleanup {
 		d += ", " + article(k)
 	}
 	if len(found) > 1 {
@@ -399,7 +403,7 @@ func waitForEarlierCleanup(ctx context.Context, probe cleanupProbe, hooks *Hooks
 			failures = 0
 			if last == nil {
 				fmt.Printf("Cleanup: %s from a previous run is still running on the index (%s); waiting for it, up to %s\n",
-					waitNoun(found[0]), cleanupWaitDetail(found), ceiling)
+					waitNoun(found[0]), waitDetail(found, false), ceiling)
 				slog.Warn("a statement from a previous run is still running on the index; waiting for it before this run's cleanup",
 					"statement", waitNoun(found[0]), "connection_id", found[0].ID, "running_seconds", found[0].Seconds,
 					"count", len(found), "ceiling", ceiling)

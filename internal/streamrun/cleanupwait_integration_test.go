@@ -93,9 +93,10 @@ func TestIntegrationStartWaitsForAnEarlierCleanup(t *testing.T) {
 	}()
 
 	// What a start did before #1708: send a second cleanup, which waits on the
-	// same locks and fails at the lock timeout. Pinned here because what the
-	// screen may promise depends on the class of this error: it is NOT a write
-	// deadline, so the main source's restart loop does not take it.
+	// same locks and fails at the lock timeout. The raw error is NOT a write
+	// deadline and carries no sentinel; One tags it with
+	// ErrResumeCleanupLockWait on the way out (resumeCleanupFailure), which is
+	// what the main source's restart loop keys on.
 	blunt := open(1)
 	waitForProcess(t, blunt, 1)
 	_, err = deleteEventsSinceCheckpoint(blunt, "binlog.000042", 5000, 1)
