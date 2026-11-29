@@ -131,8 +131,8 @@ func TestBuildPGReport_noLoopbackFinding(t *testing.T) {
 		retry string
 		calls int
 	}{
-		"a remote host":            {"postgres://u:p@nothing.invalid:5432/db?sslmode=disable&connect_timeout=3", "127.0.0.1:1", 0},
-		"nothing at the retry":     {"postgres://u:p@127.0.0.1:" + closed + "/db?sslmode=disable&connect_timeout=3", "127.0.0.1:" + closed, 1},
+		"a remote host":              {"postgres://u:p@nothing.invalid:5432/db?sslmode=disable&connect_timeout=3", "127.0.0.1:1", 0},
+		"nothing at the retry":       {"postgres://u:p@127.0.0.1:" + closed + "/db?sslmode=disable&connect_timeout=3", "127.0.0.1:" + closed, 1},
 		"a retry that won't resolve": {"postgres://u:p@localhost:" + closed + "/db?sslmode=disable&connect_timeout=3", "nothing.invalid:5432", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
