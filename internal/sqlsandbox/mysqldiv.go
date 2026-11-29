@@ -45,6 +45,10 @@ package sqlsandbox
 //
 // Installed with avgMacros, for a client that writes MySQL
 // (Session.MySQLClock); TEMP, as they are.
+// DivisionRefusal starts every refusal of divMacros: the routing port reads
+// it to tell the copy's refusal of a division's side from any other.
+const DivisionRefusal = "the copy cannot divide this as MySQL does"
+
 const divMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_div_scale(x) AS (
   CASE WHEN typeof(x) LIKE 'DECIMAL(%' THEN CAST(regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) AS INTEGER)
   WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT') THEN 0

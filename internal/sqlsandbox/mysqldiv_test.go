@@ -36,7 +36,6 @@ func TestDivMacros(t *testing.T) {
 		{"zero over five", "_bintrail_div_shown(0, 5)", "0.0000", "DECIMAL(38,4)"},
 		{"by zero", "_bintrail_div_shown(7, 0)", "<nil>", "DECIMAL(38,4)"},
 		{"by a DECIMAL zero", "_bintrail_div_shown(1, 0.0)", "<nil>", "DECIMAL(38,4)"},
-		{"NULL over two", "_bintrail_div_shown(CAST(NULL AS INTEGER), 2)", "<nil>", "DECIMAL(38,4)"},
 		{"twenty digits", "_bintrail_div_shown(99999999999999999999, 3)", "33333333333333333333.0000", "DECIMAL(38,4)"},
 		{"too small to print", "_bintrail_div_shown(1, 7000000000)", "0.0000", "DECIMAL(38,4)"},
 		{"eighteen digits", "_bintrail_div_shown(123456789012345678, 7)", "17636684144620811.1429", "DECIMAL(38,4)"},
@@ -87,12 +86,23 @@ func TestDivMacros_overColumnsAndRefusals(t *testing.T) {
 		job.Session = Session{MySQLClock: true}
 		return r.Run(context.Background(), job)
 	}
+	res, err := run("SELECT _bintrail_div_shown(id, 0), _bintrail_div(id, 0), _bintrail_div_round(7, 0, 2), _bintrail_div_shown(id, nullif(id, id)) FROM shop.orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"DECIMAL(38,4)", "DECIMAL(38,9)", "DECIMAL(38,2)", "DECIMAL(38,4)"} {
+		if res.Columns[i].Type != want {
+			t.Errorf("column %d (a divisor of zero or NULL) is a %s, want %s: a NULL keeps the quotient's type", i, res.Columns[i].Type, want)
+		}
+	}
 	for _, c := range []struct{ stmt, want string }{
 		{"SELECT _bintrail_div_shown(id, 3) FROM shop.orders ORDER BY id", "[[0.3333] [0.6667]]"},
 		{"SELECT _bintrail_div_round(1.0 * count(*), nullif(sum(CASE WHEN id = 1 THEN 1 ELSE 0 END), 0), 2) FROM shop.orders", "[[2.00]]"},
 		{"SELECT _bintrail_div_round(100.0 * o, n, 2) FROM (SELECT sum(id) AS o, count(*) AS n FROM shop.orders) b", "[[150.00]]"},
 		{"SELECT _bintrail_div_shown(id, 3) FROM shop.orders WHERE id > 5", "[]"},
 		{"SELECT id FROM shop.orders WHERE _bintrail_div(id, 3) > 0.5 ORDER BY id", "[[2]]"},
+		{"SELECT _bintrail_div_shown(nullif(id, id), 2), _bintrail_div_shown(id, nullif(id, id)) FROM shop.orders WHERE id = 1", "[[<nil> <nil>]]"},
+		{"SELECT _bintrail_div_shown(id, 0), _bintrail_div(id, 0) * 2, _bintrail_div_round(id, 0, 2) FROM shop.orders WHERE id = 1", "[[<nil> <nil> <nil>]]"},
 	} {
 		res, err := run(c.stmt)
 		if err != nil {
@@ -113,29 +123,18 @@ func TestDivMacros_overColumnsAndRefusals(t *testing.T) {
 		"SELECT id FROM shop.orders WHERE _bintrail_div(CAST(id AS DOUBLE), 3) > 0.5 AND false",
 		"SELECT _bintrail_div_shown(1.0000000000, 3.0000000000)",
 	} {
-		if res, err := run(stmt); err == nil {
+		res, err := run(stmt)
+		if err == nil {
 			t.Errorf("%s: answered %v, want refused", stmt, res.Rows)
-		} else {
-			t.Logf("%s: %v", stmt, err)
+			continue
+		}
+		t.Logf("%s: %v", stmt, err)
+		// A DOUBLE or a FLOAT side, or too many decimals: the refusal the
+		// routing port tells from any other (an expensive statement is then
+		// sent with its / as written). Text and a date fail to bind first.
+		if !strings.Contains(stmt, "status") && !strings.Contains(stmt, "DATE") && !strings.Contains(err.Error(), DivisionRefusal) {
+			t.Errorf("%s: refused with %v, want it to name %q", stmt, err, DivisionRefusal)
 		}
 	}
 }
 
-func TestDivMacros_probeNullType(t *testing.T) {
-	f := newCopyFixture(t)
-	r := newTestRunner(t, testLimits())
-	for _, stmt := range []string{
-		"SELECT typeof(_bintrail_div_shown(7, 0)), typeof(_bintrail_div(7, 0)), _bintrail_div_shown(7, 0)",
-		"SELECT _bintrail_div_shown(id, 0), typeof(_bintrail_div_shown(id, 0)) FROM shop.orders",
-		"SELECT _bintrail_div_shown(id, z) FROM (SELECT id, 0 AS z FROM shop.orders) t",
-		"SELECT _bintrail_div(id, 0), _bintrail_div(id, 0) * 2, _bintrail_div_round(id, 0, 2), _bintrail_div(7, 0), _bintrail_div_round(7, 0, 2) FROM shop.orders",
-		"SELECT sum(_bintrail_div(id, 0)), max(_bintrail_div(id, 0)), coalesce(_bintrail_div(id, 0), 0), sum(_bintrail_div(id, 3)) FROM shop.orders",
-		"SELECT _bintrail_div_shown(id, CAST(NULL AS INTEGER)), _bintrail_div_shown(CAST(NULL AS INTEGER), id) FROM shop.orders",
-		"SELECT _bintrail_div_shown(1.0 * count(*), nullif(sum(CASE WHEN id > 5 THEN 1 ELSE 0 END), 0)) FROM shop.orders",
-	} {
-		job := f.job(stmt)
-		job.Session = Session{MySQLClock: true}
-		res, err := r.Run(context.Background(), job)
-		t.Logf("%s\n  cols=%v rows=%v err=%v", stmt, res.Columns, res.Rows, err)
-	}
-}

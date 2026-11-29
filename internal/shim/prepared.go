@@ -293,6 +293,12 @@ func copyParts(parts []string, o readrouter.CopyOptions) (out []string, refusal 
 		if why != "" {
 			return parts, why
 		}
+		if o.MySQLDivision && readrouter.DivisionLeft(text) {
+			// A division the piece does not delimit (a placeholder beside
+			// it): the copy's own /, a DOUBLE, which a prepared statement is
+			// never let past.
+			return parts, readrouter.VetoDivisionLeft
+		}
 		out[i] = text
 	}
 	return out, ""

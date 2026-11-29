@@ -43,6 +43,11 @@ const (
 	vetoBigInteger = "a whole number written from 9223372036854775808 up (a BIGINT UNSIGNED or a DECIMAL on MySQL, another type on the copy)"
 )
 
+// VetoDivisionLeft is why a prepared statement's piece is refused the copy
+// under CopyOptions.MySQLDivision: a / the rewrite did not write as the
+// copy's macro (DivisionLeft), which the copy would answer as a DOUBLE.
+const VetoDivisionLeft = "/ not written as the copy's division (the copy's own / is a DOUBLE where MySQL's is a DECIMAL)"
+
 // avgCall is AVG or MEDIAN called, as MySQL reads a call: the white space it
 // takes before the parenthesis (callOpen). A column called avg is not
 // matched; a qualified name (x.avg(...), a stored function on MySQL) is,
@@ -58,9 +63,11 @@ var medianCallOpen = regexp.MustCompile(`(?i)\bmedian` + callOpen)
 // FROM_UNIXTIME call and outside a quoted name, an AVG or a MEDIAN, or a
 // whole number written from 2^63 up. One pass over the text. With
 // avgWritten (CopyOptions.MySQLAvg, every AVG written as the copy's macro)
-// an AVG is left to AvgVeto and only a MEDIAN is kept.
-func divisionVeto(blanked string, avgWritten bool) string {
-	if strings.IndexByte(blanked, '/') >= 0 && slashOutsideFromUnixTime(blanked) {
+// an AVG is left to AvgVeto and only a MEDIAN is kept. With divWritten
+// (CopyOptions.MySQLDivision) a / is left to the rewrite: VetoOpts keeps
+// only one it did not write as the copy's macro (DivisionLeft).
+func divisionVeto(blanked string, avgWritten, divWritten bool) string {
+	if !divWritten && strings.IndexByte(blanked, '/') >= 0 && slashOutsideFromUnixTime(blanked) {
 		return vetoDivision
 	}
 	if avgWritten {
