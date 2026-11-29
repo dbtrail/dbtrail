@@ -282,7 +282,13 @@ type tailKeeper struct {
 	budget  tailBudget
 	keepOld time.Duration
 	idle    time.Duration
-	now     func() time.Time
+	// roomIdle, when not 0, lets a tail that needs room in the bytes budget
+	// take it from the tails no statement asked for in that long, least
+	// recently asked first, before it is refused or frozen (#3344). The
+	// PostgreSQL keeper sets it (pg_tail_wire.go); 0 leaves the budget to
+	// whichever tails took it first, until idle forgets them.
+	roomIdle time.Duration
+	now      func() time.Time
 
 	mark tailMark
 	// through is the latest time of a mark folded, not the newest mark's
@@ -577,6 +583,11 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 		}
 		for key, evs := range byTable {
 			e := entries[key]
+			if e == nil {
+				// Forgotten by an earlier table's judge in this page, to
+				// make room for it (makeRoomLocked).
+				continue
+			}
 			if err := e.tail.Apply(evs); err != nil {
 				k.refuse(e, "its changes could not be folded: "+err.Error())
 				continue
@@ -981,15 +992,84 @@ func (f *tailFloor) admits(at query.BinlogPos, id uint64) bool {
 // the bytes bound is over it and every other table's tail together, so the
 // table that folds past it is the one that stops, whichever it is.
 func (k *tailKeeper) overBudgetLocked(key string, tail tailTable) string {
+	if k.roomIdle > 0 && tail.Keys() <= k.budget.Keys {
+		k.makeRoomLocked(key, tail.Bytes())
+	}
 	return k.judge(tail, k.heldBytesLocked(key))
 }
 
 // judgeAgainst is the judge for a build and its catch-up, which run without
 // k.mu: others is what the other tables' tails held when the caller last
 // looked under the lock, and tail is the build's own, which no one else
-// touches. Reads nothing of the keeper's.
+// touches. It reads nothing of the keeper's, except when tail is over the
+// bytes budget and idle tails may make room for it (roomIdle): it then
+// takes the lock to forget them (roomFor) and goes on from what is left.
 func (k *tailKeeper) judgeAgainst(others int64) func(key string, tail tailTable) string {
-	return func(_ string, tail tailTable) string { return k.judge(tail, others) }
+	return func(key string, tail tailTable) string {
+		why := k.judge(tail, others)
+		if why != "" && k.roomIdle > 0 && tail.Keys() <= k.budget.Keys {
+			others = k.roomFor(key, tail.Bytes())
+			why = k.judge(tail, others)
+		}
+		return why
+	}
+}
+
+// roomFor is makeRoomLocked under the lock, for a caller without it: what
+// the other tables' tails hold after.
+func (k *tailKeeper) roomFor(key string, need int64) int64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.makeRoomLocked(key, need)
+	return k.heldBytesLocked(key)
+}
+
+// makeRoomLocked forgets, least recently asked first, the tails of tables
+// other than except that no statement asked for in roomIdle, until need
+// bytes fit in the budget beside what the others hold (#3344); under k.mu.
+// Without it a budget filled by one workload's tails stays theirs until idle
+// forgets them, and a table read since has none: its statements read the
+// copy as of its snapshot, or go to the source. It forgets none when all of
+// them would not make the room: the refusal stands as before, and no tail is
+// thrown away for nothing. A forgotten tail keeps its files for keepOld, like
+// one forgetIdle forgets, and the next statement over it builds it again.
+func (k *tailKeeper) makeRoomLocked(except string, need int64) {
+	if k.roomIdle <= 0 || k.budget.Bytes <= 0 {
+		return
+	}
+	held := k.heldBytesLocked(except)
+	if need+held <= k.budget.Bytes {
+		return
+	}
+	type idleTail struct {
+		key string
+		e   *tailEntry
+	}
+	cutoff := k.now().Add(-k.roomIdle)
+	var idle []idleTail
+	var free int64
+	for key, e := range k.tables {
+		if key != except && e.tail != nil && e.refused == "" && e.used.Before(cutoff) {
+			idle = append(idle, idleTail{key, e})
+			free += e.tail.Bytes()
+		}
+	}
+	if need+held-free > k.budget.Bytes {
+		return
+	}
+	slices.SortFunc(idle, func(a, b idleTail) int { return a.e.used.Compare(b.e.used) })
+	for _, it := range idle {
+		if need+held <= k.budget.Bytes {
+			break
+		}
+		bytes := it.e.tail.Bytes()
+		held -= bytes
+		k.drop(it.e)
+		delete(k.tables, it.key)
+		slog.Info("Engine Routing: a tail no statement read for a while was forgotten to make room for another table's",
+			"table", it.e.table.Schema+"."+it.e.table.Table, "for", strings.Replace(except, "\x00", ".", 1),
+			"unread_for", k.now().Sub(it.e.used).Round(time.Second), "freed_mib", bytes>>20)
+	}
 }
 
 // judge says why tail is over a budget given others, the bytes the other
@@ -1085,11 +1165,12 @@ func (k *tailKeeper) build(ctx context.Context, src tailSource, t views.Baseline
 	}
 	var foldErr error
 	var budgetWhy string
+	judge := k.judgeAgainst(others)
 	why, err = src.Fill(ctx, t, upTo, func(page []query.ResultRow) error {
 		if foldErr = tail.Apply(page); foldErr != nil {
 			return foldErr
 		}
-		if budgetWhy = k.judgeAgainst(others)(tailKey(t.Schema, t.Table), tail); budgetWhy != "" {
+		if budgetWhy = judge(tailKey(t.Schema, t.Table), tail); budgetWhy != "" {
 			return errTailBudget
 		}
 		return nil
