@@ -162,6 +162,10 @@ func TestAdminAuthNeedsBothReadings(t *testing.T) {
 		Verify:  func(net.Addr, string, string) (any, error) { called = true; return "x", nil },
 	}
 	addr, _ := adminPort(t, auth)
+	// Checked as a native user: its own password opens it.
+	if err := adminQuery(addr, "app", "apppw", "skip-verify"); err != nil {
+		t.Errorf("a native user that IsAdmin names, with its own password: %v", err)
+	}
 	if err := adminQuery(addr, "app", "wrong", "skip-verify"); err == nil {
 		t.Error("a user with a native credential that IsAdmin names got in with a wrong password")
 	}
