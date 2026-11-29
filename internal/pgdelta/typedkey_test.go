@@ -119,11 +119,16 @@ func (tt typedKeyTable) keysOf() []string {
 func (tt typedKeyTable) absentKeys() []string {
 	switch len(tt.keyCols) {
 	case 1:
-		return []string{"01", "+1", "-0", " 1", "1 ", "1.0", "99"}
+		// Past an int8's range too: a key text no integer of the column
+		// can spell.
+		return []string{"01", "+1", "-0", " 1", "1 ", "1.0", "99", "", "abc", "99999999999999999999"}
 	case 2:
-		return []string{KeyOf([]string{"01", "a|b"}), KeyOf([]string{"+1", "a|b"}), KeyOf([]string{"1", "A|B"}), KeyOf([]string{"-0", "|"}), KeyOf([]string{"3", "t"})}
+		// 40000 is past a smallint's range.
+		return []string{KeyOf([]string{"01", "a|b"}), KeyOf([]string{"+1", "a|b"}), KeyOf([]string{"1", "A|B"}), KeyOf([]string{"-0", "|"}), KeyOf([]string{"3", "t"}),
+			KeyOf([]string{"", ""}), KeyOf([]string{"abc", "t"}), KeyOf([]string{"40000", "t"}), KeyOf([]string{"99999999999999999999", "a|b"}), ""}
 	}
-	return []string{KeyOf([]string{"01", "2", "3"}), KeyOf([]string{"1", "02", "3"}), KeyOf([]string{"1", "2", "+3"}), KeyOf([]string{"-0", "0", "0"}), KeyOf([]string{"9", "9", "9"})}
+	return []string{KeyOf([]string{"01", "2", "3"}), KeyOf([]string{"1", "02", "3"}), KeyOf([]string{"1", "2", "+3"}), KeyOf([]string{"-0", "0", "0"}), KeyOf([]string{"9", "9", "9"}),
+		"", KeyOf([]string{"abc", "2", "3"}), KeyOf([]string{"1", "40000", "3"}), KeyOf([]string{"1", "2", "99999999999999999999"})}
 }
 
 func indexOf(s []string, x string) int {
@@ -265,54 +270,88 @@ func TestTypedKeyFoundByItsText(t *testing.T) {
 	}
 }
 
-// A cut over a typed key's file reads as over the text file: the pair's
-// rows for the keys it names, the base's for the rest, nothing for a key it
-// deleted.
+// A cut over a typed key's file reads as over the text file, and as worked
+// out here: the pair's rows for the keys it names, the base's for the rest,
+// nothing for a key it deleted. Where every column is a key column a row the
+// pair changes is a row with another key: the old one deleted, the new one
+// inserted.
 func TestTypedKeyCutValues(t *testing.T) {
 	freshNoNullMemo(t)
 	ctx := context.Background()
 	for _, tt := range typedKeyTables() {
 		t.Run(tt.name, func(t *testing.T) {
 			keys := tt.keysOf()
-			changed := append([]cell(nil), tt.rows[1]...)
-			inserted := append([]cell(nil), tt.rows[0]...)
-			// A row whose key no row holds: the first key column moved to
-			// a value none holds.
-			inserted[indexOf(tt.cols, tt.keyCols[0])] = v("12345")
-			insertedKey := (typedKeyTable{cols: tt.cols, keyCols: tt.keyCols, rows: [][]cell{inserted}}).keysOf()[0]
-			// The pair's row of a key the base holds differs from the
-			// base's in its last column, when that is not a key column.
-			if last := len(tt.cols) - 1; !contains(tt.keyCols, tt.cols[last]) {
-				changed[last] = v("changed")
+			keyOf := func(row []cell) string {
+				return (typedKeyTable{cols: tt.cols, keyCols: tt.keyCols, rows: [][]cell{row}}).keysOf()[0]
 			}
+			first := indexOf(tt.cols, tt.keyCols[0])
+			// A row whose key no row holds: the first key column moved to a
+			// value none holds.
+			inserted := append([]cell(nil), tt.rows[0]...)
+			inserted[first] = v("12345")
+			insertedKey := keyOf(inserted)
+			want := map[string][]cell{}
+			for r, k := range keys {
+				want[k] = tt.rows[r]
+			}
+			changes := []change{{key: keys[2], del: true}, {key: insertedKey, row: inserted}}
+			delete(want, keys[2])
+			want[insertedKey] = inserted
 			asked := append(append([]string(nil), keys...), insertedKey, "nowhere")
-			var got [2]map[string]string
-			for i, typed := range []bool{false, true} {
+			var movedKey string
+			if last := len(tt.cols) - 1; contains(tt.keyCols, tt.cols[last]) {
+				moved := append([]cell(nil), tt.rows[1]...)
+				moved[first] = v("23456")
+				movedKey = keyOf(moved)
+				changes = append(changes, change{key: keys[1], del: true}, change{key: movedKey, row: moved})
+				delete(want, keys[1])
+				want[movedKey] = moved
+				asked = append(asked, movedKey)
+			} else {
+				changed := append([]cell(nil), tt.rows[1]...)
+				changed[last] = v("changed")
+				changes = append(changes, change{key: keys[1], row: changed})
+				want[keys[1]] = changed
+			}
+			wantRows := map[string]string{}
+			for k, row := range want {
+				wantRows[k] = rowText(tt.cols, row)
+			}
+			for _, typed := range []bool{false, true} {
 				db := duck(t)
 				base := filepath.Join(t.TempDir(), "t.parquet")
 				writeTypedKeyBase(t, base, tt, typed, tt.rows)
-				dead, rows := pair(t, db, base, 0, tt.cols, tt.keyCols,
-					change{key: keys[1], row: changed},
-					change{key: keys[2], del: true},
-					change{key: insertedKey, row: inserted},
-				)
+				dead, rows := pair(t, db, base, 0, tt.cols, tt.keyCols, changes...)
 				vals, err := CutValuesOf(ctx, db, base, []string{dead}, []string{rows}, tt.keyCols, asked, tt.cols, 0)
 				if err != nil {
 					t.Fatalf("typed %v: %v", typed, err)
 				}
-				got[i] = cutRows(vals, tt.cols...)
-			}
-			if !reflect.DeepEqual(got[0], got[1]) {
-				t.Fatalf("the typed file's cut differs:\ntext  %q\ntyped %q", got[0], got[1])
-			}
-			if _, ok := got[1][keys[2]]; ok {
-				t.Fatalf("the deleted key %q has a row: %q", keys[2], got[1])
-			}
-			if len(got[1]) != len(keys) {
-				t.Fatalf("%d rows for %d keys (one deleted, one inserted): %q", len(got[1]), len(keys), got[1])
+				got := cutRows(vals, tt.cols...)
+				if !reflect.DeepEqual(got, wantRows) {
+					t.Fatalf("typed %v: the cut\n%q\nwant\n%q", typed, got, wantRows)
+				}
+				if movedKey == "" && !strings.Contains(got[keys[1]], "=[changed]") {
+					t.Fatalf("typed %v: the changed key's row is %q", typed, got[keys[1]])
+				}
+				if got[insertedKey] != rowText(tt.cols, inserted) {
+					t.Fatalf("typed %v: the inserted key's row is %q", typed, got[insertedKey])
+				}
 			}
 		})
 	}
+}
+
+// rowText is a row as cutRows prints it.
+func rowText(cols []string, row []cell) string {
+	parts := make([]string, len(cols))
+	for c, name := range cols {
+		if row[c].null {
+			parts[c] = name + "=∅"
+		} else {
+			parts[c] = name + "=[" + row[c].s + "]"
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func contains(s []string, x string) bool {
@@ -329,28 +368,37 @@ func contains(s []string, x string) bool {
 func TestTypedKeyTwiceOrNull(t *testing.T) {
 	freshNoNullMemo(t)
 	ctx := context.Background()
-	tt := typedKeyTables()[1]
+	tables := typedKeyTables()
+	intText, mixed := tables[1], tables[2]
 	for _, tc := range []struct {
-		name string
-		rows [][]cell
-		want string
+		name  string
+		tt    typedKeyTable
+		rows  [][]cell
+		asked []string
+		want  string
 	}{
 		// The words looked for are not in the test's own name, which
 		// the file's folder carries.
-		{"repeated", [][]cell{{v("1"), v("a")}, {v("7"), v("b")}, {v("7"), v("c")}}, `holds key "7" twice`},
-		{"missing", [][]cell{{v("1"), v("a")}, {null, v("b")}}, "has no value in a key column"},
+		{"repeated", intText, [][]cell{{v("1"), v("a")}, {v("7"), v("b")}, {v("7"), v("c")}}, []string{"7", "1"}, `holds key "7" twice`},
+		{"missing", intText, [][]cell{{v("1"), v("a")}, {null, v("b")}}, []string{"7", "1"}, "has no value in a key column"},
+		{"repeated of two parts", mixed, [][]cell{{v("1"), v("a|b"), v("x")}, {v("7"), v("x"), v("y")}, {v("7"), v("x"), v("z")}},
+			[]string{KeyOf([]string{"7", "x"}), KeyOf([]string{"1", "a|b"})}, `holds key "7|x" twice`},
+		{"missing integer part", mixed, [][]cell{{v("1"), v("a"), v("x")}, {null, v("b"), v("y")}}, []string{KeyOf([]string{"1", "a"})}, "has no value in a key column"},
+		{"missing text part", mixed, [][]cell{{v("1"), v("a"), v("x")}, {v("2"), null, v("y")}}, []string{KeyOf([]string{"1", "a"})}, "has no value in a key column"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := duck(t)
 			base := filepath.Join(t.TempDir(), "t.parquet")
-			writeTypedKeyBase(t, base, tt, true, tc.rows)
-			if ty := fileTypes(t, db, base, tt.keyCols)["id"]; ty != "BIGINT" {
-				t.Fatalf("the key is %s in the file", ty)
+			writeTypedKeyBase(t, base, tc.tt, true, tc.rows)
+			for c, as := range tc.tt.typed {
+				if ty := fileTypes(t, db, base, []string{c})[c]; ty != as {
+					t.Fatalf("key column %s is %s in the file", c, ty)
+				}
 			}
-			if _, err := basePositionsByJoin(ctx, db, base, tt.keyCols, []string{"7", "1"}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := basePositionsByJoin(ctx, db, base, tc.tt.keyCols, tc.asked); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("the join: %v, want an error saying %q", err, tc.want)
 			}
-			_, err := BuildKeyIndex(ctx, base, tt.keyCols, duckdbutil.Tuning{})
+			_, err := BuildKeyIndex(ctx, base, tc.tt.keyCols, duckdbutil.Tuning{})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("the index's build: %v, want an error saying %q", err, tc.want)
 			}
@@ -447,5 +495,53 @@ func TestKeyIndexRoomIsTheKeysText(t *testing.T) {
 				t.Fatalf("room for the text: %+v, %v", res, err)
 			}
 		})
+	}
+}
+
+// A text whose size cannot be read lets the build through with a warning,
+// and a cancelled one says nothing; a key column NULL in every row counts
+// for nothing and the build then refuses the file; a file of no rows needs
+// no room.
+func TestKeyIndexRoomUnmeasured(t *testing.T) {
+	freshNoKeyIndexMemo(t)
+	ctx := context.Background()
+	db := duck(t)
+	quoted := []string{quoteIdent("id")}
+	warns := captureLog(t)
+	const msg = "the size of its keys' text cannot be read"
+	if r := keyIndexSpaceShort(ctx, db, filepath.Join(t.TempDir(), "gone.parquet"), quoted, 10); r != "" || warns(msg) != 1 {
+		t.Fatalf("a file that cannot be read: %q, %d warnings", r, warns(msg))
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if r := keyIndexSpaceShort(cancelled, db, filepath.Join(t.TempDir(), "gone.parquet"), quoted, 10); r != "" || warns(msg) != 1 {
+		t.Fatalf("a cancelled read: %q, %d warnings in all", r, warns(msg))
+	}
+
+	tt := typedKeyTables()[1]
+	// Room for a number per row, twice, and nothing for the keys.
+	was := keyIndexDiskSpace
+	t.Cleanup(func() { keyIndexDiskSpace = was })
+	keyIndexDiskSpace = func(string) (uint64, uint64, error) { return uint64(2*2*12) + uint64(1<<30), 1 << 40, nil }
+	nulls := filepath.Join(t.TempDir(), "t.parquet")
+	writeTypedKeyBase(t, nulls, tt, true, [][]cell{{null, v("a")}, {null, v("b")}})
+	if r := keyIndexSpaceShort(ctx, db, nulls, quoted, 2); r != "" {
+		t.Fatalf("keys that are all NULL: %q", r)
+	}
+	if _, err := BuildKeyIndex(ctx, nulls, tt.keyCols, duckdbutil.Tuning{}); err == nil || !strings.Contains(err.Error(), "has no value in a key column") {
+		t.Fatalf("the build over keys that are all NULL: %v", err)
+	}
+	keyIndexDiskSpace = func(string) (uint64, uint64, error) { return uint64(1 << 30), 1 << 40, nil }
+	empty := filepath.Join(t.TempDir(), "t.parquet")
+	writeTypedKeyBase(t, empty, tt, true, nil)
+	if r := keyIndexSpaceShort(ctx, db, empty, quoted, 0); r != "" {
+		t.Fatalf("a file of no rows: %q", r)
+	}
+	res, err := BuildKeyIndex(ctx, empty, tt.keyCols, duckdbutil.Tuning{})
+	if err != nil || res.Skipped != "" || res.Records != 0 {
+		t.Fatalf("the build over a file of no rows: %+v, %v", res, err)
+	}
+	if n := warns(msg); n != 1 {
+		t.Fatalf("%d warnings in all", n)
 	}
 }

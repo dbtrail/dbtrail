@@ -349,7 +349,10 @@ func BuildKeyIndex(ctx context.Context, basePath string, keyColumns []string, tu
 // key columns, quoted) and a number per row, against the free space of the
 // file's folder and of the spill's, summed when they are one file system,
 // with keyidx.FreeMargin kept free. Space that cannot be measured lets the
-// build through.
+// build through: a text that cannot be measured with a warning (the build
+// then reads the same columns, and fails on its own if they cannot be
+// read), a free space that cannot be read silently. A key column that is
+// NULL counts for nothing; the build refuses such a file.
 //
 // The text is measured, not the bytes the file stores the key columns in:
 // an integer stored as its type, or a text column stored with a dictionary,
@@ -359,7 +362,10 @@ func BuildKeyIndex(ctx context.Context, basePath string, keyColumns []string, tu
 func keyIndexSpaceShort(ctx context.Context, db *sql.DB, basePath string, quoted []string, rows int64) string {
 	var keyBytes sql.NullInt64
 	if err := db.QueryRowContext(ctx, "SELECT sum(octet_length(encode("+keyTextSQL(quoted)+"))) FROM read_parquet("+file(basePath)+noHive+")").Scan(&keyBytes); err != nil {
-		slog.Debug("PostgreSQL key index: the size of the keys' text cannot be read; building anyway", "path", basePath, "error", err)
+		if ctx.Err() != nil {
+			return ""
+		}
+		slog.Warn("PostgreSQL key index: the size of its keys' text cannot be read, so the free disk is not checked; building it anyway", "path", basePath, "error", err)
 		return ""
 	}
 	need := keyBytes.Int64 + rows*12
