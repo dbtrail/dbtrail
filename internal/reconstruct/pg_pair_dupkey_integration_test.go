@@ -47,9 +47,17 @@ func (r *chainRig) checkWrittenInFull(at time.Time, rep *reconstruct.TableReport
 // fold is thrown away, and the table is written row by row from its file
 // and the chain before, which holds no key twice. With the key index off,
 // the same: the check reads the files, not the index.
+//
+// The same for a delete: the window deletes key 3 and its pair misses the
+// row, which would stay in the table.
 func TestReconstructTables_PGPairFoldDuplicateKeyThisWindow(t *testing.T) {
-	for _, index := range []string{"", "0"} {
-		t.Run("key index "+map[string]string{"": "on", "0": "off"}[index], func(t *testing.T) {
+	for _, tc := range []struct {
+		name, index string
+		del         bool
+	}{{"change, key index on", "", false}, {"change, key index off", "0", false},
+		{"delete, key index on", "", true}, {"delete, key index off", "0", true}} {
+		index := tc.index
+		t.Run(tc.name, func(t *testing.T) {
 			if index != "" {
 				t.Setenv(reconstruct.KeyIndexEnv, index)
 			}
@@ -66,7 +74,11 @@ func TestReconstructTables_PGPairFoldDuplicateKeyThisWindow(t *testing.T) {
 
 			// The chain is past its age: this update ends it, and its own
 			// pair misses the file's row of key 3.
-			f.event(0x800, 15*time.Minute, 2, "3", s("three"))
+			if tc.del {
+				f.event(0x800, 15*time.Minute, 3, "3", nil)
+			} else {
+				f.event(0x800, 15*time.Minute, 2, "3", s("three"))
+			}
 			f.event(0x810, 16*time.Minute, 2, "1", s("one again"))
 			f.checkpoint(0x810)
 			logs := dupLogs(t)
@@ -74,12 +86,17 @@ func TestReconstructTables_PGPairFoldDuplicateKeyThisWindow(t *testing.T) {
 			at2 := f.at(18 * time.Minute)
 			rep, got, _ = r.update(at2)
 			r.checkWrittenInFull(at2, rep, got)
-			if *folds != 0 || got["3"] != "three" || got["1"] != "one again" {
-				t.Fatalf("%d folds by the engine, 3=%q 1=%q; want the fold thrown away and the newest values", *folds, got["3"], got["1"])
+			three, there := got["3"]
+			if *folds != 0 || got["1"] != "one again" || (tc.del && there) || (!tc.del && three != "three") {
+				t.Fatalf("%d folds by the engine, 3=%q (there %v) 1=%q; want the fold thrown away and the newest values", *folds, three, there, got["1"])
+			}
+			counts := []string{"duplicate_keys=1", "extra_rows=1", "deleted_keys_kept=0"}
+			if tc.del {
+				counts = []string{"duplicate_keys=0", "deleted_keys_kept=1", "deleted_rows_kept=1"}
 			}
 			line := logs.String()
-			for _, want := range []string{"would hold some keys more than once; the fold is thrown away and the table is written row by row instead",
-				"table=orders", "duplicate_keys=1", "extra_rows=1"} {
+			for _, want := range append([]string{"would hold some keys more than once or keep rows it deletes; the fold is thrown away and the table is written row by row instead",
+				"table=orders"}, counts...) {
 				if !strings.Contains(line, want) {
 					t.Fatalf("the log does not say %q:\n%s", want, line)
 				}
@@ -93,14 +110,27 @@ func TestReconstructTables_PGPairFoldDuplicateKeyThisWindow(t *testing.T) {
 // table is not written from it either. It is written row by row from its
 // file and every change since the file, and no pair is written beside it
 // again (a pair would find its rows the way the one that missed a row did).
+//
+// The same for a delete an update before wrote: the row it missed is still
+// in the chain before this update.
 func TestReconstructTables_PGPairFoldDuplicateKeyEarlierPair(t *testing.T) {
+	for _, del := range []bool{false, true} {
+		t.Run(map[bool]string{false: "change", true: "delete"}[del], func(t *testing.T) { pgPairFoldFaultEarlierPair(t, del) })
+	}
+}
+
+func pgPairFoldFaultEarlierPair(t *testing.T, del bool) {
 	reconstruct.SetPGChainMaxAge(t, 6*time.Minute)
 	folds := reconstruct.CountPGFoldsByEngine(t, true)
 	r := newChainRig(t)
 	f := r.f
 
 	// Pair 0 misses the file's row of key 1.
-	f.event(0x700, 12*time.Minute, 2, "1", s("one"))
+	if del {
+		f.event(0x700, 12*time.Minute, 3, "1", nil)
+	} else {
+		f.event(0x700, 12*time.Minute, 2, "1", s("one"))
+	}
 	f.event(0x710, 13*time.Minute, 2, "2", s("two"))
 	f.checkpoint(0x710)
 	at1 := f.at(14 * time.Minute)
@@ -123,18 +153,23 @@ func TestReconstructTables_PGPairFoldDuplicateKeyEarlierPair(t *testing.T) {
 	at2 := f.at(18 * time.Minute)
 	rep, got, _ := r.update(at2)
 	r.checkWrittenInFull(at2, rep, got)
-	if *folds != 0 || got["1"] != "one" || got["2"] != "two" || got["3"] != "three" {
-		t.Fatalf("%d folds by the engine, 1=%q 2=%q 3=%q; want no fold and every change", *folds, got["1"], got["2"], got["3"])
+	one, there := got["1"]
+	if *folds != 0 || got["2"] != "two" || got["3"] != "three" || (del && there) || (!del && one != "one") {
+		t.Fatalf("%d folds by the engine, 1=%q (there %v) 2=%q 3=%q; want no fold and every change", *folds, one, there, got["2"], got["3"])
 	}
 	// Every change since the file was read again, not only this window's.
 	if rep.EventsApplied != 3 {
 		t.Fatalf("%d events applied; want the 3 since the file", rep.EventsApplied)
 	}
 	line := logs.String()
-	for _, want := range []string{
-		"would hold some keys more than once; the fold is thrown away",
-		"would hold some keys more than once; it is not used, and the table is written row by row from its file and every change since it",
-		"table=orders", "duplicate_keys=1", "extra_rows=1"} {
+	counts := []string{"duplicate_keys=1", "extra_rows=1"}
+	if del {
+		counts = []string{"deleted_keys_kept=1", "deleted_rows_kept=1"}
+	}
+	for _, want := range append([]string{
+		"would hold some keys more than once or keep rows it deletes; the fold is thrown away",
+		"would hold some keys more than once or keep rows it deletes; it is not used, and the table is written row by row from its file and every change since it",
+		"table=orders"}, counts...) {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the log does not say %q:\n%s", want, line)
 		}
@@ -147,4 +182,30 @@ func TestReconstructTables_PGPairFoldDuplicateKeyEarlierPair(t *testing.T) {
 	at3 := f.at(20 * time.Minute)
 	rep, got, footer := r.update(at3)
 	r.checkChain(at3, at2, 1, rep, got, footer)
+}
+
+// A key deleted by one pair and put back by a later one is in the table
+// once, as the later pair left it: the fold is the engine's, with no warning.
+func TestReconstructTables_PGPairFoldDeletedAndPutBack(t *testing.T) {
+	reconstruct.SetPGChainMaxAge(t, 6*time.Minute)
+	folds := reconstruct.CountPGFoldsByEngine(t, true)
+	r := newChainRig(t)
+	f := r.f
+	f.event(0x700, 12*time.Minute, 3, "1", nil)
+	f.checkpoint(0x700)
+	at1 := f.at(14 * time.Minute)
+	rep, got, footer := r.update(at1)
+	r.checkChain(at1, r.taken, 1, rep, got, footer)
+	f.event(0x800, 15*time.Minute, 1, "1", s("back"))
+	f.checkpoint(0x800)
+	logs := dupLogs(t)
+	at2 := f.at(18 * time.Minute)
+	rep, got, _ = r.update(at2)
+	r.checkWrittenInFull(at2, rep, got)
+	if *folds != 1 || got["1"] != "back" {
+		t.Fatalf("%d folds by the engine, 1=%q; want the engine's fold and the key back", *folds, got["1"])
+	}
+	if strings.Contains(logs.String(), "more than once") {
+		t.Fatalf("a warning for a chain that holds every key rightly:\n%s", logs)
+	}
 }

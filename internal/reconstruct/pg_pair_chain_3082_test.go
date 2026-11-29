@@ -267,8 +267,8 @@ func TestPGFoldChainIntoFile(t *testing.T) {
 	}
 	// Refused by the check of one row per key, before the file is written;
 	// without the key columns, by the count's own check of the pairs.
-	var dup *pgDuplicateKeysError
-	if _, _, err := pgFoldPairIntoFile(ctx, duck, base, dead, append(rows, twice), []string{"id"}, dst, nil); !errors.As(err, &dup) || dup.keys != 1 {
+	var dup *pgChainKeysError
+	if _, _, err := pgFoldPairIntoFile(ctx, duck, base, dead, append(rows, twice), []string{"id"}, dst, nil); !errors.As(err, &dup) || dup.twice != 1 {
 		t.Fatalf("a pair holding a key twice: %v; want a refusal for one key", err)
 	}
 	if _, _, err := pgFoldPairIntoFile(ctx, duck, base, dead, append(rows, twice), nil, dst, nil); err == nil || !strings.Contains(err.Error(), "twice") {

@@ -131,7 +131,7 @@ func writeDupPair(t *testing.T, base string, seq int, cols, keyCols []string, ch
 // key the file itself already held twice, a key of two columns, a NULL in a
 // key column, column names that need quoting, and keys told apart by a
 // space.
-func TestPGChainDuplicateKeys(t *testing.T) {
+func TestPGChainKeyFaults(t *testing.T) {
 	ctx := context.Background()
 	duck, err := sql.Open("duckdb", "")
 	if err != nil {
@@ -147,79 +147,148 @@ func TestPGChainDuplicateKeys(t *testing.T) {
 		keyCols []string
 		base    []dupRow
 		pairs   []pair
-		// keys, extra: what is held too often; 0 is no error.
-		keys, extra int64
+		// keys, extra: what is held too often; gone, goneRows: the keys
+		// deleted that are still there. All 0 is no error.
+		keys, extra    int64
+		gone, goneRows int64
 	}{
 		{"no key repeated", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}, {sp("3"), sp("c")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: 0}, {row: dupRow{sp("9"), sp("nine")}, at: -1}, {gone: []string{"2"}, at: 1}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"the pair misses the row it replaces", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: -1}}}},
-			1, 1},
+			1, 1, 0, 0},
 		{"a pair before missed it, a later pair changes another key", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
 			[]pair{
 				{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: -1}}},
 				{[]dupChange{{row: dupRow{sp("2"), sp("b1")}, at: 1}}},
 			},
-			1, 1},
+			1, 1, 0, 0},
 		{"a later pair changes the same key again", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}},
 			[]pair{
 				{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: -1}}},
 				{[]dupChange{{row: dupRow{sp("1"), sp("a2")}, at: -1}}},
 			},
-			1, 1},
+			1, 1, 0, 0},
 		{"two keys missed", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}, {sp("3"), sp("c")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: -1}, {row: dupRow{sp("3"), sp("c1")}, at: -1}}}},
-			2, 2},
+			2, 2, 0, 0},
 		{"the file held the key twice already, the pair took one away", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}, {sp("1"), sp("a again")}, {sp("2"), sp("b")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: 0}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"the file held the key twice already, the pair took none away", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}, {sp("1"), sp("a again")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: -1}}}},
-			1, 1},
+			1, 1, 0, 0},
 		{"a key the file held twice that no pair names", two, idOnly,
 			[]dupRow{{sp("1"), sp("a")}, {sp("1"), sp("a again")}, {sp("2"), sp("b")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("2"), sp("b1")}, at: 2}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"two-column key, the pair misses its row", []string{"a", "b", "v"}, []string{"a", "b"},
 			[]dupRow{{sp("1"), sp("x"), sp("v")}, {sp("1"), sp("y"), sp("v")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("x"), sp("v1")}, at: -1}}}},
-			1, 1},
+			1, 1, 0, 0},
 		{"two-column key, one column alike is another key", []string{"a", "b", "v"}, []string{"a", "b"},
 			[]dupRow{{sp("2"), sp("y"), sp("v")}, {sp("3"), sp("x"), sp("v")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("2"), sp("x"), sp("new")}, at: -1}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"rows with a NULL key are not one key twice", two, idOnly,
 			[]dupRow{{nil, sp("a")}, {nil, sp("b")}, {sp("1"), sp("c")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("c1")}, at: 2}, {gone: []string{"7"}, at: -1}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"a deleted key's NULL columns are not a key", two, idOnly,
 			[]dupRow{{nil, sp("a")}, {sp("1"), sp("c")}},
 			[]pair{{[]dupChange{{gone: []string{"1"}, at: 1}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"column names that need quoting", []string{`Id`, `we"ird key`, "status"}, []string{`Id`, `we"ird key`},
 			[]dupRow{{sp("1"), sp("k"), sp("a")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("k"), sp("a1")}, at: -1}}}},
-			1, 1},
+			1, 1, 0, 0},
 		{"keys told apart by a space", two, idOnly,
 			[]dupRow{{sp(" 1"), sp("a")}, {sp("1 "), sp("b")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("new")}, at: -1}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"keys told apart by case", two, idOnly,
 			[]dupRow{{sp("ABC"), sp("a")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("abc"), sp("new")}, at: -1}}}},
-			0, 0},
+			0, 0, 0, 0},
 		{"a key with a pipe and a newline", two, idOnly,
 			[]dupRow{{sp("a|b\nc"), sp("a")}},
 			[]pair{{[]dupChange{{row: dupRow{sp("a|b\nc"), sp("new")}, at: -1}}}},
-			1, 1},
+			1, 1, 0, 0},
+		{"the pair misses the row of a key it deletes", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
+			[]pair{{[]dupChange{{gone: []string{"1"}, at: -1}}}},
+			0, 0, 1, 1},
+		{"a pair before missed a delete, a later pair changes another key", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
+			[]pair{
+				{[]dupChange{{gone: []string{"1"}, at: -1}}},
+				{[]dupChange{{row: dupRow{sp("2"), sp("b1")}, at: 1}}},
+			},
+			0, 0, 1, 1},
+		{"deleted, then put back by a later pair", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
+			[]pair{
+				{[]dupChange{{gone: []string{"1"}, at: 0}}},
+				{[]dupChange{{row: dupRow{sp("1"), sp("back")}, at: 0}}},
+			},
+			0, 0, 0, 0},
+		{"a missed delete, put back by a later pair that takes the row away", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}},
+			[]pair{
+				{[]dupChange{{gone: []string{"1"}, at: -1}}},
+				{[]dupChange{{row: dupRow{sp("1"), sp("back")}, at: 0}}},
+			},
+			0, 0, 0, 0},
+		{"put, then deleted by a later pair that misses the row", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}},
+			[]pair{
+				{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: 0}}},
+				{[]dupChange{{gone: []string{"1"}, at: -1}}},
+			},
+			0, 0, 0, 0},
+		{"a key inserted and deleted by the chain, never in the file", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}},
+			[]pair{
+				{[]dupChange{{row: dupRow{sp("9"), sp("nine")}, at: -1}}},
+				{[]dupChange{{gone: []string{"9"}, at: -1}}},
+			},
+			0, 0, 0, 0},
+		{"two-column key, the pair misses the row it deletes", []string{"a", "b", "v"}, []string{"a", "b"},
+			[]dupRow{{sp("1"), sp("x"), sp("v")}, {sp("1"), sp("y"), sp("v")}},
+			[]pair{{[]dupChange{{gone: []string{"1", "x"}, at: -1}}}},
+			0, 0, 1, 1},
+		{"two-column key, deleted as it should be", []string{"a", "b", "v"}, []string{"a", "b"},
+			[]dupRow{{sp("1"), sp("x"), sp("v")}, {sp("1"), sp("y"), sp("v")}},
+			[]pair{{[]dupChange{{gone: []string{"1", "x"}, at: 0}}}},
+			0, 0, 0, 0},
+		{"the file held the key twice already, the delete took one away", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("1"), sp("a again")}, {sp("2"), sp("b")}},
+			[]pair{{[]dupChange{{gone: []string{"1"}, at: 0}}}},
+			0, 0, 0, 0},
+		{"the file held the key twice already, the delete took none away", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("1"), sp("a again")}},
+			[]pair{{[]dupChange{{gone: []string{"1"}, at: -1}}}},
+			0, 0, 1, 1},
+		{"a key held twice and a key deleted, both missed", two, idOnly,
+			[]dupRow{{sp("1"), sp("a")}, {sp("2"), sp("b")}, {sp("3"), sp("c")}},
+			[]pair{{[]dupChange{{row: dupRow{sp("1"), sp("a1")}, at: -1}, {gone: []string{"2"}, at: -1}, {gone: []string{"3"}, at: -1}}}},
+			1, 1, 2, 2},
+		{"keys that are not ASCII", two, idOnly,
+			[]dupRow{{sp("ñandú"), sp("a")}, {sp("日本"), sp("b")}, {sp("Ñ"), sp("c")}},
+			[]pair{{[]dupChange{{row: dupRow{sp("ñandú"), sp("a1")}, at: -1}, {gone: []string{"日本"}, at: -1}, {row: dupRow{sp("ñ"), sp("new")}, at: -1}}}},
+			1, 1, 1, 1},
+		{"a deleted key with a pipe, missed", two, idOnly,
+			[]dupRow{{sp(`a|b\c`), sp("a")}},
+			[]pair{{[]dupChange{{gone: []string{`a|b\c`}, at: -1}}}},
+			0, 0, 1, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -231,25 +300,27 @@ func TestPGChainDuplicateKeys(t *testing.T) {
 				d, r := writeDupPair(t, base, seq, c.cols, c.keyCols, p.changes...)
 				dead, rows = append(dead, d), append(rows, r)
 			}
-			err := pgChainDuplicateKeys(ctx, duck, base, dead, rows, c.keyCols)
-			var dup *pgDuplicateKeysError
+			err := pgChainKeyFaults(ctx, duck, base, dead, rows, c.keyCols)
+			var dup *pgChainKeysError
+			wrong := c.keys > 0 || c.gone > 0
 			switch {
-			case c.keys == 0 && err != nil:
+			case !wrong && err != nil:
 				t.Fatalf("%v; want no error", err)
-			case c.keys > 0 && !errors.As(err, &dup):
-				t.Fatalf("%v; want %d keys held too often", err, c.keys)
-			case c.keys > 0 && (dup.keys != c.keys || dup.extra != c.extra):
-				t.Fatalf("%d keys, %d rows too many; want %d and %d", dup.keys, dup.extra, c.keys, c.extra)
+			case wrong && !errors.As(err, &dup):
+				t.Fatalf("%v; want %d keys held too often and %d deleted keys kept", err, c.keys, c.gone)
+			case wrong && (dup.twice != c.keys || dup.extra != c.extra || dup.gone != c.gone || dup.goneRows != c.goneRows):
+				t.Fatalf("%d keys twice (%d rows too many), %d deleted keys kept (%d rows); want %d (%d), %d (%d)",
+					dup.twice, dup.extra, dup.gone, dup.goneRows, c.keys, c.extra, c.gone, c.goneRows)
 			}
 			// The fold refuses exactly the chains the check refuses, and
 			// writes no file for them.
 			dst := filepath.Join(dir, "next", "public", "orders.parquet")
 			folded, _, ferr := pgFoldPairIntoFile(ctx, duck, base, dead, rows, c.keyCols, dst, nil)
-			if c.keys > 0 {
+			if wrong {
 				if !errors.As(ferr, &dup) || folded != "" {
-					t.Fatalf("the fold of a chain holding a key twice: %q, %v; want no file and the error", folded, ferr)
+					t.Fatalf("the fold of a chain holding a key wrongly: %q, %v; want no file and the error", folded, ferr)
 				}
-				if !strings.Contains(ferr.Error(), "more than once") {
+				if !strings.Contains(ferr.Error(), "was not taken away") {
 					t.Fatalf("the error says %q", ferr)
 				}
 				return
@@ -263,7 +334,7 @@ func TestPGChainDuplicateKeys(t *testing.T) {
 
 // The check runs with the key index turned off: it reads the file and the
 // chain, never an index.
-func TestPGChainDuplicateKeysWithoutKeyIndex(t *testing.T) {
+func TestPGChainKeyFaultsWithoutKeyIndex(t *testing.T) {
 	t.Setenv(KeyIndexEnv, "0")
 	ctx := context.Background()
 	duck, err := sql.Open("duckdb", "")
@@ -275,9 +346,13 @@ func TestPGChainDuplicateKeysWithoutKeyIndex(t *testing.T) {
 	cols := []string{"id", "status"}
 	writeDupBase(t, base, cols, dupRow{sp("1"), sp("a")}, dupRow{sp("2"), sp("b")})
 	d, r := writeDupPair(t, base, 0, cols, []string{"id"}, dupChange{row: dupRow{sp("2"), sp("b1")}, at: -1})
-	var dup *pgDuplicateKeysError
-	if err := pgChainDuplicateKeys(ctx, duck, base, []string{d}, []string{r}, []string{"id"}); !errors.As(err, &dup) || dup.keys != 1 {
+	var dup *pgChainKeysError
+	if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, []string{"id"}); !errors.As(err, &dup) || dup.twice != 1 {
 		t.Fatalf("%v; want one key held twice", err)
+	}
+	d, r = writeDupPair(t, base, 1, cols, []string{"id"}, dupChange{gone: []string{"1"}, at: -1})
+	if err := pgChainKeyFaults(ctx, duck, base, []string{d}, []string{r}, []string{"id"}); !errors.As(err, &dup) || dup.gone != 1 {
+		t.Fatalf("%v; want one deleted key kept", err)
 	}
 }
 
@@ -303,7 +378,7 @@ func TestMaterializePGBaseWithPairRefusesADuplicateKey(t *testing.T) {
 		d, r := writeDupPair(t, sub, 0, cols, []string{"id"}, dupChange{row: dupRow{sp("1"), sp("a1")}, at: at})
 		prev := &pgPrevPair{dead: []string{d}, rows: []string{r}}
 		path, done, err := materializePGBaseWithPair(ctx, sub, prev, []string{"id"}, duckdbutil.Tuning{}, t.TempDir(), nil)
-		var dup *pgDuplicateKeysError
+		var dup *pgChainKeysError
 		if lose {
 			if !errors.As(err, &dup) || path != "" {
 				t.Fatalf("a chain holding a key twice: %q, %v; want the error and no file", path, err)
@@ -318,5 +393,22 @@ func TestMaterializePGBaseWithPairRefusesADuplicateKey(t *testing.T) {
 			t.Fatalf("%d rows, %v; want 2", n, err)
 		}
 		done()
+	}
+}
+
+// The error counts in words that agree with the number.
+func TestPGChainKeysErrorText(t *testing.T) {
+	for _, c := range []struct {
+		e    pgChainKeysError
+		want string
+	}{
+		{pgChainKeysError{twice: 1, extra: 1}, "the table file and its delta together hold 1 key more than once (1 row too many): a row the delta replaces or deletes was not taken away from the file"},
+		{pgChainKeysError{twice: 2, extra: 3}, "the table file and its delta together hold 2 keys more than once (3 rows too many): a row the delta replaces or deletes was not taken away from the file"},
+		{pgChainKeysError{gone: 1, goneRows: 1}, "the table file and its delta together still hold 1 key the delta deletes (1 row): a row the delta replaces or deletes was not taken away from the file"},
+		{pgChainKeysError{twice: 1, extra: 1, gone: 2, goneRows: 2}, "the table file and its delta together hold 1 key more than once (1 row too many) and still hold 2 keys the delta deletes (2 rows): a row the delta replaces or deletes was not taken away from the file"},
+	} {
+		if got := c.e.Error(); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
 	}
 }

@@ -40,7 +40,8 @@ type pgTableInput struct {
 	bmeta         baseline.DumpMetadata
 	// rowByRow: the table is written row by row by the merge, never as its
 	// file and a pair. Set for a run from the file's floor after the chain
-	// beside the file turned out to hold a key twice (pgDuplicateKeysError):
+	// beside the file turned out to hold a key twice, or a key it deletes
+	// (pgChainKeysError):
 	// a pair written again would be found the same way the one that missed
 	// a row was.
 	rowByRow bool
@@ -477,15 +478,16 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, "", cerr
 			}
-			var dup *pgDuplicateKeysError
-			if errors.As(merr, &dup) {
-				// The chain itself holds a key twice: the table is written
+			var bad *pgChainKeysError
+			if errors.As(merr, &bad) {
+				// The chain itself holds a key wrongly: the table is written
 				// row by row from its file and every change since it, with
 				// no pair (pgTableInput.rowByRow).
 				prev.duplicateKeys = true
-				slog.Warn("the delta beside a table's previous file would hold some keys more than once; it is not used, and the table is written row by row from its file and every change since it",
-					"schema", schema, "table", table, "duplicate_keys", dup.keys, "extra_rows", dup.extra, "error", merr)
-				return nil, fmt.Sprintf("%s; and the file and its delta hold some keys more than once: %v", fromPair, merr), nil
+				slog.Warn("the delta beside a table's previous file would hold some keys more than once or keep rows it deletes; it is not used, and the table is written row by row from its file and every change since it",
+					"schema", schema, "table", table, "duplicate_keys", bad.twice, "extra_rows", bad.extra,
+					"deleted_keys_kept", bad.gone, "deleted_rows_kept", bad.goneRows, "error", merr)
+				return nil, fmt.Sprintf("%s; and the file and its delta hold some keys wrongly: %v", fromPair, merr), nil
 			}
 			slog.Warn("a table could not be written from its previous file and the delta beside it; every change since the file is read instead",
 				"schema", schema, "table", table, "error", merr)

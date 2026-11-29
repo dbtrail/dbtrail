@@ -479,13 +479,14 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 			if cerr := ctx.Err(); cerr != nil {
 				return false, cerr
 			}
-			var dup *pgDuplicateKeysError
-			if errors.As(ferr, &dup) {
+			var bad *pgChainKeysError
+			if errors.As(ferr, &bad) {
 				// The fold is thrown away; the caller writes the table row
 				// by row from the file and the chain before this update,
 				// which it first checks for the same fault.
-				slog.Warn("a table's delta folded into its file would hold some keys more than once; the fold is thrown away and the table is written row by row instead",
-					append([]any{"schema", in.Schema, "table", in.Table, "duplicate_keys", dup.keys, "extra_rows", dup.extra,
+				slog.Warn("a table's delta folded into its file would hold some keys more than once or keep rows it deletes; the fold is thrown away and the table is written row by row instead",
+					append([]any{"schema", in.Schema, "table", in.Table, "duplicate_keys", bad.twice, "extra_rows", bad.extra,
+						"deleted_keys_kept", bad.gone, "deleted_rows_kept", bad.goneRows,
 						"reason", end, "error", ferr}, steps.attrs(true)...)...)
 				return false, nil
 			}
@@ -648,15 +649,16 @@ var pgBasePositionsOf = pgdelta.BasePositionsOf
 //
 // The table is held to its count (pgPairRowCount). A row number the file
 // does not have, or a key a pair holds twice, leaves no file. Before the
-// file is written, the table is held to one row per key (keyColumns): a row
-// of the file the chain replaces and its .pgdead does not take away would
-// be there twice with the count adding up, and that is a
-// *pgDuplicateKeysError, with no file (pgChainDuplicateKeys). A chain that
+// file is written, the table is held to one row per key it changes and none
+// per key it deletes (keyColumns): a row of the file the chain replaces or
+// deletes and its .pgdead does not take away would be there with the count
+// adding up, and that is a *pgChainKeysError, with no file
+// (pgChainKeyFaults). A chain that
 // names the wrong rows of the file with the right count is not caught by
 // either: that is what the pair's own writer and the snapshot's record of
 // its files are for.
 func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, rows, keyColumns []string, dst string, md map[string]string) (folded string, total int64, err error) {
-	if err := pgChainDuplicateKeys(ctx, duck, base, dead, rows, keyColumns); err != nil {
+	if err := pgChainKeyFaults(ctx, duck, base, dead, rows, keyColumns); err != nil {
 		return "", 0, err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -777,7 +779,8 @@ type pgPrevPair struct {
 	over string
 	size int64
 	// duplicateKeys is set when the file and this chain together hold a key
-	// twice (pgDuplicateKeysError): the table is then written row by row
+	// twice or a key the chain deletes (pgChainKeysError): the table is then
+	// written row by row
 	// from the file and every change since it, and no pair is written.
 	duplicateKeys bool
 	// distrust is set by a write that could not continue this chain for a
@@ -799,9 +802,10 @@ type pgPrevPair struct {
 // spaceCheck the free disk there is checked first against the file and the
 // chain together.
 //
-// The chain is held to one row per key (keyColumns, pgChainDuplicateKeys)
-// before anything is written: a chain that would hold a key twice is a
-// *pgDuplicateKeysError, and the table is then not written from it at all.
+// The chain is held to one row per key it changes and none per key it
+// deletes (keyColumns, pgChainKeyFaults) before anything is written: a chain
+// that would not is a *pgChainKeysError, and the table is then not written
+// from it at all.
 func materializePGBaseWithPair(ctx context.Context, basePath string, prev *pgPrevPair, keyColumns []string, tuning duckdbutil.Tuning, dir string, spaceCheck func(string, int64) error) (string, func(), error) {
 	if err := baselineintegrity.ValidateLocalFileOnce(basePath); err != nil {
 		return "", nil, err
@@ -827,7 +831,7 @@ func materializePGBaseWithPair(ctx context.Context, basePath string, prev *pgPre
 	}
 	defer duck.Close()
 	applyDuckDBTuning(ctx, duck, tuning)
-	if err := pgChainDuplicateKeys(ctx, duck, basePath, prev.dead, prev.rows, keyColumns); err != nil {
+	if err := pgChainKeyFaults(ctx, duck, basePath, prev.dead, prev.rows, keyColumns); err != nil {
 		cleanup()
 		return "", nil, err
 	}
