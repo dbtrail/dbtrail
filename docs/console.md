@@ -975,8 +975,19 @@ variant: [streaming.md](streaming.md#the-source-mysql-user).
   and per-source TLS: `ssl_mode` / `ssl_ca` / `ssl_cert` / `ssl_key` (same
   semantics as `bintrail stream`'s `--ssl-*` flags — see
   [streaming.md → TLS/SSL for managed MySQL](streaming.md#tlsssl-for-managed-mysql-rds-aurora-cloud-sql)).
-  Setting these in the registry is the only way to get `verify-ca` / mutual
-  TLS on a "+ Add server" source; an empty `ssl_mode` means the default
+  The web form does not show them yet: set them in the registry, or through
+  the API (`POST /api/servers`, `POST /api/servers/check`, `PUT` and `PATCH
+  /api/servers/{id}`), for a MySQL or MariaDB source; a PostgreSQL source
+  sets TLS in its URL, and the API refuses these fields for one. A field the
+  request leaves out keeps what is saved (the edit form sends none, so it
+  never wipes them), `""` clears it; the mode is read trimmed and
+  lower-cased, one that is not a mode is a 400, and so is a client
+  certificate without its key or the other way round. The files are paths
+  on the machine `watch` runs on; the checks read them, as capture does.
+  Changing them while the server is captured is a 409, as for its source:
+  stop it first. A change closes the server's open connections on the
+  MySQL port, which reach the source over the same TLS. `GET /api/servers`
+  lists them back as saved. An empty `ssl_mode` means the default
   `preferred` (opportunistic, no certificate verification).
   The startup checks ("Connect a database", Test, Start) and the
   replica-overlap check connect to the source with these same settings, so
@@ -2854,6 +2865,7 @@ All endpoints return JSON except `GET /api/views.sql`, which serves a SQL file. 
 | `GET /api/reconstruct` | Single-row point-in-time reconstruct (baseline-gated **per server**; 404 when not configured). Query params: `schema, table, pk, at, history, allow_gaps`. Returns `{found, deleted, state, history, baseline_time, event_count, warnings}`. Refuses with `422` when a `TRUNCATE`, `DROP`, `RENAME` or `CREATE OR REPLACE` on the table falls between the snapshot and `at`, placed by time and by the snapshot's binlog position, as the CLI and the MCP tool do: that statement wrote no row changes, so the row would show as present when it was removed. `allow_gaps` does not override it; a newer snapshot does. The same `422` when an `ALTER TABLE` in that window narrowed a column's character set and the row carries a value from before it the new set cannot hold, which the source replaced with `?` ([#2750](https://github.com/dbtrail/dbtrail/issues/2750)); a change that cannot be checked value by value comes back as a `charset_narrowing_unchecked:` entry in `warnings`. Also refuses when the index recorded a permanent capture loss in that window, or is too old to say; `allow_gaps` overrides that one and the finding comes back as a `capture_gap:` entry in `warnings`. A snapshot whose file footer cannot be read is a `500`. |
 | `GET /api/servers` | List servers (masked: parsed host/port/user/dbname + `has_password`, never a DSN or password) plus `default_id`. |
 | `POST /api/servers` | Add a server to the registry (validates, does not connect; never runs DDL). |
+| `POST /api/servers/check` | Supervisor only: the startup checks against the source as typed and, when none fails, save the server and start its capture, in one call (what the Connect step and `server add` use). A failed check is `200` with `ok: false` and the report, and nothing is saved. `start: false` saves the server with its capture stopped and nothing recorded to start it, so a restart does not start it either; `POST /api/servers/{id}/monitor/start` starts it later, running the checks again. The answer is then `ok: true`, `started: false`, the server and its stopped `monitor` state. Adding the first server turns the MySQL port on either way, when nothing was saved about it, as `server add` does (see "The first copy and the MySQL port" above). |
 | `GET /api/servers/{id}` | One masked entry (prefills the edit form). |
 | `PUT /api/servers/{id}` | Edit. Omitted password = keep stored; `""` = clear; value = replace. `409` for the command-line entry. |
 | `DELETE /api/servers/{id}` | Remove from the registry and close its cached connection. `409` for the command-line entry. |
