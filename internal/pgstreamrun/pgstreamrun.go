@@ -366,9 +366,11 @@ func One(ctx context.Context, cfg Config) error {
 
 	// What the index holds past the position this run starts from is about
 	// to arrive again (deleteEventsPastCheckpointPG). Before the capturer
-	// exists: nothing new is indexed while this runs.
+	// exists: nothing new is indexed while this runs. Fenced by the owner: a
+	// run that took over meanwhile ends this one here, with
+	// errCaptureOwnerChanged as from a refused save, and nothing removed.
 	if saved != nil {
-		n, floor, err := deleteEventsPastCheckpointPG(ctx, indexDB, startLSN)
+		n, floor, err := deleteEventsPastCheckpointPG(ctx, indexDB, owner, startLSN)
 		if err != nil {
 			return err
 		}
@@ -494,8 +496,8 @@ func reportCaptureFailure(logger *slog.Logger, loopErr, capErr error) {
 // captures next. A batch that was already in flight is removed by that run's
 // start when it reached the index first (deleteEventsPastCheckpointPG, with a
 // saved position) or recognized on arrival (firstRunResend, with none). One
-// that reaches the index after the start cleanup stays a duplicate: only the
-// position is fenced (capture_owner.go).
+// that reaches the index after the start cleanup stays a duplicate: the
+// position and the start cleanup are fenced, rows are not (capture_owner.go).
 func lostCaptureLock(ctx context.Context) bool {
 	return errors.Is(context.Cause(ctx), streamrun.ErrStopWithoutFlush)
 }
@@ -510,7 +512,8 @@ func recordSlotLoss(ctx context.Context, db *sql.DB, serverID uint32, detail str
 
 // beforeWrite, when a test sets it, runs just before the checkpoint commits
 // its rows ("commit"), writes its position ("save"; "owned" once the save
-// holds the capture owner row) and acknowledges it to the slot ("ack"), before
+// holds the capture owner row) and acknowledges it to the slot ("ack"), once
+// the start cleanup holds that row, before its DELETE ("cleanup"), before
 // a schema record ("ddl"), a record of a table that left
 // the publication ("left"), the health reading ("health"), the check of a
 // row against the index on a run with no saved position ("recognize") and on
@@ -1567,12 +1570,39 @@ func loadStreamStatePG(db *sql.DB) (*pgStreamState, error) {
 // and stopped before that transaction's commit (a part made visible past the
 // writer's caps, kept by a stop). Left, they would make the next start
 // believe the table's part is held (resendHeldRow) and drop the rest of it.
-func deleteEventsPastCheckpointPG(ctx context.Context, db *sql.DB, lsn uint64) (removed int64, atFloor uint64, err error) {
+//
+// It runs only while owner owns the capture (capture_owner.go), in one
+// transaction that holds the owner row from the check to the COMMIT, and
+// returns errCaptureOwnerChanged, removing nothing, once another run claimed
+// it. Without that, a run that stalled between its claim and this DELETE
+// (a paused process, a slow read, the statement in transit) and lost its lock
+// meanwhile would remove what the run that took over had indexed past this
+// run's position: rows whose position that run had saved and acknowledged to
+// the slot, so PostgreSQL never sends them again. A claim waits for the
+// COMMIT, so the run that claims next reads the position after this cleanup.
+// It runs under the run's ctx and no write timeout, as before it was fenced:
+// with no event recorded it reads the whole table, and the next run's claim
+// waits for it meanwhile.
+func deleteEventsPastCheckpointPG(ctx context.Context, db *sql.DB, owner string, lsn uint64) (removed int64, atFloor uint64, err error) {
 	if lsn == 0 {
 		return 0, 0, nil
 	}
+	err = withOwner(ctx, db, owner, "cleanup", "remove the changes indexed past "+pglogrepl.LSN(lsn).String(), func(conn *sql.Conn) error {
+		var err error
+		removed, atFloor, err = deletePastCheckpoint(ctx, conn, lsn)
+		return err
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return removed, atFloor, nil
+}
+
+// deletePastCheckpoint is deleteEventsPastCheckpointPG's read and DELETE, on
+// the connection holding the owner row.
+func deletePastCheckpoint(ctx context.Context, conn *sql.Conn, lsn uint64) (removed int64, atFloor uint64, err error) {
 	var saved, floor sql.NullInt64
-	err = db.QueryRowContext(ctx, `SELECT binlog_position, IF(binlog_position <= ?, pg_checkpoint_event_id, NULL)
+	err = conn.QueryRowContext(ctx, `SELECT binlog_position, IF(binlog_position <= ?, pg_checkpoint_event_id, NULL)
 		FROM stream_state WHERE id = 1 AND flavor = ?`, lsn, pgFlavor).Scan(&saved, &floor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, fmt.Errorf("pgstreamrun: read the event the saved position reached: %w", err)
@@ -1585,7 +1615,7 @@ func deleteEventsPastCheckpointPG(ctx context.Context, db *sql.DB, lsn uint64) (
 		}
 		where, args = `event_id > ? AND start_pos `+op+` ?`, []any{floor.Int64, lsn}
 	}
-	res, err := db.ExecContext(ctx, `DELETE FROM binlog_events WHERE `+where, args...)
+	res, err := conn.ExecContext(ctx, `DELETE FROM binlog_events WHERE `+where, args...)
 	if err != nil {
 		return 0, 0, fmt.Errorf("pgstreamrun: remove the changes indexed past %s: %w", pglogrepl.LSN(lsn), err)
 	}

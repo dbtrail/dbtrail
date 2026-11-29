@@ -31,7 +31,12 @@ import (
 // inserts it must be refused as well. Claiming does not touch stream_state, so
 // its readers see the same row they did.
 //
-// Only the position is fenced. A batch of rows that an earlier run sent and
+// The start's cleanup is fenced the same way (deleteEventsPastCheckpointPG):
+// a run whose cleanup reached the index only after a newer run had claimed
+// the capture, indexed past the position and acknowledged that to the slot,
+// would otherwise remove rows PostgreSQL never sends again.
+//
+// Rows are not fenced. A batch of rows that an earlier run sent and
 // that reaches the index after the new run's start cleanup stays, a duplicate:
 // gating every batch on this row would put the row lock and two more round
 // trips into the index writer the MySQL capture shares, and a long index
@@ -76,9 +81,26 @@ const ownedSaveIdleSeconds = 300
 func saveOwned(db *sql.DB, token, stmt string, args ...any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), indexer.WriteTimeout)
 	defer cancel()
+	return withOwner(ctx, db, token, "owned", "save the position", func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, stmt, args...)
+		return err
+	})
+}
+
+// withOwner runs work in one index transaction that holds the capture owner
+// row from the check that token owns it to the COMMIT, and returns
+// errCaptureOwnerChanged, having written nothing, when another run claimed
+// the capture since. what names the write in its errors; step is the
+// beforeWrite step, run once the row is held.
+//
+// The only lock taken before the owner row is none, and the work locks only
+// what comes after it (stream_state, binlog_events): a claim locks the owner
+// row alone, and the index writer never locks it, so no two writers wait on
+// each other in opposite orders.
+func withOwner(ctx context.Context, db *sql.DB, token, step, what string, work func(conn *sql.Conn) error) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("pgstreamrun: open a connection to save the position: %w", err)
+		return fmt.Errorf("pgstreamrun: open a connection to %s: %w", what, err)
 	}
 	done := false
 	defer func() {
@@ -88,7 +110,7 @@ func saveOwned(db *sql.DB, token, stmt string, args ...any) error {
 	}()
 	for _, q := range []string{fmt.Sprintf("SET SESSION wait_timeout = %d", ownedSaveIdleSeconds), "START TRANSACTION"} {
 		if _, err := conn.ExecContext(ctx, q); err != nil {
-			return fmt.Errorf("pgstreamrun: start the position save: %w", err)
+			return fmt.Errorf("pgstreamrun: start the transaction to %s: %w", what, err)
 		}
 	}
 	var owner string
@@ -100,15 +122,15 @@ func saveOwned(db *sql.DB, token, stmt string, args ...any) error {
 		return fmt.Errorf("pgstreamrun: read the capture owner: %w", err)
 	}
 	if beforeWrite != nil {
-		beforeWrite("owned")
+		beforeWrite(step)
 	}
-	if _, err := conn.ExecContext(ctx, stmt, args...); err != nil {
+	if err := work(conn); err != nil {
 		return err
 	}
 	// A COMMIT that times out is ambiguous, as for any index write: the
 	// stream stops, and the next start reads whichever position is there.
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return fmt.Errorf("pgstreamrun: commit the position save: %w", err)
+		return fmt.Errorf("pgstreamrun: commit the transaction to %s: %w", what, err)
 	}
 	if _, err := conn.ExecContext(ctx, "SET SESSION wait_timeout = @@GLOBAL.wait_timeout"); err != nil {
 		return nil // committed; the deferred drop only discards the connection
