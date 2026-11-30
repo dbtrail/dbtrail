@@ -1,6 +1,7 @@
 package readrouter
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -25,7 +26,7 @@ func TestForCopyOpts_avg_2920(t *testing.T) {
 		"SELECT AVG(k) /* AVG(x) */ FROM t":           "SELECT _bintrail_avg(k) /* AVG(x) */ FROM t",
 		"SELECT avg, avg_k FROM t":                    "SELECT avg, avg_k FROM t",
 		"SELECT myavg(k), average(k) FROM t":          "SELECT myavg(k), average(k) FROM t",
-		"SELECT AVG(DISTINCTROW k) FROM t":            "SELECT _bintrail_avg(DISTINCTROW k) FROM t", // MySQL's error; the copy's too
+		"SELECT AVG(DISTINCTROW k) FROM t":            "SELECT _bintrail_avg_exact(DISTINCTROW k) FROM t", // MySQL's error; the copy's too
 		"SELECT AVG(distinct_k) FROM t":               "SELECT _bintrail_avg(distinct_k) FROM t",
 		"SELECT ROUND(AVG(k), 2) FROM t":              "SELECT ROUND(_bintrail_avg(k), 2) FROM t", // RoundVeto keeps it on MySQL
 	}
@@ -132,7 +133,6 @@ func TestAvgVeto_2920(t *testing.T) {
 	}
 	kept := []string{
 		// Not a whole-number column.
-		"SELECT AVG(dc) FROM t",
 		"SELECT AVG(dbl) FROM t",
 		"SELECT AVG(f) FROM t",
 		"SELECT AVG(s) FROM t",
@@ -292,5 +292,168 @@ func TestVetoOpts_quotedAvg_2920(t *testing.T) {
 	// A column named avg, not called, is not a call.
 	if got := VetoOpts("SELECT `avg` FROM t", avgRoutedOpts); got != "" {
 		t.Errorf("a column named avg: %q, want none", got)
+	}
+}
+
+// #3388: which macro an AVG is written as: _bintrail_avg over a column,
+// _bintrail_avg_exact over an expression the copy types as MySQL does, and
+// _bintrail_avg_int, of whole numbers alone, wherever it may not. Names are
+// followed through subqueries and WITHs.
+func TestAvgSources_3388(t *testing.T) {
+	for _, g := range []struct {
+		macro string
+		stmts []string
+	}{
+		{"_bintrail_avg", []string{
+			"SELECT AVG(dc) FROM t",
+			"SELECT AVG(t.`dc`) FROM t",
+			"SELECT AVG((dc)) FROM t",
+			"SELECT cat, ROUND(AVG(precio), 2) AS precio FROM t GROUP BY cat",
+			"SELECT cat, AVG(precio) AS precio FROM t GROUP BY cat ORDER BY cat",
+			"SELECT AVG(precio) precio, AVG(`precio`) AS `p` FROM t",
+			"SELECT a / precio, AVG(precio) FROM t",
+			"SELECT k / 2, AVG(precio) FROM t",
+			"SELECT k / 2 AS precio, AVG(precio) FROM t",
+			"SELECT AVG(precio), k / 2 AS precio FROM t WHERE k > ?",
+			"WITH w AS (SELECT cat, AVG(precio) AS precio FROM t GROUP BY cat) SELECT cat, precio FROM w",
+			"SELECT AVG(total) FROM (SELECT total FROM t) x",
+			"SELECT AVG(precio) FROM (SELECT k / precio, precio FROM t) x",
+			"SELECT AVG(v) FROM (SELECT f AS v FROM t) x",
+			"SELECT AVG(price) FROM (SELECT price, FLOOR(price / 10) * 10 AS price_from FROM t) x GROUP BY price_from",
+			"SELECT ROUND(100.0 * SUM(a) / COUNT(*), 2), AVG(dc) FROM t",
+			"SELECT AVG(dc) FROM t WHERE (k) IN (SELECT k FROM u) AND (a) OR (b)",
+			"SELECT SUM(SUM(a)) OVER (), AVG(dc) FROM t",
+		}},
+		{"_bintrail_avg_distinct", []string{"SELECT AVG(DISTINCT dc) FROM t", "SELECT AVG(DISTINCT(dc)) AS dc FROM t"}},
+		{"_bintrail_avg_exact_distinct", []string{"SELECT AVG(DISTINCT a * b) FROM t"}},
+		{"_bintrail_avg_exact", []string{
+			"SELECT AVG(a * b) FROM t",
+			"SELECT AVG(a * (1 - b) + 1.50) FROM t",
+			"SELECT AVG(-dc) FROM t",
+			"SELECT AVG(f * 2) FROM t",
+			"SELECT AVG(COALESCE(dc, 0)) FROM t",
+			"SELECT AVG(ifnull( t.`dc` , 0 )) FROM t",
+			"SELECT AVG(a * COALESCE(dc, 0)) FROM t",
+			"SELECT AVG(CASE WHEN a THEN COALESCE(dc, 0) END) FROM t",
+			"SELECT AVG(CASE WHEN s = 'x' THEN dc END) FROM t",
+			"SELECT AVG(CASE WHEN a / b > 1 THEN dc ELSE 0 END) FROM t",
+			"SELECT AVG(CASE WHEN a THEN d6 WHEN b THEN 2 ELSE 1 END) FROM t",
+			"SELECT AVG(CASE s WHEN 'x' THEN dc WHEN 'y' THEN dc ELSE NULL END) FROM t",
+			"SELECT AVG(CASE WHEN a THEN CASE WHEN b THEN dc ELSE 0 END ELSE 1 END) FROM t",
+			"SELECT AVG(total) FROM (SELECT SUM(dc) AS total FROM t GROUP BY g) x",
+			"SELECT AVG(total) FROM (SELECT SUM(dc) total, g / 3 AS q FROM t GROUP BY g) x",
+			"SELECT AVG(r) FROM (SELECT v AS r FROM (SELECT f * 2 AS v FROM t) x) y",
+			"WITH w AS (SELECT g, SUM(a * b) AS total, COUNT(*) AS n FROM t GROUP BY g), v AS (SELECT w.*, NTILE(4) OVER (ORDER BY total) AS q FROM w) SELECT q, ROUND(AVG(total), 2) AS total FROM v GROUP BY q",
+			"WITH f AS (SELECT c, CASE WHEN EXISTS (SELECT 1 FROM o) THEN 0 ELSE 1 END AS churned FROM t) SELECT AVG(CASE WHEN f.churned = 1 THEN c.balance END) FROM f JOIN c ON c.c = f.c",
+			"SELECT k * 2 AS q FROM t GROUP BY k ORDER BY AVG(q)",
+		}},
+		{"_bintrail_avg_int", []string{
+			"SELECT AVG(k / 2) FROM t",
+			"SELECT AVG(CAST(dc AS DECIMAL)) FROM t",
+			"SELECT AVG(ROUND(dc, 1)) FROM t",
+			"SELECT AVG(COALESCE(dc, 1)) FROM t",
+			"SELECT AVG(COALESCE(dc, d6)) FROM t",
+			"SELECT AVG(COALESCE(dc * 2, 0)) FROM t",
+			"SELECT AVG(db.COALESCE(dc, 0)) FROM t",
+			"SELECT AVG(NULLIF(dc, 0)) FROM t",
+			"SELECT AVG(IF(a, dc, 0)) FROM t",
+			"SELECT AVG(dc % 3) FROM t",
+			"SELECT AVG(MOD(dc, 3)) FROM t",
+			"SELECT AVG('1.5') FROM t",
+			"SELECT AVG(CASE WHEN a THEN dc ELSE '0' END) FROM t",
+			"SELECT AVG(CASE WHEN a THEN dc ELSE d6 END) FROM t",
+			"SELECT AVG(CASE WHEN a THEN dc ELSE 0.000001 END) FROM t",
+			"SELECT AVG(CASE WHEN a THEN dc) FROM t",
+			"SELECT AVG(CASE WHEN a THEN CASE WHEN b THEN dc ELSE d6 END ELSE 1 END) FROM t",
+			"SELECT k / 2 AS q FROM t GROUP BY k HAVING AVG(q) > 1",
+			"SELECT k / 2 AS q FROM t GROUP BY k ORDER BY AVG(q)",
+			"SELECT AVG(q) FROM (SELECT k / 2 AS q FROM t) x",
+			"SELECT AVG(q) AS q FROM (SELECT k / 2 AS q FROM t) x",
+			"SELECT AVG(Q) FROM (SELECT k / 2 q FROM t) x",
+			"SELECT AVG(q) FROM (SELECT (k / 2)q FROM t) x",
+			"SELECT AVG(x.`q`) FROM (SELECT k / 2 AS `q` FROM t) x",
+			"SELECT AVG(q) FROM (SELECT k / 2 AS 'q' FROM t) x",
+			"SELECT AVG(q) FROM (SELECT 1 AS a, (k / 2) AS q) x",
+			"SELECT AVG(q) FROM (SELECT k, k / 2 AS q LIMIT 1) x",
+			"SELECT AVG(r) FROM (SELECT q AS r FROM (SELECT k / 2 AS q FROM t) x) y",
+			"SELECT AVG(r) FROM (SELECT q + 1 AS r FROM (SELECT k / 2 AS q FROM t) x) y",
+			"SELECT AVG(r + 1) FROM (SELECT SUM(q) AS r FROM (SELECT k / 2 AS q FROM t) x) y",
+			"WITH w AS (SELECT AVG(dc) AS v FROM t GROUP BY g) SELECT AVG(v) FROM w",
+			"WITH w(v) AS (SELECT k / 2 FROM t) SELECT AVG(v) FROM w",
+			"WITH w (a, `v`) AS (TABLE a) SELECT AVG(v) FROM w",
+			"SELECT AVG(v) FROM (SELECT k / 2 FROM t) x(v)",
+			"SELECT AVG(v) FROM (SELECT k / 2 FROM t) AS x (v)",
+			"SELECT AVG(v) FROM ((SELECT k / 2 FROM t)) AS x(v)",
+			"SELECT AVG(v) FROM (WITH w AS (SELECT k / 2 FROM t) SELECT * FROM w) AS x(v)",
+			"SELECT AVG(v) FROM (TABLE a) x(v)",
+			"SELECT AVG(v) FROM (SELECT dc AS v FROM t UNION ALL SELECT d6 FROM t) x",
+			"SELECT AVG(v) FROM (SELECT SUM(dc) OVER () AS v FROM t) x",
+			"SELECT AVG(v) FROM (SELECT (SELECT k / 2) AS v FROM t) x",
+			"SELECT AVG((SELECT dc)) FROM t",
+			"SELECT AVG(`a(b`) FROM t",
+		}},
+	} {
+		for _, s := range g.stmts {
+			got, why := ForCopyOpts(s, avgRoutedOpts)
+			if why != "" {
+				t.Errorf("%q refused: %s", s, why)
+				continue
+			}
+			// The last AVG of the statement, or its only one.
+			all := avgMacroName.FindAllString(got, -1)
+			name := all[0]
+			if strings.HasPrefix(s, "WITH w AS (SELECT AVG(dc)") {
+				name = all[len(all)-1]
+			}
+			if name != g.macro {
+				t.Errorf("%q is written %q, want %s", s, got, g.macro)
+			}
+		}
+	}
+}
+
+var avgMacroName = regexp.MustCompile(`_bintrail_avg(?:_exact|_int)?(?:_distinct)?\b`)
+
+// #3388: an AVG of arithmetic on dates is kept on MySQL whatever the plan.
+func TestAvgDateVeto_3388(t *testing.T) {
+	dates := []string{"f1", "F2", "ts"}
+	for _, s := range []string{
+		"SELECT AVG(f2 - f1) FROM t",
+		"SELECT AVG(DISTINCT t.f2 - t.`f1`) FROM t",
+		"SELECT AVG(k * (f2 - f1)) FROM t",
+		"SELECT AVG(f2 - '2026-01-01') FROM t",
+		"SELECT AVG(MAX(f1) - MIN(f1)) FROM t",
+		"SELECT AVG(CASE WHEN k > 1 THEN f2 - f1 ELSE 0 END) FROM t",
+		"SELECT AVG(ABS(DATE(ts) - f1)) FROM t",
+		"SELECT AVG(d) FROM (SELECT f2 - f1 AS d FROM t) x",
+		"SELECT AVG(d + 1) FROM (SELECT MAX(f1) - MIN(f1) AS d FROM t GROUP BY g) x",
+		"SELECT AVG(b - a) FROM (SELECT MAX(f1) AS b, MIN(f1) a FROM t GROUP BY g) x",
+		"SELECT AVG(r) FROM (SELECT SUM(b - a) AS r FROM (SELECT f1 AS a, f2 AS b FROM t) x) y",
+		"WITH w AS (SELECT f1 AS a, f2 AS b FROM t) SELECT AVG(w.b - w.a) FROM w",
+		"SELECT AVG(v) FROM (SELECT f2 - f1 FROM t) x(v)",
+		"SELECT AVG(v) FROM (SELECT f2 - f1 AS v FROM t UNION ALL SELECT 1) x",
+		"SELECT AVG(b - a) FROM (SELECT * FROM t) x(a, b)",
+		"SELECT g FROM t GROUP BY g HAVING AVG(f2 - f1) > 3",
+	} {
+		if AvgDateVeto(Shape(s), dates) == "" {
+			t.Errorf("AvgDateVeto(%q) = none, want a veto", s)
+		}
+	}
+	for _, s := range []string{
+		"SELECT f2 - f1 FROM t",
+		"SELECT f2 - f1 AS k, AVG(k) FROM t",
+		"SELECT AVG(k - 1) FROM t WHERE f1 > '2026-01-01'",
+		"SELECT AVG(CASE WHEN f2 > f1 THEN dc END) FROM t",
+		"SELECT f1, AVG(k + j) FROM t GROUP BY f1",
+		"WITH w AS (SELECT g, SUM(a - b) AS total, MAX(f1) AS last FROM t WHERE f1 >= '2026-01-01' AND f1 < '2026-02-01' GROUP BY g) SELECT AVG(total) FROM w",
+		"SELECT AVG(k) FROM (SELECT k, f1 FROM t UNION ALL SELECT k, f1 FROM u) x",
+		"SELECT AVG(n) FROM (SELECT COUNT(f1) AS n FROM t GROUP BY g) x",
+	} {
+		if why := AvgDateVeto(Shape(s), dates); why != "" {
+			t.Errorf("AvgDateVeto(%q) = %q, want none", s, why)
+		}
+	}
+	if why := AvgDateVeto(Shape("SELECT AVG(f2 - f1) FROM t"), nil); why != "" {
+		t.Errorf("with no date column: %q", why)
 	}
 }

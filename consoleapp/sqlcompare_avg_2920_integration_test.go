@@ -24,10 +24,11 @@ import (
 // that is a whole column of the select list is answered by the copy with
 // MySQL's text and type (a DECIMAL with 4 decimals: 2.3333, -1.5000, a half
 // rounded away from zero, exact near 2^63 and 2^64, NULL over NULLs and over
-// no row). Every other AVG stays on MySQL: over a DECIMAL, a DOUBLE, text, a
-// date or an expression (the issue's AVG(LENGTH(c))), and one MySQL computes
-// on more digits than it prints (in arithmetic, a comparison, HAVING, ORDER
-// BY its alias or position, a window).
+// no row), and one of a DECIMAL column with its decimals and four more
+// (#3388). Every other AVG stays on MySQL, unless the statement is expensive:
+// over a DOUBLE, text, a date or an expression (the issue's AVG(LENGTH(c))),
+// and one MySQL computes on more digits than it prints (in arithmetic, a
+// comparison, HAVING, ORDER BY its alias or position, a window).
 func TestIntegrationSQLCompareAvgRouted(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	avgRouted(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
@@ -150,7 +151,8 @@ func avgRouted(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{stmt: "SELECT MIN(side), AVG(k) FROM ev WHERE k > 100", who: "", why: "no row: nothing says who answered"},
 		{stmt: "SELECT MIN(side), AVG(k) FROM ev WHERE g > ?", args: []any{0}, who: "copy", why: "prepared"},
 
-		{stmt: "SELECT MIN(side), AVG(dc), AVG(dbl) FROM ev", who: "live", why: "a DECIMAL (scale 6) and a DOUBLE"},
+		{stmt: "SELECT MIN(side), AVG(dc), AVG(DISTINCT dc) FROM ev GROUP BY g ORDER BY g", who: "copy", why: "a DECIMAL (scale 6)"},
+		{stmt: "SELECT MIN(side), AVG(dbl) FROM ev", who: "live", why: "a DOUBLE"},
 		{stmt: "SELECT MIN(side), AVG(s), AVG(dt) FROM ev", who: "live", why: "text and a date"},
 		{stmt: "SELECT MIN(side), AVG(LENGTH(s)) FROM ev", who: "live", why: "the issue's: an expression the router does not type"},
 		{stmt: "SELECT MIN(side), g AS bucket, COUNT(*), AVG(LENGTH(s)) FROM ev GROUP BY bucket ORDER BY bucket", who: "live", why: "the issue's statement"},
@@ -211,15 +213,15 @@ func fieldMeta(t *testing.T, dsn, stmt string) (who string, fields []*gomysql.Fi
 }
 
 // avgMetadata compares, column by column, the protocol metadata of an AVG
-// over each whole-number type from the routed port (the copy's answer) and
-// from the source. Proven equal: the type (NEWDECIMAL), the decimals (4) and
-// the flags (BINARY, no UNSIGNED even over an unsigned column). Not equal and
+// over each whole-number type and a DECIMAL from the routed port (the copy's answer) and
+// from the source. Proven equal: the type (NEWDECIMAL), the decimals and the
+// flags (BINARY, no UNSIGNED even over an unsigned column). Not equal and
 // documented: the column length, which the copy leaves 0 and MySQL and
 // MariaDB size from the argument (16 for an INT, 25 for a BIGINT, 26 for a
 // BIGINT UNSIGNED, 9 for a TINYINT). A plain INT column the copy answers is
 // declared BIGINT there (type, length and the NUM flag differ): logged only.
 func avgMetadata(t *testing.T, portDSN, sourceDSN string) {
-	const stmt = "SELECT MIN(side), AVG(k), AVG(u), AVG(b), AVG(ti), AVG(bo), AVG(DISTINCT k) FROM ev"
+	const stmt = "SELECT MIN(side), AVG(k), AVG(u), AVG(b), AVG(ti), AVG(bo), AVG(DISTINCT k), AVG(dc), AVG(DISTINCT dc) FROM ev"
 	who, got := fieldMeta(t, portDSN, stmt)
 	_, want := fieldMeta(t, sourceDSN, stmt)
 	if who != "copy" || len(got) != len(want) {

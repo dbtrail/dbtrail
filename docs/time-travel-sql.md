@@ -757,17 +757,23 @@ The decision, in order, for every statement:
    to MySQL.
 
    `AVG(column)` and `AVG(DISTINCT column)` over a whole-number column go to
-   the copy since #2920. MySQL's `AVG` of whole numbers is a `DECIMAL` with
-   `div_precision_increment` (4) decimals: `AVG(k)` over 1, 2 and 4 is
-   `2.3333`, where the copy's own average is a double
+   the copy since #2920, and over a `DECIMAL` column since #3388. MySQL's
+   `AVG` is a `DECIMAL` with `div_precision_increment` (4) decimals more than
+   the argument: `AVG(k)` over 1, 2 and 4 is `2.3333` and `AVG(price)` over a
+   `DECIMAL(10,2)` is `1.246667`, where the copy's own average is a double
    (`2.3333333333333335`). The copy is sent a function of its session that
    computes the average with whole numbers and rounds a half away from zero,
    as MySQL does (one 1 among 32 rows is `0.0313`, one -1 is `-0.0313`), so
    the text and the column's type and decimals are MySQL's, exact for
-   `BIGINT` values near 2^63 and `BIGINT UNSIGNED` near 2^64; no row and
-   NULLs only are `NULL`. Measured on MySQL 8.0 and MariaDB 10.11, which
-   agree. The column must be a `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT` or
-   `BIGINT` (signed or not, `BOOL` included) named as a bare column, and the
+   `BIGINT` values near 2^63, `BIGINT UNSIGNED` near 2^64 and sums of up to
+   33 digits; no row and NULLs only are `NULL`. At 5 and at 14 decimals the
+   last one printed is cut and not rounded, as MySQL cuts it. Measured on
+   MySQL 8.0, 8.4 and 9.7 and MariaDB 10.11, which agree, but for an
+   `AVG(DISTINCT)` of a `DECIMAL` with 5 or 14 decimals, which MySQL 9.7
+   rounds and which MySQL therefore answers. The column must be a `TINYINT`,
+   `SMALLINT`, `MEDIUMINT`, `INT` or `BIGINT` (signed or not, `BOOL`
+   included) or a `DECIMAL` of up to 38 digits and 14 decimals, named as a
+   bare column, and the
    `AVG` a whole column of the select list, with or without an alias. MySQL
    computes an `AVG` on more digits than it prints (`2.333333333` inside),
    so these stay on MySQL: an `AVG` in arithmetic (`AVG(k) * 3` is `7.0000`
@@ -775,16 +781,16 @@ The decision, in order, for every statement:
    false on MariaDB), under another call (`ROUND(AVG(k), 1)`), in `HAVING`
    or `ORDER BY`, named there by its alias or its position, or as a window
    (`OVER`); a `SELECT DISTINCT`; a statement with a subquery, a `WITH` or a
-   `UNION`. So does an `AVG` over a `DECIMAL` (its scale plus four, `1.246667`
-   over a `DECIMAL(10,2)`), a `FLOAT` or `DOUBLE`, text, a date, a column
+   `UNION`. So does an `AVG` over a `FLOAT` or `DOUBLE` (a double on both,
+   whose last digits depend on the order of the rows), text, a date, a column
    whose type the snapshot does not record, or any expression:
    `AVG(LENGTH(c))` is a `DECIMAL` with four decimals on MySQL too, but the
    port does not read the type of an expression. A `*` or `t.*` in the
    select list with a column position in `GROUP BY` or `ORDER BY` also
    stays on MySQL: the star stands for many columns, so a position may name
-   the `AVG`. In the result's metadata, measured on the wire against MySQL
+   the `AVG`. An expensive statement is let past these rules (below). In the result's metadata, measured on the wire against MySQL
    8.0.46 and MariaDB 10.11.19, the column's type (`NEWDECIMAL`), its
-   decimals (4) and its flags (`BINARY`, never `UNSIGNED`, also over an
+   decimals and its flags (`BINARY`, never `UNSIGNED`, also over an
    unsigned column) are the same as the source's; the length is not: the
    copy leaves it 0, where MySQL and MariaDB send one that depends on the
    argument (16 for an `INT`, 25 for a `BIGINT`, 26 for a `BIGINT UNSIGNED`,
@@ -1036,10 +1042,12 @@ The decision, in order, for every statement:
    arithmetic on an `UNSIGNED` column, a `FLOAT` or `DOUBLE` printed with
    fixed decimals, a date function. Such an answer can differ from MySQL's:
    other decimals for a `/` the port does not write as the copy's division
-   (above) or an `AVG`, another type for a column (a date
-   where MySQL answers a number, a `DOUBLE` where it answers a `DECIMAL`), text
-   sorted or compared by bytes instead of the column's collation (and, under
-   `LIMIT`, other rows), a `LIKE` that tells letter case apart, rows that tie
+   (above), or an `AVG` in arithmetic, a comparison or another call, which
+   the copy computes with the printed value (`AVG(price) * 100` is
+   `124.666700` where MySQL 8 answers `124.666667` and prints `1.246667`
+   alone), another type for a column (a date where MySQL answers a number, a
+   `DOUBLE` where it answers a `DECIMAL`), text sorted or compared by bytes
+   instead of the column's collation (and, under `LIMIT`, other rows), a `LIKE` that tells letter case apart, rows that tie
    in another order, a `CONCAT` that skips a `NULL`, a `SUBSTRING`, `LEFT` or
    `RIGHT` that cuts from the other end for a position or length of 0 or
    less, other week numbers, duplicates a `UNION` removes by other rules. The port counts these as `heavy_on_copy`.
@@ -1055,10 +1063,28 @@ The decision, in order, for every statement:
    system schemas, `WITH RECURSIVE`, JSON, `MATCH`, `REGEXP`, `SOUNDS LIKE`,
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
-   functions the copy is not sent as its own. So are the copy's refusals of
-   what it would read: a star or a `NATURAL JOIN` over a table whose columns
-   differ, a name it holds otherwise, a table that differs from another only
-   by letter case. A statement the copy fails on still goes to MySQL, and
+   functions the copy is not sent as its own. So is an `AVG`, anywhere in
+   the statement, of what the copy does not average as MySQL does (#3388):
+   text, a date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of
+   one with 5 or 14, and anything but a whole number in an expression whose
+   type on the copy may not be MySQL's. An expression keeps MySQL's type when
+   it holds whole-number and `DECIMAL` columns, numbers, `+`, `-`, `*`, `SUM`,
+   `COUNT`, `MIN`, `MAX`, a `CASE` with one value beside whole numbers and
+   `NULL`, and `COALESCE` or `IFNULL` of a column and `0`
+   (`AVG(price * qty)`, `AVG(CASE WHEN paid THEN amount ELSE 0 END)`,
+   `AVG(COALESCE(price, 0))`), also through the columns of a subquery or a
+   `WITH`; not with a `/`, a `%`, a `CAST`, a string, another call, the
+   average of an average, a `UNION` in the statement or columns renamed in a
+   list (`AS x(a, b)`). A `FLOAT` or a `DOUBLE` column on its own is averaged
+   by the copy, a double; in an expression (`AVG(f * 2)`) MySQL answers, since
+   the copy computes a `FLOAT`'s in single precision. The copy refuses such an
+   `AVG` before it reads a row and MySQL answers, counted as `veto`. An `AVG`
+   of arithmetic on dates (`AVG(shipped - ordered)`, which MySQL subtracts as
+   the numbers their digits spell and the copy as days) is MySQL's too,
+   counted as `copy_columns_differ`. So are the copy's refusals of what it
+   would read: a star or a `NATURAL JOIN` over a table whose columns differ, a
+   name it holds otherwise, a table that differs from another only by letter
+   case. A statement the copy fails on still goes to MySQL, and
    the client never sees the copy's error. A prepared statement is left out
    because a client may read the rows of each `EXECUTE` with the column
    types its `PREPARE` was answered with, and a column the copy types
@@ -1265,7 +1291,7 @@ The decision, in order, for every statement:
    | `sql_select_limit` | any limit of 1 or more, applied to the copy's answer | `0` |
    | `sql_mode` | any combination of `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES`, `STRICT_ALL_TABLES`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`, `NO_UNSIGNED_SUBTRACTION`, `NO_AUTO_VALUE_ON_ZERO`, `NO_DIR_IN_CREATE`, `TRADITIONAL` (and MariaDB's `NO_AUTO_CREATE_USER`, `NO_FIELD_OPTIONS`, `NO_KEY_OPTIONS`, `NO_TABLE_OPTIONS`, `SIMULTANEOUS_ASSIGNMENT`), the empty mode included | any other flag: `PAD_CHAR_TO_FULL_LENGTH`, `HIGH_NOT_PRECEDENCE`, `REAL_AS_FLOAT`, `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`, `IGNORE_SPACE`, `ANSI_QUOTES`, `PIPES_AS_CONCAT`, `NO_BACKSLASH_ESCAPES`, `ANSI`, MariaDB's `EMPTY_STRING_IS_NULL`, `TIME_ROUND_FRACTIONAL`, `ORACLE` |
    | `lc_time_names` | `en_US` | any other locale (`MONTHNAME`, `DAYNAME`) |
-   | `div_precision_increment` | `4` (the default). A `/` is answered by the copy with four decimals more than the dividend (#3384), and an `AVG` of a whole-number column with four decimals (#2920), which is MySQL's answer only at this value | any other value: it moves MySQL's answer further from the copy's |
+   | `div_precision_increment` | `4` (the default). A `/` is answered by the copy with four decimals more than the dividend (#3384), and an `AVG` with four decimals more than its argument (#2920, #3388), which is MySQL's answer only at this value | any other value: it moves MySQL's answer further from the copy's |
    | `sql_auto_is_null` | `0` | `1` |
    | `timestamp`, asked before each statement that calls `NOW()`, `CURDATE()`, `UTC_TIMESTAMP()` or `UTC_DATE()` (#2611) | not set, and the source's clock within a second of DBTrail's host's | set (`SET timestamp = ...`, as replay tools do: MySQL's `NOW()` is that moment), or a source clock more than a second from DBTrail's host's (the copy reads the host's) |
    | `sql_big_selects` | `1` | `0` (MySQL refuses large reads; with `max_join_size` at its default it is 1) |
@@ -2433,7 +2459,8 @@ What this is and is not:
     minutes.
   - **`AVG` and `/` return a double** on the copy (on the port without
     routing and in the console; under Engine Routing an `AVG` of a
-    whole-number column is the copy's exact average since #2920, and a `/`
+    whole-number or `DECIMAL` column is the copy's exact average since #2920
+    and #3388, and a `/`
     of whole numbers and `DECIMAL`s the copy's exact division since #3384,
     and the rest stay on MySQL), where MySQL returns a
     `DECIMAL` with four decimals more than the operand has (for `DECIMAL`

@@ -1895,7 +1895,8 @@ func sqlStrictRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, stateme
 // changes which table it reads (a twin by letter case), which columns a
 // star returns, what a name it writes means on the copy, and a name the
 // copy would read as a type. Each is another question on the copy, not
-// another computation of the same one.
+// another computation of the same one. And an AVG of arithmetic on dates,
+// which the copy averages as days (#3388).
 func sqlStrictHeavyRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, statement string, types sqlsandbox.ColumnTypes) string {
 	if table, twin := narrowed.SelectedCaseTwin(); table != "" {
 		return fmt.Sprintf("the copy does not answer this statement: %s and %s differ only by letter case, "+
@@ -1907,9 +1908,11 @@ func sqlStrictHeavyRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, st
 	if msg := sqlNamesRefusalFor(narrowed, statement); msg != "" {
 		return msg
 	}
+	if msg := sqlAvgDateRefusalFor(narrowed, types); msg != "" {
+		return msg
+	}
 	return sqlWordsRefusalFor(narrowed, types)
 }
-
 
 // ilikeWord is ILIKE as a word, wherever it is in the statement, a quoted
 // name glued to it included ("code"ILIKE, which is how the copy is sent

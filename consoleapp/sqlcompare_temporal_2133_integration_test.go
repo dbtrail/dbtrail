@@ -300,21 +300,21 @@ func temporalColumns(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	// Under routing the AVG text veto of #2806 is left to the router's own
 	// AVG rule since #2920 (readrouter.AvgVeto, asked once the table's columns
 	// are known), so the two AVG statements, AVG(dt) over a DATETIME column
-	// and AVG(x) over an alias in a subquery, are refused by it and counted
-	// as copy_columns_differ, with the reason that names the AVG (not a
-	// whole-number column; a subquery). They are still answered by the
-	// source. YEAR(created_on) + 1 is vetoed from the text since #2848. A
-	// date plus a day is the copy's to decline since #2849: MySQL answers it
-	// as a DATE.
+	// and AVG(x) over an alias in a subquery, are refused by it, let past it
+	// for their cost, and refused by the copy's average, which is the
+	// veto's (#3388). They are still answered by the source.
+	// YEAR(created_on) + 1 is vetoed from the text since #2848. A date plus a
+	// day is the copy's to decline since #2849: MySQL answers it as a DATE.
 	//
 	// Every statement here is expensive: what the copy declined for how it
 	// reads a type, and YEAR(created_on) + 1, are the copy's for their cost
 	// (heavy_on_copy), or MySQL's when the copy then cannot run them
 	// (copy_refused); the two in a transaction are MySQL's (in_transaction).
 	// What the copy reads as another question (a name it holds otherwise)
-	// stays copy_columns_differ, and the two prepared statements veto.
-	if declined := reasons["copy_columns_differ"] + reasons["heavy_on_copy"] + reasons["copy_refused"]; declined != 17 ||
-		reasons["heavy_on_copy"] == 0 || reasons["veto"] != 2 || reasons["expensive_plan"] != 3 || reasons["in_transaction"] < 2 || reasons["explain_failed"] != 0 {
-		t.Errorf("reasons = %v, want copy_columns_differ, heavy_on_copy and copy_refused adding up to 17, veto 2, expensive_plan 3, in_transaction 2 or more, explain_failed 0", reasons)
+	// stays copy_columns_differ, and the two prepared statements veto, as the
+	// two AVGs.
+	if declined := reasons["copy_columns_differ"] + reasons["heavy_on_copy"] + reasons["copy_refused"]; declined != 15 ||
+		reasons["heavy_on_copy"] == 0 || reasons["veto"] != 4 || reasons["expensive_plan"] != 3 || reasons["in_transaction"] < 2 || reasons["explain_failed"] != 0 {
+		t.Errorf("reasons = %v, want copy_columns_differ, heavy_on_copy and copy_refused adding up to 15, veto 4, expensive_plan 3, in_transaction 2 or more, explain_failed 0", reasons)
 	}
 }

@@ -427,9 +427,10 @@ func (h *Handler) copyOpts() readrouter.CopyOptions {
 	// MySQLTimestampDiff: TIMESTAMPDIFF as the copy's macros, defined there
 	// too; the console keeps on MySQL a call whose dates are not date columns
 	// or clock calls (readrouter.TimestampDiffVeto). MySQLAvg: AVG as the
-	// copy's exact average of whole numbers, defined there too (#2920); the
-	// console keeps on MySQL an AVG of anything else, or one used other than
-	// as a column of the select list (readrouter.AvgVeto).
+	// copy's exact average, defined there too (#2920, #3388); the
+	// console keeps on MySQL an AVG of anything but a whole-number or DECIMAL
+	// column, or one used other than as a column of the select list
+	// (readrouter.AvgVeto).
 	// MySQLLength: LENGTH and OCTET_LENGTH as the copy's strlen, a count of
 	// bytes as MySQL's (#2918); the console keeps on MySQL a call whose
 	// argument is not a text column in utf8mb4, utf8mb3 or ascii
@@ -1079,6 +1080,12 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		h.logger.Debug("Engine Routing: a statement for the copy ended before the copy answered; not forwarded", "err", err)
 		h.observeRoute(RouteRefused, RouteReasonCancelled)
 		return nil, h.freeSQLError(err)
+	}
+	if err != nil && strings.Contains(err.Error(), sqlsandbox.AvgRefusal) {
+		// The copy's average refused its argument (#3388), most likely in an
+		// expensive statement let past AvgVeto: AVG's veto, not a fault of
+		// the copy, and no warning.
+		return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoAvgRefused)
 	}
 	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
 		// The copy's division refused a side that is not a whole number or

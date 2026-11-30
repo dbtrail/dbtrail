@@ -1,42 +1,122 @@
 package sqlsandbox
 
-// avgMacros are MySQL's AVG of whole numbers for the copy (#2920), the
-// routing port's spelling of AVG(x) and AVG(DISTINCT x)
-// (readrouter.CopyOptions.MySQLAvg). DuckDB's avg is a DOUBLE: AVG of 1, 2
-// and 4 is 2.3333333333333335 there and the DECIMAL 2.3333 on MySQL, and
-// DuckDB divides a DECIMAL as a DOUBLE too. So the average is computed with
-// whole numbers only:
+// AvgRefusal starts every refusal of avgMacros. The routing port reads it to
+// tell such a refusal from a fault of the copy, and sends the statement to
+// MySQL under AVG's veto. AvgRefusalDigits is about the digits: an argument
+// with more than 14 decimals, or a sum of more than 33 digits.
+const (
+	AvgRefusal       = "the copy cannot average this as MySQL does"
+	avgRefusalType   = AvgRefusal + ": its argument is of a type the copy does not average"
+	avgRefusalCut    = AvgRefusal + ": MySQL 8 and MySQL 9 print an AVG(DISTINCT) of 5 or 14 decimals otherwise"
+	AvgRefusalDigits = AvgRefusal + ": the argument of an AVG has more than 14 decimals, or its sum more than 33 digits"
+)
+
+// avgMacros are MySQL's AVG for the copy (#2920, #3388), the routing port's
+// spelling of AVG(x) and AVG(DISTINCT x) (readrouter.CopyOptions.MySQLAvg).
+// DuckDB's avg is a DOUBLE: AVG of 1, 2 and 4 is 2.3333333333333335 there and
+// the DECIMAL 2.3333 on MySQL, and DuckDB divides a DECIMAL as a DOUBLE too.
+// So the average of whole numbers and of DECIMALs is computed with whole
+// numbers only, over the count n and the exact sum s, whose decimals are k (0
+// over whole numbers, the argument's over a DECIMAL):
 //
-//   - the sum as a 128-bit integer (x cast to HUGEINT first, so a BIGINT
-//     UNSIGNED and a BOOLEAN sum as MySQL sums them), and the count;
-//   - the sum times 10^4 divided by the count, rounded half away from zero,
-//     as MySQL rounds it (one 1 among 32 rows is 0.0313, one -1 -0.0313):
-//     (2 * |sum| * 10^4 + count) // (2 * count), with the sum's sign;
-//   - that whole number times 0.0001, a DECIMAL(38,0) by a DECIMAL(4,4),
-//     which DuckDB multiplies exactly into a DECIMAL(38,4): MySQL's type and
-//     scale for the AVG of a whole number under div_precision_increment 4,
-//     the only value the routing port lets reach the copy.
+//   - the sum as a 128-bit integer U of its last decimal (DuckDB sums whole
+//     numbers as one and a DECIMAL as a DECIMAL(38, k), exactly; the integer
+//     is read from its text without the point);
+//   - |U| times 10^4 divided by n, rounded half away from zero as MySQL
+//     rounds it (one 1 among 32 rows is 0.0313, one -1 -0.0313):
+//     (2 * |U| * 10^4 + n) // (2 * n), with the sum's sign. MySQL works a
+//     quotient out to 9 decimals or a multiple of it and cuts it there
+//     (mysqldiv.go), so at k = 5 and k = 14, where it prints all of those,
+//     the quotient is cut and not rounded: n is then left out of the sum.
+//     MySQL 9.7 rounds an AVG(DISTINCT) there, so that one is refused
+//     (avgRefusalCut);
+//   - that whole number times 10^-(k+4), a DECIMAL(38, k+4): MySQL's type and
+//     scale under div_precision_increment 4, the only value the routing port
+//     lets reach the copy.
 //
-// No row, or NULLs only, is NULL, as on MySQL. A sum too large for the
-// multiplication (past about 8.5e33) or for the sum itself (past about
-// 1.7e38) is an error on the copy, never a wrapped number
-// (TestAvgMacros_overflow_2920); the router sends a statement the copy
-// errored on to MySQL (shim RouteReasonCopyRefused). No BIGINT column reaches
+// Over a DOUBLE or a FLOAT column it is the sum over the count, a DOUBLE as MySQL's;
+// the last digits may differ, since a sum of DOUBLEs depends on the order of its
+// rows on both sides.
+//
+// No row, or NULLs only, is NULL, as on MySQL. A sum past 8.4e33 of its last
+// decimal is refused (AvgRefusalDigits) and one past 128 bits is DuckDB's own
+// error, never a wrapped number (TestAvgMacros_overflow_2920); the router
+// sends a statement the copy errored on to MySQL. No BIGINT column reaches
 // either in fewer than about 10^15 rows.
 //
-// What they are given is the router's to decide (readrouter.AvgVeto): a bare
-// whole-number column. Over anything else the cast would round a fraction
-// away. Installed with nowMacros, for a client that writes MySQL
-// (Session.MySQLClock); TEMP, as they are. A macro takes no DISTINCT, so
-// AVG(DISTINCT x) has one of its own.
-const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(s, n) AS (
-  CASE WHEN n = 0 THEN NULL
-  ELSE CAST(sign(s) * ((abs(s) * 20000 + n) // (2 * n)) AS DECIMAL(38,0)) * CAST(0.0001 AS DECIMAL(4,4))
+// The type of the argument is read in the engine (_bintrail_avg_check):
+// anything but a whole number, a BOOLEAN, a DECIMAL of up to 14 decimals, a
+// DOUBLE or a FLOAT (text, a date) fails the statement with AvgRefusal while
+// the engine prepares it, before any row (#3388). That happens there because
+// the check is the second argument of a round(), as in divMacros; what it adds
+// is nothing. It is inside the count, which _bintrail_avg_of names first, so
+// that it is what fails, not the sum. The x IS NULL before it changes no
+// answer: without it the engine does not create the macro, whose round() it
+// would read with x's type not known yet. In _bintrail_avg_of the n IS NULL
+// is there for that too, and what is worked out of s is worked out of its
+// text, so that it can be written over a DOUBLE as well; which branch is the
+// answer is settled as the statement is prepared. The CASE is a DOUBLE over a
+// DOUBLE and a DECIMAL(38, k+4) over the rest because the DOUBLE branch is cast
+// to the type of the sum times a DECIMAL of 4 decimals.
+//
+// The router writes one of three (readrouter's avgSources), and m is which:
+// _bintrail_avg over a column takes them all ('any'); _bintrail_avg_exact over
+// an expression refuses a FLOAT and a DOUBLE ('exact'), since the copy computes
+// f * 2 over a FLOAT in single precision and MySQL as a DOUBLE, and a SUM of it
+// is a DOUBLE; _bintrail_avg_int, where the type the copy gives the argument
+// may not be MySQL's, takes whole numbers and BOOLEANs alone ('int').
+//
+// Installed after divMacros, whose _bintrail_div_unit they use, for a client
+// that writes MySQL (Session.MySQLClock) and a statement that calls one; TEMP,
+// as they are. A macro takes no DISTINCT, so AVG(DISTINCT x) has one of its
+// own.
+const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_check(x, m) AS (
+  CASE WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'BOOLEAN') THEN 0
+  WHEN m <> 'int' AND typeof(x) LIKE 'DECIMAL(%' THEN
+    CASE WHEN CAST(regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) AS INTEGER) <= 14 THEN 0 ELSE CAST('` + AvgRefusalDigits + `' AS INTEGER) END
+  WHEN m = 'any' AND typeof(x) IN ('DOUBLE', 'FLOAT') THEN 0
+  ELSE CAST('` + avgRefusalType + `' AS INTEGER) END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_check_distinct(x, m) AS (
+  CASE WHEN m <> 'int' AND typeof(x) LIKE 'DECIMAL(%' AND regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) IN ('5', '14') THEN CAST('` + avgRefusalCut + `' AS INTEGER)
+  ELSE _bintrail_avg_check(x, m) END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg(x, m) AS (
+  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check(x, m)) = 0 THEN x END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg_distinct(x, m) AS (
+  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check_distinct(x, m)) = 0 THEN x END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_scale(s) AS (
+  CASE WHEN typeof(s) LIKE 'DECIMAL(%' THEN CAST(regexp_extract(typeof(s), ',([0-9]+)[)]$', 1) AS INTEGER) ELSE 0 END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_units(s) AS (
+  CAST(replace(CAST(s AS VARCHAR), '.', '') AS HUGEINT)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(n, s) AS (
+  CASE WHEN n IS NULL OR n = 0 THEN NULL
+  WHEN typeof(s) IN ('DOUBLE', 'FLOAT') THEN cast_to_type(s / n, s * CAST(0.0001 AS DECIMAL(4,4)))
+  WHEN abs(_bintrail_avg_units(s)) > 8400000000000000000000000000000000 THEN error('` + AvgRefusalDigits + `')
+  ELSE CAST(sign(_bintrail_avg_units(s))
+      * ((abs(_bintrail_avg_units(s)) * 20000 + CASE WHEN _bintrail_avg_scale(s) % 9 = 5 THEN 0 ELSE n END) // (2 * n)) AS DECIMAL(38,0))
+    * _bintrail_div_unit(_bintrail_avg_scale(s) + 4)
   END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg(x) AS (
-  _bintrail_avg_of(sum(CAST(x AS HUGEINT)), count(x))
+  _bintrail_avg_of(count(_bintrail_avg_arg(x, 'any')), sum(x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_distinct(x) AS (
-  _bintrail_avg_of(sum(DISTINCT CAST(x AS HUGEINT)), count(DISTINCT x))
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'any')), sum(DISTINCT x))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_exact(x) AS (
+  _bintrail_avg_of(count(_bintrail_avg_arg(x, 'exact')), sum(x))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_exact_distinct(x) AS (
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'exact')), sum(DISTINCT x))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_int(x) AS (
+  _bintrail_avg_of(count(_bintrail_avg_arg(x, 'int')), sum(x))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_int_distinct(x) AS (
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'int')), sum(DISTINCT x))
 );`

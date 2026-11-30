@@ -24,7 +24,9 @@ import (
 // with (period_start), and declines it for that. For every report the log
 // says who answered it and why, and an answer the copy gave without being
 // let past a veto must be MySQL's values (a plain INT column is a BIGINT
-// on the copy, known and apart).
+// on the copy, known and apart). Q01, Q02, Q06, Q08 and Q09 average a
+// DECIMAL: the copy's as text, with MySQL's values, and MySQL's prepared
+// (#3388).
 func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	var version string
@@ -145,6 +147,8 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 		got := scaledAnswer(routedText, stmt)
 		added := mark()
 		want := scaledAnswer(liveText, stmt)
+		// The first statement also counts the session's own SET.
+		added = strings.TrimSuffix(strings.TrimPrefix(added, "session_setting+"), "+session_setting")
 		copyAnswered := added == "expensive_plan" || added == "tables_unchanged" || added == "heavy_on_copy"
 		same := got == want
 		// The values alone: a plain INT, TINYINT or CHAR column the copy
@@ -164,6 +168,28 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 			}
 			if !same {
 				t.Errorf("%s: not MySQL's answer to the byte", r.id)
+			}
+		}
+		switch r.id {
+		case "Q01", "Q02", "Q06", "Q08", "Q09":
+			// Each averages a DECIMAL: the copy's average of it, with MySQL's
+			// values (#3388). Prepared, an AVG in arithmetic is MySQL's.
+			if added != "heavy_on_copy" || !sameValues {
+				t.Errorf("%s: answered under %q, MySQL's values: %v; want the copy's answer, with MySQL's values", r.id, added, sameValues)
+			}
+			prepared := strings.Replace(stmt, " BETWEEN 1 ", " BETWEEN ? ", 1)
+			if prepared == stmt {
+				t.Fatalf("%s: no BETWEEN 1 to prepare", r.id)
+			}
+			mark := heavyMark(t, port.srv, port.entID)
+			got := scaledAnswer(routedText, prepared, 1)
+			if added, want := mark(), scaledAnswer(liveText, prepared, 1); got != want || added != "veto" && added != "copy_columns_differ" {
+				t.Errorf("%s prepared, under %q:\n  routed %.1500s\n  live   %.1500s", r.id, added, got, want)
+			}
+		case "Q03":
+			// It averages whole numbers: the copy's, as before.
+			if added != "heavy_on_copy" || !sameValues {
+				t.Errorf("%s: answered under %q, MySQL's values: %v; want the copy's answer, with MySQL's values", r.id, added, sameValues)
 			}
 		}
 		if r.id == "Q13" && added == "veto" {
