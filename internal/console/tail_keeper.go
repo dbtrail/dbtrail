@@ -190,6 +190,12 @@ type tailEntry struct {
 	// frozenWhy is which budget froze it, for the refusal it becomes when
 	// it is installed over its budget (install).
 	frozenWhy string
+	// roomNeed is, for a tail refused for want of room in the bytes budget
+	// on a keeper that retries (roomRetry), the bytes it held then, and
+	// refusedAt when (#3392); 0 for any other refusal, which stands until
+	// the table's next cut.
+	roomNeed  int64
+	refusedAt time.Time
 	dirty     bool
 	used      time.Time
 	// segs is the newest version written, a chain of files oldest first: a
@@ -288,7 +294,13 @@ type tailKeeper struct {
 	// PostgreSQL keeper sets it (pg_tail_wire.go); 0 leaves the budget to
 	// whichever tails took it first, until idle forgets them.
 	roomIdle time.Duration
-	now      func() time.Time
+	// roomRetry, when not 0, lets a table refused for want of room in the
+	// bytes budget try again, at most once in that long, when a statement
+	// asks for it over the same cut and the idle tails could now make the
+	// room (#3392); 0 keeps the refusal until the table's next cut. The
+	// PostgreSQL keeper sets it (pg_tail_wire.go).
+	roomRetry time.Duration
+	now       func() time.Time
 
 	mark tailMark
 	// through is the latest time of a mark folded, not the newest mark's
@@ -654,6 +666,12 @@ func (k *tailKeeper) entryFor(key string, t views.BaselineTable, changed string)
 		if b := k.builds[key]; b != nil && b.cut != cut {
 			k.endBuild(key) // for a cut no statement reads any more
 		}
+		if k.roomRetryDue(key, e) {
+			// Built again in the background, as a new table is; the
+			// refusal stands for this statement and is replaced when the
+			// build is installed.
+			k.startBuild(key, t, cut)
+		}
 		return e
 	}
 	if e != nil && k.pruneTo(e, t, cut) {
@@ -830,9 +848,10 @@ func (k *tailKeeper) install(key string, e *tailEntry) {
 	e.used = k.now()
 	k.tables[key] = e
 	why := e.refused
+	judged := false // why is a budget's, from judge
 	if e.frozen {
 		// Over a budget while it caught up: as over it at its first read.
-		e.frozen, why = false, e.frozenWhy
+		e.frozen, why, judged = false, e.frozenWhy, true
 		if why == "" {
 			why = k.keysBudgetWhy()
 		}
@@ -840,12 +859,40 @@ func (k *tailKeeper) install(key string, e *tailEntry) {
 	if why == "" && e.tail != nil {
 		// Judged while it was built against what the others held then;
 		// again now, under the lock, against what they hold.
-		why = k.overBudgetLocked(key, e.tail)
+		why, judged = k.overBudgetLocked(key, e.tail), true
+	}
+	if judged && why != "" && e.tail.Keys() <= k.budget.Keys {
+		// Over a budget with its keys within theirs: the bytes budget
+		// (judge asks the keys first).
+		e.roomNeed = e.tail.Bytes()
 	}
 	if why != "" {
 		e.refused = ""
 		k.refuse(e, why)
+		if k.roomRetry > 0 && e.roomNeed > 0 {
+			e.refusedAt = k.now()
+		} else {
+			e.roomNeed = 0
+		}
 	}
+}
+
+// roomRetryDue says whether e, key's entry over the cut a statement reads,
+// was refused for want of room in the bytes budget long enough ago
+// (roomRetry) and would fit now beside the other tails once the idle ones
+// among them are forgotten (#3392); under k.mu. Without it a table refused
+// while other tails still held the budget read its copy as of its snapshot
+// until the next one, minutes later, even after those tails went idle. The
+// fit is judged with the bytes the tail held when refused: a build that
+// could not fit is not started, since each one reads the table's window from
+// the index, where capture writes. One that grew since is refused again at
+// install, and waits roomRetry more.
+func (k *tailKeeper) roomRetryDue(key string, e *tailEntry) bool {
+	if k.roomRetry <= 0 || e.refused == "" || e.roomNeed <= 0 || k.now().Sub(e.refusedAt) < k.roomRetry {
+		return false
+	}
+	_, free := k.idleTailsLocked(key)
+	return e.roomNeed+k.heldBytesLocked(key)-free <= k.budget.Bytes
 }
 
 // failBuild records that b failed: the table goes on without the tail it
@@ -1274,7 +1321,13 @@ func (k *tailKeeper) build(ctx context.Context, src tailSource, t views.Baseline
 	})
 	switch {
 	case errors.Is(err, errTailBudget):
-		return refused(budgetWhy)
+		e, _ := refused(budgetWhy)
+		if tail.Keys() <= k.budget.Keys {
+			// The bytes budget (judge asks the keys first): install keeps
+			// what it needed, for roomRetryDue.
+			e.roomNeed = tail.Bytes()
+		}
+		return e, nil
 	case foldErr != nil:
 		return refused("its changes could not be folded: " + foldErr.Error())
 	case err != nil:

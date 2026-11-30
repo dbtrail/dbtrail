@@ -75,6 +75,7 @@ func (s *Server) tailKeeperForPG(id string, b *bundle) *tailKeeper {
 	k := newTailKeeper(src, os.TempDir(), pgTailBudgetFromEnv(), tailKeepOld, tailIdle)
 	k.pub.auto = true
 	k.roomIdle = pgTailRoomIdle
+	k.roomRetry = pgTailRoomRetry
 	if s.tails.by == nil {
 		s.tails.by = map[string]*tailKeeper{}
 	}
@@ -175,6 +176,15 @@ const pgTailDefaultMaxKeys = 2_000_000
 // table had no tail for those 20 minutes: its heavy statements went to the
 // source in fresh mode. A tail read within it keeps its room.
 const pgTailRoomIdle = 5 * time.Minute
+
+// pgTailRoomRetry is how often a PostgreSQL table refused for want of room
+// in the bytes budget tries again, while statements ask for it, when the
+// idle tails could make the room (#3392): the build's own first retry wait
+// (tailRetryMin). On a long AWS run a table refused while two other tails
+// still held the budget read its copy as of its snapshot for two minutes,
+// until the next one, which is when the first of those tails was forgotten
+// as idle to make its room.
+const pgTailRoomRetry = tailRetryMin
 
 // pgTailBudgetFromEnv is tailBudgetFromEnv for a PostgreSQL server's tails.
 var pgTailBudgetFromEnv = sync.OnceValue(func() tailBudget {
