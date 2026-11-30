@@ -25,8 +25,9 @@ type FixTable struct {
 // The query takes no lock on the tables or partitions, as partitionsQuery
 // says why: it walks up with pg_partition_ancestors and pg_partition_root,
 // which read pg_inherits, never down with pg_partition_tree, and reads the
-// other publications' own catalogs (on PostgreSQL 16 and later
-// pg_publication_tables opens each table it lists).
+// other publications' own catalogs. Only the server's publication, when it is
+// there, is read through pg_publication_tables, which on PostgreSQL 16 and
+// later opens each table it lists; the checks before read it the same way.
 const fixTablesQuery = `
 WITH mine AS MATERIALIZED (SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1),
 rel AS MATERIALIZED (
