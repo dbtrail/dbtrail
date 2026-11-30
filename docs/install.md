@@ -84,6 +84,10 @@ newest release is looked up on GitHub's API, which answers 60 lookups an hour
 per address without a token; when it does not answer, the installer stops
 before creating anything and says how to name the version yourself.
 
+Docker's own messages from `docker compose pull` and `docker compose up -d`
+go to `install.log` in the stack's folder, not to the screen. When one of the
+two fails, the installer says where that log is; what went wrong is at its end.
+
 It drops the stack in `./dbtrail` (override with `DBTRAIL_DIR`). If port 8090
 is already taken, it stops before touching anything and prints the command to
 run instead, on a port it found free:

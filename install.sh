@@ -405,6 +405,47 @@ step "Setting up the stack in ${B}${DIR}${RST}"
 mkdir -p "$DIR"
 cd "$DIR"
 
+# Docker's own messages (`compose pull`, `compose up`) go to this log, not to
+# the screen: they name the stack's services and containers (index-mysql,
+# router, ...), which say nothing to the person installing and, on the
+# PostgreSQL path, name a database that installation does not use (#3319).
+LOG="$PWD/install.log"
+
+# logged WHAT CMD...: runs CMD with its output in the install log. While it
+# runs, a line says "...still WHAT (Ns)" each second, so a first download
+# that takes minutes does not look hung. On a failure the log is named, not
+# shown, on both paths: its lines are Docker's words (daemon, the container
+# names), outside the installer's word list, and on the PostgreSQL path they
+# name another database.
+logged() {
+  what=$1; shift
+  printf '\n$ %s\n' "$*" >> "$LOG"
+  rc=0
+  "$@" >> "$LOG" 2>&1 < /dev/null &
+  pid=$!
+  # A command started with & in a script ignores Ctrl-C, so it is stopped
+  # here, or it would go on alone after the installer has quit.
+  trap 'kill "$pid" 2>/dev/null; exit 130' INT
+  trap 'kill "$pid" 2>/dev/null; exit 143' TERM
+  # Looked at ten times a second, so a step that ends at once costs no
+  # whole second; the count goes up once a second.
+  s=0; n=0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 0.1 2>/dev/null || { sleep 1; n=9; }   # a sleep without fractions: once a second
+    kill -0 "$pid" 2>/dev/null || break
+    n=$((n + 1))
+    [ "$n" -ge 10 ] || continue
+    n=0; s=$((s + 1))
+    printf '%s    ...still %s (%ss)%s\r' "$DIM" "$what" "$s" "$RST"
+  done
+  wait "$pid" || rc=$?
+  trap - INT TERM
+  [ "$s" = 0 ] || printf '\r%*s\r' 40 ''   # clear the progress line
+  [ "$rc" = 0 ] && return 0
+  say "What went wrong is at the end of $LOG" >&2
+  return "$rc"
+}
+
 if [ -f docker-compose.yml ]; then
   warn "docker-compose.yml already exists here, so it was left alone (delete it to re-fetch)."
   warn "An existing file is never upgraded, and volumes and mounts can only come from it. If this is an upgrade, save your edits, delete the file, and re-run: docs/docker.md 'Upgrading the stack'."
@@ -639,11 +680,12 @@ fi
 
 # ── 3. bring it up ──────────────────────────────────────────────────────
 step "Downloading the images (the first run can take a minute)"
+say "${DIM}    Docker's messages go to ${LOG}${RST}"
 # `up -d` starts whatever image this machine already has under the tag, so a
 # machine that pulled "latest" once would start that old version for good.
 # A failed pull (offline, a registry hiccup) is not fatal: the images already
 # here still run, and the message says so.
-$COMPOSE pull || warn "could not download the images; starting with the ones already on this machine, which may be a different version."
+logged downloading $COMPOSE pull || warn "could not download the images; starting with the ones already on this machine, which may be a different version."
 
 # A memory ceiling of its own for each SQL statement (writable-cgroups): a
 # statement that outgrows its memory is then stopped alone, before the machine
@@ -673,8 +715,8 @@ if [ -n "${FRESH:-}" ] && grep -q '^    #   - writable-cgroups=true' docker-comp
 fi
 
 step "Starting containers"
-$COMPOSE up -d || die "\`$COMPOSE up -d\` failed. Check the output above.
-    Says \"invalid IP address in add-host\"? Your engine does not understand
+logged starting $COMPOSE up -d || die "\`$COMPOSE up -d\` failed.
+    Does ${LOG} say \"invalid IP address in add-host\"? Your engine does not understand
     host-gateway: put HOST_GATEWAY=<this machine's address> in ${DIR}/.env and re-run."
 
 # ── 4. wait for the console to actually answer ──────────────────────────
