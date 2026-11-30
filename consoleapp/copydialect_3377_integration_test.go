@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -213,7 +214,9 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		got := scanRows(t, c.conn, c.stmt)
 		added := mark()
 		t.Logf("%s routed: %s, counted %s", c.name, got, added)
-		if got != c.want || added != "copy_dialect" {
+		// The driver's SET of the session's zone on a new connection is
+		// counted too.
+		if got != c.want || !slices.Contains(strings.Split(added, "+"), "copy_dialect") || strings.Contains(added, "copy_refused") {
 			t.Errorf("%s routed = %s counted %q, want the copy's %s counted copy_dialect", c.name, got, added, c.want)
 		}
 	}
@@ -259,8 +262,12 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		}
 		added := mark()
 		var me *drivermysql.MySQLError
-		if !errors.As(err, &me) || added == "copy_dialect" || strings.Contains(err.Error(), "hidden-") {
+		if !errors.As(err, &me) || strings.Contains(added, "copy_dialect") || strings.Contains(err.Error(), "hidden-") {
 			t.Errorf("%s: %v counted %q, want MySQL's error and not the copy's", stmt, err, added)
+		}
+		// A privilege refused is not answered with the way to the copy.
+		if me != nil && me.Number == 1142 && strings.Contains(me.Message, "@copy") {
+			t.Errorf("%s: a privilege refused names the copy: %s", stmt, me.Message)
 		}
 		t.Logf("%s: %v (counted %s)", stmt, err, added)
 	}

@@ -760,10 +760,6 @@ func (h *Handler) sourceCanRead(ctx context.Context, tables []sqlsandbox.TableRe
 // MYSQL_ERRMSG_SIZE is 512 bytes, the last one a NUL.
 const maxErrMsg = 511
 
-// erQueryTimeout is MySQL's ER_QUERY_TIMEOUT (3024, max_execution_time
-// passed), which go-mysql does not name.
-const erQueryTimeout = 3024
-
 // copyDialectHint is what a SELECT forwarded to the source gets back when it
 // was written in the copy's SQL (#3377). On a routed connection such a
 // statement goes to the copy (copyDialectUnplanned), and to MySQL when the
@@ -774,21 +770,22 @@ const erQueryTimeout = 3024
 // stays its own, same code and state, and its message gets a sentence more:
 // what in the statement is the copy's SQL, and the connection that takes it.
 //
-// Only an error MySQL itself returned gets it, and only for a statement that
-// calls a function of the copy's SQL (readrouter.CopyDialectCall): an answer
-// passes as it is (a function of the client's own of that name), so does a
-// lost connection or a statement stopped while it ran, and so does a
-// statement written for MySQL, whatever it failed with. The code and the
-// state stay MySQL's, so a client that reads them reads the same.
+// Only an error MySQL itself returned for SQL it does not read gets it, and
+// only for a statement that calls a function of the copy's SQL
+// (readrouter.CopyDialectCall): an answer passes as it is (a function of the
+// client's own of that name), and so does a statement written for MySQL,
+// whatever it failed with. The code and the state stay MySQL's, so a client
+// that reads them reads the same.
 func (h *Handler) copyDialectHint(qstr string) func(*mysql.Result, error) (*mysql.Result, error) {
 	return func(res *mysql.Result, err error) (*mysql.Result, error) {
+		// Only an error that says the source does not read the statement's
+		// SQL (copyDialectCodes): a privilege refused, a table that does not
+		// exist, a statement stopped while it ran (a function of the
+		// client's own under that name) or a lost connection is said as it
+		// is. A privilege refused must not be answered with the way to the
+		// copy.
 		var me *mysql.MyError
-		if err == nil || !errors.As(err, &me) || readrouter.IsLost(err) {
-			return res, err
-		}
-		// A statement stopped while it ran was one MySQL could run: a
-		// function of the client's own under that name. Said as it is.
-		if me.Code == mysql.ER_QUERY_INTERRUPTED || me.Code == erQueryTimeout {
+		if err == nil || !errors.As(err, &me) || !copyDialectCodes[me.Code] {
 			return res, err
 		}
 		call := readrouter.CopyDialectCall(qstr)

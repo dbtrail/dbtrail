@@ -49,9 +49,12 @@ func TestRouter_copyDialectErrorSaysWhy(t *testing.T) {
 		{name: "stopped while it ran", stmt: "SELECT time_bucket(1, d) FROM t",
 			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: mysql.ER_QUERY_INTERRUPTED, State: "70100", Message: "Query execution was interrupted"}},
 			wantCode: mysql.ER_QUERY_INTERRUPTED, wantMsg: "Query execution was interrupted"},
+		{name: "a privilege refused", stmt: "SELECT date_trunc('day', d) FROM secret",
+			router:   fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: &mysql.MyError{Code: 1142, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for table 'secret'"}},
+			wantCode: 1142, wantMsg: "SELECT command denied to user 'fwd'@'%' for table 'secret'"},
 		{name: "past max_execution_time", stmt: "SELECT time_bucket(1, d) FROM t",
-			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: erQueryTimeout, State: "HY000", Message: "Query execution was interrupted, maximum statement execution time exceeded"}},
-			wantCode: erQueryTimeout, wantMsg: "Query execution was interrupted, maximum statement execution time exceeded"},
+			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: 3024, State: "HY000", Message: "Query execution was interrupted, maximum statement execution time exceeded"}},
+			wantCode: 3024, wantMsg: "Query execution was interrupted, maximum statement execution time exceeded"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -188,6 +191,10 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 	refused := &mysql.MyError{Code: 1525, State: "HY000", Message: "Incorrect DATETIME value: '1970-01-01'"}
 	planRefused := fmt.Errorf("explain: %w", refused)
 	lost := &mysql.MyError{Code: readrouter.CodeUpstreamLost, State: "08S01", Message: "the connection to the source was lost"}
+	denied1142 := &mysql.MyError{Code: 1142, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for table 'orders'"}
+	denied1143 := &mysql.MyError{Code: 1143, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for column 'a' in table 'orders'"}
+	denied1044 := &mysql.MyError{Code: 1044, State: "42000", Message: "Access denied for user 'fwd'@'%' to database 'shop'"}
+	missing1146 := &mysql.MyError{Code: 1146, State: "42S02", Message: "Table 'shop.orders' doesn't exist"}
 	fresh := time.Now()
 	cases := []struct {
 		name     string
@@ -205,9 +212,10 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 		{"the source was lost", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", lost), stmtErr: lost}, nil, fresh, "mysql/upstream_lost", "error-as-is"},
 		{"the copy refuses it", q04, fakeRouter{decideErr: planRefused, stmtErr: refused}, errors.New("Catalog Error: Table with name orders does not exist"), fresh, "mysql/copy_refused", "error"},
 		{"the copy's age is unknown", q04, fakeRouter{decideErr: planRefused, stmtErr: refused}, nil, time.Time{}, "mysql/copy_age_unknown", "error"},
-		{"the source refuses a privilege", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1142, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for table 'orders'"}), stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
-		{"a column privilege", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1143, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for column 'a' in table 'orders'"}), stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
-		{"a table that does not exist", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1146, State: "42S02", Message: "Table 'db.orders' doesn't exist"}), stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
+		{"the source refuses a privilege", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", denied1142), stmtErr: denied1142}, nil, fresh, "mysql/explain_failed", "error-as-is"},
+		{"a column privilege", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", denied1143), stmtErr: denied1143}, nil, fresh, "mysql/explain_failed", "error-as-is"},
+		{"a table that does not exist", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", missing1146), stmtErr: missing1146}, nil, fresh, "mysql/explain_failed", "error-as-is"},
+		{"a database refused", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", denied1044), stmtErr: denied1044}, nil, fresh, "mysql/explain_failed", "error-as-is"},
 		{"in a transaction", q04, fakeRouter{decideErr: planRefused, stmtErr: refused, inTxn: true}, nil, fresh, "mysql/in_transaction", "error"},
 	}
 	for _, tc := range cases {

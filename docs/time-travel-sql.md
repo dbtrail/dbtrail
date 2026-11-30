@@ -3601,25 +3601,41 @@ copy has (`time_bucket`, `date_trunc`, `date_part`, `date_diff`, `strftime`,
 `strptime`, `string_agg`, `epoch`, `epoch_ms`, `make_date`,
 `make_timestamp`, `regexp_matches`, `arg_max`, `arg_min`, `count_if`,
 `list_value`) or uses the copy's `::` cast, the copy answers it, and the
-router counts it as `copy_dialect`. It is held to every check an expensive
-`SELECT` is held to before the copy answers: not in a transaction, the
-copy's lag limit, the connection's session settings, the server's hidden
-tables and columns, and the row and cell caps. A function of the client's
-own of that name that MySQL can plan stays MySQL's.
+router counts it as `copy_dialect`. MySQL's refusal must be one that says it
+does not read the SQL: a syntax error (1064), a function that does not exist
+(1305, 1630), a literal it does not take (1525) or a stored function's wrong
+arguments (1584). Any other refusal, such as a privilege the forwarding
+account does not have (1142, 1143, 1044) or a table that does not exist
+(1146), comes back from MySQL as it is.
+
+It is held to every check an expensive `SELECT` is held to before the copy
+answers: not in a transaction, the copy's lag limit, the connection's
+session settings, the server's hidden tables and columns, and the row and
+cell caps. It is also held to the forwarding account's privileges, which an
+expensive `SELECT`'s `EXPLAIN` already needs. MySQL reads the SQL before it
+checks a privilege, so its refusal of the copy's SQL says nothing about
+them. Before the copy answers, the port asks the source whether the
+forwarding account may read every column of every table the statement
+reads. A statement that may read what it does not name (a table function, a
+catalog listing), or that reads anything that is no table of the copy (such
+as `events`), is not answered this way. A function of the client's own of
+that name that MySQL can plan stays MySQL's.
 
 When the copy cannot take it (one of those checks, a session time zone other
 than UTC together with a construct the copy computes otherwise, a table not
-in the copy, a result over the cap), it goes to MySQL, which refuses it,
+in the copy or not readable by the forwarding account, a result over the
+cap), it goes to MySQL, which refuses it,
 often with an error about something else: a `time_bucket(...,
 TIMESTAMP '1970-01-01')` fails on MySQL with 1525 `Incorrect DATETIME value:
 '1970-01-01'`, because MySQL refuses the date before it reaches the
 function. The error keeps the source's code and text and adds why and what
 to do: `(DBTrail: time_bucket is DuckDB SQL, for the copy. This connection is
 routed, so the statement went to the source. To use the copy, connect as
-shop@copy with the port's password)`. A prepared statement is never answered
-this way: it is prepared on the source, which refuses it, and that error gets
-the same sentence. Any other error of the source, including one for a
-statement written for MySQL, comes back exactly as the source sent it.
+shop@copy with the port's password)`. Only the five errors above get that
+sentence. A prepared statement is never answered this way: it is prepared on
+the source, which refuses it, and that error gets the same sentence. Any
+other error of the source, including one for a statement written for MySQL,
+comes back exactly as the source sent it.
 
 **What a connection the copy answers alone refuses.** Routing off, a server
 that cannot be forwarded for, or a `@copy` user: there is no MySQL to send a

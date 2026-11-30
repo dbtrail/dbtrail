@@ -29,8 +29,8 @@ type fakeFreeSQL struct {
 	// gotCanRead is the privilege check the statement's context carried
 	// (#3377), nil for none.
 	gotCanRead sqlsandbox.SourceCanRead
-	updatedAt time.Time
-	ageCalls  int
+	updatedAt  time.Time
+	ageCalls   int
 	// onRun, when set, runs inside each ordinary Run, as the wait for a
 	// worker does: time in which other connections go on.
 	onRun func()
