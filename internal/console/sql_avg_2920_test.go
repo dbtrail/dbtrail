@@ -48,6 +48,7 @@ func TestSQL_realWorkerAvg_2920(t *testing.T) {
 		{"SELECT AVG(k) FROM shop.av", "[DECIMAL(38,4)] [[7.0000]]"},
 		{"SELECT AVG(b), AVG(u), AVG(DISTINCT k) FROM shop.av", "[DECIMAL(38,4) DECIMAL(38,4) DECIMAL(38,4)] [[-9223372036854775808.0000 18446744073709551615.0000 7.0000]]"},
 		{"SELECT id, AVG(`k`) AS `a` FROM shop.av GROUP BY id ORDER BY id", "[INTEGER DECIMAL(38,4)] [[1 7.0000]]"},
+		{"SELECT AVG(dc), AVG(DISTINCT dc) FROM shop.av", "[DECIMAL(38,6) DECIMAL(38,6)] [[1.250000 1.250000]]"},
 		{"SELECT AVG(k) FROM shop.av WHERE k > 100", "[DECIMAL(38,4)] [[<nil>]]"},
 	} {
 		out, err := run(c.stmt)
@@ -69,7 +70,6 @@ func TestSQL_realWorkerAvg_2920(t *testing.T) {
 		// this reason; "" when another rule refuses it first.
 		why string
 	}{
-		{"SELECT AVG(dc) FROM shop.av", readrouter.VetoAvgArgument},
 		{"SELECT AVG(dbl) FROM shop.av", readrouter.VetoAvgArgument},
 		{"SELECT AVG(s) FROM shop.av", ""},
 		{"SELECT AVG(dt) FROM shop.av", ""},

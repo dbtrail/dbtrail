@@ -8,9 +8,12 @@ import (
 
 // The reasons AvgVeto keeps a statement on MySQL, one per cause.
 const (
-	// VetoAvgArgument: what AVG is given is not a whole-number column.
-	VetoAvgArgument = "AVG of something other than a whole-number column (over a DECIMAL MySQL answers its scale plus div_precision_increment decimals, " +
-		"over a FLOAT or a DOUBLE a DOUBLE, and the type of an expression is not known here)"
+	// VetoAvgArgument: what AVG is given is not a whole-number or DECIMAL column.
+	VetoAvgArgument = "AVG of something other than a whole-number or DECIMAL column (over a FLOAT or a DOUBLE MySQL answers a DOUBLE, whose last digits depend on the order of the rows, " +
+		"and the type of an expression is not known here)"
+	// VetoAvgRefused: the copy's average refused its argument.
+	VetoAvgRefused = "AVG of something the copy does not average as MySQL does (text, a date, a DECIMAL of more than 14 decimals or 33 digits in all, " +
+		"or an expression whose type on the copy may not be MySQL's)"
 	// VetoAvgPlace: the AVG is not a whole column of the select list.
 	VetoAvgPlace = "AVG used other than as a whole column of the select list " +
 		"(MySQL computes an AVG on more digits than it prints, which arithmetic, a comparison, another call, HAVING, ORDER BY, a window or SELECT DISTINCT would see)"
@@ -61,17 +64,18 @@ var (
 // AvgVeto says why the copy must not answer a routed statement because of an
 // AVG call, or "" when it can (#2920). Under routing the copy is sent
 // AVG(col) as its macro (sqlsandbox's avgMacros), which computes MySQL's
-// AVG of whole numbers exactly: a DECIMAL with four decimals
-// (div_precision_increment, which the routing port only lets through at its
-// default of 4), rounded half away from zero. Measured on MySQL 8.0.46 and
+// AVG of whole numbers and of DECIMALs (#3388) exactly: a DECIMAL with the
+// argument's decimals and four more (div_precision_increment, which the
+// routing port only lets through at its default of 4), rounded half away from
+// zero. Measured on MySQL 8.0.46 and
 // MariaDB 10.11.19, the same text and the same type and decimals on both:
 // AVG of 1, 2 and 4 is 2.3333, of one 1 among 32 rows 0.0313 and of one -1
 // -0.0313, of BIGINT values near 2^63 and BIGINT UNSIGNED near 2^64 exact to
 // the last digit, of no row and of NULLs only NULL.
 //
-// shape is Shape of the statement; whole are the whole-number columns of the
-// tables it reads (TINYINT to BIGINT, signed or not, and BOOL), other all
-// their other columns, the ones whose type is not known among them.
+// shape is Shape of the statement; whole are the whole-number and DECIMAL
+// columns of the tables it reads (TINYINT to BIGINT, signed or not, BOOL, and
+// the DECIMALs the copy holds as numbers), other all their other columns, the ones whose type is not known among them.
 //
 // The copy may answer only when every AVG is a whole column of the select
 // list (AVG(x), with or without an alias), its argument a bare column in
@@ -81,9 +85,9 @@ var (
 // and false on MariaDB, and two averages that print alike sort apart. So an
 // AVG in arithmetic, in a comparison, under another call, in HAVING or
 // ORDER BY, named there by its alias or its position, or as a window, stays
-// on MySQL. So do an AVG over a DECIMAL (its scale plus four, which the
-// macro does not have), a FLOAT, a DOUBLE, text, a date or an expression
-// (AVG(LENGTH(c))), whose type the router does not read; a statement with a
+// on MySQL. So do an AVG over a FLOAT or a DOUBLE (its last digits depend on
+// the order of the rows), text, a date or an expression (AVG(LENGTH(c))),
+// whose type the router does not read; a statement with a
 // subquery, a WITH or a UNION, where a name may be the statement's own; and a
 // SELECT DISTINCT, which compares the averages.
 func AvgVeto(shape string, whole, other []string) string {
@@ -227,21 +231,282 @@ func selectItems(shape string, from int) (items [][2]int, end int) {
 
 // mysqlAvgCall is MySQL's AVG(x) or AVG(DISTINCT x), read from rest, the text
 // right after the word AVG, as the copy's macro over the same argument:
-// _bintrail_avg(x) or _bintrail_avg_distinct(x). n is how many bytes of rest
+// _bintrail_avg(x) or _bintrail_avg_distinct(x), or, where the type the copy
+// gives x may not be MySQL's (sources.sure is asked of bl, the same text
+// blanked), _bintrail_avg_int(x) or _bintrail_avg_int_distinct(x), which
+// average whole numbers alone and refuse the rest. n is how many bytes of rest
 // the call takes. ok is false when rest does not hold one argument between
 // parentheses (a comment before the parenthesis, a piece of a prepared
 // statement cut at a placeholder): the call is then left as written, and
 // ForCopyOpts refuses it (VetoAvgLeft).
-func mysqlAvgCall(rest string) (call string, n int, ok bool) {
+func mysqlAvgCall(rest, bl string, sources *avgSources) (call string, n int, ok bool) {
 	args, n, ok := callArgs(rest)
 	if !ok || len(args) != 1 || strings.TrimSpace(args[0]) == "" {
 		return "", 0, false
 	}
+	name := "_bintrail_avg_int"
+	if blArgs, _, ok := callArgs(bl); ok && len(blArgs) == 1 && sources.sure(blArgs[0]) {
+		name = "_bintrail_avg"
+	}
 	arg := argText(args[0])
 	if avgDistinct.MatchString(arg) {
-		return "_bintrail_avg_distinct(" + argText(arg[len("distinct"):]) + ")", n, true
+		return name + "_distinct(" + argText(arg[len("distinct"):]) + ")", n, true
 	}
-	return "_bintrail_avg(" + arg + ")", n, true
+	return name + "(" + arg + ")", n, true
+}
+
+// avgSources is what a statement's own names stand for, as far as the copy's
+// average needs it. The copy averages a DECIMAL with the decimals the copy
+// gives it and a DOUBLE as a DOUBLE, so it must give the argument the type
+// MySQL does. It does for a column, a number written, + - *, SUM, COUNT, MIN
+// and MAX of those, and a CASE with one value beside whole numbers written and
+// NULL (measured on DuckDB 1.5.6 and MySQL 8.0, 8.4 and 9.7: typeof and the
+// printed decimals). It does not for a / (a DOUBLE on the copy where MySQL has
+// a DECIMAL), CAST(x AS DECIMAL) (3 decimals there, none on MySQL), a string
+// beside a number (a DOUBLE on MySQL), or a CASE, a COALESCE or a NULLIF of
+// two values and a % (over a SUM, 38 digits wide, the copy cuts the decimals
+// of the other value, or answers a DOUBLE). A name may stand for one of those
+// through a subquery or a WITH.
+type avgSources struct {
+	// all: the statement has a UNION, a subquery whose columns are renamed in
+	// a list, or an alias that is a string; no name of it is told.
+	all bool
+	// unsure are the aliases of select items that are not sure, folded.
+	unsure map[string]bool
+}
+
+var (
+	// avgSelect is SELECT as a word.
+	avgSelect = regexp.MustCompile(`(?i)\bselect\b`)
+	// avgColumnList is a WITH's or a derived table's list of column names.
+	avgColumnList = regexp.MustCompile(`(?i)^[\s\v]*\([^()]*\)[\s\v]*as[\s\v]*\([\s\v(]*(?:select|with)\b`)
+	// avgRenamed is what follows a subquery that names its columns.
+	avgRenamed = regexp.MustCompile("(?i)^[\\s\\v]*(?:as[\\s\\v]+)?(?:`[^`]*`|\"[^\"]*\"|[\\pL\\pN_$]+)[\\s\\v]*\\(")
+	// avgOddName is a quoted name with a parenthesis or a quote in it, which
+	// would be counted as one of the statement's.
+	avgOddName = regexp.MustCompile("`[^`]*[()'\"][^`]*`|\"[^\"]*[()'`][^\"]*\"")
+	// avgNotSure are calls divSideAllowed lets past and an average does not.
+	avgNotSure = regexp.MustCompile(`(?i)\bnullif\b`)
+	// avgWholeWritten is a whole number written, or NULL.
+	avgWholeWritten = regexp.MustCompile(`(?i)^(?:[+-]?\d{1,18}|null)$`)
+	// avgWord is a word, a quoted name, a blanked string or a parenthesis.
+	avgWord = regexp.MustCompile("`[^`]*`|\"[^\"]*\"|'[^']*'|[\\pL\\pN_$]+|[()]")
+)
+
+// avgItem is one item of a select list: the name it has, "" for none told, and
+// its text.
+type avgItem struct{ name, text string }
+
+// newAvgSources reads bl, a statement blanked.
+func newAvgSources(bl string) *avgSources {
+	src := &avgSources{unsure: map[string]bool{}}
+	if avgSetOperation.MatchString(bl) || avgOddName.MatchString(bl) {
+		src.all = true
+		return src
+	}
+	var items []avgItem
+	for _, l := range avgSelect.FindAllStringIndex(bl, -1) {
+		if namedByDot(bl, l[0], l[1]-l[0]) {
+			continue
+		}
+		if open := lastNonSpace(bl, l[0]); open >= 0 && bl[open] == '(' {
+			// A subquery: what follows its closing parenthesis.
+			if body, ok := closingBody(bl, open+1); !ok || avgRenamed.MatchString(bl[open+1+len(body)+1:]) {
+				src.all = true
+				return src
+			}
+		}
+		items = append(items, avgSelectItems(bl, l[1])...)
+	}
+	for i := 0; i < len(bl); i++ {
+		if bl[i] == '(' && avgColumnList.MatchString(bl[i:]) {
+			src.all = true
+			return src
+		}
+	}
+	for changed, rounds := true, 0; changed; rounds++ {
+		if rounds == 50 {
+			src.all = true
+			return src
+		}
+		changed = false
+		for _, it := range items {
+			if it.name == "" || src.unsure[it.name] || src.sure(it.text) {
+				continue
+			}
+			if it.name == "'" {
+				src.all = true
+				return src
+			}
+			src.unsure[it.name] = true
+			changed = true
+		}
+	}
+	return src
+}
+
+// avgSelectItems are the items of the select list that starts at from, right
+// after SELECT. An item's name is its last word or quoted name when it is
+// after something else (an alias, with AS or without); the text is what is
+// before it. A blanked string in its place is the name "'". A column alone,
+// and a column after a dot, is not renamed.
+func avgSelectItems(bl string, from int) []avgItem {
+	var items []avgItem
+	type tok struct{ s, e int }
+	var toks []tok
+	depth, start := 0, from
+	flush := func(end int) {
+		defer func() { toks, start = nil, end+1 }()
+		if len(toks) < 2 {
+			return
+		}
+		last := toks[len(toks)-1]
+		if strings.TrimSpace(bl[last.e:end]) != "" || bl[last.s] == ')' || namedByDot(bl, last.s, last.e-last.s) {
+			return
+		}
+		name := bl[last.s:last.e]
+		switch {
+		case name[0] == '\'':
+			name = "'"
+		case name[0] == '`' || name[0] == '"':
+			name = sameName(name[1 : len(name)-1])
+		default:
+			name = sameName(name)
+		}
+		items = append(items, avgItem{name: name, text: bl[start:last.s]})
+	}
+	pos := from
+	for _, l := range avgWord.FindAllStringIndex(bl[from:], -1) {
+		s, e := l[0]+from, l[1]+from
+		for ; pos < s; pos++ {
+			if bl[pos] == ',' && depth == 0 {
+				flush(pos)
+			}
+		}
+		pos = e
+		switch w := bl[s:e]; {
+		case w == "(":
+			depth++
+		case w == ")":
+			if depth--; depth < 0 {
+				flush(s)
+				return items
+			}
+		case depth == 0 && selectItemEnd[strings.ToLower(w)] && !namedByDot(bl, s, e-s):
+			flush(s)
+			return items
+		}
+		toks = append(toks, tok{s, e})
+	}
+	for ; pos < len(bl); pos++ {
+		if bl[pos] == ',' && depth == 0 {
+			flush(pos)
+		}
+	}
+	flush(len(bl))
+	return items
+}
+
+// sure reports whether the copy gives t, an AVG's argument or a select item
+// blanked, the type MySQL gives it, as far as it can be read.
+func (src *avgSources) sure(t string) bool {
+	if src.all {
+		return false
+	}
+	t, ok := caseValues(t)
+	if !ok || strings.ContainsAny(t, "/%") || avgNotSure.MatchString(t) || !divSideAllowed(t) {
+		return false
+	}
+	for _, m := range divNameToken.FindAllStringIndex(t, -1) {
+		name := t[m[0]:m[1]]
+		if name[0] == '`' || name[0] == '"' {
+			name = name[1 : len(name)-1]
+		}
+		if src.unsure[sameName(name)] {
+			return false
+		}
+	}
+	return true
+}
+
+// caseValues is t with each CASE written as its value in parentheses: the one
+// it has beside whole numbers written and NULL, 0 when it has no other. Its
+// conditions do not decide its type. ok is false when a CASE has two such
+// values or could not be read.
+func caseValues(t string) (string, bool) {
+	type frame struct {
+		cur   strings.Builder
+		value string
+		// cond: what is being read is the CASE's operand or a WHEN's
+		// condition, not a value.
+		cond bool
+	}
+	stack := []*frame{{}}
+	top := func() *frame { return stack[len(stack)-1] }
+	// take ends the value being read.
+	take := func(f *frame) bool {
+		v := unwrap(strings.TrimSpace(f.cur.String()))
+		f.cur.Reset()
+		if avgWholeWritten.MatchString(v) || v == f.value {
+			return true
+		}
+		if f.value != "" || v == "" {
+			return false
+		}
+		f.value = v
+		return true
+	}
+	from := 0
+	for _, l := range avgWord.FindAllStringIndex(t, -1) {
+		w := strings.ToLower(t[l[0]:l[1]])
+		switch w {
+		case "case", "when", "then", "else", "end":
+		default:
+			continue
+		}
+		f := top()
+		f.cur.WriteString(t[from:l[0]])
+		from = l[1]
+		if w == "case" {
+			stack = append(stack, &frame{cond: true})
+			continue
+		}
+		if len(stack) == 1 {
+			return "", false
+		}
+		switch w {
+		case "then":
+			if !f.cond {
+				return "", false
+			}
+			f.cur.Reset()
+			f.cond = false
+		case "when":
+			if f.cond {
+				// CASE x WHEN.
+				f.cur.Reset()
+			} else if !take(f) {
+				return "", false
+			}
+			f.cond = true
+		case "else", "end":
+			if f.cond || !take(f) {
+				return "", false
+			}
+			if w == "end" {
+				stack = stack[:len(stack)-1]
+				if f.value == "" {
+					f.value = "0"
+				}
+				top().cur.WriteString("(" + f.value + ")")
+			}
+		}
+	}
+	if len(stack) != 1 {
+		return "", false
+	}
+	stack[0].cur.WriteString(t[from:])
+	return stack[0].cur.String(), true
 }
 
 // avgLeft reports whether text, written for the copy, still calls AVG
