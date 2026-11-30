@@ -10,11 +10,13 @@ import (
 	"github.com/dbtrail/dbtrail/internal/status"
 )
 
-// gapInWindow reports whether a recorded capture-gap timestamp falls inside
-// (since, until] — the reconstruction window a baseline+delta replay covers.
-// Extracted so the boundary logic is unit-testable without a *sql.DB.
-func gapInWindow(gapAt, since, until time.Time) bool {
-	return gapAt.After(since) && !gapAt.After(until)
+// gapInWindow reports whether a recorded capture loss, which may have taken
+// events from lostFrom through gapAt, overlaps (since, until] — the
+// reconstruction window a baseline+delta replay covers. With lostFrom equal to
+// gapAt (a loss with no recorded start) it is the point rule: gapAt inside the
+// window. Extracted so the boundary logic is unit-testable without a *sql.DB.
+func gapInWindow(lostFrom, gapAt, since, until time.Time) bool {
+	return gapAt.After(since) && !lostFrom.After(until)
 }
 
 // CaptureGap describes what stream_state says about PERMANENT capture loss
@@ -34,6 +36,10 @@ type CaptureGap struct {
 	// Unevaluable is false.
 	At     time.Time
 	Detail string
+	// From is where the span the loss may have taken events from starts
+	// (status.StreamStateInfo.GapLossStart): the last change saved before the
+	// first loss on record. Equal to At when no start was recorded.
+	From time.Time
 	// Since/Until are the reconstruction window the gap was evaluated against.
 	Since, Until time.Time
 }
@@ -51,6 +57,10 @@ func (g *CaptureGap) Reason() string {
 	detail := g.Detail
 	if detail == "" {
 		detail = "no detail recorded"
+	}
+	if g.From.Before(g.At) {
+		return fmt.Sprintf("capture permanently lost events between %s and %s, which overlaps the reconstruction window %s — changes made in that span may be missing (%s), and no archive can refill them",
+			g.From.UTC().Format(time.RFC3339), g.At.UTC().Format(time.RFC3339), window, detail)
 	}
 	return fmt.Sprintf("stamped capture gap at %s falls inside the reconstruction window %s — the index permanently lost events after that point (%s), and no archive can refill them",
 		g.At.UTC().Format(time.RFC3339), window, detail)
@@ -92,11 +102,14 @@ func CaptureGapStatus(ctx context.Context, db *sql.DB, since, until time.Time) (
 	if !ss.GapLostAt.Valid {
 		return nil, nil
 	}
-	gapAt := ss.GapLostAt.Time
-	if !gapInWindow(gapAt, since, until) {
+	if ss.GapLostFromErr != nil {
+		return nil, fmt.Errorf("check stream_state capture gap: read gap_lost_from: %w", ss.GapLostFromErr)
+	}
+	gapAt, from := ss.GapLostAt.Time, ss.GapLossStart()
+	if !gapInWindow(from, gapAt, since, until) {
 		return nil, nil
 	}
-	return &CaptureGap{At: gapAt, Detail: ss.GapLostDetail.String, Since: since, Until: until}, nil
+	return &CaptureGap{At: gapAt, From: from, Detail: ss.GapLostDetail.String, Since: since, Until: until}, nil
 }
 
 // CheckCaptureGap consults stream_state.gap_lost_at/gap_lost_detail (#765) —
@@ -110,8 +123,11 @@ func CaptureGapStatus(ctx context.Context, db *sql.DB, since, until time.Time) (
 // an archive — so a reconstruction spanning it is silently incomplete
 // regardless of archive coverage.
 //
-// If gap_lost_at falls inside (since, until], the loss is in scope for this
-// reconstruction. The same verdict is returned when gap state is NOT EVALUABLE
+// If the span the loss may have taken events from, gap_lost_from through
+// gap_lost_at (gap_lost_at alone when no start was recorded), overlaps
+// (since, until], the loss is in scope for this reconstruction. A window
+// between two losses is refused too: the start is the first loss's and the
+// end the latest's, so this can over-refuse, never under-refuse. The same verdict is returned when gap state is NOT EVALUABLE
 // (a legacy index missing the gap_lost_* columns): the check would otherwise be
 // silently inert on exactly the un-migrated indexes it protects. Under strict
 // mode (allowGaps=false, the reconstruct default) this returns an error; under
@@ -141,7 +157,7 @@ func CheckCaptureGapStatus(ctx context.Context, db *sql.DB, schema, table string
 	if allowGaps {
 		slog.Warn("reconstruct: "+gap.Reason()+"; output may be incomplete, proceeding due to --allow-gaps",
 			"schema", schema, "table", table,
-			"gap_lost_at", gap.At.UTC().Format(time.RFC3339), "detail", gap.Detail,
+			"gap_lost_at", gap.At.UTC().Format(time.RFC3339), "gap_lost_from", gap.From.UTC().Format(time.RFC3339), "detail", gap.Detail,
 			"gap_evaluable", !gap.Unevaluable,
 			"window_since", since.UTC().Format(time.RFC3339), "window_until", until.UTC().Format(time.RFC3339))
 		return gap, nil

@@ -828,6 +828,12 @@ func EnsureSchema(db *sql.DB) error {
 	); err != nil {
 		return err
 	}
+	// gap_lost_from is where the first loss on record started (GapLostFromSQL).
+	if err := ensureColumn(db, "stream_state", "gap_lost_from",
+		`ALTER TABLE stream_state ADD COLUMN gap_lost_from DATETIME DEFAULT NULL COMMENT 'start of the span the losses on record may have taken events from: the last change saved before the first one; later losses never move it; a window overlapping gap_lost_from..gap_lost_at is incomplete' AFTER gap_acked_at`,
+	); err != nil {
+		return err
+	}
 	// source_health holds the latest source-side health snapshot a streaming
 	// daemon polls (#599): for PostgreSQL, replication-slot wal_status/lag and
 	// REPLICA IDENTITY coverage, with an embedded checked_at so the index-only

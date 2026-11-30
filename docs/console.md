@@ -2649,8 +2649,11 @@ per server as `source` in [`/api/capabilities`](#api), derived from
   slot; for MySQL, an unfillable binlog gap. The index is valid only up to that
   point and capture must be re-baselined to resume. Stopping the server
   acknowledges the record: the red badge goes away and the record stays, so a
-  snapshot update or a reconstruction whose window spans the loss is still
-  refused; a full snapshot taken after the loss is not affected. In its place
+  snapshot update or a reconstruction whose window overlaps the span the loss
+  may have taken changes from is still refused. That span runs from the last
+  change saved before the first loss (`gap_lost_from`) to when the latest loss
+  was noticed (`gap_lost_at`), so a time-travel point between those two is
+  refused too; a full snapshot taken after the loss is not affected. In its place
   the DBTrail station reads `changes lost, on record` in neutral colour (not
   the green `no gaps`), and a muted box says when the changes were lost, when
   that was acknowledged, and that updates of the copy and time travel that

@@ -457,9 +457,11 @@ The same `allow_gaps: false` default covers two further refusals, both of which
 as a `capture_gap:` entry in `warnings`, so a known-incomplete result is never
 returned as a clean one:
 
-- the stream recorded events **permanently lost at the source** inside the
-  window (`gap_lost_at`, shown as `GAP LOST` by
-  [`bintrail status`](rotation-and-status.md)) — no archive can refill those;
+- the stream recorded events **permanently lost at the source** in a span
+  that overlaps the window: from the last change saved before the first loss
+  (`gap_lost_from`) to when the latest loss was noticed (`gap_lost_at`, shown
+  as `GAP LOST` by [`bintrail status`](rotation-and-status.md)) — no archive
+  can refill those;
 - the index is too old to answer the question: its `stream_state` predates the
   gap-tracking columns, so a permanent loss cannot be ruled out. Migrating the
   index schema (any indexing or streaming command does it) enables the real

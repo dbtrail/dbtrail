@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/status"
@@ -146,5 +147,41 @@ func TestSaveSourceHealth(t *testing.T) {
 	}
 	if ws.String != "lost" {
 		t.Errorf("source_health not updated on the existing row: %q", ws.String)
+	}
+}
+
+// TestPersistSlotLostPG_retryKeepsTheStart: a lost slot is stamped again on
+// every supervisor retry. The loss starts at the last change the capture saved
+// before the slot was lost, and a retry moves the detection, never that start.
+func TestPersistSlotLostPG_retryKeepsTheStart(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := context.Background()
+	indexDB, _ := testutil.CreateTestDB(t)
+	if err := indexer.CreateIndexTables(ctx, indexDB, 4, false, nil); err != nil {
+		t.Fatalf("CreateIndexTables: %v", err)
+	}
+	logger := slog.New(slog.DiscardHandler)
+	testutil.MustExec(t, indexDB, `INSERT INTO stream_state (id, mode, flavor, server_id, binlog_position, binlog_file, last_event_time, last_checkpoint)
+		VALUES (1, 'gtid', 'postgres', 51, 999, '5/ABC', '2026-03-01 12:00:00', '2026-03-01 12:00:30')`)
+
+	persistSlotLostPG(indexDB, 51, "replication slot invalidated (wal_status=lost)", logger)
+	want := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	st, err := status.LoadStreamState(ctx, indexDB)
+	if err != nil || st == nil || !st.GapLostFrom.Valid || !st.GapLossStart().Equal(want) {
+		t.Fatalf("first stamp: start %v (%+v, %v), want %v", st.GapLostFrom, st, err, want)
+	}
+
+	// The retry: date the first detection in the past so a moved stamp shows.
+	testutil.MustExec(t, indexDB, `UPDATE stream_state SET gap_lost_at = '2026-03-01 13:00:00' WHERE id = 1`)
+	persistSlotLostPG(indexDB, 51, "replication slot invalidated (wal_status=lost)", logger)
+	st, err = status.LoadStreamState(ctx, indexDB)
+	if err != nil || st == nil {
+		t.Fatalf("LoadStreamState: %v", err)
+	}
+	if !st.GapLossStart().Equal(want) {
+		t.Errorf("a retry moved the start to %v, want it kept at %v", st.GapLossStart(), want)
+	}
+	if !st.GapLostAt.Time.After(time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("the retry must move the detection to now, got %v", st.GapLostAt.Time)
 	}
 }
