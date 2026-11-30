@@ -112,11 +112,11 @@ func TestCaptureGapStatus_recordedLosses(t *testing.T) {
 			// A refused read is not an absent table: the rows may hold losses
 			// the register no longer names. Not evaluable, even with a
 			// register that is clean for this window.
-			name:      "a refused read of the table (per-table grant) is not evaluable",
-			register:  day(-1), regDetail: "old stamp",
+			name:     "a refused read of the table (per-table grant) is not evaluable",
+			register: day(-1), regDetail: "old stamp",
 			lossesErr: &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"},
 			wantGap:   true, wantUnevaluable: true,
-			wantText:  []string{"NOT EVALUABLE", "may not read capture_losses"},
+			wantText: []string{"NOT EVALUABLE", "may not read capture_losses"},
 		},
 		{
 			name:      "no access to the database is not evaluable",
