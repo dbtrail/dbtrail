@@ -139,10 +139,58 @@ func TestAvgMacros_overflow_2920(t *testing.T) {
 	}
 }
 
-// #3388: an AVG of anything but a whole number is refused while the engine
+// #3388: an AVG of a DECIMAL is MySQL's. Every expected text was read from
+// MySQL 8.0.46 over the same values. A scale of 5 or 14 is cut and not
+// rounded: MySQL works the quotient out to the decimals it prints.
+func TestAvgMacros_decimal_3388(t *testing.T) {
+	f := newCopyFixture(t)
+	r := newTestRunner(t, testLimits())
+	cases := []struct{ values, typ, call, want, wantTyp string }{
+		{"1.23, 1.23, 1.24", "DECIMAL(10,2)", "_bintrail_avg", "1.233333", "DECIMAL(38,6)"},
+		{"1.23, 1.23, 1.24", "DECIMAL(10,2)", "_bintrail_avg_distinct", "1.235000", "DECIMAL(38,6)"},
+		{"0.01" + strings.Repeat(", 0", 31), "DECIMAL(10,2)", "_bintrail_avg", "0.000313", "DECIMAL(38,6)"},
+		{"-0.01" + strings.Repeat(", 0", 31), "DECIMAL(10,2)", "_bintrail_avg", "-0.000313", "DECIMAL(38,6)"},
+		{"-0.05, NULL", "DECIMAL(10,2)", "_bintrail_avg", "-0.050000", "DECIMAL(38,6)"},
+		{"0.1234, 0.1234, 0.1235", "DECIMAL(4,4)", "_bintrail_avg", "0.12343333", "DECIMAL(38,8)"},
+		{"1.00001, 1.00001, 1.00003", "DECIMAL(12,5)", "_bintrail_avg", "1.000016666", "DECIMAL(38,9)"},
+		{"-1.00001, -1.00001, -1.00003", "DECIMAL(12,5)", "_bintrail_avg", "-1.000016666", "DECIMAL(38,9)"},
+		{"1.000001, 1.000001, 1.000003", "DECIMAL(12,6)", "_bintrail_avg", "1.0000016667", "DECIMAL(38,10)"},
+		{"0.00000000000001, 0.00000000000001, 0.00000000000003", "DECIMAL(20,14)", "_bintrail_avg", "0.000000000000016666", "DECIMAL(38,18)"},
+		{"3, 4, 4", "DECIMAL(10,0)", "_bintrail_avg", "3.6667", "DECIMAL(38,4)"},
+		{"9999999999999999999999999999.99, 9999999999999999999999999999.98", "DECIMAL(30,2)", "_bintrail_avg", "9999999999999999999999999999.985000", "DECIMAL(38,6)"},
+		{"NULL, NULL", "DECIMAL(10,2)", "_bintrail_avg", "<nil>", "DECIMAL(38,6)"},
+		{"0.5, 0.25", "DOUBLE", "_bintrail_avg", "0.375", "DOUBLE"},
+		{"0.1, 0.2, 0.2", "DOUBLE", "_bintrail_avg_distinct", "0.15000000000000002", "DOUBLE"},
+		{"0.5, 0.25", "FLOAT", "_bintrail_avg", "0.375", "DOUBLE"},
+		{"NULL", "DOUBLE", "_bintrail_avg", "<nil>", "DOUBLE"},
+		{"1, 2, 4", "INTEGER", "_bintrail_avg_int", "2.3333", "DECIMAL(38,4)"},
+		{"1, 2, 2", "BIGINT", "_bintrail_avg_int_distinct", "1.5000", "DECIMAL(38,4)"},
+	}
+	var items []string
+	for i, c := range cases {
+		vals := strings.Split(c.values, ", ")
+		for j, v := range vals {
+			vals[j] = "(CAST(" + v + " AS " + c.typ + "))"
+		}
+		items = append(items, fmt.Sprintf("(SELECT %s(x) FROM (VALUES %s) v%d(x)) AS c%d", c.call, strings.Join(vals, ", "), i, i))
+	}
+	job := f.job("SELECT " + strings.Join(items, ", "))
+	job.Session = Session{MySQLClock: true}
+	res, err := r.Run(context.Background(), job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range cases {
+		if got := fmt.Sprint(res.Rows[0][i]); got != c.want || res.Columns[i].Type != c.wantTyp {
+			t.Errorf("%s of %s as %s = %s, %s; want %s, %s", c.call, c.values, c.typ, got, res.Columns[i].Type, c.want, c.wantTyp)
+		}
+	}
+}
+
+// #3388: an AVG the copy does not average is refused while the engine
 // prepares the statement, so with no row to average too, and never rounded.
 // BOOLEAN and the HUGEINT the engine sums whole numbers as are averaged.
-func TestAvgMacros_notWhole_3388(t *testing.T) {
+func TestAvgMacros_refused_3388(t *testing.T) {
 	f := newCopyFixture(t)
 	r := newTestRunner(t, testLimits())
 	run := func(stmt string) (Result, error) {
@@ -150,33 +198,31 @@ func TestAvgMacros_notWhole_3388(t *testing.T) {
 		job.Session = Session{MySQLClock: true}
 		return r.Run(context.Background(), job)
 	}
-	for _, stmt := range []string{
-		"SELECT _bintrail_avg(CAST(0.4 AS DECIMAL(10,2)))",
-		"SELECT _bintrail_avg_distinct(CAST(0.4 AS DECIMAL(10,2)))",
-		"SELECT _bintrail_avg(CAST(3 AS DECIMAL(10,0)))",
-		"SELECT _bintrail_avg(CAST(1 AS DOUBLE))",
-		"SELECT _bintrail_avg_distinct(CAST(1 AS FLOAT))",
-		"SELECT _bintrail_avg(status) FROM shop.orders",
-		"SELECT _bintrail_avg(DATE '2026-01-01')",
-		"SELECT _bintrail_avg_distinct(DATE '2026-01-01')",
-		"SELECT _bintrail_avg(id * 1.5) FROM shop.orders",
-		"SELECT _bintrail_avg(id / 2) FROM shop.orders",
-		"SELECT _bintrail_avg(CASE WHEN id > 1 THEN 0.5 END) FROM shop.orders",
-		"SELECT round(100 * _bintrail_avg(x), 2) FROM (SELECT sum(CAST(id AS DECIMAL(10,2))) AS x FROM shop.orders) b",
-		"SELECT id FROM shop.orders GROUP BY id HAVING _bintrail_avg(id * 0.5) > 1",
-		"SELECT _bintrail_avg(x) FROM (SELECT CAST(id AS DOUBLE) AS x FROM shop.orders) b WHERE false",
-		"SELECT _bintrail_avg(x) FROM (SELECT CAST(id AS DECIMAL(5,2)) AS x FROM shop.orders WHERE false) b",
+	for _, c := range []struct{ stmt, want string }{
+		{"SELECT _bintrail_avg(status) FROM shop.orders", avgRefusalType},
+		{"SELECT _bintrail_avg_distinct(status) FROM shop.orders WHERE false", avgRefusalType},
+		{"SELECT _bintrail_avg(DATE '2026-01-01')", avgRefusalType},
+		{"SELECT _bintrail_avg_distinct(DATE '2026-01-01')", avgRefusalType},
+		{"SELECT _bintrail_avg(CAST(0.1 AS DECIMAL(20,15)))", AvgRefusalDigits},
+		{"SELECT _bintrail_avg(x) FROM (SELECT CAST(id AS DECIMAL(38,20)) AS x FROM shop.orders) b WHERE false", AvgRefusalDigits},
+		{"SELECT _bintrail_avg(CAST(90000000000000000000000000000000.00 AS DECIMAL(38,2)))", AvgRefusalDigits},
+		{"SELECT _bintrail_avg_int(CAST(0.4 AS DECIMAL(10,2)))", avgRefusalType},
+		{"SELECT _bintrail_avg_int_distinct(CAST(1 AS FLOAT))", avgRefusalType},
+		{"SELECT _bintrail_avg_int(id / 2) FROM shop.orders WHERE false", avgRefusalType},
+		{"SELECT _bintrail_avg_int(x) FROM (SELECT CAST(id AS DECIMAL(5,2)) AS x FROM shop.orders WHERE false) b", avgRefusalType},
+		{"SELECT id FROM shop.orders GROUP BY id HAVING _bintrail_avg_int(id * 0.5) > 1", avgRefusalType},
 	} {
-		res, err := run(stmt)
+		res, err := run(c.stmt)
 		if err == nil {
-			t.Errorf("%s: answered %v, want refused", stmt, res.Rows)
-		} else if !strings.Contains(err.Error(), AvgRefusal) {
-			t.Errorf("%s: refused with %v, want %q", stmt, err, AvgRefusal)
+			t.Errorf("%s: answered %v, want refused", c.stmt, res.Rows)
+		} else if !strings.Contains(err.Error(), c.want) || !strings.HasPrefix(c.want, AvgRefusal) {
+			t.Errorf("%s: refused with %v, want %q", c.stmt, err, c.want)
 		}
 	}
 	for _, c := range []struct{ stmt, want string }{
-		{"SELECT _bintrail_avg(id), _bintrail_avg(id * 2), _bintrail_avg(id > 1), _bintrail_avg_distinct(id > 1) FROM shop.orders", "[[1.5000 3.0000 0.5000 0.5000]]"},
-		{"SELECT _bintrail_avg(x), _bintrail_avg_distinct(n) FROM (SELECT sum(id) AS x, count(*) AS n FROM shop.orders GROUP BY id) b", "[[1.5000 1.0000]]"},
+		{"SELECT _bintrail_avg(id), _bintrail_avg_int(id * 2), _bintrail_avg(id > 1), _bintrail_avg_int_distinct(id > 1) FROM shop.orders", "[[1.5000 3.0000 0.5000 0.5000]]"},
+		{"SELECT _bintrail_avg(x), _bintrail_avg_int_distinct(n) FROM (SELECT sum(id) AS x, count(*) AS n FROM shop.orders GROUP BY id) b", "[[1.5000 1.0000]]"},
+		{"SELECT id, round(100 * _bintrail_avg(id * 0.25), 2) FROM shop.orders GROUP BY id HAVING _bintrail_avg(id * 0.5) > 0.5 ORDER BY _bintrail_avg(id * 1.5)", "[[2 50.00]]"},
 	} {
 		res, err := run(c.stmt)
 		if err != nil {

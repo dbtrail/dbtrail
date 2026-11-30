@@ -6,7 +6,7 @@ package sqlsandbox
 // with more than 14 decimals, or a sum of more than 33 digits.
 const (
 	AvgRefusal       = "the copy cannot average this as MySQL does"
-	avgRefusalType   = AvgRefusal + ": the type of an AVG's argument"
+	avgRefusalType   = AvgRefusal + ": its argument is of a type the copy does not average"
 	AvgRefusalDigits = AvgRefusal + ": the argument of an AVG has more than 14 decimals, or its sum more than 33 digits"
 )
 
