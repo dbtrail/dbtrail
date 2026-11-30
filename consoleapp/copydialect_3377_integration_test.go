@@ -180,9 +180,10 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	}
 
 	// The connection the hint names answers both, with the buckets the rows
-	// fall in.
+	// fall in, in the copy's own SQL: there a DECIMAL divided by a count is a
+	// DOUBLE, so the average of one bucket is 15 and not MySQL's 15.00.
 	got := scanRows(t, only, tplyticsQ04Copy)
-	wantQ04 := "2026-11-29T06:00:00Z|2|30.00|15.00;2026-11-29T06:30:00Z|1|30.00|30.00;2026-11-29T07:00:00Z|1|15.50|15.50"
+	wantQ04 := "2026-11-29T06:00:00Z|2|30.00|15;2026-11-29T06:30:00Z|1|30.00|30;2026-11-29T07:00:00Z|1|15.50|15.5"
 	if got != wantQ04 {
 		t.Errorf("Q04 as %s@copy = %s, want %s", ent.ID, got, wantQ04)
 	}
