@@ -727,8 +727,8 @@ func (h *Handler) copyDialectHint(qstr string) func(*mysql.Result, error) (*mysq
 		if call == "::" {
 			what = "holds a :: cast, a construct"
 		}
-		msg := me.Message + " (DBTrail: this connection is routed, so this statement ran on MySQL as MySQL SQL. It " + what +
-			" of the copy's SQL, DuckDB, that MySQL does not have built in. To run SQL written for the copy, connect as " + server + "@copy with the port's password)"
+		msg := me.Message + " (DBTrail: this connection is routed, so the source database ran this statement as its own SQL. It " + what +
+			" of the copy's SQL, DuckDB, that the source does not have built in. To run SQL written for the copy, connect as " + server + "@copy with the port's password)"
 		return res, &mysql.MyError{Code: me.Code, Message: msg, State: me.State}
 	}
 }
