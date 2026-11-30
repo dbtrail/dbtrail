@@ -1473,7 +1473,9 @@ listener, its own workers, its own memory.
   answers instead).
 
   These carry another type than on PostgreSQL, with the same value:
-  - `date_part` is a `bigint` (PostgreSQL: `double precision`);
+  - `extract` of a whole field (`year`, `month`, `day`...) is a `numeric` as
+    on PostgreSQL, announced as a `numeric(38,0)` where PostgreSQL announces
+    no precision; `date_part` is a `bigint` (PostgreSQL: `double precision`);
   - a `NULL` alone in the select list is an `integer` (PostgreSQL: `text`);
   - a `date` less a `date` is a `bigint` (PostgreSQL: `integer`);
   - a `smallint` with a number (`s + 1`) stays a `smallint` (PostgreSQL:

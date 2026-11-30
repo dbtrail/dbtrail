@@ -106,9 +106,6 @@ func tySame() []tyList {
 func tyStatements() []string {
 	v := tyVals
 	return []string{
-		// extract of a whole field is the port's own macro, PostgreSQL's
-		// numeric, since #3276: it was in tyDifferent.
-		`SELECT extract(year FROM d) FROM ` + v + ` ORDER BY id`,
 		`SELECT * FROM (SELECT sum(i) AS total, sum(b) AS wide, count(*) AS n FROM ` + v + `) q`,
 		`SELECT total + 1, total FROM (SELECT sum(i) AS total FROM ` + v + `) q`,
 		`WITH c AS (SELECT id % 2 AS g, sum(s) AS small, sum(i) AS total FROM ` + v + ` GROUP BY 1) SELECT g, small, total FROM c ORDER BY g`,
@@ -206,6 +203,7 @@ func tyDifferent() []tyOther {
 	return []tyOther{
 		{`SELECT d - e FROM ` + v + ` ORDER BY id`, 0, 23, 20, "a date less a date is a bigint on the copy"},
 		{`SELECT s + 1 FROM ` + v + ` ORDER BY id`, 0, 23, 21, "a smallint with a literal stays a smallint on the copy"},
+		{`SELECT extract(year FROM d) FROM ` + v + ` ORDER BY id`, 0, 1700, 1700, "extract of a whole field is a numeric on both sides (the port's own macro since #3276), announced as numeric(38,0) by the copy and with no modifier by PostgreSQL"},
 		{`SELECT date_part('year', d) FROM ` + v + ` ORDER BY id`, 0, 701, 20, "date_part is a bigint on the copy; not converted, for the same reason"},
 		{`SELECT NULL`, 0, 25, 23, "a lone NULL is an integer on the copy"},
 		{`SELECT sum(l) FROM (SELECT length(t) AS l FROM ` + v + `) x`, 0, 20, 1700, "the sum of a name the statement defines: its type is not read"},
