@@ -10,8 +10,8 @@
 # generic Linux build, with its own folder, data directory, system account,
 # port and service (dbtrail-history). It never reads or changes a MySQL this
 # machine already runs, nor its configuration files, and it never installs a
-# MySQL package from apt. The DBTrail programs themselves never start or
-# manage it: this script puts it in place and systemd runs it.
+# MySQL or MariaDB package from apt or dnf. The DBTrail programs themselves
+# never start or manage it: this script puts it in place and systemd runs it.
 #
 # Run it again at any time: a re-run keeps the history, the passwords and the
 # login, installs the newest release of DBTrail, and moves the history store
@@ -28,7 +28,9 @@
 #                    but on the command line ps and sudo's log show it.
 #   DBTRAIL_ROOT     for tests only: a folder that stands in for /.
 #
-# Supported here: Ubuntu 22.04 and 24.04, Debian 12; amd64 and arm64.
+# Supported here: Ubuntu 22.04 and 24.04, Debian 12 and Amazon Linux 2023;
+# amd64 and arm64. RHEL, Rocky Linux and AlmaLinux are refused: their C++
+# library is older than the one DBTrail's programs are built against.
 
 set -eu
 
@@ -50,6 +52,8 @@ MYD_SHA_noble_amd64=824c3c78e9bd5311a906a383d7596ff70363e32413df44fe7c58fd8914e5
 MYD_SHA_noble_arm64=7b6585df47316e375fee88c115ddbad1d876004fc57a860b6949acbef5a393d6
 MYD_SHA_bookworm_amd64=9120840af0fe40172fb10ea5edbed4a303f54194049c880744f92eb55a877c6c
 MYD_SHA_bookworm_arm64=c0839b1cfbc543c0851e82978abba57dcd2c2ce83aa2dc6a792b2fd0f13e3532
+MYD_SHA_el9_amd64=94f1bb8ed69a8aef16d59476600401dfe8b8a272b31ca733e714768dc25eb77b
+MYD_SHA_el9_arm64=5defd3dd37f13c9e9e05538b20247cfdfa0f47fae9b52dcd0de08084790b44e6
 
 RELEASE_API="https://api.github.com/repos/dbtrail/dbtrail/releases/latest"
 RELEASES="https://github.com/dbtrail/dbtrail/releases/download"
@@ -195,6 +199,89 @@ hs_wait() {
   return 1
 }
 
+# store_needed: this run sets up or keeps the history store, so its libraries
+# are needed.
+store_needed() {
+  [ -f "$HS_STATE" ] && return 0
+  [ -z "$BYO" ] && [ -z "$existing" ]
+}
+
+# system_debs installs from apt what is missing, and nothing else.
+system_debs() {
+  export DEBIAN_FRONTEND=noninteractive
+  # Ubuntu's needrestart would restart, after apt, every service that maps
+  # a library apt upgraded: the user's MySQL or PostgreSQL among them.
+  NEEDRESTART_SUSPEND=1
+  export NEEDRESTART_SUSPEND
+  # Where /etc/mysql/my.cnf points before any package is installed: it is put
+  # back if a package moves it (keep_mysql_config, after the last one).
+  [ -e "$R/etc/mysql/my.cnf" ] && MYCNF_BEFORE=$(readlink -f "$R/etc/mysql/my.cnf")
+  logged apt-get update -q || die "apt-get update failed."
+  pkgs="ca-certificates xz-utils libnuma1"
+  if store_needed; then
+    if installable libaio1t64; then pkgs="$pkgs libaio1t64"; else pkgs="$pkgs libaio1"; fi
+  fi
+  if [ "$FOR" = mysql ]; then
+    if installable libglib2.0-0t64; then pkgs="$pkgs libglib2.0-0t64"; else pkgs="$pkgs libglib2.0-0"; fi
+    # mydumper 1.0.3-1 carries its MySQL client library inside. libmariadb3
+    # is never installed: it brings mariadb-common, which moves
+    # /etc/mysql/my.cnf to MariaDB's file, and a MySQL already on this
+    # machine then starts without its own configuration.
+    pkgs="$pkgs libatomic1 libpcre2-8-0 zstd"
+    if installable libpcre3; then pkgs="$pkgs libpcre3"; fi
+  fi
+  # shellcheck disable=SC2086
+  # --no-upgrade: only what is missing; a library already here is left at its
+  # version, so nothing that maps it changes under a running service.
+  logged apt-get install -y -q --no-install-recommends --no-upgrade $pkgs || die "installing $pkgs failed."
+  note "$pkgs"
+}
+
+# my_cnf_sum prints a sum of /etc/my.cnf and /etc/my.cnf.d, the files a MySQL
+# or MariaDB installed with dnf reads.
+my_cnf_sum() {
+  { ls -A "$R/etc/my.cnf.d"; cat "$R/etc/my.cnf" "$R"/etc/my.cnf.d/*; } 2>/dev/null | cksum
+}
+
+# system_rpms installs from dnf what is missing, and nothing else. dnf has no
+# --no-upgrade: asked for a package already here, it moves it to its newest
+# version (on RHEL 9, openssl takes openssl-libs with it). So a package
+# already here is not asked for, and dnf's plan is read before it runs: a
+# plan that would upgrade, downgrade or remove anything, or that brings a
+# MySQL or MariaDB package (mariadb-connector-c brings the /etc/my.cnf a
+# MariaDB already here reads), installs nothing. dnf restarts no service.
+system_rpms() {
+  MYCNF_BEFORE=$(my_cnf_sum)
+  pkgs="ca-certificates xz tar"
+  if store_needed; then pkgs="$pkgs libaio numactl-libs"; fi
+  # mydumper's libraries (its MySQL client library is inside it).
+  if [ "$FOR" = mysql ]; then pkgs="$pkgs glib2 pcre2"; fi
+  need=""
+  for p in $pkgs; do
+    rpm -q "$p" >/dev/null 2>&1 || need="$need $p"
+  done
+  need=${need# }
+  if [ -z "$need" ]; then
+    note "nothing to install: $pkgs are already here"
+    return 0
+  fi
+  # shellcheck disable=SC2086
+  plan=$(dnf install --assumeno --setopt=install_weak_deps=False $need 2>&1 < /dev/null) || true
+  printf '\n$ dnf install --assumeno %s\n%s\n' "$need" "$plan" >> "$LOG"
+  # The plan's headings (Installing:, Upgrading:, Removing:, ...) end with a
+  # colon; the packages are the lines that start with a space. A package that
+  # takes the place of one already here is listed under Installing:, with a
+  # "replacing" line below it: the one replaced is removed.
+  bad=$(printf '%s\n' "$plan" | sed '/^Transaction Summary/,$d' | grep -E '^[A-Z][A-Za-z ]*:$|^ +replacing ' | grep -Ev '^Installing( dependencies)?:$' || true)
+  db=$(printf '%s\n' "$plan" | sed '/^Transaction Summary/,$d' | grep -Ei '^ [^ ]*(mysql|mariadb|percona)' || true)
+  if [ -n "$bad" ] || [ -n "$db" ]; then
+    die "to install $need, dnf would also change packages already on this machine, or bring in others that could change the settings of a server this machine runs, so nothing was installed (dnf's plan is in $LOG). Install $need yourself, then re-run."
+  fi
+  # shellcheck disable=SC2086
+  logged dnf install -y -q --setopt=install_weak_deps=False $need || die "installing $need failed."
+  note "$need"
+}
+
 main() {
   printf '\n  %sDBTrail%s\n  %s%s%s\n  %sinstalling as services of this machine%s\n\n' "$B" "$RST" "$DIM" "$PROMISE" "$RST" "$DIM" "$RST"
 
@@ -205,9 +292,19 @@ main() {
   [ -d "$R/run/systemd/system" ] || die "this machine does not run systemd, which starts DBTrail's services. The Docker installation works here instead: $( [ "$FOR" = postgres ] && printf '%s' "$START_PG" || printf '%s' "$START_PAGE")"
   ID=""; VERSION_ID=""; VERSION_CODENAME=""
   [ -r "$R/etc/os-release" ] && . "$R/etc/os-release"
+  docker_page=$( [ "$FOR" = postgres ] && printf '%s' "$START_PG" || printf '%s' "$START_PAGE")
+  # PKG is the kind of package the system installs; BUILD names its mydumper.
   case "$ID $VERSION_ID" in
-    "ubuntu 22.04"|"ubuntu 24.04"|"debian 12") ;;
-    *) die "this installer supports Ubuntu 22.04 and 24.04 and Debian 12, and this machine is ${PRETTY_NAME:-not one of them}. The Docker installation works on any Linux: $( [ "$FOR" = postgres ] && printf '%s' "$START_PG" || printf '%s' "$START_PAGE")" ;;
+    "ubuntu 22.04"|"ubuntu 24.04") PKG=deb; BUILD=$VERSION_CODENAME; SYS=Ubuntu ;;
+    "debian 12") PKG=deb; BUILD=$VERSION_CODENAME; SYS=Debian ;;
+    # mydumper publishes no build for Amazon Linux: its el9 build runs there.
+    "amzn 2023") PKG=rpm; BUILD=el9; SYS="Amazon Linux" ;;
+    # DBTrail's programs need glibc 2.34 and the C++ library of GCC 12
+    # (GLIBCXX_3.4.30). Version 8 of these systems has glibc 2.28, and
+    # version 9 the C++ library of GCC 11, so they would not start there.
+    "rhel "[89]*|"rocky "[89]*|"almalinux "[89]*)
+      die "DBTrail's programs need a newer C++ library than ${PRETTY_NAME:-this system} has, so they would not start here, and nothing was installed. The Docker installation works on it: $docker_page" ;;
+    *) die "this installer supports Ubuntu 22.04 and 24.04, Debian 12 and Amazon Linux 2023, and this machine is ${PRETTY_NAME:-not one of them}. The Docker installation works on any Linux: $docker_page" ;;
   esac
   case "$(uname -m)" in
     x86_64|amd64) ARCH=amd64; HS_FILE=$HS_FILE_AMD64; HS_SHA=$HS_SHA_AMD64 ;;
@@ -216,8 +313,8 @@ main() {
   esac
   if [ "$FOR" = mysql ]; then
     # The first copy of a MySQL needs mydumper; said before anything is installed.
-    eval "MYD_SHA=\${MYD_SHA_${VERSION_CODENAME:-none}_${ARCH}:-}"
-    [ -n "$MYD_SHA" ] || die "there is no mydumper build for ${VERSION_CODENAME:-this system} on $ARCH, which the first copy of a MySQL needs, so nothing was installed. The Docker installation carries one: $START_PAGE"
+    eval "MYD_SHA=\${MYD_SHA_${BUILD:-none}_${ARCH}:-}"
+    [ -n "$MYD_SHA" ] || die "there is no mydumper build for ${BUILD:-this system} on $ARCH, which the first copy of a MySQL needs, so nothing was installed. The Docker installation carries one: $START_PAGE"
   fi
   command -v curl >/dev/null 2>&1 || die "curl is needed to download DBTrail."
   # Something else on 8090 (DBTrail in Docker, say) would answer the check
@@ -263,48 +360,36 @@ main() {
   note "version $VERSION"
 
   # ── 3. the packages this needs from the system ────────────────────────
-  step "Installing what DBTrail needs from $( [ "$ID" = debian ] && printf Debian || printf Ubuntu)"
-  export DEBIAN_FRONTEND=noninteractive
-  # Ubuntu's needrestart would restart, after apt, every service that maps
-  # a library apt upgraded: the user's MySQL or PostgreSQL among them.
-  NEEDRESTART_SUSPEND=1
-  export NEEDRESTART_SUSPEND
-  # Where /etc/mysql/my.cnf points before any package is installed: it is put
-  # back if a package moves it (keep_mysql_config, after the last one).
+  step "Installing what DBTrail needs from $SYS"
   MYCNF_BEFORE=""
-  [ -e "$R/etc/mysql/my.cnf" ] && MYCNF_BEFORE=$(readlink -f "$R/etc/mysql/my.cnf")
-  logged apt-get update -q || die "apt-get update failed."
-  pkgs="ca-certificates xz-utils libnuma1"
-  if [ -z "$BYO" ] && [ -z "$existing" ] || [ -f "$HS_STATE" ]; then
-    if installable libaio1t64; then pkgs="$pkgs libaio1t64"; else pkgs="$pkgs libaio1"; fi
+  if [ "$PKG" = rpm ]; then
+    system_rpms
+  else
+    system_debs
   fi
-  if [ "$FOR" = mysql ]; then
-    if installable libglib2.0-0t64; then pkgs="$pkgs libglib2.0-0t64"; else pkgs="$pkgs libglib2.0-0"; fi
-    # mydumper 1.0.3-1 carries its MySQL client library inside. libmariadb3
-    # is never installed: it brings mariadb-common, which moves
-    # /etc/mysql/my.cnf to MariaDB's file, and a MySQL already on this
-    # machine then starts without its own configuration.
-    pkgs="$pkgs libatomic1 libpcre2-8-0 zstd"
-    if installable libpcre3; then pkgs="$pkgs libpcre3"; fi
-  fi
-  # shellcheck disable=SC2086
-  # --no-upgrade: only what is missing; a library already here is left at its
-  # version, so nothing that maps it changes under a running service.
-  logged apt-get install -y -q --no-install-recommends --no-upgrade $pkgs || die "installing $pkgs failed."
-  note "$pkgs"
 
   WORK=$(mktemp -d "$R/var/tmp/dbtrail-install.XXXXXX") || die "could not make a work folder."
   trap 'rm -rf "$WORK"' EXIT
 
   # ── 4. DBTrail ────────────────────────────────────────────────────────
   step "Installing DBTrail $VERSION"
-  deb="bintrail-console_${VERSION}_linux_${ARCH}.deb"
+  if [ "$PKG" = rpm ]; then
+    pkg="bintrail-console_${VERSION}_linux_${ARCH}.rpm"
+  else
+    pkg="bintrail-console_${VERSION}_linux_${ARCH}.deb"
+  fi
   fetch "$RELEASES/$REF/checksums.txt" "$WORK/checksums.txt" || die "could not download $RELEASES/$REF/checksums.txt (is $REF a release?)"
-  fetch "$RELEASES/$REF/$deb" "$WORK/$deb" || die "could not download $RELEASES/$REF/$deb"
-  want=$(awk -v f="$deb" '$2 == f { print $1 }' "$WORK/checksums.txt")
-  [ -n "$want" ] || die "the release's checksums.txt does not list $deb, so it is not installed."
-  [ "$(sha_of "$WORK/$deb")" = "$want" ] || die "$deb does not match the release's checksums.txt, so it is not installed."
-  logged apt-get install -y -q "$WORK/$deb" || die "installing $deb failed."
+  fetch "$RELEASES/$REF/$pkg" "$WORK/$pkg" || die "could not download $RELEASES/$REF/$pkg"
+  want=$(awk -v f="$pkg" '$2 == f { print $1 }' "$WORK/checksums.txt")
+  [ -n "$want" ] || die "the release's checksums.txt does not list $pkg, so it is not installed."
+  [ "$(sha_of "$WORK/$pkg")" = "$want" ] || die "$pkg does not match the release's checksums.txt, so it is not installed."
+  if [ "$PKG" = deb ]; then
+    logged apt-get install -y -q "$WORK/$pkg" || die "installing $pkg failed."
+  elif [ "$(rpm -q --qf '%{VERSION}' bintrail-console 2>/dev/null)" != "$VERSION" ]; then
+    # rpm, not dnf: the package needs only ca-certificates, so nothing has to
+    # be resolved, and no other package is brought in or upgraded with it.
+    logged rpm -U --oldpackage --replacepkgs "$WORK/$pkg" || die "installing $pkg failed."
+  fi
   [ -f "$ENVF" ] || die "the package did not leave its settings file at $ENVF."
   note "bintrail-console $VERSION, checked against the release's checksums.txt"
 
@@ -522,6 +607,16 @@ history_store() {
     moved=1
   fi
   logged systemctl daemon-reload || true
+  # SELinux stays as it is. Files unpacked here take the label of the folder
+  # they were unpacked in; restorecon gives the history store's own folders
+  # the labels the system's policy names for them (its programs bin_t and
+  # lib_t, its data var_lib_t), and touches nothing else. systemd then runs
+  # it as any service started from /opt.
+  if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled && command -v restorecon >/dev/null 2>&1; then
+    for d in "$HS_OPT" "$HS_ETC" "$HS_DATA"; do
+      [ ! -e "$d" ] || logged restorecon -R "$d" || warn "restorecon could not label $d (details in $LOG)."
+    done
+  fi
 
   if [ -z "$installed" ]; then
     # A first start: an empty data directory of its own, initialised with
@@ -608,6 +703,12 @@ history_store() {
 # installer ran, if a package it installed moved it: the configuration of a
 # MySQL this machine already runs is never changed.
 keep_mysql_config() {
+  if [ "$PKG" = rpm ]; then
+    # No package this installer asks dnf for writes /etc/my.cnf (the plan
+    # is refused before); this says so if one ever did.
+    [ "$(my_cnf_sum)" = "$MYCNF_BEFORE" ] && return 0
+    die "a package changed another program's configuration on this machine (/etc/my.cnf or /etc/my.cnf.d). bintrail-console was not started. The packages installed are in $LOG."
+  fi
   [ -n "$MYCNF_BEFORE" ] || return 0
   now=$(readlink -f "$R/etc/mysql/my.cnf" 2>/dev/null || true)
   [ "$now" = "$MYCNF_BEFORE" ] && return 0
@@ -638,10 +739,19 @@ mydumper_install() {
     fi
   fi
   sha=$MYD_SHA
-  f="mydumper_${MYD_VERSION}.${VERSION_CODENAME}_${ARCH}.deb"
+  if [ "$PKG" = rpm ]; then
+    f="mydumper-${MYD_VERSION}.${BUILD}.$( [ "$ARCH" = arm64 ] && printf aarch64 || printf x86_64).rpm"
+  else
+    f="mydumper_${MYD_VERSION}.${BUILD}_${ARCH}.deb"
+  fi
   fetch "https://github.com/mydumper/mydumper/releases/download/v${MYD_VERSION}/$f" "$WORK/$f" || die "could not download $f"
   [ "$(sha_of "$WORK/$f")" = "$sha" ] || die "$f is not the file this installer pins, so it is not installed."
-  logged dpkg -i "$WORK/$f" || die "installing $f failed."
+  if [ "$PKG" = rpm ]; then
+    # Its one dependency, pcre2, was checked in step 3: rpm resolves nothing.
+    logged rpm -U --oldpackage --replacepkgs "$WORK/$f" || die "installing $f failed."
+  else
+    logged dpkg -i "$WORK/$f" || die "installing $f failed."
+  fi
   missing=$(ldd "$R/usr/bin/mydumper" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
   [ -z "$missing" ] || die "mydumper cannot run: this machine has no ${missing% }."
   note "mydumper $MYD_VERSION"

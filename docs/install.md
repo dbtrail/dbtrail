@@ -17,7 +17,7 @@ it, and that is what matters once it runs unattended.
 | Path | For production? | What it brings | What is left to you |
 |---|---|---|---|
 | [Docker Compose](#docker-compose-the-bundled-default) | Yes | Capture, the web interface, an index MySQL, mydumper for full reads, restart after a crash, a health check | Back up the index volumes and watch their disk. Re-download the compose file on every upgrade |
-| [Linux server, without Docker](#install-on-a-linux-server-without-docker) | Yes | Capture, the web interface, the history store (a MySQL 8.4 of its own), mydumper, systemd services that start at boot and restart after a crash | Back up the history store's folder and watch its disk. Ubuntu 22.04/24.04 and Debian 12 only |
+| [Linux server, without Docker](#install-on-a-linux-server-without-docker) | Yes | Capture, the web interface, the history store (a MySQL 8.4 of its own), mydumper, systemd services that start at boot and restart after a crash | Back up the history store's folder and watch its disk. Ubuntu 22.04/24.04, Debian 12 and Amazon Linux 2023 only |
 | [Amazon ECS](./ecs.md) | Yes | The `bintrail-console` image as one Fargate task: capture, the web interface, mydumper, a health check | An index MySQL (RDS), EFS for the saved state, a load balancer |
 | [Docker image](#docker-image-without-compose) | Yes | The binaries. The `bintrail-console` image also carries mydumper; the `bintrail` image does not | An index MySQL, a volume for the state, a restart policy |
 | [Linux packages](#linux-packages) | Yes | The binaries and their license texts. The `bintrail-console` package also brings a systemd service that starts at boot and restarts after a crash | An index MySQL, mydumper ([how to get it](./dump-and-baseline.md#getting-mydumper)). On releases up to 0.102.0, the service unit too ([deployment.md](./deployment.md#5-deployment-options) has one) |
@@ -222,25 +222,30 @@ For PostgreSQL servers:
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo DBTRAIL_FOR=postgres sh
 ```
 
-It runs on **Ubuntu 22.04 and 24.04 and Debian 12**, amd64 and arm64, with
-systemd. The variables go after `sudo`: it drops the ones written before it.
-On Ubuntu 22.04 arm64 the MySQL installation is refused, because there is no
-mydumper build for it (the first copy of a MySQL needs one); the PostgreSQL
-installation works there.
+It runs on **Ubuntu 22.04 and 24.04, Debian 12 and Amazon Linux 2023**, amd64
+and arm64, with systemd. The variables go after `sudo`: it drops the ones
+written before it. On Ubuntu 22.04 arm64 the MySQL installation is refused,
+because there is no mydumper build for it (the first copy of a MySQL needs
+one); the PostgreSQL installation works there.
 
 What it does, in order, and what it prints for each step:
 
 1. Checks the machine: root, systemd, the system and the architecture.
-2. Installs from apt the few system libraries the services need (and, for
-   MySQL servers, the ones mydumper needs). The output of apt and of the
-   packages goes to `/var/log/dbtrail-install.log`, not to the screen.
+2. Installs from apt (dnf on Amazon Linux) the few system libraries the
+   services need (and, for MySQL servers, the ones mydumper needs), and only
+   the ones missing: a library already on the machine keeps its version. On
+   Amazon Linux it reads dnf's plan first, and installs nothing if dnf would
+   upgrade or remove a package already there, or bring in a MySQL or MariaDB
+   package. The output of apt, dnf and the packages goes to
+   `/var/log/dbtrail-install.log`, not to the screen.
 3. Downloads the `bintrail-console` package of the newest release (or the one
-   `DBTRAIL_REF=v0.154.1` names), checks it against the release's
-   `checksums.txt`, and installs it.
+   `DBTRAIL_REF=v0.154.1` names), the `.deb` or the `.rpm`, checks it against
+   the release's `checksums.txt`, and installs it.
 4. Sets up the **history store** (below) and writes its address in
    `/etc/bintrail/bintrail-console.env`.
 5. For MySQL servers, installs mydumper 1.0.3-1 (the build the Docker image
-   carries), unless a mydumper 0.18.1 or newer is already on the machine.
+   carries; on Amazon Linux, mydumper's build for RHEL 9, which runs there),
+   unless a mydumper 0.18.1 or newer is already on the machine.
 6. Starts `bintrail-console` and waits until the web interface answers. Then it
    prints the five next steps, as commands to paste (`sudo dbtrail server add`,
    `sudo dbtrail snapshot run`, `sudo dbtrail port status`), with the browser
@@ -261,13 +266,14 @@ machine:
 
 | | |
 |---|---|
-| Programs | `/opt/dbtrail-history/<version>`, and `current` pointing at the one that runs. Oracle's generic Linux build, downloaded and checked against the SHA-256 the installer pins. Nothing comes from apt, so a `mysql-server` package or a MySQL you run is never upgraded or replaced |
+| Programs | `/opt/dbtrail-history/<version>`, and `current` pointing at the one that runs. Oracle's generic Linux build, downloaded and checked against the SHA-256 the installer pins. Nothing comes from apt or dnf, so a `mysql-server` package or a MySQL you run is never upgraded or replaced |
 | Data | `/var/lib/dbtrail-history`, a folder of its own. The installer only ever initialises it empty; a folder there it has no record of is refused, never written over. To keep it on a disk of its own, mount the disk there before the first run and delete the empty `lost+found` the disk comes with, which would count as a file there |
 | Options | `/etc/dbtrail-history/my.cnf`, passed with `--defaults-file` as the first option of every call, so `/etc/mysql/my.cnf`, `/etc/my.cnf` and `~/.my.cnf` are never read |
 | Network | `127.0.0.1` only, on the first free port from 3316, with no X protocol port (MySQL 8.4 otherwise opens 33060 on every interface) |
 | Account | `dbtrail-history`, a system account that cannot log in |
 | Service | `dbtrail-history.service`. `bintrail-console` starts after it (a drop-in, `/etc/systemd/system/bintrail-console.service.d/history-store.conf`) |
 | Passwords | Generated (48 hex characters) at the first start: the administrator's in `/etc/dbtrail-history/client.cnf`, DBTrail's in `/etc/bintrail/bintrail-console.env`. Both `0600` root, from the moment they are created |
+| SELinux | Left as it is, enforcing or not. Where it is on, the installer runs `restorecon` on the history store's own folders, so they carry the labels the system's policy gives them, and systemd runs it like any other service started from `/opt`. It changes no policy, no port label and no setting. `firewalld` is not touched either: nothing listens beyond `127.0.0.1` |
 | Memory | The buffer pool is a quarter of the machine's memory, at most 32G, and the 128 MB default under about 1 GB (the rule `bintrail doctor` uses). Under 4 GB the server's statistics tables (`performance_schema`) are off, which leaves a few hundred MB more to DBTrail |
 
 ```sh
@@ -291,8 +297,8 @@ logical copy with its `mysqldump` and the `client.cnf` login.
 
 The installer can be run again at any time, as is. A re-run:
 
-- installs the newest release of `bintrail-console` (`apt` upgrades it, and
-  the package restarts the services that were running);
+- installs the newest release of `bintrail-console` (`apt` or `rpm` upgrades
+  it, and the package restarts the services that were running);
 - keeps the history store, its data, its port and both passwords. If the
   settings file lost its `BINTRAIL_INDEX_DSN` line (a purge of the package),
   DBTrail's account on the history store gets a new password and the line is
@@ -335,7 +341,7 @@ later finds it (the history, the servers you added, the login):
 
 ```sh
 sudo systemctl disable --now bintrail-console bintrail-router bintrail-pg-router dbtrail-history
-sudo apt-get remove bintrail-console
+sudo apt-get remove bintrail-console      # on Amazon Linux: sudo rpm -e bintrail-console
 sudo rm -rf /opt/dbtrail-history
 sudo rm -f /etc/systemd/system/dbtrail-history.service /etc/systemd/system/bintrail-console.service.d/history-store.conf
 sudo systemctl daemon-reload
@@ -355,13 +361,20 @@ sudo rm -rf /var/lib/dbtrail-history /etc/dbtrail-history /var/lib/bintrail
 sudo userdel dbtrail-history
 ```
 
+On Amazon Linux, `rpm -e` keeps the settings files, so the first line there is
+`sudo rm -rf /etc/bintrail /etc/dbtrail` instead.
+
 mydumper, if the installer put it there, stays: `sudo apt-get purge mydumper`
-removes it.
+(on Amazon Linux, `sudo rpm -e mydumper`) removes it.
 
 ### What it does not do yet
 
-- Red Hat, Rocky, Alma, Amazon Linux and other systems: the installer says so
-  and points at the Docker installation.
+- Red Hat Enterprise Linux, Rocky Linux and AlmaLinux, 8 and 9: the installer
+  refuses them before installing anything and points at the Docker
+  installation. DBTrail's programs are built against the C++ library of GCC
+  12, and these systems carry an older one (GCC 11 on version 9), so the
+  programs would not start there.
+- Other systems: the installer says so and points at the Docker installation.
 - Disk: the history store's programs take about 380 MB on amd64 and about
   970 MB on arm64 (Oracle publishes no smaller build for arm64; its download
   is about 820 MB, against about 80 MB on amd64). Its data folder starts at

@@ -69,6 +69,68 @@ echo "dpkg $*" >> "$STUB_LOG"
 echo "needrestart=${NEEDRESTART_SUSPEND:-unset} for dpkg $1" >> "$STUB_LOG"
 exit 0
 `,
+	// rpm keeps what is installed as one file per package under the stand-in
+	// root, so a re-run sees what the first run installed. STUB_RPM_HAVE
+	// names what the system came with.
+	"rpm": `#!/bin/sh
+echo "rpm $*" >> "$STUB_LOG"
+db="$DBTRAIL_ROOT/var/lib/rpm-stub"; mkdir -p "$db"
+for p in $STUB_RPM_HAVE; do [ -e "$db/$p" ] || : > "$db/$p"; done
+for a in "$@"; do last=$a; done
+case "$1" in
+  -q) [ -e "$db/$last" ] || { echo "package $last is not installed"; exit 1; }
+      [ "$2" = --qf ] && cat "$db/$last"
+      exit 0 ;;
+  -U) case "${last##*/}" in
+        bintrail-console_*.rpm)
+          v=${last##*/bintrail-console_}; printf '%s' "${v%%_linux*}" > "$db/bintrail-console"
+          if [ ! -e "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env" ]; then
+            mkdir -p "$DBTRAIL_ROOT/etc/bintrail"
+            install -m 0600 "$ENV_TEMPLATE" "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env"
+          fi ;;
+        mydumper-*.rpm)
+          : > "$db/mydumper"
+          mkdir -p "$DBTRAIL_ROOT/usr/bin"
+          echo "echo 'mydumper v1.0.3-1, built against MySQL 8.0.39'" > "$DBTRAIL_ROOT/usr/bin/mydumper"
+          chmod 0755 "$DBTRAIL_ROOT/usr/bin/mydumper" ;;
+      esac ;;
+esac
+exit 0
+`,
+	// dnf --assumeno prints a plan in dnf's own layout: the packages asked
+	// for under Installing:, then whatever STUB_DNF_PLAN adds. dnf install
+	// -y records them as installed, and with STUB_DNF_WRITES_MYCNF writes
+	// /etc/my.cnf, as mariadb-connector-c-config would.
+	"dnf": `#!/bin/sh
+echo "dnf $*" >> "$STUB_LOG"
+case " $* " in
+  *" --assumeno "*)
+    echo "Dependencies resolved."
+    echo "================================================================"
+    echo " Package          Arch     Version      Repository     Size"
+    echo "================================================================"
+    echo "Installing:"
+    for a in "$@"; do case "$a" in install|-*) ;; *) echo " $a    x86_64   1.0-1    baseos    10 k" ;; esac; done
+    [ -z "$STUB_DNF_PLAN" ] || printf '%b\n' "$STUB_DNF_PLAN"
+    echo ""
+    echo "Transaction Summary"
+    echo "================================================================"
+    echo "Install  2 Packages"
+    echo "Operation aborted."
+    exit 1 ;;
+esac
+db="$DBTRAIL_ROOT/var/lib/rpm-stub"; mkdir -p "$db"
+for a in "$@"; do case "$a" in install|-*) ;; *) : > "$db/$a" ;; esac; done
+[ -z "$STUB_DNF_WRITES_MYCNF" ] || echo "# written by a package" >> "$DBTRAIL_ROOT/etc/my.cnf"
+exit 0
+`,
+	"selinuxenabled": `#!/bin/sh
+[ -n "$STUB_SELINUX" ]
+`,
+	"restorecon": `#!/bin/sh
+echo "restorecon $*" >> "$STUB_LOG"
+exit 0
+`,
 	"systemctl": `#!/bin/sh
 echo "systemctl $*" >> "$STUB_LOG"
 [ "$1" = is-active ] && { [ -n "$STUB_ACTIVE" ]; exit $?; }
@@ -127,8 +189,9 @@ done
 echo "curl $url" >> "$STUB_LOG"
 case "$url" in
   https://api.github.com/repos/dbtrail/dbtrail/releases/latest) printf '%s' "$STUB_RELEASE_BODY" ;;
-  */checksums.txt) for a in amd64 arm64; do printf '%s  bintrail-console_0.130.0_linux_%s.deb\n' "$STUB_SHA_PKG" "$a"; done > "$out" ;;
+  */checksums.txt) for a in amd64 arm64; do for k in deb rpm; do printf '%s  bintrail-console_0.130.0_linux_%s.%s\n' "$STUB_SHA_PKG" "$a" "$k"; done; done > "$out" ;;
   *.deb) echo deb > "$out" ;;
+  *.rpm) echo rpm > "$out" ;;
   *.tar.xz) [ -n "$STUB_HS_DOWNLOAD_FAIL" ] && exit 22; cp "$HS_TARBALL" "$out" ;;
   */api/healthz) [ -n "$STUB_NOT_HEALTHY" ] && exit 7; exit 0 ;;
   *) exit 22 ;;
@@ -705,7 +768,7 @@ func TestServerInstaller_aWrongDownloadIsRefused(t *testing.T) {
 	// that differs from it stops before apt-get installs it.
 	repo, _ := filepath.Abs(filepath.Join("..", ".."))
 	s, _ := os.ReadFile(filepath.Join(repo, "install-server.sh"))
-	if !strings.Contains(string(s), `[ "$(sha_of "$WORK/$deb")" = "$want" ] || die`) {
+	if !strings.Contains(string(s), `[ "$(sha_of "$WORK/$pkg")" = "$want" ] || die`) {
 		t.Errorf("the package is not checked against checksums.txt")
 	}
 }
@@ -1064,5 +1127,220 @@ func TestServerInstaller_checksTheMydumperTheServicesRun(t *testing.T) {
 	r := mustInstall(t, root)
 	if strings.Contains(r.calls, "dpkg -i") || !strings.Contains(r.out, "mydumper 1.0.4 is already here, and is kept") {
 		t.Errorf("the mydumper in /usr/local/bin was not the one checked:\n%s", r.out)
+	}
+}
+
+// newAL2023Root is a fresh Amazon Linux 2023 with SELinux on, with the
+// packages a stock image has.
+func newAL2023Root(t *testing.T) string {
+	t.Helper()
+	root := newServerRoot(t)
+	putFile(t, filepath.Join(root, "etc/os-release"), "NAME=\"Amazon Linux\"\nVERSION=\"2023\"\nID=\"amzn\"\nID_LIKE=\"fedora\"\nVERSION_ID=\"2023\"\nPRETTY_NAME=\"Amazon Linux 2023.9.20251117\"\n")
+	return root
+}
+
+// alEnv is what an Amazon Linux 2023 machine of ARCH (x86_64 or aarch64)
+// answers: the pinned downloads, the packages a stock image has, SELinux on.
+func alEnv(t *testing.T, arch string, extra ...string) []string {
+	t.Helper()
+	hs, myd := pinned(t, "HS_SHA_AMD64"), pinned(t, "MYD_SHA_el9_amd64")
+	if arch == "aarch64" {
+		hs, myd = pinned(t, "HS_SHA_ARM64"), pinned(t, "MYD_SHA_el9_arm64")
+	}
+	return append([]string{
+		"STUB_ARCH=" + arch, "STUB_SHA_HS=" + hs, "STUB_SHA_MYD=" + myd,
+		"STUB_RPM_HAVE=ca-certificates xz tar glib2", "STUB_SELINUX=1",
+	}, extra...)
+}
+
+// Amazon Linux 2023: the .rpm of the release, checked against its
+// checksums.txt and installed with rpm; mydumper's el9 build; from dnf only
+// the packages missing; SELinux labels on the history store's own folders
+// only; nothing of apt.
+func TestServerInstaller_amazonLinuxInstallsFromRPMs(t *testing.T) {
+	for _, c := range []struct{ arch, deb, rpm string }{{"x86_64", "amd64", "x86_64"}, {"aarch64", "arm64", "aarch64"}} {
+		t.Run(c.arch, func(t *testing.T) {
+			root := newAL2023Root(t)
+			r := mustInstall(t, root, alEnv(t, c.arch)...)
+			for _, want := range []string{
+				"curl https://github.com/dbtrail/dbtrail/releases/download/v0.130.0/bintrail-console_0.130.0_linux_" + c.deb + ".rpm",
+				"rpm -U --oldpackage --replacepkgs " + root + "/var/tmp/",
+				"curl https://github.com/mydumper/mydumper/releases/download/v1.0.3-1/mydumper-1.0.3-1.el9." + c.rpm + ".rpm",
+				// Only what the image lacks: glib2 is there, so it is not asked for.
+				"dnf install --assumeno --setopt=install_weak_deps=False libaio numactl-libs pcre2\n",
+				"dnf install -y -q --setopt=install_weak_deps=False libaio numactl-libs pcre2\n",
+			} {
+				if !strings.Contains(r.calls, want) {
+					t.Errorf("no %q in:\n%s", want, r.calls)
+				}
+			}
+			if !strings.Contains(r.calls, "/mydumper-1.0.3-1.el9."+c.rpm+".rpm\n") || !strings.Contains(r.calls, "_linux_"+c.deb+".rpm\n") {
+				t.Errorf("rpm did not install both packages:\n%s", r.calls)
+			}
+			if strings.Contains(r.calls, "apt-get") || strings.Contains(r.calls, "dpkg") || strings.Contains(r.calls, "update-alternatives") {
+				t.Errorf("apt on Amazon Linux:\n%s", r.calls)
+			}
+			if !strings.Contains(r.out, "Installing what DBTrail needs from Amazon Linux") {
+				t.Errorf("the step does not name the system:\n%s", r.out)
+			}
+			// restorecon on the history store's folders, and on nothing else.
+			n := 0
+			for _, line := range strings.Split(r.calls, "\n") {
+				if !strings.HasPrefix(line, "restorecon ") {
+					continue
+				}
+				n++
+				ok := false
+				for _, d := range []string{"/opt/dbtrail-history", "/etc/dbtrail-history", "/var/lib/dbtrail-history"} {
+					ok = ok || line == "restorecon -R "+root+d
+				}
+				if !ok {
+					t.Errorf("restorecon on a folder that is not the history store's: %s", line)
+				}
+			}
+			if n < 2 {
+				t.Errorf("the history store's folders were not labelled:\n%s", r.calls)
+			}
+			for _, h := range sentenceHits(t, r.out, append([]string{root}, serviceNames...)...) {
+				t.Errorf("banned in a sentence the installer prints: %s", h)
+			}
+
+			// A re-run: nothing from dnf, the same package not installed again,
+			// the history, its passwords and its port kept.
+			env1 := r.file(t, "etc/bintrail/bintrail-console.env")
+			client1 := r.file(t, "etc/dbtrail-history/client.cnf")
+			again := mustInstall(t, root, alEnv(t, c.arch)...)
+			if strings.Contains(again.calls, "dnf ") || strings.Contains(again.calls, "rpm -U") || strings.Contains(again.calls, "--initialize") {
+				t.Errorf("a re-run installed or initialised something again:\n%s", again.calls)
+			}
+			if again.file(t, "etc/bintrail/bintrail-console.env") != env1 || again.file(t, "etc/dbtrail-history/client.cnf") != client1 {
+				t.Errorf("a re-run changed a password or the port")
+			}
+			if !strings.Contains(again.out, "already set up: version 8.4.9 on 127.0.0.1:3316, history kept") {
+				t.Errorf("a re-run does not say the history was kept:\n%s", again.out)
+			}
+		})
+	}
+	// Without SELinux, no restorecon.
+	if r := mustInstall(t, newAL2023Root(t), alEnv(t, "x86_64", "STUB_SELINUX=")...); strings.Contains(r.calls, "restorecon") {
+		t.Errorf("restorecon without SELinux:\n%s", r.calls)
+	}
+	// What this installer never does to SELinux or the firewall.
+	s, _ := os.ReadFile(filepath.Join("..", "..", "install-server.sh"))
+	for _, never := range []string{"setenforce", "setsebool", "semanage", "semodule", "firewall-cmd"} {
+		if strings.Contains(string(s), never) {
+			t.Errorf("install-server.sh calls %s", never)
+		}
+	}
+}
+
+// RHEL, Rocky Linux and AlmaLinux 8 and 9 are refused before anything is
+// installed, for MySQL and PostgreSQL servers alike, with the reason: their
+// C++ library is older than the one DBTrail's programs need.
+func TestServerInstaller_rhelFamilyIsRefusedFirst(t *testing.T) {
+	for _, osr := range []string{
+		"ID=\"rhel\"\nVERSION_ID=\"9.8\"\nPRETTY_NAME=\"Red Hat Enterprise Linux 9.8 (Plow)\"\n",
+		"ID=\"rocky\"\nVERSION_ID=\"9.9\"\nPRETTY_NAME=\"Rocky Linux 9.9 (Blue Onyx)\"\n",
+		"ID=\"almalinux\"\nVERSION_ID=\"9.9\"\nPRETTY_NAME=\"AlmaLinux 9.9 (Moss Jungle Cat)\"\n",
+		"ID=\"rhel\"\nVERSION_ID=\"8.10\"\nPRETTY_NAME=\"Red Hat Enterprise Linux 8.10 (Ootpa)\"\n",
+		"ID=\"rocky\"\nVERSION_ID=\"8.10\"\nPRETTY_NAME=\"Rocky Linux 8.10 (Green Obsidian)\"\n",
+	} {
+		pretty := regexp.MustCompile(`PRETTY_NAME="([^"]+)"`).FindStringSubmatch(osr)[1]
+		for _, env := range [][]string{nil, {"DBTRAIL_FOR=postgres"}} {
+			root := newServerRoot(t)
+			putFile(t, filepath.Join(root, "etc/os-release"), osr)
+			r := installServer(t, root, env...)
+			if !r.failed || !strings.Contains(r.out, "need a newer C++ library than "+pretty+" has, so they would not start here, and nothing was installed") {
+				t.Errorf("%s %v: not refused with the reason:\n%s", pretty, env, r.out)
+			}
+			if strings.Contains(r.calls, "dnf") || strings.Contains(r.calls, "rpm ") || strings.Contains(r.calls, "curl https://github.com") {
+				t.Errorf("%s %v: the refusal came after something was installed:\n%s", pretty, env, r.calls)
+			}
+			if len(env) > 0 {
+				if !strings.Contains(r.out, pgStartPage) || otherDatabaseRE.MatchString(r.out) {
+					t.Errorf("%s: the refusal for PostgreSQL does not point at its page, or names another database:\n%s", pretty, r.out)
+				}
+			}
+		}
+	}
+}
+
+// dnf has no --no-upgrade, so its plan is read first: one that would
+// upgrade, downgrade or remove a package already here, or bring in a MySQL or
+// MariaDB package, installs nothing. A plan that only adds packages goes on.
+func TestServerInstaller_aDnfPlanThatChangesThisMachineIsRefused(t *testing.T) {
+	for _, c := range []struct {
+		name, plan string
+		refused    bool
+	}{
+		{"an upgrade", `Upgrading:\n openssl-libs     x86_64   1:3.5.9-1.el9_9   baseos   2.3 M`, true},
+		{"a removal", `Removing:\n libaio-compat    x86_64   1.0-1    @System   10 k`, true},
+		{"a downgrade", `Downgrading:\n glib2    x86_64   2.68.4-1    baseos   2.7 M`, true},
+		{"a MariaDB package", `Installing dependencies:\n mariadb-connector-c-config\n                  noarch   3.2.6-2.el9_8   appstream   14 k`, true},
+		{"a MySQL package", `Installing dependencies:\n mysql8.4-common    x86_64   8.4.6-1   amazonlinux   80 k`, true},
+		{"a package that replaces one", `Installing dependencies:\n libxcrypt-compat    x86_64   4.4.33-7   amazonlinux   92 k\n     replacing  libxcrypt.x86_64 4.4.33-6`, true},
+		{"only new libraries", `Installing dependencies:\n libffi    x86_64   3.4.2-8.el9   baseos   40 k`, false},
+	} {
+		for _, env := range [][]string{nil, {"DBTRAIL_FOR=postgres"}} {
+			t.Run(c.name+strings.Join(env, ""), func(t *testing.T) {
+				r := installServer(t, newAL2023Root(t), alEnv(t, "x86_64", append(env, "STUB_DNF_PLAN="+c.plan)...)...)
+				installed := strings.Contains(r.calls, "dnf install -y") || strings.Contains(r.calls, "rpm -U")
+				if !c.refused {
+					if r.failed || !installed {
+						t.Errorf("a plan that only adds packages was refused:\n%s", r.out)
+					}
+					return
+				}
+				if !r.failed || !strings.Contains(r.out, "dnf would also change packages already on this machine") {
+					t.Errorf("not refused:\n%s", r.out)
+				}
+				if installed {
+					t.Errorf("the refusal came after something was installed:\n%s", r.calls)
+				}
+				if len(env) > 0 && otherDatabaseRE.MatchString(strings.ReplaceAll(r.out, r.root, "")) {
+					t.Errorf("the refusal for PostgreSQL names another database:\n%s", r.out)
+				}
+			})
+		}
+	}
+}
+
+// /etc/my.cnf and /etc/my.cnf.d are what a MySQL or MariaDB installed with
+// dnf reads: a package that changed them stops the install before DBTrail
+// starts, and says so.
+func TestServerInstaller_aChangedMyCnfOnAmazonLinuxIsSaid(t *testing.T) {
+	root := newAL2023Root(t)
+	putFile(t, filepath.Join(root, "etc/my.cnf"), "[mysqld]\ndatadir=/var/lib/mysql\n")
+	putFile(t, filepath.Join(root, "etc/my.cnf.d/server.cnf"), "[mysqld]\n")
+	r := installServer(t, root, alEnv(t, "x86_64", "STUB_DNF_WRITES_MYCNF=1")...)
+	if !r.failed || !strings.Contains(r.out, "a package changed another program's configuration on this machine (/etc/my.cnf or /etc/my.cnf.d)") {
+		t.Errorf("a changed /etc/my.cnf was not said:\n%s", r.out)
+	}
+	if regexp.MustCompile(`systemctl (enable|start|restart) bintrail-console`).MatchString(r.calls) {
+		t.Errorf("DBTrail was started after /etc/my.cnf changed:\n%s", r.calls)
+	}
+	// Untouched, the same machine installs.
+	root = newAL2023Root(t)
+	putFile(t, filepath.Join(root, "etc/my.cnf"), "[mysqld]\ndatadir=/var/lib/mysql\n")
+	mustInstall(t, root, alEnv(t, "x86_64")...)
+}
+
+// For PostgreSQL servers on Amazon Linux: no mydumper and none of its
+// libraries, and no line names another database.
+func TestServerInstaller_amazonLinuxForPostgres(t *testing.T) {
+	root := newAL2023Root(t)
+	for _, run := range []string{"first", "re-run"} {
+		r := mustInstall(t, root, alEnv(t, "aarch64", "DBTRAIL_FOR=postgres", "STUB_RPM_HAVE=ca-certificates xz tar")...)
+		if strings.Contains(r.calls, "mydumper") || strings.Contains(r.calls, "glib2") || strings.Contains(r.calls, "pcre2") {
+			t.Errorf("%s: mydumper or its libraries for PostgreSQL servers:\n%s", run, r.calls)
+		}
+		for _, line := range strings.Split(r.out, "\n") {
+			if otherDatabaseRE.MatchString(strings.ReplaceAll(line, root, "")) {
+				t.Errorf("%s: names another database: %q", run, line)
+			}
+		}
+		for _, h := range sentenceHits(t, r.out, append([]string{root}, serviceNames...)...) {
+			t.Errorf("%s: banned in a sentence the installer prints: %s", run, h)
+		}
 	}
 }
