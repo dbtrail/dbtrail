@@ -243,17 +243,16 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	// What the forwarding account may not read is never the copy's to
 	// answer: MySQL parses before it checks a privilege, so its refusal of
 	// the copy's SQL says nothing of one, and the copy asks the source. The
-	// same for what is no table of the copy the source can be asked about.
+	// change history (events) is TestIntegrationCopyDialectHistory's: this
+	// copy has none.
 	for _, stmt := range []string{
 		// MySQL refuses the literal before it checks the privilege (1525):
 		// only the copy's own question to the source keeps these off it.
 		"SELECT time_bucket(to_seconds(60), d, TIMESTAMP '1970-01-01') AS p, COUNT(*), SUM(id) FROM secret GROUP BY 1",
 		"SELECT time_bucket(to_seconds(60), o.o_entry_d, TIMESTAMP '1970-01-01') AS p, SUM(s.id) FROM orders o JOIN secret s ON s.id = o.o_id GROUP BY 1",
-		"SELECT time_bucket(to_seconds(60), event_timestamp, TIMESTAMP '1970-01-01') AS p, COUNT(*) FROM events GROUP BY 1",
 		// MySQL refuses the privilege (1142): never the copy's.
 		"SELECT date_trunc('day', d) AS p, COUNT(*) FROM secret GROUP BY 1",
 		"SELECT o.o_id, s.id FROM orders o JOIN secret s ON s.id = o.o_id WHERE strftime(o.o_entry_d, '%Y') = '2026'",
-		"SELECT date_trunc('day', event_timestamp) AS p, COUNT(*) FROM events GROUP BY 1",
 	} {
 		rows, err := routed.Query(stmt)
 		if err == nil {

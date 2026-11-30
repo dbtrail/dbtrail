@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -240,8 +241,10 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 				if len(r.forwarded) != 0 {
 					t.Errorf("forwarded %v as well", r.forwarded)
 				}
-				if f.gotStmt != tc.stmt || !f.gotSess.HeavyOnCopy {
-					t.Errorf("the copy ran %q (heavy %v), want the statement as written, as an expensive one", f.gotStmt, f.gotSess.HeavyOnCopy)
+				// As a connection to the copy alone runs it: the text as
+				// written, none of the routed checks of MySQL's meaning.
+				if f.gotStmt != tc.stmt || f.gotSess.StrictStar || f.gotSess.HeavyOnCopy || f.gotSess.Types != nil || f.gotSess.JoinOrderByShape || f.gotSess.ImpliedInFilters {
+					t.Errorf("the copy ran %q under %+v, want the statement as written, as on a connection to the copy alone", f.gotStmt, f.gotSess)
 				}
 				// No EXPLAIN vouched for the privileges: the copy is to ask.
 				if f.gotCanRead == nil {
@@ -321,5 +324,69 @@ func TestRouter_copyDialectAsksTheSourceForPrivileges(t *testing.T) {
 	}
 	if f.calls != 1 || f.gotCanRead != nil {
 		t.Errorf("an expensive statement (copy calls %d) was given the privilege check", f.calls)
+	}
+}
+
+// #3377: a statement in the copy's SQL runs as a connection to the copy
+// alone runs it. None of the translations from MySQL's SQL the routing
+// ladder makes for the copy (LIKE as ILIKE where the server asks for it, AVG
+// as MySQL's) is applied to it, and a date and time column whose digits
+// MySQL would declare cannot be told is answered all the same: MySQL
+// declares no columns for what it could not plan. An expensive statement in
+// MySQL's SQL keeps both.
+func TestRouter_copyDialectRunsAsOnTheCopyAlone(t *testing.T) {
+	refused := fmt.Errorf("explain: %w", &mysql.MyError{Code: 1305, State: "42000", Message: "FUNCTION db.date_trunc does not exist"})
+	at := time.Date(2026, 11, 29, 6, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name, stmt string
+		router     fakeRouter
+		wantSide   string // "copy", or "mysql" for a forward
+		wantText   bool   // the copy ran the client's text as written
+	}{
+		{"LIKE in the copy's SQL", "SELECT date_trunc('day', d) AS p, count(*) FROM t WHERE a LIKE 'x%' GROUP BY 1", fakeRouter{decideErr: refused}, "copy", true},
+		{"AVG in the copy's SQL", "SELECT date_trunc('day', d) AS p, avg(n) FROM t GROUP BY 1", fakeRouter{decideErr: refused}, "copy", true},
+		{"an expensive statement in MySQL's SQL", "SELECT d AS p, count(*) FROM t WHERE a LIKE 'x%' GROUP BY 1", fakeRouter{toCopy: true, reason: "expensive"}, "mysql", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := c.router
+			f := &fakeFreeSQL{res: oneCell("p", "TIMESTAMP", at), updatedAt: time.Now()}
+			h := routingHandler(t, &r, f, time.Minute)
+			h.routerCfg.LikeIgnoresCase = true
+			res, err := h.HandleQuery(c.stmt)
+			if err != nil {
+				t.Fatalf("HandleQuery: %v", err)
+			}
+			if f.calls != 1 {
+				t.Fatalf("copy calls %d, want 1", f.calls)
+			}
+			if (f.gotStmt == c.stmt) != c.wantText {
+				t.Errorf("the copy ran %q; as written: %v", f.gotStmt, c.wantText)
+			}
+			side := "copy"
+			if len(r.forwarded) > 0 {
+				side = "mysql"
+			}
+			if side != c.wantSide {
+				t.Errorf("answered by %s (forwarded %v), want %s", side, r.forwarded, c.wantSide)
+			}
+			if side == "copy" && (res == nil || res.Resultset == nil || len(res.Resultset.RowDatas) != 1) {
+				t.Errorf("the copy's date and time answer did not reach the client: %+v", res)
+			}
+		})
+	}
+}
+
+// The question to the source has the statement's own time limit, as its
+// EXPLAIN does: a source that does not answer in time (a table waiting on
+// a metadata lock under an ALTER) refuses the copy, it does not wait on.
+func TestRouter_copyDialectPrivilegeCheckEndsWithTheStatement(t *testing.T) {
+	r := &fakeRouter{forwardWaits: true, stmtErr: context.DeadlineExceeded}
+	h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := h.sourceCanRead(ctx, []sqlsandbox.TableRef{{Schema: "shop", Name: "orders"}})
+	if err == nil || time.Since(start) > 5*time.Second {
+		t.Errorf("sourceCanRead past its deadline: %v after %v, want a refusal at the deadline", err, time.Since(start))
 	}
 }

@@ -3616,10 +3616,25 @@ expensive `SELECT`'s `EXPLAIN` already needs. MySQL reads the SQL before it
 checks a privilege, so its refusal of the copy's SQL says nothing about
 them. Before the copy answers, the port asks the source whether the
 forwarding account may read every column of every table the statement
-reads. A statement that may read what it does not name (a table function, a
-catalog listing), or that reads anything that is no table of the copy (such
-as `events`), is not answered this way. A function of the client's own of
-that name that MySQL can plan stays MySQL's.
+reads, with a statement that reads no row of it. That question has the same
+time limit as the `EXPLAIN`, and when it runs out the copy does not answer.
+Each name is taken as the copy will read it. A name with a schema is that
+schema's table. A name without one is the table of the schema in use
+(`USE`), and only when the copy has that schema and it holds a table of that
+name. Otherwise the copy would read something else, such as its `events`
+view, which is the change history of every table, so the statement is not
+answered this way. That covers a connection with no schema in use and one
+after `USE information_schema`. The same goes for a statement that may read
+what it does not name (a table function, a catalog listing) and one that
+reads anything that is no table of the copy (`events`, the copy's own
+catalog views). A function of the client's own of that name that MySQL can
+plan stays MySQL's.
+
+The copy runs such a statement as it runs it on a `<server>@copy`
+connection, and its answer is the one that connection gets. The text goes
+as written, with none of the translations the port makes for a statement in
+MySQL's SQL (`LIKE` read without case, `AVG` with MySQL's digits), and its
+date and time columns are printed as the copy prints them.
 
 When the copy cannot take it (one of those checks, a session time zone other
 than UTC together with a construct the copy computes otherwise, a table not

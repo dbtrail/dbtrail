@@ -529,6 +529,12 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		},
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
+			if h.heavy.dialect != "" {
+				// Written in the copy's SQL (#3377): run as a connection to
+				// the copy alone runs it, with none of the translations
+				// from MySQL's SQL (copyAlone in runFreeSQLRouted).
+				return h.runFreeSQLRouted(currentDB, qstr, nil, false, false, toFile, false, reason, unchangedWithin)
+			}
 			text, err := copyText(qstr, h.copyOpts())
 			if err != nil {
 				return nil, err
@@ -1041,7 +1047,10 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// before (heavy.go): the veto stands, and the copy is held to every
 	// refusal.
 	h.heavy.on = ops.text && h.sessionInUTC()
-	if h.heavy.relaxed != "" && !h.heavy.on {
+	// Not for a statement in the copy's SQL (#3377): it runs as on a
+	// connection to the copy alone, whose answer under any zone is the one
+	// it gets here.
+	if h.heavy.relaxed != "" && !h.heavy.on && h.heavy.dialect == "" {
 		return ops.forward(RouteReasonVeto, "veto: "+h.heavy.relaxed+"; the session's time zone is not UTC")
 	}
 	res, err := ops.runCopy(d.Reason, unchangedWithin)
@@ -1491,7 +1500,12 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 			}
 		}()
 	}
-	if h.router == nil {
+	// copyAlone: the statement runs as on a connection to the copy alone.
+	// So does one a routed connection sends the copy because it is written
+	// in the copy's SQL (#3377, copyDialectUnplanned): MySQL could not plan
+	// it, and its answer is to be the one <server>@copy gets.
+	copyAlone := h.router == nil || h.heavy.dialect != ""
+	if copyAlone {
 		// Where the copy answers alone there is no MySQL to send a
 		// statement written for MySQL to: one the copy would answer
 		// differently, without an error, is refused with what to write
@@ -1509,7 +1523,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	defer cancel()
 	stmt, schema := rewriteForDuckDB(qstr, schema)
 	showRewritten := stmt != qstr
-	if h.router == nil && !showRewritten {
+	if copyAlone && !showRewritten {
 		// The port without routing reads MySQL's names as the routing
 		// ladder does (readrouter.ForCopy): backtick-quoted names in double
 		// quotes, STRAIGHT_JOIN as the join it means, and the written join order
@@ -1529,7 +1543,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 			}
 		}
 	}
-	if h.router == nil {
+	if copyAlone {
 		// What the copy is about to run still holds MySQL's LIMIT offset,
 		// count: not rewritten above, or sent as written. The copy only
 		// fails on it, in its own words; this says how to write it.
@@ -1566,10 +1580,10 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// and the refusal is the caller's to forward (#2111).
 	// Asked of the connection, not of the reason text: a routing connection
 	// only ever gets here from the ladder.
-	sess.StrictStar = h.router != nil
+	sess.StrictStar = !copyAlone
 	// An expensive statement sent as text, decided by the routing ladder
 	// (heavy.go).
-	sess.HeavyOnCopy = h.router != nil && h.heavy.on
+	sess.HeavyOnCopy = !copyAlone && h.heavy.on
 	sess.Types = types
 	// The client wrote STRAIGHT_JOIN, which qstr no longer holds (copyText
 	// rewrote it): the copy makes the joins in the order written, as MySQL.
@@ -1585,11 +1599,11 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// STRAIGHT_JOIN over tables listed with commas, a STRAIGHT_JOIN mixed
 	// with other joins), never reordered by shape. A port without routing
 	// runs as it always did.
-	sess.JoinOrderByShape = h.router != nil && !keepJoinOrder && !straightJoin
+	sess.JoinOrderByShape = !copyAlone && !keepJoinOrder && !straightJoin
 	// And the filter an OR implies (sqlsandbox's ImpliedInFilters), added
 	// to the text the copy runs after the router has decided to send it
 	// there: what the router counted and decided is the statement's own.
-	sess.ImpliedInFilters = h.router != nil
+	sess.ImpliedInFilters = !copyAlone
 	sess.UnchangedWithin = unchangedWithin
 	sess.ResultToFile = toFile
 	sess.BinaryResult = toFile && binary // what it bounds is the file's
