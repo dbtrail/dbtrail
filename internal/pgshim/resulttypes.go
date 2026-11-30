@@ -42,11 +42,12 @@ import (
 // GROUP BY, in HAVING and in ORDER BY then stays the same expression to the
 // engine. No name is given to anything: a column keeps the heading it had.
 //
-// extract, date_part and a lone NULL, which the engine types otherwise than
-// PostgreSQL too, are not in the table: the type PostgreSQL gives them is
-// not a narrower whole number, and a value of it read again inside the
-// engine (cast to text, divided, handed to a function) can answer otherwise
-// or be refused. docs/postgres.md lists them.
+// extract (whose whole fields the port writes as a macro of its own in
+// rewriteRounds, PostgreSQL's numeric), date_part and a lone NULL, which the
+// engine types otherwise than PostgreSQL too, are not in the table: the type
+// PostgreSQL gives them is not a narrower whole number, and a value of it
+// read again inside the engine (cast to text, divided, handed to a function)
+// can answer otherwise or be refused. docs/postgres.md lists them.
 
 // int4Calls are the functions that answer an integer on PostgreSQL and a
 // bigint on the copy.
