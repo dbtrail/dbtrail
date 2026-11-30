@@ -354,8 +354,8 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 			CREATE TABLE frn (id int) PARTITION BY RANGE (id); CREATE FOREIGN TABLE frn1 PARTITION OF frn FOR VALUES FROM (0) TO (100) SERVER fxs;
 			CREATE SCHEMA other; CREATE TABLE insch (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE other.insch1 PARTITION OF insch FOR VALUES FROM (0) TO (100);
 			CREATE TABLE sub (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE sub1 PARTITION OF sub FOR VALUES FROM (0) TO (100);
-			CREATE PUBLICATION o_schema FOR TABLES IN SCHEMA other; CREATE PUBLICATION o_sub FOR TABLE sub1;
-			SELECT pg_create_logical_replication_slot('fx_other_plugin', 'test_decoding')`)
+			CREATE PUBLICATION o_schema FOR TABLES IN SCHEMA other; CREATE PUBLICATION o_sub FOR TABLE sub1`)
+		e.exec("SELECT pg_create_logical_replication_slot('fx_other_plugin', 'test_decoding')")
 		e.in.Schemas = "archivo"
 		text, block, err := e.add()
 		if !errors.Is(err, errNotAdded) || block != "" || !strings.Contains(text, `Decide about: "public"."ev".`) {
