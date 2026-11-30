@@ -1234,23 +1234,24 @@ func TestServerInstaller_amazonLinuxInstallsFromRPMs(t *testing.T) {
 	}
 }
 
-// RHEL, Rocky Linux and AlmaLinux 8 and 9 are refused before anything is
-// installed, for MySQL and PostgreSQL servers alike, with the reason: their
-// C++ library is older than the one DBTrail's programs need.
-func TestServerInstaller_rhelFamilyIsRefusedFirst(t *testing.T) {
+// Version 8 of RHEL, Rocky Linux and AlmaLinux is refused before anything is
+// installed, for MySQL and PostgreSQL servers alike, with the reason: its C
+// library (glibc 2.28) is older than the 2.34 DBTrail's programs need.
+func TestServerInstaller_rhel8FamilyIsRefusedFirst(t *testing.T) {
 	for _, osr := range []string{
-		"ID=\"rhel\"\nVERSION_ID=\"9.8\"\nPRETTY_NAME=\"Red Hat Enterprise Linux 9.8 (Plow)\"\n",
-		"ID=\"rocky\"\nVERSION_ID=\"9.9\"\nPRETTY_NAME=\"Rocky Linux 9.9 (Blue Onyx)\"\n",
-		"ID=\"almalinux\"\nVERSION_ID=\"9.9\"\nPRETTY_NAME=\"AlmaLinux 9.9 (Moss Jungle Cat)\"\n",
 		"ID=\"rhel\"\nVERSION_ID=\"8.10\"\nPRETTY_NAME=\"Red Hat Enterprise Linux 8.10 (Ootpa)\"\n",
 		"ID=\"rocky\"\nVERSION_ID=\"8.10\"\nPRETTY_NAME=\"Rocky Linux 8.10 (Green Obsidian)\"\n",
+		"ID=\"almalinux\"\nVERSION_ID=\"8.10\"\nPRETTY_NAME=\"AlmaLinux 8.10 (Cerulean Leopard)\"\n",
+		"ID=\"rhel\"\nVERSION_ID=\"8\"\nPRETTY_NAME=\"Red Hat Enterprise Linux 8\"\n",
+		"ID=\"rocky\"\nVERSION_ID=\"8\"\nPRETTY_NAME=\"Rocky Linux 8\"\n",
+		"ID=\"almalinux\"\nVERSION_ID=\"8\"\nPRETTY_NAME=\"AlmaLinux 8\"\n",
 	} {
 		pretty := regexp.MustCompile(`PRETTY_NAME="([^"]+)"`).FindStringSubmatch(osr)[1]
 		for _, env := range [][]string{nil, {"DBTRAIL_FOR=postgres"}} {
 			root := newServerRoot(t)
 			putFile(t, filepath.Join(root, "etc/os-release"), osr)
 			r := installServer(t, root, env...)
-			if !r.failed || !strings.Contains(r.out, "need a newer C++ library than "+pretty+" has, so they would not start here, and nothing was installed") {
+			if !r.failed || !strings.Contains(r.out, "need a newer C library (glibc 2.34) than "+pretty+" has (2.28), so they would not start here, and nothing was installed. Version 9 is supported") {
 				t.Errorf("%s %v: not refused with the reason:\n%s", pretty, env, r.out)
 			}
 			if strings.Contains(r.calls, "dnf") || strings.Contains(r.calls, "rpm ") || strings.Contains(r.calls, "curl https://github.com") {
@@ -1262,6 +1263,71 @@ func TestServerInstaller_rhelFamilyIsRefusedFirst(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Version 9 of RHEL, Rocky Linux and AlmaLinux installs the way Amazon Linux
+// does: the release's .rpm, mydumper's el9 build, from dnf only what is
+// missing, and nothing of apt. The step names the system. A version the
+// installer does not know (10) gets the general refusal, not this path.
+func TestServerInstaller_rhel9FamilyInstallsFromRPMs(t *testing.T) {
+	for _, c := range []struct{ id, version, pretty, sys string }{
+		{"rhel", "9.8", "Red Hat Enterprise Linux 9.8 (Plow)", "Red Hat Enterprise Linux"},
+		{"rocky", "9.9", "Rocky Linux 9.9 (Blue Onyx)", "Rocky Linux"},
+		{"almalinux", "9.9", "AlmaLinux 9.9 (Chartreuse Bobcat)", "AlmaLinux"},
+		{"rhel", "9", "Red Hat Enterprise Linux 9", "Red Hat Enterprise Linux"},
+		{"rocky", "9", "Rocky Linux 9", "Rocky Linux"},
+		{"almalinux", "9", "AlmaLinux 9", "AlmaLinux"},
+	} {
+		for _, a := range []struct{ arch, deb, rpm string }{{"x86_64", "amd64", "x86_64"}, {"aarch64", "arm64", "aarch64"}} {
+			t.Run(c.id+c.version+"_"+a.arch, func(t *testing.T) {
+				root := newServerRoot(t)
+				putFile(t, filepath.Join(root, "etc/os-release"), "ID=\""+c.id+"\"\nVERSION_ID=\""+c.version+"\"\nPRETTY_NAME=\""+c.pretty+"\"\n")
+				r := mustInstall(t, root, alEnv(t, a.arch)...)
+				for _, want := range []string{
+					"curl https://github.com/dbtrail/dbtrail/releases/download/v0.130.0/bintrail-console_0.130.0_linux_" + a.deb + ".rpm",
+					"rpm -U --oldpackage --replacepkgs " + root + "/var/tmp/",
+					"curl https://github.com/mydumper/mydumper/releases/download/v1.0.3-1/mydumper-1.0.3-1.el9." + a.rpm + ".rpm",
+					"dnf install -y -q --setopt=install_weak_deps=False libaio numactl-libs pcre2\n",
+				} {
+					if !strings.Contains(r.calls, want) {
+						t.Errorf("no %q in:\n%s", want, r.calls)
+					}
+				}
+				if strings.Contains(r.calls, "apt-get") || strings.Contains(r.calls, "dpkg") {
+					t.Errorf("apt on %s:\n%s", c.pretty, r.calls)
+				}
+				if !strings.Contains(r.out, "Installing what DBTrail needs from "+c.sys+"\n") {
+					t.Errorf("the step does not name the system:\n%s", r.out)
+				}
+				for _, h := range sentenceHits(t, r.out, append([]string{root}, serviceNames...)...) {
+					t.Errorf("banned in a sentence the installer prints: %s", h)
+				}
+				again := mustInstall(t, root, alEnv(t, a.arch)...)
+				if strings.Contains(again.calls, "dnf ") || strings.Contains(again.calls, "rpm -U") || strings.Contains(again.calls, "--initialize") {
+					t.Errorf("a re-run installed or initialised something again:\n%s", again.calls)
+				}
+			})
+		}
+		t.Run(c.id+c.version+"_postgres", func(t *testing.T) {
+			root := newServerRoot(t)
+			putFile(t, filepath.Join(root, "etc/os-release"), "ID=\""+c.id+"\"\nVERSION_ID=\""+c.version+"\"\nPRETTY_NAME=\""+c.pretty+"\"\n")
+			r := mustInstall(t, root, alEnv(t, "aarch64", "DBTRAIL_FOR=postgres", "STUB_RPM_HAVE=ca-certificates xz tar")...)
+			if strings.Contains(r.calls, "mydumper") || strings.Contains(r.calls, "glib2") || strings.Contains(r.calls, "pcre2") {
+				t.Errorf("mydumper or its libraries for PostgreSQL servers:\n%s", r.calls)
+			}
+			for _, line := range strings.Split(r.out, "\n") {
+				if otherDatabaseRE.MatchString(strings.ReplaceAll(line, root, "")) {
+					t.Errorf("names another database: %q", line)
+				}
+			}
+		})
+	}
+	root := newServerRoot(t)
+	putFile(t, filepath.Join(root, "etc/os-release"), "ID=\"rhel\"\nVERSION_ID=\"10.1\"\nPRETTY_NAME=\"Red Hat Enterprise Linux 10.1 (Coughlan)\"\n")
+	r := installServer(t, root, alEnv(t, "x86_64")...)
+	if !r.failed || !strings.Contains(r.out, "Red Hat Enterprise Linux, Rocky Linux and AlmaLinux 9, and this machine is Red Hat Enterprise Linux 10.1 (Coughlan)") || strings.Contains(r.calls, "dnf") {
+		t.Errorf("RHEL 10 not refused with the list of systems, or refused after dnf:\n%s\n%s", r.out, r.calls)
 	}
 }
 
