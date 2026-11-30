@@ -37,7 +37,6 @@ func TestGapInWindow(t *testing.T) {
 	}
 }
 
-
 // noRecordedStart is gap_lost_from for a loss stamped before the column
 // existed: NULL, so the loss is checked at gap_lost_at alone.
 func noRecordedStart() *sqlmock.Rows {
@@ -523,6 +522,9 @@ func TestCaptureGapStatus_noAckColumn_stillEvaluable(t *testing.T) {
 			mock.ExpectQuery("SELECT mode, binlog_file").WillReturnRows(streamStateRows(c.gapAt, detail))
 			mock.ExpectQuery("SELECT gap_acked_at FROM stream_state").
 				WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_acked_at' in 'field list'"})
+			// Older than gap_acked_at means older than gap_lost_from too.
+			mock.ExpectQuery("SELECT gap_lost_from FROM stream_state").
+				WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_lost_from' in 'field list'"})
 			gap, err := CaptureGapStatus(context.Background(), db, since, until)
 			if err != nil {
 				t.Fatalf("CaptureGapStatus: %v", err)
