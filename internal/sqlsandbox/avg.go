@@ -32,7 +32,7 @@ const AvgRefusal = "the copy cannot average this as MySQL does: the argument of 
 // What they are given is the router's to decide (readrouter.AvgVeto): a bare
 // whole-number column. An expensive statement is let past that (heavy.go in
 // readrouter), so the argument's type is also read here, in the engine
-// (_bintrail_avg_whole): over anything but a whole number or a BOOLEAN (a
+// (_bintrail_avg_check): over anything but a whole number or a BOOLEAN (a
 // DECIMAL, whatever its scale, a DOUBLE, text, a date) the cast to HUGEINT
 // would round a fraction away, or fail, and the statement fails with
 // AvgRefusal instead, while the engine prepares it, before any row (#3388).
@@ -46,9 +46,12 @@ const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(s, n) AS (
   ELSE CAST(sign(s) * ((abs(s) * 20000 + n) // (2 * n)) AS DECIMAL(38,0)) * CAST(0.0001 AS DECIMAL(4,4))
   END
 );
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_check(x) AS (
+  CASE WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'BOOLEAN') THEN 0
+  ELSE CAST('` + AvgRefusal + `' AS INTEGER) END
+);
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_whole(x) AS (
-  CAST(round(CAST(0 AS DECIMAL(1,0)), CASE WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'BOOLEAN') THEN 0
-    ELSE CAST('` + AvgRefusal + `' AS INTEGER) END) AS HUGEINT) + CAST(x AS HUGEINT)
+  CAST(round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check(x)) AS HUGEINT) + CAST(x AS HUGEINT)
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg(x) AS (
   _bintrail_avg_of(sum(_bintrail_avg_whole(x)), count(x))
