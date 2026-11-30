@@ -383,8 +383,8 @@ const ddlCaptureOwner = `CREATE TABLE IF NOT EXISTS capture_owner (
 // every source family writes it.
 const ddlCaptureLosses = `CREATE TABLE IF NOT EXISTS capture_losses (
     id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-    lost_from    DATETIME        DEFAULT NULL COMMENT 'the newest time capture still had when the loss was recorded: the older of stream_state.last_event_time and last_checkpoint; the lost events come after it; NULL = unknown, so the loss may reach back to the start of the index',
-    lost_at      DATETIME        NOT NULL COMMENT 'when the loss was last detected (index clock, UTC); the lost events come before it',
+    lost_from    DATETIME        DEFAULT NULL COMMENT 'where the lost events can start: the oldest of stream_state.last_event_time, last_checkpoint and (MySQL) the oldest event the index held past the saved position when the loss was recorded; NULL = unknown, so the loss may reach back to the start of the index',
+    lost_at      DATETIME        NOT NULL COMMENT 'when the loss was last detected (index clock, UTC), or for a bintrail-pg reset when the next capture started; the lost events come before it',
     detected_at  DATETIME        NOT NULL COMMENT 'when the loss was first detected (index clock, UTC); never moved by a later detection of the same loss',
     detail       TEXT            DEFAULT NULL COMMENT 'human-readable description of the loss, as stream_state.gap_lost_detail had it',
     incident_key CHAR(64)        NOT NULL COMMENT 'SHA-256 of lost_from and detail: a repeated detection of one loss updates its row',

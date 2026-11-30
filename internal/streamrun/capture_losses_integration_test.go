@@ -106,3 +106,106 @@ func TestIntegrationCaptureLosses_noRowMeansUnknownStart(t *testing.T) {
 		t.Fatalf("a loss with no known start must refuse an old window, got %+v", got)
 	}
 }
+
+// (QA 2) A source clock running ahead of the index's: last_event_time is later
+// than last_checkpoint, and the loss starts at the earlier of the two.
+func TestIntegrationCaptureLosses_sourceClockAheadStartsAtTheCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	indexDB, _ := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, indexDB)
+	ahead := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Second)
+	running := &streamState{mode: "position", serverID: 1, binlogFile: "binlog.000001", safeFile: "binlog.000001", safePos: 4,
+		lastEventTime: sql.NullTime{Time: ahead, Valid: true}}
+	if err := saveCheckpoint(indexDB, running); err != nil {
+		t.Fatal(err)
+	}
+	var checkpoint time.Time
+	if err := indexDB.QueryRowContext(ctx, "SELECT last_checkpoint FROM stream_state WHERE id = 1").Scan(&checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	advanced := &streamState{mode: "position", serverID: 1, binlogFile: "binlog.000005", safeFile: "binlog.000005", safePos: 4}
+	if err := persistGapAutoAdvance(indexDB, advanced, "clock ahead"); err != nil {
+		t.Fatal(err)
+	}
+	losses, _, err := status.LoadCaptureLosses(ctx, indexDB)
+	if err != nil || len(losses) != 1 || !losses[0].From.Valid {
+		t.Fatalf("got %+v err=%v", losses, err)
+	}
+	if !losses[0].From.Time.Equal(checkpoint) {
+		t.Fatalf("loss starts at %v, want the checkpoint %v (the source's last event %v is ahead of the index clock)", losses[0].From.Time, checkpoint, ahead)
+	}
+}
+
+// (QA 3) The same loss detected again, a second or more later: one row, its
+// end moves, its start does not.
+func TestIntegrationCaptureLosses_repeatedDetectionExtendsTheEnd(t *testing.T) {
+	ctx := context.Background()
+	indexDB, _ := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, indexDB)
+	t0 := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	running := &streamState{mode: "position", serverID: 1, binlogFile: "binlog.000001", safeFile: "binlog.000001", safePos: 4,
+		lastEventTime: sql.NullTime{Time: t0, Valid: true}}
+	if err := saveCheckpoint(indexDB, running); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordCaptureLoss(ctx, indexDB, "purged"); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := status.LoadCaptureLosses(ctx, indexDB)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("got %+v err=%v", first, err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if err := recordCaptureLoss(ctx, indexDB, "purged"); err != nil {
+		t.Fatal(err)
+	}
+	again, _, err := status.LoadCaptureLosses(ctx, indexDB)
+	if err != nil || len(again) != 1 {
+		t.Fatalf("a repeated detection must reuse the row, got %+v err=%v", again, err)
+	}
+	if !again[0].At.After(first[0].At) {
+		t.Errorf("the end did not move: %v then %v", first[0].At, again[0].At)
+	}
+	if !again[0].From.Time.Equal(t0) {
+		t.Errorf("the start moved: %v, want %v", again[0].From, t0)
+	}
+}
+
+// (QA 4) GTID mode saves the position at the last commit while
+// last_event_time keeps moving inside the next transaction. The rows of that
+// open transaction are in the index, past the dedup floor, when the loss is
+// detected: the loss starts at the oldest of them, not at last_event_time.
+func TestIntegrationCaptureLosses_openTransactionStartsTheWindow(t *testing.T) {
+	ctx := context.Background()
+	indexDB, _ := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, indexDB)
+	now := time.Now().UTC().Truncate(time.Second)
+	committed := now.Add(-5 * time.Hour) // a row of the last committed transaction
+	open := now.Add(-3 * time.Hour)      // the first row of the open one
+	last := now.Add(-2 * time.Hour)      // the newest event capture read
+	for _, r := range []struct {
+		id int64
+		ts time.Time
+	}{{100, committed}, {200, open}, {201, last}} {
+		testutil.MustExec(t, indexDB, `INSERT INTO binlog_events
+			(event_id, binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values)
+			VALUES (?, 'binlog.000001', 4, 5, ?, 's', 't', 1, '1')`, r.id, r.ts)
+	}
+	running := &streamState{mode: "gtid", serverID: 1, gtidSet: "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
+		lastEventTime: sql.NullTime{Time: last, Valid: true}, dedupFloorID: 200}
+	if err := saveCheckpoint(indexDB, running); err != nil {
+		t.Fatal(err)
+	}
+	advanced := &streamState{mode: "gtid", serverID: 1, gtidSet: "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-90"}
+	if err := persistGapAutoAdvance(indexDB, advanced, "purged gtids"); err != nil {
+		t.Fatal(err)
+	}
+	losses, _, err := status.LoadCaptureLosses(ctx, indexDB)
+	if err != nil || len(losses) != 1 || !losses[0].From.Valid {
+		t.Fatalf("got %+v err=%v", losses, err)
+	}
+	if !losses[0].From.Time.Equal(open) {
+		t.Fatalf("loss starts at %v, want the open transaction's first row %v (last event %v, committed row %v)",
+			losses[0].From.Time, open, last, committed)
+	}
+}

@@ -452,6 +452,8 @@ func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
 		wantErr bool
 	}{
 		{"table missing: the register alone, as before", &mysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"}, false},
+		{"write refused by a per-table grant: the register alone", &mysql.MySQLError{Number: 1142, Message: "INSERT command denied to user 'cap'@'%' for table 'capture_losses'"}, false},
+		{"a refusal on stream_state fails the reset", &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'cap'@'%' for table 'stream_state'"}, true},
 		{"any other failure fails the reset", errLossRowTimeout, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -479,7 +481,7 @@ func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
 			}
 			// The reset must fail on the loss row itself, before the stamp
 			// runs, not on whatever comes after it.
-			if c.wantErr && !errors.Is(err, errLossRowTimeout) {
+			if c.wantErr && !errors.Is(err, c.lossErr) {
 				t.Errorf("clearCheckpoint error = %v, want the loss row's own failure", err)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {

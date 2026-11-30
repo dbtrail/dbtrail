@@ -371,6 +371,11 @@ func One(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	if saved == nil {
+		// The start that follows a bintrail-pg reset: what was committed
+		// since the reset is lost too, until this run's slot exists.
+		extendResetLoss(ctx, indexDB, logger)
+	}
 	startLSN := resolveStartLSN(saved, cfg.StartLSN, logger)
 
 	state := &pgStreamState{lsn: startLSN, serverID: cfg.ServerID, metrics: metrics, owner: owner}

@@ -1,10 +1,15 @@
 package verify
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/status"
 )
@@ -118,6 +123,56 @@ func TestClassifyCaptureGap_RecordedLossWindows(t *testing.T) {
 			}
 			if strings.Count(why, "same loss") > 1 {
 				t.Errorf("one loss named twice: %q", why)
+			}
+		})
+	}
+}
+
+// (QA 1) The read half: a capture_losses read that fails for any reason other
+// than a missing or refused table is an ERROR, never "no losses". A refused
+// table (a per-table grant) falls back to the stream_state register, which
+// still refuses a stamp inside the window.
+func TestCaptureGapInWindow_lossesReadFailures(t *testing.T) {
+	since := riBase
+	until := riBase.Add(2 * time.Hour)
+	for _, c := range []struct {
+		name     string
+		register any
+		lossErr  error
+		wantErr  bool
+		want     captureGapVerdict
+	}{
+		{"a broken read is an error", nil, errors.New("connection reset by peer"), true, captureGapUnknown},
+		{"a refused read with a stamp inside the window still refuses", since.Add(time.Hour),
+			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"}, false, captureGapStamped},
+		{"a refused read with no stamp reads the register: clean", nil,
+			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"}, false, captureGapNoneStamped},
+		{"a refusal on another table is an error", nil,
+			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'other'"}, true, captureGapUnknown},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.MatchExpectationsInOrder(false)
+			var detail any
+			if c.register != nil {
+				detail = "purged"
+			}
+			mock.ExpectQuery("SELECT mode, binlog_file").WillReturnRows(sqlmock.NewRows([]string{
+				"mode", "binlog_file", "binlog_position", "gtid_set",
+				"events_indexed", "last_event_time", "last_checkpoint",
+				"server_id", "bintrail_id", "gap_lost_at", "gap_lost_detail",
+			}).AddRow("position", "binlog.000001", int64(100), "", int64(0), nil, riBase, uint32(1), "b-1", c.register, detail))
+			mock.ExpectQuery("FROM capture_losses").WillReturnError(c.lossErr)
+			v, why, err := captureGapInWindow(context.Background(), db, since, until)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("captureGapInWindow = (%d, %q, %v), want error: %v", v, why, err, c.wantErr)
+			}
+			if !c.wantErr && v != c.want {
+				t.Fatalf("verdict = %d (%q), want %d", v, why, c.want)
 			}
 		})
 	}

@@ -3,9 +3,30 @@ package status
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
+
+// captureLossesDeniedWarn keeps the "may not read capture_losses" warning to
+// once per process: the check runs on every reconstruction and console read.
+var captureLossesDeniedWarn sync.Once
+
+// isCaptureLossesDenied reports a refused read of capture_losses: MySQL 1142
+// naming the table (a per-table grant that leaves it out), or 1044 (no
+// access to the database at all).
+func isCaptureLossesDenied(err error) bool {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) {
+		return false
+	}
+	return me.Number == 1044 || (me.Number == 1142 && strings.Contains(me.Message, "capture_losses"))
+}
 
 // CaptureLoss is one row of capture_losses: a stretch of time in which
 // capture permanently lost events.
@@ -16,11 +37,13 @@ import (
 // the record the next time one is stamped. capture_losses keeps every loss,
 // each with both ends of the time its events can lie in:
 //
-//   - From is the newest time capture still had: the older of the
-//     checkpoint's last_event_time and last_checkpoint when the loss was
-//     recorded. Events lost by this incident come after it. Invalid means
-//     nothing was known (no stream_state row yet), so the loss may reach back
-//     to the start of the index.
+//   - From is where the lost events can start: the oldest of the
+//     checkpoint's last_event_time, its last_checkpoint and (MySQL) the
+//     oldest event the index holds past the saved position, when the loss
+//     was recorded. Those rows are a transaction capture had started and not
+//     finished; a resume would have read it again, and after the loss it
+//     cannot. Invalid means nothing was known (no stream_state row yet), so
+//     the loss may reach back to the start of the index.
 //   - At is the newest detection of the loss. A capture that detects the same
 //     loss again (a PostgreSQL source whose slot is gone, retried by the
 //     supervisor) extends At and never moves From.
@@ -52,8 +75,8 @@ func (l CaptureLoss) Overlaps(since, until time.Time, includeSince bool) bool {
 }
 
 // LoadCaptureLosses reads every recorded capture loss, oldest detection
-// first. present is false when the table does not exist: an index no build
-// with capture_losses has migrated yet. Nothing has written a loss there
+// first. present is false when the table does not exist (an index no build
+// with capture_losses has migrated yet) or this account may not read it. Nothing has written a loss there
 // either (every writer runs after the migration, or ignores the missing
 // table), so stream_state.gap_lost_at is then the whole record, read the way
 // it was read before this table existed. That is not "unevaluable": the
@@ -66,6 +89,17 @@ func LoadCaptureLosses(ctx context.Context, db *sql.DB) (losses []CaptureLoss, p
 		`SELECT lost_from, lost_at, COALESCE(detail, '') FROM capture_losses ORDER BY lost_at, id`)
 	if err != nil {
 		if isMissingTableErr(err) {
+			return nil, false, nil
+		}
+		// An account whose grants are per table and leave this one out
+		// reads like an index without it: the register still applies, so
+		// the check is the one every build before the table made, never
+		// "no losses". Said once, so the operator can add the grant.
+		if isCaptureLossesDenied(err) {
+			captureLossesDeniedWarn.Do(func() {
+				slog.Warn("this account may not read capture_losses; capture losses are checked against stream_state.gap_lost_at alone, which keeps only the newest one; grant SELECT on capture_losses to check every recorded loss",
+					"error", err)
+			})
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("read capture_losses: %w", err)

@@ -557,6 +557,10 @@ func TestPersistGapAutoAdvance_lossRowFirst(t *testing.T) {
 	}{
 		{"a failed loss row stops the stamp and the advance", errors.New("index DB transient error"), true},
 		{"a missing table falls back to the register", &drivermysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"}, false},
+		{"a per-table grant that leaves the table out falls back to the register", &drivermysql.MySQLError{Number: 1142, Message: "INSERT command denied to user 'cap'@'%' for table 'capture_losses'"}, false},
+		{"no access to the database falls back to the register", &drivermysql.MySQLError{Number: 1044, Message: "Access denied for user 'cap'@'%' to database 'idx'"}, false},
+		{"a refusal on another table stops the advance", &drivermysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'cap'@'%' for table 'binlog_events'"}, true},
+		{"another missing table stops the advance", &drivermysql.MySQLError{Number: 1146, Message: "Table 'idx.binlog_events' doesn't exist"}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()

@@ -282,7 +282,7 @@ func clearCheckpoint(ctx context.Context, db *sql.DB) (clearOutcome, error) {
 	}
 
 	detail := fmt.Sprintf(
-		"checkpoint discarded via `bintrail-pg reset`: was LSN %s; the replication slot is (or was already) dropped and will be recreated, so events past that LSN not yet streamed by the old slot are permanently lost",
+		pgstreamrun.ResetLossDetailPrefix+": was LSN %s; the replication slot is (or was already) dropped and will be recreated, so events past that LSN not yet streamed by the old slot are permanently lost",
 		pglogrepl.LSN(pos))
 	// The discarded range goes to capture_losses first, in this transaction
 	// and while the row still holds the checkpoint it starts from; the stamp

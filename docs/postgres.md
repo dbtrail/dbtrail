@@ -792,7 +792,8 @@ lost slot, say) adds a row instead of replacing it. A lost slot is detected agai
 each time the capture restarts; that moves `gap_lost_at` forward, and only
 extends the end of the loss's row, so its start never moves. Reconstruct, export,
 the MCP `reconstruct` tool and the web interface refuse a window that overlaps any
-row.
+row. A reset's row ends when the next `bintrail-pg stream` starts, not at the
+reset: nothing is captured until that start creates the new slot.
 
 ### Index rotation and retention
 

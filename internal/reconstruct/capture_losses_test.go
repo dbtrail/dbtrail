@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 )
 
 // lossRows is the row set status.LoadCaptureLosses reads. Each loss is
@@ -104,6 +105,21 @@ func TestCaptureGapStatus_recordedLosses(t *testing.T) {
 			name:     "a missing table falls back to the register, outside the window",
 			register: day(-1), regDetail: "legacy stamp",
 			lossesErr: errNoLossesTable,
+		},
+		{
+			name:     "a refused read of the table (per-table grant) falls back to the register, inside the window",
+			register: day(3), regDetail: "legacy stamp",
+			lossesErr: &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"},
+			wantGap:   true, wantFrom: day(3), wantAt: day(3), wantN: 1,
+		},
+		{
+			name:      "a refused read with no register stamp is clean, as before the table",
+			lossesErr: &mysql.MySQLError{Number: 1044, Message: "Access denied for user 'ro'@'%' to database 'idx'"},
+		},
+		{
+			name:      "a refusal naming another table is an error",
+			lossesErr: &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'stream_state'"},
+			wantErr:   true,
 		},
 		{
 			name:      "a failed read of the table is an error, never a clean verdict",

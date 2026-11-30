@@ -225,3 +225,23 @@ CREATE TABLE IF NOT EXISTS capture_owner (
     claimed_at DATETIME(6) NOT NULL,
     CONSTRAINT capture_owner_one_row CHECK (id = 1)
 ) ENGINE=InnoDB;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Capture losses
+-- Every permanent capture loss, with the stretch of time its events can lie
+-- in (lost_from .. lost_at). stream_state.gap_lost_at keeps one moment, which
+-- the next loss overwrites; reconstruct, verify, export, the MCP reconstruct
+-- tool and the web interface refuse a window that overlaps any row. One row
+-- per incident (incident_key); source-neutral. See
+-- internal/indexer.ddlCaptureLosses.
+-- ─────────────────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS capture_losses (
+    id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    lost_from    DATETIME        DEFAULT NULL COMMENT 'where the lost events can start: the oldest of stream_state.last_event_time, last_checkpoint and (MySQL) the oldest event the index held past the saved position when the loss was recorded; NULL = unknown, so the loss may reach back to the start of the index',
+    lost_at      DATETIME        NOT NULL COMMENT 'when the loss was last detected (index clock, UTC), or for a bintrail-pg reset when the next capture started; the lost events come before it',
+    detected_at  DATETIME        NOT NULL COMMENT 'when the loss was first detected (index clock, UTC); never moved by a later detection of the same loss',
+    detail       TEXT            DEFAULT NULL COMMENT 'human-readable description of the loss, as stream_state.gap_lost_detail had it',
+    incident_key CHAR(64)        NOT NULL COMMENT 'SHA-256 of lost_from and detail: a repeated detection of one loss updates its row',
+    UNIQUE KEY uk_incident (incident_key),
+    INDEX idx_lost_at (lost_at)
+) ENGINE=InnoDB;

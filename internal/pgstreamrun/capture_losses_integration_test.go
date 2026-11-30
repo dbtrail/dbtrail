@@ -80,3 +80,28 @@ func TestIntegrationPersistSlotLostPG_retryKeepsTheWindow(t *testing.T) {
 		t.Fatalf("the window the first detection refused must stay refused, got %+v", got)
 	}
 }
+
+// (QA 2) A source clock running ahead of the index's: the PostgreSQL loss
+// starts at the earlier of last_event_time and last_checkpoint.
+func TestIntegrationPersistSlotLostPG_sourceClockAhead(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := context.Background()
+	indexDB, _ := testutil.CreateTestDB(t)
+	if err := indexer.CreateIndexTables(ctx, indexDB, 4, false, nil); err != nil {
+		t.Fatalf("CreateIndexTables: %v", err)
+	}
+	if _, err := indexDB.ExecContext(ctx, `
+		INSERT INTO stream_state (id, mode, flavor, binlog_file, binlog_position, server_id, last_event_time, last_checkpoint)
+		VALUES (1, 'gtid', 'postgres', '0/ABC', 2748, 5, UTC_TIMESTAMP() + INTERVAL 3 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR)`); err != nil {
+		t.Fatal(err)
+	}
+	var checkpoint time.Time
+	if err := indexDB.QueryRowContext(ctx, "SELECT last_checkpoint FROM stream_state WHERE id = 1").Scan(&checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	persistSlotLostPG(indexDB, 5, "slot lost", slog.New(slog.DiscardHandler))
+	losses, _, err := status.LoadCaptureLosses(ctx, indexDB)
+	if err != nil || len(losses) != 1 || !losses[0].From.Valid || !losses[0].From.Time.Equal(checkpoint) {
+		t.Fatalf("got %+v err=%v, want one loss starting at the checkpoint %v", losses, err, checkpoint)
+	}
+}
