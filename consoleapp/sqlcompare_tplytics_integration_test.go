@@ -4,6 +4,7 @@ package consoleapp
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -173,7 +174,7 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 			// numbers would round (#3388): MySQL's, under the veto, as text
 			// and prepared.
 			// The first statement also counts the session's own SET.
-			if strings.TrimPrefix(added, "session_setting+") != "veto" || !same {
+			if reasons := strings.Split(added, "+"); !slices.Contains(reasons, "veto") || slices.Contains(reasons, "heavy_on_copy") || !same {
 				t.Errorf("%s: answered under %q, the same as MySQL's: %v; want MySQL's answer under the veto", r.id, added, same)
 			}
 			prepared := strings.Replace(stmt, " BETWEEN 1 ", " BETWEEN ? ", 1)
