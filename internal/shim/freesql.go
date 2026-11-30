@@ -997,6 +997,14 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		h.observeRoute(RouteRefused, RouteReasonCancelled)
 		return nil, h.freeSQLError(err)
 	}
+	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
+		// The copy's division refused a side that is not a whole number or
+		// a DECIMAL (a DOUBLE, text, a date): MySQL divides those as a
+		// DOUBLE. The veto's case, as before the copy was sent the division
+		// as its macro, not a fault of the copy: no warning, which would use
+		// up the one a fault of the copy gets.
+		return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoDivisionSide)
+	}
 	if err != nil {
 		// The slow path is always right: whatever the copy could not do
 		// (a construct DuckDB lacks, a missing table, a timeout, a result

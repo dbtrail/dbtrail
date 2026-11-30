@@ -229,9 +229,28 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 
 	divisionPrepared(t, port, sourceDSN)
 
-	// The router's statement table says who answered each statement.
+	// The router's statement table says who answered each statement. A
+	// DOUBLE divided in a prepared statement is MySQL's under the veto, as
+	// before the copy was sent the division as its macro: never counted as
+	// the copy's fault. The expensive text statement is the copy's.
+	sawPrepared, sawText := false, false
 	for _, r := range port.srv.RouterNumbers().Servers[port.entID].Statements.Rows {
-		t.Logf("statement table: %-5s %v %.120s", r.Side, r.Reasons, r.Statement)
+		t.Logf("statement table: %-5s %v errors=%d %.120s", r.Side, r.Reasons, r.Errors, r.Statement)
+		switch {
+		case strings.HasPrefix(r.Statement, "select side, dbl / ? from ev where id > ?"):
+			sawPrepared = true
+			if r.Side != "mysql" || r.Reasons["veto"] == 0 || r.Reasons["copy_refused"] != 0 {
+				t.Errorf("prepared DOUBLE division: side %s, reasons %v; want MySQL's under the veto, never copy_refused", r.Side, r.Reasons)
+			}
+		case r.Statement == "select side, dbl / ? from ev order by k" && r.Side == "copy":
+			sawText = true
+			if r.Reasons["heavy_on_copy"] == 0 || r.Errors != 0 {
+				t.Errorf("expensive DOUBLE division as text: reasons %v, errors %d; want heavy_on_copy and no error", r.Reasons, r.Errors)
+			}
+		}
+	}
+	if !sawPrepared || !sawText {
+		t.Errorf("statement table: prepared DOUBLE division seen %v, expensive text one on the copy seen %v", sawPrepared, sawText)
 	}
 }
 
@@ -269,7 +288,7 @@ func divisionPrepared(t *testing.T, port divRoutedPort, sourceDSN string) {
 			return "", nil, nil, err
 		}
 		for _, f := range res.Fields {
-			fields = append(fields, fmt.Sprintf("%s:type=%d/decimals=%d", f.Name, f.Type, f.Decimal))
+			fields = append(fields, fmt.Sprintf("%s:type=%d/decimals=%d/flags=%#x", f.Name, f.Type, f.Decimal, f.Flag))
 		}
 		for i := 0; i < res.RowNumber(); i++ {
 			var cells []string

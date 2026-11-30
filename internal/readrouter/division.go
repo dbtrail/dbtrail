@@ -48,6 +48,11 @@ const (
 // copy's macro (DivisionLeft), which the copy would answer as a DOUBLE.
 const VetoDivisionLeft = "/ not written as the copy's division (the copy's own / is a DOUBLE where MySQL's is a DECIMAL)"
 
+// VetoDivisionSide is why the routing port sends MySQL a statement the copy's
+// division refused (sqlsandbox's divMacros): a side that is not a whole
+// number or a DECIMAL, which MySQL divides as a DOUBLE.
+const VetoDivisionSide = "/ over a side that is not a whole number or a DECIMAL (a DOUBLE on MySQL, which the copy's division refuses)"
+
 // avgCall is AVG or MEDIAN called, as MySQL reads a call: the white space it
 // takes before the parenthesis (callOpen). A column called avg is not
 // matched; a qualified name (x.avg(...), a stored function on MySQL) is,
