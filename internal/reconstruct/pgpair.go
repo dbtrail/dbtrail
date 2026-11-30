@@ -1160,7 +1160,7 @@ func pgCarryForward(ctx context.Context, srcPath, snapshotDir, schema, table str
 		return false, nil, err
 	}
 	if fault != nil && len(names) > 0 {
-		return false, nil, fmt.Errorf("the delta beside the table's file is not published again: %w; and the index holds no changes to write the table again from. Take a new snapshot of the table (`bintrail-pg baseline`)", fault)
+		return false, nil, fmt.Errorf("the delta beside the table's file is not published again: %w. The next update tries again; a new snapshot of the table (`bintrail-pg baseline`) replaces its file and its delta", fault)
 	}
 	var made []string
 	undo := func() {
