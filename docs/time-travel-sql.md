@@ -3596,9 +3596,12 @@ plan it, and fails there, often with an error about something else: a
 before it reaches the function. When such a statement calls a function only
 the copy has (`time_bucket`, `date_trunc`, `strftime`, `strptime`,
 `string_agg`, `epoch` and a few more) or uses the copy's `::` cast, the error
-keeps the source's code and text and adds why and what to do: `(DBTrail: this
-connection is routed, ... connect as shop@copy with the port's password)`.
-Any other error of the source comes back exactly as the source sent it.
+keeps the source's code and text and adds why and what to do: `(DBTrail:
+time_bucket is DuckDB SQL, for the copy. This connection is routed, so the
+statement went to the source. To use the copy, connect as shop@copy with the
+port's password)`. A prepared statement the source refuses to prepare gets
+the same. Any other error of the source comes back exactly as the source sent
+it.
 
 **What a connection the copy answers alone refuses.** Routing off, a server
 that cannot be forwarded for, or a `@copy` user: there is no MySQL to send a
