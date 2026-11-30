@@ -141,8 +141,9 @@ func TestTailKeeper_roomRetry(t *testing.T) {
 		kp.clock = start.Add(5*time.Minute + 4*time.Second)
 		// The retry fails; the next statement, at the same instant, must not
 		// start another (the build's own backoff is 0 here).
-		if got := settled(t, ctx, kp.k, keeperTable("customers")); len(got) != 0 {
-			t.Fatalf("customers was built again right after a failed retry: %+v", got)
+		settled(t, ctx, kp.k, keeperTable("customers"))
+		if held(kp.k, "customers") {
+			t.Fatal("customers was built again right after a failed retry, before roomRetry")
 		}
 		kp.clock = kp.clock.Add(6 * time.Second)
 		if got := settled(t, ctx, kp.k, keeperTable("customers")); len(got) != 1 {
