@@ -1,0 +1,245 @@
+//go:build integration
+
+package consoleapp
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	drivermysql "github.com/go-sql-driver/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/readrouter"
+	"github.com/dbtrail/dbtrail/internal/testutil"
+)
+
+// #3377 against a real MySQL and a real copy: tplytics' DuckDB text of its
+// sales trend (Q04) and order intake trend (Q13), sent to a routed
+// connection, reach MySQL, which refuses TIMESTAMP '1970-01-01' with 1525.
+// The error keeps MySQL's code and text and says after it that the
+// statement is the copy's SQL and which connection takes it; that connection
+// (<login>@copy) answers both. A statement written for MySQL that fails the
+// same way keeps MySQL's error byte for byte.
+func TestIntegrationCopyDialectHint(t *testing.T) {
+	srcDB, srcName := testutil.CreateTestDB(t)
+	copyDialectHint(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
+}
+
+// The same against a MariaDB source, whose MEDIAN and own functions differ
+// from MySQL's: the list must be no function there either. A test of its
+// own, with MariaDB in its name: the MariaDB job picks its tests by name.
+func TestIntegrationCopyDialectHintMariaDB(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	srcDB, srcName := testutil.CreateTestMariaDB(t)
+	copyDialectHint(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true")
+}
+
+const (
+	// tplytics b5f3430, q04_sales_trend.toml, [sql].duckdb, with the
+	// parameters of a run on the MySQL board, over one table.
+	tplyticsQ04Copy = `SELECT time_bucket(to_seconds(1800), o.o_entry_d, TIMESTAMP '1970-01-01') AS period_start,
+       COUNT(*)                                                     AS orders,
+       SUM(o.o_amount)                                              AS revenue,
+       ROUND(SUM(o.o_amount) / NULLIF(COUNT(*), 0), 2)              AS avg_order_value
+FROM   orders o
+WHERE  o.o_w_id BETWEEN 1 AND 5
+  AND  o.o_entry_d >= TIMESTAMP '2026-11-29 06:00:00' AND o.o_entry_d < TIMESTAMP '2026-11-29 08:00:00'
+GROUP  BY 1
+ORDER  BY 1`
+	// q13_order_intake_trend.toml: the bucket in a subquery, a window over it.
+	tplyticsQ13Copy = `SELECT period_start, orders,
+       SUM(orders) OVER (ORDER BY period_start) AS cumulative_orders
+FROM (
+  SELECT time_bucket(to_seconds(3600), o.o_entry_d, TIMESTAMP '1970-01-01') AS period_start,
+         COUNT(*) AS orders
+  FROM   orders o
+  GROUP  BY 1
+) b
+ORDER  BY 1`
+)
+
+func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
+	var version string
+	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("source: %s", version)
+
+	// Each listed function is no built-in of the source (a call that MySQL
+	// counts the arguments of exists there), and one of the copy's engine.
+	duck, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duck.Close()
+	for _, name := range readrouter.CopyOnlyFunctions() {
+		_, err := srcDB.Exec("SELECT " + name + "(1)")
+		var me *drivermysql.MySQLError
+		switch {
+		case err == nil:
+			t.Errorf("%s(1) runs on the source: it is no function of the copy's SQL alone", name)
+		case !errors.As(err, &me):
+			t.Fatalf("%s(1) on the source: %v", name, err)
+		case me.Number != 1305 && me.Number != 1630 && me.Number != 1064:
+			t.Errorf("%s(1) on the source: %v, want 1305, 1630 or 1064 (a function it does not have)", name, err)
+		}
+		var n int
+		if err := duck.QueryRow("SELECT count(*) FROM duckdb_functions() WHERE function_name = ?", name).Scan(&n); err != nil {
+			t.Fatal(err)
+		} else if n == 0 {
+			t.Errorf("%s is no function of the copy's engine", name)
+		}
+	}
+
+	now := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+	indexDSN := seedFlashbackIndex(t, "alice", now.Truncate(time.Hour))
+	src := openRaw(t, withZone(sourceDSN, "+00:00"))
+	const create = "CREATE TABLE orders (o_id INT NOT NULL PRIMARY KEY, o_w_id INT, o_entry_d DATETIME, o_amount DECIMAL(10,2))"
+	if _, err := src.Exec(create); err != nil {
+		t.Fatal(err)
+	}
+	rows := [][]string{
+		{"1", "1", "2026-11-29 06:10:00", "10.00"},
+		{"2", "2", "2026-11-29 06:20:00", "20.00"},
+		{"3", "3", "2026-11-29 06:40:00", "30.00"},
+		{"4", "9", "2026-11-29 06:45:00", "99.00"},
+		{"5", "4", "2026-11-29 07:05:00", "15.50"},
+	}
+	for _, r := range rows {
+		if _, err := src.Exec("INSERT INTO orders VALUES ('" + strings.Join(r, "','") + "')"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var name, ddl string
+	if err := src.QueryRow("SHOW CREATE TABLE orders").Scan(&name, &ddl); err != nil {
+		t.Fatal(err)
+	}
+	baseDir := t.TempDir()
+	writeOrderSnapshot(t, baseDir, srcName, []orderTable{{name: "orders", ddl: ddl + ";\n", rows: rows, footer: true}})
+
+	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Token: "tok", Registry: reg,
+		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: 24 * time.Hour, ScanRows: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		_ = serveFlashback(ctx, srv, ln, flashbackConfig{RouteMaxCopyAge: 24 * time.Hour, RoutePolicy: readrouter.Policy{ScanRows: 2}})
+		close(served)
+	}()
+	t.Cleanup(func() { cancel(); <-served })
+	addr := ln.Addr().String()
+	routed := openRaw(t, withZone(fmt.Sprintf("%s:tok@tcp(%s)/%s?parseTime=true&timeout=5s", ent.ID, addr, srcName), "+00:00"))
+	only := openRaw(t, withZone(fmt.Sprintf("%s@copy:tok@tcp(%s)/%s?parseTime=true&timeout=5s", ent.ID, addr, srcName), "+00:00"))
+
+	// What the source itself says of the copy's text.
+	sourceErr := func(stmt string) *drivermysql.MySQLError {
+		t.Helper()
+		_, err := src.Exec(stmt)
+		var me *drivermysql.MySQLError
+		if !errors.As(err, &me) {
+			t.Fatalf("the source answered %q: %v; the test needs it refused", stmt, err)
+		}
+		return me
+	}
+	for _, c := range []struct{ name, stmt string }{{"Q04", tplyticsQ04Copy}, {"Q13", tplyticsQ13Copy}} {
+		want := sourceErr(c.stmt)
+		_, err := routed.Exec(c.stmt)
+		var me *drivermysql.MySQLError
+		if !errors.As(err, &me) {
+			t.Fatalf("%s routed: %v, want MySQL's error", c.name, err)
+		}
+		t.Logf("%s routed: %d %s", c.name, me.Number, me.Message)
+		if me.Number != want.Number || me.SQLState != want.SQLState {
+			t.Errorf("%s routed: %d (%s), want the source's %d (%s)", c.name, me.Number, me.SQLState, want.Number, want.SQLState)
+		}
+		for _, part := range []string{want.Message + " (DBTrail: this connection is routed", "It calls time_bucket", "connect as " + ent.ID + "@copy)"} {
+			if !strings.Contains(me.Message, part) {
+				t.Errorf("%s routed: message %q, missing %q", c.name, me.Message, part)
+			}
+		}
+	}
+
+	// The connection the hint names answers both, with the buckets the rows
+	// fall in.
+	got := scanRows(t, only, tplyticsQ04Copy)
+	wantQ04 := "2026-11-29T06:00:00Z|2|30.00|15.00;2026-11-29T06:30:00Z|1|30.00|30.00;2026-11-29T07:00:00Z|1|15.50|15.50"
+	if got != wantQ04 {
+		t.Errorf("Q04 as %s@copy = %s, want %s", ent.ID, got, wantQ04)
+	}
+	got = scanRows(t, only, tplyticsQ13Copy)
+	wantQ13 := "2026-11-29T06:00:00Z|4|4;2026-11-29T07:00:00Z|1|5"
+	if got != wantQ13 {
+		t.Errorf("Q13 as %s@copy = %s, want %s", ent.ID, got, wantQ13)
+	}
+
+	// Written for MySQL and refused the same way: MySQL's error as it is.
+	const mysqlText = "SELECT COUNT(*) FROM orders WHERE o_entry_d >= TIMESTAMP '1970-01-01'"
+	want := sourceErr(mysqlText)
+	_, err = routed.Exec(mysqlText)
+	var me *drivermysql.MySQLError
+	if !errors.As(err, &me) || me.Number != want.Number || me.Message != want.Message {
+		t.Errorf("MySQL text routed: %v, want the source's own %d %q", err, want.Number, want.Message)
+	}
+}
+
+// scanRows runs q and returns its rows, cells joined with | and rows with ;,
+// times in RFC 3339.
+func scanRows(t *testing.T, db *sql.DB, q string) string {
+	t.Helper()
+	rows, err := db.Query(q)
+	if err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for rows.Next() {
+		cells := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range cells {
+			ptrs[i] = &cells[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		parts := make([]string, len(cells))
+		for i, c := range cells {
+			switch v := c.(type) {
+			case time.Time:
+				parts[i] = v.UTC().Format(time.RFC3339)
+			case []byte:
+				parts[i] = string(v)
+			default:
+				parts[i] = fmt.Sprint(v)
+			}
+		}
+		out = append(out, strings.Join(parts, "|"))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(out, ";")
+}

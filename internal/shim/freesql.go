@@ -680,6 +680,56 @@ func (h *Handler) nameAsSource(res *mysql.Result, names []string, err error) {
 	}
 }
 
+// erQueryTimeout is MySQL's ER_QUERY_TIMEOUT (3024, max_execution_time
+// passed), which go-mysql does not name.
+const erQueryTimeout = 3024
+
+// copyDialectHint is what a SELECT forwarded to the source gets back when it
+// was written in the copy's SQL (#3377). On a routed connection such a
+// statement goes to MySQL (the source cannot plan it, so the router cannot
+// send it to the copy), which refuses it, and often for something else
+// than the copy's function: tplytics' DuckDB text of a sales trend failed
+// with 1525 "Incorrect DATETIME value: '1970-01-01'", MySQL refusing the
+// copy's TIMESTAMP '1970-01-01' before it reached time_bucket. MySQL's error
+// stays its own, same code and state, and only its message gets a sentence
+// more: what the statement calls that MySQL does not have, and the
+// connection that takes the copy's SQL.
+//
+// Only an error MySQL itself returned gets it, and only for a statement that
+// calls a function of the copy's SQL (readrouter.CopyDialectCall): an answer
+// passes as it is (a function of the client's own of that name), so does a
+// lost connection or a statement stopped while it ran, and so does a
+// statement written for MySQL, whatever it failed with. The code and the
+// state stay MySQL's, so a client that reads them reads the same.
+func (h *Handler) copyDialectHint(qstr string) func(*mysql.Result, error) (*mysql.Result, error) {
+	return func(res *mysql.Result, err error) (*mysql.Result, error) {
+		var me *mysql.MyError
+		if err == nil || !errors.As(err, &me) || readrouter.IsLost(err) {
+			return res, err
+		}
+		// A statement stopped while it ran was one MySQL could run: a
+		// function of the client's own under that name. Said as it is.
+		if me.Code == mysql.ER_QUERY_INTERRUPTED || me.Code == erQueryTimeout {
+			return res, err
+		}
+		call := readrouter.CopyDialectCall(qstr)
+		if call == "" {
+			return res, err
+		}
+		login := "<login>"
+		if h.conn != nil && h.conn.GetUser() != "" {
+			login = h.conn.GetUser()
+		}
+		what := "calls " + call + ", a function"
+		if call == "::" {
+			what = "holds a :: cast, a construct"
+		}
+		msg := me.Message + " (DBTrail: this connection is routed, so this statement ran on MySQL as MySQL SQL. It " + what +
+			" of the copy's SQL, DuckDB, that MySQL does not have built in. To run SQL written for the copy, connect as " + login + "@copy)"
+		return res, &mysql.MyError{Code: me.Code, Message: msg, State: me.State}
+	}
+}
+
 // clientProbe reports whether stmt, failed with err, is a statement a client
 // sends on its own and expects to fail (#2565), so that the failure is not
 // counted as one of the source's: the mysql client (8.1 and later) sends
@@ -781,6 +831,12 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		return ops.forward(RouteReasonWrite, "write")
 	case readrouter.KindTxnBegin, readrouter.KindTxnEnd, readrouter.KindOther:
 		return ops.forward(RouteReasonNotASelect, "not a select")
+	}
+	// A SELECT from here on. One written in the copy's SQL can only fail on
+	// MySQL, whichever rung forwards it: its error says so (#3377).
+	forwardSelect := ops.forward
+	ops.forward = func(reason RouteReason, detail string) (*mysql.Result, error) {
+		return h.copyDialectHint(qstr)(forwardSelect(reason, detail))
 	}
 	h.mu.Lock()
 	pinned := h.routePinned
