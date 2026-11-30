@@ -104,8 +104,8 @@ func TestSQLAvgRefusalFor_2920(t *testing.T) {
 	if got := sqlAvgRefusalFor(in, "SELECT _bintrail_avg(k) FROM a, b", asked); got != "" {
 		t.Errorf("a reading that vetoes nothing: %q", got)
 	}
-	if asked.calls != 1 || strings.Join(asked.whole, ",") != "k,bo" || strings.Join(asked.other, ",") != "dc,s,dbl" {
-		t.Errorf("asked %d times, whole %q other %q; want once, whole k,bo and other dc,s,dbl", asked.calls, asked.whole, asked.other)
+	if asked.calls != 1 || strings.Join(asked.whole, ",") != "k,dc,bo" || strings.Join(asked.other, ",") != "s,dbl" {
+		t.Errorf("asked %d times, whole %q other %q; want once, whole k,dc,bo and other s,dbl", asked.calls, asked.whole, asked.other)
 	}
 	asked = &avgAsked{why: "x"}
 	if got := sqlAvgRefusalFor(in, "SELECT _bintrail_avg(k) FROM a", asked); !strings.HasSuffix(got, "x") {

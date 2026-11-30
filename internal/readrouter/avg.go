@@ -245,8 +245,14 @@ func mysqlAvgCall(rest, bl string, sources *avgSources) (call string, n int, ok 
 		return "", 0, false
 	}
 	name := "_bintrail_avg_int"
-	if blArgs, _, ok := callArgs(bl); ok && len(blArgs) == 1 && sources.sure(blArgs[0]) {
-		name = "_bintrail_avg"
+	if blArgs, _, ok := callArgs(bl); ok && len(blArgs) == 1 {
+		t := argText(blArgs[0])
+		if avgDistinct.MatchString(t) {
+			t = t[len("distinct"):]
+		}
+		if sources.sure(t) {
+			name = "_bintrail_avg"
+		}
 	}
 	arg := argText(args[0])
 	if avgDistinct.MatchString(arg) {
@@ -282,9 +288,6 @@ var (
 	avgColumnList = regexp.MustCompile(`(?i)^[\s\v]*\([^()]*\)[\s\v]*as[\s\v]*\([\s\v(]*(?:select|with)\b`)
 	// avgRenamed is what follows a subquery that names its columns.
 	avgRenamed = regexp.MustCompile("(?i)^[\\s\\v]*(?:as[\\s\\v]+)?(?:`[^`]*`|\"[^\"]*\"|[\\pL\\pN_$]+)[\\s\\v]*\\(")
-	// avgOddName is a quoted name with a parenthesis or a quote in it, which
-	// would be counted as one of the statement's.
-	avgOddName = regexp.MustCompile("`[^`]*[()'\"][^`]*`|\"[^\"]*[()'`][^\"]*\"")
 	// avgNotSure are calls divSideAllowed lets past and an average does not.
 	avgNotSure = regexp.MustCompile(`(?i)\bnullif\b`)
 	// avgWholeWritten is a whole number written, or NULL.
@@ -300,9 +303,17 @@ type avgItem struct{ name, text string }
 // newAvgSources reads bl, a statement blanked.
 func newAvgSources(bl string) *avgSources {
 	src := &avgSources{unsure: map[string]bool{}}
-	if avgSetOperation.MatchString(bl) || avgOddName.MatchString(bl) {
+	if avgSetOperation.MatchString(bl) {
 		src.all = true
 		return src
+	}
+	for _, name := range divNameToken.FindAllString(bl, -1) {
+		if (name[0] == '`' || name[0] == '"') && strings.ContainsAny(name, "()'") {
+			// A parenthesis or a quote in a name would be counted as one of
+			// the statement's.
+			src.all = true
+			return src
+		}
 	}
 	var items []avgItem
 	for _, l := range avgSelect.FindAllStringIndex(bl, -1) {
