@@ -195,6 +195,11 @@ main() {
     aarch64|arm64) ARCH=arm64; HS_FILE=$HS_FILE_ARM64; HS_SHA=$HS_SHA_ARM64 ;;
     *) die "this installer supports amd64 and arm64 machines, and this one is $(uname -m)." ;;
   esac
+  if [ "$FOR" = mysql ]; then
+    # The first copy of a MySQL needs mydumper; said before anything is installed.
+    eval "MYD_SHA=\${MYD_SHA_${VERSION_CODENAME:-none}_${ARCH}:-}"
+    [ -n "$MYD_SHA" ] || die "there is no mydumper build for ${VERSION_CODENAME:-this system} on $ARCH, which the first copy of a MySQL needs, so nothing was installed. The Docker installation carries one: $START_PAGE"
+  fi
   command -v curl >/dev/null 2>&1 || die "curl is needed to download DBTrail."
   install -d -m 0755 "$R/var/log"
   [ -e "$LOG" ] || install -m 0600 /dev/null "$LOG"
@@ -555,8 +560,7 @@ mydumper_install() {
       return 0
     fi
   fi
-  eval "sha=\${MYD_SHA_${VERSION_CODENAME}_${ARCH}:-}"
-  [ -n "$sha" ] || die "there is no mydumper build for $VERSION_CODENAME on $ARCH, which the first copy of a MySQL needs. The Docker installation carries one: $START_PAGE"
+  sha=$MYD_SHA
   f="mydumper_${MYD_VERSION}.${VERSION_CODENAME}_${ARCH}.deb"
   fetch "https://github.com/mydumper/mydumper/releases/download/v${MYD_VERSION}/$f" "$WORK/$f" || die "could not download $f"
   [ "$(sha_of "$WORK/$f")" = "$sha" ] || die "$f is not the file this installer pins, so it is not installed."

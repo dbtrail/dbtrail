@@ -95,7 +95,7 @@ exit 0
 	// each one should have is given by the test (a wrong one by a test of
 	// the refusal).
 	"sha256sum": `#!/bin/sh
-case "$1" in
+case "${1##*/}" in
   *hs.tar.xz) v=$STUB_SHA_HS ;;
   *mydumper*) v=$STUB_SHA_MYD ;;
   *) v=$STUB_SHA_PKG ;;
@@ -753,7 +753,7 @@ func TestServerInstaller_refusals(t *testing.T) {
 		{"another architecture", nil, []string{"STUB_ARCH=riscv64"}, "this one is riscv64"},
 		{"wrong FOR", nil, []string{"DBTRAIL_FOR=oracle"}, `DBTRAIL_FOR is "oracle"`},
 		{"two-line DSN", nil, []string{"INDEX_DSN=a\nb"}, "more than one line"},
-		{"no mydumper for this system", nil, []string{"STUB_ARCH=aarch64", "STUB_SHA_HS=" + pinned(t, "HS_SHA_ARM64")}, "no mydumper build for jammy on arm64"},
+		{"no mydumper for this system", nil, []string{"STUB_ARCH=aarch64"}, "no mydumper build for jammy on arm64, which the first copy of a MySQL needs, so nothing was installed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root := newServerRoot(t)
@@ -764,8 +764,15 @@ func TestServerInstaller_refusals(t *testing.T) {
 			if !r.failed || !strings.Contains(r.out, c.want) {
 				t.Errorf("want a refusal saying %q:\n%s", c.want, r.out)
 			}
+			// Each is found before anything is installed.
+			if strings.Contains(r.calls, "apt-get") || strings.Contains(r.calls, "curl https://github.com") {
+				t.Errorf("the refusal came after something was installed:\n%s", r.calls)
+			}
 		})
 	}
+	// An installation for PostgreSQL servers needs no mydumper, so the same
+	// machine takes it.
+	mustInstall(t, newServerRoot(t), "STUB_ARCH=aarch64", "STUB_SHA_HS="+pinned(t, "HS_SHA_ARM64"), "DBTRAIL_FOR=postgres")
 	// Not root: the command it prints puts the variable after sudo.
 	r := installServer(t, newServerRoot(t), "STUB_UID=1000", "DBTRAIL_FOR=postgres")
 	if !strings.Contains(r.out, "| sudo DBTRAIL_FOR=postgres sh") {
