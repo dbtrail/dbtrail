@@ -301,10 +301,10 @@ func temporalColumns(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	// AVG rule since #2920 (readrouter.AvgVeto, asked once the table's columns
 	// are known), so the two AVG statements, AVG(dt) over a DATETIME column
 	// and AVG(x) over an alias in a subquery, are refused by it, let past it
-	// for their cost, and refused by the copy's average of whole numbers,
-	// which is the veto's (#3388). They are still answered by the source. YEAR(created_on) + 1 is vetoed from the text since #2848. A
-	// date plus a day is the copy's to decline since #2849: MySQL answers it
-	// as a DATE.
+	// for their cost, and refused by the copy's average, which is the
+	// veto's (#3388). They are still answered by the source.
+	// YEAR(created_on) + 1 is vetoed from the text since #2848. A date plus a
+	// day is the copy's to decline since #2849: MySQL answers it as a DATE.
 	//
 	// Every statement here is expensive: what the copy declined for how it
 	// reads a type, and YEAR(created_on) + 1, are the copy's for their cost

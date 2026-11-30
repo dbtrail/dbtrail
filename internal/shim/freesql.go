@@ -428,8 +428,9 @@ func (h *Handler) copyOpts() readrouter.CopyOptions {
 	// too; the console keeps on MySQL a call whose dates are not date columns
 	// or clock calls (readrouter.TimestampDiffVeto). MySQLAvg: AVG as the
 	// copy's exact average, defined there too (#2920, #3388); the
-	// console keeps on MySQL an AVG of anything else, or one used other than
-	// as a column of the select list (readrouter.AvgVeto).
+	// console keeps on MySQL an AVG of anything but a whole-number or DECIMAL
+	// column, or one used other than as a column of the select list
+	// (readrouter.AvgVeto).
 	// MySQLLength: LENGTH and OCTET_LENGTH as the copy's strlen, a count of
 	// bytes as MySQL's (#2918); the console keeps on MySQL a call whose
 	// argument is not a text column in utf8mb4, utf8mb3 or ascii
