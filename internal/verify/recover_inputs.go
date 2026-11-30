@@ -303,7 +303,7 @@ func captureGapInWindow(ctx context.Context, db *sql.DB, since, until time.Time)
 }
 
 // classifyCaptureGap is the pure half of captureGapInWindow. It reads GapLostAt
-// only: an operator's acknowledgement (GapAckedAt) silences the alarm and
+// and GapLostFrom only: an operator's acknowledgement (GapAckedAt) silences the alarm and
 // leaves the loss on record, so an acknowledged loss inside the window is
 // still inconclusive.
 func classifyCaptureGap(ss *status.StreamStateInfo, since, until time.Time) (captureGapVerdict, string) {
@@ -320,14 +320,21 @@ func classifyCaptureGap(ss *status.StreamStateInfo, since, until time.Time) (cap
 		return captureGapNoneStamped, ""
 	}
 
-	at := ss.GapLostAt.Time
-	// Inclusive on BOTH ends, unlike reconstruct.gapInWindow's (since, until]:
-	// a loss stamped exactly at Since still means the events at the window's
-	// oldest edge are gone, and this gate is fail-safe by construction.
-	if at.Before(since) || at.After(until) {
+	at, from := ss.GapLostAt.Time, ss.GapLossStart()
+	// The loss may have taken events from `from` (the last change saved
+	// before the first loss on record) through `at` (the latest detection);
+	// the window is in doubt when it overlaps that span. Inclusive on BOTH
+	// ends, unlike reconstruct.gapInWindow's (since, until]: a loss stamped
+	// exactly at Since still means the events at the window's oldest edge are
+	// gone, and this gate is fail-safe by construction.
+	if at.Before(since) || from.After(until) {
 		return captureGapNoneStamped, ""
 	}
 	msg := fmt.Sprintf("the index recorded a permanent capture loss at %s (stream_state.gap_lost_at), inside this window", at.UTC().Format(time.RFC3339))
+	if from.Before(at) {
+		msg = fmt.Sprintf("the index recorded a permanent capture loss that may have taken changes made between %s and %s (stream_state.gap_lost_from to gap_lost_at), which overlaps this window",
+			from.UTC().Format(time.RFC3339), at.UTC().Format(time.RFC3339))
+	}
 	if d := strings.TrimSpace(ss.GapLostDetail.String); d != "" {
 		msg += ": " + d
 	}

@@ -496,8 +496,9 @@ func TestPersistGapAutoAdvance_stampIsUpsert(t *testing.T) {
 	}
 	defer db.Close()
 
-	mock.ExpectExec(`(?s)INSERT INTO stream_state\s+\(id, mode,.*gap_lost_at, gap_lost_detail\)`+
+	mock.ExpectExec(`(?s)INSERT INTO stream_state\s+\(id, mode,.*gap_lost_at, gap_lost_detail, gap_lost_from\)`+
 		`.*ON DUPLICATE KEY UPDATE\s+`+
+		`gap_lost_from = IF\(.*\),\s+`+
 		`gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = VALUES\(gap_lost_detail\),\s+gap_acked_at\s+= NULL\s*$`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),

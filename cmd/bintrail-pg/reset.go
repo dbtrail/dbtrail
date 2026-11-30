@@ -16,6 +16,7 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/cli"
 	"github.com/dbtrail/dbtrail/internal/config"
+	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/pgcapture"
 )
 
@@ -286,14 +287,19 @@ func clearCheckpoint(ctx context.Context, db *sql.DB) (clearOutcome, error) {
 	// The stamp withdraws any acknowledgement of an earlier loss in the same
 	// statement (gap_acked_at = NULL): this discard is a new loss, and it must
 	// not be born acknowledged.
-	_, err = tx.ExecContext(ctx, stampDiscardSQL(true), detail)
-	if isUnknownColumnErr(err) {
-		// An index whose stream_state has no gap_acked_at yet (the stream adds
-		// the column when it starts; reset does not migrate). No
-		// acknowledgement can be on record there, so the stamp without that
-		// assignment means the same thing. A failed statement does not end
-		// the transaction, and the row lock is still held.
-		_, err = tx.ExecContext(ctx, stampDiscardSQL(false), detail)
+	//
+	// reset does not migrate (the stream adds columns when it starts), so the
+	// index may predate gap_lost_from, or gap_acked_at and gap_lost_from
+	// (added in that order). On the unknown-column error, and only on it, the
+	// stamp is retried without the newest assignment: no start can be on
+	// record without its column, and no acknowledgement without its own. A
+	// failed statement does not end the transaction, and the row lock is
+	// still held.
+	for _, v := range []struct{ ack, from bool }{{true, true}, {true, false}, {false, false}} {
+		_, err = tx.ExecContext(ctx, stampDiscardSQL(v.ack, v.from), detail)
+		if !isUnknownColumnErr(err) {
+			break
+		}
 	}
 	if err != nil {
 		return clearOutcome{}, err
@@ -326,16 +332,23 @@ func clearCaughtUp(ctx context.Context, tx *sql.Tx) error {
 }
 
 // stampDiscardSQL is the one statement that both records a discarded checkpoint
-// as a permanent loss and clears the cursor. withAck adds gap_acked_at = NULL;
-// false is only for an index that does not have that column.
-func stampDiscardSQL(withAck bool) string {
-	ack := ""
+// as a permanent loss and clears the cursor. withAck adds gap_acked_at = NULL
+// and withFrom the start of the loss (indexer.GapLostFromSQL); false is only
+// for an index that does not have that column. The start is assigned FIRST:
+// it reads last_event_time and last_checkpoint, which this same statement
+// clears and moves to now, and MySQL evaluates assignments left to right.
+func stampDiscardSQL(withAck, withFrom bool) string {
+	ack, from := "", ""
 	if withAck {
 		ack = `
 			gap_acked_at    = NULL,`
 	}
+	if withFrom {
+		from = `
+			` + indexer.GapLostFromSQL + `,`
+	}
 	return `
-		UPDATE stream_state SET
+		UPDATE stream_state SET` + from + `
 			gap_lost_at     = UTC_TIMESTAMP(),
 			gap_lost_detail = ?,` + ack + `
 			binlog_file     = '',

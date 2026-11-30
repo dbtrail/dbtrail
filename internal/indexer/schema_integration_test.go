@@ -134,6 +134,36 @@ func TestEnsureSchemaAddsGapAckedAtColumn(t *testing.T) {
 	}
 }
 
+// TestEnsureSchemaAddsGapLostFromColumn: an index that predates the start of
+// a loss gains stream_state.gap_lost_from as a nullable DATETIME, idempotently,
+// born NULL (a loss already on record keeps the point rule).
+func TestEnsureSchemaAddsGapLostFromColumn(t *testing.T) {
+	db, _ := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+
+	testutil.MustExec(t, db, `ALTER TABLE stream_state DROP COLUMN gap_lost_from`)
+	testutil.MustExec(t, db, `INSERT INTO stream_state (id, mode, server_id, last_checkpoint, gap_lost_at, gap_lost_detail)
+		VALUES (1, 'gtid', 7, UTC_TIMESTAMP(), UTC_TIMESTAMP(), 'purged')`)
+	for range 2 {
+		if err := EnsureSchema(db); err != nil {
+			t.Fatalf("EnsureSchema: %v", err)
+		}
+	}
+	var dataType, isNullable string
+	if err := db.QueryRow(`SELECT DATA_TYPE, IS_NULLABLE FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'stream_state'
+		  AND COLUMN_NAME = 'gap_lost_from'`).Scan(&dataType, &isNullable); err != nil {
+		t.Fatalf("read gap_lost_from column: %v", err)
+	}
+	if dataType != "datetime" || isNullable != "YES" {
+		t.Errorf("gap_lost_from = %s nullable=%s, want datetime YES", dataType, isNullable)
+	}
+	var fromSet bool
+	if err := db.QueryRow(`SELECT gap_lost_from IS NOT NULL FROM stream_state WHERE id = 1`).Scan(&fromSet); err != nil || fromSet {
+		t.Errorf("the column must be born NULL: set=%v err=%v", fromSet, err)
+	}
+}
+
 // TestEnsureSchemaAddsFKRuleColumns pins the cascade-recovery migration: a
 // pre-cascade install must gain fk_constraints.delete_rule/update_rule as
 // NOT NULL DEFAULT ” (existing rows backfill to "" = unknown), idempotently.

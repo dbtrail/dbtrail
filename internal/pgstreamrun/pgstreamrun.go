@@ -563,6 +563,10 @@ var ackCheckpoint = (*pgcapture.Capturer).AckCommitted
 // reading of a capture that cannot resume. One migrates the schema before this runs, so
 // the column exists.)
 //
+// The stamp also records where the first loss started (indexer.GapLostFromSQL):
+// the last change saved before the slot was lost. A retry stamps again and moves
+// gap_lost_at, never that start.
+//
 // Best-effort, layered on an ALREADY-fatal lost-slot error (no checkpoint is advanced —
 // we are aborting): if the stamp fails we log and let the original fatal error
 // propagate, never masking it. The detail is the lost-slot error text, which names the
@@ -574,9 +578,10 @@ var ackCheckpoint = (*pgcapture.Capturer).AckCommitted
 // reaches this stamp on that next run.
 func persistSlotLostPG(db *sql.DB, serverID uint32, detail string, logger *slog.Logger) {
 	_, err := db.Exec(`
-		INSERT INTO stream_state (id, mode, flavor, server_id, last_checkpoint, gap_lost_at, gap_lost_detail)
-		VALUES (1, 'gtid', ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)
+		INSERT INTO stream_state (id, mode, flavor, server_id, last_checkpoint, gap_lost_at, gap_lost_detail, gap_lost_from)
+		VALUES (1, 'gtid', ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?, UTC_TIMESTAMP())
 		ON DUPLICATE KEY UPDATE
+			`+indexer.GapLostFromSQL+`,
 			gap_lost_at     = UTC_TIMESTAMP(),
 			gap_lost_detail = VALUES(gap_lost_detail),
 			gap_acked_at    = NULL,

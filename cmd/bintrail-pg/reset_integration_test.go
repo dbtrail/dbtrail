@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/testutil"
@@ -32,10 +33,10 @@ func TestClearCheckpoint_Integration(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO stream_state
 			(id, mode, flavor, binlog_file, binlog_position, gtid_set,
-			 events_indexed, server_id, last_checkpoint, gap_lost_at, gap_lost_detail, gap_acked_at, caught_up_at, pg_capture_from_lsn,
+			 events_indexed, server_id, last_event_time, last_checkpoint, gap_lost_at, gap_lost_detail, gap_acked_at, caught_up_at, pg_capture_from_lsn,
 			 pg_caught_up_source_at)
 		VALUES (1, 'gtid', 'postgres', '0/1A2B3C4', 27440068, '0/1A2B3C4',
-			 42, 9, UTC_TIMESTAMP(), UTC_TIMESTAMP(), 'prior slot loss', UTC_TIMESTAMP(), UTC_TIMESTAMP(6), 4096,
+			 42, 9, '2026-04-01 09:00:00', UTC_TIMESTAMP(), UTC_TIMESTAMP(), 'prior slot loss', UTC_TIMESTAMP(), UTC_TIMESTAMP(6), 4096,
 			 UTC_TIMESTAMP(6))`); err != nil {
 		t.Fatalf("seed checkpoint: %v", err)
 	}
@@ -79,9 +80,15 @@ func TestClearCheckpoint_Integration(t *testing.T) {
 	if !gapAt.Valid || gapDetail.String != res.lossDetail {
 		t.Errorf("discard not stamped: gap_lost_at=%v detail=%q (want %q)", gapAt, gapDetail.String, res.lossDetail)
 	}
-	var acked sql.NullTime
-	if err := db.QueryRowContext(ctx, `SELECT gap_acked_at FROM stream_state WHERE id = 1`).Scan(&acked); err != nil {
+	var acked, from sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT gap_acked_at, gap_lost_from FROM stream_state WHERE id = 1`).Scan(&acked, &from); err != nil {
 		t.Fatal(err)
+	}
+	// The prior loss (stamped before gap_lost_from, so with none) started no
+	// later than its own detection, and the discard at the last saved change
+	// (2026-04-01 09:00) — the older one, read before the reset cleared it.
+	if want := time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC); !from.Valid || !from.Time.Equal(want) {
+		t.Errorf("gap_lost_from = %v, want the last change saved before the reset, %v", from, want)
 	}
 	if acked.Valid {
 		t.Errorf("a discard is a new loss: the earlier acknowledgement must be withdrawn, got gap_acked_at=%v", acked.Time)
@@ -97,6 +104,19 @@ func TestClearCheckpoint_Integration(t *testing.T) {
 	readBack()
 	if !gapAt.Valid || gapDetail.String != resetDetail {
 		t.Errorf("no-checkpoint clear erased/altered the loss record: at=%v detail=%q", gapAt, gapDetail.String)
+	}
+
+	// An index that predates gap_lost_from (reset does not migrate): the
+	// discard is still stamped.
+	testutil.MustExec(t, db, "ALTER TABLE stream_state DROP COLUMN gap_lost_from")
+	testutil.MustExec(t, db, "UPDATE stream_state SET binlog_position = 27440068, gap_lost_detail = 'x' WHERE id = 1")
+	res4, err := clearCheckpoint(ctx, db)
+	if err != nil || res4.rows != 1 || res4.lossDetail == "" {
+		t.Fatalf("clear on an index without gap_lost_from = (%+v, %v), want the discard stamped", res4, err)
+	}
+	readBack()
+	if gapDetail.String != res4.lossDetail {
+		t.Errorf("discard not stamped without gap_lost_from: detail %q", gapDetail.String)
 	}
 
 	if _, err := db.ExecContext(ctx, "DROP TABLE stream_state"); err != nil {

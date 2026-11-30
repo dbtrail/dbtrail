@@ -29,8 +29,129 @@ func TestGapInWindow(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := gapInWindow(c.gapAt, since, until); got != c.want {
-				t.Errorf("gapInWindow(%v, %v, %v) = %v, want %v", c.gapAt, since, until, got, c.want)
+			// No recorded start: the loss is the point gapAt, today's rule.
+			if got := gapInWindow(c.gapAt, c.gapAt, since, until); got != c.want {
+				t.Errorf("gapInWindow(%v, %v, %v, %v) = %v, want %v", c.gapAt, c.gapAt, since, until, got, c.want)
+			}
+		})
+	}
+}
+
+// TestGapInWindow_span pins the span rule: a loss may have taken events from
+// lostFrom (the last change saved before the first loss) through gapAt (the
+// latest detection), and any window overlapping that span is refused.
+func TestGapInWindow_span(t *testing.T) {
+	from := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	at := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+	h := time.Hour
+	cases := []struct {
+		name         string
+		since, until time.Time
+		want         bool
+	}{
+		{"window between the last saved change and the detection", from.Add(h), at.Add(-h), true},
+		{"window ending exactly at the start (until is inclusive)", from.Add(-2 * h), from, true},
+		{"window ending just before the start", from.Add(-2 * h), from.Add(-time.Second), false},
+		{"window starting exactly at the detection (since is exclusive)", at, at.Add(h), false},
+		{"window starting just before the detection", at.Add(-time.Second), at.Add(h), true},
+		{"window covering the whole span", from.Add(-h), at.Add(h), true},
+		{"window entirely after the detection", at.Add(h), at.Add(2 * h), false},
+		{"window entirely before the start", from.Add(-3 * h), from.Add(-2 * h), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := gapInWindow(from, at, c.since, c.until); got != c.want {
+				t.Errorf("gapInWindow(%v, %v, %v, %v) = %v, want %v", from, at, c.since, c.until, got, c.want)
+			}
+		})
+	}
+}
+
+// TestCaptureGapStatus_spanFromLastSavedChange drives the real loader: a
+// window that lies after the last saved change and before the detection holds
+// no detection time, so the point rule accepted it; the events in it are
+// gone. The reason must name both ends and no CLI flag.
+func TestCaptureGapStatus_spanFromLastSavedChange(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	from := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	at := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+	mock.ExpectQuery("SELECT mode, binlog_file").
+		WillReturnRows(streamStateRows(at, "binlogs purged"))
+	mock.ExpectQuery("SELECT gap_acked_at").
+		WillReturnRows(sqlmock.NewRows([]string{"gap_acked_at"}).AddRow(nil))
+	mock.ExpectQuery("SELECT gap_lost_from").
+		WillReturnRows(sqlmock.NewRows([]string{"gap_lost_from"}).AddRow(from))
+
+	gap, err := CaptureGapStatus(context.Background(), db, from.Add(time.Hour), at.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("CaptureGapStatus: %v", err)
+	}
+	if gap == nil {
+		t.Fatal("a window between the last saved change and the detection must be refused")
+	}
+	if !gap.From.Equal(from) || !gap.At.Equal(at) {
+		t.Errorf("gap span = %v..%v, want %v..%v", gap.From, gap.At, from, at)
+	}
+	reason := gap.Reason()
+	for _, want := range []string{"between 2026-06-01T10:00:00Z and 2026-06-01T14:00:00Z", "binlogs purged"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason %q missing %q", reason, want)
+		}
+	}
+	if strings.Contains(reason, "--") || strings.Contains(reason, "MySQL") {
+		t.Errorf("reason must carry no CLI flag and no source name: %q", reason)
+	}
+	t.Logf("reason: %s", reason)
+}
+
+// TestCaptureGapStatus_legacyNullStartIsThePointRule: a loss stamped before
+// gap_lost_from existed (NULL) or an index without the column behaves as
+// before — only a window holding the detection time is refused.
+func TestCaptureGapStatus_legacyNullStartIsThePointRule(t *testing.T) {
+	at := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name string
+		from func(*sqlmock.ExpectedQuery)
+	}{
+		{"NULL start", func(q *sqlmock.ExpectedQuery) {
+			q.WillReturnRows(sqlmock.NewRows([]string{"gap_lost_from"}).AddRow(nil))
+		}},
+		{"no column", func(q *sqlmock.ExpectedQuery) {
+			q.WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_lost_from' in 'field list'"})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, w := range []struct {
+				since, until time.Time
+				want         bool
+			}{
+				{at.Add(-3 * time.Hour), at.Add(-time.Hour), false},
+				{at.Add(-time.Hour), at, true},
+			} {
+				db, mock, err := sqlmock.New()
+				if err != nil {
+					t.Fatalf("sqlmock.New: %v", err)
+				}
+				mock.ExpectQuery("SELECT mode, binlog_file").WillReturnRows(streamStateRows(at, "old"))
+				mock.ExpectQuery("SELECT gap_acked_at").
+					WillReturnRows(sqlmock.NewRows([]string{"gap_acked_at"}).AddRow(nil))
+				c.from(mock.ExpectQuery("SELECT gap_lost_from"))
+				gap, err := CaptureGapStatus(context.Background(), db, w.since, w.until)
+				db.Close()
+				if err != nil {
+					t.Fatalf("CaptureGapStatus: %v", err)
+				}
+				if (gap != nil) != w.want {
+					t.Errorf("window (%v, %v]: refused=%v, want %v", w.since, w.until, gap != nil, w.want)
+				}
+				if gap != nil && strings.Contains(gap.Reason(), "between") {
+					t.Errorf("a loss with no recorded start must keep the point message: %q", gap.Reason())
+				}
 			}
 		})
 	}

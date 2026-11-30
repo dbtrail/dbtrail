@@ -103,6 +103,14 @@ type StreamStateInfo struct {
 	// readers use GapLostAt; the alarm surfaces use GapUnacknowledged.
 	GapLostAt     sql.NullTime
 	GapLostDetail sql.NullString
+	// GapLostFrom is where the FIRST loss on record started: the time of the
+	// last change capture had saved when that loss was stamped
+	// (stream_state.gap_lost_from). Events are lost from there on, not from the
+	// moment the loss was noticed, and a later loss (or a lost slot stamped
+	// again on every retry) moves GapLostAt but never this. Read it through
+	// GapLossStart. Invalid on an index without the column or on a loss stamped
+	// before it existed; the loss then covers GapLostAt alone, as before.
+	GapLostFrom sql.NullTime
 	// GapAckedAt is when an operator acknowledged the loss in GapLostAt
 	// (stream_state.gap_acked_at). Every writer that stamps a loss sets it back
 	// to NULL in the same statement, so a new loss is never born acknowledged.
@@ -568,6 +576,13 @@ func LoadStreamState(ctx context.Context, db *sql.DB) (*StreamStateInfo, error) 
 			s.GapAckedAt = sql.NullTime{}
 			slog.Warn("could not load gap_acked_at; a recorded capture loss will read as unacknowledged", "error", err)
 		}
+		// gap_lost_from is newer still, loaded apart for the same reason. A
+		// failed read leaves it invalid: the loss then covers its detection
+		// time alone, which is the rule from before the column existed.
+		if err := loadGapLostFrom(ctx, db, s); err != nil {
+			s.GapLostFrom = sql.NullTime{}
+			slog.Warn("could not load gap_lost_from; a recorded capture loss is checked at its detection time only", "error", err)
+		}
 	}
 	if err := loadSourceHealth(ctx, db, s); err != nil {
 		slog.Warn("could not load source_health; keeping stream state without it", "error", err)
@@ -614,6 +629,17 @@ func (s *StreamStateInfo) GapAcknowledged() bool {
 	return s != nil && GapLossAcknowledged(s.GapLostAt, s.GapAckedAt)
 }
 
+// GapLossStart is the start of the span a recorded loss may have taken
+// events from: GapLostFrom, or GapLostAt when that is unknown or later (the
+// two come from different clocks). A window is missing events when it
+// overlaps [GapLossStart, GapLostAt]. Meaningful only when GapLostAt is set.
+func (s *StreamStateInfo) GapLossStart() time.Time {
+	if s.GapLostFrom.Valid && s.GapLostFrom.Time.Before(s.GapLostAt.Time) {
+		return s.GapLostFrom.Time
+	}
+	return s.GapLostAt.Time
+}
+
 // GapUnacknowledged reports whether a loss is on record that nobody has
 // acknowledged: the condition every ALARM surface keys on (the continuity
 // verdict, the status banner, --fail-on-gap, the console's lost_position
@@ -630,6 +656,17 @@ func (s *StreamStateInfo) GapUnacknowledged() bool {
 // and an empty row leave GapAckedAt invalid, which reads as unacknowledged.
 func loadGapAckedAt(ctx context.Context, db *sql.DB, s *StreamStateInfo) error {
 	err := db.QueryRowContext(ctx, `SELECT gap_acked_at FROM stream_state WHERE id = 1`).Scan(&s.GapAckedAt)
+	if isUnknownColumnErr(err) || errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+// loadGapLostFrom reads gap_lost_from with loadGapAckedAt's tolerance: the
+// unknown column (an index stamped before it existed) and an empty row leave
+// it invalid.
+func loadGapLostFrom(ctx context.Context, db *sql.DB, s *StreamStateInfo) error {
+	err := db.QueryRowContext(ctx, `SELECT gap_lost_from FROM stream_state WHERE id = 1`).Scan(&s.GapLostFrom)
 	if isUnknownColumnErr(err) || errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
