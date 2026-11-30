@@ -110,40 +110,29 @@ unless you give `--slot`):
 dbtrail server add --flavor postgres -h pg1.example.com -u dbtrail -p -d shop --publication bintrail_pub
 ```
 
-It runs the same checks and saves nothing until they all pass. When one fails,
-it prints, after the checks, **one block that fixes what they found**, made for
-this database from what DBTrail read there: paste it in the terminal where
-`PGHOST`, `PGUSER` and `PGPASSWORD` are set for a superuser (on RDS and Aurora,
-the master user), then run `server add` again. DBTrail runs none of it: the
-checks only read. The block, in this order:
+It runs the same checks, prints each one that fails with its fix, and saves
+nothing until they all pass. After a failure it also prints, on PostgreSQL 15
+and later, **one block to paste** in bash or zsh, made from what it read in this
+database, where `PGHOST`, `PGPORT`, `PGUSER` and `PGPASSWORD` reach the server
+as a superuser or as the owner of the tables. DBTrail runs none of it: it only
+reads the catalog. The block holds only:
 
-- grants the role DBTrail connects as what the first copy reads (`USAGE` on
-  each schema, `SELECT` on each table, a partition in another schema
-  included);
-- makes the publication publish insert, update, delete and truncate, or
-  creates it when it does not exist, listing every table of the database
-  outside PostgreSQL's own schemas and extensions (or of `--schemas`), with
-  `publish_generated_columns = stored` on PostgreSQL 18 when a table has a
-  stored generated column, and the same on any other publication of such a
-  table, before the table is put at `REPLICA IDENTITY FULL` (so the
-  application's `UPDATE` and `DELETE` keep working);
-- puts every table, and every partition, below `REPLICA IDENTITY FULL` at
-  `FULL`, all of them, however many;
-- with `wal_level` below `logical`: on your own server, `ALTER SYSTEM`; on RDS
-  and Aurora, the `aws rds` commands that turn on `rds.logical_replication` in
-  the instance's (or cluster's) parameter group, with the name and region read
-  from the endpoint, or a line to fill in. The restart or the reboot is said
-  below the block: it stops the database for a moment, so you run it when it can.
+- the missing `GRANT USAGE` on each schema and `GRANT SELECT` on each table for
+  the role DBTrail connects as;
+- `ALTER TABLE ... REPLICA IDENTITY FULL`, one table and partition at a time,
+  each waiting 3 seconds at most for its lock;
+- last, the publication, if it does not exist. If an earlier statement stopped,
+  it is not made: paste the block again, every statement can be repeated;
+- `ALTER SYSTEM SET wal_level = 'logical'` on your own server, if the rest ended
+  well. The restart is yours. On a managed PostgreSQL it gives a link instead.
 
-The SQL runs in one transaction (`psql --single-transaction`, stopping at the
-first error), against the database it was made for whatever `PGDATABASE` says.
-What has no safe fix is a note above the block that says what to decide, and
-the table is left out: a VIRTUAL generated column (PostgreSQL 18), a
-`DEFERRABLE` primary key, a row filter or a column list on the publication, a
-name with a line break, another control character or `!` in it. The block
-itself holds no note: only commands, and the SQL in a quoted here-document, so
-no name of the database is read by the shell. A source older than PostgreSQL 15
-gets each check's fix as before.
+It never changes a publication that exists, and it leaves a table out, with a
+note that says why, when putting it at `FULL` could stop your application's
+`UPDATE` and `DELETE` or change what another reader receives: a table another
+publication has, one published with a column list or a row filter, a generated
+column on PostgreSQL 18, a `DEFERRABLE` primary key, table inheritance, a
+partitioned table with no primary key or with a foreign or unlogged partition,
+and a name that cannot be pasted. The fixes the checks print are unchanged.
 
 `--flavor postgres` has to be said: the question
 DBTrail asks an address to learn what answers there is in MySQL's protocol.

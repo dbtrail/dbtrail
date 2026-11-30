@@ -237,22 +237,14 @@ func (a ReadAccess) WholeSchemas() bool {
 // not; WholeSchemas says so, for the caller to tell. A list of schemas is cut
 // at readAccessNamed too, with a last line, a comment, that counts the rest.
 // Pure.
-func (a ReadAccess) Grants() []string { return a.grants(readAccessNamed) }
-
-// grants is Grants with a list of schemas cut at limit; a negative limit
-// cuts nothing.
-func (a ReadAccess) grants(limit int) []string {
+func (a ReadAccess) Grants() []string {
 	role := printable(quoteIdent(a.Role))
 	var out []string
 	add := func(kind string, schemas []string, stmt func(schema string) string) {
-		n := len(schemas)
-		if limit >= 0 {
-			n = min(n, limit)
-		}
-		for _, s := range schemas[:n] {
+		for _, s := range schemas[:min(len(schemas), readAccessNamed)] {
 			out = append(out, stmt(s))
 		}
-		if more := len(schemas) - n; more > 0 {
+		if more := len(schemas) - readAccessNamed; more > 0 {
 			out = append(out, fmt.Sprintf("-- and the same %s for %d more schema(s)", kind, more))
 		}
 	}

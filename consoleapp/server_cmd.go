@@ -1059,11 +1059,7 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			it = "it"
 		}
 		if res.Doctor != nil && res.Doctor.FixBlock != "" {
-			do := "Run the block above"
-			if len(res.Doctor.FixBlockAfter) > 0 {
-				do += ", do what it says below it"
-			}
-			return fmt.Errorf("%w: %s failed. %s, then run this command again", errNotAdded, plural(failed, "check"), do)
+			return fmt.Errorf("%w: %s failed. Run the block above, read its notes and the checks for what is left, and run the command again", errNotAdded, plural(failed, "check"))
 		}
 		return fmt.Errorf("%w: %s failed. Fix %s and run the command again", errNotAdded, plural(failed, "check"), it)
 	case res.Error != "" && res.Kept:
@@ -1212,20 +1208,12 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 			folded++
 			continue
 		}
-		texts := []string{ck.Detail, ck.Remediation}
-		if ck.InFixBlock && r.FixBlock != "" {
-			// What is wrong stays; what fixes it is the block below.
-			texts = []string{ck.Detail, pgFixedBelowLine}
-		}
-		for _, text := range texts {
+		for _, text := range []string{ck.Detail, ck.Remediation} {
 			for line := range strings.SplitSeq(strings.TrimRight(text, " \t\r\n"), "\n") {
 				if strings.TrimSpace(line) != "" {
 					fmt.Fprintf(out, "        %s\n", strings.TrimRight(line, " \t\r"))
 				}
 			}
-		}
-		if ck.InFixBlock && r.FixBlock != "" {
-			continue
 		}
 		for _, st := range ck.Statements {
 			fmt.Fprintf(out, "        %s\n", st)
@@ -1234,34 +1222,21 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 	if folded > 0 {
 		fmt.Fprintf(out, "  (tip = optional, DBTrail works without it. -v prints how to turn each on.)\n")
 	}
+	for _, n := range r.FixNotes {
+		fmt.Fprintf(out, "  note  %s\n", n)
+	}
 	if r.FixBlock != "" {
-		// The notes hold names of the database, so they come before the block
-		// and never in it. The block is not indented: it is pasted as printed.
-		for _, n := range r.FixBlockNotes {
-			fmt.Fprintf(out, "  note  %s\n", n)
-		}
-		fmt.Fprintf(out, "\n%s\n\n%s\n", pgFixBlockIntro, strings.TrimRight(r.FixBlock, "\n"))
-		if len(r.FixBlockAfter) > 0 {
-			fmt.Fprintf(out, "\nThen:\n")
-		}
-		for _, a := range r.FixBlockAfter {
-			fmt.Fprintf(out, "  %s\n", a)
-		}
-	} else if r.Failed > 0 {
-		for _, n := range r.FixBlockNotes {
-			fmt.Fprintf(out, "  note  %s\n", n)
-		}
+		// Not indented: it is pasted as it is printed.
+		fmt.Fprintf(out, "\n%s\n\n%s", pgFixIntro, r.FixBlock)
 	}
 	return r.Failed
 }
 
-// pgFixedBelowLine is what a check whose remedy is in the fix block says
-// in place of its remedy.
-const pgFixedBelowLine = "The block below fixes this, or a note says what is left to you."
-
-// pgFixBlockIntro comes before the fix block of a PostgreSQL source.
-const pgFixBlockIntro = "DBTrail made this block for this database from what it read there, and ran none of it.\n" +
-	"Paste it in the terminal where PGHOST, PGUSER and PGPASSWORD are set for a superuser of this PostgreSQL (on RDS and Aurora, the master user)."
+// pgFixIntro comes before the fix block of a PostgreSQL source.
+const pgFixIntro = "DBTrail made this block from what it read in this database, and ran none of it.\n" +
+	"Paste it in bash or zsh, where PGHOST, PGPORT, PGUSER and PGPASSWORD reach this PostgreSQL as a superuser or as the owner of the tables\n" +
+	"(on RDS and Aurora the master user is no superuser: use the owner of the tables).\n" +
+	"It waits 3 seconds at most for each lock: if it stops on a lock, paste it again."
 
 func plural(n int, word string) string {
 	if n == 1 {

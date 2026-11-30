@@ -24,167 +24,66 @@ import (
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
-// The fix block of `server add --flavor postgres` on a real PostgreSQL set
-// up wrong in every way the checks know of that has a fix: no publication,
-// tables below REPLICA IDENTITY FULL (more than 20, with capitals, spaces
-// and quotes in their names), a partitioned table with a partition in
-// another schema, a role without USAGE or SELECT, and on PostgreSQL 18 a
-// STORED generated column that another publication leaves out. The add
-// fails, prints the block, and changes nothing on the source. The block,
-// pasted exactly as printed in an interactive bash and zsh on a terminal of
-// their own, with the guide's variables set for the superuser (and PGDATABASE
-// set to another database, which the block must not use), fixes it: the add
-// passes, and on 18 the application still updates the table with the
-// generated column. No name of the database is run by the shell, whatever is
-// in it.
-func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
-	t.Run("bash", func(t *testing.T) { testServerAddPostgresFixBlock(t, "bash", "bash --norc --noprofile -i", false) })
-	t.Run("zsh", func(t *testing.T) { testServerAddPostgresFixBlock(t, "zsh", "zsh -f -i", false) })
-	// A publication that is there, publishes inserts alone, and holds tables
-	// of every kind with a fix.
-	t.Run("existing_publication", func(t *testing.T) { testServerAddPostgresFixBlock(t, "bash", "bash --norc --noprofile -i", true) })
+const (
+	fxPub, fxSlot, fxRole = "fx 'Pub'", "fx_slot", "fx_cap"
+	fxRolePW              = `pw 'with' "quotes" $x`
+	fxPwned               = "/tmp/fx_pwned"
+)
+
+// fxEnv is a database of its own on the PostgreSQL of dsn, the console, and a
+// person's terminal.
+type fxEnv struct {
+	t    *testing.T
+	ctx  context.Context
+	u    *url.URL // superuser, of the database
+	conn *pgconn.PgConn
+	c    *ctlClient
+	in   addInput
+	pg18 bool
 }
 
-// pasteIn runs block as if pasted in shell on a terminal of its own, as a
-// person does: script(1) gives it one.
-func pasteIn(ctx context.Context, shell, block string, env []string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	run := exec.CommandContext(ctx, "script", "-qefc", shell, "/dev/null")
-	run.WaitDelay = time.Second
-	run.Stdin = strings.NewReader(block + "\nexit\n")
-	run.Env = append(append(os.Environ(), "HISTFILE=/dev/null", "TERM=dumb"), env...)
-	return run.CombinedOutput()
-}
+func fxQuote(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
-func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string, existing bool) {
+func newFxEnv(t *testing.T, dsn, dbName, opts string) *fxEnv {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("script(1) is called as Linux has it")
 	}
-	if _, err := exec.LookPath(shellName); err != nil {
-		if os.Getenv("BINTRAIL_REQUIRE_ZSH") != "" {
+	if _, err := exec.LookPath("psql"); err != nil {
+		if os.Getenv("BINTRAIL_REQUIRE_PSQL") != "" {
 			t.Fatal(err)
 		}
 		t.Skip(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
-	baseDSN := testutil.SkipIfNoPostgres(t)
-	psql, err := exec.LookPath("psql")
-	if err != nil {
-		if os.Getenv("BINTRAIL_REQUIRE_PSQL") != "" {
-			t.Fatal("psql is not installed and BINTRAIL_REQUIRE_PSQL is set")
-		}
-		t.Skip("psql is not installed: the block is run by it")
-	}
-	t.Logf("psql: %s", psql)
-
-	const (
-		sales, other  = "fx Sales", "fx Other"
-		pub, otherPub = "fx Pub", "fx other pub"
-		slot          = "fx_slot"
-		role, rolePW  = "fx_cap", `pw 'with' "quotes" $x`
-	)
-	source, err := pgconn.Connect(ctx, baseDSN)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(func() { source.Close(context.Background()) })
-	exec1 := func(stmt string) {
-		t.Helper()
-		if _, _, err := pgText(t, source, stmt); err != nil {
-			t.Fatalf("source: %s: %v", stmt, err)
-		}
-	}
-	quietly := func(stmt string) { _, _ = source.Exec(context.Background(), stmt).ReadAll() }
-	cleanup := func() {
-		quietly(`DROP PUBLICATION IF EXISTS "` + pub + `"`)
-		quietly(`DROP PUBLICATION IF EXISTS "` + otherPub + `"`)
-		quietly(`DROP SCHEMA IF EXISTS "` + sales + `" CASCADE`)
-		quietly(`DROP SCHEMA IF EXISTS "` + other + `" CASCADE`)
-		quietly(`DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '` + role + `') THEN EXECUTE 'DROP OWNED BY ` + role + `'; END IF; END $$`)
-		quietly("DROP ROLE IF EXISTS " + role)
-		for range 50 {
-			quietly("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '" + slot + "' AND NOT active")
-			_, rows, err := pgText(t, source, "SELECT 1 FROM pg_replication_slots WHERE slot_name = '"+slot+"'")
-			if err != nil || len(rows) == 0 {
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-	cleanup()
-	t.Cleanup(cleanup)
-	_, rows, err := pgText(t, source, "SELECT current_setting('server_version_num')")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	t.Cleanup(cancel)
+	base, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var version int
-	fmt.Sscan(rows[0][0], &version)
-	pg18 := version >= 180000
-	t.Logf("PostgreSQL %d", version)
-
-	exec1(`CREATE ROLE ` + role + ` LOGIN REPLICATION PASSWORD '` + strings.ReplaceAll(rolePW, "'", "''") + `'`)
-	exec1(`CREATE SCHEMA "` + sales + `"`)
-	exec1(`CREATE SCHEMA "` + other + `"`)
-	exec1(`CREATE TABLE "` + sales + `"."Orders" (id int PRIMARY KEY, total numeric)`)
-	exec1(`CREATE TABLE "` + sales + `"."order ""items"" it's" (n int, sku text)`)
-	const pwned = "/tmp/fx_pwned"
-	_ = os.Remove(pwned)
-	hostile := []string{"a$(touch " + pwned + ")", "a`touch " + pwned + "`", "a;touch " + pwned, "x' ; touch " + pwned + " ; '",
-		`b\"s'q $HOME :pw \q`, "DBTRAIL_FIX", "# x", "ev!touch", "nl\nDBTRAIL_FIX\ntouch " + pwned}
-	qi := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
-	for _, h := range hostile {
-		exec1(`CREATE TABLE "` + sales + `".` + qi(h) + ` (id int, ` + qi(h) + ` int, PRIMARY KEY (id))`)
-		exec1(`CREATE TABLE "` + sales + `".` + qi("def "+h) + ` (id int CONSTRAINT ` + qi("k"+h) + ` PRIMARY KEY DEFERRABLE)`)
+	server, err := pgconn.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i := range 22 {
-		exec1(fmt.Sprintf(`CREATE TABLE "%s".t%02d (id int PRIMARY KEY, v text)`, sales, i))
-	}
-	exec1(`CREATE TABLE "` + sales + `".ev (id int, at date, PRIMARY KEY (id, at)) PARTITION BY RANGE (at)`)
-	exec1(`CREATE TABLE "` + other + `"."ev 2026" PARTITION OF "` + sales + `".ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`)
-	exec1(`CREATE TABLE "` + sales + `".ev2025 PARTITION OF "` + sales + `".ev FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')`)
-	if pg18 {
-		exec1(`CREATE TABLE "` + sales + `".gen_sto (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED)`)
-		exec1(`CREATE PUBLICATION "` + otherPub + `" FOR TABLE "` + sales + `".gen_sto`)
-	}
-	exec1(`INSERT INTO "` + sales + `"."Orders" VALUES (1, 10)`)
-	if pg18 {
-		for _, h := range hostile {
-			exec1(`CREATE TABLE "` + sales + `".` + qi("vir "+h) + ` (id int PRIMARY KEY, ` + qi(h) + ` int GENERATED ALWAYS AS (id * 2) VIRTUAL)`)
+	e := &fxEnv{t: t, ctx: ctx, conn: server}
+	cleanup := func() {
+		for _, s := range []string{"SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name LIKE 'fx\\_%' AND active",
+			"SELECT pg_sleep(0.3)", "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'fx\\_%'",
+			"DROP DATABASE IF EXISTS " + fxQuote(dbName) + " WITH (FORCE)", "DROP ROLE IF EXISTS " + fxRole} {
+			_, _ = server.Exec(context.Background(), s).ReadAll()
 		}
 	}
-
-	if existing {
-		list := []string{`"Orders"`, `"order ""items"" it's"`, "ev", "t21"}
-		if pg18 {
-			list = append(list, "gen_sto")
-		}
-		for _, h := range hostile {
-			if !strings.ContainsAny(h, "!\n") {
-				list = append(list, qi(h))
-			}
-		}
-		exec1(`CREATE PUBLICATION "` + pub + `" FOR TABLE "` + sales + `".` + strings.Join(list, `, "`+sales+`".`) + ` WITH (publish = 'insert')`)
+	cleanup()
+	t.Cleanup(func() { cleanup(); server.Close(context.Background()) })
+	e.exec("CREATE ROLE " + fxRole + " LOGIN REPLICATION PASSWORD '" + strings.ReplaceAll(fxRolePW, "'", "''") + "'")
+	e.exec("CREATE DATABASE " + fxQuote(dbName) + " " + opts)
+	e.u = &url.URL{Scheme: base.Scheme, User: base.User, Host: base.Host, Path: "/" + dbName, RawQuery: "sslmode=disable&client_encoding=UTF8"}
+	if e.conn, err = pgconn.Connect(ctx, e.u.String()); err != nil {
+		t.Fatal(err)
 	}
-
-	// What the add could change on the source, read as the superuser.
-	snapshot := func() string {
-		t.Helper()
-		_, rows, err := pgText(t, source, `SELECT string_agg(x, E'\n' ORDER BY x) FROM (
-			SELECT 'pub ' || pubname || ' ' || concat_ws(',', puballtables, pubinsert, pubupdate, pubdelete, pubtruncate) FROM pg_publication
-			UNION ALL SELECT 'rel ' || prpubid::text || ' ' || prrelid::text FROM pg_publication_rel
-			UNION ALL SELECT 'cls ' || c.oid::text || ' ' || c.relreplident::text || ' ' || COALESCE(c.relacl::text, '') FROM pg_class c
-			  JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname LIKE 'fx %'
-			UNION ALL SELECT 'nsp ' || nspname || ' ' || COALESCE(nspacl::text, '') FROM pg_namespace
-			UNION ALL SELECT 'slot ' || slot_name FROM pg_replication_slots
-			UNION ALL SELECT 'conf ' || name || '=' || COALESCE(setting, '') FROM pg_file_settings
-			UNION ALL SELECT 'role ' || rolname || ' ' || concat_ws(',', rolsuper, rolreplication) FROM pg_roles) s(x)`)
-		if err != nil || len(rows) != 1 {
-			t.Fatalf("snapshot: %v", err)
-		}
-		return rows[0][0]
-	}
+	t.Cleanup(func() { e.conn.Close(context.Background()) })
+	e.exec("CREATE SCHEMA " + fxQuote("s x"))
+	e.pg18 = e.query("SELECT current_setting('server_version_num')::int >= 180000") == "t"
 
 	mon, bootDSN := pgTestMonitor(t, ctx, time.Second)
 	reg, err := console.LoadRegistry(filepath.Join(t.TempDir(), "console-servers.yaml"))
@@ -197,190 +96,333 @@ func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string, existi
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	c := &ctlClient{base: ts.URL, token: "tok", hc: ts.Client()}
 	t.Cleanup(func() {
-		for _, e := range reg.List() {
-			_ = mon.Stop(context.Background(), e.ID)
+		for _, s := range reg.List() {
+			_ = mon.Stop(context.Background(), s.ID)
 			if db, err := sql.Open("mysql", bootDSN); err == nil {
-				_, _ = db.Exec("DROP DATABASE IF EXISTS bintrail_idx_" + e.ID)
+				_, _ = db.Exec("DROP DATABASE IF EXISTS bintrail_idx_" + s.ID)
 				_ = db.Close()
 			}
 		}
 	})
+	e.c = &ctlClient{base: ts.URL, token: "tok", hc: ts.Client()}
+	e.in = addInput{Host: base.Hostname(), Port: base.Port(), User: fxRole, Password: fxRolePW, Name: "fx",
+		Flavor: console.FlavorPostgres, Database: dbName, Slot: fxSlot, Publication: fxPub}
+	return e
+}
 
-	base, err := url.Parse(baseDSN)
-	if err != nil {
-		t.Fatal(err)
+func (e *fxEnv) exec(stmt string) {
+	e.t.Helper()
+	if _, _, err := pgText(e.t, e.conn, stmt); err != nil {
+		e.t.Fatalf("%s: %v", stmt, err)
 	}
-	dbName := strings.TrimPrefix(base.Path, "/")
-	in := addInput{Host: base.Hostname(), Port: base.Port(), User: role, Password: rolePW, Name: "fx",
-		Flavor: console.FlavorPostgres, Database: dbName, Slot: slot, Publication: pub, Schemas: sales + "," + other}
+}
 
-	before := snapshot()
+// query is the rows' first column, a line each.
+func (e *fxEnv) query(q string) string {
+	e.t.Helper()
+	_, rows, err := pgText(e.t, e.conn, q)
+	if err != nil {
+		e.t.Fatalf("%s: %v", q, err)
+	}
+	var out []string
+	for _, r := range rows {
+		out = append(out, r[0])
+	}
+	return strings.Join(out, "\n")
+}
+
+// add runs server add and returns what it printed and the block in it.
+func (e *fxEnv) add() (text, block string, err error) {
+	e.t.Helper()
 	var out bytes.Buffer
-	err = runServerAdd(ctx, c, in, false, &out)
-	t.Logf("server add, on a source set up wrong:\n%s\nerror: %v", out.String(), err)
-	if !errors.Is(err, errNotAdded) || !strings.Contains(err.Error(), "Run the block above, then run this command again") {
-		t.Fatalf("err = %v, want the add refused with the block", err)
+	err = runServerAdd(e.ctx, e.c, e.in, false, &out)
+	e.t.Logf("server add:\n%s\nerror: %v", out.String(), err)
+	_, block, _ = strings.Cut(out.String(), pgFixIntro+"\n\n")
+	return out.String(), block, err
+}
+
+// mustBlock is add, refused with a block that changed nothing yet.
+func (e *fxEnv) mustBlock() (text, block string) {
+	e.t.Helper()
+	before := e.catalog()
+	text, block, err := e.add()
+	if !errors.Is(err, errNotAdded) || block == "" {
+		e.t.Fatalf("err = %v, want the add refused with a block", err)
 	}
-	if after := snapshot(); after != before {
-		t.Fatalf("the add changed the source:\nbefore:\n%s\nafter:\n%s", before, after)
+	if after := e.catalog(); after != before {
+		e.t.Fatalf("the add changed the source:\n%s\nwas:\n%s", after, before)
 	}
-	text := out.String()
-	for _, no := range []string{rolePW, "MySQL", "The same statement applies"} {
-		if strings.Contains(text, no) {
-			t.Errorf("the output has %q", no)
-		}
+	if strings.Contains(text, fxRolePW) || strings.Contains(text, "ON ALL TABLES IN SCHEMA") && strings.Contains(block, "ON ALL TABLES") {
+		e.t.Errorf("a password, or a grant on a whole schema:\n%s", text)
 	}
-	at := strings.Index(text, pgFixBlockIntro+"\n\n")
-	if at < 0 {
-		t.Fatalf("no block in the output")
+	return text, block
+}
+
+func (e *fxEnv) mustAdd() {
+	e.t.Helper()
+	text, _, err := e.add()
+	if err != nil || strings.Contains(text, "FAIL") {
+		e.t.Fatalf("the add after the block: %v", err)
 	}
-	block, _, _ := strings.Cut(text[at+len(pgFixBlockIntro)+2:], "\n\nThen:\n")
-	for l := range strings.SplitSeq(block, "\n") {
-		if strings.HasPrefix(l, "#") {
-			t.Errorf("a shell comment in the block: %s", l)
-		}
+}
+
+// paste runs block as a person does, in an interactive shell on a terminal of
+// its own, whose other variables point elsewhere.
+func (e *fxEnv) paste(shell, block string) (string, error) {
+	ctx, cancel := context.WithTimeout(e.ctx, 30*time.Second)
+	defer cancel()
+	run := exec.CommandContext(ctx, "script", "-qefc", shell, "/dev/null")
+	run.WaitDelay = time.Second
+	run.Stdin = strings.NewReader(block + "\nexit\n")
+	pw, _ := e.u.User.Password()
+	run.Env = append(os.Environ(), "HISTFILE=/dev/null", "TERM=dumb", "LC_ALL=C.UTF-8", "PGHOST="+e.u.Hostname(), "PGPORT="+e.u.Port(),
+		"PGUSER="+e.u.User.Username(), "PGPASSWORD="+pw, "PGSSLMODE=disable", "PGDATABASE=postgres", "PGSERVICE=nosuch", "PGCLIENTENCODING=LATIN1")
+	out, err := run.CombinedOutput()
+	e.t.Logf("pasted in %s: %v\n%s", shell, err, out)
+	return string(out), err
+}
+
+const fxBash, fxZsh = "bash --norc --noprofile -i", "zsh -f -i"
+
+func (e *fxEnv) mustPaste(shell, block string) {
+	e.t.Helper()
+	if _, err := e.paste(shell, block); err != nil {
+		e.t.Fatalf("the block: %v", err)
 	}
-	made := `CREATE PUBLICATION "fx Pub" FOR TABLE`
-	if existing {
-		made = `ALTER PUBLICATION "fx Pub" SET (publish = 'insert, update, delete, truncate');`
+}
+
+// catalog is all the block or the add could change.
+func (e *fxEnv) catalog() string {
+	return e.query(`SELECT x FROM (
+		SELECT 'pub ' || pubname || ' ' || to_jsonb(p)::text FROM pg_publication p
+		UNION ALL SELECT 'rel ' || to_jsonb(r)::text FROM pg_publication_rel r
+		UNION ALL SELECT 'cls ' || c.oid::text || ' ' || relreplident::text || ' ' || COALESCE(relacl::text, '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE nspname !~ '^pg_'
+		UNION ALL SELECT 'nsp ' || nspname || ' ' || COALESCE(nspacl::text, '') FROM pg_namespace
+		UNION ALL SELECT 'slot ' || slot_name FROM pg_replication_slots
+		UNION ALL SELECT 'conf ' || name || '=' || COALESCE(setting, '') FROM pg_file_settings) s(x) ORDER BY x`)
+}
+
+// others is the same of the publications that are not DBTrail's, and the
+// identity of their tables.
+func (e *fxEnv) others() string {
+	return e.query(`SELECT to_jsonb(p)::text FROM pg_publication p WHERE pubname LIKE 'o\_%' ORDER BY 1`) + "\n" +
+		e.query(`SELECT to_jsonb(r)::text || c.relreplident::text FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid JOIN pg_class c ON c.oid = r.prrelid WHERE pubname LIKE 'o\_%' ORDER BY 1`)
+}
+
+// app writes as the application does: one UPDATE and one DELETE on every
+// table and partition.
+func (e *fxEnv) app() {
+	e.t.Helper()
+	for _, t := range strings.Split(e.query(`SELECT replace(format('%I.%I', nspname, relname), E'\n', '<nl>') FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind IN ('r', 'p') AND nspname IN ('s x', 'public') ORDER BY 1`), "\n") {
+		t = strings.ReplaceAll(t, "<nl>", "\n")
+		e.exec("BEGIN; INSERT INTO " + t + " (id) VALUES (7); UPDATE " + t + " SET id = id WHERE id = 7; DELETE FROM " + t + " WHERE id = 7; COMMIT")
 	}
-	for _, w := range []string{
-		made,
-		`GRANT USAGE ON SCHEMA "fx Other" TO "fx_cap";`,
-		`ALTER TABLE "fx Other"."ev 2026" REPLICA IDENTITY FULL;`,
-		`ALTER TABLE "fx Sales"."order ""items"" it's" REPLICA IDENTITY FULL;`,
-		`ALTER TABLE "fx Sales"."t21" REPLICA IDENTITY FULL;`,
-	} {
-		if !strings.Contains(block, w) {
-			t.Errorf("the block lacks %s", w)
-		}
-	}
-	if pg18 != strings.Contains(block, `ALTER PUBLICATION "fx other pub" SET (publish_generated_columns = stored);`) {
-		t.Errorf("PostgreSQL 18 = %v, and the block does not say the same about the other publication", pg18)
+}
+
+// What `server add` prints is pasted on a PostgreSQL set up wrong, while an
+// application writes. The application and the other publications' readers
+// go on, nothing of the database is run by the shell, and the add then
+// passes.
+func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
+	dsn := testutil.SkipIfNoPostgres(t)
+	for name, shell := range map[string]string{"bash": fxBash, "zsh": fxZsh} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := exec.LookPath(name); err != nil {
+				if os.Getenv("BINTRAIL_REQUIRE_ZSH") != "" {
+					t.Fatal(err)
+				}
+				t.Skip(err)
+			}
+			e := newFxEnv(t, dsn, "fx it's db", "")
+			hostile := []string{"a$(touch " + fxPwned + ")", "a`touch " + fxPwned + "`", "a;touch " + fxPwned, "x' ; touch " + fxPwned + " ; '",
+				`b\"s'q $HOME :pw \q`, "DBTRAIL_FIX", "# x", "ev!touch", "nl\nDBTRAIL_FIX\ntouch " + fxPwned}
+			_ = os.Remove(fxPwned)
+			for _, h := range hostile {
+				e.exec(`CREATE TABLE "s x".` + fxQuote(h) + ` (id int PRIMARY KEY, ` + fxQuote(h) + ` int)`)
+				e.exec(`CREATE TABLE "s x".` + fxQuote("def "+h) + ` (id int PRIMARY KEY DEFERRABLE)`)
+			}
+			e.exec(`CREATE TABLE plain (id int PRIMARY KEY, v text);
+				CREATE TABLE nokey (id int);
+				CREATE TABLE part (id int PRIMARY KEY) PARTITION BY RANGE (id);
+				CREATE TABLE "s x"."part 1" PARTITION OF part FOR VALUES FROM (0) TO (100);
+				CREATE TABLE part_nokey (id int) PARTITION BY RANGE (id);
+				CREATE TABLE part_nokey1 PARTITION OF part_nokey FOR VALUES FROM (0) TO (100);
+				CREATE TABLE part_o (id int PRIMARY KEY) PARTITION BY RANGE (id);
+				CREATE TABLE part_o1 PARTITION OF part_o FOR VALUES FROM (0) TO (100);
+				CREATE TABLE gen (id int PRIMARY KEY, g int GENERATED ALWAYS AS (id * 2) STORED);
+				CREATE TABLE inh (id int PRIMARY KEY); CREATE TABLE inh_child (id int) INHERITS (inh);
+				CREATE TABLE cols (id int PRIMARY KEY, v text); CREATE TABLE rowf (id int PRIMARY KEY); CREATE TABLE ins (id int); CREATE TABLE all_ops (id int PRIMARY KEY);
+				CREATE PUBLICATION o_cols FOR TABLE cols (id); CREATE PUBLICATION o_rowf FOR TABLE rowf WHERE (id > 0);
+				CREATE PUBLICATION o_ins FOR TABLE ins WITH (publish = 'insert'); CREATE PUBLICATION o_all FOR TABLE all_ops, part_o1`)
+			if e.pg18 {
+				e.exec(`CREATE TABLE virt (id int PRIMARY KEY, g int GENERATED ALWAYS AS (id * 2) VIRTUAL)`)
+			}
+			e.exec("SELECT pg_create_logical_replication_slot('fx_reader', 'pgoutput')")
+			reader := func() string {
+				n := e.query(`SELECT count(*) || ' ' || sum(length(data)) FROM pg_logical_slot_get_binary_changes('fx_reader', NULL, NULL, 'proto_version', '1', 'publication_names', 'o_cols,o_rowf,o_ins,o_all') WHERE get_byte(data, 0) IN (ascii('I'), ascii('U'), ascii('D'))`)
+				return n
+			}
+			e.app()
+			readBefore, othersBefore := reader(), e.others()
+			_, block := e.mustBlock()
+			// On a copy of nothing: the block of a table the application has
+			// open too is the next test's.
+			e.mustPaste(shell, block)
+			if _, err := os.Stat(fxPwned); err == nil {
+				t.Fatal("a name of the database was run by the shell")
+			}
+			e.app()
+			if after := reader(); after != readBefore || strings.HasPrefix(after, "0 ") {
+				t.Errorf("the other publications' reader got %q, before the block %q", after, readBefore)
+			}
+			if after := e.others(); after != othersBefore {
+				t.Errorf("the other publications or their tables changed:\n%s\nwere:\n%s", after, othersBefore)
+			}
+			// What is left out is not in the publication, nor at FULL.
+			want := []string{"nokey", "part", "plain"}
+			if !e.pg18 {
+				want = []string{"gen", "nokey", "part", "plain"}
+			}
+			if got := strings.Split(e.query(`SELECT relname FROM pg_publication_rel r JOIN pg_publication p ON p.oid = prpubid JOIN pg_class c ON c.oid = prrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE pubname = 'fx ''Pub''' AND nspname = 'public' ORDER BY 1`), "\n"); strings.Join(got, " ") != strings.Join(want, " ") {
+				t.Errorf("published: %v, want %v", got, want)
+			}
+			if got := e.query(`SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE nspname = 'public' AND relkind IN ('r', 'p') AND relreplident = 'f' ORDER BY 1`); got != strings.Join(want, "\n") {
+				t.Errorf("at FULL: %s, want %v", got, want)
+			}
+			if got := e.query(`SELECT count(*) FROM pg_publication_rel r JOIN pg_publication p ON p.oid = prpubid JOIN pg_class c ON c.oid = prrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE pubname = 'fx ''Pub''' AND nspname = 's x'`); got != "7" {
+				t.Errorf("tables with odd names published: %s, want the 7 that can be pasted", got)
+			}
+			// Twice is the same.
+			catalog := e.catalog()
+			e.mustPaste(shell, block)
+			if again := e.catalog(); again != catalog {
+				t.Errorf("a second paste changed something")
+			}
+			e.mustAdd()
+		})
 	}
 
-	// Run it as printed. PGDATABASE names another database: the block
-	// names its own.
-	pw, _ := base.User.Password()
-	ran, err := pasteIn(ctx, shell, block, []string{"PGHOST=" + base.Hostname(), "PGPORT=" + base.Port(), "PGUSER=" + base.User.Username(),
-		"PGPASSWORD=" + pw, "PGDATABASE=postgres", "PGSSLMODE=disable"})
-	t.Logf("the block, run:\n%s", ran)
-	if err != nil {
-		t.Fatalf("the block failed: %v", err)
-	}
-	if _, err := os.Stat(pwned); err == nil {
-		t.Fatal("a name of the database was run by the shell")
-	}
+	// A publication that is there is never changed, though its check fails.
+	t.Run("existing_publication", func(t *testing.T) {
+		e := newFxEnv(t, dsn, "fx_existing", "")
+		e.exec(`CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE nokey (id int); CREATE TABLE cols (id int PRIMARY KEY, v text); CREATE TABLE elsewhere (id int);
+			CREATE TABLE root (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE leaf PARTITION OF root FOR VALUES FROM (0) TO (100);
+			CREATE TABLE def (id int PRIMARY KEY DEFERRABLE);
+			CREATE PUBLICATION "fx 'Pub'" FOR TABLE a, nokey, root, cols (id), def WITH (publish = 'insert', publish_via_partition_root)`)
+		e.app()
+		pubs := func() string {
+			return e.query("SELECT to_jsonb(p)::text FROM pg_publication p") + e.query("SELECT to_jsonb(r)::text FROM pg_publication_rel r ORDER BY 1")
+		}
+		before := pubs()
+		text, block := e.mustBlock()
+		if !strings.Contains(text, "ALTER PUBLICATION") || strings.Contains(block, "PUBLICATION") {
+			t.Errorf("the check's own remedy is gone, or the block has one")
+		}
+		e.mustPaste(fxBash, block)
+		if after := pubs(); after != before {
+			t.Errorf("the publication changed:\n%s\nwas:\n%s", after, before)
+		}
+		if got := e.query("SELECT relname FROM pg_class WHERE relreplident = 'f' AND relkind IN ('r', 'p') ORDER BY 1"); got != "a\nleaf\nnokey\nroot" {
+			t.Errorf("at FULL: %q", got)
+		}
+		e.app()
+		e.exec(`ALTER PUBLICATION "fx 'Pub'" SET TABLE a, nokey, root; ALTER PUBLICATION "fx 'Pub'" SET (publish = 'insert, update, delete, truncate')`)
+		e.app()
+		e.mustAdd()
+	})
 
-	out.Reset()
-	err = runServerAdd(ctx, c, in, false, &out)
-	t.Logf("server add after the block:\n%s\nerror: %v", out.String(), err)
-	if err != nil {
-		t.Fatalf("the add after the block: %v", err)
-	}
-	for _, no := range []string{"FAIL", "DBTRAIL_FIX", "warn  Read access"} {
-		if strings.Contains(out.String(), no) {
-			t.Errorf("the second add still says %q:\n%s", no, out.String())
-		}
-	}
-	if pg18 {
-		// The application's UPDATE of a table at FULL with a STORED
-		// generated column, published by two publications.
-		exec1(`INSERT INTO "` + sales + `".gen_sto (id, a) VALUES (1, 1)`)
-		exec1(`UPDATE "` + sales + `".gen_sto SET a = 2 WHERE id = 1`)
-	}
-
-	// wal_level below logical, on one's own server: the block sets it with
-	// ALTER SYSTEM and leaves the restart, an outage, to the person. Needs a
-	// PostgreSQL at wal_level=replica (BINTRAIL_TEST_PG_WAL_DSN, superuser)
-	// and the command that restarts it (BINTRAIL_TEST_PG_WAL_RESTART), which
-	// CI has not: there it skips.
-	t.Run("wal_level_off", func(t *testing.T) {
-		walDSN, restart := os.Getenv("BINTRAIL_TEST_PG_WAL_DSN"), os.Getenv("BINTRAIL_TEST_PG_WAL_RESTART")
-		if shellName != "bash" || existing {
-			t.Skip("the restart is tried once")
-		}
-		if walDSN == "" || restart == "" {
-			t.Skip("BINTRAIL_TEST_PG_WAL_DSN and BINTRAIL_TEST_PG_WAL_RESTART not set")
-		}
-		wu, err := url.Parse(walDSN)
+	// A table held by a long transaction: the block gives up on it after 3
+	// seconds, makes no publication, leaves the other tables alone, and pasted
+	// again it ends the work.
+	t.Run("lock", func(t *testing.T) {
+		e := newFxEnv(t, dsn, "fx_lock", "")
+		e.exec("CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE m (id int); CREATE TABLE z (id int PRIMARY KEY)")
+		_, block := e.mustBlock()
+		holder, err := pgconn.Connect(e.ctx, e.u.String())
 		if err != nil {
 			t.Fatal(err)
 		}
-		wconn, err := pgconn.Connect(ctx, walDSN)
-		if err != nil {
-			t.Fatalf("connect: %v", err)
+		defer holder.Close(e.ctx)
+		if _, err := holder.Exec(e.ctx, "BEGIN; INSERT INTO m VALUES (1)").ReadAll(); err != nil {
+			t.Fatal(err)
 		}
-		wexec := func(stmt string) {
-			t.Helper()
-			if _, _, err := pgText(t, wconn, stmt); err != nil {
-				t.Fatalf("%s: %v", stmt, err)
+		done := make(chan string, 1)
+		start := time.Now()
+		go func() {
+			out, err := e.paste(fxBash, block)
+			done <- fmt.Sprint(err != nil, strings.Contains(out, "lock timeout"))
+		}()
+		writes := 0
+		for end := ""; end == ""; {
+			select {
+			case end = <-done:
+				if end != "true true" {
+					t.Errorf("stopped, on the lock: %s", end)
+				}
+			default:
+				e.exec("SET lock_timeout = '1s'; INSERT INTO a VALUES (2); DELETE FROM a WHERE id = 2; INSERT INTO z VALUES (2); DELETE FROM z WHERE id = 2")
+				writes++
+				time.Sleep(20 * time.Millisecond)
 			}
 		}
-		_, rows, err := pgText(t, wconn, "SHOW wal_level")
-		if err != nil || rows[0][0] == "logical" {
-			t.Fatalf("wal_level = %v (%v): this case needs a server below logical", rows, err)
+		if d := time.Since(start); d < 2*time.Second || d > 12*time.Second || writes < 20 {
+			t.Errorf("took %s with %d writes on the other tables", d, writes)
 		}
-		wexec(`DROP PUBLICATION IF EXISTS wal_pub`)
-		wexec(`DROP SCHEMA IF EXISTS walfx CASCADE`)
-		wexec(`DROP ROLE IF EXISTS walfx_cap`)
-		wexec(`CREATE ROLE walfx_cap LOGIN REPLICATION PASSWORD 'walpw'`)
-		wexec(`CREATE SCHEMA walfx`)
-		wexec(`CREATE TABLE walfx.orders (id int PRIMARY KEY)`)
-		wconn.Close(ctx)
+		if got := e.query("SELECT relname FROM pg_class WHERE relreplident = 'f' AND relkind = 'r'"); got != "a" {
+			t.Errorf("at FULL: %q, want only the table before the one held", got)
+		}
+		if got := e.query("SELECT count(*) FROM pg_publication"); got != "0" {
+			t.Error("the publication was made")
+		}
+		e.app()
+		if _, err := holder.Exec(e.ctx, "COMMIT").ReadAll(); err != nil {
+			t.Fatal(err)
+		}
+		e.mustPaste(fxBash, block)
+		e.app()
+		e.mustAdd()
+	})
 
-		win := addInput{Host: wu.Hostname(), Port: wu.Port(), User: "walfx_cap", Password: "walpw", Name: "walfx",
-			Flavor: console.FlavorPostgres, Database: strings.TrimPrefix(wu.Path, "/"), Slot: "walfx_slot", Publication: "wal_pub", Schemas: "walfx"}
-		var wout bytes.Buffer
-		err = runServerAdd(ctx, c, win, false, &wout)
-		t.Logf("server add, wal_level below logical:\n%s\nerror: %v", wout.String(), err)
-		if !errors.Is(err, errNotAdded) || !strings.Contains(err.Error(), "Run the block above, do what it says below it, then run this command again") {
-			t.Fatalf("err = %v", err)
+	for name, db := range map[string][2]string{"equals_sign": {"fx=db host=x", ""},
+		"latin1": {"fx_latin", "ENCODING 'LATIN1' TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C'"}} {
+		t.Run("database_"+name, func(t *testing.T) {
+			e := newFxEnv(t, dsn, db[0], db[1])
+			e.exec(`CREATE TABLE "ñandú" (id int PRIMARY KEY)`)
+			_, block := e.mustBlock()
+			e.mustPaste(fxBash, block)
+			e.app()
+			e.mustAdd()
+		})
+	}
+
+	// wal_level below logical needs a PostgreSQL of its own and the command
+	// that restarts it: CI has neither, and skips it.
+	t.Run("wal_level_off", func(t *testing.T) {
+		walDSN, restart := os.Getenv("BINTRAIL_TEST_PG_WAL_DSN"), os.Getenv("BINTRAIL_TEST_PG_WAL_RESTART")
+		if walDSN == "" || restart == "" {
+			t.Skip("BINTRAIL_TEST_PG_WAL_DSN and BINTRAIL_TEST_PG_WAL_RESTART not set")
 		}
-		text := wout.String()
-		at := strings.Index(text, pgFixBlockIntro+"\n\n")
-		if at < 0 {
-			t.Fatal("no block")
+		e := newFxEnv(t, walDSN, "fx_wal", "")
+		e.exec("CREATE TABLE a (id int)")
+		_, block := e.mustBlock()
+		// A block that stops leaves wal_level as it was.
+		if _, err := e.paste(fxBash, strings.Replace(block, "SET lock_timeout = '3s'", "SELECT 1/0", 1)); err == nil || e.query("SELECT count(*) FROM pg_file_settings WHERE name = 'wal_level' AND setting = 'logical'") != "0" {
+			t.Errorf("a stopped block went on: %v", err)
 		}
-		block, after, _ := strings.Cut(text[at+len(pgFixBlockIntro)+2:], "\n\nThen:\n")
-		if !strings.Contains(after, "sudo systemctl restart postgresql") {
-			t.Errorf("after the block: %q", after)
-		}
-		for _, w := range []string{`-c "ALTER SYSTEM SET wal_level = 'logical'"`, `CREATE PUBLICATION "wal_pub" FOR TABLE`} {
-			if !strings.Contains(block, w) {
-				t.Errorf("the block lacks %s", w)
-			}
-		}
-		wpw, _ := wu.User.Password()
-		ran, err := pasteIn(ctx, shell, block, []string{"PGHOST=" + wu.Hostname(), "PGPORT=" + wu.Port(), "PGUSER=" + wu.User.Username(),
-			"PGPASSWORD=" + wpw, "PGDATABASE=postgres", "PGSSLMODE=disable"})
-		t.Logf("the block, run:\n%s", ran)
-		if err != nil {
-			t.Fatalf("the block: %v", err)
-		}
-		// The restart the block leaves to the person.
-		if out, err := exec.CommandContext(ctx, "bash", "-c", restart).CombinedOutput(); err != nil {
-			t.Fatalf("restart: %v\n%s", err, out)
+		e.mustPaste(fxBash, block)
+		if out, err := exec.CommandContext(e.ctx, "bash", "-c", restart).CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
 		}
 		pgTestWait(t, "the server back", 60*time.Second, func() (bool, string) {
-			cn, err := pgconn.Connect(ctx, walDSN)
+			cn, err := pgconn.Connect(e.ctx, e.u.String())
 			if err != nil {
 				return false, err.Error()
 			}
-			defer cn.Close(ctx)
-			_, rows, err := pgText(t, cn, "SHOW wal_level")
-			if err != nil {
-				return false, err.Error()
-			}
-			return rows[0][0] == "logical", rows[0][0]
+			e.conn = cn
+			return true, ""
 		})
-		wout.Reset()
-		err = runServerAdd(ctx, c, win, false, &wout)
-		t.Logf("server add after the block and the restart:\n%s\nerror: %v", wout.String(), err)
-		if err != nil {
-			t.Fatalf("the add after the block: %v", err)
-		}
+		e.app()
+		e.mustAdd()
 	})
 }

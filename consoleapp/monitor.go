@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime/debug"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -427,7 +426,7 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 	var fix pgstreamrun.FixBlock
 	switch e.SourceFlavor() {
 	case console.FlavorPostgres:
-		r, fix = pgstreamrun.BuildPGReportWithFix(ctx, pgstreamrun.PGDoctorConfig{
+		cfg := pgstreamrun.PGDoctorConfig{
 			QueryDSN:    e.SourceDSN,
 			SlotName:    e.SourceSlot,
 			Publication: e.SourcePublication,
@@ -436,7 +435,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			// the same host on the same port (the DSN's, never empty: a
 			// PostgreSQL DSN with none is 5432).
 			LoopbackRetry: m.loopbackRetry,
-		})
+		}
+		if r = pgstreamrun.BuildPGReport(ctx, cfg); r.Failed > 0 {
+			fix = pgstreamrun.FixFor(ctx, cfg)
+		}
 	default:
 		opts = append(opts, doctor.ForConsole(), doctor.WithLoopbackRetry(m.loopbackRetry), doctor.WithSourceSSL(e.SourceSSL()))
 		w := m.rotationWindow(ctx, e.DSN)
@@ -450,12 +452,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 		Skipped:  r.Skipped,
 		Optional: r.Optional,
 		Checks:   make([]console.DoctorCheck, len(r.Checks)),
-		// The block is made from the catalog only: no DSN is in it.
-		FixBlock:      fix.Script,
-		FixBlockAfter: fix.After,
+		FixBlock: fix.Script, // holds no DSN: it is made from the catalog
 	}
 	for _, n := range fix.Notes {
-		out.FixBlockNotes = append(out.FixBlockNotes, config.ScrubDSNText(n, e.SourceDSN, e.DSN))
+		out.FixNotes = append(out.FixNotes, config.ScrubDSNText(n, e.SourceDSN, e.DSN))
 	}
 	for i, c := range r.Checks {
 		out.Checks[i] = console.DoctorCheck{
@@ -468,7 +468,6 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			Statements:  c.Statements,
 			Optional:    c.Optional,
 			Light:       doctor.LightFor(c.Name, c.Kind),
-			InFixBlock:  fix.Script != "" && slices.Contains(fix.Covers, c.Name),
 		}
 		// Per-check trace so `--log-level debug` shows the full preflight from
 		// the host, not just the pass/fail tally returned to the browser.

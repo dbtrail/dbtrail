@@ -44,26 +44,15 @@ const identityStatementsShown = 20
 // application's UPDATE and DELETE, so the statement given for such a table
 // is not ALTER TABLE ... FULL alone (notFullResult).
 func addReplicaIdentityChecks(ctx context.Context, r *doctor.Report, conn *pgx.Conn, publication string, filters event.Filters) {
-	ids, gen, genErr, err := readIdentities(ctx, conn, publication, filters)
+	all, err := pgcapture.QueryTableIdentities(ctx, conn, publication)
 	if err != nil {
 		r.Add(doctor.CheckResult{Name: replicaIdentityCheck, Status: doctor.StatusWarn, Detail: "could not check: " + err.Error()})
 		r.Add(doctor.CheckResult{Name: identityKeyCheck, Status: doctor.StatusWarn, Detail: "could not check: " + err.Error()})
 		return
 	}
-	full, key := replicaIdentityResults(ids, gen, genErr)
-	r.Add(full)
-	r.Add(key)
-}
-
-// readIdentities reads what the two checks above report: the tables in
-// scope below FULL, and their generated columns a publication leaves out
-// (genErr: why those could not be read). The fix block reads the same.
-func readIdentities(ctx context.Context, conn *pgx.Conn, publication string, filters event.Filters) (ids []pgcapture.TableIdentity, gen []pgcapture.UnpublishedGenerated, genErr, err error) {
-	all, err := pgcapture.QueryTableIdentities(ctx, conn, publication)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	ids = inScopeIdentities(all, filters)
+	ids := inScopeIdentities(all, filters)
+	var gen []pgcapture.UnpublishedGenerated
+	var genErr error
 	if len(ids) > 0 {
 		gen, genErr = pgcapture.QueryUnpublishedGeneratedBelowFull(ctx, conn, publication)
 		// A partitioned table at FULL is listed for its partitions: its own
@@ -85,7 +74,9 @@ func readIdentities(ctx context.Context, conn *pgx.Conn, publication string, fil
 			}
 		}
 	}
-	return ids, gen, genErr, nil
+	full, key := replicaIdentityResults(ids, gen, genErr)
+	r.Add(full)
+	r.Add(key)
 }
 
 // inScopeIdentities keeps the tables capture takes (filters, the server's
@@ -176,14 +167,49 @@ func notFullResult(all []pgcapture.TableIdentity, gen []pgcapture.UnpublishedGen
 	}
 
 	// PostgreSQL 18: a generated column a publication does not publish.
-	g := splitGenerated(gen)
-	storedPubs, virtualCols, virtualPubs := g.storedPubs, g.virtualCols, g.virtualPubs
+	type tbl struct{ schema, table string }
+	storedPubs := map[tbl][]string{}
+	virtualCols := map[tbl][]string{}
+	virtualPubs := map[tbl][]string{}
+	for _, g := range gen {
+		k := tbl{g.Schema, g.Table}
+		if g.Virtual {
+			virtualCols[k] = appendNew(virtualCols[k], g.Column)
+			virtualPubs[k] = appendNew(virtualPubs[k], g.Publication)
+		} else {
+			storedPubs[k] = appendNew(storedPubs[k], g.Publication)
+		}
+	}
 
 	var rem strings.Builder
 	rem.WriteString("DBTrail captures a table only at REPLICA IDENTITY FULL, where PostgreSQL sends the whole earlier row of an UPDATE and a DELETE. " +
 		"A server is not added or started while this check fails. A capture that is already running does not record the changes of these tables " +
 		"(each one is counted as skipped in capture health), and records the other tables normally. Run this on the database:\n\n")
-	stmts, virtual, partitioned := notFullStatements(all, g)
+	var stmts []string
+	partitioned := 0
+	var virtual []string
+	for _, t := range all {
+		k := tbl{t.Schema, t.Table}
+		if len(virtualCols[k]) > 0 {
+			// No statement makes such a table capturable: see below.
+			virtual = append(virtual, quotedTable(t))
+			continue
+		}
+		for _, p := range storedPubs[k] {
+			stmts = appendNew(stmts, "ALTER PUBLICATION "+pgx.Identifier{p}.Sanitize()+" SET (publish_generated_columns = stored);")
+		}
+		// Identity "f" is a partitioned table at FULL listed for its
+		// partitions alone.
+		if t.Identity != "f" {
+			stmts = append(stmts, "ALTER TABLE "+quotedTable(t)+" REPLICA IDENTITY FULL;")
+		}
+		for _, part := range t.PartitionsBelowFull {
+			stmts = append(stmts, "ALTER TABLE "+part+" REPLICA IDENTITY FULL;")
+		}
+		if len(t.PartitionsBelowFull) > 0 {
+			partitioned++
+		}
+	}
 	if genErr != nil {
 		// Not one statement: on PostgreSQL 18 one of them could stop the
 		// source's own application from writing (see below).
@@ -224,7 +250,7 @@ func notFullResult(all []pgcapture.TableIdentity, gen []pgcapture.UnpublishedGen
 	if len(virtual) > 0 {
 		var cols, drops []string
 		for _, t := range all {
-			k := genKey{t.Schema, t.Table}
+			k := tbl{t.Schema, t.Table}
 			for _, c := range virtualCols[k] {
 				cols = append(cols, pgx.Identifier{t.Schema, t.Table, c}.Sanitize())
 			}
@@ -247,61 +273,6 @@ func notFullResult(all []pgcapture.TableIdentity, gen []pgcapture.UnpublishedGen
 		Detail:      detail,
 		Remediation: rem.String(),
 	}
-}
-
-// genKey is a table, by schema and name.
-type genKey struct{ schema, table string }
-
-// generatedSplit is a list of generated columns a publication leaves out,
-// by table: the publications that leave out a STORED one, and the VIRTUAL
-// columns with the publications of their table.
-type generatedSplit struct {
-	storedPubs, virtualCols, virtualPubs map[genKey][]string
-}
-
-func splitGenerated(gen []pgcapture.UnpublishedGenerated) generatedSplit {
-	g := generatedSplit{storedPubs: map[genKey][]string{}, virtualCols: map[genKey][]string{}, virtualPubs: map[genKey][]string{}}
-	for _, c := range gen {
-		k := genKey{c.Schema, c.Table}
-		if c.Virtual {
-			g.virtualCols[k] = appendNew(g.virtualCols[k], c.Column)
-			g.virtualPubs[k] = appendNew(g.virtualPubs[k], c.Publication)
-		} else {
-			g.storedPubs[k] = appendNew(g.storedPubs[k], c.Publication)
-		}
-	}
-	return g
-}
-
-// notFullStatements are the statements that put the tables at REPLICA
-// IDENTITY FULL, each publication that leaves out a STORED generated column
-// of one made to publish it first, all of them (nothing cut). A table with
-// a VIRTUAL generated column gets none and is returned in virtual, quoted;
-// partitioned counts the tables with partitions below FULL. Pure.
-func notFullStatements(all []pgcapture.TableIdentity, g generatedSplit) (stmts, virtual []string, partitioned int) {
-	for _, t := range all {
-		k := genKey{t.Schema, t.Table}
-		if len(g.virtualCols[k]) > 0 {
-			// No statement makes such a table capturable.
-			virtual = append(virtual, quotedTable(t))
-			continue
-		}
-		for _, p := range g.storedPubs[k] {
-			stmts = appendNew(stmts, "ALTER PUBLICATION "+pgx.Identifier{p}.Sanitize()+" SET (publish_generated_columns = stored);")
-		}
-		// Identity "f" is a partitioned table at FULL listed for its
-		// partitions alone.
-		if t.Identity != "f" {
-			stmts = append(stmts, "ALTER TABLE "+quotedTable(t)+" REPLICA IDENTITY FULL;")
-		}
-		for _, part := range t.PartitionsBelowFull {
-			stmts = append(stmts, "ALTER TABLE "+part+" REPLICA IDENTITY FULL;")
-		}
-		if len(t.PartitionsBelowFull) > 0 {
-			partitioned++
-		}
-	}
-	return stmts, virtual, partitioned
 }
 
 func appendNew(list []string, s string) []string {
