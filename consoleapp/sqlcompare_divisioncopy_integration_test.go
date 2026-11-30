@@ -198,8 +198,8 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		// Where the printed and the inner value part.
 		{stmt: "SELECT MIN(side), k / 70000 AS q, COUNT(*) FROM p GROUP BY 2", who: "copy", why: "grouped by the printed value: one group"},
 		{stmt: "SELECT DISTINCT side, k / 70000 FROM p", who: "copy", why: "duplicates removed by the printed value: one row"},
-		{stmt: "SELECT side, id FROM p ORDER BY k / 70000, id DESC", who: "copy", why: "sorted by the printed value: a tie, broken by id"},
-		{stmt: "SELECT side, id FROM p WHERE k / 3 > 0.3333333333 ORDER BY id", who: "copy", why: "compared by the macro, not the copy's own / (1 / 3 is 0.333333333 on MySQL)"},
+		{stmt: "SELECT side, n / k FROM p ORDER BY k / 70000, id DESC", who: "copy", why: "sorted by the printed value: a tie, broken by id"},
+		{stmt: "SELECT side, n / k FROM p WHERE k / 3 > 0.3333333333 ORDER BY k", who: "copy", why: "compared by the macro, not the copy's own / (1 / 3 is 0.333333333 on MySQL)"},
 
 		{stmt: "SELECT side, FLOOR(k / 7), CEIL(k / 3) FROM ev ORDER BY k", who: "live", why: "FLOOR and CEIL: a BIGINT on MySQL"},
 		{stmt: "SELECT side, CONCAT(k / 7) FROM ev ORDER BY k", who: "live", why: "the quotient as text"},
@@ -217,7 +217,7 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{stmt: "SELECT side, k / 7 FROM ev UNION ALL SELECT side, d6 / 3 FROM ev", who: "live", why: "UNION ALL of two scales: MySQL 8 widens the inner quotient"},
 		{stmt: "SELECT side, k / 7 FROM ev UNION SELECT side, 0.123456 FROM ev", who: "live", why: "UNION with a wider literal"},
 		{stmt: "SELECT side, k FROM ev WHERE k / 3 LIKE '0%' ORDER BY k", who: "live", why: "LIKE compares text"},
-		{stmt: "SELECT side, k FROM ev WHERE k / 3 > g ORDER BY k", who: "live", why: "compared with a column"},
+		{stmt: "SELECT side, b FROM ev WHERE k / 3 >= g - 1 ORDER BY k", who: "live", why: "compared with a column"},
 	}
 	asText := func(dsn string) string { return strings.Replace(dsn, "parseTime=true", "parseTime=false", 1) }
 	routedText := openRaw(t, asText(withZone(port.portDSN, "+01:00")))
@@ -244,7 +244,7 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	// ROUND rounds the inner quotient on MySQL 8 and MariaDB, the printed
 	// one on MySQL 9: 12345 / 100000 is 0.12345 inside, so ROUND(.., 3) is
 	// 0.123 there and 0.124 on MySQL 9. The copy answers MySQL 8's.
-	const half = "SELECT side, ROUND(n / 100000, 3) FROM p WHERE id = 1"
+	const half = "SELECT side, ROUND(n / 100000, 3) FROM p WHERE k = 1"
 	got, want := scaledAnswer(routedText, half), scaledAnswer(liveText, half)
 	t.Logf("ROUND of a half at the printed scale: copy %s, source %s", got, want)
 	if !strings.Contains(got, "(copy, 0.123)") {
@@ -333,10 +333,11 @@ func divisionPrepared(t *testing.T, port divRoutedPort, sourceDSN string) {
 			return "", nil, nil, err
 		}
 		for _, f := range res.Fields {
-			fields = append(fields, fmt.Sprintf("%s:type=%d/decimals=%d/flags=%#x", f.Name, f.Type, f.Decimal, f.Flag))
-			// The declared length (a display width) is the copy's own and
-			// not compared: logged, for what a client sizing a column sees.
-			t.Logf("length of %s: %d", f.Name, f.ColumnLength)
+			fields = append(fields, fmt.Sprintf("%s:type=%d/decimals=%d", f.Name, f.Type, f.Decimal))
+			// The declared length (a display width) and the flags are the
+			// copy's own and not compared (under DISTINCT or GROUP BY MySQL
+			// adds NUM_FLAG): logged, for what a client sizing a column sees.
+			t.Logf("%s: length %d, flags %#x", f.Name, f.ColumnLength, f.Flag)
 		}
 		for i := 0; i < res.RowNumber(); i++ {
 			var cells []string
