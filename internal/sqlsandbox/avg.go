@@ -31,8 +31,8 @@ const (
 //     scale under div_precision_increment 4, the only value the routing port
 //     lets reach the copy.
 //
-// Over a DOUBLE or a FLOAT it is the copy's own avg, a DOUBLE as MySQL's; the
-// last digits may differ, since a sum of DOUBLEs depends on the order of its
+// Over a DOUBLE or a FLOAT it is the sum over the count, a DOUBLE as MySQL's;
+// the last digits may differ, since a sum of DOUBLEs depends on the order of its
 // rows on both sides.
 //
 // No row, or NULLs only, is NULL, as on MySQL. A sum past 8.4e33 of its last
@@ -52,9 +52,9 @@ const (
 // would read with x's type not known yet. In _bintrail_avg_of the n IS NULL
 // is there for that too, and what is worked out of s is worked out of its
 // text, so that it can be written over a DOUBLE as well; which branch is the
-// answer is settled as the statement is prepared, and the CASE is a DOUBLE
-// over a DOUBLE and a DECIMAL over the rest because the DOUBLE branch is cast
-// to the sum's type.
+// answer is settled as the statement is prepared. The CASE is a DOUBLE over a
+// DOUBLE and a DECIMAL(38, k+4) over the rest because the DOUBLE branch is cast
+// to the type of the sum times a DECIMAL of 4 decimals.
 //
 // _bintrail_avg_int and _bintrail_avg_int_distinct take whole numbers and
 // BOOLEANs alone and refuse the rest: what the router writes where the type
@@ -85,9 +85,9 @@ CREATE OR REPLACE TEMP MACRO _bintrail_avg_scale(s) AS (
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_units(s) AS (
   CAST(replace(CAST(s AS VARCHAR), '.', '') AS HUGEINT)
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(n, s, a) AS (
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(n, s) AS (
   CASE WHEN n IS NULL OR n = 0 THEN NULL
-  WHEN typeof(s) IN ('DOUBLE', 'FLOAT') THEN cast_to_type(a, s)
+  WHEN typeof(s) IN ('DOUBLE', 'FLOAT') THEN cast_to_type(s / n, s * CAST(0.0001 AS DECIMAL(4,4)))
   WHEN abs(_bintrail_avg_units(s)) > 8400000000000000000000000000000000 THEN error('` + AvgRefusalDigits + `')
   ELSE CAST(sign(_bintrail_avg_units(s))
       * ((abs(_bintrail_avg_units(s)) * 20000 + CASE WHEN _bintrail_avg_scale(s) % 9 = 5 THEN 0 ELSE n END) // (2 * n)) AS DECIMAL(38,0))
@@ -95,16 +95,16 @@ CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(n, s, a) AS (
   END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg(x) AS (
-  _bintrail_avg_of(count(_bintrail_avg_arg(x)), sum(x), avg(x))
+  _bintrail_avg_of(count(_bintrail_avg_arg(x)), sum(x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_distinct(x) AS (
-  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg(x)), sum(DISTINCT x), avg(DISTINCT x))
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg(x)), sum(DISTINCT x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_int(x) AS (
-  _bintrail_avg_of(count(_bintrail_avg_arg_int(x)), sum(x), avg(x))
+  _bintrail_avg_of(count(_bintrail_avg_arg_int(x)), sum(x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_int_distinct(x) AS (
-  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_int(x)), sum(DISTINCT x), avg(DISTINCT x))
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_int(x)), sum(DISTINCT x))
 );`
 
 // avgWholeTypes are DuckDB's types of a whole number. HUGEINT is what it sums
