@@ -364,8 +364,7 @@ func divRightSide(bl string, slash int) (int, bool) {
 			return 0, false
 		}
 		switch strings.ToLower(divWordAt(bl, n)) {
-		case "div", "mod", "collate", "over":
-			// OVER: the divisor is a window's (k / SUM(k) OVER ()).
+		case "div", "mod", "collate":
 			return 0, false
 		}
 	}
@@ -629,7 +628,7 @@ func divPlace(bl string, p *divPlan, leftSlash bool) {
 	switch c := bl[lb]; {
 	case c == '(':
 		if divCallName(bl, lb) == "round" {
-			divRoundCall(bl, p, lb, rb, leftSlash)
+			divRoundCall(bl, p, lb, rb)
 		}
 	case c == ',':
 		if at, clause := divEnclosing(bl, lb); clause != "" {
@@ -938,12 +937,7 @@ func divListItemEnd(bl string, e int) bool {
 
 // divRoundCall decides a division that is the whole first argument of the
 // ROUND call whose parenthesis is at open, rb right after it.
-func divRoundCall(bl string, p *divPlan, open, rb int, leftSlash bool) {
-	if leftSlash {
-		// ROUND(a / b / c, k): the dividend is a quotient, computed with as
-		// MySQL 9 and MySQL 8 do not agree.
-		return
-	}
+func divRoundCall(bl string, p *divPlan, open, rb int) {
 	k, end := "0", rb
 	switch {
 	case rb < len(bl) && bl[rb] == ')':
