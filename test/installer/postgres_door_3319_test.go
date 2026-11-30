@@ -19,8 +19,8 @@ const pgStartPage = "https://www.dbtrail.com/docs/postgresql/quickstart/"
 // installer talks about MySQL, so nothing it prints on that path may name
 // one, not even the store that keeps DBTrail's history ("DBTrail's history
 // store"). Docker's own progress lines (`compose pull`, `compose up`) name
-// the stack's services and images, index-mysql among them; the stand-in
-// Docker prints none, so they are not checked here.
+// the stack's services and containers, index-mysql among them; the stand-in
+// Docker prints them too, so a line of Docker's on the screen is caught here.
 var otherDatabaseRE = regexp.MustCompile(`(?i)mysql|mariadb|percona|binlog`)
 
 // pgRun runs install.sh for PostgreSQL servers and checks it finished.

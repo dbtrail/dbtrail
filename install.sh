@@ -405,6 +405,29 @@ step "Setting up the stack in ${B}${DIR}${RST}"
 mkdir -p "$DIR"
 cd "$DIR"
 
+# Docker's own messages (`compose pull`, `compose up`) go to this log, not to
+# the screen: they name the stack's services and containers (index-mysql,
+# router, ...), which say nothing to the person installing and, on the
+# PostgreSQL path, name a database that installation does not use (#3319).
+LOG="$PWD/install.log"
+
+# logged CMD...: runs CMD with its output in the install log. On a failure
+# the end of the log is shown; for PostgreSQL servers it is only named, since
+# its lines are Docker's names for the stack's containers.
+logged() {
+  printf '\n$ %s\n' "$*" >> "$LOG"
+  rc=0
+  "$@" >> "$LOG" 2>&1 < /dev/null || rc=$?
+  [ "$rc" = 0 ] && return 0
+  if [ "$FOR" = postgres ]; then
+    say "What went wrong is at the end of $LOG" >&2
+  else
+    say "The last lines of $LOG:" >&2
+    tail -n 20 "$LOG" >&2
+  fi
+  return "$rc"
+}
+
 if [ -f docker-compose.yml ]; then
   warn "docker-compose.yml already exists here, so it was left alone (delete it to re-fetch)."
   warn "An existing file is never upgraded, and volumes and mounts can only come from it. If this is an upgrade, save your edits, delete the file, and re-run: docs/docker.md 'Upgrading the stack'."
@@ -639,11 +662,12 @@ fi
 
 # ── 3. bring it up ──────────────────────────────────────────────────────
 step "Downloading the images (the first run can take a minute)"
+say "${DIM}    Docker's messages go to ${LOG}${RST}"
 # `up -d` starts whatever image this machine already has under the tag, so a
 # machine that pulled "latest" once would start that old version for good.
 # A failed pull (offline, a registry hiccup) is not fatal: the images already
 # here still run, and the message says so.
-$COMPOSE pull || warn "could not download the images; starting with the ones already on this machine, which may be a different version."
+logged $COMPOSE pull || warn "could not download the images; starting with the ones already on this machine, which may be a different version."
 
 # A memory ceiling of its own for each SQL statement (writable-cgroups): a
 # statement that outgrows its memory is then stopped alone, before the machine
@@ -673,8 +697,8 @@ if [ -n "${FRESH:-}" ] && grep -q '^    #   - writable-cgroups=true' docker-comp
 fi
 
 step "Starting containers"
-$COMPOSE up -d || die "\`$COMPOSE up -d\` failed. Check the output above.
-    Says \"invalid IP address in add-host\"? Your engine does not understand
+logged $COMPOSE up -d || die "\`$COMPOSE up -d\` failed.
+    Does ${LOG} say \"invalid IP address in add-host\"? Your engine does not understand
     host-gateway: put HOST_GATEWAY=<this machine's address> in ${DIR}/.env and re-run."
 
 # ── 4. wait for the console to actually answer ──────────────────────────
