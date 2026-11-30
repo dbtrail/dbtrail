@@ -64,7 +64,7 @@ PostgreSQL:
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgres.sh | sh
 ```
 
-No Docker on that machine? On Ubuntu 22.04 or 24.04 or Debian 12, this
+No Docker on that machine? On Ubuntu 22.04 or 24.04, Debian 12 or Amazon Linux 2023, this
 installs DBTrail as system services instead, and sets up its own history store;
 there is nothing to prepare ([what it puts where](./install.md#install-on-a-linux-server-without-docker)):
 
