@@ -132,6 +132,37 @@ func TestRouter_copyDialectHintFitsTheClient(t *testing.T) {
 	}
 }
 
+// A SELECT in the copy's SQL sent as a prepared statement is refused by the
+// source when it is prepared: that error says so too. A write is not the
+// copy's to answer and keeps MySQL's error as it is.
+func TestRouter_copyDialectPrepareSaysWhy(t *testing.T) {
+	refused := &mysql.MyError{Code: 1305, State: "42000", Message: "FUNCTION db.time_bucket does not exist"}
+	for _, c := range []struct {
+		stmt string
+		hint bool
+	}{
+		{"SELECT time_bucket(INTERVAL 1 HOUR, d), count(*) FROM t WHERE k = ? GROUP BY 1", true},
+		{"SELECT a FROM t WHERE k = ?", false},
+		{"UPDATE t SET d = time_bucket(INTERVAL 1 HOUR, d) WHERE k = ?", false},
+	} {
+		r := &fakeRouter{prepareErr: refused}
+		h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+		h.BindActor("server:shop")
+		_, _, _, err := h.HandleStmtPrepare(c.stmt)
+		var me *mysql.MyError
+		if !errors.As(err, &me) || me.Code != refused.Code || me.State != refused.State {
+			t.Fatalf("%s: error = %v, want MySQL's code and state", c.stmt, err)
+		}
+		t.Logf("%s: %s", c.stmt, me.Message)
+		if c.hint && me.Message != refused.Message+" (DBTrail: time_bucket is DuckDB SQL, for the copy. This connection is routed, so the statement went to the source. To use the copy, connect as shop@copy with the port's password)" {
+			t.Errorf("%s: message %q, want MySQL's and the hint", c.stmt, me.Message)
+		}
+		if !c.hint && me.Message != refused.Message {
+			t.Errorf("%s: message %q, want MySQL's own", c.stmt, me.Message)
+		}
+	}
+}
+
 // A lost connection is not MySQL's answer: it stays the port's own error.
 func TestRouter_copyDialectLostConnectionUnchanged(t *testing.T) {
 	lost := &mysql.MyError{Code: readrouter.CodeUpstreamLost, State: "08S01", Message: "the connection to the source was lost"}
