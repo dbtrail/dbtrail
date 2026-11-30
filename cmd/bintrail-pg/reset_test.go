@@ -224,7 +224,9 @@ func TestClearCheckpoint_RealCheckpointStampsLoss(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
 	// The stamp withdraws any acknowledgement of an earlier loss in the SAME
 	// statement: the discard is a new loss and must not be born acknowledged.
-	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+gap_acked_at\s+= NULL,\s+binlog_file`).
+	// The start of the loss is assigned FIRST: it reads last_event_time and
+	// last_checkpoint, which the same statement then clears and moves.
+	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_from = IF\(.*\),\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+gap_acked_at\s+= NULL,\s+binlog_file`).
 		WithArgs(sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	// The stamp of when capture was last caught up goes with the cursor (#2845).
@@ -266,6 +268,9 @@ func TestClearCheckpoint_IndexWithoutGapAckedAt(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
+	// Older than both columns: each retry drops the newest assignment.
+	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_from = IF\(.*gap_acked_at`).
+		WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_lost_from' in 'field list'"})
 	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+gap_acked_at`).
 		WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_acked_at' in 'field list'"})
 	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+binlog_file`).
@@ -290,6 +295,41 @@ func TestClearCheckpoint_IndexWithoutGapAckedAt(t *testing.T) {
 	}
 }
 
+// TestClearCheckpoint_IndexWithoutGapLostFrom: an index that has gap_acked_at
+// but predates gap_lost_from still gets the stamp, and the acknowledgement of
+// an earlier loss is still withdrawn in it.
+func TestClearCheckpoint_IndexWithoutGapLostFrom(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
+		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
+	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_from = IF\(`).
+		WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_lost_from' in 'field list'"})
+	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at\s+= UTC_TIMESTAMP\(\),\s+gap_lost_detail = \?,\s+gap_acked_at\s+= NULL,\s+binlog_file`).
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE stream_state SET caught_up_at = NULL WHERE id = 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE stream_state SET pg_caught_up_source_at = NULL WHERE id = 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE stream_state SET pg_capture_from_lsn = NULL WHERE id = 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	res, err := clearCheckpoint(context.Background(), db)
+	if err != nil || res.rows != 1 || res.lossDetail == "" {
+		t.Fatalf("clearCheckpoint = (%+v, %v), want the discard stamped", res, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("the loss must be stamped, acknowledgement withdrawn, on an index without gap_lost_from: %v", err)
+	}
+}
+
 // TestClearCheckpoint_StampFailureIsNotRetried: any error other than the
 // unknown column fails the reset; nothing is committed un-stamped.
 func TestClearCheckpoint_StampFailureIsNotRetried(t *testing.T) {
@@ -302,7 +342,7 @@ func TestClearCheckpoint_StampFailureIsNotRetried(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(7)))
-	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at`).WillReturnError(errors.New("lock wait timeout"))
+	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_from`).WillReturnError(errors.New("lock wait timeout"))
 	mock.ExpectRollback()
 
 	if _, err := clearCheckpoint(context.Background(), db); err == nil {

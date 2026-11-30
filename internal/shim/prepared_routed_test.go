@@ -512,6 +512,46 @@ func TestCopyParts_agreesWithTheVeto(t *testing.T) {
 	}
 }
 
+// A prepared statement's pieces are written for the copy one by one: a
+// division a piece holds whole is the copy's macro, as in the whole
+// statement, and one a placeholder stands beside is refused for every
+// execution, which the copy's own / (a DOUBLE) would otherwise answer.
+func TestCopyParts_division(t *testing.T) {
+	h := &Handler{}
+	o := h.copyOpts()
+	if !o.MySQLDivision {
+		t.Fatal("the routing port's copy options do not write the division as the copy's macro")
+	}
+	for stmt, want := range map[string]string{
+		"SELECT k / 7 FROM t WHERE id = ?":           "SELECT _bintrail_div_shown(k, 7) FROM t WHERE id = ?",
+		"SELECT ROUND(k / 7, 2) FROM t WHERE id > ?": "SELECT _bintrail_div_round(k, 7, 2) FROM t WHERE id > ?",
+		"SELECT a FROM t WHERE k / 3 > 1 AND id = ?": "SELECT a FROM t WHERE _bintrail_div(k, 3) > 1 AND id = ?",
+		"SELECT ? * k / 7 FROM t":                    "",
+		"SELECT ?, a + k / 7 FROM t":                 "",
+		"SELECT k / ? FROM t":                        "",
+		// The divisions are written over the whole template: a piece after
+		// a placeholder is read in its clause.
+		"SELECT a FROM t WHERE id = ? AND k / 3 > 1":           "SELECT a FROM t WHERE id = ? AND _bintrail_div(k, 3) > 1",
+		"SELECT a FROM t WHERE id = ? AND (k / 3 > 1)":         "SELECT a FROM t WHERE id = ? AND (_bintrail_div(k, 3) > 1)",
+		"SELECT a FROM t JOIN u ON u.id = ? AND (t.k / 3 = 1)": "",
+		// And a rule over the whole statement sees what comes after one.
+		"SELECT g, SUM(k) / COUNT(*) AS q FROM t WHERE id > ? GROUP BY g HAVING q >= 2.5": "",
+		"SELECT k / 7 AS q, COUNT(*) FROM t WHERE id > ? GROUP BY q":                      "",
+		"SELECT k / 7 FROM t WHERE id > ? UNION ALL SELECT 1":                             "",
+	} {
+		out, refusal := copyParts(splitPlaceholders(stmt, false), o)
+		if want == "" {
+			if refusal != readrouter.VetoDivisionLeft {
+				t.Errorf("%q: refusal %q, want %q", stmt, refusal, readrouter.VetoDivisionLeft)
+			}
+			continue
+		}
+		if refusal != "" || strings.Join(out, "?") != want {
+			t.Errorf("%q: %q (refusal %q), want %q", stmt, strings.Join(out, "?"), refusal, want)
+		}
+	}
+}
+
 // Text and prepared statements go down ONE ladder: the same statement, on
 // the same connection state, is observed the same way on both paths.
 func TestPreparedRouted_sameLadderAsText(t *testing.T) {

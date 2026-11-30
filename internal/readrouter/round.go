@@ -57,14 +57,29 @@ func RoundVeto(shape string, safe, other []string) string {
 	if len(locs) == 0 {
 		return ""
 	}
-	if subquery.MatchString(shape) {
-		return VetoRound
-	}
 	if c := aliasClause.FindStringIndex(shape); c != nil && c[0] < locs[len(locs)-1][0] {
 		return VetoRound
 	}
-	exact := knownNames(safe, other)
+	// ROUND of a division the routing port writes as _bintrail_div_round
+	// (CopyOptions.MySQLDivision) is MySQL's ROUND of MySQL's quotient,
+	// whatever the division's columns are: the macro refuses a side that is
+	// not a whole number or a DECIMAL, a derived table's column too. So no
+	// name of it needs to be known here, and a subquery does not matter.
+	quotient := roundOfQuotient(shape)
+	var rest [][]int
 	for _, l := range locs {
+		if !quotient[l[1]-1] {
+			rest = append(rest, l)
+		}
+	}
+	if len(rest) == 0 {
+		return ""
+	}
+	if subquery.MatchString(shape) {
+		return VetoRound
+	}
+	exact := knownNames(safe, other)
+	for _, l := range rest {
 		body, ok := closingBody(shape, l[1])
 		if !ok {
 			return VetoRound

@@ -433,8 +433,10 @@ func (h *Handler) copyOpts() readrouter.CopyOptions {
 	// MySQLLength: LENGTH and OCTET_LENGTH as the copy's strlen, a count of
 	// bytes as MySQL's (#2918); the console keeps on MySQL a call whose
 	// argument is not a text column in utf8mb4, utf8mb3 or ascii
-	// (readrouter.LengthVeto).
-	return readrouter.CopyOptions{LikeIgnoresCase: h.routerCfg.LikeIgnoresCase, MySQLClockKeywords: true, MySQLDateFunctions: true, MySQLDateSub: true, MySQLDateAdd: true, MySQLTimestampDiff: true, MySQLAvg: true, MySQLLength: true}
+	// (readrouter.LengthVeto). MySQLDivision: n / d as the copy's macros,
+	// a DECIMAL as MySQL's, defined there too; a / the rewrite does not
+	// write so is the veto list's, as before.
+	return readrouter.CopyOptions{LikeIgnoresCase: h.routerCfg.LikeIgnoresCase, MySQLClockKeywords: true, MySQLDateFunctions: true, MySQLDateSub: true, MySQLDateAdd: true, MySQLTimestampDiff: true, MySQLAvg: true, MySQLLength: true, MySQLDivision: true}
 }
 
 // Close releases what a connection holds: the router's upstream connection,
@@ -519,11 +521,31 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		},
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
-			text, err := copyText(qstr, h.copyOpts())
+			o := h.copyOpts()
+			text, err := copyText(qstr, o)
 			if err != nil {
 				return nil, err
 			}
 			res, err := h.runFreeSQLRouted(currentDB, text, readrouter.ShapeOf(qstr), readrouter.KeepsJoinOrder(qstr), readrouter.HasStraightJoin(qstr), toFile, false, reason, unchangedWithin)
+			if err != nil && h.heavy.on && strings.Contains(err.Error(), sqlsandbox.DivisionRefusalApprox) {
+				// A side of a division the copy was sent as its macro is
+				// not a whole number or a DECIMAL (a DOUBLE): MySQL divides
+				// it as a DOUBLE, and so does the copy's own /. An expensive
+				// statement is answered by the copy as it was before the
+				// division was written as the macro (heavy.go): its own /,
+				// counted as let past the division's veto.
+				o.MySQLDivision = false
+				if readrouter.HardVetoOpts(qstr, o) == "" {
+					if again, aerr := copyText(qstr, o); aerr == nil {
+						if h.heavy.relaxed == "" {
+							h.heavy.relaxed = readrouter.VetoOpts(qstr, o)
+						}
+						res, err = h.runFreeSQLRouted(currentDB, again, readrouter.ShapeOf(qstr), readrouter.KeepsJoinOrder(qstr), readrouter.HasStraightJoin(qstr), toFile, false, reason, unchangedWithin)
+					} else {
+						h.logger.Debug("Engine Routing: an expensive statement could not be written for the copy with its divisions as written; MySQL answers it", "err", aerr)
+					}
+				}
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -680,6 +702,81 @@ func (h *Handler) nameAsSource(res *mysql.Result, names []string, err error) {
 	}
 }
 
+// maxErrMsg is the most of an error message the mysql client shows: its
+// MYSQL_ERRMSG_SIZE is 512 bytes, the last one a NUL.
+const maxErrMsg = 511
+
+// copyDialectCodes are the source's errors for SQL it does not read, as a
+// statement in the copy's SQL gets them on MySQL 8.0, 8.4 and 9.x and on
+// MariaDB: a syntax error (1064, the copy's :: cast), a function that does
+// not exist (1305; 1630 where a space follows the name), a typed literal it
+// does not take (1525, TIMESTAMP '1970-01-01' with no time), and a stored
+// function's wrong arguments (1584). Only these get copyDialectHint.
+var copyDialectCodes = map[uint16]bool{
+	mysql.ER_PARSE_ERROR:       true, // 1064
+	mysql.ER_SP_DOES_NOT_EXIST: true, // 1305
+	1525:                       true, // ER_WRONG_VALUE
+	1584:                       true, // ER_WRONG_PARAMETERS_TO_STORED_FCT
+	1630:                       true, // ER_FUNC_INEXISTENT_NAME_COLLISION
+}
+
+// copyDialectHint is what a SELECT forwarded to the source gets back when it
+// was written in the copy's SQL (#3377). On a routed connection such a
+// statement goes to MySQL (the source cannot plan it, so the router cannot
+// send it to the copy), which refuses it, and often for something else
+// than the copy's function: tplytics' DuckDB text of a sales trend failed
+// with 1525 "Incorrect DATETIME value: '1970-01-01'", MySQL refusing the
+// copy's TIMESTAMP '1970-01-01' before it reached time_bucket. MySQL's error
+// stays its own, same code and state, and its message gets a sentence more:
+// what in the statement is the copy's SQL, and the connection that takes it.
+//
+// Only an error MySQL itself returned for SQL it does not read
+// (copyDialectCodes) gets it, and only for a statement that calls a function
+// of the copy's SQL (readrouter.CopyDialectCall): an answer passes as it is
+// (a function of the client's own of that name), and so does a statement
+// written for MySQL, whatever it failed with. The code and the state stay
+// MySQL's, so a client that reads them reads the same.
+func (h *Handler) copyDialectHint(qstr string) func(*mysql.Result, error) (*mysql.Result, error) {
+	return func(res *mysql.Result, err error) (*mysql.Result, error) {
+		// Only an error that says the source does not read the statement's
+		// SQL (copyDialectCodes). A privilege refused, a table that does not
+		// exist, a statement stopped while it ran (a function of the
+		// client's own under that name) or a lost connection is said as it
+		// is: a privilege refused must not be answered with the way to the
+		// copy.
+		var me *mysql.MyError
+		if err == nil || !errors.As(err, &me) || !copyDialectCodes[me.Code] {
+			return res, err
+		}
+		call := readrouter.CopyDialectCall(qstr)
+		if call == "" {
+			return res, err
+		}
+		// The console's port binds "server:" and the server the connection
+		// opened (its id when an application login opened it, which has no
+		// @copy of its own).
+		server := "<server>"
+		if s, ok := strings.CutPrefix(h.actor, "server:"); ok && s != "" {
+			server = s
+		}
+		what := call
+		if call == "::" {
+			what = "a :: cast"
+		}
+		hint := " (DBTrail: " + what + " is DuckDB SQL, for the copy. This connection is routed, so the statement went to the source." +
+			" To use the copy, connect as " + server + "@copy with the port's password)"
+		// The mysql client shows at most 511 bytes of a message
+		// (MYSQL_ERRMSG_SIZE): MySQL's text is cut first, so that the
+		// connection to use is never what falls off.
+		text := me.Message
+		if room := maxErrMsg - len(hint); len(text) > room {
+			text = strings.ToValidUTF8(text[:max(room-3, 0)], "") + "..."
+		}
+		msg := text + hint
+		return res, &mysql.MyError{Code: me.Code, Message: msg, State: me.State}
+	}
+}
+
 // clientProbe reports whether stmt, failed with err, is a statement a client
 // sends on its own and expects to fail (#2565), so that the failure is not
 // counted as one of the source's: the mysql client (8.1 and later) sends
@@ -781,6 +878,12 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		return ops.forward(RouteReasonWrite, "write")
 	case readrouter.KindTxnBegin, readrouter.KindTxnEnd, readrouter.KindOther:
 		return ops.forward(RouteReasonNotASelect, "not a select")
+	}
+	// A SELECT from here on. One written in the copy's SQL can only fail on
+	// MySQL, whichever rung forwards it: its error says so (#3377).
+	forwardSelect := ops.forward
+	ops.forward = func(reason RouteReason, detail string) (*mysql.Result, error) {
+		return h.copyDialectHint(qstr)(forwardSelect(reason, detail))
 	}
 	h.mu.Lock()
 	pinned := h.routePinned
@@ -976,6 +1079,18 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		h.logger.Debug("Engine Routing: a statement for the copy ended before the copy answered; not forwarded", "err", err)
 		h.observeRoute(RouteRefused, RouteReasonCancelled)
 		return nil, h.freeSQLError(err)
+	}
+	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
+		// The copy's division refused a side that is not a whole number or
+		// a DECIMAL (a DOUBLE, text, a date), or a quotient past the digits
+		// it works with. The veto's case, as before the copy was sent the
+		// division as its macro, not a fault of the copy: no warning, which
+		// would use up the one a fault of the copy gets.
+		why := readrouter.VetoDivisionSide
+		if strings.Contains(err.Error(), sqlsandbox.DivisionRefusalDigits) {
+			why = readrouter.VetoDivisionDigits
+		}
+		return ops.forward(RouteReasonVeto, "veto: "+why)
 	}
 	if err != nil {
 		// The slow path is always right: whatever the copy could not do

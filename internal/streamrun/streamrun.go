@@ -684,6 +684,12 @@ func splitBinlogName(name string) (base, suffix string) {
 // --reset re-stamps it with the discarded range (#1079) and a same-position
 // --reset leaves it intact.
 //
+// The existing-row arm also records where the first loss started
+// (indexer.GapLostFromSQL), read from the row before this stamp: the old
+// checkpoint's last change, which is where the skipped events begin. The
+// missing-row arm has no earlier change to read and starts the loss at the
+// stamp, which is the rule from before that column existed.
+//
 // The stamp also sets gap_acked_at = NULL, in the same statement: a new loss
 // is never born acknowledged. Without it, a loss stamped in the same second as
 // (or, on a skewed clock, before) the acknowledgement of an EARLIER loss would
@@ -719,9 +725,10 @@ func persistGapAutoAdvance(db *sql.DB, advanced *streamState, gapMessage string)
 		INSERT INTO stream_state
 		    (id, mode, binlog_file, binlog_position, gtid_set, flavor,
 		     events_indexed, last_event_time, last_checkpoint, server_id, bintrail_id, source_identity,
-		     gap_lost_at, gap_lost_detail)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), ?, ?, ?, UTC_TIMESTAMP(), ?)
+		     gap_lost_at, gap_lost_detail, gap_lost_from)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), ?, ?, ?, UTC_TIMESTAMP(), ?, UTC_TIMESTAMP())
 		ON DUPLICATE KEY UPDATE
+		    `+indexer.GapLostFromSQL+`,
 		    gap_lost_at     = UTC_TIMESTAMP(),
 		    gap_lost_detail = VALUES(gap_lost_detail),
 		    gap_acked_at    = NULL`,

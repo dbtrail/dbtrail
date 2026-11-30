@@ -712,7 +712,7 @@ The decision, in order, for every statement:
    is not two arguments (see below), a call of a function whose name starts
    with `_bintrail_` (the copy's own functions, which MySQL does not have), `WEEK`, `YEARWEEK` and `EXTRACT(WEEK ...)`, a recursive
    CTE (`WITH RECURSIVE`), `COLLATE`, `CAST AS UNSIGNED`, `DIV`, a `/` outside the argument of
-   `FROM_UNIXTIME`, an `AVG` outside the rule below and MariaDB's `MEDIAN`, a whole number written from
+   `FROM_UNIXTIME` and outside the rule below, an `AVG` outside the rule below and MariaDB's `MEDIAN`, a whole number written from
    9223372036854775808 up, `RAND`, user and system
    variables, locking reads, `information_schema`, full-text `MATCH`,
    JSON functions and the `->`/`->>` operators, a backslash inside a string
@@ -794,6 +794,91 @@ The decision, in order, for every statement:
    A plain `INT` column that the copy answers (not an `AVG`) is declared
    `BIGINT` in the result's metadata, where MySQL declares `INT`; the values
    are identical. This is older than #2920 and has not changed.
+
+   A division with `/` goes to the copy too since #3384, when both sides are
+   whole numbers or `DECIMAL`s. MySQL divides those as a `DECIMAL` (`k / 7`
+   over an `INT` is `0.1429`), where the copy's own `/` is a double
+   (`0.14285714285714285`). The copy is sent a function of its session that
+   divides as MySQL does, so the column is a `DECIMAL` on both sides, with
+   MySQL's decimals in the result's metadata, and a client that prepared the
+   statement against MySQL reads the copy's answer with the type MySQL told
+   it. MySQL holds two values of a quotient: the printed one, rounded half
+   away from zero to the dividend's scale plus `div_precision_increment`
+   (`2 / 3` is `0.6667`), which every version prints and groups, sorts and
+   removes duplicates by; and an inner one, cut toward zero at 9 or 18
+   decimals (`0.666666666`), which MySQL 8.0, MySQL 8.4 and MariaDB compute
+   with. MySQL 9.7 computes with the printed one: `1 / 7 * 100` is `14.2857`
+   on MySQL 8 and `14.2900` on MySQL 9. So the copy answers a division only
+   in these places, and every other one stays on MySQL:
+   - a quotient that is a whole column of the outermost select list, or a
+     whole `GROUP BY` or `ORDER BY` item, or a column grouped or sorted by
+     its position: MySQL's text and type. A column with an alias is the
+     copy's only when every other use of the alias is a whole `ORDER BY`
+     item;
+   - `ROUND(n / d, k)`, the division its whole first argument and `k` a
+     whole number from 0 to 4 written in the statement: MySQL's text and
+     type. MySQL 8 and MariaDB round the inner quotient and MySQL 9 the
+     printed one, which differ in the last decimal where the inner quotient
+     lies within half a printed unit of a half: `ROUND(12345 / 100000, 3)`
+     is `0.123` on MySQL 8, MariaDB and the copy, and `0.124` on MySQL 9;
+   - a quotient compared on its own with a number written in the statement
+     (`a / b > 0.5`, `0.5 <= a / b`, `a / b BETWEEN 1 AND 2`) in `WHERE`,
+     `HAVING` or a `CASE`'s `WHEN`, parentheses that group included: compared
+     as MySQL 8 and MariaDB compare it. On MySQL 9 a comparison decided by
+     the last decimal alone can fall the other way (`WHERE a / b = 0.6667`
+     finds `2 / 3` there too); that is accepted.
+
+   Each side may hold columns, numbers, `+`, `-`, `*`, `%`, a `CASE` and
+   `SUM`, `COUNT`, `MIN`, `MAX` and `NULLIF`, nothing else. A divisor of zero
+   is `NULL`, typed as the quotient, as MySQL answers it in a `SELECT`;
+   MySQL may also raise warning 1365 (`Division by 0`), which the copy does
+   not. A negative quotient that prints as zero is `0.0000` on both, never
+   `-0.0000`. Measured on MySQL 8.0.46, 8.4.13 and 9.7.4 and MariaDB 10.11
+   and 11.4, through the port, as text and as a prepared statement with its
+   arguments' types declared: whole numbers at the limits of `BIGINT`
+   (`-9223372036854775808 / -1` is `9223372036854775808.0000`), `DECIMAL`s of
+   scale 2, 5 and 6, a `DECIMAL` zero divisor, negative halves (`-1 / 32` is
+   `-0.0313`), `SUM(x) / COUNT(*)`, `ROUND(100.0 * SUM(...) / COUNT(*), 2)`
+   and the columns of a derived table. The column's declared length (a
+   display width, `COLUMN_SIZE` to JDBC) is 0 on the copy, where MySQL sends
+   one that depends on the operands (16 for `INT / 7`); the type and the
+   decimals are MySQL's.
+
+   These stay on MySQL (`veto`): a quotient in arithmetic (`k / 7 * 100`,
+   `1 - a / b`, `a / b / c`), under any call but `ROUND` (`SUM`, `COALESCE`,
+   `FLOOR` and `CEIL`, which are a `BIGINT` on MySQL, `CONCAT` and the other
+   text functions), compared with a column or an expression (a join written
+   in `WHERE`), compared with `LIKE`, `REGEXP` or `IN`, or in a join's `ON`;
+   a column of a subquery, a derived table or a `WITH`; a `CASE`'s or an
+   `IF`'s value; anything inside a window's `OVER` (and a window as a side,
+   `k / SUM(k) OVER ()`); `LIMIT`; a statement with `UNION`, `INTERSECT` or
+   `EXCEPT` (MySQL 8 widens the inner quotient to the column's scale:
+   `1 / 7` beside `1.000000 / 3` is `0.1428571420` there); a `ROUND` with
+   more than 4 decimals (past the printed ones MySQL stops at them, MariaDB
+   does not); an alias used anywhere but as a whole `ORDER BY` item (in
+   `HAVING`, `GROUP BY`, arithmetic, or one that is also a column's name); a
+   side with a string (`('3' + 0) / 2` is a double on MySQL), a placeholder,
+   a `CAST` or `CONVERT` (`CAST(x AS DECIMAL)` is `DECIMAL(10,0)` on MySQL
+   and `DECIMAL(18,3)` on the copy), `ROUND`, `CEIL`, `TRUNCATE`,
+   `UNIX_TIMESTAMP` (of a `DATETIME(3)` it has 3 decimals on MySQL), `AVG`,
+   `RAND` or any other call; `NULL`, `TRUE` or `FALSE` written as a side;
+   `DIV`, `MOD` or `^` beside the slash; a number with a signed exponent
+   (`1.5e-3`) anywhere in the statement. A prepared statement's divisions
+   are written over its whole template, so the same rules see what comes
+   after a placeholder.
+
+   A side that is a `DOUBLE` or `FLOAT` column or a number with an exponent
+   (`2e0`), text, a date, a boolean, or anything else the copy does not hold
+   as a whole number or a `DECIMAL` (a derived table's column included, and
+   a `DECIMAL` wider than 38 digits, which the copy holds as text) makes the
+   copy refuse the statement while it prepares it, before any row; so does
+   a quotient that needs more than 18 inner decimals, and, at the row, one
+   whose sides or result pass 38 digits. Each of these is MySQL's under the
+   `veto` reason, with no warning. For a `DOUBLE` or `FLOAT` side only, an
+   expensive statement sent as text in a UTC session is answered by the
+   copy with its own `/` instead, a double as on MySQL, counted as
+   `heavy_on_copy`; the others are MySQL's whatever their cost, since MySQL
+   answers them with a `DECIMAL` or reads the text as a number.
 
    `DATE_FORMAT(d, 'format')` and `DATEDIFF(a, b)`, the way a report
    buckets and ages its rows, go to the copy since #2611 when its answer is
@@ -933,9 +1018,9 @@ The decision, in order, for every statement:
      keeps as text), a column whose name the statement also gives a select
      item, and a statement with a subquery or a `WITH`.
    - Arithmetic on the result (`+ 1`, one count minus another, `AVG`) is
-     MySQL's, as it is on a date column. So is a division: a `/` stays on
-     MySQL wherever it is (#2806). A `SUM` of the result is the copy's, typed
-     `DECIMAL` as MySQL types it.
+     MySQL's, as it is on a date column. A division of it is held to the
+     division's own rule (above, #3384). A `SUM` of the result is the copy's,
+     typed `DECIMAL` as MySQL types it.
    - On the port without routing nothing changes: `TIMESTAMPDIFF` there is
      refused, with `date_diff` as the copy's way to count.
 
@@ -950,7 +1035,8 @@ The decision, in order, for every statement:
    the statement to MySQL, as before), `AVG`, `ROUND`, `LENGTH`, `DISTINCT`,
    arithmetic on an `UNSIGNED` column, a `FLOAT` or `DOUBLE` printed with
    fixed decimals, a date function. Such an answer can differ from MySQL's:
-   other decimals for a `/` or an `AVG`, another type for a column (a date
+   other decimals for a `/` the port does not write as the copy's division
+   (above) or an `AVG`, another type for a column (a date
    where MySQL answers a number, a `DOUBLE` where it answers a `DECIMAL`), text
    sorted or compared by bytes instead of the column's collation (and, under
    `LIMIT`, other rows), a `LIKE` that tells letter case apart, rows that tie
@@ -1179,7 +1265,7 @@ The decision, in order, for every statement:
    | `sql_select_limit` | any limit of 1 or more, applied to the copy's answer | `0` |
    | `sql_mode` | any combination of `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES`, `STRICT_ALL_TABLES`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`, `NO_UNSIGNED_SUBTRACTION`, `NO_AUTO_VALUE_ON_ZERO`, `NO_DIR_IN_CREATE`, `TRADITIONAL` (and MariaDB's `NO_AUTO_CREATE_USER`, `NO_FIELD_OPTIONS`, `NO_KEY_OPTIONS`, `NO_TABLE_OPTIONS`, `SIMULTANEOUS_ASSIGNMENT`), the empty mode included | any other flag: `PAD_CHAR_TO_FULL_LENGTH`, `HIGH_NOT_PRECEDENCE`, `REAL_AS_FLOAT`, `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`, `IGNORE_SPACE`, `ANSI_QUOTES`, `PIPES_AS_CONCAT`, `NO_BACKSLASH_ESCAPES`, `ANSI`, MariaDB's `EMPTY_STRING_IS_NULL`, `TIME_ROUND_FRACTIONAL`, `ORACLE` |
    | `lc_time_names` | `en_US` | any other locale (`MONTHNAME`, `DAYNAME`) |
-   | `div_precision_increment` | `4` (the default). A `/` stays on MySQL under routing whatever the value (#2806); an `AVG` of a whole-number column is answered by the copy with four decimals (#2920), which is MySQL's answer only at this value | any other value: it moves MySQL's answer further from the copy's |
+   | `div_precision_increment` | `4` (the default). A `/` is answered by the copy with four decimals more than the dividend (#3384), and an `AVG` of a whole-number column with four decimals (#2920), which is MySQL's answer only at this value | any other value: it moves MySQL's answer further from the copy's |
    | `sql_auto_is_null` | `0` | `1` |
    | `timestamp`, asked before each statement that calls `NOW()`, `CURDATE()`, `UTC_TIMESTAMP()` or `UTC_DATE()` (#2611) | not set, and the source's clock within a second of DBTrail's host's | set (`SET timestamp = ...`, as replay tools do: MySQL's `NOW()` is that moment), or a source clock more than a second from DBTrail's host's (the copy reads the host's) |
    | `sql_big_selects` | `1` | `0` (MySQL refuses large reads; with `max_join_size` at its default it is 1) |
@@ -2346,9 +2432,10 @@ What this is and is not:
     records the definition, and an unreadable file is tried again within
     minutes.
   - **`AVG` and `/` return a double** on the copy (on the port without
-    routing and in the console; under Engine Routing both stay on MySQL
-    since #2806, but an `AVG` of a whole-number column, which the copy
-    answers exactly since #2920), where MySQL returns a
+    routing and in the console; under Engine Routing an `AVG` of a
+    whole-number column is the copy's exact average since #2920, and a `/`
+    of whole numbers and `DECIMAL`s the copy's exact division since #3384,
+    and the rest stay on MySQL), where MySQL returns a
     `DECIMAL` with four decimals more than the operand has (for `DECIMAL`
     and integer operands; a `DOUBLE` operand gives a double on both):
     `AVG(amount)` over a `DECIMAL(12,2)` is `1.8` on the copy and
@@ -3587,6 +3674,25 @@ others stay routed: `mysql -u shop@copy ...`. It only takes a connection out
 of routing. `sql-compare` needs such a connection (`--copy-dsn
 'shop@copy:<password>@tcp(...)/'`) when routing is on. A server whose own
 name ends in `@copy` is found under its name first.
+
+A routed connection reads every statement as the source's SQL, so a
+statement written for the copy (DuckDB SQL) goes to the source, which cannot
+plan it, and fails there, often with an error about something else: a
+`time_bucket(..., TIMESTAMP '1970-01-01')` fails on MySQL with 1525
+`Incorrect DATETIME value: '1970-01-01'`, because MySQL refuses the date
+before it reaches the function. When such a statement calls a function only
+the copy has (`time_bucket`, `date_trunc`, `strftime`, `strptime`,
+`string_agg`, `epoch` and a few more) or uses the copy's `::` cast, the error
+keeps the source's code and text and adds why and what to do: `(DBTrail:
+time_bucket is DuckDB SQL, for the copy. This connection is routed, so the
+statement went to the source. To use the copy, connect as shop@copy with the
+port's password)`. Only an error that says MySQL does not read the SQL gets
+that sentence: a syntax error (1064), a function that does not exist (1305,
+1630), a literal it does not take (1525) or a stored function's wrong
+arguments (1584). A prepared statement the source refuses to prepare gets
+the same. Any other error of the source, a privilege refused (1142, 1143,
+1044) or a table that does not exist (1146) among them, comes back exactly
+as the source sent it.
 
 **What a connection the copy answers alone refuses.** Routing off, a server
 that cannot be forwarded for, or a `@copy` user: there is no MySQL to send a

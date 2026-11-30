@@ -425,7 +425,18 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 	// A check added below them is held to only if it is added without
 	// !heavy (heavy.go).
 	if !heavy {
-		if why := divisionVeto(sc.blankedCopy, o.MySQLAvg); why != "" {
+		if o.MySQLDivision && strings.IndexByte(sc.blankedCopy, '/') >= 0 {
+			// The rewrite's own answer: a / it did not write as one of the
+			// copy's macros would be the copy's DOUBLE.
+			text, why := ForCopyOpts(stmt, o)
+			if why != "" {
+				return why
+			}
+			if DivisionLeft(text) {
+				return vetoDivision
+			}
+		}
+		if why := divisionVeto(sc.blankedCopy, o.MySQLAvg, o.MySQLDivision); why != "" {
 			return why
 		}
 		if why := unsignedCallVeto(sc.blankedCopy); why != "" {

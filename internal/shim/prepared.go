@@ -265,6 +265,11 @@ func (h *Handler) prepareRouted(query string, parts []string) (int, int, any, er
 			h.observeRoute(RouteMySQL, RouteReasonUpstreamLost)
 			h.routeWarn("lost", "Engine Routing: the connection to the source was lost; this client connection answers 2006 until it reconnects", err)
 		}
+		// A SELECT in the copy's SQL is prepared on the source, which
+		// refuses it: its error says so, as a text statement's (#3377).
+		if readrouter.Classify(query) == readrouter.KindSelect {
+			_, err = h.copyDialectHint(query)(nil, err)
+		}
 		return 0, 0, nil, err
 	}
 	h.mu.Lock()
@@ -286,12 +291,32 @@ func (h *Handler) prepareRouted(query string, parts []string) (int, int, any, er
 // arguments are written in afterwards and are never rescanned, since they
 // are spelled the copy's way (a backslash is a character there) and this
 // scanner reads MySQL's. With a refusal the pieces come back as written.
+//
+// The divisions are written over the whole template first
+// (readrouter.WrapDivisions), so the rules that read the whole statement (a
+// HAVING or an ORDER BY after a placeholder, the clause a piece starts in)
+// see all of it; the template is then cut at the same placeholders again.
 func copyParts(parts []string, o readrouter.CopyOptions) (out []string, refusal string) {
+	pieceOpts, written := o, parts
+	if o.MySQLDivision {
+		whole := readrouter.WrapDivisions(strings.Join(parts, "?"))
+		reparts := splitPlaceholders(whole, true)
+		if len(reparts) != len(parts) {
+			return written, readrouter.VetoDivisionLeft
+		}
+		parts, pieceOpts.MySQLDivision = reparts, false
+	}
 	out = make([]string, len(parts))
 	for i, part := range parts {
-		text, why := readrouter.ForCopyOpts(part, o)
+		text, why := readrouter.ForCopyOpts(part, pieceOpts)
 		if why != "" {
-			return parts, why
+			return written, why
+		}
+		if o.MySQLDivision && readrouter.DivisionLeft(text) {
+			// A division the rewrite left as written (a placeholder beside
+			// it): the copy's own /, a DOUBLE, which a prepared statement is
+			// never let past.
+			return written, readrouter.VetoDivisionLeft
 		}
 		out[i] = text
 	}

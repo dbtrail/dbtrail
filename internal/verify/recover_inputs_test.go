@@ -574,6 +574,11 @@ func TestClassifyCaptureGap(t *testing.T) {
 			GapLostDetail:     sql.NullString{String: "unfillable binlog gap; auto-advanced", Valid: true},
 		}
 	}
+	spanned := func(from, at time.Time) *status.StreamStateInfo {
+		ss := stamped(at, true)
+		ss.GapLostFrom = sql.NullTime{Time: from, Valid: true}
+		return ss
+	}
 	tests := []struct {
 		name      string
 		ss        *status.StreamStateInfo
@@ -599,6 +604,18 @@ func TestClassifyCaptureGap(t *testing.T) {
 			ss: stamped(since, true), want: captureGapStamped, wantWhy: "gap_lost_at"},
 		{name: "stamped exactly at Until is in scope",
 			ss: stamped(until, true), want: captureGapStamped, wantWhy: "gap_lost_at"},
+		// The loss may have taken changes from the last one saved (GapLostFrom)
+		// through the detection: a window overlapping only that span is in
+		// doubt too; one ending before it, or a start after the detection, is
+		// not. A start later than the detection (two clocks) is the point.
+		{name: "window between the last saved change and the detection is in scope",
+			ss: spanned(since.Add(-time.Hour), until.Add(time.Hour)), want: captureGapStamped, wantWhy: "gap_lost_from to gap_lost_at"},
+		{name: "start exactly at Until is in scope",
+			ss: spanned(until, until.Add(time.Hour)), want: captureGapStamped, wantWhy: "auto-advanced"},
+		{name: "start after Until is out of scope",
+			ss: spanned(until.Add(time.Second), until.Add(time.Hour)), want: captureGapNoneStamped, wantNoWhy: true},
+		{name: "a start after the detection falls back to the detection",
+			ss: spanned(until.Add(2*time.Hour), until.Add(time.Hour)), want: captureGapNoneStamped, wantNoWhy: true},
 		// A legacy index that somehow carries a stamp still reads as unknown:
 		// GapColumnsPresent=false means the columns were never READ, so the
 		// zero-valued fields say nothing.

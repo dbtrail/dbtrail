@@ -151,6 +151,15 @@ type CopyOptions struct {
 	// rewrite: the copy's own functions already count the bits and the
 	// characters of the UTF-8.
 	MySQLLength bool
+	// MySQLDivision writes each n / d the rewrite can read with certainty as
+	// one of the copy's macros (wrapDivisions), which divide as MySQL does:
+	// a DECIMAL, with MySQL's inner decimals where MySQL uses those and its
+	// printed ones where it prints, groups or sorts by them, which
+	// sqlsandbox defines under Session.MySQLClock. A division left as
+	// written is the copy's DOUBLE, and VetoOpts keeps the statement on
+	// MySQL for it (DivisionLeft), unless it is expensive. Only the routing
+	// port sets it; off, every / is the veto list's, as before.
+	MySQLDivision bool
 }
 
 // ForCopy returns the statement the copy is sent: every backtick-quoted name
@@ -190,6 +199,17 @@ func ForCopyOpts(stmt string, o CopyOptions) (text, refusal string) {
 	}
 	if sc.hash {
 		return stmt, vetoHash
+	}
+	if o.MySQLDivision {
+		// MySQL's text still, as the client wrote it but for the divisions
+		// written as the copy's macros, read again from here on.
+		if wrapped := wrapDivisions(stmt); wrapped != stmt {
+			stmt = wrapped
+			sc = scan(stmt)
+			if why := sc.literalVeto(); why != "" {
+				return stmt, why
+			}
+		}
 	}
 	if o.MySQLDateAdd {
 		if why := dateAddCallsVeto(sc.blankedCopy); why != "" {

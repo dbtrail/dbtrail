@@ -418,6 +418,7 @@ func InitIndexTables(t *testing.T, db *sql.DB) {
 		gap_lost_at      DATETIME        DEFAULT NULL,
 		gap_lost_detail  TEXT            DEFAULT NULL,
 		gap_acked_at     DATETIME        DEFAULT NULL,
+		gap_lost_from    DATETIME        DEFAULT NULL,
 		source_health    JSON            DEFAULT NULL,
 		capture_skips    JSON            DEFAULT NULL,
 		capture_skips_ack JSON           DEFAULT NULL,

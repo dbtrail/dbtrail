@@ -25,8 +25,18 @@ sends small questions to your database and answers heavy reports from the
 copy. DBTrail reads your changes with the built-in `pgoutput`; nothing is
 installed in PostgreSQL. PostgreSQL 15 to 18, Amazon RDS and Aurora.
 
+Try it in one command, with Docker:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgres.sh | sh
+```
+
+Or install it on a server, without Docker (Ubuntu 22.04 or 24.04, Debian 12).
+It runs as system services and sets up its own history store; there is
+nothing to prepare:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo DBTRAIL_FOR=postgres sh
 ```
 
 ```sh
@@ -89,20 +99,33 @@ the copy is plain Parquet files on your disk or in your S3 bucket.
 
 ### Install
 
-You need Docker with Compose, and the `mysql` client.
+Two ways, the same DBTrail. You need the `mysql` client for both.
+
+**Try it in one command**, with Docker and Compose:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install.sh | sh
 ```
 
-It starts DBTrail and opens **http://127.0.0.1:8090**. Connect your MySQL in
+**Install it on a server**, without Docker (Ubuntu 22.04 or 24.04, Debian 12).
+DBTrail runs as system services, and the installer sets up its own MySQL 8.4
+for the history, apart from any MySQL on the machine. There is nothing to
+prepare:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo sh
+```
+
+Either one starts DBTrail on **http://127.0.0.1:8090** and prints the next
+steps as commands to paste. Connect your MySQL in
 the form, take the first copy, turn on the MySQL port, and run a heavy query:
 the five steps are in the [Quick Start](https://www.dbtrail.com/docs/quickstart/).
 
 For a server you keep running, the same setup as a compose file and a few API
 calls you can keep in your automation:
 [In production](https://www.dbtrail.com/docs/production/). Linux packages and
-Amazon ECS too.
+Amazon ECS too. The installation without Docker, what it puts where, and how
+to remove it: [Install on a Linux server](docs/install.md#install-on-a-linux-server-without-docker).
 
 ### Limits
 
