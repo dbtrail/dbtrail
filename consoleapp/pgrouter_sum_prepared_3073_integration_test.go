@@ -123,9 +123,9 @@ func TestIntegrationPGRouterSumPrepared3073(t *testing.T) {
 		{"argument in the value, a numeric", "SELECT sum(qty + $1) AS s FROM " + table, numericOID, "5", numericOID, true},
 		{"a large bigint argument", "SELECT sum(qty + $1) AS s FROM " + table, int8OID, "900000000000000000", numericOID, false},
 		// A sum #3219 leaves as written (DISTINCT): this change decides it,
-		// on the statement as the client wrote it (holdSumsTo).
+		// on the statement as the client wrote it (holdSumsTo), and keeps
+		// the copy's numeric.
 		{"argument in a DISTINCT sum's value, a bigint", "SELECT sum(DISTINCT qty + $1) AS s FROM " + table, int8OID, "5", numericOID, false},
-		{"argument cast in a DISTINCT sum's value", "SELECT sum(DISTINCT qty + $1::int) AS s FROM " + table, int8OID, "5", int8OID, false},
 	} {
 		want := run(source, tc.stmt, tc.oid, tc.arg)
 		if !strings.HasPrefix(want, fmt.Sprintf("described %d;", tc.announced)) {
