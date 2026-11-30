@@ -56,13 +56,15 @@ func partitionList(t *testing.T, db *sql.DB, dbName string) string {
 	return strings.Join(names, ",")
 }
 
-// waitForALTERWaiting returns once an ALTER is waiting for the table, so what
-// the caller does next arrives behind it. It only reports: it runs in
-// goroutines.
+// waitForALTERWaiting returns once a rotation statement is waiting for the
+// table, so what the caller does next arrives behind it: an ALTER, or the
+// LOCK TABLES that the drop of an archived partition asks for before its
+// ALTER. It only reports: it runs in goroutines.
 func waitForALTERWaiting(t *testing.T, db *sql.DB, dbName string) {
 	for range 200 {
 		var n int
-		err := db.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND INFO LIKE ?", "ALTER TABLE `"+dbName+"`%").Scan(&n)
+		err := db.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND (INFO LIKE ? OR INFO LIKE ?)",
+			"ALTER TABLE `"+dbName+"`%", "LOCK TABLES `"+dbName+"`%").Scan(&n)
 		if err == nil && n > 0 {
 			return
 		}
@@ -107,7 +109,7 @@ func TestAlterBinlogEvents_givesUpInsteadOfHoldingUpWrites(t *testing.T) {
 	}()
 
 	start := time.Now()
-	err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil)
+	err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil, nil)
 	took := time.Since(start)
 	if !errors.Is(err, errTableBusy) {
 		t.Fatalf("dropPartitions under a running read: err = %v, want errTableBusy", err)
@@ -139,7 +141,7 @@ func TestAlterBinlogEvents_retriesUntilTheReadEnds(t *testing.T) {
 	end := holdRead(t, db, dbName)
 	time.AfterFunc(1500*time.Millisecond, end) // during the second attempt
 	name := old.Format("p_2006010215")
-	if err := dropPartitions(context.Background(), db, dbName, []string{name}, nil); err != nil {
+	if err := dropPartitions(context.Background(), db, dbName, []string{name}, nil, nil); err != nil {
 		t.Fatalf("dropPartitions: %v, want the drop to go through once the read ended", err)
 	}
 	if got := partitionList(t, db, dbName); strings.Contains(got, name) {
@@ -156,7 +158,7 @@ func TestAlterBinlogEvents_doesNotLeaveItsLockWaitInThePool(t *testing.T) {
 	if err := db.QueryRow("SELECT @@GLOBAL.lock_wait_timeout").Scan(&global); err != nil {
 		t.Fatal(err)
 	}
-	if err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil); err != nil {
+	if err := dropPartitions(context.Background(), db, dbName, []string{old.Format("p_2006010215")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var session int
@@ -173,7 +175,7 @@ func TestAlterBinlogEvents_otherErrorsAreNotRetried(t *testing.T) {
 	db, dbName, _ := rotationTable(t)
 	shortDDLLock(t, 5)
 	start := time.Now()
-	err := dropPartitions(context.Background(), db, dbName, []string{"p_1999010100"}, nil)
+	err := dropPartitions(context.Background(), db, dbName, []string{"p_1999010100"}, nil, nil)
 	if err == nil || errors.Is(err, errTableBusy) {
 		t.Fatalf("dropping a partition that does not exist: err = %v, want MySQL's own error", err)
 	}
@@ -192,7 +194,7 @@ func TestAlterBinlogEvents_stopsWhenTheContextEnds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	err := dropPartitions(ctx, db, dbName, []string{old.Format("p_2006010215")}, nil)
+	err := dropPartitions(ctx, db, dbName, []string{old.Format("p_2006010215")}, nil, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want the context's", err)
 	}
@@ -304,7 +306,7 @@ func TestAlterBinlogEvents_checksAgainBeforeEachRetry(t *testing.T) {
 
 	end := holdRead(t, db, dbName)
 	start := time.Now()
-	err := dropPartitions(context.Background(), db, dbName, []string{name}, check)
+	err := dropPartitions(context.Background(), db, dbName, []string{name}, nil, check)
 	if !errors.Is(err, refused) {
 		t.Fatalf("err = %v, want the check's own error", err)
 	}
@@ -318,7 +320,7 @@ func TestAlterBinlogEvents_checksAgainBeforeEachRetry(t *testing.T) {
 	// The first attempt follows the caller's own check: it is not repeated.
 	end()
 	calls.Store(0)
-	if err := dropPartitions(context.Background(), db, dbName, []string{name}, check); err != nil || calls.Load() != 0 {
+	if err := dropPartitions(context.Background(), db, dbName, []string{name}, nil, check); err != nil || calls.Load() != 0 {
 		t.Errorf("free table: err = %v after %d check(s), want the drop with no check", err, calls.Load())
 	}
 }
@@ -379,24 +381,36 @@ func TestPerform_rowArrivingWhileTheDropWaitsStopsTheDrop(t *testing.T) {
 // Nothing to drop and the add finds the table busy: counted as deferred and
 // reported, so it cannot repeat unnoticed until rows land in p_future.
 func TestPerform_busyAddIsCountedAndReported(t *testing.T) {
-	db, dbName, _ := rotationTable(t)
 	shortDDLLock(t, 2)
-	end := holdRead(t, db, dbName)
 	opts := Options{AddFuture: 3, Format: "json"}
 
-	res, err := Perform(context.Background(), db, dbName, opts)
-	if err != nil {
-		t.Fatalf("Perform over a busy table: %v, want no error", err)
-	}
-	if res.Added != 0 || res.Deferred != 1 || res.AddSkipped != 3 || res.AddFutureTarget != 3 {
-		t.Errorf("busy cycle = %+v, want 0 added, 1 deferred, 3 skipped with target 3", res)
-	}
-	end()
-	res, err = Perform(context.Background(), db, dbName, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Added != 3 || res.Deferred != 0 || res.AddSkipped != 0 {
-		t.Errorf("free cycle = %+v, want 3 added and nothing skipped", res)
+	// The table's partitions and Perform's future hours both come from the
+	// clock, read at different instants. Across an hour boundary the counts
+	// below are off by one hour's partition (seen on CI at 13:00:00), so a
+	// run that crossed one is run again, once, on a fresh table.
+	for attempt := 0; ; attempt++ {
+		hour := time.Now().UTC().Truncate(time.Hour)
+		db, dbName, _ := rotationTable(t)
+		end := holdRead(t, db, dbName)
+		busy, err := Perform(context.Background(), db, dbName, opts)
+		end()
+		if err != nil {
+			t.Fatalf("Perform over a busy table: %v, want no error", err)
+		}
+		free, err := Perform(context.Background(), db, dbName, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 0 && !time.Now().UTC().Truncate(time.Hour).Equal(hour) {
+			t.Logf("the hour changed during the run; running it again")
+			continue
+		}
+		if busy.Added != 0 || busy.Deferred != 1 || busy.AddSkipped != 3 || busy.AddFutureTarget != 3 {
+			t.Errorf("busy cycle = %+v, want 0 added, 1 deferred, 3 skipped with target 3", busy)
+		}
+		if free.Added != 3 || free.Deferred != 0 || free.AddSkipped != 0 {
+			t.Errorf("free cycle = %+v, want 3 added and nothing skipped", free)
+		}
+		return
 	}
 }

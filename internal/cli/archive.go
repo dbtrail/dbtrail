@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/go-sql-driver/mysql"
 	"github.com/parquet-go/parquet-go"
 	"github.com/spf13/cobra"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/rotation"
 	"github.com/dbtrail/dbtrail/internal/storage"
 )
 
@@ -174,6 +177,14 @@ func init() {
 	archiveCmd.AddCommand(archiveReconcileCmd)
 }
 
+// reconcileLockWait is how long `archive reconcile --repair/--prune` waits
+// for a rotation of the same index to finish. A var so tests can shorten it.
+var reconcileLockWait = 2 * time.Minute
+
+// reconcileAfterLock runs right after a repair or prune takes the rotation
+// lock: a seam for tests. Nil in production.
+var reconcileAfterLock func()
+
 func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 	if !cliutil.IsValidOutputFormat(arcFormat) {
 		return fmt.Errorf("invalid --format %q; must be text or json", arcFormat)
@@ -189,6 +200,37 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	ctx := cmd.Context()
+
+	// A repair or a prune writes archive_state, which rotation reads to
+	// decide what it may drop: it runs under the index's rotation lock, so
+	// no rotation runs between this scan and these writes. Taken BEFORE the
+	// scan: rows and files read while a rotation re-archived a partition
+	// would describe two different files. The dry run stays lock-free, so a
+	// cron monitor never waits on a rotation, nor makes one wait.
+	var db *sql.DB
+	var lock *rotation.Lock
+	if arcRepair || arcPrune {
+		cfg, err := mysql.ParseDSN(arcIndexDSN)
+		if err != nil {
+			return fmt.Errorf("invalid --index-dsn: %w", err)
+		}
+		if cfg.DBName == "" {
+			return fmt.Errorf("--index-dsn must include a database name (e.g. user:pass@tcp(host:3306)/binlog_index)")
+		}
+		db, err = config.Connect(arcIndexDSN)
+		if err != nil {
+			return fmt.Errorf("connect index database: %w", err)
+		}
+		defer db.Close()
+		lock, err = rotation.AcquireLock(ctx, db, cfg.DBName, reconcileLockWait)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
+		if reconcileAfterLock != nil {
+			reconcileAfterLock()
+		}
+	}
 
 	var files []archive.ScannedFile
 	if arcDir != "" {
@@ -206,11 +248,13 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 		files = append(files, remote...)
 	}
 
-	db, err := config.Connect(arcIndexDSN)
-	if err != nil {
-		return fmt.Errorf("connect index database: %w", err)
+	if db == nil {
+		db, err = config.Connect(arcIndexDSN)
+		if err != nil {
+			return fmt.Errorf("connect index database: %w", err)
+		}
+		defer db.Close()
 	}
-	defer db.Close()
 
 	// reconcile reads and writes archive_state columns this build knows about,
 	// so it migrates THAT TABLE first — the same rule the read paths adopted
@@ -249,10 +293,21 @@ func runArchiveReconcile(cmd *cobra.Command, args []string) error {
 	if arcRepair {
 		report.Actions = addInsertContent(ctx, report.Actions, arcDeep, arcRegion)
 	}
-	executed, execErrs := executeReconcileActions(ctx, db, report.Actions, arcRepair, arcPrune)
+	// The lock sat idle through the scan, which on a large S3 archive takes
+	// minutes: every write confirms it first.
+	var held func(context.Context) error
+	if lock != nil {
+		held = lock.Check
+	}
+	executed, execErrs := executeReconcileActions(ctx, db, report.Actions, arcRepair, arcPrune, held)
 
 	if err := writeReconcileReport(os.Stdout, arcFormat, &report, deepUnverified, executed, execErrs, arcRepair, arcPrune); err != nil {
 		return fmt.Errorf("write report: %w", err)
+	}
+	for _, err := range execErrs {
+		if errors.Is(err, rotation.ErrLockLost) {
+			return fmt.Errorf("stopped after %d action(s): %w", executed, err)
+		}
 	}
 	if len(execErrs) > 0 {
 		return fmt.Errorf("%d reconcile action(s) failed", len(execErrs))
@@ -650,14 +705,35 @@ func addInsertContent(ctx context.Context, actions []archive.Action, deep bool, 
 // prune actions under --prune. Returns the number executed and any errors
 // (one entry per failed action; execution continues past failures so a
 // single bad row doesn't abort a large repair).
-func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.Action, repair, prune bool) (int, []error) {
+//
+// held, when not nil, confirms the rotation lock before each write; a lock
+// that is gone ends the run there, with that error last in the list, since
+// a rotation may be changing the rows the remaining actions were computed
+// from.
+func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.Action, repair, prune bool, held func(context.Context) error) (int, []error) {
 	executed := 0
 	var errs []error
+	confirm := func() bool {
+		if held == nil {
+			return true
+		}
+		if err := held(ctx); err != nil {
+			errs = append(errs, err)
+			return false
+		}
+		return true
+	}
 	for _, a := range actions {
 		switch a.Kind {
-		case archive.ActionInsert, archive.ActionUpdate:
+		case archive.ActionInsert, archive.ActionUpdate, archive.ActionArchiveShort:
+			if len(a.Changes) == 0 {
+				continue // an archive-short with nothing read to record
+			}
 			if !repair {
 				continue
+			}
+			if !confirm() {
+				return executed, errs
 			}
 			if err := applyUpsert(ctx, db, a); err != nil {
 				errs = append(errs, fmt.Errorf("%s %s/%s: %w", a.Kind, a.PartitionName, a.BintrailID, err))
@@ -667,6 +743,9 @@ func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.
 		case archive.ActionPrune:
 			if !prune {
 				continue
+			}
+			if !confirm() {
+				return executed, errs
 			}
 			if _, err := db.ExecContext(ctx,
 				`DELETE FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
@@ -687,22 +766,36 @@ func executeReconcileActions(ctx context.Context, db *sql.DB, actions []archive.
 func applyUpsert(ctx context.Context, db *sql.DB, a archive.Action) error {
 	cols := []string{"partition_name", "bintrail_id"}
 	vals := []any{a.PartitionName, a.BintrailID}
-	var updates []string
+	var updates, guard []string
+	var guardArgs []any
 	for _, c := range a.Changes {
 		if !reconcileColumns[c.Column] {
 			return fmt.Errorf("column %q is not reconcile-writable", c.Column)
 		}
 		cols = append(cols, c.Column)
 		vals = append(vals, c.Value)
+		if c.Column == "s3_uploaded_at" && c.Value != nil && a.StampGuarded {
+			// The stamp holds only if the row still records the file
+			// size Diff read (archive.Action.StampGuarded). FIRST in the
+			// list: assignments run left to right and file_size_bytes may
+			// be rewritten by this same statement.
+			guard = append(guard, "s3_uploaded_at = IF(file_size_bytes <=> ?, VALUES(s3_uploaded_at), s3_uploaded_at)")
+			var size any
+			if a.StampGuardSize.Valid {
+				size = a.StampGuardSize.Int64
+			}
+			guardArgs = append(guardArgs, size)
+			continue
+		}
 		updates = append(updates, fmt.Sprintf("%s = VALUES(%s)", c.Column, c.Column))
 	}
 	q := fmt.Sprintf(
 		"INSERT INTO archive_state (%s) VALUES (%s) ON DUPLICATE KEY UPDATE %s",
 		strings.Join(cols, ", "),
 		strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", "),
-		strings.Join(updates, ", "),
+		strings.Join(append(guard, updates...), ", "),
 	)
-	_, err := db.ExecContext(ctx, q, vals...)
+	_, err := db.ExecContext(ctx, q, append(vals, guardArgs...)...)
 	return err
 }
 
@@ -743,9 +836,13 @@ func reconcileExecuteErr(rep *archive.Report, deepUnverified int, repair, prune 
 	if !prune {
 		pendingPrunes = rep.Prunes
 	}
-	if pendingRepairs+pendingPrunes+rep.SkippedUnverified+rep.SkippedRecent > 0 {
-		return fmt.Errorf("drift remains: %d insert/update(s) (need --repair), %d prune candidate(s) (need --prune), %d unverified, %d too recent",
-			pendingRepairs, pendingPrunes, rep.SkippedUnverified, rep.SkippedRecent)
+	// An archive-short is never addressed: --repair records what the object
+	// holds, after which every later run is in sync, so this run's exit code
+	// is the one signal a cron sees of rows that are in no archive. A
+	// stamp-withheld is not addressed either, until the upload happens.
+	if pendingRepairs+pendingPrunes+rep.SkippedUnverified+rep.SkippedRecent+rep.StampWithheld+rep.ArchiveShort > 0 {
+		return fmt.Errorf("drift remains: %d insert/update(s) (need --repair), %d prune candidate(s) (need --prune), %d unverified, %d too recent, %d upload(s) not of this file, %d archive(s) whose S3 object is not the file the row describes (see the report: it is the only record once --repair has run)",
+			pendingRepairs, pendingPrunes, rep.SkippedUnverified, rep.SkippedRecent, rep.StampWithheld, rep.ArchiveShort)
 	}
 	if deepUnverified > 0 {
 		return fmt.Errorf("%d file(s) could not be deep-verified (Parquet footer probe failed)", deepUnverified)
@@ -760,6 +857,8 @@ type reconcileReportJSON struct {
 	Updates        int                   `json:"updates"`
 	Prunes         int                   `json:"prune_candidates"`
 	Skipped        int                   `json:"skipped"`
+	StampWithheld  int                   `json:"stamp_withheld"`
+	ArchiveShort   int                   `json:"archive_short"`
 	DeepUnverified int                   `json:"deep_unverified"`
 	InSync         int                   `json:"in_sync"`
 	Executed       int                   `json:"executed"`
@@ -771,6 +870,9 @@ type reconcileActionJSON struct {
 	Partition  string `json:"partition"`
 	BintrailID string `json:"bintrail_id"`
 	Reason     string `json:"reason,omitempty"`
+	// Changes are the column writes the action carries (executed under
+	// --repair), so a consumer keeps what an archive-short recorded.
+	Changes map[string]any `json:"changes,omitempty"`
 }
 
 func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepUnverified, executed int, execErrs []error, repair, prune bool) error {
@@ -778,12 +880,20 @@ func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepU
 		j := reconcileReportJSON{
 			Inserts: rep.Inserts, Updates: rep.Updates, Prunes: rep.Prunes,
 			Skipped: rep.SkippedUnverified + rep.SkippedRecent, DeepUnverified: deepUnverified,
+			StampWithheld: rep.StampWithheld, ArchiveShort: rep.ArchiveShort,
 			InSync: rep.InSync, Executed: executed,
 		}
 		for _, a := range rep.Actions {
-			j.Actions = append(j.Actions, reconcileActionJSON{
+			ja := reconcileActionJSON{
 				Kind: string(a.Kind), Partition: a.PartitionName, BintrailID: a.BintrailID, Reason: a.Reason,
-			})
+			}
+			if len(a.Changes) > 0 {
+				ja.Changes = make(map[string]any, len(a.Changes))
+				for _, c := range a.Changes {
+					ja.Changes[c.Column] = c.Value
+				}
+			}
+			j.Actions = append(j.Actions, ja)
 		}
 		for _, e := range execErrs {
 			j.Errors = append(j.Errors, e.Error())
@@ -797,8 +907,17 @@ func writeReconcileReport(w io.Writer, format string, rep *archive.Report, deepU
 	if repair || prune {
 		mode = "execute"
 	}
-	fmt.Fprintf(w, "archive reconcile (%s): %d in sync, %d to insert, %d to update, %d prune candidate(s), %d skipped\n",
+	fmt.Fprintf(w, "archive reconcile (%s): %d in sync, %d to insert, %d to update, %d prune candidate(s), %d skipped",
 		mode, rep.InSync, rep.Inserts, rep.Updates, rep.Prunes, rep.SkippedUnverified+rep.SkippedRecent)
+	// Named only when present, so the line every existing report prints is
+	// unchanged.
+	if rep.StampWithheld > 0 {
+		fmt.Fprintf(w, ", %d S3 object(s) not the upload of their file", rep.StampWithheld)
+	}
+	if rep.ArchiveShort > 0 {
+		fmt.Fprintf(w, ", %d archive(s) whose S3 object is not the file the row describes", rep.ArchiveShort)
+	}
+	fmt.Fprintln(w)
 	for _, a := range rep.Actions {
 		fmt.Fprintf(w, "  [%s] %s / %s: %s\n", a.Kind, a.PartitionName, a.BintrailID, a.Reason)
 	}

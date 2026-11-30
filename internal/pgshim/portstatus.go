@@ -102,11 +102,17 @@ var reasonMeans = map[string]string{
 	ReasonReadOnly:          "not a read, and the port sends nothing that writes to the source",
 	ReasonCaptureGate:       "the server forwards with the capture account, and the statement is not a SELECT whose every table is a table of the copy, so the copy answered it",
 	ReasonCheapPlan:         "the statement is cheap on the source, by its plan there, and the copy has no index",
-	ReasonResultOverRowCap:  "the statement is expensive on the source, and its plan there says it returns more rows than the copy returns for one statement, so the copy was not tried",
+	ReasonResultOverRowCap:  "the statement is expensive on the source, and its plan there says it returns more rows than the port tries on the copy (10,000, or the row cap when lower), so the source answers it",
+	ReasonHeavyOnCopy:       "the statement is expensive on the source, so the copy answered it, though its answer may differ from PostgreSQL's (an order of text, a decimal, a char(n)'s padding)",
 	ReasonExplainFailed:     "the source's plan for the statement could not be had, so the source answers it",
-	ReasonCopyTooOld:        "the copy could not show it had caught up with what the source already answered this connection about a table the statement reads",
+	ReasonCopyTooOld:        "the copy could not show its answer was as new as it had to be: it had not caught up with what the source already answered this connection about a table the statement reads, or, in fresh mode, a table's newest captured changes were not ready, or were older than what an earlier answer of the copy on this connection read",
 	ReasonTableNotCaptured:  "the statement reads a table whose capture lost or dropped changes since its snapshot, so the copy holds old rows of it",
+	ReasonCopyShapeDiffers:  "the statement reads a table whose columns on the source are not the ones of its snapshot (an ALTER TABLE since, which PostgreSQL does not announce to capture), so the copy holds the table's old columns",
 	ReasonSourceUnreachable: "the source could not be asked for the statement's plan, so the copy answered as it does without one",
+	ReasonCaptureStateStale: "capture has not saved its state for longer than its bound while the source wrote past the last position it saved, so its record of the changes it dropped is not current and any table of the copy may be missing changes",
+	ReasonJoinTooBig:        "the copy's plan of the statement has a join estimated far larger than its inputs, in the copy's join order and in the order written, so it was not run there",
+
+	ReasonCopyRefusedAfterWrittenOrder: "the copy ran out of memory for the statement in its own join order, and again when it ran the statement with its joins in the order written; or, for a statement shape the port remembered as needing the order written, in that order, after which the shape is forgotten",
 }
 
 // noteLast keeps a statement's decision as the connection's last answer. A

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/query"
@@ -118,6 +119,11 @@ type tailSource interface {
 type tailFloor struct {
 	anchor      query.BinlogPos
 	lastEventID uint64
+	// reachID, when not 0, is an event id the cursor at or past which has
+	// folded every change the cut holds, though the cut records no last
+	// event id of its own (reachedFloor). Only a PostgreSQL source sets it
+	// (pg_run_cut.go); it does not bound the read the way lastEventID does.
+	reachID uint64
 }
 
 // tailTable is a reconstruct.Tail as the keeper drives it.
@@ -203,6 +209,12 @@ type tailEntry struct {
 	// goes on only over that copy (a prune drops keys an older file still
 	// carries, reconstruct.Tail.WriteDelta).
 	fileCut string
+	// segHigh is, for a PostgreSQL tail only, the highest position and the
+	// rows of each file of segs (pg_tail_chain.go); nil for any other.
+	segHigh map[string]pgSegment
+	// pgPruned is, for a PostgreSQL tail, how many leading files of segs are
+	// from before its last prune: no merge takes them in.
+	pgPruned int
 	// old are the earlier versions, kept while a statement may still read
 	// them.
 	old []tailOldFile
@@ -229,6 +241,12 @@ type tailKeeper struct {
 	mu  sync.Mutex
 	src tailSource
 	pub tailPublish
+
+	// dirNow is the directory of the tails and what it is, for a statement
+	// that must not wait for an update of the tails (ensureDir). Nil when
+	// there is none, or none this keeper holds open.
+	dirNow atomic.Pointer[tailDirSeen]
+
 	// life is the keeper's lifetime: every build runs under it, and stop
 	// (close) ends them all when the keeper is replaced or forgotten.
 	life context.Context
@@ -264,7 +282,13 @@ type tailKeeper struct {
 	budget  tailBudget
 	keepOld time.Duration
 	idle    time.Duration
-	now     func() time.Time
+	// roomIdle, when not 0, lets a tail that needs room in the bytes budget
+	// take it from the tails no statement asked for in that long, least
+	// recently asked first, before it is refused or frozen (#3344). The
+	// PostgreSQL keeper sets it (pg_tail_wire.go); 0 leaves the budget to
+	// whichever tails took it first, until idle forgets them.
+	roomIdle time.Duration
+	now      func() time.Time
 
 	mark tailMark
 	// through is the latest time of a mark folded, not the newest mark's
@@ -272,6 +296,10 @@ type tailKeeper struct {
 	// early time, and everything folded before it is still folded.
 	through time.Time
 	tables  map[string]*tailEntry
+	// reading is the tables of the refresh under way, for a keeper with no
+	// follower (pub.auto off): a statement's own, which makeRoomLocked must
+	// not forget while it advances the others; nil between refreshes.
+	reading map[string]bool
 	// drops counts dropAll: an update that dropped every tail before it
 	// failed leaves nothing a published view may still stand for.
 	drops   uint64
@@ -370,6 +398,12 @@ func (k *tailKeeper) refreshWithin(ctx context.Context, d time.Duration, tables 
 func (k *tailKeeper) refreshWithinBuilding(ctx context.Context, d time.Duration, tables []views.BaselineTable) (map[string]tailView, map[string]bool, bool, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	return k.refreshWithinBuildingLocked(ctx, d, tables)
+}
+
+// refreshWithinBuildingLocked is refreshWithinBuilding with k.mu held by the
+// caller.
+func (k *tailKeeper) refreshWithinBuildingLocked(ctx context.Context, d time.Duration, tables []views.BaselineTable) (map[string]tailView, map[string]bool, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
 	drops := k.drops
@@ -421,6 +455,15 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 		}
 	}
 	read = k.now().Sub(start)
+	if k.roomIdle > 0 && k.statementAsks() == nil {
+		// With a follower a statement's ask (published) already protects its
+		// tables, and this refresh's are every table followed, read or not.
+		k.reading = map[string]bool{}
+		for _, t := range tables {
+			k.reading[tailKey(t.Schema, t.Table)] = true
+		}
+		defer func() { k.reading = nil }()
+	}
 	if why == "" && newest.ID > k.mark.ID && k.mark.ID != 0 {
 		err := k.advance(ctx, newest.ID)
 		switch {
@@ -449,9 +492,20 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 	if err != nil {
 		return nil, err
 	}
+	// A table makeRoomLocked forgot has no ask left (forgetAskLocked): the
+	// follower listed it before, and building it again here would read its
+	// window from the index for no statement. The next statement that asks
+	// for it builds it.
+	var asks map[string]time.Time
+	if k.roomIdle > 0 {
+		asks = k.statementAsks()
+	}
 	out := map[string]tailView{}
 	for _, t := range tables {
 		key := tailKey(t.Schema, t.Table)
+		if _, ok := asks[key]; asks != nil && !ok {
+			continue
+		}
 		e := k.entryFor(key, t, changed[key])
 		if e == nil || e.refused != "" {
 			continue
@@ -553,6 +607,11 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 		}
 		for key, evs := range byTable {
 			e := entries[key]
+			if e == nil {
+				// Forgotten by an earlier table's judge in this page, to
+				// make room for it (makeRoomLocked).
+				continue
+			}
 			if err := e.tail.Apply(evs); err != nil {
 				k.refuse(e, "its changes could not be folded: "+err.Error())
 				continue
@@ -837,7 +896,9 @@ func (k *tailKeeper) failBuild(key string, b *tailBuild, t views.BaselineTable, 
 //   - both cuts and the cursor are positions in one numbering of the binary
 //     log, the only order the comparisons below mean anything in;
 //   - the newer cut is after the older one: one that moved back or did not
-//     move is another copy, not a later point of the same one;
+//     move is another copy, not a later point of the same one (except, for a
+//     PostgreSQL source, the same point carried by an update from the same
+//     read of the source: pgSameFloorStands);
 //   - the newer cut's last event id is not below the older's: the tail did
 //     not read the ids the newer window would;
 //   - the cursor has folded everything the newer cut holds (reached): an
@@ -850,6 +911,10 @@ func (k *tailKeeper) pruneTo(e *tailEntry, t views.BaselineTable, cut string) bo
 	to, ok := k.standsFor(e, t)
 	if !ok {
 		return false
+	}
+	// A PostgreSQL source only (pg_tail_chain.go); for any other, no step.
+	if k.pgPruneKeepingChain(e, t, cut, to) {
+		return true
 	}
 	n, err := e.tail.PruneThrough(to.anchor, to.lastEventID)
 	if err != nil {
@@ -883,7 +948,9 @@ func (k *tailKeeper) standsFor(e *tailEntry, t views.BaselineTable) (tailFloor, 
 		return tailFloor{}, false
 	case reconstruct.BinlogBaseName(from.File) != base || reconstruct.BinlogBaseName(mark.File) != base:
 		return tailFloor{}, false
-	case from == to.anchor || !from.AtOrBefore(to.anchor):
+	case !from.AtOrBefore(to.anchor):
+		return tailFloor{}, false
+	case from == to.anchor && !k.pgSameFloorStands(e, t, to): // PostgreSQL only (pg_run_cut.go)
 		return tailFloor{}, false
 	case to.lastEventID < e.from.lastEventID:
 		return tailFloor{}, false
@@ -916,14 +983,17 @@ func (k *tailKeeper) sameBase(e *tailEntry, t views.BaselineTable) bool {
 // refresh's cut records the last event of the table it folded; every event of
 // the table it holds is at or below it, and indexed before the cursor was
 // read). A dump's cut records no id, and the source may be ahead of capture:
-// only the position says it then.
+// only the position says it then. A PostgreSQL cut records no id either; the
+// update that published it can say the id it held every change through
+// (tailFloor.reachID, pg_run_cut.go).
 func (k *tailKeeper) reachedFloor(to tailFloor) bool {
 	mark := k.mark.Pos
 	if to.anchor.File == "" || to.anchor.IsLSN() || mark.IsLSN() ||
 		reconstruct.BinlogBaseName(to.anchor.File) != reconstruct.BinlogBaseName(mark.File) {
 		return false
 	}
-	return to.anchor.AtOrBefore(mark) || to.lastEventID != 0 && to.lastEventID <= k.mark.ID
+	return to.anchor.AtOrBefore(mark) || to.lastEventID != 0 && to.lastEventID <= k.mark.ID ||
+		to.reachID != 0 && to.reachID <= k.mark.ID
 }
 
 // admits says whether the read of a window from f would return an event at
@@ -946,15 +1016,157 @@ func (f *tailFloor) admits(at query.BinlogPos, id uint64) bool {
 // the bytes bound is over it and every other table's tail together, so the
 // table that folds past it is the one that stops, whichever it is.
 func (k *tailKeeper) overBudgetLocked(key string, tail tailTable) string {
+	if k.roomIdle > 0 && tail.Keys() <= k.budget.Keys {
+		k.makeRoomLocked(key, tail.Bytes())
+	}
 	return k.judge(tail, k.heldBytesLocked(key))
 }
 
 // judgeAgainst is the judge for a build and its catch-up, which run without
 // k.mu: others is what the other tables' tails held when the caller last
 // looked under the lock, and tail is the build's own, which no one else
-// touches. Reads nothing of the keeper's.
+// touches. It reads nothing of the keeper's, except when tail is over the
+// bytes budget and idle tails may make room for it (roomIdle): it then
+// takes the lock to count, not forget, what they hold (roomFor), and judges
+// against the rest. They are forgotten only at install, against the tail's
+// final size (overBudgetLocked): a tail that grows past even that room is
+// refused there, and the idle ones were not thrown away while it grew.
 func (k *tailKeeper) judgeAgainst(others int64) func(key string, tail tailTable) string {
-	return func(_ string, tail tailTable) string { return k.judge(tail, others) }
+	return func(key string, tail tailTable) string {
+		why := k.judge(tail, others)
+		if why != "" && k.roomIdle > 0 && tail.Keys() <= k.budget.Keys {
+			others = k.roomFor(key)
+			why = k.judge(tail, others)
+		}
+		return why
+	}
+}
+
+// roomFor is what the tails of tables other than key hold, less what the
+// idle ones among them hold (idleTailsLocked), under the lock for a caller
+// without it.
+func (k *tailKeeper) roomFor(key string) int64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, free := k.idleTailsLocked(key)
+	return k.heldBytesLocked(key) - free
+}
+
+// idleTail is a tail makeRoomLocked may forget, and when a statement last
+// asked for it.
+type idleTail struct {
+	key string
+	e   *tailEntry
+	at  time.Time
+}
+
+// idleTailsLocked is the tails of tables other than except that no statement
+// asked for in roomIdle, least recently asked first, and the bytes they hold;
+// under k.mu.
+func (k *tailKeeper) idleTailsLocked(except string) ([]idleTail, int64) {
+	if k.roomIdle <= 0 {
+		return nil, 0
+	}
+	cutoff := k.now().Add(-k.roomIdle)
+	asked := k.statementAsks()
+	var idle []idleTail
+	var free int64
+	for key, e := range k.tables {
+		if key == except || e.tail == nil || e.refused != "" || k.reading[key] {
+			continue
+		}
+		at := e.used
+		if asked != nil {
+			at = asked[key] // zero: no statement asked within the follower's idle
+		}
+		if at.Before(cutoff) {
+			idle = append(idle, idleTail{key, e, at})
+			free += e.tail.Bytes()
+		}
+	}
+	slices.SortFunc(idle, func(a, b idleTail) int { return a.at.Compare(b.at) })
+	return idle, free
+}
+
+// makeRoomLocked forgets, least recently asked first, the tails of tables
+// other than except that no statement asked for in roomIdle, until need
+// bytes fit in the budget beside what the others hold (#3344); under k.mu.
+// Without it a budget filled by one workload's tails stays theirs until idle
+// forgets them, and a table read since has none: its statements read the
+// copy as of its snapshot, or go to the source. It forgets none when all of
+// them would not make the room: the refusal stands as before, and no tail is
+// thrown away for nothing. A forgotten tail keeps its files for keepOld, like
+// one forgetIdle forgets, and the next statement over it builds it again.
+func (k *tailKeeper) makeRoomLocked(except string, need int64) {
+	if k.roomIdle <= 0 || k.budget.Bytes <= 0 {
+		return
+	}
+	held := k.heldBytesLocked(except)
+	if need+held <= k.budget.Bytes {
+		return
+	}
+	idle, free := k.idleTailsLocked(except)
+	if need+held-free > k.budget.Bytes {
+		return
+	}
+	for _, it := range idle {
+		if need+held <= k.budget.Bytes {
+			break
+		}
+		bytes := it.e.tail.Bytes()
+		held -= bytes
+		k.drop(it.e)
+		delete(k.tables, it.key)
+		k.forgetAskLocked(it.key)
+		slog.Info("Engine Routing: a tail no statement read for a while was forgotten to make room for another table's",
+			"table", it.e.table.Schema+"."+it.e.table.Table, "for", strings.Replace(except, "\x00", ".", 1),
+			"unread_for", unreadFor(k.now(), it.at), "freed_mib", bytes>>20)
+	}
+}
+
+// statementAsks is when a statement last asked for each table, for a keeper
+// whose follower keeps the tails up to date (pub.auto): there every update
+// sets used, a statement's or the follower's, and the follower updates every
+// table a statement asked for in its own idle (tailFollowIdle, 15 minutes),
+// so used says nothing of what statements read. nil for a keeper with no
+// follower, whose updates are all statements' and whose used says it. Takes
+// pub.mu under k.mu, the order a statement's published never reverses: it
+// holds pub.mu alone.
+func (k *tailKeeper) statementAsks() map[string]time.Time {
+	p := &k.pub
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.auto {
+		return nil
+	}
+	out := make(map[string]time.Time, len(p.asked))
+	for key, a := range p.asked {
+		out[key] = a.at
+	}
+	return out
+}
+
+// forgetAskLocked drops key's ask, under k.mu, for a tail makeRoomLocked
+// forgot: no statement asked for it in roomIdle, and while the ask stood the
+// follower kept it on its list for up to its own idle and built it again at
+// its next update, reading the table's window from the index for nothing
+// (and, past roomIdle, taking another idle tail's room). Without the ask the
+// follower leaves it, and the next statement that asks for it builds it.
+// Takes pub.mu under k.mu, as statementAsks does.
+func (k *tailKeeper) forgetAskLocked(key string) {
+	p := &k.pub
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.asked, key)
+}
+
+// unreadFor is how long since at, for the log line; "a while" when at is
+// zero (no statement asked within the follower's own idle).
+func unreadFor(now, at time.Time) string {
+	if at.IsZero() {
+		return "a while"
+	}
+	return now.Sub(at).Round(time.Second).String()
 }
 
 // judge says why tail is over a budget given others, the bytes the other
@@ -1050,11 +1262,12 @@ func (k *tailKeeper) build(ctx context.Context, src tailSource, t views.Baseline
 	}
 	var foldErr error
 	var budgetWhy string
+	judge := k.judgeAgainst(others)
 	why, err = src.Fill(ctx, t, upTo, func(page []query.ResultRow) error {
 		if foldErr = tail.Apply(page); foldErr != nil {
 			return foldErr
 		}
-		if budgetWhy = k.judgeAgainst(others)(tailKey(t.Schema, t.Table), tail); budgetWhy != "" {
+		if budgetWhy = judge(tailKey(t.Schema, t.Table), tail); budgetWhy != "" {
 			return errTailBudget
 		}
 		return nil
@@ -1128,6 +1341,10 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 	}
 	k.written++
 	path := filepath.Join(k.dir, fmt.Sprintf("%d-%s.%s.parquet", k.written, url.PathEscape(t.Schema), url.PathEscape(t.Table)))
+	// A PostgreSQL tail only (pg_tail_chain.go); for any other, no step.
+	if merged, err := k.pgMergeNewest(e, path); merged {
+		return err
+	}
 	if !whole {
 		n, err := e.tail.WriteDelta(path)
 		if err != nil {
@@ -1138,6 +1355,7 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 		e.segs = append(slices.Clip(e.segs), path)
 		e.segRows += n
 		e.dirty = false
+		k.pgNoteSegment(e, path, n)
 		return nil
 	}
 	n, err := e.tail.WriteFile(path)
@@ -1147,6 +1365,7 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 	k.rowsWritten += n
 	k.retire(e)
 	e.segs, e.segRows, e.dirty, e.fileCut = []string{path}, n, false, e.cut
+	k.pgNoteSegment(e, path, n)
 	return nil
 }
 
@@ -1154,7 +1373,20 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 // statement's sandbox is allowed to read it before the first version is
 // written into it.
 func (k *tailKeeper) ensureDir() (string, error) {
-	k.mu.Lock()
+	if !k.mu.TryLock() {
+		// An update of the tails holds the lock, for as long as it takes, and
+		// checked the directory when it began. A statement needs no more than
+		// the directory's name while that is still the very directory the
+		// keeper made: Lstat, so a link put under its name is not taken for
+		// it, against the handle the keeper holds open, so its number cannot
+		// have gone to another. Anything else waits and takes the normal way.
+		if seen := k.dirNow.Load(); seen != nil {
+			if fi, err := os.Lstat(seen.path); err == nil && os.SameFile(fi, seen.id) {
+				return seen.path, nil
+			}
+		}
+		k.mu.Lock()
+	}
 	defer k.mu.Unlock()
 	// The directory a statement's sandbox allows must be the one its tails
 	// are in: one found gone is made again here, not after.
@@ -1174,12 +1406,21 @@ func (k *tailKeeper) dirCheckLocked() {
 	}
 	slog.Warn("Engine Routing: the directory of the copy's tails was removed while this process used it; "+
 		"it is made again and every tail is built again from the index", "dir", k.dir)
+	// Before the handle goes: what it vouches for is over.
+	k.dirNow.Store(nil)
 	if k.dirLock != nil {
 		k.dirLock.Close()
 	}
 	k.dir, k.dirLock = "", nil
 	k.dropAll()
 	k.orphans = nil
+}
+
+// tailDirSeen is a directory of the tails by name and by what it is, read
+// from the handle the keeper holds open on it.
+type tailDirSeen struct {
+	path string
+	id   os.FileInfo
 }
 
 func (k *tailKeeper) makeDir() (string, error) {
@@ -1202,6 +1443,11 @@ func (k *tailKeeper) makeDir() (string, error) {
 			})
 		}
 		k.dir, k.dirLock = dir, lock
+		if lock != nil {
+			if id, err := lock.Stat(); err == nil {
+				k.dirNow.Store(&tailDirSeen{path: dir, id: id})
+			}
+		}
 	}
 	return k.dir, nil
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -87,7 +88,31 @@ type Options struct {
 	// ArchiveS3 (a local-only archive IS the durable copy — never pruned). The
 	// explicit rotate command leaves this false (operator keeps both copies).
 	PruneLocalAfterUpload bool
+	// LockWait is how long the cycle waits for the index's rotation lock
+	// (see lock.go) when another rotator holds it. Zero makes one attempt:
+	// the built-in loop skips the cycle and tries on its next tick. A
+	// one-shot command waits a bounded time. Either way a lock still held
+	// is a *BusyError and the cycle changes nothing.
+	LockWait time.Duration
+	// SlowCountDeferrals is how many cycles in a row may defer an archived
+	// partition whose count with the table locked passes its bound, before
+	// the next one drops it the way it was dropped before that lock: the
+	// last check and the DROP as two steps, with a warning. The count is kept
+	// in this process (see slowCounts), so it means something only to a
+	// caller that runs Perform again in the same process: the built-in loop
+	// sets it; the explicit rotate command leaves it zero, which drops in two
+	// steps at the first such count instead of deferring the partition
+	// forever, one run after another.
+	SlowCountDeferrals int
 }
+
+// afterLock runs right after a cycle takes its lock: a seam for tests that
+// hold a cycle there. Nil in production.
+var afterLock func(context.Context, *Lock)
+
+// beforeArchiveRecord runs right before a cycle confirms its lock for the
+// archive_state write: a seam for tests. Nil in production.
+var beforeArchiveRecord func()
 
 // Perform executes one full rotation cycle against an open DB connection,
 // reading every setting from opts so daemon and one-shot modes share identical
@@ -103,6 +128,18 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 	// here, not just documented on Options.
 	if opts.ArchiveS3 != "" && opts.ArchiveDir == "" {
 		return Result{}, fmt.Errorf("ArchiveS3 set without ArchiveDir: cannot upload to S3 without a local staging path")
+	}
+
+	// Taken before anything is read: the partition list, the archive rows
+	// and the staging files all describe what this cycle does next, and
+	// another rotator's cycle changes each of them.
+	lock, err := AcquireLock(ctx, db, dbName, opts.LockWait)
+	if err != nil {
+		return Result{}, err
+	}
+	defer lock.Release()
+	if afterLock != nil {
+		afterLock(ctx, lock)
 	}
 
 	// ── Load current partition list ─────────────────────────────────────────────
@@ -212,7 +249,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						if verified {
 							skipped = true
 						} else {
-							slog.Warn("existing archive file failed verification (truncated or unrecorded); re-archiving",
+							slog.Warn("existing archive file failed verification (truncated, unrecorded, or not the file archive_state records); re-archiving",
 								"partition", name, "file", outPath)
 						}
 					}
@@ -222,7 +259,9 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							fmt.Fprintf(os.Stdout, "skipped partition %s (already archived) → %s\n", name, outPath)
 						}
 					} else {
-						st, aerr := archive.ArchivePartition(ctx, db, dbName, name, outPath, opts.ArchiveCompression)
+						// The rename replaces whatever archive is at outPath,
+						// which after a lost lock may be another rotator's.
+						st, aerr := archive.ArchivePartitionChecked(ctx, db, dbName, name, outPath, opts.ArchiveCompression, lock.Check)
 						if aerr != nil {
 							return Result{}, fmt.Errorf("archive partition %s: %w", name, aerr)
 						}
@@ -298,13 +337,42 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						// after its snapshot. Keeping the first attempt's time
 						// would skip it. A newer archived_at only makes
 						// `archive reconcile --prune-min-age` wait longer.
+						//
+						//
+						// s3_uploaded_at: a stamp left by an earlier upload
+						// describes the earlier file. When the new file holds
+						// other rows or has another size, the stamp is cleared:
+						// kept, it let a --retry run skip the upload, drop the
+						// partition against the older, smaller object in S3 and
+						// prune the only full copy. Cleared, the row reads as a
+						// pending upload until this file is uploaded, which
+						// keeps the drop waiting. A file with the same rows and
+						// size keeps it, so a rotate without --retry followed by
+						// a separate `bintrail upload` still drops on the next
+						// run instead of clearing the stamp every time.
+						//
+						// The assignment must stay FIRST: MySQL applies the
+						// assignments of ON DUPLICATE KEY UPDATE left to right,
+						// and a column named after its own assignment reads the
+						// new value. After row_count and file_size_bytes it
+						// would compare the new values with themselves and
+						// never clear.
 						newestFile, newestPos := archive.NewestColumns(newest)
+						if beforeArchiveRecord != nil {
+							beforeArchiveRecord()
+						}
+						// The row decides what this and every other rotator
+						// trusts and drops: written only under the lock.
+						if err := lock.Check(ctx); err != nil {
+							return Result{}, err
+						}
 						if _, err := db.ExecContext(ctx,
 							`INSERT INTO archive_state
 								(partition_name, bintrail_id, local_path, file_size_bytes, row_count, s3_bucket, s3_key, min_event_ts, max_event_ts, column_set,
 								 max_event_id, max_binlog_file, max_start_pos)
 							VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 							ON DUPLICATE KEY UPDATE
+								s3_uploaded_at = IF(row_count <=> VALUES(row_count) AND file_size_bytes <=> VALUES(file_size_bytes), s3_uploaded_at, NULL),
 								local_path = VALUES(local_path),
 								file_size_bytes = VALUES(file_size_bytes),
 								row_count = VALUES(row_count),
@@ -335,17 +403,42 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							).Scan(&uploadedAt)
 							switch {
 							case err == nil && uploadedAt.Valid:
-								slog.Info("skipping existing S3 upload (--retry)", "partition", name)
-								if opts.Format != "json" {
-									fmt.Fprintf(os.Stdout, "skipped S3 upload for %s (already uploaded)\n", name)
+								// The stamp says an upload happened, not that
+								// it was of this file: a row stamped before the
+								// file was written again, or by a run that
+								// raced one, names an older object. Only an
+								// object of the local file's size is trusted.
+								same, why, herr := s3ObjectIsLocalFile(ctx, s3Client, s3Bucket, s3Key, outPath)
+								if herr != nil && ctx.Err() != nil {
+									return Result{}, fmt.Errorf("check S3 object for %s: %w", name, herr)
 								}
-								skipUpload = true
+								if same {
+									slog.Info("skipping existing S3 upload (--retry)", "partition", name)
+									if opts.Format != "json" {
+										fmt.Fprintf(os.Stdout, "skipped S3 upload for %s (already uploaded)\n", name)
+									}
+									skipUpload = true
+								} else {
+									slog.Warn("archive_state says this partition was uploaded, but the S3 object is not this archive file; uploading it again",
+										"partition", name, "bucket", s3Bucket, "key", s3Key, "reason", why)
+								}
 							case err != nil && !errors.Is(err, sql.ErrNoRows):
 								return Result{}, fmt.Errorf("check S3 upload state for %s: %w", name, err)
 							}
 						}
 
 						if !skipUpload {
+							// An object this upload replaces may be the one
+							// another rotator's drop relied on.
+							if err := lock.Check(ctx); err != nil {
+								return Result{}, err
+							}
+							// The size of what is about to be sent: the stamp
+							// below holds only while the row still records it.
+							var sentSize int64
+							if fi, err := os.Stat(outPath); err == nil {
+								sentSize = fi.Size()
+							}
 							if err := uploadFileFunc(ctx, s3Client, outPath, s3Bucket, s3Key); err != nil {
 								// Propagate context cancellation (e.g. SIGINT in daemon mode)
 								// instead of logging a misleading S3 warning for every remaining partition.
@@ -365,13 +458,22 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 								deferredCount++
 								continue
 							}
-							if _, err := db.ExecContext(ctx,
-								`UPDATE archive_state
-									SET s3_bucket = ?, s3_key = ?, s3_uploaded_at = UTC_TIMESTAMP()
-								WHERE partition_name = ? AND bintrail_id = ?`,
-								s3Bucket, s3Key, name, opts.BintrailID,
-							); err != nil {
+							stamped, recorded, err := stampRotationUpload(ctx, db, name, opts.BintrailID, s3Bucket, s3Key, sentSize)
+							if err != nil {
 								return Result{}, fmt.Errorf("update archive state S3 info for %s: %w", name, err)
+							}
+							if !stamped {
+								// Another rotation archived the partition again
+								// while this one uploaded: the row describes its
+								// file, and the count check below would read its
+								// row_count and drop against the object just sent.
+								slog.Warn("archive_state records a different file for this partition than the one just uploaded (another rotation archived it again meanwhile); not marking it uploaded and not dropping it",
+									"partition", name, "uploaded_bytes", sentSize, "recorded_bytes", recorded)
+								if opts.Format != "json" {
+									fmt.Fprintf(os.Stdout, "skipped drop for %s (archived again while it was uploaded; the next run archives and uploads it again)\n", name)
+								}
+								deferredCount++
+								continue
 							}
 							slog.Info("uploaded archive to S3", "partition", name, "bucket", s3Bucket, "key", s3Key)
 							if opts.Format != "json" {
@@ -392,7 +494,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							"partition", name, "pending_sources", strings.Join(pendingBy, ","))
 						if opts.Format != "json" {
 							fmt.Fprintf(os.Stdout, "skipped drop for %s (pending S3 upload for %s)\n", name, strings.Join(pendingBy, ", "))
-							fmt.Fprintf(os.Stdout, "  run 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>' with that source's values to retry\n")
+							fmt.Fprint(os.Stdout, pendingUploadAdvice)
 						}
 						// A still-pending upload is an undropped partition too — count it
 						// so the loop escalates rather than reporting a healthy cycle.
@@ -401,66 +503,138 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 					}
 
 					// ── TOCTOU guard: the partition must be unchanged since it ──
-					// was archived. binlog_events is append-only — DROP PARTITION
-					// is the only thing that ever removes rows — so any difference
-					// between the count captured at archive time
-					// (archive_state.row_count == the rows written to the Parquet)
-					// and the partition's current live count means rows were
-					// INSERTED after the archive SELECT and during the
-					// possibly-minutes-long upload. That happens when a backfilled
-					// gap is replayed with original binlog timestamps and lands in
-					// this old RANGE partition while rotation is archiving it.
-					// Dropping now would erase those rows from BOTH the index and
-					// the archive. Instead defer the drop and discard the now-stale
-					// archive so the next cycle re-archives the full partition; the
-					// built-in loop's deferred-streak escalation surfaces a
-					// partition that keeps growing.
-					archived, err := archivedRowCount(ctx, db, name, opts.BintrailID)
+					// was archived. Rows reach an archived partition after its
+					// archive SELECT in two ways. Capture INSERTs them: a
+					// backfilled gap replayed with its original binlog
+					// timestamps lands in this old RANGE partition, and a
+					// transaction left open since before the SELECT commits.
+					// And capture DELETEs them: a capture that restarts removes
+					// what it indexed past its saved position and indexes it
+					// again, with new event_ids, and a re-read row can land in
+					// another partition than the first time (RANGE puts an old
+					// hour whose own partition is gone into the oldest one
+					// left). So the table is not append-only, and an equal row
+					// count alone does not mean the same rows.
+					//
+					// What the archive records is compared with the partition:
+					// its row count AND its highest event_id. event_id is
+					// AUTO_INCREMENT and never reused, so a row indexed after the
+					// archive SELECT has a higher one, and the highest differs
+					// unless that row was deleted again; a deleted row changes
+					// the count unless another row replaced it. What the two
+					// cannot see: rows deleted, and as many rows committed late
+					// whose event_ids were handed out before the SELECT, none
+					// of them the highest.
+					//
+					// Dropping a partition that changed would erase the rows
+					// that are in no archive. Instead defer the drop and
+					// discard the now-stale archive so the next cycle
+					// re-archives the full partition; the built-in loop's
+					// deferred-streak escalation surfaces a partition that
+					// keeps changing.
+					archived, err := archivedShapeOf(ctx, db, name, opts.BintrailID)
 					if err != nil {
 						return Result{}, fmt.Errorf("read archived row count for %s: %w", name, err)
 					}
-					live, err := partitionRowCount(ctx, db, dbName, name)
+					if skipped && archived.Rows.Valid && !archived.MaxEventID.Valid {
+						// A row that records no newest event (written by
+						// restore-index or reconcile --repair, which leave it
+						// unrecorded on purpose, #2152, or before the column)
+						// describes the file verified above, so the file says
+						// what its newest event is. Read for this comparison
+						// only: recording it would hide the file from
+						// snapshot updates.
+						if c, rerr := archive.ReadContent(ctx, outPath); rerr == nil {
+							archived.MaxEventID = sql.NullInt64{Int64: int64(c.EventID), Valid: true}
+						} else {
+							slog.Warn("could not read the newest event of an archive whose record lacks it; the partition is archived again",
+								"partition", name, "file", outPath, "error", rerr)
+						}
+					}
+					countStart := time.Now()
+					live, err := partitionShapeOf(ctx, db, dbName, name, 0)
+					countTook := time.Since(countStart)
 					if err != nil {
 						return Result{}, fmt.Errorf("recount partition %s before drop: %w", name, err)
 					}
 					if !archivedPartitionUnchanged(archived, live) {
 						slog.Warn("partition changed since it was archived; deferring drop and discarding the stale archive for re-archive next cycle",
-							"partition", name, "archived_rows", archived.Int64, "live_rows", live)
+							"partition", name, "archived_rows", archived.Rows.Int64, "live_rows", live.Rows,
+							"archived_max_event_id", archived.MaxEventID.Int64, "live_max_event_id", live.MaxEventID)
 						if opts.Format != "json" {
-							fmt.Fprintf(os.Stdout, "skipped drop for %s (partition changed since archive: %d → %d rows; will re-archive next cycle)\n",
-								name, archived.Int64, live)
+							fmt.Fprintf(os.Stdout, "skipped drop for %s (%s; will re-archive next cycle)\n",
+								name, describeChange(archived, live))
 						}
-						if err := discardStaleArchive(ctx, db, name, opts.BintrailID, outPath); err != nil {
+						if err := discardStaleArchive(ctx, db, lock, name, opts.BintrailID, outPath); err != nil {
 							return Result{}, err
 						}
 						deferredCount++
 						continue
 					}
 
-					// Drop this partition immediately after archiving.
-					// The count above holds for the first attempt only: a
-					// retry comes after a pause in which rows can arrive, so
-					// each one counts again (#2280).
-					unchanged := func(ctx context.Context) error {
-						live, err := partitionRowCount(ctx, db, dbName, name)
+					// The check above ran on its own and the table can change
+					// right after it, so the drop checks again with the table
+					// locked and drops in the same breath (dropUnderTableLock).
+					// unchanged is that check; stillSafe repeats it without the
+					// lock before each retry, so a partition that changes while
+					// the table stays in use stops the retries (#2280). With the
+					// lock, it is bounded by what the count above took.
+					unchanged := func(ctx context.Context, q rowQuerier, limit time.Duration) error {
+						live, err := partitionShapeOf(ctx, q, dbName, name, limit)
 						if err != nil {
 							return fmt.Errorf("recount partition %s before drop: %w", name, err)
 						}
 						if !archivedPartitionUnchanged(archived, live) {
-							return errChangedWhileWaiting
+							return fmt.Errorf("%w (%s)", errChangedWhileWaiting, describeChange(archived, live))
 						}
 						return nil
 					}
-					if err := dropPartitions(ctx, db, dbName, []string{name}, unchanged); err != nil {
+					slowKey := dbName + "\x00" + name
+					limit := lockedCheckLimit(countTook)
+					err = dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged, limit, false)
+					if errors.Is(err, errLockedCheckTooSlow) {
+						if n := slowCounts.note(slowKey); n > opts.SlowCountDeferrals {
+							// Deferred for as long as allowed: dropping it in
+							// two steps is a small risk to one partition,
+							// keeping it forever fills the disk.
+							slog.Warn("rotation: counting this partition with the index table locked takes too long, so it is dropped with its last check and the drop as two steps; a row written into the partition between them is dropped without being in the archive",
+								"partition", name, "limit", limit, "slow_counts_in_a_row", n, "error", err)
+							if opts.Format != "json" {
+								fmt.Fprintf(os.Stdout, "dropping %s without the table lock (counting it with the table locked took over %s, %d time(s) in a row)\n", name, limit, n)
+							}
+							err = dropArchivedPartition(ctx, db, dbName, name, lock.Check, unchanged, 0, true)
+						} else {
+							// Only this partition: its archive stays, and the
+							// partitions after it and the add go on.
+							slog.Warn("rotation: counting this partition with the index table locked took too long, so it was not dropped; its archive is kept and the next cycle tries again",
+								"partition", name, "limit", limit, "slow_counts_in_a_row", n, "drops_without_the_lock_after", opts.SlowCountDeferrals, "error", err)
+							if opts.Format != "json" {
+								fmt.Fprintf(os.Stdout, "skipped drop for %s (counting it with the table locked took over %s; the next run tries again)\n", name, limit)
+							}
+							deferredCount++
+							continue
+						}
+					}
+					if errors.Is(err, errLockedCheckStopped) {
+						slog.Warn("rotation: the count of this partition with the index table locked was stopped before its time limit (a KILL QUERY, or the server shutting down), so it was not dropped; its archive is kept and the next cycle tries again",
+							"partition", name, "error", err)
+						if opts.Format != "json" {
+							fmt.Fprintf(os.Stdout, "skipped drop for %s (its count with the table locked was stopped; the next run tries again)\n", name)
+						}
+						deferredCount++
+						continue
+					}
+					if err != nil {
 						if errors.Is(err, errChangedWhileWaiting) {
+							slowCounts.forget(slowKey)
 							// The archive is as stale as one the count above
 							// refuses, and is discarded the same way.
-							slog.Warn("partition received rows while its drop waited for the table; deferring drop and discarding the stale archive for re-archive next cycle",
-								"partition", name)
+							slog.Warn("partition changed right before its drop; deferring drop and discarding the stale archive for re-archive next cycle",
+								"partition", name, "error", err)
 							if opts.Format != "json" {
-								fmt.Fprintf(os.Stdout, "skipped drop for %s (rows arrived while the drop waited; will re-archive next cycle)\n", name)
+								fmt.Fprintf(os.Stdout, "skipped drop for %s (it changed right before the drop; will re-archive next cycle)\n", name)
 							}
-							if err := discardStaleArchive(ctx, db, name, opts.BintrailID, outPath); err != nil {
+							if err := discardStaleArchive(ctx, db, lock, name, opts.BintrailID, outPath); err != nil {
 								return Result{}, err
 							}
 							deferredCount++
@@ -482,6 +656,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 						}
 						return Result{}, fmt.Errorf("failed to drop partition %s: %w", name, err)
 					}
+					slowCounts.forget(slowKey)
 					droppedCount++
 					slog.Log(ctx, dropLevel(opts), "dropped partition", "db", dbName, "partition", name)
 					if opts.Format != "json" {
@@ -541,7 +716,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 							"partition", name, "pending_sources", strings.Join(pendingBy, ","))
 						if opts.Format != "json" {
 							fmt.Fprintf(os.Stdout, "skipped drop for %s (pending S3 upload for %s)\n", name, strings.Join(pendingBy, ", "))
-							fmt.Fprintf(os.Stdout, "  run 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>' with that source's values to retry\n")
+							fmt.Fprint(os.Stdout, pendingUploadAdvice)
 						}
 						// Counted like the archive branch's skip (#2094): an
 						// hour held by an upload that never completes must
@@ -553,7 +728,7 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 					safeToDrop = append(safeToDrop, name)
 				}
 				if len(safeToDrop) > 0 {
-					if err := dropPartitions(ctx, db, dbName, safeToDrop, nil); err != nil {
+					if err := dropPartitions(ctx, db, dbName, safeToDrop, lock.Check, nil); err != nil {
 						if !errors.Is(err, errTableBusy) {
 							return Result{}, fmt.Errorf("failed to drop partitions: %w", err)
 						}
@@ -664,6 +839,80 @@ func dropLevel(opts Options) slog.Level {
 	return slog.LevelInfo
 }
 
+// stampRotationUpload records the upload of a file of sentSize bytes. It
+// stamps only while the row still records that size (or none): two rotations
+// of one index can run at once (the daemon and a manual run), and a stamp
+// written after the other one archived the partition again would name this
+// upload as the upload of its file. It returns whether the row was stamped
+// and, when it was not, the size the row records (-1: no row).
+func stampRotationUpload(ctx context.Context, db *sql.DB, partition, bintrailID, bucket, key string, sentSize int64) (bool, int64, error) {
+	res, err := db.ExecContext(ctx,
+		`UPDATE archive_state
+			SET s3_bucket = ?, s3_key = ?, s3_uploaded_at = UTC_TIMESTAMP()
+		WHERE partition_name = ? AND bintrail_id = ?
+		  AND (file_size_bytes = ? OR file_size_bytes IS NULL OR file_size_bytes = 0)`,
+		bucket, key, partition, bintrailID, sentSize)
+	if err != nil {
+		return false, 0, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, 0, nil
+	}
+	// No change: a row of another file, no row, or a row that already held
+	// these values (a second stamp within the same second).
+	var recorded sql.NullInt64
+	err = db.QueryRowContext(ctx,
+		`SELECT file_size_bytes FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
+		partition, bintrailID).Scan(&recorded)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, -1, nil
+	case err != nil:
+		return false, 0, err
+	case !recorded.Valid || recorded.Int64 == 0 || recorded.Int64 == sentSize:
+		return true, 0, nil
+	}
+	return false, recorded.Int64, nil
+}
+
+// pendingUploadAdvice is what a run that leaves a partition for a pending
+// upload tells the operator: either way of uploading clears it, the one
+// rotate does itself and the separate `bintrail upload` of a run that
+// archives without S3.
+const pendingUploadAdvice = "  upload it with that source's values, either 'bintrail rotate --retry --archive-dir ... --archive-s3 ... --bintrail-id <id>'\n" +
+	"  or 'bintrail upload --source <archive dir> --destination s3://... --index-dsn ...'; the next rotate then drops it\n"
+
+// headObjectSizeFunc reads an S3 object's size. A variable so tests answer
+// for the fake bucket.
+var headObjectSizeFunc = func(ctx context.Context, client *s3.Client, bucket, key string) (int64, bool, bool, error) {
+	return storage.S3ObjectSize(ctx, client, bucket, key)
+}
+
+// s3ObjectIsLocalFile reports whether the object at bucket/key has the size
+// of the local file at path: uploads send the file's bytes unchanged, so an
+// upload of this file has exactly its size. Anything that cannot be compared
+// (no object, no length, a failed HEAD, an unreadable local file) is false
+// with the reason; the caller uploads again, which costs one upload and
+// never a row. The HEAD error is returned too, so a cancelled run stops.
+func s3ObjectIsLocalFile(ctx context.Context, client *s3.Client, bucket, key, path string) (bool, string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, "local archive file unreadable: " + err.Error(), nil
+	}
+	size, known, exists, err := headObjectSizeFunc(ctx, client, bucket, key)
+	switch {
+	case err != nil:
+		return false, "could not read the S3 object: " + err.Error(), err
+	case !exists:
+		return false, "no S3 object at the key", nil
+	case !known:
+		return false, "the S3 object's size is not known", nil
+	case size != fi.Size():
+		return false, fmt.Sprintf("S3 object is %d bytes, the archive file %d", size, fi.Size()), nil
+	}
+	return true, "", nil
+}
+
 // uploadFileFunc is the function used to upload a file to S3. It defaults to
 // uploadFile and can be overridden in tests to simulate S3 failures.
 var uploadFileFunc = storage.UploadFile
@@ -724,39 +973,84 @@ func partitionArchived(ctx context.Context, db *sql.DB, partition string) (bool,
 	return has, err
 }
 
-// archivedRowCount returns the row count archive_state recorded for a
-// partition — the number of rows written to its Parquet archive at the moment
-// it was taken. A missing archive_state row yields an invalid NullInt64, which
-// archivedPartitionUnchanged treats as "cannot verify" (never safe to drop).
-func archivedRowCount(ctx context.Context, db *sql.DB, partition, bintrailID string) (sql.NullInt64, error) {
-	var rc sql.NullInt64
-	err := db.QueryRowContext(ctx,
-		`SELECT row_count FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
-		partition, bintrailID).Scan(&rc)
-	if errors.Is(err, sql.ErrNoRows) {
-		return sql.NullInt64{}, nil
-	}
-	return rc, err
+// archivedShape is what archive_state recorded about the rows of a
+// partition's archive when it was taken: how many, and the highest event_id
+// (0 for none). Either is invalid when not recorded: a missing row, or one
+// written before max_event_id existed (#2152) or registered without reading
+// the file.
+type archivedShape struct {
+	Rows       sql.NullInt64
+	MaxEventID sql.NullInt64
 }
 
-// partitionRowCount returns the live row count of a single binlog_events
-// partition. Used by the archive-then-drop path to re-check, right before
-// DROP PARTITION, that no rows landed in the partition after it was archived
-// (the archive→drop TOCTOU, issue #779).
-func partitionRowCount(ctx context.Context, db *sql.DB, dbName, partition string) (int64, error) {
-	q := fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`binlog_events` PARTITION (`%s`)", dbName, partition)
-	var c int64
-	err := db.QueryRowContext(ctx, q).Scan(&c)
-	return c, err
+// partitionShape is the same about the rows a partition holds now.
+type partitionShape struct {
+	Rows       int64
+	MaxEventID int64
+}
+
+// archivedShapeOf reads the archivedShape archive_state recorded for a
+// partition. A missing row yields an invalid shape, which
+// archivedPartitionUnchanged treats as "cannot verify" (never safe to drop).
+func archivedShapeOf(ctx context.Context, db *sql.DB, partition, bintrailID string) (archivedShape, error) {
+	var a archivedShape
+	err := db.QueryRowContext(ctx,
+		`SELECT row_count, max_event_id FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
+		partition, bintrailID).Scan(&a.Rows, &a.MaxEventID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return archivedShape{}, nil
+	}
+	return a, err
+}
+
+// rowQuerier is *sql.DB or *sql.Conn: partitionShapeOf runs on the pool, or
+// on the connection that holds the table locked.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// partitionShapeOf returns the live row count and highest event_id of a
+// single binlog_events partition. Used by the archive-then-drop path to
+// re-check, right before DROP PARTITION, that the partition still holds what
+// was archived (the archive→drop TOCTOU, issue #779). A limit above zero
+// adds the hint that makes the server stop the statement after it, for the
+// check that runs with the table locked.
+func partitionShapeOf(ctx context.Context, q rowQuerier, dbName, partition string, limit time.Duration) (partitionShape, error) {
+	hint := ""
+	if limit > 0 {
+		hint = limitedSelectHint(limit) + " "
+	}
+	stmt := fmt.Sprintf("SELECT %sCOUNT(*), COALESCE(MAX(event_id), 0) FROM `%s`.`binlog_events` PARTITION (`%s`)", hint, dbName, partition)
+	var p partitionShape
+	err := q.QueryRowContext(ctx, stmt).Scan(&p.Rows, &p.MaxEventID)
+	return p, err
 }
 
 // archivedPartitionUnchanged reports whether a partition is safe to drop after
-// archiving: only when its archived snapshot row count is known AND still
-// equals the partition's current live row count. binlog_events is append-only,
-// so any difference means rows were inserted after the archive SELECT and would
-// be lost by the drop; an unknown archived count is never safe.
-func archivedPartitionUnchanged(archived sql.NullInt64, live int64) bool {
-	return archived.Valid && archived.Int64 == live
+// archiving: only when both its archived row count and its archived highest
+// event_id are known AND equal the partition's current ones. Rows are added
+// to and deleted from binlog_events after an archive (see the guard in
+// Perform), so a difference in either means rows the archive does not hold
+// would be lost by the drop. An unknown archived value is never safe.
+func archivedPartitionUnchanged(archived archivedShape, live partitionShape) bool {
+	return archived.Rows.Valid && archived.MaxEventID.Valid &&
+		archived.Rows.Int64 == live.Rows && archived.MaxEventID.Int64 == live.MaxEventID
+}
+
+// describeChange says, for the rotate command's output, how a partition
+// differs from its archive.
+func describeChange(archived archivedShape, live partitionShape) string {
+	switch {
+	case !archived.Rows.Valid:
+		return "its archive's row count is not recorded"
+	case !archived.MaxEventID.Valid:
+		return "its archive's newest event is not recorded"
+	case archived.Rows.Int64 != live.Rows:
+		return fmt.Sprintf("partition changed since archive: %d → %d rows", archived.Rows.Int64, live.Rows)
+	case archived.MaxEventID.Int64 != live.MaxEventID:
+		return fmt.Sprintf("partition changed since archive: same %d rows, newest event %d → %d", live.Rows, archived.MaxEventID.Int64, live.MaxEventID)
+	}
+	return "partition unchanged"
 }
 
 // escapesLabelHour reports whether an archived partition's content-derived
@@ -792,12 +1086,13 @@ func fileExists(path string) bool {
 // file has no valid footer, even though its size is greater than zero). A
 // missing archive_state row or a footer/row-count mismatch both mean the
 // file cannot be trusted, so this returns false and the caller re-archives.
+// (3) When the row records a file size, the file must have it.
 func verifiedExistingArchive(ctx context.Context, db *sql.DB, outPath, partition, bintrailID string) (bool, error) {
-	var recordedRows sql.NullInt64
+	var recordedRows, recordedSize sql.NullInt64
 	err := db.QueryRowContext(ctx,
-		`SELECT row_count FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
+		`SELECT row_count, file_size_bytes FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
 		partition, bintrailID,
-	).Scan(&recordedRows)
+	).Scan(&recordedRows, &recordedSize)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
@@ -806,6 +1101,17 @@ func verifiedExistingArchive(ctx context.Context, db *sql.DB, outPath, partition
 	}
 	if !recordedRows.Valid {
 		return false, nil
+	}
+	// The size too, when the row records one: the same rows written by
+	// another run (another compression, or a rotation that crossed this
+	// one) are another file. Trusted, its upload's stamp is refused on the
+	// size every cycle and the partition is put off forever; re-archived,
+	// the row describes the file again.
+	if recordedSize.Valid && recordedSize.Int64 > 0 {
+		fi, err := os.Stat(outPath)
+		if err != nil || fi.Size() != recordedSize.Int64 {
+			return false, nil
+		}
 	}
 	fileRows, err := archive.ValidateArchiveFile(outPath)
 	if err != nil {
@@ -871,20 +1177,123 @@ func listPartitions(ctx context.Context, db *sql.DB, dbName string) ([]partition
 // a reader that finds the record knows the index may lack events before its
 // bound, and one whose drop then failed only refuses more. A drop the record
 // cannot be written for does not run.
-func dropPartitions(ctx context.Context, db *sql.DB, dbName string, names []string, stillSafe func(context.Context) error) error {
+//
+// held asks whether the cycle still holds its rotation lock (Lock.Check).
+// It is asked before the record and again before every attempt: attempts
+// are seconds apart, and a lock lost meanwhile means another rotator may be
+// working on these partitions. Nil only in tests that drive the drop alone.
+func dropPartitions(ctx context.Context, db *sql.DB, dbName string, names []string, held, stillSafe func(context.Context) error) error {
+	if held != nil {
+		if err := held(ctx); err != nil {
+			return err
+		}
+	}
 	if err := indexer.MarkPartitionsDropped(ctx, db, dbName, names); err != nil {
 		return err
 	}
 	q := fmt.Sprintf("ALTER TABLE `%s`.`binlog_events` DROP PARTITION %s",
 		dbName, strings.Join(names, ", "))
+	return alterBinlogEvents(ctx, db, q, func(ctx context.Context) error {
+		if held != nil {
+			if err := held(ctx); err != nil {
+				return err
+			}
+		}
+		if stillSafe != nil {
+			return stillSafe(ctx)
+		}
+		return nil
+	})
+}
+
+// dropArchivedPartition drops one archived partition only while it still
+// holds what its archive holds. unchanged checks that: it runs on the
+// connection that holds binlog_events locked for writing, bounded by limit,
+// right before the DROP on that connection (dropUnderTableLock), and on the
+// pool, unbounded, before each retry. Like dropPartitions, it records the
+// drop first and asks held before the record and before every attempt.
+//
+// twoStep, and an index server that refuses the lock (most often: the index
+// account lacks the LOCK TABLES privilege), get the drop as it ran before
+// the lock existed: unchanged on the pool right before the first attempt
+// and before each retry, and a plain ALTER. A refused lock also logs a
+// warning that says what that leaves open; a caller that asks for twoStep
+// says why. Refusing to drop instead would let the index grow until its disk
+// fills.
+func dropArchivedPartition(ctx context.Context, db *sql.DB, dbName, name string, held func(context.Context) error, unchanged func(context.Context, rowQuerier, time.Duration) error, limit time.Duration, twoStep bool) error {
+	if held != nil {
+		if err := held(ctx); err != nil {
+			return err
+		}
+	}
+	if err := indexer.MarkPartitionsDropped(ctx, db, dbName, []string{name}); err != nil {
+		return err
+	}
+	q := fmt.Sprintf("ALTER TABLE `%s`.`binlog_events` DROP PARTITION %s", dbName, name)
+	stillSafe := func(ctx context.Context) error {
+		if held != nil {
+			if err := held(ctx); err != nil {
+				return err
+			}
+		}
+		return unchanged(ctx, db, 0)
+	}
+	if !twoStep {
+		err := dropUnderTableLock(ctx, db, dbName, q, stillSafe, limit, func(ctx context.Context, conn *sql.Conn, limit time.Duration) error {
+			return unchanged(ctx, conn, limit)
+		})
+		if !errors.Is(err, errTableLockRefused) {
+			return err
+		}
+		slog.Warn("rotation: the index server refused to lock binlog_events, so the last check of an archived partition and its drop are two steps; a row written into the partition between them is dropped without being in the archive. If the index account lacks the privilege, grant it with GRANT LOCK TABLES ON <index database>.* TO <index account>",
+			"db", dbName, "partition", name, "error", err)
+	}
+	if err := stillSafe(ctx); err != nil {
+		return err
+	}
 	return alterBinlogEvents(ctx, db, q, stillSafe)
+}
+
+// slowCounts holds, per index database and partition, how many cycles in a
+// row this process deferred the drop because the count with the table locked
+// passed its bound (Options.SlowCountDeferrals). In memory on purpose: the
+// built-in loop runs in one long-lived process, and a restart only gives a
+// partition its few deferred cycles again; persisting it would need a new
+// column for a counter that only shortens a wait.
+var slowCounts = &slowCountStreaks{n: map[string]int{}}
+
+type slowCountStreaks struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// note counts one more slow count for key and returns the streak.
+func (s *slowCountStreaks) note(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.n[key]++
+	return s.n[key]
+}
+
+// forget ends key's streak: the partition was dropped, or its archive was
+// discarded and it is archived and counted again.
+func (s *slowCountStreaks) forget(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.n, key)
 }
 
 // discardStaleArchive drops the archive of a partition that received rows
 // after it was archived: its archive_state row and its staged file, so that
 // (a) --retry re-archives instead of trusting the stale file, and (b) no
 // later drop-only cycle trusts this partition as safely archived.
-func discardStaleArchive(ctx context.Context, db *sql.DB, name, bintrailID, outPath string) error {
+//
+// The row and the file may already be another rotator's when this cycle lost
+// its lock, so it confirms the lock first.
+func discardStaleArchive(ctx context.Context, db *sql.DB, lock *Lock, name, bintrailID, outPath string) error {
+	if err := lock.Check(ctx); err != nil {
+		return err
+	}
 	if _, err := db.ExecContext(ctx,
 		`DELETE FROM archive_state WHERE partition_name = ? AND bintrail_id = ?`,
 		name, bintrailID); err != nil {

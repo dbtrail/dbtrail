@@ -130,20 +130,33 @@ func TestPerformRotation_PendingS3BlocksDrop(t *testing.T) {
 
 	outPath1, _ := HiveArchivePath(archiveDir, bintrailID, indexer.PartitionName(h1))
 	outPath2, _ := HiveArchivePath(archiveDir, bintrailID, indexer.PartitionName(h2))
-	os.MkdirAll(filepath.Dir(outPath1), 0o755)
-	os.MkdirAll(filepath.Dir(outPath2), 0o755)
-	os.WriteFile(outPath1, []byte("parquet-data"), 0o644)
-	os.WriteFile(outPath2, []byte("parquet-data"), 0o644)
+	// Real archives of the two partitions, so --retry verifies them against
+	// their recorded row_count and skips re-archiving. A file that does not
+	// verify is archived again, and a re-archive clears the upload stamp:
+	// h2 would then wait for an upload of the new file instead of dropping.
+	// The newest event_id of each file is recorded too: the drop compares it
+	// with the partition's.
+	var newest [2]uint64
+	for i, p := range []struct {
+		name, path string
+	}{{indexer.PartitionName(h1), outPath1}, {indexer.PartitionName(h2), outPath2}} {
+		os.MkdirAll(filepath.Dir(p.path), 0o755)
+		st, err := archive.ArchivePartition(context.Background(), db, dbName, p.name, p.path, "none")
+		if err != nil {
+			t.Fatalf("pre-archive %s: %v", p.name, err)
+		}
+		newest[i] = st.Newest.EventID
+	}
 
 	// Insert archive_state: first partition has pending S3, second is complete.
 	testutil.MustExec(t, db, `INSERT INTO archive_state
-		(partition_name, bintrail_id, local_path, row_count, s3_bucket, s3_key)
-		VALUES (?, ?, ?, 1, 'my-bucket', 'archives/p1.parquet')`,
-		indexer.PartitionName(h1), bintrailID, outPath1)
+		(partition_name, bintrail_id, local_path, row_count, max_event_id, s3_bucket, s3_key)
+		VALUES (?, ?, ?, 1, ?, 'my-bucket', 'archives/p1.parquet')`,
+		indexer.PartitionName(h1), bintrailID, outPath1, newest[0])
 	testutil.MustExec(t, db, `INSERT INTO archive_state
-		(partition_name, bintrail_id, local_path, row_count, s3_bucket, s3_key, s3_uploaded_at)
-		VALUES (?, ?, ?, 1, 'my-bucket', 'archives/p2.parquet', UTC_TIMESTAMP())`,
-		indexer.PartitionName(h2), bintrailID, outPath2)
+		(partition_name, bintrail_id, local_path, row_count, max_event_id, s3_bucket, s3_key, s3_uploaded_at)
+		VALUES (?, ?, ?, 1, ?, 'my-bucket', 'archives/p2.parquet', UTC_TIMESTAMP())`,
+		indexer.PartitionName(h2), bintrailID, outPath2, newest[1])
 
 	// Run rotation WITHOUT --archive-s3, WITH --retry (so it skips re-archiving).
 	logs := captureSlog(t)
@@ -437,7 +450,7 @@ func TestDropPartitions(t *testing.T) {
 	}
 
 	toDrop := parts[0].Name // drop the first daily partition
-	if err := dropPartitions(context.Background(), db, dbName, []string{toDrop}, nil); err != nil {
+	if err := dropPartitions(context.Background(), db, dbName, []string{toDrop}, nil, nil); err != nil {
 		t.Fatalf("dropPartitions failed: %v", err)
 	}
 

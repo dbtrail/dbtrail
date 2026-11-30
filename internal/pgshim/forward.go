@@ -94,6 +94,11 @@ type Forward struct {
 	// threshold keeps the shape there (route_cost.go, #3045). Nil: the plan
 	// alone decides, against the threshold.
 	Sides *CostSides
+	// JoinStats, when set, is the server's column statistics for the copy's
+	// join check, read from the source with JoinStats.Read and shared by its
+	// connections (joinstats.go). Nil: the copy runs statements without the
+	// check. Not used with the capture account.
+	JoinStats *JoinStats
 }
 
 // barred is why nothing may be sent to the source now, "" when it may.
@@ -679,7 +684,13 @@ func (up *upstream) watch(ctx context.Context) func() {
 			defer close(delivered)
 			up.sendCancel()
 		}()
-		_ = up.conn.SetReadDeadline(time.Now().Add(sourceCancelGrace))
+		// The port's shutdown waits drainHardStop for a stopped statement,
+		// not sourceCancelGrace: past it the client is closed anyway (#3320).
+		grace := sourceCancelGrace
+		if adminShutdown(ctx) {
+			grace = drainHardStop
+		}
+		_ = up.conn.SetReadDeadline(time.Now().Add(grace))
 	})
 	return func() {
 		stop()
@@ -795,6 +806,12 @@ func (s *session) relay(up *upstream, out relayOut, done func(pgproto3.BackendMe
 				e.Severity, e.SeverityUnlocalized = "ERROR", "ERROR"
 				up.unsafe = true
 				up.unsafeWhy = "the source closed it: " + e.Message
+			}
+			if e.Code == "57014" && adminShutdown(ctx) {
+				// The source's answer to the cancel request the port's
+				// shutdown sent: the client is told why it really stopped,
+				// as PostgreSQL tells it (#3320), not "canceled by user".
+				e.Code, e.Message = "57P01", errAdminShutdown.Error()
 			}
 			perr = &pgErr{e.Code, e.Message}
 			if !out.quiet() {

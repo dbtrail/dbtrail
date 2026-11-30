@@ -61,7 +61,7 @@
 # instead of leaving you to diff two files (#1529). It is passed to the
 # console service below through the YAML anchor, so there is one number to
 # bump: raise it whenever this file gains wiring a running stack would need.
-x-bintrail-compose-version: &compose_version 13
+x-bintrail-compose-version: &compose_version 14
 
 volumes:
   bintrail-index-data:    # MySQL 8.4 datadir — the forensic record (NEW volume:
@@ -459,6 +459,11 @@ services:
       # The changes a statement's tables may hold unmerged grow with it
       # (384 MB at 2GB, 768 MB at 4GB).
       BINTRAIL_CONSOLE_SQL_MEMORY: ${SQL_MEMORY:-}
+      # How many steps below this service's own process each SQL statement
+      # on the copy runs on the CPU (#3321), 0 to 19. Empty = 10; off = the
+      # same priority. Nothing changes while cores are idle; when statements
+      # fill them, the service's own work comes first.
+      BINTRAIL_SQL_WORKER_NICE: ${SQL_WORKER_NICE:-}
       # The fraction of this machine's memory this service plans with
       # (#2513): its snapshot work, the copy's tails and its SQL statements
       # are then sized from that share instead of from the whole machine.
@@ -675,8 +680,10 @@ services:
     extra_hosts:
       - "host.docker.internal:${HOST_GATEWAY:-host-gateway}"
     command: ["router"]
-    # On the host loopback. Nothing listens behind it until the MySQL port is
-    # turned on in the web interface. For another machine, open a tunnel, or
+    # On the host loopback. Until the MySQL port is turned on in the web
+    # interface, only the web console's login can log in behind it, over an
+    # encrypted connection, to run replication statements (CHANGE REPLICATION
+    # SOURCE TO, START REPLICA, ...); every other login is refused. For another machine, open a tunnel, or
     # widen to "3309:3309" behind a firewall: the port's password reads every
     # server. If 3309 is taken on this machine, delete the whole `ports:` line
     # below (install.sh does it for you). It is one line on purpose: a
@@ -706,6 +713,11 @@ services:
       BINTRAIL_S3_ENDPOINT: ${BINTRAIL_S3_ENDPOINT:-}
       BINTRAIL_S3_PATH_STYLE: ${BINTRAIL_S3_PATH_STYLE:-}
       BINTRAIL_CONSOLE_TOKEN: ${CONSOLE_TOKEN:-}
+      # Where the web interface answers inside the stack, so the web console's
+      # login can log in to the MySQL port to run replication statements: the
+      # router checks its password there. ROUTER_CONSOLE_URL= (empty) in .env
+      # leaves nobody able to run them.
+      BINTRAIL_ROUTER_CONSOLE_URL: ${ROUTER_CONSOLE_URL-http://bintrail:8090}
       # The same three paths the `bintrail` service is given: the servers it
       # routes for, and the two files a statement must never read through a
       # copy directory that contains them.
@@ -715,6 +727,11 @@ services:
       # Memory each statement on the copy may use, and the most rows one
       # returns: the same two settings as `bintrail`, from the same .env.
       BINTRAIL_CONSOLE_SQL_MEMORY: ${SQL_MEMORY:-}
+      # How many steps below this service's own process each SQL statement
+      # on the copy runs on the CPU (#3321), 0 to 19. Empty = 10; off = the
+      # same priority. Nothing changes while cores are idle; when statements
+      # fill them, the service's own work comes first.
+      BINTRAIL_SQL_WORKER_NICE: ${SQL_WORKER_NICE:-}
       # The status log: one line a minute per server of the statements the
       # port saw and who answered them (docker compose logs -f router | grep
       # msg=status). STATUS_LOG_INTERVAL in .env changes how often, or off.
@@ -848,8 +865,10 @@ services:
   # needs each server's source to be reachable from this container, as
   # `bintrail` does.
   #
-  # It is sized to fit beside capture without asking: four statements at once
-  # with two threads each, 256 clients. PG_ROUTER_WORKERS,
+  # Unless told otherwise: four statements at once, 256 clients, and each
+  # statement's threads worked out from the CPUs this service may use, a CPU
+  # limit included (2 each on 8 vCPUs, 4 on 16, 1 with PG_ROUTER_CPUS=4).
+  # Capture keeps its share through CPU priority (cpu_shares below). PG_ROUTER_WORKERS,
   # PG_ROUTER_THREADS and PG_ROUTER_MAX_CONNECTIONS in .env change that, and
   # PG_ROUTER_MEMORY (e.g. 8g) and PG_ROUTER_CPUS (e.g. 4) give this service
   # ceilings of its own. Each statement may take the memory saved in the web
@@ -908,6 +927,11 @@ services:
       # Memory each statement on the copy may use, and the most rows one
       # returns: the same two settings as `bintrail`, from the same .env.
       BINTRAIL_CONSOLE_SQL_MEMORY: ${SQL_MEMORY:-}
+      # How many steps below this service's own process each SQL statement
+      # on the copy runs on the CPU (#3321), 0 to 19. Empty = 10; off = the
+      # same priority. Nothing changes while cores are idle; when statements
+      # fill them, the service's own work comes first.
+      BINTRAIL_SQL_WORKER_NICE: ${SQL_WORKER_NICE:-}
       BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS: ${SQL_PORT_MAX_ROWS:-}
       # The status log: one line a minute per PostgreSQL server of the
       # statements the port saw and who answered them (docker compose logs -f
@@ -922,7 +946,10 @@ services:
       # where the kernel stops DBTrail's processes for memory.
       BINTRAIL_MEMORY_SHARE: ${PG_ROUTER_MEMORY_SHARE:-}
       # How many statements run at once, with how many threads each, and how
-      # many clients may be connected. Unset, the small defaults above.
+      # many clients may be connected. Unset, the defaults above; the threads
+      # are then the vCPUs over the workers, rounded up (the one kept for
+      # short statements gets as many), and a number set here is used exactly
+      # as it is.
       BINTRAIL_PG_ROUTER_WORKERS: ${PG_ROUTER_WORKERS:-}
       BINTRAIL_PG_ROUTER_THREADS: ${PG_ROUTER_THREADS:-}
       BINTRAIL_PG_ROUTER_MAX_CONNECTIONS: ${PG_ROUTER_MAX_CONNECTIONS:-}
@@ -986,8 +1013,8 @@ services:
     # update are quiet, and the kernel serves those two first when they need
     # them. It only matters while the machine's cores are all busy. Unlike the
     # router, this service does not read it: how many statements run at once
-    # and their threads are PG_ROUTER_WORKERS and PG_ROUTER_THREADS, whatever
-    # the priority. PG_ROUTER_CPU_SHARES=1024 in .env is the default priority,
+    # and their threads are PG_ROUTER_WORKERS and PG_ROUTER_THREADS (the
+    # threads worked out from the vCPUs when unset), whatever the priority. PG_ROUTER_CPU_SHARES=1024 in .env is the default priority,
     # as before. Leave the other services' priority alone: lowering capture's
     # too takes its protection away.
     cpu_shares: ${PG_ROUTER_CPU_SHARES:-256}

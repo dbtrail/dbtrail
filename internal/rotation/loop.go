@@ -279,7 +279,9 @@ func runCycle(ctx context.Context, s Settings, targets func() []RotateTarget) (d
 	for _, t := range dedupeTargets(targets()) {
 		d, err := rotateIndex(ctx, t, s)
 		deferred += d
-		if err != nil {
+		// A cycle skipped because another rotator holds the index is a step
+		// left undone (counted in d), not a failure.
+		if err != nil && !errors.Is(err, ErrBusy) {
 			failed = true
 		}
 	}
@@ -345,6 +347,12 @@ func loopOptions(retain time.Duration, retainRaw string, s Settings, t RotateTar
 		Format:            "json",
 		ProtectUnarchived: true,
 		QuietEmpty:        quietEmpty,
+		// An archived partition too large to count with the table locked is
+		// deferred three cycles in a row, then dropped in two steps on the
+		// fourth (about three hours at the default 1h interval): a passing
+		// spike on the index server gets three more tries, a partition that
+		// never fits does not fill the disk.
+		SlowCountDeferrals: 3,
 	}
 	if t.ArchiveS3 != "" {
 		o.ArchiveDir = t.ArchiveDir
@@ -359,7 +367,10 @@ func loopOptions(retain time.Duration, retainRaw string, s Settings, t RotateTar
 }
 
 // rotateOneIndex runs one Perform cycle against a single target's index DSN,
-// returning the deferred partition count and any failure. Log messages
+// returning the deferred partition count and any failure. A cycle skipped
+// because another rotator holds the index's lock returns (1, a *BusyError):
+// runCycle counts it as deferred, not failed, and the new-index probe tries
+// the index again. Log messages
 // are scrubbed: DSNs (and their passwords) never reach the log.
 func rotateOneIndex(ctx context.Context, t RotateTarget, s Settings) (int, error) {
 	dsn := t.DSN
@@ -466,6 +477,18 @@ func rotateOneIndex(ctx context.Context, t RotateTarget, s Settings) (int, error
 	}
 
 	res, err := Perform(ctx, db, cfg.DBName, loopOptions(retain, retainRaw, s, t, quietEmpty))
+	if errors.Is(err, ErrBusy) && ctx.Err() == nil {
+		// Another rotator is working on this index (an operator's rotate,
+		// an archive repair, another daemon): this cycle changes nothing
+		// and the next tick tries again. Counted as one step left undone,
+		// not as a healthy cycle: a holder that never lets go keeps the
+		// index from shrinking, and the escalation must see that.
+		slog.Warn("built-in rotation: another rotation of this index is running; skipping this cycle, the next one tries again",
+			"db", cfg.DBName, "detail", config.ScrubDSNText(err.Error(), dsn))
+		// The error goes back too: the probe for new indexes (#2412) must
+		// try this one again. runCycle does not count it as a failure.
+		return 1, err
+	}
 	if err != nil && ctx.Err() == nil {
 		slog.Warn("built-in rotation cycle failed",
 			"db", cfg.DBName, "error", config.ScrubDSNText(err.Error(), dsn))

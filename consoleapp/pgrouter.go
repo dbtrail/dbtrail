@@ -91,9 +91,11 @@ certificate of --tls-cert and --tls-key, which a client can verify
 cannot. A client that asks for no TLS is answered in clear text: sslmode=require
 or stricter on the client is what makes it encrypted or nothing.
 
-How many statements run at once (--workers), with how many threads each
-(--threads) and how much memory each (--sql-memory), is what is said here: the
-defaults are small, so this process fits beside capture without asking.
+How many statements run at once (--workers) and how much memory each
+(--sql-memory) is what is said here. Their threads (--threads) are worked out
+from the vCPUs this process may use unless a number is given. Capture keeps
+its share through CPU priority: this service's (cpu_shares, CPUWeight) and its
+statements', which run below this process (BINTRAIL_SQL_WORKER_NICE).
 
 Example:
   bintrail-console pg-router --listen 127.0.0.1:5433
@@ -104,13 +106,12 @@ Example:
 
 const (
 	defaultPGRouterListen = "127.0.0.1:5433"
-	// Nobody sized this process for the machine, and it runs beside the one
-	// that captures: four statements of two threads fill the 8 cores of the
-	// recommended machine and leave capture its share of the minimum one. The
-	// clients are cheap, waiting for a worker: 16 refused the 50 of a
-	// measured dashboard load.
+	// Four statements at once, beside the process that captures; their
+	// threads are worked out from the vCPUs (pgAutoThreads: 2 each on the 8
+	// of the recommended machine), and capture keeps its share through CPU
+	// priority, not through idle cores. The clients are cheap, waiting for a
+	// worker: 16 refused the 50 of a measured dashboard load.
 	defaultPGRouterWorkers  = 4
-	defaultPGRouterThreads  = 2
 	defaultPGRouterMaxConns = 256
 	maxPGRouterWorkers      = 16
 	maxPGRouterThreads      = 16
@@ -138,7 +139,7 @@ func addPGRouterFlags(cmd *cobra.Command) {
 	f.String("mcp-token-file", "", "Path to the managed MCP token file, when it is not the default: for the same reason as --auth-file. Env BINTRAIL_CONSOLE_MCP_TOKEN_FILE.")
 	f.String("sql-memory", "", "Memory each statement on the copy may use, e.g. 4GB; default 2GB, at least 512MB. Unset, the memory saved in the web interface is used, read when this starts. Env BINTRAIL_CONSOLE_SQL_MEMORY.")
 	f.Int("workers", defaultPGRouterWorkers, fmt.Sprintf("How many statements run on the copy at once, 1 to %d. The rest wait their turn. Env BINTRAIL_PG_ROUTER_WORKERS.", maxPGRouterWorkers))
-	f.Int("threads", defaultPGRouterThreads, fmt.Sprintf("How many threads each statement may use, 1 to %d. Env BINTRAIL_PG_ROUTER_THREADS.", maxPGRouterThreads))
+	f.String("threads", pgRouterThreadsAuto, fmt.Sprintf("How many threads each statement may use, 1 to %d, or auto: the vCPUs this process may use (its container's CPU limit included) shared among the --workers, rounded up, with the same for the one kept for short statements; empty is auto too. Env BINTRAIL_PG_ROUTER_THREADS.", maxPGRouterThreads))
 	f.Int("max-connections", defaultPGRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with an error. Env BINTRAIL_PG_ROUTER_MAX_CONNECTIONS.", maxPGRouterMaxConns))
 	f.Int("max-source-connections", defaultPGRouterMaxSourceConns, fmt.Sprintf("How many connections to the servers' own PostgreSQL this process holds at once, across every server, 1 to %d. A client holds one while a statement the source answers, or its transaction block, runs there; past the limit, the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused with an error (53300). Env BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS.", maxPGRouterMaxSourceConns))
 	f.String("status-addr", "", "Address to serve the port's status on (host:port, e.g. 127.0.0.1:9092): /status, as JSON, says per server which side answered each statement and why, and /metrics this process's Prometheus metrics. Empty: none. It asks for no password. Env BINTRAIL_PG_ROUTER_STATUS_ADDR.")
@@ -146,20 +147,24 @@ func addPGRouterFlags(cmd *cobra.Command) {
 	f.Float64("cost-threshold", pgshim.DefaultCostThreshold, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy only when it is expensive on the source: when the Total Cost at the top of its plan (EXPLAIN on the source, before it runs) is at least this, or a sequential scan in the plan is estimated at --scan-rows rows or more; otherwise the source answers it, by its indexes (a read by a primary key costs about 1 to 12). 0 turns this rule off. Env BINTRAIL_PG_ROUTER_COST_THRESHOLD.")
 	f.Int64("scan-rows", pgshim.DefaultScanRows, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy when a sequential scan in its plan on the source (any Seq Scan node, at any depth) is estimated at this many rows or more, whatever its cost. 0 turns this rule off. Env BINTRAIL_PG_ROUTER_SCAN_ROWS.")
 	f.String("max-wait", "", "How long a statement waits for its turn when every worker is busy, e.g. 30s or 2m; past it the client gets an error (53000) to run it again, and the statement is not sent to the source. Empty or 0: no limit of its own, and the five minutes one statement may take, its wait included, is what ends it. Env BINTRAIL_PG_ROUTER_MAX_WAIT.")
-	f.Int("sql-port-max-rows", console.DefaultSQLPortMaxRows, "Most rows one statement returns; a result with more is refused, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
+	f.Int("sql-port-max-rows", defaultPGRouterMaxRows, "Most rows one statement returns; a result with more is refused, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
 }
 
 // pgRouterSettings is what pg-router starts with, flags and environment
 // resolved.
 type pgRouterSettings struct {
-	Listen         string
-	Token          string
-	ServersFile    string
-	AuthFile       string
-	MCPTokenFile   string
-	SQLMemory      string
-	Workers        int
-	Threads        int
+	Listen       string
+	Token        string
+	ServersFile  string
+	AuthFile     string
+	MCPTokenFile string
+	SQLMemory    string
+	Workers      int
+	Threads      int
+	// ThreadsAuto: Threads was worked out from ThreadsVCPUs (#3321), not
+	// set by the operator.
+	ThreadsAuto    bool
+	ThreadsVCPUs   int
 	MaxConns       int
 	MaxSourceConns int
 	MaxWait        time.Duration
@@ -234,7 +239,11 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 	if st.Workers, err = num("workers", "BINTRAIL_PG_ROUTER_WORKERS", 1, maxPGRouterWorkers, "how many statements run on the copy at once"); err != nil {
 		return st, err
 	}
-	if st.Threads, err = num("threads", "BINTRAIL_PG_ROUTER_THREADS", 1, maxPGRouterThreads, "how many threads each statement may use"); err != nil {
+	threadsFlag, err := f.GetString("threads")
+	if err != nil {
+		return st, err
+	}
+	if st.Threads, st.ThreadsVCPUs, st.ThreadsAuto, err = pgRouterThreadsFrom(threadsFlag, f.Changed("threads"), "BINTRAIL_PG_ROUTER_THREADS", st.Workers); err != nil {
 		return st, err
 	}
 	if st.MaxConns, err = num("max-connections", "BINTRAIL_PG_ROUTER_MAX_CONNECTIONS", 1, maxPGRouterMaxConns, "how many clients may be connected at once"); err != nil {
@@ -263,7 +272,12 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 	}
 	// The copy refuses a result of more rows than this: a statement whose
 	// plan says it returns more is the source's (pgshim.CostPolicy.RowCap).
-	st.Cost.RowCap = int64(st.SQLPortMaxRows)
+	// The plan rule that sends an expensive statement whose estimated result
+	// is large to the source keeps the 10,000 it had before the port's cap
+	// went to 200,000 (#3286): a wide result it sent there would now be run
+	// on the copy and refused for its cells or bytes. A lower cap still
+	// pulls it down.
+	st.Cost.RowCap = int64(min(st.SQLPortMaxRows, pgCopyCellsFloorRows))
 	st.StatusStatements, _ = f.GetBool("status-statements")
 	if !f.Changed("status-statements") {
 		if v := os.Getenv("BINTRAIL_PG_ROUTER_STATUS_STATEMENTS"); v != "" {
@@ -442,8 +456,9 @@ func pgRouterStartupLines(st pgRouterSettings, memory, memoryFrom string, memory
 	} else {
 		fmt.Fprintf(&b, "PostgreSQL router: %s listed in %s, read again when it changes; the PostgreSQL ones are served here.\n", countOfServers(servers), st.ServersFile)
 	}
-	fmt.Fprintf(&b, "PostgreSQL router: %s on the copy at once, %s and up to %s of memory each (%s), and at most %d clients connected. These are set where this is started (--workers, --threads, --sql-memory, --max-connections); nothing is worked out from the machine.\n",
-		countOfStatements(st.Workers), countOfThreads(st.Threads), memory, memoryFrom, st.MaxConns)
+	fmt.Fprintf(&b, "PostgreSQL router: %s on the copy at once, %s and up to %s of memory each (%s), and at most %d clients connected. These are set where this is started (--workers, --threads, --sql-memory, --max-connections); only the threads are worked out from the machine, and only while --threads is auto.\n",
+		countOfStatements(st.Workers), pgRouterThreadsWords(st), memory, memoryFrom, st.MaxConns)
+	b.WriteString(pgFastLaneLine(st.Workers))
 	fmt.Fprintf(&b, "PostgreSQL router: the results being sent to clients are held in memory up to %d MB in all; past that a statement is refused with an error (53000) until clients have read their answers.\n", int64(defaultFlashbackResultBudget)>>20)
 	if memoryErr != nil {
 		fmt.Fprintf(&b, "PostgreSQL router: the SQL memory saved in the web interface could NOT be read, so the default is used: %v\n", memoryErr)
@@ -513,7 +528,9 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	if memory == "" {
 		memory = sqlsandbox.DefaultLimits().MemoryLimit
 	}
-	srv, runner, err := newPGRouterConsole(shared, console.SQLPool{Workers: st.Workers, Threads: st.Threads})
+	// One worker more than --workers, kept for short statements
+	// (pgrouter_fastlane.go): the others run no more than --workers at once.
+	srv, runner, err := newPGRouterConsole(shared, console.SQLPool{Workers: pgCopySlots(st.Workers), Threads: st.Threads})
 	if err != nil {
 		return err
 	}
@@ -546,12 +563,22 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	fmt.Fprint(os.Stderr, awsKeysLine)
 	forced, read := console.SQLModeSetting()
 	fmt.Fprint(os.Stderr, pgRouterFreshLines(forced, read, srv.FreshPostgresServerNames()))
+	// Whether the statements, the tails and an index MySQL on this machine
+	// fit its memory (#3296): said once here, and in /status as it is now.
+	memWatch := newPGMemoryWatch(pgMemoryPlanFor(st.Workers, memory, srv))
+	fmt.Fprint(os.Stderr, pgMemoryLines(*memWatch.read(ctx)))
+	go memWatch.follow(ctx)
 	if p := st.TLS.ValidityProblemFor(time.Now(), pgVerifying); p != "" {
 		// In the log as well: the startup lines are plain text on stderr.
 		slog.Warn("PostgreSQL router: " + p)
 	}
 	routes := newPGRouteStats(time.Now(), st.StatusStatements && st.StatusAddr != "")
 	routes.modes = srv
+	routes.memory = memWatch
+	// One of the copy's workers kept for short statements, for the port
+	// and the status document (pgrouter_fastlane.go).
+	lanes := newPGCopyLanes(runner)
+	routes.lanes = lanes
 	// One line a minute per server in this service's log (pgrouter_statuslog.go).
 	startPGPortStatusLog(ctx, func() map[string]pgRouterServerNumbers { return routes.doc(st.Listen).Servers }, srv.ServerName)
 	if st.StatusAddr != "" {
@@ -560,7 +587,7 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 		}, os.Stderr)()
 	}
 	port := &pgRouterPort{srv: srv, addr: st.Listen, maxConns: st.MaxConns, poll: console.DefaultFollowInterval, out: os.Stderr, tls: served.Config,
-		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost}
+		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes}
 	return port.serve(ctx)
 }
 
@@ -634,6 +661,13 @@ type pgRouterPort struct {
 	// cost is when a statement the copy can answer goes there rather than
 	// to the source; nil for pgshim's default.
 	cost *pgshim.CostPolicy
+	// lanes keeps one of the copy's workers for short statements
+	// (pgrouter_fastlane.go); nil keeps none.
+	lanes *pgCopyLanes
+	// writtenOrders is each server's statement shapes that needed the order
+	// written on the copy (pgshim writtenorder.go); nil: serve makes one,
+	// kept however many times the port is opened again.
+	writtenOrders *pgWrittenOrders
 
 	mu    sync.Mutex
 	bound string
@@ -698,6 +732,12 @@ func (p *pgRouterPort) serve(ctx context.Context) error {
 	if sources == nil {
 		sources = newPGSourceSlots(defaultPGRouterMaxSourceConns)
 	}
+	// The shapes that needed the order written, kept while the port is
+	// opened again, as the budget and the source slots are.
+	orders := p.writtenOrders
+	if orders == nil {
+		orders = &pgWrittenOrders{}
+	}
 	opened, waiting, saidRebind := false, false, false
 	for ctx.Err() == nil {
 		if !p.open() {
@@ -736,7 +776,7 @@ func (p *pgRouterPort) serve(ctx context.Context) error {
 		p.bound, p.stop, p.passwords = ln.Addr().String(), cancel, passwords
 		p.mu.Unlock()
 		slog.Info("PostgreSQL router: the port is open", "listen", ln.Addr().String())
-		err = servePGPortRouted(child, p.srv, ln, p.maxConns, budget, p.tls, sources, p.routes, p.cost)
+		err = servePGPortRouted(child, p.srv, ln, p.maxConns, budget, p.tls, sources, p.routes, p.cost, p.lanes, orders)
 		cancel()
 		p.mu.Lock()
 		p.bound, p.stop, p.passwords = "", nil, nil
@@ -751,6 +791,51 @@ func (p *pgRouterPort) serve(ctx context.Context) error {
 	}
 	return nil
 }
+
+// pgFastLaneLine says, where the router starts, that a worker beyond
+// --workers is kept for short statements (pgrouter_fastlane.go), and what
+// that adds.
+func pgFastLaneLine(workers int) string {
+	return fmt.Sprintf("PostgreSQL router: one worker more than --workers is kept for statements whose plan on the source reads one table and joins nothing, so they do not wait behind a report: the copy runs up to %d statements at once, each with its own threads and memory, and the other statements never more than %d, as many as --workers says.\n", pgCopySlots(workers), workers)
+}
+
+// pgCopySlots is how many statements the copy runs at once for --workers:
+// one more, kept for short statements.
+func pgCopySlots(workers int) int { return workers + 1 }
+
+// defaultPGRouterMaxRows is the PostgreSQL port's row cap (#3286): a report
+// is answered whole up to it, refused past it. The MySQL port's
+// (console.DefaultSQLPortMaxRows, 10,000) refused CH-benCHmark's Q16, about
+// 100,000 rows, on every run, where PostgreSQL alone answers it in seconds.
+// What one answer takes in this process's memory is bounded by its cells
+// (pgCopyMaxCells) and its bytes (sqlsandbox's MaxResultBytes, 64 MB):
+// pgCopyAnswerBytes. BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS (compose's
+// SQL_PORT_MAX_ROWS) still sets both ports' cap when given.
+const defaultPGRouterMaxRows = 200_000
+
+// pgCopyMaxCells and pgCopyCellsFloorRows bound a result by its cells
+// (#3286, sqlsandbox.Session.MaxCells): what it takes in this process's
+// memory, once decoded and written for the wire, follows its cells, about
+// pgCopyCellBytes each beside its text. A result of up to 1,000,000 cells
+// gets every row up to the row cap (CH-benCHmark's Q16, 100,000 rows of 4
+// columns, is 400,000); a wider one is cut, but never under 10,000 rows, what
+// any width had before.
+const (
+	pgCopyMaxCells       = 1_000_000
+	pgCopyCellsFloorRows = 10_000
+	// pgCopyCellBytes is what a cell takes while its answer is decoded and
+	// written for the wire, its text aside (pgshim.CellMemoryBytes, held to
+	// the measure by pgshim's TestCellMemoryCost_3286).
+	pgCopyCellBytes = pgshim.CellMemoryBytes
+)
+
+// pgCopyAnswerBytes is what one statement's answer may take in this process
+// while it is read and sent (pgMemoryPlan.AnswerBytes): its cells, and its
+// text (at most sqlsandbox's MaxResultBytes, 64 MB) up to
+// pgshim.TextCopiesInMemory times at once. About 400 MB. A result under
+// 10,000 rows wider than 100 columns can take more, as any width could
+// before.
+var pgCopyAnswerBytes = int64(pgCopyMaxCells*pgCopyCellBytes) + pgshim.TextCopiesInMemory*sqlsandbox.DefaultLimits().MaxResultBytes
 
 // pgRouterQueryTimeout bounds each statement end to end, a wait for a worker
 // included: the same five minutes as the MySQL port's.
@@ -920,13 +1005,16 @@ func (p *pgSourceSlots) acquire(ctx context.Context) (release func(), ok bool) {
 // servePGPortWith is servePGPortWithin with the bound on connections to the
 // sources (#2771).
 func servePGPortWith(ctx context.Context, srv *console.Server, ln net.Listener, maxConns int, budget *pgshim.ResultBudget, tlsConfig *tls.Config, sources *pgSourceSlots) error {
-	return servePGPortRouted(ctx, srv, ln, maxConns, budget, tlsConfig, sources, nil, nil)
+	return servePGPortRouted(ctx, srv, ln, maxConns, budget, tlsConfig, sources, nil, nil, nil, nil)
 }
 
 // servePGPortRouted is servePGPortWith with the tally of which side answered
-// each statement (#2770), nil counting nothing, and when a statement the copy
-// can answer goes there rather than to the source, nil for pgshim's default.
-func servePGPortRouted(ctx context.Context, srv *console.Server, ln net.Listener, maxConns int, budget *pgshim.ResultBudget, tlsConfig *tls.Config, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy) error {
+// each statement (#2770), nil counting nothing, when a statement the copy
+// can answer goes there rather than to the source, nil for pgshim's default,
+// the copy's lanes (pgrouter_fastlane.go), nil keeping no worker for
+// short statements, and the shapes that needed the order written, nil for
+// the login's own.
+func servePGPortRouted(ctx context.Context, srv *console.Server, ln net.Listener, maxConns int, budget *pgshim.ResultBudget, tlsConfig *tls.Config, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy, lanes *pgCopyLanes, orders *pgWrittenOrders) error {
 	logger := slog.Default()
 	// Accept returns when the listener is closed; the connections end with
 	// ctx (pgshim closes each one's socket), and Serve waits for them.
@@ -938,7 +1026,7 @@ func servePGPortRouted(ctx context.Context, srv *console.Server, ln net.Listener
 	// travel is refused on this wire, so nothing waits on it; the engine
 	// asks for it all the same.
 	gate := shim.NewGate(defaultFlashbackMaxFullTable)
-	return pgshim.Serve(ctx, ln, pgshim.Config{Login: pgPortLogin(srv, pgRouterQueryTimeout, gate, logger, sources, routes, cost), Logger: logger, MaxConns: maxConns, ResultBudget: budget, TLS: tlsConfig})
+	return pgshim.Serve(ctx, ln, pgshim.Config{Login: pgPortLogin(srv, pgRouterQueryTimeout, gate, logger, sources, routes, cost, lanes, orders), Logger: logger, MaxConns: maxConns, ResultBudget: budget, TLS: tlsConfig})
 }
 
 // pgLoginOtherServer is the refusal of a connection opened with the
@@ -978,10 +1066,22 @@ func pgLoginOtherServer(srv *console.Server, user, database, loginServer string)
 // sources bounds the connections to the servers' sources that the logins'
 // connections share (#2771), and routes counts which side answered each of
 // their statements (#2770; nil counts nothing).
-func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, logger *slog.Logger, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy) pgshim.LoginFunc {
+func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, logger *slog.Logger, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy, lanes *pgCopyLanes, orders *pgWrittenOrders) pgshim.LoginFunc {
 	// The side each statement shape of a server was last sent to by its
 	// plan, for all the port's connections to it (#3045).
 	sides := &pgCostSides{}
+	// Each server's statement shapes that ran out of memory on the copy in
+	// its join order and answered in the order written, for all the port's
+	// connections to it (pgshim writtenorder.go).
+	if orders == nil {
+		orders = &pgWrittenOrders{}
+	}
+	// Each server's column statistics for the copy's join check, read from
+	// its source and shared by the port's connections to it.
+	joinStats := &pgJoinStats{}
+	// The refusal last logged per server, so a client that retries is not a
+	// line per attempt.
+	notServedSaid := &sync.Map{}
 	return func(ctx context.Context, user, database string, password *pgshim.Password, drop func()) (*pgshim.Binding, *pgshim.Error) {
 		// Before the passwords are read: a connection opened with an
 		// application login is served only if no login changed since
@@ -1060,6 +1160,25 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			return nil, &pgshim.Error{Code: "0A000", Message: fmt.Sprintf(
 				"server %q is not a PostgreSQL server, and this port serves PostgreSQL servers only; the copy of a MySQL or MariaDB server is read with a MySQL client on the MySQL port", tgt.ID)}
 		}
+		// The port serves a PostgreSQL server only when it can forward
+		// (0.140.0): a connection that reaches the copy alone could get rows
+		// PostgreSQL would not return, with no error. Refused here, before
+		// anything is opened, with the cause and both ways to serve it.
+		// Capture and everything else of the server go on.
+		fwd := srv.PostgresForwardTarget(tgt.ID)
+		if fwd.DSN == "" {
+			why := srv.PGPortRefusal(tgt.ID)
+			if why == "" {
+				// Saved between the two reads: what was read first decides,
+				// and the client reconnects.
+				return nil, &pgshim.Error{Code: "57P03", Message: "the server's forwarding account changed while connecting; reconnect"}
+			}
+			if prev, _ := notServedSaid.Swap(tgt.ID, why); prev != why {
+				logger.Warn("PostgreSQL router: refused a connection to a server the port does not serve", "server", tgt.ID, "reason", why)
+			}
+			return nil, &pgshim.Error{Code: "08004", Message: why}
+		}
+		notServedSaid.Delete(tgt.ID)
 		ages := routes.agesFor(tgt.ID)
 		bound := &pgshim.Binding{Actor: "server:" + tgt.ID, Schema: pgPortSchema, Routed: ages.routed()}
 		// SHOW dbtrail.router_status on this connection (#3021); it reads
@@ -1103,8 +1222,10 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 		// Or as the capture account itself, when the server said yes to that
 		// and has no account of its own (#3054): then every statement passes
 		// the capture gate first (pgshim, capture_gate.go).
-		switch fwd := srv.PostgresForwardTarget(tgt.ID); {
-		case fwd.DSN != "":
+		// Which columns are under a nondeterministic collation (#3111): read
+		// from the source's catalog, never from its rows.
+		collations := pgSourceCollations(fwd.DSN, tgt.ID)
+		{
 			untrack, ok := srv.TrackRoutedConn(tgt.ID, fwd.Gen, drop, nil)
 			if !ok {
 				bound.Close()
@@ -1113,8 +1234,9 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			closers = append(closers, untrack)
 			bound.Forward = &pgshim.Forward{DSN: fwd.DSN, CaptureAccount: fwd.CaptureAccount, Acquire: sources.acquire, Park: sources.park, Limit: sources.limit(), Timeout: timeout,
 				Barred: pgForwardBarred(tgt.ID, tgt.TimeTravelRefusal, routes, logger), Cost: cost, Sides: sides.of(tgt.ID)}
-		case fwd.Refused != "":
-			bound.Forward = &pgshim.Forward{Refused: fwd.Refused}
+			if !fwd.CaptureAccount {
+				bound.Forward.JoinStats = joinStats.of(tgt.ID, fwd.DSN, logger)
+			}
 		}
 		if tgt.SQL == nil {
 			// The connection is made and every statement says why it cannot
@@ -1127,10 +1249,14 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			return bound, nil
 		}
 		copySQL := tgt.SQL
+		bound.WrittenOrders = orders.of(tgt.ID)
 		// A PostgreSQL source's copy answers by PostgreSQL's rules, with its
 		// names resolved where PostgreSQL resolves them, and a column the
 		// statement did not name headed as PostgreSQL heads it (#2803).
 		bound.Answered = copySQL.NoteAnswered
+		// The kind of older data a heavy statement's answer holds, for
+		// /status (#3116).
+		bound.OlderKind = console.PGOlderKind
 		// How far the copy's last answer on this connection reaches, so one
 		// older than what the source already answered it is not given
 		// (#2985): the instant of its tails when every table it read had
@@ -1162,6 +1288,18 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			}
 			return out, err
 		}
+		// A table changed on the source since its snapshot (an ALTER TABLE,
+		// which PostgreSQL does not announce to capture): the source answers
+		// a statement that reads one (copy_shape_differs, #3251). Read from
+		// the source's catalog, never from its rows.
+		bound.SourceShapes = pgPortSourceShapes(fwd.DSN, tgt.ID, sources)
+		// A capture that stopped saving its state while the source kept
+		// writing (#3202): its record of dropped changes is not current, and
+		// the source answers. The index says how old the last save is; the
+		// source is asked where its WAL stands only once that is past the
+		// bound, as the forwarding account, on a connection outside the
+		// pool, never a row of a table.
+		bound.CaptureState = pgPortCaptureState(tgt.ID, tgt.IndexDB, fwd.DSN, logger)
 		// The copy waits for the source's position on a connection the
 		// source answered, then answers (#2985).
 		bound.CopyWait = func(ctx context.Context, lsn uint64) (pgshim.CopyWaitOutcome, string) {
@@ -1174,6 +1312,7 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			}
 			return pgshim.CopyNoWait, why
 		}
+		lane := &pgConnLane{lanes: lanes}
 		bound.Run = func(ctx context.Context, statement string, opts pgshim.RunOptions) (sqlsandbox.Result, error) {
 			if timeout > 0 {
 				var cancel context.CancelFunc
@@ -1186,12 +1325,41 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			if schema == "" {
 				schema = pgPortSchema
 			}
-			sess := sqlsandbox.Session{PostgresRules: true, PostgresNames: true, TimeZone: opts.TimeZone}
-			res, err := copySQL.Run(pgRunContext(ctx, opts), statement, schema, sess)
+			// The source's distinct counts turn the copy's join check on
+			// (pgshim joinstats.go): only where a refused statement can go to
+			// the source, which pgshim decides.
+			// And common_subplan off for every statement of the port
+			// (sqlsandbox.Session.SkipCommonSubplan).
+			// A statement that runs out of memory in the copy's join order is
+			// run once more in the order written before the port is told
+			// (sqlsandbox oomretry.go): the PostgreSQL port's statements only,
+			// not its catalog reads.
+			// And a statement of a shape that needed the order written runs
+			// that way from the start (pgshim writtenorder.go).
+			sess := sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, TimeZone: opts.TimeZone, SkipCommonSubplan: true,
+				RetryOutOfMemoryInWrittenOrder: true, KeepJoinOrder: opts.KeepJoinOrder,
+				// A wide result is cut by its cells (#3286), so what it takes
+				// in this process's memory stays bounded at any row cap.
+				MaxCells: pgCopyMaxCells, CellsFloorRows: pgCopyCellsFloorRows,
+				// The filter an OR implies, beside the OR (orimplied.go):
+				// the same rows, read with the table filtered as it is read.
+				ImpliedInFilters: true}
+			if opts.JoinNDV != nil {
+				sess.JoinNDV = &sqlsandbox.JoinCounts{NDV: opts.JoinNDV}
+				sess.TryConnectedJoinOrder = true
+			}
+			// How far the snapshot files it reads reach (#3125), for an
+			// answer that reads a table without its recent changes.
+			snapshot := pgSnapshotAgeFor(opts)
+			// A long statement first takes its place in the copy's lanes,
+			// so one worker stays for short ones (pgrouter_fastlane.go).
+			res, err := lane.run(ctx, opts, func(ctx context.Context) (sqlsandbox.Result, error) {
+				return copySQL.Run(console.WithPGSnapshotAge(pgRunContext(ctx, opts), snapshot), statement, schema, sess)
+			})
 			if err == nil && !opts.Probe {
 				// How old what it read was, for /status (#2756), kept once
 				// the port says the client got it (bound.Routed).
-				ages.stash(copySQL.LastRunAge())
+				ages.stash(snapshot.Place(copySQL.LastRunAge()))
 			}
 			return res, err
 		}
@@ -1208,6 +1376,16 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			}
 			return copySQL.PGCopyViewNames(ctx)
 		}
+		// Which snapshot the copy reads now, with no worker of the copy:
+		// the catalog a connection keeps is read again when it changes.
+		bound.CatalogStamp = func(ctx context.Context) (string, error) {
+			if timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+			return copySQL.PGCopyStamp(ctx)
+		}
 		bound.Catalog = func(ctx context.Context) ([]pgshim.CatalogTable, error) {
 			if timeout > 0 {
 				var cancel context.CancelFunc
@@ -1215,22 +1393,43 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				defer cancel()
 			}
 			return pgCopyCatalog(ctx, copySQL, func(ctx context.Context, statement string) (sqlsandbox.Result, error) {
-				return copySQL.Run(ctx, statement, pgPortSchema, sqlsandbox.Session{PostgresRules: true, PostgresNames: true})
-			})
+				// Not held to the server's lag limit (#3125): it lists
+				// columns, and the screen cannot send a statement to the
+				// copy, or say why not, without it.
+				return copySQL.Run(console.WithPGCatalogRead(ctx), statement, pgPortSchema, sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, SkipCommonSubplan: true})
+			}, collations)
 		}
 		return bound, nil
 	}
 }
 
 // pgRunContext is the context a statement of the port runs on the copy
-// under: one whose answer the port gives only with its tables' recent
-// changes (opts.NeedTails) is refused before it runs when they are not ready
-// (console.WithPGNeedTails, #3086).
+// under: in fresh mode it is refused before it runs when its tables' recent
+// changes are not ready (opts.NeedTails, console.WithPGNeedTails, #3086), or
+// are older than an earlier answer of the copy on the connection read
+// (opts.NoOlderTails, console.WithPGNoOlderTails, #3116).
+func pgSnapshotAgeFor(opts pgshim.RunOptions) *console.PGSnapshotAge {
+	if opts.Probe {
+		return nil
+	}
+	return &console.PGSnapshotAge{}
+}
+
 func pgRunContext(ctx context.Context, opts pgshim.RunOptions) context.Context {
 	if opts.NeedTails {
-		return console.WithPGNeedTails(ctx)
+		ctx = console.WithPGNeedTails(ctx)
 	}
-	return ctx
+	if opts.NoOlderTails {
+		ctx = console.WithPGNoOlderTails(ctx)
+	}
+	if !opts.Probe {
+		// An answer to the client: never read without its recent changes
+		// with nothing said (#3116).
+		ctx = console.WithPGPortStatement(ctx)
+	}
+	// The char(n) columns the screen took as read without their padding,
+	// checked against the snapshot the statement reads (#3219).
+	return console.WithPGTrimmed(ctx, opts.Trimmed)
 }
 
 // pgCostSides is a port's pgshim.CostSides, one per server: a server's
@@ -1240,6 +1439,19 @@ type pgCostSides struct{ by sync.Map }
 func (p *pgCostSides) of(id string) *pgshim.CostSides {
 	v, _ := p.by.LoadOrStore(id, &pgshim.CostSides{})
 	return v.(*pgshim.CostSides)
+}
+
+// pgWrittenOrders is a port's pgshim.WrittenOrders, one per server: a
+// server's statement shapes are another server's only by name. remember is
+// each one's WrittenOrders.Remember (0 for pgshim's default).
+type pgWrittenOrders struct {
+	remember time.Duration
+	by       sync.Map
+}
+
+func (p *pgWrittenOrders) of(id string) *pgshim.WrittenOrders {
+	v, _ := p.by.LoadOrStore(id, &pgshim.WrittenOrders{Remember: p.remember})
+	return v.(*pgshim.WrittenOrders)
 }
 
 // pgHiddenBarred is why nothing is sent to the source of a server that hides

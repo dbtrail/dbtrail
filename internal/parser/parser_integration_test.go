@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,13 +74,7 @@ func setupBinlog(t *testing.T) (binlogDir, binlogFile, schemaName string, resolv
 
 	// Copy the binlog file from Docker.
 	tmpDir := t.TempDir()
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog),
-	)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	return tmpDir, currentBinlog, sourceName, res
 }
@@ -229,12 +222,7 @@ func TestParseFile_unqualifiedDDLTakesTheSessionDefaultSchema(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog))
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	p := parser.New(tmpDir, nil, parser.Filters{Schemas: map[string]bool{sourceName: true}}, nil)
 	events := make(chan parser.Event, 100)
@@ -334,13 +322,7 @@ func TestParseFiles_multiple(t *testing.T) {
 
 		testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
-		cpCmd := exec.Command("docker", "cp",
-			fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-			filepath.Join(tmpDir, currentBinlog),
-		)
-		if out, err := cpCmd.CombinedOutput(); err != nil {
-			t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-		}
+		testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 		binlogFiles = append(binlogFiles, currentBinlog)
 	}
@@ -467,13 +449,7 @@ func TestParseFile_compressedTransactions(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog),
-	)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	// Vacuity guard: the file must actually contain Transaction_payload
 	// events, or this test would pass without exercising the new code path.
@@ -615,13 +591,7 @@ func TestParseFile_timestampCapturedAsUTC(t *testing.T) {
 	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
 
 	tmpDir := t.TempDir()
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(tmpDir, currentBinlog),
-	)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(tmpDir, currentBinlog))
 
 	// Simulate a bare-metal host running in a non-UTC timezone.
 	orig := time.Local

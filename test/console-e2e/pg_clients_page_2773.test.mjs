@@ -164,7 +164,7 @@ test("the page for PostgreSQL servers", () => {
   const got = draw([pg("shop")]);
   assert.equal(got.title, "PostgreSQL clients");
   assert.equal(got.sub, "Read your copy from a PostgreSQL client, on the PostgreSQL port.");
-  assert.equal(got.docs, "https://dbtrail.com/docs/guides/query-with-a-postgres-client/");
+  assert.equal(got.docs, "https://dbtrail.com/docs/postgresql/connect/");
   // The MySQL router's numbers are about the MySQL port: no panel is handed them.
   assert.equal(got.seen.sqlRT, null);
   assert.equal(got.seen.memRT, null);
@@ -189,7 +189,7 @@ test("the page for PostgreSQL servers", () => {
 test("a list that could not be read, on PostgreSQL servers", () => {
   const got = draw([], { failed: true, lastRead: [pg("shop")] });
   assert.equal(got.title, "PostgreSQL clients");
-  assert.equal(got.docs, "https://dbtrail.com/docs/guides/query-with-a-postgres-client/");
+  assert.equal(got.docs, "https://dbtrail.com/docs/postgresql/connect/");
   assert.ok(got.text.includes("Could not read the list of servers, so this page cannot show how to connect to them."), got.text);
   for (const not of ["mysql -h", "3309", "MySQL", "Engine Routing"]) {
     assert.ok(!got.text.includes(not), "says " + JSON.stringify(not) + ":\n" + got.text);

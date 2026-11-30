@@ -141,7 +141,7 @@ func TestPGChainUpdateCostBench(t *testing.T) {
 			PG:             true, PGCutLSN: lsn, PGDeltaSince: at.Add(-time.Minute),
 		}
 		start := time.Now()
-		prev, why := pgPrevPairOf(ctx, cfg, src, bmeta, cols)
+		prev, why, _ := pgPrevPairOf(ctx, cfg, src, bmeta, cols, pgKeyNames(pkCols))
 		if why != "" {
 			t.Fatalf("update %d: the delta before is not continued: %s", u, why)
 		}

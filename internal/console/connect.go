@@ -152,7 +152,8 @@ func (s *Server) startNewEntry(ctx context.Context, e ServerEntry, created strin
 }
 
 // handleServersCheck serves POST /api/servers/check: check the database as
-// typed and, only if nothing failed, save it and start capturing.
+// typed and, only if nothing failed, save it and start capturing (or, with
+// start false, save it stopped).
 func (s *Server) handleServersCheck(w http.ResponseWriter, r *http.Request) {
 	if s.monitorCtrl == nil {
 		writeJSONError(w, http.StatusForbidden, readOnlyConsoleRefusal)
@@ -215,6 +216,26 @@ func (s *Server) handleServersCheck(w http.ResponseWriter, r *http.Request) {
 	added, created, err := s.persistNewEntry(entry, deriveIndex, base, localCopyOf(req))
 	if err != nil {
 		writeNewServerError(w, newEntryErrStatus(err), err)
+		return
+	}
+	if req.Start != nil && !*req.Start {
+		// Saved with its capture stopped (#3257): nothing is provisioned and
+		// no intent is recorded, so neither a restart nor anything else starts
+		// it; monitor/start does, after the checks again. The server was
+		// added all the same, so the first one turns the port on as always.
+		if !req.NoDraft {
+			if err := s.drafts.Discard(); err != nil {
+				slog.Warn("connect: the server was saved but the saved form could not be removed",
+					"server", added.Name, "error", err.Error())
+			}
+		}
+		dto := s.entryDTO(added)
+		status := s.monitorCtrl.Status(added.ID)
+		slog.Info("connect: server saved with its capture stopped", "server", added.Name, "id", added.ID)
+		writeJSON(w, http.StatusOK, connectCheckResponse{
+			OK: true, Name: added.Name, Doctor: report, Server: &dto, Monitor: &status,
+			Port: s.portOnForNewServer(r, first),
+		})
 		return
 	}
 	res := s.startNewEntry(r.Context(), added, created)

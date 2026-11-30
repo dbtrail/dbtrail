@@ -21,7 +21,7 @@ func TestCrashLoopPolicy_longHealthyRunDoesNotTripTheBreaker(t *testing.T) {
 	start := time.Now()
 
 	// A daemon that streamed for 35 hours, then failed once.
-	delay, looping, giveUp := p.failed(start, start.Add(35*time.Hour))
+	delay, looping, giveUp := p.failed(35*time.Hour, start.Add(35*time.Hour))
 
 	if giveUp {
 		t.Fatalf("gave up on the first failure of a 35h-healthy daemon (looping reported as %s); "+
@@ -46,7 +46,7 @@ func TestCrashLoopPolicy_fastCrashLoopStillGivesUp(t *testing.T) {
 	for i := 0; i < 100000; i++ {
 		started := now
 		now = now.Add(time.Second) // the run
-		delay, looping, giveUp := p.failed(started, now)
+		delay, looping, giveUp := p.failed(now.Sub(started), now)
 		if giveUp {
 			if looping < monitorGiveUpAfter {
 				t.Fatalf("gave up after only %s of looping, before the %s threshold", looping, monitorGiveUpAfter)
@@ -69,7 +69,7 @@ func TestCrashLoopPolicy_backoffNeverGoesNonPositive(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		started := now
 		now = now.Add(time.Millisecond)
-		delay, _, giveUp := p.failed(started, now)
+		delay, _, giveUp := p.failed(now.Sub(started), now)
 		if giveUp {
 			// Re-arm: this test is about the delay, not the breaker.
 			p = crashLoopPolicy{}

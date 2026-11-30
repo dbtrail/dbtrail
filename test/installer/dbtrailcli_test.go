@@ -423,7 +423,7 @@ func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.
 			for _, s := range []string{
 				"dbtrail server add --help shows the SQL",
 				"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <db> --publication <name>\nIt then asks once whether the PostgreSQL port may forward with that user, read-only and only to the copy's tables (Enter is yes).\n",
-				"https://www.dbtrail.com/docs/postgres/",
+				"https://www.dbtrail.com/docs/postgresql/quickstart/",
 				"SELECT on your tables",
 				`sudo ln -s "` + r.dir + `/dbtrail" /usr/local/bin/dbtrail`,
 				"ssh -L " + port + ":127.0.0.1:" + port + " <user>@",
@@ -432,9 +432,57 @@ func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.
 					t.Errorf("the end text lacks %q:\n%s", s, r.out)
 				}
 			}
-			// The steps come first, then the terminal, then PostgreSQL.
+			// The steps come first, then the browser, then PostgreSQL.
 			if i, j := strings.Index(r.out, "5. Heavy query."), strings.Index(r.out, "--flavor postgres"); i < 0 || j < i {
 				t.Errorf("PostgreSQL is not after the five steps:\n%s", r.out)
+			}
+		})
+	}
+}
+
+// With the dbtrail command, the end text's steps are its commands, to copy
+// and paste with no browser, and the web interface comes after them as the
+// other way. On both doors: steps 1 to 5 are commands, then "Prefer a
+// browser?" with the sign-in and the tunnel, and no web-interface step.
+func TestInstaller_terminalStepsComeFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     []string
+		connect string
+	}{
+		{"mysql", nil, "/dbtrail server add -h <host> -u dbtrail -p"},
+		{"postgres", []string{"DBTRAIL_FOR=postgres"}, "/dbtrail server add --flavor postgres -h <host>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := install(t, tc.env...)
+			if r.failed {
+				t.Fatalf("install failed:\n%s", r.out)
+			}
+			order := []string{
+				"Next steps, from this terminal.",
+				"2. Connect.",
+				tc.connect,
+				"3. First copy.",
+				"/dbtrail snapshot run <name>",
+				"4. ",
+				"/dbtrail port status",
+				"5. Heavy ",
+				"Prefer a browser?",
+				"create a username and password",
+				"ssh -L 8090:127.0.0.1:8090 <user>@",
+			}
+			at := 0
+			for _, s := range order {
+				i := strings.Index(r.out[at:], s)
+				if i < 0 {
+					t.Fatalf("after %q the end text lacks %q, in this order: %q\n%s", r.out[max(0, at-40):at], s, order, r.out)
+				}
+				at += i + len(s)
+			}
+			for _, gone := range []string{"1. Sign in.", "On Snapshots, press", "On Settings,", "Or from this terminal"} {
+				if strings.Contains(r.out, gone) {
+					t.Errorf("with the command, the end text still has the web interface's step %q:\n%s", gone, r.out)
+				}
 			}
 		})
 	}
@@ -454,7 +502,10 @@ func TestInstaller_withoutTheDbtrailCommandStillInstalls(t *testing.T) {
 	if strings.Contains(r.out, "/dbtrail server add") || strings.Contains(r.out, "./dbtrail user") || strings.Contains(r.out, "ln -s") {
 		t.Errorf("the end text shows commands that are not there:\n%s", r.out)
 	}
-	if !strings.Contains(r.out, "https://www.dbtrail.com/docs/postgres/") {
+	if strings.Contains(r.out, "Prefer a browser?") || !strings.Contains(r.out, "1. Sign in.") {
+		t.Errorf("without the command, the steps are not the web interface's:\n%s", r.out)
+	}
+	if !strings.Contains(r.out, "https://www.dbtrail.com/docs/postgresql/quickstart/") {
 		t.Errorf("without the command, the end text no longer names the PostgreSQL page:\n%s", r.out)
 	}
 	if !strings.Contains(r.out, "bintrail-console user set-password") {

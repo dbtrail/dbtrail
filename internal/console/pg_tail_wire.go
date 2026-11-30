@@ -74,6 +74,7 @@ func (s *Server) tailKeeperForPG(id string, b *bundle) *tailKeeper {
 	src.copyBytes = pgTailBudgetFromEnv().Bytes
 	k := newTailKeeper(src, os.TempDir(), pgTailBudgetFromEnv(), tailKeepOld, tailIdle)
 	k.pub.auto = true
+	k.roomIdle = pgTailRoomIdle
 	if s.tails.by == nil {
 		s.tails.by = map[string]*tailKeeper{}
 	}
@@ -165,6 +166,15 @@ func (q *SQLOnCopy) LastRunAge() CopyRunAge {
 // under reports), with the memory bound less than a third used. A table over
 // either bound has no fresh mode until its next snapshot.
 const pgTailDefaultMaxKeys = 2_000_000
+
+// pgTailRoomIdle is how long no statement asked for a PostgreSQL table's
+// tail before another table's may take its room in the bytes budget
+// (#3344): one snapshot interval of the default schedule. On a long AWS run a
+// report workload over one set of tables held 1199 of the 1200 MiB for the
+// whole of tailIdle (30 minutes) after it ended, and the next workload's only
+// table had no tail for those 20 minutes: its heavy statements went to the
+// source in fresh mode. A tail read within it keeps its room.
+const pgTailRoomIdle = 5 * time.Minute
 
 // pgTailBudgetFromEnv is tailBudgetFromEnv for a PostgreSQL server's tails.
 var pgTailBudgetFromEnv = sync.OnceValue(func() tailBudget {

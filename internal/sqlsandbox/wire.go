@@ -42,10 +42,24 @@ type wireJob struct {
 	// PostgresRules: see Session.PostgresRules.
 	PostgresRules bool `json:"postgres_rules,omitempty"`
 	// PostgresNames: see Session.PostgresNames.
-	PostgresNames bool   `json:"postgres_names,omitempty"`
-	Threads       int    `json:"threads"`
-	MemoryLimit   string `json:"memory_limit"`
-	MaxRows       int    `json:"max_rows"`
+	PostgresNames bool `json:"postgres_names,omitempty"`
+	// MaxCells, CellsFloorRows: see Session.MaxCells.
+	MaxCells       int `json:"max_cells,omitempty"`
+	CellsFloorRows int `json:"cells_floor_rows,omitempty"`
+	// SkipCommonSubplan: see Session.SkipCommonSubplan.
+	SkipCommonSubplan bool `json:"skip_common_subplan,omitempty"`
+	// JoinNDV: see Session.JoinNDV. Nil: no join check.
+	JoinNDV map[string]float64 `json:"join_ndv,omitempty"`
+	// TryConnectedJoinOrder: see Session.TryConnectedJoinOrder.
+	TryConnectedJoinOrder bool `json:"try_connected_join_order,omitempty"`
+	// JoinOrderByShape: see Session.JoinOrderByShape.
+	JoinOrderByShape bool `json:"join_order_by_shape,omitempty"`
+	// ImpliedInFilters: see Session.ImpliedInFilters.
+	ImpliedInFilters bool `json:"implied_in_filters,omitempty"`
+	// The worker's caps.
+	Threads     int    `json:"threads"`
+	MemoryLimit string `json:"memory_limit"`
+	MaxRows     int    `json:"max_rows"`
 	// MaxResultBytes is counted by the worker as it collects rows, so it
 	// stops before building a result the parent would refuse anyway.
 	MaxResultBytes int64 `json:"max_result_bytes"`
@@ -88,6 +102,8 @@ type wireResult struct {
 	Rows           [][]any  `json:"rows,omitempty"`
 	Truncated      bool     `json:"truncated"`
 	TruncatedCells int      `json:"truncated_cells"`
+	// CutByCells: see Result.CutByCells.
+	CutByCells bool `json:"cut_by_cells,omitempty"`
 	// Spooled: the rows are in the job's SpoolDir, SpoolRows of them, not in
 	// Rows.
 	Spooled   bool  `json:"spooled,omitempty"`
@@ -98,6 +114,47 @@ type wireResult struct {
 	LockdownNS int64      `json:"lockdown_ns,omitempty"`
 	ViewsNS    int64      `json:"views_ns,omitempty"`
 	Error      *wireError `json:"error,omitempty"`
+	// JoinOrder is joinOrderWritten when the join check ran the statement
+	// in the order written, joinOrderConnected when it ran it in the order
+	// written of a connected order of its tables (JoinOrderTables, the
+	// names that qualify them, joinconnected.go), "" otherwise;
+	// JoinCheckSkipped why the check could not be made, when it could not
+	// (joinguard.go).
+	JoinOrder        string `json:"join_order,omitempty"`
+	JoinOrderTables  string `json:"join_order_tables,omitempty"`
+	JoinCheckSkipped string `json:"join_check_skipped,omitempty"`
+	// ConnectedOrderNote is why the join check tried a connected order
+	// (TryConnectedJoinOrder) for a statement it refused and did not use
+	// it; ConnectedOrderFailed when that is a step that did not work, not
+	// a statement of another shape.
+	ConnectedOrderNote   string `json:"connected_order_note,omitempty"`
+	ConnectedOrderFailed bool   `json:"connected_order_failed,omitempty"`
+	// JoinOrderByShape is the order the join order by shape
+	// (Session.JoinOrderByShape, shapeorder.go) ran an answered statement
+	// in: JoinOrderByShapeWritten, or JoinOrderByShapeConnected with its
+	// tables in JoinOrderTables; JoinOrderByShapeFailed when picking it
+	// failed on an error, and "" when the shape does not apply, both run in
+	// the copy's own order with JoinOrderByShapeNote saying why. The note
+	// never holds the engine's text of a step that read the statement or
+	// its tables.
+	JoinOrderByShape     string `json:"join_order_by_shape,omitempty"`
+	JoinOrderByShapeNote string `json:"join_order_by_shape_note,omitempty"`
+	// ImpliedInFilters is how many filters Session.ImpliedInFilters added
+	// to the text that ran (orimplied.go); ImpliedInFiltersNote why it ran
+	// as it was when a step of adding them did not work, a fixed text that
+	// holds nothing of the statement.
+	ImpliedInFilters     int    `json:"implied_in_filters,omitempty"`
+	ImpliedInFiltersNote string `json:"implied_in_filters_note,omitempty"`
+	// SemijoinFilters is how many filters a join with a filtered small
+	// table implies were added to the text that ran (semijoin.go), under
+	// the join check with Session.ImpliedInFilters; SemijoinFiltersNote why
+	// it ran as it was when a step of adding them did not work, a fixed
+	// text that holds nothing of the statement.
+	SemijoinFilters     int    `json:"semijoin_filters,omitempty"`
+	SemijoinFiltersNote string `json:"semijoin_filters_note,omitempty"`
+	// SemijoinFiltersLeftOut: the filters were made and left out, because
+	// the join check found the plan with them dangerous (logged at debug).
+	SemijoinFiltersLeftOut string `json:"semijoin_filters_left_out,omitempty"`
 	// ResidentBytes is the memory the worker holds after the statement, its
 	// DuckDB closed; 0 where the platform does not say. Sent by a worker that
 	// stays for another job (wireJob.More).
@@ -116,4 +173,7 @@ const (
 	errSession  = "session"   // the worker could not prepare its locked session
 	errTooLarge = "too_large" // the result passed MaxResultBytes while collecting
 	errSpool    = "spool"     // the result file could not be written
+	// errJoinTooBig: the join check refused the statement before it ran
+	// (joinguard.go); nothing ran.
+	errJoinTooBig = "join_too_big"
 )

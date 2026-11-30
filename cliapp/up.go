@@ -76,7 +76,7 @@ func init() {
 	upCmd.Flags().StringVar(&upTables, "tables", "", "Comma-separated tables to index (default: all)")
 	upCmd.Flags().IntVar(&upBatchSize, "batch-size", 1000, indexer.BatchSizeHelp())
 	upCmd.Flags().DurationVar(&indexer.WriteTimeout, "write-timeout", indexer.DefaultWriteTimeout, "Deadline for each index write (batch INSERT, checkpoint, digest lookup). A mid-statement network stall surfaces as an error within this window instead of freezing the daemon on kernel TCP retransmission (~13-16 min). Raise for very large batches over a slow link")
-	upCmd.Flags().DurationVar(&streamrun.ResumeCleanupWait, "cleanup-wait-timeout", streamrun.DefaultResumeCleanupWait, "How long a start waits for a resume cleanup that a previous run left executing on the index, before it fails and names it. A second cleanup sent while the first still runs only fails on its locks. 0 starts the cleanup without looking")
+	upCmd.Flags().DurationVar(&streamrun.ResumeCleanupWait, "cleanup-wait-timeout", streamrun.DefaultResumeCleanupWait, "How long, in total, a start waits for writes a previous run left executing on the index (its resume cleanup, a batch INSERT or a checkpoint write), before it reads the saved checkpoint and before its own cleanup; past it the start fails and names the connection. 0 starts without looking, which also turns off the protection against rows indexed twice or lost when such a write lands late")
 	upCmd.Flags().IntVar(&upCheckpoint, "checkpoint", 10, "Checkpoint interval in seconds")
 	upCmd.Flags().StringVar(&upMetricsAddr, "metrics-addr", "", "Address to expose Prometheus metrics (e.g. :9090); empty = disabled")
 	upCmd.Flags().IntVar(&upPartitions, "partitions", 48, "Hourly partitions to create on first init")
@@ -158,8 +158,9 @@ func runUp(cmd *cobra.Command, args []string) error {
 // would silently change what blocks `up` or swallow the disk-full signal.
 //
 // A missing primary key or a table not on InnoDB is fatal like any FAIL: it
-// fails only while the first snapshot is pending (#1766), when the stream
-// would refuse on the same finding a moment later.
+// fails only while the first snapshot is pending and no table in scope is
+// left to capture (#3369), when the stream would refuse a moment later.
+// Otherwise it is a warning, and capture starts for the other tables.
 func upPreflightOutcome(r *doctor.Report) (fatal error, warnCapacity bool) {
 	if err := r.ErrExcluding(doctor.CapacityCheckName); err != nil {
 		return err, false

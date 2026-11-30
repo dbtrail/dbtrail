@@ -5,7 +5,6 @@ package e2e_test
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,13 +93,7 @@ func TestEndToEnd_fullPipeline(t *testing.T) {
 		t.Fatalf("failed to create binlog dir: %v", err)
 	}
 
-	cpCmd := exec.Command("docker", "cp",
-		fmt.Sprintf("bintrail-test-mysql:/var/lib/mysql/%s", currentBinlog),
-		filepath.Join(binlogDir, currentBinlog),
-	)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		t.Fatalf("docker cp %s failed: %v\n%s", currentBinlog, err, out)
-	}
+	testutil.CopyContainerDataFile(t, "bintrail-test-mysql", currentBinlog, filepath.Join(binlogDir, currentBinlog))
 
 	// ── 8. bintrail index (only the specific binlog file) ────────────────
 	run(t, binPath, coverDir, "index",

@@ -948,8 +948,12 @@ func sqlWithMemoryHint(err error, memory string) error {
 	if !errors.As(err, &qerr) || !strings.Contains(qerr.Message, "Out of Memory Error") {
 		return err
 	}
-	return &sqlsandbox.QueryError{Message: qerr.Message + " SQL on the copy runs with " + sqlMemoryWords(memory) + " of memory on the host that captures changes, " +
-		"for quick looks. For heavier reads use your own DuckDB (the web interface has the file for it: Snapshots, Download, Use it where it lives)."}
+	// A copy, so what the sandbox says of the error beside its text (its
+	// retry in the order written) reaches the PostgreSQL port.
+	hinted := *qerr
+	hinted.Message = qerr.Message + " SQL on the copy runs with " + sqlMemoryWords(memory) + " of memory on the host that captures changes, " +
+		"for quick looks. For heavier reads use your own DuckDB (the web interface has the file for it: Snapshots, Download, Use it where it lives)."
+	return &hinted
 }
 
 // sqlOutcome is a statement that ran.
@@ -1317,6 +1321,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	// printNote is the warning the MySQL port without routing sends with
 	// the answer (sqlFixedPrintNote, #2829); "" when none.
 	var printNote string
+	// waived is the first refusal an expensive routed statement was let past
+	// (sqlsandbox.Session.HeavyOnCopy), "" when none.
+	var waived string
 	// freshNote says a fresh-mode answer came from the snapshot alone, and
 	// why (statementTailsFresh); "" when it did not.
 	var freshNote string
@@ -1363,6 +1370,20 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			narrowed := in
 			narrowed.OnlyViews = sqlWantedViews(in, refs)
 			textDecline := ""
+			waived = ""
+			// relaxed says whether a refusal over how the copy computes or
+			// prints a value is let past (sqlsandbox.Session.HeavyOnCopy),
+			// noting the first; otherwise it is the statement's refusal.
+			relaxed := func(msg string) bool {
+				if !sess.HeavyOnCopy {
+					viewsRefusal = &sqlStarRefusal{msg}
+					return false
+				}
+				if waived == "" {
+					waived = msg
+				}
+				return true
+			}
 			if sess.UnchangedWithin > 0 {
 				// Before anything else: a statement that is not vouched for
 				// is MySQL's, whatever its stars or its zone.
@@ -1391,6 +1412,15 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 				return "", viewsRefusal
 			}
+			// The char(n) columns the PostgreSQL port took as read without
+			// their padding are so in the snapshot this statement reads
+			// (pg_trimmed.go). Before anything heavier: the source answers.
+			if names := pgTrimmed(ctx); len(names) > 0 {
+				if why := pgTrimmedMoved(names, readTables); why != "" {
+					viewsRefusal = &sqlChangedRefusal{why}
+					return "", viewsRefusal
+				}
+			}
 			// Not over a statement whose tables the parse could not tell: it
 			// would build a tail for every table of the copy. Which tables
 			// get a tail is not which views are installed (#3043): see
@@ -1400,6 +1430,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			switch {
 			case tails != nil && tailsKnown:
 				tailsStart := time.Now()
+				tails.waitUpdateOver(ctx, tailTables, s.sqlLimits.Timeout/2, s.freshWaitWillAct(ctx, b, tails, tailTables))
 				waited := func(bool) {}
 				if id, ok := tailsFor(ctx); ok {
 					// Fresh mode's wait for the source (#2645), off unless
@@ -1413,8 +1444,10 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 					// An earlier answer of the copy on this connection read
 					// the index further than these tails do. Under routing
 					// MySQL answers; on a connection that does not route these
-					// tails do (still newer than the snapshot), saying so.
-					if sess.StrictStar {
+					// tails do (still newer than the snapshot), saying so. A
+					// PostgreSQL statement the port marked is refused as a
+					// routed one (pgNoOlderTails, #3116).
+					if sess.StrictStar || pgNoOlderTails(ctx) {
 						missing = "the copy's newest version is older than an earlier answer of the copy on this connection"
 					} else {
 						olderNote = "Answered from captured changes older than an earlier answer of the copy on this connection: the copy's newest version is behind it."
@@ -1423,6 +1456,11 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				parent.Tails += time.Since(tailsStart)
 				parent.TailsRan = true
 				allTailed = tailsSayTheInstant(statement, allTailed)
+			}
+			if missing == "" && tails != nil && pgPortStatement(ctx) {
+				// The PostgreSQL port's statement read without tails for
+				// no reason a client is told (#3116): one now.
+				missing = pgTailsUnsaid(tailsKnown, tailTables, readTables, allTailed, statement)
 			}
 			if missing != "" {
 				if ctx.Err() != nil {
@@ -1449,7 +1487,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			// none of the copy's tables (the change log, a probe) is not held
 			// to it.
 			if lim, ok := behindLimitFrom(ctx); ok && len(readTables) > 0 {
-				behind, why := s.statementBehind(ctx, b, lim.id, in, readTables, tailThrough, tailThroughID, allTailed)
+				behind, why := s.statementBehindFor(ctx, b, lim.id, in, readTables, tailThrough, tailThroughID, allTailed)
 				if why != "" || behind > lim.limit {
 					viewsRefusal = &sqlBehindRefusal{behind: behind, limit: lim.limit, unknown: why}
 					if ctx.Err() != nil {
@@ -1487,41 +1525,47 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				// is not what MySQL returns, a caller that asked for MySQL's
 				// answer gets a refusal and sends the statement there (#2111).
 				if msg := sqlStrictRefusalFor(in, narrowed, refs, statement, sess.Types); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+					// An expensive statement is let past what is only how the
+					// copy computes, never past what changes which table,
+					// columns or names it reads (sqlStrictHeavyRefusalFor).
+					if !sess.HeavyOnCopy {
+						viewsRefusal = &sqlStarRefusal{msg}
+						return "", viewsRefusal
+					}
+					if hard := sqlStrictHeavyRefusalFor(in, narrowed, refs, statement, sess.Types); hard != "" {
+						viewsRefusal = &sqlStarRefusal{hard}
+						return "", viewsRefusal
+					}
+					relaxed(msg)
+				}
+				if msg := sqlUnixTimeRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
-				if msg := sqlUnixTimeRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+				if msg := sqlNowRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
-				if msg := sqlNowRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+				if msg := sqlDateFunctionRefusalFor(narrowed, statement, sess.Types); msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
-				if msg := sqlDateFunctionRefusalFor(narrowed, statement, sess.Types); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+				if msg := sqlDateSubRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
-				if msg := sqlDateSubRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+				if msg := sqlTimestampDiffRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
-				if msg := sqlTimestampDiffRefusalFor(narrowed, statement, sess.Types, sess.TimeZone); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
-					return "", viewsRefusal
-				}
-				if msg := sqlAvgRefusalFor(narrowed, statement, sess.Types); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+				if msg := sqlAvgRefusalFor(narrowed, statement, sess.Types); msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
 				// The text the statement compares (#2533): refused here
 				// when no value could make the copy's answer MySQL's,
 				// guarded at the end of the script when the values decide.
 				msg, guards := sqlTextCheck(narrowed, refs)
-				if msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+				if msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
+				// The guards run for an expensive statement too: they cost a
+				// scan, and an answer they let through is MySQL's, which
+				// heavy_on_copy must not count as one that may differ.
 				textDecline = sqlTextDeclineSQL(guards)
 			}
 			// What the MySQL port sends is read as MySQL's text (#2829).
@@ -1531,8 +1575,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			printNote = ""
 			switch {
 			case sess.StrictStar:
-				if msg := sqlFixedPrintRefusalFor(narrowed, statement); msg != "" {
-					viewsRefusal = &sqlStarRefusal{msg}
+				if msg := sqlFixedPrintRefusalFor(narrowed, statement); msg != "" && !relaxed(msg) {
 					return "", viewsRefusal
 				}
 			case sess.MySQLText:
@@ -1566,6 +1609,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			// render no view.
 			markReadTableDeadRows(narrowed.Baselines, readTables)
 			dateScales = sqlDateScales(narrowed, refs, sess.StrictStar, sess.MySQLClock)
+			if sess.TrimPadded {
+				narrowed.Baselines = views.WithPaddingTrimmed(narrowed.Baselines)
+			}
 			viewsSQL = views.Generate(narrowed) + sqlUsedSchema(in, narrowed.OnlyViews, schema) + textDecline
 			return viewsSQL, nil
 		},
@@ -1599,7 +1645,10 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			}
 		}
 		if in.Hidden != nil && qerr != nil && sqlHiddenNameMissing.MatchString(qerr.Message) {
-			return sqlOutcome{}, &sqlsandbox.QueryError{Message: qerr.Message + sqlHiddenHint}
+			// A copy, so what the sandbox says beside the text is kept.
+			hinted := *qerr
+			hinted.Message = qerr.Message + sqlHiddenHint
+			return sqlOutcome{}, &hinted
 		}
 		return sqlOutcome{}, sqlWithMemoryHint(err, memory)
 	}
@@ -1618,7 +1667,11 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 		observe.ObserveSQLStatementPhase(phase, d)
 	}
 	readFrom, readFromOK := copyReadFrom(in, readTables)
+	if !allTailed || tailThrough.IsZero() {
+		s.notePGSnapshotThrough(ctx, b, readTables)
+	}
 	res.DateScales = dateScales
+	res.Waived = waived
 	return sqlOutcome{Result: res, CopyUpdatedAt: copyUpdatedAt, Phases: parent,
 		ReadFrom: readFrom, ReadFromOK: readFromOK, TailThrough: tailThrough, TailThroughID: tailThroughID, AllTailed: allTailed,
 		ReadCopyTables: len(readTables) > 0, PrintNote: printNote, OlderCopyNote: freshNote}, nil
@@ -1836,6 +1889,27 @@ func sqlStrictRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, stateme
 	}
 	return sqlWordsRefusalFor(narrowed, types)
 }
+
+// sqlStrictHeavyRefusalFor is the part of sqlStrictRefusalFor an expensive
+// routed statement is still held to (sqlsandbox.Session.HeavyOnCopy): what
+// changes which table it reads (a twin by letter case), which columns a
+// star returns, what a name it writes means on the copy, and a name the
+// copy would read as a type. Each is another question on the copy, not
+// another computation of the same one.
+func sqlStrictHeavyRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, statement string, types sqlsandbox.ColumnTypes) string {
+	if table, twin := narrowed.SelectedCaseTwin(); table != "" {
+		return fmt.Sprintf("the copy does not answer this statement: %s and %s differ only by letter case, "+
+			"which the copy does not tell apart, so it could read the other table", table, twin)
+	}
+	if msg := sqlStarRefusalFor(in, narrowed, refs); msg != "" {
+		return msg
+	}
+	if msg := sqlNamesRefusalFor(narrowed, statement); msg != "" {
+		return msg
+	}
+	return sqlWordsRefusalFor(narrowed, types)
+}
+
 
 // ilikeWord is ILIKE as a word, wherever it is in the statement, a quoted
 // name glued to it included ("code"ILIKE, which is how the copy is sent

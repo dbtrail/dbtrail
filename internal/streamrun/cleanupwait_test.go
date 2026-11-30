@@ -476,7 +476,7 @@ func TestOneLooksBeforeEveryCleanup(t *testing.T) {
 			continue
 		}
 		starts++
-		if i < 3 || !strings.Contains(lines[i-3], "awaitEarlierCleanup(ctx, indexDB, cfg.Hooks); stopped || err != nil {") ||
+		if i < 3 || !strings.Contains(lines[i-3], "looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {") ||
 			strings.TrimSpace(lines[i-2]) != "return err" || strings.TrimSpace(lines[i-1]) != "}" {
 			t.Errorf("streamrun.go:%d starts the resume cleanup without looking for an earlier one first", i+1)
 		}

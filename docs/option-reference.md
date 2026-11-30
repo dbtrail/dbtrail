@@ -292,6 +292,15 @@ When watch refreshes a snapshot and a table had no changes, the new snapshot reu
 - Environment variable: `BINTRAIL_BASELINE_CARRY_FORWARD_UNCHANGED`
 - Read by: watch.
 
+### `baseline-reread-refused-tables`
+
+When a scheduled snapshot update is refused for tables changed by a statement that leaves no row changes to apply (a TRUNCATE, a table dropped and created again, a change of its columns), watch reads only those tables again from the source and brings every table to one point, instead of reading the whole server. A table refused again before an update goes through, and a read that ends without a snapshot, take the full read as before, at most once a day, except a read that ran out of disk space, since a full read needs that space too. Set false to always take the full read.
+
+- Default: on.
+- Example: `baseline-reread-refused-tables = false`
+- Environment variable: `BINTRAIL_BASELINE_REREAD_REFUSED_TABLES`
+- Read by: watch.
+
 ### `key-index`
 
 During a snapshot refresh that writes table deltas, finds the changed rows through a small key index file kept beside each table (&lt;table&gt;.keyidx), building it when missing, instead of scanning the whole table file. 0, false, no or off turns it off: every refresh scans the file and no key index is built.
@@ -309,6 +318,15 @@ For PostgreSQL servers only: when a snapshot is updated, a changed table keeps i
 - Example: `pg-table-deltas = off`
 - Environment variable: `BINTRAIL_PG_TABLE_DELTAS`
 - Read by: watch (PostgreSQL servers).
+
+### `pg-typed-copy`
+
+For PostgreSQL servers only: a snapshot stores whole number, oid, date, uuid, boolean, timestamp, timestamptz and time columns, and numeric columns of up to 38 digits with a scale below their precision, as their type instead of as text, which makes reports on the copy faster and the files smaller. Of the primary key, only `smallint`, `integer` and `bigint` columns are stored as their type; its other columns, and every column of a table without a primary key, stay text. DBTrail 0.154.1 and earlier refuse a file that stores a key column as its type, with a message to update or take a new snapshot; they never read the key as text. Going back to one of them leaves every table whose key has a smallint, integer or bigint column unreadable there until a new snapshot is taken by it, not only the tables that stored other columns typed. Every reader of this version reads both kinds of file, mixed in one snapshot; a views file that follows later snapshots must be written again by this version. 0, false, no or off turns it off: every column is stored as text, as before.
+
+- Default: on.
+- Example: `pg-typed-copy = off`
+- Environment variable: `BINTRAIL_PG_TYPED_COPY`
+- Read by: watch, bintrail-pg baseline (PostgreSQL servers).
 
 ### `s3-bucket`
 
@@ -856,11 +874,20 @@ Address where the router exposes Prometheus metrics and /status (its numbers as 
 - Environment variable: `BINTRAIL_ROUTER_METRICS_ADDR`
 - Read by: router.
 
+### `router-console-url`
+
+Address of the web interface (bintrail-console watch), such as http://127.0.0.1:8090. Given it, the web console's login may log in to the MySQL port, over an encrypted connection, to run replication statements (CHANGE REPLICATION SOURCE TO, START REPLICA, ...), also while the port is turned off; the router checks that password with the web interface. Give an address on the same machine, on a private network, or https: the password travels there.
+
+- Default: none: no login may run replication statements on the port.
+- Example: `router-console-url = http://127.0.0.1:8090`
+- Environment variable: `BINTRAIL_ROUTER_CONSOLE_URL`
+- Read by: router.
+
 ### `router-concurrency`
 
-How many statements run on the copy at the same time, 1 to 64 (similar to innodb_thread_concurrency). Empty or 0 lets the router work it out from the cores and memory it may use, one statement per two cores; the rest wait their turn.
+How many statements run on the copy at the same time, 1 to 64 (similar to innodb_thread_concurrency). Empty or 0 lets the router work it out from the vCPUs and memory it may use, one statement per two vCPUs; the rest wait their turn.
 
-- Default: worked out from the machine (one statement per two cores, limited by memory).
+- Default: worked out from the machine (one statement per two vCPUs, limited by memory).
 - Example: `router-concurrency = 8`
 - Environment variable: `BINTRAIL_ROUTER_CONCURRENCY`
 - Read by: router.
@@ -896,7 +923,7 @@ When true, the router keeps a table of every statement shape each side answered 
 
 Certificate file (PEM, with its chain after it if any) the MySQL port offers to clients that ask for encryption, so they can verify it (ssl-mode VERIFY_CA or VERIFY_IDENTITY). Must be set together with router-tls-key; read only when the router starts.
 
-- Default: none: clients that ask for encryption get a certificate made up at start that they cannot verify.
+- Default: none: the port serves the certificate DBTrail made for it, the same across restarts (bintrail-console port cert prints it for clients to check).
 - Example: `router-tls-cert = /etc/dbtrail/tls/router.crt`
 - Environment variable: `BINTRAIL_ROUTER_TLS_CERT`
 - Read by: router.
@@ -950,9 +977,9 @@ How many statements the PostgreSQL router runs on the copy at the same time, 1 t
 
 ### `pg-router-threads`
 
-How many CPU threads each statement on the copy may use in the PostgreSQL router, 1 to 16.
+How many CPU threads each statement on the copy may use in the PostgreSQL router, 1 to 16, or auto. auto shares the vCPUs the router may use (a container's CPU limit included) among the workers, rounded up, and the one kept for short statements gets as many: 2 each on 8 vCPUs with 4 workers, 4 with 2. A number is used exactly as it is.
 
-- Default: 2.
+- Default: auto.
 - Example: `pg-router-threads = 4`
 - Environment variable: `BINTRAIL_PG_ROUTER_THREADS`
 - Read by: pg-router.
@@ -1024,9 +1051,9 @@ When true, the PostgreSQL router keeps a row per statement shape and side in /st
 
 ### `console-sql-port-max-rows`
 
-The most rows one statement on the SQL port may return. A result with more rows is refused with an error (1104 on the MySQL port), never silently cut. It does not change the SQL page of the web interface, which shows 1,000 rows.
+The most rows one statement on the SQL port may return. A result with more rows is refused with an error (1104 on the MySQL port, 54000 on the PostgreSQL port), never silently cut. It does not change the SQL page of the web interface, which shows 1,000 rows. The PostgreSQL port also refuses a result past 1,000,000 cells (rows times columns), never under 10,000 rows.
 
-- Default: 10000.
+- Default: 10000 for router, 200000 for pg-router.
 - Example: `console-sql-port-max-rows = 50000`
 - Environment variable: `BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS`
 - Read by: router, pg-router.
@@ -1066,6 +1093,15 @@ Forces one mode for every server on the SQL ports. on (or fresh, true, 1, yes) p
 - Example: `sql-tails = fast`
 - Environment variable: `BINTRAIL_SQL_TAILS`
 - Read by: router, pg-router.
+
+### `sql-worker-nice`
+
+How many steps below its own process each statement on the copy runs on the CPU, 0 to 19 (Linux nice values). While the machine has idle cores nothing changes; when the copy's statements fill every core, the work next to them comes first: statements the router passes to the source, and capture in watch. off or 0 runs the statements at the same priority as the process. Lowering needs no privilege, in a container too.
+
+- Default: 10.
+- Example: `sql-worker-nice = off`
+- Environment variable: `BINTRAIL_SQL_WORKER_NICE`
+- Read by: watch, serve, router, pg-router.
 
 ### `sql-fresh-wait`
 

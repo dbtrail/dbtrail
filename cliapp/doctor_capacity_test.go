@@ -63,9 +63,9 @@ func TestUpPreflightOutcome(t *testing.T) {
 		t.Error("a non-advisory FAIL must block boot regardless of the capacity check")
 	}
 
-	// A missing primary key refuses `up` (#1766): it fails only while the
-	// first snapshot is pending, when the stream would refuse a moment later
-	// anyway.
+	// A missing-key FAIL refuses `up`: doctor grades it FAIL only while the
+	// first snapshot is pending and no table is left to capture (#3369), when
+	// the stream would refuse a moment later anyway.
 	pk := &doctor.Report{
 		Checks: []doctor.CheckResult{{Name: doctor.PrimaryKeyCheckName, Status: doctor.StatusFail}},
 		Failed: 1,

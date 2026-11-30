@@ -131,7 +131,11 @@ func TestIntegrationSQLCompareFloatRouted(t *testing.T) {
 	for _, tb := range []string{"fl", "fx"} {
 		for _, c := range cases {
 			stmt := fmt.Sprintf(c.stmt, tb)
+			mark := heavyMark(t, srv, ent.ID)
 			got := answerText(routed, stmt, c.args...)
+			if heavyOnCopy(t, mark(), c.who, stmt, got, answerText(live, stmt, c.args...)) {
+				continue
+			}
 			t.Logf("routed %-60s %s", got, stmt)
 			if strings.HasPrefix(got, "ERROR ") || !strings.HasPrefix(got, c.who+"|") {
 				t.Errorf("routed %q (%s):\n  got  %s\n  want it answered by %s", stmt, c.why, got, c.who)
@@ -164,7 +168,11 @@ func sourceText(t *testing.T, dsn, db, stmt string) [][]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Close()
+	// Not closed: Close hands the resultset to go-mysql's pool, and the
+	// port in this same process builds its answers from that pool
+	// (BuildSimpleTextResultset), which keeps a pooled one's column
+	// definitions: the port's next answer then fails with "row types aren't
+	// consistent" or goes out under these columns' names and types.
 	var out [][]string
 	for _, row := range res.RowDatas {
 		r := make([]string, len(res.Fields))
