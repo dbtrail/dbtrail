@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -423,9 +424,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 	// is a Skip (never blocks first start); a publication that doesn't cover the
 	// tables is a Fail — the operator must CREATE it (validate-don't-create).
 	var r *doctor.Report
+	var fix pgstreamrun.FixBlock
 	switch e.SourceFlavor() {
 	case console.FlavorPostgres:
-		r = pgstreamrun.BuildPGReport(ctx, pgstreamrun.PGDoctorConfig{
+		r, fix = pgstreamrun.BuildPGReportWithFix(ctx, pgstreamrun.PGDoctorConfig{
 			QueryDSN:    e.SourceDSN,
 			SlotName:    e.SourceSlot,
 			Publication: e.SourcePublication,
@@ -448,6 +450,9 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 		Skipped:  r.Skipped,
 		Optional: r.Optional,
 		Checks:   make([]console.DoctorCheck, len(r.Checks)),
+		// The block is made from the catalog only: no DSN is in it.
+		FixBlock:     fix.Script,
+		FixBlockNote: config.ScrubDSNText(fix.Note, e.SourceDSN, e.DSN),
 	}
 	for i, c := range r.Checks {
 		out.Checks[i] = console.DoctorCheck{
@@ -460,6 +465,7 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			Statements:  c.Statements,
 			Optional:    c.Optional,
 			Light:       doctor.LightFor(c.Name, c.Kind),
+			InFixBlock:  fix.Script != "" && slices.Contains(fix.Covers, c.Name),
 		}
 		// Per-check trace so `--log-level debug` shows the full preflight from
 		// the host, not just the pass/fail tally returned to the browser.

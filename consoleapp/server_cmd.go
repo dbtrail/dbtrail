@@ -1058,6 +1058,9 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 		if failed == 1 {
 			it = "it"
 		}
+		if res.Doctor != nil && res.Doctor.FixBlock != "" {
+			return fmt.Errorf("%w: %s failed. Run the block above, then run this command again", errNotAdded, plural(failed, "check"))
+		}
 		return fmt.Errorf("%w: %s failed. Fix %s and run the command again", errNotAdded, plural(failed, "check"), it)
 	case res.Error != "" && res.Kept:
 		if pg && in.Capture == captureYes {
@@ -1205,12 +1208,20 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 			folded++
 			continue
 		}
-		for _, text := range []string{ck.Detail, ck.Remediation} {
+		texts := []string{ck.Detail, ck.Remediation}
+		if ck.InFixBlock && r.FixBlock != "" {
+			// What is wrong stays; what fixes it is the block below.
+			texts = []string{ck.Detail, pgFixedBelowLine}
+		}
+		for _, text := range texts {
 			for line := range strings.SplitSeq(strings.TrimRight(text, " \t\r\n"), "\n") {
 				if strings.TrimSpace(line) != "" {
 					fmt.Fprintf(out, "        %s\n", strings.TrimRight(line, " \t\r"))
 				}
 			}
+		}
+		if ck.InFixBlock && r.FixBlock != "" {
+			continue
 		}
 		for _, st := range ck.Statements {
 			fmt.Fprintf(out, "        %s\n", st)
@@ -1219,8 +1230,24 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 	if folded > 0 {
 		fmt.Fprintf(out, "  (tip = optional, DBTrail works without it. -v prints how to turn each on.)\n")
 	}
+	switch {
+	case r.FixBlock != "":
+		// Not indented: it is pasted as it is printed.
+		fmt.Fprintf(out, "\n%s\n\n%s\n", pgFixBlockIntro, strings.TrimRight(r.FixBlock, "\n"))
+	case r.FixBlockNote != "" && r.Failed > 0:
+		fmt.Fprintf(out, "  %s\n", r.FixBlockNote)
+	}
 	return r.Failed
 }
+
+// pgFixedBelowLine is what a check whose remedy is in the fix block says
+// in place of its remedy.
+const pgFixedBelowLine = "What to do is in the block below."
+
+// pgFixBlockIntro comes before the fix block of a PostgreSQL source.
+const pgFixBlockIntro = "DBTrail made this block for this database from what it read there, and ran none of it.\n" +
+	"Paste it in the terminal where PGHOST, PGUSER and PGPASSWORD are set for a superuser of this PostgreSQL (on RDS and Aurora, the master user).\n" +
+	"Lines that start with # do not run: they say what is left for you to decide or do."
 
 func plural(n int, word string) string {
 	if n == 1 {

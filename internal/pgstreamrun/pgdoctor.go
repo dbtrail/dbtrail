@@ -53,6 +53,18 @@ type PGDoctorConfig struct {
 // It lives in pgstreamrun (not internal/doctor) because the report builder links
 // pgx/pgcapture, which internal/doctor must stay free of (cmd/bintrail's pgfree ban).
 func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
+	r, _ := buildPGReport(ctx, cfg, false)
+	return r
+}
+
+// BuildPGReportWithFix is BuildPGReport and, when a check failed, the one
+// block that fixes what the checks found (FixBlock), read over the same
+// connection. Nothing more is read when every check passed.
+func BuildPGReportWithFix(ctx context.Context, cfg PGDoctorConfig) (*doctor.Report, FixBlock) {
+	return buildPGReport(ctx, cfg, true)
+}
+
+func buildPGReport(ctx context.Context, cfg PGDoctorConfig, withFix bool) (*doctor.Report, FixBlock) {
 	ctx, cancel := context.WithTimeout(ctx, doctorTimeout)
 	defer cancel()
 
@@ -71,7 +83,7 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 		}
 		pgLoopbackFinding(&c, cfg, err)
 		r.Add(c)
-		return r // nothing else can run without a connection
+		return r, FixBlock{} // nothing else can run without a connection
 	}
 	defer conn.Close(context.Background())
 	r.Add(doctor.CheckResult{Name: doctor.PGSourceConnectionCheckName, Status: doctor.StatusPass})
@@ -81,9 +93,25 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 	// query FAILURE, by contrast, must NOT skip them: the slot-health check runs its
 	// own query and would report the dangerous state honestly, so a transient blip must
 	// never silently suppress it.
-	walRes, skipDependents := walLevelResult(pgcapture.CheckWALLevel(ctx, conn))
+	walErr := pgcapture.CheckWALLevel(ctx, conn)
+	walRes, skipDependents := walLevelResult(walErr)
 	r.Add(walRes)
 	filters := cliutil.BuildIndexFilters(cfg.Schemas, cfg.Tables)
+	fix := func() FixBlock {
+		if !withFix || r.Failed == 0 {
+			return FixBlock{}
+		}
+		failed, warned := map[string]bool{}, map[string]bool{}
+		for _, c := range r.Checks {
+			switch c.Status {
+			case doctor.StatusFail:
+				failed[c.Name] = true
+			case doctor.StatusWarn:
+				warned[c.Name] = true
+			}
+		}
+		return fixFor(ctx, conn, cfg, filters, errors.Is(walErr, pgcapture.ErrWALLevelNotLogical), failed, warned)
+	}
 	if skipDependents {
 		for _, name := range dependentCheckNames {
 			r.Add(doctor.CheckResult{Name: name, Status: doctor.StatusSkip, Detail: "requires wal_level=logical"})
@@ -93,7 +121,7 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 		addTruncateCheck(ctx, r, conn, cfg.Publication)
 		addReadAccessCheck(ctx, r, conn, cfg.Publication, filters)
 		addCaptureRoleCheck(ctx, r, conn)
-		return r
+		return r, fix()
 	}
 
 	if err := pgcapture.CheckPublication(ctx, conn, cfg.Publication, filters); err != nil {
@@ -119,7 +147,7 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 	addKeepSizeCheck(ctx, r, conn)
 	addSlotHealthCheck(ctx, r, conn, cfg.SlotName)
 	addCommitTimestampCheck(ctx, r, conn)
-	return r
+	return r, fix()
 }
 
 const commitTimestampCheckName = "track_commit_timestamp"

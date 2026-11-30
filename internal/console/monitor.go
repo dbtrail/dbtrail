@@ -31,6 +31,10 @@ type DoctorCheck struct {
 	// (doctor.CheckResult.Optional). The screens fold it under "Optional
 	// improvements", outside the warning count.
 	Optional bool `json:"optional,omitempty"`
+	// InFixBlock: the report's FixBlock holds this check's remedy, so a
+	// screen that shows the block shows the check's detail without its
+	// own remedy. Only on a PostgreSQL source's report.
+	InFixBlock bool `json:"in_fix_block,omitempty"`
 }
 
 // DoctorReport aggregates the preflight checks for one source.
@@ -43,6 +47,13 @@ type DoctorReport struct {
 	// Optional counts the optional warns, which are NOT in Warnings: a start
 	// with only these is not a start "with warnings".
 	Optional int `json:"optional"`
+	// FixBlock is, for a PostgreSQL source with a failed check, one block to
+	// paste in a terminal that fixes what the checks found, made for this
+	// database (pgstreamrun.FixBlock). DBTrail runs none of it. Empty for a
+	// MySQL or MariaDB source, and when every check passed.
+	FixBlock string `json:"fix_block,omitempty"`
+	// FixBlockNote says why there is no block although a check failed.
+	FixBlockNote string `json:"fix_block_note,omitempty"`
 }
 
 // MonitorStatus is the supervisor's view of one entry's stream.
