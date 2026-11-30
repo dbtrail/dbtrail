@@ -197,14 +197,14 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 		want     string // the observed decision
 		wantSide string // "copy", or "error" for MySQL's error with the hint, "error-as-is" without it
 	}{
-		{"tplytics Q04", q04, fakeRouter{decideErr: planRefused, forwardErr: refused}, nil, fresh, "copy/copy_dialect", "copy"},
-		{"a :: cast", "SELECT d::DATE, count(*) FROM t GROUP BY 1", fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1064, State: "42000", Message: "syntax"}), forwardErr: refused}, nil, fresh, "copy/copy_dialect", "copy"},
-		{"written for MySQL", "SELECT COUNT(*) FROM orders WHERE o_entry_d >= TIMESTAMP '1970-01-01'", fakeRouter{decideErr: planRefused, forwardErr: refused}, nil, fresh, "mysql/explain_failed", "error-as-is"},
-		{"the plan was not read", q04, fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
-		{"the source was lost", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", lost), forwardErr: lost}, nil, fresh, "mysql/upstream_lost", "error-as-is"},
-		{"the copy refuses it", q04, fakeRouter{decideErr: planRefused, forwardErr: refused}, errors.New("Catalog Error: Table with name orders does not exist"), fresh, "mysql/copy_refused", "error"},
-		{"the copy's age is unknown", q04, fakeRouter{decideErr: planRefused, forwardErr: refused}, nil, time.Time{}, "mysql/copy_age_unknown", "error"},
-		{"in a transaction", q04, fakeRouter{decideErr: planRefused, forwardErr: refused, inTxn: true}, nil, fresh, "mysql/in_transaction", "error"},
+		{"tplytics Q04", q04, fakeRouter{decideErr: planRefused, stmtErr: refused}, nil, fresh, "copy/copy_dialect", "copy"},
+		{"a :: cast", "SELECT d::DATE, count(*) FROM t GROUP BY 1", fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1064, State: "42000", Message: "syntax"}), stmtErr: refused}, nil, fresh, "copy/copy_dialect", "copy"},
+		{"written for MySQL", "SELECT COUNT(*) FROM orders WHERE o_entry_d >= TIMESTAMP '1970-01-01'", fakeRouter{decideErr: planRefused, stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error-as-is"},
+		{"the plan was not read", q04, fakeRouter{decideErr: errors.New("explain: no plan returned"), stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
+		{"the source was lost", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", lost), stmtErr: lost}, nil, fresh, "mysql/upstream_lost", "error-as-is"},
+		{"the copy refuses it", q04, fakeRouter{decideErr: planRefused, stmtErr: refused}, errors.New("Catalog Error: Table with name orders does not exist"), fresh, "mysql/copy_refused", "error"},
+		{"the copy's age is unknown", q04, fakeRouter{decideErr: planRefused, stmtErr: refused}, nil, time.Time{}, "mysql/copy_age_unknown", "error"},
+		{"in a transaction", q04, fakeRouter{decideErr: planRefused, stmtErr: refused, inTxn: true}, nil, fresh, "mysql/in_transaction", "error"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -240,7 +240,7 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 				if !errors.As(err, &me) {
 					t.Fatalf("error = %v, want MySQL's", err)
 				}
-				want := r.forwardErr.(*mysql.MyError)
+				want := r.stmtErr.(*mysql.MyError)
 				hinted := strings.Contains(me.Message, "(DBTrail: ")
 				if me.Code != want.Code || !strings.HasPrefix(me.Message, want.Message) || hinted != (tc.wantSide == "error") {
 					t.Errorf("error %d %q, want MySQL's %d %q (hint: %v)", me.Code, me.Message, want.Code, want.Message, tc.wantSide == "error")

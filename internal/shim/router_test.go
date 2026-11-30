@@ -41,6 +41,9 @@ type fakeRouter struct {
 	useDBErr    error
 	// forwardErr, when set, is what Forward answers (MySQL's own error).
 	forwardErr error
+	// stmtErr, when set, is what Forward answers for the client's own
+	// statements only: the session read-back is answered as usual.
+	stmtErr error
 	// forwardWaits makes Forward wait for its context to end before it
 	// answers forwardErr, as a statement that runs out of time does.
 	forwardWaits bool
@@ -234,6 +237,9 @@ func (r *fakeRouter) Forward(ctx context.Context, stmt string, sink readrouter.R
 	r.forwarded = append(r.forwarded, stmt)
 	if r.forwardErr != nil {
 		return nil, r.forwardErr
+	}
+	if r.stmtErr != nil {
+		return nil, r.stmtErr
 	}
 	if r.onForward != nil {
 		r.onForward(stmt)
