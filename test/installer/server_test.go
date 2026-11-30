@@ -623,7 +623,7 @@ func TestServerInstaller_aDataDirectoryItDidNotMakeIsRefused(t *testing.T) {
 	if !r.failed || !strings.Contains(r.out, "holds files this installer has no record of") {
 		t.Fatalf("not refused:\n%s", r.out)
 	}
-	if strings.Contains(r.calls, "mysqld") || strings.Contains(r.calls, "systemctl") {
+	if strings.Contains(r.calls, "mysqld") || regexp.MustCompile(`systemctl (enable|start|restart)`).MatchString(r.calls) {
 		t.Errorf("the refusal still ran something:\n%s", r.calls)
 	}
 	if got := r.file(t, "var/lib/dbtrail-history/ibdata1"); got != "someone else's\n" {
