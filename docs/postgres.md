@@ -142,7 +142,8 @@ the table is left out: a VIRTUAL generated column (PostgreSQL 18), a
 `DEFERRABLE` primary key, a row filter or a column list on the publication, a
 name with a line break, another control character or `!` in it. The block
 itself holds no note: only commands, and the SQL in a quoted here-document, so
-no name of the database is read by the shell. A source older than PostgreSQL 15 gets each check's fix as before.
+no name of the database is read by the shell. A source older than PostgreSQL 15
+gets each check's fix as before.
 
 `--flavor postgres` has to be said: the question
 DBTrail asks an address to learn what answers there is in MySQL's protocol.

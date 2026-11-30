@@ -313,7 +313,7 @@ func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string) {
 		var wout bytes.Buffer
 		err = runServerAdd(ctx, c, win, false, &wout)
 		t.Logf("server add, wal_level below logical:\n%s\nerror: %v", wout.String(), err)
-		if !errors.Is(err, errNotAdded) {
+		if !errors.Is(err, errNotAdded) || !strings.Contains(err.Error(), "Run the block above, do what it says below it, then run this command again") {
 			t.Fatalf("err = %v", err)
 		}
 		text := wout.String()

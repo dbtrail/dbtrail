@@ -1059,7 +1059,11 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			it = "it"
 		}
 		if res.Doctor != nil && res.Doctor.FixBlock != "" {
-			return fmt.Errorf("%w: %s failed. Run the block above, then run this command again", errNotAdded, plural(failed, "check"))
+			do := "Run the block above"
+			if len(res.Doctor.FixBlockAfter) > 0 {
+				do += ", do what it says below it"
+			}
+			return fmt.Errorf("%w: %s failed. %s, then run this command again", errNotAdded, plural(failed, "check"), do)
 		}
 		return fmt.Errorf("%w: %s failed. Fix %s and run the command again", errNotAdded, plural(failed, "check"), it)
 	case res.Error != "" && res.Kept:
