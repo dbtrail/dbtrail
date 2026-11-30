@@ -18,6 +18,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,6 +130,11 @@ type Config struct {
 	// BINTRAIL_CONSOLE_BASELINE_TRIGGER=1. nil when no refresh loop runs, and the
 	// baseline listing then simply carries no refresh section.
 	BaselineRefresh BaselineRefreshReporter
+	// RefreshLine is the rule the daemon's snapshot update draws its line with
+	// (#3083), so the Snapshots page grades "aging" on the same line the
+	// update rewrites a table on. nil when this process updates no snapshot:
+	// the verdict is then graded on the span alone, as before.
+	RefreshLine RefreshLineSource
 	// BaselineRestore runs operator-chosen point-in-time restores into the
 	// server's own baseline store. Wired whenever the watch daemon has a
 	// baseline supervisor (creation or refresh opt-in); nil elsewhere.
@@ -370,6 +377,10 @@ type Config struct {
 	// setting and password in (#2101). Empty = this console keeps none, and
 	// the port can only be set where DBTrail is started.
 	FlashbackPath string
+	// PortCertCreate makes the MySQL port's certificate beside FlashbackPath
+	// when there is none (#3257): the capture process, which owns that
+	// folder, sets it; the router reads the files and never writes them.
+	PortCertCreate bool
 	// FlashbackFollowsSwitch: this process does not bind the port from the
 	// web interface's routes; it follows FlashbackPath (the router, #2341).
 	// The saved switch then gates the passwords too: while it is off, none
@@ -504,6 +515,9 @@ type BaselineRefreshDefaults struct {
 // gates) lives in a connManager bundle resolved per request from the
 // X-Bintrail-Server header.
 type Server struct {
+	// pgStamps is each server's last stamp of its copy for the PostgreSQL
+	// port, by registry id (*pgStampMemo, PGCopyStamp).
+	pgStamps sync.Map
 	// lagTrend keeps the last coverage reads per server, to tell a capture
 	// gap that keeps widening from one being worked off (#2201).
 	lagTrend lagTrendBook
@@ -575,6 +589,8 @@ type Server struct {
 	// baselineRefresh: non-nil only when the watch daemon opted into the
 	// periodic refresh (see Config.BaselineRefresh).
 	baselineRefresh BaselineRefreshReporter
+	// refreshLine: see Config.RefreshLine.
+	refreshLine RefreshLineSource
 	// schemaSnapCtrl: non-nil only when this process runs the control plane
 	// (see Config.SchemaSnapshotCtrl).
 	schemaSnapCtrl SchemaSnapshotController
@@ -588,8 +604,14 @@ type Server struct {
 	drafts *DraftStore
 	// identify spaces out the step-1 server probes per address (#1953);
 	// identifyFn replaces the probe in tests (nil: the real greeting read).
-	identify        identifyThrottle
-	identifyFn      func(ctx context.Context, host, port string) (doctor.Identification, error)
+	identify   identifyThrottle
+	identifyFn func(ctx context.Context, host, port string) (doctor.Identification, error)
+	// identifyPG is identify for a PostgreSQL's address (identify_pg_api.go),
+	// a throttle of its own: one address probed as MySQL is not answered
+	// with a PostgreSQL's finding, or the other way round. identifyPGFn
+	// replaces its probe in tests.
+	identifyPG      identifyThrottle
+	identifyPGFn    func(ctx context.Context, host, port string) (doctor.Identification, error)
 	baselineRestore BaselineRestorer
 	// backupSchedules: non-nil only on a watch daemon with a baseline
 	// supervisor (see Config.BackupSchedules).
@@ -722,7 +744,10 @@ type Server struct {
 	// Password login: authPath is the credential file (re-read per login so a
 	// live `user set-password` applies without restart); passwordCfg is its
 	// boot-time existence, which drives the bind gate and the printed banner.
-	authPath     string
+	authPath string
+	// portCertDir is where the MySQL port's certificate is (PortCertPaths), ""
+	// when the server has no port settings file.
+	portCertDir  string
 	passwordCfg  bool
 	allowSetup   bool // assert a non-loopback bind is access-controlled (compose)
 	sessions     *sessionStore
@@ -944,6 +969,7 @@ func New(cfg Config) (*Server, error) {
 		monitorCtrl:             cfg.MonitorCtrl,
 		baselineCtrl:            cfg.BaselineCtrl,
 		baselineRefresh:         cfg.BaselineRefresh,
+		refreshLine:             cfg.RefreshLine,
 		schemaSnapCtrl:          cfg.SchemaSnapshotCtrl,
 		verifyCtrl:              cfg.VerifyCtrl,
 		verifyHistory:           cfg.VerifyHistory,
@@ -1009,8 +1035,15 @@ func New(cfg Config) (*Server, error) {
 	// its DuckDB open, so a short statement does not pay the start. They stop
 	// on their own after a few minutes with no statement, and with this
 	// process, whose exit closes their stdin.
+	// The workers run below this process's CPU priority (#3321), so the
+	// statements it passes on and capture in watch do not wait for a core
+	// behind DuckDB's threads.
+	workerNice, niceWarn := sqlsandbox.WorkerNiceFrom(os.Getenv(sqlsandbox.WorkerNiceEnv))
+	if niceWarn != "" {
+		slog.Warn(niceWarn)
+	}
 	runner := sqlsandbox.New(sqlsandbox.Config{Limits: s.sqlLimits, MaxInFlight: cfg.SQLMaxInFlight, Standby: true,
-		WorkerStatements: cfg.SQLWorkerStatements, MaxWaiters: cfg.SQLMaxWaiters, MaxWait: cfg.SQLMaxWait})
+		WorkerStatements: cfg.SQLWorkerStatements, MaxWaiters: cfg.SQLMaxWaiters, MaxWait: cfg.SQLMaxWait, WorkerNice: workerNice})
 	s.sqlPortSharedSlots = cfg.SQLPortSharedSlots
 	s.sqlRunner, s.sqlSpillState, s.sqlFenceState = sandboxRunner{runner}, runner.SpillState, runner.FenceState
 	s.fresh.pool, s.fresh.fastWorkers, s.fresh.freshWorkers = runner, cfg.SQLPoolFastWorkers, cfg.SQLPoolFreshWorkers
@@ -1057,8 +1090,19 @@ func New(cfg Config) (*Server, error) {
 
 	if cfg.Registry != nil {
 		cfg.Registry.setReservedUser(s.monitorUser)
+		cfg.Registry.setReservedLogin(s.ConsoleLoginUser)
 	}
 	s.warnBootFamily()
+	if cfg.FlashbackPath != "" {
+		s.portCertDir = filepath.Dir(cfg.FlashbackPath)
+		if cfg.PortCertCreate {
+			if made, err := EnsurePortCert(s.portCertDir); err != nil {
+				slog.Warn("console: the MySQL port's certificate could not be made; the router serves one it makes up at start, which no client can check", "dir", s.portCertDir, "error", err)
+			} else if made {
+				slog.Info("console: made the MySQL port's certificate, kept for good beside its settings", "dir", s.portCertDir)
+			}
+		}
+	}
 	s.mux = s.buildHandler()
 	// What each server's switch saved before this process started (#2546).
 	// The router reads it again on every registry reading; a switch flipped
@@ -1190,6 +1234,7 @@ func (s *Server) buildHandler() http.Handler {
 	// and the half-filled form kept while somebody goes to run the SQL on it.
 	api.HandleFunc("POST /api/servers/check", s.handleServersCheck)
 	api.HandleFunc("POST /api/servers/identify", s.handleServersIdentify)
+	api.HandleFunc("POST /api/servers/identify-postgres", s.handleServersIdentifyPG)
 	api.HandleFunc("GET /api/servers/draft", s.handleConnectDraftGet)
 	api.HandleFunc("PUT /api/servers/draft", s.handleConnectDraftPut)
 	api.HandleFunc("DELETE /api/servers/draft", s.handleConnectDraftDelete)
@@ -1272,6 +1317,7 @@ func (s *Server) buildHandler() http.Handler {
 	api.HandleFunc("GET /api/sql-settings", s.handleSQLSettingsGet)
 	api.HandleFunc("PUT /api/sql-settings", s.recordAction("sql-settings", s.handleSQLSettingsPut))
 	api.HandleFunc("GET /api/flashback", s.handleFlashbackGet)
+	api.HandleFunc("GET /api/flashback/cert", s.handleFlashbackCert)
 	api.HandleFunc("GET /api/router", s.handleRouterGet)
 	api.HandleFunc("GET /api/pg-router", s.handlePGRouterGet)
 	api.HandleFunc("PUT /api/flashback", s.handleFlashbackPut)

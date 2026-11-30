@@ -14,9 +14,10 @@ import (
 // to screen waited for that update, holding its place on the copy.
 //
 // It still runs on a worker of the copy, so a busy copy is still said as
-// busy, and it is still held to the server's lag limit: the list is as old as
-// the snapshot it is read from. What it runs is not taken for the
-// connection's last answer.
+// busy, and it is still held to the server's lag limit, as Run is: the
+// checks of a SET are. The port's listing of the copy's columns marks its
+// ctx WithPGCatalogRead, which that limit does not hold (#3125). What it
+// runs is not taken for the connection's last answer.
 func (q *SQLOnCopy) RunPGCatalog(ctx context.Context, statement, schema string, sess sqlsandbox.Session) (sqlsandbox.Result, error) {
 	// No server id: Run then marks no tails to read (tailsFor), and adds no
 	// limit of its own to the one set here.

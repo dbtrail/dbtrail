@@ -130,9 +130,27 @@ bintrail rotate \
 
 With `--retry`:
 - **Local Parquet files**: Partitions whose Parquet file already exists on disk are skipped.
-- **S3 uploads**: Partitions whose `s3_uploaded_at` is already recorded in the `archive_state` table are skipped.
+- **S3 uploads**: Partitions whose `s3_uploaded_at` is already recorded in the `archive_state` table are skipped, once a `HeadObject` shows the object at the key has the local file's size. An object of another size, or one that cannot be checked, is uploaded again: the stamp says an upload happened, not that it was of this file.
+
+When a partition is archived again into a file with other rows or another size, its `s3_uploaded_at` is cleared, so the partition is not dropped until that file is uploaded (by `rotate` with `--archive-s3`, or by `bintrail upload --index-dsn`). Archiving the same rows again keeps the stamp.
 
 This makes the command safe to re-run without re-archiving or re-uploading partitions that already succeeded.
+
+### A partition that changes after it was archived
+
+Rows can reach a partition after it was archived. Capture can write events with an old timestamp into it, for example when it catches up after a stop, or a transaction that was open during the archive can commit. Capture can also delete rows from it: when capture restarts, it removes what it indexed after its last saved position and indexes those events again, under new event IDs, and an event read again can land in a different partition than the first time. Dropping such a partition would lose rows that are in no archive.
+
+So before it drops an archived partition, rotation compares the partition with what `archive_state` recorded for its archive: the row count and the highest event ID. If either differs, the partition stays, its archive is discarded, the command prints `skipped drop for ...`, and the next run archives the partition again. Any row indexed after the archive has a higher event ID than every row in it, so a deleted row and a new one in its place are caught even when the count is the same. The one change this misses takes rows deleted from the partition plus the same number of rows that commit late with event IDs handed out before the archive, none of them the highest.
+
+`restore-index` and `archive reconcile --repair` register archives without their highest event ID, on purpose (snapshot updates read an archive registered that way). When the archive file is on local disk and matches its record, rotation reads the highest event ID from the file for the comparison, and records nothing. A record without it whose file is not on local disk makes rotation archive the partition again before it drops it.
+
+The last comparison and the drop happen in one step. Rotation locks `binlog_events` for writing (`LOCK TABLES ... WRITE`), compares on that connection, drops the partition, and releases the lock. No write can land between the comparison and the drop. The lock is requested the same way as any other rotation statement: it waits up to 2 seconds, and if the table is in use it gives up and retries, up to 5 times. A deadlock, or a `KILL QUERY` of the request, is retried the same way.
+
+While the lock is held, every statement on `binlog_events` waits for the count: capture's inserts, and reads too (the web console, queries, the MCP tools, the check of whether a copy is still current). The count runs right after an unlocked count of the same partition, so its pages are already in memory. On a 16-core test machine it took about 0.25 seconds per million rows. The server stops the locked count at twice the time the unlocked count took, with a minimum of 10 seconds and a maximum of 60. A capture whose `--write-timeout` is below that wait can time out an insert and restart the stream; the default, 3 minutes, is above it.
+
+When the server stops the count, only that partition stays, with its archive kept: the command prints `skipped drop for ... (counting it with the table locked took over ...)`, and the other partitions are dropped and future partitions are added as usual. The built-in rotation defers that partition for at most three cycles in a row. On the fourth, it drops the partition the way it did before this lock: it compares without the lock, right before a plain `DROP PARTITION`, and logs a warning. The `rotate` command keeps no count between runs, so it drops the partition that way the first time. A count stopped early by a `KILL QUERY` only defers the partition to the next run.
+
+`LOCK TABLES` needs the `LOCK TABLES` privilege on the index database. `GRANT ALL ON <index database>.*` includes it, and the bundled index connects as `root`. If the index server refuses the lock (an account without the privilege, or a server that does not allow `LOCK TABLES`, such as a Percona XtraDB Cluster in `pxc_strict_mode=ENFORCING`), rotation still drops the partition, but the comparison and the drop are then two separate steps, as they were before this lock was added. Each such drop logs a warning that says so and names the `GRANT` to run. Any other error from the lock request ends that rotation run with an error, and the next run tries again.
 
 ### Archive state tracking
 
@@ -276,7 +294,9 @@ Safety rules worth knowing:
   row during an `--archive-dir`-only run is reported as *unverified*, never
   pruned — and repair never touches the columns of a backend it didn't scan.
 - **Concurrency margin:** rows younger than `--prune-min-age` (default `1h`)
-  are never pruned; a concurrent `rotate` may still be mid-write.
+  are never pruned. A repair or prune waits for any rotation of the index to
+  finish (see "One Rotation at a Time"); the margin also covers a rotation
+  run by an older release that takes no lock.
 - **Empty scans prove nothing:** a scanned backend whose scan finds *zero*
   layout files anywhere looks identical whether the path was mistyped or the
   backend was legitimately emptied, so its rows are reported *unverified* and
@@ -284,10 +304,45 @@ Safety rules worth knowing:
   whole prefix), pass `--trust-empty-scan=local|s3` naming the emptied
   backend — the vouch is per-backend so it can never disarm the gate for the
   other one, and every prune it enabled is marked in the report's reason.
-- **No phantom pending uploads:** when reconcile confirms an S3 object, it
-  stamps `s3_uploaded_at` — a row with `s3_bucket` set but no stamp reads as
-  an upload still in flight, which makes `rotate` refuse to drop that
-  partition.
+- **No phantom pending uploads:** when reconcile confirms an S3 object of
+  the archive file, it stamps `s3_uploaded_at`. A row with `s3_bucket` set
+  but no stamp reads as an upload still in flight, which makes `rotate`
+  refuse to drop that partition. The stamp is written only if the row still
+  records the file size reconcile read, so a partition archived again while
+  reconcile ran is not stamped with the older object.
+- **Only an upload of the file is stamped:** the S3 object must have the
+  size of the archive file (the local file when it was scanned, and the size
+  the row records), and the same row count when both footers were read
+  (`--deep`). Otherwise:
+  - with the local file present, an existing stamp is cleared (`--repair`)
+    and, until the file is uploaded, the row is reported as
+    `stamp-withheld`;
+  - with no local copy and no stamp, it is reported as `stamp-withheld`: if
+    the partition is still in the index, the next `rotate --retry` with
+    `--archive-s3` archives and uploads it again;
+  - with no local copy and a stamp, it is reported as `archive-short`: the
+    object is not the archive the row describes. When it is smaller, the
+    reason says how many rows the row recorded and how many the object
+    holds (`--deep` reads that count); the difference is in no archive, and
+    reconcile cannot bring it back. When it is bigger, the reason says so:
+    it is likely a later archive of the partition. Under `--deep`,
+    `--repair` records what the object holds, so the registry stops
+    claiming rows the archive does not have (and rotation, if the partition
+    is still in the index, archives it again because the counts no longer
+    match).
+
+  `stamp-withheld` keeps the exit code non-zero until the upload happens.
+  `archive-short` makes the run that finds it exit non-zero, `--repair`
+  included. After `--repair` has recorded the object, later runs are in sync
+  and say nothing more, so **that run's report is the only record of the
+  rows that are missing**: keep it (`--format json` carries the reason and
+  the values `--repair` wrote under `changes`). Both are counted in
+  `--format json` (`stamp_withheld`, `archive_short`).
+- **Size is the only witness:** `rotate --retry` and `bintrail upload
+  --retry` tell an upload of a file from another file by its size alone,
+  and so does reconcile unless `--deep` reads the row counts too (only
+  reconcile has `--deep`). Two archives of one partition with the same size
+  and different rows are not told apart.
 
 ## Status Command
 
@@ -760,6 +815,22 @@ An index created before this record existed carries none, and that absence is ho
 The exemption from the upgrade guard is about the history, not about the record: an index created empty and then FILLED with older history (`restore-index` rebuilding it from the archives, or `bintrail index` over months of old binlog files) holds partitions older than its own record, so the guard still refuses to drop them until you choose a retention. Setting `--rotate-retain` (or `BINTRAIL_ROTATE_RETAIN`, or the web interface's rotation settings) overrides the record everywhere; an unreadable record falls back to the same 30 days and logs why.
 
 If rotation makes no progress it should have — failing, deferring partitions to a stalled archiving flow, waiting on an S3 upload that does not complete, or any mix of these — for 3 consecutive cycles, the loop escalates to an explicit Error in the logs: the index is growing unbounded and needs attention. The explicit `bintrail rotate` command is unaffected by all of the above: it keeps its unguarded, operator-asked-for-it semantics.
+
+## One Rotation at a Time
+
+Everything that rotates an index takes the same lock first, so two of them never work on one index at once: the built-in loop of `bintrail up`, `bintrail-console watch` and `bintrail-pg stream`, `bintrail rotate` (one-shot or `--daemon`), and `bintrail archive reconcile` with `--repair` or `--prune`. Without it, two rotations could archive the same partition into the same staging file, or one could drop a partition against an S3 copy the other had just replaced with a smaller one.
+
+The lock covers one index database, whichever sources archive into it: a dropped partition belongs to the whole `binlog_events` table. Two index databases never wait for each other. It is a named lock on the index server (`GET_LOCK`), which needs no privilege. Its name is `bintrail_rotate_` followed by the first 40 hex characters of the SHA-256 of the lowercased database name, so an operator can find the holder with `SELECT IS_USED_LOCK('<name>')`. The index server frees it when the holder's connection closes, so a rotation that crashes leaves nothing to clean up.
+
+When the lock is taken:
+
+- the **built-in loop** skips that index for this cycle, logs a warning, and tries again on its next tick. The skip counts as a step left undone, so a lock that is never released reaches the loop's escalation after 3 cycles;
+- **`bintrail rotate`** waits up to 2 minutes, then exits non-zero without changing anything. The message names the index connection that holds the lock, and its user and host when your account can see that session in the process list. Under `--daemon` the cycle logs that error and the next one tries again;
+- **`archive reconcile --repair` / `--prune`** waits the same way. It takes the lock before it scans, so the files it reads and the rows it writes describe the same state; while it scans a large S3 archive, no rotation of that index runs (the loop skips its cycles, `rotate` waits). A dry run (neither flag) takes no lock.
+
+A rotation checks that it still holds the lock before each `DROP PARTITION`, before discarding a stale archive, and before each S3 upload; a repair or prune checks before each row it writes. If its lock connection died, it stops there with an error. A step already running when the connection dies, such as an archive file being written or an upload, finishes.
+
+The lock only protects an index whose rotators all run a release that takes it. A daemon from an older release next to a newer `bintrail rotate` still rotates without asking.
 
 ## Automating Rotation
 

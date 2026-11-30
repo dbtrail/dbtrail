@@ -79,6 +79,15 @@ type preparedStatement struct {
 	// byCost is the side the source's plan gave the statement
 	// (route_cost.go), kept once decided; zero while it was not.
 	byCost routeDecision
+	// byCostOneTable: the plan byCost was decided by reads one table and
+	// joins nothing (fastlane.go).
+	byCostOneTable bool
+}
+
+// fastLaneFor says whether st, answered by the copy under d, runs in the
+// copy's lane for short statements: its plan read one table alone.
+func fastLaneFor(st *preparedStatement, d routeDecision) bool {
+	return d.side == RouteCopy && st.byCost.side == RouteCopy && st.byCostOneTable
 }
 
 // portal is a statement with its arguments, ready to run.
@@ -368,10 +377,13 @@ func (s *session) handleDescribe(m *pgproto3.Describe) {
 			s.extFail(&pgErr{"26000", fmt.Sprintf("prepared statement %q does not exist", m.Name)})
 			return
 		}
-		s.busyRefused = ""
+		s.busyRefused, s.shapeDescribe = "", false
 		var perr *pgErr
+		lane := false
 		if s.abortedRefusal(st.query) == nil {
-			switch d := s.stmtRoute(st); {
+			d := s.stmtRoute(st)
+			lane = fastLaneFor(st, d)
+			switch {
 			case d.side == RouteSource || d.side == RouteRefused:
 				s.describeOnSource(st)
 				s.noteIfFailed(st)
@@ -387,10 +399,15 @@ func (s *session) handleDescribe(m *pgproto3.Describe) {
 		var types []colType
 		held := false
 		if perr == nil {
+			// Its describe runs on the copy: in the lane its executions take.
+			s.fastLane = lane
 			cols, types, held, perr = s.describeStatement(st)
+			s.fastLane = false
 		}
-		if perr == nil && st.fallback != "" && s.canFallBack() {
-			// The copy could not describe it (route.go): the source does.
+		if perr == nil && (st.fallback != "" || s.shapeDescribe) && s.canFallBack() {
+			// The copy could not describe it (route.go), or a table it reads
+			// changed on the source (shape_3251.go): the source does.
+			s.shapeDescribe = false
 			s.describeOnSource(st)
 			s.noteIfFailed(st)
 			return
@@ -454,13 +471,16 @@ func (s *session) handleDescribe(m *pgproto3.Describe) {
 			return
 		}
 		if p.cols == nil {
+			s.commitShapeNote()
 			s.be.Send(&pgproto3.NoData{})
 			return
 		}
 		if perr := checkResultFormats(p); perr != nil {
+			s.dropShapeNote()
 			s.extFail(perr)
 			return
 		}
+		s.commitShapeNote()
 		s.rowDescription(p.cols, p.types, p.resultFormats)
 	default:
 		s.extFail(&pgErr{"08P01", fmt.Sprintf("invalid DESCRIBE message subtype %d", m.ObjectType)})
@@ -529,6 +549,29 @@ func (s *session) describeStatement(st *preparedStatement) (cols []string, types
 // error would name another statement than the client's. described returns
 // false then.
 func (s *session) describeFree(st *preparedStatement) (cols []string, types []colType, described bool, perr *pgErr) {
+	// A table whose columns on the source are not its snapshot's
+	// (shape_3251.go): the copy would describe the old ones. The source
+	// describes it (shapeDescribe), this Describe only: the reason is the
+	// moment's, and each execution is checked again, so once the table's
+	// next snapshot records its columns the copy answers it again, with the
+	// columns the source described. Where nothing goes to the source, the
+	// Describe is refused. Where the columns could not be compared, the copy
+	// describes it, and its executions say so (runFree).
+	ctx, done := s.statementContext()
+	shape, perr := s.copyShapeDiffers(ctx, RewriteForCopy(st.query))
+	done()
+	if perr != nil {
+		return nil, nil, false, perr
+	}
+	if shape.why != "" {
+		if s.canFallBack() {
+			s.logger.Debug("pgshim: a statement reads a table changed on the source since its snapshot; the source describes it", "why", shape.why)
+			s.shapeDescribe = true
+			return nil, nil, false, nil
+		}
+		s.busyRefused = ReasonCopyShapeDiffers
+		return nil, nil, false, shapeCopyOnlyError(shape.why)
+	}
 	got, perr, err := s.describeWith(st, "")
 	if perr != nil {
 		return nil, nil, false, perr
@@ -547,6 +590,7 @@ func (s *session) describeFree(st *preparedStatement) (cols []string, types []co
 		if perr := s.untypedArgumentsAsText(st, types); perr != nil {
 			return nil, nil, false, perr
 		}
+		s.sourceTextTypes(st.query, types)
 		return columnNames(got), types, true, nil
 	}
 	perr = freeError(err, s.logger)
@@ -610,7 +654,13 @@ func (s *session) describeWith(st *preparedStatement, untyped string) (cols []sq
 	}
 	// On lines of their own: a statement that ends in a -- comment must not
 	// comment out the closing parenthesis.
+	// Held to the statement as the screen read it, as its portals are
+	// (copyText): a typed NULL inside a round() makes it one the port leaves
+	// as written, whose type is the engine's and not PostgreSQL's. The source
+	// describes such a statement, and answers it.
+	s.screened = st.query
 	cols, err = s.columnsOf("SELECT * FROM (\n" + body + "\n) AS dbtrail_describe LIMIT 0")
+	s.screened = ""
 	return cols, nil, err
 }
 
@@ -687,6 +737,11 @@ func (s *session) columnsOf(text string) ([]sqlsandbox.Column, error) {
 	var res sqlsandbox.Result
 	runText, err := s.copyText(text)
 	if err == nil {
+		// Without the join check (RunOptions.JoinNDV unset): a Describe runs
+		// the statement with NULL for every argument under LIMIT 0, whose
+		// plan is not the one its executions get, and must neither fail nor
+		// keep the statement on the source for it. Each Execute is checked
+		// with its own values (runFree).
 		res, err = s.bound.Run(ctx, runText, s.runOptions())
 	}
 	if s.bound.Answered != nil && ctx.Err() == nil {
@@ -723,7 +778,7 @@ func columnNames(cols []sqlsandbox.Column) []string {
 
 // runPortal runs a portal's statement once, the way a simple query runs it,
 // and keeps its answer for the Executes that hand it over.
-func (s *session) runPortal(p *portal) *pgErr {
+func (s *session) runPortal(p *portal) (perr *pgErr) {
 	if p.ran {
 		return nil
 	}
@@ -741,7 +796,26 @@ func (s *session) runPortal(p *portal) *pgErr {
 		return busyRefusal(p.route.reason)
 	}
 	s.fallback, s.busyRefused = "", ""
+	// The statement as the screen read it, for copyText: the portal's text
+	// must be written for the copy the same way (rewrittenNames).
+	s.screened = p.stmt.query
+	s.argsBound = len(p.stmt.paramOIDs) > 0
+	s.argsPadded = paddedArgument(p.stmt.paramOIDs)
+	s.fastLane = fastLaneFor(p.stmt, p.route)
+	s.portalHeavy, s.copyReason = s.expensive(p.route), p.route.reason
+	defer func() {
+		// Refused after the copy ran it: its notice of tables not compared
+		// with the source's (shape_3251.go) goes with it. Kept, it is sent
+		// by the message that hands the answer over, once the answer passed
+		// every check (handleExecute, handleDescribe).
+		if perr != nil {
+			s.dropShapeNote()
+		}
+	}()
 	cols, types, rows, tag, perr := s.run(p.text)
+	s.screened = ""
+	s.argsBound, s.argsPadded = false, false
+	s.fastLane, s.portalHeavy, s.copyReason = false, false, ""
 	if why := s.takeBusyRefused(); why != "" && perr != nil && p.route.side == RouteCopy {
 		// The copy was busy (#3109, route.go): refused, and counted so.
 		p.route = routeDecision{RouteRefused, why}
@@ -982,13 +1056,17 @@ func (s *session) handleExecute(m *pgproto3.Execute) {
 		s.be.Send(&pgproto3.EmptyQueryResponse{})
 		return
 	case p.cols == nil:
+		s.commitShapeNote()
 		s.commandComplete(p.tag)
 		return
 	}
 	if perr := checkResultFormats(p); perr != nil {
+		s.dropShapeNote()
 		s.extFail(perr)
 		return
 	}
+	// The copy's answer is the client's from here on (shape_3251.go).
+	s.commitShapeNote()
 	left := len(p.rows) - p.sent
 	n := left
 	if m.MaxRows > 0 && uint64(m.MaxRows) < uint64(left) {

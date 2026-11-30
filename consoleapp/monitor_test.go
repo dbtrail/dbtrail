@@ -578,7 +578,12 @@ func TestMonitorRun_healthyRunResetsBreaker(t *testing.T) {
 	job.set("pending", "")
 
 	m.wg.Add(1)
-	go m.run(ctx, job, console.ServerEntry{ID: "e3", Name: "flappy"}, console.FlavorMySQL, func(c context.Context) error { return m.streamFn(c, streamrun.Config{}) })
+	// Each run streams (its first checkpoint marks the job running) before it
+	// flaps: the healthy uptime is counted from there.
+	go m.run(ctx, job, console.ServerEntry{ID: "e3", Name: "flappy"}, console.FlavorMySQL, func(c context.Context) error {
+		job.progress()
+		return m.streamFn(c, streamrun.Config{})
+	})
 
 	// Let it flap well past monitorGiveUpAfter in wall-clock time.
 	time.Sleep(150 * time.Millisecond)

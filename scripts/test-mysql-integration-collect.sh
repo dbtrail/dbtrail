@@ -6,12 +6,24 @@
 # no Go: the workflow-lockstep job runs it on every CI run.
 set -uo pipefail
 
-script="$(cd "$(dirname "$0")" && pwd)/mysql-integration-shard.sh"
-count="$(bash "$script" count)"
-[ "$count" = 3 ] || { echo "these cases are written for 3 shards, SHARD_COUNT is $count: update them" >&2; exit 1; }
+real="$(cd "$(dirname "$0")" && pwd)/mysql-integration-shard.sh"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+# The cases below are written for 3 shards. collect and check-split do not
+# depend on how many there are, so they run against a copy of the script
+# with SHARD_COUNT set to 3, whatever the real one is (5 since 2026-11-29).
+# The copy must differ from the real script in that one line only.
+script="$work/three-shards.sh"
+sed 's/^SHARD_COUNT=[0-9]*$/SHARD_COUNT=3/' "$real" > "$script"
+count="$(bash "$script" count)"
+[ "$count" = 3 ] || { echo "could not make a 3-shard copy of $real (SHARD_COUNT is $count)" >&2; exit 1; }
+changed="$(diff "$real" "$script" | grep -c '^[<>]' || true)"
+case "$changed" in
+  0 | 2) ;;
+  *) echo "the 3-shard copy of $real differs in $changed lines, want the SHARD_COUNT line only" >&2; exit 1 ;;
+esac
 failed=0
 
 # result <shard> <attempt> <outcome> <s3-ready> [version]: one uploaded result.

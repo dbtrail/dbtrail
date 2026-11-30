@@ -104,6 +104,15 @@ const insertColumnsSQL = `binlog_file, start_pos, end_pos, event_timestamp, gtid
 	`schema_name, table_name, event_type, pk_values, ` +
 	`changed_columns, row_before, row_after, schema_version, query_text, query_hash, commit_ts_us`
 
+// BatchInsertPrefix is how every batch INSERT this package sends begins, up to
+// and including VALUES. The resume cleanup's look (internal/streamrun) reads it
+// to recognise a batch write an earlier run left executing on the index server;
+// TestOrphanInsertRecognizerMatchesTheRealStatement there pins it to what
+// insertBatchOn actually sends.
+func BatchInsertPrefix() string {
+	return `INSERT INTO binlog_events (` + insertColumnsSQL + `) VALUES`
+}
+
 const (
 	// insertColumnCount is the number of columns (= placeholders per row) in
 	// insertBatch's multi-row INSERT.
@@ -265,7 +274,7 @@ type execer interface {
 // lookups stay on the pool: they read nothing the transaction wrote.
 func (idx *Indexer) insertBatchOn(ex execer, batch []event.Event) (int64, error) {
 	valClause := strings.TrimRight(strings.Repeat(rowPlaceholders+",", len(batch)), ",")
-	insertSQL := `INSERT INTO binlog_events (` + insertColumnsSQL + `) VALUES ` + valClause
+	insertSQL := BatchInsertPrefix() + ` ` + valClause
 
 	// Sanitize each event's captured statement text, then resolve the batch's
 	// DISTINCT texts to STATEMENT_DIGEST hashes in one round trip (#699).

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Runs one shard of the MySQL integration tests (the `integration-shard` job in
-# .github/workflows/ci.yml and the `integration-mysql-shard` job in
-# release.yaml). Run from the repository root.
+# .github/workflows/ci.yml). Run from the repository root.
 #
 #   scripts/mysql-integration-shard.sh count            -> number of shards
 #   scripts/mysql-integration-shard.sh list <shard>     -> that shard's packages
@@ -36,18 +35,27 @@ set -euo pipefail
 # runs without it, which only matters for a local `list`.
 shopt -s inherit_errexit 2>/dev/null || true
 
-SHARD_COUNT=3
+SHARD_COUNT=5
 
-# Seconds of tests per shard in the integration (8.0) run of main on
-# 2026-11-14, with consoleapp's parts placed as in SPLIT_PARTS below: about
-# 1100 / 640 / 990 (shard 1: 700 plus SQLCompare's 394; shard 2: 1037 less
-# SQLCompare's 394). Keep the catch-all shard the one with many small
-# packages. consoleapp is named in no shard here: SPLIT_PARTS and
-# SPLIT_REST_SHARD below decide where it runs.
+# Five shards since 2026-11-29. With three, shards 1 and 3 took 24 to 27
+# minutes and set the length of every CI run. Seconds of tests per shard in
+# main's integration (8.0) run 46077408304 (2026-11-27), with this placement:
+# about 820 / 940 / 640 / 615 / 620.
+#   1: internal/console alone was 712 s;
+#   2: what needs the GTID source (consoleapp's Flashback part, 632 s);
+#   3: consoleapp's SQLCompare A-D part (458 s), test/e2e, internal/verify;
+#   4: internal/reconstruct (453 s) and the next three largest;
+#   5: every other package (about 250 s of small ones) and the rest of
+#      consoleapp (370 s), with mydumper.
+# Keep the catch-all shard the one with many small packages. consoleapp is
+# named in no shard here: SPLIT_PARTS and SPLIT_REST_SHARD below decide
+# where it runs.
 shard_list() {
   case "$1" in
-    1) echo "internal/console internal/cli internal/cascade internal/doctor internal/metadata test/e2e" ;;
-    2) echo "internal/streamrun cmd/bintrail-mcp internal/icebergexport internal/verify internal/shim" ;;
+    1) echo "internal/console internal/cli internal/cascade internal/doctor internal/metadata" ;;
+    2) echo "internal/streamrun cmd/bintrail-mcp internal/icebergexport internal/shim" ;;
+    3) echo "test/e2e internal/verify" ;;
+    4) echo "internal/reconstruct internal/readrouter internal/oracle internal/pgshim" ;;
     *) echo "" ;;
   esac
 }
@@ -69,7 +77,7 @@ shard_list() {
 # (about 440 s together): a shard runs one part of the package.
 #
 # Flashback stays in shard 2: two of its tests need the GTID source, which
-# ci.yml and release.yaml start only in shard 2 (with internal/streamrun).
+# ci.yml starts only in shard 2 (with internal/streamrun).
 #
 # Patterns that do not overlap, used both ways, cannot leave a test out or
 # run it twice as long as none has a "/" (with one, -test.run and -test.skip
@@ -82,10 +90,10 @@ shard_list() {
 #     (check-split).
 SPLIT_PKG="consoleapp"
 SPLIT_PARTS=(
-  '1:^TestIntegrationSQLCompare[A-D]'
+  '3:^TestIntegrationSQLCompare[A-D]'
   '2:^TestIntegration(Flashback|SQLCompare($|[E-Z]))'
 )
-SPLIT_REST_SHARD=3
+SPLIT_REST_SHARD=5
 
 # What check-split reads in the logs.
 SPLIT_MARK="mysql-integration-shard: split"
@@ -102,7 +110,7 @@ check_shard() {
     '' | *[!0-9]*) die "shard must be a number from 1 to $SHARD_COUNT, got '$1'" ;;
   esac
   [ "$1" -ge 1 ] && [ "$1" -le "$SHARD_COUNT" ] \
-    || die "shard must be from 1 to $SHARD_COUNT, got $1 (the ci.yml and release.yaml matrices and SHARD_COUNT must agree)"
+    || die "shard must be from 1 to $SHARD_COUNT, got $1 (the ci.yml matrix and SHARD_COUNT must agree)"
 }
 
 # Import paths of every package with integration-tagged test files.

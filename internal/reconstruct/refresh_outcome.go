@@ -23,6 +23,14 @@ const (
 	// (the same file, its footer and all) and not brought up to date
 	// (pgskips.go). It did not stop the run.
 	RefreshVerdictNotCovered = "not-covered"
+	// RefreshVerdictRefusedBadChain: a PostgreSQL table whose delta beside
+	// its file holds keys wrongly, which would have been published as it is
+	// (ErrPGBadChain). A full read of the table fixes it.
+	RefreshVerdictRefusedBadChain = "refused-bad-chain"
+	// RefreshVerdictRefusedUnverified: the same, with a delta that could
+	// not be checked (ErrPGChainUnverified). Nothing is known to be wrong;
+	// the next update checks it again.
+	RefreshVerdictRefusedUnverified = "refused-unverified"
 )
 
 // RefreshOutcome is one table's verdict in a refresh run.
@@ -37,7 +45,8 @@ type RefreshOutcome struct {
 // A skipped table did not stop anything; the run ended before reaching it.
 func (o RefreshOutcome) Refused() bool {
 	switch o.Verdict {
-	case RefreshVerdictRefusedGap, RefreshVerdictRefusedDDL, RefreshVerdictRefusedRenumbered, RefreshVerdictRefused:
+	case RefreshVerdictRefusedGap, RefreshVerdictRefusedDDL, RefreshVerdictRefusedRenumbered, RefreshVerdictRefused,
+		RefreshVerdictRefusedBadChain, RefreshVerdictRefusedUnverified:
 		return true
 	}
 	return false
@@ -79,6 +88,8 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 			notCovered[k] = r.NotCovered
 		}
 		switch {
+		case r.PGChainFault != "":
+			deltaDetail[k] = "written again in full, row by row: " + r.PGChainFault
 		case r.TableDelta && !r.DeltaPairWritten:
 			deltaDetail[k] = fmt.Sprintf("no events in the window; the previous file and its %d delta pairs were kept as they are (last pair %d)",
 				r.DeltaChainFiles, r.DeltaSeq)
@@ -87,6 +98,15 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 				r.DeltaSeq, r.DeltaChainFiles, r.DeltaDeadRows, r.DeltaUpsertRows)
 		case r.DeltaCompacted != "":
 			deltaDetail[k] = "written again in full: " + r.DeltaCompacted
+		}
+		// Written right, as text, where a snapshot stores columns typed:
+		// said beside whatever else the detail says, so the table's lost
+		// speed is seen where the update is reported.
+		if r.PGTypedFallback != "" {
+			if deltaDetail[k] != "" {
+				deltaDetail[k] += "; "
+			}
+			deltaDetail[k] += r.PGTypedFallback
 		}
 	}
 
@@ -99,6 +119,10 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 			out = append(out, RefreshOutcome{t, RefreshVerdictRefused, ""})
 		case bad && errors.Is(err, ErrBinlogRenumbered):
 			out = append(out, RefreshOutcome{t, RefreshVerdictRefusedRenumbered, err.Error()})
+		case bad && errors.Is(err, ErrPGChainUnverified):
+			out = append(out, RefreshOutcome{t, RefreshVerdictRefusedUnverified, err.Error()})
+		case bad && errors.Is(err, ErrPGBadChain):
+			out = append(out, RefreshOutcome{t, RefreshVerdictRefusedBadChain, err.Error()})
 		case bad && errors.Is(err, ErrCaptureGap):
 			out = append(out, RefreshOutcome{t, RefreshVerdictRefusedGap, err.Error()})
 		case bad && (errors.Is(err, ErrSchemaChanged) || errors.Is(err, ErrDestructiveDDL)):

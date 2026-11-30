@@ -56,9 +56,15 @@ CLI deployment).
 
 ### The web interface: "+ Add server" (recommended)
 
-If you brought up the [Docker Compose stack](install.md) — the *same*
-`install.sh` MySQL uses — you already have everything. Do the [source-side
-setup](#postgresql-side-setup) below first, then:
+Install DBTrail with the installer for PostgreSQL servers, which sets up the
+same [Docker Compose stack](install.md) and prints the next steps for
+PostgreSQL:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgres.sh | sh
+```
+
+Do the [source-side setup](#postgresql-side-setup) below first, then:
 
 1. Open the web interface (**http://127.0.0.1:8090**) and sign in.
 2. **+ Add server** → **Open the full form** (the link at the foot of the
@@ -74,6 +80,17 @@ setup](#postgresql-side-setup) below first, then:
    remediation card; a table that is not at `REPLICA IDENTITY FULL` is a
    failure, and the server is not added until it is fixed). Capture resumes
    automatically on restart.
+
+The form also holds one box, ticked on a new server: **Let the PostgreSQL port
+send to this PostgreSQL, read-only and as the source user above, a SELECT the
+copy does not answer**. It is the question `server add` asks on a terminal
+([forwarding with the capture account](#forwarding-with-the-capture-account)).
+Leave it ticked: without it, or a forwarding user of its own, the
+[PostgreSQL port does not serve the server](#the-port-serves-a-server-only-when-it-can-forward).
+Unticking it later (**Servers**, **Edit**) takes it back.
+No second role is needed for it. A forwarding user of its own, for a port that
+should send more than that, is behind **Advanced: use a separate forwarding
+user** in the same form.
 
 From a terminal, the same thing is one command (the publication is the one
 you created above; the slot is created for you and named `bintrail_<database>`
@@ -96,8 +113,8 @@ the copy does not answer it
 ([forwarding with the capture account](#forwarding-with-the-capture-account))?
 Enter is yes. Without a terminal (a script, or the Docker `dbtrail` command,
 which sends the option file on standard input) nothing is asked and the answer
-is no, and the command says so, unless `--capture-account` or this line in the
-option file says yes:
+is no, and the command says so and how to turn it on, unless
+`--capture-account` or this line in the option file says yes:
 
 ```ini
 [dbtrail-forward]
@@ -106,8 +123,9 @@ capture-account = yes
 
 `--no-capture-account` (or `capture-account = no`) says no. `capture-account`
 alone on its line is yes, as an option alone is in MySQL, even with a comment
-after it; `capture-account =` with nothing after it says nothing. With no the copy
-answers alone, and a statement it cannot answer gets an error;
+after it; `capture-account =` with nothing after it says nothing. With no, and
+no forwarding user of its own, the
+[PostgreSQL port does not serve the server](#the-port-serves-a-server-only-when-it-can-forward);
 `bintrail-console server forward-user <server> --capture-account` turns it on
 later.
 
@@ -330,9 +348,10 @@ Instead:
   This rests on the capture's record of dropped changes, which is saved with
   its checkpoint. Until the next checkpoint (0.3 s on a healthy capture, in
   one measurement) a table can still read as current. A capture that has
-  saved its state and then cannot save it again leaves later drops
-  unrecorded, so the port can keep answering that table from its copy with
-  no notice ([#3202](https://github.com/dbtrail/dbtrail/issues/3202)).
+  saved its state and then cannot save it again keeps its later drops in
+  memory only, so the PostgreSQL port stops trusting the record once that
+  goes on for more than a minute while your PostgreSQL writes (see
+  [When capture stops saving its state](#when-capture-stops-saving-its-state)).
   Where the file cannot be published again as it is (a snapshot read from S3,
   or with `--baseline-carry-forward-unchanged` off), the update is refused for all the
   tables (`refused-gap`, naming the table). A full read brings the copy up to
@@ -920,6 +939,40 @@ takes one full read of the source to bring it into the copy, as it does for a
 new table on a MySQL source: where the schedule may take full reads, and no
 more than a few times for the same table.
 
+In that same read of the source, each update also asks the catalog what
+columns every table of the publication has now, and compares them with the
+columns the table's file in the previous snapshot records: names, types, and
+each column's position number, which tells a column that was dropped and added
+again under the same name from the one the snapshot holds values for.
+PostgreSQL's change stream describes a table only when it next carries a
+change of it, so a column dropped, added, renamed or retyped on a table that
+nothing has written to since is recorded nowhere else. A table that differs
+stops the update the way a column change the stream did record stops it: no
+snapshot is published by that update, the run names each such table with what
+changed (`dropped amount`, `added region`, `retyped total`), and the schedule
+takes a full read of the source in its place where it may take full reads.
+Where it may not, updates stay refused, with the tables named, until a full
+read is taken. An index, a default, `NOT NULL`, a comment or a grant changes
+no column and stops nothing. Only the catalog is read: nothing is created or
+written on the source.
+
+Two limits. The catalog is read once, at the start of the update: a column
+changed after that read and before the snapshot is published is in that
+snapshot with its old columns, and the next update sees it. And when the
+source cannot be reached for that read, the update still publishes from the
+changes it captured, as it does for new tables, and the run says that neither
+new tables nor changed columns were looked for. An update that has no captured
+change to apply is skipped before it reads anything, so on a source with no
+writes at all a changed column is seen at the first update after the next
+write to any table. `bintrail baseline refresh` on the command line does not
+read the source and makes no such comparison.
+
+A full read copies tables in parallel, each on a connection of its own to the
+source. One started by DBTrail itself (the Create button, a schedule,
+`snapshot run`) copies four tables at once, as a MySQL full read does, so at
+most four connections to the source copy tables at a time. `bintrail-pg baseline` takes its number from `--parallelism`, one per
+CPU of the machine it runs on unless set.
+
 A full read starts from the replication slot's position, so it needs the slot
 to have one. On a busy source capture can take a while to get its slot:
 PostgreSQL finishes creating a slot only when every write transaction that was
@@ -960,7 +1013,9 @@ What to know:
   the loaded rows. Not made: other indexes and constraints, collations,
   comments, grants, and any type or sequence a default refers to that the table
   does not own; a snapshot taken before these facts were recorded is refused
-  (take a new one). `--output-format mydumper` is refused.
+  (take a new one). `--output-format mydumper` is refused. The web
+  interface's **Build a .sql backup for any moment** on a PostgreSQL server
+  builds these same files, and its download is one `.tar.gz` of them.
 - **A change to the table's columns or primary key refuses**, a type-only
   change included: the fold compares the shape the snapshot recorded with every
   shape the stream saw up to the point, and the key the changes were captured
@@ -1068,9 +1123,13 @@ What to know:
   long the index keeps its changes, and rewrites. A changed table keeps its
   file too, with small files of its changes beside it
   (`<table>.000000.pgdead` and `.pgnew`), unless `BINTRAIL_PG_TABLE_DELTAS=0`
-  (`pg-table-deltas = off`) turns that off; it is written in full when its
-  changes pass a quarter of its rows, when its file grows too old for the
-  index to reach back, or when the delta cannot be written. Everything that
+  (`pg-table-deltas = off`) turns that off. Each update adds one pair of
+  those files, and the table is written in full again when it has 12 pairs
+  (an hour of updates five minutes apart: every statement on the copy reads
+  the file and all its pairs, so a long chain makes the reports slower), when
+  the chain is a day old or its files pass half of the table file's, when its
+  file grows too old for the index to reach back, or when the delta cannot be
+  written. Everything that
   reads the copy reads them with the file; a views file that follows later
   snapshots (`bintrail views` without `--pin-snapshot`) refuses such a table
   and says to pin it. `--table-deltas` is the MySQL setting.
@@ -1106,8 +1165,18 @@ listener, its own workers, its own memory.
 
 - **The database name picks the server**: its id or its name, as the web
   interface shows them. The username is free, except that a server's
-  application login, used as the username, opens that server whatever database
-  is named.
+  application login, used as the username, opens that server and no other. With
+  an application login the database name does not pick the server, but it is
+  checked: a name that is **another server** (its id or its name) is refused
+  with `28000` and an error that names the login's own server, for example
+  `user "app" is the application login of server "prod" and opens that server
+  only, and database "staging" is another server; connect with
+  dbname=prod, or use the other server's login`. Before, such a connection was
+  made to the login's own server and nothing said so. The login's own server
+  (by id or name) connects, and so does a name that is no server at all (the
+  database of your application behind a proxy, `postgres`, no database): it
+  opens the login's own server, as before. Names are matched as written, so
+  `STAGING` is not the server `staging`.
 - **The password** is the one created for SQL clients in the web interface
   (`dbtrail port on`), the access token, or the application login's own. The
   port is open while the port for SQL clients is turned on in the web
@@ -1119,8 +1188,9 @@ listener, its own workers, its own memory.
 - **Who answers depends on what the server forwards with.** `server add` asks
   once whether the port may forward as the user DBTrail connects with;
   `--forward-user`, or `[dbtrail-forward]` in the option file, names a
-  forwarding user of its own instead, and the web interface's form has that
-  user's two fields. With the capture account, a `SELECT` whose every table
+  forwarding user of its own instead. The web interface's form has a box for
+  the first, unticked until somebody ticks it, and the user's two fields
+  behind **Advanced: use a separate forwarding user**. With the capture account, a `SELECT` whose every table
   is a table of the copy, and that the copy is not known to answer as
   PostgreSQL does, runs on your PostgreSQL, read-only
   ([forwarding with the capture account](#forwarding-with-the-capture-account)).
@@ -1128,15 +1198,13 @@ listener, its own workers, its own memory.
   answer as PostgreSQL does, and a client's transaction block, run on your
   PostgreSQL as that user, read-only
   ([the forwarding user](#transactions-on-the-source-the-forwarding-user)).
-  With neither (the answer no, `--no-forward`, or a script that said nothing)
-  the copy answers every statement, nothing is sent to your PostgreSQL, and a
-  statement the copy cannot answer gets an error, as does one it would answer
-  with other rows than PostgreSQL (a `char(n)` column
-  [compared, measured or concatenated](#which-side-answers-a-statement-on-the-postgresql-port),
-  refused with `0A000`), until one is set
+  With neither (the box unticked, the answer no, or `--no-forward`) the
+  [PostgreSQL port does not serve the server](#the-port-serves-a-server-only-when-it-can-forward):
+  a client that connects gets an error at login that says why and how to
+  serve it, until one is set
   (`bintrail-console server forward-user <server> --capture-account`, or
-  `-u <user> -p` for a user of its own, or the server's Forwarding user in the
-  web interface).
+  `-u <user> -p` for a user of its own, or the box and the Forwarding user on
+  the server's form in the web interface).
 - **Fresh or fast, per server, as on the MySQL port.** In fresh mode, the
   default, each table's newest changes captured from PostgreSQL are laid over
   its snapshot, so a row written a moment ago shows without waiting for the
@@ -1172,28 +1240,82 @@ listener, its own workers, its own memory.
     out of the box, with 256 clients connected at most
     (`--max-connections`); in the compose `.env`, `PG_ROUTER_WORKERS` and
     `PG_ROUTER_MAX_CONNECTIONS`. The measurement above ran 8 at once.
+  - **One worker more is kept for short statements.** The copy runs up to
+    `--workers` plus 1 statements at once. The extra one is for statements
+    whose plan on your PostgreSQL reads one table and joins nothing (a sum of
+    one warehouse, a count with a filter), so they do not wait behind a
+    report. The reports, and every statement the port has no plan for, run
+    as before: at most `--workers` at once. A short statement takes any free
+    worker. See
+    [The copy's worker for short statements](#the-copys-worker-for-short-statements).
   - **Switching a server from fresh to fast** makes the connections already
     open read the snapshot from their next statement on: an answer older
     than the one before it on the same connection, which is told once by a
     NOTICE.
-  What fresh mode does not cover yet, where the answer comes from the
-  snapshot alone. The client is told only by a NOTICE that comes with the
-  answer (drivers that drop notices, or `client_min_messages` above
-  `notice`, hide it), and the statement is not sent to the source for it:
+  When a table's recent changes are not ready, a light statement is not
+  answered from the snapshot alone: it goes to the source, which answers it
+  (`copy_too_old` in `/status`), as the MySQL router sends it to MySQL. The
+  same happens when the recent changes it would read are older than what an
+  earlier answer of the copy on the same connection read, so a value the
+  connection was shown does not go back. Both are decided before the copy
+  runs anything, over the simple and the extended protocol alike, and what
+  a connection was shown is kept per connection until it closes.
+  **Heavy statements prefer the copy even with older data.** A statement
+  whose plan on your PostgreSQL is over the port's cost thresholds (the
+  same verdict that sends it to the copy, see
+  [Which side answers a statement](#which-side-answers-a-statement-on-the-postgresql-port))
+  stays on the copy in both cases: it is answered from the snapshot alone,
+  or with the older changes, and the client is told by a NOTICE. The one
+  exception is the rule below for a table the source already answered the
+  connection about. On a connection with nowhere else to send the statement
+  (a server that hides tables or columns sends nothing to its source) the
+  copy answers every statement that way, and so it does for a light one
+  the source cannot take right now: the source cannot be reached
+  (`source_unreachable`), or the capture account's gate keeps the statement
+  from it (`capture_gate`). A NOTICE comes with the answer; drivers that
+  drop notices, or `client_min_messages` above `notice`, hide it. `/status`
+  counts the heavy statements answered this way under
+  `heavy_older_on_copy`, by kind: `tails_not_ready` (from the snapshot
+  alone) and `older_than_earlier` (older than an earlier answer on the
+  connection); the router's log says it at info level once a minute, and
+  says the same of the light statements sent to the source for it, which
+  `/status` counts under `copy_too_old`. A table that cannot have recent
+  changes laid over it at all (capture does not record it, its key is of a
+  type they do not take, they stopped over their memory budget until the
+  next snapshot), and a statement whose tables cannot be told from its text
+  (a name with a letter outside ASCII, say), are treated the same way: the
+  source answers a light statement, and a heavy one is answered from the
+  snapshot with a NOTICE that says why. The MySQL port answers those from
+  the snapshot with nothing said. The recent changes can be missing in
+  these cases:
   - **Right after a snapshot update**, each table's recent changes are
     gathered again from the new snapshot on, which takes a few seconds; until
-    then statements on that table are answered from the snapshot.
+    then light statements on that table go to the source.
   - **The first statement on a table** after the router starts, or after the
     server turns to fresh mode, starts gathering that table's changes: it,
-    and any statement in the next moments, may still answer from the
-    snapshot.
+    and any light statement in the next moments, may still go to the source.
+    This moves light reads to the source for a few seconds after each start,
+    as on the MySQL router; heavy ones stay on the copy.
   - **A table with no write since capture started** has no recent changes to
     lay over it, which is the right answer for that table alone. But a
     statement answers fresh only when every table it reads does, so a join
-    with such a table is answered from the snapshot for all of its tables.
+    with such a table is not answered fresh for any of its tables.
   - **Waiting for the source** (`BINTRAIL_SQL_FRESH_WAIT`) does not apply to
     PostgreSQL yet: a statement does not wait for the newest changes to
     arrive before it reads.
+- **During an update of the recent changes, a statement does not wait, and
+  may answer from the version before that update, with no notice.** That is
+  usually seconds behind, and a minute or more in a long update. On
+  PostgreSQL there is no switch to make it wait. What does protect is partial:
+  a connection the source already answered about a table waits for the copy
+  to reach that answer, or goes to the source, so it does not read back in
+  time; that does not cover an application that writes on one connection and
+  reads on another. A table with no version yet (the first statement on it,
+  the first after a new snapshot) does wait for the running update, for at
+  most half of the statement's time limit (30 of 60 seconds by default); past
+  that it goes on as described above. While the index holds no captured
+  change at all, the first change can be missing from statements that run
+  during the update that brings it.
 - **If capture falls behind, the copy falls behind with it, as a replica
   does.** The port keeps answering from the copy and does not tell the
   client. A server's lag limit, `max_behind_source_seconds`, is off by
@@ -1203,6 +1325,52 @@ listener, its own workers, its own memory.
   (`copy_behind_source`, or `copy_age_unknown` when the lag cannot be told).
   Capture's state is read at most every 30 seconds, so a limit is not kept
   to the second.
+
+  A statement that reads a table from its snapshot alone (every table read
+  in fast mode; in fresh mode a table with no recent changes, or one whose
+  changes are not ready) is measured by what the snapshot's files record:
+  each file holds every change committed before an instant written in it,
+  and the statement is as far behind as the oldest such instant of the
+  tables it reads, by the router's clock. That number errs old, with the
+  limits named at the end of this list:
+  - It sits a minute before the moment the file was written at, so a
+    snapshot just taken reads about a minute behind. A limit under that
+    sends every such statement to the source.
+  - A table with no change is published in the next snapshot as the file it
+    was, with the instant of the update that last wrote it. The update
+    records, beside the snapshot, that it found the table unchanged through
+    its own instant, and a statement that reads the table is placed by that
+    instant: as old as the update that carried it. A snapshot published by a
+    DBTrail from before this record named the instant, or by a full read,
+    leaves such a table as old as the update that last wrote its file.
+  - A source with no write since the snapshot makes the lag grow though
+    nothing is missing, and so does a capture that stopped: capture's state
+    is not asked for this number.
+  - A full read's instant is the source's clock; an update's is the older of
+    the commit time of the newest captured change and the clock of the
+    machine that ran the update. So that a source clock ahead of the
+    router's does not make a file look new, the instant is never later than
+    when the file was last written, by the router's machine.
+  - Three cases can still read younger than the data is. With a source clock
+    ahead of the router's, a file that took minutes to write can read
+    younger by up to the lesser of the clock's lead and the time the write
+    took. A schema removed from a server and added back later leaves the
+    changes made in between uncaptured, and nothing records that gap (fresh
+    mode has the same limit). A publication that does not publish `TRUNCATE`
+    keeps the rows a `TRUNCATE` removed, under a recent age.
+
+  A file that does not record the instant has no age and its statements go
+  to the source under any limit (`copy_age_unknown`): a full read taken by
+  a version before 0.137.0 that no snapshot update has written again since,
+  a copy that is not in a local folder. The next snapshot update or full
+  read of the table records it. The same goes, for as long as it lasts, for
+  a table capture lost or dropped changes of since its rows were read, a
+  table outside the schemas the server captures now, a capture that has
+  saved no state for more than a minute after the file was read or written,
+  a server whose captured schemas are not known to the console, and an index
+  that cannot be asked what capture lost. In fast mode, pick a limit above
+  the time between snapshot updates plus a minute, or the copy answers only
+  right after each update.
 - **The copy answers what it answers as PostgreSQL does.** With the server's
   forwarding user, each statement is decided on its own: the copy answers it
   when everything in it is known to give PostgreSQL's answer there and its
@@ -1211,12 +1379,19 @@ listener, its own workers, its own memory.
   A transaction block the client opens, and a catalog statement the copy does
   not answer, go to the source too (see
   [Transactions on the source](#transactions-on-the-source-the-forwarding-user)).
-  A server without a forwarding user is answered from the copy alone, and a
-  statement the copy cannot answer gets its error. `round()` and `avg()` are
+  A server the port cannot forward for is not served at all
+  ([below](#the-port-serves-a-server-only-when-it-can-forward)). `round()` and `avg()` are
   written PostgreSQL's way on every connection (see
   [Which side answers a statement](#which-side-answers-a-statement-on-the-postgresql-port)):
   `round(avg(amount), 2)` of a `numeric` is `500.00`, as on the source, not
-  `500`. Without a forwarding user, a `round()` or an `avg()` the copy would
+  `500`. A division or an `avg()` of a `numeric` written without a `round()`
+  is the one place where the copy's text is not always the source's: the
+  copy answers the same quotient, a `numeric`, with 16 decimals, where
+  PostgreSQL writes 12 for a quotient of 10000 and more and 20 for one
+  below 1 (see
+  [Which side answers a statement](#which-side-answers-a-statement-on-the-postgresql-port)).
+  On a server that hides tables or columns, which sends nothing to its
+  source, a `round()` or an `avg()` the copy would
   write otherwise (`avg()` of a `numeric`, `round()` of a `double precision`,
   a `round()` beside a `UNION`) is refused with error `0A000`, never answered
   with other digits. A statement that is not a
@@ -1238,9 +1413,14 @@ listener, its own workers, its own memory.
   common types, psycopg on a binary cursor), they are sent in binary, the
   same bytes the source sends. Some columns are announced as `text`, with the
   text PostgreSQL writes:
-  - `json`, `jsonb`, `varchar(n)`, `char(n)`, enums and the other types the
-    copy keeps as text (the [table below](#how-each-type-reads-in-sql-on-the-copy)
-    lists them);
+  - `json`, `jsonb`, enums and the other types the copy keeps as text (the
+    [table below](#how-each-type-reads-in-sql-on-the-copy) lists them);
+  - `varchar(n)` and `char(n)`, except a column of one of those types that the
+    statement's own select list returns as it is, named by itself
+    (`c_last`, `c.c_credit`), which is announced with its type and length as
+    on the source. Not when a `UNION`, `VALUES` or a cast anywhere in the
+    statement may change it, or behind a `*`. A `char(n)` is sent without its
+    padding either way;
   - `interval`: JDBC reads a column of that type by asking the server's
     catalog about the type, which this port answers only for the types it
     announces, so `getObject` would fail; as text every driver reads it;
@@ -1256,8 +1436,12 @@ listener, its own workers, its own memory.
   An expression's type is the one the copy computes it with, which is not
   always PostgreSQL's: a `round()` the copy answers is PostgreSQL's
   `numeric`, with exactly the decimals PostgreSQL writes, on every
-  connection (`avg()` of a `numeric` or of whole numbers, which PostgreSQL
-  writes with 16 to 20 decimals, is refused on the copy), and an aggregate or a literal of a `numeric` keeps its
+  connection (`avg()` of a `numeric` or of whole numbers and a division of a
+  `numeric`, which PostgreSQL writes with 12 to 20 decimals, are a `numeric`
+  of 16 decimals on the copy; on a server that hides tables or columns such an
+  `avg()` is refused), `sum()` of a `smallint` or an `integer` is a `bigint`
+  as on PostgreSQL (on a connection that can reach its source; with
+  `DISTINCT`, `FILTER` or `OVER` it is a `numeric`), and an aggregate or a literal of a `numeric` keeps its
   precision and scale here (`numeric(10,2)`) where PostgreSQL reports none. A
   `numeric` declared without precision is a `numeric(38,18)` here and is
   written with its 18 decimals (`12345.678000000000000000` where the source
@@ -1306,6 +1490,25 @@ listener, its own workers, its own memory.
   TLS the port also offers SCRAM-SHA-256-PLUS, which binds the login to the
   certificate the client saw, so a client with `channel_binding=require`
   refuses anything that relays between it and the port.
+- **Before the login.** A connection holds one of the port's places
+  (`--max-connections`) from the moment it is accepted. It has **30 seconds**
+  to finish logging in, and then it is closed. Until it has logged in, one
+  message from it may be at most **64 KB** (a larger one ends the
+  connection); after the login a statement may be up to 16 MB. When every
+  place is taken and a new connection arrives, the port looks for a
+  connection that has held its place for **more than 1 second without
+  sending its proof of the password**: the one that has waited longest loses
+  its place to the newcomer (one that sent nothing at all before one that
+  started its login), and is closed without a word. A client that was only
+  slow connects again. A connection whose proof reached the port keeps its
+  place while the proof is checked and its server is opened, and a
+  connection that has logged in is never closed to make room: when every
+  place is a client's, the newcomer gets `53300` (the limit is reached), as
+  before. The port still belongs behind a firewall or a proxy that limits
+  who may connect. Closing the connection that waited longest protects the
+  port from connections that sit idle; it does not protect it from a client
+  that connects again as fast as it is closed, and it is not a limit per
+  address.
 - **TLS with the MySQL port's certificate.** Give the same files the MySQL port
   takes (`router --tls-cert`) with `--tls-cert` and `--tls-key`, and a client
   that trusts their CA connects with `sslmode=verify-ca`, or
@@ -1363,27 +1566,78 @@ the SQL memory, so four at once can take 8GB, plus the recent changes fresh
 mode holds (up to a fifth of the process's memory for each server in fresh
 mode): on a 16GB machine, set `--workers 2`.
 
+The threads of each statement are worked out from the machine unless
+`--threads` gives a number: the vCPUs this process may use shared among the
+`--workers`, rounded up, between 1 and 16. The worker kept for short
+statements gets the same number. So with the default 4 workers, 8 vCPUs give
+2 threads each and 16 give 4; with `--workers 2`, 8 vCPUs give 4. The vCPUs are what the Go runtime counts for the
+process (`GOMAXPROCS`): the CPUs it may run on and, in a container, its CPU limit,
+rounded up and, on a machine with 2 CPUs or more, never below 2 (a limit of
+1 or 1.5 CPUs counts as 2); a `GOMAXPROCS` set in the environment is
+used as it is. It is worked out once, at start; the start-up lines say the
+number and where it came from. More threads let one statement use more
+memory: a large join that fits its `--sql-memory` at 2 threads may spill to
+disk, or fail, at 16 on a 64 vCPU machine; lower `--threads` or raise
+`--sql-memory` for it.
+
+Why vCPUs and not cores, and why round up: the reports are CPU-bound, and a
+thread with no core to run on waits at no cost, while a core with no thread
+stays idle. Measured with 3 reports at once over a real copy, on a 16 vCPU
+Intel machine (two hyperthreads per core), 6 threads each answered 72.8
+reports a minute and 3 threads 58.8, with the machine 46 % idle. On Graviton
+and AMD, where a vCPU is a core, 3 or 4 threads gave the same (within 2 %).
+With fewer threads one report alone takes longer (21 % with 3 threads instead
+of 4 on Graviton); on a full machine the reports together kept the same pace
+there, and on Intel with hyperthreads more threads finished more. The statements the router passes to your
+PostgreSQL are kept fast by the workers' lower CPU priority (below), not by
+leaving cores free.
+
+Why the worker kept for short statements is not counted: it is almost never
+busy, since what it runs reads one table, joins nothing and ends in
+milliseconds. Counting it gave a vCPU's worth to a worker that sat idle. With
+`--workers 2` on 8 vCPUs and two heavy reports running all the time, 3
+threads each kept 6 of the 8 vCPUs busy and left the machine about 30 % idle,
+and the median report took 4.7 s instead of 3.8 s with 4. When the kept
+worker does run beside the reports, the vCPUs are over-subscribed for a
+moment, by a quarter with the default 4 workers and up to twice with
+`--workers 1`; 12 threads on 8 vCPUs cost nothing measurable.
+
 Capture comes first on the cores. The compose service and the packaged
 systemd unit run this process at a lower CPU priority than capture
 (`cpu_shares: 256`, `PG_ROUTER_CPU_SHARES` in the compose `.env`;
 `CPUWeight=25` in the unit), as they run the MySQL router: when every core is
 busy, capture and the snapshot update are served first and the statements
 here take longer. The process does not read that priority; `--workers` and
-`--threads` stay as set. Started by hand it has the priority of whatever
+`--threads` stay as set (`--threads auto` counts the vCPUs, not the priority). Started by hand it has the priority of whatever
 starts it.
+
+Inside the process, the router's own work comes before the copy's. Each
+statement on the copy runs in a worker process of its own, started 10 nice
+steps below the router (`BINTRAIL_SQL_WORKER_NICE`, 0 to 19; `off` runs them
+at the router's priority). While the machine has idle cores this changes
+nothing. When reports fill every core, the statements the router passes to
+your PostgreSQL get a core first instead of waiting behind DuckDB's threads,
+and the reports take a little longer. The step is relative: a router that
+already runs at nice 5 starts its workers at 15, never higher than 19. Linux
+only; lowering a priority needs no privilege, so it works in an unprivileged
+container. A worker that cannot be lowered runs at the router's priority, and
+the log says why once (`statements run at the same CPU priority as this
+process`). Where the workers' cgroups have the `cpu` controller enabled (it is
+not the case in the compose stack or the packaged units, which enable memory
+only), each worker competes as a group of its own and the step has no effect.
 
 | Flag | Environment variable | Default | What it does |
 |---|---|---|---|
 | `--listen` | `BINTRAIL_PG_ROUTER_LISTEN` | `127.0.0.1:5433` | Where the port listens |
 | `--tls-cert` | `BINTRAIL_PG_ROUTER_TLS_CERT` | none: a certificate made up at start | The certificate (PEM, its chain after it) a client that asks for TLS gets. Requires `--tls-key` |
 | `--tls-key` | `BINTRAIL_PG_ROUTER_TLS_KEY` | none | Its private key (PEM, not encrypted with a passphrase) |
-| `--workers` | `BINTRAIL_PG_ROUTER_WORKERS` | 4 | How many statements run on the copy at once (1 to 16). The rest wait their turn |
-| `--threads` | `BINTRAIL_PG_ROUTER_THREADS` | 2 | Threads each statement may use (1 to 16) |
+| `--workers` | `BINTRAIL_PG_ROUTER_WORKERS` | 4 | How many statements run on the copy at once (1 to 16). The rest wait their turn. The copy has one worker more, kept for statements that read one table and join nothing, so it runs up to this plus 1 at once ([why](#the-copys-worker-for-short-statements)) |
+| `--threads` | `BINTRAIL_PG_ROUTER_THREADS` | `auto` | Threads each statement may use (1 to 16), or `auto`: the vCPUs over `--workers`, rounded up ([above](#sql-on-the-copy-from-psql)) |
 | `--sql-memory` | `BINTRAIL_CONSOLE_SQL_MEMORY` | 2GB, or the value saved in the web interface | Memory each statement may use |
 | `--max-connections` | `BINTRAIL_PG_ROUTER_MAX_CONNECTIONS` | 256 | Clients connected at once (1 to 1024). One more is refused with an error |
 | `--max-source-connections` | `BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS` | 16 | Connections to the servers' own PostgreSQL held at once, every server together (1 to 1024). A client holds one while a statement the source answers, its plan, or its transaction block runs there; past the limit the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused (`53300`) |
 | `--max-wait` | `BINTRAIL_PG_ROUTER_MAX_WAIT` | none | How long a statement waits for its turn before it is refused (`53000`, `copy_wait_timeout`; it is not sent to the source) |
-| `--sql-port-max-rows` | `BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS` | the port's row cap | Most rows one statement returns |
+| `--sql-port-max-rows` | `BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS` | 200,000 | Most rows one statement returns; a result with more is refused with `54000`, not cut |
 | `--token` | `BINTRAIL_CONSOLE_TOKEN` | none | The access token, one more password. It does not open the port |
 | `--servers-file` | `BINTRAIL_CONSOLE_SERVERS` | `~/.config/bintrail/console-servers.yaml` | The servers file the web interface manages. Read, never written |
 
@@ -1453,13 +1707,14 @@ To set or change it on a server that is already added:
 bintrail-console server forward-user <server> -u app_ro -p
 ```
 
-or in the web interface, edit the server (Forwarding user and password). It is
+or in the web interface, edit the server (**Advanced: use a separate forwarding
+user**, then Forwarding user and password). It is
 laid over the source's own address, database and parameters (`sslmode`
 included), and must be another user than the one DBTrail captures with: the
 port never runs anything as that one, which holds `REPLICATION` and reads every
 published table, unless the server says yes to that
-([below](#forwarding-with-the-capture-account)). Without a forwarding user, every statement, a transaction
-block's too, is answered by the copy alone, as before. Changing the forwarding user, or removing the
+([below](#forwarding-with-the-capture-account)). A server with neither is
+[not served](#the-port-serves-a-server-only-when-it-can-forward). Changing the forwarding user, or removing the
 server, closes the connections that use it; clients reconnect.
 
 - **Read-only, three ways.** A statement that is not a read is refused before
@@ -1560,6 +1815,61 @@ server, closes the connections that use it; clients reconnect.
   the catalog statements it recognizes, time travel).
 
 
+### The port serves a server only when it can forward
+
+Since 0.140.0 the PostgreSQL port serves a server only when it can send what
+the copy does not answer to the server's PostgreSQL: as a forwarding user of
+the server's own ([above](#transactions-on-the-source-the-forwarding-user)), or
+as the user DBTrail connects with
+([below](#forwarding-with-the-capture-account)). Either one serves the
+server; a server with neither is refused. Statements the port forwards to the source do not leave an audit record yet: with this release every PostgreSQL server the port serves forwards part of its statements, so fewer of the port's reads are recorded, and those reads run on the source as the forwarding account. This is fixed later (#3256). Where a person is asked, the
+capture account is what is offered first: Enter is yes at `server add` on a
+terminal, and the box is ticked on the web form of a new server. A script
+that says nothing gets no. A forwarding user of its own that can only read
+is still what this guide recommends, and nothing requires it; a server that
+already forwards as the capture account needs nothing at the upgrade. A connection that could reach only the copy got,
+for some statements, rows PostgreSQL would not return, with no error, so such
+a connection is no longer made.
+
+A client of a server the port cannot forward for is refused at login, before
+any statement, with `FATAL` error `08004` that names the server, says why,
+and gives both ways to serve it:
+
+```text
+FATAL:  the PostgreSQL port does not serve server "shop": it has no forwarding user, and forwarding as the account DBTrail captures with is turned off for it. ...
+```
+
+The reasons: no forwarding user and the answer about the capture account is
+no; a saved forwarding user that is the user DBTrail connects with while that
+answer is no (with the answer yes the port forwards as that account, behind
+its gate); a saved forwarding user that cannot be read; a source URL the
+capture account cannot forward over (a socket, a `replication` parameter, a
+user named in a parameter); a server with no source.
+
+Everything else of the server goes on: capture records its changes,
+snapshots are taken, and the web interface and the MySQL port read it as
+before. The daemon says once at boot, per server, that the port does not
+serve it; the server's Overview has a card with the same words; and
+`GET /api/servers` carries them in `pg_port_refused`. Once the server can
+forward, the next connection is served, without a restart.
+
+When the user DBTrail connects with is a superuser, or can bypass row-level
+security (`BYPASSRLS`), the checks of `server add` and of the web form warn
+(**Power of the user DBTrail connects with**), and so does saving the yes
+(`server forward-user <server> --capture-account`). What the port sends as
+that user is still a read-only `SELECT` whose every table is a plain table of
+the copy, and a table under row-level security is never sent; the warning
+says that less power leaves less behind that check, and gives the statements
+for a role that can only replicate and read the published tables, to point
+the server's source at. A forwarding user of its own is not held to that
+check: it reads whatever its own grants allow, so grant it only what the
+port should read.
+
+A server that hides tables or columns is refused at login the same way when
+it cannot forward. When it can, it sends nothing to its source, as before:
+the copy answers it alone. What such a server refuses changes in a later
+release.
+
 ### Forwarding with the capture account
 
 A server can forward without a second role: say yes to forwarding with the
@@ -1570,9 +1880,30 @@ bintrail-console server forward-user <server> --capture-account
 bintrail-console server forward-user <server> --no-capture-account   # takes it back
 ```
 
+In the web interface it is the box on the server's form (**Servers**,
+**Edit**, or the form a PostgreSQL is added with): **Let the PostgreSQL port
+send to this PostgreSQL, read-only and as the source user above, a SELECT the
+copy does not answer**. It saves the same answer the two commands do. A
+session that may not change servers sees the box and cannot change it, and
+the SQL clients page says, for the server picked in the sidebar, what the port
+sends to its PostgreSQL.
+
 It is saved on the server and off until somebody says yes: a server added
 before this existed, or one nobody answered for, does not forward with it. A
-forwarding user of its own, when the server has one, is used instead.
+forwarding user of its own, when the server has one, is used instead. An edit
+that points the source at another user or address takes the yes back, and the
+form says so: the box has to be ticked again for the new one.
+
+Removing the forwarding user is not the same in the two places. In the web
+interface, **Remove the forwarding account** says the port then stops
+forwarding for the server, so it also takes the yes back, before the user is
+removed: nothing is sent to your PostgreSQL afterwards, and the save says so
+from what DBTrail answered. To forward as the source user instead, tick the
+box once the removal is saved. On a terminal, `server forward-user <server>
+--remove` removes the user alone: with a yes saved, the source user takes its
+place, and the command says so and names `--no-capture-account`. A server
+that hides tables or columns sends nothing to your PostgreSQL whatever is
+saved, and both the form and the SQL clients page say that for it.
 
 That role can read more than the copy holds (it can be the database owner, or
 the master user on a managed service, and read the system catalog), so with
@@ -1628,16 +1959,45 @@ the copy only when everything in it is something the copy is known to answer
 the way PostgreSQL does. What "known" means is measured, not assumed: the
 comparison harness (`internal/pgcompare`) runs the same statements on a real
 PostgreSQL and on its copy, and only what it found answering the same is let
-through. When in doubt, the source answers: the cost is a slower answer, never
-a different one.
+through. When in doubt, a cheap statement goes to the source: the cost is a
+slower answer, never a different one.
 
-The source answers:
+**An expensive statement goes to the copy even where it may answer
+otherwise.** Since 0.140.0, a statement sent without preparing it (the simple
+protocol: `psql`, and drivers that put the values in the text themselves)
+whose plan on the source is over the port's cost thresholds (`--cost-threshold`,
+`--scan-rows`) is answered by the copy, even when the list below would send it
+to the source. Such an answer can differ from PostgreSQL's: text sorted by
+bytes instead of by the database's collation (and, under `LIMIT`, other rows),
+the last decimals of a division or an average, a `char(n)` compared with a
+string that ends in blanks, a `now()` read on the copy, a name given in the
+select list and used in `WHERE`. The port counts these under
+`heavy_on_copy` on `/status`. A statement the copy cannot run at all still
+goes to the source, and the client does not see the copy's error. A cheap
+statement, one inside a transaction block, one under a session time zone, and
+a prepared statement (the extended protocol) are decided as before. For the
+answer PostgreSQL gives, send the statement inside a transaction block
+(`BEGIN; ...; COMMIT;`): every statement of a block is the source's.
+
+The source answers a cheap statement for:
 
 - **A function, operator, cast or construct the copy answers differently or
   not at all.** The copy takes `count`, `sum`, `min`, `max`, `coalesce`,
-  `nullif`, `greatest`, `least`, `length`, `substring`, `trim`, `position`,
-  `concat`, `abs`, `bool_and`, `string_agg`, `row_number`, `rank`, `lag`, and
-  `extract`, `date_part` and `date_trunc` of a year, month or day;
+  `nullif`, `greatest`, `least`, `length`, `substring` (with its start, and
+  its length when given, written as whole numbers above zero:
+  `substring(name, 1, 3)`, `substring(name FROM 2 FOR 3)`) and `substr` under
+  the same rule (`substr(name, 1, 3)`), also of a `char(n)` column, whose
+  padding the copy keeps: where the cut reaches it the copy answers `b  ` and
+  PostgreSQL `b`, and a comparison of that cut (`substr(code, 1, 3) = 'b'`)
+  can miss the row on the copy; a cut inside the part with data is the same
+  on both. `trim`, `position`,
+  `concat`, `abs`, `mod(x, n)` of `integer`, `bigint` or `numeric` columns and
+  numbers by a whole number written in the statement (not 0 or -1), `ascii`
+  of text whose first character is below 128, `bool_and`, `string_agg`, `row_number`, `rank`, `lag`, and
+  `extract`, `date_part` and `date_trunc` of a year, month or day
+  (`date_trunc` of a `timestamp` or a `timestamp with time zone` column,
+  written with or without its table: a series by day over a `timestamptz`
+  stays on the copy, in a session in UTC, the only one the copy answers in);
   `round(a / b, k)` and `round(avg(x), k)` (also `round(100 * avg(x), k)`, or
   any other power of ten) where `k` is written as a whole number from 0 to 15 (counting the
   power of ten of `avg`)
@@ -1650,6 +2010,35 @@ The source answers:
   value (PostgreSQL writes `CASE WHEN c THEN round(x, 2) ELSE 0 END` as `0`
   where the copy would write `0.00`, so a row that takes the `0` sends the
   statement to the source);
+  a division `a / b` and `avg(x)` written without a `round()`, of numerics
+  and whole numbers: the exact quotient rounded to 16 decimals, a `numeric`
+  as PostgreSQL's is. PostgreSQL writes its own with 16 significant digits or
+  more, so the two are the same number with other decimals. The copy always
+  writes 16; PostgreSQL's count depends on the value and on both sides: often
+  16 for a quotient from 1 to 9999 (`7.5000000000000000`, the same text), 12
+  for a larger one, 20 for a smaller one (`0.3333333333333333` for
+  `0.33333333333333333333`), and 20 for `2.00 / 2`. A quotient that ends
+  within 16 decimals is exact (`0.3 / 3` is `0.1000000000000000`). A quotient
+  under 0.000001 that is not zero is answered by the source, because 16
+  decimals would keep too few of its digits. A quotient that does not end is
+  cut at the sixteenth decimal here and later on PostgreSQL, and what is
+  worked out from it carries that: a comparison, a sort, a `sum` or a
+  `GROUP BY` that turns on a digit past the sixteenth can come out otherwise
+  on the copy. `amount / 3 = 33333.333333333333` can match a row on one side
+  and not on the other, `a / b * b = a` can be true on one and false on the
+  other, and a `GROUP BY a / b` of two quotients that differ only past the
+  sixteenth decimal can be one group on one side and two on the other. Write `round(a / b, k)` or
+  `round(avg(x), k)` for PostgreSQL's text exactly. The copy answers when
+  the statement shows each side to be a `numeric` or a whole number:
+  numbers, columns of whole numbers or of a `numeric` of at most 20 digits
+  and 8 decimals, `+`, `-`, `*`, parentheses, `count`,
+  `sum`, `min`, `max`, `abs`, `coalesce`, `nullif`, `greatest`, `least` and
+  `length` over them, and a `CASE` whose values are such
+  (`sum(CASE WHEN c THEN amount ELSE 0 END) / sum(amount)`, a share of a
+  total): its conditions do not count, a `NULL` among its values takes the
+  others' type, and a value of another type sends the statement to the
+  source. A divisor of zero is PostgreSQL's error, from the
+  source;
   `floor(a / b)` of numerics, as PostgreSQL takes it (`95`, not `95.0`);
   `ntile(n)`; `extract(epoch from x)` of a timestamp (a `numeric` with six
   decimals, as on PostgreSQL 14 and later) and `to_timestamp(n)` of a whole
@@ -1658,12 +2047,30 @@ The source answers:
   the
   operators `=`, `<>`, `<`, `>`, `<=`, `>=`, `+`, `-`, `*`, `||`, `LIKE`
   (a pattern without a backslash), `IN`, `BETWEEN`, `IS [NOT] DISTINCT FROM`,
-  `ANY`, `EXISTS`, an array subscript by a positive whole number; `::date` and `CAST(... AS date)`; `DATE`, `TIMESTAMP`, `TIME` and
-  `INTERVAL` literals; joins, `GROUP BY`, `HAVING`, `DISTINCT [ON]`, `UNION`,
+  `ANY`, `EXISTS`, an array subscript by a positive whole number; `::date` and `CAST(... AS date)`; `INTERVAL` literals, and `DATE`,
+  `TIMESTAMP` and `TIME` literals written in one form: a date as `YYYY-MM-DD`,
+  a time as `HH:MM` or `HH:MM:SS` with at most six decimals and an hour below
+  24, a timestamp as the date alone or the date, a blank or a `T`, and the
+  time (`DATE '2026-01-05'`, `TIMESTAMP '2026-01-05 10:30:00.123456'`). A
+  string written in the statement and compared with a `date`, `timestamp`
+  or `time` column (`=`, `<`, `BETWEEN`, `IN`) is held to the same form; a
+  value that arrives as a parameter of a prepared statement is not read by
+  this rule; joins, `GROUP BY`, `HAVING`, `DISTINCT [ON]`, `UNION`,
   `INTERSECT`, `EXCEPT`, `WITH`, window functions, `FILTER`, `LIMIT` and
   `OFFSET`. Anything else goes to the source. Some of what the harness found
-  answering otherwise, and why each one goes there: `avg()` and division of a
-  `numeric` outside that `round` (PostgreSQL keeps more decimals), a `round`
+  answering otherwise, and why each one goes there: a division of two whole
+  numbers other than a column over a number (`sum(qty) / count(*)`:
+  PostgreSQL divides them as whole numbers, and the copy's division answers
+  a `numeric`), a division or an `avg()` with a side the statement does not
+  show to be a `numeric` or a whole number (a `double precision` or a
+  `real`, a `numeric` without precision or past 20 digits or 8 decimals, a name from a subquery or a `WITH` (except as the argument of an `avg()`, when every definition of that name in the statement is a `numeric` or a whole number and no column has the name), `sum()` of a `bigint`, which
+  PostgreSQL sums to a `numeric`, a function not in the list above, a
+  `CASE` with such a value or with only `NULL`, a cast, a parameter), a
+  division with a `CASE` just before or after its slash (`CASE ... END / 2`;
+  in parentheses it is read), a division more than two deep in others
+  (`a / b / c / d`), a division in `LIMIT` or `OFFSET` or inside `ceil` or
+  `trunc` (the quotient could fall on the other side of the cut),
+  `avg(DISTINCT x)` and an `avg` with `FILTER` or `OVER`, a `round`
   of a division of two whole numbers (PostgreSQL divides them as whole
   numbers), a `round` whose quotient lands so close to a half that
   PostgreSQL's own rounding of the division could reach it (the copy refuses
@@ -1671,12 +2078,25 @@ The source answers:
   `double precision` (it rounds a half to even) and of a whole number (a
   `double precision` on PostgreSQL), a `round` beside other values in one
   column (`UNION`, `VALUES`, `ARRAY`, `greatest`, `least`, `nullif`: PostgreSQL keeps each
-  value's own decimals), a division by a column or by
-  zero (the copy answers NULL where PostgreSQL fails), `~` and `SIMILAR TO`
+  value's own decimals), a division by a zero written in the statement
+  (PostgreSQL fails it), `~` and `SIMILAR TO`
   (the copy matched no row), `->` and `->>` (PostgreSQL answers `json`, and
   writes a nested value with spaces), a number with an exponent (a `numeric`
   on PostgreSQL), `::text` of a
-  float, a `DATE`, `TIMESTAMP` or `TIME` literal written with a time zone
+  float, `substring` with a start of zero or below, or one that is not a
+  number written in the statement (`substring('apple', -1, 3)` is `a` on
+  PostgreSQL; the copy counts a negative start from the end and answers `e`;
+  `left`, `right` and `overlay` always go to the source), a date or
+  time literal in any other form (`'26-01-05'::date` is 2026-01-05 on
+  PostgreSQL and the year 26 on the copy, a seventh decimal of a second is
+  rounded there and cut here, `TIME '24:00:00'` is a time there and midnight
+  here), arithmetic (`+`, `-`, `*`, `/`) and `sum()` over a `real` column
+  (PostgreSQL computes it as a `double precision`, so `r + 1` with `r = -0.1`
+  is `0.8999999985098839` there and `0.9` on the copy, and answers `sum(r)`
+  as a `real`; a `real` that is only read, compared, counted or taken the
+  `min` or `max` of stays on the copy, and so does arithmetic over a
+  `double precision`, a whole number or a `numeric`), a `DATE`, `TIMESTAMP` or
+  `TIME` literal written with a time zone
   (`TIMESTAMP '2026-03-02 10:00:00+02'`: the type holds none and PostgreSQL
   does not read it, so the literal is 10:00 there) and a string with one in
   either bound of a `BETWEEN` on a `timestamp` column, `upper`, `lower` and `ILIKE` (PostgreSQL folds case by the database's
@@ -1685,10 +2105,40 @@ The source answers:
 - **The clock and the session**: `now()`, `CURRENT_DATE`, `CURRENT_TIMESTAMP`,
   `LOCALTIMESTAMP`, `current_user` and the like. The copy's data is as old as
   its last update, and its clock and session are not the source's.
-- **Text sorted or compared by order** (`ORDER BY` a text column, `min()` of
-  one, `name > 'B'`): PostgreSQL orders text by the database's collation, the
-  copy by bytes. Text compared for equality, grouped or matched with `LIKE`
-  stays on the copy. A name the statement gives a value itself (`SUM(x) AS
+- **Text sorted or compared by order** (an `ORDER BY` of text anywhere but
+  the main statement, `min()` of one, `name > 'B'`): PostgreSQL orders text by
+  the database's collation, the copy by bytes. **The `ORDER BY` of the main
+  statement is the exception, and the copy answers it**, by a text column,
+  an expression, a position or an alias, with or without `LIMIT`: the same
+  rows, sorted by bytes (`B, a, c` where PostgreSQL writes `a, B, c`), and
+  with a `LIMIT` or an `OFFSET` the rows kept can be other rows. To have
+  PostgreSQL's order, write `COLLATE "default"` on the key
+  (`ORDER BY name COLLATE "default"`): the statement goes to the source. A
+  column the copy holds as text and PostgreSQL does not (an enum, a domain,
+  `money`, `inet`, `json`, a `numeric` wider than 38 digits) sorts by its
+  meaning on PostgreSQL, so when a statement reads one, only a key that is a
+  real text column written by its name stays on the copy. A
+  `char(n)` column sorted, a window, `string_agg(x ORDER BY y)`, `DISTINCT ON`
+  and an `ORDER BY` inside a subquery or a `WITH` stay with the source, where
+  the order decides a value or which rows are counted. On a server without a
+  forwarding user nothing changes. Text compared for equality, grouped or matched with `LIKE`
+  stays on the copy. A sort key that is one call of `count`, `sum`, `rank`
+  and the like is a number whatever text the statement reads elsewhere
+  (`ORDER BY sum(amount) DESC` beside a selected name stays on the copy), and
+  the field of a `date_trunc` or a `date_part` (`'day'`) is not text. The port finds the text by what the statement names,
+  and reads three ways of sorting text that name none. A position behind a
+  `*`: in `SELECT * FROM t ORDER BY 2`, one table and nothing else, the
+  port looks the position up in the table's columns, so it goes to the
+  source when the second column is text and stays on the copy when it is a
+  number or a date; in any other statement with a `*` in a select list (a
+  join, a subquery, a `WITH`, a `UNION`, parentheses around the `SELECT`),
+  an `ORDER BY` by position goes to the source when the rows under the `*`
+  may hold text, whichever column the position is, and stays when they hold
+  none. A name the statement gives a value that is also a text column's
+  name (`SELECT name AS name ... ORDER BY name`, `min(name) AS name`,
+  quoted or not; a name given to a number, `sum(qty) AS qty`, stays). And a
+  text column named like a word of `ORDER BY` (`ORDER BY last`, `ORDER BY
+  first DESC`). A name the statement gives a value itself (`SUM(x) AS
   units`, a column of a `WITH` or a subquery, read as `s.units`) is judged by
   what it stands for: a count, a sum, an average, a rank, arithmetic, a
   `CASE` that answers only numbers, or a number column renamed is not text;
@@ -1706,17 +2156,43 @@ The source answers:
   select list of a statement that is one `SELECT` and nothing else, no
   subquery, `WITH`, `UNION`, `INTERSECT` or `EXCEPT` (`SELECT id, code FROM t
   WHERE id = 7`, with or without the table's name before it and an alias
-  after it). There both sides write the same padded value, and nothing reads
-  it again under another name: the alias written a second time, a `NATURAL
+  after it), and as a whole key of that statement's `GROUP BY` (`SELECT
+  status, count(*) FROM t GROUP BY status`, the key selected or not): every
+  value of a `char(n)` has the same length, so both sides make the same
+  groups. A `bpchar` declared without a length keeps each value's own blanks
+  and is not grouped by the copy. There both sides write the same padded
+  value, and nothing reads it again under another name: the alias written a second time, a `NATURAL
   JOIN`, the table's name used as a value (`count(DISTINCT t)`), `TABLE t`
   inside a larger statement and a list that renames the columns (`t AS
   a(i, x)`) go to the source as well. So a comparison (`=`, `<>`, `<`, `BETWEEN`,
   `IN`, `LIKE`, `IS DISTINCT FROM`, `IS NULL`), a join's condition or
-  `USING`, `GROUP BY`, `ORDER BY`, a function, `||`, a cast, a `CASE` or an
-  aggregate of such a column goes to the source, and so does a `*` that
-  stands for it anywhere but as a whole item of that one select list
-  (`SELECT * FROM t WHERE id = 7` stays on the copy; `SELECT count(*) FROM
-  (SELECT * FROM t) s` does not). The rule is by where the column stands,
+  `USING`, a `GROUP BY` of an expression over it or of an array of `char(n)`, `ORDER BY` (a `char(n)` is
+  text, sorted by the source's collation), a function, `||`, a cast, a `CASE` or an
+  aggregate of such a column goes to the source. A `*` stays on the copy as
+  a whole item of that one select list (`SELECT * FROM t WHERE id = 7`), and
+  inside a `WITH` or a subquery in `FROM` when nothing goes on to read the
+  `char(n)` column (`SELECT count(*) FROM (SELECT * FROM t) s`, `WITH x AS
+  (SELECT * FROM t) SELECT id FROM x`). It goes to the source when the column
+  is then named, when another `*` hands it to the client, when the row is
+  used whole, when the block with the `*` has `DISTINCT`, `GROUP BY`, `ORDER
+  BY` or a window, in a set operation, in a subquery used as a value, and in
+  any shape the port does not follow. It also goes there when the statement
+  casts to `char(n)`, takes arguments, or reads a table with a column of a
+  domain, an enum or another type that is not built in. A `char(n)` column named in the last
+  `SELECT` of a `WITH` goes to the source even when returned as it is: the
+  bytes match, but the port would announce it as `text`, not `bpchar(n)`.
+  Two more places where a table with a `char(n)` column stands without its
+  padding counting, and the statement stays on the copy: as a later table of
+  a `FROM` list written with commas (`FROM orders, order_line WHERE
+  ol_o_id = o_id`), which joins by what its `WHERE` compares, as `JOIN ...
+  ON` does; and under the `*` of `EXISTS (SELECT * FROM t WHERE ...)` or
+  `NOT EXISTS`, whose select list PostgreSQL never reads. In both, the
+  `char(n)` column itself named in the `WHERE` still sends the statement to
+  the source. A list that mixes `JOIN ... ON` with commas is not followed
+  and goes to the source, and so does a `*` in any other subquery (`IN`,
+  `= ANY`, a subquery used as a value or compared as a row) and an `EXISTS`
+  whose subquery has a `UNION`, `INTERSECT` or `EXCEPT`.
+  The rule is by where the column stands,
   not by what it would give: `WHERE code IS NULL` answers the same on both
   sides and goes to the source all the same. Only the tables the statement
   reads count, so a table without a `char(n)` column is answered as before,
@@ -1730,9 +2206,131 @@ The source answers:
   table whose snapshot was taken before DBTrail recorded column types (the
   next snapshot records them). Beside one of those, `DISTINCT` and `GROUP
   BY` go to the source too. An array of `char(n)` is treated as a `char(n)`.
-  Not told apart: a **domain over `char(n)`**. The snapshot records the
-  domain's name, not what it is made of, so the port reads such a column as
-  it reads an enum, and the copy still compares its padding. The type is
+  The snapshot records a **domain's** name, not what it is made of, so the
+  port cannot tell a domain over `char(n)` from any other type.
+- **A column the copy does not compare as PostgreSQL does.** That is a type
+  that is not built in (a domain, an enum, a composite, a range of your own,
+  an extension's type), a built-in type the copy holds as text (`inet`,
+  `cidr`, `macaddr`, `json`, `jsonb`, `xml`, `money`, a `numeric` wider than
+  38 digits, `tsvector`, `tsquery`, the geometric types, the ranges, `pg_lsn`,
+  `bit`, `"char"`), `bytea` and `oid`. PostgreSQL compares them by value; the
+  copy compares what is written, so `WHERE dc = 'a'` on a domain over
+  `char(4)` found no rows where PostgreSQL finds nine. **A statement that
+  compares, groups, joins, sorts, aggregates, applies `DISTINCT` to or passes
+  to a function such a column is not answered by the copy**: it goes to the
+  source, or is refused on a server without a forwarding user. The cost is
+  plain: those reports run on the source, at the source's speed, even when the
+  copy would have answered them right. **Only showing the column stays on the
+  copy**, as a whole item of a plain select list or through its `*`
+  (`SELECT id, doc FROM t WHERE id = 7`): both sides write the same value.
+  The port still announces such a column as `text`. A statement that does not
+  read the column stays on the copy (`SELECT id, total FROM t`, `SELECT
+  count(*) FROM t`, a `*` inside a `WITH` whose outer query names other
+  columns). An argument declared `bpchar` is the source's too: it compares
+  without its trailing blanks.
+- **A table whose columns changed on the source since its snapshot** goes to
+  the source. PostgreSQL does not announce an `ALTER TABLE` to capture:
+  capture learns a table's new columns only from the next change made to it,
+  and the copy reads the table with the columns of its snapshot until the
+  table's next snapshot records the new ones (a scheduled update finds the
+  change and takes a full read in its place where it may). In that window
+  the copy would answer with rows PostgreSQL does not return: a `text` column
+  made `char(n)` compares otherwise, a `numeric(10,2)` made `numeric(10,0)`
+  keeps its decimals, a column added is missing from `SELECT *`. So before
+  the copy answers a statement, the port reads from the source's catalog
+  (`pg_class` and `pg_attribute`, never a row of a table), as the account it
+  forwards with, each table by the OID its snapshot recorded: its schema and
+  name there and its columns (name, type, type modifier and position), and
+  compares them with what the snapshot recorded.
+  Any difference in a table the statement reads sends the whole statement to
+  the source (`copy_shape_differs` in `/status`), whatever columns it names
+  and however expensive it is there. This is the one case where a heavy
+  statement does not stay on the copy: its answer there would not be a value
+  written a little otherwise, but rows of a table that no longer exists in
+  that form. A statement that reads only tables that did not change stays on
+  the copy. In detail:
+  - The source's answer for a table is kept for one second from when it was
+    asked, so a burst of statements asks once: a statement is decided by a
+    read of the catalog asked at most a second before it (or by the read it
+    waited for), so an `ALTER TABLE` committed more than a second before a
+    statement starts is always seen by it. Of two reads that overlap, the
+    one asked later wins, whichever comes back first.
+  - The question uses a short connection of its own, as the forwarding
+    user, about once a second per server while statements arrive. It takes
+    one of the port's connections to its sources while it lasts, as a
+    forwarded statement does, so the port's bound on them holds for it too.
+    One question is asked at a time for a set of tables; every statement
+    that needs it waits for its answer, and stops waiting when its own
+    `statement_timeout` or a cancel request ends it.
+  - A name without a schema is checked in every schema the copy holds it in:
+    a change of `public.t` also sends an unqualified read of `t` to the
+    source when the `search_path` points at `other.t`.
+  - A table dropped on the source, dropped and created again (another OID),
+    or renamed or moved to another schema counts as changed. Names are
+    compared as PostgreSQL holds them, exactly: a table created as
+    `"MixedCase"` is found as itself.
+  - When the source cannot be asked, the copy answers as it would without
+    the check, with a NOTICE that names the tables and the cause: `DBTrail
+    could not check whether <table> changed on your PostgreSQL (<cause>;
+    DBTrail's log has the details). This was answered from the copy as of
+    its snapshot.` The cause is one of: your PostgreSQL did not answer within
+    2 seconds; the port could not connect to your PostgreSQL; your
+    PostgreSQL refused the question (SQLSTATE `<code>`); the port could not
+    read your PostgreSQL's answer; every connection of the port to your
+    PostgreSQL stayed taken. The router's log has the error itself, at warn
+    level once a minute per server. The failure is kept for two seconds, so
+    a source that is down is not asked by every statement.
+  - **A table whose snapshot does not record its shape** (one last read
+    whole before 0.108.0, which an update from captured changes carries
+    forward as it was) cannot be compared: the copy answers it the same way,
+    with the NOTICE `The copy's snapshot of <table> does not record its
+    shape, so it cannot be compared with your PostgreSQL's; a full read
+    records it.` An upgrade does not send such tables to the source.
+  - Both are counted in `/status` under `copy_shape_unchecked`, by why
+    (`source_not_asked`, `no_shape_recorded`), apart from the reasons: the
+    statement is counted under the reason it was routed by
+    (`answers_the_same`, `heavy_on_copy`, `capture_gate` and so on). The
+    notice is sent only once the copy's answer is the client's: a statement
+    the copy fails, which the source then answers, gets none.
+  - On a server that hides tables or columns, which sends nothing to its
+    source, a statement that reads a changed table is refused with `55000`
+    until the table's next snapshot (counted as `refused`, under
+    `copy_shape_differs`).
+  - A prepared statement described on the copy before the change and run
+    after it gets what PostgreSQL gives one: `0A000 cached plan must not
+    change result type` when its columns changed, after which drivers
+    prepare it again. One described while its table differs is described by
+    the source; each of its executions is checked again, so once the
+    table's next snapshot records its columns the copy answers it.
+  - **What this does not see: a rewrite that keeps every column's type.**
+    `ALTER TABLE t ALTER COLUMN n TYPE int USING n + 1` on an `int` column
+    changes the values and no column, so the shape is the snapshot's, and
+    the copy goes on answering the old values until the table's next full
+    read. A scheduled update does not notice it either. After such a
+    statement, take a new snapshot of the table.
+- **A text column under a nondeterministic collation** (an ICU collation
+  created with `deterministic = false`, one that ignores case or accents)
+  follows the same rule: PostgreSQL finds `'ab'` and `'AB'` equal, groups
+  them as one and sorts them by the collation, the copy compares bytes. A
+  statement that compares, groups, joins, sorts, aggregates, applies
+  `DISTINCT` to or passes to a function such a column goes to the source, or
+  is refused without a forwarding user; showing it stays on the copy. The
+  snapshot records each column's collation, and the port also reads it from
+  the source's catalog (`pg_attribute` and `pg_collation`, never a row of a
+  table) as the account it forwards with, at most once a minute: the
+  source's answer is the one that counts, so a column changed with `ALTER ...
+  COLLATE`, which keeps its type, is seen without a new snapshot. When the
+  source cannot be asked (it does not answer within two seconds; asked again
+  30 seconds later), the snapshot's answer stands. **A snapshot taken before
+  this version does not record collations**: then, while the source cannot
+  be asked, every text column of it is taken for nondeterministic, so a
+  statement that compares, groups or sorts its text goes to the source, or is
+  refused on a server that answers from the copy alone, until the table's
+  next full read records the collation (an update of the snapshot from
+  captured changes keeps what the last full read recorded). A
+  `COLLATE` written in the statement goes to the source. A database's default collation is always deterministic in
+  PostgreSQL, so it needs nothing of this.
+  For a `char(n)` column, the type is
   the one the last snapshot recorded: a column changed from `text` to
   `char(n)` on the source is treated as `char(n)` from the next snapshot on.
   When the copy's list of columns cannot be read at all (a copy with more
@@ -1765,7 +2363,11 @@ The source answers:
   default) a statement waits for its turn as long as its client stays
   connected, and the line holds 4096, more than `--max-connections` lets
   connect: so the refusal is in practice what `--max-wait` sets. The MySQL
-  router does the same with error 1040.
+  router does the same with error 1040. A statement that is not short
+  ([one worker is kept for short ones](#the-copys-worker-for-short-statements))
+  waits for its turn among the others first, then for a worker, which it waits
+  for only behind short statements; each of the two waits is bounded by
+  `--max-wait`.
 - **What is not a query**: `EXPLAIN`, cursors and savepoints outside a block,
   `VALUES`, `TABLE`. A statement that writes is refused (`25006`). `SHOW
   TABLES` and `DESCRIBE`, the copy's own, stay on the copy.
@@ -1787,7 +2389,44 @@ sends it to the copy only when:
   scan run by parallel workers counts the rows of all of them.
 
 Anything else is answered by the source (`cheap_plan` in `/status`). 0 turns
-one rule off; both cannot be 0. In the compose `.env` they are
+one rule off; both cannot be 0.
+
+An expensive statement the copy could not return is answered by the source
+too (`result_over_row_cap` in `/status`). The copy returns at most
+`--sql-port-max-rows` rows for one statement (200,000 by default, where the
+MySQL port's default is 10,000: a report of 100,000 rows is not unusual) and
+refuses a larger result, it does not cut it. A wide result is held to
+1,000,000 cells (rows times columns), never under 10,000 rows, which is what
+any width had before: what an answer takes in the router's memory while it is
+read and sent follows its cells (about 160 bytes each beside its text,
+measured) and its text, held up to four times at once, so one answer takes up
+to about 400 MB, counted in the router's memory sum ("Whether its memory
+fits the machine"). Its text is also held to
+64 MB. A result past any of these is refused with `54000` and counted in
+`/status` under `result_too_large`, as `rows`, `cells`, `bytes` or
+`cell_length` (one cell longer than a cell may be). The plan rule below
+keeps 10,000 rows (or the row cap, when you set it lower): a statement it
+sent to the source before the cap went to 200,000 still goes there. So when
+the plan says an expensive statement returns more than 10,000 rows, the port
+does not try it on the copy, where a wide result could be refused for its
+cells or its bytes: your PostgreSQL answers it, and sends every row. The plan's
+estimate is used for one kind of statement, the one where it can be trusted:
+one table read alone, whole or by an index, with nothing left to check row
+by row (no `Filter` in the plan), under a `LIMIT` or a sort at most
+(`SELECT * FROM orders`, `SELECT * FROM orders WHERE id > 5000 ORDER BY id`).
+A `LIMIT` of 10,000 or less (or of the row cap, when lower), written as a
+number, keeps the statement on the copy. A prepared statement with parameters (`LIMIT $1`, `WHERE id > $1`)
+is never sent to the source for its size: its plan is asked for once,
+without its values, PostgreSQL then estimates by fixed guesses (a `LIMIT $1`
+is taken to return a tenth of the rows), and the port does not take a guess
+for the size of a result. It is tried on the copy, as before. For anything
+else (a filter no index serves, a join, an aggregate, `GROUP BY`, `DISTINCT`,
+a window, a `UNION`, a partitioned table) the estimate is a guess, so the
+statement is tried on the copy as before, and one that does return more rows
+than the cap still gets the copy's error (`54000`, "the result has more than
+N rows"). A statement that the source answers this way runs there in full:
+it is the read of a whole table or a wide index range that the client asked
+for, and it loads the source as it would without the port. In the compose `.env` they are
 `PG_ROUTER_COST_THRESHOLD` and `PG_ROUTER_SCAN_ROWS`. The defaults come from a
 TPC-C source of 97 million rows on PostgreSQL 16: reads by a primary key cost
 1 to 12, an order's lines by an index 12, the stock level join 712, a
@@ -1796,6 +2435,228 @@ heartbeat table 4,202 with a sequential scan of 201,680 rows; of 14
 analytics reports, two cost 177 and 699 on PostgreSQL (a table of 2,000 rows,
 an index range) and stay there, and the other twelve cost 98,367 to
 13,351,258, several with sequential scans of 2.4 to 61 million rows.
+
+**A statement whose joins would not fit on the copy is not run there.** The
+copy's engine picks the order of a statement's joins with no statistics of
+its columns, and for some reports it picks one whose intermediate result is
+far larger than any of its tables: on the CH-benCHmark's Q5 it joined the
+stock table (20 million rows) with the filtered orders on the warehouse
+alone, which has 200 values, and gave no answer after three and a half
+minutes, after which the source answered. In the order written, Q5 answers
+in 7.5 seconds. So, on a connection with a forwarding user, the copy reads
+its own plan of the statement before running it (in milliseconds) and
+estimates each join's output from the source's count of distinct values of
+the joined columns (`pg_stats.n_distinct`). The engine's own row estimates
+fall far short over a table read with its recent changes (fresh mode) or
+with rows deleted since its snapshot (stock, 20 million rows, estimated at
+844,417), so the check takes those back to the table's rows first. A join
+estimated at more than 100 times its larger input and at more than 3 billion
+rows (a cross product: more than 10 billion rows) has the statement planned again in the order written;
+it runs in that order when that plan has no such join, and when it has one
+too, the copy does not run it at all and the source answers it at once
+(`join_too_big` in `/status`). The counts are read from the source as the
+forwarding user, on a connection of the port's own and in the background,
+never inside a client's statement: once every 10 minutes for the server,
+not for each statement, whether or not routing by plan is on. A read that
+fails or finds none is said once in the log (a `WARNING` per server and
+cause) and tried again after 1 minute, then 2, 4, 8 and every 10; counts
+are used for up to an hour after the last good read. Only the counts of the
+tables a statement reads are given to the copy, and a statement that reads
+one table once, or that the source's plan reads one table with, is not
+checked: it cannot join two inputs. Without counts (no forwarding user, the
+capture account, statistics the forwarding user cannot read, a table never
+analyzed, a partitioned table, whose partitions hold the counts) the copy
+runs every statement as before. `/status` counts what the check did with
+each statement the copy answered under `join_checks`: `planned` (checked,
+the copy's own order), `written_order`, `no_statistics` and
+`could_not_run` (the copy's plan could not be had or read, also said once
+in the log). A prepared statement is checked at each execution, with its
+values, not when it is described. What the check cannot
+read it does not count against a statement: a condition that is not one
+column equal to another, a column name two tables share, a join that returns
+at most the rows of one side. On the 22 CH-benCHmark reports, read through
+the copy's views with and without recent changes, it changes two: Q5 runs in
+the order written, and Q21, which runs out of memory in both orders, goes to
+the source. What it does not catch is an order that keeps every join's
+output in proportion but builds a hash table from a side the engine thinks
+small: Q9 over fresh-mode views (order_line joined with stock first) is
+neither flagged nor changed by the check.
+
+**The filter an `OR` implies is added beside it.** When a statement's
+`WHERE`, or the `ON` of an inner join, holds an `OR` whose every branch says
+`col = literal` or `col IN (literals)` among its conditions, the copy runs it
+with `col IN (every one of those literals)` added in `AND`, so the table is
+filtered as it is read. The filter is implied by the `OR`, so the answer does
+not change; CH-benCHmark Q19 (`ol_w_id IN (...)` in each branch) went from
+1.07 s to 0.42 s on a copy of 100 warehouses. It is added before the join
+check, which judges the plan that runs. Anything less plain is left as it
+is: a branch without that column, the column written two ways, a
+placeholder, `NULL`, a subquery, a cast or an expression in place of a
+literal, literals of two types, numbers against a text column, a select
+item's alias, `NOT IN`, `<>`, and an `OR` in the select
+list, a `CASE`, `HAVING` or the `ON` of an outer join. Only the copy's text
+changes; the source, the client and the audit record keep the statement as
+written.
+
+**A large table joined to a filtered small one gets the filter the join
+implies.** When a statement of tables listed with commas joins a large table
+to a small one that a literal filters, for example `order_line` to `item`
+with `i_data LIKE '%bb'`, the copy runs it with
+`ol_i_id IN (SELECT i_id FROM item WHERE i_data LIKE '%bb')` added for the
+large table, so the large table is cut as it is read instead of at the last
+join. A table counts as small when the copy estimates it at 1% of the
+largest table's rows or less; the small tables the conditions join among
+themselves count as one group, with all their own conditions (Q21's
+`supplier` and `nation`). The filter is added only when both sides of the
+join are numbers and the group keeps at most half of the small table's
+rows. In the copy's own join order it is added to the `WHERE`; in the order
+written (the join check's, or one the port remembers for the shape) the
+large table is read through a subquery in its place of the `FROM`. It is
+added after the join check picks the order, and the check judges the new
+plan before it runs. On a frozen copy of 200 warehouses (DuckDB 1.5.6, 3
+threads) CH-benCHmark Q9 went from 14.1 to 6.9 s of CPU, Q5 from 14.4 to 9.4
+s and Q21 from 14.6 to 11.7 s, with the same answers. Left as it is: a
+statement with an explicit `JOIN`, a subquery in `FROM`, `WITH`, an `OR`
+among the conditions of its `WHERE`, `*`, a placeholder or `random()`; a
+join on text or dates; a small side whose filter holds a subquery. The
+filter computes the large table's side of the join on rows the join would
+not have reached, so an expression that fails on one of them (an integer
+overflow, a cast of text) makes the copy fail the statement, and the port
+sends it to the source, as for any statement the copy does not answer.
+
+**A statement that runs out of memory on the copy is tried once more in the
+order written.** When the copy's engine fails a statement with its
+`Out of Memory Error` in its own join order, the port runs it again on the
+copy with its joins in the order written, before it sends it anywhere else.
+Q9 over fresh-mode views ran out of a 2 GB worker after 21 to 59 seconds in
+the engine's order, and the source then took 42 seconds more; in the order
+written the copy answers it in 5.5 to 7.9 seconds. The second run takes the
+same worker slot as the first, so it adds no load beside it, and it reads the
+same views, so it does not wait for the recent changes again. Its time comes
+out of the statement's own: what is left of the copy's time limit and of the
+port's, and at most half of what is left of the client's `statement_timeout`,
+so the source still has the other half if the second run fails too. With less
+than a second for it, the statement goes to the source as before
+(`copy_refused`). It is not run again when the first run already used the
+order written (the statement asked for it, or the join check chose it, which
+the port also knows when the kernel stopped the worker), when the error is any
+other than running out of memory, or when the client cancelled or left.
+Nothing of the copy's answer is sent to the client before the copy has the
+whole of it, so there are never rows or a row description already sent when
+it is run again. When the second run runs out of memory or time too, the
+statement goes to the source under its own reason,
+`copy_refused_after_written_order`; on a connection without a forwarding user
+the client gets the first run's error, which then says it was run again. When
+the second run fails with another error, that error is the answer, as if the
+copy had given it the first time: a result too large is refused as such and
+not sent to the source. `/status` counts each outcome under `join_checks`, on
+either side: `oom_retry_written_order_ok` (the copy answered in the order
+written), `_failed`, `_other_error`, and, for a statement not run again,
+`_skipped_forced_order`, `_skipped_check_chose_written_order` and
+`_skipped_no_time`. Each outcome is one `INFO` line in the log with the time
+of each run. A prepared statement's Describe is not counted (it runs the
+statement under `LIMIT 0`). The MySQL port and the SQL page are not changed:
+there an out-of-memory error is the answer, as before.
+
+**The port remembers a statement shape that needed the order written.**
+When the second run answers, the port remembers the statement's shape for
+that server, and the next statements of that shape run on the copy with their
+joins in the order written from the start, with no first run in the engine's
+order. Q9 then takes one run of about 6 seconds instead of a failed one of 22
+to 34 seconds followed by the retry. A shape is the statement with every value
+replaced by `?` (so the same report with other dates or ids is the same
+shape), together with the schema and `search_path`; it is the same key the
+port uses to remember a statement's side by its plan. A statement the port
+could only read in part is not remembered. Only a second run that answered
+teaches the port anything: a second run that failed, a statement not run
+again, a cancel, a time-out or any other error leaves the memory as it was.
+The answer does not change, only the plan: the order written turns off the
+engine's join order optimizer and nothing else. A remembered statement keeps
+the join check, for the order written alone: one shape covers every value of
+it, and a value can make it far larger than the one it was learned with, so
+a join estimated far past its inputs in the order written sends it to the
+source as `join_too_big` before it runs, and the shape stays remembered. A
+remembered statement gets at most half of what is left of the client's
+`statement_timeout` on the copy, as the second run does, so the source still
+has the other half. When it runs out of memory or of time in the order
+written (the copy's own limit, or that half), the shape is forgotten and the
+statement goes to the source as `copy_refused_after_written_order`, without a
+third run, as when the second run fails. Where there is no source to send it
+to, the client gets the error: the out of memory one, or `57014` for time.
+The client's own `statement_timeout` ending it forgets the shape too, and is
+answered as always. Any other error is answered as that error, and the shape
+stays remembered. Each shape is
+remembered for 24 hours from when it was learned, however often it is used,
+so the engine's own order is tried again once a day: as the data changes it
+may fit again, and it is usually the faster one when it does. A new snapshot
+of the copy does not reset it, because what makes the engine pick the bad
+order is that it has no statistics of the copy's columns, which a new
+snapshot does not give it. A server remembers at most 4,096 shapes, after
+which it forgets them all and learns them again. The memory is per server,
+shared by all its connections, kept in memory only: a restart of the port
+forgets it (opening the port again after a password change does not).
+`/status` counts it under `join_checks`, on either side:
+`written_order_remembered` for each statement run in the order written from
+the start, and `written_order_forgotten` for those of them that ran out of
+memory or time there. The second is part of the first, not beside it: a
+statement that was forgotten adds one to both, so the two are not added up as
+separate runs. A remembered statement whose join check passed adds nothing to
+`planned`. The log has one `INFO` line when a shape is learned and one
+when it is forgotten, not one per statement.
+
+**The port also learns the order written from a slow statement.** Running
+out of memory is not the only sign of a bad join order. Measured on the
+CH-benCHmark's Q7 over fresh-mode views on a live copy (200 warehouses, 4
+threads): in the engine's own join order it flips between two plans, one
+that answers in about 7 seconds and one that takes a steady 31 to 33
+seconds, while in the order written the same statement over the same
+snapshot answers in 5.7 to 6.6 seconds. The join check does not catch it,
+since no join of it is estimated past 3 billion rows, and its estimates flag
+it on one copy and not on another, so which plan a server gets depends on the
+day. So a statement that answers on the copy in the
+engine's own order and takes 15 seconds or more marks its shape for a trial.
+The time counted is the engine's own run, not the wait for a free worker or
+the building of the copy's views, so a statement that queued behind a report
+is not taken for a slow plan. A statement that failed, one already run in
+the order written (a remembered shape, or the join check's choice), one the
+second run after an out of memory answered, and one the port could only read
+in part never mark anything. The next statement of a marked shape runs in the
+order written, as a remembered one does: with the join check of that order,
+and within half of what is left of the client's `statement_timeout` where
+the source can have the rest. If it answers in at most half the time of the
+slow run, the shape is remembered exactly like one learned from running out
+of memory: 24 hours from that moment, and forgotten, with the statement sent
+to the source as `copy_refused_after_written_order`, if it later runs out of
+memory or time in the order written. If it answers but is not that much
+faster, the engine's own order is kept for that shape, and no trial happens
+again for 24 hours. If it fails in the order written (out of memory, out of
+time, or a join there too big for the join check), it is not sent to the
+source: the copy answered it before in its own order, so it runs once more,
+at once, in that order, within half of what is left of `statement_timeout`
+where the source can have the rest, and the engine's own order is kept for
+24 hours. That second run is answered like any statement in the copy's own
+order. When the client's own `statement_timeout` ends the trial, the client
+gets `57014` as always, and the engine's own order is kept for 24 hours. A
+cancel or any other error is answered as itself, and the shape stays marked
+for its next statement. The comparison is deliberately strict: a shape
+covers every value of a statement, so a trial measured with one date range
+can be wrong for another, and the 24 hours correct a wrong verdict. Marks
+are per server, at most 4,096 of them (apart from the remembered shapes, so
+neither forgets the other), each lasting 24 hours, in memory only. `/status`
+counts them under `join_checks`: `written_order_slow_marked` for each
+statement that marked its shape, `written_order_trial` for each trial, and,
+as parts of it, `written_order_learned_slow` (remembered from then on, so its
+next statements count as `written_order_remembered`) and
+`written_order_own_order_kept`. The log has one `DEBUG` line when a shape is
+marked, with the time it took and the threshold, and one `INFO` line for
+each trial's verdict.
+
+**The copy does not cache a subplan a statement reads twice.** On this port
+the engine's `common_subplan` optimizer is off: over a view of the copy it
+wrote the whole view to disk (the CH-benCHmark's Q17, which reads
+order_line twice, wrote about 3.3 GB and took 19.8 seconds; with it off,
+3.4 seconds, with the same answer). The MySQL port and the SQL page are not
+changed.
 
 What this costs and where it can go wrong:
 
@@ -1815,7 +2676,10 @@ What this costs and where it can go wrong:
   the source cannot be reached (down, refusing the forwarding user, its
   connection lost, or no connection free in that wait), the copy answers
   the statement, as before routing by plan, with a NOTICE that routing by
-  plan is off for the moment (`source_unreachable` in `/status`).
+  plan is off for the moment (`source_unreachable` in `/status`). A statement
+  that reads a table also gets the notice that its columns could not be
+  compared with the source's (counted under `copy_shape_unchecked`, see the
+  table whose columns changed, above).
 - **A statement shape the source answers is asked about once a minute, not
   every time**, when its answer cannot depend on its values: a connection
   remembers the verdict on `SELECT ... WHERE id = 5` for a minute, by its shape (values blanked)
@@ -1940,7 +2804,7 @@ statement the copy refuses, not a transaction block, not a catalog statement:
 the rules are applied by the copy's views, and a statement run on the source
 reads past them, whatever the forwarding user's grants (a view there runs with
 its owner's rights, as a `SECURITY DEFINER` function does). Such a server is
-answered by the copy alone, as without a forwarding user; a rule saved while a
+answered by the copy alone; a rule saved while a
 block is open on the source fails that block. A statement that uses a
 `char(n)` column where its trailing blanks count has no source to go to
 there, on either kind of server, and is refused (`0A000`, with the column's
@@ -1988,8 +2852,8 @@ STATUS`, with the same row names where they mean the same. The rows:
 
 - `server`: the id of the server this connection reads.
 - `forwarding`: `on` when statements of this connection may go to the source,
-  `off` when the copy answers alone; `forwarding_off_reason` then says why (no
-  forwarding user, or a server that hides tables or columns).
+  `off` when the copy answers alone, which on a server the port serves happens
+  only when it hides tables or columns; `forwarding_off_reason` then says why.
 - `forwarding_account`: the account statements are sent with, `forwarding
   user <name>` or `capture account, read-only, tables of the copy only`
   ([above](#forwarding-with-the-capture-account)); `none` when there is none.
@@ -2007,9 +2871,11 @@ STATUS`, with the same row names where they mean the same. The rows:
 - When the copy answered: `last_answer_indexed_through` (every change capture
   had recorded up to this instant was in what the statement read) and
   `last_answer_age_seconds` (how long before the answer that was, rounded up).
+  For an answer that read a table without its newest changes (fast mode,
+  among others) they are what its snapshot files record, as in `/status`.
   Both read `unknown`, and `last_answer_age_unknown_reason` says why, for an
-  answer that read a table without its newest changes (fast mode, among
-  others: it is as old as the snapshot it read) or that read no table.
+  answer whose snapshot files do not record how far they reach or that read
+  no table.
 - `counting_since`, `statements_copy`, `statements_source`,
   `statements_refused` and one `reason_<name>` per reason: the server's counts
   since the router started, the same numbers `/status` serves.
@@ -2037,6 +2903,147 @@ What to know about it:
 - The time-travel port of `bintrail-pg flashback` routes nothing and does not
   answer it.
 
+#### The copy's worker for short statements
+
+The copy runs `--workers` statements at once, and one more kept for short
+statements. Without it, a short statement waited in the same line as the
+reports, and with reports of many seconds holding every worker, a sum that
+takes a second alone took 13 to 31 seconds under 30 connections.
+
+- **The reports do not change.** Every statement that is not short runs on
+  `--workers` workers at most, as many as before this worker was added.
+- **Short** is told before the statement runs, from the plan your PostgreSQL
+  already gave the port to route it: the plan reads **one table** and **joins
+  nothing**. It is not told by the plan's cost: on the copy a report is long
+  for its joins, and a sum over a table of 30 million rows costs about as much
+  on PostgreSQL as the cheapest reports.
+- **A short statement takes any free worker**: the one kept, or one of
+  `--workers` no report holds. So the copy can run up to `--workers` plus 1
+  statements at once.
+- **One table** is counted on the safe side, on the plan PostgreSQL gives,
+  not on how the statement is written. Short is a plan with exactly one scan
+  of a table (`Seq Scan`, `Index Scan`, `Index Only Scan`, `Bitmap Heap
+  Scan`) and only `Aggregate`, `Limit`, `Sort`, `Incremental Sort`, `Gather`,
+  `Gather Merge`, `Unique`, `Group` or `WindowAgg` above it. A plan with a
+  join (a self-join too), a `SubPlan` or an `InitPlan` (a subquery PostgreSQL
+  kept apart), a `CTE Scan`, an `Append` or a `Merge Append` (a partitioned
+  table read in more than one partition, a `UNION`), a `Subquery Scan`, a
+  function, or any other node is not short. PostgreSQL folds some of those
+  shapes into the query before it plans it: a `WITH` used once, a subquery in
+  `FROM`, a partitioned table pruned to one partition, and from PostgreSQL 18
+  a join of a table to itself on its primary key. When its plan then reads one
+  table alone, the statement is short, and on the copy it is one pass over one
+  table.
+- **Not short** is also any statement the port has no plan for: routing by
+  plan turned off, a server with no forwarding user, a plan the source
+  refused.
+- **Short means one table, not fast.** A grouping of a large table into many
+  groups, a `count(DISTINCT ...)` or a window over it reads one table and
+  counts as short. Several of those at once can take every worker, the extra
+  one included; they still take their turn in order with the reports, so a
+  report is never kept waiting for good. What a short statement is kept from
+  is waiting behind reports that join tables. Nothing is stopped for it: a
+  short statement that turns out long runs to its end.
+- **What the extra worker costs.** Memory and threads are given to each
+  statement, not shared among the workers: the extra statement has its own
+  `--threads` and up to its own `--sql-memory`, so the copy can use one
+  statement's memory more than `--workers` alone would, and keeps one more
+  worker process warm between statements. Each statement's share of the spill
+  disk (half the free disk, split between the statements that can run at
+  once) is a little smaller. To spend no more than before, give the router
+  one worker less (`--workers`, `PG_ROUTER_WORKERS` in the compose `.env`):
+  the copy then runs as many statements at once as before, one of them kept
+  for short statements, and the reports run one fewer at a time. With
+  `--threads auto`, fewer workers also means more threads each (the vCPUs
+  are shared among `--workers`), so set `--threads` too to keep the threads
+  as they were, for example `--threads 2` on 8 vCPUs. There is no setting
+  that removes the extra worker. With `--threads auto` the extra worker is
+  not counted when the vCPUs are shared, so while it runs beside the reports
+  there are more threads than vCPUs for a moment: a quarter more with the
+  default 4 workers, twice as many with `--workers 1`.
+- The port's own checks (a `SET` checked on the copy) and its reads of the
+  copy's columns do not wait among the reports.
+
+`/status` says how it stands now, in `copy_lanes`: `kept_for_short` (1),
+`long_limit` (`--workers`: how many statements that are not short run at
+once), `long_admitted` (those that have their turn: running, or about to,
+waiting for a worker behind short statements only), `long_waiting` (those that
+wait for their turn), and `refused_wait_timeout` and `refused_queue_full` (the
+ones refused for want of a turn since the router started, also counted as
+`copy_wait_timeout` and `copy_queue_full` in the reasons). A statement the copy
+refuses at once as unavailable (a copy that lives only on S3, among others) is
+answered by the source; after the first such refusal, the next statements of
+that connection do not wait their turn among the reports to be refused, until
+the copy answers one.
+
+#### Whether its memory fits the machine
+
+The router's statements on the copy, the recent changes it keeps for fresh
+mode, and the index MySQL's buffer pool are each sized on their own, and on a
+machine they share they can together pass what it has. The router adds them
+up when it starts and once a minute after, and says the sum in its start-up
+lines and in `/status` as `memory` (which shows the last minute's reading).
+It changes nothing and never refuses to start.
+
+What it adds up is each part's ceiling, not what it uses now:
+
+- the statements that can run on the copy at once (`--workers` plus the one
+  kept for short statements), each at its SQL memory plus the headroom DuckDB
+  takes outside that limit (a quarter of it, at least 256 MiB);
+- what the recent changes may hold, once for each PostgreSQL server listed:
+  each server has its own budget (`BINTRAIL_SQL_TAIL_MAX_BYTES`, a fifth of
+  the memory the router plans with unless set), and any of them can be
+  switched to fresh mode while the router runs. Not counted with
+  `BINTRAIL_SQL_TAILS=off`;
+- what each statement's answer may take while it is read and sent (about
+  400 MB: 1,000,000 cells, and 64 MB of text four times), once per statement
+  that can run at once;
+- the results held for clients that have not read them (256 MiB);
+- the buffer pool of each index MySQL on the same machine: compose's
+  `index-mysql`, or a MySQL on loopback whose host name is this machine's.
+  An index on another machine is not asked. One that may be on this machine
+  and does not answer is not counted: when the rest fits, the verdict is then
+  `unknown`, not `fits`, until it answers.
+
+With no ceiling of its own the router shares the machine with capture and the
+index MySQL, and the sum is compared with the machine's memory. Past it, under
+heavy reports, the machine swaps and the kernel stops processes for memory,
+and it can stop the index MySQL. The router then warns, in its start-up lines
+and in its log (once each time it goes over), with what fits: fewer
+`PG_ROUTER_WORKERS` at the same SQL memory, or, when not even one fits, one
+worker and the SQL memory that fits it. With a ceiling of its own
+(`PG_ROUTER_MEMORY`, the container's limit) the statements, recent changes
+and results are compared with that ceiling first: past it, the router's own
+statements are the ones stopped, and raising the ceiling is advised only as
+far as the machine holds it beside the buffer pool. When they fit it, what
+the router can take (its parts, within the ceiling) plus the buffer pool is
+still compared with the machine, because a ceiling as big as the machine
+keeps nothing from running out; the advice then says the `PG_ROUTER_MEMORY`
+that fits. `PG_ROUTER_MEMORY_SHARE` is not a ceiling:
+nothing enforces it, so with it alone the router compares with the machine as
+without it (the share still sizes the recent changes' budget). The
+`SQL_MEMORY` of the compose `.env` is also the web interface's and the MySQL
+router's; `--sql-memory` sets this service's alone.
+
+While no PostgreSQL server is listed nothing runs on the copy, and nothing is
+said (`verdict` is `idle`).
+
+The factory settings (four workers at 2 GB) can ask for more than a 16 GB
+machine has with the index MySQL's default buffer pool on it, so the router
+warns there. A 16 GB machine has about 15.3 GiB to give; with one PostgreSQL
+server, two workers and a 3 GB index buffer pool fit it, which is how the
+boards run, and each more server adds its recent changes' budget.
+
+In `/status`, `memory` has `verdict` (`fits`, `over`, `idle`, or `unknown`
+with `why` when the machine's memory or the SQL memory cannot be read),
+`compared_with` (`machine` or `own_ceiling`), `available_bytes`,
+`need_bytes`, `own_ceiling_bytes` when there is one, and the parts: `slots`,
+`statement_bytes` (each, headroom included), `sql_memory_bytes`, `servers` and
+`tails_bytes` (every server's together; or `tails_unbounded`),
+`results_bytes`, `index_pool_bytes`, `index_pool` (`bundled`, `this_machine`,
+`elsewhere`, `unread` or `none`) and `index_pool_unread`. `advice` says what fits
+when it is over. The SQL memory and the workers are the ones applied at start.
+
 #### The port's status
 
 ```bash
@@ -2059,7 +3066,11 @@ this instant, a commit time on the source, was in what it read) and
 clock), with `data_age_max_seconds` the worst since the process started. Only
 an answer the client got counts, never a statement the source answered or one
 that ended in an error. An answer that read a table without its newest
-changes (fast mode, among others) has no age: `data_age_unknown` counts them,
+changes (fast mode, among others) is as old as the oldest instant its
+snapshot files record, the one a lag limit is measured by (see the lag limit
+above): a minute or more for a snapshot just taken, and, for a table with no
+change, as old as the update that carried it unchanged. When a file it read
+records none, the answer has no age: `data_age_unknown` counts them,
 so with any the worst is a floor, and `data_age_unknown_reason` says why the
 last one has none. On a source with no write since, the age grows though
 nothing is missing; this machine's clock ahead of the source's makes it
@@ -2081,10 +3092,11 @@ The reasons, with the MySQL port's names where they mean the same:
 |---|---|---|
 | copy | `answers_the_same` | everything in it answers on the copy as on PostgreSQL |
 | copy | `copy_command` | a command of the copy's own (`SHOW TABLES`, `DESCRIBE`) |
-| copy | `no_forward_account` | the server has no forwarding user: the copy answers alone |
 | copy | `hidden_rules` | the server hides tables or columns: nothing is sent to its source |
+| copy | `heavy_on_copy` | its plan on the source is expensive, so the copy answers it even though the port would otherwise send it to the source for how the copy answers it: the answer may differ from PostgreSQL's (simple protocol only, since 0.140.0) |
 | copy | `capture_gate` | the server forwards with the capture account, and the statement did not pass that account's check, so the copy answered it without asking the source for its plan |
 | source | `cheap_plan` | its plan on the source is under both thresholds: the source answers it, by its indexes |
+| source | `result_over_row_cap` | its plan on the source is expensive and says it returns more than 10,000 rows (or `--sql-port-max-rows`, when lower): a result that large may be refused by the copy for its cells or bytes, so it is not tried there |
 | source | `explain_failed` | its plan could not be had (the source refused the `EXPLAIN`, a text of more than one statement): the source answers it, its error included |
 | source | `in_transaction` | the client's transaction block |
 | source | `veto` | a construct the copy answers differently, or is not known to answer the same |
@@ -2093,15 +3105,119 @@ The reasons, with the MySQL port's names where they mean the same:
 | source | `catalog_not_on_copy` | a catalog statement the copy does not answer |
 | source | `table_not_on_copy` | a table the copy does not hold |
 | source | `copy_refused` | the copy could not run it |
+| source | `copy_refused_after_written_order` | the copy ran out of memory for it in its own join order, and again when it ran it once more with its joins in the order written; or, for a statement shape the port remembered as needing the order written, in that order (the shape is then forgotten) |
 | source | `copy_columns_differ` | a column the copy writes otherwise (a `numeric` without precision) |
 | source | `copy_behind_source`, `copy_age_unknown` | the server's lag limit |
 | source | `table_not_captured` | a table whose capture lost or dropped changes since its snapshot was read (a table capture skips, a capture ledger that does not say which tables or cannot be read, a lost slot, a snapshot published over a known loss), in fresh and fast mode: the copy holds that table as of its snapshot only. Without a forwarding user, or on a server that hides tables, the copy answers it from that snapshot with a notice that says so |
+| source | `capture_state_stale` | capture has not saved its state for more than a minute while the source wrote past the last position it saved, so its record of the changes it dropped is not current and any table of the copy may miss changes, heavy statements included. Where the statement cannot go to the source (a server that hides tables, `source_unreachable`, `capture_gate`, `SUMMARIZE`) the copy answers it with a notice (see [When capture stops saving its state](#when-capture-stops-saving-its-state)) |
+| source | `copy_shape_differs` | a table whose columns on the source are not the ones its snapshot recorded (an `ALTER TABLE` since, which PostgreSQL does not announce to capture), heavy statements included. On a server that hides tables or columns the statement is refused instead, and counted as `refused` under this reason |
+| source | `join_too_big` | the copy's plan of it has a join estimated far larger than its inputs (from the source's `n_distinct`), in the copy's own join order and in the order written: the copy did not run it |
 | refused | `read_only` | not a read |
 | refused | `copy_queue_full` | for the copy, whose workers were all taken and the line for one full: refused with `53000`, not sent to the source; run it again |
 | refused | `copy_wait_timeout` | for the copy, it waited for a worker as long as `--max-wait` lets it: refused with `53000`, not sent to the source; run it again |
 
 Here `answers_the_same` counts the statements the copy answered: the ones it
 answers as PostgreSQL does and whose plan on the source is expensive.
+
+### When the PostgreSQL router stops
+
+When the router stops (an upgrade, `docker compose up -d` with a new image,
+`docker stop`), the PostgreSQL port ends its connections the way PostgreSQL
+does, with `FATAL 57P01 terminating connection due to administrator command`,
+so a driver or a pool sees the server going away on purpose rather than a
+broken network. A connection waiting for its next statement is told at once.
+A statement already running has 5 seconds to finish and is answered; one
+still running after that is stopped, on the copy or by a cancel request to
+your PostgreSQL, and answered with `57P01`. A connection whose login was not
+yet confirmed is closed, as before: it was never let in. The router logs one
+line with what it did:
+
+```text
+level=INFO msg="pgshim: the port shut down; its connections were told so (57P01)" connections=6 told=5 statements_finished=1 statements_stopped=0 closed_without_a_word=0 not_told_write_failed=0 closed_before_login=1 grace=5s
+```
+
+`told` counts the connections the `57P01` reached. `closed_without_a_word`
+counts statements that did not stop 2 seconds after they were told to, and
+`not_told_write_failed` connections the `57P01` could not be written to (the
+client had left, or read nothing for a second); either makes the line a
+warning, and the first is also logged on its own with the connection's
+user, database and address. The whole shutdown fits inside Docker's
+10-second stop. A pool in front of the port opens new connections once the
+router is back.
+
+### When capture stops saving its state
+
+Whether a table's copy is current is decided from capture's record of the
+changes it dropped, which capture saves with its position. A capture that
+saved its state and then cannot save it again (the index refuses the write,
+the run fails before its save and starts again) keeps the drops it makes
+after that in memory only, and the record would still read as current.
+
+So the PostgreSQL port stops trusting the record of a server when both hold:
+
+- **capture's last save is more than a minute old**, by the index's own
+  clock (`stream_state.last_checkpoint` against the index server's time, in
+  one statement). A running capture saves at every checkpoint (every 10
+  seconds in `watch`, 5 in `bintrail-pg stream`) even when the source is
+  quiet, and within a fraction of a second of any change, so a save that
+  old means capture is not saving. A minute is the same bound the port uses
+  for a capture that has saved no state at all.
+- **your PostgreSQL's WAL is past the last position capture saved**: the
+  port reads `pg_current_wal_flush_lsn()` (on a standby,
+  `pg_last_wal_replay_lsn()`) as the server's forwarding user, only once the
+  save is past the minute, and compares positions, never clocks. A quiet
+  source is not past it, so its copy keeps answering. The question has a
+  short connection of its own, at most one per server at a time and one a
+  second, not one of the port's connections to its sources: statements sent
+  there while the server is stale can take all of those, and the question
+  must not wait behind them. If it gets no answer within 2 seconds while the
+  save is still old, a server that was stale stays stale.
+
+While both hold, a statement that reads any table of that server's copy is
+answered by your PostgreSQL, counted as `capture_state_stale`, heavy
+statements included: changes capture did not record can leave rows out of a
+table, or keep rows your PostgreSQL deleted. Over the simple and the
+extended protocol alike. Where the statement cannot go to your PostgreSQL (a
+server that hides tables or columns, a statement routed to the copy as
+`source_unreachable` or `capture_gate`, `SUMMARIZE`), the copy answers it
+with a NOTICE that says capture's record is not current and why. When the
+port cannot ask your PostgreSQL where its WAL stands, the copy answers with a
+NOTICE that says it could not check. The NOTICE is sent with the copy's
+answer only: a statement the copy fails, and the source then answers, gets
+none. Both are counted in `/status` under `capture_state_on_copy` (`stale`,
+`unchecked`), and `/status` shows the reason under `capture_state` for as
+long as it lasts. The router logs a `WARN` when it starts, naming how long
+ago capture saved and both positions, and an `INFO` when it ends, naming
+what ended it.
+
+The state is checked when a statement needs it and when `/status` is
+requested, at most once a second per server. With neither, nothing is
+checked: a capture that stops saving on a router nobody uses is warned about
+at the first statement or `/status` request after that.
+
+It ends by itself: once capture saves again, statements go where they went
+before, prepared ones included.
+
+What to know:
+
+- **The WAL belongs to the whole PostgreSQL cluster.** Another database, a
+  vacuum or a checkpoint of the cluster moves it too, so a stalled capture
+  on a cluster where anything writes is distrusted even if the captured
+  tables did not change. That sends more to the source, never less.
+- **A capture you stopped** makes its last save on the way out, and drops
+  nothing after that. The port cannot tell that stop from a capture that
+  failed to save, nor see a capture run by another process, so while the
+  source writes it sends the server's statements to the source until
+  capture runs again.
+- **Not covered**: a capture that has not saved a position yet (a first run
+  that has seen no committed transaction), and a row saved by a writer that
+  does not record the sent-through position (`bintrail-pg reset`, a capture
+  older than 0.132.0). On a busy cluster those cannot be told from a stall,
+  so the port keeps trusting the record there. A capture that never wrote
+  its row at all is the case described in
+  [`table_not_captured`](#which-side-answers-a-statement-on-the-postgresql-port).
+- **An index clock that steps back** past capture's last save makes that
+  save read as just made, until the clock passes it again.
 
 ### Listing schemas, tables and columns on the PostgreSQL port
 
@@ -2331,7 +3447,8 @@ bintrail-pg captures every value as its PostgreSQL text representation (the
 quoted literal that the target column's input function coerces back. Because the
 value is stored verbatim as text — never reparsed through a numeric type in the
 index — the `numeric`-via-`float64` precision class that the MySQL path had to guard
-against simply cannot occur here.
+against simply cannot occur here. (A snapshot file may store some columns as
+their type, [read back as the same text](#columns-a-snapshot-stores-as-their-type).)
 
 The following types are **round-trip tested** two ways — insert → capture → index →
 `recover` → re-execute the reversal against live PostgreSQL, asserting the column's
@@ -2381,8 +3498,10 @@ coerce, but verify your own round-trip.
 
 ### How each type reads in SQL on the copy
 
-A snapshot of a PostgreSQL source holds every value as the text PostgreSQL
-wrote, which is what keeps recovery exact. SQL on the copy (the web
+A snapshot of a PostgreSQL source holds each value as the text PostgreSQL
+wrote, which is what keeps recovery exact, or, for some columns, as the
+value itself (see "Columns a snapshot stores as their type" below); either
+way it reads back as the same text. SQL on the copy (the web
 interface's SQL page, `bintrail views`, the views file inside each snapshot)
 reads each column as the type the table declares, in the table's own column
 order, from the shape the snapshot records beside the data. Nothing is
@@ -2474,6 +3593,102 @@ Three things still answer differently from PostgreSQL, with no error:
 A numeric with no precision prints with all 18 decimals (`12345.678` as
 `12345.678000000000000000`); it compares, sorts and sums as the same number.
 
+A `CASE`, `COALESCE`, `GREATEST` or `LEAST` whose values are numbers of
+different scales can print more zeros on the copy than on PostgreSQL, for the
+same value: PostgreSQL writes each value with its own decimals, the copy
+gives them all one type and writes every one with that type's. Over a
+`numeric(12,2)` column, `coalesce(sum(amount), 0)` of no rows is `0` on
+PostgreSQL and `0.00` on the copy, and `CASE WHEN ... THEN amount ELSE 0 END`
+writes `0.00` for the rows that take the `0`. The number is the same; a
+client that reads it as a number sees no difference. Writing the other value
+with the column's decimals (`coalesce(sum(amount), 0.00)`) makes both sides
+print the same. (Around a `round()` the port does check this, value by
+value, and sends a statement whose decimals would differ to the source.)
+
+### Columns a snapshot stores as their type
+
+Reading text costs most of what a report on the copy spends: every read
+turns each value back into its type. So a snapshot stores these columns as
+the value itself instead of as text:
+
+- `smallint`, `integer`, `bigint` and `oid`
+- `date`, `infinity` and `-infinity` included
+- `uuid`
+- `numeric(p,s)` up to 38 digits, with a scale below its precision
+- `boolean`
+- `timestamp` and `timestamptz`, `infinity` and `-infinity` included
+- `time`
+
+The views read such a column with the same type and the same values as from
+text, so nothing changes in what a statement answers. The files are smaller
+and the reads faster. In such a file, a text column whose values repeat
+(the key's columns, often) is written with a dictionary, chosen from the
+table's first rows; a column with a value per row is not. Every reader that needs PostgreSQL's text (recovery,
+reconstruct, refreshes, a views file that follows later snapshots) gets
+exactly the text the value was written from.
+
+The columns of the primary key are stored as their type only when they are
+`smallint`, `integer` or `bigint`. A filter or a join on such a key can
+then skip the parts of the file whose values it cannot match, which it
+cannot do on text. The changes after the snapshot find their rows by the
+key's text, and a whole number has one text for each value, so every
+reader that matches a key writes the stored number back as that text. A key
+of text and a number, such as `(k text, id bigint)`, stores `id` as a
+number and keeps `k` as text.
+
+Some columns stay text all the same:
+
+- the columns of the primary key of any other type (`uuid`, `numeric`,
+  `date`, text...);
+- every column of a table with no primary key;
+- every column of a table that holds a value that would not read back as the
+  same text, such as a `date` or a `timestamp` before the common era, `NaN`
+  in a `numeric`, the time `24:00:00`, or a `timestamp` after
+  294247-01-10, past what the copy's engine holds. The table is then
+  written as text, as before, and the log says which column held such a
+  value;
+- `numeric(p,p)` (no digit before the point) and every type not listed above.
+  Among them `real`, `double precision` and `interval`: the copy's engine
+  writes their values back in other words than PostgreSQL does (`1.0` for
+  `1`, `nan` for `NaN`, `3 months` for `3 mons`), so their text could not
+  be read back from the value. A `char(n)` stays text with its padding,
+  which is how it is read already.
+
+A `timestamptz` reads back as PostgreSQL writes it under `TimeZone` UTC,
+the setting a snapshot is taken with, whatever time zone the session that
+reads the file is in.
+
+A snapshot can hold tables of both kinds, and old snapshots, written as
+text, read as before. A table that a refresh writes again in full, from its
+file and the changes since, is written with the same columns typed and by
+the same rules as a new snapshot of it, whether the file it starts from was
+text or typed. It is written as text when a value in it would not read back
+as the same text, or when writing it typed fails, which the log says.
+Setting `BINTRAIL_PG_TYPED_COPY=0` (or `false`, `no`, `off`) stores
+every column as text.
+
+Only this version and later read such a file as before. After upgrading,
+write again any views file that follows `current` or the newest snapshot
+(`bintrail views` without `--pin-snapshot`): one written by an older version
+reads the stored columns as their type, and one written by the version
+before this one reads a stored `boolean` as `true` and `false` and a stored
+`timestamptz` in the reading session's time zone. A DBTrail older than this one must
+not read the snapshots this one writes; until every reader is upgraded, set
+`BINTRAIL_PG_TYPED_COPY=0` where snapshots are taken.
+
+A file whose key is stored as a number says so in its footer. DBTrail
+0.154.1 and earlier refuse such a file with a message to update DBTrail or
+take a new snapshot; they never read the key as text. So going back to
+0.154.1 or earlier leaves every table whose primary key has a `smallint`,
+`integer` or `bigint` column unreadable there, not only the tables that
+stored other columns typed, until that version takes a new snapshot. A
+full read taken with `BINTRAIL_PG_TYPED_COPY=0` before going back avoids
+it; an update with the switch off does not, as it leaves the table's file
+as it is beside its changes. A
+snapshot of an older version, its key as text, reads as before, and the
+first refresh that writes the table again stores its whole number key as a
+number, with nothing to do by hand.
+
 ---
 
 ### A proxy in front of the port
@@ -2482,8 +3697,12 @@ A proxy such as ProxySQL logs into the port twice:
 
 - **With your application's login**, for every statement it sends. Save that
   username and password as the server's **application login** (the same one
-  the MySQL port takes): it opens that server whatever database the
-  connection names.
+  the MySQL port takes): it opens that server, whatever database the proxy's
+  client named, unless that name is another server of this DBTrail (its id or
+  its name), which the port refuses with `28000` so that a login never reads
+  one server under another's name. If your application's database is called
+  like another server here, rename that server, or have the proxy connect
+  with the login's own server as the database.
 - **With its monitor login**, for its health checks (ProxySQL's
   `pgsql-monitor_username` and `pgsql-monitor_password`). The port takes the
   **monitor login** saved for the MySQL port: one username and password for
@@ -2669,6 +3888,14 @@ rename), and records what changed in `schema_changes`:
 
 Nothing is installed in your database for this; it is read from the stream
 alone.
+
+**A change no write followed is not in the stream.** Until the next change
+made to the table, nothing of an `ALTER TABLE` reaches bintrail-pg, and the
+copy keeps the columns of the table's snapshot until its next snapshot. The
+PostgreSQL port does not wait for either: before the copy answers a
+statement, it compares the columns of the tables the statement reads with
+the source's catalog, and sends the statement to the source when they differ
+(see [Which side answers a statement](#which-side-answers-a-statement-on-the-postgresql-port)).
 
 **Which rows belong to which shape is exact.** PostgreSQL decodes every
 change with the table as it was when that change was made, so a row is never

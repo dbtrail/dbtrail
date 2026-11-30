@@ -227,6 +227,29 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			res = wireResult{Error: &wireError{Kind: errSession, Message: fmt.Sprintf("sql worker panicked: %v", r)}}
 		}
 	}()
+	// The order the join check chose travels with an engine error too, so
+	// the parent does not run the same plan again (oomretry.go).
+	ranOrder, ranTables := "", ""
+	ranImplied, ranSemijoin, ranSemijoinNote := 0, 0, ""
+	defer func() {
+		if ranOrder != "" && res.Error != nil && res.Error.Kind == errQuery {
+			res.JoinOrder, res.JoinOrderTables = ranOrder, ranTables
+		}
+		// And the filters added to the text that failed (orimplied.go),
+		// so the parent can say the text was not the client's.
+		if res.Error != nil && res.Error.Kind == errQuery && ranImplied > 0 {
+			res.ImpliedInFilters = ranImplied
+		}
+		// The semijoin filters (semijoin.go) with any error: the count, so
+		// the parent can say the text was not the client's, and the note of
+		// a step that did not work, which the parent logs.
+		if res.Error != nil && ranSemijoin > 0 {
+			res.SemijoinFilters = ranSemijoin
+		}
+		if res.Error != nil && res.SemijoinFiltersNote == "" {
+			res.SemijoinFiltersNote = ranSemijoinNote
+		}
+	}()
 	if sess.err != nil {
 		return sessionErr("%v", sess.err)
 	}
@@ -254,13 +277,14 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 	}
 	// The joins in the order written (Session.KeepJoinOrder). The database
 	// is the job's own (serveJob opens a new one per job), so the next
-	// statement plans its joins as always. The only writer of
-	// disabled_optimizers: a SET replaces the whole list, so another
-	// optimizer turned off later must be added to this one, not set apart.
-	if job.KeepJoinOrder {
-		const keep = "SET disabled_optimizers = 'join_order'"
-		if _, err := conn.ExecContext(ctx, keep); err != nil {
-			return sessionErr("%s: %v", keep, err)
+	// statement plans its joins as always. With the common_subplan
+	// optimizer off for the PostgreSQL port (Session.SkipCommonSubplan) in
+	// the same list: a SET replaces the whole list, so both are written by
+	// disabledOptimizersSQL, here and in the join check below (checkJoins),
+	// and another optimizer turned off later is added there.
+	if stmt := disabledOptimizersSQL(job.KeepJoinOrder, job.SkipCommonSubplan); stmt != "" {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return sessionErr("%s: %v", stmt, err)
 		}
 	}
 	// Then the restrictions, then the views, then the lock. The views are
@@ -383,6 +407,118 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 				"the session time zone %q (SET time_zone) cannot be applied on the copy: %v", job.TimeZone, firstLine(err.Error()))}}
 		}
 	}
+	// The join check (joinguard.go, Session.JoinNDV): the statement's plan in
+	// this session, its views and settings in place, and before the lock,
+	// because running it in the order written is a SET. When the order
+	// written was asked for already, only that order is checked
+	// (checkJoinsWritten): there is no other to move to.
+	// The text that runs: the statement's own, or the join check's in a
+	// connected order of its tables (joinconnected.go). Everything else of
+	// the job (its parse, the column names, the select limit) is the
+	// statement's own, which that text keeps.
+	runSQL := job.SQL
+	// The filters the statement's ORs imply (orimplied.go), on the text
+	// that runs. Under the join check they are added first, so the plan it
+	// judges is the plan that runs: the check may leave the copy's own
+	// order on, and a filter added after it could move that order.
+	// Otherwise they are added after the join order by shape picks the
+	// order, from the statement's own shape (below).
+	impliedIn := func() {
+		got := impliedInFilters(ctx, conn, runSQL)
+		runSQL = got.text
+		res.ImpliedInFilters, res.ImpliedInFiltersNote = got.added, got.note
+		ranImplied = got.added
+	}
+	if job.JoinNDV != nil {
+		if job.ImpliedInFilters {
+			impliedIn()
+		}
+		var check joinCheck
+		if job.KeepJoinOrder {
+			check = checkJoinsWritten(ctx, conn, runSQL, job.JoinNDV)
+		} else {
+			check = checkJoins(ctx, conn, runSQL, job.JoinNDV, job.SkipCommonSubplan, job.TryConnectedJoinOrder)
+		}
+		switch {
+		case check.err != nil:
+			return wireResult{Error: &wireError{Kind: errQuery, Message: "the join check did not finish: " + check.err.Error()}}
+		case check.refusal != "":
+			// Why the connected order was not used, for the parent's log.
+			return wireResult{Error: &wireError{Kind: errJoinTooBig, Message: check.refusal},
+				ConnectedOrderNote: check.connectedNote.why, ConnectedOrderFailed: check.connectedNote.failed}
+		case check.connected != nil:
+			runSQL = check.connected.text
+			res.JoinOrder, res.JoinOrderTables = joinOrderConnected, strings.Join(check.connected.order, ", ")
+			ranOrder, ranTables = joinOrderConnected, res.JoinOrderTables
+			// The order written's line, so the parent does not run it again
+			// in another order after the kernel stops it (oomretry.go).
+			// Before the semijoin step below too: a worker stopped there must
+			// not be retried in the order written, which the check refused.
+			fmt.Fprintln(stderr, joinOrderConnectedLine+res.JoinOrderTables)
+		case check.written:
+			res.JoinOrder = joinOrderWritten
+			ranOrder = joinOrderWritten
+			// Said on stderr too, before the statement runs: a worker the
+			// kernel stops leaves no answer, and the parent reads this line
+			// to know which order it ran in (oomretry.go).
+			fmt.Fprintln(stderr, joinOrderWrittenLine)
+		case check.skipped != "":
+			res.JoinCheckSkipped = check.skipped
+		}
+		// The filters the statement's joins with filtered small tables
+		// imply (semijoin.go), once the order is picked: in the order
+		// written when the check put it in place or the statement asked
+		// for it (KeepJoinOrder: a shape the port remembers ran out of
+		// memory or was slow in the copy's order), in the copy's own order
+		// otherwise. Not when the check could not be made: the new plan
+		// could not be judged either.
+		if job.ImpliedInFilters && check.skipped == "" {
+			sj := checkSemijoins(ctx, conn, runSQL, job.JoinNDV, check.written || job.KeepJoinOrder, job.SkipCommonSubplan)
+			if sj.err != nil {
+				return sessionErr("%s: %v", disabledOptimizersSQL(true, job.SkipCommonSubplan), sj.err)
+			}
+			runSQL = sj.text
+			res.SemijoinFilters, res.SemijoinFiltersNote, res.SemijoinFiltersLeftOut = sj.added, sj.note, sj.leftOut
+			ranSemijoin, ranSemijoinNote = sj.added, sj.note
+		}
+	} else if job.JoinOrderByShape && !job.KeepJoinOrder {
+		// The join order by shape (shapeorder.go, Session.JoinOrderByShape),
+		// when neither the client (KeepJoinOrder) nor the join check above
+		// picks the order. Picked with the copy's own optimizers in place,
+		// then the reordering turned off for the order picked.
+		pick := pickShapeOrder(ctx, conn, job.SQL)
+		if pick.order == JoinOrderByShapeWritten || pick.order == JoinOrderByShapeConnected {
+			if _, err := conn.ExecContext(ctx, disabledOptimizersSQL(true, job.SkipCommonSubplan)); err != nil {
+				// A SET's error, which holds no row's value: the parent logs
+				// it as a warning.
+				pick = shapeOrder{order: JoinOrderByShapeFailed, note: "the copy's join reordering could not be turned off: " + firstLine(err.Error())}
+			}
+		}
+		switch pick.order {
+		case JoinOrderByShapeWritten:
+			res.JoinOrderByShape = JoinOrderByShapeWritten
+			ranOrder = joinOrderWritten
+			// As the join check says it: a worker the kernel stops leaves
+			// no answer, and the parent reads this line (oomretry.go).
+			fmt.Fprintln(stderr, joinOrderWrittenLine)
+		case JoinOrderByShapeConnected:
+			runSQL = pick.text
+			res.JoinOrderByShape, res.JoinOrderTables = JoinOrderByShapeConnected, strings.Join(pick.tables, ", ")
+			ranOrder, ranTables = joinOrderConnected, res.JoinOrderTables
+			fmt.Fprintln(stderr, joinOrderConnectedLine+res.JoinOrderTables)
+		case JoinOrderByShapeFailed:
+			res.JoinOrderByShape, res.JoinOrderByShapeNote = JoinOrderByShapeFailed, pick.note
+		default:
+			res.JoinOrderByShapeNote = pick.note
+		}
+	}
+	// Without the join check, after the order is picked: an OR at the top
+	// of WHERE keeps a statement out of the join order by shape, and the
+	// AND the filter makes there must not bring it in (CH-benCHmark Q19
+	// was measured in the copy's own order).
+	if job.ImpliedInFilters && job.JoinNDV == nil {
+		impliedIn()
+	}
 	if _, err := conn.ExecContext(ctx, lockLast); err != nil {
 		return sessionErr("%s: %v", lockLast, err)
 	}
@@ -403,7 +539,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 	}
 
 	start := time.Now()
-	rows, err := conn.QueryContext(ctx, job.SQL)
+	rows, err := conn.QueryContext(ctx, runSQL)
 	if err != nil {
 		msg := err.Error()
 		if missingSchema != "" && strings.Contains(msg, "does not exist") {
@@ -433,6 +569,15 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		}
 		res.Columns[i] = Column{Name: name, Type: typeNames[i]}
 	}
+	// The cut by cells (Session.MaxCells): a narrower cap than the rows' for
+	// a wide result, never under the floor. A client's own sql_select_limit
+	// under it stays the cut it asked for.
+	cutByCells := false
+	if job.MaxCells > 0 && len(types) > 0 {
+		if byCells := max(job.MaxCells/len(types), job.CellsFloorRows); byCells < rowLimit {
+			rowLimit, askedFor, cutByCells = byCells, false, true
+		}
+	}
 	res.Rows = [][]any{}
 	var rd renderer
 	var bytesSoFar int64
@@ -458,6 +603,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			// at the client's own sql_select_limit is what it asked for, not
 			// a truncation.
 			res.Truncated = !askedFor
+			res.CutByCells = cutByCells
 			break
 		}
 		raw := make([]any, len(types))

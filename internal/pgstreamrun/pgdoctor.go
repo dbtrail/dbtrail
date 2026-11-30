@@ -33,6 +33,12 @@ type PGDoctorConfig struct {
 	Publication string
 	Schemas     string // comma-separated; restricts the publication-coverage check
 	Tables      string // comma-separated; restricts the publication-coverage check
+	// LoopbackRetry, when set, is where a failed connection to a loopback
+	// host (127.0.0.1, localhost, ::1) looks for a PostgreSQL once, with an
+	// SSLRequest and nothing else (doctor.PGLoopbackSuggest): the console
+	// passes it, since it may run in a container, where that address is the
+	// container itself. nil (bintrail-pg doctor): the address as given only.
+	LoopbackRetry func(host, port string) string
 }
 
 // BuildPGReport runs the bintrail-pg preflight + WAL-retention health checks against
@@ -57,12 +63,14 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 
 	conn, err := pgx.Connect(ctx, cfg.QueryDSN)
 	if err != nil {
-		r.Add(doctor.CheckResult{
+		c := doctor.CheckResult{
 			Name:        doctor.PGSourceConnectionCheckName,
 			Status:      doctor.StatusFail,
 			Detail:      err.Error(),
 			Remediation: "Check --query-dsn (or BINTRAIL_PG_QUERY_DSN) is reachable and the credentials are valid.",
-		})
+		}
+		pgLoopbackFinding(&c, cfg, err)
+		r.Add(c)
 		return r // nothing else can run without a connection
 	}
 	defer conn.Close(context.Background())
@@ -84,6 +92,7 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 		// publishes, do not hang on wal_level.
 		addTruncateCheck(ctx, r, conn, cfg.Publication)
 		addReadAccessCheck(ctx, r, conn, cfg.Publication, filters)
+		addCaptureRoleCheck(ctx, r, conn)
 		return r
 	}
 
@@ -102,6 +111,7 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 	addReplicaIdentityChecks(ctx, r, conn, cfg.Publication, filters)
 
 	addReadAccessCheck(ctx, r, conn, cfg.Publication, filters)
+	addCaptureRoleCheck(ctx, r, conn)
 	addGeneratedColumnsCheck(ctx, r, conn, cfg.Publication, filters)
 	addDeferrableKeysCheck(ctx, r, conn, cfg.Publication)
 	addUnloggedCheck(ctx, r, conn, cfg.Publication, filters)

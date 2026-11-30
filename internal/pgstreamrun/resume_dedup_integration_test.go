@@ -67,7 +67,7 @@ func TestIntegrationPGResumeRemovesWhatWasIndexedPastThePosition(t *testing.T) {
 			}
 			saved(t, db, 0x200, reached)
 
-			n, floor, err := deleteEventsPastCheckpointPG(ctx, db, 0x200)
+			n, floor, err := deleteEventsPastCheckpointPG(ctx, db, mustClaim(t, db), 0x200)
 			if err != nil || n != 3 {
 				t.Fatalf("removed %d rows, %v; want the 3 past 200", n, err)
 			}
@@ -78,7 +78,7 @@ func TestIntegrationPGResumeRemovesWhatWasIndexedPastThePosition(t *testing.T) {
 				t.Fatalf("returned event %d; want %d, the one the save recorded", floor, want)
 			}
 			// Again: nothing is past the position now.
-			if n, _, err := deleteEventsPastCheckpointPG(ctx, db, 0x200); err != nil || n != 0 {
+			if n, _, err := deleteEventsPastCheckpointPG(ctx, db, mustClaim(t, db), 0x200); err != nil || n != 0 {
 				t.Fatalf("a second pass removed %d rows, %v", n, err)
 			}
 		})
@@ -90,7 +90,7 @@ func TestIntegrationPGResumeRemovesWhatWasIndexedPastThePosition(t *testing.T) {
 			t.Fatalf("CreateIndexTables: %v", err)
 		}
 		leftAt(t, db, 0x300, 4)
-		if n, _, err := deleteEventsPastCheckpointPG(ctx, db, 0); err != nil || n != 0 {
+		if n, _, err := deleteEventsPastCheckpointPG(ctx, db, mustClaim(t, db), 0); err != nil || n != 0 {
 			t.Fatalf("removed %d rows, %v", n, err)
 		}
 	})
@@ -107,7 +107,7 @@ func TestIntegrationPGResumeRemovesWhatWasIndexedPastThePosition(t *testing.T) {
 		leftAt(t, db, 0x200, 2)
 		reached := leftAt(t, db, 0x300, 3)
 		saved(t, db, 0x300, reached)
-		if n, floor, err := deleteEventsPastCheckpointPG(ctx, db, 0x100); err != nil || n != 2 || floor != 0 {
+		if n, floor, err := deleteEventsPastCheckpointPG(ctx, db, mustClaim(t, db), 0x100); err != nil || n != 2 || floor != 0 {
 			t.Fatalf("removed %d rows (event %d), %v; want the 2 past 100 and no event: the save is of another position", n, floor, err)
 		}
 		if got := lsnsLeft(t, db); got != "100:1 " {
@@ -128,7 +128,7 @@ func TestIntegrationPGResumeRemovesWhatWasIndexedPastThePosition(t *testing.T) {
 		leftAt(t, db, 0x200, 3) // written again after the save
 		leftAt(t, db, 0x300, 4)
 		saved(t, db, 0x200, reached)
-		n, floor, err := deleteEventsPastCheckpointPG(ctx, db, 0x200)
+		n, floor, err := deleteEventsPastCheckpointPG(ctx, db, mustClaim(t, db), 0x200)
 		if err != nil || n != 2 || floor != uint64(reached) {
 			t.Fatalf("removed %d rows (event %d), %v; want 2 and event %d", n, floor, err, reached)
 		}
@@ -136,4 +136,15 @@ func TestIntegrationPGResumeRemovesWhatWasIndexedPastThePosition(t *testing.T) {
 			t.Fatalf("the index holds %q", got)
 		}
 	})
+}
+
+// mustClaim makes a new token the capture owner, as One does before its
+// cleanup, and returns it.
+func mustClaim(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	token, err := claimCaptureOwner(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
 }

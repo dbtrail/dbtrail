@@ -127,6 +127,8 @@ var apiRoutePerms = []routePerm{
 	// Step 1 of connecting (#1953): it dials an address the caller typed, so
 	// a read-only session must not have it (it would map the network).
 	{"POST", "/api/servers/identify", permForDraftRoutes},
+	// Its PostgreSQL sibling dials an address the caller typed too.
+	{"POST", "/api/servers/identify-postgres", permForDraftRoutes},
 	{"GET", "/api/servers/draft", permForDraftRoutes},
 	{"PUT", "/api/servers/draft", permForDraftRoutes},
 	{"DELETE", "/api/servers/draft", permForDraftRoutes},
@@ -250,6 +252,7 @@ var apiRoutePerms = []routePerm{
 	{"GET", "/api/sql-settings", ext.PermSettingsRead},
 	{"PUT", "/api/sql-settings", ext.PermSettingsWrite},
 	{"GET", "/api/flashback", ext.PermSettingsRead},
+	{"GET", "/api/flashback/cert", ext.PermSettingsRead},
 	// A router's numbers (#2318), read from the router by this process:
 	// counts, times and its settings, shown beside the port's on the same
 	// page, so the same tier. No row data and no account's name.

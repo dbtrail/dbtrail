@@ -80,6 +80,13 @@ type serverDTO struct {
 	SourceServerID  uint32 `json:"source_server_id,omitempty"`
 	Schemas         string `json:"schemas,omitempty"`
 	MonitorDesired  bool   `json:"monitor_desired"`
+	// The TLS capture uses to the source (#879, #3257): the entry's ssl_*
+	// as saved, "" for ssl_mode meaning the default (preferred). File paths
+	// on this machine, not secrets.
+	SSLMode string `json:"ssl_mode,omitempty"`
+	SSLCA   string `json:"ssl_ca,omitempty"`
+	SSLCert string `json:"ssl_cert,omitempty"`
+	SSLKey  string `json:"ssl_key,omitempty"`
 	// ForwardWithCaptureAccount is the saved answer about forwarding with
 	// the capture account (#3054). Which port acts on it, and when an
 	// account of its own is used instead: capture_forward.go. Edited through
@@ -89,6 +96,15 @@ type serverDTO struct {
 	// of its own, and its source URL cannot be forwarded with as the
 	// capture account (pgCaptureURLRefusal): why.
 	CaptureAccountRefused string `json:"capture_account_refused,omitempty"`
+	// PGPortRefused: the PostgreSQL port does not serve this server, and
+	// this is the error its clients get at login, with both ways to serve
+	// it (pg_port_forward_required.go). Empty for a server it serves, and
+	// for any other source type.
+	PGPortRefused string `json:"pg_port_refused,omitempty"`
+	// CaptureAccountWarning: in the answer to saving the yes about the
+	// capture account only, what the checks say of that account's power
+	// (a superuser, or one that bypasses row-level security), "" for none.
+	CaptureAccountWarning string `json:"capture_account_warning,omitempty"`
 
 	// Hidden are the tables and columns the analytical surfaces leave out
 	// for this server (#2529). Edited through /api/servers/{id}/hidden only.
@@ -222,6 +238,16 @@ type serverRequest struct {
 	RoutePassword  *string `json:"route_password"`
 	SourceServerID uint32  `json:"source_server_id"`
 	Schemas        string  `json:"schemas"`
+	// The TLS capture and every check use to a MySQL or MariaDB source
+	// (#3257; config.SSL): ssl_mode (disabled, preferred, required,
+	// verify-ca, verify-identity), and the CA, client certificate and key
+	// files on this machine. Each one omitted keeps what is stored (nothing
+	// on a create: the default preferred); "" clears it. A PostgreSQL source
+	// sets TLS in its URL, so these are refused for one.
+	SSLMode *string `json:"ssl_mode"`
+	SSLCA   *string `json:"ssl_ca"`
+	SSLCert *string `json:"ssl_cert"`
+	SSLKey  *string `json:"ssl_key"`
 	// Source family + PostgreSQL-only source config (#1019). Flavor is
 	// immutable after create (PUT rejects a change). SourceDatabase feeds the
 	// per-database PG query DSN; SourceSlot/SourcePublication are stored on the
@@ -237,6 +263,13 @@ type serverRequest struct {
 	// `bintrail-console server add`, which must not eat what someone is
 	// typing in a browser.
 	NoDraft bool `json:"no_draft"`
+	// Start is read by POST /api/servers/check only. false: the checks run
+	// and, when they pass, the server is saved with its capture stopped, to
+	// be started later (monitor/start runs the checks again then), as a
+	// MySQL replica's CHANGE REPLICATION SOURCE TO sets a source up and
+	// START REPLICA begins it (#3257). Omitted or true: saved and started,
+	// as before.
+	Start *bool `json:"start"`
 }
 
 // testResponse is the probe result. HasIndex/SchemaCurrent are tri-state
@@ -388,6 +421,10 @@ func (s *Server) buildNewEntry(req serverRequest) (ServerEntry, bool, error) {
 	if err != nil {
 		return ServerEntry{}, false, err
 	}
+	ssl, err := resolveSourceSSL(req, ServerEntry{}, flavor)
+	if err != nil {
+		return ServerEntry{}, false, err
+	}
 	// The local copy (#1681), checked here so the Connect check refuses what
 	// Save would. No IO: the folder itself is prepared in persistNewEntry.
 	localDir := strings.TrimSpace(req.BaselineDir)
@@ -414,7 +451,46 @@ func (s *Server) buildNewEntry(req serverRequest) (ServerEntry, bool, error) {
 		Flavor:            flavor,
 		SourceSlot:        strings.TrimSpace(req.SourceSlot),
 		SourcePublication: strings.TrimSpace(req.SourcePublication),
+		SSLMode:           ssl.Mode,
+		SSLCA:             ssl.CA,
+		SSLCert:           ssl.Cert,
+		SSLKey:            ssl.Key,
 	}, deriveIndex, nil
+}
+
+// resolveSourceSSL is the source TLS req leaves an entry with, over what old
+// stores (the zero entry on a create): each field the request names
+// replaces the stored one, trimmed (the mode lower-cased, as MySQL reads
+// its ssl-mode); the rest are kept. Refused: a mode that is not one, a
+// client certificate without its key or the other way round, and any value
+// for a PostgreSQL source, which sets TLS in its URL. The files are not
+// read here: the checks read them, as capture will.
+func resolveSourceSSL(req serverRequest, old ServerEntry, flavor string) (config.SSL, error) {
+	out := config.SSL{Mode: old.SSLMode, CA: old.SSLCA, Cert: old.SSLCert, Key: old.SSLKey}
+	sent := false
+	for _, f := range []struct {
+		in  *string
+		dst *string
+	}{{req.SSLMode, &out.Mode}, {req.SSLCA, &out.CA}, {req.SSLCert, &out.Cert}, {req.SSLKey, &out.Key}} {
+		if f.in != nil {
+			*f.dst = strings.TrimSpace(*f.in)
+			sent = sent || *f.dst != ""
+		}
+	}
+	out.Mode = strings.ToLower(out.Mode)
+	if flavor == FlavorPostgres {
+		if sent {
+			return config.SSL{}, errors.New("a PostgreSQL source sets its TLS in its URL (sslmode=..., sslrootcert=...), not with ssl_mode, ssl_ca, ssl_cert or ssl_key")
+		}
+		return out, nil
+	}
+	if out.Mode != "" && !config.ValidSSLMode(out.Mode) {
+		return config.SSL{}, fmt.Errorf("ssl_mode %q is not a TLS mode; use disabled, preferred, required, verify-ca or verify-identity", out.Mode)
+	}
+	if (out.Cert == "") != (out.Key == "") {
+		return config.SSL{}, errors.New("a client certificate and its key are set together: give both ssl_cert and ssl_key, or neither")
+	}
+	return out, nil
 }
 
 // newLocalCopy is what a create asked of its local copy (#1681): want is
@@ -870,11 +946,21 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, patch bool
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	ssl, err := resolveSourceSSL(req, old, flavor)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	// Changing the SOURCE of a live stream mid-flight would silently re-point
 	// replication; demand an explicit stop first so the 3am operator sees
-	// what they're doing.
+	// what they're doing. Its TLS too: the running stream keeps the
+	// connection it opened under the old settings.
 	if sourceDSN != old.SourceDSN && s.monitorActive(id) {
 		writeJSONError(w, http.StatusConflict, "this server is being monitored; stop monitoring before changing its source")
+		return
+	}
+	if ssl != (config.SSL{Mode: old.SSLMode, CA: old.SSLCA, Cert: old.SSLCert, Key: old.SSLKey}) && s.monitorActive(id) {
+		writeJSONError(w, http.StatusConflict, "this server is being monitored; stop monitoring before changing the TLS it uses to its source")
 		return
 	}
 	// The forwarding account (#2079). No monitoring guard: it is read when a
@@ -944,15 +1030,14 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, patch bool
 		Flavor:            flavor,
 		SourceSlot:        strings.TrimSpace(req.SourceSlot),
 		SourcePublication: strings.TrimSpace(req.SourcePublication),
-		// Source TLS (#879) has no request field yet — it is hand-edited into
-		// the registry YAML. Carry it over from the stored entry so a plain UI
-		// edit does not wipe a configured verify-ca / mutual-TLS source
-		// connection. (These are typed fields now, so they no longer survive via
-		// the Extra catch-all the way an unknown key would.)
-		SSLMode: old.SSLMode,
-		SSLCA:   old.SSLCA,
-		SSLCert: old.SSLCert,
-		SSLKey:  old.SSLKey,
+		// Source TLS (#879): kept from the stored entry unless the request
+		// names a field (#3257, resolveSourceSSL), so the edit form, which
+		// sends none, does not wipe a configured verify-ca / mutual-TLS source
+		// connection.
+		SSLMode: ssl.Mode,
+		SSLCA:   ssl.CA,
+		SSLCert: ssl.Cert,
+		SSLKey:  ssl.Key,
 	}
 	s3AgeMu.Lock()
 	// The S3 age is asked of the entry this save will write, built on the
@@ -1043,6 +1128,10 @@ func formOnto(cur, old, form ServerEntry) ServerEntry {
 	str(&next.Schemas, old.Schemas, form.Schemas)
 	str(&next.SourceSlot, old.SourceSlot, form.SourceSlot)
 	str(&next.SourcePublication, old.SourcePublication, form.SourcePublication)
+	str(&next.SSLMode, old.SSLMode, form.SSLMode)
+	str(&next.SSLCA, old.SSLCA, form.SSLCA)
+	str(&next.SSLCert, old.SSLCert, form.SSLCert)
+	str(&next.SSLKey, old.SSLKey, form.SSLKey)
 	next.Flavor = form.Flavor
 	if normS3(next.BaselineS3) != normS3(cur.BaselineS3) {
 		next.BaselineS3Retain = ""
@@ -1941,6 +2030,10 @@ func (s *Server) entryDTO(e ServerEntry) serverDTO {
 		SourceServerID:       e.SourceServerID,
 		Schemas:              e.Schemas,
 		MonitorDesired:       e.MonitorDesired,
+		SSLMode:              e.SSLMode,
+		SSLCA:                e.SSLCA,
+		SSLCert:              e.SSLCert,
+		SSLKey:               e.SSLKey,
 		Hidden:               newHiddenListsDTO(e.Hidden),
 		SQLFresh:             e.SQLFreshOn(),
 		SQLFreshSaved:        e.SQLFreshSaved(),
@@ -1953,9 +2046,10 @@ func (s *Server) entryDTO(e ServerEntry) serverDTO {
 		SourcePublication:    e.SourcePublication,
 	}
 	dto.ForwardWithCaptureAccount = captureAnswerHolds(e)
-	if dto.ForwardWithCaptureAccount && e.IsPostgres() && e.RouteDSN == "" {
+	if dto.ForwardWithCaptureAccount && e.IsPostgres() && !ownForwardAccount(e) {
 		dto.CaptureAccountRefused = pgCaptureURLRefusal(e.SourceDSN)
 	}
+	dto.PGPortRefused = pgPortRefusalOf(e)
 	fillDSNParts(&dto, e.DSN)
 	fillSourceDSNParts(&dto, e.SourceDSN, e.SourceFlavor())
 	if e.IsPostgres() {

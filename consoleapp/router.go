@@ -75,6 +75,15 @@ Example:
 // that serves it.
 const defaultRouterListen = "127.0.0.1:3309"
 
+// How many clients may be connected to the MySQL port at once (#3162): the
+// PostgreSQL router's numbers (defaultPGRouterMaxConns), since both are the
+// port applications connect to. A connected client that runs nothing costs
+// a goroutine; what runs at once is the pool's business, not this limit's.
+const (
+	defaultRouterMaxConns = 256
+	maxRouterMaxConns     = 1024
+)
+
 func init() {
 	addRouterFlags(routerCmd)
 	rootCmd.AddCommand(routerCmd)
@@ -88,13 +97,15 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.String("token", "", "Access token: one more password for the port, beside the one created in the web interface. It does not open the port: the port is open while the MySQL port is turned on in the web interface, and closed when it is turned off there. Env BINTRAIL_CONSOLE_TOKEN.")
 	f.String("servers-file", "", "Path to the server registry the web interface manages (default ~/.config/bintrail/console-servers.yaml). Read, never written. Env BINTRAIL_CONSOLE_SERVERS.")
 	f.String("auth-file", "", "Path to the web interface auth file, when it is not the default: only so a statement cannot read it through a copy directory that contains it. Env BINTRAIL_CONSOLE_AUTH.")
+	f.String("console-url", "", "Address of the web interface (bintrail-console watch), e.g. http://127.0.0.1:8090: given it, the web console's login may log in to the MySQL port, over an encrypted connection, to run replication statements (CHANGE REPLICATION SOURCE TO, START REPLICA, ...), also while the port is turned off. The router sends the password the client typed to the web interface's own login, so give an address on this machine, on a private network (the Docker Compose stack's http://bintrail:8090), or https. Empty: no login may run them. Env BINTRAIL_ROUTER_CONSOLE_URL.")
 	f.String("mcp-token-file", "", "Path to the managed MCP token file, when it is not the default: for the same reason as --auth-file. Env BINTRAIL_CONSOLE_MCP_TOKEN_FILE.")
 	f.String("sql-memory", "", "Memory each statement on the copy may use, e.g. 4GB; default 2GB, at least 512MB. Fewer statements run at once when each may use more, unless --concurrency sets the number. Unset, the memory saved in the web interface (Settings, MySQL clients) is used, read when the router starts: a change there takes effect when the router is restarted, since how many statements run at once was worked out from it. Env BINTRAIL_CONSOLE_SQL_MEMORY.")
-	f.String("concurrency", "", "How many statements run on the copy at once, 1 to 64, like innodb_thread_concurrency on a MySQL server. Empty or 0: worked out from the cores and the memory this process may use (one statement per two cores). A number above that is taken as said: each statement gets fewer threads, down to one, and the startup lines warn when the number can ask for more memory than there is. A higher number also divides the temporary disk statements may use past their memory into more shares, and keeps that many idle worker processes ready. The rest wait their turn. Env BINTRAIL_ROUTER_CONCURRENCY.")
+	f.String("concurrency", "", "How many statements run on the copy at once, 1 to 64, like innodb_thread_concurrency on a MySQL server. Empty or 0: worked out from the vCPUs and the memory this process may use (one statement per two vCPUs). A number above that is taken as said: each statement gets fewer threads, down to one, and the startup lines warn when the number can ask for more memory than there is. A higher number also divides the temporary disk statements may use past their memory into more shares, and keeps that many idle worker processes ready. The rest wait their turn. Env BINTRAIL_ROUTER_CONCURRENCY.")
 	f.String("max-wait", "", "How long a statement waits for its turn on the copy when every worker is busy, e.g. 30s or 2m; past it the client gets an error (1040 on a routed connection, 1203 on one that is not). Empty or 0: no limit, it waits for as long as its client stays connected. Env BINTRAIL_ROUTER_MAX_WAIT.")
+	f.Int("max-connections", defaultRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with error 1040 (Too many connections), as a MySQL server at its max_connections does. Env BINTRAIL_ROUTER_MAX_CONNECTIONS.", maxRouterMaxConns))
 	f.Int("sql-port-max-rows", console.DefaultSQLPortMaxRows, "Most rows one statement returns; a result with more is refused with error 1104, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
 	f.Bool("statement-table", false, "Keep a table of every statement shape each side answered, with how many times, how long and how many failed (values blanked, table and column names kept), and publish it on --metrics-addr /status, which asks for no password: whoever reaches that address then reads the names of the tables and columns your clients query. The web interface shows it only to sessions with no data profile. Env BINTRAIL_ROUTER_STATEMENT_TABLE.")
-	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port still encrypts for a client that asks, with a certificate made up at start that no client can verify. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
+	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port serves the certificate DBTrail made for it (beside the port's settings, the same across restarts; bintrail-console port cert prints it for clients to check), or, with none made, one made up at start that no client can verify. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
 	f.String("tls-key", "", "Private key file (PEM, not encrypted) of --tls-cert. Requires --tls-cert. Env BINTRAIL_ROUTER_TLS_KEY.")
 	f.Bool("route-read-only", true, "On unless set to false (--route-read-only=false, BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0). Refuse every statement that is not a read, and never send it to the source. It reads the statement's text, so it cannot see a stored function that writes: the forwarding account's grants are the guard for that. Env BINTRAIL_CONSOLE_ROUTE_READ_ONLY.")
 	f.Float64("route-cost-threshold", def.CostThreshold, "A SELECT whose plan query_cost is at least this goes to the copy (a point lookup costs about 1; a full scan over 200k rows about 20000). 0 disables the cost rule. Env BINTRAIL_CONSOLE_ROUTE_COST_THRESHOLD.")
@@ -104,12 +115,15 @@ func addRouterFlags(cmd *cobra.Command) {
 // routerSettings is what the router starts with, flags and environment
 // resolved.
 type routerSettings struct {
-	Listen         string
-	MetricsAddr    string
-	Token          string
-	ServersFile    string
-	AuthFile       string
-	MCPTokenFile   string
+	Listen       string
+	MetricsAddr  string
+	Token        string
+	ServersFile  string
+	AuthFile     string
+	MCPTokenFile string
+	// ConsoleURL is the web interface's address for the console login on the
+	// port (#3257), "" when none.
+	ConsoleURL     string
 	SQLMemory      string // "" = the default; else "<n>MiB"
 	SQLPortMaxRows int
 	// Concurrency is how many statements run on the copy at once as the
@@ -117,7 +131,9 @@ type routerSettings struct {
 	Concurrency int
 	// MaxWait is how long a statement waits for a worker of the copy:
 	// sqlsandbox.NoMaxWait unless a bound was given.
-	MaxWait  time.Duration
+	MaxWait time.Duration
+	// MaxConns is how many clients may be connected at once (#3162).
+	MaxConns int
 	Policy   readrouter.Policy
 	ReadOnly bool
 	// StatementTable keeps and publishes the per-statement table (#2360).
@@ -150,6 +166,10 @@ func routerSettingsFrom(cmd *cobra.Command) (routerSettings, error) {
 		AuthFile:     str("auth-file", "BINTRAIL_CONSOLE_AUTH"),
 		MCPTokenFile: str("mcp-token-file", "BINTRAIL_CONSOLE_MCP_TOKEN_FILE"),
 	}
+	var urlErr error
+	if st.ConsoleURL, urlErr = checkConsoleURL("BINTRAIL_ROUTER_CONSOLE_URL (--console-url)", str("console-url", "BINTRAIL_ROUTER_CONSOLE_URL")); urlErr != nil {
+		return st, urlErr
+	}
 	if st.ServersFile == "" {
 		st.ServersFile = console.DefaultRegistryPath()
 	}
@@ -168,6 +188,19 @@ func routerSettingsFrom(cmd *cobra.Command) (routerSettings, error) {
 	}
 	if st.MaxWait, err = parseRouterMaxWait(str("max-wait", "BINTRAIL_ROUTER_MAX_WAIT")); err != nil {
 		return st, err
+	}
+	st.MaxConns, _ = f.GetInt("max-connections")
+	connsName := "--max-connections"
+	if !f.Changed("max-connections") {
+		if v := os.Getenv("BINTRAIL_ROUTER_MAX_CONNECTIONS"); v != "" {
+			connsName = "BINTRAIL_ROUTER_MAX_CONNECTIONS"
+			if st.MaxConns, err = strconv.Atoi(strings.TrimSpace(v)); err != nil {
+				return st, fmt.Errorf("%s=%q is not a whole number: it is how many clients may be connected at once", connsName, v)
+			}
+		}
+	}
+	if st.MaxConns < 1 || st.MaxConns > maxRouterMaxConns {
+		return st, fmt.Errorf("%s must be between 1 and %d: it is how many clients may be connected at once", connsName, maxRouterMaxConns)
 	}
 	st.SQLPortMaxRows, _ = f.GetInt("sql-port-max-rows")
 	rowsName := "--sql-port-max-rows"
@@ -288,6 +321,7 @@ func routerFlashbackConfig(st routerSettings) flashbackConfig {
 		RouteStatus:         true,
 		FailedBindFailsPing: true,
 		TLS:                 st.TLS,
+		MaxConns:            st.MaxConns,
 	}
 }
 
@@ -714,7 +748,7 @@ func (p *routerPort) listening() string {
 // take, which there is only while the switch saved in the web interface is
 // on (console.Config.FlashbackFollowsSwitch).
 func (p *routerPort) open() bool {
-	return len(p.srv.FlashbackPasswords()) > 0
+	return len(p.srv.FlashbackPasswords()) > 0 || p.cfg.Admin.ready()
 }
 
 func (p *routerPort) serve(ctx context.Context) error {
@@ -853,6 +887,9 @@ func routerStartupLines(u routerStartup) string {
 		fmt.Fprintf(&b, "Router: %s from %s, read again when it changes.\n", countOfServers(u.Servers), u.ServersFile)
 	}
 	fmt.Fprintf(&b, "Router: %s on the copy at once, %s and up to %s of memory each: %s.\n", countOfStatements(u.Pool.Workers), countOfThreads(u.Pool.Threads), u.MemoryLimit, u.Pool.Why)
+	if u.Cfg.MaxConns > 0 {
+		fmt.Fprintf(&b, "Router: at most %d clients connected at once (--max-connections); one more is refused with error 1040. A client has %s to log in.\n", u.Cfg.MaxConns, flashbackLoginTimeout)
+	}
 	if u.Pool.Warning != "" {
 		fmt.Fprintf(&b, "Router: WARNING: %s.\n", u.Pool.Warning)
 	}
@@ -1041,6 +1078,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	certLine := routerUseMadeCert(&st)
 	startedWithMemory := st.SQLMemory != ""
 	memoryFrom, savedErr := routerMemory(&st, sqlSettingsFilePath(st.ServersFile))
 	memoryLimit := st.SQLMemory
@@ -1096,6 +1134,9 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	}
 
 	cfg := routerPortConfig(st, srv.FlashbackRoutingOn)
+	if st.ConsoleURL != "" {
+		cfg.Admin = newAdminLogin(srv, st.ConsoleURL)
+	}
 	_, statErr := os.Stat(st.ServersFile)
 	fmt.Fprint(os.Stderr, routerStartupLines(routerStartup{
 		Listen: st.Listen, Pool: pool, MemoryLimit: memoryLimit, MemoryFrom: memoryFrom, MemoryErr: savedErr, Cfg: cfg,
@@ -1109,7 +1150,37 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	}
 	fmt.Fprint(os.Stderr, routerFreshnessLine(console.SQLModeSetting()))
 	fmt.Fprint(os.Stderr, routerFreshServersLine(srv.FreshServerNames(), pool.Workers, pool.FreshWorkers))
+	fmt.Fprint(os.Stderr, routerAdminLine(st.ConsoleURL))
+	fmt.Fprint(os.Stderr, certLine)
 	fmt.Fprint(os.Stderr, awsKeysLine)
 	port := &routerPort{srv: srv, addr: st.Listen, cfg: cfg, poll: console.DefaultFollowInterval, out: os.Stderr}
 	return port.serve(ctx)
+}
+
+// routerUseMadeCert serves the certificate the capture process made for the
+// port (#3257) when the router was given none of the operator's, and says
+// which certificate the port serves, with its SHA-256 fingerprint, so a
+// client can be told what to check. With neither, the port makes one up at
+// start, as before, and the line says that no client can check it.
+func routerUseMadeCert(st *routerSettings) string {
+	source := "the operator's (--tls-cert)"
+	if st.TLS == nil {
+		certPath, keyPath := console.PortCertPaths(filepath.Dir(st.ServersFile))
+		if _, err := os.Stat(certPath); err != nil {
+			return "MySQL port TLS: a certificate made up at start, which no client can check, so a password sent over it (the web console's login) could be read by whoever sits in the middle. " +
+				"Start the capture service from this version, which makes one for good, or give the router one (--tls-cert, --tls-key).\n"
+		}
+		t, err := shim.LoadPortTLS(certPath, keyPath)
+		if err != nil {
+			slog.Warn("router: the certificate DBTrail made for the MySQL port cannot be used; one is made up at start instead", "cert", certPath, "error", err)
+			return "MySQL port TLS: a certificate made up at start, since " + certPath + " cannot be used (see the log).\n"
+		}
+		st.TLS = t
+		source = "the one DBTrail made for this port, " + certPath
+	}
+	if len(st.TLS.Config.Certificates) == 0 || len(st.TLS.Config.Certificates[0].Certificate) == 0 {
+		return ""
+	}
+	return "MySQL port TLS certificate: " + source + ". SHA-256 fingerprint " + console.CertFingerprint(st.TLS.Config.Certificates[0].Certificate[0]) +
+		". Give clients this certificate to check the port against (bintrail-console port cert prints it), as docs/time-travel-sql.md shows for mysql, mariadb, Python and Go.\n"
 }

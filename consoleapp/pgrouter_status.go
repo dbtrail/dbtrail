@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"maps"
@@ -55,6 +56,14 @@ type pgRouterStatusDoc struct {
 	SQLModeForcedFrom string `json:"sql_mode_forced_from,omitempty"`
 	FreshByDefault    bool   `json:"fresh_by_default,omitempty"`
 	PerServerMode     bool   `json:"per_server_mode,omitempty"`
+	// CopyLanes is the copy's lane for short statements now
+	// (pgrouter_fastlane.go): how many workers are kept for them, and the
+	// long statements that run and wait. Absent when the router keeps none.
+	CopyLanes *pgCopyLanesDoc `json:"copy_lanes,omitempty"`
+	// Memory says whether the statements on the copy, the tails, the
+	// results held for clients and the index MySQL on this machine fit its
+	// memory (#3296). Absent when nothing set it (a test).
+	Memory *pgMemoryDoc `json:"memory,omitempty"`
 }
 
 // pgRouterServerNumbers is one server's decisions.
@@ -65,6 +74,69 @@ type pgRouterServerNumbers struct {
 	// Reasons uses pgshim's Reason* names, which are the MySQL port's
 	// where they mean the same. Never null.
 	Reasons map[string]uint64 `json:"reasons"`
+	// JoinChecks counts what the copy's join check did with the statements
+	// the copy answered (pgshim JoinCheck* names: planned, written_order,
+	// no_statistics, could_not_run); one it refused is under Reasons,
+	// join_too_big. It also counts, on either side, what the retry in the
+	// order written did with a statement that ran out of memory in the
+	// copy's join order: oom_retry_written_order_ok (the copy answered),
+	// _failed (out of memory or time again: under Reasons as
+	// copy_refused_after_written_order when the source answered),
+	// _other_error (the second run's own error, answered as that error) and
+	// _skipped_forced_order, _skipped_check_chose_written_order,
+	// _skipped_no_time (not run again). And, on either side, what the port's
+	// memory of shapes that needed the order written did (pgshim
+	// writtenorder.go): written_order_remembered (the statement ran in the
+	// order written from the start, with no retry; its join check, of the
+	// order written alone, is not counted as planned) and, among those (a
+	// part of it, not beside it), written_order_forgotten (it ran out of
+	// memory or time in that order: the shape was forgotten, and under
+	// Reasons it is copy_refused_after_written_order when the source
+	// answered). And what slowness did (pgshim writtenorder_slow.go):
+	// written_order_slow_marked (the statement answered slowly in the copy's
+	// own order, and its shape's next statement is tried in the order
+	// written), written_order_trial (a statement run in the order written on
+	// trial) and, parts of it, written_order_learned_slow (clearly faster:
+	// the shape is remembered, and its next statements count as
+	// written_order_remembered) and written_order_own_order_kept (not
+	// clearly faster, or it failed in the order written and ran again in the
+	// copy's own order: that order is kept for a day). Absent until one is
+	// counted.
+	JoinChecks map[string]uint64 `json:"join_checks,omitempty"`
+	// HeavyOlderOnCopy counts the heavy statements the copy answered with
+	// older data in fresh mode, where a light one would have gone to the
+	// source (#3116), by kind: tails_not_ready (from the snapshot alone, a
+	// table's newest captured changes not ready) and older_than_earlier
+	// (with captured changes older than an earlier answer of the copy on
+	// the connection read). Each is also counted under Reasons by the side
+	// that answered it. Absent until one is counted.
+	HeavyOlderOnCopy map[string]uint64 `json:"heavy_older_on_copy,omitempty"`
+	// ShapeUnchecked counts the statements the copy answered without the
+	// columns of their tables compared with the source's (#3251), with a
+	// notice, by why: source_not_asked (the source could not be asked) and
+	// no_shape_recorded (a table's snapshot records no shape). Each is also
+	// counted under Reasons by the reason it was routed by. Absent until one
+	// is counted.
+	ShapeUnchecked map[string]uint64 `json:"copy_shape_unchecked,omitempty"`
+	// ResultTooLarge counts the statements the copy ran whose result was
+	// refused for its size (#3286): "rows" past --sql-port-max-rows,
+	// "cells" past the cells a result that wide may have, "bytes" past the
+	// bytes one statement returns, "cell_length" a cell longer than one may
+	// be. The client got error 54000 for each.
+	ResultTooLarge map[string]uint64 `json:"result_too_large,omitempty"`
+	// CaptureStateOnCopy counts the statements the copy answered, with a
+	// notice, while capture's record of the changes it dropped was not known
+	// to be current (#3202), by kind: stale (capture stopped saving while the
+	// source wrote, and the statement could not go to the source) and
+	// unchecked (the source could not be asked whether it wrote). Each is
+	// also counted under Reasons by the reason it was routed by; the ones the
+	// source answered are under capture_state_stale. Absent until one is
+	// counted.
+	CaptureStateOnCopy map[string]uint64 `json:"capture_state_on_copy,omitempty"`
+	// CaptureState says, while it holds, that capture's record of the
+	// changes it dropped is not current for this server, why, and when the
+	// port last checked (#3202). Absent while it is current.
+	CaptureState *pgCaptureStateDoc `json:"capture_state,omitempty"`
 	// Answers is what each side ("copy", "source", "refused") finished:
 	// counts, errors and times.
 	Answers map[string]console.RouteAnswers `json:"answers"`
@@ -93,7 +165,14 @@ type pgRouterServerNumbers struct {
 	// this machine's clock, rounded up; DataAgeMaxSeconds the worst since
 	// CountingSince. A source with no write since makes it grow though
 	// nothing is missing; this machine's clock ahead of the source's makes
-	// it larger, behind it smaller, down to 0. Absent until a fresh answer.
+	// it larger, behind it smaller, down to 0. Absent until an answer that
+	// has one.
+	//
+	// For an answer that read a table from its snapshot alone (#3125),
+	// DataAsOf is the oldest bound its snapshot files record: every change
+	// committed before it is in the file. It is a minute before the moment
+	// the file was written at, and a table with no change takes the bound of
+	// the update that carried it (pgHeldThrough), so it only errs old.
 	DataAsOf          string `json:"data_as_of,omitempty"`
 	DataAgeSeconds    *int64 `json:"data_age_seconds,omitempty"`
 	DataAgeMaxSeconds *int64 `json:"data_age_max_seconds,omitempty"`
@@ -106,7 +185,7 @@ type pgRouterServerNumbers struct {
 
 // Why the copy's last answer has no age.
 const (
-	pgAgeSnapshotAlone = "the last answer read a table without its newest captured changes (fast mode, a table with none, a statement on the change log, an earlier copy, or a wait for them that ran out), and how far a PostgreSQL snapshot reaches is not recorded: it is as old as the snapshot it read"
+	pgAgeSnapshotAlone = "the last answer read a table without its newest captured changes (fast mode, a table with none, a statement on the change log, an earlier copy, or a wait for them that ran out), and a snapshot file it read does not record how far it reaches (a full read taken before that was recorded, a table capture lost or dropped changes of, a copy that is not in a local folder): it is as old as the snapshot it read"
 	pgAgeUnplaced      = "which snapshot files the last answer read could not be told"
 )
 
@@ -125,7 +204,13 @@ type pgForwardAccounts interface {
 // pgRouteStats is the tally.
 type pgRouteStats struct {
 	// modes, when set, gives the document each server's mode.
-	modes      pgModes
+	modes pgModes
+	// lanes, when set, gives the document the copy's lane for short
+	// statements (pgrouter_fastlane.go).
+	lanes *pgCopyLanes
+	// memory, when set, gives the document whether the router's memory fits
+	// the machine (#3296, pgrouter_memory_3296.go).
+	memory     *pgMemoryWatch
 	mu         sync.Mutex
 	since      time.Time
 	statements bool
@@ -135,6 +220,11 @@ type pgRouteStats struct {
 type pgRouteTally struct {
 	copy, source, refused uint64
 	reasons               map[string]uint64
+	joinChecks            map[string]uint64
+	heavyOlder            map[string]uint64
+	shapeUnchecked        map[string]uint64
+	tooLarge              map[string]uint64
+	captureOnCopy         map[string]uint64
 	answers               map[string]*pgRouteAnswers
 	rows                  map[pgShapeKey]*pgShapeRow
 	notCounted            uint64
@@ -206,7 +296,7 @@ func (r *pgRouteStats) age(id string, a console.CopyRunAge) {
 		r.perServer[id] = t
 	}
 	latest := !a.Ran.Before(t.ageRan)
-	if !a.Tailed {
+	if !pgAgeKnown(a) {
 		t.unknown++
 		if latest {
 			t.ageRan, t.ageThrough, t.ageWhy = a.Ran, time.Time{}, pgAgeSnapshotAlone
@@ -223,6 +313,13 @@ func (r *pgRouteStats) age(id string, a console.CopyRunAge) {
 	if latest {
 		t.ageRan, t.ageThrough, t.ageWhy = a.Ran, a.Through, ""
 	}
+}
+
+// pgAgeKnown reports whether a has an age: every table it read had its
+// recent changes laid over it, or the snapshot files it read say how far
+// they reach (#3125).
+func pgAgeKnown(a console.CopyRunAge) bool {
+	return a.Tailed || (a.Snapshot && !a.Through.IsZero())
 }
 
 // pgAgeSeconds is d in whole seconds, rounded up: a lag is never said
@@ -255,6 +352,70 @@ func (r *pgRouteStats) note(id string, n pgshim.RouteNote) {
 		t.refused++
 	}
 	t.reasons[n.Reason]++
+	if n.JoinCheck != "" {
+		if t.joinChecks == nil {
+			t.joinChecks = map[string]uint64{}
+		}
+		t.joinChecks[n.JoinCheck]++
+	}
+	if n.OOMRetry != "" {
+		// Whichever side answered: a retry that failed sent it to the
+		// source.
+		if t.joinChecks == nil {
+			t.joinChecks = map[string]uint64{}
+		}
+		t.joinChecks[pgOOMRetryPrefix+n.OOMRetry]++
+	}
+	if n.WrittenOrder != "" {
+		if t.joinChecks == nil {
+			t.joinChecks = map[string]uint64{}
+		}
+		switch n.WrittenOrder {
+		case pgshim.WrittenOrderRemembered:
+			t.joinChecks[pgWrittenOrderRemembered]++
+		case pgshim.WrittenOrderForgotten:
+			t.joinChecks[pgWrittenOrderRemembered]++
+			t.joinChecks[pgWrittenOrderForgotten]++
+		case pgshim.WrittenOrderSlowMarked:
+			t.joinChecks[pgWrittenOrderSlowMarked]++
+		case pgshim.WrittenOrderTrial:
+			t.joinChecks[pgWrittenOrderTrial]++
+		case pgshim.WrittenOrderLearnedSlow:
+			t.joinChecks[pgWrittenOrderTrial]++
+			t.joinChecks[pgWrittenOrderLearnedSlow]++
+		case pgshim.WrittenOrderOwnOrderKept:
+			t.joinChecks[pgWrittenOrderTrial]++
+			t.joinChecks[pgWrittenOrderOwnOrderKept]++
+		default:
+			// A value this build does not know: counted under its own name,
+			// not taken for another.
+			t.joinChecks["written_order_"+n.WrittenOrder]++
+		}
+	}
+	if n.HeavyOlder != "" {
+		if t.heavyOlder == nil {
+			t.heavyOlder = map[string]uint64{}
+		}
+		t.heavyOlder[n.HeavyOlder]++
+	}
+	if n.TooLarge != "" {
+		if t.tooLarge == nil {
+			t.tooLarge = map[string]uint64{}
+		}
+		t.tooLarge[n.TooLarge]++
+	}
+	if n.ShapeUnchecked != "" {
+		if t.shapeUnchecked == nil {
+			t.shapeUnchecked = map[string]uint64{}
+		}
+		t.shapeUnchecked[n.ShapeUnchecked]++
+	}
+	if n.CaptureState != "" {
+		if t.captureOnCopy == nil {
+			t.captureOnCopy = map[string]uint64{}
+		}
+		t.captureOnCopy[n.CaptureState]++
+	}
 	a := t.answers[n.Side]
 	if a == nil {
 		a = &pgRouteAnswers{}
@@ -363,10 +524,66 @@ func (c *pgConnAges) routed() func(pgshim.RouteNote) {
 	}
 }
 
+// pgOOMRetryPrefix names, under join_checks, what the copy's retry in the
+// order written did (RouteNote.OOMRetry): oom_retry_written_order_ok,
+// _failed, _other_error and _skipped_<why> (sqlsandbox oomretry.go).
+const pgOOMRetryPrefix = "oom_retry_written_order_"
+
+// Under join_checks, what the memory of shapes that needed the order written
+// did (RouteNote.WrittenOrder): every statement it ran in the order written
+// from the start, and those of them that ran out of memory there too; and
+// what slowness did (pgshim writtenorder_slow.go): every statement that
+// marked its shape for a trial, every trial, and among the trials those that
+// taught the shape and those after which the copy's own order was kept.
+const (
+	pgWrittenOrderRemembered   = "written_order_remembered"
+	pgWrittenOrderForgotten    = "written_order_forgotten"
+	pgWrittenOrderSlowMarked   = "written_order_slow_marked"
+	pgWrittenOrderTrial        = "written_order_trial"
+	pgWrittenOrderLearnedSlow  = "written_order_learned_slow"
+	pgWrittenOrderOwnOrderKept = "written_order_own_order_kept"
+)
+
 // doc is the status document now: the counts, then each server's mode,
 // asked of the console outside the tally's lock, which every statement takes.
 func (r *pgRouteStats) doc(listen string) pgRouterStatusDoc {
 	d := r.counts(listen)
+	// Capture's state (#3202), asked outside the tally's lock: it can read
+	// the index, and the source while a save is old. Only for this port's
+	// servers: the ones it counted a statement of, and the PostgreSQL
+	// servers of its console (r.modes).
+	ours := map[string]bool{}
+	for id := range d.Servers {
+		ours[id] = true
+	}
+	if r.modes != nil {
+		for _, id := range r.modes.PostgresServerIDs() {
+			ours[id] = true
+		}
+	}
+	for _, id := range pgCaptureStateServers() {
+		if !ours[id] {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*pgCaptureStateWait)
+		cs := pgCaptureStateNow(ctx, id)
+		cancel()
+		if cs == nil {
+			continue
+		}
+		n, ok := d.Servers[id]
+		if !ok {
+			n = pgRouterServerNumbers{Reasons: map[string]uint64{}, Answers: map[string]console.RouteAnswers{}}
+		}
+		n.CaptureState = cs
+		d.Servers[id] = n
+	}
+	if r.lanes != nil {
+		n := r.lanes.numbers()
+		d.CopyLanes = &n
+	}
+	// The last minute's reading (pgMemoryWatch.follow): no index is asked here.
+	d.Memory = r.memory.doc()
 	if r.modes != nil {
 		forced, _ := console.SQLModeSetting()
 		fresh := forced == console.SQLModeForcedFresh
@@ -409,7 +626,7 @@ func (r *pgRouteStats) counts(listen string) pgRouterStatusDoc {
 		Servers: map[string]pgRouterServerNumbers{}}
 	for id, t := range r.perServer {
 		n := pgRouterServerNumbers{Copy: t.copy, Source: t.source, Refused: t.refused,
-			Reasons: maps.Clone(t.reasons), Answers: map[string]console.RouteAnswers{}, ForwardingOff: t.barred}
+			Reasons: maps.Clone(t.reasons), JoinChecks: maps.Clone(t.joinChecks), HeavyOlderOnCopy: maps.Clone(t.heavyOlder), ShapeUnchecked: maps.Clone(t.shapeUnchecked), ResultTooLarge: maps.Clone(t.tooLarge), CaptureStateOnCopy: maps.Clone(t.captureOnCopy), Answers: map[string]console.RouteAnswers{}, ForwardingOff: t.barred}
 		switch {
 		case t.ageWhy != "":
 			n.DataAgeUnknownReason = t.ageWhy

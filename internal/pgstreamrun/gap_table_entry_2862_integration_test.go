@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"log/slog"
 	"strings"
 	"testing"
@@ -166,13 +167,19 @@ func TestOne_FoldWarnsForATableThatEnteredCaptureLate_2862(t *testing.T) {
 	// Snapshot folders are named to the second.
 	time.Sleep(1100 * time.Millisecond)
 	var logs bytes.Buffer
-	prev := slog.Default()
+	// slog.SetDefault also points the log package at the new handler, and
+	// setting the old default back does not undo that: every later test of
+	// this package would log into this buffer, and a capture that stalls on
+	// CI would leave no line behind. Both are put back.
+	prev, prevOut, prevFlags := slog.Default(), log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	_, err = reconstruct.ReconstructTables(ctx, reconstruct.FullTableConfig{
 		IndexDSN: indexDSN, BaselineSrc: snapshots, Tables: []string{"public." + covered, "public." + late},
 		At: time.Now().UTC(), OutputDir: snapshots, OutputFormat: reconstruct.OutputFormatParquet, Parallelism: 1,
 	})
 	slog.SetDefault(prev)
+	log.SetOutput(prevOut)
+	log.SetFlags(prevFlags)
 	if err != nil {
 		t.Fatalf("the fold: %v\n%s", err, logs.String())
 	}

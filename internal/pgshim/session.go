@@ -30,6 +30,10 @@ type session struct {
 	// connection's context, which ends when the client leaves.
 	bound *Binding
 	ctx   context.Context
+	// drain is what the port's shutdown and the command loop share so the
+	// client is told 57P01 before it is closed (drain_3320.go); nil on a
+	// port without a login of its own, whose connections close as before.
+	drain *drain
 	// tx is the transaction status ReadyForQuery reports: 'I' idle, 'T' in
 	// a transaction block, 'E' in a failed one. The port keeps no
 	// transaction of its own (every statement reads the copy as it is); the
@@ -65,6 +69,9 @@ type session struct {
 	database      string
 	catalogTables []CatalogTable
 	catalogAt     time.Time
+	// catalogStamp is bound.CatalogStamp as read just before catalogTables
+	// were ("" not read).
+	catalogStamp string
 	// up is the connection to the server's source (forward.go), nil until a
 	// statement needs it; upLost says why it was lost, after which nothing
 	// more is sent there.
@@ -76,16 +83,86 @@ type session struct {
 	// fallback is why the statement the copy just failed goes to the
 	// source instead (route.go), "" when it does not; set by runFree.
 	fallback string
+	// screened is the text of the prepared statement a portal is running,
+	// as the client wrote it and the screen read it, with its $n
+	// (runPortal); "" for a statement of the simple protocol, whose text is
+	// the one the screen read. copyText holds the portal's text to it.
+	screened string
 	// busyRefused is the busy reason the statement the copy just failed
-	// was refused for instead (copyFailed, #3109), "" when it was not.
+	// was refused for instead (copyFailed, #3109), "" when it was not. It is
+	// also the reason of a statement refused before the copy ran it because
+	// its tables' columns could not be compared with the source's, or
+	// differ from them where nothing goes to the source (shape_3251.go).
 	busyRefused string
+	// shapeNote is the notice of a statement the copy runs without its
+	// tables' columns compared with the source's (shape_3251.go), sent once
+	// the copy's answer is the client's (commitShapeNote); shapeUnchecked is
+	// its kind (ShapeUnchecked*), for the statement's note.
+	shapeNote      string
+	shapeUnchecked string
+	// captureState is the kind of CaptureState the copy answered the
+	// statement being run under, with a notice (capture_stale_3202.go), for
+	// its RouteNote; "" when none.
+	captureState string
+	// tooLarge is which cap the copy's result passed, for the statement's
+	// RouteNote (TooLargeRows, TooLargeBytes); "" when none.
+	tooLarge string
+	// captureNote is that statement's notice, sent with shapeNote once the
+	// copy's answer is the client's (commitShapeNote).
+	captureNote string
+	// shapeDescribe sends the Describe just made to the source: a table the
+	// statement reads changed there (shape_3251.go). Only that Describe:
+	// each execution is checked again.
+	shapeDescribe bool
 	// screenBusy is why the statement route just decided was not screened
 	// (routeFree): the copy was too busy to list its columns.
 	screenBusy string
+	// untypedVeto is what of the statement route just decided the screen
+	// vetoed with no column's type (routeFree), "" when nothing: on the
+	// simple protocol a statement the source's plan finds expensive goes to
+	// the copy anyway (heavy.go).
+	untypedVeto string
+	// heavy says the statement being answered goes to the copy because the
+	// source's plan found it expensive, whatever the screen says of how the
+	// copy answers it (heavy.go).
+	heavy bool
+	// portalHeavy is heavy for the portal of the extended protocol being
+	// run: the source's plan sent its statement to the copy for its cost
+	// (runPortal). Only fresh mode's refusals read it (freshRefusals): the
+	// rest of heavy.go is not relaxed on the extended protocol.
+	portalHeavy bool
+	// copyReason is the route reason of the statement being run on the copy
+	// (handleSimpleQuery, runPortal): freshRefusals sends a light one to the
+	// source only when it was sent to the copy as answers_the_same.
+	copyReason string
+	// heavyOlder is the kind of older data the copy answered the statement
+	// being run with because it is heavy (freshRefusals), for its RouteNote;
+	// "" when none.
+	heavyOlder string
+	// fastLane says the statement being answered on the copy was found by
+	// the source's plan to read one table and join nothing (fastlane.go);
+	// set for that statement alone, and read by runOptions.
+	fastLane bool
+	// joinCheck is what the copy's join check did with the statement it
+	// last ran (RouteNote.JoinCheck), "" for nothing to count; taken by
+	// routeNote.
+	joinCheck string
+	// oomRetry is what the copy's retry in the order written did with the
+	// statement's run (runFree), for its RouteNote; "" when nothing.
+	oomRetry string
+	// writtenOrder is what a remembered shape did with the statement's run
+	// (settleWrittenOrder), for its RouteNote; "" when none.
+	writtenOrder string
 	// catalogBusy is the busy reason the copy's list of columns could not
 	// be read for at its last read (catalog), "" when it was read or failed
 	// otherwise.
 	catalogBusy string
+	// argsBound: the statement being decided holds arguments already written
+	// into its text, whose declared types the text no longer shows, so no
+	// star of it is exempted (paddedExempt).
+	argsBound bool
+	// argsPadded: one of those arguments is declared bpchar (paddedArgument).
+	argsPadded bool
 	// costVerdicts are the source's plans' verdicts this connection
 	// remembers, by statement shape (route_cost.go).
 	costVerdicts map[string]costVerdict
@@ -164,6 +241,7 @@ func (s *session) welcome() {
 		s.be.Send(&pgproto3.BackendKeyData{ProcessID: t.pid, SecretKey: append([]byte(nil), t.key[:]...)})
 	}
 	s.be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	s.drain.answered()
 }
 
 // txStatus is the status ReadyForQuery reports.
@@ -202,22 +280,43 @@ func (s *session) handleSimpleQuery(qstr string) error {
 	started := time.Now()
 	var d routeDecision
 	screenBusy := ""
+	s.heavy, s.fastLane = false, false
+	defer func() { s.heavy, s.fastLane = false, false }()
+	oneTable := false
 	if s.abortedRefusal(qstr) == nil {
 		d = s.route(s.classify(qstr), qstr)
 	}
-	if byCostApplies(d) {
+	// A statement the screen sent to the source for how the copy would
+	// answer it, not for what the copy cannot run: the source's plan is
+	// asked too, and if it is expensive the copy answers it (heavy.go).
+	vetoed := d
+	relaxable := d.side == RouteSource && d.reason == ReasonVeto && s.untypedVeto != ""
+	if byCostApplies(d) || relaxable {
 		// The screen lets the copy answer it: the source's plan says
 		// whether the copy is worth it (route_cost.go).
 		var stop *pgErr
-		if d, stop = s.routeByCostRemembered(qstr); stop != nil {
+		if d, oneTable, stop = s.routeByCostRemembered(qstr); stop != nil {
 			s.fail(stop)
 			s.routeNote(qstr, d, time.Since(started), true)
 			return s.readyFlush()
 		}
-		// Headed for the copy: only now its list of columns is read, which
-		// can wait for one of its workers.
-		d = s.screenTyped(qstr, d)
-		screenBusy = s.takeScreenBusy()
+		s.heavy = s.expensive(d)
+		if relaxable && !s.heavy {
+			// Not expensive, or not told: the screen's veto stands.
+			d = vetoed
+		} else {
+			if relaxable {
+				s.logger.Debug("pgshim: sent to the copy, expensive on the source, though the copy may answer otherwise", "reason", ReasonHeavyOnCopy, "construct", s.untypedVeto)
+				d = routeDecision{RouteCopy, ReasonHeavyOnCopy}
+			}
+			// Headed for the copy: only now its list of columns is read, which
+			// can wait for one of its workers.
+			d = s.screenTyped(qstr, d)
+			if relaxable && d.side == RouteCopy {
+				d = routeDecision{RouteCopy, ReasonHeavyOnCopy}
+			}
+			screenBusy = s.takeScreenBusy()
+		}
 	}
 	if busyOnCopy(withScreenBusy(d, screenBusy)) {
 		// For the copy, which was too busy to list its columns (#3109,
@@ -232,7 +331,18 @@ func (s *session) handleSimpleQuery(qstr string) error {
 		return s.readyFlush()
 	}
 	s.fallback, s.busyRefused = "", ""
+	// Only now, for the statement the copy runs: what the screen read of
+	// the copy's columns on the way here was not its run.
+	s.fastLane = oneTable && d.side == RouteCopy
+	s.copyReason = d.reason
 	cols, types, rows, tag, perr := s.run(qstr)
+	s.fastLane, s.copyReason = false, ""
+	if perr != nil {
+		s.dropShapeNote()
+	} else {
+		// The copy's answer is the client's from here on.
+		s.commitShapeNote()
+	}
 	if perr != nil {
 		if why := s.takeBusyRefused(); why != "" && d.side == RouteCopy {
 			// The copy was busy (#3109, route.go): refused, not sent to the
@@ -854,5 +964,8 @@ func (s *session) readyFlush() error {
 	s.parkIdleSource()
 	s.reportChanges()
 	s.be.Send(&pgproto3.ReadyForQuery{TxStatus: s.txStatus()})
+	// Before the flush, so a client that has read the answer cannot see a
+	// shutdown count it as a statement still running (drain_3320.go).
+	s.drain.answered()
 	return s.be.Flush()
 }

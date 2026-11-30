@@ -90,6 +90,18 @@ const (
 	// ActionSkipRecent marks a prune candidate younger than the safety
 	// margin — a concurrent rotate may still be mid-write.
 	ActionSkipRecent ActionKind = "skip-recent"
+	// ActionStampWithheld marks an S3 object at the key that is not the
+	// archive file the row describes (another size, or another row count
+	// when both footers were read): it is not recorded as that file's
+	// upload, which is still pending. Never executed.
+	ActionStampWithheld ActionKind = "stamp-withheld"
+	// ActionArchiveShort marks a row stamped as uploaded whose S3 object
+	// does not hold the rows the row records, with no local copy to upload
+	// instead: reconcile cannot bring those rows back. When the object's
+	// footer was read (--deep) the action records what the object holds,
+	// executed under --repair, so the registry stops claiming rows the
+	// archive does not have.
+	ActionArchiveShort ActionKind = "archive-short"
 )
 
 // FieldChange is one column write within an insert/update action. A nil
@@ -106,7 +118,16 @@ type Action struct {
 	PartitionName string
 	BintrailID    string
 	Reason        string
-	Changes       []FieldChange // insert/update only
+	Changes       []FieldChange // insert/update/archive-short only
+
+	// StampGuarded: the action's s3_uploaded_at stamp holds only if the row
+	// still records StampGuardSize as its file_size_bytes when it is written
+	// (NULL compares equal to NULL). The scan and the row read come before
+	// the write; a rotate that archives the partition again in between
+	// writes a new size, and the stamp would otherwise name the earlier
+	// file's object.
+	StampGuarded   bool
+	StampGuardSize sql.NullInt64
 }
 
 // DiffOptions tells Diff what this invocation scanned and how deep.
@@ -147,6 +168,9 @@ type Report struct {
 
 	Inserts, Updates, Prunes, SkippedUnverified, SkippedRecent, InSync int
 
+	// StampWithheld and ArchiveShort count those actions; see their kinds.
+	StampWithheld, ArchiveShort int
+
 	// DeepUnverified counts scanned (partition, bintrail_id) pairs that
 	// --deep was asked to verify but whose PICKED row_count came back Invalid
 	// — the footer read failed on the backend pickMeta prefers, so the deep
@@ -166,12 +190,12 @@ type Report struct {
 // count as drift too: they need operator attention (rescan with the
 // missing backend, or wait out the margin).
 func (r *Report) Err() error {
-	pending := r.Inserts + r.Updates + r.Prunes + r.SkippedUnverified + r.SkippedRecent
+	pending := r.Inserts + r.Updates + r.Prunes + r.SkippedUnverified + r.SkippedRecent + r.StampWithheld + r.ArchiveShort
 	if pending == 0 {
 		return nil
 	}
-	return fmt.Errorf("archive_state drift: %d insert(s), %d update(s), %d prune candidate(s), %d unverified, %d too recent",
-		r.Inserts, r.Updates, r.Prunes, r.SkippedUnverified, r.SkippedRecent)
+	return fmt.Errorf("archive_state drift: %d insert(s), %d update(s), %d prune candidate(s), %d unverified, %d too recent, %d upload(s) not of this file, %d archive(s) whose S3 object is not the file the row describes",
+		r.Inserts, r.Updates, r.Prunes, r.SkippedUnverified, r.SkippedRecent, r.StampWithheld, r.ArchiveShort)
 }
 
 type key struct{ partition, bintrailID string }
@@ -242,7 +266,11 @@ func Diff(files []ScannedFile, rows []StateRow, opts DiffOptions) Report {
 			// entirely, so it's already unaddressed drift; the deep-unverified
 			// accounting below is only for EXISTING rows whose row_count check
 			// would otherwise be silently skipped. This placement is intentional.
-			report.add(insertAction(k, p.local, p.s3))
+			a, extra := insertAction(k, p.local, p.s3)
+			report.add(a)
+			if extra != nil {
+				report.add(*extra)
+			}
 			continue
 		}
 		// Deep-verify accounting at the decision layer: every key here has ≥1
@@ -258,9 +286,14 @@ func Diff(files []ScannedFile, rows []StateRow, opts DiffOptions) Report {
 				report.DeepUnverified++
 			}
 		}
-		if a, ok := updateAction(k, row, p.local, p.s3, opts); ok {
+		a, ok, extra := updateAction(k, row, p.local, p.s3, opts)
+		if ok {
 			report.add(a)
-		} else {
+		}
+		if extra != nil {
+			report.add(*extra)
+		}
+		if !ok && extra == nil {
 			report.InSync++
 		}
 	}
@@ -335,6 +368,10 @@ func (r *Report) add(a Action) {
 		r.SkippedUnverified++
 	case ActionSkipRecent:
 		r.SkippedRecent++
+	case ActionStampWithheld:
+		r.StampWithheld++
+	case ActionArchiveShort:
+		r.ArchiveShort++
 	}
 }
 
@@ -354,8 +391,22 @@ func sortKeys(ks []key) {
 // s3_bucket-set + s3_uploaded_at-NULL as an upload still pending, which
 // makes rotate REFUSE to drop the partition. A reconcile row must never
 // manufacture that phantom pending state.
-func insertAction(k key, local, s3f *ScannedFile) Action {
+//
+// When the local file and the S3 object are not the same file (see
+// s3ObjectMismatch), the S3 columns are left out and the second return value
+// reports it: registering the object as this file's upload would let rotate
+// drop the partition against it.
+func insertAction(k key, local, s3f *ScannedFile) (Action, *Action) {
 	a := Action{Kind: ActionInsert, PartitionName: k.partition, BintrailID: k.bintrailID, Reason: "file exists with no archive_state row"}
+	var withheld string
+	if s3f != nil && local != nil {
+		withheld = s3ObjectMismatch(local.SizeBytes, local.RowCount, s3f)
+	}
+	var extra *Action
+	if withheld != "" {
+		extra = &Action{Kind: ActionStampWithheld, PartitionName: k.partition, BintrailID: k.bintrailID,
+			Reason: withheld + "; it is not recorded as the upload of the local file, which is still to be uploaded (" + uploadAdvice + ")"}
+	}
 	size, rowCount := pickMeta(local, s3f)
 	if local != nil {
 		a.Changes = append(a.Changes, FieldChange{"local_path", local.LocalPath})
@@ -367,15 +418,20 @@ func insertAction(k key, local, s3f *ScannedFile) Action {
 	if cs := pickColumnSet(local, s3f); cs != "" {
 		a.Changes = append(a.Changes, FieldChange{"column_set", cs})
 	}
-	if s3f != nil {
+	if s3f != nil && withheld == "" {
 		a.Changes = append(a.Changes,
 			FieldChange{"s3_bucket", s3f.S3Bucket},
 			FieldChange{"s3_key", s3f.S3Key},
 			FieldChange{"s3_uploaded_at", s3f.LastModified.UTC()},
 		)
+		// A row a concurrent rotate inserts first records its own file.
+		a.StampGuarded, a.StampGuardSize = true, sql.NullInt64{Int64: s3f.SizeBytes, Valid: true}
 	}
-	return a
+	return a, extra
 }
+
+// uploadAdvice names both ways a pending archive upload gets done.
+const uploadAdvice = "`bintrail rotate --retry` with --archive-s3, or `bintrail upload --index-dsn`, uploads it"
 
 // updateAction computes backend-scoped field repairs for an existing row.
 // Rules:
@@ -388,10 +444,37 @@ func insertAction(k key, local, s3f *ScannedFile) Action {
 //     expensive part on S3)
 //   - S3 object confirmed but s3_uploaded_at NULL → stamp it (the
 //     pendingS3Uploads drop-block trap, see insertAction)
+//   - ...but never stamp, register or take size/row_count from an S3 object
+//     that is not the file the row describes (s3ObjectMismatch). Rotate
+//     clears the stamp when it writes a new file over an uploaded one; an
+//     older object still sitting at the key is what the presence check
+//     would otherwise stamp, and rotate would then drop the partition
+//     against it. On such a mismatch: with the local file present, a stamp
+//     the row already carries is cleared (it names the other object, and a
+//     --retry rotate would otherwise trust it); with no local file, a
+//     stamped row is an archive short of its rows (ActionArchiveShort). The
+//     third return value is the stamp-withheld or archive-short entry.
 //
 // Backends NOT scanned this run are never touched.
-func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOptions) (Action, bool) {
+func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOptions) (Action, bool, *Action) {
 	a := Action{Kind: ActionUpdate, PartitionName: k.partition, BintrailID: k.bintrailID}
+	// Both witnesses when both exist: the rows are read after the scans, so
+	// a rotate that archives the partition again while S3 is being listed
+	// leaves a local scan of the earlier file and a row of the new one.
+	var withheld string
+	if opts.ScannedS3 && s3f != nil {
+		if local != nil {
+			withheld = s3ObjectMismatch(local.SizeBytes, local.RowCount, s3f)
+		}
+		if withheld == "" && row.FileSizeBytes.Valid && row.FileSizeBytes.Int64 > 0 {
+			withheld = s3ObjectMismatch(row.FileSizeBytes.Int64, row.RowCount, s3f)
+		}
+	}
+	var extra *Action
+	localWord := "was scanned"
+	if opts.ScannedLocal {
+		localWord = "was found"
+	}
 	reasons := ""
 	addReason := func(s string) {
 		if reasons != "" {
@@ -419,17 +502,32 @@ func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOption
 	if opts.ScannedS3 {
 		rowHasS3 := row.S3Bucket.Valid && row.S3Bucket.String != ""
 		switch {
+		case withheld != "" && local != nil && row.S3UploadedAt.Valid:
+			// The stamp names an object that is not the local file: a
+			// --retry rotate would skip the upload on it and drop.
+			a.Changes = append(a.Changes, FieldChange{"s3_uploaded_at", nil})
+			addReason(withheld + "; the upload stamp named that object, so it is cleared and the partition waits for the local file's upload (" + uploadAdvice + ")")
+		case withheld != "" && local != nil:
+			extra = &Action{Kind: ActionStampWithheld, PartitionName: k.partition, BintrailID: k.bintrailID,
+				Reason: withheld + "; it is not recorded as the upload of the local file, which is still to be uploaded (" + uploadAdvice + ")"}
+		case withheld != "" && !row.S3UploadedAt.Valid:
+			extra = &Action{Kind: ActionStampWithheld, PartitionName: k.partition, BintrailID: k.bintrailID,
+				Reason: withheld + "; it is not recorded as the upload of the file the row describes, and no local copy " + localWord + ". If the partition is still in the index, the next `bintrail rotate --retry` with --archive-s3 archives and uploads it again; if it is not, reconcile cannot repair this"}
+		case withheld != "":
+			extra = archiveShortAction(k, row, localWord, s3f)
 		case s3f != nil && (!rowHasS3 || row.S3Bucket.String != s3f.S3Bucket || !row.S3Key.Valid || row.S3Key.String != s3f.S3Key):
 			a.Changes = append(a.Changes,
 				FieldChange{"s3_bucket", s3f.S3Bucket},
 				FieldChange{"s3_key", s3f.S3Key},
 				FieldChange{"s3_uploaded_at", s3f.LastModified.UTC()},
 			)
+			a.StampGuarded, a.StampGuardSize = true, row.FileSizeBytes
 			addReason("S3 object present but not (correctly) registered")
 		case s3f != nil && !row.S3UploadedAt.Valid:
 			// Object confirmed; stamp the upload so pendingS3Uploads
 			// doesn't read this row as an upload forever in flight.
 			a.Changes = append(a.Changes, FieldChange{"s3_uploaded_at", s3f.LastModified.UTC()})
+			a.StampGuarded, a.StampGuardSize = true, row.FileSizeBytes
 			addReason("S3 object confirmed but s3_uploaded_at was never stamped (would block partition drops)")
 		case s3f == nil && rowHasS3:
 			// Same deliberate trust as the local-clear above: reversible,
@@ -449,11 +547,15 @@ func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOption
 	}
 
 	size, rowCount := pickMeta(local, s3f)
-	if (local != nil || s3f != nil) && (!row.FileSizeBytes.Valid || row.FileSizeBytes.Int64 != size) {
+	// With no local file, pickMeta reads the S3 object; a mismatched one
+	// must not overwrite what the row records, or the next run would find
+	// the sizes equal and stamp it after all.
+	metaFromMismatchedS3 := local == nil && withheld != ""
+	if (local != nil || s3f != nil) && !metaFromMismatchedS3 && (!row.FileSizeBytes.Valid || row.FileSizeBytes.Int64 != size) {
 		a.Changes = append(a.Changes, FieldChange{"file_size_bytes", size})
 		addReason("file size drift")
 	}
-	if opts.Deep && rowCount.Valid && (!row.RowCount.Valid || row.RowCount.Int64 != rowCount.Int64) {
+	if opts.Deep && !metaFromMismatchedS3 && rowCount.Valid && (!row.RowCount.Valid || row.RowCount.Int64 != rowCount.Int64) {
 		a.Changes = append(a.Changes, FieldChange{"row_count", rowCount.Int64})
 		addReason("row count drift")
 	}
@@ -474,10 +576,77 @@ func updateAction(k key, row *StateRow, local, s3f *ScannedFile, opts DiffOption
 	}
 
 	if len(a.Changes) == 0 {
-		return Action{}, false
+		return Action{}, false, extra
 	}
 	a.Reason = reasons
-	return a, true
+	return a, true, extra
+}
+
+// archiveShortAction is the entry for a row stamped as uploaded whose S3
+// object is not its file, with no local copy. It cannot say whether the
+// partition is still in the index; both outcomes are named. The object's
+// size and row count are recorded only when its footer was read: a size
+// alone would turn the report green while row_count still claims rows the
+// archive does not hold. Once recorded, later runs are in sync, so the run
+// that found it is the only report of the loss: its reason says how many
+// rows are gone, and the command exits non-zero for it even under --repair.
+//
+// The object can also be BIGGER than the row records (a later archive of the
+// partition uploaded over the key while the row kept the earlier one): that
+// is not a loss the counts show, and it says so.
+func archiveShortAction(k key, row *StateRow, localWord string, s3f *ScannedFile) *Action {
+	a := &Action{Kind: ActionArchiveShort, PartitionName: k.partition, BintrailID: k.bintrailID}
+	recordedRows, objectRows := row.RowCount, s3f.RowCount
+	var reason string
+	switch {
+	case recordedRows.Valid && objectRows.Valid && objectRows.Int64 < recordedRows.Int64:
+		reason = fmt.Sprintf("the row recorded %d rows, the S3 object holds %d: %d rows are in no archive. No local copy %s, so reconcile cannot bring them back; if the partition is still in the index, rotation archives and uploads it again",
+			recordedRows.Int64, objectRows.Int64, recordedRows.Int64-objectRows.Int64, localWord)
+	case recordedRows.Valid && objectRows.Valid && objectRows.Int64 > recordedRows.Int64:
+		reason = fmt.Sprintf("the S3 object holds more rows (%d) than the row records (%d): it is not the archive the row describes, likely a later archive of this partition uploaded over it. No local copy %s to compare",
+			objectRows.Int64, recordedRows.Int64, localWord)
+	case recordedRows.Valid && objectRows.Valid:
+		reason = fmt.Sprintf("the S3 object holds as many rows as the row records (%d) but is %d bytes, not %d: it is another file than the one the row describes. No local copy %s to compare",
+			objectRows.Int64, s3f.SizeBytes, row.FileSizeBytes.Int64, localWord)
+	case s3f.SizeBytes < row.FileSizeBytes.Int64:
+		reason = fmt.Sprintf("the S3 object is %d bytes but the archive the row describes is %d: it is smaller, so it likely does not hold every row the row records (%s). No local copy %s, so reconcile cannot repair this; if the partition is still in the index, rotation archives and uploads it again",
+			s3f.SizeBytes, row.FileSizeBytes.Int64, rowsWord(recordedRows), localWord)
+	default:
+		reason = fmt.Sprintf("the S3 object is %d bytes but the archive the row describes is %d: it is bigger, so it is not that archive, likely a later archive of this partition uploaded over it. No local copy %s to compare",
+			s3f.SizeBytes, row.FileSizeBytes.Int64, localWord)
+	}
+	if objectRows.Valid {
+		a.Changes = []FieldChange{{"file_size_bytes", s3f.SizeBytes}, {"row_count", objectRows.Int64}}
+		reason += fmt.Sprintf("; --repair records what the object holds (%d bytes, %d rows), after which this report is the only record of the difference", s3f.SizeBytes, objectRows.Int64)
+	} else {
+		reason += "; run with --deep to read how many rows the object holds, and --repair then records it"
+	}
+	a.Reason = reason
+	return a
+}
+
+func rowsWord(n sql.NullInt64) string {
+	if !n.Valid {
+		return "row count not recorded"
+	}
+	return fmt.Sprintf("%d rows", n.Int64)
+}
+
+// s3ObjectMismatch reports why the scanned S3 object cannot be the upload of
+// the archive file described by wantSize (and wantRows, when known): "" when
+// it can. Rotate uploads the file's bytes as they are, so the object of an
+// upload of that file has exactly its size; the row counts are compared too
+// when both footers were read (S3 only under --deep).
+func s3ObjectMismatch(wantSize int64, wantRows sql.NullInt64, s3f *ScannedFile) string {
+	if s3f.SizeBytes != wantSize {
+		return fmt.Sprintf("S3 object is %d bytes but the archive file is %d bytes",
+			s3f.SizeBytes, wantSize)
+	}
+	if wantRows.Valid && s3f.RowCount.Valid && wantRows.Int64 != s3f.RowCount.Int64 {
+		return fmt.Sprintf("S3 object has a row count of %d but the archive file has %d",
+			s3f.RowCount.Int64, wantRows.Int64)
+	}
+	return ""
 }
 
 // pickColumnSet picks the column set from the scanned files, preferring local

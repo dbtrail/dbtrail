@@ -68,13 +68,13 @@ console.log(JSON.stringify({ waiting: draw(` + waiting + `), noDetail: draw(` + 
 	}
 	t.Logf("chip: %q, tooltip: %q", got.Waiting.Text, got.Waiting.Title)
 
-	if got.Waiting.Text != "WAITING FOR CLEANUP" {
+	if got.Waiting.Text != "WAITING FOR EARLIER WRITES" {
 		t.Errorf("a start that waits reads %q", got.Waiting.Text)
 	}
-	if want := "an earlier cleanup is still running on the index; capture starts when it finishes. (connection 812, running for 14m0s)"; got.Waiting.Title != want {
+	if want := "an earlier run's write to the index is still running; capture starts when it finishes. (connection 812, running for 14m0s)"; got.Waiting.Title != want {
 		t.Errorf("tooltip = %q\n   want   %q", got.Waiting.Title, want)
 	}
-	if strings.Contains(got.NoDetail.Title, "(") || got.NoDetail.Text != "WAITING FOR CLEANUP" {
+	if strings.Contains(got.NoDetail.Title, "(") || got.NoDetail.Text != "WAITING FOR EARLIER WRITES" {
 		t.Errorf("without a detail: %+v", got.NoDetail)
 	}
 	// The two phases are different facts and must not read alike: in one the
@@ -143,7 +143,7 @@ func TestOverviewCardForAnEarlierCleanup(t *testing.T) {
 	}
 
 	r := out["retrying"]
-	if want := "An earlier cleanup is still running on the index. DBTrail checks again on its own, and capture starts when it finishes."; r.Cards[0].Lines[0] != want {
+	if want := "An earlier run's write to the index is still running. DBTrail checks again on its own, and capture starts when it finishes."; r.Cards[0].Lines[0] != want {
 		t.Errorf("retrying: first line = %q\n            want   %q", r.Cards[0].Lines[0], want)
 	}
 	if len(r.Cards[0].Lines) != 2 || !strings.Contains(r.Cards[0].Lines[1], "connection id 812") || !strings.Contains(r.Cards[0].Lines[1], "KILL 812") {
@@ -152,12 +152,12 @@ func TestOverviewCardForAnEarlierCleanup(t *testing.T) {
 	if hasLabel(r.Buttons, "Start") || !hasLabel(r.Buttons, "Details") {
 		t.Errorf("retrying: buttons %v; this cause offers no Start", r.Buttons)
 	}
-	if !strings.Contains(r.Screen, "An earlier cleanup is still running") {
+	if !strings.Contains(r.Screen, "An earlier run's write to the index is still running") {
 		t.Errorf("retrying: the sentence is not on screen: %q", r.Screen)
 	}
 
 	g := out["gave-up"]
-	if want := "An earlier cleanup is still running on the index. Capture stays stopped. Start it from Servers once the cleanup finishes."; g.Cards[0].Lines[0] != want {
+	if want := "An earlier run's write to the index is still running. Capture stays stopped. Start it from Servers once it finishes."; g.Cards[0].Lines[0] != want {
 		t.Errorf("gave-up: first line = %q\n           want   %q", g.Cards[0].Lines[0], want)
 	}
 	if strings.Contains(g.Screen, "on its own") {
@@ -172,7 +172,7 @@ func TestOverviewCardForAnEarlierCleanup(t *testing.T) {
 		if !hasLabel(o.Buttons, "Start") {
 			t.Errorf("%s: buttons %v; without the code this is any other failure, with Start", name, o.Buttons)
 		}
-		if len(o.Cards[0].Lines) != 1 || strings.Contains(o.Screen, "An earlier cleanup is still running on the index.") {
+		if len(o.Cards[0].Lines) != 1 || strings.Contains(o.Screen, "An earlier run's write to the index is still running.") {
 			t.Errorf("%s: the page decided on something other than the code: %q", name, o.Cards[0].Lines)
 		}
 	}

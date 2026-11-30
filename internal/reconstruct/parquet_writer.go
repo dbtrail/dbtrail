@@ -17,6 +17,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/metadata"
+	"github.com/dbtrail/dbtrail/internal/pgdelta"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
 
@@ -304,6 +305,20 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("close snapshot writer for %s.%s: %w", in.Schema, in.Table, err)
 	}
+	if in.PG {
+		// The columns a snapshot of the table stores as their type, so a
+		// fold keeps them (#3315), before the key index is tied to the
+		// file. The text file is whole and right: if writing it typed
+		// fails, it is published as it is, and the log says why.
+		if _, err := pgRetypeFile(ctx, path, in.SourceBaseline.Metadata.PGRelation, in.DuckDBTuning); err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			slog.Warn("a PostgreSQL table could not be written with its typed columns; it is published with every column as text",
+				"schema", in.Schema, "table", in.Table, "error", err)
+			rep.PGTypedFallback = "written with every column as text: " + err.Error()
+		}
+	}
 	rep.Files = []string{filepath.Join(in.Schema, in.Table+".parquet")}
 	rep.RowsWritten = w.Rows()
 	// The key index beside the published file (#2496): an accelerator for
@@ -318,13 +333,19 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		}
 		keyidx.WriteBeside(ctx, in.Schema, in.Table, path, keys, in.DuckDBTuning)
 	}
+	// A PostgreSQL table's own key index (#3085): it holds each key's text,
+	// whether the file stores the key as text or as a number.
+	if in.PG && len(in.PKCols) > 0 {
+		pgdelta.WriteKeyIndexBeside(ctx, in.Schema, in.Table, path, pgKeyNames(in.PKCols), in.DuckDBTuning)
+	}
 	return nil
 }
 
 // wantKeyIndex says whether a file the merge wrote gets a key index built:
-// a PostgreSQL baseline stores its key as text, which the index cannot hold,
-// so no DuckDB session is opened to find that out; a table with no key has
-// nothing to index.
+// a PostgreSQL baseline gets the index of pgdelta instead, which holds its
+// key's text whether the file stores the key as text or as a number, so no
+// DuckDB session is opened for this one; a table with no key has nothing to
+// index.
 func wantKeyIndex(in mergeInput) bool {
 	return !in.PG && len(in.PKCols) > 0
 }
@@ -752,6 +773,12 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 
 	case []byte:
 		if baseline.IsBinaryType(col.MySQLType) {
+			if len(t) == 0 {
+				// An empty value. "0x" alone is not decoded (decodeBinaryLiteral
+				// wants at least one digit), so it would be stored as the two
+				// bytes "0x"; the empty text is stored as the empty value.
+				return "", false, nil
+			}
 			// The 0x<hex> form convertValue's decodeBinaryLiteral decodes. Always
 			// hex — never the raw bytes — so bytes that happen to spell "0x1234"
 			// round-trip as themselves rather than being decoded as a literal.

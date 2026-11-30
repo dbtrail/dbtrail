@@ -74,6 +74,11 @@ type Binding struct {
 	// type, and what the source recorded of each. Nil: such statements are
 	// refused.
 	Catalog func(ctx context.Context) ([]CatalogTable, error)
+	// CatalogStamp, when set, names the snapshot the copy reads now, read
+	// without one of the copy's workers: the catalog a connection keeps
+	// (catalogCacheFor) is read again as soon as it changes, not only once
+	// it is ten seconds old. Nil: it is kept the ten seconds.
+	CatalogStamp func(ctx context.Context) (string, error)
 	// CopyTableNames, when set, is the schema and name of each table a
 	// statement on the copy can read, read without one of the copy's workers:
 	// what the capture gate asks of every statement sent to the source, which
@@ -106,6 +111,12 @@ type Binding struct {
 	// not known to answer as PostgreSQL does (forward.go, route.go). Nil:
 	// those are answered as the port answers them without one.
 	Forward *Forward
+	// WrittenOrders, when set, is the statement shapes of the server that
+	// ran out of memory on the copy in its join order and answered in the
+	// order written, shared by its connections: their next statements run
+	// in the order written from the start (writtenorder.go). Nil remembers
+	// nothing.
+	WrittenOrders *WrittenOrders
 	// Routed, when set, is told which side answered each statement that
 	// reached the copy or the source, and why (route.go), for the port's
 	// status.
@@ -116,6 +127,11 @@ type Binding struct {
 	// copy (copyOlderThanSource); nil: the copy's answers are given as they
 	// are.
 	RunAge func() CopyAge
+	// OlderKind, when set, says what kind of older data a note of the
+	// copy's answer says it holds (console.PGOlderKind), "" for none: a
+	// heavy statement answered with older data is counted under it in the
+	// port's status (RouteNote.HeavyOlder, #3116).
+	OlderKind func(note string) string
 	// CopyWait, when set, waits within ctx until the copy holds every commit
 	// of the source before lsn, a WAL position, and says whether it does, or
 	// why not (waitForCopy). nil: nothing waits, and RunAge alone decides.
@@ -128,6 +144,26 @@ type Binding struct {
 	// Where nothing can go to the source the copy answers, with a NOTICE that
 	// names the table. nil: nothing is asked.
 	NotCaptured func(ctx context.Context) ([]TableNotCaptured, error)
+	// CaptureState, when set, says whether capture's record of the changes
+	// it dropped is current for the server (capture_stale_3202.go), asked
+	// before a statement that reads a table runs on the copy. Stale: on a
+	// connection that can fall back the source answers it
+	// (ReasonCaptureStateStale); elsewhere the copy does, with a NOTICE.
+	// Unchecked, or an error: the copy answers, with a NOTICE. nil: nothing
+	// is asked.
+	CaptureState func(ctx context.Context) (CaptureState, error)
+	// SourceShapes, when set, says what the source's catalog says now of
+	// each table by its OID (the one its snapshot recorded): its schema and
+	// name there, and the columns a snapshot would store. An OID the source
+	// does not have (the table dropped, or dropped and created again) is
+	// absent from the answer. Asked before a statement runs
+	// on the copy, for the tables it reads (shape_3251.go): one whose shape
+	// is not its snapshot's is answered by the source
+	// (ReasonCopyShapeDiffers), or refused where nothing can go there. On
+	// an error the copy answers, with a NOTICE (RouteNote.ShapeUnchecked);
+	// a *ShapeCheckError says what the client may be told of its cause.
+	// nil: nothing is asked.
+	SourceShapes func(ctx context.Context, oids []uint32) (map[uint32]SourceShape, error)
 	// Status, when set, answers SHOW dbtrail.router_status on this
 	// connection (portstatus.go): name and value pairs, in the order to
 	// show them. last is the connection's last answer, whose rows
@@ -185,22 +221,63 @@ type RunOptions struct {
 	// of a SET), not as an answer to the client: the host must not count it
 	// as one.
 	Probe bool
-	// NeedTails says the answer is given only if every table it reads has
-	// its recent changes over its snapshot (copyOlderThanSource): when they
-	// are not ready in the copy's wait for them, the host refuses the
-	// statement before running it, with a *sqlsandbox.MayHaveChangedError,
-	// and the source answers it (#3086). Without it a snapshot alone
-	// answers, as on a connection with nowhere else to send the statement.
+	// NeedTails says the answer is not given from the snapshot alone
+	// (session.freshRefusals): in fresh mode, when a table it reads has no
+	// recent changes ready over its snapshot in the copy's wait for them,
+	// the host refuses the statement before running it, with a
+	// *sqlsandbox.MayHaveChangedError, and the source answers it (#3086,
+	// #3116). Without it the snapshot alone answers, with a notice that
+	// says so.
 	NeedTails bool
+	// NoOlderTails says the answer is not given with recent changes older
+	// than an earlier answer of the copy on this connection read
+	// (session.freshRefusals): in fresh mode the host refuses the statement
+	// before running it, with a *sqlsandbox.MayHaveChangedError, and the
+	// source answers it (#3116). Without it the older changes answer, with
+	// a notice that says so. NeedTails and NoOlderTails together are the
+	// two cases a routed MySQL statement is refused in
+	// (sqlsandbox.Session.StrictStar).
+	NoOlderTails bool
+	// Trimmed are the names (lowercased) of the char(n) columns the screen
+	// took as read without their padding (trimmed.go): the host refuses the
+	// statement before running it, with a *sqlsandbox.MayHaveChangedError,
+	// when a table it reads holds one as a char(n) its view does not trim,
+	// and the source answers it. TrimmedUnknown among them: which ones could
+	// not be read.
+	Trimmed []string
+	// FastLane says the source's plan of the statement reads one table and
+	// joins nothing (fastlane.go): the host may run it on a worker it keeps
+	// for such statements, so it does not wait behind a report. False when
+	// there was no plan, and for a probe.
+	FastLane bool
+	// JoinNDV is the source's count of distinct values of each column, by
+	// lowercased name, for the copy's join check (sqlsandbox.Session.JoinNDV,
+	// joinstats.go): the host refuses the statement before running it, with
+	// a *sqlsandbox.JoinTooBigError, when its joins would explode in the
+	// copy's order and in the order written, and the source answers it. Set
+	// only on a connection that can send a statement to its source, for the
+	// tables the statement reads, and only for one that can join two inputs.
+	// Nil: no check.
+	JoinNDV map[string]float64
+	// KeepJoinOrder runs the statement with its joins in the order written
+	// (sqlsandbox.Session.KeepJoinOrder): its shape ran out of memory in the
+	// copy's own order before and answered in this one (writtenorder.go), or
+	// was slow there and is tried in this one (writtenorder_slow.go).
+	KeepJoinOrder bool
 }
+
+// TrimmedUnknown, among RunOptions.Trimmed, says which columns a statement
+// takes as trimmed could not be read: any table it reads that holds a
+// trimmed char(n) refuses it (console.PGTrimmedUnknown).
+const TrimmedUnknown = "\x00"
 
 // runOptions are the options the connection's next statement runs in.
 func (s *session) runOptions() RunOptions {
-	return RunOptions{Schema: s.schema(), TimeZone: s.set.zone.duck}
+	return RunOptions{Schema: s.schema(), TimeZone: s.set.zone.duck, FastLane: s.fastLane}
 }
 
 // handleLoginConn runs one connection of a port with a login of its own.
-func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, cancels *cancelRegistry, logger *slog.Logger) {
+func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, cancels *cancelRegistry, logger *slog.Logger, place *connPlace, drained *drainStats) {
 	// The first defer, so the last to run: one connection's panic is logged
 	// with its stack and ends that connection, not the process the port
 	// shares with every other one.
@@ -214,10 +291,21 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	// The socket is read on a goroutine of its own (shim.WatchConn), so a
 	// client that hangs up in the middle of a statement ends connCtx at once
 	// and its statement stops, instead of running to the end for nobody.
-	wc, connCtx, stop := shim.WatchConn(ctx, c)
+	//
+	// The connection does not end with the port's context (#3320): until it
+	// has logged in it is closed at once when the port shuts down, as
+	// before; once it has, the shutdown tells it so (drain_3320.go).
+	wc, connCtx, stop := shim.WatchConn(context.WithoutCancel(ctx), c)
 	defer stop()
 	stopClose := context.AfterFunc(connCtx, func() { _ = c.Close() })
 	defer stopClose()
+	preLogin := context.AfterFunc(ctx, func() {
+		if drained != nil {
+			drained.beforeLogin.Add(1)
+		}
+		stop()
+	})
+	defer preLogin()
 
 	// A client has this long to log in. A socket that connects and says
 	// nothing, or stops at the password, would otherwise hold one of the
@@ -252,11 +340,21 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	if database == "" {
 		database = user
 	}
+	place.spoke.Store(true)
 	password, err := scramExchange(be, encrypted, pt.bindingData())
 	if err != nil {
 		// Debug: psql itself closes here once, to ask for the password and
 		// connect again. A malformed exchange was told why.
 		logger.Debug("pgshim: no password was proved", "err", err, "user", user, "remote", c.RemoteAddr())
+		return
+	}
+	// The client's proof reached the port: it has done its part of the login
+	// and keeps its place from here, while the proof is checked and its
+	// server is opened, however long that takes (prelogin.go). Unless its
+	// place went to a newer connection first: its socket is closed, and its
+	// proof is not checked, so nothing is logged as a wrong password.
+	if !place.loggedIn() {
+		logger.Info("pgshim: "+errLostPlace.Error(), "user", user, "database", database, "remote", c.RemoteAddr())
 		return
 	}
 	bound, refused := cfg.Login(connCtx, user, database, password, func() { _ = c.Close() })
@@ -287,7 +385,11 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 		logger.Info("pgshim login took too long", "user", user, "database", database, "remote", c.RemoteAddr())
 		return
 	}
-	sess := &session{be: be, bound: bound, ctx: connCtx, logger: logger, budget: cfg.ResultBudget}
+	// The session's statements run under a context the shutdown can stop
+	// without closing the socket, so the client is told why.
+	stmtCtx, cutStatements := context.WithCancelCause(connCtx)
+	defer cutStatements(nil)
+	sess := &session{be: be, bound: bound, ctx: stmtCtx, logger: logger, budget: cfg.ResultBudget}
 	if bound.TimeTravel != nil {
 		// The engine's statements end with the connection, as free SQL's do.
 		bound.TimeTravel.BindConnContext(connCtx)
@@ -302,6 +404,23 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	target, release := cancels.register()
 	defer release()
 	sess.cancelTarget = target
+	// From the moment the client is told its login succeeded, the port's
+	// shutdown tells it before closing (drain_3320.go). One that began
+	// already closed this connection: the client was never let in.
+	if !preLogin() {
+		return
+	}
+	sess.drain = newDrain(stop, cutStatements, drained, logger, "remote", c.RemoteAddr().String(), "user", user, "database", database)
+	sess.drain.enter() // held while the login is confirmed; the loop gives it back
+	speak := context.AfterFunc(ctx, func() { sess.drain.shutdown(be) })
+	defer func() {
+		// A shutdown that began runs to its end before the connection's
+		// last defers do, so the port's Serve returns once it has spoken.
+		if !speak() {
+			<-sess.drain.ended
+		}
+	}()
+	defer sess.drain.leave()
 	sendSASLFinal(be, password)
 	be.Send(&pgproto3.AuthenticationOk{})
 	// The start-up message's settings, as PostgreSQL applies them: after the
@@ -325,6 +444,10 @@ var loginTimeout = 30 * time.Second
 // runFree answers a statement that is not time travel on the copy.
 func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][][]byte, tag string, perr *pgErr) {
 	started := time.Now()
+	// The notice of tables not compared with the source's is the caller's
+	// to send once the copy's answer is the client's (commitShapeNote).
+	s.dropShapeNote()
+	s.joinCheck, s.oomRetry, s.writtenOrder, s.captureState = "", "", "", ""
 	// A session time zone the copy could not be asked about when it was set
 	// is asked about now (settings.go), before the statement's own context:
 	// the question has its own, and the statement's must stay the one a
@@ -354,15 +477,31 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 	waited, apart, named := false, false, 0
 	text, err := s.copyText(qstr)
 	if err == nil {
+		// A table whose columns on the source are not its snapshot's (an
+		// ALTER TABLE since, shape_3251.go): the source answers, before the
+		// copy does any work, heavy or not. First: what follows reads the
+		// snapshot's types.
+		if refusal := s.shapeRefusal(ctx, text); refusal != nil {
+			return nil, nil, nil, "", refusal
+		}
 		// A char(n) column used where the copy counts its padding (#3068):
 		// the source's, or refused where nothing is sent there.
-		if refusal := s.paddedRefusal(text); refusal != nil {
-			return nil, nil, nil, "", refusal
+		if !s.heavy {
+			if refusal := s.paddedRefusal(text); refusal != nil {
+				return nil, nil, nil, "", refusal
+			}
 		}
 		// A table whose capture dropped its changes (not_captured.go): the
 		// copy holds old rows of it, and the source answers, before the copy
 		// does any work or waits for anything.
 		if refusal := s.notCapturedRefusal(ctx, text); refusal != nil {
+			return nil, nil, nil, "", refusal
+		}
+		// A capture that stopped saving its state while the source kept
+		// writing (capture_stale_3202.go): its record of dropped changes is
+		// not current, and the source answers, before the copy waits for
+		// anything.
+		if refusal := s.captureStateRefusal(ctx, text); refusal != nil {
 			return nil, nil, nil, "", refusal
 		}
 		// On a connection the source answered, the copy first waits to
@@ -375,15 +514,30 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		if waited, stop = s.waitForCopy(ctx, qstr, apart); stop != nil {
 			return nil, nil, nil, "", stop
 		}
-		// An answer copyOlderThanSource would hold back unless every table it
-		// read had its recent changes: the copy is told before it runs, so it
-		// does not run one it would answer from the snapshot alone (#3086).
+		// Fresh mode's two refusals before running (#3086, #3116): which of
+		// them the copy is held to, by what the source's plan said of the
+		// statement (freshRefusals).
 		opts := s.runOptions()
-		opts.NeedTails = s.holdsBackCopy(apart && named > 0)
-		res, err = s.bound.Run(ctx, text, opts)
+		opts.NeedTails, opts.NoOlderTails = s.freshRefusals(qstr, apart && named > 0)
+		opts.Trimmed = s.trimmedFor(text)
+		// The join check's counts (joinstats.go), for this statement's
+		// tables only.
+		var want string
+		opts.JoinNDV, want = s.joinNDVFor(text)
+		// A shape that ran out of memory in the copy's join order and
+		// answered in the order written runs in the order written from the
+		// start, within half of the client's time (writtenorder.go); one
+		// slow in the copy's join order is tried in the order written
+		// (writtenorder_slow.go).
+		var release func()
+		res, release, err = s.runRemembering(ctx, qstr, text, opts, want)
+		defer release()
 		var changed *sqlsandbox.MayHaveChangedError
-		if opts.NeedTails && errors.As(err, &changed) {
-			s.logger.Debug("pgshim: the copy's recent changes for a statement were not ready; it did not run there, and the source answers it", "why", changed.Reason)
+		if (opts.NeedTails || opts.NoOlderTails) && errors.As(err, &changed) {
+			// Said at info once a minute for the process (#3116): every
+			// such statement costs the source a run the copy was meant to
+			// take, and /status counts them only as copy_too_old.
+			logEveryMinute(s.logger, "copy_too_old", "pgshim: a statement went to the source in fresh mode: the copy's recent changes for it were not ready, or older than an earlier answer of the copy on its connection (said once a minute)", "why", changed.Reason)
 		}
 	}
 	if res.Spool != nil {
@@ -395,6 +549,9 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 	}
 	if err != nil {
 		perr := s.statementError(ctx, err)
+		if errors.Is(err, sqlsandbox.ErrResultTooLarge) {
+			s.tooLarge = TooLargeBytes
+		}
 		if ctx.Err() == nil {
 			// To the source, or refused when the copy was busy (route.go).
 			perr = s.copyFailed(err, perr)
@@ -412,6 +569,14 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 	if res.Truncated {
 		// Refused, not returned short: a client would take the first rows
 		// for the whole answer.
+		if res.CutByCells {
+			// Cut by its cells (Session.MaxCells): a wide result.
+			s.tooLarge = TooLargeCells
+			return nil, nil, nil, "", &pgErr{"54000", fmt.Sprintf(
+				"the result has more than %d rows of %d columns, the most a result this wide returns on this port, and is not returned cut; add a LIMIT, select fewer columns, or narrow the statement",
+				len(res.Rows), len(res.Columns))}
+		}
+		s.tooLarge = TooLargeRows
 		return nil, nil, nil, "", &pgErr{"54000", fmt.Sprintf(
 			"the result has more than %d rows, the most one statement returns on this port, and is not returned cut; add a LIMIT or narrow the statement",
 			len(res.Rows))}
@@ -430,6 +595,7 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// again the way PostgreSQL writes its kind, and a cut bytea would
 		// come out as other bytes with no marker in sight. A notice is not
 		// enough: most drivers drop it.
+		s.tooLarge = TooLargeCellLength
 		return nil, nil, nil, "", &pgErr{"54000", fmt.Sprintf(
 			"%d cell(s) of the result are longer than the most one cell may be on this port, and are not returned cut; select fewer columns, or a part of the long one (substring, left)",
 			res.TruncatedCells)}
@@ -440,6 +606,7 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		cols[i] = c.Name
 		types[i] = columnType(c.Type)
 	}
+	s.sourceTextTypes(text, types)
 	rows = make([][][]byte, len(res.Rows))
 	for i, r := range res.Rows {
 		if len(r) != len(cols) {
@@ -464,6 +631,15 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		return nil, nil, nil, "", refusal
 	}
 	if res.Note != "" {
+		if s.costHeavy() && s.bound.OlderKind != nil {
+			// The copy's note is about how old what it read is: a light
+			// statement would have gone to the source for it (freshRefusals).
+			// Counted in /status, said at info once a minute (#3116).
+			if kind := s.bound.OlderKind(res.Note); kind != "" {
+				s.heavyOlder = kind
+				logEveryMinute(s.logger, "heavy_older_on_copy", "pgshim: a heavy statement was answered by the copy with older data, where a light one would go to the source (said once a minute)", "kind", kind, "note", res.Note)
+			}
+		}
 		s.notice(res.Note)
 	}
 	s.recordFree(qstr, res)
@@ -531,10 +707,14 @@ func freeError(err error, logger *slog.Logger) *pgErr {
 	var unavailable *sqlsandbox.UnavailableError
 	var differ *sqlsandbox.ColumnsDifferError
 	var changed *sqlsandbox.MayHaveChangedError
+	var tooBig *sqlsandbox.JoinTooBigError
 	var stopped *stoppedErr
 	switch {
 	case errors.As(err, &stopped):
 		return stopped.perr
+	case errors.As(err, &tooBig):
+		// program_limit_exceeded: the statement, not a fault of the copy.
+		return &pgErr{"54000", tooBig.Reason}
 	case errors.As(err, &own):
 		return &pgErr{own.Code, own.Message}
 	case errors.As(err, &refused):

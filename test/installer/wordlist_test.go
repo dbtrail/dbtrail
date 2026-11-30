@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -187,7 +188,9 @@ func TestInstaller_aCleanRunSpeaksTheWordList(t *testing.T) {
 	// The default run, and the successful runs that print extra lines: a
 	// port chosen by hand (the start page shows how) and a metrics port
 	// moved because 9090 was taken.
-	for _, env := range [][]string{nil, {"DBTRAIL_PORT=8091"}, {"BUSY_PORTS=9090"}} {
+	// Without the dbtrail command the steps are the web interface's, so
+	// that run is read too.
+	for _, env := range [][]string{nil, {"DBTRAIL_PORT=8091"}, {"BUSY_PORTS=9090"}, {"STUB_NO_CLI=1"}} {
 		t.Run(strings.Join(append([]string{"default"}, env...), " "), func(t *testing.T) {
 			cleanRunSpeaksTheWordList(t, env...)
 		})
@@ -251,21 +254,24 @@ func cleanRunSpeaksTheWordList(t *testing.T, env ...string) {
 			}
 		}
 	}
-	for _, want := range []string{
+	wants := []string{
 		promise,
 		startPage,
 		"your MySQL",
 		"host and port",
-		"Find it",
-		"I ran it",
-		"Read database now",
-		"MySQL clients",
-		"Turn on",
 		"5. Heavy query.",
 		"a MySQL login that can create users",
 		"Docker volumes",
 		"docker compose down",
-	} {
+	}
+	// With the dbtrail command the steps are its commands; without it, the
+	// web interface's buttons, named as the screens name them.
+	if slices.Contains(env, "STUB_NO_CLI=1") {
+		wants = append(wants, "Find it", "I ran it", "Read database now", "MySQL clients", "Turn on")
+	} else {
+		wants = append(wants, "/dbtrail server add -h <host> -u dbtrail -p", "/dbtrail snapshot run <name>", "/dbtrail port status", "Prefer a browser?")
+	}
+	for _, want := range wants {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("the clean install does not say %q:\n%s", want, r.out)
 		}
@@ -285,17 +291,35 @@ func cleanRunSpeaksTheWordList(t *testing.T, env ...string) {
 	}
 }
 
-// The README makes the same promise, in its header. It is the header image's
-// headline and the first words of that image's alt text, which is where this
-// finds it.
-func TestPromise_theREADMEMakesTheSamePromise(t *testing.T) {
+// The README speaks to both doors, so its header names no database: its
+// promise is readmePromise, the headline of the header image and the first
+// words of that image's alt text (#3319). The installer's banner keeps its own
+// door's promise (promise, pgPromise).
+const readmePromise = "Heavy reports, from minutes to seconds."
+
+func TestPromise_theREADMEMakesItsPromise(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	readme := string(b)
-	if !strings.Contains(readme, `alt="`+promise) {
-		t.Errorf("README.md's header image does not open with the promise word for word: %q", promise)
+	if !strings.Contains(readme, `alt="`+readmePromise) {
+		t.Errorf("README.md's header image does not open with its promise word for word: %q", readmePromise)
+	}
+	// Both images of the header exist: GitHub shows the one of the reader's theme.
+	for _, img := range []string{"docs/img/dbtrailheader-dark.png", "docs/img/dbtrailheader-light.png"} {
+		if !strings.Contains(readme, img) {
+			t.Errorf("README.md does not name %s", img)
+		}
+		if _, err := os.Stat(filepath.Join("..", "..", img)); err != nil {
+			t.Errorf("%s: %v", img, err)
+		}
+	}
+	// A door per database, and the line under the header names neither.
+	for _, door := range []string{"](#postgresql)", "](#mysql-and-mariadb)", "\n## PostgreSQL\n", "\n## MySQL and MariaDB\n", "install-postgres.sh"} {
+		if !strings.Contains(readme, door) {
+			t.Errorf("README.md has no %q", door)
+		}
 	}
 	if !strings.Contains(readme, startPage) {
 		t.Errorf("README.md does not link the start page %s", startPage)

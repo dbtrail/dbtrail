@@ -411,6 +411,9 @@ func TestCountAfterPublish_theCleanupWaitsForASQLBuild(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	// The prune after the publish comes after the folder is let go, and
+	// reads the seam the next test arms.
+	waitForSQLExportBuilds(t, sup)
 }
 
 // The update registers with its folder before its goroutine starts and until
@@ -504,6 +507,7 @@ func TestCountAfterPublish_aSQLBuildAppliesTheCountAtItsEnd(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("the .sql build ended and the count was never applied")
 	}
+	waitForSQLExportBuilds(t, sup)
 }
 
 // Re-sends of what the bucket lacks: one round per folder at a time, and

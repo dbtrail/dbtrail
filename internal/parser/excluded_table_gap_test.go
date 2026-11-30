@@ -123,3 +123,62 @@ func TestHandleRows_validationExcludedTableFileMode(t *testing.T) {
 		}
 	})
 }
+
+// #3369: since the first schema snapshot leaves key-less tables out, a busy
+// excluded table is the common case. Its skips are logged once per table per
+// snapshot (resolver), and every one is still counted; a table absent for any
+// other reason keeps its line per event.
+func TestHandleRows_excludedTableIsLoggedOncePerSnapshot(t *testing.T) {
+	snapT := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	afterTS := uint32(snapT.Add(time.Hour).Unix())
+	var logBuf bytes.Buffer
+	logger := newTestLogger(&logBuf)
+	skips := NewSkipCounters(logger)
+	run := func(r *metadata.Resolver, table string) {
+		t.Helper()
+		ev := gapRowsEvent("shop", table, 2, afterTS)
+		out := make(chan Event, 4)
+		if err := handleRows(context.Background(), logger, r, &Filters{}, ev, ev.Event.(*replication.RowsEvent),
+			"binlog.000007", "", 0, 0, "", 9, emitTo(out), nil, skips); err != nil {
+			t.Fatalf("handleRows: %v", err)
+		}
+		close(out)
+	}
+	lines := func(table string) int {
+		n := 0
+		for _, l := range strings.Split(logBuf.String(), "\n") {
+			if strings.Contains(l, "table not in snapshot") && strings.Contains(l, "shop."+table) {
+				n++
+			}
+		}
+		return n
+	}
+
+	r := excludedScratchResolver(snapT)
+	for range 3 {
+		run(r, "scratch")
+	}
+	if got := lines("scratch"); got != 1 {
+		t.Errorf("3 skipped events of an excluded table logged %d lines, want 1:\n%s", got, logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "capture health counts every one") {
+		t.Errorf("the one line does not say later skips are counted:\n%s", logBuf.String())
+	}
+	if got := skips.Total(); got != 3 {
+		t.Errorf("skips counted = %d, want 3: every skip stays in the ledger", got)
+	}
+
+	// A new snapshot is a new resolver: logged once more.
+	run(excludedScratchResolver(snapT), "scratch")
+	if got := lines("scratch"); got != 2 {
+		t.Errorf("after a new snapshot: %d lines, want 2", got)
+	}
+
+	// A table absent for another reason is not rate-limited.
+	for range 2 {
+		run(r, "widgets")
+	}
+	if got := lines("widgets"); got != 2 {
+		t.Errorf("a table missing from the snapshot logged %d lines for 2 events, want 2", got)
+	}
+}

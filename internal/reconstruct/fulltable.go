@@ -175,6 +175,30 @@ type FullTableConfig struct {
 	// baselines root and is never signed.
 	WriterID string
 
+	// BaselineOverride gives a table a base other than the snapshot the run
+	// would find for it (#2640): "schema.table", spelled as in Tables, to the
+	// absolute local path of a table file read again from the source,
+	// <folder>/<schema>/<table>.parquet, where <folder> is named after the
+	// time of that read like a snapshot directory, carries its _SUCCESS
+	// marker, and is OUTSIDE BaselineSrc and OutputDir. The table is folded
+	// from that file to the run's cut like any other, so a statement that
+	// refuses the snapshot's file and ran before the read no longer does.
+	// OutputFormatParquet only, MySQL and MariaDB only.
+	//
+	// An entry that cannot be used refuses (ErrBaselineOverride), and one
+	// read past the point the run reaches refuses with
+	// ErrBaselineOverrideAhead; the table is never folded from the snapshot
+	// instead. The caller keeps the folder until the run returns: nothing
+	// here holds it against a cleanup, and nothing here removes it. The
+	// published snapshot may share the file with it by hard link, so the
+	// folder is removed afterwards, never written again in place. Nil, the
+	// zero value: every table is folded from the snapshot found for it.
+	//
+	// Not for every table of a run at once: the record of skipped views is
+	// carried from the snapshot of a table folded the usual way, and a run
+	// with none publishes without that record.
+	BaselineOverride map[string]string
+
 	// snapshotDir and cut are per-run state ReconstructTables resolves once and
 	// hands to each ReconstructTable goroutine. Unexported because they are
 	// derived, not configured: setting them from outside would let a caller
@@ -462,6 +486,11 @@ type TableReport struct {
 	// dropped changes of since its rows were read (pgskips.go), says why the
 	// table was published as it was instead of brought up to date.
 	NotCovered string
+	// PGChainFault, on a PostgreSQL table, says why it was written again in
+	// full, row by row, instead of as its file and a delta: a pair, a fold or
+	// the delta beside the previous file held keys wrongly, or could not be
+	// checked (pgChainKeysError). Empty when nothing of the kind happened.
+	PGChainFault string
 
 	// TableDelta is true when the table was published as its previous file
 	// plus a chain of deltas beside it instead of being rewritten (#1638,
@@ -486,6 +515,15 @@ type TableReport struct {
 	// the window's changes were on disk (#2126); zero for a pair written from
 	// memory, and for a rewrite.
 	DeltaSpillPasses int
+	// PGTypedFallback, on a PostgreSQL table, says why it was written with
+	// every column as text when a snapshot of it stores some typed (#3315,
+	// #3383): writing it typed failed for a reason that is not one of its
+	// values, so the table is right but loses what its typed columns and key
+	// make faster until the next write. Empty when it was written typed,
+	// when nothing of it is stored typed, or when a value of it has no single
+	// spelling as its type (the table is then text by rule, as a snapshot of
+	// it is).
+	PGTypedFallback string
 	// LookupDuration and LookupRows are what locating the base rows the
 	// window touched cost (#2496): the time spent in that lookup and the
 	// base rows it examined (the matches when the keys were joined in
@@ -846,6 +884,9 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 			return nil, err
 		}
 	}
+	if err := checkBaselineOverrides(ctx, cfg); err != nil {
+		return nil, err
+	}
 	// A dump folder's earlier files are removed before any table is looked
 	// up (removeTableLeftovers below), and the lookup is what reads the
 	// snapshot location, per table. A location that cannot be read at all (a
@@ -1019,7 +1060,14 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 		// after it, so every row up to it is one those checks placed.
 		cfg.ddlMark = readRunDDLMark(ctx, db)
 		mark := readRunEventMark(ctx, db)
-		cut, cutErr := resolveRefreshCut(ctx, db, cfg.At)
+		resolve := resolveRefreshCut
+		if len(cfg.BaselineOverride) > 0 {
+			// A run with a read of some tables (#2640): see resolveCutPastCapture.
+			resolve = func(ctx context.Context, db *sql.DB, at time.Time) (*query.BinlogPos, error) {
+				return resolveCutPastCapture(ctx, db, at, true)
+			}
+		}
+		cut, cutErr := resolve(ctx, db, cfg.At)
 		if cutErr != nil {
 			return nil, cutErr
 		}
@@ -1200,6 +1248,11 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 			slog.Warn("could not record how far each table was checked through the archives; the next refresh of this snapshot will read more archives",
 				"snapshot", cfg.snapshotDir, "error", err)
 		}
+		// PostgreSQL only (pgruncut.go); a MySQL run has no pgRun.
+		if err := cfg.pgRun.writeCut(cfg.snapshotDir); err != nil {
+			slog.Warn("could not record where this snapshot update ended; in fresh mode, the tails of the tables it carried forward are built again from the start",
+				"snapshot", cfg.snapshotDir, "error", err)
+		}
 		baseline.SignSnapshot(cfg.snapshotDir, cfg.WriterID)
 		carryViewsSkipped(ctx, cfg.snapshotDir, reports)
 		st, err := manifestWriter(cfg.snapshotDir, manifestPriorDirs(reports))
@@ -1374,12 +1427,37 @@ func ReconstructTable(
 	// FindBaseline already logs a stale-fallback warning (#466) server-side.
 	// Held against the cleanup of any process until this table is written
 	// (#2675): `bintrail reconstruct` is a process of its own.
-	baselinePath, snapshotTime, _, releaseBaseline, err := FindBaselineHeld(ctx, cfg.BaselineSrc, schema, table, cfg.At)
-	defer releaseBaseline()
-	if err == nil {
-		rep.SourceSnapshotDir = localSnapshotDir(baselinePath)
-		rep.SourceSnapshot = snapshotOfTable(baselinePath)
+	//
+	// A table read again alone (#2640) is folded from that read instead, and
+	// the snapshot is not looked up: a refusal of the read must never end in
+	// a fold from the snapshot it replaces.
+	override, overridden, err := baselineOverrideFor(ctx, cfg, schema, table)
+	if err != nil {
+		return nil, err
 	}
+	var (
+		baselinePath    string
+		snapshotTime    time.Time
+		releaseBaseline = func() {}
+	)
+	if overridden {
+		baselinePath, snapshotTime = override.path, override.at
+		// The manifest writer may take the file's digest from the read's own
+		// manifest. SourceSnapshot stays empty: the skipped views are carried
+		// from the newest snapshot the run's tables came from
+		// (carryViewsSkipped), and a read of some tables is not a snapshot
+		// that looked for views.
+		rep.SourceSnapshotDir = override.dir
+		slog.Info("table folded from a read of its own instead of its snapshot",
+			"schema", schema, "table", table, "path", baselinePath, "read_at", snapshotTime.UTC().Format(time.RFC3339))
+	} else {
+		baselinePath, snapshotTime, _, releaseBaseline, err = FindBaselineHeld(ctx, cfg.BaselineSrc, schema, table, cfg.At)
+		if err == nil {
+			rep.SourceSnapshotDir = localSnapshotDir(baselinePath)
+			rep.SourceSnapshot = snapshotOfTable(baselinePath)
+		}
+	}
+	defer releaseBaseline()
 	if err != nil {
 		if !errors.Is(err, ErrNoBaseline) {
 			return nil, fmt.Errorf("find baseline: %w", err)
@@ -1447,6 +1525,13 @@ func ReconstructTable(
 	// refuses with the remedy), BEFORE the MySQL-only CreateTableSQL check so a
 	// genuine MySQL baseline missing that metadata still gets the "re-run
 	// `bintrail baseline`" guidance.
+	// Before either path: the read must be one the run's cut has reached, and
+	// a PostgreSQL table takes none.
+	if overridden {
+		if err := checkOverrideReached(schema, table, bmeta, snapshotTime, query.SourceFlavor(db) == "postgres", cfg.cut); err != nil {
+			return nil, err
+		}
+	}
 	if bmeta.LSN != 0 || query.SourceFlavor(db) == "postgres" {
 		switch {
 		case cfg.OutputFormat != OutputFormatParquet && cfg.OutputFormat != OutputFormatPsql:
@@ -2555,13 +2640,24 @@ func scanBaselinePass(ctx context.Context, ddb *sql.DB, in mergeCore, changes ma
 			slog.Warn("reading a backup file in one query, not by pages: the table has a column named file_row_number, so the read is not bounded in memory",
 				"schema", in.Schema, "table", in.Table)
 		}
-		_, err := scanBaselineQuery(ctx, ddb, "SELECT * FROM parquet_scan("+lit+")", in, changes, owns, emit, stats)
+		star := "*"
+		if in.PGTextPK {
+			star = baseline.PGAllTextSQL("")
+		}
+		_, err := scanBaselineQuery(ctx, ddb, "SELECT "+star+" FROM parquet_scan("+lit+")", in, changes, owns, emit, stats)
 		return err
+	}
+	// A PostgreSQL file's columns are read as PostgreSQL's text, whether
+	// the file holds them as text or stores some typed (#3315): the fold
+	// writes text, and its rows that no change touches are the file's own.
+	star := "* EXCLUDE (file_row_number)"
+	if in.PGTextPK {
+		star = baseline.PGAllTextSQL("", "file_row_number")
 	}
 	var read int64
 	for lo := int64(0); lo < total; lo += scanPageRows {
-		q := fmt.Sprintf("SELECT * EXCLUDE (file_row_number) FROM read_parquet(%s, file_row_number = true) "+
-			"WHERE file_row_number >= %d AND file_row_number < %d", lit, lo, lo+scanPageRows)
+		q := fmt.Sprintf("SELECT %s FROM read_parquet(%s, file_row_number = true) "+
+			"WHERE file_row_number >= %d AND file_row_number < %d", star, lit, lo, lo+scanPageRows)
 		n, err := scanBaselineQuery(ctx, ddb, q, in, changes, owns, emit, stats)
 		if err != nil {
 			return err

@@ -37,10 +37,10 @@ func TestWatchPreflightRefusalClassifies(t *testing.T) {
 		t.Errorf("capacity-only must warn, not refuse (fatal=%v warn=%v)", fatal, warn)
 	}
 
-	// A missing primary key before the first snapshot refuses boot (#1766):
-	// the main stream would refuse on it a moment later, and that ends this
-	// daemon too, so holding it advisory would only swap the fix for a stream
-	// error.
+	// A missing-key FAIL refuses boot (#3369: doctor grades it FAIL only
+	// before the first snapshot with no table left to capture): the main
+	// stream would refuse a moment later, and that ends this daemon too, so
+	// holding it advisory would only swap the fix for a stream error.
 	pk := &doctor.Report{}
 	pk.Add(doctor.CheckResult{Name: doctor.PrimaryKeyCheckName, Status: doctor.StatusFail})
 	if fatal, _ := upPreflightOutcome(pk); fatal == nil {

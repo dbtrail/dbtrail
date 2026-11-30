@@ -272,6 +272,13 @@ var docs = map[string]Doc{
 		Example: "false",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_BASELINE_REREAD_REFUSED_TABLES": {
+		Group:   "archives",
+		Text:    "When a scheduled snapshot update is refused for tables changed by a statement that leaves no row changes to apply (a TRUNCATE, a table dropped and created again, a change of its columns), watch reads only those tables again from the source and brings every table to one point, instead of reading the whole server. A table refused again before an update goes through, and a read that ends without a snapshot, take the full read as before, at most once a day, except a read that ran out of disk space, since a full read needs that space too. Set false to always take the full read.",
+		Default: "on",
+		Example: "false",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_KEY_INDEX": {
 		Group:   "archives",
 		Text:    "During a snapshot refresh that writes table deltas, finds the changed rows through a small key index file kept beside each table (<table>.keyidx), building it when missing, instead of scanning the whole table file. 0, false, no or off turns it off: every refresh scans the file and no key index is built.",
@@ -285,6 +292,13 @@ var docs = map[string]Doc{
 		Default: "on",
 		Example: "off",
 		ReadBy:  "watch (PostgreSQL servers)",
+	},
+	"BINTRAIL_PG_TYPED_COPY": {
+		Group:   "archives",
+		Text:    "For PostgreSQL servers only: a snapshot stores whole number, oid, date, uuid, boolean, timestamp, timestamptz and time columns, and numeric columns of up to 38 digits with a scale below their precision, as their type instead of as text, which makes reports on the copy faster and the files smaller. Of the primary key, only `smallint`, `integer` and `bigint` columns are stored as their type; its other columns, and every column of a table without a primary key, stay text. DBTrail 0.154.1 and earlier refuse a file that stores a key column as its type, with a message to update or take a new snapshot; they never read the key as text. Going back to one of them leaves every table whose key has a smallint, integer or bigint column unreadable there until a new snapshot is taken by it, not only the tables that stored other columns typed. Every reader of this version reads both kinds of file, mixed in one snapshot; a views file that follows later snapshots must be written again by this version. 0, false, no or off turns it off: every column is stored as text, as before.",
+		Default: "on",
+		Example: "off",
+		ReadBy:  "watch, bintrail-pg baseline (PostgreSQL servers)",
 	},
 	"BINTRAIL_S3_BUCKET": {
 		Group:   "archives",
@@ -694,9 +708,16 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_ROUTER_CONCURRENCY": {
 		Group:   "router",
-		Text:    "How many statements run on the copy at the same time, 1 to 64 (similar to innodb_thread_concurrency). Empty or 0 lets the router work it out from the cores and memory it may use, one statement per two cores; the rest wait their turn.",
-		Default: "worked out from the machine (one statement per two cores, limited by memory)",
+		Text:    "How many statements run on the copy at the same time, 1 to 64 (similar to innodb_thread_concurrency). Empty or 0 lets the router work it out from the vCPUs and memory it may use, one statement per two vCPUs; the rest wait their turn.",
+		Default: "worked out from the machine (one statement per two vCPUs, limited by memory)",
 		Example: "8",
+		ReadBy:  "router",
+	},
+	"BINTRAIL_ROUTER_MAX_CONNECTIONS": {
+		Group:   "router",
+		Text:    "How many clients may be connected to the MySQL port at once, 1 to 1024. One more is refused with error 1040 (Too many connections), as a MySQL server at its max_connections does.",
+		Default: "256",
+		Example: "512",
 		ReadBy:  "router",
 	},
 	"BINTRAIL_ROUTER_MAX_WAIT": {
@@ -704,6 +725,13 @@ var docs = map[string]Doc{
 		Text:    "How long a statement waits for a free worker on the copy when all are busy, written with a unit like 30s or 2m. Past it the client gets an error (1040 on a routed connection, 1203 otherwise). A bare number without a unit is refused; empty or 0 means it waits as long as the client stays connected.",
 		Default: "no limit",
 		Example: "30s",
+		ReadBy:  "router",
+	},
+	"BINTRAIL_ROUTER_CONSOLE_URL": {
+		Group:   "router",
+		Text:    "Address of the web interface (bintrail-console watch), such as http://127.0.0.1:8090. Given it, the web console's login may log in to the MySQL port, over an encrypted connection, to run replication statements (CHANGE REPLICATION SOURCE TO, START REPLICA, ...), also while the port is turned off; the router checks that password with the web interface. Give an address on the same machine, on a private network, or https: the password travels there.",
+		Default: "none: no login may run replication statements on the port",
+		Example: "http://127.0.0.1:8090",
 		ReadBy:  "router",
 	},
 	"BINTRAIL_ROUTER_STATEMENT_TABLE": {
@@ -716,7 +744,7 @@ var docs = map[string]Doc{
 	"BINTRAIL_ROUTER_TLS_CERT": {
 		Group:   "router",
 		Text:    "Certificate file (PEM, with its chain after it if any) the MySQL port offers to clients that ask for encryption, so they can verify it (ssl-mode VERIFY_CA or VERIFY_IDENTITY). Must be set together with router-tls-key; read only when the router starts.",
-		Default: "none: clients that ask for encryption get a certificate made up at start that they cannot verify",
+		Default: "none: the port serves the certificate DBTrail made for it, the same across restarts (bintrail-console port cert prints it for clients to check)",
 		Example: "/etc/dbtrail/tls/router.crt",
 		ReadBy:  "router",
 	},
@@ -757,8 +785,8 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_PG_ROUTER_THREADS": {
 		Group:   "pgrouter",
-		Text:    "How many CPU threads each statement on the copy may use in the PostgreSQL router, 1 to 16.",
-		Default: "2",
+		Text:    "How many CPU threads each statement on the copy may use in the PostgreSQL router, 1 to 16, or auto. auto shares the vCPUs the router may use (a container's CPU limit included) among the workers, rounded up, and the one kept for short statements gets as many: 2 each on 8 vCPUs with 4 workers, 4 with 2. A number is used exactly as it is.",
+		Default: "auto",
 		Example: "4",
 		ReadBy:  "pg-router",
 	},
@@ -813,8 +841,8 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS": {
 		Group:   "sqlports",
-		Text:    "The most rows one statement on the SQL port may return. A result with more rows is refused with an error (1104 on the MySQL port), never silently cut. It does not change the SQL page of the web interface, which shows 1,000 rows.",
-		Default: "10000",
+		Text:    "The most rows one statement on the SQL port may return. A result with more rows is refused with an error (1104 on the MySQL port, 54000 on the PostgreSQL port), never silently cut. It does not change the SQL page of the web interface, which shows 1,000 rows. The PostgreSQL port also refuses a result past 1,000,000 cells (rows times columns), never under 10,000 rows.",
+		Default: "10000 for router, 200000 for pg-router",
 		Example: "50000",
 		ReadBy:  "router, pg-router",
 	},
@@ -845,6 +873,13 @@ var docs = map[string]Doc{
 		Default: "unset: each server's own choice applies (fresh unless changed in the web interface)",
 		Example: "fast",
 		ReadBy:  "router, pg-router",
+	},
+	"BINTRAIL_SQL_WORKER_NICE": {
+		Group:   "sqlports",
+		Text:    "How many steps below its own process each statement on the copy runs on the CPU, 0 to 19 (Linux nice values). While the machine has idle cores nothing changes; when the copy's statements fill every core, the work next to them comes first: statements the router passes to the source, and capture in watch. off or 0 runs the statements at the same priority as the process. Lowering needs no privilege, in a container too.",
+		Default: "10",
+		Example: "off",
+		ReadBy:  "watch, serve, router, pg-router",
 	},
 	"BINTRAIL_SQL_FRESH_WAIT": {
 		Group:   "sqlports",

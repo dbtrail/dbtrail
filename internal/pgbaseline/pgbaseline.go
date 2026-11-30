@@ -62,8 +62,10 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
+	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/pgcapture"
+	"github.com/dbtrail/dbtrail/internal/pgdelta"
 )
 
 // Config holds all parameters for a PostgreSQL baseline run.
@@ -469,7 +471,43 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 	if err := baseline.CompleteSnapshot(snapDir); err != nil {
 		return stats, publishError(err)
 	}
+	// The key index beside each table's file (#3085), for the snapshot
+	// updates that find changed rows in it. After the snapshot is published
+	// and the source's transaction is closed: a build is a sort of every key,
+	// and the source must not hold its snapshot open for it. Nothing here
+	// fails the run; a table without an index is read as before.
+	// Ended here, not at return: the deferred ROLLBACK and Close then find
+	// the connection closed and do nothing, which is what they are for.
+	_, _ = conn.Exec(context.Background(), "ROLLBACK")
+	conn.Close(context.Background())
+	for _, t := range tables {
+		key := keyInTableOrder(t)
+		if len(key) == 0 || ctx.Err() != nil {
+			continue
+		}
+		pgdelta.WriteKeyIndexBeside(ctx, t.Schema, t.Table, filepath.Join(snapDir, t.Schema, t.Table+".parquet"), key, duckdbutil.DefaultTuningFor(ctx))
+	}
 	return stats, nil
+}
+
+// keyInTableOrder is t's primary key in the order of its columns, the order
+// a key is joined in (pgdelta.BasePositions); nil when it has none, or names
+// a column the file does not hold.
+func keyInTableOrder(t tableInfo) []string {
+	in := make(map[string]bool, len(t.PrimaryKey))
+	for _, c := range t.PrimaryKey {
+		in[c] = true
+	}
+	var key []string
+	for _, c := range t.Columns {
+		if in[c] {
+			key = append(key, c)
+		}
+	}
+	if len(key) != len(in) || len(in) != len(t.PrimaryKey) {
+		return nil
+	}
+	return key
 }
 
 // checkSlotAtEnd asks pgcapture.CheckSlotStillAnchors on a connection of its
@@ -590,7 +628,7 @@ func tableFooter(t tableInfo, tsStr string, deltaStartLSN, anchorLSN uint64) (ma
 	// The table's OID and typed column list (#1596 slice 1). Written only if
 	// it reads back: a shape the readers would reject is a bug here, and a
 	// baseline without its shape must not be published as if it had one.
-	shape, err := baseline.PGRelation{OID: t.OID, Columns: t.Shape, Generated: t.Generated, PrimaryKey: t.PrimaryKey}.Encode()
+	shape, err := baseline.PGRelation{OID: t.OID, Columns: t.Shape, Generated: t.Generated, PrimaryKey: t.PrimaryKey, Collations: true}.Encode()
 	if err != nil {
 		return nil, err
 	}
@@ -667,34 +705,104 @@ func processTable(ctx context.Context, conn *pgx.Conn, t tableInfo, outputDir, t
 	if err != nil {
 		return 0, err
 	}
-
-	cols := make([]baseline.Column, len(t.Columns))
-	for i, name := range t.Columns {
-		cols[i] = baseline.Column{Name: name, RawText: true}
+	typed := typedColumnsOf(t)
+	n, err := copyTable(ctx, conn, t, outPath, md, typed, compression, rowGroupSize, logger)
+	if notTyped := (copyNotTyped{}); errors.As(err, &notTyped) {
+		// Read again, in the same snapshot: the first COPY was read to its
+		// end, so the connection and its transaction are still open.
+		// Warn: the table is read twice at every snapshot from now on.
+		logger.Warn("pgbaseline: a value of a column the snapshot stores as its type has no single spelling there; the table is read again and written with every column as text",
+			"table", t.Schema+"."+t.Table, "column", notTyped.column)
+		n, err = copyTable(ctx, conn, t, outPath, md, nil, compression, rowGroupSize, logger)
 	}
-	w, err := baseline.NewWriter(outPath, cols, baseline.WriterConfig{
+	return n, err
+}
+
+// rowWriter is the file a table's COPY is written to: every column as text
+// (baseline.Writer), or some typed (baseline.PGWriter).
+type rowWriter interface {
+	WriteRow(values []string, nulls []bool) error
+	Close() error
+}
+
+// copyNotTyped is a COPY read through to its end without being written,
+// because a value of column, which typed stores as its type, is not one the
+// type holds with the same text (baseline.ErrPGNotTyped).
+type copyNotTyped struct{ column string }
+
+func (e copyNotTyped) Error() string {
+	return fmt.Sprintf("column %s holds a value that is not stored typed", e.column)
+}
+
+// copyTable COPYs one table into its Parquet file, the columns of typed
+// stored as their type and every other one as text. Returns rows written.
+func copyTable(ctx context.Context, conn *pgx.Conn, t tableInfo, outPath string, md map[string]string, typed map[string]string, compression string, rowGroupSize int, logger *slog.Logger) (int64, error) {
+	cfg := baseline.WriterConfig{
 		Compression:  compression,
 		RowGroupSize: rowGroupSize,
 		Metadata:     md,
-	})
-	if err != nil {
-		return 0, fmt.Errorf("create writer: %w", err)
+	}
+	var w rowWriter
+	if len(typed) > 0 {
+		enc, err := baseline.EncodePGTypedFor(t.PrimaryKey, typed)
+		if err != nil {
+			return 0, err
+		}
+		withTyped := make(map[string]string, len(md)+1)
+		for k, v := range md {
+			withTyped[k] = v
+		}
+		withTyped[baseline.MetaKeyPGTypedColumns] = enc
+		cfg.Metadata = withTyped
+		pw, err := baseline.NewPGWriter(outPath, t.Columns, typed, cfg)
+		if err != nil {
+			return 0, fmt.Errorf("create writer: %w", err)
+		}
+		w = pw
+	} else {
+		cols := make([]baseline.Column, len(t.Columns))
+		for i, name := range t.Columns {
+			cols[i] = baseline.Column{Name: name, RawText: true}
+		}
+		bw, err := baseline.NewWriter(outPath, cols, cfg)
+		if err != nil {
+			return 0, fmt.Errorf("create writer: %w", err)
+		}
+		w = bw
 	}
 	var closed bool
 	defer func() {
 		if !closed {
-			_ = w.Close()
+			// The file is removed: a writer that holds rows drops them
+			// rather than encode them first (baseline.PGWriter).
+			if a, ok := w.(interface{ Abort() }); ok {
+				a.Abort()
+			} else {
+				_ = w.Close()
+			}
 			if err := os.Remove(outPath); err != nil && !os.IsNotExist(err) {
 				logger.Warn("pgbaseline: failed to remove partial file", "path", outPath, "error", err)
 			}
 		}
 	}()
 
+	// A value a typed column cannot hold stops the writing, not the COPY:
+	// an error handed back to the COPY closes the connection, which holds
+	// the snapshot every other table is read in. The rest is read and
+	// dropped, and the caller writes the table again as text.
+	var notTyped *baseline.PGNotTypedError
 	sink := newCopyTextSink(len(t.Columns), func(values []string, nulls []bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return w.WriteRow(values, nulls)
+		if notTyped != nil {
+			return nil
+		}
+		err := w.WriteRow(values, nulls)
+		if errors.As(err, &notTyped) {
+			return nil
+		}
+		return err
 	})
 
 	// COPY (SELECT <explicit columns> ...) rather than COPY <table>:
@@ -722,6 +830,9 @@ func processTable(ctx context.Context, conn *pgx.Conn, t tableInfo, outputDir, t
 	// mismatch instead of a truncated baseline that looks complete.
 	if want := tag.RowsAffected(); want != sink.rows {
 		return sink.rows, fmt.Errorf("copy %s.%s: parsed %d rows but the server reported %d — COPY parser desync, refusing to publish a truncated baseline", t.Schema, t.Table, sink.rows, want)
+	}
+	if notTyped != nil {
+		return 0, copyNotTyped{column: notTyped.Column}
 	}
 
 	closed = true

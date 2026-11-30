@@ -189,6 +189,11 @@ type fakeSource struct {
 	hangDiscard bool
 	// realDSN, when set, is a real PostgreSQL the port forwards to.
 	realDSN string
+	// emptyRows, when set, answers a statement that names "manyempty" with
+	// that many rows of one NULL cell, then waits for emptyGate to close
+	// before it ends the answer.
+	emptyRows int
+	emptyGate chan struct{}
 	// conns are the connections it serves now (dropConns).
 	conns map[net.Conn]bool
 }
@@ -363,10 +368,12 @@ func (f *fakeSource) serve(c net.Conn) {
 				f.explains = append(f.explains, q)
 				f.mu.Unlock()
 				answer := `[{"Plan": {"Node Type": "Result", "Total Cost": 0.01, "Plan Rows": 1}}]`
+				// The longest key the statement holds: the most specific, the
+				// same one every time.
+				best := ""
 				for k, v := range f.plans {
-					if strings.Contains(q, k) {
-						answer = v
-						break
+					if strings.Contains(q, k) && len(k) > len(best) {
+						best, answer = k, v
 					}
 				}
 				if code, ok := strings.CutPrefix(answer, "error "); ok {
@@ -448,6 +455,21 @@ func (f *fakeSource) serve(c net.Conn) {
 					be.Send(rowShape)
 					row()
 					be.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22012", Message: "division by zero"})
+					break
+				}
+				if strings.Contains(q, "manyempty") && f.emptyRows > 0 {
+					be.Send(rowShape)
+					for range f.emptyRows {
+						be.Send(&pgproto3.DataRow{Values: [][]byte{nil}})
+					}
+					if be.Flush() != nil {
+						return
+					}
+					select {
+					case <-f.emptyGate:
+					case <-time.After(30 * time.Second):
+					}
+					be.Send(&pgproto3.CommandComplete{CommandTag: []byte(fmt.Sprintf("SELECT %d", f.emptyRows))})
 					break
 				}
 				if strings.Contains(q, "nosuch") {
@@ -549,6 +571,19 @@ type costLogin struct {
 	// the snapshot. needTails records what each statement asked.
 	tailsPending atomic.Bool
 	needTails    []bool
+	// olderThanSeen is a copy whose recent changes are older than an
+	// earlier answer of the copy on the connection (#3116): a statement
+	// asked not to read older ones (RunOptions.NoOlderTails) is refused
+	// before it runs, as the host's copy refuses it; any other is answered
+	// with the host's note that says so. noOlderTails records what each
+	// statement asked.
+	olderThanSeen atomic.Bool
+	noOlderTails  []bool
+	// olderKind, when set, is Binding.OlderKind.
+	olderKind func(note string) string
+	// fastLane records RunOptions.FastLane of each statement the copy was
+	// given (fastlane.go).
+	fastLane []bool
 	// keep, when set, is the port's pool of connections kept idle between
 	// statements (Forward.Park).
 	keep *keptSources
@@ -558,6 +593,37 @@ type costLogin struct {
 	sides *CostSides
 	// notCaptured, when set, is Binding.NotCaptured.
 	notCaptured func(context.Context) ([]TableNotCaptured, error)
+	// captureState, when set, is Binding.CaptureState (#3202).
+	captureState func(context.Context) (CaptureState, error)
+	// wideExec makes the copy answer an execution with two columns where
+	// its Describe (the statement inside dbtrail_describe) has one, so the
+	// port refuses the execution after the copy ran it (#3251).
+	wideExec bool
+	// shapes, when set, is Binding.SourceShapes (#3251).
+	shapes func(context.Context, []uint32) (map[uint32]SourceShape, error)
+	// joinStats, when set, is the server's Forward.JoinStats; joinNDV
+	// records RunOptions.JoinNDV of each statement the copy was given.
+	joinStats *JoinStats
+	joinRun   []joinRun
+	// orders, when set, is Binding.WrittenOrders; with retried the copy
+	// answers every statement it runs in its own join order after its retry
+	// in the order written (sqlsandbox.WrittenOrderRetryOK).
+	orders  *WrittenOrders
+	retried bool
+}
+
+// joinRun is one statement the copy was given, its RunOptions.JoinNDV and
+// KeepJoinOrder.
+type joinRun struct {
+	statement string
+	ndv       map[string]float64
+	keepOrder bool
+}
+
+func (l *costLogin) joinRuns() []joinRun {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]joinRun(nil), l.joinRun...)
 }
 
 // keptSources is a port's pool of connections kept idle by their clients, as
@@ -608,9 +674,15 @@ func (k *keptSources) parked() int {
 func (l *costLogin) run(_ context.Context, st string, opts RunOptions) (sqlsandbox.Result, error) {
 	l.mu.Lock()
 	l.needTails = append(l.needTails, opts.NeedTails)
+	l.noOlderTails = append(l.noOlderTails, opts.NoOlderTails)
+	l.fastLane = append(l.fastLane, opts.FastLane)
+	l.joinRun = append(l.joinRun, joinRun{st, opts.JoinNDV, opts.KeepJoinOrder})
 	l.mu.Unlock()
 	if opts.NeedTails && l.tailsPending.Load() {
 		return sqlsandbox.Result{}, &sqlsandbox.MayHaveChangedError{Reason: "fresh mode: the newest captured changes of public.t are not ready yet"}
+	}
+	if opts.NoOlderTails && l.olderThanSeen.Load() {
+		return sqlsandbox.Result{}, &sqlsandbox.MayHaveChangedError{Reason: "fresh mode: " + olderThanSeenReason}
 	}
 	l.runs.Add(1)
 	if l.copyErr != nil {
@@ -621,20 +693,30 @@ func (l *costLogin) run(_ context.Context, st string, opts RunOptions) (sqlsandb
 	l.mu.Lock()
 	l.heldAtCopy = append(l.heldAtCopy, l.held.Load())
 	l.mu.Unlock()
-	return sqlsandbox.Result{Columns: []sqlsandbox.Column{{Name: "n", Type: "INTEGER"}}, Rows: [][]any{{int32(7)}}}, nil
+	res := sqlsandbox.Result{Columns: []sqlsandbox.Column{{Name: "n", Type: "INTEGER"}}, Rows: [][]any{{int32(7)}}}
+	if l.wideExec && !strings.Contains(st, "dbtrail_describe") {
+		res = sqlsandbox.Result{Columns: []sqlsandbox.Column{{Name: "n", Type: "INTEGER"}, {Name: "m", Type: "INTEGER"}}, Rows: [][]any{{int32(7), int32(8)}}}
+	}
+	if l.olderThanSeen.Load() {
+		res.Note = olderThanSeenNote
+	}
+	if l.retried && !opts.KeepJoinOrder {
+		res.WrittenOrderRetry = sqlsandbox.WrittenOrderRetryOK
+	}
+	return res, nil
 }
 
 func (l *costLogin) login(_ context.Context, _, _ string, password *Password, _ func()) (*Binding, *Error) {
 	if !password.Matches([]string{portPassword}) {
 		return nil, &Error{Code: "28P01", Message: "no"}
 	}
-	b := &Binding{Run: l.run, Actor: "server:orders", Schema: "public", Routed: func(n RouteNote) {
+	b := &Binding{Run: l.run, Actor: "server:orders", Schema: "public", WrittenOrders: l.orders, Routed: func(n RouteNote) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.notes = append(l.notes, n)
 	}}
 	if l.src != nil {
-		b.Forward = &Forward{DSN: l.src.dsn(), Limit: 4, CaptureAccount: l.captureAccount, Cost: l.cost, Barred: l.barred, Sides: l.sides, Acquire: func(ctx context.Context) (func(), bool) {
+		b.Forward = &Forward{DSN: l.src.dsn(), Limit: 4, CaptureAccount: l.captureAccount, Cost: l.cost, Barred: l.barred, Sides: l.sides, JoinStats: l.joinStats, Acquire: func(ctx context.Context) (func(), bool) {
 			if l.refuse {
 				return nil, false
 			}
@@ -681,6 +763,9 @@ func (l *costLogin) login(_ context.Context, _, _ string, password *Password, _ 
 		b.CopyWait = l.wait
 	}
 	b.NotCaptured = l.notCaptured
+	b.CaptureState = l.captureState
+	b.SourceShapes = l.shapes
+	b.OlderKind = l.olderKind
 	return b, nil
 }
 
@@ -689,6 +774,14 @@ func (l *costLogin) lastNeedTails() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.needTails) > 0 && l.needTails[len(l.needTails)-1]
+}
+
+// lastNoOlderTails is whether the copy's last statement asked not to read
+// recent changes older than an earlier answer on its connection.
+func (l *costLogin) lastNoOlderTails() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.noOlderTails) > 0 && l.noOlderTails[len(l.noOlderTails)-1]
 }
 
 func (l *costLogin) last() RouteNote {
@@ -763,7 +856,8 @@ func TestRouteByCost_simple(t *testing.T) {
 		{"a plan refused for the moment", "SELECT count(*) FROM locked", costOutcome{"42", "", RouteSource, ReasonExplainFailed}, "EXPLAIN (FORMAT JSON) SELECT count(*) FROM locked"},
 		{"cancelled while its plan was asked for: not run anywhere", "SELECT count(*) FROM canceled", costOutcome{"", "57014", RouteSource, ReasonExplainFailed}, "EXPLAIN (FORMAT JSON) SELECT count(*) FROM canceled"},
 		// Asked of nothing: the screen sends it to the source already.
-		{"a veto", "SELECT now()", costOutcome{"42", "", RouteSource, ReasonVeto}, ""},
+		// Its plan is asked (heavy.go): cheap, the screen's veto stands.
+		{"a veto", "SELECT now()", costOutcome{"42", "", RouteSource, ReasonVeto}, "EXPLAIN (FORMAT JSON) SELECT now()"},
 		// EXPLAIN of the first would run the second on the source.
 		{"two statements", "SELECT sum(n) FROM big; SELECT sum(n) FROM big", costOutcome{"42", "", RouteSource, ReasonExplainFailed}, ""},
 	} {

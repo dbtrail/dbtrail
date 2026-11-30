@@ -938,6 +938,47 @@ The decision, in order, for every statement:
      `DECIMAL` as MySQL types it.
    - On the port without routing nothing changes: `TIMESTAMPDIFF` there is
      refused, with `date_diff` as the copy's way to count.
+
+   **An expensive statement goes to the copy even where it may answer
+   otherwise.** A statement sent as text (not prepared) that this step keeps
+   on MySQL only for how the copy computes a value has its plan asked for
+   too (step 5). When the plan is expensive, the copy answers it. The same
+   holds for the copy's own refusals of that kind, counted
+   `copy_columns_differ` before: a date, time or year column read another
+   way, a string written in the statement that is compared or sorted (a
+   column whose values turn out to hold more than plain ASCII still sends
+   the statement to MySQL, as before), `AVG`, `ROUND`, `LENGTH`, `DISTINCT`,
+   arithmetic on an `UNSIGNED` column, a `FLOAT` or `DOUBLE` printed with
+   fixed decimals, a date function. Such an answer can differ from MySQL's:
+   other decimals for a `/` or an `AVG`, another type for a column (a date
+   where MySQL answers a number, a `DOUBLE` where it answers a `DECIMAL`), text
+   sorted or compared by bytes instead of the column's collation (and, under
+   `LIMIT`, other rows), a `LIKE` that tells letter case apart, rows that tie
+   in another order, a `CONCAT` that skips a `NULL`, a `SUBSTRING`, `LEFT` or
+   `RIGHT` that cuts from the other end for a position or length of 0 or
+   less, other week numbers, duplicates a `UNION` removes by other rules. The port counts these as `heavy_on_copy`.
+
+   Decided as before, whatever the plan: a statement whose plan is cheap or
+   cannot be had (MySQL, counted as `veto`), a prepared statement, a
+   statement inside a transaction, one under a session time zone other than
+   UTC, and one with a construct the copy would read as another statement
+   or that needs the live server: a comment MySQL executes, a double-quoted
+   string, a backslash in a string, `||`, `^`, `--`, `#`, `$...$`, a word the
+   copy reserves, a variable, `USER()` and the other session functions,
+   `FOUND_ROWS`, the clock forms above, `RAND`, a locking read, `INTO`, the
+   system schemas, `WITH RECURSIVE`, JSON, `MATCH`, `REGEXP`, `SOUNDS LIKE`,
+   `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
+   `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
+   functions the copy is not sent as its own. So are the copy's refusals of
+   what it would read: a star or a `NATURAL JOIN` over a table whose columns
+   differ, a name it holds otherwise, a table that differs from another only
+   by letter case. A statement the copy fails on still goes to MySQL, and
+   the client never sees the copy's error. A prepared statement is left out
+   because a client may read the rows of each `EXECUTE` with the column
+   types its `PREPARE` was answered with, and a column the copy types
+   otherwise would then be read wrong. For MySQL's own answer to an
+   expensive statement, send it inside a transaction (`BEGIN; ...;
+   COMMIT;`) or as a prepared statement.
 4. The one shape that needs no plan: `SELECT <columns> FROM <one table>
    LIMIT <at most 1,000 rows, offset included>` with nothing else (no
    `WHERE`, join, `ORDER BY`, `GROUP BY`, subquery or function call):
@@ -1422,7 +1463,20 @@ the statement with it, as in fast mode; the answer's lag (`data_as_of`,
 server's lag limit (`max_behind_source_seconds`) decides as always. A table
 cannot have a tail when:
 
-- its primary key is not made of integers;
+- a column of its primary key is not an integer, `DECIMAL`, `DATE`,
+  `DATETIME`, `BINARY` or `VARBINARY`. A text key, under any collation, has
+  no tail: the copy compares text without MySQL's collation, so a key could
+  match another row. A `TIMESTAMP` key has none: the snapshot does not
+  record the time zone its dump was read in, so its keys cannot be proven
+  to be the instants the binary log carries. Neither has a `DECIMAL ...
+  ZEROFILL` key, which a dump prints padded with zeros;
+- a change since its snapshot has a key value the copy may store another
+  way, until a snapshot newer than that change: a `BINARY(n)` value that
+  ends in 0x00 bytes (MySQL pads it, the binary log does not carry the
+  padding), an empty binary value, a binary value whose text starts with
+  `0x` or `0X`, a zero date, a `DECIMAL` minus zero or one with another
+  number of decimals than the column's, or a key its row does not spell the
+  way capture stored it;
 - its definition changed since its snapshot, capture lost events since, or
   the source server changed;
 - capture does not record it, `bintrail index` also wrote the index, or the
@@ -1493,6 +1547,22 @@ a second, capture's saved position reached the source's within 200 ms for
 complete transactions wait before they are written (`BINTRAIL_COMMIT_WITHIN`),
 so a statement there often runs out of a 200 ms wait. Not yet per server
 (environment only). PostgreSQL sources do not wait.
+
+**During an update of the recent changes, a statement does not wait, and may
+answer from the version before that update, with no notice.** That is usually
+seconds behind, and a minute or more in a long update. With
+`BINTRAIL_SQL_FRESH_WAIT` on, a statement the wait applies to first waits for
+the running update, for at most half of the statement's time limit (30 of 60
+seconds by default), and only then for the source. A write captured before
+that update began is read; a write made during it needs the next update to
+finish within the wait, or the statement answers from the version before it.
+A table with no version yet
+(the first statement on it, the first after a new snapshot) waits for the
+running update under the same limit, with the switch on or off; past it the
+statement goes on: under routing MySQL answers, and on a connection that does
+not route the copy answers from the snapshot with a warning. While the index
+holds no captured change at all, the first change can be missing from
+statements that run during the update that brings it.
 
 Two budgets bound the tails, because they live in the router's memory:
 
@@ -1673,6 +1743,59 @@ What this is and is not:
   be read (a prepared statement whose placeholder sits inside the right side
   of the join), the copy refuses the statement and MySQL answers it. MySQL
   always gets the statement as the client wrote it.
+  **The join order of a list of tables, picked before it runs.** A routed
+  statement with no `STRAIGHT_JOIN` anywhere (as a join or as `SELECT
+  STRAIGHT_JOIN`; one in a comment, a string or a name does not count)
+  whose `FROM` is a list of tables
+  separated by commas (`FROM a, b, c`, every condition in `WHERE`) does not
+  get the copy's own join order. When the order written is connected
+  already (each table has a condition with one of the tables before it), it
+  runs in that order, with the copy's join reordering off. Otherwise the
+  copy writes it again with the largest table first and, each time, the
+  smallest table a condition joins to those already placed, and runs that.
+  The new text must parse back to the same statement and give the same
+  columns; it is the copy's alone, and the client, MySQL and the audit
+  record keep the statement as written. Anything else (one table, an
+  explicit `JOIN`, a subquery in `FROM`, `WITH`, an `OR` at the top of
+  `WHERE`, `*`, `COLUMNS(...)`, a column the copy cannot place in exactly
+  one table) is planned as any other statement. The copy's planner, which
+  reads the tables through views, picked orders for CH-benCHmark Q5, Q8 and
+  Q21 that ran out of memory, and MySQL then answered them later than it
+  would have alone; picked this way they answered in 2.9 s, 0.67 s and
+  1.8 s on a copy of 100 warehouses, every answer the same, and no other
+  report of the 22 was more than 1.6 times slower. A statement whose order
+  written is connected but slow can take longer than in the copy's own
+  order; a statement that runs out of memory in the order picked is not
+  run again in another one, and MySQL answers it as before. A statement
+  with `STRAIGHT_JOIN` keeps the order written where the copy can keep it
+  (above) and is planned as any other where it cannot, never reordered.
+  `/status` counts, per server under `join_orders`, the copy's answers the
+  client got this way (an answer the port threw away and sent to MySQL is
+  not one): `written`, `connected`, and `failed` when picking the order
+  failed on an error, which is also logged as a warning, and the statement
+  ran in the copy's own order. The port without routing plans every
+  statement as before.
+  **The filter an `OR` implies, added beside it.** When a routed statement's
+  `WHERE`, or the `ON` of an inner join, holds an `OR` whose every branch
+  says `col = literal` or `col IN (literals)` among its conditions, the copy
+  runs it with `col IN (every one of those literals)` added in `AND`, so it
+  can filter the table as it reads it. CH-benCHmark Q19 says
+  `ol_w_id IN (...)` in each of its three branches; with
+  `ol_w_id IN (1, 2, 3, 4, 5)` added it went from 1.07 s to 0.42 s on a
+  copy of 100 warehouses, with the same answer. The filter is implied by
+  the `OR`, so no row changes; and `IN` compares text exactly as `=` does on
+  the copy (case folded, a `_bin` column by its bytes, a trailing space
+  counted). It is left out when a branch does not restrict that column,
+  when the column is written differently in two branches (`ol_w_id` and
+  `order_line.ol_w_id`), when the column is a select item's alias, when a
+  value is a placeholder, `NULL`, a subquery, a cast or an expression, when
+  the literals are of two types or are numbers against a text column, and for
+  `NOT IN`, `<>`, `IS NULL`, an `OR` under `NOT`, in the select list, in a
+  `CASE`, in `HAVING`, and in the `ON` of an outer join. Each subquery, `WITH`
+  and part of a `UNION` is read on its own. The router decides with the
+  statement as written; only the text the copy runs changes, never what
+  MySQL, the client or the audit record see. If a step of the rewrite
+  fails, the statement runs as it is and the log says so in a warning.
   **LIKE without case, a switch per server, off by default.** MySQL
   compares `LIKE` without case under its default collations; the copy
   compares it with case, so `name LIKE 'pr%'` finds "PRODUCT" on one and
@@ -2621,14 +2744,151 @@ What this is and is not:
     reason a client that asks for such a character set when it connects
     does not get it on a read-only port: its session stays under
     `utf8mb4_0900_ai_ci`, and the log says so.
+  - **The session on your MySQL is read-only too.** On a read-only port
+    every connection the router opens to the source starts with `SET
+    SESSION TRANSACTION READ ONLY`, before anything of the client's. From
+    then on MySQL itself refuses a write, with its own error 1792, whatever
+    the statement's text was. What would take that back never reaches the
+    source, and the port answers it as a MySQL server running with
+    `read_only=ON` answers an ordinary account: `SET SESSION TRANSACTION READ
+    WRITE`, `SET TRANSACTION READ WRITE` and a `SET` of
+    `transaction_read_only` (`tx_read_only`) get OK from the port, with no
+    error, and writes stay refused; `START TRANSACTION READ WRITE` gets
+    error 1290. So a driver or a pool that switches a connection back from
+    read-only (a Java application does it after each read-only transaction)
+    works as before. Two things to know: `SELECT
+    @@session.transaction_read_only` on the port answers 1 even after such a
+    `SET`, because that is what the session on the source is; and those `SET`
+    statements are answered only as plain statements, alone or in a list of
+    unquoted settings (as a prepared statement, or in a `SET` that also holds
+    quoted text, they are refused with error 1290). If the source refuses
+    the first statement, the connection to it is not opened, the client
+    gets the error rather than a session that is not protected, and the
+    router's log says why.
   - **What it cannot see.** The check reads the statement's text. A
     `SELECT` that calls a stored function, or reads a view built on one,
-    looks like a read and is forwarded; if the function writes, MySQL runs
-    it. The mode screens by statement class; the grants of the account the
+    looks like a read and is forwarded; if the function writes, MySQL
+    refuses it (error 1792), because the session is read-only there. A
+    read-only transaction still lets a function do what is not a write to
+    a table: take a named lock, sleep, or write to the session's own
+    temporary tables. The grants of the account the
     port forwards with are what bounds the rest, which is what the
     forwarding account above is for. Refusals are counted as
     `route="refused"`, `reason="read_only"`, and the **Connect a SQL
     client** panel says which mode the port is in.
+- **Replication statements never reach your MySQL.** `CHANGE REPLICATION
+  SOURCE TO` / `CHANGE MASTER TO`, `CHANGE REPLICATION FILTER`, `START` and
+  `STOP REPLICA` / `SLAVE` and `RESET REPLICA` / `SLAVE` are answered by the
+  port itself, with MySQL's error 1227 ("you need (at least one of) the
+  SUPER or REPLICATION_SLAVE_ADMIN privilege(s)"), on every connection and
+  whether the port is read-only or not. Before, with `--route-read-only=false`
+  they were forwarded to the source as written, password included. The rule
+  is conservative: a statement is refused when its words (`CHANGE MASTER`,
+  `CHANGE REPLICATION`, `START` / `STOP` / `RESET` followed by `REPLICA`,
+  `SLAVE`, `REPLICATION` or `GROUP_REPLICATION`) appear anywhere in it: after a
+  label, inside a compound statement or a `SET STATEMENT ... FOR`, inside an
+  executable comment, in any statement of a multi-statement packet, and
+  inside a quoted value, read as MySQL builds it (`'CHANGE ' 'MASTER TO ...'`,
+  hex and bit literals, UTF-16). So a row's text that holds those words
+  (`INSERT ... VALUES ('remember to stop slave first')`) is refused too, with
+  an error that says why; send such a statement to your MySQL directly.
+  `SHOW REPLICA STATUS` changes nothing and is forwarded as before. With
+  `--route-read-only=false` the port also refuses, with error 1235, what it
+  cannot read: a `PREPARE ... FROM @variable` or from an expression, MariaDB's
+  `EXECUTE IMMEDIATE` of anything but a literal, and MariaDB's compound
+  statements (`BEGIN NOT ATOMIC`, `IF`, `CASE`, `LOOP`, `REPEAT`, `WHILE`,
+  `FOR`). With the read-only screen on, every `PREPARE`, `EXECUTE` and
+  compound statement is refused already (1290).
+  **This screen reads text; it is not the guard.** A stored routine that
+  runs a replication statement, or SQL built in pieces it cannot follow, is
+  outside what any text screen sees. The guard is the forwarding account:
+  give it no `REPLICATION_SLAVE_ADMIN`, no `SUPER` and no `ALL PRIVILEGES`.
+  The web interface reads what that account holds, as `SHOW GRANTS` says
+  (`GET /api/servers/{id}/route-grants`, where `SUPER` and
+  `REPLICATION_SLAVE_ADMIN` are listed under `other`).
+- **The web console's login on the port** (replication statements). With
+  `--console-url` (`BINTRAIL_ROUTER_CONSOLE_URL`) set, the router takes one
+  more login: the web console's own username and password. It checks the
+  password with the web interface's login (`POST /api/auth/login`), keeps the
+  session it opens for as long as the MySQL connection lives, and keeps no
+  password. That login works **over TLS only**, through
+  `caching_sha2_password`; the port always offers TLS, and `mysql` uses it by
+  default; give a driver its TLS option, and have every client check the
+  port's certificate (see "TLS on the port": `bintrail-console port cert` and
+  `--ssl-mode=VERIFY_CA`): without that check, whoever sits in the middle
+  could read the console's password. Without TLS it gets the same error 1045
+  as a wrong password (the router's log says it was refused for not using TLS),
+  so the answer does not tell the console's username apart.
+  Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
+  mysql-connector-python and the Go driver. The connection is bound to no
+  server and answers replication statements only (in this version it runs
+  `SHOW REPLICA STATUS`, below; every other replication statement it reads
+  answers error 1235: running them comes next); anything else gets 1227.
+  Five failed logins from one address within
+  a minute block that address for the rest of the minute, on top of the web
+  interface's own limit; past 30 failures from every address together, each
+  login waits a little longer before it is checked (up to 3 seconds), and is
+  never refused for it, so nobody can keep the real admin out from addresses
+  of their own. A server cannot be named like the console login, and
+  a username that also names a server (a hand-edited file) turns this login
+  off, with a line in the router's log. Since the router sends the password
+  to the web interface, give an address on the same machine, a private
+  network (the Docker stack's) or https.
+  **What changes while the MySQL port is turned off:** before, nothing
+  listened on the port and no login opened it, the access token included.
+  With `--console-url` set, the router listens while the port is off too, and
+  takes the web console's login alone, over TLS, for replication statements
+  alone. Every other username goes down the same path and gets the same
+  error 1045 as a wrong password, after about the same time, so the console's
+  username cannot be found by trying names. Without
+  `--console-url`, nothing changes: the port is closed while it is off.
+- **`SHOW REPLICA STATUS` on the web console's login.** It answers one row
+  per MySQL or MariaDB source DBTrail records, with the columns a replica
+  answers with, in MySQL's order and with its types, so a tool reads them by
+  name or by position:
+  - `SHOW REPLICA STATUS` with MySQL 8.0.22+'s names (`Source_*`,
+    `Replica_*`), the same 60 columns MySQL 8.0 and 8.4 send;
+  - `SHOW SLAVE STATUS` with the old names (`Master_*`, `Slave_*`), as
+    MySQL 8.0 answers it;
+  - `SHOW SLAVE 'name' STATUS` (MariaDB's syntax) with MariaDB's 54 columns,
+    and `SHOW ALL SLAVES STATUS` with its 62, the connection's name first.
+
+  The channel is the server's name in DBTrail, compared ignoring case as
+  MySQL compares channels; `Channel_Name` shows it as it is saved. With no
+  channel (or `FOR CHANNEL ''`) every source is listed, none when there is
+  none; a channel that names none gets MySQL's 3074 (`Replica channel 'x'
+  does not exist.`), or MariaDB's 1617 for MariaDB's syntax; a PostgreSQL
+  source is never listed, and naming one gets 1235. The router asks the web
+  interface (with the login's session) for the sources and what capture is
+  doing, and reads each source's saved position from its index itself:
+  - `Replica_IO_Running` is `Yes` while capture reads the source,
+    `Connecting` while it starts or waits to connect again, `No` when it is
+    stopped or gave up; `Replica_SQL_Running` is `Yes` whenever capture is
+    not stopped (DBTrail reads and records in one step).
+  - `Seconds_Behind_Source` is `NULL` unless capture reads the source; then
+    0 when it was caught up within the last minute, else how old the newest
+    recorded change is.
+  - `Source_Log_File` / `Read_Source_Log_Pos` (and `Exec_Source_Log_Pos`,
+    the same) are the saved position, `Retrieved_Gtid_Set` /
+    `Executed_Gtid_Set` the saved GTID set in GTID mode, `Auto_Position` 1
+    then; `Source_UUID` and `Source_Server_Id` the source's, when the index
+    knows them.
+  - `Last_IO_Errno` / `Last_IO_Error` (and `Last_Errno` / `Last_Error`) say
+    capture's error, a loss of events, or why a part of the row could not
+    be read (its index does not answer), as error 1593; one source's
+    trouble never fails the whole statement.
+  - `Replicate_Do_DB` is the schemas the source records, when only some.
+  - The TLS columns come from the source's `ssl_mode`, `ssl_ca`, `ssl_cert`
+    and `ssl_key`: `Source_SSL_Allowed` is `Yes` for `required`,
+    `verify-ca` and `verify-identity`, `Source_SSL_Verify_Server_Cert` `Yes`
+    for `verify-identity`.
+  - `Connect_Retry` is 15, the first wait before capture connects again (it
+    doubles from there up to 5 minutes); `Source_Retry_Count` 0: capture
+    counts no attempts, and gives up after 6 hours of failing.
+    There is no relay log, so its columns are empty or 0.
+
+  No column holds a password. On a connection opened with a server's name
+  the statement goes to that server's MySQL, as before.
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects
@@ -2903,6 +3163,22 @@ as the router applies it:
 - **The line is long.** Up to 4,096 statements may wait at once. One more
   gets error 1040 without waiting (`copy_queue_full`), or error 1203 on a
   connection that is not routed.
+- **How many clients connect.** At most 256 clients are connected to the
+  router at once. One more is refused before it logs in with MySQL error
+  1040, "Too many connections", the answer a MySQL server gives at its
+  `max_connections`, which drivers and pools know. The router's log says
+  so at most once every 10 seconds, with how many were refused. Change the
+  number with `--max-connections` (`BINTRAIL_ROUTER_MAX_CONNECTIONS`, 1 to
+  1024; in the Docker stack, a line under the `router` service's
+  `environment:`). A pool in front of the router (ProxySQL, an application's
+  own) should be given a maximum at or under this number.
+- **30 seconds to log in.** A client that connects and does not finish
+  logging in within 30 seconds is disconnected. When the port is full and
+  a new client arrives, the connection that has gone longest without
+  logging in is closed to make room, if it has gone more than one second;
+  a client that logged in is never closed for this. This is not a firewall: the port
+  forwards statements to your MySQL, so keep it on `127.0.0.1` or on a
+  network only your applications reach.
 - **What else ends a wait.** The client disconnecting: the statement leaves
   the line at once and nothing runs, on the copy or on MySQL (`cancelled`
   in the counter). The router stopping does the same.
@@ -2954,7 +3230,11 @@ The router does the counting, so the numbers are read from the router:
   `bintrail_read_routing_decisions_total{server, route, reason}`. `server`
   is the registry id, `route` is `copy`, `mysql` or `refused` (a statement
   nobody ran), and `reason` is one of
-  a closed set: `expensive_plan` (the copy answered), `cheap_plan`, `bounded_limit` (a small `LIMIT` MySQL answers
+  a closed set: `expensive_plan` (the copy answered), `heavy_on_copy` (the
+  copy answered an expensive statement sent as text that a veto, or one of
+  the copy's own refusals, would have kept on MySQL for how the copy
+  computes, sorts or prints a value: its answer may differ from MySQL's),
+  `cheap_plan`, `bounded_limit` (a small `LIMIT` MySQL answers
   without reading past it), `result_over_row_cap` (an expensive plan whose
   result is estimated above the copy's row cap while the router's temporary
   directory has no room for a result file: MySQL answered, and the copy was
@@ -3245,19 +3525,24 @@ Why it is a process of its own:
 - **A statement that runs out of memory cannot take capture with it.** It is
   another process, under its own ceiling.
 - **It sizes itself.** How many statements run on the copy at once is worked
-  out from the cores and the memory the router may use: one worker per two
-  cores or per statement's memory, whichever is fewer, and the cores are
-  divided among the workers. Nothing has to be set by hand. Give the service its own
+  out from the vCPUs and the memory the router may use: one worker per two
+  vCPUs or per statement's memory, whichever is fewer, and the vCPUs are
+  divided among the workers, at least 2 threads each. The vCPUs are what the
+  Go runtime counts for the process, so on Intel, where 2 vCPUs are one core,
+  that is one worker per core
+  ([capacity.md](capacity.md#threads-and-cpu-priority)). Nothing has to be set by hand. Give the service its own
   ceilings (`cpus` and `mem_limit` in Docker, `CPUQuota=` and `MemoryMax=`
-  under systemd) and it uses all of them. With none it takes half of the
-  machine, since capture uses the machine too. The numbers and where they
+  under systemd) and it uses all of them. With none it plans with half of the
+  machine's memory, since capture uses the machine too. It uses every vCPU
+  when it runs below capture's CPU priority, as the Docker stack and the
+  packages set it, and half of them otherwise. The numbers and where they
   came from are printed when it starts.
 - **Or you say how many.** `--concurrency 16` (`BINTRAIL_ROUTER_CONCURRENCY`,
   `ROUTER_CONCURRENCY` in the Docker stack's `.env`) sets how many statements
   run on the copy at once, from 1 to 64, the way `innodb_thread_concurrency`
   does on a MySQL server. The number is taken as said. Above one per two
-  cores each statement runs with fewer threads, down to one, so more run
-  at once and each is slower; above the number of cores they take turns. Each statement keeps its own memory (2 GB by default, plus a
+  vCPUs each statement runs with fewer threads, down to one, so more run
+  at once and each is slower; above the number of vCPUs they take turns. Each statement keeps its own memory (2 GB by default, plus a
   quarter), so the startup lines print a `WARNING` with the sum when the
   number can ask for more memory than the router may use: lower the number,
   or the memory each may use. Two more things grow with the number. The temporary disk a
@@ -3536,6 +3821,7 @@ one environment file serves both processes.
 |---|---|---|---|
 | `--listen` | `BINTRAIL_ROUTER_LISTEN` | `127.0.0.1:3309` | Where the MySQL port listens |
 | `--metrics-addr` | `BINTRAIL_ROUTER_METRICS_ADDR` | none | Where `/metrics` and `/status` are served |
+| `--console-url` | `BINTRAIL_ROUTER_CONSOLE_URL` | none (`http://bintrail:8090` in the Docker stack) | The web interface's address. Given it, the web console's login may log in to the port, over TLS, to run replication statements, also while the port is off. See "The web console's login on the port" above |
 | `--token` | `BINTRAIL_CONSOLE_TOKEN` | none | The access token, one more password for the port. It does not open the port |
 | `--servers-file` | `BINTRAIL_CONSOLE_SERVERS` | `~/.config/bintrail/console-servers.yaml` | The servers file the web interface manages. Read, never written |
 | `--route-read-only` | `BINTRAIL_CONSOLE_ROUTE_READ_ONLY` | on | Refuse every statement that is not a read. `--route-read-only=false` or `BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0` forwards writes |
@@ -3569,12 +3855,57 @@ address at it.
 #### TLS on the port
 
 **What a client gets with nothing set.** The port offers TLS to every client
-that asks for it, with a certificate the router makes up when it starts. The
-`mysql` client asks by default (`--ssl-mode=PREFERRED`), so its rows travel
-encrypted, and `--ssl-mode=REQUIRED` connects too. What no client can do is
-verify that certificate: `--ssl-mode=VERIFY_CA` and `VERIFY_IDENTITY` are
-refused, so a client cannot tell the port from something in the middle that
-impersonates it.
+that asks for it. With no certificate of yours, it serves the one DBTrail made
+for it: the capture service makes it once, keeps it beside the port's settings
+(`console-mysql-port-cert.pem` and its key, both readable by the service's
+account only), and the router serves it, so it stays the same across
+restarts. The router's startup lines, `bintrail-console port status` and the
+**Connect a SQL client** panel give its SHA-256 fingerprint.
+
+**Have your client check it.** A client that does not check the certificate is
+encrypted, but cannot tell the port from something in the middle that
+impersonates it, and that something could read every password the client
+sends, the web console's own login included. Get the file once (it is public;
+its key never leaves the service):
+
+```sh
+bintrail-console port cert > dbtrail-port.pem     # with Docker Compose: ./dbtrail port cert > dbtrail-port.pem
+```
+
+and give it to the client as the CA to check the port against:
+
+```sh
+mysql   -h 127.0.0.1 -P 3309 -u shop -p --ssl-mode=VERIFY_CA --ssl-ca=dbtrail-port.pem
+mariadb -h 127.0.0.1 -P 3309 -u shop -p --ssl-ca=dbtrail-port.pem --ssl-verify-server-cert
+```
+
+```python
+import pymysql
+conn = pymysql.connect(host="127.0.0.1", port=3309, user="shop", password="...",
+                       ssl={"ca": "dbtrail-port.pem"})
+```
+
+```go
+pool := x509.NewCertPool()
+pem, _ := os.ReadFile("dbtrail-port.pem")
+pool.AppendCertsFromPEM(pem)
+mysql.RegisterTLSConfig("dbtrail", &tls.Config{RootCAs: pool})
+db, _ := sql.Open("mysql", "shop:...(127.0.0.1:3309)/?tls=dbtrail")
+```
+
+The certificate names `localhost`, `127.0.0.1`, `::1` and the name of the
+machine (or container) the capture service runs on. `VERIFY_CA` checks that
+the certificate is this one and not the name, so it works from any address;
+a client that also checks the name (`--ssl-verify-server-cert` in `mariadb`,
+PyMySQL and Go given a CA) works on those names, and for any other address
+needs a certificate of your own that names it (below). Without the file, a
+client can still compare the fingerprint the server shows it with the one
+above. Clients that do not check (`--ssl-mode=REQUIRED`, `PREFERRED`) stay
+encrypted, and that is all.
+
+A router older than this version, or one whose capture service could not
+write the files, makes a certificate up at every start, as before: no client
+can check it, and its startup lines say so.
 
 **A certificate of your own.** Start the router with a certificate and its
 key, both PEM files:

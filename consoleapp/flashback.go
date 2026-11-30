@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	// The port resolves SET time_zone names (#2035). Embedded here, in the
 	// package every console binary is built from, so a host with no zoneinfo
@@ -95,10 +96,20 @@ type flashbackConfig struct {
 	// encryption (#2636). nil: the one go-mysql makes up at start, which no
 	// client can verify (shim.NewMySQLServer).
 	TLS *shim.PortTLS
+	// MaxConns is how many clients may be connected at once (#3162); one
+	// more is refused with error 1040 before the handshake, as a MySQL
+	// server at its max_connections does. 0 = no limit. The router sets it
+	// (--max-connections): applications connect to it. The port inside
+	// watch leaves it at 0.
+	MaxConns int
 	// ResultBudget bounds the SQL-on-the-copy results the port holds while
 	// it sends them (#2241). nil = withDefaults makes one of
 	// defaultFlashbackResultBudget; a test passes its own to read it.
 	ResultBudget *shim.ResultBudget
+	// Admin lets the web console's login log in, over TLS, to run the
+	// replication statements (#3257), even while the port is turned off.
+	// nil: no such login (the router was not told where the console is).
+	Admin *adminLogin
 }
 
 const (
@@ -111,6 +122,14 @@ const (
 	// connections, is what a burst of clients reading large results costs.
 	defaultFlashbackResultBudget = 256 << 20
 )
+
+// flashbackLoginTimeout is how long a client has, from connecting, to finish
+// the handshake and log in (#3162); past it the connection is closed. The
+// PostgreSQL port gives the same 30 seconds. A client that connects and
+// sends nothing would otherwise hold a connection, and one of the places
+// MaxConns counts, for as long as it liked. A variable so a test can shorten
+// it.
+var flashbackLoginTimeout = 30 * time.Second
 
 // withDefaults resolves the zero-value fields to their production defaults.
 // QueryTimeout is the load-bearing one: 0 means "unbounded", and a client
@@ -157,7 +176,7 @@ func (c flashbackConfig) withDefaults() flashbackConfig {
 // Blocks until ctx is cancelled (which closes ln and drains in-flight
 // connections) or ln fails unrecoverably.
 func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, cfg flashbackConfig) error {
-	if len(srv.FlashbackPasswords()) == 0 {
+	if len(srv.FlashbackPasswords()) == 0 && !cfg.Admin.ready() {
 		// The UI-managed MCP token (#1052) is deliberately NOT accepted here:
 		// only its SHA-256 is stored, which cannot drive mysql_native_password
 		// authentication. This port needs a password it can read: the STATIC
@@ -174,7 +193,11 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 	if cfg.TLS != nil {
 		cert = cfg.TLS.Config
 	}
-	mysrv, err := shim.NewMySQLServerWithTLS(cfg.AuthMethod, cert)
+	var adminAuth *shim.AdminAuth
+	if cfg.Admin != nil {
+		adminAuth = cfg.Admin.auth
+	}
+	mysrv, err := shim.NewMySQLServerWithAdmin(cfg.AuthMethod, cert, adminAuth)
 	if err != nil {
 		// ln is already bound by the caller; close it so a construction failure
 		// (an unsupported auth method) doesn't leak the listener nor leave the
@@ -187,7 +210,7 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 	gate := shim.NewGate(cfg.MaxFullTable)
 	// The credential must advertise the same plugin mysrv was built with —
 	// go-mysql auth-switches the client to the credential's plugin on mismatch.
-	creds := flashbackCreds{srv: srv, authMethod: cfg.AuthMethod}
+	creds := flashbackCreds{srv: srv, authMethod: cfg.AuthMethod, admin: cfg.Admin}
 	logger := slog.Default()
 
 	// Close the listener when the daemon context ends so Accept unblocks and
@@ -197,12 +220,22 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 		_ = ln.Close()
 	}()
 
-	// No per-connection cap (the standalone shim's --max-connections has no
-	// equivalent here): this is a loopback-default, token-gated operator port,
-	// and the shared FullTableGate already bounds the memory-heavy queries.
+	// cfg.MaxConns bounds the clients connected at once, the way the
+	// standalone shim's --max-connections does (#3162): a place is taken
+	// here, before the goroutine starts, and given back when the connection
+	// ends however it ends, so a refused connection costs neither.
+	// A full port makes room for a new client by closing a connection that
+	// has not logged in (preLoginSet.evictOne), never one that has.
+	var connSem chan struct{}
+	var pre *preLoginSet
+	if cfg.MaxConns > 0 {
+		connSem = make(chan struct{}, cfg.MaxConns)
+		pre = newPreLoginSet()
+	}
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
+	refusedLog := refusalLog{every: flashbackRefusedLogEvery}
 	var backoff time.Duration
 	for {
 		conn, err := ln.Accept()
@@ -220,11 +253,88 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 			continue
 		}
 		backoff = 0
+		if connSem != nil {
+			if !takeFlashbackPlace(connSem, pre, logger) {
+				// Not a line per refusal: a burst of them would fill the log.
+				if n, say := refusedLog.refused(time.Now()); say {
+					logger.Warn("flashback connections refused: the connection limit is reached",
+						"refused_since_last_line", n, "last_remote", conn.RemoteAddr(), "max_connections", cfg.MaxConns)
+				}
+				shim.RefuseTooManyConnections(conn)
+				_ = conn.Close()
+				continue
+			}
+			conn = pre.add(conn, time.Now())
+		}
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
+			if p, ok := c.(*preLoginConn); ok {
+				// The place first, then the word that it is back: the
+				// accept loop takes it only after this goroutine is done
+				// with the connection.
+				defer func() {
+					<-connSem
+					pre.ended(p)
+				}()
+			}
 			handleFlashbackConn(ctx, srv, c, mysrv, creds, gate, cfg, logger)
 		}(conn)
+	}
+}
+
+// flashbackRefusedLogEvery is the least time between two log lines about
+// connections refused for the limit.
+const flashbackRefusedLogEvery = 10 * time.Second
+
+// refusalLog counts refused connections and says when to log them: the
+// first at once, then at most one line per every, each with how many were
+// refused since the line before. The accept loop alone uses it.
+type refusalLog struct {
+	every time.Duration
+	last  time.Time
+	n     int
+}
+
+func (r *refusalLog) refused(now time.Time) (n int, say bool) {
+	r.n++
+	if !r.last.IsZero() && now.Sub(r.last) < r.every {
+		return 0, false
+	}
+	n, r.n, r.last = r.n, 0, now
+	return n, true
+}
+
+// takeFlashbackPlace takes one of the port's places for a new client. When
+// none is free it closes a connection that has not logged in, if there is
+// one to close (preLoginSet.evictOne), and takes the place only once that
+// connection's goroutine has ended and given it back: the closed one does
+// no more work, and no place is counted twice. Called from the accept loop
+// alone, so nothing else can take the place in between. False: the port is
+// full of clients that logged in, or of ones that connected a moment ago.
+func takeFlashbackPlace(sem chan struct{}, pre *preLoginSet, logger *slog.Logger) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+	}
+	closed := pre.evictOne(time.Now())
+	if closed == nil {
+		return false
+	}
+	logger.Debug("flashback connection closed to make room: it had not logged in", "remote", closed.RemoteAddr(), "connected_for", time.Since(closed.since))
+	wait := time.NewTimer(flashbackEvictWait)
+	defer wait.Stop()
+	select {
+	case <-closed.gone:
+	case <-wait.C:
+		return false
+	}
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -236,7 +346,7 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 // reveals the target. Commands are dispatched sequentially in this goroutine
 // strictly after that, so no synchronisation is needed.
 func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, mysrv *server.Server, creds server.AuthenticationHandler, gate *shim.Gate, cfg flashbackConfig, logger *slog.Logger) {
-	proxy := &routingHandler{}
+	proxy := &routingHandler{replication: replicationGate{readOnly: cfg.RouteReadOnly}}
 	// The first defer, so the last to run: by then this connection's own
 	// defers have closed the client's socket, dropped the upstream connection
 	// and given back its slot, as they do when it ends any other way.
@@ -266,16 +376,63 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 	// (console.Server.LoginEpoch).
 	loginEpoch := srv.LoginEpoch()
 	cc := &connCreds{AuthenticationHandler: creds}
+	// A client has flashbackLoginTimeout to log in (#3162): the socket is
+	// closed under a handshake that takes longer, which fails it below.
+	var loginTimedOut atomic.Bool
+	loginTimer := time.AfterFunc(flashbackLoginTimeout, func() {
+		loginTimedOut.Store(true)
+		_ = c.Close()
+	})
 	// shim.NewConn: the handshake announces autocommit (#2110).
 	mysqlConn, err := shim.NewConn(wc, mysrv, cc, proxy)
+	loginTimer.Stop()
+	if p, ok := c.(*preLoginConn); ok && err == nil && !p.loggedIn() {
+		// Closed to make room at the moment its login finished: not served.
+		return
+	}
 	if err != nil {
 		level := slog.LevelWarn
+		if p, ok := c.(*preLoginConn); ok && p.evicted() {
+			// Closed to make room: said where it was closed.
+			return
+		}
+		if loginTimedOut.Load() {
+			// One line per connection that stalls: not a WARN each, which a
+			// client that opens many would fill the log with.
+			logger.Debug("flashback connection closed: the client did not log in in time", "timeout", flashbackLoginTimeout, "remote", c.RemoteAddr())
+			return
+		}
 		if isFlashbackProbe(err) {
 			// Bare TCP probes (health checks, port scanners) close before the
 			// handshake completes; don't log those at WARN.
 			level = slog.LevelDebug
 		}
 		logger.Log(context.Background(), level, "flashback handshake failed", "err", err, "remote", c.RemoteAddr())
+		return
+	}
+
+	// The web console's login (#3257): bound to no server, its console
+	// session closed when the connection ends.
+	if cfg.Admin != nil {
+		if t, ok := cfg.Admin.auth.Take(mysqlConn); ok {
+			s, _ := t.(*adminSession)
+			defer cfg.Admin.logout(s)
+			proxy.admin, proxy.adminVia = s, cfg.Admin
+			proxy.user, proxy.loginServer = mysqlConn.GetUser(), console.AdminLoginKey
+			session := shim.NewSession(mysqlConn, proxy)
+			for {
+				if err := session.HandleCommand(); err != nil {
+					if !errors.Is(err, net.ErrClosed) {
+						logger.Debug("flashback admin connection ended", "err", err, "remote", c.RemoteAddr(), "user", proxy.user)
+					}
+					return
+				}
+			}
+		}
+	}
+	if cc.loginServer == console.AdminLoginKey {
+		// The admin credential with no login checked behind it: not served.
+		logger.Warn("flashback: a connection with the web console's username logged in without its check; closed", "remote", c.RemoteAddr())
 		return
 	}
 
@@ -295,10 +452,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 		// The epoch before the credential, and one reading for the
 		// credential and the server a login password opens: the handshake's
 		// rule (connCreds, bindFlashbackHandler).
-		epoch := srv.LoginEpoch()
-		lc := &connCreds{AuthenticationHandler: creds}
-		cred, found, _ := lc.GetCredential(user)
-		return cred, found, changeTicket{loginServer: lc.loginServer, epoch: epoch}
+		return changeUserCredential(creds, srv.LoginEpoch(), user)
 	}
 	proxy.rebind = func(user, schema string, t changeTicket) error {
 		proxy.untrack()
@@ -510,6 +664,8 @@ func bindFlashbackHandler(ctx context.Context, srv *console.Server, proxy *routi
 		// none outside the character sets its screen reads safely.
 		fw.ClientCollation, fw.GlobalSession = proxy.collation, proxy.globalSession
 		fw.SafeCharsetsOnly = cfg.RouteReadOnly
+		// And the source itself refuses a write the screen did not see.
+		fw.ReadOnlySession = cfg.RouteReadOnly
 	}
 	if fw == nil && cfg.RouteStatus {
 		// SHOW ROUTER STATUS on a connection the copy answers alone: the
@@ -716,6 +872,11 @@ func bindReadRouterWhy(h *shim.Handler, srv *console.Server, tgt console.Flashba
 				if err == nil {
 					srv.RecordRouteAccountOK(id, gen)
 					return
+				}
+				if errors.Is(err, readrouter.ErrReadOnlyMarkRefused) {
+					// The client gets error 2006 on every statement; the
+					// cause is said here (#3093).
+					logger.Warn("Engine Routing: the source refused to mark the session read-only, so this read-only port forwards nothing to it on this connection", "server", user, "error", err)
 				}
 				if _, refused := readrouter.AccountRefused(err); refused {
 					text := accountRefusedText(account, err)
@@ -1011,6 +1172,8 @@ type flashbackCreds struct {
 	// port's *server.Server was built with, or go-mysql auth-switches
 	// every client.
 	authMethod string
+	// admin is the web console's login on the port, nil when there is none.
+	admin *adminLogin
 }
 
 // GetCredential implements server.AuthenticationHandler. It returns the port's
@@ -1057,6 +1220,13 @@ func (f flashbackCreds) credentialWithLogin(username string) (server.Credential,
 		}
 		return server.Credential{Passwords: []string{mp}, AuthPluginName: plugin}, true, console.MonitorLoginKey, nil
 	}
+	// The web console's login (#3257): its password is checked by the
+	// console, through the port's authentication provider (shim.AdminAuth),
+	// and over TLS only. Offered while the port is turned off too: it is the
+	// one login the port then takes, for replication statements alone.
+	if f.admin != nil && f.admin.isAdmin(username) {
+		return shim.AdminCredential(), true, console.AdminLoginKey, nil
+	}
 	// Read per handshake, so a password replaced in the web interface is the
 	// one the next client needs.
 	passwords, loginServer := f.srv.FlashbackPasswordsFor(username)
@@ -1064,6 +1234,12 @@ func (f flashbackCreds) credentialWithLogin(username string) (server.Credential,
 		passwords, loginServer = passwords[:len(passwords)-1], ""
 	}
 	if len(passwords) == 0 {
+		if f.admin != nil && len(f.srv.FlashbackPasswords()) == 0 {
+			// The port is off and listens for the console's login alone (#3257):
+			// every username takes the admin's path, and is refused the way a
+			// wrong admin password is (shim.AdminAuth.Decoy).
+			return shim.AdminCredential(), true, "", nil
+		}
 		return server.Credential{}, false, "", nil
 	}
 	return server.Credential{Passwords: passwords, AuthPluginName: plugin}, true, loginServer, nil
@@ -1155,6 +1331,19 @@ type routingHandler struct {
 	// the server's global character sets.
 	collation     uint16
 	globalSession bool
+	// admin is the console session of a connection opened with the web
+	// console's login (#3257), nil on any other: such a connection answers
+	// adminAnswer alone. adminLast is the refusal its last statement got,
+	// for SHOW WARNINGS.
+	admin     *adminSession
+	adminLast *gomysql.MyError
+	// adminVia is the port's console login, which asks the web interface
+	// what an admin connection's statements need; nil on any other.
+	adminVia *adminLogin
+	// replication refuses the replication statements that change something,
+	// on every connection, before anything else reads them (#3257,
+	// replica_gate.go).
+	replication replicationGate
 }
 
 // changeTicket is what a change of user's credential opens: the server whose
@@ -1176,6 +1365,7 @@ func (r *routingHandler) ChangeUserCredential(user string) (server.Credential, b
 // ChangeUser implements shim.UserChanger: the connection is bound to user as
 // a new connection with ticket's credential would be.
 func (r *routingHandler) ChangeUser(user, schema string, ticket any) error {
+	r.replication.reset()
 	t, ok := ticket.(changeTicket)
 	if !ok || r.rebind == nil {
 		return gomysql.NewError(gomysql.ER_UNKNOWN_COM_ERROR, "changing the user of this connection is not supported")
@@ -1193,6 +1383,13 @@ func (r *routingHandler) ChangeUserCollation(id uint16) {
 // afresh to its user and the server it opened, with the login epoch as it is
 // now, so a login revoked since refuses it.
 func (r *routingHandler) ResetConnection() error {
+	r.replication.reset()
+	if r.admin != nil {
+		// Bound to nothing: a reset leaves the console session as it is
+		// and forgets the last refusal, as MySQL clears its diagnostics.
+		r.adminLast = nil
+		return nil
+	}
 	if r.rebind == nil || r.credentials == nil {
 		return gomysql.NewError(gomysql.ER_UNKNOWN_COM_ERROR, "resetting this connection is not supported")
 	}
@@ -1296,6 +1493,15 @@ func (r *routingHandler) ReleaseResult() {
 }
 
 func (r *routingHandler) HandleQuery(query string) (*gomysql.Result, error) {
+	if r.admin != nil {
+		return r.adminAnswer(query)
+	}
+	// First, on every kind of connection: a replication statement that
+	// changes something never reaches the copy, the read-only screen or the
+	// source (#3257).
+	if res, handled, err := r.replication.screen(query); handled {
+		return res, err
+	}
 	if r.monitor {
 		return monitorAnswer(query)
 	}
@@ -1309,6 +1515,12 @@ func (r *routingHandler) HandleQuery(query string) (*gomysql.Result, error) {
 // embedded EmptyHandler's own versions refuse them and write the statement
 // and its arguments to the process log, which nothing here should do.
 func (r *routingHandler) HandleStmtPrepare(query string) (int, int, any, error) {
+	if r.admin != nil {
+		return 0, 0, nil, adminPrepare(query)
+	}
+	if err := r.replication.screenPrepare(query); err != nil {
+		return 0, 0, nil, err
+	}
 	if r.inner == nil {
 		return 0, 0, nil, r.unresolved()
 	}
@@ -1330,6 +1542,9 @@ func (r *routingHandler) HandleStmtClose(context any) error {
 }
 
 func (r *routingHandler) unresolved() error {
+	if r.admin != nil {
+		return errAdminOnly
+	}
 	if r.monitor {
 		return errMonitorOnly
 	}
@@ -1541,4 +1756,18 @@ func (c *flashbackControl) boundAddr() net.Addr {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.bound
+}
+
+// changeUserCredential is the credential a COM_CHANGE_USER to user is checked
+// against, with the ticket its binding uses: the handshake's rule
+// (connCreds, bindFlashbackHandler), epoch read before the credential. The
+// web console's login is never one (#3257): the console checks it, on a new
+// connection only, and a change of user does not go through that check.
+func changeUserCredential(creds server.AuthenticationHandler, epoch uint64, user string) (server.Credential, bool, any) {
+	lc := &connCreds{AuthenticationHandler: creds}
+	cred, found, _ := lc.GetCredential(user)
+	if lc.loginServer == console.AdminLoginKey {
+		return server.Credential{}, false, nil
+	}
+	return cred, found, changeTicket{loginServer: lc.loginServer, epoch: epoch}
 }

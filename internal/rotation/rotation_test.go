@@ -13,29 +13,63 @@ import (
 // ─── archive→drop TOCTOU guard decision (issue #779) ─────────────────────────
 
 // TestArchivedPartitionUnchanged pins the pure decision behind the guard that
-// refuses to drop a partition whose live row count has drifted from what was
-// archived. binlog_events is append-only, so a mismatch means rows landed after
-// the archive SELECT (e.g. a backfilled gap replayed with original timestamps
-// into the oldest RANGE partition during the upload window) and dropping would
-// destroy them. An unknown archived count is never safe to drop on.
+// refuses to drop a partition that no longer holds what was archived. Rows
+// are both added to binlog_events after an archive (a backfilled gap replayed
+// into the oldest RANGE partition, a transaction committing late) and deleted
+// from it (a capture that restarts removes what it indexed past its saved
+// position and indexes it again, with new event_ids), so the row count alone
+// is not enough: the highest event_id is compared too. An unknown archived
+// value is never safe to drop on.
 func TestArchivedPartitionUnchanged(t *testing.T) {
+	rec := func(rows, maxID int64) archivedShape {
+		return archivedShape{Rows: sql.NullInt64{Int64: rows, Valid: true}, MaxEventID: sql.NullInt64{Int64: maxID, Valid: true}}
+	}
 	cases := []struct {
 		name     string
-		archived sql.NullInt64
-		live     int64
+		archived archivedShape
+		live     partitionShape
 		want     bool
 	}{
-		{"unchanged → safe to drop", sql.NullInt64{Int64: 100, Valid: true}, 100, true},
-		{"grew during upload → defer", sql.NullInt64{Int64: 100, Valid: true}, 150, false},
-		{"shrank (tampered/impossible) → defer", sql.NullInt64{Int64: 100, Valid: true}, 50, false},
-		{"empty partition unchanged → safe", sql.NullInt64{Int64: 0, Valid: true}, 0, true},
-		{"unknown archived count → defer", sql.NullInt64{Valid: false}, 100, false},
-		{"unknown archived, zero live → defer", sql.NullInt64{Valid: false}, 0, false},
+		{"unchanged → safe to drop", rec(100, 500), partitionShape{100, 500}, true},
+		{"grew during upload → defer", rec(100, 500), partitionShape{150, 650}, false},
+		{"shrank (a restart deleted rows) → defer", rec(100, 500), partitionShape{50, 500}, false},
+		{"same count, a row replaced by a re-read one → defer", rec(100, 500), partitionShape{100, 501}, false},
+		{"same count, newest row deleted and an older id committed late → defer", rec(100, 500), partitionShape{100, 499}, false},
+		{"empty partition unchanged → safe", rec(0, 0), partitionShape{0, 0}, true},
+		{"empty archive, rows arrived → defer", rec(0, 0), partitionShape{1, 7}, false},
+		{"unknown archived count → defer", archivedShape{MaxEventID: sql.NullInt64{Int64: 500, Valid: true}}, partitionShape{100, 500}, false},
+		{"unknown archived, zero live → defer", archivedShape{}, partitionShape{0, 0}, false},
+		{"newest event not recorded (archived before #2152) → defer", archivedShape{Rows: sql.NullInt64{Int64: 100, Valid: true}}, partitionShape{100, 500}, false},
 	}
 	for _, c := range cases {
 		if got := archivedPartitionUnchanged(c.archived, c.live); got != c.want {
-			t.Errorf("%s: archivedPartitionUnchanged(%+v, %d) = %v, want %v",
+			t.Errorf("%s: archivedPartitionUnchanged(%+v, %+v) = %v, want %v",
 				c.name, c.archived, c.live, got, c.want)
+		}
+	}
+}
+
+// The words the rotate command prints when it keeps a partition, one case
+// each, generated here from the values the guard compares.
+func TestDescribeChange(t *testing.T) {
+	rec := func(rows, maxID int64) archivedShape {
+		return archivedShape{Rows: sql.NullInt64{Int64: rows, Valid: true}, MaxEventID: sql.NullInt64{Int64: maxID, Valid: true}}
+	}
+	for _, c := range []struct {
+		archived archivedShape
+		live     partitionShape
+		want     string
+	}{
+		{rec(100, 500), partitionShape{150, 650}, "partition changed since archive: 100 → 150 rows"},
+		{rec(100, 500), partitionShape{100, 501}, "partition changed since archive: same 100 rows, newest event 500 → 501"},
+		{archivedShape{}, partitionShape{3, 9}, "its archive's row count is not recorded"},
+		{archivedShape{Rows: sql.NullInt64{Int64: 3, Valid: true}}, partitionShape{3, 9}, "its archive's newest event is not recorded"},
+		{rec(3, 9), partitionShape{3, 9}, "partition unchanged"},
+	} {
+		got := describeChange(c.archived, c.live)
+		t.Logf("skipped drop for p_2026112910 (%s; will re-archive next cycle)", got)
+		if got != c.want {
+			t.Errorf("describeChange(%+v, %+v) = %q, want %q", c.archived, c.live, got, c.want)
 		}
 	}
 }

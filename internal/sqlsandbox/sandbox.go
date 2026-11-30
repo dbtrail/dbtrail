@@ -270,6 +270,85 @@ type Session struct {
 	// not fit anywhere (a CH-benCHmark Q5 that filled 351 GB of spill and
 	// answered in 5 s in the written order).
 	KeepJoinOrder bool
+	// JoinNDV turns the join check on (joinguard.go): the source's count of
+	// distinct values of each column, by lowercased name, which the copy
+	// does not have. Before the statement runs, its plan is read; a join
+	// estimated far past its inputs has the statement planned again in the
+	// order written, run in that order when that plan has none, and refused
+	// with a JoinTooBigError, nothing run, when it has one too. Nil: no
+	// check, as before. Only the PostgreSQL port sets it, for a connection
+	// that can send a refused statement to its source. With KeepJoinOrder
+	// set, only the order written is planned: a join estimated far past its
+	// inputs there refuses the statement, and nothing else changes.
+	//
+	// A pointer, so Session stays comparable (its callers compare sessions
+	// with ==): two sessions are the same only with the same counts.
+	JoinNDV *JoinCounts
+	// TryConnectedJoinOrder has the join check (JoinNDV) try one more order
+	// before it refuses a statement whose plan is dangerous in both the
+	// copy's order and the order written: the statement written again with
+	// its tables in a connected order, the largest first and each next one
+	// joined to those before it by a condition (joinconnected.go). It runs in
+	// that order when the check finds no dangerous join there, and is refused
+	// as before otherwise. Only a SELECT whose FROM is a list of tables
+	// (FROM a, b, c) and whose WHERE is an AND is written again; the text is
+	// the worker's alone. Only the PostgreSQL port sets it; off, nothing
+	// changes.
+	TryConnectedJoinOrder bool
+	// JoinOrderByShape picks the statement's join order before it runs from
+	// the shape of its FROM alone, with no estimate (shapeorder.go): a
+	// SELECT whose FROM is a list of tables (FROM a, b, c) runs with the
+	// copy's join reordering off, in the order written when that order is
+	// connected already (each table has a condition with one before it),
+	// and otherwise written again in a connected order (joinconnected.go),
+	// the largest table first and each next one the smallest a condition
+	// joins to those before it. Any other statement, or one whose rewrite
+	// cannot be made, runs as without it. A statement that fails in the
+	// order picked fails as it would have: it is never run again in
+	// another order. Result.JoinOrderByShape says which order ran.
+	//
+	// KeepJoinOrder rules over it (the order written is asked for already),
+	// and so does JoinNDV: the join check, which reads the source's counts,
+	// picks the order when it is on, and this is not consulted. Only the
+	// MySQL port sets it, for the statements its read router sends to the
+	// copy; off, nothing changes.
+	JoinOrderByShape bool
+	// ImpliedInFilters adds, beside an OR of a WHERE or of an INNER JOIN's
+	// ON whose every branch restricts one column to literals (col = 1, col
+	// IN (2, 3)), the IN of all those literals (orimplied.go): implied, so
+	// the answer does not change, and the copy filters the table as it
+	// reads it. Only the text that runs on the copy is rewritten: before
+	// the join check (JoinNDV), so it judges the plan that runs, and after
+	// the join order by shape otherwise. A statement it cannot rewrite runs
+	// as it is. Result.ImpliedInFilters says how many were added. Off,
+	// nothing changes.
+	//
+	// Under the join check (JoinNDV) it also adds, after the check picks
+	// the order, the filter a join with a filtered small table implies on
+	// the large table it joins (semijoin.go): CH-benCHmark Q9 gets ol_i_id
+	// IN (SELECT i_id FROM item WHERE i_data LIKE '%bb'). In the copy's own
+	// order the filter joins the WHERE; in the order written (the check's,
+	// or KeepJoinOrder's) the large table is read through a subquery in its
+	// place of the FROM. The new
+	// text's plan is judged by the check, and a statement it cannot rewrite
+	// runs as it is. Result.SemijoinFilters says how many were added.
+	ImpliedInFilters bool
+	// RetryOutOfMemoryInWrittenOrder runs a statement that failed with the
+	// engine's out of memory error in the copy's own join order once more
+	// in the order written, in the same slot and within what is left of its
+	// time, before the error is returned (oomretry.go): Result says so with
+	// WrittenOrderRetry, and an error of both attempts is the first's
+	// QueryError with WrittenOrderRetry set. Only the PostgreSQL port sets
+	// it; the MySQL port and the SQL page get the engine's error as before.
+	RetryOutOfMemoryInWrittenOrder bool
+	// SkipCommonSubplan runs the statement with DuckDB's common_subplan
+	// optimizer off. That optimizer materializes a subplan a statement reads
+	// twice; over a view of the copy it wrote the whole view to disk: the
+	// CH-benCHmark's Q17, which reads order_line twice, wrote 59 million rows
+	// (about 3.3 GB) and took 19.8 s, and 3.4 s with it off, with the same
+	// answer. Only the PostgreSQL port sets it; the MySQL port and the SQL
+	// page keep it on.
+	SkipCommonSubplan bool
 	// PostgresRules runs the statement by PostgreSQL's rules where the
 	// engine's session decides the answer (#2786), for the copy of a
 	// PostgreSQL source: NULL sorts as the largest value (last ascending,
@@ -278,6 +357,11 @@ type Session struct {
 	// is the one written for MySQL. Division by zero is not covered: the
 	// copy answers NULL where PostgreSQL fails the statement.
 	PostgresRules bool
+	// TrimPadded reads the views' char(n) columns without their padding
+	// (views.WithPaddingTrimmed). Only the PostgreSQL port sets it: the SQL
+	// page, the dashboards and a downloaded script keep the stored value.
+	// Read where the views are built, so it does not travel to the worker.
+	TrimPadded bool
 	// PostgresNames heads a result column the statement gives no name of
 	// its own the way PostgreSQL does (#2803): `count` for count(*), the
 	// function's name for a call, the type's for a cast of an expression,
@@ -287,6 +371,15 @@ type Session struct {
 	// name. Only the PostgreSQL-protocol port sets it: the SQL card and the
 	// MySQL port show the engine's names.
 	PostgresNames bool
+	// MaxCells, above 0, also cuts the result at MaxCells / columns rows,
+	// never under CellsFloorRows (#3286): what a result takes in the
+	// caller's memory follows its cells, not its rows, once decoded and
+	// written for its wire. A result cut there is Truncated, with
+	// CutByCells. Only the PostgreSQL port sets it, with its row cap of
+	// 200,000: a narrow report gets every row, a wide one no more than the
+	// 10,000 any width had before. 0: no cut by cells.
+	MaxCells       int
+	CellsFloorRows int
 	// ResultToFile is the caller's, not the connection's: it can send a
 	// result larger than the memory cap to its client from a file
 	// (Result.Spool), so the statement may run with no row cap and its
@@ -309,6 +402,15 @@ type Session struct {
 	// no routing leave it off and get the copy's answer. The worker never
 	// sees it: the caller's ViewsFor decides, from what the statement names.
 	StrictStar bool
+	// HeavyOnCopy is set by read routing, with StrictStar, for a statement
+	// sent as text whose plan on the source is expensive: the copy answers
+	// it even where it may compute, sort or print a value otherwise than
+	// MySQL (a type of a date column, a text compared or sorted, an AVG, a
+	// FLOAT printed, a ROUND, a LENGTH, a DISTINCT, an UNSIGNED, a date
+	// function), and Result.Waived says the first such refusal it was let
+	// past. What changes which table, columns or names the statement reads
+	// is refused as under StrictStar alone. Never sent to the worker.
+	HeavyOnCopy bool `json:"-"`
 	// Types answers, for the statement as the client sent it, whether the
 	// copy must not answer because of the type of a column it names (#2133):
 	// arithmetic on a date column, or a TIME or YEAR column named. Set with
@@ -443,13 +545,41 @@ type DateScale struct {
 // A text cell longer than MaxCellBytes is cut and ends with a marker;
 // TruncatedCells counts them.
 type Result struct {
-	Columns        []Column      `json:"columns"`
-	Rows           [][]any       `json:"rows"`
-	Truncated      bool          `json:"truncated"`
-	TruncatedCells int           `json:"truncated_cells"`
-	Elapsed        time.Duration `json:"elapsed_ns"`
+	Columns        []Column `json:"columns"`
+	Rows           [][]any  `json:"rows"`
+	Truncated      bool     `json:"truncated"`
+	TruncatedCells int      `json:"truncated_cells"`
+	// CutByCells: Truncated at Session.MaxCells, not at MaxRows.
+	CutByCells bool          `json:"cut_by_cells,omitempty"`
+	Elapsed    time.Duration `json:"elapsed_ns"`
 	// Phases is where the time went, for the measurement #2026 asks for.
 	Phases Phases `json:"phases"`
+	// JoinOrderWritten: the join check (Session.JoinNDV) ran the statement
+	// in the order written. JoinCheckSkipped: why the check could not be
+	// made, when it was asked for and could not; the statement ran as it
+	// would without it.
+	JoinOrderWritten bool   `json:"-"`
+	JoinCheckSkipped string `json:"-"`
+	// JoinOrderConnected: the join check ran the statement in a connected
+	// order of its tables (Session.TryConnectedJoinOrder), this one, by the
+	// names that qualify them; "" otherwise. JoinOrderWritten is false then.
+	JoinOrderConnected string `json:"-"`
+	// WrittenOrderRetry is WrittenOrderRetryOK when the statement ran out of
+	// memory in the copy's join order and this is its answer in the order
+	// written (Session.RetryOutOfMemoryInWrittenOrder), "" otherwise.
+	WrittenOrderRetry string `json:"-"`
+	// JoinOrderByShape is the order Session.JoinOrderByShape ran the
+	// statement in: JoinOrderByShapeWritten or JoinOrderByShapeConnected;
+	// JoinOrderByShapeFailed when picking it failed on an error and the
+	// statement ran in the copy's own order; "" when the shape does not
+	// apply or the option was off.
+	JoinOrderByShape string `json:"-"`
+	// ImpliedInFilters is how many filters Session.ImpliedInFilters added
+	// to the text that ran.
+	ImpliedInFilters int `json:"-"`
+	// SemijoinFilters is how many filters a join with a filtered small
+	// table implies were added to the text that ran (semijoin.go).
+	SemijoinFilters int `json:"-"`
 	// Note is a sentence the caller adds for the reader, set by the parent
 	// and never by the worker (#2210: the answer came from an earlier copy).
 	Note string `json:"-"`
@@ -457,6 +587,10 @@ type Result struct {
 	// routing prints without the decimals or zero padding MySQL gives it
 	// (#2829). Set by the parent, never by the worker.
 	PrintNote string `json:"-"`
+	// Waived is the first refusal the copy was let past for an expensive
+	// routed statement (Session.HeavyOnCopy), "" when none: its answer may
+	// differ from MySQL's.
+	Waived string `json:"-"`
 	// DateScales say how MySQL declares each column of the answer that is a
 	// date and time (#2849), one per column, read by the parent from the
 	// statement's select list and the tables' CREATE TABLE; nil when the
@@ -556,6 +690,31 @@ type MayHaveChangedError struct{ Reason string }
 
 func (e *MayHaveChangedError) Error() string { return e.Reason }
 
+// JoinCounts is what the join check reads (Session.JoinNDV): NDV, the
+// source's count of distinct values of each column by lowercased name. Not
+// changed once given to a Session.
+type JoinCounts struct {
+	NDV map[string]float64
+}
+
+// joinNDV is s's counts for the worker, nil for no check.
+func (s Session) joinNDV() map[string]float64 {
+	if s.JoinNDV == nil {
+		return nil
+	}
+	return s.JoinNDV.NDV
+}
+
+// JoinTooBigError: the statement was not run because the caller asked for
+// the join check (Session.JoinNDV) and the copy's plan of it has a join
+// estimated far past its inputs both in the copy's join order and in the
+// order written (joinguard.go). Reason names the joins. A decision about the
+// statement made before it ran, not a fault of the copy: the PostgreSQL port
+// sends it to the source.
+type JoinTooBigError struct{ Reason string }
+
+func (e *JoinTooBigError) Error() string { return e.Reason }
+
 // BehindSourceError: the statement was not run because its server has a
 // limit on how far behind the source the copy may answer (#2777), and the
 // data the statement would read is further behind than that, or how far
@@ -574,9 +733,50 @@ func (e *BehindSourceError) Error() string { return e.Reason }
 // and failed. Message is DuckDB's own text: a Permission Error for a path
 // outside the copy, an Out of Memory Error past the cap, a Binder Error for
 // an unknown column.
-type QueryError struct{ Message string }
+type QueryError struct {
+	Message string
+	// WrittenOrderRetry is what the retry in the order written
+	// (Session.RetryOutOfMemoryInWrittenOrder) did with an out-of-memory
+	// error: WrittenOrderRetryFailed when the second run ran out of memory
+	// or time too (Message is the first run's, with a sentence that says
+	// so), or one of the WrittenOrderRetrySkipped* names when it was not run
+	// again. "" otherwise.
+	WrittenOrderRetry string
+	// ranWrittenOrder: the join check ran the statement in the order
+	// written, as the worker's answer said, or its stderr when the kernel
+	// stopped it. For writtenOrderRetryWanted.
+	ranWrittenOrder bool
+}
 
 func (e *QueryError) Error() string { return e.Message }
+
+// logConnectedOrderNote says why the join check did not use a connected
+// order for out, a statement it refused, when it tried one: at debug level
+// when the statement has another shape or no connected order, as a warning
+// when a step did not work.
+func logConnectedOrderNote(out wireResult) {
+	switch {
+	case out.ConnectedOrderNote == "":
+	case out.ConnectedOrderFailed:
+		slog.Warn("sql on the copy: a connected order of a statement's tables could not be tried; the statement is refused for its joins", "why", out.ConnectedOrderNote)
+	default:
+		slog.Debug("sql on the copy: no connected order of a statement's tables is used; the statement is refused for its joins", "why", out.ConnectedOrderNote)
+	}
+}
+
+// ranWrittenOrder reports whether joinOrder, a worker's wireResult.JoinOrder,
+// is one of the order written: as written, or in a connected order of the
+// statement's tables, which runs in the order written too.
+func ranWrittenOrder(joinOrder string) bool {
+	return joinOrder == joinOrderWritten || joinOrder == joinOrderConnected
+}
+
+// engineError is the QueryError of a worker's answer whose error is the
+// engine's (errQuery): its text, and the join order it ran in, which the
+// retry in the order written reads (oomretry.go).
+func engineError(out wireResult, spill spillSpec, noSpill error) *QueryError {
+	return &QueryError{Message: spillCapMessage(out.Error.Message, spill, noSpill), ranWrittenOrder: ranWrittenOrder(out.JoinOrder)}
+}
 
 // TimeoutError: the worker ran past Limits.Timeout and was killed.
 type TimeoutError struct {
@@ -657,6 +857,12 @@ type Config struct {
 	// running or arriving; after it they are stopped, and the next statement
 	// starts its own worker. 0 means DefaultStandbyIdle.
 	StandbyIdle time.Duration
+	// WorkerNice is how many nice values below this process each worker
+	// runs, 0 to 19 (#3321): 0 keeps them at its priority. Linux only; a
+	// worker that cannot be lowered starts at this process's priority, and
+	// the log says why once per change. Callers take it from
+	// WorkerNiceFrom(os.Getenv(WorkerNiceEnv)).
+	WorkerNice int
 }
 
 // DefaultStandbyIdle is how long standby workers outlive the last statement:
@@ -819,6 +1025,13 @@ type Runner struct {
 	// statement's cgroup has a new name every time, which is not a change.
 	fence          fence
 	fenceLastError string
+	// workerNice is Config.WorkerNice; niceLastError, under spillMu, the
+	// last reason a worker could not be lowered ("" when it could), logged
+	// once per change like the fence's.
+	workerNice    int
+	niceLastError string
+	// niceSaid, under spillMu: the first lowered worker has been logged.
+	niceSaid bool
 
 	mu       sync.Mutex
 	busy     map[string]bool
@@ -866,6 +1079,10 @@ type Runner struct {
 	// afterSpoolDir is a test hook that receives a statement's result-file
 	// folder once it is made, before the job is written.
 	afterSpoolDir func(dir string)
+	// beforeWrittenOrderRetry is a test hook called once a first attempt of
+	// a statement that asked for the retry in the order written failed,
+	// before the retry is decided (oomretry.go).
+	beforeWrittenOrderRetry func()
 }
 
 // New builds a Runner.
@@ -880,6 +1097,7 @@ func New(cfg Config) *Runner {
 		spillRoot:   cfg.SpillDir,
 		standby:     cfg.Standby,
 		standbyIdle: cfg.StandbyIdle,
+		workerNice:  min(max(cfg.WorkerNice, 0), maxNice),
 		busy:        map[string]bool{},
 	}
 	if r.maxInFlight <= 0 {
@@ -1411,7 +1629,9 @@ func (s *Slot) Run(ctx context.Context, job Job) (Result, error) {
 	}
 	start := time.Now()
 	ran = true
-	res, err := s.r.spawn(ctx, job, job.Limits.withDefaults(s.r.limits))
+	// Run again in the order written, in this slot, when it ran out of
+	// memory in the copy's own (Session.RetryOutOfMemoryInWrittenOrder).
+	res, err := s.r.runWithWrittenOrderRetry(ctx, job, job.Limits.withDefaults(s.r.limits))
 	if err == nil {
 		res.Phases.Total = time.Since(start)
 	}
@@ -1559,12 +1779,12 @@ func (r *Runner) startFenced(memoryLimit string) (*worker, error) {
 		args = []string{WorkerCommand}
 	}
 	if r.fence.root == "" {
-		return startWorkerProcess(exe, args, nil)
+		return r.startWorkerProcess(exe, args, nil)
 	}
 	wf, err := r.fence.make(memoryLimit)
 	if err == nil {
 		var w *worker
-		if w, err = startWorkerProcess(exe, args, wf); err == nil {
+		if w, err = r.startWorkerProcess(exe, args, wf); err == nil {
 			r.noteFence(nil)
 			return w, nil
 		}
@@ -1573,17 +1793,60 @@ func (r *Runner) startFenced(memoryLimit string) (*worker, error) {
 	}
 	// Noted only once the worker has started without its cgroup: a worker
 	// that cannot start either way failed for a reason of its own.
-	w, startErr := startWorkerProcess(exe, args, nil)
+	w, startErr := r.startWorkerProcess(exe, args, nil)
 	if startErr == nil {
 		r.noteFence(err)
 	}
 	return w, startErr
 }
 
+// startWorkerProcess is the package's startWorkerProcess at r.workerNice
+// steps below this process (#3321).
+func (r *Runner) startWorkerProcess(exe string, args []string, wf *workerFence) (*worker, error) {
+	return startWorkerProcess(exe, args, wf, func(start func() error) error {
+		niceErr, err := startLowered(r.workerNice, start)
+		if err == nil {
+			// Only a worker that started says anything about its
+			// priority: one that did not start has a reason of its own.
+			r.noteNice(niceErr)
+		}
+		return err
+	})
+}
+
+// noteNice logs, once per change, that workers run at this process's CPU
+// priority (err) or are lowered again (nil after an error).
+func (r *Runner) noteNice(err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	r.spillMu.Lock()
+	changed := msg != r.niceLastError
+	first := err == nil && !r.niceSaid
+	if err == nil {
+		r.niceSaid = true
+	}
+	r.niceLastError = msg
+	r.spillMu.Unlock()
+	switch {
+	case first && !changed:
+		// The first worker, lowered: said once, so the log shows the
+		// setting at work and not only its failures.
+		slog.Info("sql on the copy: statements run at a lower CPU priority than this process", "nice_step", r.workerNice, "setting", WorkerNiceEnv)
+	case !changed:
+	case err != nil:
+		slog.Warn("sql on the copy: statements run at the same CPU priority as this process, so a heavy one can slow the work it does next to them", "reason", msg, "setting", WorkerNiceEnv)
+	default:
+		slog.Info("sql on the copy: statements run at a lower CPU priority than this process again", "nice_step", r.workerNice)
+	}
+}
+
 // startWorkerProcess starts one worker process and, when wf is given, moves
 // it into that cgroup before returning it. wf is removed when the process
-// exits.
-func startWorkerProcess(exe string, args []string, wf *workerFence) (*worker, error) {
+// exits. launch, when given, runs the process start it is handed (startLowered
+// through Runner.startWorkerProcess); nil starts it directly.
+func startWorkerProcess(exe string, args []string, wf *workerFence, launch func(start func() error) error) (*worker, error) {
 	// The process is tied to its own context, not to a statement's: the
 	// statement's deadline does not exist yet when a worker starts.
 	wctx, kill := context.WithCancel(context.Background())
@@ -1610,7 +1873,10 @@ func startWorkerProcess(exe string, args []string, wf *workerFence) (*worker, er
 		stderr: &cappedBuffer{max: 64 << 10, drop: true},
 	}
 	cmd.Stdout, cmd.Stderr = w.stdout, w.stderr
-	if err := cmd.Start(); err != nil {
+	if launch == nil {
+		launch = func(start func() error) error { return start() }
+	}
+	if err := launch(cmd.Start); err != nil {
 		kill()
 		return nil, fmt.Errorf("start: %w", err)
 	}
@@ -1656,7 +1922,9 @@ func marshalJob(job Job, limits Limits, spill spillSpec, spool string, more bool
 	return json.Marshal(wireJob{
 		CopyDirs: allowedDirs(job.CopyDirs), ViewsSQL: viewsSQL, AskViews: asking, SQL: job.SQL, NoFileReaders: job.NoFileReaders, Schema: job.Schema,
 		TimeZone: job.Session.TimeZone, MySQLClock: job.Session.MySQLClock, SelectLimit: job.Session.SelectLimit, KeepJoinOrder: job.Session.KeepJoinOrder, PostgresRules: job.Session.PostgresRules, PostgresNames: job.Session.PostgresNames,
-		Threads: limits.Threads, MemoryLimit: limits.MemoryLimit, MaxRows: limits.MaxRows,
+		MaxCells: job.Session.MaxCells, CellsFloorRows: job.Session.CellsFloorRows,
+		JoinNDV: job.Session.joinNDV(), SkipCommonSubplan: job.Session.SkipCommonSubplan, TryConnectedJoinOrder: job.Session.TryConnectedJoinOrder, JoinOrderByShape: job.Session.JoinOrderByShape,
+		ImpliedInFilters: job.Session.ImpliedInFilters, Threads: limits.Threads, MemoryLimit: limits.MemoryLimit, MaxRows: limits.MaxRows,
 		MaxResultBytes: limits.MaxResultBytes, TimeoutNS: int64(limits.Timeout),
 		SpillDir: spill.Dir, SpillMaxBytes: spill.MaxBytes, More: more,
 		SpoolDir: spool, SpoolMaxBytes: spoolMax(spool, limits),
@@ -1941,7 +2209,14 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 		if w.oomKilled {
 			// The kernel stopped the worker at its own ceiling (#2226): the
 			// statement ran out of memory, the worker did not fail.
-			return Result{}, &QueryError{Message: oomFenceMessage}
+			// The worker said on stderr whether the join check had it run
+			// in the order written (joinOrderWrittenLine).
+			stderr := w.stderr.text()
+			if _, order, ok := strings.Cut(stderr, joinOrderConnectedLine); ok {
+				order, _, _ = strings.Cut(order, "\n")
+				slog.Info("sql on the copy: a statement run with its tables in a connected order ran out of memory and was stopped", "order", order)
+			}
+			return Result{}, &QueryError{Message: oomFenceMessage, ranWrittenOrder: strings.Contains(stderr, joinOrderWrittenLine)}
 		}
 		if waitErr != nil {
 			err = fmt.Errorf("%w (no result: %v)", waitErr, err)
@@ -1950,14 +2225,26 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 		}
 		return Result{}, &WorkerError{Err: err, PID: pid, Stderr: w.stderr.text()}
 	}
+	logJoinOrderByShapeNote(out)
+	logImpliedInFilters(out)
+	logSemijoinFilters(out)
 	if out.Error != nil {
 		switch out.Error.Kind {
 		case errRefused:
 			return Result{}, &RefusedError{Reason: out.Error.Message}
 		case errQuery:
-			return Result{}, &QueryError{Message: spillCapMessage(out.Error.Message, spill, noSpill)}
+			if out.JoinOrder == joinOrderConnected {
+				// Not the engine's text: even its first line can quote a
+				// row's value (a failed cast). The caller gets the error.
+				slog.Info("sql on the copy: a statement run with its tables in a connected order failed in the engine",
+					"order", out.JoinOrderTables)
+			}
+			return Result{}, engineError(out, spill, noSpill)
 		case errTooLarge:
 			return Result{}, ErrResultTooLarge
+		case errJoinTooBig:
+			logConnectedOrderNote(out)
+			return Result{}, &JoinTooBigError{Reason: out.Error.Message}
 		case errSpool:
 			// The result file could not be written (a full disk, its folder
 			// gone): the server's trouble, not the statement's. Answered as a
@@ -1968,13 +2255,26 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 			return Result{}, &WorkerError{Err: errors.New(out.Error.Message), PID: pid, Stderr: w.stderr.text()}
 		}
 	}
-	res := Result{Columns: out.Columns, Rows: out.Rows, Truncated: out.Truncated,
+	res := Result{Columns: out.Columns, Rows: out.Rows, Truncated: out.Truncated, CutByCells: out.CutByCells,
 		TruncatedCells: out.TruncatedCells, Elapsed: time.Duration(out.ElapsedNS),
+		JoinOrderWritten: out.JoinOrder == joinOrderWritten, JoinCheckSkipped: out.JoinCheckSkipped,
 		Phases: Phases{
 			Open: time.Duration(out.OpenNS), Lockdown: time.Duration(out.LockdownNS),
 			Views: time.Duration(out.ViewsNS), Query: time.Duration(out.ElapsedNS),
 			Spawn: spawnTook, Decode: time.Since(decodeStart),
 		}}
+	res.JoinOrderByShape = out.JoinOrderByShape
+	res.ImpliedInFilters = out.ImpliedInFilters
+	res.SemijoinFilters = out.SemijoinFilters
+	if out.JoinOrderByShape == JoinOrderByShapeConnected {
+		slog.Info("sql on the copy: a statement whose FROM is a list of tables ran with its tables in a connected order, picked by the shape of its FROM before it ran",
+			"order", out.JoinOrderTables)
+	}
+	if out.JoinOrder == joinOrderConnected {
+		res.JoinOrderConnected = out.JoinOrderTables
+		slog.Info("sql on the copy: a statement whose joins were estimated far past their inputs in the copy's order and in the order written ran with its tables in a connected order",
+			"order", out.JoinOrderTables)
+	}
 	if out.Spooled {
 		res.spooled, res.spoolRows, res.Rows = true, out.SpoolRows, nil
 	} else if res.Rows == nil {
