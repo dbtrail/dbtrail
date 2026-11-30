@@ -21,9 +21,11 @@
 #   DBTRAIL_FOR      postgres: an installation for PostgreSQL servers, in their
 #                    words; mysql (the default): for MySQL and MariaDB servers.
 #   DBTRAIL_REF      the release to install (v0.154.1). Default: the newest.
-#   INDEX_DSN        keep the history on a MySQL 8.0, 8.4 or 9.7 server of your
-#                    own instead (user:password@tcp(host:3306)/bintrail_index).
-#                    The history store is then not set up.
+#   INDEX_DSN_FILE   a file whose first line is the DSN of a MySQL 8.0, 8.4 or
+#                    9.7 server of your own, to keep the history there instead
+#                    (user:password@tcp(host:3306)/bintrail_index). The history
+#                    store is then not set up. INDEX_DSN takes the DSN itself,
+#                    but on the command line ps and sudo's log show it.
 #   DBTRAIL_ROOT     for tests only: a folder that stands in for /.
 #
 # Supported here: Ubuntu 22.04 and 24.04, Debian 12; amd64 and arm64.
@@ -111,8 +113,8 @@ logged() {
   return "$rc"
 }
 
-fetch() { curl -fsSL --retry 3 "$1" -o "$2"; }
-fetch_stdout() { curl -fsSL --max-time 30 "$1"; }
+fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$1" -o "$2"; }
+fetch_stdout() { curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 "$1"; }
 
 # sha_of FILE prints its SHA-256.
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -177,15 +179,17 @@ installable() {
 # secret prints 48 hex characters: nothing in it can break a DSN or SQL.
 secret() { od -An -N24 -tx1 /dev/urandom | tr -d ' \n'; }
 
-# hs_ctl ARGS...: the history store's administrator tool, with its own
-# option file first, so it never reads ~/.my.cnf or /etc/mysql.
-hs_admin() { "$HS_OPT/current/bin/mysqladmin" --defaults-file="$HS_CLIENT" "$@"; }
-hs_sql()   { "$HS_OPT/current/bin/mysql" --defaults-file="$HS_CLIENT" -N -B "$@"; }
+# hs_sql ARGS...: the history store's client, with its own option file first,
+# so it never reads ~/.my.cnf or /etc/mysql, and no login path, so a
+# ~/.mylogin.cnf cannot send it to another MySQL.
+hs_sql() { "$HS_OPT/current/bin/mysql" --defaults-file="$HS_CLIENT" --no-login-paths -N -B "$@"; }
 
+# hs_wait: the history store answers a query with its own login (a ping
+# answers even when the login is refused).
 hs_wait() {
   i=0
   while [ "$i" -lt 90 ]; do
-    hs_admin ping >/dev/null 2>&1 && return 0
+    [ "$(hs_sql -e 'SELECT 1' 2>/dev/null)" = 1 ] && return 0
     i=$((i + 1)); sleep 2
   done
   return 1
@@ -221,12 +225,19 @@ main() {
   if ! systemctl is-active --quiet bintrail-console.service 2>/dev/null && port_in_use 8090; then
     die "port 8090 is already in use on this machine (DBTrail in Docker, or another program), and the web interface needs it. Nothing was installed. Stop what holds it, then re-run."
   fi
-  install -d -m 0755 "$R/var/log"
+  # A folder of the system that is already there keeps its owner and mode.
+  [ -d "$R/var/log" ] || install -d -m 0755 "$R/var/log"
   [ -e "$LOG" ] || install -m 0600 /dev/null "$LOG"
   chmod 0600 "$LOG"
   note "${PRETTY_NAME:-$ID $VERSION_ID}, $ARCH ✓   systemd ✓   root ✓   (details of each step: $LOG)"
 
   BYO=""
+  if [ -n "${INDEX_DSN_FILE:-}" ]; then
+    [ -z "${INDEX_DSN:-}" ] || die "INDEX_DSN and INDEX_DSN_FILE are both set; give one."
+    [ -r "$INDEX_DSN_FILE" ] || die "INDEX_DSN_FILE names $INDEX_DSN_FILE, which cannot be read."
+    INDEX_DSN=$(sed -n '1p' "$INDEX_DSN_FILE" | tr -d '\r')
+    [ -n "$INDEX_DSN" ] || die "$INDEX_DSN_FILE is empty: its first line is the DSN."
+  fi
   if [ -n "${INDEX_DSN:-}" ]; then
     case "$INDEX_DSN" in *'
 '*) die "INDEX_DSN holds more than one line." ;; esac
@@ -254,6 +265,10 @@ main() {
   # ── 3. the packages this needs from the system ────────────────────────
   step "Installing what DBTrail needs from $( [ "$ID" = debian ] && printf Debian || printf Ubuntu)"
   export DEBIAN_FRONTEND=noninteractive
+  # Ubuntu's needrestart would restart, after apt, every service that maps
+  # a library apt upgraded: the user's MySQL or PostgreSQL among them.
+  NEEDRESTART_SUSPEND=1
+  export NEEDRESTART_SUSPEND
   # Where /etc/mysql/my.cnf points before any package is installed: it is put
   # back if a package moves it (keep_mysql_config, after the last one).
   MYCNF_BEFORE=""
@@ -273,7 +288,9 @@ main() {
     if installable libpcre3; then pkgs="$pkgs libpcre3"; fi
   fi
   # shellcheck disable=SC2086
-  logged apt-get install -y -q --no-install-recommends $pkgs || die "installing $pkgs failed."
+  # --no-upgrade: only what is missing; a library already here is left at its
+  # version, so nothing that maps it changes under a running service.
+  logged apt-get install -y -q --no-install-recommends --no-upgrade $pkgs || die "installing $pkgs failed."
   note "$pkgs"
 
   WORK=$(mktemp -d "$R/var/tmp/dbtrail-install.XXXXXX") || die "could not make a work folder."
@@ -461,7 +478,7 @@ history_store() {
   mv "$HS_CNF.new" "$HS_CNF"
 
   # Its service. systemd runs it; nothing of DBTrail does.
-  install -d -m 0755 "$(dirname "$HS_UNIT")"
+  [ -d "$(dirname "$HS_UNIT")" ] || install -d -m 0755 "$(dirname "$HS_UNIT")"
   {
     say "# The DBTrail history store, written by install-server.sh."
     say "[Unit]"
@@ -488,7 +505,7 @@ history_store() {
   unit_changed=""
   cmp -s "$HS_UNIT.new" "$HS_UNIT" 2>/dev/null || unit_changed=1
   mv "$HS_UNIT.new" "$HS_UNIT"
-  install -d -m 0755 "$(dirname "$DROPIN")"
+  [ -d "$(dirname "$DROPIN")" ] || install -d -m 0755 "$(dirname "$DROPIN")"
   {
     say "# Written by install-server.sh: DBTrail keeps its history in the history store."
     say "[Unit]"
@@ -608,9 +625,13 @@ keep_mysql_config() {
 # enough is already on this machine.
 mydumper_install() {
   step "Checking mydumper, for the first copy of a MySQL"
-  have=$(command -v mydumper 2>/dev/null || true)
+  # The mydumper the services find: on systemd's PATH, not this shell's.
+  have=""
+  for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+    [ -x "$R$d/mydumper" ] && { have="$R$d/mydumper"; break; }
+  done
   if [ -n "$have" ] && ! head -c 2 "$have" | grep -q '#!'; then
-    v=$(mydumper --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    v=$("$have" --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
     if [ -n "$v" ] && ! version_lt "$v" 0.18.1; then
       note "mydumper $v is already here, and is kept"
       return 0
@@ -621,7 +642,7 @@ mydumper_install() {
   fetch "https://github.com/mydumper/mydumper/releases/download/v${MYD_VERSION}/$f" "$WORK/$f" || die "could not download $f"
   [ "$(sha_of "$WORK/$f")" = "$sha" ] || die "$f is not the file this installer pins, so it is not installed."
   logged dpkg -i "$WORK/$f" || die "installing $f failed."
-  missing=$(ldd "$(command -v mydumper)" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
+  missing=$(ldd "$R/usr/bin/mydumper" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
   [ -z "$missing" ] || die "mydumper cannot run: this machine has no ${missing% }."
   note "mydumper $MYD_VERSION"
 }

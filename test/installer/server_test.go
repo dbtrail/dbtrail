@@ -35,6 +35,7 @@ exec /bin/uname "$@"
 `,
 	"apt-get": `#!/bin/sh
 echo "apt-get $*" >> "$STUB_LOG"
+echo "needrestart=${NEEDRESTART_SUSPEND:-unset} for apt-get $1" >> "$STUB_LOG"
 # A package that moves /etc/mysql/my.cnf, as mariadb-common does.
 [ -n "$STUB_MOVE_MYCNF" ] && [ "$1" = install ] && [ -L "$DBTRAIL_ROOT/etc/mysql/my.cnf" ] && ln -sfn "$DBTRAIL_ROOT/etc/mysql/mariadb.cnf" "$DBTRAIL_ROOT/etc/mysql/my.cnf"
 for a in "$@"; do last=$a; done
@@ -65,6 +66,7 @@ exit 0
 `,
 	"dpkg": `#!/bin/sh
 echo "dpkg $*" >> "$STUB_LOG"
+echo "needrestart=${NEEDRESTART_SUSPEND:-unset} for dpkg $1" >> "$STUB_LOG"
 exit 0
 `,
 	"systemctl": `#!/bin/sh
@@ -117,9 +119,10 @@ esac
 echo "$v  $1"
 `,
 	"curl": `#!/bin/sh
+echo "curlflags $*" >> "$STUB_LOG"
 out=""; url=""
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out=$2; shift 2;; --max-time|--retry) shift 2;; -*) shift;; *) url=$1; shift;; esac
+  case "$1" in -o) out=$2; shift 2;; --max-time|--retry|--proto) shift 2;; -*) shift;; *) url=$1; shift;; esac
 done
 echo "curl $url" >> "$STUB_LOG"
 case "$url" in
@@ -158,7 +161,13 @@ exit 0
 echo "mysqladmin $*" >> "$STUB_LOG"
 exit 0
 `,
+	// mysql answers SELECT 1 with 1, unless the history store is down.
 	"mysql": `#!/bin/sh
+case " $* " in *" SELECT 1 "*)
+  echo "mysql $*" >> "$STUB_LOG"
+  [ -n "$STUB_STORE_DOWN" ] && exit 1
+  echo 1; exit 0 ;;
+esac
 echo "mysql $* <<< $(cat)" >> "$STUB_LOG"
 exit 0
 `,
@@ -935,5 +944,125 @@ func TestServerInstaller_programsRemovedByHandComeBack(t *testing.T) {
 	}
 	if strings.Contains(r.calls, "--initialize") {
 		t.Errorf("the history was initialised again")
+	}
+}
+
+// apt and dpkg run with needrestart suspended, so Ubuntu does not restart the
+// user's MySQL or PostgreSQL after apt; the libraries are installed with
+// --no-upgrade, so one already here is not moved under a running service.
+func TestServerInstaller_aptRestartsNothingAndUpgradesNothing(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t))
+	calls := strings.Count(r.calls, "\napt-get ") + strings.Count(r.calls, "\ndpkg ")
+	if n := strings.Count(r.calls, "needrestart=1 for "); n != calls || calls < 3 {
+		t.Errorf("%d of %d apt/dpkg calls ran with NEEDRESTART_SUSPEND=1:\n%s", n, calls, r.calls)
+	}
+	if strings.Contains(r.calls, "needrestart=unset") {
+		t.Errorf("an apt/dpkg call ran without NEEDRESTART_SUSPEND")
+	}
+	for _, line := range strings.Split(r.calls, "\n") {
+		if strings.HasPrefix(line, "apt-get install -y -q --no-install-recommends") && !strings.Contains(line, " --no-upgrade ") {
+			t.Errorf("the libraries are installed without --no-upgrade: %s", line)
+		}
+	}
+}
+
+// Every download is https only, with TLS 1.2 at least.
+func TestServerInstaller_downloadsAreHTTPSOnly(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t))
+	n := 0
+	for _, line := range strings.Split(r.calls, "\n") {
+		if !strings.HasPrefix(line, "curlflags ") || strings.Contains(line, "http://127.0.0.1") {
+			continue
+		}
+		n++
+		if !strings.Contains(line, "--proto =https --tlsv1.2 ") {
+			t.Errorf("a download that may leave https: %s", line)
+		}
+	}
+	if n < 4 {
+		t.Errorf("only %d downloads seen", n)
+	}
+}
+
+// The history store's client reads no login path (a ~/.mylogin.cnf sent it to
+// the user's MySQL), and the wait is a query with its own login: a store that
+// does not answer it stops the install.
+func TestServerInstaller_theClientReachesTheHistoryStoreOnly(t *testing.T) {
+	root := newServerRoot(t)
+	first := mustInstall(t, root)
+	env := filepath.Join(root, "etc/bintrail/bintrail-console.env")
+	b, _ := os.ReadFile(env)
+	os.WriteFile(env, dsnRE.ReplaceAll(b, []byte("BINTRAIL_INDEX_DSN=")), 0o600)
+	r := mustInstall(t, root)
+	n := 0
+	for _, line := range strings.Split(first.calls+r.calls, "\n") {
+		if strings.HasPrefix(line, "mysql ") {
+			n++
+			if f := strings.Fields(line); len(f) < 3 || f[2] != "--no-login-paths" {
+				t.Errorf("a client call that may read a login path: %s", line)
+			}
+		}
+	}
+	if n < 3 || strings.Contains(first.calls+r.calls, "mysqladmin") {
+		t.Errorf("%d client calls; the wait must be a query, not a ping:\n%s", n, r.calls)
+	}
+	down := installServer(t, newServerRoot(t), "STUB_STORE_DOWN=1")
+	if !down.failed || !strings.Contains(down.out, "the history store did not answer") {
+		t.Errorf("a history store that does not answer was not reported:\n%s", down.out)
+	}
+}
+
+// A folder of the system that is already there keeps its mode: Ubuntu's
+// /var/log is 775 root:syslog, and rsyslog cannot write in it otherwise.
+func TestServerInstaller_systemFoldersKeepTheirMode(t *testing.T) {
+	root := newServerRoot(t)
+	modes := map[string]os.FileMode{"var/log": 0o775, "etc/systemd/system": 0o750}
+	for d, m := range modes {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		os.Chmod(filepath.Join(root, d), m)
+	}
+	r := mustInstall(t, root)
+	for d, m := range modes {
+		if got := r.mode(t, d); got != m {
+			t.Errorf("%s went from %o to %o", d, m, got)
+		}
+	}
+}
+
+// INDEX_DSN_FILE: the DSN of the operator's own server from a file, so it is
+// never on a command line.
+func TestServerInstaller_yourOwnServerFromAFile(t *testing.T) {
+	const dsn = "app:s3cret@tcp(db.example.com:3306)/bintrail_index"
+	root := newServerRoot(t)
+	f := filepath.Join(t.TempDir(), "dsn")
+	os.WriteFile(f, []byte(dsn+"\n"), 0o600)
+	r := mustInstall(t, root, "INDEX_DSN_FILE="+f)
+	if !strings.Contains(r.file(t, "etc/bintrail/bintrail-console.env"), "\nBINTRAIL_INDEX_DSN="+dsn+"\n") || strings.Contains(r.calls, "mysqld") {
+		t.Errorf("the DSN from the file was not used, or a history store was set up:\n%s", r.calls)
+	}
+	for _, c := range []struct{ env []string; want string }{
+		{[]string{"INDEX_DSN_FILE=/nonexistent/dsn"}, "cannot be read"},
+		{[]string{"INDEX_DSN_FILE=" + f, "INDEX_DSN=" + dsn}, "both set"},
+	} {
+		if r := installServer(t, newServerRoot(t), c.env...); !r.failed || !strings.Contains(r.out, c.want) {
+			t.Errorf("%v: want a refusal saying %q:\n%s", c.env, c.want, r.out)
+		}
+	}
+}
+
+// The mydumper checked is the one the services find on systemd's PATH: one
+// on this shell's PATH alone does not count, one in /usr/local/bin does.
+func TestServerInstaller_checksTheMydumperTheServicesRun(t *testing.T) {
+	if r := mustInstall(t, newServerRoot(t)); !strings.Contains(r.calls, "dpkg -i") {
+		t.Errorf("no mydumper on systemd's PATH, and none was installed")
+	}
+	root := newServerRoot(t)
+	putFile(t, filepath.Join(root, "usr/local/bin/mydumper"), "echo 'mydumper v1.0.4-1, built against MySQL 8.0'\n")
+	os.Chmod(filepath.Join(root, "usr/local/bin/mydumper"), 0o755)
+	r := mustInstall(t, root)
+	if strings.Contains(r.calls, "dpkg -i") || !strings.Contains(r.out, "mydumper 1.0.4 is already here, and is kept") {
+		t.Errorf("the mydumper in /usr/local/bin was not the one checked:\n%s", r.out)
 	}
 }

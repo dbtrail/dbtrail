@@ -262,7 +262,7 @@ machine:
 | | |
 |---|---|
 | Programs | `/opt/dbtrail-history/<version>`, and `current` pointing at the one that runs. Oracle's generic Linux build, downloaded and checked against the SHA-256 the installer pins. Nothing comes from apt, so a `mysql-server` package or a MySQL you run is never upgraded or replaced |
-| Data | `/var/lib/dbtrail-history`, a folder of its own. The installer only ever initialises it empty; a folder there it has no record of is refused, never written over |
+| Data | `/var/lib/dbtrail-history`, a folder of its own. The installer only ever initialises it empty; a folder there it has no record of is refused, never written over. To keep it on a disk of its own, mount the disk there before the first run and delete the empty `lost+found` the disk comes with, which would count as a file there |
 | Options | `/etc/dbtrail-history/my.cnf`, passed with `--defaults-file` as the first option of every call, so `/etc/mysql/my.cnf`, `/etc/my.cnf` and `~/.my.cnf` are never read |
 | Network | `127.0.0.1` only, on the first free port from 3316, with no X protocol port (MySQL 8.4 otherwise opens 33060 on every interface) |
 | Account | `dbtrail-history`, a system account that cannot log in |
@@ -311,12 +311,18 @@ way back.
 
 ### Keep the history on a MySQL of your own
 
-Bringing your own MySQL 8.0, 8.4 or 9.7 is an option, never a step. Give its
-address to the installer, and the history store is not set up:
+Bringing your own MySQL 8.0, 8.4 or 9.7 is an option, never a step. Put its
+address in a file only root can read, give the file to the installer, and the
+history store is not set up:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo INDEX_DSN='user:password@tcp(db.example.com:3306)/bintrail_index' sh
+sudo install -m 0600 /dev/null /root/dbtrail-dsn
+sudoedit /root/dbtrail-dsn      # one line: user:password@tcp(db.example.com:3306)/bintrail_index
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo INDEX_DSN_FILE=/root/dbtrail-dsn sh
 ```
+
+`INDEX_DSN=<the DSN>` works too, but on the command line the password shows
+in `ps` and in sudo's log.
 
 A `BINTRAIL_INDEX_DSN` already in `/etc/bintrail/bintrail-console.env` is kept
 the same way. Moving a history already in the history store to another server
