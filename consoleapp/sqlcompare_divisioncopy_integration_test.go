@@ -271,8 +271,12 @@ func divisionPrepared(t *testing.T, port divRoutedPort, sourceDSN string) {
 			t.Fatalf("connect %s: %v", cfg.Addr, err)
 		}
 		t.Cleanup(func() { c.Close() })
-		if _, err := c.Execute("SET time_zone = '+00:00'"); err != nil {
-			t.Fatal(err)
+		// A collation the copy compares as (MariaDB 10.11's default for
+		// utf8mb4, utf8mb4_general_ci, keeps a session on MySQL).
+		for _, set := range []string{"SET time_zone = '+00:00'", "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"} {
+			if _, err := c.Execute(set); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return c
 	}
