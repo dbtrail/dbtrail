@@ -1243,6 +1243,8 @@ func TestServerInstaller_rhel8FamilyIsRefusedFirst(t *testing.T) {
 		"ID=\"rocky\"\nVERSION_ID=\"8.10\"\nPRETTY_NAME=\"Rocky Linux 8.10 (Green Obsidian)\"\n",
 		"ID=\"almalinux\"\nVERSION_ID=\"8.10\"\nPRETTY_NAME=\"AlmaLinux 8.10 (Cerulean Leopard)\"\n",
 		"ID=\"rhel\"\nVERSION_ID=\"8\"\nPRETTY_NAME=\"Red Hat Enterprise Linux 8\"\n",
+		"ID=\"rocky\"\nVERSION_ID=\"8\"\nPRETTY_NAME=\"Rocky Linux 8\"\n",
+		"ID=\"almalinux\"\nVERSION_ID=\"8\"\nPRETTY_NAME=\"AlmaLinux 8\"\n",
 	} {
 		pretty := regexp.MustCompile(`PRETTY_NAME="([^"]+)"`).FindStringSubmatch(osr)[1]
 		for _, env := range [][]string{nil, {"DBTRAIL_FOR=postgres"}} {
@@ -1274,6 +1276,8 @@ func TestServerInstaller_rhel9FamilyInstallsFromRPMs(t *testing.T) {
 		{"rocky", "9.9", "Rocky Linux 9.9 (Blue Onyx)", "Rocky Linux"},
 		{"almalinux", "9.9", "AlmaLinux 9.9 (Chartreuse Bobcat)", "AlmaLinux"},
 		{"rhel", "9", "Red Hat Enterprise Linux 9", "Red Hat Enterprise Linux"},
+		{"rocky", "9", "Rocky Linux 9", "Rocky Linux"},
+		{"almalinux", "9", "AlmaLinux 9", "AlmaLinux"},
 	} {
 		for _, a := range []struct{ arch, deb, rpm string }{{"x86_64", "amd64", "x86_64"}, {"aarch64", "arm64", "aarch64"}} {
 			t.Run(c.id+c.version+"_"+a.arch, func(t *testing.T) {
