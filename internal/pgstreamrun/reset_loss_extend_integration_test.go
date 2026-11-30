@@ -36,14 +36,17 @@ func TestIntegrationExtendResetLoss_onlyTheStartAfterAReset(t *testing.T) {
 		{"a checkpoint after the reset means capture ran since", ResetLossDetailPrefix + ": was LSN 0/1", 0, "600", false, false},
 		{"another kind of loss is not extended", "replication slot invalidated (wal_status=lost)", 0, "0", false, false},
 		{"only the newest row", ResetLossDetailPrefix + ": was LSN 0/1", 0, "0", true, false},
+		{"a closed row (a capture already started after the reset) is not extended", "closed:" + ResetLossDetailPrefix + ": was LSN 0/1", 0, "0", false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db, _ := testutil.CreateTestDB(t)
 			if err := indexer.CreateIndexTables(ctx, db, 4, false, nil); err != nil {
 				t.Fatal(err)
 			}
-			testutil.MustExec(t, db, `INSERT INTO capture_losses (lost_from, lost_at, detected_at, detail, incident_key)
-				VALUES (UTC_TIMESTAMP() - INTERVAL 2 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, ?, SHA2(?, 256))`, c.detail, c.detail)
+			detail, closed := strings.CutPrefix(c.detail, "closed:")
+			testutil.MustExec(t, db, `INSERT INTO capture_losses (lost_from, lost_at, detected_at, detail, incident_key, closed_at)
+				VALUES (UTC_TIMESTAMP() - INTERVAL 2 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, ?, SHA2(?, 256),
+				        IF(?, UTC_TIMESTAMP() - INTERVAL 1 HOUR, NULL))`, detail, detail, closed)
 			if c.later {
 				testutil.MustExec(t, db, `INSERT INTO capture_losses (lost_from, lost_at, detected_at, detail, incident_key)
 					VALUES (UTC_TIMESTAMP() - INTERVAL 1 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, 'later', SHA2('later', 256))`)
@@ -51,12 +54,12 @@ func TestIntegrationExtendResetLoss_onlyTheStartAfterAReset(t *testing.T) {
 			testutil.MustExec(t, db, fmt.Sprintf(`INSERT INTO stream_state (id, mode, flavor, binlog_position, server_id, last_checkpoint)
 				VALUES (1, 'gtid', 'postgres', %d, 5, UTC_TIMESTAMP() - INTERVAL 1 HOUR + INTERVAL %s SECOND)`, c.pos, c.checkpoint))
 
-			if err := extendResetLoss(ctx, db); err != nil {
+			if err := extendResetLoss(ctx, db, false); err != nil {
 				t.Fatal(err)
 			}
 
 			var age int64
-			if err := db.QueryRow("SELECT TIMESTAMPDIFF(SECOND, lost_at, UTC_TIMESTAMP()) FROM capture_losses WHERE detail = ?", c.detail).Scan(&age); err != nil {
+			if err := db.QueryRow("SELECT TIMESTAMPDIFF(SECOND, lost_at, UTC_TIMESTAMP()) FROM capture_losses WHERE detail = ?", detail).Scan(&age); err != nil {
 				t.Fatal(err)
 			}
 			if extended := age < 60; extended != c.want {
@@ -176,7 +179,7 @@ func TestIntegrationPGResetExtensionFailureFailsTheRun(t *testing.T) {
 	}
 	boom := errors.New("lock wait timeout")
 	prev := extendResetLoss
-	extendResetLoss = func(context.Context, *sql.DB) error { return boom }
+	extendResetLoss = func(context.Context, *sql.DB, bool) error { return boom }
 	t.Cleanup(func() { extendResetLoss = prev })
 	// The source is never dialed: the run fails before.
 	err := One(ctx, Config{
@@ -204,10 +207,10 @@ func TestIntegrationPGResetExtensionAfterStartFailsTheRun(t *testing.T) {
 	boom := errors.New("lock wait timeout")
 	prev := extendResetLoss
 	var calls int
-	extendResetLoss = func(ctx context.Context, db *sql.DB) error {
+	extendResetLoss = func(ctx context.Context, db *sql.DB, closeIt bool) error {
 		calls++
 		if calls == 1 {
-			return prev(ctx, db)
+			return prev(ctx, db, closeIt)
 		}
 		return boom
 	}
@@ -221,5 +224,89 @@ func TestIntegrationPGResetExtensionAfterStartFailsTheRun(t *testing.T) {
 	})
 	if !errors.Is(err, boom) {
 		t.Fatalf("One = %v after %d extensions, want the second one's failure", err, calls)
+	}
+}
+
+// (QA2 2) A lock held on the reset's row: the extension gives up at its own
+// deadline, well below the source's wal_sender_timeout, and the run fails
+// (the supervisor starts it again) instead of hanging on the index.
+func TestIntegrationExtendResetLoss_heldLockTimesOut(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := context.Background()
+	db, _ := testutil.CreateTestDB(t)
+	if err := indexer.CreateIndexTables(ctx, db, 4, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	detail := ResetLossDetailPrefix + ": was LSN 0/1"
+	testutil.MustExec(t, db, `INSERT INTO capture_losses (lost_from, lost_at, detected_at, detail, incident_key)
+		VALUES (UTC_TIMESTAMP() - INTERVAL 2 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, ?, SHA2(?, 256))`, detail, detail)
+	testutil.MustExec(t, db, `INSERT INTO stream_state (id, mode, flavor, binlog_position, server_id, last_checkpoint)
+		VALUES (1, 'gtid', 'postgres', 0, 5, UTC_TIMESTAMP() - INTERVAL 1 HOUR)`)
+	hold, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback()
+	if _, err := hold.ExecContext(ctx, "SELECT * FROM capture_losses FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	prev := extendResetLossTimeout
+	extendResetLossTimeout = time.Second
+	t.Cleanup(func() { extendResetLossTimeout = prev })
+	start := time.Now()
+	err = extendResetLoss(ctx, db, true)
+	if err == nil {
+		t.Fatal("an extension blocked by a held lock returned no error")
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("the extension gave up after %s, not at its 1s deadline", took)
+	}
+}
+
+// (QA2 3) After a reset, the capture that starts on the new slot closes the
+// reset's loss. A later start with nothing captured in between (a quiet
+// source saves no position, so it still looks like the first run) must not
+// stretch the loss to its own time.
+func TestIntegrationPGRestartAfterResetKeepsTheLossEnd(t *testing.T) {
+	const slot, pub, tbl = "bintrail_lossrec_reset3", "bintrail_lossrec_reset3_pub", "lossrec_reset3_t"
+	pgDSN, repl, dbName, indexDB, pg, detail := resetPGSetup(t, slot, pub, tbl)
+	run := func() {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		runErr := make(chan error, 1)
+		go func() {
+			runErr <- One(ctx, Config{
+				IndexDSN: testutil.BaseDSN() + "/" + dbName, ReplDSN: repl, QueryDSN: pgDSN,
+				SlotName: slot, Publication: pub, ServerID: 4242, Tables: "public." + tbl,
+				BatchSize: 100, Checkpoint: 200 * time.Millisecond,
+			})
+		}()
+		waitCaughtUp(t, "capture attached", 30*time.Second, func() bool {
+			var active bool
+			return pg.QueryRow(context.Background(), "SELECT active FROM pg_replication_slots WHERE slot_name=$1", slot).Scan(&active) == nil && active
+		})
+		cancel()
+		if err := <-runErr; err != nil {
+			t.Fatalf("One: %v", err)
+		}
+	}
+	end := func() (time.Time, bool) {
+		t.Helper()
+		var lostAt time.Time
+		var closed sql.NullTime
+		if err := indexDB.QueryRow("SELECT lost_at, closed_at FROM capture_losses WHERE detail = ?", detail).Scan(&lostAt, &closed); err != nil {
+			t.Fatal(err)
+		}
+		return lostAt, closed.Valid
+	}
+	run()
+	first, closed := end()
+	if !closed {
+		t.Fatal("the start on the new slot did not close the reset's loss")
+	}
+	time.Sleep(2 * time.Second)
+	run()
+	if again, _ := end(); !again.Equal(first) {
+		t.Fatalf("a restart with nothing captured moved the reset's loss end from %v to %v", first, again)
 	}
 }

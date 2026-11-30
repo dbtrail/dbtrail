@@ -241,6 +241,7 @@ CREATE TABLE IF NOT EXISTS capture_losses (
     lost_at      DATETIME        NOT NULL COMMENT 'when the loss was last detected (index clock, UTC), or for a bintrail-pg reset when the next capture started; the lost events come before it',
     detected_at  DATETIME        NOT NULL COMMENT 'when the loss was first detected (index clock, UTC); never moved by a later detection of the same loss',
     detail       TEXT            DEFAULT NULL COMMENT 'human-readable description of the loss, as stream_state.gap_lost_detail had it',
+    closed_at    DATETIME        DEFAULT NULL COMMENT 'for a bintrail-pg reset''s loss: when the capture after the reset started reading its new slot, which is where the loss ends; a closed row is never extended again; NULL for every other loss'
     incident_key CHAR(64)        NOT NULL COMMENT 'SHA-256 of lost_from and detail: a repeated detection of one loss updates its row',
     UNIQUE KEY uk_incident (incident_key),
     INDEX idx_lost_at (lost_at)

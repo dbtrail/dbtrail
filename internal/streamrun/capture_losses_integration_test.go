@@ -5,8 +5,11 @@ package streamrun
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
+
+	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/status"
 	"github.com/dbtrail/dbtrail/internal/testutil"
@@ -207,5 +210,88 @@ func TestIntegrationCaptureLosses_openTransactionStartsTheWindow(t *testing.T) {
 	if !losses[0].From.Time.Equal(open) {
 		t.Fatalf("loss starts at %v, want the open transaction's first row %v (last event %v, committed row %v)",
 			losses[0].From.Time, open, last, committed)
+	}
+}
+
+// (QA2 M3) Rows above the floor AND a source clock running ahead: the open
+// transaction's rows carry the source's clock too, so the checkpoint, on the
+// index's clock, is the oldest of the three and starts the loss.
+func TestIntegrationCaptureLosses_openTransactionWithSourceClockAhead(t *testing.T) {
+	ctx := context.Background()
+	indexDB, _ := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, indexDB)
+	now := time.Now().UTC().Truncate(time.Second)
+	open := now.Add(2 * time.Hour)
+	last := now.Add(3 * time.Hour)
+	testutil.MustExec(t, indexDB, `INSERT INTO binlog_events
+		(event_id, binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values)
+		VALUES (200, 'binlog.000001', 4, 5, ?, 's', 't', 1, '1')`, open)
+	running := &streamState{mode: "gtid", serverID: 1, gtidSet: "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
+		lastEventTime: sql.NullTime{Time: last, Valid: true}, dedupFloorID: 200}
+	if err := saveCheckpoint(indexDB, running); err != nil {
+		t.Fatal(err)
+	}
+	var checkpoint time.Time
+	if err := indexDB.QueryRowContext(ctx, "SELECT last_checkpoint FROM stream_state WHERE id = 1").Scan(&checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	advanced := &streamState{mode: "gtid", serverID: 1, gtidSet: "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-90"}
+	if err := persistGapAutoAdvance(indexDB, advanced, "purged gtids"); err != nil {
+		t.Fatal(err)
+	}
+	losses, _, err := status.LoadCaptureLosses(ctx, indexDB)
+	if err != nil || len(losses) != 1 || !losses[0].From.Valid || !losses[0].From.Time.Equal(checkpoint) {
+		t.Fatalf("got %+v err=%v, want one loss starting at the checkpoint %v (open row %v, last event %v)", losses, err, checkpoint, open, last)
+	}
+}
+
+// (QA2 1) An account whose grants are per TABLE and leave capture_losses out.
+// MySQL answers 1142 for that table whether it exists or not. Capture must do
+// what it did before the table existed, stamp gap_lost_* and advance, instead
+// of stopping with the register empty while the source goes on purging.
+func TestIntegrationCaptureLosses_perTableGrantsWithoutTheTable(t *testing.T) {
+	for _, present := range []bool{false, true} {
+		t.Run(fmt.Sprintf("table present=%v", present), func(t *testing.T) {
+			ctx := context.Background()
+			root, dbName := testutil.CreateTestDB(t)
+			testutil.InitIndexTables(t, root)
+			if !present {
+				testutil.MustExec(t, root, "DROP TABLE capture_losses")
+			}
+			user := fmt.Sprintf("lossrec_pt_%d", time.Now().UnixNano()%1_000_000_000)
+			const pw = "lossrec-pt-pw-1"
+			testutil.MustExec(t, root, fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, pw))
+			t.Cleanup(func() { _, _ = root.Exec(fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", user)) })
+			for _, tbl := range []string{"stream_state", "binlog_events"} {
+				testutil.MustExec(t, root, fmt.Sprintf("GRANT SELECT, INSERT, UPDATE, DELETE ON `%s`.`%s` TO '%s'@'%%'", dbName, tbl, user))
+			}
+			cfg, err := drivermysql.ParseDSN(testutil.IntegrationDSN(dbName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.User, cfg.Passwd = user, pw
+			capDB, err := sql.Open("mysql", cfg.FormatDSN())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer capDB.Close()
+
+			running := &streamState{mode: "position", serverID: 1, binlogFile: "binlog.000001", safeFile: "binlog.000001", safePos: 4}
+			if err := saveCheckpoint(capDB, running); err != nil {
+				t.Fatalf("setup: the account cannot save a checkpoint: %v", err)
+			}
+			advanced := &streamState{mode: "position", serverID: 1, binlogFile: "binlog.000007", safeFile: "binlog.000007", safePos: 4}
+			if err := persistGapAutoAdvance(capDB, advanced, "purged while down"); err != nil {
+				t.Fatalf("a capture_losses this account may not write must not stop capture: %v", err)
+			}
+			var detail sql.NullString
+			var file string
+			if err := root.QueryRowContext(ctx, "SELECT gap_lost_detail, binlog_file FROM stream_state WHERE id = 1").Scan(&detail, &file); err != nil {
+				t.Fatal(err)
+			}
+			if detail.String != "purged while down" || file != "binlog.000007" {
+				t.Fatalf("register %q, checkpoint file %q: want the loss stamped and the checkpoint advanced", detail.String, file)
+			}
+		})
 	}
 }

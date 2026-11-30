@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 
 	drivermysql "github.com/go-sql-driver/mysql"
 )
@@ -47,47 +46,48 @@ const recordCaptureLossSQL = `
 	              FROM stream_state ss WHERE ss.id = 1) AS f) AS src
 	ON DUPLICATE KEY UPDATE lost_at = GREATEST(lost_at, UTC_TIMESTAMP())`
 
-// captureLossesMissingWarn keeps the "capture_losses does not exist" warning
-// to once per process: a supervisor restarts capture after every failure.
-var captureLossesMissingWarn sync.Once
-
 // recordCaptureLoss writes the loss row. It runs before the stream_state
-// stamp and the checkpoint advance (persistGapAutoAdvance), and its failure
-// stops both: an advanced checkpoint with no record of what it skipped is the
-// silent loss the record exists to prevent.
+// stamp and the checkpoint advance (persistGapAutoAdvance), and any failure
+// of it stops both: an advanced checkpoint with no record of what it skipped
+// is the silent loss the record exists to prevent.
 //
-// The one exception is a table that does not exist (MySQL 1146): EnsureSchema
-// creates it, and skips that only when the account may not CREATE, with a
-// warning. Refusing there would stop capture from ever restarting after a loss
-// on such an index; the stream_state stamp that follows is then the whole
-// record, exactly as before the table existed, and the readers, which find no
-// table either, check it. A REFUSED write (1142, 1044) is not that: the table
-// is there and holds earlier losses, so a loss missing from it would vanish
-// from every reader once a later loss replaces the register. It fails, like
-// any other error, and says which grant is missing.
+// The exception is a capture_losses table this account cannot write
+// (captureLossesUnwritable). Stopping there would keep capture down while the
+// source goes on purging, with gap_lost_* still empty, so status and the alarms
+// would say nothing: a worse outage than the record it protects. That case
+// does what every build before the table did, stamp gap_lost_* and advance,
+// and logs an ERROR on every occurrence: this loss is in the register only,
+// and a later loss would replace it there. The readers stay fail-closed: one
+// that may not read the table reports the window as not evaluable.
 func recordCaptureLoss(ctx context.Context, db *sql.DB, detail string) error {
 	if _, err := db.ExecContext(ctx, recordCaptureLossSQL, detail, detail); err != nil {
-		if captureLossesMissing(err) {
-			captureLossesMissingWarn.Do(func() {
-				slog.Warn("capture_losses does not exist on the index; recording capture losses in stream_state only, which keeps the newest loss and not each one's time window",
-					"error", err, "detail", detail)
-			})
+		if captureLossesUnwritable(err) {
+			slog.Error("capture_losses could not be written, so this capture loss is recorded in stream_state.gap_lost_at only, and a later loss will replace it there; "+captureLossesFix,
+				"error", err, "detail", detail)
 			return nil
 		}
-		return fmt.Errorf("record the capture loss in capture_losses"+captureLossesWriteHint+": %w", err)
+		return fmt.Errorf("record the capture loss in capture_losses: %w", err)
 	}
 	return nil
 }
 
-// captureLossesMissing reports a capture_losses table that does not exist
-// (MySQL 1146 naming it; the statement also reads stream_state and binlog_events,
-// and a missing one of those is not this).
-func captureLossesMissing(err error) bool {
+// captureLossesUnwritable reports a capture_losses table this account cannot
+// write: missing (1146 naming it) or refused (1142 naming it, or 1044). With
+// grants per table, MySQL answers 1142, not 1146, for a table that does not
+// exist, so both mean the same thing here.
+func captureLossesUnwritable(err error) bool {
 	var me *drivermysql.MySQLError
-	return errors.As(err, &me) && me.Number == 1146 && strings.Contains(me.Message, "capture_losses")
+	if !errors.As(err, &me) {
+		return false
+	}
+	switch me.Number {
+	case 1044:
+		return true
+	case 1142, 1146:
+		return strings.Contains(me.Message, "capture_losses")
+	}
+	return false
 }
 
-// captureLossesWriteHint is added to a refused write: the account the capture
-// writes the index with needs these grants on the table, which an existing
-// per-table grant list does not cover.
-const captureLossesWriteHint = " (the account that writes the index needs SELECT, INSERT and UPDATE on capture_losses)"
+// captureLossesFix is the remedy every unrecorded loss is logged with.
+const captureLossesFix = "have an account that may CREATE tables in the index database run any capture command (or init) so the table exists, then grant SELECT, INSERT and UPDATE on capture_losses to the account that writes the index"

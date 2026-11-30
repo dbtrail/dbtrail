@@ -441,6 +441,7 @@ func InitIndexTables(t *testing.T, db *sql.DB) {
 		lost_at      DATETIME        NOT NULL,
 		detected_at  DATETIME        NOT NULL,
 		detail       TEXT            DEFAULT NULL,
+		closed_at    DATETIME        DEFAULT NULL,
 		incident_key CHAR(64)        NOT NULL,
 		UNIQUE KEY uk_incident (incident_key),
 		INDEX idx_lost_at (lost_at)

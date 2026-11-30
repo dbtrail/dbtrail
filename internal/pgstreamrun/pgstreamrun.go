@@ -173,7 +173,7 @@ func afterStartedHook(firstRun bool, db *sql.DB) func(context.Context) error {
 		if lostCaptureLock(ctx) {
 			return nil
 		}
-		return extendResetLoss(ctx, db)
+		return extendResetLoss(ctx, db, true)
 	}
 }
 
@@ -393,7 +393,7 @@ func One(ctx context.Context, cfg Config) error {
 		// since the reset is lost too, until this run's slot exists. Extended
 		// here as a lower bound and again once replication has started on
 		// the new slot (afterStartedHook).
-		if err := extendResetLoss(ctx, indexDB); err != nil {
+		if err := extendResetLoss(ctx, indexDB, false); err != nil {
 			return err
 		}
 	}

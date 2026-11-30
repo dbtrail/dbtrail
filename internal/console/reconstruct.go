@@ -818,6 +818,11 @@ func appendRenderGUCsWarning(warnings []string, bmeta baseline.DumpMetadata) []s
 // format the rest of the response uses.
 func captureGapReason(g *reconstruct.CaptureGap) string {
 	since, until := g.Since.UTC().Format(consoleTSFormat), g.Until.UTC().Format(consoleTSFormat)
+	if g.Unevaluable && g.UnevaluableWhy != "" {
+		// The record is there but this account may not read it: updating
+		// the index would not help, the grant would.
+		return fmt.Sprintf("a loss between the snapshot (%s UTC) and %s UTC cannot be ruled out: %s", since, until, g.UnevaluableWhy)
+	}
 	if g.Unevaluable {
 		return fmt.Sprintf("this index is too old to record whether capture lost events, so a loss between the snapshot (%s UTC) "+
 			"and %s UTC cannot be ruled out. Any capture or indexing command updates the index so it can tell", since, until)
@@ -826,8 +831,16 @@ func captureGapReason(g *reconstruct.CaptureGap) string {
 	if detail == "" {
 		detail = "no detail recorded"
 	}
-	return fmt.Sprintf("capture permanently lost events at %s UTC (%s), between the snapshot (%s UTC) and %s UTC. "+
-		"No archive can bring them back", g.At.UTC().Format(consoleTSFormat), detail, since, until)
+	at := g.At.UTC().Format(consoleTSFormat)
+	when := "at some point before " + at + " UTC"
+	switch {
+	case !g.From.IsZero() && g.From.Equal(g.At):
+		when = "at " + at + " UTC"
+	case !g.From.IsZero():
+		when = "between " + g.From.UTC().Format(consoleTSFormat) + " UTC and " + at + " UTC"
+	}
+	return fmt.Sprintf("capture permanently lost events %s (%s), overlapping the window from the snapshot (%s UTC) to %s UTC. "+
+		"No archive can bring them back", when, detail, since, until)
 }
 
 // captureGapRefusal is the 422 for a capture gap the operator did not
