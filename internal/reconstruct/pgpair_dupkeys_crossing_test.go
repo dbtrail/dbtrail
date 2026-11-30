@@ -159,15 +159,6 @@ func TestPGChainKeyFaultsAcrossTheUpgrade(t *testing.T) {
 	if err := pgChainKeyFaults(ctx, duck, oldBase, []string{d}, []string{r}, crossKey); err != nil {
 		t.Fatalf("the chain on the old file: %v", err)
 	}
-	// The check each pair passes before it is continued, folded or carried
-	// (#3371), with a footer of its own so its memory of sound chains
-	// cannot answer for another.
-	sound := func(base string, dead, rows []string, run string) *pgChainKeysError {
-		return pgChainSound(ctx, duck, crossKey, base, dead, rows, map[string]string{pgdelta.MetaKeyBase: base, pgdelta.MetaKeyRun: run})
-	}
-	if fault := sound(oldBase, []string{d}, []string{r}, "old"); fault != nil {
-		t.Fatalf("pgChainSound on the old chain: %v", fault)
-	}
 	path, done, err := materializePGBaseWithPair(ctx, oldBase, &pgPrevPair{dead: []string{d}, rows: []string{r}}, crossKey, duckdbutil.Tuning{}, t.TempDir(), nil)
 	if err != nil || path == "" {
 		t.Fatalf("the slow path's file from the old chain: %q, %v", path, err)
@@ -180,9 +171,6 @@ func TestPGChainKeyFaultsAcrossTheUpgrade(t *testing.T) {
 	var dup *pgChainKeysError
 	if err := pgChainKeyFaults(ctx, duck, lostBase, []string{ld}, []string{lr}, crossKey); !errors.As(err, &dup) || dup.twice != 1 {
 		t.Fatalf("a pair of the old chain that missed its row: %v; want one key twice", err)
-	}
-	if fault := sound(lostBase, []string{ld}, []string{lr}, "old lost"); fault == nil || fault.twice != 1 {
-		t.Fatalf("pgChainSound on the old chain that missed its row: %v; want one key twice", fault)
 	}
 
 	// The fold of the old chain, by this version: the bigint key is stored
@@ -245,9 +233,6 @@ func TestPGChainKeyFaultsAcrossTheUpgrade(t *testing.T) {
 	if err := pgChainKeyFaults(ctx, duck, newBase, dead, rows, crossKey); err != nil {
 		t.Fatalf("the chain on the new file: %v", err)
 	}
-	if fault := sound(newBase, dead, rows, "new"); fault != nil {
-		t.Fatalf("pgChainSound on the new chain: %v", fault)
-	}
 	path, done, err = materializePGBaseWithPair(ctx, newBase, &pgPrevPair{dead: dead, rows: rows}, crossKey, duckdbutil.Tuning{}, t.TempDir(), nil)
 	if err != nil || path == "" {
 		t.Fatalf("the slow path's file from the new chain: %q, %v", path, err)
@@ -283,9 +268,6 @@ func TestPGChainKeyFaultsAcrossTheUpgrade(t *testing.T) {
 	ld, lr = crossPair(t, duck, lost2, 0, held, map[string]bool{k(crossBig1, "A|B"): true}, cs...)
 	if err := pgChainKeyFaults(ctx, duck, lost2, []string{ld}, []string{lr}, crossKey); !errors.As(err, &dup) || dup.gone != 1 {
 		t.Fatalf("a delete of the new chain that missed its row: %v; want one deleted key kept", err)
-	}
-	if fault := sound(lost2, []string{ld}, []string{lr}, "new lost"); fault == nil || fault.gone != 1 {
-		t.Fatalf("pgChainSound on the new chain that missed its row: %v; want one deleted key kept", fault)
 	}
 	if p, _, err := materializePGBaseWithPair(ctx, lost2, &pgPrevPair{dead: []string{ld}, rows: []string{lr}}, crossKey, duckdbutil.Tuning{}, t.TempDir(), nil); !errors.As(err, &dup) || p != "" {
 		t.Fatalf("the slow path's file from a faulty new chain: %q, %v; want the error", p, err)

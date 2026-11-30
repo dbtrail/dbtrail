@@ -15,7 +15,7 @@ import (
 // published.
 func TestChainFaultsReachStatusAndHistory(t *testing.T) {
 	tally := countReuse([]*reconstruct.TableReport{
-		{Schema: "public", Table: "a", PG: true, PGChainFault: "the pair 2 was not published: the table file and its delta together hold 1 key more than once (1 row too many)"},
+		{Schema: "public", Table: "a", PG: true, PGChainFault: "the delta was not folded into its file: the table file and its delta together hold 1 key more than once (1 row too many)"},
 		{Schema: "public", Table: "b", PG: true},
 		nil,
 	})
