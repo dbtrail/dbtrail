@@ -288,7 +288,12 @@ func clearCheckpoint(ctx context.Context, db *sql.DB) (clearOutcome, error) {
 	// and while the row still holds the checkpoint it starts from; the stamp
 	// below clears that checkpoint. An index that does not have the table yet
 	// (reset does not migrate) keeps only the register stamp, as before.
-	if _, err := pgstreamrun.RecordCaptureLoss(ctx, tx, detail); err != nil {
+	unrecordedFrom, err := pgstreamrun.LossStart(ctx, tx)
+	if err != nil {
+		return clearOutcome{}, err
+	}
+	unrecorded, err := pgstreamrun.RecordCaptureLoss(ctx, tx, detail)
+	if err != nil {
 		return clearOutcome{}, err
 	}
 	// The stamp withdraws any acknowledgement of an earlier loss in the same
@@ -305,6 +310,13 @@ func clearCheckpoint(ctx context.Context, db *sql.DB) (clearOutcome, error) {
 	}
 	if err != nil {
 		return clearOutcome{}, err
+	}
+	// A discard capture_losses could not take is marked in stream_state, in
+	// the same transaction; if that fails too, nothing is cleared.
+	if unrecorded {
+		if err := pgstreamrun.MarkLossRecordIncomplete(ctx, tx, unrecordedFrom); err != nil {
+			return clearOutcome{}, err
+		}
 	}
 	if err := clearCaughtUp(ctx, tx); err != nil {
 		return clearOutcome{}, err

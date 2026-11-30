@@ -917,6 +917,19 @@ func EnsureSchema(db *sql.DB) error {
 	// pg_checkpoint_event_id: which event a PostgreSQL capture's saved
 	// position reaches, for readers that must stop at whole transactions
 	// (the tails of fresh mode, #2756).
+	// loss_record_incomplete_from/until: the stretch in which capture lost
+	// events it could not record in capture_losses (an account without the
+	// grant). Readers refuse a window that overlaps it as not evaluable.
+	if err := ensureColumn(db, "stream_state", "loss_record_incomplete_from",
+		`ALTER TABLE stream_state ADD COLUMN loss_record_incomplete_from DATETIME DEFAULT NULL COMMENT 'when capture permanently lost events that could not be recorded in capture_losses (the account that writes the index may not write it): the start of the oldest such loss; NULL with loss_record_incomplete_until set = unknown, it may reach back to the start of the index. Every reader refuses a window that overlaps from..until as not evaluable. Cleared only by an operator (docs/streaming.md)'`,
+	); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "stream_state", "loss_record_incomplete_until",
+		`ALTER TABLE stream_state ADD COLUMN loss_record_incomplete_until DATETIME DEFAULT NULL COMMENT 'the newest detection of a capture loss that could not be recorded in capture_losses; NULL = every loss was recorded. See loss_record_incomplete_from'`,
+	); err != nil {
+		return err
+	}
 	if err := ensureColumn(db, "stream_state", "pg_checkpoint_event_id",
 		`ALTER TABLE stream_state ADD COLUMN pg_checkpoint_event_id BIGINT UNSIGNED DEFAULT NULL COMMENT 'the newest event at or before binlog_position when a PostgreSQL capture saved it after a transaction ended (#2756): every event up to this one whose position is at or before binlog_position belongs to a transaction delivered whole; rows above it may be a transaction still arriving, or one delivered again after a restart; NULL = none yet, or a MySQL/MariaDB capture'`,
 	); err != nil {

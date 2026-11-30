@@ -718,8 +718,15 @@ func persistGapAutoAdvance(db *sql.DB, advanced *streamState, gapMessage string)
 	// The loss row first, while stream_state still holds the checkpoint the
 	// loss starts from (its lost_from); the register stamp and the advance
 	// only after it is durable.
-	if err := recordCaptureLoss(ctx, db, gapMessage); err != nil {
+	unrecorded, err := recordCaptureLoss(ctx, db, gapMessage)
+	if err != nil {
 		return fmt.Errorf("failed to persist gap-loss record before auto-advance: %w", err)
+	}
+	var unrecordedFrom sql.NullTime
+	if unrecorded {
+		if unrecordedFrom, err = lossStart(ctx, db); err != nil {
+			return fmt.Errorf("failed to persist gap-loss record before auto-advance: %w", err)
+		}
 	}
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO stream_state
@@ -733,6 +740,14 @@ func persistGapAutoAdvance(db *sql.DB, advanced *streamState, gapMessage string)
 		    gap_acked_at    = NULL`,
 		append(args, gapMessage)...); err != nil {
 		return fmt.Errorf("failed to persist gap-loss record before auto-advance: %w", err)
+	}
+	// After the stamp, which guarantees the row, and before the advance: a
+	// loss capture_losses could not take is marked in stream_state, and if
+	// that fails too nothing is advanced.
+	if unrecorded {
+		if err := markLossRecordIncomplete(ctx, db, unrecordedFrom); err != nil {
+			return fmt.Errorf("failed to persist gap-loss record before auto-advance: %w", err)
+		}
 	}
 	if err := saveCheckpoint(db, advanced); err != nil {
 		return fmt.Errorf("failed to save advanced checkpoint: %w", err)

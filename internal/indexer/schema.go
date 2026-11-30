@@ -230,6 +230,8 @@ const ddlStreamState = `CREATE TABLE IF NOT EXISTS stream_state (
     pg_capture_from_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'where this PostgreSQL capture started reading its source from (#2843): the replication slot position at its first run, so every commit at or after it was delivered to the index unless a loss is on record; written once, kept by every later checkpoint, removed by bintrail-pg reset; lets a fold prove that capture was attached before a snapshot was taken; NULL = MySQL, a capture built before #2843, or a start that could not be read',
     pg_caught_up_source_at DATETIME(6) DEFAULT NULL COMMENT 'the source''s own clock when this PostgreSQL capture was last caught up with it: every change not yet captured then committed after it (the source''s time on a primary, the commit time of the last replayed transaction on a standby)',
     pg_checkpoint_event_id BIGINT UNSIGNED DEFAULT NULL COMMENT 'the newest event at or before binlog_position when a PostgreSQL capture saved it after a transaction ended (#2756): every event up to this one whose position is at or before binlog_position belongs to a transaction delivered whole; rows above it may be a transaction still arriving, or one delivered again after a restart; NULL = none yet, or a MySQL/MariaDB capture',
+    loss_record_incomplete_from  DATETIME DEFAULT NULL COMMENT 'when capture permanently lost events that could not be recorded in capture_losses (the account that writes the index may not write it): the start of the oldest such loss; NULL with loss_record_incomplete_until set = unknown, it may reach back to the start of the index. Every reader refuses a window that overlaps from..until as not evaluable. Cleared only by an operator (docs/streaming.md)',
+    loss_record_incomplete_until DATETIME DEFAULT NULL COMMENT 'the newest detection of a capture loss that could not be recorded in capture_losses; NULL = every loss was recorded. See loss_record_incomplete_from',
     CONSTRAINT single_row CHECK (id = 1)
 ) ENGINE=InnoDB`
 
@@ -387,7 +389,7 @@ const ddlCaptureLosses = `CREATE TABLE IF NOT EXISTS capture_losses (
     lost_at      DATETIME        NOT NULL COMMENT 'when the loss was last detected (index clock, UTC), or for a bintrail-pg reset when the next capture started; the lost events come before it',
     detected_at  DATETIME        NOT NULL COMMENT 'when the loss was first detected (index clock, UTC); never moved by a later detection of the same loss',
     detail       TEXT            DEFAULT NULL COMMENT 'human-readable description of the loss, as stream_state.gap_lost_detail had it',
-    closed_at    DATETIME        DEFAULT NULL COMMENT 'for a bintrail-pg reset''s loss: when the capture after the reset started reading its new slot, which is where the loss ends; a closed row is never extended again; NULL for every other loss'
+    closed_at    DATETIME        DEFAULT NULL COMMENT 'for a bintrail-pg reset''s loss: when the capture after the reset started reading its new slot, which is where the loss ends; a closed row is never extended again; NULL for every other loss',
     incident_key CHAR(64)        NOT NULL COMMENT 'SHA-256 of lost_from and detail: a repeated detection of one loss updates its row',
     UNIQUE KEY uk_incident (incident_key),
     INDEX idx_lost_at (lost_at)

@@ -164,14 +164,24 @@ func startedHook(ctx context.Context, db *sql.DB, serverID uint32, skips *parser
 // afterStartedHook is the capturer's AfterStarted. On a first run it extends a
 // bintrail-pg reset's loss to now, after the new slot exists: the extension
 // made before the run started does not cover what was committed between it
-// and the slot's creation. A capture that lost its lock writes nothing.
-func afterStartedHook(firstRun bool, db *sql.DB) func(context.Context) error {
+// and the slot's creation. A run that had to create its slot after that loss
+// was already closed records a new loss (recordRecreatedSlot). A capture that
+// lost its lock writes nothing.
+func afterStartedHook(firstRun bool, db *sql.DB, slot string, created func() bool) func(context.Context) error {
 	if !firstRun {
 		return nil
 	}
 	return func(ctx context.Context) error {
 		if lostCaptureLock(ctx) {
 			return nil
+		}
+		// A slot created again after the reset's capture had already
+		// started (and closed the reset's loss): a new loss. Checked first,
+		// so the row it adds is the newest and the extension below leaves it.
+		if created() {
+			if err := recordRecreatedSlot(ctx, db, slot); err != nil {
+				return err
+			}
 		}
 		return extendResetLoss(ctx, db, true)
 	}
@@ -445,6 +455,18 @@ func One(ctx context.Context, cfg Config) error {
 	state.skips = skips
 
 	onPhase, onPhaseDetail := phaseHooks(cfg.Hooks)
+	// Whether this run created its slot (pgcapture calls OnPhase with
+	// PhaseCreatingSlot only when it creates one), for afterStartedHook.
+	var slotCreated atomic.Bool
+	callerPhase := onPhase
+	onPhase = func(phase string) {
+		if phase == pgcapture.PhaseCreatingSlot {
+			slotCreated.Store(true)
+		}
+		if callerPhase != nil {
+			callerPhase(phase)
+		}
+	}
 	loopHooks, markStarted := hooksAfterStart(cfg.Hooks)
 	onStarted := startedHook(ctx, indexDB, state.serverID, skips, cfg.Hooks, logger)
 	cap := pgcapture.New(pgcapture.Config{
@@ -456,7 +478,7 @@ func One(ctx context.Context, cfg Config) error {
 		StartLSN:           pglogrepl.LSN(startLSN),
 		ExpectExistingSlot: saved != nil, // resuming → the slot must still exist + be valid
 		OnStarted:          func() { onStarted(); markStarted() },
-		AfterStarted:       afterStartedHook(firstRun, indexDB),
+		AfterStarted:       afterStartedHook(firstRun, indexDB, cfg.SlotName, slotCreated.Load),
 		OnPhase:            onPhase,
 		OnPhaseDetail:      onPhaseDetail,
 		Logger:             logger,
@@ -604,11 +626,27 @@ func persistSlotLostPG(db *sql.DB, serverID uint32, detail string, logger *slog.
 	// loss starts from. A retry of the same lost slot finds the same row and
 	// extends it, so the first detection is never pushed later (the register
 	// below is, by design: it holds the newest detection).
-	if _, err := RecordCaptureLoss(context.Background(), db, detail); err != nil {
+	ctx := context.Background()
+	from, ferr := LossStart(ctx, db)
+	unwritable, err := RecordCaptureLoss(ctx, db, detail)
+	if err != nil {
 		logger.Error("pgstreamrun: could not record the lost slot in capture_losses; a time window before its newest detection will not be refused",
 			"error", err, "detail", detail)
 	}
-	_, err := db.Exec(`
+	// After the register stamp below, which guarantees the row.
+	defer func() {
+		if !unwritable {
+			return
+		}
+		if ferr != nil {
+			logger.Error("pgstreamrun: could not read where the lost slot's loss starts; marking it as reaching back to the start of the index", "error", ferr)
+			from = sql.NullTime{}
+		}
+		if err := MarkLossRecordIncomplete(ctx, db, from); err != nil {
+			logger.Error("pgstreamrun: the lost slot is in no record a reader trusts", "error", err, "detail", detail)
+		}
+	}()
+	_, err = db.Exec(`
 		INSERT INTO stream_state (id, mode, flavor, server_id, last_checkpoint, gap_lost_at, gap_lost_detail)
 		VALUES (1, 'gtid', ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?)
 		ON DUPLICATE KEY UPDATE

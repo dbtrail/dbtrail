@@ -311,6 +311,13 @@ func captureGapInWindow(ctx context.Context, db *sql.DB, since, until time.Time)
 	if err != nil {
 		return captureGapUnknown, "", err
 	}
+	incomplete, set, err := status.LoadLossRecordIncomplete(ctx, db)
+	if err != nil {
+		return captureGapUnknown, "", err
+	}
+	if set && incomplete.Overlaps(since, until, true) {
+		return captureGapUnknown, status.IncompleteLossRecordWhy(incomplete), nil
+	}
 	v, why := classifyCaptureGap(ss, losses, since, until)
 	return v, why, nil
 }

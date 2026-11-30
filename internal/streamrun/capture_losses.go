@@ -52,21 +52,70 @@ const recordCaptureLossSQL = `
 // is the silent loss the record exists to prevent.
 //
 // The exception is a capture_losses table this account cannot write
-// (captureLossesUnwritable). Stopping there would keep capture down while the
-// source goes on purging, with gap_lost_* still empty, so status and the alarms
-// would say nothing: a worse outage than the record it protects. That case
-// does what every build before the table did, stamp gap_lost_* and advance,
-// and logs an ERROR on every occurrence: this loss is in the register only,
-// and a later loss would replace it there. The readers stay fail-closed: one
-// that may not read the table reports the window as not evaluable.
-func recordCaptureLoss(ctx context.Context, db *sql.DB, detail string) error {
+// (captureLossesUnwritable): unwritable comes back true and err nil.
+// Stopping there would keep capture down while the source goes on purging,
+// with gap_lost_* still empty, so status and the alarms would say nothing.
+// The caller instead stamps gap_lost_* as every build before the table did,
+// records the stretch in stream_state.loss_record_incomplete_* (which every
+// window reader refuses as not evaluable), and only then advances. An ERROR is
+// logged on every occurrence.
+func recordCaptureLoss(ctx context.Context, db *sql.DB, detail string) (unwritable bool, err error) {
 	if _, err := db.ExecContext(ctx, recordCaptureLossSQL, detail, detail); err != nil {
 		if captureLossesUnwritable(err) {
-			slog.Error("capture_losses could not be written, so this capture loss is recorded in stream_state.gap_lost_at only, and a later loss will replace it there; "+captureLossesFix,
+			slog.Error("capture_losses could not be written, so this capture loss is recorded in stream_state.gap_lost_at only, and windows that overlap it are refused as not evaluable until the grant is fixed; "+captureLossesFix,
 				"error", err, "detail", detail)
-			return nil
+			return true, nil
 		}
-		return fmt.Errorf("record the capture loss in capture_losses: %w", err)
+		return false, fmt.Errorf("record the capture loss in capture_losses: %w", err)
+	}
+	return false, nil
+}
+
+// lossStartSQL is where a loss that could not be written into capture_losses
+// starts: the same lost_from recordCaptureLossSQL computes, read from the
+// stream_state row as it is before the stamp and the advance. No row reads as
+// sql.ErrNoRows: the start is unknown.
+const lossStartSQL = `
+	SELECT LEAST(COALESCE(ss.last_event_time, ss.last_checkpoint), ss.last_checkpoint,
+	             COALESCE((SELECT MIN(be.event_timestamp) FROM binlog_events be
+	                        WHERE be.event_id >= ss.dedup_floor_event_id), ss.last_checkpoint))
+	FROM stream_state ss WHERE ss.id = 1`
+
+// markLossRecordIncompleteSQL widens stream_state.loss_record_incomplete_*
+// to cover a loss capture_losses could not take: the oldest start (NULL, an
+// unknown start, stays NULL), the newest detection. Sticky: only an operator
+// clears it (docs/streaming.md). The start is set before the end, so it reads
+// the end as it was.
+const markLossRecordIncompleteSQL = `
+	UPDATE stream_state SET
+		loss_record_incomplete_from  = IF(loss_record_incomplete_until IS NULL, ?, LEAST(loss_record_incomplete_from, ?)),
+		loss_record_incomplete_until = GREATEST(COALESCE(loss_record_incomplete_until, UTC_TIMESTAMP()), UTC_TIMESTAMP())
+	WHERE id = 1`
+
+// lossStart reads lossStartSQL; invalid = unknown (no stream_state row).
+func lossStart(ctx context.Context, db *sql.DB) (sql.NullTime, error) {
+	var from sql.NullTime
+	err := db.QueryRowContext(ctx, lossStartSQL).Scan(&from)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sql.NullTime{}, nil
+	}
+	if err != nil {
+		return sql.NullTime{}, fmt.Errorf("read where the unrecorded capture loss starts: %w", err)
+	}
+	return from, nil
+}
+
+// markLossRecordIncomplete runs markLossRecordIncompleteSQL. Its failure
+// (the columns missing, or this account not allowed to write them either) is
+// the last resort: the caller fails closed, since a loss in no record at all
+// would let every reader take its window for complete.
+func markLossRecordIncomplete(ctx context.Context, db *sql.DB, from sql.NullTime) error {
+	var arg any
+	if from.Valid {
+		arg = from.Time
+	}
+	if _, err := db.ExecContext(ctx, markLossRecordIncompleteSQL, arg, arg); err != nil {
+		return fmt.Errorf("record in stream_state that a capture loss could not be written to capture_losses, so this loss would be in no record a reader trusts; "+captureLossesFix+": %w", err)
 	}
 	return nil
 }

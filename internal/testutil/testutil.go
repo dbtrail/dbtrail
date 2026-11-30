@@ -428,6 +428,8 @@ func InitIndexTables(t *testing.T, db *sql.DB) {
 		pg_capture_from_lsn BIGINT UNSIGNED DEFAULT NULL,
 		pg_caught_up_source_at DATETIME(6) DEFAULT NULL,
 		pg_checkpoint_event_id BIGINT UNSIGNED DEFAULT NULL,
+		loss_record_incomplete_from  DATETIME DEFAULT NULL,
+		loss_record_incomplete_until DATETIME DEFAULT NULL,
 		CONSTRAINT single_row CHECK (id = 1)
 	) ENGINE=InnoDB`)
 

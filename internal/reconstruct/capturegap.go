@@ -118,6 +118,16 @@ func CaptureGapStatus(ctx context.Context, db *sql.DB, since, until time.Time) (
 	if err != nil {
 		return nil, fmt.Errorf("check capture losses: %w", err)
 	}
+	// Losses capture could not write into capture_losses: inside that
+	// stretch a loss may be recorded nowhere, so a window overlapping it
+	// cannot be evaluated.
+	incomplete, set, err := status.LoadLossRecordIncomplete(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("check capture losses: %w", err)
+	}
+	if set && incomplete.Overlaps(since, until, false) {
+		return &CaptureGap{Unevaluable: true, UnevaluableWhy: status.IncompleteLossRecordWhy(incomplete), Since: since, Until: until}, nil
+	}
 	// A nil state with no loss row is an EMPTY stream_state — no streaming
 	// daemon ever ran against this index (file-mode indexing only). That is a
 	// genuine "no loss to record", not an unknown: there is no capture whose

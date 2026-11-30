@@ -82,7 +82,7 @@ func TestIntegrationCaptureLosses_everyLossKeepsItsWindow(t *testing.T) {
 
 	// The same loss detected again (the stamp landed, the checkpoint save did
 	// not): one row, not two.
-	if err := recordCaptureLoss(ctx, indexDB, "second loss"); err != nil {
+	if _, err := recordCaptureLoss(ctx, indexDB, "second loss"); err != nil {
 		t.Fatal(err)
 	}
 	if losses, _, err = status.LoadCaptureLosses(ctx, indexDB); err != nil || len(losses) != 2 {
@@ -151,7 +151,7 @@ func TestIntegrationCaptureLosses_repeatedDetectionExtendsTheEnd(t *testing.T) {
 	if err := saveCheckpoint(indexDB, running); err != nil {
 		t.Fatal(err)
 	}
-	if err := recordCaptureLoss(ctx, indexDB, "purged"); err != nil {
+	if _, err := recordCaptureLoss(ctx, indexDB, "purged"); err != nil {
 		t.Fatal(err)
 	}
 	first, _, err := status.LoadCaptureLosses(ctx, indexDB)
@@ -159,7 +159,7 @@ func TestIntegrationCaptureLosses_repeatedDetectionExtendsTheEnd(t *testing.T) {
 		t.Fatalf("got %+v err=%v", first, err)
 	}
 	time.Sleep(1100 * time.Millisecond)
-	if err := recordCaptureLoss(ctx, indexDB, "purged"); err != nil {
+	if _, err := recordCaptureLoss(ctx, indexDB, "purged"); err != nil {
 		t.Fatal(err)
 	}
 	again, _, err := status.LoadCaptureLosses(ctx, indexDB)

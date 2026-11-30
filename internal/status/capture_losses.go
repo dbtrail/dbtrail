@@ -165,3 +165,43 @@ func registerCovered(reg CaptureLoss, rows []CaptureLoss) bool {
 	}
 	return false
 }
+
+// LoadLossRecordIncomplete reads stream_state's record that capture lost
+// events it could not write into capture_losses (an account without the
+// grant): the stretch loss_record_incomplete_from .. _until, as a
+// CaptureLoss (From invalid = unknown start). set is false when nothing was
+// ever left out, when the columns do not exist yet (an index no build with
+// them migrated, where nothing could have set them), or when there is no
+// stream_state row. Any other error is returned: a failed read is not
+// evidence that every loss was recorded.
+//
+// A reader refuses a window that overlaps the stretch as NOT EVALUABLE: a
+// loss in it may be recorded nowhere, the register having been replaced by a
+// later one. The stretch ends at the newest such detection, so a window that
+// starts after it, once the grant is fixed, is not affected.
+func LoadLossRecordIncomplete(ctx context.Context, db *sql.DB) (gap CaptureLoss, set bool, err error) {
+	var from, until sql.NullTime
+	err = db.QueryRowContext(ctx,
+		`SELECT loss_record_incomplete_from, loss_record_incomplete_until FROM stream_state WHERE id = 1`).Scan(&from, &until)
+	switch {
+	case errors.Is(err, sql.ErrNoRows), isUnknownColumnErr(err), isMissingTableErr(err):
+		return CaptureLoss{}, false, nil
+	case err != nil:
+		return CaptureLoss{}, false, fmt.Errorf("read stream_state.loss_record_incomplete_*: %w", err)
+	case !until.Valid:
+		return CaptureLoss{}, false, nil
+	}
+	return CaptureLoss{From: from, At: until.Time}, true, nil
+}
+
+// IncompleteLossRecordWhy is the finding for a window that overlaps the
+// stretch LoadLossRecordIncomplete reports, for every surface.
+func IncompleteLossRecordWhy(g CaptureLoss) string {
+	at := g.At.UTC().Format(time.RFC3339)
+	span := "at some point before " + at
+	if g.From.Valid {
+		span = "between " + g.From.Time.UTC().Format(time.RFC3339) + " and " + at
+	}
+	return "capture lost events " + span + " that it could not record in capture_losses (the account that writes the index may not write that table), " +
+		"so a loss inside the window cannot be ruled out (grant SELECT, INSERT and UPDATE on capture_losses to that account; windows after " + at + " are not affected)"
+}
