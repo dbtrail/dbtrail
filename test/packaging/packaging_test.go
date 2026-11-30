@@ -670,3 +670,46 @@ func TestPackaging_preremoveStopsThePGRouterOnARemoval(t *testing.T) {
 		}
 	}
 }
+
+// The Linux binaries carry their own C++ library (#3391): without it they need
+// the build machine's libstdc++ (GCC 12 on ubuntu-22.04) and do not start on
+// RHEL, Rocky Linux and AlmaLinux 9. Every build points CGO_LDFLAGS at the
+// folder of its architecture that scripts/static-libstdcxx.sh makes, before
+// the builds, and runs scripts/check-release-binary.sh on what it built.
+// Nothing on a pull request builds the release, so this is the check that
+// runs before a tag.
+func TestPackaging_linuxBinariesCarryTheirCxxLibrary(t *testing.T) {
+	cfg := read(t, "../../build/.goreleaser.yaml")
+	script := read(t, "../../scripts/static-libstdcxx.sh")
+	if !strings.Contains(script, "\nDIR=/tmp/dbtrail-static-libstdcxx\n") {
+		t.Fatal("scripts/static-libstdcxx.sh no longer makes its folders under /tmp/dbtrail-static-libstdcxx, which the config names")
+	}
+	if !regexp.MustCompile(`(?m)^before:\n  hooks:\n(    - .*\n)*    - bash scripts/static-libstdcxx\.sh\n`).MatchString(cfg) {
+		t.Error("build/.goreleaser.yaml does not run scripts/static-libstdcxx.sh before the builds")
+	}
+	start, end := strings.Index(cfg, "\nbuilds:\n"), strings.Index(cfg, "\narchives:\n")
+	if start < 0 || end < start {
+		t.Fatal("no builds: section followed by archives: in build/.goreleaser.yaml")
+	}
+	blocks := strings.Split(cfg[start:end], "\n  - id: ")[1:]
+	if len(blocks) != 4 {
+		t.Fatalf("found %d builds, want 4 (bintrail, bintrail-mcp, bintrail-console, bintrail-pg): the split above no longer reads the file", len(blocks))
+	}
+	for _, b := range blocks {
+		id := strings.SplitN(b, "\n", 2)[0]
+		over := strings.Index(b, "\n    overrides:\n")
+		if over < 0 {
+			t.Errorf("%s: no overrides: block for arm64", id)
+			continue
+		}
+		if !strings.Contains(b[:over], "\n      - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/amd64 -static-libgcc\n") {
+			t.Errorf("%s: the amd64 build does not link the C++ library in", id)
+		}
+		if !strings.Contains(b[over:], "\n          - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/arm64 -static-libgcc\n") {
+			t.Errorf("%s: the arm64 build does not link the C++ library in", id)
+		}
+		if !strings.Contains(b, "\n    hooks:\n      post:\n        - cmd: bash scripts/check-release-binary.sh \"{{ .Path }}\"\n") {
+			t.Errorf("%s: the built binary is not checked by scripts/check-release-binary.sh", id)
+		}
+	}
+}
