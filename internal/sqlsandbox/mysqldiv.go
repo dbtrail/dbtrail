@@ -90,7 +90,8 @@ CREATE OR REPLACE TEMP MACRO _bintrail_div_text(x) AS (
   replace(CAST(x AS VARCHAR), '.', '')
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_uns(x) AS (
-  CAST((x + round(CAST(length(typeof(x)) * 0 AS DECIMAL(1,0)), _bintrail_div_scale(x))) * _bintrail_div_pow10(_bintrail_div_scale(x)) AS HUGEINT)
+  CASE WHEN x IS NULL THEN NULL
+  ELSE CAST((x + round(CAST(0 AS DECIMAL(1,0)), _bintrail_div_scale(x))) * _bintrail_div_pow10(_bintrail_div_scale(x)) AS HUGEINT) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_unit(f) AS (
   round(CAST(_bintrail_div_pow10(18 - f) AS DECIMAL(19,0)) * CAST(0.000000000000000001 AS DECIMAL(18,18)), f)
