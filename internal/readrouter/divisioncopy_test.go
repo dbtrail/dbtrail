@@ -78,6 +78,8 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT a, (SELECT k / 7 FROM u LIMIT 1) FROM t", "", "a scalar subquery"},
 		{"WITH c AS (SELECT k / 7 AS q FROM t) SELECT q FROM c", "", "a WITH"},
 		{"SELECT a, k / 7 AS q FROM t HAVING q > 0.5", "SELECT a, _bintrail_div(k, 7) AS q FROM t HAVING q > 0.5", "HAVING its alias compares the inner one"},
+		{"SELECT DISTINCT k / 7 AS q FROM t HAVING q > 0.5", "", "HAVING its alias under a DISTINCT: removed by the printed one, compared by the inner one"},
+		{"SELECT k / 7 AS q, COUNT(*) FROM t GROUP BY q HAVING q > 0.5", "", "HAVING its alias and grouped by it"},
 		{"SELECT a FROM t ORDER BY k / 7 * 2", "", "sorted by arithmetic"},
 		{"SELECT a FROM t WHERE k / 3 * 100 > 50", "", "compared after arithmetic: the two values part by more than the last decimal"},
 		{"SELECT a FROM t WHERE 50 < k / 3 * 100", "", "compared after arithmetic, on the right of <"},
