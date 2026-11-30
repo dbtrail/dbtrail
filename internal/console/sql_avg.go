@@ -54,6 +54,25 @@ func sqlAvgRefusalFor(narrowed views.Input, statement string, types sqlsandbox.C
 	return ""
 }
 
+// sqlAvgDateRefusalFor says why the copy must not answer a routed statement
+// because it averages arithmetic on dates (readrouter.AvgDateVeto), or "".
+// With no reading of the statement it has nothing to add: one that may call
+// AVG is refused by sqlAvgRefusalFor.
+func sqlAvgDateRefusalFor(narrowed views.Input, types sqlsandbox.ColumnTypes) string {
+	if types == nil {
+		return ""
+	}
+	var dates []string
+	for _, t := range narrowed.SelectedBaselines() {
+		d, _ := t.TypedColumns()
+		dates = append(dates, d...)
+	}
+	if why := types.AvgDateVeto(dates); why != "" {
+		return "the copy does not answer this statement: AVG of arithmetic on a date (" + why + ")"
+	}
+	return ""
+}
+
 // rawAvgCall is AVG called as the copy's own function: the word, not after a
 // letter, a digit, _ or $ (_bintrail_avg is the macro), then white space and
 // a parenthesis or a comment.
@@ -61,4 +80,4 @@ var rawAvgCall = regexp.MustCompile(`(?i)(?:^|[^\pL\pN_$])avg[\s\v]*(?:\(|/\*|--
 
 // mayCallAvg is a word of AVG, or of the copy's macros the router writes it
 // as, anywhere in a statement.
-var mayCallAvg = regexp.MustCompile(`(?i)\b(avg|_bintrail_avg|_bintrail_avg_distinct|_bintrail_avg_int|_bintrail_avg_int_distinct)\b`)
+var mayCallAvg = regexp.MustCompile(`(?i)\b(avg|_bintrail_avg(?:_exact|_int)?(?:_distinct)?)\b`)

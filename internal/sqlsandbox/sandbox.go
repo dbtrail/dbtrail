@@ -488,6 +488,8 @@ type Session struct {
 // AvgVeto is about AVG under routing (#2920): whole are the whole-number
 // columns (TINYINT to BIGINT and BOOL, signed or not) and the DECIMALs, other
 // the rest, and the answer is why an AVG must not be answered by the copy, or "".
+// AvgDateVeto is about an AVG of arithmetic on dates (#3388), whatever the
+// plan: dates are the DATE, DATETIME and TIMESTAMP columns.
 //
 // UnsignedVeto is about arithmetic on UNSIGNED whole numbers under routing
 // (#2848): unsigned are the UNSIGNED TINYINT to BIGINT columns, star says the
@@ -512,6 +514,7 @@ type ColumnTypes interface {
 	FloatVeto(floats []string, star bool) string
 	UnsignedVeto(unsigned []string, star bool) string
 	AvgVeto(whole, other []string) string
+	AvgDateVeto(dates []string) string
 	LengthVeto(safe, other []string) string
 }
 

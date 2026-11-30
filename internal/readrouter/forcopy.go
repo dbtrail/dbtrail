@@ -134,9 +134,9 @@ type CopyOptions struct {
 	// _bintrail_avg and _bintrail_avg_distinct macros (mysqlAvgCall, #2920),
 	// which sqlsandbox defines under Session.MySQLClock: MySQL's average of
 	// whole numbers and DECIMALs, a DECIMAL with the argument's decimals and
-	// four more, computed exactly (#3388), or as _bintrail_avg_int and
-	// _bintrail_avg_int_distinct, of whole numbers alone, where the type of
-	// the argument on the copy may not be MySQL's (avgSources). An AVG
+	// four more, computed exactly (#3388), or as one of the same names with
+	// _exact (an expression: no FLOAT or DOUBLE) or _int (whole numbers alone)
+	// where the copy may type or compute the argument otherwise (avgSources). An AVG
 	// it cannot write so is refused (VetoAvgLeft), and VetoOpts lets AVG past
 	// the veto list only when every call was written. Only the routing port
 	// sets it, and the caller keeps on MySQL an AVG of anything but a
@@ -709,7 +709,7 @@ func (sc scanned) copyText(o CopyOptions) string {
 			if sources == nil {
 				sources = newAvgSources(bl)
 			}
-			call, n, ok := mysqlAvgCall(cp[j.cp+kw:], bl[j.bl+kw:], sources)
+			call, n, ok := mysqlAvgCall(cp[j.cp+kw:], bl, j.bl+kw, sources)
 			if !ok {
 				continue
 			}

@@ -59,35 +59,33 @@ const (
 // DOUBLE and a DECIMAL(38, k+4) over the rest because the DOUBLE branch is cast
 // to the type of the sum times a DECIMAL of 4 decimals.
 //
-// _bintrail_avg_int and _bintrail_avg_int_distinct take whole numbers and
-// BOOLEANs alone and refuse the rest: what the router writes where the type
-// the copy gives the argument may not be MySQL's (readrouter's avgSources).
+// The router writes one of three (readrouter's avgSources), and m is which:
+// _bintrail_avg over a column takes them all ('any'); _bintrail_avg_exact over
+// an expression refuses a FLOAT and a DOUBLE ('exact'), since the copy computes
+// f * 2 over a FLOAT in single precision and MySQL as a DOUBLE, and a SUM of it
+// is a DOUBLE; _bintrail_avg_int, where the type the copy gives the argument
+// may not be MySQL's, takes whole numbers and BOOLEANs alone ('int').
 //
-// Installed after divMacros, whose _bintrail_div_unit they use, and with
-// nowMacros, for a client that writes MySQL (Session.MySQLClock); TEMP, as
-// they are. A macro takes no DISTINCT, so AVG(DISTINCT x) has one of its own.
-const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_check(x) AS (
-  CASE WHEN typeof(x) IN (` + avgWholeTypes + `, 'DOUBLE', 'FLOAT') THEN 0
-  WHEN typeof(x) LIKE 'DECIMAL(%' THEN
+// Installed after divMacros, whose _bintrail_div_unit they use, for a client
+// that writes MySQL (Session.MySQLClock) and a statement that calls one; TEMP,
+// as they are. A macro takes no DISTINCT, so AVG(DISTINCT x) has one of its
+// own.
+const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_check(x, m) AS (
+  CASE WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'BOOLEAN') THEN 0
+  WHEN m <> 'int' AND typeof(x) LIKE 'DECIMAL(%' THEN
     CASE WHEN CAST(regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) AS INTEGER) <= 14 THEN 0 ELSE CAST('` + AvgRefusalDigits + `' AS INTEGER) END
+  WHEN m = 'any' AND typeof(x) IN ('DOUBLE', 'FLOAT') THEN 0
   ELSE CAST('` + avgRefusalType + `' AS INTEGER) END
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_avg_check_distinct(x) AS (
-  CASE WHEN typeof(x) LIKE 'DECIMAL(%' AND regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) IN ('5', '14') THEN CAST('` + avgRefusalCut + `' AS INTEGER)
-  ELSE _bintrail_avg_check(x) END
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_check_distinct(x, m) AS (
+  CASE WHEN m <> 'int' AND typeof(x) LIKE 'DECIMAL(%' AND regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) IN ('5', '14') THEN CAST('` + avgRefusalCut + `' AS INTEGER)
+  ELSE _bintrail_avg_check(x, m) END
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_avg_check_int(x) AS (
-  CASE WHEN typeof(x) IN (` + avgWholeTypes + `) THEN 0
-  ELSE CAST('` + avgRefusalType + `' AS INTEGER) END
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg(x, m) AS (
+  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check(x, m)) = 0 THEN x END
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg(x) AS (
-  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check(x)) = 0 THEN x END
-);
-CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg_distinct(x) AS (
-  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check_distinct(x)) = 0 THEN x END
-);
-CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg_int(x) AS (
-  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check_int(x)) = 0 THEN x END
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg_distinct(x, m) AS (
+  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check_distinct(x, m)) = 0 THEN x END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_scale(s) AS (
   CASE WHEN typeof(s) LIKE 'DECIMAL(%' THEN CAST(regexp_extract(typeof(s), ',([0-9]+)[)]$', 1) AS INTEGER) ELSE 0 END
@@ -105,18 +103,20 @@ CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(n, s) AS (
   END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg(x) AS (
-  _bintrail_avg_of(count(_bintrail_avg_arg(x)), sum(x))
+  _bintrail_avg_of(count(_bintrail_avg_arg(x, 'any')), sum(x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_distinct(x) AS (
-  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x)), sum(DISTINCT x))
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'any')), sum(DISTINCT x))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_exact(x) AS (
+  _bintrail_avg_of(count(_bintrail_avg_arg(x, 'exact')), sum(x))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_exact_distinct(x) AS (
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'exact')), sum(DISTINCT x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_int(x) AS (
-  _bintrail_avg_of(count(_bintrail_avg_arg_int(x)), sum(x))
+  _bintrail_avg_of(count(_bintrail_avg_arg(x, 'int')), sum(x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_int_distinct(x) AS (
-  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_int(x)), sum(DISTINCT x))
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'int')), sum(DISTINCT x))
 );`
-
-// avgWholeTypes are DuckDB's types of a whole number. HUGEINT is what it sums
-// them as: a derived table's SUM.
-const avgWholeTypes = `'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'BOOLEAN'`
