@@ -96,19 +96,26 @@ CREATE OR REPLACE TEMP MACRO _bintrail_div_unit(f) AS (
   round(CAST(_bintrail_div_pow10(18 - f) AS DECIMAL(19,0)) * CAST(0.000000000000000001 AS DECIMAL(18,18)), f)
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_core(n, d) AS (
-  CASE WHEN length(ltrim(_bintrail_div_text(n), '-0')) + _bintrail_div_scale(d) + _bintrail_div_frac(n, d) - _bintrail_div_scale(n) > 37
-    THEN error('` + DivisionRefusalDigits + `')
-  ELSE CAST(sign(_bintrail_div_uns(n)) * sign(_bintrail_div_uns(d))
+  CAST(sign(_bintrail_div_uns(n)) * sign(_bintrail_div_uns(d))
       * ((abs(_bintrail_div_uns(n)) * _bintrail_div_pow10(_bintrail_div_scale(d) + _bintrail_div_frac(n, d) - _bintrail_div_scale(n)))
          // greatest(abs(_bintrail_div_uns(d)), 1)) AS DECIMAL(38,0))
-    * _bintrail_div_unit(_bintrail_div_frac(n, d)) END
+    * _bintrail_div_unit(_bintrail_div_frac(n, d))
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_big(n, d) AS (
+  length(ltrim(_bintrail_div_text(n), '-0')) + _bintrail_div_scale(d) + _bintrail_div_frac(n, d) - _bintrail_div_scale(n) > 37
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div(n, d) AS (
-  CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL ELSE _bintrail_div_core(n, d) END
+  CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL
+  WHEN _bintrail_div_big(n, d) THEN error('` + DivisionRefusalDigits + `')
+  ELSE _bintrail_div_core(n, d) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_shown(n, d) AS (
-  CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL ELSE round(_bintrail_div_core(n, d), _bintrail_div_scale(n) + 4) END
+  CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL
+  WHEN _bintrail_div_big(n, d) THEN error('` + DivisionRefusalDigits + `')
+  ELSE round(_bintrail_div_core(n, d), _bintrail_div_scale(n) + 4) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_round(n, d, k) AS (
-  CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL ELSE round(_bintrail_div_core(n, d), least(k, _bintrail_div_scale(n) + 4)) END
+  CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL
+  WHEN _bintrail_div_big(n, d) THEN error('` + DivisionRefusalDigits + `')
+  ELSE round(_bintrail_div_core(n, d), least(k, _bintrail_div_scale(n) + 4)) END
 );`

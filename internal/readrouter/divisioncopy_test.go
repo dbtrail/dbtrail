@@ -222,9 +222,9 @@ func TestRoundVeto_ofAQuotient(t *testing.T) {
 // The text of each call the rewrite writes is the statement's own text for
 // each side, comments and strings in it included.
 func TestWrapDivisions_keepsTheSidesText(t *testing.T) {
-	in := "SELECT ROUND(SUM(CASE WHEN s = 'a/b' THEN 1 ELSE 0 END) / COUNT(*), 2) FROM t"
+	in := "SELECT ROUND(SUM(CASE WHEN s = 1 /* a/b */ THEN 1 ELSE 0 END) / COUNT(*), 2) FROM t"
 	got := wrapDivisions(in)
-	if !strings.Contains(got, "_bintrail_div_round(SUM(CASE WHEN s = 'a/b' THEN 1 ELSE 0 END), COUNT(*), 2)") {
+	if !strings.Contains(got, "_bintrail_div_round(SUM(CASE WHEN s = 1 /* a/b */ THEN 1 ELSE 0 END), COUNT(*), 2)") {
 		t.Errorf("got %q", got)
 	}
 }
