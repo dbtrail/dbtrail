@@ -79,6 +79,14 @@ func (e *pgChainKeysError) logAttrs() []any {
 		"unbuilt_delta_rows", e.unbuiltChain, "unbuilt_file_rows", e.unbuiltFile, "check_failed", e.err != nil}
 }
 
+// pgFaultDetail is fault in words for a table's report.
+func pgFaultDetail(fault *pgChainKeysError) string {
+	if fault.err != nil {
+		return "the delta could not be checked: " + fault.err.Error()
+	}
+	return fault.Error()
+}
+
 // plural is n and noun, with an s past one.
 func plural(n int64, noun string) string {
 	if n == 1 {

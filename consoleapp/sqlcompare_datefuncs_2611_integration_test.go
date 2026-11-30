@@ -53,7 +53,11 @@ func dateFunctionsRouted(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string)
 			{"2", "2", side, "2024-02-29", "2025-03-01", "2024-02-29 00:00:00", "2024-02-29 12:00:00", "20260115"},
 			{"3", "3", side, day(24 * time.Hour), day(72 * time.Hour), at(time.Hour), at(2 * time.Hour), "2026-01-15 02:00:00+05:00"},
 			{"4", "4", side, "0999-12-31", "2026-12-31", "2026-12-31 00:00:00", "2026-01-04 00:00:00", "2026-1-5"},
-			{"5", "5", side, day(48 * time.Hour), day(0), at(26 * time.Hour), at(30 * time.Hour), "x"},
+			// d is tomorrow in UTC: with row 3's yesterday, one of them is in the
+			// current month of both zones on any day, so "this month" never
+			// matches zero rows (it did from 19:00 UTC on the last day of a month
+			// to the end of the 1st).
+			{"5", "5", side, day(-24 * time.Hour), day(0), at(26 * time.Hour), at(30 * time.Hour), "x"},
 			{"6", "6", side, `\N`, `\N`, `\N`, `\N`, `\N`},
 		}
 	}
