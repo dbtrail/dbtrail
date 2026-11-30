@@ -207,16 +207,16 @@ func newServerRoot(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	writeFile(t, filepath.Join(root, "etc/os-release"), "ID=ubuntu\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\nPRETTY_NAME=\"Ubuntu 22.04.5 LTS\"\n")
+	putFile(t, filepath.Join(root, "etc/os-release"), "ID=ubuntu\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\nPRETTY_NAME=\"Ubuntu 22.04.5 LTS\"\n")
 	setMem(t, root, 8*gib)
 	return root
 }
 
 func setMem(t *testing.T, root string, bytes uint64) {
-	writeFile(t, filepath.Join(root, "proc/meminfo"), fmt.Sprintf("MemTotal:       %d kB\nMemFree:        1000 kB\n", bytes/1024))
+	putFile(t, filepath.Join(root, "proc/meminfo"), fmt.Sprintf("MemTotal:       %d kB\nMemFree:        1000 kB\n", bytes/1024))
 }
 
-func writeFile(t *testing.T, path, body string) {
+func putFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
@@ -232,17 +232,17 @@ func serverStubDir(t *testing.T) (bin, tarball, dir string) {
 	dir = t.TempDir()
 	bin = filepath.Join(dir, "bin")
 	for name, body := range serverStubs {
-		writeFile(t, filepath.Join(bin, name), body)
+		putFile(t, filepath.Join(bin, name), body)
 		os.Chmod(filepath.Join(bin, name), 0o755)
 	}
 	src := filepath.Join(dir, "tar")
 	for name, body := range hsPrograms {
 		p := filepath.Join(src, hsTop, "bin", name)
-		writeFile(t, p, body)
+		putFile(t, p, body)
 		os.Chmod(p, 0o755)
 	}
-	writeFile(t, filepath.Join(src, hsTop, "bin", "mysqld-debug"), "debug build\n")
-	writeFile(t, filepath.Join(src, hsTop, "lib", "libmysqlclient.a"), "static\n")
+	putFile(t, filepath.Join(src, hsTop, "bin", "mysqld-debug"), "debug build\n")
+	putFile(t, filepath.Join(src, hsTop, "lib", "libmysqlclient.a"), "static\n")
 	tarball = filepath.Join(dir, "hs.tar.xz")
 	if out, err := exec.Command("tar", "-cJf", tarball, "-C", src, hsTop).CombinedOutput(); err != nil {
 		t.Fatalf("making the fake download: %v\n%s", err, out)
@@ -584,7 +584,7 @@ func TestServerInstaller_yourOwnServerSetsUpNoHistoryStore(t *testing.T) {
 // no history store.
 func TestServerInstaller_aSettingAlreadyThereIsKept(t *testing.T) {
 	root := newServerRoot(t)
-	writeFile(t, filepath.Join(root, "etc/bintrail/bintrail-console.env"), "BINTRAIL_INDEX_DSN=me:pw@tcp(10.0.0.5:3306)/bintrail_index\nBINTRAIL_CONSOLE_LISTEN=127.0.0.1:8090\n")
+	putFile(t, filepath.Join(root, "etc/bintrail/bintrail-console.env"), "BINTRAIL_INDEX_DSN=me:pw@tcp(10.0.0.5:3306)/bintrail_index\nBINTRAIL_CONSOLE_LISTEN=127.0.0.1:8090\n")
 	r := mustInstall(t, root)
 	if got := r.file(t, "etc/bintrail/bintrail-console.env"); !strings.HasPrefix(got, "BINTRAIL_INDEX_DSN=me:pw@tcp(10.0.0.5:3306)/bintrail_index\n") {
 		t.Errorf("the operator's DSN was changed:\n%s", got)
@@ -617,7 +617,7 @@ func TestServerInstaller_yourOwnServerAfterTheHistoryStoreIsRefused(t *testing.T
 // A data directory this installer has no record of is never written over.
 func TestServerInstaller_aDataDirectoryItDidNotMakeIsRefused(t *testing.T) {
 	root := newServerRoot(t)
-	writeFile(t, filepath.Join(root, "var/lib/dbtrail-history/ibdata1"), "someone else's\n")
+	putFile(t, filepath.Join(root, "var/lib/dbtrail-history/ibdata1"), "someone else's\n")
 	r := installServer(t, root)
 	if !r.failed || !strings.Contains(r.out, "holds files this installer has no record of") {
 		t.Fatalf("not refused:\n%s", r.out)
@@ -748,7 +748,7 @@ func TestServerInstaller_refusals(t *testing.T) {
 		{"not root", nil, []string{"STUB_UID=1000"}, "runs as root:"},
 		{"no systemd", func(root string) { os.RemoveAll(filepath.Join(root, "run/systemd")) }, nil, "does not run systemd"},
 		{"another system", func(root string) {
-			writeFile(t, filepath.Join(root, "etc/os-release"), "ID=fedora\nVERSION_ID=40\nPRETTY_NAME=\"Fedora Linux 40\"\n")
+			putFile(t, filepath.Join(root, "etc/os-release"), "ID=fedora\nVERSION_ID=40\nPRETTY_NAME=\"Fedora Linux 40\"\n")
 		}, nil, "this machine is Fedora Linux 40"},
 		{"another architecture", nil, []string{"STUB_ARCH=riscv64"}, "this one is riscv64"},
 		{"wrong FOR", nil, []string{"DBTRAIL_FOR=oracle"}, `DBTRAIL_FOR is "oracle"`},
