@@ -38,7 +38,9 @@ const AvgRefusal = "the copy cannot average this as MySQL does: the argument of 
 // AvgRefusal instead, while the engine prepares it, before any row (#3388).
 // That happens there because the check is the second argument of a round(),
 // as in divMacros; what it adds to the sum is zero. It is written before the
-// cast, so that it is what fails. Installed with nowMacros, for a client that
+// cast, so that it is what fails. The x IS NULL before both changes no answer:
+// without it the engine does not create the macro, whose round() it would read
+// with x's type not known yet. Installed with nowMacros, for a client that
 // writes MySQL (Session.MySQLClock); TEMP, as they are. A macro takes no
 // DISTINCT, so AVG(DISTINCT x) has one of its own.
 const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(s, n) AS (
@@ -51,7 +53,8 @@ CREATE OR REPLACE TEMP MACRO _bintrail_avg_check(x) AS (
   ELSE CAST('` + AvgRefusal + `' AS INTEGER) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_whole(x) AS (
-  CAST(round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check(x)) AS HUGEINT) + CAST(x AS HUGEINT)
+  CASE WHEN x IS NULL THEN NULL
+  ELSE CAST(round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check(x)) AS HUGEINT) + CAST(x AS HUGEINT) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg(x) AS (
   _bintrail_avg_of(sum(_bintrail_avg_whole(x)), count(x))
