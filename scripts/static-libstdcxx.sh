@@ -21,10 +21,10 @@ DIR=/tmp/dbtrail-static-libstdcxx
 
 make_dir() {
     local arch=$1 cc=$2 lib
-    lib=$("$cc" -print-file-name=libstdc++.a)
+    lib=$("$cc" -print-file-name=libstdc++.a 2>/dev/null) || lib=""
     # gcc prints the bare name back when it has no such file.
     if [ "${lib#/}" = "$lib" ] || [ ! -f "$lib" ]; then
-        echo "static-libstdcxx: $cc has no libstdc++.a (install its g++ package)" >&2
+        echo "static-libstdcxx: $cc gave no libstdc++.a (is it installed, with its g++ package?)" >&2
         exit 1
     fi
     rm -rf "${DIR:?}/$arch"
