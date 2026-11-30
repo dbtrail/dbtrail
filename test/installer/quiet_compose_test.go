@@ -57,48 +57,41 @@ func TestInstaller_dockersMessagesGoToTheLog(t *testing.T) {
 	}
 }
 
-// A failure on the PostgreSQL path names the log and shows none of it: the
-// end of the log is Docker's names for the containers, index-mysql among them.
-// A failed pull still goes on with the images here; a failed start stops.
-func TestInstallerPostgres_aDockerFailureNamesTheLogOnly(t *testing.T) {
-	for _, tc := range []struct {
-		env      string
-		wantFail bool
-	}{{"STUB_PULL_FAIL=1", false}, {"STUB_UP_FAIL=1", true}} {
-		t.Run(tc.env, func(t *testing.T) {
-			r := install(t, "DBTRAIL_FOR=postgres", tc.env)
-			if r.failed != tc.wantFail {
-				t.Fatalf("failed=%v, want %v:\n%s", r.failed, tc.wantFail, r.out)
-			}
-			for _, h := range otherDatabaseLines(r.out, r.dir) {
-				t.Errorf("a Docker failure on the PostgreSQL path names another database: %q", h)
-			}
-			for _, h := range dockerOnScreen(r.out) {
-				t.Errorf("Docker's line %q is on the screen:\n%s", h, r.out)
-			}
-			if !strings.Contains(r.out, "What went wrong is at the end of "+filepath.Join(r.dir, "install.log")) {
-				t.Errorf("the failure does not name the log:\n%s", r.out)
-			}
-			if !strings.Contains(installLog(t, r), "index-mysql") {
-				t.Errorf("Docker's error is not in the log")
-			}
-		})
-	}
-}
-
-// On the MySQL path a failure shows the end of the log, Docker's error
-// included, since there its names say nothing out of place.
-func TestInstaller_aDockerFailureShowsTheEndOfTheLog(t *testing.T) {
-	for _, tc := range []struct{ env, line string }{
-		{"STUB_PULL_FAIL=1", "manifest unknown"},
-		{"STUB_UP_FAIL=1", "dbtrail-index-mysql-1 is unhealthy"},
-	} {
-		t.Run(tc.env, func(t *testing.T) {
-			r := install(t, tc.env)
-			if !strings.Contains(r.out, "The last lines of "+filepath.Join(r.dir, "install.log")) || !strings.Contains(r.out, tc.line) {
-				t.Errorf("the failure does not show the end of the log with %q:\n%s", tc.line, r.out)
-			}
-		})
+// A failure names the log and shows none of it, on both paths: the end of
+// the log is Docker's words (daemon, the container names, index-mysql among
+// them), outside the installer's word list, and on the PostgreSQL path they
+// name another database. A failed pull still goes on with the images here;
+// a failed start stops.
+func TestInstaller_aDockerFailureNamesTheLogOnly(t *testing.T) {
+	for _, forWhom := range []string{"mysql", "postgres"} {
+		for _, tc := range []struct {
+			env, inLog string
+			wantFail   bool
+		}{{"STUB_PULL_FAIL=1", "manifest unknown", false}, {"STUB_UP_FAIL=1", "dbtrail-index-mysql-1 is unhealthy", true}} {
+			t.Run(forWhom+" "+tc.env, func(t *testing.T) {
+				r := install(t, "DBTRAIL_FOR="+forWhom, tc.env)
+				if r.failed != tc.wantFail {
+					t.Fatalf("failed=%v, want %v:\n%s", r.failed, tc.wantFail, r.out)
+				}
+				if forWhom == "postgres" {
+					for _, h := range otherDatabaseLines(r.out, r.dir) {
+						t.Errorf("a Docker failure on the PostgreSQL path names another database: %q", h)
+					}
+				}
+				for _, h := range sentenceHits(t, r.out, r.dir) {
+					t.Errorf("banned in a sentence the installer prints: %s", h)
+				}
+				for _, h := range dockerOnScreen(r.out) {
+					t.Errorf("Docker's line %q is on the screen:\n%s", h, r.out)
+				}
+				if !strings.Contains(r.out, "What went wrong is at the end of "+filepath.Join(r.dir, "install.log")) {
+					t.Errorf("the failure does not name the log:\n%s", r.out)
+				}
+				if !strings.Contains(installLog(t, r), tc.inLog) {
+					t.Errorf("Docker's error %q is not in the log", tc.inLog)
+				}
+			})
+		}
 	}
 }
 

@@ -412,19 +412,15 @@ cd "$DIR"
 LOG="$PWD/install.log"
 
 # logged CMD...: runs CMD with its output in the install log. On a failure
-# the end of the log is shown; for PostgreSQL servers it is only named, since
-# its lines are Docker's names for the stack's containers.
+# the log is named, not shown, on both paths: its lines are Docker's words
+# (daemon, the container names), outside the installer's word list, and on
+# the PostgreSQL path they name another database.
 logged() {
   printf '\n$ %s\n' "$*" >> "$LOG"
   rc=0
   "$@" >> "$LOG" 2>&1 < /dev/null || rc=$?
   [ "$rc" = 0 ] && return 0
-  if [ "$FOR" = postgres ]; then
-    say "What went wrong is at the end of $LOG" >&2
-  else
-    say "The last lines of $LOG:" >&2
-    tail -n 20 "$LOG" >&2
-  fi
+  say "What went wrong is at the end of $LOG" >&2
   return "$rc"
 }
 
