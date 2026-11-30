@@ -577,6 +577,11 @@ func TestPersistGapAutoAdvance_lossRowFirst(t *testing.T) {
 			if (err != nil) != c.wantErr {
 				t.Fatalf("persistGapAutoAdvance = %v, want error: %v", err, c.wantErr)
 			}
+			// It must fail on the loss row itself, before the stamp runs,
+			// not on whatever comes after it.
+			if c.wantErr && !errors.Is(err, c.lossErr) {
+				t.Errorf("persistGapAutoAdvance error = %v, want the loss row's own failure", err)
+			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Errorf("expectations: %v", err)
 			}
