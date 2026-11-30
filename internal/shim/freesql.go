@@ -726,11 +726,11 @@ func (h *Handler) copyDialectUnplanned(qstr string, explainErr error, text bool)
 // does not take (1525, TIMESTAMP '1970-01-01' with no time), and a stored
 // function's wrong arguments (1584).
 var copyDialectCodes = map[uint16]bool{
-	mysql.ER_PARSE_ERROR:  true, // 1064
+	mysql.ER_PARSE_ERROR:       true, // 1064
 	mysql.ER_SP_DOES_NOT_EXIST: true, // 1305
-	1525:                  true, // ER_WRONG_VALUE
-	1584:                  true, // ER_WRONG_PARAMETERS_TO_STORED_FCT
-	1630:                  true, // ER_FUNC_INEXISTENT_NAME_COLLISION
+	1525:                       true, // ER_WRONG_VALUE
+	1584:                       true, // ER_WRONG_PARAMETERS_TO_STORED_FCT
+	1630:                       true, // ER_FUNC_INEXISTENT_NAME_COLLISION
 }
 
 // sourceCanRead asks the source whether the forwarding account may read
@@ -1573,11 +1573,6 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// An expensive statement sent as text, decided by the routing ladder
 	// (heavy.go).
 	sess.HeavyOnCopy = h.router != nil && h.heavy.on
-	if h.router != nil && h.heavy.dialect != "" {
-		// No EXPLAIN vouched for the forwarding account's privileges on
-		// what the statement reads (#3377): the copy asks the source.
-		sess.SourceCanRead = h.sourceCanRead
-	}
 	sess.Types = types
 	// The client wrote STRAIGHT_JOIN, which qstr no longer holds (copyText
 	// rewrote it): the copy makes the joins in the order written, as MySQL.
@@ -1601,6 +1596,11 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	sess.UnchangedWithin = unchangedWithin
 	sess.ResultToFile = toFile
 	sess.BinaryResult = toFile && binary // what it bounds is the file's
+	if h.router != nil && h.heavy.dialect != "" {
+		// No EXPLAIN vouched for the forwarding account's privileges on
+		// what the statement reads (#3377): the copy asks the source.
+		ctx = sqlsandbox.WithSourceCanRead(ctx, h.sourceCanRead)
+	}
 	res, err := h.freeSQL.Run(ctx, stmt, schema, sess)
 	if err == nil && sess.HeavyOnCopy {
 		h.heavy.waived = res.Waived
@@ -1666,11 +1666,14 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 		// Truncated (sqlsandbox.Session.SelectLimit).
 		return nil, rowCapError(qstr, len(res.Rows), vars.selectLimit)
 	}
-	if _, unknown := answerDateDigits(res); unknown >= 0 && h.router != nil {
+	if _, unknown := answerDateDigits(res); unknown >= 0 && h.router != nil && h.heavy.dialect == "" {
 		// Under routing the client expects MySQL's column definitions: a
 		// date and time whose digits the copy cannot tell is MySQL's to
 		// answer (#2849). A decision about the statement, not a fault of the
-		// copy, as a star's columns are (#2111).
+		// copy, as a star's columns are (#2111). Not for a statement in the
+		// copy's SQL MySQL could not plan (#3377): MySQL declares no columns
+		// for it, and the copy prints them as it does on a connection to the
+		// copy alone.
 		return nil, &sqlsandbox.ColumnsDifferError{Reason: fmt.Sprintf("the copy does not answer this statement: it cannot tell how many "+
 			"fractional seconds MySQL declares its column %d (%s) with", unknown+1, res.Columns[unknown].Name)}
 	}

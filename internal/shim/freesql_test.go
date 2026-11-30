@@ -26,6 +26,9 @@ type fakeFreeSQL struct {
 	gotStmt   string
 	gotSchema string
 	gotSess   sqlsandbox.Session
+	// gotCanRead is the privilege check the statement's context carried
+	// (#3377), nil for none.
+	gotCanRead sqlsandbox.SourceCanRead
 	updatedAt time.Time
 	ageCalls  int
 	// onRun, when set, runs inside each ordinary Run, as the wait for a
@@ -68,7 +71,7 @@ func (f *fakeFreeSQL) ResultFileRoom() bool { return !f.noFileRoom }
 func (f *fakeFreeSQL) CopyUpdatedAt(context.Context) time.Time { f.ageCalls++; return f.updatedAt }
 func (f *fakeFreeSQL) RowCap() int                             { return f.rowCap }
 
-func (f *fakeFreeSQL) Run(_ context.Context, statement, schema string, sess sqlsandbox.Session) (sqlsandbox.Result, error) {
+func (f *fakeFreeSQL) Run(ctx context.Context, statement, schema string, sess sqlsandbox.Session) (sqlsandbox.Result, error) {
 	if strings.HasPrefix(statement, copyZoneProbePrefix) {
 		f.zoneProbes++
 		if f.zoneErr != nil {
@@ -83,6 +86,7 @@ func (f *fakeFreeSQL) Run(_ context.Context, statement, schema string, sess sqls
 	}
 	f.calls++
 	f.gotStmt, f.gotSchema, f.gotSess = statement, schema, sess
+	f.gotCanRead = sqlsandbox.SourceCanReadFrom(ctx)
 	if f.onRun != nil {
 		f.onRun()
 	}

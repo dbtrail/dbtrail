@@ -236,7 +236,7 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 					t.Errorf("the copy ran %q (heavy %v), want the statement as written, as an expensive one", f.gotStmt, f.gotSess.HeavyOnCopy)
 				}
 				// No EXPLAIN vouched for the privileges: the copy is to ask.
-				if f.gotSess.SourceCanRead == nil {
+				if f.gotCanRead == nil {
 					t.Error("the copy was not given the source's privilege check")
 				}
 				// The source cannot name the columns of what it cannot plan.
@@ -311,7 +311,7 @@ func TestRouter_copyDialectAsksTheSourceForPrivileges(t *testing.T) {
 	if _, err := h.HandleQuery("SELECT a, count(*) FROM t GROUP BY a"); err != nil {
 		t.Fatal(err)
 	}
-	if f.calls != 1 || f.gotSess.SourceCanRead != nil {
+	if f.calls != 1 || f.gotCanRead != nil {
 		t.Errorf("an expensive statement (copy calls %d) was given the privilege check", f.calls)
 	}
 }

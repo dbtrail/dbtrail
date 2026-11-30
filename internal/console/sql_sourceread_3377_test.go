@@ -22,7 +22,7 @@ func TestSQLSourceReadRefusal(t *testing.T) {
 		name    string
 		refs    sqlsandbox.Refs
 		named   []views.BaselineTable
-		canRead func(context.Context, []sqlsandbox.TableRef) error
+		canRead sqlsandbox.SourceCanRead
 		want    string // a piece of the refusal, "" for none
 	}{
 		{"every table of the copy, readable", sqlsandbox.Refs{Tables: []sqlsandbox.TableRef{{Name: "orders"}, {Schema: "SHOP", Name: "lines"}}}, named, ok, ""},

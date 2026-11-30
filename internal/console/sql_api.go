@@ -693,7 +693,7 @@ func sqlNamedTables(in views.Input, refs sqlsandbox.Refs) []views.BaselineTable 
 // must let the forwarding account read each one (canRead). A statement that
 // may read what it does not name, or names anything else (events, a system
 // table, a file), is refused: the source cannot be asked about it.
-func sqlSourceReadRefusal(ctx context.Context, refs sqlsandbox.Refs, named []views.BaselineTable, canRead func(context.Context, []sqlsandbox.TableRef) error) string {
+func sqlSourceReadRefusal(ctx context.Context, refs sqlsandbox.Refs, named []views.BaselineTable, canRead sqlsandbox.SourceCanRead) string {
 	const prefix = "written in the copy's SQL and not planned by the source: "
 	if refs.Unsure || len(refs.Tables) == 0 {
 		return prefix + "it may read what it does not name, so the source cannot be asked whether it may be read"
@@ -1449,8 +1449,8 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			// A statement the copy answers without a plan of the source's
 			// (#3377): only what the forwarding account may read on the
 			// source, as its EXPLAIN would have required.
-			if sess.SourceCanRead != nil {
-				if why := sqlSourceReadRefusal(ctx, refs, named, sess.SourceCanRead); why != "" {
+			if canRead := sqlsandbox.SourceCanReadFrom(ctx); canRead != nil {
+				if why := sqlSourceReadRefusal(ctx, refs, named, canRead); why != "" {
 					viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 					return "", viewsRefusal
 				}
