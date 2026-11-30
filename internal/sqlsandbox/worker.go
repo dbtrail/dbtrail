@@ -385,6 +385,11 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		if _, err := conn.ExecContext(ctx, avgMacros); err != nil {
 			return sessionErr("define AVG: %v", err)
 		}
+		// And the division of whole numbers and DECIMALs, as MySQL divides
+		// them: a DECIMAL, not a DOUBLE.
+		if _, err := conn.ExecContext(ctx, divMacros); err != nil {
+			return sessionErr("define the division: %v", err)
+		}
 		// And DATE_ADD, and d + INTERVAL n unit (#2800).
 		if _, err := conn.ExecContext(ctx, dateAddMacro); err != nil {
 			return sessionErr("define DATE_ADD: %v", err)

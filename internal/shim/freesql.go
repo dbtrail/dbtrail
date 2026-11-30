@@ -433,8 +433,10 @@ func (h *Handler) copyOpts() readrouter.CopyOptions {
 	// MySQLLength: LENGTH and OCTET_LENGTH as the copy's strlen, a count of
 	// bytes as MySQL's (#2918); the console keeps on MySQL a call whose
 	// argument is not a text column in utf8mb4, utf8mb3 or ascii
-	// (readrouter.LengthVeto).
-	return readrouter.CopyOptions{LikeIgnoresCase: h.routerCfg.LikeIgnoresCase, MySQLClockKeywords: true, MySQLDateFunctions: true, MySQLDateSub: true, MySQLDateAdd: true, MySQLTimestampDiff: true, MySQLAvg: true, MySQLLength: true}
+	// (readrouter.LengthVeto). MySQLDivision: n / d as the copy's macros,
+	// a DECIMAL as MySQL's, defined there too; a / the rewrite does not
+	// write so is the veto list's, as before.
+	return readrouter.CopyOptions{LikeIgnoresCase: h.routerCfg.LikeIgnoresCase, MySQLClockKeywords: true, MySQLDateFunctions: true, MySQLDateSub: true, MySQLDateAdd: true, MySQLTimestampDiff: true, MySQLAvg: true, MySQLLength: true, MySQLDivision: true}
 }
 
 // Close releases what a connection holds: the router's upstream connection,
@@ -519,11 +521,31 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		},
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
-			text, err := copyText(qstr, h.copyOpts())
+			o := h.copyOpts()
+			text, err := copyText(qstr, o)
 			if err != nil {
 				return nil, err
 			}
 			res, err := h.runFreeSQLRouted(currentDB, text, readrouter.ShapeOf(qstr), readrouter.KeepsJoinOrder(qstr), readrouter.HasStraightJoin(qstr), toFile, false, reason, unchangedWithin)
+			if err != nil && h.heavy.on && strings.Contains(err.Error(), sqlsandbox.DivisionRefusalApprox) {
+				// A side of a division the copy was sent as its macro is
+				// not a whole number or a DECIMAL (a DOUBLE): MySQL divides
+				// it as a DOUBLE, and so does the copy's own /. An expensive
+				// statement is answered by the copy as it was before the
+				// division was written as the macro (heavy.go): its own /,
+				// counted as let past the division's veto.
+				o.MySQLDivision = false
+				if readrouter.HardVetoOpts(qstr, o) == "" {
+					if again, aerr := copyText(qstr, o); aerr == nil {
+						if h.heavy.relaxed == "" {
+							h.heavy.relaxed = readrouter.VetoOpts(qstr, o)
+						}
+						res, err = h.runFreeSQLRouted(currentDB, again, readrouter.ShapeOf(qstr), readrouter.KeepsJoinOrder(qstr), readrouter.HasStraightJoin(qstr), toFile, false, reason, unchangedWithin)
+					} else {
+						h.logger.Debug("Engine Routing: an expensive statement could not be written for the copy with its divisions as written; MySQL answers it", "err", aerr)
+					}
+				}
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1057,6 +1079,18 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		h.logger.Debug("Engine Routing: a statement for the copy ended before the copy answered; not forwarded", "err", err)
 		h.observeRoute(RouteRefused, RouteReasonCancelled)
 		return nil, h.freeSQLError(err)
+	}
+	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
+		// The copy's division refused a side that is not a whole number or
+		// a DECIMAL (a DOUBLE, text, a date), or a quotient past the digits
+		// it works with. The veto's case, as before the copy was sent the
+		// division as its macro, not a fault of the copy: no warning, which
+		// would use up the one a fault of the copy gets.
+		why := readrouter.VetoDivisionSide
+		if strings.Contains(err.Error(), sqlsandbox.DivisionRefusalDigits) {
+			why = readrouter.VetoDivisionDigits
+		}
+		return ops.forward(RouteReasonVeto, "veto: "+why)
 	}
 	if err != nil {
 		// The slow path is always right: whatever the copy could not do
