@@ -502,6 +502,11 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 				// by row from the file and the chain before this update,
 				// which it first checks for the same fault.
 				rep.PGChainFault = "the delta was not folded into its file: " + pgFaultDetail(bad)
+				// For the caller's run from the file, if that way fails for
+				// another reason: no pair is written by it either.
+				if prev != nil {
+					prev.fault = bad
+				}
 				attrs := append(append([]any{"schema", in.Schema, "table", in.Table}, bad.logAttrs()...),
 					append([]any{"reason", end, "error", ferr}, steps.attrs(true)...)...)
 				if bad.err != nil {
@@ -800,10 +805,10 @@ type pgPrevPair struct {
 	// may be. size is the file and the chain together, in bytes.
 	over string
 	size int64
-	// fault is set when the file and this chain together hold a key wrongly,
-	// or could not be checked (pgChainKeysError): the table is then written
-	// row by row from the file and every change since it, and no pair is
-	// written.
+	// fault is set when the file and this chain, or this chain and the pair
+	// of the window that ends it, hold a key wrongly, or could not be checked
+	// (pgChainKeysError): a run from the file then writes the table row by
+	// row, with no pair, and never publishes this chain.
 	fault *pgChainKeysError
 	// distrust is set by a write that could not continue this chain for a
 	// reason that is not its size: the caller then reads every change since
@@ -1146,10 +1151,16 @@ func pgPairBeside(basePath string) ([]string, error) {
 // The delta first and the file last, as writePGPair does: until the file is
 // there the table is not in the new folder. It returns the delta's files as
 // the report names them, relative to the snapshot folder.
-func pgCarryForward(ctx context.Context, srcPath, snapshotDir, schema, table string) (linked bool, delta []string, err error) {
+//
+// fault, when not nil, is what this run found in the delta: it is not
+// published again, and the table is refused.
+func pgCarryForward(ctx context.Context, srcPath, snapshotDir, schema, table string, fault *pgChainKeysError) (linked bool, delta []string, err error) {
 	names, err := pgPairBeside(srcPath)
 	if err != nil {
 		return false, nil, err
+	}
+	if fault != nil && len(names) > 0 {
+		return false, nil, fmt.Errorf("the delta beside the table's file is not published again: %w; and the index holds no changes to write the table again from. Take a new snapshot of the table (`bintrail-pg baseline`)", fault)
 	}
 	var made []string
 	undo := func() {

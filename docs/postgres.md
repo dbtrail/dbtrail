@@ -1139,20 +1139,28 @@ What to know:
   the file and all its pairs, so a long chain makes the reports slower), when
   the chain is a day old or its files pass half of the table file's, when its
   file grows too old for the index to reach back, or when the delta cannot be
-  written. That update first checks every key the pairs changed: a key whose
-  newest change is a row must be in the table once, and a key whose newest
-  change is a delete must not be in it. When one is not, nothing is written
-  from the pairs: the table is written row by row, the log has an error line
-  with the counts, the run's detail for the table says so and the run's record
-  counts it (`chain_faults`). The check reads the key columns of the whole
-  file, so it runs then and not at each update. If a pair failed to take away
-  a row it replaces or deletes, the snapshots with that pair can show that
-  row as well, so a report can count a row twice or a row already deleted,
-  until the table is written in full: on a table that keeps changing, at the first update after
-  its 12th pair, or after the chain passes a day or half of the file's size,
-  whichever comes first (about an hour at five-minute updates when every
-  update changes the table); a table that stops changing keeps its file and
-  pairs until its next change, or until its file grows too old for the index.
+  written. When the table is written from its file and pairs, every key the
+  pairs changed is checked first: a key whose newest change is a row must be
+  in the table once, and a key whose newest change is a delete must not be in
+  it. When one is not, the table is written row by row instead: from the file,
+  the pairs before and the new changes when only the new changes were at
+  fault, and otherwise from the file and every change since it. The log has an
+  error line with the counts, the run's detail for the table says so and the run's record
+  counts it (`chain_faults`). A table written again from its file and every
+  change since it, such as when a pair could not be written, does not read the
+  pairs and needs no check. The check reads the key columns of the whole file,
+  so it does not run at each update. If a pair failed to take away a row it
+  replaces or deletes, the snapshots with that pair can show that row as well,
+  so a report can count a row twice or a row already deleted, until the table
+  is written in full. On a table that keeps changing that is the first update
+  after its 12th pair, or after the chain passes a day or half of the file's
+  size, whichever comes first (about an hour at five-minute updates when every
+  update changes the table). A table with no change is carried with its pairs
+  whatever their age, so one that stops changing keeps them until its first
+  change that finds the chain at one of those limits, or until its file grows
+  too old for the index. A table published as it is (capture dropped some of
+  its changes, or has not passed its full read yet) keeps them until its next
+  full read or until it is brought up to date again.
   Everything that
   reads the copy reads them with the file; a views file that follows later
   snapshots (`bintrail views` without `--pin-snapshot`) refuses such a table

@@ -41,8 +41,9 @@ type pgTableInput struct {
 	// chainFault: the chain beside the file holds keys wrongly, or could not
 	// be checked (pgChainKeysError), found when the run before this one set
 	// out to end it. The table is then written row by row by the merge, never
-	// as its file and a pair: a pair written again would be found the way the
-	// one that missed a row was.
+	// as its file and a pair (a pair written again would be found the way the
+	// one that missed a row was), and that chain is never published again
+	// (pgCarryForward).
 	chainFault *pgChainKeysError
 }
 
@@ -165,7 +166,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if why, err := pgHeldForFullRead(ctx, db, cfg, p.baselinePath, bmeta, b); err != nil {
 		return nil, "", fmt.Errorf("%s.%s: %w", schema, table, err)
 	} else if why != "" {
-		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table)
+		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table, p.chainFault)
 		if cerr != nil {
 			return nil, "", fmt.Errorf("carry %s.%s forward as its full read left it: %w", schema, table, cerr)
 		}
@@ -251,7 +252,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			slog.Warn("the table is rebuilt from the index although capture dropped some of its changes; they are missing from the result",
 				"schema", schema, "table", table, "reason", why)
 		case carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, p.baselinePath, 0, nil) && bmeta.PGDeltaSince != "":
-			linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table)
+			linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table, p.chainFault)
 			if cerr != nil {
 				return nil, "", fmt.Errorf("carry %s.%s forward as its last read left it: %w", schema, table, cerr)
 			}
@@ -355,7 +356,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	// (#2757). After the fold, so the change map is known, and after every
 	// refusal above (see ReconstructTable's step 5b for why each matters).
 	if pgCarryForwardEligible(cfg, p.baselinePath, bmeta, fileSince, b.Since, fold.changeCount(), capGap) {
-		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table)
+		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table, p.chainFault)
 		if cerr != nil {
 			return nil, "", fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
 		}

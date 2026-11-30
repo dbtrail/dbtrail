@@ -15,6 +15,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
 	"github.com/dbtrail/dbtrail/internal/pgdelta"
 	"github.com/dbtrail/dbtrail/internal/reconstruct"
+	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
 // onlyRigWarnings fails on any warning in logs but the two the rig gives
@@ -305,5 +306,72 @@ func TestReconstructTables_PGChainCheckCancelled(t *testing.T) {
 	dir := filepath.Join(r.on, reconstruct.SnapshotDirName(at), "public")
 	if entries, rerr := os.ReadDir(dir); rerr == nil && len(entries) > 0 {
 		t.Fatalf("%v left in the snapshot folder", entries)
+	}
+}
+
+// A fold thrown away for a fault, and then the slow path failing for a reason
+// of its own (no room for its temporary file): the table is read again from
+// its file and still written row by row, with no pair, and its report says
+// why.
+func TestReconstructTables_PGFoldFaultThenSlowPathFails(t *testing.T) {
+	reconstruct.SetPGChainMaxAge(t, 6*time.Minute)
+	r := newChainRig(t)
+	f := r.f
+	f.event(0x700, 12*time.Minute, 2, "1", s("one"))
+	f.checkpoint(0x700)
+	r.update(f.at(14 * time.Minute))
+	f.event(0x800, 15*time.Minute, 2, "3", s("three"))
+	f.checkpoint(0x800)
+	checks, failed := reconstruct.CountPGChainChecks(t), false
+	reconstruct.LosePGPositionOnce(t, "3")
+	at := f.at(18 * time.Minute)
+	reps, err := reconstruct.ReconstructTables(context.Background(), reconstruct.FullTableConfig{
+		IndexDSN: f.dsn, BaselineSrc: r.on, Tables: []string{"public.orders"}, At: at, OutputDir: r.on,
+		OutputFormat: reconstruct.OutputFormatParquet, CarryForwardUnchanged: true, Parallelism: 1, ChainStartFloor: f.base,
+		SpaceCheck: func(string, int64) error {
+			if *checks == 1 && !failed {
+				failed = true
+				return errors.New("no room (test)")
+			}
+			return nil
+		},
+	})
+	if err != nil || !failed || *checks != 1 {
+		t.Fatalf("%v, slow path refused %v, %d checks; want the fold's check and the slow path failing before its own", err, failed, *checks)
+	}
+	got, _ := f.state(r.on, at)
+	r.checkWrittenInFull(at, reps[0], got)
+	if got["1"] != "one" || got["3"] != "three" || !strings.Contains(reps[0].PGChainFault, "hold 1 key more than once") {
+		t.Fatalf("1=%q 3=%q, fault %q", got["1"], got["3"], reps[0].PGChainFault)
+	}
+}
+
+// A delta found to hold a key twice is not published again by the run that
+// found it: with the index holding no change any more, the run from the file
+// has nothing to write the table from, and refuses it with the fault instead
+// of carrying the file and that delta.
+func TestReconstructTables_PGFaultyChainNotCarriedByTheRunThatFoundIt(t *testing.T) {
+	r := newChainRig(t)
+	f := r.f
+	f.event(0x700, 12*time.Minute, 2, "1", s("one"))
+	f.checkpoint(0x700)
+	reconstruct.SetPGTableDeltas(t, true)
+	reconstruct.LosePGPositionOnce(t, "1")
+	if _, _, _, err := f.run(r.on, pgRun{at: f.at(14 * time.Minute), carry: true, chainFloor: f.base}); err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustExec(t, f.db, "DELETE FROM binlog_events")
+	reconstruct.SetPGChainMaxAge(t, time.Minute)
+	checks := reconstruct.CountPGChainChecks(t)
+	at := f.at(18 * time.Minute)
+	// The file's bound (9 minutes) is past the line, so it is not carried
+	// while its delta gives a newer one.
+	_, _, reps, err := f.run(r.on, pgRun{at: at, carry: true, chainFloor: f.at(10 * time.Minute)})
+	if err == nil || !strings.Contains(err.Error(), "hold 1 key more than once") || !strings.Contains(err.Error(), "is not published again") {
+		t.Fatalf("%v, %d checks, reports %v; want the table refused with the fault", err, *checks, reps)
+	}
+	t.Logf("refusal: %v", err)
+	if _, serr := os.Stat(f.tableFile(r.on, at)); serr == nil {
+		t.Fatal("the table is in the snapshot folder of the refused update")
 	}
 }
