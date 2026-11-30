@@ -95,6 +95,8 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT k / 1.5e-3 FROM t", "", "an exponent with a sign"},
 		{"SELECT a FROM t WHERE k / 3 = ANY (SELECT 1)", "SELECT a FROM t WHERE _bintrail_div(k, 3) = ANY (SELECT 1)", "a comparison with ANY: the inner one"},
 		{"SELECT a FROM t JOIN u ON t.k / 3 = u.k", "", "a join's ON: MySQL joins by the printed one"},
+		{"SELECT a FROM t JOIN u ON t.id = u.id AND t.k / 3 = u.k", "", "a join's ON, after AND"},
+		{"SELECT a FROM t JOIN u ON u.k = t.k / 3", "", "a join's ON, on the right of ="},
 		{"SELECT COUNT(DISTINCT k / 7) FROM t", "", "COUNT(DISTINCT)"},
 		{"SELECT COUNT(*) OVER (PARTITION BY k / 7) FROM t", "", "PARTITION BY"},
 		{"SELECT a FROM t GROUP BY k / 7 / 3", "", "grouped by a quotient of a quotient"},
