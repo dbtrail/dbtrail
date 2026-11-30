@@ -651,6 +651,28 @@ func TestServerInstaller_aFailedFirstStartCanBeRetried(t *testing.T) {
 	mustInstall(t, root)
 }
 
+// A failure on the PostgreSQL path names no other database either: the log,
+// where the history store's programs speak of themselves, is named, not
+// shown.
+func TestServerInstaller_postgresFailuresNameNoOtherDatabase(t *testing.T) {
+	for _, env := range [][]string{{"STUB_INIT_FAIL=1"}, {"STUB_LDD_MISSING=libaio.so.1"}, {"STUB_SHA_HS=" + strings.Repeat("0", 64)}} {
+		r := installServer(t, newServerRoot(t), append(env, "DBTRAIL_FOR=postgres")...)
+		if !r.failed {
+			t.Fatalf("%v did not fail:\n%s", env, r.out)
+		}
+		for _, line := range strings.Split(r.out, "\n") {
+			if otherDatabaseRE.MatchString(strings.ReplaceAll(line, r.root, "")) {
+				t.Errorf("%v: a failure for PostgreSQL names another database: %q", env, line)
+			}
+		}
+	}
+	// The MySQL path still shows the end of the log.
+	r := installServer(t, newServerRoot(t), "STUB_INIT_FAIL=1")
+	if !strings.Contains(r.out, "The last lines of") || !strings.Contains(r.out, "init failed") {
+		t.Errorf("a failure for MySQL does not show the end of the log:\n%s", r.out)
+	}
+}
+
 // Downloads that are not the pinned files are refused before anything of
 // theirs is installed.
 func TestServerInstaller_aWrongDownloadIsRefused(t *testing.T) {

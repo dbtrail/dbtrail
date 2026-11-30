@@ -324,16 +324,29 @@ is not something a re-run does: the installer refuses `INDEX_DSN` there.
 
 ### Removing it
 
+To remove DBTrail and keep its history, so that running the installer again
+later finds it (the history, the servers you added, the login):
+
 ```sh
 sudo systemctl disable --now bintrail-console bintrail-router bintrail-pg-router dbtrail-history
-sudo apt-get purge bintrail-console
-sudo rm -rf /opt/dbtrail-history /etc/dbtrail-history \
-  /etc/systemd/system/dbtrail-history.service /etc/systemd/system/bintrail-console.service.d/history-store.conf
+sudo apt-get remove bintrail-console
+sudo rm -rf /opt/dbtrail-history
+sudo rm -f /etc/systemd/system/dbtrail-history.service /etc/systemd/system/bintrail-console.service.d/history-store.conf
 sudo systemctl daemon-reload
+```
+
+This keeps `/var/lib/dbtrail-history` (the history) together with
+`/etc/dbtrail-history` (its record and its administrator's password, without
+which the installer will not touch that folder again) and `/var/lib/bintrail`.
+A later run of the installer downloads the programs again and starts on the
+same history.
+
+To remove everything, the history too, run the commands above, then:
+
+```sh
+sudo apt-get purge bintrail-console
+sudo rm -rf /var/lib/dbtrail-history /etc/dbtrail-history /var/lib/bintrail
 sudo userdel dbtrail-history
-# The history itself, and DBTrail's saved servers and login. Delete them only
-# if you do not want them back:
-sudo rm -rf /var/lib/dbtrail-history /var/lib/bintrail
 ```
 
 mydumper, if the installer put it there, stays: `sudo apt-get purge mydumper`

@@ -16,6 +16,9 @@ set -euo pipefail
 READERS=(
   # Globs docs/*.md and docs/*/*.md for sentences one page may carry.
   "test/installer/wordlist_test.go|go test ./test/installer/ -count=1"
+  # Reads README.md for the two ways in each door; its one Glob is over
+  # the stand-in settings folder, never over docs.
+  "test/installer/server_test.go|go test ./test/installer/ -count=1"
   # Walks every .md of the repository for runnable passwords (#2921).
   "cliapp/docspassword_test.go|go test ./cliapp/ -count=1 -run 'MarkdownPages|PublishedPages'"
   # Names the changelog in a comment only; reads docs/console.md and its

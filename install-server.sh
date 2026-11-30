@@ -100,8 +100,14 @@ logged() {
   rc=0
   "$@" >> "$LOG" 2>&1 < /dev/null || rc=$?
   [ "$rc" = 0 ] && return 0
-  say "The last lines of $LOG:" >&2
-  tail -n 20 "$LOG" >&2
+  # For PostgreSQL servers the log is named, not shown: its lines are the
+  # history store's own programs speaking of themselves.
+  if [ "$FOR" = postgres ]; then
+    say "What went wrong is at the end of $LOG." >&2
+  else
+    say "The last lines of $LOG:" >&2
+    tail -n 20 "$LOG" >&2
+  fi
   return "$rc"
 }
 
