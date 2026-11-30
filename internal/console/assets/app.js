@@ -16911,7 +16911,6 @@ function sqlMemoryPanel(st, live, rt) {
 const ROUTE_REASON_TEXT = {
   expensive_plan: "an expensive plan: the copy answered",
   heavy_on_copy: "an expensive plan: the copy answered, though its answer may differ from MySQL's (decimals, an order of text, a type)",
-  copy_dialect: "written in the copy's SQL, which MySQL could not plan: the copy answered",
   tables_unchanged: "an expensive plan over tables with no change since their snapshot: the copy answered, though it is older than the limit",
   cheap_plan: "a cheap plan (a lookup or a small read)",
   bounded_limit: "a small LIMIT MySQL answers without reading past it",

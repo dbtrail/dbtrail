@@ -5,12 +5,12 @@ import "strings"
 // copyOnlyFunctions are functions of the copy's SQL (DuckDB) that neither
 // MySQL nor MariaDB has as a built-in function: a statement that calls one
 // was written for the copy. On a routed connection such a statement cannot
-// be planned by the source (#3377: tplytics' DuckDB text of a sales trend,
-// time_bucket(..., TIMESTAMP '1970-01-01'), was forwarded and failed with
-// 1525 "Incorrect DATETIME value", MySQL refusing the date literal before it
-// got to the function). CopyDialectCall names the call: the port's routing
-// ladder then sends the statement to the copy, and when it still reaches the
-// source, the source's error says why.
+// be planned by the source, so it is forwarded there and fails there, often
+// with an error about something else (#3377: tplytics' DuckDB text of a
+// sales trend, time_bucket(..., TIMESTAMP '1970-01-01'), failed with 1525
+// "Incorrect DATETIME value", MySQL refusing the date literal before it got
+// to the function). CopyDialectCall names the call so that the error can
+// say why.
 //
 // Kept short on purpose, and each one a name no MySQL client writes for
 // MySQL: TestIntegrationCopyDialectHint asks a real MySQL that each is not

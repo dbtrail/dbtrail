@@ -1561,9 +1561,7 @@ func runningMatches(command, info, stmt string, prepared bool) bool {
 // FORMAT=JSON on the source and goes through Policy.DecideStatement. A
 // failure to EXPLAIN (a statement MySQL itself rejects, a lost connection)
 // is returned as an error; the caller forwards the statement, so MySQL's
-// own answer, error included, reaches the client, except a statement in the
-// copy's SQL (CopyDialectCall) that MySQL refused, which the port's routing
-// ladder sends to the copy (#3377).
+// own answer, error included, reaches the client.
 func (f *Forwarder) Decide(ctx context.Context, stmt string) (Decision, error) {
 	if d, ok := f.policy.Prejudge(stmt); ok {
 		return d, nil

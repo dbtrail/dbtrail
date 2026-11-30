@@ -71,9 +71,6 @@ type FreeSQL interface {
 // statement whose plan is cheap is FORWARDED to
 // MySQL and answered with MySQL's own result; only a SELECT whose plan is
 // expensive runs on the copy, and when the copy refuses it MySQL runs it
-// instead. A SELECT sent as text in the copy's SQL that MySQL cannot plan
-// goes to the copy too (#3377, copyDialectUnplanned), and when the copy
-// refuses it MySQL runs it
 // instead. The implementation (internal/readrouter) holds one upstream
 // MySQL connection per client connection, so transactions and USE behave as
 // on MySQL itself, and once that connection is lost it says so on every
@@ -246,13 +243,6 @@ const RouteReasonTablesUnchanged RouteReason = "tables_unchanged"
 // may differ from MySQL's. Apart from expensive_plan, so the tally shows how
 // many answers may.
 const RouteReasonHeavyOnCopy RouteReason = "heavy_on_copy"
-
-// RouteReasonCopyDialect: the copy answered a statement sent as text that is
-// written in the copy's SQL (a function only the copy has, or its :: cast)
-// and that the source could not plan (#3377). MySQL could only have refused
-// it. Apart from expensive_plan and heavy_on_copy: the source gave no plan,
-// and the answer is the copy's by what the client wrote.
-const RouteReasonCopyDialect RouteReason = "copy_dialect"
 
 // RouteReasonCopyBehindSource: the server has a limit on how far behind the
 // source the copy may answer (#2777), and the data the statement would read
@@ -491,10 +481,6 @@ type routeOps struct {
 	// one is answered by the copy even where it may answer otherwise than
 	// MySQL (heavy.go).
 	text bool
-	// runCopyAsWritten, when set, is runCopy for a statement written in the
-	// copy's SQL (#3377, copyDialectUnplanned): the client's text as
-	// written, run as on a connection to the copy alone.
-	runCopyAsWritten func(reason string, unchangedWithin time.Duration) (*mysql.Result, error)
 }
 
 // readWriteRefused is why a read-only port refuses a statement that would
@@ -528,12 +514,6 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		// A prepared statement's EXECUTE written out as text
 		// (HandleStmtExecute) is answered in the binary protocol: not text.
 		text: !h.buffered,
-		// Written in the copy's SQL (#3377): run as a connection to the
-		// copy alone runs it, with none of the translations from MySQL's
-		// SQL (copyAlone in runFreeSQLRouted).
-		runCopyAsWritten: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
-			return h.runFreeSQLRouted(currentDB, qstr, nil, false, false, toFile, false, reason, unchangedWithin)
-		},
 		forward: func(reason RouteReason, detail string) (*mysql.Result, error) {
 			return h.forward(ctx, qstr, reason, detail)
 		},
@@ -700,36 +680,16 @@ func (h *Handler) nameAsSource(res *mysql.Result, names []string, err error) {
 	}
 }
 
-// copyDialectUnplanned is the call of the copy's SQL (readrouter.
-// CopyDialectCall) of a statement the source refused to plan, or "": the
-// statement can then be answered by the copy alone (#3377). Only for a
-// statement sent as text, as an expensive one let past a veto is (heavy.go):
-// a prepared one is prepared on the source first, which refuses it, and its
-// executions never get here. Only when the source itself refused the plan,
-// with its own error: a lost connection, or an answer the port could not
-// read, says nothing of the statement.
-//
-// And only for an error that says the source does not read the statement's
-// SQL (copyDialectCodes). Any other one (a privilege refused, a table that
-// does not exist, a lock) is the source's answer about what the statement
-// reads, and stays the client's. Neither does a parse error vouch for any
-// privilege, since MySQL parses before it checks one: the copy asks the
-// source before it answers (sqlsandbox.Session.SourceCanRead,
-// sourceCanRead).
-func (h *Handler) copyDialectUnplanned(qstr string, explainErr error, text bool) string {
-	var me *mysql.MyError
-	if !text || explainErr == nil || !errors.As(explainErr, &me) || readrouter.IsLost(explainErr) || !copyDialectCodes[me.Code] {
-		return ""
-	}
-	return readrouter.CopyDialectCall(qstr)
-}
+// maxErrMsg is the most of an error message the mysql client shows: its
+// MYSQL_ERRMSG_SIZE is 512 bytes, the last one a NUL.
+const maxErrMsg = 511
 
 // copyDialectCodes are the source's errors for SQL it does not read, as a
 // statement in the copy's SQL gets them on MySQL 8.0, 8.4 and 9.x and on
 // MariaDB: a syntax error (1064, the copy's :: cast), a function that does
 // not exist (1305; 1630 where a space follows the name), a typed literal it
 // does not take (1525, TIMESTAMP '1970-01-01' with no time), and a stored
-// function's wrong arguments (1584).
+// function's wrong arguments (1584). Only these get copyDialectHint.
 var copyDialectCodes = map[uint16]bool{
 	mysql.ER_PARSE_ERROR:       true, // 1064
 	mysql.ER_SP_DOES_NOT_EXIST: true, // 1305
@@ -738,56 +698,29 @@ var copyDialectCodes = map[uint16]bool{
 	1630:                       true, // ER_FUNC_INEXISTENT_NAME_COLLISION
 }
 
-// sourceCanRead asks the source whether the forwarding account may read
-// each table, with a statement that reads none of its rows: what an EXPLAIN
-// of a statement reading them would have asked. Every column, since the
-// statement's own columns are not known here: a grant on some columns only
-// refuses, which keeps the statement on MySQL. Run on this connection's
-// session with the source, while the client's statement waits for the copy;
-// nothing else uses that session meanwhile.
-func (h *Handler) sourceCanRead(ctx context.Context, tables []sqlsandbox.TableRef) error {
-	if len(tables) == 0 {
-		return errors.New("no table to ask about")
-	}
-	quote := func(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
-	for _, t := range tables {
-		if t.Schema == "" || t.Name == "" {
-			return fmt.Errorf("a table with no schema: %q", t.Name)
-		}
-		if _, err := h.router.Forward(ctx, "SELECT * FROM "+quote(t.Schema)+"."+quote(t.Name)+" LIMIT 0", &readrouter.BufferSink{}); err != nil {
-			return fmt.Errorf("%s.%s: %w", t.Schema, t.Name, err)
-		}
-	}
-	return nil
-}
-
-// maxErrMsg is the most of an error message the mysql client shows: its
-// MYSQL_ERRMSG_SIZE is 512 bytes, the last one a NUL.
-const maxErrMsg = 511
-
 // copyDialectHint is what a SELECT forwarded to the source gets back when it
 // was written in the copy's SQL (#3377). On a routed connection such a
-// statement goes to the copy (copyDialectUnplanned), and to MySQL when the
-// copy cannot take it or it was prepared: MySQL refuses it, often for something else
+// statement goes to MySQL (the source cannot plan it, so the router cannot
+// send it to the copy), which refuses it, and often for something else
 // than the copy's function: tplytics' DuckDB text of a sales trend failed
 // with 1525 "Incorrect DATETIME value: '1970-01-01'", MySQL refusing the
 // copy's TIMESTAMP '1970-01-01' before it reached time_bucket. MySQL's error
 // stays its own, same code and state, and its message gets a sentence more:
 // what in the statement is the copy's SQL, and the connection that takes it.
 //
-// Only an error MySQL itself returned for SQL it does not read gets it, and
-// only for a statement that calls a function of the copy's SQL
-// (readrouter.CopyDialectCall): an answer passes as it is (a function of the
-// client's own of that name), and so does a statement written for MySQL,
-// whatever it failed with. The code and the state stay MySQL's, so a client
-// that reads them reads the same.
+// Only an error MySQL itself returned for SQL it does not read
+// (copyDialectCodes) gets it, and only for a statement that calls a function
+// of the copy's SQL (readrouter.CopyDialectCall): an answer passes as it is
+// (a function of the client's own of that name), and so does a statement
+// written for MySQL, whatever it failed with. The code and the state stay
+// MySQL's, so a client that reads them reads the same.
 func (h *Handler) copyDialectHint(qstr string) func(*mysql.Result, error) (*mysql.Result, error) {
 	return func(res *mysql.Result, err error) (*mysql.Result, error) {
 		// Only an error that says the source does not read the statement's
-		// SQL (copyDialectCodes): a privilege refused, a table that does not
+		// SQL (copyDialectCodes). A privilege refused, a table that does not
 		// exist, a statement stopped while it ran (a function of the
 		// client's own under that name) or a lost connection is said as it
-		// is. A privilege refused must not be answered with the way to the
+		// is: a privilege refused must not be answered with the way to the
 		// copy.
 		var me *mysql.MyError
 		if err == nil || !errors.As(err, &me) || !copyDialectCodes[me.Code] {
@@ -841,18 +774,6 @@ func clientProbe(stmt string, err error) bool {
 func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.Result, error) {
 	if err := h.readOnlyRefusal(qstr); err != nil {
 		return nil, err
-	}
-	// A statement in the copy's SQL runs as written (#3377). Chosen here,
-	// before the observers below wrap runCopy, so its answer is counted as
-	// every other answer of the copy's.
-	if asWritten := ops.runCopyAsWritten; asWritten != nil {
-		runCopy := ops.runCopy
-		ops.runCopy = func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
-			if h.heavy.dialect != "" {
-				return asWritten(reason, unchangedWithin)
-			}
-			return runCopy(reason, unchangedWithin)
-		}
 	}
 	if answered := h.routerCfg.Answered; answered != nil {
 		forward, runCopy := ops.forward, ops.runCopy
@@ -973,15 +894,6 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// snapshot listing (an S3 call on an S3 copy), and the cheap reads
 	// this exists to keep fast must not pay it.
 	d, err := ops.decide()
-	if call := h.copyDialectUnplanned(qstr, err, ops.text); call != "" {
-		// Written in the copy's SQL, which the source could not plan
-		// (#3377): only the copy can answer it, so it goes there, held to
-		// every check below as an expensive statement is. What the copy
-		// cannot take still goes to the source, which refuses it, and its
-		// error then says why (copyDialectHint).
-		h.heavy.dialect = call
-		d, err = readrouter.Decision{ToCopy: true, Reason: "written in the copy's SQL (" + call + "), which the source could not plan: " + err.Error()}, nil
-	}
 	if err != nil {
 		if h.heavy.relaxed != "" {
 			// Vetoed, as it was before its plan was asked for; said, or a plan
@@ -1058,10 +970,7 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// before (heavy.go): the veto stands, and the copy is held to every
 	// refusal.
 	h.heavy.on = ops.text && h.sessionInUTC()
-	// Not for a statement in the copy's SQL (#3377): it runs as on a
-	// connection to the copy alone, whose answer under any zone is the one
-	// it gets here.
-	if h.heavy.relaxed != "" && !h.heavy.on && h.heavy.dialect == "" {
+	if h.heavy.relaxed != "" && !h.heavy.on {
 		return ops.forward(RouteReasonVeto, "veto: "+h.heavy.relaxed+"; the session's time zone is not UTC")
 	}
 	res, err := ops.runCopy(d.Reason, unchangedWithin)
@@ -1165,11 +1074,7 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// The copy's side of the trace: forwarded statements log their reason,
 	// so a copy-served one must too, or the log reads as if nothing ever
 	// reached the copy.
-	if why := h.copyReason(unchangedWithin); why == RouteReasonCopyDialect {
-		h.logger.Debug("Engine Routing: served by the copy, written in the copy's SQL, which the source could not plan",
-			"reason", d.Reason, "call", h.heavy.dialect)
-		h.observeRoute(RouteCopy, RouteReasonCopyDialect)
-	} else if why == RouteReasonHeavyOnCopy {
+	if why := h.copyReason(unchangedWithin); why == RouteReasonHeavyOnCopy {
 		h.logger.Debug("Engine Routing: served by the copy, expensive on the source, though the copy may answer otherwise",
 			"reason", d.Reason, "construct", h.heavy.why())
 		h.observeRoute(RouteCopy, RouteReasonHeavyOnCopy)
@@ -1511,12 +1416,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 			}
 		}()
 	}
-	// copyAlone: the statement runs as on a connection to the copy alone.
-	// So does one a routed connection sends the copy because it is written
-	// in the copy's SQL (#3377, copyDialectUnplanned): MySQL could not plan
-	// it, and its answer is to be the one <server>@copy gets.
-	copyAlone := h.router == nil || h.heavy.dialect != ""
-	if copyAlone {
+	if h.router == nil {
 		// Where the copy answers alone there is no MySQL to send a
 		// statement written for MySQL to: one the copy would answer
 		// differently, without an error, is refused with what to write
@@ -1534,7 +1434,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	defer cancel()
 	stmt, schema := rewriteForDuckDB(qstr, schema)
 	showRewritten := stmt != qstr
-	if copyAlone && !showRewritten {
+	if h.router == nil && !showRewritten {
 		// The port without routing reads MySQL's names as the routing
 		// ladder does (readrouter.ForCopy): backtick-quoted names in double
 		// quotes, STRAIGHT_JOIN as the join it means, and the written join order
@@ -1554,7 +1454,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 			}
 		}
 	}
-	if copyAlone {
+	if h.router == nil {
 		// What the copy is about to run still holds MySQL's LIMIT offset,
 		// count: not rewritten above, or sent as written. The copy only
 		// fails on it, in its own words; this says how to write it.
@@ -1591,10 +1491,10 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// and the refusal is the caller's to forward (#2111).
 	// Asked of the connection, not of the reason text: a routing connection
 	// only ever gets here from the ladder.
-	sess.StrictStar = !copyAlone
+	sess.StrictStar = h.router != nil
 	// An expensive statement sent as text, decided by the routing ladder
 	// (heavy.go).
-	sess.HeavyOnCopy = !copyAlone && h.heavy.on
+	sess.HeavyOnCopy = h.router != nil && h.heavy.on
 	sess.Types = types
 	// The client wrote STRAIGHT_JOIN, which qstr no longer holds (copyText
 	// rewrote it): the copy makes the joins in the order written, as MySQL.
@@ -1610,19 +1510,14 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// STRAIGHT_JOIN over tables listed with commas, a STRAIGHT_JOIN mixed
 	// with other joins), never reordered by shape. A port without routing
 	// runs as it always did.
-	sess.JoinOrderByShape = !copyAlone && !keepJoinOrder && !straightJoin
+	sess.JoinOrderByShape = h.router != nil && !keepJoinOrder && !straightJoin
 	// And the filter an OR implies (sqlsandbox's ImpliedInFilters), added
 	// to the text the copy runs after the router has decided to send it
 	// there: what the router counted and decided is the statement's own.
-	sess.ImpliedInFilters = !copyAlone
+	sess.ImpliedInFilters = h.router != nil
 	sess.UnchangedWithin = unchangedWithin
 	sess.ResultToFile = toFile
 	sess.BinaryResult = toFile && binary // what it bounds is the file's
-	if h.router != nil && h.heavy.dialect != "" {
-		// No EXPLAIN vouched for the forwarding account's privileges on
-		// what the statement reads (#3377): the copy asks the source.
-		ctx = sqlsandbox.WithSourceCanRead(ctx, h.sourceCanRead)
-	}
 	res, err := h.freeSQL.Run(ctx, stmt, schema, sess)
 	if err == nil && sess.HeavyOnCopy {
 		h.heavy.waived = res.Waived
@@ -1688,14 +1583,11 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 		// Truncated (sqlsandbox.Session.SelectLimit).
 		return nil, rowCapError(qstr, len(res.Rows), vars.selectLimit)
 	}
-	if _, unknown := answerDateDigits(res); unknown >= 0 && h.router != nil && h.heavy.dialect == "" {
+	if _, unknown := answerDateDigits(res); unknown >= 0 && h.router != nil {
 		// Under routing the client expects MySQL's column definitions: a
 		// date and time whose digits the copy cannot tell is MySQL's to
 		// answer (#2849). A decision about the statement, not a fault of the
-		// copy, as a star's columns are (#2111). Not for a statement in the
-		// copy's SQL MySQL could not plan (#3377): MySQL declares no columns
-		// for it, and the copy prints them as it does on a connection to the
-		// copy alone.
+		// copy, as a star's columns are (#2111).
 		return nil, &sqlsandbox.ColumnsDifferError{Reason: fmt.Sprintf("the copy does not answer this statement: it cannot tell how many "+
 			"fractional seconds MySQL declares its column %d (%s) with", unknown+1, res.Columns[unknown].Name)}
 	}

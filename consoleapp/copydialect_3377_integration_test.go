@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,12 +21,11 @@ import (
 
 // #3377 against a real MySQL and a real copy: tplytics' DuckDB text of its
 // sales trend (Q04) and order intake trend (Q13), sent to a routed
-// connection, cannot be planned by MySQL, which refuses TIMESTAMP
-// '1970-01-01' with 1525. The copy answers them, counted as copy_dialect, with
-// the rows a <server>@copy connection gets. One the copy cannot take (a table
-// not in the copy) goes to MySQL, and its error keeps MySQL's code and text
-// and says after it why; a statement written for MySQL that fails the same
-// way keeps MySQL's error byte for byte.
+// connection, reach MySQL, which refuses TIMESTAMP '1970-01-01' with 1525.
+// The error keeps MySQL's code and text and says after it that the
+// statement is the copy's SQL and which connection takes it; that connection
+// (<server>@copy) answers both. A statement written for MySQL that fails the
+// same way keeps MySQL's error byte for byte.
 func TestIntegrationCopyDialectHint(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	copyDialectHint(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
@@ -118,38 +116,18 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 			t.Fatal(err)
 		}
 	}
-	// A table of the source's that is not in the copy, and one in both that
-	// the forwarding account may not read.
-	if _, err := src.Exec("CREATE TABLE live_only (id INT NOT NULL PRIMARY KEY, d DATETIME)"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := src.Exec("CREATE TABLE secret (id INT NOT NULL PRIMARY KEY, d DATETIME, v VARCHAR(16))"); err != nil {
-		t.Fatal(err)
-	}
-	secretRows := [][]string{{"1", "2026-11-29 06:10:00", "hidden-one"}, {"2", "2026-11-29 07:10:00", "hidden-two"}}
-	for _, r := range secretRows {
-		if _, err := src.Exec("INSERT INTO secret VALUES ('" + strings.Join(r, "','") + "')"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var name, ddl, secretDDL string
+	var name, ddl string
 	if err := src.QueryRow("SHOW CREATE TABLE orders").Scan(&name, &ddl); err != nil {
 		t.Fatal(err)
 	}
-	if err := src.QueryRow("SHOW CREATE TABLE secret").Scan(&name, &secretDDL); err != nil {
-		t.Fatal(err)
-	}
 	baseDir := t.TempDir()
-	writeOrderSnapshot(t, baseDir, srcName, []orderTable{
-		{name: "orders", ddl: ddl + ";\n", rows: rows, footer: true},
-		{name: "secret", ddl: secretDDL + ";\n", rows: secretRows, footer: true},
-	})
+	writeOrderSnapshot(t, baseDir, srcName, []orderTable{{name: "orders", ddl: ddl + ";\n", rows: rows, footer: true}})
 
 	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: tableAccountDSN(t, srcDB, sourceDSN, srcName, "orders", "live_only"), BaselineDir: baseDir})
+	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,97 +167,46 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		return me
 	}
 	viaLogin := openRaw(t, withZone(fmt.Sprintf("reportapp:report-pw@tcp(%s)/%s?parseTime=true&timeout=5s", addr, srcName), "+00:00"))
-	mark := heavyMark(t, srv, ent.ID)
+	for _, c := range []struct {
+		name, stmt string
+		conn       *sql.DB
+	}{{"Q04", tplyticsQ04Copy, routed}, {"Q13", tplyticsQ13Copy, routed}, {"Q04 via an application login", tplyticsQ04Copy, viaLogin}} {
+		want := sourceErr(c.stmt)
+		_, err := c.conn.Exec(c.stmt)
+		var me *drivermysql.MySQLError
+		if !errors.As(err, &me) {
+			t.Fatalf("%s routed: %v, want MySQL's error", c.name, err)
+		}
+		t.Logf("%s routed: %d %s", c.name, me.Number, me.Message)
+		if me.Number != want.Number || me.SQLState != want.SQLState {
+			t.Errorf("%s routed: %d (%s), want the source's %d (%s)", c.name, me.Number, me.SQLState, want.Number, want.SQLState)
+		}
+		for _, part := range []string{want.Message + " (DBTrail: time_bucket is DuckDB SQL, for the copy. This connection is routed", "connect as " + ent.ID + "@copy with the port's password)"} {
+			if !strings.Contains(me.Message, part) {
+				t.Errorf("%s routed: message %q, missing %q", c.name, me.Message, part)
+			}
+		}
+	}
 
-	// What a connection to the copy alone answers, with the buckets the rows
+	// The connection the hint names answers both, with the buckets the rows
 	// fall in, in the copy's own SQL: there a DECIMAL divided by a count is a
 	// DOUBLE, so the average of one bucket is 15 and not MySQL's 15.00.
+	got := scanRows(t, only, tplyticsQ04Copy)
 	wantQ04 := "2026-11-29T06:00:00Z|2|30.00|15;2026-11-29T06:30:00Z|1|30.00|30;2026-11-29T07:00:00Z|1|15.50|15.5"
-	wantQ13 := "2026-11-29T06:00:00Z|4|4;2026-11-29T07:00:00Z|1|5"
-	if got := scanRows(t, only, tplyticsQ04Copy); got != wantQ04 {
+	if got != wantQ04 {
 		t.Errorf("Q04 as %s@copy = %s, want %s", ent.ID, got, wantQ04)
 	}
-	if got := scanRows(t, only, tplyticsQ13Copy); got != wantQ13 {
+	got = scanRows(t, only, tplyticsQ13Copy)
+	wantQ13 := "2026-11-29T06:00:00Z|4|4;2026-11-29T07:00:00Z|1|5"
+	if got != wantQ13 {
 		t.Errorf("Q13 as %s@copy = %s, want %s", ent.ID, got, wantQ13)
-	}
-	mark()
-
-	// The same on a routed connection, and through an application login:
-	// the source cannot plan them, and the copy answers them.
-	for _, c := range []struct {
-		name, stmt, want string
-		conn             *sql.DB
-	}{{"Q04", tplyticsQ04Copy, wantQ04, routed}, {"Q13", tplyticsQ13Copy, wantQ13, routed}, {"Q04 via an application login", tplyticsQ04Copy, wantQ04, viaLogin}} {
-		sourceErr(c.stmt)
-		got := scanRows(t, c.conn, c.stmt)
-		added := mark()
-		t.Logf("%s routed: %s, counted %s", c.name, got, added)
-		// The driver's SET of the session's zone on a new connection is
-		// counted too.
-		if got != c.want || !slices.Contains(strings.Split(added, "+"), "copy_dialect") || strings.Contains(added, "copy_refused") {
-			t.Errorf("%s routed = %s counted %q, want the copy's %s counted copy_dialect", c.name, got, added, c.want)
-		}
-	}
-
-	// One the copy cannot take: MySQL's error, with why and what to do.
-	const notInCopy = "SELECT time_bucket(to_seconds(60), d, TIMESTAMP '1970-01-01') AS p, COUNT(*) FROM live_only GROUP BY 1"
-	want := sourceErr(notInCopy)
-	_, err = routed.Exec(notInCopy)
-	added := mark()
-	var me *drivermysql.MySQLError
-	if !errors.As(err, &me) {
-		t.Fatalf("a table not in the copy, routed: %v, want MySQL's error", err)
-	}
-	t.Logf("a table not in the copy, routed: %d %s (counted %s)", me.Number, me.Message, added)
-	if me.Number != want.Number || me.SQLState != want.SQLState || added == "copy_dialect" {
-		t.Errorf("a table not in the copy, routed: %d (%s) counted %q, want the source's %d (%s), not the copy's", me.Number, me.SQLState, added, want.Number, want.SQLState)
-	}
-	for _, part := range []string{want.Message + " (DBTrail: time_bucket is DuckDB SQL, for the copy. This connection is routed", "connect as " + ent.ID + "@copy with the port's password)"} {
-		if !strings.Contains(me.Message, part) {
-			t.Errorf("a table not in the copy, routed: message %q, missing %q", me.Message, part)
-		}
-	}
-
-	// What the forwarding account may not read is never the copy's to
-	// answer: MySQL parses before it checks a privilege, so its refusal of
-	// the copy's SQL says nothing of one, and the copy asks the source. The
-	// change history (events) is TestIntegrationCopyDialectHistory's: this
-	// copy has none.
-	for _, stmt := range []string{
-		// MySQL refuses the literal before it checks the privilege (1525):
-		// only the copy's own question to the source keeps these off it.
-		"SELECT time_bucket(to_seconds(60), d, TIMESTAMP '1970-01-01') AS p, COUNT(*), SUM(id) FROM secret GROUP BY 1",
-		"SELECT time_bucket(to_seconds(60), o.o_entry_d, TIMESTAMP '1970-01-01') AS p, SUM(s.id) FROM orders o JOIN secret s ON s.id = o.o_id GROUP BY 1",
-		// MySQL refuses the privilege (1142): never the copy's.
-		"SELECT date_trunc('day', d) AS p, COUNT(*) FROM secret GROUP BY 1",
-		"SELECT o.o_id, s.id FROM orders o JOIN secret s ON s.id = o.o_id WHERE strftime(o.o_entry_d, '%Y') = '2026'",
-	} {
-		rows, err := routed.Query(stmt)
-		if err == nil {
-			got := ""
-			for rows.Next() {
-				got += "row "
-			}
-			rows.Close()
-			t.Errorf("%s: answered (%s), want MySQL's refusal", stmt, got)
-			continue
-		}
-		added := mark()
-		var me *drivermysql.MySQLError
-		if !errors.As(err, &me) || strings.Contains(added, "copy_dialect") || strings.Contains(err.Error(), "hidden-") {
-			t.Errorf("%s: %v counted %q, want MySQL's error and not the copy's", stmt, err, added)
-		}
-		// A privilege refused is not answered with the way to the copy.
-		if me != nil && me.Number == 1142 && strings.Contains(me.Message, "@copy") {
-			t.Errorf("%s: a privilege refused names the copy: %s", stmt, me.Message)
-		}
-		t.Logf("%s: %v (counted %s)", stmt, err, added)
 	}
 
 	// Written for MySQL and refused the same way: MySQL's error as it is.
 	const mysqlText = "SELECT COUNT(*) FROM orders WHERE o_entry_d >= TIMESTAMP '1970-01-01'"
-	want = sourceErr(mysqlText)
+	want := sourceErr(mysqlText)
 	_, err = routed.Exec(mysqlText)
+	var me *drivermysql.MySQLError
 	if !errors.As(err, &me) || me.Number != want.Number || me.Message != want.Message {
 		t.Errorf("MySQL text routed: %v, want the source's own %d %q", err, want.Number, want.Message)
 	}
@@ -325,29 +252,4 @@ func scanRows(t *testing.T, db *sql.DB, q string) string {
 		t.Fatal(err)
 	}
 	return strings.Join(out, ";")
-}
-
-// tableAccountDSN creates, on the source, a forwarding account that may read
-// the named tables of schema only, and returns its DSN. Dropped when the
-// test ends.
-func tableAccountDSN(t *testing.T, admin *sql.DB, sourceDSN, schema string, tables ...string) string {
-	t.Helper()
-	cfg, err := drivermysql.ParseDSN(sourceDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	user := fmt.Sprintf("fwdt_%d_%d", time.Now().UnixNano()%1_000_000_000, routeAccountSeq.Add(1))
-	const pass = "Fwd-pw-3377"
-	if _, err := admin.Exec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, pass)); err != nil {
-		t.Fatalf("create the forwarding account: %v", err)
-	}
-	t.Cleanup(func() { _, _ = admin.Exec(fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", user)) })
-	for _, tb := range tables {
-		if _, err := admin.Exec(fmt.Sprintf("GRANT SELECT ON `%s`.`%s` TO '%s'@'%%'", schema, tb, user)); err != nil {
-			t.Fatalf("grant %s: %v", tb, err)
-		}
-	}
-	route := cfg.Clone()
-	route.User, route.Passwd = user, pass
-	return route.FormatDSN()
 }

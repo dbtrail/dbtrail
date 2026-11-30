@@ -1596,10 +1596,6 @@ const liveAttachAlias = "bintrail_live"
 // its spelling.
 const eventsViewName = "events"
 
-// EventsViewKey is the change history's key in a ViewSet and in ViewNames,
-// for a caller that has to tell it from the state views (#3377).
-const EventsViewKey = eventsViewName
-
 // liveSecretName is the DuckDB secret the ATTACH reads credentials from.
 const liveSecretName = "bintrail_index"
 

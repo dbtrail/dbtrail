@@ -687,82 +687,6 @@ func sqlNamedTables(in views.Input, refs sqlsandbox.Refs) []views.BaselineTable 
 	return in.SelectedBaselines()
 }
 
-// sqlSourceReadRefusal is why a statement the copy would answer without a
-// plan of the source's may not be (#3377), or "": every name it reads must
-// land on a state view of the copy, and the source must let the forwarding
-// account read the table behind each one (canRead).
-//
-// A name is resolved as the copy will resolve it, not as the views are
-// picked for it (sqlWantedViews matches a bare name in every schema). A
-// qualified name is the view of that name in that schema. A bare one is the
-// view of that name in the connection's schema, and only when the copy has
-// that schema: the worker applies the USE only then (sqlUsedSchema), and a
-// name the schema in use does not hold falls through to main, where DuckDB
-// keeps events, the change history of EVERY table, and its own catalog
-// views. So a bare name with no schema in use, or one that schema does not
-// hold, is refused, whatever other schema holds a table of that name: that
-// table is not what the copy would read. Names are compared with the views'
-// own (a renamed twin of a table whose name differs only in case is read
-// under its view's name), and so is the probe: the table behind the view.
-//
-// A statement that may read what it does not name (Refs.Unsure), names
-// nothing, or names anything that is not a state view (events, a system
-// table, another catalog), is refused: the source cannot be asked about it.
-func sqlSourceReadRefusal(ctx context.Context, in views.Input, schema string, refs sqlsandbox.Refs, canRead sqlsandbox.SourceCanRead) string {
-	const prefix = "written in the copy's SQL and not planned by the source: "
-	if refs.Unsure || len(refs.Tables) == 0 {
-		return prefix + "it may read what it does not name, so the source cannot be asked whether it may be read"
-	}
-	names := in.ViewNames()
-	// The schema a bare name resolves in: the connection's, when the copy
-	// has it (as the worker applies it), else none.
-	inUse := ""
-	if schema != "" {
-		for _, n := range names {
-			if sqlFoldName(n.Schema) == sqlFoldName(schema) {
-				inUse = n.Schema
-				break
-			}
-		}
-	}
-	keys := views.ViewSet{}
-	for _, r := range refs.Tables {
-		refusal := prefix + "it reads " + r.Name + ", which is no table of the copy the source can be asked about"
-		if r.Catalog != "" && !strings.EqualFold(r.Catalog, "memory") {
-			return refusal
-		}
-		where := r.Schema
-		if where == "" {
-			if inUse == "" {
-				return refusal
-			}
-			where = inUse
-		}
-		key := ""
-		for _, n := range names {
-			if n.Key != views.EventsViewKey && sqlFoldName(n.Schema) == sqlFoldName(where) && sqlFoldName(n.View) == sqlFoldName(r.Name) {
-				key = n.Key
-				break
-			}
-		}
-		if key == "" {
-			return refusal
-		}
-		keys[key] = true
-	}
-	read := in
-	read.OnlyViews = keys
-	behind := read.SelectedBaselines()
-	tables := make([]sqlsandbox.TableRef, 0, len(behind))
-	for _, b := range behind {
-		tables = append(tables, sqlsandbox.TableRef{Schema: b.Schema, Name: b.Table})
-	}
-	if err := canRead(ctx, tables); err != nil {
-		return prefix + "the source does not let it be read: " + err.Error()
-	}
-	return ""
-}
-
 // sqlTailTables is the tables a fresh-mode statement is given tails for, and
 // whether they are known. wanted is sqlWantedViews' answer and named
 // sqlNamedTables'.
@@ -1487,15 +1411,6 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			if why := sqlHiddenNameRefusal(refs, readTables); why != "" {
 				viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 				return "", viewsRefusal
-			}
-			// A statement the copy answers without a plan of the source's
-			// (#3377): only what the forwarding account may read on the
-			// source, as its EXPLAIN would have required.
-			if canRead := sqlsandbox.SourceCanReadFrom(ctx); canRead != nil {
-				if why := sqlSourceReadRefusal(ctx, in, schema, refs, canRead); why != "" {
-					viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
-					return "", viewsRefusal
-				}
 			}
 			// The char(n) columns the PostgreSQL port took as read without
 			// their padding are so in the snapshot this statement reads
