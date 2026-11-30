@@ -46,24 +46,29 @@ func TestPrintChecksPGNoFixBlockUnchanged(t *testing.T) {
 }
 
 // With a block: a check whose remedy is in it says what is wrong and that
-// the block fixes it; another keeps its own remedy; the block comes last,
-// not indented, as it is pasted.
+// the block fixes it; another keeps its own remedy; the notes come
+// before the block, which is not indented, as it is pasted; what to do once it
+// ran comes after.
 func TestPrintChecksPGFixBlock(t *testing.T) {
 	block := "PGDATABASE='shop' psql -X -v ON_ERROR_STOP=1 --single-transaction <<'DBTRAIL_FIX'\nCREATE PUBLICATION \"p\" FOR TABLE\n  \"public\".\"t\";\nDBTRAIL_FIX\n"
 	var out bytes.Buffer
-	printChecks(&out, pgFixReport(block), false)
+	r := pgFixReport(block)
+	r.FixBlockNotes, r.FixBlockAfter = []string{"Decide: x."}, []string{"Restart."}
+	printChecks(&out, r, false)
 	want := "  ok    Source connection\n" +
 		"  FAIL  Publication coverage\n" +
 		"        publication \"p\" does not exist\n" +
-		"        What to do is in the block below.\n" +
+		"        The block below fixes this, or a note says what is left to you.\n" +
 		"  FAIL  Replication slot health\n" +
 		"        wal_status=lost\n" +
 		"        Re-baseline:\n" +
 		"          1. reset\n" +
 		"  warn  Read access to the published tables\n" +
 		"        no SELECT\n" +
-		"        What to do is in the block below.\n" +
-		"\n" + pgFixBlockIntro + "\n\n" + strings.TrimSuffix(block, "\n") + "\n"
+		"        The block below fixes this, or a note says what is left to you.\n" +
+		"  note  Decide: x.\n" +
+		"\n" + pgFixBlockIntro + "\n\n" + strings.TrimSuffix(block, "\n") + "\n" +
+		"\nThen:\n  Restart.\n"
 	if out.String() != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out.String(), want)
 	}
@@ -77,10 +82,10 @@ func TestPrintChecksPGFixBlock(t *testing.T) {
 // The note that no block could be made is said once a check failed.
 func TestPrintChecksPGFixBlockNote(t *testing.T) {
 	r := pgFixReport("")
-	r.FixBlockNote = "DBTrail could not put the fixes together in one block (x), so each check says its own."
+	r.FixBlockNotes = []string{"DBTrail could not put the fixes together in one block (x), so each check says its own."}
 	var out bytes.Buffer
 	printChecks(&out, r, false)
-	if !strings.HasSuffix(out.String(), "        GRANT ...\n  "+r.FixBlockNote+"\n") {
+	if !strings.HasSuffix(out.String(), "        GRANT ...\n  note  "+r.FixBlockNotes[0]+"\n") {
 		t.Errorf("output:\n%s", out.String())
 	}
 	r.Failed = 0

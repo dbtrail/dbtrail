@@ -451,8 +451,11 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 		Optional: r.Optional,
 		Checks:   make([]console.DoctorCheck, len(r.Checks)),
 		// The block is made from the catalog only: no DSN is in it.
-		FixBlock:     fix.Script,
-		FixBlockNote: config.ScrubDSNText(fix.Note, e.SourceDSN, e.DSN),
+		FixBlock:      fix.Script,
+		FixBlockAfter: fix.After,
+	}
+	for _, n := range fix.Notes {
+		out.FixBlockNotes = append(out.FixBlockNotes, config.ScrubDSNText(n, e.SourceDSN, e.DSN))
 	}
 	for i, c := range r.Checks {
 		out.Checks[i] = console.DoctorCheck{

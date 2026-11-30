@@ -52,8 +52,11 @@ type DoctorReport struct {
 	// database (pgstreamrun.FixBlock). DBTrail runs none of it. Empty for a
 	// MySQL or MariaDB source, and when every check passed.
 	FixBlock string `json:"fix_block,omitempty"`
-	// FixBlockNote says why there is no block although a check failed.
-	FixBlockNote string `json:"fix_block_note,omitempty"`
+	// FixBlockNotes is text to read beside the block, never to paste (it
+	// holds names of the database); with no block, why there is none.
+	// FixBlockAfter is what to do once the block ran.
+	FixBlockNotes []string `json:"fix_block_notes,omitempty"`
+	FixBlockAfter []string `json:"fix_block_after,omitempty"`
 }
 
 // MonitorStatus is the supervisor's view of one entry's stream.

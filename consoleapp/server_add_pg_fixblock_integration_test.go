@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -29,12 +30,37 @@ import (
 // and quotes in their names), a partitioned table with a partition in
 // another schema, a role without USAGE or SELECT, and on PostgreSQL 18 a
 // STORED generated column that another publication leaves out. The add
-// fails, prints the block, and changes nothing on the source. The block, run
-// by bash exactly as printed, with the guide's variables set for the
-// superuser (and PGDATABASE set to another database, which the block must
-// not use), fixes it: the add passes, and on 18 the application still
-// updates the table with the generated column.
+// fails, prints the block, and changes nothing on the source. The block,
+// pasted exactly as printed in an interactive bash and zsh on a terminal of
+// their own, with the guide's variables set for the superuser (and PGDATABASE
+// set to another database, which the block must not use), fixes it: the add
+// passes, and on 18 the application still updates the table with the
+// generated column. No name of the database is run by the shell, whatever is
+// in it.
 func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
+	t.Run("bash", func(t *testing.T) { testServerAddPostgresFixBlock(t, "bash", "bash --norc --noprofile -i") })
+	t.Run("zsh", func(t *testing.T) { testServerAddPostgresFixBlock(t, "zsh", "zsh -f -i") })
+}
+
+// pasteIn runs block as if pasted in shell on a terminal of its own, as a
+// person does: script(1) gives it one.
+func pasteIn(ctx context.Context, shell, block string, env []string) ([]byte, error) {
+	run := exec.CommandContext(ctx, "script", "-qefc", shell, "/dev/null")
+	run.Stdin = strings.NewReader(block + "\nexit\n")
+	run.Env = append(append(os.Environ(), "HISTFILE=/dev/null", "TERM=dumb"), env...)
+	return run.CombinedOutput()
+}
+
+func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string) {
+	if runtime.GOOS != "linux" {
+		t.Skip("script(1) is called as Linux has it")
+	}
+	if _, err := exec.LookPath(shellName); err != nil {
+		if os.Getenv("BINTRAIL_REQUIRE_ZSH") != "" {
+			t.Fatal(err)
+		}
+		t.Skip(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	baseDSN := testutil.SkipIfNoPostgres(t)
@@ -48,7 +74,7 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 	t.Logf("psql: %s", psql)
 
 	const (
-		sales, other = "fx Sales", "fx Other"
+		sales, other  = "fx Sales", "fx Other"
 		pub, otherPub = "fx Pub", "fx other pub"
 		slot          = "fx_slot"
 		role, rolePW  = "fx_cap", `pw 'with' "quotes" $x`
@@ -83,19 +109,6 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 	}
 	cleanup()
 	t.Cleanup(cleanup)
-	// The block bounds max_slot_wal_keep_size with ALTER SYSTEM, which
-	// outlives the test on a server other tests share: put it back.
-	_, kept, err := pgText(t, source, "SELECT count(*) FROM pg_file_settings WHERE name = 'max_slot_wal_keep_size' AND sourcefile LIKE '%postgresql.auto.conf'")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if kept[0][0] == "0" {
-		t.Cleanup(func() {
-			quietly("ALTER SYSTEM RESET max_slot_wal_keep_size")
-			quietly("SELECT pg_reload_conf()")
-		})
-	}
-
 	_, rows, err := pgText(t, source, "SELECT current_setting('server_version_num')")
 	if err != nil {
 		t.Fatal(err)
@@ -110,6 +123,15 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 	exec1(`CREATE SCHEMA "` + other + `"`)
 	exec1(`CREATE TABLE "` + sales + `"."Orders" (id int PRIMARY KEY, total numeric)`)
 	exec1(`CREATE TABLE "` + sales + `"."order ""items"" it's" (n int, sku text)`)
+	const pwned = "/tmp/fx_pwned"
+	_ = os.Remove(pwned)
+	hostile := []string{"a$(touch " + pwned + ")", "a`touch " + pwned + "`", "a;touch " + pwned, "x' ; touch " + pwned + " ; '",
+		`b\"s'q $HOME :pw \q`, "DBTRAIL_FIX", "# x", "ev!touch", "nl\nDBTRAIL_FIX\ntouch " + pwned}
+	qi := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+	for _, h := range hostile {
+		exec1(`CREATE TABLE "` + sales + `".` + qi(h) + ` (id int, ` + qi(h) + ` int, PRIMARY KEY (id))`)
+		exec1(`CREATE TABLE "` + sales + `".` + qi("def "+h) + ` (id int CONSTRAINT ` + qi("k"+h) + ` PRIMARY KEY DEFERRABLE)`)
+	}
 	for i := range 22 {
 		exec1(fmt.Sprintf(`CREATE TABLE "%s".t%02d (id int PRIMARY KEY, v text)`, sales, i))
 	}
@@ -121,6 +143,11 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		exec1(`CREATE PUBLICATION "` + otherPub + `" FOR TABLE "` + sales + `".gen_sto`)
 	}
 	exec1(`INSERT INTO "` + sales + `"."Orders" VALUES (1, 10)`)
+	if pg18 {
+		for _, h := range hostile {
+			exec1(`CREATE TABLE "` + sales + `".` + qi("vir "+h) + ` (id int PRIMARY KEY, ` + qi(h) + ` int GENERATED ALWAYS AS (id * 2) VIRTUAL)`)
+		}
+	}
 
 	// What the add could change on the source, read as the superuser.
 	snapshot := func() string {
@@ -190,7 +217,12 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 	if at < 0 {
 		t.Fatalf("no block in the output")
 	}
-	block := text[at+len(pgFixBlockIntro)+2:]
+	block, _, _ := strings.Cut(text[at+len(pgFixBlockIntro)+2:], "\n\nThen:\n")
+	for l := range strings.SplitSeq(block, "\n") {
+		if strings.HasPrefix(l, "#") {
+			t.Errorf("a shell comment in the block: %s", l)
+		}
+	}
 	for _, w := range []string{
 		`CREATE PUBLICATION "fx Pub" FOR TABLE`,
 		`GRANT USAGE ON SCHEMA "fx Other" TO "fx_cap";`,
@@ -209,13 +241,14 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 	// Run it as printed. PGDATABASE names another database: the block
 	// names its own.
 	pw, _ := base.User.Password()
-	run := exec.CommandContext(ctx, "bash", "-c", block)
-	run.Env = append(os.Environ(), "PGHOST="+base.Hostname(), "PGPORT="+base.Port(), "PGUSER="+base.User.Username(),
-		"PGPASSWORD="+pw, "PGDATABASE=postgres", "PGSSLMODE=disable")
-	ran, err := run.CombinedOutput()
+	ran, err := pasteIn(ctx, shell, block, []string{"PGHOST=" + base.Hostname(), "PGPORT=" + base.Port(), "PGUSER=" + base.User.Username(),
+		"PGPASSWORD=" + pw, "PGDATABASE=postgres", "PGSSLMODE=disable"})
 	t.Logf("the block, run:\n%s", ran)
 	if err != nil {
 		t.Fatalf("the block failed: %v", err)
+	}
+	if _, err := os.Stat(pwned); err == nil {
+		t.Fatal("a name of the database was run by the shell")
 	}
 
 	out.Reset()
@@ -224,7 +257,7 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the add after the block: %v", err)
 	}
-	for _, no := range []string{"FAIL", "DBTRAIL_FIX", "warn  Read access", "warn  max_slot_wal_keep_size"} {
+	for _, no := range []string{"FAIL", "DBTRAIL_FIX", "warn  Read access"} {
 		if strings.Contains(out.String(), no) {
 			t.Errorf("the second add still says %q:\n%s", no, out.String())
 		}
@@ -243,6 +276,9 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 	// CI has not: there it skips.
 	t.Run("wal_level_off", func(t *testing.T) {
 		walDSN, restart := os.Getenv("BINTRAIL_TEST_PG_WAL_DSN"), os.Getenv("BINTRAIL_TEST_PG_WAL_RESTART")
+		if shellName != "bash" {
+			t.Skip("the restart is tried once")
+		}
 		if walDSN == "" || restart == "" {
 			t.Skip("BINTRAIL_TEST_PG_WAL_DSN and BINTRAIL_TEST_PG_WAL_RESTART not set")
 		}
@@ -285,17 +321,18 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		if at < 0 {
 			t.Fatal("no block")
 		}
-		block := text[at+len(pgFixBlockIntro)+2:]
-		for _, w := range []string{`-c "ALTER SYSTEM SET wal_level = 'logical'"`, "#   sudo systemctl restart postgresql", `CREATE PUBLICATION "wal_pub" FOR TABLE`} {
+		block, after, _ := strings.Cut(text[at+len(pgFixBlockIntro)+2:], "\n\nThen:\n")
+		if !strings.Contains(after, "sudo systemctl restart postgresql") {
+			t.Errorf("after the block: %q", after)
+		}
+		for _, w := range []string{`-c "ALTER SYSTEM SET wal_level = 'logical'"`, `CREATE PUBLICATION "wal_pub" FOR TABLE`} {
 			if !strings.Contains(block, w) {
 				t.Errorf("the block lacks %s", w)
 			}
 		}
 		wpw, _ := wu.User.Password()
-		run := exec.CommandContext(ctx, "bash", "-c", block)
-		run.Env = append(os.Environ(), "PGHOST="+wu.Hostname(), "PGPORT="+wu.Port(), "PGUSER="+wu.User.Username(),
-			"PGPASSWORD="+wpw, "PGDATABASE=postgres", "PGSSLMODE=disable")
-		ran, err := run.CombinedOutput()
+		ran, err := pasteIn(ctx, shell, block, []string{"PGHOST=" + wu.Hostname(), "PGPORT=" + wu.Port(), "PGUSER=" + wu.User.Username(),
+			"PGPASSWORD=" + wpw, "PGDATABASE=postgres", "PGSSLMODE=disable"})
 		t.Logf("the block, run:\n%s", ran)
 		if err != nil {
 			t.Fatalf("the block: %v", err)

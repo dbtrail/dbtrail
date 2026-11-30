@@ -247,7 +247,7 @@ const (
 func QuerySourceKind(ctx context.Context, conn *pgx.Conn) (SourceKind, error) {
 	var aurora, rds, cloudsql, azure bool
 	err := conn.QueryRow(ctx, `SELECT
-		EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'aurora_version'),
+		EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'aurora_version' AND pronamespace = 'pg_catalog'::regnamespace),
 		current_setting('rds.logical_replication', true) IS NOT NULL
 		  OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_superuser'),
 		EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cloudsqlsuperuser'),

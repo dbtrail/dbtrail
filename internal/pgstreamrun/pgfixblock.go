@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,13 +24,17 @@ import (
 // checks only read, and the block is for the person to run (validate, don't
 // create).
 type FixBlock struct {
-	// Script is the block, empty when there is none to give.
+	// Script is the block, empty when there is none to give. It holds
+	// commands whose words are fixed, the SQL of a quoted here-document, and
+	// no shell comment: zsh runs a line that starts with # as a command, and
+	// a table's name is whatever a user of the database made it.
 	Script string
+	// Notes are what the block leaves to the person, as text to read, never
+	// to paste; with no Script, why none could be made. After is what to do
+	// once the block ran, and holds no name of the catalog.
+	Notes, After []string
 	// Covers names the checks whose remedy is in Script.
 	Covers []string
-	// Note says why no block could be made although a check failed; empty
-	// otherwise.
-	Note string
 }
 
 // fixDelimiter ends the block's here-document. No line of SQL the block
@@ -50,8 +56,8 @@ type fixInput struct {
 	// Schemas is the server's --schemas as given ("" = every schema).
 	Schemas string
 
-	WalNotLogical, KeepUnlimited bool
-	// Kind is read only when WalNotLogical or KeepUnlimited.
+	WalNotLogical bool
+	// Kind and Host are read only when WalNotLogical.
 	Kind pgcapture.SourceKind
 
 	Shape pgcapture.PublicationShape
@@ -72,16 +78,13 @@ type fixInput struct {
 // only, as the checks are.
 func collectFix(ctx context.Context, conn *pgx.Conn, cfg PGDoctorConfig, filters event.Filters, walNotLogical bool) (fixInput, error) {
 	in := fixInput{Publication: cfg.Publication, Schemas: strings.TrimSpace(cfg.Schemas), WalNotLogical: walNotLogical}
-	var keep string
 	if err := conn.QueryRow(ctx, `SELECT current_database()::text, current_user::text,
-		current_setting('server_version_num')::int, current_setting('max_slot_wal_keep_size')`).
-		Scan(&in.Database, &in.Role, &in.Version, &keep); err != nil {
+		current_setting('server_version_num')::int`).Scan(&in.Database, &in.Role, &in.Version); err != nil {
 		return in, err
 	}
 	if in.Version < fixMinVersion {
 		return in, errFixTooOld
 	}
-	in.KeepUnlimited = keep == "-1"
 	var err error
 	if in.Shape, err = pgcapture.QueryPublicationShape(ctx, conn, cfg.Publication); err != nil {
 		return in, err
@@ -119,7 +122,7 @@ func collectFix(ctx context.Context, conn *pgx.Conn, cfg PGDoctorConfig, filters
 			return in, err
 		}
 	}
-	if in.WalNotLogical || in.KeepUnlimited {
+	if in.WalNotLogical {
 		if in.Kind, err = pgcapture.QuerySourceKind(ctx, conn); err != nil {
 			return in, err
 		}
@@ -130,22 +133,30 @@ func collectFix(ctx context.Context, conn *pgx.Conn, cfg PGDoctorConfig, filters
 	return in, nil
 }
 
-// hasControl reports a name with a line break or another control character
-// in it: the block writes no such name (it is a line of a here-document, and
-// a name cut in two names another table). Pure.
-func hasControl(names ...string) bool {
+// unpasteable is a character a line of the block cannot hold: a line break
+// or another control character (a pasted line would end there, or the
+// terminal would act on it), Unicode's own line and paragraph breaks, and !,
+// which an interactive shell expands from its history, in a here-document
+// too.
+func unpasteable(r rune) bool {
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || r == '!' || r == utf8.RuneError
+}
+
+// cannotPaste reports a name with such a character in it: the block writes no
+// such name. Pure.
+func cannotPaste(names ...string) bool {
 	for _, n := range names {
-		if strings.ContainsFunc(n, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		if strings.ContainsFunc(n, unpasteable) {
 			return true
 		}
 	}
 	return false
 }
 
-// oneLine is a name as a comment line can carry it.
+// oneLine is a text as one line of a terminal.
 func oneLine(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return '?'
 		}
 		return r
@@ -159,18 +170,19 @@ func qualified(schema, table string) string { return pgx.Identifier{schema, tabl
 
 // fixParts are the block's pieces, in the order they are written.
 type fixParts struct {
-	decide []string // comment lines: what DBTrail leaves to the person
+	decide []string // what DBTrail leaves to the person: text, not in the block
 	grants []string
 	pubSet []string // what an existing publication publishes
 	create string
 	full   []string
 	server []string // shell lines after the SQL
+	after  []string // what to do once the block ran: text, not in the block
 	covers map[string]bool
 }
 
 // renderFix makes the block from in. Pure: every case of it is tested
 // without a server.
-func renderFix(in fixInput) (string, []string) {
+func renderFix(in fixInput) FixBlock {
 	p := fixParts{covers: map[string]bool{}}
 	if in.Shape.Exists {
 		p.existingPublication(in)
@@ -179,10 +191,20 @@ func renderFix(in fixInput) (string, []string) {
 	}
 	p.serverSettings(in)
 
-	var b strings.Builder
-	for _, d := range p.decide {
-		b.WriteString("# " + d + "\n")
+	// A name with a line break could end the here-document early, and what
+	// follows it would run in the shell. Tables with such a name are left out
+	// above; a publication, role or database with one gets no block at all,
+	// so each check says its own remedy.
+	for _, part := range [][]string{{in.Database, in.Role, in.Publication}, p.grants, p.pubSet, p.full} {
+		if cannotPaste(part...) {
+			return FixBlock{}
+		}
 	}
+
+	for i, d := range p.decide {
+		p.decide[i] = oneLine(d)
+	}
+	var b strings.Builder
 	if len(p.grants)+len(p.pubSet)+len(p.full) > 0 || p.create != "" {
 		fmt.Fprintf(&b, "PGDATABASE=%s psql -X -v ON_ERROR_STOP=1 --single-transaction <<'%s'\n", shQuote(in.Database), fixDelimiter)
 		for _, part := range [][]string{p.grants, p.pubSet, {p.create}, p.full} {
@@ -202,7 +224,7 @@ func renderFix(in fixInput) (string, []string) {
 		covers = append(covers, name)
 	}
 	slices.Sort(covers)
-	return b.String(), covers
+	return FixBlock{Script: b.String(), Notes: p.decide, After: p.after, Covers: covers}
 }
 
 // pubName is the server's publication, quoted.
@@ -215,28 +237,28 @@ func (p *fixParts) newPublication(in fixInput) {
 	var include []pgcapture.FixCandidate
 	for _, c := range in.Candidates {
 		name := qualified(c.Schema, c.Table)
-		leafControl := false
+		leafOdd := false
 		for _, l := range c.Leaves {
-			leafControl = leafControl || hasControl(l.Schema, l.Table)
+			leafOdd = leafOdd || cannotPaste(l.Schema, l.Table)
 		}
 		switch {
-		case hasControl(c.Schema, c.Table) || leafControl:
-			p.decide = append(p.decide, fmt.Sprintf("Left out of the publication: %s, because its name, or the name of one of its partitions, has a line break or another control character in it. Add it by hand if it is to be recorded.", oneLine(name)))
+		case cannotPaste(c.Schema, c.Table) || leafOdd:
+			p.decide = append(p.decide, fmt.Sprintf("Left out of the publication: %s, because its name, or the name of one of its partitions, has a character that cannot be pasted in a terminal. Add it by hand if it is to be recorded.", name))
 		case in.Version >= pgGenerated18 && len(c.Virtual) > 0:
 			p.decide = append(p.decide, fmt.Sprintf("Left out of the publication: %s has a VIRTUAL generated column (%s). No publication can publish one, and on PostgreSQL 18 your application could not UPDATE or DELETE its rows once DBTrail records the table. To record it, make the column STORED, then add the table to the publication.", name, quotedList(c.Virtual)))
 		case c.DeferrableKey != "":
-			p.decide = append(p.decide, fmt.Sprintf("Left out of the publication: %s has a DEFERRABLE primary key (%s), which can hold one value twice inside a transaction, and DBTrail keeps its copy by key. To record it, make the key NOT DEFERRABLE (this rebuilds the index and locks the table while it runs): ALTER TABLE %s DROP CONSTRAINT %s, ADD PRIMARY KEY (<the same columns>); then add the table to the publication.",
-				name, pgx.Identifier{c.DeferrableKey}.Sanitize(), name, pgx.Identifier{c.DeferrableKey}.Sanitize()))
+			p.decide = append(p.decide, fmt.Sprintf("Left out of the publication: %s has a DEFERRABLE primary key (%s), which can hold one value twice inside a transaction, and DBTrail keeps its copy by key. Decide: make the key NOT DEFERRABLE and add the table to the publication, or leave it unrecorded.",
+				name, pgx.Identifier{c.DeferrableKey}.Sanitize()))
 		default:
 			include = append(include, c)
 		}
 	}
-	where := "outside PostgreSQL's own schemas and extensions"
+	where := "outside the schemas of PostgreSQL itself and its extensions"
 	if in.Schemas != "" {
-		where = "in the schemas " + oneLine(in.Schemas) + " (--schemas)"
+		where = "in the schemas " + in.Schemas + " (--schemas)"
 	}
 	if len(include) == 0 {
-		p.decide = append(p.decide, fmt.Sprintf("The publication %s does not exist, and the database has no table %s for it to hold. Create the tables first, or check the server's schemas, then run this command again.", pubName(in), where))
+		p.decide = append(p.decide, fmt.Sprintf("The publication %s does not exist, and the database has no table %s for it to hold. Create the tables first, or check --schemas, then run this command again.", pubName(in), where))
 		return
 	}
 	p.decide = append(p.decide, fmt.Sprintf("The publication %s does not exist. The block creates it with every table of the database %s: take out the lines of any table you do not want recorded.", pubName(in), where))
@@ -272,7 +294,7 @@ func (p *fixParts) newPublication(in fixInput) {
 		}
 	}
 	if len(acc.Unreadable) > 0 {
-		p.grants = acc.GrantsAll()
+		p.grant(acc)
 	}
 	// Another publication that leaves out a STORED generated column of one
 	// of these tables blocks the application's UPDATE and DELETE on it, on
@@ -312,15 +334,15 @@ func (p *fixParts) existingPublication(in fixInput) {
 	}
 	if len(in.Shape.Restricted) > 0 {
 		p.covers[coverage] = true
-		p.decide = append(p.decide, fmt.Sprintf("Decide: the publication %s publishes %s with a row filter or a column list, so DBTrail would receive only part of their changes. Publishing them whole changes what every subscriber of the publication receives, so the block does not do it. Either list them again without WHERE or a column list (ALTER PUBLICATION %s SET TABLE ...), or use a publication of DBTrail's own.",
-			pubName(in), oneLine(strings.Join(in.Shape.Restricted, ", ")), pubName(in)))
+		p.decide = append(p.decide, fmt.Sprintf("Decide: the publication %s publishes %s with a row filter or a column list, so DBTrail would receive only part of their changes. Publishing them whole changes what every subscriber of the publication receives, so the block does not do it. Either list them again without WHERE or a column list (ALTER PUBLICATION %s SET TABLE ...), or use another publication for DBTrail.",
+			pubName(in), strings.Join(in.Shape.Restricted, ", "), pubName(in)))
 	}
 
 	// Tables below FULL, and the partitions below it.
 	var ids []pgcapture.TableIdentity
 	for _, t := range in.Identities {
-		if hasControl(t.Schema, t.Table) || slices.ContainsFunc(t.PartitionsBelowFull, func(s string) bool { return hasControl(s) }) {
-			p.decide = append(p.decide, fmt.Sprintf("Not in the block: %s is not at REPLICA IDENTITY FULL, and its name, or the name of one of its partitions, has a line break or another control character in it. Run ALTER TABLE ... REPLICA IDENTITY FULL on it by hand.", oneLine(quotedTable(t))))
+		if cannotPaste(t.Schema, t.Table) || slices.ContainsFunc(t.PartitionsBelowFull, func(s string) bool { return cannotPaste(s) }) {
+			p.decide = append(p.decide, fmt.Sprintf("Not in the block: %s is not at REPLICA IDENTITY FULL, and its name, or the name of one of its partitions, has a character that cannot be pasted in a terminal. Run ALTER TABLE ... REPLICA IDENTITY FULL on it by hand.", quotedTable(t)))
 			continue
 		}
 		ids = append(ids, t)
@@ -343,12 +365,8 @@ func (p *fixParts) existingPublication(in fixInput) {
 		if len(g.virtualCols[k]) == 0 {
 			continue
 		}
-		var drops []string
-		for _, pub := range g.virtualPubs[k] {
-			drops = append(drops, "ALTER PUBLICATION "+pgx.Identifier{pub}.Sanitize()+" DROP TABLE "+quotedTable(t)+";")
-		}
-		p.decide = append(p.decide, fmt.Sprintf("Decide: %s has a VIRTUAL generated column (%s), which no publication can publish, so the block leaves it below REPLICA IDENTITY FULL: at FULL, PostgreSQL 18 would refuse your application's UPDATE and DELETE on it. DBTrail does not record it as it is. To record it, make the column STORED and run this command again. To stop this check from listing it, take it out of the publication: %s",
-			quotedTable(t), quotedList(g.virtualCols[k]), strings.Join(drops, " ")))
+		p.decide = append(p.decide, fmt.Sprintf("Decide: %s has a VIRTUAL generated column (%s), which no publication can publish, so the block leaves it as it is: at REPLICA IDENTITY FULL, PostgreSQL 18 would refuse the UPDATE and DELETE your application runs on it. Either make the column STORED, or take the table out of the publication %s.",
+			quotedTable(t), quotedList(g.virtualCols[k]), quotedList(g.virtualPubs[k])))
 	}
 
 	// Tables at FULL whose generated column a publication leaves out: on
@@ -364,7 +382,7 @@ func (p *fixParts) existingPublication(in fixInput) {
 			p.pubSet = appendNew(p.pubSet, "ALTER PUBLICATION "+pgx.Identifier{c.Publication}.Sanitize()+" SET (publish_generated_columns = stored);")
 		}
 		for _, t := range blocked {
-			p.decide = append(p.decide, fmt.Sprintf("Decide, now: your application cannot UPDATE or DELETE rows of %s. It is at REPLICA IDENTITY FULL and has a VIRTUAL generated column, which no publication can publish. ALTER TABLE %s REPLICA IDENTITY DEFAULT; lets it write again (if the table has a primary key), and DBTrail then does not record it. Or take it out of every publication that holds it.", t, t))
+			p.decide = append(p.decide, fmt.Sprintf("Decide, now: your application cannot UPDATE or DELETE rows of %s. It is at REPLICA IDENTITY FULL and has a VIRTUAL generated column, which no publication can publish. Either make the column STORED, or put the table back at REPLICA IDENTITY DEFAULT (if it has a primary key) and take it out of the publications.", t))
 		}
 	}
 
@@ -373,16 +391,16 @@ func (p *fixParts) existingPublication(in fixInput) {
 		for _, k := range in.Deferrable {
 			name := qualified(k.Schema, k.Table)
 			con := pgx.Identifier{k.Constraint}.Sanitize()
-			p.decide = append(p.decide, fmt.Sprintf("Decide: %s has a DEFERRABLE primary key (%s), which can hold one value twice inside a transaction, and DBTrail keeps its copy by key. Either make it NOT DEFERRABLE (this rebuilds the index and locks the table while it runs): ALTER TABLE %s DROP CONSTRAINT %s, ADD PRIMARY KEY (<the same columns>); or take the table out of the publication: ALTER PUBLICATION %s DROP TABLE %s;",
-				oneLine(name), oneLine(con), oneLine(name), oneLine(con), pubName(in), oneLine(name)))
+			p.decide = append(p.decide, fmt.Sprintf("Decide: %s has a DEFERRABLE primary key (%s), which can hold one value twice inside a transaction, and DBTrail keeps its copy by key. Either make it NOT DEFERRABLE, or take the table out of the publication %s.",
+				name, con, pubName(in)))
 		}
 	}
 
 	var acc pgcapture.ReadAccess
 	acc.Role = in.Access.Role
 	for _, t := range in.Access.Unreadable {
-		if hasControl(t.Schema, t.Table) {
-			p.decide = append(p.decide, fmt.Sprintf("Not in the block: the role %s cannot read %s, whose name has a line break or another control character in it. Grant it SELECT by hand.", oneLine(pgx.Identifier{acc.Role}.Sanitize()), oneLine(qualified(t.Schema, t.Table))))
+		if cannotPaste(t.Schema, t.Table) {
+			p.decide = append(p.decide, fmt.Sprintf("Not in the block: the role %s cannot read %s, whose name has a character that cannot be pasted in a terminal. Grant it SELECT by hand.", pgx.Identifier{acc.Role}.Sanitize(), qualified(t.Schema, t.Table)))
 			continue
 		}
 		acc.Unreadable = append(acc.Unreadable, t)
@@ -391,7 +409,15 @@ func (p *fixParts) existingPublication(in fixInput) {
 		p.covers[readAccessCheck] = true
 	}
 	if len(acc.Unreadable) > 0 {
-		p.grants = acc.GrantsAll()
+		p.grant(acc)
+	}
+}
+
+// grant writes the grants acc lacks.
+func (p *fixParts) grant(acc pgcapture.ReadAccess) {
+	p.grants = acc.GrantsAll()
+	if acc.WholeSchemas() {
+		p.decide = append(p.decide, "The block grants SELECT on every table of each schema it names, because DBTrail cannot read many of them. For less, write one GRANT SELECT per table in its place.")
 	}
 }
 
@@ -402,64 +428,33 @@ var rdsHostRE = regexp.MustCompile(`^([a-z][a-z0-9-]*)\.(cluster-(?:ro-|custom-)
 // serverSettings writes the part of the block that is not SQL in one
 // transaction: settings of the server, which ALTER SYSTEM (or, on RDS and
 // Aurora, the parameter group) changes. A restart or a reboot is a short
-// outage, often on another machine, so it is written as a comment to run
+// outage, often on another machine, so it is written as text to follow
 // when the server can stop, never as a line that runs on paste.
 func (p *fixParts) serverSettings(in fixInput) {
-	const walCheck = "wal_level = logical"
-	const keepCheck = "max_slot_wal_keep_size"
-	if !in.WalNotLogical && !in.KeepUnlimited {
+	if !in.WalNotLogical {
 		return
 	}
-	db := shQuote(in.Database)
+	p.covers["wal_level = logical"] = true
 	switch in.Kind {
 	case pgcapture.SourceRDS, pgcapture.SourceAurora:
-		if !in.WalNotLogical {
-			// The bound alone, on a parameter group, is the person's to set:
-			// its own warning says how.
-			return
-		}
-		p.covers[walCheck] = true
-		p.covers[keepCheck] = in.KeepUnlimited
 		p.awsLines(in)
 	case pgcapture.SourceCloudSQL:
-		if in.WalNotLogical {
-			p.covers[walCheck] = true
-			p.server = append(p.server, "# Google Cloud SQL: turn on the flag cloudsql.logical_decoding on the instance, which restarts it. With gcloud, list the instance's other flags too: --database-flags replaces them all.")
-		}
+		p.after = append(p.after, "Google Cloud SQL: turn on the flag cloudsql.logical_decoding of the instance, which restarts it. With gcloud, list the other flags of the instance too: --database-flags replaces them all.")
 	case pgcapture.SourceAzure:
-		if in.WalNotLogical {
-			p.covers[walCheck] = true
-			p.server = append(p.server, "# Azure Database for PostgreSQL: set the server parameter wal_level to logical, then restart the server.")
-		}
+		p.after = append(p.after, "Azure Database for PostgreSQL: set the server parameter wal_level to logical, then restart the server.")
 	default:
-		var set []string
-		if in.WalNotLogical {
-			p.covers[walCheck] = true
-			set = append(set, `-c "ALTER SYSTEM SET wal_level = 'logical'"`)
-		}
-		if in.KeepUnlimited {
-			p.covers[keepCheck] = true
-			set = append(set, `-c "ALTER SYSTEM SET max_slot_wal_keep_size = '10GB'"`)
-		}
-		if !in.WalNotLogical {
-			set = append(set, `-c "SELECT pg_reload_conf()"`)
-		}
-		p.server = append(p.server, "PGDATABASE="+db+" psql -X "+strings.Join(set, " "))
-		if in.WalNotLogical {
-			p.server = append(p.server,
-				"# PostgreSQL reads wal_level when it starts. Restart it on the machine where it runs, when it can stop for a few seconds, for example:",
-				"#   sudo systemctl restart postgresql")
-		}
-	}
-	if !p.covers[keepCheck] {
-		delete(p.covers, keepCheck)
+		p.server = append(p.server,
+			"PGDATABASE="+shQuote(in.Database)+` psql -X -c "ALTER SYSTEM SET wal_level = 'logical'"`)
+		p.after = append(p.after, "PostgreSQL reads wal_level when it starts. Restart it on the machine where it runs, when it can stop for a few seconds, for example: sudo systemctl restart postgresql")
 	}
 }
 
 // awsLines turns on logical replication in the parameter group of an RDS
 // instance or an Aurora cluster: the group the server has, unless it is a
 // default one (default groups cannot be changed), in which case a group of
-// DBTrail's own is made and attached. The reboot is a comment.
+// DBTrail's own is made and attached. The reboot is text to follow. An RDS
+// instance takes its new group at once without --apply-immediately, which
+// would also apply every change left for its maintenance window.
 func (p *fixParts) awsLines(in fixInput) {
 	aurora := in.Kind == pgcapture.SourceAurora
 	name, cluster, region := "", false, ""
@@ -472,17 +467,12 @@ func (p *fixParts) awsLines(in fixInput) {
 	}
 	major := in.Version / 10000
 	params := `"ParameterName=rds.logical_replication,ParameterValue=1,ApplyMethod=pending-reboot"`
-	if in.KeepUnlimited {
-		params += ` "ParameterName=max_slot_wal_keep_size,ParameterValue=10240,ApplyMethod=pending-reboot"`
-	}
 	s := &p.server
 	if !aurora {
-		*s = append(*s, "# Amazon RDS: logical replication is turned on in the instance's parameter group. Run this where the AWS command line works for your account.")
+		p.decide = append(p.decide, "Amazon RDS: logical replication is turned on in the parameter group of the instance, so the block has aws commands too. Run it where the AWS command line works for your account.")
 		if name == "" {
-			*s = append(*s,
-				"# Put the instance's name between the quotes. This lists the instances with their addresses:",
-				"#   aws rds describe-db-instances --query 'DBInstances[].[DBInstanceIdentifier,Endpoint.Address]' --output text",
-				"DB=''")
+			p.decide = append(p.decide, "Put the name of the instance between the quotes of DB=''. This lists the instances with their addresses: aws rds describe-db-instances --query 'DBInstances[].[DBInstanceIdentifier,Endpoint.Address]' --output text")
+			*s = append(*s, "DB=''")
 		} else {
 			*s = append(*s, "DB="+shQuote(name))
 		}
@@ -491,24 +481,21 @@ func (p *fixParts) awsLines(in fixInput) {
 			`case "$G" in default.*)`,
 			`  aws rds describe-db-parameter-groups`+reg+` --db-parameter-group-name dbtrail-logical >/dev/null 2>&1 ||`,
 			fmt.Sprintf(`    aws rds create-db-parameter-group%s --db-parameter-group-name dbtrail-logical --db-parameter-group-family postgres%d --description "DBTrail: logical replication"`, reg, major),
-			`  aws rds modify-db-instance`+reg+` --db-instance-identifier "$DB" --db-parameter-group-name dbtrail-logical --apply-immediately >/dev/null && G=dbtrail-logical ;;`,
+			`  aws rds modify-db-instance`+reg+` --db-instance-identifier "$DB" --db-parameter-group-name dbtrail-logical >/dev/null && G=dbtrail-logical ;;`,
 			`esac`,
-			`[ -n "$G" ] && aws rds modify-db-parameter-group`+reg+` --db-parameter-group-name "$G" --parameters `+params,
-			"# It takes effect when the instance reboots, a short outage. When it can stop for a moment:",
-			`#   aws rds wait db-instance-available`+reg+` --db-instance-identifier "$DB" && aws rds reboot-db-instance`+reg+` --db-instance-identifier "$DB"`)
+			`[ -n "$G" ] && aws rds modify-db-parameter-group`+reg+` --db-parameter-group-name "$G" --parameters `+params)
+		p.after = append(p.after, `It takes effect when the instance reboots, a short outage. When it can stop for a moment, in the same terminal: aws rds wait db-instance-available`+reg+` --db-instance-identifier "$DB" && aws rds reboot-db-instance`+reg+` --db-instance-identifier "$DB"`)
 		return
 	}
-	*s = append(*s, "# Amazon Aurora: logical replication is turned on in the cluster's parameter group. Run this where the AWS command line works for your account.")
+	p.decide = append(p.decide, "Amazon Aurora: logical replication is turned on in the parameter group of the cluster, so the block has aws commands too. Run it where the AWS command line works for your account.")
 	switch {
 	case name != "" && cluster:
 		*s = append(*s, "CL="+shQuote(name))
 	case name != "":
 		*s = append(*s, `CL=$(aws rds describe-db-instances`+reg+` --db-instance-identifier `+shQuote(name)+` --query 'DBInstances[0].DBClusterIdentifier' --output text)`)
 	default:
-		*s = append(*s,
-			"# Put the cluster's name between the quotes. This lists the clusters with their addresses:",
-			"#   aws rds describe-db-clusters --query 'DBClusters[].[DBClusterIdentifier,Endpoint]' --output text",
-			"CL=''")
+		p.decide = append(p.decide, "Put the name of the cluster between the quotes of CL=''. This lists the clusters with their addresses: aws rds describe-db-clusters --query 'DBClusters[].[DBClusterIdentifier,Endpoint]' --output text")
+		*s = append(*s, "CL=''")
 	}
 	*s = append(*s,
 		`G=$(aws rds describe-db-clusters`+reg+` --db-cluster-identifier "$CL" --query 'DBClusters[0].DBClusterParameterGroup' --output text)`,
@@ -517,9 +504,8 @@ func (p *fixParts) awsLines(in fixInput) {
 		fmt.Sprintf(`    aws rds create-db-cluster-parameter-group%s --db-cluster-parameter-group-name dbtrail-logical --db-parameter-group-family aurora-postgresql%d --description "DBTrail: logical replication"`, reg, major),
 		`  aws rds modify-db-cluster`+reg+` --db-cluster-identifier "$CL" --db-cluster-parameter-group-name dbtrail-logical --apply-immediately >/dev/null && G=dbtrail-logical ;;`,
 		`esac`,
-		`[ -n "$G" ] && aws rds modify-db-cluster-parameter-group`+reg+` --db-cluster-parameter-group-name "$G" --parameters `+params,
-		"# It takes effect when the cluster's instances reboot, the writer first, a short outage. When it can stop for a moment:",
-		`#   for i in $(aws rds describe-db-clusters`+reg+` --db-cluster-identifier "$CL" --query 'DBClusters[0].DBClusterMembers[?IsClusterWriter].DBInstanceIdentifier' --output text) $(aws rds describe-db-clusters`+reg+` --db-cluster-identifier "$CL" --query 'DBClusters[0].DBClusterMembers[?!IsClusterWriter].DBInstanceIdentifier' --output text); do aws rds reboot-db-instance`+reg+` --db-instance-identifier "$i"; aws rds wait db-instance-available`+reg+` --db-instance-identifier "$i"; done`)
+		`[ -n "$G" ] && aws rds modify-db-cluster-parameter-group`+reg+` --db-cluster-parameter-group-name "$G" --parameters `+params)
+	p.after = append(p.after, `It takes effect when the instances of the cluster reboot, a short outage. When it can stop for a moment, reboot the writer, then each reader: aws rds reboot-db-instance`+reg+` --db-instance-identifier <instance>`)
 }
 
 // fixFor makes the block of a report with a failure, over the checks'
@@ -531,34 +517,28 @@ func fixFor(ctx context.Context, conn *pgx.Conn, cfg PGDoctorConfig, filters eve
 		return FixBlock{}
 	}
 	if err != nil {
-		return FixBlock{Note: "DBTrail could not put the fixes together in one block (" + oneLine(err.Error()) + "), so each check says its own."}
+		return FixBlock{Notes: []string{"DBTrail could not put the fixes together in one block (" + oneLine(err.Error()) + "), so each check says its own."}}
 	}
-	return keepFix(renderFix(in))(failed, warned)
+	return keepFix(renderFix(in), failed, warned)
 }
 
 // keepFix keeps, of the checks a block covers, the ones that failed or
 // warned, and the block only when it holds the remedy of one that failed
 // (a block for a warning alone, under a failure it does not fix, would read
-// as the fix of that failure) and has a line that runs (one of comments
-// alone fixes nothing: each check then says its own remedy, which says
-// more). Pure.
-func keepFix(script string, covers []string) func(failed, warned map[string]bool) FixBlock {
-	return func(failed, warned map[string]bool) FixBlock {
-		var kept []string
-		anyFailed := false
-		for _, c := range covers {
-			if failed[c] || warned[c] {
-				kept = append(kept, c)
-				anyFailed = anyFailed || failed[c]
-			}
+// as the fix of that failure) and has something to run (each check then says
+// its own remedy, which says more). Pure.
+func keepFix(f FixBlock, failed, warned map[string]bool) FixBlock {
+	var kept []string
+	anyFailed := false
+	for _, c := range f.Covers {
+		if failed[c] || warned[c] {
+			kept = append(kept, c)
+			anyFailed = anyFailed || failed[c]
 		}
-		runs := false
-		for l := range strings.SplitSeq(script, "\n") {
-			runs = runs || (strings.TrimSpace(l) != "" && !strings.HasPrefix(l, "#"))
-		}
-		if !anyFailed || !runs {
-			return FixBlock{}
-		}
-		return FixBlock{Script: script, Covers: kept}
 	}
+	if !anyFailed || f.Script == "" {
+		return FixBlock{}
+	}
+	f.Covers = kept
+	return f
 }

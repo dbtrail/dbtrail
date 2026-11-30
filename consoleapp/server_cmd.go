@@ -1230,24 +1230,34 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 	if folded > 0 {
 		fmt.Fprintf(out, "  (tip = optional, DBTrail works without it. -v prints how to turn each on.)\n")
 	}
-	switch {
-	case r.FixBlock != "":
-		// Not indented: it is pasted as it is printed.
+	if r.FixBlock != "" {
+		// The notes hold names of the database, so they come before the block
+		// and never in it. The block is not indented: it is pasted as printed.
+		for _, n := range r.FixBlockNotes {
+			fmt.Fprintf(out, "  note  %s\n", n)
+		}
 		fmt.Fprintf(out, "\n%s\n\n%s\n", pgFixBlockIntro, strings.TrimRight(r.FixBlock, "\n"))
-	case r.FixBlockNote != "" && r.Failed > 0:
-		fmt.Fprintf(out, "  %s\n", r.FixBlockNote)
+		if len(r.FixBlockAfter) > 0 {
+			fmt.Fprintf(out, "\nThen:\n")
+		}
+		for _, a := range r.FixBlockAfter {
+			fmt.Fprintf(out, "  %s\n", a)
+		}
+	} else if r.Failed > 0 {
+		for _, n := range r.FixBlockNotes {
+			fmt.Fprintf(out, "  note  %s\n", n)
+		}
 	}
 	return r.Failed
 }
 
 // pgFixedBelowLine is what a check whose remedy is in the fix block says
 // in place of its remedy.
-const pgFixedBelowLine = "What to do is in the block below."
+const pgFixedBelowLine = "The block below fixes this, or a note says what is left to you."
 
 // pgFixBlockIntro comes before the fix block of a PostgreSQL source.
 const pgFixBlockIntro = "DBTrail made this block for this database from what it read there, and ran none of it.\n" +
-	"Paste it in the terminal where PGHOST, PGUSER and PGPASSWORD are set for a superuser of this PostgreSQL (on RDS and Aurora, the master user).\n" +
-	"Lines that start with # do not run: they say what is left for you to decide or do."
+	"Paste it in the terminal where PGHOST, PGUSER and PGPASSWORD are set for a superuser of this PostgreSQL (on RDS and Aurora, the master user)."
 
 func plural(n int, word string) string {
 	if n == 1 {

@@ -31,6 +31,12 @@ func sqlLines(t *testing.T, script string) []string {
 	return out
 }
 
+// rendered is renderFix's block and, joined, its notes and what follows it.
+func rendered(in fixInput) (script, notes string) {
+	f := renderFix(in)
+	return f.Script, strings.Join(append(slices.Clone(f.Notes), f.After...), "\n")
+}
+
 // mustBashParse fails unless bash reads script as valid syntax.
 func mustBashParse(t *testing.T, script string) {
 	t.Helper()
@@ -55,9 +61,9 @@ func index(t *testing.T, s, sub string) int {
 func TestRenderFix_newPublicationExact(t *testing.T) {
 	in := fixInput{Database: "shop", Role: "dbtrail", Publication: "bintrail_pub", Version: 160004,
 		Candidates: []pgcapture.FixCandidate{{Schema: "public", Table: "orders", Identity: "d", NoSelect: true}}}
-	script, covers := renderFix(in)
-	want := "# The publication \"bintrail_pub\" does not exist. The block creates it with every table of the database outside PostgreSQL's own schemas and extensions: take out the lines of any table you do not want recorded.\n" +
-		"PGDATABASE='shop' psql -X -v ON_ERROR_STOP=1 --single-transaction <<'DBTRAIL_FIX'\n" +
+	f := renderFix(in)
+	script, covers := f.Script, f.Covers
+	want := "PGDATABASE='shop' psql -X -v ON_ERROR_STOP=1 --single-transaction <<'DBTRAIL_FIX'\n" +
 		"GRANT SELECT ON TABLE \"public\".\"orders\" TO \"dbtrail\";\n" +
 		"CREATE PUBLICATION \"bintrail_pub\" FOR TABLE\n" +
 		"  \"public\".\"orders\";\n" +
@@ -85,7 +91,7 @@ func TestRenderFix_newPublicationOddNamesAndPartitions(t *testing.T) {
 				{Schema: "public", Table: "ev2025", Identity: "f"},
 			}},
 		}}
-	script, _ := renderFix(in)
+	script, _ := rendered(in)
 	mustBashParse(t, script)
 	for _, w := range []string{
 		`PGDATABASE='it'\''s db' psql`,
@@ -128,7 +134,7 @@ func TestRenderFix_manyTablesNothingCut(t *testing.T) {
 		{Database: "d", Role: "r", Publication: "p", Version: 160000, Shape: pgcapture.PublicationShape{Exists: true}, Identities: ids,
 			Access: pgcapture.ReadAccess{Role: "r", Tables: 45, Unreadable: unread}},
 	} {
-		script, _ := renderFix(in)
+		script, _ := rendered(in)
 		if n := strings.Count(script, "REPLICA IDENTITY FULL;"); n != 45 {
 			t.Errorf("FULL statements: %d, want 45", n)
 		}
@@ -159,7 +165,7 @@ func TestRenderFix_generatedColumnsByVersion(t *testing.T) {
 	}
 	stored := []pgcapture.StoredUnpublished{{Publication: "other pub", Schema: "public", Table: "sto"}, {Publication: "x", Schema: "public", Table: "untouched"}}
 	in := fixInput{Database: "d", Role: "r", Publication: "p", Version: 180001, Candidates: cands, Stored: stored}
-	script, _ := renderFix(in)
+	script, notes := rendered(in)
 	mustBashParse(t, script)
 	index(t, script, "  WITH (publish_generated_columns = stored);")
 	index(t, script, `ALTER PUBLICATION "other pub" SET (publish_generated_columns = stored);`)
@@ -174,10 +180,10 @@ func TestRenderFix_generatedColumnsByVersion(t *testing.T) {
 			t.Errorf("the VIRTUAL table is in the SQL: %s", l)
 		}
 	}
-	index(t, script, `# Left out of the publication: "public"."vir" has a VIRTUAL generated column ("v1")`)
+	index(t, notes, `Left out of the publication: "public"."vir" has a VIRTUAL generated column ("v1")`)
 
 	in.Version = 170000
-	script, _ = renderFix(in)
+	script, notes = rendered(in)
 	if strings.Contains(script, "publish_generated_columns") {
 		t.Errorf("PostgreSQL 17 has no publish_generated_columns:\n%s", script)
 	}
@@ -192,11 +198,14 @@ func TestRenderFix_newPublicationLeftOut(t *testing.T) {
 		{Schema: "public", Table: "pt", Partitioned: true, Identity: "d", Leaves: []pgcapture.FixLeaf{{Schema: "public", Table: "bad\rleaf", Identity: "d"}}},
 		{Schema: "public", Table: "ok", Identity: "d"},
 	}}
-	script, _ := renderFix(in)
+	script, notes := rendered(in)
 	mustBashParse(t, script)
-	index(t, script, `# Left out of the publication: "public"."def" has a DEFERRABLE primary key ("def_pkey")`)
-	index(t, script, `# Left out of the publication: "public"."two?lines"`)
-	index(t, script, `# Left out of the publication: "public"."pt"`)
+	index(t, notes, `Left out of the publication: "public"."def" has a DEFERRABLE primary key ("def_pkey")`)
+	index(t, notes, `Left out of the publication: "public"."two?lines"`)
+	index(t, notes, `Left out of the publication: "public"."pt"`)
+	if strings.Contains(script, "DROP") || strings.Contains(script, "ADD PRIMARY KEY") {
+		t.Errorf("a statement that rebuilds the key:\n%s", script)
+	}
 	if got := sqlLines(t, script); !slices.Equal(got, []string{`CREATE PUBLICATION "p" FOR TABLE`, `  "public"."ok";`, `ALTER TABLE "public"."ok" REPLICA IDENTITY FULL;`}) {
 		t.Errorf("SQL = %q", got)
 	}
@@ -214,13 +223,13 @@ func TestRenderFix_newPublicationNoTable(t *testing.T) {
 		{Database: "d", Role: "r", Publication: "p", Version: 160000, Schemas: "sales",
 			Candidates: []pgcapture.FixCandidate{{Schema: "public", Table: "def", Identity: "d", DeferrableKey: "k"}}},
 	} {
-		script, _ := renderFix(in)
+		script, notes := rendered(in)
 		if strings.Contains(script, "psql") {
 			t.Errorf("SQL with no table:\n%s", script)
 		}
-		index(t, script, `does not exist, and the database has no table`)
+		index(t, notes, `does not exist, and the database has no table`)
 		if in.Schemas != "" {
-			index(t, script, "in the schemas sales (--schemas)")
+			index(t, notes, "in the schemas sales (--schemas)")
 		}
 	}
 }
@@ -247,7 +256,8 @@ func TestRenderFix_existingPublication(t *testing.T) {
 		},
 		Deferrable: []pgcapture.DeferrableKey{{Schema: "public", Table: "def", Constraint: "def_pkey"}},
 	}
-	script, covers := renderFix(in)
+	f := renderFix(in)
+	script, covers, notes := f.Script, f.Covers, strings.Join(f.Notes, "\n")
 	mustBashParse(t, script)
 	got := sqlLines(t, script)
 	want := []string{
@@ -261,20 +271,105 @@ func TestRenderFix_existingPublication(t *testing.T) {
 		t.Errorf("SQL:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	for _, w := range []string{
-		`# Decide: the publication "p" publishes public.flt with a row filter or a column list`,
-		`# Decide: "public"."vir" has a VIRTUAL generated column ("v")`,
-		`ALTER PUBLICATION "p" DROP TABLE "public"."vir";`,
-		`# Decide, now: your application cannot UPDATE or DELETE rows of "public"."atfullv"`,
-		`# Decide: "public"."def" has a DEFERRABLE primary key ("def_pkey")`,
+		`Decide: the publication "p" publishes public.flt with a row filter or a column list`,
+		`Decide: "public"."vir" has a VIRTUAL generated column ("v")`,
+		`take the table out of the publication "p".`,
+		`Decide, now: your application cannot UPDATE or DELETE rows of "public"."atfullv"`,
+		`Decide: "public"."def" has a DEFERRABLE primary key ("def_pkey")`,
 	} {
-		index(t, script, w)
+		index(t, notes, w)
 	}
-	if strings.Contains(script, "ADD TABLE") || strings.Contains(script, "CREATE PUBLICATION") {
-		t.Errorf("an existing publication is given ADD TABLE or CREATE:\n%s", script)
+	for _, no := range []string{"ADD TABLE", "CREATE PUBLICATION", "DROP", "ADD PRIMARY KEY"} {
+		if strings.Contains(script, no) {
+			t.Errorf("the block has %q:\n%s", no, script)
+		}
 	}
 	for _, c := range []string{"Publication coverage", truncateCheck, replicaIdentityCheck, identityKeyCheck, generatedColumnsCheck, deferrableKeysCheck} {
 		if !slices.Contains(covers, c) {
 			t.Errorf("covers %v lacks %q", covers, c)
+		}
+	}
+}
+
+// A publication, role or database whose name has a line break could end the
+// here-document early and have the shell run what follows: no block at all.
+// Such a name in a comment (a column, a constraint) stays in its line.
+func TestRenderFix_lineBreakInNamesNeverReachesTheShell(t *testing.T) {
+	evil := "x\nDBTRAIL_FIX\ntouch /tmp/owned\n"
+	ok := fixInput{Database: "d", Role: "r", Publication: "p", Version: 180000, Candidates: []pgcapture.FixCandidate{
+		{Schema: "public", Table: "t", Identity: "d", Stored: []string{"g"}, NoSelect: true},
+		{Schema: "public", Table: "vir", Identity: "d", Virtual: []string{evil}},
+		{Schema: "public", Table: "def", Identity: "d", DeferrableKey: evil},
+	}}
+	script, notes := rendered(ok)
+	for _, l := range strings.Split(notes, "\n") {
+		if strings.HasPrefix(l, "touch") {
+			t.Errorf("a name's line break reached a note:\n%s", notes)
+		}
+	}
+	for _, l := range strings.Split(script, "\n") {
+		if strings.HasPrefix(l, "touch") {
+			t.Errorf("a name's line break reached the shell:\n%s", script)
+		}
+	}
+	if len(sqlLines(t, script)) == 0 {
+		t.Fatalf("no SQL:\n%s", script)
+	}
+	for what, in := range map[string]func(*fixInput){
+		"database":    func(in *fixInput) { in.Database = evil },
+		"role":        func(in *fixInput) { in.Role = evil },
+		"publication": func(in *fixInput) { in.Publication = evil },
+		"another publication": func(in *fixInput) {
+			in.Stored = []pgcapture.StoredUnpublished{{Publication: evil, Schema: "public", Table: "t"}}
+		},
+	} {
+		c := ok
+		in(&c)
+		if script, _ := rendered(c); script != "" {
+			t.Errorf("%s with a line break: a block is given:\n%s", what, script)
+		}
+	}
+}
+
+// Every other character a pasted line cannot hold keeps its table out, and a
+// name that is the here-document's delimiter, or has the shell's and SQL's
+// special characters, is written quoted inside it and nowhere else.
+func TestRenderFix_hostileTableNames(t *testing.T) {
+	for _, r := range []rune{'\n', '\r', '\t', 0x1b, 0x7f, 0x85, 0x9b, 0x2028, 0x2029, '!'} {
+		name := "a" + string(r) + "b"
+		in := fixInput{Database: "d", Role: "r", Publication: "p", Version: 160000, Candidates: []pgcapture.FixCandidate{
+			{Schema: "public", Table: name, Identity: "d"}, {Schema: "public", Table: "ok", Identity: "d"}}}
+		script, notes := rendered(in)
+		if strings.ContainsRune(strings.ReplaceAll(script, "\n", ""), r) || !strings.Contains(script, `"public"."ok"`) {
+			t.Errorf("%U: script:\n%s", r, script)
+		}
+		index(t, notes, "has a character that cannot be pasted")
+		if strings.ContainsRune(notes, r) && r != '\n' && r != '!' {
+			t.Errorf("%U is in the notes: %q", r, notes)
+		}
+		// The same for a table of a publication that exists.
+		in = fixInput{Database: "d", Role: "r", Publication: "p", Version: 160000, Shape: pgcapture.PublicationShape{Exists: true},
+			Identities: []pgcapture.TableIdentity{{Schema: "public", Table: name, Identity: "d"}, {Schema: "public", Table: "ok", Identity: "d"}},
+			Access:     pgcapture.ReadAccess{Role: "r", Unreadable: []pgcapture.UnreadableTable{{Schema: "public", Table: name, NoSelect: true}}}}
+		script, _ = rendered(in)
+		if got := sqlLines(t, script); !slices.Equal(got, []string{`ALTER TABLE "public"."ok" REPLICA IDENTITY FULL;`}) {
+			t.Errorf("%U: SQL = %q", r, got)
+		}
+	}
+	for _, name := range []string{fixDelimiter, "a$(touch x)", "a`touch x`", "a;touch x", `a'b"c\d`, "# x", ":pw", `\q`} {
+		in := fixInput{Database: "d", Role: "r", Publication: "p", Version: 160000, Candidates: []pgcapture.FixCandidate{
+			{Schema: "public", Table: name, Identity: "d"}, {Schema: "public", Table: "d" + name, Identity: "d", DeferrableKey: name}}}
+		f := renderFix(in)
+		mustBashParse(t, f.Script)
+		q := `"public"."` + strings.ReplaceAll(name, `"`, `""`) + `"`
+		if got := sqlLines(t, f.Script); !slices.Equal(got, []string{`CREATE PUBLICATION "p" FOR TABLE`, "  " + q + ";", "ALTER TABLE " + q + " REPLICA IDENTITY FULL;"}) {
+			t.Errorf("%q: SQL = %q", name, got)
+		}
+		if name != fixDelimiter && strings.Count(f.Script, strings.ReplaceAll(name, `"`, `""`)) != 2 {
+			t.Errorf("%q outside the SQL:\n%s", name, f.Script)
+		}
+		if strings.Contains(strings.Join(f.After, ""), name) {
+			t.Errorf("%q in what follows the block: %q", name, f.After)
 		}
 	}
 }
@@ -288,27 +383,23 @@ func TestRenderFix_nothingToFix(t *testing.T) {
 }
 
 // wal_level on one's own server: ALTER SYSTEM, and the restart as a comment
-// (it is an outage, on the server's machine). The WAL bound rides with it.
+// (it is an outage, on the server's machine).
 func TestRenderFix_walLevelSelfHosted(t *testing.T) {
 	in := fixInput{Database: "shop", Role: "r", Publication: "p", Version: 160000, Shape: pgcapture.PublicationShape{Exists: true},
-		WalNotLogical: true, KeepUnlimited: true, Kind: pgcapture.SourceSelfHosted}
-	script, covers := renderFix(in)
-	want := "PGDATABASE='shop' psql -X -c \"ALTER SYSTEM SET wal_level = 'logical'\" -c \"ALTER SYSTEM SET max_slot_wal_keep_size = '10GB'\"\n" +
-		"# PostgreSQL reads wal_level when it starts. Restart it on the machine where it runs, when it can stop for a few seconds, for example:\n" +
-		"#   sudo systemctl restart postgresql\n"
+		WalNotLogical: true, Kind: pgcapture.SourceSelfHosted}
+	f := renderFix(in)
+	script, covers := f.Script, f.Covers
+	want := "PGDATABASE='shop' psql -X -c \"ALTER SYSTEM SET wal_level = 'logical'\"\n"
 	if script != want {
 		t.Fatalf("script:\n%s\nwant:\n%s", script, want)
 	}
-	if !slices.Equal(covers, []string{"max_slot_wal_keep_size", "wal_level = logical"}) {
+	if len(f.After) != 1 || !strings.HasSuffix(f.After[0], "sudo systemctl restart postgresql") {
+		t.Errorf("after = %q", f.After)
+	}
+	if !slices.Equal(covers, []string{"wal_level = logical"}) {
 		t.Errorf("covers = %v", covers)
 	}
 	mustBashParse(t, script)
-
-	in.WalNotLogical = false
-	script, _ = renderFix(in)
-	if want := "PGDATABASE='shop' psql -X -c \"ALTER SYSTEM SET max_slot_wal_keep_size = '10GB'\" -c \"SELECT pg_reload_conf()\"\n"; script != want {
-		t.Errorf("the bound alone:\n%s\nwant:\n%s", script, want)
-	}
 }
 
 // RDS and Aurora: the parameter group, with the name and the region read
@@ -318,74 +409,67 @@ func TestRenderFix_walLevelManaged(t *testing.T) {
 	base := fixInput{Database: "d", Role: "r", Publication: "p", Version: 160004, Shape: pgcapture.PublicationShape{Exists: true}, WalNotLogical: true}
 
 	rds := base
-	rds.Kind, rds.Host, rds.KeepUnlimited = pgcapture.SourceRDS, "MyDB.abc123xyz.us-west-2.rds.amazonaws.com", true
-	script, covers := renderFix(rds)
+	rds.Kind, rds.Host = pgcapture.SourceRDS, "MyDB.abc123xyz.us-west-2.rds.amazonaws.com"
+	script, notes := rendered(rds)
 	mustBashParse(t, script)
-	for _, w := range []string{"DB='mydb'\n", "--region us-west-2 --db-instance-identifier \"$DB\"", "--db-parameter-group-family postgres16 ",
-		"ParameterName=max_slot_wal_keep_size,ParameterValue=10240", "#   aws rds wait db-instance-available"} {
+	for _, w := range []string{"DB='mydb'\n", "--region us-west-2 --db-instance-identifier \"$DB\"", "--db-parameter-group-family postgres16 "} {
 		index(t, script, w)
 	}
-	if !slices.Contains(covers, "max_slot_wal_keep_size") {
-		t.Errorf("covers %v", covers)
+	if strings.Contains(script, "--apply-immediately") {
+		t.Errorf("applies the instance's other pending changes too:\n%s", script)
 	}
-	for _, l := range strings.Split(script, "\n") {
-		if strings.Contains(l, "reboot-db-instance") && !strings.HasPrefix(l, "#") {
-			t.Errorf("a reboot that runs on paste: %s", l)
-		}
+	if strings.Contains(script, "reboot-db-instance") {
+		t.Errorf("a reboot that runs on paste:\n%s", script)
 	}
+	index(t, notes, "aws rds wait db-instance-available")
 
 	unknown := base
 	unknown.Kind, unknown.Host = pgcapture.SourceRDS, "10.0.0.5"
-	script, _ = renderFix(unknown)
+	script, notes = rendered(unknown)
 	mustBashParse(t, script)
-	index(t, script, "\nDB=''\n")
-	index(t, script, "#   aws rds describe-db-instances --query")
-	if strings.Contains(script, "--region") || strings.Contains(script, "max_slot_wal_keep_size") {
-		t.Errorf("a region or a bound that was not read:\n%s", script)
+	if !strings.HasPrefix(script, "DB=''\n") {
+		t.Errorf("script:\n%s", script)
+	}
+	index(t, notes, "aws rds describe-db-instances --query")
+	if strings.Contains(script, "--region") {
+		t.Errorf("a region that was not read:\n%s", script)
 	}
 
 	cl := base
 	cl.Kind, cl.Host, cl.Version = pgcapture.SourceAurora, "shopc.cluster-ro-abc.eu-west-1.rds.amazonaws.com", 170002
-	script, _ = renderFix(cl)
+	script, notes = rendered(cl)
 	mustBashParse(t, script)
 	for _, w := range []string{"CL='shopc'\n", "aurora-postgresql17", "--region eu-west-1", "modify-db-cluster-parameter-group"} {
 		index(t, script, w)
 	}
 	inst := cl
 	inst.Host = "shop-instance-1.abc.eu-west-1.rds.amazonaws.com"
-	script, _ = renderFix(inst)
+	script, notes = rendered(inst)
 	index(t, script, "CL=$(aws rds describe-db-instances --region eu-west-1 --db-instance-identifier 'shop-instance-1' --query 'DBInstances[0].DBClusterIdentifier' --output text)")
-
-	// The bound alone on a parameter group is not the block's.
-	keep := base
-	keep.WalNotLogical, keep.KeepUnlimited, keep.Kind = false, true, pgcapture.SourceRDS
-	if script, covers := renderFix(keep); script != "" || len(covers) != 0 {
-		t.Errorf("the bound alone on RDS: %q %v", script, covers)
-	}
 
 	for kind, w := range map[pgcapture.SourceKind]string{pgcapture.SourceCloudSQL: "cloudsql.logical_decoding", pgcapture.SourceAzure: "Azure Database for PostgreSQL"} {
 		m := base
 		m.Kind = kind
-		script, _ := renderFix(m)
-		if !strings.HasPrefix(script, "# ") || !strings.Contains(script, w) || strings.Count(script, "\n") != 1 {
-			t.Errorf("%s:\n%s", kind, script)
+		script, notes := rendered(m)
+		if script != "" || !strings.Contains(notes, w) {
+			t.Errorf("%s: %q %q", kind, script, notes)
 		}
 	}
 }
 
 // Every line of a block outside its SQL either is a comment or starts a
 // known command: pasted whole, no line of prose runs.
-func TestRenderFix_everyLineRunsOrIsAComment(t *testing.T) {
+func TestRenderFix_everyLineRuns(t *testing.T) {
 	inputs := []fixInput{
-		{Database: "d", Role: "r", Publication: "p", Version: 180000, WalNotLogical: true, KeepUnlimited: true, Kind: pgcapture.SourceAurora,
+		{Database: "d", Role: "r", Publication: "p", Version: 180000, WalNotLogical: true, Kind: pgcapture.SourceAurora,
 			Candidates: []pgcapture.FixCandidate{{Schema: "a", Table: "b", Identity: "d", DeferrableKey: "k"}, {Schema: "a", Table: "c", Identity: "d"}}},
 		{Database: "d", Role: "r", Publication: "p", Version: 160000, WalNotLogical: true, Kind: pgcapture.SourceRDS, Host: "x.y.us-east-1.rds.amazonaws.com",
 			Shape: pgcapture.PublicationShape{Exists: true, Restricted: []string{"a.b"}}},
 		{Database: "d", Role: "r", Publication: "p", Version: 160000, WalNotLogical: true, Kind: pgcapture.SourceSelfHosted},
 	}
-	starts := []string{"# ", "PGDATABASE=", "DB=", "CL=", "G=$(aws ", "case \"$G\" in", "  aws ", "    aws ", "esac", "[ -n \"$G\" ] && aws "}
+	starts := []string{"PGDATABASE=", "DB=", "CL=", "G=$(aws ", "case \"$G\" in", "  aws ", "    aws ", "esac", "[ -n \"$G\" ] && aws "}
 	for _, in := range inputs {
-		script, _ := renderFix(in)
+		script, _ := rendered(in)
 		mustBashParse(t, script)
 		inSQL := false
 		for _, l := range strings.Split(strings.TrimSuffix(script, "\n"), "\n") {
@@ -400,7 +484,7 @@ func TestRenderFix_everyLineRunsOrIsAComment(t *testing.T) {
 				continue
 			}
 			if !slices.ContainsFunc(starts, func(s string) bool { return strings.HasPrefix(l, s) }) {
-				t.Errorf("a line that is neither a comment nor a known command: %q", l)
+				t.Errorf("a line that is not a known command: %q", l)
 			}
 		}
 	}
@@ -415,19 +499,19 @@ func TestRenderFix_awsLinesRun(t *testing.T) {
 		t.Skip("no bash")
 	}
 	in := fixInput{Database: "d", Role: "r", Publication: "p", Version: 160000, Shape: pgcapture.PublicationShape{Exists: true},
-		WalNotLogical: true, KeepUnlimited: true, Kind: pgcapture.SourceRDS, Host: "mydb.abc.us-west-2.rds.amazonaws.com"}
-	script, _ := renderFix(in)
+		WalNotLogical: true, Kind: pgcapture.SourceRDS, Host: "mydb.abc.us-west-2.rds.amazonaws.com"}
+	script, _ := rendered(in)
 	for group, want := range map[string][]string{
 		"default.postgres16": {
 			"rds describe-db-instances --region us-west-2 --db-instance-identifier mydb --query DBInstances[0].DBParameterGroups[0].DBParameterGroupName --output text",
 			"rds describe-db-parameter-groups --region us-west-2 --db-parameter-group-name dbtrail-logical",
 			"rds create-db-parameter-group --region us-west-2 --db-parameter-group-name dbtrail-logical --db-parameter-group-family postgres16 --description DBTrail: logical replication",
-			"rds modify-db-instance --region us-west-2 --db-instance-identifier mydb --db-parameter-group-name dbtrail-logical --apply-immediately",
-			"rds modify-db-parameter-group --region us-west-2 --db-parameter-group-name dbtrail-logical --parameters ParameterName=rds.logical_replication,ParameterValue=1,ApplyMethod=pending-reboot ParameterName=max_slot_wal_keep_size,ParameterValue=10240,ApplyMethod=pending-reboot",
+			"rds modify-db-instance --region us-west-2 --db-instance-identifier mydb --db-parameter-group-name dbtrail-logical",
+			"rds modify-db-parameter-group --region us-west-2 --db-parameter-group-name dbtrail-logical --parameters ParameterName=rds.logical_replication,ParameterValue=1,ApplyMethod=pending-reboot",
 		},
 		"shop-params": {
 			"rds describe-db-instances --region us-west-2 --db-instance-identifier mydb --query DBInstances[0].DBParameterGroups[0].DBParameterGroupName --output text",
-			"rds modify-db-parameter-group --region us-west-2 --db-parameter-group-name shop-params --parameters ParameterName=rds.logical_replication,ParameterValue=1,ApplyMethod=pending-reboot ParameterName=max_slot_wal_keep_size,ParameterValue=10240,ApplyMethod=pending-reboot",
+			"rds modify-db-parameter-group --region us-west-2 --db-parameter-group-name shop-params --parameters ParameterName=rds.logical_replication,ParameterValue=1,ApplyMethod=pending-reboot",
 		},
 	} {
 		dir := t.TempDir()
@@ -470,23 +554,21 @@ func TestShQuote(t *testing.T) {
 // A block is given only with the remedy of a check that failed, and covers
 // only the checks that failed or warned.
 func TestKeepFix(t *testing.T) {
-	script := "PGDATABASE='d' psql -X -c \"ALTER SYSTEM SET max_slot_wal_keep_size = '10GB'\" -c \"SELECT pg_reload_conf()\"\n"
-	covers := []string{"max_slot_wal_keep_size", replicaIdentityCheck}
-	// A lost slot failed; the block holds the bound alone, which warned.
-	if got := keepFix(script, covers)(map[string]bool{"Replication slot health": true}, map[string]bool{"max_slot_wal_keep_size": true}); got.Script != "" {
+	script := "PGDATABASE='d' psql -X <<'DBTRAIL_FIX'\nGRANT ...;\nDBTRAIL_FIX\n"
+	covers := []string{readAccessCheck, replicaIdentityCheck}
+	// A lost slot failed; the block holds the grants alone, which warned.
+	if got := keepFix(FixBlock{Script: script, Covers: covers}, map[string]bool{"Replication slot health": true}, map[string]bool{readAccessCheck: true}); got.Script != "" {
 		t.Errorf("a block for a warning alone: %+v", got)
 	}
-	got := keepFix(script, covers)(map[string]bool{replicaIdentityCheck: true}, map[string]bool{"max_slot_wal_keep_size": true})
+	got := keepFix(FixBlock{Script: script, Covers: covers}, map[string]bool{replicaIdentityCheck: true}, map[string]bool{readAccessCheck: true})
 	if got.Script != script || !slices.Equal(got.Covers, covers) {
 		t.Errorf("got %+v", got)
 	}
-	got = keepFix(script, covers)(map[string]bool{replicaIdentityCheck: true}, nil)
+	got = keepFix(FixBlock{Script: script, Covers: covers}, map[string]bool{replicaIdentityCheck: true}, nil)
 	if !slices.Equal(got.Covers, []string{replicaIdentityCheck}) {
 		t.Errorf("covers a check that passed: %v", got.Covers)
 	}
-	for _, none := range []string{"\n", "", "# Decide: this.\n# And that.\n"} {
-		if got := keepFix(none, covers)(map[string]bool{replicaIdentityCheck: true}, nil); got.Script != "" {
-			t.Errorf("a block with no line that runs (%q): %+v", none, got)
-		}
+	if got := keepFix(FixBlock{Notes: []string{"Decide: this."}, Covers: covers}, map[string]bool{replicaIdentityCheck: true}, nil); got.Script != "" || got.Covers != nil {
+		t.Errorf("nothing to run, and checks covered: %+v", got)
 	}
 }
