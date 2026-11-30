@@ -40,12 +40,13 @@ func TestReconstructTables_PGTypedFoldFallbackIsReported(t *testing.T) {
 	}
 }
 
-// A chain that crosses the upgrade, through real updates and the check each
-// pair passes before it is published (#3371): a file of text, as an older
+// A chain that crosses the upgrade, through real updates and the check a
+// chain passes before it is folded (#3362): a file of text, as an older
 // version wrote it, with a pair; the fold this version writes, its integer
-// key stored as a number; a pair on that file. Each update reads as a
-// rewrite does, and none is refused. Then the same with the last pair
-// missing the row it replaces: refused, never published.
+// key stored as a number; a pair on that file, and the fold of the two. Each
+// update reads as a rewrite does. Then the same with the pair on the typed
+// file missing the row it replaces: the fold that ends its chain is thrown
+// away, and the table is written row by row.
 func TestReconstructTables_PGChainAcrossTheUpgrade(t *testing.T) {
 	for _, lose := range []bool{false, true} {
 		t.Run(map[bool]string{false: "sound", true: "a pair on the typed file misses its row"}[lose], func(t *testing.T) {
@@ -86,13 +87,29 @@ func TestReconstructTables_PGChainAcrossTheUpgrade(t *testing.T) {
 			if lose {
 				reconstruct.LosePGPositionOnce(t, "1")
 			}
+			// The pair's update, in the folder with deltas on alone: one that
+			// missed its row reads with that key twice until its chain ends.
 			at3 := f.at(21 * time.Minute)
-			rep, got, _ := r.update(at3)
-			if got["1"] != "one again" {
-				t.Fatalf("1=%q, want the newest value", got["1"])
+			if _, _, _, err := f.run(r.on, pgRun{at: at3, carry: true, chainFloor: f.base}); err != nil {
+				t.Fatal(err)
+			}
+			if r.pairs(at3) != 1 {
+				t.Fatalf("%d pairs on the typed file; want 1", r.pairs(at3))
+			}
+			reconstruct.SetPGChainMaxAge(t, time.Minute)
+			f.event(0xa00, 22*time.Minute, 2, "3", s("three again"))
+			f.checkpoint(0xa00)
+			at4 := f.at(24 * time.Minute)
+			rep, got, _ := r.update(at4)
+			r.checkWrittenInFull(at4, rep, got)
+			if got["1"] != "one again" || got["3"] != "three again" {
+				t.Fatalf("1=%q 3=%q, want the newest values", got["1"], got["3"])
 			}
 			if _, there := got["2"]; there {
 				t.Fatal("a deleted key is still there")
+			}
+			if want := map[bool]int{false: 2, true: 1}[lose]; *folds != want {
+				t.Fatalf("missing its row %v: %d folds by the engine, want %d", lose, *folds, want)
 			}
 			if lose != (rep.PGChainFault != "") {
 				t.Fatalf("missing its row %v: the report's fault is %q", lose, rep.PGChainFault)
