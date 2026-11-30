@@ -92,7 +92,7 @@ func TestRouter_copyDialectErrorSaysWhy(t *testing.T) {
 			if !strings.HasPrefix(me.Message, want.Message+" (DBTrail: ") {
 				t.Errorf("message = %q, want MySQL's text first", me.Message)
 			}
-			for _, part := range []string{tc.wantHint, "this connection is routed", "connect as <login>@copy)"} {
+			for _, part := range []string{tc.wantHint, "this connection is routed", "connect as <server>@copy with the port's password)"} {
 				if !strings.Contains(me.Message, part) {
 					t.Errorf("message = %q, missing %q", me.Message, part)
 				}

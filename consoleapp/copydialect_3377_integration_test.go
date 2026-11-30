@@ -24,7 +24,7 @@ import (
 // connection, reach MySQL, which refuses TIMESTAMP '1970-01-01' with 1525.
 // The error keeps MySQL's code and text and says after it that the
 // statement is the copy's SQL and which connection takes it; that connection
-// (<login>@copy) answers both. A statement written for MySQL that fails the
+// (<server>@copy) answers both. A statement written for MySQL that fails the
 // same way keeps MySQL's error byte for byte.
 func TestIntegrationCopyDialectHint(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
@@ -172,7 +172,7 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		if me.Number != want.Number || me.SQLState != want.SQLState {
 			t.Errorf("%s routed: %d (%s), want the source's %d (%s)", c.name, me.Number, me.SQLState, want.Number, want.SQLState)
 		}
-		for _, part := range []string{want.Message + " (DBTrail: this connection is routed", "It calls time_bucket", "connect as " + ent.ID + "@copy)"} {
+		for _, part := range []string{want.Message + " (DBTrail: this connection is routed", "It calls time_bucket", "connect as " + ent.ID + "@copy with the port's password)"} {
 			if !strings.Contains(me.Message, part) {
 				t.Errorf("%s routed: message %q, missing %q", c.name, me.Message, part)
 			}
