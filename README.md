@@ -31,7 +31,7 @@ Try it in one command, with Docker:
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgres.sh | sh
 ```
 
-Or install it on a server, without Docker (Ubuntu 22.04 or 24.04, Debian 12, Amazon Linux 2023).
+Or install it on a server, without Docker (Ubuntu 22.04 or 24.04, Debian 12, Amazon Linux 2023, RHEL, Rocky Linux or AlmaLinux 9).
 It runs as system services and sets up its own history store; there is
 nothing to prepare:
 
@@ -107,7 +107,7 @@ Two ways, the same DBTrail. You need the `mysql` client for both.
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install.sh | sh
 ```
 
-**Install it on a server**, without Docker (Ubuntu 22.04 or 24.04, Debian 12, Amazon Linux 2023).
+**Install it on a server**, without Docker (Ubuntu 22.04 or 24.04, Debian 12, Amazon Linux 2023, RHEL, Rocky Linux or AlmaLinux 9).
 DBTrail runs as system services, and the installer sets up its own MySQL 8.4
 for the history, apart from any MySQL on the machine. There is nothing to
 prepare:
