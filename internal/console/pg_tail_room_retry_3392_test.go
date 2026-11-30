@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/query"
 	"github.com/dbtrail/dbtrail/internal/views"
 )
 
@@ -154,6 +155,28 @@ func TestTailKeeper_roomRetry(t *testing.T) {
 		settled(t, ctx, kp.k, keeperTable("customers"))
 		if n := fills(f) - before; n != 0 {
 			t.Fatalf("a keys refusal was tried again (%d reads of its window): more keys never fit before the next cut", n)
+		}
+	})
+
+	t.Run("a refusal that is not a budget's is not tried again", func(t *testing.T) {
+		// A build whose catch-up could not fold a change is installed
+		// refused with the tail it had: its keys and bytes are within the
+		// budgets, and still nothing is retried before the next cut.
+		f := &fakeIndex{}
+		kp := newKeeper(f, tailBudget{Keys: 100, Bytes: 100_000}, 5*time.Second)
+		tbl := keeperTable("customers")
+		tail := &fakeTail{rowBytes: 1000}
+		if err := tail.Apply([]query.ResultRow{{SchemaName: "shop", TableName: "customers", PKValues: "1"}}); err != nil {
+			t.Fatal(err)
+		}
+		e := &tailEntry{table: tbl, cut: tailCutOf(tbl), tail: tail, refused: "its changes could not be folded: boom"}
+		kp.k.mu.Lock()
+		kp.k.install(key("customers"), e)
+		kp.clock = start.Add(10 * time.Minute)
+		due := kp.k.roomRetryDue(key("customers"), e)
+		kp.k.mu.Unlock()
+		if e.roomNeed != 0 || due {
+			t.Fatalf("a fold refusal is retried: roomNeed %d, due %v", e.roomNeed, due)
 		}
 	})
 
