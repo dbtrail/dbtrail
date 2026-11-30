@@ -703,12 +703,57 @@ func (h *Handler) nameAsSource(res *mysql.Result, names []string, err error) {
 // executions never get here. Only when the source itself refused the plan,
 // with its own error: a lost connection, or an answer the port could not
 // read, says nothing of the statement.
+//
+// And only for an error that says the source does not read the statement's
+// SQL (copyDialectCodes). Any other one (a privilege refused, a table that
+// does not exist, a lock) is the source's answer about what the statement
+// reads, and stays the client's. Neither does a parse error vouch for any
+// privilege, since MySQL parses before it checks one: the copy asks the
+// source before it answers (sqlsandbox.Session.SourceCanRead,
+// sourceCanRead).
 func (h *Handler) copyDialectUnplanned(qstr string, explainErr error, text bool) string {
 	var me *mysql.MyError
-	if !text || explainErr == nil || !errors.As(explainErr, &me) || readrouter.IsLost(explainErr) {
+	if !text || explainErr == nil || !errors.As(explainErr, &me) || readrouter.IsLost(explainErr) || !copyDialectCodes[me.Code] {
 		return ""
 	}
 	return readrouter.CopyDialectCall(qstr)
+}
+
+// copyDialectCodes are the source's errors for SQL it does not read, as a
+// statement in the copy's SQL gets them on MySQL 8.0, 8.4 and 9.x and on
+// MariaDB: a syntax error (1064, the copy's :: cast), a function that does
+// not exist (1305; 1630 where a space follows the name), a typed literal it
+// does not take (1525, TIMESTAMP '1970-01-01' with no time), and a stored
+// function's wrong arguments (1584).
+var copyDialectCodes = map[uint16]bool{
+	mysql.ER_PARSE_ERROR:  true, // 1064
+	mysql.ER_SP_DOES_NOT_EXIST: true, // 1305
+	1525:                  true, // ER_WRONG_VALUE
+	1584:                  true, // ER_WRONG_PARAMETERS_TO_STORED_FCT
+	1630:                  true, // ER_FUNC_INEXISTENT_NAME_COLLISION
+}
+
+// sourceCanRead asks the source whether the forwarding account may read
+// each table, with a statement that reads none of its rows: what an EXPLAIN
+// of a statement reading them would have asked. Every column, since the
+// statement's own columns are not known here: a grant on some columns only
+// refuses, which keeps the statement on MySQL. Run on this connection's
+// session with the source, while the client's statement waits for the copy;
+// nothing else uses that session meanwhile.
+func (h *Handler) sourceCanRead(ctx context.Context, tables []sqlsandbox.TableRef) error {
+	if len(tables) == 0 {
+		return errors.New("no table to ask about")
+	}
+	quote := func(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
+	for _, t := range tables {
+		if t.Schema == "" || t.Name == "" {
+			return fmt.Errorf("a table with no schema: %q", t.Name)
+		}
+		if _, err := h.router.Forward(ctx, "SELECT * FROM "+quote(t.Schema)+"."+quote(t.Name)+" LIMIT 0", &readrouter.BufferSink{}); err != nil {
+			return fmt.Errorf("%s.%s: %w", t.Schema, t.Name, err)
+		}
+	}
+	return nil
 }
 
 // maxErrMsg is the most of an error message the mysql client shows: its
@@ -1528,6 +1573,11 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// An expensive statement sent as text, decided by the routing ladder
 	// (heavy.go).
 	sess.HeavyOnCopy = h.router != nil && h.heavy.on
+	if h.router != nil && h.heavy.dialect != "" {
+		// No EXPLAIN vouched for the forwarding account's privileges on
+		// what the statement reads (#3377): the copy asks the source.
+		sess.SourceCanRead = h.sourceCanRead
+	}
 	sess.Types = types
 	// The client wrote STRAIGHT_JOIN, which qstr no longer holds (copyText
 	// rewrote it): the copy makes the joins in the order written, as MySQL.

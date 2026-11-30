@@ -11,6 +11,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/readrouter"
+	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 )
 
 // #3377: a SELECT written in the copy's SQL reaches MySQL on a routed
@@ -204,6 +205,9 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 		{"the source was lost", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", lost), stmtErr: lost}, nil, fresh, "mysql/upstream_lost", "error-as-is"},
 		{"the copy refuses it", q04, fakeRouter{decideErr: planRefused, stmtErr: refused}, errors.New("Catalog Error: Table with name orders does not exist"), fresh, "mysql/copy_refused", "error"},
 		{"the copy's age is unknown", q04, fakeRouter{decideErr: planRefused, stmtErr: refused}, nil, time.Time{}, "mysql/copy_age_unknown", "error"},
+		{"the source refuses a privilege", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1142, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for table 'orders'"}), stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
+		{"a column privilege", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1143, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for column 'a' in table 'orders'"}), stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
+		{"a table that does not exist", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1146, State: "42S02", Message: "Table 'db.orders' doesn't exist"}), stmtErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
 		{"in a transaction", q04, fakeRouter{decideErr: planRefused, stmtErr: refused, inTxn: true}, nil, fresh, "mysql/in_transaction", "error"},
 	}
 	for _, tc := range cases {
@@ -230,6 +234,10 @@ func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
 				}
 				if f.gotStmt != tc.stmt || !f.gotSess.HeavyOnCopy {
 					t.Errorf("the copy ran %q (heavy %v), want the statement as written, as an expensive one", f.gotStmt, f.gotSess.HeavyOnCopy)
+				}
+				// No EXPLAIN vouched for the privileges: the copy is to ask.
+				if f.gotSess.SourceCanRead == nil {
+					t.Error("the copy was not given the source's privilege check")
 				}
 				// The source cannot name the columns of what it cannot plan.
 				if len(r.namesAsked) != 0 {
@@ -267,5 +275,43 @@ func TestRouter_copyDialectPreparedStaysOnMySQL(t *testing.T) {
 	}
 	if f.calls != 0 || len(got) == 0 || got[len(got)-1] == "copy/copy_dialect" {
 		t.Errorf("copy calls %d, observed %v: a prepared statement went to the copy", f.calls, got)
+	}
+}
+
+// The privilege check the copy is given asks the source, on the client's own
+// session with it, for every table, with a statement that reads no row; a
+// refusal of any one refuses the statement. An expensive statement in
+// MySQL's SQL is not given it: its EXPLAIN already needed the privilege.
+func TestRouter_copyDialectAsksTheSourceForPrivileges(t *testing.T) {
+	r := &fakeRouter{}
+	h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+	err := h.sourceCanRead(t.Context(), []sqlsandbox.TableRef{{Schema: "shop", Name: "orders"}, {Schema: "we`ird", Name: "t"}})
+	if err != nil {
+		t.Fatalf("sourceCanRead: %v", err)
+	}
+	want := []string{"SELECT * FROM `shop`.`orders` LIMIT 0", "SELECT * FROM `we``ird`.`t` LIMIT 0"}
+	if strings.Join(r.forwarded, "\n") != strings.Join(want, "\n") {
+		t.Errorf("asked %q, want %q", r.forwarded, want)
+	}
+	denied := &mysql.MyError{Code: 1142, State: "42000", Message: "SELECT command denied"}
+	r = &fakeRouter{stmtErr: denied}
+	h = routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+	if err := h.sourceCanRead(t.Context(), []sqlsandbox.TableRef{{Schema: "shop", Name: "secret"}}); !errors.Is(err, denied) {
+		t.Errorf("a refused table: %v, want the source's refusal", err)
+	}
+	for _, empty := range [][]sqlsandbox.TableRef{nil, {{Name: "orders"}}} {
+		if err := h.sourceCanRead(t.Context(), empty); err == nil {
+			t.Errorf("%v: no error, want a refusal", empty)
+		}
+	}
+
+	r = &fakeRouter{toCopy: true, reason: "expensive"}
+	f := &fakeFreeSQL{res: oneCell("side", "VARCHAR", "copy"), updatedAt: time.Now()}
+	h = routingHandler(t, r, f, time.Minute)
+	if _, err := h.HandleQuery("SELECT a, count(*) FROM t GROUP BY a"); err != nil {
+		t.Fatal(err)
+	}
+	if f.calls != 1 || f.gotSess.SourceCanRead != nil {
+		t.Errorf("an expensive statement (copy calls %d) was given the privilege check", f.calls)
 	}
 }

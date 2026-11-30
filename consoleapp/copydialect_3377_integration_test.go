@@ -117,22 +117,38 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 			t.Fatal(err)
 		}
 	}
-	// A table of the source's that is not in the copy.
+	// A table of the source's that is not in the copy, and one in both that
+	// the forwarding account may not read.
 	if _, err := src.Exec("CREATE TABLE live_only (id INT NOT NULL PRIMARY KEY, d DATETIME)"); err != nil {
 		t.Fatal(err)
 	}
-	var name, ddl string
+	if _, err := src.Exec("CREATE TABLE secret (id INT NOT NULL PRIMARY KEY, d DATETIME, v VARCHAR(16))"); err != nil {
+		t.Fatal(err)
+	}
+	secretRows := [][]string{{"1", "2026-11-29 06:10:00", "hidden-one"}, {"2", "2026-11-29 07:10:00", "hidden-two"}}
+	for _, r := range secretRows {
+		if _, err := src.Exec("INSERT INTO secret VALUES ('" + strings.Join(r, "','") + "')"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var name, ddl, secretDDL string
 	if err := src.QueryRow("SHOW CREATE TABLE orders").Scan(&name, &ddl); err != nil {
 		t.Fatal(err)
 	}
+	if err := src.QueryRow("SHOW CREATE TABLE secret").Scan(&name, &secretDDL); err != nil {
+		t.Fatal(err)
+	}
 	baseDir := t.TempDir()
-	writeOrderSnapshot(t, baseDir, srcName, []orderTable{{name: "orders", ddl: ddl + ";\n", rows: rows, footer: true}})
+	writeOrderSnapshot(t, baseDir, srcName, []orderTable{
+		{name: "orders", ddl: ddl + ";\n", rows: rows, footer: true},
+		{name: "secret", ddl: secretDDL + ";\n", rows: secretRows, footer: true},
+	})
 
 	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
+	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: tableAccountDSN(t, srcDB, sourceDSN, srcName, "orders", "live_only"), BaselineDir: baseDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,6 +237,34 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		}
 	}
 
+	// What the forwarding account may not read is never the copy's to
+	// answer: MySQL parses before it checks a privilege, so its refusal of
+	// the copy's SQL says nothing of one, and the copy asks the source. The
+	// same for what is no table of the copy the source can be asked about.
+	for _, stmt := range []string{
+		"SELECT time_bucket(to_seconds(60), d, TIMESTAMP '1970-01-01') AS p, MIN(v) FROM secret GROUP BY 1",
+		"SELECT date_trunc('day', d) AS p, MIN(v) FROM secret GROUP BY 1",
+		"SELECT o.o_id, s.v FROM orders o JOIN secret s ON s.id = o.o_id WHERE strftime(o.o_entry_d, '%Y') = '2026'",
+		"SELECT date_trunc('day', event_timestamp) AS p, COUNT(*) FROM events GROUP BY 1",
+	} {
+		rows, err := routed.Query(stmt)
+		if err == nil {
+			got := ""
+			for rows.Next() {
+				got += "row "
+			}
+			rows.Close()
+			t.Errorf("%s: answered (%s), want MySQL's refusal", stmt, got)
+			continue
+		}
+		added := mark()
+		var me *drivermysql.MySQLError
+		if !errors.As(err, &me) || added == "copy_dialect" || strings.Contains(err.Error(), "hidden-") {
+			t.Errorf("%s: %v counted %q, want MySQL's error and not the copy's", stmt, err, added)
+		}
+		t.Logf("%s: %v (counted %s)", stmt, err, added)
+	}
+
 	// Written for MySQL and refused the same way: MySQL's error as it is.
 	const mysqlText = "SELECT COUNT(*) FROM orders WHERE o_entry_d >= TIMESTAMP '1970-01-01'"
 	want = sourceErr(mysqlText)
@@ -270,4 +314,29 @@ func scanRows(t *testing.T, db *sql.DB, q string) string {
 		t.Fatal(err)
 	}
 	return strings.Join(out, ";")
+}
+
+// tableAccountDSN creates, on the source, a forwarding account that may read
+// the named tables of schema only, and returns its DSN. Dropped when the
+// test ends.
+func tableAccountDSN(t *testing.T, admin *sql.DB, sourceDSN, schema string, tables ...string) string {
+	t.Helper()
+	cfg, err := drivermysql.ParseDSN(sourceDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := fmt.Sprintf("fwdt_%d_%d", time.Now().UnixNano()%1_000_000_000, routeAccountSeq.Add(1))
+	const pass = "Fwd-pw-3377"
+	if _, err := admin.Exec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, pass)); err != nil {
+		t.Fatalf("create the forwarding account: %v", err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", user)) })
+	for _, tb := range tables {
+		if _, err := admin.Exec(fmt.Sprintf("GRANT SELECT ON `%s`.`%s` TO '%s'@'%%'", schema, tb, user)); err != nil {
+			t.Fatalf("grant %s: %v", tb, err)
+		}
+	}
+	route := cfg.Clone()
+	route.User, route.Passwd = user, pass
+	return route.FormatDSN()
 }

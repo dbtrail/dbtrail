@@ -411,6 +411,16 @@ type Session struct {
 	// past. What changes which table, columns or names the statement reads
 	// is refused as under StrictStar alone. Never sent to the worker.
 	HeavyOnCopy bool `json:"-"`
+	// SourceCanRead, when set, is asked before the views are installed
+	// whether the source lets the port's forwarding account read the
+	// tables of the copy the statement reads (#3377), and its error refuses
+	// the statement. Read routing sets it for a statement the copy answers
+	// without a plan of the source's: elsewhere the source's EXPLAIN, which
+	// needs the same privilege, already said so. With it set, a statement
+	// that may read what it does not name (Refs.Unsure), or names what is no
+	// table of the copy (events, a system table), is refused too: what the
+	// source cannot be asked about is not answered. Never sent to the worker.
+	SourceCanRead func(ctx context.Context, tables []TableRef) error `json:"-"`
 	// Types answers, for the statement as the client sent it, whether the
 	// copy must not answer because of the type of a column it names (#2133):
 	// arithmetic on a date column, or a TIME or YEAR column named. Set with

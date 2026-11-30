@@ -687,6 +687,40 @@ func sqlNamedTables(in views.Input, refs sqlsandbox.Refs) []views.BaselineTable 
 	return in.SelectedBaselines()
 }
 
+// sqlSourceReadRefusal is why a statement the copy would answer without a
+// plan of the source's may not be (#3377), or "": every name it reads must
+// be a table of the copy (named, sqlNamedTables' answer), and the source
+// must let the forwarding account read each one (canRead). A statement that
+// may read what it does not name, or names anything else (events, a system
+// table, a file), is refused: the source cannot be asked about it.
+func sqlSourceReadRefusal(ctx context.Context, refs sqlsandbox.Refs, named []views.BaselineTable, canRead func(context.Context, []sqlsandbox.TableRef) error) string {
+	const prefix = "written in the copy's SQL and not planned by the source: "
+	if refs.Unsure || len(refs.Tables) == 0 {
+		return prefix + "it may read what it does not name, so the source cannot be asked whether it may be read"
+	}
+	for _, r := range refs.Tables {
+		schema, name := sqlFoldName(r.Schema), sqlFoldName(r.Name)
+		found := false
+		for _, b := range named {
+			if sqlFoldName(b.Table) == name && (schema == "" || sqlFoldName(b.Schema) == schema) {
+				found = true
+				break
+			}
+		}
+		if !found || r.Catalog != "" && !strings.EqualFold(r.Catalog, "memory") {
+			return prefix + "it reads " + r.Name + ", which is no table of the copy the source can be asked about"
+		}
+	}
+	tables := make([]sqlsandbox.TableRef, 0, len(named))
+	for _, b := range named {
+		tables = append(tables, sqlsandbox.TableRef{Schema: b.Schema, Name: b.Table})
+	}
+	if err := canRead(ctx, tables); err != nil {
+		return prefix + "the source does not let it be read: " + err.Error()
+	}
+	return ""
+}
+
 // sqlTailTables is the tables a fresh-mode statement is given tails for, and
 // whether they are known. wanted is sqlWantedViews' answer and named
 // sqlNamedTables'.
@@ -1411,6 +1445,15 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			if why := sqlHiddenNameRefusal(refs, readTables); why != "" {
 				viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 				return "", viewsRefusal
+			}
+			// A statement the copy answers without a plan of the source's
+			// (#3377): only what the forwarding account may read on the
+			// source, as its EXPLAIN would have required.
+			if sess.SourceCanRead != nil {
+				if why := sqlSourceReadRefusal(ctx, refs, named, sess.SourceCanRead); why != "" {
+					viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
+					return "", viewsRefusal
+				}
 			}
 			// The char(n) columns the PostgreSQL port took as read without
 			// their padding are so in the snapshot this statement reads
