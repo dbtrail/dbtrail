@@ -516,9 +516,13 @@ func AvgDateVeto(shape string, dates []string) string {
 	if len(locs) == 0 || len(dates) == 0 {
 		return ""
 	}
+	// Where no name can be followed, any arithmetic beside a date of the
+	// statement's counts; its AVGs alone do not (an AVG of a date is refused
+	// for its type).
+	whole := func() string { return ColumnVeto(avgOpen.ReplaceAllString(shape, "max("), dates, nil, false) }
 	src := newAvgSources(shape)
 	if src.all {
-		return ColumnVeto(shape, dates, nil, true)
+		return whole()
 	}
 	carries, bad := map[*avgItem]bool{}, map[*avgItem]string{}
 	// ask says whether t, read at at, names a date, and why its arithmetic is
@@ -563,7 +567,7 @@ func AvgDateVeto(shape string, dates []string) string {
 	for _, l := range locs {
 		body, ok := closingBody(shape, l[1])
 		if !ok {
-			return ColumnVeto(shape, dates, nil, true)
+			return whole()
 		}
 		if _, why := ask(body, l[1]); why != "" {
 			return why

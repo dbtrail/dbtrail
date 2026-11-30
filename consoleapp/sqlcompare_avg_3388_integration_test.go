@@ -176,6 +176,9 @@ func avgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	}
 	routed, live := open(port.portDSN), open(sourceDSN)
 	for _, c := range cases {
+		if strings.HasPrefix(c.why, "renamed columns") && strings.Contains(version, "MariaDB") {
+			continue // MariaDB has neither
+		}
 		mark := heavyMark(t, port.srv, port.entID)
 		got := scaledAnswer(routed, c.stmt, c.args...)
 		added := mark()

@@ -430,6 +430,8 @@ func TestAvgDateVeto_3388(t *testing.T) {
 		"SELECT AVG(r) FROM (SELECT SUM(b - a) AS r FROM (SELECT f1 AS a, f2 AS b FROM t) x) y",
 		"WITH w AS (SELECT f1 AS a, f2 AS b FROM t) SELECT AVG(w.b - w.a) FROM w",
 		"SELECT AVG(v) FROM (SELECT f2 - f1 FROM t) x(v)",
+		"SELECT AVG(v) FROM (SELECT f2 - f1 AS v FROM t UNION ALL SELECT 1) x",
+		"SELECT AVG(b - a) FROM (SELECT * FROM t) x(a, b)",
 		"SELECT g FROM t GROUP BY g HAVING AVG(f2 - f1) > 3",
 	} {
 		if AvgDateVeto(Shape(s), dates) == "" {
@@ -443,6 +445,7 @@ func TestAvgDateVeto_3388(t *testing.T) {
 		"SELECT AVG(CASE WHEN f2 > f1 THEN dc END) FROM t",
 		"SELECT f1, AVG(k + j) FROM t GROUP BY f1",
 		"WITH w AS (SELECT g, SUM(a - b) AS total, MAX(f1) AS last FROM t WHERE f1 >= '2026-01-01' AND f1 < '2026-02-01' GROUP BY g) SELECT AVG(total) FROM w",
+		"SELECT AVG(k) FROM (SELECT k, f1 FROM t UNION ALL SELECT k, f1 FROM u) x",
 		"SELECT AVG(n) FROM (SELECT COUNT(f1) AS n FROM t GROUP BY g) x",
 	} {
 		if why := AvgDateVeto(Shape(s), dates); why != "" {
