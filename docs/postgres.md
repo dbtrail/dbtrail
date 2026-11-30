@@ -64,6 +64,16 @@ PostgreSQL:
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgres.sh | sh
 ```
 
+No Docker on that machine? On Ubuntu 22.04 or 24.04 or Debian 12, this
+installs DBTrail as system services instead, and sets up its own history store;
+there is nothing to prepare ([what it puts where](./install.md#install-on-a-linux-server-without-docker)):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo DBTRAIL_FOR=postgres sh
+```
+
+The steps below are the same, with `sudo dbtrail` for the commands.
+
 Do the [source-side setup](#postgresql-side-setup) below first, then:
 
 1. Open the web interface (**http://127.0.0.1:8090**) and sign in.
