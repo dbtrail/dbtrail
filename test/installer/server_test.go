@@ -423,14 +423,14 @@ func TestServerInstaller_aTakenPortIsSkipped(t *testing.T) {
 // which an 8.4 would upgrade for good.
 func TestServerInstaller_everyCallReadsItsOwnOptionFileOnly(t *testing.T) {
 	root := newServerRoot(t)
-	mustInstall(t, root)
+	first := mustInstall(t, root)
 	// A re-run that has to give DBTrail a new password calls mysql too.
 	env := filepath.Join(root, "etc/bintrail/bintrail-console.env")
 	b, _ := os.ReadFile(env)
 	os.WriteFile(env, dsnRE.ReplaceAll(b, []byte("BINTRAIL_INDEX_DSN=")), 0o600)
 	r := mustInstall(t, root)
 	n := 0
-	for _, line := range strings.Split(r.calls, "\n") {
+	for _, line := range strings.Split(first.calls+r.calls, "\n") {
 		f := strings.Fields(line)
 		if len(f) == 0 || (f[0] != "mysqld" && f[0] != "mysqladmin" && f[0] != "mysql") {
 			continue
