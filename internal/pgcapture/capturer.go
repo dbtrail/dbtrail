@@ -81,6 +81,11 @@ type Config struct {
 	// OnStarted, when set, is called once replication has started on the
 	// slot: both source connections are open and the stream is attached.
 	OnStarted func()
+	// AfterStarted, when set, is called right after OnStarted, before any
+	// change is received: the slot exists and replication has started from
+	// it. An error fails the run before anything is captured, and the
+	// supervisor starts it again.
+	AfterStarted func(ctx context.Context) error
 	// OnPhase and OnPhaseDetail, when set, say what a long startup step is
 	// doing: OnPhase(PhaseCreatingSlot) when the creation of the slot starts
 	// and OnPhase("") when it ends; OnPhaseDetail names the oldest write
@@ -336,6 +341,11 @@ func (c *Capturer) run(ctx context.Context, out chan<- event.Event) error {
 	c.logger.Info("pgcapture: started", "slot", c.cfg.SlotName, "publication", c.cfg.Publication, "start_lsn", startLSN)
 	if c.cfg.OnStarted != nil {
 		c.cfg.OnStarted()
+	}
+	if c.cfg.AfterStarted != nil {
+		if err := c.cfg.AfterStarted(ctx); err != nil {
+			return err
+		}
 	}
 
 	// Catalog-backed PKResolver over the query conn, bounded by the Run ctx (+ a

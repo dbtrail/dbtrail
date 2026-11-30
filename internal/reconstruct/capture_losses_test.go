@@ -42,6 +42,8 @@ func TestCaptureGapStatus_recordedLosses(t *testing.T) {
 		wantAt    time.Time
 		wantN     int
 		wantText  []string
+		// wantUnevaluable: the record could not be read; From/At/Losses are zero.
+		wantUnevaluable bool
 	}{
 		{
 			// (a) a second loss overwrote the register after the window; the
@@ -107,14 +109,19 @@ func TestCaptureGapStatus_recordedLosses(t *testing.T) {
 			lossesErr: errNoLossesTable,
 		},
 		{
-			name:     "a refused read of the table (per-table grant) falls back to the register, inside the window",
-			register: day(3), regDetail: "legacy stamp",
+			// A refused read is not an absent table: the rows may hold losses
+			// the register no longer names. Not evaluable, even with a
+			// register that is clean for this window.
+			name:      "a refused read of the table (per-table grant) is not evaluable",
+			register:  day(-1), regDetail: "old stamp",
 			lossesErr: &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"},
-			wantGap:   true, wantFrom: day(3), wantAt: day(3), wantN: 1,
+			wantGap:   true, wantUnevaluable: true,
+			wantText:  []string{"NOT EVALUABLE", "may not read capture_losses"},
 		},
 		{
-			name:      "a refused read with no register stamp is clean, as before the table",
+			name:      "no access to the database is not evaluable",
 			lossesErr: &mysql.MySQLError{Number: 1044, Message: "Access denied for user 'ro'@'%' to database 'idx'"},
+			wantGap:   true, wantUnevaluable: true,
 		},
 		{
 			name:      "a refusal naming another table is an error",
@@ -158,6 +165,9 @@ func TestCaptureGapStatus_recordedLosses(t *testing.T) {
 			}
 			if gap == nil {
 				return
+			}
+			if gap.Unevaluable != c.wantUnevaluable {
+				t.Fatalf("gap.Unevaluable = %v, want %v (%+v)", gap.Unevaluable, c.wantUnevaluable, gap)
 			}
 			if !gap.From.Equal(c.wantFrom) || !gap.At.Equal(c.wantAt) || gap.Losses != c.wantN {
 				t.Errorf("gap from=%v at=%v losses=%d, want from=%v at=%v losses=%d",

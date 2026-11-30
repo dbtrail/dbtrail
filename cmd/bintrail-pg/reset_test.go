@@ -452,7 +452,7 @@ func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
 		wantErr bool
 	}{
 		{"table missing: the register alone, as before", &mysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"}, false},
-		{"write refused by a per-table grant: the register alone", &mysql.MySQLError{Number: 1142, Message: "INSERT command denied to user 'cap'@'%' for table 'capture_losses'"}, false},
+		{"a write refused by a per-table grant fails the reset", &mysql.MySQLError{Number: 1142, Message: "INSERT command denied to user 'cap'@'%' for table 'capture_losses'"}, true},
 		{"a refusal on stream_state fails the reset", &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'cap'@'%' for table 'stream_state'"}, true},
 		{"any other failure fails the reset", errLossRowTimeout, true},
 	} {

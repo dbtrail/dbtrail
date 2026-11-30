@@ -305,6 +305,9 @@ func captureGapInWindow(ctx context.Context, db *sql.DB, since, until time.Time)
 	// A missing capture_losses table is an index no build with it has
 	// migrated: the register is then the whole record, as before.
 	losses, _, err := status.LoadCaptureLosses(ctx, db)
+	if errors.Is(err, status.ErrCaptureLossesUnreadable) {
+		return captureGapUnknown, "this account may not read capture_losses, where every recorded capture loss is kept, so a recorded permanent loss cannot be ruled out", nil
+	}
 	if err != nil {
 		return captureGapUnknown, "", err
 	}

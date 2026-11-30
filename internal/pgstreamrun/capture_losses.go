@@ -44,47 +44,44 @@ type Execer interface {
 // rewrites stream_state's last_event_time or last_checkpoint, which are what
 // the loss starts from.
 //
-// unwritable reports a capture_losses table this account cannot write:
-// missing (MySQL 1146, an index no migrating command has run against since it
-// was added; bintrail-pg reset does not migrate) or refused (1142 naming the
-// table, or 1044). The caller still stamps the stream_state register, which is
-// then the whole record, as it was before the table existed, and the readers
-// still check it. Said once per process.
-func RecordCaptureLoss(ctx context.Context, ex Execer, detail string) (unwritable bool, err error) {
+// tableMissing reports a capture_losses table that does not exist (MySQL
+// 1146, an index no migrating command has run against since it was added;
+// bintrail-pg reset does not migrate). The caller still stamps the
+// stream_state register, which is then the whole record, as it was before the
+// table existed, and the readers, which find no table either, check it. Said
+// once per process. A refused write (1142, 1044) is an error like any other:
+// the table is there and holds earlier losses, and a loss missing from it
+// would vanish once a later loss replaces the register.
+func RecordCaptureLoss(ctx context.Context, ex Execer, detail string) (tableMissing bool, err error) {
 	if _, err := ex.ExecContext(ctx, recordCaptureLossSQL, detail, detail); err != nil {
-		if captureLossesUnwritable(err) {
-			captureLossesWriteWarn.Do(func() {
-				slog.Warn("capture_losses cannot be written on this index; recording capture losses in stream_state only, which keeps the newest loss and not each one's time window",
+		if captureLossesMissing(err) {
+			captureLossesMissingWarn.Do(func() {
+				slog.Warn("capture_losses does not exist on the index; recording capture losses in stream_state only, which keeps the newest loss and not each one's time window",
 					"error", err, "detail", detail)
 			})
 			return true, nil
 		}
-		return false, fmt.Errorf("record the capture loss in capture_losses: %w", err)
+		return false, fmt.Errorf("record the capture loss in capture_losses"+captureLossesWriteHint+": %w", err)
 	}
 	return false, nil
 }
 
-// captureLossesWriteWarn keeps the warning above to once per process: the
+// captureLossesMissingWarn keeps the warning above to once per process: the
 // supervisor restarts a capture whose slot is lost again and again.
-var captureLossesWriteWarn sync.Once
+var captureLossesMissingWarn sync.Once
 
-// captureLossesUnwritable reports a capture_losses table that is missing or
-// that this account may not write. 1146 and 1142 are taken only when they
-// name capture_losses: the statement also reads stream_state, and a refusal
-// on that is not this.
-func captureLossesUnwritable(err error) bool {
+// captureLossesMissing reports a capture_losses table that does not exist
+// (MySQL 1146 naming it; the statement also reads stream_state,
+// and a missing one of those is not this).
+func captureLossesMissing(err error) bool {
 	var me *mysql.MySQLError
-	if !errors.As(err, &me) {
-		return false
-	}
-	switch me.Number {
-	case 1044:
-		return true
-	case 1146, 1142:
-		return strings.Contains(me.Message, "capture_losses")
-	}
-	return false
+	return errors.As(err, &me) && me.Number == 1146 && strings.Contains(me.Message, "capture_losses")
 }
+
+// captureLossesWriteHint is added to a refused write: the account the capture
+// writes the index with needs these grants on the table, which an existing
+// per-table grant list does not cover.
+const captureLossesWriteHint = " (the account that writes the index needs SELECT, INSERT and UPDATE on capture_losses)"
 
 // ResetLossDetailPrefix starts the detail bintrail-pg reset records for the
 // checkpoint it discards. extendResetLoss finds that row by it.
@@ -108,13 +105,17 @@ const extendResetLossSQL = `
 	  AND ss.binlog_position = 0
 	  AND ss.last_checkpoint <= cl.lost_at + INTERVAL 1 SECOND`
 
-// extendResetLoss runs extendResetLossSQL at the start of a capture with no
-// saved position. Best effort: a failure leaves the row ending at the reset,
-// which is what it said before, and a missing table or a refused write has
-// nothing to extend.
-func extendResetLoss(ctx context.Context, db *sql.DB, logger *slog.Logger) {
-	if _, err := db.ExecContext(ctx, extendResetLossSQL, ResetLossDetailPrefix); err != nil && !captureLossesUnwritable(err) {
-		logger.Warn("pgstreamrun: could not extend the reset's capture loss to this start; changes committed between the reset and this start are not in its time window",
-			"error", err)
+// extendResetLoss runs extendResetLossSQL. It runs twice on a capture with no
+// saved position: before the capture starts (a lower bound), and again once
+// replication has started on the new slot (pgcapture's AfterStarted), so the
+// row ends after the slot's consistent point and nothing committed in between
+// is left out. A table that does not exist has nothing to extend. Any other
+// error is returned and fails the run: going on would leave changes committed
+// since the reset outside every loss on record, and the supervisor starts the
+// run again, which tries again.
+var extendResetLoss = func(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, extendResetLossSQL, ResetLossDetailPrefix); err != nil && !captureLossesMissing(err) {
+		return fmt.Errorf("pgstreamrun: extend the reset's capture loss to the start of this capture"+captureLossesWriteHint+": %w", err)
 	}
+	return nil
 }

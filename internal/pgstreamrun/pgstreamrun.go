@@ -161,6 +161,22 @@ func startedHook(ctx context.Context, db *sql.DB, serverID uint32, skips *parser
 	}
 }
 
+// afterStartedHook is the capturer's AfterStarted. On a first run it extends a
+// bintrail-pg reset's loss to now, after the new slot exists: the extension
+// made before the run started does not cover what was committed between it
+// and the slot's creation. A capture that lost its lock writes nothing.
+func afterStartedHook(firstRun bool, db *sql.DB) func(context.Context) error {
+	if !firstRun {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if lostCaptureLock(ctx) {
+			return nil
+		}
+		return extendResetLoss(ctx, db)
+	}
+}
+
 // saveStartedPG writes the capture's stream_state row as soon as replication
 // starts, before the first commit: a capture of a quiet source saves no
 // checkpoint until a transaction ends (lastCommitLSN 0), and a reader of the
@@ -371,10 +387,15 @@ func One(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if saved == nil {
+	firstRun := saved == nil
+	if firstRun {
 		// The start that follows a bintrail-pg reset: what was committed
-		// since the reset is lost too, until this run's slot exists.
-		extendResetLoss(ctx, indexDB, logger)
+		// since the reset is lost too, until this run's slot exists. Extended
+		// here as a lower bound and again once replication has started on
+		// the new slot (afterStartedHook).
+		if err := extendResetLoss(ctx, indexDB); err != nil {
+			return err
+		}
 	}
 	startLSN := resolveStartLSN(saved, cfg.StartLSN, logger)
 
@@ -435,6 +456,7 @@ func One(ctx context.Context, cfg Config) error {
 		StartLSN:           pglogrepl.LSN(startLSN),
 		ExpectExistingSlot: saved != nil, // resuming → the slot must still exist + be valid
 		OnStarted:          func() { onStarted(); markStarted() },
+		AfterStarted:       afterStartedHook(firstRun, indexDB),
 		OnPhase:            onPhase,
 		OnPhaseDetail:      onPhaseDetail,
 		Logger:             logger,

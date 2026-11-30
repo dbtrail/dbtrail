@@ -3,6 +3,7 @@ package reconstruct
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -23,6 +24,9 @@ type CaptureGap struct {
 	// same honesty applies here — absent data is not evidence of no loss.
 	// At/From/Detail are zero in this case.
 	Unevaluable bool
+	// UnevaluableWhy, when set, is why the record could not be read, in place
+	// of the legacy-index sentence (a refused read of capture_losses).
+	UnevaluableWhy string
 	// At is the newest detection among the losses that overlap the window,
 	// and From the oldest time any of them can reach back to: the lost events
 	// lie between From and At. From is zero when a loss has no known start
@@ -42,6 +46,9 @@ type CaptureGap struct {
 // MCP) without the other surface's vocabulary leaking into it.
 func (g *CaptureGap) Reason() string {
 	window := fmt.Sprintf("(%s, %s]", g.Since.UTC().Format(time.RFC3339), g.Until.UTC().Format(time.RFC3339))
+	if g.Unevaluable && g.UnevaluableWhy != "" {
+		return "capture gap state is NOT EVALUABLE for the reconstruction window " + window + ": " + g.UnevaluableWhy
+	}
 	if g.Unevaluable {
 		return "capture gap state is NOT EVALUABLE for the reconstruction window " + window +
 			": this index predates the gap_lost_* columns in stream_state, so a permanent capture loss inside the window cannot be ruled out" +
@@ -105,6 +112,9 @@ func CaptureGapStatus(ctx context.Context, db *sql.DB, since, until time.Time) (
 	// A missing table is an index no build with it has migrated: the register
 	// is then the whole record, read below as before.
 	losses, _, err := status.LoadCaptureLosses(ctx, db)
+	if errors.Is(err, status.ErrCaptureLossesUnreadable) {
+		return &CaptureGap{Unevaluable: true, UnevaluableWhy: unreadableLossesWhy, Since: since, Until: until}, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("check capture losses: %w", err)
 	}
@@ -198,6 +208,9 @@ func CheckCaptureGapStatus(ctx context.Context, db *sql.DB, schema, table string
 	return nil, fmt.Errorf("reconstruct: %s for %s.%s; pass --allow-gaps to proceed with a known-incomplete reconstruction: %w",
 		gap.Reason(), schema, table, ErrCaptureGap)
 }
+
+// unreadableLossesWhy is the finding for a refused read of capture_losses.
+const unreadableLossesWhy = "this account may not read capture_losses, where every recorded capture loss is kept, so a permanent capture loss inside the window cannot be ruled out (grant SELECT on capture_losses to the account that reads the index)"
 
 // lossFromAttr is the log value for a finding's From: empty when unevaluable,
 // "unknown" when a loss has no known start.

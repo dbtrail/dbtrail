@@ -129,9 +129,9 @@ func TestClassifyCaptureGap_RecordedLossWindows(t *testing.T) {
 }
 
 // (QA 1) The read half: a capture_losses read that fails for any reason other
-// than a missing or refused table is an ERROR, never "no losses". A refused
-// table (a per-table grant) falls back to the stream_state register, which
-// still refuses a stamp inside the window.
+// than a missing table is an ERROR, never "no losses". A refused read (a
+// per-table grant) is "cannot tell": the table may hold losses the
+// stream_state register no longer names.
 func TestCaptureGapInWindow_lossesReadFailures(t *testing.T) {
 	since := riBase
 	until := riBase.Add(2 * time.Hour)
@@ -143,10 +143,12 @@ func TestCaptureGapInWindow_lossesReadFailures(t *testing.T) {
 		want     captureGapVerdict
 	}{
 		{"a broken read is an error", nil, errors.New("connection reset by peer"), true, captureGapUnknown},
-		{"a refused read with a stamp inside the window still refuses", since.Add(time.Hour),
-			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"}, false, captureGapStamped},
-		{"a refused read with no stamp reads the register: clean", nil,
-			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"}, false, captureGapNoneStamped},
+		{"a refused read is unknown, even with a stamp inside the window", since.Add(time.Hour),
+			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"}, false, captureGapUnknown},
+		{"a refused read is unknown, never clean, with no stamp", nil,
+			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'capture_losses'"}, false, captureGapUnknown},
+		{"no access to the database is unknown", nil,
+			&mysql.MySQLError{Number: 1044, Message: "Access denied for user 'ro'@'%' to database 'idx'"}, false, captureGapUnknown},
 		{"a refusal on another table is an error", nil,
 			&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'ro'@'%' for table 'other'"}, true, captureGapUnknown},
 	} {

@@ -4,8 +4,9 @@ package pgstreamrun
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/pgcapture"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -21,7 +23,6 @@ import (
 func TestIntegrationExtendResetLoss_onlyTheStartAfterAReset(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	ctx := context.Background()
-	logger := slog.New(slog.DiscardHandler)
 	for _, c := range []struct {
 		name       string
 		detail     string
@@ -50,7 +51,9 @@ func TestIntegrationExtendResetLoss_onlyTheStartAfterAReset(t *testing.T) {
 			testutil.MustExec(t, db, fmt.Sprintf(`INSERT INTO stream_state (id, mode, flavor, binlog_position, server_id, last_checkpoint)
 				VALUES (1, 'gtid', 'postgres', %d, 5, UTC_TIMESTAMP() - INTERVAL 1 HOUR + INTERVAL %s SECOND)`, c.pos, c.checkpoint))
 
-			extendResetLoss(ctx, db, logger)
+			if err := extendResetLoss(ctx, db); err != nil {
+				t.Fatal(err)
+			}
 
 			var age int64
 			if err := db.QueryRow("SELECT TIMESTAMPDIFF(SECOND, lost_at, UTC_TIMESTAMP()) FROM capture_losses WHERE detail = ?", c.detail).Scan(&age); err != nil {
@@ -114,6 +117,16 @@ func TestIntegrationPGStartAfterResetExtendsTheLoss(t *testing.T) {
 	testutil.MustExec(t, indexDB, `INSERT INTO stream_state (id, mode, flavor, binlog_position, server_id, last_checkpoint)
 		VALUES (1, 'gtid', 'postgres', 0, 4242, UTC_TIMESTAMP() - INTERVAL 1 HOUR)`)
 
+	// After the slot exists and before replication starts: wait two seconds
+	// and note the time. The extension made before the run started is older
+	// than this; only the one made once replication started is not.
+	var slotReady time.Time
+	restore := pgcapture.SetBeforeStartReplicationForTest(func() {
+		time.Sleep(2 * time.Second)
+		slotReady = time.Now().UTC().Truncate(time.Second)
+	})
+	t.Cleanup(restore)
+
 	runCtx, cancel := context.WithCancel(ctx)
 	runErr := make(chan error, 1)
 	go func() {
@@ -131,11 +144,46 @@ func TestIntegrationPGStartAfterResetExtendsTheLoss(t *testing.T) {
 	if err := <-runErr; err != nil {
 		t.Errorf("One: %v", err)
 	}
-	var age int64
-	if err := indexDB.QueryRow("SELECT TIMESTAMPDIFF(SECOND, lost_at, UTC_TIMESTAMP()) FROM capture_losses WHERE detail = ?", detail).Scan(&age); err != nil {
+	var lostAt time.Time
+	if err := indexDB.QueryRow("SELECT lost_at FROM capture_losses WHERE detail = ?", detail).Scan(&lostAt); err != nil {
 		t.Fatal(err)
 	}
-	if age > 120 {
-		t.Fatalf("the reset's loss still ends %ds ago: the start after the reset did not extend it", age)
+	if slotReady.IsZero() {
+		t.Fatal("setup: the hook before replication never ran")
+	}
+	if lostAt.Before(slotReady) {
+		t.Fatalf("the reset's loss ends at %v, before the new slot was ready at %v: changes committed between the run's start and the slot are outside it", lostAt, slotReady)
+	}
+}
+
+// An extension that fails fails the run, before or after replication
+// started: going on would leave the changes since the reset outside every
+// loss on record.
+func TestIntegrationPGResetExtensionFailureFailsTheRun(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := context.Background()
+	indexDB, dbName := testutil.CreateTestDB(t)
+	if err := indexer.CreateIndexTables(ctx, indexDB, 4, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("lock wait timeout")
+	prev := extendResetLoss
+	extendResetLoss = func(context.Context, *sql.DB) error { return boom }
+	t.Cleanup(func() { extendResetLoss = prev })
+	// The source is never dialed: the run fails before.
+	err := One(ctx, Config{
+		IndexDSN: testutil.BaseDSN() + "/" + dbName, ReplDSN: "postgres://127.0.0.1:1/x?replication=database", QueryDSN: "postgres://127.0.0.1:1/x",
+		SlotName: "s", Publication: "p", ServerID: 4243, BatchSize: 100, Checkpoint: time.Second,
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("One = %v, want the extension's failure", err)
+	}
+	// After replication started: the hook returns it, and the capturer fails
+	// the run on it.
+	if err := afterStartedHook(true, indexDB)(ctx); !errors.Is(err, boom) {
+		t.Fatalf("afterStartedHook = %v, want the extension's failure", err)
+	}
+	if afterStartedHook(false, indexDB) != nil {
+		t.Fatal("a resume must not extend a reset's loss")
 	}
 }

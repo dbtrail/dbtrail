@@ -5,17 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
 
-// captureLossesDeniedWarn keeps the "may not read capture_losses" warning to
-// once per process: the check runs on every reconstruction and console read.
-var captureLossesDeniedWarn sync.Once
+// ErrCaptureLossesUnreadable is a capture_losses read this account was
+// refused (a per-table grant that leaves the table out, or no access to the
+// database). The table may hold losses the stream_state register no longer
+// names, so a reader must treat it as "cannot tell", never as "no losses" and
+// never as the register alone.
+var ErrCaptureLossesUnreadable = errors.New("this account may not read capture_losses, where every recorded capture loss is kept")
 
 // isCaptureLossesDenied reports a refused read of capture_losses: MySQL 1142
 // naming the table (a per-table grant that leaves it out), or 1044 (no
@@ -75,8 +76,9 @@ func (l CaptureLoss) Overlaps(since, until time.Time, includeSince bool) bool {
 }
 
 // LoadCaptureLosses reads every recorded capture loss, oldest detection
-// first. present is false when the table does not exist (an index no build
-// with capture_losses has migrated yet) or this account may not read it. Nothing has written a loss there
+// first. present is false when the table does not exist: an index no build
+// with capture_losses has migrated yet. A refused read returns an error
+// wrapping ErrCaptureLossesUnreadable. Nothing has written a loss there
 // either (every writer runs after the migration, or ignores the missing
 // table), so stream_state.gap_lost_at is then the whole record, read the way
 // it was read before this table existed. That is not "unevaluable": the
@@ -91,16 +93,11 @@ func LoadCaptureLosses(ctx context.Context, db *sql.DB) (losses []CaptureLoss, p
 		if isMissingTableErr(err) {
 			return nil, false, nil
 		}
-		// An account whose grants are per table and leave this one out
-		// reads like an index without it: the register still applies, so
-		// the check is the one every build before the table made, never
-		// "no losses". Said once, so the operator can add the grant.
+		// A refused read is NOT an absent table: the rows may be there, and
+		// reading the register alone would forget every loss but the newest.
+		// It is its own error, so every reader can report "cannot tell".
 		if isCaptureLossesDenied(err) {
-			captureLossesDeniedWarn.Do(func() {
-				slog.Warn("this account may not read capture_losses; capture losses are checked against stream_state.gap_lost_at alone, which keeps only the newest one; grant SELECT on capture_losses to check every recorded loss",
-					"error", err)
-			})
-			return nil, false, nil
+			return nil, true, fmt.Errorf("%w: %v", ErrCaptureLossesUnreadable, err)
 		}
 		return nil, false, fmt.Errorf("read capture_losses: %w", err)
 	}
