@@ -44,18 +44,18 @@ func TestRoundVeto(t *testing.T) {
 		"SELECT ROUND(12345678901234567890123456789012345678.5)":    true,  // 39
 		"SELECT ROUND(00000000000000000000000000000000000000001.5)": true,  // leading zeros count too
 		// Kept on MySQL.
-		"SELECT ROUND(price) FROM t":                           true, // a DOUBLE
-		"SELECT ROUND(price, 2) FROM t":                        true,
-		"SELECT ROUND(ratio, 2) FROM t":                        true, // a FLOAT
-		"SELECT ROUND(t.price, 2) FROM t":                      true,
-		"SELECT `round`(price) FROM t":                         true, // MySQL calls the built-in function
-		"SELECT ROUND (price) FROM t":                          true,
-		"SELECT ROUND(note) FROM t":                            true, // text: MySQL reads it as a DOUBLE
-		"SELECT ROUND(unknown_col, 2) FROM t":                  true, // not known to be exact
-		"SELECT ROUND(ano, 2) FROM t":                          true, // accents are kept in names
-		"SELECT ROUND(SUM(price), 2) FROM t":                   true,
-		"SELECT ROUND(AVG(total), 2) FROM t":                   true, // a DOUBLE on the copy
-		"SELECT ROUND(SUM(qty * total), 2) FROM t":             true, // an expression
+		"SELECT ROUND(price) FROM t":               true, // a DOUBLE
+		"SELECT ROUND(price, 2) FROM t":            true,
+		"SELECT ROUND(ratio, 2) FROM t":            true, // a FLOAT
+		"SELECT ROUND(t.price, 2) FROM t":          true,
+		"SELECT `round`(price) FROM t":             true, // MySQL calls the built-in function
+		"SELECT ROUND (price) FROM t":              true,
+		"SELECT ROUND(note) FROM t":                true, // text: MySQL reads it as a DOUBLE
+		"SELECT ROUND(unknown_col, 2) FROM t":      true, // not known to be exact
+		"SELECT ROUND(ano, 2) FROM t":              true, // accents are kept in names
+		"SELECT ROUND(SUM(price), 2) FROM t":       true,
+		"SELECT ROUND(AVG(total), 2) FROM t":       true, // a DOUBLE on the copy
+		"SELECT ROUND(SUM(qty * total), 2) FROM t": true, // an expression
 		// The routing port writes ROUND of a division as the copy's macro,
 		// which checks the division's sides itself (divisioncopy.go).
 		"SELECT ROUND(total / 3, 2) FROM t":                    false,
