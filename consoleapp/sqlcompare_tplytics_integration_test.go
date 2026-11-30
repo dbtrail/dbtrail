@@ -24,7 +24,8 @@ import (
 // with (period_start), and declines it for that. For every report the log
 // says who answered it and why, and an answer the copy gave without being
 // let past a veto must be MySQL's values (a plain INT column is a BIGINT
-// on the copy, known and apart).
+// on the copy, known and apart). Q01, Q02, Q06, Q08 and Q09 average a
+// DECIMAL: MySQL's, as text and prepared (#3388).
 func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	var version string
@@ -171,7 +172,8 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 			// Each averages a DECIMAL, which the copy's average of whole
 			// numbers would round (#3388): MySQL's, under the veto, as text
 			// and prepared.
-			if added != "veto" || !same {
+			// The first statement also counts the session's own SET.
+			if strings.TrimPrefix(added, "session_setting+") != "veto" || !same {
 				t.Errorf("%s: answered under %q, the same as MySQL's: %v; want MySQL's answer under the veto", r.id, added, same)
 			}
 			prepared := strings.Replace(stmt, " BETWEEN 1 ", " BETWEEN ? ", 1)
@@ -180,7 +182,7 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 			}
 			mark := heavyMark(t, port.srv, port.entID)
 			got := scaledAnswer(routedText, prepared, 1)
-			if added, want := mark(), scaledAnswer(liveText, prepared, 1); got != want || added == "heavy_on_copy" || added == "expensive_plan" {
+			if added, want := mark(), scaledAnswer(liveText, prepared, 1); got != want || added != "veto" && added != "copy_columns_differ" {
 				t.Errorf("%s prepared, under %q:\n  routed %.1500s\n  live   %.1500s", r.id, added, got, want)
 			}
 		case "Q03":
