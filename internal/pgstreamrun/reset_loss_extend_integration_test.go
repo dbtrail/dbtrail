@@ -66,22 +66,21 @@ func TestIntegrationExtendResetLoss_onlyTheStartAfterAReset(t *testing.T) {
 	}
 }
 
-// The wiring: a capture started on an index a bintrail-pg reset left extends
-// the reset's loss to that start, so a snapshot read between the reset and the
-// new slot is not taken for complete.
-func TestIntegrationPGStartAfterResetExtendsTheLoss(t *testing.T) {
-	pgDSN := testutil.SkipIfNoPostgres(t)
+// resetPGSetup builds a source table and publication (no slot) and an index
+// left as bintrail-pg reset leaves it an hour ago, with the reset's loss row.
+func resetPGSetup(t *testing.T, slot, pub, tbl string) (pgDSN, repl, dbName string, indexDB *sql.DB, pg *pgx.Conn, detail string) {
+	t.Helper()
+	pgDSN = testutil.SkipIfNoPostgres(t)
 	testutil.SkipIfNoMySQL(t)
 	ctx := context.Background()
-	repl := pgDSN + "?replication=database"
+	repl = pgDSN + "?replication=database"
 	if strings.Contains(pgDSN, "?") {
 		repl = pgDSN + "&replication=database"
 	}
-	indexDB, dbName := testutil.CreateTestDB(t)
+	indexDB, dbName = testutil.CreateTestDB(t)
 	if err := indexer.CreateIndexTables(ctx, indexDB, 4, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	const slot, pub, tbl = "bintrail_lossrec_reset", "bintrail_lossrec_reset_pub", "lossrec_reset_t"
 	pg, err := pgx.Connect(ctx, pgDSN)
 	if err != nil {
 		t.Fatalf("connect PG: %v", err)
@@ -111,12 +110,21 @@ func TestIntegrationPGStartAfterResetExtendsTheLoss(t *testing.T) {
 			t.Fatalf("exec %q: %v", q, err)
 		}
 	}
-	detail := ResetLossDetailPrefix + ": was LSN 0/1A2B3C4"
+	detail = ResetLossDetailPrefix + ": was LSN 0/1A2B3C4"
 	testutil.MustExec(t, indexDB, `INSERT INTO capture_losses (lost_from, lost_at, detected_at, detail, incident_key)
 		VALUES (UTC_TIMESTAMP() - INTERVAL 2 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, UTC_TIMESTAMP() - INTERVAL 1 HOUR, ?, SHA2(?, 256))`, detail, detail)
 	testutil.MustExec(t, indexDB, `INSERT INTO stream_state (id, mode, flavor, binlog_position, server_id, last_checkpoint)
 		VALUES (1, 'gtid', 'postgres', 0, 4242, UTC_TIMESTAMP() - INTERVAL 1 HOUR)`)
+	return pgDSN, repl, dbName, indexDB, pg, detail
+}
 
+// The wiring: a capture started on an index a bintrail-pg reset left extends
+// the reset's loss to that start, so a snapshot read between the reset and the
+// new slot is not taken for complete.
+func TestIntegrationPGStartAfterResetExtendsTheLoss(t *testing.T) {
+	ctx := context.Background()
+	const slot, pub, tbl = "bintrail_lossrec_reset", "bintrail_lossrec_reset_pub", "lossrec_reset_t"
+	pgDSN, repl, dbName, indexDB, pg, detail := resetPGSetup(t, slot, pub, tbl)
 	// After the slot exists and before replication starts: wait two seconds
 	// and note the time. The extension made before the run started is older
 	// than this; only the one made once replication started is not.
@@ -185,5 +193,33 @@ func TestIntegrationPGResetExtensionFailureFailsTheRun(t *testing.T) {
 	}
 	if afterStartedHook(false, indexDB) != nil {
 		t.Fatal("a resume must not extend a reset's loss")
+	}
+}
+
+// The capturer fails the run when the extension made once replication started
+// fails: nothing is captured past a reset's loss that does not cover it.
+func TestIntegrationPGResetExtensionAfterStartFailsTheRun(t *testing.T) {
+	const slot, pub, tbl = "bintrail_lossrec_reset2", "bintrail_lossrec_reset2_pub", "lossrec_reset2_t"
+	pgDSN, repl, dbName, _, _, _ := resetPGSetup(t, slot, pub, tbl)
+	boom := errors.New("lock wait timeout")
+	prev := extendResetLoss
+	var calls int
+	extendResetLoss = func(ctx context.Context, db *sql.DB) error {
+		calls++
+		if calls == 1 {
+			return prev(ctx, db)
+		}
+		return boom
+	}
+	t.Cleanup(func() { extendResetLoss = prev })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	err := One(ctx, Config{
+		IndexDSN: testutil.BaseDSN() + "/" + dbName, ReplDSN: repl, QueryDSN: pgDSN,
+		SlotName: slot, Publication: pub, ServerID: 4242, Tables: "public." + tbl,
+		BatchSize: 100, Checkpoint: 200 * time.Millisecond,
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("One = %v after %d extensions, want the second one's failure", err, calls)
 	}
 }
