@@ -121,9 +121,10 @@ func TestIntegrationPGCompare(t *testing.T) {
 		t.Fatalf("open the copy: %v", err)
 	}
 	// Measured as the PostgreSQL port runs it: what the columns' types
-	// decide is written too (#3219).
+	// decide is written too (#3219), and PostgreSQL's type cast around the
+	// expressions the copy types otherwise (#3073).
 	types := copyColumnTypes(t, ctx, cp)
-	cp.Rewrite = func(s string) string { return pgshim.RewriteForCopyTyped(s, types) }
+	cp.Rewrite = func(s string) string { return pgshim.AsPostgresTypes(pgshim.RewriteForCopyTyped(s, types), types) }
 	src, err := OpenSource(ctx, baseDSN, "public")
 	if err != nil {
 		t.Fatalf("open the source: %v", err)

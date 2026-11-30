@@ -21,6 +21,9 @@ READERS=(
   # Names the changelog in a comment only; reads docs/console.md and its
   # sibling by path, never the changelog. Nothing to run at release.
   "internal/console/assets_backuprefresh_test.go|-"
+  # Lists a snapshot's folder (ReadDir) and names docs/postgres.md in a
+  # failure message only; reads no .md file. Nothing to run at release.
+  "internal/pgcompare/announced_types_3073_integration_test.go|-"
 )
 
 found="$(

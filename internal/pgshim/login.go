@@ -530,7 +530,7 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// slow in the copy's join order is tried in the order written
 		// (writtenorder_slow.go).
 		var release func()
-		res, release, err = s.runRemembering(ctx, qstr, text, opts, want)
+		res, release, err = s.runRemembering(ctx, qstr, s.asPostgresTypes(text), opts, want)
 		defer release()
 		var changed *sqlsandbox.MayHaveChangedError
 		if (opts.NeedTails || opts.NoOlderTails) && errors.As(err, &changed) {
