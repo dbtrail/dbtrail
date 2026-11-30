@@ -28,9 +28,10 @@
 #                    but on the command line ps and sudo's log show it.
 #   DBTRAIL_ROOT     for tests only: a folder that stands in for /.
 #
-# Supported here: Ubuntu 22.04 and 24.04, Debian 12 and Amazon Linux 2023;
-# amd64 and arm64. RHEL, Rocky Linux and AlmaLinux are refused: their C++
-# library is older than the one DBTrail's programs are built against.
+# Supported here: Ubuntu 22.04 and 24.04, Debian 12, Amazon Linux 2023, and
+# Red Hat Enterprise Linux, Rocky Linux and AlmaLinux 9; amd64 and arm64.
+# Version 8 of the last three is refused: its C library (glibc 2.28) is older
+# than the 2.34 DBTrail's programs need.
 
 set -eu
 
@@ -299,12 +300,14 @@ main() {
     "debian 12") PKG=deb; BUILD=$VERSION_CODENAME; SYS=Debian ;;
     # mydumper publishes no build for Amazon Linux: its el9 build runs there.
     "amzn 2023") PKG=rpm; BUILD=el9; SYS="Amazon Linux" ;;
-    # DBTrail's programs need glibc 2.34 and the C++ library of GCC 12
-    # (GLIBCXX_3.4.30). Version 8 of these systems has glibc 2.28, and
-    # version 9 the C++ library of GCC 11, so they would not start there.
-    "rhel "[89]*|"rocky "[89]*|"almalinux "[89]*)
-      die "DBTrail's programs need a newer C++ library than ${PRETTY_NAME:-this system} has, so they would not start here, and nothing was installed. The Docker installation works on it: $docker_page" ;;
-    *) die "this installer supports Ubuntu 22.04 and 24.04, Debian 12 and Amazon Linux 2023, and this machine is ${PRETTY_NAME:-not one of them}. The Docker installation works on any Linux: $docker_page" ;;
+    "rhel 9"|"rhel 9."*) PKG=rpm; BUILD=el9; SYS="Red Hat Enterprise Linux" ;;
+    "rocky 9"|"rocky 9."*) PKG=rpm; BUILD=el9; SYS="Rocky Linux" ;;
+    "almalinux 9"|"almalinux 9."*) PKG=rpm; BUILD=el9; SYS=AlmaLinux ;;
+    # DBTrail's programs need glibc 2.34 (they carry their own C++ library),
+    # and version 8 of these systems has glibc 2.28.
+    "rhel 8"|"rhel 8."*|"rocky 8"|"rocky 8."*|"almalinux 8"|"almalinux 8."*)
+      die "DBTrail's programs need a newer C library (glibc 2.34) than ${PRETTY_NAME:-this system} has (2.28), so they would not start here, and nothing was installed. Version 9 is supported, and the Docker installation works on this one: $docker_page" ;;
+    *) die "this installer supports Ubuntu 22.04 and 24.04, Debian 12, Amazon Linux 2023, and Red Hat Enterprise Linux, Rocky Linux and AlmaLinux 9, and this machine is ${PRETTY_NAME:-not one of them}. The Docker installation works on any Linux: $docker_page" ;;
   esac
   case "$(uname -m)" in
     x86_64|amd64) ARCH=amd64; HS_FILE=$HS_FILE_AMD64; HS_SHA=$HS_SHA_AMD64 ;;

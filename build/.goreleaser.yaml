@@ -7,12 +7,24 @@ version: 2
 # instructions download tarballs by this exact pattern.
 project_name: bintrail
 
+# The C++ library DuckDB needs is linked INTO the Linux binaries, so they start
+# on systems whose own is older than the build machine's (RHEL 9 and its
+# rebuilds carry GCC 11's; #3391). This makes the folders each build's
+# CGO_LDFLAGS points at, and scripts/check-release-binary.sh (a post hook on
+# every build) fails the release if a binary loads libstdc++ again or needs a
+# glibc newer than 2.34.
+before:
+  hooks:
+    - bash scripts/static-libstdcxx.sh
+
 builds:
   - id: bintrail
     binary: bintrail
     main: ./cmd/bintrail
     env:
       - CGO_ENABLED=1
+      # The C++ library goes inside the binary (#3391): see before.hooks.
+      - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/amd64 -static-libgcc
     goos:
       - linux
     goarch:
@@ -25,6 +37,7 @@ builds:
           - CGO_ENABLED=1
           - CC=aarch64-linux-gnu-gcc
           - CXX=aarch64-linux-gnu-g++
+          - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/arm64 -static-libgcc
     ldflags:
       - -s -w
       - -X main.Version={{.Version}}
@@ -34,12 +47,17 @@ builds:
       # `go build`; official release binaries point at the metadata-only
       # ingestion host. bintrail-mcp is deliberately NOT instrumented.
       - -X github.com/dbtrail/dbtrail/internal/telemetry.endpoint=https://telemetry.dbtrail.com/
+    hooks:
+      post:
+        - cmd: bash scripts/check-release-binary.sh "{{ .Path }}"
 
   - id: bintrail-mcp
     binary: bintrail-mcp
     main: ./cmd/bintrail-mcp
     env:
       - CGO_ENABLED=1
+      # The C++ library goes inside the binary (#3391): see before.hooks.
+      - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/amd64 -static-libgcc
     goos:
       - linux
     goarch:
@@ -52,6 +70,7 @@ builds:
           - CGO_ENABLED=1
           - CC=aarch64-linux-gnu-gcc
           - CXX=aarch64-linux-gnu-g++
+          - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/arm64 -static-libgcc
     ldflags:
       - -s -w
       - -X main.mcpVersion={{.Version}}
@@ -63,6 +82,7 @@ builds:
     # fails the release. Published via release.extra_files below.
     hooks:
       post:
+        - cmd: bash scripts/check-release-binary.sh "{{ .Path }}"
         - cmd: bash scripts/build-mcpb.sh "{{ .Path }}" "{{ .Os }}" "{{ .Arch }}" "{{ .Version }}"
 
   # bintrail-console links DuckDB (console → query → parquetquery), so it is
@@ -75,6 +95,8 @@ builds:
     main: ./cmd/bintrail-console
     env:
       - CGO_ENABLED=1
+      # The C++ library goes inside the binary (#3391): see before.hooks.
+      - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/amd64 -static-libgcc
     goos:
       - linux
     goarch:
@@ -87,6 +109,7 @@ builds:
           - CGO_ENABLED=1
           - CC=aarch64-linux-gnu-gcc
           - CXX=aarch64-linux-gnu-g++
+          - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/arm64 -static-libgcc
     ldflags:
       - -s -w
       - -X main.Version={{.Version}}
@@ -96,6 +119,9 @@ builds:
       # `go build`; official release binaries point at the metadata-only
       # ingestion host. bintrail-mcp is deliberately NOT instrumented.
       - -X github.com/dbtrail/dbtrail/internal/telemetry.endpoint=https://telemetry.dbtrail.com/
+    hooks:
+      post:
+        - cmd: bash scripts/check-release-binary.sh "{{ .Path }}"
 
   # bintrail-pg: the PostgreSQL-source binary (#534). Build-identical to
   # bintrail-console — it links DuckDB via the shared read plane (CGO) plus the
@@ -108,6 +134,8 @@ builds:
     main: ./cmd/bintrail-pg
     env:
       - CGO_ENABLED=1
+      # The C++ library goes inside the binary (#3391): see before.hooks.
+      - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/amd64 -static-libgcc
     goos:
       - linux
     goarch:
@@ -120,6 +148,7 @@ builds:
           - CGO_ENABLED=1
           - CC=aarch64-linux-gnu-gcc
           - CXX=aarch64-linux-gnu-g++
+          - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/arm64 -static-libgcc
     ldflags:
       - -s -w
       - -X main.Version={{.Version}}
@@ -129,6 +158,9 @@ builds:
       # `go build`; official release binaries point at the metadata-only
       # ingestion host. bintrail-mcp is deliberately NOT instrumented.
       - -X github.com/dbtrail/dbtrail/internal/telemetry.endpoint=https://telemetry.dbtrail.com/
+    hooks:
+      post:
+        - cmd: bash scripts/check-release-binary.sh "{{ .Path }}"
 
 archives:
   - formats:
