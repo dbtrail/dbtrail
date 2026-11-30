@@ -329,7 +329,8 @@ type tailKeeper struct {
 // tails' own estimate (tailTable.Bytes), 0 for no bound. A tail that would
 // pass either stops advancing (frozen) and serves what it holds until the
 // next published cut rebuilds it; a build that passes either is refused
-// until then.
+// until then, or, for the bytes bound on a keeper with roomRetry, until a
+// later statement's try finds the room (roomRetryDue).
 type tailBudget struct {
 	Keys  int
 	Bytes int64
@@ -841,7 +842,9 @@ func (k *tailKeeper) retryWait(n int) time.Duration {
 }
 
 // install puts a finished build in, under k.mu: the tail it replaces is
-// dropped, a refusal stands until the table's next cut.
+// dropped, a refusal stands until the table's next cut (one for want of
+// room in the bytes budget, on a keeper with roomRetry, until a later try
+// finds the room: roomRetryDue).
 func (k *tailKeeper) install(key string, e *tailEntry) {
 	delete(k.builds, key)
 	k.drop(k.tables[key])
@@ -1056,8 +1059,6 @@ func (f *tailFloor) admits(at query.BinlogPos, id uint64) bool {
 	return f.anchor.AtOrBefore(at) && (f.lastEventID == 0 || id > f.lastEventID)
 }
 
-// refuse ends e's tail for why, said once: statements over the table read
-// its copy as of its snapshot until its next one.
 // overBudgetLocked says why tail, the tail of table key, is over a budget
 // (#2494), "" when it is not; under k.mu. The keys bound is the tail's own;
 // the bytes bound is over it and every other table's tail together, so the
@@ -1254,6 +1255,9 @@ func (k *tailKeeper) heldBytesLocked(except string) int64 {
 	return n
 }
 
+// refuse ends e's tail for why, said once: statements over the table read
+// its copy as of its snapshot until its next one, or until a later try
+// finds the room it was refused for (roomRetryDue).
 func (k *tailKeeper) refuse(e *tailEntry, why string) {
 	if e.refused != "" {
 		return

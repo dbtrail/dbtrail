@@ -165,7 +165,9 @@ func (q *SQLOnCopy) LastRunAge() CopyRunAge {
 // passed by one table three times in twenty minutes on a 200-warehouse
 // TPROC-C source (order_line, 60M rows, snapshot updates taking 3 minutes
 // under reports), with the memory bound less than a third used. A table over
-// either bound has no fresh mode until its next snapshot.
+// the keys bound has no fresh mode until its next snapshot; one refused for
+// the memory bound tries again when idle tails can make its room
+// (pgTailRoomRetry).
 const pgTailDefaultMaxKeys = 2_000_000
 
 // pgTailRoomIdle is how long no statement asked for a PostgreSQL table's
