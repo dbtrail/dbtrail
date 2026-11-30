@@ -266,8 +266,10 @@ system_rpms() {
   plan=$(dnf install --assumeno --setopt=install_weak_deps=False $need 2>&1 < /dev/null) || true
   printf '\n$ dnf install --assumeno %s\n%s\n' "$need" "$plan" >> "$LOG"
   # The plan's headings (Installing:, Upgrading:, Removing:, ...) end with a
-  # colon; the packages are the lines that start with a space.
-  bad=$(printf '%s\n' "$plan" | sed '/^Transaction Summary/,$d' | grep -E '^[A-Z][A-Za-z ]*:$' | grep -Ev '^Installing( dependencies)?:$' || true)
+  # colon; the packages are the lines that start with a space. A package that
+  # takes the place of one already here is listed under Installing:, with a
+  # "replacing" line below it: the one replaced is removed.
+  bad=$(printf '%s\n' "$plan" | sed '/^Transaction Summary/,$d' | grep -E '^[A-Z][A-Za-z ]*:$|^ +replacing ' | grep -Ev '^Installing( dependencies)?:$' || true)
   db=$(printf '%s\n' "$plan" | sed '/^Transaction Summary/,$d' | grep -Ei '^ [^ ]*(mysql|mariadb|percona)' || true)
   if [ -n "$bad" ] || [ -n "$db" ]; then
     die "to install $need, dnf would also change packages already on this machine, or bring in others that could change the settings of a server this machine runs, so nothing was installed (dnf's plan is in $LOG). Install $need yourself, then re-run."
@@ -702,7 +704,7 @@ keep_mysql_config() {
     # No package this installer asks dnf for writes /etc/my.cnf (the plan
     # is refused before); this says so if one ever did.
     [ "$(my_cnf_sum)" = "$MYCNF_BEFORE" ] && return 0
-    die "a package changed another program's configuration on this machine (/etc/my.cnf or /etc/my.cnf.d). DBTrail was installed and not started. The packages installed are in $LOG."
+    die "a package changed another program's configuration on this machine (/etc/my.cnf or /etc/my.cnf.d). bintrail-console was not started. The packages installed are in $LOG."
   fi
   [ -n "$MYCNF_BEFORE" ] || return 0
   now=$(readlink -f "$R/etc/mysql/my.cnf" 2>/dev/null || true)

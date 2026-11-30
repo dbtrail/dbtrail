@@ -1278,6 +1278,7 @@ func TestServerInstaller_aDnfPlanThatChangesThisMachineIsRefused(t *testing.T) {
 		{"a downgrade", `Downgrading:\n glib2    x86_64   2.68.4-1    baseos   2.7 M`, true},
 		{"a MariaDB package", `Installing dependencies:\n mariadb-connector-c-config\n                  noarch   3.2.6-2.el9_8   appstream   14 k`, true},
 		{"a MySQL package", `Installing dependencies:\n mysql8.4-common    x86_64   8.4.6-1   amazonlinux   80 k`, true},
+		{"a package that replaces one", `Installing dependencies:\n libxcrypt-compat    x86_64   4.4.33-7   amazonlinux   92 k\n     replacing  libxcrypt.x86_64 4.4.33-6`, true},
 		{"only new libraries", `Installing dependencies:\n libffi    x86_64   3.4.2-8.el9   baseos   40 k`, false},
 	} {
 		for _, env := range [][]string{nil, {"DBTRAIL_FOR=postgres"}} {
