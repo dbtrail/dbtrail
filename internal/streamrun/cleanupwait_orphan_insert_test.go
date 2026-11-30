@@ -278,7 +278,10 @@ func realCheckpointWrites(t *testing.T) []string {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for range 3 {
+	// Four statements: the gap advance also adds its capture_losses row. That
+	// one is not a checkpoint write and is left out below: an orphan of it
+	// that lands after the next run's cleanup only records the loss again.
+	for range 4 {
 		mock.ExpectExec("").WillReturnResult(sqlmock.NewResult(0, 1))
 	}
 	st := &streamState{mode: "position", binlogFile: "binlog.000042", binlogPos: 5000, flavor: "mysql", serverID: 1}
@@ -291,10 +294,17 @@ func realCheckpointWrites(t *testing.T) []string {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.seen) != 3 {
-		t.Fatalf("captured %d statements, want 3", len(m.seen))
+	var writes []string
+	for _, stmt := range m.seen {
+		if strings.Contains(stmt, "INSERT INTO capture_losses") {
+			continue
+		}
+		writes = append(writes, stmt)
 	}
-	return m.seen
+	if len(m.seen) != 4 || len(writes) != 3 {
+		t.Fatalf("captured %d statements (%d checkpoint writes), want 4 and 3", len(m.seen), len(writes))
+	}
+	return writes
 }
 
 // TestCheckpointRecognizerMatchesTheRealStatements is the seam for the
