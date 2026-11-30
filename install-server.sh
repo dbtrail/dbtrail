@@ -425,6 +425,7 @@ history_store() {
   mv "$HS_CNF.new" "$HS_CNF"
 
   # Its service. systemd runs it; nothing of DBTrail does.
+  install -d -m 0755 "$(dirname "$HS_UNIT")"
   {
     say "# The DBTrail history store, written by install-server.sh."
     say "[Unit]"

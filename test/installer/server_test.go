@@ -110,7 +110,7 @@ done
 echo "curl $url" >> "$STUB_LOG"
 case "$url" in
   https://api.github.com/repos/dbtrail/dbtrail/releases/latest) printf '%s' "$STUB_RELEASE_BODY" ;;
-  */checksums.txt) printf '%s  bintrail-console_0.130.0_linux_amd64.deb\n' "$STUB_SHA_PKG" > "$out" ;;
+  */checksums.txt) for a in amd64 arm64; do printf '%s  bintrail-console_0.130.0_linux_%s.deb\n' "$STUB_SHA_PKG" "$a"; done > "$out" ;;
   *.deb) echo deb > "$out" ;;
   *.tar.xz) [ -n "$STUB_HS_DOWNLOAD_FAIL" ] && exit 22; cp "$HS_TARBALL" "$out" ;;
   */api/healthz) [ -n "$STUB_NOT_HEALTHY" ] && exit 7; exit 0 ;;
