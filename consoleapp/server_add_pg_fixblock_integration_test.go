@@ -153,7 +153,7 @@ func (e *fxEnv) mustBlock() (text, block string) {
 	if after := e.catalog(); after != before {
 		e.t.Fatalf("the add changed the source:\n%s\nwas:\n%s", after, before)
 	}
-	if strings.Contains(text, fxRolePW) || strings.Contains(text, "ON ALL TABLES IN SCHEMA") && strings.Contains(block, "ON ALL TABLES") {
+	if strings.Contains(text, fxRolePW) || strings.Contains(block, "ON ALL TABLES") {
 		e.t.Errorf("a password, or a grant on a whole schema:\n%s", text)
 	}
 	return text, block
@@ -266,8 +266,6 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 			e.app()
 			readBefore, othersBefore := reader(), e.others()
 			_, block := e.mustBlock()
-			// On a copy of nothing: the block of a table the application has
-			// open too is the next test's.
 			e.mustPaste(shell, block)
 			if _, err := os.Stat(fxPwned); err == nil {
 				t.Fatal("a name of the database was run by the shell")
