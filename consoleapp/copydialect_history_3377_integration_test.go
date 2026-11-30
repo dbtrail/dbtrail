@@ -60,7 +60,7 @@ func TestIntegrationCopyDialectHistory(t *testing.T) {
 			}
 		}
 		var name, ddl string
-		if err := src.QueryRow("SHOW CREATE TABLE " + n).Scan(&name, &ddl); err != nil {
+		if err := src.QueryRow("SHOW CREATE TABLE "+n).Scan(&name, &ddl); err != nil {
 			t.Fatal(err)
 		}
 		snap = append(snap, orderTable{name: n, ddl: ddl + ";\n", rows: data[n], footer: true})

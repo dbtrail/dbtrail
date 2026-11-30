@@ -349,7 +349,7 @@ func TestRouter_copyDialectRunsAsOnTheCopyAlone(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := c.router
-			f := &fakeFreeSQL{res: oneCell("p", "TIMESTAMP", at), updatedAt: time.Now()}
+			f := &fakeFreeSQL{res: oneCell("p", "TIMESTAMP", at), updatedAt: time.Now(), noDateScales: true}
 			h := routingHandler(t, &r, f, time.Minute)
 			h.routerCfg.LikeIgnoresCase = true
 			res, err := h.HandleQuery(c.stmt)
