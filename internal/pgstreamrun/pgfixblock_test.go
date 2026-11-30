@@ -14,7 +14,7 @@ func fixTable(schema, table string) pgcapture.FixTable {
 }
 
 const fixHead = "env -u PGSERVICE PGCLIENTENCODING=UTF8 PGDATABASE='shop' psql -X -v ON_ERROR_STOP=1 <<'DBTRAIL_FIX'"
-const fixSets = "\nSET lock_timeout = '3s';\nSET standard_conforming_strings = on;\n"
+const fixSets = "\nSET search_path = pg_catalog;\nSET standard_conforming_strings = on;\nSET lock_timeout = '3s';\n"
 
 func TestRenderFix_newPublicationExact(t *testing.T) {
 	orders, leaf, full := fixTable("public", "orders"), fixTable("o ther", "ev1"), fixTable("public", "full")
@@ -29,7 +29,7 @@ GRANT SELECT ON TABLE "public"."orders" TO "dbtrail";
 ALTER TABLE "public"."ev" REPLICA IDENTITY FULL;
 ALTER TABLE "o ther"."ev1" REPLICA IDENTITY FULL;
 ALTER TABLE "public"."orders" REPLICA IDENTITY FULL;
-SELECT NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'it''s') AS dbtrail_make \gset
+SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname OPERATOR(pg_catalog.=) 'it''s') AS dbtrail_make \gset
 \if :dbtrail_make
 CREATE PUBLICATION "it's" FOR TABLE
   ONLY "public"."ev",

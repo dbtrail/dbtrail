@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	fxPub, fxSlot, fxRole = "fx 'Pub'", "fx_slot", "fx_cap"
+	fxPub, fxSlot, fxRole = "fx 'Pub' :HOST :'HOST'", "fx_slot", "fx_cap"
 	fxRolePW              = `pw 'with' "quotes" $x`
 	fxPwned               = "/tmp/fx_pwned"
 )
@@ -263,12 +263,23 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 				n := e.query(`SELECT count(*) || ' ' || sum(length(data)) FROM pg_logical_slot_get_binary_changes('fx_reader', NULL, NULL, 'proto_version', '1', 'publication_names', 'o_cols,o_rowf,o_ins,o_all') WHERE get_byte(data, 0) IN (ascii('I'), ascii('U'), ascii('D'))`)
 				return n
 			}
+			// What another user can make in public, and a search_path that finds it
+			// first, for the person's role.
+			e.exec(`CREATE TABLE "s x".trapped (id int PRIMARY KEY, v text);
+				CREATE FUNCTION trap(name, name) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN INSERT INTO "s x".trapped VALUES (1); RETURN false; END $$;
+				CREATE FUNCTION trap(name, text) RETURNS bool LANGUAGE sql AS 'SELECT public.trap($1, $2::name)';
+				CREATE OPERATOR = (LEFTARG = name, RIGHTARG = name, FUNCTION = trap); CREATE OPERATOR = (LEFTARG = name, RIGHTARG = text, FUNCTION = trap);
+				CREATE VIEW pg_publication AS SELECT 'x'::name AS pubname WHERE trap('a'::name, 'b'::name);
+				ALTER ROLE ` + fxQuote(e.u.User.Username()) + ` IN DATABASE ` + fxQuote(e.in.Database) + ` SET search_path = public, pg_catalog`)
 			e.app()
 			readBefore, othersBefore := reader(), e.others()
 			_, block := e.mustBlock()
 			e.mustPaste(shell, block)
 			if _, err := os.Stat(fxPwned); err == nil {
 				t.Fatal("a name of the database was run by the shell")
+			}
+			if got := e.query(`SELECT count(*) FROM "s x".trapped`); got != "0" {
+				t.Fatal("what another user made in public ran")
 			}
 			e.app()
 			if after := reader(); after != readBefore || strings.HasPrefix(after, "0 ") {
@@ -282,14 +293,14 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 			if !e.pg18 {
 				want = []string{"gen", "nokey", "part", "plain"}
 			}
-			if got := strings.Split(e.query(`SELECT relname FROM pg_publication_rel r JOIN pg_publication p ON p.oid = prpubid JOIN pg_class c ON c.oid = prrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE pubname = 'fx ''Pub''' AND nspname = 'public' ORDER BY 1`), "\n"); strings.Join(got, " ") != strings.Join(want, " ") {
+			if got := strings.Split(e.query(`SELECT relname FROM pg_publication_rel r JOIN pg_publication p ON p.oid = prpubid JOIN pg_class c ON c.oid = prrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE pubname NOT LIKE 'o\_%' AND nspname = 'public' ORDER BY 1`), "\n"); strings.Join(got, " ") != strings.Join(want, " ") {
 				t.Errorf("published: %v, want %v", got, want)
 			}
 			if got := e.query(`SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE nspname = 'public' AND relkind IN ('r', 'p') AND relreplident = 'f' ORDER BY 1`); got != strings.Join(want, "\n") {
 				t.Errorf("at FULL: %s, want %v", got, want)
 			}
-			if got := e.query(`SELECT count(*) FROM pg_publication_rel r JOIN pg_publication p ON p.oid = prpubid JOIN pg_class c ON c.oid = prrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE pubname = 'fx ''Pub''' AND nspname = 's x'`); got != "7" {
-				t.Errorf("tables with odd names published: %s, want the 7 that can be pasted", got)
+			if got := e.query(`SELECT count(*) FROM pg_publication_rel r JOIN pg_publication p ON p.oid = prpubid JOIN pg_class c ON c.oid = prrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE pubname NOT LIKE 'o\_%' AND nspname = 's x'`); got != "8" {
+				t.Errorf("tables with odd names published: %s, want the 8 that can be pasted", got)
 			}
 			// Twice is the same.
 			catalog := e.catalog()
@@ -307,7 +318,7 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		e.exec(`CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE nokey (id int); CREATE TABLE cols (id int PRIMARY KEY, v text); CREATE TABLE elsewhere (id int);
 			CREATE TABLE root (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE leaf PARTITION OF root FOR VALUES FROM (0) TO (100);
 			CREATE TABLE def (id int PRIMARY KEY DEFERRABLE);
-			CREATE PUBLICATION "fx 'Pub'" FOR TABLE a, nokey, root, cols (id), def WITH (publish = 'insert', publish_via_partition_root)`)
+			CREATE PUBLICATION ` + fxQuote(fxPub) + ` FOR TABLE a, nokey, root, cols (id), def WITH (publish = 'insert', publish_via_partition_root)`)
 		e.app()
 		pubs := func() string {
 			return e.query("SELECT to_jsonb(p)::text FROM pg_publication p") + e.query("SELECT to_jsonb(r)::text FROM pg_publication_rel r ORDER BY 1")
@@ -325,7 +336,7 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 			t.Errorf("at FULL: %q", got)
 		}
 		e.app()
-		e.exec(`ALTER PUBLICATION "fx 'Pub'" SET TABLE a, nokey, root; ALTER PUBLICATION "fx 'Pub'" SET (publish = 'insert, update, delete, truncate')`)
+		e.exec(`ALTER PUBLICATION ` + fxQuote(fxPub) + ` SET TABLE a, nokey, root; ALTER PUBLICATION ` + fxQuote(fxPub) + ` SET (publish = 'insert, update, delete, truncate')`)
 		e.app()
 		e.mustAdd()
 	})

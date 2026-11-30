@@ -199,7 +199,7 @@ func renderFix(in fixInput) FixBlock {
 	}
 	sql := slices.Concat(usage, sel, full)
 	if len(list) > 0 {
-		sql = append(sql, "SELECT NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = '"+strings.ReplaceAll(in.Publication, "'", "''")+"') AS dbtrail_make \\gset",
+		sql = append(sql, "SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname OPERATOR(pg_catalog.=) '"+strings.ReplaceAll(in.Publication, "'", "''")+"') AS dbtrail_make \\gset",
 			`\if :dbtrail_make`, "CREATE PUBLICATION "+(pgx.Identifier{in.Publication}).Sanitize()+" FOR TABLE", strings.Join(list, ",\n")+";", `\endif`)
 	} else if len(full) == 0 {
 		sql = nil // grants alone fix no failed check
@@ -227,6 +227,8 @@ func renderFix(in fixInput) FixBlock {
 	if wal {
 		script += " && " + walCmd
 	}
-	script += "\nSET lock_timeout = '3s';\nSET standard_conforming_strings = on;\n" + strings.Join(sql, "\n") + "\n" + fixDelimiter + "\n"
+	// search_path first: nothing another user made in public, nor a search_path
+	// of the role or the database, decides what a name or an operator is.
+	script += "\nSET search_path = pg_catalog;\nSET standard_conforming_strings = on;\nSET lock_timeout = '3s';\n" + strings.Join(sql, "\n") + "\n" + fixDelimiter + "\n"
 	return FixBlock{Script: script, Notes: notes}
 }
