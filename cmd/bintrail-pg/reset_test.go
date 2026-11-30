@@ -452,7 +452,7 @@ func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
 		wantErr bool
 	}{
 		{"table missing: the register alone, as before", &mysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"}, false},
-		{"any other failure fails the reset", errors.New("lock wait timeout"), true},
+		{"any other failure fails the reset", errLossRowTimeout, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -477,9 +477,16 @@ func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
 			if (err != nil) != c.wantErr {
 				t.Fatalf("clearCheckpoint = (%+v, %v), want error: %v", res, err, c.wantErr)
 			}
+			// The reset must fail on the loss row itself, before the stamp
+			// runs, not on whatever comes after it.
+			if c.wantErr && !errors.Is(err, errLossRowTimeout) {
+				t.Errorf("clearCheckpoint error = %v, want the loss row's own failure", err)
+			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Errorf("expectations: %v", err)
 			}
 		})
 	}
 }
+
+var errLossRowTimeout = errors.New("lock wait timeout")
