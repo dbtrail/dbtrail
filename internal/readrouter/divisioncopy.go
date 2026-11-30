@@ -4,7 +4,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // The routing port's division (CopyOptions.MySQLDivision): each n / d the
@@ -126,9 +125,7 @@ func planDivisions(bl string) []divPlan {
 	for i, s := range slashes {
 		plans[i] = divPlan{slash: s}
 	}
-	if len(slashes) > maxDivisions || signedExponent.MatchString(bl) || divSetOperation.MatchString(bl) {
-		// A UNION, INTERSECT or EXCEPT types the column over every branch:
-		// every division of the statement is left as written.
+	if len(slashes) > maxDivisions || signedExponent.MatchString(bl) {
 		return plans
 	}
 	for i := range plans {
@@ -590,7 +587,8 @@ func divArithmetic(bl string, s, e *int) (widened, ok bool) {
 // Where it cannot tell with certainty, the division is left as written: the
 // statement then goes to MySQL, which costs speed and never an answer.
 func divPlace(bl string, p *divPlan, leftSlash bool) {
-	if !divSideAllowed(bl[p.l:p.slash]) || !divSideAllowed(bl[p.slash+1:p.r]) || divInsideOver(bl, p.slash) {
+	if !divSideAllowed(bl[p.l:p.slash]) || !divSideAllowed(bl[p.slash+1:p.r]) ||
+		divSetOperation.MatchString(bl) || divInsideOver(bl, p.slash) {
 		return
 	}
 	s, e, bare := p.l, p.r, true
@@ -1161,52 +1159,6 @@ func wrapDivisions(stmt string) string {
 	if strings.IndexByte(stmt, '/') < 0 {
 		return stmt
 	}
-	if out, ok := divCache.get(stmt); ok {
-		return out
-	}
-	out := wrapDivisionsUncached(stmt)
-	if len(stmt) <= divMemoText {
-		divCache.put(stmt, out)
-	}
-	return out
-}
-
-// divCache holds the last statements wrapDivisions wrote: the routing port
-// reads a statement's divisions for the veto and again to write it for the
-// copy.
-var divCache = &divMemo{m: map[string]string{}}
-
-// divMemo is a small map, emptied when it fills.
-type divMemo struct {
-	mu sync.Mutex
-	m  map[string]string
-}
-
-// divMemoSize is how many statements divCache holds, and divMemoText the
-// longest one it holds.
-const (
-	divMemoSize = 256
-	divMemoText = 16 << 10
-)
-
-func (c *divMemo) get(k string) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, ok := c.m[k]
-	return v, ok
-}
-
-func (c *divMemo) put(k, v string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.m) >= divMemoSize {
-		clear(c.m)
-	}
-	c.m[k] = v
-}
-
-// wrapDivisionsUncached is wrapDivisions without the memo.
-func wrapDivisionsUncached(stmt string) string {
 	sc := scan(stmt)
 	if sc.refusal != "" || sc.hash {
 		return stmt

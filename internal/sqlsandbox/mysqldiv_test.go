@@ -17,13 +17,13 @@ func TestDivMacros(t *testing.T) {
 		name, expr, want, typ string
 	}{
 		{"two thirds, printed", "_bintrail_div_shown(2, 3)", "0.6667", "DECIMAL(38,4)"},
-		{"two thirds, inner: cut at 9", "_bintrail_div(2, 3)", "0.666666666000000000", "DECIMAL(38,18)"},
-		{"negative, inner, cut toward zero", "_bintrail_div(-2, 3)", "-0.666666666000000000", "DECIMAL(38,18)"},
+		{"two thirds, inner", "_bintrail_div(2, 3)", "0.666666666", "DECIMAL(38,9)"},
+		{"negative, inner, cut toward zero", "_bintrail_div(-2, 3)", "-0.666666666", "DECIMAL(38,9)"},
 		{"negative, printed", "_bintrail_div_shown(-2, 3)", "-0.6667", "DECIMAL(38,4)"},
 		{"negative divisor", "_bintrail_div_shown(2, -3)", "-0.6667", "DECIMAL(38,4)"},
-		{"scale 1: inner 9", "_bintrail_div(1.0, 3)", "0.333333333000000000", "DECIMAL(38,18)"},
+		{"scale 1: inner 9", "_bintrail_div(1.0, 3)", "0.333333333", "DECIMAL(38,9)"},
 		{"scale 1, printed", "_bintrail_div_shown(1.0, 3)", "0.33333", "DECIMAL(38,5)"},
-		{"scale 5: inner 9", "_bintrail_div(1.00000, 3)", "0.333333333000000000", "DECIMAL(38,18)"},
+		{"scale 5: inner 9", "_bintrail_div(1.00000, 3)", "0.333333333", "DECIMAL(38,9)"},
 		{"scale 5, printed: as inner", "_bintrail_div_shown(2.00000, 3)", "0.666666666", "DECIMAL(38,9)"},
 		{"scale 6: inner 18", "_bintrail_div(1.000000, 3)", "0.333333333333333333", "DECIMAL(38,18)"},
 		{"scale 6, printed", "_bintrail_div_shown(2.000000, 3)", "0.6666666667", "DECIMAL(38,10)"},
@@ -31,7 +31,8 @@ func TestDivMacros(t *testing.T) {
 		{"divisor scale 6, printed", "_bintrail_div_shown(1, 3.000000)", "0.3333", "DECIMAL(38,4)"},
 		{"scales 2 and 3: inner 18", "_bintrail_div(1.00, 3.000)", "0.333333333333333333", "DECIMAL(38,18)"},
 		{"scales 2 and 3, printed", "_bintrail_div_shown(1.00, 3.000)", "0.333333", "DECIMAL(38,6)"},
-				{"seven halves", "_bintrail_div_shown(7, 2)", "3.5000", "DECIMAL(38,4)"},
+		{"a quotient divided again, inner", "_bintrail_div(_bintrail_div(2, 3), 7)", "0.095238095142857142", "DECIMAL(38,18)"},
+		{"seven halves", "_bintrail_div_shown(7, 2)", "3.5000", "DECIMAL(38,4)"},
 		{"zero over five", "_bintrail_div_shown(0, 5)", "0.0000", "DECIMAL(38,4)"},
 		{"by zero", "_bintrail_div_shown(7, 0)", "<nil>", "DECIMAL(38,4)"},
 		{"by a DECIMAL zero", "_bintrail_div_shown(1, 0.0)", "<nil>", "DECIMAL(38,4)"},
@@ -89,7 +90,7 @@ func TestDivMacros_overColumnsAndRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []string{"DECIMAL(38,4)", "DECIMAL(38,18)", "DECIMAL(38,2)", "DECIMAL(38,4)"} {
+	for i, want := range []string{"DECIMAL(38,4)", "DECIMAL(38,9)", "DECIMAL(38,2)", "DECIMAL(38,4)"} {
 		if res.Columns[i].Type != want {
 			t.Errorf("column %d (a divisor of zero or NULL) is a %s, want %s: a NULL keeps the quotient's type", i, res.Columns[i].Type, want)
 		}
