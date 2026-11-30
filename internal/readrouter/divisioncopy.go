@@ -110,7 +110,6 @@ var selectModifiers = wordSet("distinct", "distinctrow", "all", "sql_no_cache", 
 // aliasEndWords end a select-list column after it and its alias.
 var selectItemEnd = wordSet("from", "union", "intersect", "except", "order", "limit", "into", "for", "lock", "window", "having", "where", "group")
 
-
 // planDivisions reads every division of bl, a blanked statement (strings
 // blanked, comments removed, names quoted with backticks or double quotes),
 // and says what each is written as.

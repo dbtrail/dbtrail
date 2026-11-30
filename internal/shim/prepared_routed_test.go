@@ -531,13 +531,13 @@ func TestCopyParts_division(t *testing.T) {
 		"SELECT k / ? FROM t":                        "",
 		// The divisions are written over the whole template: a piece after
 		// a placeholder is read in its clause.
-		"SELECT a FROM t WHERE id = ? AND k / 3 > 1":   "SELECT a FROM t WHERE id = ? AND _bintrail_div(k, 3) > 1",
-		"SELECT a FROM t WHERE id = ? AND (k / 3 > 1)": "SELECT a FROM t WHERE id = ? AND (_bintrail_div(k, 3) > 1)",
+		"SELECT a FROM t WHERE id = ? AND k / 3 > 1":           "SELECT a FROM t WHERE id = ? AND _bintrail_div(k, 3) > 1",
+		"SELECT a FROM t WHERE id = ? AND (k / 3 > 1)":         "SELECT a FROM t WHERE id = ? AND (_bintrail_div(k, 3) > 1)",
 		"SELECT a FROM t JOIN u ON u.id = ? AND (t.k / 3 = 1)": "",
 		// And a rule over the whole statement sees what comes after one.
 		"SELECT g, SUM(k) / COUNT(*) AS q FROM t WHERE id > ? GROUP BY g HAVING q >= 2.5": "",
-		"SELECT k / 7 AS q, COUNT(*) FROM t WHERE id > ? GROUP BY q":                        "",
-		"SELECT k / 7 FROM t WHERE id > ? UNION ALL SELECT 1":                                "",
+		"SELECT k / 7 AS q, COUNT(*) FROM t WHERE id > ? GROUP BY q":                      "",
+		"SELECT k / 7 FROM t WHERE id > ? UNION ALL SELECT 1":                             "",
 	} {
 		out, refusal := copyParts(splitPlaceholders(stmt, false), o)
 		if want == "" {
