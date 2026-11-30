@@ -22,7 +22,9 @@ import (
 // STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. `compose pull`
 // and `compose up` print what the real ones print, the stack's container
 // names (index-mysql, router) on stdout and stderr, and fail with
-// STUB_PULL_FAIL and STUB_UP_FAIL.
+// STUB_PULL_FAIL and STUB_UP_FAIL. STUB_PULL_SLEEP and STUB_UP_SLEEP make
+// them take that many seconds, and a pull that ran to its end writes "pull
+// finished" to STUB_LOG.
 //
 // curl writes every URL it is asked for to CURL_LOG and answers GitHub's
 // newest-release lookup with STUB_RELEASE_BODY (by default releaseBody), or
@@ -38,8 +40,11 @@ esac
 case "$1 $2" in
   "compose pull") [ -f .env ] && grep BINTRAIL_TAG .env | sed 's/^/pull sees /' >> "$STUB_LOG"
                   echo " index-mysql Pulling"; echo " router Pulled" >&2
+                  [ -n "$STUB_PULL_SLEEP" ] && sleep "$STUB_PULL_SLEEP"
+                  echo "pull finished" >> "$STUB_LOG"
                   [ -n "$STUB_PULL_FAIL" ] && { echo "Error response from daemon: index-mysql manifest unknown" >&2; exit 1; } ;;
   "compose up") echo " Container dbtrail-index-mysql-1  Started"; echo " Container dbtrail-router-1  Started" >&2
+                [ -n "$STUB_UP_SLEEP" ] && sleep "$STUB_UP_SLEEP"
                 [ -n "$STUB_UP_FAIL" ] && { echo "Error: container dbtrail-index-mysql-1 is unhealthy" >&2; exit 1; } ;;
   "compose config") [ "$3" = --images ] && [ -n "$STUB_IMAGES" ] && printf '%s\n' "$STUB_IMAGES"
                     [ "$3" = -q ] && [ -n "$STUB_CONFIG_FAIL" ] && exit 1 ;;
@@ -125,6 +130,17 @@ func installWith(t *testing.T, prep func(dir string), env ...string) run {
 // (install-postgres.sh), run the same way with the same stand-ins.
 func installScript(t *testing.T, script string, prep func(dir string), env ...string) run {
 	t.Helper()
+	cmd, dir, log, curlLog := installerCmd(t, script, prep, env...)
+	out, err := cmd.CombinedOutput()
+	calls, _ := os.ReadFile(log)
+	urls, _ := os.ReadFile(curlLog)
+	return run{out: string(out), failed: err != nil, dir: dir, upCalls: strings.Count(string(calls), "compose up"), calls: string(calls), urls: string(urls)}
+}
+
+// installerCmd prepares a run of script with the stand-ins and returns it
+// unstarted, with the stack folder and the logs of docker and curl.
+func installerCmd(t *testing.T, script string, prep func(dir string), env ...string) (cmd *exec.Cmd, dir, log, curlLog string) {
+	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -139,16 +155,16 @@ func installScript(t *testing.T, script string, prep func(dir string), env ...st
 			t.Fatal(err)
 		}
 	}
-	dir := filepath.Join(tmp, "stack")
+	dir = filepath.Join(tmp, "stack")
 	if prep != nil {
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		prep(dir)
 	}
-	log := filepath.Join(tmp, "docker.log")
-	curlLog := filepath.Join(tmp, "curl.log")
-	cmd := exec.Command("sh", filepath.Join(root, script))
+	log = filepath.Join(tmp, "docker.log")
+	curlLog = filepath.Join(tmp, "curl.log")
+	cmd = exec.Command("sh", filepath.Join(root, script))
 	cmd.Env = append([]string{
 		"PATH=" + bin + ":/usr/bin:/bin",
 		"HOME=" + tmp,
@@ -161,10 +177,7 @@ func installScript(t *testing.T, script string, prep func(dir string), env ...st
 		"CLI_SRC=" + filepath.Join(root, "dbtrail.sh"),
 		"INSTALLER_SRC=" + filepath.Join(root, "install.sh"),
 	}, env...)
-	out, err := cmd.CombinedOutput()
-	calls, _ := os.ReadFile(log)
-	urls, _ := os.ReadFile(curlLog)
-	return run{out: string(out), failed: err != nil, dir: dir, upCalls: strings.Count(string(calls), "compose up"), calls: string(calls), urls: string(urls)}
+	return cmd, dir, log, curlLog
 }
 
 func (r run) compose(t *testing.T) string {

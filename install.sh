@@ -411,14 +411,32 @@ cd "$DIR"
 # PostgreSQL path, name a database that installation does not use (#3319).
 LOG="$PWD/install.log"
 
-# logged CMD...: runs CMD with its output in the install log. On a failure
-# the log is named, not shown, on both paths: its lines are Docker's words
-# (daemon, the container names), outside the installer's word list, and on
-# the PostgreSQL path they name another database.
+# logged WHAT CMD...: runs CMD with its output in the install log. While it
+# runs, a line says "...still WHAT (Ns)" each second, so a first download
+# that takes minutes does not look hung. On a failure the log is named, not
+# shown, on both paths: its lines are Docker's words (daemon, the container
+# names), outside the installer's word list, and on the PostgreSQL path they
+# name another database.
 logged() {
+  what=$1; shift
   printf '\n$ %s\n' "$*" >> "$LOG"
   rc=0
-  "$@" >> "$LOG" 2>&1 < /dev/null || rc=$?
+  "$@" >> "$LOG" 2>&1 < /dev/null &
+  pid=$!
+  # A command started with & in a script ignores Ctrl-C, so it is stopped
+  # here, or it would go on alone after the installer has quit.
+  trap 'kill "$pid" 2>/dev/null; exit 130' INT
+  trap 'kill "$pid" 2>/dev/null; exit 143' TERM
+  s=0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 1
+    kill -0 "$pid" 2>/dev/null || break
+    s=$((s + 1))
+    printf '%s    ...still %s (%ss)%s\r' "$DIM" "$what" "$s" "$RST"
+  done
+  wait "$pid" || rc=$?
+  trap - INT TERM
+  [ "$s" = 0 ] || printf '\r%*s\r' 40 ''   # clear the progress line
   [ "$rc" = 0 ] && return 0
   say "What went wrong is at the end of $LOG" >&2
   return "$rc"
@@ -663,7 +681,7 @@ say "${DIM}    Docker's messages go to ${LOG}${RST}"
 # machine that pulled "latest" once would start that old version for good.
 # A failed pull (offline, a registry hiccup) is not fatal: the images already
 # here still run, and the message says so.
-logged $COMPOSE pull || warn "could not download the images; starting with the ones already on this machine, which may be a different version."
+logged downloading $COMPOSE pull || warn "could not download the images; starting with the ones already on this machine, which may be a different version."
 
 # A memory ceiling of its own for each SQL statement (writable-cgroups): a
 # statement that outgrows its memory is then stopped alone, before the machine
@@ -693,7 +711,7 @@ if [ -n "${FRESH:-}" ] && grep -q '^    #   - writable-cgroups=true' docker-comp
 fi
 
 step "Starting containers"
-logged $COMPOSE up -d || die "\`$COMPOSE up -d\` failed.
+logged starting $COMPOSE up -d || die "\`$COMPOSE up -d\` failed.
     Does ${LOG} say \"invalid IP address in add-host\"? Your engine does not understand
     host-gateway: put HOST_GATEWAY=<this machine's address> in ${DIR}/.env and re-run."
 
