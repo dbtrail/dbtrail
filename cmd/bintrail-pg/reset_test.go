@@ -342,7 +342,7 @@ func TestClearCheckpoint_StampFailureIsNotRetried(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(7)))
-	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at`).WillReturnError(errors.New("lock wait timeout"))
+	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_from`).WillReturnError(errors.New("lock wait timeout"))
 	mock.ExpectRollback()
 
 	if _, err := clearCheckpoint(context.Background(), db); err == nil {

@@ -102,6 +102,9 @@ func CaptureGapStatus(ctx context.Context, db *sql.DB, since, until time.Time) (
 	if !ss.GapLostAt.Valid {
 		return nil, nil
 	}
+	if ss.GapLostFromErr != nil {
+		return nil, fmt.Errorf("check stream_state capture gap: read gap_lost_from: %w", ss.GapLostFromErr)
+	}
 	gapAt, from := ss.GapLostAt.Time, ss.GapLossStart()
 	if !gapInWindow(from, gapAt, since, until) {
 		return nil, nil

@@ -111,6 +111,11 @@ type StreamStateInfo struct {
 	// GapLossStart. Invalid on an index without the column or on a loss stamped
 	// before it existed; the loss then covers GapLostAt alone, as before.
 	GapLostFrom sql.NullTime
+	// GapLostFromErr is set when gap_lost_from exists but could not be read.
+	// Display surfaces may ignore it; readers that decide whether a window is
+	// complete must fail on it rather than fall back to the detection time,
+	// which would accept windows the loss may cover.
+	GapLostFromErr error
 	// GapAckedAt is when an operator acknowledged the loss in GapLostAt
 	// (stream_state.gap_acked_at). Every writer that stamps a loss sets it back
 	// to NULL in the same statement, so a new loss is never born acknowledged.
@@ -576,12 +581,12 @@ func LoadStreamState(ctx context.Context, db *sql.DB) (*StreamStateInfo, error) 
 			s.GapAckedAt = sql.NullTime{}
 			slog.Warn("could not load gap_acked_at; a recorded capture loss will read as unacknowledged", "error", err)
 		}
-		// gap_lost_from is newer still, loaded apart for the same reason. A
-		// failed read leaves it invalid: the loss then covers its detection
-		// time alone, which is the rule from before the column existed.
+		// gap_lost_from is newer still, loaded apart for the same reason: a
+		// missing column means no start was recorded (the point rule from
+		// before it existed). Any other failure is kept in GapLostFromErr.
 		if err := loadGapLostFrom(ctx, db, s); err != nil {
 			s.GapLostFrom = sql.NullTime{}
-			slog.Warn("could not load gap_lost_from; a recorded capture loss is checked at its detection time only", "error", err)
+			s.GapLostFromErr = err
 		}
 	}
 	if err := loadSourceHealth(ctx, db, s); err != nil {

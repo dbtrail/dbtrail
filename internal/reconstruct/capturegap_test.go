@@ -37,6 +37,13 @@ func TestGapInWindow(t *testing.T) {
 	}
 }
 
+
+// noRecordedStart is gap_lost_from for a loss stamped before the column
+// existed: NULL, so the loss is checked at gap_lost_at alone.
+func noRecordedStart() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"gap_lost_from"}).AddRow(nil)
+}
+
 // TestGapInWindow_span pins the span rule: a loss may have taken events from
 // lostFrom (the last change saved before the first loss) through gapAt (the
 // latest detection), and any window overlapping that span is refused.
@@ -184,6 +191,7 @@ func TestCheckCaptureGap_gapInsideWindow_strictRefuses(t *testing.T) {
 
 	mock.ExpectQuery("SELECT mode, binlog_file").
 		WillReturnRows(streamStateRows(gapAt, "binlogs purged before stream caught up"))
+	mock.ExpectQuery("SELECT gap_lost_from").WillReturnRows(noRecordedStart())
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 
@@ -215,6 +223,7 @@ func TestCheckCaptureGap_gapInsideWindow_allowGapsWarnsOnly(t *testing.T) {
 
 	mock.ExpectQuery("SELECT mode, binlog_file").
 		WillReturnRows(streamStateRows(gapAt, "binlogs purged before stream caught up"))
+	mock.ExpectQuery("SELECT gap_lost_from").WillReturnRows(noRecordedStart())
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 
@@ -241,6 +250,7 @@ func TestCheckCaptureGap_gapOutsideWindow_noError(t *testing.T) {
 
 	mock.ExpectQuery("SELECT mode, binlog_file").
 		WillReturnRows(streamStateRows(gapAt, "old gap"))
+	mock.ExpectQuery("SELECT gap_lost_from").WillReturnRows(noRecordedStart())
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 
@@ -264,6 +274,7 @@ func TestCheckCaptureGap_noGapRecorded_noError(t *testing.T) {
 
 	mock.ExpectQuery("SELECT mode, binlog_file").
 		WillReturnRows(streamStateRows(nil, nil))
+	mock.ExpectQuery("SELECT gap_lost_from").WillReturnRows(noRecordedStart())
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 
@@ -449,6 +460,7 @@ func TestCaptureGapStatus_acknowledgedLoss(t *testing.T) {
 			mock.MatchExpectationsInOrder(false)
 			mock.ExpectQuery("SELECT mode, binlog_file").
 				WillReturnRows(streamStateRows(c.gapAt, "binlogs purged before stream caught up"))
+			mock.ExpectQuery("SELECT gap_lost_from").WillReturnRows(noRecordedStart())
 			mock.ExpectQuery("SELECT gap_acked_at FROM stream_state").
 				WillReturnRows(sqlmock.NewRows([]string{"gap_acked_at"}).AddRow(c.ackedAt))
 
@@ -473,6 +485,7 @@ func TestCaptureGapStatus_acknowledgedLoss(t *testing.T) {
 			// And the strict policy on top refuses, acknowledged or not.
 			mock.ExpectQuery("SELECT mode, binlog_file").
 				WillReturnRows(streamStateRows(c.gapAt, "binlogs purged before stream caught up"))
+			mock.ExpectQuery("SELECT gap_lost_from").WillReturnRows(noRecordedStart())
 			mock.ExpectQuery("SELECT gap_acked_at FROM stream_state").
 				WillReturnRows(sqlmock.NewRows([]string{"gap_acked_at"}).AddRow(c.ackedAt))
 			if err := CheckCaptureGap(context.Background(), db, "mydb", "orders", since, until, false); !errors.Is(err, ErrCaptureGap) {
@@ -521,5 +534,30 @@ func TestCaptureGapStatus_noAckColumn_stillEvaluable(t *testing.T) {
 				t.Error("a missing gap_acked_at must not read as an unevaluable index")
 			}
 		})
+	}
+}
+
+// TestCaptureGapStatus_unreadableStartFails: gap_lost_from exists but the read
+// fails for another reason. Falling back to the detection time would accept
+// windows the loss may cover, so the check fails instead.
+func TestCaptureGapStatus_unreadableStartFails(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+	at := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+	mock.ExpectQuery("SELECT mode, binlog_file").WillReturnRows(streamStateRows(at, "lost"))
+	mock.ExpectQuery("SELECT gap_acked_at").
+		WillReturnRows(sqlmock.NewRows([]string{"gap_acked_at"}).AddRow(nil))
+	mock.ExpectQuery("SELECT gap_lost_from").WillReturnError(errors.New("connection reset"))
+
+	// A window wholly before the detection: the point rule would accept it.
+	gap, err := CaptureGapStatus(context.Background(), db, at.Add(-3*time.Hour), at.Add(-time.Hour))
+	if err == nil {
+		t.Fatalf("an unreadable start must fail the check, got gap=%+v and no error", gap)
+	}
+	if !strings.Contains(err.Error(), "gap_lost_from") {
+		t.Errorf("error should name the column it could not read: %v", err)
 	}
 }

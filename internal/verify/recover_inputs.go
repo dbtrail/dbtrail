@@ -298,6 +298,9 @@ func captureGapInWindow(ctx context.Context, db *sql.DB, since, until time.Time)
 	if err != nil {
 		return captureGapUnknown, "", fmt.Errorf("read stream_state: %w", err)
 	}
+	if ss != nil && ss.GapLostAt.Valid && ss.GapLostFromErr != nil {
+		return captureGapUnknown, "", fmt.Errorf("read stream_state.gap_lost_from: %w", ss.GapLostFromErr)
+	}
 	v, why := classifyCaptureGap(ss, since, until)
 	return v, why, nil
 }
