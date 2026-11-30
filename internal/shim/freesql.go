@@ -527,7 +527,7 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 				return nil, err
 			}
 			res, err := h.runFreeSQLRouted(currentDB, text, readrouter.ShapeOf(qstr), readrouter.KeepsJoinOrder(qstr), readrouter.HasStraightJoin(qstr), toFile, false, reason, unchangedWithin)
-			if err != nil && h.heavy.on && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
+			if err != nil && h.heavy.on && strings.Contains(err.Error(), sqlsandbox.DivisionRefusalApprox) {
 				// A side of a division the copy was sent as its macro is
 				// not a whole number or a DECIMAL (a DOUBLE): MySQL divides
 				// it as a DOUBLE, and so does the copy's own /. An expensive
@@ -541,6 +541,8 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 							h.heavy.relaxed = readrouter.VetoOpts(qstr, o)
 						}
 						res, err = h.runFreeSQLRouted(currentDB, again, readrouter.ShapeOf(qstr), readrouter.KeepsJoinOrder(qstr), readrouter.HasStraightJoin(qstr), toFile, false, reason, unchangedWithin)
+					} else {
+						h.logger.Debug("Engine Routing: an expensive statement could not be written for the copy with its divisions as written; MySQL answers it", "err", aerr)
 					}
 				}
 			}
@@ -999,11 +1001,15 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	}
 	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
 		// The copy's division refused a side that is not a whole number or
-		// a DECIMAL (a DOUBLE, text, a date): MySQL divides those as a
-		// DOUBLE. The veto's case, as before the copy was sent the division
-		// as its macro, not a fault of the copy: no warning, which would use
-		// up the one a fault of the copy gets.
-		return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoDivisionSide)
+		// a DECIMAL (a DOUBLE, text, a date), or a quotient past the digits
+		// it works with. The veto's case, as before the copy was sent the
+		// division as its macro, not a fault of the copy: no warning, which
+		// would use up the one a fault of the copy gets.
+		why := readrouter.VetoDivisionSide
+		if strings.Contains(err.Error(), sqlsandbox.DivisionRefusalDigits) {
+			why = readrouter.VetoDivisionDigits
+		}
+		return ops.forward(RouteReasonVeto, "veto: "+why)
 	}
 	if err != nil {
 		// The slow path is always right: whatever the copy could not do

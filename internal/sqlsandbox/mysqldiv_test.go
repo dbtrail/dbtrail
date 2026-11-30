@@ -113,27 +113,28 @@ func TestDivMacros_overColumnsAndRefusals(t *testing.T) {
 			t.Errorf("%s = %s, want %s", c.stmt, got, c.want)
 		}
 	}
-	for _, stmt := range []string{
-		"SELECT _bintrail_div_shown(1.5e0, 2)",
-		"SELECT _bintrail_div_shown(2, 1.5e0)",
-		"SELECT _bintrail_div_shown(CAST(1 AS FLOAT), 2)",
-		"SELECT _bintrail_div_shown(status, 2) FROM shop.orders",
-		"SELECT _bintrail_div_shown(DATE '2026-01-01', 2)",
-		"SELECT _bintrail_div_round(x, 2, 2) FROM (SELECT CAST(id AS DOUBLE) AS x FROM shop.orders) b WHERE false",
-		"SELECT id FROM shop.orders WHERE _bintrail_div(CAST(id AS DOUBLE), 3) > 0.5 AND false",
-		"SELECT _bintrail_div_shown(1.0000000000, 3.0000000000)",
+	for _, c := range []struct{ stmt, want string }{
+		{"SELECT _bintrail_div_shown(1.5e0, 2)", DivisionRefusalApprox},
+		{"SELECT _bintrail_div_shown(2, 1.5e0)", DivisionRefusalApprox},
+		{"SELECT _bintrail_div_shown(CAST(1 AS FLOAT), 2)", DivisionRefusalApprox},
+		{"SELECT _bintrail_div_round(x, 2, 2) FROM (SELECT CAST(id AS DOUBLE) AS x FROM shop.orders) b WHERE false", DivisionRefusalApprox},
+		{"SELECT id FROM shop.orders WHERE _bintrail_div(CAST(id AS DOUBLE), 3) > 0.5 AND false", DivisionRefusalApprox},
+		{"SELECT _bintrail_div_shown(status, 2) FROM shop.orders", DivisionRefusalType},
+		{"SELECT _bintrail_div_shown(2, status) FROM shop.orders WHERE false", DivisionRefusalType},
+		{"SELECT _bintrail_div_shown(DATE '2026-01-01', 2)", DivisionRefusalType},
+		{"SELECT _bintrail_div_shown(true, 2)", DivisionRefusalType},
+		{"SELECT _bintrail_div(id, status) > 1 FROM shop.orders", DivisionRefusalType},
+		{"SELECT _bintrail_div_shown(1.0000000000, 3.0000000000)", DivisionRefusalDigits},
+		// Past 128 bits once worked out: a refusal of its own, at the row.
+		{"SELECT _bintrail_div_shown(x, CAST(3.000000 AS DECIMAL(12,6))) FROM (VALUES (CAST(9223372036854775807 AS BIGINT))) v(x)", DivisionRefusalDigits},
 	} {
-		res, err := run(stmt)
+		res, err := run(c.stmt)
 		if err == nil {
-			t.Errorf("%s: answered %v, want refused", stmt, res.Rows)
+			t.Errorf("%s: answered %v, want refused", c.stmt, res.Rows)
 			continue
 		}
-		t.Logf("%s: %v", stmt, err)
-		// A DOUBLE or a FLOAT side, or too many decimals: the refusal the
-		// routing port tells from any other (an expensive statement is then
-		// sent with its / as written). Text and a date fail to bind first.
-		if !strings.Contains(stmt, "status") && !strings.Contains(stmt, "DATE") && !strings.Contains(err.Error(), DivisionRefusal) {
-			t.Errorf("%s: refused with %v, want it to name %q", stmt, err, DivisionRefusal)
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: refused with %v, want %q", c.stmt, err, c.want)
 		}
 	}
 }

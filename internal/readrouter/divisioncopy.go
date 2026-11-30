@@ -80,6 +80,7 @@ type divPlan struct {
 	cond     bool
 	inSelect bool
 	alias    string
+	aliasAt  int
 }
 
 // span is the text a plan replaces.
@@ -101,20 +102,6 @@ var (
 	// signedExponent is a number written with a signed exponent (1.5e-3),
 	// which the side readers would cut at its sign.
 	signedExponent = regexp.MustCompile(`(?i)(?:^|[^\pL\pN_$])(?:\d+\.?\d*|\.\d+)e[+-]`)
-	// divDedupe is what removes duplicates or partitions by the printed
-	// quotient.
-	divDedupe = regexp.MustCompile(`(?i)\b(?:distinct|distinctrow|union|intersect|except)\b|\bpartition[\s\v]+by\b`)
-	// divGroupBy opens a GROUP BY.
-	divGroupBy = regexp.MustCompile(`(?i)\bgroup[\s\v]+by\b`)
-	// divHaving opens a HAVING.
-	divHaving = regexp.MustCompile(`(?i)\bhaving\b`)
-	// divClauseEnd ends a GROUP BY or a HAVING clause.
-	divClauseEnd = regexp.MustCompile(`(?i)\b(?:having|order[\s\v]+by|limit|window|union|intersect|except|for|into|lock)\b|[;)]`)
-	// divBacktickName and divBacktickNameAtEnd are a name in backticks,
-	// anywhere and at the end; divSelectWord is SELECT.
-	divBacktickName      = regexp.MustCompile("`[^`]*`")
-	divBacktickNameAtEnd = regexp.MustCompile("`[^`]*`$")
-	divSelectWord        = regexp.MustCompile(`(?i)\bselect\b`)
 	// castNull is a side that is a NULL written as a CAST.
 	castNull = regexp.MustCompile(`(?i)^(?:cast|convert)[\s\v]*\([\s\v]*null\b`)
 )
@@ -139,8 +126,6 @@ var selectModifiers = wordSet("distinct", "distinctrow", "all", "sql_no_cache", 
 // aliasEndWords end a select-list column after it and its alias.
 var selectItemEnd = wordSet("from", "union", "intersect", "except", "order", "limit", "into", "for", "lock", "window", "having", "where", "group")
 
-// comparisonWords follow or precede a value that is compared.
-var comparisonWords = wordSet("and", "or", "xor", "between", "in", "is", "like", "not", "then", "sounds", "regexp", "rlike")
 
 // planDivisions reads every division of bl, a blanked statement (strings
 // blanked, comments removed, names quoted with backticks or double quotes),
@@ -395,7 +380,8 @@ func divRightSide(bl string, slash int) (int, bool) {
 			return 0, false
 		}
 		switch strings.ToLower(divWordAt(bl, n)) {
-		case "div", "mod", "collate":
+		case "div", "mod", "collate", "over":
+			// OVER: the divisor is a window's (k / SUM(k) OVER ()).
 			return 0, false
 		}
 	}
@@ -616,7 +602,13 @@ func divArithmetic(bl string, s, e *int) (widened, ok bool) {
 }
 
 // divPlace decides what the division p is written as from where it stands.
+// Where it cannot tell with certainty, the division is left as written: the
+// statement then goes to MySQL, which costs speed and never an answer.
 func divPlace(bl string, p *divPlan, leftSlash bool) {
+	if !divSideAllowed(bl[p.l:p.slash]) || !divSideAllowed(bl[p.slash+1:p.r]) ||
+		divSetOperation.MatchString(bl) || divInsideOver(bl, p.slash) {
+		return
+	}
 	s, e, bare := p.l, p.r, true
 	for {
 		ps, pe := lastNonSpace(bl, s), firstNonSpace(bl, e)
@@ -634,68 +626,260 @@ func divPlace(bl string, p *divPlan, leftSlash bool) {
 		}
 		break
 	}
-	lb, rb := lastNonSpace(bl, s), firstNonSpace(bl, e)
-	rc := byte(0)
-	if rb < len(bl) {
-		rc = bl[rb]
+	if !bare || leftSlash {
+		// In arithmetic, or over a quotient: MySQL 9 computes with the
+		// printed quotient, MySQL 8 and MariaDB with the inner one.
+		return
 	}
-	rw := strings.ToLower(divWordAt(bl, rb))
-	compared := rc == '=' || rc == '<' || rc == '>' || rc == '!' || comparisonWords[rw]
+	lb, rb := lastNonSpace(bl, s), firstNonSpace(bl, e)
 	if lb < 0 {
 		return
 	}
+	if divComparedWithNumber(bl, s, e) {
+		switch divOuterClause(bl, s) {
+		case "where", "having", "when":
+			p.kind, p.cond = divInner, true
+		}
+		return
+	}
 	switch c := bl[lb]; {
-	case c == '(' || c == ',':
-		open, clause := lb, ""
-		if c == ',' {
-			open, clause = divEnclosing(bl, lb)
+	case c == '(':
+		if divCallName(bl, lb) == "round" {
+			divRoundCall(bl, p, lb, rb, leftSlash)
 		}
-		if clause != "" {
-			divInClause(bl, p, clause, open, s, e, bare, leftSlash, compared)
-			return
-		}
-		if open < 0 {
-			return
-		}
-		name := divCallName(bl, open)
-		if !bare {
-			// In arithmetic, or under a call: MySQL 9 computes with the
-			// printed quotient, MySQL 8 and MariaDB with the inner one.
-			return
-		}
-		if compared {
-			// x IN (a / b > 1, ...) and the like: a quotient compared.
-			p.kind, p.cond = divInner, true
-			return
-		}
-		switch {
-		case name == "round" && c == '(':
-			divRoundCall(bl, p, open, rb, leftSlash)
-		case name == "" && strings.EqualFold(divWordBeforeParen(bl, open), "in"):
-			p.kind, p.cond = divInner, true
-		}
-	case c == '=' || c == '<' || c == '>':
-		if clause, _ := divClauseOf(bl, s); bare && clause != "on" && clause != "limit" && clause != "" && clause != "partition" && clause != "values" && clause != "set" {
-			p.kind, p.cond = divInner, true
+	case c == ',':
+		if at, clause := divEnclosing(bl, lb); clause != "" {
+			divInClause(bl, p, clause, at, e)
 		}
 	case wordByte(c):
 		w, k := divWordBefore(bl, lb)
 		lw := strings.ToLower(w)
 		switch {
 		case selectModifiers[lw] && func() bool { q := lastNonSpace(bl, k); return q >= 0 && bl[q] == '(' }():
-			// COUNT(DISTINCT k / 7): an aggregate's DISTINCT, by the
-			// printed value.
+			// COUNT(DISTINCT k / 7): an aggregate's DISTINCT.
 		case selectModifiers[lw] || lw == "select":
-			divInClause(bl, p, "select", k, s, e, bare, leftSlash, compared)
+			divInClause(bl, p, "select", k, e)
 		case lw == "by":
 			clause, _ := divClauseOf(bl, s)
-			divInClause(bl, p, clause, k, s, e, bare, leftSlash, compared)
-		case lw == "where" || lw == "having" || lw == "when" || lw == "and" || lw == "or" || lw == "xor" || lw == "not" || lw == "between":
-			if clause, _ := divClauseOf(bl, s); bare && clause != "on" && clause != "" && clause != "limit" {
-				p.kind, p.cond = divInner, true
+			divInClause(bl, p, clause, k, e)
+		}
+	}
+}
+
+// divSideCalls are the calls a side may hold: each is the same type on the
+// copy as on MySQL over the same argument (SUM of whole numbers a 128-bit
+// integer there and a DECIMAL with no decimals on MySQL, both exact).
+var divSideCalls = wordSet("sum", "count", "min", "max", "nullif")
+
+// divSideWords may stand before a parenthesis inside a side without being a
+// call: a CASE's conditions inside a SUM.
+var divSideWords = wordSet("in", "and", "or", "not", "when", "then", "else", "is", "case")
+
+var (
+	// divCallInSide is a word and the parenthesis after it.
+	divCallInSide = regexp.MustCompile(`([\pL\pN_$]+)[\s\v]*\(`)
+	// divSideBanned are words a side may not hold: each mixes in a type or a
+	// rule this rewrite does not read (a subquery, a cast, a bitwise or
+	// integer operator, an interval, a window).
+	divSideBanned = regexp.MustCompile(`(?i)\b(?:select|cast|convert|binary|collate|interval|div|mod|xor|over|exists|rand|uuid)\b|[&|^~!]|<<|>>`)
+	// divSetOperation is a UNION, INTERSECT or EXCEPT: the column's type is
+	// worked out over every branch.
+	divSetOperation = regexp.MustCompile(`(?i)\b(?:union|intersect|except)\b`)
+)
+
+// divSideAllowed reports whether a side's text holds nothing but columns,
+// numbers, + - * %, CASE and the calls of divSideCalls: no string (MySQL reads
+// '3' + 0 as a DOUBLE, the copy as a whole number), no placeholder, no call
+// whose type on the copy is not MySQL's (ROUND to a column's decimals, CEIL,
+// UNIX_TIMESTAMP of a fraction, CAST AS DECIMAL with no precision).
+func divSideAllowed(t string) bool {
+	if strings.ContainsAny(t, "'?#") || divSideBanned.MatchString(t) {
+		return false
+	}
+	for _, m := range divCallInSide.FindAllStringSubmatchIndex(t, -1) {
+		w := strings.ToLower(t[m[2]:m[3]])
+		if !divSideCalls[w] && !divSideWords[w] {
+			return false
+		}
+		if m[2] > 0 && (t[m[2]-1] == '.' || t[m[2]-1] == '`' || t[m[2]-1] == '"') {
+			return false
+		}
+	}
+	for i := 0; i < len(t); i++ {
+		// A parenthesis right after a quoted name: a stored function.
+		if t[i] == '(' {
+			if q := lastNonSpace(t, i); q >= 0 && (t[q] == '`' || t[q] == '"') {
+				return false
 			}
 		}
 	}
+	return true
+}
+
+// divInsideOver reports whether i is inside the parentheses of an OVER (a
+// window's PARTITION BY, ORDER BY or frame).
+func divInsideOver(bl string, i int) bool {
+	depth := 0
+	for j := i - 1; j >= 0; j-- {
+		switch bl[j] {
+		case '"', '`', '\'':
+			j = quoteStart(bl, j)
+		case ')':
+			depth++
+		case '(':
+			if depth > 0 {
+				depth--
+				continue
+			}
+			if strings.EqualFold(divWordBeforeParen(bl, j), "over") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// divOuterClause is the clause bl[i] is in, read out through parentheses that
+// group, "" when one of them is a call's, an IN list's or a subquery's, or no
+// clause is found.
+func divOuterClause(bl string, i int) string {
+	for {
+		c, at := divClauseOf(bl, i)
+		if c != "(" {
+			return c
+		}
+		if !divGrouping(bl, at) {
+			return ""
+		}
+		i = at
+	}
+}
+
+// divNumberAt is just past a number written at i (a sign, digits, a
+// fraction, no exponent), or -1.
+func divNumberAt(bl string, i int) int {
+	i = firstNonSpace(bl, i)
+	if i < len(bl) && (bl[i] == '-' || bl[i] == '+') {
+		i = firstNonSpace(bl, i+1)
+	}
+	j := i
+	for j < len(bl) && asciiDigit(bl[j]) {
+		j++
+	}
+	if j == i {
+		return -1
+	}
+	if j < len(bl) && bl[j] == '.' {
+		for j++; j < len(bl) && asciiDigit(bl[j]); j++ {
+		}
+	}
+	if j < len(bl) && (wordByte(bl[j]) || bl[j] == '.') {
+		return -1
+	}
+	return j
+}
+
+// divNumberBefore is where a number written that ends at q (its last byte)
+// starts, sign included, or -1.
+func divNumberBefore(bl string, q int) int {
+	j := q
+	for j >= 0 && (asciiDigit(bl[j]) || bl[j] == '.') {
+		j--
+	}
+	if j == q || j >= 0 && wordByte(bl[j]) {
+		return -1
+	}
+	s := j + 1
+	if p := lastNonSpace(bl, s); p >= 0 && (bl[p] == '-' || bl[p] == '+') && !divEndsOperand(bl, p) {
+		s = p
+	}
+	return s
+}
+
+// divComparisonOp is the comparison operator at i and its length, or 0.
+func divComparisonOp(bl string, i int) int {
+	if i >= len(bl) {
+		return 0
+	}
+	for _, op := range []string{"<=>", "<=", ">=", "<>", "!=", "=", "<", ">"} {
+		if strings.HasPrefix(bl[i:], op) {
+			return len(op)
+		}
+	}
+	return 0
+}
+
+// divCondEnd reports whether a condition can end at i: the end, a closing
+// parenthesis, or AND, OR, XOR, THEN, ORDER, GROUP, LIMIT, HAVING.
+func divCondEnd(bl string, i int) bool {
+	n := firstNonSpace(bl, i)
+	if n >= len(bl) || bl[n] == ')' || bl[n] == ';' {
+		return true
+	}
+	switch strings.ToLower(divWordAt(bl, n)) {
+	case "and", "or", "xor", "then", "order", "group", "limit", "having", "window":
+		return true
+	}
+	return false
+}
+
+// divCondStart reports whether a condition can start after i: an opening
+// parenthesis, or WHERE, AND, OR, XOR, NOT, HAVING, WHEN.
+func divCondStart(bl string, i int) bool {
+	p := lastNonSpace(bl, i)
+	if p < 0 {
+		return false
+	}
+	if bl[p] == '(' {
+		return true
+	}
+	w, _ := divWordBefore(bl, p)
+	switch strings.ToLower(w) {
+	case "where", "and", "or", "xor", "not", "having", "when":
+		return true
+	}
+	return false
+}
+
+// divComparedWithNumber reports whether the quotient bl[s:e] is compared, on
+// its own, with a number written in the statement: q > 1, 1 < q, q BETWEEN 1
+// AND 2. Compared with a column or another expression (a join written in
+// WHERE, a correlated value) it is not: MySQL may join by the printed value.
+func divComparedWithNumber(bl string, s, e int) bool {
+	rb := firstNonSpace(bl, e)
+	if n := divComparisonOp(bl, rb); n > 0 {
+		end := divNumberAt(bl, rb+n)
+		return end >= 0 && divCondEnd(bl, end) && divCondStart(bl, s)
+	}
+	if strings.EqualFold(divWordAt(bl, rb), "between") {
+		a := divNumberAt(bl, rb+len("between"))
+		if a < 0 {
+			return false
+		}
+		and := firstNonSpace(bl, a)
+		if !strings.EqualFold(divWordAt(bl, and), "and") {
+			return false
+		}
+		b := divNumberAt(bl, and+3)
+		return b >= 0 && divCondEnd(bl, b) && divCondStart(bl, s)
+	}
+	lb := lastNonSpace(bl, s)
+	if lb < 0 {
+		return false
+	}
+	opStart := lb
+	for opStart > 0 && strings.IndexByte("<>=!", bl[opStart-1]) >= 0 {
+		opStart--
+	}
+	if n := divComparisonOp(bl, opStart); n == 0 || opStart+n != lb+1 {
+		return false
+	}
+	q := lastNonSpace(bl, opStart)
+	if q < 0 {
+		return false
+	}
+	start := divNumberBefore(bl, q)
+	return start >= 0 && divCondStart(bl, start) && divCondEnd(bl, e)
 }
 
 // divWordBeforeParen is the word right before the parenthesis at open,
@@ -705,30 +889,18 @@ func divWordBeforeParen(bl string, open int) string {
 	return w
 }
 
-// divInClause decides a quotient that is a column (or part of one) of a
-// select list, a GROUP BY or an ORDER BY: bl[s:e] the column's expression
-// around the division, bare when it is the division alone.
-func divInClause(bl string, p *divPlan, clause string, at, s, e int, bare, leftSlash, compared bool) {
-	if !bare || leftSlash {
-		// In arithmetic, or over a quotient: MySQL 9 computes with the
-		// printed quotient, MySQL 8 and MariaDB with the inner one.
-		return
-	}
-	if compared {
-		if clause == "select" || clause == "order" {
-			p.kind, p.cond = divInner, true
-		}
-		return
-	}
+// divInClause decides a bare quotient that is a column of a select list, a
+// GROUP BY or an ORDER BY, at the clause keyword at, ending at e.
+func divInClause(bl string, p *divPlan, clause string, at, e int) {
 	switch clause {
 	case "select":
-		alias, ok := divSelectItemEnd(bl, e)
+		alias, aliasAt, ok := divSelectItemEnd(bl, e)
 		if !ok || divDepth(bl, at) != 0 {
 			// A subquery's column: what it hands on is the inner quotient
 			// on MySQL 8 and MariaDB, the printed one on MySQL 9.
 			return
 		}
-		p.inSelect, p.alias, p.kind = true, alias, divShown
+		p.inSelect, p.alias, p.aliasAt, p.kind = true, alias, aliasAt, divShown
 	case "group", "order":
 		if divListItemEnd(bl, e) {
 			p.kind = divShown
@@ -737,34 +909,34 @@ func divInClause(bl string, p *divPlan, clause string, at, s, e int, bare, leftS
 }
 
 // divSelectItemEnd reports whether a select-list column ends at e (with an
-// alias, returned): a comma, the end of the list, of the statement or of a
-// subquery.
-func divSelectItemEnd(bl string, e int) (string, bool) {
+// alias, returned with where its name starts in bl, -1 for none): a comma,
+// the end of the list, of the statement or of a subquery.
+func divSelectItemEnd(bl string, e int) (string, int, bool) {
 	n := firstNonSpace(bl, e)
-	alias := ""
+	alias, aliasAt := "", -1
 	if n < len(bl) {
 		w := strings.ToLower(divWordAt(bl, n))
 		if w == "as" {
 			n = firstNonSpace(bl, n+2)
 			w = strings.ToLower(divWordAt(bl, n))
 			if w == "" && (n >= len(bl) || bl[n] != '`' && bl[n] != '"') {
-				return "", false
+				return "", -1, false
 			}
 		}
 		switch {
 		case n < len(bl) && (bl[n] == '`' || bl[n] == '"'):
 			end := quoteEnd(bl, n)
-			alias = bl[n+1 : end]
+			alias, aliasAt = bl[n+1:end], n
 			n = firstNonSpace(bl, end+1)
 		case w != "" && !selectItemEnd[w] && !notOperands[w] && !asciiDigit(w[0]):
-			alias = w
+			alias, aliasAt = w, n
 			n = firstNonSpace(bl, n+len(w))
 		}
 	}
 	if n >= len(bl) || bl[n] == ',' || bl[n] == ')' || bl[n] == ';' {
-		return alias, true
+		return alias, aliasAt, true
 	}
-	return alias, selectItemEnd[strings.ToLower(divWordAt(bl, n))]
+	return alias, aliasAt, selectItemEnd[strings.ToLower(divWordAt(bl, n))]
 }
 
 // divListItemEnd reports whether a GROUP BY or ORDER BY item ends at e.
@@ -935,82 +1107,72 @@ func divDepth(bl string, i int) int {
 }
 
 // divStatementRules applies what depends on the whole statement: a printed
-// quotient whose alias HAVING compares is the inner one, and an inner
-// quotient in a select-list column is left as written where the statement
-// removes duplicates or partitions, or groups by a position or by an alias
-// of a column that holds a division.
+// quotient with an alias is written only when every other use of that name is
+// a whole ORDER BY item (sorted by the printed value, as MySQL sorts by it).
+// HAVING compares the inner value; GROUP BY reads a column of that name
+// before the alias on MySQL; arithmetic on it (ORDER BY q * 2) is MySQL's;
+// and an alias that is also a name of the statement (k / 7 AS k) may be the
+// column there. Each of those is left as written.
 func divStatementRules(bl string, plans []divPlan) {
-	having := divClauseNames(bl, divHaving)
-	for i := range plans {
-		if plans[i].kind == divShown && plans[i].inSelect && plans[i].alias != "" && having[sameName(plans[i].alias)] {
-			plans[i].kind = divInner
-		}
-	}
-	dedupe := divDedupe.MatchString(bl)
-	group := divClauseNames(bl, divGroupBy)
-	position := false
-	for n := range group {
-		if n != "" && asciiDigit(n[0]) {
-			position = true
-		}
-	}
-	groupedAlias := false
-	for _, a := range divSlashAliases(bl) {
-		if group[sameName(a)] {
-			groupedAlias = true
-		}
-	}
 	for i := range plans {
 		p := &plans[i]
-		if p.kind != divInner || p.cond {
+		if p.kind != divShown || !p.inSelect || p.alias == "" {
 			continue
 		}
-		if dedupe || position || groupedAlias {
-			p.kind = divLeave
-		}
-	}
-}
-
-// divClauseNames are the names and numbers of every clause re opens, up to
-// where it ends, folded as sameName folds them.
-func divClauseNames(bl string, re *regexp.Regexp) map[string]bool {
-	out := map[string]bool{}
-	for _, m := range re.FindAllStringIndex(bl, -1) {
-		body := bl[m[1]:]
-		if e := divClauseEnd.FindStringIndex(body); e != nil {
-			body = body[:e[0]]
-		}
-		for _, tok := range nameToken.FindAllString(body, -1) {
-			out[sameName(unquote(strings.Trim(tok, "`")))] = true
-		}
-		for _, tok := range divBacktickName.FindAllString(body, -1) {
-			out[sameName(tok[1:len(tok)-1])] = true
-		}
-	}
-	return out
-}
-
-// divSlashAliases are the aliases of every select-list column, of any
-// select of the statement, that holds a slash.
-func divSlashAliases(bl string) []string {
-	var out []string
-	for _, m := range divSelectWord.FindAllStringIndex(bl, -1) {
-		items, _ := selectItems(bl, m[1])
-		for _, it := range items {
-			text := strings.TrimSpace(bl[it[0]:it[1]])
-			if strings.IndexByte(text, '/') < 0 {
+		for _, m := range divNameToken.FindAllStringIndex(bl, -1) {
+			if m[0] == p.aliasAt {
 				continue
 			}
-			toks := nameToken.FindAllString(text, -1)
-			if q := divBacktickNameAtEnd.FindString(text); q != "" {
-				out = append(out, q[1:len(q)-1])
-			} else if len(toks) > 0 {
-				out = append(out, unquote(toks[len(toks)-1]))
+			name := bl[m[0]:m[1]]
+			if name[0] == '`' || name[0] == '"' {
+				name = name[1 : len(name)-1]
+			} else if namedByDot(bl, m[0], m[1]-m[0]) {
+				continue
+			}
+			if sameName(name) != sameName(p.alias) {
+				continue
+			}
+			if !divWholeOrderItem(bl, m[0], m[1]) {
+				p.kind = divLeave
+				break
 			}
 		}
 	}
-	return out
 }
+
+// divNameToken is a name: a word or a quoted name.
+var divNameToken = regexp.MustCompile("`[^`]*`|\"[^\"]*\"|[\\pL\\pN_$]+")
+
+// divWholeOrderItem reports whether bl[s:e] is a whole item of an ORDER BY
+// outside a window.
+func divWholeOrderItem(bl string, s, e int) bool {
+	p := lastNonSpace(bl, s)
+	if p < 0 {
+		return false
+	}
+	switch {
+	case bl[p] == ',':
+		if _, clause := divEnclosing(bl, p); clause != "order" {
+			return false
+		}
+	case wordByte(bl[p]):
+		w, _ := divWordBefore(bl, p)
+		if !strings.EqualFold(w, "by") {
+			return false
+		}
+		if clause, _ := divClauseOf(bl, s); clause != "order" {
+			return false
+		}
+	default:
+		return false
+	}
+	return divListItemEnd(bl, e) && !divInsideOver(bl, s)
+}
+
+// WrapDivisions is wrapDivisions, for a prepared statement's template the
+// port cuts into pieces after its divisions are written (the shim's
+// copyParts).
+func WrapDivisions(stmt string) string { return wrapDivisions(stmt) }
 
 // wrapDivisions is stmt, MySQL's text, with each division planDivisions
 // says to write written as the copy's macro over the statement's own text

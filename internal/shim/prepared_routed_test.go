@@ -529,9 +529,15 @@ func TestCopyParts_division(t *testing.T) {
 		"SELECT ? * k / 7 FROM t":                    "",
 		"SELECT ?, a + k / 7 FROM t":                 "",
 		"SELECT k / ? FROM t":                        "",
-		// The piece after the placeholder does not say which clause it is
-		// in: a join's ON compares the printed quotient on MySQL.
-		"SELECT a FROM t WHERE id = ? AND k / 3 > 1": "",
+		// The divisions are written over the whole template: a piece after
+		// a placeholder is read in its clause.
+		"SELECT a FROM t WHERE id = ? AND k / 3 > 1":   "SELECT a FROM t WHERE id = ? AND _bintrail_div(k, 3) > 1",
+		"SELECT a FROM t WHERE id = ? AND (k / 3 > 1)": "SELECT a FROM t WHERE id = ? AND (_bintrail_div(k, 3) > 1)",
+		"SELECT a FROM t JOIN u ON u.id = ? AND (t.k / 3 = 1)": "",
+		// And a rule over the whole statement sees what comes after one.
+		"SELECT g, SUM(k) / COUNT(*) AS q FROM t WHERE id > ? GROUP BY g HAVING q >= 2.5": "",
+		"SELECT k / 7 AS q, COUNT(*) FROM t WHERE id > ? GROUP BY q":                        "",
+		"SELECT k / 7 FROM t WHERE id > ? UNION ALL SELECT 1":                                "",
 	} {
 		out, refusal := copyParts(splitPlaceholders(stmt, false), o)
 		if want == "" {

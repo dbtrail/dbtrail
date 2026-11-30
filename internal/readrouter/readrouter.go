@@ -428,7 +428,11 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 		if o.MySQLDivision && strings.IndexByte(sc.blankedCopy, '/') >= 0 {
 			// The rewrite's own answer: a / it did not write as one of the
 			// copy's macros would be the copy's DOUBLE.
-			if text, why := ForCopyOpts(stmt, o); why != "" || DivisionLeft(text) {
+			text, why := ForCopyOpts(stmt, o)
+			if why != "" {
+				return why
+			}
+			if DivisionLeft(text) {
 				return vetoDivision
 			}
 		}
