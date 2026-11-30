@@ -39,10 +39,10 @@ type pgTableInput struct {
 	snapshotTime  time.Time
 	bmeta         baseline.DumpMetadata
 	// chainFault: the chain beside the file holds keys wrongly, or could not
-	// be checked (pgChainKeysError). The table is then written row by row by
-	// the merge, never as its file and a pair (a pair written again would be
-	// found the way the one that missed a row was), and never published as
-	// its file and that chain (pgCarryForward refuses it).
+	// be checked (pgChainKeysError), found when the run before this one set
+	// out to end it. The table is then written row by row by the merge, never
+	// as its file and a pair: a pair written again would be found the way the
+	// one that missed a row was.
 	chainFault *pgChainKeysError
 }
 
@@ -93,25 +93,8 @@ func reconstructPGTable(ctx context.Context, cfg FullTableConfig, p pgTableInput
 		for i, c := range rel.Columns {
 			cols[i] = c.Name
 		}
-		prev, why, fault := pgPrevPairOf(ctx, cfg, p.baselinePath, p.bmeta, cols, pgRelKeyColumns(rel))
-		// A cancel is not a chain that is not continued.
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
-		}
-		switch {
-		case fault != nil && fault.err != nil:
-			// Nothing is known to be wrong; the chain is still not used
-			// unchecked: written row by row from the file and every change
-			// since it (pgTableInput.chainFault).
-			p.chainFault = fault
-			slog.Warn("the delta beside a table's previous file could not be checked; it is not continued nor carried, and the table is written row by row from its file and every change since it",
-				append(append([]any{"schema", p.schema, "table", p.table, "baseline", p.baselinePath}, fault.logAttrs()...), "reason", why)...)
-		case fault != nil:
-			p.chainFault = fault
-			slog.Error("the delta beside a table's previous file holds some keys more than once, keeps rows it deletes, or spells its keys unlike the file; it is not continued nor carried, and the table is written row by row from its file and every change since it. "+
-				"The snapshots published with this delta may have shown rows too many or rows already deleted",
-				append(append([]any{"schema", p.schema, "table", p.table, "baseline", p.baselinePath}, fault.logAttrs()...), "reason", why)...)
-		case why != "":
+		prev, why := pgPrevPairOf(ctx, cfg, p.baselinePath, p.bmeta, cols)
+		if why != "" {
 			slog.Warn("the table delta beside the previous file is not continued; the changes are read again from where the file starts",
 				"schema", p.schema, "table", p.table, "baseline", p.baselinePath, "reason", why)
 		}
@@ -127,9 +110,7 @@ func reconstructPGTable(ctx context.Context, cfg FullTableConfig, p pgTableInput
 			}
 			slog.Info("the table delta beside the previous file is not continued by this update; the changes are read again from where the file starts",
 				"schema", p.schema, "table", p.table, "baseline", p.baselinePath, "reason", declined)
-			if prev.fault != nil {
-				p.chainFault = prev.fault
-			}
+			p.chainFault = prev.fault
 		}
 	}
 	out, _, err := reconstructPGTableWindow(ctx, cfg, p, rep, start, nil)
@@ -146,11 +127,6 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	rel, err := checkPGFoldable(schema, table, bmeta)
 	if err != nil {
 		return nil, "", err
-	}
-	// The run before found the chain beside the file wrong, or could not
-	// check it: what follows is written row by row, and the report says why.
-	if p.chainFault != nil {
-		rep.PGChainFault = "the delta beside the previous file was not used: " + pgFaultDetail(p.chainFault)
 	}
 	// The source's columns now, when the caller read them (#3112): before
 	// every way this table can be published, the carried-forward ones too.
@@ -189,8 +165,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if why, err := pgHeldForFullRead(ctx, db, cfg, p.baselinePath, bmeta, b); err != nil {
 		return nil, "", fmt.Errorf("%s.%s: %w", schema, table, err)
 	} else if why != "" {
-		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table,
-			pgCarryCheck{pgRelKeyColumns(rel), cfg.DuckDBTuning, p.chainFault, "capture has not passed its full read yet"})
+		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, "", fmt.Errorf("carry %s.%s forward as its full read left it: %w", schema, table, cerr)
 		}
@@ -276,8 +251,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			slog.Warn("the table is rebuilt from the index although capture dropped some of its changes; they are missing from the result",
 				"schema", schema, "table", table, "reason", why)
 		case carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, p.baselinePath, 0, nil) && bmeta.PGDeltaSince != "":
-			linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table,
-				pgCarryCheck{pgRelKeyColumns(rel), cfg.DuckDBTuning, p.chainFault, "capture dropped some of its changes"})
+			linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table)
 			if cerr != nil {
 				return nil, "", fmt.Errorf("carry %s.%s forward as its last read left it: %w", schema, table, cerr)
 			}
@@ -381,11 +355,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	// (#2757). After the fold, so the change map is known, and after every
 	// refusal above (see ReconstructTable's step 5b for why each matters).
 	if pgCarryForwardEligible(cfg, p.baselinePath, bmeta, fileSince, b.Since, fold.changeCount(), capGap) {
-		// A chain known to hold keys wrongly is not published again; with
-		// no change since the file in the index, there is nothing to write
-		// the table from either.
-		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table,
-			pgCarryCheck{pgRelKeyColumns(rel), cfg.DuckDBTuning, p.chainFault, "the index holds no change since its file to write it again from"})
+		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, "", fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
 		}
@@ -398,6 +368,12 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			"lsn", lsnText(bmeta.LSN), "reads_from", fileSince.UTC().Format(time.RFC3339),
 			"fetch_ms", rep.FetchDuration.Milliseconds(), "fold_ms", rep.FoldDuration.Milliseconds())
 		return rep, "", nil
+	}
+
+	// The run before found the chain beside the file wrong, or could not
+	// check it: what follows is written row by row, and the report says why.
+	if p.chainFault != nil {
+		rep.PGChainFault = "the delta beside the previous file was not used: " + pgFaultDetail(p.chainFault)
 	}
 
 	// From a pair's end the table is published as the file and a pair, or
