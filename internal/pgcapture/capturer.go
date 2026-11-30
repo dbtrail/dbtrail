@@ -2,6 +2,7 @@ package pgcapture
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -525,6 +526,11 @@ func (c *Capturer) receiveLoop(ctx context.Context, replConn *pgconn.PgConn, dec
 				if err := c.sendStandby(replConn); err != nil {
 					return err
 				}
+				// After the update above: of two updates read together the
+				// server keeps the last, and at shutdown it must be this one.
+				if err := sendReceivedThrough(replConn, pkm.ServerWALEnd); err != nil {
+					return err
+				}
 			}
 			if ev, ok := sent.mark(uint64(pkm.ServerWALEnd)); ok {
 				if err := c.emit(ctx, replConn, out, ev, standbyTicker); err != nil {
@@ -633,6 +639,56 @@ func (c *Capturer) sendStandby(replConn *pgconn.PgConn) error {
 		return fmt.Errorf("pgcapture: send standby status (flushed=%s): %w", lsn, err)
 	}
 	return nil
+}
+
+// sendReceivedThrough answers a keepalive that asks for a reply with a second
+// standby status update: received through walEnd (the keepalive's position,
+// what the walsender has sent), with no flush position (0, which PostgreSQL
+// reads as "not reported").
+//
+// A walsender that is told to stop (a fast shutdown: `pg_ctl stop -m fast`,
+// and `systemctl stop` with the RHEL and Debian units) exits only once the client's
+// last update reports, as flushed or, when no flush position is given, as
+// written, exactly what it has sent (WalSndDone, PostgreSQL 13 to 18). The
+// update sendStandby makes reports the durable position, the last commit in
+// the index, which is always behind that. So the walsender asked again and
+// again, this loop answered every time, wal_sender_timeout never fired, and
+// the server's shutdown waited for as long as the capture stayed connected.
+//
+// This update does not move the slot: PostgreSQL advances confirmed_flush_lsn
+// only from a flush position that is given, and the update sendStandby makes
+// still gives it. What the capture confirms, where it resumes and what
+// PostgreSQL sends again are as before. It is written by hand because
+// pglogrepl.SendStandbyStatusUpdate fills a zero flush position with the
+// write position.
+func sendReceivedThrough(replConn *pgconn.PgConn, walEnd pglogrepl.LSN) error {
+	if nc := replConn.Conn(); nc != nil {
+		_ = nc.SetWriteDeadline(time.Now().Add(standbyWriteTimeout))
+		defer func() { _ = nc.SetWriteDeadline(time.Time{}) }()
+	}
+	buf, err := (&pgproto3.CopyData{Data: receivedThroughMessage(walEnd, time.Now())}).Encode(nil)
+	if err == nil {
+		err = replConn.Frontend().SendUnbufferedEncodedCopyData(buf)
+	}
+	if err != nil {
+		return fmt.Errorf("pgcapture: send standby status (received=%s): %w", walEnd, err)
+	}
+	return nil
+}
+
+// receivedThroughMessage is the standby status update sendReceivedThrough
+// sends: written through walEnd, flushed and applied not reported, no reply
+// asked for.
+func receivedThroughMessage(walEnd pglogrepl.LSN, now time.Time) []byte {
+	// The client's clock, in microseconds since 2000-01-01 UTC.
+	pgEpoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	data := make([]byte, 0, 34)
+	data = append(data, pglogrepl.StandbyStatusUpdateByteID)
+	data = binary.BigEndian.AppendUint64(data, uint64(walEnd)) // written
+	data = binary.BigEndian.AppendUint64(data, 0)              // flushed: not reported
+	data = binary.BigEndian.AppendUint64(data, 0)              // applied: not reported
+	data = binary.BigEndian.AppendUint64(data, uint64(now.Sub(pgEpoch).Microseconds()))
+	return append(data, 0) // no reply asked for
 }
 
 // deriveStandbyInterval reads the server's wal_sender_timeout (milliseconds; 0 =
