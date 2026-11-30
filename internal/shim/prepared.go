@@ -265,6 +265,11 @@ func (h *Handler) prepareRouted(query string, parts []string) (int, int, any, er
 			h.observeRoute(RouteMySQL, RouteReasonUpstreamLost)
 			h.routeWarn("lost", "Engine Routing: the connection to the source was lost; this client connection answers 2006 until it reconnects", err)
 		}
+		// A SELECT in the copy's SQL is prepared on the source, which
+		// refuses it: its error says so, as a text statement's (#3377).
+		if readrouter.Classify(query) == readrouter.KindSelect {
+			_, err = h.copyDialectHint(query)(nil, err)
+		}
 		return 0, 0, nil, err
 	}
 	h.mu.Lock()

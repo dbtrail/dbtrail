@@ -1,0 +1,189 @@
+package shim
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/go-mysql-org/go-mysql/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/readrouter"
+)
+
+// #3377: a SELECT written in the copy's SQL reaches MySQL on a routed
+// connection and fails there. The error keeps MySQL's code, state and text,
+// and says after it why: the call MySQL does not have, and the connection
+// that takes the copy's SQL. Everything else MySQL answers passes unchanged.
+func TestRouter_copyDialectErrorSaysWhy(t *testing.T) {
+	const q04 = "SELECT time_bucket(to_seconds(1800), o.o_entry_d, TIMESTAMP '1970-01-01') AS period_start, " +
+		"ROUND(SUM(ol.ol_amount) / NULLIF(COUNT(*), 0), 2) AS v FROM orders o JOIN order_line ol ON ol.ol_o_id = o.o_id GROUP BY 1 ORDER BY 1"
+	mysql1525 := &mysql.MyError{Code: 1525, State: "HY000", Message: "Incorrect DATETIME value: '1970-01-01'"}
+	cases := []struct {
+		name       string
+		stmt       string
+		router     fakeRouter
+		wantCode   uint16
+		wantMsg    string // the whole message, when the hint is not expected
+		wantHint   string // a piece of the hint, when it is
+		wantAnswer bool
+	}{
+		{name: "tplytics Q04, the plan refused", stmt: q04,
+			router:   fakeRouter{decideErr: errors.New("explain: " + mysql1525.Error()), forwardErr: mysql1525},
+			wantCode: 1525, wantHint: "(DBTrail: time_bucket is DuckDB SQL, for the copy."},
+		{name: "a cheap plan, MySQL refuses the run", stmt: "SELECT strftime(d, '%Y') FROM t WHERE id = 1",
+			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: 1305, State: "42000", Message: "FUNCTION db.strftime does not exist"}},
+			wantCode: 1305, wantHint: "(DBTrail: strftime is DuckDB SQL"},
+		{name: "the copy's cast", stmt: "SELECT d::DATE FROM t",
+			router:   fakeRouter{decideErr: errors.New("explain: 1064"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: "You have an error in your SQL syntax"}},
+			wantCode: 1064, wantHint: "(DBTrail: a :: cast is DuckDB SQL"},
+		{name: "a statement written for MySQL", stmt: "SELECT TIMESTAMP '1970-01-01' FROM t",
+			router:   fakeRouter{decideErr: errors.New("explain: " + mysql1525.Error()), forwardErr: mysql1525},
+			wantCode: 1525, wantMsg: "Incorrect DATETIME value: '1970-01-01'"},
+		{name: "a function of the client's own, answered", stmt: "SELECT time_bucket(1, d) FROM t",
+			router:     fakeRouter{decideErr: errors.New("explain: 1345")},
+			wantAnswer: true},
+		{name: "stopped while it ran", stmt: "SELECT time_bucket(1, d) FROM t",
+			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: mysql.ER_QUERY_INTERRUPTED, State: "70100", Message: "Query execution was interrupted"}},
+			wantCode: mysql.ER_QUERY_INTERRUPTED, wantMsg: "Query execution was interrupted"},
+		{name: "past max_execution_time", stmt: "SELECT time_bucket(1, d) FROM t",
+			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: 3024, State: "HY000", Message: "Query execution was interrupted, maximum statement execution time exceeded"}},
+			wantCode: 3024, wantMsg: "Query execution was interrupted, maximum statement execution time exceeded"},
+		// A privilege refused is not answered with the way to the copy.
+		{name: "a table privilege refused", stmt: "SELECT date_trunc('day', d) FROM secret",
+			router:   fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: &mysql.MyError{Code: 1142, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for table 'secret'"}},
+			wantCode: 1142, wantMsg: "SELECT command denied to user 'fwd'@'%' for table 'secret'"},
+		{name: "a column privilege refused", stmt: "SELECT date_trunc('day', d) FROM secret",
+			router:   fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: &mysql.MyError{Code: 1143, State: "42000", Message: "SELECT command denied to user 'fwd'@'%' for column 'd' in table 'secret'"}},
+			wantCode: 1143, wantMsg: "SELECT command denied to user 'fwd'@'%' for column 'd' in table 'secret'"},
+		{name: "a database refused", stmt: "SELECT date_trunc('day', d) FROM secret",
+			router:   fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: &mysql.MyError{Code: 1044, State: "42000", Message: "Access denied for user 'fwd'@'%' to database 'shop'"}},
+			wantCode: 1044, wantMsg: "Access denied for user 'fwd'@'%' to database 'shop'"},
+		{name: "a table that does not exist", stmt: "SELECT date_trunc('day', d) FROM nope",
+			router:   fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: &mysql.MyError{Code: 1146, State: "42S02", Message: "Table 'shop.nope' doesn't exist"}},
+			wantCode: 1146, wantMsg: "Table 'shop.nope' doesn't exist"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.router
+			f := &fakeFreeSQL{res: oneCell("side", "VARCHAR", "copy"), updatedAt: time.Now()}
+			h := routingHandler(t, &r, f, time.Minute)
+			res, err := h.HandleQuery(tc.stmt)
+			if tc.wantAnswer {
+				if err != nil {
+					t.Fatalf("HandleQuery: %v", err)
+				}
+				if got := firstCell(t, res); got != "mysql" {
+					t.Errorf("answered by %s, want mysql", got)
+				}
+				return
+			}
+			var me *mysql.MyError
+			if !errors.As(err, &me) {
+				t.Fatalf("error = %v (%T), want MySQL's", err, err)
+			}
+			if f.calls != 0 {
+				t.Errorf("the copy ran %d times", f.calls)
+			}
+			if len(r.forwarded) != 1 || r.forwarded[0] != tc.stmt {
+				t.Errorf("forwarded = %v, want the statement verbatim", r.forwarded)
+			}
+			if me.Code != tc.wantCode {
+				t.Errorf("code = %d, want %d", me.Code, tc.wantCode)
+			}
+			want := r.forwardErr.(*mysql.MyError)
+			if me.State != want.State {
+				t.Errorf("state = %q, want MySQL's %q", me.State, want.State)
+			}
+			if tc.wantMsg != "" {
+				if me.Message != tc.wantMsg {
+					t.Errorf("message = %q, want MySQL's own %q", me.Message, tc.wantMsg)
+				}
+				return
+			}
+			t.Logf("message: %s", me.Message)
+			if !strings.HasPrefix(me.Message, want.Message+" (DBTrail: ") {
+				t.Errorf("message = %q, want MySQL's text first", me.Message)
+			}
+			for _, part := range []string{tc.wantHint, "This connection is routed, so the statement went to the source.", "connect as <server>@copy with the port's password)"} {
+				if !strings.Contains(me.Message, part) {
+					t.Errorf("message = %q, missing %q", me.Message, part)
+				}
+			}
+		})
+	}
+}
+
+// The mysql client shows 511 bytes of a message: a long one of MySQL's is
+// cut, not the end of the hint, which names the connection to use. The
+// message of a 1064 is about 230 bytes with its "near" part.
+func TestRouter_copyDialectHintFitsTheClient(t *testing.T) {
+	near := "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '::DATE, time_bucket(INTERVAL 1 HOUR, d) AS p, count(*) AS n FROM t GROUP BY 1 OR' at line 1"
+	for _, mysqlMsg := range []string{near, strings.Repeat("é", 300)} {
+		r := &fakeRouter{decideErr: errors.New("explain: 1064"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: mysqlMsg}}
+		h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+		h.BindActor("server:" + strings.Repeat("s", 64))
+		_, err := h.HandleQuery("SELECT d::DATE, time_bucket(INTERVAL 1 HOUR, d) FROM t")
+		var me *mysql.MyError
+		if !errors.As(err, &me) {
+			t.Fatalf("error = %v", err)
+		}
+		t.Logf("%d bytes: %s", len(me.Message), me.Message)
+		if len(me.Message) > maxErrMsg {
+			t.Errorf("message is %d bytes, the client shows %d", len(me.Message), maxErrMsg)
+		}
+		if !strings.HasSuffix(me.Message, "connect as "+strings.Repeat("s", 64)+"@copy with the port's password)") {
+			t.Errorf("message %q lost the end of the hint", me.Message)
+		}
+		if !utf8.ValidString(me.Message) {
+			t.Errorf("message %q is not valid UTF-8 after the cut", me.Message)
+		}
+		if len(mysqlMsg) < maxErrMsg-200 && !strings.HasPrefix(me.Message, mysqlMsg+" (DBTrail: ") {
+			t.Errorf("a short message of MySQL's was cut: %q", me.Message)
+		}
+	}
+}
+
+// A SELECT in the copy's SQL sent as a prepared statement is refused by the
+// source when it is prepared: that error says so too. A write is not the
+// copy's to answer and keeps MySQL's error as it is.
+func TestRouter_copyDialectPrepareSaysWhy(t *testing.T) {
+	refused := &mysql.MyError{Code: 1305, State: "42000", Message: "FUNCTION db.time_bucket does not exist"}
+	for _, c := range []struct {
+		stmt string
+		hint bool
+	}{
+		{"SELECT time_bucket(INTERVAL 1 HOUR, d), count(*) FROM t WHERE k = ? GROUP BY 1", true},
+		{"SELECT a FROM t WHERE k = ?", false},
+		{"UPDATE t SET d = time_bucket(INTERVAL 1 HOUR, d) WHERE k = ?", false},
+	} {
+		r := &fakeRouter{prepareErr: refused}
+		h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+		h.BindActor("server:shop")
+		_, _, _, err := h.HandleStmtPrepare(c.stmt)
+		var me *mysql.MyError
+		if !errors.As(err, &me) || me.Code != refused.Code || me.State != refused.State {
+			t.Fatalf("%s: error = %v, want MySQL's code and state", c.stmt, err)
+		}
+		t.Logf("%s: %s", c.stmt, me.Message)
+		if c.hint && me.Message != refused.Message+" (DBTrail: time_bucket is DuckDB SQL, for the copy. This connection is routed, so the statement went to the source. To use the copy, connect as shop@copy with the port's password)" {
+			t.Errorf("%s: message %q, want MySQL's and the hint", c.stmt, me.Message)
+		}
+		if !c.hint && me.Message != refused.Message {
+			t.Errorf("%s: message %q, want MySQL's own", c.stmt, me.Message)
+		}
+	}
+}
+
+// A lost connection is not MySQL's answer: it stays the port's own error.
+func TestRouter_copyDialectLostConnectionUnchanged(t *testing.T) {
+	lost := &mysql.MyError{Code: readrouter.CodeUpstreamLost, State: "08S01", Message: "the connection to the source was lost"}
+	r := &fakeRouter{decideErr: errors.New("explain: boom"), forwardErr: lost}
+	h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+	_, err := h.HandleQuery("SELECT time_bucket(1, d) FROM t")
+	var me *mysql.MyError
+	if !errors.As(err, &me) || me.Message != lost.Message {
+		t.Errorf("error = %v, want the lost connection as it was", err)
+	}
+}

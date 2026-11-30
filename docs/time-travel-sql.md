@@ -3588,6 +3588,25 @@ of routing. `sql-compare` needs such a connection (`--copy-dsn
 'shop@copy:<password>@tcp(...)/'`) when routing is on. A server whose own
 name ends in `@copy` is found under its name first.
 
+A routed connection reads every statement as the source's SQL, so a
+statement written for the copy (DuckDB SQL) goes to the source, which cannot
+plan it, and fails there, often with an error about something else: a
+`time_bucket(..., TIMESTAMP '1970-01-01')` fails on MySQL with 1525
+`Incorrect DATETIME value: '1970-01-01'`, because MySQL refuses the date
+before it reaches the function. When such a statement calls a function only
+the copy has (`time_bucket`, `date_trunc`, `strftime`, `strptime`,
+`string_agg`, `epoch` and a few more) or uses the copy's `::` cast, the error
+keeps the source's code and text and adds why and what to do: `(DBTrail:
+time_bucket is DuckDB SQL, for the copy. This connection is routed, so the
+statement went to the source. To use the copy, connect as shop@copy with the
+port's password)`. Only an error that says MySQL does not read the SQL gets
+that sentence: a syntax error (1064), a function that does not exist (1305,
+1630), a literal it does not take (1525) or a stored function's wrong
+arguments (1584). A prepared statement the source refuses to prepare gets
+the same. Any other error of the source, a privilege refused (1142, 1143,
+1044) or a table that does not exist (1146) among them, comes back exactly
+as the source sent it.
+
 **What a connection the copy answers alone refuses.** Routing off, a server
 that cannot be forwarded for, or a `@copy` user: there is no MySQL to send a
 statement to, and the copy runs DuckDB SQL. A statement written for MySQL
