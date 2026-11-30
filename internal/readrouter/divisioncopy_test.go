@@ -80,6 +80,7 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT a, k / 7 AS q FROM t HAVING q > 0.5", "SELECT a, _bintrail_div(k, 7) AS q FROM t HAVING q > 0.5", "HAVING its alias compares the inner one"},
 		{"SELECT a FROM t ORDER BY k / 7 * 2", "", "sorted by arithmetic"},
 		{"SELECT a FROM t WHERE k / 3 * 100 > 50", "", "compared after arithmetic: the two values part by more than the last decimal"},
+		{"SELECT a FROM t WHERE 50 < k / 3 * 100", "", "compared after arithmetic, on the right of <"},
 
 		// Left as written.
 		{"SELECT FLOOR(k / 7), CEIL(k / 3), CEILING(k / 3) FROM t", "", "FLOOR and CEIL of a quotient are a BIGINT on MySQL"},
