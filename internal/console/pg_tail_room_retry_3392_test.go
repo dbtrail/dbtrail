@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -101,6 +102,85 @@ func TestTailKeeper_roomRetry(t *testing.T) {
 		}
 		if held(kp.k, "orders") {
 			t.Fatal("orders, idle, still holds its tail: 3000 bytes over a 2500 budget")
+		}
+	})
+
+	t.Run("a statement during the retry does not wait for it", func(t *testing.T) {
+		// The retry is a build over the cut the statement reads; were it
+		// reported as building, every fresh-mode statement over the table
+		// would wait for it (freshTailsWait) where it answered at once.
+		kp := refused(t, 5*time.Second)
+		kp.clock = start.Add(5*time.Minute + 4*time.Second)
+		_, building, _, err := kp.k.refreshWithinBuilding(ctx, time.Minute, []views.BaselineTable{keeperTable("customers")})
+		started := func() bool {
+			kp.k.mu.Lock()
+			defer kp.k.mu.Unlock()
+			return kp.k.builds[key("customers")] != nil
+		}()
+		kp.k.settle()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if building[key("customers")] {
+			t.Fatal("customers' retry is reported as building: statements over it wait for it")
+		}
+		got := settled(t, ctx, kp.k, keeperTable("customers"))
+		if _, ok := got[key("customers")]; !ok && !started {
+			t.Fatalf("no retry was started: %q", refusal(kp.k, "customers"))
+		}
+		if _, ok := got[key("customers")]; !ok {
+			t.Fatalf("the retry did not give customers its tail: %q", refusal(kp.k, "customers"))
+		}
+	})
+
+	t.Run("a failed retry waits roomRetry again", func(t *testing.T) {
+		kp := refused(t, 5*time.Second)
+		kp.f.mu.Lock()
+		kp.f.fillErr = map[string]error{key("customers"): errors.New("the index did not answer")}
+		kp.f.mu.Unlock()
+		kp.clock = start.Add(5*time.Minute + 4*time.Second)
+		// The retry fails; the next statement, at the same instant, must not
+		// start another (the build's own backoff is 0 here).
+		if got := settled(t, ctx, kp.k, keeperTable("customers")); len(got) != 0 {
+			t.Fatalf("customers was built again right after a failed retry: %+v", got)
+		}
+		kp.clock = kp.clock.Add(6 * time.Second)
+		if got := settled(t, ctx, kp.k, keeperTable("customers")); len(got) != 1 {
+			t.Fatalf("customers has no tail roomRetry after the failed retry: %q", refusal(kp.k, "customers"))
+		}
+	})
+
+	t.Run("a refusal at install is tried again", func(t *testing.T) {
+		// A build that fit while it read and was judged over the bytes
+		// budget when installed (frozen while catching up, or judged again
+		// under the lock against what the others hold then).
+		for _, frozen := range []bool{true, false} {
+			f := &fakeIndex{}
+			f.add("orders", "1")
+			f.add("orders", "2")
+			f.add("customers", "1")
+			kp := newKeeper(f, tailBudget{Keys: 100, Bytes: 2500}, 5*time.Second)
+			settled(t, ctx, kp.k, keeperTable("orders"))
+			kp.clock = start.Add(time.Minute)
+			tbl := keeperTable("customers")
+			tail := &fakeTail{rowBytes: 1000}
+			if err := tail.Apply([]query.ResultRow{{SchemaName: "shop", TableName: "customers", PKValues: "1"}}); err != nil {
+				t.Fatal(err)
+			}
+			e := &tailEntry{table: tbl, cut: tailCutOf(tbl), tail: tail}
+			if frozen {
+				e.frozen, e.frozenWhy = true, "the tails would hold more memory than their budget"
+			}
+			kp.k.mu.Lock()
+			kp.k.install(key("customers"), e)
+			kp.k.mu.Unlock()
+			if !strings.Contains(e.refused, "memory") || e.roomNeed != 1000 {
+				t.Fatalf("frozen %v: installed refused %q with roomNeed %d; want the memory reason and 1000", frozen, e.refused, e.roomNeed)
+			}
+			kp.clock = start.Add(6 * time.Minute)
+			if got := settled(t, ctx, kp.k, tbl); len(got) != 1 {
+				t.Fatalf("frozen %v: customers has no tail with orders idle: %q", frozen, refusal(kp.k, "customers"))
+			}
 		}
 	})
 

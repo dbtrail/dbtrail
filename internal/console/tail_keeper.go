@@ -431,6 +431,12 @@ func (k *tailKeeper) refreshWithinBuildingLocked(ctx context.Context, d time.Dur
 		if _, ok := out[key]; ok {
 			continue
 		}
+		if e := k.tables[key]; e != nil && e.refused != "" && e.cut == tailCutOf(t) {
+			// Refused over this cut, its build a retry for room
+			// (roomRetryDue): statements go on as with no tail, not
+			// waiting for a build that may well be refused again.
+			continue
+		}
 		if b := k.builds[key]; b != nil && !b.dead && b.cut == tailCutOf(t) && b.failures == 0 {
 			building[key] = true
 		}
@@ -668,9 +674,9 @@ func (k *tailKeeper) entryFor(key string, t views.BaselineTable, changed string)
 			k.endBuild(key) // for a cut no statement reads any more
 		}
 		if k.roomRetryDue(key, e) {
-			// Built again in the background, as a new table is; the
-			// refusal stands for this statement and is replaced when the
-			// build is installed.
+			// Built again in the background; the refusal stands, and
+			// statements read as with no tail and do not wait for it
+			// (refreshWithinBuildingLocked), until the build is installed.
 			k.startBuild(key, t, cut)
 		}
 		return e
@@ -918,6 +924,11 @@ func (k *tailKeeper) failBuild(key string, b *tailBuild, t views.BaselineTable, 
 	b.failures++
 	wait := k.retryWait(b.failures)
 	b.retryAt = k.now().Add(wait)
+	if e := k.tables[key]; e != nil && e.roomNeed > 0 && e.cut == b.cut {
+		// A failed retry for room counts as a refusal: the next waits
+		// roomRetry again, not only the build's backoff.
+		e.refusedAt = k.now()
+	}
 	log := slog.Debug
 	if b.failures == 1 || wait == k.retryMax && k.retryWait(b.failures-1) < wait {
 		log = slog.Warn
