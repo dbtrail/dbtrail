@@ -680,6 +680,10 @@ func (h *Handler) nameAsSource(res *mysql.Result, names []string, err error) {
 	}
 }
 
+// maxErrMsg is the most of an error message the mysql client shows: its
+// MYSQL_ERRMSG_SIZE is 512 bytes, the last one a NUL.
+const maxErrMsg = 511
+
 // erQueryTimeout is MySQL's ER_QUERY_TIMEOUT (3024, max_execution_time
 // passed), which go-mysql does not name.
 const erQueryTimeout = 3024
@@ -691,9 +695,8 @@ const erQueryTimeout = 3024
 // than the copy's function: tplytics' DuckDB text of a sales trend failed
 // with 1525 "Incorrect DATETIME value: '1970-01-01'", MySQL refusing the
 // copy's TIMESTAMP '1970-01-01' before it reached time_bucket. MySQL's error
-// stays its own, same code and state, and only its message gets a sentence
-// more: what the statement calls that MySQL does not have, and the
-// connection that takes the copy's SQL.
+// stays its own, same code and state, and its message gets a sentence more:
+// what in the statement is the copy's SQL, and the connection that takes it.
 //
 // Only an error MySQL itself returned gets it, and only for a statement that
 // calls a function of the copy's SQL (readrouter.CopyDialectCall): an answer
@@ -723,12 +726,20 @@ func (h *Handler) copyDialectHint(qstr string) func(*mysql.Result, error) (*mysq
 		if s, ok := strings.CutPrefix(h.actor, "server:"); ok && s != "" {
 			server = s
 		}
-		what := "calls " + call + ", a function"
+		what := call
 		if call == "::" {
-			what = "holds a :: cast, a construct"
+			what = "a :: cast"
 		}
-		msg := me.Message + " (DBTrail: this connection is routed, so the source database ran this statement as its own SQL. It " + what +
-			" of the copy's SQL, DuckDB, that the source does not have built in. To run SQL written for the copy, connect as " + server + "@copy with the port's password)"
+		hint := " (DBTrail: " + what + " is DuckDB SQL, for the copy. This connection is routed, so the statement went to the source." +
+			" To use the copy, connect as " + server + "@copy with the port's password)"
+		// The mysql client shows at most 511 bytes of a message
+		// (MYSQL_ERRMSG_SIZE): MySQL's text is cut first, so that the
+		// connection to use is never what falls off.
+		text := me.Message
+		if room := maxErrMsg - len(hint); len(text) > room {
+			text = strings.ToValidUTF8(text[:max(room-3, 0)], "") + "..."
+		}
+		msg := text + hint
 		return res, &mysql.MyError{Code: me.Code, Message: msg, State: me.State}
 	}
 }

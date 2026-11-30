@@ -131,6 +131,11 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An application login, as a proxy or a reporting tool logs in with: it
+	// has no @copy of its own, so the hint names the server's id.
+	if _, err := reg.SetPortLogin(ent.ID, "reportapp", "report-pw"); err != nil {
+		t.Fatal(err)
+	}
 	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Token: "tok", Registry: reg,
 		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: 24 * time.Hour, ScanRows: 2}})
 	if err != nil {
@@ -161,9 +166,13 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		}
 		return me
 	}
-	for _, c := range []struct{ name, stmt string }{{"Q04", tplyticsQ04Copy}, {"Q13", tplyticsQ13Copy}} {
+	viaLogin := openRaw(t, withZone(fmt.Sprintf("reportapp:report-pw@tcp(%s)/%s?parseTime=true&timeout=5s", addr, srcName), "+00:00"))
+	for _, c := range []struct {
+		name, stmt string
+		conn       *sql.DB
+	}{{"Q04", tplyticsQ04Copy, routed}, {"Q13", tplyticsQ13Copy, routed}, {"Q04 via an application login", tplyticsQ04Copy, viaLogin}} {
 		want := sourceErr(c.stmt)
-		_, err := routed.Exec(c.stmt)
+		_, err := c.conn.Exec(c.stmt)
 		var me *drivermysql.MySQLError
 		if !errors.As(err, &me) {
 			t.Fatalf("%s routed: %v, want MySQL's error", c.name, err)
@@ -172,7 +181,7 @@ func copyDialectHint(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		if me.Number != want.Number || me.SQLState != want.SQLState {
 			t.Errorf("%s routed: %d (%s), want the source's %d (%s)", c.name, me.Number, me.SQLState, want.Number, want.SQLState)
 		}
-		for _, part := range []string{want.Message + " (DBTrail: this connection is routed", "It calls time_bucket", "connect as " + ent.ID + "@copy with the port's password)"} {
+		for _, part := range []string{want.Message + " (DBTrail: time_bucket is DuckDB SQL, for the copy. This connection is routed", "connect as " + ent.ID + "@copy with the port's password)"} {
 			if !strings.Contains(me.Message, part) {
 				t.Errorf("%s routed: message %q, missing %q", c.name, me.Message, part)
 			}

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 
@@ -30,13 +31,13 @@ func TestRouter_copyDialectErrorSaysWhy(t *testing.T) {
 	}{
 		{name: "tplytics Q04, the plan refused", stmt: q04,
 			router:   fakeRouter{decideErr: errors.New("explain: " + mysql1525.Error()), forwardErr: mysql1525},
-			wantCode: 1525, wantHint: "It calls time_bucket, a function of the copy's SQL"},
+			wantCode: 1525, wantHint: "(DBTrail: time_bucket is DuckDB SQL, for the copy."},
 		{name: "a cheap plan, MySQL refuses the run", stmt: "SELECT strftime(d, '%Y') FROM t WHERE id = 1",
 			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: 1305, State: "42000", Message: "FUNCTION db.strftime does not exist"}},
-			wantCode: 1305, wantHint: "It calls strftime, a function"},
+			wantCode: 1305, wantHint: "(DBTrail: strftime is DuckDB SQL"},
 		{name: "the copy's cast", stmt: "SELECT d::DATE FROM t",
 			router:   fakeRouter{decideErr: errors.New("explain: 1064"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: "You have an error in your SQL syntax"}},
-			wantCode: 1064, wantHint: "It holds a :: cast, a construct of the copy's SQL"},
+			wantCode: 1064, wantHint: "(DBTrail: a :: cast is DuckDB SQL"},
 		{name: "a statement written for MySQL", stmt: "SELECT TIMESTAMP '1970-01-01' FROM t",
 			router:   fakeRouter{decideErr: errors.New("explain: " + mysql1525.Error()), forwardErr: mysql1525},
 			wantCode: 1525, wantMsg: "Incorrect DATETIME value: '1970-01-01'"},
@@ -92,12 +93,42 @@ func TestRouter_copyDialectErrorSaysWhy(t *testing.T) {
 			if !strings.HasPrefix(me.Message, want.Message+" (DBTrail: ") {
 				t.Errorf("message = %q, want MySQL's text first", me.Message)
 			}
-			for _, part := range []string{tc.wantHint, "this connection is routed", "connect as <server>@copy with the port's password)"} {
+			for _, part := range []string{tc.wantHint, "This connection is routed, so the statement went to the source.", "connect as <server>@copy with the port's password)"} {
 				if !strings.Contains(me.Message, part) {
 					t.Errorf("message = %q, missing %q", me.Message, part)
 				}
 			}
 		})
+	}
+}
+
+// The mysql client shows 511 bytes of a message: a long one of MySQL's is
+// cut, not the end of the hint, which names the connection to use. The
+// message of a 1064 is about 230 bytes with its "near" part.
+func TestRouter_copyDialectHintFitsTheClient(t *testing.T) {
+	near := "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '::DATE, time_bucket(INTERVAL 1 HOUR, d) AS p, count(*) AS n FROM t GROUP BY 1 OR' at line 1"
+	for _, mysqlMsg := range []string{near, strings.Repeat("é", 300)} {
+		r := &fakeRouter{decideErr: errors.New("explain: 1064"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: mysqlMsg}}
+		h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
+		h.BindActor("server:" + strings.Repeat("s", 64))
+		_, err := h.HandleQuery("SELECT d::DATE, time_bucket(INTERVAL 1 HOUR, d) FROM t")
+		var me *mysql.MyError
+		if !errors.As(err, &me) {
+			t.Fatalf("error = %v", err)
+		}
+		t.Logf("%d bytes: %s", len(me.Message), me.Message)
+		if len(me.Message) > maxErrMsg {
+			t.Errorf("message is %d bytes, the client shows %d", len(me.Message), maxErrMsg)
+		}
+		if !strings.HasSuffix(me.Message, "connect as "+strings.Repeat("s", 64)+"@copy with the port's password)") {
+			t.Errorf("message %q lost the end of the hint", me.Message)
+		}
+		if !utf8.ValidString(me.Message) {
+			t.Errorf("message %q is not valid UTF-8 after the cut", me.Message)
+		}
+		if len(mysqlMsg) < maxErrMsg-200 && !strings.HasPrefix(me.Message, mysqlMsg+" (DBTrail: ") {
+			t.Errorf("a short message of MySQL's was cut: %q", me.Message)
+		}
 	}
 }
 
