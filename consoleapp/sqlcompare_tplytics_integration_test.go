@@ -4,7 +4,6 @@ package consoleapp
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -148,6 +147,8 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 		got := scaledAnswer(routedText, stmt)
 		added := mark()
 		want := scaledAnswer(liveText, stmt)
+		// The first statement also counts the session's own SET.
+		added = strings.TrimSuffix(strings.TrimPrefix(added, "session_setting+"), "+session_setting")
 		copyAnswered := added == "expensive_plan" || added == "tables_unchanged" || added == "heavy_on_copy"
 		same := got == want
 		// The values alone: a plain INT, TINYINT or CHAR column the copy
@@ -172,9 +173,8 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 		switch r.id {
 		case "Q01", "Q02", "Q06", "Q08", "Q09":
 			// Each averages a DECIMAL: the copy's average of it, with MySQL's
-			// values (#3388). Prepared, an AVG in arithmetic is MySQL's. The
-			// first statement also counts the session's own SET.
-			if reasons := strings.Split(added, "+"); !slices.Contains(reasons, "heavy_on_copy") || slices.Contains(reasons, "veto") || !sameValues {
+			// values (#3388). Prepared, an AVG in arithmetic is MySQL's.
+			if added != "heavy_on_copy" || !sameValues {
 				t.Errorf("%s: answered under %q, MySQL's values: %v; want the copy's answer, with MySQL's values", r.id, added, sameValues)
 			}
 			prepared := strings.Replace(stmt, " BETWEEN 1 ", " BETWEEN ? ", 1)
