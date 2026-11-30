@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -56,6 +57,11 @@ func TestEnsureSchema_captureLossesWithoutCreateIsNotFatal(t *testing.T) {
 		t.Fatalf("CreateIndexTables: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, "DROP TABLE capture_losses"); err != nil {
+		t.Fatal(err)
+	}
+	// Created lazily elsewhere, and EnsureSchema creates it too: give the
+	// account an index that lacks capture_losses only.
+	if _, err := db.ExecContext(ctx, metadata.DDLSnapshotExclusions); err != nil {
 		t.Fatal(err)
 	}
 	user := fmt.Sprintf("lossrec_ro_%d", time.Now().UnixNano()%1_000_000_000)
