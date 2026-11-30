@@ -1,0 +1,804 @@
+package installer
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v2"
+
+	"github.com/dbtrail/dbtrail/internal/doctor"
+)
+
+// install-server.sh, the installation without Docker: DBTrail as systemd
+// services from the bintrail-console package, and the history store, a
+// pinned MySQL 8.4 of its own. Here every system program it calls is a
+// stand-in that writes what it was asked to a log, and DBTRAIL_ROOT stands in
+// for /, so the script runs end to end without root and without touching
+// this machine. The real thing runs on fresh EC2 machines (the PR says how).
+
+// serverStubs are the stand-ins on PATH. Each one logs "name args" to
+// $STUB_LOG. The history store's own programs are inside the fake download.
+var serverStubs = map[string]string{
+	"id": `#!/bin/sh
+[ "$1" = -u ] && { echo "${STUB_UID:-0}"; exit 0; }
+exec /usr/bin/id "$@"
+`,
+	"uname": `#!/bin/sh
+[ "$1" = -m ] && { echo "${STUB_ARCH:-x86_64}"; exit 0; }
+exec /bin/uname "$@"
+`,
+	"apt-get": `#!/bin/sh
+echo "apt-get $*" >> "$STUB_LOG"
+for a in "$@"; do last=$a; done
+case "$last" in
+  *bintrail-console_*.deb)
+    # What the package's postinstall does with its settings file.
+    if [ ! -e "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env" ]; then
+      mkdir -p "$DBTRAIL_ROOT/etc/bintrail"
+      install -m 0600 "$ENV_TEMPLATE" "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env"
+    fi ;;
+esac
+exit 0
+`,
+	"apt-cache": `#!/bin/sh
+case "$2" in *t64) [ -n "$STUB_T64" ] && exit 0; exit 100 ;; esac
+exit 0
+`,
+	"dpkg": `#!/bin/sh
+echo "dpkg $*" >> "$STUB_LOG"
+exit 0
+`,
+	"systemctl": `#!/bin/sh
+echo "systemctl $*" >> "$STUB_LOG"
+exit 0
+`,
+	"getent": `#!/bin/sh
+[ -e "$STUB_DIR/account-$2" ]
+`,
+	"groupadd": `#!/bin/sh
+echo "groupadd $*" >> "$STUB_LOG"
+for a in "$@"; do last=$a; done
+touch "$STUB_DIR/account-$last"
+`,
+	"useradd": `#!/bin/sh
+echo "useradd $*" >> "$STUB_LOG"
+for a in "$@"; do last=$a; done
+touch "$STUB_DIR/account-$last"
+`,
+	// install as a user who is not root: the owner and group are logged
+	// and left out, the mode is kept.
+	"install": `#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o|-g) echo "install $1 $2 (for ${*##* })" >> "$STUB_LOG"; shift 2 ;; *) out="$out '$1'"; shift ;; esac
+done
+eval "exec /usr/bin/install $out"
+`,
+	"ldd": `#!/bin/sh
+[ -n "$STUB_LDD_MISSING" ] && printf '\t%s => not found\n' "$STUB_LDD_MISSING"
+exit 0
+`,
+	"ss": `#!/bin/sh
+for b in $SS_PORTS; do echo "LISTEN 0      4096       127.0.0.1:$b      0.0.0.0:*"; done
+exit 0
+`,
+	"sleep": `#!/bin/sh
+exit 0
+`,
+	// sha256sum: the stand-in downloads are not the real files, so the sum
+	// each one should have is given by the test (a wrong one by a test of
+	// the refusal).
+	"sha256sum": `#!/bin/sh
+case "$1" in
+  *hs.tar.xz) v=$STUB_SHA_HS ;;
+  *mydumper*) v=$STUB_SHA_MYD ;;
+  *) v=$STUB_SHA_PKG ;;
+esac
+echo "$v  $1"
+`,
+	"curl": `#!/bin/sh
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out=$2; shift 2;; --max-time|--retry) shift 2;; -*) shift;; *) url=$1; shift;; esac
+done
+echo "curl $url" >> "$STUB_LOG"
+case "$url" in
+  https://api.github.com/repos/dbtrail/dbtrail/releases/latest) printf '%s' "$STUB_RELEASE_BODY" ;;
+  */checksums.txt) printf '%s  bintrail-console_0.130.0_linux_amd64.deb\n' "$STUB_SHA_PKG" > "$out" ;;
+  *.deb) echo deb > "$out" ;;
+  *.tar.xz) [ -n "$STUB_HS_DOWNLOAD_FAIL" ] && exit 22; cp "$HS_TARBALL" "$out" ;;
+  */api/healthz) [ -n "$STUB_NOT_HEALTHY" ] && exit 7; exit 0 ;;
+  *) exit 22 ;;
+esac
+exit 0
+`,
+}
+
+// The history store's programs inside the fake download. mysqld refuses to
+// initialise a data directory that is not empty, as the real one does, and
+// logs the mode its init file had when it read it.
+var hsPrograms = map[string]string{
+	"mysqld": `#!/bin/sh
+echo "mysqld $*" >> "$STUB_LOG"
+cnf=""; init=""; first=$1
+for a in "$@"; do
+  case "$a" in --defaults-file=*) cnf=${a#--defaults-file=} ;; --init-file=*) init=${a#--init-file=} ;; esac
+done
+case " $* " in *" --initialize-insecure "*)
+  dd=$(sed -n 's/^datadir=//p' "$cnf")
+  [ -z "$(ls -A "$dd" 2>/dev/null)" ] || { echo "data directory not empty" >&2; exit 1; }
+  [ -n "$STUB_INIT_FAIL" ] && { echo "init failed" >&2; exit 1; }
+  echo "init-file mode $(stat -c %a "$init")" >> "$STUB_LOG"
+  cp "$init" "$STUB_DIR/init.seen"
+  touch "$dd/ibdata1" ;;
+esac
+exit 0
+`,
+	"mysqladmin": `#!/bin/sh
+echo "mysqladmin $*" >> "$STUB_LOG"
+exit 0
+`,
+	"mysql": `#!/bin/sh
+echo "mysql $* <<< $(cat)" >> "$STUB_LOG"
+exit 0
+`,
+}
+
+const hsTop = "mysql-8.4.9-linux-glibc2.28-x86_64-minimal"
+
+type serverRun struct {
+	out    string
+	failed bool
+	root   string // the folder that stands in for /
+	calls  string // every logged call, in order
+	stub   string // the stand-ins' own folder
+}
+
+func (r serverRun) file(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(r.root, path))
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", path, err, r.out)
+	}
+	return string(b)
+}
+
+func (r serverRun) mode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	st, err := os.Stat(filepath.Join(r.root, path))
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", path, err, r.out)
+	}
+	return st.Mode().Perm()
+}
+
+func (r serverRun) exists(path string) bool {
+	_, err := os.Lstat(filepath.Join(r.root, path))
+	return err == nil
+}
+
+// pinned reads NAME=value off install-server.sh.
+func pinned(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "install-server.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^` + name + `=(\S+)$`).FindStringSubmatch(string(b))
+	if m == nil {
+		t.Fatalf("install-server.sh pins no %s", name)
+	}
+	return m[1]
+}
+
+// newServerRoot makes the folder that stands in for / on a fresh Ubuntu
+// 22.04 with 8 GB of memory.
+func newServerRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, d := range []string{"run/systemd/system", "etc", "proc", "var/tmp"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(root, "etc/os-release"), "ID=ubuntu\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\nPRETTY_NAME=\"Ubuntu 22.04.5 LTS\"\n")
+	setMem(t, root, 8*gib)
+	return root
+}
+
+func setMem(t *testing.T, root string, bytes uint64) {
+	writeFile(t, filepath.Join(root, "proc/meminfo"), fmt.Sprintf("MemTotal:       %d kB\nMemFree:        1000 kB\n", bytes/1024))
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// serverStubDir writes the stand-ins and the fake download once per test.
+func serverStubDir(t *testing.T) (bin, tarball, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	bin = filepath.Join(dir, "bin")
+	for name, body := range serverStubs {
+		writeFile(t, filepath.Join(bin, name), body)
+		os.Chmod(filepath.Join(bin, name), 0o755)
+	}
+	src := filepath.Join(dir, "tar")
+	for name, body := range hsPrograms {
+		p := filepath.Join(src, hsTop, "bin", name)
+		writeFile(t, p, body)
+		os.Chmod(p, 0o755)
+	}
+	writeFile(t, filepath.Join(src, hsTop, "bin", "mysqld-debug"), "debug build\n")
+	writeFile(t, filepath.Join(src, hsTop, "lib", "libmysqlclient.a"), "static\n")
+	tarball = filepath.Join(dir, "hs.tar.xz")
+	if out, err := exec.Command("tar", "-cJf", tarball, "-C", src, hsTop).CombinedOutput(); err != nil {
+		t.Fatalf("making the fake download: %v\n%s", err, out)
+	}
+	return bin, tarball, dir
+}
+
+// installServer runs install-server.sh against root.
+func installServer(t *testing.T, root string, env ...string) serverRun {
+	t.Helper()
+	repo, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, tarball, dir := serverStubDir(t)
+	log := filepath.Join(dir, "calls.log")
+	cmd := exec.Command("sh", filepath.Join(repo, "install-server.sh"))
+	cmd.Env = append([]string{
+		"PATH=" + bin + ":/usr/bin:/bin",
+		"HOME=" + dir,
+		"DBTRAIL_ROOT=" + root,
+		"STUB_LOG=" + log,
+		"STUB_DIR=" + dir,
+		"STUB_RELEASE_BODY=" + releaseBody,
+		"STUB_SHA_PKG=1111111111111111111111111111111111111111111111111111111111111111",
+		"STUB_SHA_HS=" + pinned(t, "HS_SHA_AMD64"),
+		"STUB_SHA_MYD=" + pinned(t, "MYD_SHA_jammy_amd64"),
+		"HS_TARBALL=" + tarball,
+		"ENV_TEMPLATE=" + filepath.Join(repo, "build/packaging/bintrail-console/bintrail-console.env"),
+	}, env...)
+	out, err := cmd.CombinedOutput()
+	calls, _ := os.ReadFile(log)
+	return serverRun{out: string(out), failed: err != nil, root: root, calls: string(calls), stub: dir}
+}
+
+func mustInstall(t *testing.T, root string, env ...string) serverRun {
+	t.Helper()
+	r := installServer(t, root, env...)
+	if r.failed || !strings.Contains(r.out, "DBTrail is up, as services of this machine.") {
+		t.Fatalf("the install did not finish:\n%s\ncalls:\n%s", r.out, r.calls)
+	}
+	return r
+}
+
+var dsnRE = regexp.MustCompile(`(?m)^BINTRAIL_INDEX_DSN=dbtrail:([0-9a-f]{48})@tcp\(127\.0\.0\.1:(\d+)\)/bintrail_index$`)
+
+// The service names are words a reader copies, not reads; the stand-in root
+// is a temporary path.
+var serviceNames = []string{"bintrail-console", "bintrail-pg-router", "bintrail-router", "dbtrail-history"}
+
+func TestServerInstaller_aFreshInstallSetsUpTheHistoryStore(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t))
+	env := r.file(t, "etc/bintrail/bintrail-console.env")
+	m := dsnRE.FindStringSubmatch(env)
+	if m == nil {
+		t.Fatalf("the settings file does not point DBTrail at the history store:\n%s", env)
+	}
+	if m[2] != "3316" {
+		t.Errorf("the history store is on port %s, want the first free one, 3316", m[2])
+	}
+	seen, err := os.ReadFile(filepath.Join(r.stub, "init.seen"))
+	if err != nil {
+		t.Fatalf("the history store was not initialised: %v\n%s", err, r.calls)
+	}
+	if !strings.Contains(string(seen), "CREATE USER 'dbtrail'@'127.0.0.1' IDENTIFIED BY '"+m[1]+"';") {
+		t.Errorf("the account DBTrail connects with is not the one created:\n%s", seen)
+	}
+	client := r.file(t, "etc/dbtrail-history/client.cnf")
+	rootpw := regexp.MustCompile(`(?m)^password=([0-9a-f]{48})$`).FindStringSubmatch(client)
+	if rootpw == nil || !strings.Contains(string(seen), "ALTER USER 'root'@'localhost' IDENTIFIED BY '"+rootpw[1]+"';") {
+		t.Errorf("the administrator's password is not the one set:\n%s\n%s", client, seen)
+	}
+	if rootpw != nil && rootpw[1] == m[1] {
+		t.Errorf("the administrator and DBTrail share one password")
+	}
+	if r.exists("etc/dbtrail-history/init.sql") {
+		t.Errorf("the file with the first passwords is still there after the first start")
+	}
+	for _, want := range []string{"systemctl enable --now dbtrail-history.service", "systemctl enable bintrail-console.service", "systemctl restart bintrail-console.service"} {
+		if !strings.Contains(r.calls, want+"\n") {
+			t.Errorf("no %q:\n%s", want, r.calls)
+		}
+	}
+	if !strings.Contains(r.calls, "curl https://github.com/mydumper/mydumper/releases/download/v1.0.3-1/mydumper_1.0.3-1.jammy_amd64.deb") {
+		t.Errorf("the MySQL installation did not install mydumper:\n%s", r.calls)
+	}
+	if r.exists("opt/dbtrail-history/8.4.9/bin/mysqld-debug") || r.exists("opt/dbtrail-history/8.4.9/lib/libmysqlclient.a") {
+		t.Errorf("what the service never runs was unpacked")
+	}
+	if got, _ := os.Readlink(filepath.Join(r.root, "opt/dbtrail-history/current")); got != "8.4.9" {
+		t.Errorf("current points at %q, want 8.4.9", got)
+	}
+	dropin := r.file(t, "etc/systemd/system/bintrail-console.service.d/history-store.conf")
+	if !strings.Contains(dropin, "Wants=dbtrail-history.service") || !strings.Contains(dropin, "After=dbtrail-history.service") {
+		t.Errorf("bintrail-console does not start after the history store:\n%s", dropin)
+	}
+	for _, h := range sentenceHits(t, r.out, append([]string{r.root}, serviceNames...)...) {
+		t.Errorf("banned in a sentence the installer prints: %s", h)
+	}
+	if !strings.Contains(r.out, "a MySQL 8.4.9 of its own, on port 3316,") || !strings.Contains(r.out, "apart from any MySQL this machine runs") {
+		t.Errorf("a MySQL user is not told the history store is a MySQL apart from theirs:\n%s", r.out)
+	}
+}
+
+// Every file that holds a password is readable by root alone from the
+// moment it exists: the init file is 0600 when mysqld reads it, and the
+// settings file and the administrator's login end 0600.
+func TestServerInstaller_secretsAreRootOnly(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t))
+	if !strings.Contains(r.calls, "init-file mode 600\n") {
+		t.Errorf("the init file was not 0600 when it was read:\n%s", r.calls)
+	}
+	for _, p := range []string{"etc/bintrail/bintrail-console.env", "etc/dbtrail-history/client.cnf", "var/log/dbtrail-install.log"} {
+		if m := r.mode(t, p); m != 0o600 {
+			t.Errorf("%s is %o, want 600", p, m)
+		}
+	}
+	if !strings.Contains(r.calls, "install -o root (for "+r.root+"/etc/dbtrail-history/client.cnf)") {
+		t.Errorf("the administrator's login is not made root's:\n%s", r.calls)
+	}
+	// No leftover from the settings file's rewrite.
+	left, _ := filepath.Glob(filepath.Join(r.root, "etc/bintrail/bintrail-console.env.*"))
+	if len(left) != 0 {
+		t.Errorf("the rewrite left %v", left)
+	}
+	b, _ := os.ReadFile(filepath.Join("..", "..", "install-server.sh"))
+	// A file with a password is created 0600 before it is written (a mode
+	// given afterwards leaves a moment another account can read it): each
+	// password file's install -m 0600 comes before the write into it, and
+	// the settings file is rewritten through a file mktemp made.
+	s := string(b)
+	for _, f := range []string{`"$HS_CLIENT"`, `"$init"`} {
+		mk := strings.Index(s, "/dev/null "+f)
+		wr := strings.Index(s, "} > "+f)
+		if mk < 0 || wr < 0 || mk > wr || !strings.Contains(s[strings.LastIndex(s[:mk], "\n"):mk], "install -m 0600") {
+			t.Errorf("%s is not made 0600 before it is written", f)
+		}
+	}
+	if !strings.Contains(s, `tmp=$(mktemp "$ENVF.XXXXXX")`) {
+		t.Errorf("the settings file is not rewritten through a file mktemp made")
+	}
+}
+
+// Nothing it starts answers other machines: the history store listens on
+// 127.0.0.1 and has no X protocol port (MySQL 8.4 opens 33060 on every
+// interface by default).
+func TestServerInstaller_theHistoryStoreAnswersThisMachineOnly(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t))
+	cnf := r.file(t, "etc/dbtrail-history/my.cnf")
+	for _, want := range []string{"bind-address=127.0.0.1", "mysqlx=OFF", "skip-name-resolve"} {
+		if !strings.Contains(cnf, "\n"+want+"\n") {
+			t.Errorf("my.cnf has no %s:\n%s", want, cnf)
+		}
+	}
+	env := r.file(t, "etc/bintrail/bintrail-console.env")
+	if !strings.Contains(env, "\nBINTRAIL_CONSOLE_LISTEN=127.0.0.1:8090\n") {
+		t.Errorf("the web interface does not stay on this machine:\n%s", env)
+	}
+}
+
+// A port in use is skipped, and a re-run keeps the port chosen first even
+// once something else listens on it.
+func TestServerInstaller_aTakenPortIsSkipped(t *testing.T) {
+	root := newServerRoot(t)
+	r := mustInstall(t, root, "SS_PORTS=3316 3317")
+	if m := dsnRE.FindStringSubmatch(r.file(t, "etc/bintrail/bintrail-console.env")); m == nil || m[2] != "3318" {
+		t.Fatalf("with 3316 and 3317 taken the port is %v, want 3318", m)
+	}
+	r = mustInstall(t, root, "SS_PORTS=3316 3317 3318")
+	if m := dsnRE.FindStringSubmatch(r.file(t, "etc/bintrail/bintrail-console.env")); m == nil || m[2] != "3318" {
+		t.Errorf("a re-run moved the port to %v; it is the history store's own", m)
+	}
+}
+
+// --defaults-file is the first option of every call of the history store's
+// programs, so none of them reads /etc/mysql/my.cnf, /etc/my.cnf or
+// ~/.my.cnf: on a machine that runs MySQL those point at its data directory,
+// which an 8.4 would upgrade for good.
+func TestServerInstaller_everyCallReadsItsOwnOptionFileOnly(t *testing.T) {
+	root := newServerRoot(t)
+	mustInstall(t, root)
+	// A re-run that has to give DBTrail a new password calls mysql too.
+	env := filepath.Join(root, "etc/bintrail/bintrail-console.env")
+	b, _ := os.ReadFile(env)
+	os.WriteFile(env, dsnRE.ReplaceAll(b, []byte("BINTRAIL_INDEX_DSN=")), 0o600)
+	r := mustInstall(t, root)
+	n := 0
+	for _, line := range strings.Split(r.calls, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || (f[0] != "mysqld" && f[0] != "mysqladmin" && f[0] != "mysql") {
+			continue
+		}
+		n++
+		if len(f) < 2 || !strings.HasPrefix(f[1], "--defaults-file="+root+"/etc/dbtrail-history/") {
+			t.Errorf("a call whose first option is not its own option file: %s", line)
+		}
+	}
+	if n < 3 {
+		t.Errorf("only %d calls of the history store's programs were seen:\n%s", n, r.calls)
+	}
+	unit := r.file(t, "etc/systemd/system/dbtrail-history.service")
+	if !strings.Contains(unit, "\nExecStart="+root+"/opt/dbtrail-history/current/bin/mysqld --defaults-file="+root+"/etc/dbtrail-history/my.cnf\n") {
+		t.Errorf("the service does not start it on its own option file:\n%s", unit)
+	}
+}
+
+// The tuning and the version are the bundled index-mysql's, word for word:
+// the history store without Docker is the same store.
+func TestServerInstaller_sameStoreAsTheCompose(t *testing.T) {
+	var c struct {
+		Services map[string]struct {
+			Image   string   `yaml:"image"`
+			Command []string `yaml:"command"`
+		} `yaml:"services"`
+	}
+	b, err := os.ReadFile(filepath.Join("..", "..", "docker-compose.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(b, &c); err != nil {
+		t.Fatal(err)
+	}
+	idx := c.Services["index-mysql"]
+	if want := "mysql:" + pinned(t, "HS_VERSION"); idx.Image != want {
+		t.Errorf("docker-compose.yml runs %s and install-server.sh pins %s", idx.Image, want)
+	}
+	r := mustInstall(t, newServerRoot(t))
+	cnf := r.file(t, "etc/dbtrail-history/my.cnf")
+	if len(idx.Command) == 0 {
+		t.Fatal("index-mysql has no command in docker-compose.yml")
+	}
+	for _, flag := range idx.Command {
+		if !strings.Contains(cnf, "\n"+strings.TrimPrefix(flag, "--")+"\n") {
+			t.Errorf("index-mysql runs with %s and the history store does not:\n%s", flag, cnf)
+		}
+	}
+	for _, f := range []string{pinned(t, "HS_FILE_AMD64"), pinned(t, "HS_FILE_ARM64")} {
+		if !strings.HasPrefix(f, "mysql-"+pinned(t, "HS_VERSION")+"-") {
+			t.Errorf("%s is not version %s", f, pinned(t, "HS_VERSION"))
+		}
+	}
+}
+
+// The memory rule is the doctor's: a quarter of the machine, at most 32G, the
+// 128M default under about 1 GB; and under 4 GB the server's statistics
+// tables stay off.
+func TestServerInstaller_memoryFollowsTheDoctor(t *testing.T) {
+	for _, mem := range []uint64{900 * mib, gib, 1945 * mib, 4*gib - 1, 4 * gib, 7868 * mib, 16 * gib, 256 * gib} {
+		t.Run(strconv.FormatUint(mem, 10), func(t *testing.T) {
+			root := newServerRoot(t)
+			setMem(t, root, mem)
+			r := mustInstall(t, root)
+			cnf := r.file(t, "etc/dbtrail-history/my.cnf")
+			want := "128M"
+			if rec, ok := doctor.RecommendedBufferPool(mem / 1024 * 1024); ok {
+				want = doctor.BufferPoolSetting(rec)
+			}
+			if !strings.Contains(cnf, "\ninnodb-buffer-pool-size="+want+"\n") {
+				t.Errorf("a %d-byte machine: want innodb-buffer-pool-size=%s in\n%s", mem, want, cnf)
+			}
+			off := strings.Contains(cnf, "\nperformance-schema=OFF\n")
+			if small := mem < 4*gib; off != small {
+				t.Errorf("a %d-byte machine: performance-schema=OFF is %v, want %v", mem, off, small)
+			}
+		})
+	}
+}
+
+// A re-run changes nothing that holds the history: no second
+// initialisation, the same passwords, the same port.
+func TestServerInstaller_aReRunKeepsTheHistoryAndThePasswords(t *testing.T) {
+	root := newServerRoot(t)
+	first := mustInstall(t, root)
+	env1 := first.file(t, "etc/bintrail/bintrail-console.env")
+	client1 := first.file(t, "etc/dbtrail-history/client.cnf")
+	r := mustInstall(t, root)
+	if strings.Contains(r.calls, "--initialize") {
+		t.Errorf("a re-run initialised the history store again:\n%s", r.calls)
+	}
+	if strings.Contains(r.calls, "curl https://dev.mysql.com") {
+		t.Errorf("a re-run downloaded the history store again")
+	}
+	if got := r.file(t, "etc/bintrail/bintrail-console.env"); got != env1 {
+		t.Errorf("a re-run changed the settings file:\n%s\nwas\n%s", got, env1)
+	}
+	if got := r.file(t, "etc/dbtrail-history/client.cnf"); got != client1 {
+		t.Errorf("a re-run changed the administrator's password")
+	}
+	if strings.Contains(r.calls, "systemctl restart") {
+		t.Errorf("a re-run with nothing changed restarted a service:\n%s", r.calls)
+	}
+	if !strings.Contains(r.out, "already set up: version 8.4.9 on 127.0.0.1:3316, history kept") {
+		t.Errorf("a re-run does not say the history store was kept:\n%s", r.out)
+	}
+}
+
+// A settings file that lost its DSN (a purge of the package) gets one again,
+// with a new password given to DBTrail's account on the history store.
+func TestServerInstaller_aLostSettingIsWrittenAgain(t *testing.T) {
+	root := newServerRoot(t)
+	mustInstall(t, root)
+	env := filepath.Join(root, "etc/bintrail/bintrail-console.env")
+	b, _ := os.ReadFile(env)
+	old := dsnRE.FindStringSubmatch(string(b))
+	os.WriteFile(env, dsnRE.ReplaceAll(b, []byte("BINTRAIL_INDEX_DSN=")), 0o600)
+	r := mustInstall(t, root)
+	m := dsnRE.FindStringSubmatch(r.file(t, "etc/bintrail/bintrail-console.env"))
+	if m == nil || m[1] == old[1] {
+		t.Fatalf("the DSN was not written again with a new password: %v", m)
+	}
+	if !strings.Contains(r.calls, "ALTER USER 'dbtrail'@'127.0.0.1' IDENTIFIED BY '"+m[1]+"';") {
+		t.Errorf("the account was not given the new password:\n%s", r.calls)
+	}
+	if !strings.Contains(r.calls, "systemctl restart bintrail-console.service") {
+		t.Errorf("bintrail-console was not restarted on the new setting")
+	}
+}
+
+// INDEX_DSN keeps the history on the operator's own server: no history store
+// at all.
+func TestServerInstaller_yourOwnServerSetsUpNoHistoryStore(t *testing.T) {
+	const dsn = "app:s3cret@tcp(db.example.com:3306)/bintrail_index"
+	r := mustInstall(t, newServerRoot(t), "INDEX_DSN="+dsn)
+	if !strings.Contains(r.file(t, "etc/bintrail/bintrail-console.env"), "\nBINTRAIL_INDEX_DSN="+dsn+"\n") {
+		t.Errorf("INDEX_DSN was not written to the settings file")
+	}
+	if strings.Contains(r.calls, "mysqld") || strings.Contains(r.calls, ".tar.xz") || r.exists("etc/systemd/system/dbtrail-history.service") || r.exists("etc/dbtrail-history") {
+		t.Errorf("a history store was set up beside the operator's server:\n%s", r.calls)
+	}
+	if r.exists("etc/systemd/system/bintrail-console.service.d/history-store.conf") {
+		t.Errorf("bintrail-console waits for a history store that is not there")
+	}
+	if !strings.Contains(r.out, "kept on the server BINTRAIL_INDEX_DSN names") {
+		t.Errorf("the end text does not say where the history is:\n%s", r.out)
+	}
+}
+
+// A DSN already in the settings file is the operator's: kept as it is, and
+// no history store.
+func TestServerInstaller_aSettingAlreadyThereIsKept(t *testing.T) {
+	root := newServerRoot(t)
+	writeFile(t, filepath.Join(root, "etc/bintrail/bintrail-console.env"), "BINTRAIL_INDEX_DSN=me:pw@tcp(10.0.0.5:3306)/bintrail_index\nBINTRAIL_CONSOLE_LISTEN=127.0.0.1:8090\n")
+	r := mustInstall(t, root)
+	if got := r.file(t, "etc/bintrail/bintrail-console.env"); !strings.HasPrefix(got, "BINTRAIL_INDEX_DSN=me:pw@tcp(10.0.0.5:3306)/bintrail_index\n") {
+		t.Errorf("the operator's DSN was changed:\n%s", got)
+	}
+	if strings.Contains(r.calls, "mysqld") {
+		t.Errorf("a history store was set up:\n%s", r.calls)
+	}
+	// And INDEX_DSN naming another one is refused, not written over it.
+	r = installServer(t, root, "INDEX_DSN=other:pw@tcp(10.0.0.6:3306)/bintrail_index")
+	if !r.failed || !strings.Contains(r.out, "already names another server") {
+		t.Errorf("INDEX_DSN over another DSN was not refused:\n%s", r.out)
+	}
+}
+
+// INDEX_DSN on a machine whose history is in the history store is refused:
+// moving the history is not what a re-run does.
+func TestServerInstaller_yourOwnServerAfterTheHistoryStoreIsRefused(t *testing.T) {
+	root := newServerRoot(t)
+	mustInstall(t, root)
+	before, _ := os.ReadFile(filepath.Join(root, "etc/bintrail/bintrail-console.env"))
+	r := installServer(t, root, "INDEX_DSN=app:pw@tcp(db:3306)/bintrail_index")
+	if !r.failed || !strings.Contains(r.out, "Moving the history is not something a re-run does") {
+		t.Errorf("not refused:\n%s", r.out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(root, "etc/bintrail/bintrail-console.env")); string(after) != string(before) {
+		t.Errorf("the refusal changed the settings file")
+	}
+}
+
+// A data directory this installer has no record of is never written over.
+func TestServerInstaller_aDataDirectoryItDidNotMakeIsRefused(t *testing.T) {
+	root := newServerRoot(t)
+	writeFile(t, filepath.Join(root, "var/lib/dbtrail-history/ibdata1"), "someone else's\n")
+	r := installServer(t, root)
+	if !r.failed || !strings.Contains(r.out, "holds files this installer has no record of") {
+		t.Fatalf("not refused:\n%s", r.out)
+	}
+	if strings.Contains(r.calls, "mysqld") || strings.Contains(r.calls, "systemctl") {
+		t.Errorf("the refusal still ran something:\n%s", r.calls)
+	}
+	if got := r.file(t, "var/lib/dbtrail-history/ibdata1"); got != "someone else's\n" {
+		t.Errorf("the folder was changed")
+	}
+}
+
+// A first start that fails removes only what it made, so a re-run can try
+// again, and leaves no file with a password behind.
+func TestServerInstaller_aFailedFirstStartCanBeRetried(t *testing.T) {
+	root := newServerRoot(t)
+	r := installServer(t, root, "STUB_INIT_FAIL=1")
+	if !r.failed || !strings.Contains(r.out, "could not be initialised") {
+		t.Fatalf("a failed initialisation was not reported:\n%s", r.out)
+	}
+	if r.exists("var/lib/dbtrail-history") || r.exists("etc/dbtrail-history/init.sql") || r.exists("etc/dbtrail-history/state") {
+		t.Errorf("the failure left its data directory, init file or record behind")
+	}
+	mustInstall(t, root)
+}
+
+// Downloads that are not the pinned files are refused before anything of
+// theirs is installed.
+func TestServerInstaller_aWrongDownloadIsRefused(t *testing.T) {
+	bad := "STUB_SHA_HS=" + strings.Repeat("0", 64)
+	r := installServer(t, newServerRoot(t), bad)
+	if !r.failed || !strings.Contains(r.out, "is not the file this installer pins") || r.exists("opt/dbtrail-history/8.4.9") {
+		t.Errorf("a wrong history store download was not refused:\n%s", r.out)
+	}
+	r = installServer(t, newServerRoot(t), "STUB_SHA_MYD="+strings.Repeat("0", 64))
+	if !r.failed || strings.Contains(r.calls, "dpkg -i") {
+		t.Errorf("a wrong mydumper download was not refused:\n%s", r.out)
+	}
+	// The package is checked against the release's checksums.txt; a sum
+	// that differs from it stops before apt-get installs it.
+	repo, _ := filepath.Abs(filepath.Join("..", ".."))
+	s, _ := os.ReadFile(filepath.Join(repo, "install-server.sh"))
+	if !strings.Contains(string(s), `[ "$(sha_of "$WORK/$deb")" = "$want" ] || die`) {
+		t.Errorf("the package is not checked against checksums.txt")
+	}
+}
+
+// An upgrade of the pinned version moves current to it and restarts the
+// history store on the same data; a newer one than the pin is never moved
+// back.
+func TestServerInstaller_movesTheHistoryStoreUpNeverDown(t *testing.T) {
+	root := newServerRoot(t)
+	mustInstall(t, root)
+	state := filepath.Join(root, "etc/dbtrail-history/state")
+	opt := filepath.Join(root, "opt/dbtrail-history")
+	// As if version 8.4.8 had been set up by an older installer.
+	os.Rename(filepath.Join(opt, "8.4.9"), filepath.Join(opt, "8.4.8"))
+	os.Remove(filepath.Join(opt, "current"))
+	os.Symlink("8.4.8", filepath.Join(opt, "current"))
+	os.WriteFile(state, []byte("version=8.4.8\nport=3316\n"), 0o644)
+	r := mustInstall(t, root)
+	if got, _ := os.Readlink(filepath.Join(opt, "current")); got != "8.4.9" {
+		t.Errorf("current is %q after the upgrade, want 8.4.9", got)
+	}
+	if !strings.Contains(r.calls, "systemctl restart dbtrail-history.service") || strings.Contains(r.calls, "--initialize") {
+		t.Errorf("the upgrade did not restart the history store on its data:\n%s", r.calls)
+	}
+	if r.exists("opt/dbtrail-history/8.4.8") {
+		t.Errorf("the old version's programs were kept")
+	}
+	if !strings.Contains(r.file(t, "etc/dbtrail-history/state"), "version=8.4.9") {
+		t.Errorf("the record does not say 8.4.9")
+	}
+
+	// A newer version than the pin, as a newer installer would leave it.
+	os.Rename(filepath.Join(opt, "8.4.9"), filepath.Join(opt, "8.4.99"))
+	os.Remove(filepath.Join(opt, "current"))
+	os.Symlink("8.4.99", filepath.Join(opt, "current"))
+	os.WriteFile(state, []byte("version=8.4.99\nport=3316\n"), 0o644)
+	r = mustInstall(t, root)
+	if got, _ := os.Readlink(filepath.Join(opt, "current")); got != "8.4.99" {
+		t.Errorf("a newer history store was moved back to %q", got)
+	}
+	if !strings.Contains(r.out, "newer than the 8.4.9 this installer pins") {
+		t.Errorf("not said:\n%s", r.out)
+	}
+}
+
+// The installation for PostgreSQL servers names no other database
+// anywhere it prints, installs no mydumper, and stops the other port's
+// service.
+func TestServerInstaller_postgresNamesNoOtherDatabase(t *testing.T) {
+	root := newServerRoot(t)
+	for _, run := range []string{"first", "re-run"} {
+		r := mustInstall(t, root, "DBTRAIL_FOR=postgres")
+		for _, line := range strings.Split(r.out, "\n") {
+			if otherDatabaseRE.MatchString(strings.ReplaceAll(line, root, "")) {
+				t.Errorf("%s: the install for PostgreSQL names another database: %q", run, line)
+			}
+		}
+		for _, h := range sentenceHits(t, r.out, append([]string{root}, serviceNames...)...) {
+			t.Errorf("%s: banned in a sentence the installer prints: %s", run, h)
+		}
+		if !strings.Contains(r.out, pgPromise) || !strings.Contains(r.out, pgStartPage) {
+			t.Errorf("%s: no PostgreSQL promise or start page:\n%s", run, r.out)
+		}
+		if strings.Contains(r.calls, "mydumper") {
+			t.Errorf("%s: mydumper was installed for PostgreSQL servers", run)
+		}
+		if !strings.Contains(r.calls, "systemctl disable --now bintrail-router.service") {
+			t.Errorf("%s: the other port's service was left running", run)
+		}
+		if !strings.Contains(r.out, "the history store, on port 3316") {
+			t.Errorf("%s: the end text does not name the history store:\n%s", run, r.out)
+		}
+	}
+}
+
+// Its refusals: not root, no systemd, a system it does not support, a wrong
+// DBTRAIL_FOR, and an INDEX_DSN of more than one line.
+func TestServerInstaller_refusals(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		prep func(root string)
+		env  []string
+		want string
+	}{
+		{"not root", nil, []string{"STUB_UID=1000"}, "runs as root:"},
+		{"no systemd", func(root string) { os.RemoveAll(filepath.Join(root, "run/systemd")) }, nil, "does not run systemd"},
+		{"another system", func(root string) {
+			writeFile(t, filepath.Join(root, "etc/os-release"), "ID=fedora\nVERSION_ID=40\nPRETTY_NAME=\"Fedora Linux 40\"\n")
+		}, nil, "this machine is Fedora Linux 40"},
+		{"another architecture", nil, []string{"STUB_ARCH=riscv64"}, "this one is riscv64"},
+		{"wrong FOR", nil, []string{"DBTRAIL_FOR=oracle"}, `DBTRAIL_FOR is "oracle"`},
+		{"two-line DSN", nil, []string{"INDEX_DSN=a\nb"}, "more than one line"},
+		{"no mydumper for this system", nil, []string{"STUB_ARCH=aarch64", "STUB_SHA_HS=" + pinned(t, "HS_SHA_ARM64")}, "no mydumper build for jammy on arm64"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := newServerRoot(t)
+			if c.prep != nil {
+				c.prep(root)
+			}
+			r := installServer(t, root, c.env...)
+			if !r.failed || !strings.Contains(r.out, c.want) {
+				t.Errorf("want a refusal saying %q:\n%s", c.want, r.out)
+			}
+		})
+	}
+	// Not root: the command it prints puts the variable after sudo.
+	r := installServer(t, newServerRoot(t), "STUB_UID=1000", "DBTRAIL_FOR=postgres")
+	if !strings.Contains(r.out, "| sudo DBTRAIL_FOR=postgres sh") {
+		t.Errorf("the command to run as root drops DBTRAIL_FOR:\n%s", r.out)
+	}
+}
+
+// Ubuntu 24.04 names libaio libaio1t64: the package of that name is the one
+// installed there.
+func TestServerInstaller_ubuntu2404TakesTheT64Packages(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t), "STUB_T64=1")
+	if !strings.Contains(r.calls, "libaio1t64") || !strings.Contains(r.calls, "libglib2.0-0t64") {
+		t.Errorf("the t64 packages were not installed:\n%s", r.calls)
+	}
+	r = mustInstall(t, newServerRoot(t))
+	if strings.Contains(r.calls, "t64") {
+		t.Errorf("t64 packages on a system without them:\n%s", r.calls)
+	}
+}
+
+// A library the history store needs and this machine lacks stops the
+// install with its name, before anything starts.
+func TestServerInstaller_aMissingLibraryIsNamed(t *testing.T) {
+	r := installServer(t, newServerRoot(t), "STUB_LDD_MISSING=libfoo.so.3")
+	if !r.failed || !strings.Contains(r.out, "this machine has no libfoo.so.3") || strings.Contains(r.calls, "--initialize") {
+		t.Errorf("not refused with the library named:\n%s", r.out)
+	}
+}
+
+// The web interface that does not answer is said, with where to look.
+func TestServerInstaller_noAnswerIsSaid(t *testing.T) {
+	r := installServer(t, newServerRoot(t), "STUB_NOT_HEALTHY=1")
+	if !r.failed || !strings.Contains(r.out, "journalctl -u bintrail-console -n 50") {
+		t.Errorf("no answer was not reported:\n%s", r.out)
+	}
+}

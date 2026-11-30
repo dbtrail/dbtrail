@@ -147,14 +147,16 @@ env_dsn() {
 # set_env_dsn DSN writes it on the settings file's BINTRAIL_INDEX_DSN line,
 # keeping the file's owner and mode.
 set_env_dsn() {
-  tmp="$ENVF.dbtrail-install"
+  # mktemp makes the file 0600 from its first byte: the DSN holds a password.
+  tmp=$(mktemp "$ENVF.XXXXXX") || die "could not write beside $ENVF."
   if grep -q '^BINTRAIL_INDEX_DSN=' "$ENVF"; then
-    DSN="$1" awk '/^BINTRAIL_INDEX_DSN=/ { print "BINTRAIL_INDEX_DSN=" ENVIRON["DSN"]; next } { print }' "$ENVF" > "$tmp"
+    DSN="$1" awk '/^BINTRAIL_INDEX_DSN=/ { print "BINTRAIL_INDEX_DSN=" ENVIRON["DSN"]; next } { print }' "$ENVF" > "$tmp" \
+      || { rm -f "$tmp"; die "could not write $ENVF."; }
   else
-    { cat "$ENVF"; printf 'BINTRAIL_INDEX_DSN=%s\n' "$1"; } > "$tmp"
+    { cat "$ENVF"; printf 'BINTRAIL_INDEX_DSN=%s\n' "$1"; } > "$tmp" || { rm -f "$tmp"; die "could not write $ENVF."; }
   fi
   chmod 0600 "$tmp"
-  mv "$tmp" "$ENVF"
+  mv "$tmp" "$ENVF" || { rm -f "$tmp"; die "could not write $ENVF."; }
 }
 
 # secret prints 48 hex characters: nothing in it can break a DSN or SQL.
@@ -195,7 +197,8 @@ main() {
   esac
   command -v curl >/dev/null 2>&1 || die "curl is needed to download DBTrail."
   install -d -m 0755 "$R/var/log"
-  : >> "$LOG"; chmod 0600 "$LOG"
+  [ -e "$LOG" ] || install -m 0600 /dev/null "$LOG"
+  chmod 0600 "$LOG"
   note "${PRETTY_NAME:-$ID $VERSION_ID}, $ARCH ✓   systemd ✓   root ✓   (details of each step: $LOG)"
 
   BYO=""
@@ -473,23 +476,26 @@ history_store() {
     [ -n "$rootpw" ] && [ -n "$pw" ] || die "could not generate a password."
     install -d -o "$HS_USER" -g "$HS_USER" -m 0750 "$HS_DATA"
     install -d -o "$HS_USER" -g "$HS_USER" -m 0750 "$HS_RUN"
-    umask_was=$(umask); umask 077
+    # Every file that holds a password is made empty and 0600 first, and
+    # only then written: there is no moment another account can read it.
+    install -m 0600 -o root -g root /dev/null "$HS_CLIENT"
     {
       say "[client]"
       say "user=root"
       say "password=$rootpw"
       say "socket=$HS_RUN/mysqld.sock"
     } > "$HS_CLIENT"
-    umask "$umask_was"
-    chmod 0600 "$HS_CLIENT"
+    # The first start reads it once, as the history store's account; it is
+    # deleted as soon as the initialisation ends, whatever its result.
     init="$HS_ETC/init.sql"
+    install -m 0600 -o "$HS_USER" -g "$HS_USER" /dev/null "$init"
+    trap 'rm -f "$init"; rm -rf "$WORK"' EXIT
     {
       say "ALTER USER 'root'@'localhost' IDENTIFIED BY '$rootpw';"
       say "CREATE DATABASE IF NOT EXISTS bintrail_index;"
       say "CREATE USER 'dbtrail'@'127.0.0.1' IDENTIFIED BY '$pw';"
       say "GRANT ALL PRIVILEGES ON *.* TO 'dbtrail'@'127.0.0.1';"
     } > "$init"
-    chown "$HS_USER:$HS_USER" "$init"; chmod 0600 "$init"
     if ! logged env LD_LIBRARY_PATH="$HS_OPT/current/lib/compat" "$HS_OPT/current/bin/mysqld" --defaults-file="$HS_CNF" \
         --initialize-insecure --init-file="$init" --user="$HS_USER"; then
       rm -f "$init"
@@ -498,6 +504,7 @@ history_store() {
       die "the history store could not be initialised. Nothing else was changed; re-run once the cause in $LOG is fixed."
     fi
     rm -f "$init"
+    trap 'rm -rf "$WORK"' EXIT
     logged systemctl enable --now dbtrail-history.service || die "the dbtrail-history service did not start: journalctl -u dbtrail-history -n 50"
     hs_wait || die "the history store did not answer within 3 minutes: journalctl -u dbtrail-history -n 50"
     { say "version=$target"; say "port=$port"; } > "$HS_STATE"
