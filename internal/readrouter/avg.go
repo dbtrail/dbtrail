@@ -303,10 +303,9 @@ const avgName = "(?:`[^`]*`|\"[^\"]*\"|[\\pL\\pN_$]+)"
 var (
 	// avgSelect is SELECT as a word.
 	avgSelect = regexp.MustCompile(`(?i)\bselect\b`)
-	// avgColumnList is a WITH's list of column names.
-	avgColumnList = regexp.MustCompile(`(?i)\([^()]*\)[\s\v]*as[\s\v]*\(`)
 	// avgRenamed is a name with a list after it, after a parenthesis: a derived
-	// table that names its columns, or a word of SQL (avgNotRenamed).
+	// table that names its columns, or a word of SQL (avgNotRenamed). The AS of
+	// a WITH that names its own, w(a, b) AS (, is such a name.
 	avgRenamed = regexp.MustCompile("(?i)^\\)[\\s\\v]*(?:as[\\s\\v]+|as(?:`|\"))?(" + avgName + ")[\\s\\v]*\\(")
 	// avgNotRenamed are reserved words that may stand there.
 	avgNotRenamed = wordSet("over", "and", "or", "xor", "not", "in", "on", "using", "then", "else", "when", "select", "from", "where", "by",
@@ -329,7 +328,7 @@ var (
 // newAvgSources reads bl, a statement blanked.
 func newAvgSources(bl string) *avgSources {
 	src := &avgSources{}
-	if avgSetOperation.MatchString(bl) || avgColumnList.MatchString(bl) {
+	if avgSetOperation.MatchString(bl) {
 		src.all = true
 		return src
 	}

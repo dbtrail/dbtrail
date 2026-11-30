@@ -317,6 +317,7 @@ func TestAvgSources_3388(t *testing.T) {
 			"SELECT AVG(precio), k / 2 AS precio FROM t WHERE k > ?",
 			"WITH w AS (SELECT cat, AVG(precio) AS precio FROM t GROUP BY cat) SELECT cat, precio FROM w",
 			"SELECT AVG(total) FROM (SELECT total FROM t) x",
+			"SELECT AVG(precio) FROM (SELECT k / precio, precio FROM t) x",
 			"SELECT AVG(v) FROM (SELECT f AS v FROM t) x",
 			"SELECT AVG(price) FROM (SELECT price, FLOOR(price / 10) * 10 AS price_from FROM t) x GROUP BY price_from",
 			"SELECT ROUND(100.0 * SUM(a) / COUNT(*), 2), AVG(dc) FROM t",
