@@ -36,8 +36,8 @@ func TestIntegrationPGRouterSumPrepared3073(t *testing.T) {
 	pol := pgshim.CostPolicy{ScanRows: 1}
 	env := startPGPortFor(t, ctx, nil, pgPortFixture{table: table, slot: "pgsumprep_slot", pub: "pgsumprep_pub",
 		setup: []string{
-			"CREATE TABLE " + table + " (id bigint PRIMARY KEY, qty int)",
-			"INSERT INTO " + table + " SELECT g, g FROM generate_series(1, 11) g",
+			"CREATE TABLE " + table + " (id bigint PRIMARY KEY, qty int, w text)",
+			"INSERT INTO " + table + " SELECT g, g, repeat('a', g % 3 + 1) FROM generate_series(1, 11) g",
 		},
 		entry: func(e *console.ServerEntry) {
 			e.SourceDSN, e.SourceSlot, e.SourcePublication = pgFwdSourceDSN(t), "pgsumprep_slot", "pgsumprep_pub"
@@ -151,5 +151,39 @@ func TestIntegrationPGRouterSumPrepared3073(t *testing.T) {
 		if !onCopy {
 			t.Errorf("%s: want the copy to answer; reasons went from %v to %v", tc.name, before, after)
 		}
+	}
+
+	// length() inside a sum, which #3219 writes for the copy as pgSum32, a
+	// sum of smallints or integers only: the call is cast there as
+	// anywhere else, so the copy answers it, with PostgreSQL's integer for
+	// length and bigint for the sum.
+	const lengths = "SELECT length(w) AS l, sum(length(w)) AS s FROM " + table + " GROUP BY length(w) ORDER BY 1"
+	shape := func(c *pgconn.PgConn) string {
+		res := c.ExecParams(ctx, lengths, nil, nil, nil, []int16{1}).Read()
+		if res.Err != nil {
+			return "error " + pgCode(res.Err)
+		}
+		out := []string{}
+		for _, f := range res.FieldDescriptions {
+			out = append(out, fmt.Sprintf("%s %d", f.Name, f.DataTypeOID))
+		}
+		for _, r := range res.Rows {
+			out = append(out, fmt.Sprintf("%x %x", r[0], r[1]))
+		}
+		return strings.Join(out, "; ")
+	}
+	want := shape(source)
+	if !strings.HasPrefix(want, fmt.Sprintf("l %d; s %d;", int4OID, int8OID)) {
+		t.Fatalf("lengths: PostgreSQL answered %s", want)
+	}
+	c := pgClient(t, ctx, env.portDSN(), nil)
+	before := reasons()
+	got := shape(c)
+	after := reasons()
+	if got != want {
+		t.Errorf("lengths: the port: %s; PostgreSQL: %s", got, want)
+	}
+	if after[pgshim.ReasonAnswersTheSame] <= before[pgshim.ReasonAnswersTheSame] || after[pgshim.ReasonCopyRefused] > before[pgshim.ReasonCopyRefused] {
+		t.Errorf("lengths: want the copy to answer; reasons went from %v to %v", before, after)
 	}
 }

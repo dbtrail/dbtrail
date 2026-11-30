@@ -1460,7 +1460,8 @@ listener, its own workers, its own memory.
 
   `sum` also stays a `numeric` where PostgreSQL has a `bigint` when its
   argument is a name the statement defines itself (`SELECT sum(n) FROM (SELECT
-  qty AS n ...)`), a prepared statement's argument with no cast of its own in
+  qty AS n ...)`; on a connection that can reach its source that one is a
+  `bigint` too), a prepared statement's argument with no cast of its own in
   the value being summed (`sum(qty + $1)`; write `$1::int`), a column that is
   an `integer` in one table and another type in another, or anything but whole-number columns, numbers, casts, `CASE` and
   `+ - * / %` between them, and in a statement of more than a few thousand

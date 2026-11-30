@@ -228,6 +228,14 @@ func (r *typeRewrite) take(n int) bool {
 	return !r.over
 }
 
+// castsInside reports whether the calls of the table inside macro, one of
+// the port's own, are cast as anywhere else. Only pgSum32's are: it sums an
+// argument of smallints or integers to a bigint, and refuses any other type
+// when it runs, so length(x) inside it must be PostgreSQL's integer, which
+// the engine's bigint is not. Every other macro keeps its arguments as
+// measured.
+func castsInside(macro string) bool { return macro == pgSum32 }
+
 // leftAsWritten finds the functions of the table that are not cast in this
 // statement (off). A function is left as written at every call when one call
 // of it cannot be cast:
@@ -268,6 +276,10 @@ func (r *typeRewrite) leftAsWritten() {
 			continue
 		}
 		switch {
+		case castsInside(t.text):
+			// pgSum32 is the one macro whose argument is cast as anywhere
+			// else: it is sum(x) of smallints or integers as a bigint (#3219),
+			// whose own check of x's type an integer passes.
 		case strings.HasPrefix(t.text, "_bintrail_pg_"):
 			if end := r.match[s+1]; end < 0 || !offIn(s+2, end) {
 				r.over = true
@@ -354,7 +366,7 @@ func (r *typeRewrite) render(from, to int) string {
 	var b strings.Builder
 	last := r.spans[from][0]
 	for i := from; i < to && !r.over; i++ {
-		if t := r.toks[i]; t.kind == rtWord && strings.HasPrefix(t.text, "_bintrail_pg_") && isOpTok(r.toks, i+1, "(") {
+		if t := r.toks[i]; t.kind == rtWord && strings.HasPrefix(t.text, "_bintrail_pg_") && !castsInside(t.text) && isOpTok(r.toks, i+1, "(") {
 			// One of the port's own macros: nothing inside it is cast
 			// (leftAsWritten turned its calls off).
 			if end := r.match[i+1]; end > 0 && end < to {

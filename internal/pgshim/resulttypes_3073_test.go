@@ -124,6 +124,15 @@ func TestAsPostgresTypes(t *testing.T) {
 		{"SELECT length(t), _bintrail_pg_round_div(1, length(t), 2), strpos(t, 'a') FROM v GROUP BY length(t), strpos(t, 'a')",
 			"SELECT length(t), _bintrail_pg_round_div(1, length(t), 2), CAST(strpos(t, 'a') AS INTEGER) FROM v GROUP BY length(t), CAST(strpos(t, 'a') AS INTEGER)"},
 
+		// Inside pgSum32 (#3219), which takes smallints and integers only,
+		// the calls are cast as anywhere else.
+		{"SELECT length(t), _bintrail_pg_sum32(length(t)) FROM v GROUP BY length(t)",
+			"SELECT CAST(length(t) AS INTEGER), _bintrail_pg_sum32(CAST(length(t) AS INTEGER)) FROM v GROUP BY CAST(length(t) AS INTEGER)"},
+		{"SELECT _bintrail_pg_sum32(i), sum(i) OVER () FROM v",
+			"SELECT _bintrail_pg_sum32(i), CAST(sum(" + sumGuard("i") + ") OVER () AS BIGINT) FROM v"},
+		{"SELECT _bintrail_pg_sum32(length(t)), _bintrail_pg_round_div(1, length(t), 2) FROM v",
+			"SELECT _bintrail_pg_sum32(length(t)), _bintrail_pg_round_div(1, length(t), 2) FROM v"},
+
 		// Not in the table: what PostgreSQL types them as is not a narrower
 		// whole number, and the engine may read the value again.
 		same("SELECT extract(year FROM d), date_part('year', d), NULL, extract(month FROM d) / 3 FROM v GROUP BY 1 HAVING extract(year FROM d) > 2000 ORDER BY date_part('year', d)"),
