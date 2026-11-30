@@ -526,8 +526,8 @@ func (c *Capturer) receiveLoop(ctx context.Context, replConn *pgconn.PgConn, dec
 				if err := c.sendStandby(replConn); err != nil {
 					return err
 				}
-				// After the update above, never before: the server keeps
-				// the last one it reads, and this one must be it.
+				// After the update above: of two updates read together the
+				// server keeps the last, and at shutdown it must be this one.
 				if err := sendReceivedThrough(replConn, pkm.ServerWALEnd); err != nil {
 					return err
 				}
