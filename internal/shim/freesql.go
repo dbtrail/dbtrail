@@ -554,11 +554,6 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 			// under an expired deadline drops the connection to it, which is
 			// the client's session there. An answer already in hand must not
 			// cost that.
-			// Not for a statement in the copy's SQL: the source could not
-			// plan it, and cannot name its columns either.
-			if h.heavy.dialect != "" {
-				return res, nil
-			}
 			namesCtx, done := h.queryContext()
 			defer done()
 			names, err := h.router.ColumnNames(namesCtx, qstr)
