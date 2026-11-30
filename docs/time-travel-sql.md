@@ -1064,20 +1064,27 @@ The decision, in order, for every statement:
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
    functions the copy is not sent as its own. So is an `AVG`, anywhere in
-   the statement, of what the copy does not average as MySQL does: text, a
-   date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of one with
-   5 or 14, or anything but a whole number in an expression whose type on the
-   copy may not be MySQL's. An expression keeps MySQL's type when it holds
-   columns, numbers, `+`, `-`, `*`, `SUM`, `COUNT`, `MIN`, `MAX` and a `CASE`
-   with one value beside whole numbers and `NULL` (`AVG(price * qty)`,
-   `AVG(CASE WHEN paid THEN amount ELSE 0 END)`), also through the columns of
-   a subquery or a `WITH`; not with a `/`, a `CAST`, a string, another call
-   (`AVG(COALESCE(price, 0))`), or a `UNION` in the statement. The copy
-   refuses such an `AVG` before it reads a row and MySQL answers, counted as
-   `veto` (#3388). An `AVG` of a `DOUBLE` or a `FLOAT` is the copy's, a
-   double. So are the copy's refusals of what it would read: a star or a
-   `NATURAL JOIN` over a table whose columns differ, a name it holds
-   otherwise, a table that differs from another only by letter case. A statement the copy fails on still goes to MySQL, and
+   the statement, of what the copy does not average as MySQL does (#3388):
+   text, a date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of
+   one with 5 or 14, and anything but a whole number in an expression whose
+   type on the copy may not be MySQL's. An expression keeps MySQL's type when
+   it holds whole-number and `DECIMAL` columns, numbers, `+`, `-`, `*`, `SUM`,
+   `COUNT`, `MIN`, `MAX`, a `CASE` with one value beside whole numbers and
+   `NULL`, and `COALESCE` or `IFNULL` of a column and `0`
+   (`AVG(price * qty)`, `AVG(CASE WHEN paid THEN amount ELSE 0 END)`,
+   `AVG(COALESCE(price, 0))`), also through the columns of a subquery or a
+   `WITH`; not with a `/`, a `%`, a `CAST`, a string, another call, the
+   average of an average, a `UNION` in the statement or columns renamed in a
+   list (`AS x(a, b)`). A `FLOAT` or a `DOUBLE` column on its own is averaged
+   by the copy, a double; in an expression (`AVG(f * 2)`) MySQL answers, since
+   the copy computes a `FLOAT`'s in single precision. The copy refuses such an
+   `AVG` before it reads a row and MySQL answers, counted as `veto`. An `AVG`
+   of arithmetic on dates (`AVG(shipped - ordered)`, which MySQL subtracts as
+   the numbers their digits spell and the copy as days) is MySQL's too,
+   counted as `copy_columns_differ`. So are the copy's refusals of what it
+   would read: a star or a `NATURAL JOIN` over a table whose columns differ, a
+   name it holds otherwise, a table that differs from another only by letter
+   case. A statement the copy fails on still goes to MySQL, and
    the client never sees the copy's error. A prepared statement is left out
    because a client may read the rows of each `EXECUTE` with the column
    types its `PREPARE` was answered with, and a column the copy types

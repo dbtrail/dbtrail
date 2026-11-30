@@ -34,7 +34,7 @@ const (
 //     scale under div_precision_increment 4, the only value the routing port
 //     lets reach the copy.
 //
-// Over a DOUBLE or a FLOAT it is the sum over the count, a DOUBLE as MySQL's;
+// Over a DOUBLE or a FLOAT column it is the sum over the count, a DOUBLE as MySQL's;
 // the last digits may differ, since a sum of DOUBLEs depends on the order of its
 // rows on both sides.
 //
