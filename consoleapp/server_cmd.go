@@ -1058,6 +1058,9 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 		if failed == 1 {
 			it = "it"
 		}
+		if res.Doctor != nil && res.Doctor.FixBlock != "" {
+			return fmt.Errorf("%w: %s failed. Run the block above, read its notes, and run the command again", errNotAdded, plural(failed, "check"))
+		}
 		return fmt.Errorf("%w: %s failed. Fix %s and run the command again", errNotAdded, plural(failed, "check"), it)
 	case res.Error != "" && res.Kept:
 		if pg && in.Capture == captureYes {
@@ -1219,8 +1222,22 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 	if folded > 0 {
 		fmt.Fprintf(out, "  (tip = optional, DBTrail works without it. -v prints how to turn each on.)\n")
 	}
+	for _, n := range r.FixNotes {
+		fmt.Fprintf(out, "  note  %s\n", n)
+	}
+	if r.FixBlock != "" {
+		// Not indented: it is pasted as it is printed.
+		fmt.Fprintf(out, "\n%s\n\n%s", pgFixIntro, r.FixBlock)
+	}
 	return r.Failed
 }
+
+// pgFixIntro comes before the fix block of a PostgreSQL source.
+const pgFixIntro = "DBTrail made this block from what it read in this database, and ran none of it.\n" +
+	"Paste it in bash or zsh, where PGHOST, PGPORT, PGUSER and PGPASSWORD reach this PostgreSQL as a superuser, or as the owner of\n" +
+	"the schemas and tables with CREATE on the database (on RDS and Aurora the master user is no superuser; ALTER SYSTEM takes one).\n" +
+	"Paste it now; if the schema or the publications changed, run the command again instead.\n" +
+	"It waits 3 seconds at most for each lock: if it stops on a lock, paste it again."
 
 func plural(n int, word string) string {
 	if n == 1 {

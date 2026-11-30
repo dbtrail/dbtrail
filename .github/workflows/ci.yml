@@ -1254,6 +1254,8 @@ jobs:
           # psql is the client the port is for: the tests run it, and with
           # this its absence is a failure, not a skip.
           BINTRAIL_REQUIRE_PSQL: "1"
+          # The fix block of server add is pasted in bash and in zsh.
+          BINTRAIL_REQUIRE_ZSH: "1"
           # Each psql major writes \dt, \d and \l as statements of its own,
           # and the port answers each (#3059): the catalog test runs every
           # one of these, and fails when one is missing.
@@ -1262,6 +1264,7 @@ jobs:
           BINTRAIL_REQUIRE_PG_TLS: "1"
         run: |
           command -v psql >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends postgresql-client; }
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zsh; }
           # The runner has one psql (14 on ubuntu-22.04). The others come
           # from the PostgreSQL images, each of which carries its own.
           psql_images=""

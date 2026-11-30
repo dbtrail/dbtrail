@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -423,9 +424,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 	// is a Skip (never blocks first start); a publication that doesn't cover the
 	// tables is a Fail — the operator must CREATE it (validate-don't-create).
 	var r *doctor.Report
+	var fix pgstreamrun.FixBlock
 	switch e.SourceFlavor() {
 	case console.FlavorPostgres:
-		r = pgstreamrun.BuildPGReport(ctx, pgstreamrun.PGDoctorConfig{
+		cfg := pgstreamrun.PGDoctorConfig{
 			QueryDSN:    e.SourceDSN,
 			SlotName:    e.SourceSlot,
 			Publication: e.SourcePublication,
@@ -434,7 +436,13 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			// the same host on the same port (the DSN's, never empty: a
 			// PostgreSQL DSN with none is 5432).
 			LoopbackRetry: m.loopbackRetry,
-		})
+		}
+		if r = pgstreamrun.BuildPGReport(ctx, cfg); r.Failed > 0 &&
+			!slices.ContainsFunc(r.Checks, func(c doctor.CheckResult) bool {
+				return c.Name == doctor.PGSourceConnectionCheckName && c.Status == doctor.StatusFail
+			}) {
+			fix = pgstreamrun.FixFor(ctx, cfg)
+		}
 	default:
 		opts = append(opts, doctor.ForConsole(), doctor.WithLoopbackRetry(m.loopbackRetry), doctor.WithSourceSSL(e.SourceSSL()))
 		w := m.rotationWindow(ctx, e.DSN)
@@ -448,6 +456,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 		Skipped:  r.Skipped,
 		Optional: r.Optional,
 		Checks:   make([]console.DoctorCheck, len(r.Checks)),
+		FixBlock: fix.Script, // holds no DSN: it is made from the catalog
+	}
+	for _, n := range fix.Notes {
+		out.FixNotes = append(out.FixNotes, config.ScrubDSNText(n, e.SourceDSN, e.DSN))
 	}
 	for i, c := range r.Checks {
 		out.Checks[i] = console.DoctorCheck{

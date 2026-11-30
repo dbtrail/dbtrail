@@ -43,6 +43,11 @@ type DoctorReport struct {
 	// Optional counts the optional warns, which are NOT in Warnings: a start
 	// with only these is not a start "with warnings".
 	Optional int `json:"optional"`
+	// FixBlock is, for a PostgreSQL source with a failed check, one block to
+	// paste in a terminal (pgstreamrun.FixBlock), and FixNotes what is left
+	// to the person. DBTrail runs none of it.
+	FixBlock string   `json:"fix_block,omitempty"`
+	FixNotes []string `json:"fix_notes,omitempty"`
 }
 
 // MonitorStatus is the supervisor's view of one entry's stream.
