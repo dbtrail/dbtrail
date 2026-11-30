@@ -809,3 +809,28 @@ func TestServerInstaller_noAnswerIsSaid(t *testing.T) {
 		t.Errorf("no answer was not reported:\n%s", r.out)
 	}
 }
+
+// The README shows both ways in each door, and the PostgreSQL door names no
+// other database while it does.
+func TestREADME_showsBothWaysInEachDoor(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	pg := s[strings.Index(s, "\n## PostgreSQL\n"):strings.Index(s, "\n## MySQL and MariaDB\n")]
+	for _, want := range []string{"install-postgres.sh | sh", "install-server.sh | sudo DBTRAIL_FOR=postgres sh"} {
+		if !strings.Contains(pg, want) {
+			t.Errorf("the PostgreSQL door has no %q", want)
+		}
+	}
+	if otherDatabaseRE.MatchString(pg) {
+		t.Errorf("the PostgreSQL door names another database:\n%s", pg)
+	}
+	my := s[strings.Index(s, "\n### Install\n"):]
+	for _, want := range []string{"install.sh | sh", "install-server.sh | sudo sh"} {
+		if !strings.Contains(my, want) {
+			t.Errorf("the MySQL door has no %q", want)
+		}
+	}
+}

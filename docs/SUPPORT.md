@@ -17,10 +17,13 @@ installs, supervises, or operates a mysqld **on the host** (no apt/yum
 mysql-server, no managed daemon) — that boundary is architectural and
 permanent.
 
-The project does **ship** a packaged MySQL: the bundled `docker-compose.yml`
-includes a pinned, containerized MySQL 8.4 as the default index store (BYO via
-`--index-dsn` stays co-equal). Shipping it is **not** operating it — see the
-ship-vs-operate boundary below.
+The project does **ship** a packaged MySQL, in two forms: the bundled
+`docker-compose.yml` includes a pinned, containerized MySQL 8.4 as the default
+index store, and `install-server.sh` (the installation without Docker) puts a
+pinned MySQL 8.4 in place as the **history store**, run by systemd. BYO via
+`--index-dsn` stays co-equal in both. In neither does the bintrail binary
+start or manage that mysqld: the container's entrypoint and systemd do.
+Shipping it is **not** operating it; see the ship-vs-operate boundary below.
 
 ## In scope (we own this)
 
@@ -37,13 +40,17 @@ ship-vs-operate boundary below.
   bundled in docker-compose**: its build, tuned defaults, and documented
   upgrade path. We ship and version that image; we do not operate your running
   instance of it (see ship-vs-operate below).
+- `install-server.sh` and the **history store** it sets up: the pinned MySQL
+  8.4 build and its checksum, its options and memory rule, its systemd unit,
+  the generated credentials, re-runs and the documented 8.4 upgrade path. We
+  ship and configure it; we do not operate it.
 
 ## Out of scope (the operator owns this)
 
 **Operating the running index MySQL** is the operator's responsibility in the
-free core — and this holds whether you bring your own server OR run the MySQL
-8.4 image we bundle. Shipping the image is not operating it. All of it is
-yours:
+free core — and this holds whether you bring your own server, run the MySQL
+8.4 image we bundle, or run the history store `install-server.sh` sets up.
+Shipping it is not operating it. All of it is yours:
 
 - Sizing, InnoDB tuning, and capacity planning — the math is documented
   in [Capacity Planning](./capacity.md); running the numbers and the
@@ -58,8 +65,9 @@ yours:
 The **supported surface is two cells, both tested in CI** (the 8.0/8.4/9.7
 integration matrix): (1) a **MySQL 8.0, 8.4 or 9.7 reached via `--index-dsn`**
 (BYO; the 9.x Innovation releases between LTS lines are not supported),
-and (2) the **pinned MySQL 8.4 image we bundle**. We own those two images'
-builds and the schema/migrations on them; the *operation* of whatever server
+and (2) the **pinned MySQL 8.4 we ship**, as the bundled image or as the
+history store `install-server.sh` puts in place (the same version and
+tuning). We own those builds and the schema/migrations on them; the *operation* of whatever server
 you actually run — BYO or bundled — is not part of our defect matrix.
 
 > Want the index **operated** for you — sized, backed up, upgraded, kept
@@ -86,6 +94,28 @@ The boundary triage cites:
 - **BYO stays co-equal.** Set `INDEX_DSN` in `.env` to a MySQL 8.0, 8.4 or 9.7 you run
   and remove the bundled `index-init` + `index-mysql` services (see
   [docker.md](./docker.md)) — same ship-vs-operate split, your server.
+
+## The history store without Docker: we ship and configure it, you operate it
+
+`install-server.sh` installs DBTrail as systemd services and sets up the
+**history store**: a pinned MySQL 8.4 from Oracle's generic Linux build, with
+its own programs (`/opt/dbtrail-history`), data directory
+(`/var/lib/dbtrail-history`), option file, system account, port on
+`127.0.0.1` and service (`dbtrail-history`). It never installs a MySQL package
+from apt, never reads or changes a MySQL the machine already runs or its
+option files, and never initialises a data directory that is not empty. See
+[install.md](./install.md#install-on-a-linux-server-without-docker).
+
+- **We ship and configure it.** The pinned build and its checksum, the options
+  and memory rule (the bundled container's), the unit, the generated
+  credentials (`0600` root), what a re-run does, and the documented in-place
+  8.4 upgrade. Bugs in *that* are ours.
+- **You operate it.** The running instance is yours, as for the container:
+  disk and disk-full, backups and restore (`/var/lib/dbtrail-history` with
+  `/etc/dbtrail-history` and `/etc/bintrail/bintrail-console.env`),
+  corruption and crash recovery, and *running* the re-run that upgrades it.
+- **BYO stays co-equal**: `INDEX_DSN` given to the installer, or already in
+  `/etc/bintrail/bintrail-console.env`, and no history store is set up.
 
 ## Source server configuration (required for correct capture)
 

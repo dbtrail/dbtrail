@@ -133,6 +133,24 @@ Restart whichever long-running process you have (`stream`, `agent`,
 `bintrail-console watch`, a systemd unit, etc.) after replacing the binary —
 nothing hot-swaps.
 
+### Installed with install-server.sh
+
+Run the installer again, with the same variables as the first time:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo sh
+```
+
+It installs the newest `bintrail-console` package (the package restarts the
+services that were running) and keeps the history store, its data, its port
+and its passwords. When the installer pins a newer MySQL 8.4 for the history
+store, the same re-run downloads it beside the running one, moves
+`/opt/dbtrail-history/current` to it and restarts `dbtrail-history`, which
+upgrades the data in place within 8.4 LTS. It never moves it back to an older
+version, and never to 9.x. Copy `/var/lib/dbtrail-history` first if you want a
+way back. The details are in
+[install.md](./install.md#run-it-again-upgrade).
+
 ## 5. Building from source
 
 ```sh
