@@ -376,13 +376,13 @@ func TestRenderFix_hostileTableNames(t *testing.T) {
 
 // Everything right: nothing.
 func TestRenderFix_nothingToFix(t *testing.T) {
-	script, covers := renderFix(fixInput{Database: "d", Role: "r", Publication: "p", Version: 160000, Shape: pgcapture.PublicationShape{Exists: true}})
-	if script != "" || len(covers) != 0 {
-		t.Errorf("script %q covers %v", script, covers)
+	script, notes := rendered(fixInput{Database: "d", Role: "r", Publication: "p", Version: 160000, Shape: pgcapture.PublicationShape{Exists: true}})
+	if script != "" || notes != "" {
+		t.Errorf("script %q notes %q", script, notes)
 	}
 }
 
-// wal_level on one's own server: ALTER SYSTEM, and the restart as a comment
+// wal_level on one's own server: ALTER SYSTEM, and the restart as text
 // (it is an outage, on the server's machine).
 func TestRenderFix_walLevelSelfHosted(t *testing.T) {
 	in := fixInput{Database: "shop", Role: "r", Publication: "p", Version: 160000, Shape: pgcapture.PublicationShape{Exists: true},
@@ -404,7 +404,7 @@ func TestRenderFix_walLevelSelfHosted(t *testing.T) {
 
 // RDS and Aurora: the parameter group, with the name and the region read
 // from the endpoint when it is one, the version from the server; the
-// reboot as a comment.
+// reboot as text.
 func TestRenderFix_walLevelManaged(t *testing.T) {
 	base := fixInput{Database: "d", Role: "r", Publication: "p", Version: 160004, Shape: pgcapture.PublicationShape{Exists: true}, WalNotLogical: true}
 
