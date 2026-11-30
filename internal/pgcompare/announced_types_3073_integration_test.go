@@ -45,7 +45,7 @@ const (
 func tySeed() []string {
 	return []string{
 		`CREATE TABLE ` + tyVals + ` (id int PRIMARY KEY, s smallint, i int, b bigint, n numeric(12,2),
-			r real, f double precision, d date, e date, ts timestamp, tz timestamptz, t text, by bytea)`,
+			r real, f double precision, d date, e date, ts timestamp, tz timestamptz, t text, bin bytea)`,
 		// i sums past an integer, b past nothing; no s, i or b overflows its
 		// own type with the small literals the statements below add.
 		`INSERT INTO ` + tyVals + ` VALUES
@@ -89,7 +89,7 @@ func tySame() []tyList {
 			"sum(n) OVER (ORDER BY id)", "abs(i)", "abs(s)", "abs(n)",
 		}},
 		{"ORDER BY id", []string{
-			"id", "s", "i", "b", "n", "r", "f", "d", "ts", "tz", "t", "by",
+			"id", "s", "i", "b", "n", "r", "f", "d", "ts", "tz", "t", "bin",
 			"i + 1", "i - s", "s - s", "b + 1", "i + b", "-i", "n + 1", "n * 2", "f + 1", "f * r", "i + 1.5",
 			"d + 1", "d - 1", "id > 2", "t || 'x'", "coalesce(t, 'none')", "nullif(i, 10)",
 			"CASE WHEN id > 2 THEN i ELSE 0 END", "i::bigint", "s::int", "i::text", "n::int",
