@@ -2,6 +2,7 @@ package reconstruct
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -188,5 +189,41 @@ func TestCheckCaptureGapStatus_overwrittenLoss(t *testing.T) {
 			t.Errorf("allow: gap=%+v err=%v, want the first loss carried through", gap, err)
 		}
 		db.Close()
+	}
+}
+
+// An empty stream_state with a loss row: the MySQL stream writes the row
+// before it seeds a missing stream_state row, so a row alone is still a loss.
+// An empty stream_state with no row stays the file-mode "no loss" verdict.
+func TestCaptureGapStatus_emptyStreamStateWithLossRow(t *testing.T) {
+	since := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name    string
+		rows    *sqlmock.Rows
+		wantGap bool
+	}{
+		{"a loss row is a loss", lossRows([3]any{nil, since.Add(time.Hour), "first run"}), true},
+		{"no loss row is file mode", lossRows(), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatalf("sqlmock.New: %v", err)
+			}
+			defer db.Close()
+			mock.ExpectQuery("SELECT mode, binlog_file").WillReturnError(sql.ErrNoRows)
+			mock.ExpectQuery("FROM capture_losses").WillReturnRows(c.rows)
+			gap, err := CaptureGapStatus(context.Background(), db, since, until)
+			if err != nil {
+				t.Fatalf("CaptureGapStatus: %v", err)
+			}
+			if (gap != nil) != c.wantGap {
+				t.Fatalf("gap = %+v, want a gap: %v", gap, c.wantGap)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Errorf("expectations: %v", err)
+			}
+		})
 	}
 }
