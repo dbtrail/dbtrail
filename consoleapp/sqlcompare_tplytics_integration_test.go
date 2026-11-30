@@ -166,6 +166,29 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 				t.Errorf("%s: not MySQL's answer to the byte", r.id)
 			}
 		}
+		switch r.id {
+		case "Q01", "Q02", "Q06", "Q08", "Q09":
+			// Each averages a DECIMAL, which the copy's average of whole
+			// numbers would round (#3388): MySQL's, under the veto, as text
+			// and prepared.
+			if added != "veto" || !same {
+				t.Errorf("%s: answered under %q, the same as MySQL's: %v; want MySQL's answer under the veto", r.id, added, same)
+			}
+			prepared := strings.Replace(stmt, " BETWEEN 1 ", " BETWEEN ? ", 1)
+			if prepared == stmt {
+				t.Fatalf("%s: no BETWEEN 1 to prepare", r.id)
+			}
+			mark := heavyMark(t, port.srv, port.entID)
+			got := scaledAnswer(routedText, prepared, 1)
+			if added, want := mark(), scaledAnswer(liveText, prepared, 1); got != want || added == "heavy_on_copy" || added == "expensive_plan" {
+				t.Errorf("%s prepared, under %q:\n  routed %.1500s\n  live   %.1500s", r.id, added, got, want)
+			}
+		case "Q03":
+			// It averages whole numbers: the copy's, as before.
+			if added != "heavy_on_copy" || !sameValues {
+				t.Errorf("%s: answered under %q, MySQL's values: %v; want the copy's answer, with MySQL's values", r.id, added, sameValues)
+			}
+		}
 		if r.id == "Q13" && added == "veto" {
 			// Its divisions are the copy's; what keeps it on MySQL is that
 			// the copy cannot tell the fractional seconds MySQL declares a

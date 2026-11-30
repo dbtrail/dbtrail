@@ -195,3 +195,19 @@ func TestRouter_heavyOnCopy_notCarriedOver(t *testing.T) {
 		t.Errorf("after the statements the handler holds %+v, want nothing", h.heavy)
 	}
 }
+
+// The copy's average that refuses an argument that is not a whole number
+// hands the statement to MySQL under the veto, not as a fault of the copy,
+// after one try (#3388).
+func TestRouter_heavyOnCopy_avgNotWhole(t *testing.T) {
+	const stmt = "SELECT AVG(price) FROM t"
+	f := copyAnswer()
+	f.err = errors.New("Conversion Error: Could not convert string '" + sqlsandbox.AvgRefusal + "' to INT32")
+	run := runHeavy(t, stmt, false, heavyPlan(), f)
+	if run.err != nil || run.copyCalls != 1 || run.mysqlRan != 1 {
+		t.Errorf("err %v, copy %d, mysql %d; want MySQL's answer after one try", run.err, run.copyCalls, run.mysqlRan)
+	}
+	if len(run.observed) != 1 || run.observed[0] != "mysql/veto" || len(run.answered) != 1 || run.answered[0] != "mysql/veto" {
+		t.Errorf("observed %v, answered %v; want mysql/veto", run.observed, run.answered)
+	}
+}

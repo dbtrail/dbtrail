@@ -138,3 +138,51 @@ func TestAvgMacros_overflow_2920(t *testing.T) {
 		t.Errorf("8e33: %v, %v; want 8000000000000000000000000000000000.0000", got, err)
 	}
 }
+
+// #3388: an AVG of anything but a whole number is refused while the engine
+// prepares the statement, so with no row to average too, and never rounded.
+// BOOLEAN and the HUGEINT the engine sums whole numbers as are averaged.
+func TestAvgMacros_notWhole_3388(t *testing.T) {
+	f := newCopyFixture(t)
+	r := newTestRunner(t, testLimits())
+	run := func(stmt string) (Result, error) {
+		job := f.job(stmt)
+		job.Session = Session{MySQLClock: true}
+		return r.Run(context.Background(), job)
+	}
+	for _, stmt := range []string{
+		"SELECT _bintrail_avg(CAST(0.4 AS DECIMAL(10,2)))",
+		"SELECT _bintrail_avg_distinct(CAST(0.4 AS DECIMAL(10,2)))",
+		"SELECT _bintrail_avg(CAST(3 AS DECIMAL(10,0)))",
+		"SELECT _bintrail_avg(CAST(1 AS DOUBLE))",
+		"SELECT _bintrail_avg_distinct(CAST(1 AS FLOAT))",
+		"SELECT _bintrail_avg(status) FROM shop.orders",
+		"SELECT _bintrail_avg(DATE '2026-01-01')",
+		"SELECT _bintrail_avg_distinct(DATE '2026-01-01')",
+		"SELECT _bintrail_avg(id * 1.5) FROM shop.orders",
+		"SELECT _bintrail_avg(id / 2) FROM shop.orders",
+		"SELECT _bintrail_avg(CASE WHEN id > 1 THEN 0.5 END) FROM shop.orders",
+		"SELECT round(100 * _bintrail_avg(x), 2) FROM (SELECT sum(CAST(id AS DECIMAL(10,2))) AS x FROM shop.orders) b",
+		"SELECT id FROM shop.orders GROUP BY id HAVING _bintrail_avg(id * 0.5) > 1",
+		"SELECT _bintrail_avg(x) FROM (SELECT CAST(id AS DOUBLE) AS x FROM shop.orders) b WHERE false",
+		"SELECT _bintrail_avg(x) FROM (SELECT CAST(id AS DECIMAL(5,2)) AS x FROM shop.orders WHERE false) b",
+	} {
+		res, err := run(stmt)
+		if err == nil {
+			t.Errorf("%s: answered %v, want refused", stmt, res.Rows)
+		} else if !strings.Contains(err.Error(), AvgRefusal) {
+			t.Errorf("%s: refused with %v, want %q", stmt, err, AvgRefusal)
+		}
+	}
+	for _, c := range []struct{ stmt, want string }{
+		{"SELECT _bintrail_avg(id), _bintrail_avg(id * 2), _bintrail_avg(id > 1), _bintrail_avg_distinct(id > 1) FROM shop.orders", "[[1.5000 3.0000 0.5000 0.5000]]"},
+		{"SELECT _bintrail_avg(x), _bintrail_avg_distinct(n) FROM (SELECT sum(id) AS x, count(*) AS n FROM shop.orders GROUP BY id) b", "[[1.5000 1.0000]]"},
+	} {
+		res, err := run(c.stmt)
+		if err != nil {
+			t.Errorf("%s: %v", c.stmt, err)
+		} else if got := fmt.Sprint(res.Rows); got != c.want {
+			t.Errorf("%s = %s, want %s", c.stmt, got, c.want)
+		}
+	}
+}

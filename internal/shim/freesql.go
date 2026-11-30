@@ -1080,6 +1080,12 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		h.observeRoute(RouteRefused, RouteReasonCancelled)
 		return nil, h.freeSQLError(err)
 	}
+	if err != nil && strings.Contains(err.Error(), sqlsandbox.AvgRefusal) {
+		// The copy's average refused an argument that is not a whole number,
+		// in an expensive statement let past AvgVeto (#3388): the same veto
+		// as the cheap ones get, and no warning.
+		return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoAvgArgument)
+	}
 	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
 		// The copy's division refused a side that is not a whole number or
 		// a DECIMAL (a DOUBLE, text, a date), or a quotient past the digits

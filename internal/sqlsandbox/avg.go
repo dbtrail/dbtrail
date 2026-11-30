@@ -1,5 +1,10 @@
 package sqlsandbox
 
+// AvgRefusal is avgMacros' refusal of an argument that is not a whole number.
+// The routing port reads it to tell that refusal from a fault of the copy, and
+// sends the statement to MySQL under AVG's veto.
+const AvgRefusal = "the copy cannot average this as MySQL does: the argument of an AVG is not a whole number"
+
 // avgMacros are MySQL's AVG of whole numbers for the copy (#2920), the
 // routing port's spelling of AVG(x) and AVG(DISTINCT x)
 // (readrouter.CopyOptions.MySQLAvg). DuckDB's avg is a DOUBLE: AVG of 1, 2
@@ -25,18 +30,29 @@ package sqlsandbox
 // either in fewer than about 10^15 rows.
 //
 // What they are given is the router's to decide (readrouter.AvgVeto): a bare
-// whole-number column. Over anything else the cast would round a fraction
-// away. Installed with nowMacros, for a client that writes MySQL
+// whole-number column. An expensive statement is let past that (heavy.go in
+// readrouter), so the argument's type is also read here, in the engine
+// (_bintrail_avg_whole): over anything but a whole number or a BOOLEAN (a
+// DECIMAL, whatever its scale, a DOUBLE, text, a date) the cast to HUGEINT
+// would round a fraction away, or fail, and the statement fails with
+// AvgRefusal instead, while the engine prepares it, before any row (#3388).
+// That happens there because the check is the second argument of a round(),
+// as in divMacros; what it adds to the sum is zero. It comes before the cast,
+// which the engine binds after it. Installed with nowMacros, for a client that writes MySQL
 // (Session.MySQLClock); TEMP, as they are. A macro takes no DISTINCT, so
 // AVG(DISTINCT x) has one of its own.
-const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(s, n) AS (
+var avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_of(s, n) AS (
   CASE WHEN n = 0 THEN NULL
   ELSE CAST(sign(s) * ((abs(s) * 20000 + n) // (2 * n)) AS DECIMAL(38,0)) * CAST(0.0001 AS DECIMAL(4,4))
   END
 );
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_whole(x) AS (
+  CAST(round(CAST(0 AS DECIMAL(1,0)), CASE WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'BOOLEAN') THEN 0
+    ELSE CAST('` + AvgRefusal + `' AS INTEGER) END) AS HUGEINT) + CAST(x AS HUGEINT)
+);
 CREATE OR REPLACE TEMP MACRO _bintrail_avg(x) AS (
-  _bintrail_avg_of(sum(CAST(x AS HUGEINT)), count(x))
+  _bintrail_avg_of(sum(_bintrail_avg_whole(x)), count(x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_distinct(x) AS (
-  _bintrail_avg_of(sum(DISTINCT CAST(x AS HUGEINT)), count(DISTINCT x))
+  _bintrail_avg_of(sum(DISTINCT _bintrail_avg_whole(x)), count(DISTINCT x))
 );`

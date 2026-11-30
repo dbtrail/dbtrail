@@ -1036,8 +1036,8 @@ The decision, in order, for every statement:
    arithmetic on an `UNSIGNED` column, a `FLOAT` or `DOUBLE` printed with
    fixed decimals, a date function. Such an answer can differ from MySQL's:
    other decimals for a `/` the port does not write as the copy's division
-   (above) or an `AVG`, another type for a column (a date
-   where MySQL answers a number, a `DOUBLE` where it answers a `DECIMAL`), text
+   (above) or an `AVG` of whole numbers in arithmetic or under another call,
+   another type for a column (a date where MySQL answers a number, a `DOUBLE` where it answers a `DECIMAL`), text
    sorted or compared by bytes instead of the column's collation (and, under
    `LIMIT`, other rows), a `LIKE` that tells letter case apart, rows that tie
    in another order, a `CONCAT` that skips a `NULL`, a `SUBSTRING`, `LEFT` or
@@ -1055,8 +1055,12 @@ The decision, in order, for every statement:
    system schemas, `WITH RECURSIVE`, JSON, `MATCH`, `REGEXP`, `SOUNDS LIKE`,
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
-   functions the copy is not sent as its own. So are the copy's refusals of
-   what it would read: a star or a `NATURAL JOIN` over a table whose columns
+   functions the copy is not sent as its own. So is an `AVG` of anything
+   but a whole number (a `DECIMAL`, a `DOUBLE`, text, a date, or an
+   expression of one, such as `AVG(price * qty)`), anywhere in the statement:
+   the copy refuses it before it reads a row, since its average would round
+   each value to a whole number, and MySQL answers, counted as `veto`
+   (#3388). So are the copy's refusals of what it would read: a star or a `NATURAL JOIN` over a table whose columns
    differ, a name it holds otherwise, a table that differs from another only
    by letter case. A statement the copy fails on still goes to MySQL, and
    the client never sees the copy's error. A prepared statement is left out
