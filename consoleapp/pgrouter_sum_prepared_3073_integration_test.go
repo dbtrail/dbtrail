@@ -15,11 +15,11 @@ import (
 	"github.com/dbtrail/dbtrail/internal/pgshim"
 )
 
-// A prepared statement with a sum and a declared argument stays the copy's,
-// announced with PostgreSQL's type in its Describe and its Execute, with the
-// same cell in text and in binary. The casts on sums are written after the
-// check that a portal reads as its statement (copyText) and must not change
-// who answers.
+// A prepared statement with a sum and a declared argument is announced with
+// PostgreSQL's type in its Describe and its Execute, with the same cell in
+// text and in binary. The casts on sums are written after the check that a
+// portal reads as its statement (copyText) and must not change who answers:
+// the copy, or the source where that check refuses the copy (sourced).
 func TestIntegrationPGRouterSumPrepared3073(t *testing.T) {
 	const (
 		table      = "pgsumprep_t"
@@ -104,17 +104,24 @@ func TestIntegrationPGRouterSumPrepared3073(t *testing.T) {
 		}
 		return strings.Join(out, "; ")
 	}
+	// sourced: the source answers, and the copy refuses it first. With a
+	// small number written in for $1, #3219 writes sum(qty + 5) for the
+	// copy as a sum of integers, a macro the statement as screened,
+	// sum(qty + $1), does not hold, and the port does not run on the copy a
+	// text other than the one it chose the copy for (copyText). The client
+	// still gets PostgreSQL's type and cell.
 	for _, tc := range []struct {
 		name, stmt string
 		oid        uint32
 		arg        string
 		announced  uint32
+		sourced    bool
 	}{
-		{"argument outside the sum", "SELECT sum(qty) AS s FROM " + table + " WHERE id < $1", int8OID, "9", int8OID},
-		{"argument in a CASE's condition", "SELECT sum(CASE WHEN qty > $1 THEN 1 ELSE 0 END) AS s FROM " + table, int4OID, "2", int8OID},
-		{"argument in the value, a bigint", "SELECT sum(qty + $1) AS s FROM " + table, int8OID, "5", numericOID},
-		{"argument in the value, a numeric", "SELECT sum(qty + $1) AS s FROM " + table, numericOID, "5", numericOID},
-		{"a large bigint argument", "SELECT sum(qty + $1) AS s FROM " + table, int8OID, "900000000000000000", numericOID},
+		{"argument outside the sum", "SELECT sum(qty) AS s FROM " + table + " WHERE id < $1", int8OID, "9", int8OID, false},
+		{"argument in a CASE's condition", "SELECT sum(CASE WHEN qty > $1 THEN 1 ELSE 0 END) AS s FROM " + table, int4OID, "2", int8OID, false},
+		{"argument in the value, a bigint", "SELECT sum(qty + $1) AS s FROM " + table, int8OID, "5", numericOID, true},
+		{"argument in the value, a numeric", "SELECT sum(qty + $1) AS s FROM " + table, numericOID, "5", numericOID, true},
+		{"a large bigint argument", "SELECT sum(qty + $1) AS s FROM " + table, int8OID, "900000000000000000", numericOID, false},
 	} {
 		want := run(source, tc.stmt, tc.oid, tc.arg)
 		if !strings.HasPrefix(want, fmt.Sprintf("described %d;", tc.announced)) {
@@ -126,6 +133,12 @@ func TestIntegrationPGRouterSumPrepared3073(t *testing.T) {
 		after := reasons()
 		if got != want {
 			t.Errorf("%s: the port: %s; PostgreSQL: %s", tc.name, got, want)
+		}
+		if tc.sourced {
+			if after[pgshim.ReasonCopyRefused] <= before[pgshim.ReasonCopyRefused] {
+				t.Errorf("%s: want the copy to refuse it and the source to answer; reasons went from %v to %v", tc.name, before, after)
+			}
+			continue
 		}
 		// Every statement of the exchange counted as the copy's, and none
 		// under a reason the source answers for.
