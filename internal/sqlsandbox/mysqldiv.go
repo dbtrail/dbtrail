@@ -50,8 +50,8 @@ package sqlsandbox
 // prepares the statement (k / 0, a 0 written) would come out a BIGINT
 // through round(). A NULL side is NULL.
 //
-// Installed with avgMacros, for a client that writes MySQL
-// (Session.MySQLClock); TEMP, as they are.
+// Installed for a client that writes MySQL (Session.MySQLClock) and a
+// statement that calls one, or one of avgMacros; TEMP, as they are.
 // DivisionRefusal starts every refusal of divMacros; the routing port reads
 // it to tell the copy's refusal of a division from any other, and sends the
 // statement to MySQL under the division's veto. DivisionRefusalApprox is the
