@@ -16,8 +16,11 @@ package sqlsandbox
 // It prints the quotient rounded half away from zero to the dividend's scale
 // plus 4 (2 / 3 is 0.6667, 1.25 / 3 is 0.416667, 2.000000 / 3 is
 // 0.6666666667), and uses that printed value to group, sort, partition and
-// remove duplicates by, and the inner one everywhere else: in arithmetic,
-// a comparison, SUM, ROUND, and what a derived table hands on.
+// remove duplicates by. MySQL 8.0, 8.4 and MariaDB compute with the inner
+// one everywhere else (arithmetic, a comparison, SUM, ROUND); MySQL 9.7
+// computes with the printed one, so the router writes these only where the
+// two agree, or differ by the last decimal alone (readrouter's
+// divisioncopy.go).
 //
 //   - _bintrail_div(n, d) is the inner quotient, a DECIMAL(38, f) with f
 //     MySQL's inner decimals: 2 / 3 is 0.666666666, -2 / 3 -0.666666666.
@@ -30,8 +33,8 @@ package sqlsandbox
 //     to 4, which is never more than the printed ones).
 //
 // The router (readrouter's division rewrite) decides which one a division
-// is given by where it stands, and the copy then writes the same text as
-// MySQL wherever it is printed or rounded.
+// is given by where it stands: the printed one where MySQL prints, groups or
+// sorts, ROUND's, and the inner one for a quotient compared on its own.
 //
 // Each side must be a whole number or a DECIMAL. What else a side is (a
 // DOUBLE, a FLOAT, text, a date) is told from its type in the engine, so a

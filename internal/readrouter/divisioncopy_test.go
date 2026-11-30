@@ -6,15 +6,15 @@ import (
 )
 
 // wrapDivisions writes each division it can read as one of the copy's
-// macros, chosen by where the quotient stands (measured on MySQL 8.0.46):
-// printed as a whole select-list column, or grouped or sorted by, it is
-// MySQL's printed quotient (_bintrail_div_shown); the whole first argument
-// of ROUND with a whole number of decimals written is ROUND's
-// (_bintrail_div_round); in arithmetic, a comparison, SUM, MIN, MAX, ABS,
-// COALESCE, IFNULL, NULLIF, GREATEST or LEAST, or a select-list column of a
-// subquery, it is MySQL's inner quotient (_bintrail_div). Every other
-// division is left as written, and the routing port keeps the statement on
-// MySQL for it (VetoOpts).
+// macros, chosen by where the quotient stands (measured on MySQL 8.0.46,
+// 8.4.13 and 9.7.4): printed as a whole column of the outer select list, or
+// grouped or sorted by, it is MySQL's printed quotient (_bintrail_div_shown);
+// the whole first argument of ROUND with 0 to 4 decimals written is ROUND's
+// (_bintrail_div_round); compared on its own, the inner quotient
+// (_bintrail_div). In arithmetic, under another call or as a subquery's
+// column MySQL 9 computes with the printed quotient and MySQL 8 with the
+// inner one: left as written, and the routing port keeps the statement on
+// MySQL for it (VetoOpts), as for every other division it does not write.
 func TestWrapDivisions(t *testing.T) {
 	cases := []struct{ in, want, why string }{
 		// Printed.
@@ -50,15 +50,17 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT ROUND(1.0 * l / o, 2) FROM (SELECT SUM(x) AS l, COUNT(*) AS o FROM t) b",
 			"SELECT _bintrail_div_round(1.0 * l, o, 2) FROM (SELECT SUM(x) AS l, COUNT(*) AS o FROM t) b", "Q13's: a derived table's columns"},
 		{"SELECT a FROM t ORDER BY ROUND(k / 7, 2)", "SELECT a FROM t ORDER BY _bintrail_div_round(k, 7, 2)", "ROUND in ORDER BY"},
-		{"SELECT ROUND(k / 7 * 100, 2) FROM t", "SELECT ROUND(_bintrail_div(k, 7) * 100, 2) FROM t", "ROUND of arithmetic: the inner one (and RoundVeto's to decide)"},
+		{"SELECT ROUND(k / 7 * 100, 2) FROM t", "", "ROUND of arithmetic"},
 
-		// The inner quotient.
-		{"SELECT k / 7 * 100 FROM t", "SELECT _bintrail_div(k, 7) * 100 FROM t", "arithmetic"},
-		{"SELECT 1 - k / 7 FROM t", "SELECT 1 - _bintrail_div(k, 7) FROM t", "a minus before: binary"},
-		{"SELECT a - -k / 7 FROM t", "SELECT a - _bintrail_div(-k, 7) FROM t", "a binary and a unary minus"},
+		// In arithmetic: 1 / 7 * 100 is 14.2857 on MySQL 8 and 14.2900 on
+		// MySQL 9.
+		{"SELECT k / 7 * 100 FROM t", "", "arithmetic"},
+		{"SELECT 1 - k / 7 FROM t", "", "a minus before: binary"},
+		{"SELECT a - -k / 7 FROM t", "", "a binary and a unary minus"},
+		{"SELECT -(k / 7) FROM t", "", "a sign before a group"},
 		{"SELECT a * -k / 7 FROM t", "SELECT _bintrail_div_shown(a * -k, 7) FROM t", "a product with a sign"},
-		{"SELECT k / 7 / 3 FROM t", "SELECT _bintrail_div(_bintrail_div(k, 7), 3) FROM t", "a quotient divided again: left to right, the outer one inner too"},
-		{"SELECT k / (a / b) FROM t", "SELECT _bintrail_div_shown(k, (_bintrail_div(a, b))) FROM t", "a quotient divisor: printed by the dividend's scale, inner decimals from both"},
+		{"SELECT k / 7 / 3 FROM t", "", "a quotient divided again: left to right"},
+		{"SELECT k / (a / b) FROM t", "SELECT _bintrail_div_shown(k, (a / b)) FROM t", "a quotient divisor: left as written, which keeps the statement on MySQL"},
 		{"SELECT CASE WHEN a THEN 1 ELSE 2 END, k / 7 FROM t", "SELECT CASE WHEN a THEN 1 ELSE 2 END, _bintrail_div_shown(k, 7) FROM t", "a CASE column before"},
 		{"SELECT DISTINCT SUM(k / 3) FROM t GROUP BY a", "", "an inner quotient under a DISTINCT"},
 		{"SELECT a FROM t WHERE a IN (1, k / 7)", "SELECT a FROM t WHERE a IN (1, _bintrail_div(k, 7))", "an IN list"},
@@ -70,13 +72,14 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT a FROM t WHERE k / 3 IN (1, 2)", "SELECT a FROM t WHERE _bintrail_div(k, 3) IN (1, 2)", "IN"},
 		{"SELECT a, SUM(k) FROM t GROUP BY a HAVING SUM(k) / COUNT(*) > 2", "SELECT a, SUM(k) FROM t GROUP BY a HAVING _bintrail_div(SUM(k), COUNT(*)) > 2", "HAVING"},
 		{"SELECT CASE WHEN k / 3 > 1 THEN 1 ELSE 0 END FROM t", "SELECT CASE WHEN _bintrail_div(k, 3) > 1 THEN 1 ELSE 0 END FROM t", "a CASE's condition"},
-		{"SELECT SUM(k / 3), MAX(k / 3), ABS(k / 3) FROM t", "SELECT SUM(_bintrail_div(k, 3)), MAX(_bintrail_div(k, 3)), ABS(_bintrail_div(k, 3)) FROM t", "SUM, MAX, ABS"},
-		{"SELECT COALESCE(k / 3, 0), IFNULL(k / 3, 0), NULLIF(k / 3, 0) FROM t", "SELECT COALESCE(_bintrail_div(k, 3), 0), IFNULL(_bintrail_div(k, 3), 0), NULLIF(_bintrail_div(k, 3), 0) FROM t", "COALESCE, IFNULL, NULLIF"},
-		{"SELECT q FROM (SELECT k / 7 AS q FROM t) d", "SELECT q FROM (SELECT _bintrail_div(k, 7) AS q FROM t) d", "a derived table hands on the inner one"},
-		{"SELECT a, (SELECT k / 7 FROM u LIMIT 1) FROM t", "SELECT a, (SELECT _bintrail_div(k, 7) FROM u LIMIT 1) FROM t", "a scalar subquery hands on the inner one"},
-		{"WITH c AS (SELECT k / 7 AS q FROM t) SELECT q FROM c", "WITH c AS (SELECT _bintrail_div(k, 7) AS q FROM t) SELECT q FROM c", "a WITH hands on the inner one"},
+		{"SELECT SUM(k / 3), MAX(k / 3), ABS(k / 3) FROM t", "", "SUM, MAX, ABS: MySQL 9 sums the printed quotients"},
+		{"SELECT COALESCE(k / 3, 0), IFNULL(k / 3, 0), NULLIF(k / 3, 0) FROM t", "", "COALESCE, IFNULL, NULLIF"},
+		{"SELECT q FROM (SELECT k / 7 AS q FROM t) d", "", "a derived table: the inner one on MySQL 8, the printed one on MySQL 9"},
+		{"SELECT a, (SELECT k / 7 FROM u LIMIT 1) FROM t", "", "a scalar subquery"},
+		{"WITH c AS (SELECT k / 7 AS q FROM t) SELECT q FROM c", "", "a WITH"},
 		{"SELECT a, k / 7 AS q FROM t HAVING q > 0.5", "SELECT a, _bintrail_div(k, 7) AS q FROM t HAVING q > 0.5", "HAVING its alias compares the inner one"},
-		{"SELECT a FROM t ORDER BY k / 7 * 2", "SELECT a FROM t ORDER BY _bintrail_div(k, 7) * 2", "sorted by arithmetic: the inner one, ties aside"},
+		{"SELECT a FROM t ORDER BY k / 7 * 2", "", "sorted by arithmetic"},
+		{"SELECT a FROM t WHERE k / 3 * 100 > 50", "", "compared after arithmetic: the two values part by more than the last decimal"},
 
 		// Left as written.
 		{"SELECT FLOOR(k / 7), CEIL(k / 3), CEILING(k / 3) FROM t", "", "FLOOR and CEIL of a quotient are a BIGINT on MySQL"},
@@ -120,8 +123,8 @@ func TestWrapDivisions(t *testing.T) {
 		{"SELECT ROUND(k / 7, 5) FROM t", "", "ROUND past 4 decimals: MySQL stops at the printed ones, MariaDB does not"},
 		{"SELECT ROUND(k / 7, 04) FROM t", "SELECT _bintrail_div_round(k, 7, 4) FROM t", "ROUND to 4, written with a zero"},
 		{"SELECT ROUND(k / 7, a) FROM t", "", "ROUND to a column's decimals"},
-		{"SELECT ROUND(k / 7 / 3, 6) FROM t", "SELECT ROUND(_bintrail_div(k, 7) / 3, 6) FROM t", "ROUND of a quotient of a quotient past 4 decimals: the outer one left"},
-		{"SELECT ROUND(k / 7 / 3, 2) FROM t", "SELECT _bintrail_div_round(_bintrail_div(k, 7), 3, 2) FROM t", "ROUND of a quotient of a quotient to 4 decimals or fewer"},
+		{"SELECT ROUND(k / 7 / 3, 6) FROM t", "", "ROUND of a quotient of a quotient"},
+		{"SELECT ROUND(k / 7 / 3, 2) FROM t", "", "ROUND of a quotient of a quotient, 2 decimals"},
 		{"SELECT k / 7 FROM t WHERE x = INTERVAL 1 DAY / 2", "SELECT _bintrail_div_shown(k, 7) FROM t WHERE x = INTERVAL 1 DAY / 2", "INTERVAL: that one left"},
 	}
 	for _, c := range cases {

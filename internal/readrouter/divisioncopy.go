@@ -9,46 +9,48 @@ import (
 // The routing port's division (CopyOptions.MySQLDivision): each n / d the
 // rewrite can read is written as one of the copy's macros (sqlsandbox's
 // divMacros), which divide as MySQL does, a DECIMAL, where the copy's own /
-// is a DOUBLE. Which macro is chosen by where the quotient stands, because
-// MySQL itself uses two values of it (measured on MySQL 8.0.46): the inner
-// quotient, cut toward zero at 9 or 18 decimals (2 / 3 is 0.666666666), in
-// arithmetic, a comparison, SUM, ROUND, and what a derived table, a WITH or
-// a subquery hands on; and the printed one, rounded half away from zero to
-// the dividend's scale plus div_precision_increment (0.6667), which it also
-// groups, sorts, partitions, joins and removes duplicates by.
+// is a DOUBLE. MySQL holds two values of a quotient (measured on MySQL
+// 8.0.46, 8.4.13 and 9.7.4, MariaDB 11.4): the printed one, rounded half away
+// from zero to the dividend's scale plus div_precision_increment (2 / 3 is
+// 0.6667), which every version prints and groups, sorts, partitions, joins
+// and removes duplicates by; and the inner one, cut toward zero at 9 or 18
+// decimals (0.666666666), which MySQL 8.0, MySQL 8.4 and MariaDB compute
+// with (in arithmetic, a comparison, SUM, ROUND, what a derived table hands
+// on), where MySQL 9.7 computes with the printed one: 1 / 7 * 100 is 14.2857
+// on MySQL 8 and 14.2900 on MySQL 9. So the copy answers a division only
+// where every version answers alike, or differs by the last decimal alone:
 //
 //   - _bintrail_div_shown(n, d), the printed quotient: a whole column of the
 //     outermost select list, a whole GROUP BY or ORDER BY item;
 //   - _bintrail_div_round(n, d, k): ROUND(n / d, k), the division its whole
 //     first argument and k a whole number from 0 to 4 written in the
-//     statement (none is 0), which MySQL and MariaDB round from the inner
-//     quotient to k decimals;
-//   - _bintrail_div(n, d), the inner quotient: in arithmetic; compared in
-//     WHERE, HAVING or a CASE's WHEN; an argument of SUM, MIN, MAX, ABS,
-//     COALESCE, IFNULL, NULLIF, GREATEST or LEAST; a whole column of a
-//     subquery's select list.
+//     statement (none is 0): MySQL 8 and MariaDB round the inner quotient to
+//     k, MySQL 9 the printed one, which differs at the last decimal only,
+//     where the inner quotient lies within half a printed unit of a half;
+//   - _bintrail_div(n, d), the inner quotient, compared on its own in
+//     WHERE, HAVING, a CASE's WHEN, an IN list or BETWEEN (and a printed
+//     column whose alias HAVING compares): a comparison MySQL 9 decides by
+//     the last decimal alone can fall the other way.
 //
 // n is the product to the left of the slash, as MySQL binds * / and %
-// left to right (a * b / c is (a * b) / c, a / b / c is (a / b) / c), with
-// its signs; d the one term to its right. A printed quotient whose dividend
-// holds another division is not the printed one (its scale on the copy is
-// the inner decimals): it is the inner one where that is allowed, and left
-// as written in GROUP BY.
+// left to right (a * b / c is (a * b) / c), with its signs; d the one term
+// to its right.
 //
 // Left as written, which keeps the statement on MySQL (VetoOpts), unless it
-// is expensive (heavy.go): a division the text does not delimit with
+// is expensive (heavy.go): a quotient in arithmetic (k / 7 * 100, a / b / c),
+// under any call but ROUND (SUM, COALESCE, FLOOR and CEIL, which are a
+// BIGINT on MySQL, CONCAT and the other text functions), or a column of a
+// subquery, a derived table or a WITH, where the versions' two values part
+// by more than a last decimal; a division the text does not delimit with
 // certainty (a placeholder, a string, NULL, TRUE or FALSE written as a side,
 // DIV or MOD beside it, ^ or COLLATE after it, a CASE right before it, a
-// number with a signed exponent anywhere in the statement); one under FLOOR,
-// CEIL or CEILING (a BIGINT on MySQL), under a function that turns it into
-// text (CONCAT, CAST, LENGTH, ...), or any other function; a CASE's or an
-// IF's value; LIMIT; a join's ON, COUNT(DISTINCT) and PARTITION BY, which
-// use the printed value where the macro would not; and an inner quotient in
-// a select-list column of a statement that removes duplicates (DISTINCT, a
+// number with a signed exponent anywhere in the statement); a CASE's or an
+// IF's value; LIMIT; a join's ON, COUNT(DISTINCT) and PARTITION BY; ROUND
+// past 4 decimals (MySQL stops at the printed ones, MariaDB does not); and
+// an inner quotient in a statement that removes duplicates (DISTINCT, a
 // UNION, INTERSECT or EXCEPT, PARTITION BY) or that groups by a position or
-// by the alias of a column with a division in it, which MySQL does by the
-// printed value. The division inside FROM_UNIXTIME's argument is
-// UnixTimeVeto's and stays as it is.
+// by the alias of a column with a division in it. The division inside
+// FROM_UNIXTIME's argument is UnixTimeVeto's and stays as it is.
 //
 // The macros refuse, while the copy prepares the statement, a side that is
 // not a whole number or a DECIMAL (a DOUBLE, a FLOAT, text, a date): MySQL's
@@ -129,10 +131,6 @@ var leftBoundaryWords = wordSet("select", "distinct", "distinctrow", "all", "whe
 // BOOLEAN there), or a keyword.
 var notSideWords = wordSet("null", "true", "false", "unknown", "default", "interval", "case", "not", "binary",
 	"exists", "select", "row", "array", "div", "mod", "collate", "and", "or", "xor", "is", "in", "like")
-
-// divInnerCalls are the calls whose argument may be the inner quotient: each
-// answers a number from it the copy computes as MySQL does.
-var divInnerCalls = wordSet("sum", "min", "max", "abs", "coalesce", "ifnull", "nullif", "greatest", "least")
 
 // selectModifiers may stand between SELECT and the first column.
 var selectModifiers = wordSet("distinct", "distinctrow", "all", "sql_no_cache", "sql_cache", "sql_calc_found_rows",
@@ -660,28 +658,24 @@ func divPlace(bl string, p *divPlan, leftSlash bool) {
 			return
 		}
 		name := divCallName(bl, open)
+		if !bare {
+			// In arithmetic, or under a call: MySQL 9 computes with the
+			// printed quotient, MySQL 8 and MariaDB with the inner one.
+			return
+		}
 		if compared {
-			// x IN (a / b > 1, ...) and the like: a value compared.
+			// x IN (a / b > 1, ...) and the like: a quotient compared.
 			p.kind, p.cond = divInner, true
 			return
 		}
 		switch {
-		case name == "round":
-			if c != '(' || !bare {
-				// ROUND of arithmetic: RoundVeto's to decide.
-				if c == '(' {
-					p.kind = divInner
-				}
-				return
-			}
+		case name == "round" && c == '(':
 			divRoundCall(bl, p, open, rb, leftSlash)
-		case divInnerCalls[name]:
-			p.kind = divInner
 		case name == "" && strings.EqualFold(divWordBeforeParen(bl, open), "in"):
 			p.kind, p.cond = divInner, true
 		}
 	case c == '=' || c == '<' || c == '>':
-		if clause, _ := divClauseOf(bl, s); clause != "on" && clause != "limit" && clause != "" && clause != "partition" && clause != "values" && clause != "set" {
+		if clause, _ := divClauseOf(bl, s); bare && clause != "on" && clause != "limit" && clause != "" && clause != "partition" && clause != "values" && clause != "set" {
 			p.kind, p.cond = divInner, true
 		}
 	case wordByte(c):
@@ -697,7 +691,7 @@ func divPlace(bl string, p *divPlan, leftSlash bool) {
 			clause, _ := divClauseOf(bl, s)
 			divInClause(bl, p, clause, k, s, e, bare, leftSlash, compared)
 		case lw == "where" || lw == "having" || lw == "when" || lw == "and" || lw == "or" || lw == "xor" || lw == "not" || lw == "between":
-			if clause, _ := divClauseOf(bl, s); clause != "on" && clause != "" && clause != "limit" {
+			if clause, _ := divClauseOf(bl, s); bare && clause != "on" && clause != "" && clause != "limit" {
 				p.kind, p.cond = divInner, true
 			}
 		}
@@ -715,6 +709,11 @@ func divWordBeforeParen(bl string, open int) string {
 // select list, a GROUP BY or an ORDER BY: bl[s:e] the column's expression
 // around the division, bare when it is the division alone.
 func divInClause(bl string, p *divPlan, clause string, at, s, e int, bare, leftSlash, compared bool) {
+	if !bare || leftSlash {
+		// In arithmetic, or over a quotient: MySQL 9 computes with the
+		// printed quotient, MySQL 8 and MariaDB with the inner one.
+		return
+	}
 	if compared {
 		if clause == "select" || clause == "order" {
 			p.kind, p.cond = divInner, true
@@ -724,28 +723,16 @@ func divInClause(bl string, p *divPlan, clause string, at, s, e int, bare, leftS
 	switch clause {
 	case "select":
 		alias, ok := divSelectItemEnd(bl, e)
-		if !ok {
+		if !ok || divDepth(bl, at) != 0 {
+			// A subquery's column: what it hands on is the inner quotient
+			// on MySQL 8 and MariaDB, the printed one on MySQL 9.
 			return
 		}
-		p.inSelect, p.alias = true, alias
-		if bare && !leftSlash && divDepth(bl, at) == 0 {
-			p.kind = divShown
-			return
-		}
-		p.kind = divInner
-	case "group":
-		if bare && !leftSlash && divListItemEnd(bl, e) {
+		p.inSelect, p.alias, p.kind = true, alias, divShown
+	case "group", "order":
+		if divListItemEnd(bl, e) {
 			p.kind = divShown
 		}
-	case "order":
-		if !divListItemEnd(bl, e) {
-			return
-		}
-		if bare && !leftSlash {
-			p.kind = divShown
-			return
-		}
-		p.kind = divInner
 	}
 }
 
@@ -796,6 +783,11 @@ func divListItemEnd(bl string, e int) bool {
 // divRoundCall decides a division that is the whole first argument of the
 // ROUND call whose parenthesis is at open, rb right after it.
 func divRoundCall(bl string, p *divPlan, open, rb int, leftSlash bool) {
+	if leftSlash {
+		// ROUND(a / b / c, k): the dividend is a quotient, computed with as
+		// MySQL 9 and MySQL 8 do not agree.
+		return
+	}
 	k, end := "0", rb
 	switch {
 	case rb < len(bl) && bl[rb] == ')':

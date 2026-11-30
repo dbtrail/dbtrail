@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math/big"
 	"net"
 	"slices"
 	"strings"
@@ -22,12 +21,13 @@ import (
 
 // Under routing, a division of whole numbers and DECIMALs is answered by the
 // copy as MySQL divides it: a DECIMAL, with MySQL's text where MySQL prints
-// it or rounds it (k / 7 is 0.1429, ROUND(dc / 3, 1) 0.5), and MySQL's inner
-// quotient where it computes with it (k / 7 * 100 is 14.285714200 on the copy
-// and 14.2857 on MySQL: the same number to MySQL's last decimal). A divisor
-// of zero is NULL, typed as the quotient. What the rewrite does not read, and
-// a side that is a DOUBLE, stay on MySQL; an expensive statement sent as
-// text with a DOUBLE side is answered by the copy's own /, as before.
+// it, groups or sorts by it, or rounds it (k / 7 is 0.1429, ROUND(dc / 3, 1)
+// 0.5), and compared as MySQL compares it. A divisor of zero is NULL, typed
+// as the quotient. A quotient in arithmetic or under SUM stays on MySQL
+// (MySQL 9 computes with the printed quotient, MySQL 8 with the inner one),
+// and so do what the rewrite does not read and a side that is a DOUBLE; an
+// expensive statement sent as text with a DOUBLE side is answered by the
+// copy's own /, as before.
 func TestIntegrationSQLCompareDivisionOnCopy(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	divisionOnCopy(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
@@ -135,52 +135,6 @@ func createAndSnapshot(t *testing.T, src *sql.DB, tables []struct {
 	return out
 }
 
-// samePrinted reports whether got and want, two scaledAnswer texts, are the
-// same rows with each number the same to want's last decimal: got may carry
-// more decimals, which rounded half away from zero at want's give want. The
-// column types must be the same type names; their scales are not compared.
-func samePrinted(got, want string) bool {
-	strip := func(s string) (string, []string) {
-		head := typesLeftOut.FindString(s)
-		names := strings.Fields(strings.Trim(head, "[]"))
-		for i, n := range names {
-			names[i], _, _ = strings.Cut(n, "/")
-		}
-		var cells []string
-		for _, row := range strings.Split(strings.TrimSpace(strings.TrimPrefix(s, head)), ") (") {
-			cells = append(cells, strings.Split(strings.Trim(row, "()"), ", ")...)
-		}
-		return strings.Join(names, " "), cells
-	}
-	gh, gc := strip(got)
-	wh, wc := strip(want)
-	if gh != wh || len(gc) != len(wc) {
-		return false
-	}
-	for i := range wc {
-		g, w := strings.Trim(gc[i], " ()"), strings.Trim(wc[i], " ()")
-		if g == w {
-			continue
-		}
-		gr, ok1 := new(big.Rat).SetString(g)
-		wr, ok2 := new(big.Rat).SetString(w)
-		if !ok1 || !ok2 {
-			return false
-		}
-		dec := 0
-		if _, frac, ok := strings.Cut(w, "."); ok {
-			dec = len(frac)
-		}
-		// Half a unit of want's last decimal.
-		half := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Mul(big.NewInt(2), new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(dec)), nil)))
-		diff := new(big.Rat).Sub(gr, wr)
-		if diff.Abs(diff).Cmp(half) > 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	var version string
 	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
@@ -208,8 +162,7 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	port := newDivRoutedPort(t, srcName, sourceDSN, tables)
 
 	// who: "copy" asserts the copy answered with MySQL's text and types;
-	// "printed" that it answered with the same numbers to MySQL's last
-	// decimal (an inner quotient prints more); "live" that MySQL answered,
+	// "live" that MySQL answered,
 	// unless the statement was expensive and let past its veto
 	// (heavy_on_copy, logged); "" asserts the answer only.
 	cases := []struct {
@@ -232,8 +185,9 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{stmt: "SELECT side, k / 3 FROM ev WHERE k IS NOT NULL ORDER BY k / 3 DESC, k", who: "copy", why: "in ORDER BY"},
 		{stmt: "SELECT MIN(side), g / 3 AS q, COUNT(*) FROM ev GROUP BY q ORDER BY q", who: "copy", why: "GROUP BY its alias"},
 		{stmt: "SELECT DISTINCT side, k / 7 FROM ev WHERE k IS NOT NULL ORDER BY 2", who: "copy", why: "DISTINCT"},
-		{stmt: "SELECT side, k / 7 * 100, 1 - k / 7, k / 7 / 3 FROM ev ORDER BY k", who: "printed", why: "the inner quotient in arithmetic"},
-		{stmt: "SELECT MIN(side), SUM(k / 3), MAX(dc / 7) FROM ev", who: "printed", why: "SUM and MAX of a quotient"},
+		{stmt: "SELECT side, k / 7 * 100, 1 - k / 7, k / 7 / 3 FROM ev ORDER BY k", who: "live", why: "a quotient in arithmetic: MySQL 9 computes with the printed quotient, MySQL 8 with the inner one"},
+		{stmt: "SELECT MIN(side), SUM(k / 3), MAX(dc / 7) FROM ev", who: "live", why: "SUM and MAX of a quotient"},
+		{stmt: "SELECT side, q FROM (SELECT side, k / 7 AS q FROM ev) d ORDER BY q, side", who: "live", why: "a derived table's quotient"},
 
 		{stmt: "SELECT side, FLOOR(k / 7), CEIL(k / 3) FROM ev ORDER BY k", who: "live", why: "FLOOR and CEIL: a BIGINT on MySQL"},
 		{stmt: "SELECT side, CONCAT(k / 7) FROM ev ORDER BY k", who: "live", why: "the quotient as text"},
@@ -255,21 +209,11 @@ func divisionOnCopy(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		t.Logf("routed %-90.500s %s (%s)", got, c.stmt, added)
 		t.Logf("live   %-90.500s", want)
 		who := c.who
-		if who == "printed" {
-			who = "copy"
-		}
 		if strings.HasPrefix(got, "ERROR ") || (who != "" && !strings.Contains(got, "("+who+",")) {
 			t.Errorf("routed %q (%s):\n  got  %s\n  want it answered by %s (%s)", c.stmt, c.why, got, who, added)
 			continue
 		}
-		same := strings.ReplaceAll(got, "(copy,", "(live,")
-		if c.who == "printed" {
-			if !samePrinted(same, want) {
-				t.Errorf("routed %q (%s):\n  got  %s\n  want %s to its last decimal", c.stmt, c.why, got, want)
-			}
-			continue
-		}
-		if same != want {
+		if same := strings.ReplaceAll(got, "(copy,", "(live,"); same != want {
 			t.Errorf("routed %q (%s):\n  got  %s\n  want %s, the source's own answer", c.stmt, c.why, got, want)
 		}
 	}
