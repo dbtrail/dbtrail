@@ -206,6 +206,9 @@ func TestAvgMacros_refused_3388(t *testing.T) {
 		{"SELECT _bintrail_avg(CAST(0.1 AS DECIMAL(20,15)))", AvgRefusalDigits},
 		{"SELECT _bintrail_avg(x) FROM (SELECT CAST(id AS DECIMAL(38,20)) AS x FROM shop.orders) b WHERE false", AvgRefusalDigits},
 		{"SELECT _bintrail_avg(CAST(90000000000000000000000000000000.00 AS DECIMAL(38,2)))", AvgRefusalDigits},
+		{"SELECT _bintrail_avg_distinct(CAST(0.1 AS DECIMAL(12,5)))", avgRefusalCut},
+		{"SELECT _bintrail_avg_distinct(CAST(0.1 AS DECIMAL(20,14)))", avgRefusalCut},
+		{"SELECT _bintrail_avg_distinct(CAST(0.1 AS DECIMAL(20,15)))", AvgRefusalDigits},
 		{"SELECT _bintrail_avg_int(CAST(0.4 AS DECIMAL(10,2)))", avgRefusalType},
 		{"SELECT _bintrail_avg_int_distinct(CAST(1 AS FLOAT))", avgRefusalType},
 		{"SELECT _bintrail_avg_int(id / 2) FROM shop.orders WHERE false", avgRefusalType},
@@ -222,6 +225,7 @@ func TestAvgMacros_refused_3388(t *testing.T) {
 	for _, c := range []struct{ stmt, want string }{
 		{"SELECT _bintrail_avg(id), _bintrail_avg_int(id * 2), _bintrail_avg(id > 1), _bintrail_avg_int_distinct(id > 1) FROM shop.orders", "[[1.5000 3.0000 0.5000 0.5000]]"},
 		{"SELECT _bintrail_avg(x), _bintrail_avg_int_distinct(n) FROM (SELECT sum(id) AS x, count(*) AS n FROM shop.orders GROUP BY id) b", "[[1.5000 1.0000]]"},
+		{"SELECT _bintrail_avg_distinct(x * 1.0000), _bintrail_avg_distinct(x * 1.000000) FROM (SELECT id AS x FROM shop.orders) b", "[[1.50000000 1.5000000000]]"},
 		{"SELECT id, round(100 * _bintrail_avg(id * 0.25), 2) FROM shop.orders GROUP BY id HAVING _bintrail_avg(id * 0.5) > 0.5 ORDER BY _bintrail_avg(id * 1.5)", "[[2 50.00]]"},
 	} {
 		res, err := run(c.stmt)

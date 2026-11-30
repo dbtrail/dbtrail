@@ -7,6 +7,7 @@ package sqlsandbox
 const (
 	AvgRefusal       = "the copy cannot average this as MySQL does"
 	avgRefusalType   = AvgRefusal + ": its argument is of a type the copy does not average"
+	avgRefusalCut    = AvgRefusal + ": MySQL 8 and MySQL 9 print an AVG(DISTINCT) of 5 or 14 decimals otherwise"
 	AvgRefusalDigits = AvgRefusal + ": the argument of an AVG has more than 14 decimals, or its sum more than 33 digits"
 )
 
@@ -26,7 +27,9 @@ const (
 //     (2 * |U| * 10^4 + n) // (2 * n), with the sum's sign. MySQL works a
 //     quotient out to 9 decimals or a multiple of it and cuts it there
 //     (mysqldiv.go), so at k = 5 and k = 14, where it prints all of those,
-//     the quotient is cut and not rounded: n is then left out of the sum;
+//     the quotient is cut and not rounded: n is then left out of the sum.
+//     MySQL 9.7 rounds an AVG(DISTINCT) there, so that one is refused
+//     (avgRefusalCut);
 //   - that whole number times 10^-(k+4), a DECIMAL(38, k+4): MySQL's type and
 //     scale under div_precision_increment 4, the only value the routing port
 //     lets reach the copy.
@@ -69,12 +72,19 @@ const avgMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_check(x) AS (
     CASE WHEN CAST(regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) AS INTEGER) <= 14 THEN 0 ELSE CAST('` + AvgRefusalDigits + `' AS INTEGER) END
   ELSE CAST('` + avgRefusalType + `' AS INTEGER) END
 );
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_check_distinct(x) AS (
+  CASE WHEN typeof(x) LIKE 'DECIMAL(%' AND regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) IN ('5', '14') THEN CAST('` + avgRefusalCut + `' AS INTEGER)
+  ELSE _bintrail_avg_check(x) END
+);
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_check_int(x) AS (
   CASE WHEN typeof(x) IN (` + avgWholeTypes + `) THEN 0
   ELSE CAST('` + avgRefusalType + `' AS INTEGER) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg(x) AS (
   CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check(x)) = 0 THEN x END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg_distinct(x) AS (
+  CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check_distinct(x)) = 0 THEN x END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_arg_int(x) AS (
   CASE WHEN x IS NULL THEN NULL WHEN round(CAST(0 AS DECIMAL(1,0)), _bintrail_avg_check_int(x)) = 0 THEN x END
@@ -98,7 +108,7 @@ CREATE OR REPLACE TEMP MACRO _bintrail_avg(x) AS (
   _bintrail_avg_of(count(_bintrail_avg_arg(x)), sum(x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_distinct(x) AS (
-  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg(x)), sum(DISTINCT x))
+  _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x)), sum(DISTINCT x))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_int(x) AS (
   _bintrail_avg_of(count(_bintrail_avg_arg_int(x)), sum(x))
