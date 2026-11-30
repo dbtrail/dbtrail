@@ -45,70 +45,70 @@ func TestCaptureGapStatus_recordedLosses(t *testing.T) {
 		{
 			// (a) a second loss overwrote the register after the window; the
 			// first loss is inside it and only its row is left.
-			name: "an earlier loss the register no longer names still refuses",
+			name:     "an earlier loss the register no longer names still refuses",
 			register: day(20), regDetail: "second",
-			losses: lossRows([3]any{day(2), day(3), "first"}, [3]any{day(19), day(20), "second"}),
+			losses:  lossRows([3]any{day(2), day(3), "first"}, [3]any{day(19), day(20), "second"}),
 			wantGap: true, wantFrom: day(2), wantAt: day(3), wantN: 1,
 			wantText: []string{"first", "between 2026-06-03T00:00:00Z and 2026-06-04T00:00:00Z"},
 		},
 		{
 			// (c) noticed after the window ended, lost inside it: the
 			// register's moment is after until, the row's start is not.
-			name: "a loss detected after the window, lost inside it, refuses",
+			name:     "a loss detected after the window, lost inside it, refuses",
 			register: day(15), regDetail: "late",
-			losses: lossRows([3]any{day(5), day(15), "late"}),
+			losses:  lossRows([3]any{day(5), day(15), "late"}),
 			wantGap: true, wantFrom: day(5), wantAt: day(15), wantN: 1,
 			wantText: []string{"late"},
 		},
 		{
 			// (b) a PostgreSQL retry moved the register forward past the
 			// window; the row kept its start and only grew its end.
-			name: "a retried loss whose register moved past the window still refuses",
+			name:     "a retried loss whose register moved past the window still refuses",
 			register: day(30), regDetail: "slot lost",
-			losses: lossRows([3]any{day(4), day(30), "slot lost"}),
+			losses:  lossRows([3]any{day(4), day(30), "slot lost"}),
 			wantGap: true, wantFrom: day(4), wantAt: day(30), wantN: 1,
 		},
 		{
-			name: "a loss with no known start reaches back over the window",
-			losses: lossRows([3]any{nil, day(12), "first run"}),
+			name:    "a loss with no known start reaches back over the window",
+			losses:  lossRows([3]any{nil, day(12), "first run"}),
 			wantGap: true, wantAt: day(12), wantN: 1,
 			wantText: []string{"at some point before 2026-06-13T00:00:00Z"},
 		},
 		{
-			name: "two losses inside the window are both named",
+			name:     "two losses inside the window are both named",
 			register: day(6), regDetail: "two",
-			losses: lossRows([3]any{day(1), day(2), "one"}, [3]any{day(5), day(6), "two"}),
+			losses:  lossRows([3]any{day(1), day(2), "one"}, [3]any{day(5), day(6), "two"}),
 			wantGap: true, wantFrom: day(1), wantAt: day(6), wantN: 2,
 			wantText: []string{"2 recorded capture losses", "one; two"},
 		},
 		{
-			name: "a loss that starts after the window is out of scope",
+			name:   "a loss that starts after the window is out of scope",
 			losses: lossRows([3]any{until.Add(time.Second), day(12), "later"}),
 		},
 		{
-			name: "a loss detected exactly at since is out of scope (since is exclusive)",
+			name:   "a loss detected exactly at since is out of scope (since is exclusive)",
 			losses: lossRows([3]any{since.Add(-time.Hour), since, "before"}),
 		},
 		{
-			name: "an empty table and no register is clean",
+			name:   "an empty table and no register is clean",
 			losses: lossRows(),
 		},
 		{
-			name: "a missing table falls back to the register, inside the window",
+			name:     "a missing table falls back to the register, inside the window",
 			register: day(3), regDetail: "legacy stamp",
 			lossesErr: errNoLossesTable,
-			wantGap: true, wantFrom: day(3), wantAt: day(3), wantN: 1,
+			wantGap:   true, wantFrom: day(3), wantAt: day(3), wantN: 1,
 			wantText: []string{"at 2026-06-04T00:00:00Z"},
 		},
 		{
-			name: "a missing table falls back to the register, outside the window",
+			name:     "a missing table falls back to the register, outside the window",
 			register: day(-1), regDetail: "legacy stamp",
 			lossesErr: errNoLossesTable,
 		},
 		{
-			name: "a failed read of the table is an error, never a clean verdict",
+			name:      "a failed read of the table is an error, never a clean verdict",
 			lossesErr: errors.New("connection reset"),
-			wantErr: true,
+			wantErr:   true,
 		},
 	}
 	for _, c := range cases {
