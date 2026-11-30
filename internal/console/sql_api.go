@@ -753,9 +753,6 @@ func sqlSourceReadRefusal(ctx context.Context, in views.Input, schema string, re
 	read := in
 	read.OnlyViews = keys
 	behind := read.SelectedBaselines()
-	if len(behind) != len(keys) {
-		return prefix + "the copy could not say which tables it reads"
-	}
 	tables := make([]sqlsandbox.TableRef, 0, len(behind))
 	for _, b := range behind {
 		tables = append(tables, sqlsandbox.TableRef{Schema: b.Schema, Name: b.Table})
