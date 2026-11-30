@@ -203,10 +203,12 @@ func TestIntegrationCopyDialectHistory(t *testing.T) {
 		q(cn, "SELECT o_id::INT FROM "+srcName+".orders")
 	}
 	// The controls.
-	if got, _ := q("copy-only", "SELECT table_name, row_after::VARCHAR AS img FROM events"); !strings.Contains(got, "hidden-one") {
+	// The port seeds the source's schema as the one in use, so a bare
+	// events there is the captured table, and the history is main.events.
+	q("copy-only", "SELECT kind::VARCHAR FROM events")
+	if got, _ := q("copy-only", "SELECT table_name, row_after::VARCHAR AS img FROM main.events"); !strings.Contains(got, "hidden-one") {
 		t.Fatalf("the copy's history holds no row image of secret (%q): nothing here could leak", got)
 	}
-	q("copy-only", "SELECT table_name, row_after::VARCHAR AS img FROM main.events")
 	if got, added := q("routed-db", "SELECT o_id::INT AS o FROM "+srcName+".orders"); got != "1|;" || !strings.Contains(added, "copy_dialect") {
 		t.Errorf("a readable table in the copy's SQL, routed: %q counted %q, want the copy's 1 counted copy_dialect", got, added)
 	}
