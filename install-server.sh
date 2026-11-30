@@ -254,6 +254,10 @@ main() {
   # ── 3. the packages this needs from the system ────────────────────────
   step "Installing what DBTrail needs from $( [ "$ID" = debian ] && printf Debian || printf Ubuntu)"
   export DEBIAN_FRONTEND=noninteractive
+  # Where /etc/mysql/my.cnf points before any package is installed: it is put
+  # back if a package moves it (keep_mysql_config, after the last one).
+  MYCNF_BEFORE=""
+  [ -e "$R/etc/mysql/my.cnf" ] && MYCNF_BEFORE=$(readlink -f "$R/etc/mysql/my.cnf")
   logged apt-get update -q || die "apt-get update failed."
   pkgs="ca-certificates xz-utils libnuma1"
   if [ -z "$BYO" ] && [ -z "$existing" ] || [ -f "$HS_STATE" ]; then
@@ -261,7 +265,12 @@ main() {
   fi
   if [ "$FOR" = mysql ]; then
     if installable libglib2.0-0t64; then pkgs="$pkgs libglib2.0-0t64"; else pkgs="$pkgs libglib2.0-0"; fi
-    pkgs="$pkgs libatomic1 libpcre2-8-0 zstd libmariadb3"
+    # mydumper 1.0.3-1 carries its MySQL client library inside. libmariadb3
+    # is never installed: it brings mariadb-common, which moves
+    # /etc/mysql/my.cnf to MariaDB's file, and a MySQL already on this
+    # machine then starts without its own configuration.
+    pkgs="$pkgs libatomic1 libpcre2-8-0 zstd"
+    if installable libpcre3; then pkgs="$pkgs libpcre3"; fi
   fi
   # shellcheck disable=SC2086
   logged apt-get install -y -q --no-install-recommends $pkgs || die "installing $pkgs failed."
@@ -304,6 +313,8 @@ main() {
   if [ "$FOR" = mysql ]; then
     mydumper_install
   fi
+
+  keep_mysql_config
 
   # ── 7. start ──────────────────────────────────────────────────────────
   step "Starting DBTrail"
@@ -547,12 +558,20 @@ history_store() {
     logged systemctl enable dbtrail-history.service || true
     if [ -n "$moved" ] || [ -n "$unit_changed" ] || [ -n "$cnf_changed" ]; then
       logged systemctl restart dbtrail-history.service || die "the dbtrail-history service did not start again: journalctl -u dbtrail-history -n 50"
-      [ -n "$moved" ] && note "moved from version $prev to $target"
+      if [ -n "$moved" ] && [ -n "$prev" ]; then
+        note "moved from version $prev to $target"
+      elif [ -n "$moved" ]; then
+        note "its programs were missing, and were downloaded again"
+      fi
     else
       logged systemctl start dbtrail-history.service || die "the dbtrail-history service did not start: journalctl -u dbtrail-history -n 50"
     fi
     hs_wait || die "the history store did not answer within 3 minutes: journalctl -u dbtrail-history -n 50"
-    if [ -n "$moved" ]; then rm -rf "${HS_OPT:?}/$prev"; fi
+    # The programs of the version it ran before, if there were any (a folder
+    # removed by hand leaves no previous version to remove).
+    if [ -n "$moved" ] && [ -n "$prev" ] && [ "$prev" != "$target" ] && [ -d "$HS_OPT/$prev" ]; then
+      rm -rf "${HS_OPT:?}/$prev"
+    fi
     { say "version=$target"; say "port=$port"; } > "$HS_STATE"
     # The settings file lost its line (a purge of the package, an edit):
     # DBTrail's account gets a new password and the line is written again.
@@ -565,6 +584,23 @@ history_store() {
       note "DBTrail's password on it was generated again, as $ENVF had none"
     fi
     note "already set up: version $target on 127.0.0.1:$port, history kept"
+  fi
+}
+
+# keep_mysql_config puts /etc/mysql/my.cnf back where it pointed before this
+# installer ran, if a package it installed moved it: the configuration of a
+# MySQL this machine already runs is never changed.
+keep_mysql_config() {
+  [ -n "$MYCNF_BEFORE" ] || return 0
+  now=$(readlink -f "$R/etc/mysql/my.cnf" 2>/dev/null || true)
+  [ "$now" = "$MYCNF_BEFORE" ] && return 0
+  printf '\n/etc/mysql/my.cnf pointed at %s and now at %s\n' "$MYCNF_BEFORE" "$now" >> "$LOG"
+  logged update-alternatives --set my.cnf "${MYCNF_BEFORE#"$R"}" \
+    || die "a package changed another program's configuration on this machine, and it could not be put back. The details are in $LOG."
+  if [ "$FOR" = postgres ]; then
+    warn "a package changed another program's configuration on this machine; it was put back as it was (details in $LOG)."
+  else
+    warn "a package moved /etc/mysql/my.cnf to $now; it points at $MYCNF_BEFORE again, as before this installer ran."
   fi
 }
 

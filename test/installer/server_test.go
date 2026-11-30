@@ -35,6 +35,8 @@ exec /bin/uname "$@"
 `,
 	"apt-get": `#!/bin/sh
 echo "apt-get $*" >> "$STUB_LOG"
+# A package that moves /etc/mysql/my.cnf, as mariadb-common does.
+[ -n "$STUB_MOVE_MYCNF" ] && [ "$1" = install ] && [ -L "$DBTRAIL_ROOT/etc/mysql/my.cnf" ] && ln -sfn "$DBTRAIL_ROOT/etc/mysql/mariadb.cnf" "$DBTRAIL_ROOT/etc/mysql/my.cnf"
 for a in "$@"; do last=$a; done
 case "$last" in
   *bintrail-console_*.deb)
@@ -54,6 +56,11 @@ case "$1 $2" in
   "policy "*t64) echo "$2:"; echo "  Installed: (none)"; [ -n "$STUB_T64" ] && echo "  Candidate: 0.3.113-6" || echo "  Candidate: (none)" ;;
   "policy "*) echo "$2:"; echo "  Installed: (none)"; echo "  Candidate: 1.0" ;;
 esac
+exit 0
+`,
+	"update-alternatives": `#!/bin/sh
+echo "update-alternatives $*" >> "$STUB_LOG"
+[ "$1" = --set ] && ln -sfn "$DBTRAIL_ROOT$3" "$DBTRAIL_ROOT/etc/mysql/my.cnf"
 exit 0
 `,
 	"dpkg": `#!/bin/sh
@@ -864,5 +871,67 @@ func TestREADME_showsBothWaysInEachDoor(t *testing.T) {
 		if !strings.Contains(my, want) {
 			t.Errorf("the MySQL door has no %q", want)
 		}
+	}
+}
+
+// A MySQL already on the machine keeps its configuration: no package that
+// moves /etc/mysql/my.cnf is installed (libmariadb3 brings mariadb-common,
+// which does, and mydumper 1.0.3-1 does not need it), and if a package moves
+// it anyway it is put back where it pointed.
+func TestServerInstaller_aMySQLHereKeepsItsConfiguration(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t))
+	for _, line := range strings.Split(r.calls, "\n") {
+		if strings.HasPrefix(line, "apt-get install") && regexp.MustCompile(`(?i)mariadb|mysql|percona`).MatchString(line) {
+			t.Errorf("a package of a MySQL or MariaDB is installed: %s", line)
+		}
+	}
+	for _, env := range [][]string{nil, {"DBTRAIL_FOR=postgres"}} {
+		root := newServerRoot(t)
+		putFile(t, filepath.Join(root, "etc/mysql/mysql.cnf"), "[mysqld]\nbind-address=127.0.0.1\n")
+		putFile(t, filepath.Join(root, "etc/mysql/mariadb.cnf"), "[mysqld]\n")
+		if err := os.Symlink(filepath.Join(root, "etc/mysql/mysql.cnf"), filepath.Join(root, "etc/mysql/my.cnf")); err != nil {
+			t.Fatal(err)
+		}
+		r := mustInstall(t, root, append(env, "STUB_MOVE_MYCNF=1")...)
+		if got, _ := filepath.EvalSymlinks(filepath.Join(root, "etc/mysql/my.cnf")); got != filepath.Join(root, "etc/mysql/mysql.cnf") {
+			t.Errorf("%v: /etc/mysql/my.cnf points at %s after the install, not back at mysql.cnf", env, got)
+		}
+		if !strings.Contains(r.calls, "update-alternatives --set my.cnf /etc/mysql/mysql.cnf") {
+			t.Errorf("%v: it was not put back:\n%s", env, r.calls)
+		}
+		if !strings.Contains(r.out, "put back") && !strings.Contains(r.out, "as before this installer ran") {
+			t.Errorf("%v: putting it back is not said:\n%s", env, r.out)
+		}
+		if len(env) > 0 {
+			for _, line := range strings.Split(r.out, "\n") {
+				if otherDatabaseRE.MatchString(strings.ReplaceAll(line, root, "")) {
+					t.Errorf("the PostgreSQL path names another database: %q", line)
+				}
+			}
+		}
+	}
+}
+
+// Programs removed by hand (the first removal block of docs/install.md) are
+// downloaded again on the next run, and the folder they go in is not then
+// deleted as "the previous version".
+func TestServerInstaller_programsRemovedByHandComeBack(t *testing.T) {
+	root := newServerRoot(t)
+	mustInstall(t, root)
+	if err := os.RemoveAll(filepath.Join(root, "opt/dbtrail-history")); err != nil {
+		t.Fatal(err)
+	}
+	r := mustInstall(t, root)
+	if !r.exists("opt/dbtrail-history/8.4.9/bin/mysqld") {
+		t.Fatalf("the programs are not there after the re-run:\n%s", r.out)
+	}
+	if got, _ := os.Readlink(filepath.Join(root, "opt/dbtrail-history/current")); got != "8.4.9" {
+		t.Errorf("current is %q", got)
+	}
+	if strings.Contains(r.out, "moved from version  to") || !strings.Contains(r.out, "its programs were missing, and were downloaded again") {
+		t.Errorf("the re-run does not say what it did:\n%s", r.out)
+	}
+	if strings.Contains(r.calls, "--initialize") {
+		t.Errorf("the history was initialised again")
 	}
 }
