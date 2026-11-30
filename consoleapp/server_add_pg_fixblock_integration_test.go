@@ -38,8 +38,11 @@ import (
 // generated column. No name of the database is run by the shell, whatever is
 // in it.
 func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
-	t.Run("bash", func(t *testing.T) { testServerAddPostgresFixBlock(t, "bash", "bash --norc --noprofile -i") })
-	t.Run("zsh", func(t *testing.T) { testServerAddPostgresFixBlock(t, "zsh", "zsh -f -i") })
+	t.Run("bash", func(t *testing.T) { testServerAddPostgresFixBlock(t, "bash", "bash --norc --noprofile -i", false) })
+	t.Run("zsh", func(t *testing.T) { testServerAddPostgresFixBlock(t, "zsh", "zsh -f -i", false) })
+	// A publication that is there, publishes inserts alone, and holds tables
+	// of every kind with a fix.
+	t.Run("existing_publication", func(t *testing.T) { testServerAddPostgresFixBlock(t, "bash", "bash --norc --noprofile -i", true) })
 }
 
 // pasteIn runs block as if pasted in shell on a terminal of its own, as a
@@ -54,7 +57,7 @@ func pasteIn(ctx context.Context, shell, block string, env []string) ([]byte, er
 	return run.CombinedOutput()
 }
 
-func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string) {
+func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string, existing bool) {
 	if runtime.GOOS != "linux" {
 		t.Skip("script(1) is called as Linux has it")
 	}
@@ -152,6 +155,19 @@ func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string) {
 		}
 	}
 
+	if existing {
+		list := []string{`"Orders"`, `"order ""items"" it's"`, "ev", "t21"}
+		if pg18 {
+			list = append(list, "gen_sto")
+		}
+		for _, h := range hostile {
+			if !strings.ContainsAny(h, "!\n") {
+				list = append(list, qi(h))
+			}
+		}
+		exec1(`CREATE PUBLICATION "` + pub + `" FOR TABLE "` + sales + `".` + strings.Join(list, `, "`+sales+`".`) + ` WITH (publish = 'insert')`)
+	}
+
 	// What the add could change on the source, read as the superuser.
 	snapshot := func() string {
 		t.Helper()
@@ -226,8 +242,12 @@ func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string) {
 			t.Errorf("a shell comment in the block: %s", l)
 		}
 	}
+	made := `CREATE PUBLICATION "fx Pub" FOR TABLE`
+	if existing {
+		made = `ALTER PUBLICATION "fx Pub" SET (publish = 'insert, update, delete, truncate');`
+	}
 	for _, w := range []string{
-		`CREATE PUBLICATION "fx Pub" FOR TABLE`,
+		made,
 		`GRANT USAGE ON SCHEMA "fx Other" TO "fx_cap";`,
 		`ALTER TABLE "fx Other"."ev 2026" REPLICA IDENTITY FULL;`,
 		`ALTER TABLE "fx Sales"."order ""items"" it's" REPLICA IDENTITY FULL;`,
@@ -279,7 +299,7 @@ func testServerAddPostgresFixBlock(t *testing.T, shellName, shell string) {
 	// CI has not: there it skips.
 	t.Run("wal_level_off", func(t *testing.T) {
 		walDSN, restart := os.Getenv("BINTRAIL_TEST_PG_WAL_DSN"), os.Getenv("BINTRAIL_TEST_PG_WAL_RESTART")
-		if shellName != "bash" {
+		if shellName != "bash" || existing {
 			t.Skip("the restart is tried once")
 		}
 		if walDSN == "" || restart == "" {
