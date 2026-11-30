@@ -201,6 +201,11 @@ main() {
     [ -n "$MYD_SHA" ] || die "there is no mydumper build for ${VERSION_CODENAME:-this system} on $ARCH, which the first copy of a MySQL needs, so nothing was installed. The Docker installation carries one: $START_PAGE"
   fi
   command -v curl >/dev/null 2>&1 || die "curl is needed to download DBTrail."
+  # Something else on 8090 (DBTrail in Docker, say) would answer the check
+  # below for a service that could not start.
+  if ! systemctl is-active --quiet bintrail-console.service 2>/dev/null && port_in_use 8090; then
+    die "port 8090 is already in use on this machine (DBTrail in Docker, or another program), and the web interface needs it. Nothing was installed. Stop what holds it, then re-run."
+  fi
   install -d -m 0755 "$R/var/log"
   [ -e "$LOG" ] || install -m 0600 /dev/null "$LOG"
   chmod 0600 "$LOG"

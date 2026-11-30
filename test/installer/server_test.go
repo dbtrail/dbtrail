@@ -56,6 +56,7 @@ exit 0
 `,
 	"systemctl": `#!/bin/sh
 echo "systemctl $*" >> "$STUB_LOG"
+[ "$1" = is-active ] && { [ -n "$STUB_ACTIVE" ]; exit $?; }
 exit 0
 `,
 	"getent": `#!/bin/sh
@@ -753,6 +754,7 @@ func TestServerInstaller_refusals(t *testing.T) {
 		{"another architecture", nil, []string{"STUB_ARCH=riscv64"}, "this one is riscv64"},
 		{"wrong FOR", nil, []string{"DBTRAIL_FOR=oracle"}, `DBTRAIL_FOR is "oracle"`},
 		{"two-line DSN", nil, []string{"INDEX_DSN=a\nb"}, "more than one line"},
+		{"8090 taken by another program", nil, []string{"SS_PORTS=8090"}, "port 8090 is already in use on this machine"},
 		{"no mydumper for this system", nil, []string{"STUB_ARCH=aarch64"}, "no mydumper build for jammy on arm64, which the first copy of a MySQL needs, so nothing was installed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -770,6 +772,8 @@ func TestServerInstaller_refusals(t *testing.T) {
 			}
 		})
 	}
+	// 8090 held by bintrail-console itself, on a re-run, is no refusal.
+	mustInstall(t, newServerRoot(t), "SS_PORTS=8090", "STUB_ACTIVE=1")
 	// An installation for PostgreSQL servers needs no mydumper, so the same
 	// machine takes it.
 	mustInstall(t, newServerRoot(t), "STUB_ARCH=aarch64", "STUB_SHA_HS="+pinned(t, "HS_SHA_ARM64"), "DBTRAIL_FOR=postgres")
