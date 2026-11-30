@@ -491,6 +491,10 @@ type routeOps struct {
 	// one is answered by the copy even where it may answer otherwise than
 	// MySQL (heavy.go).
 	text bool
+	// runCopyAsWritten, when set, is runCopy for a statement written in the
+	// copy's SQL (#3377, copyDialectUnplanned): the client's text as
+	// written, run as on a connection to the copy alone.
+	runCopyAsWritten func(reason string, unchangedWithin time.Duration) (*mysql.Result, error)
 }
 
 // readWriteRefused is why a read-only port refuses a statement that would
@@ -524,17 +528,17 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		// A prepared statement's EXECUTE written out as text
 		// (HandleStmtExecute) is answered in the binary protocol: not text.
 		text: !h.buffered,
+		// Written in the copy's SQL (#3377): run as a connection to the
+		// copy alone runs it, with none of the translations from MySQL's
+		// SQL (copyAlone in runFreeSQLRouted).
+		runCopyAsWritten: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
+			return h.runFreeSQLRouted(currentDB, qstr, nil, false, false, toFile, false, reason, unchangedWithin)
+		},
 		forward: func(reason RouteReason, detail string) (*mysql.Result, error) {
 			return h.forward(ctx, qstr, reason, detail)
 		},
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
-			if h.heavy.dialect != "" {
-				// Written in the copy's SQL (#3377): run as a connection to
-				// the copy alone runs it, with none of the translations
-				// from MySQL's SQL (copyAlone in runFreeSQLRouted).
-				return h.runFreeSQLRouted(currentDB, qstr, nil, false, false, toFile, false, reason, unchangedWithin)
-			}
 			text, err := copyText(qstr, h.copyOpts())
 			if err != nil {
 				return nil, err
@@ -842,6 +846,18 @@ func clientProbe(stmt string, err error) bool {
 func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.Result, error) {
 	if err := h.readOnlyRefusal(qstr); err != nil {
 		return nil, err
+	}
+	// A statement in the copy's SQL runs as written (#3377). Chosen here,
+	// before the observers below wrap runCopy, so its answer is counted as
+	// every other answer of the copy's.
+	if asWritten := ops.runCopyAsWritten; asWritten != nil {
+		runCopy := ops.runCopy
+		ops.runCopy = func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
+			if h.heavy.dialect != "" {
+				return asWritten(reason, unchangedWithin)
+			}
+			return runCopy(reason, unchangedWithin)
+		}
 	}
 	if answered := h.routerCfg.Answered; answered != nil {
 		forward, runCopy := ops.forward, ops.runCopy
