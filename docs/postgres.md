@@ -133,7 +133,7 @@ note that says why, when putting it at `FULL` could stop your application's
 `UPDATE` and `DELETE` or change what another reader receives: a table another
 publication has, one published with a column list or a row filter, a generated
 column on PostgreSQL 18, a `DEFERRABLE` primary key, table inheritance, a
-partitioned table with no primary key or with a foreign or unlogged partition,
+partitioned table with no primary key or with an unlogged partition,
 one `--schemas` takes in part, and a name that cannot be pasted. Tables created
 later, unlogged ones and those of extensions are not in the publication. A
 logical slot of the database that does not use `pgoutput` gets a note. The fixes the checks print are unchanged.

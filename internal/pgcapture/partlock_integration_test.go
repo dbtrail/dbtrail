@@ -37,7 +37,7 @@ func TestPartitionCatalogReadsTakeNoLock_Integration(t *testing.T) {
 	drop := func() {
 		bg := context.Background()
 		_, _ = conn.Exec(bg, "DROP PUBLICATION IF EXISTS "+pub)
-		_, _ = conn.Exec(bg, "DROP TABLE IF EXISTS partlock_t")
+		_, _ = conn.Exec(bg, "DROP TABLE IF EXISTS partlock_t, partlock_u")
 	}
 	drop()
 	exec := func(c *pgx.Conn, q string) {
@@ -52,13 +52,15 @@ func TestPartitionCatalogReadsTakeNoLock_Integration(t *testing.T) {
 	exec(conn, "ALTER TABLE partlock_t REPLICA IDENTITY FULL")
 	exec(conn, "ALTER TABLE partlock_t_2 REPLICA IDENTITY FULL")
 	exec(conn, "CREATE PUBLICATION "+pub+" FOR TABLE partlock_t WITH (publish_via_partition_root = true)")
+	exec(conn, "CREATE TABLE partlock_u (id int PRIMARY KEY) PARTITION BY RANGE (id)")
+	exec(conn, "CREATE TABLE partlock_u_1 PARTITION OF partlock_u FOR VALUES FROM (0) TO (1000)")
 	var oid uint32
 	if err := conn.QueryRow(ctx, "SELECT 'partlock_t'::regclass::oid").Scan(&oid); err != nil {
 		t.Fatal(err)
 	}
 
 	exec(locker, "BEGIN")
-	exec(locker, "LOCK TABLE partlock_t_1 IN ACCESS EXCLUSIVE MODE")
+	exec(locker, "LOCK TABLE partlock_t_1, partlock_u_1 IN ACCESS EXCLUSIVE MODE")
 	// Registered after drop's own cleanup would run: the lock must go first.
 	t.Cleanup(drop)
 	t.Cleanup(func() { _, _ = locker.Exec(context.Background(), "ROLLBACK") })
@@ -130,6 +132,9 @@ func TestPartitionCatalogReadsTakeNoLock_Integration(t *testing.T) {
 		}
 		seen := 0
 		for _, f := range tables {
+			if f.RootTable == "partlock_u" && f.LeftOut == "" {
+				seen++ // in no publication: every reason was asked of it
+			}
 			if f.RootTable == "partlock_t" {
 				seen++
 				if f.LeftOut == "" {
@@ -137,8 +142,8 @@ func TestPartitionCatalogReadsTakeNoLock_Integration(t *testing.T) {
 				}
 			}
 		}
-		if seen != 3 {
-			t.Errorf("%d of the tree's 3 tables read", seen)
+		if seen != 5 {
+			t.Errorf("%d of the trees' 5 tables read as they are", seen)
 		}
 	}
 

@@ -361,9 +361,10 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		if !errors.Is(err, errNotAdded) || block != "" || !strings.Contains(text, `Decide about: "public"."ev".`) {
 			t.Errorf("--schemas archivo: %v, block %q", err, block)
 		}
-		e.in.Schemas = "public"
+		// "other" too, so that only the publication of that schema leaves insch out.
+		e.in.Schemas = "public,other"
 		text, block = e.mustBlock()
-		for _, w := range []string{"--schemas takes part of its partition tree", "foreign or unlogged", "another publication has it", "do not use pgoutput: fx_other_plugin", "do not run it until you decide"} {
+		for _, w := range []string{"--schemas takes part of its partition tree", "partitions is unlogged", "another publication has it", "do not use pgoutput: fx_other_plugin", "do not run it until you decide"} {
 			if !strings.Contains(text, w) {
 				t.Errorf("lacks %q", w)
 			}
@@ -377,6 +378,14 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		}
 		e.app()
 		e.mustAdd()
+	})
+
+	t.Run("publication_of_all_tables", func(t *testing.T) {
+		e := newFxEnv(t, dsn, "fx_all", "")
+		e.exec("CREATE TABLE a (id int PRIMARY KEY); CREATE PUBLICATION o_all FOR ALL TABLES")
+		if text, block, _ := e.add(); block != "" || !strings.Contains(text, `another publication has it, so what its readers receive would change. Decide about: "public"."a".`) {
+			t.Errorf("block %q", block)
+		}
 	})
 
 	// A connection that fails gets its own remedy, and no block is tried.
