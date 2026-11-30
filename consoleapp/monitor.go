@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -436,7 +437,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			// PostgreSQL DSN with none is 5432).
 			LoopbackRetry: m.loopbackRetry,
 		}
-		if r = pgstreamrun.BuildPGReport(ctx, cfg); r.Failed > 0 {
+		if r = pgstreamrun.BuildPGReport(ctx, cfg); r.Failed > 0 &&
+			!slices.ContainsFunc(r.Checks, func(c doctor.CheckResult) bool {
+				return c.Name == doctor.PGSourceConnectionCheckName && c.Status == doctor.StatusFail
+			}) {
 			fix = pgstreamrun.FixFor(ctx, cfg)
 		}
 	default:

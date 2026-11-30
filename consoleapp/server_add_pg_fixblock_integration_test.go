@@ -214,7 +214,7 @@ func (e *fxEnv) others() string {
 // table and partition.
 func (e *fxEnv) app() {
 	e.t.Helper()
-	for _, t := range strings.Split(e.query(`SELECT replace(format('%I.%I', nspname, relname), E'\n', '<nl>') FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind IN ('r', 'p') AND nspname IN ('s x', 'public') ORDER BY 1`), "\n") {
+	for _, t := range strings.Split(e.query(`SELECT replace(format('%I.%I', nspname, relname), E'\n', '<nl>') FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind IN ('r', 'p') AND relname <> 'frn' AND nspname IN ('s x', 'public') ORDER BY 1`), "\n") {
 		t = strings.ReplaceAll(t, "<nl>", "\n")
 		e.exec("BEGIN; INSERT INTO " + t + " (id) VALUES (7); UPDATE " + t + " SET id = id WHERE id = 7; DELETE FROM " + t + " WHERE id = 7; COMMIT")
 	}
@@ -339,6 +339,53 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		e.exec(`ALTER PUBLICATION ` + fxQuote(fxPub) + ` SET TABLE a, nokey, root; ALTER PUBLICATION ` + fxQuote(fxPub) + ` SET (publish = 'insert, update, delete, truncate')`)
 		e.app()
 		e.mustAdd()
+	})
+
+	// A partition outside --schemas, under a table in it, and the other way:
+	// the tree is left out, and nothing of it changes. A foreign or an unlogged
+	// partition, and publications of a schema or of a partition: the same.
+	t.Run("partition_trees", func(t *testing.T) {
+		e := newFxEnv(t, dsn, "fx_trees", "")
+		e.exec(`CREATE SCHEMA archivo; CREATE TABLE plain (id int PRIMARY KEY); CREATE TABLE ok (id int PRIMARY KEY) PARTITION BY RANGE (id);
+			CREATE TABLE ok1 PARTITION OF ok FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id); CREATE TABLE ok11 PARTITION OF ok1 FOR VALUES FROM (0) TO (100);
+			CREATE TABLE ev (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE archivo.ev_2025 PARTITION OF ev FOR VALUES FROM (0) TO (100);
+			CREATE TABLE unl (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE UNLOGGED TABLE unl1 PARTITION OF unl FOR VALUES FROM (0) TO (100);
+			CREATE FOREIGN DATA WRAPPER fxw; CREATE SERVER fxs FOREIGN DATA WRAPPER fxw;
+			CREATE TABLE frn (id int) PARTITION BY RANGE (id); CREATE FOREIGN TABLE frn1 PARTITION OF frn FOR VALUES FROM (0) TO (100) SERVER fxs;
+			CREATE SCHEMA other; CREATE TABLE insch (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE other.insch1 PARTITION OF insch FOR VALUES FROM (0) TO (100);
+			CREATE TABLE sub (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE sub1 PARTITION OF sub FOR VALUES FROM (0) TO (100);
+			CREATE PUBLICATION o_schema FOR TABLES IN SCHEMA other; CREATE PUBLICATION o_sub FOR TABLE sub1;
+			SELECT pg_create_logical_replication_slot('fx_other_plugin', 'test_decoding')`)
+		e.in.Schemas = "archivo"
+		text, block, err := e.add()
+		if !errors.Is(err, errNotAdded) || block != "" || !strings.Contains(text, `Decide about: "public"."ev".`) {
+			t.Errorf("--schemas archivo: %v, block %q", err, block)
+		}
+		e.in.Schemas = "public"
+		text, block = e.mustBlock()
+		for _, w := range []string{"--schemas takes part of its partition tree", "foreign or unlogged", "another publication has it", "do not use pgoutput: fx_other_plugin", "do not run it until you decide"} {
+			if !strings.Contains(text, w) {
+				t.Errorf("lacks %q", w)
+			}
+		}
+		e.mustPaste(fxBash, block)
+		if got := e.query(`SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relreplident = 'f' AND nspname !~ '^pg_' ORDER BY 1`); got != "ok\nok1\nok11\nplain" {
+			t.Errorf("at FULL: %q", got)
+		}
+		if got := e.query(`SELECT relname FROM pg_publication_rel r JOIN pg_publication p ON p.oid = prpubid JOIN pg_class c ON c.oid = prrelid WHERE pubname NOT LIKE 'o\_%' ORDER BY 1`); got != "ok\nplain" {
+			t.Errorf("published: %q", got)
+		}
+		e.app()
+		e.mustAdd()
+	})
+
+	// A connection that fails gets its own remedy, and no block is tried.
+	t.Run("no_connection", func(t *testing.T) {
+		e := newFxEnv(t, dsn, "fx_noconn", "")
+		e.in.Password = "wrong"
+		if text, block, err := e.add(); err == nil || block != "" || strings.Contains(text, "note  ") {
+			t.Errorf("err = %v, block %q", err, block)
+		}
 	})
 
 	// A table held by a long transaction: the block gives up on it after 3

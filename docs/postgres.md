@@ -114,7 +114,9 @@ It runs the same checks, prints each one that fails with its fix, and saves
 nothing until they all pass. After a failure it also prints, on PostgreSQL 15
 and later, **one block to paste** in bash or zsh, made from what it read in this
 database, where `PGHOST`, `PGPORT`, `PGUSER` and `PGPASSWORD` reach the server
-as a superuser or as the owner of the tables. DBTrail runs none of it: it only
+as a superuser, or as the owner of the schemas and tables with `CREATE` on the
+database. Paste it soon: if the schema or the publications changed, run the
+command again instead. DBTrail runs none of it: it only
 reads the catalog. The block holds only:
 
 - the missing `GRANT USAGE` on each schema and `GRANT SELECT` on each table for
@@ -124,7 +126,7 @@ reads the catalog. The block holds only:
 - last, the publication, if it does not exist. If an earlier statement stopped,
   it is not made: paste the block again, every statement can be repeated;
 - `ALTER SYSTEM SET wal_level = 'logical'` on your own server, if the rest ended
-  well. The restart is yours. On a managed PostgreSQL it gives a link instead.
+  well (it takes a superuser). The restart is yours. On a managed PostgreSQL it gives a link instead.
 
 It never changes a publication that exists, and it leaves a table out, with a
 note that says why, when putting it at `FULL` could stop your application's
@@ -132,7 +134,9 @@ note that says why, when putting it at `FULL` could stop your application's
 publication has, one published with a column list or a row filter, a generated
 column on PostgreSQL 18, a `DEFERRABLE` primary key, table inheritance, a
 partitioned table with no primary key or with a foreign or unlogged partition,
-and a name that cannot be pasted. The fixes the checks print are unchanged.
+one `--schemas` takes in part, and a name that cannot be pasted. Tables created
+later, unlogged ones and those of extensions are not in the publication. A
+logical slot of the database that does not use `pgoutput` gets a note. The fixes the checks print are unchanged.
 
 `--flavor postgres` has to be said: the question
 DBTrail asks an address to learn what answers there is in MySQL's protocol.

@@ -22,9 +22,13 @@ type FixTable struct {
 	LeftOut string
 }
 
+// The query takes no lock on the tables or partitions, as partitionsQuery
+// says why: it walks up with pg_partition_ancestors and pg_partition_root,
+// which read pg_inherits, never down with pg_partition_tree, and reads the
+// other publications' own catalogs (on PostgreSQL 16 and later
+// pg_publication_tables opens each table it lists).
 const fixTablesQuery = `
-WITH other AS MATERIALIZED (SELECT DISTINCT schemaname, tablename FROM pg_publication_tables WHERE pubname <> $1),
-mine AS MATERIALIZED (SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1),
+WITH mine AS MATERIALIZED (SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1),
 rel AS MATERIALIZED (
 	SELECT c.oid, n.nspname, c.relname, c.relpersistence, COALESCE(pg_partition_root(c.oid)::oid, c.oid) AS root,
 	       c.relreplident = 'f' AS isfull, (n.nspname, c.relname) IN (SELECT schemaname, tablename FROM mine) AS published,
@@ -33,8 +37,9 @@ rel AS MATERIALIZED (
 	       CASE
 	       WHEN EXISTS (SELECT 1 FROM pg_publication_rel r WHERE r.prrelid = c.oid AND (r.prattrs IS NOT NULL OR r.prqual IS NOT NULL))
 	         THEN 'a publication has it with a column list or a row filter'
-	       WHEN (n.nspname, c.relname) IN (SELECT schemaname, tablename FROM other)
-	         OR EXISTS (SELECT 1 FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid WHERE r.prrelid = c.oid AND p.pubname <> $1)
+	       WHEN EXISTS (SELECT 1 FROM pg_publication p WHERE p.pubname <> $1 AND (p.puballtables
+	         OR EXISTS (SELECT 1 FROM pg_publication_rel r WHERE r.prpubid = p.oid AND r.prrelid = ANY (up.oids))
+	         OR EXISTS (SELECT 1 FROM pg_publication_namespace s JOIN pg_class u ON u.relnamespace = s.pnnspid WHERE s.pnpubid = p.oid AND u.oid = ANY (up.oids))))
 	         THEN 'another publication has it, so what its readers receive would change'
 	       WHEN current_setting('server_version_num')::int >= 180000
 	         AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> '')
@@ -46,12 +51,12 @@ rel AS MATERIALIZED (
 	         THEN 'it is part of a table inheritance (INHERITS)'
 	       WHEN c.relkind = 'p' AND NOT EXISTS (SELECT 1 FROM pg_index x WHERE x.indrelid = c.oid AND x.indisprimary)
 	         THEN 'it is partitioned and has no primary key, so PostgreSQL would refuse UPDATE and DELETE on each new partition'
-	       WHEN c.relkind = 'p' AND EXISTS (SELECT 1 FROM pg_partition_tree(c.oid) t JOIN pg_class l ON l.oid = t.relid
-	                                        WHERE l.relkind NOT IN ('r', 'p') OR l.relpersistence <> 'p')
+	       WHEN c.relispartition AND (c.relkind = 'f' OR c.relpersistence <> 'p')
 	         THEN 'one of its partitions is foreign or unlogged'
 	       END AS leftout
 	FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-	WHERE c.relkind IN ('r', 'p') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+	CROSS JOIN LATERAL (SELECT ARRAY(SELECT c.oid UNION SELECT relid::oid FROM pg_partition_ancestors(c.oid)) AS oids) up
+	WHERE (c.relkind IN ('r', 'p') OR c.relkind = 'f' AND c.relispartition) AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
 	  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'))
 SELECT r.nspname::text, r.relname::text, t.nspname::text, t.relname::text, r.published, r.isfull, r.nousage, r.noselect,
        COALESCE(min(r.leftout) OVER (PARTITION BY r.root), '')

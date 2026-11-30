@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dbtrail/dbtrail/internal/cliutil"
 	"github.com/dbtrail/dbtrail/internal/pgcapture"
 )
 
@@ -95,6 +96,44 @@ func TestRenderFix_leftOut(t *testing.T) {
 	}
 	if f.Script != "" {
 		t.Errorf("script:\n%s", f.Script)
+	}
+}
+
+// A new publication sends a partition's changes under the partition's own
+// name: a tree on both sides of --schemas is left out, whichever side its
+// root is on.
+func TestFixScope(t *testing.T) {
+	root, leaf, plain := fixTable("public", "ev"), fixTable("archivo", "ev_2025"), fixTable("public", "plain")
+	leaf.RootSchema, leaf.RootTable = "public", "ev"
+	all := []pgcapture.FixTable{root, leaf, plain}
+	for schemas, want := range map[string]string{
+		"": "ev: ev_2025: plain:", "public,archivo": "ev: ev_2025: plain:", "other": "",
+		"public": "ev:left ev_2025:left plain:", "archivo": "ev:left ev_2025:left",
+	} {
+		var got []string
+		for _, f := range fixScope(all, false, cliutil.BuildIndexFilters(schemas, "")) {
+			if f.LeftOut != "" {
+				f.LeftOut = "left"
+			}
+			got = append(got, f.Table+":"+f.LeftOut)
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("--schemas %q: %v, want %s", schemas, got, want)
+		}
+	}
+	// A publication that is there: by the root's name where it publishes
+	// through the root, by the partition's own where it does not.
+	viaRoot, own := root, leaf
+	viaRoot.Published, own.Published = true, true
+	for _, c := range []struct {
+		tables  []pgcapture.FixTable
+		schemas string
+		want    int
+	}{{[]pgcapture.FixTable{viaRoot, leaf}, "public", 2}, {[]pgcapture.FixTable{viaRoot, leaf}, "archivo", 0},
+		{[]pgcapture.FixTable{root, own}, "public", 0}, {[]pgcapture.FixTable{root, own}, "archivo", 1}} {
+		if got := fixScope(c.tables, true, cliutil.BuildIndexFilters(c.schemas, "")); len(got) != c.want {
+			t.Errorf("--schemas %s of %+v: %+v", c.schemas, c.tables, got)
+		}
 	}
 }
 

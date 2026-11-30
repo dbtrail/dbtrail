@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dbtrail/dbtrail/internal/cliutil"
+	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/pgcapture"
 )
 
@@ -37,6 +38,7 @@ const managedDocs = "https://dbtrail.com/docs/postgresql/managed/"
 // fixInput is what renderFix makes the block from.
 type fixInput struct {
 	Database, Role, Publication, Schemas string
+	OtherSlots                           string // logical slots of the database with another plugin, named
 	PublicationExists                    bool
 	WalNotLogical, OwnServer             bool
 	Tables                               []pgcapture.FixTable
@@ -59,9 +61,13 @@ func FixFor(ctx context.Context, cfg PGDoctorConfig) FixBlock {
 	defer conn.Close(context.Background())
 	in := fixInput{Publication: cfg.Publication, Schemas: strings.TrimSpace(cfg.Schemas)}
 	var version int
+	// A slot with another plugin (wal2json, say) reads every table, with no
+	// publication to say so.
 	if err := conn.QueryRow(ctx, `SELECT current_database()::text, current_user::text, current_setting('server_version_num')::int,
-		current_setting('wal_level') <> 'logical', EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, cfg.Publication).
-		Scan(&in.Database, &in.Role, &version, &in.WalNotLogical, &in.PublicationExists); err != nil {
+		current_setting('wal_level') <> 'logical', EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1),
+		COALESCE((SELECT string_agg(slot_name::text, ', ' ORDER BY slot_name) FROM pg_replication_slots
+		          WHERE slot_type = 'logical' AND database = current_database() AND plugin <> 'pgoutput'), '')`, cfg.Publication).
+		Scan(&in.Database, &in.Role, &version, &in.WalNotLogical, &in.PublicationExists, &in.OtherSlots); err != nil {
 		return noFix(err)
 	}
 	if version < 150000 {
@@ -76,28 +82,45 @@ func FixFor(ctx context.Context, cfg PGDoctorConfig) FixBlock {
 			in.OwnServer = false
 		}
 	}
-	filters := cliutil.BuildIndexFilters(cfg.Schemas, cfg.Tables)
+	in.Tables = fixScope(tables, in.PublicationExists, cliutil.BuildIndexFilters(cfg.Schemas, cfg.Tables))
+	return renderFix(in)
+}
+
+// fixScope keeps the tables capture would take. The filters are over the name
+// a change is published as: for a publication that is there the table's own,
+// or the root's where it publishes through the root; for a new one, which does
+// not, each partition's own. A tree with a partition on each side of the
+// filters is left out: its changes would be published and dropped. Pure.
+func fixScope(tables []pgcapture.FixTable, exists bool, filters event.Filters) []pgcapture.FixTable {
+	in, out := map[[2]string]bool{}, map[[2]string]bool{}
+	for _, t := range tables {
+		if filters.Matches(t.Schema, t.Table) {
+			in[[2]string{t.RootSchema, t.RootTable}] = true
+		} else {
+			out[[2]string{t.RootSchema, t.RootTable}] = true
+		}
+	}
 	rootPublished := map[[2]string]bool{}
 	for _, t := range tables {
 		if t.Published {
 			rootPublished[[2]string{t.Schema, t.Table}] = true
 		}
 	}
+	var kept []pgcapture.FixTable
 	for _, t := range tables {
-		// The capture's filters are over the name a change is published as: the
-		// root's for a new publication, and for one that is there the table's
-		// own, or the root's where it publishes through the root.
 		root := [2]string{t.RootSchema, t.RootTable}
 		switch {
-		case !in.PublicationExists, rootPublished[root]:
-			if filters.Matches(t.RootSchema, t.RootTable) {
-				in.Tables = append(in.Tables, t)
+		case !exists && in[root]:
+			if out[root] && t.LeftOut == "" {
+				t.LeftOut = "--schemas takes part of its partition tree and not the rest"
 			}
-		case t.Published && filters.Matches(t.Schema, t.Table):
-			in.Tables = append(in.Tables, t)
+			kept = append(kept, t)
+		case exists && rootPublished[root] && filters.Matches(t.RootSchema, t.RootTable),
+			exists && !rootPublished[root] && t.Published && filters.Matches(t.Schema, t.Table):
+			kept = append(kept, t)
 		}
 	}
-	return renderFix(in)
+	return kept
 }
 
 func noFix(err error) FixBlock {
@@ -185,6 +208,9 @@ func renderFix(in fixInput) FixBlock {
 		}
 		notes = append(notes, "Left out, because "+why+". Decide about: "+shown(strings.Join(names, ", "))+more+".")
 	}
+	if len(reasons) > 0 {
+		notes = append(notes, "A check above may print ALTER TABLE ... REPLICA IDENTITY FULL for the tables left out: do not run it until you decide.")
+	}
 	if in.PublicationExists && len(full) > 0 {
 		notes = append(notes, "The publication is there, so the block does not change it: what a check says about the publication itself is yours to run.")
 	} else if !in.PublicationExists {
@@ -196,11 +222,14 @@ func renderFix(in fixInput) FixBlock {
 			notes = append(notes, "The publication does not exist, and there is no table "+where+" for the block to put in it.")
 			full = nil
 		} else {
-			notes = append(notes, "The block makes the publication with the tables "+where+", except those left out. To record fewer, give --schemas.")
+			notes = append(notes, "The block makes the publication with the tables "+where+", except those left out. Tables created later, unlogged ones and those of extensions are not in it. To record fewer, give --schemas.")
 		}
 	}
 	if len(full) > 0 {
 		notes = append(notes, "At REPLICA IDENTITY FULL each UPDATE and DELETE writes the whole earlier row to the WAL, so the tables write more of it.")
+		if in.OtherSlots != "" {
+			notes = append(notes, "Logical slots of this database that do not use pgoutput: "+shown(in.OtherSlots)+". What their readers receive of these tables would change too: decide before you paste the block.")
+		}
 	}
 	sql := slices.Concat(usage, sel, full)
 	if len(list) > 0 {

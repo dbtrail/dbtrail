@@ -114,6 +114,34 @@ func TestPartitionCatalogReadsTakeNoLock_Integration(t *testing.T) {
 		t.Errorf("identities = %+v, want the root listed for partlock_t_1", ids)
 	}
 
+	// The fix block's read of the tables, for a publication that is there and
+	// for one that is not (this one is then another publication, through the
+	// root and, next, not).
+	for what, set := range map[string]string{"through the root": "true", "not through the root": "false"} {
+		exec(conn, "ALTER PUBLICATION "+pub+" SET (publish_via_partition_root = "+set+")")
+		var tables []FixTable
+		took, err = timed("the fix block's read of the tables, the other publication "+what, func(c context.Context) error {
+			var e error
+			tables, e = QueryFixTables(c, conn, "partlock_no_such_pub")
+			return e
+		})
+		if err != nil || took > wait/2 {
+			t.Fatalf("the fix block's read waited for the lock: %s, %v", took, err)
+		}
+		seen := 0
+		for _, f := range tables {
+			if f.RootTable == "partlock_t" {
+				seen++
+				if f.LeftOut == "" {
+					t.Errorf("%+v: want it left out, another publication has its tree", f)
+				}
+			}
+		}
+		if seen != 3 {
+			t.Errorf("%d of the tree's 3 tables read", seen)
+		}
+	}
+
 	// A relation the catalog no longer holds is not known, never "not
 	// partitioned": it may have been.
 	gone, err := queryPartitions(ctx, conn, 4_000_000_000)
