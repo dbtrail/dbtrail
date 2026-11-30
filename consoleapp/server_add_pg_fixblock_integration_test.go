@@ -45,7 +45,10 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 // pasteIn runs block as if pasted in shell on a terminal of its own, as a
 // person does: script(1) gives it one.
 func pasteIn(ctx context.Context, shell, block string, env []string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	run := exec.CommandContext(ctx, "script", "-qefc", shell, "/dev/null")
+	run.WaitDelay = time.Second
 	run.Stdin = strings.NewReader(block + "\nexit\n")
 	run.Env = append(append(os.Environ(), "HISTFILE=/dev/null", "TERM=dumb"), env...)
 	return run.CombinedOutput()
