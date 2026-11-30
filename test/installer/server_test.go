@@ -881,7 +881,9 @@ func TestREADME_showsBothWaysInEachDoor(t *testing.T) {
 func TestServerInstaller_aMySQLHereKeepsItsConfiguration(t *testing.T) {
 	r := mustInstall(t, newServerRoot(t))
 	for _, line := range strings.Split(r.calls, "\n") {
-		if strings.HasPrefix(line, "apt-get install") && regexp.MustCompile(`(?i)mariadb|mysql|percona`).MatchString(line) {
+		// The system packages it asks apt for (the package of DBTrail itself
+		// is a path, given alone).
+		if strings.HasPrefix(line, "apt-get install -y -q --no-install-recommends ") && regexp.MustCompile(`(?i)mariadb|mysql|percona`).MatchString(line) {
 			t.Errorf("a package of a MySQL or MariaDB is installed: %s", line)
 		}
 	}
