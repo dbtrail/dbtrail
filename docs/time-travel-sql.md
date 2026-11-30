@@ -795,7 +795,7 @@ The decision, in order, for every statement:
    `BIGINT` in the result's metadata, where MySQL declares `INT`; the values
    are identical. This is older than #2920 and has not changed.
 
-   A division with `/` goes to the copy too since #NNNN, when both sides are
+   A division with `/` goes to the copy too since #3384, when both sides are
    whole numbers or `DECIMAL`s. MySQL divides those as a `DECIMAL` (`k / 7`
    over an `INT` is `0.1429`), where the copy's own `/` is a double
    (`0.14285714285714285`). The copy is sent a function of its session that
@@ -997,7 +997,7 @@ The decision, in order, for every statement:
      item, and a statement with a subquery or a `WITH`.
    - Arithmetic on the result (`+ 1`, one count minus another, `AVG`) is
      MySQL's, as it is on a date column. A division of it is held to the
-     division's own rule (above, #NNNN). A `SUM` of the result is the copy's,
+     division's own rule (above, #3384). A `SUM` of the result is the copy's,
      typed `DECIMAL` as MySQL types it.
    - On the port without routing nothing changes: `TIMESTAMPDIFF` there is
      refused, with `date_diff` as the copy's way to count.
@@ -1243,7 +1243,7 @@ The decision, in order, for every statement:
    | `sql_select_limit` | any limit of 1 or more, applied to the copy's answer | `0` |
    | `sql_mode` | any combination of `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES`, `STRICT_ALL_TABLES`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`, `NO_UNSIGNED_SUBTRACTION`, `NO_AUTO_VALUE_ON_ZERO`, `NO_DIR_IN_CREATE`, `TRADITIONAL` (and MariaDB's `NO_AUTO_CREATE_USER`, `NO_FIELD_OPTIONS`, `NO_KEY_OPTIONS`, `NO_TABLE_OPTIONS`, `SIMULTANEOUS_ASSIGNMENT`), the empty mode included | any other flag: `PAD_CHAR_TO_FULL_LENGTH`, `HIGH_NOT_PRECEDENCE`, `REAL_AS_FLOAT`, `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`, `IGNORE_SPACE`, `ANSI_QUOTES`, `PIPES_AS_CONCAT`, `NO_BACKSLASH_ESCAPES`, `ANSI`, MariaDB's `EMPTY_STRING_IS_NULL`, `TIME_ROUND_FRACTIONAL`, `ORACLE` |
    | `lc_time_names` | `en_US` | any other locale (`MONTHNAME`, `DAYNAME`) |
-   | `div_precision_increment` | `4` (the default). A `/` is answered by the copy with four decimals more than the dividend (#NNNN), and an `AVG` of a whole-number column with four decimals (#2920), which is MySQL's answer only at this value | any other value: it moves MySQL's answer further from the copy's |
+   | `div_precision_increment` | `4` (the default). A `/` is answered by the copy with four decimals more than the dividend (#3384), and an `AVG` of a whole-number column with four decimals (#2920), which is MySQL's answer only at this value | any other value: it moves MySQL's answer further from the copy's |
    | `sql_auto_is_null` | `0` | `1` |
    | `timestamp`, asked before each statement that calls `NOW()`, `CURDATE()`, `UTC_TIMESTAMP()` or `UTC_DATE()` (#2611) | not set, and the source's clock within a second of DBTrail's host's | set (`SET timestamp = ...`, as replay tools do: MySQL's `NOW()` is that moment), or a source clock more than a second from DBTrail's host's (the copy reads the host's) |
    | `sql_big_selects` | `1` | `0` (MySQL refuses large reads; with `max_join_size` at its default it is 1) |
@@ -2412,7 +2412,7 @@ What this is and is not:
   - **`AVG` and `/` return a double** on the copy (on the port without
     routing and in the console; under Engine Routing an `AVG` of a
     whole-number column is the copy's exact average since #2920, and a `/`
-    of whole numbers and `DECIMAL`s the copy's exact division since #NNNN,
+    of whole numbers and `DECIMAL`s the copy's exact division since #3384,
     and the rest stay on MySQL), where MySQL returns a
     `DECIMAL` with four decimals more than the operand has (for `DECIMAL`
     and integer operands; a `DOUBLE` operand gives a double on both):
