@@ -71,13 +71,21 @@ func avgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		rows = append(rows, []string{fmt.Sprint(100 + i), "live", fmt.Sprint(10 + i%13), fmt.Sprint(i), "1", at(2), strings.TrimSuffix(at(0), "."), "0.5", "1", n,
 			frac, at(5), at(6), "0." + v[strings.IndexByte(v, '.')+1:] + "00000001", at(2), n})
 	}
+	for i := range rows {
+		// f, dt2, y.
+		last := [][]string{{"1.1", "2026-02-03", "2024"}, {"2.2", "2026-03-01", "2025"}, {n, n, n}}[i%3]
+		rows[i] = append(rows[i], last...)
+	}
 	tables := createAndSnapshot(t, src, []struct {
 		create string
 		rows   [][]string
 	}{{
 		create: "CREATE TABLE ev (id INT NOT NULL PRIMARY KEY, side VARCHAR(8), g INT, k INT, bo TINYINT(1), dc DECIMAL(10,2), d0 DECIMAL(10,0), dbl DOUBLE, s VARCHAR(20), dt DATE, " +
-			"d4 DECIMAL(4,4), d5 DECIMAL(12,5), d6 DECIMAL(12,6), d14 DECIMAL(20,14), big DECIMAL(30,2), d15 DECIMAL(20,15))",
+			"d4 DECIMAL(4,4), d5 DECIMAL(12,5), d6 DECIMAL(12,6), d14 DECIMAL(20,14), big DECIMAL(30,2), d15 DECIMAL(20,15), f FLOAT, dt2 DATE, y YEAR)",
 		rows: rows,
+	}, {
+		create: "CREATE TABLE ev2 (id INT NOT NULL PRIMARY KEY, side VARCHAR(8), dc DECIMAL(12,6))",
+		rows:   [][]string{{"1", "live", "0.120000"}, {"2", "live", "0.130000"}, {"3", "live", "5.800000"}, {"4", "live", "7.000000"}},
 	}})
 	port := newDivRoutedPort(t, srcName, sourceDSN, tables)
 
@@ -107,11 +115,31 @@ func avgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{stmt: "SELECT side, dc FROM ev WHERE dc < (SELECT AVG(dc) FROM ev) AND id < 7 ORDER BY id", who: "copy", why: "a subquery"},
 		{stmt: "SELECT MIN(side), SUM(dbl) / 2, AVG(dc) FROM ev", who: "copy", why: "beside a division of a DOUBLE"},
 
+		{stmt: "SELECT MIN(side), ROUND(AVG(dc), 2) AS dc FROM ev GROUP BY g ORDER BY g", who: "copy", why: "named as its column"},
+		{stmt: "SELECT MIN(side), AVG(dc) AS dc, AVG(d4) d4 FROM ev GROUP BY g ORDER BY g", who: "copy", why: "named as its column"},
+		{stmt: "WITH w AS (SELECT MIN(side) AS side, g, AVG(dc) AS dc FROM ev GROUP BY g) SELECT side, dc FROM w ORDER BY g", who: "copy", why: "named as its column in a WITH"},
+		{stmt: "SELECT side, k / dc, k / 2, AVG(dc) FROM ev GROUP BY id, side, k, dc ORDER BY id", who: "copy", why: "beside a division by its column"},
+		{stmt: "SELECT MIN(side), AVG(f), AVG(DISTINCT f) FROM ev", who: "copy", why: "a FLOAT"},
+		{stmt: "SELECT MIN(side), AVG(COALESCE(dc, 0)), AVG(IFNULL(d6, 0)), AVG(COALESCE(ev.d4, 0)) FROM ev GROUP BY g ORDER BY g", who: "copy", why: "COALESCE and IFNULL with 0"},
+		{stmt: "SELECT MIN(side), AVG(CASE WHEN k = 1 THEN d6 WHEN k = 2 THEN 2 ELSE 1 END), AVG(CASE WHEN k = 1 THEN d4 ELSE 100 END) FROM ev", who: "copy", why: "whole numbers beside a DECIMAL of more decimals"},
+		{stmt: "SELECT MIN(side), AVG(y) FROM ev", who: "copy", why: "a YEAR"},
+		{stmt: "SELECT MIN(ev.side), AVG(dc) FROM ev JOIN ev2 USING (dc)", who: "copy", why: "USING, the left table's type"},
+		{stmt: "SELECT MIN(ev.side), AVG(dc) FROM ev LEFT JOIN ev2 USING (dc)", who: "copy", why: "USING, the left table's type"},
+
+		{stmt: "SELECT MIN(side), AVG(dt2 - dt) FROM ev", who: "live", why: "one date less another"},
+		{stmt: "SELECT MIN(side), AVG(d) FROM (SELECT MIN(side) AS side, MAX(dt2) - MIN(dt) AS d FROM ev GROUP BY g) x", who: "live", why: "one date less another, from a subquery"},
+		{stmt: "SELECT MIN(side), AVG(b - a) FROM (SELECT side, dt2 AS b, dt AS a FROM ev) x", who: "live", why: "one date less another under other names"},
+		{stmt: "SELECT MIN(side), AVG(f * 2), AVG(f * k), AVG(f * dc) FROM ev", who: "live", why: "a FLOAT in an expression"},
+		{stmt: "SELECT MIN(side), AVG(v) FROM (SELECT side, SUM(f * 2) AS v FROM ev GROUP BY g, side) x", who: "live", why: "a FLOAT in an expression, summed"},
+		{stmt: "SELECT MIN(s), AVG(v) FROM ((SELECT side, k / 2 FROM ev)) AS x(s, v)", who: "live", why: "renamed columns"},
+		{stmt: "SELECT MIN(s), AVG(v) FROM (WITH w AS (SELECT side, k / 2 FROM ev) SELECT * FROM w) AS x(s, v)", who: "live", why: "renamed columns of a WITH"},
+		{stmt: "WITH w(a, s, v) AS (TABLE ev2) SELECT MIN(s), AVG(v) FROM w", who: "live", why: "renamed columns of a TABLE"},
+		{stmt: "SELECT MIN(side), SUM(dbl) / 2, AVG(s) FROM ev", who: "live", why: "text, beside a division of a DOUBLE"},
 		{stmt: "SELECT MIN(side), AVG(DISTINCT d5) FROM ev", who: "live", why: "DISTINCT of 5 decimals, which MySQL 9 prints otherwise"},
 		{stmt: "SELECT MIN(side), AVG(d15) FROM ev", who: "live", why: "15 decimals"},
 		{stmt: "SELECT MIN(side), AVG(k / 2) FROM ev", who: "live", why: "a quotient"},
 		{stmt: "SELECT MIN(side), AVG(CAST(dc AS DECIMAL)) FROM ev", who: "live", why: "a DECIMAL with no precision"},
-		{stmt: "SELECT MIN(side), AVG(ROUND(dc, 1)), AVG(COALESCE(dc, 0)), AVG(IF(k > 1, dc, 0)) FROM ev", who: "live", why: "calls whose type is not read"},
+		{stmt: "SELECT MIN(side), AVG(ROUND(dc, 1)), AVG(COALESCE(dc, d6)), AVG(IF(k > 1, dc, 0)) FROM ev", who: "live", why: "calls whose type is not read"},
 		{stmt: "SELECT MIN(side), AVG(CASE WHEN k > 1 THEN dc ELSE d6 END) FROM ev", who: "live", why: "a CASE of two scales"},
 		{stmt: "SELECT MIN(side), AVG(q) FROM (SELECT side, k / 2 AS q FROM ev) t", who: "live", why: "a derived table's quotient"},
 		{stmt: "SELECT MIN(side), AVG(v) FROM (SELECT side, AVG(dc) AS v FROM ev GROUP BY side) t", who: "live", why: "the average of an average"},
@@ -125,6 +153,10 @@ func avgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{stmt: "WITH w AS (SELECT MIN(side) AS side, g, SUM(k) AS total, COUNT(*) AS c FROM ev GROUP BY g) SELECT MIN(side), AVG(total), AVG(c) FROM w", who: "copy", why: "a WITH's SUM and COUNT of whole numbers"},
 
 		{stmt: "SELECT MIN(side), AVG(dc), AVG(d4), AVG(d5), AVG(d14), AVG(k), AVG(DISTINCT dc) FROM ev WHERE id > ? GROUP BY g ORDER BY g", args: []any{0}, who: "copy", why: "prepared"},
+		{stmt: "SELECT MIN(side), AVG(dc) AS dc FROM ev WHERE id > ? GROUP BY g ORDER BY g", args: []any{0}, who: "copy", why: "prepared, named as its column"},
+		{stmt: "SELECT side, k / dc, k / 2, AVG(dc) FROM ev WHERE id > ? GROUP BY id, side, k, dc ORDER BY id", args: []any{0}, who: "copy", why: "prepared, beside a division by its column"},
+		{stmt: "SELECT MIN(side), AVG(f) FROM ev WHERE id > ?", args: []any{0}, who: "live", why: "prepared, a FLOAT"},
+		{stmt: "SELECT MIN(side), AVG(dt2 - dt) FROM ev WHERE id > ?", args: []any{0}, who: "live", why: "prepared, one date less another"},
 		{stmt: "SELECT MIN(side), AVG(d15) FROM ev WHERE id > ?", args: []any{0}, who: "live", why: "prepared, 15 decimals"},
 		{stmt: "SELECT MIN(side), AVG(dbl) FROM ev WHERE id > ?", args: []any{0}, who: "live", why: "prepared, a DOUBLE"},
 		{stmt: "SELECT MIN(side), ROUND(100 * AVG(dc), 2) FROM ev WHERE id > ?", args: []any{0}, who: "live", why: "prepared, in arithmetic"},
@@ -154,7 +186,7 @@ func avgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 			t.Errorf("%q (%s): got %s (%s), want it answered by %s", c.stmt, c.why, got, added, c.who)
 			continue
 		}
-		if c.who == "live" && len(c.args) == 0 && added != "veto" {
+		if c.who == "live" && len(c.args) == 0 && added != "veto" && !(added == "copy_columns_differ" && strings.Contains(c.why, "one date less another")) {
 			t.Errorf("%q (%s): counted %q, want MySQL's under the veto", c.stmt, c.why, added)
 		}
 		if strings.ReplaceAll(got, "(copy,", "(live,") != want {

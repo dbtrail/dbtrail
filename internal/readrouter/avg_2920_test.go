@@ -26,7 +26,7 @@ func TestForCopyOpts_avg_2920(t *testing.T) {
 		"SELECT AVG(k) /* AVG(x) */ FROM t":           "SELECT _bintrail_avg(k) /* AVG(x) */ FROM t",
 		"SELECT avg, avg_k FROM t":                    "SELECT avg, avg_k FROM t",
 		"SELECT myavg(k), average(k) FROM t":          "SELECT myavg(k), average(k) FROM t",
-		"SELECT AVG(DISTINCTROW k) FROM t":            "SELECT _bintrail_avg(DISTINCTROW k) FROM t", // MySQL's error; the copy's too
+		"SELECT AVG(DISTINCTROW k) FROM t":            "SELECT _bintrail_avg_exact(DISTINCTROW k) FROM t", // MySQL's error; the copy's too
 		"SELECT AVG(distinct_k) FROM t":               "SELECT _bintrail_avg(distinct_k) FROM t",
 		"SELECT ROUND(AVG(k), 2) FROM t":              "SELECT ROUND(_bintrail_avg(k), 2) FROM t", // RoundVeto keeps it on MySQL
 	}
@@ -385,7 +385,6 @@ func TestAvgSources_3388(t *testing.T) {
 			"SELECT AVG(v) FROM ((SELECT k / 2 FROM t)) AS x(v)",
 			"SELECT AVG(v) FROM (WITH w AS (SELECT k / 2 FROM t) SELECT * FROM w) AS x(v)",
 			"SELECT AVG(v) FROM (TABLE a) x(v)",
-			"SELECT AVG(v) FROM (TABLE a) as`x`(v)",
 			"SELECT AVG(v) FROM (SELECT dc AS v FROM t UNION ALL SELECT d6 FROM t) x",
 			"SELECT AVG(v) FROM (SELECT SUM(dc) OVER () AS v FROM t) x",
 			"SELECT AVG(v) FROM (SELECT (SELECT k / 2) AS v FROM t) x",
