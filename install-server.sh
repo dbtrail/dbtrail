@@ -159,6 +159,15 @@ set_env_dsn() {
   mv "$tmp" "$ENVF" || { rm -f "$tmp"; die "could not write $ENVF."; }
 }
 
+# installable PKG: apt has a version of PKG to install. Asking apt whether it
+# knows the name is not enough: it also knows a name that another package only
+# refers to (Ubuntu 22.04 with the PostgreSQL project's repository refers to
+# libaio1t64, which it cannot install).
+installable() {
+  c=$(apt-cache policy "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p' | head -n 1)
+  [ -n "$c" ] && [ "$c" != "(none)" ]
+}
+
 # secret prints 48 hex characters: nothing in it can break a DSN or SQL.
 secret() { od -An -N24 -tx1 /dev/urandom | tr -d ' \n'; }
 
@@ -242,10 +251,10 @@ main() {
   logged apt-get update -q || die "apt-get update failed."
   pkgs="ca-certificates xz-utils libnuma1"
   if [ -z "$BYO" ] && [ -z "$existing" ] || [ -f "$HS_STATE" ]; then
-    if apt-cache show libaio1t64 >/dev/null 2>&1; then pkgs="$pkgs libaio1t64"; else pkgs="$pkgs libaio1"; fi
+    if installable libaio1t64; then pkgs="$pkgs libaio1t64"; else pkgs="$pkgs libaio1"; fi
   fi
   if [ "$FOR" = mysql ]; then
-    if apt-cache show libglib2.0-0t64 >/dev/null 2>&1; then pkgs="$pkgs libglib2.0-0t64"; else pkgs="$pkgs libglib2.0-0"; fi
+    if installable libglib2.0-0t64; then pkgs="$pkgs libglib2.0-0t64"; else pkgs="$pkgs libglib2.0-0"; fi
     pkgs="$pkgs libatomic1 libpcre2-8-0 zstd libmariadb3"
   fi
   # shellcheck disable=SC2086

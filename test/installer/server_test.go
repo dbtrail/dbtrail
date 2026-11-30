@@ -46,8 +46,14 @@ case "$last" in
 esac
 exit 0
 `,
+	// apt-cache policy: a t64 name is only referred to by another package
+	// (no candidate) unless STUB_T64 says this system has it; "show" answers
+	// yes for both, as the real one does.
 	"apt-cache": `#!/bin/sh
-case "$2" in *t64) [ -n "$STUB_T64" ] && exit 0; exit 100 ;; esac
+case "$1 $2" in
+  "policy "*t64) echo "$2:"; echo "  Installed: (none)"; [ -n "$STUB_T64" ] && echo "  Candidate: 0.3.113-6" || echo "  Candidate: (none)" ;;
+  "policy "*) echo "$2:"; echo "  Installed: (none)"; echo "  Candidate: 1.0" ;;
+esac
 exit 0
 `,
 	"dpkg": `#!/bin/sh
