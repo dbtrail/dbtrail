@@ -356,9 +356,13 @@ removes it.
 
 - Red Hat, Rocky, Alma, Amazon Linux and other systems: the installer says so
   and points at the Docker installation.
-- On arm64 the history store's download is about 820 MB (Oracle publishes no
-  smaller build for arm64), against about 80 MB on amd64. It is unpacked
-  without its debug build, so it takes about the same room on disk.
+- Disk: the history store's programs take about 380 MB on amd64 and about
+  970 MB on arm64 (Oracle publishes no smaller build for arm64; its download
+  is about 820 MB, against about 80 MB on amd64). Its data folder starts at
+  about 2.2 GB, 2 GB of which is the redo log the tuning sets, before any
+  history. Measured on fresh Ubuntu 24.04 amd64 and Debian 12 arm64 machines.
+  Leave a few GB free beyond that: the default 8 GB disk of a cloud machine is
+  tight.
 
 ## One database family per installation
 
