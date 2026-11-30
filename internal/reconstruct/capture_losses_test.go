@@ -149,6 +149,7 @@ func TestCaptureGapStatus_recordedLosses(t *testing.T) {
 			} else {
 				q.WillReturnRows(c.losses)
 			}
+			mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 
 			gap, err := CaptureGapStatus(context.Background(), db, since, until)
 			if c.wantErr {
@@ -207,6 +208,7 @@ func TestCheckCaptureGapStatus_overwrittenLoss(t *testing.T) {
 		mock.ExpectQuery("FROM capture_losses").WillReturnRows(lossRows(
 			[3]any{since.Add(time.Hour), since.Add(2 * time.Hour), "first"},
 			[3]any{until.Add(47 * time.Hour), until.Add(48 * time.Hour), "second"}))
+		mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 		gap, err := CheckCaptureGapStatus(context.Background(), db, "mydb", "orders", since, until, allow)
 		switch {
 		case !allow && !errors.Is(err, ErrCaptureGap):
@@ -240,6 +242,7 @@ func TestCaptureGapStatus_emptyStreamStateWithLossRow(t *testing.T) {
 			defer db.Close()
 			mock.ExpectQuery("SELECT mode, binlog_file").WillReturnError(sql.ErrNoRows)
 			mock.ExpectQuery("FROM capture_losses").WillReturnRows(c.rows)
+			mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 			gap, err := CaptureGapStatus(context.Background(), db, since, until)
 			if err != nil {
 				t.Fatalf("CaptureGapStatus: %v", err)
@@ -249,6 +252,63 @@ func TestCaptureGapStatus_emptyStreamStateWithLossRow(t *testing.T) {
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Errorf("expectations: %v", err)
+			}
+		})
+	}
+}
+
+// Losses capture could not write into capture_losses are marked in
+// stream_state (loss_record_incomplete_*): a window that overlaps that stretch
+// is not evaluable, whatever capture_losses says; one outside it is evaluated
+// as usual; a failed read of the mark is an error.
+func TestCaptureGapStatus_incompleteLossRecord(t *testing.T) {
+	since := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name            string
+		from, to        any
+		markErr         error
+		wantErr         bool
+		wantUnevaluable bool
+	}{
+		{"a mark overlapping the window is not evaluable", since.Add(24 * time.Hour), since.Add(48 * time.Hour), nil, false, true},
+		{"a mark with no known start before the window's end is not evaluable", nil, until.Add(24 * time.Hour), nil, false, true},
+		{"a mark that ended before the window leaves it evaluable", since.Add(-48 * time.Hour), since.Add(-24 * time.Hour), nil, false, false},
+		{"a mark that starts after the window leaves it evaluable", until.Add(time.Hour), until.Add(2 * time.Hour), nil, false, false},
+		{"no mark", nil, nil, nil, false, false},
+		{"a failed read of the mark is an error", nil, nil, errors.New("connection reset"), true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.MatchExpectationsInOrder(false)
+			mock.ExpectQuery("SELECT mode, binlog_file").WillReturnRows(streamStateRows(nil, nil))
+			mock.ExpectQuery("FROM capture_losses").WillReturnRows(lossRows())
+			q := mock.ExpectQuery("loss_record_incomplete")
+			if c.markErr != nil {
+				q.WillReturnError(c.markErr)
+			} else {
+				q.WillReturnRows(sqlmock.NewRows([]string{"from", "until"}).AddRow(c.from, c.to))
+			}
+			gap, err := CaptureGapStatus(context.Background(), db, since, until)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("CaptureGapStatus = (%+v, %v), want error: %v", gap, err, c.wantErr)
+			}
+			if c.wantErr {
+				return
+			}
+			if got := gap != nil && gap.Unevaluable; got != c.wantUnevaluable {
+				t.Fatalf("gap = %+v, want not evaluable: %v", gap, c.wantUnevaluable)
+			}
+			if gap != nil {
+				r := gap.Reason()
+				t.Logf("reason: %s", r)
+				if !strings.Contains(r, "could not record in capture_losses") || strings.Contains(r, "--") || strings.Contains(r, "MySQL") {
+					t.Errorf("reason %q should name the unrecorded loss and no flag or product", r)
+				}
 			}
 		})
 	}

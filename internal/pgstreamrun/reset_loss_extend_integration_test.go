@@ -191,10 +191,10 @@ func TestIntegrationPGResetExtensionFailureFailsTheRun(t *testing.T) {
 	}
 	// After replication started: the hook returns it, and the capturer fails
 	// the run on it.
-	if err := afterStartedHook(true, indexDB)(ctx); !errors.Is(err, boom) {
+	if err := afterStartedHook(true, indexDB, "s", func() bool { return false })(ctx); !errors.Is(err, boom) {
 		t.Fatalf("afterStartedHook = %v, want the extension's failure", err)
 	}
-	if afterStartedHook(false, indexDB) != nil {
+	if afterStartedHook(false, indexDB, "s", func() bool { return false }) != nil {
 		t.Fatal("a resume must not extend a reset's loss")
 	}
 }

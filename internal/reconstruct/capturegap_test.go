@@ -17,6 +17,10 @@ import (
 // which is what every test here written before the table existed exercises.
 var errNoLossesTable = &mysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"}
 
+// errNoMarkerColumn is the same index's answer for the incomplete-record
+// columns of stream_state: not there yet, so nothing set them.
+var errNoMarkerColumn = &mysql.MySQLError{Number: 1054, Message: "Unknown column 'loss_record_incomplete_from' in 'field list'"}
+
 // streamStateRows builds the sqlmock row set loadStreamStateCore expects,
 // with gap_lost_at/gap_lost_detail set to the given values (nil = SQL NULL).
 func streamStateRows(gapLostAt any, gapLostDetail any) *sqlmock.Rows {
@@ -47,6 +51,7 @@ func TestCheckCaptureGap_gapInsideWindow_strictRefuses(t *testing.T) {
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+	mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 
 	err = CheckCaptureGap(context.Background(), db, "mydb", "orders", since, until, false)
 	if err == nil {
@@ -79,6 +84,7 @@ func TestCheckCaptureGap_gapInsideWindow_allowGapsWarnsOnly(t *testing.T) {
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+	mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 
 	if err := CheckCaptureGap(context.Background(), db, "mydb", "orders", since, until, true); err != nil {
 		t.Fatalf("expected nil error under --allow-gaps, got: %v", err)
@@ -106,6 +112,7 @@ func TestCheckCaptureGap_gapOutsideWindow_noError(t *testing.T) {
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+	mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 
 	if err := CheckCaptureGap(context.Background(), db, "mydb", "orders", since, until, false); err != nil {
 		t.Fatalf("expected nil error when gap_lost_at is outside the window, got: %v", err)
@@ -130,6 +137,7 @@ func TestCheckCaptureGap_noGapRecorded_noError(t *testing.T) {
 	mock.ExpectQuery("SELECT source_health").
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+	mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 
 	if err := CheckCaptureGap(context.Background(), db, "mydb", "orders", since, until, false); err != nil {
 		t.Fatalf("expected nil error when gap_lost_at is NULL, got: %v", err)
@@ -266,6 +274,7 @@ func TestCaptureGapStatus_emptyStreamState_noVerdict(t *testing.T) {
 	until := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
 	mock.ExpectQuery("SELECT mode, binlog_file").WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+	mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 
 	gap, err := CaptureGapStatus(context.Background(), db, since, until)
 	if err != nil {
@@ -317,6 +326,7 @@ func TestCaptureGapStatus_acknowledgedLoss(t *testing.T) {
 			mock.ExpectQuery("SELECT gap_acked_at FROM stream_state").
 				WillReturnRows(sqlmock.NewRows([]string{"gap_acked_at"}).AddRow(c.ackedAt))
 			mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+			mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 
 			gap, err := CaptureGapStatus(context.Background(), db, since, until)
 			if err != nil {
@@ -342,6 +352,7 @@ func TestCaptureGapStatus_acknowledgedLoss(t *testing.T) {
 			mock.ExpectQuery("SELECT gap_acked_at FROM stream_state").
 				WillReturnRows(sqlmock.NewRows([]string{"gap_acked_at"}).AddRow(c.ackedAt))
 			mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+			mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 			if err := CheckCaptureGap(context.Background(), db, "mydb", "orders", since, until, false); !errors.Is(err, ErrCaptureGap) {
 				t.Errorf("CheckCaptureGap = %v, want ErrCaptureGap", err)
 			}
@@ -378,6 +389,7 @@ func TestCaptureGapStatus_noAckColumn_stillEvaluable(t *testing.T) {
 			mock.ExpectQuery("SELECT gap_acked_at FROM stream_state").
 				WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'gap_acked_at' in 'field list'"})
 			mock.ExpectQuery("FROM capture_losses").WillReturnError(errNoLossesTable)
+			mock.ExpectQuery("loss_record_incomplete").WillReturnError(errNoMarkerColumn)
 			gap, err := CaptureGapStatus(context.Background(), db, since, until)
 			if err != nil {
 				t.Fatalf("CaptureGapStatus: %v", err)

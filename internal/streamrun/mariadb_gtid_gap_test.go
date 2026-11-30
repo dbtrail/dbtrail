@@ -453,6 +453,8 @@ func advancedTestState() *streamState {
 const (
 	stampStmtRE      = `(?s)INSERT INTO stream_state.*gap_lost_at`
 	lossRowStmtRE    = `(?s)INSERT INTO capture_losses`
+	lossStartStmtRE  = `(?s)SELECT LEAST\(COALESCE\(ss.last_event_time`
+	markStmtRE       = `(?s)UPDATE stream_state SET\s+loss_record_incomplete_from`
 	checkpointStmtRE = `(?s)INSERT INTO stream_state.*ON DUPLICATE KEY UPDATE\s+mode\s+= VALUES\(mode\)`
 )
 
@@ -570,7 +572,12 @@ func TestPersistGapAutoAdvance_lossRowFirst(t *testing.T) {
 			defer db.Close()
 			mock.ExpectExec(lossRowStmtRE).WillReturnError(c.lossErr)
 			if !c.wantErr {
+				// The loss is not in capture_losses: where it starts is read
+				// before the stamp, and stream_state is marked after it and
+				// before the advance.
+				mock.ExpectQuery(lossStartStmtRE).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
 				mock.ExpectExec(stampStmtRE).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(markStmtRE).WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectExec(checkpointStmtRE).WillReturnResult(sqlmock.NewResult(0, 1))
 			}
 			err = persistGapAutoAdvance(db, advancedTestState(), "events lost")
@@ -586,5 +593,29 @@ func TestPersistGapAutoAdvance_lossRowFirst(t *testing.T) {
 				t.Errorf("expectations: %v", err)
 			}
 		})
+	}
+}
+
+// The last resort: when the loss is not in capture_losses AND stream_state
+// cannot be marked either, nothing is advanced. A loss in no record at all
+// would let every reader take its window for complete.
+func TestPersistGapAutoAdvance_unmarkableLossFailsClosed(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	markErr := &drivermysql.MySQLError{Number: 1054, Message: "Unknown column 'loss_record_incomplete_from' in 'field list'"}
+	mock.ExpectExec(lossRowStmtRE).WillReturnError(&drivermysql.MySQLError{Number: 1142, Message: "INSERT command denied to user 'cap'@'%' for table 'capture_losses'"})
+	mock.ExpectQuery(lossStartStmtRE).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(nil))
+	mock.ExpectExec(stampStmtRE).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(markStmtRE).WillReturnError(markErr)
+	// No checkpoint expectation: the advance must not run.
+	err = persistGapAutoAdvance(db, advancedTestState(), "events lost")
+	if !errors.Is(err, markErr) {
+		t.Fatalf("persistGapAutoAdvance = %v, want the mark's failure", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("expectations: %v", err)
 	}
 }

@@ -179,3 +179,39 @@ func TestCaptureGapInWindow_lossesReadFailures(t *testing.T) {
 		})
 	}
 }
+
+// The stream_state mark of losses capture_losses could not take: a window
+// overlapping it is unknown (closed window), one outside it is evaluated.
+func TestCaptureGapInWindow_incompleteLossRecord(t *testing.T) {
+	since := riBase
+	until := riBase.Add(2 * time.Hour)
+	for _, c := range []struct {
+		name     string
+		from, to any
+		want     captureGapVerdict
+	}{
+		{"overlapping the window", since.Add(30 * time.Minute), since.Add(time.Hour), captureGapUnknown},
+		{"ending exactly at since (closed window)", since.Add(-time.Hour), since, captureGapUnknown},
+		{"ending before the window", since.Add(-2 * time.Hour), since.Add(-time.Hour), captureGapNoneStamped},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.MatchExpectationsInOrder(false)
+			mock.ExpectQuery("SELECT mode, binlog_file").WillReturnRows(sqlmock.NewRows([]string{
+				"mode", "binlog_file", "binlog_position", "gtid_set",
+				"events_indexed", "last_event_time", "last_checkpoint",
+				"server_id", "bintrail_id", "gap_lost_at", "gap_lost_detail",
+			}).AddRow("position", "binlog.000001", int64(100), "", int64(0), nil, riBase, uint32(1), "b-1", nil, nil))
+			mock.ExpectQuery("FROM capture_losses").WillReturnRows(sqlmock.NewRows([]string{"lost_from", "lost_at", "detail"}))
+			mock.ExpectQuery("loss_record_incomplete").WillReturnRows(sqlmock.NewRows([]string{"from", "until"}).AddRow(c.from, c.to))
+			v, why, err := captureGapInWindow(context.Background(), db, since, until)
+			if err != nil || v != c.want {
+				t.Fatalf("captureGapInWindow = (%d, %q, %v), want %d", v, why, err, c.want)
+			}
+		})
+	}
+}

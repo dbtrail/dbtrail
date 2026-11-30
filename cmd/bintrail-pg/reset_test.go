@@ -224,6 +224,7 @@ func TestClearCheckpoint_RealCheckpointStampsLoss(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
 	// The discarded range goes to capture_losses first, while the row still
 	// holds the checkpoint it starts from.
+	mock.ExpectQuery(`SELECT LEAST\(COALESCE\(last_event_time`).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(nil))
 	mock.ExpectExec(`INSERT INTO capture_losses`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -273,6 +274,7 @@ func TestClearCheckpoint_IndexWithoutGapAckedAt(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
 	// The discarded range goes to capture_losses first, while the row still
 	// holds the checkpoint it starts from.
+	mock.ExpectQuery(`SELECT LEAST\(COALESCE\(last_event_time`).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(nil))
 	mock.ExpectExec(`INSERT INTO capture_losses`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -312,6 +314,7 @@ func TestClearCheckpoint_StampFailureIsNotRetried(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(7)))
+	mock.ExpectQuery(`SELECT LEAST\(COALESCE\(last_event_time`).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(nil))
 	mock.ExpectExec(`INSERT INTO capture_losses`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at`).WillReturnError(errors.New("lock wait timeout"))
 	mock.ExpectRollback()
@@ -466,11 +469,15 @@ func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
 			mock.ExpectBegin()
 			mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
 				WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
+			mock.ExpectQuery(`SELECT LEAST\(COALESCE\(last_event_time`).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(nil))
 			mock.ExpectExec(`INSERT INTO capture_losses`).WillReturnError(c.lossErr)
 			if c.wantErr {
 				mock.ExpectRollback()
 			} else {
 				mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at`).WillReturnResult(sqlmock.NewResult(0, 1))
+				// Not in capture_losses: stream_state is marked, in the same
+				// transaction.
+				mock.ExpectExec(`UPDATE stream_state SET\s+loss_record_incomplete_from`).WillReturnResult(sqlmock.NewResult(0, 1))
 				for _, col := range []string{"caught_up_at", "pg_caught_up_source_at", "pg_capture_from_lsn"} {
 					mock.ExpectExec(`UPDATE stream_state SET ` + col + ` = NULL WHERE id = 1`).WillReturnResult(sqlmock.NewResult(0, 1))
 				}
@@ -493,3 +500,28 @@ func TestClearCheckpoint_LossRowBeforeStamp(t *testing.T) {
 }
 
 var errLossRowTimeout = errors.New("lock wait timeout")
+
+// The last resort for a reset: the discard is not in capture_losses and the
+// stream_state mark cannot be written either. Nothing is cleared.
+func TestClearCheckpoint_unmarkableLossFailsClosed(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	markErr := &mysql.MySQLError{Number: 1054, Message: "Unknown column 'loss_record_incomplete_from' in 'field list'"}
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT flavor, binlog_position FROM stream_state.*FOR UPDATE").
+		WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_position"}).AddRow("postgres", uint64(0x1A2B3C4)))
+	mock.ExpectQuery(`SELECT LEAST\(COALESCE\(last_event_time`).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(nil))
+	mock.ExpectExec(`INSERT INTO capture_losses`).WillReturnError(&mysql.MySQLError{Number: 1146, Message: "Table 'idx.capture_losses' doesn't exist"})
+	mock.ExpectExec(`UPDATE stream_state SET\s+gap_lost_at`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE stream_state SET\s+loss_record_incomplete_from`).WillReturnError(markErr)
+	mock.ExpectRollback()
+	if _, err := clearCheckpoint(context.Background(), db); !errors.Is(err, markErr) {
+		t.Fatalf("clearCheckpoint = %v, want the mark's failure", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("expectations: %v", err)
+	}
+}

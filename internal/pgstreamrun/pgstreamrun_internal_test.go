@@ -303,6 +303,7 @@ func TestPersistSlotLostPG_stampWithdrawsAcknowledgement(t *testing.T) {
 
 	// The loss row comes first, while stream_state still holds the checkpoint
 	// the loss starts from.
+	mock.ExpectQuery(`SELECT LEAST\(COALESCE\(last_event_time`).WillReturnRows(sqlmock.NewRows([]string{"f"}).AddRow(nil))
 	mock.ExpectExec(`INSERT INTO capture_losses`).
 		WithArgs("slot lost", "slot lost").
 		WillReturnResult(sqlmock.NewResult(1, 1))
