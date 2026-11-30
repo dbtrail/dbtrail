@@ -649,7 +649,10 @@ binary log position), so the copy answers that server alone. Resultsets are stre
 in the router. The one exception is a `SELECT` whose plan says it is
 expensive: it runs on the copy, and if the copy rejects it (DuckDB does not
 know the syntax, the table is not in the copy, the result exceeds the
-port's row or cell cap), MySQL runs it. A copy that is busy does not reject
+port's row or cell cap), MySQL runs it. A second exception is a `SELECT`
+written in the copy's SQL that MySQL cannot plan: the copy answers it, with
+the copy's meaning
+([The router](#the-router-the-process-that-serves-the-port), "A statement written for the copy"). A copy that is busy does not reject
 it: the read waits its turn. It does not fall back onto MySQL because of load
 ([A busy copy](#a-busy-copy-the-read-waits-its-turn)). Nothing the client sends
 needs to change. For what MySQL answers, the
@@ -3230,7 +3233,9 @@ The router does the counting, so the numbers are read from the router:
   `bintrail_read_routing_decisions_total{server, route, reason}`. `server`
   is the registry id, `route` is `copy`, `mysql` or `refused` (a statement
   nobody ran), and `reason` is one of
-  a closed set: `expensive_plan` (the copy answered), `heavy_on_copy` (the
+  a closed set: `expensive_plan` (the copy answered), `copy_dialect` (the
+  copy answered a statement written in its own SQL that MySQL could not
+  plan), `heavy_on_copy` (the
   copy answered an expensive statement sent as text that a veto, or one of
   the copy's own refusals, would have kept on MySQL for how the copy
   computes, sorts or prints a value: its answer may differ from MySQL's),
@@ -3588,20 +3593,33 @@ of routing. `sql-compare` needs such a connection (`--copy-dsn
 'shop@copy:<password>@tcp(...)/'`) when routing is on. A server whose own
 name ends in `@copy` is found under its name first.
 
-A routed connection reads every statement as the source's SQL, so a
-statement written for the copy (DuckDB SQL) goes to the source, which cannot
-plan it, and fails there, often with an error about something else: a
-`time_bucket(..., TIMESTAMP '1970-01-01')` fails on MySQL with 1525
-`Incorrect DATETIME value: '1970-01-01'`, because MySQL refuses the date
-before it reaches the function. When such a statement calls a function only
-the copy has (`time_bucket`, `date_trunc`, `strftime`, `strptime`,
-`string_agg`, `epoch` and a few more) or uses the copy's `::` cast, the error
-keeps the source's code and text and adds why and what to do: `(DBTrail:
-time_bucket is DuckDB SQL, for the copy. This connection is routed, so the
-statement went to the source. To use the copy, connect as shop@copy with the
-port's password)`. A prepared statement the source refuses to prepare gets
-the same. Any other error of the source comes back exactly as the source sent
-it.
+**A statement written for the copy, on a routed connection.** A routed
+connection reads a statement as the source's SQL first. A `SELECT` written
+for the copy (DuckDB SQL) is one the source cannot plan: MySQL refuses even
+its `EXPLAIN`. When such a statement, sent as text, calls a function only the
+copy has (`time_bucket`, `date_trunc`, `date_part`, `date_diff`, `strftime`,
+`strptime`, `string_agg`, `epoch`, `epoch_ms`, `make_date`,
+`make_timestamp`, `regexp_matches`, `arg_max`, `arg_min`, `count_if`,
+`list_value`) or uses the copy's `::` cast, the copy answers it, and the
+router counts it as `copy_dialect`. It is held to every check an expensive
+`SELECT` is held to before the copy answers: not in a transaction, the
+copy's lag limit, the connection's session settings, the server's hidden
+tables and columns, and the row and cell caps. A function of the client's
+own of that name that MySQL can plan stays MySQL's.
+
+When the copy cannot take it (one of those checks, a session time zone other
+than UTC together with a construct the copy computes otherwise, a table not
+in the copy, a result over the cap), it goes to MySQL, which refuses it,
+often with an error about something else: a `time_bucket(...,
+TIMESTAMP '1970-01-01')` fails on MySQL with 1525 `Incorrect DATETIME value:
+'1970-01-01'`, because MySQL refuses the date before it reaches the
+function. The error keeps the source's code and text and adds why and what
+to do: `(DBTrail: time_bucket is DuckDB SQL, for the copy. This connection is
+routed, so the statement went to the source. To use the copy, connect as
+shop@copy with the port's password)`. A prepared statement is never answered
+this way: it is prepared on the source, which refuses it, and that error gets
+the same sentence. Any other error of the source, including one for a
+statement written for MySQL, comes back exactly as the source sent it.
 
 **What a connection the copy answers alone refuses.** Routing off, a server
 that cannot be forwarded for, or a `@copy` user: there is no MySQL to send a

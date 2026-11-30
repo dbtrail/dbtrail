@@ -71,6 +71,9 @@ type FreeSQL interface {
 // statement whose plan is cheap is FORWARDED to
 // MySQL and answered with MySQL's own result; only a SELECT whose plan is
 // expensive runs on the copy, and when the copy refuses it MySQL runs it
+// instead. A SELECT sent as text in the copy's SQL that MySQL cannot plan
+// goes to the copy too (#3377, copyDialectUnplanned), and when the copy
+// refuses it MySQL runs it
 // instead. The implementation (internal/readrouter) holds one upstream
 // MySQL connection per client connection, so transactions and USE behave as
 // on MySQL itself, and once that connection is lost it says so on every
@@ -243,6 +246,13 @@ const RouteReasonTablesUnchanged RouteReason = "tables_unchanged"
 // may differ from MySQL's. Apart from expensive_plan, so the tally shows how
 // many answers may.
 const RouteReasonHeavyOnCopy RouteReason = "heavy_on_copy"
+
+// RouteReasonCopyDialect: the copy answered a statement sent as text that is
+// written in the copy's SQL (a function only the copy has, or its :: cast)
+// and that the source could not plan (#3377). MySQL could only have refused
+// it. Apart from expensive_plan and heavy_on_copy: the source gave no plan,
+// and the answer is the copy's by what the client wrote.
+const RouteReasonCopyDialect RouteReason = "copy_dialect"
 
 // RouteReasonCopyBehindSource: the server has a limit on how far behind the
 // source the copy may answer (#2777), and the data the statement would read
@@ -534,6 +544,11 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 			// under an expired deadline drops the connection to it, which is
 			// the client's session there. An answer already in hand must not
 			// cost that.
+			// Not for a statement in the copy's SQL: the source could not
+			// plan it, and cannot name its columns either.
+			if h.heavy.dialect != "" {
+				return res, nil
+			}
 			namesCtx, done := h.queryContext()
 			defer done()
 			names, err := h.router.ColumnNames(namesCtx, qstr)
@@ -680,6 +695,22 @@ func (h *Handler) nameAsSource(res *mysql.Result, names []string, err error) {
 	}
 }
 
+// copyDialectUnplanned is the call of the copy's SQL (readrouter.
+// CopyDialectCall) of a statement the source refused to plan, or "": the
+// statement can then be answered by the copy alone (#3377). Only for a
+// statement sent as text, as an expensive one let past a veto is (heavy.go):
+// a prepared one is prepared on the source first, which refuses it, and its
+// executions never get here. Only when the source itself refused the plan,
+// with its own error: a lost connection, or an answer the port could not
+// read, says nothing of the statement.
+func (h *Handler) copyDialectUnplanned(qstr string, explainErr error, text bool) string {
+	var me *mysql.MyError
+	if !text || explainErr == nil || !errors.As(explainErr, &me) || readrouter.IsLost(explainErr) {
+		return ""
+	}
+	return readrouter.CopyDialectCall(qstr)
+}
+
 // maxErrMsg is the most of an error message the mysql client shows: its
 // MYSQL_ERRMSG_SIZE is 512 bytes, the last one a NUL.
 const maxErrMsg = 511
@@ -690,8 +721,8 @@ const erQueryTimeout = 3024
 
 // copyDialectHint is what a SELECT forwarded to the source gets back when it
 // was written in the copy's SQL (#3377). On a routed connection such a
-// statement goes to MySQL (the source cannot plan it, so the router cannot
-// send it to the copy), which refuses it, and often for something else
+// statement goes to the copy (copyDialectUnplanned), and to MySQL when the
+// copy cannot take it or it was prepared: MySQL refuses it, often for something else
 // than the copy's function: tplytics' DuckDB text of a sales trend failed
 // with 1525 "Incorrect DATETIME value: '1970-01-01'", MySQL refusing the
 // copy's TIMESTAMP '1970-01-01' before it reached time_bucket. MySQL's error
@@ -883,6 +914,15 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// snapshot listing (an S3 call on an S3 copy), and the cheap reads
 	// this exists to keep fast must not pay it.
 	d, err := ops.decide()
+	if call := h.copyDialectUnplanned(qstr, err, ops.text); call != "" {
+		// Written in the copy's SQL, which the source could not plan
+		// (#3377): only the copy can answer it, so it goes there, held to
+		// every check below as an expensive statement is. What the copy
+		// cannot take still goes to the source, which refuses it, and its
+		// error then says why (copyDialectHint).
+		h.heavy.dialect = call
+		d, err = readrouter.Decision{ToCopy: true, Reason: "written in the copy's SQL (" + call + "), which the source could not plan: " + err.Error()}, nil
+	}
 	if err != nil {
 		if h.heavy.relaxed != "" {
 			// Vetoed, as it was before its plan was asked for; said, or a plan
@@ -1063,7 +1103,11 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// The copy's side of the trace: forwarded statements log their reason,
 	// so a copy-served one must too, or the log reads as if nothing ever
 	// reached the copy.
-	if why := h.copyReason(unchangedWithin); why == RouteReasonHeavyOnCopy {
+	if why := h.copyReason(unchangedWithin); why == RouteReasonCopyDialect {
+		h.logger.Debug("Engine Routing: served by the copy, written in the copy's SQL, which the source could not plan",
+			"reason", d.Reason, "call", h.heavy.dialect)
+		h.observeRoute(RouteCopy, RouteReasonCopyDialect)
+	} else if why == RouteReasonHeavyOnCopy {
 		h.logger.Debug("Engine Routing: served by the copy, expensive on the source, though the copy may answer otherwise",
 			"reason", d.Reason, "construct", h.heavy.why())
 		h.observeRoute(RouteCopy, RouteReasonHeavyOnCopy)

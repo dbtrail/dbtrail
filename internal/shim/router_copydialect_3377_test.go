@@ -2,6 +2,7 @@ package shim
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -29,17 +30,17 @@ func TestRouter_copyDialectErrorSaysWhy(t *testing.T) {
 		wantHint   string // a piece of the hint, when it is
 		wantAnswer bool
 	}{
-		{name: "tplytics Q04, the plan refused", stmt: q04,
-			router:   fakeRouter{decideErr: errors.New("explain: " + mysql1525.Error()), forwardErr: mysql1525},
+		{name: "tplytics Q04, the plan not read", stmt: q04,
+			router:   fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: mysql1525},
 			wantCode: 1525, wantHint: "(DBTrail: time_bucket is DuckDB SQL, for the copy."},
 		{name: "a cheap plan, MySQL refuses the run", stmt: "SELECT strftime(d, '%Y') FROM t WHERE id = 1",
 			router:   fakeRouter{reason: "cheap", forwardErr: &mysql.MyError{Code: 1305, State: "42000", Message: "FUNCTION db.strftime does not exist"}},
 			wantCode: 1305, wantHint: "(DBTrail: strftime is DuckDB SQL"},
 		{name: "the copy's cast", stmt: "SELECT d::DATE FROM t",
-			router:   fakeRouter{decideErr: errors.New("explain: 1064"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: "You have an error in your SQL syntax"}},
+			router:   fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: "You have an error in your SQL syntax"}},
 			wantCode: 1064, wantHint: "(DBTrail: a :: cast is DuckDB SQL"},
 		{name: "a statement written for MySQL", stmt: "SELECT TIMESTAMP '1970-01-01' FROM t",
-			router:   fakeRouter{decideErr: errors.New("explain: " + mysql1525.Error()), forwardErr: mysql1525},
+			router:   fakeRouter{decideErr: fmt.Errorf("explain: %w", mysql1525), forwardErr: mysql1525},
 			wantCode: 1525, wantMsg: "Incorrect DATETIME value: '1970-01-01'"},
 		{name: "a function of the client's own, answered", stmt: "SELECT time_bucket(1, d) FROM t",
 			router:     fakeRouter{decideErr: errors.New("explain: 1345")},
@@ -108,7 +109,7 @@ func TestRouter_copyDialectErrorSaysWhy(t *testing.T) {
 func TestRouter_copyDialectHintFitsTheClient(t *testing.T) {
 	near := "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '::DATE, time_bucket(INTERVAL 1 HOUR, d) AS p, count(*) AS n FROM t GROUP BY 1 OR' at line 1"
 	for _, mysqlMsg := range []string{near, strings.Repeat("é", 300)} {
-		r := &fakeRouter{decideErr: errors.New("explain: 1064"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: mysqlMsg}}
+		r := &fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: &mysql.MyError{Code: 1064, State: "42000", Message: mysqlMsg}}
 		h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
 		h.BindActor("server:" + strings.Repeat("s", 64))
 		_, err := h.HandleQuery("SELECT d::DATE, time_bucket(INTERVAL 1 HOUR, d) FROM t")
@@ -166,11 +167,105 @@ func TestRouter_copyDialectPrepareSaysWhy(t *testing.T) {
 // A lost connection is not MySQL's answer: it stays the port's own error.
 func TestRouter_copyDialectLostConnectionUnchanged(t *testing.T) {
 	lost := &mysql.MyError{Code: readrouter.CodeUpstreamLost, State: "08S01", Message: "the connection to the source was lost"}
-	r := &fakeRouter{decideErr: errors.New("explain: boom"), forwardErr: lost}
+	r := &fakeRouter{decideErr: fmt.Errorf("explain: %w", lost), forwardErr: lost}
 	h := routingHandler(t, r, &fakeFreeSQL{updatedAt: time.Now()}, time.Minute)
 	_, err := h.HandleQuery("SELECT time_bucket(1, d) FROM t")
 	var me *mysql.MyError
 	if !errors.As(err, &me) || me.Message != lost.Message {
 		t.Errorf("error = %v, want the lost connection as it was", err)
+	}
+}
+
+// #3377, the owner's decision: a SELECT sent as text in the copy's SQL that
+// the source refused to plan is answered by the copy, counted as
+// copy_dialect, when the copy can take it. Each case is one guard: what does
+// not pass it is decided as before, forwarded, and MySQL's error says why.
+func TestRouter_copyDialectAnsweredByCopy(t *testing.T) {
+	// Q04's shape without its division, whose veto is decided apart (and
+	// read again by #3377's integration test with the division).
+	const q04 = "SELECT time_bucket(to_seconds(1800), o_entry_d, TIMESTAMP '1970-01-01') AS p, COUNT(*), SUM(a) FROM orders GROUP BY 1 ORDER BY 1"
+	refused := &mysql.MyError{Code: 1525, State: "HY000", Message: "Incorrect DATETIME value: '1970-01-01'"}
+	planRefused := fmt.Errorf("explain: %w", refused)
+	lost := &mysql.MyError{Code: readrouter.CodeUpstreamLost, State: "08S01", Message: "the connection to the source was lost"}
+	fresh := time.Now()
+	cases := []struct {
+		name     string
+		stmt     string
+		router   fakeRouter
+		copyErr  error
+		copyAge  time.Time
+		want     string // the observed decision
+		wantSide string // "copy", or "error" for MySQL's error with the hint, "error-as-is" without it
+	}{
+		{"tplytics Q04", q04, fakeRouter{decideErr: planRefused, forwardErr: refused}, nil, fresh, "copy/copy_dialect", "copy"},
+		{"a :: cast", "SELECT d::DATE, count(*) FROM t GROUP BY 1", fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1064, State: "42000", Message: "syntax"}), forwardErr: refused}, nil, fresh, "copy/copy_dialect", "copy"},
+		{"written for MySQL", "SELECT COUNT(*) FROM orders WHERE o_entry_d >= TIMESTAMP '1970-01-01'", fakeRouter{decideErr: planRefused, forwardErr: refused}, nil, fresh, "mysql/explain_failed", "error-as-is"},
+		{"the plan was not read", q04, fakeRouter{decideErr: errors.New("explain: no plan returned"), forwardErr: refused}, nil, fresh, "mysql/explain_failed", "error"},
+		{"the source was lost", q04, fakeRouter{decideErr: fmt.Errorf("explain: %w", lost), forwardErr: lost}, nil, fresh, "mysql/upstream_lost", "error-as-is"},
+		{"the copy refuses it", q04, fakeRouter{decideErr: planRefused, forwardErr: refused}, errors.New("Catalog Error: Table with name orders does not exist"), fresh, "mysql/copy_refused", "error"},
+		{"the copy's age is unknown", q04, fakeRouter{decideErr: planRefused, forwardErr: refused}, nil, time.Time{}, "mysql/copy_age_unknown", "error"},
+		{"in a transaction", q04, fakeRouter{decideErr: planRefused, forwardErr: refused, inTxn: true}, nil, fresh, "mysql/in_transaction", "error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			r := tc.router
+			f := &fakeFreeSQL{res: oneCell("side", "VARCHAR", "copy"), err: tc.copyErr, updatedAt: tc.copyAge}
+			h := observedHandler(t, &r, f, time.Minute, &got)
+			h.BindActor("server:shop")
+			res, err := h.HandleQuery(tc.stmt)
+			if len(got) != 1 || got[0] != tc.want {
+				t.Errorf("observed %v, want [%s]", got, tc.want)
+			}
+			switch tc.wantSide {
+			case "copy":
+				if err != nil {
+					t.Fatalf("HandleQuery: %v", err)
+				}
+				if c := firstCell(t, res); c != "copy" {
+					t.Errorf("answered by %s, want the copy", c)
+				}
+				if len(r.forwarded) != 0 {
+					t.Errorf("forwarded %v as well", r.forwarded)
+				}
+				if f.gotStmt != tc.stmt || !f.gotSess.HeavyOnCopy {
+					t.Errorf("the copy ran %q (heavy %v), want the statement as written, as an expensive one", f.gotStmt, f.gotSess.HeavyOnCopy)
+				}
+				// The source cannot name the columns of what it cannot plan.
+				if len(r.namesAsked) != 0 {
+					t.Errorf("the source was asked for the column names: %v", r.namesAsked)
+				}
+			case "error", "error-as-is":
+				var me *mysql.MyError
+				if !errors.As(err, &me) {
+					t.Fatalf("error = %v, want MySQL's", err)
+				}
+				want := r.forwardErr.(*mysql.MyError)
+				hinted := strings.Contains(me.Message, "(DBTrail: ")
+				if me.Code != want.Code || !strings.HasPrefix(me.Message, want.Message) || hinted != (tc.wantSide == "error") {
+					t.Errorf("error %d %q, want MySQL's %d %q (hint: %v)", me.Code, me.Message, want.Code, want.Message, tc.wantSide == "error")
+				}
+			}
+		})
+	}
+}
+
+// A prepared statement is not answered this way: its executions are typed by
+// the source's PREPARE. One the source did prepare (a function of the
+// client's own, say) whose plan then fails at an execution stays MySQL's.
+func TestRouter_copyDialectPreparedStaysOnMySQL(t *testing.T) {
+	var got []string
+	r := &fakeRouter{decideErr: fmt.Errorf("explain: %w", &mysql.MyError{Code: 1525, State: "HY000", Message: "Incorrect DATETIME value: '1970-01-01'"})}
+	f := &fakeFreeSQL{res: oneCell("side", "VARCHAR", "copy"), updatedAt: time.Now()}
+	h := observedHandler(t, r, f, time.Minute, &got)
+	_, _, ctx, err := h.HandleStmtPrepare("SELECT time_bucket(INTERVAL 1 HOUR, d), count(*) FROM t WHERE k = ? GROUP BY 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.HandleStmtExecute(ctx, "", []any{int64(1)}); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if f.calls != 0 || len(got) == 0 || got[len(got)-1] == "copy/copy_dialect" {
+		t.Errorf("copy calls %d, observed %v: a prepared statement went to the copy", f.calls, got)
 	}
 }

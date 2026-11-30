@@ -37,6 +37,10 @@ type heavyState struct {
 	// waived is the first refusal the copy let the statement past
 	// (sqlsandbox.Result.Waived), "" for none.
 	waived string
+	// dialect is the call of the copy's SQL a statement the source could
+	// not plan holds (#3377): it is sent to the copy with no plan, "" for
+	// none (copyDialectUnplanned).
+	dialect string
 }
 
 // why is what the answer may differ for: the veto, or the copy's refusal.
@@ -48,11 +52,14 @@ func (s heavyState) why() string {
 }
 
 // copyReason is the reason the copy's answer to the statement is counted
-// under: heavy_on_copy when it was let past a veto or a refusal, whatever
+// under: copy_dialect for a statement in the copy's SQL the source could not
+// plan; heavy_on_copy when it was let past a veto or a refusal, whatever
 // else holds; tables_unchanged past the copy's age limit; expensive_plan
 // otherwise.
 func (h *Handler) copyReason(unchangedWithin time.Duration) RouteReason {
 	switch {
+	case h.heavy.dialect != "":
+		return RouteReasonCopyDialect
 	case h.heavy.on && h.heavy.why() != "":
 		return RouteReasonHeavyOnCopy
 	case unchangedWithin > 0:
