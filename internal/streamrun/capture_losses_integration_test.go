@@ -292,6 +292,16 @@ func TestIntegrationCaptureLosses_perTableGrantsWithoutTheTable(t *testing.T) {
 			if detail.String != "purged while down" || file != "binlog.000007" {
 				t.Fatalf("register %q, checkpoint file %q: want the loss stamped and the checkpoint advanced", detail.String, file)
 			}
+			// And the loss, missing from capture_losses, is marked in
+			// stream_state: a window around it is not evaluable for readers.
+			mark, set, err := status.LoadLossRecordIncomplete(ctx, root)
+			if err != nil || !set {
+				t.Fatalf("no incomplete-record mark after an unrecorded loss (set %v, err %v)", set, err)
+			}
+			now := time.Now().UTC()
+			if !mark.Overlaps(now.Add(-time.Hour), now.Add(time.Hour), false) {
+				t.Fatalf("the mark %+v does not cover the loss just recorded", mark)
+			}
 		})
 	}
 }

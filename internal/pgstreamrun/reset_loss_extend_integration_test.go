@@ -310,3 +310,63 @@ func TestIntegrationPGRestartAfterResetKeepsTheLossEnd(t *testing.T) {
 		t.Fatalf("a restart with nothing captured moved the reset's loss end from %v to %v", first, again)
 	}
 }
+
+// (security 4) The capture after a reset closes the reset's loss. If its slot
+// is then dropped and a later first run has to CREATE another, what was
+// committed in between is lost too: a new loss is recorded, the closed row
+// does not hide it.
+func TestIntegrationPGSlotCreatedAgainAfterAClosedResetLoss(t *testing.T) {
+	const slot, pub, tbl = "bintrail_lossrec_reset4", "bintrail_lossrec_reset4_pub", "lossrec_reset4_t"
+	pgDSN, repl, dbName, indexDB, pg, _ := resetPGSetup(t, slot, pub, tbl)
+	run := func() {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		runErr := make(chan error, 1)
+		go func() {
+			runErr <- One(ctx, Config{
+				IndexDSN: testutil.BaseDSN() + "/" + dbName, ReplDSN: repl, QueryDSN: pgDSN,
+				SlotName: slot, Publication: pub, ServerID: 4242, Tables: "public." + tbl,
+				BatchSize: 100, Checkpoint: 200 * time.Millisecond,
+			})
+		}()
+		waitCaughtUp(t, "capture attached", 30*time.Second, func() bool {
+			var active bool
+			return pg.QueryRow(context.Background(), "SELECT active FROM pg_replication_slots WHERE slot_name=$1", slot).Scan(&active) == nil && active
+		})
+		cancel()
+		if err := <-runErr; err != nil {
+			t.Fatalf("One: %v", err)
+		}
+	}
+	rows := func() (n int, newest string) {
+		t.Helper()
+		if err := indexDB.QueryRow("SELECT COUNT(*), (SELECT detail FROM capture_losses ORDER BY id DESC LIMIT 1) FROM capture_losses").Scan(&n, &newest); err != nil {
+			t.Fatal(err)
+		}
+		return n, newest
+	}
+	run()
+	if n, _ := rows(); n != 1 {
+		t.Fatalf("after the start following the reset: %d loss rows, want the reset's one", n)
+	}
+	// The slot goes away (dropped by hand, say) before any change was saved.
+	waitCaughtUp(t, "slot dropped", 30*time.Second, func() bool {
+		_, _ = pg.Exec(context.Background(), "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active", slot)
+		var n int
+		return pg.QueryRow(context.Background(), "SELECT COUNT(*) FROM pg_replication_slots WHERE slot_name = $1", slot).Scan(&n) == nil && n == 0
+	})
+	run()
+	n, newest := rows()
+	if n != 2 || !strings.Contains(newest, "was created again") {
+		t.Fatalf("after the slot was created again: %d loss rows, newest %q; want a new loss for it", n, newest)
+	}
+	var register sql.NullString
+	if err := indexDB.QueryRow("SELECT gap_lost_detail FROM stream_state WHERE id = 1").Scan(&register); err != nil || register.String != newest {
+		t.Fatalf("register %q (err %v), want the new loss stamped", register.String, err)
+	}
+	// A third start finds its slot: nothing new.
+	run()
+	if n2, _ := rows(); n2 != 2 {
+		t.Fatalf("a start that found its slot added a loss row (%d)", n2)
+	}
+}
