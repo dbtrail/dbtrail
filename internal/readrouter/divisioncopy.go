@@ -7,55 +7,39 @@ import (
 )
 
 // The routing port's division (CopyOptions.MySQLDivision): each n / d the
-// rewrite can read is written as one of the copy's macros (sqlsandbox's
-// divMacros), which divide as MySQL does, a DECIMAL, where the copy's own /
-// is a DOUBLE. MySQL holds two values of a quotient (measured on MySQL
-// 8.0.46, 8.4.13 and 9.7.4, MariaDB 11.4): the printed one, rounded half away
-// from zero to the dividend's scale plus div_precision_increment (2 / 3 is
-// 0.6667), which every version prints and groups, sorts, partitions, joins
-// and removes duplicates by; and the inner one, cut toward zero at 9 or 18
-// decimals (0.666666666), which MySQL 8.0, MySQL 8.4 and MariaDB compute
-// with (in arithmetic, a comparison, SUM, ROUND, what a derived table hands
-// on), where MySQL 9.7 computes with the printed one: 1 / 7 * 100 is 14.2857
-// on MySQL 8 and 14.2900 on MySQL 9. So the copy answers a division only
-// where every version answers alike, or differs by the last decimal alone:
+// rewrite can read with certainty is written as one of the copy's macros
+// (sqlsandbox's divMacros), which divide as MySQL does, a DECIMAL, where the
+// copy's own / is a DOUBLE. MySQL holds two values of a quotient (measured on
+// MySQL 8.0.46, 8.4.13 and 9.7.4, MariaDB 10.11 and 11.4): the printed one,
+// rounded half away from zero to the dividend's scale plus
+// div_precision_increment (2 / 3 is 0.6667), which every version prints,
+// groups, sorts and removes duplicates by; and the inner one, cut toward zero
+// at 9 or 18 decimals (0.666666666), which MySQL 8 and MariaDB compute with,
+// where MySQL 9 computes with the printed one (1 / 7 * 100 is 14.2857 on
+// MySQL 8 and 14.2900 on MySQL 9). So a division is written only where every
+// version answers alike, or differs by the last decimal alone:
 //
 //   - _bintrail_div_shown(n, d), the printed quotient: a whole column of the
 //     outermost select list, a whole GROUP BY or ORDER BY item;
 //   - _bintrail_div_round(n, d, k): ROUND(n / d, k), the division its whole
 //     first argument and k a whole number from 0 to 4 written in the
-//     statement (none is 0): MySQL 8 and MariaDB round the inner quotient to
-//     k, MySQL 9 the printed one, which differs at the last decimal only,
-//     where the inner quotient lies within half a printed unit of a half;
-//   - _bintrail_div(n, d), the inner quotient, compared on its own in
-//     WHERE, HAVING, a CASE's WHEN, an IN list or BETWEEN (and a printed
-//     column whose alias HAVING compares): a comparison MySQL 9 decides by
-//     the last decimal alone can fall the other way.
+//     statement (none is 0);
+//   - _bintrail_div(n, d), the inner quotient: compared on its own with a
+//     number written in the statement, in WHERE, HAVING or a CASE's WHEN.
 //
 // n is the product to the left of the slash, as MySQL binds * / and %
-// left to right (a * b / c is (a * b) / c), with its signs; d the one term
-// to its right.
-//
-// Left as written, which keeps the statement on MySQL (VetoOpts), unless it
-// is expensive (heavy.go): a quotient in arithmetic (k / 7 * 100, a / b / c),
-// under any call but ROUND (SUM, COALESCE, FLOOR and CEIL, which are a
-// BIGINT on MySQL, CONCAT and the other text functions), or a column of a
-// subquery, a derived table or a WITH, where the versions' two values part
-// by more than a last decimal; a division the text does not delimit with
-// certainty (a placeholder, a string, NULL, TRUE or FALSE written as a side,
-// DIV or MOD beside it, ^ or COLLATE after it, a CASE right before it, a
-// number with a signed exponent anywhere in the statement); a CASE's or an
-// IF's value; LIMIT; a join's ON, COUNT(DISTINCT) and PARTITION BY; ROUND
-// past 4 decimals (MySQL stops at the printed ones, MariaDB does not); and
-// an inner quotient in a statement that removes duplicates (DISTINCT, a
-// UNION, INTERSECT or EXCEPT, PARTITION BY) or that groups by a position or
-// by the alias of a column with a division in it. The division inside
-// FROM_UNIXTIME's argument is UnixTimeVeto's and stays as it is.
+// left to right, with its signs; d the one term to its right. Each side may
+// hold columns, numbers, + - * %, CASE and SUM, COUNT, MIN, MAX and NULLIF
+// (divSideAllowed). Where the rewrite cannot tell with certainty, the
+// division is left as written, and the routing port keeps the statement on
+// MySQL for it (VetoOpts) unless it is expensive (heavy.go): that costs
+// speed, never an answer. The division inside FROM_UNIXTIME's argument is
+// UnixTimeVeto's and stays as it is.
 //
 // The macros refuse, while the copy prepares the statement, a side that is
-// not a whole number or a DECIMAL (a DOUBLE, a FLOAT, text, a date): MySQL's
-// division of those is a DOUBLE, and so is the copy's own. The router does
-// not type the sides; the copy does, a derived table's columns included.
+// not a whole number or a DECIMAL (a DOUBLE, a FLOAT, text, a date): the
+// router does not type the sides; the copy does, a derived table's columns
+// included.
 
 // divKind is which macro a division is written as.
 type divKind int

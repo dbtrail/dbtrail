@@ -799,67 +799,86 @@ The decision, in order, for every statement:
    whole numbers or `DECIMAL`s. MySQL divides those as a `DECIMAL` (`k / 7`
    over an `INT` is `0.1429`), where the copy's own `/` is a double
    (`0.14285714285714285`). The copy is sent a function of its session that
-   divides as MySQL does, so the column is a `DECIMAL` on both sides, and a
-   client that prepared the statement against MySQL reads the copy's answer
-   with the type MySQL told it. MySQL holds two values of a quotient: the
-   printed one, rounded half away from zero to the dividend's scale plus
-   `div_precision_increment` (`2 / 3` is `0.6667`, `dc / 3` over a
-   `DECIMAL(10,2)` holding 1.50 is `0.500000`), which every version prints
-   and groups, sorts, partitions, joins and removes duplicates by; and an
-   inner one, cut toward zero at 9 or 18 decimals (`0.666666666`), which
-   MySQL 8.0, MySQL 8.4 and MariaDB compute with. MySQL 9.7 computes with the
-   printed one: `1 / 7 * 100` is `14.2857` on MySQL 8 and `14.2900` on MySQL
-   9, and `SUM(a / b)` adds up the printed quotients there. So the copy
-   answers a division where every version answers alike, or differs in the
-   last decimal alone:
-   - A quotient that is a whole column of the outermost select list, or a
-     whole `GROUP BY` or `ORDER BY` item, is MySQL's text and type, the
-     decimals in the result's metadata included.
+   divides as MySQL does, so the column is a `DECIMAL` on both sides, with
+   MySQL's decimals in the result's metadata, and a client that prepared the
+   statement against MySQL reads the copy's answer with the type MySQL told
+   it. MySQL holds two values of a quotient: the printed one, rounded half
+   away from zero to the dividend's scale plus `div_precision_increment`
+   (`2 / 3` is `0.6667`), which every version prints and groups, sorts and
+   removes duplicates by; and an inner one, cut toward zero at 9 or 18
+   decimals (`0.666666666`), which MySQL 8.0, MySQL 8.4 and MariaDB compute
+   with. MySQL 9.7 computes with the printed one: `1 / 7 * 100` is `14.2857`
+   on MySQL 8 and `14.2900` on MySQL 9. So the copy answers a division only
+   in these places, and every other one stays on MySQL:
+   - a quotient that is a whole column of the outermost select list, or a
+     whole `GROUP BY` or `ORDER BY` item, or a column grouped or sorted by
+     its position: MySQL's text and type. A column with an alias is the
+     copy's only when every other use of the alias is a whole `ORDER BY`
+     item;
    - `ROUND(n / d, k)`, the division its whole first argument and `k` a
-     whole number from 0 to 4 written in the statement, is MySQL's text and
+     whole number from 0 to 4 written in the statement: MySQL's text and
      type. MySQL 8 and MariaDB round the inner quotient and MySQL 9 the
      printed one, which differ in the last decimal where the inner quotient
-     lies within half a printed unit of a half: `ROUND(124951 / 1000000, 2)`
-     is `0.12` on MySQL 8 and on the copy, and `0.13` on MySQL 9.
-   - A quotient compared on its own in `WHERE`, `HAVING`, a `CASE`'s `WHEN`,
-     an `IN` list or `BETWEEN` is compared as MySQL 8 and MariaDB compare it.
-     On MySQL 9 a comparison decided by the last decimal alone can fall the
-     other way (`WHERE a / b = 0.6667` finds `6667 / 10000` there and `2 / 3`
-     too); that is accepted.
-   - A divisor of zero is `NULL`, as MySQL answers it in a `SELECT`, typed as
-     the quotient. A `NULL` side is `NULL`.
+     lies within half a printed unit of a half: `ROUND(12345 / 100000, 3)`
+     is `0.123` on MySQL 8, MariaDB and the copy, and `0.124` on MySQL 9;
+   - a quotient compared on its own with a number written in the statement
+     (`a / b > 0.5`, `0.5 <= a / b`, `a / b BETWEEN 1 AND 2`) in `WHERE`,
+     `HAVING` or a `CASE`'s `WHEN`, parentheses that group included: compared
+     as MySQL 8 and MariaDB compare it. On MySQL 9 a comparison decided by
+     the last decimal alone can fall the other way (`WHERE a / b = 0.6667`
+     finds `2 / 3` there too); that is accepted.
 
-   Measured on MySQL 8.0.46, 8.4.13 and 9.7.4 and MariaDB 11.4, through the
-   port, as text and as a prepared statement with its arguments' types
-   declared: whole numbers at the limits of `BIGINT`, `DECIMAL`s of scale 2,
-   5 and 6, negative values, `SUM(x) / COUNT(*)`, `ROUND(100.0 * SUM(...) /
-   COUNT(*), 2)` and the columns of a derived table.
+   Each side may hold columns, numbers, `+`, `-`, `*`, `%`, a `CASE` and
+   `SUM`, `COUNT`, `MIN`, `MAX` and `NULLIF`, nothing else. A divisor of zero
+   is `NULL`, typed as the quotient, as MySQL answers it in a `SELECT`;
+   MySQL may also raise warning 1365 (`Division by 0`), which the copy does
+   not. A negative quotient that prints as zero is `0.0000` on both, never
+   `-0.0000`. Measured on MySQL 8.0.46, 8.4.13 and 9.7.4 and MariaDB 10.11
+   and 11.4, through the port, as text and as a prepared statement with its
+   arguments' types declared: whole numbers at the limits of `BIGINT`
+   (`-9223372036854775808 / -1` is `9223372036854775808.0000`), `DECIMAL`s of
+   scale 2, 5 and 6, a `DECIMAL` zero divisor, negative halves (`-1 / 32` is
+   `-0.0313`), `SUM(x) / COUNT(*)`, `ROUND(100.0 * SUM(...) / COUNT(*), 2)`
+   and the columns of a derived table. The column's declared length (a
+   display width, `COLUMN_SIZE` to JDBC) is 0 on the copy, where MySQL sends
+   one that depends on the operands (16 for `INT / 7`); the type and the
+   decimals are MySQL's.
 
-   These stay on MySQL (`veto`), as before: a quotient in arithmetic
-   (`k / 7 * 100`, `1 - a / b`, `a / b / c`), under any call but `ROUND`
-   (`SUM`, `COALESCE`, `FLOOR` and `CEIL`, which are a `BIGINT` on MySQL,
-   `CONCAT` and the other text functions), or a column of a subquery, a
-   derived table or a `WITH`, where the two values part by more than a last
-   decimal; a `CASE`'s or an `IF`'s value; `LIMIT`; a join's `ON`,
-   `COUNT(DISTINCT ...)` and `PARTITION BY`; a `ROUND` with more than 4
-   decimals (past the printed ones MySQL stops at them, MariaDB does not); a
-   placeholder or a string beside the slash; `NULL`, `TRUE` or `FALSE`
-   written as a side; `DIV`, `MOD` or `^` beside it; a number with a signed
-   exponent (`1.5e-3`) anywhere in the statement. In a prepared statement a
-   division that comes after a placeholder in the same clause stays on MySQL
-   too: the port writes the statement for the copy piece by piece, between
-   placeholders, and from a piece it cannot tell a `WHERE` from a join's
-   `ON`.
+   These stay on MySQL (`veto`): a quotient in arithmetic (`k / 7 * 100`,
+   `1 - a / b`, `a / b / c`), under any call but `ROUND` (`SUM`, `COALESCE`,
+   `FLOOR` and `CEIL`, which are a `BIGINT` on MySQL, `CONCAT` and the other
+   text functions), compared with a column or an expression (a join written
+   in `WHERE`), compared with `LIKE`, `REGEXP` or `IN`, or in a join's `ON`;
+   a column of a subquery, a derived table or a `WITH`; a `CASE`'s or an
+   `IF`'s value; anything inside a window's `OVER` (and a window as a side,
+   `k / SUM(k) OVER ()`); `LIMIT`; a statement with `UNION`, `INTERSECT` or
+   `EXCEPT` (MySQL 8 widens the inner quotient to the column's scale:
+   `1 / 7` beside `1.000000 / 3` is `0.1428571420` there); a `ROUND` with
+   more than 4 decimals (past the printed ones MySQL stops at them, MariaDB
+   does not); an alias used anywhere but as a whole `ORDER BY` item (in
+   `HAVING`, `GROUP BY`, arithmetic, or one that is also a column's name); a
+   side with a string (`('3' + 0) / 2` is a double on MySQL), a placeholder,
+   a `CAST` or `CONVERT` (`CAST(x AS DECIMAL)` is `DECIMAL(10,0)` on MySQL
+   and `DECIMAL(18,3)` on the copy), `ROUND`, `CEIL`, `TRUNCATE`,
+   `UNIX_TIMESTAMP` (of a `DATETIME(3)` it has 3 decimals on MySQL), `AVG`,
+   `RAND` or any other call; `NULL`, `TRUE` or `FALSE` written as a side;
+   `DIV`, `MOD` or `^` beside the slash; a number with a signed exponent
+   (`1.5e-3`) anywhere in the statement. A prepared statement's divisions
+   are written over its whole template, so the same rules see what comes
+   after a placeholder.
 
-   A side that is a `DOUBLE` or `FLOAT` column, a number with an exponent
-   (`2e0`), text, a date, or anything else the copy does not hold as a whole
-   number or a `DECIMAL` (a derived table's column included) is refused by
-   the copy before it reads a row, and MySQL answers it (`copy_refused`,
-   with one warning per connection): MySQL divides those as a double. An
-   expensive statement sent as text is then answered by the copy with its
-   own `/`, a double as on MySQL, counted as `heavy_on_copy`, as before. So
-   is a quotient that needs more than 18 inner decimals, or a side or a
-   quotient past 38 digits.
+   A side that is a `DOUBLE` or `FLOAT` column or a number with an exponent
+   (`2e0`), text, a date, a boolean, or anything else the copy does not hold
+   as a whole number or a `DECIMAL` (a derived table's column included, and
+   a `DECIMAL` wider than 38 digits, which the copy holds as text) makes the
+   copy refuse the statement while it prepares it, before any row; so does
+   a quotient that needs more than 18 inner decimals, and, at the row, one
+   whose sides or result pass 38 digits. Each of these is MySQL's under the
+   `veto` reason, with no warning. For a `DOUBLE` or `FLOAT` side only, an
+   expensive statement sent as text in a UTC session is answered by the
+   copy with its own `/` instead, a double as on MySQL, counted as
+   `heavy_on_copy`; the others are MySQL's whatever their cost, since MySQL
+   answers them with a `DECIMAL` or reads the text as a number.
 
    `DATE_FORMAT(d, 'format')` and `DATEDIFF(a, b)`, the way a report
    buckets and ages its rows, go to the copy since #2611 when its answer is

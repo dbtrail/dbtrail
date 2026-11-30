@@ -36,19 +36,19 @@ package sqlsandbox
 // is given by where it stands: the printed one where MySQL prints, groups or
 // sorts, ROUND's, and the inner one for a quotient compared on its own.
 //
-// Each side must be a whole number or a DECIMAL. What else a side is (a
-// DOUBLE, a FLOAT, text, a date) is told from its type in the engine, so a
-// name the router cannot type (a derived table's column) is checked too, and
-// it fails the statement while the engine prepares it, before any row: the
-// number of decimals is worked out from the types (_bintrail_div_scale)
-// inside round(), whose second argument the engine evaluates then. The
-// router sends a statement the copy refused to MySQL. So does one whose
-// quotient would need more than 18 inner decimals, or whose sides or
-// quotient pass what 128 bits hold. A divisor of zero is NULL, as MySQL
-// answers it in a SELECT, typed as the quotient: worked out last, after the
-// type is fixed, because a NULL the engine folds while it prepares the
-// statement (k / 0, a 0 written) would come out a BIGINT through round().
-// A NULL side is NULL.
+// Each side must be a whole number or a DECIMAL. Its type is read in the
+// engine (_bintrail_div_scale), inside the second argument of a round()
+// that is bound before any arithmetic on the side, which the engine
+// evaluates while it prepares the statement: a side that is anything else
+// fails the statement then, before any row, a derived table's column too,
+// with DivisionRefusalApprox (a DOUBLE or a FLOAT) or DivisionRefusalType
+// (text, a date, a boolean). A quotient that would need more than 18 inner
+// decimals fails the same way, and one whose sides or result pass 38 digits
+// fails at the row; both with DivisionRefusalDigits. A divisor of zero is
+// NULL, as MySQL answers it in a SELECT, typed as the quotient: worked out
+// last, after the type is fixed, because a NULL the engine folds while it
+// prepares the statement (k / 0, a 0 written) would come out a BIGINT
+// through round(). A NULL side is NULL.
 //
 // Installed with avgMacros, for a client that writes MySQL
 // (Session.MySQLClock); TEMP, as they are.
