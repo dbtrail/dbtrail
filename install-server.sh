@@ -201,7 +201,10 @@ hs_wait() {
 
 # store_needed: this run sets up or keeps the history store, so its libraries
 # are needed.
-store_needed() { [ -z "$BYO" ] && [ -z "$existing" ] || [ -f "$HS_STATE" ]; }
+store_needed() {
+  [ -f "$HS_STATE" ] && return 0
+  [ -z "$BYO" ] && [ -z "$existing" ]
+}
 
 # system_debs installs from apt what is missing, and nothing else.
 system_debs() {
@@ -287,7 +290,7 @@ main() {
   [ "$(id -u)" = 0 ] || die "this installer sets up system services, so it runs as root:
     curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo$( [ "$FOR" = postgres ] && printf ' DBTRAIL_FOR=postgres') sh"
   [ -d "$R/run/systemd/system" ] || die "this machine does not run systemd, which starts DBTrail's services. The Docker installation works here instead: $( [ "$FOR" = postgres ] && printf '%s' "$START_PG" || printf '%s' "$START_PAGE")"
-  ID=""; VERSION_ID=""; VERSION_CODENAME=""; NAME=""
+  ID=""; VERSION_ID=""; VERSION_CODENAME=""
   [ -r "$R/etc/os-release" ] && . "$R/etc/os-release"
   docker_page=$( [ "$FOR" = postgres ] && printf '%s' "$START_PG" || printf '%s' "$START_PAGE")
   # PKG is the kind of package the system installs; BUILD names its mydumper.
