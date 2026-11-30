@@ -427,14 +427,14 @@ logged() {
   # here, or it would go on alone after the installer has quit.
   trap 'kill "$pid" 2>/dev/null; exit 130' INT
   trap 'kill "$pid" 2>/dev/null; exit 143' TERM
-  # Looked at five times a second, so a step that ends at once costs no
+  # Looked at ten times a second, so a step that ends at once costs no
   # whole second; the count goes up once a second.
   s=0; n=0
   while kill -0 "$pid" 2>/dev/null; do
-    sleep 0.2 2>/dev/null || { sleep 1; n=4; }   # a sleep without fractions: once a second
+    sleep 0.1 2>/dev/null || { sleep 1; n=9; }   # a sleep without fractions: once a second
     kill -0 "$pid" 2>/dev/null || break
     n=$((n + 1))
-    [ "$n" -ge 5 ] || continue
+    [ "$n" -ge 10 ] || continue
     n=0; s=$((s + 1))
     printf '%s    ...still %s (%ss)%s\r' "$DIM" "$what" "$s" "$RST"
   done

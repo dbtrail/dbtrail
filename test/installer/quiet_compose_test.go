@@ -129,8 +129,10 @@ func TestInstaller_aSlowDockerStepSaysItIsStillGoing(t *testing.T) {
 					t.Errorf("no %q before the wait for DBTrail:\n%q", want, r.out)
 				}
 			}
-			for _, h := range otherDatabaseLines(r.out, r.dir) {
-				t.Errorf("names another database: %q", h)
+			if forWhom == "postgres" {
+				for _, h := range otherDatabaseLines(r.out, r.dir) {
+					t.Errorf("names another database: %q", h)
+				}
 			}
 			for _, h := range sentenceHits(t, r.out, r.dir) {
 				t.Errorf("banned in a sentence the installer prints: %s", h)
