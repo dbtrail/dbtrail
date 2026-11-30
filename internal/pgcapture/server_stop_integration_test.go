@@ -39,7 +39,10 @@ type stopRig struct {
 	cancel context.CancelFunc
 }
 
-func newStopRig(t *testing.T, baseDSN, name string, ack bool) *stopRig {
+// newStopRig starts the capture. replExtra is added to its replication DSN
+// (wal_sender_timeout=2s makes the walsender ask for a reply after a second
+// without a client message); standby 0 derives the interval from the server.
+func newStopRig(t *testing.T, baseDSN, name string, ack bool, replExtra string, standby time.Duration) *stopRig {
 	t.Helper()
 	ctx := context.Background()
 	setup, err := pgx.Connect(ctx, baseDSN)
@@ -76,12 +79,12 @@ func newStopRig(t *testing.T, baseDSN, name string, ack bool) *stopRig {
 	r.cancel = cancel
 	t.Cleanup(cancel)
 	r.cap = pgcapture.New(pgcapture.Config{
-		ReplDSN:         replDSN(baseDSN),
+		ReplDSN:         replDSN(baseDSN) + replExtra,
 		QueryDSN:        baseDSN,
 		SlotName:        r.slot,
 		Publication:     pub,
 		Filters:         event.Filters{Tables: map[string]bool{"public." + r.tbl: true}},
-		StandbyInterval: 200 * time.Millisecond,
+		StandbyInterval: standby,
 	})
 	events := make(chan event.Event, 64)
 	r.runErr = make(chan error, 1)
@@ -138,64 +141,81 @@ func (r *stopRig) waitCommits(n int) uint64 {
 	return last
 }
 
-// walsender is what the slot's walsender has sent and what this client has
-// reported flushed: PostgreSQL lets a walsender end at shutdown only once the
-// two are equal (WalSndDone).
-func (r *stopRig) walsender() (sent, flushed pglogrepl.LSN, ok bool) {
-	var s, f string
-	err := r.setup.QueryRow(r.ctx, `SELECT r.sent_lsn::text, COALESCE(r.flush_lsn, '0/0'::pg_lsn)::text
+// walsender is what the slot's walsender has sent and what this client last
+// reported written: at shutdown, a walsender given no flush position ends once
+// the two are equal (WalSndDone).
+func (r *stopRig) walsender() (sent, written pglogrepl.LSN, ok bool) {
+	var s, w string
+	err := r.setup.QueryRow(r.ctx, `SELECT r.sent_lsn::text, COALESCE(r.write_lsn, '0/0'::pg_lsn)::text
 		FROM pg_stat_replication r JOIN pg_replication_slots s ON s.active_pid = r.pid
-		WHERE s.slot_name = $1`, r.slot).Scan(&s, &f)
+		WHERE s.slot_name = $1`, r.slot).Scan(&s, &w)
 	if err != nil {
 		return 0, 0, false
 	}
 	sent, err1 := pglogrepl.ParseLSN(s)
-	flushed, err2 := pglogrepl.ParseLSN(f)
-	return sent, flushed, err1 == nil && err2 == nil
+	written, err2 := pglogrepl.ParseLSN(w)
+	return sent, written, err1 == nil && err2 == nil
 }
 
-// TestCapturer_CaughtUpReportsSentPosition: once every commit received is
-// acknowledged and the source is quiet, the capture reports flushed the
-// position the walsender has sent. That equality is what PostgreSQL waits for
-// before a walsender may end at shutdown; a capture that only ever reports its
-// last commit holds `pg_ctl stop -m fast` (and systemctl stop) open for as
-// long as it stays connected.
-func TestCapturer_CaughtUpReportsSentPosition(t *testing.T) {
+// askReplies makes the walsender ask this capture for a reply about every
+// second, and keeps the capture's own updates out of the way, so the
+// replies the tests see are the answers to those asks.
+const (
+	askReplies   = "&wal_sender_timeout=2s"
+	noOwnUpdates = time.Hour
+)
+
+// TestCapturer_KeepaliveReplyReportsSentPosition: the answer to a keepalive
+// that asks for a reply reports written what the walsender has sent, past the
+// last commit, while the slot stays at the acknowledged commit. A stopping
+// PostgreSQL waits on that written position; a capture that only ever
+// reported its last commit held `systemctl stop` open for as long as it
+// stayed connected.
+func TestCapturer_KeepaliveReplyReportsSentPosition(t *testing.T) {
 	baseDSN := testutil.SkipIfNoPostgres(t)
-	r := newStopRig(t, baseDSN, "caughtup", true)
+	r := newStopRig(t, baseDSN, "caughtup", true, askReplies, noOwnUpdates)
 	r.insert(1)
-	commit := r.waitCommits(1)
-	var sent, flushed pglogrepl.LSN
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
+	commit := pglogrepl.LSN(r.waitCommits(1))
+	// What the walsender had sent once quiet: past the commit (it has sent
+	// the commit record at least). Other tests may write to the server; the
+	// position only has to be reached.
+	var target pglogrepl.LSN
+	waitFor(t, 15*time.Second, func() bool {
+		sent, _, ok := r.walsender()
+		target = sent
+		return ok && sent > commit
+	}, "the walsender to send past the commit")
+	var written pglogrepl.LSN
+	waitFor(t, 15*time.Second, func() bool {
 		var ok bool
-		if sent, flushed, ok = r.walsender(); ok && sent > pglogrepl.LSN(commit) && flushed == sent {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+		_, written, ok = r.walsender()
+		return ok && written >= target
+	}, fmt.Sprintf("the capture to report written through %s (the walsender's sent position; last commit %s)", target, commit))
+	if got := confirmedFlush(t, r.setup, r.slot); got != commit {
+		t.Errorf("the slot is confirmed through %s, want the acknowledged commit %s: the reply must not move it", got, commit)
 	}
-	t.Fatalf("the capture never reported flushed what the walsender sent (sent %s, flushed %s, last commit %s): PostgreSQL's shutdown waits on that",
-		sent, flushed, pglogrepl.LSN(commit))
 }
 
 // TestCapturer_UnacknowledgedCommitHoldsPosition: a commit the consumer has
-// not acknowledged (not yet in the index) keeps the reported position below
-// it, however long the source stays quiet after it.
+// not acknowledged (not yet in the index) keeps the slot below it, while the
+// capture answers the walsender's asks with what it has received.
 func TestCapturer_UnacknowledgedCommitHoldsPosition(t *testing.T) {
 	baseDSN := testutil.SkipIfNoPostgres(t)
-	r := newStopRig(t, baseDSN, "noack", false)
+	r := newStopRig(t, baseDSN, "noack", false, askReplies, noOwnUpdates)
 	r.insert(1)
-	commit := r.waitCommits(1)
-	time.Sleep(1500 * time.Millisecond) // several standby updates and keepalives
-	if got := confirmedFlush(t, r.setup, r.slot); uint64(got) >= commit {
-		t.Fatalf("the slot was confirmed through %s, at or past the unacknowledged commit %s", got, pglogrepl.LSN(commit))
+	commit := pglogrepl.LSN(r.waitCommits(1))
+	// Proof the walsender asked and was answered since the commit.
+	waitFor(t, 15*time.Second, func() bool {
+		_, written, ok := r.walsender()
+		return ok && written > commit
+	}, "the capture to answer a keepalive with a position past the commit")
+	time.Sleep(2500 * time.Millisecond) // more asks, more answers
+	if got := confirmedFlush(t, r.setup, r.slot); got >= commit {
+		t.Fatalf("the slot was confirmed through %s, at or past the unacknowledged commit %s", got, commit)
 	}
-	if _, flushed, ok := r.walsender(); ok && uint64(flushed) >= commit {
-		t.Fatalf("the capture reported flushed %s, at or past the unacknowledged commit %s", flushed, pglogrepl.LSN(commit))
-	}
-	// Acknowledged, it may move on.
-	r.cap.AckCommitted(commit)
-	waitFor(t, 10*time.Second, func() bool { return uint64(confirmedFlush(t, r.setup, r.slot)) >= commit }, "the slot to reach the acknowledged commit")
+	// Acknowledged, it moves to it.
+	r.cap.AckCommitted(uint64(commit))
+	waitFor(t, 10*time.Second, func() bool { return confirmedFlush(t, r.setup, r.slot) >= commit }, "the slot to reach the acknowledged commit")
 }
 
 // TestCapturer_SourceFastShutdownIsNotHeld stops a real PostgreSQL in fast
@@ -210,7 +230,7 @@ func TestCapturer_SourceFastShutdownIsNotHeld(t *testing.T) {
 	if dsn == "" || stopCmd == "" {
 		t.Skip("skipping: BINTRAIL_TEST_PG_STOPPABLE_DSN and BINTRAIL_TEST_PG_STOP_CMD not set (a PostgreSQL this test may stop)")
 	}
-	r := newStopRig(t, dsn, "shutdown", true)
+	r := newStopRig(t, dsn, "shutdown", true, "", 0) // the server's own wal_sender_timeout
 	r.insert(1)
 	r.insert(2)
 	r.waitCommits(2)
@@ -223,7 +243,9 @@ func TestCapturer_SourceFastShutdownIsNotHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*limit)
 	defer cancel()
 	start := time.Now()
-	out, err := exec.CommandContext(ctx, "sh", "-c", stopCmd).CombinedOutput()
+	cmd := exec.CommandContext(ctx, "sh", "-c", stopCmd)
+	cmd.WaitDelay = 5 * time.Second // a child left holding the output must not hold the test
+	out, err := cmd.CombinedOutput()
 	took := time.Since(start)
 	if err != nil {
 		t.Fatalf("stop command failed after %s: %v: %s", took.Round(time.Millisecond), err, strings.TrimSpace(string(out)))

@@ -38,7 +38,12 @@ type resumeRig struct {
 
 func newResumeRig(t *testing.T, name string, batch int) *resumeRig {
 	t.Helper()
-	pgDSN := testutil.SkipIfNoPostgres(t)
+	return newResumeRigOn(t, testutil.SkipIfNoPostgres(t), name, batch)
+}
+
+// newResumeRigOn is newResumeRig on the PostgreSQL at pgDSN.
+func newResumeRigOn(t *testing.T, pgDSN, name string, batch int) *resumeRig {
+	t.Helper()
 	testutil.SkipIfNoMySQL(t)
 	ctx := context.Background()
 	indexDB, dbName := testutil.CreateTestDB(t)
