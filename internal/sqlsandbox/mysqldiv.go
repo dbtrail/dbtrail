@@ -42,8 +42,10 @@ package sqlsandbox
 // router sends a statement the copy refused to MySQL. So does one whose
 // quotient would need more than 18 inner decimals, or whose sides or
 // quotient pass what 128 bits hold. A divisor of zero is NULL, as MySQL
-// answers it in a SELECT, where the engine answers infinity; a NULL side is
-// NULL.
+// answers it in a SELECT, typed as the quotient: worked out last, after the
+// type is fixed, because a NULL the engine folds while it prepares the
+// statement (k / 0, a 0 written) would come out a BIGINT through round().
+// A NULL side is NULL.
 //
 // Installed with avgMacros, for a client that writes MySQL
 // (Session.MySQLClock); TEMP, as they are.

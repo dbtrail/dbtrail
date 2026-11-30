@@ -13,7 +13,7 @@ import (
 )
 
 // The fourteen reports of an analytics benchmark over a TPC-C schema
-// (tplytics, github.com/Percona-Lab/tplytics at b5f3430, each query's MySQL
+// (tplytics at commit b5f3430, each query's MySQL
 // text with its parameters written in), run through the routed port and on
 // the source over the same small data. Most divide (ROUND(100.0 * x /
 // COUNT(*), 2) and the like): under routing those are the copy's since the
