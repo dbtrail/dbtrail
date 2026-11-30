@@ -47,9 +47,14 @@ type fixInput struct {
 func FixFor(ctx context.Context, cfg PGDoctorConfig) FixBlock {
 	ctx, cancel := context.WithTimeout(ctx, doctorTimeout)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, cfg.QueryDSN)
+	pc, err := pgx.ParseConfig(cfg.QueryDSN)
 	if err != nil {
 		return FixBlock{} // the checks say it
+	}
+	pc.RuntimeParams["client_encoding"] = "UTF8" // the names, of a database in another encoding too
+	conn, err := pgx.ConnectConfig(ctx, pc)
+	if err != nil {
+		return FixBlock{}
 	}
 	defer conn.Close(context.Background())
 	in := fixInput{Publication: cfg.Publication, Schemas: strings.TrimSpace(cfg.Schemas)}
