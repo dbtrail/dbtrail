@@ -794,8 +794,12 @@ extends the end of the loss's row, so its start never moves. Reconstruct, export
 the MCP `reconstruct` tool and the web interface refuse a window that overlaps any
 row. A reset's row ends when the next `bintrail-pg stream` has created its new slot
 and started reading from it, not at the reset: nothing is captured in between.
-If that start cannot extend the row (a refused grant, a lost connection to the
-index), it fails and the supervisor starts it again.
+That start closes the row, so a later restart of a quiet source (which saves no
+position) does not stretch it further. If the start cannot extend the row within
+15 seconds (a lock on the table, a lost connection to the index), it fails and
+the supervisor starts it again. An account that may not write `capture_losses`
+records the loss in `gap_lost_at` only and logs an ERROR naming the grants it
+needs, as described in [streaming](streaming.md).
 
 ### Index rotation and retention
 
