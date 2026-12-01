@@ -43,9 +43,11 @@ package sqlsandbox
 // evaluates while it prepares the statement: a side that is anything else
 // fails the statement then, before any row, a derived table's column too,
 // with DivisionRefusalApprox (a DOUBLE or a FLOAT) or DivisionRefusalType
-// (text, a date, a boolean). A quotient that would need more than 18 inner
-// decimals fails the same way, and one whose sides or result pass 38 digits
-// fails at the row; both with DivisionRefusalDigits. A divisor of zero is
+// (text, a date, a boolean); so does one of more than 14 decimals, with
+// DivisionRefusalDigits. Two sides with decimals whose quotient would need
+// more than 18 inner ones, and a dividend too long to work out at 18, fail
+// with that one too, at a row. A side too long to be scaled to a whole number
+// of 128 bits is the engine's own error. A divisor of zero is
 // NULL, as MySQL answers it in a SELECT, typed as the quotient: worked out
 // last, after the type is fixed, because a NULL the engine folds while it
 // prepares the statement (k / 0, a 0 written) would come out a BIGINT
@@ -64,7 +66,7 @@ const (
 	DivisionRefusal       = "the copy cannot divide this as MySQL does"
 	DivisionRefusalApprox = DivisionRefusal + ": a side of the division is a DOUBLE or a FLOAT"
 	DivisionRefusalType   = DivisionRefusal + ": a side of the division is not a whole number or a DECIMAL"
-	DivisionRefusalDigits = DivisionRefusal + ": the quotient needs more than 18 inner decimals, or a side or the quotient more than 38 digits"
+	DivisionRefusalDigits = DivisionRefusal + ": the quotient needs more than 18 inner decimals, or the dividend is too long"
 )
 
 // divMacros are built with the refusals' text. They are kept small: the

@@ -877,11 +877,13 @@ The decision, in order, for every statement:
    (`2e0`), text, a date, a boolean, or anything else the copy does not hold
    as a whole number or a `DECIMAL` (a derived table's column included, and
    a `DECIMAL` wider than 38 digits, which the copy holds as text) makes the
-   copy refuse the statement while it prepares it, before any row; so does
-   a quotient that needs more than 18 inner decimals, and, at the row, one
-   whose dividend's digits, plus the divisor's decimals and less the
-   dividend's, pass 20. Each of these is MySQL's under the
-   `veto` reason, with no warning. For a `DOUBLE` or `FLOAT` side only, an
+   copy refuse the statement while it prepares it, before any row; so does a
+   side of more than 14 decimals. At a row, it refuses a quotient of two
+   sides with decimals that needs more than 18 inner ones, and one whose
+   dividend's digits, plus the divisor's decimals and less the dividend's,
+   pass 20. Each of these is MySQL's under the `veto` reason, with no
+   warning. A side of about 38 digits or more, its decimals counted twice, is
+   the engine's own error instead: MySQL's too, counted as `copy_refused`. For a `DOUBLE` or `FLOAT` side only, an
    expensive statement sent as text in a UTC session is answered by the
    copy with its own `/` instead, a double as on MySQL, counted as
    `heavy_on_copy`; the others are MySQL's whatever their cost, since MySQL
