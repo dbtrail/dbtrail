@@ -298,7 +298,18 @@ func TestDrain_aStatementThatIgnoresTheCutIsClosedAndWarned(t *testing.T) {
 	}}
 	addr, logs, stop := drainPort(t, p)
 	conn := dialAt(t, addr)
-	go func() { _, _ = conn.Exec(context.Background(), "SELECT 1") }()
+	executed := make(chan struct{})
+	go func() { defer close(executed); _, _ = conn.Exec(context.Background(), "SELECT 1") }()
+	// Runs before dialAt's cleanup, which closes the connection: closing it
+	// while the statement still uses it is a race.
+	t.Cleanup(func() {
+		free()
+		select {
+		case <-executed:
+		case <-time.After(5 * time.Second):
+			t.Error("the client's statement did not end with its connection closed")
+		}
+	})
 	<-started
 	stopped := make(chan time.Duration, 1)
 	go func() { stopped <- stop() }()
