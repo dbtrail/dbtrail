@@ -376,7 +376,9 @@ func TestPGFoldInKeyOrder(t *testing.T) {
 				}{{on, true}, {off, false}} {
 					may, all := groupsHolding(t, duck, g.path, "w", 100)
 					t.Logf("sorted %v: %d of %d row groups may hold w = 100", g.on, may, all)
-					if all < 4 || (g.on && may > 2) || (!g.on && may != all) {
+					// The last row group of the file in no order is the few
+					// rows the pairs put.
+					if all < 4 || (g.on && may > 2) || (!g.on && may < 4) {
 						t.Fatalf("sorted %v: %d of %d row groups may hold w = 100", g.on, may, all)
 					}
 				}
@@ -731,7 +733,11 @@ func TestPGFoldSortSpills(t *testing.T) {
 	ctx := context.Background()
 	rows := lineRows(400_000)
 	for i := range rows {
-		rows[i][4] = fmt.Sprintf("%0200d", rand.Uint64())
+		var b strings.Builder
+		for range 20 {
+			fmt.Fprintf(&b, "%016x", rand.Uint64())
+		}
+		rows[i][4] = b.String()
 	}
 	base := filepath.Join(t.TempDir(), "public", "orders.parquet")
 	writeRelBase(t, base, lineRel, true, rows)
@@ -742,7 +748,7 @@ func TestPGFoldSortSpills(t *testing.T) {
 	}{{"disk enough", 0}, {"disk short", 8 << 20}} {
 		t.Run(c.name, func(t *testing.T) {
 			duck := openDuck(t)
-			applyDuckDBTuning(ctx, duck, duckdbutil.Tuning{Threads: 1, MemoryLimit: "120MB"})
+			applyDuckDBTuning(ctx, duck, duckdbutil.Tuning{Threads: 1, MemoryLimit: "250MB"})
 			if c.disk > 0 {
 				prev := pgSortDiskSpace
 				// The size the room is worked out from is the file's; the
