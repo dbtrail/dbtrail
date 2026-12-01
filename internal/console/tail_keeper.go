@@ -71,6 +71,10 @@ import (
 // Events are read and folded a page at a time, so the memory a refresh takes
 // is a page and the tails, never the backlog since the last statement.
 
+// tailSlowUpdate is how long an update of the tails takes for its line, with
+// the time of each step, to be said without debug logs.
+const tailSlowUpdate = 10 * time.Second
+
 // tailMark is the newest event of an index: its id, where it sits in the
 // source's binary log, and when the source ran it.
 type tailMark struct {
@@ -314,7 +318,7 @@ type tailKeeper struct {
 	reading map[string]bool
 	// drops counts dropAll: an update that dropped every tail before it
 	// failed leaves nothing a published view may still stand for.
-	drops   uint64
+	drops   atomic.Uint64
 	written int
 	// rowsWritten counts the rows of every file written, for the debug log:
 	// what a cycle cost.
@@ -419,9 +423,9 @@ func (k *tailKeeper) refreshWithinBuilding(ctx context.Context, d time.Duration,
 func (k *tailKeeper) refreshWithinBuildingLocked(ctx context.Context, d time.Duration, tables []views.BaselineTable) (map[string]tailView, map[string]bool, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	drops := k.drops
+	drops := k.drops.Load()
 	out, err := k.refreshLocked(ctx, tables)
-	dropped := k.drops != drops
+	dropped := k.drops.Load() != drops
 	if err != nil {
 		return nil, nil, dropped, err
 	}
@@ -507,10 +511,13 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 	if src, ok := k.src.(pgCopySource); ok {
 		k.pgFillFromCopy(ctx, src)
 	}
+	began := k.now()
 	changed, err := k.src.Broken(ctx, tables)
 	if err != nil {
 		return nil, err
 	}
+	broken := k.now().Sub(began)
+	var pruned, wrote time.Duration
 	// A table makeRoomLocked forgot has no ask left (forgetAskLocked): the
 	// follower listed it before, and building it again here would read its
 	// window from the index for no statement. The next statement that asks
@@ -525,19 +532,30 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 		if _, ok := asks[key]; asks != nil && !ok {
 			continue
 		}
+		began := k.now()
 		e := k.entryFor(key, t, changed[key])
+		pruned += k.now().Sub(began)
 		if e == nil || e.refused != "" {
 			continue
 		}
 		e.used = k.now()
-		if v, ok := k.view(t, e); ok {
+		v, ok := k.view(t, e)
+		wrote += k.now().Sub(e.used)
+		if ok {
 			out[key] = v
 		}
 	}
+	began = k.now()
 	k.forgetIdle()
 	k.collect()
-	slog.Debug("Engine Routing: the copy's tails were brought up to date", "tables", len(tables), "events_after", from, "events_through", k.mark.ID,
-		"newest_read", read, "fold", folded, "files_written", k.written-written, "rows_written", k.rowsWritten-rows, "total", k.now().Sub(start))
+	total := k.now().Sub(start)
+	log := slog.Debug
+	if total >= tailSlowUpdate {
+		log = slog.Info
+	}
+	log("Engine Routing: the copy's tails were brought up to date", "tables", len(tables), "events_after", from, "events_through", k.mark.ID,
+		"newest_read", read, "fold", folded, "broken_check", broken, "prune", pruned, "write", wrote, "collect", k.now().Sub(began),
+		"files_written", k.written-written, "rows_written", k.rowsWritten-rows, "total", total)
 	return out, nil
 }
 
@@ -1591,7 +1609,7 @@ func (k *tailKeeper) drop(e *tailEntry) {
 // dropAll forgets every tail, keeping their files until no statement reads
 // them.
 func (k *tailKeeper) dropAll() {
-	k.drops++
+	k.drops.Add(1)
 	k.dropBuilds()
 	for key, e := range k.tables {
 		k.drop(e)

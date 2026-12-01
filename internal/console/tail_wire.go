@@ -180,7 +180,7 @@ func (s *Server) tailKeeperFor(id string, b *bundle) *tailKeeper {
 	src := newIndexTailSource(s, b).capturing(captures)
 	src.capturesKey = capturesKey
 	k := newTailKeeper(src, os.TempDir(), tailBudgetFromEnv(), tailKeepOld, tailIdle)
-	k.pub.auto = true
+	k.pub.auto, k.pub.prevOn = true, true
 	if s.tails.by == nil {
 		s.tails.by = map[string]*tailKeeper{}
 	}
