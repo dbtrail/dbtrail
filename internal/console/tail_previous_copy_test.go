@@ -329,15 +329,23 @@ func TestTailPreviousCopy(t *testing.T) {
 	})
 
 	t.Run("every tail started over between an update and its publish", func(t *testing.T) {
-		// The directory found gone by a statement after the update let the
-		// lock go: what it publishes is of the tails before.
+		// A statement that finds the directory gone after the update let the
+		// keeper's lock go: what the update publishes is of the tails before.
 		r := started(t, "orders")
+		entered, gate := make(chan struct{}), make(chan struct{})
 		r.k.mu.Lock()
+		r.k.src = &slowBroken{r.f, func() { close(entered); <-gate }}
+		r.k.mu.Unlock()
+		done := make(chan struct{})
+		go func() { defer close(done); r.k.followOnce(ctx, time.Minute) }()
+		<-entered
+		r.k.pub.mu.Lock() // the publish waits
+		close(gate)
+		r.k.mu.Lock() // the update is over
 		r.k.dropAll()
 		r.k.mu.Unlock()
-		r.k.pub.mu.Lock()
-		r.k.pub.cuts = map[string]string{tailKey("shop", "orders"): tailCutOf(in("orders", first))}
 		r.k.pub.mu.Unlock()
+		<-done
 		if pc := r.k.previous(one(in("orders", second)), secondAt, time.Time{}, 0); pc != nil {
 			t.Errorf("published after: %+v", pc)
 		}
