@@ -3,6 +3,7 @@ package sqlsandbox
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -136,5 +137,58 @@ func TestDivMacros_overColumnsAndRefusals(t *testing.T) {
 		if !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: refused with %v, want %q", c.stmt, err, c.want)
 		}
+	}
+}
+
+// The macros are defined only for a statement that calls one (#3406). The
+// probe names them in two pieces, or it would be a statement that does.
+func TestDivMacros_onlyWhenCalled_3406(t *testing.T) {
+	f := newCopyFixture(t)
+	r := newTestRunner(t, testLimits())
+	defined := func(piece string) string {
+		return "(SELECT count(DISTINCT function_name) > 0 FROM duckdb_functions() WHERE function_name LIKE '%trail\\_" + piece + "%' ESCAPE '\\')"
+	}
+	probe := defined("div") + " AS d, " + defined("avg") + " AS a"
+	for _, c := range []struct {
+		name, stmt, want string
+		clock            bool
+	}{
+		{"neither", "SELECT " + probe, "[[false false]]", true},
+		{"a division as the engine's own", "SELECT " + probe + ", 1 / 4 AS q", "[[false false 0.25]]", true},
+		{"the division", "SELECT " + probe + ", _bintrail_div_shown(1, 4) AS q", "[[true false 0.2500]]", true},
+		{"the inner quotient", "SELECT " + probe + " FROM shop.orders WHERE _bintrail_div(id, 3) > 0.5", "[[true false]]", true},
+		{"AVG alone, which uses one", "SELECT " + probe + ", _bintrail_avg(id) AS q FROM shop.orders", "[[true true 1.5000]]", true},
+		{"AVG of DISTINCT alone", "SELECT " + probe + ", _bintrail_avg_distinct(id) AS q FROM shop.orders", "[[true true 1.5000]]", true},
+		{"a client that does not write MySQL", "SELECT " + probe, "[[false false]]", false},
+	} {
+		job := f.job(c.stmt)
+		job.Session = Session{MySQLClock: c.clock}
+		res, err := r.Run(context.Background(), job)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if got := fmt.Sprint(res.Rows); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+// What defining the macros costs a statement the worker runs.
+func BenchmarkWorker_divMacros_3406(b *testing.B) {
+	f := newCopyFixture(b)
+	for _, bc := range []struct{ name, stmt string }{
+		{"no division", "SELECT id FROM shop.orders WHERE id = 1"},
+		{"a division", "SELECT _bintrail_div_shown(id, 3) FROM shop.orders WHERE id = 1"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			for range b.N {
+				res := runJob(wireJob{CopyDirs: []string{f.archiveRoot, f.baselineRoot}, ViewsSQL: f.views, SQL: bc.stmt, MySQLClock: true,
+					Threads: 1, MemoryLimit: "256MB", MaxRows: 10, MaxResultBytes: 1 << 20}, nil, os.Stderr)
+				if res.Error != nil {
+					b.Fatal(res.Error.Message)
+				}
+			}
+		})
 	}
 }

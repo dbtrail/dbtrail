@@ -382,14 +382,17 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			return sessionErr("define TIMESTAMPDIFF: %v", err)
 		}
 		// And the division of whole numbers and DECIMALs, as MySQL divides
-		// them: a DECIMAL, not a DOUBLE.
-		if _, err := conn.ExecContext(ctx, divMacros); err != nil {
-			return sessionErr("define the division: %v", err)
+		// them: a DECIMAL, not a DOUBLE. And AVG, of whole numbers (#2920)
+		// and of DECIMALs (#3388) exact, with one of the division's macros.
+		// Each only for a statement that calls one: they take some
+		// milliseconds to define (#3406).
+		avg := strings.Contains(job.SQL, "_bintrail_avg")
+		if avg || strings.Contains(job.SQL, "_bintrail_div") {
+			if _, err := conn.ExecContext(ctx, divMacros); err != nil {
+				return sessionErr("define the division: %v", err)
+			}
 		}
-		// And AVG, of whole numbers (#2920) and of DECIMALs (#3388) exact,
-		// with one of the division's macros. Only for a statement that calls
-		// one: they take some milliseconds to define.
-		if strings.Contains(job.SQL, "_bintrail_avg") {
+		if avg {
 			if _, err := conn.ExecContext(ctx, avgMacros); err != nil {
 				return sessionErr("define AVG: %v", err)
 			}
