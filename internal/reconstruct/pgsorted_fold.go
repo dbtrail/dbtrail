@@ -47,8 +47,9 @@ func pgSortedCopyOn(raw string) bool {
 // pgSortKey is the columns a table whose recorded shape is shape is written
 // in the order of: its primary key's, in the key's own order (not the
 // table's), or none when PGSortedCopyEnv is off, the table has no key, its
-// file does not hold a key column (a generated one), or two of its column
-// names differ only in case, which are one name to the engine that sorts.
+// shape does not read (one whose key names a column the file does not hold
+// is not read), or two of its column names differ only in case, which are
+// one name to the engine that sorts.
 func pgSortKey(shape string) []string {
 	if !pgSortedCopyOn(os.Getenv(PGSortedCopyEnv)) {
 		return nil
@@ -57,17 +58,12 @@ func pgSortKey(shape string) []string {
 	if err != nil || !ok {
 		return nil
 	}
-	names, folded := map[string]bool{}, map[string]bool{}
+	folded := map[string]bool{}
 	for _, c := range rel.Columns {
 		if folded[strings.ToLower(c.Name)] {
 			return nil
 		}
-		names[c.Name], folded[strings.ToLower(c.Name)] = true, true
-	}
-	for _, k := range rel.PrimaryKey {
-		if !names[k] {
-			return nil
-		}
+		folded[strings.ToLower(c.Name)] = true
 	}
 	return slices.Clone(rel.PrimaryKey)
 }

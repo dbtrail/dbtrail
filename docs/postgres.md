@@ -3791,11 +3791,10 @@ its primary key: whole numbers as numbers, text by its bytes and not by
 PostgreSQL's collation. Only those updates: a full read copies the rows in
 the order PostgreSQL gives them, so a large table gets its order the first
 time an update writes it again. Until it is written again, the changes
-since are beside the file, in no order. A table with no primary key, or
-with a generated column in it, is not sorted. Nothing that reads the copy
-depends on the order: files in order and files in no order are read alike,
-mixed in one snapshot, and turning it off leaves each file as it is until
-its next write.
+since are beside the file, in no order. A table with no primary key is not
+sorted. Nothing that reads the copy depends on the order: files in order
+and files in no order are read alike, mixed in one snapshot, and turning it
+off leaves each file as it is until its next write.
 
 On 20,000,000 order lines (AWS c7g.xlarge, 2 threads and 4 GB for the
 engine) writing the table from its file and a delta took 21.2 s in order
