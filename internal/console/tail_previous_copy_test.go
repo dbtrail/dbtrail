@@ -300,6 +300,18 @@ func TestTailPreviousCopy(t *testing.T) {
 			if pc := r.k.previous(one(newer), secondAt, time.Time{}, 0); pc != nil {
 				t.Errorf("published %v, after an update: %+v", published, pc)
 			}
+			// Built again: the copy after that one has an earlier one.
+			for _, gate := range r.f.fillGate {
+				close(gate)
+			}
+			r.k.settle()
+			r.k.followOnce(ctx, time.Minute)
+			r.k.settle()
+			r.k.followOnce(ctx, time.Minute)
+			third := in("orders", "2026-11-30T01-10-00Z")
+			if pc := r.k.previous(one(third), secondAt.Add(5*time.Minute), time.Time{}, 0); pc == nil || !pc.at.Equal(secondAt) {
+				t.Errorf("published %v, built again: %+v", published, pc)
+			}
 		}
 	})
 
