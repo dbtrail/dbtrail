@@ -327,6 +327,7 @@ func TestPGSortKey(t *testing.T) {
 // and without, and a second fold of a pair on it is in order again.
 func TestPGFoldInKeyOrder(t *testing.T) {
 	duck := openDuck(t)
+	t.Setenv(PGSortedCopyEnv, "")
 	const n = 400_000
 	rows := lineRows(n)
 	put := [][]string{{"5", "5", "2", "1", "changed"}, {"-7", "3", "10", "2", "new"}, {"999999", "0", "-3", "1", "last of its warehouse"}}
@@ -555,6 +556,7 @@ func mergeRel(t *testing.T, src string, rel baseline.PGRelation, change *query.R
 // the file published.
 func TestPGMergeInKeyOrder(t *testing.T) {
 	duck := openDuck(t)
+	t.Setenv(PGSortedCopyEnv, "")
 	rows := lineRows(5000)
 	src := filepath.Join(t.TempDir(), "public", "orders.parquet")
 	writeRelBase(t, src, lineRel, true, rows)
