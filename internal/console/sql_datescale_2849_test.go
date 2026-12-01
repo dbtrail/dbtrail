@@ -108,6 +108,8 @@ func TestSQLDateScales(t *testing.T) {
 		{seconds: col("dt", sqlsandbox.TableRef{Schema: "s", Name: "raw"}), routed: true},
 		{seconds: col("dt", sqlsandbox.TableRef{Schema: "s", Name: "a_view"}), routed: true},
 		{seconds: col("dt", ev, logT), routed: true},
+		{seconds: col("dt", ev, sqlsandbox.TableRef{Schema: "s", Name: "raw"}), routed: true}, // one of unknown columns
+		{seconds: col("nosuch", ev), routed: true},
 		{seconds: col("dt", sqlsandbox.TableRef{Schema: "a", Name: "two"}), routed: true, want: known(0)},
 		{seconds: col("dt", sqlsandbox.TableRef{Name: "two"}), routed: true}, // a name without its schema: either table's
 		{seconds: col("dt", ev)},
