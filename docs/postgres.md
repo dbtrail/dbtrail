@@ -111,8 +111,9 @@ unless you give `--slot`):
 dbtrail server add --flavor postgres -h pg1.example.com -u dbtrail -p -d shop --publication bintrail_pub
 ```
 
-It runs the same checks, prints each one that fails with its fix, and saves
-nothing until they all pass. After a failure it also prints, on PostgreSQL 15
+It runs the same checks and saves nothing until they all pass. Without a block
+to paste, each check that fails is printed with its fix. After a failure it also
+prints, when the block can fix something, on PostgreSQL 15
 and later, **one block to paste** in bash or zsh, made from what it read in this
 database, where `PGHOST`, `PGPORT`, `PGUSER` and `PGPASSWORD` reach the server
 as a superuser, or as the owner of the schemas and tables with `CREATE` on the
@@ -137,7 +138,14 @@ column on PostgreSQL 18, a `DEFERRABLE` primary key, table inheritance, a
 partitioned table with no primary key or with an unlogged partition,
 one `--schemas` takes in part, and a name that cannot be pasted. Tables created
 later, unlogged ones and those of extensions are not in the publication. A
-logical slot of the database that does not use `pgoutput` gets a note. The fixes the checks print are unchanged.
+logical slot of the database that does not use `pgoutput` gets a note.
+
+With a block, the answer is short: what the checks that ran found missing, one
+line each, how many checks could not run yet (with `wal_level` off, most of
+them: the next time can find more), the notes, and the block. A finding the
+block does not fix, or may not, is printed whole, with its own fix, and so is a
+warning. `-v` prints every check and its fix. The command exits 1 and nothing is saved, and all of it, up to the
+last line, goes to standard output.
 
 `--flavor postgres` has to be said: the question
 DBTrail asks an address to learn what answers there is in MySQL's protocol.

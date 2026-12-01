@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -20,6 +22,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/doctor"
 	"github.com/dbtrail/dbtrail/internal/mycnf"
+	"github.com/dbtrail/dbtrail/internal/pgstreamrun"
 )
 
 // `server add|list|remove`: the web interface's "+ Add server", from a
@@ -250,7 +253,7 @@ func init() {
 	f.BoolVar(&srvAdd.NoForward, "no-forward", false, "Forward nothing: no forwarding user is asked for, and a PostgreSQL is not asked about the capture account")
 	f.BoolVar(&srvAdd.CaptureAccount, "capture-account", false, "PostgreSQL: yes, the port may forward read-only with the user DBTrail connects with, only a SELECT whose every table is a table of the copy (default: asked on a terminal, no without one)")
 	f.BoolVar(&srvAdd.NoCaptureAccount, "no-capture-account", false, "PostgreSQL: no, the port does not forward with the user DBTrail connects with")
-	f.BoolVarP(&srvVerbose, "verbose", "v", false, "Also print how to turn on each optional improvement")
+	f.BoolVarP(&srvVerbose, "verbose", "v", false, "Also print how to turn on each optional improvement, and every check when there is a block to paste")
 	serverAddCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		// `-pSECRET` and `--password=SECRET` are what a mysql user types, and
 		// the parser's own error repeats what was typed. Say it without.
@@ -969,6 +972,15 @@ var (
 	errAddedNoForward = errors.New("the database was added and is recording, without a forwarding user")
 )
 
+// saidError is an error whose text the command printed itself, as the last
+// line of its output: Main exits 1 and prints nothing more. With no terminal
+// (the dbtrail command of a Docker install in a pipe or a script) Docker
+// brings the output and the error output over two streams, so a line on the
+// second can come out before the ones printed before it on the first.
+type saidError struct{ error }
+
+func (e saidError) Unwrap() error { return e.error }
+
 func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, out io.Writer) error {
 	// What answers there, before any login: its flavor, and the one mistake
 	// worth fixing without asking, a 127.0.0.1 typed for a DBTrail that runs
@@ -1027,7 +1039,19 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	if err != nil {
 		return err
 	}
-	failed := printChecks(out, res.Doctor, verbose)
+	// A PostgreSQL that failed with a block that fixes it: the block is what
+	// there is to read, not the list of checks.
+	block := !res.OK && res.Doctor != nil && res.Doctor.FixBlock != "" && res.Doctor.Failed > 0
+	var failed int
+	var fix bytes.Buffer // all of it, to know whether it could be printed
+	switch {
+	case block && verbose:
+		failed = printChecks(&fix, res.Doctor, true)
+	case block:
+		failed = printFix(&fix, res.Doctor)
+	default:
+		failed = printChecks(out, res.Doctor, verbose)
+	}
 	switch {
 	case res.OK:
 		fmt.Fprintf(out, "\nAdded %q. DBTrail is recording its changes.\n", res.Name)
@@ -1058,8 +1082,19 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 		if failed == 1 {
 			it = "it"
 		}
-		if res.Doctor != nil && res.Doctor.FixBlock != "" {
-			return fmt.Errorf("%w: %s failed. Run the block above, read its notes, and run the command again", errNotAdded, plural(failed, "check"))
+		if block {
+			// Said after the block and on the same output: on the error output
+			// it can reach the person before the block (saidError).
+			err := fmt.Errorf("%w: %s failed. Run the block above, read its notes, and run the command again", errNotAdded, plural(failed, "check"))
+			last := pgFixEnd
+			if verbose {
+				last = err.Error()
+			}
+			fmt.Fprintf(&fix, "\n%s\n", last)
+			if _, werr := out.Write(fix.Bytes()); werr != nil {
+				return fmt.Errorf("%w (its output could not be printed: %v)", err, werr)
+			}
+			return saidError{err}
 		}
 		return fmt.Errorf("%w: %s failed. Fix %s and run the command again", errNotAdded, plural(failed, "check"), it)
 	case res.Error != "" && res.Kept:
@@ -1208,20 +1243,30 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 			folded++
 			continue
 		}
-		for _, text := range []string{ck.Detail, ck.Remediation} {
-			for line := range strings.SplitSeq(strings.TrimRight(text, " \t\r\n"), "\n") {
-				if strings.TrimSpace(line) != "" {
-					fmt.Fprintf(out, "        %s\n", strings.TrimRight(line, " \t\r"))
-				}
-			}
-		}
-		for _, st := range ck.Statements {
-			fmt.Fprintf(out, "        %s\n", st)
-		}
+		printFinding(out, ck)
 	}
 	if folded > 0 {
 		fmt.Fprintf(out, "  (tip = optional, DBTrail works without it. -v prints how to turn each on.)\n")
 	}
+	printFixBlock(out, r)
+	return r.Failed
+}
+
+// printFinding prints why a check failed or warned, and what fixes it.
+func printFinding(out io.Writer, ck console.DoctorCheck) {
+	for _, text := range []string{ck.Detail, ck.Remediation} {
+		for line := range strings.SplitSeq(strings.TrimRight(text, " \t\r\n"), "\n") {
+			if strings.TrimSpace(line) != "" {
+				fmt.Fprintf(out, "        %s\n", strings.TrimRight(line, " \t\r"))
+			}
+		}
+	}
+	for _, st := range ck.Statements {
+		fmt.Fprintf(out, "        %s\n", st)
+	}
+}
+
+func printFixBlock(out io.Writer, r *console.DoctorReport) {
 	for _, n := range r.FixNotes {
 		fmt.Fprintf(out, "  note  %s\n", n)
 	}
@@ -1229,7 +1274,90 @@ func printChecks(out io.Writer, r *console.DoctorReport, verbose bool) int {
 		// Not indented: it is pasted as it is printed.
 		fmt.Fprintf(out, "\n%s\n\n%s", pgFixIntro, r.FixBlock)
 	}
+}
+
+// printFix is printChecks for a report with a fix block: what is missing, a
+// line each, the notes and the block. What the block is not known to do is
+// printed whole, as printChecks does; checks that passed and optional warnings
+// are not printed, and those that were skipped are counted. Names of the
+// source right above something to paste are printed without what a terminal
+// would act on.
+func printFix(out io.Writer, r *console.DoctorReport) int {
+	fmt.Fprint(out, "\nYour PostgreSQL needs a few changes before DBTrail can record it:\n\n")
+	var rest bytes.Buffer
+	skipped := 0
+	for _, ck := range r.Checks {
+		// The slot is not there before the first start, whatever is pasted.
+		if ck.Status == "skip" && ck.Name != "Replication slot health" {
+			skipped++
+		}
+		if ck.Status == "pass" || ck.Status == "skip" || ck.Status == "warn" && ck.Optional {
+			continue
+		}
+		line, left := inFixBlock(ck, r.FixBlock)
+		if left == "" {
+			fmt.Fprintf(out, "  - %s\n", strings.ReplaceAll(pgstreamrun.Printable(line), "\n", " "))
+			continue
+		}
+		if ck.Status == "fail" {
+			fmt.Fprintf(&rest, "  FAIL  %s. %s:\n", ck.Name, left)
+		} else {
+			fmt.Fprintf(&rest, "  %s  %s\n", ck.Status, ck.Name)
+		}
+		ck.Detail, ck.Remediation = pgstreamrun.Printable(ck.Detail), pgstreamrun.Printable(ck.Remediation)
+		printFinding(&rest, ck)
+	}
+	_, _ = rest.WriteTo(out)
+	if skipped > 0 {
+		they := "they run"
+		if skipped == 1 {
+			they = "it runs"
+		}
+		fmt.Fprintf(out, "\n  %s could not run yet; %s the next time.\n", plural(skipped, "check"), they)
+	}
+	fmt.Fprintln(out)
+	printFixBlock(out, r)
 	return r.Failed
+}
+
+// inFixBlock says what the check found in one line, and what the block leaves
+// of it, empty when it does everything the check asks for. Any doubt is said:
+// wal_level and the publication by the line of the block that does them (no
+// name starts a line of it, nor ends its first), any other check by the
+// statements it gives.
+func inFixBlock(ck console.DoctorCheck, block string) (line, left string) {
+	const none, some, maybe = "The block does not fix this", "The block does not fix all of this", "The block may not fix all of this"
+	first, _, _ := strings.Cut(block, "\n")
+	switch {
+	case ck.Name == "wal_level = logical" && strings.HasSuffix(first, `-c "ALTER SYSTEM SET wal_level = 'logical'"`):
+		return "wal_level is not logical", ""
+	case ck.Name == "Publication coverage" && strings.Contains(block, "\nCREATE PUBLICATION "):
+		return "the publication does not exist", ""
+	}
+	var statements []string
+	statements = append(statements, ck.Statements...)
+	for line := range strings.SplitSeq(ck.Remediation, "\n") {
+		if st, ok := strings.CutPrefix(line, "  "); ok {
+			statements = append(statements, st)
+		}
+	}
+	lines := strings.Split(block, "\n")
+	found := 0
+	for _, st := range statements {
+		if slices.Contains(lines, st) {
+			found++
+		}
+	}
+	switch {
+	case found == 0:
+		return "", none
+	// On PostgreSQL 18 a column the statements alone do not deal with.
+	case found < len(statements), strings.Contains(ck.Remediation, "\nOn PostgreSQL 18, "):
+		return "", some
+	case strings.Contains(ck.Remediation, "\nThe same statement applies to the other "): // a list cut short
+		return "", maybe
+	}
+	return ck.Detail, ""
 }
 
 // pgFixIntro comes before the fix block of a PostgreSQL source.
@@ -1238,6 +1366,11 @@ const pgFixIntro = "DBTrail made this block from what it read in this database, 
 	"the schemas and tables with CREATE on the database (on RDS and Aurora the master user is no superuser; ALTER SYSTEM takes one).\n" +
 	"Paste it now; if the schema or the publications changed, run the command again instead.\n" +
 	"It waits 3 seconds at most for each lock: if it stops on a lock, paste it again."
+
+// pgFixEnd comes after it, unless verbose.
+const pgFixEnd = "Nothing was saved yet. Read the notes above the block, paste it, do what they leave to you,\n" +
+	"fix what the list above says the block does not, and run the same command again.\n" +
+	"With -v it prints every check."
 
 func plural(n int, word string) string {
 	if n == 1 {

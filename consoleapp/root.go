@@ -21,6 +21,7 @@
 package consoleapp
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -93,7 +94,9 @@ func Main(version, commitSHA, buildDate string) int {
 	// Started as dbtrail, it says dbtrail (progname.go).
 	applyProgName(rootCmd)
 	if err := tel.Execute(rootCmd); err != nil {
-		fmt.Fprintln(os.Stderr, useProgName(err.Error()))
+		if !errors.As(err, new(saidError)) {
+			fmt.Fprintln(os.Stderr, useProgName(err.Error()))
+		}
 		// A watch that failed on its configuration before its web interface
 		// opened shows why on that port instead of exiting into a restart loop.
 		if f := watchStartupFailure(err); f != nil {
