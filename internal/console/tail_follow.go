@@ -90,6 +90,11 @@ type tailPublish struct {
 	// than its first read of the index (#2645). Not moved by a failed
 	// update: the views kept then are the earlier one's.
 	pubBegan time.Time
+	// prevOn keeps in prev, by tailKey, each table's views as last published
+	// over an earlier cut (tail_previous_copy.go); the MySQL keeper sets it.
+	// dropped says every tail was started over since the last publish.
+	prevOn, dropped bool
+	prev            map[string]tailPrev
 }
 
 type tailAsk struct {
@@ -339,6 +344,7 @@ func (k *tailKeeper) follow(ctx context.Context, d time.Duration, held bool) boo
 	}
 	p.pubGen = gen
 	defer p.markPublishedLocked()
+	p.keepPrevLocked(cuts)
 	if err != nil {
 		// The last views published stay, where their cut is still the one
 		// statements read: older than the index by the time the update took,

@@ -1050,6 +1050,22 @@ func (s *Server) runSQLVouched(ctx context.Context, b *bundle, user, statement, 
 	var heavy *sqlHeavyRun
 	var used string
 	out, err := s.runSQLAt(ctx, b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, nil, &heavy, &used)
+	var prev *sqlPreviousCopy
+	if errors.As(err, &prev) {
+		// The newest snapshot's tails are not ready: the one before it
+		// answers, with the tails it has (tail_previous_copy.go). When it
+		// cannot, the newest is asked again, and waited for.
+		var h *sqlHeavyRun
+		used = ""
+		out, err = s.runSQLAt(withPreviousCopy(ctx, prev.copy), b, user, statement, schema, maxRows, sess, unchanged, prev.copy.at, wallStart, &prev.phases, &h, &used)
+		if err == nil || !previousCopyCannotAnswer(ctx, err, used) {
+			return out, err
+		}
+		slog.Debug("console: sql: the snapshot before the newest could not answer; the newest one is waited for",
+			"user", user, "copy", prev.copy.at.UTC().Format(time.RFC3339), "error", err)
+		ctx = withPreviousCopy(ctx, nil)
+		out, err = s.runSQLAt(ctx, b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, &prev.phases, &heavy, &used)
+	}
 	if err != nil && heavy == nil && ctx.Err() == nil && sqlCopyGone(used) {
 		// The snapshot this statement was reading left the folder while it
 		// ran (#2678): the count has no time floor, so with a count of 1 the
@@ -1302,9 +1318,12 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	}
 	// The port's statements read the tables' tails (#2369), over the
 	// newest copy only: an earlier one's cut is not the one they follow.
+	// Or over the copy before it, with the tails published over that one
+	// (prevCopy).
+	prevCopy, _ := previousCopyOf(ctx)
 	var tails *tailKeeper
 	// A copy with no index connection has nothing to read them from.
-	if id, ok := tailsFor(ctx); ok && at.IsZero() && b.db != nil && s.tailsOnFor(id) {
+	if id, ok := tailsFor(ctx); ok && (at.IsZero() || prevCopy != nil) && b.db != nil && s.tailsOnFor(id) {
 		tails = s.tailKeeperFor(id, b)
 	}
 	if tails != nil {
@@ -1428,7 +1447,24 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			tailTables, tailsKnown := sqlTailTables(in, refs, narrowed.OnlyViews, named)
 			var missing, olderNote string
 			switch {
+			case prevCopy != nil:
+				tailsStart := time.Now()
+				var laid bool
+				if tails != nil && tailsKnown {
+					narrowed.Baselines, tailThrough, tailThroughID, laid = prevCopy.lay(narrowed.Baselines, tailTables)
+				}
+				if !laid {
+					viewsRefusal = &sqlChangedRefusal{"the snapshot before the newest is not the one its recent changes were published over"}
+					return "", viewsRefusal
+				}
+				parent.Tails += time.Since(tailsStart)
+				parent.TailsRan = true
+				allTailed = tailsSayTheInstant(statement, true)
 			case tails != nil && tailsKnown:
+				if pc := s.statementPreviousCopy(ctx, tails, statement, in, tailTables); pc != nil {
+					viewsRefusal = &sqlPreviousCopy{copy: pc}
+					return "", viewsRefusal
+				}
 				tailsStart := time.Now()
 				tails.waitUpdateOver(ctx, tailTables, s.sqlLimits.Timeout/2, s.freshWaitWillAct(ctx, b, tails, tailTables))
 				waited := func(bool) {}
@@ -1628,6 +1664,10 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			if *heavy != nil {
 				// After Run, so the callback's own clocks are complete.
 				(*heavy).phases = parent
+			}
+			var prev *sqlPreviousCopy
+			if errors.As(viewsRefusal, &prev) {
+				prev.phases = parent
 			}
 			return sqlOutcome{}, viewsRefusal
 		}

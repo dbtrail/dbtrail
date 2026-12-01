@@ -130,6 +130,10 @@ type SQLOnCopy struct {
 	// toldSnapshotAlone says the connection was told snapshotAloneNote since
 	// its last answer that read tails.
 	toldSnapshotAlone atomic.Bool
+	// alone is the newest snapshot (unix nanoseconds) an answer of the copy
+	// on this connection read without tails for some table: no later
+	// statement is answered from a copy before it (withAloneSince).
+	alone atomic.Int64
 }
 
 // snapshotAloneNote is what a connection is told when an answer of the copy
@@ -183,7 +187,7 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 		// a count of rows. MySQL would return every one.
 		maxRows = math.MaxInt32
 	}
-	out, err := q.s.runSQLVouched(withSeenFloor(withTailsFor(ctx, q.id), q.seen.Load()), q.b, q.user, statement, schema, maxRows, sess, unchanged)
+	out, err := q.s.runSQLVouched(withAloneSince(withSeenFloor(withTailsFor(ctx, q.id), q.seen.Load()), q.alone.Load()), q.b, q.user, statement, schema, maxRows, sess, unchanged)
 	if err != nil {
 		q.noteCopyRefused()
 		var werr *sqlsandbox.WorkerError
@@ -222,6 +226,14 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 		return sqlsandbox.Result{}, err
 	}
 	q.notePendingRun(out, time.Now())
+	if out.ReadCopyTables && !out.AllTailed && out.CopyUpdatedAt != nil {
+		for at := out.CopyUpdatedAt.UnixNano(); ; {
+			was := q.alone.Load()
+			if at <= was || q.alone.CompareAndSwap(was, at) {
+				break
+			}
+		}
+	}
 	if out.AllTailed {
 		for id := out.TailThroughID; ; {
 			was := q.seen.Load()
