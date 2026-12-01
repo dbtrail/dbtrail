@@ -72,7 +72,7 @@ type previousCopy struct {
 	// started every tail over, does not lay them.
 	keeper *tailKeeper
 	drops  uint64
-	tails map[string]tailPrev
+	tails  map[string]tailPrev
 	// newest are the statement's tables as the newest copy has them.
 	newest map[string]views.BaselineTable
 }

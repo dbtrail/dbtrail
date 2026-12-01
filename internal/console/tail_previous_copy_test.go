@@ -281,13 +281,13 @@ func TestTailPreviousCopy(t *testing.T) {
 		// Changed before the newer copy, which shows it.
 		r = started(t, "orders")
 		for name, edit := range map[string]func(*views.BaselineTable){
-			"columns": func(t *views.BaselineTable) { t.Columns = []string{"id", "added"} },
-			"decimals": func(t *views.BaselineTable) { t.Decimals = []views.DecimalColumn{{Name: "amount"}} },
-			"hidden columns": func(t *views.BaselineTable) { t.HiddenColumns = []string{"status"} },
+			"columns":                        func(t *views.BaselineTable) { t.Columns = []string{"id", "added"} },
+			"decimals":                       func(t *views.BaselineTable) { t.Decimals = []views.DecimalColumn{{Name: "amount"}} },
+			"hidden columns":                 func(t *views.BaselineTable) { t.HiddenColumns = []string{"status"} },
 			"text columns compared by bytes": func(t *views.BaselineTable) { t.BinaryText = []string{"status"} },
-			"what a star returns": func(t *views.BaselineTable) { t.StarDiffers = "a generated column" },
-			"unsigned": func(t *views.BaselineTable) { t.Unsigned = []string{"id"} },
-			"definition read": func(t *views.BaselineTable) { t.SchemaKnown = !t.SchemaKnown },
+			"what a star returns":            func(t *views.BaselineTable) { t.StarDiffers = "a generated column" },
+			"unsigned":                       func(t *views.BaselineTable) { t.Unsigned = []string{"id"} },
+			"definition read":                func(t *views.BaselineTable) { t.SchemaKnown = !t.SchemaKnown },
 		} {
 			edited := in("orders", second)
 			edit(&edited)
@@ -382,6 +382,13 @@ func TestTailPreviousCopy(t *testing.T) {
 			third := in("orders", "2026-11-30T01-10-00Z")
 			if pc := r.k.previous(one(third), secondAt.Add(5*time.Minute), time.Time{}, 0); pc == nil || !pc.at.Equal(secondAt) {
 				t.Errorf("published %v, built again: %+v", published, pc)
+			}
+			// And keeps it over an update of the third that brings no tail.
+			gate(r, "orders")
+			r.k.published(one(third))
+			r.k.followOnce(ctx, time.Minute)
+			if pc := r.k.previous(one(third), secondAt.Add(5*time.Minute), time.Time{}, 0); pc == nil || !pc.at.Equal(secondAt) {
+				t.Errorf("published %v, built again, updated: %+v", published, pc)
 			}
 		}
 	})
