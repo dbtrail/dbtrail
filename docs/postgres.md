@@ -3803,7 +3803,7 @@ and 19.9 s without, the file came out at 305 MB instead of 527 MB, and 2 of
 its 163 row groups could hold a given warehouse instead of all 164. The
 process peaked at 3.2 GB of memory instead of 0.2 GB. A sort that does not
 fit in the session's memory goes to the temporary folder (`TMPDIR`): with
-512 MiB and one thread it took 1.2 GB there, and 41.3 s instead of 36.1 s.
+512 MiB and one thread it took 1.2 GB there, and 41.3 s instead of 36.4 s.
 One table is sorted at a time. The sort leaves free, in the temporary
 folder, 1 GiB and 1.3 times what it reads, and is not started with less
 than that and 1.3 times it again. When there is no room, or it fails for
