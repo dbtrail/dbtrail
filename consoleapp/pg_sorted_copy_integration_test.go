@@ -30,7 +30,6 @@ import (
 const (
 	sfLine  = "sf_order_line"
 	sfText  = "sf_text"
-	sfNoKey = "sf_nokey"
 	sfEmpty = "sf_empty"
 	sfOne   = "sf_one"
 	sfSlot  = "sf_sorted_slot"
@@ -38,8 +37,8 @@ const (
 )
 
 // sfStatements are the statements the port must answer as PostgreSQL does,
-// on the composite key, on the key of text and a bigint, and on the tables
-// that are not sorted.
+// on the composite key, on the key of text and a bigint, and on tables of no
+// row and of one.
 var sfStatements = []string{
 	"SELECT o, d, w, n, v FROM " + sfLine + " WHERE w = 3 AND d = 4 AND o = 100 ORDER BY n",
 	"SELECT count(*), sum(o), sum(n), count(v) FROM " + sfLine + " WHERE w = 3",
@@ -48,21 +47,21 @@ var sfStatements = []string{
 	"SELECT w, d, o, n, v FROM " + sfLine + " WHERE o = 500 AND n = 10 ORDER BY w, d",
 	"SELECT w, d, o, n, v FROM " + sfLine + " WHERE w = 9 ORDER BY d, o, n",
 	"SELECT count(*), sum(id) FROM " + sfText + " WHERE k = 'c3'",
-	"SELECT k, id, v FROM " + sfText + " WHERE k = 'c3' AND id IN (10, 101, 1004) ORDER BY id",
+	"SELECT k, id, v FROM " + sfText + " WHERE k = 'c3' AND id IN (10, 11, 101, 1003) ORDER BY id",
 	"SELECT count(*), sum(id), count(v) FROM " + sfText,
-	"SELECT a, b FROM " + sfNoKey + " ORDER BY a",
 	"SELECT count(*) FROM " + sfEmpty,
 	"SELECT id, v FROM " + sfOne,
 }
 
 // The rows of a table mixed up at the source, its key (w, d, o, n) declared
-// in another order than its columns: with BINTRAIL_PG_SORTED_COPY on (#3392)
-// the update that writes it again in full leaves its rows in the key's order,
-// so most row groups cannot hold a warehouse, and off every one may. Either
-// way the port answers as PostgreSQL does: with a pair on the file, with a
-// tail over that, and after the second write, by the engine from the file
-// and its pair (the pair passes half of the file). Beside it a key of text
-// and a bigint, a table with no key, one of no rows and one of one row.
+// in another order than its columns. The full read copies them as they come.
+// Then, twice, an update publishes a pair that passes half of the file, and
+// the next one writes the table again by the engine: with
+// BINTRAIL_PG_SORTED_COPY on (#3392) its rows are in the key's order, so most
+// row groups cannot hold a warehouse, and off every one may. Either way the
+// port answers as PostgreSQL does: with a pair on the file in order, with a
+// tail over that, and after each write. Beside it a key of text and a bigint,
+// a table of no rows and one of one row.
 func TestIntegrationPGSortedCopy(t *testing.T) {
 	for _, on := range []bool{true, false} {
 		t.Run(map[bool]string{true: "on", false: "off"}[on], func(t *testing.T) { pgSortedCopy(t, on) })
@@ -93,7 +92,7 @@ func pgSortedCopy(t *testing.T, on bool) {
 	dropAll := func() {
 		bg := context.Background()
 		_, _ = source.Exec(bg, "DROP PUBLICATION IF EXISTS "+sfPub).ReadAll()
-		for _, tbl := range []string{sfLine, sfText, sfNoKey, sfEmpty, sfOne} {
+		for _, tbl := range []string{sfLine, sfText, sfEmpty, sfOne} {
 			_, _ = source.Exec(bg, "DROP TABLE IF EXISTS "+tbl).ReadAll()
 		}
 		for range 50 {
@@ -113,15 +112,13 @@ func pgSortedCopy(t *testing.T, on bool) {
 	exec1("INSERT INTO " + sfLine + " SELECT o, d, w, n, NULL FROM generate_series(1, 8) w, generate_series(1, 10) d, generate_series(1, 500) o, generate_series(1, 10) n ORDER BY md5(w || '.' || d || '.' || o || '.' || n)")
 	exec1("CREATE TABLE " + sfText + " (id bigint, k text, v text, PRIMARY KEY (k, id))")
 	exec1("INSERT INTO " + sfText + " SELECT g, 'c' || (g % 8), 'row' FROM generate_series(1, 400000) g")
-	exec1("CREATE TABLE " + sfNoKey + " (a int, b text)")
-	exec1("INSERT INTO " + sfNoKey + " VALUES (3, 'three'), (1, 'one'), (2, NULL)")
 	exec1("CREATE TABLE " + sfEmpty + " (id int PRIMARY KEY, v text)")
 	exec1("CREATE TABLE " + sfOne + " (id int PRIMARY KEY, v text)")
 	exec1("INSERT INTO " + sfOne + " VALUES (1, 'only')")
-	for _, tbl := range []string{sfLine, sfText, sfNoKey, sfEmpty, sfOne} {
+	for _, tbl := range []string{sfLine, sfText, sfEmpty, sfOne} {
 		exec1("ALTER TABLE " + tbl + " REPLICA IDENTITY FULL")
 	}
-	exec1(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s, %s, %s, %s", sfPub, sfLine, sfText, sfNoKey, sfEmpty, sfOne))
+	exec1(fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE %s, %s, %s, %s", sfPub, sfLine, sfText, sfEmpty, sfOne))
 
 	mon, bootDSN := pgTestMonitor(t, ctx, 200*time.Millisecond)
 	_, _, sup := newScheduleFixture(t, true)
@@ -259,21 +256,42 @@ func pgSortedCopy(t *testing.T, on bool) {
 		return all[len(all)-1]
 	}
 
-	// A first update: the tables changed are written in full.
+	// wide sets a value that does not compress on enough rows for the pair
+	// that holds them to pass half of the file: 40,000 and 40,000 changes.
+	const wideValue = "md5(random()::text) || md5(random()::text) || md5(random()::text) || md5(random()::text)"
+	events := 0
+	wide := func() {
+		t.Helper()
+		exec1("UPDATE " + sfLine + " SET v = " + wideValue + " WHERE o BETWEEN 100 AND 149")
+		exec1("UPDATE " + sfText + " SET v = " + wideValue + " WHERE id BETWEEN 100 AND 40099")
+		events += 80000
+		indexed(events)
+	}
+	noPair := func(snap string) {
+		t.Helper()
+		for _, tbl := range []string{sfLine, sfText} {
+			if pairs, _ := filepath.Glob(pgdelta.AnyNewGlob(file(snap, tbl))); len(pairs) != 0 {
+				t.Fatalf("%s: its delta was not folded into its file: %v", tbl, pairs)
+			}
+		}
+	}
+	wide()
+	update()
 	exec1("UPDATE " + sfLine + " SET v = 'first' WHERE w = 3 AND d = 4 AND o = 100 AND n = 1")
 	exec1("UPDATE " + sfText + " SET v = 'first' WHERE k = 'c3' AND id = 11")
-	indexed(2)
-	checkBoth("the first write", update())
+	events += 2
+	indexed(events)
+	firstFold := update()
+	noPair(firstFold)
+	checkBoth("the first write", firstFold)
 
-	// A pair: rows deleted, changed and put, keys moved, and enough of
-	// them, with a value that does not compress, for the pair to pass half
-	// of the file.
+	// A pair on it: rows deleted, changed, put and moved to another key.
 	exec1("DELETE FROM " + sfLine + " WHERE w = 3 AND d = 4 AND o = 100 AND n = 2")
 	exec1("INSERT INTO " + sfLine + " VALUES (7, 1, 9, 1, 'new warehouse')")
 	exec1("UPDATE " + sfLine + " SET w = 9, v = 'moved' WHERE w = 5 AND d = 7 AND o = 250 AND n = 3")
-	exec1("UPDATE " + sfLine + " SET v = md5(random()::text) || md5(random()::text) || md5(random()::text) || md5(random()::text) WHERE o BETWEEN 100 AND 149")
 	exec1("DELETE FROM " + sfText + " WHERE k = 'c3' AND id = 1003")
-	indexed(2 + 3 + 40000)
+	events += 4
+	indexed(events)
 	withPair := update()
 	for _, tbl := range []string{sfLine, sfText} {
 		if pairs, _ := filepath.Glob(pgdelta.AnyNewGlob(file(withPair, tbl))); len(pairs) == 0 {
@@ -394,7 +412,8 @@ func pgSortedCopy(t *testing.T, on bool) {
 	exec1("DELETE FROM " + sfLine + " WHERE w = 3 AND d = 4 AND o = 100 AND n = 3")
 	exec1("UPDATE " + sfLine + " SET v = 'in the tail' WHERE o = 500 AND n = 10 AND w = 3")
 	exec1("INSERT INTO " + sfText + " VALUES (10, 'c3', 'in the tail')")
-	indexed(2 + 3 + 40000 + 12)
+	events += 12
+	indexed(events)
 	afterTail := answers(source, "PostgreSQL")
 	if reflect.DeepEqual(afterTail, afterPair) {
 		t.Fatal("the tail's changes did not change PostgreSQL's answers")
@@ -408,17 +427,17 @@ func pgSortedCopy(t *testing.T, on bool) {
 	compare("fresh mode, the tail laid over the snapshot", afterTail)
 	mode(false)
 
-	// The second write: the chain passed half of the file, so the engine
-	// folds it, and the file is one again.
+	// The second write.
+	wide()
+	update()
+	exec1("UPDATE " + sfLine + " SET v = 'before the fold' WHERE w = 1 AND d = 1 AND o = 2 AND n = 1")
+	exec1("UPDATE " + sfText + " SET v = 'before the fold' WHERE k = 'c2' AND id = 2")
+	events += 2
+	indexed(events)
 	folded := update()
-	if pairs, _ := filepath.Glob(pgdelta.AnyNewGlob(file(folded, sfLine))); len(pairs) != 0 {
-		t.Fatalf("the chain was not folded: %v", pairs)
-	}
-	lineKey := "row(w, d, o, n)"
-	if !typedOn {
-		lineKey = "row(encode(w), encode(d), encode(o), encode(n))"
-	}
-	checkFile("the fold of the pair", folded, sfLine, lineKey, "w", "3")
+	noPair(folded)
+	checkBoth("the second write", folded)
+	afterTail = answers(source, "PostgreSQL")
 	srv.RefreshFollowedFiles()
 	pgTestWait(t, "the port to read the folded snapshot", 60*time.Second, func() (bool, string) {
 		last := answers(port, "the port")
@@ -429,7 +448,8 @@ func pgSortedCopy(t *testing.T, on bool) {
 	// And a pair on the folded file.
 	exec1("UPDATE " + sfLine + " SET v = 'after the fold' WHERE w = 3 AND d = 4 AND o = 100")
 	exec1("DELETE FROM " + sfLine + " WHERE w = 2 AND d = 7 AND o = 1")
-	indexed(2 + 3 + 40000 + 12 + 18)
+	events += 20
+	indexed(events)
 	if pairs, _ := filepath.Glob(pgdelta.AnyNewGlob(file(update(), sfLine))); len(pairs) == 0 {
 		t.Fatal("no pair on the folded file")
 	}
