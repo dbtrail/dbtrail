@@ -29,17 +29,17 @@ import (
 // (#3388).
 func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
-	tplyticsReports(t, srcDB, srcName, testutil.IntegrationDSN(srcName), false)
+	tplyticsReports(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
 }
 
 // The same against a MariaDB source.
 func TestIntegrationSQLCompareTplyticsReportsMariaDB(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	srcDB, srcName := testutil.CreateTestMariaDB(t)
-	tplyticsReports(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true", true)
+	tplyticsReports(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true")
 }
 
-func tplyticsReports(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mariaDB bool) {
+func tplyticsReports(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	var version string
 	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
 		t.Fatal(err)
@@ -159,10 +159,10 @@ func tplyticsReports(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mar
 		want := scaledAnswer(liveText, stmt)
 		// The first statement also counts the session's own SET.
 		added = strings.TrimSuffix(strings.TrimPrefix(added, "session_setting+"), "+session_setting")
-		if mariaDB { // 11.8 and later type FROM_UNIXTIME a TIMESTAMP (#2858)
+		copyAnswered := added == "expensive_plan" || added == "tables_unchanged" || added == "heavy_on_copy"
+		if copyAnswered && timestampFromUnixTime(version) {
 			want = strings.Replace(want, "[TIMESTAMP/", "[DATETIME/", 1)
 		}
-		copyAnswered := added == "expensive_plan" || added == "tables_unchanged" || added == "heavy_on_copy"
 		same := got == want
 		// The values alone: a plain INT, TINYINT or CHAR column the copy
 		// answers is declared BIGINT or VARCHAR (known, and not this test's).
@@ -217,7 +217,7 @@ func tplyticsReports(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mar
 			got := scaledAnswer(routedText, prepared, strings.Trim(winStart, "'"))
 			added, want := mark(), scaledAnswer(liveText, prepared, strings.Trim(winStart, "'"))
 			t.Logf("%s prepared: under %s, the same as MySQL's: %v", r.id, added, got == want)
-			if got != want {
+			if got != want || added != "veto" && added != "copy_columns_differ" {
 				t.Errorf("%s prepared, under %q:\n  routed %.1500s\n  live   %.1500s", r.id, added, got, want)
 			}
 		}

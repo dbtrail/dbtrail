@@ -38,9 +38,9 @@ type SelectedItem struct {
 	// Seconds are the columns a FROM_UNIXTIME written in a derived table
 	// takes its UNIX_TIMESTAMP of (secondsOf): its argument is a whole number
 	// on MySQL only when each is a date, or a date and time declared without
-	// a fraction. Nothing else checks that one: UnixTimeVeto refuses a
-	// statement with a subquery, and only an expensive one, in UTC, is let
-	// past it.
+	// a fraction. Nothing else checks that one, nor a FromUnixTime of the
+	// same statement: UnixTimeVeto refuses a statement with a subquery, and
+	// only an expensive one, in UTC, is let past it.
 	Seconds []SelectedColumn `json:"seconds,omitempty"`
 	// DayStep says the value steps a date by an INTERVAL of a day or more,
 	// which over a DATE MySQL answers as a DATE, and the copy as a date and
@@ -448,14 +448,12 @@ func (w selectedWalk) derivedColumn(query any, name string, it *SelectedItem) {
 		it.Unread = true
 		return
 	}
-	it.FromUnixTime = true
 	newSelectedWalk(node, withNames(node, w.withs)).secondsOf(arg, it)
 }
 
 // secondsOf reads a FROM_UNIXTIME's argument when it is UNIX_TIMESTAMP of a
 // column, or FLOOR or CEIL of that over a constant, or either times a
-// constant: what the router takes too, over a column (readrouter's
-// wholeParser).
+// constant (callArg).
 func (w selectedWalk) secondsOf(n any, it *SelectedItem) {
 	if a := callArg(n, 2, "*"); a != nil {
 		n = a
@@ -475,9 +473,13 @@ func (w selectedWalk) secondsOf(n any, it *SelectedItem) {
 }
 
 // callArg is the first argument of a call of one of names with kids
-// arguments, the second, if any, a whole number from 1 to 9999999 written as
-// a constant (the copy divides as a DOUBLE, exact over a column's seconds and
-// up to that); nil for anything else.
+// arguments, the second, if any, a whole number from 1 to 19999 written as a
+// constant; nil for anything else. MySQL 9 takes FLOOR and CEIL of the quotient
+// rounded to four decimals, where MySQL 8, MariaDB and the copy take them of
+// the whole one: FLOOR(UNIX_TIMESTAMP('1999-12-31 23:59:59') / 86400) * 86400
+// is 946684800 on MySQL 9.7.4 and 946598400 on MySQL 8.0.46 and 8.4.13 and
+// MariaDB 10.11, 11.4 and 11.8 (measured 2026-12-01). 19999/20000 is the first
+// remainder to round to a whole number.
 func callArg(n any, kids int, names ...string) any {
 	v, _ := n.(map[string]any)
 	name, _ := v["function_name"].(string)
@@ -488,7 +490,7 @@ func callArg(n any, kids int, names ...string) any {
 	if kids == 2 {
 		k, _ := args[1].(map[string]any)
 		val, _ := k["value"].(map[string]any)
-		if x, _ := val["value"].(float64); k["class"] != "CONSTANT" || !wholeAmount(k) || x < 1 || x > 9999999 {
+		if x, _ := val["value"].(float64); k["class"] != "CONSTANT" || !wholeAmount(k) || x < 1 || x > 19999 {
 			return nil
 		}
 	}

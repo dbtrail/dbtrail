@@ -17,15 +17,20 @@ func TestSQLDateScales(t *testing.T) {
 		{Schema: "s", Table: "ev", Path: "/c/s/ev.parquet", SchemaKnown: true,
 			Columns: []string{"id", "d", "dt", "dt3", "ts6", "ts", "tm", "note"},
 			Temporal: []baseline.TemporalColumn{{Name: "d", Type: "date"}, {Name: "dt", Type: "datetime"}, {Name: "dt3", Type: "datetime", Digits: 3},
-				{Name: "ts6", Type: "timestamp", Digits: 6}, {Name: "ts", Type: "timestamp"}, {Name: "tm", Type: "time"}}},
+				{Name: "ts6", Type: "timestamp", Digits: 6}, {Name: "ts", Type: "timestamp"}, {Name: "tm", Type: "time"}},
+			UnixTimeSafe: []string{"d", "dt", "ts"}, UnixTimeOther: []string{"id", "dt3", "ts6", "tm", "note"}},
+		// Two tables of one name: dt is a DATETIME in one and text in the other.
+		{Schema: "a", Table: "two", Path: "/c/a/two.parquet", SchemaKnown: true, Columns: []string{"dt"},
+			Temporal: []baseline.TemporalColumn{{Name: "dt", Type: "datetime"}}, UnixTimeSafe: []string{"dt"}},
+		{Schema: "b", Table: "two", Path: "/c/b/two.parquet", SchemaKnown: true, Columns: []string{"dt"}, UnixTimeOther: []string{"DT"}},
 		// dt is DATETIME(6) here: a name in two tables.
 		{Schema: "s", Table: "log", Path: "/c/s/log.parquet", SchemaKnown: true,
 			Columns:  []string{"id", "dt", "odd"},
-			Temporal: []baseline.TemporalColumn{{Name: "dt", Type: "datetime", Digits: 6}, {Name: "odd", Digits: -1}}},
+			Temporal: []baseline.TemporalColumn{{Name: "dt", Type: "datetime", Digits: 6}, {Name: "odd", Digits: -1}}, UnixTimeOther: []string{"id", "dt", "odd"}},
 		// A declaration not recorded.
 		{Schema: "s", Table: "old", Path: "/c/s/old.parquet", SchemaKnown: true,
 			Columns:  []string{"dt"},
-			Temporal: []baseline.TemporalColumn{{Name: "dt", Type: "datetime", Digits: -1}}},
+			Temporal: []baseline.TemporalColumn{{Name: "dt", Type: "datetime", Digits: -1}}, UnixTimeOther: []string{"dt"}},
 		// No CREATE TABLE at all.
 		{Schema: "s", Table: "raw", Path: "/c/s/raw.parquet", Columns: []string{"dt"}},
 		// MySQL's star returns other columns than the copy holds.
@@ -103,12 +108,20 @@ func TestSQLDateScales(t *testing.T) {
 		{seconds: col("dt", sqlsandbox.TableRef{Schema: "s", Name: "raw"}), routed: true},
 		{seconds: col("dt", sqlsandbox.TableRef{Schema: "s", Name: "a_view"}), routed: true},
 		{seconds: col("dt", ev, logT), routed: true},
+		{seconds: col("dt", sqlsandbox.TableRef{Schema: "a", Name: "two"}), routed: true, want: known(0)},
+		{seconds: col("dt", sqlsandbox.TableRef{Name: "two"}), routed: true}, // a name without its schema: either table's
 		{seconds: col("dt", ev)},
 	} {
-		items := []sqlsandbox.SelectedItem{{FromUnixTime: true, Seconds: c.seconds, Columns: c.columns}}
+		items := []sqlsandbox.SelectedItem{{Seconds: c.seconds, Columns: c.columns}}
 		if got := sqlDateScales(in, sqlsandbox.Refs{Selected: items}, c.routed, true); !reflect.DeepEqual(got, []sqlsandbox.DateScale{c.want}) {
 			t.Errorf("a derived table's FROM_UNIXTIME, case %d (%+v): %+v, want %+v", i, c, got, c.want)
 		}
+	}
+	// Beside one, a FROM_UNIXTIME written outside it is not known to be of a
+	// whole number: in the same item, in another, over a union.
+	items := []sqlsandbox.SelectedItem{{Seconds: col("dt", ev)}, {FromUnixTime: true}, {FromUnixTime: true, Seconds: col("dt", ev)}}
+	if got := sqlDateScales(in, sqlsandbox.Refs{Selected: items}, routed, true); !reflect.DeepEqual(got, []sqlsandbox.DateScale{known(0), unknown, unknown}) {
+		t.Errorf("a FROM_UNIXTIME beside a derived table's: %+v, want only the derived table's known", got)
 	}
 	// A clock that is DuckDB's own (not the MySQL port) has its microseconds.
 	if got := sqlDateScales(in, sqlsandbox.Refs{Selected: []sqlsandbox.SelectedItem{{Clock: true}}}, routed, false); !reflect.DeepEqual(got, []sqlsandbox.DateScale{unknown}) {

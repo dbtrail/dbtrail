@@ -4,6 +4,7 @@ package consoleapp
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -27,6 +28,14 @@ func TestIntegrationSQLCompareDerivedSecondsMariaDB(t *testing.T) {
 	derivedSeconds(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true")
 }
 
+// timestampFromUnixTime says a source types FROM_UNIXTIME a TIMESTAMP, which
+// the copy declares a DATETIME: MariaDB 11.8 and later (#2858), no other.
+func timestampFromUnixTime(version string) bool {
+	var major, minor int
+	fmt.Sscanf(version, "%d.%d", &major, &minor)
+	return strings.Contains(version, "MariaDB") && (major > 11 || major == 11 && minor >= 8)
+}
+
 func derivedSeconds(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	var version string
 	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
@@ -45,6 +54,12 @@ func derivedSeconds(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		}},
 		{"CREATE TABLE ev2 (id INT NOT NULL PRIMARY KEY, dt DATETIME(3), dtn DATETIME)", [][]string{
 			{"1", "2026-01-15 12:34:56.000", `\N`}, {"2", "2026-01-15 12:59:59.000", "2026-01-15 12:34:56"}, {"3", "1999-12-31 23:59:59.000", "2026-01-15 12:34:56"}}},
+		// On each side of a bucket's edge, for buckets of 3600, 19999, 20000 and
+		// 86400 seconds.
+		{"CREATE TABLE edge (id INT NOT NULL PRIMARY KEY, dt DATETIME)", [][]string{
+			{"1", "1999-12-31 23:59:59"}, {"2", "2000-01-01 00:00:00"}, {"3", "2000-01-01 00:00:01"},
+			{"4", "1999-12-31 20:37:43"}, {"5", "1999-12-31 20:37:44"}, {"6", "1999-12-31 20:37:45"},
+			{"7", "1999-12-31 22:39:59"}, {"8", "1999-12-31 22:40:00"}, {"9", "1999-12-31 22:40:01"}}},
 	})
 	for i := range tables {
 		tables[i].footer = true // a DATETIME told from a TIMESTAMP, for the zones
@@ -99,6 +114,18 @@ func derivedSeconds(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{"SELECT h FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dtn)) AS h FROM ev2) b ORDER BY h", "mysql"}, // a NULL: the macro declines it
 		{"SELECT h FROM (SELECT DATE_FORMAT(dt, '%Y-%m-%d %H:00:00') AS h FROM ev) b ORDER BY h", ""},
 	}
+	for _, c := range []struct{ n, who string }{{"3600", inUTC}, {"19999", inUTC}, {"20000", "mysql"}, {"86400", "mysql"}} {
+		for _, fn := range []string{"FLOOR", "CEIL"} {
+			cases = append(cases, struct{ stmt, who string }{"SELECT h, n FROM (SELECT FROM_UNIXTIME(" + fn + "(UNIX_TIMESTAMP(dt) / " + c.n + ") * " + c.n +
+				") AS h, COUNT(*) AS n FROM edge GROUP BY 1) b ORDER BY h", c.who})
+		}
+	}
+	// A FROM_UNIXTIME outside the derived table, of what MySQL types with a
+	// fraction.
+	for _, items := range []string{"COALESCE(h, FROM_UNIXTIME(price))", "h, FROM_UNIXTIME(price)",
+		"h FROM (SELECT " + hour + " AS h FROM ev) a UNION ALL SELECT FROM_UNIXTIME(price)"} {
+		cases = append(cases, struct{ stmt, who string }{"SELECT " + items + " FROM (SELECT " + hour + " AS h, price FROM ev) b ORDER BY 1", "mysql"})
+	}
 	for _, zone := range []string{"+00:00", "+05:00", "America/New_York"} {
 		routed, live := openRaw(t, asText(withZone(port.portDSN, zone))), openRaw(t, asText(withZone(sourceDSN, zone)))
 		if got := scaledAnswer(live, "SELECT 1"); strings.HasPrefix(got, "ERROR ") {
@@ -109,11 +136,10 @@ func derivedSeconds(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 			mark := heavyMark(t, port.srv, port.entID)
 			got := scaledAnswer(routed, c.stmt)
 			added, want := mark(), scaledAnswer(live, c.stmt)
-			// MariaDB 11.8 and later type FROM_UNIXTIME a TIMESTAMP (#2858).
-			if strings.Contains(version, "MariaDB") {
-				got, want = strings.ReplaceAll(got, "TIMESTAMP/", "DATETIME/"), strings.ReplaceAll(want, "TIMESTAMP/", "DATETIME/")
-			}
 			onCopy := strings.Contains(added, "heavy_on_copy") || strings.Contains(added, "expensive_plan") || strings.Contains(added, "tables_unchanged")
+			if onCopy && timestampFromUnixTime(version) {
+				want = strings.ReplaceAll(want, "TIMESTAMP/", "DATETIME/")
+			}
 			wantCopy := c.who == inUTC && zone == "+00:00"
 			t.Logf("[%s] %-20s same: %v  %s", zone, added, got == want, c.stmt)
 			if strings.HasPrefix(want, "ERROR ") || c.who != "" && onCopy != wantCopy {

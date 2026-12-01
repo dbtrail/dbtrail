@@ -18,7 +18,7 @@ func TestCollectSelected(t *testing.T) {
 	}
 	cols := func(c ...SelectedColumn) []SelectedColumn { return c }
 	unread := SelectedItem{Unread: true}
-	seconds := func(of ...SelectedColumn) SelectedItem { return SelectedItem{FromUnixTime: true, Seconds: of} }
+	seconds := func(of ...SelectedColumn) SelectedItem { return SelectedItem{Seconds: of} }
 	const hour = "SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 3600) * 3600) AS period_start, COUNT(*) AS n FROM ev GROUP BY 1"
 	cases := []struct {
 		sql  string
@@ -71,11 +71,15 @@ func TestCollectSelected(t *testing.T) {
 		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s UNION ALL SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt3)) AS x FROM ev2) s",
 			[]SelectedItem{seconds(col("dt", ev), col("dt3", ev2))}},
 		{"SELECT COALESCE(x, NOW()) FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s",
-			[]SelectedItem{{FromUnixTime: true, Clock: true, Seconds: cols(col("dt", ev))}}},
+			[]SelectedItem{{Clock: true, Seconds: cols(col("dt", ev))}}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 19999) * 19999) AS x FROM ev) s", []SelectedItem{seconds(col("dt", ev))}},
+		// One written over the derived table is told apart: FromUnixTime.
+		{"SELECT COALESCE(x, FROM_UNIXTIME(k)), FROM_UNIXTIME(k) FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x, k FROM ev) s",
+			[]SelectedItem{{FromUnixTime: true, Seconds: cols(col("dt", ev))}, {FromUnixTime: true}}},
 		// An argument that may not be whole on MySQL, or not exact on the copy.
 		{"SELECT a, b, c, d, e, f, g, h, i FROM (SELECT FROM_UNIXTIME(k) AS a, FROM_UNIXTIME(UNIX_TIMESTAMP(dt) / 60) AS b, " +
 			"FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 60.5) * 60) AS c, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 60) * 60.0) AS d, " +
-			"FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / k) * 60) AS e, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 10000000)) AS f, " +
+			"FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / k) * 60) AS e, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 20000)) AS f, " +
 			"FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) * 7 / 60)) AS g, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 0)) AS h, " +
 			"FROM_UNIXTIME(UNIX_TIMESTAMP('2026-01-01 00:00:00')) AS i FROM ev) s",
 			[]SelectedItem{unread, unread, unread, unread, unread, unread, unread, unread, unread}},
