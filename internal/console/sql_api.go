@@ -1049,6 +1049,16 @@ func (s *Server) runSQLVouched(ctx context.Context, b *bundle, user, statement, 
 	wallStart := time.Now()
 	var heavy *sqlHeavyRun
 	var used string
+	// A statement sent to an earlier copy (below) runs again in the slot it
+	// has: a statement that got one is not refused because the line filled
+	// since.
+	hold := &sqlSlotHold{}
+	defer hold.release()
+	ctx = context.WithValue(ctx, sqlSlotHoldKey{}, hold)
+	hold.keep = func(err error) bool {
+		var prev *sqlPreviousCopy
+		return errors.As(err, &prev)
+	}
 	out, err := s.runSQLAt(ctx, b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, nil, &heavy, &used)
 	var prev *sqlPreviousCopy
 	if errors.As(err, &prev) {
@@ -1057,13 +1067,14 @@ func (s *Server) runSQLVouched(ctx context.Context, b *bundle, user, statement, 
 		// cannot, the newest is asked again, and waited for.
 		var h *sqlHeavyRun
 		used = ""
+		hold.keep = func(err error) bool { return previousCopyCannotAnswer(ctx, err, used, prev.copy) }
 		out, err = s.runSQLAt(withPreviousCopy(ctx, prev.copy), b, user, statement, schema, maxRows, sess, unchanged, prev.copy.at, wallStart, &prev.phases, &h, &used)
-		if err == nil || !previousCopyCannotAnswer(ctx, err, used) {
+		if err == nil || !previousCopyCannotAnswer(ctx, err, used, prev.copy) {
 			return out, err
 		}
 		slog.Debug("console: sql: the snapshot before the newest could not answer; the newest one is waited for",
 			"user", user, "copy", prev.copy.at.UTC().Format(time.RFC3339), "error", err)
-		ctx = withPreviousCopy(ctx, nil)
+		ctx, hold.keep, used = withPreviousCopy(ctx, nil), nil, ""
 		out, err = s.runSQLAt(ctx, b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, &prev.phases, &heavy, &used)
 	}
 	if err != nil && heavy == nil && ctx.Err() == nil && sqlCopyGone(used) {
@@ -1076,7 +1087,8 @@ func (s *Server) runSQLVouched(ctx context.Context, b *bundle, user, statement, 
 		// the error.
 		slog.Info("console: sql: the snapshot the statement was reading was removed by the cleanup while it ran; running it once more on the newest one",
 			"user", user, "snapshot", used)
-		out, err = s.runSQLAt(ctx, b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, nil, &heavy, nil)
+		// Not sent to an earlier copy: nothing after this run would take it.
+		out, err = s.runSQLAt(withPreviousCopy(ctx, nil), b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, nil, &heavy, nil)
 	}
 	if heavy == nil || !sqlMayAnswerOlder(statement, sess) {
 		return out, err
@@ -1233,7 +1245,7 @@ func sqlOlderCopyNote(h *sqlHeavyRun, at time.Time) string {
 // wallStart is when the statement was accepted, before any run; first, when
 // not nil, is the clocks of an earlier run of the same statement that was
 // refused for unmerged changes (#2210), added to this run's before observing.
-func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schema string, maxRows int, sess sqlsandbox.Session, unchanged sqlUnchanged, at time.Time, wallStart time.Time, first *sqlParentPhases, heavy **sqlHeavyRun, used *string) (sqlOutcome, error) {
+func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schema string, maxRows int, sess sqlsandbox.Session, unchanged sqlUnchanged, at time.Time, wallStart time.Time, first *sqlParentPhases, heavy **sqlHeavyRun, used *string) (_ sqlOutcome, runErr error) {
 	// What is known without any I/O is refused before the slot: a copy that
 	// lives only on S3 is never served here, and listing it would hold one
 	// of the daemon's two slots while it waits on the network. A local
@@ -1250,10 +1262,17 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	// slot is asked for, so that what no other phase accounts for is wall -
 	// total - slot_wait - view_build, readable on every log line.
 	var parent sqlParentPhases
-	slot, slotWait, err := reserveSQLSlot(ctx, s.sqlRunner, user)
+	hold, _ := ctx.Value(sqlSlotHoldKey{}).(*sqlSlotHold)
+	slot, slotWait, err := hold.take(), time.Duration(0), error(nil)
+	if slot == nil {
+		slot, slotWait, err = reserveSQLSlot(ctx, s.sqlRunner, user)
+	}
 	if err != nil {
 		return sqlOutcome{}, err
 	}
+	// slotKept is the run's own word, once it ran (Job.KeepSlot): a slot it
+	// gave back is not held.
+	slotKept := false
 	parent.SlotWait = slotWait
 	// Read once (#2210): a change saved while this statement runs applies to
 	// the next one, and this one's refusal or hint names what it ran with.
@@ -1261,6 +1280,10 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	ran := false
 	viewsStart := time.Now()
 	defer func() {
+		if slotKept || !ran && hold.wants(runErr) {
+			hold.slot = slot
+			return
+		}
 		slot.Release()
 		if !ran {
 			slog.Debug("console: sql slot released without a run", "user", user, "held", time.Since(viewsStart))
@@ -1451,7 +1474,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				tailsStart := time.Now()
 				var laid bool
 				if tails != nil && tailsKnown {
-					narrowed.Baselines, tailThrough, tailThroughID, laid = prevCopy.lay(narrowed.Baselines, tailTables)
+					narrowed.Baselines, tailThrough, tailThroughID, laid = prevCopy.lay(tails, narrowed.Baselines, tailTables)
 				}
 				if !laid {
 					viewsRefusal = &sqlChangedRefusal{"the snapshot before the newest is not the one its recent changes were published over"}
@@ -1656,6 +1679,15 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 		Session: sess,
 		Limits: sqlsandbox.Limits{MaxRows: maxRows, MemoryLimit: memory,
 			MaxResultBytes: s.sqlResultMemoryBytes(sess), SpoolMaxBytes: sqlResultFileBytes(sess)},
+	}
+	if hold != nil {
+		job.KeepSlot = func(err error) bool {
+			if viewsRefusal != nil {
+				err = viewsRefusal
+			}
+			slotKept = hold.wants(err)
+			return slotKept
+		}
 	}
 	ran = true
 	res, err := slot.Run(ctx, job)

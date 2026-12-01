@@ -1069,3 +1069,64 @@ func TestRun_textFoldsCaseNotAccents(t *testing.T) {
 		t.Errorf("LIKE under nocase = %v; if DuckDB now folds it, drop the LIKE veto in internal/readrouter", res.Rows[0][0])
 	}
 }
+
+// A run whose error the caller keeps the slot for: no one else gets it, the
+// caller runs in it again, and it is given back once, at a run that does not
+// keep it or at its Release. An answer is never asked about.
+func TestSlot_keptForAnotherRun(t *testing.T) {
+	f := newCopyFixture(t)
+	r := New(Config{Exe: testExe(t), Args: []string{}, Limits: testLimits(), MaxInFlight: 1, MaxWait: -1})
+	busy := func() bool {
+		s, err := r.Reserve(context.Background(), "bob")
+		if err == nil {
+			s.Release()
+		}
+		return errors.Is(err, ErrBusy)
+	}
+	reserve := func() *Slot {
+		t.Helper()
+		s, err := r.Reserve(context.Background(), "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	job := f.job("SELECT id FROM shop.orders ORDER BY id")
+	job.User = "alice"
+	refused := job
+	refused.ViewsFor = func(Refs) (string, error) { return "", errors.New("run it elsewhere") }
+	kept := 0
+	refused.KeepSlot = func(err error) bool { kept++; return err != nil }
+	slot := reserve()
+	for range 2 {
+		if _, err := slot.Run(context.Background(), refused); err == nil {
+			t.Fatal("setup: not refused")
+		}
+		if !busy() {
+			t.Fatal("a kept slot was given to the next")
+		}
+	}
+	job.KeepSlot = func(error) bool { kept += 100; return true }
+	if _, err := slot.Run(context.Background(), job); err != nil || kept != 2 {
+		t.Fatalf("in the kept slot: %v, asked %d times", err, kept)
+	}
+	if busy() {
+		t.Fatal("not given back after the answer")
+	}
+	if _, err := slot.Run(context.Background(), job); err == nil {
+		t.Fatal("a slot given back ran again")
+	}
+	slot = reserve()
+	if _, err := slot.Run(context.Background(), refused); err == nil || !busy() {
+		t.Fatal("setup")
+	}
+	slot.Release()
+	if busy() {
+		t.Fatal("a kept slot not given back by Release")
+	}
+	slot = reserve()
+	refused.KeepSlot = func(error) bool { return false }
+	if _, err := slot.Run(context.Background(), refused); err == nil || busy() {
+		t.Fatal("a slot not asked for was kept")
+	}
+}

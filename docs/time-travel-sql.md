@@ -1681,7 +1681,8 @@ not route the copy answers from the snapshot with a warning.
 an update before they can be laid over a new snapshot. On the MySQL port, until
 that update is done, a statement reads every table from the snapshot before,
 with the tails already laid over that one, and does not wait. The lag its
-answer reports is that data's. This lasts at most 60 seconds from when the
+answer reports is that data's. It keeps its place among the statements that run on
+the copy at once, so a line that filled meanwhile does not refuse it. This lasts at most 60 seconds from when the
 index was last read for those tails. Then the statement waits as above. It also
 waits when:
 

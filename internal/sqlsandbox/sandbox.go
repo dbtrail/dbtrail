@@ -190,6 +190,10 @@ func (l Limits) withDefaults(d Limits) Limits {
 type Job struct {
 	// User keys the one-query-at-a-time gate. Empty runs ungated.
 	User string
+	// KeepSlot, when set, is asked about the error a run ended with: true
+	// keeps the slot, for another Run of the same caller or its Release,
+	// instead of giving it to the next in line.
+	KeepSlot func(error) bool
 	// CopyDirs are the LOCAL directories the query may read: the archive
 	// directory and the backup directory of the selected server. Every entry
 	// must be an absolute local path; an s3:// location or an empty list is
@@ -1602,7 +1606,7 @@ func (s *Slot) Release() {
 // slot was reserved for; a mismatch is a programming error and is refused as
 // a WorkerError so it cannot pass silently. The pre-worker refusals (empty
 // SQL, no local copy) still return before any process starts.
-func (s *Slot) Run(ctx context.Context, job Job) (Result, error) {
+func (s *Slot) Run(ctx context.Context, job Job) (res Result, err error) {
 	// Claimed in one step under the lock: a released slot holds no gate, and
 	// a second concurrent Run on the same slot would run ungated too.
 	s.mu.Lock()
@@ -1620,7 +1624,15 @@ func (s *Slot) Run(ctx context.Context, job Job) (Result, error) {
 			s.r.topUpStandbys()
 		}
 	}()
-	defer s.Release()
+	defer func() {
+		if err != nil && job.KeepSlot != nil && job.KeepSlot(err) {
+			s.mu.Lock()
+			s.running = false
+			s.mu.Unlock()
+			return
+		}
+		s.Release()
+	}()
 	if job.User != s.user {
 		return Result{}, &WorkerError{Err: fmt.Errorf("job for user %q run in a slot reserved for %q", job.User, s.user)}
 	}
@@ -1634,7 +1646,7 @@ func (s *Slot) Run(ctx context.Context, job Job) (Result, error) {
 	ran = true
 	// Run again in the order written, in this slot, when it ran out of
 	// memory in the copy's own (Session.RetryOutOfMemoryInWrittenOrder).
-	res, err := s.r.runWithWrittenOrderRetry(ctx, job, job.Limits.withDefaults(s.r.limits))
+	res, err = s.r.runWithWrittenOrderRetry(ctx, job, job.Limits.withDefaults(s.r.limits))
 	if err == nil {
 		res.Phases.Total = time.Since(start)
 	}

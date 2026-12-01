@@ -318,7 +318,7 @@ type tailKeeper struct {
 	reading map[string]bool
 	// drops counts dropAll: an update that dropped every tail before it
 	// failed leaves nothing a published view may still stand for.
-	drops   uint64
+	drops   atomic.Uint64
 	written int
 	// rowsWritten counts the rows of every file written, for the debug log:
 	// what a cycle cost.
@@ -423,9 +423,9 @@ func (k *tailKeeper) refreshWithinBuilding(ctx context.Context, d time.Duration,
 func (k *tailKeeper) refreshWithinBuildingLocked(ctx context.Context, d time.Duration, tables []views.BaselineTable) (map[string]tailView, map[string]bool, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	drops := k.drops
+	drops := k.drops.Load()
 	out, err := k.refreshLocked(ctx, tables)
-	dropped := k.drops != drops
+	dropped := k.drops.Load() != drops
 	if err != nil {
 		return nil, nil, dropped, err
 	}
@@ -1609,8 +1609,7 @@ func (k *tailKeeper) drop(e *tailEntry) {
 // dropAll forgets every tail, keeping their files until no statement reads
 // them.
 func (k *tailKeeper) dropAll() {
-	k.drops++
-	k.pub.forgetPrev()
+	k.drops.Add(1)
 	k.dropBuilds()
 	for key, e := range k.tables {
 		k.drop(e)

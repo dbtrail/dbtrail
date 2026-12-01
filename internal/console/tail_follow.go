@@ -92,9 +92,12 @@ type tailPublish struct {
 	pubBegan time.Time
 	// prevOn keeps in prev, by tailKey, each table's views as last published
 	// over an earlier cut (tail_previous_copy.go); the MySQL keeper sets it.
-	// dropped says every tail was started over since the last publish.
-	prevOn, dropped bool
-	prev            map[string]tailPrev
+	// pubDrops is the keeper's drops when the update whose views are
+	// published ended: the views are of tails started over since when it
+	// has another.
+	prevOn   bool
+	prev     map[string]tailPrev
+	pubDrops uint64
 }
 
 type tailAsk struct {
@@ -329,6 +332,7 @@ func (k *tailKeeper) follow(ctx context.Context, d time.Duration, held bool) boo
 		defer unlock()
 	}
 	got, building, dropped, err := k.refreshWithinBuildingLocked(ctx, d, tables)
+	drops := k.drops.Load()
 	unlock()
 	if k.life.Err() == nil {
 		// Not a keeper closed under its update: nothing reads it any more.
@@ -378,7 +382,7 @@ func (k *tailKeeper) follow(ctx context.Context, d time.Duration, held bool) boo
 		p.views, p.cuts = kept, cuts
 		return true
 	}
-	p.views, p.cuts, p.building, p.okAt, p.pubBegan = got, cuts, building, k.now(), began
+	p.views, p.cuts, p.building, p.okAt, p.pubBegan, p.pubDrops = got, cuts, building, k.now(), began, drops
 	return true
 }
 

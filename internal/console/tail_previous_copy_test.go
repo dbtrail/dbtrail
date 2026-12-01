@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +77,7 @@ func TestTailPreviousCopy(t *testing.T) {
 		if pc == nil || !pc.at.Equal(firstAt) {
 			t.Fatalf("got %+v, want the copy of %v", pc, firstAt)
 		}
-		out, through, id, ok := pc.lay(one(in("orders", first)), one(in("orders", first)))
+		out, through, id, ok := pc.lay(r.k, one(in("orders", first)), one(in("orders", first)))
 		if !ok || out[0].Tail == nil || len(out[0].Tail.Paths) != 1 || !through.Equal(r.f.at(1)) || id != 1 {
 			t.Fatalf("laid %+v through %v id %d ok %v", out, through, id, ok)
 		}
@@ -193,7 +194,7 @@ func TestTailPreviousCopy(t *testing.T) {
 			t.Fatalf("both tables: %+v", pc)
 		}
 		old := one(in("orders", first), in("customers", first))
-		if _, _, _, ok := pc.lay(old, old); !ok {
+		if _, _, _, ok := pc.lay(r.k, old, old); !ok {
 			t.Error("both tables of the copy they were published over")
 		}
 		for name, read := range map[string][]views.BaselineTable{
@@ -204,7 +205,7 @@ func TestTailPreviousCopy(t *testing.T) {
 			"another case of a name": one(in("orders", first), in("Customers", first)),
 			"no table":               nil,
 		} {
-			if _, _, _, ok := pc.lay(old, read); ok {
+			if _, _, _, ok := pc.lay(r.k, old, read); ok {
 				t.Errorf("%s: tails laid", name)
 			}
 		}
@@ -236,6 +237,16 @@ func TestTailPreviousCopy(t *testing.T) {
 		if pc := r.k.previous(both, secondAt, time.Time{}, 0); pc != nil {
 			t.Errorf("two instants: %+v", pc)
 		}
+		// Two updates within one second of the source: the same time, another
+		// event. One kept as the earlier version, one still published.
+		r.k.pub.mu.Lock()
+		e.view.Through = e.view.Through.Add(-time.Second)
+		e.view.ThroughID++
+		r.k.pub.prev[tailKey("shop", "customers")] = e
+		r.k.pub.mu.Unlock()
+		if pc := r.k.previous(both, secondAt, time.Time{}, 0); pc != nil {
+			t.Errorf("one time and two events: %+v", pc)
+		}
 	})
 
 	t.Run("a table that changed no row since its copy", func(t *testing.T) {
@@ -250,7 +261,7 @@ func TestTailPreviousCopy(t *testing.T) {
 		if pc == nil {
 			t.Fatal("no earlier copy")
 		}
-		out, _, _, ok := pc.lay(read, read)
+		out, _, _, ok := pc.lay(r.k, read, read)
 		if !ok || out[0].Tail == nil || out[1].Tail != nil {
 			t.Fatalf("laid %+v %v", out, ok)
 		}
@@ -269,14 +280,66 @@ func TestTailPreviousCopy(t *testing.T) {
 		}
 		// Changed before the newer copy, which shows it.
 		r = started(t, "orders")
-		newer.Columns = []string{"id", "added"}
-		pc := r.k.previous(one(newer), secondAt, time.Time{}, 0)
-		if pc == nil {
-			t.Fatal("setup")
+		for name, edit := range map[string]func(*views.BaselineTable){
+			"columns": func(t *views.BaselineTable) { t.Columns = []string{"id", "added"} },
+			"decimals": func(t *views.BaselineTable) { t.Decimals = []views.DecimalColumn{{Name: "amount"}} },
+			"hidden columns": func(t *views.BaselineTable) { t.HiddenColumns = []string{"status"} },
+			"text columns compared by bytes": func(t *views.BaselineTable) { t.BinaryText = []string{"status"} },
+			"what a star returns": func(t *views.BaselineTable) { t.StarDiffers = "a generated column" },
+			"unsigned": func(t *views.BaselineTable) { t.Unsigned = []string{"id"} },
+			"definition read": func(t *views.BaselineTable) { t.SchemaKnown = !t.SchemaKnown },
+		} {
+			edited := in("orders", second)
+			edit(&edited)
+			pc := r.k.previous(one(edited), secondAt, time.Time{}, 0)
+			if pc == nil {
+				t.Fatal("setup")
+			}
+			old := one(in("orders", first))
+			if _, _, _, ok := pc.lay(r.k, old, old); ok {
+				t.Errorf("an earlier copy with another %s than the newest", name)
+			}
 		}
-		old := one(in("orders", first))
-		if _, _, _, ok := pc.lay(old, old); ok {
-			t.Error("an earlier copy with other columns than the newest")
+	})
+
+	t.Run("tails no longer there when the statement is to run on them", func(t *testing.T) {
+		for name, undo := range map[string]func(*testing.T, *rig){
+			"another keeper":          func(_ *testing.T, r *rig) { r.k = started(t, "orders").k },
+			"every tail started over": func(_ *testing.T, r *rig) { r.k.mu.Lock(); r.k.dropAll(); r.k.mu.Unlock() },
+			"a file gone": func(t *testing.T, r *rig) {
+				for _, v := range r.k.pub.views {
+					if err := os.Remove(v.Paths[0]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			"": func(*testing.T, *rig) {},
+		} {
+			r := started(t, "orders")
+			pc := r.k.previous(one(in("orders", second)), secondAt, time.Time{}, 0)
+			if pc == nil {
+				t.Fatal("setup")
+			}
+			undo(t, &r)
+			old := one(in("orders", first))
+			if _, _, _, ok := pc.lay(r.k, old, old); ok != (name == "") {
+				t.Errorf("%q: laid %v", name, ok)
+			}
+		}
+	})
+
+	t.Run("every tail started over between an update and its publish", func(t *testing.T) {
+		// The directory found gone by a statement after the update let the
+		// lock go: what it publishes is of the tails before.
+		r := started(t, "orders")
+		r.k.mu.Lock()
+		r.k.dropAll()
+		r.k.mu.Unlock()
+		r.k.pub.mu.Lock()
+		r.k.pub.cuts = map[string]string{tailKey("shop", "orders"): tailCutOf(in("orders", first))}
+		r.k.pub.mu.Unlock()
+		if pc := r.k.previous(one(in("orders", second)), secondAt, time.Time{}, 0); pc != nil {
+			t.Errorf("published after: %+v", pc)
 		}
 	})
 
@@ -391,25 +454,29 @@ func TestPreviousCopyCannotAnswer(t *testing.T) {
 	cancel()
 	gone := t.TempDir() + "/gone"
 	here := t.TempDir()
+	there := &previousCopy{}
+	lost := &previousCopy{tails: map[string]tailPrev{"": {view: tailView{Paths: []string{gone}}}}}
 	for _, c := range []struct {
 		name string
 		ctx  context.Context
 		err  error
 		used string
+		pc   *previousCopy
 		want bool
 	}{
-		{"not there", ctx, &sqlRefusal{Message: "no snapshot of it"}, "", true},
-		{"past the server's lag limit", ctx, &sqlBehindRefusal{}, here, true},
-		{"its tails moved", ctx, &sqlChangedRefusal{"moved"}, here, true},
-		{"removed while it ran", ctx, &sqlsandbox.QueryError{Message: "no file"}, gone, true},
-		{"removed while it ran, the worker's error", ctx, &sqlsandbox.WorkerError{Err: errors.New("x")}, gone, true},
-		{"the statement's error", ctx, &sqlsandbox.QueryError{Message: "no column"}, here, false},
-		{"its time", ctx, &sqlsandbox.TimeoutError{}, gone, false},
-		{"busy", ctx, sqlsandbox.ErrBusy, "", false},
-		{"how the copy computes", ctx, &sqlStarRefusal{"x"}, here, false},
-		{"the client left", done, &sqlRefusal{Message: "x"}, gone, false},
+		{"not there", ctx, &sqlRefusal{Message: "no snapshot of it"}, "", there, true},
+		{"past the server's lag limit", ctx, &sqlBehindRefusal{}, here, there, true},
+		{"its tails moved", ctx, &sqlChangedRefusal{"moved"}, here, there, true},
+		{"removed while it ran", ctx, &sqlsandbox.QueryError{Message: "no file"}, gone, there, true},
+		{"removed while it ran, the worker's error", ctx, &sqlsandbox.WorkerError{Err: errors.New("x")}, gone, there, true},
+		{"the statement's error", ctx, &sqlsandbox.QueryError{Message: "no column"}, here, there, false},
+		{"a file of its tails removed while it ran", ctx, &sqlsandbox.QueryError{Message: "no file"}, here, lost, true},
+		{"its time", ctx, &sqlsandbox.TimeoutError{}, gone, there, false},
+		{"busy", ctx, sqlsandbox.ErrBusy, "", there, false},
+		{"how the copy computes", ctx, &sqlStarRefusal{"x"}, here, there, false},
+		{"the client left", done, &sqlRefusal{Message: "x"}, gone, there, false},
 	} {
-		if got := previousCopyCannotAnswer(c.ctx, c.err, c.used); got != c.want {
+		if got := previousCopyCannotAnswer(c.ctx, c.err, c.used, c.pc); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
