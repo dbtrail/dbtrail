@@ -28,6 +28,15 @@ func SetPGChainMaxAge(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { pgChainMaxAge = prev })
 }
 
+// SetPGChainMaxPairs sets, for one test, how many pairs a chain beside a
+// PostgreSQL table file may have before it is folded into a new file.
+func SetPGChainMaxPairs(t *testing.T, n int) {
+	t.Helper()
+	prev := pgChainMaxPairs
+	pgChainMaxPairs = n
+	t.Cleanup(func() { pgChainMaxPairs = prev })
+}
+
 // CountPGFoldsByEngine counts, for one test, the tables the engine wrote in
 // full from a file and its delta; with on false the engine's fold fails
 // instead, so the table is written the row-by-row way.

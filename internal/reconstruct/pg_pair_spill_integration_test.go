@@ -25,9 +25,11 @@ import (
 // A window whose changes go over the fold's memory budget, and are written
 // to disk, is published as its file and a pair, like one held in memory,
 // where it used to be written in full row by row. Three copies of the same
-// file get the same two updates: one folded in memory, one folded to disk,
-// and one folded to disk with the table deltas off, which writes the table
-// in full, the way every spilled update was written before. The three hold
+// file get the same three updates: one folded in memory, one folded to
+// disk, and one folded to disk with the table deltas off, which writes the
+// table in full, the way every spilled update was written before. The
+// second update continues the chain, and the third ends it, which the
+// engine then writes in full from the file and the chain. The three hold
 // the same rows after each update, those the changes leave; the two pairs
 // hold the same rows, in the same order, and kill the same rows of the
 // file; and the spilled update's line says it read its changes back sorted.
@@ -60,6 +62,8 @@ func TestReconstructTables_PGPairFromSpilledFold(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(prevLog) })
 
+	// ended: the update ends the chain, so no pair is left beside the file.
+	ended := false
 	update := func(at time.Time) {
 		t.Helper()
 		f.checkpoint(lsn)
@@ -84,9 +88,13 @@ func TestReconstructTables_PGPairFromSpilledFold(t *testing.T) {
 			if spilled != (mode != "memory") {
 				t.Fatalf("%s, the update at %s: the fold went to disk %v\n%s", mode, at.Format("15:04"), spilled, line)
 			}
-			paired := strings.Contains(line, `msg="table published as its previous file and a delta"`)
+			published := `msg="table published as its previous file and a delta"`
+			if ended {
+				published = `msg="table written in full from its previous file and its delta"`
+			}
+			paired := strings.Contains(line, published)
 			if paired != (mode != "rewritten") {
-				t.Fatalf("%s, the update at %s: published as a pair %v, want %v\n%s", mode, at.Format("15:04"), paired, mode != "rewritten", line)
+				t.Fatalf("%s, the update at %s: %s %v, want %v\n%s", mode, at.Format("15:04"), published, paired, mode != "rewritten", line)
 			}
 			if sorted := strings.Contains(line, "spill_sort_ms="); sorted != (mode == "spilled") {
 				t.Fatalf("%s, the update at %s: its line says it sorted its changes on disk %v\n%s", mode, at.Format("15:04"), sorted, line)
@@ -96,7 +104,7 @@ func TestReconstructTables_PGPairFromSpilledFold(t *testing.T) {
 			}
 		}
 		mem, spill := pairContents(t, roots["memory"], at), pairContents(t, roots["spilled"], at)
-		if len(mem) == 0 || !reflect.DeepEqual(mem, spill) {
+		if (len(mem) == 0) != ended || !reflect.DeepEqual(mem, spill) {
 			t.Fatalf("after the update at %s the pairs differ:\nin memory %v\nspilled   %v", at.Format("15:04"), mem, spill)
 		}
 	}
@@ -126,6 +134,24 @@ func TestReconstructTables_PGPairFromSpilledFold(t *testing.T) {
 		change(24*time.Minute, 1, fmt.Sprint(i), s(fmt.Sprintf("later%d", i)))
 	}
 	update(f.at(30 * time.Minute))
+
+	// The chain has its two pairs, the most it is given here: the third
+	// window ends it, and the table is written in full from its file, the
+	// chain and the window's pair, by the engine, from memory and from disk
+	// alike, where a spilled window used to be merged row by row.
+	reconstruct.SetPGChainMaxPairs(t, 2)
+	folds := reconstruct.CountPGFoldsByEngine(t, true)
+	for i := 6; i <= 8; i++ {
+		change(26*time.Minute, 2, fmt.Sprint(i), s(fmt.Sprintf("w%d", i)))
+	}
+	for i := 60; i <= 64; i++ {
+		change(27*time.Minute, 1, fmt.Sprint(i), s(fmt.Sprintf("last%d", i)))
+	}
+	ended = true
+	update(f.at(40 * time.Minute))
+	if *folds != 2 {
+		t.Fatalf("the engine wrote %d tables in full from a file and its delta, want 2 (in memory and spilled)", *folds)
+	}
 }
 
 // pairContents is every pair beside the table file of the snapshot at at:

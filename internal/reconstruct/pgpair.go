@@ -126,13 +126,9 @@ var pgChainCheck = pgChainKeyFaults
 // PostgreSQL table that changed may be published as its previous file and a
 // pair, on top of what carrying a file forward already requires.
 //
-//   - The switch is on, and there is a change (none is
-//     pgCarryForwardEligible's). A fold that went over its memory budget
-//     and wrote its changes to disk qualifies too: the pair reads them back
-//     a pass at a time and sorts them on disk (pgPairChangesFromSpill).
-//     Not one that met a large value a change left as it was: such a fold
-//     is refused once it spills (pgCarry), and one that met it before has
-//     values only the merge can fill.
+//   - The switch is on, there is a change (none is
+//     pgCarryForwardEligible's), and a pair can be written from the fold
+//     (pgPairFromFold: one that wrote its changes to disk qualifies too).
 //   - Everything carryForwardEligible asks of an unchanged table, the
 //     change count aside: Parquet output, a local file, no capture gap.
 //   - The file records its own time bound, as for a carried file: its
@@ -143,13 +139,24 @@ var pgChainCheck = pgChainKeyFaults
 //     back with each update, in events the index has to still hold. Past the
 //     line, or with no line, the table is written in full.
 func pgPairEligible(cfg FullTableConfig, srcPath string, bmeta baseline.DumpMetadata, since time.Time, fold *foldResult, capGap *CaptureGap) bool {
-	if !pgTableDeltas() || fold == nil || (fold.Spill != nil && fold.pgUSeen) || fold.changeCount() == 0 {
+	if !pgTableDeltas() || fold == nil || !pgPairFromFold(fold) || fold.changeCount() == 0 {
 		return false
 	}
 	if !carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, srcPath, 0, capGap) || bmeta.PGDeltaSince == "" {
 		return false
 	}
 	return !cfg.ChainStartFloor.IsZero() && since.After(cfg.ChainStartFloor)
+}
+
+// pgPairFromFold says whether a pair can be written from fold's changes:
+// always from a fold held in memory, and from one that went over its memory
+// budget and wrote its changes to disk (pgPairChangesFromSpill) unless it
+// met a large value a change left as it was. Such a fold is refused once
+// it spills (pgCarry), and one that met the value before has values only
+// the merge fills from the file's rows. Both the next pair of a chain
+// (pgPairEligible) and the pair that ends one ask it.
+func pgPairFromFold(fold *foldResult) bool {
+	return fold.Spill == nil || !fold.pgUSeen
 }
 
 // pgChainOver says why a chain whose last pair is of sequence lastSeq,

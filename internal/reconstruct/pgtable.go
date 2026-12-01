@@ -446,7 +446,8 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		return nil, "", pgToastResidueErr(schema, table, left[0], n-1)
 	}
 	tryPair := fromPair == "" && p.chainFault == nil && pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap)
-	foldPair := prev != nil && fromPair != "" && fold.Spill == nil && capGap == nil
+	// A window written to disk ends a chain the same way (pgPairFromFold).
+	foldPair := prev != nil && fromPair != "" && pgPairFromFold(fold) && capGap == nil
 	if tryPair || foldPair {
 		written, perr := writePGPair(ctx, in, fold, rep, prev, fromPair, start)
 		if perr != nil {
