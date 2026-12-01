@@ -117,3 +117,70 @@ func TestReconstructTables_PGChainAcrossTheUpgrade(t *testing.T) {
 		})
 	}
 }
+
+// Updates with PGSortedCopyEnv turned on, off and on again (#3392). On, the
+// fold of a chain leaves the file in its key's order; a pair on that file,
+// and the updates that carry it, leave it as it is with the switch off; the
+// fold with it off and the one after with it on read as a rewrite does. The
+// folder with deltas off, which is written row by row at every update, says
+// the same. A sort that fails is in the table's report.
+func TestReconstructTables_PGSortedCopyTurnedOnAndOff(t *testing.T) {
+	reconstruct.SetPGChainMaxAge(t, 6*time.Minute)
+	folds := reconstruct.CountPGFoldsByEngine(t, true)
+	r := newChainRig(t)
+	f := r.f
+	inOrder := func(at time.Time) bool { return reconstruct.PGFileInKeyOrder(t, f.tableFile(r.on, at)) }
+	// Without the key that is not a whole number, the file stores it typed.
+	f.eventKey(0x700, 12*time.Minute, 3, `x\|y`, "x|y", nil)
+	f.event(0x710, 12*time.Minute, 1, "5000", s("new"))
+	f.event(0x720, 12*time.Minute, 1, "-4", s("negative"))
+	f.checkpoint(0x720)
+	t.Setenv(reconstruct.PGSortedCopyEnv, "1")
+	r.update(f.at(14 * time.Minute))
+	f.event(0x800, 15*time.Minute, 2, "1", s("one"))
+	f.checkpoint(0x800)
+	at2 := f.at(18 * time.Minute)
+	rep, _, _ := r.update(at2)
+	if *folds != 1 || rep.PGSortFallback != "" || !inOrder(at2) {
+		t.Fatalf("on: %d folds, %q, in order %v", *folds, rep.PGSortFallback, inOrder(at2))
+	}
+	// Off: a pair on it, the file as it is.
+	t.Setenv(reconstruct.PGSortedCopyEnv, "0")
+	f.event(0x900, 19*time.Minute, 2, "3", s("three"))
+	f.event(0x910, 19*time.Minute, 1, "-9", s("nine under"))
+	f.checkpoint(0x910)
+	at3 := f.at(20 * time.Minute)
+	r.update(at3)
+	if r.pairs(at3) != 1 || !f.sameFile(f.tableFile(r.on, at2), f.tableFile(r.on, at3)) {
+		t.Fatalf("off: %d pairs; the file carried %v", r.pairs(at3), f.sameFile(f.tableFile(r.on, at2), f.tableFile(r.on, at3)))
+	}
+	f.event(0xa00, 23*time.Minute, 2, "2", s("two"))
+	f.checkpoint(0xa00)
+	at4 := f.at(26 * time.Minute)
+	if rep, _, _ = r.update(at4); *folds != 2 || inOrder(at4) {
+		t.Fatalf("off: %d folds, in order %v: the new key -9 is written last", *folds, inOrder(at4))
+	}
+	// On again, with a sort that fails, then one that does not.
+	t.Setenv(reconstruct.PGSortedCopyEnv, "on")
+	f.event(0xb00, 27*time.Minute, 2, "2", s("two again"))
+	f.checkpoint(0xb00)
+	r.update(f.at(28 * time.Minute))
+	f.event(0xc00, 31*time.Minute, 2, "3", s("three again"))
+	f.checkpoint(0xc00)
+	at6 := f.at(35 * time.Minute)
+	t.Run("a sort that fails", func(t *testing.T) {
+		reconstruct.FailPGSorts(t)
+		if rep, _, _ = r.update(at6); *folds != 3 || inOrder(at6) || !strings.Contains(rep.PGSortFallback, "turned off for this test") || rep.PGTypedFallback != "" {
+			t.Fatalf("%d folds, in order %v, %q, %q", *folds, inOrder(at6), rep.PGSortFallback, rep.PGTypedFallback)
+		}
+	})
+	f.event(0xd00, 36*time.Minute, 2, "2", s("two, once more"))
+	f.checkpoint(0xd00)
+	r.update(f.at(37 * time.Minute))
+	f.event(0xe00, 40*time.Minute, 2, "3", s("three, once more"))
+	f.checkpoint(0xe00)
+	at8 := f.at(44 * time.Minute)
+	if rep, _, _ = r.update(at8); *folds != 4 || rep.PGSortFallback != "" || !inOrder(at8) {
+		t.Fatalf("on again: %d folds, %q, in order %v", *folds, rep.PGSortFallback, inOrder(at8))
+	}
+}

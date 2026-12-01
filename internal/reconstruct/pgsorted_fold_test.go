@@ -238,7 +238,9 @@ func differ(t *testing.T, duck *sql.DB, rel baseline.PGRelation, a, b string) in
 	for i, c := range relCols(rel) {
 		items[i] = baseline.PGTextSQL("bintrail_x." + quoteIdent(c))
 	}
-	of := func(src string) string { return "SELECT " + strings.Join(items, ", ") + " FROM " + src + " AS bintrail_x" }
+	of := func(src string) string {
+		return "SELECT " + strings.Join(items, ", ") + " FROM " + src + " AS bintrail_x"
+	}
 	var n int
 	if err := duck.QueryRow("SELECT (SELECT count(*) FROM (" + of(a) + " EXCEPT ALL " + of(b) + ")) + (SELECT count(*) FROM (" + of(b) + " EXCEPT ALL " + of(a) + "))").Scan(&n); err != nil {
 		t.Fatal(err)
