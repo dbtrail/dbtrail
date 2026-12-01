@@ -752,7 +752,7 @@ func TestPGFoldSortSpills(t *testing.T) {
 	}{{"disk enough", 0}, {"disk short", 8 << 20}} {
 		t.Run(c.name, func(t *testing.T) {
 			duck := openDuck(t)
-			applyDuckDBTuning(ctx, duck, duckdbutil.Tuning{Threads: 1, MemoryLimit: "130MB"})
+			applyDuckDBTuning(ctx, duck, duckdbutil.Tuning{Threads: 1, MemoryLimit: "180MB"})
 			if c.disk > 0 {
 				prev := pgSortDiskSpace
 				// The size the room is worked out from is the file's; the

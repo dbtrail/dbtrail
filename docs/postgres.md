@@ -3782,6 +3782,34 @@ as the same text, or when writing it typed fails, which the log says.
 Setting `BINTRAIL_PG_TYPED_COPY=0` (or `false`, `no`, `off`) stores
 every column as text.
 
+A report that filters or joins on the key skips the parts of a table's
+file (row groups, of about 122,880 rows) whose smallest and largest key
+cannot match, and a file whose rows are in no order has none to skip. With
+`BINTRAIL_PG_SORTED_COPY=1` (or `true`, `yes`, `on`; off by default), an
+update that writes a table again in full writes its rows in the order of
+its primary key: whole numbers as numbers, text by its bytes and not by
+PostgreSQL's collation. Only those updates: a full read copies the rows in
+the order PostgreSQL gives them, so a large table gets its order the first
+time an update writes it again. Until it is written again, the changes
+since are beside the file, in no order. A table with no primary key, or
+with a generated column in it, is not sorted. Nothing that reads the copy
+depends on the order: files in order and files in no order are read alike,
+mixed in one snapshot, and turning it off leaves each file as it is until
+its next write.
+
+On 20,000,000 order lines (AWS c7g.xlarge, 2 threads and 4 GB for the
+engine) writing the table from its file and a delta took 21.2 s in order
+and 19.9 s without, the file came out at 305 MB instead of 527 MB, and 2 of
+its 163 row groups could hold a given warehouse instead of all 164. The
+process peaked at 3.2 GB of memory instead of 0.2 GB. A sort that does not
+fit in the session's memory goes to the temporary folder (`TMPDIR`): with
+512 MiB and one thread it took 1.2 GB there, and 41.3 s instead of 36.1 s.
+One table is sorted at a time. The sort leaves free, in the temporary
+folder, 1 GiB and 1.3 times what it reads, and is not started with less
+than that and 1.3 times it again. When there is no room, or it fails for
+memory or disk, the table is written in no order, as with the option off,
+the update goes on, and the log and the update's report say why.
+
 Only this version and later read such a file as before. After upgrading,
 write again any views file that follows `current` or the newest snapshot
 (`bintrail views` without `--pin-snapshot`): one written by an older version

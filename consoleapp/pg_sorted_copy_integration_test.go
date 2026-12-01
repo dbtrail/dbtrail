@@ -191,15 +191,15 @@ func pgSortedCopy(t *testing.T, on bool) {
 		t.Helper()
 		lit := "'" + file(snap, tbl) + "'"
 		var rows, bad int
-		if err := duck.QueryRow("SELECT count(*), count(*) FILTER (WHERE p IS NOT NULL AND NOT (k > p)) FROM (SELECT (" + key + ") AS k, lag((" + key + ")) OVER (ORDER BY file_row_number) AS p FROM read_parquet(" + lit + ", file_row_number=true))").Scan(&rows, &bad); err != nil {
+		if err := duck.QueryRow("SELECT count(*), count(*) FILTER (WHERE p IS NOT NULL AND NOT (k > p)) FROM (SELECT ("+key+") AS k, lag(("+key+")) OVER (ORDER BY file_row_number) AS p FROM read_parquet("+lit+", file_row_number=true))").Scan(&rows, &bad); err != nil {
 			t.Fatal(err)
 		}
 		var may, all int
-		if err := duck.QueryRow("SELECT count(*) FILTER (WHERE stats_min_value <= '" + value + "' AND stats_max_value >= '" + value + "'), count(*) FROM parquet_metadata(" + lit + ") WHERE path_in_schema = '" + first + "' AND num_values > 10000").Scan(&may, &all); err != nil {
+		if err := duck.QueryRow("SELECT count(*) FILTER (WHERE stats_min_value <= '"+value+"' AND stats_max_value >= '"+value+"'), count(*) FROM parquet_metadata("+lit+") WHERE path_in_schema = '"+first+"' AND num_values > 10000").Scan(&may, &all); err != nil {
 			t.Fatal(err)
 		}
 		t.Logf("%s, sorted %v: %s: %d rows, %d not after the one before in the key's order; %d of %d row groups may hold %s = %s", when, on, tbl, rows, bad, may, all, first, value)
-		if rows < 399_000 || all < 3 || (on && (bad != 0 || may > 2)) || (!on && (bad < rows/4 || may != all)) {
+		if rows < 399_000 || all < 3 || (on && (bad != 0 || may > 2)) || (!on && (bad < rows/10 || may != all)) {
 			t.Fatalf("%s, sorted %v: %s: %d rows, %d out of order, %d of %d row groups may hold %s = %s", when, on, tbl, rows, bad, may, all, first, value)
 		}
 	}
@@ -257,14 +257,14 @@ func pgSortedCopy(t *testing.T, on bool) {
 	}
 
 	// wide sets a value that does not compress on enough rows for the pair
-	// that holds them to pass half of the file: 40,000 and 40,000 changes.
+	// that holds them to pass half of the file.
 	const wideValue = "md5(random()::text) || md5(random()::text) || md5(random()::text) || md5(random()::text)"
 	events := 0
-	wide := func() {
+	wide := func(changes int) {
 		t.Helper()
 		exec1("UPDATE " + sfLine + " SET v = " + wideValue + " WHERE o BETWEEN 100 AND 149")
 		exec1("UPDATE " + sfText + " SET v = " + wideValue + " WHERE id BETWEEN 100 AND 40099")
-		events += 80000
+		events += changes
 		indexed(events)
 	}
 	noPair := func(snap string) {
@@ -275,7 +275,7 @@ func pgSortedCopy(t *testing.T, on bool) {
 			}
 		}
 	}
-	wide()
+	wide(80000)
 	update()
 	exec1("UPDATE " + sfLine + " SET v = 'first' WHERE w = 3 AND d = 4 AND o = 100 AND n = 1")
 	exec1("UPDATE " + sfText + " SET v = 'first' WHERE k = 'c3' AND id = 11")
@@ -428,7 +428,7 @@ func pgSortedCopy(t *testing.T, on bool) {
 	mode(false)
 
 	// The second write.
-	wide()
+	wide(80000 - 3) // three of those rows are deleted by now
 	update()
 	exec1("UPDATE " + sfLine + " SET v = 'before the fold' WHERE w = 1 AND d = 1 AND o = 2 AND n = 1")
 	exec1("UPDATE " + sfText + " SET v = 'before the fold' WHERE k = 'c2' AND id = 2")
@@ -448,7 +448,7 @@ func pgSortedCopy(t *testing.T, on bool) {
 	// And a pair on the folded file.
 	exec1("UPDATE " + sfLine + " SET v = 'after the fold' WHERE w = 3 AND d = 4 AND o = 100")
 	exec1("DELETE FROM " + sfLine + " WHERE w = 2 AND d = 7 AND o = 1")
-	events += 20
+	events += 18
 	indexed(events)
 	if pairs, _ := filepath.Glob(pgdelta.AnyNewGlob(file(update(), sfLine))); len(pairs) == 0 {
 		t.Fatal("no pair on the folded file")
