@@ -796,3 +796,32 @@ func TestRefreshOutcomesSayAnUnsortedTable(t *testing.T) {
 		t.Fatalf("%+v", out[1])
 	}
 }
+
+// A file the merge could not write again at all, with typed columns off,
+// was only not put in order: the report does not say it lost columns it
+// never had. With them on, both are said.
+func TestPGRetypeFileThatOnlySorts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "public", "orders.parquet")
+	writeRelBase(t, path, lineRel, false, lineRows(10))
+	other := lineRel
+	other.OID++
+	shape, err := other.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(PGSortedCopyEnv, "1")
+	ok, unsorted, err := pgRetypeFile(context.Background(), path, shape, duckdbutil.Tuning{})
+	if ok || err == nil || !strings.Contains(unsorted, "another table shape") {
+		t.Fatalf("typed columns on: %v, %q, %v", ok, unsorted, err)
+	}
+	t.Setenv(baseline.PGTypedDisableEnv, "0")
+	ok, unsorted, err = pgRetypeFile(context.Background(), path, shape, duckdbutil.Tuning{})
+	if ok || err != nil || !strings.Contains(unsorted, "another table shape") {
+		t.Fatalf("typed columns off: %v, %q, %v", ok, unsorted, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := pgRetypeFile(ctx, path, shape, duckdbutil.Tuning{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: %v", err)
+	}
+}
