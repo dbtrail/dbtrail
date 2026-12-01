@@ -1691,6 +1691,8 @@ waits when:
 - the snapshot before was already removed (Keep by count set to 1);
 - an earlier answer on the connection is newer than those tails, or the
   server's lag limit (`max_behind_source_seconds`) does not allow them;
+- it reads several tables (a join) whose tails over the snapshot before end at
+  different instants;
 - it reads `events`, or `BINTRAIL_SQL_FRESH_WAIT` is on.
 
 On a PostgreSQL server the first statement after a new snapshot waits for the
