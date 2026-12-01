@@ -84,8 +84,8 @@ On-demand (DBA workstation):
 
 | Platform | Notes |
 |----------|-------|
-| AWS RDS MySQL 8.0 | Enable automated backups (required for binlog). Set `binlog_format=ROW`, `binlog_row_image=FULL` in parameter group. Use `rds_replication` role instead of `REPLICATION SLAVE`. |
-| AWS Aurora MySQL | Same parameter group requirements. Binlog retention: `CALL mysql.rds_set_configuration('binlog retention hours', 168)`. |
+| AWS RDS MySQL 8.0 | Enable automated backups (required for binlog). Set `binlog_format=ROW`, `binlog_row_image=FULL` in parameter group. Grants: `REPLICATION SLAVE, REPLICATION CLIENT, SELECT` as on any MySQL, plus `LOCK TABLES` and `SHOW VIEW` in place of `RELOAD` and `BACKUP_ADMIN`, and `SELECT ON mysql.rds_configuration`. |
+| AWS Aurora MySQL | Same parameter group requirements and grants. Binlog retention: `CALL mysql.rds_set_configuration('binlog retention hours', 168)`. |
 | Google Cloud SQL | Enable binary logging in instance settings. Create user with `REPLICATION SLAVE` via IAM or native auth. |
 | Azure Database for MySQL | Enable `binlog_row_image=FULL` in server parameters. Flexible Server supports replication. |
 
