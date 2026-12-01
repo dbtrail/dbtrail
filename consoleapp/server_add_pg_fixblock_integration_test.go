@@ -332,8 +332,8 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		if !strings.Contains(text, "ALTER PUBLICATION") || strings.Contains(block, "PUBLICATION") {
 			t.Errorf("the check's own remedy is gone, or the block has one")
 		}
-		for _, w := range []string{"- Publication coverage. The block may not do this one:\n", "- REPLICA IDENTITY FULL. The block may not do this one:\n",
-			"- Primary keys are not deferrable. The block may not do this one:\n", "DROP CONSTRAINT", "warn  Publication publishes TRUNCATE\n"} {
+		for _, w := range []string{"- Publication coverage. The block may not fix all of this:\n", "- REPLICA IDENTITY FULL. The block may not fix all of this:\n",
+			"- Primary keys are not deferrable. The block may not fix all of this:\n", "DROP CONSTRAINT", "warn  Publication publishes TRUNCATE\n"} {
 			if !strings.Contains(text, w) {
 				t.Errorf("lacks %q", w)
 			}
@@ -358,12 +358,12 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		e.exec(`CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);
 			CREATE PUBLICATION ` + fxQuote(fxPub) + ` FOR TABLE a, p`)
 		text, block := e.mustBlock()
-		if !strings.Contains(text, "  - 2 tables of the publication are not at REPLICA IDENTITY FULL") || strings.Contains(text, "may not do this one") || strings.Contains(text, "skip") || strings.Contains(text, "  ok ") {
+		if !strings.Contains(text, "  - 2 tables of the publication are not at REPLICA IDENTITY FULL") || strings.Contains(text, "may not fix all of this") || strings.Contains(text, "skip") || strings.Contains(text, "  ok ") {
 			t.Errorf("not the short report:\n%s", text)
 		}
 		if e.pg18 {
 			e.exec(`CREATE TABLE virt (id int PRIMARY KEY, g int GENERATED ALWAYS AS (id * 2) VIRTUAL); ALTER PUBLICATION ` + fxQuote(fxPub) + ` ADD TABLE virt`)
-			if text, _ := e.mustBlock(); !strings.Contains(text, "- REPLICA IDENTITY FULL. The block may not do this one:\n") || !strings.Contains(text, "a VIRTUAL generated column") {
+			if text, _ := e.mustBlock(); !strings.Contains(text, "- REPLICA IDENTITY FULL. The block may not fix all of this:\n") || !strings.Contains(text, "a VIRTUAL generated column") {
 				t.Errorf("the generated column is not said:\n%s", text)
 			}
 			e.exec(`ALTER PUBLICATION ` + fxQuote(fxPub) + ` DROP TABLE virt`)

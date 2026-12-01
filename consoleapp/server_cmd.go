@@ -1286,7 +1286,7 @@ func printFix(out io.Writer, r *console.DoctorReport) int {
 	}
 	for _, ck := range rest {
 		if ck.Status == "fail" {
-			fmt.Fprintf(out, "  - %s. The block may not do this one:\n", ck.Name)
+			fmt.Fprintf(out, "  - %s. The block may not fix all of this:\n", ck.Name)
 		} else {
 			fmt.Fprintf(out, "  %s  %s\n", ck.Status, ck.Name)
 		}

@@ -64,7 +64,7 @@ func with(c console.DoctorCheck, remediation string) console.DoctorCheck {
 func TestServerAddPGFixBlock(t *testing.T) {
 	const head = "Checking pg1:5432 as d ...\n"
 	const short = head + "\nYour PostgreSQL needs a few changes before DBTrail can record it:\n\n"
-	const may = ". The block may not do this one:\n"
+	const may = ". The block may not fix all of this:\n"
 	fullWhole := "  - REPLICA IDENTITY FULL" + may + "        2 tables are not at REPLICA IDENTITY FULL: a, b\n"
 	for name, c := range map[string]struct {
 		checks []console.DoctorCheck
