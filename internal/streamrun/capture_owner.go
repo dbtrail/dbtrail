@@ -27,7 +27,7 @@ import (
 // a pause across the handover, a takeover under another MySQL user that the
 // look in cleanupwait.go does not see) cannot overwrite the new run's position
 // or remove the rows it indexed: its write is refused and it stops with
-// errCaptureOwnerChanged.
+// ErrCaptureOwnerChanged.
 //
 // Rows are not fenced, as in the PostgreSQL capture: a batch that an earlier
 // run commits after the new run's resume cleanup stays, a duplicate. A batch
@@ -35,9 +35,11 @@ import (
 // cleanup DELETE waits for its row locks and removes it, and the earlier run's
 // next save is refused.
 
-// errCaptureOwnerChanged: another run claimed the capture after this one, so
-// this one saves nothing more and removes nothing.
-var errCaptureOwnerChanged = errors.New("another capture run took over this index since this one started, so this one stops without saving its position; the run that holds it now resumes from the last position saved")
+// ErrCaptureOwnerChanged: another run claimed the capture after this one, so
+// this one saves nothing more and removes nothing. Callers that hold a capture
+// lock handle it as a lost lock: wait for the lock again, never restart at
+// once, which would claim the capture back from the run that holds it.
+var ErrCaptureOwnerChanged = errors.New("another capture run took over this index since this one started, so this one stops without saving its position; the run that holds it now resumes from the last position saved")
 
 // ownerLockWaitSeconds is how long a claim, a save or a cleanup waits for the
 // owner row in one try. Only a resume cleanup holds the row for long, and
@@ -59,7 +61,7 @@ func isLockWaitTimeout(err error) bool {
 
 // ownerBusyError: a save or a cleanup found the owner row held for longer
 // than ownerLockWaitSeconds, which only another run's resume cleanup does, so
-// it is handled as errCaptureOwnerChanged (errors.Is matches both).
+// it is handled as ErrCaptureOwnerChanged (errors.Is matches both).
 type ownerBusyError struct{ err error }
 
 func (e *ownerBusyError) Error() string {
@@ -67,7 +69,7 @@ func (e *ownerBusyError) Error() string {
 		"the run that holds the capture now resumes from the last position saved", ownerLockWaitSeconds)
 }
 
-func (e *ownerBusyError) Unwrap() []error { return []error{errCaptureOwnerChanged, e.err} }
+func (e *ownerBusyError) Unwrap() []error { return []error{ErrCaptureOwnerChanged, e.err} }
 
 // ownerStep, when a test sets it, runs inside withOwner: "check" before the
 // owner row is read, "held" once it is held and before the write.
@@ -129,7 +131,7 @@ func claimOnce(ctx context.Context, db *sql.DB, token string) error {
 
 // withOwner runs work in one index transaction that holds the capture owner
 // row (SELECT ... FOR UPDATE) from the check that token owns it to the
-// COMMIT, and returns errCaptureOwnerChanged, having written nothing, when
+// COMMIT, and returns ErrCaptureOwnerChanged, having written nothing, when
 // another run claimed the capture since. A claim updates the same row, so it
 // waits for the COMMIT: either the claim comes first and this write is
 // refused, or this write commits first and the claiming run reads it.
@@ -168,7 +170,7 @@ func withOwner(ctx context.Context, db *sql.DB, token, what string, work func(co
 	err = conn.QueryRowContext(ctx, `SELECT owner FROM capture_owner WHERE id = 1 FOR UPDATE`).Scan(&owner)
 	switch {
 	case errors.Is(err, sql.ErrNoRows), err == nil && owner != token:
-		return errCaptureOwnerChanged // the deferred drop rolls back
+		return ErrCaptureOwnerChanged // the deferred drop rolls back
 	case isLockWaitTimeout(err):
 		return &ownerBusyError{err: err}
 	case err != nil:
@@ -225,7 +227,7 @@ func cleanupOwned(db *sql.DB, owner string, cleanup func(ex indexExecer) (int64,
 // error too): that tag restarts the main source of `watch`, whose new run
 // would claim the capture back from the run that holds it.
 func ownedCleanupFailure(err error) error {
-	if errors.Is(err, errCaptureOwnerChanged) {
+	if errors.Is(err, ErrCaptureOwnerChanged) {
 		return err
 	}
 	return resumeCleanupFailure(err)

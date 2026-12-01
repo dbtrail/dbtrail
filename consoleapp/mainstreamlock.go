@@ -95,7 +95,10 @@ func runMainStreamHoldingLock(ctx context.Context, indexDSN string, run func(con
 		}()
 		err = run(runCtx)
 		cancelRun(nil)
-		lost := chanClosed(lock.Lost())
+		// Another run took over the capture (#3393) before this process saw
+		// its lock go: the same as a lost lock. Ending here would take the
+		// console down with it.
+		lost := chanClosed(lock.Lost()) || errors.Is(err, streamrun.ErrCaptureOwnerChanged)
 		lock.Release()
 		if ctx.Err() != nil || !lost {
 			return err

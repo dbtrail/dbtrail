@@ -7,7 +7,7 @@ package streamrun
 // forces one way an earlier run that has not noticed it lost the capture
 // writes after a newer run started, on a real MySQL index, and checks two
 // things: after one more start the index holds every event exactly once, and
-// the earlier run stopped with errCaptureOwnerChanged.
+// the earlier run stopped with ErrCaptureOwnerChanged.
 //
 // The "start" these tests run is the production one, piece by piece:
 // claimAndLoad (claim, then read the checkpoint) and cleanupOwned around the
@@ -131,8 +131,8 @@ func (r *earlierRun) stopped(t *testing.T) {
 	select {
 	case err := <-r.done:
 		r.done <- err // for the cleanup
-		if !errors.Is(err, errCaptureOwnerChanged) {
-			t.Fatalf("the earlier run stopped with %v, want errCaptureOwnerChanged", err)
+		if !errors.Is(err, ErrCaptureOwnerChanged) {
+			t.Fatalf("the earlier run stopped with %v, want ErrCaptureOwnerChanged", err)
 		}
 		if !strings.Contains(err.Error(), "another capture run") {
 			t.Errorf("the earlier run's error does not say another capture took over: %v", err)
@@ -467,8 +467,8 @@ func TestIntegrationCaptureOwner3393_staleCleanupRemovesNothing(t *testing.T) {
 	g.release()
 	select {
 	case err := <-cleaned:
-		if !errors.Is(err, errCaptureOwnerChanged) {
-			t.Fatalf("the stale cleanup returned %v, want errCaptureOwnerChanged", err)
+		if !errors.Is(err, ErrCaptureOwnerChanged) {
+			t.Fatalf("the stale cleanup returned %v, want ErrCaptureOwnerChanged", err)
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("the stale cleanup never returned")
@@ -526,7 +526,7 @@ func otherUserDB(t *testing.T, dsn string) *sql.DB {
 
 // Through One, against a real source: a second run of the capture on the
 // same index takes it over, and the first one stops at its next save with
-// errCaptureOwnerChanged, instead of saving beside it. Every source row ends
+// ErrCaptureOwnerChanged, instead of saving beside it. Every source row ends
 // in the index exactly once.
 func TestIntegrationCaptureOwner3393_oneStopsTheRunItTookOverFrom(t *testing.T) {
 	indexDB, indexName := testutil.CreateTestDB(t)
@@ -597,8 +597,8 @@ func TestIntegrationCaptureOwner3393_oneStopsTheRunItTookOverFrom(t *testing.T) 
 	waitAttached(attB, "the second run")
 	select {
 	case err := <-doneA:
-		if !errors.Is(err, errCaptureOwnerChanged) {
-			t.Fatalf("the first run stopped with %v, want errCaptureOwnerChanged", err)
+		if !errors.Is(err, ErrCaptureOwnerChanged) {
+			t.Fatalf("the first run stopped with %v, want ErrCaptureOwnerChanged", err)
 		}
 		t.Logf("the first run stopped: %v", err)
 	case <-time.After(30 * time.Second):

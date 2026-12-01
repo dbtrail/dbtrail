@@ -1107,7 +1107,11 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 			job.set("stopped", "")
 			return
 		}
-		if chanClosed(lost) {
+		// Another run took over the capture (#3393) before the heartbeat saw
+		// the lock go: handled as a lost lock, not restarted after the
+		// backoff, which would claim the capture back while this process
+		// still holds a lock it is losing.
+		if chanClosed(lost) || errors.Is(err, streamrun.ErrCaptureOwnerChanged) {
 			m.lockLost(job, e)
 			return
 		}

@@ -134,7 +134,7 @@ type streamState struct {
 
 	// owner is this run's capture owner token (claimCaptureOwner, #3393):
 	// every save of this state checks it in the save's own transaction and is
-	// refused with errCaptureOwnerChanged once another run claimed the
+	// refused with ErrCaptureOwnerChanged once another run claimed the
 	// capture. Empty (tests that drive the loop without One) saves unfenced,
 	// as before.
 	owner string
@@ -2079,7 +2079,7 @@ func streamLoop(
 		// Another run took over the capture (#3393): this one stops, and
 		// writes nothing more. Not a warning: a run that went on would keep
 		// indexing beside the one that owns the capture now.
-		if errors.Is(err, errCaptureOwnerChanged) {
+		if errors.Is(err, ErrCaptureOwnerChanged) {
 			state.lastSaveErr = err
 			m.Errors.WithLabelValues("checkpoint").Inc()
 			return err
