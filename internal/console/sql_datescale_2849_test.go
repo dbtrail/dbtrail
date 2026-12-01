@@ -84,6 +84,32 @@ func TestSQLDateScales(t *testing.T) {
 			t.Errorf("%s:\n  got  %+v\n  want %+v", c.why, got, c.want)
 		}
 	}
+	// A derived table's FROM_UNIXTIME: of a date, or a date and time declared
+	// without a fraction, under routing.
+	for i, c := range []struct {
+		seconds, columns []sqlsandbox.SelectedColumn
+		routed           bool
+		want             sqlsandbox.DateScale
+	}{
+		{seconds: col("DT", ev), routed: true, want: known(0)},
+		{seconds: col("d", ev), routed: true, want: known(0)},
+		{seconds: col("ts", ev), routed: true, want: known(0)},
+		{seconds: append(col("dt", ev), col("ts", ev)...), columns: col("dt3", ev), routed: true, want: known(3)},
+		{seconds: col("dt3", ev), routed: true},
+		{seconds: append(col("dt", ev), col("ts6", ev)...), routed: true},
+		{seconds: col("note", ev), routed: true},
+		{seconds: col("tm", ev), routed: true},
+		{seconds: col("dt", sqlsandbox.TableRef{Schema: "s", Name: "old"}), routed: true},
+		{seconds: col("dt", sqlsandbox.TableRef{Schema: "s", Name: "raw"}), routed: true},
+		{seconds: col("dt", sqlsandbox.TableRef{Schema: "s", Name: "a_view"}), routed: true},
+		{seconds: col("dt", ev, logT), routed: true},
+		{seconds: col("dt", ev)},
+	} {
+		items := []sqlsandbox.SelectedItem{{FromUnixTime: true, Seconds: c.seconds, Columns: c.columns}}
+		if got := sqlDateScales(in, sqlsandbox.Refs{Selected: items}, c.routed, true); !reflect.DeepEqual(got, []sqlsandbox.DateScale{c.want}) {
+			t.Errorf("a derived table's FROM_UNIXTIME, case %d (%+v): %+v, want %+v", i, c, got, c.want)
+		}
+	}
 	// A clock that is DuckDB's own (not the MySQL port) has its microseconds.
 	if got := sqlDateScales(in, sqlsandbox.Refs{Selected: []sqlsandbox.SelectedItem{{Clock: true}}}, routed, false); !reflect.DeepEqual(got, []sqlsandbox.DateScale{unknown}) {
 		t.Errorf("DuckDB's now(): %+v, want unknown", got)

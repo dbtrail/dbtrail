@@ -3,6 +3,7 @@
 package consoleapp
 
 import (
+	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,9 +20,8 @@ import (
 // COUNT(*), 2) and the like): under routing those are the copy's since the
 // copy divides as MySQL does, with MySQL's text and types. Q04 must be
 // the copy's, without being let past any veto, and MySQL's answer to the
-// byte. Q13 is no longer kept on MySQL by its divisions: the copy cannot
-// tell the fractional seconds MySQL declares a derived table's date column
-// with (period_start), and declines it for that. For every report the log
+// byte, and so must Q13, whose period_start is a derived table's column
+// (#2849), as an expensive statement. For every report the log
 // says who answered it and why, and an answer the copy gave without being
 // let past a veto must be MySQL's values (a plain INT column is a BIGINT
 // on the copy, known and apart). Q01, Q02, Q06, Q08 and Q09 average a
@@ -29,12 +29,22 @@ import (
 // (#3388).
 func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
+	tplyticsReports(t, srcDB, srcName, testutil.IntegrationDSN(srcName), false)
+}
+
+// The same against a MariaDB source.
+func TestIntegrationSQLCompareTplyticsReportsMariaDB(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	srcDB, srcName := testutil.CreateTestMariaDB(t)
+	tplyticsReports(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true", true)
+}
+
+func tplyticsReports(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mariaDB bool) {
 	var version string
 	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("source: %s", version)
-	sourceDSN := testutil.IntegrationDSN(srcName)
 	src := openRaw(t, withZone(sourceDSN, "+00:00"))
 
 	base := time.Date(2026, 11, 26, 21, 0, 0, 0, time.UTC)
@@ -149,6 +159,9 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 		want := scaledAnswer(liveText, stmt)
 		// The first statement also counts the session's own SET.
 		added = strings.TrimSuffix(strings.TrimPrefix(added, "session_setting+"), "+session_setting")
+		if mariaDB { // 11.8 and later type FROM_UNIXTIME a TIMESTAMP (#2858)
+			want = strings.Replace(want, "[TIMESTAMP/", "[DATETIME/", 1)
+		}
 		copyAnswered := added == "expensive_plan" || added == "tables_unchanged" || added == "heavy_on_copy"
 		same := got == want
 		// The values alone: a plain INT, TINYINT or CHAR column the copy
@@ -192,11 +205,21 @@ func TestIntegrationSQLCompareTplyticsReports(t *testing.T) {
 				t.Errorf("%s: answered under %q, MySQL's values: %v; want the copy's answer, with MySQL's values", r.id, added, sameValues)
 			}
 		}
-		if r.id == "Q13" && added == "veto" {
-			// Its divisions are the copy's; what keeps it on MySQL is that
-			// the copy cannot tell the fractional seconds MySQL declares a
-			// derived table's date column with (period_start, #2849).
-			t.Errorf("%s: kept on MySQL by a veto, want its divisions the copy's", r.id)
+		if r.id == "Q13" {
+			if added != "heavy_on_copy" || !same || !strings.HasPrefix(want, "[DATETIME/0 ") {
+				t.Errorf("%s: answered under %q, MySQL's answer: %v; want the copy's, MySQL's to the byte, period_start a DATETIME with no fraction", r.id, added, same)
+			}
+			prepared := strings.Replace(stmt, "o_entry_d >= "+winStart, "o_entry_d >= ?", 1)
+			if prepared == stmt {
+				t.Fatalf("%s: no bound to prepare", r.id)
+			}
+			mark := heavyMark(t, port.srv, port.entID)
+			got := scaledAnswer(routedText, prepared, strings.Trim(winStart, "'"))
+			added, want := mark(), scaledAnswer(liveText, prepared, strings.Trim(winStart, "'"))
+			t.Logf("%s prepared: under %s, the same as MySQL's: %v", r.id, added, got == want)
+			if got != want {
+				t.Errorf("%s prepared, under %q:\n  routed %.1500s\n  live   %.1500s", r.id, added, got, want)
+			}
 		}
 		if copyAnswered && added != "heavy_on_copy" && !sameValues {
 			t.Errorf("%s: the copy answered without being let past a veto, and not with MySQL's answer", r.id)

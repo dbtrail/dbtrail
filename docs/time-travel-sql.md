@@ -2131,8 +2131,13 @@ What this is and is not:
   `NOW()`, `UTC_TIMESTAMP()` and `FROM_UNIXTIME` of a whole number (no
   fraction). Anything else that returns a date and time (a `CAST`, a
   `TIMESTAMP '...'` literal, a column of a derived table or of a `WITH`, a
-  subquery) is answered by MySQL, and so is a `DATE` stepped by a day or
-  more, which MySQL returns as a `DATE`. This one is decided once the copy
+  subquery) is answered by MySQL, but one: a `FROM_UNIXTIME` that a derived
+  table, the only one in its `FROM`, gives a name
+  (`SELECT h FROM (SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(c) / 3600) * 3600)
+  AS h ...) t`), when its argument is `UNIX_TIMESTAMP` of a `DATE`, or of a
+  `DATETIME` or `TIMESTAMP` column declared without a fraction, as it is,
+  inside `FLOOR` or `CEIL` over a whole number, or times one. A `DATE` stepped by a day or more, which
+  MySQL returns as a `DATE`, is MySQL's too. This one is decided once the copy
   has answered, since only then is it known which columns are dates and
   times: such a statement costs the copy's run as well. On a MariaDB 11.8
   or 12.3 source `FROM_UNIXTIME` is a `TIMESTAMP`, and the copy declares it

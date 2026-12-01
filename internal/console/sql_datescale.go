@@ -22,7 +22,9 @@ import (
 // step in microseconds), the copy's NOW() and UTC_TIMESTAMP() when they are
 // MySQL's (mysqlClock: whole seconds), and FROM_UNIXTIME under read routing
 // (routed), whose router lets it reach the copy only over a whole number,
-// which MySQL declares with no fraction. Everything else is not Known, and
+// which MySQL declares with no fraction. A derived table's column is
+// Known only when it is a FROM_UNIXTIME of the whole seconds of a column
+// declared without a fraction. Everything else is not Known, and
 // the port decides what that means (shim). Nil when the list is not read
 // item by item, or a star in it cannot be lined up with its table's
 // columns.
@@ -54,6 +56,14 @@ func sqlItemDateScale(in views.Input, item sqlsandbox.SelectedItem, routed, mysq
 		item.Clock && !mysqlClock,
 		len(item.Columns) == 0 && !item.Clock && !item.FromUnixTime:
 		return unknown
+	}
+	for _, c := range item.Seconds {
+		// UNIX_TIMESTAMP of a fraction is a decimal on MySQL, and of text
+		// another.
+		typ, colDigits, ok := sqlTemporalColumn(in, c)
+		if !ok || colDigits != 0 || typ != "date" && typ != "datetime" && typ != "timestamp" {
+			return unknown
+		}
 	}
 	digits, timestamp := item.Digits, false
 	for _, c := range item.Columns {

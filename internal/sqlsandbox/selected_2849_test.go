@@ -18,6 +18,8 @@ func TestCollectSelected(t *testing.T) {
 	}
 	cols := func(c ...SelectedColumn) []SelectedColumn { return c }
 	unread := SelectedItem{Unread: true}
+	seconds := func(of ...SelectedColumn) SelectedItem { return SelectedItem{FromUnixTime: true, Seconds: of} }
+	const hour = "SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 3600) * 3600) AS period_start, COUNT(*) AS n FROM ev GROUP BY 1"
 	cases := []struct {
 		sql  string
 		want []SelectedItem
@@ -59,6 +61,46 @@ func TestCollectSelected(t *testing.T) {
 		{"SELECT x FROM (SELECT dt AS x FROM ev) s", []SelectedItem{unread}},
 		{"SELECT s.x, ev.dt FROM (SELECT dt AS x FROM ev) s, ev", []SelectedItem{unread, {Columns: cols(col("dt", ev)), Itself: true}}},
 		{"WITH w AS (SELECT dt FROM ev) SELECT dt FROM w", []SelectedItem{unread}},
+		// A derived table's FROM_UNIXTIME of whole seconds: the columns it is
+		// taken of, through the derived table's own FROM.
+		{"SELECT period_start, b.PERIOD_START, MIN(period_start), COALESCE(period_start, NULL) FROM (" + hour + ") b", []SelectedItem{
+			seconds(col("dt", ev)), seconds(col("dt", ev)), seconds(col("dt", ev)), seconds(col("dt", ev))}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(a.dt3)) AS x FROM ev a JOIN ev2 b ON a.id = b.id) s", []SelectedItem{seconds(col("dt3", ev))}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(CEILING(UNIX_TIMESTAMP(dt) / 60)) AS x FROM ev a JOIN ev2 b ON a.id = b.id) s", []SelectedItem{seconds(col("dt", ev, ev2))}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt) * 2) AS X FROM ev LIMIT 5) s", []SelectedItem{seconds(col("dt", ev))}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s UNION ALL SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt3)) AS x FROM ev2) s",
+			[]SelectedItem{seconds(col("dt", ev), col("dt3", ev2))}},
+		{"SELECT COALESCE(x, NOW()) FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s",
+			[]SelectedItem{{FromUnixTime: true, Clock: true, Seconds: cols(col("dt", ev))}}},
+		// An argument that may not be whole on MySQL, or not exact on the copy.
+		{"SELECT a, b, c, d, e, f, g, h, i FROM (SELECT FROM_UNIXTIME(k) AS a, FROM_UNIXTIME(UNIX_TIMESTAMP(dt) / 60) AS b, " +
+			"FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 60.5) * 60) AS c, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 60) * 60.0) AS d, " +
+			"FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / k) * 60) AS e, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 10000000)) AS f, " +
+			"FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) * 7 / 60)) AS g, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(dt) / 0)) AS h, " +
+			"FROM_UNIXTIME(UNIX_TIMESTAMP('2026-01-01 00:00:00')) AS i FROM ev) s",
+			[]SelectedItem{unread, unread, unread, unread, unread, unread, unread, unread, unread}},
+		{"SELECT x, y, z, w FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt), '%Y') AS x, FROM_UNIXTIME(UNIX_TIMESTAMP()) AS y, " +
+			"FROM_UNIXTIME(UNIX_TIMESTAMP(dt) + 1) AS z, shop.from_unixtime(unix_timestamp(dt)) AS w FROM ev) s",
+			[]SelectedItem{unread, unread, unread, unread}},
+		// Which item the name is is not certain, or it is no FROM_UNIXTIME.
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x, dt3 AS X FROM ev) s", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x, e.* FROM ev e) s", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS y FROM ev) s", []SelectedItem{unread}},
+		{"SELECT y FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s(y)", []SelectedItem{unread}},
+		{"SELECT z.x, o.s.x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s", []SelectedItem{unread, unread}},
+		{"SELECT x, s.x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s, ev2", []SelectedItem{unread, unread}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev UNION ALL SELECT dt3 FROM ev2) s", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT COALESCE(FROM_UNIXTIME(UNIX_TIMESTAMP(dt)), dt3) AS x, MAX(FROM_UNIXTIME(UNIX_TIMESTAMP(dt))) AS y FROM ev) s", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) t) s", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM (SELECT dt3 AS dt FROM ev) t) s", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(x)) AS y, dt AS x FROM ev) s", []SelectedItem{unread}},
+		{"SELECT x FROM (VALUES (1)) s(x)", []SelectedItem{unread}},
+		{"SELECT * FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s", []SelectedItem{unread}},
+		// A WITH's column, a WITH under the name of a table, a WITH inside.
+		{"WITH w AS (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) SELECT x FROM w", []SelectedItem{unread}},
+		{"WITH RECURSIVE w AS (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev UNION ALL SELECT x FROM w) SELECT x FROM w", []SelectedItem{unread}},
+		{"WITH ev AS (SELECT dt3 AS dt FROM shop.ev) SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s", []SelectedItem{unread}},
+		{"SELECT x FROM (WITH ev AS (SELECT dt3 AS dt FROM shop.ev) SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s", []SelectedItem{unread}},
 		// A WITH before a set operation is seen by both sides, also under the
 		// name of a real table.
 		{"WITH ev AS (SELECT dt3 AS dt FROM shop.ev) SELECT dt FROM ev UNION ALL SELECT dt FROM ev", []SelectedItem{unread}},
