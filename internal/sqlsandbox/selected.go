@@ -1,6 +1,7 @@
 package sqlsandbox
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -34,6 +35,13 @@ type SelectedItem struct {
 	// one only over what MySQL types as a whole number
 	// (readrouter.UnixTimeVeto), and nothing else here knows that.
 	FromUnixTime bool `json:"from_unixtime,omitempty"`
+	// Seconds are the columns a FROM_UNIXTIME written in a derived table
+	// takes its UNIX_TIMESTAMP of (secondsOf): its argument is a whole number
+	// on MySQL only when each is a date, or a date and time declared without
+	// a fraction. Nothing else checks that one, nor a FromUnixTime of the
+	// same statement: UnixTimeVeto refuses a statement with a subquery, and
+	// only an expensive one, in UTC, is let past it.
+	Seconds []SelectedColumn `json:"seconds,omitempty"`
 	// DayStep says the value steps a date by an INTERVAL of a day or more,
 	// which over a DATE MySQL answers as a DATE, and the copy as a date and
 	// time.
@@ -43,7 +51,8 @@ type SelectedItem struct {
 	Star *TableRef `json:"star,omitempty"`
 	// Unread says the item holds something this walk cannot tell the
 	// fractional digits of: a constant, a cast, a subquery, a function it
-	// has no rule for, a column of a derived table.
+	// has no rule for, a column of a derived table but the one derivedColumn
+	// reads.
 	Unread bool `json:"unread,omitempty"`
 }
 
@@ -110,6 +119,7 @@ func selectedOfNode(n any, withs map[string]bool) []SelectedItem {
 				Digits:       max(l.Digits, r.Digits),
 				Clock:        l.Clock || r.Clock,
 				FromUnixTime: l.FromUnixTime || r.FromUnixTime,
+				Seconds:      append(append([]SelectedColumn(nil), l.Seconds...), r.Seconds...),
 				DayStep:      l.DayStep || r.DayStep,
 				// A star's columns are the table's: under a set operation
 				// they cannot be lined up with the other side's here.
@@ -130,11 +140,7 @@ func selectedOfSelect(sel map[string]any, withs map[string]bool) []SelectedItem 
 	if !ok || len(list) == 0 {
 		return nil
 	}
-	items, _, fromOK := fromItems(sel["from_table"])
-	if sel["from_table"] == nil || isEmptyFrom(sel["from_table"]) {
-		items, fromOK = nil, true // SELECT NOW(): no table, nothing to resolve
-	}
-	w := selectedWalk{from: items, fromOK: fromOK, withs: withs}
+	w := newSelectedWalk(sel, withs)
 	out := make([]SelectedItem, len(list))
 	for i, e := range list {
 		item, _ := e.(map[string]any)
@@ -186,6 +192,15 @@ type selectedWalk struct {
 	from   []fromItem
 	fromOK bool
 	withs  map[string]bool
+}
+
+// newSelectedWalk is the walk over one SELECT, withs the WITH names it sees.
+func newSelectedWalk(sel map[string]any, withs map[string]bool) selectedWalk {
+	items, _, fromOK := fromItems(sel["from_table"])
+	if sel["from_table"] == nil || isEmptyFrom(sel["from_table"]) {
+		items, fromOK = nil, true // SELECT NOW(): no table, nothing to resolve
+	}
+	return selectedWalk{from: items, fromOK: fromOK, withs: withs}
 }
 
 // star reads a star item: one base table's columns, or Unread.
@@ -367,6 +382,10 @@ func (w selectedWalk) column(v map[string]any, it *SelectedItem) {
 		return
 	}
 	col := SelectedColumn{Name: parts[len(parts)-1]}
+	if len(w.from) == 1 && w.from[0].derived && (len(parts) == 1 || len(parts) == 2 && foldName(parts[0]) == foldName(w.from[0].called)) {
+		w.derivedColumn(w.from[0].query, col.Name, it)
+		return
+	}
 	if len(parts) == 1 {
 		for _, f := range w.from {
 			if !w.baseTable(f) {
@@ -398,6 +417,84 @@ func (w selectedWalk) column(v map[string]any, it *SelectedItem) {
 		return
 	}
 	it.Columns = append(it.Columns, col)
+}
+
+// derivedColumn reads a column of the one derived table a select reads: the
+// item of its select list called so, when that is a FROM_UNIXTIME of whole
+// seconds. Not read: anything else, a name written twice or that a
+// star may hold, and a query that is not one SELECT.
+func (w selectedWalk) derivedColumn(query any, name string, it *SelectedItem) {
+	q, _ := query.(map[string]any)
+	node, _ := q["node"].(map[string]any)
+	list, _ := node["select_list"].([]any)
+	var found map[string]any
+	for _, e := range list {
+		item, _ := e.(map[string]any)
+		called, _ := item["alias"].(string)
+		if parts, _ := item["column_names"].([]any); called == "" && len(parts) > 0 {
+			called, _ = parts[len(parts)-1].(string)
+		}
+		match := foldName(called) == foldName(name)
+		if item["class"] == "STAR" || match && found != nil {
+			it.Unread = true
+			return
+		}
+		if match {
+			found = item
+		}
+	}
+	arg := callArg(found, 1, "from_unixtime")
+	if arg == nil {
+		it.Unread = true
+		return
+	}
+	newSelectedWalk(node, withNames(node, w.withs)).secondsOf(arg, it)
+}
+
+// secondsOf reads a FROM_UNIXTIME's argument when it is UNIX_TIMESTAMP of a
+// column, or FLOOR or CEIL of that over a constant, or either times a
+// constant (callArg).
+func (w selectedWalk) secondsOf(n any, it *SelectedItem) {
+	if a := callArg(n, 2, "*"); a != nil {
+		n = a
+	}
+	if a := callArg(callArg(n, 1, "floor", "ceil", "ceiling"), 2, "/"); a != nil {
+		n = a
+	}
+	var of SelectedItem
+	if col, _ := callArg(n, 1, "unix_timestamp").(map[string]any); col["class"] == "COLUMN_REF" {
+		w.column(col, &of)
+	}
+	if len(of.Columns) != 1 || of.Unread {
+		it.Unread = true
+		return
+	}
+	it.Seconds = append(it.Seconds, of.Columns[0])
+}
+
+// callArg is the first argument of a call of one of names with kids
+// arguments, the second, if any, a whole number from 1 to 19999 written as a
+// constant; nil for anything else. MySQL 9 takes FLOOR and CEIL of the quotient
+// rounded to four decimals, where MySQL 8, MariaDB and the copy take them of
+// the whole one: FLOOR(UNIX_TIMESTAMP('1999-12-31 23:59:59') / 86400) * 86400
+// is 946684800 on MySQL 9.7.4 and 946598400 on MySQL 8.0.46 and 8.4.13 and
+// MariaDB 10.11, 11.4 and 11.8 (measured 2026-12-01). 19999/20000 is the first
+// remainder to round to a whole number.
+func callArg(n any, kids int, names ...string) any {
+	v, _ := n.(map[string]any)
+	name, _ := v["function_name"].(string)
+	args, _ := v["children"].([]any)
+	if schema, _ := v["schema"].(string); v["class"] != "FUNCTION" || schema != "" || len(args) != kids || !slices.Contains(names, name) {
+		return nil
+	}
+	if kids == 2 {
+		k, _ := args[1].(map[string]any)
+		val, _ := k["value"].(map[string]any)
+		if x, _ := val["value"].(float64); k["class"] != "CONSTANT" || !wholeAmount(k) || x < 1 || x > 19999 {
+			return nil
+		}
+	}
+	return args[0]
 }
 
 // intervalUnit is the DuckDB function an INTERVAL n unit is parsed into

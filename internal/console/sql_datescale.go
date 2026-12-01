@@ -1,6 +1,7 @@
 package console
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
@@ -22,7 +23,9 @@ import (
 // step in microseconds), the copy's NOW() and UTC_TIMESTAMP() when they are
 // MySQL's (mysqlClock: whole seconds), and FROM_UNIXTIME under read routing
 // (routed), whose router lets it reach the copy only over a whole number,
-// which MySQL declares with no fraction. Everything else is not Known, and
+// which MySQL declares with no fraction. A derived table's column is
+// Known only when it is a FROM_UNIXTIME of the whole seconds of a column
+// declared without a fraction. Everything else is not Known, and
 // the port decides what that means (shim). Nil when the list is not read
 // item by item, or a star in it cannot be lined up with its table's
 // columns.
@@ -30,6 +33,10 @@ func sqlDateScales(in views.Input, refs sqlsandbox.Refs, routed, mysqlClock bool
 	if refs.Selected == nil {
 		return nil
 	}
+	// A derived table's FROM_UNIXTIME says the statement was let past the
+	// router's rule (sqlsandbox.SelectedItem.Seconds): its other ones are not
+	// known to be of whole numbers.
+	vouched := routed && !slices.ContainsFunc(refs.Selected, func(it sqlsandbox.SelectedItem) bool { return len(it.Seconds) > 0 })
 	var out []sqlsandbox.DateScale
 	for _, item := range refs.Selected {
 		if item.Star != nil {
@@ -40,20 +47,26 @@ func sqlDateScales(in views.Input, refs sqlsandbox.Refs, routed, mysqlClock bool
 			out = append(out, cols...)
 			continue
 		}
-		out = append(out, sqlItemDateScale(in, item, routed, mysqlClock))
+		out = append(out, sqlItemDateScale(in, item, routed, vouched, mysqlClock))
 	}
 	return out
 }
 
 // sqlItemDateScale is sqlDateScales for one item that is not a star.
-func sqlItemDateScale(in views.Input, item sqlsandbox.SelectedItem, routed, mysqlClock bool) sqlsandbox.DateScale {
+func sqlItemDateScale(in views.Input, item sqlsandbox.SelectedItem, routed, vouched, mysqlClock bool) sqlsandbox.DateScale {
 	var unknown sqlsandbox.DateScale
 	switch {
 	case item.Unread,
-		item.FromUnixTime && !routed,
+		item.FromUnixTime && !vouched,
+		len(item.Seconds) > 0 && !routed,
 		item.Clock && !mysqlClock,
-		len(item.Columns) == 0 && !item.Clock && !item.FromUnixTime:
+		len(item.Columns) == 0 && !item.Clock && !item.FromUnixTime && len(item.Seconds) == 0:
 		return unknown
+	}
+	for _, c := range item.Seconds {
+		if !sqlWholeSecondsColumn(in, c) {
+			return unknown
+		}
 	}
 	digits, timestamp := item.Digits, false
 	for _, c := range item.Columns {
@@ -77,6 +90,23 @@ func sqlItemDateScale(in views.Input, item sqlsandbox.SelectedItem, routed, mysq
 		timestamp = item.Itself && typ == "timestamp"
 	}
 	return sqlsandbox.DateScale{Known: true, Digits: digits, Timestamp: timestamp}
+}
+
+// sqlWholeSecondsColumn says MySQL's UNIX_TIMESTAMP of a column is a whole
+// number in every table it can be a column of: it is of a fraction a decimal,
+// and of text another.
+func sqlWholeSecondsColumn(in views.Input, c sqlsandbox.SelectedColumn) bool {
+	whole := false
+	named := func(n string) bool { return strings.EqualFold(n, c.Name) }
+	for _, ref := range c.Tables {
+		for _, t := range sqlTablesOf(in, ref) {
+			if !t.SchemaKnown || slices.ContainsFunc(t.UnixTimeOther, named) {
+				return false
+			}
+			whole = whole || slices.ContainsFunc(t.UnixTimeSafe, named)
+		}
+	}
+	return whole
 }
 
 // sqlTemporalColumn is the type and the declared digits of the date, time or
