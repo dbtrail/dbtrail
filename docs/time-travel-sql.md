@@ -1672,10 +1672,28 @@ seconds by default), and only then for the source. A write captured before
 that update began is read; a write made during it needs the next update to
 finish within the wait, or the statement answers from the version before it.
 A table with no version yet
-(the first statement on it, the first after a new snapshot) waits for the
+(the first statement on it) waits for the
 running update under the same limit, with the switch on or off; past it the
 statement goes on: under routing MySQL answers, and on a connection that does
-not route the copy answers from the snapshot with a warning. While the index
+not route the copy answers from the snapshot with a warning.
+
+**Right after a new snapshot, the snapshot before it answers.** The tails need
+an update before they can be laid over a new snapshot. On the MySQL port, until
+that update is done, a statement reads every table from the snapshot before,
+with the tails already laid over that one, and does not wait. The lag its
+answer reports is that data's. This lasts at most 60 seconds from when the
+index was last read for those tails. Then the statement waits as above. It also
+waits when:
+
+- a table it reads had no tail over the snapshot before, or its columns
+  changed between the two;
+- the snapshot before was already removed (Keep by count set to 1);
+- an earlier answer on the connection is newer than those tails, or the
+  server's lag limit (`max_behind_source_seconds`) does not allow them;
+- it reads `events`, or `BINTRAIL_SQL_FRESH_WAIT` is on.
+
+On a PostgreSQL server the first statement after a new snapshot waits for the
+running update. While the index
 holds no captured change at all, the first change can be missing from
 statements that run during the update that brings it.
 

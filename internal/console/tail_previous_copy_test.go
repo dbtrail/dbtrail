@@ -50,6 +50,10 @@ func TestTailPreviousCopy(t *testing.T) {
 		if got, _ := k.published(read); len(got) != len(tables) {
 			t.Fatalf("setup: %d of %d tables published", len(got), len(tables))
 		}
+		select { // a build's own wake
+		case <-k.pub.wake:
+		default:
+		}
 		t.Cleanup(func() { k.close(); k.settle() })
 		return rig{f, k, &clock}
 	}
@@ -355,8 +359,8 @@ func TestTailPreviousCopy(t *testing.T) {
 
 func TestSnapshotOfCut(t *testing.T) {
 	for cut, want := range map[string]bool{
-		"/snap/2026-11-30T01-00-00Z/shop/orders.parquet":                           true,
-		"/snap/2026-11-30T01-00-00Z/shop/orders.parquet\x00/x/o.000001.upserts":    true,
+		"/snap/2026-11-30T01-00-00Z/shop/orders.parquet":                        true,
+		"/snap/2026-11-30T01-00-00Z/shop/orders.parquet\x00/x/o.000001.upserts": true,
 		"": false, "orders.parquet": false, "/snap/1/shop/orders.parquet": false,
 		"/snap/current/shop/orders.parquet": false,
 	} {

@@ -41,7 +41,7 @@ func TestIntegrationPreviousCopyWhileTheTailsCatchUp(t *testing.T) {
 			at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 			r.change(tbl.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, at)
 			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
-			stmt := "SELECT CAST(a.id AS VARCHAR) || '=' || a.status || '/' || b.status FROM shop." + tbl.Table + " a JOIN shop." + quiet.Table + " b ON a.id = b.id ORDER BY 1"
+			stmt := "SELECT CAST(a.id AS VARCHAR) || '=' || a.status || '/' || b.status FROM shop." + tbl.Table + " a JOIN shop." + quiet.Table + " b ON a.id = b.id"
 			settled := func(want string) {
 				t.Helper()
 				limit := time.Now().Add(30 * time.Second)

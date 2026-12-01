@@ -1927,8 +1927,9 @@ result being handed to the port or the response). `views` is
 installing the views the query names, including the console writing them
 while the worker waits, so it contains `views_for`. `wall − total −
 slot_wait − view_build` is time no phase accounts for. A statement answered
-from an earlier copy ran twice; its `wall` covers both runs and the search
-for that copy, and the console's own phases are the two runs' added
+from an earlier copy (one with fewer unmerged changes, or the snapshot before a
+new one whose recent changes are not ready) ran twice; its `wall` covers both
+runs and the search for that copy, and the console's own phases are the two runs' added
 together, while the worker's phases and `total` are the run that answered.
 
 Who sees it: a session that holds the `sql:execute` permission. With no access
