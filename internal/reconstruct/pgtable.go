@@ -386,7 +386,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		case prev.over != "":
 			fromPair = prev.over
 		case !pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap):
-			fromPair = "no delta can be written for this window (no change and the file too old to carry, changes too many to hold in memory, a loss of captured changes, or the file starts before the line the index keeps events to)"
+			fromPair = "no delta can be written for this window (no change and the file too old to carry, changes too many to hold in memory that left a large value as it was, a loss of captured changes, or the file starts before the line the index keeps events to)"
 		}
 	}
 

@@ -53,7 +53,12 @@ func TestPGPairEligible(t *testing.T) {
 		{name: "the switch is off", off: true, cfg: lined, src: local, meta: recorded, since: time.Hour, fold: changed()},
 		{name: "nothing changed: that is the carry's", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}}},
 		{name: "no fold", cfg: lined, src: local, meta: recorded, since: time.Hour},
-		{name: "the changes spilled to disk", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3}}},
+		// The pair reads them back sorted (pgPairChangesFromSpill).
+		{name: "the changes spilled to disk", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3}}, want: true},
+		// Values only the merge fills from the file's rows.
+		{name: "the changes spilled to disk and one left a large value as it was", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3}, pgUSeen: true}},
+		// In memory the window's large values are the pair's to refuse.
+		{name: "in memory, a change left a large value as it was", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{"1": {}}, pgUSeen: true}, want: true},
 		{name: "carrying is off", cfg: with(func(c *FullTableConfig) { c.CarryForwardUnchanged = false }), src: local, meta: recorded, since: time.Hour, fold: changed()},
 		{name: "psql output", cfg: with(func(c *FullTableConfig) { c.OutputFormat = OutputFormatPsql }), src: local, meta: recorded, since: time.Hour, fold: changed()},
 		{name: "mydumper output", cfg: with(func(c *FullTableConfig) { c.OutputFormat = OutputFormatMydumper }), src: local, meta: recorded, since: time.Hour, fold: changed()},
