@@ -824,4 +824,14 @@ func TestPGRetypeFileThatOnlySorts(t *testing.T) {
 	if _, _, err := pgRetypeFile(ctx, path, shape, duckdbutil.Tuning{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled: %v", err)
 	}
+	// Cancelled in the sort: the update stops, it does not publish the file
+	// as one whose sort failed.
+	ctx, cancel = context.WithCancel(context.Background())
+	failPGSorts(t, errors.New("stopped"))
+	prev := pgSortWriteFault
+	pgSortWriteFault = func() error { cancel(); return prev() }
+	own := relFooter(t, lineRel)[baseline.MetaKeyPGRelation]
+	if _, _, err := pgRetypeFile(ctx, path, own, duckdbutil.Tuning{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled in the sort: %v", err)
+	}
 }
