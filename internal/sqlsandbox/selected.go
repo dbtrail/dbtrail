@@ -443,14 +443,13 @@ func (w selectedWalk) derivedColumn(query any, name string, it *SelectedItem) {
 			found = item
 		}
 	}
-	kids, _ := found["children"].([]any)
-	if found["function_name"] != "from_unixtime" || len(kids) != 1 {
+	arg := callArg(found, 1, "from_unixtime")
+	if arg == nil {
 		it.Unread = true
 		return
 	}
-	inner := newSelectedWalk(node, withNames(node, w.withs))
-	inner.function(found, it)
-	inner.secondsOf(kids[0], it)
+	it.FromUnixTime = true
+	newSelectedWalk(node, withNames(node, w.withs)).secondsOf(arg, it)
 }
 
 // secondsOf reads a FROM_UNIXTIME's argument when it is UNIX_TIMESTAMP of a

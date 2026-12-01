@@ -87,6 +87,8 @@ func TestCollectSelected(t *testing.T) {
 		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x, e.* FROM ev e) s", []SelectedItem{unread}},
 		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS y FROM ev) s", []SelectedItem{unread}},
 		{"SELECT y FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s(y)", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT dt3 AS y, FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s(x, y)", []SelectedItem{unread}},
+		{"SELECT x FROM (SELECT MIN(UNIX_TIMESTAMP(dt)) AS x FROM ev) s", []SelectedItem{unread}},
 		{"SELECT z.x, o.s.x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s", []SelectedItem{unread, unread}},
 		{"SELECT x, s.x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev) s, ev2", []SelectedItem{unread, unread}},
 		{"SELECT x FROM (SELECT FROM_UNIXTIME(UNIX_TIMESTAMP(dt)) AS x FROM ev UNION ALL SELECT dt3 FROM ev2) s", []SelectedItem{unread}},
