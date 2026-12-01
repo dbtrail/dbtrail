@@ -151,6 +151,19 @@ func TestIntegrationPreviousCopyWhileTheTailsCatchUp(t *testing.T) {
 			if _, took, _ = held(ahead, 3*time.Second); took < 2900*time.Millisecond {
 				t.Errorf("answered in %v behind what the connection read", took)
 			}
+
+			// Nor does one that read the newest copy alone go back before it.
+			settled("[[1=sent/new]]")
+			publish(40)
+			alone := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
+			t.Setenv("BINTRAIL_SQL_TAILS", "off")
+			if _, err := alone.Run(context.Background(), stmt, "", sess); err != nil || last.BaselineSnapshot.Format("15:04") != "03:40" {
+				t.Fatalf("the newest copy alone: %v %v", last.BaselineSnapshot, err)
+			}
+			t.Setenv("BINTRAIL_SQL_TAILS", "on")
+			if _, took, _ = held(alone, 3*time.Second); took < 2900*time.Millisecond {
+				t.Errorf("answered in %v from before the copy the connection read alone", took)
+			}
 		})
 	}
 }

@@ -1929,8 +1929,9 @@ while the worker waits, so it contains `views_for`. `wall − total −
 slot_wait − view_build` is time no phase accounts for. A statement answered
 from an earlier copy (one with fewer unmerged changes, or the snapshot before a
 new one whose recent changes are not ready) ran twice; its `wall` covers both
-runs and the search for that copy, and the console's own phases are the two runs' added
-together, while the worker's phases and `total` are the run that answered.
+runs and the search for that copy, and the console's own phases are the two
+runs' added together, while the worker's phases and `total` are the run that
+answered.
 
 Who sees it: a session that holds the `sql:execute` permission. With no access
 policy (the built-in password login and the static token) every session holds
