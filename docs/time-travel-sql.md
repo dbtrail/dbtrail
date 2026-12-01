@@ -879,7 +879,8 @@ The decision, in order, for every statement:
    a `DECIMAL` wider than 38 digits, which the copy holds as text) makes the
    copy refuse the statement while it prepares it, before any row; so does
    a quotient that needs more than 18 inner decimals, and, at the row, one
-   whose sides or result pass 38 digits. Each of these is MySQL's under the
+   whose dividend's digits, plus the divisor's decimals and less the
+   dividend's, pass 20. Each of these is MySQL's under the
    `veto` reason, with no warning. For a `DOUBLE` or `FLOAT` side only, an
    expensive statement sent as text in a UTC session is answered by the
    copy with its own `/` instead, a double as on MySQL, counted as
