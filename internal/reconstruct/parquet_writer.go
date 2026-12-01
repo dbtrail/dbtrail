@@ -310,13 +310,18 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		// fold keeps them (#3315), before the key index is tied to the
 		// file. The text file is whole and right: if writing it typed
 		// fails, it is published as it is, and the log says why.
-		if _, err := pgRetypeFile(ctx, path, in.SourceBaseline.Metadata.PGRelation, in.DuckDBTuning); err != nil {
+		_, unsorted, err := pgRetypeFile(ctx, path, in.SourceBaseline.Metadata.PGRelation, in.DuckDBTuning)
+		if err != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
 			slog.Warn("a PostgreSQL table could not be written with its typed columns; it is published with every column as text",
 				"schema", in.Schema, "table", in.Table, "error", err)
 			rep.PGTypedFallback = "written with every column as text: " + err.Error()
+		}
+		if rep.PGSortFallback = unsorted; unsorted != "" {
+			slog.Warn("a PostgreSQL table could not be written in the order of its key; it is published in no order",
+				"schema", in.Schema, "table", in.Table, "reason", unsorted)
 		}
 	}
 	rep.Files = []string{filepath.Join(in.Schema, in.Table+".parquet")}

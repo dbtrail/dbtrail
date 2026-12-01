@@ -92,12 +92,16 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 		}
 		// Written right, as text, where a snapshot stores columns typed:
 		// said beside whatever else the detail says, so the table's lost
-		// speed is seen where the update is reported.
-		if r.PGTypedFallback != "" {
+		// speed is seen where the update is reported. The same for a table
+		// that could not be written in its key's order.
+		for _, why := range []string{r.PGTypedFallback, r.PGSortFallback} {
+			if why == "" {
+				continue
+			}
 			if deltaDetail[k] != "" {
 				deltaDetail[k] += "; "
 			}
-			deltaDetail[k] += r.PGTypedFallback
+			deltaDetail[k] += why
 		}
 	}
 

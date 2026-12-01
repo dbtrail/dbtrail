@@ -573,7 +573,7 @@ func TestPGRetypeFileReadsItsOwnFile(t *testing.T) {
 	writeFoldBase(t, orders, false, foldRows())
 	writeFoldBase(t, odd, false, foldRows()[:2])
 	shape := foldFooter(t, nil)[baseline.MetaKeyPGRelation]
-	ok, err := pgRetypeFile(context.Background(), odd, shape, duckdbutil.Tuning{})
+	ok, _, err := pgRetypeFile(context.Background(), odd, shape, duckdbutil.Tuning{})
 	if err != nil || !ok {
 		t.Fatalf("retype: %v %v", ok, err)
 	}
@@ -603,7 +603,7 @@ func TestPGRetypeFileRefusesAnotherShape(t *testing.T) {
 	other := foldRel
 	other.OID++
 	shape, _ := other.Encode()
-	if ok, err := pgRetypeFile(context.Background(), path, shape, duckdbutil.Tuning{}); err == nil || ok {
+	if ok, _, err := pgRetypeFile(context.Background(), path, shape, duckdbutil.Tuning{}); err == nil || ok {
 		t.Fatalf("another shape: %v %v", ok, err)
 	}
 	if after, _ := os.ReadFile(path); string(after) != string(before) {

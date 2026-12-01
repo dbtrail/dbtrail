@@ -525,6 +525,12 @@ type TableReport struct {
 	// spelling as its type (the table is then text by rule, as a snapshot of
 	// it is).
 	PGTypedFallback string
+	// PGSortFallback, on a PostgreSQL table, says why it was not written in
+	// the order of its key with PGSortedCopyEnv on (#3392): the sort had no
+	// room, or the write in that order failed. The table is right, and the file as it would be with
+	// the switch off. Empty when it was written in order, when the switch is
+	// off, or when the table is one that is not sorted (pgSortKey).
+	PGSortFallback string
 	// LookupDuration and LookupRows are what locating the base rows the
 	// window touched cost (#2496): the time spent in that lookup and the
 	// base rows it examined (the matches when the keys were joined in

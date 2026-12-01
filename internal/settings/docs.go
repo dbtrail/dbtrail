@@ -300,6 +300,13 @@ var docs = map[string]Doc{
 		Example: "off",
 		ReadBy:  "watch, bintrail-pg baseline (PostgreSQL servers)",
 	},
+	"BINTRAIL_PG_SORTED_COPY": {
+		Group:   "archives",
+		Text:    "For PostgreSQL servers only: when an update writes a table's file again in full, its rows are written in the order of the table's primary key (a key column the file stores as a number, which is a `smallint`, `integer` or `bigint` one unless typed columns are off, as numbers; any other, `numeric`, `date` and `uuid` among them, as its text, by its bytes), so reports that filter or join on the key skip the parts of the file they do not need, and the file is smaller. The sort takes longer, and what does not fit in memory goes to the temporary folder, where it can take many times the size of the file; it leaves 1 GiB free there, and when it has no room or the write in order fails, the table is written in no order, as without this option, and the update says so. Only the updates that write a table again: a full read of the server writes the rows as PostgreSQL gives them. A table without a primary key is never sorted. Files in order and files in no order read the same, mixed in one snapshot; turning it off leaves each file as it is until it is written again. 1, true, yes or on turns it on.",
+		Default: "off",
+		Example: "on",
+		ReadBy:  "watch, bintrail baseline refresh (PostgreSQL servers)",
+	},
 	"BINTRAIL_S3_BUCKET": {
 		Group:   "archives",
 		Text:    "An S3 bucket name. For bintrail init: the bucket to create for archives (it gets a rule that deletes objects after 365 days). For bintrail agent: the bucket where captured row data is written in bring-your-own-storage mode.",

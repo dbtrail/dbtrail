@@ -488,7 +488,7 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 			} else {
 				pgdelta.WriteKeyIndexBeside(ctx, in.Schema, in.Table, dst, keyCols, in.DuckDBTuning)
 				if rep != nil {
-					rep.PGTypedFallback = typedNote.String()
+					rep.PGTypedFallback, rep.PGSortFallback = typedNote.String(), typedNote.unsorted()
 				}
 			}
 		}
@@ -692,10 +692,14 @@ func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, ro
 		return "", 0, err
 	}
 	state := pgdelta.TextStateSQL(base, dead, rows)
+	srt := newPGSort(ctx, duck, md[baseline.MetaKeyPGRelation], pgFilesSize(append([]string{base}, rows...)...))
+	defer srt.done()
 	copyTo := func(sel, options string, md map[string]string) error {
-		_, err := duck.ExecContext(ctx, fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s'%s%s)",
-			sel, pgSQLLit(tmp), ParquetWriterCompression, options, pgKVMetadata(md)))
-		return err
+		return srt.copy(ctx, sel, func(sel string) error {
+			_, err := duck.ExecContext(ctx, fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s'%s%s)",
+				sel, pgSQLLit(tmp), ParquetWriterCompression, options, pgKVMetadata(md)))
+			return err
+		}, func() { os.Remove(tmp) })
 	}
 	// Typed, as a snapshot of the table would be (#3315), unless a value
 	// of it is not one a typed column holds with the same text: then as
@@ -740,6 +744,10 @@ func pgFoldPairIntoFile(ctx context.Context, duck *sql.DB, base string, dead, ro
 	}
 	if err := fsyncFile(tmp); err != nil {
 		return fail(err)
+	}
+	if srt.why != "" {
+		slog.Warn("a PostgreSQL table could not be folded in the order of its key; it is folded in no order", "file", base, "reason", srt.why)
+		notePGSortFallback(ctx, srt.why)
 	}
 	return tmp, got, nil
 }

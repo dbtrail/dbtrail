@@ -3,6 +3,7 @@ package reconstruct
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -121,18 +122,33 @@ func pgSQLLit(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") +
 
 // pgRetypeFile writes the PostgreSQL table file at path, which the merge
 // wrote as text, again with the columns a snapshot stores typed, in the same
-// row order and with the same footer plus their list: the merge writes a row
-// at a time as text, and the engine writes the stored columns in one pass.
-// A table holding a value a typed column does not hold with the same text
-// is left as it is, as text. Returns whether it was written typed.
-func pgRetypeFile(ctx context.Context, path, shape string, tuning duckdbutil.Tuning) (bool, error) {
-	typed := pgFoldTypedColumns(shape)
-	if len(typed) == 0 {
-		return false, nil
+// row order (or its key's, with PGSortedCopyEnv on) and with the same footer
+// plus their list: the merge writes a row at a time as text, and the engine
+// writes the stored columns in one pass. A table holding a value a typed
+// column does not hold with the same text stays text: as it is, or written
+// again in its key's order. Returns whether it was written typed, and why it
+// was not put in its key's order when it should have been ("" when it was).
+// An error leaves the columns as text (err is only of them, or ctx's).
+func pgRetypeFile(ctx context.Context, path, shape string, tuning duckdbutil.Tuning) (isTyped bool, unsorted string, err error) {
+	typed, key := pgFoldTypedColumns(shape), pgSortKey(shape)
+	if len(typed) == 0 && len(key) == 0 {
+		return false, "", nil
 	}
+	sorted := false
+	defer func() {
+		if err == nil || len(key) == 0 || ctx.Err() != nil {
+			return
+		}
+		if !sorted && unsorted == "" {
+			unsorted = "not written in the order of its key: " + err.Error()
+		}
+		if len(typed) == 0 {
+			err = nil
+		}
+	}()
 	duck, err := sql.Open("duckdb", "")
 	if err != nil {
-		return false, fmt.Errorf("open duckdb: %w", err)
+		return false, "", fmt.Errorf("open duckdb: %w", err)
 	}
 	defer duck.Close()
 	applyDuckDBTuning(ctx, duck, tuning)
@@ -142,54 +158,85 @@ func pgRetypeFile(ctx context.Context, path, shape string, tuning duckdbutil.Tun
 	lit := pgSQLLit(pgdelta.GlobLiteral(path))
 	rows, err := duck.QueryContext(ctx, "SELECT decode(key), decode(value) FROM parquet_kv_metadata("+lit+")")
 	if err != nil {
-		return false, fmt.Errorf("read the footer of %s: %w", path, err)
+		return false, "", fmt.Errorf("read the footer of %s: %w", path, err)
 	}
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
 			rows.Close()
-			return false, fmt.Errorf("read the footer of %s: %w", path, err)
+			return false, "", fmt.Errorf("read the footer of %s: %w", path, err)
 		}
 		md[k] = v
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return false, fmt.Errorf("read the footer of %s: %w", path, err)
+		return false, "", fmt.Errorf("read the footer of %s: %w", path, err)
 	}
 	if md[baseline.MetaKeyPGRelation] != shape {
-		return false, fmt.Errorf("%s records another table shape than the fold's", path)
-	}
-	if md, err = withPGTyped(md, typed); err != nil {
-		return false, err
+		return false, "", fmt.Errorf("%s records another table shape than the fold's", path)
 	}
 	tmp := path + ".tmp-typed"
 	defer os.Remove(tmp)
-	src := "SELECT * FROM read_parquet(" + lit + ", hive_partitioning=false)"
-	q := fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s'%s%s)", pgTypedFoldSQL(src, typed), pgSQLLit(tmp), ParquetWriterCompression, pgTypedParquetOptions, pgKVMetadata(md))
-	if err := pgTypedWriteFault(); err != nil {
-		return false, fmt.Errorf("write the table with its typed columns: %w", err)
-	}
-	if _, err := duck.ExecContext(ctx, q); err != nil {
-		if isPGNotTyped(err) {
-			slog.Warn("a PostgreSQL table holds a value a column the snapshot stores as its type has no single spelling for; it is written with every column as text", "path", path, "error", err)
-			return false, nil
+	srt := newPGSort(ctx, duck, shape, pgFilesSize(path))
+	defer srt.done()
+	write := func(options string, md map[string]string) func(string) error {
+		return func(sel string) error {
+			_, err := duck.ExecContext(ctx, fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s'%s%s)",
+				sel, pgSQLLit(tmp), ParquetWriterCompression, options, pgKVMetadata(md)))
+			return err
 		}
-		return false, fmt.Errorf("write the table with its typed columns: %w", localWriteErr(err))
 	}
-	var had, got int64
-	if err := duck.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM read_parquet("+lit+")), (SELECT count(*) FROM read_parquet("+pgSQLLit(pgdelta.GlobLiteral(tmp))+"))").Scan(&had, &got); err != nil {
-		return false, fmt.Errorf("count the rows of the typed table: %w", err)
+	clean := func() { os.Remove(tmp) }
+	src := "SELECT * FROM read_parquet(" + lit + ", hive_partitioning=false)"
+	var typedErr error
+	written := false
+	if len(typed) > 0 {
+		mdTyped, err := withPGTyped(md, typed)
+		if err != nil {
+			return false, srt.why, err
+		}
+		err = pgTypedWriteFault()
+		if err == nil {
+			err = srt.copy(ctx, pgTypedFoldSQL(src, typed), write(pgTypedParquetOptions, mdTyped), clean)
+		}
+		switch {
+		case err == nil:
+			written = true
+		case isPGNotTyped(err):
+			slog.Warn("a PostgreSQL table holds a value a column the snapshot stores as its type has no single spelling for; it is written with every column as text", "path", path, "error", err)
+		default:
+			typedErr = fmt.Errorf("write the table with its typed columns: %w", localWriteErr(err))
+		}
 	}
-	if had != got {
-		return false, fmt.Errorf("the typed table has %d rows, and the table it was written from %d", got, had)
+	isTyped = written
+	if !written {
+		// As text, which the file is already: written again only for its
+		// order.
+		clean()
+		if written, err = srt.try(ctx, src, write("", md)); err != nil || !written {
+			return false, srt.why, errors.Join(typedErr, err)
+		}
 	}
-	if err := fsyncFile(tmp); err != nil {
-		return false, err
+	if err := func() error {
+		var had, got int64
+		if err := duck.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM read_parquet("+lit+")), (SELECT count(*) FROM read_parquet("+pgSQLLit(pgdelta.GlobLiteral(tmp))+"))").Scan(&had, &got); err != nil {
+			return fmt.Errorf("count the rows of the table written again: %w", err)
+		}
+		if had != got {
+			return fmt.Errorf("the table written again has %d rows, and the table it was written from %d", got, had)
+		}
+		if err := fsyncFile(tmp); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			return fmt.Errorf("put the table written again in place: %w", err)
+		}
+		return nil
+	}(); err != nil {
+		return false, srt.why, errors.Join(typedErr, err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return false, fmt.Errorf("put the typed table in place: %w", err)
-	}
-	return true, nil
+	sorted = len(srt.key) > 0
+	return isTyped, srt.why, typedErr
 }
 
 // pgTypedWriteFault is a seam: a test makes the typed write of a fold or a
@@ -199,11 +246,13 @@ var pgTypedWriteFault = func() error { return nil }
 
 // pgTypedFallbackNote is where a fold of pairs, which has no table report
 // of its own, says that it wrote its table with every column as text
-// because writing it typed failed; writePGPair puts it in the table's
-// report (TableReport.PGTypedFallback).
+// because writing it typed failed, or in no order because sorting it did;
+// writePGPair puts both in the table's report (TableReport.PGTypedFallback,
+// PGSortFallback).
 type pgTypedFallbackNote struct {
-	mu  sync.Mutex
-	why string
+	mu   sync.Mutex
+	why  string
+	sort string
 }
 
 type pgTypedFallbackKey struct{}
@@ -221,6 +270,23 @@ func notePGTypedFallback(ctx context.Context, why string) {
 		n.why = why
 		n.mu.Unlock()
 	}
+}
+
+// notePGSortFallback records why the fold is not in its key's order in the
+// note ctx carries, if any.
+func notePGSortFallback(ctx context.Context, why string) {
+	if n, ok := ctx.Value(pgTypedFallbackKey{}).(*pgTypedFallbackNote); ok {
+		n.mu.Lock()
+		n.sort = why
+		n.mu.Unlock()
+	}
+}
+
+// unsorted is the reason recorded by notePGSortFallback, "" for none.
+func (n *pgTypedFallbackNote) unsorted() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.sort
 }
 
 // String is the reason recorded, "" for none.
