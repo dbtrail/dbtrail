@@ -22,8 +22,9 @@ package sqlsandbox
 // two agree, or differ by the last decimal alone (readrouter's
 // divisioncopy.go).
 //
-//   - _bintrail_div(n, d) is the inner quotient, a DECIMAL(38, f) with f
-//     MySQL's inner decimals: 2 / 3 is 0.666666666, -2 / 3 -0.666666666.
+//   - _bintrail_div(n, d) is the inner quotient, a DECIMAL(38,18) cut to
+//     MySQL's inner decimals: 2 / 3 is 0.666666666 and nine zeros. It is
+//     only compared, so its type reaches no client.
 //   - _bintrail_div_shown(n, d) is the printed one, a DECIMAL with the
 //     dividend's scale plus 4 decimals: 0.6667.
 //   - _bintrail_div_round(n, d, k) is ROUND(n / d, k) as MySQL rounds it:
@@ -66,57 +67,54 @@ const (
 	DivisionRefusalDigits = DivisionRefusal + ": the quotient needs more than 18 inner decimals, or a side or the quotient more than 38 digits"
 )
 
-// divMacros are built with the refusals' text.
+// divMacros are built with the refusals' text. They are kept small: the
+// engine expands every macro call where it stands, and folds it while it
+// prepares the statement, so a deep one costs that on every statement (an
+// earlier version cost about 145 ms a division). What MySQL's rule above
+// comes to, for what the macros take: 9 inner decimals when one side has none
+// and the other at most 5, and 18 for the rest (no side over 14 decimals, and
+// when both have some, neither over 9 nor the two over 14 together; past that
+// MySQL keeps 27 and the division is refused). The quotient is cut there,
+// toward zero, and held at scale 18, whichever it is.
+//
+// _bintrail_div_unit is for avgMacros.
 var divMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_div_scale(x) AS (
   CASE WHEN typeof(x) LIKE 'DECIMAL(%' THEN CAST(regexp_extract(typeof(x), ',([0-9]+)[)]$', 1) AS INTEGER)
   WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT') THEN 0
   WHEN typeof(x) IN ('DOUBLE', 'FLOAT') THEN CAST('` + DivisionRefusalApprox + `' AS INTEGER)
   ELSE CAST('` + DivisionRefusalType + `' AS INTEGER) END
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_div_up9(s) AS ((s + 8) // 9 * 9);
-CREATE OR REPLACE TEMP MACRO _bintrail_div_inner(sn, sd) AS (
-  _bintrail_div_up9(_bintrail_div_up9(sn) + _bintrail_div_up9(sd)
-    + greatest(0, 4 - (_bintrail_div_up9(sn) - sn) - (_bintrail_div_up9(sd) - sd)))
-);
-CREATE OR REPLACE TEMP MACRO _bintrail_div_frac(n, d) AS (
-  CASE WHEN _bintrail_div_inner(_bintrail_div_scale(n), _bintrail_div_scale(d)) > 18
-    THEN CAST('` + DivisionRefusalDigits + `' AS INTEGER)
-  ELSE _bintrail_div_inner(_bintrail_div_scale(n), _bintrail_div_scale(d)) END
+CREATE OR REPLACE TEMP MACRO _bintrail_div_cap(s) AS (
+  CASE WHEN s > 14 THEN CAST('` + DivisionRefusalDigits + `' AS INTEGER) ELSE s END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_pow10(e) AS (
   [CAST(1 AS HUGEINT), 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000, 100000000000000000000, 1000000000000000000000, 10000000000000000000000, 100000000000000000000000, 1000000000000000000000000, 10000000000000000000000000, 100000000000000000000000000, 1000000000000000000000000000, 10000000000000000000000000000, 100000000000000000000000000000, 1000000000000000000000000000000, 10000000000000000000000000000000, 100000000000000000000000000000000, 1000000000000000000000000000000000, 10000000000000000000000000000000000, 100000000000000000000000000000000000, 1000000000000000000000000000000000000][e + 1]
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_div_text(x) AS (
-  replace(CAST(x AS VARCHAR), '.', '')
-);
 CREATE OR REPLACE TEMP MACRO _bintrail_div_uns(x) AS (
   CASE WHEN x IS NULL THEN NULL
-  ELSE CAST((x + round(CAST(0 AS DECIMAL(1,0)), _bintrail_div_scale(x))) * _bintrail_div_pow10(_bintrail_div_scale(x)) AS HUGEINT) END
+  ELSE CAST((x + round(CAST(0 AS DECIMAL(1,0)), _bintrail_div_cap(_bintrail_div_scale(x)))) * _bintrail_div_pow10(_bintrail_div_scale(x)) AS HUGEINT) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_unit(f) AS (
   round(CAST(_bintrail_div_pow10(18 - f) AS DECIMAL(19,0)) * CAST(0.000000000000000001 AS DECIMAL(18,18)), f)
 );
-CREATE OR REPLACE TEMP MACRO _bintrail_div_core(n, d) AS (
-  CAST(sign(_bintrail_div_uns(n)) * sign(_bintrail_div_uns(d))
-      * ((abs(_bintrail_div_uns(n)) * _bintrail_div_pow10(_bintrail_div_scale(d) + _bintrail_div_frac(n, d) - _bintrail_div_scale(n)))
-         // greatest(abs(_bintrail_div_uns(d)), 1)) AS DECIMAL(38,0))
-    * _bintrail_div_unit(_bintrail_div_frac(n, d))
-);
-CREATE OR REPLACE TEMP MACRO _bintrail_div_big(n, d) AS (
-  length(ltrim(_bintrail_div_text(n), '-0')) + _bintrail_div_scale(d) + _bintrail_div_frac(n, d) - _bintrail_div_scale(n) > 37
+CREATE OR REPLACE TEMP MACRO _bintrail_div_f9(sn, sd) AS ((sn = 0 OR sd = 0) AND sn + sd <= 5);
+CREATE OR REPLACE TEMP MACRO _bintrail_div_q(un, ud, sn, sd) AS (
+  CASE WHEN sn > 0 AND sd > 0 AND (sn > 9 OR sd > 9 OR sn + sd > 14)
+    OR length(ltrim(CAST(un AS VARCHAR), '-0')) + sd - sn + 18 > 38
+    THEN error('` + DivisionRefusalDigits + `')
+  ELSE CAST((un * _bintrail_div_pow10(sd - sn + CASE WHEN _bintrail_div_f9(sn, sd) THEN 9 ELSE 18 END))
+      // CASE WHEN ud = 0 THEN 1 ELSE ud END AS DECIMAL(38,0))
+    * CASE WHEN _bintrail_div_f9(sn, sd) THEN CAST(0.000000001 AS DECIMAL(18,18)) ELSE CAST(0.000000000000000001 AS DECIMAL(18,18)) END END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div(n, d) AS (
   CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL
-  WHEN _bintrail_div_big(n, d) THEN error('` + DivisionRefusalDigits + `')
-  ELSE _bintrail_div_core(n, d) END
+  ELSE _bintrail_div_q(_bintrail_div_uns(n), _bintrail_div_uns(d), _bintrail_div_scale(n), _bintrail_div_scale(d)) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_shown(n, d) AS (
   CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL
-  WHEN _bintrail_div_big(n, d) THEN error('` + DivisionRefusalDigits + `')
-  ELSE round(_bintrail_div_core(n, d), _bintrail_div_scale(n) + 4) END
+  ELSE round(_bintrail_div_q(_bintrail_div_uns(n), _bintrail_div_uns(d), _bintrail_div_scale(n), _bintrail_div_scale(d)), _bintrail_div_scale(n) + 4) END
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_div_round(n, d, k) AS (
   CASE WHEN _bintrail_div_uns(d) = 0 THEN NULL
-  WHEN _bintrail_div_big(n, d) THEN error('` + DivisionRefusalDigits + `')
-  ELSE round(_bintrail_div_core(n, d), least(k, _bintrail_div_scale(n) + 4)) END
+  ELSE round(_bintrail_div_q(_bintrail_div_uns(n), _bintrail_div_uns(d), _bintrail_div_scale(n), _bintrail_div_scale(d)), least(k, _bintrail_div_scale(n) + 4)) END
 );`
