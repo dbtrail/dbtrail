@@ -733,7 +733,12 @@ The decision, in order, for every statement:
      integer columns, integer literals and `UNIX_TIMESTAMP(column)`, joined
      by `+`, `-` and `*`, and `FLOOR` or `CEIL` of `UNIX_TIMESTAMP(column)`
      divided by numbers of up to seven digits
-     (`FLOOR(UNIX_TIMESTAMP(created_at) / 3600) * 3600`). The same `FLOOR`
+     (`FLOOR(UNIX_TIMESTAMP(created_at) / 3600) * 3600`). Over a MySQL 9
+     source a bucket of 20000 seconds or more (a day is 86400) differs at its
+     edge: MySQL 9.7 rounds the quotient to four decimals before `FLOOR`, so
+     it counts the last seconds of a day in the next one (`CEIL`, the first
+     ones in the day before). The copy keeps every second in its own bucket,
+     as MySQL 8.0 and 8.4 and MariaDB do. The same `FLOOR`
      outside `FROM_UNIXTIME` (`GROUP BY FLOOR(UNIX_TIMESTAMP(ts) / 86400)`)
      stays on MySQL: there MySQL's is a `DECIMAL` with no fraction and the
      copy's a `DOUBLE` (#2806).
