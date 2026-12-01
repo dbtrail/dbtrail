@@ -54,7 +54,7 @@ const VetoDivisionLeft = "/ not written as the copy's division (the copy's own /
 // digits the copy works it out with.
 const (
 	VetoDivisionSide   = "/ over a side that is not a whole number or a DECIMAL (a DOUBLE, a FLOAT, text or a date: the copy's division does not take it)"
-	VetoDivisionDigits = "/ past the digits the copy's division works with (more than 18 inner decimals, or more than 38 digits)"
+	VetoDivisionDigits = "/ past the digits the copy's division works with (more than 18 inner decimals, or a dividend too long)"
 )
 
 // avgCall is AVG or MEDIAN called, as MySQL reads a call: the white space it
