@@ -102,11 +102,21 @@ var pgSortSlot = make(chan struct{}, 1)
 // pgSort is the sorted write of one table file. A sort that cannot be made
 // (no room for its spill, memory, a disk that fills) is never the table's
 // failure: the file is written as it would be with the switch off, and why
-// says it.
+// says it. One goroutine uses it.
 type pgSort struct {
-	key  []string
-	why  string
-	done func()
+	key []string
+	why string
+	// release gives back the turn and the session's limit on its spill;
+	// nil when there is nothing to give back.
+	release func()
+}
+
+// done gives back what the sort holds; only the first call does anything.
+func (s *pgSort) done() {
+	if r := s.release; r != nil {
+		s.release = nil
+		r()
+	}
 }
 
 // newPGSort is the sorted write of a table whose recorded shape is shape,
@@ -120,7 +130,7 @@ type pgSort struct {
 // table is written unsorted. With less than that and 1.3 times size again it
 // is not started. Space that cannot be measured lets it through.
 func newPGSort(ctx context.Context, duck *sql.DB, shape string, size int64) *pgSort {
-	s := &pgSort{key: pgSortKey(shape), done: func() {}}
+	s := &pgSort{key: pgSortKey(shape)}
 	if len(s.key) == 0 {
 		return s
 	}
@@ -130,7 +140,7 @@ func newPGSort(ctx context.Context, duck *sql.DB, shape string, size int64) *pgS
 		s.off(ctx.Err())
 		return s
 	}
-	s.done = func() { <-pgSortSlot }
+	s.release = func() { <-pgSortSlot }
 	dir := duckdbutil.ScratchDir()
 	free, total, err := pgSortDiskSpace(dir)
 	if err != nil || total == 0 {
@@ -146,7 +156,7 @@ func newPGSort(ctx context.Context, duck *sql.DB, shape string, size int64) *pgS
 		s.off(fmt.Errorf("the disk its spill may take could not be limited: %w", err))
 		return s
 	}
-	s.done = func() {
+	s.release = func() {
 		if _, err := duck.ExecContext(context.WithoutCancel(ctx), "RESET max_temp_directory_size"); err != nil {
 			slog.Debug("could not reset the spill's limit after a sorted write", "error", err)
 		}
@@ -155,15 +165,18 @@ func newPGSort(ctx context.Context, duck *sql.DB, shape string, size int64) *pgS
 	return s
 }
 
-// off gives up the order of the table's rows.
+// off gives up the order of the table's rows, and the turn and the limit
+// with it: what is written after runs as with the switch off, and does not
+// hold up another table's sort.
 func (s *pgSort) off(err error) {
+	s.done()
 	s.key = nil
 	s.why = "not written in the order of its key: " + err.Error()
 }
 
 // try writes sel in the key's order with write, and says whether it did.
-// false with no error is a sort that is off or failed (s.why): write is then
-// to be called with sel as it is. An error is not the sort's: the write was
+// false with no error is a sort that is off, or a write in order that failed
+// (s.why): write is then to be called with sel as it is. An error is another matter: the write was
 // cancelled, or a value of sel is not one a typed column holds.
 func (s *pgSort) try(ctx context.Context, sel string, write func(string) error) (bool, error) {
 	if len(s.key) == 0 {
@@ -181,7 +194,9 @@ func (s *pgSort) try(ctx context.Context, sel string, write func(string) error) 
 	case isPGNotTyped(err):
 		return false, err
 	}
-	s.off(err)
+	// Not said to be the sort's: the write may have failed for another
+	// reason, such as a full disk where the file goes.
+	s.off(fmt.Errorf("the write in that order failed: %w", err))
 	return false, nil
 }
 

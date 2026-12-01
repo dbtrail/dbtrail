@@ -601,6 +601,18 @@ func TestPGMergeInKeyOrder(t *testing.T) {
 		}
 		return rep
 	}
+	// The footer says the same on and off: what a fold reads of the file.
+	sameFooters := func(t *testing.T) {
+		t.Helper()
+		on, _ := mergeRel(t, src, lineRel, change())
+		t.Setenv(PGSortedCopyEnv, "")
+		off, _ := mergeRel(t, src, lineRel, change())
+		t.Setenv(PGSortedCopyEnv, "1")
+		if a, b := kvOf(t, duck, off), kvOf(t, duck, on); len(a) == 0 || !reflect.DeepEqual(a, b) {
+			t.Fatalf("the footers differ:\noff %v\non  %v", a, b)
+		}
+	}
+	sameFooters(t)
 	textOrder := "row(encode(w), encode(d), encode(o), encode(n))"
 	if rep := check("typed", lineOrder, true); rep.PGSortFallback != "" || rep.PGTypedFallback != "" {
 		t.Fatalf("the report says %q, %q", rep.PGSortFallback, rep.PGTypedFallback)
@@ -608,7 +620,7 @@ func TestPGMergeInKeyOrder(t *testing.T) {
 	t.Run("a sort that fails", func(t *testing.T) {
 		failPGSorts(t, errors.New("Out of Memory Error: the sort is turned off for this test"))
 		rep := check("a sort that fails", "", true)
-		if !strings.Contains(rep.PGSortFallback, "not written in the order of its key") || !strings.Contains(rep.PGSortFallback, "turned off for this test") || rep.PGTypedFallback != "" {
+		if !strings.Contains(rep.PGSortFallback, "not written in the order of its key: the write in that order failed: ") || !strings.Contains(rep.PGSortFallback, "turned off for this test") || rep.PGTypedFallback != "" {
 			t.Fatalf("the report says %q, %q", rep.PGSortFallback, rep.PGTypedFallback)
 		}
 		t.Setenv(baseline.PGTypedDisableEnv, "0")
@@ -622,6 +634,7 @@ func TestPGMergeInKeyOrder(t *testing.T) {
 		if rep := check("typed columns off", textOrder, false); rep.PGSortFallback != "" || rep.PGTypedFallback != "" {
 			t.Fatalf("the report says %q, %q", rep.PGSortFallback, rep.PGTypedFallback)
 		}
+		sameFooters(t)
 	})
 	t.Run("a typed write that fails", func(t *testing.T) {
 		FailPGTypedWrites(t)
@@ -673,7 +686,7 @@ func TestPGFoldWhenItCannotSort(t *testing.T) {
 	}
 	t.Run("the disk fills", func(t *testing.T) {
 		failPGSorts(t, errors.New("IO Error: Could not write file: No space left on device"))
-		check("the disk fills", "not written in the order of its key", "No space left on device")
+		check("the disk fills", "not written in the order of its key: the write in that order failed: IO Error", "No space left on device")
 	})
 	disk := func(free, total uint64, err error) {
 		prev := pgSortDiskSpace
@@ -726,6 +739,64 @@ func TestPGFoldWhenItCannotSort(t *testing.T) {
 			t.Fatalf("a sort that never had its turn: %+v", s)
 		}
 	})
+	// A sort given up, before it starts or in its write, has given back the
+	// turn and the limit by the time the table is written in no order; done,
+	// called again, does not take another table's turn.
+	t.Run("given up", func(t *testing.T) {
+		shape := relFooter(t, lineRel)[baseline.MetaKeyPGRelation]
+		limited := func() bool {
+			var limit string
+			if err := duck.QueryRow("SELECT current_setting('max_temp_directory_size')").Scan(&limit); err != nil {
+				t.Fatal(err)
+			}
+			return !strings.Contains(limit, "90%")
+		}
+		spent := func(when string, s *pgSort) {
+			t.Helper()
+			if len(pgSortSlot) != 0 || limited() {
+				t.Fatalf("%s: turn held %d, limited %v", when, len(pgSortSlot), limited())
+			}
+			pgSortSlot <- struct{}{}
+			s.done()
+			s.done()
+			if len(pgSortSlot) != 1 {
+				t.Fatalf("%s: done took the turn of another table", when)
+			}
+			<-pgSortSlot
+		}
+		prev := pgSortDiskSpace
+		defer func() { pgSortDiskSpace = prev }()
+		pgSortDiskSpace = func(string) (uint64, uint64, error) { return 1 << 40, 1 << 41, nil }
+		s := newPGSort(context.Background(), duck, shape, 1000)
+		var wrote []string
+		err := s.copy(context.Background(), "SELECT 1", func(sel string) error {
+			wrote = append(wrote, sel)
+			if len(wrote) == 1 {
+				if len(pgSortSlot) != 1 || !limited() {
+					t.Errorf("the sorted write: turn held %d, limited %v", len(pgSortSlot), limited())
+				}
+				return errors.New("the write failed")
+			}
+			if len(pgSortSlot) != 0 || limited() {
+				t.Errorf("the write in no order: turn held %d, limited %v", len(pgSortSlot), limited())
+			}
+			return nil
+		}, func() {})
+		if err != nil || len(wrote) != 2 || wrote[1] != "SELECT 1" {
+			t.Fatalf("%v, wrote %q", err, wrote)
+		}
+		spent("a write that failed", s)
+		pgSortDiskSpace = func(string) (uint64, uint64, error) { return 1, 1 << 41, nil }
+		s = newPGSort(context.Background(), duck, shape, 1000)
+		if s.why == "" {
+			t.Fatal("no room, and the sort goes on")
+		}
+		spent("no room", s)
+		pgSortDiskSpace = func(string) (uint64, uint64, error) { return 1 << 40, 1 << 41, nil }
+		s = newPGSort(context.Background(), duck, shape, 1000)
+		s.done()
+		spent("a sort that was made", s)
+	})
 	// The session is left as it was: the limit on its spill is the engine's.
 	var limit string
 	if err := duck.QueryRow("SELECT current_setting('max_temp_directory_size')").Scan(&limit); err != nil || !strings.Contains(limit, "90%") {
@@ -765,7 +836,13 @@ func TestPGFoldSortSpills(t *testing.T) {
 				room := uint64(pgFilesSize(base)) / 10 * 13
 				pgSortDiskSpace = func(string) (uint64, uint64, error) { return pgSortMargin + 2*room, 1 << 40, nil }
 				prevSize := pgSortSpillLimit
-				pgSortSpillLimit = func(uint64) uint64 { return c.disk }
+				pgSortSpillLimit = func(given uint64) uint64 {
+					// What is free, less the gigabyte and the room.
+					if given != room {
+						t.Errorf("the spill is given %d bytes, want %d", given, room)
+					}
+					return c.disk
+				}
 				t.Cleanup(func() { pgSortDiskSpace, pgSortSpillLimit = prev, prevSize })
 			}
 			p, note := foldRelPairs(t, duck, base, lineRel, nil, nil)

@@ -527,7 +527,7 @@ type TableReport struct {
 	PGTypedFallback string
 	// PGSortFallback, on a PostgreSQL table, says why it was not written in
 	// the order of its key with PGSortedCopyEnv on (#3392): the sort had no
-	// room, or failed. The table is right, and the file as it would be with
+	// room, or the write in that order failed. The table is right, and the file as it would be with
 	// the switch off. Empty when it was written in order, when the switch is
 	// off, or when the table is one that is not sorted (pgSortKey).
 	PGSortFallback string
