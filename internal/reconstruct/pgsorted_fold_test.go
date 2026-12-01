@@ -733,16 +733,18 @@ func TestPGFoldWhenItCannotSort(t *testing.T) {
 // the same rows, and the session goes on working.
 func TestPGFoldSortSpills(t *testing.T) {
 	ctx := context.Background()
-	rows := lineRows(400_000)
-	for i := range rows {
-		var b strings.Builder
-		for range 20 {
-			fmt.Fprintf(&b, "%016x", rand.Uint64())
-		}
-		rows[i][4] = b.String()
+	// 1,200,000 rows of about 120 bytes: more than the session's memory
+	// below, in row groups that are a small part of it.
+	base := filepath.Join(t.TempDir(), "orders.parquet")
+	typed := baseline.PGTypedColumns(lineRel)
+	md, err := withPGTyped(relFooter(t, lineRel), typed)
+	if err != nil {
+		t.Fatal(err)
 	}
-	base := filepath.Join(t.TempDir(), "public", "orders.parquet")
-	writeRelBase(t, base, lineRel, true, rows)
+	state := "SELECT (i // 60)::VARCHAR o, (i // 6 % 10)::VARCHAR d, (i % 6 * 7 - 3)::VARCHAR w, '1' n, md5(i::VARCHAR) || md5((i+1)::VARCHAR) || md5((i+2)::VARCHAR) v FROM range(1200000) r(i) ORDER BY hash(i)"
+	if _, err := openDuck(t).Exec("COPY (SELECT * FROM (" + pgTypedFoldSQL(state, typed) + ")) TO " + pgSQLLit(base) + " (FORMAT PARQUET, COMPRESSION 'zstd'" + pgTypedParquetOptions + pgKVMetadata(md) + ")"); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(PGSortedCopyEnv, "1")
 	for _, c := range []struct {
 		name string
@@ -750,7 +752,7 @@ func TestPGFoldSortSpills(t *testing.T) {
 	}{{"disk enough", 0}, {"disk short", 8 << 20}} {
 		t.Run(c.name, func(t *testing.T) {
 			duck := openDuck(t)
-			applyDuckDBTuning(ctx, duck, duckdbutil.Tuning{Threads: 1, MemoryLimit: "250MB"})
+			applyDuckDBTuning(ctx, duck, duckdbutil.Tuning{Threads: 1, MemoryLimit: "130MB"})
 			if c.disk > 0 {
 				prev := pgSortDiskSpace
 				// The size the room is worked out from is the file's; the

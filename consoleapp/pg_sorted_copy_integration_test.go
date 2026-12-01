@@ -248,7 +248,7 @@ func pgSortedCopy(t *testing.T, on bool) {
 			if st.LastSkipReason != "" {
 				t.Fatalf("the schedule skipped its slot: %s", st.LastSkipReason)
 			}
-			return st.Last != nil && !st.Running && len(pgUpdSnapshots(t, snapshots)) > len(before), "running"
+			return st.Last != nil && !st.Running && len(pgUpdSnapshots(t, snapshots)) > len(before), fmt.Sprintf("%+v %+v; snapshots %v", st, st.Last, pgUpdSnapshots(t, snapshots))
 		})
 		b.watchers.Wait()
 		sup.postRefresh.Wait()
