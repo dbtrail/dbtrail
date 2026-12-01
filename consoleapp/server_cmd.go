@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/doctor"
 	"github.com/dbtrail/dbtrail/internal/mycnf"
+	"github.com/dbtrail/dbtrail/internal/pgstreamrun"
 )
 
 // `server add|list|remove`: the web interface's "+ Add server", from a
@@ -1039,11 +1041,15 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	}
 	// A PostgreSQL that failed with a block that fixes it: the block is what
 	// there is to read, not the list of checks.
-	block := res.Doctor != nil && res.Doctor.FixBlock != "" && res.Doctor.Failed > 0
+	block := !res.OK && res.Doctor != nil && res.Doctor.FixBlock != "" && res.Doctor.Failed > 0
 	var failed int
-	if block && !verbose {
-		failed = printFix(out, res.Doctor)
-	} else {
+	var fix bytes.Buffer // all of it, to know whether it could be printed
+	switch {
+	case block && verbose:
+		failed = printChecks(&fix, res.Doctor, true)
+	case block:
+		failed = printFix(&fix, res.Doctor)
+	default:
 		failed = printChecks(out, res.Doctor, verbose)
 	}
 	switch {
@@ -1084,7 +1090,10 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			if verbose {
 				last = err.Error()
 			}
-			fmt.Fprintf(out, "\n%s\n", last)
+			fmt.Fprintf(&fix, "\n%s\n", last)
+			if _, werr := out.Write(fix.Bytes()); werr != nil {
+				return fmt.Errorf("%w (its output could not be printed: %v)", err, werr)
+			}
 			return saidError{err}
 		}
 		return fmt.Errorf("%w: %s failed. Fix %s and run the command again", errNotAdded, plural(failed, "check"), it)
@@ -1269,51 +1278,61 @@ func printFixBlock(out io.Writer, r *console.DoctorReport) {
 
 // printFix is printChecks for a report with a fix block: what is missing, a
 // line each, the notes and the block. What the block is not known to do is
-// printed whole, as printChecks does; checks that passed or were skipped, and
-// optional warnings, are not printed.
+// printed whole, as printChecks does; checks that passed and optional warnings
+// are not printed, and those that were skipped are counted. Names of the
+// source right above something to paste are printed without what a terminal
+// would act on.
 func printFix(out io.Writer, r *console.DoctorReport) int {
 	fmt.Fprint(out, "\nYour PostgreSQL needs a few changes before DBTrail can record it:\n\n")
-	var rest []console.DoctorCheck
+	var rest bytes.Buffer
+	skipped := 0
 	for _, ck := range r.Checks {
+		// The slot is not there before the first start, whatever is pasted.
+		if ck.Status == "skip" && ck.Name != "Replication slot health" {
+			skipped++
+		}
 		if ck.Status == "pass" || ck.Status == "skip" || ck.Status == "warn" && ck.Optional {
 			continue
 		}
-		if line, ok := inFixBlock(ck, r.FixBlock); ok {
-			fmt.Fprintf(out, "  - %s\n", line)
-		} else {
-			rest = append(rest, ck)
+		line, left := inFixBlock(ck, r.FixBlock)
+		if left == "" {
+			fmt.Fprintf(out, "  - %s\n", strings.ReplaceAll(pgstreamrun.Printable(line), "\n", " "))
+			continue
 		}
-	}
-	for _, ck := range rest {
 		if ck.Status == "fail" {
-			fmt.Fprintf(out, "  - %s. The block may not fix all of this:\n", ck.Name)
+			fmt.Fprintf(&rest, "  FAIL  %s. %s:\n", ck.Name, left)
 		} else {
-			fmt.Fprintf(out, "  %s  %s\n", ck.Status, ck.Name)
+			fmt.Fprintf(&rest, "  %s  %s\n", ck.Status, ck.Name)
 		}
-		printFinding(out, ck)
+		ck.Detail, ck.Remediation = pgstreamrun.Printable(ck.Detail), pgstreamrun.Printable(ck.Remediation)
+		printFinding(&rest, ck)
+	}
+	_, _ = rest.WriteTo(out)
+	if skipped > 0 {
+		they := "they run"
+		if skipped == 1 {
+			they = "it runs"
+		}
+		fmt.Fprintf(out, "\n  %s could not run yet; %s the next time.\n", plural(skipped, "check"), they)
 	}
 	fmt.Fprintln(out)
 	printFixBlock(out, r)
 	return r.Failed
 }
 
-// inFixBlock reports whether the block does everything the check asks for,
-// and what the check found in one line. Any doubt is a no: wal_level and the
-// publication by the line of the block that does them (no name starts a line
-// of it, nor ends its first), any other check when it gives statements and
-// the block has every one of them.
-func inFixBlock(ck console.DoctorCheck, block string) (string, bool) {
+// inFixBlock says what the check found in one line, and what the block leaves
+// of it, empty when it does everything the check asks for. Any doubt is said:
+// wal_level and the publication by the line of the block that does them (no
+// name starts a line of it, nor ends its first), any other check by the
+// statements it gives.
+func inFixBlock(ck console.DoctorCheck, block string) (line, left string) {
+	const none, some, maybe = "The block does not fix this", "The block does not fix all of this", "The block may not fix all of this"
 	first, _, _ := strings.Cut(block, "\n")
-	switch ck.Name {
-	case "wal_level = logical":
-		return "wal_level is not logical", strings.HasSuffix(first, `-c "ALTER SYSTEM SET wal_level = 'logical'"`)
-	case "Publication coverage":
-		return "the publication does not exist", strings.Contains(block, "\nCREATE PUBLICATION ")
-	}
-	// More than its statements: a list cut short, or columns the statements
-	// alone do not deal with.
-	if strings.Contains(ck.Remediation, "\nThe same statement applies to the other ") || strings.Contains(ck.Remediation, "\nOn PostgreSQL 18, ") {
-		return "", false
+	switch {
+	case ck.Name == "wal_level = logical" && strings.HasSuffix(first, `-c "ALTER SYSTEM SET wal_level = 'logical'"`):
+		return "wal_level is not logical", ""
+	case ck.Name == "Publication coverage" && strings.Contains(block, "\nCREATE PUBLICATION "):
+		return "the publication does not exist", ""
 	}
 	var statements []string
 	statements = append(statements, ck.Statements...)
@@ -1323,12 +1342,22 @@ func inFixBlock(ck console.DoctorCheck, block string) (string, bool) {
 		}
 	}
 	lines := strings.Split(block, "\n")
+	found := 0
 	for _, st := range statements {
-		if !slices.Contains(lines, st) {
-			return "", false
+		if slices.Contains(lines, st) {
+			found++
 		}
 	}
-	return strings.ReplaceAll(ck.Detail, "\n", " "), len(statements) > 0
+	switch {
+	case found == 0:
+		return "", none
+	// On PostgreSQL 18 a column the statements alone do not deal with.
+	case found < len(statements), strings.Contains(ck.Remediation, "\nOn PostgreSQL 18, "):
+		return "", some
+	case strings.Contains(ck.Remediation, "\nThe same statement applies to the other "): // a list cut short
+		return "", maybe
+	}
+	return ck.Detail, ""
 }
 
 // pgFixIntro comes before the fix block of a PostgreSQL source.
@@ -1339,7 +1368,8 @@ const pgFixIntro = "DBTrail made this block from what it read in this database, 
 	"It waits 3 seconds at most for each lock: if it stops on a lock, paste it again."
 
 // pgFixEnd comes after it, unless verbose.
-const pgFixEnd = "Nothing was saved yet. Read the notes above the block, paste it, do what they leave to you, and run the same command again.\n" +
+const pgFixEnd = "Nothing was saved yet. Read the notes above the block, paste it, do what they leave to you,\n" +
+	"fix what the list above says the block does not, and run the same command again.\n" +
 	"With -v it prints every check."
 
 func plural(n int, word string) string {

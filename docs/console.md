@@ -552,7 +552,9 @@ line wins over the file. A file that connects through a `socket` and names no
 host is refused: DBTrail connects over the network.
 
 Each check is printed as it would be on the Connect screen. One that fails
-comes with its fix, nothing is saved, and the command exits 1:
+comes with its fix, nothing is saved, and the command exits 1 (a PostgreSQL with
+a block to paste gets [a shorter answer](postgres.md), and `-v` prints every
+check):
 
 ```
 Checking db1.example.com:3306 as dbtrail ...

@@ -151,6 +151,18 @@ func shown(s string) string {
 	}, s)
 }
 
+// Printable is a text of any lines without what a terminal would act on: an
+// escape, a carriage return, a direction mark. It may hold a name of the
+// source, chosen by whoever can create a table there.
+func Printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '!' && r != '\n' && unpasteable(r) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func qualified(schema, table string) string { return pgx.Identifier{schema, table}.Sanitize() }

@@ -332,8 +332,8 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		if !strings.Contains(text, "ALTER PUBLICATION") || strings.Contains(block, "PUBLICATION") {
 			t.Errorf("the check's own remedy is gone, or the block has one")
 		}
-		for _, w := range []string{"- Publication coverage. The block may not fix all of this:\n", "- REPLICA IDENTITY FULL. The block may not fix all of this:\n",
-			"- Primary keys are not deferrable. The block may not fix all of this:\n", "DROP CONSTRAINT", "warn  Publication publishes TRUNCATE\n"} {
+		for _, w := range []string{"FAIL  Publication coverage. The block does not fix this:\n", "FAIL  REPLICA IDENTITY FULL. The block does not fix all of this:\n",
+			"FAIL  Primary keys are not deferrable. The block does not fix this:\n", "DROP CONSTRAINT", "warn  Publication publishes TRUNCATE\n"} {
 			if !strings.Contains(text, w) {
 				t.Errorf("lacks %q", w)
 			}
@@ -358,15 +358,28 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		e.exec(`CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);
 			CREATE PUBLICATION ` + fxQuote(fxPub) + ` FOR TABLE a, p`)
 		text, block := e.mustBlock()
-		if !strings.Contains(text, "  - 2 tables of the publication are not at REPLICA IDENTITY FULL") || strings.Contains(text, "may not fix all of this") || strings.Contains(text, "skip") || strings.Contains(text, "  ok ") {
+		if !strings.Contains(text, "  - 2 tables of the publication are not at REPLICA IDENTITY FULL") || strings.Contains(text, "FAIL") || strings.Contains(text, "skip") || strings.Contains(text, "  ok ") {
 			t.Errorf("not the short report:\n%s", text)
 		}
 		if e.pg18 {
 			e.exec(`CREATE TABLE virt (id int PRIMARY KEY, g int GENERATED ALWAYS AS (id * 2) VIRTUAL); ALTER PUBLICATION ` + fxQuote(fxPub) + ` ADD TABLE virt`)
-			if text, _ := e.mustBlock(); !strings.Contains(text, "- REPLICA IDENTITY FULL. The block may not fix all of this:\n") || !strings.Contains(text, "a VIRTUAL generated column") {
+			if text, _ := e.mustBlock(); !strings.Contains(text, "FAIL  REPLICA IDENTITY FULL. The block does not fix all of this:\n") || !strings.Contains(text, "a VIRTUAL generated column") {
 				t.Errorf("the generated column is not said:\n%s", text)
 			}
 			e.exec(`ALTER PUBLICATION ` + fxQuote(fxPub) + ` DROP TABLE virt`)
+		}
+		e.mustPaste(fxBash, block)
+		e.mustAdd()
+	})
+
+	// A key column whose name moves the cursor, left out of the identity.
+	t.Run("odd_column", func(t *testing.T) {
+		e := newFxEnv(t, dsn, "fx_col", "")
+		e.exec(`CREATE TABLE a (` + fxQuote("id\x1b[2J") + ` int PRIMARY KEY, u int NOT NULL UNIQUE); ALTER TABLE a REPLICA IDENTITY USING INDEX a_u_key;
+			CREATE PUBLICATION ` + fxQuote(fxPub) + ` FOR TABLE a`)
+		text, block := e.mustBlock()
+		if strings.Contains(text, "\x1b") || !strings.Contains(text, "id?[2J") {
+			t.Errorf("printed %q", text)
 		}
 		e.mustPaste(fxBash, block)
 		e.mustAdd()
@@ -501,7 +514,10 @@ func TestIntegrationServerAddPostgresFixBlock(t *testing.T) {
 		}
 		e := newFxEnv(t, walDSN, "fx_wal", "")
 		e.exec("CREATE TABLE a (id int)")
-		_, block := e.mustBlock()
+		text, block := e.mustBlock()
+		if !strings.Contains(text, "  - wal_level is not logical\n") || !strings.Contains(text, " checks could not run yet; they run the next time.\n") {
+			t.Errorf("not the short report:\n%s", text)
+		}
 		// A block that stops leaves wal_level as it was.
 		if _, err := e.paste(fxBash, strings.Replace(block, "SET lock_timeout = '3s'", "SELECT 1/0", 1)); err == nil || e.query("SELECT count(*) FROM pg_file_settings WHERE name = 'wal_level' AND setting = 'logical'") != "0" {
 			t.Errorf("a stopped block went on: %v", err)

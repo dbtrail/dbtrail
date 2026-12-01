@@ -38,10 +38,11 @@ const (
 )
 
 var (
-	fixOK   = console.DoctorCheck{Name: "Source PostgreSQL connection", Status: "pass"}
-	fixSkip = console.DoctorCheck{Name: "Replication slot health", Status: "skip", Detail: "no slot", Remediation: "Normal."}
-	fixTip  = console.DoctorCheck{Name: "Something", Status: "warn", Optional: true, Detail: "could be on"}
-	fixWal  = console.DoctorCheck{Name: "wal_level = logical", Status: "fail",
+	fixOK    = console.DoctorCheck{Name: "Source PostgreSQL connection", Status: "pass"}
+	fixSkip  = console.DoctorCheck{Name: "Replication slot health", Status: "skip", Detail: "no slot", Remediation: "Normal."}
+	fixSkip2 = console.DoctorCheck{Name: "REPLICA IDENTITY FULL", Status: "skip", Detail: "requires wal_level=logical"}
+	fixTip   = console.DoctorCheck{Name: "Something", Status: "warn", Optional: true, Detail: "could be on"}
+	fixWal   = console.DoctorCheck{Name: "wal_level = logical", Status: "fail",
 		Detail:      `pgcapture: wal_level is "replica", must be 'logical' for logical replication: wal_level is not 'logical'`,
 		Remediation: "Set wal_level=logical in postgresql.conf and restart the server (this setting is not reloadable)."}
 	fixNoPub = console.DoctorCheck{Name: "Publication coverage", Status: "fail", Detail: `pgcapture: publication "p" does not exist`, Remediation: "Create or extend the publication."}
@@ -64,29 +65,40 @@ func with(c console.DoctorCheck, remediation string) console.DoctorCheck {
 func TestServerAddPGFixBlock(t *testing.T) {
 	const head = "Checking pg1:5432 as d ...\n"
 	const short = head + "\nYour PostgreSQL needs a few changes before DBTrail can record it:\n\n"
-	const may = ". The block may not fix all of this:\n"
-	fullWhole := "  - REPLICA IDENTITY FULL" + may + "        2 tables are not at REPLICA IDENTITY FULL: a, b\n"
+	const none, some, may = ". The block does not fix this:\n", ". The block does not fix all of this:\n", ". The block may not fix all of this:\n"
+	full := func(left string) string {
+		return short + "  FAIL  REPLICA IDENTITY FULL" + left + "        2 tables are not at REPLICA IDENTITY FULL: a, b\n"
+	}
+	const oneSkip = "\n  1 check could not run yet; it runs the next time.\n"
 	for name, c := range map[string]struct {
 		checks []console.DoctorCheck
 		block  string
 		want   string // up to the notes
 	}{
-		"wal_level":            {[]console.DoctorCheck{fixOK, fixWal, fixSkip}, fixWalBlock, short + "  - wal_level is not logical\n"},
-		"wal_level, elsewhere": {[]console.DoctorCheck{fixWal}, fixPubBlock + "ALTER SYSTEM SET wal_level = 'logical'\"\n", short + "  - wal_level = logical" + may + "        " + fixWal.Detail + "\n        " + fixWal.Remediation + "\n"},
-		"publication":          {[]console.DoctorCheck{fixOK, fixNoPub, fixSkip, fixTip}, fixPubBlock, short + "  - the publication does not exist\n"},
+		"wal_level":            {[]console.DoctorCheck{fixOK, fixWal, fixSkip, fixSkip2, fixSkip2}, fixWalBlock, short + "  - wal_level is not logical\n\n  2 checks could not run yet; they run the next time.\n"},
+		"wal_level, elsewhere": {[]console.DoctorCheck{fixWal}, fixPubBlock + "ALTER SYSTEM SET wal_level = 'logical'\"\n", short + "  FAIL  wal_level = logical" + none + "        " + fixWal.Detail + "\n        " + fixWal.Remediation + "\n"},
+		"publication":          {[]console.DoctorCheck{fixOK, fixNoPub, fixSkip, fixSkip2, fixTip}, fixPubBlock, short + "  - the publication does not exist\n" + oneSkip},
 		"full":                 {[]console.DoctorCheck{fixOK, fixFull, fixRead}, fixFullBlock, short + "  - 2 tables are not at REPLICA IDENTITY FULL: a, b\n  - The role d cannot read s.a\n"},
 		"existing publication": {[]console.DoctorCheck{fixPub, fixTruncate, fixFull, fixDeferrable}, fixFullBlock, short +
 			"  - 2 tables are not at REPLICA IDENTITY FULL: a, b\n" +
-			"  - Publication coverage" + may + "        " + fixPub.Detail + "\n        Create or extend the publication.\n" +
+			"  FAIL  Publication coverage" + none + "        " + fixPub.Detail + "\n        Create or extend the publication.\n" +
 			"  warn  Publication publishes TRUNCATE\n        It does not.\n        Run this:\n          ALTER PUBLICATION \"p\" SET (publish = 'all');\n" +
-			"  - Primary keys are not deferrable" + may + "        1 table has a DEFERRABLE key\n        Make the key not deferrable.\n"},
-		"a statement the block lacks": {[]console.DoctorCheck{with(fixFull, "Run:\n\n  ALTER TABLE \"public\".\"z\" REPLICA IDENTITY FULL;\n")}, fixFullBlock, short + fullWhole +
+			"  FAIL  Primary keys are not deferrable" + none + "        1 table has a DEFERRABLE key\n        Make the key not deferrable.\n"},
+		"a statement the block lacks": {[]console.DoctorCheck{with(fixFull, "Run:\n\n  ALTER TABLE \"public\".\"z\" REPLICA IDENTITY FULL;\n")}, fixFullBlock, full(none) +
 			"        Run:\n          ALTER TABLE \"public\".\"z\" REPLICA IDENTITY FULL;\n"},
-		"half a statement": {[]console.DoctorCheck{with(fixFull, "  ALTER TABLE \"public\".\"a\"")}, fixFullBlock, short + fullWhole + "          ALTER TABLE \"public\".\"a\"\n"},
+		"half a statement": {[]console.DoctorCheck{with(fixFull, "  ALTER TABLE \"public\".\"a\"")}, fixFullBlock, full(none) + "          ALTER TABLE \"public\".\"a\"\n"},
 		"a list cut short": {[]console.DoctorCheck{with(fixFull, "  ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n\nThe same statement applies to the other 5 tables.\n")}, fixFullBlock,
-			short + fullWhole + "          ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n        The same statement applies to the other 5 tables.\n"},
+			full(may) + "          ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n        The same statement applies to the other 5 tables.\n"},
 		"a generated column": {[]console.DoctorCheck{with(fixFull, "  ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n\nOn PostgreSQL 18, z has one.")}, fixFullBlock,
-			short + fullWhole + "          ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n        On PostgreSQL 18, z has one.\n"},
+			full(some) + "          ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n        On PostgreSQL 18, z has one.\n"},
+		"one of two statements": {[]console.DoctorCheck{with(fixFull, "  ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n  ALTER TABLE \"public\".\"z\" REPLICA IDENTITY FULL;")}, fixFullBlock,
+			full(some) + "          ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;\n          ALTER TABLE \"public\".\"z\" REPLICA IDENTITY FULL;\n"},
+		"a generated column and no statement": {[]console.DoctorCheck{with(fixFull, "Run:\n\nOn PostgreSQL 18, z has one.")}, fixFullBlock, full(none) + "        Run:\n        On PostgreSQL 18, z has one.\n"},
+		// A name of the source moves no cursor and turns no text around.
+		"odd names": {[]console.DoctorCheck{
+			{Name: "Replica identity holds the primary key", Status: "fail", Detail: "column id\x1b[2J\r\u202e!$x left out\nhere", Remediation: "  ALTER TABLE \"public\".\"a\" REPLICA IDENTITY FULL;"},
+			{Name: "Primary keys are not deferrable", Status: "fail", Detail: "key id\x1b[2J", Remediation: "Drop id\x1b[2J\rx\nor not $y!"}}, fixFullBlock,
+			short + "  - column id?[2J??!$x left out here\n  FAIL  Primary keys are not deferrable" + none + "        key id?[2J\n        Drop id?[2J?x\n        or not $y!\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d, c2 := newFakeDaemon(t)
@@ -131,6 +143,22 @@ func TestServerAddPGNoFixBlock(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// An output that cannot be written: the error is left for Main to print.
+func TestServerAddPGFixBlockOutputFails(t *testing.T) {
+	d, c := newFakeDaemon(t)
+	d.on("POST /api/servers/check", 200, map[string]any{"ok": false, "name": "shop", "doctor": console.DoctorReport{Failed: 1, Checks: []console.DoctorCheck{fixNoPub}, FixBlock: fixPubBlock}})
+	for _, verbose := range []bool{false, true} {
+		err := runServerAdd(context.Background(), c, addInput{Host: "pg1", Port: "5432", User: "d", Password: "p", Flavor: console.FlavorPostgres, Database: "shop", Publication: "p"}, verbose, brokenOut{})
+		if !errors.Is(err, errNotAdded) || errors.As(err, new(saidError)) || !strings.Contains(err.Error(), "1 check failed") || !strings.Contains(err.Error(), "no space") {
+			t.Errorf("verbose %v: err = %v", verbose, err)
+		}
+	}
+}
+
+type brokenOut struct{}
+
+func (brokenOut) Write([]byte) (int, error) { return 0, errors.New("no space") }
 
 // The block and what comes after it go to one output, in order, and the
 // command still exits 1: over two, Docker can bring the second one's line
