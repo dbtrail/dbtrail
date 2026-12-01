@@ -1691,6 +1691,8 @@ waits when:
 - the snapshot before was already removed (Keep by count set to 1);
 - an earlier answer on the connection is newer than those tails, or the
   server's lag limit (`max_behind_source_seconds`) does not allow them;
+- it reads several tables (a join) whose tails over the snapshot before end at
+  different instants;
 - it reads `events`, or `BINTRAIL_SQL_FRESH_WAIT` is on.
 
 On a PostgreSQL server the first statement after a new snapshot waits for the
@@ -2131,8 +2133,16 @@ What this is and is not:
   `NOW()`, `UTC_TIMESTAMP()` and `FROM_UNIXTIME` of a whole number (no
   fraction). Anything else that returns a date and time (a `CAST`, a
   `TIMESTAMP '...'` literal, a column of a derived table or of a `WITH`, a
-  subquery) is answered by MySQL, and so is a `DATE` stepped by a day or
-  more, which MySQL returns as a `DATE`. This one is decided once the copy
+  subquery) is answered by MySQL, but one, and only in an expensive statement
+  sent as text in a session in UTC: a `FROM_UNIXTIME` that a derived
+  table, the only one in its `FROM`, gives a name
+  (`SELECT h FROM (SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(c) / 3600) * 3600)
+  AS h ...) t`), when its argument is `UNIX_TIMESTAMP` of a `DATE`, or of a
+  `DATETIME` or `TIMESTAMP` column declared without a fraction, as it is,
+  inside `FLOOR` or `CEIL` over a whole number up to 19999, or times one (from
+  20000 on, MySQL 9 puts a second at a bucket's edge in the next bucket and
+  MySQL 8 and MariaDB do not). A `DATE` stepped by a day or more, which
+  MySQL returns as a `DATE`, is MySQL's too. This one is decided once the copy
   has answered, since only then is it known which columns are dates and
   times: such a statement costs the copy's run as well. On a MariaDB 11.8
   or 12.3 source `FROM_UNIXTIME` is a `TIMESTAMP`, and the copy declares it

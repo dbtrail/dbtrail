@@ -306,6 +306,9 @@ type fromItem struct {
 	called  string
 	derived bool
 	ref     TableRef
+	// query is a derived table's, nil when its alias renames its columns,
+	// s(a, b).
+	query any
 }
 
 // fromItems flattens a FROM clause into its relations. named says one of its
@@ -337,7 +340,11 @@ func fromItems(from any) (items []fromItem, named, ok bool) {
 		}
 		return []fromItem{{called: called, ref: TableRef{Catalog: catalog, Schema: schema, Name: name}}}, false, true
 	case "SUBQUERY":
-		return []fromItem{{called: alias, derived: true}}, false, true
+		it := fromItem{called: alias, derived: true}
+		if renamed, isList := v["column_name_alias"].([]any); isList && len(renamed) == 0 {
+			it.query = v["subquery"]
+		}
+		return []fromItem{it}, false, true
 	}
 	return nil, false, false
 }
