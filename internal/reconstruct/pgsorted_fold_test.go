@@ -485,6 +485,9 @@ func TestPGFoldInKeyOrderOtherKeys(t *testing.T) {
 		{"text and bigint", mixed, [][]string{{"1", "10", "a"}, {"2", "-9223372036854775808", "b"}, {"3", "2", "a"}, {"4", "9223372036854775807", "B"}, {"5", "100", "a"}},
 			[]string{"B 9223372036854775807", "a 2", "a 10", "a 100", "b -9223372036854775808"}, `k || ' ' || "ID"`},
 		{"names that need quoting", odd, [][]string{{"b", "10"}, {"b", "9"}, {"a", "1"}}, []string{"a1", "b9", "b10"}, `"a""b" || "all"`},
+		// PostgreSQL gives no NULL in a key; a file that held one keeps its
+		// row, last.
+		{"a NULL in the key", text, [][]string{{foldNull, "1"}, {"b", "2"}, {"a", "3"}}, []string{"a", "b", "NULL"}, "coalesce(k, 'NULL')"},
 		{"one row", text, [][]string{{"x", "1"}}, []string{"x"}, "k"},
 		{"no rows", text, nil, nil, "k"},
 		{"no key", noKey, [][]string{{"z", "1"}, {"a", "2"}, {"m", "3"}}, []string{"z", "a", "m"}, "k"},

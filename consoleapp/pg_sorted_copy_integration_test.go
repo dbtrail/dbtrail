@@ -115,6 +115,16 @@ func pgSortedCopy(t *testing.T, on bool) {
 	exec1("CREATE TABLE " + sfEmpty + " (id int PRIMARY KEY, v text)")
 	exec1("CREATE TABLE " + sfOne + " (id int PRIMARY KEY, v text)")
 	exec1("INSERT INTO " + sfOne + " VALUES (1, 'only')")
+	// A primary key has no order of its own to keep: PostgreSQL refuses one
+	// declared DESC, and one made from an index that is.
+	for _, stmt := range []string{
+		"CREATE TABLE sf_desc (a int, PRIMARY KEY (a DESC))",
+		"CREATE TABLE sf_desc (a int NOT NULL); CREATE UNIQUE INDEX sf_desc_i ON sf_desc (a DESC); ALTER TABLE sf_desc ADD PRIMARY KEY USING INDEX sf_desc_i",
+	} {
+		if _, err := source.Exec(ctx, stmt).ReadAll(); err == nil {
+			t.Fatalf("PostgreSQL took %s", stmt)
+		}
+	}
 	for _, tbl := range []string{sfLine, sfText, sfEmpty, sfOne} {
 		exec1("ALTER TABLE " + tbl + " REPLICA IDENTITY FULL")
 	}
