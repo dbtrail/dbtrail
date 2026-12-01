@@ -137,7 +137,13 @@ column on PostgreSQL 18, a `DEFERRABLE` primary key, table inheritance, a
 partitioned table with no primary key or with an unlogged partition,
 one `--schemas` takes in part, and a name that cannot be pasted. Tables created
 later, unlogged ones and those of extensions are not in the publication. A
-logical slot of the database that does not use `pgoutput` gets a note. The fixes the checks print are unchanged.
+logical slot of the database that does not use `pgoutput` gets a note.
+
+With a block, the first answer of the command is short: what is missing, one
+line each, the notes, and the block. A finding the block is not known to do is
+printed whole, with its own fix, and so is a warning. `-v` prints every check
+and its fix. The command exits 1 and nothing is saved, and all of it, up to the
+last line, goes to standard output.
 
 `--flavor postgres` has to be said: the question
 DBTrail asks an address to learn what answers there is in MySQL's protocol.
