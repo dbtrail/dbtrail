@@ -104,9 +104,9 @@ func scheduleAfterRead(ctx context.Context, c *ctlClient, id string) (ctlSchedul
 	}
 }
 
-// sourceWord names the database a server copies, in its own family's word:
+// yourDatabase names the database a server copies, in its own family's word:
 // a PostgreSQL user never reads "MySQL".
-func sourceWord(flavor string) string {
+func yourDatabase(flavor string) string {
 	switch flavor {
 	case console.FlavorPostgres:
 		return "your PostgreSQL"
@@ -137,7 +137,7 @@ func orNoReason(s string) string {
 // scheduleDoneLine is the line `snapshot run` prints after a read that ended
 // well: how the copy is kept current from now on.
 func scheduleDoneLine(name, flavor string, st ctlScheduleState, err error) string {
-	db := sourceWord(flavor)
+	db := yourDatabase(flavor)
 	switch {
 	case errors.Is(err, errScheduleNotServed):
 		return "Whether it is updated by itself is on the " + console.PageSnapshots + " page."
