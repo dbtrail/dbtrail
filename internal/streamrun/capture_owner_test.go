@@ -48,4 +48,9 @@ func TestCaptureOwnerChangedMessage(t *testing.T) {
 			t.Errorf("%T is not ErrCaptureOwnerChanged", err)
 		}
 	}
+	// A single run during an index-server hang gets the busy error too: the
+	// message must not blame another run only.
+	if msg := (&ownerBusyError{err: errors.New("x")}).Error(); !strings.Contains(msg, "or the index database is not responding") {
+		t.Errorf("busy message %q does not say the index may not be responding", msg)
+	}
 }
