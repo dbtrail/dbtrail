@@ -1961,7 +1961,7 @@ func (s *session) noteIfFailed(st *preparedStatement) {
 // routeNote tells the host how a statement was answered.
 func (s *session) routeNote(stmt string, d routeDecision, took time.Duration, failed bool) {
 	s.noteLast(d, failed)
-	s.settleCostSide(stmt, d, failed)
+	s.settleCostSide(stmt, d, took, failed)
 	joinCheck := s.joinCheck
 	s.joinCheck = ""
 	oomRetry := s.oomRetry

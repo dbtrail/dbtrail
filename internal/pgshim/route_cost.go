@@ -519,20 +519,49 @@ func (p CostPolicy) toCopyBanded(pl pgPlan, last string) (bool, string) {
 	toCopy, why := p.toCopy(pl)
 	switch {
 	case last == RouteSource && toCopy:
-		over := p.CostThreshold > 0 && pl.cost >= banded(p.CostThreshold, costSideBand) ||
-			p.ScanRows > 0 && pl.maxSeqScanRows >= banded(float64(p.ScanRows), costSideBand)
-		if !over {
-			return false, why + ", within " + bandWords + " over it, and the source answered this statement shape last"
+		if !p.atLeast(pl, costSideBand) {
+			return false, why + ", within " + bandWords + " over it, and this statement shape was last kept on the source"
 		}
 	case last == RouteCopy && !toCopy:
-		over := p.CostThreshold > 0 && pl.cost >= banded(p.CostThreshold, -costSideBand) ||
-			p.ScanRows > 0 && pl.maxSeqScanRows >= banded(float64(p.ScanRows), -costSideBand)
-		if over {
+		if p.atLeast(pl, -costSideBand) {
 			return true, why + ", within " + bandWords + " under it, and the copy answered this statement shape last"
 		}
 	}
 	return toCopy, why
 }
+
+// atLeast reports whether the plan meets a threshold moved by pct percent,
+// by either rule that is on.
+func (p CostPolicy) atLeast(pl pgPlan, pct int) bool {
+	return p.CostThreshold > 0 && pl.cost >= banded(p.CostThreshold, pct) ||
+		p.ScanRows > 0 && pl.maxSeqScanRows >= banded(float64(p.ScanRows), pct)
+}
+
+// A plan the copy is chosen for within the band can still be one the copy
+// answers far slower than the source (#3045): measured on a 10-million-row
+// table under 400 writes a second, a lookup by a column with no index whose
+// estimate sat 1 to 9 % over the threshold took the copy 14.7 to 18.4 s an
+// answer, and 50 clients got 4.8 to 5.3 answers a second from it, against
+// 11.2 to 13.1 when the source answered the same lookup. Such a shape is
+// kept on the source once the copy took longer than costCopySlow for it: it
+// is remembered as the source's, and the band holds it there for as long as
+// its plan stays under the band's top. A plan past the band's top is the
+// copy's by its plan alone, slow or not: the cheapest report measured costs
+// about twice the threshold, and it must never land on the source for the
+// copy's time. Nothing else forgets it: the side moves again when the plan
+// leaves the band, when an answer of the copy for the shape (one already
+// running there) comes back in time, or when the port restarts.
+//
+// The time is the one the client waited for the statement, from when the
+// port read it: the plan asked of the source, the wait for one of the
+// copy's workers and for its position, and the run. For a simple query it
+// stops before the rows are written to the client; for a prepared statement
+// it stops after its Execute is answered, rows included.
+
+// costCopySlow is how long the copy may take to answer a statement whose
+// plan was within the band before the shape is kept on the source. The
+// measured lookup took 14.7 to 18.4 s there.
+var costCopySlow = 5 * time.Second
 
 // banded is threshold moved by pct percent, exact for whole thresholds.
 func banded(threshold float64, pct int) float64 { return threshold * float64(100+pct) / 100 }
@@ -565,7 +594,7 @@ func (s *session) bandedToCopy(pol CostPolicy, pl pgPlan, text string, generic b
 		// Noted once the copy answered it (settleCostSide): a statement the
 		// copy then does not answer (a table capture did not keep whole, a
 		// busy copy, a refusal) did not go there by its plan.
-		s.pendingSide = &pendingCostSide{sides: sides, text: text, key: key, last: last, why: why}
+		s.pendingSide = &pendingCostSide{sides: sides, text: text, key: key, last: last, why: why, near: !pol.atLeast(pl, costSideBand)}
 		return true, why
 	}
 	s.pendingSide = nil
@@ -582,18 +611,33 @@ type pendingCostSide struct {
 	sides           *CostSides
 	text, key, last string
 	why             string
+	// near: the plan was under the band's top, where the copy's time for
+	// the shape may keep it on the source (costCopySlow).
+	near bool
 }
 
-// settleCostSide is told which side answered stmt: the shape is remembered
-// as the copy's only if the copy gave it its answer. Anything else leaves
-// what was remembered as it was.
-func (s *session) settleCostSide(stmt string, d routeDecision, failed bool) {
+// settleCostSide is told which side answered stmt, and how long it took: the
+// shape is remembered as the copy's only if the copy gave it its answer, and
+// as the source's instead when its plan was within the band and the copy
+// took longer than costCopySlow. Anything else leaves what was remembered
+// as it was.
+//
+// The server's sides are shared by its connections under CostSides.mu, and
+// the last answer settled wins: of two statements of one shape on the copy
+// at once, one slow and one in time, the one that finishes last decides.
+func (s *session) settleCostSide(stmt string, d routeDecision, took time.Duration, failed bool) {
 	p := s.pendingSide
 	if p == nil || p.text != stmt {
 		return
 	}
 	s.pendingSide = nil
 	if failed || d.side != RouteCopy || d.reason != ReasonAnswersTheSame {
+		return
+	}
+	if p.near && took > costCopySlow {
+		s.logger.Info("pgshim: a statement shape near the threshold was slow on the copy; the source answers it while its plan stays under the band's top",
+			"took", took.Round(time.Millisecond), "slow", costCopySlow, "plan", p.why)
+		p.sides.note(p.key, RouteSource)
 		return
 	}
 	if p.last != "" && p.last != RouteCopy {
