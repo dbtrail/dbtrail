@@ -228,7 +228,9 @@ func TestHeavyMemory_expires(t *testing.T) {
 // rows is always explained, and so is another database or another policy.
 func TestHeavyMemory_whatIsNotShared(t *testing.T) {
 	t.Run("a LIMIT of a few rows", func(t *testing.T) {
-		src, newFw := startPlanSource(t, heavyPlan)
+		// A plan that reads only its result: the copy's verdict carries an
+		// estimate of the rows.
+		src, newFw := startPlanSource(t, `{"query_block": {"cost_info": {"query_cost": "758990.00"}, "table": {"table_name": "t", "access_type": "ALL", "rows_examined_per_scan": 30000000, "filtered": 100}}}`)
 		mem := NewHeavyMemory()
 		// LIMIT 5000 is not a few rows: explained and remembered.
 		first := mustDecide(t, newFw(DefaultPolicy(), mem), "SELECT a FROM t WHERE b > 5 LIMIT 5000")
