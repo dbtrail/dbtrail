@@ -1,9 +1,4 @@
-	// The steps end on the heavy query, as the start page's do: no step
-	// after it, and none of the earlier story's undo step.
-	if i, j := strings.Index(r.out, "Then send heavy queries"), strings.LastIndex(r.out, "\n  3  "); j < 0 || i < j {
-		t.Errorf("the heavy query does not come after the steps:\n%s", r.out)
-	}
-	for _, gone := range []string{oldPromise, "  5  ", "  6  ", package installer
+package installer
 
 import (
 	"os"
