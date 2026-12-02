@@ -780,6 +780,33 @@ func forwardRefusedOnce(id, reason string) bool {
 	return !loaded || prev.(string) != reason
 }
 
+// heavyMemories is each server's readrouter.HeavyMemory, with the
+// routed-connection generation it was made for (FlashbackTarget.ForwardGen).
+var (
+	heavyMemoriesMu sync.Mutex
+	heavyMemories   = map[string]heavyMemoryGen{}
+)
+
+type heavyMemoryGen struct {
+	gen uint64
+	mem *readrouter.HeavyMemory
+}
+
+// heavyMemoryFor is the server's memory of the shapes its plan sent to the
+// copy. A new generation (the server's connections dropped: its account
+// changed, or it was deleted and added again, maybe over another source)
+// starts an empty one.
+func heavyMemoryFor(id string, gen uint64) *readrouter.HeavyMemory {
+	heavyMemoriesMu.Lock()
+	defer heavyMemoriesMu.Unlock()
+	if m, ok := heavyMemories[id]; ok && m.gen == gen {
+		return m.mem
+	}
+	m := heavyMemoryGen{gen: gen, mem: readrouter.NewHeavyMemory()}
+	heavyMemories[id] = m
+	return m.mem
+}
+
 // bindReadRouterWhy is bindReadRouter with, when routing is on and the
 // server cannot route, the reason the Connect page is given.
 func bindReadRouterWhy(h *shim.Handler, srv *console.Server, tgt console.FlashbackTarget, user string, cfg flashbackConfig, logger *slog.Logger) (bound *readrouter.Forwarder, unavailable string) {
@@ -845,6 +872,10 @@ func bindReadRouterWhy(h *shim.Handler, srv *console.Server, tgt console.Flashba
 			// log says why (a second connection refused, a load balancer
 			// in front of the source, a KILL that failed).
 			fw.StopOnSource = true
+			// The shapes the plan sent to the copy are remembered across
+			// this server's connections, so a report run again does not pay
+			// its EXPLAIN on the source each time (#3378).
+			fw.Heavy = heavyMemoryFor(tgt.ID, tgt.ForwardGen)
 			fw.OnStopFailed = func(why error) {
 				logger.Warn("Engine Routing: a statement past the query deadline could not be stopped on the source; this client connection is lost",
 					"server", user, "host", host, "why", why)
