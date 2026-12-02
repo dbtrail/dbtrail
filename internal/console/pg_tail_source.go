@@ -239,6 +239,87 @@ type pgCut struct {
 // source, else 0, and when its rows were last read.
 func (c pgCut) readPoint() (uint64, time.Time) { return reconstruct.PGReadPoint(c.md) }
 
+// noKey reports whether the table of c's file has no primary key, by
+// whichever is newer (pg_nokey_shapes.go, pgShapeNewer): the key its footer
+// records, as its rows' last read found it, or the newest shape capture
+// recorded of it (shape, ok). A key dropped after the file was read is told
+// by the shape; a key added and read again since a shape with none was
+// recorded, by the footer. A footer that says nothing of the key (no shape
+// recorded, or written before keys were) leaves it to the shape, and with
+// neither the table is not taken for one with no key.
+func (c pgCut) noKey(shape metadata.PGRelationSchema, ok bool) bool {
+	noKey, known := false, false
+	if c.footer {
+		noKey, known = pgFooterNoKey(c.md)
+	}
+	if ok && (!known || pgShapeNewer(shape, c.md)) {
+		for _, col := range shape.Columns {
+			if col.IsPK {
+				return false
+			}
+		}
+		return true
+	}
+	return known && noKey
+}
+
+// pgShapeNewer reports whether shape was recorded after the rows of the file
+// whose footer is md were read. At or below the file's LSN it was not. Past
+// it is not enough: a full read's LSN is the floor its changes are laid
+// from, which can be well before what it read (two full reads of an idle
+// table record the same one). So when both are dated, by the source's own
+// clock (the read's now(), the shape's commit), a shape committed before the
+// read is not newer. The read's time is written to the second, so a shape
+// committed in that same second, before the read, is taken for newer: the
+// table is then told as one with no key a second longer, never the reverse.
+func pgShapeNewer(shape metadata.PGRelationSchema, md baseline.DumpMetadata) bool {
+	if shape.SeenLSN <= md.LSN {
+		return false
+	}
+	if read := baseline.SourceReadOf(md); read.Known() && !shape.SeenAt.IsZero() {
+		return !shape.SeenAt.Before(read.At)
+	}
+	return true
+}
+
+// fullReadAt is when the rows c's view reads were read from the source,
+// when they are one full read alone: its file is that read and no table
+// delta of an update is beside it (the cut starts at the file's own floor).
+// Zero otherwise: a file an update laid changes over, or one with a delta
+// beside it, holds rows newer than its last full read.
+func (c pgCut) fullReadAt() time.Time {
+	if sr := baseline.SourceReadOf(c.md); c.footer && c.refusal == "" && c.floor == c.md.LSN && sr.Known() && sr.Folds == 0 {
+		return sr.At
+	}
+	return time.Time{}
+}
+
+// pgFooterNoKey is what md, the footer of a PostgreSQL table's file, says of
+// the table's key when its rows were read: noKey when it records none, known
+// false when it does not say (no shape recorded, or a footer written before
+// keys were: a column with no ordinal, read in the same query).
+func pgFooterNoKey(md baseline.DumpMetadata) (noKey, known bool) {
+	if md.PGRelation == "" {
+		return false, false
+	}
+	// A key is written as "primary_key": and left out when there is none,
+	// and only by a footer that records keys, so the footer of a table with
+	// one is not parsed for each statement.
+	if strings.Contains(md.PGRelation, `"primary_key":`) {
+		return false, true
+	}
+	rel, ok, err := baseline.ParsePGRelation(md.PGRelation)
+	if err != nil || !ok {
+		return false, false
+	}
+	for _, col := range rel.Columns {
+		if col.Ordinal <= 0 {
+			return false, false
+		}
+	}
+	return len(rel.PrimaryKey) == 0, true
+}
+
 // cut reads t's cut. The snapshot's time is its folder's, not the file's: a
 // file carried forward was written by an earlier run.
 func (x *pgTailSource) cut(t views.BaselineTable) pgCut {

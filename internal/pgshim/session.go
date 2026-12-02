@@ -135,6 +135,10 @@ type session struct {
 	// (handleSimpleQuery, runPortal): freshRefusals sends a light one to the
 	// source only when it was sent to the copy as answers_the_same.
 	copyReason string
+	// notCapturedToldAll: every table the statement being run reads was
+	// named in a notice of tellNotCaptured, so the copy's note of the same
+	// (OlderTailsNotReady) is not sent too. Set for that statement alone.
+	notCapturedToldAll bool
 	// heavyOlder is the kind of older data the copy answered the statement
 	// being run with because it is heavy (freshRefusals), for its RouteNote;
 	// "" when none.

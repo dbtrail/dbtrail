@@ -64,7 +64,7 @@ const (
 	ReasonCheapPlan         = "cheap_plan"          // the source's plan is below both thresholds (route_cost.go)
 	ReasonExplainFailed     = "explain_failed"      // the source's plan could not be had: EXPLAIN did not run, or was not asked
 	ReasonCopyTooOld        = "copy_too_old"        // the copy's answer was older than one the source already gave this connection
-	ReasonTableNotCaptured  = "table_not_captured"  // it reads a table whose capture lost or dropped changes since its snapshot (not_captured.go)
+	ReasonTableNotCaptured  = "table_not_captured"  // it reads a table whose capture lost or dropped changes since its snapshot, or one with no primary key (not_captured.go)
 	ReasonCopyShapeDiffers  = "copy_shape_differs"  // it reads a table whose columns on the source are not its snapshot's: an ALTER TABLE since (shape_3251.go)
 	ReasonCaptureStateStale = "capture_state_stale" // capture has not saved its state for longer than its bound while the source wrote past it (capture_stale_3202.go)
 	ReasonResultOverRowCap  = "result_over_row_cap" // an expensive plan whose result is estimated over the copy's row cap: not tried on the copy (route_cost.go)

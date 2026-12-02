@@ -131,6 +131,10 @@ type Binding struct {
 	// copy's answer says it holds (console.PGOlderKind), "" for none: a
 	// heavy statement answered with older data is counted under it in the
 	// port's status (RouteNote.HeavyOlder, #3116).
+	//
+	// Its kind OlderTailsNotReady, a note of an answer read without its
+	// tables' newest changes, is not sent when every table the statement
+	// reads was told of already (not_captured.go): one reason per table.
 	OlderKind func(note string) string
 	// CopyWait, when set, waits within ctx until the copy holds every commit
 	// of the source before lsn, a WAL position, and says whether it does, or
@@ -138,7 +142,8 @@ type Binding struct {
 	CopyWait func(ctx context.Context, lsn uint64) (CopyWaitOutcome, string)
 	// NotCaptured, when set, lists the copy's tables whose capture lost or
 	// dropped changes since their snapshot's rows were read from the source,
-	// asked before a statement runs on the copy (not_captured.go). On a
+	// or that have no primary key (TableNotCaptured.NoKey), asked before a
+	// statement runs on the copy (not_captured.go). On a
 	// connection that can fall back, a statement that reads one is answered
 	// by the source (ReasonTableNotCaptured); an error sends it there too.
 	// Where nothing can go to the source the copy answers, with a NOTICE that
@@ -172,6 +177,11 @@ type Binding struct {
 	Status func(ctx context.Context, last LastAnswer) [][2]string
 }
 
+// OlderTailsNotReady is the kind Binding.OlderKind gives a note of an answer
+// read without the newest changes of a table it reads (fresh mode); the
+// host's own name for it (console.PGOlderTailsNotReady) is the same.
+const OlderTailsNotReady = "tails_not_ready"
+
 // TableNotCaptured is a table of the copy whose capture lost or dropped
 // changes since its snapshot's rows were read (Binding.NotCaptured): Schema
 // and Name as the copy's catalog writes them, Why in words.
@@ -180,6 +190,10 @@ type TableNotCaptured struct {
 	// SnapshotRead is when the rows of its snapshot were read from the
 	// source, for the notice; zero when not known.
 	SnapshotRead time.Time
+	// NoKey: the table has no primary key, so its captured changes cannot be
+	// laid over its rows and the copy holds it as of its last full read; Why
+	// says so. Not a loss of capture.
+	NoKey bool
 }
 
 // CopyWaitOutcome is what Binding.CopyWait found.
@@ -448,6 +462,7 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 	// to send once the copy's answer is the client's (commitShapeNote).
 	s.dropShapeNote()
 	s.joinCheck, s.oomRetry, s.writtenOrder, s.captureState = "", "", "", ""
+	s.notCapturedToldAll = false
 	// A session time zone the copy could not be asked about when it was set
 	// is asked about now (settings.go), before the statement's own context:
 	// the question has its own, and the statement's must stay the one a
@@ -640,7 +655,14 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 				logEveryMinute(s.logger, "heavy_older_on_copy", "pgshim: a heavy statement was answered by the copy with older data, where a light one would go to the source (said once a minute)", "kind", kind, "note", res.Note)
 			}
 		}
-		s.notice(res.Note)
+		// Every table the statement reads was named in a notice that says
+		// the copy holds it as of an earlier read (tellNotCaptured): the
+		// copy's note that it read them without their newest changes says
+		// nothing more. One reason per table.
+		told := s.notCapturedToldAll && s.bound.OlderKind != nil && s.bound.OlderKind(res.Note) == OlderTailsNotReady
+		if !told {
+			s.notice(res.Note)
+		}
 	}
 	s.recordFree(qstr, res)
 	return cols, types, rows, "SELECT " + strconv.Itoa(len(rows)), nil
