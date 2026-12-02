@@ -1518,8 +1518,13 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			}
 			if missing == "" && tails != nil && pgPortStatement(ctx) {
 				// The PostgreSQL port's statement read without tails for
-				// no reason a client is told (#3116): one now.
-				missing = pgTailsUnsaid(tailsKnown, tailTables, readTables, allTailed, statement)
+				// no reason a client is told (#3116): one now. With no
+				// change captured yet, the reason says so (#3421).
+				var holds func(context.Context) (bool, error)
+				if src, ok := tails.src.(*pgTailSource); ok {
+					holds = func(c context.Context) (bool, error) { return indexHoldsChange(c, src.b.db) }
+				}
+				missing = pgTailsUnsaidReason(ctx, holds, tailsKnown, tailTables, readTables, allTailed, statement)
 			}
 			if missing != "" {
 				if ctx.Err() != nil {
