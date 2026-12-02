@@ -17,7 +17,7 @@ import (
 func TestSettleCostSide_3045_copySlow(t *testing.T) {
 	const q = "SELECT n FROM near WHERE k = 1"
 	answered := routeDecision{RouteCopy, ReasonAnswersTheSame}
-	slow, fast := 20*time.Second, time.Second
+	slow, fast := 20*time.Second, 2*time.Second
 	for _, tc := range []struct {
 		name   string
 		pl     pgPlan
@@ -31,8 +31,9 @@ func TestSettleCostSide_3045_copySlow(t *testing.T) {
 		{"just over the threshold, slow", pgPlan{cost: 50000}, answered, slow, false, RouteSource},
 		{"just under the band's top, slow", pgPlan{cost: 54999}, answered, slow, false, RouteSource},
 		{"near and in time", pgPlan{cost: 52000}, answered, fast, false, RouteCopy},
-		{"near, exactly at the slow mark", pgPlan{cost: 52000}, answered, 5 * time.Second, false, RouteCopy},
-		{"near, just past the slow mark", pgPlan{cost: 52000}, answered, 5*time.Second + time.Millisecond, false, RouteSource},
+		{"near, exactly at the slow mark", pgPlan{cost: 52000}, answered, 10 * time.Second, false, RouteCopy},
+		{"near, just past the slow mark", pgPlan{cost: 52000}, answered, 10*time.Second + time.Millisecond, false, RouteSource},
+		{"near, the slowest where the copy was the better side", pgPlan{cost: 52000}, answered, 7300 * time.Millisecond, false, RouteCopy},
 		{"at the band's top, slow", pgPlan{cost: 55000}, answered, slow, false, RouteCopy},
 		{"a report, slow", pgPlan{cost: 98367}, answered, slow, false, RouteCopy},
 		{"near and slow, but failed", pgPlan{cost: 52000}, answered, slow, true, ""},
@@ -171,5 +172,61 @@ func TestRouteByCost_3045_slowCopyConcurrent(t *testing.T) {
 	defer conn.Close(ctx)
 	if got := costSimple(ctx, conn, l, "SELECT n FROM near WHERE k = 1"); got.side != RouteSource {
 		t.Errorf("after slow answers of the copy: %+v, want the source", got)
+	}
+}
+
+// Statements of one shape decided for the copy together: the slow one is
+// settled first, then the ones in time that were already running there.
+// The shape stays on the source, and that is said once, however many slow
+// answers come back.
+func TestSettleCostSide_3045_slowThenInTime(t *testing.T) {
+	sides := &CostSides{}
+	var logs strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	pol := DefaultCostPolicy()
+	const q = "SELECT n FROM near WHERE k = 1"
+	answered := routeDecision{RouteCopy, ReasonAnswersTheSame}
+	conns := make([]*session, 6)
+	for i := range conns {
+		conns[i] = &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: logger}
+		if got, why := conns[i].bandedToCopy(pol, pgPlan{cost: 52000}, q, false); !got {
+			t.Fatalf("connection %d went to the source: %s", i, why)
+		}
+	}
+	conns[0].settleCostSide(q, answered, 20*time.Second, false)
+	conns[1].settleCostSide(q, answered, 30*time.Second, false)
+	for _, s := range conns[2:] {
+		s.settleCostSide(q, answered, time.Second, false)
+	}
+	if got := sides.last(conns[0].costVerdictKey(q)); got != RouteSource {
+		t.Errorf("after a slow answer and %d in time: remembered on %q, want the source", len(conns)-2, got)
+	}
+	if n := strings.Count(logs.String(), "slow on the copy"); n != 1 {
+		t.Errorf("said %d times that the shape was slow on the copy, want once:\n%s", n, logs.String())
+	}
+	// An answer in time still notes the copy when nothing moved the side.
+	s := &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: logger}
+	const other = "SELECT m FROM other WHERE k = 1"
+	s.bandedToCopy(pol, pgPlan{cost: 52000}, other, false)
+	s.settleCostSide(other, answered, time.Second, false)
+	if got := sides.last(s.costVerdictKey(other)); got != RouteCopy {
+		t.Errorf("an answer in time was not noted: %q", got)
+	}
+}
+
+func TestCostSides_noteIf(t *testing.T) {
+	var c CostSides
+	if !c.noteIf("k", "", RouteCopy) || c.last("k") != RouteCopy {
+		t.Fatal("a new key was not noted")
+	}
+	if c.noteIf("k", "", RouteSource) || c.last("k") != RouteCopy {
+		t.Error("noted over a side that had moved")
+	}
+	if was := c.note("k", RouteSource); was != RouteCopy {
+		t.Errorf("note replaced %q, want the copy", was)
+	}
+	var nilSides *CostSides
+	if nilSides.noteIf("k", "", RouteCopy) {
+		t.Error("nil noted")
 	}
 }
