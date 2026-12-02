@@ -3439,6 +3439,77 @@ alone. `SHOW ROUTER STATUS` says so on its first line, the router's status
 document marks that server `cannot_route`, and the metric has no series for
 it.
 
+#### A heavy report runs on MySQL instead of the copy
+The router sends a `SELECT` to the copy when MySQL's own plan says it is
+expensive: a `query_cost` of at least `--route-cost-threshold` (10,000 by
+default; step 5 above). That cost is an estimate, and MySQL builds it from
+the statistics InnoDB keeps for each index, which it gets by reading a sample
+of the index's pages: 20 pages by default
+(`innodb_stats_persistent_sample_pages`). On a large table whose values are
+spread unevenly, 20 pages can be far off. A report that reads millions of
+rows is then planned as a cheap one, counted as `cheap_plan`, and MySQL
+answers it, as slowly as it would without DBTrail.
+
+An example, measured on a TPC-C schema with 100 warehouses (30 million rows
+in `order_line`) on MySQL 9.7. Read with 20 pages, InnoDB estimated 154,192
+distinct `(ol_w_id, ol_d_id)` pairs in `order_line`'s primary key, where
+there are 1,000. A best-sellers report over 10 warehouses was planned at
+about 192 order lines per district instead of about 30,000, with a cost of
+4,227, so MySQL ran it: 1.5 to 8.4 seconds. Read with 2,000 pages, the estimate
+is 995 pairs, the cost 652,447, and the copy answers it.
+
+**How to see it.**
+
+- `SHOW ROUTER STATUS`, on a connection to the port, has a row
+  `reason_cheap_plan`: the statements MySQL answered because their plan was
+  cheap.
+- Ask your MySQL for the report's plan and read `query_cost`. Under 10,000
+  (or your `--route-cost-threshold`), the router leaves it on MySQL:
+
+  ```sql
+  SET SESSION explain_json_format_version = 1;  -- MySQL 9.x only
+  EXPLAIN FORMAT=JSON SELECT ...;
+  ```
+
+- Compare InnoDB's estimate with the real number. `n_diff_pfx02` is its
+  estimate of the distinct values of the first two columns of the key, and
+  `sample_size` the pages it read for it:
+
+  ```sql
+  SELECT stat_name, stat_value, sample_size
+  FROM   mysql.innodb_index_stats
+  WHERE  database_name = 'tpcc' AND table_name = 'order_line'
+         AND index_name = 'PRIMARY';
+  SELECT COUNT(DISTINCT ol_w_id, ol_d_id) FROM tpcc.order_line;
+  ```
+
+**The fix: have InnoDB read more pages of that table.**
+
+```sql
+ALTER TABLE order_line STATS_SAMPLE_PAGES = 2000;
+ANALYZE TABLE order_line;
+```
+
+- The number stays with the table, so InnoDB's automatic recalculation of
+  the statistics (after about a tenth of the rows change) uses it too.
+- In the example, 200 pages were not enough (153,421 pairs); 2,000 were.
+- It costs time: `ANALYZE TABLE` reads that many pages of each index of the
+  table. On the 30 million rows above it took about half a second, against
+  0.06 seconds with 20 pages.
+- To go back: `ALTER TABLE order_line STATS_SAMPLE_PAGES = DEFAULT;`
+- These statements work as written on MySQL 8.0, 8.4 and 9.7 and on MariaDB
+  10.11 and 11.4. On MariaDB the router reads the rows the plan expects, not
+  its cost (step 5).
+
+Or lower `--route-cost-threshold` (`BINTRAIL_CONSOLE_ROUTE_COST_THRESHOLD`):
+more statements of every server then go to the copy.
+
+**For one report, right away:** connect as `<server>@copy`. The copy answers
+everything on that connection, and the router asks MySQL nothing
+([The router](#the-router-the-process-that-serves-the-port)). Nothing is
+translated there: a report written in plain SQL, as this one is, runs as
+it is.
+
 #### Finding where the copy answers differently: `sql-compare`
 Before turning routing on for a workload, play that workload through both
 sides and read the differences:
