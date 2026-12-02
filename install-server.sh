@@ -820,12 +820,13 @@ next_steps() {
     if [ "$FOR" = postgres ]; then
       say "Services: $services, dbtrail-history (the history store, on port $hsport)."
     else
-      say "Services: $services, and dbtrail-history: the history store,"
+      say "Services: $services, and dbtrail-history, the history store:"
       say "a MySQL $(sed -n 's/^version=//p' "$HS_STATE") of its own, on port $hsport, apart from any MySQL this machine runs."
     fi
-    say "History: $HS_DATA, its passwords in $HS_ETC and $ENVF (root only). Back them up together."
+    say "History: $HS_DATA. Its passwords are in $HS_ETC and"
+    say "$ENVF, root only: back them up together."
   fi
-  say "Is it running: ${CYN}sudo systemctl status bintrail-console${RST} · upgrade: run this installer again."
+  say "Is it running: ${CYN}sudo systemctl status bintrail-console${RST}"
   say "Remove it, or keep the history on a server of your own: $DOCS"
   if [ "$FOR" = postgres ]; then
     say "Stop, upgrade, back it up: ${B}${START_PG}#day-to-day${RST}"
