@@ -377,11 +377,11 @@ func TestDbtrailCLI_followsLinksToItsFolder(t *testing.T) {
 	}
 }
 
-// The installer leaves the command beside docker-compose.yml, runnable, links
-// it into a folder of the PATH so the end text's commands say just dbtrail,
-// and its end text shows the steps as commands. When the command cannot be
-// downloaded the install still succeeds and says so, and the end text does
-// not show commands that are not there.
+// The installer leaves the command beside docker-compose.yml, runnable, and
+// its end text shows the steps as commands with its full path, then the line
+// that links it by hand (the installer never links it itself). When the
+// command cannot be downloaded the install still succeeds and says so, and
+// the end text does not show commands that are not there.
 func TestInstaller_leavesTheDbtrailCommand(t *testing.T) {
 	r := install(t)
 	if r.failed {
@@ -400,31 +400,16 @@ func TestInstaller_leavesTheDbtrailCommand(t *testing.T) {
 		t.Error("the download's temporary file was left behind")
 	}
 	for _, s := range []string{
-		"\n       dbtrail server add --help\n",
-		"\n       dbtrail server add -h <host> -u dbtrail -p\n",
-		"\n       dbtrail snapshot run <name>\n",
+		"\n       " + r.dir + "/dbtrail server add --help\n",
+		"\n       " + r.dir + "/dbtrail server add -h <host> -u dbtrail -p\n",
+		"\n       " + r.dir + "/dbtrail snapshot run <name>\n",
 		"prints the mysql line to use",
-		"(again: dbtrail port status)",
-		"Linked " + filepath.Join(r.localBin(), "dbtrail") + " to this installation, so the commands say just dbtrail.",
+		"(again: " + r.dir + "/dbtrail port status)",
+		"To type just dbtrail, link it once: sudo ln -s \"" + r.dir + "/dbtrail\" /usr/local/bin/dbtrail\n",
 	} {
 		if !strings.Contains(r.out, s) {
 			t.Errorf("the end text lacks %q:\n%s", s, r.out)
 		}
-	}
-	linkPointsHere(t, r)
-}
-
-// linkPointsHere checks the link in the PATH folder runs the stack's dbtrail.
-func linkPointsHere(t *testing.T, r run) {
-	t.Helper()
-	to, err := os.Readlink(filepath.Join(r.localBin(), "dbtrail"))
-	if err != nil {
-		t.Fatalf("no link to dbtrail in the PATH folder: %v\n%s", err, r.out)
-	}
-	a, _ := filepath.EvalSymlinks(to)
-	b, _ := filepath.EvalSymlinks(filepath.Join(r.dir, "dbtrail"))
-	if a == "" || a != b {
-		t.Errorf("the link points at %q, want the stack's dbtrail %q", to, b)
 	}
 }
 
@@ -445,7 +430,7 @@ func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.
 				t.Fatalf("install failed:\n%s", r.out)
 			}
 			for _, s := range []string{
-				"Create DBTrail's user (shows the SQL to run on your MySQL with that login):\n       dbtrail server add --help\n",
+				"Create DBTrail's user (shows the SQL to run on your MySQL with that login):\n       " + r.dir + "/dbtrail server add --help\n",
 				"Keep the password it prints: it is shown only once.",
 				"MySQL on this machine? Use -h host.docker.internal (it must listen beyond 127.0.0.1).",
 				"Browser: http://127.0.0.1:" + port + " · remote machine: ssh -L " + port + ":127.0.0.1:" + port + " <user>@<this machine>\n",
@@ -519,13 +504,10 @@ func TestInstaller_withoutTheDbtrailCommandStillInstalls(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.dir, "dbtrail")); err == nil {
 		t.Error("a dbtrail file exists though its download failed")
 	}
-	if _, err := os.Lstat(filepath.Join(r.localBin(), "dbtrail")); err == nil {
-		t.Error("a link to a dbtrail that is not there was made")
-	}
 	if !strings.Contains(r.out, "could not download the dbtrail command") {
 		t.Errorf("the failed download is not said:\n%s", r.out)
 	}
-	if strings.Contains(r.out, "dbtrail server add") || strings.Contains(r.out, "ln -s") || strings.Contains(r.out, "Linked ") {
+	if strings.Contains(r.out, "dbtrail server add") || strings.Contains(r.out, "ln -s") {
 		t.Errorf("the end text shows commands that are not there:\n%s", r.out)
 	}
 	if strings.Contains(r.out, "Browser: ") || !strings.Contains(r.out, "1  Sign in: open http://127.0.0.1:8090") {
@@ -539,125 +521,17 @@ func TestInstaller_withoutTheDbtrailCommandStillInstalls(t *testing.T) {
 	}
 }
 
-// The link that makes a bare dbtrail work is made only where nothing is in
-// the way: a dbtrail already on the PATH or in the folder (a file, a link,
-// a broken link) may be another installation, so it is never replaced and no
-// link is put in front of it. Then the commands carry this file's full path,
-// quoted when it has a space.
-func TestInstaller_theDbtrailLink(t *testing.T) {
-	other := "#!/bin/sh\necho other\n"
-	for _, tc := range []struct {
-		name string
-		prep func(t *testing.T, dir string)
-		env  []string
-		// says: a line of the end text; bare: the commands say just dbtrail;
-		// link: what the PATH folder's dbtrail must be after the run
-		// ("here", "none", "other file", "broken").
-		says string
-		bare bool
-		link string
-	}{
-		{name: "nothing in the way", says: "Linked ", bare: true, link: "here"},
-		{name: "a re-run, already linked here", prep: func(t *testing.T, dir string) {
-			mkLocalBin(t, dir)
-			if err := os.Symlink(filepath.Join(dir, "dbtrail"), filepath.Join(filepath.Dir(dir), "localbin", "dbtrail")); err != nil {
-				t.Fatal(err)
-			}
-		}, bare: true, link: "here"},
-		{name: "another file in the folder", prep: func(t *testing.T, dir string) {
-			mkLocalBin(t, dir)
-			if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "localbin", "dbtrail"), []byte(other), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}, says: "Another dbtrail is already at ", link: "other file"},
-		{name: "a broken link in the folder", prep: func(t *testing.T, dir string) {
-			mkLocalBin(t, dir)
-			if err := os.Symlink("/nonexistent/dbtrail", filepath.Join(filepath.Dir(dir), "localbin", "dbtrail")); err != nil {
-				t.Fatal(err)
-			}
-		}, says: "/dbtrail already exists and was left alone, so the commands use the full path.", link: "broken"},
-		{name: "another dbtrail elsewhere on the PATH", prep: func(t *testing.T, dir string) {
-			if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "bin", "dbtrail"), []byte(other), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}, says: "Another dbtrail is already at ", link: "none"},
-		{name: "a folder that is not there", env: []string{"DBTRAIL_BIN_DIR=/nonexistent/bin"},
-			says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
-		// Someone else could change what the link runs: no link.
-		{name: "a group-writable folder above the stack", prep: func(t *testing.T, dir string) {
-			chmod(t, filepath.Dir(dir), 0o775)
-		}, says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
-		{name: "a stack folder others can write", prep: func(t *testing.T, dir string) {
-			chmod(t, dir, 0o757)
-		}, says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
-		{name: "a folder of another user above the stack", prep: func(t *testing.T, dir string) {
-			if os.Geteuid() != 0 {
-				t.Skip("giving a folder to another user needs root")
-			}
-			if err := os.Chown(filepath.Dir(dir), 65534, 65534); err != nil {
-				t.Fatal(err)
-			}
-		}, says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var prep func(string)
-			if tc.prep != nil {
-				prep = func(dir string) { tc.prep(t, dir) }
-			}
-			r := installWith(t, prep, tc.env...)
-			if r.failed {
-				t.Fatalf("install failed:\n%s", r.out)
-			}
-			if tc.says != "" && !strings.Contains(r.out, tc.says) {
-				t.Errorf("the end text does not say %q:\n%s", tc.says, r.out)
-			}
-			if tc.says == "" && (strings.Contains(r.out, "Linked ") || strings.Contains(r.out, "ln -s")) {
-				t.Errorf("a re-run speaks of the link again:\n%s", r.out)
-			}
-			bare := strings.Contains(r.out, "\n       dbtrail server add -h <host>")
-			full := strings.Contains(r.out, "\n       "+r.dir+"/dbtrail server add -h <host>")
-			if bare != tc.bare || full == tc.bare {
-				t.Errorf("bare commands = %v, full path = %v; want bare = %v:\n%s", bare, full, tc.bare, r.out)
-			}
-			p := filepath.Join(r.localBin(), "dbtrail")
-			switch tc.link {
-			case "here":
-				linkPointsHere(t, r)
-			case "none":
-				if _, err := os.Lstat(p); err == nil {
-					t.Errorf("a link was made in front of another dbtrail, or where it could not be")
-				}
-			case "other file":
-				if b, _ := os.ReadFile(p); string(b) != other {
-					t.Errorf("the other dbtrail in the folder was changed to %q", b)
-				}
-			case "broken":
-				if to, _ := os.Readlink(p); to != "/nonexistent/dbtrail" {
-					t.Errorf("the broken link was changed to point at %q", to)
-				}
-			}
-		})
-	}
-}
-
-func mkLocalBin(t *testing.T, dir string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(filepath.Dir(dir), "localbin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // A folder with a space: the commands carry its full path in quotes, so
 // they still paste as one word.
 func TestInstaller_aFolderWithASpaceIsQuoted(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "my stack")
-	r := install(t, "DBTRAIL_DIR="+dir, "DBTRAIL_BIN_DIR=/nonexistent/bin")
+	r := install(t, "DBTRAIL_DIR="+dir)
 	if r.failed {
 		t.Fatalf("install failed:\n%s", r.out)
 	}
 	for _, s := range []string{
 		"\n       \"" + dir + "/dbtrail\" server add -h <host> -u dbtrail -p\n",
-		"sudo ln -s \"" + dir + "/dbtrail\" /nonexistent/bin/dbtrail",
+		"sudo ln -s \"" + dir + "/dbtrail\" /usr/local/bin/dbtrail",
 	} {
 		if !strings.Contains(r.out, s) {
 			t.Errorf("the end text lacks %q:\n%s", s, r.out)
@@ -770,12 +644,5 @@ func TestInstaller_aReRunReplacesTheDbtrailCommand(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(r.dir, "dbtrail"))
 	if strings.Contains(string(got), "echo old") {
 		t.Errorf("the old command was kept:\n%s", r.out)
-	}
-}
-
-func chmod(t *testing.T, p string, m os.FileMode) {
-	t.Helper()
-	if err := os.Chmod(p, m); err != nil {
-		t.Fatal(err)
 	}
 }

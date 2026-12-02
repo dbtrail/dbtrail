@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -147,7 +146,7 @@ func installerCmd(t *testing.T, script string, prep func(dir string), env ...str
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmp := safeTempDir(t)
+	tmp := t.TempDir()
 	bin := filepath.Join(tmp, "bin")
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
@@ -164,18 +163,11 @@ func installerCmd(t *testing.T, script string, prep func(dir string), env ...str
 		}
 		prep(dir)
 	}
-	// The folder the installer links the dbtrail command into: a temporary
-	// one on the PATH, never the machine's /usr/local/bin.
-	localBin := filepath.Join(tmp, "localbin")
-	if err := os.MkdirAll(localBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	log = filepath.Join(tmp, "docker.log")
 	curlLog = filepath.Join(tmp, "curl.log")
 	cmd = exec.Command("sh", filepath.Join(root, script))
 	cmd.Env = append([]string{
-		"PATH=" + bin + ":" + localBin + ":/usr/bin:/bin",
-		"DBTRAIL_BIN_DIR=" + localBin,
+		"PATH=" + bin + ":/usr/bin:/bin",
 		"HOME=" + tmp,
 		"DBTRAIL_DIR=" + dir,
 		"DBTRAIL_NO_OPEN=1",
@@ -195,9 +187,6 @@ var upRE = regexp.MustCompile(`✓ DBTrail (\S+ )?is up\.`)
 
 // isUp reports whether out ends a finished install.
 func isUp(out string) bool { return upRE.MatchString(out) }
-
-// localBin is the folder installerCmd gives the installer to link dbtrail into.
-func (r run) localBin() string { return filepath.Join(filepath.Dir(r.dir), "localbin") }
 
 func (r run) compose(t *testing.T) string {
 	t.Helper()
@@ -644,29 +633,3 @@ func TestInstaller_anyProbeThatSeesAPortMakesItTaken(t *testing.T) {
 		t.Errorf("9090 was read as taken because 19090 is:\n%s", portLines(c))
 	}
 }
-
-// safeTempDir is a temporary folder the installer will link from: it and
-// every folder above it belong to this user or root and no group or other
-// user can write them (install.sh links dbtrail only from such a place). The
-// shared /tmp is writable by everyone, so the folder is made under the home
-// folder instead, and removed at the end.
-func safeTempDir(t *testing.T) string {
-	t.Helper()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := os.MkdirTemp(home, "dbtrail-installer-test-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(d) })
-	if err := os.Chmod(d, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return d
-}
-
-// The folders the installer makes follow the umask; 022 keeps them out of
-// reach of group and others whatever the machine's default is.
-func init() { syscall.Umask(0o022) }

@@ -22,10 +22,6 @@
 #                    for PostgreSQL servers (install-postgres.sh sets it), with
 #                    no other database named; mysql (the default): for MySQL
 #                    and MariaDB servers. The stack installed is the same.
-#   DBTRAIL_BIN_DIR  where to link the dbtrail command so it runs by name
-#                    (default: /usr/local/bin). The link is made only when no
-#                    dbtrail is on the PATH or in that folder; nothing there
-#                    is ever replaced.
 #
 # No root needed beyond whatever your Docker setup already requires.
 
@@ -768,60 +764,20 @@ fi
 # the first run's closed word list (test/installer reads it from the walk's
 # scoreboard); commands may say anything, since they are copied, not read.
 #
-# The dbtrail command. It says just `dbtrail` when that name, run from any
-# folder, is this file: then the commands are the same on every machine. The
-# installer makes the link itself in BIN_DIR when it can write there and no
-# dbtrail is found anywhere on the PATH nor in BIN_DIR (a file, a link, even
-# a broken one): another dbtrail may be another installation, and a new link
-# in front of it on the PATH would change which one runs. Otherwise the
-# commands carry this file's full path.
-#
-# A link in a folder of the PATH runs this file for whoever types dbtrail,
-# root included. So it is made only when nobody else can change what it runs:
-# the file and every folder above it, up to /, belong to root or to the user
-# running this installer (who can already write BIN_DIR), and none of them is
-# writable by group or others. A stack in a shared or group-writable folder
-# gets the full path and the line to link it by hand instead.
-safe_to_link() {
-  p=$1; me=$(id -u 2>/dev/null) || return 1
-  while :; do
-    info=$(ls -ldn -- "$p" 2>/dev/null | awk 'NR == 1 { print $1, $3 }') || return 1
-    m=${info% *}; u=${info#* }
-    [ -n "$info" ] || return 1
-    case "$m" in ?????w*|????????w*) return 1 ;; esac
-    [ "$u" = 0 ] || [ "$u" = "$me" ] || return 1
-    [ "$p" = / ] && return 0
-    p=$(dirname -- "$p")
-  done
-}
+# The dbtrail command: the steps carry its full path (quoted when it has a
+# space), so they work from any folder, and one line says how to type just
+# dbtrail. The installer never links it itself: a link in a folder of the
+# PATH runs this file for whoever types dbtrail, root included, and whether
+# that is safe depends on who else can change this folder and what compose
+# reads from it, which is the person's call, not the installer's.
 DBT=""; LINK_SAY=""
 if [ -n "$CLI" ]; then
-  BIN_DIR="${DBTRAIL_BIN_DIR:-/usr/local/bin}"
-  here="$(cd -P . && pwd)/dbtrail"
-  found=$(command -v dbtrail 2>/dev/null) || found=""
-  if [ -z "$found" ] && [ ! -e "$BIN_DIR/dbtrail" ] && [ ! -L "$BIN_DIR/dbtrail" ] && [ -d "$BIN_DIR" ] && [ -w "$BIN_DIR" ] \
-     && safe_to_link "$here" && ln -s "$here" "$BIN_DIR/dbtrail" 2>/dev/null; then
-    found=$(command -v dbtrail 2>/dev/null) || found=""
-    if [ -n "$found" ] && [ "$found" -ef "$here" ]; then
-      LINK_SAY="Linked $BIN_DIR/dbtrail to this installation, so the commands say just dbtrail."
-    else
-      LINK_SAY="Linked $BIN_DIR/dbtrail, but $BIN_DIR is not on your PATH, so the commands use the full path."
-    fi
-  elif [ -n "$found" ] && [ ! "$found" -ef "$here" ]; then
-    LINK_SAY="Another dbtrail is already at $found and was left alone, so the commands use this one's full path."
-  elif [ -z "$found" ] && { [ -e "$BIN_DIR/dbtrail" ] || [ -L "$BIN_DIR/dbtrail" ]; }; then
-    LINK_SAY="$BIN_DIR/dbtrail already exists and was left alone, so the commands use the full path."
-  elif [ -z "$found" ]; then
-    LINK_SAY="To type just dbtrail, link it once: sudo ln -s \"$here\" $BIN_DIR/dbtrail"
-  fi
-  if [ -n "$found" ] && [ "$found" -ef "$here" ]; then
-    DBT=dbtrail
-  else
-    case "$here" in
-      *[!A-Za-z0-9_./-]*) DBT="\"$here\"" ;;
-      *) DBT="$here" ;;
-    esac
-  fi
+  here="$PWD/dbtrail"
+  case "$here" in
+    *[!A-Za-z0-9_./-]*) DBT="\"$here\"" ;;
+    *) DBT="$here" ;;
+  esac
+  LINK_SAY="To type just dbtrail, link it once: sudo ln -s \"$here\" /usr/local/bin/dbtrail"
 fi
 
 CMDC=$(fg 86 204 242 36)   # commands: cyan
