@@ -704,15 +704,17 @@ func (s *session) recordFree(statement string, res sqlsandbox.Result) {
 // this record neither the statement nor the client that sent it would be in
 // the audit trail.
 //
-// rows is how many rows of the source's answer were relayed to the client.
-// errCode is the error that ended the answer, "" when none did. suspended:
-// the client asked for its rows a few at a time (an Execute with a row
-// limit), and rows are those of the first Execute; the later ones of the
-// same portal are not recorded again. The caller writes it once per
+// statement is the text as the copy's record names it: with a prepared
+// statement's arguments written in, or, when they could not be, the text
+// as the client wrote it and params, its arguments listed (auditParams).
+// rows is how many rows of the source's answer were relayed to the client,
+// over every Execute of a portal. errCode is the error that ended the
+// answer, "" when none did. unread: the client ended a portal it read a
+// few rows at a time before its last row. The caller writes it once per
 // statement, and only when the source answered without an error or rows
 // reached the client before one: an answer that fails after some rows has
 // handed them over all the same (forwardServed).
-func (s *session) recordForwarded(statement, reason string, rows int, errCode string, suspended bool) {
+func (s *session) recordForwarded(statement, params, reason string, rows int, errCode string, unread bool) {
 	if !ext.Auditing() {
 		return
 	}
@@ -725,7 +727,10 @@ func (s *session) recordForwarded(statement, reason string, rows int, errCode st
 	if errCode != "" {
 		detail["error"] = errCode
 	}
-	if suspended {
+	if params != "" {
+		detail["params"] = params
+	}
+	if unread {
 		detail["portal_suspended"] = "true"
 	}
 	s.record(detail, RouteSource, reason)

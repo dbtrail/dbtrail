@@ -125,10 +125,16 @@ type portal struct {
 	// status; noted is set once it was told (session.routeNote).
 	route routeDecision
 	noted bool
-	// recorded is set once the audit record of a portal the source answers
-	// was written (executeOnSource): a portal executed a few rows at a time
-	// is one statement, recorded once.
-	recorded bool
+	// For a portal the source answers (#3256): recorded is set once its
+	// audit record was written; relayed counts the rows its Executes
+	// relayed; unread is set while its last Execute stopped at the row
+	// limit, and the record waits for the portal's end (recordOpenPortal).
+	// auditParams lists its arguments when text could not have them
+	// written in (sourceAuditText).
+	recorded    bool
+	relayed     int
+	unread      bool
+	auditParams string
 }
 
 // extState is the extended protocol's state on one connection.
@@ -187,6 +193,7 @@ func (s *session) dropPortal(name string) {
 		return
 	}
 	delete(s.ext.portals, name)
+	s.recordOpenPortal(p)
 	s.releasePortal(p)
 }
 

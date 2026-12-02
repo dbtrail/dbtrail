@@ -3,9 +3,11 @@ package pgshim
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -166,7 +168,9 @@ func TestAudit_aPortalTheSourceAnswersIsRecordedOnce(t *testing.T) {
 		want    map[string]string
 	}{
 		{"executed twice", false, 0, map[string]string{"sql": stmt, "route": RouteSource, "route_reason": ReasonCheapPlan, "rows": "1", "portal_suspended": ""}},
-		{"a row at a time", true, 1, map[string]string{"sql": stmt, "route": RouteSource, "rows": "1", "portal_suspended": "true"}},
+		// Two Executes of one row each, then the Sync ends the portal with
+		// rows left: one record with both rows, written at its end.
+		{"a row at a time", true, 1, map[string]string{"sql": stmt, "route": RouteSource, "rows": "2", "portal_suspended": "true"}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			rec.Reset()
@@ -181,8 +185,116 @@ func TestAudit_aPortalTheSourceAnswersIsRecordedOnce(t *testing.T) {
 			wantRecords(t, "one portal", rec, mode.want)
 			rec.Reset()
 			r.send(&pgproto3.Bind{DestinationPortal: "b", PreparedStatement: "p"}, &pgproto3.Execute{Portal: "b", MaxRows: mode.max}, &pgproto3.Sync{})
-			wantRecords(t, "a second portal", rec, mode.want)
+			want := maps.Clone(mode.want)
+			if mode.suspend {
+				want["rows"] = "1"
+			}
+			wantRecords(t, "a second portal", rec, want)
 		})
+	}
+}
+
+// A portal read a few rows at a time is recorded with every row its
+// Executes relayed, at its end, whichever way it ends: read to its last
+// row, closed, ended by the Sync, or left open when the connection ends.
+func TestAudit_aPortalReadInPiecesCountsEveryRow(t *testing.T) {
+	rec := audittest.Install(t)
+	const stmt = "SELECT n FROM t WHERE id = 1"
+	src := startFakeSourceWith(t, &fakeSource{plans: costPlans, suspend: true})
+	l := &costLogin{src: src}
+	r := dialRaw(t, l.login)
+	parse := &pgproto3.Parse{Name: "p", Query: stmt}
+	one := func(portal string) *pgproto3.Execute { return &pgproto3.Execute{Portal: portal, MaxRows: 1} }
+
+	// Read to its end: two rows a row at a time, then the rest (one row).
+	r.send(parse, &pgproto3.Bind{DestinationPortal: "a", PreparedStatement: "p"}, one("a"), one("a"), &pgproto3.Execute{Portal: "a"}, &pgproto3.Sync{})
+	wantRecords(t, "read to its end", rec, map[string]string{"sql": stmt, "rows": "3", "portal_suspended": ""})
+
+	// Closed with rows left.
+	rec.Reset()
+	r.send(&pgproto3.Bind{DestinationPortal: "b", PreparedStatement: "p"}, one("b"), one("b"), one("b"), &pgproto3.Close{ObjectType: 'P', Name: "b"}, &pgproto3.Sync{})
+	wantRecords(t, "closed", rec, map[string]string{"sql": stmt, "rows": "3", "portal_suspended": "true"})
+
+	// Left open in a block when the client goes away.
+	rec.Reset()
+	r.send(&pgproto3.Query{String: "BEGIN"})
+	r.send(&pgproto3.Bind{DestinationPortal: "c", PreparedStatement: "p"}, one("c"), one("c"), &pgproto3.Sync{})
+	if n := len(sqlRunEvents(rec)); n != 0 {
+		t.Fatalf("%d records while the portal is still open in its block, want none yet", n)
+	}
+	r.c.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(sqlRunEvents(rec)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	wantRecords(t, "the connection ended", rec, map[string]string{"sql": stmt, "rows": "2", "portal_suspended": "true"})
+}
+
+// The record of a prepared statement the source answers names it as the
+// copy's record does: with its arguments written in. One whose arguments
+// cannot be written in, or that is too long with them, is named as the
+// client wrote it, with its arguments listed apart, each one bounded.
+func TestAudit_aPreparedStatementTheSourceAnswersNamesItsArguments(t *testing.T) {
+	rec := audittest.Install(t)
+	const stmt = "SELECT n FROM t WHERE id = $1"
+	bind := func(name string, params [][]byte, formats ...int16) []pgproto3.FrontendMessage {
+		return []pgproto3.FrontendMessage{
+			&pgproto3.Parse{Name: name, Query: stmt, ParameterOIDs: []uint32{oidInt4}},
+			&pgproto3.Bind{PreparedStatement: name, Parameters: params, ParameterFormatCodes: formats},
+			&pgproto3.Execute{}, &pgproto3.Sync{},
+		}
+	}
+	// The copy's record of the same Bind: what the source's must match.
+	copyPort := &costLogin{}
+	dialRaw(t, copyPort.login).send(bind("v", [][]byte{[]byte("5")})...)
+	copyRecs := sqlRunEvents(rec)
+	if len(copyRecs) != 1 || copyRecs[0].Detail["route"] != RouteCopy {
+		t.Fatalf("the copy's records: %v", copyRecs)
+	}
+	copySQL := copyRecs[0].Detail["sql"]
+	if strings.Contains(copySQL, "$1") || !strings.Contains(copySQL, "5") {
+		t.Fatalf("the copy's record names %q: not with its argument written in", copySQL)
+	}
+
+	src := startFakeSource(t, costPlans)
+	l := &costLogin{src: src}
+	r := dialRaw(t, l.login)
+	rec.Reset()
+	r.send(bind("v", [][]byte{[]byte("5")})...)
+	wantRecords(t, "an argument the copy reads", rec, map[string]string{"sql": copySQL, "route": RouteSource, "params": ""})
+
+	// Binary, and not an int4 (3 bytes): named by its length.
+	rec.Reset()
+	r.send(bind("b", [][]byte{{1, 2, 3}}, 1)...)
+	wantRecords(t, "an argument the copy does not read", rec, map[string]string{"sql": stmt, "route": RouteSource, "params": "$1=<3 bytes, not text>"})
+
+	// A text argument that makes the statement longer than the record names
+	// with it: cut, with its length said.
+	rec.Reset()
+	long := strings.Repeat("x", 70000)
+	r.send(&pgproto3.Parse{Name: "w", Query: stmt, ParameterOIDs: []uint32{oidText}},
+		&pgproto3.Bind{PreparedStatement: "w", Parameters: [][]byte{[]byte(long)}}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	evs := sqlRunEvents(rec)
+	if len(evs) != 1 {
+		t.Fatalf("%d records of the long argument, want 1", len(evs))
+	}
+	if d := evs[0].Detail; d["sql"] != stmt || !strings.HasSuffix(d["params"], "... (70000 bytes)") || len(d["params"]) > 2*auditParamMax {
+		t.Errorf("the long argument's record: sql %q, params of %d bytes ending %q", d["sql"], len(d["params"]), d["params"][max(0, len(d["params"])-40):])
+	}
+}
+
+func TestAuditParams_bounded(t *testing.T) {
+	m := &pgproto3.Bind{Parameters: [][]byte{nil, []byte("it's"), {0xff, 0xfe}, []byte(strings.Repeat("€", 150))}}
+	got := auditParams(m)
+	if !strings.HasPrefix(got, "$1=NULL, $2='it''s', $3=<2 bytes, not text>, $4='") || !strings.HasSuffix(got, "... (450 bytes)") {
+		t.Errorf("auditParams = %q", got)
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("auditParams cut a character in two: %q", got)
+	}
+	many := &pgproto3.Bind{Parameters: make([][]byte, auditParamsMax+5)}
+	if got := auditParams(many); !strings.HasSuffix(got, ", and 5 more") {
+		t.Errorf("auditParams of %d arguments ends %q", auditParamsMax+5, got[len(got)-30:])
 	}
 }
 

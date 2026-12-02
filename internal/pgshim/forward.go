@@ -1200,7 +1200,7 @@ func (s *session) forwardSimple(qstr, reason string) (ok bool) {
 	// Recorded once its answer ended, before the port's own reads behind it
 	// (its WAL position, the tables it read), which are not the client's.
 	if errCode := forwardErrCode(srcErr, lost); forwardServed(s.relayedRows, errCode != "") {
-		s.recordForwarded(qstr, reason, s.relayedRows, errCode, false)
+		s.recordForwarded(qstr, "", reason, s.relayedRows, errCode, false)
 	}
 	if lost == nil && position {
 		lost = s.readKnownPosition(up)
