@@ -105,11 +105,11 @@ func pgSaysItsOwnSteps(t *testing.T, cli bool, r run) {
 	}
 	if cli {
 		wants = append(wants,
-			"\n       " + r.dir + "/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>\n",
+			"\n       "+r.dir+"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>\n",
 			"may send to your PostgreSQL, read-only",
 			"Keep the password it prints: it is shown only once.",
-			"\n       " + r.dir + "/dbtrail snapshot run <name>\n",
-			"(again: " + r.dir + "/dbtrail port status)",
+			"\n       "+r.dir+"/dbtrail snapshot run <name>\n",
+			"(again: "+r.dir+"/dbtrail port status)",
 			"Browser: ",
 		)
 	} else {
