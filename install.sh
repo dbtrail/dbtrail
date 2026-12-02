@@ -774,7 +774,7 @@ DBT=""; LINK_SAY=""
 if [ -n "$CLI" ]; then
   here="$PWD/dbtrail"
   case "$here" in
-    *[!A-Za-z0-9_./-]*) DBT="\"$here\"" ;;
+    *[!A-Za-z0-9_./=:+@%,-]*) DBT="\"$here\"" ;;
     *) DBT="$here" ;;
   esac
   LINK_SAY="To type just dbtrail, link it once: sudo ln -s \"$here\" /usr/local/bin/dbtrail"
