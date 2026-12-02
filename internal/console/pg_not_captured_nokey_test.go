@@ -323,9 +323,8 @@ func TestPGKeyShapesMemo(t *testing.T) {
 	}
 	maxID(5)
 	mock.ExpectQuery("FROM schema_snapshots\\s+WHERE pg_type_oid IS NOT NULL").WillReturnError(errors.New("index down"))
-	if got := m.shapeOf(ctx, db); got != nil {
-		t.Error("shapes that cannot be read: an answer, want none")
-	}
+	// Shapes that cannot be read: the ones read before answer.
+	check("shapes that cannot be read", m.shapeOf(ctx, db), map[string][2]bool{"public.orders": {false, true}})
 	maxID(0)
 	if got := m.shapeOf(ctx, db); got != nil {
 		t.Error("no schema snapshot: an answer, want none")
@@ -344,7 +343,7 @@ func TestPGKeyShapesMemo_oneLoadAtATime(t *testing.T) {
 	}
 	defer db.Close()
 	m := pgKeyShapesMemo{by: map[*sql.DB]*pgKeyShapes{db: {snapshotID: 1, loading: true,
-		shapes: map[string]metadata.PGRelationSchema{"public.t": {Columns: []metadata.PGRelationColumn{{Name: "id", IsPK: true}}}}}}}
+		shapes: map[string]metadata.PGRelationSchema{pgShapeKey("public", "t"): {Columns: []metadata.PGRelationColumn{{Name: "id", IsPK: true}}}}}}}
 	mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"m"}).AddRow(2))
 	got := m.shapeOf(context.Background(), db)
 	if got == nil {
@@ -352,6 +351,79 @@ func TestPGKeyShapesMemo_oneLoadAtATime(t *testing.T) {
 	}
 	if _, ok := got("public", "t"); !ok {
 		t.Error("the shapes read before: public.t not found")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// A load of the shapes that fails is not tried again for the same schema
+// snapshot within pgKeyShapesRetry: the shapes read before answer, without
+// the index being asked for them, however many statements come.
+func TestPGKeyShapesMemo_failedLoadNotRetriedAtOnce(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	old := map[string]metadata.PGRelationSchema{pgShapeKey("public", "t"): {Columns: []metadata.PGRelationColumn{{Name: "id", IsPK: true}}}}
+	m := pgKeyShapesMemo{by: map[*sql.DB]*pgKeyShapes{db: {snapshotID: 1, shapes: old}}}
+	maxID := func() {
+		mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"m"}).AddRow(2))
+	}
+	maxID()
+	mock.ExpectQuery("FROM schema_snapshots\\s+WHERE pg_type_oid IS NOT NULL").WillReturnError(errors.New("index slow"))
+	var failedAt time.Time
+	for i := range 3 {
+		if i > 0 {
+			maxID()
+		}
+		got := m.shapeOf(context.Background(), db)
+		// A load tried again would fail again and stamp its own time:
+		// sqlmock reports a missing query, never a surplus one.
+		if at := m.by[db].failedAt; i == 0 {
+			failedAt = at
+		} else if !at.Equal(failedAt) {
+			t.Errorf("call %d: the load was tried again (failed at %v, first at %v)", i+1, at, failedAt)
+		}
+		if got == nil {
+			t.Fatalf("call %d: no answer, want the shapes read before", i+1)
+		}
+		if s, ok := got("public", "t"); !ok || !s.Columns[0].IsPK {
+			t.Errorf("call %d: public.t %v %v, want the shape read before", i+1, s, ok)
+		}
+	}
+	// Only the first call tried the load: no second load was asked for.
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// A dot is a character of a PostgreSQL name: schema "a.b" with table c is not
+// schema a with table "b.c".
+func TestPGKeyShapesMemo_dottedNames(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"m"}).AddRow(1))
+	mock.ExpectQuery("FROM schema_snapshots\\s+WHERE pg_type_oid IS NOT NULL").WillReturnRows(
+		sqlmock.NewRows([]string{"snapshot_id", "min", "max", "schema_name", "table_name", "lsn", "at"}).
+			AddRow(1, 10, 10, "a.b", "c", 50, time.Now()))
+	mock.ExpectQuery("WHERE snapshot_id IN").WillReturnRows(
+		sqlmock.NewRows([]string{"snapshot_id", "column_name", "ordinal_position", "column_key", "pg_type_oid", "pg_type_mod", "is_generated", "is_identity_always"}).
+			AddRow(1, "id", 1, "", 23, -1, false, false))
+	var m pgKeyShapesMemo
+	got := m.shapeOf(context.Background(), db)
+	if got == nil {
+		t.Fatal("no answer")
+	}
+	if _, ok := got("a.b", "c"); !ok {
+		t.Error(`schema "a.b", table c: not found`)
+	}
+	if _, ok := got("a", "b.c"); ok {
+		t.Error(`schema a, table "b.c": found the shape of schema "a.b", table c`)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)

@@ -31,7 +31,17 @@ type pgKeyShapes struct {
 	snapshotID int64
 	shapes     map[string]metadata.PGRelationSchema
 	loading    bool
+	// failedID and failedAt: the snapshot whose shapes last failed to load,
+	// and when. It is not tried again before pgKeyShapesRetry: a load can
+	// take its whole deadline, and every statement would wait for it.
+	failedID int64
+	failedAt time.Time
 }
+
+// pgKeyShapesRetry is how long a load of an index's shapes that failed is not
+// tried again for the same schema snapshot; the shapes read before answer
+// meanwhile.
+const pgKeyShapesRetry = time.Minute
 
 // pgKeyShapesMax bounds the memo: an index whose server was removed is not
 // asked again, and the memo starts over past this many.
@@ -54,7 +64,7 @@ func (m *pgKeyShapesMemo) shapeOf(ctx context.Context, db *sql.DB) func(schema, 
 	}
 	m.mu.Lock()
 	e := m.by[db]
-	if e != nil && (e.snapshotID == id || e.loading) {
+	if e != nil && (e.snapshotID == id || e.loading || (e.failedID == id && time.Since(e.failedAt) < pgKeyShapesRetry)) {
 		shapes := e.shapes
 		m.mu.Unlock()
 		return pgShapeLookup(shapes)
@@ -74,7 +84,7 @@ func (m *pgKeyShapesMemo) shapeOf(ctx context.Context, db *sql.DB) func(schema, 
 	if err == nil {
 		shapes = make(map[string]metadata.PGRelationSchema, len(loaded))
 		for _, s := range loaded {
-			k := s.Relation.Schema + "." + s.Relation.Table
+			k := pgShapeKey(s.Relation.Schema, s.Relation.Table)
 			// One name, several OIDs (a table dropped and made again): the
 			// newest.
 			if was, ok := shapes[k]; !ok || s.Relation.SeenLSN >= was.SeenLSN {
@@ -84,13 +94,16 @@ func (m *pgKeyShapesMemo) shapeOf(ctx context.Context, db *sql.DB) func(schema, 
 	}
 	m.mu.Lock()
 	e.loading = false
-	if err == nil {
+	if err != nil {
+		// The shapes read before answer, until a retry.
+		e.failedID, e.failedAt = id, time.Now()
+		shapes = e.shapes
+	} else {
 		e.snapshotID, e.shapes = id, shapes
 	}
 	m.mu.Unlock()
 	if err != nil {
 		pgWarnKeyShapesUnread(err)
-		return nil
 	}
 	return pgShapeLookup(shapes)
 }
@@ -101,10 +114,15 @@ func pgShapeLookup(shapes map[string]metadata.PGRelationSchema) func(schema, tab
 		return nil
 	}
 	return func(schema, table string) (metadata.PGRelationSchema, bool) {
-		s, ok := shapes[schema+"."+table]
+		s, ok := shapes[pgShapeKey(schema, table)]
 		return s, ok && len(s.Columns) > 0
 	}
 }
+
+// pgShapeKey is the key of schema.table in a memo's shapes: a dot is a
+// character of a PostgreSQL name, so schema "a.b" with table c and schema a
+// with table "b.c" would share "a.b.c".
+func pgShapeKey(schema, table string) string { return schema + "\x00" + table }
 
 // pgKeyShapesWarned is when pgWarnKeyShapesUnread last said so at warn
 // level, for the process.
