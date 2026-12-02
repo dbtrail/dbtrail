@@ -54,9 +54,15 @@ func TestPGPairEligible(t *testing.T) {
 		{name: "nothing changed: that is the carry's", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}}},
 		{name: "no fold", cfg: lined, src: local, meta: recorded, since: time.Hour},
 		// The pair reads them back sorted (pgPairChangesFromSpill).
-		{name: "the changes spilled to disk", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3}}, want: true},
-		// Values only the merge fills from the file's rows.
-		{name: "the changes spilled to disk and one left a large value as it was", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3}, pgUSeen: true}},
+		{name: "the changes spilled to disk", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3, maxBytes: 3 * pgSpillKeyBytes}}, want: true},
+		// The pair holds every key in memory: past the fold's budget the
+		// merge writes the table, one pass at a time.
+		{name: "the spilled keys pass the byte budget", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 4, maxBytes: 3 * pgSpillKeyBytes}}},
+		{name: "no byte budget, the keys fit the row budget", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 10 * changeRowBytes / pgSpillKeyBytes, limit: 10}}, want: true},
+		{name: "no byte budget, the keys pass the row budget", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 10*changeRowBytes/pgSpillKeyBytes + 1, limit: 10}}},
+		{name: "no budget at all", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3}}},
+		// A belt: the fold refuses such a window before (pgToastSpillErr).
+		{name: "the changes spilled to disk and one left a large value as it was", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{}, Spill: &changeSpill{records: 3, maxBytes: 3 * pgSpillKeyBytes}, pgUSeen: true}},
 		// In memory the window's large values are the pair's to refuse.
 		{name: "in memory, a change left a large value as it was", cfg: lined, src: local, meta: recorded, since: time.Hour, fold: &foldResult{Changes: map[string]*query.ResultRow{"1": {}}, pgUSeen: true}, want: true},
 		{name: "carrying is off", cfg: with(func(c *FullTableConfig) { c.CarryForwardUnchanged = false }), src: local, meta: recorded, since: time.Hour, fold: changed()},

@@ -77,8 +77,9 @@ func TestReconstructTables_PGPairFromSpilledFold(t *testing.T) {
 			}
 			if mode != "memory" {
 				// Every key past the fourth goes to disk, and is read back
-				// four keys a pass.
-				cfg.MaxTouchedRows = 4
+				// four keys a pass; the byte budget leaves room for the
+				// window's keys (pgSpillKeysFit).
+				cfg.MaxTouchedRows, cfg.MaxChangeBytes = 4, 1<<20
 			}
 			if _, err := reconstruct.ReconstructTables(context.Background(), cfg); err != nil {
 				t.Fatalf("%s, the update at %s: %v", mode, at.Format("15:04"), err)
@@ -217,7 +218,7 @@ func TestReconstructTables_PGPairFromSpilledFoldColumnAdded(t *testing.T) {
 				ChainStartFloor: f.base,
 			}
 			if mode == "spilled" {
-				cfg.MaxTouchedRows = 4
+				cfg.MaxTouchedRows, cfg.MaxChangeBytes = 4, 1<<20
 			}
 			_, err := reconstruct.ReconstructTables(context.Background(), cfg)
 			if !errors.Is(err, reconstruct.ErrSchemaChanged) {

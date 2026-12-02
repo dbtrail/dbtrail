@@ -149,14 +149,38 @@ func pgPairEligible(cfg FullTableConfig, srcPath string, bmeta baseline.DumpMeta
 }
 
 // pgPairFromFold says whether a pair can be written from fold's changes:
-// always from a fold held in memory, and from one that went over its memory
-// budget and wrote its changes to disk (pgPairChangesFromSpill) unless it
-// met a large value a change left as it was. Such a fold is refused once
-// it spills (pgCarry), and one that met the value before has values only
-// the merge fills from the file's rows. Both the next pair of a chain
-// (pgPairEligible) and the pair that ends one ask it.
+// always from a fold held in memory. From one that went over its memory
+// budget and wrote its changes to disk (pgPairChangesFromSpill), only while
+// the window's keys fit that budget (pgSpillKeysFit): the pair holds every
+// changed key in memory, with its row in the file, where the merge holds
+// one pass at a time. Past it the table is written in full by the merge, as
+// before. A spilled fold that met a large value a change left as it was
+// never gets here: the fold refuses it (pgToastSpillErr), and the table
+// fails with that message; the pgUSeen test is a belt. Both the next pair
+// of a chain (pgPairEligible) and the pair that ends one ask it.
 func pgPairFromFold(fold *foldResult) bool {
-	return fold.Spill == nil || !fold.pgUSeen
+	return fold.Spill == nil || (!fold.pgUSeen && pgSpillKeysFit(fold.Spill))
+}
+
+// pgSpillKeyBytes is what one changed key of a spilled fold costs a pair
+// at most, held in memory at once: the sorted key list, the key's row in
+// the file (pgBasePositionsOf) and the pair's writer's map of rows.
+// Generous on purpose: measured on 2,500,000 short keys, the pair's peak
+// heap was the merge's (about 2.3 GB, the pass of changes the two share).
+const pgSpillKeyBytes = 200
+
+// pgSpillKeysFit says whether a spilled fold's keys fit its memory budget:
+// its byte budget, or with none its row budget at the least a retained
+// change costs (changeRowBytes). Records are counted as written to disk,
+// at least one per key, so the count errs high. An UPDATE of most of a
+// large table is tens of millions of keys: written in full instead, never
+// gathered in the process that also captures.
+func pgSpillKeysFit(s *changeSpill) bool {
+	budget := s.maxBytes
+	if budget <= 0 {
+		budget = s.limit * changeRowBytes
+	}
+	return budget > 0 && s.records <= budget/pgSpillKeyBytes
 }
 
 // pgChainOver says why a chain whose last pair is of sequence lastSeq,
