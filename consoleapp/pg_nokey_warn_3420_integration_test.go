@@ -408,10 +408,18 @@ func TestIntegrationPGRouterTableWithNoKeyIsTold_3420(t *testing.T) {
 		})
 	}
 	const summarizeBecause = "SUMMARIZE is a command of the copy's own that your PostgreSQL does not have, so the copy's answer is the one given."
-	lose2At, _ := pgNkwFooterRead(t, filepath.Join(snapshots, all[1]), pgNkwLose2)
+	// pgnkw_lose2's rows on the copy are its full read's, unless capture
+	// recorded its first INSERT (which can land after the read's floor) and
+	// the first update laid it over the file: then they are that update's,
+	// and the notice gives no time. Which one is read from the file itself.
+	lose2At, lose2MD := pgNkwFooterRead(t, filepath.Join(snapshots, all[1]), pgNkwLose2)
+	lose2Held := "which the copy holds as of its last full read (read from the source at " + lose2At.UTC().Format("2006-01-02 15:04:05 UTC") + ")"
+	if lose2MD.FoldGeneration > 0 {
+		lose2Held = "which the copy holds as an earlier read or update of it left it"
+	}
 	for _, c := range []struct{ table, held string }{
 		{pgNkwLose, "which the copy holds as an earlier read or update of it left it"},
-		{pgNkwLose2, "which the copy holds as of its last full read (read from the source at " + lose2At.UTC().Format("2006-01-02 15:04:05 UTC") + ")"},
+		{pgNkwLose2, lose2Held},
 	} {
 		var notices []string
 		lc := pgClient(t, ctx, dsn, &notices)
