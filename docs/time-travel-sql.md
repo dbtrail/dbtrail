@@ -1276,6 +1276,10 @@ The decision, in order, for every statement:
    emptied when the server's forwarding account or source address changes,
    when the server is deleted, and when the router restarts. A new index or
    an `ANALYZE TABLE` on your MySQL reaches routing within the five minutes.
+   So does a table dropped on MySQL, or a grant taken from the forwarding
+   account: until then a statement of a remembered shape is not checked
+   against MySQL first, and the copy may answer it from its snapshot where
+   MySQL would have returned an error.
 6. The age of the copy is not checked by default. A plan the copy should
    take goes on to the next step whatever the age of the copy's snapshot,
    unless the server has a lag limit of its own: then, once the copy knows

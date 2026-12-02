@@ -10,8 +10,9 @@ import (
 // statement of the same shape is not explained on the source again (#3378).
 // The EXPLAIN is not free: MySQL materializes a derived table of one row
 // while it plans (access type system), so the EXPLAIN of such a statement
-// runs part of it on the source. tplytics' Q11 paid 2 to 11 s of EXPLAIN on
-// every run, each run on a new connection, before the copy answered it in 2.
+// runs part of it on the source. A market-basket report paid 2 to 11 s of
+// EXPLAIN on every run, each run on a new connection, before the copy
+// answered it in 2.
 //
 // Only a verdict the plan gave (Policy.DecideStatement sent the statement to
 // the copy: its cost, a full scan or a plan with no cost whose joins read
