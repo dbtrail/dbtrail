@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -179,6 +180,13 @@ func installerCmd(t *testing.T, script string, prep func(dir string), env ...str
 	}, env...)
 	return cmd, dir, log, curlLog
 }
+
+// upRE is the end text's first line, with the version when one is set:
+// the sign an install finished.
+var upRE = regexp.MustCompile(`✓ DBTrail (\S+ )?is up\.`)
+
+// isUp reports whether out ends a finished install.
+func isUp(out string) bool { return upRE.MatchString(out) }
 
 func (r run) compose(t *testing.T) string {
 	t.Helper()

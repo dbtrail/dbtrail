@@ -238,7 +238,7 @@ func TestInstaller_refusalsAndWarningsSpeakTheWordList(t *testing.T) {
 
 func cleanRunSpeaksTheWordList(t *testing.T, env ...string) {
 	r := install(t, env...)
-	if r.failed || !strings.Contains(r.out, "DBTrail is up.") {
+	if r.failed || !isUp(r.out) {
 		t.Fatalf("the clean install did not finish:\n%s", r.out)
 	}
 	if n := strings.Count(r.out, "\n"); n < 20 {
@@ -259,7 +259,6 @@ func cleanRunSpeaksTheWordList(t *testing.T, env ...string) {
 		startPage,
 		"your MySQL",
 		"host and port",
-		"5. Heavy query.",
 		"a MySQL login that can create users",
 		"Docker volumes",
 		"docker compose down",
@@ -267,21 +266,21 @@ func cleanRunSpeaksTheWordList(t *testing.T, env ...string) {
 	// With the dbtrail command the steps are its commands; without it, the
 	// web interface's buttons, named as the screens name them.
 	if slices.Contains(env, "STUB_NO_CLI=1") {
-		wants = append(wants, "Find it", "I ran it", "Read database now", "MySQL clients", "Turn on")
+		wants = append(wants, "Find it", "I ran it", "Read database now", "MySQL clients", "Turn on", "Then send heavy queries to that mysql line.")
 	} else {
-		wants = append(wants, "/dbtrail server add -h <host> -u dbtrail -p", "/dbtrail snapshot run <name>", "/dbtrail port status", "Prefer a browser?")
+		wants = append(wants, "dbtrail server add -h <host> -u dbtrail -p", "dbtrail snapshot run <name>", "dbtrail port status", "Browser: ", "Then send heavy queries to the mysql line from step 2")
 	}
 	for _, want := range wants {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("the clean install does not say %q:\n%s", want, r.out)
 		}
 	}
-	// The five steps end on the heavy query, as the start page's do: no step
+	// The steps end on the heavy query, as the start page's do: no step
 	// after it, and none of the earlier story's undo step.
-	if i, j := strings.Index(r.out, "5. Heavy query."), strings.Index(r.out, "4. MySQL port."); j < 0 || i < j {
-		t.Errorf("the heavy query is not the step after the MySQL port:\n%s", r.out)
+	if i, j := strings.Index(r.out, "Then send heavy queries"), strings.LastIndex(r.out, "\n  3  "); j < 0 || i < j {
+		t.Errorf("the heavy query does not come after the steps:\n%s", r.out)
 	}
-	for _, gone := range []string{oldPromise, "  6. ", "First change", "with an Undo"} {
+	for _, gone := range []string{oldPromise, "  6  ", "First change", "with an Undo"} {
 		if strings.Contains(r.out, gone) {
 			t.Errorf("the clean install still says %q:\n%s", gone, r.out)
 		}

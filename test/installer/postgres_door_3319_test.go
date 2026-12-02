@@ -27,7 +27,7 @@ var otherDatabaseRE = regexp.MustCompile(`(?i)mysql|mariadb|percona|binlog`)
 func pgRun(t *testing.T, env ...string) run {
 	t.Helper()
 	r := install(t, append([]string{"DBTRAIL_FOR=postgres"}, env...)...)
-	if r.failed || !strings.Contains(r.out, "DBTrail is up.") {
+	if r.failed || !isUp(r.out) {
 		t.Fatalf("the install for PostgreSQL did not finish:\n%s", r.out)
 	}
 	return r
@@ -72,7 +72,7 @@ func TestInstallerPostgres_namesNoOtherDatabase(t *testing.T) {
 }
 
 // What the end text says on the PostgreSQL path: its promise, its start
-// page, what to prepare, the five steps ending on the heavy report through
+// page, what to prepare, the steps and then the heavy report through
 // the PostgreSQL port, and the forwarding question (without it the port does
 // not answer for the server, #3254). With the dbtrail command the steps are
 // its commands; without it, the web interface's, with the forwarding box.
@@ -93,38 +93,38 @@ func pgSaysItsOwnSteps(t *testing.T, cli bool, r run) {
 	wants := []string{
 		pgPromise,
 		pgStartPage,
-		"Every step in detail: ",
+		"Stop, upgrade, back it up: " + pgStartPage + "#day-to-day",
 		"host and port",
 		"a PostgreSQL login that can create roles",
 		"wal_level = logical",
 		"REPLICA IDENTITY FULL",
-		"Open the full form, and pick PostgreSQL",
-		"4. PostgreSQL port.",
 		"psql line",
-		"5. Heavy report.",
+		"Then run heavy reports",
 		"Docker volumes",
 		"docker compose down",
 	}
 	if cli {
 		wants = append(wants,
-			"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>",
+			"\n       "+r.dir+"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>\n",
 			"may send to your PostgreSQL, read-only",
-			"/dbtrail snapshot run <name>",
-			"/dbtrail port status",
-			"Prefer a browser?",
+			"Keep the password it prints: it is shown only once.",
+			"\n       "+r.dir+"/dbtrail snapshot run <name>\n",
+			"(again: "+r.dir+"/dbtrail port status)",
+			"Browser: ",
 		)
 	} else {
-		wants = append(wants, "Leave ticked the box", "Read database now", "PostgreSQL clients")
+		wants = append(wants, "Open the full form, and pick PostgreSQL", "Leave ticked the box", "Read database now", "PostgreSQL clients", "5  PostgreSQL port:")
 	}
 	for _, want := range wants {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("the install for PostgreSQL does not say %q:\n%s", want, r.out)
 		}
 	}
-	if i, j := strings.Index(r.out, "5. Heavy report."), strings.Index(r.out, "4. PostgreSQL port."); j < 0 || i < j {
-		t.Errorf("the heavy report is not the step after the PostgreSQL port:\n%s", r.out)
+	// The steps end on the heavy report.
+	if i, j := strings.Index(r.out, "Then run heavy reports"), strings.LastIndex(r.out, "\n  3  "); j < 0 || i < j {
+		t.Errorf("the heavy report does not come after the steps:\n%s", r.out)
 	}
-	for _, gone := range []string{"  6. ", startPage, "INDEX_DSN", "A PostgreSQL server instead?", "3309"} {
+	for _, gone := range []string{"  6  ", startPage, "INDEX_DSN", "A PostgreSQL server instead", "3309"} {
 		if strings.Contains(r.out, gone) {
 			t.Errorf("the install for PostgreSQL still says %q:\n%s", gone, r.out)
 		}
@@ -179,7 +179,7 @@ func TestInstallPostgresScript_runsTheInstallerForPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := installScript(t, "install-postgres.sh", nil, "DBTRAIL_INSTALLER="+filepath.Join(root, "install.sh"))
-	if r.failed || !strings.Contains(r.out, "DBTrail is up.") || !strings.Contains(r.out, pgPromise) {
+	if r.failed || !isUp(r.out) || !strings.Contains(r.out, pgPromise) {
 		t.Fatalf("install-postgres.sh did not run the installer for PostgreSQL:\n%s", r.out)
 	}
 	for _, h := range otherDatabaseLines(r.out, r.dir) {
@@ -213,7 +213,7 @@ func TestInstallerPostgres_aRefusalSuggestsTheSameDoor(t *testing.T) {
 // PostgreSQL.
 func TestInstallPostgresScript_downloadsTheInstaller(t *testing.T) {
 	r := installScript(t, "install-postgres.sh", nil)
-	if r.failed || !strings.Contains(r.out, "DBTrail is up.") || !strings.Contains(r.out, pgPromise) {
+	if r.failed || !isUp(r.out) || !strings.Contains(r.out, pgPromise) {
 		t.Fatalf("install-postgres.sh did not download and run the installer for PostgreSQL:\n%s", r.out)
 	}
 	if !strings.Contains(r.urls, "https://raw.githubusercontent.com/dbtrail/dbtrail/main/install.sh") {

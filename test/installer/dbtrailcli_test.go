@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -377,9 +378,10 @@ func TestDbtrailCLI_followsLinksToItsFolder(t *testing.T) {
 }
 
 // The installer leaves the command beside docker-compose.yml, runnable, and
-// its end text shows the same steps as commands. When the command cannot be
-// downloaded the install still succeeds and says so, and the end text does
-// not show commands that are not there.
+// its end text shows the steps as commands with its full path, then the line
+// that links it by hand (the installer never links it itself). When the
+// command cannot be downloaded the install still succeeds and says so, and
+// the end text does not show commands that are not there.
 func TestInstaller_leavesTheDbtrailCommand(t *testing.T) {
 	r := install(t)
 	if r.failed {
@@ -397,18 +399,25 @@ func TestInstaller_leavesTheDbtrailCommand(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.dir, "dbtrail.new")); err == nil {
 		t.Error("the download's temporary file was left behind")
 	}
-	for _, s := range []string{"/dbtrail server add -h <host> -u dbtrail -p", "/dbtrail snapshot run <name>", "turns the MySQL port on", "/dbtrail port status", "./dbtrail user set-password"} {
+	for _, s := range []string{
+		"\n       " + r.dir + "/dbtrail server add --help\n",
+		"\n       " + r.dir + "/dbtrail server add -h <host> -u dbtrail -p\n",
+		"\n       " + r.dir + "/dbtrail snapshot run <name>\n",
+		"prints the mysql line to use",
+		"(again: " + r.dir + "/dbtrail port status)",
+		"To type just dbtrail, link it once: sudo ln -s \"" + r.dir + "/dbtrail\" /usr/local/bin/dbtrail\n",
+	} {
 		if !strings.Contains(r.out, s) {
 			t.Errorf("the end text lacks %q:\n%s", s, r.out)
 		}
 	}
 }
 
-// The end text a stranger needed on 2026-11-20 and did not get: the SQL
-// for DBTrail's user before server add, a PostgreSQL server with its flag
-// and the page that prepares it, the link that makes a bare dbtrail work
-// (what the command itself suggests next), and the tunnel for a remote
-// machine, with the chosen port on both sides.
+// The end text a stranger needed on 2026-11-20 and did not get: the SQL for
+// DBTrail's user before server add, the page that prepares a PostgreSQL
+// server, the password shown once, MySQL on the same machine, and the
+// tunnel for a remote machine, with the chosen port on both sides. Then the
+// page with the rest.
 func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.T) {
 	for _, port := range []string{"8090", "8091"} {
 		t.Run(port, func(t *testing.T) {
@@ -421,67 +430,66 @@ func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.
 				t.Fatalf("install failed:\n%s", r.out)
 			}
 			for _, s := range []string{
-				"dbtrail server add --help shows the SQL",
-				"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <db> --publication <name>\nIt then asks once whether the PostgreSQL port may forward with that user, read-only and only to the copy's tables (Enter is yes).\n",
-				"https://www.dbtrail.com/docs/postgresql/quickstart/",
-				"SELECT on your tables",
-				`sudo ln -s "` + r.dir + `/dbtrail" /usr/local/bin/dbtrail`,
-				"ssh -L " + port + ":127.0.0.1:" + port + " <user>@",
+				"Create DBTrail's user (shows the SQL to run on your MySQL with that login):\n       " + r.dir + "/dbtrail server add --help\n",
+				"Keep the password it prints: it is shown only once.",
+				"MySQL on this machine? Use -h host.docker.internal (it must listen beyond 127.0.0.1).",
+				"Browser: http://127.0.0.1:" + port + " · remote machine: ssh -L " + port + ":127.0.0.1:" + port + " <user>@<this machine>\n",
+				"History is in this stack's Docker volumes: docker compose down -v deletes it.\n",
+				"A PostgreSQL server instead: https://www.dbtrail.com/docs/postgresql/quickstart/\n",
+				"Stop, upgrade, back it up: " + startPage + "#day-to-day\n",
 			} {
 				if !strings.Contains(r.out, s) {
 					t.Errorf("the end text lacks %q:\n%s", s, r.out)
 				}
 			}
-			// The steps come first, then the browser, then PostgreSQL.
-			if i, j := strings.Index(r.out, "5. Heavy query."), strings.Index(r.out, "--flavor postgres"); i < 0 || j < i {
-				t.Errorf("PostgreSQL is not after the five steps:\n%s", r.out)
-			}
+			inOrder(t, r.out, "3  First copy", "Then send heavy queries", "Browser: ", "History is in", "A PostgreSQL server instead", "Stop, upgrade, back it up")
 		})
+	}
+}
+
+// inOrder checks each of parts is in out after the one before it.
+func inOrder(t *testing.T, out string, parts ...string) {
+	t.Helper()
+	at := 0
+	for _, s := range parts {
+		i := strings.Index(out[at:], s)
+		if i < 0 {
+			t.Fatalf("after %q the end text lacks %q, in this order: %q\n%s", out[max(0, at-40):at], s, parts, out)
+		}
+		at += i + len(s)
 	}
 }
 
 // With the dbtrail command, the end text's steps are its commands, to copy
 // and paste with no browser, and the web interface comes after them as the
-// other way. On both doors: steps 1 to 5 are commands, then "Prefer a
-// browser?" with the sign-in and the tunnel, and no web-interface step.
+// other way, on one line. On both doors.
 func TestInstaller_terminalStepsComeFirst(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		env     []string
 		connect string
 	}{
-		{"mysql", nil, "/dbtrail server add -h <host> -u dbtrail -p"},
-		{"postgres", []string{"DBTRAIL_FOR=postgres"}, "/dbtrail server add --flavor postgres -h <host>"},
+		{"mysql", nil, "dbtrail server add -h <host> -u dbtrail -p"},
+		{"postgres", []string{"DBTRAIL_FOR=postgres"}, "dbtrail server add --flavor postgres -h <host>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := install(t, tc.env...)
 			if r.failed {
 				t.Fatalf("install failed:\n%s", r.out)
 			}
-			order := []string{
-				"Next steps, from this terminal.",
-				"2. Connect.",
+			inOrder(t, r.out,
+				"Copy and paste each command:",
+				"2  Connect",
 				tc.connect,
-				"3. First copy.",
-				"/dbtrail snapshot run <name>",
-				"4. ",
-				"/dbtrail port status",
-				"5. Heavy ",
-				"Prefer a browser?",
-				"create a username and password",
+				"3  First copy",
+				"dbtrail snapshot run <name>",
+				"dbtrail port status",
+				"Browser: http://127.0.0.1:8090",
 				"ssh -L 8090:127.0.0.1:8090 <user>@",
-			}
-			at := 0
-			for _, s := range order {
-				i := strings.Index(r.out[at:], s)
-				if i < 0 {
-					t.Fatalf("after %q the end text lacks %q, in this order: %q\n%s", r.out[max(0, at-40):at], s, order, r.out)
-				}
-				at += i + len(s)
-			}
-			for _, gone := range []string{"1. Sign in.", "On Snapshots, press", "On Settings,", "Or from this terminal"} {
+			)
+			for _, gone := range []string{"Sign in:", "On Snapshots, press", "On Settings,", "Prefer a browser?", "Next steps"} {
 				if strings.Contains(r.out, gone) {
-					t.Errorf("with the command, the end text still has the web interface's step %q:\n%s", gone, r.out)
+					t.Errorf("with the command, the end text still has %q:\n%s", gone, r.out)
 				}
 			}
 		})
@@ -499,17 +507,129 @@ func TestInstaller_withoutTheDbtrailCommandStillInstalls(t *testing.T) {
 	if !strings.Contains(r.out, "could not download the dbtrail command") {
 		t.Errorf("the failed download is not said:\n%s", r.out)
 	}
-	if strings.Contains(r.out, "/dbtrail server add") || strings.Contains(r.out, "./dbtrail user") || strings.Contains(r.out, "ln -s") {
+	if strings.Contains(r.out, "dbtrail server add") || strings.Contains(r.out, "ln -s") {
 		t.Errorf("the end text shows commands that are not there:\n%s", r.out)
 	}
-	if strings.Contains(r.out, "Prefer a browser?") || !strings.Contains(r.out, "1. Sign in.") {
+	if strings.Contains(r.out, "Browser: ") || !strings.Contains(r.out, "1  Sign in: open http://127.0.0.1:8090") {
 		t.Errorf("without the command, the steps are not the web interface's:\n%s", r.out)
+	}
+	if !strings.Contains(r.out, "Remote machine? From your computer: ssh -L 8090:127.0.0.1:8090 <user>@") {
+		t.Errorf("without the command, the tunnel for a remote machine is gone:\n%s", r.out)
 	}
 	if !strings.Contains(r.out, "https://www.dbtrail.com/docs/postgresql/quickstart/") {
 		t.Errorf("without the command, the end text no longer names the PostgreSQL page:\n%s", r.out)
 	}
-	if !strings.Contains(r.out, "bintrail-console user set-password") {
-		t.Errorf("the way to reset the login is gone:\n%s", r.out)
+}
+
+// A folder with a space: the commands carry its full path in quotes, so
+// they still paste as one word.
+func TestInstaller_aFolderWithASpaceIsQuoted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "my stack")
+	r := install(t, "DBTRAIL_DIR="+dir)
+	if r.failed {
+		t.Fatalf("install failed:\n%s", r.out)
+	}
+	for _, s := range []string{
+		"\n       \"" + dir + "/dbtrail\" server add -h <host> -u dbtrail -p\n",
+		"sudo ln -s \"" + dir + "/dbtrail\" /usr/local/bin/dbtrail",
+	} {
+		if !strings.Contains(r.out, s) {
+			t.Errorf("the end text lacks %q:\n%s", s, r.out)
+		}
+	}
+}
+
+// The end text stays short: on every path the stand-ins reach, from its
+// first line to its last, at most endTextMaxLines lines. It was about fifty
+// before; it grows back one sensible line at a time unless something says no.
+const endTextMaxLines = 25
+
+func TestInstaller_endTextIsShort(t *testing.T) {
+	for _, env := range [][]string{
+		nil, {"STUB_NO_CLI=1"}, {"BUSY_PORTS=3309"}, {"DBTRAIL_REF=main"},
+		{"DBTRAIL_FOR=postgres"}, {"DBTRAIL_FOR=postgres", "STUB_NO_CLI=1"}, {"DBTRAIL_FOR=postgres", "BUSY_PORTS=5433"},
+	} {
+		t.Run(strings.Join(append([]string{"default"}, env...), " "), func(t *testing.T) {
+			r := install(t, env...)
+			loc := upRE.FindStringIndex(r.out)
+			if r.failed || loc == nil {
+				t.Fatalf("install failed:\n%s", r.out)
+			}
+			end := strings.TrimRight(r.out[loc[0]:], "\n")
+			if n := strings.Count(end, "\n") + 1; n > endTextMaxLines || n < 10 {
+				t.Errorf("the end text is %d lines, want 10 to %d:\n%s", n, endTextMaxLines, end)
+			}
+		})
+	}
+}
+
+// ansiRE is a color or style escape sequence.
+var ansiRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// Colors only on a terminal, and the same words with or without them: under
+// a terminal (util-linux script gives the installer one) the end text has
+// color, and with it taken out it is the text of a run without a terminal.
+// NO_COLOR and TERM=dumb turn every color off.
+func TestInstaller_colorsOnlyOnATerminal(t *testing.T) {
+	if _, err := exec.LookPath("script"); err != nil {
+		t.Skip("no script(1) here to give the installer a terminal")
+	}
+	ending := func(r run, out string) string {
+		loc := upRE.FindStringIndex(out)
+		if loc == nil {
+			t.Fatalf("no end text:\n%q", out)
+		}
+		return strings.ReplaceAll(out[loc[0]:], filepath.Dir(r.dir), "<tmp>")
+	}
+	for _, door := range []string{"mysql", "postgres"} {
+		t.Run(door, func(t *testing.T) {
+			// A terminal type that has colors, but no terminal: still no color.
+			plain := install(t, "DBTRAIL_FOR="+door, "TERM=xterm-256color", "COLORTERM=truecolor")
+			if plain.failed {
+				t.Fatalf("install failed:\n%s", plain.out)
+			}
+			if strings.Contains(plain.out, "\x1b[") {
+				t.Errorf("colors without a terminal:\n%q", plain.out)
+			}
+			want := ending(plain, plain.out)
+			for _, tc := range []struct {
+				name  string
+				env   []string
+				color bool
+			}{
+				{"a terminal", []string{"TERM=xterm-256color", "COLORTERM=truecolor"}, true},
+				{"NO_COLOR", []string{"TERM=xterm-256color", "COLORTERM=truecolor", "NO_COLOR=1"}, false},
+				{"TERM=dumb", []string{"TERM=dumb"}, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cmd, dir, _, _ := installerCmd(t, "install.sh", nil, append([]string{"DBTRAIL_FOR=" + door, "SHELL=/bin/sh"}, tc.env...)...)
+					sh := cmd.Args[len(cmd.Args)-1]
+					cmd.Path, _ = exec.LookPath("script")
+					cmd.Args = []string{"script", "-qec", "sh '" + sh + "'", "/dev/null"}
+					b, err := cmd.CombinedOutput()
+					out := strings.ReplaceAll(string(b), "\r", "")
+					if err != nil {
+						t.Fatalf("install under a terminal failed: %v\n%s", err, out)
+					}
+					r := run{dir: dir}
+					has := strings.Contains(out, "\x1b[")
+					if has != tc.color {
+						t.Errorf("colors = %v, want %v:\n%q", has, tc.color, ending(r, out))
+					}
+					if tc.color {
+						// The check in green and bold, the step numbers in bold, the commands in color.
+						for _, s := range []string{"\x1b[1m✓ DBTrail ", "\x1b[1m1\x1b[0m  ", "dbtrail snapshot run <name>\x1b[0m"} {
+							if !strings.Contains(out, s) {
+								t.Errorf("under a terminal the end text lacks %q:\n%q", s, ending(r, out))
+							}
+						}
+					}
+					if got := ansiRE.ReplaceAllString(ending(r, out), ""); got != want {
+						t.Errorf("without its colors the end text is not the plain one:\n got:\n%s\nwant:\n%s", got, want)
+					}
+				})
+			}
+		})
 	}
 }
 

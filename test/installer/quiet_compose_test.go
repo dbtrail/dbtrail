@@ -40,7 +40,7 @@ func TestInstaller_dockersMessagesGoToTheLog(t *testing.T) {
 	for _, forWhom := range []string{"mysql", "postgres"} {
 		t.Run(forWhom, func(t *testing.T) {
 			r := install(t, "DBTRAIL_FOR="+forWhom)
-			if r.failed || !strings.Contains(r.out, "DBTrail is up.") {
+			if r.failed || !isUp(r.out) {
 				t.Fatalf("the install did not finish:\n%s", r.out)
 			}
 			for _, h := range dockerOnScreen(r.out) {
