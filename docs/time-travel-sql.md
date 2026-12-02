@@ -1255,6 +1255,27 @@ The decision, in order, for every statement:
    that sets the variable to 2 itself gets it, and its statements then stay
    on MySQL (`explain_failed`), as they do when the source refuses the `SET`.
    MySQL 8.0, 8.4 and MariaDB are sent nothing.
+
+   **A statement the plan sent to the copy is remembered for five minutes**
+   (#3378). The `EXPLAIN` is not free: when a statement reads a derived table
+   of one row (`SELECT COUNT(*) FROM (SELECT DISTINCT ...) t`), MySQL builds
+   that table while it plans, so the `EXPLAIN` runs part of the statement on
+   your MySQL. A report of that kind paid 2 to 11 seconds of `EXPLAIN` on
+   MySQL before the copy answered it in 2. So once a statement's plan sends
+   it to the copy, the next statements of the same shape, on any connection
+   to that server, go to the copy without an `EXPLAIN` for five minutes. The
+   shape is the statement with its values left out: the same report run with
+   other numbers or strings is one shape. A statement that would have been
+   cheap with its own values then goes to the copy too, while the shape is
+   remembered. Not remembered: a cheap plan, an `EXPLAIN` that failed, and
+   a statement whose `LIMIT` of at most 1,000 rows decides (each is asked
+   about as before). Every other step still runs for each statement. The
+   reason reads as the first one's, followed by `remembered from an earlier
+   statement of this shape, not explained again`. The memory holds up to
+   256 shapes per server, is kept per database and per threshold, and is
+   emptied when the server's forwarding account or source address changes,
+   when the server is deleted, and when the router restarts. A new index or
+   an `ANALYZE TABLE` on your MySQL reaches routing within the five minutes.
 6. The age of the copy is not checked by default. A plan the copy should
    take goes on to the next step whatever the age of the copy's snapshot,
    unless the server has a lag limit of its own: then, once the copy knows
