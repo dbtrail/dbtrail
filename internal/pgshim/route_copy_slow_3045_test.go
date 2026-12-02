@@ -11,89 +11,178 @@ import (
 	"time"
 )
 
-// A shape the copy was chosen for within the band is kept on the source once
-// the copy took longer than costCopySlow for it (#3045); a plan past the
-// band's top stays the copy's, slow or not.
+// copySlowSession is a connection of a server whose sides are sides.
+func copySlowSession(sides *CostSides, logger *slog.Logger) *session {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: logger}
+}
+
+// answerOnCopy decides q at pl on s and, when it goes to the copy, settles it
+// as answered there in took. It reports whether it went to the copy.
+func answerOnCopy(t *testing.T, s *session, pl pgPlan, q string, d routeDecision, took time.Duration, failed bool) bool {
+	t.Helper()
+	toCopy, _, _ := s.bandedToCopy(DefaultCostPolicy(), pl, q, false)
+	if toCopy {
+		s.settleCostSide(q, d, took, failed)
+	}
+	return toCopy
+}
+
+// A shape the copy was chosen for within the band goes to the source once
+// costCopySlowRun of the copy's answers in a row took longer than
+// costCopySlow (#3045); fewer, a run broken by an answer in time, a plan
+// past the band's top, or answers that were not the copy's own, do not.
 func TestSettleCostSide_3045_copySlow(t *testing.T) {
 	const q = "SELECT n FROM near WHERE k = 1"
 	answered := routeDecision{RouteCopy, ReasonAnswersTheSame}
 	slow, fast := 20*time.Second, 2*time.Second
+	run := func(n int, took time.Duration) []time.Duration {
+		out := make([]time.Duration, n)
+		for i := range out {
+			out[i] = took
+		}
+		return out
+	}
 	for _, tc := range []struct {
 		name   string
 		pl     pgPlan
 		d      routeDecision
-		took   time.Duration
+		times  []time.Duration
 		failed bool
-		// want is the side the shape is remembered on afterwards.
-		want string
+		// toSource: the next statement of the shape goes to the source.
+		toSource bool
 	}{
-		{"near and slow", pgPlan{cost: 52000}, answered, slow, false, RouteSource},
-		{"just over the threshold, slow", pgPlan{cost: 50000}, answered, slow, false, RouteSource},
-		{"just under the band's top, slow", pgPlan{cost: 54999}, answered, slow, false, RouteSource},
-		{"near and in time", pgPlan{cost: 52000}, answered, fast, false, RouteCopy},
-		{"near, exactly at the slow mark", pgPlan{cost: 52000}, answered, 10 * time.Second, false, RouteCopy},
-		{"near, just past the slow mark", pgPlan{cost: 52000}, answered, 10*time.Second + time.Millisecond, false, RouteSource},
-		{"near, the slowest where the copy was the better side", pgPlan{cost: 52000}, answered, 7300 * time.Millisecond, false, RouteCopy},
-		{"at the band's top, slow", pgPlan{cost: 55000}, answered, slow, false, RouteCopy},
-		{"a report, slow", pgPlan{cost: 98367}, answered, slow, false, RouteCopy},
-		{"near and slow, but failed", pgPlan{cost: 52000}, answered, slow, true, ""},
-		{"near and slow, answered by the source instead", pgPlan{cost: 52000}, routeDecision{RouteSource, "copy_too_old"}, slow, false, ""},
-		{"near and slow, the copy for another reason", pgPlan{cost: 52000}, routeDecision{RouteCopy, ReasonSourceUnreachable}, slow, false, ""},
-		{"a scan near its rows, slow", pgPlan{cost: 10, maxSeqScanRows: 1050000}, answered, slow, false, RouteSource},
-		{"a scan past the band, slow", pgPlan{cost: 10, maxSeqScanRows: 1100000}, answered, slow, false, RouteCopy},
-		{"near by cost, a scan past the band, slow", pgPlan{cost: 52000, maxSeqScanRows: 2e6}, answered, slow, false, RouteCopy},
+		{"near, a run of slow answers", pgPlan{cost: 52000}, answered, run(costCopySlowRun, slow), false, true},
+		{"just over the threshold", pgPlan{cost: 50000}, answered, run(costCopySlowRun, slow), false, true},
+		{"just under the band's top", pgPlan{cost: 54999}, answered, run(costCopySlowRun, slow), false, true},
+		{"near, one short of a run", pgPlan{cost: 52000}, answered, run(costCopySlowRun-1, slow), false, false},
+		{"near, a single slow answer", pgPlan{cost: 52000}, answered, run(1, slow), false, false},
+		{"near, a run broken by an answer in time", pgPlan{cost: 52000}, answered,
+			append(append(run(costCopySlowRun-1, slow), fast), run(costCopySlowRun-1, slow)...), false, false},
+		{"near, answers in time", pgPlan{cost: 52000}, answered, run(20, fast), false, false},
+		{"near, exactly at the slow mark", pgPlan{cost: 52000}, answered, run(costCopySlowRun, 10*time.Second), false, false},
+		{"near, just past the slow mark", pgPlan{cost: 52000}, answered, run(costCopySlowRun, 10*time.Second+time.Millisecond), false, true},
+		{"near, the slowest answers where the copy was the better side", pgPlan{cost: 52000}, answered,
+			[]time.Duration{17 * time.Second, 10170 * time.Millisecond, fast, 16 * time.Second, 11 * time.Second, fast, 12 * time.Second}, false, false},
+		{"at the band's top", pgPlan{cost: 55000}, answered, run(costCopySlowRun, slow), false, false},
+		{"a report", pgPlan{cost: 98367}, answered, run(costCopySlowRun, slow), false, false},
+		{"near, slow but failed", pgPlan{cost: 52000}, answered, run(costCopySlowRun, slow), true, false},
+		{"near, slow, answered by the source instead", pgPlan{cost: 52000}, routeDecision{RouteSource, ReasonCopyTooOld}, run(costCopySlowRun, slow), false, false},
+		{"near, slow, the copy for another reason", pgPlan{cost: 52000}, routeDecision{RouteCopy, ReasonSourceUnreachable}, run(costCopySlowRun, slow), false, false},
+		{"a scan near its rows", pgPlan{cost: 10, maxSeqScanRows: 1050000}, answered, run(costCopySlowRun, slow), false, true},
+		{"a scan past the band", pgPlan{cost: 10, maxSeqScanRows: 1100000}, answered, run(costCopySlowRun, slow), false, false},
+		{"near by cost, a scan past the band", pgPlan{cost: 52000, maxSeqScanRows: 2e6}, answered, run(costCopySlowRun, slow), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sides := &CostSides{}
-			s := &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: slog.New(slog.DiscardHandler)}
-			pol := DefaultCostPolicy()
-			if got, why := s.bandedToCopy(pol, tc.pl, q, false); !got {
-				t.Fatalf("a new shape at %+v went to the source: %s", tc.pl, why)
+			s := copySlowSession(&CostSides{}, nil)
+			for i, took := range tc.times {
+				if !answerOnCopy(t, s, tc.pl, q, tc.d, took, tc.failed) {
+					t.Fatalf("statement %d went to the source before the answers were in", i)
+				}
+				if s.pendingSide != nil {
+					t.Fatal("the pending side was not cleared")
+				}
 			}
-			s.settleCostSide(q, tc.d, tc.took, tc.failed)
-			if got := sides.last(s.costVerdictKey(q)); got != tc.want {
-				t.Errorf("remembered on %q, want %q", got, tc.want)
+			toCopy, slow, why := s.bandedToCopy(DefaultCostPolicy(), tc.pl, q, false)
+			if toCopy == tc.toSource || slow != tc.toSource {
+				t.Errorf("next statement: to the copy %v, slow %v (%s); want to the source: %v", toCopy, slow, why, tc.toSource)
 			}
-			if s.pendingSide != nil {
-				t.Error("the pending side was not cleared")
+			if tc.toSource && !strings.Contains(why, "in a row of the copy") {
+				t.Errorf("why does not say the copy was slow: %s", why)
 			}
 		})
 	}
 }
 
-// Once kept on the source for the copy's time, the shape stays there while
-// its plan moves within the band, and goes back to the copy only past the
-// band's top. A prepared statement's plan without values, and another
-// shape, are not moved by it.
-func TestSettleCostSide_3045_keptUntilPastTheBand(t *testing.T) {
-	sides := &CostSides{}
-	s := &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: slog.New(slog.DiscardHandler)}
+// Found slow, a shape goes to the source while its plan stays within the
+// band, for costCopySlowFor; then the copy is tried again, the side the band
+// holds it on being the copy's still. A plan past the band's top is the
+// copy's meanwhile. A prepared statement's plan without values, and another
+// shape, are not moved.
+func TestSettleCostSide_3045_lapses(t *testing.T) {
+	was := costCopySlowFor
+	costCopySlowFor = 200 * time.Millisecond
+	t.Cleanup(func() { costCopySlowFor = was })
+	s := copySlowSession(&CostSides{}, nil)
 	pol := DefaultCostPolicy()
 	const q = "SELECT n FROM near WHERE k = 1"
 	answered := routeDecision{RouteCopy, ReasonAnswersTheSame}
-	s.bandedToCopy(pol, pgPlan{cost: 52000}, q, false)
-	s.settleCostSide(q, answered, 20*time.Second, false)
-	for i, c := range []float64{52000, 54999, 48000, 46000, 50500} {
-		if got, why := s.bandedToCopy(pol, pgPlan{cost: c}, q, false); got {
-			t.Errorf("statement %d at %.0f went back to the copy: %s", i, c, why)
+	for range costCopySlowRun {
+		answerOnCopy(t, s, pgPlan{cost: 52000}, q, answered, 20*time.Second, false)
+	}
+	for i, c := range []float64{52000, 54999, 48000, 45000} {
+		if toCopy, slow, why := s.bandedToCopy(pol, pgPlan{cost: c}, q, false); toCopy || !slow {
+			t.Errorf("statement %d at %.0f: to the copy %v, slow %v (%s)", i, c, toCopy, slow, why)
 		}
 	}
-	if got, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, q, true); !got {
-		t.Error("the prepared statement's own side was moved by the simple query's time")
+	if toCopy, _, _ := s.bandedToCopy(pol, pgPlan{cost: 55000}, q, false); !toCopy {
+		t.Error("a plan at the band's top was sent to the source")
 	}
 	s.pendingSide = nil
-	if got, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, "SELECT m FROM other WHERE k = 1", false); !got {
+	if toCopy, _, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, q, true); !toCopy {
+		t.Error("the prepared statement's own shape was moved by the simple query's answers")
+	}
+	s.pendingSide = nil
+	if toCopy, _, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, "SELECT m FROM other WHERE k = 1", false); !toCopy {
 		t.Error("another shape was moved")
 	}
 	s.pendingSide = nil
-	if got, _ := s.bandedToCopy(pol, pgPlan{cost: 55000}, q, false); !got {
-		t.Error("a plan at the band's top was held on the source")
+	time.Sleep(costCopySlowFor + 50*time.Millisecond)
+	for i, c := range []float64{52000, 48000} {
+		toCopy, slow, why := s.bandedToCopy(pol, pgPlan{cost: c}, q, false)
+		if !toCopy || slow {
+			t.Errorf("after the mark lapsed, statement %d at %.0f: to the copy %v, slow %v (%s)", i, c, toCopy, slow, why)
+		}
+		s.pendingSide = nil
+	}
+	// Tried again: one slow answer does not send it back at once.
+	answerOnCopy(t, s, pgPlan{cost: 52000}, q, answered, 20*time.Second, false)
+	if toCopy, _, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, q, false); !toCopy {
+		t.Error("a single slow answer after the mark lapsed sent the shape back to the source")
+	}
+}
+
+// Statements of one shape decided for the copy together: a run of slow
+// answers is settled first, then the ones in time that were already running
+// there. The shape stays on the source, and that is said once, however many
+// slow answers come back.
+func TestSettleCostSide_3045_slowThenInTime(t *testing.T) {
+	sides := &CostSides{}
+	var logs strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	pol := DefaultCostPolicy()
+	const q = "SELECT n FROM near WHERE k = 1"
+	answered := routeDecision{RouteCopy, ReasonAnswersTheSame}
+	conns := make([]*session, 3*costCopySlowRun)
+	for i := range conns {
+		conns[i] = copySlowSession(sides, logger)
+		if toCopy, _, why := conns[i].bandedToCopy(pol, pgPlan{cost: 52000}, q, false); !toCopy {
+			t.Fatalf("connection %d went to the source: %s", i, why)
+		}
+	}
+	for _, s := range conns[:2*costCopySlowRun] {
+		s.settleCostSide(q, answered, 20*time.Second, false)
+	}
+	for _, s := range conns[2*costCopySlowRun:] {
+		s.settleCostSide(q, answered, time.Second, false)
+	}
+	if toCopy, slow, why := conns[0].bandedToCopy(pol, pgPlan{cost: 52000}, q, false); toCopy || !slow {
+		t.Errorf("after a run of slow answers and %d in time: to the copy %v, slow %v (%s)", costCopySlowRun, toCopy, slow, why)
+	}
+	if n := strings.Count(logs.String(), "slow on the copy"); n != 1 {
+		t.Errorf("said %d times that the shape was slow on the copy, want once:\n%s", n, logs.String())
+	}
+	if got := sides.last(conns[0].costVerdictKey(q)); got != RouteCopy {
+		t.Errorf("the side the band holds the shape on is %q, want the copy's", got)
 	}
 }
 
 // Through the port: a copy slower than costCopySlow for a shape near the
-// threshold sends that shape's next statements to the source, on any
-// connection of the server; a copy in time keeps them.
+// threshold sends that shape's statements to the source once a run of them
+// was slow, on any connection of the server, counted as copy_slow; a copy
+// in time keeps them.
 func TestRouteByCost_3045_slowCopy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -106,16 +195,24 @@ func TestRouteByCost_3045_slowCopy(t *testing.T) {
 	}
 	at := func(c int) string { return fmt.Sprintf("SELECT n FROM near WHERE k = %d", c) }
 	src := startFakeSource(t, plans)
+	copied := costOutcome{"7", "", RouteCopy, ReasonAnswersTheSame}
+	sourced := costOutcome{"42", "", RouteSource, ReasonCopySlow}
+	var costs []int
+	var onCopy []costOutcome
+	for range costCopySlowRun {
+		costs = append(costs, 52000)
+		onCopy = append(onCopy, copied)
+	}
 	for _, tc := range []struct {
 		name  string
 		delay time.Duration
 		costs []int
-		want  []string
+		want  []costOutcome
 	}{
-		{"slow", 150 * time.Millisecond, []int{52000, 52000, 54000, 48000, 52000, 56000},
-			[]string{RouteCopy, RouteSource, RouteSource, RouteSource, RouteSource, RouteCopy}},
-		{"in time", 0, []int{52000, 52000, 54000, 48000},
-			[]string{RouteCopy, RouteCopy, RouteCopy, RouteCopy}},
+		{"slow", 150 * time.Millisecond, append(append([]int{}, costs...), 52000, 54000, 48000, 56000),
+			append(append([]costOutcome{}, onCopy...), sourced, sourced, sourced, copied)},
+		{"in time", 0, append(append([]int{}, costs...), 52000, 54000, 48000),
+			append(append([]costOutcome{}, onCopy...), copied, copied, copied)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := &costLogin{src: src, sides: &CostSides{}, copyErr: func(st string) error {
@@ -126,9 +223,8 @@ func TestRouteByCost_3045_slowCopy(t *testing.T) {
 			}}
 			for i, c := range tc.costs {
 				conn := costPortConn(t, ctx, l)
-				got := costSimple(ctx, conn, l, at(c))
-				if got.code != "" || got.side != tc.want[i] {
-					t.Errorf("statement %d (cost %d): %+v, want the %s", i, c, got, tc.want[i])
+				if got := costSimple(ctx, conn, l, at(c)); got != tc.want[i] {
+					t.Errorf("statement %d (cost %d): %+v, want %+v", i, c, got, tc.want[i])
 				}
 				conn.Close(ctx)
 			}
@@ -136,9 +232,11 @@ func TestRouteByCost_3045_slowCopy(t *testing.T) {
 	}
 }
 
-// Many connections settling one shape at once, some slow and some in time:
-// the server's sides are written under their lock (run with -race), and
-// once every slow one is settled last the shape is the source's.
+// Many connections answered on the copy at once, in time and slow
+// interleaved: the server's sides are written under their lock (run with
+// -race), and the run the slow ones make sends the shape to the source.
+// (The other order, a run first and answers in time after it, is
+// TestSettleCostSide_3045_slowThenInTime.)
 func TestRouteByCost_3045_slowCopyConcurrent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -149,14 +247,14 @@ func TestRouteByCost_3045_slowCopyConcurrent(t *testing.T) {
 	plans["k = "] = plan(`{"Node Type": "Index Scan", "Total Cost": 52000, "Plan Rows": 10}`)
 	src := startFakeSource(t, plans)
 	l := &costLogin{src: src, sides: &CostSides{}, copyErr: func(st string) error {
-		// Even keys are in time, odd ones slow: the slow ones finish last.
-		if strings.Contains(st, "near") && !strings.HasSuffix(strings.TrimSpace(st), "0") {
+		// Keys ending in 0 are slow; the rest answer at once.
+		if strings.Contains(st, "near") && strings.HasSuffix(strings.TrimSpace(st), "0") {
 			time.Sleep(150 * time.Millisecond)
 		}
 		return nil
 	}}
 	var wg sync.WaitGroup
-	for i := range 8 {
+	for i := range 4 * costCopySlowRun {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -170,63 +268,33 @@ func TestRouteByCost_3045_slowCopyConcurrent(t *testing.T) {
 	wg.Wait()
 	conn := costPortConn(t, ctx, l)
 	defer conn.Close(ctx)
-	if got := costSimple(ctx, conn, l, "SELECT n FROM near WHERE k = 1"); got.side != RouteSource {
-		t.Errorf("after slow answers of the copy: %+v, want the source", got)
+	if got := costSimple(ctx, conn, l, "SELECT n FROM near WHERE k = 1"); got.side != RouteSource || got.reason != ReasonCopySlow {
+		t.Errorf("after a run of slow answers of the copy: %+v, want the source for copy_slow", got)
 	}
 }
 
-// Statements of one shape decided for the copy together: the slow one is
-// settled first, then the ones in time that were already running there.
-// The shape stays on the source, and that is said once, however many slow
-// answers come back.
-func TestSettleCostSide_3045_slowThenInTime(t *testing.T) {
-	sides := &CostSides{}
-	var logs strings.Builder
-	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	pol := DefaultCostPolicy()
-	const q = "SELECT n FROM near WHERE k = 1"
-	answered := routeDecision{RouteCopy, ReasonAnswersTheSame}
-	conns := make([]*session, 6)
-	for i := range conns {
-		conns[i] = &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: logger}
-		if got, why := conns[i].bandedToCopy(pol, pgPlan{cost: 52000}, q, false); !got {
-			t.Fatalf("connection %d went to the source: %s", i, why)
+func TestCostSides_copyAnswered(t *testing.T) {
+	var c CostSides
+	now := time.Now()
+	for i := range costCopySlowRun - 1 {
+		if c.copyAnswered("k", true, now) {
+			t.Fatalf("marked after %d slow answers", i+1)
 		}
 	}
-	conns[0].settleCostSide(q, answered, 20*time.Second, false)
-	conns[1].settleCostSide(q, answered, 30*time.Second, false)
-	for _, s := range conns[2:] {
-		s.settleCostSide(q, answered, time.Second, false)
+	if !c.copyAnswered("k", true, now) || !c.slowSince("k").Equal(now) {
+		t.Fatal("a run of slow answers did not mark the shape")
 	}
-	if got := sides.last(conns[0].costVerdictKey(q)); got != RouteSource {
-		t.Errorf("after a slow answer and %d in time: remembered on %q, want the source", len(conns)-2, got)
+	for range costCopySlowRun {
+		if c.copyAnswered("k", true, now.Add(time.Second)) {
+			t.Error("a run while the mark holds was said again")
+		}
 	}
-	if n := strings.Count(logs.String(), "slow on the copy"); n != 1 {
-		t.Errorf("said %d times that the shape was slow on the copy, want once:\n%s", n, logs.String())
-	}
-	// An answer in time still notes the copy when nothing moved the side.
-	s := &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: logger}
-	const other = "SELECT m FROM other WHERE k = 1"
-	s.bandedToCopy(pol, pgPlan{cost: 52000}, other, false)
-	s.settleCostSide(other, answered, time.Second, false)
-	if got := sides.last(s.costVerdictKey(other)); got != RouteCopy {
-		t.Errorf("an answer in time was not noted: %q", got)
-	}
-}
-
-func TestCostSides_noteIf(t *testing.T) {
-	var c CostSides
-	if !c.noteIf("k", "", RouteCopy) || c.last("k") != RouteCopy {
-		t.Fatal("a new key was not noted")
-	}
-	if c.noteIf("k", "", RouteSource) || c.last("k") != RouteCopy {
-		t.Error("noted over a side that had moved")
-	}
-	if was := c.note("k", RouteSource); was != RouteCopy {
-		t.Errorf("note replaced %q, want the copy", was)
+	c.copyAnswered("k", false, now)
+	if c.slowSince("k").IsZero() || c.last("k") != RouteCopy {
+		t.Error("an answer in time undid the mark, or the side is not the copy's")
 	}
 	var nilSides *CostSides
-	if nilSides.noteIf("k", "", RouteCopy) {
-		t.Error("nil noted")
+	if nilSides.copyAnswered("k", true, now) || !nilSides.slowSince("k").IsZero() {
+		t.Error("nil remembered")
 	}
 }

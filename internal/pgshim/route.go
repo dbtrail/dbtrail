@@ -62,6 +62,7 @@ const (
 	ReasonCopyColumnsDiffer = "copy_columns_differ" // the copy answered with a column it writes otherwise
 	ReasonCatalogNotOnCopy  = "catalog_not_on_copy" // a catalog statement the copy does not answer
 	ReasonCheapPlan         = "cheap_plan"          // the source's plan is below both thresholds (route_cost.go)
+	ReasonCopySlow          = "copy_slow"           // its plan is near a threshold and the copy was slow for its shape (route_cost.go, #3045)
 	ReasonExplainFailed     = "explain_failed"      // the source's plan could not be had: EXPLAIN did not run, or was not asked
 	ReasonCopyTooOld        = "copy_too_old"        // the copy's answer was older than one the source already gave this connection
 	ReasonTableNotCaptured  = "table_not_captured"  // it reads a table whose capture lost or dropped changes since its snapshot (not_captured.go)

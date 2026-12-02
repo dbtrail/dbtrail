@@ -102,6 +102,7 @@ var reasonMeans = map[string]string{
 	ReasonReadOnly:          "not a read, and the port sends nothing that writes to the source",
 	ReasonCaptureGate:       "the server forwards with the capture account, and the statement is not a SELECT whose every table is a table of the copy, so the copy answered it",
 	ReasonCheapPlan:         "the statement is cheap on the source, by its plan there, and the copy has no index",
+	ReasonCopySlow:          "the statement's plan on the source is near the threshold for the copy, and the copy's last answers for statements of its shape were slow, so the source answers it for a while",
 	ReasonResultOverRowCap:  "the statement is expensive on the source, and its plan there says it returns more rows than the port tries on the copy (10,000, or the row cap when lower), so the source answers it",
 	ReasonHeavyOnCopy:       "the statement is expensive on the source, so the copy answered it, though its answer may differ from PostgreSQL's (an order of text, a decimal, a char(n)'s padding)",
 	ReasonExplainFailed:     "the source's plan for the statement could not be had, so the source answers it",

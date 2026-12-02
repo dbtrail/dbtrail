@@ -105,14 +105,14 @@ func TestBandedToCopy_3045_keys(t *testing.T) {
 	s := &session{bound: &Binding{Forward: &Forward{Sides: sides}}, logger: slog.New(slog.DiscardHandler)}
 	pol := DefaultCostPolicy()
 	const q = "SELECT n FROM near WHERE k = 1"
-	if got, _ := s.bandedToCopy(pol, pgPlan{cost: 48000}, q, false); got {
+	if got, _, _ := s.bandedToCopy(pol, pgPlan{cost: 48000}, q, false); got {
 		t.Fatal("under the threshold went to the copy")
 	}
 	// The same text, prepared: its own side, decided afresh.
-	if got, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, q, true); !got {
+	if got, _, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, q, true); !got {
 		t.Error("a prepared statement's plan was held by the simple query's side")
 	}
-	if got, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, q, false); got {
+	if got, _, _ := s.bandedToCopy(pol, pgPlan{cost: 52000}, q, false); got {
 		t.Error("the simple query lost its side to the prepared statement's")
 	}
 	before := len(sides.sides)

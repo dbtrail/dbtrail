@@ -415,10 +415,14 @@ func (s *session) routeByCostPlan(text string, generic bool) (d routeDecision, k
 		s.logger.Warn("pgshim: the source's plan could not be read; the statement goes to the source", "err", err)
 		return failed, true, nil, nil
 	}
-	toCopy, why := s.bandedToCopy(pol, pl, text, generic)
+	toCopy, slow, why := s.bandedToCopy(pol, pl, text, generic)
 	if !toCopy {
-		s.logger.Debug("pgshim: sent to the source", "reason", ReasonCheapPlan, "plan", why)
-		return routeDecision{RouteSource, ReasonCheapPlan}, true, nil, &pl
+		reason := ReasonCheapPlan
+		if slow {
+			reason = ReasonCopySlow
+		}
+		s.logger.Debug("pgshim: sent to the source", "reason", reason, "plan", why)
+		return routeDecision{RouteSource, reason}, true, nil, &pl
 	}
 	if generic {
 		// A plan asked for without the statement's values (a prepared
@@ -484,11 +488,23 @@ const costSideBand = 10
 const costSidesMax = 4096
 
 // CostSides is the side each statement shape of a server was last sent to by
-// its plan (#3045), shared by the server's connections. The zero value is
-// ready; nil remembers nothing.
+// its plan (#3045), and how the copy has been answering it, shared by the
+// server's connections under mu. The zero value is ready; nil remembers
+// nothing.
 type CostSides struct {
 	mu    sync.Mutex
-	sides map[string]string
+	sides map[string]costSide
+}
+
+// costSide is what a server remembers of one statement shape.
+type costSide struct {
+	// side is the side the shape was last sent to by its plan.
+	side string
+	// slowRun counts the copy's answers in a row that took longer than
+	// costCopySlow for a plan within the band; slowAt is when the last
+	// run reached costCopySlowRun, zero if none did.
+	slowRun int
+	slowAt  time.Time
 }
 
 func (c *CostSides) last(key string) string {
@@ -497,41 +513,62 @@ func (c *CostSides) last(key string) string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.sides[key]
+	return c.sides[key].side
 }
 
-// note remembers side for key and returns the side it replaces.
-func (c *CostSides) note(key, side string) (was string) {
+func (c *CostSides) note(key, side string) {
 	if c == nil {
-		return ""
+		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.noteLocked(key, side)
+	e := c.entry(key)
+	e.side = side
+	c.sides[key] = e
 }
 
-// noteIf remembers side for key only if the side remembered is still was,
-// and reports whether it did.
-func (c *CostSides) noteIf(key, was, side string) bool {
+// slowSince is when the copy was last found slow for the shape, zero if
+// never.
+func (c *CostSides) slowSince(key string) time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sides[key].slowAt
+}
+
+// copyAnswered notes that the copy answered the shape, slowly or in time,
+// and reports whether that made a run of costCopySlowRun slow answers that
+// marks the shape slow on the copy when it was not.
+func (c *CostSides) copyAnswered(key string, slow bool, now time.Time) (marked bool) {
 	if c == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.sides[key] != was {
-		return false
+	e := c.entry(key)
+	e.side = RouteCopy
+	switch {
+	case !slow:
+		e.slowRun = 0
+	case e.slowRun+1 < costCopySlowRun:
+		e.slowRun++
+	default:
+		e.slowRun = 0
+		marked = e.slowAt.IsZero() || now.Sub(e.slowAt) >= costCopySlowFor
+		e.slowAt = now
 	}
-	c.noteLocked(key, side)
-	return true
+	c.sides[key] = e
+	return marked
 }
 
-func (c *CostSides) noteLocked(key, side string) (was string) {
+// entry is key's entry, the map made or forgotten as needed; c.mu is held.
+func (c *CostSides) entry(key string) costSide {
 	if c.sides == nil || len(c.sides) >= costSidesMax {
-		c.sides = map[string]string{}
+		c.sides = map[string]costSide{}
 	}
-	was = c.sides[key]
-	c.sides[key] = side
-	return was
+	return c.sides[key]
 }
 
 // toCopyBanded is toCopy for a shape last sent to last (RouteSource,
@@ -560,19 +597,24 @@ func (p CostPolicy) atLeast(pl pgPlan, pct int) bool {
 }
 
 // A plan the copy is chosen for within the band can still be one the copy
-// answers far slower than the source (#3045): measured on a 10-million-row
+// answers far slower than the source (#3045): measured on a 2-million-row
 // table under 400 writes a second, a lookup by a column with no index whose
-// estimate sat 1 to 9 % over the threshold took the copy 14.7 to 18.4 s an
+// estimate sat up to 9 % over the threshold took the copy 14.7 to 18.4 s an
 // answer, and 50 clients got 4.8 to 5.3 answers a second from it, against
 // 11.2 to 13.1 when the source answered the same lookup. Such a shape is
-// kept on the source once the copy took longer than costCopySlow for it: it
-// is remembered as the source's, and the band holds it there for as long as
-// its plan stays under the band's top. A plan past the band's top is the
-// copy's by its plan alone, slow or not: the cheapest report measured costs
-// about twice the threshold, and it must never land on the source for the
-// copy's time. Nothing else forgets it: the side moves again when the plan
-// leaves the band (past its top to the copy, under its bottom it stays on
-// the source), or when the port restarts.
+// sent to the source for costCopySlowFor once costCopySlowRun of the copy's
+// answers in a row took longer than costCopySlow; then the copy is tried
+// again. The mark is kept apart from the side the band holds a shape on, so
+// when it lapses the shape goes where its plan and the band send it, and an
+// answer in time from a statement still running on the copy when the mark
+// was made does not undo it. A plan past the band's top is the copy's by its
+// plan alone, slow or not: the cheapest report measured costs about twice
+// the threshold, and it must never land on the source for the copy's time.
+//
+// The source's own time for the shape is not known here, so a copy slower
+// than the mark is taken to be the slower side; a single slow answer is not
+// enough, because a copy that is the better side has slow answers too while
+// it is being updated (below).
 //
 // The time is the one the client waited for the statement, from when the
 // port read it: the plan asked of the source, the wait for one of the
@@ -580,16 +622,26 @@ func (p CostPolicy) atLeast(pl pgPlan, pct int) bool {
 // stops before the rows are written to the client; for a prepared statement
 // it stops after its Execute is answered, rows included.
 
-// costCopySlow is how long the copy may take to answer a statement whose
-// plan was within the band before the shape is kept on the source. It sits
-// between two measurements of the same lookup by 50 clients: where the copy
-// was the better side (one box for everything, the source as busy as the
-// copy) its slowest answer took 7.3 s, and a mark of 5 s sent the lookup to
-// a source that then answered it slower, and its reads by key 100 times
-// slower; where the source was the better side, the copy took 14.7 to
-// 18.4 s an answer. The source's own time for the shape is not known here:
-// past this mark the copy is taken to be the slower side.
+// costCopySlow and costCopySlowRun are when the copy is found slow for a
+// shape whose plan was within the band: that many of its answers in a row
+// took longer than that. Measured with the same lookup by 50 clients on a
+// copy that was the better side (its answers took 1.8 to 3.2 s in the
+// middle, 50 to 39 answers a second against 18 when the source answered),
+// the longest run of answers over 10 s was 2, over 5 runs of 2 to 5
+// minutes; a single answer took up to 17 s while the copy was being
+// updated, and sending the lookup to the source on that one answer halved
+// the answers a second and made the reads by key 100 times slower. On a
+// copy as slow as #3045's, the fifth answer makes the run.
 var costCopySlow = 10 * time.Second
+
+const costCopySlowRun = 5
+
+// costCopySlowFor is how long a shape found slow on the copy is sent to the
+// source before the copy is tried again: about one scheduled update of the
+// copy, so a copy slow only while it was updated is not left aside for
+// long, and a copy slow for good costs at most a run of answers there every
+// five minutes.
+var costCopySlowFor = 5 * time.Minute
 
 // banded is threshold moved by pct percent, exact for whole thresholds.
 func banded(threshold float64, pct int) float64 { return threshold * float64(100+pct) / 100 }
@@ -598,39 +650,51 @@ func banded(threshold float64, pct int) float64 { return threshold * float64(100
 var bandWords = fmt.Sprintf("%d %%", costSideBand)
 
 // bandedToCopy is the plan's verdict for text on this connection's server,
-// kept within the band by the side the shape last went to, and remembered.
+// kept within the band by the side the shape last went to, and remembered;
+// slow says the source answers it because the copy was found slow for the
+// shape (costCopySlow).
 //
 // A prepared statement's plan, asked without its values (generic), is kept
 // apart from the same text's with values: the two costs can be far apart. A
 // statement read only in part (its shape ends with "…") is not remembered:
 // two statements can share that shape.
-func (s *session) bandedToCopy(pol CostPolicy, pl pgPlan, text string, generic bool) (bool, string) {
+func (s *session) bandedToCopy(pol CostPolicy, pl pgPlan, text string, generic bool) (toCopy, slow bool, why string) {
 	var sides *CostSides
 	if s.bound != nil && s.bound.Forward != nil {
 		sides = s.bound.Forward.Sides
 	}
 	if sides == nil || strings.HasSuffix(Fingerprint(text), "…") {
-		return pol.toCopy(pl)
+		toCopy, why = pol.toCopy(pl)
+		return toCopy, false, why
 	}
 	key := s.costVerdictKey(text)
 	if generic {
 		key += "\x00generic"
 	}
 	last := sides.last(key)
-	toCopy, why := pol.toCopyBanded(pl, last)
+	toCopy, why = pol.toCopyBanded(pl, last)
+	near := !pol.atLeast(pl, costSideBand)
+	if toCopy && near {
+		if at := sides.slowSince(key); !at.IsZero() && time.Since(at) < costCopySlowFor {
+			// The side it is held on is left as it is: once the mark lapses
+			// the shape goes where its plan and the band send it.
+			s.pendingSide = nil
+			return false, true, fmt.Sprintf("%s, but %d answers in a row of the copy for this statement shape took longer than %s, %s ago", why, costCopySlowRun, costCopySlow, time.Since(at).Round(time.Second))
+		}
+	}
 	if toCopy {
 		// Noted once the copy answered it (settleCostSide): a statement the
 		// copy then does not answer (a table capture did not keep whole, a
 		// busy copy, a refusal) did not go there by its plan.
-		s.pendingSide = &pendingCostSide{sides: sides, text: text, key: key, last: last, why: why, near: !pol.atLeast(pl, costSideBand)}
-		return true, why
+		s.pendingSide = &pendingCostSide{sides: sides, text: text, key: key, last: last, why: why, near: near}
+		return true, false, why
 	}
 	s.pendingSide = nil
 	if last != "" && last != RouteSource {
 		s.logger.Info("pgshim: a statement shape changed side by its plan", "from", last, "to", RouteSource, "plan", why)
 	}
 	sides.note(key, RouteSource)
-	return false, why
+	return false, false, why
 }
 
 // pendingCostSide is a plan's verdict for the copy, not remembered until the
@@ -640,22 +704,19 @@ type pendingCostSide struct {
 	text, key, last string
 	why             string
 	// near: the plan was under the band's top, where the copy's time for
-	// the shape may keep it on the source (costCopySlow).
+	// the shape may send it to the source (costCopySlow).
 	near bool
 }
 
 // settleCostSide is told which side answered stmt, and how long it took: the
-// shape is remembered as the copy's only if the copy gave it its answer, and
-// as the source's instead when its plan was within the band and the copy
-// took longer than costCopySlow. Anything else leaves what was remembered
-// as it was.
+// shape is remembered as the copy's only if the copy gave it its answer.
+// Anything else leaves what was remembered as it was. For a plan within the
+// band, the answer also counts toward a run of slow answers of the copy
+// (costCopySlowRun), or ends one.
 //
-// The server's sides are shared by its connections under CostSides.mu. A
-// slow answer always keeps the shape on the source; an answer in time
-// notes the copy only if the side is still the one the statement was
-// decided by: many statements of a shape can be on the copy at once, and
-// one decided before another's slow answer moved the shape to the source
-// must not move it back by finishing in time.
+// Of many statements of one shape on the copy at once, each counts as it
+// is answered, under CostSides.mu; an answer in time ends a run but not a
+// mark already made, which only lapses (costCopySlowFor).
 func (s *session) settleCostSide(stmt string, d routeDecision, took time.Duration, failed bool) {
 	p := s.pendingSide
 	if p == nil || p.text != stmt {
@@ -665,15 +726,9 @@ func (s *session) settleCostSide(stmt string, d routeDecision, took time.Duratio
 	if failed || d.side != RouteCopy || d.reason != ReasonAnswersTheSame {
 		return
 	}
-	if p.near && took > costCopySlow {
-		if was := p.sides.note(p.key, RouteSource); was != RouteSource {
-			s.logger.Info("pgshim: a statement shape near the threshold was slow on the copy; the source answers it while its plan stays under the band's top",
-				"took", took.Round(time.Millisecond), "slow", costCopySlow, "plan", p.why)
-		}
-		return
-	}
-	if !p.sides.noteIf(p.key, p.last, RouteCopy) {
-		return
+	if p.sides.copyAnswered(p.key, p.near && took > costCopySlow, time.Now()) {
+		s.logger.Info("pgshim: a statement shape near the threshold was slow on the copy; the source answers it for a while",
+			"answers_in_a_row", costCopySlowRun, "each_over", costCopySlow, "last_took", took.Round(time.Millisecond), "for", costCopySlowFor, "plan", p.why)
 	}
 	if p.last != "" && p.last != RouteCopy {
 		s.logger.Info("pgshim: a statement shape changed side by its plan", "from", p.last, "to", RouteCopy, "plan", p.why)

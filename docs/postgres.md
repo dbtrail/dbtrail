@@ -2506,6 +2506,24 @@ sends it to the copy only when:
 Anything else is answered by the source (`cheap_plan` in `/status`). 0 turns
 one rule off; both cannot be 0.
 
+**A statement near the threshold keeps its side.** A plan's estimate moves a
+little as a table grows, so a statement whose cost sits near the threshold
+would change side on its own. Per server and across its connections, a
+statement shape keeps the side that last answered it by its plan while the
+plan stays within 10 % of the threshold: it goes to the copy from 55,000, and
+back to the source under 45,000 (the scan rule's 1,000,000 rows likewise).
+Within those 10 %, the copy's own time for the shape counts too: when 5 of
+the copy's answers in a row for statements of that shape each took more than
+10 seconds, counted from when the port read the statement (its wait for one
+of the copy's workers included), the source answers the shape for 5 minutes
+(`copy_slow` in `/status`), and then the copy is tried again. One slow answer
+is not enough: a copy that answers the shape well still has a few slow ones
+while it is being updated. A plan of 55,000 or more is the copy's, however
+long the copy takes. The port does not know how long the source would take,
+so this can send the shape to a source that is slower than the copy: if that
+happens, lower `--cost-threshold` until the statement's cost is more than
+10 % over it, and the copy answers it whatever it takes.
+
 An expensive statement the copy could not return is answered by the source
 too (`result_over_row_cap` in `/status`). The copy returns at most
 `--sql-port-max-rows` rows for one statement (200,000 by default, where the
@@ -3211,6 +3229,7 @@ The reasons, with the MySQL port's names where they mean the same:
 | copy | `heavy_on_copy` | its plan on the source is expensive, so the copy answers it even though the port would otherwise send it to the source for how the copy answers it: the answer may differ from PostgreSQL's (simple protocol only, since 0.140.0) |
 | copy | `capture_gate` | the server forwards with the capture account, and the statement did not pass that account's check, so the copy answered it without asking the source for its plan |
 | source | `cheap_plan` | its plan on the source is under both thresholds: the source answers it, by its indexes |
+| source | `copy_slow` | its plan on the source is within 10 % of a threshold, and 5 of the copy's answers in a row for statements of its shape took more than 10 seconds: the source answers the shape for 5 minutes, then the copy is tried again |
 | source | `result_over_row_cap` | its plan on the source is expensive and says it returns more than 10,000 rows (or `--sql-port-max-rows`, when lower): a result that large may be refused by the copy for its cells or bytes, so it is not tried there |
 | source | `explain_failed` | its plan could not be had (the source refused the `EXPLAIN`, a text of more than one statement): the source answers it, its error included |
 | source | `in_transaction` | the client's transaction block |
