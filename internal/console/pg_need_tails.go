@@ -2,6 +2,8 @@ package console
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/views"
@@ -119,6 +121,50 @@ func pgTailsUnsaid(tailsKnown bool, tailTables, readTables []views.BaselineTable
 		names = append(names, t.Schema+"."+t.Table)
 	}
 	return "the newest captured changes of the tables it reads (" + strings.Join(names, ", ") + ") cannot all be laid over the snapshot now"
+}
+
+// pgNothingCapturedReason is the reason pgTailsUnsaid's "cannot all be laid
+// over" gives way to when the index holds no change of the PostgreSQL
+// database at all (#3421): on a fresh install, before anything was written
+// to a published table, or after rotation removed every captured change.
+// The warning stays (with capture stopped, the same state answers with old
+// rows, and this warning is the only sign of it); only its reason changes,
+// since there are no newer changes that could not be laid over the snapshot.
+// No final period: freshSnapshotNote adds it.
+const pgNothingCapturedReason = "no change of this database has been captured yet: nothing was written to its published tables since capture began, or capture is behind"
+
+// pgTailsUnsaidReason is pgTailsUnsaid, except for a statement whose tables
+// are known but cannot all be read with their tails: when the index holds no
+// captured change, its reason is pgNothingCapturedReason. holds reports
+// whether the index holds one. It is asked only when there is a warning to
+// give, and only for that reason: a statement whose tables could not be told
+// from its text is warned for its text, whatever the index holds. When holds
+// is nil (not a PostgreSQL tail source) or fails, the reason is
+// pgTailsUnsaid's own: never less warning.
+func pgTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bool, error), tailsKnown bool, tailTables, readTables []views.BaselineTable, allTailed bool, statement string) string {
+	missing := pgTailsUnsaid(tailsKnown, tailTables, readTables, allTailed, statement)
+	if missing == "" || !tailsKnown || holds == nil {
+		return missing
+	}
+	if held, err := holds(ctx); err != nil || held {
+		return missing
+	}
+	return pgNothingCapturedReason
+}
+
+// indexHoldsChange reports whether the index of a PostgreSQL server holds
+// any captured change (#3421). The index is the server's own, one database
+// per source, so a row there is a change of this database.
+func indexHoldsChange(ctx context.Context, db *sql.DB) (bool, error) {
+	var one int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM binlog_events LIMIT 1").Scan(&one)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return true, nil
 }
 
 // What a heavy PostgreSQL statement the copy answered with older data was
