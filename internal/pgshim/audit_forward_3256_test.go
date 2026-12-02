@@ -26,8 +26,9 @@ import (
 //   - a statement the source answers: one record, route source;
 //   - one the copy answers after the source was asked for its plan: one
 //     record, route copy (the port's EXPLAIN is not the client's);
-//   - one the source refuses before any row: none, as the copy records
-//     none for a statement it refuses;
+//   - one PostgreSQL refuses with an error and no row: one record, rows 0
+//     and the error: it ran there, and an error's text can carry a value
+//     (SELECT secret::int names the secret);
 //   - one the source answers rows of and then fails: one record, its rows
 //     and its error (the rows reached the client);
 //   - two statements in one text: one record, the text the client sent;
@@ -37,7 +38,12 @@ import (
 //     route source;
 //   - a portal executed twice, or a few rows at a time: one record;
 //   - a connection whose server has no forwarding account: the copy's
-//     records only, none for what is refused.
+//     records only, none for what is refused;
+//   - a statement the copy runs and fails: one record, route copy, rows 0
+//     and the error; one the copy refuses before it runs, or the port
+//     refuses before it is sent to the source: none;
+//   - a statement the copy fails and the source then fails too: one
+//     record, the source's.
 //
 // No t.Parallel(): the audit sink is process-wide.
 
@@ -100,7 +106,8 @@ func TestAudit_aStatementTheSourceAnswersIsRecorded(t *testing.T) {
 			[]map[string]string{{"sql": "SELECT n FROM t WHERE id = 1", "route": RouteSource, "route_reason": ReasonCheapPlan, "rows": "1", "truncated": "false", "error": ""}}},
 		{"the copy answers after the source's plan was asked", "SELECT sum(n) FROM big", RouteCopy, "",
 			[]map[string]string{{"sql": "SELECT sum(n) FROM big", "route": RouteCopy, "route_reason": ReasonAnswersTheSame, "rows": "1"}}},
-		{"the source refuses it before any row", "SELECT count(*) FROM nosuch", RouteSource, "42P01", nil},
+		{"PostgreSQL refuses it with no row", "SELECT count(*) FROM nosuch", RouteSource, "42P01",
+			[]map[string]string{{"sql": "SELECT count(*) FROM nosuch", "route": RouteSource, "rows": "0", "error": "42P01"}}},
 		{"the source sends a row, then fails", "SELECT rowsthenfail FROM t WHERE id = 1", RouteSource, "22012",
 			[]map[string]string{{"sql": "SELECT rowsthenfail FROM t WHERE id = 1", "route": RouteSource, "rows": "1", "error": "22012"}}},
 		{"two statements in one text", "SELECT sum(n) FROM big; SELECT sum(n) FROM big", RouteSource, "",
@@ -321,23 +328,8 @@ func TestAudit_noForwardingAccount(t *testing.T) {
 		map[string]string{"sql": "SELECT n FROM t WHERE id = 1", "route": RouteCopy, "route_reason": ReasonNoForwardAccount, "rows": "1"})
 }
 
-// forwardServed is the rule of which statements sent to the source are
-// recorded.
-func TestForwardServed(t *testing.T) {
-	for _, tc := range []struct {
-		rows   int
-		failed bool
-		want   bool
-	}{
-		{0, false, true}, // answered, no row: a read of nothing is a read
-		{3, false, true},
-		{0, true, false}, // refused before any row
-		{2, true, true},  // rows, then an error: the rows were handed over
-	} {
-		if got := forwardServed(tc.rows, tc.failed); got != tc.want {
-			t.Errorf("forwardServed(%d, %v) = %v, want %v", tc.rows, tc.failed, got, tc.want)
-		}
-	}
+// forwardErrCode is the error a record of the source names.
+func TestForwardErrCode(t *testing.T) {
 	if got := forwardErrCode(nil, &errSourceLost{"gone"}); got != "08006" {
 		t.Errorf("a lost connection: %q, want 08006", got)
 	}
@@ -346,5 +338,116 @@ func TestForwardServed(t *testing.T) {
 	}
 	if got := forwardErrCode(nil, nil); got != "" {
 		t.Errorf("an answer that ended: %q", got)
+	}
+}
+
+// A statement that ran and failed is recorded, on either side, with no row
+// and its error (the owner's decision on #3256): an error's text can carry
+// a value, and repeated row by row it reads a column. A statement refused
+// before it ran is not: the copy's refusals before running, and the port's
+// own before anything is sent to the source. One record per statement,
+// also when the copy fails and the source answers.
+func TestAudit_aStatementThatRanAndFailedIsRecorded(t *testing.T) {
+	rec := audittest.Install(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	copyErr := func(st string) error {
+		switch {
+		case strings.Contains(st, "secret"):
+			return &sqlsandbox.QueryError{Message: `Conversion Error: Could not convert string 'hunter2' to INT32`}
+		case strings.Contains(st, "notaread"):
+			return &sqlsandbox.RefusedError{Reason: "not a SELECT"}
+		case strings.Contains(st, "behind"):
+			return &sqlsandbox.BehindSourceError{Reason: "the copy is behind"}
+		case strings.Contains(st, "toolarge"):
+			return sqlsandbox.ErrResultTooLarge
+		case strings.Contains(st, "missing"):
+			return &sqlsandbox.QueryError{Message: "Catalog Error: Table with name missing does not exist!"}
+		}
+		return nil
+	}
+	failed := func(t *testing.T, what string, side string) map[string]string {
+		t.Helper()
+		evs := sqlRunEvents(rec)
+		if len(evs) != 1 {
+			t.Errorf("%s: %d records, want 1", what, len(evs))
+			return nil
+		}
+		d := evs[0].Detail
+		if d["route"] != side || d["rows"] != "0" || d["error"] == "" {
+			t.Errorf("%s: record %v, want route %s, rows 0 and its error", what, d, side)
+		}
+		return d
+	}
+
+	// The copy alone: no forwarding account.
+	l := &costLogin{copyErr: copyErr}
+	c := costPortConn(t, ctx, l)
+	rec.Reset()
+	if got := costSimple(ctx, c, l, "SELECT secret::int FROM t"); got.code == "" {
+		t.Fatalf("the copy's failure: %+v", got)
+	}
+	if d := failed(t, "the copy ran it and failed", RouteCopy); d != nil && (d["sql"] != "SELECT secret::int FROM t" || d["route_reason"] != ReasonNoForwardAccount) {
+		t.Errorf("the copy's failure: %v", d)
+	}
+	rec.Reset()
+	r := dialRaw(t, l.login)
+	r.send(&pgproto3.Parse{Query: "SELECT secret::int FROM t"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	failed(t, "extended: the copy ran it and failed", RouteCopy)
+	for _, stmt := range []string{"SELECT notaread FROM t", "SELECT behind FROM t", "SET ROLE admin"} {
+		rec.Reset()
+		if got := costSimple(ctx, c, l, stmt); got.code == "" {
+			t.Fatalf("%s: %+v, want it refused", stmt, got)
+		}
+		wantRecords(t, stmt+": refused before it ran", rec)
+	}
+
+	// With a source.
+	src := startFakeSource(t, costPlans)
+	f := &costLogin{src: src, cost: &CostPolicy{}, copyErr: copyErr}
+	d := costPortConn(t, ctx, f)
+	rec.Reset()
+	if got := costSimple(ctx, d, f, "SELECT toolarge FROM t"); got.side != RouteCopy || got.code == "" {
+		t.Fatalf("too large on the copy: %+v", got)
+	}
+	failed(t, "the copy ran it, and its answer is too large", RouteCopy)
+	rec.Reset()
+	if got := costSimple(ctx, d, f, "DELETE FROM t"); got.code != "25006" {
+		t.Fatalf("a write: %+v", got)
+	}
+	wantRecords(t, "the port refuses it before it is sent", rec)
+	// The copy fails it, the source then fails it too: one record, the
+	// source's.
+	rec.Reset()
+	if got := costSimple(ctx, d, f, "SELECT * FROM missing_nosuch"); got.side != RouteSource || got.code != "42P01" {
+		t.Fatalf("copy then source: %+v", got)
+	}
+	failed(t, "the copy fails it, then the source", RouteSource)
+	rec.Reset()
+	r = dialRaw(t, f.login)
+	r.send(&pgproto3.Parse{Query: "SELECT * FROM missing_nosuch"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	// (The fake source answers every Execute with a row.)
+	wantRecords(t, "extended: the copy fails it, the source answers", rec,
+		map[string]string{"sql": "SELECT * FROM missing_nosuch", "route": RouteSource, "rows": "1", "error": ""})
+
+	// The copy fails it, and the source cannot be reached to run it after:
+	// the copy's run is its record.
+	h := &costLogin{src: src, cost: &CostPolicy{}, copyErr: copyErr, refuse: true}
+	e := costPortConn(t, ctx, h)
+	rec.Reset()
+	if got := costSimple(ctx, e, h, "SELECT * FROM missing"); got.side != RouteSource || got.code == "" {
+		t.Fatalf("copy, then no source: %+v", got)
+	}
+	failed(t, "the copy fails it, and nothing reaches the source", RouteCopy)
+	rec.Reset()
+	dialRaw(t, h.login).send(&pgproto3.Parse{Query: "SELECT * FROM missing"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	failed(t, "extended: the copy fails it, and nothing reaches the source", RouteCopy)
+
+	// A portal PostgreSQL fails with no row.
+	g := &costLogin{src: src}
+	rec.Reset()
+	dialRaw(t, g.login).send(&pgproto3.Parse{Query: "SELECT failexec FROM t WHERE id = 1"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if dd := failed(t, "a portal PostgreSQL fails", RouteSource); dd != nil && dd["error"] != "22012" {
+		t.Errorf("a portal PostgreSQL fails: %v", dd)
 	}
 }

@@ -331,11 +331,21 @@ func TestIntegrationPGRouter(t *testing.T) {
 
 	// Every statement the port answered left one audit record, under the
 	// server, whichever side answered it (#3256): counted against what the
-	// client sent, not against the port's own counters. A refused statement
-	// left none. The server forwards (0.140.0), so both sides answered some.
+	// client sent, not against the port's own counters. A statement that
+	// ran and failed left one with its error; one refused before it ran
+	// (the writes, the text that does not read) left none. The server
+	// forwards (0.140.0), so both sides answered some.
 	recorded := map[string]int{}
 	bySide := map[string]int{}
+	failedRuns := map[string]string{}
 	for _, ev := range rec.Events() {
+		if ev.Surface == "shim" && ev.Action == "sql.run" && ev.Detail["error"] != "" {
+			if _, again := failedRuns[ev.Detail["sql"]]; again {
+				t.Errorf("%q: more than one record of its failure", ev.Detail["sql"])
+			}
+			failedRuns[ev.Detail["sql"]] = ev.Detail["error"] + " rows=" + ev.Detail["rows"]
+			continue
+		}
 		if ev.Surface == "shim" && ev.Action == "sql.run" {
 			recorded[ev.Detail["sql"]]++
 			bySide[ev.Detail["route"]]++
@@ -360,6 +370,9 @@ func TestIntegrationPGRouter(t *testing.T) {
 		if sent[stmt] == 0 {
 			t.Errorf("%q: %d sql.run audit records of a statement the port did not answer", stmt, n)
 		}
+	}
+	if want := map[string]string{"SELECT * FROM no_such_table": "42P01 rows=0"}; fmt.Sprint(failedRuns) != fmt.Sprint(want) {
+		t.Errorf("records of statements that ran and failed: %v, want %v", failedRuns, want)
 	}
 	if bySide["copy"] == 0 || bySide["source"] == 0 || bySide["copy"]+bySide["source"] != len(answered) {
 		t.Errorf("sql.run audit records by side %v, want both sides and %d in all", bySide, len(answered))

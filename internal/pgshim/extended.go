@@ -135,6 +135,10 @@ type portal struct {
 	relayed     int
 	unread      bool
 	auditParams string
+	// copyFailure is the copy's run of the portal's statement that failed
+	// (runPortal): recorded at the portal's end unless the source ran the
+	// statement after (recordOpenPortal, recordPortal).
+	copyFailure *copyFail
 }
 
 // extState is the extended protocol's state on one connection.
@@ -823,7 +827,9 @@ func (s *session) runPortal(p *portal) (perr *pgErr) {
 			s.dropShapeNote()
 		}
 	}()
+	s.copyFailure = nil
 	cols, types, rows, tag, perr := s.run(p.text)
+	p.copyFailure = s.takeCopyFailure()
 	s.screened = ""
 	s.argsBound, s.argsPadded = false, false
 	s.fastLane, s.portalHeavy, s.copyReason = false, false, ""

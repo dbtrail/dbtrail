@@ -353,6 +353,9 @@ func (f *fakeSource) serve(c net.Conn) {
 	rowShape := &pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("n"), DataTypeOID: 23, DataTypeSize: 4, TypeModifier: -1}}}
 	params := 0
 	failed := false
+	// parsed is the text of the last statement parsed: an Execute of one
+	// that names "failexec" answers an error and no row.
+	parsed := ""
 	for {
 		msg, err := be.Receive()
 		if err != nil {
@@ -490,6 +493,7 @@ func (f *fakeSource) serve(c net.Conn) {
 			f.mu.Lock()
 			f.queries = append(f.queries, m.Query)
 			f.mu.Unlock()
+			parsed = m.Query
 			params = 0
 			for _, p := range dollarParam.FindAllStringSubmatch(m.Query, -1) {
 				var n int
@@ -516,6 +520,9 @@ func (f *fakeSource) serve(c net.Conn) {
 		case *pgproto3.Execute:
 			switch {
 			case failed:
+			case strings.Contains(parsed, "failexec"):
+				be.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22012", Message: "division by zero"})
+				failed = true
 			case f.suspend && m.MaxRows > 0:
 				be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("42")}})
 				be.Send(&pgproto3.PortalSuspended{})

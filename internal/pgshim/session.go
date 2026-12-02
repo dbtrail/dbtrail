@@ -140,6 +140,9 @@ type session struct {
 	// source answered (recordForwarded): set to 0 before the client's
 	// statement is sent, read once its answer ended.
 	relayedRows int
+	// copyFailure is the statement the copy ran and failed (runFree), until
+	// it is recorded or the source runs it (#3256).
+	copyFailure *copyFail
 	// notCapturedToldAll: every table the statement being run reads was
 	// named in a notice of tellNotCaptured, so the copy's note of the same
 	// (OlderTailsNotReady) is not sent too. Set for that statement alone.
@@ -275,6 +278,7 @@ func (s *session) handleSimpleQuery(qstr string) error {
 	// A simple query ends the unnamed statement and portal, as on
 	// PostgreSQL.
 	s.dropUnnamed()
+	s.copyFailure = nil
 	if isEmptyQuery(qstr) {
 		s.be.Send(&pgproto3.EmptyQueryResponse{})
 		return s.readyFlush()
@@ -366,9 +370,12 @@ func (s *session) handleSimpleQuery(qstr string) error {
 			s.releaseResult()
 			d = routeDecision{RouteSource, why}
 			ok := s.forwardSimple(qstr, d.reason)
+			// Not sent there after all: the copy's run is its record.
+			s.recordCopyFailure(s.takeCopyFailure())
 			s.routeNote(qstr, d, time.Since(started), !ok)
 			return s.readyFlush()
 		}
+		s.recordCopyFailure(s.takeCopyFailure())
 		s.fail(perr)
 		s.routeNote(qstr, d, time.Since(started), true)
 		return s.readyFlush()

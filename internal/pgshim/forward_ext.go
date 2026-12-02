@@ -6,6 +6,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
+
+	"github.com/dbtrail/dbtrail/ext"
 )
 
 // The extended query protocol toward the source (#2771). A statement the
@@ -179,6 +181,11 @@ func isRowShape(m pgproto3.BackendMessage) bool {
 	}
 	return false
 }
+
+// endsExecuteRelay is endsOn(endsExecute), made once: an Execute's read of
+// the source makes no function of its own.
+var endsExecuteRelay = endsOn(endsExecute)
+
 func endsExecute(m pgproto3.BackendMessage) bool {
 	switch m.(type) {
 	case *pgproto3.CommandComplete, *pgproto3.PortalSuspended, *pgproto3.EmptyQueryResponse:
@@ -346,7 +353,7 @@ func (s *session) bindOnSource(st *preparedStatement, m *pgproto3.Bind, route ro
 		s.ext.portals = map[string]*portal{}
 	}
 	s.dropPortal(m.DestinationPortal)
-	auditText, auditParams := sourceAuditText(st, m)
+	auditText, auditParams := portalAuditText(st, m)
 	s.ext.portals[m.DestinationPortal] = &portal{
 		name: m.DestinationPortal, stmt: st, onSource: true, sourcePath: up.sent["search_path"],
 		resultFormats: append([]int16(nil), m.ResultFormatCodes...),
@@ -477,11 +484,8 @@ func (s *session) executeOnSource(p *portal, maxRows uint32) {
 		return
 	}
 	s.relayedRows = 0
-	suspended := false
-	perr, lost := s.relay(up, relayClient, endsOn(func(m pgproto3.BackendMessage) bool {
-		_, suspended = m.(*pgproto3.PortalSuspended)
-		return endsExecute(m)
-	}))
+	perr, lost := s.relay(up, relayClient, endsExecuteRelay)
+	_, suspended := up.ended.(*pgproto3.PortalSuspended)
 	// One record per portal, with every row its Executes relayed: a portal
 	// executed a few rows at a time is one statement (#3256). An Execute
 	// that stopped at its row limit leaves the record open; the portal's
@@ -491,7 +495,7 @@ func (s *session) executeOnSource(p *portal, maxRows uint32) {
 		// Whether rows are left is what this Execute said, not an earlier
 		// one: a portal read to its end after pieces left none.
 		p.unread = suspended && errCode == ""
-		if !p.unread && forwardServed(p.relayed, errCode != "") {
+		if !p.unread {
 			s.recordPortal(p, errCode)
 		}
 	}
@@ -606,10 +610,17 @@ func (s *session) positionAfter(up *upstream) (uint64, *pgErr, *errSourceLost) {
 // once: its statement as the copy's record names one, every row its
 // Executes relayed, and errCode, the error that ended it ("" for none).
 func (s *session) recordPortal(p *portal, errCode string) {
+	// The source ran it: its record is the statement's one, and the copy's
+	// failure before it is not written (recordOpenPortal reads recorded).
 	p.recorded = true
 	unread := p.unread
 	p.unread = false
-	s.recordForwarded(p.text, p.auditParams, p.route.reason, p.relayed, errCode, unread)
+	text := p.text
+	if text == "" {
+		// Bound while nothing was audited (portalAuditText).
+		text = p.stmt.query
+	}
+	s.recordForwarded(text, p.auditParams, p.route.reason, p.relayed, errCode, unread)
 }
 
 // recordOpenPortal writes the record a portal of the source left open, at
@@ -619,6 +630,11 @@ func (s *session) recordPortal(p *portal, errCode string) {
 func (s *session) recordOpenPortal(p *portal) {
 	if p.onSource && p.unread && !p.recorded {
 		s.recordPortal(p, "")
+	}
+	// The copy ran it and failed, and the source never ran it after.
+	if f := p.copyFailure; f != nil && !p.recorded {
+		p.copyFailure = nil
+		s.recordCopyFailure(f)
 	}
 }
 
@@ -634,6 +650,16 @@ const (
 	auditParamsMax = 100
 )
 
+// portalAuditText is sourceAuditText when anything is audited, and nothing
+// otherwise: with no sink, a Bind does none of the work of a record nobody
+// writes.
+func portalAuditText(st *preparedStatement, m *pgproto3.Bind) (text, params string) {
+	if !ext.Auditing() {
+		return "", ""
+	}
+	return sourceAuditText(st, m)
+}
+
 // sourceAuditText is how the audit record of a portal bound on the source
 // names its statement: with its arguments written in, as the copy's record
 // names one (handleBind's text, runPortal), when they read as the copy reads
@@ -644,10 +670,32 @@ func sourceAuditText(st *preparedStatement, m *pgproto3.Bind) (text, params stri
 	if len(m.Parameters) == 0 {
 		return st.query, ""
 	}
-	if filled, ok := fillForAudit(st, m); ok && len(filled) <= auditFilledMax {
-		return filled, ""
+	if filledFits(st, m) {
+		if filled, ok := fillForAudit(st, m); ok && len(filled) <= auditFilledMax {
+			return filled, ""
+		}
 	}
 	return st.query, auditParams(m)
+}
+
+// filledFits reports whether st's text with m's arguments written in can
+// fit in auditFilledMax, counted before anything is written: each argument
+// as many times as the text names it, at its length at least. A Bind of
+// many megabytes is not written in only to be dropped.
+func filledFits(st *preparedStatement, m *pgproto3.Bind) bool {
+	n := 0
+	for _, part := range st.tmpl.parts {
+		n += len(part)
+	}
+	for _, ref := range st.tmpl.refs {
+		if ref < len(m.Parameters) {
+			n += len(m.Parameters[ref])
+		}
+		if n > auditFilledMax {
+			return false
+		}
+	}
+	return n <= auditFilledMax
 }
 
 // fillForAudit writes m's arguments into st's text the way handleBind does

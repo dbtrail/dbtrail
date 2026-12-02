@@ -368,8 +368,9 @@ func TestPort_aCutResultIsRefusedNotReturnedShort(t *testing.T) {
 	if pe.Code != "54000" || !strings.Contains(pe.Message, "more than 2 rows") {
 		t.Fatalf("got %s %q, want 54000 naming the cap", pe.Code, pe.Message)
 	}
-	if evs := rec.Events(); len(evs) != 0 {
-		t.Errorf("a refused result left %d audit records", len(evs))
+	// The copy ran it: one record, no row, the refusal (#3256).
+	if evs := rec.Events(); len(evs) != 1 || evs[0].Detail["rows"] != "0" || evs[0].Detail["error"] != "54000" {
+		t.Errorf("audit records of a result refused after it ran: %v, want one with no row and error 54000", evs)
 	}
 }
 
@@ -499,8 +500,9 @@ func TestPort_aCutCellIsRefused(t *testing.T) {
 	if pe.Code != "54000" || !strings.Contains(pe.Message, "1 cell(s)") {
 		t.Fatalf("got %s %q, want 54000 naming the cut cell", pe.Code, pe.Message)
 	}
-	if evs := rec.Events(); len(evs) != 0 {
-		t.Errorf("a refused result left %d audit records", len(evs))
+	// The copy ran it: one record, no row, the refusal (#3256).
+	if evs := rec.Events(); len(evs) != 1 || evs[0].Detail["rows"] != "0" || evs[0].Detail["error"] != "54000" {
+		t.Errorf("audit records of a result refused after it ran: %v, want one with no row and error 54000", evs)
 	}
 }
 

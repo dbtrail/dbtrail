@@ -188,6 +188,10 @@ type upstream struct {
 	needsReset bool
 	// keepTimer ends the connection while it is parked (parkIdleSource).
 	keepTimer *time.Timer
+	// ended is the message that ended the last read of the source (relay),
+	// nil when it ended otherwise: an Execute's PortalSuspended says the
+	// portal has rows left.
+	ended pgproto3.BackendMessage
 }
 
 // forwarding reports whether this connection can send statements to its
@@ -755,6 +759,7 @@ func (e *errSourceLost) Error() string { return e.why }
 // ends, the source is asked to stop, and the connection is closed if it does
 // not.
 func (s *session) relay(up *upstream, out relayOut, done func(pgproto3.BackendMessage) bool) (perr *pgErr, lost *errSourceLost) {
+	up.ended = nil
 	ctx := up.ctx
 	if ctx == nil {
 		c, finish := s.statementContext()
@@ -884,6 +889,7 @@ func (s *session) relay(up *upstream, out relayOut, done func(pgproto3.BackendMe
 			return perr, &errSourceLost{fmt.Sprintf("it sent %T, which this port does not relay", m)}
 		}
 		if done(msg) {
+			up.ended = msg
 			return perr, nil
 		}
 	}
@@ -1198,10 +1204,11 @@ func (s *session) forwardSimple(qstr, reason string) (ok bool) {
 	s.relayedRows = 0
 	srcErr, lost := s.relay(up, relayClient, k.done)
 	// Recorded once its answer ended, before the port's own reads behind it
-	// (its WAL position, the tables it read), which are not the client's.
-	if errCode := forwardErrCode(srcErr, lost); forwardServed(s.relayedRows, errCode != "") {
-		s.recordForwarded(qstr, "", reason, s.relayedRows, errCode, false)
-	}
+	// (its WAL position, the tables it read), which are not the client's:
+	// whatever the source answered, an error included. The source's record
+	// is the statement's one: the copy's failure before it is not.
+	s.copyFailure = nil
+	s.recordForwarded(qstr, "", reason, s.relayedRows, forwardErrCode(srcErr, lost), false)
 	if lost == nil && position {
 		lost = s.readKnownPosition(up)
 	}
