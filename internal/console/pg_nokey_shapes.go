@@ -95,8 +95,12 @@ func (m *pgKeyShapesMemo) shapeOf(ctx context.Context, db *sql.DB) func(schema, 
 	m.mu.Lock()
 	e.loading = false
 	if err != nil {
-		// The shapes read before answer, until a retry.
-		e.failedID, e.failedAt = id, time.Now()
+		// The shapes read before answer, until a retry. A load cut short by
+		// the statement that ran it (its client left, its time ran out) is
+		// not the index failing: the next statement tries again.
+		if ctx.Err() == nil {
+			e.failedID, e.failedAt = id, time.Now()
+		}
 		shapes = e.shapes
 	} else {
 		e.snapshotID, e.shapes = id, shapes

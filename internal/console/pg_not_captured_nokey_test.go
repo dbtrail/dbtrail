@@ -429,3 +429,51 @@ func TestPGKeyShapesMemo_dottedNames(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A load cut short by the statement that ran it is not a failure of the
+// index: the shapes read before answer it, and the next statement loads
+// again instead of waiting out pgKeyShapesRetry.
+func TestPGKeyShapesMemo_canceledLoadTriedAgain(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	old := map[string]metadata.PGRelationSchema{pgShapeKey("public", "t"): {Columns: []metadata.PGRelationColumn{{Name: "id", IsPK: true}}}}
+	m := pgKeyShapesMemo{by: map[*sql.DB]*pgKeyShapes{db: {snapshotID: 1, shapes: old}}}
+	maxID := func() {
+		mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"m"}).AddRow(2))
+	}
+	heads := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"snapshot_id", "min", "max", "schema_name", "table_name", "lsn", "at"}).
+			AddRow(2, 10, 10, "public", "t", 50, time.Now())
+	}
+	// The first statement's time runs out while the shapes load.
+	maxID()
+	mock.ExpectQuery("FROM schema_snapshots\\s+WHERE pg_type_oid IS NOT NULL").WillDelayFor(time.Second).WillReturnRows(heads())
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	got := m.shapeOf(ctx, db)
+	cancel()
+	if got == nil {
+		t.Fatal("a load cut short: no answer, want the shapes read before")
+	}
+	if s, ok := got("public", "t"); !ok || !s.Columns[0].IsPK {
+		t.Errorf("a load cut short: public.t %v %v, want the shape read before", s, ok)
+	}
+	if e := m.by[db]; e.failedID != 0 || !e.failedAt.IsZero() {
+		t.Errorf("a load cut short noted as a failure (snapshot %d at %v)", e.failedID, e.failedAt)
+	}
+	// The next statement loads again, and gets the new shape (no key).
+	maxID()
+	mock.ExpectQuery("FROM schema_snapshots\\s+WHERE pg_type_oid IS NOT NULL").WillReturnRows(heads())
+	mock.ExpectQuery("WHERE snapshot_id IN").WillReturnRows(
+		sqlmock.NewRows([]string{"snapshot_id", "column_name", "ordinal_position", "column_key", "pg_type_oid", "pg_type_mod", "is_generated", "is_identity_always"}).
+			AddRow(2, "id", 1, "", 23, -1, false, false))
+	got = m.shapeOf(context.Background(), db)
+	if s, ok := got("public", "t"); !ok || s.Columns[0].IsPK {
+		t.Errorf("the next statement: public.t %v %v, want the new shape, with no key", s, ok)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
