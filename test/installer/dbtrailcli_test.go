@@ -583,6 +583,21 @@ func TestInstaller_theDbtrailLink(t *testing.T) {
 		}, says: "Another dbtrail is already at ", link: "none"},
 		{name: "a folder that is not there", env: []string{"DBTRAIL_BIN_DIR=/nonexistent/bin"},
 			says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
+		// Someone else could change what the link runs: no link.
+		{name: "a group-writable folder above the stack", prep: func(t *testing.T, dir string) {
+			chmod(t, filepath.Dir(dir), 0o775)
+		}, says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
+		{name: "a stack folder others can write", prep: func(t *testing.T, dir string) {
+			chmod(t, dir, 0o757)
+		}, says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
+		{name: "a folder of another user above the stack", prep: func(t *testing.T, dir string) {
+			if os.Geteuid() != 0 {
+				t.Skip("giving a folder to another user needs root")
+			}
+			if err := os.Chown(filepath.Dir(dir), 65534, 65534); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "To type just dbtrail, link it once: sudo ln -s \"", link: "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var prep func(string)
@@ -754,5 +769,12 @@ func TestInstaller_aReRunReplacesTheDbtrailCommand(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(r.dir, "dbtrail"))
 	if strings.Contains(string(got), "echo old") {
 		t.Errorf("the old command was kept:\n%s", r.out)
+	}
+}
+
+func chmod(t *testing.T, p string, m os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(p, m); err != nil {
+		t.Fatal(err)
 	}
 }
