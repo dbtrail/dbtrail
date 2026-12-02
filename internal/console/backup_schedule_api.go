@@ -631,7 +631,7 @@ func (s *Server) handleBackupScheduleGet(w http.ResponseWriter, r *http.Request)
 	// history (rbacActiveFor), so a read-tier route does not widen what a
 	// restricted session can see.
 	if s.rbacActiveFor(r) {
-		recordProfileGateDeny(r, "backup-schedule")
+		recordProfileGateDeny(r, "snapshot-schedule")
 		writeJSONError(w, http.StatusForbidden,
 			"the snapshot schedule is unavailable while an access-control profile is active: its run errors and reasons aren't redacted")
 		return
