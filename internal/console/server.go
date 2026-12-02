@@ -1267,6 +1267,8 @@ func (s *Server) buildHandler() http.Handler {
 	api.HandleFunc("GET /api/servers/{id}/copy-jobs", s.handleCopyJobs)
 	// Per-server backup schedule (#1442): save or remove the timer. Its state
 	// rides on GET /api/baselines. 403 unless this process runs the loop.
+	// GET reads one server's schedule alone, for the terminal.
+	api.HandleFunc("GET /api/servers/{id}/backup-schedule", s.handleBackupScheduleGet)
 	api.HandleFunc("PUT /api/servers/{id}/backup-schedule", s.recordAction("backup-schedule", s.handleBackupScheduleUpdate))
 	api.HandleFunc("DELETE /api/servers/{id}/backup-schedule", s.recordAction("backup-schedule", s.handleBackupScheduleDelete))
 	api.HandleFunc("POST /api/servers/{id}/sql-export", s.recordAction("sql-export", s.handleSQLExportTrigger))
