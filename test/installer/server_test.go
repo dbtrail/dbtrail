@@ -364,10 +364,13 @@ func installServer(t *testing.T, root string, env ...string) serverRun {
 	return serverRun{out: string(out), failed: err != nil, root: root, calls: string(calls), stub: dir}
 }
 
+// serverUpRE is the end text's first line, with the version installed.
+var serverUpRE = regexp.MustCompile(`✓ DBTrail \d+\.\d+\.\d+\S* is up, as services of this machine\.`)
+
 func mustInstall(t *testing.T, root string, env ...string) serverRun {
 	t.Helper()
 	r := installServer(t, root, env...)
-	if r.failed || !strings.Contains(r.out, "DBTrail is up, as services of this machine.") {
+	if r.failed || !serverUpRE.MatchString(r.out) {
 		t.Fatalf("the install did not finish:\n%s\ncalls:\n%s", r.out, r.calls)
 	}
 	return r

@@ -120,7 +120,7 @@ func TestInstaller_noMemoryNumberWritesNothing(t *testing.T) {
 					env = append(env, "COMPOSE_SRC="+tc.src)
 				}
 				r := install(t, env...)
-				if r.failed || !strings.Contains(r.out, "DBTrail is up.") {
+				if r.failed || !isUp(r.out) {
 					t.Fatalf("install did not finish:\n%s", r.out)
 				}
 				if got := poolLines(envFile(t, r)); len(got) != 0 {

@@ -22,6 +22,10 @@
 #                    for PostgreSQL servers (install-postgres.sh sets it), with
 #                    no other database named; mysql (the default): for MySQL
 #                    and MariaDB servers. The stack installed is the same.
+#   DBTRAIL_BIN_DIR  where to link the dbtrail command so it runs by name
+#                    (default: /usr/local/bin). The link is made only when no
+#                    dbtrail is on the PATH or in that folder; nothing there
+#                    is ever replaced.
 #
 # No root needed beyond whatever your Docker setup already requires.
 
@@ -752,216 +756,161 @@ if [ -z "$ready" ]; then
   exit 1
 fi
 
-# ── 5. next steps — the whole point of this script ──────────────────────
-# The same five steps as the start page, ending on the heavy query (#1807,
-# #2637), and only what the release this installs does: in it the MySQL port
-# starts off, and step 4 still reads right once it starts on, since the button
-# is pressed only when the port is off. No port number is said: 3309 can be
-# taken, and then it is not published. The sentences a person reads here follow the
-# first run's closed word list (test/installer reads it from the walk's
+# ── 5. next steps: the whole point of this script ───────────────────────
+# Short on purpose: three steps to copy and paste, then one line each for the
+# browser, where the history is, and the page with the rest (stop, upgrade,
+# back it up). Anything said here once at length now lives on that page.
+# The same words with and without color: color only marks them (green check,
+# bold numbers, commands in cyan, hints dim), and is off when stdout is not
+# a terminal, NO_COLOR is set or TERM is dumb (the detection at the top).
+# No port number is said for the SQL ports unless one was taken: 3309 and
+# 5433 can be taken, and then they are not published. The sentences follow
+# the first run's closed word list (test/installer reads it from the walk's
 # scoreboard); commands may say anything, since they are copied, not read.
-say ""
-fg 14 170 110 32; printf '%s✓ DBTrail is up.%s\n' "$B" "$RST"   # green check
-say ""
-# With the dbtrail command here, the steps are commands to copy and paste,
-# and the web interface comes after them as the other way. Without it, the
-# steps are the web interface's, as before.
-cli_link() {
-  case "$DIR" in
-    /*) say "To type just dbtrail instead, link it once:" ;;
-    *)  say "The commands above work from the folder you ran this installer in. To type just"
-        say "dbtrail from any folder, link it once:" ;;
-  esac
-  say "  sudo ln -s \"$PWD/dbtrail\" /usr/local/bin/dbtrail"
-  say ""
-}
-browser_alt() {
-  say "${B}Prefer a browser?${RST} Open ${B}${CONSOLE_URL}${RST}, create a username and password,"
-  say "and click + Add server${1}."
-  say "The same steps follow there."
-  say "On a remote machine, such as a cloud server, that address answers on that machine"
-  say "only. Open a tunnel from your own computer, then open it in your browser there:"
-  say "  ssh -L ${PORT}:127.0.0.1:${PORT} <user>@<this machine's address>"
-  say ""
-}
-# An installation for PostgreSQL servers (install-postgres.sh): its own five
-# steps, in the words of docs/postgres.md and of the web interface's
-# PostgreSQL clients page, and no other database named (#3319).
-if [ "$FOR" = postgres ]; then
-say "Have at hand: the ${B}host and port${RST} of your PostgreSQL, its dbname, and"
-say "${B}a PostgreSQL login that can create roles${RST} and publications."
+#
+# The dbtrail command. It says just `dbtrail` when that name, run from any
+# folder, is this file: then the commands are the same on every machine. The
+# installer makes the link itself in BIN_DIR when it can write there and no
+# dbtrail is found anywhere on the PATH nor in BIN_DIR (a file, a link, even
+# a broken one): another dbtrail may be another installation, and a new link
+# in front of it on the PATH would change which one runs. Otherwise the
+# commands carry this file's full path.
+DBT=""; LINK_SAY=""
 if [ -n "$CLI" ]; then
-say ""
-say "${B}Next steps${RST}, from this terminal. Copy and paste each command, no browser needed."
-say "  ${B}1. Prepare your PostgreSQL, once.${RST} wal_level = logical, REPLICA IDENTITY FULL"
-say "     on your tables, a publication of them, and a dbtrail role. Every command,"
-say "     ready to copy: ${START_PG}"
-say "  ${B}2. Connect.${RST} It asks for the dbtrail role's password, then checks the rest."
-say "       ${DIR}/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>"
-say "     It asks once whether the PostgreSQL port may send to your PostgreSQL, read-only,"
-say "     a SELECT the copy does not answer. Enter is yes. Without it, the port does not"
-say "     answer for this server. The first time, it turns the port on and shows the psql"
-say "     line and its password. Keep the password: it is shown only once."
-say "     Your PostgreSQL runs on this same machine? Use host ${B}host.docker.internal${RST}"
-say "     (on Linux, it must listen on more than 127.0.0.1)."
-say "  ${B}3. First copy.${RST} DBTrail reads every table once. <name> is the server's name,"
-say "     which ${DIR}/dbtrail server list shows."
-say "       ${DIR}/dbtrail snapshot run <name>"
-say "  ${B}4. PostgreSQL port.${RST} This shows the psql line again, any time:"
-say "       ${DIR}/dbtrail port status"
-if [ -n "${PGPORT_SKIP:-}" ]; then
-  say "     Port 5433 was taken, so this machine does not publish it yet. In the pg-router's"
-  say "     'ports:' line, publish another free port, such as 127.0.0.1:5434:5433,"
-  say "     then use that number after port= in the psql line."
-fi
-say "  ${B}5. Heavy report.${RST} Run that psql line in a terminal, then a total or a ranking"
-say "     over one of your big tables. DBTrail answers it from the copy, without"
-say "     slowing down your PostgreSQL."
-say "  All the commands: ${DIR}/dbtrail --help"
-cli_link
-browser_alt ", then Open the full form, and pick PostgreSQL"
-else
-say "Prepare it once, first: wal_level = logical, REPLICA IDENTITY FULL on your"
-say "tables, a publication of them, and a dbtrail role. Every command: ${START_PG}"
-say ""
-say "${B}Next steps${RST}"
-say "  ${B}1. Sign in.${RST} Open ${B}${CONSOLE_URL}${RST} and create a username and password."
-say "     Installed on a remote machine, such as a cloud server? That address answers"
-say "     on that machine only. Open a tunnel from your own computer, then open the"
-say "     same address in your browser there:"
-say "       ssh -L ${PORT}:127.0.0.1:${PORT} <user>@<this machine's address>"
-say "  ${B}2. Connect.${RST} Click + Add server, then Open the full form, and pick PostgreSQL."
-say "     Fill in host, port, the dbtrail role and its password, the dbname and the"
-say "     publication. Leave ticked the box that lets the PostgreSQL port send to"
-say "     your PostgreSQL, read-only, a SELECT the copy does not answer: without it,"
-say "     the port does not answer for this server. Press Save. DBTrail checks the"
-say "     rest by itself, and says what to fix."
-say "     Your PostgreSQL runs on this same machine? Use host ${B}host.docker.internal${RST}"
-say "     (on Linux, it must listen on more than 127.0.0.1)."
-say "  ${B}3. First copy.${RST} On Snapshots, press Read database now. DBTrail reads every"
-say "     table once."
-say "  ${B}4. PostgreSQL port.${RST} On Settings, PostgreSQL clients, press Turn on if the port"
-say "     is off. Copy the psql line it shows, and keep the password: it is shown only once."
-if [ -n "${PGPORT_SKIP:-}" ]; then
-  say "     Port 5433 was taken, so this machine does not publish it yet. In the pg-router's"
-  say "     'ports:' line, publish another free port, such as 127.0.0.1:5434:5433,"
-  say "     then use that number after port= in the psql line."
-fi
-say "  ${B}5. Heavy report.${RST} Run that psql line in a terminal, then a total or a ranking"
-say "     over one of your big tables. DBTrail answers it from the copy, without"
-say "     slowing down your PostgreSQL."
-say ""
-fi
-else
-say "Have at hand: the ${B}host and port${RST} of your MySQL server,"
-say "and ${B}a MySQL login that can create users${RST} and grant them privileges."
-say ""
-if [ -n "$CLI" ]; then
-say "${B}Next steps${RST}, from this terminal. Copy and paste each command, no browser needed."
-say "  ${B}1. Create DBTrail's user.${RST} ${DIR}/dbtrail server add --help shows the SQL"
-say "     that creates it. Run that SQL on your MySQL with that login."
-say "  ${B}2. Connect.${RST} It asks for that user's password, then checks the rest."
-say "       ${DIR}/dbtrail server add -h <host> -u dbtrail -p"
-say "     The first time, it turns the MySQL port on and shows the mysql line and its"
-say "     password. Keep the password: it is shown only once."
-say "     Your MySQL runs on this same machine? Use host ${B}host.docker.internal${RST}"
-say "     (on Linux, that MySQL must listen on more than 127.0.0.1)."
-say "  ${B}3. First copy.${RST} DBTrail reads every table once. Writes may wait while it starts,"
-say "     so pick a quiet time. <name> is the server's name, which"
-say "     ${DIR}/dbtrail server list shows."
-say "       ${DIR}/dbtrail snapshot run <name>"
-say "  ${B}4. MySQL port.${RST} This shows the mysql line again, any time:"
-say "       ${DIR}/dbtrail port status"
-if [ -n "${SQLPORT_SKIP:-}" ]; then
-  say "     Port 3309 was taken, so this machine does not publish it yet. In the router's"
-  say "     'ports:' line, publish another free port, such as 127.0.0.1:3310:3309,"
-  say "     then use that number after -P in the mysql line."
-fi
-say "  ${B}5. Heavy query.${RST} Run that mysql line in a terminal, then a total or a ranking"
-say "     over one of your big tables. DBTrail answers it from the copy, without"
-say "     slowing down your MySQL. The start page below has one to try."
-say "  All the commands: ${DIR}/dbtrail --help"
-cli_link
-browser_alt ""
-else
-say "${B}Next steps${RST}"
-say "  ${B}1. Sign in.${RST} Open ${B}${CONSOLE_URL}${RST} and create a username and password."
-say "     Installed on a remote machine, such as a cloud server? That address answers"
-say "     on that machine only. Open a tunnel from your own computer, then open the"
-say "     same address in your browser there:"
-say "       ssh -L ${PORT}:127.0.0.1:${PORT} <user>@<this machine's address>"
-say "  ${B}2. Connect.${RST} Click + Add server, fill in"
-say "     the host and port of your MySQL server and press Find it. The form then"
-say "     shows the SQL that creates a user for DBTrail: run it on your MySQL with"
-say "     that login, then press I ran it. DBTrail checks the rest by itself."
-say "     Your MySQL runs on this same machine? Use host ${B}host.docker.internal${RST}"
-say "     (on Linux, that MySQL must listen on more than 127.0.0.1)."
-say "  ${B}3. First copy.${RST} On Snapshots, press Read database now. DBTrail reads every"
-say "     table once. Writes may wait while it starts, so pick a quiet time."
-say "  ${B}4. MySQL port.${RST} On Settings, MySQL clients, press Turn on if the port is off."
-say "     Copy the mysql line it shows, and keep the password: it is shown only once."
-if [ -n "${SQLPORT_SKIP:-}" ]; then
-  say "     Port 3309 was taken, so this machine does not publish it yet. In the router's"
-  say "     'ports:' line, publish another free port, such as 127.0.0.1:3310:3309,"
-  say "     then use that number after -P in the mysql line."
-fi
-say "  ${B}5. Heavy query.${RST} Run that mysql line in a terminal, then a total or a ranking"
-say "     over one of your big tables. DBTrail answers it from the copy, without"
-say "     slowing down your MySQL. The start page below has one to try."
-say ""
-fi
-say "${B}A PostgreSQL server instead?${RST} This installation then takes PostgreSQL servers only."
-say "Prepare it first (logical replication, a publication, and the dbtrail user with"
-say "SELECT on your tables): ${START_PG}"
-if [ -n "$CLI" ]; then
-  say "Then add it from this terminal, or with + Add server (Open the full form, and pick PostgreSQL):"
-  say "  ${DIR}/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <db> --publication <name>"
-  say "It then asks once whether the PostgreSQL port may forward with that user, read-only and only to the copy's tables (Enter is yes)."
-else
-  say "Then add it with + Add server: Open the full form, and pick PostgreSQL."
-fi
-say ""
-fi
-say "Your change history lives on this machine, in this stack's Docker volumes,"
-if [ "$FOR" = postgres ]; then
-  say "with your login and your saved servers. Back them up."
-else
-  say "with your login and your saved servers. Back them up. To keep the history on"
-  say "a MySQL server of your own instead, set INDEX_DSN in ${DIR}/.env."
-fi
-say ""
-say "From ${B}${DIR}${RST}:"
-say "  ${COMPOSE} down                 ${DIM}# stop DBTrail; your history stays in the volumes${RST}"
-say "  ${COMPOSE} up -d                ${DIM}# start it again${RST}"
-say "  ${COMPOSE} logs -f bintrail     ${DIM}# see what it is doing${RST}"
-if [ -n "$CLI" ]; then
-  say "  ./dbtrail user set-password     ${DIM}# reset the login${RST}"
-else
-  say "  ${COMPOSE} exec -it bintrail bintrail-console user set-password  ${DIM}# reset the login${RST}"
-fi
-say "Adding -v to down deletes the volumes, and your history with them."
-say ""
-# Which version runs, and how to change it, in the words of docs/upgrade.md.
-if [ -n "$VERSION" ]; then
-  if [ "$PIN_FROM" = "this shell" ]; then
-    say "This is version ${B}${VERSION}${RST}, set by BINTRAIL_TAG in this shell, for this run only."
-  else
-    say "This is version ${B}${VERSION}${RST}, set by BINTRAIL_TAG in ${DIR}/.env."
+  BIN_DIR="${DBTRAIL_BIN_DIR:-/usr/local/bin}"
+  here="$PWD/dbtrail"
+  found=$(command -v dbtrail 2>/dev/null) || found=""
+  if [ -z "$found" ] && [ ! -e "$BIN_DIR/dbtrail" ] && [ ! -L "$BIN_DIR/dbtrail" ] && [ -d "$BIN_DIR" ] && [ -w "$BIN_DIR" ] \
+     && ln -s "$here" "$BIN_DIR/dbtrail" 2>/dev/null; then
+    found=$(command -v dbtrail 2>/dev/null) || found=""
+    if [ -n "$found" ] && [ "$found" -ef "$here" ]; then
+      LINK_SAY="Linked $BIN_DIR/dbtrail to this installation, so the commands say just dbtrail."
+    else
+      LINK_SAY="Linked $BIN_DIR/dbtrail, but $BIN_DIR is not on your PATH, so the commands use the full path."
+    fi
+  elif [ -n "$found" ] && [ ! "$found" -ef "$here" ]; then
+    LINK_SAY="Another dbtrail is already at $found and was left alone, so the commands use this one's full path."
+  elif [ -z "$found" ] && { [ -e "$BIN_DIR/dbtrail" ] || [ -L "$BIN_DIR/dbtrail" ]; }; then
+    LINK_SAY="$BIN_DIR/dbtrail already exists and was left alone, so the commands use the full path."
+  elif [ -z "$found" ]; then
+    LINK_SAY="To type just dbtrail, link it once: sudo ln -s \"$here\" $BIN_DIR/dbtrail"
   fi
-  say "To upgrade, set BINTRAIL_TAG to the new version, then run ${COMPOSE} pull && ${COMPOSE} up -d"
-  say "(a release that changes docker-compose.yml needs its new file too: docs/upgrade.md)."
-elif [ -n "$PIN" ]; then
-  say "This stack runs the images tagged ${PIN}, as BINTRAIL_TAG says, not a version number."
-  say "To stay on one version, set BINTRAIL_TAG to it in ${DIR}/.env (docs/upgrade.md)."
+  if [ -n "$found" ] && [ "$found" -ef "$here" ]; then
+    DBT=dbtrail
+  else
+    case "$here" in
+      *[!A-Za-z0-9_./-]*) DBT="\"$here\"" ;;
+      *) DBT="$here" ;;
+    esac
+  fi
+fi
+
+CMDC=$(fg 86 204 242 36)   # commands: cyan
+num()  { printf '  %s%s%s  %s\n' "$B" "$1" "$RST" "$2"; }
+cmdl() { printf '       %s%s%s\n' "$CMDC" "$*" "$RST"; }
+hint() { printf '       %s%s%s\n' "$DIM" "$*" "$RST"; }
+
+say ""
+fg 14 170 110 32
+if [ -n "$VERSION" ]; then
+  printf '%s✓ DBTrail %s is up.%s\n' "$B" "$VERSION" "$RST"
 else
-  say "This stack runs the newest images, tagged latest, and no version is set."
-  say "To stay on one version, set BINTRAIL_TAG in ${DIR}/.env (docs/upgrade.md)."
+  printf '%s✓ DBTrail is up.%s\n' "$B" "$RST"
 fi
 say ""
+TUNNEL="ssh -L ${PORT}:127.0.0.1:${PORT} <user>@<this machine>"
 if [ "$FOR" = postgres ]; then
-  say "Every step in detail: ${B}${START_PG}${RST}"
+  say "You need the ${B}host and port${RST} of your PostgreSQL, its dbname, and ${B}a PostgreSQL login that can create roles${RST}."
+  say ""
+  if [ -n "$CLI" ]; then
+    say "${B}Connect your PostgreSQL.${RST} Copy and paste each command:"
+    say ""
+    num 1 "Prepare it once: wal_level = logical, REPLICA IDENTITY FULL, a publication and"
+    say "     a dbtrail role. Every command: ${START_PG}"
+    num 2 "Connect (asks for the dbtrail role's password, then prints the psql line to use):"
+    cmdl "$DBT server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>"
+    hint "It asks if the port may send to your PostgreSQL, read-only, what the copy"
+    hint "does not answer: Enter is yes. Keep the password it prints: it is shown only once."
+    hint "PostgreSQL on this machine? Use -h host.docker.internal (it must listen beyond 127.0.0.1)."
+    num 3 "First copy (\`$DBT server list\` shows the name):"
+    cmdl "$DBT snapshot run <name>"
+    say ""
+    say "Then run heavy reports on the psql line from step 2 (again: ${CMDC}$DBT port status${RST})."
+  else
+    say "${B}Connect your PostgreSQL${RST}, in the browser:"
+    say ""
+    num 1 "Prepare it once: wal_level = logical, REPLICA IDENTITY FULL, a publication and"
+    say "     a dbtrail role. Every command: ${START_PG}"
+    num 2 "Sign in: open ${B}${CONSOLE_URL}${RST} and create a username and password."
+    hint "Remote machine? From your computer: $TUNNEL"
+    num 3 "Connect: + Add server, then Open the full form, and pick PostgreSQL. Press Save."
+    hint "Leave ticked the box that lets the port send to your PostgreSQL, read-only,"
+    hint "what the copy does not answer. PostgreSQL on this machine? Use host host.docker.internal."
+    num 4 "First copy: on Snapshots, press Read database now."
+    num 5 "PostgreSQL port: on Settings, PostgreSQL clients, press Turn on, and copy the psql line."
+    hint "Keep the password: it is shown only once."
+    say ""
+    say "Then run heavy reports on that psql line."
+  fi
+  if [ -n "${PGPORT_SKIP:-}" ]; then
+    say "Port 5433 was taken, so it is not published. In the pg-router's 'ports:' line,"
+    say "publish another free port, such as 127.0.0.1:5434:5433."
+    say "Then use that number after port= in the psql line."
+  fi
 else
-  say "Every step in detail: ${B}${START_PAGE}${RST}"
+  say "You need the ${B}host and port${RST} of your MySQL server, and ${B}a MySQL login that can create users${RST}."
+  say ""
+  if [ -n "$CLI" ]; then
+    say "${B}Connect your MySQL server.${RST} Copy and paste each command:"
+    say ""
+    num 1 "Create DBTrail's user (shows the SQL to run on your MySQL with that login):"
+    cmdl "$DBT server add --help"
+    num 2 "Connect (asks for that user's password, then prints the mysql line to use):"
+    cmdl "$DBT server add -h <host> -u dbtrail -p"
+    hint "Keep the password it prints: it is shown only once."
+    hint "MySQL on this machine? Use -h host.docker.internal (it must listen beyond 127.0.0.1)."
+    num 3 "First copy (pick a quiet time; \`$DBT server list\` shows the name):"
+    cmdl "$DBT snapshot run <name>"
+    say ""
+    say "Then send heavy queries to the mysql line from step 2 (again: ${CMDC}$DBT port status${RST})."
+  else
+    say "${B}Connect your MySQL server${RST}, in the browser:"
+    say ""
+    num 1 "Sign in: open ${B}${CONSOLE_URL}${RST} and create a username and password."
+    hint "Remote machine? From your computer: $TUNNEL"
+    num 2 "Connect: + Add server, fill in host and port, press Find it. Run the SQL it"
+    say "     shows on your MySQL with that login, then press I ran it."
+    hint "MySQL on this machine? Use host host.docker.internal (it must listen beyond 127.0.0.1)."
+    num 3 "First copy: on Snapshots, press Read database now (pick a quiet time)."
+    num 4 "MySQL port: on Settings, MySQL clients, press Turn on, and copy the mysql line."
+    hint "Keep the password: it is shown only once."
+    say ""
+    say "Then send heavy queries to that mysql line."
+  fi
+  if [ -n "${SQLPORT_SKIP:-}" ]; then
+    say "Port 3309 was taken, so it is not published. In the router's 'ports:' line,"
+    say "publish another free port, such as 127.0.0.1:3310:3309."
+    say "Then use that number after -P in the mysql line."
+  fi
+fi
+say ""
+[ -n "$LINK_SAY" ] && say "$LINK_SAY"
+[ -n "$CLI" ] && say "Browser: ${B}${CONSOLE_URL}${RST} · remote machine: $TUNNEL"
+say "History is in this stack's Docker volumes: ${CMDC}${COMPOSE} down -v${RST} deletes it."
+# Which version runs when none is: said once, short (docs/upgrade.md has the
+# rest). A version that is set is in the first line.
+if [ -z "$VERSION" ]; then
+  if [ -n "$PIN" ]; then
+    say "The images are the ones tagged ${PIN}, and no version is set (BINTRAIL_TAG in ${DIR}/.env, docs/upgrade.md)."
+  else
+    say "The images are the newest, tagged latest, and no version is set (BINTRAIL_TAG in ${DIR}/.env, docs/upgrade.md)."
+  fi
+fi
+if [ "$FOR" = postgres ]; then
+  say "Stop, upgrade, back it up: ${B}${START_PG}#day-to-day${RST}"
+else
+  say "A PostgreSQL server instead: ${START_PG}"
+  say "Stop, upgrade, back it up: ${B}${START_PAGE}#day-to-day${RST}"
 fi
 
 # ── 6. best-effort: open the browser ────────────────────────────────────

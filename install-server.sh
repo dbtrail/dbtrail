@@ -760,98 +760,77 @@ mydumper_install() {
   note "mydumper $MYD_VERSION"
 }
 
+# next_steps is the end text: three steps to copy and paste, then one line
+# each for the browser, what runs here, where the history is, and the page
+# with the rest (stop, upgrade, back it up). The package puts dbtrail in
+# /usr/bin, so the commands say just `sudo dbtrail`. The same words with and
+# without color (off when stdout is not a terminal, NO_COLOR is set or TERM is
+# dumb): green check, bold numbers, commands in cyan, hints dim.
 next_steps() {
+  num()  { printf '  %s%s%s  %s\n' "$B" "$1" "$RST" "$2"; }
+  cmdl() { printf '       %s%s%s\n' "$CYN" "$*" "$RST"; }
+  hint() { printf '       %s%s%s\n' "$DIM" "$*" "$RST"; }
+  cport=${hostport##*:}
   say ""
-  printf '%s%s✓ DBTrail is up, as services of this machine.%s\n\n' "$GRN" "$B" "$RST"
+  printf '%s%s✓ DBTrail %s is up, as services of this machine.%s\n\n' "$GRN" "$B" "$VERSION" "$RST"
   if [ "$FOR" = postgres ]; then
-    say "Have at hand: the ${B}host and port${RST} of your PostgreSQL, its dbname, and"
-    say "${B}a PostgreSQL login that can create roles${RST} and publications."
+    say "You need the ${B}host and port${RST} of your PostgreSQL, its dbname, and ${B}a PostgreSQL login that can create roles${RST}."
     say ""
-    say "${B}Next steps${RST}, from this terminal. Copy and paste each command, no browser needed."
-    say "  ${B}1. Prepare your PostgreSQL, once.${RST} wal_level = logical, REPLICA IDENTITY FULL"
-    say "     on your tables, a publication of them, and a dbtrail role. Every command,"
-    say "     ready to copy: ${START_PG}"
-    say "  ${B}2. Connect.${RST} It asks for the dbtrail role's password, then checks the rest."
-    say "       sudo dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>"
-    say "     It asks once whether the PostgreSQL port may send to your PostgreSQL, read-only,"
-    say "     a SELECT the copy does not answer. Enter is yes. Without it, the port does not"
-    say "     answer for this server. The first time, it turns the port on and shows the psql"
-    say "     line and its password. Keep the password: it is shown only once."
-    say "     Your PostgreSQL runs on this same machine? Use host ${B}127.0.0.1${RST}."
-    say "  ${B}3. First copy.${RST} DBTrail reads every table once. <name> is the server's name,"
-    say "     which sudo dbtrail server list shows."
-    say "       sudo dbtrail snapshot run <name>"
-    say "  ${B}4. PostgreSQL port.${RST} This shows the psql line again, any time:"
-    say "       sudo dbtrail port status"
-    say "  ${B}5. Heavy report.${RST} Run that psql line in a terminal, then a total or a ranking"
-    say "     over one of your big tables. DBTrail answers it from the copy, without"
-    say "     slowing down your PostgreSQL."
-    say "  All the commands: dbtrail --help"
+    say "${B}Connect your PostgreSQL.${RST} Copy and paste each command:"
+    say ""
+    num 1 "Prepare it once: wal_level = logical, REPLICA IDENTITY FULL, a publication and"
+    say "     a dbtrail role. Every command: ${START_PG}"
+    num 2 "Connect (asks for the dbtrail role's password, then prints the psql line to use):"
+    cmdl "sudo dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>"
+    hint "It asks if the port may send to your PostgreSQL, read-only, what the copy"
+    hint "does not answer: Enter is yes. Keep the password it prints: it is shown only once."
+    hint "PostgreSQL on this machine? Use -h 127.0.0.1."
+    num 3 "First copy (\`sudo dbtrail server list\` shows the name):"
+    cmdl "sudo dbtrail snapshot run <name>"
+    say ""
+    say "Then run heavy reports on the psql line from step 2 (again: ${CYN}sudo dbtrail port status${RST})."
   else
-    say "Have at hand: the ${B}host and port${RST} of your MySQL server,"
-    say "and ${B}a MySQL login that can create users${RST} and grant them privileges."
+    say "You need the ${B}host and port${RST} of your MySQL server, and ${B}a MySQL login that can create users${RST}."
     say ""
-    say "${B}Next steps${RST}, from this terminal. Copy and paste each command, no browser needed."
-    say "  ${B}1. Create DBTrail's user.${RST} sudo dbtrail server add --help shows the SQL"
-    say "     that creates it. Run that SQL on your MySQL with that login."
-    say "  ${B}2. Connect.${RST} It asks for that user's password, then checks the rest."
-    say "       sudo dbtrail server add -h <host> -u dbtrail -p"
-    say "     The first time, it turns the MySQL port on and shows the mysql line and its"
-    say "     password. Keep the password: it is shown only once."
-    say "     Your MySQL runs on this same machine? Use host ${B}127.0.0.1${RST}."
-    say "  ${B}3. First copy.${RST} DBTrail reads every table once. Writes may wait while it starts,"
-    say "     so pick a quiet time. <name> is the server's name, which"
-    say "     sudo dbtrail server list shows."
-    say "       sudo dbtrail snapshot run <name>"
-    say "  ${B}4. MySQL port.${RST} This shows the mysql line again, any time:"
-    say "       sudo dbtrail port status"
-    say "  ${B}5. Heavy query.${RST} Run that mysql line in a terminal, then a total or a ranking"
-    say "     over one of your big tables. DBTrail answers it from the copy, without"
-    say "     slowing down your MySQL."
-    say "  All the commands: dbtrail --help"
+    say "${B}Connect your MySQL server.${RST} Copy and paste each command:"
+    say ""
+    num 1 "Create DBTrail's user (shows the SQL to run on your MySQL with that login):"
+    cmdl "sudo dbtrail server add --help"
+    num 2 "Connect (asks for that user's password, then prints the mysql line to use):"
+    cmdl "sudo dbtrail server add -h <host> -u dbtrail -p"
+    hint "Keep the password it prints: it is shown only once."
+    hint "MySQL on this machine? Use -h 127.0.0.1."
+    num 3 "First copy (pick a quiet time; \`sudo dbtrail server list\` shows the name):"
+    cmdl "sudo dbtrail snapshot run <name>"
+    say ""
+    say "Then send heavy queries to the mysql line from step 2 (again: ${CYN}sudo dbtrail port status${RST})."
   fi
   say ""
-  say "${B}Prefer a browser?${RST} Open ${B}${URL}${RST}, create a username and password,"
+  say "Browser: ${B}${URL}${RST} · remote machine: ssh -L ${cport}:127.0.0.1:${cport} <user>@<this machine>"
   if [ "$FOR" = postgres ]; then
-    say "and click + Add server, then Open the full form, and pick PostgreSQL."
+    services="bintrail-console, bintrail-pg-router (the PostgreSQL port, 5433)"
   else
-    say "and click + Add server."
-  fi
-  say "On a remote machine, such as a cloud server, that address answers on that machine"
-  say "only. Open a tunnel from your own computer, then open it in your browser there:"
-  say "  ssh -L ${hostport##*:}:127.0.0.1:${hostport##*:} <user>@<this machine's address>"
-  say ""
-  say "${B}What runs here${RST}, each a service that starts with the machine and answers on it only:"
-  say "  bintrail-console      reads the changes, keeps the copy, serves the web interface"
-  if [ "$FOR" = postgres ]; then
-    say "  bintrail-pg-router    the PostgreSQL port, 5433"
-  else
-    say "  bintrail-router       the MySQL port, 3309"
+    services="bintrail-console, bintrail-router (the MySQL port, 3309)"
   fi
   if [ -n "$BYO" ]; then
-    say "The change history is kept on the server BINTRAIL_INDEX_DSN names in $ENVF."
+    say "Services: $services."
+    say "History: kept on the server BINTRAIL_INDEX_DSN names in $ENVF."
   else
     hsport=$(sed -n 's/^port=//p' "$HS_CNF")
     if [ "$FOR" = postgres ]; then
-      say "  dbtrail-history       the history store, on port $hsport"
+      say "Services: $services, dbtrail-history (the history store, on port $hsport)."
     else
-      say "  dbtrail-history       the history store: a MySQL $(sed -n 's/^version=//p' "$HS_STATE") of its own, on port $hsport,"
-      say "                        apart from any MySQL this machine runs"
+      say "Services: $services, and dbtrail-history: the history store,"
+      say "a MySQL $(sed -n 's/^version=//p' "$HS_STATE") of its own, on port $hsport, apart from any MySQL this machine runs."
     fi
-    say "The change history is in $HS_DATA, and its passwords in $HS_ETC and"
-    say "$ENVF, readable by root only. Back them up together."
+    say "History: $HS_DATA, its passwords in $HS_ETC and $ENVF (root only). Back them up together."
   fi
-  say ""
-  say "  sudo systemctl status bintrail-console      # is it running"
-  say "  sudo journalctl -u bintrail-console -f      # what it is doing"
-  say "  sudo dbtrail user set-password              # reset the login"
-  say "This is version ${B}${VERSION}${RST}. To upgrade, run this installer again: it keeps the history."
-  say "To remove DBTrail, or keep the history on a server of your own: $DOCS"
-  say ""
+  say "Is it running: ${CYN}sudo systemctl status bintrail-console${RST} · upgrade: run this installer again."
+  say "Remove it, or keep the history on a server of your own: $DOCS"
   if [ "$FOR" = postgres ]; then
-    say "Every step in detail: ${B}${START_PG}${RST}"
+    say "Stop, upgrade, back it up: ${B}${START_PG}#day-to-day${RST}"
   else
-    say "Every step in detail: ${B}${START_PAGE}${RST}"
+    say "Stop, upgrade, back it up: ${B}${START_PAGE}#day-to-day${RST}"
   fi
 }
 

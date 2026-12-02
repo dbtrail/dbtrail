@@ -55,9 +55,12 @@ func noBannedWords(t *testing.T, r run) {
 	}
 }
 
+// versionedUpRE is the end text's first line when it names a version.
+var versionedUpRE = regexp.MustCompile(`✓ DBTrail \S+ is up\.`)
+
 // A fresh install takes the compose file and the dbtrail command from the
 // newest release's tag, writes the image tag (without the v) to .env before
-// it pulls, and its end text names the version and how to move off it.
+// it pulls, and its end text names the version in its first line.
 func TestVersion_aFreshInstallPinsTheNewestRelease(t *testing.T) {
 	r := install(t)
 	if r.failed || r.upCalls != 1 {
@@ -78,10 +81,8 @@ func TestVersion_aFreshInstallPinsTheNewestRelease(t *testing.T) {
 		t.Errorf("the pull ran before BINTRAIL_TAG was in .env:\n%s", r.calls)
 	}
 	for _, want := range []string{
-		"This is version " + newestImage,
-		"set by BINTRAIL_TAG in " + r.dir + "/.env",
-		"To upgrade, set BINTRAIL_TAG to the new version, then run docker compose pull && docker compose up -d",
-		"docs/upgrade.md",
+		"✓ DBTrail " + newestImage + " is up.",
+		"BINTRAIL_TAG=" + newestImage + " written to .env",
 	} {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("the output does not say %q:\n%s", want, r.out)
@@ -198,7 +199,7 @@ func TestVersion_aVersionAlreadyInEnvIsKeptAndUsed(t *testing.T) {
 					t.Errorf("did not fetch %s:\n%s", p, r.urls)
 				}
 			}
-			if !strings.Contains(r.out, "This is version "+want) || !strings.Contains(r.out, "already in .env") {
+			if !strings.Contains(r.out, "✓ DBTrail "+want+" is up.") || !strings.Contains(r.out, "already in .env") {
 				t.Errorf("the kept version is not said:\n%s", r.out)
 			}
 			noBannedWords(t, r)
@@ -227,7 +228,7 @@ func TestVersion_aTagThatIsNotAVersionIsLeftAlone(t *testing.T) {
 			if !r.fetched("/" + newest + "/docker-compose.yml") {
 				t.Errorf("the compose file did not come from the newest release:\n%s", r.urls)
 			}
-			if !strings.Contains(r.out, tc.says) || strings.Contains(r.out, "This is version") {
+			if !strings.Contains(r.out, tc.says) || versionedUpRE.MatchString(r.out) {
 				t.Errorf("wrong words for BINTRAIL_TAG %q:\n%s", tc.env, r.out)
 			}
 			noBannedWords(t, r)
@@ -286,7 +287,7 @@ func TestVersion_aTagInTheShellIsLeftToTheShell(t *testing.T) {
 	if r.askedGitHub() || !r.fetched("/v0.128.0/docker-compose.yml") {
 		t.Errorf("want the compose file of v0.128.0 and no lookup:\n%s", r.urls)
 	}
-	for _, want := range []string{"set in this shell", "This is version 0.128.0", "for this run only"} {
+	for _, want := range []string{"set in this shell", "✓ DBTrail 0.128.0 is up.", "for this run only"} {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("the output does not say %q:\n%s", want, r.out)
 		}
@@ -330,7 +331,7 @@ func TestVersion_DBTRAIL_REF(t *testing.T) {
 				if !strings.Contains(r.out, "DBTRAIL_REF="+tc.ref+" is not a release") || !strings.Contains(r.out, "no version is set") {
 					t.Errorf("a ref that is not a release is not said:\n%s", r.out)
 				}
-			} else if !strings.Contains(r.out, "This is version "+tc.tag) {
+			} else if !strings.Contains(r.out, "✓ DBTrail "+tc.tag+" is up.") {
 				t.Errorf("the version is not named:\n%s", r.out)
 			}
 			noBannedWords(t, r)
@@ -433,7 +434,7 @@ func TestVersion_aComposeThatDoesNotReadTheTagGetsNoLine(t *testing.T) {
 			if got := envFile(t, r); got != "" {
 				t.Errorf(".env = %q, want none", got)
 			}
-			if !strings.Contains(r.out, "does not take its image versions from BINTRAIL_TAG") || strings.Contains(r.out, "This is version") {
+			if !strings.Contains(r.out, "does not take its image versions from BINTRAIL_TAG") || versionedUpRE.MatchString(r.out) {
 				t.Errorf("wrong words for a compose file whose images ignore BINTRAIL_TAG:\n%s", r.out)
 			}
 			noBannedWords(t, r)
@@ -446,7 +447,7 @@ func TestVersion_aComposeThatDoesNotReadTheTagGetsNoLine(t *testing.T) {
 			if got := envFile(t, r); got != "BINTRAIL_TAG=0.128.0\n" {
 				t.Errorf(".env changed to %q", got)
 			}
-			if strings.Contains(r.out, "This is version") {
+			if versionedUpRE.MatchString(r.out) {
 				t.Errorf("a version this compose file ignores is claimed:\n%s", r.out)
 			}
 		})

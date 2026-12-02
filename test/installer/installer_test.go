@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -162,11 +163,18 @@ func installerCmd(t *testing.T, script string, prep func(dir string), env ...str
 		}
 		prep(dir)
 	}
+	// The folder the installer links the dbtrail command into: a temporary
+	// one on the PATH, never the machine's /usr/local/bin.
+	localBin := filepath.Join(tmp, "localbin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	log = filepath.Join(tmp, "docker.log")
 	curlLog = filepath.Join(tmp, "curl.log")
 	cmd = exec.Command("sh", filepath.Join(root, script))
 	cmd.Env = append([]string{
-		"PATH=" + bin + ":/usr/bin:/bin",
+		"PATH=" + bin + ":" + localBin + ":/usr/bin:/bin",
+		"DBTRAIL_BIN_DIR=" + localBin,
 		"HOME=" + tmp,
 		"DBTRAIL_DIR=" + dir,
 		"DBTRAIL_NO_OPEN=1",
@@ -179,6 +187,16 @@ func installerCmd(t *testing.T, script string, prep func(dir string), env ...str
 	}, env...)
 	return cmd, dir, log, curlLog
 }
+
+// upRE is the end text's first line, with the version when one is set:
+// the sign an install finished.
+var upRE = regexp.MustCompile(`✓ DBTrail (\S+ )?is up\.`)
+
+// isUp reports whether out ends a finished install.
+func isUp(out string) bool { return upRE.MatchString(out) }
+
+// localBin is the folder installerCmd gives the installer to link dbtrail into.
+func (r run) localBin() string { return filepath.Join(filepath.Dir(r.dir), "localbin") }
 
 func (r run) compose(t *testing.T) string {
 	t.Helper()
