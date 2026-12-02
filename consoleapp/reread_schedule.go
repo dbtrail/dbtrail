@@ -22,23 +22,23 @@ import (
 // only those tables from the source and folds every table of the server to one
 // point (reread_fold.go), instead of the full read of the whole server.
 //
-// It is tried at most once per table and verdict until an ordinary update goes
-// through, and never in place of another read of the same kind. Anything else
-// takes the path of before this part, unchanged: the full read in place of the
-// refused update, under the daily cap (emergencyHeld), with the same words. So
-// does every way the read can fail: capture not reaching it within its bound
-// (a source that writes nothing after the read lands here too), an error, the
-// fold refusing again, a renumbered binary log. A shutdown starts nothing, as
-// today. The read itself is not held by the daily cap: it reads the refused
-// tables, not the server.
+// It is tried at most once per table and verdict until an ordinary update or a
+// full read goes through, and never in place of another read of the same kind.
+// Anything else takes the path of before this part, unchanged: the full read in
+// place of the refused update, under the daily cap (emergencyHeld), with the
+// same words. So does every way the read can fail: capture not reaching it
+// within its bound (a source that writes nothing after the read lands here
+// too), an error, the fold refusing again, a renumbered binary log. A shutdown
+// starts nothing, as today. The read itself is not held by the daily cap: it
+// reads the refused tables, not the server.
 
 // rereadKey is the bound's key for a refused table: one read per table and
-// verdict, until an ordinary update goes through.
+// verdict, until an ordinary update or a full read goes through.
 func rereadKey(t console.RefusedTable) string { return t.Verdict + " " + t.Name }
 
 // rereadChoice returns the tables a read of their own can fix after the update
 // failed, or nil and why not. tried holds the keys already read again since
-// the last ordinary update that went through.
+// the last ordinary update or full read that went through.
 func rereadChoice(failed console.BaselineStatus, tried map[string]bool) ([]string, string) {
 	if failed.State != "failed" {
 		return nil, "the update did not fail"
@@ -231,7 +231,7 @@ func (b *backupScheduler) afterReread(e console.ServerEntry, own scheduledStart,
 	b.fallBack(e, *own.rereadFor, true)
 }
 
-// forgetRereads ends the bound: an ordinary update went through.
+// forgetRereads ends the bound: an ordinary update or a full read went through.
 func (b *backupScheduler) forgetRereads(serverID string) {
 	if err := b.setRereadsTried(serverID, nil); err != nil {
 		slog.Warn("snapshot schedule: could not clear the record of tables read again alone; they take the full read the next time they are refused", "id", serverID, "error", err)
