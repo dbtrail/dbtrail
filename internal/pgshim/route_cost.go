@@ -579,7 +579,7 @@ func (p CostPolicy) toCopyBanded(pl pgPlan, last string) (bool, string) {
 	switch {
 	case last == RouteSource && toCopy:
 		if !p.atLeast(pl, costSideBand) {
-			return false, why + ", within " + bandWords + " over it, and this statement shape was last kept on the source"
+			return false, why + ", within " + bandWords + " over it, and the source answered this statement shape last"
 		}
 	case last == RouteCopy && !toCopy:
 		if p.atLeast(pl, -costSideBand) {

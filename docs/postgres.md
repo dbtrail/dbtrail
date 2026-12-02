@@ -2516,7 +2516,9 @@ Within those 10 %, the copy's own time for the shape counts too: when 5 of
 the copy's answers in a row for statements of that shape each took more than
 10 seconds, counted from when the port read the statement (its wait for one
 of the copy's workers included), the source answers the shape for 5 minutes
-(`copy_slow` in `/status`), and then the copy is tried again. One slow answer
+(`copy_slow` in `/status`), and then the copy is tried again; a prepared
+statement keeps the side it was given when it was prepared, as it does for
+every other reason (below). One slow answer
 is not enough: a copy that answers the shape well still has a few slow ones
 while it is being updated. A plan of 55,000 or more is the copy's, however
 long the copy takes. The port does not know how long the source would take,
