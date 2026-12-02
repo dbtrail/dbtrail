@@ -149,7 +149,12 @@ type Forwarder struct {
 	// again without asking, or is lost.
 	OnUntracked func(why string, unusable bool)
 	// capabilities reads what the handshake settled on; a test's seam.
-	capabilities   func(*client.Conn) string
+	capabilities func(*client.Conn) string
+	// Heavy, when set, is the server's memory of the statement shapes its
+	// plan sent to the copy, shared by every connection to that server
+	// (HeavyMemory): Decide skips the EXPLAIN of a shape it holds. nil
+	// explains every statement, as before.
+	Heavy          *HeavyMemory
 	policy         Policy
 	connectTimeout time.Duration
 	// StopOnSource: a statement whose context's DEADLINE passes is stopped
@@ -1562,6 +1567,11 @@ func runningMatches(command, info, stmt string, prepared bool) bool {
 // failure to EXPLAIN (a statement MySQL itself rejects, a lost connection)
 // is returned as an error; the caller forwards the statement, so MySQL's
 // own answer, error included, reaches the client.
+//
+// A shape the server's memory holds (Heavy) is not explained again: its
+// remembered verdict is returned. The connection is still opened first, so
+// the session's state (autocommit off from the login, #2607) is known as it
+// is after an EXPLAIN.
 func (f *Forwarder) Decide(ctx context.Context, stmt string) (Decision, error) {
 	if d, ok := f.policy.Prejudge(stmt); ok {
 		return d, nil
@@ -1570,10 +1580,24 @@ func (f *Forwarder) Decide(ctx context.Context, stmt string) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
+	var db, shape string
+	if _, bounded := limitBounded(stmt); f.Heavy != nil && !bounded {
+		f.mu.Lock()
+		db = f.db
+		f.mu.Unlock()
+		shape = Fingerprint(stmt)
+		if d, ok := f.Heavy.recall(db, shape, f.policy); ok {
+			return d, nil
+		}
+	}
 	explain := "EXPLAIN FORMAT=JSON " + stmt
 	defer f.watchStatement(ctx, explain, false).stop()
 	res, err := c.Execute(explain)
-	return f.decideFromExplain(stmt, res, err)
+	d, err := f.decideFromExplain(stmt, res, err)
+	if err == nil && d.ToCopy && shape != "" {
+		f.Heavy.remember(db, shape, f.policy, d)
+	}
+	return d, err
 }
 
 // decideFromExplain reads the plan out of an EXPLAIN FORMAT=JSON answer and
