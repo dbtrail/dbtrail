@@ -602,6 +602,59 @@ func (s *Server) handleBackupScheduleUpdate(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"schedule": withholdScheduleTables(r, s.backupScheduleDTO(r.Context(), e, now))})
 }
 
+// backupScheduleStateDTO is GET /api/servers/{id}/backup-schedule: one
+// server's schedule, rendered as the Snapshots page gets it from GET
+// /api/baselines, without the walk of the snapshot locations that listing
+// makes (a terminal asking "is my copy being updated?" must not depend on a
+// bucket answering), plus the one fact the listing does not carry: whether
+// the default schedule starts with the server's first snapshot.
+type backupScheduleStateDTO struct {
+	// Schedule is null when the server has none. Always present.
+	Schedule *backupScheduleDTO `json:"schedule"`
+	// DefaultOnFirst: no schedule yet, and one every DefaultEvery starts
+	// when this server's first snapshot completes (ActivateDefaultSchedule).
+	// That start runs off the snapshot's own path and can still be refused,
+	// so a reader that just saw a snapshot finish waits for this to go false
+	// and then reads Schedule; it must not take the mark for a schedule.
+	DefaultOnFirst bool   `json:"default_on_first"`
+	DefaultEvery   string `json:"default_every,omitempty"`
+}
+
+// handleBackupScheduleGet serves GET /api/servers/{id}/backup-schedule.
+// Reading needs no schedule loop in this process: the schedule then says
+// itself that it does not run here (Runnable false, with the reason).
+func (s *Server) handleBackupScheduleGet(w http.ResponseWriter, r *http.Request) {
+	// The rendering carries free text no profile redacts: run errors, skip
+	// and fallback reasons, the next run's error, any of which can name a
+	// table or quote a value. GET /api/baselines refuses it to a profiled
+	// session; this refuses it to a startup profile too, like the copy-job
+	// history (rbacActiveFor), so a read-tier route does not widen what a
+	// restricted session can see.
+	if s.rbacActiveFor(r) {
+		recordProfileGateDeny(r, "snapshot-schedule")
+		writeJSONError(w, http.StatusForbidden,
+			"the snapshot schedule is unavailable while an access-control profile is active: its run errors and reasons aren't redacted")
+		return
+	}
+	e, ok := s.cm.reg.Get(r.PathValue("id"))
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
+		return
+	}
+	resp := backupScheduleStateDTO{DefaultOnFirst: e.DefaultScheduleOnFirst}
+	if e.DefaultScheduleOnFirst {
+		resp.DefaultEvery = DefaultBackupEvery
+	}
+	if e.BackupSchedule != nil {
+		// Bounded like the same rendering in GET /api/baselines: it lists
+		// the newest snapshot of the fold source, which can be a bucket.
+		ctx, cancel := context.WithTimeout(r.Context(), baselineListTimeout)
+		resp.Schedule = s.backupScheduleDTO(ctx, e, s.scheduleClock())
+		cancel()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // sameFullGrid reports whether two schedules put their full backups on the
 // same slots: the same interval and the same UTC time. Every does not enter:
 // the full-backup grid is epoch + At + k*FullEvery.

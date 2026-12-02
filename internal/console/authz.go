@@ -197,7 +197,9 @@ var apiRoutePerms = []routePerm{
 	// The per-server backup schedule (#1442) is a control-plane setting like
 	// the rotation and refresh overrides: what it changes is what the daemon's
 	// loop does, so writing it is servers:write, not baseline:create. Its
-	// state rides on GET /api/baselines above.
+	// state rides on GET /api/baselines above, and on the GET here, which
+	// reads the same rendering for one server: the same tier as that listing.
+	{"GET", "/api/servers/{}/backup-schedule", ext.PermServersRead},
 	{"PUT", "/api/servers/{}/backup-schedule", ext.PermServersWrite},
 	{"DELETE", "/api/servers/{}/backup-schedule", ext.PermServersWrite},
 	// The per-snapshot files listing is metadata (names, sizes, timestamps),

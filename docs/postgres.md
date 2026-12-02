@@ -975,7 +975,9 @@ changes after it can reach, so a chain of folds applies every transaction
 exactly once.
 
 A snapshot schedule set on a PostgreSQL server in the web interface does the
-same on its own. The first snapshot is a full read of the source; each slot
+same on its own. From the terminal, `dbtrail snapshot status <server>` says
+whether the copy is updated, how often, and how the last scheduled update
+ended. The first snapshot is a full read of the source; each slot
 after it builds the next snapshot from the previous one and the changes
 captured since, without reading the source again. An update holds the changes
 up to capture's last saved position, which capture saves every 10 seconds. A

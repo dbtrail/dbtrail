@@ -583,9 +583,12 @@ port 3309, with no web interface:
 
 ```
 dbtrail snapshot run shop                   # read every table once, and wait
-dbtrail snapshot schedule shop --every 1h   # keep the copy current
 mysql -h 127.0.0.1 -P 3309 -u shop -p
 ```
+
+A new server usually updates its copy every 5 minutes from that first read on,
+from the recorded changes (see [The schedule a new server starts with](full-reads.md#the-schedule-a-new-server-starts-with)).
+`snapshot run` ends by saying whether this one does, and how often.
 
 Only the first server does it, and only when nobody turned the port on or
 off before. A port that was turned off stays off when a server is added,
@@ -614,11 +617,24 @@ page.
 
 - `snapshot run <server>` starts the full read and waits until the copy is
   ready, or says why it failed and exits 1. Ctrl-C stops the waiting, not the
-  read; `--no-wait` starts it and returns. `snapshot status <server>` says how
-  the last one ended. A read whose copy is complete on this machine and whose
-  copy to S3 failed is reported as that, not as "no copy".
-- `snapshot schedule <server> --every 1h` updates the copy from the recorded
-  changes, without reading the database again; `--off` stops it.
+  read; `--no-wait` starts it and returns. When the copy is ready it says how
+  it is kept current: the interval of the server's update schedule, or that it
+  has none and the command that gives it one. A read whose copy is complete on
+  this machine and whose copy to S3 failed is reported as that, not as "no
+  copy".
+- `snapshot status <server>` says how the last read of every table ended, and
+  whether the copy is being updated: how often (or that it is not updated by
+  itself), the last scheduled update (when, from the recorded changes or a
+  full read, and whether it ended well, failed or was skipped, with the
+  reason) and the next one. This is how to see from the terminal that the copy
+  is current. The daemon's log says the same, one line per scheduled update:
+  `docker compose logs bintrail | grep "snapshot schedule"`, or
+  `journalctl -u bintrail-console | grep "snapshot schedule"` on an install
+  without Docker.
+- `snapshot schedule <server> --every 1h` changes how often the copy is
+  updated from the recorded changes, without reading the database again;
+  `--off` stops the updates. A new server already has one every 5m: lengthen
+  it only to update less often.
 - `port on` turns the MySQL port on by hand: for an installation whose port
   was never on, or was turned off. The first time, it starts with Engine
   Routing on and prints the port's password, which is shown only then, with
@@ -1178,7 +1194,9 @@ saved, shown with the reason `serve` is not running it.
   the reason, and one already saved is reported as not runnable on the
   page, never silently skipped.
   `PUT`/`DELETE /api/servers/{id}/backup-schedule`; state on `GET /api/baselines`
-  (`schedule`). Every scheduled run on record says how it was made
+  (`schedule`), and for one server alone on `GET /api/servers/{id}/backup-schedule`,
+  which does not list the snapshots and adds `default_on_first` (no schedule
+  yet, and one every `default_every` starts with the server's first snapshot). Every scheduled run on record says how it was made
   (`last_run.method`: `refresh` is an update from the recorded changes,
   `backup` a full read of the source) and, for a full backup, why an update
   was not possible when it ran (`last_run.why`, with a stable `why_code`:

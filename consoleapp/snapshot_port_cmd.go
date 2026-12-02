@@ -25,12 +25,15 @@ var snapshotCmd = &cobra.Command{
 	Long: `Take the copy of a database's tables, and keep it current.
 
   bintrail-console snapshot run shop                 read every table once
-  bintrail-console snapshot schedule shop --every 1h keep the copy current
-  bintrail-console snapshot status shop
+  bintrail-console snapshot status shop              the last read, and the updates
+  bintrail-console snapshot schedule shop --every 1h change how often it is updated
 
 The first copy reads every table of the database, with a short lock so they
 are all read at one moment: pick a quiet time. Keeping it current reads
-nothing from the database again: it uses the changes DBTrail recorded.`,
+nothing from the database again: it uses the changes DBTrail recorded. A new
+server usually starts an update every 5m once its first copy is ready;
+"snapshot status" says whether this one is updated, how often, and when it
+last ran.`,
 }
 
 var portCmd = &cobra.Command{
@@ -93,7 +96,7 @@ on, and "snapshot status" says how it ended. --no-wait starts it and returns.`,
 
 	status := &cobra.Command{
 		Use:   "status <server>",
-		Short: "Say how the last read of a database ended, or that one is running",
+		Short: "Say how the last read of a database ended, and how its copy is kept current",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := resolveCtl(srvURL, srvAccessFile)
@@ -259,7 +262,10 @@ func runSnapshotRun(ctx context.Context, c *ctlClient, name string, wait bool, o
 		switch st.Baseline.State {
 		case "running":
 		case "succeeded":
-			fmt.Fprintln(out, snapshotDoneText(s.Name, s.Flavor == console.FlavorPostgres, st.Baseline))
+			// The copy is ready whatever this read says: a failed read of
+			// the schedule is a line of the output, never the exit.
+			sched, serr := scheduleAfterRead(ctx, c, s.ID)
+			fmt.Fprintln(out, snapshotDoneText(s.Name, s.Flavor, st.Baseline, sched, serr))
 			return nil
 		case "failed":
 			return snapshotFailure(st.Baseline)
@@ -285,16 +291,21 @@ func runSnapshotRun(ctx context.Context, c *ctlClient, name string, wait bool, o
 	}
 }
 
-func snapshotDoneText(name string, pg bool, b console.BaselineStatus) string {
+// snapshotDoneText is what `snapshot run` prints once the copy is ready. Its
+// second line says how the copy is kept current, from the schedule the
+// server has now (scheduleDoneLine): a new server already updates every 5
+// minutes, and the line that used to advise `--every 1h` to everyone made
+// its copy staler for anyone who followed it.
+func snapshotDoneText(name, flavor string, b console.BaselineStatus, sched ctlScheduleState, schedErr error) string {
 	text := fmt.Sprintf("The copy of %q is ready: %s.", name, plural(b.Tables, "table"))
 	if n := len(b.LeftOutTables) + b.LeftOutTablesOmitted; n > 0 {
 		text += fmt.Sprintf(" %s left out: the web interface names each and says why"+console.OnPage(console.PageSnapshots)+".", plural(n, "table"))
 	}
 	port := "The MySQL port:"
-	if pg {
+	if flavor == console.FlavorPostgres {
 		port = "The PostgreSQL port:"
 	}
-	return text + fmt.Sprintf("\nKeep it current:  bintrail-console snapshot schedule %s --every 1h\n%s  bintrail-console port status", name, port)
+	return text + "\n" + scheduleDoneLine(name, flavor, sched, schedErr) + fmt.Sprintf("\n%s  bintrail-console port status", port)
 }
 
 // snapshotFailure says why a read failed. A read can fail AFTER leaving a
@@ -333,6 +344,22 @@ func runSnapshotStatus(ctx context.Context, c *ctlClient, name string, out io.Wr
 	default:
 		fmt.Fprintf(out, "%s: %s\n", s.Name, b.State)
 	}
+	// Then whether the copy is kept current: the schedule, its last run and
+	// its next. An older DBTrail does not say: then nothing is added.
+	sched, err := readSchedule(ctx, c, s.ID)
+	switch {
+	case errors.Is(err, errScheduleNotServed):
+		return nil
+	case isForbidden(err):
+		// Refused, not broken: under an access-control profile DBTrail does
+		// not show the schedule (its run errors are not redacted). The read
+		// line above still answers, as it did before the schedule was shown.
+		fmt.Fprintf(out, "Updates: not shown here: %s\n", sentence(err.Error()))
+		return nil
+	case err != nil:
+		return fmt.Errorf("reading how the copy of %q is kept current: %w", s.Name, err)
+	}
+	fmt.Fprint(out, scheduleStatusText(s.Name, sched, ctlNow()))
 	return nil
 }
 

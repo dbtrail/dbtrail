@@ -40,11 +40,15 @@ func TestSnapshotRunWaitsForTheCopy(t *testing.T) {
 		baselineAnswer(map[string]any{"state": "running"}),
 		baselineAnswer(map[string]any{"state": "running"}),
 		baselineAnswer(map[string]any{"state": "succeeded", "tables": 12}))
+	d.on(schedPath, 200, refreshSchedule("5m"))
 	var out bytes.Buffer
 	if err := runSnapshotRun(context.Background(), c, "shop", true, &out); err != nil {
 		t.Fatalf("err = %v\n%s", err, out.String())
 	}
-	for _, s := range []string{`The copy of "shop" is ready: 12 tables.`, "snapshot schedule shop --every 1h", "port status"} {
+	if strings.Contains(out.String(), "--every 1h") {
+		t.Errorf("the old advice is back: following it made a 5m copy staler:\n%s", out.String())
+	}
+	for _, s := range []string{`The copy of "shop" is ready: 12 tables.`, "updated from the recorded changes every 5m", "port status"} {
 		if !strings.Contains(out.String(), s) {
 			t.Errorf("output lacks %q:\n%s", s, out.String())
 		}
@@ -96,6 +100,7 @@ func TestSnapshotRunEdges(t *testing.T) {
 		d, c := newFakeDaemon(t)
 		twoServers(d)
 		d.on("POST /api/servers/id1/baseline", 202, baselineAnswer(map[string]any{"state": "succeeded", "tables": 1}))
+		d.on(schedPath, 200, refreshSchedule("5m"))
 		var out bytes.Buffer
 		if err := runSnapshotRun(context.Background(), c, "shop", true, &out); err != nil {
 			t.Fatal(err)
@@ -180,6 +185,7 @@ func TestSnapshotRunEdges(t *testing.T) {
 		twoServers(d)
 		d.on("POST /api/servers/id1/baseline", 202, baselineAnswer(map[string]any{"state": "succeeded", "tables": 5,
 			"left_out_tables": []map[string]any{{"table": "a.b"}}, "left_out_tables_omitted": 2}))
+		d.on(schedPath, 200, refreshSchedule("5m"))
 		var out bytes.Buffer
 		if err := runSnapshotRun(context.Background(), c, "shop", true, &out); err != nil {
 			t.Fatal(err)
@@ -205,6 +211,7 @@ func TestSnapshotStatus(t *testing.T) {
 		d, cl := newFakeDaemon(t)
 		twoServers(d)
 		d.on("GET /api/servers/id1/baseline", 200, baselineAnswer(c.fields))
+		d.on(schedPath, 200, noSchedule(false))
 		var out bytes.Buffer
 		if err := runSnapshotStatus(context.Background(), cl, "shop", &out); err != nil {
 			t.Fatal(err)
