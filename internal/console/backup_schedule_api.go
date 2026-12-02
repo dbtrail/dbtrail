@@ -624,6 +624,18 @@ type backupScheduleStateDTO struct {
 // Reading needs no schedule loop in this process: the schedule then says
 // itself that it does not run here (Runnable false, with the reason).
 func (s *Server) handleBackupScheduleGet(w http.ResponseWriter, r *http.Request) {
+	// The rendering carries free text no profile redacts: run errors, skip
+	// and fallback reasons, the next run's error, any of which can name a
+	// table or quote a value. GET /api/baselines refuses it to a profiled
+	// session; this refuses it to a startup profile too, like the copy-job
+	// history (rbacActiveFor), so a read-tier route does not widen what a
+	// restricted session can see.
+	if s.rbacActiveFor(r) {
+		recordProfileGateDeny(r, "backup-schedule")
+		writeJSONError(w, http.StatusForbidden,
+			"the snapshot schedule is unavailable while an access-control profile is active: its run errors and reasons aren't redacted")
+		return
+	}
 	e, ok := s.cm.reg.Get(r.PathValue("id"))
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
@@ -637,7 +649,7 @@ func (s *Server) handleBackupScheduleGet(w http.ResponseWriter, r *http.Request)
 		// Bounded like the same rendering in GET /api/baselines: it lists
 		// the newest snapshot of the fold source, which can be a bucket.
 		ctx, cancel := context.WithTimeout(r.Context(), baselineListTimeout)
-		resp.Schedule = withholdScheduleTables(r, s.backupScheduleDTO(ctx, e, s.scheduleClock()))
+		resp.Schedule = s.backupScheduleDTO(ctx, e, s.scheduleClock())
 		cancel()
 	}
 	writeJSON(w, http.StatusOK, resp)

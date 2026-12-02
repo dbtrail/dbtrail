@@ -2,8 +2,12 @@ package console
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/dbtrail/dbtrail/ext"
+	"github.com/dbtrail/dbtrail/internal/query"
 )
 
 // scheduleStateOf decodes GET /api/servers/{id}/backup-schedule. The
@@ -101,4 +105,36 @@ func TestBackupScheduleGet(t *testing.T) {
 			t.Fatalf("code=%d body=%s", rec.Code, body)
 		}
 	})
+}
+
+// The rendering carries free text no profile redacts (run errors, skip
+// reasons): a restricted session is refused it, whether the profile is the
+// session's or the one the service was started with. GET /api/baselines
+// refuses the first; the copy-job history withholds for both.
+func TestBackupScheduleGet_refusedUnderAProfile(t *testing.T) {
+	srv, id := newScheduleServer(t, &stubScheduleReporter{full: true})
+	if rec, body := doServersReq(t, srv, "PUT", "/api/servers/"+id+"/backup-schedule", `{"every":"5m"}`); rec.Code != 200 {
+		t.Fatalf("PUT code=%d body=%s", rec.Code, body)
+	}
+	call := func(pol *ext.AccessPolicy) (int, string) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/servers/"+id+"/backup-schedule", nil)
+		if pol != nil {
+			req = req.WithContext(withPolicy(pol))
+		}
+		req.SetPathValue("id", id)
+		rec := httptest.NewRecorder()
+		srv.handleBackupScheduleGet(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := call(nil); code != 200 || !strings.Contains(body, `"every":"5m"`) {
+		t.Fatalf("an unrestricted session: %d %s", code, body)
+	}
+	if code, body := call(&ext.AccessPolicy{Profile: "analyst", Permissions: ext.AllPermissions()}); code != 403 || strings.Contains(body, `"schedule"`) {
+		t.Fatalf("a profiled session: %d %s", code, body)
+	}
+	srv.denyTables = []query.SchemaTable{{Schema: "shop", Table: "cards"}}
+	if code, body := call(nil); code != 403 || strings.Contains(body, `"schedule"`) {
+		t.Fatalf("a startup profile: %d %s", code, body)
+	}
 }
