@@ -625,10 +625,10 @@ func (p CostPolicy) atLeast(pl pgPlan, pct int) bool {
 // costCopySlow and costCopySlowRun are when the copy is found slow for a
 // shape whose plan was within the band: that many of its answers in a row
 // took longer than that. Measured with the same lookup by 50 clients on a
-// copy that was the better side (its answers took 1.8 to 3.2 s in the
-// middle, 50 to 39 answers a second against 18 when the source answered),
-// the longest run of answers over 10 s was 2, over 5 runs of 2 to 5
-// minutes; a single answer took up to 17 s while the copy was being
+// copy that was the better side (half of its answers took under 1.8 to
+// 3.2 s; 35.5 answers a second against 17.7 when the source answered the
+// lookup), the longest run of answers over 10 s was 2, in 5 runs of 2 to 5
+// minutes; a single answer took up to 16 s while the copy was being
 // updated, and sending the lookup to the source on that one answer halved
 // the answers a second and made the reads by key 100 times slower. On a
 // copy as slow as #3045's, the fifth answer makes the run.
