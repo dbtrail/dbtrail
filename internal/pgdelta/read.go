@@ -230,9 +230,11 @@ func basePositionsOf(ctx context.Context, db *sql.DB, basePath string, keyColumn
 // keyTextSQL is the SQL of a row's key built from its key columns (quoted,
 // in the key's order) as KeyOf builds it: each part escaped as
 // event.EscapePKValue escapes it, the backslash first, joined by a pipe.
-// NULL when a key column is NULL. The join, the key index's build and the
-// room the build asks for share it, so none of them can spell a key
-// differently.
+// NULL when a key column is NULL. The join, the build of a key index of
+// text (version 1) and the room that build asks for share it, so none of
+// them can spell a key differently. A key index of integers (version 2)
+// holds a key of integer columns as its numbers, and is asked a key's text
+// through intKeyOf, which reads only the text this spells an integer as.
 //
 // Each part is the column's PostgreSQL text (baseline.PGTextSQL), the same
 // text BasePositions and the reads of rows by number give: a key column the

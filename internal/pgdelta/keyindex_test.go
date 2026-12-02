@@ -360,7 +360,7 @@ func TestKeyIndexWhoseRowsDisagreeWithTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeKeyIndexFile(ctx, KeyIndexPath(base), bind, []string{"id"}, recordsOf([]byte("a"), 1, []byte("b"), 0, []byte("c"), 2)); err != nil {
+	if err := writeKeyIndexFile(ctx, KeyIndexPath(base), bind, keyIndexVersionText, []string{"id"}, recordsOf([]byte("a"), 1, []byte("b"), 0, []byte("c"), 2)); err != nil {
 		t.Fatal(err)
 	}
 	var got map[string]int64
@@ -677,6 +677,11 @@ func TestEnsureKeyIndexRebuildsAnUnusableOne(t *testing.T) {
 		{"another version of the file", func(t *testing.T, base string) {
 			rewriteKeyIndexHeader(t, KeyIndexPath(base), func(hdr []byte) { hdr[55]++ })
 		}},
+		// What a build before the index of integers finds beside a file
+		// such an index was written for.
+		{"a version this build does not read", func(t *testing.T, base string) {
+			rewriteKeyIndexHeader(t, KeyIndexPath(base), func(hdr []byte) { binary.BigEndian.PutUint16(hdr[8:], keyIndexVersionInt+1) })
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			freshNoKeyIndexMemo(t)
@@ -806,7 +811,7 @@ func TestBaseValuesOfWhoseIndexDisagrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeKeyIndexFile(ctx, KeyIndexPath(base), bind, []string{"id"}, recordsOf([]byte("a"), 1, []byte("b"), 0)); err != nil {
+	if err := writeKeyIndexFile(ctx, KeyIndexPath(base), bind, keyIndexVersionText, []string{"id"}, recordsOf([]byte("a"), 1, []byte("b"), 0)); err != nil {
 		t.Fatal(err)
 	}
 	var got map[string]map[string]*string
@@ -921,7 +926,7 @@ func TestKeyIndexLeftWhenTheReadFailsForAnotherReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeKeyIndexFile(context.Background(), KeyIndexPath(base), bind, []string{"id"}, recordsOf([]byte("a"), 0, []byte("b"), 0)); err != nil {
+	if err := writeKeyIndexFile(context.Background(), KeyIndexPath(base), bind, keyIndexVersionText, []string{"id"}, recordsOf([]byte("a"), 0, []byte("b"), 0)); err != nil {
 		t.Fatal(err)
 	}
 	got, err := BasePositionsOf(context.Background(), duck(t), base, []string{"id"}, []string{"a", "b"})
