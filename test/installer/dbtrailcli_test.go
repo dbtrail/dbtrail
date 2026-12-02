@@ -709,7 +709,8 @@ func TestInstaller_colorsOnlyOnATerminal(t *testing.T) {
 	}
 	for _, door := range []string{"mysql", "postgres"} {
 		t.Run(door, func(t *testing.T) {
-			plain := install(t, "DBTRAIL_FOR="+door)
+			// A terminal type that has colors, but no terminal: still no color.
+			plain := install(t, "DBTRAIL_FOR="+door, "TERM=xterm-256color", "COLORTERM=truecolor")
 			if plain.failed {
 				t.Fatalf("install failed:\n%s", plain.out)
 			}
