@@ -231,11 +231,24 @@ func TestHeavyMemory_whatIsNotShared(t *testing.T) {
 		src, newFw := startPlanSource(t, heavyPlan)
 		mem := NewHeavyMemory()
 		// LIMIT 5000 is not a few rows: explained and remembered.
-		mustDecide(t, newFw(DefaultPolicy(), mem), "SELECT a FROM t WHERE b > 5 LIMIT 5000")
+		first := mustDecide(t, newFw(DefaultPolicy(), mem), "SELECT a FROM t WHERE b > 5 LIMIT 5000")
+		if !first.ToCopy || first.ResultRows != 5000 {
+			t.Fatalf("first decision = %+v, want the copy with 5000 rows estimated", first)
+		}
 		// The same shape with LIMIT 10: its plan decides on the 10.
 		mustDecide(t, newFw(DefaultPolicy(), mem), "SELECT a FROM t WHERE b > 7 LIMIT 10")
 		if n := len(src.explained()); n != 2 {
 			t.Errorf("%d EXPLAINs, want 2: a LIMIT of a few rows is explained whatever its shape's memory", n)
+		}
+		// LIMIT 9000000 is remembered, with no estimate of its own: the
+		// 5000 was another statement's, and the copy's row cap must not
+		// be held against it.
+		again := mustDecide(t, newFw(DefaultPolicy(), mem), "SELECT a FROM t WHERE b > 7 LIMIT 9000000")
+		if n := len(src.explained()); n != 2 {
+			t.Errorf("%d EXPLAINs, want 2: LIMIT 9000000 is not a few rows, its shape is remembered", n)
+		}
+		if again.ResultRows != 0 {
+			t.Errorf("remembered ResultRows = %d, want 0", again.ResultRows)
 		}
 	})
 	t.Run("another database", func(t *testing.T) {
