@@ -73,6 +73,13 @@ type ctlScheduleState struct {
 // and DELETE at the same path, so its router answers 405, not 404.
 var errScheduleNotServed = errors.New("this DBTrail does not say how its copies are updated")
 
+// isForbidden: DBTrail refused to show what was asked (403), such as the
+// schedule under an access-control profile.
+func isForbidden(err error) bool {
+	var apiErr *ctlAPIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden
+}
+
 func readSchedule(ctx context.Context, c *ctlClient, id string) (ctlScheduleState, error) {
 	var raw map[string]json.RawMessage
 	err := c.do(ctx, http.MethodGet, "/api/servers/"+id+scheduleRouteSuffix, nil, &raw)
@@ -167,6 +174,8 @@ func scheduleDoneLine(name, flavor string, st ctlScheduleState, err error) strin
 	switch {
 	case errors.Is(err, errScheduleNotServed):
 		return "Whether it is updated by itself is on the " + console.PageSnapshots + " page."
+	case isForbidden(err):
+		return "Whether it is updated by itself is not shown here: " + sentence(err.Error())
 	case err != nil:
 		return fmt.Sprintf("Whether it is updated by itself could not be read: %s\nSee it:  bintrail-console snapshot status %s", sentence(err.Error()), name)
 	case st.Schedule == nil && st.DefaultOnFirst:
@@ -212,7 +221,13 @@ func scheduleStatusText(name string, st ctlScheduleState, now time.Time) string 
 	}
 	every := strings.TrimSpace(sc.Every)
 	if sc.Runnable {
-		fmt.Fprintf(&b, "Updates: every %s, from the recorded changes.\n", every)
+		// "From the recorded changes" only where the next run is one: the
+		// Next line below would otherwise contradict it.
+		if sc.NextMethod == "" || sc.NextMethod == console.BackupMethodRefresh {
+			fmt.Fprintf(&b, "Updates: every %s, from the recorded changes.\n", every)
+		} else {
+			fmt.Fprintf(&b, "Updates: every %s.\n", every)
+		}
 	} else {
 		fmt.Fprintf(&b, "Updates: every %s, and this DBTrail does not run them: %s\n", every, sentence(orNoReason(sc.Reason)))
 	}

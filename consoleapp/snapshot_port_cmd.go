@@ -350,6 +350,12 @@ func runSnapshotStatus(ctx context.Context, c *ctlClient, name string, out io.Wr
 	switch {
 	case errors.Is(err, errScheduleNotServed):
 		return nil
+	case isForbidden(err):
+		// Refused, not broken: under an access-control profile DBTrail does
+		// not show the schedule (its run errors are not redacted). The read
+		// line above still answers, as it did before the schedule was shown.
+		fmt.Fprintf(out, "Updates: not shown here: %s\n", sentence(err.Error()))
+		return nil
 	case err != nil:
 		return fmt.Errorf("reading how the copy of %q is kept current: %w", s.Name, err)
 	}

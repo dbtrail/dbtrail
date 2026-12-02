@@ -138,3 +138,15 @@ func TestBackupScheduleGet_refusedUnderAProfile(t *testing.T) {
 		t.Fatalf("a startup profile: %d %s", code, body)
 	}
 }
+
+// A daemon older than the GET has only the PUT and DELETE at this path. Its
+// router answers a method the path does not serve with 405, not 404: that is
+// how the terminal tells an older DBTrail from a missing server. Pinned on
+// the real router with a method this path still does not serve.
+func TestBackupScheduleRoute_unservedMethodIs405(t *testing.T) {
+	srv, id := newScheduleServer(t, &stubScheduleReporter{full: true})
+	rec, body := doServersReq(t, srv, "PATCH", "/api/servers/"+id+"/backup-schedule", "")
+	if rec.Code != 405 {
+		t.Fatalf("code=%d body=%s, want 405", rec.Code, body)
+	}
+}

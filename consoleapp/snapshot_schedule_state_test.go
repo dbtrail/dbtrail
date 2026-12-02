@@ -194,6 +194,21 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 	})
 }
 
+func TestSnapshotDoneScheduleRefused(t *testing.T) {
+	fastPoll(t)
+	d, c := newFakeDaemon(t)
+	oneServer(d, "mysql")
+	d.on("POST /api/servers/id1/baseline", 202, baselineAnswer(map[string]any{"state": "succeeded", "tables": 4}))
+	d.on(schedPath, 403, map[string]any{"error": "the snapshot schedule is unavailable while an access-control profile is active"})
+	var out bytes.Buffer
+	if err := runSnapshotRun(context.Background(), c, "shop", true, &out); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("\n%s", out.String())
+	mustHave(t, out.String(), "is ready", "Whether it is updated by itself is not shown here: the snapshot schedule is unavailable")
+	mustLack(t, out.String(), "snapshot status shop", "It is updated", "--every")
+}
+
 func TestSnapshotDoneScheduleReadFails(t *testing.T) {
 	fastPoll(t)
 	d, c := newFakeDaemon(t)
@@ -306,7 +321,10 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 	t.Run("next: a full read, a skip, or cannot start", func(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, scheduleWith(map[string]any{"next_run": "2026-12-02T15:10:00Z",
 			"next_method": "backup", "next_method_why": "the index connection is not open"}))
-		mustHave(t, out, "Next update: 2026-12-02T15:10:00Z (in 3m), a full read of every table (the index connection is not open).")
+		mustHave(t, out, "Updates: every 5m.\n", "Next update: 2026-12-02T15:10:00Z (in 3m), a full read of every table (the index connection is not open).")
+		// The header does not say "from the recorded changes" above a Next
+		// line that says a full read.
+		mustLack(t, out, "Updates: every 5m, from the recorded changes.")
 		out, _ = statusWith(t, "mysql", 200, scheduleWith(map[string]any{"next_run": "2026-12-02T15:10:00Z",
 			"next_method": "skip", "next_method_why": "nothing new was recorded and the source cannot confirm capture"}))
 		mustHave(t, out, "Next update: 2026-12-02T15:10:00Z (in 3m), no new snapshot as things stand: nothing new was recorded")
@@ -353,6 +371,15 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 		mustHave(t, out, "ended well")
+	})
+	t.Run("refused under an access-control profile: said, and no error", func(t *testing.T) {
+		out, err := statusWith(t, "mysql", 403, map[string]any{"error": "the snapshot schedule is unavailable while an access-control profile is active: its run errors and reasons aren't redacted"})
+		if err != nil {
+			t.Fatalf("a refusal is not a failure of the command: %v", err)
+		}
+		t.Logf("\n%s", out)
+		mustHave(t, out, "ended well", "Updates: not shown here: the snapshot schedule is unavailable while an access-control profile is active")
+		mustLack(t, out, "not updated by itself", "--every")
 	})
 	t.Run("an answer that does not say is not \"no schedule\"", func(t *testing.T) {
 		out, err := statusWith(t, "mysql", 200, map[string]any{"default_on_first": false})
