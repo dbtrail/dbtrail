@@ -361,6 +361,25 @@ const ddlSchemaChanges = `CREATE TABLE IF NOT EXISTS schema_changes (
 // sent and that reaches the index after a newer run started changes nothing.
 // One row, like stream_state, and source-neutral: the PostgreSQL capture uses
 // it today, and any capture that writes stream_state can.
+// EnsureCaptureOwnerTable creates capture_owner when an index created before
+// it existed lacks it. Called by the MySQL capture's claim (#3393). It looks
+// first and sends no DDL when the table is there: MySQL checks the CREATE
+// privilege even for CREATE TABLE IF NOT EXISTS on an existing table, and an
+// index account without it must still start capture.
+func EnsureCaptureOwnerTable(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(db, "capture_owner")
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, ddlCaptureOwner); err != nil {
+		return fmt.Errorf("failed to create capture_owner: %w", err)
+	}
+	return nil
+}
+
 const ddlCaptureOwner = `CREATE TABLE IF NOT EXISTS capture_owner (
     id         TINYINT UNSIGNED NOT NULL PRIMARY KEY,
     owner      CHAR(32) NOT NULL COMMENT 'the token of the capture run that may save the position in stream_state (#3114); each run writes a new one when it starts, and a save that names another changes nothing',

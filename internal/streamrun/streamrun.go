@@ -131,6 +131,13 @@ type streamState struct {
 	// a *MariadbGTIDSet. Position mode leaves it a true nil interface, which the
 	// advanceGTID guard relies on.
 	accGTID gomysql.GTIDSet
+
+	// owner is this run's capture owner token (claimCaptureOwner, #3393):
+	// every save of this state checks it in the save's own transaction and is
+	// refused with ErrCaptureOwnerChanged once another run claimed the
+	// capture. Empty (tests that drive the loop without One) saves unfenced,
+	// as before.
+	owner string
 }
 
 // loadStreamState loads the saved stream_state row, returning nil if no row exists.
@@ -323,7 +330,7 @@ func saveCheckpoint(db *sql.DB, state *streamState) error {
 	// on kernel TCP retransmission — invisible to the supervisor.
 	ctx, cancel := context.WithTimeout(context.Background(), indexer.WriteTimeout)
 	defer cancel()
-	_, err = db.ExecContext(ctx, `
+	const stmt = `
 		INSERT INTO stream_state
 		    (id, mode, binlog_file, binlog_position, gtid_set, flavor,
 		     events_indexed, last_event_time, last_checkpoint, server_id, bintrail_id, source_identity,
@@ -344,8 +351,17 @@ func saveCheckpoint(db *sql.DB, state *streamState) error {
 		    capture_skips   = COALESCE(VALUES(capture_skips), capture_skips),
 		    caught_up_at    = IF(?, NULL, COALESCE(VALUES(caught_up_at), caught_up_at)),
 		    dedup_floor_event_id = VALUES(dedup_floor_event_id),
-		    binlog_file_identity = VALUES(binlog_file_identity)`,
-		args...)
+		    binlog_file_identity = VALUES(binlog_file_identity)`
+	// A run of One saves only while it owns the capture (capture_owner.go,
+	// #3393), checked in the save's own transaction.
+	if state.owner != "" {
+		err = withOwner(ctx, db, state.owner, "save the position", func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, stmt, args...)
+			return err
+		})
+	} else {
+		_, err = db.ExecContext(ctx, stmt, args...)
+	}
 	if err == nil {
 		state.clearCaughtUp = false
 	}
@@ -454,7 +470,7 @@ func beginResumeCleanup(hooks *Hooks, mode, anchor, file string, pos uint64) fun
 // Measured on a 300k-row, 49-partition fixture: 300,000 table row reads
 // without it, 0 with it (51 index descents, one per partition, plus 901
 // index-order reads), deleting the identical 802 rows.
-func deleteEventsSinceCheckpoint(db *sql.DB, file string, pos uint64, floor int64) (int64, error) {
+func deleteEventsSinceCheckpoint(db indexExecer, file string, pos uint64, floor int64) (int64, error) {
 	if file == "" {
 		return 0, nil
 	}
@@ -471,7 +487,7 @@ func deleteEventsSinceCheckpoint(db *sql.DB, file string, pos uint64, floor int6
 		where = `event_id >= ? AND (` + where + `)`
 		args = append([]any{floor}, args...)
 	}
-	res, err := db.Exec(`DELETE FROM binlog_events WHERE `+where, args...)
+	res, err := db.ExecContext(context.Background(), `DELETE FROM binlog_events WHERE `+where, args...)
 	if err != nil {
 		return 0, fmt.Errorf("delete events since checkpoint %s:%d: %w", file, pos, err)
 	}
@@ -495,7 +511,7 @@ func deleteEventsSinceCheckpoint(db *sql.DB, file string, pos uint64, floor int6
 // Scoped to one file: a transaction never spans a binlog rotation, so an
 // open transaction's rows always live in the file the checkpoint was last
 // written against.
-func deleteEventsSinceCheckpointGTID(db *sql.DB, file string, pos uint64, savedSet gomysql.GTIDSet, flavor string, floor int64) (int64, error) {
+func deleteEventsSinceCheckpointGTID(db indexExecer, file string, pos uint64, savedSet gomysql.GTIDSet, flavor string, floor int64) (int64, error) {
 	posStarted := time.Now()
 	n, err := deleteEventsSinceCheckpoint(db, file, pos, floor)
 	if err != nil || file == "" || savedSet == nil {
@@ -531,7 +547,7 @@ func deleteEventsSinceCheckpointGTID(db *sql.DB, file string, pos uint64, savedS
 		stragglerWhere = `event_id >= ? AND ` + stragglerWhere
 		stragglerArgs = append([]any{floor}, stragglerArgs...)
 	}
-	rows, err := db.Query(`SELECT DISTINCT gtid FROM binlog_events WHERE `+stragglerWhere, stragglerArgs...)
+	rows, err := db.QueryContext(context.Background(), `SELECT DISTINCT gtid FROM binlog_events WHERE `+stragglerWhere, stragglerArgs...)
 	if err != nil {
 		return n, fmt.Errorf("scan pre-checkpoint gtids for stragglers: %w", err)
 	}
@@ -557,6 +573,12 @@ func deleteEventsSinceCheckpointGTID(db *sql.DB, file string, pos uint64, savedS
 	if err := rows.Err(); err != nil {
 		return n, fmt.Errorf("iterate straggler gtids: %w", err)
 	}
+	// Closed before the DELETE below: on one connection (the owner's
+	// transaction, cleanupOwned) the next statement cannot run while a
+	// result set is still open.
+	if err := rows.Close(); err != nil {
+		return n, fmt.Errorf("close straggler gtid scan: %w", err)
+	}
 	if len(stragglers) == 0 {
 		return n, nil
 	}
@@ -577,7 +599,7 @@ func deleteEventsSinceCheckpointGTID(db *sql.DB, file string, pos uint64, savedS
 		stmt += ` AND event_id >= ?`
 		args = append(args, floor)
 	}
-	res, err := db.Exec(stmt, args...)
+	res, err := db.ExecContext(context.Background(), stmt, args...)
 	if err != nil {
 		return n, fmt.Errorf("delete straggler gtid events: %w", err)
 	}
@@ -2054,6 +2076,14 @@ func streamLoop(
 		// From the end of the write: one slow to fail is not followed by
 		// another at once.
 		lastSave = time.Now()
+		// Another run took over the capture (#3393): this one stops, and
+		// writes nothing more. Not a warning: a run that went on would keep
+		// indexing beside the one that owns the capture now.
+		if errors.Is(err, ErrCaptureOwnerChanged) {
+			state.lastSaveErr = err
+			m.Errors.WithLabelValues("checkpoint").Inc()
+			return err
+		}
 		if err != nil {
 			state.lastSaveErr = err
 			if often {
@@ -2830,9 +2860,17 @@ func oneRun(ctx context.Context, cfg Config) error {
 	if stopped, err := looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {
 		return err
 	}
-	saved, err := loadStreamState(indexDB)
+	// Claimed before the saved position is read (capture_owner.go, #3393): a
+	// save an earlier run sent and that lands after this changes nothing, so
+	// what is read next stays the position until this run saves. Not by a run
+	// that already lost its lock, which would take the capture from the run
+	// that holds it.
+	if stopWithoutFlush(ctx) {
+		return ErrStopWithoutFlush
+	}
+	owner, saved, err := claimAndLoad(ctx, indexDB)
 	if err != nil {
-		return fmt.Errorf("failed to load stream state: %w", err)
+		return err
 	}
 
 	// --reset discards the saved checkpoint so start resolution runs as a
@@ -2919,6 +2957,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 			bintrailID:     bintrailID,
 			sourceIdentity: srcIdentity,
 			dedupFloorID:   freshFloor,
+			owner:          owner,
 		}
 		noop, detail := classifyResetDiscard(resetDiscarded, cfg.Flavor, mode, startFile, startPos, startGTIDStr,
 			cfg.StartFile == "" && cfg.StartGTID == "",
@@ -3066,6 +3105,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 				// positions say nothing about the new one: a fresh floor keeps
 				// every later resume cleanup off them.
 				dedupFloorID: resumeFloor,
+				owner:        owner,
 			}
 			if err := persistGapAutoAdvance(indexDB, advancedState, renum.Detail); err != nil {
 				return err
@@ -3213,6 +3253,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 					// (#1690). An advance into a numbering that started over
 					// carries a fresh floor instead (resumeFloor, #2170).
 					dedupFloorID: resumeFloor,
+					owner:        owner,
 				}
 				if err := persistGapAutoAdvance(indexDB, advancedState, gap.Message); err != nil {
 					return err
@@ -3328,10 +3369,12 @@ func oneRun(ctx context.Context, cfg Config) error {
 			return err
 		}
 		done := beginResumeCleanup(cfg.Hooks, mode, "replay start", startFile, uint64(startPos))
-		n, err := deleteEventsSinceCheckpoint(indexDB, startFile, uint64(startPos), saved.dedupFloorID)
+		n, err := cleanupOwned(indexDB, owner, func(ex indexExecer) (int64, error) {
+			return deleteEventsSinceCheckpoint(ex, startFile, uint64(startPos), saved.dedupFloorID)
+		})
 		done(n, err)
 		if err != nil {
-			return resumeCleanupFailure(err)
+			return ownedCleanupFailure(err)
 		}
 	} else if saved != nil && saved.mode == mode && mode == "gtid" {
 		if gtidRenumbered {
@@ -3360,10 +3403,12 @@ func oneRun(ctx context.Context, cfg Config) error {
 				return err
 			}
 			done := beginResumeCleanup(cfg.Hooks, mode, "saved checkpoint", saved.binlogFile, saved.binlogPos)
-			n, err := deleteEventsSinceCheckpointGTID(indexDB, saved.binlogFile, saved.binlogPos, accGTID, cfg.Flavor, saved.dedupFloorID)
+			n, err := cleanupOwned(indexDB, owner, func(ex indexExecer) (int64, error) {
+				return deleteEventsSinceCheckpointGTID(ex, saved.binlogFile, saved.binlogPos, accGTID, cfg.Flavor, saved.dedupFloorID)
+			})
 			done(n, err)
 			if err != nil {
-				return resumeCleanupFailure(err)
+				return ownedCleanupFailure(err)
 			}
 		}
 	}
@@ -3386,6 +3431,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 		bintrailID:     bintrailID,
 		sourceIdentity: srcIdentity,
 		fileIdents:     runFileIdentities(posCheck, saved),
+		owner:          owner,
 	}
 	if saved != nil {
 		state.eventsIndexed = saved.eventsIndexed

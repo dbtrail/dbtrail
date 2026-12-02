@@ -253,15 +253,34 @@ func TestResumeCleanupFailure(t *testing.T) {
 }
 
 // TestOneClassifiesEveryCleanupFailure guards the wiring in One: both places
-// that run the resume cleanup return its failure through resumeCleanupFailure.
+// that run the resume cleanup return its failure through ownedCleanupFailure,
+// which hands every failure but a capture taken over (#3393) to
+// resumeCleanupFailure.
 func TestOneClassifiesEveryCleanupFailure(t *testing.T) {
 	raw, err := os.ReadFile("streamrun.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	src := string(raw)
-	if n := strings.Count(src, "return resumeCleanupFailure(err)"); n != 2 {
+	if n := strings.Count(src, "return ownedCleanupFailure(err)"); n != 2 {
 		t.Errorf("found %d cleanups that classify their failure, want 2 (position and GTID)", n)
+	}
+	// Both run inside the owner's transaction (#3393): a cleanup outside it
+	// would remove what a run that took over had indexed.
+	if n := strings.Count(src, "cleanupOwned(indexDB, owner, func(ex indexExecer)"); n != 2 {
+		t.Errorf("found %d resume cleanups fenced by the capture owner, want 2 (position and GTID)", n)
+	}
+	for _, unfenced := range []string{"deleteEventsSinceCheckpoint(indexDB", "deleteEventsSinceCheckpointGTID(indexDB"} {
+		if strings.Contains(src, unfenced) {
+			t.Errorf("streamrun.go runs %s...) outside the capture owner's transaction", unfenced)
+		}
+	}
+	owned, err := os.ReadFile("capture_owner.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(owned), "return resumeCleanupFailure(err)") {
+		t.Error("ownedCleanupFailure no longer hands a cleanup failure to resumeCleanupFailure")
 	}
 	if strings.Contains(src, `"failed to dedup events since checkpoint: %w"`) {
 		t.Error("streamrun.go returns a cleanup failure without resumeCleanupFailure; a lock wait timeout there would end the main source again")
@@ -356,22 +375,38 @@ func TestWaitForEarlierCleanup_checkpointWriteWording(t *testing.T) {
 }
 
 // TestOneLooksBeforeReadingTheCheckpoint guards the wiring: the look runs
-// right before the saved checkpoint is read.
+// right before the capture is claimed and the saved checkpoint is read
+// (claimAndLoad, #3393), with only the lost-lock check between them.
 func TestOneLooksBeforeReadingTheCheckpoint(t *testing.T) {
 	raw, err := os.ReadFile("streamrun.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(string(raw), "\n")
+	want := []string{
+		"if stopped, err := looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {",
+		"return err",
+		"}",
+		"if stopWithoutFlush(ctx) {",
+		"return ErrStopWithoutFlush",
+		"}",
+	}
 	found := 0
 	for i, l := range lines {
-		if !strings.Contains(l, "saved, err := loadStreamState(indexDB)") {
+		if !strings.Contains(l, "owner, saved, err := claimAndLoad(ctx, indexDB)") {
 			continue
 		}
 		found++
-		if i < 3 || !strings.Contains(lines[i-3], "looks.await(ctx, indexDB, cfg.Hooks); stopped || err != nil {") ||
-			strings.TrimSpace(lines[i-2]) != "return err" || strings.TrimSpace(lines[i-1]) != "}" {
-			t.Errorf("streamrun.go:%d reads the saved checkpoint without looking for an earlier run's writes first", i+1)
+		// The code lines before it, comments and blank lines skipped.
+		var before []string
+		for j := i - 1; j >= 0 && len(before) < len(want); j-- {
+			if c := strings.TrimSpace(lines[j]); c != "" && !strings.HasPrefix(c, "//") {
+				before = append([]string{c}, before...)
+			}
+		}
+		if strings.Join(before, "\n") != strings.Join(want, "\n") {
+			t.Errorf("streamrun.go:%d reads the saved checkpoint without looking for an earlier run's writes first:\n%s",
+				i+1, strings.Join(before, "\n"))
 		}
 	}
 	if found != 1 {

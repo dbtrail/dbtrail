@@ -1111,6 +1111,15 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 			m.lockLost(job, e)
 			return
 		}
+		// Another run took over the capture (#3393) while this lock still
+		// reads as held: whoever did does not share this lock. The job ends
+		// and lets the lock go, and starts again only after
+		// ownerTakenBackoff, so the two do not take the capture from each
+		// other back and forth.
+		if errors.Is(err, streamrun.ErrCaptureOwnerChanged) {
+			m.restartAfterLoss(job, e, "another process that does not share this lock is writing to this index database, so this one stopped writing; capture starts again in "+ownerTakenBackoff.String()+" (retrying)", ownerTakenBackoff)
+			return
+		}
 		if err == nil {
 			job.set("stopped", "")
 			return
@@ -1158,11 +1167,24 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 // Called from run, which still holds its own wg count, so the Add below can
 // never race Shutdown's Wait at zero.
 func (m *monitorSupervisor) lockLost(job *monitorJob, e console.ServerEntry) {
-	job.fail("this process lost its capture lock on the index, so it stopped writing; capture starts again once it holds the lock (retrying)", "", true)
+	m.restartAfterLoss(job, e, "this process lost its capture lock on the index, so it stopped writing; capture starts again once it holds the lock (retrying)", 0)
+}
+
+// restartAfterLoss is lockLost with the job's message, and a wait before the
+// first start again.
+func (m *monitorSupervisor) restartAfterLoss(job *monitorJob, e console.ServerEntry, msg string, wait time.Duration) {
+	job.fail(msg, "", true)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		<-job.done
+		if wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-m.baseCtx.Done():
+				return
+			}
+		}
 		expect, delay := job, lockLostBackoffBase
 		for m.baseCtx.Err() == nil {
 			cur := e
