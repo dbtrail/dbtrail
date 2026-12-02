@@ -87,8 +87,8 @@ func TestCombined_aRememberedSideNeverSendsANotCapturedTableToTheCopy(t *testing
 		t.Errorf("the copy ran %d statements", n)
 	}
 	for k, v := range sides.sides {
-		if v != RouteCopy {
-			t.Errorf("%q remembered as %s: not capturing it is not a side", k, v)
+		if v.side != RouteCopy {
+			t.Errorf("%q remembered as %s: not capturing it is not a side", k, v.side)
 		}
 	}
 	// A shape first seen on such a table remembers nothing.
@@ -130,7 +130,7 @@ func TestCombined_aKeptConnectionAcrossABusyCopy(t *testing.T) {
 		t.Fatalf("the busy copy: %+v", got)
 	}
 	for k, v := range sides.sides {
-		if v == RouteCopy {
+		if v.side == RouteCopy {
 			t.Errorf("%q remembered as the copy's, which refused it", k)
 		}
 	}
