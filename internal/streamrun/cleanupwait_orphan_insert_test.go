@@ -265,6 +265,16 @@ func TestOneClassifiesEveryCleanupFailure(t *testing.T) {
 	if n := strings.Count(src, "return ownedCleanupFailure(err)"); n != 2 {
 		t.Errorf("found %d cleanups that classify their failure, want 2 (position and GTID)", n)
 	}
+	// Both run inside the owner's transaction (#3393): a cleanup outside it
+	// would remove what a run that took over had indexed.
+	if n := strings.Count(src, "cleanupOwned(indexDB, owner, func(ex indexExecer)"); n != 2 {
+		t.Errorf("found %d resume cleanups fenced by the capture owner, want 2 (position and GTID)", n)
+	}
+	for _, unfenced := range []string{"deleteEventsSinceCheckpoint(indexDB", "deleteEventsSinceCheckpointGTID(indexDB"} {
+		if strings.Contains(src, unfenced) {
+			t.Errorf("streamrun.go runs %s...) outside the capture owner's transaction", unfenced)
+		}
+	}
 	owned, err := os.ReadFile("capture_owner.go")
 	if err != nil {
 		t.Fatal(err)

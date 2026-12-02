@@ -15,6 +15,11 @@ import (
 	"github.com/dbtrail/dbtrail/internal/streamrun"
 )
 
+// ownerTakenBackoff is how long a capture another process took over waits
+// before claiming it again, when that process does not share this one's
+// capture lock (#3393). A variable so tests can shorten it.
+var ownerTakenBackoff = 5 * time.Minute
+
 // bootStreamLockName is the capture lock of the source `watch --source-dsn`
 // streams, named after the index database it writes to: two processes
 // writing one index database insert every change twice, whichever sources
@@ -98,10 +103,25 @@ func runMainStreamHoldingLock(ctx context.Context, indexDSN string, run func(con
 		// Another run took over the capture (#3393) before this process saw
 		// its lock go: the same as a lost lock. Ending here would take the
 		// console down with it.
-		lost := chanClosed(lock.Lost()) || errors.Is(err, streamrun.ErrCaptureOwnerChanged)
+		lost := chanClosed(lock.Lost())
+		takenOver := !lost && errors.Is(err, streamrun.ErrCaptureOwnerChanged)
 		lock.Release()
-		if ctx.Err() != nil || !lost {
+		if ctx.Err() != nil || !(lost || takenOver) {
 			return err
+		}
+		if takenOver {
+			// The lock is still ours, so whoever took the capture does not
+			// take this lock: taking it back at once would steal the capture
+			// back and forth for as long as both run.
+			slog.Error("the main source stream stopped: another process that does not share this lock is writing to this index database; waiting before taking the capture back",
+				"index_database", cfg.DBName, "lock", name, "wait", ownerTakenBackoff)
+			select {
+			case <-time.After(ownerTakenBackoff):
+			case <-ctx.Done():
+				return nil
+			}
+			takeover = true
+			continue
 		}
 		// Lost: stop writing (done) and wait to take the lock back. Whoever
 		// holds it now may be capturing, so this is a takeover too.

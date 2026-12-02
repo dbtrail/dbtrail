@@ -362,9 +362,18 @@ const ddlSchemaChanges = `CREATE TABLE IF NOT EXISTS schema_changes (
 // One row, like stream_state, and source-neutral: the PostgreSQL capture uses
 // it today, and any capture that writes stream_state can.
 // EnsureCaptureOwnerTable creates capture_owner when an index created before
-// it existed lacks it. Called by the MySQL capture's claim (#3393); a no-op on
-// an index that has it.
+// it existed lacks it. Called by the MySQL capture's claim (#3393). It looks
+// first and sends no DDL when the table is there: MySQL checks the CREATE
+// privilege even for CREATE TABLE IF NOT EXISTS on an existing table, and an
+// index account without it must still start capture.
 func EnsureCaptureOwnerTable(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(db, "capture_owner")
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
 	if _, err := db.ExecContext(ctx, ddlCaptureOwner); err != nil {
 		return fmt.Errorf("failed to create capture_owner: %w", err)
 	}

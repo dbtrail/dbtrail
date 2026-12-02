@@ -60,12 +60,13 @@ func isLockWaitTimeout(err error) bool {
 }
 
 // ownerBusyError: a save or a cleanup found the owner row held for longer
-// than ownerLockWaitSeconds, which only another run's resume cleanup does, so
-// it is handled as ErrCaptureOwnerChanged (errors.Is matches both).
+// than ownerLockWaitSeconds: another run's resume cleanup holds it, or the
+// index server is not answering. Handled as ErrCaptureOwnerChanged
+// (errors.Is matches both).
 type ownerBusyError struct{ err error }
 
 func (e *ownerBusyError) Error() string {
-	return fmt.Sprintf("another capture run is starting on this index and kept the capture for more than %d seconds, so this one stops without saving its position; "+
+	return fmt.Sprintf("another capture run is starting on this index and kept the capture for more than %d seconds, or the index database is not responding, so this one stops without saving its position; "+
 		"the run that holds the capture now resumes from the last position saved", ownerLockWaitSeconds)
 }
 
