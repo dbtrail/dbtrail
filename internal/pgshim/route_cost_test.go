@@ -610,6 +610,9 @@ type costLogin struct {
 	// in the order written (sqlsandbox.WrittenOrderRetryOK).
 	orders  *WrittenOrders
 	retried bool
+	// copyNote, when set, is the note of every answer of the copy, as the
+	// host's copy gives one (sqlsandbox.Result.Note).
+	copyNote string
 }
 
 // joinRun is one statement the copy was given, its RunOptions.JoinNDV and
@@ -699,6 +702,9 @@ func (l *costLogin) run(_ context.Context, st string, opts RunOptions) (sqlsandb
 	}
 	if l.olderThanSeen.Load() {
 		res.Note = olderThanSeenNote
+	}
+	if l.copyNote != "" {
+		res.Note = l.copyNote
 	}
 	if l.retried && !opts.KeepJoinOrder {
 		res.WrittenOrderRetry = sqlsandbox.WrittenOrderRetryOK

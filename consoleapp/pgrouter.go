@@ -1272,7 +1272,8 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 		// A table whose capture dropped its changes is read from its
 		// snapshot alone, which no later change reaches: the source answers
 		// a statement that reads one (table_not_captured), where the
-		// connection can send it there.
+		// connection can send it there. So is a table with no primary key,
+		// which each update publishes as its last full read left it.
 		bound.NotCaptured = func(ctx context.Context) ([]pgshim.TableNotCaptured, error) {
 			if timeout > 0 {
 				// An index that hangs must not hold the statement: past
@@ -1284,7 +1285,7 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			lost, err := copySQL.PGTablesNotCaptured(ctx)
 			out := make([]pgshim.TableNotCaptured, len(lost))
 			for i, t := range lost {
-				out[i] = pgshim.TableNotCaptured{Schema: t.Schema, Name: t.Table, Why: t.Why, SnapshotRead: t.SnapshotRead}
+				out[i] = pgshim.TableNotCaptured{Schema: t.Schema, Name: t.Table, Why: t.Why, SnapshotRead: t.SnapshotRead, NoKey: t.NoKey}
 			}
 			return out, err
 		}

@@ -46,7 +46,7 @@ func TestPGNotCapturedOf(t *testing.T) {
 	}
 	lost := func(st *status.StreamStateInfo, unreadable string, cutOf func(views.BaselineTable) pgCut) string {
 		var names []string
-		for _, l := range pgNotCapturedOf(tables, cutOf, st, unreadable, read.Add(10*time.Second), func(views.BaselineTable) time.Time { return time.Time{} }) {
+		for _, l := range pgNotCapturedOf(tables, cutOf, st, unreadable, read.Add(10*time.Second), func(views.BaselineTable) time.Time { return time.Time{} }, nil) {
 			if l.Why == "" {
 				t.Errorf("%s.%s is listed without a reason", l.Schema, l.Table)
 			}
@@ -213,7 +213,7 @@ func TestPGNotCapturedOf_noCaptureState(t *testing.T) {
 			if tc.name == "neither the read nor the write known" {
 				c = func(views.BaselineTable) pgCut { return pgCut{refusal: "the snapshot file of x could not be read"} }
 			}
-			got := pgNotCapturedOf(tables, c, nil, "", tc.now, at(tc.written))
+			got := pgNotCapturedOf(tables, c, nil, "", tc.now, at(tc.written), nil)
 			if (len(got) == 1) != tc.listed {
 				t.Errorf("listed %v, want %v", got, tc.listed)
 			}

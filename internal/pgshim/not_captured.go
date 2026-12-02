@@ -18,6 +18,11 @@ import (
 // did, and the client is sent a NOTICE that names the table and when its
 // snapshot was read, so that old rows are not taken for current ones.
 //
+// A table with no primary key is listed the same way (TableNotCaptured.NoKey,
+// #3420): capture keeps its changes, but they name no row, so every update
+// of the copy publishes it as its last full read left it. Its notice says
+// that, and when that read was.
+//
 // The host says which tables (Binding.NotCaptured); this reads which tables
 // a statement reads as apartFromSource does, by its text, and with more
 // tables than it reads, never fewer: a text not read whole reads every
@@ -99,9 +104,13 @@ func (s *session) tellNotCaptured(ctx context.Context, text, because string) *pg
 		s.notice("DBTrail could not check whether capture kept the tables of this statement complete, so the answer may come from their snapshot without the changes made since. " + because)
 		return nil
 	}
-	if t, exact, ok := readsNotCapturedTable(text, lost); ok {
+	told, exact, all := readsNotCapturedTables(text, lost)
+	for _, t := range told {
 		s.notice(notCapturedNotice(t, exact, because))
 	}
+	// Every table it reads was told of: the copy's note that it read them
+	// without their newest changes would say it a second time (runFree).
+	s.notCapturedToldAll = all
 	return nil
 }
 
@@ -137,13 +146,24 @@ func readsNotCaptured(text string, lost []TableNotCaptured) string {
 // copy's answer is the one given.
 func notCapturedNotice(t TableNotCaptured, exact bool, because string) string {
 	name := t.Schema + "." + t.Name
-	taken := "its snapshot"
-	if !t.SnapshotRead.IsZero() {
-		taken = "its snapshot read from the source at " + t.SnapshotRead.UTC().Format("2006-01-02 15:04:05 UTC")
-	}
 	reads := "reads " + name
 	if !exact {
 		reads = "may read " + name
+	}
+	if t.NoKey {
+		// Capture kept its changes; they cannot be laid over its rows. Its
+		// time is that of its last full read, given only when the copy's
+		// file is that read (a file an update wrote is newer, by how much
+		// its footer does not say).
+		held := "which the copy holds as an earlier read or update of it left it"
+		if !t.SnapshotRead.IsZero() {
+			held = "which the copy holds as of its last full read (read from the source at " + t.SnapshotRead.UTC().Format("2006-01-02 15:04:05 UTC") + ")"
+		}
+		return "This statement " + reads + ", " + held + ": " + t.Why + ". " + because
+	}
+	taken := "its snapshot"
+	if !t.SnapshotRead.IsZero() {
+		taken = "its snapshot read from the source at " + t.SnapshotRead.UTC().Format("2006-01-02 15:04:05 UTC")
 	}
 	return "This statement " + reads + ", which capture did not keep whole (" + t.Why + "), so the copy answered it from " + taken +
 		", without the changes made since. " + because
@@ -153,14 +173,28 @@ func notCapturedNotice(t TableNotCaptured, exact bool, because string) string {
 // ok false when it reads none of them; exact false when its text is not read
 // whole, and the table is the first of lost.
 func readsNotCapturedTable(text string, lost []TableNotCaptured) (t TableNotCaptured, exact, ok bool) {
-	if len(lost) == 0 {
+	tables, exact, _ := readsNotCapturedTables(text, lost)
+	if len(tables) == 0 {
 		return TableNotCaptured{}, false, false
+	}
+	return tables[0], exact, true
+}
+
+// readsNotCapturedTables is every table of lost the statement text may read,
+// each once, in the order it names them; exact false when its text is not
+// read whole, and the one table is the first of lost. all: it reads at least
+// one table and every table it names is one of them.
+func readsNotCapturedTables(text string, lost []TableNotCaptured) (tables []TableNotCaptured, exact, all bool) {
+	if len(lost) == 0 {
+		return nil, true, false
 	}
 	reads, why := readsOf(text, copyFuncs)
 	if why != "" {
 		// Which tables it reads is not told by its text: any of them.
-		return lost[0], false, true
+		return lost[:1], false, false
 	}
+	seen := make(map[int]bool, len(lost))
+	all = len(reads.refs) > 0
 	for _, ref := range reads.refs {
 		schema, name := "", ref.parts[len(ref.parts)-1].text
 		switch len(ref.parts) {
@@ -169,17 +203,24 @@ func readsNotCapturedTable(text string, lost []TableNotCaptured) (t TableNotCapt
 			schema = ref.parts[0].text
 		default:
 			// A database before the schema: not read here.
-			return lost[0], false, true
+			return lost[:1], false, false
 		}
 		// A WITH named as a lost table counts as that table: in doubt, the
 		// source.
-		for _, t := range lost {
+		found := false
+		for i, t := range lost {
 			if strings.EqualFold(t.Name, name) && (schema == "" || strings.EqualFold(t.Schema, schema)) {
-				return t, true, true
+				found = true
+				if !seen[i] {
+					seen[i] = true
+					tables = append(tables, t)
+				}
+				break
 			}
 		}
+		all = all && found
 	}
-	return TableNotCaptured{}, false, false
+	return tables, true, all
 }
 
 // notCapturedWarnEvery is how often a process says, at warn level, that it

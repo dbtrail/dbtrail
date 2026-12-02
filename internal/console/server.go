@@ -547,6 +547,10 @@ type Server struct {
 	// copyCuts memoizes snapshot files' footers for the read router's
 	// "unchanged since the snapshot" question (#2085, copy_unchanged.go).
 	copyCuts copyCutMemo
+	// pgKeys memoizes, per index, the newest shape of each PostgreSQL table,
+	// for the tables with no primary key the PostgreSQL port lists
+	// (pg_nokey_shapes.go).
+	pgKeys pgKeyShapesMemo
 	// copyRunCuts remembers each snapshot directory's refresh cut, where a
 	// tail's lookup starts for a table carried unchanged (#2592).
 	copyRunCuts copyRunCutMemo

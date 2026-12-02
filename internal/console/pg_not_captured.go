@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/metadata"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 	"github.com/dbtrail/dbtrail/internal/status"
 	"github.com/dbtrail/dbtrail/internal/views"
 )
@@ -22,6 +25,9 @@ type PGTableNotCaptured struct {
 	// (the source's clock), for the notice of a connection that cannot send
 	// the statement there; zero when not known.
 	SnapshotRead time.Time
+	// NoKey: the table is listed because it has no primary key (pgNoKeyWhy),
+	// not for a loss of capture.
+	NoKey bool
 }
 
 // PGTablesNotCaptured lists the tables of this connection's copy whose tail
@@ -46,6 +52,16 @@ type PGTableNotCaptured struct {
 // record a position, or when its rows were read; a MySQL delta beside it) is
 // listed only when the loss rule lists it, asked with what its footer says.
 //
+// A table with no primary key is listed too, when nothing above lists it
+// (NoKey): its captured changes name no row, so each update publishes it as
+// its last full read left it (reconstruct.PGNoKeyNotCovered, #3420), and in
+// fast mode nothing else would say so. Told as an update tells it, by the
+// newest shape capture recorded of the table, unless its file's footer, which
+// records the key as its last read found it, is newer (pgCut.noKey). Its
+// SnapshotRead is that read's time only when the view reads that full read
+// alone: a file an update laid changes over, or one with an update's table
+// delta beside it, holds rows newer than it, and is given none.
+//
 // The ledger is read strictly: status.LoadStreamState reads it best effort,
 // and an error there would read as no drop. When the capture's state cannot
 // be read, every table is listed.
@@ -62,7 +78,7 @@ func (q *SQLOnCopy) PGTablesNotCaptured(ctx context.Context) ([]PGTableNotCaptur
 	}
 	st, unreadable := pgCaptureLossState(ctx, q.b.db)
 	src := newPGTailSource(q.s, q.b)
-	return pgNotCapturedOf(in.Baselines, src.cut, st, unreadable, time.Now(), pgFileWritten), nil
+	return pgNotCapturedOf(in.Baselines, src.cut, st, unreadable, time.Now(), pgFileWritten, q.s.pgKeys.shapeOf(ctx, q.b.db)), nil
 }
 
 // pgNoCaptureStateBound is how long after a table's snapshot was read the
@@ -111,8 +127,9 @@ func pgSnapshotAge(now, read, written time.Time) (age time.Duration, ok bool) {
 // that state could not be read, and lists every table.
 //
 // now and written (pgFileWritten) date the snapshots for a capture that has
-// saved no state (pgNoCaptureStateBound).
-func pgNotCapturedOf(tables []views.BaselineTable, cutOf func(views.BaselineTable) pgCut, st *status.StreamStateInfo, unreadable string, now time.Time, written func(views.BaselineTable) time.Time) []PGTableNotCaptured {
+// saved no state (pgNoCaptureStateBound). shapeOf, when not nil, is the
+// newest shape capture recorded of a table (pgKeyShapesMemo.shapeOf).
+func pgNotCapturedOf(tables []views.BaselineTable, cutOf func(views.BaselineTable) pgCut, st *status.StreamStateInfo, unreadable string, now time.Time, written func(views.BaselineTable) time.Time, shapeOf func(schema, table string) (metadata.PGRelationSchema, bool)) []PGTableNotCaptured {
 	var out []PGTableNotCaptured
 	for _, t := range tables {
 		if unreadable != "" {
@@ -143,14 +160,31 @@ func pgNotCapturedOf(tables []views.BaselineTable, cutOf func(views.BaselineTabl
 			if !known || age >= pgNoCaptureStateBound {
 				out = append(out, PGTableNotCaptured{Schema: t.Schema, Table: t.Table, SnapshotRead: read,
 					Why: "capture has saved no state in the index since this table's snapshot was read, so its dropped changes are not on record"})
+				continue
 			}
+		} else if why := pgCaptureLossOf(st, lsn, read, t.Schema, t.Table); why != "" {
+			out = append(out, PGTableNotCaptured{Schema: t.Schema, Table: t.Table, Why: why, SnapshotRead: read})
 			continue
 		}
-		if why := pgCaptureLossOf(st, lsn, read, t.Schema, t.Table); why != "" {
-			out = append(out, PGTableNotCaptured{Schema: t.Schema, Table: t.Table, Why: why, SnapshotRead: read})
+		// No loss on record: a table with no primary key is still as its
+		// last full read left it, one reason per table.
+		var shape metadata.PGRelationSchema
+		var shaped bool
+		if shapeOf != nil {
+			shape, shaped = shapeOf(t.Schema, t.Table)
+		}
+		if c.noKey(shape, shaped) {
+			out = append(out, PGTableNotCaptured{Schema: t.Schema, Table: t.Table, Why: pgNoKeyWhy(t.Schema, t.Table), SnapshotRead: c.fullReadAt(), NoKey: true})
 		}
 	}
 	return out
+}
+
+// pgNoKeyWhy is why schema.table, which has no primary key, is listed: the
+// update's own words (reconstruct.PGNoKeyNotCovered), with the table named
+// where they say "it".
+func pgNoKeyWhy(schema, table string) string {
+	return schema + "." + table + " " + strings.TrimPrefix(reconstruct.PGNoKeyNotCovered, "it ")
 }
 
 // pgCaptureLossState is the capture's state with its ledger of dropped

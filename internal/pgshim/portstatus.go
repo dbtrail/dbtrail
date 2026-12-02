@@ -106,7 +106,7 @@ var reasonMeans = map[string]string{
 	ReasonHeavyOnCopy:       "the statement is expensive on the source, so the copy answered it, though its answer may differ from PostgreSQL's (an order of text, a decimal, a char(n)'s padding)",
 	ReasonExplainFailed:     "the source's plan for the statement could not be had, so the source answers it",
 	ReasonCopyTooOld:        "the copy could not show its answer was as new as it had to be: it had not caught up with what the source already answered this connection about a table the statement reads, or, in fresh mode, a table's newest captured changes were not ready, or were older than what an earlier answer of the copy on this connection read",
-	ReasonTableNotCaptured:  "the statement reads a table whose capture lost or dropped changes since its snapshot, so the copy holds old rows of it",
+	ReasonTableNotCaptured:  "the statement reads a table whose capture lost or dropped changes since its snapshot, or one with no primary key, whose captured changes cannot be laid over its rows, so the copy may hold old rows of it",
 	ReasonCopyShapeDiffers:  "the statement reads a table whose columns on the source are not the ones of its snapshot (an ALTER TABLE since, which PostgreSQL does not announce to capture), so the copy holds the table's old columns",
 	ReasonSourceUnreachable: "the source could not be asked for the statement's plan, so the copy answered as it does without one",
 	ReasonCaptureStateStale: "capture has not saved its state for longer than its bound while the source wrote past the last position it saved, so its record of the changes it dropped is not current and any table of the copy may be missing changes",
