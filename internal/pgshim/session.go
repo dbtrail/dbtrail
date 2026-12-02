@@ -135,6 +135,14 @@ type session struct {
 	// (handleSimpleQuery, runPortal): freshRefusals sends a light one to the
 	// source only when it was sent to the copy as answers_the_same.
 	copyReason string
+	// relayedRows counts the rows of the source's answers relayed to the
+	// client (relay, relayClient), for the audit record of a statement the
+	// source answered (recordForwarded): set to 0 before the client's
+	// statement is sent, read once its answer ended.
+	relayedRows int
+	// copyFailure is the statement the copy ran and failed (runFree), until
+	// it is recorded or the source runs it (#3256).
+	copyFailure *copyFail
 	// notCapturedToldAll: every table the statement being run reads was
 	// named in a notice of tellNotCaptured, so the copy's note of the same
 	// (OlderTailsNotReady) is not sent too. Set for that statement alone.
@@ -270,6 +278,7 @@ func (s *session) handleSimpleQuery(qstr string) error {
 	// A simple query ends the unnamed statement and portal, as on
 	// PostgreSQL.
 	s.dropUnnamed()
+	s.copyFailure = nil
 	if isEmptyQuery(qstr) {
 		s.be.Send(&pgproto3.EmptyQueryResponse{})
 		return s.readyFlush()
@@ -330,7 +339,7 @@ func (s *session) handleSimpleQuery(qstr string) error {
 		return s.readyFlush()
 	}
 	if d.side == RouteSource || d.side == RouteRefused {
-		ok := s.forwardSimple(qstr)
+		ok := s.forwardSimple(qstr, d.reason)
 		s.routeNote(qstr, d, time.Since(started), !ok)
 		return s.readyFlush()
 	}
@@ -360,10 +369,13 @@ func (s *session) handleSimpleQuery(qstr string) error {
 			s.logger.Debug("pgshim: the copy did not answer a statement; the source does", "reason", why, "code", perr.code, "err", perr.msg)
 			s.releaseResult()
 			d = routeDecision{RouteSource, why}
-			ok := s.forwardSimple(qstr)
+			ok := s.forwardSimple(qstr, d.reason)
+			// Not sent there after all: the copy's run is its record.
+			s.recordCopyFailure(s.takeCopyFailure())
 			s.routeNote(qstr, d, time.Since(started), !ok)
 			return s.readyFlush()
 		}
+		s.recordCopyFailure(s.takeCopyFailure())
 		s.fail(perr)
 		s.routeNote(qstr, d, time.Since(started), true)
 		return s.readyFlush()

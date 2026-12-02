@@ -125,6 +125,20 @@ type portal struct {
 	// status; noted is set once it was told (session.routeNote).
 	route routeDecision
 	noted bool
+	// For a portal the source answers (#3256): recorded is set once its
+	// audit record was written; relayed counts the rows its Executes
+	// relayed; unread is set while its last Execute stopped at the row
+	// limit, and the record waits for the portal's end (recordOpenPortal).
+	// auditParams lists its arguments when text could not have them
+	// written in (sourceAuditText).
+	recorded    bool
+	relayed     int
+	unread      bool
+	auditParams string
+	// copyFailure is the copy's run of the portal's statement that failed
+	// (runPortal): recorded at the portal's end unless the source ran the
+	// statement after (recordOpenPortal, recordPortal).
+	copyFailure *copyFail
 }
 
 // extState is the extended protocol's state on one connection.
@@ -183,6 +197,7 @@ func (s *session) dropPortal(name string) {
 		return
 	}
 	delete(s.ext.portals, name)
+	s.recordOpenPortal(p)
 	s.releasePortal(p)
 }
 
@@ -812,7 +827,9 @@ func (s *session) runPortal(p *portal) (perr *pgErr) {
 			s.dropShapeNote()
 		}
 	}()
+	s.copyFailure = nil
 	cols, types, rows, tag, perr := s.run(p.text)
+	p.copyFailure = s.takeCopyFailure()
 	s.screened = ""
 	s.argsBound, s.argsPadded = false, false
 	s.fastLane, s.portalHeavy, s.copyReason = false, false, ""

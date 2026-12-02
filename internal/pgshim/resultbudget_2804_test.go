@@ -613,7 +613,8 @@ func TestPort_aFailedStatementHoldsNothing(t *testing.T) {
 
 // The budget taken while the statement ran (many pass the first question and
 // then wait for a worker): the result is refused when it is ready, whole, with
-// no notice and no audit record, and the count is left as it was.
+// no notice, an audit record of a statement that ran and failed, and the
+// count is left as it was.
 func TestPort_aResultReadyOnAFullPortIsRefusedWhole(t *testing.T) {
 	b := NewResultBudget(100)
 	p := &portLogin{run: func(context.Context, string, RunOptions) (sqlsandbox.Result, error) {
@@ -633,8 +634,10 @@ func TestPort_aResultReadyOnAFullPortIsRefusedWhole(t *testing.T) {
 	if a.notices != 0 {
 		t.Fatalf("%d notices beside a refused answer", a.notices)
 	}
-	if n := sqlRuns(rec); n != 0 {
-		t.Fatalf("%d audit records for an answer nobody got", n)
+	// The copy ran it: recorded with no row and the refusal (#3256), as
+	// every statement that ran and failed is.
+	if evs := rec.Events(); len(evs) != 1 || evs[0].Detail["rows"] != "0" || evs[0].Detail["error"] != "53000" {
+		t.Fatalf("audit records %v, want one with no row and error 53000", evs)
 	}
 	if b.Held() != 100 {
 		t.Fatalf("held %d after the refusal, want the 100 bytes of the other connections left alone", b.Held())

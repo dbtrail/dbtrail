@@ -181,6 +181,10 @@ func TestIntegrationPGRouter(t *testing.T) {
 	defer port.Close(context.Background())
 
 	tbl := pgPortTable
+	// answered are the statements the client sent on port that the port
+	// answered without an error, in order: each must leave one sql.run
+	// record, whichever side answered it (#3256).
+	var answered []string
 	for _, stmt := range []string{
 		"SELECT id, status, amount, placed, day, tags, ok, weight, note FROM " + tbl + " ORDER BY id",
 		"SELECT * FROM " + tbl + " ORDER BY id",
@@ -239,6 +243,7 @@ func TestIntegrationPGRouter(t *testing.T) {
 			t.Errorf("port: %s: %v", stmt, err)
 			continue
 		}
+		answered = append(answered, stmt)
 		if fmt.Sprint(gotNames) != fmt.Sprint(wantNames) {
 			t.Errorf("%s\n  columns on the port:   %v\n  columns on the source: %v", stmt, gotNames, wantNames)
 		}
@@ -276,6 +281,17 @@ func TestIntegrationPGRouter(t *testing.T) {
 	if _, rows, err := pgText(t, port, "SELECT count(*) FROM "+tbl); err != nil || rows[0][0] != "4" {
 		t.Fatalf("the port after the refused statements: %v %v, want it to go on answering", rows, err)
 	}
+	answered = append(answered, "SELECT count(*) FROM "+tbl)
+	// A transaction block lives on the source: the statements in it are the
+	// source's answers, whatever the copy could answer. Its BEGIN and COMMIT
+	// read nothing and are not recorded.
+	inBlock := "SELECT id, status FROM " + tbl + " WHERE id = 2"
+	for _, stmt := range []string{"BEGIN", inBlock, "COMMIT"} {
+		if _, _, err := pgText(t, port, stmt); err != nil {
+			t.Fatalf("port: %s: %v", stmt, err)
+		}
+	}
+	answered = append(answered, inBlock)
 
 	// Time travel on the same connection, from the server's index: the row
 	// as it was after the event the index holds. Its audit record is the
@@ -313,19 +329,26 @@ func TestIntegrationPGRouter(t *testing.T) {
 		t.Errorf("%d time-travel audit records, want 2: the row found and the row not there yet", timeTravels)
 	}
 
-	// Every statement the copy answered left its audit record, under the
-	// server. The server forwards (0.140.0), so what the copy does not
-	// answer as PostgreSQL does went to the source, which keeps no record
-	// here: the count is the port's own count of the copy's answers.
-	st, _ := pgStatus(t, ctx, port)
-	copyAnswers, err := strconv.Atoi(st["statements_copy"])
-	if err != nil || copyAnswers < 10 {
-		t.Fatalf("the copy answered %q statements, want a number of at least 10: %v", st["statements_copy"], err)
-	}
-	var sqlRuns int
+	// Every statement the port answered left one audit record, under the
+	// server, whichever side answered it (#3256): counted against what the
+	// client sent, not against the port's own counters. A statement that
+	// ran and failed left one with its error; one refused before it ran
+	// (the writes, the text that does not read) left none. The server
+	// forwards (0.140.0), so both sides answered some.
+	recorded := map[string]int{}
+	bySide := map[string]int{}
+	failedRuns := map[string]string{}
 	for _, ev := range rec.Events() {
+		if ev.Surface == "shim" && ev.Action == "sql.run" && ev.Detail["error"] != "" {
+			if _, again := failedRuns[ev.Detail["sql"]]; again {
+				t.Errorf("%q: more than one record of its failure", ev.Detail["sql"])
+			}
+			failedRuns[ev.Detail["sql"]] = ev.Detail["error"] + " rows=" + ev.Detail["rows"]
+			continue
+		}
 		if ev.Surface == "shim" && ev.Action == "sql.run" {
-			sqlRuns++
+			recorded[ev.Detail["sql"]]++
+			bySide[ev.Detail["route"]]++
 			if ev.Actor != "server:"+ent.ID {
 				t.Errorf("audit actor %q, want server:%s", ev.Actor, ent.ID)
 			}
@@ -334,8 +357,34 @@ func TestIntegrationPGRouter(t *testing.T) {
 			}
 		}
 	}
-	if sqlRuns != copyAnswers {
-		t.Errorf("%d sql.run audit records, want %d: one per statement the copy answered", sqlRuns, copyAnswers)
+	sent := map[string]int{}
+	for _, stmt := range answered {
+		sent[stmt]++
+	}
+	for stmt, n := range sent {
+		if recorded[stmt] != n {
+			t.Errorf("%q: %d sql.run audit records, want %d: one per time the client sent it", stmt, recorded[stmt], n)
+		}
+	}
+	for stmt, n := range recorded {
+		if sent[stmt] == 0 {
+			t.Errorf("%q: %d sql.run audit records of a statement the port did not answer", stmt, n)
+		}
+	}
+	if want := map[string]string{"SELECT * FROM no_such_table": "42P01 rows=0"}; fmt.Sprint(failedRuns) != fmt.Sprint(want) {
+		t.Errorf("records of statements that ran and failed: %v, want %v", failedRuns, want)
+	}
+	if bySide["copy"] == 0 || bySide["source"] == 0 || bySide["copy"]+bySide["source"] != len(answered) {
+		t.Errorf("sql.run audit records by side %v, want both sides and %d in all", bySide, len(answered))
+	}
+	// The copy's records agree with the port's own count of its answers.
+	st, _ := pgStatus(t, ctx, port)
+	copyAnswers, err := strconv.Atoi(st["statements_copy"])
+	if err != nil || copyAnswers < 10 {
+		t.Fatalf("the copy answered %q statements, want a number of at least 10: %v", st["statements_copy"], err)
+	}
+	if bySide["copy"] != copyAnswers {
+		t.Errorf("%d sql.run audit records of the copy, want %d: one per statement the copy answered", bySide["copy"], copyAnswers)
 	}
 
 	// The client the port is for. Not every machine that runs this has it;

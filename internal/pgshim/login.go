@@ -458,6 +458,15 @@ var loginTimeout = 30 * time.Second
 // runFree answers a statement that is not time travel on the copy.
 func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][][]byte, tag string, perr *pgErr) {
 	started := time.Now()
+	// ran: the copy ran the statement (copyRan). Failed after that, the
+	// statement leaves an audit record of its failure, unless the source
+	// then runs it (copyFailure, #3256).
+	ran := false
+	defer func() {
+		if ran && perr != nil {
+			s.copyFailure = &copyFail{statement: qstr, reason: s.copyReason, code: perr.code}
+		}
+	}()
 	// The notice of tables not compared with the source's is the caller's
 	// to send once the copy's answer is the client's (commitShapeNote).
 	s.dropShapeNote()
@@ -546,6 +555,7 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// (writtenorder_slow.go).
 		var release func()
 		res, release, err = s.runRemembering(ctx, qstr, s.asPostgresTypes(text), opts, want)
+		ran = copyRan(err)
 		defer release()
 		var changed *sqlsandbox.MayHaveChangedError
 		if (opts.NeedTails || opts.NoOlderTails) && errors.As(err, &changed) {
@@ -677,31 +687,127 @@ func (s *session) notice(msg string) {
 	s.be.Send(&pgproto3.NoticeResponse{Severity: "NOTICE", SeverityUnlocalized: "NOTICE", Code: "00000", Message: msg})
 }
 
-// recordFree writes the audit record of a statement this port answered: the
+// recordFree writes the audit record of a statement the copy answered: the
 // same record, under the same name, as the MySQL-protocol port's
 // (shim.Handler.recordFreeSQL). On the success path only, outside every lock.
 func (s *session) recordFree(statement string, res sqlsandbox.Result) {
 	if !ext.Auditing() {
 		return
 	}
-	actor := s.bound.Actor
-	if actor == "" {
-		actor = unboundActor
-	}
 	detail := map[string]string{
 		"sql":       statement,
 		"rows":      strconv.Itoa(len(res.Rows)),
 		"truncated": strconv.FormatBool(res.Truncated),
-		"protocol":  "postgresql",
 	}
 	if res.TruncatedCells > 0 {
 		detail["truncated_cells"] = strconv.Itoa(res.TruncatedCells)
 	}
-	if schema := s.schema(); schema != "" {
-		detail["schema"] = schema
-	}
 	if res.Note != "" {
 		detail["note"] = res.Note
+	}
+	s.record(detail, RouteCopy, s.copyReason)
+}
+
+// copyFail is a statement the copy ran and failed (runFree), waiting to be
+// recorded: by recordCopyFailure, unless the source runs it after (the
+// source's record is then the statement's one record).
+type copyFail struct{ statement, reason, code string }
+
+// copyRan reports whether the copy ran a statement its executor answered
+// err for: every error but the executor's refusals before it runs one
+// (sqlsandbox documents each of these as "not run"). An error it does not
+// know counts as run: an audit trail errs toward a record.
+func copyRan(err error) bool {
+	var refused *sqlsandbox.RefusedError
+	var unavailable *sqlsandbox.UnavailableError
+	var differ *sqlsandbox.ColumnsDifferError
+	var changed *sqlsandbox.MayHaveChangedError
+	var tooBig *sqlsandbox.JoinTooBigError
+	var behind *sqlsandbox.BehindSourceError
+	var busy *sqlsandbox.BusyError
+	switch {
+	case err == nil:
+		return true
+	case errors.As(err, &refused), errors.As(err, &unavailable), errors.As(err, &differ), errors.As(err, &changed),
+		errors.As(err, &tooBig), errors.As(err, &behind), errors.As(err, &busy),
+		errors.Is(err, sqlsandbox.ErrBusy), errors.Is(err, sqlsandbox.ErrCopyNotLocal):
+		return false
+	}
+	return true
+}
+
+// recordCopyFailure writes the record of the statement the copy ran and
+// failed, when the source did not run it after: no row, and the error the
+// client got. A statement that ran and failed is recorded (the owner's
+// decision on #3256): an error's text can carry a value (SELECT secret::int
+// names the secret), and repeated row by row it reads a column.
+func (s *session) recordCopyFailure(f *copyFail) {
+	if f == nil || !ext.Auditing() {
+		return
+	}
+	s.record(map[string]string{"sql": f.statement, "rows": "0", "truncated": "false", "error": f.code}, RouteCopy, f.reason)
+}
+
+// takeCopyFailure is the copy's failure of the statement just run, and
+// forgets it.
+func (s *session) takeCopyFailure() *copyFail {
+	f := s.copyFailure
+	s.copyFailure = nil
+	return f
+}
+
+// recordForwarded writes the audit record of a client's statement the
+// source answered (#3256): the copy's record, under the same name, with
+// route "source". The source runs it as the forwarding account, so without
+// this record neither the statement nor the client that sent it would be in
+// the audit trail.
+//
+// statement is the text as the copy's record names it: with a prepared
+// statement's arguments written in, or, when they could not be, the text
+// as the client wrote it and params, its arguments listed (auditParams).
+// rows is how many rows of the source's answer were relayed to the client,
+// over every Execute of a portal. errCode is the error that ended the
+// answer, "" when none did. unread: the client ended a portal it read a
+// few rows at a time before its last row. The caller writes it once per
+// statement sent to the source, whatever the source answered: one
+// PostgreSQL refused with an error ran there as much as one it answered.
+func (s *session) recordForwarded(statement, params, reason string, rows int, errCode string, unread bool) {
+	if !ext.Auditing() {
+		return
+	}
+	detail := map[string]string{
+		"sql":  statement,
+		"rows": strconv.Itoa(rows),
+		// The source's answer is relayed whole: nothing is cut.
+		"truncated": "false",
+	}
+	if errCode != "" {
+		detail["error"] = errCode
+	}
+	if params != "" {
+		detail["params"] = params
+	}
+	if unread {
+		detail["portal_suspended"] = "true"
+	}
+	s.record(detail, RouteSource, reason)
+}
+
+// record emits one shim/sql.run record: the side that answered (route) and
+// why (route_reason, the RouteNote reason, when known), under the actor the
+// login bound.
+func (s *session) record(detail map[string]string, side, reason string) {
+	actor := s.bound.Actor
+	if actor == "" {
+		actor = unboundActor
+	}
+	detail["protocol"] = "postgresql"
+	detail["route"] = side
+	if reason != "" {
+		detail["route_reason"] = reason
+	}
+	if schema := s.schema(); schema != "" {
+		detail["schema"] = schema
 	}
 	ext.Record(context.WithoutCancel(s.ctx), ext.AuditEvent{
 		Surface: "shim",

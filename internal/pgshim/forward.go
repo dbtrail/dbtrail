@@ -188,6 +188,10 @@ type upstream struct {
 	needsReset bool
 	// keepTimer ends the connection while it is parked (parkIdleSource).
 	keepTimer *time.Timer
+	// ended is the message that ended the last read of the source (relay),
+	// nil when it ended otherwise: an Execute's PortalSuspended says the
+	// portal has rows left.
+	ended pgproto3.BackendMessage
 }
 
 // forwarding reports whether this connection can send statements to its
@@ -755,6 +759,7 @@ func (e *errSourceLost) Error() string { return e.why }
 // ends, the source is asked to stop, and the connection is closed if it does
 // not.
 func (s *session) relay(up *upstream, out relayOut, done func(pgproto3.BackendMessage) bool) (perr *pgErr, lost *errSourceLost) {
+	up.ended = nil
 	ctx := up.ctx
 	if ctx == nil {
 		c, finish := s.statementContext()
@@ -860,6 +865,7 @@ func (s *session) relay(up *upstream, out relayOut, done func(pgproto3.BackendMe
 			if out == relayClient {
 				s.be.Send(m)
 				s.markSourceRead()
+				s.relayedRows++
 				sent += relayedBytes(m)
 				if sent > flushAfterBytes {
 					// A large answer goes out as it comes, not held whole
@@ -883,6 +889,7 @@ func (s *session) relay(up *upstream, out relayOut, done func(pgproto3.BackendMe
 			return perr, &errSourceLost{fmt.Sprintf("it sent %T, which this port does not relay", m)}
 		}
 		if done(msg) {
+			up.ended = msg
 			return perr, nil
 		}
 	}
@@ -1142,8 +1149,9 @@ func (s *session) afterSource(up *upstream) {
 
 // forwardSimple answers a simple query from the source. Every outcome is sent
 // to the client here; the caller sends ReadyForQuery. ok is false when the
-// client was sent an error.
-func (s *session) forwardSimple(qstr string) (ok bool) {
+// client was sent an error. reason is why it went there (the RouteNote
+// reason), for its audit record.
+func (s *session) forwardSimple(qstr, reason string) (ok bool) {
 	if perr := forwardRefusal(qstr); perr != nil {
 		s.fail(perr)
 		return false
@@ -1193,7 +1201,14 @@ func (s *session) forwardSimple(qstr string) (ok bool) {
 	}
 	delete(up.stmts, "")
 	k := &statusKeeper{}
+	s.relayedRows = 0
 	srcErr, lost := s.relay(up, relayClient, k.done)
+	// Recorded once its answer ended, before the port's own reads behind it
+	// (its WAL position, the tables it read), which are not the client's:
+	// whatever the source answered, an error included. The source's record
+	// is the statement's one: the copy's failure before it is not.
+	s.copyFailure = nil
+	s.recordForwarded(qstr, "", reason, s.relayedRows, forwardErrCode(srcErr, lost), false)
 	if lost == nil && position {
 		lost = s.readKnownPosition(up)
 	}
@@ -1221,6 +1236,19 @@ func (s *session) forwardSimple(qstr string) (ok bool) {
 	unsafe := up.unsafe
 	s.afterSource(up)
 	return srcErr == nil && !unsafe
+}
+
+// forwardErrCode is the SQLSTATE that ended a statement's answer from the
+// source: the source's own error, or 08006 when the connection was lost
+// before the answer ended; "" when it ended without either.
+func forwardErrCode(srcErr *pgErr, lost *errSourceLost) string {
+	switch {
+	case srcErr != nil:
+		return srcErr.code
+	case lost != nil:
+		return "08006"
+	}
+	return ""
 }
 
 // savepoint is what the session's settings were when a savepoint of the
