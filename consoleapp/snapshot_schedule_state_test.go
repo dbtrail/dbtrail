@@ -151,6 +151,12 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 		mustHave(t, out.String(), "is ready", "Snapshots page", "port status")
 		mustLack(t, out.String(), "It is updated", "not updated by itself", "--every")
 	})
+	t.Run("an empty answer is not \"no schedule\"", func(t *testing.T) {
+		out, _ := runEnding(t, "mysql", map[string]any{})
+		t.Logf("\n%s", out)
+		mustHave(t, out, "could not be read", "snapshot status shop")
+		mustLack(t, out, "not updated by itself", "--every")
+	})
 	t.Run("a schedule this DBTrail does not run", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", map[string]any{"schedule": map[string]any{"every": "5m", "runnable": false,
 			"reason": "this console is read-only"}, "default_on_first": false})
@@ -347,6 +353,13 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 		mustHave(t, out, "ended well")
+	})
+	t.Run("an answer that does not say is not \"no schedule\"", func(t *testing.T) {
+		out, err := statusWith(t, "mysql", 200, map[string]any{"default_on_first": false})
+		if err == nil || !strings.Contains(err.Error(), "without saying") {
+			t.Fatalf("err = %v", err)
+		}
+		mustLack(t, out, "not updated by itself", "--every")
 	})
 	t.Run("PostgreSQL: the word MySQL never appears", func(t *testing.T) {
 		for _, a := range []map[string]any{noSchedule(false), noSchedule(true), scheduleWith(map[string]any{"last_run": okRun,

@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -73,13 +74,38 @@ type ctlScheduleState struct {
 var errScheduleNotServed = errors.New("this DBTrail does not say how its copies are updated")
 
 func readSchedule(ctx context.Context, c *ctlClient, id string) (ctlScheduleState, error) {
-	var st ctlScheduleState
-	err := c.do(ctx, http.MethodGet, "/api/servers/"+id+scheduleRouteSuffix, nil, &st)
+	var raw map[string]json.RawMessage
+	err := c.do(ctx, http.MethodGet, "/api/servers/"+id+scheduleRouteSuffix, nil, &raw)
 	var apiErr *ctlAPIError
 	if errors.As(err, &apiErr) && apiErr.Status == http.StatusMethodNotAllowed {
 		return ctlScheduleState{}, errScheduleNotServed
 	}
-	return st, err
+	if err != nil {
+		return ctlScheduleState{}, err
+	}
+	// The key is always there, null for no schedule. An answer without it
+	// (an empty body, something that is not DBTrail) says nothing, and must
+	// not read as "no schedule": that would advise making one.
+	if _, ok := raw["schedule"]; !ok {
+		return ctlScheduleState{}, errors.New("DBTrail answered without saying whether the copy has an update schedule")
+	}
+	var st ctlScheduleState
+	if err := remarshal(raw, &st); err != nil {
+		return ctlScheduleState{}, err
+	}
+	return st, nil
+}
+
+// remarshal decodes an answer already split into its keys.
+func remarshal(raw map[string]json.RawMessage, out any) error {
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("the update schedule DBTrail answered cannot be read: %w", err)
+	}
+	return nil
 }
 
 // scheduleAfterRead reads the schedule once a read ended well, waiting while
