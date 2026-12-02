@@ -411,7 +411,8 @@ func TestTypedKeyTwiceOrNull(t *testing.T) {
 // columns in. An integer stored as its type takes fewer bytes than its
 // text, and a text column stored with a dictionary takes the dictionary
 // and an index per row. A folder with room for the stored bytes and not
-// for the text skips the build.
+// for the text skips the build. (A key of integers only is held as its
+// numbers, and needs their room: TestKeyIndexRoomOfIntegers.)
 func TestKeyIndexRoomIsTheKeysText(t *testing.T) {
 	freshNoKeyIndexMemo(t)
 	const n = 20000
@@ -421,9 +422,9 @@ func TestKeyIndexRoomIsTheKeysText(t *testing.T) {
 		dict string // a text key column that must be stored with a dictionary
 	}{
 		{
-			name: "an integer key stored typed",
+			name: "an integer key column stored typed, beside a text one",
 			tt: func() typedKeyTable {
-				tt := typedKeyTable{cols: []string{"id", "val"}, keyCols: []string{"id"}, typed: map[string]string{"id": "BIGINT"}, rowGroup: n}
+				tt := typedKeyTable{cols: []string{"id", "val"}, keyCols: []string{"id", "val"}, typed: map[string]string{"id": "BIGINT"}, rowGroup: n}
 				for i := range n {
 					tt.rows = append(tt.rows, []cell{v(strconv.FormatInt(1_000_000_000_000_000_000+int64(i), 10)), v("x")})
 				}
@@ -528,6 +529,9 @@ func TestKeyIndexRoomUnmeasured(t *testing.T) {
 	if r := keyIndexSpaceShort(ctx, db, nulls, quoted, 2); r != "" {
 		t.Fatalf("keys that are all NULL: %q", r)
 	}
+	// The build of an integer key's index asks a fixed room per row, NULL or
+	// not (TestKeyIndexRoomOfIntegers): given it, it reads the NULL.
+	keyIndexDiskSpace = func(string) (uint64, uint64, error) { return uint64(2*2*(8+12)) + uint64(1<<30), 1 << 40, nil }
 	if _, err := BuildKeyIndex(ctx, nulls, tt.keyCols, duckdbutil.Tuning{}); err == nil || !strings.Contains(err.Error(), "has no value in a key column") {
 		t.Fatalf("the build over keys that are all NULL: %v", err)
 	}

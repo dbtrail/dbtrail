@@ -24,7 +24,7 @@ package pgdelta
 //
 //	offset  size  field
 //	0       8     magic "BTPGKIDX"
-//	8       2     version, 1
+//	8       2     version, 1 (keys as text) or 2 (keys as integers)
 //	10      2     key column count n
 //	12      4     records per block
 //	16      8     record count
@@ -64,6 +64,26 @@ package pgdelta
 // twice, as BasePositionsOf refuses them: a file with either has no index,
 // and is read as before. So an index bound to a file says the file has no
 // NULL key, and its lookup makes no pass for one.
+//
+// # Two versions of the keys
+//
+// Version 1 holds each key as its text, KeyOf's. Version 2 is written for a
+// file whose key columns are all stored as integers (SMALLINT, INTEGER or
+// BIGINT, a typed copy's int2, int4 and int8): each key is its numbers, in
+// the key's order, each 8 bytes big-endian with the sign bit flipped, so
+// the keys' bytes sort as the numbers do. Spelling every number as text, to
+// sort it as text, was most of what a build of a large table cost; the
+// numbers are sorted as they are. Every other key, and every file of text
+// (BINTRAIL_PG_TYPED_COPY=0), is version 1, as before.
+//
+// The lookup reads the version from the index, not from the file, so an
+// index of either version bound to the file answers it. A key text asked of
+// a version 2 index is read as its numbers only when it is each number's
+// one spelling (strconv.FormatInt's, which is PostgreSQL's text of an
+// integer and the file's): "01", "+1", "-0", a value past BIGINT or a
+// backslash names no row, as no text of an integer is spelled so. A build
+// before version 2 finds a version 2 index damaged, removes it with a
+// warning and builds its own.
 
 import (
 	"bufio"
@@ -79,6 +99,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,8 +114,11 @@ const (
 	// KeyIndexSuffix is the index's suffix, in the place of ".parquet".
 	KeyIndexSuffix = ".pg" + keyidx.Suffix
 
-	keyIndexMagic   = "BTPGKIDX"
-	keyIndexVersion = 1
+	keyIndexMagic = "BTPGKIDX"
+	// keyIndexVersionText holds each key as its text (KeyOf).
+	keyIndexVersionText uint16 = 1
+	// keyIndexVersionInt holds each key as its integers (appendIntKeyPart).
+	keyIndexVersionInt uint16 = 2
 	// keyIndexFixedHeader is the header before the key columns' names.
 	keyIndexFixedHeader = 60
 	// keyIndexTrailer is the table's offset, the CRC and the magic.
@@ -285,27 +309,60 @@ func BuildKeyIndex(ctx context.Context, basePath string, keyColumns []string, tu
 	src := "read_parquet(" + file(basePath) + ", file_row_number=true" + noHive + ")"
 	// A key column the file does not have is the file's, not the moment's;
 	// asked before the read, so a failed read is never taken for it.
-	have, err := baseColumnsOf(ctx, db, basePath)
+	types, err := baseColumnTypesOf(ctx, db, basePath)
 	if err != nil {
 		return res, err
 	}
+	version := uint16(keyIndexVersionInt)
 	for _, c := range keyColumns {
-		if !have[c] {
+		ty, ok := types[c]
+		if !ok {
 			return res, fmt.Errorf("%w: the file has no key column %s", errKeyIndexPermanent, c)
 		}
+		if !intKeyType(ty) {
+			version = keyIndexVersionText
+		}
 	}
-	if reason := keyIndexSpaceShort(ctx, db, basePath, quoted, bind.Rows); reason != "" {
+	var reason string
+	if version == keyIndexVersionInt {
+		// A number per key column and per row: nothing to measure.
+		reason = keyIndexRoomShort(basePath, bind.Rows*int64(8*len(keyColumns)+12))
+	} else {
+		reason = keyIndexSpaceShort(ctx, db, basePath, quoted, bind.Rows)
+	}
+	if reason != "" {
 		res.Skipped, res.Warn = reason, true
 		return res, nil
 	}
-	rows, err := db.QueryContext(ctx, "SELECT encode("+keyTextSQL(quoted)+") AS bintrail_k, file_row_number FROM "+src+
-		" ORDER BY bintrail_k, file_row_number")
+	nullKey := func(row int64) error {
+		return fmt.Errorf("%w: row %d of %s has no value in a key column (%s): a NULL key", errKeyIndexPermanent, row, basePath, strings.Join(keyColumns, ", "))
+	}
+	var rows *sql.Rows
+	if version == keyIndexVersionInt {
+		// The numbers sorted as numbers, in the key's order: the order of
+		// the bytes appendIntKeyPart makes of them.
+		rows, err = db.QueryContext(ctx, "SELECT "+strings.Join(quoted, ", ")+", file_row_number FROM "+src+
+			" ORDER BY "+strings.Join(quoted, ", ")+", file_row_number")
+	} else {
+		rows, err = db.QueryContext(ctx, "SELECT encode("+keyTextSQL(quoted)+") AS bintrail_k, file_row_number FROM "+src+
+			" ORDER BY bintrail_k, file_row_number")
+	}
 	if err != nil {
 		return res, fmt.Errorf("read the keys of %s in order: %w", basePath, err)
 	}
 	defer rows.Close()
 	var key []byte
 	var row int64
+	nums := make([]sql.NullInt64, len(keyColumns))
+	dest := make([]any, 0, len(keyColumns)+1)
+	if version == keyIndexVersionInt {
+		for i := range nums {
+			dest = append(dest, &nums[i])
+		}
+	} else {
+		dest = append(dest, &key)
+	}
+	dest = append(dest, &row)
 	next := func() ([]byte, int64, bool, error) {
 		if !rows.Next() {
 			if err := rows.Err(); err != nil {
@@ -316,15 +373,23 @@ func BuildKeyIndex(ctx context.Context, basePath string, keyColumns []string, tu
 			}
 			return nil, 0, false, nil
 		}
-		if err := rows.Scan(&key, &row); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, 0, false, fmt.Errorf("read the keys of %s in order: %w", basePath, err)
 		}
-		if key == nil {
-			return nil, 0, false, fmt.Errorf("%w: row %d of %s has no value in a key column (%s): a NULL key", errKeyIndexPermanent, row, basePath, strings.Join(keyColumns, ", "))
+		if version == keyIndexVersionInt {
+			key = key[:0]
+			for _, n := range nums {
+				if !n.Valid {
+					return nil, 0, false, nullKey(row)
+				}
+				key = appendIntKeyPart(key, n.Int64)
+			}
+		} else if key == nil {
+			return nil, 0, false, nullKey(row)
 		}
 		return key, row, true, nil
 	}
-	if err := writeKeyIndexFile(ctx, res.Path, bind, keyColumns, next); err != nil {
+	if err := writeKeyIndexFile(ctx, res.Path, bind, version, keyColumns, next); err != nil {
 		return res, err
 	}
 	// The file the keys were read from is still the one the index names.
@@ -359,6 +424,9 @@ func BuildKeyIndex(ctx context.Context, basePath string, keyColumns []string, tu
 // takes far fewer bytes in the file than the text the index holds and the
 // sort spills. Measuring reads the key columns once more, which costs about
 // a tenth of the build's sort.
+//
+// It is the room of an index of text (version 1); one of integers needs a
+// fixed size per row, and asks keyIndexRoomShort without reading anything.
 func keyIndexSpaceShort(ctx context.Context, db *sql.DB, basePath string, quoted []string, rows int64) string {
 	var keyBytes sql.NullInt64
 	if err := db.QueryRowContext(ctx, "SELECT sum(octet_length(encode("+keyTextSQL(quoted)+"))) FROM read_parquet("+file(basePath)+noHive+")").Scan(&keyBytes); err != nil {
@@ -368,7 +436,13 @@ func keyIndexSpaceShort(ctx context.Context, db *sql.DB, basePath string, quoted
 		slog.Warn("PostgreSQL key index: the size of its keys' text cannot be read, so the free disk is not checked; building it anyway", "path", basePath, "error", err)
 		return ""
 	}
-	need := keyBytes.Int64 + rows*12
+	return keyIndexRoomShort(basePath, keyBytes.Int64+rows*12)
+}
+
+// keyIndexRoomShort says why an index of about need bytes, and a sort's
+// spill as large, would not fit beside basePath, or "" (keyIndexSpaceShort
+// says how).
+func keyIndexRoomShort(basePath string, need int64) string {
 	short := func(dir string, need int64, what string) string {
 		free, total, err := keyIndexDiskSpace(dir)
 		if err != nil || total == 0 {
@@ -407,13 +481,14 @@ func sameFileSystem(a, b string) bool {
 }
 
 // writeKeyIndexFile writes the index of the file bind describes to path,
-// for the key columns names, from next: each record's key and row number in
-// the order of the keys' bytes, until it says there is none. A key that is
-// not after the one before (out of order, or the same key twice), a row
+// for the key columns names, from next: each record's key (its text, or its
+// integers, as version says) and row number in the order of the keys'
+// bytes, until it says there is none. A key that is not after the one
+// before (out of order, or the same key twice), a row
 // number outside the file, or a record count that is not the file's row
 // count is an error, and so is a cancelled context; the index is written to
 // <path>.tmp, synced, and renamed into place only when whole.
-func writeKeyIndexFile(ctx context.Context, path string, bind keyIndexBinding, names []string, next func() ([]byte, int64, bool, error)) error {
+func writeKeyIndexFile(ctx context.Context, path string, bind keyIndexBinding, version uint16, names []string, next func() ([]byte, int64, bool, error)) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -427,7 +502,7 @@ func writeKeyIndexFile(ctx context.Context, path string, bind keyIndexBinding, n
 		return err
 	}
 	w := bufio.NewWriterSize(f, 1<<20)
-	hdr := encodeKeyIndexHeader(bind, names)
+	hdr := encodeKeyIndexHeader(bind, version, names)
 	if _, err := w.Write(hdr); err != nil {
 		return fail(err)
 	}
@@ -468,7 +543,7 @@ func writeKeyIndexFile(ctx context.Context, path string, bind keyIndexBinding, n
 			switch c := bytes.Compare(key, prev); {
 			case c == 0:
 				a, b := min(prevRow, row), max(prevRow, row)
-				return fail(fmt.Errorf("%w: the table file holds key %q twice, at rows %d and %d", errKeyIndexPermanent, key, a, b))
+				return fail(fmt.Errorf("%w: the table file holds key %q twice, at rows %d and %d", errKeyIndexPermanent, keyIndexKeyText(version, key), a, b))
 			case c < 0:
 				return fail(fmt.Errorf("record %d of the key index is not after the one before it", n))
 			}
@@ -532,10 +607,10 @@ func writeKeyIndexFile(ctx context.Context, path string, bind keyIndexBinding, n
 // encodeKeyIndexHeader is the header for the file bind describes and the
 // key columns names. The record count is the file's row count: an index
 // with any other count is not written.
-func encodeKeyIndexHeader(bind keyIndexBinding, names []string) []byte {
+func encodeKeyIndexHeader(bind keyIndexBinding, version uint16, names []string) []byte {
 	hdr := make([]byte, 0, keyIndexHeaderSize(names))
 	hdr = append(hdr, keyIndexMagic...)
-	hdr = binary.BigEndian.AppendUint16(hdr, keyIndexVersion)
+	hdr = binary.BigEndian.AppendUint16(hdr, version)
 	hdr = binary.BigEndian.AppendUint16(hdr, uint16(len(names)))
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(keyIndexBlockRecords))
 	hdr = binary.BigEndian.AppendUint64(hdr, uint64(bind.Rows))
@@ -563,6 +638,7 @@ type keyIndexBlock struct {
 // checked, its blocks read on demand.
 type keyIndex struct {
 	f          *os.File
+	version    uint16 // keyIndexVersionText or keyIndexVersionInt: how a key is held
 	bind       keyIndexBinding
 	names      []string
 	records    int64
@@ -620,14 +696,15 @@ func readKeyIndex(f *os.File) (*keyIndex, error) {
 	if string(fixed[:8]) != keyIndexMagic {
 		return nil, damaged("no magic at the start")
 	}
-	if v := binary.BigEndian.Uint16(fixed[8:]); v != keyIndexVersion {
-		return nil, damaged("version %d, and this build reads %d", v, keyIndexVersion)
+	version := binary.BigEndian.Uint16(fixed[8:])
+	if version != keyIndexVersionText && version != keyIndexVersionInt {
+		return nil, damaged("version %d, and this build reads %d and %d", version, keyIndexVersionText, keyIndexVersionInt)
 	}
 	ncols := int(binary.BigEndian.Uint16(fixed[10:]))
 	if ncols == 0 || ncols > keyIndexMaxColumns {
 		return nil, damaged("%d key columns", ncols)
 	}
-	ix := &keyIndex{f: f}
+	ix := &keyIndex{f: f, version: version}
 	ix.records = int64(binary.BigEndian.Uint64(fixed[16:]))
 	ix.bind.Size = int64(binary.BigEndian.Uint64(fixed[24:]))
 	ix.bind.FooterCRC = binary.BigEndian.Uint32(fixed[32:])
@@ -683,6 +760,8 @@ func readKeyIndex(f *os.File) (*keyIndex, error) {
 			return nil, damaged("block %d is not where the one before it ends", len(ix.blocks))
 		case len(ix.blocks) > 0 && bytes.Compare(b.first, ix.blocks[len(ix.blocks)-1].first) <= 0:
 			return nil, damaged("block %d does not start after the one before it", len(ix.blocks))
+		case !ix.keyLenOK(len(b.first)):
+			return nil, damaged("block %d starts at a key of %d bytes", len(ix.blocks), len(b.first))
 		}
 		off += uint64(b.size)
 		total += int64(b.count)
@@ -697,8 +776,108 @@ func readKeyIndex(f *os.File) (*keyIndex, error) {
 	return ix, nil
 }
 
-// find is the row of each of keys (sorted, each once) the index holds. It
-// reads each block one of the keys falls in, once, and checks it.
+// findText is find for keys as KeyOf spells them (sorted, each once), the
+// answer under the same text. An index of integers is asked each key's
+// numbers, sorted again by their bytes, which is not the text's order ("9"
+// is after "10" as text); a key that is not every number's one spelling
+// names no row of it (intKeyOf).
+func (ix *keyIndex) findText(keys []string) (map[string]int64, error) {
+	if ix.version != keyIndexVersionInt {
+		return ix.find(keys)
+	}
+	textOf := make(map[string]string, len(keys))
+	asked := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if b, ok := intKeyOf(k, len(ix.names)); ok {
+			textOf[string(b)] = k
+			asked = append(asked, string(b))
+		}
+	}
+	sort.Strings(asked)
+	found, err := ix.find(asked)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(found))
+	for b, row := range found {
+		out[textOf[b]] = row
+	}
+	return out, nil
+}
+
+// appendIntKeyPart appends v as an index of integers holds a key column: 8
+// bytes, big-endian, the sign bit flipped, so the bytes of two numbers sort
+// as the numbers do.
+func appendIntKeyPart(b []byte, v int64) []byte {
+	return binary.BigEndian.AppendUint64(b, uint64(v)^(1<<63))
+}
+
+// intKeyOf is the key text key (KeyOf's) as an index of n integer key
+// columns holds it, and false when it is not n numbers each spelled as
+// strconv.FormatInt spells it: the only text PostgreSQL sends for an
+// integer, and the only one the file's numbers are read back as, so a key
+// spelled otherwise is no row's. A key of integers has no escaping: a
+// backslash or a pipe inside a part is a key of no row.
+func intKeyOf(key string, n int) ([]byte, bool) {
+	if strings.ContainsRune(key, '\\') {
+		return nil, false
+	}
+	b := make([]byte, 0, 8*n)
+	i := 0
+	for part := range strings.SplitSeq(key, "|") {
+		if i == n {
+			return nil, false
+		}
+		v, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || strconv.FormatInt(v, 10) != part {
+			return nil, false
+		}
+		b = appendIntKeyPart(b, v)
+		i++
+	}
+	if i != n {
+		return nil, false
+	}
+	return b, true
+}
+
+// intKeyText is the key text (KeyOf's) of a key an index of integers holds.
+func intKeyText(b []byte) string {
+	parts := make([]string, 0, len(b)/8)
+	for ; len(b) >= 8; b = b[8:] {
+		parts = append(parts, strconv.FormatInt(int64(binary.BigEndian.Uint64(b)^(1<<63)), 10))
+	}
+	return KeyOf(parts)
+}
+
+// keyIndexKeyText is a key an index of version holds, as its text.
+func keyIndexKeyText(version uint16, key []byte) string {
+	if version == keyIndexVersionInt {
+		return intKeyText(key)
+	}
+	return string(key)
+}
+
+// intKeyType says whether a key column the engine reads as ty is held as a
+// number by an index of integers: the types a typed copy stores int2, int4
+// and int8 as, each of which an int64 holds.
+func intKeyType(ty string) bool {
+	switch ty {
+	case "SMALLINT", "INTEGER", "BIGINT":
+		return true
+	}
+	return false
+}
+
+// keyLenOK says whether a key of n bytes can be one of the index's: any
+// length for text, a number per key column for integers.
+func (ix *keyIndex) keyLenOK(n int) bool {
+	return ix.version != keyIndexVersionInt || n == 8*len(ix.names)
+}
+
+// find is the row of each of keys (sorted by their bytes, each once, held
+// as the index holds them: text, or appendIntKeyPart's integers) the index
+// holds. It reads each block one of the keys falls in, once, and checks it.
 func (ix *keyIndex) find(keys []string) (map[string]int64, error) {
 	found := map[string]int64{}
 	for i := 0; i < len(keys); {
@@ -759,6 +938,9 @@ func (ix *keyIndex) scanBlock(b int, want []string, found map[string]int64) erro
 		buf = buf[n:]
 		if (r == 0 && !bytes.Equal(key, blk.first)) || (r > 0 && bytes.Compare(key, prev) <= 0) {
 			return damaged("record %d of block %d is out of order", r, b)
+		}
+		if !ix.keyLenOK(len(key)) {
+			return damaged("record %d of block %d is a key of %d bytes", r, b, len(key))
 		}
 		for j < len(want) && want[j] < string(key) {
 			j++
@@ -868,7 +1050,7 @@ func lookupByKeyIndex(ctx context.Context, db *sql.DB, basePath string, keyColum
 	uniq := append([]string(nil), keys...)
 	sort.Strings(uniq)
 	uniq = compactStrings(uniq)
-	found, err := ix.find(uniq)
+	found, err := ix.findText(uniq)
 	if err != nil {
 		if errors.Is(err, errKeyIndexDamaged) {
 			dropOpenKeyIndex(ix, basePath, "the PostgreSQL key index beside the table file is damaged; it is removed and the file's key columns are read instead", err)
@@ -1322,4 +1504,26 @@ func EnsureKeyIndex(ctx context.Context, schema, table, basePath string, keyColu
 		os.Remove(path)
 	}
 	return built
+}
+
+// baseColumnTypesOf is the type the engine reads each column of a table
+// file as, by the column's name (baseColumnsOf's columns).
+func baseColumnTypesOf(ctx context.Context, db *sql.DB, basePath string) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet("+file(basePath)+", file_row_number=true"+noHive+"))")
+	if err != nil {
+		return nil, fmt.Errorf("read the columns of %s: %w", basePath, err)
+	}
+	defer rows.Close()
+	types := map[string]string{}
+	for rows.Next() {
+		var name, ty string
+		if err := rows.Scan(&name, &ty); err != nil {
+			return nil, fmt.Errorf("read the columns of %s: %w", basePath, err)
+		}
+		types[name] = ty
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the columns of %s: %w", basePath, err)
+	}
+	return types, nil
 }
