@@ -350,8 +350,10 @@ func TestReconstructTables_PGPairChainNotWholeIsNotCarried(t *testing.T) {
 	}
 }
 
-// A table with no key column is refused as it always was, chain or not: no
-// pair can say which row of the file a change takes away.
+// A table with no key column gets no pair: no pair can say which row of the
+// file a change takes away. It used to refuse the whole update (#3420); it
+// is published as the last update left it, its file and its chain as they
+// are, and its report says it was not brought up to date.
 func TestReconstructTables_PGPairChainTableWithNoKey(t *testing.T) {
 	r := newChainRig(t)
 	f := r.f
@@ -360,6 +362,7 @@ func TestReconstructTables_PGPairChainTableWithNoKey(t *testing.T) {
 	at1 := f.at(14 * time.Minute)
 	rep, got, footer := r.update(at1)
 	r.checkChain(at1, r.taken, 1, rep, got, footer)
+	before, _ := f.state(r.on, at1)
 
 	// The source drops the table's primary key; the stream records the
 	// shape it now has.
@@ -374,14 +377,24 @@ func TestReconstructTables_PGPairChainTableWithNoKey(t *testing.T) {
 	f.checkpoint(0x800)
 	at2 := f.at(18 * time.Minute)
 	reconstruct.SetPGTableDeltas(t, true)
-	if _, _, _, err := f.run(r.on, pgRun{at: at2, carry: true, chainFloor: f.base}); err == nil {
-		t.Fatal("a table with no key column was published")
+	_, _, reps, err := f.run(r.on, pgRun{at: at2, carry: true, chainFloor: f.base})
+	if err != nil {
+		t.Fatalf("the update over a table with no key column: %v; want it published as it was", err)
 	}
-	if _, err := os.Stat(f.tableFile(r.on, at2)); err == nil {
-		t.Fatal("the table's file is in the snapshot folder of a refused update")
+	if !reps[0].CarriedForward || reps[0].NotCovered != reconstruct.PGNoKeyNotCovered || reps[0].DeltaPairWritten {
+		t.Fatalf("report: carried %v, not covered %q, pair written %v; want the file and its chain carried, said so",
+			reps[0].CarriedForward, reps[0].NotCovered, reps[0].DeltaPairWritten)
 	}
-	if dir := filepath.Join(r.on, reconstruct.SnapshotDirName(at2), "public"); dirHasPair(t, dir) {
-		t.Fatal("a pair is in the snapshot folder of a refused update")
+	// The file and the one pair of the update before, and no pair of this
+	// window: the change at 0x800 is not in the table.
+	if p := r.pairs(at2); p != 1 {
+		t.Fatalf("%d pairs beside the file (%v), want the one carried", p, f.pairFiles(r.on, at2))
+	}
+	if !f.sameFile(f.tableFile(r.on, r.taken), f.tableFile(r.on, at2)) {
+		t.Fatal("the table file is not the one of the full read")
+	}
+	if after, _ := f.state(r.on, at2); !sameRows(after, before) {
+		t.Fatalf("the table reads %v; want it as the last update left it, %v", after, before)
 	}
 }
 

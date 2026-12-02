@@ -196,11 +196,24 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if err != nil {
 		noShape = fmt.Errorf("resolve schema for %s.%s: %w", schema, table, err)
 		if tm = PGShapeFromFile(schema, table, rel); tm == nil {
+			// A file that records its columns and no key is a table without
+			// a primary key nothing has written to since capture began: it
+			// is published as it is, like the one below. A file with no
+			// columns, or whose key names a column it does not have, is
+			// refused as it always was.
+			if len(rel.Columns) > 0 && len(rel.PrimaryKey) == 0 {
+				if out, ok, cerr := pgCarryNoKey(ctx, cfg, p, rep, start); cerr != nil || ok {
+					return out, "", cerr
+				}
+			}
 			return nil, "", noShape
 		}
 	}
 	pkCols := tm.PKColumnMetas()
 	if len(pkCols) == 0 {
+		if out, ok, cerr := pgCarryNoKey(ctx, cfg, p, rep, start); cerr != nil || ok {
+			return out, "", cerr
+		}
 		return nil, "", fmt.Errorf("%s.%s has no primary key in the loaded snapshot; full-table reconstruct requires a PK", schema, table)
 	}
 	// The key the rows are joined by is the newest shape's, which can be

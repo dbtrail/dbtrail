@@ -21,7 +21,8 @@ const (
 	// RefreshVerdictNotCovered: a PostgreSQL table capture dropped changes
 	// of since its rows were read, published as the last update left it
 	// (the same file, its footer and all) and not brought up to date
-	// (pgskips.go). It did not stop the run.
+	// (pgskips.go); or one with no primary key, whose changes name no row
+	// (pgnokey.go, #3420). It did not stop the run.
 	RefreshVerdictNotCovered = "not-covered"
 )
 
