@@ -677,31 +677,80 @@ func (s *session) notice(msg string) {
 	s.be.Send(&pgproto3.NoticeResponse{Severity: "NOTICE", SeverityUnlocalized: "NOTICE", Code: "00000", Message: msg})
 }
 
-// recordFree writes the audit record of a statement this port answered: the
+// recordFree writes the audit record of a statement the copy answered: the
 // same record, under the same name, as the MySQL-protocol port's
 // (shim.Handler.recordFreeSQL). On the success path only, outside every lock.
 func (s *session) recordFree(statement string, res sqlsandbox.Result) {
 	if !ext.Auditing() {
 		return
 	}
-	actor := s.bound.Actor
-	if actor == "" {
-		actor = unboundActor
-	}
 	detail := map[string]string{
 		"sql":       statement,
 		"rows":      strconv.Itoa(len(res.Rows)),
 		"truncated": strconv.FormatBool(res.Truncated),
-		"protocol":  "postgresql",
 	}
 	if res.TruncatedCells > 0 {
 		detail["truncated_cells"] = strconv.Itoa(res.TruncatedCells)
 	}
-	if schema := s.schema(); schema != "" {
-		detail["schema"] = schema
-	}
 	if res.Note != "" {
 		detail["note"] = res.Note
+	}
+	s.record(detail, RouteCopy, s.copyReason)
+}
+
+// recordForwarded writes the audit record of a client's statement the
+// source answered (#3256): the copy's record, under the same name, with
+// route "source". The source runs it as the forwarding account, so without
+// this record neither the statement nor the client that sent it would be in
+// the audit trail.
+//
+// rows is how many rows of the source's answer were relayed to the client.
+// errCode is the error that ended the answer, "" when none did. suspended:
+// the client asked for its rows a few at a time (an Execute with a row
+// limit), and rows are those of the first Execute; the later ones of the
+// same portal are not recorded again. The caller writes it once per
+// statement, and only when the source answered without an error or rows
+// reached the client before one: an answer that fails after some rows has
+// handed them over all the same (forwardServed).
+func (s *session) recordForwarded(statement, reason string, rows int, errCode string, suspended bool) {
+	if !ext.Auditing() {
+		return
+	}
+	detail := map[string]string{
+		"sql":  statement,
+		"rows": strconv.Itoa(rows),
+		// The source's answer is relayed whole: nothing is cut.
+		"truncated": "false",
+	}
+	if errCode != "" {
+		detail["error"] = errCode
+	}
+	if suspended {
+		detail["portal_suspended"] = "true"
+	}
+	s.record(detail, RouteSource, reason)
+}
+
+// forwardServed reports whether a statement sent to the source served the
+// client rows, and so is recorded: the source answered it without an error,
+// or relayed rows before one.
+func forwardServed(rows int, failed bool) bool { return !failed || rows > 0 }
+
+// record emits one shim/sql.run record: the side that answered (route) and
+// why (route_reason, the RouteNote reason, when known), under the actor the
+// login bound.
+func (s *session) record(detail map[string]string, side, reason string) {
+	actor := s.bound.Actor
+	if actor == "" {
+		actor = unboundActor
+	}
+	detail["protocol"] = "postgresql"
+	detail["route"] = side
+	if reason != "" {
+		detail["route_reason"] = reason
+	}
+	if schema := s.schema(); schema != "" {
+		detail["schema"] = schema
 	}
 	ext.Record(context.WithoutCancel(s.ctx), ext.AuditEvent{
 		Surface: "shim",

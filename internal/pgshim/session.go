@@ -135,6 +135,11 @@ type session struct {
 	// (handleSimpleQuery, runPortal): freshRefusals sends a light one to the
 	// source only when it was sent to the copy as answers_the_same.
 	copyReason string
+	// relayedRows counts the rows of the source's answers relayed to the
+	// client (relay, relayClient), for the audit record of a statement the
+	// source answered (recordForwarded): set to 0 before the client's
+	// statement is sent, read once its answer ended.
+	relayedRows int
 	// notCapturedToldAll: every table the statement being run reads was
 	// named in a notice of tellNotCaptured, so the copy's note of the same
 	// (OlderTailsNotReady) is not sent too. Set for that statement alone.
@@ -330,7 +335,7 @@ func (s *session) handleSimpleQuery(qstr string) error {
 		return s.readyFlush()
 	}
 	if d.side == RouteSource || d.side == RouteRefused {
-		ok := s.forwardSimple(qstr)
+		ok := s.forwardSimple(qstr, d.reason)
 		s.routeNote(qstr, d, time.Since(started), !ok)
 		return s.readyFlush()
 	}
@@ -360,7 +365,7 @@ func (s *session) handleSimpleQuery(qstr string) error {
 			s.logger.Debug("pgshim: the copy did not answer a statement; the source does", "reason", why, "code", perr.code, "err", perr.msg)
 			s.releaseResult()
 			d = routeDecision{RouteSource, why}
-			ok := s.forwardSimple(qstr)
+			ok := s.forwardSimple(qstr, d.reason)
 			s.routeNote(qstr, d, time.Since(started), !ok)
 			return s.readyFlush()
 		}

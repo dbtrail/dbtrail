@@ -472,7 +472,18 @@ func (s *session) executeOnSource(p *portal, maxRows uint32) {
 		s.sourceLostExt(&errSourceLost{"it could not be written to: " + err.Error()})
 		return
 	}
-	perr, lost := s.relay(up, relayClient, endsOn(endsExecute))
+	s.relayedRows = 0
+	suspended := false
+	perr, lost := s.relay(up, relayClient, endsOn(func(m pgproto3.BackendMessage) bool {
+		_, suspended = m.(*pgproto3.PortalSuspended)
+		return endsExecute(m)
+	}))
+	// One record per portal, at its first Execute that served rows: a
+	// portal executed a few rows at a time is one statement (#3256).
+	if errCode := forwardErrCode(perr, lost); !p.recorded && forwardServed(s.relayedRows, errCode != "") {
+		p.recorded = true
+		s.recordForwarded(p.stmt.query, p.route.reason, s.relayedRows, errCode, suspended)
+	}
 	if lost != nil {
 		if perr != nil {
 			// The source's error was sent: one answer, not two.

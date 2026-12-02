@@ -125,6 +125,10 @@ type portal struct {
 	// status; noted is set once it was told (session.routeNote).
 	route routeDecision
 	noted bool
+	// recorded is set once the audit record of a portal the source answers
+	// was written (executeOnSource): a portal executed a few rows at a time
+	// is one statement, recorded once.
+	recorded bool
 }
 
 // extState is the extended protocol's state on one connection.

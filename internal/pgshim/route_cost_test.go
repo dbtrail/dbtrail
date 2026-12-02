@@ -196,6 +196,9 @@ type fakeSource struct {
 	emptyGate chan struct{}
 	// conns are the connections it serves now (dropConns).
 	conns map[net.Conn]bool
+	// suspend, when set, answers an Execute with a row limit with one row
+	// and PortalSuspended, as a portal with rows left does.
+	suspend bool
 }
 
 // sayToConns writes a FATAL to every connection it serves, without closing
@@ -511,7 +514,12 @@ func (f *fakeSource) serve(c net.Conn) {
 				be.Send(&pgproto3.BindComplete{})
 			}
 		case *pgproto3.Execute:
-			if !failed {
+			switch {
+			case failed:
+			case f.suspend && m.MaxRows > 0:
+				be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("42")}})
+				be.Send(&pgproto3.PortalSuspended{})
+			default:
 				row()
 			}
 		case *pgproto3.Close:
