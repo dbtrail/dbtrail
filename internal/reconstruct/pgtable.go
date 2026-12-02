@@ -386,7 +386,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		case prev.over != "":
 			fromPair = prev.over
 		case !pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap):
-			fromPair = "no delta can be written for this window (no change and the file too old to carry, changes too many to hold in memory, a loss of captured changes, or the file starts before the line the index keeps events to)"
+			fromPair = "no delta can be written for this window (no change and the file too old to carry, changes too many to hold in memory that left a large value as it was, a loss of captured changes, or the file starts before the line the index keeps events to)"
 		}
 	}
 
@@ -446,7 +446,8 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		return nil, "", pgToastResidueErr(schema, table, left[0], n-1)
 	}
 	tryPair := fromPair == "" && p.chainFault == nil && pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap)
-	foldPair := prev != nil && fromPair != "" && fold.Spill == nil && capGap == nil
+	// A window written to disk ends a chain the same way (pgPairFromFold).
+	foldPair := prev != nil && fromPair != "" && pgPairFromFold(fold) && capGap == nil
 	if tryPair || foldPair {
 		written, perr := writePGPair(ctx, in, fold, rep, prev, fromPair, start)
 		if perr != nil {

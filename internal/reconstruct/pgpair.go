@@ -19,9 +19,9 @@ import (
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
-	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/pgdelta"
+	"github.com/dbtrail/dbtrail/internal/query"
 )
 
 // PGTableDeltaEnv turns on the table delta of a PostgreSQL snapshot update
@@ -126,9 +126,9 @@ var pgChainCheck = pgChainKeyFaults
 // PostgreSQL table that changed may be published as its previous file and a
 // pair, on top of what carrying a file forward already requires.
 //
-//   - The switch is on, the fold's changes are in memory (a fold that
-//     spilled to disk hands its changes over in no order a pair can be
-//     written in), and there is a change (none is pgCarryForwardEligible's).
+//   - The switch is on, there is a change (none is
+//     pgCarryForwardEligible's), and a pair can be written from the fold
+//     (pgPairFromFold: one that wrote its changes to disk qualifies too).
 //   - Everything carryForwardEligible asks of an unchanged table, the
 //     change count aside: Parquet output, a local file, no capture gap.
 //   - The file records its own time bound, as for a carried file: its
@@ -139,13 +139,48 @@ var pgChainCheck = pgChainKeyFaults
 //     back with each update, in events the index has to still hold. Past the
 //     line, or with no line, the table is written in full.
 func pgPairEligible(cfg FullTableConfig, srcPath string, bmeta baseline.DumpMetadata, since time.Time, fold *foldResult, capGap *CaptureGap) bool {
-	if !pgTableDeltas() || fold == nil || fold.Spill != nil || fold.changeCount() == 0 {
+	if !pgTableDeltas() || fold == nil || !pgPairFromFold(fold) || fold.changeCount() == 0 {
 		return false
 	}
 	if !carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, srcPath, 0, capGap) || bmeta.PGDeltaSince == "" {
 		return false
 	}
 	return !cfg.ChainStartFloor.IsZero() && since.After(cfg.ChainStartFloor)
+}
+
+// pgPairFromFold says whether a pair can be written from fold's changes:
+// always from a fold held in memory. From one that went over its memory
+// budget and wrote its changes to disk (pgPairChangesFromSpill), only while
+// the window's keys fit that budget (pgSpillKeysFit): the pair holds every
+// changed key in memory, with its row in the file, where the merge holds
+// one pass at a time. Past it the table is written in full by the merge, as
+// before. A spilled fold that met a large value a change left as it was
+// never gets here: the fold refuses it (pgToastSpillErr), and the table
+// fails with that message; the pgUSeen test is a belt. Both the next pair
+// of a chain (pgPairEligible) and the pair that ends one ask it.
+func pgPairFromFold(fold *foldResult) bool {
+	return fold.Spill == nil || (!fold.pgUSeen && pgSpillKeysFit(fold.Spill))
+}
+
+// pgSpillKeyBytes is what one changed key of a spilled fold costs a pair
+// at most, held in memory at once: the sorted key list, the key's row in
+// the file (pgBasePositionsOf) and the pair's writer's map of rows.
+// Generous on purpose: measured on 2,500,000 short keys, the pair's peak
+// heap was the merge's (about 2.3 GB, the pass of changes the two share).
+const pgSpillKeyBytes = 200
+
+// pgSpillKeysFit says whether a spilled fold's keys fit its memory budget:
+// its byte budget, or with none its row budget at the least a retained
+// change costs (changeRowBytes). Records are counted as written to disk,
+// at least one per key, so the count errs high. An UPDATE of most of a
+// large table is tens of millions of keys: written in full instead, never
+// gathered in the process that also captures.
+func pgSpillKeysFit(s *changeSpill) bool {
+	budget := s.maxBytes
+	if budget <= 0 {
+		budget = s.limit * changeRowBytes
+	}
+	return budget > 0 && s.records <= budget/pgSpillKeyBytes
 }
 
 // pgChainOver says why a chain whose last pair is of sequence lastSeq,
@@ -300,7 +335,7 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 	}
 	// No change in the window: only a run that ends the chain before gets
 	// here with none, and that chain is then the whole of what is folded.
-	if len(fold.Changes) == 0 && (prev == nil || end == "") {
+	if fold.changeCount() == 0 && (prev == nil || end == "") {
 		return false, nil
 	}
 	baseID, err := pgdelta.BaseID(bmeta, fi.Size(), baseRows)
@@ -313,12 +348,19 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 	}
 
 	keyCols := pgKeyNames(in.PKCols)
-	keys := make([]string, 0, len(fold.Changes))
-	for k := range fold.Changes {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	stepAt := time.Now()
+	changed, err := pgPairChangesOf(ctx, fold, colNames, func(m map[string]*query.ResultRow) error {
+		return checkPostBaselineColumns(in, m, colNames)
+	})
+	if err != nil {
+		return full("the changes the fold wrote to disk could not be read back sorted for the delta, which the merge reports", err)
+	}
+	defer changed.close()
+	if fold.Spill != nil {
+		steps.spillSort = time.Since(stepAt)
+	}
+	keys := changed.keys
+	stepAt = time.Now()
 	// The file's key index, built here when it has none (#3085): this
 	// update pays for it once, and says so (lookup_index_built_ms).
 	steps.indexBuilt = pgdelta.EnsureKeyIndex(ctx, in.Schema, in.Table, src, keyCols, in.DuckDBTuning)
@@ -338,11 +380,10 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 	// does, before anything is written: the rows the table holds after this
 	// pair go in its footer.
 	var puts, replaced, removed int
-	for _, k := range keys {
-		ev := fold.Changes[k]
+	for i, k := range keys {
 		_, inBase := positions[k]
 		switch {
-		case ev.EventType == event.EventDelete || ev.RowAfter == nil:
+		case changed.del[i]:
 			if inBase {
 				removed++
 			}
@@ -371,35 +412,9 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 		}
 	}
 
-	window := func(k string, yield func(pgdelta.Change) error) error {
-		ev := fold.Changes[k]
-		// A change with no row after it is a row that is gone, as in
-		// the full merge.
-		if ev.EventType == event.EventDelete || ev.RowAfter == nil {
-			return yield(pgdelta.Change{Key: k, Delete: true})
-		}
-		values, nulls := make([]string, len(colNames)), make([]bool, len(colNames))
-		for i, c := range colNames {
-			v, ok := ev.RowAfter[c]
-			if !ok {
-				return fmt.Errorf("the row of key %q has no column %s", k, c)
-			}
-			text, null, rerr := renderBaselineValue(baseline.Column{Name: c, RawText: true}, v)
-			if rerr != nil {
-				return rerr
-			}
-			values[i], nulls[i] = text, null
-		}
-		return yield(pgdelta.Change{Key: k, Values: values, Nulls: nulls})
-	}
-	changes := func(yield func(pgdelta.Change) error) error {
-		for _, k := range keys {
-			if err := window(k, yield); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
+	// A change with no row after it is a row that is gone, as in the full
+	// merge (pgPairChange).
+	changes := changed.each
 
 	run, err := pgPairRun(in.SnapshotAt)
 	if err != nil {
@@ -415,7 +430,7 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 	if prev != nil {
 		deadFiles, rowsFiles = append(deadFiles, prev.dead...), append(rowsFiles, prev.rows...)
 	}
-	if len(fold.Changes) > 0 {
+	if len(keys) > 0 {
 		stepAt = time.Now()
 		dead, rows, _, werr := pgdelta.WritePair(pgdelta.PairInput{
 			BasePath: dst, Seq: seq, Base: baseID, Run: run, PrevRun: prevRun,
@@ -610,6 +625,9 @@ func pgKeyNames(pk []metadata.ColumnMeta) []string {
 //
 //   - fetch: reading the window's changes from the index (and its archives);
 //   - fold: folding them into one change per key, in this process;
+//   - spill_sort: for a fold that went over its memory budget, reading its
+//     changes back from disk and writing them sorted by key
+//     (pgPairChangesFromSpill); only on such a fold's lines;
 //   - positions: finding the changed keys' rows in the table file
 //     (pgdelta.BasePositionsOf: through the file's key index, built first
 //     when the file has none, or a pass over the file's key columns for a
@@ -622,6 +640,8 @@ type pgPairSteps struct {
 	start time.Time
 	fetch time.Duration
 	fold  time.Duration
+	// spillSort is zero, and not logged, for a fold held in memory.
+	spillSort time.Duration
 
 	positions time.Duration
 	// indexBuilt is the part of positions spent building the file's key
@@ -643,6 +663,9 @@ func (s pgPairSteps) attrs(ending bool) []any {
 	}
 	if s.indexBuilt > 0 {
 		a = append(a, "lookup_index_built_ms", s.indexBuilt.Milliseconds())
+	}
+	if s.spillSort > 0 {
+		a = append(a, "spill_sort_ms", s.spillSort.Milliseconds())
 	}
 	if ending {
 		a = append(a, "fold_pair_ms", s.foldPair.Milliseconds())
