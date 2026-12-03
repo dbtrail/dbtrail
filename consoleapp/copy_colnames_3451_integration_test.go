@@ -121,6 +121,7 @@ func TestIntegrationCopyColumnNamesAsMySQL(t *testing.T) {
 		"SELECT DISTINCT n+1 FROM orders",
 		"SELECT n + CASE WHEN n>1 THEN 1 ELSE 0 END, (n)+(x) FROM orders",
 		"SELECT 1+1",
+		"SELECT n+orders.n, n*`orders`.`x` FROM orders",
 		"SELECT count(*), count(*) FROM orders",
 		// An alias, a bare column and a column in parentheses: the copy
 		// already names them as MySQL does, and keeps doing so.

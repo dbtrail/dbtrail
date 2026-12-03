@@ -96,6 +96,9 @@ func TestMySQLColumnNames_asMeasuredOnMySQL(t *testing.T) {
 		{"SELECT ALL n+1 FROM orders", []string{"n+1"}},
 		{"SELECT 1+1 FROM dual", []string{"1+1"}},
 		{"SELECT 1+1", []string{"1+1"}},
+		{"SELECT 1+1;", []string{"1+1"}},
+		{"(SELECT 1+1)", []string{"1+1"}},
+		{"SELECT n+orders.n, n*`orders`.`x` FROM orders", []string{"n+orders.n", "n*`orders`.`x`"}},
 		{"SELECT count(*) FROM orders;", []string{"count(*)"}},
 		{"SELECT n+1, count(*) FROM orders GROUP BY n+1 ORDER BY n+1 LIMIT 1", []string{"n+1", "count(*)"}},
 		// As prepared: ?+1 count(*) ?.
