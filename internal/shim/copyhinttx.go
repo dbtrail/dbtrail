@@ -31,7 +31,7 @@ import (
 //     screen does not pass it and a refusal is the safe side), INTO, an
 //     executable comment, more than one statement on a line, and anything
 //     the screen does not know. Marked when the statement is SENT, so one
-//     that failed counts: MySQL counts it too (measured: a duplicate-key
+//     that failed counts: MySQL counts it too (measured on 8.0: a duplicate-key
 //     INSERT leaves the transaction marked as written).
 //   - txRead: a read of the client's, or a SET. It cannot change data by its
 //     text, but a stored function it calls, or a view it reads that calls

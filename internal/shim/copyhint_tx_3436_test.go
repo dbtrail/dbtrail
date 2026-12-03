@@ -13,7 +13,8 @@ import (
 
 // fakeMySQLSession moves a fakeRouter's session the way MySQL moves it for
 // each statement, as seen on real servers
-// (TestIntegrationCopyHintTransaction): autocommit off opens one with any statement; BEGIN
+// (TestIntegrationCopyHintTransaction_3436): with autocommit off a statement
+// opens a transaction; BEGIN
 // opens one; COMMIT and ROLLBACK close it, but not COMMIT AND CHAIN, nor
 // ROLLBACK TO SAVEPOINT; DDL commits it; LOCK TABLES opens one only with
 // autocommit off.
