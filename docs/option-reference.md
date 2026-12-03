@@ -173,6 +173,15 @@ How often, in seconds, the index size and status numbers on the metrics page are
 - Environment variable: `BINTRAIL_METRICS_SCRAPE_INTERVAL`
 - Read by: watch, bintrail (stream, up).
 
+### `debug-pprof`
+
+For a memory or CPU investigation: 1 serves Go's own profiles of the process (heap, allocs, goroutine, threadcreate, block, mutex) at /debug/pprof/&lt;name&gt; on the page its Prometheus metrics are on, so go tool pprof can show which lines hold the process's memory. It changes nothing else. It needs a metrics page to be on (BINTRAIL_METRICS_ADDR; the routers' own metrics addresses), and anyone who reaches that address can read the profiles, which name functions and files of the program, so keep the address on 127.0.0.1 while it is on. A value that is not 1, true, 0 or false is off, with a warning.
+
+- Default: off.
+- Example: `debug-pprof = 1`
+- Environment variable: `BINTRAIL_DEBUG_PPROF`
+- Read by: watch, router, pg-router, bintrail (stream, up), bintrail-pg stream.
+
 ### `rotate-retain`
 
 How long captured changes stay in the index: hourly partitions older than this are dropped by the built-in rotation. Written as days or hours (7d, 48h); off turns dropping off and the index grows without limit.
@@ -1110,6 +1119,15 @@ How many steps below its own process each statement on the copy runs on the CPU,
 - Default: 10.
 - Example: `sql-worker-nice = off`
 - Environment variable: `BINTRAIL_SQL_WORKER_NICE`
+- Read by: watch, serve, router, pg-router.
+
+### `sql-worker-memory-log`
+
+For a memory investigation: an absolute path to a directory where each process that runs a statement on the copy writes, once a second while its statement runs, a line of what it holds: DuckDB's memory by kind (duckdb_memory()), the statement's memory limit, the process's resident memory, its cgroup's memory, and the Go heap. One file per process, sql-worker-&lt;pid&gt;.jsonl, written by the service's user; the last line of a process the kernel stopped is what it held at most a second before. The directory has to exist and be writable by that user. The files grow while it is on, and nothing removes them. Not a directory, or a relative path: off, with a warning in the service's log.
+
+- Default: unset: no samples.
+- Example: `sql-worker-memory-log = /var/lib/bintrail/sql-memory`
+- Environment variable: `BINTRAIL_SQL_WORKER_MEMORY_LOG`
 - Read by: watch, serve, router, pg-router.
 
 ### `sql-fresh-wait`

@@ -167,6 +167,13 @@ var docs = map[string]Doc{
 		Example: "127.0.0.1:9090",
 		ReadBy:  "watch, bintrail (stream, up), bintrail-pg stream",
 	},
+	"BINTRAIL_DEBUG_PPROF": {
+		Group:   "capture",
+		Text:    "For a memory or CPU investigation: 1 serves Go's own profiles of the process (heap, allocs, goroutine, threadcreate, block, mutex) at /debug/pprof/<name> on the page its Prometheus metrics are on, so go tool pprof can show which lines hold the process's memory. It changes nothing else. It needs a metrics page to be on (BINTRAIL_METRICS_ADDR; the routers' own metrics addresses), and anyone who reaches that address can read the profiles, which name functions and files of the program, so keep the address on 127.0.0.1 while it is on. A value that is not 1, true, 0 or false is off, with a warning.",
+		Default: "off",
+		Example: "1",
+		ReadBy:  "watch, router, pg-router, bintrail (stream, up), bintrail-pg stream",
+	},
 	"BINTRAIL_METRICS_SCRAPE_INTERVAL": {
 		Group:   "capture",
 		Text:    "How often, in seconds, the index size and status numbers on the metrics page are refreshed. Only matters when metrics are published.",
@@ -886,6 +893,13 @@ var docs = map[string]Doc{
 		Text:    "How many steps below its own process each statement on the copy runs on the CPU, 0 to 19 (Linux nice values). While the machine has idle cores nothing changes; when the copy's statements fill every core, the work next to them comes first: statements the router passes to the source, and capture in watch. off or 0 runs the statements at the same priority as the process. Lowering needs no privilege, in a container too.",
 		Default: "10",
 		Example: "off",
+		ReadBy:  "watch, serve, router, pg-router",
+	},
+	"BINTRAIL_SQL_WORKER_MEMORY_LOG": {
+		Group:   "sqlports",
+		Text:    "For a memory investigation: an absolute path to a directory where each process that runs a statement on the copy writes, once a second while its statement runs, a line of what it holds: DuckDB's memory by kind (duckdb_memory()), the statement's memory limit, the process's resident memory, its cgroup's memory, and the Go heap. One file per process, sql-worker-<pid>.jsonl, written by the service's user; the last line of a process the kernel stopped is what it held at most a second before. The directory has to exist and be writable by that user. The files grow while it is on, and nothing removes them. Not a directory, or a relative path: off, with a warning in the service's log.",
+		Default: "unset: no samples",
+		Example: "/var/lib/bintrail/sql-memory",
 		ReadBy:  "watch, serve, router, pg-router",
 	},
 	"BINTRAIL_SQL_FRESH_WAIT": {

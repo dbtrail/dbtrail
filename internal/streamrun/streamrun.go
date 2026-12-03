@@ -3733,6 +3733,8 @@ func StartMetricsServer(addr string) (shutdown func(), err error) {
 func StartMetricsServerWith(addr string, more map[string]http.Handler) (shutdown func(), err error) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
+	// Go's profiles, only when BINTRAIL_DEBUG_PPROF is on (#3443).
+	observe.MountDebugProfiles(mux, slog.Default())
 	for pattern, h := range more {
 		mux.Handle(pattern, h)
 	}
