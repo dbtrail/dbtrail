@@ -360,3 +360,157 @@ func TestPGTxnRecords_openRepeatsInOrder(t *testing.T) {
 		t.Errorf("open repeats %q, want %q", got, want)
 	}
 }
+
+// prunableTail is a tail of n keys committed at 0x1000 and keep more at
+// 0x2000. long gives each key a transaction of two changes, whose record has
+// the long form.
+func prunableTail(t *testing.T, n, keep int, long bool) *PGTail {
+	t.Helper()
+	_, md := writePGTailBase(t, t.TempDir(), nil)
+	tail := newTestPGTail(t, md)
+	id := uint64(0)
+	var page []query.ResultRow
+	put := func(i int, lsn uint64) {
+		k := fmt.Sprint(i)
+		id++
+		page = append(page, pgIns(id, lsn, k, "a"))
+		if long {
+			id++
+			page = append(page, pgEv(id, lsn, event.EventUpdate, pgImg(k, "a"), pgImg(k, "b")))
+		}
+	}
+	for i := range n {
+		put(i, 0x1000)
+	}
+	for i := n; i < n+keep; i++ {
+		put(i, 0x2000)
+	}
+	if err := tail.Apply(page); err != nil {
+		t.Fatal(err)
+	}
+	return tail
+}
+
+// A write looks at the records of the keys it writes: not at every record
+// the tail holds, which may be millions.
+func TestPGTxnRecords_aWriteLooksAtItsOwnKeys(t *testing.T) {
+	tail := prunableTail(t, 500, 0, true)
+	if len(tail.fold.pgTxn.more) != 500 {
+		t.Fatalf("%d long records, want 500", len(tail.fold.pgTxn.more))
+	}
+	var looked []string
+	tail.fold.pgTxn.onOpenCheck = func(k string) { looked = append(looked, k) }
+	dir := t.TempDir()
+	if n, err := tail.write(filepath.Join(dir, "1.parquet"), []string{"7", "3"}); err != nil || n != 2 {
+		t.Fatalf("write = %d, %v", n, err)
+	}
+	slices.Sort(looked)
+	if !slices.Equal(looked, []string{"3", "7"}) {
+		t.Errorf("writing keys 3 and 7 looked at the records of %d keys: %.10q", len(looked), looked)
+	}
+	// A key with no record, and one with a short record, have none open.
+	short := prunableTail(t, 3, 0, false)
+	if short.fold.pgTxn.anyOpenRepeat([]string{"0", "1", "none"}) || tail.fold.pgTxn.anyOpenRepeat([]string{"none", ""}) || tail.fold.pgTxn.anyOpenRepeat(nil) {
+		t.Error("a key with no repeat open reads as having one")
+	}
+	var none *pgTxnRecords
+	none.shrink()
+	if none.anyOpenRepeat([]string{"1"}) {
+		t.Error("a nil set of records has a repeat open")
+	}
+}
+
+// After a prune that took most keys, the records take what the keys left
+// need: in short form and in long.
+func TestPGTxnRecords_aPruneGivesTheMemoryBack(t *testing.T) {
+	const n, keep = 60_000, 50
+	for _, long := range []bool{false, true} {
+		var tail *PGTail
+		held := heapHeld(func() any {
+			tail = prunableTail(t, n, keep, long)
+			if got, err := tail.PruneThrough(PGTailPos(0x1800), 0); err != nil || got != n {
+				t.Fatalf("PruneThrough = %d, %v", got, err)
+			}
+			recs := tail.fold.pgTxn
+			tail = nil
+			return recs
+		})
+		// 60,000 slots of either map are past 2 MB.
+		if held > 1<<20 {
+			t.Errorf("long %v: the records of %d keys hold %d bytes after the prune", long, keep, held)
+		}
+	}
+}
+
+// The records left are the ones that were there, and what is folded after
+// the prune is linked to them as before; a prune that took few keys copies
+// nothing, and several small ones add up.
+func TestPGTxnRecords_aPruneMovesNoRecord(t *testing.T) {
+	addr := func(m any) uintptr { return reflect.ValueOf(m).Pointer() }
+	for _, long := range []bool{false, true} {
+		maps := func(tail *PGTail) uintptr {
+			if long {
+				return addr(tail.fold.pgTxn.more)
+			}
+			return addr(tail.fold.pgTxn.one)
+		}
+		few := prunableTail(t, 40, 60, long)
+		was := maps(few)
+		if n, err := few.PruneThrough(PGTailPos(0x1800), 0); err != nil || n != 40 {
+			t.Fatal(n, err)
+		}
+		if maps(few) != was {
+			t.Errorf("long %v: a prune of 40 keys in 100 copied the records", long)
+		}
+		if len(few.fold.Changes) != 60 || few.fold.pgTxn.len() != 60 {
+			t.Fatalf("%d changes, %d records", len(few.fold.Changes), few.fold.pgTxn.len())
+		}
+		// 20 more: 40 left of a most of 100.
+		for k := 40; k < 60; k++ {
+			delete(few.fold.Changes, fmt.Sprint(k))
+			few.fold.pgTxn.delete(fmt.Sprint(k))
+		}
+		if n, err := few.PruneThrough(PGTailPos(0x1800), 0); err != nil || n != 0 {
+			t.Fatal(n, err)
+		}
+		if maps(few) == was {
+			t.Errorf("long %v: the records of 40 keys stay in a map of 100", long)
+		}
+
+		tail := prunableTail(t, 500, 20, long)
+		want := map[string]pgKeyTxn{}
+		for i := 500; i < 520; i++ {
+			want[fmt.Sprint(i)] = tail.fold.pgTxn.get(fmt.Sprint(i))
+		}
+		if n, err := tail.PruneThrough(PGTailPos(0x1800), 0); err != nil || n != 500 {
+			t.Fatal(n, err)
+		}
+		if tail.fold.pgTxn.len() != 20 || tail.fold.pgTxn.get("3") != (pgKeyTxn{}) {
+			t.Fatalf("%d records left, want 20", tail.fold.pgTxn.len())
+		}
+		for k, w := range want {
+			if got := tail.fold.pgTxn.get(k); got != w || w.LSN == 0 {
+				t.Fatalf("long %v, key %s: %+v, want %+v", long, k, got, w)
+			}
+		}
+		now := "a"
+		if long {
+			now = "b"
+		}
+		if err := tail.Apply([]query.ResultRow{pgEv(9001, 0x2000, event.EventUpdate, pgImg("510", now), pgImg("510", "next"))}); err != nil {
+			t.Fatalf("long %v: the next change of a key left: %v", long, err)
+		}
+		err := tail.Apply([]query.ResultRow{pgEv(9002, 0x2000, event.EventUpdate, pgImg("511", "other"), pgImg("511", "next"))})
+		if err == nil || !strings.Contains(err.Error(), "is not the row the change before it left") {
+			t.Fatalf("long %v: a change that does not follow from a record left = %v", long, err)
+		}
+		// Pruned to nothing, and used again.
+		empty := prunableTail(t, 30, 0, long)
+		if n, err := empty.PruneThrough(PGTailPos(0x1800), 0); err != nil || n != 30 {
+			t.Fatal(n, err)
+		}
+		if err := empty.Apply([]query.ResultRow{pgIns(9003, 0x2100, "1", "again")}); err != nil || empty.fold.pgTxn.len() != 1 {
+			t.Fatalf("after a prune of every key: %v, %d records", err, empty.fold.pgTxn.len())
+		}
+	}
+}

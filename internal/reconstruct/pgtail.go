@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -248,8 +247,8 @@ var ErrPGTailTxnOpen = errors.New("a transaction delivered a second time is not 
 
 // pgTxnBytes is what Bytes counts per key for the record of its last
 // transaction, key and map slot included. It is what a record in its long
-// form holds; the one most keys have holds less (pgTxnRecords), so a tail is
-// counted as no smaller than it is, and stops at the same number of keys.
+// form holds. The one most keys have holds less (pgTxnRecords), and is counted
+// the same: for the records a tail is never counted as smaller than it is.
 const pgTxnBytes = 300
 
 // NewPGTail starts an empty tail for schema.table. md is the footer of the
@@ -419,6 +418,7 @@ func (t *PGTail) dropThrough(anchor query.BinlogPos, afterID uint64) (int, error
 		delete(t.packed, k)
 		delete(t.wants, k)
 	}
+	t.fold.pgTxn.shrink()
 	return len(drop), nil
 }
 
@@ -496,12 +496,8 @@ func (t *PGTail) write(path string, keys []string) (rows int64, retErr error) {
 	// written can have one open (a key not changed since the last file was
 	// whole then). An error, not a refusal: the rest of the delivery closes
 	// it, and the keys stay changed for the next write.
-	if open := t.fold.pgTxn.openRepeats(); len(open) > 0 {
-		for _, k := range keys {
-			if _, is := slices.BinarySearch(open, k); is {
-				return 0, fmt.Errorf("%s.%s: %w", t.schema, t.table, ErrPGTailTxnOpen)
-			}
-		}
+	if t.fold.pgTxn.anyOpenRepeat(keys) {
+		return 0, fmt.Errorf("%s.%s: %w", t.schema, t.table, ErrPGTailTxnOpen)
 	}
 	if err := t.copyPending(keys); err != nil {
 		return 0, err
