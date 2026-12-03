@@ -26,7 +26,7 @@ case "$*" in
   *--print-option-file*)
     if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 1; fi
     if [ -n "$STUB_FILE" ]; then printf '%s' "$STUB_FILE"; else
-      printf '[client]\nhost=127.0.0.1\nport=3309\nprotocol=tcp\nuser=shop\npassword=bfp_secret\n'
+      printf '[client]\nhost=127.0.0.1\nport=3309\nprotocol=tcp\nuser=shop\npassword=bfp_0123456789abcdef0123456789abcdef0123456789abcdef\n'
     fi
     exit 0 ;;
 esac
@@ -154,14 +154,14 @@ func TestDbtrailCLI_portConnectRunsTheClientOfThisMachine(t *testing.T) {
 		t.Errorf("folder mode %v", m)
 	}
 	// Rebuilt here from the user and password lines alone.
-	if f := r.clientField("file"); len(f) != 1 || f[0] != "[client]|protocol=tcp|user=shop|password=bfp_secret|" {
+	if f := r.clientField("file"); len(f) != 1 || f[0] != "[client]|protocol=tcp|user=shop|password=bfp_0123456789abcdef0123456789abcdef0123456789abcdef|" {
 		t.Errorf("file %v", f)
 	}
 	if l := r.clientField("login"); len(l) != 1 || !strings.HasPrefix(l[0], r.tmp+"/dbtrail-port.") {
 		t.Errorf("MYSQL_TEST_LOGIN_FILE %v", l)
 	}
 	for _, a := range args {
-		if strings.Contains(a, "bfp_secret") {
+		if strings.Contains(a, "bfp_0123456789abcdef0123456789abcdef0123456789abcdef") {
 			t.Errorf("the password is on the command line: %q", a)
 		}
 	}
@@ -201,11 +201,19 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 	// What the container prints carries an option of its own: it does not
 	// reach the client's file. A quoted name keeps its quotes and escapes.
 	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309",
-		"STUB_FILE=[client]\nhost=evil\npager=/bin/sh\n[mysql]\npager=/bin/sh\nuser=\"my shop \\\"#1\\\" été\"\npassword=bfp_secret\n"}, "port", "connect", "my shop")
-	if f := r.clientField("file"); r.code != 0 || len(f) != 1 || f[0] != `[client]|protocol=tcp|user="my shop \"#1\" été"|password=bfp_secret|` {
+		"STUB_FILE=[client]\nhost=evil\npager=/bin/sh\n[mysql]\npager=/bin/sh\nuser=\"my shop \\\"#1\\\" été\"\npassword=bfp_0123456789abcdef0123456789abcdef0123456789abcdef\n"}, "port", "connect", "my shop")
+	if f := r.clientField("file"); r.code != 0 || len(f) != 1 || f[0] != `[client]|protocol=tcp|user="my shop \"#1\" été"|password=bfp_0123456789abcdef0123456789abcdef0123456789abcdef|` {
 		t.Errorf("extra options: exit %d file %v %s", r.code, f, r.out)
 	}
+	pw := "bfp_0123456789abcdef0123456789abcdef0123456789abcdef"
+	long := strings.Repeat("a", 4096) + "pager=/bin/sh" + strings.Repeat("b", 5000-4096-13)
 	for _, bad := range []string{
+		"[client]\nuser=" + long + "\npassword=" + pw + "\n",
+		"[client]\nuser=\"" + strings.Repeat("a", 4094) + "\\n[mysql]\\npager=/bin/sh" + strings.Repeat("b", 880) + "\"\npassword=" + pw + "\n",
+		"[client]\nuser=shop\npassword=" + pw + "\n# " + strings.Repeat("c", 600) + "\n",
+		"[client]\nuser=shop\npassword=bfp_secret\n",
+		"[client]\nuser=shop\npassword=" + pw + "0\n",
+		"[client]\nuser=shop\npassword=\"" + pw + "\"\n",
 		"[client]\nuser=shop\npassword=a b\n",
 		"[client]\nuser=shop\npassword=bfp_x\npassword=bfp_y\n",
 		"[client]\nuser=shop\n",
@@ -214,7 +222,7 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 		"[client]\n# nothing\n",
 	} {
 		r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FILE=" + bad}, "port", "connect", "shop")
-		if r.code != 1 || r.client != "" || !strings.Contains(r.out, "did not answer with the port's") {
+		if r.code != 1 || r.client != "" || !(strings.Contains(r.out, "did not answer with the port's") || strings.Contains(r.out, "longer than this command takes")) {
 			t.Errorf("%q: exit %d client %q out %s", bad, r.code, r.client, r.out)
 		}
 		if left, _ := os.ReadDir(r.tmp); len(left) != 0 {

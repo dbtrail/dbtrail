@@ -115,6 +115,17 @@ func portClientAddress(listen string) (host, port string, err error) {
 	return "", "", fmt.Errorf("the MySQL port's saved address %q has a host that is neither an IP address nor a host name", listen)
 }
 
+// maxOptionValue bounds a value as written, escapes and quotes included.
+// The mysql client reads an option file in lines of about 4 KiB, and reads
+// what is past that as a line of its own: a value long enough would carry
+// an option of its own in its tail, quoted or not.
+const maxOptionValue = 512
+
+// portPasswordShape is the shape of the passwords DBTrail makes for the port
+// (newFlashbackPassword: bfp_ and 24 random bytes in hex). A saved password
+// of any other shape was not made here, and is not written into a file.
+var portPasswordShape = regexp.MustCompile(`^bfp_[0-9a-f]{48}$`)
+
 // plainOptionValue is a value an option file can hold as it is.
 var plainOptionValue = regexp.MustCompile(`^[A-Za-z0-9_.:@/+=-]+$`)
 
@@ -124,6 +135,9 @@ var plainOptionValue = regexp.MustCompile(`^[A-Za-z0-9_.:@/+=-]+$`)
 // ends would be dropped. A control character other than those cannot be
 // written, and is refused. Whatever v holds, the result is one line.
 func optionValue(v string) (string, error) {
+	if len(v) > maxOptionValue {
+		return "", fmt.Errorf("it is longer than %d bytes", maxOptionValue)
+	}
 	if plainOptionValue.MatchString(v) {
 		return v, nil
 	}
@@ -149,6 +163,9 @@ func optionValue(v string) (string, error) {
 		}
 	}
 	b.WriteByte('"')
+	if b.Len() > maxOptionValue {
+		return "", fmt.Errorf("it is longer than %d bytes", maxOptionValue)
+	}
 	return b.String(), nil
 }
 
@@ -160,10 +177,10 @@ func portClientOptions(f *console.FlashbackFile, user string) (string, error) {
 	if f.Password == "" {
 		return "", errPortNoPassword
 	}
-	pw, err := optionValue(f.Password)
-	if err != nil {
-		return "", fmt.Errorf("the MySQL port's password cannot be written to an option file: %w", err)
+	if !portPasswordShape.MatchString(f.Password) {
+		return "", errors.New("the MySQL port's saved password is not one DBTrail made, so it is not written to an option file. Make a new one:  bintrail-console port new-password")
 	}
+	pw := f.Password
 	host, port, err := portClientAddress(f.Listen)
 	if err != nil {
 		return "", err
@@ -186,6 +203,12 @@ func portClientOptions(f *console.FlashbackFile, user string) (string, error) {
 		fmt.Fprintf(&b, "user=%s\n", u)
 	}
 	fmt.Fprintf(&b, "password=%s\n", pw)
+	// Every line well inside what the client reads as one.
+	for _, line := range strings.Split(b.String(), "\n") {
+		if len(line) > maxOptionValue+16 {
+			return "", errors.New("a line of the MySQL port's option file would be too long")
+		}
+	}
 	return b.String(), nil
 }
 
@@ -224,7 +247,13 @@ func readPortSetting(settingsFile, accessFile string) (*console.FlashbackFile, e
 		return &console.FlashbackFile{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", want, err)
+		// A link in its place among them: said as what it is not.
+		why := err
+		var pe *fs.PathError
+		if errors.As(err, &pe) {
+			why = pe.Err
+		}
+		return nil, fmt.Errorf("%s could not be opened as a file DBTrail wrote (%v): it must be a regular file, not a link", want, why)
 	}
 	defer fh.Close()
 	st, err := fh.Stat()

@@ -165,17 +165,25 @@ if [ -n "$connect" ]; then
   # From what the container printed, one user= and one password= line, each
   # a plain value or one quoted string, and nothing else: the client's file
   # is written here, so no other option can come along with them.
+  # Lines are bounded first: the client reads about 4 KiB as one line and
+  # the rest as another, so a long value could carry an option in its tail.
+  if LC_ALL=C grep -q '^.\{513,\}' "$tmpd/from-container"; then
+    echo "dbtrail: DBTrail's container answered with a line longer than this command takes, so no client was run." >&2
+    exit 1
+  fi
   value='([A-Za-z0-9_.:@/+=-]+|"([^"\\]|\\.)*")'
   for k in user password; do
-    if [ "$(grep -c "^$k=" "$tmpd/from-container")" != 1 ] || ! grep -Eq "^$k=$value\$" "$tmpd/from-container"; then
+    v=$value
+    [ "$k" = password ] && v='bfp_[0-9a-f]{48}'
+    if [ "$(grep -c "^$k=" "$tmpd/from-container")" != 1 ] || ! LC_ALL=C grep -Eq "^$k=$v\$" "$tmpd/from-container"; then
       echo "dbtrail: DBTrail's container did not answer with the port's $k. Is its version older than port connect? See: $prog port status" >&2
       exit 1
     fi
   done
   ( umask 077 && {
       printf '[client]\nprotocol=tcp\n'
-      grep -E "^user=$value\$" "$tmpd/from-container"
-      grep -E "^password=$value\$" "$tmpd/from-container"
+      LC_ALL=C grep -E "^user=$value\$" "$tmpd/from-container"
+      LC_ALL=C grep -E '^password=bfp_[0-9a-f]{48}$' "$tmpd/from-container"
     } > "$tmpd/port.cnf" )
   rm -f "$tmpd/from-container"
   shift 3

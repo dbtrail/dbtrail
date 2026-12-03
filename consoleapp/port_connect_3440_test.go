@@ -24,7 +24,11 @@ import (
 // password, read from the daemon's saved setting; `server add`, `port on` and
 // `port new-password` keep a copy in the caller's ~/.config/dbtrail.
 
-const pw3440 = "bfp_0123456789abcdef0123456789abcdef0123456789abcdef"
+const (
+	pw3440      = "bfp_0123456789abcdef0123456789abcdef0123456789abcdef"
+	pwNew3440   = "bfp_abababababababababababababababababababababababab"
+	pwOther3440 = "bfp_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+)
 
 // portFixture is the daemon's folder with its access file, the setting's
 // path in it, and the caller's kept-file folder, in the test's own.
@@ -190,12 +194,29 @@ func TestPortClientOptions3440(t *testing.T) {
 	if err != nil || !strings.Contains(text, "user=\"my shop's \\\"#1\\\"\"\n") {
 		t.Errorf("user line:\n%s\n%v", text, err)
 	}
-	text, err = portClientOptions(&console.FlashbackFile{Password: "pw\n[mysql]\npager=/bin/sh"}, "")
-	if err != nil || strings.Contains(text, "\n[mysql]") {
-		t.Errorf("a password with line breaks:\n%s\n%v", text, err)
+	// Only a password of the shape DBTrail makes is written.
+	for _, pw := range []string{
+		"pw\n[mysql]\npager=/bin/sh", "secret", "bfp_0123", pw3440 + "0", pw3440[:len(pw3440)-1],
+		"bfp_0123456789ABCDEF0123456789abcdef0123456789abcdef", pw3440 + "\n[mysql]",
+	} {
+		if text, err := portClientOptions(&console.FlashbackFile{Password: pw}, ""); err == nil || !strings.Contains(err.Error(), "not one DBTrail made") {
+			t.Errorf("password %q: %v\n%s", pw, err, text)
+		}
 	}
-	if lines := strings.Split(strings.TrimSpace(text), "\n"); lines[len(lines)-1] != `password="pw\n[mysql]\npager=/bin/sh"` {
-		t.Errorf("a password with line breaks is not one quoted line:\n%s", text)
+	// A value past what the client reads as one line would carry an option
+	// in its tail: 5000 bytes with one starting at byte 4096, quoted or not.
+	long := strings.Repeat("a", 4096) + "pager=/bin/sh" + strings.Repeat("b", 5000-4096-13)
+	longQuoted := strings.Repeat("a", 4095) + "\n[mysql]\npager=/bin/sh" + strings.Repeat(" ", 5000-4095-22)
+	for _, v := range []string{long, longQuoted, strings.Repeat("x", maxOptionValue+1), strings.Repeat(" ", maxOptionValue/2+1)} {
+		if got, err := optionValue(v); err == nil {
+			t.Errorf("optionValue of %d bytes = %d bytes", len(v), len(got))
+		}
+		if text, err := portClientOptions(&console.FlashbackFile{Password: pw3440}, v); err == nil {
+			t.Errorf("user of %d bytes written: %d bytes", len(v), len(text))
+		}
+	}
+	if got, err := optionValue(strings.Repeat("x", maxOptionValue)); err != nil || len(got) != maxOptionValue {
+		t.Errorf("a value of exactly %d bytes: %v", maxOptionValue, err)
 	}
 	if _, err := portClientOptions(&console.FlashbackFile{}, ""); !errors.Is(err, errPortNoPassword) {
 		t.Errorf("no password: %v", err)
@@ -247,8 +268,8 @@ func TestReadPortSetting3440(t *testing.T) {
 	if err := os.Symlink(secret, f.setting); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := readPortSetting(f.setting, f.access); err == nil {
-		t.Errorf("followed a link: %+v", got)
+	if got, err := readPortSetting(f.setting, f.access); err == nil || !strings.Contains(err.Error(), "not a link") || strings.Count(err.Error(), "open ") > 0 {
+		t.Errorf("followed a link: %+v %v", got, err)
 	}
 	os.Remove(f.setting)
 	// A FIFO: refused, without waiting for a writer.
@@ -357,11 +378,11 @@ func TestKeepPortClientFile3440(t *testing.T) {
 	}
 	assertKept(pw3440)
 	// The password changed (the web interface, port new-password).
-	f.writeSetting(t, "127.0.0.1:3309", "bfp_new")
+	f.writeSetting(t, "127.0.0.1:3309", pwNew3440)
 	if _, err := keepPortClientFile(f.setting, f.access); err != nil {
 		t.Fatal(err)
 	}
-	assertKept("bfp_new")
+	assertKept(pwNew3440)
 	if data, _ := os.ReadFile(f.kept()); strings.Contains(string(data), pw3440) {
 		t.Error("the old password is still in the file")
 	}
@@ -370,7 +391,7 @@ func TestKeepPortClientFile3440(t *testing.T) {
 	if _, err := keepPortClientFile(f.setting, f.access); err != nil {
 		t.Fatal(err)
 	}
-	assertKept("bfp_new")
+	assertKept(pwNew3440)
 	// A link put in its place is replaced, and what it pointed at is left.
 	target := filepath.Join(t.TempDir(), "elsewhere")
 	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
@@ -383,7 +404,7 @@ func TestKeepPortClientFile3440(t *testing.T) {
 	if _, err := keepPortClientFile(f.setting, f.access); err != nil {
 		t.Fatal(err)
 	}
-	assertKept("bfp_new")
+	assertKept(pwNew3440)
 	if data, _ := os.ReadFile(target); string(data) != "keep" {
 		t.Errorf("the link's target was written: %q", data)
 	}
@@ -677,7 +698,7 @@ func TestPortConnectRefusals3440(t *testing.T) {
 	}
 	// The daemon names a file elsewhere: not read.
 	other := newPortFixture(t)
-	other.writeSetting(t, "127.0.0.1:3309", "bfp_other")
+	other.writeSetting(t, "127.0.0.1:3309", pwOther3440)
 	_, c = portDaemon(t, true, fx, other.setting)
 	if err := run(c, "shop"); err == nil || !strings.Contains(err.Error(), "reads it only beside") {
 		t.Errorf("elsewhere: %v", err)
@@ -892,27 +913,27 @@ func TestServerAddSavesThePassword3440(t *testing.T) {
 
 func TestPortNewPasswordSavesIt3440(t *testing.T) {
 	fx := newPortFixture(t)
-	fx.writeSetting(t, "127.0.0.1:3309", "bfp_new")
+	fx.writeSetting(t, "127.0.0.1:3309", pwNew3440)
 	d, c := newFakeDaemon(t)
 	c.accessFile = fx.access
 	twoServers(d)
-	d.on("POST /api/flashback/password", 200, map[string]any{"enabled": true, "password": "bfp_new", "settings_file": fx.setting})
+	d.on("POST /api/flashback/password", 200, map[string]any{"enabled": true, "password": pwNew3440, "settings_file": fx.setting})
 	var out bytes.Buffer
 	if err := runPortNewPassword(context.Background(), c, &out); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("port new-password printed:\n%s", out.String())
-	inOrderText(t, out.String(), "New password (shown only now, keep it): bfp_new", "port connect reads it by itself, and a copy for a client run by hand is in "+fx.kept()+". Connect with no password to type:", "bintrail-console port connect <server name>")
-	if data, _ := os.ReadFile(fx.kept()); !strings.Contains(string(data), "password=bfp_new\n") {
+	inOrderText(t, out.String(), "New password (shown only now, keep it): "+pwNew3440, "port connect reads it by itself, and a copy for a client run by hand is in "+fx.kept()+". Connect with no password to type:", "bintrail-console port connect <server name>")
+	if data, _ := os.ReadFile(fx.kept()); !strings.Contains(string(data), "password="+pwNew3440+"\n") {
 		t.Errorf("file:\n%s", data)
 	}
 
 	// PostgreSQL servers: nothing about port connect, nothing kept.
 	pg := newPortFixture(t)
-	pg.writeSetting(t, "127.0.0.1:3309", "bfp_new")
+	pg.writeSetting(t, "127.0.0.1:3309", pwNew3440)
 	c.accessFile = pg.access
 	d.on("GET /api/servers", 200, map[string]any{"servers": []map[string]any{{"id": "p1", "name": "pg1", "has_source": true, "flavor": "postgres"}}})
-	d.on("POST /api/flashback/password", 200, map[string]any{"enabled": true, "password": "bfp_new", "settings_file": pg.setting})
+	d.on("POST /api/flashback/password", 200, map[string]any{"enabled": true, "password": pwNew3440, "settings_file": pg.setting})
 	out.Reset()
 	if err := runPortNewPassword(context.Background(), c, &out); err != nil {
 		t.Fatal(err)
