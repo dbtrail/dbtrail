@@ -35,7 +35,7 @@ writes to your source.
 | **A replica identity that holds the primary key** | **Yes** | True of every table left at PostgreSQL's default. A table set to `REPLICA IDENTITY USING INDEX` on an index that leaves a primary-key column out is not captured: `doctor` fails on it with the statement to run, and a server is not added or started until it is fixed. A capture that is already running skips that table while the other tables go on. |
 | **Primary keys that are not `DEFERRABLE`** | **Yes** | The copy is kept by key, and a deferrable key lets two rows share one inside a transaction. `doctor` fails on a table with one (a server is not added or started with it). Capture itself never refuses to start over one: when it starts and each time PostgreSQL describes a table, it skips that table and captures the others. `server add` and the web interface's Start run `doctor` first, which is why they wait for the key to be fixed. See [the limit](#3-set-replica-identity-full-on-every-captured-table). |
 | **A `PUBLICATION`** covering those tables | **Yes — you create it** | bintrail-pg validates it exists and covers your tables; it does **not** create it. |
-| **A replication slot** | No — created for you | bintrail-pg creates the logical slot on first run and reuses it on restart. To keep it through a failover, see [below](#keeping-the-slot-through-a-failover). |
+| **A replication slot** | No, created for you | bintrail-pg creates the logical slot on first run and reuses it on restart. To keep it through a failover, see [below](#keeping-the-slot-through-a-failover). |
 | `max_replication_slots` ≥ 1, `max_wal_senders` ≥ 1 | Yes | Defaults (10) are usually fine. A slot consumes one of each. |
 | **`max_slot_wal_keep_size`** set (not `-1`) | **Strongly recommended** | The production safety valve (PG 13+). Left unlimited (`-1`, the default), a stalled slot pins WAL until the source disk fills — an outage. Set a bound (e.g. `'10GB'`); `bintrail-pg doctor` WARNs while it's unlimited. See [the slot section](#5-the-replication-slot--created-for-you). |
 
@@ -760,8 +760,9 @@ PostgreSQL hold back each change until those standbys have it. Without it,
 capture can have saved a position the promoted standby never reached, and
 PostgreSQL 17 and 18 then skip the changes the new primary makes up to that
 position, with no error (measured on 17.12 and 18.7). Losing the slot is at least
-recorded. The same can happen if you clear the setting later, or promote a
-standby that is not in it.
+recorded. The same can happen if you clear the setting later, promote a standby
+that is not in it, or made the slot by hand with `failover` on a server that does
+not have the setting: turn it off with `ALTER_REPLICATION_SLOT` (below).
 
 **Check that it is ready** on the standby: `synced` is `t` and `temporary` is
 `f`. A temporary copy is dropped at the promotion. It stops being temporary once
@@ -773,7 +774,7 @@ SELECT slot_name, synced, temporary FROM pg_replication_slots WHERE slot_name = 
 
 **A slot you already have** is not changed or created again. To change it, stop
 capture (the statement waits while the slot is in use) and run this on the
-primary; the slot keeps its position:
+primary; the slot keeps its position (`FAILOVER false` turns it off):
 
 ```bash
 psql "host=... user=dbtrail dbname=shop replication=database" -c "ALTER_REPLICATION_SLOT bintrail_shop (FAILOVER true)"
