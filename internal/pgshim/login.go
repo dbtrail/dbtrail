@@ -64,6 +64,14 @@ type Binding struct {
 	// sandbox's typed errors are sent by kind (freeError); anything else must
 	// already be text the client can be shown.
 	Run func(ctx context.Context, statement string, opts RunOptions) (sqlsandbox.Result, error)
+	// Place, when set, is where the port waits before it runs a client's
+	// statement on the copy: its turn, and memory for it (#3446). It comes
+	// before Run and outside the share of the client's time a run may be
+	// given (writtenOrderContext), so a wait teaches nothing about how the
+	// statement runs, and what it gives is kept over a second run of the
+	// statement. run is the context to run in; release gives back what was
+	// taken. An error is a statement that was not run. nil: Run waits itself.
+	Place func(ctx context.Context, opts RunOptions) (run context.Context, release func(), err error)
 	// Actor is who the audit trail says read the rows.
 	Actor string
 	// Schema is where unqualified names resolve, for the audit record.
@@ -285,6 +293,8 @@ type RunOptions struct {
 	// when there is none: the host then refuses it, before running it, with
 	// a *NoMemoryError. Without it, the statement runs once its wait is over.
 	MemoryWait, MemoryToSource bool
+	// Placed: Binding.Place was asked, and the statement has its place.
+	Placed bool
 }
 
 // TrimmedUnknown, among RunOptions.Trimmed, says which columns a statement
@@ -562,12 +572,22 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// slow in the copy's join order is tried in the order written
 		// (writtenorder_slow.go).
 		var release func()
-		res, release, err = s.runRemembering(ctx, qstr, s.asPostgresTypes(text), opts, want)
-		ran = copyRan(err)
-		defer release()
+		run, leave := ctx, func() {}
+		if s.bound.Place != nil {
+			run, leave, err = s.bound.Place(ctx, opts)
+			opts.Placed = err == nil
+		}
+		if err == nil {
+			func() {
+				defer leave()
+				res, release, err = s.runRemembering(run, qstr, s.asPostgresTypes(text), opts, want)
+			}()
+			ran = copyRan(err)
+			defer release()
+		}
 		var noMemory *NoMemoryError
 		if errors.As(err, &noMemory) {
-			logEveryMinute(s.logger, ReasonCopyNoMemory, "pgshim: a report went to the source: the machine had no memory available for it beside the reports running on the copy (said once a minute)", "waited", noMemory.Waited.String())
+			logEveryMinute(s.logger, ReasonCopyNoMemory, "pgshim: a report is to be answered by the source: the machine had no memory available for it beside the reports running on the copy (said once a minute)", "waited", noMemory.Waited.String())
 		}
 		var changed *sqlsandbox.MayHaveChangedError
 		if (opts.NeedTails || opts.NoOlderTails) && errors.As(err, &changed) {

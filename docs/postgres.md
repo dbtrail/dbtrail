@@ -3148,7 +3148,8 @@ is charged all it may take (the SQL memory and 256 MiB), what the workers
 already hold is counted as theirs, and 512 MiB is left over. When they all
 fit, it starts. When they do not, it waits up to 5 seconds for room, in the
 order reports came, and then **your PostgreSQL answers it**, counted as
-`copy_no_memory` in `/status`. The client gets its answer either way.
+`copy_no_memory` in `/status`. The client gets its answer from one or the other, unless your
+PostgreSQL cannot be reached by then: that is the error it gets.
 
 - **One report always runs**: with none running, the next starts whatever
   memory there is, so a small machine goes on answering from the copy. What
@@ -3162,13 +3163,17 @@ order reports came, and then **your PostgreSQL answers it**, counted as
   that cannot be reached) waits the same time and then runs on the copy.
 - **Waiting for a worker is still another thing**: a busy copy refuses with
   `53000` and sends nothing to the source.
-- A client that cancels or leaves while it waits gives back its turn at once.
-  Nothing of the copy is held while it waits, and the
-  wait does not run on the statement's own time cap.
+- A report that waits holds nothing of the copy, its turn included: others
+  take turns meanwhile, and `--max-wait` does not run for it. Reports that
+  wait do so side by side, not one after another. Time with every worker taken
+  does not count: what is missing then is a worker. The wait counts in the
+  client's `statement_timeout` and in the 300 seconds a statement may take; one
+  that can go to your PostgreSQL waits at most half of what is left of its
+  `statement_timeout`, so your PostgreSQL has the rest.
 - What the machine has is `MemAvailable`, or what is left under a memory
   ceiling of the service (a container's limit, `MemoryMax=`) when that is
   less, page cache not counted as used. Where it cannot be read (not Linux) a
-  report starts as it always did, and the log says so once.
+  report starts as it always did, and the log says so (once a minute).
 - It sees what another router on the machine holds, not what it is about to
   take: two that start a report at the same instant can be one report over.
   Nor does it see memory taken after a report started.
@@ -3180,7 +3185,7 @@ The MySQL router does not do any of this.
 `/status` says it in `copy_memory`: `wait_ms`, `statement_bytes` and
 `reserve_bytes` (the charge and what is left over), `running_now` and
 `waiting_now`, and since the router started: `admitted` (let in), `waited`
-(found no room on arriving, whatever they ended as), `no_memory` (handed to
+(did not get in at once, whatever they ended as), `no_memory` (handed to
 their source), `ran_without_source` (no source to go to, so they ran) and
 `memory_unreadable` (times the memory could not be read). Absent when it is
 off.
@@ -3348,7 +3353,7 @@ The reasons, with the MySQL port's names where they mean the same:
 | source | `capture_state_stale` | capture has not saved its state for more than a minute while the source wrote past the last position it saved, so its record of the changes it dropped is not current and any table of the copy may miss changes, heavy statements included. Where the statement cannot go to the source (a server that hides tables, `source_unreachable`, `capture_gate`, `SUMMARIZE`) the copy answers it with a notice (see [When capture stops saving its state](#when-capture-stops-saving-its-state)) |
 | source | `copy_shape_differs` | a table whose columns on the source are not the ones its snapshot recorded (an `ALTER TABLE` since, which PostgreSQL does not announce to capture), heavy statements included. On a server that hides tables or columns the statement is refused instead, and counted as `refused` under this reason |
 | source | `join_too_big` | the copy's plan of it has a join estimated far larger than its inputs (from the source's `n_distinct`), in the copy's own join order and in the order written: the copy did not run it |
-| source | `copy_no_memory` | the machine had no memory available to run it on the copy beside the reports running there, and none came free in the 5 seconds it waited ([how](#a-report-without-memory-to-run)). Its next run is tried on the copy again |
+| source | `copy_no_memory` | the machine had no memory available to run it on the copy beside the reports running there, and none came free in the time it waits for it, 5 seconds unless set ([how](#a-report-without-memory-to-run)). Its next run is tried on the copy again |
 | refused | `read_only` | not a read |
 | refused | `copy_queue_full` | for the copy, whose workers were all taken and the line for one full: refused with `53000`, not sent to the source; run it again |
 | refused | `copy_wait_timeout` | for the copy, it waited for a worker as long as `--max-wait` lets it: refused with `53000`, not sent to the source; run it again |

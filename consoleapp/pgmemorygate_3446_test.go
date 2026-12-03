@@ -1,14 +1,19 @@
 package consoleapp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"go/parser"
 	"go/token"
+	"io"
+	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +22,6 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/pgshim"
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
-	"github.com/dbtrail/dbtrail/internal/stmtclock"
 )
 
 const testMiB = uint64(1) << 20
@@ -106,9 +110,17 @@ func TestPGMemoryFits_3446(t *testing.T) {
 		{"plenty", 1 << 40, 0, 15, true},
 		{"numbers that wrap", ^uint64(0), 1, 3, true},
 	} {
-		if got := pgMemoryFits(pgMemoryNow{tc.available, tc.workers}, tc.running, per, res); got != tc.want {
+		if got := pgMemoryFits(pgMemoryNow{tc.available, []uint64{tc.workers}}, tc.running, per, res); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	// Past its charge, what a worker holds is nobody else's room.
+	if pgMemoryFits(pgMemoryNow{2716 * testMiB, []uint64{4000 * testMiB}}, 1, per, res) {
+		t.Error("a worker over its charge gave another report room")
+	}
+	// A worker kept warm, with no statement, gives nothing back.
+	if pgMemoryFits(pgMemoryNow{2716 * testMiB, []uint64{2304 * testMiB, 200 * testMiB}}, 1, per, res) {
+		t.Error("a warm worker's memory was counted as a running statement's")
 	}
 	if pgMemoryFits(pgMemoryNow{Available: 1 << 40}, -1, per, res) {
 		t.Error("a negative count fits")
@@ -163,7 +175,7 @@ func TestPGReadMemory_3446(t *testing.T) {
 			"proc/14/status": "Name:\tgrandchild\nPPid:\t422\nRssAnon:\t 900000 kB\n",
 			"proc/15/cwd":    "gone",
 			"proc/self/x":    "",
-		}), pgMemoryNow{Available: 8 << 30, Workers: 1024 << 10}, false},
+		}), pgMemoryNow{Available: 8 << 30, Workers: []uint64{1000 << 10, 24 << 10, 0}}, false},
 		{"cgroup v2 without a ceiling", cg(map[string]string{"proc/self/cgroup": "0::/a.service/daemon\n", "sys/fs/cgroup/a.service/memory.max": "max\n"}), pgMemoryNow{Available: 8 << 30}, false},
 		{"a ceiling on a parent, its page cache not counted as use", cg(map[string]string{"proc/self/cgroup": "0::/a.service/daemon\n",
 			"sys/fs/cgroup/a.service/memory.max": "4294967296\n", "sys/fs/cgroup/a.service/memory.current": "3221225472\n",
@@ -177,12 +189,17 @@ func TestPGReadMemory_3446(t *testing.T) {
 		{"cgroup v1", cg(map[string]string{"proc/self/cgroup": "5:cpu,memory:/x\n4:pids:/x\n",
 			"sys/fs/cgroup/memory/x/memory.limit_in_bytes": "2147483648\n", "sys/fs/cgroup/memory/x/memory.usage_in_bytes": "1073741824\n",
 			"sys/fs/cgroup/memory/x/memory.stat": "inactive_file 7\ntotal_inactive_file 536870912\n"}), pgMemoryNow{Available: 1536 << 20}, false},
+			{"active page cache is not use either", cg(map[string]string{"proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.max": "4294967296\n",
+			"sys/fs/cgroup/memory.current": "3221225472\n", "sys/fs/cgroup/memory.stat": "active_file 1073741824\n"}), pgMemoryNow{Available: 2 << 30}, false},
 		{"cgroup v1 without a limit", cg(map[string]string{"proc/self/cgroup": "5:memory:/x\n",
 			"sys/fs/cgroup/memory/x/memory.limit_in_bytes": "9223372036854771712\n"}), pgMemoryNow{Available: 8 << 30}, false},
+		{"a ceiling that is not a number", cg(map[string]string{"proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.max": "lots\n"}), pgMemoryNow{}, true},
+		{"an empty ceiling", cg(map[string]string{"proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.max": ""}), pgMemoryNow{}, true},
+		{"a ceiling that cannot be read", cg(map[string]string{"proc/self/cgroup": "0::/a\n", "sys/fs/cgroup/a/memory.max/x": ""}), pgMemoryNow{}, true},
 		{"an unreadable cgroup line", cg(map[string]string{"proc/self/cgroup": "what\n\n"}), pgMemoryNow{Available: 8 << 30}, false},
 	} {
 		got, err := pgReadMemory(layOut(t, tc.files), 42)
-		if (err != nil) != tc.bad || got != tc.want {
+		if (err != nil) != tc.bad || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %+v, %v; want %+v, an error %v", tc.name, got, err, tc.want, tc.bad)
 		}
 	}
@@ -200,7 +217,7 @@ type testGate struct {
 func newTestGate(wait time.Duration, available uint64) *testGate {
 	g := &testGate{}
 	g.mem.Store(&pgMemoryNow{Available: available})
-	g.pgMemoryGate = newPGMemoryGate(wait, "2048MiB", func() int { return int(g.running.Load()) })
+	g.pgMemoryGate = newPGMemoryGate(wait, "2048MiB", func() int { return int(g.running.Load()) }, func() int { return 9 })
 	g.recheck = 5 * time.Millisecond
 	g.read = func() (pgMemoryNow, error) {
 		g.reads.Add(1)
@@ -210,6 +227,14 @@ func newTestGate(wait time.Duration, available uint64) *testGate {
 		return *g.mem.Load(), nil
 	}
 	return g
+}
+
+// enter is what pgCopyLanes.place does with a gate, every turn free.
+func (g *testGate) enter(ctx context.Context, opts pgshim.RunOptions) (func(), error) {
+	if r, in := g.pgMemoryGate.enter(opts); in {
+		return r, nil
+	}
+	return g.await(ctx, opts, func() bool { return true })
 }
 
 var reportRun = pgshim.RunOptions{MemoryWait: true, MemoryToSource: true}
@@ -229,18 +254,18 @@ func gateEnter(t *testing.T, g *testGate, opts pgshim.RunOptions) func() {
 }
 
 func TestPGMemoryGate_numbersAndOff_3446(t *testing.T) {
-	g := newPGMemoryGate(5*time.Second, "2048MiB", func() int { return 0 })
+	g := newPGMemoryGate(5*time.Second, "2048MiB", func() int { return 0 }, func() int { return 9 })
 	if d := g.doc(); d.StatementBytes != 2304*testMiB || d.ReserveBytes != 512*testMiB || d.WaitMS != 5000 {
 		t.Errorf("%+v", d)
 	}
-	for name, off := range map[string]*pgMemoryGate{"off": newPGMemoryGate(0, "2048MiB", nil), "no memory": newPGMemoryGate(time.Second, "", nil),
-		"not a size": newPGMemoryGate(time.Second, "lots", nil)} {
+	for name, off := range map[string]*pgMemoryGate{"off": newPGMemoryGate(0, "2048MiB", nil, nil), "no memory": newPGMemoryGate(time.Second, "", nil, nil),
+		"not a size": newPGMemoryGate(time.Second, "lots", nil, nil)} {
 		if off != nil || off.doc() != nil {
 			t.Errorf("%s: a gate", name)
 		}
-		r, err := off.enter(context.Background(), reportRun)
-		if err != nil {
-			t.Errorf("%s: %v", name, err)
+		r, in := off.enter(reportRun)
+		if !in {
+			t.Errorf("%s: held", name)
 		}
 		r()
 	}
@@ -349,6 +374,15 @@ func TestPGMemoryGate_shortStatementsCount_3446(t *testing.T) {
 	}
 	g.running.Store(1)
 	gateEnter(t, g, reportRun)()
+	// One that passed here and has no worker of the runner yet.
+	short := gateEnter(t, g, pgshim.RunOptions{FastLane: true})
+	if _, err := g.enter(context.Background(), reportRun); err == nil {
+		t.Error("a report got in beside a report and a short statement, with room for two")
+	}
+	// Never more than the copy runs at once, however many short ones queue.
+	g.most = func() int { return 2 }
+	gateEnter(t, g, reportRun)()
+	short()
 }
 
 func TestPGMemoryGate_notHeld_3446(t *testing.T) {
@@ -408,14 +442,14 @@ func TestPGMemoryGate_cancelled_3446(t *testing.T) {
 	if e := <-leaves; !errors.Is(e.err, context.Canceled) || e.release != nil {
 		t.Errorf("%+v", e)
 	}
-	if d := g.doc(); d.WaitingNow != 1 || d.RunningNow != 1 || d.NoMemory != 0 {
+	if d := g.doc(); d.WaitingNow != 1 || d.RunningNow != 1 || d.NoMemory != 0 || d.Waited != 2 {
 		t.Errorf("%+v", d)
 	}
 	first()
 	laneGotIn(t, "the one behind", behind)()
 	done, end := context.WithCancel(context.Background())
 	end()
-	if _, err := g.enter(done, reportRun); !errors.Is(err, context.Canceled) {
+	if _, err := g.await(done, reportRun, func() bool { return true }); !errors.Is(err, context.Canceled) {
 		t.Errorf("a client already gone: %v", err)
 	}
 	if d := g.doc(); d.RunningNow != 0 || d.WaitingNow != 0 {
@@ -447,20 +481,28 @@ func TestPGMemoryGate_crossing_3446(t *testing.T) {
 	}
 }
 
-// The wait does not run on the statement's own clock.
-func TestPGMemoryGate_waitIsNotTheStatementRunning_3446(t *testing.T) {
+// The wait is the client's time: one that can go to its source leaves it half,
+// one that cannot waits until its time is over.
+func TestPGMemoryGate_clientsTime_3446(t *testing.T) {
 	g := newTestGate(time.Minute, 0)
-	first := gateEnter(t, g, reportRun)
-	var group stmtclock.Group
-	ctx, stop := group.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer gateEnter(t, g, reportRun)()
+	ctx, stop := context.WithTimeout(context.Background(), 600*time.Millisecond)
 	defer stop()
-	ch := gateAsync(ctx, g, reportRun)
-	laneWaitFor(t, "it to wait", func() bool { return g.doc().WaitingNow == 1 })
-	time.Sleep(150 * time.Millisecond)
-	first()
-	defer laneGotIn(t, "a statement whose clock was held", ch)()
-	if err := ctx.Err(); err != nil {
-		t.Errorf("the statement's clock ran while it waited: %v", err)
+	at, _ := ctx.Deadline()
+	client := sqlsandbox.WithClientDeadline(ctx, at)
+	_, err := g.enter(client, reportRun)
+	var none *pgshim.NoMemoryError
+	if !errors.As(err, &none) || time.Until(at) < 150*time.Millisecond {
+		t.Errorf("%v with %v left, want NoMemoryError with half of its time left", err, time.Until(at))
+	}
+	if _, err := g.enter(client, pgshim.RunOptions{MemoryWait: true}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("no source to keep time for: %v", err)
+	}
+	if _, err := g.enter(sqlsandbox.WithClientDeadline(context.Background(), time.Now().Add(-time.Second)), reportRun); !errors.As(err, &none) {
+		t.Errorf("its time over: %v", err)
+	}
+	if d := g.doc(); d.Waited != 3 || d.NoMemory != 2 || d.RunningNow != 1 || d.WaitingNow != 0 {
+		t.Errorf("%+v", d)
 	}
 }
 
@@ -544,5 +586,252 @@ func TestPGMemoryGate_inOrder_3446(t *testing.T) {
 		t.Error("the second got in with no room left")
 	}
 	g.leave(second)
-	g.releaser()()
+	g.releaser(&g.held)()
+}
+
+// A connection whose copy was refused as unavailable does not wait for a
+// turn; its report still waits for memory.
+func TestPGConnLane_unavailableWaitsForMemory_3446(t *testing.T) {
+	l := newTestLanes(2, sqlsandbox.NoMaxWait, 16)
+	g := newTestGate(40*time.Millisecond, 0)
+	l.memory = g.pgMemoryGate
+	defer gateEnter(t, g, reportRun)()
+	c := &pgConnLane{lanes: l.pgCopyLanes}
+	c.unavailable.Store(true)
+	var none *pgshim.NoMemoryError
+	if _, err := c.run(context.Background(), reportRun, func(context.Context) (sqlsandbox.Result, error) {
+		t.Error("run with no memory")
+		return sqlsandbox.Result{}, nil
+	}); !errors.As(err, &none) {
+		t.Errorf("%v", err)
+	}
+	// One with its place takes no other.
+	placed := reportRun
+	placed.Placed = true
+	ran := false
+	if _, err := c.run(context.Background(), placed, func(context.Context) (sqlsandbox.Result, error) { ran = true; return sqlsandbox.Result{}, nil }); err != nil || !ran || g.doc().Admitted != 1 {
+		t.Errorf("placed: ran %v, %v, %+v", ran, err, g.doc())
+	}
+	if c.unavailable.Load() {
+		t.Error("an answer did not clear it")
+	}
+}
+
+// Only a report's end, or a move of the line, wakes those that wait: the
+// clock here never does.
+func TestPGMemoryGate_woken_3446(t *testing.T) {
+	g := newTestGate(time.Hour, 0)
+	g.recheck = time.Hour
+	first := gateEnter(t, g, reportRun)
+	ctx, cancel := context.WithCancel(context.Background())
+	a := gateAsync(ctx, g, reportRun)
+	laneWaitFor(t, "a", func() bool { return g.doc().WaitingNow == 1 })
+	b := gateAsync(context.Background(), g, reportRun)
+	laneWaitFor(t, "b", func() bool { return g.doc().WaitingNow == 2 })
+	time.Sleep(20 * time.Millisecond)
+	// Room comes, and the head leaves: the next one looks because the line
+	// moved, not because anything ended.
+	g.mem.Store(&pgMemoryNow{Available: 1 << 40})
+	cancel()
+	if e := <-a; !errors.Is(e.err, context.Canceled) {
+		t.Errorf("%v", e.err)
+	}
+	laneGotIn(t, "the next in line, the first one gone", b)()
+	g.mem.Store(&pgMemoryNow{})
+	c := gateAsync(context.Background(), g, reportRun)
+	laneWaitFor(t, "c", func() bool { return g.doc().WaitingNow == 1 })
+	time.Sleep(20 * time.Millisecond)
+	first()
+	laneGotIn(t, "the one that waited, the last report ended", c)()
+}
+
+// A newcomer does not pass those that wait, nor with no report in.
+func TestPGMemoryGate_noOvertaking_3446(t *testing.T) {
+	g := newTestGate(time.Hour, 1<<40)
+	g.line = []*pgMemoryWaiter{{}}
+	if _, in := g.pgMemoryGate.enter(reportRun); in {
+		t.Error("a newcomer got in ahead of one in line")
+	}
+	if d := g.doc(); d.WaitingNow != 1 || d.Admitted != 0 {
+		t.Errorf("%+v", d)
+	}
+}
+
+// goneCtx is a client that left, and whose end nothing announced yet.
+type goneCtx struct {
+	context.Context
+	gone atomic.Bool
+}
+
+func (c *goneCtx) Err() error {
+	if c.gone.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestPGMemoryGate_leftMeanwhile_3446(t *testing.T) {
+	// Let in as it left.
+	g := newTestGate(time.Hour, 1<<40)
+	first := gateEnter(t, g, reportRun)
+	c := &goneCtx{Context: context.Background()}
+	g.read = func() (pgMemoryNow, error) { c.gone.Store(true); return pgMemoryNow{Available: 1 << 40}, nil }
+	if _, err := g.await(c, reportRun, func() bool { return true }); !errors.Is(err, context.Canceled) {
+		t.Errorf("let in as it left: %v", err)
+	}
+	if d := g.doc(); d.RunningNow != 1 {
+		t.Errorf("it keeps its place: %+v", d)
+	}
+	// Its wait over as it left: not sent to its source, not run.
+	g.wait, g.recheck = 20*time.Millisecond, 5*time.Millisecond
+	c = &goneCtx{Context: context.Background()}
+	reads := 0
+	g.read = func() (pgMemoryNow, error) {
+		if reads++; reads == 2 {
+			c.gone.Store(true)
+		}
+		return pgMemoryNow{}, nil
+	}
+	if _, err := g.await(c, reportRun, func() bool { return true }); !errors.Is(err, context.Canceled) {
+		t.Errorf("its wait over as it left: %v", err)
+	}
+	if d := g.doc(); d.RunningNow != 1 || d.WaitingNow != 0 || d.NoMemory != 0 {
+		t.Errorf("%+v", d)
+	}
+	first()
+}
+
+// Many that find no memory wait together, not one after another, hold no
+// turn, and make the copy busy for nobody (a max-wait shorter than the
+// memory's, a line shorter than them).
+func TestPGCopyLanes_memoryWaitsTogether_3446(t *testing.T) {
+	const wait = 400 * time.Millisecond
+	l := newTestLanes(5, 100*time.Millisecond, 2)
+	g := newTestGate(wait, 0)
+	l.memory = g.pgMemoryGate
+	first, err := l.place(context.Background(), reportRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	errs := make(chan error, 30)
+	for range 30 {
+		go func() {
+			_, err := l.place(context.Background(), reportRun)
+			errs <- err
+		}()
+		time.Sleep(time.Millisecond)
+	}
+	laneWaitFor(t, "thirty to wait", func() bool { return g.doc().WaitingNow == 30 })
+	if n := l.numbers(); n.LongAdmitted != 1 || n.LongWaiting != 0 {
+		t.Errorf("those that wait for memory hold turns: %+v", n)
+	}
+	// A long statement that does not wait for memory takes a turn at once.
+	other, err := l.place(context.Background(), longRun)
+	if err != nil {
+		t.Errorf("another long statement: %v", err)
+	} else {
+		other()
+	}
+	for range 30 {
+		var none *pgshim.NoMemoryError
+		if err := <-errs; !errors.As(err, &none) {
+			t.Errorf("%v, want NoMemoryError", err)
+		}
+	}
+	if took := time.Since(start); took > 2*wait {
+		t.Errorf("the last one waited %v, the wait is %v", took, wait)
+	}
+	first()
+	if d, n := g.doc(), l.numbers(); d.NoMemory != 30 || d.Waited != 30 || d.RunningNow != 0 || n.LongAdmitted != 0 || n.RefusedQueueFull+n.RefusedWaitTimeout != 0 {
+		t.Errorf("%+v %+v", d, n)
+	}
+}
+
+// Time with every turn taken is not time without memory: such a report goes
+// on waiting, and gets in when one ends.
+func TestPGMemoryGate_turnsTakenDoNotCount_3446(t *testing.T) {
+	g := newTestGate(40*time.Millisecond, 0)
+	first := gateEnter(t, g, reportRun)
+	ch := make(chan laneEntered, 1)
+	go func() {
+		r, err := g.await(context.Background(), reportRun, func() bool { return false })
+		ch <- laneEntered{r, err}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	laneNotYet(t, "a report with every turn taken", ch)
+	first()
+	laneGotIn(t, "it, once one ended", ch)()
+	l := newTestLanes(2, sqlsandbox.NoMaxWait, 9)
+	if !l.turnFree() {
+		t.Error("no turn free with none taken")
+	}
+	r := laneEnter(t, l.pgCopyLanes, longRun)
+	if l.turnFree() {
+		t.Error("a turn free with the only one taken")
+	}
+	r()
+}
+
+// The log says the memory cannot be read once a minute.
+func TestPGMemoryGate_unreadableIsSaidOnceAMinute_3446(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+	g := newTestGate(time.Minute, 0)
+	g.bad.Store(true)
+	for range 4 {
+		defer gateEnter(t, g, reportRun)()
+	}
+	if n := strings.Count(buf.String(), "could not be read"); n != 1 {
+		t.Errorf("said %d times: %s", n, buf.String())
+	}
+	g.mu.Lock()
+	g.unreadSaid = time.Now().Add(-2 * time.Minute)
+	g.mu.Unlock()
+	defer gateEnter(t, g, reportRun)()
+	if n := strings.Count(buf.String(), "could not be read"); n != 2 {
+		t.Errorf("a minute later, said %d times", n)
+	}
+}
+
+// The router as it starts in production: the gate is on, with the settings'
+// wait and the SQL memory's charge, and off when it is turned off.
+func TestPGRouter_startsWithTheMemoryGate_3446(t *testing.T) {
+	for wait, want := range map[string]string{"7s": `"copy_memory":{"wait_ms":7000,"statement_bytes":1342177280,`, "off": ""} {
+		t.Run(wait, func(t *testing.T) {
+			clearPGRouterEnv(t)
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("BINTRAIL_STATUS_LOG_INTERVAL", "off")
+			t.Setenv(pgMemoryWaitEnv, wait)
+			status := freeAddr(t)
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			cmd := pgRouterTestCmd(t, "--listen", freeAddr(t), "--status-addr", status, "--servers-file", filepath.Join(dir, "servers.yaml"), "--sql-memory", "1GB")
+			cmd.SetContext(ctx)
+			ended := make(chan error, 1)
+			go func() { ended <- runPGRouter(cmd, nil) }()
+			var body string
+			laneWaitFor(t, "the router's status", func() bool {
+				res, err := http.Get("http://" + status + routerStatusPath)
+				if err != nil {
+					return false
+				}
+				defer res.Body.Close()
+				b, _ := io.ReadAll(res.Body)
+				body = string(b)
+				return strings.Contains(body, `"copy_lanes"`)
+			})
+			compact := strings.Join(strings.Fields(body), "")
+			if want == "" && strings.Contains(compact, "copy_memory") || !strings.Contains(compact, want) {
+				t.Errorf("%s", body)
+			}
+			stop()
+			if err := <-ended; err != nil {
+				t.Errorf("%v", err)
+			}
+		})
+	}
 }

@@ -1,9 +1,12 @@
 package pgshim
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -131,5 +134,105 @@ func TestNoMemory_theSourceAnswersForTheMoment_3446(t *testing.T) {
 		if got, msg := run(); got.reason == ReasonCopyNoMemory || got.code != "" {
 			t.Errorf("%s, memory again: %+v (%s)", name, got, msg)
 		}
+	}
+}
+
+// Place comes before the run and outside the half of the client's time a run
+// in the order written gets: one that waits out the client's time, or finds
+// no memory, taught nothing, and the second run of a statement takes no other
+// place.
+func TestPlace_teachesNothing_3446(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	src := startFakeSource(t, joinPlans)
+	l := &costLogin{src: src, cost: &CostPolicy{}, orders: &WrittenOrders{}, retried: true}
+	var mu sync.Mutex
+	places, left := 0, 0
+	var placeErr error
+	l.place = func(ctx context.Context, opts RunOptions) (context.Context, func(), error) {
+		mu.Lock()
+		defer mu.Unlock()
+		places++
+		if opts.Placed || opts.KeepJoinOrder {
+			t.Error("placed twice, or inside a run")
+		}
+		if _, ok := ctx.Deadline(); ok {
+			t.Error("the wait is bounded by a share of the client's time")
+		}
+		if placeErr != nil {
+			return nil, nil, placeErr
+		}
+		return ctx, func() { mu.Lock(); left++; mu.Unlock() }, nil
+	}
+	c := costPortConn(t, ctx, l)
+	if _, err := c.Exec(ctx, "SET statement_timeout = '8s'").ReadAll(); err != nil {
+		t.Fatal(err)
+	}
+	const join = bigJoin
+	// Taught by its retry, then remembered.
+	costSimple(ctx, c, l, join)
+	costSimple(ctx, c, l, join)
+	if n := l.last(); n.WrittenOrder != WrittenOrderRemembered {
+		t.Fatalf("not remembered: %+v", n)
+	}
+	mu.Lock()
+	if places != 2 || left != 2 {
+		t.Errorf("%d places, %d given back, want 2", places, left)
+	}
+	placeErr = &NoMemoryError{Waited: time.Second}
+	mu.Unlock()
+	runs := l.runs.Load()
+	if got := costSimple(ctx, c, l, join); got != (costOutcome{"42", "", RouteSource, ReasonCopyNoMemory}) {
+		t.Errorf("no memory: %+v", got)
+	}
+	if n := l.last(); n.WrittenOrder != "" || l.runs.Load() != runs {
+		t.Errorf("no memory: %+v, %d runs more", n, l.runs.Load()-runs)
+	}
+}
+
+// A run that fails in the order written runs again in the copy's own order
+// in the same place.
+func TestPlace_keptOverTheSecondRun_3446(t *testing.T) {
+	clock := &lockedClock{at: time.Now()}
+	s, c := slowSession(true, clock)
+	run := func(q string) {
+		opts := s.runOptions()
+		opts.Placed = true
+		_, release, _ := s.runRemembering(context.Background(), q, q, opts, "")
+		release()
+	}
+	run(slowStmt("t", "own=31 wr=oom", 1))
+	c.took()
+	run(slowStmt("t", "own=31 wr=oom", 2))
+	n, last, _ := c.took()
+	if n != 2 || !last.Placed {
+		t.Errorf("%d runs, the last placed %v; want 2 in the same place", n, last.Placed)
+	}
+	// A trial that found no memory is none: it stays, and no order is kept.
+	run(slowStmt("u", "own=31 wr=6", 1))
+	if _, ok := s.bound.WrittenOrders.trial(s.writtenOrderKey(slowStmt("u", "", 0))); !ok {
+		t.Error("no trial")
+	}
+}
+
+func TestNoMemory_isSaidOnceAMinute_3446(t *testing.T) {
+	var buf bytes.Buffer
+	loggedAt.mu.Lock()
+	delete(loggedAt.at, ReasonCopyNoMemory)
+	loggedAt.mu.Unlock()
+	s := routeSession(true)
+	s.logger = slog.New(slog.NewTextHandler(&buf, nil))
+	s.ctx = context.Background()
+	s.copyReason = ReasonAnswersTheSame
+	s.bound.Run = func(context.Context, string, RunOptions) (sqlsandbox.Result, error) {
+		return sqlsandbox.Result{}, &NoMemoryError{Waited: time.Second}
+	}
+	for range 3 {
+		if _, _, _, _, perr := s.runFree("SELECT sum(amount) FROM pgcmp_orders"); perr == nil || s.fallback != ReasonCopyNoMemory || s.takeCopyFailure() != nil {
+			t.Fatalf("%+v, to the source %q", perr, s.fallback)
+		}
+	}
+	if n := strings.Count(buf.String(), "no memory available"); n != 1 {
+		t.Errorf("said %d times: %s", n, buf.String())
 	}
 }

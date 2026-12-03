@@ -585,7 +585,7 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	// and the status document (pgrouter_fastlane.go).
 	lanes := newPGCopyLanes(runner)
 	if lanes != nil {
-		lanes.memory = newPGMemoryGate(st.MemoryWait, memory, runner.Running)
+		lanes.memory = newPGMemoryGate(st.MemoryWait, memory, runner.Running, runner.MaxInFlight)
 		fmt.Fprint(os.Stderr, pgMemoryGateLine(lanes.memory))
 	}
 	routes.lanes = lanes
@@ -1324,6 +1324,20 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			return pgshim.CopyNoWait, why
 		}
 		lane := &pgConnLane{lanes: lanes}
+		// The waits before a client's statement runs, and the port's cap on it,
+		// which counts them.
+		bound.Place = func(ctx context.Context, opts pgshim.RunOptions) (context.Context, func(), error) {
+			cancel := func() {}
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+			}
+			leave, err := lane.place(ctx, opts)
+			if err != nil {
+				cancel()
+				return nil, nil, err
+			}
+			return ctx, func() { leave(); cancel() }, nil
+		}
 		bound.Run = func(ctx context.Context, statement string, opts pgshim.RunOptions) (sqlsandbox.Result, error) {
 			if timeout > 0 {
 				var cancel context.CancelFunc

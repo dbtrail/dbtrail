@@ -59,7 +59,7 @@ func TestIntegrationPGRouterMemoryWait_3446(t *testing.T) {
 	})
 	const wait = 3 * time.Second
 	var available atomic.Uint64
-	gate := newPGMemoryGate(wait, "2048MiB", env.runner.Running)
+	gate := newPGMemoryGate(wait, "2048MiB", env.runner.Running, env.runner.MaxInFlight)
 	gate.read = func() (pgMemoryNow, error) { return pgMemoryNow{Available: available.Load()}, nil }
 	env.routes.lanes.memory = gate
 
@@ -135,7 +135,7 @@ func TestIntegrationPGRouterMemoryWait_3446(t *testing.T) {
 		t.Errorf("memory available: the copy did not answer (%v)", reasons())
 	}
 	// This machine's own memory, with a worker of this process running.
-	now, err := newPGMemoryGate(wait, "2048MiB", env.runner.Running).read()
+	now, err := newPGMemoryGate(wait, "2048MiB", env.runner.Running, env.runner.MaxInFlight).read()
 	if err != nil || now.Available == 0 || now.Workers == 0 {
 		t.Errorf("this machine: %+v, %v", now, err)
 	}
