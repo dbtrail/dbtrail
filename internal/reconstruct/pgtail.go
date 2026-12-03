@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -245,8 +246,10 @@ func (t *PGTail) unpackImage(key string, b []byte) (map[string]any, error) {
 // can once the rest is folded. Not a refusal.
 var ErrPGTailTxnOpen = errors.New("a transaction delivered a second time is not whole yet")
 
-// pgTxnBytes is what the record of a key's last transaction holds on the
-// heap, key and map slot included: Bytes counts it per key.
+// pgTxnBytes is what Bytes counts per key for the record of its last
+// transaction, key and map slot included. It is what a record in its long
+// form holds; the one most keys have holds less (pgTxnRecords), so a tail is
+// counted as no smaller than it is, and stops at the same number of keys.
 const pgTxnBytes = 300
 
 // NewPGTail starts an empty tail for schema.table. md is the footer of the
@@ -410,7 +413,7 @@ func (t *PGTail) dropThrough(anchor query.BinlogPos, afterID uint64) (int, error
 	}
 	for _, k := range drop {
 		delete(t.fold.Changes, k)
-		delete(t.fold.pgTxn, k)
+		t.fold.pgTxn.delete(k)
 		delete(t.fold.pgSrc, k)
 		delete(t.dirty, k)
 		delete(t.packed, k)
@@ -441,7 +444,7 @@ func (t *PGTail) Bytes() int64 {
 	if seen > 0 {
 		rows = max(1, sum/seen) * int64(len(t.fold.Changes))
 	}
-	return rows + int64(len(t.fold.pgTxn))*pgTxnBytes + int64(len(t.fold.pgSrc))*pgSrcBytes
+	return rows + int64(t.fold.pgTxn.len())*pgTxnBytes + int64(len(t.fold.pgSrc))*pgSrcBytes
 }
 
 // Dirty is how many keys changed since the last file was written.
@@ -493,14 +496,12 @@ func (t *PGTail) write(path string, keys []string) (rows int64, retErr error) {
 	// written can have one open (a key not changed since the last file was
 	// whole then). An error, not a refusal: the rest of the delivery closes
 	// it, and the keys stay changed for the next write.
-	open := make(map[string]pgKeyTxn, len(keys))
-	for _, k := range keys {
-		if rec, ok := t.fold.pgTxn[k]; ok {
-			open[k] = rec
+	if open := t.fold.pgTxn.openRepeats(); len(open) > 0 {
+		for _, k := range keys {
+			if _, is := slices.BinarySearch(open, k); is {
+				return 0, fmt.Errorf("%s.%s: %w", t.schema, t.table, ErrPGTailTxnOpen)
+			}
 		}
-	}
-	if err := pgTxnOpenRepeat(open, t.schema, t.table); err != nil {
-		return 0, fmt.Errorf("%s.%s: %w", t.schema, t.table, ErrPGTailTxnOpen)
 	}
 	if err := t.copyPending(keys); err != nil {
 		return 0, err

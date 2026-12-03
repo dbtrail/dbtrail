@@ -154,7 +154,7 @@ func (s *changeSpill) drain(changes map[string]*query.ResultRow) error {
 
 // drainTxn is drain with a PostgreSQL fold's per-key transaction records
 // (foldResult.pgTxn; nil for none), written beside each change.
-func (s *changeSpill) drainTxn(changes map[string]*query.ResultRow, txn map[string]pgKeyTxn) error {
+func (s *changeSpill) drainTxn(changes map[string]*query.ResultRow, txn *pgTxnRecords) error {
 	for pk, ev := range changes {
 		b := spillBucket(pk)
 		if s.encs[b] == nil {
@@ -167,7 +167,7 @@ func (s *changeSpill) drainTxn(changes map[string]*query.ResultRow, txn map[stri
 			s.encs[b] = gob.NewEncoder(s.bufs[b])
 			s.written[b] = true
 		}
-		if err := s.encs[b].Encode(spillRecord{PK: pk, Type: ev.EventType, ID: ev.EventID, After: ev.RowAfter, File: ev.BinlogFile, Pos: ev.StartPos, Txn: txn[pk]}); err != nil {
+		if err := s.encs[b].Encode(spillRecord{PK: pk, Type: ev.EventType, ID: ev.EventID, After: ev.RowAfter, File: ev.BinlogFile, Pos: ev.StartPos, Txn: txn.get(pk)}); err != nil {
 			return fmt.Errorf("write changed row %q to the temporary directory %s: %w", pk, s.dir, err)
 		}
 		s.records++
@@ -214,7 +214,7 @@ func (s *changeSpill) load(b int) (map[string]*query.ResultRow, error) {
 		return m, nil
 	}
 	// A PostgreSQL fold's transaction records, put together again per key.
-	var txn map[string]pgKeyTxn
+	var txn *pgTxnRecords
 	f, err := os.Open(s.path(b))
 	if err != nil {
 		return nil, fmt.Errorf("read changed rows back from disk: %w", err)
@@ -238,10 +238,10 @@ func (s *changeSpill) load(b int) (map[string]*query.ResultRow, error) {
 		}
 		if rec.Txn.LSN != 0 {
 			if txn == nil {
-				txn = map[string]pgKeyTxn{}
+				txn = &pgTxnRecords{}
 			}
-			t := txn[rec.PK].with(rec.Txn)
-			txn[rec.PK] = t
+			t := txn.get(rec.PK).with(rec.Txn)
+			txn.set(rec.PK, t)
 			if t.ambiguous() {
 				return nil, pgSameTxnErr(s.schema, s.table, rec.PK, t)
 			}

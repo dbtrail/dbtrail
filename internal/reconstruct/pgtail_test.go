@@ -262,7 +262,7 @@ func TestPGTail_PruneThrough(t *testing.T) {
 		t.Fatalf("the key after the cut was dropped: %v", tail.fold.Changes)
 	}
 	for _, k := range []string{"1", "2"} {
-		if _, has := tail.fold.pgTxn[k]; has {
+		if tail.fold.pgTxn.get(k).LSN != 0 {
 			t.Fatalf("the transaction record of dropped key %s was kept", k)
 		}
 	}
@@ -560,7 +560,7 @@ func TestPGTail_HoldsItsRowsPacked(t *testing.T) {
 	// Both sides without the record of each key's last transaction, which
 	// the tail counts beside its changes and packing does not touch.
 	whole, _ := sampledChangeBytes(foldPGPages(t, pkColsIntID(), ordinary).Changes)
-	if got := plain.Bytes() - int64(len(plain.fold.pgTxn))*pgTxnBytes; got < 200*(changeRowBytes+pgPackedEntryBytes) || got*3 > whole*2 {
+	if got := plain.Bytes() - int64(plain.fold.pgTxn.len())*pgTxnBytes; got < 200*(changeRowBytes+pgPackedEntryBytes) || got*3 > whole*2 {
 		t.Fatalf("the tail counts %d bytes for the changes of 200 rows; held as they arrived they count %d: want under two thirds", got, whole)
 	}
 
