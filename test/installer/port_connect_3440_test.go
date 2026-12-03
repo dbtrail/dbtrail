@@ -1,0 +1,224 @@
+package installer
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// #3440: with Docker, `./dbtrail port connect <server>` runs the mysql client
+// of the machine Docker runs on: DBTrail's container has none. The program
+// in the container checks the server and prints the option file; the script
+// keeps it in a private folder, runs the client on the published address,
+// and removes the folder when the client ends.
+
+const connectDockerStub = `#!/bin/sh
+if [ "$1 $2" = "compose version" ]; then exit 0; fi
+printf '%s\n' "$*" >> "$STUB_LOG"
+if [ "$1 $2" = "compose port" ]; then
+  [ -n "$STUB_PORT" ] || exit 1
+  printf '%s\n' "$STUB_PORT"
+  exit 0
+fi
+case "$*" in
+  *--print-option-file*)
+    if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 1; fi
+    printf '[client]\nhost=127.0.0.1\nport=3309\nprotocol=tcp\nuser=shop\npassword=bfp_secret\n'
+    exit 0 ;;
+esac
+exit 0
+`
+
+const connectClientStub = `#!/bin/sh
+f=${1#--defaults-file=}
+{
+  printf 'self=%s\n' "$0"
+  for a in "$@"; do printf 'arg=%s\n' "$a"; done
+  printf 'mode=%s\n' "$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")"
+  printf 'dirmode=%s\n' "$(stat -c %a "$(dirname "$f")" 2>/dev/null || stat -f %Lp "$(dirname "$f")")"
+  printf 'file=%s\n' "$(tr '\n' '|' < "$f")"
+  printf 'login=%s\n' "$MYSQL_TEST_LOGIN_FILE"
+} > "$CLIENT_LOG"
+exit ${CLIENT_EXIT:-0}
+`
+
+type connectRun struct {
+	out, docker, client string
+	code                int
+	tmp                 string
+}
+
+func (r connectRun) clientField(name string) []string {
+	var out []string
+	for _, line := range strings.Split(r.client, "\n") {
+		if v, ok := strings.CutPrefix(line, name+"="); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// runConnect runs dbtrail.sh with a PATH of the tools it uses, the stand-in
+// docker, and the stand-in client under the names in clients.
+func runConnect(t *testing.T, clients []string, env []string, args ...string) connectRun {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(root, "dbtrail.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	stack := filepath.Join(dir, "my stack")
+	tmp := filepath.Join(dir, "tmp")
+	for _, d := range []string{bin, stack, tmp} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only these tools: a mysql in /usr/bin must not stand in for "none".
+	for _, tool := range []string{"sh", "cat", "sed", "tr", "uname", "mktemp", "rm", "dirname", "basename", "readlink", "tail", "stat"} {
+		p, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatalf("%s: %v", tool, err)
+		}
+		if err := os.Symlink(p, filepath.Join(bin, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(connectDockerStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range clients {
+		if err := os.WriteFile(filepath.Join(bin, c), []byte(connectClientStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := filepath.Join(stack, "dbtrail")
+	if err := os.WriteFile(script, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stack, "docker-compose.yml"), []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dlog, clog := filepath.Join(dir, "docker.log"), filepath.Join(dir, "client.log")
+	cmd := exec.Command(script, args...)
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader("")
+	cmd.Env = append([]string{"PATH=" + bin, "HOME=" + dir, "TMPDIR=" + tmp, "STUB_LOG=" + dlog, "CLIENT_LOG=" + clog}, env...)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	d, _ := os.ReadFile(dlog)
+	c, _ := os.ReadFile(clog)
+	return connectRun{out: string(out), docker: string(d), client: string(c), code: code, tmp: tmp}
+}
+
+func TestDbtrailCLI_portConnectRunsTheClientOfThisMachine(t *testing.T) {
+	r := runConnect(t, []string{"mysql", "mariadb"}, []string{"STUB_PORT=0.0.0.0:3310"}, "port", "connect", "shop@copy", "-e", "SELECT 1", "--defaults-file=/x", "--table")
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.out)
+	}
+	if !strings.Contains(r.docker, "compose port router 3309") || !strings.Contains(r.docker, "bintrail-console port connect --print-option-file shop@copy\n") {
+		t.Errorf("docker was asked:\n%s", r.docker)
+	}
+	if strings.Contains(r.docker, "SELECT 1") {
+		t.Errorf("the client's arguments went to the container:\n%s", r.docker)
+	}
+	args := r.clientField("arg")
+	if self := r.clientField("self"); len(self) != 1 || filepath.Base(self[0]) != "mysql" {
+		t.Errorf("ran %v, want mysql first", self)
+	}
+	if len(args) != 7 || !strings.HasPrefix(args[0], "--defaults-file="+r.tmp+"/dbtrail-port.") {
+		t.Fatalf("args %q", args)
+	}
+	want := []string{"--host=127.0.0.1", "--port=3310", "-e", "SELECT 1", "--defaults-file=/x", "--table"}
+	if !sameArgs(args[1:], want) {
+		t.Errorf("args %q, want %q after the file", args[1:], want)
+	}
+	if m := r.clientField("mode"); len(m) != 1 || m[0] != "600" {
+		t.Errorf("file mode %v", m)
+	}
+	if m := r.clientField("dirmode"); len(m) != 1 || m[0] != "700" {
+		t.Errorf("folder mode %v", m)
+	}
+	if f := r.clientField("file"); len(f) != 1 || !strings.Contains(f[0], "password=bfp_secret|") {
+		t.Errorf("file %v", f)
+	}
+	if l := r.clientField("login"); len(l) != 1 || !strings.HasPrefix(l[0], r.tmp+"/dbtrail-port.") {
+		t.Errorf("MYSQL_TEST_LOGIN_FILE %v", l)
+	}
+	for _, a := range args {
+		if strings.Contains(a, "bfp_secret") {
+			t.Errorf("the password is on the command line: %q", a)
+		}
+	}
+	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+		t.Errorf("left behind in TMPDIR: %v", left)
+	}
+}
+
+func TestDbtrailCLI_portConnectEdges(t *testing.T) {
+	// mariadb alone; an IPv6 address published.
+	r := runConnect(t, []string{"mariadb"}, []string{"STUB_PORT=[::1]:3309"}, "port", "connect", "shop")
+	if self := r.clientField("self"); r.code != 0 || len(self) != 1 || filepath.Base(self[0]) != "mariadb" {
+		t.Errorf("mariadb: exit %d %v %s", r.code, self, r.out)
+	}
+	if args := r.clientField("arg"); len(args) < 3 || args[1] != "--host=::1" || args[2] != "--port=3309" {
+		t.Errorf("IPv6: %q", r.clientField("arg"))
+	}
+
+	// The client's exit code is the command's, and the folder still goes.
+	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "CLIENT_EXIT=3"}, "port", "connect", "shop")
+	if r.code != 3 {
+		t.Errorf("exit %d, want the client's 3", r.code)
+	}
+	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+		t.Errorf("left behind after a failure: %v", left)
+	}
+
+	// The program refuses the server: its words, its exit, no client.
+	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FAIL=1"}, "port", "connect", "nope")
+	if r.code == 0 || r.client != "" || !strings.Contains(r.out, `there is no server "nope"`) {
+		t.Errorf("refused: exit %d client %q out %s", r.code, r.client, r.out)
+	}
+	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+		t.Errorf("left behind after a refusal: %v", left)
+	}
+
+	// The port is not published.
+	r = runConnect(t, []string{"mysql"}, nil, "port", "connect", "shop")
+	if r.code != 1 || r.client != "" || !strings.Contains(r.out, "not published on this machine") {
+		t.Errorf("unpublished: exit %d %s", r.code, r.out)
+	}
+	if strings.Contains(r.docker, "--print-option-file") {
+		t.Error("the password was fetched for a port that cannot be reached")
+	}
+
+	// No client here: said, with what to install; the container is not
+	// asked for the password.
+	r = runConnect(t, nil, []string{"STUB_PORT=127.0.0.1:3309"}, "port", "connect", "shop")
+	if r.code != 1 || !strings.Contains(r.out, "no mysql or mariadb client is installed on this machine") || !strings.Contains(r.out, "Install") {
+		t.Errorf("no client: exit %d %s", r.code, r.out)
+	}
+	if r.docker != "" {
+		t.Errorf("docker was asked:\n%s", r.docker)
+	}
+
+	// Help, and a flag before the server: the program's, in the container.
+	for _, args := range [][]string{{"port", "connect", "--help"}, {"port", "connect"}, {"port", "status"}} {
+		r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309"}, args...)
+		if r.client != "" || !strings.Contains(r.docker, "bintrail-console "+strings.Join(args, " ")) {
+			t.Errorf("%q: client %q docker %s", args, r.client, r.docker)
+		}
+	}
+}
