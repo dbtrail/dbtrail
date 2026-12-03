@@ -1,0 +1,138 @@
+//go:build integration
+
+package mydumperlock
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/testutil"
+)
+
+// LockTablesOn against what LOCK TABLES itself answers: covered locks, missing
+// is denied, and what it will not decide is only logged. With the GRANT it
+// suggests for a missing one, LOCK TABLES works.
+func TestIntegrationLockTablesOnAgreesWithTheServer(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := context.Background()
+	admin, schema := testutil.CreateTestDB(t)
+	run := func(q string) {
+		t.Helper()
+		if _, err := admin.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if !strings.Contains(schema, "_") {
+		t.Fatalf("the test needs an underscore in its schema, got %q", schema)
+	}
+	n := time.Now().UnixNano() % 1_000_000_000
+	esc := strings.ReplaceAll(schema, "_", `\_`)
+	wild := schema[:len(schema)-1] + "%"
+	role := fmt.Sprintf("ltcr%d", n)
+	run("CREATE TABLE t (id INT PRIMARY KEY)")
+	run("CREATE ROLE " + role)
+	run("GRANT LOCK TABLES, SELECT ON `" + schema + "`.* TO " + role)
+	t.Cleanup(func() { _, _ = admin.Exec("DROP ROLE " + role) })
+	base := testutil.BaseDSN()
+	addr := base[strings.LastIndex(base, "@")+1:]
+	for i, c := range []struct {
+		name   string
+		grants []string // the privileges and what they are ON
+		role   string
+		want   string // covered, missing, unsure
+		ansi   bool
+	}{
+		{name: "select only", grants: []string{"SELECT ON `" + schema + "`.*"}, want: "missing"},
+		{name: "global", grants: []string{"SELECT, LOCK TABLES ON *.*"}, want: "covered"},
+		{name: "schema", grants: []string{"SELECT, LOCK TABLES ON `" + schema + "`.*"}, want: "covered"},
+		{name: "schema, escaped", grants: []string{"SELECT, LOCK TABLES ON `" + esc + "`.*"}, want: "covered"},
+		{name: "escaped, select only", grants: []string{"SELECT ON `" + esc + "`.*"}, want: "missing"},
+		{name: "wildcard", grants: []string{"SELECT, LOCK TABLES ON `" + wild + "`.*"}, want: "covered"},
+		{name: "wildcard beside its own", grants: []string{"SELECT ON `" + schema + "`.*", "LOCK TABLES ON `" + wild + "`.*"}, want: "unsure"},
+		{name: "another schema", grants: []string{"SELECT ON `" + schema + "`.*", "LOCK TABLES ON `other" + schema + "`.*"}, want: "missing"},
+		{name: "role active", grants: []string{"USAGE ON *.*"}, role: "default", want: "covered"},
+		{name: "role not active", grants: []string{"SELECT ON `" + schema + "`.*"}, role: "granted", want: "missing"},
+		{name: "ANSI_QUOTES, escaped, select only", grants: []string{"SELECT ON `" + esc + "`.*"}, want: "missing", ansi: true},
+		{name: "ANSI_QUOTES, schema", grants: []string{"SELECT, LOCK TABLES ON `" + schema + "`.*"}, want: "covered", ansi: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			user := fmt.Sprintf("ltc%d_%d", n, i)
+			acct := "'" + user + "'@'%'"
+			run("CREATE USER " + acct + " IDENTIFIED BY 'Ltc-pw-1'")
+			t.Cleanup(func() { _, _ = admin.Exec("DROP USER " + acct) })
+			for _, g := range c.grants {
+				run("GRANT " + g + " TO " + acct)
+			}
+			if c.role != "" {
+				run("GRANT " + role + " TO " + acct)
+			}
+			if c.role == "default" {
+				if _, err := admin.Exec("SET DEFAULT ROLE " + role + " TO " + acct); err != nil {
+					run("SET DEFAULT ROLE " + role + " FOR " + acct) // MariaDB
+				}
+			}
+			dsn := user + ":Ltc-pw-1@" + addr + "/"
+			if c.ansi {
+				dsn += "?sql_mode=%27ANSI_QUOTES%27"
+			}
+			db, err := sql.Open("mysql", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			locks := func() error {
+				conn, err := db.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err := conn.ExecContext(ctx, "LOCK TABLES "+quoteFor(c.ansi, schema)+".t READ"); err != nil {
+					return err
+				}
+				_, err = conn.ExecContext(ctx, "UNLOCK TABLES")
+				return err
+			}
+			got, err := LockTablesOn(ctx, db, []string{schema})
+			if err != nil {
+				t.Fatal(err)
+			}
+			verdict := "covered"
+			switch {
+			case len(got.Missing) > 0:
+				verdict = "missing"
+			case len(got.Unsure) > 0:
+				verdict = "unsure"
+			}
+			lerr := locks()
+			t.Logf("%s; LOCK TABLES: %v; object %q", verdict, lerr, got.Object[schema])
+			if verdict != c.want || (c.want == "covered" && lerr != nil) || (c.want == "missing" && lerr == nil) {
+				t.Fatalf("got %s (%+v), LOCK TABLES said %v, want %s", verdict, got, lerr, c.want)
+			}
+			if c.want == "covered" {
+				return
+			}
+			object := got.Object[schema]
+			if object == "" {
+				object = "`" + schema + "`.*"
+			}
+			run("GRANT LOCK TABLES ON " + object + " TO " + acct)
+			if err := locks(); err != nil {
+				t.Errorf("after GRANT LOCK TABLES ON %s: %v", object, err)
+			}
+			if got, err := LockTablesOn(ctx, db, []string{schema}); err != nil || len(got.Missing) > 0 {
+				t.Errorf("after the GRANT: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+func quoteFor(ansi bool, name string) string {
+	if ansi {
+		return `"` + name + `"`
+	}
+	return "`" + name + "`"
+}
