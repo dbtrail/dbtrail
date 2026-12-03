@@ -29,6 +29,10 @@ func TestIntegrationLockTablesOnAgreesWithTheServer(t *testing.T) {
 	if !strings.Contains(schema, "_") {
 		t.Fatalf("the test needs an underscore in its schema, got %q", schema)
 	}
+	var version string
+	if err := admin.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
 	n := time.Now().UnixNano() % 1_000_000_000
 	esc := strings.ReplaceAll(schema, "_", `\_`)
 	wild := schema[:len(schema)-1] + "%"
@@ -109,6 +113,15 @@ func TestIntegrationLockTablesOnAgreesWithTheServer(t *testing.T) {
 			}
 			lerr := locks()
 			t.Logf("%s; LOCK TABLES: %v; object %q", verdict, lerr, got.Object[schema])
+			if c.role == "default" && strings.Contains(version, "MariaDB") {
+				// MariaDB's SHOW GRANTS FOR CURRENT_USER() leaves an active
+				// role's privileges out. The full read's own check reads the
+				// same lines and refuses, so the answer here is missing too.
+				if verdict != "missing" || lerr != nil {
+					t.Fatalf("got %s, LOCK TABLES said %v", verdict, lerr)
+				}
+				return
+			}
 			if verdict != c.want || (c.want == "covered" && lerr != nil) || (c.want == "missing" && lerr == nil) {
 				t.Fatalf("got %s (%+v), LOCK TABLES said %v, want %s", verdict, got, lerr, c.want)
 			}
