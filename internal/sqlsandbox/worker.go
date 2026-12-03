@@ -100,8 +100,6 @@ func serveJob(dec *json.Decoder, enc *json.Encoder, stderr io.Writer) (more bool
 		fmt.Fprintf(stderr, "sql worker: read job: %v\n", err)
 		return false, 2
 	}
-	// Sampled from the job on, not while the worker waits for it.
-	sess.startSampling(stderr)
 	// The parent kills this process at its deadline. If the parent is gone
 	// (crashed, OOM-killed) nobody will, so the child stops on its own a
 	// little after: the query is not worth 2 threads and 2 GB for hours. The
@@ -315,6 +313,9 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			return sessionErr("%s: %v", stmt, err)
 		}
 	}
+	// The memory samples, when on: from here, so every one is taken under
+	// the job's own memory limit, and none while the worker waits for a job.
+	sess.startSampling(stderr)
 	// The joins in the order written (Session.KeepJoinOrder). The database
 	// is the job's own (serveJob opens a new one per job), so the next
 	// statement plans its joins as always. With the common_subplan
