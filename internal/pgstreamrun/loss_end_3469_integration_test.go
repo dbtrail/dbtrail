@@ -396,6 +396,9 @@ func TestIntegrationPGSlotCreatedLate_3469(t *testing.T) {
 		from := r.handSlot()
 		stop := r.start()
 		r.waitAttached(from)
+		// The newest change is the new slot's; the older ones are not.
+		r.insert(5002)
+		r.waitSavedAt(5002)
 		before := r.loss()
 		r.recordCreated(from)
 		stop()

@@ -724,11 +724,11 @@ Known limits of that record:
 - The snapshot that makes the slot can itself be counted as inside the loss,
   since the loss ends about when that snapshot starts and clocks may differ.
   Its tables are then answered by your PostgreSQL, and past moments of them are
-  refused, until another full read that starts at least 6 minutes after the end
-  of the recorded loss: readers leave that margin for clocks that differ.
+  refused, until another full read that starts more than 6 minutes after the
+  end of the recorded loss: readers leave that margin for clocks that differ.
 - A snapshot taken with `bintrail-pg baseline` after the slot was lost, without
-  `bintrail-pg reset` first, falls inside the loss: take another one at
-  least 6 minutes after capture attached to the slot.
+  `bintrail-pg reset` first, falls inside the loss: take another one
+  more than 6 minutes after capture attached to the slot.
 - Moving the slot forward by hand records a loss when capture attaches, even if
   nothing is missing. `pg_upgrade` to 17 or later can ask for that before it
   keeps the slot.
