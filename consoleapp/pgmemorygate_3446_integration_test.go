@@ -136,7 +136,7 @@ func TestIntegrationPGRouterMemoryWait_3446(t *testing.T) {
 	}
 	// This machine's own memory, with a worker of this process running.
 	now, err := newPGMemoryGate(wait, "2048MiB", env.runner.Running, env.runner.MaxInFlight).read()
-	if err != nil || now.Available == 0 || now.Workers == 0 {
+	if err != nil || now.Available == 0 || len(now.Workers) == 0 || now.Workers[0] == 0 {
 		t.Errorf("this machine: %+v, %v", now, err)
 	}
 	if err := h.CancelRequest(ctx); err != nil {

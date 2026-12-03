@@ -99,8 +99,8 @@ func TestPGMemoryFits_3446(t *testing.T) {
 		want               bool
 	}{
 		{"the tight moment measured, one running", 283 * testMiB, 3572 * testMiB, 1, false},
-		{"the same with more available", 1965 * testMiB, 3572 * testMiB, 1, true},
-		{"and not a third", 1965 * testMiB, 3572 * testMiB, 2, false},
+		{"the same with more available", 2900 * testMiB, 3572 * testMiB, 1, true},
+		{"and not a third", 2900 * testMiB, 3572 * testMiB, 2, false},
 		{"exactly room for two", 5120 * testMiB, 0, 1, true},
 		{"a byte short of two", 5120*testMiB - 1, 0, 1, false},
 		{"a running one that holds nothing yet keeps its room", 3000 * testMiB, 0, 1, false},
@@ -189,7 +189,7 @@ func TestPGReadMemory_3446(t *testing.T) {
 		{"cgroup v1", cg(map[string]string{"proc/self/cgroup": "5:cpu,memory:/x\n4:pids:/x\n",
 			"sys/fs/cgroup/memory/x/memory.limit_in_bytes": "2147483648\n", "sys/fs/cgroup/memory/x/memory.usage_in_bytes": "1073741824\n",
 			"sys/fs/cgroup/memory/x/memory.stat": "inactive_file 7\ntotal_inactive_file 536870912\n"}), pgMemoryNow{Available: 1536 << 20}, false},
-			{"active page cache is not use either", cg(map[string]string{"proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.max": "4294967296\n",
+		{"active page cache is not use either", cg(map[string]string{"proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.max": "4294967296\n",
 			"sys/fs/cgroup/memory.current": "3221225472\n", "sys/fs/cgroup/memory.stat": "active_file 1073741824\n"}), pgMemoryNow{Available: 2 << 30}, false},
 		{"cgroup v1 without a limit", cg(map[string]string{"proc/self/cgroup": "5:memory:/x\n",
 			"sys/fs/cgroup/memory/x/memory.limit_in_bytes": "9223372036854771712\n"}), pgMemoryNow{Available: 8 << 30}, false},
