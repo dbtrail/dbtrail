@@ -73,6 +73,10 @@ const clientPATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 // maxPortSettingSize bounds what is read of the saved setting.
 const maxPortSettingSize = 1 << 20
 
+// errPortNoAccessFile: the command was let in by a token from the
+// environment, so there is no file of the daemon's to find the setting by.
+var errPortNoAccessFile = errors.New("port connect reads the MySQL port's password beside the file DBTrail writes for commands on its machine, and this command was not let in by that file (BINTRAIL_CONSOLE_TOKEN). Run it on DBTrail's machine without BINTRAIL_CONSOLE_TOKEN set")
+
 // errPortNoPassword: the saved setting holds no password.
 var errPortNoPassword = errors.New("the MySQL port has no password yet. Make one:  bintrail-console port new-password")
 
@@ -194,7 +198,7 @@ func portClientOptions(f *console.FlashbackFile, user string) (string, error) {
 // could not be parsed is not said: the words of a parser can quote the file.
 func readPortSetting(settingsFile, accessFile string) (*console.FlashbackFile, error) {
 	if accessFile == "" {
-		return nil, errors.New("port connect reads the MySQL port's password beside the file DBTrail writes for commands on its machine, and this command was not let in by that file (BINTRAIL_CONSOLE_TOKEN). Run it on DBTrail's machine without BINTRAIL_CONSOLE_TOKEN set")
+		return nil, errPortNoAccessFile
 	}
 	acc, err := filepath.Abs(accessFile)
 	if err != nil {
@@ -580,6 +584,9 @@ var errClientFailed = errors.New("the client exited with an error")
 func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []string, printFile bool, out io.Writer, deps portConnectDeps) error {
 	if !c.local() {
 		return fmt.Errorf("port connect runs the client on the machine DBTrail runs on, and %s is another one. Run it there", c.base)
+	}
+	if c.accessFile == "" {
+		return errPortNoAccessFile
 	}
 	servers, err := listServers(ctx, c)
 	if err != nil {
