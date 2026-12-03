@@ -138,11 +138,11 @@ func TestMySQLColumnNames_nothingWhenNotSure(t *testing.T) {
 		{"TABLE orders", 1},
 		{"VALUES ROW(1+1)", 1},
 		{"INSERT INTO t SELECT n+1 FROM orders", 1},
-		{"SELECT 'a\\'b', n+1 FROM orders", 2},   // a backslash in a string
-		{"SELECT 'open, n+1 FROM orders", 2},     // unterminated
-		{"SELECT n+1 /* open FROM orders", 1},    // unterminated comment
-		{"SELECT n+1 /* a /* b */ FROM t", 1},    // nested comment
-		{"SELECT n+1 -- c\r+1 FROM orders", 1},   // a carriage return in a line comment
+		{"SELECT 'a\\'b', n+1 FROM orders", 2},    // a backslash in a string
+		{"SELECT 'open, n+1 FROM orders", 2},      // unterminated
+		{"SELECT n+1 /* open FROM orders", 1},     // unterminated comment
+		{"SELECT n+1 /* a /* b */ FROM t", 1},     // nested comment
+		{"SELECT n+1 -- c\r+1 FROM orders", 1},    // a carriage return in a line comment
 		{"SELECT {fn now()}, n+1 FROM orders", 2}, // ODBC escape
 		{"SELECT 1+1 EXCEPT SELECT 2", 1},
 		{"SELECT n+1 FROM orders\xff", 1}, // not UTF-8
