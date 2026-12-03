@@ -526,3 +526,23 @@ func TestPGCopyLanes_memory_3446(t *testing.T) {
 		t.Errorf("no gate: %+v", d.CopyMemory)
 	}
 }
+
+// Room goes to the one that has waited longest, whoever looks first.
+func TestPGMemoryGate_inOrder_3446(t *testing.T) {
+	g := newTestGate(time.Minute, 0)
+	defer gateEnter(t, g, reportRun)()
+	first, second := &pgMemoryWaiter{}, &pgMemoryWaiter{}
+	g.line = []*pgMemoryWaiter{first, second}
+	g.mem.Store(&pgMemoryNow{Available: 5120 * testMiB})
+	if g.try(second) {
+		t.Error("the second in line got in ahead of the first")
+	}
+	if !g.try(first) {
+		t.Error("the first in line did not get in, with room for it")
+	}
+	if g.try(second) {
+		t.Error("the second got in with no room left")
+	}
+	g.leave(second)
+	g.releaser()()
+}
