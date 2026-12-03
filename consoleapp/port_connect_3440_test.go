@@ -297,13 +297,15 @@ func TestReadPortSetting3440(t *testing.T) {
 		t.Errorf("0666: %v", err)
 	}
 	// A file it cannot parse: said without quoting it.
-	if err := os.WriteFile(f.setting, []byte("version: SECRET-HASH-3440\n"), 0o600); err != nil {
+	// A short value: the YAML library quotes up to 10 characters of one in
+	// its messages, and cuts longer ones.
+	if err := os.WriteFile(f.setting, []byte("version: S3CR3T\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(f.setting, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readPortSetting(f.setting, f.access); err == nil || strings.Contains(err.Error(), "SECRET-HASH") {
+	if _, err := readPortSetting(f.setting, f.access); err == nil || strings.Contains(err.Error(), "S3CR3T") {
 		t.Errorf("parse error: %v", err)
 	}
 	// Too large to be DBTrail's.
