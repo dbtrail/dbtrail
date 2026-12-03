@@ -568,20 +568,16 @@ func checkBinlogRetention(ctx context.Context, db *sql.DB) CheckResult {
 	// paint a green PASS while RDS purges binlogs as soon as replication no
 	// longer needs them — #812). When that row is queryable, base the verdict
 	// on it. Absent table/row (non-RDS) → fall through to the standard probe.
-	if raw, isRDS, probeErr := rdsBinlogRetentionHours(ctx, db); probeErr != nil {
+	rdsRaw, isRDS, probeErr := rdsBinlogRetentionHours(ctx, db)
+	switch {
+	case probeErr != nil && !deniedOffRDS(ctx, db, probeErr):
 		// A permission/transient failure reading mysql.rds_configuration must not
 		// be laundered into "not RDS" (which would fall through to the engine
-		// variable and paint a misleading PASS). Surface it.
-		return CheckResult{
-			Name:   "Binlog retention >= 2 days",
-			Status: StatusWarn,
-			Detail: "could not read mysql.rds_configuration ('binlog retention hours'): " + probeErr.Error() +
-				" — if this is RDS/Aurora, the engine variable below can overstate the real retention",
-			Remediation: "On RDS/Aurora, grant the check user read access so bintrail can verify the managed retention:\n\n" +
-				"  GRANT SELECT ON mysql.rds_configuration TO " + currentAccount(ctx, db) + ";",
-		}
-	} else if isRDS {
-		return rdsBinlogRetentionVerdict("Binlog retention >= 2 days", raw)
+		// variable and paint a misleading PASS). Surface it, unless it is a
+		// refusal on a server whose own paths show it is not RDS (#3452).
+		return rdsProbeErrorCheck(ctx, db, probeErr)
+	case isRDS:
+		return rdsBinlogRetentionVerdict("Binlog retention >= 2 days", rdsRaw)
 	}
 
 	var raw string
@@ -648,6 +644,64 @@ func checkBinlogRetention(ctx context.Context, db *sql.DB) CheckResult {
 	}
 }
 
+// rdsProbeErrorCheck is the warning for a failed read of
+// mysql.rds_configuration on a server that may be RDS or Aurora: the engine
+// variable could overstate the retention there, so it is not consulted.
+func rdsProbeErrorCheck(ctx context.Context, db *sql.DB, probeErr error) CheckResult {
+	return CheckResult{
+		Name:   "Binlog retention >= 2 days",
+		Status: StatusWarn,
+		Detail: "could not read mysql.rds_configuration ('binlog retention hours'): " + probeErr.Error() +
+			" — if this is RDS/Aurora, the engine variable below can overstate the real retention",
+		Remediation: "On RDS/Aurora, grant the check user read access so bintrail can verify the managed retention:\n\n" +
+			"  GRANT SELECT ON mysql.rds_configuration TO " + currentAccount(ctx, db) + ";",
+	}
+}
+
+// serverPathsQuery reads where the server runs from and keeps its data. Both
+// are global variables any account may read: no privilege is needed.
+const serverPathsQuery = "SELECT @@basedir, @@datadir"
+
+// deniedOffRDS reports whether probeErr, the failed read of
+// mysql.rds_configuration, is a permission refusal on a server that is not
+// RDS or Aurora, where the table does not exist and the refusal says nothing
+// (#3452). MySQL checks the privilege before it looks for the table, so an
+// account with SELECT on its own schema only, as the Quick Start grants, gets
+// 1142 on a self-hosted server too: the error alone cannot tell the two
+// apart.
+//
+// The host name cannot either. doctor.ManagedFromHost recognizes an
+// *.rds.amazonaws.com endpoint, but RDS is also reached by IP, through an
+// SSH tunnel on 127.0.0.1, or under a CNAME of the operator's own: a host
+// that does not look like RDS proves nothing, and silencing the warning on
+// it would hide a real RDS problem. The server's own paths do not depend on
+// how it is reached: RDS and Aurora run from /rdsdbbin/ and keep their data
+// under /rdsdbdata/.
+//
+// So true only when every part of that answer was read: the error is 1142,
+// both paths came back non-empty, and neither has an RDS shape. Any other
+// error (a lost connection, a lock wait) and any failed, NULL or empty answer
+// keep the warning. An RDS shape in either path keeps it too: a warning too
+// many is the safe side of this guess.
+func deniedOffRDS(ctx context.Context, db *sql.DB, probeErr error) bool {
+	var myErr *mysql.MySQLError
+	if !errors.As(probeErr, &myErr) || myErr.Number != 1142 {
+		return false
+	}
+	var basedir, datadir sql.NullString
+	if err := db.QueryRowContext(ctx, serverPathsQuery).Scan(&basedir, &datadir); err != nil {
+		slog.Debug("doctor: could not read the server's paths; keeping the RDS retention warning", "error", err)
+		return false
+	}
+	for _, p := range []sql.NullString{basedir, datadir} {
+		v := strings.ToLower(strings.TrimSpace(p.String))
+		if !p.Valid || v == "" || strings.Contains(v, "/rdsdbbin") || strings.Contains(v, "/rdsdbdata") {
+			return false
+		}
+	}
+	return true
+}
+
 // placeholderAccount is what a GRANT names when the real account is unknown.
 const placeholderAccount = "'<user>'@'%'"
 
@@ -692,7 +746,8 @@ func grantAccount(currentUser string) string {
 //     caller WARNs rather than trusting the engine variable.
 //   - 1146 no-such-table → a self-managed server, genuinely not RDS → isRDS=false.
 //   - any other error (1142 permission, transient) → probeErr set, so the caller
-//     surfaces it instead of falling back to the misleading engine-variable PASS.
+//     surfaces it instead of falling back to the misleading engine-variable PASS
+//     (except a 1142 on a server deniedOffRDS shows is not RDS, #3452).
 func rdsBinlogRetentionHours(ctx context.Context, db *sql.DB) (raw sql.NullString, isRDS bool, probeErr error) {
 	var v sql.NullString
 	err := db.QueryRowContext(ctx,

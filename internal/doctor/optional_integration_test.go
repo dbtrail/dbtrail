@@ -4,6 +4,7 @@ package doctor
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -15,8 +16,9 @@ import (
 )
 
 // TestRDSRetentionGrantAccountAgainstRealMySQL connects as accounts whose
-// names need quoting, lets the retention check hit its probe-error branch (a
-// user with no privileges is refused mysql.rds_configuration with 1142), and
+// names need quoting, builds the RDS warning from the real refusal (a user
+// with no privileges is refused mysql.rds_configuration with 1142; on this
+// plain MySQL the retention check itself no longer warns about it, #3452), and
 // then asks the server itself, as root, for the grants of the account the fix
 // names. SHOW GRANTS FOR fails on an account that does not exist, so a GRANT
 // that names the wrong account, or quotes it wrong, fails here.
@@ -66,7 +68,15 @@ func TestRDSRetentionGrantAccountAgainstRealMySQL(t *testing.T) {
 			}
 			defer db.Close()
 
-			got := checkBinlogRetention(ctx, db)
+			// A plain MySQL is not RDS, so since #3452 checkBinlogRetention
+			// stays quiet about this refusal: build the warning the way an
+			// RDS server would get it, from the real refusal.
+			_, _, probeErr := rdsBinlogRetentionHours(ctx, db)
+			var me *mysql.MySQLError
+			if !errors.As(probeErr, &me) || me.Number != 1142 {
+				t.Fatalf("the probe was not refused with 1142: %v", probeErr)
+			}
+			got := rdsProbeErrorCheck(ctx, db, probeErr)
 			t.Logf("%s\n%s", got.Detail, got.Remediation)
 			const prefix = "GRANT SELECT ON mysql.rds_configuration TO "
 			i := strings.Index(got.Remediation, prefix)
@@ -85,5 +95,80 @@ func TestRDSRetentionGrantAccountAgainstRealMySQL(t *testing.T) {
 				t.Errorf("grants for %s: %q", acct, line)
 			}
 		})
+	}
+}
+
+// TestRetentionQuickStartGrantsNoRDSWarning pins #3452 on a real MySQL: the
+// account the Quick Start creates (SELECT on its own schema only) is refused
+// mysql.rds_configuration with 1142 although the table does not exist there,
+// and the retention check must not turn that into an RDS warning. It also
+// pins the assumption the fix rests on: this server's own paths have no RDS
+// shape, so deniedOffRDS can say so.
+func TestRetentionQuickStartGrantsNoRDSWarning(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := t.Context()
+	root, err := sql.Open("mysql", testutil.BaseDSN()+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var version string
+	if err := root.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(version), "mariadb") {
+		t.Skipf("BACKUP_ADMIN is MySQL 8.0+; %s", version)
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
+	schema, user := "qs3452_"+suffix, "qs3452_"+suffix
+	const pw = "Quick-Start-3452"
+	acct := "'" + user + "'@'%'"
+	for _, stmt := range []string{
+		"CREATE DATABASE `" + schema + "`",
+		"CREATE USER " + acct + " IDENTIFIED BY '" + pw + "'",
+		// The Quick Start's grants, word for word.
+		"GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO " + acct,
+		"GRANT SELECT, SHOW VIEW ON `" + schema + "`.* TO " + acct,
+	} {
+		if _, err := root.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = root.Exec("DROP USER IF EXISTS " + acct)
+		_, _ = root.Exec("DROP DATABASE IF EXISTS `" + schema + "`")
+	})
+
+	base, err := mysql.ParseDSN(testutil.BaseDSN() + "/" + schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := base.Clone()
+	cfg.User, cfg.Passwd = user, pw
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_, _, probeErr := rdsBinlogRetentionHours(ctx, db)
+	var me *mysql.MySQLError
+	if !errors.As(probeErr, &me) || me.Number != 1142 {
+		t.Fatalf("want the 1142 refusal the Quick Start account gets, got %v", probeErr)
+	}
+	var basedir, datadir string
+	if err := db.QueryRowContext(ctx, serverPathsQuery).Scan(&basedir, &datadir); err != nil {
+		t.Fatalf("the Quick Start account must be able to read the server's paths: %v", err)
+	}
+	t.Logf("basedir=%q datadir=%q", basedir, datadir)
+	if !deniedOffRDS(ctx, db, probeErr) {
+		t.Fatalf("a self-hosted MySQL (basedir=%q datadir=%q) was not recognized as not RDS", basedir, datadir)
+	}
+
+	got := checkBinlogRetention(ctx, db)
+	t.Logf("%s: %s\n%s", got.Status, got.Detail, got.Remediation)
+	if strings.Contains(got.Detail+got.Remediation, "rds_configuration") {
+		t.Errorf("RDS warning on a self-hosted MySQL: %+v", got)
 	}
 }

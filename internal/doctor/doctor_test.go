@@ -427,6 +427,8 @@ func TestCheckBinlogRetentionRDSProbeError(t *testing.T) {
 	// (none is registered, so ExpectationsWereMet catches a stray one).
 	mock.ExpectQuery("mysql.rds_configuration").
 		WillReturnError(&mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'x'@'%' for table 'rds_configuration'"})
+	// The server's paths say RDS, so the denial is a real RDS problem (#3452).
+	expectRDSPaths(mock)
 
 	got := checkBinlogRetention(t.Context(), db)
 	if got.Status != StatusWarn {
