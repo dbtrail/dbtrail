@@ -71,7 +71,11 @@ var (
 	snapNoWait bool
 	snapEvery  string
 	snapOff    bool
-	portFormat string
+	// snapFullReads / snapFullReadsAnyTime: the window for full reads
+	// DBTrail starts on its own (#3441), and its removal.
+	snapFullReads        string
+	snapFullReadsAnyTime bool
+	portFormat           string
 
 	// snapshotPoll is how often `snapshot run` asks how the read is going.
 	snapshotPoll = 2 * time.Second
@@ -112,21 +116,36 @@ on, and "snapshot status" says how it ended. --no-wait starts it and returns.`,
 		Use:   "schedule <server>",
 		Short: "Keep the copy current: update it every so often",
 		Long: `Updates the copy every --every (30m, 1h, 6h, 1d...) from the changes DBTrail
-recorded, without reading the database again. --off stops the updates.`,
+recorded, without reading the database again. --off stops the updates.
+
+DBTrail sometimes reads every table again on its own: when an update would
+cost clearly more than a full read, when an update fails, when tables were
+created since the last copy. --full-reads-between keeps those reads to a
+stretch of the day, in UTC; outside it the copy is updated from the recorded
+changes, or the run is skipped, and the full read waits for the first run
+inside the window. A window may cross midnight (22:00-03:00); 00:00-24:00 is
+the whole day. --full-reads-any-time removes it. A full read you ask for
+(snapshot run, Read database now) starts when you ask.
+
+  bintrail-console snapshot schedule shop --full-reads-between 02:00-05:00
+  bintrail-console snapshot schedule shop --full-reads-any-time`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if (snapEvery == "") == !snapOff {
-				return errors.New("say how often with --every (for example --every 1h), or --off to stop the updates")
+			ch, err := scheduleChangeFromFlags(snapEvery, snapOff, snapFullReads, cmd.Flags().Changed("full-reads-between"), snapFullReadsAnyTime)
+			if err != nil {
+				return err
 			}
 			c, err := resolveCtl(srvURL, srvAccessFile)
 			if err != nil {
 				return err
 			}
-			return runSnapshotSchedule(cmd.Context(), c, args[0], snapEvery, cmdOut())
+			return runSnapshotScheduleChange(cmd.Context(), c, args[0], ch, cmdOut())
 		},
 	}
 	schedule.Flags().StringVar(&snapEvery, "every", "", "How often to update the copy: 30m, 1h, 6h, 1d...")
 	schedule.Flags().BoolVar(&snapOff, "off", false, "Stop updating the copy")
+	schedule.Flags().StringVar(&snapFullReads, "full-reads-between", "", "Let DBTrail start a full read on its own only between these UTC times, e.g. 02:00-05:00")
+	schedule.Flags().BoolVar(&snapFullReadsAnyTime, "full-reads-any-time", false, "Remove the window: DBTrail may start a full read on its own at any hour")
 
 	addCtlFlags(snapshotCmd, &srvURL, &srvAccessFile)
 	snapshotCmd.AddCommand(run, status, schedule)
@@ -372,18 +391,86 @@ func sinceText(prefix, at string) string {
 	return prefix + at
 }
 
+// scheduleChange is what `snapshot schedule` was asked to change.
+type scheduleChange struct {
+	// Every: the new interval; "" keeps the saved one.
+	Every string
+	// Off: remove the schedule.
+	Off bool
+	// FullReads: the window for full reads DBTrail starts on its own
+	// (#3441); nil leaves it as saved, "" removes it.
+	FullReads *string
+}
+
+// scheduleChangeFromFlags checks the flags together. fullReadsSet: the
+// --full-reads-between flag was given, even empty, which is refused: a
+// window is removed with --full-reads-any-time, not with an empty value a
+// script may have left empty by mistake.
+func scheduleChangeFromFlags(every string, off bool, fullReads string, fullReadsSet, anyTime bool) (scheduleChange, error) {
+	ch := scheduleChange{Every: strings.TrimSpace(every), Off: off}
+	switch {
+	case fullReadsSet && anyTime:
+		return ch, errors.New("--full-reads-between sets a window and --full-reads-any-time removes it; give one of them")
+	case fullReadsSet && strings.TrimSpace(fullReads) == "":
+		return ch, errors.New("--full-reads-between needs a window such as 02:00-05:00 (UTC); to remove the window, use --full-reads-any-time")
+	case fullReadsSet:
+		w := strings.TrimSpace(fullReads)
+		ch.FullReads = &w
+	case anyTime:
+		none := ""
+		ch.FullReads = &none
+	}
+	switch {
+	case off && (ch.Every != "" || ch.FullReads != nil):
+		return ch, errors.New("--off stops the updates and removes the whole schedule; it does not go with other flags")
+	case !off && ch.Every == "" && ch.FullReads == nil:
+		return ch, errors.New("say how often with --every (for example --every 1h), --off to stop the updates, or --full-reads-between to set when DBTrail may read every table again on its own")
+	}
+	return ch, nil
+}
+
+// runSnapshotSchedule is runSnapshotScheduleChange for an interval alone:
+// every "" removes the schedule.
 func runSnapshotSchedule(ctx context.Context, c *ctlClient, name, every string, out io.Writer) error {
+	return runSnapshotScheduleChange(ctx, c, name, scheduleChange{Every: strings.TrimSpace(every), Off: strings.TrimSpace(every) == ""}, out)
+}
+
+func runSnapshotScheduleChange(ctx context.Context, c *ctlClient, name string, ch scheduleChange, out io.Writer) error {
 	s, err := serverByName(ctx, c, name)
 	if err != nil {
 		return err
 	}
 	path := "/api/servers/" + s.ID + scheduleRouteSuffix
-	if every == "" {
+	if ch.Off {
 		if err := c.do(ctx, http.MethodDelete, path, nil, nil); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "The copy of %q is no longer updated by itself.\n", s.Name)
 		return nil
+	}
+	body := map[string]string{}
+	if ch.Every != "" {
+		body["every"] = ch.Every
+	} else {
+		// The window alone: the interval and its time stay as saved, so they
+		// are read first and sent back unchanged (a save without them would
+		// be refused, and one without the time would move it to 00:00).
+		st, err := readSchedule(ctx, c, s.ID)
+		switch {
+		case errors.Is(err, errScheduleNotServed):
+			return errors.New("this DBTrail is older than the window for full reads; update it, then set the window")
+		case err != nil:
+			return fmt.Errorf("reading the schedule of %q: %w", s.Name, err)
+		case st.Schedule == nil && *ch.FullReads == "":
+			return fmt.Errorf("the copy of %q is not updated by itself, so it has no window to remove", s.Name)
+		case st.Schedule == nil:
+			return fmt.Errorf("the copy of %q is not updated by itself, so DBTrail starts no full read on its own for it. Set the updates and the window together:  bintrail-console snapshot schedule %s --every %s --full-reads-between %s",
+				s.Name, s.Name, console.DefaultBackupEvery, *ch.FullReads)
+		}
+		body["every"], body["at"] = st.Schedule.Every, st.Schedule.At
+	}
+	if ch.FullReads != nil {
+		body["full_reads_between"] = *ch.FullReads
 	}
 	// The answer carries the schedule as saved. A new schedule on a server
 	// with an S3 destination sends there once a day unless told otherwise
@@ -391,13 +478,29 @@ func runSnapshotSchedule(ctx context.Context, c *ctlClient, name, every string, 
 	// the daemon chose. An older daemon answers without it: nothing is said.
 	var saved struct {
 		Schedule struct {
-			UploadEvery string `json:"upload_every"`
+			UploadEvery      string `json:"upload_every"`
+			FullReadsBetween string `json:"full_reads_between"`
 		} `json:"schedule"`
 	}
-	if err := c.do(ctx, http.MethodPut, path, map[string]string{"every": strings.TrimSpace(every)}, &saved); err != nil {
+	if err := c.do(ctx, http.MethodPut, path, body, &saved); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "The copy of %q is updated every %s.\n", s.Name, strings.TrimSpace(every))
+	if ch.Every != "" {
+		fmt.Fprintf(out, "The copy of %q is updated every %s.\n", s.Name, ch.Every)
+	}
+	if ch.FullReads != nil {
+		switch got := strings.TrimSpace(saved.Schedule.FullReadsBetween); {
+		case *ch.FullReads != "" && got == "":
+			// A DBTrail older than the window drops the field it does not
+			// know and answers 200: saying "saved" would be false.
+			return errors.New("DBTrail answered without the window, so it did not keep it: it is older than this command. Update it, then set the window again")
+		case got != "":
+			fmt.Fprintf(out, "DBTrail starts a full read on its own only %s. Outside that, the copy is updated from the recorded changes, or the run is skipped, and the full read waits for the first run inside it. A full read you ask for (snapshot run, Read database now) starts when you ask.\n",
+				fullReadsWords(got))
+		default:
+			fmt.Fprintln(out, "DBTrail may start a full read on its own at any hour.")
+		}
+	}
 	if up := strings.TrimSpace(saved.Schedule.UploadEvery); up != "" {
 		fmt.Fprintf(out, "A snapshot is sent to S3 every %s. The updates in between are not sent, and DBTrail's machine keeps only the newest of them. Change it on the %s page.\n", up, console.PageSnapshots)
 	}

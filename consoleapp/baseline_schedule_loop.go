@@ -130,6 +130,15 @@ type backupScheduler struct {
 	// read's own bound: a table refused again after its read takes the full
 	// read. Memory only: a restart allows one more read of each.
 	rereadTried map[string]map[string]bool
+	// fullWait: per server, the last full read the loop chose on its own
+	// and the schedule's window held back (#3441), for the page and
+	// `snapshot status` (console.BackupScheduleState.FullReadWait). Under
+	// mu like every other map here. Set where a hold happens (fire,
+	// fallBack, the new-tables planner and includeNewTables); deleted when a
+	// full read starts (recordStart), when an update goes through
+	// (watchScheduled), with the schedule (tick, Forget). Memory only: a
+	// slot that comes after a restart decides again.
+	fullWait map[string]console.FullReadWait
 	// warned holds the servers whose unreadable schedule was already reported,
 	// so the log says it once rather than every minute.
 	warned map[string]bool
@@ -227,6 +236,7 @@ func newBackupScheduler(sup *baselineSupervisor, reg *console.Registry, fullBack
 		newTablesTried:   make(map[string]newTablesTry),
 		newTablesPending: make(map[string]newTablesTry),
 		rereadTried:      make(map[string]map[string]bool),
+		fullWait:         make(map[string]console.FullReadWait),
 		warned:           make(map[string]bool),
 	}
 	b.window = b.measureWindow
@@ -799,9 +809,11 @@ func (b *backupScheduler) ScheduleState(serverID string) console.BackupScheduleS
 	fm, fullMissed := b.fullMissed[serverID]
 	_, owed := b.fullOwed[serverID]
 	fb, fell := b.fallback[serverID]
+	fw, waiting := b.fullWait[serverID]
 	b.mu.Unlock()
 	var out console.BackupScheduleState
 	out.FullOwed = owed
+	out.FullReadWait, out.FullReadWaiting = fw, waiting
 	if skipped {
 		out.LastSkippedAt, out.LastSkipReason = sk.at, sk.reason
 	}
@@ -1001,6 +1013,11 @@ func (b *backupScheduler) tick(ctx context.Context, now time.Time) {
 			delete(b.rereadTried, id)
 		}
 	}
+	for id := range b.fullWait {
+		if !live[id] {
+			delete(b.fullWait, id)
+		}
+	}
 	b.mu.Unlock()
 }
 
@@ -1143,6 +1160,13 @@ func (b *backupScheduler) fire(e console.ServerEntry, p console.ParsedBackupSche
 		return
 	}
 	b.reportUnconfirmed(e, method, why)
+	// The window for full reads DBTrail starts on its own (#3441), judged on
+	// the slot, as the page judged the next run: every full read the choice
+	// names is one nobody asked for (the full-read timetable is fireFullCopy).
+	if held, heldWhy, wait := console.HoldFullReadForWindow(p, p.SlotAtOrBefore(now), method, why); held != method {
+		b.noteFullReadWait(e, wait, why)
+		method, why = held, heldWhy
+	}
 	if method == console.BackupMethodSkip {
 		// Nothing indexed since an old snapshot and a source that cannot be
 		// asked (#2659): neither producer runs.
@@ -1186,7 +1210,7 @@ func (b *backupScheduler) fire(e console.ServerEntry, p console.ParsedBackupSche
 		// run history has to keep (#2674): the update that ran instead of a
 		// skip. The plain update's why is the page's own wording.
 		updateWhy := ""
-		if console.IsUnconfirmedUpdate(why) {
+		if console.IsUnconfirmedUpdate(why) || console.IsFullReadWaiting(why) {
 			updateWhy = why
 		}
 		switch err := b.startRebuild(e, p, stamp, updateWhy); {
@@ -1370,6 +1394,11 @@ func (b *backupScheduler) recordStart(e console.ServerEntry, st scheduledStart) 
 		delete(b.fullOwed, e.ID)
 	}
 	b.mu.Unlock()
+	if st.method == console.BackupMethodFull {
+		// A full read started: whatever one the window held back is served
+		// by it, or decided again at the next slot.
+		b.fullReadWaitServed(e.ID)
+	}
 	slog.Info("snapshot schedule: started", "server", e.Name, "method", st.method, "every", e.BackupSchedule.Every, "full_copy", st.fullCopy)
 }
 
@@ -1510,6 +1539,14 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 			b.forgetRereads(e.ID)
 		}
 		if method == console.BackupMethodRefresh && st.Last.State == "succeeded" {
+			// An update went through: a full read the window held back in
+			// place of a failed one is no longer owed. Not when this update
+			// IS the one the window put in a full read's place: that full
+			// read still waits, and clearing here would log the hold again
+			// at every slot of a five-minute schedule.
+			if !console.IsFullReadWaiting(own.updateWhy) {
+				b.fullReadWaitServed(e.ID)
+			}
 			b.forgetRereads(e.ID)
 			b.includeNewTables(e, *st.Last)
 		}
@@ -1647,6 +1684,16 @@ func (b *backupScheduler) fallBack(e console.ServerEntry, failed console.Baselin
 	}
 	because := how + " (" + reason + ")"
 	now := time.Now().UTC()
+	// The window for full reads DBTrail starts on its own (#3441), before
+	// anything else: before the read of the refused tables alone, which
+	// takes the same global lock and would otherwise mark them tried, and
+	// before the daily cap, which a held read must not use up. Said on the
+	// card and in the log only, like the cap: the update's own failure is in
+	// the history at every slot already.
+	if wait, win, held := b.fullReadHeld(e, fullReadClock(), how); held {
+		b.noteSkip(e, now, because+"; "+console.FullReadAllowedAfter(win, wait.Until))
+		return
+	}
 	// Before the daily cap: the read of some tables is not a read of the
 	// server, so the cap neither holds it back nor counts it.
 	if !afterReread && b.rereadInstead(e, failed, now) {
@@ -1706,6 +1753,7 @@ func (b *backupScheduler) Forget(serverID string) {
 	delete(b.fullOwed, serverID)
 	delete(b.fallback, serverID)
 	delete(b.rereadTried, serverID)
+	delete(b.fullWait, serverID)
 	delete(b.windows, serverID)
 	b.mu.Unlock()
 	// The schedule is gone, and so is the bound of its reads of some tables.

@@ -10338,6 +10338,41 @@ function updateWhyLine(why) {
   return "This update ran because " + why + (/[.!?]$/.test(why) ? "" : ".");
 }
 
+// fullReadsWords: a stored window for the full reads DBTrail starts on its
+// own (#3441), "02:00-05:00", in a sentence: "between 02:00 and 05:00 UTC".
+function fullReadsWords(w) {
+  const m = /^(\d{2}:\d{2})-(\d{2}:\d{2})$/.exec(String(w || "").trim());
+  return m ? "between " + m[1] + " and " + m[2] + " UTC" : "within " + String(w || "") + " UTC";
+}
+
+// fullReadWindowText: a reason that says the window held a full read back
+// (#3441). Matched on the fixed words every such reason carries
+// (console.FullReadWindowLead), pinned by a test that feeds this the Go text.
+function fullReadWindowText(s) {
+  return /DBTrail starts full reads on its own only between /.test(s || "");
+}
+
+// fullReadWindowSkipLine: the schedule card's line for a slot whose full
+// read the window held back, at `when`. Grey, not red: nothing failed
+// because of it, and the full read starts inside the window.
+function fullReadWindowSkipLine(when, reason) {
+  const r = backupFoldError(reason || "");
+  return "At " + when + " the full read waited for its window: " + r + (/[.!?]$/.test(r) ? "" : ".");
+}
+
+// fullReadWaitingLine: a full read DBTrail chose on its own and the window
+// held back, from the schedule's full_read_waiting fields: until when, the
+// window, and why the read is needed.
+function fullReadWaitingLine(sch) {
+  const win = sch.full_reads_between ? " DBTrail starts full reads on its own only " + fullReadsWords(sch.full_reads_between) + "." : "";
+  const c = String(sch.full_read_waiting_why || "").trim();
+  const why = c ? " It is needed because " + c + (/[.!?]$/.test(c) ? "" : ".") : "";
+  if (!sch.full_read_waiting_for) {
+    return "A full read is waiting, and no run of this schedule starts inside its window, so it does not start until the window or the schedule changes." + win + why;
+  }
+  return "A full read is waiting for " + utcLabel(sch.full_read_waiting_for) + "." + win + why;
+}
+
 // unconfirmedSkipText: the skip the schedule records when nothing was indexed
 // since the previous snapshot and the source cannot confirm that capture
 // recorded everything it wrote (#2659). Matched on the reason's fixed words
@@ -12571,6 +12606,7 @@ function backupScheduleCard(cur, b) {
   } else {
     let line = "Every " + sch.every + " at " + sch.at + " UTC" +
       (sch.full_every ? ", with a full read every " + sch.full_every : "") +
+      (sch.full_reads_between ? ", full reads DBTrail starts on its own only " + fullReadsWords(sch.full_reads_between) : "") +
       (sch.upload_every ? ", sent to S3 every " + sch.upload_every + (b.s3_destination ? "" : " (not in use: no S3 destination)") : "") + ".";
     if (sch.runnable && sch.next_run) line += " Next: " + utcLabel(sch.next_run) + ".";
     if (!sch.runnable) {
@@ -12674,6 +12710,20 @@ function backupScheduleCard(cur, b) {
   const fullWrap = el("div", { class: "bk-sched-full", "data-sched-edit": "1" },
     el("p", { class: "form-hint", text: "Read the whole database again every" }), full,
     el("p", { class: "form-hint", text: "The runs in between update the copy from the recorded changes and do not read your database. A full read does, so it adds load there while it runs." }));
+  // The window for the full reads DBTrail starts on its own (#3441). Always
+  // sent with the save: what the box holds is what is saved, empty for any
+  // hour. The server checks the grammar and says what is wrong.
+  const fullReads = el("input", { class: "input", type: "text", spellcheck: "false", placeholder: "02:00-05:00",
+    "aria-label": "Full reads DBTrail starts on its own, only between (UTC)", "data-full-reads": "1" });
+  fullReads.value = sch && sch.full_reads_between ? sch.full_reads_between : "";
+  fullReads.style.maxWidth = "140px";
+  fullReads.addEventListener("input", touched);
+  const fullReadsWrap = el("div", { class: "bk-sched-full", "data-sched-edit": "1" },
+    el("p", { class: "form-hint", text: "Full reads DBTrail starts on its own, only between" }),
+    el("span", { class: "bk-sched-at" }, fullReads, el("span", { class: "form-hint", text: "UTC" })),
+    // The rest folded, like the rare cases on the Connect page: the open
+    // card stays one line and one box.
+    cnFine("Which reads", el("p", { class: "form-hint", text: "DBTrail reads every table again on its own when an update would cost clearly more, when an update fails, or when tables were created since the last snapshot. That read takes a global lock on your database and reads every table. Empty means any hour; a window can cross midnight (22:00-03:00). Outside it the copy is updated from the recorded changes, or the run is skipped, and the full read waits. A full read you ask for, here or on the timetable above, is not held." })));
   // How often a snapshot goes to S3 (#2596), only where the server's own
   // entry has an S3 destination: the server says so, since that is the test
   // a save is refused on. Left out of the save otherwise, which keeps
@@ -12693,7 +12743,7 @@ function backupScheduleCard(cur, b) {
     syncUpload();
   }
   save.onclick = () => {
-    const req = { every: every.value, at: at.value.trim(), full_every: full.value };
+    const req = { every: every.value, at: at.value.trim(), full_every: full.value, full_reads_between: fullReads.value.trim() };
     if (upload) req.upload_every = upload.value;
     return saveBackupSchedule(cur.id, req, save, msg);
   };
@@ -12705,7 +12755,7 @@ function backupScheduleCard(cur, b) {
   }
   every.setAttribute("data-sched-edit", "1");
   msg.setAttribute("data-sched-edit", "1");
-  body.append(every, fullWrap);
+  body.append(every, fullWrap, fullReadsWrap);
   if (uploadWrap) body.append(uploadWrap);
   body.append(row, msg);
 
@@ -12755,6 +12805,14 @@ function backupScheduleCard(cur, b) {
       alarmNote = "The next run cannot start.";
       body.append(el("p", { class: "form-msg err", text:
         "The next run cannot start: " + plainWords(sch.next_method_error) + (/[.!?]$/.test(sch.next_method_error) ? "" : ".") }));
+    } else if (sch.runnable && sch.next_method_why_code === "full_read_waiting") {
+      // #3441: the next run would take a full read DBTrail chose on its own,
+      // and the window holds it back. Not an alarm: the operator set the
+      // window. The wait itself, and why the read is needed, is the
+      // fullReadWaitingLine just below, so the reason is not printed twice.
+      body.append(sch.next_method === "skip"
+        ? el("p", { class: "form-hint", text: "Next run will make no snapshot: the full read it needs waits for its window, and an update cannot stand in for it." })
+        : scheduleChainDraw(sch, "Next run will refresh the latest snapshot from the recorded changes; the full read it would take waits for its window."));
     } else if (sch.runnable && sch.next_method === "skip") {
       // #2659: nothing was indexed since the previous snapshot and the
       // source cannot confirm capture, so as things stand the next slot
@@ -12783,6 +12841,12 @@ function backupScheduleCard(cur, b) {
       } else {
         body.append(scheduleChainDraw(sch, nextLine));
       }
+    }
+    // A full read DBTrail chose on its own waits for the window (#3441): the
+    // next run's own choice, or one held after an update (in place of a
+    // failed one, or to include new tables).
+    if (sch.runnable && sch.full_read_waiting) {
+      body.append(el("p", { class: "form-hint", "data-full-read-waiting": "1", text: fullReadWaitingLine(sch) }));
     }
     if (sch.history_unavailable) {
       // Without the run history only what this daemon started since boot is
@@ -12950,6 +13014,11 @@ function backupScheduleCard(cur, b) {
       // and nothing is known to be wrong; the copy's headline says it in
       // amber (snapshotHeroTone).
       body.append(el("p", { class: "form-hint", text: unconfirmedSkipLine(utcLabel(skip.at), skip.reason, sch.runnable && sch.next_method === "skip") }));
+    } else if (skip && fullReadWindowText(skip.reason) && (!run || skip.at >= (run.finished_at || ""))) {
+      // #3441: the window the operator set held a full read back. In grey:
+      // it waits on purpose. An update that failed before it is the last
+      // run's own red line.
+      body.append(el("p", { class: "form-hint", text: fullReadWindowSkipLine(utcLabel(skip.at), skip.reason) }));
     } else if (skip && (!run || skip.at >= (run.finished_at || ""))) {
       alarm = true;
       // The daily cap on full reads the schedule takes on its own (#2006):

@@ -19,6 +19,18 @@ type backupScheduleDTO struct {
 	// UploadEvery is how often a run sends its snapshot to S3 (#2596), empty
 	// for every run.
 	UploadEvery string `json:"upload_every,omitempty"`
+	// FullReadsBetween is the window for full reads DBTrail starts on its
+	// own (#3441), HH:MM-HH:MM UTC; empty for any hour.
+	FullReadsBetween string `json:"full_reads_between,omitempty"`
+	// FullReadWaitingFor / FullReadWaitingWhy: a full read DBTrail chose on
+	// its own is held back by that window, until the slot named (RFC3339;
+	// empty when no slot of the schedule falls inside the window), and the
+	// reason it is needed. Set from the next run's decision, or else from the
+	// loop's record of one it held after an update (in place of a failed
+	// update, or to include new tables). FullReadWaiting says either.
+	FullReadWaiting    bool   `json:"full_read_waiting,omitempty"`
+	FullReadWaitingFor string `json:"full_read_waiting_for,omitempty"`
+	FullReadWaitingWhy string `json:"full_read_waiting_why,omitempty"`
 	// SendEveryMinutes is how often a snapshot reaches S3 as Go parses the
 	// schedule: the upload interval, or the update interval when there is
 	// none (#2596). The page judges the age of the newest S3 copy by it and
@@ -190,6 +202,10 @@ type backupScheduleRequest struct {
 	// (#2658); sent empty it is each update. Otherwise, with the same
 	// rule: empty sends at every run again, omitted keeps the saved one.
 	UploadEvery *string `json:"upload_every"`
+	// FullReadsBetween is the window for full reads DBTrail starts on its
+	// own (#3441). Empty removes it; omitted keeps the saved one, like
+	// FullEvery.
+	FullReadsBetween *string `json:"full_reads_between"`
 }
 
 // scheduleGates resolves what this process can do, for CheckBackupSchedule.
@@ -225,7 +241,8 @@ func (s *Server) scheduleClock() time.Time {
 
 func (s *Server) backupScheduleDTO(ctx context.Context, e ServerEntry, now time.Time) *backupScheduleDTO {
 	sched := *e.BackupSchedule
-	dto := &backupScheduleDTO{Every: sched.Every, At: sched.At, FullEvery: sched.FullEvery, UploadEvery: sched.UploadEvery}
+	dto := &backupScheduleDTO{Every: sched.Every, At: sched.At, FullEvery: sched.FullEvery, UploadEvery: sched.UploadEvery,
+		FullReadsBetween: sched.FullReadsBetween}
 	if dto.At == "" {
 		dto.At = "00:00"
 	}
@@ -276,6 +293,16 @@ func (s *Server) backupScheduleDTO(ctx context.Context, e ServerEntry, now time.
 	} else {
 		dto.Runnable = true
 		method, why, err := ChooseBackupMethod(ctx, e, gates)
+		if err == nil && perr == nil {
+			// The window (#3441) is judged on the slot the next run starts
+			// at, not on the clock of this request: at 01:59 a window that
+			// opens at 02:00 holds nothing back from the 02:00 run.
+			var wait FullReadWait
+			before := method
+			if method, why, wait = HoldFullReadForWindow(p, p.NextRun(now), method, why); method != before {
+				setFullReadWaiting(dto, wait)
+			}
+		}
 		dto.NextMethod = method
 		if err != nil {
 			dto.NextMethodError = err.Error()
@@ -283,6 +310,13 @@ func (s *Server) backupScheduleDTO(ctx context.Context, e ServerEntry, now time.
 			dto.NextMethodWhy = why
 			dto.NextMethodWhyCode = BackupWhyCode(why)
 		}
+	}
+	// A full read the loop held back after an update (in place of a failed
+	// one, or to include new tables), when the next run's own decision did
+	// not say one is waiting. One whose slot has passed is not shown: that
+	// slot decided again.
+	if dto.Runnable && !dto.FullReadWaiting && st.FullReadWaiting && (st.FullReadWait.Until.IsZero() || st.FullReadWait.Until.After(now)) {
+		setFullReadWaiting(dto, st.FullReadWait)
 	}
 	// Unavailable means a daemon that runs the loop could not open its
 	// history, not a process that never has one (serve, a watch with every
@@ -388,6 +422,15 @@ func (s *Server) backupScheduleDTO(ctx context.Context, e ServerEntry, now time.
 		dto.LastFullMissed = fullMiss
 	}
 	return dto
+}
+
+// setFullReadWaiting puts a held full read (#3441) on the rendering.
+func setFullReadWaiting(dto *backupScheduleDTO, wait FullReadWait) {
+	dto.FullReadWaiting = true
+	dto.FullReadWaitingWhy = wait.Cause
+	if !wait.Until.IsZero() {
+		dto.FullReadWaitingFor = wait.Until.UTC().Format(time.RFC3339)
+	}
 }
 
 func scheduleRunFromRecord(run *BaselineRunRecord) *backupScheduleRunDTO {
@@ -506,7 +549,16 @@ func (s *Server) handleBackupScheduleUpdate(w http.ResponseWriter, r *http.Reque
 	default:
 		uploadEvery = defaultUploadEvery(e, req.Every)
 	}
-	sched, err := BackupSchedule{Every: req.Every, At: req.At, FullEvery: fullEvery, UploadEvery: uploadEvery}.Normalized()
+	// The window for full reads DBTrail starts on its own (#3441): the same
+	// rule as the full-read timetable, empty removes it, omitted keeps it.
+	fullReads := ""
+	switch {
+	case req.FullReadsBetween != nil:
+		fullReads = *req.FullReadsBetween
+	case e.BackupSchedule != nil:
+		fullReads = e.BackupSchedule.FullReadsBetween
+	}
+	sched, err := BackupSchedule{Every: req.Every, At: req.At, FullEvery: fullEvery, UploadEvery: uploadEvery, FullReadsBetween: fullReads}.Normalized()
 	if err != nil && req.UploadEvery == nil && uploadEvery != "" && strings.TrimSpace(e.BaselineS3) == "" {
 		// The saved upload interval is inert (the server lost its S3
 		// destination) and the page no longer shows the row that sets it, so
@@ -514,8 +566,17 @@ func (s *Server) handleBackupScheduleUpdate(w http.ResponseWriter, r *http.Reque
 		// new update interval left too short is dropped; with the destination
 		// still there the refusal stands, and a live setting is never lost
 		// unasked.
-		if dropped, derr := (BackupSchedule{Every: req.Every, At: req.At, FullEvery: fullEvery}).Normalized(); derr == nil {
+		if dropped, derr := (BackupSchedule{Every: req.Every, At: req.At, FullEvery: fullEvery, FullReadsBetween: fullReads}).Normalized(); derr == nil {
 			sched, err = dropped, nil
+		}
+	}
+	if err == nil {
+		// A window no run of the schedule starts in would hold back every
+		// full read DBTrail starts on its own, forever. Refused at the save,
+		// not in Parse: a file edited by hand into that shape still runs its
+		// updates, and the page says the full read waits for no slot.
+		if p, perr := sched.Parse(); perr == nil {
+			err = fullReadWindowNeverMet(sched, p)
 		}
 	}
 	if err != nil {
@@ -597,7 +658,7 @@ func (s *Server) handleBackupScheduleUpdate(w http.ResponseWriter, r *http.Reque
 	if p, err := sched.Parse(); err == nil {
 		slog.Warn("snapshot schedule saved: every run publishes a full-table snapshot",
 			"server", e.Name, "every", p.Every, "backups_per_30d", p.BackupsPer30Days(), "local_only", e.BaselineS3 == "",
-			"full_every", p.FullEvery, "full_copies_per_30d", p.FullCopiesPer30Days())
+			"full_every", p.FullEvery, "full_copies_per_30d", p.FullCopiesPer30Days(), "full_reads_between", sched.FullReadsBetween)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"schedule": withholdScheduleTables(r, s.backupScheduleDTO(r.Context(), e, now))})
 }

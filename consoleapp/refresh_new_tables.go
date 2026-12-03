@@ -312,6 +312,13 @@ func (b *backupScheduler) newTablesPlanner(e console.ServerEntry) func(all []str
 		if next, held := b.newTablesHeld(e.ID, time.Now().UTC()); held {
 			return console.NewTablesActionNotPossible, console.NewTablesHeldReason(newTablesMaxAttempts, next)
 		}
+		// The window for full reads DBTrail starts on its own (#3441). Asked
+		// here so the update's record says when the read may start, and
+		// again by includeNewTables, since the update may end after the
+		// window closes.
+		if wait, win, held := b.fullReadHeld(cur, fullReadClock(), console.BackupWhyNewTablesPrefix); held {
+			return console.NewTablesActionNotPossible, console.FullReadAllowedAfter(win, wait.Until)
+		}
 		names := make(map[string]bool, len(all))
 		for _, n := range all {
 			names[n] = true
@@ -360,6 +367,15 @@ func (b *backupScheduler) includeNewTables(e console.ServerEntry, done console.B
 	now := time.Now().UTC()
 	stamp := now.Format(time.RFC3339)
 	n := len(pending.names)
+	// The planner asked the window when the update planned the read; the
+	// update may have ended after it closed (#3441). Nothing is counted: the
+	// first update inside the window plans the read again.
+	if wait, win, held := b.fullReadHeld(e, fullReadClock(), console.BackupWhyNewTablesPrefix); held {
+		slog.Info("snapshot schedule: the update left out tables created after the previous snapshot; the full read to include them waits for the window set for full reads DBTrail starts on its own",
+			"server", e.Name, "id", e.ID, "count", n, "full_reads_between", win.String())
+		b.sup.deferNewTablesPromise(e.ID, console.FullReadAllowedAfter(win, wait.Until))
+		return
+	}
 	slog.Info("snapshot schedule: the update left out tables created after the previous snapshot; taking a full read to include them",
 		"server", e.Name, "id", e.ID, "count", n, "tables", strings.Join(done.NewTables, ","), "attempt", pending.attempts+1)
 	if b.startFull(e, stamp, now, "", console.NewTablesWhy(n)) {
