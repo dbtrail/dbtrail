@@ -676,6 +676,29 @@ func TestPortStatusOffersPortConnect3440(t *testing.T) {
 	}
 	t.Logf("port status printed:\n%s", out.String())
 	inOrderText(t, out.String(), "From this machine, with no password to type:", "bintrail-console port connect <server name>", "From another machine, the user is a server's name (bintrail-console server list):", "mysql -h 127.0.0.1 -P 3309 -u <server name> -p")
+
+	// Another machine's DBTrail (--url): its file is not on this machine,
+	// so port connect is not offered, and the line is the one it always was.
+	real := c.base
+	c.base = "http://203.0.113.9:8090"
+	c.hc = &http.Client{Transport: hostRewrite{to: strings.TrimPrefix(real, "http://")}}
+	out.Reset()
+	if err := runPortStatus(context.Background(), c, &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "port connect") || !strings.Contains(out.String(), "The MySQL port is on. The user is a server's name (bintrail-console server list):\n\n  mysql -h 127.0.0.1 -P 3309 -u <server name> -p") {
+		t.Errorf("remote port status:\n%s", out.String())
+	}
+}
+
+// hostRewrite sends every request to the fake daemon, whatever host the
+// client believes it is talking to.
+type hostRewrite struct{ to string }
+
+func (h hostRewrite) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.URL.Host = h.to
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 func inOrderText(t *testing.T, text string, parts ...string) {
