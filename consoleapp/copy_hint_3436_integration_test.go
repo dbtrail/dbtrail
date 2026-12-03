@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/client"
+	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/readrouter"
@@ -45,7 +46,12 @@ func TestIntegrationCopyHint_3436(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ent, err := reg.Add(console.ServerEntry{Name: "srvh", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
+	routeDSN := routeAccountDSN(t, sourceDSN)
+	routeCfg, err := drivermysql.ParseDSN(routeDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent, err := reg.Add(console.ServerEntry{Name: "srvh", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: routeDSN, BaselineDir: baseDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,14 +74,19 @@ func TestIntegrationCopyHint_3436(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-served })
 	addr := ln.Addr().String()
 
-	// ran counts the statements the source ran (or explained) that read the
-	// table: performance_schema's digests, by the test schema.
+	// ran counts the statements naming the table that the source ran (an
+	// EXPLAIN and a PREPARE included) on the port's connections: the
+	// statement history of the threads of the account the port forwards
+	// with, which is this test's own. Not the digest table, which a shared
+	// server may have filled (performance_schema_digests_size), past which
+	// new statements are counted under no text at all.
 	ran := func(t *testing.T, table string) int {
 		t.Helper()
 		var n int
-		err := srcDB.QueryRow(`SELECT COUNT(*) FROM performance_schema.events_statements_summary_by_digest
-			WHERE SCHEMA_NAME = ? AND DIGEST_TEXT LIKE ? AND (DIGEST_TEXT LIKE 'SELECT%' OR DIGEST_TEXT LIKE 'EXPLAIN%' OR DIGEST_TEXT LIKE 'PREPARE%')`,
-			srcName, "%`"+table+"`%").Scan(&n)
+		err := srcDB.QueryRow(`SELECT COUNT(*) FROM performance_schema.events_statements_history h
+			JOIN performance_schema.threads th ON th.THREAD_ID = h.THREAD_ID
+			WHERE th.PROCESSLIST_USER = ? AND h.SQL_TEXT LIKE ?`,
+			routeCfg.User, "%"+table+"%").Scan(&n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -159,7 +170,7 @@ func TestIntegrationCopyHint_3436(t *testing.T) {
 		t.Errorf("without the hint: SHOW WARNINGS %q", w)
 	}
 	if n := ran(t, "orders"); n == 0 {
-		t.Error("the source's digests do not show the statement MySQL ran: the check above proves nothing")
+		t.Error("the source's statement history does not show the statement MySQL ran: the check above proves nothing")
 	}
 
 	// SHOW ROUTER STATUS counts the hinted statements apart.
