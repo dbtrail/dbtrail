@@ -106,8 +106,10 @@ const lossTail = ": changes committed before it were not captured, and the last 
 // capture without being the capture: a snapshot that found none. from is where
 // the slot starts. If the capture had started (it saved a position, or where
 // its slot stood) or the index holds changes, the slot it was reading is gone,
-// and the loss is recorded, ending now. To be called before anything is read
-// from the source, so the loss ends before what that read holds.
+// and the loss is recorded, ending a second from now. To be called before
+// anything is read from the source, so the loss ends about where that read
+// starts: readers that allow for clocks that differ can still count that read
+// as inside the loss, and another full read may be needed.
 //
 // It is not fenced by the capture's owner: the caller is not a capture run,
 // and the row it writes is the one a lost slot is stamped in from anywhere.
@@ -134,7 +136,13 @@ func RecordSlotCreated(ctx context.Context, db *sql.DB, slot string, from uint64
 	case err == nil && flavor != pgFlavor:
 		return fmt.Errorf("pgstreamrun: record a new replication slot: the index is of a %q source", flavor)
 	}
-	if saved == 0 && recorded.V == 0 {
+	if recorded.Valid && recorded.V == from {
+		// The capture attached to this slot before this call came.
+		known, err := lossKnown(ctx, tx, from)
+		if err != nil || known {
+			return err
+		}
+	} else if saved == 0 && recorded.V == 0 {
 		held, err := holdsChanges(ctx, tx)
 		if err != nil || !held {
 			return err
@@ -149,6 +157,23 @@ func RecordSlotCreated(ctx context.Context, db *sql.DB, slot string, from uint64
 	}
 	logger.Error("pgstreamrun: capture permanently lost changes; the loss is recorded", "detail", detail)
 	return nil
+}
+
+// lossKnown reports whether there is nothing to record for a slot the capture
+// is already reading from: it recorded the loss itself when it attached, or the
+// index holds no change from before the slot. Left to record: a capture that
+// had no start on record took the slot as its first one, over the changes of
+// an earlier slot.
+func lossKnown(ctx context.Context, tx indexTx, from uint64) (bool, error) {
+	var known bool
+	err := tx.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT gap_lost_at FROM stream_state WHERE id = 1) >= (SELECT claimed_at FROM capture_owner WHERE id = 1), FALSE)
+		OR NOT (COALESCE((SELECT start_pos FROM binlog_events FORCE INDEX (PRIMARY) ORDER BY event_id LIMIT 1) < ?, FALSE)
+		     OR COALESCE((SELECT binlog_pos FROM schema_changes ORDER BY id LIMIT 1) < ?, FALSE))`, from, from).Scan(&known)
+	if err != nil {
+		return false, fmt.Errorf("pgstreamrun: read whether the loss before the new slot is recorded: %w", err)
+	}
+	return known, nil
 }
 
 // indexTx is the transaction these writes are made in: recordAttached's

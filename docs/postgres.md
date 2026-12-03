@@ -718,7 +718,19 @@ Known limits of that record:
 - If no position was saved and the start of the capture is not on record (an
   index from 0.160.0 or earlier, or after `bintrail-pg reset`), the loss is
   recorded only by the run that makes the new slot. If that write fails, the
-  next run takes the slot as its first one and records nothing.
+  next run takes the slot as its first one and records nothing. The same when a
+  snapshot of the web interface makes the slot and cannot write to an index that
+  the new version has not opened yet.
+- The snapshot that makes the slot can itself be counted as inside the loss,
+  since the loss ends about when that snapshot starts and clocks may differ.
+  Its tables are then answered by your PostgreSQL, and past moments of them are
+  refused, until another full read.
+- A snapshot taken with `bintrail-pg baseline` after the slot was lost, without
+  `bintrail-pg reset` first, falls inside the loss: take another one once
+  capture is attached.
+- Moving the slot forward by hand records a loss when capture attaches, even if
+  nothing is missing. `pg_upgrade` to 17 or later can ask for that before it
+  keeps the slot.
 
 #### A source that stops answering
 

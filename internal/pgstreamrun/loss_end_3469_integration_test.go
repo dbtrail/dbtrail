@@ -4,6 +4,7 @@ package pgstreamrun_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dbtrail/dbtrail/internal/pgbaseline"
@@ -279,6 +281,141 @@ func TestIntegrationPGLossEndsWhereTheNewSlotStarts_3469(t *testing.T) {
 		testutil.MustExec(t, db, "INSERT INTO stream_state (id, mode, flavor, server_id, last_checkpoint) VALUES (1, 'gtid', 'mysql', 1, UTC_TIMESTAMP())")
 		if err := pgstreamrun.RecordSlotCreated(t.Context(), db, "s", 1, slog.Default()); err == nil {
 			t.Error("a loss was recorded over another source's state")
+		}
+	})
+}
+
+// handSlot makes the slot and returns where it starts.
+func (r *resumeRig) handSlot() uint64 {
+	r.t.Helper()
+	r.exec(fmt.Sprintf("SELECT pg_create_logical_replication_slot('%s', 'pgoutput')", r.slot))
+	var s string
+	if err := r.pg.QueryRow(r.ctx, "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=$1", r.slot).Scan(&s); err != nil {
+		r.t.Fatal(err)
+	}
+	lsn, err := pglogrepl.ParseLSN(s)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return uint64(lsn)
+}
+
+// waitAttached waits until the running capture recorded where its slot starts.
+func (r *resumeRig) waitAttached(from uint64) {
+	r.t.Helper()
+	waitForWhileRunning(r.t, 10*time.Second, r.running, func() bool {
+		var at sql.Null[uint64]
+		_ = r.index.QueryRow("SELECT pg_slot_from_lsn FROM stream_state WHERE id = 1").Scan(&at)
+		return at.Valid && at.V == from
+	}, "where the slot starts")
+}
+
+func (r *resumeRig) recordCreated(from uint64) {
+	r.t.Helper()
+	if err := pgstreamrun.RecordSlotCreated(r.ctx, r.index, r.slot, from, slog.Default()); err != nil {
+		r.t.Fatalf("RecordSlotCreated: %v", err)
+	}
+}
+
+// The capture attaches to the slot a snapshot made before the snapshot's call.
+func TestIntegrationPGSlotCreatedLate_3469(t *testing.T) {
+	// fresh is an index a capture never ran on, with its tables.
+	fresh := func(t *testing.T, name string) *resumeRig {
+		r := newResumeRig(t, name, 50)
+		r.start()()
+		if _, err := r.index.Exec("DELETE FROM stream_state"); err != nil {
+			t.Fatal(err)
+		}
+		r.dropSlot()
+		return r
+	}
+	t.Run("first run, no position saved", func(t *testing.T) {
+		r := fresh(t, "late1")
+		from := r.handSlot()
+		stop := r.start()
+		r.waitAttached(from)
+		r.recordCreated(from)
+		stop()
+		r.noLoss("a healthy first run")
+	})
+	t.Run("first run, a position saved", func(t *testing.T) {
+		r := fresh(t, "late2")
+		from := r.handSlot()
+		stop := r.start()
+		r.insert(1)
+		r.waitSavedAt(1)
+		r.recordCreated(from)
+		stop()
+		r.noLoss("a healthy first run")
+	})
+	t.Run("a loss the capture recorded, a position saved", func(t *testing.T) {
+		r := newResumeRig(t, "late3", 50)
+		r.slotLost()
+		before := r.loss()
+		time.Sleep(1100 * time.Millisecond)
+		from := r.handSlot()
+		stop := r.start()
+		waitForWhileRunning(t, 10*time.Second, r.running, func() bool { return r.loss() != before }, "the loss")
+		l := r.loss()
+		time.Sleep(1100 * time.Millisecond)
+		r.recordCreated(from)
+		stop()
+		if after := r.loss(); after != l {
+			t.Errorf("the loss the capture recorded changed: %+v, was %+v", after, l)
+		}
+	})
+	t.Run("a loss the capture recorded, no position saved", func(t *testing.T) {
+		defer pgstreamrun.SetMaxTxnRowsForTest(100)()
+		r := newResumeRig(t, "late4", 50)
+		r.cutFirst(1000, 600)
+		r.dropSlot()
+		r.insert(5001)
+		from := r.handSlot()
+		stop := r.start()
+		r.waitAttached(from)
+		l := r.covered(time.Now().UTC().Add(-time.Second))
+		time.Sleep(1100 * time.Millisecond)
+		r.recordCreated(from)
+		stop()
+		if after := r.loss(); after != l {
+			t.Errorf("the loss the capture recorded changed: %+v, was %+v", after, l)
+		}
+	})
+	// No start on record: the capture takes the slot as its first one, so the
+	// snapshot's call is what is left to record the loss.
+	t.Run("a loss nobody recorded", func(t *testing.T) {
+		defer pgstreamrun.SetMaxTxnRowsForTest(100)()
+		r := newResumeRig(t, "late5", 50)
+		r.cutFirst(1000, 600)
+		if _, err := r.index.Exec("UPDATE stream_state SET pg_slot_from_lsn = NULL"); err != nil {
+			t.Fatal(err)
+		}
+		r.dropSlot()
+		lost := r.insertTimed(5001)
+		from := r.handSlot()
+		stop := r.start()
+		r.waitAttached(from)
+		r.noLoss("before the snapshot's call")
+		r.recordCreated(from)
+		stop()
+		r.covered(lost)
+	})
+	// Nothing in the history and no position: where the slot stood is the only
+	// trace of the earlier capture.
+	t.Run("a slot gone over an empty history", func(t *testing.T) {
+		r := newResumeRig(t, "late6", 50)
+		stop := r.start()
+		waitForWhileRunning(t, 10*time.Second, r.running, func() bool {
+			var at sql.NullInt64
+			_ = r.index.QueryRow("SELECT pg_slot_from_lsn FROM stream_state WHERE id = 1").Scan(&at)
+			return at.Valid
+		}, "where the slot starts")
+		stop()
+		r.dropSlot()
+		lost := r.insertTimed(1)
+		r.snapshot()
+		if l := r.loss(); !l.at.Valid || lost.After(l.at.Time) {
+			t.Errorf("the missing change at %s is outside the recorded loss %+v", lost, l)
 		}
 	})
 }
