@@ -3239,6 +3239,31 @@ router's; `--sql-memory` sets this service's alone.
 While no PostgreSQL server is listed nothing runs on the copy, and nothing is
 said (`verdict` is `idle`).
 
+
+What each part is given, on a machine that runs all of DBTrail for PostgreSQL
+servers (one server in fresh mode, one `install-server.sh` installation), in
+MiB. The history store is its buffer pool and about 500 more, less on a small
+machine; the Go limits are `GOMEMLIMIT`, which Go aims at and can pass, and
+the largest the two services are expected to hold. A report is charged
+2,304 MiB (2 GB of SQL memory and 256 MiB).
+
+| | 4 GB | 8 GB | 16 GB | 32 GB |
+|---|---|---|---|---|
+| Memory the machine has | 3,890 | 7,884 | 15,665 | 32,100 |
+| History store (its buffer pool) | 1,150 (896) | 1,536 (1,024) | 3,584 (3,072) | 7,680 (7,168) |
+| PostgreSQL port, Go | 972 | 1,971 | 3,916 | 8,025 |
+| Capture and web interface, Go | 778 | 1,576 | 3,133 | 6,420 |
+| Left over by [the rule above](#a-report-without-memory-to-run) | 512 | 512 | 512 | 512 |
+| Left for reports with all of that in use | 478 | 2,289 | 4,520 | 9,463 |
+| Reports at once then (one always runs) | 1 | 1 | 1 | 4 |
+
+The last row is the worst moment: the port has fallen behind and a snapshot
+update runs, both at their limit. Most of the time they hold much less (on a
+16 GB machine under a full write load the port's Go heap was about 1,800 MB
+in the median, and the capture service's 20 MB between updates), and more
+reports run at once, up to `--workers`. The memory is measured on the 16 GB
+machine, and worked out from the same rules on the others.
+
 The factory settings (four workers at 2 GB) can ask for more than a 16 GB
 machine has with the index MySQL's default buffer pool on it, so the router
 warns there. A 16 GB machine has about 15.3 GiB to give; with one PostgreSQL
