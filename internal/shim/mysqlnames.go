@@ -53,7 +53,10 @@ func (h *Handler) nameAsMySQL(res *mysql.Result, stmt string) {
 // alias. Nil when the select list cannot be lined up with the answer's
 // columns one to one: a star, a statement that is not a SELECT, a list of
 // another length, a version comment (/*!...*/, which MySQL runs), a string
-// with a backslash, or text this reading does not know.
+// with a backslash, or text this reading does not know. So is the copy's own
+// SQL, which a client of <server>@copy may write: * EXCLUDE (...),
+// COLUMNS(...), DISTINCT ON (...), an alias before a colon (total: sum(x)),
+// a :: cast. The copy names those columns, and no MySQL would.
 //
 // The rule is the one sqlsandbox's postgresColumnNames follows for the
 // PostgreSQL port: name a column only when sure, and never fail a
@@ -77,7 +80,7 @@ func mysqlColumnNames(stmt string, n int) (names []string) {
 	}
 	out := make([]string, n)
 	for i, it := range items {
-		if len(it) == 0 || isStarItem(it) {
+		if len(it) == 0 || isStarItem(it) || copyDialectItem(it) {
 			return nil
 		}
 		out[i] = mysqlItemName(stmt, it)
@@ -300,6 +303,10 @@ func mysqlSelectList(toks []myTok) (items [][]myTok, ok bool) {
 	}
 	i++
 	for i < len(toks) && toks[i].kind == tkWord && mysqlSelectOptions[strings.ToLower(toks[i].text)] {
+		if toks[i].is("distinct") && i+1 < len(toks) && toks[i+1].is("on") {
+			// The copy's DISTINCT ON (...): its list is not MySQL's.
+			return nil, false
+		}
 		i++
 	}
 	var cur []myTok
@@ -330,10 +337,41 @@ list:
 	return append(items, cur), true
 }
 
-// isStarItem says the item is a star (*) or a table's (t.*, db.t.*).
+// isStarItem says the item holds a star that stands for columns: *, t.*,
+// db.t.*, and the copy's own * EXCLUDE (...), * REPLACE (...). A * after an
+// operand is a product, and count(*)'s follows a parenthesis.
 func isStarItem(it []myTok) bool {
-	last := it[len(it)-1]
-	return last.kind == tkOp && last.text == "*" && (len(it) == 1 || it[len(it)-2].kind == tkDot)
+	for i, t := range it {
+		if t.kind == tkOp && t.text[0] == '*' && (i == 0 || it[i-1].kind == tkDot) {
+			return true
+		}
+	}
+	return false
+}
+
+// copyDialectItem says the item is written in the copy's own SQL, which
+// <server>@copy takes and MySQL does not: a name before a colon (total:
+// sum(x)) or a :: cast, both a colon outside parentheses, and COLUMNS(...),
+// which stands for any number of columns. The copy's names stay.
+func copyDialectItem(it []myTok) bool {
+	depth := 0
+	for i, t := range it {
+		switch t.kind {
+		case tkOpen:
+			depth++
+		case tkClose:
+			depth--
+		case tkOp:
+			if depth == 0 && strings.Contains(t.text, ":") {
+				return true
+			}
+		case tkWord:
+			if t.is("columns") && i+1 < len(it) && it[i+1].kind == tkOpen {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mysqlLiteralWords are the reserved words that are a value: an item ending
@@ -397,6 +435,12 @@ func mysqlItemName(stmt string, it []myTok) string {
 	// be an alias, with nothing before it: noAliasAfter is not sure of them.
 	if !noAliasAfter(top) {
 		return ""
+	}
+	if len(it) == 1 && it[0].is("null") {
+		// A lone NULL is headed NULL however it is written (null, Null:
+		// measured on 8.0.46 and 8.4.13); TRUE, FALSE and a NULL inside an
+		// expression (n IS null) keep their spelling.
+		return "NULL"
 	}
 	name := stmt[it[0].start:it[len(it)-1].end]
 	if len(name) > mysqlNameMax {

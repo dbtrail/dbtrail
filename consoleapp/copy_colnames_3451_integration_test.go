@@ -121,6 +121,8 @@ func TestIntegrationCopyColumnNamesAsMySQL(t *testing.T) {
 		"SELECT DISTINCT n+1 FROM orders",
 		"SELECT n + CASE WHEN n>1 THEN 1 ELSE 0 END, (n)+(x) FROM orders",
 		"SELECT 1+1",
+		"SELECT null, true, false, Null, NULL, TRUE",
+		"SELECT n IS null, n = true FROM orders",
 		"SELECT n+orders.n, n*`orders`.`x` FROM orders",
 		"SELECT count(*), count(*) FROM orders",
 		// An alias, a bare column and a column in parentheses: the copy
@@ -141,6 +143,30 @@ func TestIntegrationCopyColumnNamesAsMySQL(t *testing.T) {
 	}
 	if got := names(only, "copy", prepared, 5, 0); !reflect.DeepEqual(got, want) {
 		t.Errorf("prepared over %s@copy: columns %q, MySQL's %q", ent.ID, got, want)
+	}
+
+	// The copy's own SQL, which <server>@copy takes and MySQL does not:
+	// each column keeps the name the copy's engine gives it, here an
+	// in-memory engine over a table of the same columns.
+	duck, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duck.Close()
+	if _, err := duck.Exec("CREATE TABLE orders (id INTEGER, status VARCHAR, x INTEGER, n INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"SELECT * EXCLUDE (id, x, n) FROM orders",
+		"SELECT COLUMNS('status') FROM orders",
+		"SELECT DISTINCT ON (status) n+1, status FROM orders",
+		"SELECT total: sum(x) FROM orders",
+		"SELECT n::VARCHAR, n+1 FROM orders",
+	} {
+		want := names(duck, "the copy's engine", stmt)
+		if got := names(only, "copy", stmt); !reflect.DeepEqual(got, want) {
+			t.Errorf("%q over %s@copy: columns %q, the copy's engine names them %q", stmt, ent.ID, got, want)
+		}
 	}
 
 	// What the port leaves as the copy names it, said in the log: a lone

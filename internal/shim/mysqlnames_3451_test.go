@@ -63,6 +63,10 @@ func TestMySQLColumnNames_asMeasuredOnMySQL(t *testing.T) {
 		{"SELECT 'abc', 1, 1.50, -1, NULL, TRUE, 0x41, 'a' 'b'", []string{"", "1", "1.50", "-1", "NULL", "TRUE", "", ""}},
 		{"SELECT 'a,b', \"x\", 'it''s', _utf8mb4'q', N'z'", []string{"", "", "", "", ""}},
 		{"SELECT 1e3, X'41', x'41', 0b1 FROM orders", []string{"1e3", "", "", ""}},
+		// A lone NULL is NULL in any case; true and false as written, and so
+		// is a null inside an expression.
+		{"SELECT null, true, false, Null, True, NULL, TRUE, FALSE", []string{"NULL", "true", "false", "NULL", "True", "NULL", "TRUE", "FALSE"}},
+		{"SELECT n IS null, n <=> null, n = true FROM orders", []string{"n IS null", "n <=> null", "n = true"}},
 		{"SELECT 'x'+0 FROM orders", []string{"'x'+0"}},
 		// 0x41 is one token: n+0x41 as written.
 		{"SELECT n+0x41 FROM orders", []string{"n+0x41"}},
@@ -163,6 +167,14 @@ func TestMySQLColumnNames_nothingWhenNotSure(t *testing.T) {
 		{"SELECT n+1 -- c\r+1 FROM orders", 1},    // a carriage return in a line comment
 		{"SELECT {fn now()}, n+1 FROM orders", 2}, // ODBC escape
 		{"SELECT 1+1 EXCEPT SELECT 2", 1},
+		// The copy's own SQL, which <server>@copy takes: the copy's names.
+		{"SELECT * EXCLUDE (id, x, n) FROM orders", 1},
+		{"SELECT n+1, o.* REPLACE (n+1 AS n) FROM orders o", 2},
+		{"SELECT COLUMNS('status') FROM orders", 1},
+		{"SELECT n+1, columns('s.*') FROM orders", 2},
+		{"SELECT DISTINCT ON (status) n+1, status FROM orders", 2},
+		{"SELECT total: sum(x) FROM orders", 1},
+		{"SELECT n::VARCHAR, n+1 FROM orders", 2},
 		{"SELECT n+1 FROM orders\xff", 1}, // not UTF-8
 	} {
 		if got := mysqlColumnNames(c.stmt, c.n); got != nil {
