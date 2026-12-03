@@ -3878,6 +3878,13 @@ error 1235, which names the construct and how to write it for the copy:
 | `_binary'x'`, `/*! ... */` | the string alone, the statement without the comment |
 | a `LIMIT` inside an `IN`, `ALL`, `ANY` or `SOME` subquery (MySQL itself refuses it with error 1235) | the `LIMIT` in a derived table: `IN (SELECT a FROM (SELECT a FROM t LIMIT 2) AS d)` |
 
+Three statements clients send on their own are answered by the port, each
+with one row as MySQL gives it, when sent alone: `SELECT DATABASE()` (the
+database the connection is on, `NULL` before any `USE`; the `mysql` client
+sends it before every `USE`), `SELECT VERSION()` (the port's `8.0.11`) and
+`SELECT 1`. In any other statement, `DATABASE()` and `VERSION()` are refused
+as the table says.
+
 `LIMIT offset, count` is written for the copy before it runs: `LIMIT 10, 5`
 is sent as `LIMIT 5 OFFSET 10`, the only spelling the copy reads, in the
 statement, in a subquery, in a CTE and on either side of a `UNION`, and in a

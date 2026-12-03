@@ -763,8 +763,13 @@ func handleConn(ctx context.Context, c net.Conn, db *sql.DB, srv *server.Server,
 	session := shim.NewSession(mysqlConn, handler)
 	for {
 		if err := session.HandleCommand(); err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				slog.Debug("connection ended", "err", err, "remote", c.RemoteAddr())
+			switch {
+			case errors.Is(err, net.ErrClosed):
+			case shim.ClientEnded(err):
+				slog.Debug("connection ended", "err", err.Error(), "remote", c.RemoteAddr())
+			default:
+				// The port closed it on its own: say why (#3437).
+				slog.Warn("shim: the port closed a client connection", "reason", err.Error(), "remote", c.RemoteAddr())
 			}
 			return
 		}
