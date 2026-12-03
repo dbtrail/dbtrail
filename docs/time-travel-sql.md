@@ -1839,8 +1839,10 @@ MySQL Shell prints the same notes as `Note (code 1105): ...`.
 - A statement with warnings of its own keeps them: `SHOW WARNINGS` and `\W`
   list them, then the note. After an OK (a `SET`, an `INSERT`) the count is
   MySQL's plus one. After rows MySQL sent, the count says 1 even when MySQL
-  raised warnings of its own, because the port does not receive MySQL's count
-  for those. It never did, for any client.
+  raised warnings of its own: on a MySQL source the port does not receive
+  MySQL's count for rows it forwards (its connection to MySQL uses
+  `CLIENT_DEPRECATE_EOF`, and the count on the packet that ends the rows is
+  not read there). That was already so for every client before the note.
 - Statements the port answers itself get no note: `SHOW ROUTER STATUS`,
   `SHOW WARNINGS`, a `USE` typed in the `mysql` client, a `SELECT DATABASE()`
   on a `<server>@copy` connection, and the `_flashback`, `_snapshot` and

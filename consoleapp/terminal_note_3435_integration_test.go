@@ -118,8 +118,9 @@ func TestIntegrationTerminalAnswerNote_3435(t *testing.T) {
 			// note. The count on a resultset MySQL streamed is the note's
 			// alone: go-mysql's client does not read the count off the packet
 			// that ends a resultset under CLIENT_DEPRECATE_EOF, which the
-			// port needs for session tracking (#2127), so the port never had
-			// MySQL's count there, for any client.
+			// port's connection to a MySQL source uses (session tracking,
+			// #2127), so on such a source the port has never had MySQL's
+			// count there, for any client.
 			_, n, shown = ask(t, c, "SELECT 1/0")
 			if n != 1 || len(shown) != 2 || shown[0] != "Warning|1365|Division by 0" || !strings.HasPrefix(shown[1], "Note|1105|answered by MySQL: ") {
 				t.Errorf("SELECT 1/0: %d warning(s), %q; want 1 and MySQL's warning listed before the note", n, shown)
