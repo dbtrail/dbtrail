@@ -38,35 +38,38 @@ last ran.`,
 
 var portCmd = &cobra.Command{
 	Use:   "port",
-	Short: "Turn on the MySQL port (3309) and get its password, from the terminal",
-	Long: `Turn the MySQL port on and off, and get its password.
+	Short: "Turn on DBTrail's port for SQL clients and get its password, from the terminal",
+	Long: `Turn DBTrail's port for SQL clients on and off, and get its password.
 
   bintrail-console port on            turn it on; prints the password, once
-  bintrail-console port connect shop  open the mysql client, logged in
+  bintrail-console port connect shop  open your database's SQL client, logged in
   bintrail-console port status
   bintrail-console port new-password  replace the password
-  bintrail-console port cert          print its TLS certificate, for clients to check it
-  bintrail-console port routing on    send what the copy cannot answer to MySQL
   bintrail-console port mode shop fast  answer shop from its last snapshot alone
-  bintrail-console port max-behind shop 5m  past 5 minutes behind its source, MySQL answers shop
   bintrail-console port off
 
-Connect with the mysql client. The user is the server's name:
+On DBTrail's machine, "port connect shop" needs no password typed. From another
+machine, the setting and the password are the same for either client.
+
+With a PostgreSQL server the port is 5433, the database is the server's name,
+and the user can be any name that is not an application login:
+
+  psql "host=127.0.0.1 port=5433 dbname=shop user=` + pgPortUser + ` sslmode=require"
+
+The PostgreSQL router reads the mode. What the copy is not known to answer as
+PostgreSQL does goes to your PostgreSQL, read-only, as the server's forwarding
+user, or as the user DBTrail connects with when the server allows it
+(bintrail-console server forward-user); a server with neither is not served.
+
+With the mysql client the port is 3309 and the user is the server's name:
 
   mysql -h 127.0.0.1 -P 3309 -u shop -p
 
-With PostgreSQL servers the same setting and password open the PostgreSQL
-port (5433), and the server's name is the database:
+These are for that port alone:
 
-  psql "host=127.0.0.1 port=5433 dbname=shop user=app sslmode=require"
-
-On DBTrail's machine, "port connect shop" opens psql there, logged in.
-
-There, routing and max-behind do not apply, and mode is read by the
-PostgreSQL router. Until a server has a forwarding user, the copy answers it
-alone; once one is set (bintrail-console server forward-user), what the copy
-is not known to answer as PostgreSQL does goes to your PostgreSQL as that
-user, read-only.`,
+  bintrail-console port routing on    send what the copy cannot answer to the source
+  bintrail-console port max-behind shop 5m  past 5 minutes behind, the source answers shop
+  bintrail-console port cert          print its TLS certificate, for clients to check it`,
 }
 
 var (
@@ -169,7 +172,7 @@ the whole day. --full-reads-any-time removes it. A full read you ask for
 	}
 	routing := &cobra.Command{
 		Use:       "routing on|off",
-		Short:     "Send the statements the copy cannot answer to MySQL (Engine Routing)",
+		Short:     "On port 3309, send the statements the copy cannot answer to the source (Engine Routing)",
 		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
 		ValidArgs: []string{"on", "off"},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -189,7 +192,7 @@ the whole day. --full-reads-any-time removes it. A full read you ask for
   bintrail-console port mode shop fast     answer from the last snapshot alone
   bintrail-console port mode shop fresh    lay the newest captured changes over it
 
-Fresh, the default, answers about as far behind your MySQL as capture,
+Fresh, the default, answers about as far behind the source as capture,
 usually seconds, and keeps those changes in the router's memory. Fast answers
 as of the copy's last update, and leaves that memory to the statements.
 
@@ -222,15 +225,15 @@ command says what is saved, not what that router applies.`,
 	}
 	addCtlFlags(portCmd, &srvURL, &srvAccessFile)
 	portCmd.AddCommand(mode, newPortMaxBehindCmd(),
-		portVerb("on", "Turn the MySQL port on. Prints its password when one is made", func(ctx context.Context, c *ctlClient, w io.Writer) error {
+		portVerb("on", "Turn the port for SQL clients on. Prints its password when one is made", func(ctx context.Context, c *ctlClient, w io.Writer) error {
 			return runPortSet(ctx, c, true, w)
 		}),
-		portVerb("off", "Turn the MySQL port off", func(ctx context.Context, c *ctlClient, w io.Writer) error {
+		portVerb("off", "Turn the port for SQL clients off", func(ctx context.Context, c *ctlClient, w io.Writer) error {
 			return runPortSet(ctx, c, false, w)
 		}),
-		portVerb("cert", "Print the MySQL port's certificate, for a client to check the port against (--ssl-mode=VERIFY_CA --ssl-ca=<file>)", runPortCert),
-		portVerb("status", "Say whether the MySQL port is on, and where it answers", runPortStatus),
-		portVerb("new-password", "Replace the MySQL port's password. The old one stops working", runPortNewPassword),
+		portVerb("cert", "Print the certificate of port 3309, for a client to check the port against (--ssl-mode=VERIFY_CA --ssl-ca=<file>)", runPortCert),
+		portVerb("status", "Say whether the port for SQL clients is on, and where it answers", runPortStatus),
+		portVerb("new-password", "Replace the port's password. The old one stops working", runPortNewPassword),
 		routing,
 		newPortConnectCmd(),
 	)
@@ -659,7 +662,7 @@ func printPortPG(out io.Writer, p ctlPort, db string) {
 	if p.SettingsFile != "" {
 		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(db))
 	}
-	fmt.Fprintf(out, "The port for SQL clients is on. %sPostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything:\n\n  psql \"host=%s port=5433 dbname=%s user=app sslmode=require\"\n\n", here, who, host, db)
+	fmt.Fprintf(out, "The port for SQL clients is on. %sPostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything:\n\n  psql \"host=%s port=5433 dbname=%s user=%s sslmode=require\"\n\n", here, who, host, db, pgPortUser)
 	fmt.Fprintln(out, "The copy answers what it is known to answer as PostgreSQL does. Every other statement, and a transaction block a client opens, goes to your PostgreSQL as the server's forwarding user, read-only, or as the user DBTrail connects with when the server allows it (bintrail-console server forward-user); a server with neither is not served, and a client that connects to it gets an error that says why.")
 	fmt.Fprintln(out, "The copy's answers are fresh unless fast is chosen for the server: fresh lays the changes captured since the last snapshot over it, fast reads the last snapshot alone (bintrail-console port mode <server> [fresh|fast]).")
 	if p.Notice != "" {

@@ -49,12 +49,12 @@ test("what counts as PostgreSQL servers", () => {
 });
 
 test("the psql line", () => {
-  assert.equal(ctx.pgPortLine("10.0.0.5", "shop"), 'psql "host=10.0.0.5 port=5433 dbname=shop user=app sslmode=require"');
-  assert.equal(ctx.pgPortLine("", "shop.eu-1"), 'psql "host=127.0.0.1 port=5433 dbname=shop.eu-1 user=app sslmode=require"');
+  assert.equal(ctx.pgPortLine("10.0.0.5", "shop"), 'psql "host=10.0.0.5 port=5433 dbname=shop user=dbtrail_connect sslmode=require"');
+  assert.equal(ctx.pgPortLine("", "shop.eu-1"), 'psql "host=127.0.0.1 port=5433 dbname=shop.eu-1 user=dbtrail_connect sslmode=require"');
   // Nothing that could end the quotes, or be read by the shell inside them,
   // is printed: the name is left to the person.
   for (const bad of ['a b', 'a"b', "a'b", "a$b", "a`b", "a\\b", "", undefined, "a=b"]) {
-    assert.equal(ctx.pgPortLine("h", bad), 'psql "host=h port=5433 dbname=<server-name> user=app sslmode=require"', String(bad));
+    assert.equal(ctx.pgPortLine("h", bad), 'psql "host=h port=5433 dbname=<server-name> user=dbtrail_connect sslmode=require"', String(bad));
   }
 });
 
@@ -108,7 +108,7 @@ function draw({ servers, fb, reveal = "", split = false, picked = "shop" }) {
 test("drawn for a PostgreSQL server: on", () => {
   const on = { enabled: true, can_manage: true, password_created_at: "2026-11-15T10:00:00Z" };
   const text = draw({ servers: [pg("shop")], fb: on, reveal: "bfp_secret" });
-  for (const want of ['psql "host=dbtrail.example port=5433 dbname=shop user=app sslmode=require"', "Database", "5433",
+  for (const want of ['psql "host=dbtrail.example port=5433 dbname=shop user=dbtrail_connect sslmode=require"', "Database", "5433",
     "the PostgreSQL router's usual number", "bfp_secret", "Nothing is sent to your PostgreSQL for a server until its form (Servers, Edit) lets the port forward", "The user can be anything"]) {
     assert.ok(text.includes(want), "lacks " + JSON.stringify(want) + ":\n" + text);
   }

@@ -39,11 +39,12 @@ import (
 //   - PGCHANNELBINDING=require: psql logs in only to a server that proves it
 //     has the password too, so what else listens on that port is not told it.
 
-// pgPortUser is the user psql logs in as. The port takes any user with its
-// password, except that one which is a server's application login opens that
-// server alone (28000 for another), and the monitor's opens none. So it is
-// not the "app" of the printed psql lines, which an application may well be
-// called: it is a name of this command's own.
+// pgPortUser is the user port connect logs in as and the one in every psql
+// line DBTrail prints. The port takes any user with its password, except that
+// one which is a server's application login opens that server alone (28000
+// for another), and the monitor's opens none. So it is a name nobody's login
+// has: not "app", which an application may well be called, nor "dbtrail", the
+// role the guide creates for capture. dbtrail.sh and app.js have it too.
 const pgPortUser = "dbtrail_connect"
 
 // errPGPortNoAccessFile, errPGPortNoPassword: errPortNoAccessFile and
@@ -55,7 +56,7 @@ var (
 
 // pgPsqlLine is the line for a client run by hand, as `server add` prints it.
 func pgPsqlLine(name string) string {
-	return fmt.Sprintf("  psql \"host=127.0.0.1 port=5433 dbname=%s user=app sslmode=require\"", mysqlLineUser(name))
+	return fmt.Sprintf("  psql \"host=127.0.0.1 port=5433 dbname=%s user=%s sslmode=require\"", mysqlLineUser(name), pgPortUser)
 }
 
 // pgPortTarget finds the PostgreSQL server a `port connect` names. ok is

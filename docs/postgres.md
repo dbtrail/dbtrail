@@ -1278,7 +1278,7 @@ bintrail-console pg-router --listen 127.0.0.1:5433
 ```
 
 ```
-psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app"
+psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=dbtrail_connect"
 
 SELECT status, count(*) AS n FROM orders GROUP BY status ORDER BY n DESC;
 ```
@@ -1691,7 +1691,7 @@ listener, its own workers, its own memory.
   `sslmode=verify-full` with the name the certificate holds:
 
   ```
-  psql "host=db.example.com port=5433 dbname=<server> user=app sslmode=verify-full sslrootcert=ca.pem"
+  psql "host=db.example.com port=5433 dbname=<server> user=dbtrail_connect sslmode=verify-full sslrootcert=ca.pem"
   ```
 
   With no certificate set, a client that asks for TLS still gets it, with a

@@ -874,7 +874,7 @@ and closes with every connection when the port is turned off. With
 the port is on; it does not open it.
 
 ```bash
-psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app sslmode=require"
+psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=dbtrail_connect sslmode=require"
 ```
 
 On the machine Docker runs on, `./dbtrail port connect <server>` opens that
