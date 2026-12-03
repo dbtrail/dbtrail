@@ -47,6 +47,10 @@ import (
 // role the guide creates for capture. dbtrail.sh and app.js have it too.
 const pgPortUser = "dbtrail_connect"
 
+// pgPortUserExcept is the exception every text that says the user of the
+// PostgreSQL port can be anything carries.
+const pgPortUserExcept = "a server's application login opens that server alone, and the monitor login opens none"
+
 // errPGPortNoAccessFile, errPGPortNoPassword: errPortNoAccessFile and
 // errPortNoPassword for this port.
 var (

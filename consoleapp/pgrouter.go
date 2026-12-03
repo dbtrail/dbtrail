@@ -80,8 +80,9 @@ asks for no password.
 
 It runs beside 'bintrail-console watch' and reads the servers the web
 interface manages, never writing them. Connect with the server's id or name as
-the database (dbname), any username, and the password created for SQL clients
-in the web interface (or the access token). The port is open while that
+the database (dbname), any username (except that a server's application login
+opens that server alone, and the monitor login opens none), and the password
+created for SQL clients in the web interface (or the access token). The port is open while that
 password exists, and closes with every connection when it is withdrawn.
 
 It serves PostgreSQL servers only. The login is SCRAM-SHA-256, so the password
@@ -434,7 +435,7 @@ func groupThousands(n int64) string {
 // client reaches a server on it, and what this process may use.
 func pgRouterStartupLines(st pgRouterSettings, memory, memoryFrom string, memoryErr error, servers int, serversExist bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "PostgreSQL router: the PostgreSQL-protocol port is %s; connect a PostgreSQL client with dbname=<server id or name>, any user, and the password created for SQL clients in the web interface", st.Listen)
+	fmt.Fprintf(&b, "PostgreSQL router: the PostgreSQL-protocol port is %s; connect a PostgreSQL client with dbname=<server id or name>, any user (except that %s), and the password created for SQL clients in the web interface", st.Listen, pgPortUserExcept)
 	if st.Token != "" {
 		b.WriteString(" (the access token is accepted too)")
 	}

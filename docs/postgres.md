@@ -1389,7 +1389,8 @@ listener, its own workers, its own memory.
 
 - **The database name picks the server**: its id or its name, as the web
   interface shows them. The username is free, except that a server's
-  application login, used as the username, opens that server and no other. With
+  application login, used as the username, opens that server and no other, and
+  the monitor login's opens none. With
   an application login the database name does not pick the server, but it is
   checked: a name that is **another server** (its id or its name) is refused
   with `28000` and an error that names the login's own server, for example

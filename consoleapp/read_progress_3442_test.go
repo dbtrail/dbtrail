@@ -109,6 +109,35 @@ func TestAboutDuration(t *testing.T) {
 	}
 }
 
+// A time worked out from a size says seconds when it is short, no finer than
+// its size and assumed pace are known.
+func TestRoughReadTime(t *testing.T) {
+	for _, c := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{-time.Second, "a few seconds"},
+		{0, "a few seconds"},
+		{300 * time.Millisecond, "a few seconds"},
+		{2400 * time.Millisecond, "a few seconds"},
+		{2500 * time.Millisecond, "about 5 seconds"},
+		{5 * time.Second, "about 5 seconds"},
+		{8 * time.Second, "about 10 seconds"},
+		{31 * time.Second, "about 30 seconds"},
+		{57400 * time.Millisecond, "about 55 seconds"},
+		{57500 * time.Millisecond, "about 1 minute"},
+		{59999 * time.Millisecond, "about 1 minute"},
+		{time.Minute, "about 1 minute"},
+		{61 * time.Second, "about 1 minute"},
+		{90 * time.Second, "about 2 minutes"},
+		{100 * time.Minute, "about 1.5 hours"},
+	} {
+		if got := roughReadTime(c.d); got != c.want {
+			t.Errorf("roughReadTime(%v) = %q, want %q", c.d, got, c.want)
+		}
+	}
+}
+
 // What `server add` says before the first snapshot (#3442).
 func TestFirstSnapshotEstimateLine(t *testing.T) {
 	for _, c := range []struct {
@@ -123,8 +152,10 @@ func TestFirstSnapshotEstimateLine(t *testing.T) {
 		{"no size for any table", console.ReadEstimate{Tables: 2, Unsized: 2},
 			"shop: 2 tables. The source gave no size for them, so how long the first snapshot takes is not known."},
 		{"a size missing", console.ReadEstimate{Tables: 3, Bytes: 10 << 20, Unsized: 1},
-			"shop: 3 tables, about 10.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is less than a minute, longer on a busy server. The source gave no size for 1 of them, so there is more."},
-		{"one table", console.ReadEstimate{Tables: 1, Bytes: 6000 << 20},
+			"shop: 3 tables, about 10.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is a few seconds, longer on a busy server. The source gave no size for 1 of them, so there is more."},
+		{"one byte", console.ReadEstimate{Tables: 1, Bytes: 1},
+			"shop: 1 table, about 1 B by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is a few seconds, longer on a busy server."},
+		{"one table, exactly a minute", console.ReadEstimate{Tables: 1, Bytes: 6000 << 20},
 			"shop: 1 table, about 5.9 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 1 minute, longer on a busy server."},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -304,7 +304,7 @@ func afterAdded(t *testing.T, out string) string {
 const pgAddedHead = `
 Added "shop". DBTrail is recording its changes.
 
-The port for SQL clients is on now. PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user:
+The port for SQL clients is on now. PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user, except that a server's application login opens that server alone, and the monitor login opens none:
 
   psql "host=127.0.0.1 port=5433 dbname=shop user=dbtrail_connect sslmode=require"
 
@@ -324,7 +324,7 @@ const pgNextLine = "Next, the first copy of its tables:  bintrail-console snapsh
 const pgAlreadyOnHead = `
 Added "shop". DBTrail is recording its changes.
 
-The port for SQL clients is on, and takes the password it already has. PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user:
+The port for SQL clients is on, and takes the password it already has. PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user, except that a server's application login opens that server alone, and the monitor login opens none:
 
   psql "host=127.0.0.1 port=5433 dbname=shop user=dbtrail_connect sslmode=require"
 `

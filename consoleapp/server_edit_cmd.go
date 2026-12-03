@@ -62,8 +62,8 @@ server's buckets:
   echo "$SECRET" | bintrail-console server edit shop --s3-access-key AKIA... --s3-secret-stdin
   bintrail-console server edit shop --s3-endpoint https://minio.example.com --s3-region us-east-1
 
-The name is also the user name on the MySQL port: renaming changes what
-clients log in as.`,
+SQL clients give the name to DBTrail's port, psql as the database and mysql
+as the user: renaming changes what they connect with.`,
 	Args: func(cmd *cobra.Command, args []string) error {
 		if len(args) != 1 {
 			return errors.New("name one server: server edit <server> [what to change]\n" + noPasswordOnCommandLine)
@@ -85,7 +85,7 @@ clients log in as.`,
 func init() {
 	f := serverEditCmd.Flags()
 	f.Bool("help", false, "Help for edit")
-	f.StringVar(&srvEdit.Name, "name", "", "A new name. It is the user name on the MySQL port")
+	f.StringVar(&srvEdit.Name, "name", "", "A new name. SQL clients give it to DBTrail's port: psql as the database, mysql as the user")
 	f.StringVarP(&srvEdit.Host, "host", "h", "", "The database's new host")
 	f.StringVarP(&srvEdit.Port, "port", "P", "", "The database's new port")
 	f.StringVarP(&srvEdit.User, "user", "u", "", "The user DBTrail logs in as")
