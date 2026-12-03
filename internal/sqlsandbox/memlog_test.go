@@ -16,6 +16,12 @@ import (
 
 func TestMemLogDir_3443(t *testing.T) {
 	dir := t.TempDir()
+	// A relative path that names a directory that exists: refused for
+	// being relative, not for being missing.
+	t.Chdir(dir)
+	if err := os.Mkdir("logs", 0o755); err != nil {
+		t.Fatal(err)
+	}
 	spaced := filepath.Join(t.TempDir(), "a b")
 	if err := os.Mkdir(spaced, 0o755); err != nil {
 		t.Fatal(err)
@@ -131,6 +137,11 @@ func TestRun_workerWritesMemorySamples_3443(t *testing.T) {
 // connection, and the statement answers.
 func TestRun_workerWritesNoSamplesWhenOff_3443(t *testing.T) {
 	f := newCopyFixture(t)
+	// The worker starts in this directory, where the relative one exists.
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("relative-memlog-3443", 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for _, value := range []string{"", "relative-memlog-3443"} {
 		t.Setenv(WorkerMemoryLogEnv, value)
 		r := newTestRunner(t, testLimits())
@@ -139,10 +150,9 @@ func TestRun_workerWritesNoSamplesWhenOff_3443(t *testing.T) {
 			t.Fatalf("%s=%q: Run: %v (rows %v)", WorkerMemoryLogEnv, value, err, res.Rows)
 		}
 	}
-	if _, err := os.Stat("relative-memlog-3443"); !os.IsNotExist(err) {
-		t.Errorf("a relative directory was used: %v", err)
-	}
-	if names, _ := filepath.Glob("sql-worker-*.jsonl"); len(names) > 0 {
-		t.Errorf("samples written to the working directory: %v", names)
+	for _, pattern := range []string{"relative-memlog-3443/sql-worker-*.jsonl", "sql-worker-*.jsonl"} {
+		if names, _ := filepath.Glob(pattern); len(names) > 0 {
+			t.Errorf("samples written under the working directory: %v", names)
+		}
 	}
 }
