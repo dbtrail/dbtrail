@@ -421,6 +421,14 @@ func One(ctx context.Context, cfg Config) error {
 	onPhase, onPhaseDetail := phaseHooks(cfg.Hooks)
 	loopHooks, markStarted := hooksAfterStart(cfg.Hooks)
 	onStarted := startedHook(ctx, indexDB, state.serverID, skips, cfg.Hooks, logger)
+	// A position given on the command line says where to start on its own:
+	// the slot is not compared with an earlier run's.
+	var onAttached func(uint64, bool) error
+	if saved == nil && cfg.StartLSN == 0 {
+		onAttached = func(from uint64, created bool) error {
+			return recordAttached(ctx, indexDB, owner, cfg.ServerID, cfg.SlotName, from, created, logger)
+		}
+	}
 	cap := pgcapture.New(pgcapture.Config{
 		ReplDSN:            cfg.ReplDSN,
 		QueryDSN:           cfg.QueryDSN,
@@ -430,6 +438,7 @@ func One(ctx context.Context, cfg Config) error {
 		StartLSN:           pglogrepl.LSN(startLSN),
 		ExpectExistingSlot: saved != nil, // resuming → the slot must still exist + be valid
 		OnStarted:          func() { onStarted(); markStarted() },
+		OnAttached:         onAttached,
 		OnPhase:            onPhase,
 		OnPhaseDetail:      onPhaseDetail,
 		Logger:             logger,
@@ -530,7 +539,7 @@ func recordSlotLoss(ctx context.Context, db *sql.DB, serverID uint32, detail str
 
 // beforeWrite, when a test sets it, runs just before the checkpoint commits
 // its rows ("commit"), writes its position ("save"; "owned" once the save
-// holds the capture owner row) and acknowledges it to the slot ("ack"), once
+// holds the capture owner row; "attached" once recordAttached holds it) and acknowledges it to the slot ("ack"), once
 // the start claimed the capture ("claimed", before its cleanup checks the
 // owner) and once that cleanup holds the owner row ("cleanup", before its
 // DELETE), before a schema record ("ddl"), a record of a table that left

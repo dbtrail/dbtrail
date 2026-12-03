@@ -929,6 +929,15 @@ func EnsureSchema(db *sql.DB) error {
 		return err
 	}
 
+	// pg_slot_from_lsn (#3468): where the slot stood when a run with no saved
+	// position attached, for the next such run to tell whether it is the same
+	// slot (pgstreamrun.recordAttached).
+	if err := ensureColumn(db, "stream_state", "pg_slot_from_lsn",
+		`ALTER TABLE stream_state ADD COLUMN pg_slot_from_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'where the replication slot of this PostgreSQL capture stood when a run with no saved position attached to it (#3468): a later run that still has no saved position and finds it elsewhere is reading another slot, and records a loss; removed by bintrail-pg reset; NULL = MySQL, or no such run yet'`,
+	); err != nil {
+		return err
+	}
+
 	// source_identity names the server whose binlog coordinates the
 	// checkpoint carries (MySQL @@server_uuid, MariaDB "server_id:<n>"), so a
 	// resume compares binlog file numbers only against a checkpoint of the
