@@ -1504,6 +1504,10 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 		}
 		if method == console.BackupMethodFull && st.Last.State == "succeeded" {
 			b.noteFallbackReadOK(e.ID, stamp)
+			// A full read brings every table up to date, as an update that
+			// goes through does: a table refused after it is read alone
+			// again (#2640), instead of waiting for the daily cap.
+			b.forgetRereads(e.ID)
 		}
 		if method == console.BackupMethodRefresh && st.Last.State == "succeeded" {
 			b.forgetRereads(e.ID)

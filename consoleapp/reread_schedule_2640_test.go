@@ -382,14 +382,31 @@ func TestScheduleReread_refusedAgainRightAfterItsReadTakesTheFullRead_2640(t *te
 		t.Fatalf("the log does not say why the full read was chosen:\n%s", out)
 	}
 	// A failed read counts as a read: the next refusal takes the full read.
+	// The full reads fail here too: one that goes through ends the bound
+	// (r3 below).
 	r2 := newRereadSched(t, true)
 	r2.setRefuse(curedByRead(truncated("orders")))
+	r2.reads.mu.Lock()
+	r2.reads.fail = true
+	r2.reads.mu.Unlock()
 	rereadCaptureReached = func(context.Context, reconstruct.OverrideProbe) error { return errors.New("index connection refused") }
 	r2.slot(t, 9)
 	rereadCaptureReached = func(context.Context, reconstruct.OverrideProbe) error { return nil }
 	r2.slot(t, 10)
 	if len(*r2.dumps) != 1 || r2.reads.count() != 2 {
 		t.Fatalf("after a failed read: dumps %d, full reads %d; want no second read and the full read each time", len(*r2.dumps), r2.reads.count())
+	}
+	// A failed read whose full read went through: the table refused at the
+	// next slot is read alone again.
+	r3 := newRereadSched(t, true)
+	r3.setRefuse(curedByRead(truncated("orders")))
+	rereadCaptureReached = func(context.Context, reconstruct.OverrideProbe) error { return errors.New("index connection refused") }
+	r3.slot(t, 9)
+	rereadCaptureReached = func(context.Context, reconstruct.OverrideProbe) error { return nil }
+	nextSecond()
+	r3.slot(t, 10)
+	if len(*r3.dumps) != 2 || r3.reads.count() != 1 {
+		t.Fatalf("after a failed read and a full read that went through: dumps %d, full reads %d; want the table read alone again, no second full read", len(*r3.dumps), r3.reads.count())
 	}
 }
 
@@ -409,6 +426,52 @@ func TestScheduleReread_anUpdateThroughAllowsTheNextRead_2640(t *testing.T) {
 	r.slot(t, 11)
 	if len(*r.dumps) != 2 || r.reads.count() != 0 {
 		t.Fatalf("dumps %d, full reads %d; want the table read alone again, no full read", len(*r.dumps), r.reads.count())
+	}
+}
+
+// A full read that goes through ends it too, as an update that goes through
+// does: it brings every table up to date. The hourly DROP PARTITION case on an
+// hourly schedule, with the real daily cap: the table is read alone, then
+// refused again and read in full, then refused again and read alone again,
+// where it used to wait for the cap (#2640). The fourth refusal still waits:
+// the table was read alone since the full read, and the full read is held for
+// the day. That is the bound as designed, pinned here so a change to it is
+// seen.
+func TestScheduleReread_aFullReadThroughAllowsTheNextRead_2640(t *testing.T) {
+	r := newRereadSched(t, true)
+	r.setRefuse(curedByRead(truncated("orders")))
+	if st := r.slot(t, 9); len(*r.dumps) != 1 || r.reads.count() != 0 || st.Last == nil || st.Last.State != "succeeded" {
+		t.Fatalf("slot 9: dumps %d, full reads %d, state %+v; want the table read alone and published", len(*r.dumps), r.reads.count(), st)
+	}
+	nextSecond()
+	if st := r.slot(t, 10); len(*r.dumps) != 1 || r.reads.count() != 1 || st.LastFallbackAt == "" {
+		t.Fatalf("slot 10: dumps %d, full reads %d, state %+v; want the full read in place of the refused update", len(*r.dumps), r.reads.count(), st)
+	}
+	if got := r.b.rereadsTried(r.e.ID); len(got) != 0 {
+		t.Fatalf("a full read that went through left the bound: %v", got)
+	}
+	h, err := console.OpenBaselineHistory(r.sup.history.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.RereadsTried(r.e.ID); len(got) != 0 {
+		t.Fatalf("a full read that went through left the bound on disk: %v", got)
+	}
+	nextSecond()
+	st := r.slot(t, 11)
+	if len(*r.dumps) != 2 || r.reads.count() != 1 {
+		t.Fatalf("slot 11: dumps %d, full reads %d; want the table read alone again after the full read, no second full read", len(*r.dumps), r.reads.count())
+	}
+	if st.Last == nil || st.Last.State != "succeeded" || !st.Last.Published {
+		t.Fatalf("slot 11: state %+v, want the read alone published", st)
+	}
+	nextSecond()
+	st = r.slot(t, 12)
+	if len(*r.dumps) != 2 || r.reads.count() != 1 {
+		t.Fatalf("slot 12: dumps %d, full reads %d; want no read alone (already read since the full read) and no full read (held for the day)", len(*r.dumps), r.reads.count())
+	}
+	if !strings.Contains(st.LastSkipReason, "at most once a day") || !strings.Contains(st.LastSkipReason, "the next one is allowed after") {
+		t.Fatalf("slot 12: the card does not say the daily cap held the full read back: %q", st.LastSkipReason)
 	}
 }
 

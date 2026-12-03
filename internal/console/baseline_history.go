@@ -589,8 +589,8 @@ func (h *BaselineRunHistory) NewTablesStarts(serverID string) []string {
 }
 
 // SetRereadsTried records, durably, the keys of the server's refused tables
-// read again alone since its last ordinary update that went through (#2640);
-// none removes the server's entry.
+// read again alone since its last ordinary update or full read that went
+// through (#2640); none removes the server's entry.
 func (h *BaselineRunHistory) SetRereadsTried(serverID string, keys []string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
