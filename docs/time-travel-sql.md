@@ -3648,7 +3648,7 @@ WHERE time_stamp < 639289926507833271 GROUP BY state;
   source than the limit refuses the statement, as it does on a
   `<server>@copy` connection.
 - The port still reads the connection's session settings from MySQL (time
-  zone, SQL mode, locale), as it does before any statement goes to the
+  zone, SQL mode, character set, locale), as it does before any statement goes to the
   copy, so the copy answers under the settings the client chose. A setting
   the copy does not reproduce refuses the statement and names the setting.
   So does an open transaction: the copy does not see what the transaction
@@ -3681,8 +3681,10 @@ refused: write one of the two.
 Run on MySQL directly, the statement still runs. MySQL 8.0.46, 8.4.13 and
 9.7.4 and MariaDB 12.3 answer it with warning 1064, `Optimizer hint syntax
 error near 'DBTRAIL_COPY */ ...'`; MariaDB 10.11 and 11.4 read the comment as
-a plain one and say nothing. MySQL then ignores every hint after
-`DBTRAIL_COPY`, in the same comment and in a later one, so write it last:
+a plain one and say nothing. MySQL reads only the first hint comment after
+the `SELECT` (a second one is ignored, with or without `DBTRAIL_COPY`), and in
+it ignores every hint after one it does not know. So put MySQL's own hints
+in the same comment, before `DBTRAIL_COPY`:
 `SELECT /*+ MAX_EXECUTION_TIME(1000) DBTRAIL_COPY */ ...`.
 
 The `mariadb` command-line client of MariaDB 10.11 and 11.4 takes comments
