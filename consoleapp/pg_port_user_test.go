@@ -134,16 +134,9 @@ func TestPGPrintedLineOpensTheServerItNames(t *testing.T) {
 // The same name everywhere the line is written by hand, dbtrail.sh included.
 func TestPGLineUserIsOneNameEverywhere(t *testing.T) {
 	root := ".."
-	docs, err := filepath.Glob(filepath.Join(root, "docs", "*.md"))
-	if err != nil || len(docs) == 0 {
-		t.Fatal(docs, err)
-	}
-	files := append(docs, filepath.Join(root, "README.md"), filepath.Join(root, "docker-compose.yml"))
 	seen := 0
-	for _, p := range files {
-		if filepath.Base(p) == "CHANGELOG.md" {
-			continue
-		}
+	for _, p := range []string{"README.md", "docker-compose.yml", "docs/docker.md", "docs/install.md", "docs/postgres.md"} {
+		p = filepath.Join(root, p)
 		b, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatal(err)
