@@ -80,3 +80,14 @@ func AfterDestructiveDDLCheckForTest(fn func()) (restore func()) {
 	afterDestructiveDDLCheck = fn
 	return func() { afterDestructiveDDLCheck = prev }
 }
+
+// FoldPagesForTest records the page size each window fold is given (#3445).
+// For a run of one table at a time: not safe for concurrent folds.
+func FoldPagesForTest(into *[]int) (restore func()) {
+	prev := foldWindow
+	foldWindow = func(ctx context.Context, fc foldConfig) (*foldResult, error) {
+		*into = append(*into, fc.BatchSize)
+		return prev(ctx, fc)
+	}
+	return func() { foldWindow = prev }
+}

@@ -849,6 +849,10 @@ func TestRefreshFoldConfig_boundsTheUnattendedFold(t *testing.T) {
 	if cfg.WarnEventThreshold != daemonFoldWarnEventThreshold {
 		t.Errorf("WarnEventThreshold = %d, want %d", cfg.WarnEventThreshold, daemonFoldWarnEventThreshold)
 	}
+	if cfg.PGFetchBatchSize != 20_000 || cfg.FetchBatchSize != 0 {
+		t.Errorf("PGFetchBatchSize %d, FetchBatchSize %d; want 20000 and 0: a PostgreSQL table's pages are small and a MySQL table's as they were",
+			cfg.PGFetchBatchSize, cfg.FetchBatchSize)
+	}
 	if cfg.RemediationHint == "" {
 		t.Error("RemediationHint left empty: the warning falls back to the CLI wording, " +
 			"which names --at / --parallelism / --warn-event-threshold. bintrail-console " +

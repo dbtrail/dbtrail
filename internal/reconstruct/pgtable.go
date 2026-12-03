@@ -300,6 +300,9 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		PG:                     true,
 		NeverPartitionedBefore: pgNeverPartitionedBefore(ctx, db, p.dbName, schema, table, floor),
 	})
+	if fc.BatchSize == 0 {
+		fc.BatchSize = cfg.PGFetchBatchSize
+	}
 	fold := &foldResult{Changes: map[string]*query.ResultRow{}}
 	if b.empty(floor) {
 		// Nothing past the floor up to the run's end; the coverage check

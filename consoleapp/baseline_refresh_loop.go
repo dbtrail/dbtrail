@@ -2042,6 +2042,14 @@ const (
 	// merge runs in passes of about this size. It never refuses.
 	daemonFoldMaxChangeBytes = 2 << 30
 
+	// daemonPGFoldPage is how many changes of a PostgreSQL table the snapshot
+	// update reads from the index at a time. A page holds both row images of
+	// every change, decoded, about 3 KB a change of a ten-column row, and
+	// daemonFoldParallelism tables each hold one: at the default of 100,000
+	// the pages were over half a gigabyte of the update's peak, beside the
+	// changes it keeps. The changes kept do not depend on it.
+	daemonPGFoldPage = 20_000
+
 	// daemonFoldRemediation replaces the volume warning's default advice, which
 	// names --at, --parallelism and --warn-event-threshold. bintrail-console
 	// registers none of the three: its only persistent flags are --log-level and
@@ -2088,6 +2096,7 @@ func refreshFoldConfig(req refreshRequest, at time.Time, tableList []string) rec
 		MaxTouchedRows:          daemonFoldMaxTouchedRows,
 		MaxChangeBytes:          daemonFoldMaxChangeBytes,
 		RemediationHint:         daemonFoldRemediation,
+		PGFetchBatchSize:        daemonPGFoldPage,
 		SpaceCheck:              newDiskSpaceCheck(),
 		BaselineOverride:        req.baselineOverride,
 		// AllowGaps stays FALSE. An unattended job must never publish a

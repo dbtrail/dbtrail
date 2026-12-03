@@ -365,6 +365,15 @@ type FullTableConfig struct {
 	// to the point where a page stops spanning a whole busy hour.
 	FetchBatchSize int
 
+	// PGFetchBatchSize is FetchBatchSize for a PostgreSQL table's window, for
+	// a run whose FetchBatchSize is 0; 0 → query.DefaultStreamBatchSize. For
+	// the daemon's snapshot update: its window is minutes of changes the index
+	// still holds, so a smaller page costs a few more index reads in the
+	// index's own order (idx_row_lookup) and no archive read. Not for a run
+	// whose window may be read from archives (see FetchBatchSize). A MySQL or
+	// MariaDB table never reads it.
+	PGFetchBatchSize int
+
 	// ArchiveFetcher fetches archived binlog events for a table. nil →
 	// parquetquery.Fetch (the container-safe DuckDB budget). The CLI sets it
 	// to a tuned fetcher under --ultrafast so the flag is honored on the
