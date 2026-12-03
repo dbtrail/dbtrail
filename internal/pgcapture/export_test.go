@@ -36,3 +36,6 @@ func SetDeadPeerAfterForTest(d time.Duration) (restore func()) {
 	deadPeerAfter = d
 	return func() { deadPeerAfter = prev }
 }
+
+// CreatePermanentSlotForTest is what capture and a snapshot create a slot with.
+var CreatePermanentSlotForTest = createPermanentSlot

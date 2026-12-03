@@ -35,7 +35,7 @@ writes to your source.
 | **A replica identity that holds the primary key** | **Yes** | True of every table left at PostgreSQL's default. A table set to `REPLICA IDENTITY USING INDEX` on an index that leaves a primary-key column out is not captured: `doctor` fails on it with the statement to run, and a server is not added or started until it is fixed. A capture that is already running skips that table while the other tables go on. |
 | **Primary keys that are not `DEFERRABLE`** | **Yes** | The copy is kept by key, and a deferrable key lets two rows share one inside a transaction. `doctor` fails on a table with one (a server is not added or started with it). Capture itself never refuses to start over one: when it starts and each time PostgreSQL describes a table, it skips that table and captures the others. `server add` and the web interface's Start run `doctor` first, which is why they wait for the key to be fixed. See [the limit](#3-set-replica-identity-full-on-every-captured-table). |
 | **A `PUBLICATION`** covering those tables | **Yes — you create it** | bintrail-pg validates it exists and covers your tables; it does **not** create it. |
-| **A replication slot** | No — created for you | bintrail-pg creates the logical slot on first run and reuses it on restart. |
+| **A replication slot** | No, created for you | bintrail-pg creates the logical slot on first run and reuses it on restart. To keep it through a failover, see [below](#keeping-the-slot-through-a-failover). |
 | `max_replication_slots` ≥ 1, `max_wal_senders` ≥ 1 | Yes | Defaults (10) are usually fine. A slot consumes one of each. |
 | **`max_slot_wal_keep_size`** set (not `-1`) | **Strongly recommended** | The production safety valve (PG 13+). Left unlimited (`-1`, the default), a stalled slot pins WAL until the source disk fills — an outage. Set a bound (e.g. `'10GB'`); `bintrail-pg doctor` WARNs while it's unlimited. See [the slot section](#5-the-replication-slot--created-for-you). |
 
@@ -732,6 +732,69 @@ Known limits of that record:
 - Moving the slot forward by hand records a loss when capture attaches, even if
   nothing is missing. `pg_upgrade` to 17 or later can ask for that before it
   keeps the slot.
+
+#### Keeping the slot through a failover
+
+By default PostgreSQL does not copy a logical slot to a standby. After a
+failover the new primary has no slot, capture fails naming it, and the loss is
+recorded (see above). PostgreSQL 16 and earlier have no built-in way around that.
+
+PostgreSQL 17 and later can copy it. Set the servers up first, then add the
+server to DBTrail: the slot is then created with `failover = true`. The role
+needs nothing more than `REPLICATION`.
+
+| Setting | Where | Value |
+|---|---|---|
+| `synchronized_standby_slots` | primary | the physical slots of the standbys that can be promoted |
+| `primary_slot_name` | standby | its physical slot |
+| `primary_conninfo` | standby | with a `dbname`, any database |
+| `hot_standby_feedback` | standby | `on` |
+| `sync_replication_slots` | standby | `on` |
+
+CloudNativePG sets the first three itself. You write the other two, and
+`spec.replicationSlots.highAvailability.synchronizeLogicalDecoding: true`.
+
+Without `synchronized_standby_slots` on the server it connects to, DBTrail
+creates the slot without `failover`, as before, on purpose. That setting makes
+PostgreSQL hold back each change until those standbys have it. Without it,
+capture can have saved a position the promoted standby never reached, and
+PostgreSQL 17 and 18 then skip the changes the new primary makes up to that
+position, with no error (measured on 17.12 and 18.7). Losing the slot is at least
+recorded. The same can happen if you clear the setting later, promote a standby
+that is not in it, or made the slot by hand with `failover` on a server that does
+not have the setting: turn it off with `ALTER_REPLICATION_SLOT` (below).
+
+**Check that it is ready** on the standby: `synced` is `t` and `temporary` is
+`f`. A temporary copy is dropped at the promotion. It stops being temporary once
+capture has moved on the primary, which on a quiet server can take a while.
+
+```sql
+SELECT slot_name, synced, temporary FROM pg_replication_slots WHERE slot_name = 'bintrail_shop';
+```
+
+**A slot you already have** is not changed or created again. To change it, stop
+capture (the statement waits while the slot is in use) and run this on the
+primary; the slot keeps its position (`FAILOVER false` turns it off):
+
+```bash
+psql "host=... user=dbtrail dbname=shop replication=database" -c "ALTER_REPLICATION_SLOT bintrail_shop (FAILOVER true)"
+```
+
+**After a failover**, point DBTrail at the new primary if the address changed.
+Capture goes on from its saved position: every change the new primary has is in
+the history once, and no loss is recorded. Two things are left to do:
+
+- On the new primary, set `synchronized_standby_slots` to its own standbys, or
+  clear it while it has none. If it still names a slot that is not there, capture
+  receives nothing, and the server log names that slot.
+- The old primary keeps its own slot of that name. Once it is back as a standby,
+  that slot blocks the copy of the new one and retains WAL. Drop it there:
+  `SELECT pg_drop_replication_slot('bintrail_shop');`. CloudNativePG
+  1.30.2 left it there.
+
+What it costs: while a standby in `synchronized_standby_slots` is down, capture
+receives nothing and shows as behind, and the slot retains WAL. A server with no
+standby, and the setting empty, is not affected.
 
 #### A source that stops answering
 

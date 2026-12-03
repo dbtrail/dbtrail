@@ -142,7 +142,7 @@ func (c *Capturer) createSlotWaiting(ctx context.Context, replConn *pgconn.PgCon
 	}
 	stop := c.watchSlotCreation(ctx, replConn.PID(), slot)
 	defer stop()
-	return pglogrepl.CreateReplicationSlot(ctx, replConn, slot, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication})
+	return createPermanentSlot(ctx, replConn, slot, c.logger)
 }
 
 // watchSlotCreation reports, until stop is called, the oldest open write
