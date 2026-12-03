@@ -1232,6 +1232,24 @@ jobs:
               || { echo "FATAL: $name did not pass as root: false-green tripwire" >&2; exit 1; }
           done
 
+      # A primary and a standby that synchronizes logical slots (PostgreSQL 17
+      # and later). The last test promotes the standby, so the pair is used once.
+      - name: Failover tests, on a primary and its standby
+        if: env.RUN == 'true' && env.DATA == 'true' && (matrix.postgres == '17' || matrix.postgres == '18')
+        run: |
+          set -o pipefail
+          bash scripts/start-pg-failover-pair.sh "${TEST_IMAGES}/library/postgres:${{ matrix.postgres }}"
+          export BINTRAIL_TEST_PG_PRIMARY_DSN="postgres://postgres:testpg@127.0.0.1:15437/pgtest?sslmode=disable"
+          export BINTRAIL_TEST_PG_STANDBY_DSN="postgres://postgres:testpg@127.0.0.1:15438/pgtest?sslmode=disable"
+          go test -tags=integration -race -p 1 -count=1 -v -timeout 10m \
+            -run '^(TestSlotFailover_pair_3470|TestIntegrationPGFailover_3470)$' \
+            ./internal/pgcapture/ ./internal/pgstreamrun/ 2>&1 | tee /tmp/pg-failover.out
+          for name in TestSlotFailover_pair_3470 TestIntegrationPGFailover_3470; do
+            grep -q -- "--- PASS: $name " /tmp/pg-failover.out \
+              || { echo "FATAL: $name did not pass: false-green tripwire" >&2; exit 1; }
+          done
+          bash scripts/start-pg-failover-pair.sh --stop
+
       # The forwarding test over TLS needs a PostgreSQL that serves TLS, as its
       # superuser, and one that is not the source above: it makes the
       # forwarding account again there, which the source's grants would refuse.

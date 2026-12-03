@@ -281,7 +281,7 @@ func createSlot(ctx context.Context, slotName string, replConnect func(context.C
 		return false, fmt.Errorf("pgcapture: connecting to create replication slot %q: %w", slotName, err)
 	}
 	defer replConn.Close(context.Background())
-	_, err = pglogrepl.CreateReplicationSlot(ctx, replConn, slotName, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication})
+	_, err = createPermanentSlot(ctx, replConn, slotName, logger)
 	if err == nil {
 		return true, nil
 	}
