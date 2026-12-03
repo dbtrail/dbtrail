@@ -133,12 +133,22 @@ func TestWriter_sameRowsSameFileWithTheSharedCodec(t *testing.T) {
 // Many small files, one after the other, build the encoder's buffers once,
 // not once per file. The same 40 files are written twice: once with a new
 // codec before each file (what every writer had before #3445) and once with
-// the shared one. Everything else a writer allocates is the same both times.
+// the shared one. Everything else a writer allocates is the same both times,
+// so the difference is the encoders: with the shared codec at least half of
+// them must not be built again (the race detector's pool drops a quarter of
+// what is put back).
 func TestWriter_manySmallFilesShareTheEncoder(t *testing.T) {
 	dir := t.TempDir()
 	const files = 40
 	saved := sharedZstd
 	t.Cleanup(func() { sharedZstd = saved })
+	var a, b runtime.MemStats
+	runtime.ReadMemStats(&a)
+	if e, err := (&zstd.Codec{}).Encode(nil, []byte("a page")); err != nil || len(e) == 0 {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&b)
+	encoder := b.TotalAlloc - a.TotalAlloc
 	measure := func(name string, freshEach bool) uint64 {
 		var a, b runtime.MemStats
 		runtime.GC()
@@ -156,8 +166,8 @@ func TestWriter_manySmallFilesShareTheEncoder(t *testing.T) {
 	sharedZstd = saved
 	writeSmallZstdFile(t, filepath.Join(dir, "warm.parquet"), 10)
 	shared := measure("shared", false)
-	t.Logf("%d small files: %d KB with a codec each, %d KB with the shared one", files, old>>10, shared>>10)
-	if shared*2 > old {
-		t.Errorf("%d small files allocated %d KB with the shared codec against %d KB with a codec each: the encoder is not reused", files, shared>>10, old>>10)
+	t.Logf("%d small files: %d KB with a codec each, %d KB with the shared one; one encoder %d KB", files, old>>10, shared>>10, encoder>>10)
+	if shared > old || old-shared < files/2*encoder {
+		t.Errorf("%d small files allocated %d KB with the shared codec against %d KB with a codec each, and one encoder is %d KB: the encoder is not reused", files, shared>>10, old>>10, encoder>>10)
 	}
 }
