@@ -306,7 +306,7 @@ Added "shop". DBTrail is recording its changes.
 
 The port for SQL clients is on now. PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user:
 
-  psql "host=127.0.0.1 port=5433 dbname=shop user=app sslmode=require"
+  psql "host=127.0.0.1 port=5433 dbname=shop user=dbtrail_connect sslmode=require"
 
 Password (shown only now, keep it): bfp_portpw
 Statements for "shop" are answered once its first copy is ready.
@@ -326,7 +326,7 @@ Added "shop". DBTrail is recording its changes.
 
 The port for SQL clients is on, and takes the password it already has. PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user:
 
-  psql "host=127.0.0.1 port=5433 dbname=shop user=app sslmode=require"
+  psql "host=127.0.0.1 port=5433 dbname=shop user=dbtrail_connect sslmode=require"
 `
 
 // pgForwardsWant is what is printed once "shop" forwards as user, written

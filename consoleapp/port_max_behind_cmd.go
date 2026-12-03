@@ -104,20 +104,20 @@ func maxBehindText(secs int64) string {
 func newPortMaxBehindCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "max-behind <server> [<seconds>|off]",
-		Short: "Say or set how far behind the source a server's copy may answer on the MySQL port",
-		Long: `Say or set how far behind the source a server's copy may answer on the MySQL port.
+		Short: "Say or set how far behind the source a server's copy may answer on port 3309",
+		Long: `Say or set how far behind the source a server's copy may answer on port 3309.
 
   bintrail-console port max-behind shop        the limit saved, or off
-  bintrail-console port max-behind shop 5m     past 5 minutes behind, MySQL answers
+  bintrail-console port max-behind shop 5m     past 5 minutes behind, the source answers
   bintrail-console port max-behind shop 300    the same, in seconds
   bintrail-console port max-behind shop off    no limit (the same as 0)
 
 With a limit, a statement that reads the copy's tables is answered there only
-while its data is at most that far behind the source, read like MySQL's
-Seconds_Behind_Source. Past it, a routed statement goes to MySQL, and one on a
-connection that does not route (<server>@copy, or Engine Routing off) gets
-error 1105. Off by default. It does not change the server's fresh or fast
-mode, nor its LIKE switch, and open connections follow it within a few
+while its data is at most that far behind the source, read like
+Seconds_Behind_Source. Past it, a routed statement goes to the source, and
+one on a connection that does not route (<server>@copy, or Engine Routing
+off) gets error 1105. Off by default. It does not change the server's fresh or
+fast mode, nor its LIKE switch, and open connections follow it within a few
 seconds.
 
 Under about a minute and a half it is not kept to the second: capture's state

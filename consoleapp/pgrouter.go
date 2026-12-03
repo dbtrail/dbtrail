@@ -99,7 +99,7 @@ statements', which run below this process (BINTRAIL_SQL_WORKER_NICE).
 
 Example:
   bintrail-console pg-router --listen 127.0.0.1:5433
-  psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app"`,
+  psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=` + pgPortUser + `"`,
 	Args: cobra.NoArgs,
 	RunE: runPGRouter,
 }

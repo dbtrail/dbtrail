@@ -16453,7 +16453,7 @@ function postgresInstall(servers) {
 // the person.
 function pgPortLine(host, name) {
   const db = /^[A-Za-z0-9._@:-]+$/.test(name || "") ? name : "<server-name>";
-  return 'psql "host=' + (host || "127.0.0.1") + " port=5433 dbname=" + db + ' user=app sslmode=require"';
+  return 'psql "host=' + (host || "127.0.0.1") + " port=5433 dbname=" + db + ' user=dbtrail_connect sslmode=require"';
 }
 
 // pgForwardSaid says, on the PostgreSQL clients page, what the PostgreSQL

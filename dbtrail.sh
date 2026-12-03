@@ -255,9 +255,13 @@ if [ -n "$connect" ]; then
     echo "dbtrail: Docker gave the MySQL port's address as \"$addr\", which is not one to connect to." >&2
     exit 1
   fi
-  tmpd=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/dbtrail-port.XXXXXX") || exit 1
+  case "${TMPDIR:-/tmp}" in
+    /*) tmpd=${TMPDIR:-/tmp} ;;
+    *) tmpd=$from/$TMPDIR ;;
+  esac
+  tmpd=$(umask 077 && mktemp -d "$tmpd/dbtrail-port.XXXXXX") || exit 1
   trap 'rm -rf "$tmpd"' EXIT
-  trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP
+  trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP QUIT
   rc=0
   ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-option-file "$3" > "$tmpd/from-container" ) || rc=$?
   [ "$rc" = 0 ] || exit "$rc"
@@ -293,6 +297,8 @@ if [ -n "$connect" ]; then
     exit 1
   }
   shift 3
+  # A Ctrl-C is the client's: it cancels a statement, and the client goes on.
+  trap : INT
   # --defaults-file first, and alone: a ~/.my.cnf or a saved login path
   # would otherwise put another password in its place.
   MYSQL_TEST_LOGIN_FILE="$tmpd/no-login-path" "$client" --defaults-file="$tmpd/port.cnf" --host="$hhost" --port="$hport" "$@" || rc=$?

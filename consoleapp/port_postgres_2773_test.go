@@ -68,7 +68,7 @@ func TestPortOnAndStatusWithPostgresServers(t *testing.T) {
 				t.Fatalf("err = %v\n%s", err, out.String())
 			}
 			text := out.String()
-			for _, s := range []string{"The port for SQL clients is on.", `psql "host=10.0.0.5 port=5433 dbname=shop user=app sslmode=require"`,
+			for _, s := range []string{"The port for SQL clients is on.", `psql "host=10.0.0.5 port=5433 dbname=shop user=dbtrail_connect sslmode=require"`,
 				"The database is the server's name", "goes to your PostgreSQL as the server's forwarding user",
 				"fresh lays the changes captured since the last snapshot over it", "port mode <server> [fresh|fast]"} {
 				if !strings.Contains(text, s) {

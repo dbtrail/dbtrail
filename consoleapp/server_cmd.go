@@ -1220,7 +1220,7 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	line := fmt.Sprintf("  psql \"host=%s port=5433 dbname=%s user=app sslmode=require\"", host, mysqlLineUser(name))
+	line := fmt.Sprintf("  psql \"host=%s port=5433 dbname=%s user=%s sslmode=require\"", host, mysqlLineUser(name), pgPortUser)
 	const where = "PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user:"
 	here := ""
 	if saved.ok {

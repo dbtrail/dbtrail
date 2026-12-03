@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server
 ```
 
 ```sh
-psql "host=<dbtrail host> port=5433 dbname=shop user=app sslmode=require"
+psql "host=<dbtrail host> port=5433 dbname=shop user=dbtrail_connect sslmode=require"
 ```
 
 [dbtrail.com/postgresql](https://www.dbtrail.com/postgresql/) · [Get started with PostgreSQL](https://www.dbtrail.com/docs/postgresql/quickstart/)

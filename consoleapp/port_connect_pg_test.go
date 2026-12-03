@@ -453,7 +453,7 @@ func TestPortConnectPGOffered(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("port on:\n%s", out.String())
-	inOrderText(t, out.String(), "From this machine, with no password to type:", "bintrail-console port connect shop", "From another machine: PostgreSQL clients", `psql "host=127.0.0.1 port=5433 dbname=shop user=app sslmode=require"`, pw3440, "port connect reads it by itself.")
+	inOrderText(t, out.String(), "From this machine, with no password to type:", "bintrail-console port connect shop", "From another machine: PostgreSQL clients", `psql "host=127.0.0.1 port=5433 dbname=shop user=dbtrail_connect sslmode=require"`, pw3440, "port connect reads it by itself.")
 	noOther(t, out.String())
 	out.Reset()
 	if err := runPortStatus(context.Background(), c, &out); err != nil {

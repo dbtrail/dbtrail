@@ -837,7 +837,7 @@ services:
   # in .env the token is accepted as a password too while the port is on; it
   # does not open it.
   #
-  #   psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app sslmode=require"
+  #   psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=dbtrail_connect sslmode=require"
   #
   # WHO ANSWERS. The copy answers reads, by PostgreSQL's rules. A server with
   # a FORWARDING USER has the rest answered by its own PostgreSQL: a statement
