@@ -305,6 +305,8 @@ type answerCounter interface {
 // noteAnswer tells the FreeSQL what answered this connection's statement,
 // if it keeps that.
 func (h *Handler) noteAnswer(side string) {
+	// The copy answers alone here: no reason, nothing else could answer.
+	h.recordAnswer(RouteSide(side), "")
 	if n, ok := h.freeSQL.(answerNoter); ok {
 		n.NoteRoute(side)
 	}
@@ -312,6 +314,7 @@ func (h *Handler) noteAnswer(side string) {
 
 // observeRoute reports one decision to the bound observer, if any.
 func (h *Handler) observeRoute(route RouteSide, reason RouteReason) {
+	h.recordAnswer(route, reason)
 	if h.routerCfg.Observe != nil {
 		h.routerCfg.Observe(route, reason)
 	}
@@ -1278,13 +1281,21 @@ func (h *Handler) forward(ctx context.Context, qstr string, reason RouteReason, 
 // the client is reading a prepared statement's answer, so the rows go out in
 // the binary encoding.
 func (h *Handler) forwardWith(reason RouteReason, detail string, binary bool, run func(readrouter.RowSink) (*mysql.Result, error)) (*mysql.Result, error) {
+	return h.forwardInto(reason, detail, binary, nil, run)
+}
+
+// forwardInto is forwardWith. extra, when set, is one row the port adds
+// after the source's (the note on SHOW WARNINGS, #3435): the rows are then
+// gathered here, never streamed, and handed back with it under the source's
+// own column definitions. Only for a small answer.
+func (h *Handler) forwardInto(reason RouteReason, detail string, binary bool, extra []any, run func(readrouter.RowSink) (*mysql.Result, error)) (*mysql.Result, error) {
 	h.logger.Debug("Engine Routing: forwarded to mysql", "reason", detail)
 	h.mu.Lock()
 	h.routeLastForwarded = true
 	h.mu.Unlock()
 	var sink readrouter.RowSink
 	var buf *readrouter.BufferSink
-	if h.conn != nil {
+	if h.conn != nil && extra == nil {
 		w := newStreamWriterFields(h.out(), nil)
 		w.status = h.SessionStatus()
 		w.binary = binary
@@ -1313,9 +1324,7 @@ func (h *Handler) forwardWith(reason RouteReason, detail string, binary bool, ru
 		// A forwarded result set carries MySQL's warning count; put it on
 		// the connection like a copy result does (see setWarnings), before
 		// go-mysql writes the trailing EOF from this result.
-		if ws, ok := h.conn.(warningsSetter); ok {
-			ws.SetWarnings(res.Warnings)
-		}
+		h.putWireWarnings(res.Warnings)
 		if buf != nil && res.Resultset.StreamingDone {
 			// No connection to stream to and the router streamed through
 			// the buffer: hand back a buffered resultset.
@@ -1323,9 +1332,20 @@ func (h *Handler) forwardWith(reason RouteReason, detail string, binary bool, ru
 			for i, f := range buf.Fields {
 				names[i] = string(f.Name)
 			}
-			rs, err := mysql.BuildSimpleTextResultset(names, buf.Rows)
+			rows := buf.Rows
+			if extra != nil && len(extra) == len(buf.Fields) {
+				rows = append(rows, extra)
+			}
+			rs, err := mysql.BuildSimpleTextResultset(names, rows)
 			if err != nil {
 				return nil, err
+			}
+			if extra != nil {
+				// The source's column definitions, not the builder's guess
+				// from the cells, which are all text.
+				for i, f := range buf.Fields {
+					rs.Fields[i].Type, rs.Fields[i].Flag, rs.Fields[i].Charset = f.Type, f.Flag, f.Charset
+				}
 			}
 			if binary {
 				// The text builder guessed the types; the source's own
@@ -1770,12 +1790,12 @@ func (h *Handler) setWarningsCoded(code uint16, msgs []string) {
 		h.routeLastForwarded = false
 	}
 	// Called when a statement starts and when the copy answered one: either
-	// way the refusal of an earlier statement is no longer the last word.
+	// way the refusal of an earlier statement is no longer the last word,
+	// nor the note of who answered it (#3435), which is added after this.
 	h.routeRefusal = ""
+	h.answerNote = ""
 	h.mu.Unlock()
-	if ws, ok := h.conn.(warningsSetter); ok {
-		ws.SetWarnings(uint16(len(msgs)))
-	}
+	h.putWireWarnings(uint16(min(len(msgs), math.MaxUint16)))
 }
 
 // showWarnings answers SHOW WARNINGS the way MySQL does: Level, Code,
@@ -1785,12 +1805,16 @@ func (h *Handler) setWarningsCoded(code uint16, msgs []string) {
 // stays handshake noise (an empty OK), as it always was.
 func (h *Handler) showWarnings() (*mysql.Result, error) {
 	h.mu.Lock()
-	msgs, code := h.lastWarnings, h.lastWarningCode
+	msgs, code, note := h.lastWarnings, h.lastWarningCode, h.answerNote
 	h.mu.Unlock()
 	cols := []string{"Level", "Code", "Message"}
 	var rows [][]any
 	for _, msg := range msgs {
 		rows = append(rows, []any{"Warning", int64(code), msg})
+	}
+	if note != "" {
+		// Who answered (#3435), after the statement's own warnings.
+		rows = append(rows, noteRow(note, false))
 	}
 	rs, err := mysql.BuildSimpleTextResultset(cols, rows)
 	if err != nil {

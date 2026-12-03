@@ -436,6 +436,11 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 
 	closeConn := func() { _ = c.Close() }
 	proxy.collation = uint16(mysqlConn.Charset())
+	// The attributes the handshake carried. go-mysql reads them only when the
+	// login did not switch authentication method: a client that asks for
+	// another method than the port's (--default-auth) has none here, and gets
+	// no note.
+	proxy.terminal = shim.TerminalClient(mysqlConn.Attributes())
 	untrack, err := bindFlashbackHandler(connCtx, srv, proxy, mysqlConn, mysqlConn.GetUser(), cc.loginServer, loginEpoch, gate, cfg, logger, closeConn)
 	proxy.untrack = untrack
 	// The connection's tracking as it is when it ends: a change of user
@@ -657,6 +662,9 @@ func bindFlashbackHandler(ctx context.Context, srv *console.Server, proxy *routi
 	// the port can offer it, else the reason the 1235 refusal will carry.
 	if tgt.SQL != nil {
 		h.BindFreeSQL(tgt.SQL)
+		// A person at the mysql client or MySQL Shell is told, with each
+		// statement, whether the copy or MySQL answered it (#3435).
+		h.SetAnswerNotes(proxy.terminal)
 	} else {
 		h.BindFreeSQLUnavailable(tgt.SQLUnavailable)
 	}
@@ -1375,6 +1383,11 @@ type routingHandler struct {
 	// the server's global character sets.
 	collation     uint16
 	globalSession bool
+	// terminal: the client named itself the mysql client or MySQL Shell in
+	// its connection attributes (shim.TerminalClient), read once after the
+	// handshake. Every handler bound for the connection, after a change of
+	// user too, puts the note of who answered on each statement (#3435).
+	terminal bool
 	// admin is the console session of a connection opened with the web
 	// console's login (#3257), nil on any other: such a connection answers
 	// adminAnswer alone. adminLast is the refusal its last statement got,
