@@ -55,13 +55,13 @@ import (
 // (the session read-back, the clock probe, the question above) are not.
 
 // copyHintReadsMayWriteSQL asks MySQL whether this account can see a stored
-// function or a view outside the system schemas: 1 or 0. The schema names
-// are compared as bytes, so a schema of the client's whose name differs
-// from a system one only in case is not taken for it.
+// function or a view outside the system schemas: 1 or 0. The system schemas'
+// own are left out: sys's read MySQL's instrumentation, and MariaDB's
+// mysql.user is a view.
 const copyHintReadsMayWriteSQL = "SELECT EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'" +
-	" AND CAST(ROUTINE_SCHEMA AS BINARY) NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))" +
+	" AND ROUTINE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))" +
 	" OR EXISTS (SELECT 1 FROM information_schema.VIEWS" +
-	" WHERE CAST(TABLE_SCHEMA AS BINARY) NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))"
+	" WHERE TABLE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))"
 
 // txEffect is what a client's statement on its way to the source may do to
 // the transaction it runs in: change data (write), or read in a way a stored

@@ -20,8 +20,9 @@ import (
 )
 
 // scopedRouteAccountDSN is sourceDSN as a new forwarding account granted
-// only what an application's account has on one schema, so what it can see
-// of views and stored functions is that schema's alone.
+// what an application's account has on one schema, and reads of the system
+// schemas, so the views and stored functions it can see outside those are
+// that schema's alone.
 func scopedRouteAccountDSN(t *testing.T, sourceDSN, schema string) string {
 	t.Helper()
 	cfg, err := drivermysql.ParseDSN(sourceDSN)
@@ -39,6 +40,10 @@ func scopedRouteAccountDSN(t *testing.T, sourceDSN, schema string) string {
 	for _, q := range []string{
 		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, pass),
 		fmt.Sprintf("GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE, LOCK TABLES, CREATE TEMPORARY TABLES ON `%s`.* TO '%s'@'%%'", schema, user),
+		// The system schemas' views and functions, which a hinted statement
+		// does not count.
+		fmt.Sprintf("GRANT SELECT, EXECUTE ON sys.* TO '%s'@'%%'", user),
+		fmt.Sprintf("GRANT SELECT ON mysql.* TO '%s'@'%%'", user),
 	} {
 		if _, err := db.Exec(q); err != nil {
 			_ = db.Close()
