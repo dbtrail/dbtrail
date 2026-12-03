@@ -41,6 +41,7 @@ case "$*" in
     if [ -n "$STUB_FILE" ]; then printf '%s' "$STUB_FILE"; else
       printf '[client]\nhost=127.0.0.1\nport=3309\nprotocol=tcp\nuser=shop\npassword=bfp_0123456789abcdef0123456789abcdef0123456789abcdef\n'
     fi
+    [ -z "$STUB_SIGNAL" ] || { kill -s "$STUB_SIGNAL" 0; /bin/sleep 5; }
     exit 0 ;;
 esac
 exit 0
@@ -56,6 +57,8 @@ f=${1#--defaults-file=}
   printf 'file=%s\n' "$(tr '\n' '|' < "$f")"
   printf 'login=%s\n' "$MYSQL_TEST_LOGIN_FILE"
 } > "$CLIENT_LOG"
+if [ -n "$CLIENT_CANCELS" ]; then trap : INT; kill -s INT 0; printf 'went=on\n' >> "$CLIENT_LOG"; exit 0; fi
+[ -z "$CLIENT_SIGNAL" ] || { kill -s "$CLIENT_SIGNAL" 0; /bin/sleep 5; }
 exit ${CLIENT_EXIT:-0}
 `
 
@@ -312,5 +315,44 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 		if r.client != "" || !strings.Contains(r.docker, "bintrail-console "+strings.Join(args, " ")) {
 			t.Errorf("%q: client %q docker %s", args, r.client, r.docker)
 		}
+	}
+}
+
+// However it is ended, the password does not stay: while the container
+// answers with it, and while the client runs.
+func TestDbtrailCLI_portConnectSignals(t *testing.T) {
+	for _, client := range []string{"mysql", "mariadb"} {
+		for _, sig := range []string{"INT", "TERM", "HUP", "QUIT"} {
+			for _, when := range []string{"STUB_SIGNAL", "CLIENT_SIGNAL"} {
+				r := runConnect(t, []string{client}, []string{"STUB_PORT=127.0.0.1:3309", when + "=" + sig}, "port", "connect", "shop")
+				if !strings.Contains(r.docker, "--print-option-file") || (r.client != "") != (when == "CLIENT_SIGNAL") || r.code == 0 {
+					t.Errorf("%s %s=%s: exit %d client %q %s", client, when, sig, r.code, r.client, r.out)
+				}
+				if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+					t.Errorf("%s %s=%s: left behind %v", client, when, sig, left)
+				}
+			}
+		}
+	}
+}
+
+// A Ctrl-C that cancels a statement does not change how the client's end is
+// told.
+func TestDbtrailCLI_portConnectCtrlCIsTheClients(t *testing.T) {
+	r := runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "CLIENT_CANCELS=1"}, "port", "connect", "shop")
+	if left, _ := os.ReadDir(r.tmp); r.code != 0 || len(r.clientField("went")) != 1 || len(left) != 0 {
+		t.Errorf("exit %d client %q left %v %s", r.code, r.client, left, r.out)
+	}
+}
+
+// A relative TMPDIR is the person's folder's.
+func TestDbtrailCLI_portConnectRelativeTMPDIR(t *testing.T) {
+	r := runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "TMPDIR=tmp"}, "port", "connect", "shop")
+	args := r.clientField("arg")
+	if r.code != 0 || len(args) < 1 || !strings.HasPrefix(args[0], "--defaults-file="+string(filepath.Separator)) || len(r.clientField("file")) != 1 {
+		t.Errorf("exit %d args %q %s", r.code, args, r.out)
+	}
+	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }
