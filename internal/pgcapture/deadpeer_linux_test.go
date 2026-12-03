@@ -50,10 +50,23 @@ func dropIncoming(t *testing.T, c net.Conn) {
 	var set error
 	if err := raw.Control(func(fd uintptr) {
 		set = syscall.AttachLsf(int(fd), []syscall.SockFilter{{Code: syscall.BPF_RET | syscall.BPF_K, K: 0}})
-	}); err == nil && set == syscall.EPERM {
-		t.Skip("this kernel attaches a packet filter to a TCP socket only for root")
-	} else if err != nil || set != nil {
+	}); err != nil || set != nil {
 		t.Fatalf("attach the filter: %v, %v", err, set)
+	}
+}
+
+// skipIfNoPacketFilter skips where the kernel gives packet filters on TCP
+// sockets only to root. The PostgreSQL job of CI runs these tests as root and
+// fails unless they passed.
+func skipIfNoPacketFilter(t *testing.T) {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.AttachLsf(fd, []syscall.SockFilter{{Code: syscall.BPF_RET | syscall.BPF_K, K: 0}}); err == syscall.EPERM {
+		t.Skip("this kernel attaches a packet filter to a TCP socket only for root")
 	}
 }
 
@@ -66,6 +79,7 @@ func endsWithin(c net.Conn, d time.Duration) (time.Duration, error) {
 }
 
 func TestDeadPeer_silentCut_3468(t *testing.T) {
+	skipIfNoPacketFilter(t)
 	for _, tc := range []struct {
 		name  string
 		write bool

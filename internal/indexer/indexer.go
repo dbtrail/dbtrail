@@ -929,11 +929,10 @@ func EnsureSchema(db *sql.DB) error {
 		return err
 	}
 
-	// pg_slot_from_lsn (#3468): where the slot stood when a run with no saved
-	// position attached, for the next such run to tell whether it is the same
-	// slot (pgstreamrun.recordAttached).
+	// pg_slot_from_lsn (#3468): where the slot stood when it was first seen, to
+	// tell later whether it is the same slot (pgstreamrun.recordAttached).
 	if err := ensureColumn(db, "stream_state", "pg_slot_from_lsn",
-		`ALTER TABLE stream_state ADD COLUMN pg_slot_from_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'where the replication slot of this PostgreSQL capture stood when a run with no saved position attached to it (#3468): a later run that still has no saved position and finds it elsewhere is reading another slot, and records a loss; removed by bintrail-pg reset; NULL = MySQL, or no such run yet'`,
+		`ALTER TABLE stream_state ADD COLUMN pg_slot_from_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'where a replication slot this PostgreSQL capture reads from stood when it was first seen (#3468): written by a run with no saved position when it attaches, and with every loss recorded because the slot was replaced; finding it elsewhere later means another slot, and the same place means the one already recorded; removed by bintrail-pg reset; NULL = MySQL, or none written yet'`,
 	); err != nil {
 		return err
 	}

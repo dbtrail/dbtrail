@@ -713,6 +713,13 @@ missing. In every
 case the index up to the gap is still fully usable for recovery — recovery never
 needs the slot; only *resuming capture* requires a re-baseline.
 
+Known limits of that record:
+
+- If no position was saved and the start of the capture is not on record (an
+  index from 0.160.0 or earlier, or after `bintrail-pg reset`), the loss is
+  recorded only by the run that makes the new slot. If that write fails, the
+  next run takes the slot as its first one and records nothing.
+
 #### A source that stops answering
 
 On Linux, capture notices in about a minute that the machine of the source went

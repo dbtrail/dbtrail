@@ -401,12 +401,23 @@ func ValidateCodec(name string) error {
 	}
 }
 
+// sharedZstd is the one zstd codec every writer of this package uses (#3445).
+// A codec keeps a pool of encoders, each with history buffers of megabytes; a
+// codec per writer started every file with an empty pool and built a new
+// encoder, which stayed reachable from that pool until two collections later.
+// The PostgreSQL port's tails write many small files between collections, and
+// those buffers were 530 MB of its heap at the measured peak. Shared, the pool
+// hands each file an encoder another file put back. Its fields are never
+// changed, its pools are safe for concurrent use, and an encoder compresses an
+// input to the same bytes whatever it compressed before.
+var sharedZstd = &zstd.Codec{}
+
 // resolveCodec returns the compress.Codec for the given name, or nil for "none".
 // Callers should validate with ValidateCodec first.
 func resolveCodec(name string) compress.Codec {
 	switch strings.ToLower(name) {
 	case "zstd", "":
-		return &zstd.Codec{}
+		return sharedZstd
 	case "snappy":
 		return &snappy.Codec{}
 	case "gzip":

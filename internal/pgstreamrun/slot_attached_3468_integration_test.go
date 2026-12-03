@@ -200,11 +200,22 @@ func TestIntegrationPGNoCheckpoint_3468(t *testing.T) {
 	t.Run("another slot of the same name", func(t *testing.T) {
 		r := newResumeRig(t, "other3468", 50)
 		r.cutFirst(1000, 600)
+		// An earlier loss, acknowledged: the new one is not born acknowledged.
+		if _, err := r.index.Exec("UPDATE stream_state SET gap_lost_at = UTC_TIMESTAMP() - INTERVAL 1 HOUR, gap_lost_from = UTC_TIMESTAMP() - INTERVAL 1 HOUR, gap_acked_at = UTC_TIMESTAMP()"); err != nil {
+			t.Fatal(err)
+		}
 		r.dropSlot()
 		r.insert(5001)
 		r.exec(fmt.Sprintf("SELECT pg_create_logical_replication_slot('%s', 'pgoutput')", r.slot))
-		r.runUntilLoss()
+		before := r.loss()
+		stop := r.start()
+		waitForWhileRunning(t, 10*time.Second, r.running, func() bool { return r.loss() != before }, "the new loss")
+		stop()
 		r.covered(time.Now().UTC().Add(-time.Second))
+		var acked sql.NullTime
+		if err := r.index.QueryRow("SELECT gap_acked_at FROM stream_state WHERE id = 1").Scan(&acked); err != nil || acked.Valid {
+			t.Errorf("the new loss is born acknowledged (%v, %v)", acked, err)
+		}
 	})
 
 	t.Run("another server, its slot of the same name", func(t *testing.T) {
