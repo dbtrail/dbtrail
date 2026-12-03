@@ -1618,6 +1618,7 @@ func (s *baselineSupervisor) executePG(req console.BaselineRequest) (dumpOutcome
 			ownSnapshot = name
 		}
 	}
+	cfg.OnSlotCreated = func(floor uint64) { pgSlotCreated(req, floor) }
 	// A gap the index already knows of fails the read before it is
 	// published (#3078).
 	cfg.BeforePublish = func(st pgbaseline.Stats) error { return pgRefuseKnownGap(req, st) }

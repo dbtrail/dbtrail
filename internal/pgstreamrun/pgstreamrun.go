@@ -421,16 +421,20 @@ func One(ctx context.Context, cfg Config) error {
 	onPhase, onPhaseDetail := phaseHooks(cfg.Hooks)
 	loopHooks, markStarted := hooksAfterStart(cfg.Hooks)
 	onStarted := startedHook(ctx, indexDB, state.serverID, skips, cfg.Hooks, logger)
-	// A position given on the command line says where to start on its own:
-	// the slot is not compared with an earlier run's.
+	// A position given on the command line for a first run says where to
+	// start on its own: the slot is not compared with an earlier run's.
 	var onAttached func(uint64, bool) error
-	if saved == nil && cfg.StartLSN == 0 {
+	var savedLSN uint64
+	if saved != nil {
+		savedLSN = saved.lsn
+	}
+	if saved != nil || cfg.StartLSN == 0 {
 		onAttached = func(from uint64, created bool) error {
 			// The row first, as a reader must never see it without its ledger.
 			if !lostCaptureLock(ctx) {
 				saveStartedPG(indexDB, cfg.ServerID, skips, logger)
 			}
-			return recordAttached(ctx, indexDB, owner, cfg.ServerID, cfg.SlotName, from, created, logger)
+			return recordAttached(ctx, indexDB, owner, cfg.ServerID, cfg.SlotName, savedLSN, from, created, logger)
 		}
 	}
 	cap := pgcapture.New(pgcapture.Config{

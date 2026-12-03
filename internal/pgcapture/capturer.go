@@ -137,8 +137,7 @@ type Capturer struct {
 // started (or, when it could not be read then, right after replication
 // started, before anything was acknowledged: the same position). Every
 // transaction that commits at or after it is delivered. 0 before replication
-// starts, and on a resume whose read failed: no position, never a guess. A
-// first run whose position cannot be read at all does not start (#3078).
+// starts. A run whose position cannot be read at all does not start (#3078).
 //
 // It is what a first run records as the start of the capture (#2843). On a
 // resume it is the saved checkpoint, which is not a start.
@@ -318,22 +317,23 @@ func (c *Capturer) run(ctx context.Context, out chan<- event.Event) error {
 	}
 	// The read before failed: the slot was still being created (by a
 	// snapshot, which then finished it before replication started), or the
-	// startup budget ran out right there (#3078). A first run reads it again
+	// startup budget ran out right there (#3078). It is read again
 	// now. Replication has started, so the slot is this run's alone (no other
 	// session can acquire it) and has its position; and no standby update has
 	// been sent yet (the receive loop below sends them), so the slot's
 	// confirmed_flush_lsn is still exactly where PostgreSQL started this
-	// stream: it moves a lower requested LSN forward to it. Left unread, the
+	// stream: it moves a lower requested LSN forward to it. Left unread, a
 	// first checkpoint would record no start, every resume would keep it so,
 	// and the gap checks that compare a snapshot with this start would be off
-	// for this server for good, with nothing to show it. So a read that
+	// for this server for good, with nothing to show it; and a resume could
+	// not tell a slot that was replaced (OnAttached). So a read that
 	// fails again fails the run, and the supervisor starts it again.
-	if fErr != nil && !c.cfg.ExpectExistingSlot {
+	if fErr != nil {
 		rctx, cancel := context.WithTimeout(ctx, startupTimeout)
 		floor, err := SlotFloorLSN(rctx, queryConn, c.cfg.SlotName)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("pgcapture: where this capture starts could not be read from replication slot %q, before replication started (%v) nor after (%w); without it the snapshot gap checks could not be made for this server, so capture is started again", c.cfg.SlotName, fErr, err)
+			return fmt.Errorf("pgcapture: where this capture starts could not be read from replication slot %q, before replication started (%v) nor after (%w); without it a snapshot gap or a replaced slot could not be noticed for this server, so capture is started again", c.cfg.SlotName, fErr, err)
 		}
 		from = max(floor, startLSN)
 		c.logger.Info("pgcapture: read the slot's position once replication started, since it could not be read before", "slot", c.cfg.SlotName, "from", from, "first_error", fErr)

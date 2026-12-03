@@ -704,7 +704,12 @@ holds too before the first position was saved: a capture that had started and
 then finds another slot records the loss, from the start of the capture (or the
 newest change in the history, if earlier) to the new slot. A large first
 transaction that was cut halfway is inside that span. A first run records no
-loss. In every
+loss. The recorded loss ends where the new slot starts: a snapshot that
+makes the slot records it then, and otherwise capture does when it attaches to a
+slot that stands past its last saved position (one made by hand, or by
+`bintrail-pg baseline`). In that second case the loss ends when capture attached,
+not when the slot was made, so it can name changes that were captured as possibly
+missing. In every
 case the index up to the gap is still fully usable for recovery — recovery never
 needs the slot; only *resuming capture* requires a re-baseline.
 
@@ -713,7 +718,20 @@ Known limits of that record:
 - If no position was saved and the start of the capture is not on record (an
   index from 0.160.0 or earlier, or after `bintrail-pg reset`), the loss is
   recorded only by the run that makes the new slot. If that write fails, the
-  next run takes the slot as its first one and records nothing.
+  next run takes the slot as its first one and records nothing. The same when a
+  snapshot of the web interface makes the slot and cannot write to an index that
+  the new version has not opened yet.
+- The snapshot that makes the slot can itself be counted as inside the loss,
+  since the loss ends about when that snapshot starts and clocks may differ.
+  Its tables are then answered by your PostgreSQL, and past moments of them are
+  refused, until another full read that starts more than 6 minutes after the
+  end of the recorded loss: readers leave that margin for clocks that differ.
+- A snapshot taken with `bintrail-pg baseline` after the slot was lost, without
+  `bintrail-pg reset` first, falls inside the loss: take another one
+  more than 6 minutes after capture attached to the slot.
+- Moving the slot forward by hand records a loss when capture attaches, even if
+  nothing is missing. `pg_upgrade` to 17 or later can ask for that before it
+  keeps the slot.
 
 #### A source that stops answering
 
