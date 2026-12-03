@@ -24,7 +24,7 @@ if [ "$1 $2" = "compose port" ]; then
 fi
 case "$*" in
   *--print-option-file*)
-    if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 1; fi
+    if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 3; fi
     if [ -n "$STUB_FILE" ]; then printf '%s' "$STUB_FILE"; else
       printf '[client]\nhost=127.0.0.1\nport=3309\nprotocol=tcp\nuser=shop\npassword=bfp_0123456789abcdef0123456789abcdef0123456789abcdef\n'
     fi
@@ -66,6 +66,12 @@ func (r connectRun) clientField(name string) []string {
 // docker, and the stand-in client under the names in clients.
 func runConnect(t *testing.T, clients []string, env []string, args ...string) connectRun {
 	t.Helper()
+	return runConnectWith(t, clients, nil, env, args...)
+}
+
+// runConnectWith is runConnect with some tools replaced by scripts.
+func runConnectWith(t *testing.T, clients []string, scripts map[string]string, env []string, args ...string) connectRun {
+	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -84,10 +90,16 @@ func runConnect(t *testing.T, clients []string, env []string, args ...string) co
 		}
 	}
 	// Only these tools: a mysql in /usr/bin must not stand in for "none".
-	for _, tool := range []string{"sh", "cat", "sed", "tr", "uname", "mktemp", "rm", "dirname", "basename", "readlink", "tail", "stat", "grep"} {
+	for _, tool := range []string{"sh", "cat", "sed", "tr", "uname", "mktemp", "rm", "dirname", "basename", "readlink", "tail", "stat", "grep", "awk"} {
 		p, err := exec.LookPath(tool)
 		if err != nil {
 			t.Fatalf("%s: %v", tool, err)
+		}
+		if body, ok := scripts[tool]; ok {
+			if err := os.WriteFile(filepath.Join(bin, tool), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
 		}
 		if err := os.Symlink(p, filepath.Join(bin, tool)); err != nil {
 			t.Fatal(err)
@@ -191,7 +203,7 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 
 	// The program refuses the server: its words, its exit, no client.
 	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FAIL=1"}, "port", "connect", "nope")
-	if r.code == 0 || r.client != "" || !strings.Contains(r.out, `there is no server "nope"`) {
+	if r.code != 3 || r.client != "" || !strings.Contains(r.out, `there is no server "nope"`) || strings.Contains(r.out, "did not answer") {
 		t.Errorf("refused: exit %d client %q out %s", r.code, r.client, r.out)
 	}
 	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
@@ -222,13 +234,27 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 		"[client]\n# nothing\n",
 	} {
 		r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FILE=" + bad}, "port", "connect", "shop")
-		if r.code != 1 || r.client != "" || !(strings.Contains(r.out, "did not answer with the port's") || strings.Contains(r.out, "longer than this command takes")) {
+		if r.code != 1 || r.client != "" || !(strings.Contains(r.out, "did not answer with the port's") || strings.Contains(r.out, "line longer than this command takes")) {
 			t.Errorf("%q: exit %d client %q out %s", bad, r.code, r.client, r.out)
 		}
 		if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
 			t.Errorf("%q: left behind %v", bad, left)
 		}
 	}
+	// The length check itself fails (here awk exits 2, as a grep refusing a
+	// long interval did): refused, not read as "no long line".
+	r = runConnectWith(t, []string{"mysql"}, map[string]string{"awk": "#!/bin/sh\nexit 2\n"}, []string{"STUB_PORT=127.0.0.1:3309"}, "port", "connect", "shop")
+	if r.code != 1 || r.client != "" || !strings.Contains(r.out, "could not be checked") {
+		t.Errorf("length check failing: exit %d client %q out %s", r.code, r.client, r.out)
+	}
+	// A line just past the bound is refused; one at it is taken.
+	for n, ok := range map[int]bool{512 - len("user="): true, 513 - len("user="): false} {
+		r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FILE=[client]\nuser=" + strings.Repeat("u", n) + "\npassword=" + pw + "\n"}, "port", "connect", "shop")
+		if (r.code == 0) != ok {
+			t.Errorf("user line of %d bytes: exit %d %s", n+len("user="), r.code, r.out)
+		}
+	}
+
 	// An address from Docker that is not one.
 	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:33 09"}, "port", "connect", "shop")
 	if r.code != 1 || r.client != "" || !strings.Contains(r.out, "is not one to connect to") {

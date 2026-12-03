@@ -296,7 +296,7 @@ func TestReadPortSetting3440(t *testing.T) {
 		t.Errorf("0666: %v", err)
 	}
 	// A file it cannot parse: said without quoting it.
-	if err := os.WriteFile(f.setting, []byte("root:SECRET-HASH-3440:19000:0:99999:7:::\n- [\n"), 0o600); err != nil {
+	if err := os.WriteFile(f.setting, []byte("version: SECRET-HASH-3440\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(f.setting, 0o600); err != nil {

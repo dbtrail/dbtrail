@@ -117,6 +117,9 @@ cd "$dir"
 # and prints the client option file, password included, into a folder only
 # this account can read; it is removed when the client ends.
 if [ -n "$connect" ]; then
+  # short_lines FILE: every line of FILE is 512 bytes or less. Exits non-zero
+  # on a longer one and on any error, awk missing included.
+  short_lines() { LC_ALL=C awk 'length($0) > 512 { bad = 1; exit } END { exit bad }' "$1"; }
   client=$(command -v mysql 2>/dev/null || command -v mariadb 2>/dev/null || true)
   if [ -z "$client" ]; then
     os=""
@@ -167,10 +170,12 @@ if [ -n "$connect" ]; then
   # is written here, so no other option can come along with them.
   # Lines are bounded first: the client reads about 4 KiB as one line and
   # the rest as another, so a long value could carry an option in its tail.
-  if LC_ALL=C grep -q '^.\{513,\}' "$tmpd/from-container"; then
-    echo "dbtrail: DBTrail's container answered with a line longer than this command takes, so no client was run." >&2
+  # awk, not a grep interval (some greps refuse one past 255 with an error,
+  # which would read as "no long line"): any failure here refuses.
+  short_lines "$tmpd/from-container" || {
+    echo "dbtrail: DBTrail's container answered with a line longer than this command takes, or its length could not be checked, so no client was run." >&2
     exit 1
-  fi
+  }
   value='([A-Za-z0-9_.:@/+=-]+|"([^"\\]|\\.)*")'
   for k in user password; do
     v=$value
@@ -186,6 +191,11 @@ if [ -n "$connect" ]; then
       LC_ALL=C grep -E '^password=bfp_[0-9a-f]{48}$' "$tmpd/from-container"
     } > "$tmpd/port.cnf" )
   rm -f "$tmpd/from-container"
+  # And the file as written, the user line included.
+  short_lines "$tmpd/port.cnf" || {
+    echo "dbtrail: the client's option file has a line longer than this command takes, or its length could not be checked, so no client was run." >&2
+    exit 1
+  }
   shift 3
   # --defaults-file first, and alone: a ~/.my.cnf or a saved login path
   # would otherwise put another password in its place.

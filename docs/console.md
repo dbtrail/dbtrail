@@ -641,24 +641,30 @@ page.
   is installed) on the MySQL port, logged in as the server, with no password
   to type. `port connect <server>@copy` is a connection only the copy answers.
   What follows the server goes to the client as it is: `port connect shop -e
-  "SELECT COUNT(*) FROM orders" --table`, or a database name. It reads the
-  port's password from its saved setting and keeps it in
-  `console-mysql-port.cnf` beside it, a client option file with mode `0600`
-  that `server add`, `port on` and `port new-password` also write. It writes
-  that file again from the setting each time it runs, so a password replaced
-  in the web interface, or the file removed by hand, needs nothing more. The
-  client is run with `--defaults-file`, so the password is never on a command
-  line, and no `~/.my.cnf` or saved login path takes its place. On an install
-  without Docker run it with `sudo` (the file is root's); when no client
-  package is installed it uses the `mysql` of the history store, and with
-  neither it names the package to install. With Docker, `./dbtrail port
+  "SELECT COUNT(*) FROM orders" --table`, or a database name. Run it on
+  DBTrail's machine, with `sudo` on an install without Docker: it reads the
+  port's password from the port's saved setting each time, so a password
+  replaced in the web interface needs nothing more. It checks that file before
+  reading it (beside the file DBTrail writes for commands on its machine, not a
+  link, owned by DBTrail's account and writable by it alone), writes the
+  client's option file in a new folder only the caller can open, runs the
+  client with `--defaults-file` and a short environment, and removes the folder
+  when the client ends. The password is never on a command line, and no
+  `~/.my.cnf` or saved login path takes its place. `server add`, `port on`,
+  `port new-password` and `port connect` also keep a copy of that option file
+  in the caller's `~/.config/dbtrail/port.cnf` (`/root/...` under `sudo`, mode
+  `0600`), for a client run by hand:
+  `mysql --defaults-file=/root/.config/dbtrail/port.cnf -u shop`. When no
+  client package is installed it uses the `mysql` of the history store, and
+  with neither it names the package to install. With Docker, `./dbtrail port
   connect shop` runs the client of the machine Docker runs on, which needs a
   `mysql` or `mariadb` client there: DBTrail's container has none. It reaches
-  the port at the address Docker publishes it on, and keeps the password in
-  a private temporary folder for as long as the client runs. A `dbtrail`
-  command from an older install runs it inside the container instead, which
-  says so: run `install.sh` again to replace it. It does not apply to
-  PostgreSQL servers, for which it prints the `psql` line instead.
+  the port where Docker publishes it, and keeps the password in a private
+  temporary folder for as long as the client runs. A `dbtrail` command from an
+  older install runs it inside the container instead, which says so: run
+  `install.sh` again to replace it. Right after `server add`, the router takes
+  a few seconds to open the port. It does not apply to PostgreSQL servers, for
+  which it prints the `psql` line instead.
 - `port on` turns the MySQL port on by hand: for an installation whose port
   was never on, or was turned off. The first time, it starts with Engine
   Routing on and prints the port's password, which is shown only then, with
