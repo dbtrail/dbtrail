@@ -744,6 +744,38 @@ a large transaction, is never taken for one that is gone, whatever its
 that hangs on a machine that still answers, and a proxy in between that stays up
 after the server behind it went away.
 
+#### A smart shutdown of the source waits for DBTrail
+
+A `smart` shutdown refuses new connections and waits for the open ones to end. A
+`fast` shutdown does not wait, and is what `pg_ctl stop` does by default.
+
+| DBTrail's session | Holds a smart shutdown |
+|---|---|
+| The replication stream of capture | no |
+| The two sessions capture reads the catalog with (three with `track_commit_timestamp = on`), open for as long as it runs | yes, until capture stops or the shutdown turns into a fast one |
+| A connection of the PostgreSQL port to the source | yes, while its client uses it, and for up to 60 seconds after that |
+| A snapshot or a check that is reading the source | yes, until it ends |
+| The health reading, every 30 seconds | only while it runs |
+
+Measured on PostgreSQL 17 with capture connected and nothing else: the smart
+shutdown was still waiting when its 25 second limit ended, and it finished within
+a tenth of a second once the catalog sessions were closed, with the replication
+stream still open. With capture stopped it took 0.1 seconds.
+
+CloudNativePG stops a primary with a smart shutdown first, also for a planned
+failover, and waits `smartShutdownTimeout`, 180 seconds by default, before a fast
+one. Writes stop for that long: 180 seconds with DBTrail connected, against 2.7
+without it. With this it was 6.8 seconds:
+
+```yaml
+spec:
+  smartShutdownTimeout: 5
+```
+
+Stopping capture before a planned failover avoids the wait too. Nothing is lost
+by it: capture goes on from its saved position when it starts again, as long as
+[its slot is there](#5-the-replication-slot--created-for-you).
+
 #### When capture was last caught up
 
 With each of those health polls the capture also asks the source how far its
