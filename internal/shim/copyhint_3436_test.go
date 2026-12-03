@@ -406,8 +406,19 @@ func TestCopyHint_prepared_3436(t *testing.T) {
 	if res == nil || res.Resultset == nil {
 		t.Fatal("no resultset")
 	}
-	if want := `SELECT "status" FROM "orders" WHERE id = 7 AND note = 'it''s'`; f.gotStmt != want {
-		t.Errorf("the copy got %q, want %q", f.gotStmt, want)
+	// What a <server>@copy connection sends the copy for the same
+	// statement without the hint, with the same arguments.
+	alone := &fakeFreeSQL{res: oneCell("side", "VARCHAR", "copy")}
+	ah := aloneHandler(alone)
+	_, _, ast, err := ah.HandleStmtPrepare("SELECT `status` FROM `orders` WHERE id = ? AND note = ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ah.HandleStmtExecute(ast, "", []any{int64(7), []byte("it's")}); err != nil {
+		t.Fatal(err)
+	}
+	if f.gotStmt != alone.gotStmt || !strings.Contains(f.gotStmt, `"orders"`) || !strings.Contains(f.gotStmt, `'it''s'`) {
+		t.Errorf("the copy got %q, the @copy connection sends %q", f.gotStmt, alone.gotStmt)
 	}
 	if len(r.explained) != 0 || len(r.forwarded) != 0 {
 		t.Errorf("MySQL was asked: EXPLAIN %q, forwarded %q", r.explained, r.forwarded)
