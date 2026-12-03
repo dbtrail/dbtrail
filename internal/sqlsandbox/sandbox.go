@@ -372,8 +372,10 @@ type Session struct {
 	// `?column?` for an operator or a constant, read from the statement's
 	// parse (postgresColumnNames). A column with an alias, a bare column, and
 	// every column of a statement the rule cannot read keep the engine's
-	// name. Only the PostgreSQL-protocol port sets it: the SQL card and the
-	// MySQL port show the engine's names.
+	// name. Only the PostgreSQL-protocol port sets it: the SQL card shows
+	// the engine's names, and the MySQL port renames the columns itself
+	// (internal/shim: from the source when routed, from the statement's
+	// text on <server>@copy).
 	PostgresNames bool
 	// MaxCells, above 0, also cuts the result at MaxCells / columns rows,
 	// never under CellsFloorRows (#3286): what a result takes in the
