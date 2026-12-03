@@ -172,47 +172,40 @@ func newPGMemoryGate(wait time.Duration, memory string, running, most func() int
 		read: func() (pgMemoryNow, error) { return pgReadMemory("/", pid) }, recheck: pgMemoryRecheck, changed: make(chan struct{})}
 }
 
-// enter lets in a report that has its turn, when there is room now. in false
-// is a report that has to wait (await), and nothing is held. Every other
-// statement goes in and is counted while it runs.
-func (g *pgMemoryGate) enter(opts pgshim.RunOptions) (release func(), in bool) {
+// enter lets in a report that has its turn, when there is room now. A waiter
+// instead of a release is a report that has to wait (await), in line already;
+// await must be called with it. Every other statement goes in and is counted
+// while it runs.
+func (g *pgMemoryGate) enter(opts pgshim.RunOptions) (release func(), w *pgMemoryWaiter) {
 	if g == nil {
-		return func() {}, true
+		return func() {}, nil
 	}
 	g.mu.Lock()
 	if !opts.MemoryWait || opts.FastLane || opts.Probe {
 		g.others++
 		g.mu.Unlock()
-		return g.releaser(&g.others), true
+		return g.releaser(&g.others), nil
 	}
-	if len(g.line) > 0 {
-		g.mu.Unlock()
-		return nil, false
-	}
-	if g.held == 0 {
+	if g.held == 0 && len(g.line) == 0 {
 		g.takeLocked()
 		g.mu.Unlock()
-		return g.releaser(&g.held), true
+		return g.releaser(&g.held), nil
 	}
-	w := &pgMemoryWaiter{}
+	w = &pgMemoryWaiter{}
 	g.line = append(g.line, w)
 	g.mu.Unlock()
 	if g.try(w) {
-		return g.releaser(&g.held), true
+		return g.releaser(&g.held), nil
 	}
-	g.leave(w)
-	return nil, false
+	return nil, w
 }
 
-// await waits for room, without a turn. Only the time a turn was free counts
-// (turnFree): with every turn taken what is missing is a turn, and that wait
-// has no bound here. The error is a *pgshim.NoMemoryError when the wait ran
-// out and the statement can go to its source, or ctx's when the client left;
-// nothing is held with one.
-func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, turnFree func() bool) (release func(), err error) {
-	w := &pgMemoryWaiter{}
+// await waits for room, without a turn. The error is a
+// *pgshim.NoMemoryError when the wait ran out and the statement can go to its
+// source, or ctx's when the client left; nothing is held with one.
+func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, w *pgMemoryWaiter) (release func(), err error) {
+	from := time.Now()
 	g.mu.Lock()
-	g.line = append(g.line, w)
 	g.waited++
 	g.mu.Unlock()
 	// The wait counts in the client's statement_timeout and in the port's cap
@@ -222,7 +215,10 @@ func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, turnFr
 	if at, ok := sqlsandbox.ClientDeadlineOf(ctx); ok && opts.MemoryToSource {
 		wait = max(min(wait, time.Until(at)/2), 0)
 	}
-	left := wait
+	timeUp := time.NewTimer(wait)
+	defer timeUp.Stop()
+	tick := time.NewTicker(g.recheck)
+	defer tick.Stop()
 	for {
 		g.mu.Lock()
 		changed := g.changed
@@ -237,30 +233,23 @@ func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, turnFr
 			}
 			return g.releaser(&g.held), nil
 		}
-		// Whether the time until the next look counts is how things stand now.
-		counts, next, from := turnFree(), g.recheck, time.Now()
-		if counts {
-			next = min(next, left)
-		}
-		tick := time.NewTimer(next)
+		over := false
 		select {
 		case <-ctx.Done():
+		case <-timeUp.C:
+			over = true
 		case <-changed:
 		case <-tick.C:
 		}
-		tick.Stop()
 		if err := ctx.Err(); err != nil {
 			g.leave(w)
 			return nil, err
 		}
-		if counts {
-			left -= time.Since(from)
-		}
-		if left <= 0 {
+		if over {
 			if g.giveUp(w, opts.MemoryToSource) {
 				return g.releaser(&g.held), nil
 			}
-			return nil, &pgshim.NoMemoryError{Waited: wait}
+			return nil, &pgshim.NoMemoryError{Waited: time.Since(from).Round(10 * time.Millisecond)}
 		}
 	}
 }
@@ -347,7 +336,11 @@ func (g *pgMemoryGate) releaser(n *int) func() {
 		once.Do(func() {
 			g.mu.Lock()
 			*n--
-			g.moveLocked()
+			if n == &g.held {
+				// Not for a short statement: many end a second, and those that
+				// wait look again on their own.
+				g.moveLocked()
+			}
 			g.mu.Unlock()
 		})
 	}
@@ -483,7 +476,7 @@ func pgChildrenAnon(root string, pid int) ([]uint64, error) {
 
 // pgCgroupRooms is what is left under each memory ceiling on this process's
 // cgroup chain: the ceiling less what is in use, page cache the kernel can
-// take back not counted as use. None when there is no ceiling.
+// take back now not counted as use. None when there is no ceiling.
 func pgCgroupRooms(root string) ([]uint64, error) {
 	b, err := os.ReadFile(filepath.Join(root, "proc/self/cgroup"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -499,12 +492,14 @@ func pgCgroupRooms(root string) ([]uint64, error) {
 		if len(f) != 3 {
 			continue
 		}
-		var base, limit, usage, files string
+		var base, limit, usage, files, dirty, writing string
 		switch {
 		case f[0] == "0" && f[1] == "":
 			base, limit, usage, files = "sys/fs/cgroup", "memory.max", "memory.current", ""
+			dirty, writing = "file_dirty", "file_writeback"
 		case strings.Contains(","+f[1]+",", ",memory,"):
 			base, limit, usage, files = "sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "total_"
+			dirty, writing = "total_dirty", "total_writeback"
 		default:
 			continue
 		}
@@ -523,7 +518,10 @@ func pgCgroupRooms(root string) ([]uint64, error) {
 				if err != nil {
 					return nil, fmt.Errorf("a memory ceiling whose use cannot be read: %w", err)
 				}
-				used -= min(used, pgCgroupStat(stat, files+"inactive_file")+pgCgroupStat(stat, files+"active_file"))
+				cache := pgCgroupStat(stat, files+"inactive_file") + pgCgroupStat(stat, files+"active_file")
+				// Not written to disk yet: the kernel cannot take it back now.
+				cache -= min(cache, pgCgroupStat(stat, dirty)+pgCgroupStat(stat, writing))
+				used -= min(used, cache)
 				rooms = append(rooms, ceiling-min(ceiling, used))
 			}
 			if dir == "/" {

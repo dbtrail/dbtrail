@@ -3165,14 +3165,14 @@ PostgreSQL cannot be reached by then: that is the error it gets.
   `53000` and sends nothing to the source.
 - A report that waits holds nothing of the copy, its turn included: others
   take turns meanwhile, and `--max-wait` does not run for it. Reports that
-  wait do so side by side, not one after another. Time with every worker taken
-  does not count: what is missing then is a worker. The wait counts in the
+  wait do so side by side, not one after another. The 5 seconds count whatever the workers
+  do. The wait counts in the
   client's `statement_timeout` and in the 300 seconds a statement may take; one
   that can go to your PostgreSQL waits at most half of what is left of its
   `statement_timeout`, so your PostgreSQL has the rest.
 - What the machine has is `MemAvailable`, or what is left under a memory
   ceiling of the service (a container's limit, `MemoryMax=`) when that is
-  less, page cache not counted as used. Where it cannot be read (not Linux) a
+  less; page cache not counted as used, unless it is not written to disk yet. Where it cannot be read (not Linux) a
   report starts as it always did, and the log says so (once a minute).
 - It sees what another router on the machine holds, not what it is about to
   take: two that start a report at the same instant can be one report over.

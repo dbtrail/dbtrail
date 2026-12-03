@@ -248,10 +248,10 @@ func (l *pgCopyLanes) place(ctx context.Context, opts pgshim.RunOptions) (releas
 	if l == nil {
 		return turn, nil
 	}
-	mem, in := l.memory.enter(opts)
-	if !in {
+	mem, waiter := l.memory.enter(opts)
+	if waiter != nil {
 		turn()
-		if mem, err = l.memory.await(ctx, opts, l.turnFree); err != nil {
+		if mem, err = l.memory.await(ctx, opts, waiter); err != nil {
 			return nil, err
 		}
 		if turn, err = l.enter(ctx, opts); err != nil {
@@ -260,14 +260,6 @@ func (l *pgCopyLanes) place(ctx context.Context, opts pgshim.RunOptions) (releas
 		}
 	}
 	return func() { mem(); turn() }, nil
-}
-
-// turnFree reports whether a long statement would get its turn now.
-func (l *pgCopyLanes) turnFree() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	limit := l.limitLocked()
-	return limit < 1 || l.long < limit
 }
 
 // run runs f in its place (place), given back when f returns.
@@ -299,11 +291,11 @@ type pgConnLane struct {
 // other, since the copy may answer this one.
 func (c *pgConnLane) place(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
 	if c.lanes != nil && c.unavailable.Load() {
-		mem, in := c.lanes.memory.enter(opts)
-		if in {
+		mem, waiter := c.lanes.memory.enter(opts)
+		if waiter == nil {
 			return mem, nil
 		}
-		return c.lanes.memory.await(ctx, opts, func() bool { return true })
+		return c.lanes.memory.await(ctx, opts, waiter)
 	}
 	return c.lanes.place(ctx, opts)
 }
