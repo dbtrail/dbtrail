@@ -268,7 +268,7 @@ func TestIntegrationPGNoCheckpoint_3468(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := r.cfg
-				cfg.IndexDSN += "?innodb_lock_wait_timeout=2"
+		cfg.IndexDSN += "?innodb_lock_wait_timeout=2"
 		ctx, cancel := context.WithTimeout(r.ctx, 30*time.Second)
 		defer cancel()
 		if err := pgstreamrun.One(ctx, cfg); err == nil {
