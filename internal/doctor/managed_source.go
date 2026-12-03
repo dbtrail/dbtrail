@@ -206,8 +206,13 @@ func rdsBinlogSteps(setting string) (rds, aurora string) {
 		return "On Amazon RDS, binary logging is on while automated backups are: set the instance's backup retention period to at least 1 day.",
 			"On Amazon Aurora, set binlog_format to ROW in the DB cluster parameter group (a custom one, not the default), then reboot the writer instance."
 	}
+	// binlog_format is a static parameter on Aurora; the others are dynamic.
+	reboot := ""
+	if setting == "binlog_format" {
+		reboot = ", then reboot the writer instance"
+	}
 	return fmt.Sprintf("On Amazon RDS, set %s to %s in the instance's DB parameter group (a custom one, not the default).", setting, value),
-		fmt.Sprintf("On Amazon Aurora, set %s to %s in the DB cluster parameter group (a custom one, not the default), then reboot the writer instance.", setting, value)
+		fmt.Sprintf("On Amazon Aurora, set %s to %s in the DB cluster parameter group (a custom one, not the default)%s.", setting, value, reboot)
 }
 
 // schemaGrantsRemediation is the "bintrail sees no tables at all" advice,

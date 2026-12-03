@@ -138,7 +138,7 @@ func TestServerAddSetsTheForwardingUserItWasGiven(t *testing.T) {
 func TestServerAddWhoseForwardingUserIsRefusedStaysAdded(t *testing.T) {
 	d, c := addDaemon(t)
 	// The daemon's own words for a login that failed.
-	d.on("PUT /api/servers/id9/route", 400, map[string]any{"error": "DBTrail could not log in as shop_fwd to db1, as its MySQL port would: Access denied. Nothing was saved"})
+	d.on("PUT /api/servers/id9/route", 400, map[string]any{"error": "DBTrail could not log in as shop_fwd to db1, as its MySQL port would: Access denied. The forwarding user was not saved"})
 	var out bytes.Buffer
 	in := addInput{Host: "db1", Port: "3306", User: "dbtrail", Password: "capture-pw", Name: "shop", FwdUser: "shop_fwd", FwdPassword: "bad"}
 	err := runServerAdd(context.Background(), c, in, false, &out)
