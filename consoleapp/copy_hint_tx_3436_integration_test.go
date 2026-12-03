@@ -329,7 +329,17 @@ func copyHintSysSchema(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 	}
 	t.Cleanup(func() { _, _ = srcDB.Exec("DROP DATABASE IF EXISTS `" + schema + "`") })
 	pin, _ := copyHintTxPort(t, srcDB, srcName, sourceDSN, "GRANT EXECUTE ON `"+schema+"`.* TO '%s'@'%%'")
-	if _, err := srcDB.Exec("CREATE FUNCTION `" + schema + "`.fw() RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN INSERT INTO `" +
+	// Defined by the server's own sys account, so that only the schema's
+	// name tells it from what the server comes with.
+	var version string
+	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	definer := "mysql.sys"
+	if strings.Contains(version, "MariaDB") {
+		definer = "mariadb.sys"
+	}
+	if _, err := srcDB.Exec("CREATE DEFINER='" + definer + "'@'localhost' FUNCTION `" + schema + "`.fw() RETURNS INT DETERMINISTIC MODIFIES SQL DATA SQL SECURITY INVOKER BEGIN INSERT INTO `" +
 		srcName + "`.other VALUES (100); RETURN 1; END"); err != nil {
 		t.Fatal(err)
 	}
@@ -340,5 +350,64 @@ func copyHintSysSchema(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		t.Fatalf("SELECT SYS.fw(): %q, %v", got, err)
 	}
 	hh.refused(t, c, "after a read that ran SYS.fw, which wrote", copyHintWriters)
+	hh.run(t, c, "ROLLBACK")
+}
+
+// The transactions above against a MariaDB source.
+func TestIntegrationCopyHintTransactionMariaDB_3436(t *testing.T) {
+	testutil.SkipIfNoMariaDB(t)
+	srcDB, srcName := testutil.CreateTestMariaDB(t)
+	pin, routeUser := copyHintTxPort(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true")
+	copyHintTransaction(t, srcDB, pin, routeUser)
+}
+
+// A function somebody put in the sys schema itself counts too.
+func TestIntegrationCopyHintFunctionInSys_3436(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	srcDB, srcName := testutil.CreateTestDB(t)
+	pin, _ := copyHintTxPort(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
+	fn := fmt.Sprintf("sys.bt_fw_%d", time.Now().UnixNano())
+	if _, err := srcDB.Exec("CREATE FUNCTION " + fn + "() RETURNS INT DETERMINISTIC MODIFIES SQL DATA SQL SECURITY INVOKER BEGIN INSERT INTO `" +
+		srcName + "`.other VALUES (100); RETURN 1; END"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = srcDB.Exec("DROP FUNCTION IF EXISTS " + fn) })
+	hh := newCopyHintHelpers()
+	c := pin(t, "0")
+	if got, err := hh.read(c, "SELECT "+fn+"()"); err != nil || got != "1" {
+		t.Fatalf("SELECT %s(): %q, %v", fn, got, err)
+	}
+	// The read did write, inside this transaction.
+	if got, err := hh.read(c, "SELECT COUNT(*) FROM other"); err != nil || got != "1" {
+		t.Fatalf("rows the read wrote: %q, %v; want 1", got, err)
+	}
+	hh.refused(t, c, "after a read that ran a function in sys", copyHintWriters)
+	hh.run(t, c, "ROLLBACK")
+}
+
+// A MariaDB package is listed as a PACKAGE, not as the functions it holds.
+func TestIntegrationCopyHintPackageMariaDB_3436(t *testing.T) {
+	testutil.SkipIfNoMariaDB(t)
+	srcDB, srcName := testutil.CreateTestMariaDB(t)
+	pin, _ := copyHintTxPort(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true")
+	admin, err := srcDB.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	hh := newCopyHintHelpers()
+	hh.run(t, admin, "SET sql_mode = ORACLE")
+	hh.run(t, admin, "CREATE PACKAGE pk AS FUNCTION fw RETURN INT; END")
+	hh.run(t, admin, "CREATE PACKAGE BODY pk AS FUNCTION fw RETURN INT AS BEGIN INSERT INTO other VALUES (100); RETURN 1; END; END")
+	c := pin(t, "0")
+	hh.run(t, c, "SET sql_mode = ORACLE")
+	if got, err := hh.read(c, "SELECT pk.fw()"); err != nil || got != "1" {
+		t.Fatalf("SELECT pk.fw(): %q, %v", got, err)
+	}
+	hh.run(t, c, "SET sql_mode = DEFAULT")
+	if got, err := hh.read(c, "SELECT COUNT(*) FROM other"); err != nil || got != "1" {
+		t.Fatalf("rows the read wrote: %q, %v; want 1", got, err)
+	}
+	hh.refused(t, c, "after a read that ran a package's function", copyHintWriters)
 	hh.run(t, c, "ROLLBACK")
 }

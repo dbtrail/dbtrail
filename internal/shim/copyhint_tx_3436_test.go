@@ -12,8 +12,8 @@ import (
 )
 
 // fakeMySQLSession moves a fakeRouter's session the way MySQL moves it for
-// each statement, as measured on MySQL 8.0, 8.4 and 9.5 and MariaDB 10.11
-// and 11.4: autocommit off opens a transaction with any statement; BEGIN
+// each statement, as seen on real servers
+// (TestIntegrationCopyHintTransaction): autocommit off opens one with any statement; BEGIN
 // opens one; COMMIT and ROLLBACK close it, but not COMMIT AND CHAIN, nor
 // ROLLBACK TO SAVEPOINT; DDL commits it; LOCK TABLES opens one only with
 // autocommit off.

@@ -18,7 +18,7 @@ import (
 // transaction that mixes reads answered by MySQL with hinted ones reads two
 // points in time, as it would reading a replica.
 //
-// MySQL does not tell this port whether a transaction wrote. Its transaction
+// The port cannot read from MySQL whether a transaction wrote. Its transaction
 // tracker (session_track_transaction_info) does, but the client library the
 // port forwards with drops the tracker's data from every answer it streams,
 // and the end of a result set carries it too. So the port goes by what it
@@ -35,8 +35,7 @@ import (
 //     INSERT leaves the transaction marked as written).
 //   - txRead: a read of the client's, or a SET. It cannot change data by its
 //     text, but a stored function it calls, or a view it reads that calls
-//     one, can (measured: SELECT f(), SELECT * FROM v and SET @x = f() all
-//     wrote a row). When a hinted statement finds it set, the port asks MySQL
+//     one, can. When a hinted statement finds it set, the port asks MySQL
 //     whether this account can see any stored function or any view
 //     (copyHintReadsMayWriteSQL): measured on MySQL 8.0, 8.4, 9.5 and MariaDB
 //     10.11 and 11.4, an account that can call a function sees it there, and
@@ -55,15 +54,17 @@ import (
 // (the session read-back, the clock probe, the question above) are not.
 
 // copyHintReadsMayWriteSQL asks MySQL whether this account can see a stored
-// function or a view outside the system schemas: 1 or 0. The system schemas'
-// own are left out: sys's read MySQL's instrumentation, and MariaDB's
-// mysql.user is a view. The names are compared as bytes (CAST ... AS BINARY):
-// under the columns' own collation, which ignores case on MariaDB, a schema
-// of the client's named SYS or Mysql would be taken for a system one.
-const copyHintReadsMayWriteSQL = "SELECT EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'" +
-	" AND CAST(ROUTINE_SCHEMA AS BINARY) NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))" +
+// function or a view other than the ones the server comes with: 1 or 0.
+// Everything but a procedure counts, which a read cannot call: a MariaDB
+// package holds functions and is listed as a PACKAGE. The server's own are
+// those in sys or mysql that its sys account defined; a function somebody
+// else put there counts. The schema names are compared as bytes (CAST ... AS
+// BINARY): the columns' own collation ignores case on MariaDB, and a schema
+// of the client's named SYS would be taken for sys.
+const copyHintReadsMayWriteSQL = "SELECT EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_TYPE <> 'PROCEDURE'" +
+	" AND NOT (CAST(ROUTINE_SCHEMA AS BINARY) IN ('mysql', 'sys') AND DEFINER IN ('mysql.sys@localhost', 'mariadb.sys@localhost')))" +
 	" OR EXISTS (SELECT 1 FROM information_schema.VIEWS" +
-	" WHERE CAST(TABLE_SCHEMA AS BINARY) NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))"
+	" WHERE NOT (CAST(TABLE_SCHEMA AS BINARY) IN ('mysql', 'sys') AND DEFINER IN ('mysql.sys@localhost', 'mariadb.sys@localhost')))"
 
 // txEffect is what a client's statement on its way to the source may do to
 // the transaction it runs in: change data (write), or read in a way a stored

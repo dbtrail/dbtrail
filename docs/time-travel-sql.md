@@ -3707,7 +3707,7 @@ started with `--comments` (`-c`). The `mysql` client of MySQL 8.0, 8.4 and
 
 ##### The copy hint in a transaction
 
-MySQL does not tell a client whether its transaction has written
+The port does not read from MySQL whether a transaction has written
 anything, so the port goes by what the client sent in it, and by MySQL's
 own flag for whether a transaction is open:
 
@@ -3725,7 +3725,8 @@ own flag for whether a transaction is open:
 - A read can change data too, through a stored function it calls or a
   view that calls one. After a read in the transaction, the port asks
   MySQL whether the account it forwards with can see any view or stored
-  function outside the system schemas. If it can, or if MySQL does not
+  function other than the ones the server comes with. If it can (an
+  account on a database with views, for one), or if MySQL does not
   answer, the statement is refused. A hinted statement sent before the
   transaction's first read never asks.
 - The copy's answer is not part of the transaction's snapshot. It comes
