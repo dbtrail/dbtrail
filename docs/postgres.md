@@ -1021,6 +1021,20 @@ source. One started by DBTrail itself (the Create button, a schedule,
 most four connections to the source copy tables at a time. `bintrail-pg baseline` takes its number from `--parallelism`, one per
 CPU of the machine it runs on unless set.
 
+While it runs, `snapshot run`, `snapshot status` and the Snapshots page say
+how far it has got, without asking the source anything new:
+
+```
+still reading: 40 of 167 tables, 52.0 GiB of about 180.0 GiB (about 1.1 GiB/min), about 2 hours left
+```
+
+A table counts once its file in the snapshot is written and closed, and adds
+its own size to the total read. The sizes are an estimate, `pg_table_size` of
+each published table, read once before the snapshot starts; `server add`
+prints their sum and a rough time before the first snapshot. While less than
+a tenth of it is copied, no pace or time left is given, since a big table
+still being copied is not counted yet.
+
 A full read starts from the replication slot's position, so it needs the slot
 to have one. On a busy source capture can take a while to get its slot:
 PostgreSQL finishes creating a slot only when every write transaction that was

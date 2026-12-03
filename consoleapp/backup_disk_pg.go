@@ -3,9 +3,7 @@ package consoleapp
 import (
 	"context"
 	"fmt"
-	"strings"
 
-	"github.com/dbtrail/dbtrail/internal/cliutil"
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/pgbaseline"
 )
@@ -65,8 +63,11 @@ func (s *baselineSupervisor) checkPGCopyDisk(req console.BaselineRequest) (check
 	ctx, cancel := context.WithTimeout(s.ctx, pgbaseline.CopyEstimateTimeout)
 	defer cancel()
 	// The same narrowing pgBaselineConfig gives the snapshot.
-	filters := cliutil.BuildIndexFilters(strings.Join(req.Schemas, ","), "")
-	est, estErr := pgCopyEstimateFn(ctx, req.SourceDSN, req.Publication, filters)
+	est, estErr := pgCopyEstimateOf(ctx, req)
+	if estErr == nil {
+		// The totals the snapshot's progress counts to (#3442).
+		s.readTrackerFor(req.ServerID).noteEstimate(est.Tables, est.Bytes, est.Sizes)
+	}
 	return pgCopyDiskVerdict(req.LocalDir, est, estErr)
 }
 

@@ -139,6 +139,9 @@ var apiRoutePerms = []routePerm{
 	// See the note above the maintenance block: this one restarts capture.
 	{"POST", "/api/servers/{}/schema-snapshot", ext.PermServersWrite},
 	{"GET", "/api/servers/{}/baseline", ext.PermServersRead},
+	// The size a full read would read (#3442): table counts and sizes from the
+	// source's catalog, no row and no name, on the floor GET baseline sits on.
+	{"GET", "/api/servers/{}/baseline/estimate", ext.PermServersRead},
 	{"GET", "/api/servers/{}/baseline/restore", ext.PermServersRead},
 	// The copy-job history (#2330): what ran and how it ended, no table names.
 	{"GET", "/api/servers/{}/copy-jobs", ext.PermServersRead},

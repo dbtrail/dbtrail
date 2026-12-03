@@ -102,6 +102,10 @@ node --test "$HERE/pg_clients_page_2773.test.mjs"
 echo "==> the Connect screen offers the full form for a PostgreSQL (connect_pg_offer_2773.test.mjs)"
 node --test "$HERE/connect_pg_offer_2773.test.mjs"
 
+# A running full read says how far it has got (#3442), the daemon's line.
+echo "==> the progress of a running full read (read_progress_3442.test.mjs)"
+node --test "$HERE/read_progress_3442.test.mjs"
+
 echo "==> build bintrail-console"
 CONSOLE_BIN="${CONSOLE_BIN:-}"
 if [ -z "$CONSOLE_BIN" ]; then

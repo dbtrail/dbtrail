@@ -141,8 +141,10 @@ func TestServerAddPostgres(t *testing.T) {
 	if err := runServerAdd(context.Background(), c, in, false, &out); err != nil {
 		t.Fatalf("err = %v\n%s", err, out.String())
 	}
-	if len(d.calls) != 1 || d.calls[0] != "POST /api/servers/check" {
-		t.Fatalf("calls = %v, want the check alone", d.calls)
+	// The check, and then the size of the first snapshot (#3442): no
+	// question in MySQL's protocol.
+	if len(d.calls) != 2 || d.calls[0] != "POST /api/servers/check" || d.calls[1] != "GET /api/servers/abc/baseline/estimate" {
+		t.Fatalf("calls = %v, want the check and the size of the first snapshot alone", d.calls)
 	}
 	got := d.bodies["POST /api/servers/check"]
 	for k, v := range map[string]any{

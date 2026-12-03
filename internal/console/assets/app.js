@@ -12102,7 +12102,11 @@ function backupRunsInFlight(dumpSt, restoreSt, b, sqlSt) {
   const running = [];
   const dump = dumpSt && dumpSt.baseline;
   if (dump && dump.state === "running") {
-    running.push({ kind: "dump", text: "Creating a snapshot: copying your data" + (dump.since ? ", since " + utcLabel(dump.since) : "") + "…" });
+    // The daemon's progress line (#3442), the one `snapshot run` and
+    // `snapshot status` print: how far the read has got, from what it wrote.
+    const line = dump.progress && typeof dump.progress.line === "string" ? dump.progress.line.trim() : "";
+    running.push({ kind: "dump", text: "Creating a snapshot: copying your data" + (dump.since ? ", since " + utcLabel(dump.since) : "") +
+      (line ? ". " + line.charAt(0).toUpperCase() + line.slice(1) + "." : "…") });
   } else if (dump && dump.state === "succeeded" && dump.uploading) {
     // Published on this machine; the copy to the backup destination is still
     // running and no longer holds the schedule (#1725): a refresh may start

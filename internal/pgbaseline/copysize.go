@@ -57,6 +57,11 @@ type CopyEstimate struct {
 	// nothing for those. OtherStorageTop names the largest.
 	OtherStorage    int
 	OtherStorageTop []string
+	// Sizes is each table's pg_table_size, keyed by CopySizeKey, so a
+	// running snapshot can say how much of the sum it has copied (#3442).
+	// One entry per table: the snapshot holds a description of every table
+	// for as long as it runs, so this costs it little more.
+	Sizes map[string]int64
 }
 
 // copySizeQuery lists the tables of publication $1 with their size, over the
@@ -93,7 +98,8 @@ type copyTableRow struct {
 }
 
 // copyTableSum adds rows up as they are read, so a publication of a hundred
-// thousand tables costs a few numbers and two names.
+// thousand tables costs a few numbers, two names and one size per table
+// (Sizes), not the rows the query returned.
 type copyTableSum struct {
 	est CopyEstimate
 	top []copyNamedSize
@@ -116,6 +122,10 @@ func (a copyNamedSize) before(b copyNamedSize) bool {
 func (s *copyTableSum) add(r copyTableRow) {
 	s.est.Tables++
 	s.est.Bytes += max(r.bytes, 0)
+	if s.est.Sizes == nil {
+		s.est.Sizes = map[string]int64{}
+	}
+	s.est.Sizes[CopySizeKey(r.schema, r.table)] = max(r.bytes, 0)
 	if r.unsized > 0 {
 		s.est.Unsized++
 	}
@@ -210,3 +220,8 @@ func ReadCopyEstimate(ctx context.Context, queryDSN, publication string, filters
 	}
 	return sum.estimate(), nil
 }
+
+// CopySizeKey is the key of a table in CopyEstimate.Sizes. The two names are
+// joined by a NUL, which neither can hold, so "a.b"."c" and "a"."b.c" stay
+// two tables.
+func CopySizeKey(schema, table string) string { return schema + "\x00" + table }

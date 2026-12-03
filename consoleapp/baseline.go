@@ -149,6 +149,9 @@ type baselineSupervisor struct {
 
 	mu   sync.Mutex
 	jobs map[string]*console.BaselineStatus
+	// readProgress is the tracker of each server's running full read
+	// (#3442), by server id. Guarded by mu.
+	readProgress map[string]*readTracker
 	// restores tracks point-in-time restore jobs, keyed by server id —
 	// a third kind alongside jobs (dumps) and refreshes, all sharing the
 	// single-flight in busyLocked.
@@ -482,7 +485,12 @@ func (s *baselineSupervisor) run(req console.BaselineRequest) {
 	// which is the direction that cuts over to full backups (#1737). Read
 	// earlier, the few events in between are counted and not applied.
 	mark, markKnown := s.dumpIndexMark(req)
+	// How far it has got, until its end is recorded (#3442). Stopped before
+	// completeDump, and by the defer when produce panics.
+	tr := s.startReadProgress(req)
+	defer tr.stop()
 	out, err := produce(req)
+	tr.stop()
 	out.indexMark, out.indexMarkKnown = mark, markKnown
 	s.completeDump(req, started, out, err, &own)
 }
@@ -1083,7 +1091,13 @@ func (s *baselineSupervisor) execute(req console.BaselineRequest) (dumpOutcome, 
 		journalDir(req, outputDir, name)
 		ownSnapshot = name
 	}
-	stats, err := baseline.Run(s.ctx, s.dumpBaselineConfig(req, dumpDir, outputDir, dumpStartedAt, ddlMark, eventMark))
+	cfg := s.dumpBaselineConfig(req, dumpDir, outputDir, dumpStartedAt, ddlMark, eventMark)
+	// The copy is written from the dump now: each table counts once its file
+	// is closed (#3442).
+	tr := s.readTrackerFor(req.ServerID)
+	tr.beginStep(console.ReadStepWrite, dumpDir)
+	cfg.TableWritten = tr.tableWritten
+	stats, err := baseline.Run(s.ctx, cfg)
 	if err != nil {
 		convErr := err
 		err = fmt.Errorf("convert: %w", err)
@@ -1290,12 +1304,15 @@ func (s *baselineSupervisor) dumpAttemptOf(req console.BaselineRequest, lockMode
 		if err != nil {
 			return err
 		}
-		if waited == 0 {
-			return nil
+		if waited != 0 {
+			a.startedAt = time.Now().UTC()
+			a.ddlMark = dumpDDLMarkFunc(req)
+			a.eventMark = dumpEventMarkFunc(req)
 		}
-		a.startedAt = time.Now().UTC()
-		a.ddlMark = dumpDDLMarkFunc(req)
-		a.eventMark = dumpEventMarkFunc(req)
+		// mydumper starts writing now (#3442): a retry starts from nothing. A
+		// read of some tables alone runs inside an update, never beside a
+		// full read (one job per server), so it finds no tracker.
+		s.readTrackerFor(req.ServerID).beginStep(console.ReadStepDump, dir)
 		return nil
 	})
 	if err := runMydumperFunc(ctx, req.SourceDSN, req.SourceSSL, req.Schemas, dir, lockMode, src); err != nil {
@@ -1590,7 +1607,12 @@ func (s *baselineSupervisor) executePG(req console.BaselineRequest) (dumpOutcome
 	// would ever do (prune never touches an _INCOMPLETE folder). A folder
 	// that already holds files is not this run's alone, and stays.
 	ownSnapshot := ""
+	// The tables are copied from here on, each counted once its file is
+	// closed (#3442).
+	tr := s.readTrackerFor(req.ServerID)
+	cfg.TableWritten = tr.tableWritten
 	cfg.DirStarting = func(root, name string) {
+		tr.beginStep(console.ReadStepCopy, "")
 		if vacant, verr := reconstruct.SnapshotDirVacant(filepath.Join(root, name)); verr == nil && vacant {
 			journalDir(req, root, name)
 			ownSnapshot = name

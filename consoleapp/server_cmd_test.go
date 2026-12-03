@@ -253,6 +253,12 @@ func newFakeDaemon(t *testing.T) (*fakeDaemon, *ctlClient) {
 		}
 		d.bodies[key] = body
 		h, ok := d.handlers[key]
+		if !ok && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/baseline/estimate") {
+			// server add asks the size of the first snapshot (#3442); a
+			// test that does not say answers like a DBTrail older than it.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if !ok {
 			t.Errorf("unexpected call %s", key)
 			w.WriteHeader(http.StatusNotFound)

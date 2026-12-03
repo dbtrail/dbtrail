@@ -619,7 +619,29 @@ page.
 
 - `snapshot run <server>` starts the full read and waits until the copy is
   ready, or says why it failed and exits 1. Ctrl-C stops the waiting, not the
-  read; `--no-wait` starts it and returns. When the copy is ready it says how
+  read; `--no-wait` starts it and returns. Once a minute it says how far the
+  read has got, the same line `snapshot status` and the Snapshots page show:
+
+  ```
+  still reading: 40 of 167 tables, 52.0 GiB of about 180.0 GiB (about 1.1 GiB/min), about 2 hours left
+  ```
+
+  The line comes from what the read has written so far, never from new
+  questions to the database. The total is an estimate: the sizes the database
+  reports for the tables it reads (`DATA_LENGTH + INDEX_LENGTH` on MySQL and
+  MariaDB, `pg_table_size` on PostgreSQL). A table counts as done once its file
+  in the snapshot is written and closed. A MySQL or MariaDB read has two parts,
+  and the line says which one runs: first mydumper reads the tables into the
+  working folder (`reading the tables: 52.0 GiB of about 180.0 GiB read`,
+  usually ending below the estimate, since indexes are not copied), then the
+  copy is written from that folder (`writing the copy: 40 of 167 tables`).
+  While less than a tenth of the read is counted, no pace or time left is
+  given: a big table still in progress would make them meaningless. Before the
+  first snapshot, `server add` prints the size and a rough time
+  (`shop: 167 tables, about 180.0 GiB by the sizes the source reports, an
+  estimate. The first snapshot reads all of it once; at about 100 MiB/s that
+  is about 31 minutes, longer on a busy server.`); when the sizes cannot be
+  read, it says nothing about them and the server is added all the same. When the copy is ready it says how
   it is kept current: the interval of the server's update schedule, or that it
   has none and the command that gives it one. A read whose copy is complete on
   this machine and whose copy to S3 failed is reported as that, not as "no
