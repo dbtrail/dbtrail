@@ -56,10 +56,11 @@ var readProgressEvery = 5 * time.Second
 // readProgressNow is the progress clock; a test sets it.
 var readProgressNow = time.Now
 
-// testHookReadProgressWrite runs between a measurement and its write: the
-// seam a test holds a measurement in, to see what stop does to it. Never
-// set in production.
-var testHookReadProgressWrite func()
+// testHookReadProgressWrite is handed each measurement between its taking
+// and its write: the seam a test holds a measurement in, to see what stop
+// does to it, or records every line a real read produced. Never set in
+// production.
+var testHookReadProgressWrite func(*console.ReadProgress)
 
 // progressPaceAfter: a pace measured over less than this says nothing.
 const progressPaceAfter = 30 * time.Second
@@ -242,7 +243,7 @@ func (t *readTracker) publish() {
 		rp.Bytes, rp.BytesDone = p.bytes, p.bytesDone
 	}
 	if testHookReadProgressWrite != nil {
-		testHookReadProgressWrite()
+		testHookReadProgressWrite(rp)
 	}
 	t.s.mu.Lock()
 	defer t.s.mu.Unlock()

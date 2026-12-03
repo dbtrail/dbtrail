@@ -249,7 +249,7 @@ func TestReadProgressStopWaitsForTheMeasurement(t *testing.T) {
 	t.Cleanup(func() { readProgressEvery = old })
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once bool
-	testHookReadProgressWrite = func() {
+	testHookReadProgressWrite = func(*console.ReadProgress) {
 		if once {
 			return
 		}
