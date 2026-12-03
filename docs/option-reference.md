@@ -1047,6 +1047,15 @@ How long a statement waits for a free worker in the PostgreSQL router when all a
 - Environment variable: `BINTRAIL_PG_ROUTER_MAX_WAIT`
 - Read by: pg-router.
 
+### `pg-router-memory-wait`
+
+How long a report in the PostgreSQL router waits, when another runs on the copy, for the machine to have memory available for both, up to 1m, written with a unit. Past it, its own PostgreSQL answers it (copy_no_memory in /status); one that cannot go there runs on the copy. off or 0: a report starts whatever memory the machine has.
+
+- Default: 5s.
+- Example: `pg-router-memory-wait = off`
+- Environment variable: `BINTRAIL_PG_ROUTER_MEMORY_WAIT`
+- Read by: pg-router.
+
 ### `pg-router-status-addr`
 
 Address (host:port) where the PostgreSQL router serves /status (JSON saying, per server, which side answered each statement and why) and /metrics (Prometheus). It asks for no password. The web interface reads it through console-pg-router-url.

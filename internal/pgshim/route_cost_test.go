@@ -599,6 +599,7 @@ type costLogin struct {
 	// fastLane records RunOptions.FastLane of each statement the copy was
 	// given (fastlane.go).
 	fastLane []bool
+	// memoryWait is its MemoryWait and MemoryToSource.
 	memoryWait [][2]bool
 	// keep, when set, is the port's pool of connections kept idle between
 	// statements (Forward.Park).

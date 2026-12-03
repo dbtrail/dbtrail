@@ -130,7 +130,7 @@ type pgMemoryGate struct {
 	// changed is closed and replaced when a report ends or the line moves.
 	changed chan struct{}
 	// unreadSaid: the log has said the memory cannot be read.
-	unreadSaid                                            bool
+	unreadSaid                                           bool
 	admitted, waited, noMemory, ranWithoutSource, unread uint64
 }
 
