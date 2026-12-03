@@ -17,7 +17,7 @@ import (
 // router's /api/router answers for MySQL and MariaDB servers only: the two
 // processes run apart and each applies its own servers' modes.
 //
-// Only the mode fields are passed on, in the shape of /api/router's status,
+// Only the mode fields and the port's address are passed on, in the shape of /api/router's status,
 // so the card reads both the same way; the router's counts are not.
 
 // pgRouterModeServer is one server's mode as the PostgreSQL router says it.
@@ -29,7 +29,10 @@ type pgRouterModeServer struct {
 // pgRouterModeDoc is the part of the PostgreSQL router's /status the card
 // reads. A router older than per_server_mode sends none of these fields.
 type pgRouterModeDoc struct {
-	Version           int                           `json:"version"`
+	Version int `json:"version"`
+	// Listen is the PostgreSQL port's address as the router was given it,
+	// for `port connect`.
+	Listen            string                        `json:"listen,omitempty"`
 	Fresh             *bool                         `json:"fresh,omitempty"`
 	SQLModeForced     string                        `json:"sql_mode_forced,omitempty"`
 	SQLModeForcedFrom string                        `json:"sql_mode_forced_from,omitempty"`

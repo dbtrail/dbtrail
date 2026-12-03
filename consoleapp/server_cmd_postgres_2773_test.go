@@ -213,7 +213,7 @@ func TestPrintNewServerPortPG(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			printNewServerPortPG(&out, tc.port, "shop", tc.noForwardYet)
+			printNewServerPortPG(&out, tc.port, "shop", tc.noForwardYet, portSaved{})
 			for _, s := range tc.want {
 				if !strings.Contains(out.String(), s) {
 					t.Errorf("lacks %q:\n%s", s, out.String())
@@ -228,7 +228,7 @@ func TestPrintNewServerPortPG(t *testing.T) {
 	}
 	// A name that is not safe to paste is left to the person.
 	var out bytes.Buffer
-	printNewServerPortPG(&out, &ctlNewServerPort{ctlPort: ctlPort{Enabled: &on}}, `shop"; rm`, false)
+	printNewServerPortPG(&out, &ctlNewServerPort{ctlPort: ctlPort{Enabled: &on}}, `shop"; rm`, false, portSaved{})
 	if !strings.Contains(out.String(), "dbname=<server name>") {
 		t.Errorf("an unsafe name went into the psql line:\n%s", out.String())
 	}

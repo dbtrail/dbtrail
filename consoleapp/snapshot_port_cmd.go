@@ -60,6 +60,8 @@ port (5433), and the server's name is the database:
 
   psql "host=127.0.0.1 port=5433 dbname=shop user=app sslmode=require"
 
+On DBTrail's machine, "port connect shop" opens psql there, logged in.
+
 There, routing and max-behind do not apply, and mode is read by the
 PostgreSQL router. Until a server has a forwarding user, the copy answers it
 alone; once one is set (bintrail-console server forward-user), what the copy
@@ -653,7 +655,11 @@ func printPortPG(out io.Writer, p ctlPort, db string) {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	fmt.Fprintf(out, "The port for SQL clients is on. PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything:\n\n  psql \"host=%s port=5433 dbname=%s user=app sslmode=require\"\n\n", who, host, db)
+	here := ""
+	if p.SettingsFile != "" {
+		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(db))
+	}
+	fmt.Fprintf(out, "The port for SQL clients is on. %sPostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything:\n\n  psql \"host=%s port=5433 dbname=%s user=app sslmode=require\"\n\n", here, who, host, db)
 	fmt.Fprintln(out, "The copy answers what it is known to answer as PostgreSQL does. Every other statement, and a transaction block a client opens, goes to your PostgreSQL as the server's forwarding user, read-only, or as the user DBTrail connects with when the server allows it (bintrail-console server forward-user); a server with neither is not served, and a client that connects to it gets an error that says why.")
 	fmt.Fprintln(out, "The copy's answers are fresh unless fast is chosen for the server: fresh lays the changes captured since the last snapshot over it, fast reads the last snapshot alone (bintrail-console port mode <server> [fresh|fast]).")
 	if p.Notice != "" {
@@ -718,7 +724,9 @@ func runPortSet(ctx context.Context, c *ctlClient, on bool, out io.Writer) error
 	switch {
 	case p.Password != "":
 		fmt.Fprintf(out, "\nPassword (shown only now, keep it): %s\n", p.Password)
-		if !pg {
+		if pg {
+			printPortSaved(out, checkPortPasswordPG(c, &p), "")
+		} else {
 			// printPort above gave the port connect line.
 			printPortSaved(out, savePortClientFile(c, &p), "")
 		}
@@ -765,9 +773,11 @@ func runPortNewPassword(ctx context.Context, c *ctlClient, out io.Writer) error 
 		return errors.New("DBTrail took the request and gave no new password. The old one may still be the one in force: see `bintrail-console port status`")
 	}
 	fmt.Fprintf(out, "New password (shown only now, keep it): %s\nThe port takes it within a few seconds; the old one stops working.\n", p.Password)
-	// Saved for port connect, unless the servers are PostgreSQL ones, which
-	// it does not open.
-	if servers, lerr := listServers(ctx, c); !postgresInstall(servers, lerr) {
+	// Saved for port connect; for PostgreSQL servers it is only read back.
+	servers, lerr := listServers(ctx, c)
+	if postgresInstall(servers, lerr) {
+		printPortSaved(out, checkPortPasswordPG(c, &p), portConnectLine(portUserOf(servers, lerr)))
+	} else {
 		printPortSaved(out, savePortClientFile(c, &p), portConnectLine(portUserOf(servers, lerr)))
 	}
 	return nil

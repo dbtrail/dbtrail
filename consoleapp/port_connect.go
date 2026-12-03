@@ -482,7 +482,8 @@ func portTarget(servers []ctlServer, target string) (ctlServer, string, error) {
 		copyOnly = true
 	}
 	if s.Flavor == console.FlavorPostgres {
-		return ctlServer{}, "", fmt.Errorf("%q is a PostgreSQL server, and port connect does not open psql. Connect with:\n\n  psql \"host=127.0.0.1 port=5433 dbname=%s user=app sslmode=require\"\n\nThe password is the one server add printed; bintrail-console port new-password makes another", s.Name, mysqlLineUser(s.Name))
+		// runPortConnectPG answers for it before this is reached.
+		return ctlServer{}, "", fmt.Errorf("%q is a PostgreSQL server, which psql connects to", s.Name)
 	}
 	if !s.HasSource {
 		return ctlServer{}, "", fmt.Errorf("%q has no database to read, so the MySQL port answers nothing for it", s.Name)
@@ -658,6 +659,9 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	if !c.local() {
 		return fmt.Errorf("port connect runs the client on the machine DBTrail runs on, and %s is another one. Run it there", c.base)
 	}
+	if handled, err := runPortConnectPG(ctx, c, target, extra, portConnectPrintPsql, printFile, out, deps); handled {
+		return err
+	}
 	if c.accessFile == "" {
 		return errPortNoAccessFile
 	}
@@ -739,12 +743,15 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	return nil
 }
 
-var portConnectPrint bool
+var (
+	portConnectPrint     bool
+	portConnectPrintPsql string
+)
 
 func newPortConnectCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "connect <server>[@copy] [client options]",
-		Short: "Open the mysql client on the MySQL port, logged in, with no password to type",
+		Short: "Open the mysql client, or psql for a PostgreSQL server, logged in, with no password to type",
 		Long: `Open the mysql client (or mariadb, whichever is installed) on the MySQL port,
 logged in as the server:
 
@@ -766,7 +773,18 @@ open, removed when the client ends. A copy is kept in ~/.config/dbtrail/port.cnf
   mysql --defaults-file=/root/.config/dbtrail/port.cnf -u shop
 
 To connect from another machine, use the mysql line of
-bintrail-console port status and the port's password.`,
+bintrail-console port status and the port's password.
+
+With a PostgreSQL server it opens psql on the PostgreSQL port the same way,
+and what follows the server is psql's:
+
+  bintrail-console port connect shop
+  bintrail-console port connect shop -c "SELECT count(*) FROM orders"
+
+There is no shop@copy there, and no copy of the password is kept. psql takes
+no PG* variable set in this terminal, no ~/.pgpass and no ~/.psqlrc, and logs
+in with channel_binding=require: with an Ed25519 certificate on the port, use
+the psql line of bintrail-console port status.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return errors.New("name a server: port connect <server>, or <server>@copy for the copy alone")
@@ -785,5 +803,7 @@ bintrail-console port status and the port's password.`,
 	cmd.Flags().SetInterspersed(false)
 	cmd.Flags().BoolVar(&portConnectPrint, "print-option-file", false, "Print the option file for the server, password included, instead of running a client (for the Docker install's dbtrail command)")
 	_ = cmd.Flags().MarkHidden("print-option-file")
+	cmd.Flags().StringVar(&portConnectPrintPsql, "print-psql", "", "For the Docker install's dbtrail command: kind prints whether the server is a PostgreSQL one, connection prints its database name and the password")
+	_ = cmd.Flags().MarkHidden("print-psql")
 	return cmd
 }

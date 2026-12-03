@@ -877,6 +877,9 @@ the port is on; it does not open it.
 psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app sslmode=require"
 ```
 
+On the machine Docker runs on, `./dbtrail port connect <server>` opens that
+machine's `psql` there, logged in, with no password to type.
+
 The database name is the server's id or name; the username can be anything.
 The copy answers reads, by PostgreSQL's rules. When the server has a
 forwarding user (`bintrail-console server forward-user`; see

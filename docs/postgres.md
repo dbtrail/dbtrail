@@ -1242,6 +1242,10 @@ psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app"
 SELECT status, count(*) AS n FROM orders GROUP BY status ORDER BY n DESC;
 ```
 
+On DBTrail's machine, `sudo dbtrail port connect <server>` (`./dbtrail port
+connect <server>` with Docker) opens that `psql` with no password to type: see
+[From the terminal](console.md#from-the-terminal).
+
 It is a process of its own. It runs beside `bintrail-console watch`, reads the
 servers the web interface manages and never writes them, and shares nothing
 at run time with the MySQL port (`bintrail-console router`): its own
