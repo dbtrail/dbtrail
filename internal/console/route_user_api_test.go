@@ -268,8 +268,10 @@ func TestRouteUserPutTriesTheLogin(t *testing.T) {
 // was tried is not what would be saved.
 func TestRouteUserPutWhileTheServerChanges(t *testing.T) {
 	for name, change := range map[string]func(*ServerEntry){
-		"address": func(e *ServerEntry) { e.SourceDSN = strings.Replace(e.SourceDSN, "db.example.com", "db2.example.com", 1) },
-		"TLS":     func(e *ServerEntry) { e.SSLMode = "required" },
+		"address": func(e *ServerEntry) {
+			e.SourceDSN = strings.Replace(e.SourceDSN, "db.example.com", "db2.example.com", 1)
+		},
+		"TLS": func(e *ServerEntry) { e.SSLMode = "required" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, _ := newSupervisorServer(t)
