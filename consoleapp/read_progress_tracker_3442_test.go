@@ -267,6 +267,9 @@ func TestReadProgressStopWaitsForTheMeasurement(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // stop has had time to clear, were it not waiting
 	close(release)
 	<-stopped
+	// The measuring goroutine has returned (with the wait, before stop did),
+	// so a late write, had there been one, has landed.
+	<-tr.done
 	if p := progressOf(s); p != nil {
 		t.Fatalf("a measurement taken before stop came back after it: %+v", p)
 	}
