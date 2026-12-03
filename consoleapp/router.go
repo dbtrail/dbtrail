@@ -138,6 +138,9 @@ type routerSettings struct {
 	ReadOnly bool
 	// StatementTable keeps and publishes the per-statement table (#2360).
 	StatementTable bool
+	// WorkerSpillRoom is sqlsandbox.Config.SpillRoom. The MySQL router leaves
+	// it 0; the PostgreSQL router, which shares this start-up, sets it.
+	WorkerSpillRoom int64
 	// TLS is the certificate the port offers (#2636), nil when none is set:
 	// the port then offers one made up at start.
 	TLS *shim.PortTLS
@@ -368,6 +371,7 @@ func newRouterConsole(st routerSettings, pool console.SQLPool) (*console.Server,
 		FlashbackFollowsSwitch: true,
 		SQLLimits:              sqlsandbox.Limits{MemoryLimit: st.SQLMemory, Threads: pool.Threads},
 		SQLPoolCoresNote:       pool.CoresNote,
+		SQLWorkerSpillRoom:     st.WorkerSpillRoom,
 		SQLMaxInFlight:         pool.Workers,
 		SQLPoolFastWorkers:     pool.Workers,
 		SQLPoolFreshWorkers:    pool.FreshWorkers,

@@ -200,6 +200,9 @@ type Config struct {
 	// sized (#2531): "" unless its statements were given half the cores. The
 	// router's numbers carry it to the web interface.
 	SQLPoolCoresNote string
+	// SQLWorkerSpillRoom is sqlsandbox.Config.SpillRoom: the PostgreSQL
+	// router's alone, 0 elsewhere.
+	SQLWorkerSpillRoom int64
 	// SQLPoolFastWorkers and SQLPoolFreshWorkers are the statements the
 	// router runs at once with no server in fresh mode and with at least
 	// one (#2546): the second leaves memory for the copy's tails. Both set
@@ -1047,7 +1050,7 @@ func New(cfg Config) (*Server, error) {
 		slog.Warn(niceWarn)
 	}
 	runner := sqlsandbox.New(sqlsandbox.Config{Limits: s.sqlLimits, MaxInFlight: cfg.SQLMaxInFlight, Standby: true,
-		WorkerStatements: cfg.SQLWorkerStatements, MaxWaiters: cfg.SQLMaxWaiters, MaxWait: cfg.SQLMaxWait, WorkerNice: workerNice})
+		WorkerStatements: cfg.SQLWorkerStatements, MaxWaiters: cfg.SQLMaxWaiters, MaxWait: cfg.SQLMaxWait, WorkerNice: workerNice, SpillRoom: cfg.SQLWorkerSpillRoom})
 	s.sqlPortSharedSlots = cfg.SQLPortSharedSlots
 	s.sqlRunner, s.sqlSpillState, s.sqlFenceState = sandboxRunner{runner}, runner.SpillState, runner.FenceState
 	s.fresh.pool, s.fresh.fastWorkers, s.fresh.freshWorkers = runner, cfg.SQLPoolFastWorkers, cfg.SQLPoolFreshWorkers

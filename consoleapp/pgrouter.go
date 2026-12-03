@@ -503,6 +503,16 @@ func pgRouterFreshLines(forced, read string, fresh []string) string {
 	return b.String()
 }
 
+// pgSharedSettings are the MySQL router's start-up settings this router gives
+// the console it shares with it.
+func pgSharedSettings(st pgRouterSettings) routerSettings {
+	return routerSettings{
+		Token: st.Token, ServersFile: st.ServersFile, AuthFile: st.AuthFile, MCPTokenFile: st.MCPTokenFile,
+		SQLMemory: st.SQLMemory, SQLPortMaxRows: st.SQLPortMaxRows, MaxWait: st.MaxWait,
+		WorkerSpillRoom: pgWorkerSpillRoom,
+	}
+}
+
 func runPGRouter(cmd *cobra.Command, _ []string) error {
 	cli.LoadEnvFile()
 	// Before anything reads the AWS variables: this service's own S3 keys
@@ -519,10 +529,7 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	// is not edited for this command): the saved SQL memory, and the console
 	// that follows the daemon's files with a pool of the size given, with
 	// the tails of PostgreSQL servers on (newPGRouterConsole).
-	shared := routerSettings{
-		Token: st.Token, ServersFile: st.ServersFile, AuthFile: st.AuthFile, MCPTokenFile: st.MCPTokenFile,
-		SQLMemory: st.SQLMemory, SQLPortMaxRows: st.SQLPortMaxRows, MaxWait: st.MaxWait,
-	}
+	shared := pgSharedSettings(st)
 	memoryFrom, memoryErr := routerMemory(&shared, sqlSettingsFilePath(st.ServersFile))
 	memory := shared.SQLMemory
 	if memory == "" {

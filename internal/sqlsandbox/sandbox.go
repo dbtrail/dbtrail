@@ -872,6 +872,15 @@ type Config struct {
 	// the log says why once per change. Callers take it from
 	// WorkerNiceFrom(os.Getenv(WorkerNiceEnv)).
 	WorkerNice int
+	// SpillRoom is added to each worker's memory cgroup (#3446), past what
+	// CeilingBytes says: room for what it spilled and the disk has not taken
+	// yet. The kernel charges those pages to the cgroup like the worker's own
+	// memory, cannot take them back until they are written, and stops the
+	// worker when the two meet the ceiling: in the runs looked at, with 1.8
+	// to 2.3 GB of its own under 2.5 GB, 280 to 710 MB of them. A ceiling
+	// reserves nothing. 0 (every caller but the PostgreSQL router): the
+	// ceiling is CeilingBytes. Negative is 0.
+	SpillRoom int64
 }
 
 // DefaultStandbyIdle is how long standby workers outlive the last statement:
@@ -1133,6 +1142,7 @@ func New(cfg Config) *Runner {
 		r.noteSpill(err)
 	}
 	r.fence = fenceFor()
+	r.fence.spillRoom = max(cfg.SpillRoom, 0)
 	if r.fence.root != "" {
 		sweepFences(r.fence.root)
 		slog.Info("sql on the copy: each statement runs in a memory cgroup of its own", "under", r.fence.root)
@@ -1226,6 +1236,9 @@ func (r *Runner) SetMaxInFlight(n int) error {
 	}
 	return nil
 }
+
+// SpillRoom is Config.SpillRoom.
+func (r *Runner) SpillRoom() int64 { return r.fence.spillRoom }
 
 // FenceState reports whether a statement runs in a memory cgroup of its own
 // (#2226) and, when it does not on a host where it could, why. Without one a

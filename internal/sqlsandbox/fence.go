@@ -50,6 +50,8 @@ const fenceMinHeadroom = 256 << 20
 type fence struct {
 	root string
 	why  string
+	// spillRoom is Config.SpillRoom.
+	spillRoom int64
 }
 
 // selfCgroupPath is the cgroup v2 path in the text of /proc/self/cgroup: the
@@ -298,7 +300,11 @@ var mkFenceDir = func(root string) (string, error) { return os.MkdirTemp(root, f
 var intoFence = func(wf *workerFence, pid int) error { return wf.take(pid) }
 
 // workerFence is one worker's cgroup.
-type workerFence struct{ dir string }
+type workerFence struct {
+	dir string
+	// spillRoom is what its ceiling has beyond fenceBytes (Config.SpillRoom).
+	spillRoom int64
+}
 
 func (w *workerFence) setCeiling(limit int64) error {
 	return writeCgroupFile(filepath.Join(w.dir, "memory.max"), strconv.FormatInt(limit, 10))
@@ -311,7 +317,7 @@ func (w *workerFence) resize(memoryLimit string) error {
 	if err != nil {
 		return err
 	}
-	return w.setCeiling(limit)
+	return w.setCeiling(limit + w.spillRoom)
 }
 
 // take moves the process pid, with all its threads, into the cgroup. The
@@ -339,8 +345,8 @@ func (f fence) make(memoryLimit string) (*workerFence, error) {
 	if err != nil {
 		return nil, fmt.Errorf("make a cgroup for the statement: %w", err)
 	}
-	wf := &workerFence{dir: dir}
-	if err := wf.setCeiling(limit); err != nil {
+	wf := &workerFence{dir: dir, spillRoom: f.spillRoom}
+	if err := wf.setCeiling(limit + wf.spillRoom); err != nil {
 		wf.close()
 		return nil, fmt.Errorf("set the statement's memory ceiling: %w", err)
 	}
