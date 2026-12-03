@@ -1779,6 +1779,84 @@ asynchronous replica. Its age is a number to watch, not a rule:
   `_diff` schemas are not counted here, as they are not in the statement
   counts.
 
+<a id="who-answered-at-a-terminal"></a>
+#### Who answered, at the mysql client or MySQL Shell
+
+At a terminal there is no need to run `SHOW ROUTER STATUS` after each
+statement. When the client is the `mysql` command-line client or MySQL Shell
+(`mysqlsh`), the port adds one note to every statement the copy or MySQL
+answers. The client prints `1 warning` after the result, and `SHOW WARNINGS`
+shows the note. `\W` prints the warnings after every statement. This is the
+`mysql` client 8.4 with `\W` on, run with `-vvv` (which echoes each
+statement) on a routed connection:
+
+```text
+--------------
+SELECT status FROM orders WHERE id = 1
+--------------
+
++--------+
+| status |
++--------+
+| live   |
++--------+
+1 row in set, 1 warning (0.00 sec)
+
+Note (Code 1105): answered by MySQL: cheap_plan
+--------------
+SELECT status, count(*) FROM orders GROUP BY status
+--------------
+
++--------+----------+
+| status | count(*) |
++--------+----------+
+| copy   |        2 |
++--------+----------+
+1 row in set, 1 warning (1.04 sec)
+
+Note (Code 1105): answered by the copy
+--------------
+SET @x = CAST('1a' AS UNSIGNED)
+--------------
+
+Query OK, 0 rows affected, 2 warnings (0.00 sec)
+
+Warning (Code 1292): Truncated incorrect INTEGER value: '1a'
+Note (Code 1105): answered by MySQL: session_setting
+```
+
+MySQL Shell prints the same notes as `Note (code 1105): ...`.
+
+- `answered by MySQL: <reason>`: the reason is the one `SHOW ROUTER STATUS`
+  counts under `reason_<reason>`.
+- `answered by the copy`: when it is known, the note adds the instant the
+  data was indexed through and its age when the statement finished, as
+  `answered by the copy, data indexed through <instant> (<n> seconds old)`.
+  These are the same values as `last_answer_indexed_through` and
+  `last_answer_age_seconds`. When they are `unknown` there, as in the example
+  above (a snapshot that does not record its binlog position), the note says
+  `answered by the copy` and nothing more.
+- A statement with warnings of its own keeps them: `SHOW WARNINGS` and `\W`
+  list them, then the note. After an OK (a `SET`, an `INSERT`) the count is
+  MySQL's plus one. After rows MySQL sent, the count says 1 even when MySQL
+  raised warnings of its own, because the port does not receive MySQL's count
+  for those. It never did, for any client.
+- Statements the port answers itself get no note: `SHOW ROUTER STATUS`,
+  `SHOW WARNINGS`, a `USE` typed in the `mysql` client, a `SELECT DATABASE()`
+  on a `<server>@copy` connection, and the `_flashback`, `_snapshot` and
+  `_diff` schemas. Errors and prepared statements get none either.
+
+The port goes by the name the client sends when it connects, the
+`program_name` connection attribute. It must be exactly `mysql` or `mysqlsh`.
+Applications, drivers (Go, JDBC, Python) and every other program get no new
+warning on either side, because some client libraries show warnings to their
+users or treat them as problems. A client that logs in with a different
+authentication method than the port's (for example
+`--default-auth=caching_sha2_password` against a port that uses
+`mysql_native_password`) does not get the note: the port does not read the
+client's name on that kind of login. Without `--default-auth`, both clients
+use the port's method.
+
 If an application cannot read a result as far behind as capture, give its
 server a lag limit (below), or have it connect straight to MySQL and not
 through this port.
@@ -3983,7 +4061,9 @@ a statement and how many statements wait right now. It also says who answered
 the last statement on that connection, and when the copy did, how far the data
 it read had been indexed ([No maximum copy age](#no-maximum-copy-age)). On a
 connection the copy answers alone, its first line says that nothing is routed
-there and why.
+there and why. At the `mysql` client or MySQL Shell, each statement also says
+who answered it, in a note `SHOW WARNINGS` shows
+([Who answered, at the mysql client or MySQL Shell](#who-answered-at-a-terminal)).
 
 ```sql
 SHOW ROUTER STATUS;

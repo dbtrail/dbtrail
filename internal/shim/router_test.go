@@ -92,6 +92,10 @@ type fakeRouter struct {
 	pings   int
 	pingErr error
 	onPing  func()
+	// answer, when set, answers a forwarded statement its own way (ok
+	// true): through the sink, as the source streams, or with warnings of
+	// MySQL's own on the result.
+	answer func(stmt string, sink readrouter.RowSink) (*mysql.Result, error, bool)
 }
 
 func (r *fakeRouter) ColumnNames(ctx context.Context, stmt string) ([]string, error) {
@@ -234,6 +238,11 @@ func (r *fakeRouter) Forward(ctx context.Context, stmt string, sink readrouter.R
 	r.forwarded = append(r.forwarded, stmt)
 	if r.forwardErr != nil {
 		return nil, r.forwardErr
+	}
+	if r.answer != nil {
+		if res, err, ok := r.answer(stmt, sink); ok {
+			return res, err
+		}
 	}
 	if r.onForward != nil {
 		r.onForward(stmt)

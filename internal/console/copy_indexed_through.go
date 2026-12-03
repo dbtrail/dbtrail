@@ -395,6 +395,26 @@ func (q *SQLOnCopy) lastAnswer() copyAnswer {
 // statement. Read here, when asked, and not per statement: a statement pays
 // nothing for it.
 func (q *SQLOnCopy) lastAnswerStatus(ctx context.Context) [][2]string {
+	return lastAnswerRows(q.lastAnswerThrough(ctx))
+}
+
+// LastAnswerAge is how old the data of the connection's last answer was,
+// when the copy gave it: the instant last_answer_indexed_through shows and
+// the age last_answer_age_seconds shows, read the same way (the note a
+// terminal client gets with each answer, #3435). known is false where those
+// rows say "unknown", and for an answer the copy did not give.
+func (q *SQLOnCopy) LastAnswerAge(ctx context.Context) (through time.Time, age time.Duration, known bool) {
+	// Only the copy's answer has an instant (lastAnswerThrough).
+	a, through := q.lastAnswerThrough(ctx)
+	if through.IsZero() {
+		return time.Time{}, 0, false
+	}
+	return through, lastAnswerAge(a, through), true
+}
+
+// lastAnswerThrough is the connection's last answer and, for the copy's, the
+// instant its data had been indexed through (zero when not known).
+func (q *SQLOnCopy) lastAnswerThrough(ctx context.Context) (copyAnswer, time.Time) {
 	a := q.lastAnswer()
 	var through time.Time
 	switch {
@@ -414,7 +434,13 @@ func (q *SQLOnCopy) lastAnswerStatus(ctx context.Context) [][2]string {
 			through = a.tailThrough
 		}
 	}
-	return lastAnswerRows(a, through)
+	return a, through
+}
+
+// lastAnswerAge is how far behind through a's data was when it finished: the
+// router's clock minus the source's, clamped at zero.
+func lastAnswerAge(a copyAnswer, through time.Time) time.Duration {
+	return max(a.ranAt.Sub(through), 0)
 }
 
 // lastAnswerRows words a: who answered, and for the copy, the instant its
@@ -433,7 +459,7 @@ func lastAnswerRows(a copyAnswer, through time.Time) [][2]string {
 	if through.IsZero() {
 		return append(out, [2]string{"last_answer_indexed_through", "unknown"}, [2]string{"last_answer_age_seconds", "unknown"})
 	}
-	age := max(a.ranAt.Sub(through), 0)
+	age := lastAnswerAge(a, through)
 	return append(out,
 		[2]string{"last_answer_indexed_through", through.UTC().Format(time.RFC3339)},
 		[2]string{"last_answer_age_seconds", strconv.FormatInt(int64(age.Seconds()), 10)})

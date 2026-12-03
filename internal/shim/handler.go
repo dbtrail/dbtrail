@@ -225,6 +225,18 @@ type Handler struct {
 	routeRefusal string
 	routeWarned  map[string]bool
 
+	// answerNotes: this connection's client is the mysql client or MySQL
+	// Shell, and every statement the copy or MySQL answers carries a note
+	// saying which (answernote.go, #3435). Set once at bind. stmtAnswer is
+	// the decision of the statement on its way and wireWarnings the count
+	// last put on the connection, both on the connection's own goroutine;
+	// answerNote is the last statement's note, what SHOW WARNINGS adds,
+	// guarded by mu.
+	answerNotes  bool
+	stmtAnswer   stmtAnswer
+	wireWarnings uint16
+	answerNote   string
+
 	// copyOnlyWhy: Engine Routing is on and this connection's server has no
 	// account to forward with (SetCopyOnlyReason). Guarded by mu.
 	copyOnlyWhy string
@@ -584,6 +596,9 @@ func (h *Handler) UseDB(dbName string) error {
 	h.mu.Lock()
 	h.db = dbName
 	h.mu.Unlock()
+	// A USE is the last statement for SHOW WARNINGS too, on a connection
+	// with the note (#3435): the note of the statement before is not its.
+	h.clearAnswerDiagnostics()
 	return nil
 }
 
@@ -605,12 +620,24 @@ func (h *Handler) HandleQuery(qstr string) (*mysql.Result, error) {
 	// Before go-mysql writes what closes the answer (an EOF or an error):
 	// rows a stream left in the coalescer must reach the client first.
 	defer h.flushWire()
+	// Who answered, for a client that is a person at a terminal (#3435):
+	// added once the statement's answer is settled, before go-mysql writes
+	// the packet that carries its warning count.
+	h.startAnswerNote()
+	res, err := h.handleQuery(qstr)
+	return h.finishAnswerNote(res, err)
+}
+
+func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 	h.mu.Lock()
 	currentDB := h.db
 	h.mu.Unlock()
 
 	// The port's own status statement, before anything else looks at it.
 	if res, handled, err := h.routerStatus(qstr); handled {
+		// On a connection with the note it is the last statement for SHOW
+		// WARNINGS too: the note of the one before is not its.
+		h.clearAnswerDiagnostics()
 		return res, err
 	}
 
@@ -635,9 +662,20 @@ func (h *Handler) HandleQuery(qstr string) (*mysql.Result, error) {
 				// EXPLAIN's note, which the client never sent.
 				ctx, cancel := h.queryContext()
 				defer cancel()
+				if note := h.pendingAnswerNote(); note != "" {
+					// MySQL's warnings, and the note after them (#3435).
+					return h.forwardShowWarningsWithNote(ctx, qstr, note)
+				}
 				return h.forward(ctx, qstr, RouteReasonShowWarnings, "show warnings after a forwarded statement")
 			}
-			return h.showWarnings()
+			res, err := h.showWarnings()
+			if h.answerNotes {
+				// SHOW WARNINGS raises none, as on MySQL: a count left from
+				// the statement before would have the mysql client print
+				// "1 warning" after it, and under \W print the note twice.
+				h.putWireWarnings(0)
+			}
+			return res, err
 		}
 		h.setWarnings(nil)
 	} else if showWarningsRE.MatchString(qstr) {
