@@ -42,6 +42,8 @@ func TestMySQLColumnNames_asMeasuredOnMySQL(t *testing.T) {
 		{"SELECT sum(x)# hash\n+1 FROM orders", []string{"sum(x)# hash\n+1"}},
 		{"SELECT n -- c\n+1 FROM orders", []string{"n -- c\n+1"}},
 		{"SELECT n/*c*/+1 FROM orders", []string{"n/*c*/+1"}},
+		// A quote inside a comment opens nothing.
+		{"SELECT n+-- it's\n1 FROM orders", []string{"n+-- it's\n1"}},
 		// A version comment is run by MySQL: count(*)  + 1.
 		{"SELECT count(*) /*!80000 + 1 */ FROM orders", nil},
 		// Aliases: n n2 n3 n4 n5 n6, the copy's names.
@@ -55,6 +57,8 @@ func TestMySQLColumnNames_asMeasuredOnMySQL(t *testing.T) {
 		{"SELECT STATUS, orders.Status, `status` FROM orders", []string{"", "", ""}},
 		// (n) is n; ((n+1)) as written.
 		{"SELECT (n), ((n+1)) FROM orders", []string{"", "((n+1))"}},
+		// (orders.n) n, ((n)) n, (1) 1, ('abc') abc; (n)+(x) as written.
+		{"SELECT (orders.n), ((n)), (1), ('abc'), (n)+(x) FROM orders", []string{"", "", "", "", "(n)+(x)"}},
 		// Values: abc 1 1.50 -1 NULL TRUE 0x41 a; strings by their value.
 		{"SELECT 'abc', 1, 1.50, -1, NULL, TRUE, 0x41, 'a' 'b'", []string{"", "1", "1.50", "-1", "NULL", "TRUE", "", ""}},
 		{"SELECT 'a,b', \"x\", 'it''s', _utf8mb4'q', N'z'", []string{"", "", "", "", ""}},
@@ -65,6 +69,7 @@ func TestMySQLColumnNames_asMeasuredOnMySQL(t *testing.T) {
 			[]string{"x IS NULL", "CASE WHEN x>1 THEN 'a' ELSE 'b' END", "x DIV 2", "NOT x", "d + INTERVAL 1 DAY"}},
 		{"SELECT x IS UNKNOWN, CASE n WHEN 1 THEN 'a' END, n IS NOT TRUE, IF(n>1,1,0) FROM orders",
 			[]string{"x IS UNKNOWN", "CASE n WHEN 1 THEN 'a' END", "n IS NOT TRUE", "IF(n>1,1,0)"}},
+		{"SELECT n + CASE WHEN n>1 THEN 1 ELSE 0 END FROM orders", []string{"n + CASE WHEN n>1 THEN 1 ELSE 0 END"}},
 		{"SELECT -n, +n, ~n, status COLLATE utf8mb4_bin, - n FROM orders", []string{"-n", "", "~n", "status COLLATE utf8mb4_bin", "- n"}}, // +n is n
 		{"SELECT status = 'a', n BETWEEN 1 AND 2, n IN (1,2), status LIKE 'a%' FROM orders",
 			[]string{"status = 'a'", "n BETWEEN 1 AND 2", "n IN (1,2)", "status LIKE 'a%'"}},

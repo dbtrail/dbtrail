@@ -119,11 +119,12 @@ func TestIntegrationCopyColumnNamesAsMySQL(t *testing.T) {
 		"SELECT n BETWEEN 1 AND 2, n IN (1,2), status LIKE 'a%', status = 'a', concat(status, 'ñ') FROM orders",
 		"SELECT count(*) OVER (PARTITION BY status), (SELECT max(n) FROM orders) FROM orders",
 		"SELECT DISTINCT n+1 FROM orders",
+		"SELECT n + CASE WHEN n>1 THEN 1 ELSE 0 END, (n)+(x) FROM orders",
 		"SELECT 1+1",
 		"SELECT count(*), count(*) FROM orders",
 		// An alias, a bare column and a column in parentheses: the copy
 		// already names them as MySQL does, and keeps doing so.
-		"SELECT count(*) AS n, count(*) n2, sum(x) `total`, status, orders.n, (n) FROM orders GROUP BY status, orders.n",
+		"SELECT count(*) AS n, count(*) n2, sum(x) `total`, status, orders.n, (n), (orders.n) FROM orders GROUP BY status, orders.n",
 	} {
 		want := names(src, "MySQL", stmt)
 		if got := names(only, "copy", stmt); !reflect.DeepEqual(got, want) {

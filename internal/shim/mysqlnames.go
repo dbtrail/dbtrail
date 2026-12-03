@@ -64,7 +64,7 @@ func mysqlColumnNames(stmt string, n int) (names []string) {
 			names = nil
 		}
 	}()
-	if n <= 0 || !utf8.ValidString(stmt) {
+	if !utf8.ValidString(stmt) {
 		return nil
 	}
 	toks, ok := lexMySQL(stmt)
@@ -382,21 +382,19 @@ func mysqlItemName(stmt string, it []myTok) string {
 	if depth != 0 {
 		return ""
 	}
-	if isNameChain(top) {
-		return ""
-	}
-	// A bare column, a string or any one operand in parentheses: (n) is
-	// headed n.
+	// A bare column, a string or any one operand in parentheses is headed
+	// as it is without them: (n) n, (1) 1, ('abc') abc. Peeled whole or not
+	// (the parentheses of (n)+(x) are two groups), what is left of an item
+	// that is not one of these is never a single token or a name.
 	inner := it
-	for len(inner) >= 2 && inner[0].kind == tkOpen && closesAtEnd(inner) {
+	for len(inner) >= 2 && inner[0].kind == tkOpen && inner[len(inner)-1].kind == tkClose {
 		inner = inner[1 : len(inner)-1]
 	}
 	if len(inner) < len(it) && (len(inner) == 1 || isNameChain(inner)) {
 		return ""
 	}
-	if len(top) == 1 && top[0].kind == tkString {
-		return ""
-	}
+	// A bare column (t.n, `n`) and a lone string end in a token that might
+	// be an alias, with nothing before it: noAliasAfter is not sure of them.
 	if !noAliasAfter(top) {
 		return ""
 	}
@@ -409,24 +407,6 @@ func mysqlItemName(stmt string, it []myTok) string {
 		name = name[:cut]
 	}
 	return name
-}
-
-// closesAtEnd says the item's opening parenthesis is closed by its last
-// token: (a+b) and not (a)+(b).
-func closesAtEnd(it []myTok) bool {
-	depth := 0
-	for i, t := range it {
-		switch t.kind {
-		case tkOpen:
-			depth++
-		case tkClose:
-			depth--
-			if depth == 0 {
-				return i == len(it)-1
-			}
-		}
-	}
-	return false
 }
 
 // isNameChain says the tokens are a column's name: n, `n`, t.n, db.t.`n`.
@@ -486,12 +466,10 @@ func noAliasAfter(top []myTok) bool {
 	return false
 }
 
-// caseClosesAtEnd says the item is one CASE expression: it opens with CASE
-// and the END that closes it is its last token.
+// caseClosesAtEnd says the item's last token is the END of a CASE it
+// opens: CASE ... END and n + CASE ... END, not CASE ... END end (an alias:
+// END is no reserved word).
 func caseClosesAtEnd(top []myTok) bool {
-	if !top[0].is("case") {
-		return false
-	}
 	open := 0
 	for i, t := range top {
 		switch {
