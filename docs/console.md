@@ -577,13 +577,15 @@ was already recorded and copied is kept.
 
 **The first copy and the MySQL port.** `server add` leaves the MySQL port on:
 adding the first server when nobody chose whether the port is on or off turns
-it on, with Engine Routing on, and prints the `mysql` line and the port's
-password, which is shown only then. After it, one more command reaches a query answered on
-port 3309, with no web interface:
+it on, with Engine Routing on, and prints the port's password, which is shown
+only then. It also saves that password on DBTrail's machine, so the client
+opens there with nothing to type: `server add` prints the `port connect` line
+first, and the `mysql` line for other machines second. After it, one more
+command reaches a query answered on port 3309, with no web interface:
 
 ```
 dbtrail snapshot run shop                   # read every table once, and wait
-mysql -h 127.0.0.1 -P 3309 -u shop -p
+sudo dbtrail port connect shop              # the mysql client, logged in
 ```
 
 A new server usually updates its copy every 5 minutes from that first read on,
@@ -635,6 +637,34 @@ page.
   updated from the recorded changes, without reading the database again;
   `--off` stops the updates. A new server already has one every 5m: lengthen
   it only to update less often.
+- `port connect <server>` opens the `mysql` client (or `mariadb`, whichever
+  is installed) on the MySQL port, logged in as the server, with no password
+  to type. `port connect <server>@copy` is a connection only the copy answers.
+  What follows the server goes to the client as it is: `port connect shop -e
+  "SELECT COUNT(*) FROM orders" --table`, or a database name. Run it on
+  DBTrail's machine, with `sudo` on an install without Docker: it reads the
+  port's password from the port's saved setting each time, so a password
+  replaced in the web interface needs nothing more. It checks that file before
+  reading it (beside the file DBTrail writes for commands on its machine, not a
+  link, owned by DBTrail's account and writable by it alone), writes the
+  client's option file in a new folder only the caller can open, runs the
+  client with `--defaults-file` and a short environment, and removes the folder
+  when the client ends. The password is never on a command line, and no
+  `~/.my.cnf` or saved login path takes its place. `server add`, `port on`,
+  `port new-password` and `port connect` also keep a copy of that option file
+  in the caller's `~/.config/dbtrail/port.cnf` (`/root/...` under `sudo`, mode
+  `0600`), for a client run by hand:
+  `mysql --defaults-file=/root/.config/dbtrail/port.cnf -u shop`. When no
+  client package is installed it uses the `mysql` of the history store, and
+  with neither it names the package to install. With Docker, `./dbtrail port
+  connect shop` runs the client of the machine Docker runs on, which needs a
+  `mysql` or `mariadb` client there: DBTrail's container has none. It reaches
+  the port where Docker publishes it, and keeps the password in a private
+  temporary folder for as long as the client runs. A `dbtrail` command from an
+  older install runs it inside the container instead, which says so: run
+  `install.sh` again to replace it. Right after `server add`, the router takes
+  a few seconds to open the port. It does not apply to PostgreSQL servers, for
+  which it prints the `psql` line instead.
 - `port on` turns the MySQL port on by hand: for an installation whose port
   was never on, or was turned off. The first time, it starts with Engine
   Routing on and prints the port's password, which is shown only then, with

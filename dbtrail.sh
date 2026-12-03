@@ -38,10 +38,22 @@ else
   exit 1
 fi
 
+# `port connect <server>` opens a mysql client on the MySQL port. DBTrail's
+# container has no client, so the one of this machine runs, below. What
+# follows the server is the client's, --defaults-file included.
+connect=""
+if [ "${1:-}" = port ] && [ "${2:-}" = connect ] && [ $# -ge 3 ]; then
+  case "$3" in
+    -*) ;;  # --help, or a flag for the program: it runs in the container
+    *) connect=1 ;;
+  esac
+fi
+
 # --defaults-file names a file on THIS machine, which the container cannot
 # see. It is sent on standard input instead (`--defaults-file -`).
 file=""
 n=$#
+[ -n "$connect" ] && n=0
 while [ "$n" -gt 0 ]; do
   a=$1
   shift
@@ -99,6 +111,98 @@ case "$prog" in
 esac
 
 cd "$dir"
+
+# port connect: the client of this machine, on the address Docker publishes
+# the router's port 3309 at. The program in the container checks the server
+# and prints the client option file, password included, into a folder only
+# this account can read; it is removed when the client ends.
+if [ -n "$connect" ]; then
+  # short_lines FILE: every line of FILE is 512 bytes or less. Exits non-zero
+  # on a longer one and on any error, awk missing included.
+  short_lines() { LC_ALL=C awk 'length($0) > 512 { bad = 1; exit } END { exit bad }' "$1"; }
+  client=$(command -v mysql 2>/dev/null || command -v mariadb 2>/dev/null || true)
+  if [ -z "$client" ]; then
+    os=""
+    [ -r /etc/os-release ] && os=$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"'"'"'')
+    [ "$(uname -s 2>/dev/null)" = Darwin ] && os=macos
+    case "$os" in
+      ubuntu) pkg="sudo apt-get install mysql-client" ;;
+      debian) pkg="sudo apt-get install mariadb-client" ;;
+      amzn) pkg="sudo dnf install mariadb105" ;;
+      rhel|rocky|almalinux|centos|fedora) pkg="sudo dnf install mysql" ;;
+      macos) pkg="brew install mysql-client, and add \$(brew --prefix mysql-client)/bin to the PATH" ;;
+      *) pkg="" ;;
+    esac
+    if [ -n "$pkg" ]; then
+      echo "dbtrail: no mysql or mariadb client is installed on this machine, and port connect runs one. Install one:  $pkg" >&2
+    else
+      echo "dbtrail: no mysql or mariadb client is installed on this machine, and port connect runs one. Install the mysql or mariadb client package of this system." >&2
+    fi
+    exit 1
+  fi
+  addr=$(set_compose port router 3309 2>/dev/null | tail -n 1 || true)
+  case "$addr" in
+    *:[0-9]*) ;;
+    *)
+      echo "dbtrail: the MySQL port (3309) is not published on this machine, so port connect cannot reach it from here. The router's ports: line in docker-compose.yml publishes it; after changing it, run docker compose up -d." >&2
+      exit 1
+      ;;
+  esac
+  hport=${addr##*:}
+  hhost=${addr%:*}
+  case "$hhost" in
+    ""|0.0.0.0|::|"[::]") hhost=127.0.0.1 ;;
+    "["*"]") hhost=${hhost#[}; hhost=${hhost%]} ;;
+  esac
+  # Docker's words, checked before they reach the client's command line.
+  if ! printf '%s\n' "$hport" | grep -Eqx '[0-9]{1,5}' || ! printf '%s\n' "$hhost" | grep -Eqx '[0-9A-Za-z.:-]{1,253}'; then
+    echo "dbtrail: Docker gave the MySQL port's address as \"$addr\", which is not one to connect to." >&2
+    exit 1
+  fi
+  tmpd=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/dbtrail-port.XXXXXX") || exit 1
+  trap 'rm -rf "$tmpd"' EXIT
+  trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP
+  rc=0
+  ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-option-file "$3" > "$tmpd/from-container" ) || rc=$?
+  [ "$rc" = 0 ] || exit "$rc"
+  # From what the container printed, one user= and one password= line, each
+  # a plain value or one quoted string, and nothing else: the client's file
+  # is written here, so no other option can come along with them.
+  # Lines are bounded first: the client reads about 4 KiB as one line and
+  # the rest as another, so a long value could carry an option in its tail.
+  # awk, not a grep interval (some greps refuse one past 255 with an error,
+  # which would read as "no long line"): any failure here refuses.
+  short_lines "$tmpd/from-container" || {
+    echo "dbtrail: DBTrail's container answered with a line longer than this command takes, or its length could not be checked, so no client was run." >&2
+    exit 1
+  }
+  value='([A-Za-z0-9_.:@/+=-]+|"([^"\\]|\\.)*")'
+  for k in user password; do
+    v=$value
+    [ "$k" = password ] && v='bfp_[0-9a-f]{48}'
+    if [ "$(grep -c "^$k=" "$tmpd/from-container")" != 1 ] || ! LC_ALL=C grep -Eq "^$k=$v\$" "$tmpd/from-container"; then
+      echo "dbtrail: DBTrail's container did not answer with the port's $k. Is its version older than port connect? See: $prog port status" >&2
+      exit 1
+    fi
+  done
+  ( umask 077 && {
+      printf '[client]\nprotocol=tcp\n'
+      LC_ALL=C grep -E "^user=$value\$" "$tmpd/from-container"
+      LC_ALL=C grep -E '^password=bfp_[0-9a-f]{48}$' "$tmpd/from-container"
+    } > "$tmpd/port.cnf" )
+  rm -f "$tmpd/from-container"
+  # And the file as written, the user line included.
+  short_lines "$tmpd/port.cnf" || {
+    echo "dbtrail: the client's option file has a line longer than this command takes, or its length could not be checked, so no client was run." >&2
+    exit 1
+  }
+  shift 3
+  # --defaults-file first, and alone: a ~/.my.cnf or a saved login path
+  # would otherwise put another password in its place.
+  MYSQL_TEST_LOGIN_FILE="$tmpd/no-login-path" "$client" --defaults-file="$tmpd/port.cnf" --host="$hhost" --port="$hport" "$@" || rc=$?
+  exit "$rc"
+fi
+
 if [ -n "$file" ]; then
   # Read before anything runs, so a file that is missing is said in words.
   # A tilde the shell did not expand (--defaults-file=~/.my.cnf), on purpose.

@@ -79,7 +79,9 @@ saved setting: off, it does not listen; on, it listens. The setting and the
 password are kept in `console-mysql-port.yaml` beside the servers file, so
 they survive a restart. That file holds the password as the client types it
 (MySQL-protocol authentication needs it that way), readable only by the
-user DBTrail runs as.
+user DBTrail runs as. On DBTrail's machine, `sudo dbtrail port connect shop`
+opens the `mysql` client already logged in, with that password: see
+[From the terminal](console.md#from-the-terminal).
 
 **The address.** The router listens on `127.0.0.1:3309` unless it is started
 with another address (`--listen`, or `BINTRAIL_ROUTER_LISTEN`). The panel

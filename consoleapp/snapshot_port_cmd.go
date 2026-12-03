@@ -42,6 +42,7 @@ var portCmd = &cobra.Command{
 	Long: `Turn the MySQL port on and off, and get its password.
 
   bintrail-console port on            turn it on; prints the password, once
+  bintrail-console port connect shop  open the mysql client, logged in
   bintrail-console port status
   bintrail-console port new-password  replace the password
   bintrail-console port cert          print its TLS certificate, for clients to check it
@@ -208,6 +209,7 @@ command says what is saved, not what that router applies.`,
 		portVerb("status", "Say whether the MySQL port is on, and where it answers", runPortStatus),
 		portVerb("new-password", "Replace the MySQL port's password. The old one stops working", runPortNewPassword),
 		routing,
+		newPortConnectCmd(),
 	)
 	rootCmd.AddCommand(portCmd)
 }
@@ -416,6 +418,9 @@ type ctlPort struct {
 	Notice            string `json:"notice"`
 	Password          string `json:"password"`
 	TLSFingerprint    string `json:"tls_fingerprint"`
+	// SettingsFile is where the daemon keeps the port's saved setting
+	// (#3440), "" from one older than port connect.
+	SettingsFile string `json:"settings_file"`
 }
 
 // portAnswer asks about the port. An answer that does not say whether the
@@ -427,6 +432,12 @@ func portAnswer(ctx context.Context, c *ctlClient, method, path string, body any
 	}
 	if p.Enabled == nil {
 		return ctlPort{}, fmt.Errorf("%s answered, and not about the MySQL port. Is that address DBTrail's?", c.base)
+	}
+	if c.accessFile == "" {
+		// Not let in by this machine's access file (BINTRAIL_CONSOLE_TOKEN,
+		// or --url to another machine): port connect reads the setting only
+		// beside that file, so it is not offered.
+		p.SettingsFile = ""
 	}
 	return p, nil
 }
@@ -549,11 +560,17 @@ func printPort(out io.Writer, p ctlPort, user string) {
 		fmt.Fprintln(out, "The MySQL port is off. Turn it on:  bintrail-console port on")
 		return
 	}
-	who := "The user is a server's name (bintrail-console server list)"
+	whose := "a server's name (bintrail-console server list)"
 	if user != "<server name>" {
-		who = "The user is the server's name"
+		whose = "the server's name"
 	}
-	fmt.Fprintf(out, "The MySQL port is on. %s:\n\n  mysql -h %s -u %s -p\n\n", who, p.where(), user)
+	if p.SettingsFile != "" {
+		// The daemon runs here (portAnswer): the client can open on this
+		// machine with the saved password.
+		fmt.Fprintf(out, "The MySQL port is on. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is %s:\n\n  mysql -h %s -u %s -p\n\n", portConnectLine(user), whose, p.where(), user)
+	} else {
+		fmt.Fprintf(out, "The MySQL port is on. The user is %s:\n\n  mysql -h %s -u %s -p\n\n", whose, p.where(), user)
+	}
 	if p.RoutingOn {
 		fmt.Fprintln(out, "Engine Routing is on: what the copy cannot answer goes to MySQL.")
 	} else {
@@ -594,6 +611,10 @@ func runPortSet(ctx context.Context, c *ctlClient, on bool, out io.Writer) error
 	switch {
 	case p.Password != "":
 		fmt.Fprintf(out, "\nPassword (shown only now, keep it): %s\n", p.Password)
+		if !pg {
+			// printPort above gave the port connect line.
+			printPortSaved(out, savePortClientFile(c, &p), "")
+		}
 	case p.HasPassword:
 		fmt.Fprintf(out, "\nThe password is the one made%s. Lost it?  bintrail-console port new-password\n", sinceText(" on ", p.PasswordCreatedAt))
 	default:
@@ -637,7 +658,26 @@ func runPortNewPassword(ctx context.Context, c *ctlClient, out io.Writer) error 
 		return errors.New("DBTrail took the request and gave no new password. The old one may still be the one in force: see `bintrail-console port status`")
 	}
 	fmt.Fprintf(out, "New password (shown only now, keep it): %s\nThe port takes it within a few seconds; the old one stops working.\n", p.Password)
+	// Saved for port connect, unless the servers are PostgreSQL ones, which
+	// it does not open.
+	if servers, lerr := listServers(ctx, c); !postgresInstall(servers, lerr) {
+		printPortSaved(out, savePortClientFile(c, &p), portConnectLine(portUserOf(servers, lerr)))
+	}
 	return nil
+}
+
+// printPortSaved says where the password was saved for port connect, and
+// line, the command that uses it, when given; or why it was not saved.
+// Nothing when saving was not tried.
+func printPortSaved(out io.Writer, s portSaved, line string) {
+	switch {
+	case s.err != nil:
+		fmt.Fprintf(out, "It could not be read back for port connect: %v\n", s.err)
+	case s.ok && line != "":
+		fmt.Fprintf(out, "port connect reads it by itself.%s Connect with no password to type:\n\n  %s\n", s.copyNote(), line)
+	case s.ok:
+		fmt.Fprintf(out, "port connect reads it by itself.%s\n", s.copyNote())
+	}
 }
 
 func runPortRouting(ctx context.Context, c *ctlClient, on bool, out io.Writer) error {

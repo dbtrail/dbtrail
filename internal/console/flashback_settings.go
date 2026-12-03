@@ -124,9 +124,20 @@ func LoadFlashbackFile(path string) (*FlashbackFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read MySQL port settings %s: %w", path, err)
 	}
+	f, err := ParseFlashbackFile(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse MySQL port settings %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// ParseFlashbackFile reads a saved setting already read from its file, the
+// way LoadFlashbackFile does. For a reader that must open the file itself
+// (`port connect`, which checks what it opens before it reads it).
+func ParseFlashbackFile(data []byte) (*FlashbackFile, error) {
 	var f FlashbackFile
 	if err := yaml.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("parse MySQL port settings %s: %w", path, err)
+		return nil, err
 	}
 	if f.Version > flashbackFileVersion {
 		f.readOnly = true
