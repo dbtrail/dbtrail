@@ -16446,7 +16446,7 @@ function postgresInstall(servers) {
 }
 
 // pgPortLine is the psql line for the PostgreSQL port: the server's name is
-// the database, any user will do, and sslmode=require is what makes the
+// the database, any user but a login of the port will do, and sslmode=require is what makes the
 // connection encrypted or nothing (the port does not turn away a client that
 // asks for no TLS). 5433 is the PostgreSQL router's usual port; nothing tells
 // this page another one. A name that is not safe inside the quotes is left to
@@ -16641,7 +16641,7 @@ function sqlClientPanel(servers, fb, reveal, live, rt, split) {
       el("p", { class: "form-hint" }, "Database ",
         user ? el("code", { text: user }) : el("code", { text: "<server name>" }),
         user ? ", the server picked in the left sidebar. " : ", the name of a server in the left sidebar (none yet). ",
-        "The user can be anything: the password is what opens the port."),
+        "The user can be anything, except that a server's application login opens that server alone, and the monitor login opens none. The password is what opens the port."),
       reveal ? null : el("p", { class: "form-hint", text: "Password: the one shown when it was created" +
         (fb.password_created_at ? ", " + utcLabel(fb.password_created_at) : "") + ". It cannot be shown again." }),
       el("p", { class: "form-hint", text: "This password reads the copy of every server in the sidebar. It is not an account on your PostgreSQL: DBTrail made it, and it opens only this port. A statement that is not a read is refused. Nothing is sent to your PostgreSQL for a server until its form (Servers, Edit) lets the port forward: the copy answers every statement." }),

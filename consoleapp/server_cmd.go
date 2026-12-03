@@ -91,16 +91,17 @@ type addFlags struct {
 var serverAddCmd = &cobra.Command{
 	Use:   "add",
 	Short: "Check a database and start recording its changes",
-	Long: `Checks a MySQL or MariaDB and, when every check passes, saves it and starts
+	Long: `Checks a database and, when every check passes, saves it and starts
 recording its changes. A check that fails is printed with its fix, and
 nothing is saved.
 
-The options are the mysql client's. On a terminal, what you leave out is
-asked for.
-
+  bintrail-console server add --flavor postgres -h pg1 -u dbtrail -p -d shop --publication bintrail_pub
   bintrail-console server add -h db1.example.com -P 3306 -u dbtrail -p
   bintrail-console server add --defaults-file ~/.my.cnf --name shop
   echo "$PASSWORD" | bintrail-console server add -h db1 -u dbtrail --password-stdin
+
+The options are the mysql client's: -u is the user, -P the port, and -p asks
+for the password. On a terminal, what you leave out is asked for.
 
 --defaults-file reads host, port, user and password from [client], and from
 [dbtrail] when the file has one, which wins. An option on the command line
@@ -110,36 +111,20 @@ The password is never taken on the command line, where the shell history
 and ps would keep it: -p asks for it, --password-stdin reads it from a
 pipe, --defaults-file reads it from a file.
 
-The forwarding user is asked for once the server is added, on a terminal:
-the user DBTrail's MySQL port runs statements as on this database when the
-copy cannot answer them. Give it your application's grants and no more.
-Enter skips it. Without a terminal, put it in the option file:
-
-  [dbtrail-forward]
-  user=shop_fwd
-  password=<its password>
-
---forward-user names it on the command line (its password is then asked
-for, or read from that group); --no-forward does not ask.
-
 A PostgreSQL is named with --flavor postgres, and takes its database (-d)
-and the publication that names its tables, which you create first:
-
-  bintrail-console server add --flavor postgres -h pg1 -u dbtrail -p -d shop --publication bintrail_pub
-
-DBTrail creates the replication slot (--slot, bintrail_<database> unless
-named). Once a PostgreSQL is added, one question is asked on a terminal:
-may the PostgreSQL port send to your PostgreSQL, read-only, a SELECT whose
-every table is a table of the copy, as the user DBTrail connects with, when
-the copy does not answer it? Enter is yes. Without a terminal it is no
-unless --capture-account, or capture-account=yes under [dbtrail-forward],
-says yes; --no-capture-account says no. With neither that yes nor a
-forwarding user of its own, the PostgreSQL port does not serve the server: a
-client that connects gets an error that says why and how to turn it on. To
-let the port read more, name a
-forwarding user of its own instead, a role that can log in with SELECT on
-what the port should read: --forward-user or [dbtrail-forward] user= (the
-question is then not asked). Later:
+and the publication that names its tables, which you create first. DBTrail
+creates the replication slot (--slot, bintrail_<database> unless named).
+Once a PostgreSQL is added, one question is asked on a terminal: may the
+PostgreSQL port send to your PostgreSQL, read-only, a SELECT whose every
+table is a table of the copy, as the user DBTrail connects with, when the
+copy does not answer it? Enter is yes. Without a terminal it is no unless
+--capture-account, or capture-account=yes under [dbtrail-forward], says yes;
+--no-capture-account says no. With neither that yes nor a forwarding user of
+its own, the PostgreSQL port does not serve the server: a client that
+connects gets an error that says why and how to turn it on. To let the port
+read more, name a forwarding user of its own instead, a role that can log in
+with SELECT on what the port should read: --forward-user or
+[dbtrail-forward] user= (the question is then not asked). Later:
 
   bintrail-console server forward-user <server> --capture-account
   bintrail-console server forward-user <server> -u <user> -p
@@ -150,14 +135,28 @@ for the first copy; docs/postgres.md has the setup of the source:
   CREATE ROLE dbtrail WITH LOGIN REPLICATION PASSWORD <a password>;
   GRANT SELECT ON ALL TABLES IN SCHEMA public TO dbtrail;
 
-DBTrail's user on a MySQL or MariaDB, if it does not exist yet:
+Without --flavor postgres, the forwarding user is asked for once the server
+is added, on a terminal: the user DBTrail's port for the mysql client runs
+statements as on this database when the copy cannot answer them. Give it
+your application's grants and no more. Enter skips it. Without a terminal,
+put it in the option file:
+
+  [dbtrail-forward]
+  user=shop_fwd
+  password=<its password>
+
+For a PostgreSQL too, --forward-user names it on the command line (its
+password is then asked for, or read from that group), and --no-forward asks
+nothing and forwards nothing.
+
+Without --flavor postgres, DBTrail's user, if it does not exist yet:
 
   CREATE USER 'dbtrail'@'%' IDENTIFIED BY <a password>;
   GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';
   GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
 
-MariaDB has no BACKUP_ADMIN: leave that word out. On Amazon RDS and Aurora
-the last line is these two instead:
+With --flavor mariadb there is no BACKUP_ADMIN: leave that word out. On
+Amazon RDS and Aurora the last line is these two instead:
 
   GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';
   GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';`,
@@ -242,14 +241,14 @@ func init() {
 	f.StringVarP(&srvAdd.User, "user", "u", "", "User DBTrail logs in as")
 	f.BoolVarP(&srvAdd.AskPassword, "password", "p", false, "Ask for the password (it is never taken on the command line)")
 	f.BoolVar(&srvAdd.PasswordStdin, "password-stdin", false, "Read the password from the first line of stdin (for scripts)")
-	f.StringVar(&srvAdd.DefaultsFile, "defaults-file", "", "Read host, port, user and password from this MySQL option file: [client], then [dbtrail]. - reads it from stdin")
-	f.StringVar(&srvAdd.Name, "name", "", "What to call the server (default: made from its address). It is the user name on DBTrail's MySQL port")
+	f.StringVar(&srvAdd.DefaultsFile, "defaults-file", "", "Read host, port, user and password from this option file (the format of ~/.my.cnf): [client], then [dbtrail]. - reads it from stdin")
+	f.StringVar(&srvAdd.Name, "name", "", "What to call the server (default: made from its address). SQL clients give it to DBTrail's port: psql as the database, mysql as the user")
 	f.StringVar(&srvAdd.Schemas, "schemas", "", "Comma-separated schemas to record (default: every user schema)")
 	f.StringVar(&srvAdd.Flavor, "flavor", "", "mysql, mariadb or postgres (default: asked of the server; a PostgreSQL has to be named)")
 	f.StringVarP(&srvAdd.Database, "database", "d", "", "PostgreSQL: the database to record")
 	f.StringVar(&srvAdd.Publication, "publication", "", "PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it")
 	f.StringVar(&srvAdd.Slot, "slot", "", "PostgreSQL: the replication slot, which DBTrail creates (default: bintrail_<database>)")
-	f.StringVar(&srvAdd.ForwardUser, "forward-user", "", "The user the MySQL port, or the PostgreSQL port, runs statements as on this database when the copy cannot answer (default: asked for on a terminal for a MySQL, never for a PostgreSQL, which is asked about the capture account instead; or [dbtrail-forward] in --defaults-file)")
+	f.StringVar(&srvAdd.ForwardUser, "forward-user", "", "The user DBTrail's port runs statements as on this database when the copy cannot answer (default: [dbtrail-forward] in --defaults-file, or asked for on a terminal; with --flavor postgres never asked for, the capture account is asked about instead)")
 	f.BoolVar(&srvAdd.NoForward, "no-forward", false, "Forward nothing: no forwarding user is asked for, and a PostgreSQL is not asked about the capture account")
 	f.BoolVar(&srvAdd.CaptureAccount, "capture-account", false, "PostgreSQL: yes, the port may forward read-only with the user DBTrail connects with, only a SELECT whose every table is a table of the copy (default: asked on a terminal, no without one)")
 	f.BoolVar(&srvAdd.NoCaptureAccount, "no-capture-account", false, "PostgreSQL: no, the port does not forward with the user DBTrail connects with")
@@ -267,7 +266,7 @@ func init() {
 	serverRemoveCmd.Flags().BoolVar(&srvYes, "yes", false, "Do not ask for confirmation")
 
 	fu := serverForwardUserCmd.Flags()
-	fu.StringVarP(&srvFwd.User, "user", "u", "", "The user on your MySQL that DBTrail forwards statements as")
+	fu.StringVarP(&srvFwd.User, "user", "u", "", "The user on your database that DBTrail forwards statements as")
 	fu.BoolVarP(&srvFwd.AskPassword, "password", "p", false, "Ask for the password (it is never taken on the command line)")
 	fu.BoolVar(&srvFwd.PasswordStdin, "password-stdin", false, "Read the password from the first line of stdin (for scripts)")
 	fu.BoolVar(&srvFwd.Remove, "remove", false, "Remove the forwarding user")
@@ -335,28 +334,37 @@ var srvFwd fwdFlags
 
 var serverForwardUserCmd = &cobra.Command{
 	Use:   "forward-user <server>",
-	Short: "Name the user DBTrail runs statements as on your MySQL when the copy cannot answer",
-	Long: `With Engine Routing on (bintrail-console port routing on), a statement the
-copy cannot answer runs on your MySQL. It runs as this user, one per server.
-Give it the grants of the application that connects to the port, and no more:
-whoever has the port's password can run what this user can.
+	Short: "Name the user DBTrail runs statements as on your database when the copy cannot answer",
+	Long: `What the copy cannot answer can run on your database, as this user, one per
+server. Give it the grants of the application that connects to DBTrail's
+port, and no more: whoever has the port's password can run what this user
+can.
 
   bintrail-console server forward-user shop -u shop_fwd -p
   echo "$PASSWORD" | bintrail-console server forward-user shop -u shop_fwd --password-stdin
   bintrail-console server forward-user shop --remove
   bintrail-console server forward-user shop --capture-account
 
-On your MySQL, for an application that reads the shop schema:
+On a PostgreSQL, the port sends as this user, read-only, every statement the
+copy is not known to answer as PostgreSQL does, and a client's transaction
+blocks. For an application that reads the tables of the public schema:
+
+  CREATE ROLE shop_fwd LOGIN PASSWORD <a password>;
+  GRANT SELECT ON ALL TABLES IN SCHEMA public TO shop_fwd;
+
+With --capture-account the PostgreSQL port may forward with the user DBTrail
+captures with instead, so no second user is needed: only plain reads,
+read-only, and only statements whose every table is a table of the copy.
+--no-capture-account takes it back. A user set with -u is used instead while
+there is one.
+
+On the mysql client's port (3309), a statement the copy cannot answer runs as
+this user with Engine Routing on (bintrail-console port routing on). That
+port forwards only as a user set with -u, whatever --capture-account says.
+For an application that reads the shop schema:
 
   CREATE USER 'shop_fwd'@'%' IDENTIFIED BY <a password>;
   GRANT SELECT ON shop.* TO 'shop_fwd'@'%';
-
-With --capture-account the port may forward with the user DBTrail captures
-with instead, so no second user is needed: only plain reads, read-only, and
-only statements whose every table is a table of the copy. The PostgreSQL port
-does this; the MySQL port does not yet, and keeps forwarding only as a user
-set with -u. --no-capture-account takes it back. A user set with -u is used
-instead while there is one.
 
 It changes this one setting and leaves the rest of the server as it is.`,
 	Args: func(cmd *cobra.Command, args []string) error {
@@ -1221,7 +1229,7 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 		host = "127.0.0.1"
 	}
 	line := fmt.Sprintf("  psql \"host=%s port=5433 dbname=%s user=%s sslmode=require\"", host, mysqlLineUser(name), pgPortUser)
-	const where = "PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user:"
+	const where = "PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user, except that " + pgPortUserExcept + ":"
 	here := ""
 	if saved.ok {
 		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(mysqlLineUser(name)))

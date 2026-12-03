@@ -53,7 +53,7 @@ From another machine, connect with one of these and the port's password.
 
 With a PostgreSQL server the port is 5433 and the database is the server's
 name. The user can be anything, except that a server's application login
-opens that server alone:
+opens that server alone, and the monitor login opens none:
 
   psql "host=127.0.0.1 port=5433 dbname=shop user=` + pgPortUser + ` sslmode=require"
 
@@ -663,7 +663,7 @@ func printPortPG(out io.Writer, p ctlPort, db string) {
 	if p.SettingsFile != "" {
 		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(db))
 	}
-	fmt.Fprintf(out, "The port for SQL clients is on. %sPostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything:\n\n  psql \"host=%s port=5433 dbname=%s user=%s sslmode=require\"\n\n", here, who, host, db, pgPortUser)
+	fmt.Fprintf(out, "The port for SQL clients is on. %sPostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything, except that %s:\n\n  psql \"host=%s port=5433 dbname=%s user=%s sslmode=require\"\n\n", here, who, pgPortUserExcept, host, db, pgPortUser)
 	fmt.Fprintln(out, "The copy answers what it is known to answer as PostgreSQL does. Every other statement, and a transaction block a client opens, goes to your PostgreSQL as the server's forwarding user, read-only, or as the user DBTrail connects with when the server allows it (bintrail-console server forward-user); a server with neither is not served, and a client that connects to it gets an error that says why.")
 	fmt.Fprintln(out, "The copy's answers are fresh unless fast is chosen for the server: fresh lays the changes captured since the last snapshot over it, fast reads the last snapshot alone (bintrail-console port mode <server> [fresh|fast]).")
 	if p.Notice != "" {

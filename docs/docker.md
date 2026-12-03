@@ -880,7 +880,9 @@ psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=dbtrail_connect s
 On the machine Docker runs on, `./dbtrail port connect <server>` opens that
 machine's `psql` there, logged in, with no password to type.
 
-The database name is the server's id or name; the username can be anything.
+The database name is the server's id or name; the username can be
+anything, except that a server's application login opens that server alone,
+and the monitor login opens none.
 The copy answers reads, by PostgreSQL's rules. When the server has a
 forwarding user (`bintrail-console server forward-user`; see
 [docs/postgres.md](postgres.md#transactions-on-the-source-the-forwarding-user)),

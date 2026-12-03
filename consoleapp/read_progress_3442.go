@@ -376,6 +376,23 @@ func aboutDuration(d time.Duration) string {
 	return "about " + plural(int(math.Round(d.Hours()/24)), "day")
 }
 
+// roughReadTime is aboutDuration for a time worked out from a size: under a
+// minute it says seconds, to the nearest 5, since the pace is assumed and the
+// size estimated. Not for a time left, whose error is a share of the whole
+// read and not of what is left.
+func roughReadTime(d time.Duration) string {
+	s := int(math.Round(d.Seconds()/5)) * 5
+	switch {
+	case s < 5:
+		return "a few seconds"
+	case s < 60:
+		return "about " + plural(s, "second")
+	case d < time.Minute: // rounded up to it
+		return "about 1 minute"
+	}
+	return aboutDuration(d)
+}
+
 // stillReadingLine is what `snapshot run` prints while it waits: the
 // daemon's progress line, or, from a DBTrail that measures none (older, or a
 // read not yet started), how long it has waited.
@@ -436,7 +453,7 @@ func firstSnapshotEstimateLine(name string, est console.ReadEstimate) string {
 	took := time.Duration(float64(est.Bytes) / firstSnapshotRate * float64(time.Second))
 	line := fmt.Sprintf("%s: %s, about %s by the sizes the source reports, an estimate. "+
 		"The first snapshot reads all of it once; at about 100 MiB/s that is %s, longer on a busy server.",
-		name, plural(est.Tables, "table"), humanSize(est.Bytes), aboutDuration(took))
+		name, plural(est.Tables, "table"), humanSize(est.Bytes), roughReadTime(took))
 	if est.Unsized > 0 {
 		line += fmt.Sprintf(" The source gave no size for %d of them, so there is more.", est.Unsized)
 	}

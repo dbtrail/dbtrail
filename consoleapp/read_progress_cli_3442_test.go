@@ -206,7 +206,7 @@ func TestServerAddEstimateThroughTheDaemon(t *testing.T) {
 
 	var out bytes.Buffer
 	printFirstSnapshotNext(context.Background(), c, ctlCheckResponse{Name: "shop", Server: &ctlServer{ID: myID}}, &out)
-	if want := "shop: 12 tables, about 3.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is less than a minute, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
+	if want := "shop: 12 tables, about 3.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 30 seconds, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
 		t.Errorf("mysql\n got %q\nwant %q", out.String(), want)
 	}
 	if strings.Join(mySchemas, ",") != "shop,crm" {
@@ -215,7 +215,7 @@ func TestServerAddEstimateThroughTheDaemon(t *testing.T) {
 
 	out.Reset()
 	printFirstSnapshotNext(context.Background(), pgc, ctlCheckResponse{Name: "pgshop", Server: &ctlServer{ID: pgID}}, &out)
-	if want := "pgshop: 4 tables, about 500.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is less than a minute, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run pgshop\n"; out.String() != want {
+	if want := "pgshop: 4 tables, about 500.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 5 seconds, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run pgshop\n"; out.String() != want {
 		t.Errorf("postgres\n got %q\nwant %q", out.String(), want)
 	}
 	if pgPub != "pub" || !pgFilters.Matches("public", "t") || pgFilters.Matches("other", "t") {
