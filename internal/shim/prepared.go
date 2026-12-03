@@ -377,7 +377,7 @@ func (h *Handler) executeRouted(st *preparedStmt, args []any) (*mysql.Result, er
 	res, err := h.route(ctx, st.query, routeOps{
 		toFile: toFile,
 		forward: func(reason RouteReason, detail string) (*mysql.Result, error) {
-			return h.forwardWith(reason, detail, true, func(sink readrouter.RowSink) (*mysql.Result, error) {
+			return h.forwardWith(st.query, reason, detail, true, func(sink readrouter.RowSink) (*mysql.Result, error) {
 				return st.up.Execute(ctx, args, sink)
 			})
 		},

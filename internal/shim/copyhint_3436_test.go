@@ -242,7 +242,9 @@ func TestCopyHint_session_3436(t *testing.T) {
 			"the session's settings on MySQL could not be read", mysql.ER_NOT_SUPPORTED_YET},
 		{"the session lost", func(r *fakeRouter) { r.sessionErr = lost; r.lostErr = lost }, "", "gone away", readrouter.CodeUpstreamLost},
 		{"never let in", func(r *fakeRouter) { r.sessionErr = lost }, "copy", "", 0},
-		{"inside a transaction", func(r *fakeRouter) { r.inTxn = true }, "", "inside a transaction on MySQL", mysql.ER_NOT_SUPPORTED_YET},
+		// One that changed nothing: TestCopyHint_transaction_3436 has the
+		// rest.
+		{"inside a transaction", func(r *fakeRouter) { r.inTxn = true }, "copy", "", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -210,6 +210,6 @@ func noteRow(note string, asText bool) []any {
 // them, and the note after them. Gathered whole, not streamed: MySQL keeps
 // at most max_error_count of them (1024 by default).
 func (h *Handler) forwardShowWarningsWithNote(ctx context.Context, qstr, note string) (*mysql.Result, error) {
-	return h.forwardInto(RouteReasonShowWarnings, "show warnings after a forwarded statement", false, noteRow(note, true),
+	return h.forwardInto(qstr, RouteReasonShowWarnings, "show warnings after a forwarded statement", false, noteRow(note, true),
 		func(sink readrouter.RowSink) (*mysql.Result, error) { return h.router.Forward(ctx, qstr, sink) })
 }

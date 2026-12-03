@@ -3658,8 +3658,14 @@ WHERE time_stamp < 639289926507833271 GROUP BY state;
   zone, SQL mode, character set, locale), as it does before any statement goes to the
   copy, so the copy answers under the settings the client chose. A setting
   the copy does not reproduce refuses the statement and names the setting.
-  So does an open transaction: the copy does not see what the transaction
-  changed. Send the statement after `COMMIT`, or with autocommit on.
+- Inside a transaction, the copy answers as long as the transaction has
+  not changed anything. A driver that turns autocommit off when it
+  connects (PyMySQL, mysql-connector) can use the hint up to its first
+  write. Once the transaction may have changed data, the statement is
+  refused until `COMMIT` or `ROLLBACK`, because the copy does not see what
+  the transaction changed
+  ([The copy hint in a transaction](#the-copy-hint-in-a-transaction) has
+  the rules).
 - A prepared statement with the hint is not prepared on MySQL. Each
   execution runs on the copy with its arguments written in, as on a
   `<server>@copy` connection. One whose `?` MySQL and the copy would read in
@@ -3698,6 +3704,39 @@ The `mariadb` command-line client of MariaDB 10.11 and 11.4 takes comments
 out of a statement before it sends it, this one included, unless it is
 started with `--comments` (`-c`). The `mysql` client of MySQL 8.0, 8.4 and
 9.7 and the `mariadb` client of MariaDB 12.3 send it as written.
+
+##### The copy hint in a transaction
+
+The port does not read from MySQL whether a transaction has written
+anything, so the port goes by what the client sent in it, and by MySQL's
+own flag for whether a transaction is open:
+
+- Any statement other than a read, a `SET`, `USE` or transaction control
+  counts as a change, even one that failed: writes (to any table, not only
+  the one the hinted statement reads), `CALL`, `DO`, DDL, `LOCK TABLES`
+  with autocommit off, and locking reads (`FOR UPDATE`, `FOR SHARE`,
+  `LOCK IN SHARE MODE`). A locking read changes nothing, but the port
+  refuses on the safe side.
+- `COMMIT`, `ROLLBACK`, a new `BEGIN` or `START TRANSACTION`, and a
+  statement that commits by itself (DDL) end the transaction, and the copy
+  answers again. `ROLLBACK TO SAVEPOINT` and `COMMIT AND CHAIN` do not:
+  MySQL still reports an open transaction, and the port cannot tell what a
+  rollback to a savepoint undid.
+- A read can change data too, through a stored function it calls or a
+  view that calls one. After a read in the transaction, the port asks
+  MySQL whether the account it forwards with can see any view or stored
+  function other than the ones the server comes with. If it can (an
+  account on a database with views, for one), or if MySQL does not
+  answer, the statement is refused. A hinted statement sent before the
+  transaction's first read never asks.
+- The copy's answer is not part of the transaction's snapshot. It comes
+  from the copy's point in time, so in one transaction a read MySQL
+  answers and a hinted read can disagree, as they would with a replica.
+- A hinted locking read is refused everywhere, as on a `<server>@copy`
+  connection: the copy takes no locks.
+- With autocommit on and no transaction open, nothing of this applies: a
+  write is committed when MySQL answers it, and the copy shows it once it
+  has caught up, within the lag limit.
 
 #### Finding where the copy answers differently: `sql-compare`
 Before turning routing on for a workload, play that workload through both

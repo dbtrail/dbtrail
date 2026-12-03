@@ -1280,24 +1280,26 @@ func (h *Handler) routeWarn(key, msg string, err error) {
 // (RouteReason*) and the detail is logged at debug: it is the trace a
 // routing decision leaves.
 func (h *Handler) forward(ctx context.Context, qstr string, reason RouteReason, detail string) (*mysql.Result, error) {
-	return h.forwardWith(reason, detail, false, func(sink readrouter.RowSink) (*mysql.Result, error) {
+	return h.forwardWith(qstr, reason, detail, false, func(sink readrouter.RowSink) (*mysql.Result, error) {
 		return h.router.Forward(ctx, qstr, sink)
 	})
 }
 
 // forwardWith is forward for any way of running a statement on the source:
-// run executes it, streaming rows through the sink it is given. binary says
+// run executes it, streaming rows through the sink it is given. stmt is the
+// client's statement (a prepared one's template), for what it may do to the
+// transaction it runs in (noteSent). binary says
 // the client is reading a prepared statement's answer, so the rows go out in
 // the binary encoding.
-func (h *Handler) forwardWith(reason RouteReason, detail string, binary bool, run func(readrouter.RowSink) (*mysql.Result, error)) (*mysql.Result, error) {
-	return h.forwardInto(reason, detail, binary, nil, run)
+func (h *Handler) forwardWith(stmt string, reason RouteReason, detail string, binary bool, run func(readrouter.RowSink) (*mysql.Result, error)) (*mysql.Result, error) {
+	return h.forwardInto(stmt, reason, detail, binary, nil, run)
 }
 
 // forwardInto is forwardWith. extra, when set, is one row the port adds
 // after the source's (the note on SHOW WARNINGS, #3435): the rows are then
 // gathered here, never streamed, and handed back with it under the source's
 // own column definitions. Only for a small answer.
-func (h *Handler) forwardInto(reason RouteReason, detail string, binary bool, extra []any, run func(readrouter.RowSink) (*mysql.Result, error)) (*mysql.Result, error) {
+func (h *Handler) forwardInto(stmt string, reason RouteReason, detail string, binary bool, extra []any, run func(readrouter.RowSink) (*mysql.Result, error)) (*mysql.Result, error) {
 	h.logger.Debug("Engine Routing: forwarded to mysql", "reason", detail)
 	h.mu.Lock()
 	h.routeLastForwarded = true
@@ -1313,7 +1315,14 @@ func (h *Handler) forwardInto(reason RouteReason, detail string, binary bool, ex
 		buf = &readrouter.BufferSink{}
 		sink = buf
 	}
+	// What the statement may do to the transaction it runs in, for a later
+	// statement with the copy hint (copyhinttx.go): recorded before it is
+	// sent, taken in again with the source's answer when it succeeds.
+	h.noteSent(stmt)
 	res, err := run(sink)
+	if err == nil {
+		h.noteAnswered(stmt)
+	}
 	// Observed AFTER the forward, so a source nobody reached is counted as
 	// such: with the upstream lost (or never opened: wrong credentials, the
 	// source down) every statement fails with 2006, and tallying those under

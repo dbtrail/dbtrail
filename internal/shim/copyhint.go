@@ -93,12 +93,13 @@ func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel bool) (
 	if err := h.copyHintSessionRefusal(ctx, stmt); err != nil {
 		return refuse(err)
 	}
-	// Read-your-writes: the copy does not see what the transaction changed.
-	// After the session, which can be the connection's first statement on
-	// the source, and so the first answer that says a transaction is open
-	// (#2607).
-	if h.router.InTransaction() {
-		return refuse(copyHintRefusal("this connection is inside a transaction on MySQL, whose changes the copy does not see; send it after COMMIT or ROLLBACK, or with autocommit on"))
+	// Read-your-writes: the copy does not see what the transaction changed,
+	// so a transaction that may have changed something refuses it
+	// (copyhinttx.go). After the session, which can be the connection's
+	// first statement on the source, and so the first answer that says a
+	// transaction is open (#2607).
+	if why := h.copyHintTransactionRefusal(ctx); why != "" {
+		return refuse(copyHintRefusal(why))
 	}
 	h.copyAlone = true
 	defer func() { h.copyAlone = false }()
