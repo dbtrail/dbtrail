@@ -726,17 +726,13 @@ func (r *foldResult) pgTxnEnd(schema, table string) error {
 
 // pgTxnOpenRepeat is the refusal for the first key of txn, in key order,
 // whose record has a repeat open, or nil.
-func pgTxnOpenRepeat(txn map[string]pgKeyTxn, schema, table string) error {
-	first, found := "", false
-	for k, t := range txn {
-		if t.RefLen > 0 && (!found || k < first) {
-			first, found = k, true
-		}
-	}
-	if !found {
+func pgTxnOpenRepeat(txn *pgTxnRecords, schema, table string) error {
+	open := txn.openRepeats()
+	if len(open) == 0 {
 		return nil
 	}
-	t := txn[first]
+	first := open[0]
+	t := txn.get(first)
 	t.Why = pgWhyRepeatOpen
 	return pgSameTxnErr(schema, table, first, t)
 }
@@ -749,10 +745,10 @@ func (r *foldResult) notePGTxn(ev *query.ResultRow, half bool, from, to, schema,
 		return nil
 	}
 	if r.pgTxn == nil {
-		r.pgTxn = map[string]pgKeyTxn{}
+		r.pgTxn = &pgTxnRecords{}
 	}
-	t := r.pgTxn[ev.PKValues].with(n)
-	r.pgTxn[ev.PKValues] = t
+	t := r.pgTxn.get(ev.PKValues).with(n)
+	r.pgTxn.set(ev.PKValues, t)
 	if t.ambiguous() {
 		return pgSameTxnErr(schema, table, ev.PKValues, t)
 	}

@@ -548,7 +548,7 @@ type foldResult struct {
 	// pgTxn is, per key of a PostgreSQL fold, the record of the transaction
 	// that holds the key's last change (pgKeyTxn, #2760). nil for MySQL and
 	// MariaDB. It goes to disk with the changes and starts again empty.
-	pgTxn map[string]pgKeyTxn
+	pgTxn *pgTxnRecords
 
 	// Spill holds the changes on disk once they passed the fold's in-memory
 	// limit (#1107), and Changes is then empty. Set only under
