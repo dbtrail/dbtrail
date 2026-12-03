@@ -563,8 +563,8 @@ type portConnectDeps struct {
 
 func defaultPortConnectDeps() portConnectDeps {
 	return portConnectDeps{
-		clients:   defaultClientFinder(),
-		run:       runClient,
+		clients:     defaultClientFinder(),
+		run:         runClient,
 		stdoutTTY:   func() bool { return term.IsTerminal(int(os.Stdout.Fd())) },
 		environ:     os.Environ,
 		fromEnvFile: cli.FromEnvFile,
