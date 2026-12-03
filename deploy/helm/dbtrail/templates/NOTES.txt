@@ -1,0 +1,20 @@
+DBTrail {{ .Values.image.tag | default .Chart.AppVersion }} is starting. Wait for it:
+
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ .Release.Name }}
+
+Add a database (asks for its password), and take the first copy:
+
+  kubectl -n {{ .Release.Namespace }} exec -it {{ .Release.Name }}-0 -- dbtrail server add -h <host> -u dbtrail -p --name shop
+  kubectl -n {{ .Release.Namespace }} exec {{ .Release.Name }}-0 -- dbtrail snapshot run shop
+
+Web interface: http://127.0.0.1:8090, user admin, while this runs:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8090
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.web-password}' | base64 -d
+
+MySQL port, from the cluster: {{ .Release.Name }}-mysql.{{ .Release.Namespace }}.svc.cluster.local:3309, the
+user is the server's name (shop), the password:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d
+
+Uninstalling leaves the volumes and the Secret{{ if not .Values.historyStore.externalDsnSecret }}: the history is in {{ .Release.Name }}-history{{ end }}.

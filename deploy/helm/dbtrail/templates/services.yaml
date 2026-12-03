@@ -1,0 +1,43 @@
+{{- /* Three Services, all ClusterIP. */ -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "dbtrail.selector" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - {name: http, port: 8090, targetPort: http}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-mysql
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  # The port goes on answering while capture is not ready.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "dbtrail.selector" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - {name: mysql, port: 3309, targetPort: mysql}
+{{- if not .Values.historyStore.externalDsnSecret }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-history
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "dbtrail.selector" . | nindent 4 }}
+    app.kubernetes.io/component: history
+  ports:
+    - {name: mysql, port: 3306, targetPort: mysql}
+{{- end }}

@@ -1,0 +1,10 @@
+apiVersion: v2
+name: dbtrail
+description: DBTrail for MySQL and MariaDB on Kubernetes. Capture, the web interface, the MySQL port and the history store.
+type: application
+version: 0.1.0
+appVersion: "0.161.0"
+home: https://www.dbtrail.com
+sources:
+  - https://github.com/dbtrail/dbtrail
+kubeVersion: ">=1.29.0-0"

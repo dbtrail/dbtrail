@@ -1,0 +1,80 @@
+{{- if not .Values.historyStore.externalDsnSecret }}
+{{- /* The history store. Its options are docker-compose.yml's index-mysql, and
+the reason for each is there. Kubernetes runs this MySQL; DBTrail does not. */ -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-history
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  # One, always. A StatefulSet never starts a second one beside the first.
+  replicas: 1
+  serviceName: {{ .Release.Name }}-history
+  selector:
+    matchLabels:
+      {{- include "dbtrail.selector" . | nindent 6 }}
+      app.kubernetes.io/component: history
+  template:
+    metadata:
+      labels:
+        {{- include "dbtrail.selector" . | nindent 8 }}
+        app.kubernetes.io/component: history
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        {{- include "dbtrail.podSecurity" . | nindent 8 }}
+        # A node that dies does not close its connections, and the capture
+        # lock lives in one: with Linux's own two hours, capture would wait
+        # that long for a session nobody has. Two minutes.
+        sysctls:
+          - {name: net.ipv4.tcp_keepalive_time, value: "60"}
+          - {name: net.ipv4.tcp_keepalive_intvl, value: "10"}
+          - {name: net.ipv4.tcp_keepalive_probes, value: "6"}
+      containers:
+        - name: mysql
+          image: {{ .Values.historyStore.image }}
+          args:
+            - --innodb-flush-log-at-trx-commit=2
+            - --sort-buffer-size=4M
+            - --max-allowed-packet=1G
+            - --skip-log-bin
+            - --innodb-redo-log-capacity=2147483648
+            - --innodb-flush-method=O_DIRECT
+            - --innodb-buffer-pool-size={{ .Values.historyStore.bufferPool }}
+          env:
+            - name: MYSQL_ROOT_PASSWORD_FILE
+              value: /run/secret/index-password
+            - name: MYSQL_DATABASE
+              value: bintrail_index
+          ports:
+            - {name: mysql, containerPort: 3306}
+          # Over TCP, which MySQL opens only once its first start is complete.
+          # No liveness probe: a recovery that takes long must not be cut.
+          readinessProbe:
+            exec:
+              command: [mysqladmin, ping, -h, 127.0.0.1, --silent]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext:
+            {{- include "dbtrail.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.historyStore.resources | nindent 12 }}
+          volumeMounts:
+            # A folder of the volume, not its root: some volumes start with a
+            # lost+found, and MySQL only starts in an empty folder.
+            - {name: data, mountPath: /var/lib/mysql, subPath: mysql}
+            - {name: secret, mountPath: /run/secret, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}-history
+        - name: secret
+          secret:
+            secretName: {{ include "dbtrail.secret" . }}
+            defaultMode: 0440
+            items:
+              - {key: index-password, path: index-password}
+{{- end }}
