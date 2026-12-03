@@ -3,6 +3,7 @@ package sqlsandbox
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,11 @@ func WorkerMain(stdin io.Reader, stdout, stderr io.Writer) int {
 	// First thing: on Linux, be the kernel's first choice if memory runs
 	// out on the host, ahead of the console that is also the capture plane.
 	lowerOOMPriority(stderr)
+	// Memory samples while each statement runs, when asked for (memlog.go).
+	var why string
+	if workerMemLogDir, why = memLogDir(os.Getenv(WorkerMemoryLogEnv)); why != "" {
+		fmt.Fprintf(stderr, "sql worker: %s\n", why)
+	}
 	dec := json.NewDecoder(stdin)
 	enc := json.NewEncoder(stdout)
 	for {
@@ -94,6 +100,8 @@ func serveJob(dec *json.Decoder, enc *json.Encoder, stderr io.Writer) (more bool
 		fmt.Fprintf(stderr, "sql worker: read job: %v\n", err)
 		return false, 2
 	}
+	// Sampled from the job on, not while the worker waits for it.
+	sess.startSampling(stderr)
 	// The parent kills this process at its deadline. If the parent is gone
 	// (crashed, OOM-killed) nobody will, so the child stops on its own a
 	// little after: the query is not worth 2 threads and 2 GB for hours. The
@@ -154,6 +162,23 @@ type session struct {
 	conn   *sql.Conn
 	openNS int64
 	err    error
+	// connect opens another connection to the same database, for the
+	// memory samples; set only when they are on (workerMemLogDir).
+	connect func(context.Context) (driver.Conn, error)
+	sampler *memSampler
+}
+
+// workerMemLogDir is where this worker writes its memory samples, "" when
+// they are off. Set once, by WorkerMain.
+var workerMemLogDir string
+
+// startSampling starts the memory samples of the session, when they are on
+// and the session opened.
+func (s *session) startSampling(stderr io.Writer) {
+	if s.connect == nil || s.sampler != nil {
+		return
+	}
+	s.sampler = startMemSampler(workerMemLogDir, s.connect, stderr)
 }
 
 // openSession opens the DuckDB a job will run on. It never panics out: a
@@ -168,10 +193,23 @@ func openSession(stderr io.Writer) (s *session) {
 		}
 		s.openNS = int64(time.Since(start))
 	}()
-	db, err := sql.Open("duckdb", "")
-	if err != nil {
-		s.err = fmt.Errorf("open DuckDB: %v", err)
-		return s
+	var db *sql.DB
+	if workerMemLogDir == "" {
+		var err error
+		if db, err = sql.Open("duckdb", ""); err != nil {
+			s.err = fmt.Errorf("open DuckDB: %v", err)
+			return s
+		}
+	} else {
+		// The same database as sql.Open opens, through its connector, which
+		// the memory samples open their own connection on.
+		connector, err := duckdb.NewConnector("", nil)
+		if err != nil {
+			s.err = fmt.Errorf("open DuckDB: %v", err)
+			return s
+		}
+		db = sql.OpenDB(connector)
+		s.connect = connector.Connect
 	}
 	s.db = db
 	// ONE connection for everything. DuckDB scopes some settings (TimeZone)
@@ -203,6 +241,8 @@ func openSession(stderr io.Writer) (s *session) {
 }
 
 func (s *session) close() {
+	// The samples first: their connection is closed before the database.
+	s.sampler.stop()
 	if s.conn != nil {
 		_ = s.conn.Close()
 	}

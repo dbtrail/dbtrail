@@ -1094,6 +1094,7 @@ type Runner struct {
 
 // New builds a Runner.
 func New(cfg Config) *Runner {
+	sayMemLog()
 	r := &Runner{
 		exe:         cfg.Exe,
 		args:        cfg.Args,
@@ -2720,7 +2721,9 @@ func (r *Runner) Close() {
 // that staying true).
 func childEnv() []string {
 	keep := map[string]bool{"PATH": true, "HOME": true, "TMPDIR": true, "TMP": true, "TEMP": true,
-		"SYSTEMROOT": true, "USERPROFILE": true}
+		"SYSTEMROOT": true, "USERPROFILE": true,
+		// A directory, for the worker's memory samples (memlog.go).
+		WorkerMemoryLogEnv: true}
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")

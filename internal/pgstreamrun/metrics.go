@@ -218,6 +218,8 @@ func (m *pgMetrics) slotRead(snap pgcapture.HealthSnapshot, now time.Time) {
 func startMetricsServer(addr string, logger *slog.Logger) (bound string, stop func(), err error) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
+	// Go's profiles, only when BINTRAIL_DEBUG_PPROF is on (#3443).
+	observe.MountDebugProfiles(mux, logger)
 	srv := &http.Server{Handler: mux}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
