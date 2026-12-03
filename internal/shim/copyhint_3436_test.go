@@ -20,6 +20,8 @@ type hintRig struct {
 	r    *fakeRouter
 	f    *fakeFreeSQL
 	told []string // "observe:side/reason" and "answered:side/reason"
+	// stmts is the statement each Answered was told.
+	stmts []string
 }
 
 func newHintRig(t *testing.T, r *fakeRouter, f *fakeFreeSQL, cfg RouterConfig) *hintRig {
@@ -28,7 +30,8 @@ func newHintRig(t *testing.T, r *fakeRouter, f *fakeFreeSQL, cfg RouterConfig) *
 	cfg.Observe = func(side RouteSide, reason RouteReason) {
 		rig.told = append(rig.told, "observe:"+string(side)+"/"+string(reason))
 	}
-	cfg.Answered = func(side RouteSide, reason RouteReason, _ string, _ time.Duration, failed, _ bool) {
+	cfg.Answered = func(side RouteSide, reason RouteReason, stmt string, _ time.Duration, failed, _ bool) {
+		rig.stmts = append(rig.stmts, stmt)
 		s := "answered:" + string(side) + "/" + string(reason)
 		if failed {
 			s += "/failed"
@@ -426,11 +429,54 @@ func TestCopyHint_prepared_3436(t *testing.T) {
 	if want := []string{"answered:copy/copy_hint", "observe:copy/copy_hint"}; !reflect.DeepEqual(rig.told, want) {
 		t.Errorf("told %q, want %q", rig.told, want)
 	}
+	// The answer is recorded under the template, never the values it ran
+	// with (#2360).
+	if !reflect.DeepEqual(rig.stmts, []string{q}) {
+		t.Errorf("answered under %q, want the template %q", rig.stmts, q)
+	}
 	// Without the hint the statement is prepared on the source, as today.
 	if _, _, _, err := rig.h.HandleStmtPrepare("SELECT status FROM orders WHERE id = ?"); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.prepared) != 1 {
 		t.Errorf("without the hint: %d prepared on the source, want 1", len(r.prepared))
+	}
+}
+
+// A template whose placeholders MySQL and the copy read in different places
+// is refused at PREPARE, and nothing is prepared on the source.
+func TestCopyHint_preparedReadTwoWays_3436(t *testing.T) {
+	for _, q := range []string{
+		"SELECT /*+ DBTRAIL_COPY */ a FROM t # ?\nWHERE id = ?",
+		"SELECT /*+ DBTRAIL_COPY */ a FROM t WHERE b = 'x\\' AND id = ? -- '",
+	} {
+		r := &fakeRouter{}
+		f := &fakeFreeSQL{res: oneCell("side", "VARCHAR", "copy"), updatedAt: time.Now()}
+		rig := newHintRig(t, r, f, RouterConfig{AnyCopyAge: true})
+		_, _, _, err := rig.h.HandleStmtPrepare(q)
+		var me *mysql.MyError
+		if !errors.As(err, &me) || me.Code != mysql.ER_NOT_SUPPORTED_YET || !strings.Contains(me.Message, "placeholders") {
+			t.Errorf("%q: %v, want a 1235 about its placeholders", q, err)
+		}
+		if len(r.prepared)+len(r.forwarded)+len(r.explained) != 0 {
+			t.Errorf("%q: the source was asked", q)
+		}
+	}
+}
+
+// An execution of a hinted template whose text no longer carries the hint
+// is refused, and never reaches the routing ladder or MySQL.
+func TestCopyHint_executionThatLostTheHint_3436(t *testing.T) {
+	r := &fakeRouter{toCopy: false, reason: "cheap"}
+	f := &fakeFreeSQL{res: oneCell("side", "VARCHAR", "copy"), updatedAt: time.Now()}
+	rig := newHintRig(t, r, f, RouterConfig{AnyCopyAge: true})
+	st := &preparedStmt{parts: []string{"SELECT a FROM t WHERE id = ", ""}, query: "SELECT /*+ DBTRAIL_COPY */ a FROM t WHERE id = ?", copyHint: true}
+	_, err := rig.h.HandleStmtExecute(st, "", []any{int64(1)})
+	var me *mysql.MyError
+	if !errors.As(err, &me) || me.Code != mysql.ER_WRONG_ARGUMENTS {
+		t.Errorf("%v, want 1210", err)
+	}
+	if f.calls+len(r.forwarded)+len(r.explained)+r.readBacks != 0 {
+		t.Errorf("something was asked: copy %d, MySQL %q %q %d", f.calls, r.forwarded, r.explained, r.readBacks)
 	}
 }
