@@ -672,7 +672,7 @@ const serverPathsQuery = "SELECT @@basedir, @@datadir"
 //
 // The host name cannot either. doctor.ManagedFromHost recognizes an
 // *.rds.amazonaws.com endpoint, but RDS is also reached by IP, through an
-// SSH tunnel on 127.0.0.1, or under a CNAME of the customer's own: a host
+// SSH tunnel on 127.0.0.1, or under a CNAME of the operator's own: a host
 // that does not look like RDS proves nothing, and silencing the warning on
 // it would hide a real RDS problem. The server's own paths do not depend on
 // how it is reached: RDS and Aurora run from /rdsdbbin/ and keep their data
