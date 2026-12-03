@@ -207,7 +207,7 @@ func TestPortClientOptions3440(t *testing.T) {
 	// in its tail: 5000 bytes with one starting at byte 4096, quoted or not.
 	long := strings.Repeat("a", 4096) + "pager=/bin/sh" + strings.Repeat("b", 5000-4096-13)
 	longQuoted := strings.Repeat("a", 4095) + "\n[mysql]\npager=/bin/sh" + strings.Repeat(" ", 5000-4095-22)
-	for _, v := range []string{long, longQuoted, strings.Repeat("x", maxOptionValue+1), strings.Repeat(" ", maxOptionValue/2+1)} {
+	for _, v := range []string{long, longQuoted, strings.Repeat("x", maxOptionValue+1), strings.Repeat(`\\`, maxOptionValue/2)} {
 		if got, err := optionValue(v); err == nil {
 			t.Errorf("optionValue of %d bytes = %d bytes", len(v), len(got))
 		}
