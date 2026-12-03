@@ -3,11 +3,13 @@ package reconstruct
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -196,15 +198,15 @@ func TestPGTxnRecords_sameAsAPlainMap(t *testing.T) {
 				delete(plain, k)
 				recs.delete(k)
 			}
-			open := 0
-			for _, p := range plain {
-				if p.RefLen > 0 {
-					open++
+			var open []string
+			for _, k := range slices.Sorted(maps.Keys(plain)) {
+				if plain[k].RefLen > 0 {
+					open = append(open, k)
 				}
 			}
-			repeats += open
-			if got := recs.openRepeats(); len(got) != open || recs.len() != len(plain) {
-				t.Fatalf("seed %d, event %d: %d open repeats of %d records, want %d of %d", seed, id, len(got), recs.len(), open, len(plain))
+			repeats += len(open)
+			if got := recs.openRepeats(); !slices.Equal(got, open) || recs.len() != len(plain) {
+				t.Fatalf("seed %d, event %d: open repeats %q of %d records, want %q of %d", seed, id, got, recs.len(), open, len(plain))
 			}
 			long += len(recs.more)
 		}
