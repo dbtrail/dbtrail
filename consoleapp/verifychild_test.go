@@ -371,17 +371,17 @@ func TestExplainChildEnv_InheritedGoMemLimit(t *testing.T) {
 	for _, c := range []struct {
 		inherited, want string
 	}{
-		{"3100MiB", "533MiB"},       // the console's own limit: larger
-		{"533MiB", "533MiB"},        // equal: kept
-		{"532MiB", "532MiB"},        // smaller: kept
-		{"1GiB", "533MiB"},          // larger, another unit
-		{"314572800", "314572800"},  // 300 MiB in bytes: kept as written
+		{"3100MiB", "533MiB"},        // the console's own limit: larger
+		{"533MiB", "533MiB"},         // equal: kept
+		{"532MiB", "532MiB"},         // smaller: kept
+		{"1GiB", "533MiB"},           // larger, another unit
+		{"314572800", "314572800"},   // 300 MiB in bytes: kept as written
 		{"314572800B", "314572800B"}, // the B suffix
-		{"307200KiB", "307200KiB"},  // 300 MiB in KiB
+		{"307200KiB", "307200KiB"},   // 300 MiB in KiB
 		{"1TiB", "533MiB"},
-		{"", "533MiB"},       // compose passes an unset setting as empty
-		{"off", "533MiB"},    // no limit at all is larger than any
-		{"OFF", "533MiB"},    // the runtime refuses this spelling
+		{"", "533MiB"},        // compose passes an unset setting as empty
+		{"off", "533MiB"},     // no limit at all is larger than any
+		{"OFF", "533MiB"},     // the runtime refuses this spelling
 		{" 300MiB", "533MiB"}, // so it does spaces
 		{"300 MiB", "533MiB"},
 		{"300MB", "533MiB"}, // and a unit it does not know

@@ -64,8 +64,10 @@ func TestInstaller_goMemoryLimitsLeftAlone(t *testing.T) {
 		"mysql":            {env: []string{"STUB_MEM_TOTAL=" + strconv.FormatUint(16*gib, 10)}},
 		"memory not known": {env: []string{"DBTRAIL_FOR=postgres", "STUB_MEM_TOTAL=0"}},
 		"in .env": {
-			env:  []string{"DBTRAIL_FOR=postgres", "STUB_MEM_TOTAL=" + strconv.FormatUint(16*gib, 10)},
-			prep: func(dir string) { os.WriteFile(filepath.Join(dir, ".env"), []byte("export DAEMON_GOMEMLIMIT=1GiB"), 0o600) },
+			env: []string{"DBTRAIL_FOR=postgres", "STUB_MEM_TOTAL=" + strconv.FormatUint(16*gib, 10)},
+			prep: func(dir string) {
+				os.WriteFile(filepath.Join(dir, ".env"), []byte("export DAEMON_GOMEMLIMIT=1GiB"), 0o600)
+			},
 			want: "export DAEMON_GOMEMLIMIT=1GiB\nPG_ROUTER_GOMEMLIMIT=4096MiB",
 		},
 		"in the shell": {

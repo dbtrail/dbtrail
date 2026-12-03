@@ -15,7 +15,7 @@ import (
 // them; a MySQL one is left as it was.
 
 const (
-	consoleGoMem = "etc/systemd/system/bintrail-console.service.d/go-memory.conf"
+	consoleGoMem  = "etc/systemd/system/bintrail-console.service.d/go-memory.conf"
 	pgRouterGoMem = "etc/systemd/system/bintrail-pg-router.service.d/go-memory.conf"
 )
 
@@ -32,7 +32,7 @@ func goMemLimitOf(t *testing.T, r serverRun, path string) string {
 
 func TestServerInstaller_goMemoryLimitsFollowTheMachine(t *testing.T) {
 	for _, c := range []struct {
-		mem              uint64
+		mem               uint64
 		console, pgRouter string
 	}{
 		{16 * gib, "3276MiB", "4096MiB"},
