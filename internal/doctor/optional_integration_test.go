@@ -16,8 +16,9 @@ import (
 )
 
 // TestRDSRetentionGrantAccountAgainstRealMySQL connects as accounts whose
-// names need quoting, lets the retention check hit its probe-error branch (a
-// user with no privileges is refused mysql.rds_configuration with 1142), and
+// names need quoting, builds the RDS warning from the real refusal (a user
+// with no privileges is refused mysql.rds_configuration with 1142; on this
+// plain MySQL the retention check itself no longer warns about it, #3452), and
 // then asks the server itself, as root, for the grants of the account the fix
 // names. SHOW GRANTS FOR fails on an account that does not exist, so a GRANT
 // that names the wrong account, or quotes it wrong, fails here.
