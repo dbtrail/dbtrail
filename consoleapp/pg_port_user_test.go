@@ -62,7 +62,7 @@ func pgLinesPrinted(t *testing.T) map[string]string {
 	on := true
 	var status, added bytes.Buffer
 	printPortPG(&status, ctlPort{Enabled: &on}, "staging")
-	printNewServerPortPG(&added, &ctlNewServerPort{Enabled: &on, TurnedOn: true}, "staging", false, portSaved{})
+	printNewServerPortPG(&added, &ctlNewServerPort{ctlPort: ctlPort{Enabled: &on}, TurnedOn: true}, "staging", false, portSaved{})
 	return map[string]string{
 		"port connect": pgPsqlLine("staging"), "port status": status.String(), "server add": added.String(),
 		"port --help": mainHelp(t, "port", "--help"), "pg-router --help": mainHelp(t, "pg-router", "--help"),
