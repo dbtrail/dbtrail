@@ -422,9 +422,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 			session := shim.NewSession(mysqlConn, proxy)
 			for {
 				if err := session.HandleCommand(); err != nil {
-					if !errors.Is(err, net.ErrClosed) {
-						logger.Debug("flashback admin connection ended", "err", err, "remote", c.RemoteAddr(), "user", proxy.user)
-					}
+					logFlashbackConnEnd(logger, "flashback admin connection ended", err, "remote", c.RemoteAddr(), "user", proxy.user)
 					return
 				}
 			}
@@ -498,18 +496,34 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 	session := shim.NewSession(mysqlConn, proxy)
 	for {
 		if err := session.HandleCommand(); err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				level := slog.LevelDebug
-				if errors.Is(err, shim.ErrChangeUserRefused) {
-					// Like a failed handshake: a change of user that was
-					// refused (a wrong password, say) is worth seeing.
-					level = slog.LevelWarn
-				}
-				logger.Log(context.Background(), level, "flashback connection ended", "err", err, "remote", c.RemoteAddr(),
-					"user", proxy.user, "login_server", proxy.loginServer)
-			}
+			logFlashbackConnEnd(logger, "flashback connection ended", err, "remote", c.RemoteAddr(),
+				"user", proxy.user, "login_server", proxy.loginServer)
 			return
 		}
+	}
+}
+
+// logFlashbackConnEnd logs how a client connection ended, from the error
+// shim.Session.HandleCommand ended it with. The client quitting or hanging
+// up is routine: Debug. A change of user that was refused (a wrong password,
+// say) is a WARN, like a failed handshake. Anything else is the port closing
+// the connection on its own (a packet out of sequence, an answer it could
+// not build): a WARN with the reason, so a client that loses its connection
+// has a line to find (#3437). A socket closed under the connection
+// (net.ErrClosed: the port shutting down, or the console closing the
+// connections of a server whose login or account changed, which it logs
+// itself) logs nothing here.
+func logFlashbackConnEnd(logger *slog.Logger, msg string, err error, attrs ...any) {
+	switch {
+	case errors.Is(err, net.ErrClosed):
+	case errors.Is(err, shim.ErrChangeUserRefused):
+		logger.Warn(msg, append([]any{"err", err.Error()}, attrs...)...)
+	case shim.ClientEnded(err):
+		logger.Debug(msg, append([]any{"err", err.Error()}, attrs...)...)
+	default:
+		// err.Error(), not err: the client library's errors print their
+		// stack under %+v, which is how slog writes an error value.
+		logger.Warn("flashback: the port closed a client connection", append([]any{"reason", err.Error()}, attrs...)...)
 	}
 }
 
@@ -1312,9 +1326,8 @@ func (flashbackCreds) OnAuthFailure(*server.Conn, error) {}
 // authenticated username (and thus the target server) is known. Its inner
 // *shim.Handler is set by bindFlashbackHandler once the handshake completes; if
 // routing failed, fail carries the typed error returned on the first command.
-// server.EmptyHandler supplies the commands shim.Handler itself does not
-// implement (field-list) — identical to a bare shim.Handler, which embeds
-// the same EmptyHandler.
+// Every command goes to the bound handler (or is refused while none is
+// bound); server.EmptyHandler is embedded for the interface alone.
 type routingHandler struct {
 	server.EmptyHandler
 	inner *shim.Handler
@@ -1570,6 +1583,24 @@ func (r *routingHandler) HandleStmtClose(context any) error {
 		return nil
 	}
 	return r.inner.HandleStmtClose(context)
+}
+
+// HandleFieldList and HandleOtherCommand go to the bound handler, which
+// answers them as the embedded EmptyHandler does without writing a line per
+// command to the process log at INFO (#3437). With nothing bound the answer
+// is the same refusal.
+func (r *routingHandler) HandleFieldList(table, wildcard string) ([]*gomysql.Field, error) {
+	if r.inner == nil {
+		return nil, shim.FieldListRefusal()
+	}
+	return r.inner.HandleFieldList(table, wildcard)
+}
+
+func (r *routingHandler) HandleOtherCommand(cmd byte, data []byte) error {
+	if r.inner == nil {
+		return shim.OtherCommandRefusal(cmd)
+	}
+	return r.inner.HandleOtherCommand(cmd, data)
 }
 
 func (r *routingHandler) unresolved() error {

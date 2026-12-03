@@ -792,6 +792,11 @@ func (h *Handler) HandleQuery(qstr string) (*mysql.Result, error) {
 		// back what it set.
 		return res, nil
 	}
+	if res, ok := connInfoSelect(qstr, currentDB); ok {
+		// SELECT DATABASE() and the like: a row, never the empty OK below
+		// (#3437).
+		return res, nil
+	}
 	if isHandshakeNoise(qstr) {
 		return &mysql.Result{Status: 2}, nil
 	}
@@ -2315,7 +2320,10 @@ var handshakePrefixes = []string{
 }
 
 // handshakeExact is the set of full statements (no prefix matching)
-// that we treat as setup noise.
+// that we treat as setup noise. HandleQuery answers SELECT DATABASE(),
+// SELECT VERSION() and SELECT 1 with a row before it gets here
+// (connInfoSelect, #3437); they stay listed for IsHandshakeNoise, which a
+// connection bound to no server uses.
 var handshakeExact = map[string]struct{}{
 	"select version()":  {},
 	"select database()": {},

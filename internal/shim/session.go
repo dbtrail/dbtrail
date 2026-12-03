@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"strconv"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -73,12 +75,27 @@ func NewSession(conn *server.Conn, h server.Handler) *Session {
 // noReply marks a command that is not answered.
 type noReply struct{}
 
+// ErrConnClosed is HandleCommand on a connection that is already closed:
+// the client sent COM_QUIT.
+var ErrConnClosed = errors.New("connection closed")
+
+// ClientEnded reports whether err, an error HandleCommand returned, means the
+// client ended the connection: it quit, hung up, or its socket failed under a
+// read or a write. Any other error is the port closing the connection for a
+// reason of its own (a packet out of sequence, an answer it could not
+// build), which a host logs as such: a client that loses its connection must
+// have a line to find (#3437).
+func ClientEnded(err error) bool {
+	return errors.Is(err, ErrConnClosed) || errors.Is(err, mysql.ErrBadConn) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 // HandleCommand reads one command and answers it. An error means the
-// connection is over.
+// connection is over; ClientEnded tells who ended it.
 func (s *Session) HandleCommand() error {
 	c := s.conn
 	if c.Conn == nil {
-		return errors.New("connection closed")
+		return ErrConnClosed
 	}
 	data, err := c.ReadPacket()
 	if err != nil {
