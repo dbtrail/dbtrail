@@ -101,7 +101,7 @@ func TestIntegrationPGRouterMemoryWait_3446(t *testing.T) {
 	if n := reasons()[pgshim.ReasonCopyNoMemory]; n != 1 {
 		t.Errorf("copy_no_memory %d, want 1 (%v)", n, reasons())
 	}
-	if got := pgxAnswer(ctx, ext, joined+" WHERE a.id > $1", 0); got != `[count] ["`+want+`"]` {
+	if got := pgxAnswer(ctx, ext, joined+" WHERE a.amount > $1", 0); got != `[count] ["`+want+`"]` {
 		t.Errorf("prepared, no memory: %s", got)
 	}
 	if n := reasons()[pgshim.ReasonCopyNoMemory]; n != 2 {

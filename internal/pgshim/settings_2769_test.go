@@ -527,7 +527,7 @@ func TestSettings_zoneAndSchemaReachTheCopy(t *testing.T) {
 	r.fe.Send(&pgproto3.Sync{})
 	_ = r.fe.Flush()
 	r.until()
-	if st, opts := l.last(); !strings.Contains(st, "dbtrail_describe") || !reflect.DeepEqual(opts, RunOptions{Schema: "sales", TimeZone: "America/Bogota", MemoryWait: true}) {
+	if st, opts := l.last(); !strings.Contains(st, "dbtrail_describe") || !reflect.DeepEqual(opts, RunOptions{Schema: "sales", TimeZone: "America/Bogota"}) {
 		t.Fatalf("the describe ran %q in %+v", st, opts)
 	}
 }
