@@ -51,12 +51,18 @@ type ctlScheduleSkip struct {
 // read it.
 type ctlSchedule struct {
 	Every              string           `json:"every"`
+	At                 string           `json:"at"`
 	Runnable           bool             `json:"runnable"`
 	Reason             string           `json:"reason"`
 	NextRun            string           `json:"next_run"`
 	NextMethod         string           `json:"next_method"`
 	NextMethodWhy      string           `json:"next_method_why"`
+	NextMethodWhyCode  string           `json:"next_method_why_code"`
 	NextMethodError    string           `json:"next_method_error"`
+	FullReadsBetween   string           `json:"full_reads_between"`
+	FullReadWaiting    bool             `json:"full_read_waiting"`
+	FullReadWaitingFor string           `json:"full_read_waiting_for"`
+	FullReadWaitingWhy string           `json:"full_read_waiting_why"`
 	Running            bool             `json:"running"`
 	HistoryUnavailable bool             `json:"history_unavailable"`
 	LastRun            *ctlScheduleRun  `json:"last_run"`
@@ -231,6 +237,9 @@ func scheduleStatusText(name string, st ctlScheduleState, now time.Time) string 
 	} else {
 		fmt.Fprintf(&b, "Updates: every %s, and this DBTrail does not run them: %s\n", every, sentence(orNoReason(sc.Reason)))
 	}
+	if w := strings.TrimSpace(sc.FullReadsBetween); w != "" {
+		b.WriteString("  Full reads DBTrail starts on its own: only " + fullReadsWords(w) + ".\n")
+	}
 	if sc.Running {
 		b.WriteString("  An update is running now.\n")
 	}
@@ -253,8 +262,49 @@ func scheduleStatusText(name string, st ctlScheduleState, now time.Time) string 
 		if line := nextText(sc, now); line != "" {
 			b.WriteString("  " + line + "\n")
 		}
+		if line := fullReadWaitingText(sc, now); line != "" {
+			b.WriteString("  " + line + "\n")
+		}
 	}
 	return b.String()
+}
+
+// fullReadsWords is a stored window ("02:00-05:00") in a sentence: "between
+// 02:00 and 05:00 UTC". One that does not parse (a newer daemon's grammar)
+// is quoted as it is.
+func fullReadsWords(w string) string {
+	win, err := console.ParseFullReadWindow(w)
+	if err != nil || !win.Set {
+		return "within " + w + " UTC"
+	}
+	return win.Words()
+}
+
+// fullReadWaitingText says a full read DBTrail chose on its own and its
+// window held back (#3441): until when, and why it is needed.
+func fullReadWaitingText(sc *ctlSchedule, now time.Time) string {
+	if !sc.FullReadWaiting {
+		return ""
+	}
+	window := ""
+	if w := strings.TrimSpace(sc.FullReadsBetween); w != "" {
+		window = " DBTrail starts full reads on its own only " + fullReadsWords(w) + "."
+	}
+	why := ""
+	if c := strings.TrimSpace(sc.FullReadWaitingWhy); c != "" {
+		why = " It is needed because " + sentence(c)
+	}
+	if sc.FullReadWaitingFor == "" {
+		return "A full read is waiting, and no run of this schedule starts inside its window, so it does not start until the window or the schedule changes." + window + why
+	}
+	at := sc.FullReadWaitingFor
+	if t, err := time.Parse(time.RFC3339, at); err == nil {
+		at = t.UTC().Format("15:04") + " UTC"
+		if t.Sub(now) >= 24*time.Hour {
+			at = t.UTC().Format("2006-01-02 15:04") + " UTC"
+		}
+	}
+	return "A full read is waiting for " + at + agoText(now, sc.FullReadWaitingFor) + "." + window + why
 }
 
 // runText says one scheduled run: when it ended, how it was made, how it
@@ -301,6 +351,9 @@ func nextText(sc *ctlSchedule, now time.Time) string {
 	switch {
 	case sc.NextMethodError != "":
 		return line + " cannot start as things stand: " + sentence(sc.NextMethodError)
+	case sc.NextMethod == console.BackupMethodSkip && sc.NextMethodWhyCode == console.BackupWhyCodeFullReadWaiting:
+		// The line after this one says the wait and why (fullReadWaitingText).
+		return line + ", no new snapshot as things stand: the full read it needs waits for its window, and an update cannot stand in for it."
 	case sc.NextMethod == console.BackupMethodSkip:
 		return line + ", no new snapshot as things stand: " + sentence(orNoReason(why))
 	case sc.NextMethod == console.BackupMethodFull:

@@ -132,6 +132,10 @@ type BackupSchedule struct {
 	// this keeps each update for a server that had it. Only meaningful with
 	// UploadEvery empty: Normalized drops it otherwise.
 	UploadEachUpdate bool `yaml:"upload_each_update,omitempty"`
+	// FullReadsBetween is the stretch of the UTC day in which a full read
+	// DBTrail decides on its own may start (#3441), HH:MM-HH:MM; empty for
+	// any hour. See FullReadWindow. Not part of Identity: it moves no slot.
+	FullReadsBetween string `yaml:"full_reads_between,omitempty"`
 	// Extra preserves future keys the way ServerEntry.Extra does.
 	Extra map[string]any `yaml:",inline"`
 }
@@ -165,6 +169,9 @@ type ParsedBackupSchedule struct {
 	FullEvery time.Duration
 	// UploadEvery is the upload grid (#2596); 0 sends at every run.
 	UploadEvery time.Duration
+	// FullReads is the window for full reads DBTrail starts on its own
+	// (#3441); the zero value allows every hour.
+	FullReads FullReadWindow
 }
 
 // BackupsPer30Days is how many backups this schedule publishes in 30 days:
@@ -229,7 +236,11 @@ func (b BackupSchedule) Parse() (ParsedBackupSchedule, error) {
 				raw, strings.TrimSpace(b.Every), strings.TrimSpace(b.Every))
 		}
 	}
-	return ParsedBackupSchedule{Every: every, At: at, FullEvery: full, UploadEvery: upload}, nil
+	win, err := ParseFullReadWindow(b.FullReadsBetween)
+	if err != nil {
+		return p, fmt.Errorf("full reads between: %w", err)
+	}
+	return ParsedBackupSchedule{Every: every, At: at, FullEvery: full, UploadEvery: upload, FullReads: win}, nil
 }
 
 // Normalized returns the schedule with its defaults spelled out, for storage:
@@ -248,6 +259,8 @@ func (b BackupSchedule) Normalized() (BackupSchedule, error) {
 		// The record that each update was chosen (#2675) means nothing
 		// beside an interval.
 		UploadEachUpdate: b.UploadEachUpdate && strings.TrimSpace(b.UploadEvery) == "",
+		// Stored as the grammar spells it: " 2:00 - 5:00 " is 02:00-05:00.
+		FullReadsBetween: p.FullReads.String(),
 		Extra:            b.Extra,
 	}, nil
 }
@@ -1128,6 +1141,8 @@ func BackupWhyCode(why string) string {
 		return BackupWhyCodeFullCopy
 	case strings.HasPrefix(why, BackupWhyNewTablesPrefix):
 		return BackupWhyCodeNewTables
+	case strings.HasPrefix(why, FullReadWaitingPrefix):
+		return BackupWhyCodeFullReadWaiting
 	}
 	return ""
 }
@@ -1411,6 +1426,13 @@ type BackupScheduleState struct {
 	// goes through; the Refused* fields above then describe the newest
 	// refusal. This process only.
 	LastFallbackStoppedAt string
+	// FullReadWait is the last full read the loop chose on its own and the
+	// schedule's window held back (#3441): a slot's, one in place of a failed
+	// update, or one to include new tables. Cleared when a full read starts
+	// or an update goes through. This process only; Until zero when nothing
+	// waits (or no slot of the schedule falls inside its window).
+	FullReadWait    FullReadWait
+	FullReadWaiting bool
 }
 
 // BackupScheduleReporter is the schedule loop as the console sees it. nil when
