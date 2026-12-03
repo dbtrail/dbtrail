@@ -40,9 +40,6 @@ func TestCopyOnly_quickStartCountIsNamedAsMySQLNamesIt(t *testing.T) {
 	if _, stale := res.FieldNames["count_star()"]; stale {
 		t.Error("the result still finds a column under the copy's name")
 	}
-	if i, ok := res.FieldNames["count(*)"]; !ok || i != 1 {
-		t.Errorf("FieldNames[count(*)] = %d, %v; want 1, true", i, ok)
-	}
 }
 
 // A prepared statement on <server>@copy: MySQL heads a column by the

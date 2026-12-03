@@ -214,7 +214,8 @@ func (h *Handler) HandleStmtExecute(context any, _ string, args []any) (*mysql.R
 		return nil, mysql.NewError(mysql.ER_WRONG_ARGUMENTS, "an argument changes how this prepared statement is read; send the statement as text")
 	}
 	h.buffered = true
-	defer func() { h.buffered = false }()
+	h.preparedText = strings.Join(st.parts, "?")
+	defer func() { h.buffered, h.preparedText = false, "" }()
 	res, err := h.HandleQuery(text)
 	if err != nil || res == nil || res.Resultset == nil {
 		return res, err

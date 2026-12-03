@@ -1396,9 +1396,20 @@ func (h *Handler) notTimeTravelError(qstr string) error {
 	return mysql.NewError(mysql.ER_NOT_SUPPORTED_YET, msg)
 }
 
-// runFreeSQL serves one ordinary statement through the bound FreeSQL.
+// runFreeSQL serves one ordinary statement through the bound FreeSQL, on a
+// port with no router: the copy's answer goes out under the names MySQL
+// would head its columns with (nameAsMySQL, #3451), read from the
+// statement as the client wrote it, or as it was prepared.
 func (h *Handler) runFreeSQL(schema, qstr string) (*mysql.Result, error) {
-	return h.runFreeSQLRouted(schema, qstr, nil, false, false, false, false, "", 0)
+	res, err := h.runFreeSQLRouted(schema, qstr, nil, false, false, false, false, "", 0)
+	if err == nil {
+		written := qstr
+		if h.preparedText != "" {
+			written = h.preparedText
+		}
+		h.nameAsMySQL(res, written)
+	}
+	return res, err
 }
 
 // copyText is the statement the routing ladder sends the copy: the client's
