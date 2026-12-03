@@ -343,7 +343,8 @@ func (g *pgMemoryGate) moveLocked() {
 	g.changed = make(chan struct{})
 }
 
-func (g *pgMemoryGate) releaser() func() {
+// releaser gives back one of n (held or others), once.
+func (g *pgMemoryGate) releaser(n *int) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
