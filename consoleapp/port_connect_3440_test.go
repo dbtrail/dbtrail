@@ -49,10 +49,10 @@ func newPortFixture(t *testing.T) portFixture {
 	if err := os.WriteFile(f.access, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	prev, prevC := portClientDir, inContainer
+	prev, prevC := portClientDir, portInContainer
 	portClientDir = func() (string, error) { return f.keepDir, nil }
-	inContainer = func() bool { return false }
-	t.Cleanup(func() { portClientDir, inContainer = prev, prevC })
+	portInContainer = func() bool { return false }
+	t.Cleanup(func() { portClientDir, portInContainer = prev, prevC })
 	return f
 }
 
@@ -916,7 +916,7 @@ func TestServerAddSavesThePassword3440(t *testing.T) {
 
 	// In DBTrail's container (the Docker install): port connect, and no copy
 	// promised in a folder the machine Docker runs on cannot see.
-	inContainer = func() bool { return true }
+	portInContainer = func() bool { return true }
 	d.on("POST /api/servers/check", 200, map[string]any{"ok": true, "name": "shop", "doctor": passReport(),
 		"port": map[string]any{"enabled": true, "turned_on": true, "routing_on": true, "host": "127.0.0.1", "port": "3309", "password": pw3440, "settings_file": fx.setting}})
 	os.RemoveAll(fx.keepDir)

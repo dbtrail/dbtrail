@@ -409,12 +409,8 @@ func (s portSaved) copyNote() string {
 	return ""
 }
 
-// inContainer reports whether this runs in a container (Docker writes
-// /.dockerenv); a variable so tests choose.
-var inContainer = func() bool {
-	_, err := os.Stat("/.dockerenv")
-	return err == nil
-}
+// portInContainer is inContainer (router.go), a variable so tests choose.
+var portInContainer = inContainer
 
 // savePortClientFile writes the option file after a command that changed or
 // kept the port's password, when the daemon says where its setting is and
@@ -431,7 +427,7 @@ func savePortClientFile(c *ctlClient, p *ctlPort) portSaved {
 	if err != nil {
 		return portSaved{err: err}
 	}
-	if inContainer() {
+	if portInContainer() {
 		return portSaved{ok: true}
 	}
 	path, err := keepPortClientText(text)
@@ -714,7 +710,7 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	}
 	// The kept file follows the setting too; a failure there does not stop
 	// this run.
-	if !inContainer() {
+	if !portInContainer() {
 		if _, err := keepPortClientText(text); err != nil {
 			fmt.Fprintf(deps.stderr, "The option file for later use was not kept: %v\n", err)
 		}
