@@ -158,7 +158,7 @@ func TestServerAddPostgres(t *testing.T) {
 	}
 	text := out.String()
 	for _, s := range []string{`Added "shop"`, "The port for SQL clients is on now.",
-		`psql "host=127.0.0.1 port=5433 dbname=shop user=app sslmode=require"`,
+		`psql "host=127.0.0.1 port=5433 dbname=shop user=dbtrail_connect sslmode=require"`,
 		"Password (shown only now, keep it): bfp_abc123", "snapshot run shop"} {
 		if !strings.Contains(text, s) {
 			t.Errorf("output lacks %q:\n%s", s, text)

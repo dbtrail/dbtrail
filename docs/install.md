@@ -727,7 +727,7 @@ router's unit), so capture is served first when every core is busy.
 ```sh
 systemctl status bintrail-pg-router
 journalctl -u bintrail-pg-router -f
-psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app sslmode=require"
+psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=dbtrail_connect sslmode=require"
 ```
 
 On this machine, `sudo dbtrail port connect <server>` opens `psql` there,
