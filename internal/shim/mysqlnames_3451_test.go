@@ -64,6 +64,8 @@ func TestMySQLColumnNames_asMeasuredOnMySQL(t *testing.T) {
 		{"SELECT 'a,b', \"x\", 'it''s', _utf8mb4'q', N'z'", []string{"", "", "", "", ""}},
 		{"SELECT 1e3, X'41', x'41', 0b1 FROM orders", []string{"1e3", "", "", ""}},
 		{"SELECT 'x'+0 FROM orders", []string{"'x'+0"}},
+		// 0x41 is one token: n+0x41 as written.
+		{"SELECT n+0x41 FROM orders", []string{"n+0x41"}},
 		// Operators, words and symbols.
 		{"SELECT x IS NULL, CASE WHEN x>1 THEN 'a' ELSE 'b' END, x DIV 2, NOT x, d + INTERVAL 1 DAY FROM orders",
 			[]string{"x IS NULL", "CASE WHEN x>1 THEN 'a' ELSE 'b' END", "x DIV 2", "NOT x", "d + INTERVAL 1 DAY"}},
@@ -152,6 +154,9 @@ func TestMySQLColumnNames_nothingWhenNotSure(t *testing.T) {
 		// A backslash in a string: MySQL reads 'a\', n+1 FROM orders' as one
 		// string and heads the columns "a', n+1 FROM orders" and 2.
 		{"SELECT 'a\\', n+1 FROM orders', 2", 2},
+		// MySQL: the string a' n+1 -- , then 2. Read without the escape:
+		// 'a\' n+1, then 2.
+		{"SELECT 'a\\' n+1 -- '\n, 2 FROM orders", 2},
 		{"SELECT 'open, n+1 FROM orders", 2},      // unterminated
 		{"SELECT n+1 /* open FROM orders", 1},     // unterminated comment
 		{"SELECT n+1 /* a /* b */ FROM t", 1},     // nested comment
