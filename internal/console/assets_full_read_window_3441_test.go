@@ -17,7 +17,7 @@ func TestFullReadWindowPage_words_3441(t *testing.T) {
 	}
 	until := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
 	p, _ := BackupSchedule{Every: "1h", FullReadsBetween: "02:00-05:00"}.Parse()
-	_, slotSkip, _ := HoldFullReadForWindow(p, time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC), BackupMethodFull, BackupWhyFirstBackup)
+	_, slotSkip, firstWait := HoldFullReadForWindow(p, time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC), BackupMethodFull, BackupWhyFirstBackup)
 	fallbackSkip := BackupWhyFoldRefusedPrefix + " (demo.orders: schema changed)" + "; " + FullReadAllowedAfter(win, until)
 
 	waiting := func(dto backupScheduleDTO) json.RawMessage {
@@ -30,7 +30,7 @@ func TestFullReadWindowPage_words_3441(t *testing.T) {
 	cases := map[string]json.RawMessage{
 		"wait": waiting(backupScheduleDTO{FullReadsBetween: "02:00-05:00", FullReadWaiting: true,
 			FullReadWaitingFor: until.Format(time.RFC3339), FullReadWaitingWhy: BackupWhyWindowPrefix}),
-		"never": waiting(backupScheduleDTO{FullReadsBetween: "02:00-05:00", FullReadWaiting: true, FullReadWaitingWhy: BackupWhyFirstBackup}),
+		"never": waiting(backupScheduleDTO{FullReadsBetween: "02:00-05:00", FullReadWaiting: true, FullReadWaitingWhy: firstWait.Cause}),
 		"cross": waiting(backupScheduleDTO{FullReadsBetween: "22:00-03:00", FullReadWaiting: true,
 			FullReadWaitingFor: "2026-12-02T22:00:00Z", FullReadWaitingWhy: BackupWhyFoldRefusedPrefix}),
 	}
