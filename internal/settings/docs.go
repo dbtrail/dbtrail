@@ -400,7 +400,7 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_DUCKDB_NO_AWS_EXT": {
 		Group:   "queries",
-		Text:    "Any non-empty value stops DuckDB from downloading and loading its AWS extension before reading files in S3, so AWS credentials from profiles or instance roles are not used and only AWS key variables work. For networks whose proxy silently swallows that download, which can otherwise stall each read for minutes. A custom S3 endpoint is still applied.",
+		Text:    "Any non-empty value stops DuckDB from downloading and loading its AWS extension before reading files in S3, so AWS credentials from profiles or instance roles are not used and only AWS key variables work. For networks whose proxy silently swallows that download, which can otherwise stall each read for a long time. A custom S3 endpoint is still applied.",
 		Default: "off (the AWS extension is loaded when an S3 read needs it)",
 		Example: "1",
 		ReadBy:  "every program that reads S3 through DuckDB: watch, serve, router, pg-router, bintrail, bintrail-pg, bintrail-mcp",
@@ -582,7 +582,7 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_CONSOLE_STARTUP_PAGE": {
 		Group:   "console",
-		Text:    "When DBTrail fails at startup because of its configuration, permissions or a missing database, it keeps the web interface port open for 5 minutes with one page that says why, then exits so its service manager restarts it. Set to 0, false, off or no to exit at once instead, for example if your alerting watches for a stopped process.",
+		Text:    "When DBTrail fails at startup because of its configuration, permissions or a missing database, it keeps the web interface port open for 300 seconds with one page that says why, then exits so its service manager restarts it. Set to 0, false, off or no to exit at once instead, for example if your alerting watches for a stopped process.",
 		Default: "on",
 		Example: "off",
 		ReadBy:  "watch",
@@ -834,8 +834,8 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_PG_ROUTER_MAX_WAIT": {
 		Group:   "pgrouter",
-		Text:    "How long a statement waits for a free worker in the PostgreSQL router when all are busy, written with a unit like 30s or 2m; past it the client gets an error. Empty or 0 sets no limit of its own, and the five minutes a single statement may take (wait included) is what ends it.",
-		Default: "no limit of its own (the 5-minute statement limit applies)",
+		Text:    "How long a statement waits for a free worker in the PostgreSQL router when all are busy, written with a unit like 30s or 2m; past it the client gets an error. Empty or 0 sets no limit of its own, and the 300 seconds a single statement may take (wait included) is what ends it.",
+		Default: "no limit of its own (the 300-second statement limit applies)",
 		Example: "30s",
 		ReadBy:  "pg-router",
 	},

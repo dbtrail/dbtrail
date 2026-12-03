@@ -469,7 +469,7 @@ The most memory DuckDB (the engine that reads the Parquet archive files) may use
 
 ### `duckdb-no-aws-ext`
 
-Any non-empty value stops DuckDB from downloading and loading its AWS extension before reading files in S3, so AWS credentials from profiles or instance roles are not used and only AWS key variables work. For networks whose proxy silently swallows that download, which can otherwise stall each read for minutes. A custom S3 endpoint is still applied.
+Any non-empty value stops DuckDB from downloading and loading its AWS extension before reading files in S3, so AWS credentials from profiles or instance roles are not used and only AWS key variables work. For networks whose proxy silently swallows that download, which can otherwise stall each read for a long time. A custom S3 endpoint is still applied.
 
 - Default: off (the AWS extension is loaded when an S3 read needs it).
 - Example: `duckdb-no-aws-ext = 1`
@@ -711,7 +711,7 @@ Set to 1 or true to let the first password be created from the browser even when
 
 ### `console-startup-page`
 
-When DBTrail fails at startup because of its configuration, permissions or a missing database, it keeps the web interface port open for 5 minutes with one page that says why, then exits so its service manager restarts it. Set to 0, false, off or no to exit at once instead, for example if your alerting watches for a stopped process.
+When DBTrail fails at startup because of its configuration, permissions or a missing database, it keeps the web interface port open for 300 seconds with one page that says why, then exits so its service manager restarts it. Set to 0, false, off or no to exit at once instead, for example if your alerting watches for a stopped process.
 
 - Default: on.
 - Example: `console-startup-page = off`
@@ -1040,9 +1040,9 @@ For a server with a forwarding user: a statement the copy answers as PostgreSQL 
 
 ### `pg-router-max-wait`
 
-How long a statement waits for a free worker in the PostgreSQL router when all are busy, written with a unit like 30s or 2m; past it the client gets an error. Empty or 0 sets no limit of its own, and the five minutes a single statement may take (wait included) is what ends it.
+How long a statement waits for a free worker in the PostgreSQL router when all are busy, written with a unit like 30s or 2m; past it the client gets an error. Empty or 0 sets no limit of its own, and the 300 seconds a single statement may take (wait included) is what ends it.
 
-- Default: no limit of its own (the 5-minute statement limit applies).
+- Default: no limit of its own (the 300-second statement limit applies).
 - Example: `pg-router-max-wait = 30s`
 - Environment variable: `BINTRAIL_PG_ROUTER_MAX_WAIT`
 - Read by: pg-router.
