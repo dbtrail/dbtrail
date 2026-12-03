@@ -1210,6 +1210,28 @@ jobs:
           grep -q -- '--- PASS: TestPGWire_PostgresSourceRoundTrip' /tmp/pg-it.out \
             || { echo "FATAL: pgwire PostgreSQL-source E2E did not run — false-green tripwire" >&2; exit 1; }
 
+      # The tests that cut a connection silently drop its packets with a filter
+      # on the socket, which recent kernels give only to root: they skip above
+      # and run here, where a skip fails the job.
+      - name: Silent-cut tests, as root
+        if: env.RUN == 'true' && env.DATA == 'true'
+        run: |
+          set -o pipefail
+          : > /tmp/pg-cut.out
+          for p in pgcapture pgstreamrun; do
+            go test -tags=integration -race -c -o "/tmp/cut-$p.test" "./internal/$p/"
+            ( cd "internal/$p" && sudo --preserve-env=BINTRAIL_TEST_DSN,BINTRAIL_TEST_PG_DSN,BINTRAIL_REQUIRE_POSTGRES \
+                "/tmp/cut-$p.test" -test.v -test.count=1 -test.timeout 10m \
+                -test.run '^(TestDeadPeer_silentCut_3468|TestIntegrationPGSilentCutInFirstTransaction_3468)$' ) 2>&1 | tee -a /tmp/pg-cut.out
+          done
+          for name in TestDeadPeer_silentCut_3468 \
+                      TestDeadPeer_silentCut_3468/data_in_flight \
+                      TestDeadPeer_silentCut_3468/nothing_in_flight \
+                      TestIntegrationPGSilentCutInFirstTransaction_3468; do
+            grep -q -- "--- PASS: $name " /tmp/pg-cut.out \
+              || { echo "FATAL: $name did not pass as root: false-green tripwire" >&2; exit 1; }
+          done
+
       # The forwarding test over TLS needs a PostgreSQL that serves TLS, as its
       # superuser, and one that is not the source above: it makes the
       # forwarding account again there, which the source's grants would refuse.

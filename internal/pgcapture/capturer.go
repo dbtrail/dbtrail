@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pglogrepl"
@@ -82,6 +83,10 @@ type Config struct {
 	// OnStarted, when set, is called once replication has started on the
 	// slot: both source connections are open and the stream is attached.
 	OnStarted func()
+	// OnAttached, when set, is called before OnStarted and before anything is
+	// received: from is StartedFrom, and created says this run created the
+	// slot. An error ends the run.
+	OnAttached func(from uint64, created bool) error
 	// OnPhase and OnPhaseDetail, when set, say what a long startup step is
 	// doing: OnPhase(PhaseCreatingSlot) when the creation of the slot starts
 	// and OnPhase("") when it ends; OnPhaseDetail names the oldest write
@@ -269,9 +274,12 @@ func (c *Capturer) run(ctx context.Context, out chan<- event.Event) error {
 	// The creation of the slot is bounded by the run's ctx alone: PostgreSQL ends
 	// it once the write transactions open when it began have ended, which on a
 	// busy source takes longer than any budget for catalog reads (#3178).
+	created := false
 	startLSN, err := ensureSlot(startupCtx, replConn, queryConn, c.cfg.SlotName, c.cfg.StartLSN, c.cfg.ExpectExistingSlot,
 		func(conn *pgconn.PgConn, slot string) (pglogrepl.CreateReplicationSlotResult, error) {
-			return c.createSlotWaiting(ctx, conn, slot)
+			res, err := c.createSlotWaiting(ctx, conn, slot)
+			created = err == nil
+			return res, err
 		})
 	if err != nil {
 		return err
@@ -335,6 +343,11 @@ func (c *Capturer) run(ctx context.Context, out chan<- event.Event) error {
 	c.lastAcked.Store(uint64(startLSN))
 	c.startedFrom.Store(uint64(from))
 	c.logger.Info("pgcapture: started", "slot", c.cfg.SlotName, "publication", c.cfg.Publication, "start_lsn", startLSN)
+	if c.cfg.OnAttached != nil {
+		if err := c.cfg.OnAttached(uint64(from), created); err != nil {
+			return &decodeError{err} // the index's, never the source's: see decodeError
+		}
+	}
 	if c.cfg.OnStarted != nil {
 		c.cfg.OnStarted()
 	}
@@ -492,7 +505,9 @@ func (c *Capturer) receiveLoop(ctx context.Context, replConn *pgconn.PgConn, dec
 			if ctx.Err() != nil {
 				return ctx.Err() // shutdown — Run translates to nil
 			}
-			if pgconn.Timeout(err) {
+			// A peer that stopped answering (watchDeadPeer) is a timeout too, and
+			// ends the run.
+			if pgconn.Timeout(err) && !errors.Is(err, syscall.ETIMEDOUT) {
 				if err := c.sendStandby(replConn); err != nil {
 					return err
 				}

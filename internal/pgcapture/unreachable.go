@@ -36,8 +36,8 @@ func IsSourceUnreachable(err error) bool {
 	return errors.As(err, &u)
 }
 
-// decodeError is a failure while decoding the stream. The decoder also reads
-// the index (LastChange), so a network error inside it says nothing certain
+// decodeError is a failure while decoding the stream, or of OnAttached. Both
+// read the index (LastChange), so a network error inside it says nothing certain
 // about the source: it is left to the supervisor's ordinary policy. If the
 // source really is gone, the next run fails to connect and is classified then.
 type decodeError struct{ err error }

@@ -90,6 +90,7 @@ func RenderGUCsStamp() string {
 // ConnectReplPinned opens a replication connection (pgconn) with the rendering
 // GUCs pinned in the startup packet. Use for every walsender session — its
 // session GUCs determine pgoutput's tuple text.
+// It notices a source that stopped answering (watchDeadPeer).
 func ConnectReplPinned(ctx context.Context, dsn string) (*pgconn.PgConn, error) {
 	cfg, err := pgconn.ParseConfig(dsn)
 	if err != nil {
@@ -99,6 +100,7 @@ func ConnectReplPinned(ctx context.Context, dsn string) (*pgconn.PgConn, error) 
 		cfg.RuntimeParams = make(map[string]string)
 	}
 	PinRenderGUCs(cfg.RuntimeParams)
+	watchDeadPeer(cfg)
 	return pgconn.ConnectConfig(ctx, cfg)
 }
 

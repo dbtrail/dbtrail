@@ -29,3 +29,10 @@ func CaptureBelowFull(cfg Config) Config {
 	cfg.captureBelowFull = true
 	return cfg
 }
+
+// SetDeadPeerAfterForTest changes deadPeerAfter; restore puts it back.
+func SetDeadPeerAfterForTest(d time.Duration) (restore func()) {
+	prev := deadPeerAfter
+	deadPeerAfter = d
+	return func() { deadPeerAfter = prev }
+}
