@@ -258,6 +258,7 @@ func TestRDSRetentionGrantNamesTheRealAccount(t *testing.T) {
 			defer db.Close()
 			mock.ExpectQuery("mysql.rds_configuration").
 				WillReturnError(&mysql.MySQLError{Number: 1142, Message: "SELECT command denied"})
+			expectRDSPaths(mock)
 			c.user.apply(mock.ExpectQuery(regexp.QuoteMeta("SELECT CURRENT_USER()")), "CURRENT_USER()")
 
 			got := checkBinlogRetention(t.Context(), db)
