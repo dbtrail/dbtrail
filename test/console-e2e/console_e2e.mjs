@@ -5327,7 +5327,11 @@ try {
     // The timetable card moved into this section with #1573. It is not
     // settings prose and it scales with the schedule's state, so it is
     // subtracted as well and the cap keeps measuring what it always did.
-    const schedule = setupNodes.find((n) => (" " + n.className + " ").includes(" bk-schedule ")) || null;
+    // Looked for inside the nodes too: the card shares a row (.stg-two) with
+    // the age card, so as a direct child it is never found, and its text,
+    // which grows with every line the schedule says, landed in the count.
+    const schedule = setupNodes.map((n) => (" " + n.className + " ").includes(" bk-schedule ") ? n
+      : (n.querySelector && n.querySelector(".bk-schedule"))).find(Boolean) || null;
     const fine = Array.from(view.querySelectorAll("details.cn-fine"));
     const visible = setupNodes.map((n) => n.innerText).join("\n");
     return {
@@ -5357,6 +5361,7 @@ try {
       // and ring on a page nobody changed — or, with the cap raised to
       // match, stop measuring anything.
       perServerFound: !!perServer,
+      scheduleFound: !!schedule,
       // A heading that disappears would silently empty the measurement
       // above and pass every budget from then on.
       setupFound: !!setupHead && setupNodes.length > 0,
@@ -5377,7 +5382,7 @@ try {
     };
   });
   // The measurement itself, so a cap can be re-derived from a run's log.
-  console.log("backup-settings: measured " + JSON.stringify({ visibleChars: bks.visibleChars, fine: bks.fine }));
+  console.log("backup-settings: measured " + JSON.stringify({ visibleChars: bks.visibleChars, fine: bks.fine, scheduleFound: bks.scheduleFound }));
   (bks.head === "Snapshots" && bks.nav === "Snapshots" && bks.docsLink && bks.setupFound)
     ? ok("snapshots: named Snapshots in the nav and the head, with a Docs link, and the setup section is there")
     : bad("snapshots: named Snapshots in the nav and the head, with a Docs link, and the setup section is there",

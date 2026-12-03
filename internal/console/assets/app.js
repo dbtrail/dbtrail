@@ -12721,7 +12721,9 @@ function backupScheduleCard(cur, b) {
   const fullReadsWrap = el("div", { class: "bk-sched-full", "data-sched-edit": "1" },
     el("p", { class: "form-hint", text: "Full reads DBTrail starts on its own, only between" }),
     el("span", { class: "bk-sched-at" }, fullReads, el("span", { class: "form-hint", text: "UTC" })),
-    el("p", { class: "form-hint", text: "DBTrail reads every table again on its own when an update would cost clearly more, when an update fails, or when tables were created since the last snapshot. That read takes a global lock on your database and reads every table. Empty means any hour; a window can cross midnight (22:00-03:00). Outside it the copy is updated from the recorded changes, or the run is skipped, and the full read waits. A full read you ask for, here or on the timetable above, is not held." }));
+    // The rest folded, like the rare cases on the Connect page: the open
+    // card stays one line and one box.
+    cnFine("Which reads", el("p", { class: "form-hint", text: "DBTrail reads every table again on its own when an update would cost clearly more, when an update fails, or when tables were created since the last snapshot. That read takes a global lock on your database and reads every table. Empty means any hour; a window can cross midnight (22:00-03:00). Outside it the copy is updated from the recorded changes, or the run is skipped, and the full read waits. A full read you ask for, here or on the timetable above, is not held." })));
   // How often a snapshot goes to S3 (#2596), only where the server's own
   // entry has an S3 destination: the server says so, since that is the test
   // a save is refused on. Left out of the save otherwise, which keeps
