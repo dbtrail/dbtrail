@@ -960,7 +960,7 @@ func TestPortNewPasswordSavesIt3440(t *testing.T) {
 		t.Errorf("file:\n%s", data)
 	}
 
-	// PostgreSQL servers: nothing about port connect, nothing kept.
+	// PostgreSQL servers: port connect opens psql there, and nothing is kept.
 	pg := newPortFixture(t)
 	pg.writeSetting(t, "127.0.0.1:3309", pwNew3440)
 	c.accessFile = pg.access
@@ -970,7 +970,7 @@ func TestPortNewPasswordSavesIt3440(t *testing.T) {
 	if err := runPortNewPassword(context.Background(), c, &out); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out.String(), "port connect") || strings.Contains(out.String(), "MySQL") {
+	if !strings.Contains(out.String(), "port connect reads it by itself. Connect with no password to type:\n\n  bintrail-console port connect pg1\n") || strings.Contains(out.String(), "MySQL") {
 		t.Errorf("PostgreSQL install:\n%s", out.String())
 	}
 	if _, err := os.Stat(pg.kept()); err == nil {

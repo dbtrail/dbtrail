@@ -1381,7 +1381,7 @@ func TestServerAddPortTexts_afterSomethingWasSavedBeforeTheFirstServer(t *testin
 				t.Errorf("got:\n%q\nwant:\n%q", out.String(), tc.want)
 			}
 			var pg bytes.Buffer
-			printNewServerPortPG(&pg, &tc.port, "shop", false)
+			printNewServerPortPG(&pg, &tc.port, "shop", false, portSaved{})
 			t.Logf("PostgreSQL:%s", pg.String())
 			kept := strings.Contains(pg.String(), "made before this server was added")
 			if wantKept := tc.port.TurnedOn && tc.port.Password == ""; kept != wantKept {

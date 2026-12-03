@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -18,11 +19,23 @@ const connectDockerStub = `#!/bin/sh
 if [ "$1 $2" = "compose version" ]; then exit 0; fi
 printf '%s\n' "$*" >> "$STUB_LOG"
 if [ "$1 $2" = "compose port" ]; then
+  if [ "$3" = pg-router ]; then [ -n "$STUB_PGPORT" ] || exit 1; printf '%s\n' "$STUB_PGPORT"; exit 0; fi
   [ -n "$STUB_PORT" ] || exit 1
   printf '%s\n' "$STUB_PORT"
   exit 0
 fi
 case "$*" in
+  *"--print-psql kind"*)
+    cat > /dev/null # it must not take what is piped to the client
+    if [ -n "$STUB_KINDERR" ]; then printf '%s\n' "$STUB_KINDERR" >&2; exit 7; fi
+    printf '%s\n' "${STUB_KIND:-other}"
+    exit 0 ;;
+  *"--print-psql connection"*)
+    cat > /dev/null
+    if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 3; fi
+    printf '%s' "$STUB_CONN"
+    [ -z "$STUB_SIGNAL" ] || { kill -s "$STUB_SIGNAL" 0; /bin/sleep 5; }
+    exit 0 ;;
   *--print-option-file*)
     if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 3; fi
     if [ -n "$STUB_FILE" ]; then printf '%s' "$STUB_FILE"; else
@@ -109,7 +122,11 @@ func runConnectWith(t *testing.T, clients []string, scripts map[string]string, e
 		t.Fatal(err)
 	}
 	for _, c := range clients {
-		if err := os.WriteFile(filepath.Join(bin, c), []byte(connectClientStub), 0o755); err != nil {
+		body := connectClientStub
+		if c == "psql" {
+			body = psqlStub
+		}
+		if err := os.WriteFile(filepath.Join(bin, c), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -123,7 +140,9 @@ func runConnectWith(t *testing.T, clients []string, scripts map[string]string, e
 	dlog, clog := filepath.Join(dir, "docker.log"), filepath.Join(dir, "client.log")
 	cmd := exec.Command(script, args...)
 	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader("")
+	// A group of its own: a stand-in can signal it, as a terminal does.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdin = strings.NewReader("piped")
 	cmd.Env = append([]string{"PATH=" + bin, "HOME=" + dir, "TMPDIR=" + tmp, "STUB_LOG=" + dlog, "CLIENT_LOG=" + clog}, env...)
 	out, err := cmd.CombinedOutput()
 	code := 0
@@ -283,8 +302,8 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 	if r.code != 1 || !strings.Contains(r.out, "no mysql or mariadb client is installed on this machine") || !strings.Contains(r.out, "Install") {
 		t.Errorf("no client: exit %d %s", r.code, r.out)
 	}
-	if r.docker != "" {
-		t.Errorf("docker was asked:\n%s", r.docker)
+	if strings.Contains(r.docker, "--print-option-file") || strings.Contains(r.docker, "--print-psql connection") {
+		t.Errorf("the password was fetched with no client to use it:\n%s", r.docker)
 	}
 
 	// Help, and a flag before the server: the program's, in the container.

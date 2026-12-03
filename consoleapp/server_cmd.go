@@ -1062,7 +1062,11 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 		if pg {
 			// Not said when the capture account is dealt with next: that
 			// says it itself, whatever the answer.
-			printNewServerPortPG(out, res.Port, res.Name, in.FwdUser == "" && in.Capture == captureNone)
+			var saved portSaved
+			if res.Port != nil && res.Port.Enabled != nil && *res.Port.Enabled {
+				saved = checkPortPasswordPG(c, &res.Port.ctlPort)
+			}
+			printNewServerPortPG(out, res.Port, res.Name, in.FwdUser == "" && in.Capture == captureNone, saved)
 			err := addForwardUserPG(ctx, c, in, res, out)
 			if err == nil {
 				err = addCaptureAnswerPG(ctx, c, in, res, out)
@@ -1206,7 +1210,9 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 // the line says so. The database a client names is the server's name. No
 // Engine Routing. noForwardYet: no forwarding user was named and none is
 // about to be asked for (#3020), so until one is set the copy answers alone.
-func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noForwardYet bool) {
+// saved says whether the password reads back here: port connect then comes
+// first and the psql line is for other machines, as in printNewServerPort.
+func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noForwardYet bool, saved portSaved) {
 	if p == nil || p.Enabled == nil {
 		return
 	}
@@ -1216,11 +1222,19 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 	}
 	line := fmt.Sprintf("  psql \"host=%s port=5433 dbname=%s user=app sslmode=require\"", host, mysqlLineUser(name))
 	const where = "PostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another), with the server's name as the database and any user:"
+	here := ""
+	if saved.ok {
+		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(mysqlLineUser(name)))
+	}
 	switch {
 	case p.TurnedOn:
-		fmt.Fprintf(out, "\nThe port for SQL clients is on now. %s\n\n%s\n\n", where, line)
-		if p.Password != "" {
+		fmt.Fprintf(out, "\nThe port for SQL clients is on now. %s%s\n\n%s\n\n", here, where, line)
+		if p.Password != "" && saved.ok {
+			fmt.Fprintf(out, "Password: %s\nIt is shown only now. port connect reads it by itself.\n", p.Password)
+		} else if p.Password != "" {
 			fmt.Fprintf(out, "Password (shown only now, keep it): %s\n", p.Password)
+		} else if p.HasPassword && saved.ok {
+			fmt.Fprintln(out, "Its password is the one made before this server was added. port connect reads it by itself.")
 		} else if p.HasPassword {
 			fmt.Fprintln(out, portPasswordKeptLine)
 		} else {
@@ -1230,8 +1244,14 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 		if noForwardYet {
 			fmt.Fprintln(out, pgNoForwardYetLine(name))
 		}
+		if saved.err != nil {
+			fmt.Fprintf(out, "The password could not be read back for port connect: %v\n", saved.err)
+		}
 	case *p.Enabled:
-		fmt.Fprintf(out, "\nThe port for SQL clients is on, and takes the password it already has. %s\n\n%s\n", where, line)
+		fmt.Fprintf(out, "\nThe port for SQL clients is on, and takes the password it already has. %s%s\n\n%s\n", here, where, line)
+		if saved.err != nil {
+			fmt.Fprintf(out, "\nThe password could not be read back for port connect: %v\n", saved.err)
+		}
 		// A second PostgreSQL server: the port was on already, and this
 		// server still starts with the copy answering alone.
 		if noForwardYet {

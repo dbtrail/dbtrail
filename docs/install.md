@@ -730,6 +730,9 @@ journalctl -u bintrail-pg-router -f
 psql "host=127.0.0.1 port=5433 dbname=<server id or name> user=app sslmode=require"
 ```
 
+On this machine, `sudo dbtrail port connect <server>` opens `psql` there,
+logged in, with no password to type.
+
 It reads the same settings file. Its own settings are at the end of that file,
 commented out: `BINTRAIL_PG_ROUTER_LISTEN` (`127.0.0.1:5433` unless set; on a
 machine that runs a second PostgreSQL cluster, 5433 is often that cluster's,

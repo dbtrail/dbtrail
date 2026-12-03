@@ -688,8 +688,25 @@ page.
   temporary folder for as long as the client runs. A `dbtrail` command from an
   older install runs it inside the container instead, which says so: run
   `install.sh` again to replace it. Right after `server add`, the router takes
-  a few seconds to open the port. It does not apply to PostgreSQL servers, for
-  which it prints the `psql` line instead.
+  a few seconds to open the port. For a PostgreSQL server it opens
+  `psql` instead.
+- With a PostgreSQL server, `port connect <server>` opens `psql` on the
+  PostgreSQL port, logged in, with no password to type, and what follows the
+  server goes to `psql`: `port connect shop -c "SELECT count(*) FROM orders"`.
+  `psql` must be installed on DBTrail's machine (with Docker, on the machine
+  Docker runs on); without it, the command names the package. There is no
+  `<server>@copy`. The address is the one the PostgreSQL router listens on,
+  which DBTrail asks it; when it is not known, nothing is guessed and the
+  `psql` line is printed. No `PG*` variable of the terminal, no `~/.pgpass` and
+  no `~/.psqlrc` is used, so the exports of the quick start, which are your
+  PostgreSQL's, change nothing. The password is in a `0600` file of the run,
+  good for the port's own host and port, and goes with it (a `kill -9` of the
+  command leaves the file behind): it is never on a
+  command line nor in a variable, and no copy is kept. `psql` is told to
+  require channel binding, so it logs in only to a server that has the
+  password too (`psql` 12 and older do not know that setting). With an Ed25519
+  certificate on the port, which has no channel binding, use the `psql` line of
+  `port status`.
 - `port on` turns the MySQL port on by hand: for an installation whose port
   was never on, or was turned off. The first time, it starts with Engine
   Routing on and prints the port's password, which is shown only then, with

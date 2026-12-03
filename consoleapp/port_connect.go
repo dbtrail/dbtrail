@@ -482,7 +482,8 @@ func portTarget(servers []ctlServer, target string) (ctlServer, string, error) {
 		copyOnly = true
 	}
 	if s.Flavor == console.FlavorPostgres {
-		return ctlServer{}, "", fmt.Errorf("%q is a PostgreSQL server, and port connect does not open psql. Connect with:\n\n  psql \"host=127.0.0.1 port=5433 dbname=%s user=app sslmode=require\"\n\nThe password is the one server add printed; bintrail-console port new-password makes another", s.Name, mysqlLineUser(s.Name))
+		// runPortConnectPG answers for it before this is reached.
+		return ctlServer{}, "", fmt.Errorf("%q is a PostgreSQL server, which psql connects to", s.Name)
 	}
 	if !s.HasSource {
 		return ctlServer{}, "", fmt.Errorf("%q has no database to read, so the MySQL port answers nothing for it", s.Name)
@@ -658,6 +659,9 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	if !c.local() {
 		return fmt.Errorf("port connect runs the client on the machine DBTrail runs on, and %s is another one. Run it there", c.base)
 	}
+	if handled, err := runPortConnectPG(ctx, c, target, extra, portConnectPrintPsql, printFile, out, deps); handled {
+		return err
+	}
 	if c.accessFile == "" {
 		return errPortNoAccessFile
 	}
@@ -739,34 +743,47 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	return nil
 }
 
-var portConnectPrint bool
+var (
+	portConnectPrint     bool
+	portConnectPrintPsql string
+)
 
 func newPortConnectCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "connect <server>[@copy] [client options]",
-		Short: "Open the mysql client on the MySQL port, logged in, with no password to type",
-		Long: `Open the mysql client (or mariadb, whichever is installed) on the MySQL port,
-logged in as the server:
+		Short: "Open your database's SQL client on DBTrail's port, logged in, with no password to type",
+		Long: `Open your database's SQL client on DBTrail's port, logged in to the server:
 
-  bintrail-console port connect shop          Engine Routing picks who answers each statement
-  bintrail-console port connect shop@copy     only the copy answers
-  bintrail-console port connect shop -e "SELECT COUNT(*) FROM orders" --table
+  bintrail-console port connect shop
 
-What follows the server goes to the client as it is: a database name, -e,
---table. Run it on DBTrail's machine, as root (sudo) on an install without
-Docker. With Docker, the dbtrail command beside docker-compose.yml runs the
-client of the machine Docker runs on.
+What follows the server goes to the client as it is. Run it on DBTrail's
+machine, as root (sudo) on an install without Docker. With Docker, the dbtrail
+command beside docker-compose.yml runs the client of the machine Docker runs on.
 
 The password is the port's own, read from the port's saved setting each time:
 a password replaced in the web interface needs nothing more. The client reads
-it from an option file made for the run, in a folder only this account can
-open, removed when the client ends. A copy is kept in ~/.config/dbtrail/port.cnf
-(the home folder of root, under sudo) for a client run by hand:
+it from a file made for the run, in a folder only this account can open,
+removed when the client ends.
 
-  mysql --defaults-file=/root/.config/dbtrail/port.cnf -u shop
+With a PostgreSQL server the client is psql:
 
-To connect from another machine, use the mysql line of
-bintrail-console port status and the port's password.`,
+  bintrail-console port connect shop -c "SELECT count(*) FROM orders"
+
+psql takes no PG* variable set in this terminal, no ~/.pgpass and no
+~/.psqlrc, and logs in with channel_binding=require: with an Ed25519
+certificate on the port, use the psql line of bintrail-console port status.
+
+With the mysql client, Engine Routing picks who answers each statement, and
+shop@copy is a connection only the copy answers:
+
+  bintrail-console port connect shop@copy
+  bintrail-console port connect shop -e "SELECT COUNT(*) FROM orders" --table
+
+There, a copy of the password file is kept in ~/.config/dbtrail/port.cnf (the
+home folder of root, under sudo) for a client run by hand.
+
+To connect from another machine, use the line of bintrail-console port status
+and the port's password.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return errors.New("name a server: port connect <server>, or <server>@copy for the copy alone")
@@ -785,5 +802,7 @@ bintrail-console port status and the port's password.`,
 	cmd.Flags().SetInterspersed(false)
 	cmd.Flags().BoolVar(&portConnectPrint, "print-option-file", false, "Print the option file for the server, password included, instead of running a client (for the Docker install's dbtrail command)")
 	_ = cmd.Flags().MarkHidden("print-option-file")
+	cmd.Flags().StringVar(&portConnectPrintPsql, "print-psql", "", "For the Docker install's dbtrail command: kind prints whether the server is a PostgreSQL one, connection prints its database name and the password")
+	_ = cmd.Flags().MarkHidden("print-psql")
 	return cmd
 }
