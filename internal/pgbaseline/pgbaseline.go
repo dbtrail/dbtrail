@@ -110,6 +110,11 @@ type Config struct {
 	// as it does for a MySQL read. Nil for the command line.
 	DirStarting func(root, name string)
 
+	// OnSlotCreated, when set, is called when this run created the slot, with
+	// its position, before any table is read. The console records there where
+	// a capture loss ends (#3469), which only the index can say.
+	OnSlotCreated func(floor uint64)
+
 	// BeforePublish, when set, is asked once every table is read and the
 	// slot was found where it should be, right before the snapshot is
 	// published: an error leaves the folder _INCOMPLETE and fails the run.
@@ -236,6 +241,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 	created, floorLSN := slotAnchor.Created, slotAnchor.Floor
 	if created {
 		logger.Info("pgbaseline: created replication slot", "slot", cfg.SlotName)
+		if cfg.OnSlotCreated != nil {
+			cfg.OnSlotCreated(uint64(floorLSN))
+		}
 	}
 
 	// Open the snapshot transaction. The FIRST statement both establishes the

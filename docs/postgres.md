@@ -704,7 +704,12 @@ holds too before the first position was saved: a capture that had started and
 then finds another slot records the loss, from the start of the capture (or the
 newest change in the history, if earlier) to the new slot. A large first
 transaction that was cut halfway is inside that span. A first run records no
-loss. In every
+loss. The recorded loss ends where the new slot starts: a snapshot that
+makes the slot records it then, and otherwise capture does when it attaches to a
+slot that stands past its last saved position (one made by hand, or by
+`bintrail-pg baseline`). In that second case the loss ends when capture attached,
+not when the slot was made, so it can name changes that were captured as possibly
+missing. In every
 case the index up to the gap is still fully usable for recovery — recovery never
 needs the slot; only *resuming capture* requires a re-baseline.
 
