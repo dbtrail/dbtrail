@@ -433,8 +433,10 @@ func portAnswer(ctx context.Context, c *ctlClient, method, path string, body any
 	if p.Enabled == nil {
 		return ctlPort{}, fmt.Errorf("%s answered, and not about the MySQL port. Is that address DBTrail's?", c.base)
 	}
-	if !c.local() {
-		// A path on another machine: nothing here can read it.
+	if c.accessFile == "" {
+		// Not let in by this machine's access file (BINTRAIL_CONSOLE_TOKEN,
+		// or --url to another machine): port connect reads the setting only
+		// beside that file, so it is not offered.
 		p.SettingsFile = ""
 	}
 	return p, nil
@@ -670,11 +672,11 @@ func runPortNewPassword(ctx context.Context, c *ctlClient, out io.Writer) error 
 func printPortSaved(out io.Writer, s portSaved, line string) {
 	switch {
 	case s.err != nil:
-		fmt.Fprintf(out, "It was not saved for port connect: %v\n", s.err)
+		fmt.Fprintf(out, "It could not be read back for port connect: %v\n", s.err)
 	case s.path != "" && line != "":
-		fmt.Fprintf(out, "It is saved on this machine in %s. Connect with no password to type:\n\n  %s\n", s.path, line)
+		fmt.Fprintf(out, "port connect reads it by itself, and a copy for a client run by hand is in %s. Connect with no password to type:\n\n  %s\n", s.path, line)
 	case s.path != "":
-		fmt.Fprintf(out, "It is saved on this machine in %s, for port connect.\n", s.path)
+		fmt.Fprintf(out, "port connect reads it by itself, and a copy for a client run by hand is in %s.\n", s.path)
 	}
 }
 

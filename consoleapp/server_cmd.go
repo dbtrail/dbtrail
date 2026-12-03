@@ -1147,13 +1147,13 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. The user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, p.where(), user)
 		}
 		if p.Password != "" && saved.path != "" {
-			fmt.Fprintf(out, "Password: %s\nIt is shown only now, and saved on this machine in %s, the file port connect reads.\n", p.Password, saved.path)
+			fmt.Fprintf(out, "Password: %s\nIt is shown only now. port connect reads it by itself, and a copy for a client run by hand is in %s.\n", p.Password, saved.path)
 		} else if p.Password != "" {
 			fmt.Fprintf(out, "Password (shown only now, keep it): %s\n", p.Password)
 		} else if p.HasPassword && saved.path != "" {
 			// Made before the server was added, and kept: not shown, and
 			// port connect has it all the same.
-			fmt.Fprintf(out, "Its password is the one made before this server was added. It is saved on this machine in %s, the file port connect reads.\n", saved.path)
+			fmt.Fprintf(out, "Its password is the one made before this server was added. port connect reads it by itself, and a copy for a client run by hand is in %s.\n", saved.path)
 		} else if p.HasPassword {
 			// A password was made before the server was added, and it was
 			// kept: there is none to show, and none is missing.
@@ -1164,7 +1164,7 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 			fmt.Fprintln(out, "No password came with the answer. Make one:  bintrail-console port new-password")
 		}
 		if saved.err != nil {
-			fmt.Fprintf(out, "It was not saved for port connect: %v\n", saved.err)
+			fmt.Fprintf(out, "It could not be read back for port connect: %v\n", saved.err)
 		}
 		fmt.Fprintf(out, "Statements for %q are answered once its first copy is ready.\n", name)
 		if noForwardYet {
@@ -1180,7 +1180,7 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		} else {
 			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has:\n\n  mysql -h %s -u %s -p\n", routing, p.where(), user)
 			if saved.err != nil {
-				fmt.Fprintf(out, "Its password was not saved for port connect: %v\n", saved.err)
+				fmt.Fprintf(out, "Its password could not be read back for port connect: %v\n", saved.err)
 			}
 		}
 	case p.NotTurnedOn != "":

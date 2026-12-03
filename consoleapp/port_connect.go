@@ -11,14 +11,19 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/dbtrail/dbtrail/internal/cli"
 	"github.com/dbtrail/dbtrail/internal/console"
 )
 
@@ -26,18 +31,27 @@ import (
 // port. The port's password is shown once, when it is made, and people lost
 // it among the other passwords of the quick start. Root on DBTrail's machine
 // can read the port's saved setting (console-mysql-port.yaml, 0600), so this
-// command takes the password from there, keeps it in a client option file
-// beside it, and runs the client with that file: the password is never typed,
-// never on a command line ps shows, and never printed.
+// command takes the password from there and runs the client with an option
+// file that holds it: the password is never typed, never on a command line
+// ps shows, and never printed.
 //
-// The saved setting is the one source of the password. The option file is
-// written from it, again each time this command runs, so a password replaced
-// in the web interface, or a file removed by hand, is put right by the next
-// `port connect` without making a new password.
+// The saved setting is the one source of the password, read again each run,
+// so a password replaced in the web interface needs nothing more.
+//
+// Where files go is a matter of who controls the folder. The setting lives
+// in the daemon's folder (/var/lib/bintrail), which its own account owns:
+// root reads it, after checking what it opened, and never writes or runs
+// anything there. The file the client reads is written in a new 0700 folder
+// of the caller for the one run, and removed after it. The file kept for
+// later (`mysql --defaults-file=...` by hand) is in the caller's own
+// ~/.config/dbtrail, checked to be the caller's.
 
-// portClientFileName is the client option file, beside the port's saved
-// setting.
-const portClientFileName = "console-mysql-port.cnf"
+// portClientDirName and portClientFileName are the kept option file, in the
+// caller's home: /root/.config/dbtrail/port.cnf under sudo.
+const (
+	portClientDirName  = ".config/dbtrail"
+	portClientFileName = "port.cnf"
+)
 
 // historyStoreClient is the mysql client of the history store that
 // install-server.sh sets up (a MySQL 8.4 of DBTrail's own). On such a
@@ -45,37 +59,56 @@ const portClientFileName = "console-mysql-port.cnf"
 const historyStoreClient = "/opt/dbtrail-history/current/bin/mysql"
 
 // noLoginPathFile is what MYSQL_TEST_LOGIN_FILE names for the client: a
-// file that does not exist, so a [client] login path an administrator saved
-// with mysql_config_editor cannot replace the port's password. The mysql
-// client reads ~/.mylogin.cnf even with --defaults-file.
-const noLoginPathFile = ".dbtrail-no-login-path"
+// file that does not exist, in the run's own folder, so a [client] login
+// path an administrator saved with mysql_config_editor cannot replace the
+// port's password. The mysql client reads ~/.mylogin.cnf even with
+// --defaults-file.
+const noLoginPathFile = "no-login-path"
 
-func portClientFilePath(settingsFile string) string {
-	return filepath.Join(filepath.Dir(settingsFile), portClientFileName)
-}
+// clientPATH is the PATH the client is looked for on and runs with. Not the
+// caller's: an env file (.bintrail.env in the working folder) can set PATH,
+// and this runs as root.
+const clientPATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// maxPortSettingSize bounds what is read of the saved setting.
+const maxPortSettingSize = 1 << 20
 
 // errPortNoPassword: the saved setting holds no password.
 var errPortNoPassword = errors.New("the MySQL port has no password yet. Make one:  bintrail-console port new-password")
 
+// hostnameShape is a DNS name: labels of letters, digits and dashes.
+var hostnameShape = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+
 // portClientAddress is where the client connects, from the port's saved
 // address: the same host and port the printed mysql line names. An address
 // on every interface, or localhost, is reached at 127.0.0.1, so the client
-// uses TCP and never a local socket (which would be another MySQL).
-func portClientAddress(listen string) (host, port string) {
-	host, port = "127.0.0.1", "3309"
+// uses TCP and never a local socket (which would be another MySQL). No
+// address saved yet is the default one. Anything else that is not an IP or
+// a host name, and a port from 1 to 65535, is refused: it would be written
+// into an option file.
+func portClientAddress(listen string) (host, port string, err error) {
+	if listen == "" {
+		return "127.0.0.1", "3309", nil
+	}
 	h, p, err := net.SplitHostPort(listen)
 	if err != nil {
-		return host, port
+		return "", "", fmt.Errorf("the MySQL port's saved address %q is not host:port", listen)
 	}
-	if p != "" {
-		port = p
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != p {
+		return "", "", fmt.Errorf("the MySQL port's saved address %q has no port from 1 to 65535", listen)
 	}
 	switch strings.ToLower(h) {
 	case "", "0.0.0.0", "::", "localhost":
-	default:
-		host = h
+		return "127.0.0.1", p, nil
 	}
-	return host, port
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String(), p, nil
+	}
+	if len(h) <= 253 && hostnameShape.MatchString(h) {
+		return h, p, nil
+	}
+	return "", "", fmt.Errorf("the MySQL port's saved address %q has a host that is neither an IP address nor a host name", listen)
 }
 
 // plainOptionValue is a value an option file can hold as it is.
@@ -85,7 +118,7 @@ var plainOptionValue = regexp.MustCompile(`^[A-Za-z0-9_.:@/+=-]+$`)
 // character is quoted, with backslash escapes for the backslash, the quote
 // and the line breaks: unquoted, a # would start a comment and spaces at the
 // ends would be dropped. A control character other than those cannot be
-// written, and is refused.
+// written, and is refused. Whatever v holds, the result is one line.
 func optionValue(v string) (string, error) {
 	if plainOptionValue.MatchString(v) {
 		return v, nil
@@ -105,8 +138,8 @@ func optionValue(v string) (string, error) {
 		case '\t':
 			b.WriteString(`\t`)
 		default:
-			if r < 0x20 || r == 0x7f {
-				return "", errors.New("it holds a control character, which an option file cannot carry")
+			if r < 0x20 || r == 0x7f || r == utf8.RuneError {
+				return "", errors.New("it holds a control character or invalid UTF-8, which an option file cannot carry")
 			}
 			b.WriteRune(r)
 		}
@@ -116,8 +149,9 @@ func optionValue(v string) (string, error) {
 }
 
 // portClientOptions is the option file's text for the saved setting f. user
-// is written only when given: the file beside the setting serves every
-// server, and each connection names its own.
+// is written only when given: the kept file serves every server, and each
+// connection names its own. Every value is checked or written through
+// optionValue, so nothing in the setting can add a line of its own.
 func portClientOptions(f *console.FlashbackFile, user string) (string, error) {
 	if f.Password == "" {
 		return "", errPortNoPassword
@@ -126,13 +160,17 @@ func portClientOptions(f *console.FlashbackFile, user string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("the MySQL port's password cannot be written to an option file: %w", err)
 	}
-	host, port := portClientAddress(f.Listen)
+	host, port, err := portClientAddress(f.Listen)
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
 	b.WriteString("# The MySQL port of DBTrail: its address and password, for the mysql client.\n")
-	b.WriteString("# DBTrail writes this file from the port's saved setting each time\n")
-	b.WriteString("# `port connect`, `server add` or `port new-password` runs; edits are replaced.\n")
-	if f.PasswordCreatedAt != "" {
-		fmt.Fprintf(&b, "# Password made %s.\n", f.PasswordCreatedAt)
+	b.WriteString("# Written from the port's saved setting by `port connect`, `server add`\n")
+	b.WriteString("# and `port new-password`; edits are replaced.\n")
+	// Only a time: a value that is not one is left out, not copied.
+	if t, err := time.Parse(time.RFC3339, f.PasswordCreatedAt); err == nil {
+		fmt.Fprintf(&b, "# Password made %s.\n", t.UTC().Format(time.RFC3339))
 	}
 	b.WriteString("[client]\n")
 	fmt.Fprintf(&b, "host=%s\nport=%s\nprotocol=tcp\n", host, port)
@@ -147,24 +185,101 @@ func portClientOptions(f *console.FlashbackFile, user string) (string, error) {
 	return b.String(), nil
 }
 
-// readPortSetting reads the port's saved setting, saying in words why it
-// could not be read.
-func readPortSetting(settingsFile string) (*console.FlashbackFile, error) {
-	f, err := console.LoadFlashbackFile(settingsFile)
-	if errors.Is(err, fs.ErrPermission) {
-		return nil, fmt.Errorf("this account may not read %s, which holds the MySQL port's password. Run the command with sudo, or as the account DBTrail runs as", settingsFile)
+// readPortSetting reads the port's saved setting, checking first that it is
+// the daemon's: settingsFile, as the daemon reported it, must be the
+// setting's name beside accessFile (the file this command was let in by),
+// opened without following a link, a regular file owned by the account that
+// owns accessFile, and writable by no one else. The daemon's account owns
+// that folder: what this reads as root is never trusted beyond that. Why it
+// could not be parsed is not said: the words of a parser can quote the file.
+func readPortSetting(settingsFile, accessFile string) (*console.FlashbackFile, error) {
+	if accessFile == "" {
+		return nil, errors.New("port connect reads the MySQL port's password beside the file DBTrail writes for commands on its machine, and this command was not let in by that file (BINTRAIL_CONSOLE_TOKEN). Run it on DBTrail's machine without BINTRAIL_CONSOLE_TOKEN set")
 	}
+	acc, err := filepath.Abs(accessFile)
 	if err != nil {
 		return nil, err
+	}
+	want := filepath.Join(filepath.Dir(acc), console.FlashbackFileName)
+	if settingsFile != want {
+		return nil, fmt.Errorf("DBTrail keeps the MySQL port's setting at %q, and port connect reads it only beside %s, as %s", settingsFile, acc, want)
+	}
+	accInfo, err := os.Lstat(acc)
+	if err != nil {
+		return nil, err
+	}
+	owner, ok := fileOwner(accInfo)
+	if !ok {
+		return nil, errors.New("port connect cannot check who owns DBTrail's files on this system")
+	}
+	fh, err := openNoFollow(want)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, fmt.Errorf("this account may not read %s, which holds the MySQL port's password. Run the command with sudo, or as the account DBTrail runs as", want)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return &console.FlashbackFile{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", want, err)
+	}
+	defer fh.Close()
+	st, err := fh.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if uid, ok := fileOwner(st); !st.Mode().IsRegular() || !ok || uid != owner || st.Mode().Perm()&0o022 != 0 {
+		return nil, fmt.Errorf("%s is not a file DBTrail wrote: it must be a regular file of the account that owns %s, writable by that account alone", want, acc)
+	}
+	data, err := io.ReadAll(io.LimitReader(fh, maxPortSettingSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", want, err)
+	}
+	if len(data) > maxPortSettingSize {
+		return nil, fmt.Errorf("%s is larger than DBTrail writes it", want)
+	}
+	f, err := console.ParseFlashbackFile(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s could not be read as the MySQL port's setting", want)
 	}
 	return f, nil
 }
 
-// syncPortClientFile writes the client option file from the port's saved
-// setting, unless the one there already says the same and only its owner can
-// read it. It returns the file's path.
-func syncPortClientFile(settingsFile string) (string, error) {
-	f, err := readPortSetting(settingsFile)
+// portClientDir is the caller's folder for the kept option file; a
+// variable so tests keep it in their own folder.
+var portClientDir = func() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	if u.HomeDir == "" || !filepath.IsAbs(u.HomeDir) {
+		return "", fmt.Errorf("this account has no home folder to keep the option file in")
+	}
+	return filepath.Join(u.HomeDir, portClientDirName), nil
+}
+
+// ownDir makes dir, 0700, and checks it is a folder of this account, not a
+// link, that no one else may write into: what is written there next is
+// only this account's to change.
+func ownDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	uid, ok := fileOwner(st)
+	if !st.IsDir() || !ok || int(uid) != os.Geteuid() || st.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s is not a folder of this account that only it may write to, so the option file is not kept there", dir)
+	}
+	return nil
+}
+
+// keepPortClientFile writes the kept option file from the saved setting,
+// unless the one there already says the same and only its owner can read
+// it. It returns the file's path.
+func keepPortClientFile(settingsFile, accessFile string) (string, error) {
+	f, err := readPortSetting(settingsFile, accessFile)
 	if err != nil {
 		return "", err
 	}
@@ -172,7 +287,20 @@ func syncPortClientFile(settingsFile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := portClientFilePath(settingsFile)
+	return keepPortClientText(text)
+}
+
+// keepPortClientText is keepPortClientFile for the file's text, already
+// made.
+func keepPortClientText(text string) (string, error) {
+	dir, err := portClientDir()
+	if err != nil {
+		return "", err
+	}
+	if err := ownDir(dir); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, portClientFileName)
 	if cur, err := os.ReadFile(path); err == nil && string(cur) == text {
 		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o077 == 0 {
 			return path, nil
@@ -189,7 +317,7 @@ func syncPortClientFile(settingsFile string) (string, error) {
 // symbolic link at path is replaced, not followed.
 func writePrivateFile(path, text string) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".console-mysql-port-*.cnf")
+	tmp, err := os.CreateTemp(dir, ".port-*.cnf")
 	if err != nil {
 		return fmt.Errorf("write the MySQL port's option file in %s: %w", dir, err)
 	}
@@ -233,10 +361,10 @@ type portSaved struct {
 // kept the port's password, when the daemon says where its setting is and
 // runs on this machine.
 func savePortClientFile(c *ctlClient, p *ctlPort) portSaved {
-	if p == nil || p.SettingsFile == "" || !c.local() {
+	if p == nil || p.SettingsFile == "" || c.accessFile == "" {
 		return portSaved{}
 	}
-	path, err := syncPortClientFile(p.SettingsFile)
+	path, err := keepPortClientFile(p.SettingsFile, c.accessFile)
 	return portSaved{path: path, err: err}
 }
 
@@ -300,11 +428,52 @@ type clientFinder struct {
 }
 
 func defaultClientFinder() clientFinder {
-	return clientFinder{lookPath: exec.LookPath, stat: os.Stat, osID: osReleaseID}
+	return clientFinder{lookPath: lookClientPath, stat: os.Stat, osID: osReleaseID}
 }
 
-// find returns the client to run: mysql, else mariadb, on the PATH, else the
-// history store's own mysql.
+// lookClientPath is exec.LookPath on clientPATH, whatever this process's
+// PATH says.
+func lookClientPath(name string) (string, error) {
+	for _, dir := range filepath.SplitList(clientPATH) {
+		p := filepath.Join(dir, name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+// clientEnv is the client's environment: from env, only HOME, TERM, LANG and
+// the LC_ variables, and none that an env file put there; the PATH is
+// clientPATH. Nothing else reaches a client that runs as root: LD_PRELOAD,
+// LIBMYSQL_PLUGIN_DIR, MYSQL_HOST and the like would change what it loads or
+// where it goes.
+func clientEnv(env []string, fromEnvFile func(string) bool) []string {
+	out := []string{"PATH=" + clientPATH}
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || fromEnvFile(k) {
+			continue
+		}
+		switch {
+		case k == "HOME", k == "TERM", k == "LANG", strings.HasPrefix(k, "LC_"):
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// runTempDir is the folder the run's own folder is made in: the system's,
+// unless an env file named it.
+func runTempDir() string {
+	if cli.FromEnvFile("TMPDIR") {
+		return "/tmp"
+	}
+	return os.TempDir()
+}
+
+// find returns the client to run: mysql, else mariadb, on clientPATH, else
+// the history store's own mysql.
 func (f clientFinder) find() (string, error) {
 	for _, name := range []string{"mysql", "mariadb"} {
 		if p, err := f.lookPath(name); err == nil {
@@ -358,7 +527,8 @@ func osReleaseID() string {
 
 // clientRunner runs the client with the terminal of this command. Ctrl-C
 // and Ctrl-\ are the client's while it runs: this process lets them pass
-// instead of dying under it.
+// instead of dying under it, and so does a TERM or a HUP sent to it alone,
+// so the run's folder, with the password, is removed when the client ends.
 type clientRunner func(path string, args, env []string) error
 
 func runClient(path string, args, env []string) error {
@@ -367,7 +537,7 @@ func runClient(path string, args, env []string) error {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// Caught, not ignored: an ignored signal stays ignored in the client.
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGQUIT)
+	signal.Notify(sig, os.Interrupt, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sig)
 	return cmd.Run()
 }
@@ -379,14 +549,23 @@ type portConnectDeps struct {
 	run       clientRunner
 	stdoutTTY func() bool
 	environ   func() []string
+	// fromEnvFile: cli.FromEnvFile.
+	fromEnvFile func(string) bool
+	// tempDir is where the run's folder is made.
+	tempDir func() string
+	// stderr is where a note that does not stop the run goes.
+	stderr io.Writer
 }
 
 func defaultPortConnectDeps() portConnectDeps {
 	return portConnectDeps{
 		clients:   defaultClientFinder(),
 		run:       runClient,
-		stdoutTTY: func() bool { return term.IsTerminal(int(os.Stdout.Fd())) },
-		environ:   os.Environ,
+		stdoutTTY:   func() bool { return term.IsTerminal(int(os.Stdout.Fd())) },
+		environ:     os.Environ,
+		fromEnvFile: cli.FromEnvFile,
+		tempDir:     runTempDir,
+		stderr:      progWriter{os.Stderr},
 	}
 }
 
@@ -424,7 +603,7 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 		if deps.stdoutTTY() {
 			return errors.New("--print-option-file prints the MySQL port's password: send it to a file or a program, not to the screen")
 		}
-		f, err := readPortSetting(p.SettingsFile)
+		f, err := readPortSetting(p.SettingsFile, c.accessFile)
 		if err != nil {
 			return err
 		}
@@ -435,7 +614,11 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 		_, err = io.WriteString(out, text)
 		return err
 	}
-	cnf, err := syncPortClientFile(p.SettingsFile)
+	f, err := readPortSetting(p.SettingsFile, c.accessFile)
+	if err != nil {
+		return err
+	}
+	text, err := portClientOptions(f, "")
 	if err != nil {
 		return err
 	}
@@ -443,11 +626,27 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	if err != nil {
 		return err
 	}
+	// The file the client reads is this run's, in a new folder of this
+	// account's (0700), and goes with it.
+	dir, err := os.MkdirTemp(deps.tempDir(), "dbtrail-port-")
+	if err != nil {
+		return fmt.Errorf("make a folder for the MySQL port's option file: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	cnf := filepath.Join(dir, "port.cnf")
+	if err := writePrivateFile(cnf, text); err != nil {
+		return err
+	}
+	// The kept file follows the setting too; a failure there does not stop
+	// this run.
+	if _, err := keepPortClientText(text); err != nil {
+		fmt.Fprintf(deps.stderr, "The option file for later use was not kept: %v\n", err)
+	}
 	// --defaults-file must come first, and reads that file alone: with
 	// --defaults-extra-file, root's own ~/.my.cnf would be read after it and
 	// its password would win.
 	args := append([]string{"--defaults-file=" + cnf, "--user=" + user}, extra...)
-	env := append(deps.environ(), "MYSQL_TEST_LOGIN_FILE="+filepath.Join(filepath.Dir(cnf), noLoginPathFile))
+	env := append(clientEnv(deps.environ(), deps.fromEnvFile), "MYSQL_TEST_LOGIN_FILE="+filepath.Join(dir, noLoginPathFile))
 	if err := deps.run(client, args, env); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
@@ -476,12 +675,16 @@ What follows the server goes to the client as it is: a database name, -e,
 Docker. With Docker, the dbtrail command beside docker-compose.yml runs the
 client of the machine Docker runs on.
 
-The password is the port's own, read from the port's saved setting and kept
-in console-mysql-port.cnf beside it, a client option file only its owner can
-read. The file is written again from the setting each time this command runs,
-so a password replaced in the web interface needs nothing more. To connect
-from another machine, use the mysql line of bintrail-console port status and
-the port's password.`,
+The password is the port's own, read from the port's saved setting each time:
+a password replaced in the web interface needs nothing more. The client reads
+it from an option file made for the run, in a folder only this account can
+open, removed when the client ends. A copy is kept in ~/.config/dbtrail/port.cnf
+(the home folder of root, under sudo) for a client run by hand:
+
+  mysql --defaults-file=/root/.config/dbtrail/port.cnf -u shop
+
+To connect from another machine, use the mysql line of
+bintrail-console port status and the port's password.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return errors.New("name a server: port connect <server>, or <server>@copy for the copy alone")

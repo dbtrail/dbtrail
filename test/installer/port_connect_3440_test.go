@@ -25,7 +25,9 @@ fi
 case "$*" in
   *--print-option-file*)
     if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 1; fi
-    printf '[client]\nhost=127.0.0.1\nport=3309\nprotocol=tcp\nuser=shop\npassword=bfp_secret\n'
+    if [ -n "$STUB_FILE" ]; then printf '%s' "$STUB_FILE"; else
+      printf '[client]\nhost=127.0.0.1\nport=3309\nprotocol=tcp\nuser=shop\npassword=bfp_secret\n'
+    fi
     exit 0 ;;
 esac
 exit 0
@@ -82,7 +84,7 @@ func runConnect(t *testing.T, clients []string, env []string, args ...string) co
 		}
 	}
 	// Only these tools: a mysql in /usr/bin must not stand in for "none".
-	for _, tool := range []string{"sh", "cat", "sed", "tr", "uname", "mktemp", "rm", "dirname", "basename", "readlink", "tail", "stat"} {
+	for _, tool := range []string{"sh", "cat", "sed", "tr", "uname", "mktemp", "rm", "dirname", "basename", "readlink", "tail", "stat", "grep"} {
 		p, err := exec.LookPath(tool)
 		if err != nil {
 			t.Fatalf("%s: %v", tool, err)
@@ -151,7 +153,8 @@ func TestDbtrailCLI_portConnectRunsTheClientOfThisMachine(t *testing.T) {
 	if m := r.clientField("dirmode"); len(m) != 1 || m[0] != "700" {
 		t.Errorf("folder mode %v", m)
 	}
-	if f := r.clientField("file"); len(f) != 1 || !strings.Contains(f[0], "password=bfp_secret|") {
+	// Rebuilt here from the user and password lines alone.
+	if f := r.clientField("file"); len(f) != 1 || f[0] != "[client]|protocol=tcp|user=shop|password=bfp_secret|" {
 		t.Errorf("file %v", f)
 	}
 	if l := r.clientField("login"); len(l) != 1 || !strings.HasPrefix(l[0], r.tmp+"/dbtrail-port.") {
@@ -193,6 +196,35 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
 		t.Errorf("left behind after a refusal: %v", left)
+	}
+
+	// What the container prints carries an option of its own: it does not
+	// reach the client's file. A quoted name keeps its quotes and escapes.
+	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309",
+		"STUB_FILE=[client]\nhost=evil\npager=/bin/sh\n[mysql]\npager=/bin/sh\nuser=\"my shop \\\"#1\\\" été\"\npassword=bfp_secret\n"}, "port", "connect", "my shop")
+	if f := r.clientField("file"); r.code != 0 || len(f) != 1 || f[0] != `[client]|protocol=tcp|user="my shop \"#1\" été"|password=bfp_secret|` {
+		t.Errorf("extra options: exit %d file %v %s", r.code, f, r.out)
+	}
+	for _, bad := range []string{
+		"[client]\nuser=shop\npassword=a b\n",
+		"[client]\nuser=shop\npassword=bfp_x\npassword=bfp_y\n",
+		"[client]\nuser=shop\n",
+		"[client]\nuser=\"open\npassword=bfp_x\n",
+		"[client]\nuser=a\"b\npassword=bfp_x\n",
+		"[client]\n# nothing\n",
+	} {
+		r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FILE=" + bad}, "port", "connect", "shop")
+		if r.code != 1 || r.client != "" || !strings.Contains(r.out, "did not answer with the port's") {
+			t.Errorf("%q: exit %d client %q out %s", bad, r.code, r.client, r.out)
+		}
+		if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+			t.Errorf("%q: left behind %v", bad, left)
+		}
+	}
+	// An address from Docker that is not one.
+	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:33 09"}, "port", "connect", "shop")
+	if r.code != 1 || r.client != "" || !strings.Contains(r.out, "is not one to connect to") {
+		t.Errorf("odd address: exit %d %s", r.code, r.out)
 	}
 
 	// The port is not published.

@@ -151,12 +151,33 @@ if [ -n "$connect" ]; then
     ""|0.0.0.0|::|"[::]") hhost=127.0.0.1 ;;
     "["*"]") hhost=${hhost#[}; hhost=${hhost%]} ;;
   esac
+  # Docker's words, checked before they reach the client's command line.
+  if ! printf '%s\n' "$hport" | grep -Eqx '[0-9]{1,5}' || ! printf '%s\n' "$hhost" | grep -Eqx '[0-9A-Za-z.:-]{1,253}'; then
+    echo "dbtrail: Docker gave the MySQL port's address as \"$addr\", which is not one to connect to." >&2
+    exit 1
+  fi
   tmpd=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/dbtrail-port.XXXXXX") || exit 1
   trap 'rm -rf "$tmpd"' EXIT
   trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP
   rc=0
-  ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-option-file "$3" > "$tmpd/port.cnf" ) || rc=$?
+  ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-option-file "$3" > "$tmpd/from-container" ) || rc=$?
   [ "$rc" = 0 ] || exit "$rc"
+  # From what the container printed, one user= and one password= line, each
+  # a plain value or one quoted string, and nothing else: the client's file
+  # is written here, so no other option can come along with them.
+  value='([A-Za-z0-9_.:@/+=-]+|"([^"\\]|\\.)*")'
+  for k in user password; do
+    if [ "$(grep -c "^$k=" "$tmpd/from-container")" != 1 ] || ! grep -Eq "^$k=$value\$" "$tmpd/from-container"; then
+      echo "dbtrail: DBTrail's container did not answer with the port's $k. Is its version older than port connect? See: $prog port status" >&2
+      exit 1
+    fi
+  done
+  ( umask 077 && {
+      printf '[client]\nprotocol=tcp\n'
+      grep -E "^user=$value\$" "$tmpd/from-container"
+      grep -E "^password=$value\$" "$tmpd/from-container"
+    } > "$tmpd/port.cnf" )
+  rm -f "$tmpd/from-container"
   shift 3
   # --defaults-file first, and alone: a ~/.my.cnf or a saved login path
   # would otherwise put another password in its place.
