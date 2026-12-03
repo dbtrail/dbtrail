@@ -383,11 +383,37 @@ func (c *ctlClient) local() bool {
 	return c.accessFile != "" || onThisMachine(c.base)
 }
 
-// portSaved is what saving the option file came to, for the text of the
-// command that made or kept the password. Both empty: it was not tried.
+// portSaved is what reading the password back came to, for the text of the
+// command that made or kept it. Zero: it was not tried.
 type portSaved struct {
-	path string
-	err  error
+	// ok: the password was read back here, so port connect works.
+	ok bool
+	// err is why it was not.
+	err error
+	// path is the copy kept for a client run by hand; keepErr why there is
+	// none. Neither in DBTrail's container, where a copy would be out of
+	// reach of the machine Docker runs on.
+	path    string
+	keepErr error
+}
+
+// copyNote is what to say of the kept copy, after "port connect reads it
+// by itself.".
+func (s portSaved) copyNote() string {
+	switch {
+	case s.path != "":
+		return " A copy for a client run by hand is in " + s.path + "."
+	case s.keepErr != nil:
+		return fmt.Sprintf(" No copy was kept for a client run by hand: %v.", strings.TrimRight(s.keepErr.Error(), "."))
+	}
+	return ""
+}
+
+// inContainer reports whether this runs in a container (Docker writes
+// /.dockerenv); a variable so tests choose.
+var inContainer = func() bool {
+	_, err := os.Stat("/.dockerenv")
+	return err == nil
 }
 
 // savePortClientFile writes the option file after a command that changed or
@@ -397,8 +423,19 @@ func savePortClientFile(c *ctlClient, p *ctlPort) portSaved {
 	if p == nil || p.SettingsFile == "" || c.accessFile == "" {
 		return portSaved{}
 	}
-	path, err := keepPortClientFile(p.SettingsFile, c.accessFile)
-	return portSaved{path: path, err: err}
+	f, err := readPortSetting(p.SettingsFile, c.accessFile)
+	if err != nil {
+		return portSaved{err: err}
+	}
+	text, err := portClientOptions(f, "")
+	if err != nil {
+		return portSaved{err: err}
+	}
+	if inContainer() {
+		return portSaved{ok: true}
+	}
+	path, err := keepPortClientText(text)
+	return portSaved{ok: true, path: path, keepErr: err}
 }
 
 // sudoPrefix is "sudo " when this command runs through sudo: the line it
@@ -516,14 +553,16 @@ func (f clientFinder) find() (string, error) {
 	if st, err := f.stat(historyStoreClient); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
 		return historyStoreClient, nil
 	}
+	if _, err := f.stat("/.dockerenv"); err == nil {
+		// Installing a client in here is not the way: the next container
+		// would not have it.
+		return "", errors.New("port connect ran inside DBTrail's container, which has no mysql client. With Docker, the dbtrail command beside docker-compose.yml runs the client of the machine Docker runs on; the one that ran this is older than port connect. Run install.sh again to replace it, then install a mysql or mariadb client on this machine if it has none")
+	}
 	msg := "no mysql or mariadb client is installed on this machine, and port connect runs one."
 	if pkg := clientPackage(f.osID()); pkg != "" {
 		msg += " Install one:\n\n  " + pkg
 	} else {
 		msg += " Install the mysql or mariadb client package of this system."
-	}
-	if _, err := f.stat("/.dockerenv"); err == nil {
-		msg += "\n\nThis is DBTrail's container, which has no client. With Docker, the dbtrail command beside docker-compose.yml runs the client of the machine Docker runs on; one older than this command runs it here instead. Run install.sh again to replace it."
 	}
 	return "", errors.New(msg)
 }
@@ -675,8 +714,10 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	}
 	// The kept file follows the setting too; a failure there does not stop
 	// this run.
-	if _, err := keepPortClientText(text); err != nil {
-		fmt.Fprintf(deps.stderr, "The option file for later use was not kept: %v\n", err)
+	if !inContainer() {
+		if _, err := keepPortClientText(text); err != nil {
+			fmt.Fprintf(deps.stderr, "The option file for later use was not kept: %v\n", err)
+		}
 	}
 	// --defaults-file must come first, and reads that file alone: with
 	// --defaults-extra-file, root's own ~/.my.cnf would be read after it and

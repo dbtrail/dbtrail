@@ -49,9 +49,10 @@ func newPortFixture(t *testing.T) portFixture {
 	if err := os.WriteFile(f.access, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	prev := portClientDir
+	prev, prevC := portClientDir, inContainer
 	portClientDir = func() (string, error) { return f.keepDir, nil }
-	t.Cleanup(func() { portClientDir = prev })
+	inContainer = func() bool { return false }
+	t.Cleanup(func() { portClientDir, inContainer = prev, prevC })
 	return f
 }
 
@@ -656,7 +657,7 @@ func TestPortConnectNoClient3440(t *testing.T) {
 		{"amzn", false, "sudo dnf install mariadb105"},
 		{"rocky", false, "sudo dnf install mysql"},
 		{"arch", false, "the mysql or mariadb client package of this system"},
-		{"debian", true, "Run install.sh again"},
+		{"debian", true, "ran inside DBTrail's container"},
 	} {
 		var f fakeClient
 		err := runPortConnect(context.Background(), c, "shop", nil, false, io.Discard, f.deps(nil, tc.osID, tc.docker, tmp))
@@ -665,6 +666,9 @@ func TestPortConnectNoClient3440(t *testing.T) {
 		}
 		if !tc.docker && strings.Contains(err.Error(), "container") {
 			t.Errorf("%s: talks of a container outside one: %v", tc.osID, err)
+		}
+		if tc.docker && (strings.Contains(err.Error(), "apt-get") || !strings.Contains(err.Error(), "Run install.sh again")) {
+			t.Errorf("in the container: %v", err)
 		}
 	}
 	if left, _ := os.ReadDir(tmp); len(left) != 0 {
@@ -878,7 +882,7 @@ func TestServerAddSavesThePassword3440(t *testing.T) {
 		"From another machine, the user is the server's name:",
 		"mysql -h 127.0.0.1 -P 3309 -u shop -p",
 		"Password: "+pw3440,
-		"It is shown only now. port connect reads it by itself, and a copy for a client run by hand is in "+fx.kept()+".")
+		"It is shown only now. port connect reads it by itself. A copy for a client run by hand is in "+fx.kept()+".")
 	if st, err := os.Stat(fx.kept()); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("kept file: %v %v", st, err)
 	}
@@ -909,6 +913,25 @@ func TestServerAddSavesThePassword3440(t *testing.T) {
 	if strings.Contains(out.String(), "port connect shop") {
 		t.Errorf("offers port connect without a readable password:\n%s", out.String())
 	}
+
+	// In DBTrail's container (the Docker install): port connect, and no copy
+	// promised in a folder the machine Docker runs on cannot see.
+	inContainer = func() bool { return true }
+	d.on("POST /api/servers/check", 200, map[string]any{"ok": true, "name": "shop", "doctor": passReport(),
+		"port": map[string]any{"enabled": true, "turned_on": true, "routing_on": true, "host": "127.0.0.1", "port": "3309", "password": pw3440, "settings_file": fx.setting}})
+	os.RemoveAll(fx.keepDir)
+	out.Reset()
+	if err := runServerAdd(context.Background(), c, addInput{Host: "db1", Port: "3306", User: "u", Password: "p"}, false, &out); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("server add in the container:\n%s", out.String())
+	inOrderText(t, out.String(), "bintrail-console port connect shop", "mysql -h 127.0.0.1 -P 3309 -u shop -p", "Password: "+pw3440+"\nIt is shown only now. port connect reads it by itself.\n")
+	if strings.Contains(out.String(), "copy for a client") {
+		t.Errorf("promises a copy in the container:\n%s", out.String())
+	}
+	if _, err := os.Stat(fx.keepDir); err == nil {
+		t.Error("kept a copy in the container")
+	}
 }
 
 func TestPortNewPasswordSavesIt3440(t *testing.T) {
@@ -923,7 +946,7 @@ func TestPortNewPasswordSavesIt3440(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("port new-password printed:\n%s", out.String())
-	inOrderText(t, out.String(), "New password (shown only now, keep it): "+pwNew3440, "port connect reads it by itself, and a copy for a client run by hand is in "+fx.kept()+". Connect with no password to type:", "bintrail-console port connect <server name>")
+	inOrderText(t, out.String(), "New password (shown only now, keep it): "+pwNew3440, "port connect reads it by itself. A copy for a client run by hand is in "+fx.kept()+". Connect with no password to type:", "bintrail-console port connect <server name>")
 	if data, _ := os.ReadFile(fx.kept()); !strings.Contains(string(data), "password="+pwNew3440+"\n") {
 		t.Errorf("file:\n%s", data)
 	}

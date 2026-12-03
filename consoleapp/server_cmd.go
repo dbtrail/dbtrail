@@ -1141,19 +1141,19 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if !p.RoutingOn {
 			routing = "off, as it was saved"
 		}
-		if saved.path != "" {
+		if saved.ok {
 			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, portConnectLine(user), p.where(), user)
 		} else {
 			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. The user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, p.where(), user)
 		}
-		if p.Password != "" && saved.path != "" {
-			fmt.Fprintf(out, "Password: %s\nIt is shown only now. port connect reads it by itself, and a copy for a client run by hand is in %s.\n", p.Password, saved.path)
+		if p.Password != "" && saved.ok {
+			fmt.Fprintf(out, "Password: %s\nIt is shown only now. port connect reads it by itself.%s\n", p.Password, saved.copyNote())
 		} else if p.Password != "" {
 			fmt.Fprintf(out, "Password (shown only now, keep it): %s\n", p.Password)
-		} else if p.HasPassword && saved.path != "" {
+		} else if p.HasPassword && saved.ok {
 			// Made before the server was added, and kept: not shown, and
 			// port connect has it all the same.
-			fmt.Fprintf(out, "Its password is the one made before this server was added. port connect reads it by itself, and a copy for a client run by hand is in %s.\n", saved.path)
+			fmt.Fprintf(out, "Its password is the one made before this server was added. port connect reads it by itself.%s\n", saved.copyNote())
 		} else if p.HasPassword {
 			// A password was made before the server was added, and it was
 			// kept: there is none to show, and none is missing.
@@ -1175,7 +1175,7 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if p.RoutingOn {
 			routing = "on"
 		}
-		if saved.path != "" {
+		if saved.ok {
 			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name and the password is the one the port already has:\n\n  mysql -h %s -u %s -p\n", routing, portConnectLine(user), p.where(), user)
 		} else {
 			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has:\n\n  mysql -h %s -u %s -p\n", routing, p.where(), user)

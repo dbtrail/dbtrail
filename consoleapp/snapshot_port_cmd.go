@@ -673,10 +673,10 @@ func printPortSaved(out io.Writer, s portSaved, line string) {
 	switch {
 	case s.err != nil:
 		fmt.Fprintf(out, "It could not be read back for port connect: %v\n", s.err)
-	case s.path != "" && line != "":
-		fmt.Fprintf(out, "port connect reads it by itself, and a copy for a client run by hand is in %s. Connect with no password to type:\n\n  %s\n", s.path, line)
-	case s.path != "":
-		fmt.Fprintf(out, "port connect reads it by itself, and a copy for a client run by hand is in %s.\n", s.path)
+	case s.ok && line != "":
+		fmt.Fprintf(out, "port connect reads it by itself.%s Connect with no password to type:\n\n  %s\n", s.copyNote(), line)
+	case s.ok:
+		fmt.Fprintf(out, "port connect reads it by itself.%s\n", s.copyNote())
 	}
 }
 
