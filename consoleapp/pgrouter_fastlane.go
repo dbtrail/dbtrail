@@ -66,6 +66,9 @@ type pgCopyLanes struct {
 	// refusedWait and refusedFull count the long statements refused here
 	// since the router started: their wait ran out, or the line was full.
 	refusedWait, refusedFull uint64
+	// memory, when set, is where a long statement waits for memory once it has
+	// its place (pgmemorygate_3446.go). Its lock is never taken under mu.
+	memory *pgMemoryGate
 }
 
 // pgLaneRecheck is pgCopyLanes.recheck in the router.
@@ -235,13 +238,20 @@ func (l *pgCopyLanes) grantLocked() {
 }
 
 // run runs f in its lane: a long statement first takes its place, given back
-// when f returns.
+// when f returns, and then waits for memory. Neither wait holds a worker or a lock.
 func (l *pgCopyLanes) run(ctx context.Context, opts pgshim.RunOptions, f func(context.Context) (sqlsandbox.Result, error)) (sqlsandbox.Result, error) {
 	release, err := l.enter(ctx, opts)
 	if err != nil {
 		return sqlsandbox.Result{}, err
 	}
 	defer release()
+	if l != nil {
+		in, err := l.memory.enter(ctx, opts)
+		if err != nil {
+			return sqlsandbox.Result{}, err
+		}
+		defer in()
+	}
 	return f(ctx)
 }
 

@@ -111,6 +111,7 @@ var reasonMeans = map[string]string{
 	ReasonSourceUnreachable: "the source could not be asked for the statement's plan, so the copy answered as it does without one",
 	ReasonCaptureStateStale: "capture has not saved its state for longer than its bound while the source wrote past the last position it saved, so its record of the changes it dropped is not current and any table of the copy may be missing changes",
 	ReasonJoinTooBig:        "the copy's plan of the statement has a join estimated far larger than its inputs, in the copy's join order and in the order written, so it was not run there",
+	ReasonCopyNoMemory:      "the machine had no memory available to run the statement on the copy beside the reports already running there, and none came free in the few seconds it waited, so the source answered it",
 
 	ReasonCopyRefusedAfterWrittenOrder: "the copy ran out of memory for the statement in its own join order, and again when it ran the statement with its joins in the order written; or, for a statement shape the port remembered as needing the order written, in that order, after which the shape is forgotten",
 }

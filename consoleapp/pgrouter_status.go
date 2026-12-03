@@ -60,6 +60,9 @@ type pgRouterStatusDoc struct {
 	// (pgrouter_fastlane.go): how many workers are kept for them, and the
 	// long statements that run and wait. Absent when the router keeps none.
 	CopyLanes *pgCopyLanesDoc `json:"copy_lanes,omitempty"`
+	// CopyMemory is the reports that wait for memory (pgmemorygate_3446.go).
+	// Absent when none does (BINTRAIL_PG_ROUTER_MEMORY_WAIT is off).
+	CopyMemory *pgMemoryGateDoc `json:"copy_memory,omitempty"`
 	// Memory says whether the statements on the copy, the tails, the
 	// results held for clients and the index MySQL on this machine fit its
 	// memory (#3296). Absent when nothing set it (a test).
@@ -581,6 +584,7 @@ func (r *pgRouteStats) doc(listen string) pgRouterStatusDoc {
 	if r.lanes != nil {
 		n := r.lanes.numbers()
 		d.CopyLanes = &n
+		d.CopyMemory = r.lanes.memory.doc()
 	}
 	// The last minute's reading (pgMemoryWatch.follow): no index is asked here.
 	d.Memory = r.memory.doc()

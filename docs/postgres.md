@@ -1795,6 +1795,7 @@ only), each worker competes as a group of its own and the step has no effect.
 | `--max-connections` | `BINTRAIL_PG_ROUTER_MAX_CONNECTIONS` | 256 | Clients connected at once (1 to 1024). One more is refused with an error |
 | `--max-source-connections` | `BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS` | 16 | Connections to the servers' own PostgreSQL held at once, every server together (1 to 1024). A client holds one while a statement the source answers, its plan, or its transaction block runs there; past the limit the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused (`53300`) |
 | `--max-wait` | `BINTRAIL_PG_ROUTER_MAX_WAIT` | none | How long a statement waits for its turn before it is refused (`53000`, `copy_wait_timeout`; it is not sent to the source) |
+| none | `BINTRAIL_PG_ROUTER_MEMORY_WAIT` | `5s` | How long a report waits for memory when another runs on the copy, up to `1m`; past it the source answers it (`copy_no_memory`). `off`: none waits ([how](#a-report-without-memory-to-run)) |
 | `--sql-port-max-rows` | `BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS` | 200,000 | Most rows one statement returns; a result with more is refused with `54000`, not cut |
 | `--token` | `BINTRAIL_CONSOLE_TOKEN` | none | The access token, one more password. It does not open the port |
 | `--servers-file` | `BINTRAIL_CONSOLE_SERVERS` | `~/.config/bintrail/console-servers.yaml` | The servers file the web interface manages. Read, never written |
@@ -2503,6 +2504,9 @@ The source answers a cheap statement for:
   source would send it whole, past the caps. A column of a
   `numeric` declared without precision, which the copy writes with 18
   decimals, is sent to the source too.
+- **A report the machine has no memory for** (`copy_no_memory`): it waits up
+  to 5 seconds first ([how](#a-report-without-memory-to-run)). A busy copy is
+  another thing:
 - **Not a copy that is busy.** A statement headed for the copy that finds
   every worker of the copy taking a statement, and the line for one full or
   its wait over (`--max-wait`), is refused with `53000` and a message that
@@ -3134,6 +3138,53 @@ answered by the source; after the first such refusal, the next statements of
 that connection do not wait their turn among the reports to be refused, until
 the copy answers one.
 
+#### A report without memory to run
+
+How many reports run on the copy at once (`--workers`) says nothing of what
+the history store, the snapshot update and the recent changes hold at the
+moment. So before a report starts beside another, the router looks at what
+the machine has available. Every report running on the copy, and the new one,
+is charged all it may take (the SQL memory and 256 MiB), what the workers
+already hold is counted as theirs, and 512 MiB is left over. When they all
+fit, it starts. When they do not, it waits up to 5 seconds for room, in the
+order reports came, and then **your PostgreSQL answers it**, counted as
+`copy_no_memory` in `/status`. The client gets its answer either way.
+
+- **One report always runs**: with none running, the next starts whatever
+  memory there is, so a small machine goes on answering from the copy. What
+  changes there is the second report at once: before, it ran too.
+- **Short statements do not wait**
+  ([which are short](#the-copys-worker-for-short-statements)); their memory
+  counts. Neither do a Describe, the port's own checks, or a statement that
+  reads no table.
+- **A statement that cannot go to your PostgreSQL** (no forwarding user, a
+  server that hides tables or columns, the capture account's check, a source
+  that cannot be reached) waits the same time and then runs on the copy.
+- **Waiting for a worker is still another thing**: a busy copy refuses with
+  `53000` and sends nothing to the source.
+- A client that cancels or leaves while it waits gives back its turn at once.
+  Nothing of the copy is held while it waits, and the
+  wait does not run on the statement's own time cap.
+- What the machine has is `MemAvailable`, or what is left under a memory
+  ceiling of the service (a container's limit, `MemoryMax=`) when that is
+  less, page cache not counted as used. Where it cannot be read (not Linux) a
+  report starts as it always did, and the log says so once.
+- It sees what another router on the machine holds, not what it is about to
+  take: two that start a report at the same instant can be one report over.
+  Nor does it see memory taken after a report started.
+
+`BINTRAIL_PG_ROUTER_MEMORY_WAIT` (`pg-router-memory-wait` in the option file)
+changes the wait, up to `1m`; `off` starts reports whatever memory there is.
+The MySQL router does not do any of this.
+
+`/status` says it in `copy_memory`: `wait_ms`, `statement_bytes` and
+`reserve_bytes` (the charge and what is left over), `running_now` and
+`waiting_now`, and since the router started: `admitted` (let in), `waited`
+(found no room on arriving, whatever they ended as), `no_memory` (handed to
+their source), `ran_without_source` (no source to go to, so they ran) and
+`memory_unreadable` (times the memory could not be read). Absent when it is
+off.
+
 #### Whether its memory fits the machine
 
 The router's statements on the copy, the recent changes it keeps for fresh
@@ -3141,7 +3192,9 @@ mode, and the index MySQL's buffer pool are each sized on their own, and on a
 machine they share they can together pass what it has. The router adds them
 up when it starts and once a minute after, and says the sum in its start-up
 lines and in `/status` as `memory` (which shows the last minute's reading).
-It changes nothing and never refuses to start.
+That sum changes nothing and never refuses to start; what a report does when
+the machine is short of memory at the moment is
+[below](#a-report-without-memory-to-run).
 
 What it adds up is each part's ceiling, not what it uses now:
 
@@ -3165,8 +3218,8 @@ What it adds up is each part's ceiling, not what it uses now:
 
 With no ceiling of its own the router shares the machine with capture and the
 index MySQL, and the sum is compared with the machine's memory. Past it, under
-heavy reports, the machine swaps and the kernel stops processes for memory,
-and it can stop the index MySQL. The router then warns, in its start-up lines
+heavy reports, the machine can swap and the kernel can stop processes for memory,
+the index MySQL among them. The router then warns, in its start-up lines
 and in its log (once each time it goes over), with what fits: fewer
 `PG_ROUTER_WORKERS` at the same SQL memory, or, when not even one fits, one
 worker and the SQL memory that fits it. With a ceiling of its own
@@ -3270,6 +3323,7 @@ The reasons, with the MySQL port's names where they mean the same:
 | source | `capture_state_stale` | capture has not saved its state for more than a minute while the source wrote past the last position it saved, so its record of the changes it dropped is not current and any table of the copy may miss changes, heavy statements included. Where the statement cannot go to the source (a server that hides tables, `source_unreachable`, `capture_gate`, `SUMMARIZE`) the copy answers it with a notice (see [When capture stops saving its state](#when-capture-stops-saving-its-state)) |
 | source | `copy_shape_differs` | a table whose columns on the source are not the ones its snapshot recorded (an `ALTER TABLE` since, which PostgreSQL does not announce to capture), heavy statements included. On a server that hides tables or columns the statement is refused instead, and counted as `refused` under this reason |
 | source | `join_too_big` | the copy's plan of it has a join estimated far larger than its inputs (from the source's `n_distinct`), in the copy's own join order and in the order written: the copy did not run it |
+| source | `copy_no_memory` | the machine had no memory available to run it on the copy beside the reports running there, and none came free in the 5 seconds it waited ([how](#a-report-without-memory-to-run)). Its next run is tried on the copy again |
 | refused | `read_only` | not a read |
 | refused | `copy_queue_full` | for the copy, whose workers were all taken and the line for one full: refused with `53000`, not sent to the source; run it again |
 | refused | `copy_wait_timeout` | for the copy, it waited for a worker as long as `--max-wait` lets it: refused with `53000`, not sent to the source; run it again |

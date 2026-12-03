@@ -599,6 +599,7 @@ type costLogin struct {
 	// fastLane records RunOptions.FastLane of each statement the copy was
 	// given (fastlane.go).
 	fastLane []bool
+	memoryWait [][2]bool
 	// keep, when set, is the port's pool of connections kept idle between
 	// statements (Forward.Park).
 	keep *keptSources
@@ -694,6 +695,7 @@ func (l *costLogin) run(_ context.Context, st string, opts RunOptions) (sqlsandb
 	l.needTails = append(l.needTails, opts.NeedTails)
 	l.noOlderTails = append(l.noOlderTails, opts.NoOlderTails)
 	l.fastLane = append(l.fastLane, opts.FastLane)
+	l.memoryWait = append(l.memoryWait, [2]bool{opts.MemoryWait, opts.MemoryToSource})
 	l.joinRun = append(l.joinRun, joinRun{st, opts.JoinNDV, opts.KeepJoinOrder})
 	l.mu.Unlock()
 	if opts.NeedTails && l.tailsPending.Load() {
