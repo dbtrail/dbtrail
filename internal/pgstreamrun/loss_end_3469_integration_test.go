@@ -387,7 +387,8 @@ func TestIntegrationPGSlotCreatedLate_3469(t *testing.T) {
 		defer pgstreamrun.SetMaxTxnRowsForTest(100)()
 		r := newResumeRig(t, "late5", 50)
 		r.cutFirst(1000, 600)
-		if _, err := r.index.Exec("UPDATE stream_state SET pg_slot_from_lsn = NULL"); err != nil {
+		// An older loss is on record: it is not this one.
+		if _, err := r.index.Exec("UPDATE stream_state SET pg_slot_from_lsn = NULL, gap_lost_at = UTC_TIMESTAMP() - INTERVAL 1 HOUR, gap_lost_from = UTC_TIMESTAMP() - INTERVAL 1 HOUR"); err != nil {
 			t.Fatal(err)
 		}
 		r.dropSlot()
@@ -395,9 +396,12 @@ func TestIntegrationPGSlotCreatedLate_3469(t *testing.T) {
 		from := r.handSlot()
 		stop := r.start()
 		r.waitAttached(from)
-		r.noLoss("before the snapshot's call")
+		before := r.loss()
 		r.recordCreated(from)
 		stop()
+		if r.loss() == before {
+			t.Error("the snapshot's call recorded nothing")
+		}
 		r.covered(lost)
 	})
 	// Nothing in the history and no position: where the slot stood is the only
