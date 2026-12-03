@@ -341,9 +341,9 @@ func Build(parent context.Context, sourceDSN, indexDSN, schemasCSV string, index
 	if c, ok := checkMariaDBVersion(version); ok {
 		report.add(c)
 	}
-	report.add(rdsBinlogFix(ctx, sourceDB, sourceDSN, checkLogBin(ctx, sourceDB)))
-	report.add(rdsBinlogFix(ctx, sourceDB, sourceDSN, checkBinlogFormat(ctx, sourceDB)))
-	report.add(rdsBinlogFix(ctx, sourceDB, sourceDSN, checkBinlogRowImage(ctx, sourceDB)))
+	for _, check := range []func(context.Context, *sql.DB) CheckResult{checkLogBin, checkBinlogFormat, checkBinlogRowImage} {
+		report.add(rdsBinlogFix(ctx, sourceDB, sourceDSN, check(ctx, sourceDB)))
+	}
 	report.add(checkBinlogRetention(ctx, sourceDB))
 	report.add(checkSyncBinlog(ctx, sourceDB))
 	report.add(checkStatementCapture(ctx, sourceDB))

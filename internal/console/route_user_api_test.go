@@ -226,15 +226,20 @@ func TestRouteUserPutTriesTheLogin(t *testing.T) {
 		t.Fatalf("tried with %q %+v, want the source's address and TLS", p.dsns, p.ssl)
 	}
 
-	// Again, once it is fixed. What the page said of the refused login is over.
+	// Again, once it is fixed.
 	p.err = nil
-	srv.routing.setAccountRefused(id, "access denied")
 	if code, b = put(good); code != 200 || strings.Contains(b, "route_not_tried") {
 		t.Fatalf("the retry: %d %s", code, b)
 	}
 	saved := entryOf(t, srv, id).RouteDSN
 	if saved != p.dsns[1] {
 		t.Errorf("saved %q, tried %q", saved, p.dsns[1])
+	}
+	// The same account again, fixed on the source: what the page said of its
+	// refused login is over.
+	srv.routing.setAccountRefused(id, "access denied")
+	if code, b = put(good); code != 200 {
+		t.Fatalf("the same account again: %d %s", code, b)
 	}
 	srv.routing.mu.Lock()
 	refused := srv.routing.accountRefused[id]
