@@ -75,6 +75,8 @@ HS_RUN=$R/run/dbtrail-history
 HS_USER=dbtrail-history
 HS_UNIT=$R/etc/systemd/system/dbtrail-history.service
 DROPIN=$R/etc/systemd/system/bintrail-console.service.d/history-store.conf
+# The Go memory limit of each service, a drop-in of its own (go_memory).
+GOMEM_CONF=go-memory.conf
 LOG=$R/var/log/dbtrail-install.log
 
 # ── words ───────────────────────────────────────────────────────────────
@@ -144,6 +146,17 @@ pool_setting() {
   else
     printf 'default'
   fi
+}
+
+# go_limit KB PART: the GOMEMLIMIT of a service given 1/PART of a machine of
+# KB kilobytes (MemTotal), in MiB and at least 512MiB; nothing for a memory
+# that is not a number. go_memory says why each part.
+go_limit() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#1}" -le 15 ] && [ "$1" -gt 0 ] || return 1
+  m=$(( $1 / 1024 / $2 ))
+  [ "$m" -lt 512 ] && m=512
+  printf '%sMiB' "$m"
 }
 
 # version_lt A B: version A is older than B.
@@ -421,6 +434,8 @@ main() {
 
   keep_mysql_config
 
+  go_memory
+
   # ── 7. start ──────────────────────────────────────────────────────────
   step "Starting DBTrail"
   logged systemctl daemon-reload || true
@@ -430,8 +445,13 @@ main() {
     # not start it again (its marker stays).
     logged systemctl disable --now bintrail-router.service || true
   fi
+  # The package started the PostgreSQL port before its limit was written:
+  # it starts again on it, if it runs.
+  case " $GOMEM_CHANGED " in
+    *" bintrail-pg-router "*) logged systemctl try-restart bintrail-pg-router.service || true ;;
+  esac
   logged systemctl enable bintrail-console.service || die "could not enable the bintrail-console service."
-  if [ -n "$DSN_CHANGED" ]; then
+  if [ -n "$DSN_CHANGED" ] || case " $GOMEM_CHANGED " in *" bintrail-console "*) true ;; *) false ;; esac; then
     logged systemctl restart bintrail-console.service || die "the bintrail-console service did not start: journalctl -u bintrail-console -n 50"
   else
     logged systemctl start bintrail-console.service || die "the bintrail-console service did not start: journalctl -u bintrail-console -n 50"
@@ -722,6 +742,59 @@ keep_mysql_config() {
     warn "a package changed another program's configuration on this machine; it was put back as it was (details in $LOG)."
   else
     warn "a package moved /etc/mysql/my.cnf to $now; it points at $MYCNF_BEFORE again, as before this installer ran."
+  fi
+}
+
+# go_memory gives the capture service and the PostgreSQL port a Go memory
+# limit each (GOMEMLIMIT, #3445), in a drop-in per service, since the two read
+# one settings file. Without one, Go lets a heap grow to twice what it holds
+# before it collects, as if each service had the machine alone: under a full
+# write load the port's Go heap was seen at 6.7 GB holding 3.3 GB live, and
+# the console's at 4.4 GB, on a 16 GB machine shared with the history store
+# and the SQL workers. The limit makes Go collect sooner as a service nears
+# it; it is not a ceiling, so a service whose live memory passes it keeps
+# running, collecting more often.
+#
+# The parts are of MemTotal: the port a quarter, above its recent changes'
+# budget (a fifth of the machine), which is most of what it holds live; the
+# console a fifth, above the live heap of a snapshot update measured on that
+# 16 GB machine (1.9 GB). At least 512 MiB each. GOGC stays at Go's default.
+# A GOMEMLIMIT line in the settings file overrides both (systemd reads that
+# file after Environment=). For a MySQL installation nothing is written, and a
+# drop-in an earlier run wrote is removed. GOMEM_CHANGED names the services
+# whose drop-in changed, to start again on it.
+go_memory() {
+  GOMEM_CHANGED=""
+  kb=$(awk '/^MemTotal:/ { print $2 }' "$R/proc/meminfo" 2>/dev/null) || kb=""
+  said=""
+  for s in bintrail-console:5 bintrail-pg-router:4; do
+    unit=${s%%:*}
+    f=$R/etc/systemd/system/$unit.service.d/$GOMEM_CONF
+    if [ "$FOR" != postgres ] || ! lim=$(go_limit "$kb" "${s##*:}"); then
+      if [ -e "$f" ]; then
+        rm -f "$f"
+        GOMEM_CHANGED="$GOMEM_CHANGED $unit"
+      fi
+      continue
+    fi
+    [ -d "$(dirname "$f")" ] || install -d -m 0755 "$(dirname "$f")"
+    {
+      say "# Written by install-server.sh from this machine's memory: the Go memory"
+      say "# limit of this service. A re-run writes it again; a GOMEMLIMIT line in"
+      say "# /etc/bintrail/bintrail-console.env overrides it."
+      say "[Service]"
+      say "Environment=GOMEMLIMIT=$lim"
+    } > "$f.new"
+    chmod 0644 "$f.new"
+    if ! cmp -s "$f.new" "$f" 2>/dev/null; then
+      GOMEM_CHANGED="$GOMEM_CHANGED $unit"
+    fi
+    mv "$f.new" "$f"
+    said="$said $lim"
+  done
+  if [ -n "$said" ]; then
+    set -- $said
+    note "Go memory limits: $1 for capture and the web interface, $2 for the PostgreSQL port"
   fi
 }
 

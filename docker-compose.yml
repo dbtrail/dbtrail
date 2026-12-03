@@ -475,6 +475,13 @@ services:
       # value that is not a fraction in (0, 1] is warned at startup and the
       # whole machine stands.
       BINTRAIL_MEMORY_SHARE: ${DAEMON_MEMORY_SHARE:-}
+      # The Go memory limit of this service (GOMEMLIMIT, #3445): Go then
+      # collects sooner as its heap nears it, instead of letting it grow to
+      # twice what it holds as if it had the machine alone. Not a ceiling: a
+      # service past it keeps running. install.sh writes DAEMON_GOMEMLIMIT
+      # into .env for a fresh install for PostgreSQL servers, a fifth of the
+      # memory Docker reports. Empty (the default) is no limit.
+      GOMEMLIMIT: ${DAEMON_GOMEMLIMIT:-}
       # The key index beside each table's file (#2496): a refresh resolves
       # its changed keys through it instead of scanning the file; on by
       # default, built where a file has none. KEY_INDEX=0 in .env turns it off.
@@ -945,6 +952,11 @@ services:
       # PG_ROUTER_MEMORY_SHARE in .env beside DAEMON_MEMORY_SHARE on a host
       # where the kernel stops DBTrail's processes for memory.
       BINTRAIL_MEMORY_SHARE: ${PG_ROUTER_MEMORY_SHARE:-}
+      # The Go memory limit of this service (GOMEMLIMIT, #3445), as for
+      # `bintrail` above: install.sh writes PG_ROUTER_GOMEMLIMIT into .env for
+      # a fresh install for PostgreSQL servers, a quarter of the memory Docker
+      # reports. Empty (the default) is no limit.
+      GOMEMLIMIT: ${PG_ROUTER_GOMEMLIMIT:-}
       # How many statements run at once, with how many threads each, and how
       # many clients may be connected. Unset, the defaults above; the threads
       # are then the vCPUs over the workers, rounded up (the one kept for

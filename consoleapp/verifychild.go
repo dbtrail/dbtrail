@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -115,26 +117,75 @@ func verifyChildMemory(t duckdbutil.Tuning) (total string, perSession int64, err
 // resident (heavybudget.go).
 const duckdbOutsideLimit = 190 << 20
 
-// verifyChildEnv is the console's environment plus, unless the operator set
-// one, a GOMEMLIMIT for the child's Go heap: what its ceiling leaves after
-// the DuckDB sessions that run at once (two for Explain, one for a check
-// table, whose reads run one after the other), their limits and what they
-// hold outside them; and the console's log level, so the child logs what
-// the console would. Go does
-// not know the cgroup's ceiling, and without it lets the heap grow to twice
-// what it holds before collecting; a limit above what fits would only start
-// collecting harder once the kernel had stopped the child.
+// verifyChildEnv is the console's environment plus a GOMEMLIMIT for the
+// child's Go heap: what its ceiling leaves after the DuckDB sessions that run
+// at once (two for Explain, one for a check table, whose reads run one after
+// the other), their limits and what they hold outside them; and the console's
+// log level, so the child logs what the console would. Go does not know the
+// cgroup's ceiling, and without it lets the heap grow to twice what it holds
+// before collecting; a limit above what fits would only start collecting
+// harder once the kernel had stopped the child.
+//
+// The child inherits the console's environment, GOMEMLIMIT included, and that
+// one is the console's: install-server.sh gives the console service a fifth
+// of the machine (#3445). So an inherited limit is kept only when it is a
+// valid one at or under the child's own; a larger one, "off", or a value the
+// runtime would not start with (compose passes an unset setting as empty)
+// gives way to the child's.
 func verifyChildEnv(mem string, perSession int64, sessions int) []string {
 	env := append(os.Environ(), verifyChildLogLevelEnv+"="+consoleLogLevel())
-	if _, set := os.LookupEnv("GOMEMLIMIT"); set {
-		return env
-	}
 	ceiling, err := sqlsandbox.CeilingBytes(mem)
 	goHeap := ceiling - int64(sessions)*(perSession+duckdbOutsideLimit)
 	if err != nil || goHeap <= 0 {
 		return env
 	}
-	return append(env, fmt.Sprintf("GOMEMLIMIT=%dMiB", goHeap>>20))
+	own := goHeap >> 20 << 20
+	if v, set := os.LookupEnv("GOMEMLIMIT"); set {
+		if n, ok := parseGoMemLimit(v); ok && n <= own {
+			return env
+		}
+	}
+	return append(env, fmt.Sprintf("GOMEMLIMIT=%dMiB", own>>20))
+}
+
+// parseGoMemLimit reads a GOMEMLIMIT value the way the Go runtime does
+// (runtime.parseByteCount): a non-negative decimal integer, then nothing or
+// one of B, KiB, MiB, GiB, TiB, within int64. "off" and "" are no limit to
+// the runtime, and not a number here.
+func parseGoMemLimit(s string) (int64, bool) {
+	digits := strings.TrimRight(s, "BKMGTi")
+	var shift uint
+	switch s[len(digits):] {
+	case "", "B":
+	case "KiB":
+		shift = 10
+	case "MiB":
+		shift = 20
+	case "GiB":
+		shift = 30
+	case "TiB":
+		shift = 40
+	default:
+		return 0, false
+	}
+	if digits == "" {
+		return 0, false
+	}
+	var n int64
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := int64(c - '0')
+		if n > (math.MaxInt64-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	if n > math.MaxInt64>>shift {
+		return 0, false
+	}
+	return n << shift, true
 }
 
 // verifyChildLogLevelEnv carries the console's log level to the child.

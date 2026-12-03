@@ -356,6 +356,84 @@ func TestExplainChildEnv_GoMemLimit(t *testing.T) {
 	}
 }
 
+// TestExplainChildEnv_InheritedGoMemLimit (#3445): the installer gives the
+// console service a GOMEMLIMIT of its own (a fifth of the machine), and the
+// child inherits the console's environment. A limit that is the console's,
+// larger than what the child's ceiling leaves, must not stand in for the
+// child's own; one at or under it is kept; and a value the Go runtime would
+// not run with (empty, as compose passes an unset setting, or malformed)
+// gets the child's own.
+func TestExplainChildEnv_InheritedGoMemLimit(t *testing.T) {
+	mem, per, err := verifyChildMemory(duckdbutil.Tuning{MemoryLimit: "546MiB"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		inherited, want string
+	}{
+		{"3100MiB", "533MiB"},        // the console's own limit: larger
+		{"533MiB", "533MiB"},         // equal: kept
+		{"532MiB", "532MiB"},         // smaller: kept
+		{"1GiB", "533MiB"},           // larger, another unit
+		{"314572800", "314572800"},   // 300 MiB in bytes: kept as written
+		{"314572800B", "314572800B"}, // the B suffix
+		{"307200KiB", "307200KiB"},   // 300 MiB in KiB
+		{"1TiB", "533MiB"},
+		{"", "533MiB"},        // compose passes an unset setting as empty
+		{"off", "533MiB"},     // no limit at all is larger than any
+		{"OFF", "533MiB"},     // the runtime refuses this spelling
+		{" 300MiB", "533MiB"}, // so it does spaces
+		{"300 MiB", "533MiB"},
+		{"300MB", "533MiB"}, // and a unit it does not know
+		{"-1", "533MiB"},
+		{"1.5GiB", "533MiB"},
+		{"99999999999999999999", "533MiB"}, // past int64
+		{"20000000TiB", "533MiB"},          // past int64 once scaled
+	} {
+		t.Run(c.inherited, func(t *testing.T) {
+			t.Setenv("GOMEMLIMIT", c.inherited)
+			env := verifyChildEnv(mem, per, 2)
+			if got := lastEnv(env, "GOMEMLIMIT"); got != c.want {
+				t.Errorf("inherited GOMEMLIMIT=%q: the child gets %q, want %q", c.inherited, got, c.want)
+			}
+		})
+	}
+}
+
+// TestParseGoMemLimit pins the reader against the runtime's own rule
+// (runtime.parseByteCount): digits, then nothing, B, KiB, MiB, GiB or TiB.
+func TestParseGoMemLimit(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want int64
+		ok   bool
+	}{
+		{"0", 0, true},
+		{"1", 1, true},
+		{"1B", 1, true},
+		{"1KiB", 1 << 10, true},
+		{"1MiB", 1 << 20, true},
+		{"3GiB", 3 << 30, true},
+		{"2TiB", 2 << 40, true},
+		{"9223372036854775807", 1<<63 - 1, true},
+		{"9223372036854775808", 0, false},
+		{"8388608TiB", 0, false},
+		{"", 0, false},
+		{"off", 0, false},
+		{"MiB", 0, false},
+		{"1mib", 0, false},
+		{"1KB", 0, false},
+		{"1 MiB", 0, false},
+		{"+1", 0, false},
+		{"1\n", 0, false},
+	} {
+		got, ok := parseGoMemLimit(c.in)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("parseGoMemLimit(%q) = %d, %v; want %d, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
 func lastEnv(env []string, key string) string {
 	v := ""
 	for _, kv := range env {

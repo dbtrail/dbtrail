@@ -658,6 +658,41 @@ else
   say "${DIM}    Docker did not say how much memory it has, so ${STORE} keeps the 128 MB memory default (set INDEX_BUFFER_POOL in .env to change it)${RST}"
 fi
 
+# ── Go memory limits, for PostgreSQL servers ────────────────────────────
+# The same rule as install-server.sh go_memory (#3445): the `bintrail`
+# service gets a fifth of the memory Docker reports as its GOMEMLIMIT, the
+# `pg-router` service a quarter, at least 512 MiB each; GOGC stays at Go's
+# default. Only a fresh install for PostgreSQL servers writes them, as for
+# INDEX_BUFFER_POOL: a MySQL installation is left as it was, and a re-run
+# never adds a line that would restart a service in the middle of capture. A
+# value already in .env, or set in this shell, is never touched; a compose
+# file that does not pass them on gets no line.
+go_limit() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#1}" -le 18 ] && [ "$1" -gt 0 ] || return 1
+  m=$(( $1 / 1048576 / $2 ))
+  [ "$m" -lt 512 ] && m=512
+  printf '%sMiB' "$m"
+}
+env_has() {
+  [ -f .env ] && grep -Eq "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*([=:]|\$)" .env
+}
+if [ "$FOR" = postgres ] && [ -n "${FRESH:-}" ] && grep -q 'PG_ROUTER_GOMEMLIMIT' docker-compose.yml \
+  && dl=$(go_limit "$mem" 5) && pl=$(go_limit "$mem" 4); then
+  said=""
+  for kv in "DAEMON_GOMEMLIMIT=$dl" "PG_ROUTER_GOMEMLIMIT=$pl"; do
+    k=${kv%%=*}
+    eval "inshell=\${$k+set}"
+    { [ -n "$inshell" ] || env_has "$k"; } && continue
+    if [ -s .env ] && [ -n "$(tail -c 1 .env)" ]; then printf '\n' >> .env; fi
+    printf '%s\n' "$kv" >> .env || die "Couldn't write ${DIR}/.env."
+    said="$said $kv"
+  done
+  if [ -n "$said" ]; then
+    say "${DIM}    Go memory limits written to .env:${said}${RST}"
+  fi
+fi
+
 # The dbtrail command, beside docker-compose.yml. Fetched on every run: it is
 # ours, holds nothing of the person's, and an older one may not know an option
 # the container has. Without it the install still works, from the browser.
