@@ -23,7 +23,7 @@ import (
 // what an application's account has on one schema, and reads of the system
 // schemas, so the views and stored functions it can see outside those are
 // that schema's alone.
-func scopedRouteAccountDSN(t *testing.T, sourceDSN, schema string) string {
+func scopedRouteAccountDSN(t *testing.T, sourceDSN, schema string, extraGrants ...string) string {
 	t.Helper()
 	cfg, err := drivermysql.ParseDSN(sourceDSN)
 	if err != nil {
@@ -37,14 +37,18 @@ func scopedRouteAccountDSN(t *testing.T, sourceDSN, schema string) string {
 	}
 	user := fmt.Sprintf("fwdtx_%d_%d", time.Now().UnixNano()%1_000_000_000, routeAccountSeq.Add(1))
 	const pass = "Fwd-tx-3436"
-	for _, q := range []string{
+	grants := []string{
 		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", user, pass),
 		fmt.Sprintf("GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE, LOCK TABLES, CREATE TEMPORARY TABLES ON `%s`.* TO '%s'@'%%'", schema, user),
 		// The system schemas' views and functions, which a hinted statement
 		// does not count.
 		fmt.Sprintf("GRANT SELECT, EXECUTE ON sys.* TO '%s'@'%%'", user),
 		fmt.Sprintf("GRANT SELECT ON mysql.* TO '%s'@'%%'", user),
-	} {
+	}
+	for _, g := range extraGrants {
+		grants = append(grants, fmt.Sprintf(g, user))
+	}
+	for _, q := range grants {
 		if _, err := db.Exec(q); err != nil {
 			_ = db.Close()
 			t.Fatalf("%s: %v", q, err)
@@ -67,10 +71,22 @@ func scopedRouteAccountDSN(t *testing.T, sourceDSN, schema string) string {
 // have. The source's orders say "live", the copy's "copy".
 func TestIntegrationCopyHintTransaction_3436(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
+	srcDB, srcName := testutil.CreateTestDB(t)
+	pin, routeUser := copyHintTxPort(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
+	copyHintTransaction(t, srcDB, pin, routeUser)
+}
+
+// copyHintTxPort makes the source's tables (orders, which say "live" there
+// and "copy" in the copy, and other), a forwarding account granted what an
+// application's has on the schema (and extraGrants, each with %s for the
+// account), and a port routing to it. pin opens one connection of a pool
+// through the port and holds it, with autocommit as given: a transaction
+// lives on one connection.
+func copyHintTxPort(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, extraGrants ...string) (pin func(t *testing.T, autocommit string) *sql.Conn, routeUser string) {
+	t.Helper()
 	now := time.Now().UTC().Truncate(time.Hour)
 	indexDSN := seedFlashbackIndex(t, "alice", now)
-	srcDB, srcName := testutil.CreateTestDB(t)
-	for _, q := range []string{
+	grants := []string{
 		"CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, status VARCHAR(32))",
 		"INSERT INTO orders VALUES (1,'live'),(2,'live'),(3,'live')",
 		"CREATE TABLE other (id INT NOT NULL PRIMARY KEY)",
@@ -80,14 +96,13 @@ func TestIntegrationCopyHintTransaction_3436(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	sourceDSN := testutil.IntegrationDSN(srcName)
 	baseDir := t.TempDir()
 	writeRoutingBaseline(t, baseDir, srcName, time.Minute, 2)
 	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	routeDSN := scopedRouteAccountDSN(t, sourceDSN, srcName)
+	routeDSN := scopedRouteAccountDSN(t, sourceDSN, srcName, extraGrants...)
 	routeCfg, err := drivermysql.ParseDSN(routeDSN)
 	if err != nil {
 		t.Fatal(err)
@@ -115,8 +130,7 @@ func TestIntegrationCopyHintTransaction_3436(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-served })
 	addr := ln.Addr().String()
 
-	// One connection of the pool, held: a transaction lives on one.
-	pin := func(t *testing.T, autocommit string) *sql.Conn {
+	pin = func(t *testing.T, autocommit string) *sql.Conn {
 		t.Helper()
 		db := openRaw(t, fmt.Sprintf("%s:tok@tcp(%s)/%s?timeout=5s&autocommit=%s", ent.ID, addr, srcName, autocommit))
 		c, err := db.Conn(context.Background())
@@ -126,6 +140,24 @@ func TestIntegrationCopyHintTransaction_3436(t *testing.T) {
 		t.Cleanup(func() { _ = c.Close() })
 		return c
 	}
+	return pin, routeCfg.User
+}
+
+// copyHintHelpers are the steps the tests below are written in, on one held
+// connection.
+type copyHintHelpers struct {
+	run         func(t *testing.T, c *sql.Conn, q string, args ...any)
+	read        func(c *sql.Conn, q string, args ...any) (string, error)
+	copyAnswers func(t *testing.T, c *sql.Conn, step string, args ...any)
+	refused     func(t *testing.T, c *sql.Conn, step, want string, args ...any)
+}
+
+const (
+	copyHintChanged = "has sent a statement that can change data"
+	copyHintWriters = "can see views or stored functions"
+)
+
+func newCopyHintHelpers() copyHintHelpers {
 	bg := context.Background()
 	run := func(t *testing.T, c *sql.Conn, q string, args ...any) {
 		t.Helper()
@@ -164,10 +196,14 @@ func TestIntegrationCopyHintTransaction_3436(t *testing.T) {
 		}
 		t.Logf("%s, the client reads: %v", step, err)
 	}
-	const (
-		changed = "has sent a statement that can change data"
-		writers = "can see views or stored functions"
-	)
+	return copyHintHelpers{run: run, read: read, copyAnswers: copyAnswers, refused: refused}
+}
+
+// copyHintTransaction walks one transaction after another through the port.
+func copyHintTransaction(t *testing.T, srcDB *sql.DB, pin func(t *testing.T, autocommit string) *sql.Conn, routeUser string) {
+	hh := newCopyHintHelpers()
+	run, read, copyAnswers, refused := hh.run, hh.read, hh.copyAnswers, hh.refused
+	const changed, writers = copyHintChanged, copyHintWriters
 
 	c := pin(t, "0")
 	if ac, err := read(c, "SELECT @@autocommit"); err != nil || ac != "0" {
@@ -250,10 +286,59 @@ func TestIntegrationCopyHintTransaction_3436(t *testing.T) {
 	var n int
 	if err := srcDB.QueryRow(`SELECT COUNT(*) FROM performance_schema.events_statements_history h
 		JOIN performance_schema.threads th ON th.THREAD_ID = h.THREAD_ID
-		WHERE th.PROCESSLIST_USER = ? AND h.SQL_TEXT LIKE '%DBTRAIL_COPY%'`, routeCfg.User).Scan(&n); err != nil {
+		WHERE th.PROCESSLIST_USER = ? AND h.SQL_TEXT LIKE '%DBTRAIL_COPY%'`, routeUser).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
 		t.Errorf("the source ran %d statements with the hint", n)
 	}
+}
+
+// A schema of the client's whose name is a system schema's in other case
+// (SYS) is not taken for the system one: a stored function there that
+// writes, called by a read in the transaction, refuses a hinted statement
+// after it.
+func TestIntegrationCopyHintSysSchema_3436(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	srcDB, srcName := testutil.CreateTestDB(t)
+	copyHintSysSchema(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
+}
+
+// The same against a MariaDB source. Its own function, with MariaDB in its
+// name: the MariaDB job picks its tests by name.
+func TestIntegrationCopyHintSysSchemaMariaDB_3436(t *testing.T) {
+	testutil.SkipIfNoMariaDB(t)
+	srcDB, srcName := testutil.CreateTestMariaDB(t)
+	copyHintSysSchema(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true")
+}
+
+func copyHintSysSchema(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
+	// SYS is a schema of its own only where names keep their case: with
+	// lower_case_table_names set it IS sys, which this test must never
+	// create or drop.
+	var lctn int
+	if err := srcDB.QueryRow("SELECT @@lower_case_table_names").Scan(&lctn); err != nil {
+		t.Fatal(err)
+	}
+	if lctn != 0 {
+		t.Skipf("lower_case_table_names = %d: SYS is the sys schema here", lctn)
+	}
+	const schema = "SYS"
+	if _, err := srcDB.Exec("CREATE DATABASE `" + schema + "`"); err != nil {
+		t.Fatalf("create schema %s (left over from another run?): %v", schema, err)
+	}
+	t.Cleanup(func() { _, _ = srcDB.Exec("DROP DATABASE IF EXISTS `" + schema + "`") })
+	pin, _ := copyHintTxPort(t, srcDB, srcName, sourceDSN, "GRANT EXECUTE ON `"+schema+"`.* TO '%s'@'%%'")
+	if _, err := srcDB.Exec("CREATE FUNCTION `" + schema + "`.fw() RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN INSERT INTO `" +
+		srcName + "`.other VALUES (100); RETURN 1; END"); err != nil {
+		t.Fatal(err)
+	}
+	hh := newCopyHintHelpers()
+	c := pin(t, "0")
+	hh.copyAnswers(t, c, "first statement, with SYS.fw to see")
+	if got, err := hh.read(c, "SELECT `"+schema+"`.fw()"); err != nil || got != "1" {
+		t.Fatalf("SELECT SYS.fw(): %q, %v", got, err)
+	}
+	hh.refused(t, c, "after a read that ran SYS.fw, which wrote", copyHintWriters)
+	hh.run(t, c, "ROLLBACK")
 }
