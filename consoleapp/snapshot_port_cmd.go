@@ -48,15 +48,16 @@ var portCmd = &cobra.Command{
   bintrail-console port mode shop fast  answer shop from its last snapshot alone
   bintrail-console port off
 
-On DBTrail's machine, "port connect shop" needs no password typed. From another
-machine, the setting and the password are the same for either client.
+"port connect" runs on DBTrail's machine and reads the password by itself.
+From another machine, connect with one of these and the port's password.
 
-With a PostgreSQL server the port is 5433, the database is the server's name,
-and the user can be any name that is not an application login:
+With a PostgreSQL server the port is 5433 and the database is the server's
+name. The user can be anything, except that a server's application login
+opens that server alone:
 
   psql "host=127.0.0.1 port=5433 dbname=shop user=` + pgPortUser + ` sslmode=require"
 
-The PostgreSQL router reads the mode. What the copy is not known to answer as
+What the copy is not known to answer as
 PostgreSQL does goes to your PostgreSQL, read-only, as the server's forwarding
 user, or as the user DBTrail connects with when the server allows it
 (bintrail-console server forward-user); a server with neither is not served.
