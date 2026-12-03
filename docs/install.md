@@ -293,6 +293,16 @@ re-run writes again: `sudo systemctl edit dbtrail-history`, then under
 `[Service]` an `ExecStart=` line that clears the packaged one and a new one
 with `--innodb-buffer-pool-size=2G` after the `--defaults-file` option.
 
+For PostgreSQL servers (`DBTRAIL_FOR=postgres`), the installer also gives
+`bintrail-console` and `bintrail-pg-router` a Go memory limit each
+(`GOMEMLIMIT`): a fifth and a quarter of the machine's memory, at least
+512 MiB, in `/etc/systemd/system/<service>.service.d/go-memory.conf`. Go then
+collects sooner as a service's heap nears its limit, instead of letting it
+grow to twice what it holds. It is not a ceiling: a service past it keeps
+running. A re-run writes the two files again from the machine's memory; a
+`GOMEMLIMIT=` line in `/etc/bintrail/bintrail-console.env` overrides both. A
+MySQL installation gets none.
+
 **What to back up**: `/var/lib/dbtrail-history` together with
 `/etc/dbtrail-history` and `/etc/bintrail/bintrail-console.env` (the data and
 the passwords that open it), and `/var/lib/bintrail` (the servers you added,

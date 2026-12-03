@@ -174,6 +174,13 @@ starts; see [deployment.md §3](deployment.md#innodb-tuning)), `CONSOLE_TOKEN` f
 opt-in API-automation token (humans use the password). (From a source checkout, `cp .env.example .env` gives you the
 annotated template.)
 
+A fresh install for PostgreSQL servers (`install-postgres.sh`) also writes
+`DAEMON_GOMEMLIMIT` and `PG_ROUTER_GOMEMLIMIT`: the Go memory limit
+(`GOMEMLIMIT`) of the `bintrail` and `pg-router` services, a fifth and a
+quarter of the memory Docker reports, at least 512 MiB. Go then collects
+sooner as a service's heap nears its limit; it is not a ceiling. Unset, there
+is no limit.
+
 Notes:
 
 - `SOURCE_DSN` is the MySQL you want to watch. The user needs
