@@ -337,3 +337,26 @@ func BenchmarkPGTxnRecords(b *testing.B) {
 		}
 	})
 }
+
+// Keys with a repeat open come in order, whatever order a map gives them in,
+// and only those.
+func TestPGTxnRecords_openRepeatsInOrder(t *testing.T) {
+	a, b := stUpd(1, "a", "b"), stUpd(2, "b", "c")
+	again := stUpd(3, "a", "b")
+	first, _ := pgKeyTxnOf(&a, false, "", "")
+	second, _ := pgKeyTxnOf(&b, false, "", "")
+	third, _ := pgKeyTxnOf(&again, false, "", "")
+	open := first.with(second).with(third)
+	if open.RefLen == 0 {
+		t.Fatalf("not an open repeat: %+v", open)
+	}
+	var r pgTxnRecords
+	for _, k := range []string{"9", "10", "c", "a|b", "", "b"} {
+		r.set(k, open)
+		r.set("whole"+k, first.with(second))
+		r.set("one"+k, first)
+	}
+	if got, want := r.openRepeats(), []string{"", "10", "9", "a|b", "b", "c"}; !slices.Equal(got, want) {
+		t.Errorf("open repeats %q, want %q", got, want)
+	}
+}
