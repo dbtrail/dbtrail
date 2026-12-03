@@ -3194,7 +3194,7 @@ up when it starts and once a minute after, and says the sum in its start-up
 lines and in `/status` as `memory` (which shows the last minute's reading).
 That sum changes nothing and never refuses to start; what a report does when
 the machine is short of memory at the moment is
-[below](#a-report-without-memory-to-run).
+[above](#a-report-without-memory-to-run).
 
 What it adds up is each part's ceiling, not what it uses now:
 
