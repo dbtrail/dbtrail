@@ -492,7 +492,7 @@
 # extension before reading files in S3, so AWS credentials from profiles or
 # instance roles are not used and only AWS key variables work. For networks
 # whose proxy silently swallows that download, which can otherwise stall each
-# read for minutes. A custom S3 endpoint is still applied.
+# read for a long time. A custom S3 endpoint is still applied.
 # Default: off (the AWS extension is loaded when an S3 read needs it).
 # Read by: every program that reads S3 through DuckDB: watch, serve, router,
 # pg-router, bintrail, bintrail-pg, bintrail-mcp. bintrail-mcp takes it from
@@ -711,7 +711,7 @@
 #console-allow-setup = 1
 
 # When DBTrail fails at startup because of its configuration, permissions or a
-# missing database, it keeps the web interface port open for 5 minutes with
+# missing database, it keeps the web interface port open for 300 seconds with
 # one page that says why, then exits so its service manager restarts it. Set
 # to 0, false, off or no to exit at once instead, for example if your alerting
 # watches for a stopped process.
@@ -1025,9 +1025,9 @@
 
 # How long a statement waits for a free worker in the PostgreSQL router when
 # all are busy, written with a unit like 30s or 2m; past it the client gets an
-# error. Empty or 0 sets no limit of its own, and the five minutes a single
+# error. Empty or 0 sets no limit of its own, and the 300 seconds a single
 # statement may take (wait included) is what ends it.
-# Default: no limit of its own (the 5-minute statement limit applies).
+# Default: no limit of its own (the 300-second statement limit applies).
 # Read by: pg-router.
 #pg-router-max-wait = 30s
 
