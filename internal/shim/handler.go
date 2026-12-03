@@ -25,6 +25,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/parquetquery"
 	"github.com/dbtrail/dbtrail/internal/query"
+	"github.com/dbtrail/dbtrail/internal/readrouter"
 	"github.com/dbtrail/dbtrail/internal/reconstruct"
 	"github.com/dbtrail/dbtrail/internal/stmtclock"
 )
@@ -169,6 +170,11 @@ type Handler struct {
 	// for an expensive one sent as text (heavy.go). Read and written on the
 	// connection's own goroutine.
 	heavy heavyState
+	// copyAlone is set while a routed connection answers a statement that
+	// asked for the copy with its hint (copyhint.go, #3436): the copy runs it
+	// as on a connection that does not route. Read and written on the
+	// connection's own goroutine, like buffered and heavy.
+	copyAlone bool
 
 	// actor is the authenticated MySQL user this connection handshook as,
 	// set by BindActor. It is the audit identity for every time-travel
@@ -811,7 +817,11 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 	if h.router != nil && h.freeSQL != nil {
 		// Routing mode: MySQL answers everything the time-travel shapes above
 		// did not, the connection-setup chatter included (it is MySQL's to
-		// answer), except the expensive SELECTs the copy takes.
+		// answer), except the expensive SELECTs the copy takes, and a
+		// statement that asked for the copy with its hint (#3436).
+		if stmt, hinted, timeTravel := readrouter.CopyHint(qstr); hinted {
+			return h.runCopyHinted(currentDB, qstr, stmt, timeTravel)
+		}
 		return h.routeStatement(currentDB, qstr)
 	}
 	if h.freeSQL != nil {
@@ -841,6 +851,15 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 	if h.freeSQL != nil {
 		if err := h.copyOnlyRefusal(qstr); err != nil {
 			return nil, err
+		}
+		// The copy answers every statement here already: the copy hint
+		// (#3436) is only taken out of the text, which then reads as the
+		// same statement without it.
+		if stmt, hinted, timeTravel := readrouter.CopyHint(qstr); hinted {
+			if timeTravel {
+				return nil, copyHintRefusal(copyHintTimeTravel)
+			}
+			qstr = stmt
 		}
 		return h.runFreeSQL(currentDB, qstr)
 	}

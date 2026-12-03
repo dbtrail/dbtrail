@@ -3517,9 +3517,13 @@ The router does the counting, so the numbers are read from the router:
   the copy does not hold, one that does arithmetic on a date column, or one
   that names a `TIME` or `YEAR` column), `show_warnings`,
   `upstream_lost` (nobody answered: the port's connection to the source is
-  lost or could not be opened, and the client got error 2006), and
+  lost or could not be opened, and the client got error 2006),
   `read_only` (refused: not a read, on a read-only port, which is how the
-  router starts unless told otherwise; the client got error 1290).
+  router starts unless told otherwise; the client got error 1290), and
+  `copy_hint` (the statement asked for the copy with
+  [`/*+ DBTRAIL_COPY */`](#the-copy-for-one-statement-dbtrail_copy): under
+  `route="copy"` the copy answered it, under `route="refused"` the copy could
+  not and the client got the reason; never under `route="mysql"`).
   `copy_behind_source` (MySQL answered: the copy was further behind the
   source than the server's [lag limit](#lag-limit)) and `copy_age_unknown`
   (MySQL answered: the server has a lag limit and how far behind the copy

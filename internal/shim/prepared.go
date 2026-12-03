@@ -165,7 +165,14 @@ func (h *Handler) HandleStmtPrepare(query string) (params int, columns int, cont
 	parts := splitPlaceholders(query, true)
 	mysqlEscapes := readByTimeTravel(strings.Join(parts, probeArgument), db)
 	if !mysqlEscapes && h.router != nil && h.freeSQL != nil {
-		return h.prepareRouted(query, parts)
+		// A statement that asked for the copy with its hint (#3436) is a
+		// template, as on a connection the copy answers alone: prepared on
+		// the source, MySQL would read it, and each execution would be
+		// MySQL's to bind. Each execution runs through HandleQuery, which
+		// sends it to the copy.
+		if _, hinted, _ := readrouter.CopyHint(query); !hinted {
+			return h.prepareRouted(query, parts)
+		}
 	}
 	if !mysqlEscapes {
 		parts = splitPlaceholders(query, false)
