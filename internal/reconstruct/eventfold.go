@@ -197,7 +197,7 @@ func foldPage(
 					return err
 				}
 			}
-			res.fold(ev, opts.touched)
+			res.fold(ev, opts)
 			continue
 		}
 		for h := range halves {
@@ -214,7 +214,7 @@ func foldPage(
 					return err
 				}
 			}
-			res.fold(&halves[h], opts.touched)
+			res.fold(&halves[h], opts)
 		}
 	}
 	return nil
@@ -224,14 +224,49 @@ func foldPage(
 // that key, and reports the key to touched either way. Later is laterChange:
 // by binary log position for MySQL and MariaDB rows, by commit LSN for
 // PostgreSQL rows.
-func (r *foldResult) fold(ev *query.ResultRow, touched func(string)) {
-	if touched != nil {
-		touched(ev.PKValues)
+func (r *foldResult) fold(ev *query.ResultRow, opts foldOptions) {
+	if opts.touched != nil {
+		opts.touched(ev.PKValues)
 	}
 	if cur, ok := r.Changes[ev.PKValues]; ok && laterChange(cur, ev) {
 		return
 	}
-	r.Changes[ev.PKValues] = retainEvent(ev)
+	kept := retainEvent(ev)
+	if opts.pg {
+		r.trimPG(kept)
+	}
+	r.Changes[ev.PKValues] = kept
+}
+
+// trimPG takes from kept, a copy retainEvent made, what no stage of a
+// PostgreSQL fold reads of a change it holds:
+//
+//   - GTID, which for a PostgreSQL row is the commit LSN a third time, as
+//     text (pgcapture writes it in binlog_file and start_pos too, the two
+//     pgRowLSN reads);
+//   - ChangedColumns, ConnectionID and CommitTsUS.
+//
+// And the texts every change of a table or of a transaction carries its own
+// copy of, the names and the LSN's text, are held once: a page's rows reach
+// here each with strings of their own. Only equal text is shared, so nothing
+// reads differently. A MySQL or MariaDB fold does not come here.
+//
+// As with retainEvent, a stage that starts reading one of the fields must
+// take it out of here: it reads empty, not missing.
+func (r *foldResult) trimPG(kept *query.ResultRow) {
+	kept.GTID, kept.ChangedColumns, kept.ConnectionID, kept.CommitTsUS = nil, nil, nil, nil
+	r.pgText[0] = shareText(r.pgText[0], &kept.SchemaName)
+	r.pgText[1] = shareText(r.pgText[1], &kept.TableName)
+	r.pgText[2] = shareText(r.pgText[2], &kept.BinlogFile)
+}
+
+// shareText makes s the string last when they are the same text, and returns
+// the string to share next.
+func shareText(last string, s *string) string {
+	if *s == last {
+		*s = last
+	}
+	return *s
 }
 
 // foldOptions is what a fold's caller decides for a whole table, not per page.
@@ -451,6 +486,10 @@ type foldResult struct {
 	// the last drain and the same choice is made again when a group is read
 	// back (changeSpill.load).
 	Changes map[string]*query.ResultRow
+
+	// pgText is the schema name, the table name and the LSN text of the last
+	// change a PostgreSQL fold kept, for the next one to share (trimPG).
+	pgText [3]string
 
 	// pgSrc, in a PostgreSQL fold, says for a key whose last change holds
 	// or held an unchanged large value where each such column's value came
