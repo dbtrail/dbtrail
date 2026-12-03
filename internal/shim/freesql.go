@@ -163,8 +163,10 @@ type RouterConfig struct {
 	// the source for the column names where the port does that.
 	//
 	// stmt is the statement as the client sent it: for a prepared one, its
-	// template, never the values it ran with (#2360). It may carry literals,
-	// so the caller keeps it to itself unless it blanks them.
+	// template, never the values it ran with (#2360), except one with the
+	// copy hint (#3436), which runs as text with its arguments written in,
+	// as on a connection the copy answers alone. It may carry literals, so
+	// the caller keeps it to itself unless it blanks them.
 	//
 	// reason is why the statement went to that side: the RouteReason
 	// Observe was told for the same statement, so a tally kept from either
@@ -288,6 +290,13 @@ const RouteReasonCopyResultsHeld RouteReason = "copy_results_held"
 // would be given has ended, which would start the statement on the source
 // and then close the session it runs in.
 const RouteReasonCancelled RouteReason = "cancelled"
+
+// RouteReasonCopyHint: the statement asked for the copy with its hint,
+// /*+ DBTRAIL_COPY */ (copyhint.go, #3436). Under copy when the copy answered
+// it, under refused when it did not; never under mysql, since MySQL never
+// runs it. Apart from the router's own reasons, so the tally tells the
+// client's choices from the router's.
+const RouteReasonCopyHint RouteReason = "copy_hint"
 
 // answerNoter is the optional half of a FreeSQL that keeps what answered
 // the connection's last statement (#2369).
@@ -1477,7 +1486,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 			}
 		}()
 	}
-	if h.router == nil {
+	if !h.routed() {
 		// Where the copy answers alone there is no MySQL to send a
 		// statement written for MySQL to: one the copy would answer
 		// differently, without an error, is refused with what to write
@@ -1495,7 +1504,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	defer cancel()
 	stmt, schema := rewriteForDuckDB(qstr, schema)
 	showRewritten := stmt != qstr
-	if h.router == nil && !showRewritten {
+	if !h.routed() && !showRewritten {
 		// The port without routing reads MySQL's names as the routing
 		// ladder does (readrouter.ForCopy): backtick-quoted names in double
 		// quotes, STRAIGHT_JOIN as the join it means, and the written join order
@@ -1515,7 +1524,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 			}
 		}
 	}
-	if h.router == nil {
+	if !h.routed() {
 		// What the copy is about to run still holds MySQL's LIMIT offset,
 		// count: not rewritten above, or sent as written. The copy only
 		// fails on it, in its own words; this says how to write it.
@@ -1552,10 +1561,10 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// and the refusal is the caller's to forward (#2111).
 	// Asked of the connection, not of the reason text: a routing connection
 	// only ever gets here from the ladder.
-	sess.StrictStar = h.router != nil
+	sess.StrictStar = h.routed()
 	// An expensive statement sent as text, decided by the routing ladder
 	// (heavy.go).
-	sess.HeavyOnCopy = h.router != nil && h.heavy.on
+	sess.HeavyOnCopy = h.routed() && h.heavy.on
 	sess.Types = types
 	// The client wrote STRAIGHT_JOIN, which qstr no longer holds (copyText
 	// rewrote it): the copy makes the joins in the order written, as MySQL.
@@ -1571,11 +1580,11 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// STRAIGHT_JOIN over tables listed with commas, a STRAIGHT_JOIN mixed
 	// with other joins), never reordered by shape. A port without routing
 	// runs as it always did.
-	sess.JoinOrderByShape = h.router != nil && !keepJoinOrder && !straightJoin
+	sess.JoinOrderByShape = h.routed() && !keepJoinOrder && !straightJoin
 	// And the filter an OR implies (sqlsandbox's ImpliedInFilters), added
 	// to the text the copy runs after the router has decided to send it
 	// there: what the router counted and decided is the statement's own.
-	sess.ImpliedInFilters = h.router != nil
+	sess.ImpliedInFilters = h.routed()
 	sess.UnchangedWithin = unchangedWithin
 	sess.ResultToFile = toFile
 	sess.BinaryResult = toFile && binary // what it bounds is the file's
@@ -1611,19 +1620,19 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 		return nil, err
 	}
 	var behind *sqlsandbox.BehindSourceError
-	if h.router != nil && errors.As(err, &behind) {
+	if h.routed() && errors.As(err, &behind) {
 		// Under routing the server's limit on how far behind the copy may
 		// answer (#2777) is the ladder's: it sends the statement to MySQL. A
 		// connection that does not route gets the reason as its error below.
 		return nil, err
 	}
-	if h.router != nil && errors.Is(err, sqlsandbox.ErrBusy) {
+	if h.routed() && errors.Is(err, sqlsandbox.ErrBusy) {
 		// Under routing a busy copy is the ladder's to tell from a fault too
 		// (#2112). Asked of the connection, like StrictStar above. A
 		// connection that does not route gets error 1203 below.
 		return nil, err
 	}
-	if h.router != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	if h.routed() && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		// So is a statement that ended before the copy answered
 		// (RouteReasonCancelled): turned into the client's error here, the
 		// ladder would read it as the copy refusing and forward it.
@@ -1644,7 +1653,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 		// Truncated (sqlsandbox.Session.SelectLimit).
 		return nil, rowCapError(qstr, len(res.Rows), vars.selectLimit)
 	}
-	if _, unknown := answerDateDigits(res); unknown >= 0 && h.router != nil {
+	if _, unknown := answerDateDigits(res); unknown >= 0 && h.routed() {
 		// Under routing the client expects MySQL's column definitions: a
 		// date and time whose digits the copy cannot tell is MySQL's to
 		// answer (#2849). A decision about the statement, not a fault of the
@@ -1679,7 +1688,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 		h.logger.Error("free sql: build resultset", "err", err)
 		return nil, fmt.Errorf("free sql: build resultset: %w", err)
 	}
-	if narrowResults, _ := h.narrowSession(); narrowResults && h.router != nil {
+	if narrowResults, _ := h.narrowSession(); narrowResults && h.routed() {
 		// The source's session takes its results in utf8mb3 (#2917,
 		// utf8mb3.go): an answer MySQL would have sent with a '?' in it is
 		// not sent, and the rest is declared as MySQL declares it.
@@ -1731,7 +1740,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 // returns it: under read routing as it is, a busy copy for the ladder to
 // tell from a fault (#2112); else MySQL's "try again" code.
 func (h *Handler) resultsHeld(err error) error {
-	if h.router != nil {
+	if h.routed() {
 		return err
 	}
 	return h.freeSQLError(err)
@@ -1909,7 +1918,8 @@ func (h *Handler) freeSQLError(err error) error {
 		return mysql.NewError(mysql.ER_PARSE_ERROR, refused.Reason)
 	case errors.As(err, &behind):
 		// The server's limit (#2777), on a connection that does not route
-		// (<server>@copy, or Engine Routing off): the rule the operator set,
+		// (<server>@copy, or Engine Routing off), or for a statement with
+		// the copy hint (#3436): the rule the operator set,
 		// said to the client, and not a warning in the log per statement.
 		h.logger.Debug("free sql: the copy is further behind the source than its server's limit", "reason", behind.Reason)
 		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, behind.Reason)

@@ -3517,9 +3517,13 @@ The router does the counting, so the numbers are read from the router:
   the copy does not hold, one that does arithmetic on a date column, or one
   that names a `TIME` or `YEAR` column), `show_warnings`,
   `upstream_lost` (nobody answered: the port's connection to the source is
-  lost or could not be opened, and the client got error 2006), and
+  lost or could not be opened, and the client got error 2006),
   `read_only` (refused: not a read, on a read-only port, which is how the
-  router starts unless told otherwise; the client got error 1290).
+  router starts unless told otherwise; the client got error 1290), and
+  `copy_hint` (the statement asked for the copy with
+  [`/*+ DBTRAIL_COPY */`](#the-copy-for-one-statement-dbtrail_copy): under
+  `route="copy"` the copy answered it, under `route="refused"` the copy could
+  not and the client got the reason; never under `route="mysql"`).
   `copy_behind_source` (MySQL answered: the copy was further behind the
   source than the server's [lag limit](#lag-limit)) and `copy_age_unknown`
   (MySQL answered: the server has a lag limit and how far behind the copy
@@ -3615,7 +3619,78 @@ more statements of every server then go to the copy.
 everything on that connection, and the router asks MySQL nothing
 ([The router](#the-router-the-process-that-serves-the-port)). Nothing is
 translated there: a report written in plain SQL, as this one is, runs as
-it is.
+it is. Or keep the connection routed and put `/*+ DBTRAIL_COPY */` after the
+report's `SELECT`
+([The copy for one statement](#the-copy-for-one-statement-dbtrail_copy)).
+
+#### The copy for one statement: `DBTRAIL_COPY`
+
+An application or a BI tool usually has one connection setting for
+everything, so it cannot connect as `<server>@copy` for its reports alone.
+Put the hint right after the statement's `SELECT` instead: the copy answers
+that statement, and the rest of the connection stays routed.
+
+```sql
+SELECT /*+ DBTRAIL_COPY */ state, COUNT(*) FROM oms_order
+WHERE time_stamp < 639289926507833271 GROUP BY state;
+```
+
+- The statement is answered as on a `<server>@copy` connection: MySQL is
+  not asked for its plan, no cost rule applies, and the statement is read
+  the way that connection reads it
+  ([The router](#the-router-the-process-that-serves-the-port) has what it
+  rewrites and what it refuses).
+- If the copy cannot run it, the client gets the error a `<server>@copy`
+  connection gets for it, with the reason. The statement is never sent to
+  MySQL: it asked for the copy, and an answer from MySQL would hide why the
+  copy gave none.
+- The server's [lag limit](#lag-limit) applies: a copy further behind the
+  source than the limit refuses the statement, as it does on a
+  `<server>@copy` connection.
+- The port still reads the connection's session settings from MySQL (time
+  zone, SQL mode, character set, locale), as it does before any statement goes to the
+  copy, so the copy answers under the settings the client chose. A setting
+  the copy does not reproduce refuses the statement and names the setting.
+  So does an open transaction: the copy does not see what the transaction
+  changed. Send the statement after `COMMIT`, or with autocommit on.
+- A prepared statement with the hint is not prepared on MySQL. Each
+  execution runs on the copy with its arguments written in, as on a
+  `<server>@copy` connection. One whose `?` MySQL and the copy would read in
+  different places (after a `#` comment, after a backslash in a string) is
+  refused when it is prepared.
+- On a connection that is not routed (`<server>@copy`, or Engine Routing
+  off) the copy answers every statement already: the hint's comment is
+  taken out and the statement runs as it would without it.
+- `SHOW ROUTER STATUS` counts these statements under `reason_copy_hint`,
+  apart from the router's own reasons: in `statements_copy` when the copy
+  answered, in `statements_refused` when it did not. `last_answer` says
+  `copy`, and the `mysql` client and MySQL Shell get the note
+  `answered by the copy`.
+
+Where the hint counts: in a `/*+ ... */` comment right after the
+statement's first word, `SELECT`, as a word of its own, in any case
+(`dbtrail_copy` too). Comments before the `SELECT` are fine. It does nothing
+in a plain `/* ... */` comment, in a string, as the argument of another hint
+(`QB_NAME(DBTRAIL_COPY)`), in a subquery, after a plain comment that follows
+the `SELECT`, or in a statement that starts with `WITH`, a parenthesis or
+anything but `SELECT`: the port decides where a whole statement goes, and
+MySQL applies a hint to the part of the statement it follows. With
+`DBTRAIL_AT`, time travel's hint, in the same comment, the statement is
+refused: write one of the two.
+
+Run on MySQL directly, the statement still runs. MySQL 8.0.46, 8.4.13 and
+9.7.4 and MariaDB 12.3 answer it with warning 1064, `Optimizer hint syntax
+error near 'DBTRAIL_COPY */ ...'`; MariaDB 10.11 and 11.4 read the comment as
+a plain one and say nothing. MySQL reads only the first hint comment after
+the `SELECT` (a second one is ignored, with or without `DBTRAIL_COPY`), and in
+it ignores every hint after one it does not know. So put MySQL's own hints
+in the same comment, before `DBTRAIL_COPY`:
+`SELECT /*+ MAX_EXECUTION_TIME(1000) DBTRAIL_COPY */ ...`.
+
+The `mariadb` command-line client of MariaDB 10.11 and 11.4 takes comments
+out of a statement before it sends it, this one included, unless it is
+started with `--comments` (`-c`). The `mysql` client of MySQL 8.0, 8.4 and
+9.7 and the `mariadb` client of MariaDB 12.3 send it as written.
 
 #### Finding where the copy answers differently: `sql-compare`
 Before turning routing on for a workload, play that workload through both

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,6 +57,11 @@ type preparedStmt struct {
 	// db is the database selected when the statement was prepared: the
 	// source resolves the statement's unqualified names in it for good.
 	db string
+	// copyHint: a template prepared on a routed connection that asked for
+	// the copy with its hint (#3436). Each execution goes to the copy
+	// (executeHinted), never to the routing ladder, and query is the
+	// template, which is what the answer is recorded under.
+	copyHint bool
 }
 
 // stmtFields hands the session the source's own parameter and column
@@ -165,6 +171,14 @@ func (h *Handler) HandleStmtPrepare(query string) (params int, columns int, cont
 	parts := splitPlaceholders(query, true)
 	mysqlEscapes := readByTimeTravel(strings.Join(parts, probeArgument), db)
 	if !mysqlEscapes && h.router != nil && h.freeSQL != nil {
+		// A statement that asked for the copy with its hint (#3436) is a
+		// template, as on a connection the copy answers alone: prepared on
+		// the source, MySQL would read it, and each execution would be
+		// MySQL's to bind. Each execution goes to the copy alone
+		// (executeHinted).
+		if _, hinted, _ := readrouter.CopyHint(query); hinted {
+			return h.prepareHinted(query, parts)
+		}
 		return h.prepareRouted(query, parts)
 	}
 	if !mysqlEscapes {
@@ -212,6 +226,9 @@ func (h *Handler) HandleStmtExecute(context any, _ string, args []any) (*mysql.R
 		// stops the statement from being a time-travel shape). Never run
 		// text under the reader it was not escaped for.
 		return nil, mysql.NewError(mysql.ER_WRONG_ARGUMENTS, "an argument changes how this prepared statement is read; send the statement as text")
+	}
+	if st.copyHint {
+		return h.executeHinted(st, text, db)
 	}
 	h.buffered = true
 	defer func() { h.buffered = false }()
@@ -1011,4 +1028,53 @@ func encodeBinaryTime(s string) ([]byte, bool) {
 		out[0] = 12
 	}
 	return out, true
+}
+
+// prepareHinted prepares, on a routed connection, a statement with the copy
+// hint (#3436): a template, split the copy's way, as a connection the copy
+// answers alone splits it. Refused when MySQL's reading of the statement
+// finds its placeholders elsewhere (a ? after a # comment, a backslash
+// before a quote): what the client means by each ? would then depend on the
+// reader. Nothing is sent to the source.
+func (h *Handler) prepareHinted(query string, mysqlParts []string) (int, int, any, error) {
+	parts := splitPlaceholders(query, false)
+	if !slices.Equal(parts, mysqlParts) {
+		return 0, 0, nil, copyHintRefusal("MySQL and the copy read its placeholders in different places " +
+			"(a ? inside what one of them reads as a comment or a string); write it without one there, or send it as text")
+	}
+	if len(parts)-1 > maxPreparedParams {
+		return 0, 0, nil, mysql.NewError(mysql.ER_PS_MANY_PARAM, "Prepared statement contains too many placeholders")
+	}
+	return len(parts) - 1, 0, &preparedStmt{parts: parts, query: query, copyHint: true}, nil
+}
+
+// executeHinted runs one execution of a template with the copy hint on a
+// routed connection: the copy answers it, as a text statement with the hint
+// (runCopyHinted), and the routing ladder never sees it, whatever its
+// arguments turned it into. Its answer is recorded under the template, not
+// the text with the arguments written in. text is the template with them.
+func (h *Handler) executeHinted(st *preparedStmt, text, db string) (*mysql.Result, error) {
+	stmt, hinted, timeTravel := readrouter.CopyHint(text)
+	if !hinted {
+		// The hint comes before every placeholder, so arguments cannot take
+		// it out; a text that lost it is not sent anywhere.
+		return nil, mysql.NewError(mysql.ER_WRONG_ARGUMENTS, "an argument changes how this prepared statement is read; send the statement as text")
+	}
+	h.buffered = true
+	defer func() { h.buffered = false }()
+	// What HandleQuery does around a statement: the warnings of the one
+	// before go, and the note of who answered comes with this one.
+	h.startAnswerNote()
+	h.setWarnings(nil)
+	res, err := h.finishAnswerNote(h.runCopyHinted(db, st.query, stmt, timeTravel))
+	if err != nil || res == nil || res.Resultset == nil {
+		return res, err
+	}
+	bin, err := binaryResultset(res.Resultset)
+	if err != nil {
+		return nil, err
+	}
+	out := *res
+	out.Resultset = bin
+	return &out, nil
 }
