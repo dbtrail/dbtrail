@@ -53,3 +53,7 @@ func connInfoSelect(stmt, db string) (*mysql.Result, bool) {
 	}
 	return &mysql.Result{Status: mysql.SERVER_STATUS_AUTOCOMMIT, Resultset: rs}, true
 }
+
+// ConnInfoAnswer is connInfoSelect for a connection bound to no server (the
+// web console's login on the port), which tracks its own database.
+func ConnInfoAnswer(query, db string) (*mysql.Result, bool) { return connInfoSelect(query, db) }

@@ -54,6 +54,12 @@ func (r *routingHandler) adminAnswer(query string) (*gomysql.Result, error) {
 	if res, ok := shim.SysVarAnswer(query); ok {
 		return res, nil
 	}
+	// SELECT DATABASE() and the like get a row, as on every other
+	// connection of the port: the mysql client sends it before each USE and
+	// takes no row for a lost connection (#3437).
+	if res, ok := shim.ConnInfoAnswer(query, r.currentDB); ok {
+		return res, nil
+	}
 	if shim.IsHandshakeNoise(query) {
 		return &gomysql.Result{Status: gomysql.SERVER_STATUS_AUTOCOMMIT}, nil
 	}
