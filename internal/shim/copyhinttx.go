@@ -2,7 +2,6 @@ package shim
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -147,7 +146,7 @@ func (h *Handler) copyHintTransactionRefusal(ctx context.Context) string {
 	case "0":
 		return ""
 	case "1":
-		return "this connection's transaction on MySQL has run a read, and this account can see views or stored functions, which can change data from inside a read that the copy would not see" + after
+		return "this connection's transaction on MySQL has run a read, and this account can see views or stored functions, which can change data from inside a read; the copy would not see such a change" + after
 	}
-	return fmt.Sprintf("this connection's transaction on MySQL has run a read, and MySQL's answer (%d rows) to whether a view or a stored function could have changed data in it could not be read", len(buf.Rows)) + after
+	return "this connection's transaction on MySQL has run a read, and MySQL's answer, when asked whether a view or a stored function could have changed data in it, could not be read" + after
 }
