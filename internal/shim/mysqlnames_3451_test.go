@@ -48,6 +48,9 @@ func TestMySQLColumnNames_asMeasuredOnMySQL(t *testing.T) {
 		{"SELECT count(*) AS n, count(*) n2, count(*) 'n3', count(*) `n4`, count(*) \"n5\", count(*)n6 FROM orders", []string{"", "", "", "", "", ""}},
 		{"SELECT n x, n `y`, n 'z', n  AS  m FROM orders", []string{"", "", "", ""}},
 		{"SELECT d + INTERVAL 1 DAY x FROM orders", []string{""}}, // x
+		// END is no reserved word: an alias, after a CASE or not (end, end).
+		{"SELECT n end FROM orders", []string{""}},
+		{"SELECT CASE WHEN n>1 THEN 1 END end FROM orders", []string{""}},
 		// Bare columns: STATUS Status status, as written.
 		{"SELECT STATUS, orders.Status, `status` FROM orders", []string{"", "", ""}},
 		// (n) is n; ((n+1)) as written.
@@ -138,7 +141,9 @@ func TestMySQLColumnNames_nothingWhenNotSure(t *testing.T) {
 		{"TABLE orders", 1},
 		{"VALUES ROW(1+1)", 1},
 		{"INSERT INTO t SELECT n+1 FROM orders", 1},
-		{"SELECT 'a\\'b', n+1 FROM orders", 2},    // a backslash in a string
+		// A backslash in a string: MySQL reads 'a\', n+1 FROM orders' as one
+		// string and heads the columns "a', n+1 FROM orders" and 2.
+		{"SELECT 'a\\', n+1 FROM orders', 2", 2},
 		{"SELECT 'open, n+1 FROM orders", 2},      // unterminated
 		{"SELECT n+1 /* open FROM orders", 1},     // unterminated comment
 		{"SELECT n+1 /* a /* b */ FROM t", 1},     // nested comment

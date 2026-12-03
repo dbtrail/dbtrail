@@ -375,9 +375,8 @@ func mysqlItemName(stmt string, it []myTok) string {
 		if depth > 0 {
 			continue
 		}
-		if t.is("as") {
-			return ""
-		}
+		// An alias after AS is caught where every alias is: by what its
+		// last token follows (noAliasAfter).
 		top = append(top, t)
 	}
 	if depth != 0 {

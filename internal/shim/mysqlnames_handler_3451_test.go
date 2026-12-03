@@ -95,3 +95,18 @@ func TestCopyOnly_namesMySQLAgreesWithStay(t *testing.T) {
 		}
 	}
 }
+
+// A statement the copy reads otherwise than MySQL (copyReadsOtherwise):
+// MySQL reads --1 as minus minus one and heads the column count(*) --1
+// (measured on 8.0.46 and 8.4.13); the copy reads a comment and answers
+// count(*). The copy's name stays: MySQL's would head another value.
+func TestCopyOnly_aStatementTheCopyReadsOtherwiseKeepsTheCopysNames(t *testing.T) {
+	h, _ := copyOnlyNamesHandler("count_star()")
+	res, err := h.HandleQuery("SELECT count(*) --1\nFROM orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := resultFieldNames(res.Resultset), []string{"count_star()"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("columns = %q, want the copy's %q", got, want)
+	}
+}
