@@ -96,6 +96,16 @@ type fakeRouter struct {
 	// true): through the sink, as the source streams, or with warnings of
 	// MySQL's own on the result.
 	answer func(stmt string, sink readrouter.RowSink) (*mysql.Result, error, bool)
+	// The copy hint's question about views and stored functions
+	// (copyHintReadsMayWriteSQL): counted in writerProbes, kept out of
+	// forwarded, answered writerAnswer (one cell), or failed with
+	// writerErr.
+	writerProbes int
+	writerAnswer string
+	writerErr    error
+	// onExecute runs before each execution of a statement prepared on the
+	// source is answered, with its template.
+	onExecute func(query string)
 }
 
 func (r *fakeRouter) ColumnNames(ctx context.Context, stmt string) ([]string, error) {
@@ -156,6 +166,9 @@ func (s *fakeStmt) Decide(_ context.Context, args []any) (readrouter.Decision, e
 
 func (s *fakeStmt) Execute(_ context.Context, args []any, sink readrouter.RowSink) (*mysql.Result, error) {
 	s.executed = append(s.executed, args)
+	if s.r.onExecute != nil {
+		s.r.onExecute(s.query)
+	}
 	if s.r.forwardErr != nil {
 		return nil, s.r.forwardErr
 	}
@@ -218,6 +231,13 @@ func (r *fakeRouter) Forward(ctx context.Context, stmt string, sink readrouter.R
 			src = stockSource()
 		}
 		return sourceRows(sink, []string{"tz", "mode", "lim", "lc", "div", "ain", "big", "cs", "csconn", "coll", "probe"}, [][]any{src.sessionRow(stmt)})
+	}
+	if stmt == copyHintReadsMayWriteSQL {
+		r.writerProbes++
+		if r.writerErr != nil {
+			return nil, r.writerErr
+		}
+		return sourceRows(sink, []string{"writers"}, [][]any{{[]byte(r.writerAnswer)}})
 	}
 	if stmt == clockProbeSQL {
 		r.clockProbes++

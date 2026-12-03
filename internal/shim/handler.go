@@ -224,6 +224,13 @@ type Handler struct {
 	routerCfg   RouterConfig
 	routeSess   routeSession
 	routePinned bool
+	// txWrote and txRead are what this connection's client sent the source
+	// since MySQL last said no transaction was open: a statement that can
+	// change data, and a read that a stored function or a view could turn
+	// into one. What a statement with the copy hint is refused for
+	// (copyhinttx.go); guarded by mu.
+	txWrote bool
+	txRead  bool
 	// unroutedStatus answers SHOW ROUTER STATUS on a connection with no
 	// router (BindStatus).
 	unroutedStatus func(ctx context.Context) [][2]string
