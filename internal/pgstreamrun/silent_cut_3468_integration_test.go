@@ -61,7 +61,8 @@ func cutSilently(t *testing.T, port, keep int) int {
 }
 
 // skipIfNoPacketFilter skips where the kernel gives packet filters on TCP
-// sockets only to root.
+// sockets only to root. The PostgreSQL job of CI runs this test as root and
+// fails unless it passed.
 func skipIfNoPacketFilter(t *testing.T) {
 	t.Helper()
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
