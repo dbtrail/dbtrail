@@ -86,7 +86,7 @@ func copyHintTxPort(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, extr
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Hour)
 	indexDSN := seedFlashbackIndex(t, "alice", now)
-	grants := []string{
+	for _, q := range []string{
 		"CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, status VARCHAR(32))",
 		"INSERT INTO orders VALUES (1,'live'),(2,'live'),(3,'live')",
 		"CREATE TABLE other (id INT NOT NULL PRIMARY KEY)",
