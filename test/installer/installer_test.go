@@ -392,7 +392,8 @@ func TestInstaller_aTakenMySQLPortIsLeftUnpublished(t *testing.T) {
 	if r.failed || !strings.Contains(r.compose(t), `"127.0.0.1:3309:3309"`) {
 		t.Fatalf("with 3309 free the MySQL port must be published on loopback (failed=%v):\n%s", r.failed, portLines(r.compose(t)))
 	}
-	if strings.Contains(r.out, "3309") {
+	// The folder's name ends in a random number, which can hold 3309.
+	if strings.Contains(strings.ReplaceAll(r.out, r.dir, ""), "3309") {
 		t.Errorf("nothing about 3309 should be said when it is free:\n%s", r.out)
 	}
 
