@@ -765,7 +765,7 @@ keep_mysql_config() {
 # whose drop-in changed, to start again on it.
 go_memory() {
   GOMEM_CHANGED=""
-  kb=$(awk '/^MemTotal:/ { print $2 }' "$R/proc/meminfo" 2>/dev/null)
+  kb=$(awk '/^MemTotal:/ { print $2 }' "$R/proc/meminfo" 2>/dev/null) || kb=""
   said=""
   for s in bintrail-console:5 bintrail-pg-router:4; do
     unit=${s%%:*}

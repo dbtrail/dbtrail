@@ -98,7 +98,7 @@ func TestServerInstaller_noGoMemoryLimitWithoutTheMemory(t *testing.T) {
 			} else {
 				putFile(t, p, meminfo)
 			}
-			r := mustInstall(t, root, "DBTRAIL_FOR=postgres")
+			r := mustInstall(t, root, "DBTRAIL_FOR=postgres", "INDEX_DSN=app:s3cret@tcp(db.example.com:3306)/bintrail_index")
 			for _, f := range []string{consoleGoMem, pgRouterGoMem} {
 				if r.exists(f) {
 					t.Errorf("%s written for a machine of unknown memory:\n%s", f, r.file(t, f))
