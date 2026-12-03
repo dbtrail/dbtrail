@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -33,6 +34,7 @@ case "$*" in
     cat > /dev/null
     if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 3; fi
     printf '%s' "$STUB_CONN"
+    [ -z "$STUB_SIGNAL" ] || { kill -s "$STUB_SIGNAL" 0; /bin/sleep 5; }
     exit 0 ;;
   *--print-option-file*)
     if [ -n "$STUB_FAIL" ]; then echo 'there is no server "nope"' >&2; exit 3; fi
@@ -138,6 +140,8 @@ func runConnectWith(t *testing.T, clients []string, scripts map[string]string, e
 	dlog, clog := filepath.Join(dir, "docker.log"), filepath.Join(dir, "client.log")
 	cmd := exec.Command(script, args...)
 	cmd.Dir = dir
+	// A group of its own: a stand-in can signal it, as a terminal does.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdin = strings.NewReader("piped")
 	cmd.Env = append([]string{"PATH=" + bin, "HOME=" + dir, "TMPDIR=" + tmp, "STUB_LOG=" + dlog, "CLIENT_LOG=" + clog}, env...)
 	out, err := cmd.CombinedOutput()

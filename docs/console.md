@@ -700,7 +700,8 @@ page.
   `psql` line is printed. No `PG*` variable of the terminal, no `~/.pgpass` and
   no `~/.psqlrc` is used, so the exports of the quick start, which are your
   PostgreSQL's, change nothing. The password is in a `0600` file of the run,
-  good for the port's own host and port, and goes with it: it is never on a
+  good for the port's own host and port, and goes with it (a `kill -9` of the
+  command leaves the file behind): it is never on a
   command line nor in a variable, and no copy is kept. `psql` is told to
   require channel binding, so it logs in only to a server that has the
   password too (`psql` 12 and older do not know that setting). With an Ed25519

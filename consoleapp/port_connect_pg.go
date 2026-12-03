@@ -39,9 +39,12 @@ import (
 //   - PGCHANNELBINDING=require: psql logs in only to a server that proves it
 //     has the password too, so what else listens on that port is not told it.
 
-// pgPortUser is the user psql logs in as, the one `server add` prints. The
-// port takes any.
-const pgPortUser = "app"
+// pgPortUser is the user psql logs in as. The port takes any user with its
+// password, except that one which is a server's application login opens that
+// server alone (28000 for another), and the monitor's opens none. So it is
+// not the "app" of the printed psql lines, which an application may well be
+// called: it is a name of this command's own.
+const pgPortUser = "dbtrail_connect"
 
 // errPGPortNoAccessFile, errPGPortNoPassword: errPortNoAccessFile and
 // errPortNoPassword for this port.
@@ -52,7 +55,7 @@ var (
 
 // pgPsqlLine is the line for a client run by hand, as `server add` prints it.
 func pgPsqlLine(name string) string {
-	return fmt.Sprintf("  psql \"host=127.0.0.1 port=5433 dbname=%s user=%s sslmode=require\"", mysqlLineUser(name), pgPortUser)
+	return fmt.Sprintf("  psql \"host=127.0.0.1 port=5433 dbname=%s user=app sslmode=require\"", mysqlLineUser(name))
 }
 
 // pgPortTarget finds the PostgreSQL server a `port connect` names. ok is
@@ -308,9 +311,8 @@ func runPortConnectPG(ctx context.Context, c *ctlClient, target string, extra []
 	}
 	servers, err := listServers(ctx, c)
 	if err != nil {
-		// Not known whose port it is: the same request fails again there,
-		// and is said there.
-		return print != "", err
+		// Not known whose port it is, and the error is the list's own.
+		return true, err
 	}
 	s, pg, err := pgPortTarget(servers, target)
 	if print == printPsqlKind {

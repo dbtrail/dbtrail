@@ -2,6 +2,7 @@ package installer
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -19,6 +20,8 @@ const psqlStub = `#!/bin/sh
   printf 'in=%s\n' "$(cat)"
   awk 'BEGIN { for (k in ENVIRON) if (k ~ /^PG/) print "env=" k "=" ENVIRON[k] }'
 } > "$CLIENT_LOG"
+if [ -n "$PSQL_CANCELS" ]; then trap : INT; kill -s INT 0; exit 0; fi
+[ -z "$PSQL_SIGNAL" ] || { kill -s "$PSQL_SIGNAL" 0; /bin/sleep 5; }
 exit ${CLIENT_EXIT:-0}
 `
 
@@ -65,7 +68,7 @@ func TestDbtrailCLI_portConnectPGRunsPsql(t *testing.T) {
 		t.Errorf("PGPASSFILE %q", pf)
 	}
 	run := strings.TrimSuffix(pf, "/pgpass")
-	want := map[string]string{"PGHOST": "127.0.0.1", "PGPORT": "5433", "PGUSER": "app", "PGDATABASE": "shop", "PGPASSFILE": pf, "PGSSLMODE": "require",
+	want := map[string]string{"PGHOST": "127.0.0.1", "PGPORT": "5433", "PGUSER": "dbtrail_connect", "PGDATABASE": "shop", "PGPASSFILE": pf, "PGSSLMODE": "require",
 		"PGCHANNELBINDING": "require", "PGGSSENCMODE": "disable", "PGSSLROOTCERT": run + "/no-root-cert", "PGSSLCERT": run + "/no-client-cert"}
 	if len(v) != len(want) {
 		t.Errorf("variables %v", v)
@@ -155,5 +158,41 @@ func TestDbtrailCLI_portConnectPGEdges(t *testing.T) {
 	r = runConnect(t, []string{"mysql", "psql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_KINDERR=Error: unknown flag: --print-psql"}, "port", "connect", "shop")
 	if args := r.clientField("arg"); r.code != 0 || len(args) < 1 || !strings.HasPrefix(args[0], "--defaults-file=") || strings.Contains(r.out, "unknown flag") {
 		t.Errorf("older container: exit %d %q %s", r.code, args, r.out)
+	}
+}
+
+// However it is ended, the password does not stay: while the container
+// answers with it, and while psql runs.
+func TestDbtrailCLI_portConnectPGSignals(t *testing.T) {
+	for _, sig := range []string{"INT", "TERM", "HUP", "QUIT"} {
+		for _, when := range []string{"STUB_SIGNAL", "PSQL_SIGNAL"} {
+			r := runConnect(t, []string{"psql"}, pgEnv(when+"="+sig), "port", "connect", "shop")
+			if (r.client != "") != (when == "PSQL_SIGNAL") || r.code == 0 {
+				t.Errorf("%s=%s: exit %d client %q %s", when, sig, r.code, r.client, r.out)
+			}
+			if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+				t.Errorf("%s=%s: left behind %v", when, sig, left)
+			}
+		}
+	}
+}
+
+// A Ctrl-C that cancels a statement does not change how psql's end is told.
+func TestDbtrailCLI_portConnectPGCtrlCIsPsqls(t *testing.T) {
+	r := runConnect(t, []string{"psql"}, pgEnv("PSQL_CANCELS=1"), "port", "connect", "shop")
+	if left, _ := os.ReadDir(r.tmp); r.code != 0 || r.client == "" || len(left) != 0 {
+		t.Errorf("exit %d client %q left %v %s", r.code, r.client, left, r.out)
+	}
+}
+
+// A relative TMPDIR is the person's folder's, wherever psql then reads it.
+func TestDbtrailCLI_portConnectPGRelativeTMPDIR(t *testing.T) {
+	r := runConnect(t, []string{"psql"}, pgEnv("TMPDIR=tmp"), "port", "connect", "shop")
+	pf := r.vars()["PGPASSFILE"]
+	if p := r.clientField("pass"); r.code != 0 || !filepath.IsAbs(pf) || len(p) != 1 || !strings.HasSuffix(p[0], pgPw+"|") {
+		t.Errorf("exit %d PGPASSFILE %q %v %s", r.code, pf, p, r.out)
+	}
+	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }

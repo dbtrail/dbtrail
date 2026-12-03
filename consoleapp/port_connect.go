@@ -751,40 +751,39 @@ var (
 func newPortConnectCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "connect <server>[@copy] [client options]",
-		Short: "Open the mysql client, or psql for a PostgreSQL server, logged in, with no password to type",
-		Long: `Open the mysql client (or mariadb, whichever is installed) on the MySQL port,
-logged in as the server:
+		Short: "Open your database's SQL client on DBTrail's port, logged in, with no password to type",
+		Long: `Open your database's SQL client on DBTrail's port, logged in to the server:
 
-  bintrail-console port connect shop          Engine Routing picks who answers each statement
-  bintrail-console port connect shop@copy     only the copy answers
-  bintrail-console port connect shop -e "SELECT COUNT(*) FROM orders" --table
+  bintrail-console port connect shop
 
-What follows the server goes to the client as it is: a database name, -e,
---table. Run it on DBTrail's machine, as root (sudo) on an install without
-Docker. With Docker, the dbtrail command beside docker-compose.yml runs the
-client of the machine Docker runs on.
+What follows the server goes to the client as it is. Run it on DBTrail's
+machine, as root (sudo) on an install without Docker. With Docker, the dbtrail
+command beside docker-compose.yml runs the client of the machine Docker runs on.
 
 The password is the port's own, read from the port's saved setting each time:
 a password replaced in the web interface needs nothing more. The client reads
-it from an option file made for the run, in a folder only this account can
-open, removed when the client ends. A copy is kept in ~/.config/dbtrail/port.cnf
-(the home folder of root, under sudo) for a client run by hand:
+it from a file made for the run, in a folder only this account can open,
+removed when the client ends.
 
-  mysql --defaults-file=/root/.config/dbtrail/port.cnf -u shop
+With a PostgreSQL server the client is psql:
 
-To connect from another machine, use the mysql line of
-bintrail-console port status and the port's password.
-
-With a PostgreSQL server it opens psql on the PostgreSQL port the same way,
-and what follows the server is psql's:
-
-  bintrail-console port connect shop
   bintrail-console port connect shop -c "SELECT count(*) FROM orders"
 
-There is no shop@copy there, and no copy of the password is kept. psql takes
-no PG* variable set in this terminal, no ~/.pgpass and no ~/.psqlrc, and logs
-in with channel_binding=require: with an Ed25519 certificate on the port, use
-the psql line of bintrail-console port status.`,
+psql takes no PG* variable set in this terminal, no ~/.pgpass and no
+~/.psqlrc, and logs in with channel_binding=require: with an Ed25519
+certificate on the port, use the psql line of bintrail-console port status.
+
+With the mysql client, Engine Routing picks who answers each statement, and
+shop@copy is a connection only the copy answers:
+
+  bintrail-console port connect shop@copy
+  bintrail-console port connect shop -e "SELECT COUNT(*) FROM orders" --table
+
+There, a copy of the password file is kept in ~/.config/dbtrail/port.cnf (the
+home folder of root, under sudo) for a client run by hand.
+
+To connect from another machine, use the line of bintrail-console port status
+and the port's password.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return errors.New("name a server: port connect <server>, or <server>@copy for the copy alone")

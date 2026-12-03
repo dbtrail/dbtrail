@@ -119,19 +119,14 @@ cd "$dir"
 # follows names one client or the other. A container older than the question
 # has no psql to open.
 if [ -n "$connect" ]; then
-  tmpd=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/dbtrail-port.XXXXXX") || exit 1
-  # psql runs in the folder the person is in, so a relative TMPDIR will not do.
-  tmpd=$(cd "$tmpd" && pwd)
-  trap 'rm -rf "$tmpd"' EXIT
-  trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP
   rc=0
-  kind=$(set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-psql kind "$3" < /dev/null 2> "$tmpd/said") || rc=$?
-  if [ "$rc" != 0 ] && ! grep -q 'unknown flag' "$tmpd/said"; then
-    cat "$tmpd/said" >&2
+  said=$(set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-psql kind "$3" < /dev/null 2>&1) || rc=$?
+  if [ "$rc" != 0 ] && ! printf '%s\n' "$said" | grep -q 'unknown flag'; then
+    printf '%s\n' "$said" >&2
     echo "dbtrail: DBTrail's container did not say which server \"$3\" is, so no client was run." >&2
     exit "$rc"
   fi
-  if [ "$rc" = 0 ] && [ "$kind" = postgres ]; then
+  if [ "$rc" = 0 ] && printf '%s\n' "$said" | grep -qx postgres; then
     psql=$(command -v psql 2>/dev/null || true)
     if [ -z "$psql" ]; then
       os=""
@@ -170,6 +165,14 @@ if [ -n "$connect" ]; then
       echo "dbtrail: Docker gave the PostgreSQL port's address as \"$addr\", which is not one to connect to." >&2
       exit 1
     fi
+    # An absolute folder: psql runs where the person is, not here.
+    case "${TMPDIR:-/tmp}" in
+      /*) tmpd=${TMPDIR:-/tmp} ;;
+      *) tmpd=$from/$TMPDIR ;;
+    esac
+    tmpd=$(umask 077 && mktemp -d "$tmpd/dbtrail-port.XXXXXX") || exit 1
+    trap 'rm -rf "$tmpd"' EXIT
+    trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP QUIT
     ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-psql connection "$3" < /dev/null > "$tmpd/from-container" ) || rc=$?
     [ "$rc" = 0 ] || exit "$rc"
     db=$(sed -n 's/^database=//p' "$tmpd/from-container")
@@ -193,7 +196,7 @@ if [ -n "$connect" ]; then
     # would be read as a connection string. The last two are files that do
     # not exist: a root.crt or a client certificate in ~/.postgresql is for
     # another PostgreSQL.
-    export PGHOST="$hhost" PGPORT="$hport" PGUSER=app PGDATABASE="$db" PGPASSFILE="$tmpd/pgpass" \
+    export PGHOST="$hhost" PGPORT="$hport" PGUSER=dbtrail_connect PGDATABASE="$db" PGPASSFILE="$tmpd/pgpass" \
       PGSSLMODE=require PGCHANNELBINDING=require PGGSSENCMODE=disable \
       PGSSLROOTCERT="$tmpd/no-root-cert" PGSSLCERT="$tmpd/no-client-cert"
     shift 3
@@ -203,8 +206,6 @@ if [ -n "$connect" ]; then
     "$psql" -X -w "$@" || rc=$?
     exit "$rc"
   fi
-  rm -rf "$tmpd"
-  trap - EXIT INT TERM HUP
 fi
 
 # port connect: the client of this machine, on the address Docker publishes

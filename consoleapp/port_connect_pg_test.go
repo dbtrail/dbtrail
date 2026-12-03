@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/dbtrail/dbtrail/internal/console"
 )
 
@@ -128,7 +130,7 @@ func TestPortConnectPGRunsPsql(t *testing.T) {
 			t.Errorf("%q: ran %d %s %q", name, f.ran, f.path, f.args)
 		}
 		want := map[string]string{"PATH": clientPATH, "HOME": "/root", "TERM": "xterm",
-			"PGHOST": "127.0.0.1", "PGPORT": "5433", "PGUSER": "app", "PGDATABASE": name, "PGPASSFILE": filepath.Join(f.dir, "pgpass"),
+			"PGHOST": "127.0.0.1", "PGPORT": "5433", "PGUSER": "dbtrail_connect", "PGDATABASE": name, "PGPASSFILE": filepath.Join(f.dir, "pgpass"),
 			"PGSSLMODE": "require", "PGCHANNELBINDING": "require", "PGGSSENCMODE": "disable",
 			"PGSSLROOTCERT": filepath.Join(f.dir, "no-root-cert"), "PGSSLCERT": filepath.Join(f.dir, "no-client-cert")}
 		if f.envLen != len(want) {
@@ -297,6 +299,13 @@ func TestPortConnectPGRefusals(t *testing.T) {
 	c.base = "http://203.0.113.9:8090"
 	c.hc = &http.Client{Transport: hostRewrite{to: strings.TrimPrefix(real, "http://")}}
 	try("remote", "shop", "is another one", c, nil, false)
+
+	// The list did not load, let in by a token or by the file: its error.
+	d, c = pgPortDaemon(t, fx, "127.0.0.1:5433", "shop")
+	d.on("GET /api/servers", 500, map[string]any{"error": "the list broke"})
+	try("list failed", "shop", "the list broke", c, nil, false)
+	c.accessFile = ""
+	try("list failed, token", "shop", "the list broke", c, nil, false)
 
 	// A server with nothing to read.
 	d, c = pgPortDaemon(t, fx, "127.0.0.1:5433", "shop")
@@ -503,4 +512,31 @@ func TestServerAddPGOffersPortConnect(t *testing.T) {
 	t.Logf("server add printed:\n%s", out.String())
 	inOrderText(t, out.String(), "From this machine, with no password to type:", "bintrail-console port connect shopdb", "Password: "+pw3440)
 	noOther(t, out.String())
+}
+
+// The help serves either database: someone with a PostgreSQL server does not
+// read another database's name in it.
+func TestPortConnectHelpNamesNoDatabaseButPostgreSQL(t *testing.T) {
+	var cmd *cobra.Command
+	for _, sub := range portCmd.Commands() {
+		if sub.Name() == "connect" {
+			cmd = sub
+		}
+	}
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	defer cmd.SetOut(nil)
+	if err := cmd.Help(); err != nil {
+		t.Fatal(err)
+	}
+	text := cmd.Short + "\n" + out.String()
+	t.Logf("%s", text)
+	if strings.Contains(text, "MySQL") || strings.Contains(strings.ToLower(text), "mariadb") || strings.Contains(strings.SplitN(text, "PostgreSQL", 2)[0], "mysql") {
+		t.Errorf("names another database:\n%s", text)
+	}
+	for _, want := range []string{"psql", "shop@copy", "port.cnf"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("lacks %q", want)
+		}
+	}
 }

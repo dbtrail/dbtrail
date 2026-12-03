@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +24,9 @@ func TestPGRouterView(t *testing.T) {
 	v := s.pgRouterView(context.Background())
 	if !v.Configured || v.Error != "" || v.Status == nil {
 		t.Fatalf("%+v", v)
+	}
+	if data, err := json.Marshal(v); err != nil || !strings.Contains(string(data), `"listen":"127.0.0.1:5433"`) {
+		t.Errorf("the port's address is not in the answer: %s %v", data, err)
 	}
 	st := v.Status
 	if !st.PerServerMode || !st.FreshByDefault || st.Fresh == nil || *st.Fresh || st.Servers["p"].SQLMode != "fresh" || st.Servers["p"].SQLModeFrom != "default" {
