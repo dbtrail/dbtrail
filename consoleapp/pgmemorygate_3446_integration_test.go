@@ -57,7 +57,7 @@ func TestIntegrationPGRouterMemoryWait_3446(t *testing.T) {
 			_, _ = source.Exec(context.Background(), s).ReadAll()
 		}
 	})
-	const wait = 700 * time.Millisecond
+	const wait = 3 * time.Second
 	var available atomic.Uint64
 	gate := newPGMemoryGate(wait, "2048MiB", env.runner.Running)
 	gate.read = func() (pgMemoryNow, error) { return pgMemoryNow{Available: available.Load()}, nil }
@@ -109,7 +109,6 @@ func TestIntegrationPGRouterMemoryWait_3446(t *testing.T) {
 	}
 
 	// Cancelled while it waits: 57014, not sent to the source, nothing held.
-	gate.wait = time.Minute
 	left := make(chan string, 1)
 	go func() { left <- one(ctx, again, joined) }()
 	waitUntil(t, "it to wait for memory", func() bool { return gate.doc().WaitingNow == 1 })

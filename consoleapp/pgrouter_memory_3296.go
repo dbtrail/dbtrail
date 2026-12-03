@@ -497,7 +497,7 @@ func pgMemoryLines(d pgMemoryDoc) string {
 		fmt.Fprintf(&b, "PostgreSQL router: whether that fits is not said: %s. It is read again every minute (/status).\n", d.Why)
 	case "over":
 		if d.ComparedWith == "machine" {
-			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than this machine has. Under heavy reports the machine can swap and the kernel can stop processes for memory, the index MySQL, which capture writes to, among them. A report waits for available memory before it starts (copy_memory in /status), which does not cover what the others take after. Advice: %s.\n",
+			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than this machine has. Under heavy reports the machine can swap and the kernel can stop processes for memory, the index MySQL, which capture writes to, among them. Advice: %s.\n",
 				pgGiB(d.NeedBytes-d.AvailableBytes), d.Advice)
 		} else {
 			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than its ceiling. Under heavy reports its own statements can be stopped for memory. Advice: %s.\n",
