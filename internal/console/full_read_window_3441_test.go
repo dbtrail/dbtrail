@@ -121,7 +121,8 @@ func TestNextFullReadSlot_3441(t *testing.T) {
 		{"across midnight", BackupSchedule{Every: "5m", FullReadsBetween: "22:00-03:00"}, day(2, 21, 58), day(2, 22, 0)},
 		{"whole day", BackupSchedule{Every: "1h", FullReadsBetween: "00:00-24:00"}, day(2, 10, 30), day(2, 11, 0)},
 		{"no window", BackupSchedule{Every: "1h"}, day(2, 10, 30), day(2, 11, 0)},
-		{"36h drifts onto 12:00", BackupSchedule{Every: "36h", FullReadsBetween: "11:00-13:00"}, day(2, 0, 30), time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)},
+		// 36h from the epoch: ..., 12-01 12:00, 12-03 00:00, 12-04 12:00.
+		{"36h drifts onto 12:00", BackupSchedule{Every: "36h", FullReadsBetween: "11:00-13:00"}, day(2, 0, 30), day(4, 12, 0)},
 		{"no slot inside", BackupSchedule{Every: "6h", FullReadsBetween: "02:00-05:00"}, day(2, 10, 30), time.Time{}},
 		{"daily outside the window", BackupSchedule{Every: "1d", At: "06:00", FullReadsBetween: "02:00-05:00"}, day(2, 10, 30), time.Time{}},
 	} {
@@ -130,10 +131,10 @@ func TestNextFullReadSlot_3441(t *testing.T) {
 			t.Errorf("%s: NextFullReadSlot = %s, want %s", c.name, got, c.want)
 		}
 	}
-	// 36h from the epoch: 1970-01-01 00:00, 01-02 12:00, 01-04 00:00...
-	// pinned so the case above is not luck of the date.
-	if got := parse(BackupSchedule{Every: "36h"}).SlotAtOrBefore(time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)); got.Hour() != 12 {
-		t.Fatalf("fixture: the 36h grid does not land on 12:00 on 2026-12-02 (%s)", got)
+	// The 36h case's fixture: 12-03 00:00 is a slot (outside 11:00-13:00),
+	// so the answer skips a real slot rather than landing on the first one.
+	if got := parse(BackupSchedule{Every: "36h"}).NextRun(day(2, 0, 30)); !got.Equal(day(3, 0, 0)) {
+		t.Fatalf("fixture: the 36h grid's next slot after 12-02 00:30 is %s, want 12-03 00:00", got)
 	}
 }
 

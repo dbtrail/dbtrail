@@ -636,7 +636,10 @@ page.
 - `snapshot schedule <server> --every 1h` changes how often the copy is
   updated from the recorded changes, without reading the database again;
   `--off` stops the updates. A new server already has one every 5m: lengthen
-  it only to update less often.
+  it only to update less often. `--full-reads-between 02:00-05:00` (UTC)
+  keeps the full reads DBTrail starts on its own to that window, and
+  `--full-reads-any-time` removes it; see
+  [When DBTrail reads your whole database](full-reads.md#keeping-these-full-reads-to-a-window).
 - `port connect <server>` opens the `mysql` client (or `mariadb`, whichever
   is installed) on the MySQL port, logged in as the server, with no password
   to type. `port connect <server>@copy` is a connection only the copy answers.

@@ -68,6 +68,32 @@ Four rules sit on top of the table:
 - **A table that was truncated, dropped and created again, or changed in its columns is read again alone** ([#2640](https://github.com/dbtrail/dbtrail/issues/2640)). When every table an update refused was refused for a statement of that kind, the next step is not a full read: DBTrail reads only those tables from your MySQL, waits up to 5 minutes for capture to pass the point of that read, and makes one snapshot of every table at one moment, the other tables updated from the recorded changes as usual. The Snapshots page says so for that run ("This update ran because the update before it was refused for 1 table ..."), and the daemon log names the tables. It is a read of those tables, not of the server, so the daily limit below neither counts it nor holds it back. It does not apply, and the full read is taken as before, when a refused table has another reason (a capture gap, a renumbered binary log, the catch-all `refused`), when every table of the server was refused, when the list of refused tables was cut short, on a PostgreSQL server, and on a server read with lock mode `no-lock` or `safe-no-lock`. Every way that read can end without a snapshot also takes the full read as before, with the same reason on the page and under the same daily limit: capture does not reach it in 5 minutes (a source that writes nothing after the read is reached as soon as capture saves its position past it, except when that position cannot show it, as with capture by GTID or a binary log rotated after the last transaction: then it ends here), an error, the table refused again, the table gone from the source. One does not: a read that runs out of disk space in the working folder takes no full read, which would need that space too, and the slot says so with both reasons. A table is read again alone once; if it is refused again before an update or a full read goes through, the full read follows. `--baseline-reread-refused-tables=false` (`baseline-reread-refused-tables = false` in `dbtrail.cnf`, or `BINTRAIL_BASELINE_REREAD_REFUSED_TABLES=false`) turns this off: every such refusal then takes the full read.
 - **At most one full read a day in place of a failed update.** A cause that a full read does not cure would otherwise read production at every slot. After one such read, the next failed update inside 24 hours is recorded as skipped, with the time the next read is allowed, and the copy stays at its last snapshot until then. Full reads you asked for, and the ones that bring in new tables, neither count nor wait.
 - **A daemon that may not take full reads takes none.** Full reads need the setting that shows the **Read database now** button (`BASELINE_TRIGGER`, on by default in the compose stack). Without it the slot is skipped, the Snapshots page says why, and the copy waits.
+- **A window keeps these full reads to the hours you choose**, when you set one: see [the next section](#keeping-these-full-reads-to-a-window).
+
+## Keeping these full reads to a window
+
+Every full read in the table above, except the one you asked for, starts at whatever time the slot falls. A full read takes the same global lock as the first snapshot and keeps transactions open on your MySQL for as long as it reads, so on a production server you may want them only during a maintenance window. Set one per server, in UTC ([#3441](https://github.com/dbtrail/dbtrail/issues/3441)):
+
+```bash
+sudo dbtrail snapshot schedule shop --full-reads-between 02:00-05:00
+```
+
+or in the **Full reads DBTrail starts on its own, only between** box of the schedule on the Snapshots page. `--full-reads-any-time` (or an empty box) removes it, which is the default: any hour.
+
+- **Outside the window**, a slot whose full read was chosen because an update would cost clearly more runs that update instead. Every other full read the slot would take (a first snapshot, a previous snapshot that cannot be read, an index that may be missing changes) is not replaced by anything: the slot is skipped, and the reason says so.
+- **After an update**, the full read in place of a failed one, the read of refused tables alone (it takes the same global lock), and the full read that brings in new tables wait too. The slot says what waits and until when, and the copy stays at its last snapshot meanwhile. A read that waits does not use up the once-a-day limit.
+- **The first slot inside the window takes it.** For a read that follows an update, that is the first update that ends inside the window, so a window shorter than an update leaves those reads no time to start.
+- **What you ask for is not held**: **Read database now**, `dbtrail snapshot run`, and **Read the whole database again every**.
+- **Shapes**: a window may cross midnight (`22:00-03:00`), `00:00-24:00` is the whole day, and the end is not inside it (`02:00-05:00` allows 04:59, not 05:00). A window that starts where it ends is refused, and so is one that no run of the schedule starts in (`every 6h` at 00:00 with `02:00-05:00`): its full reads could never start.
+
+`dbtrail snapshot status shop` and the Snapshots page say it while a full read waits:
+
+```
+Updates: every 5m, from the recorded changes.
+  Full reads DBTrail starts on its own: only between 02:00 and 05:00 UTC.
+  Next update: 2026-12-02T15:10:00Z (in 3m), from the recorded changes.
+  A full read is waiting for 02:00 UTC (in 10h). DBTrail starts full reads on its own only between 02:00 and 05:00 UTC. It is needed because an update from the recorded changes would take longer than a full read.
+```
 
 ## A quiet server whose source cannot be asked
 
