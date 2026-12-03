@@ -1,10 +1,15 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
+
+	"github.com/dbtrail/dbtrail/internal/config"
 )
 
 // PUT and DELETE /api/servers/{id}/route: the forwarding account of one
@@ -18,7 +23,8 @@ import (
 
 // handleRouteUserPut serves PUT /api/servers/{id}/route: {"user": ...,
 // "password": ...}. A user alone keeps the password when it is the stored
-// account's; a password alone replaces the stored account's.
+// account's; a password alone replaces the stored account's. On a MySQL or
+// MariaDB the login is tried first, and one that fails saves nothing.
 func (s *Server) handleRouteUserPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		User     *string `json:"user"`
@@ -68,15 +74,29 @@ func (s *Server) saveRouteUser(w http.ResponseWriter, r *http.Request, req serve
 		writeJSONError(w, http.StatusConflict, "the command-line server cannot be edited; it mirrors --index-dsn")
 		return
 	}
+	// The login is tried before anything is saved, and outside the registry's
+	// lock: it is network time (routeProbeTimeout at most), and every other
+	// request of the interface waits on that lock.
+	try := s.tryRouteLogin(r.Context(), id, req)
+	if try.err != "" {
+		writeJSONError(w, http.StatusBadRequest, try.err)
+		return
+	}
 	// Worked out and saved under one hold of the registry's lock, from the
 	// entry as it is at that moment: every other field is the one stored.
 	var old, saved ServerEntry
-	var buildErr error
+	var buildErr, changedErr error
 	err := s.cm.reg.UpdateWith(id, func(cur ServerEntry) (ServerEntry, bool) {
 		old = cur
 		dsn, err := buildRouteDSN(req, cur.RouteDSN, cur.SourceDSN, cur.SourceDSN, cur.SourceFlavor())
 		if err != nil {
 			buildErr = err
+			return cur, false
+		}
+		// The entry may have changed while the login was being tried (its
+		// address, its TLS): what is saved is what was tried, or nothing.
+		if s.routeLoginNeeded(cur, dsn) && (dsn != try.dsn || cur.SourceSSL() != try.ssl) {
+			changedErr = errors.New("the server was changed while the forwarding user's login was being tried, so nothing was saved; try again")
 			return cur, false
 		}
 		cur.RouteDSN = dsn
@@ -86,6 +106,9 @@ func (s *Server) saveRouteUser(w http.ResponseWriter, r *http.Request, req serve
 	switch {
 	case buildErr != nil:
 		writeJSONError(w, http.StatusBadRequest, buildErr.Error())
+		return
+	case changedErr != nil:
+		writeJSONError(w, http.StatusConflict, changedErr.Error())
 		return
 	case errors.Is(err, ErrUnknownServer):
 		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
@@ -98,7 +121,74 @@ func (s *Server) saveRouteUser(w http.ResponseWriter, r *http.Request, req serve
 	if forwardChanged(old, saved) {
 		s.dropRoutedConns(id, "the account the port forwards with changed", forwardDSNOf(old), old.SourceSSL())
 	}
-	writeJSON(w, http.StatusOK, s.entryDTO(saved))
+	if try.dsn != "" {
+		// This login worked just now: whatever the Connect page says about
+		// the source having refused it is over, as in probeRouteAccount.
+		s.routing.setAccountRefused(id, "")
+	}
+	dto := s.entryDTO(saved)
+	dto.RouteNotTried = try.notTried
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// routeLoginTry is what came of trying the forwarding account a request would
+// save. All zero: there is no login to try (a removal, a PostgreSQL, an
+// account saveRouteUser itself refuses or that the port never opens).
+type routeLoginTry struct {
+	// dsn and ssl: the login worked, with exactly these.
+	dsn string
+	ssl config.SSL
+	// notTried: this process has no client to log in with, and why.
+	notTried string
+	// err: the login failed, worded for the person. Never a password.
+	err string
+}
+
+// tryRouteLogin logs in with the forwarding account req would leave server id
+// with, as the MySQL port would: same address, same TLS, the port's own
+// client. Saved untried, an account that does not exist was found by the
+// port's first client, as error 2006, after the command had said "forwards
+// as".
+func (s *Server) tryRouteLogin(ctx context.Context, id string, req serverRequest) routeLoginTry {
+	cur, ok := s.cm.reg.Get(id)
+	if !ok {
+		return routeLoginTry{} // the save says so
+	}
+	dsn, err := buildRouteDSN(req, cur.RouteDSN, cur.SourceDSN, cur.SourceDSN, cur.SourceFlavor())
+	if err != nil {
+		return routeLoginTry{} // the save says so
+	}
+	if !s.routeLoginNeeded(cur, dsn) {
+		if s.routeAccountProbe == nil && routeLoginPossible(cur, dsn) {
+			return routeLoginTry{notTried: "this DBTrail process serves no MySQL port to forward from"}
+		}
+		return routeLoginTry{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, routeProbeTimeout)
+	defer cancel()
+	ssl := cur.SourceSSL()
+	if err := s.routeAccountProbe(ctx, dsn, ssl, routeProbeTimeout); err != nil {
+		text := scrubDSNError(err, dsn)
+		slog.Info("console: forwarding user not saved, its login failed", "id", id, "user", config.DSNUser(dsn), "error", text)
+		return routeLoginTry{err: fmt.Sprintf("DBTrail could not log in as %s to %s, as its MySQL port would: %s. Nothing was saved",
+			config.DSNUser(dsn), config.DSNHost(dsn), text)}
+	}
+	return routeLoginTry{dsn: dsn, ssl: ssl}
+}
+
+// routeLoginPossible: dsn is an account the MySQL port would open for cur. Not
+// a removal, not a PostgreSQL, and not the capture account, which the port
+// never opens: the answer says that one is set and refused.
+func routeLoginPossible(cur ServerEntry, dsn string) bool {
+	if cur.SourceFlavor() == FlavorPostgres {
+		return false
+	}
+	state, _ := routeAccountState(dsn, cur.SourceDSN)
+	return state == routeSeparate
+}
+
+func (s *Server) routeLoginNeeded(cur ServerEntry, dsn string) bool {
+	return s.routeAccountProbe != nil && routeLoginPossible(cur, dsn)
 }
 
 // saveCaptureAnswer saves the answer about forwarding with the capture

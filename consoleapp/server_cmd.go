@@ -439,14 +439,15 @@ func runServerForwardUser(ctx context.Context, c *ctlClient, name string, f fwdF
 	if password == "" {
 		return errors.New("the password is empty")
 	}
-	if err := setForwardUser(ctx, c, s, user, password); err != nil {
+	notTried, err := setForwardUser(ctx, c, s, user, password)
+	if err != nil {
 		return err
 	}
 	if s.Flavor == console.FlavorPostgres {
 		fmt.Fprintln(out, pgForwardsAsLine(s.Name, user))
 		return nil
 	}
-	fmt.Fprintf(out, "%q forwards as %s. Engine Routing uses it once it is on:  bintrail-console port routing on\n", s.Name, user)
+	fmt.Fprintf(out, "%s Engine Routing uses it once it is on:  bintrail-console port routing on\n", forwardsAsLine(s.Name, user, notTried))
 	return nil
 }
 
@@ -462,24 +463,35 @@ func sourceWord(s ctlServer) string {
 // setForwardUser saves user as server s's forwarding account and checks
 // that DBTrail says so. The capture user is refused before anything is sent:
 // the port never forwards as it, and saving it would leave an account that
-// does nothing. Shared by `server forward-user` and `server add`.
-func setForwardUser(ctx context.Context, c *ctlClient, s ctlServer, user, password string) error {
+// does nothing. The daemon tries the login of a MySQL or MariaDB account
+// before it saves it, and refuses one that fails; notTried is why it could
+// not try. Shared by `server forward-user` and `server add`.
+func setForwardUser(ctx context.Context, c *ctlClient, s ctlServer, user, password string) (notTried string, err error) {
 	if s.SourceUser != "" && user == s.SourceUser {
-		return fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
+		return "", fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
 	}
 	var saved ctlServer
 	if err := c.do(ctx, http.MethodPut, "/api/servers/"+s.ID+"/route", map[string]string{"user": user, "password": password}, &saved); err != nil {
-		return err
+		return "", err
 	}
 	if !saved.HasRoute || saved.RouteUser != user {
-		return fmt.Errorf("DBTrail took the request and %q does not forward as %s. See `bintrail-console server list`", s.Name, user)
+		return "", fmt.Errorf("DBTrail took the request and %q does not forward as %s. See `bintrail-console server list`", s.Name, user)
 	}
 	// Saved, and of no use: the daemon knows the capture user better than
 	// this command does (a name the list did not carry).
 	if saved.RouteIsCapture {
-		return fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
+		return "", fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
 	}
-	return nil
+	return saved.RouteNotTried, nil
+}
+
+// forwardsAsLine says a MySQL or MariaDB server forwards as user, or, when
+// the login could not be tried, that it is set and not known to work.
+func forwardsAsLine(name, user, notTried string) string {
+	if notTried != "" {
+		return fmt.Sprintf("%q is set to forward as %s. Its login was not tried: %s.", name, user, notTried)
+	}
+	return fmt.Sprintf("%q forwards as %s.", name, user)
 }
 
 // addForwardUser sets the forwarding account of a server `server add` just
@@ -522,10 +534,11 @@ func addForwardUser(ctx context.Context, c *ctlClient, in addInput, res ctlCheck
 	if s.SourceUser == "" {
 		s.SourceUser = in.User
 	}
-	if err := setForwardUser(ctx, c, s, user, password); err != nil {
+	notTried, err := setForwardUser(ctx, c, s, user, password)
+	if err != nil {
 		return fmt.Errorf("%w: %v\nSet it once that is fixed:  bintrail-console server forward-user %s -u %s -p", errAddedNoForward, err, mysqlLineUser(res.Name), user)
 	}
-	fmt.Fprintf(out, "%q forwards as %s.\n\n", res.Name, user)
+	fmt.Fprintf(out, "%s\n\n", forwardsAsLine(res.Name, user, notTried))
 	return nil
 }
 
@@ -898,6 +911,9 @@ type ctlServer struct {
 	// RouteIsCapture: the saved forwarding account is the one DBTrail
 	// captures with, which the port refuses to forward as.
 	RouteIsCapture bool `json:"route_is_capture,omitempty"`
+	// RouteNotTried: in the answer to saving a forwarding user, why its login
+	// was not tried; empty when it was, and worked.
+	RouteNotTried string `json:"route_not_tried,omitempty"`
 	// ForwardWithCaptureAccount is the saved answer about forwarding with
 	// the capture account (#3054).
 	ForwardWithCaptureAccount bool `json:"forward_with_capture_account,omitempty"`

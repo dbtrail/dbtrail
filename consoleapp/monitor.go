@@ -445,6 +445,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 		}
 	default:
 		opts = append(opts, doctor.ForConsole(), doctor.WithLoopbackRetry(m.loopbackRetry), doctor.WithSourceSSL(e.SourceSSL()))
+		if upConsoleBaselineTrigger {
+			// This daemon takes the first copy (dbtrail snapshot run).
+			opts = append(opts, doctor.WithFullReadLock(fullReadLockOf(m.registry)))
+		}
 		w := m.rotationWindow(ctx, e.DSN)
 		opts = append(opts, doctor.WithRotationWindow(w.Note, w.Guard.Blocked, w.Guard.Oldest))
 		r = doctor.Build(ctx, e.SourceDSN, e.DSN, e.Schemas, w.Retain, opts...)
