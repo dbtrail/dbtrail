@@ -792,6 +792,7 @@ func sessionErr(format string, args ...any) wireResult {
 // true across engine bumps). allowed_paths (single files) also exists there
 // and is not needed: the copy is whole directories.
 var sandboxSettings = []string{
+	"allocator_bulk_deallocation_flush_threshold",
 	"default_collation",
 	"default_null_order",
 	"ieee_floating_point_ops",
@@ -907,7 +908,19 @@ type spillSpec struct {
 // the job is read (#2236), because the first of each kind is slow (setting
 // an ICU collation, when that was the default, took about 7 ms of the 12 a
 // short statement spent between its job and its first row).
+//
+// The first returns freed memory to the kernel before a large reservation
+// (#3444). DuckDB frees into its own jemalloc, which keeps the pages resident
+// for about a second, so a hash table that grows by a large block is charged
+// to the worker's cgroup on top of the pages it just left: past memory_limit,
+// and toward the ceiling (fence.go) where the kernel stops the worker. When
+// a single reservation is larger than this setting DuckDB purges jemalloc
+// first; at its default, 512 MiB, almost none is in a worker with a 2 GiB
+// limit. "64MB" is the measured value and is decimal on purpose: the test is
+// "larger than", and a hash table's pointers grow in powers of two, so 64MiB
+// would let the 64 MiB block through.
 var fixedSettings = []string{
+	"SET allocator_bulk_deallocation_flush_threshold = '64MB'",
 	"SET autoinstall_known_extensions = false",
 	"SET autoload_known_extensions = false",
 	"SET default_collation = 'nocase'",
