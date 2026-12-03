@@ -247,6 +247,13 @@ func TestDbtrailCLI_portConnectEdges(t *testing.T) {
 	if r.code != 1 || r.client != "" || !strings.Contains(r.out, "could not be checked") {
 		t.Errorf("length check failing: exit %d client %q out %s", r.code, r.client, r.out)
 	}
+	// The check of the file as written, on its own: an awk that passes what
+	// the container printed and fails on the client's file.
+	realAwk, _ := exec.LookPath("awk")
+	r = runConnectWith(t, []string{"mysql"}, map[string]string{"awk": "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in */port.cnf) exit 1 ;; esac\nexec " + realAwk + " \"$@\"\n"}, []string{"STUB_PORT=127.0.0.1:3309"}, "port", "connect", "shop")
+	if r.code != 1 || r.client != "" || !strings.Contains(r.out, "the client's option file has a line longer") {
+		t.Errorf("final file check: exit %d client %q out %s", r.code, r.client, r.out)
+	}
 	// A line just past the bound is refused; one at it is taken.
 	for n, ok := range map[int]bool{512 - len("user="): true, 513 - len("user="): false} {
 		r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FILE=[client]\nuser=" + strings.Repeat("u", n) + "\npassword=" + pw + "\n"}, "port", "connect", "shop")

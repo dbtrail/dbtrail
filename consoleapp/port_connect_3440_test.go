@@ -216,6 +216,13 @@ func TestPortClientOptions3440(t *testing.T) {
 			t.Errorf("user of %d bytes written: %d bytes", len(v), len(text))
 		}
 	}
+	// The second check, on whole lines.
+	if err := shortOptionLines("[client]\nuser=" + strings.Repeat("u", maxOptionValue+16-len("user=")) + "\n"); err != nil {
+		t.Errorf("a line at the bound: %v", err)
+	}
+	if err := shortOptionLines("[client]\nuser=" + strings.Repeat("u", 4096) + "pager=/bin/sh\n"); err == nil {
+		t.Error("a 4 KiB line passed the line check")
+	}
 	if got, err := optionValue(strings.Repeat("x", maxOptionValue)); err != nil || len(got) != maxOptionValue {
 		t.Errorf("a value of exactly %d bytes: %v", maxOptionValue, err)
 	}

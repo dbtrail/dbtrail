@@ -203,13 +203,22 @@ func portClientOptions(f *console.FlashbackFile, user string) (string, error) {
 		fmt.Fprintf(&b, "user=%s\n", u)
 	}
 	fmt.Fprintf(&b, "password=%s\n", pw)
-	// Every line well inside what the client reads as one.
-	for _, line := range strings.Split(b.String(), "\n") {
-		if len(line) > maxOptionValue+16 {
-			return "", errors.New("a line of the MySQL port's option file would be too long")
-		}
+	if err := shortOptionLines(b.String()); err != nil {
+		return "", err
 	}
 	return b.String(), nil
+}
+
+// shortOptionLines checks every line of an option file's text is well
+// inside what the client reads as one: a second check, after each value was
+// bounded on its own.
+func shortOptionLines(text string) error {
+	for _, line := range strings.Split(text, "\n") {
+		if len(line) > maxOptionValue+16 {
+			return errors.New("a line of the MySQL port's option file would be too long")
+		}
+	}
+	return nil
 }
 
 // readPortSetting reads the port's saved setting, checking first that it is
