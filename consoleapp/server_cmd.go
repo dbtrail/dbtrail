@@ -1070,7 +1070,13 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			fmt.Fprintf(out, "Next, the first copy of its tables:  bintrail-console snapshot run %s\n", res.Name)
 			return err
 		}
-		printNewServerPort(out, res.Port, res.Name, in.FwdUser == "")
+		// Saved for port connect before anything is printed about the port,
+		// which says whether it was.
+		var saved portSaved
+		if res.Port != nil && res.Port.Enabled != nil && *res.Port.Enabled {
+			saved = savePortClientFile(c, &res.Port.ctlPort)
+		}
+		printNewServerPort(out, res.Port, res.Name, in.FwdUser == "", saved)
 		if err := addForwardUser(ctx, c, in, res, out); err != nil {
 			fmt.Fprintf(out, "Next, the first copy of its tables:  bintrail-console snapshot run %s\n", res.Name)
 			return err
@@ -1110,17 +1116,19 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	}
 }
 
-// printNewServerPort says where the MySQL port stands after a server was
-// added (#2686). Adding the first server turns the port on, with Engine
-// Routing on, and this is the one place its password is shown. Nothing is
-// printed for a DBTrail that says nothing about the port (an older one): the
-// lines after it are then the ones it always printed.
 // portPasswordKeptLine is what adding the first server says about the port's
 // password when one was made before the server was added: it is kept, so the
 // answer shows none.
 const portPasswordKeptLine = "Its password is the one made before this server was added, which is not shown again. If it was not kept, make a new one:  bintrail-console port new-password"
 
-func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwardYet bool) {
+// printNewServerPort says where the MySQL port stands after a server was
+// added (#2686). Adding the first server turns the port on, with Engine
+// Routing on, and this is the one place its password is shown. Nothing is
+// printed for a DBTrail that says nothing about the port (an older one): the
+// lines after it are then the ones it always printed. saved is what saving
+// the password for port connect came to (#3440): when it was saved, the port
+// connect line comes first and the mysql line is for other machines.
+func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwardYet bool, saved portSaved) {
 	if p == nil || p.Enabled == nil {
 		return
 	}
@@ -1133,9 +1141,19 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if !p.RoutingOn {
 			routing = "off, as it was saved"
 		}
-		fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. The user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, p.where(), user)
-		if p.Password != "" {
+		if saved.path != "" {
+			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, portConnectLine(user), p.where(), user)
+		} else {
+			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. The user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, p.where(), user)
+		}
+		if p.Password != "" && saved.path != "" {
+			fmt.Fprintf(out, "Password: %s\nIt is shown only now, and saved on this machine in %s, the file port connect reads.\n", p.Password, saved.path)
+		} else if p.Password != "" {
 			fmt.Fprintf(out, "Password (shown only now, keep it): %s\n", p.Password)
+		} else if p.HasPassword && saved.path != "" {
+			// Made before the server was added, and kept: not shown, and
+			// port connect has it all the same.
+			fmt.Fprintf(out, "Its password is the one made before this server was added. It is saved on this machine in %s, the file port connect reads.\n", saved.path)
 		} else if p.HasPassword {
 			// A password was made before the server was added, and it was
 			// kept: there is none to show, and none is missing.
@@ -1144,6 +1162,9 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 			// Turned on by this request and no password in the answer: the
 			// person must not be left thinking one was shown.
 			fmt.Fprintln(out, "No password came with the answer. Make one:  bintrail-console port new-password")
+		}
+		if saved.err != nil {
+			fmt.Fprintf(out, "It was not saved for port connect: %v\n", saved.err)
 		}
 		fmt.Fprintf(out, "Statements for %q are answered once its first copy is ready.\n", name)
 		if noForwardYet {
@@ -1154,7 +1175,14 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if p.RoutingOn {
 			routing = "on"
 		}
-		fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has:\n\n  mysql -h %s -u %s -p\n", routing, p.where(), user)
+		if saved.path != "" {
+			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name and the password is the one the port already has:\n\n  mysql -h %s -u %s -p\n", routing, portConnectLine(user), p.where(), user)
+		} else {
+			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has:\n\n  mysql -h %s -u %s -p\n", routing, p.where(), user)
+			if saved.err != nil {
+				fmt.Fprintf(out, "Its password was not saved for port connect: %v\n", saved.err)
+			}
+		}
 	case p.NotTurnedOn != "":
 		fmt.Fprintf(out, "\nThe MySQL port was not turned on: %s.\n", strings.TrimRight(p.NotTurnedOn, "."))
 	default:

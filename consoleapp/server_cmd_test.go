@@ -1320,7 +1320,7 @@ func TestServerAddSaysWhereThePortStands(t *testing.T) {
 func TestServerAddPortLineLeavesAnUnsafeNameToThePerson(t *testing.T) {
 	on := true
 	var out bytes.Buffer
-	printNewServerPort(&out, &ctlNewServerPort{ctlPort: ctlPort{Enabled: &on, RoutingOn: true, Password: "bfp_x"}, TurnedOn: true}, "my shop; rm", true)
+	printNewServerPort(&out, &ctlNewServerPort{ctlPort: ctlPort{Enabled: &on, RoutingOn: true, Password: "bfp_x"}, TurnedOn: true}, "my shop; rm", true, portSaved{})
 	if !strings.Contains(out.String(), "-u <server name> -p") || strings.Contains(out.String(), "-u my shop") {
 		t.Fatalf("the mysql line:\n%s", out.String())
 	}
@@ -1369,7 +1369,7 @@ func TestServerAddPortTexts_afterSomethingWasSavedBeforeTheFirstServer(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			printNewServerPort(&out, &tc.port, "shop", false)
+			printNewServerPort(&out, &tc.port, "shop", false, portSaved{})
 			t.Logf("MySQL:%s", out.String())
 			if out.String() != tc.want {
 				t.Errorf("got:\n%q\nwant:\n%q", out.String(), tc.want)

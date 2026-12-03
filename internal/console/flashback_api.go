@@ -79,6 +79,12 @@ type flashbackStatusDTO struct {
 	// Notice, when set, is why nothing answers on the port although it is
 	// on (Config.FlashbackNotice). Only while the port is saved as on.
 	Notice string `json:"notice,omitempty"`
+	// SettingsFile is the path of the port's saved setting, the file that
+	// holds its password (#3440). The path is not the secret: the file is
+	// 0600, and `port connect`, run as root on this machine, reads the
+	// password from it to write the client option file. Empty when the
+	// address was set at startup or this console keeps no file.
+	SettingsFile string `json:"settings_file,omitempty"`
 }
 
 // routingStatusDTO: whether MySQL answers on the port, under which rule, and
@@ -164,6 +170,7 @@ func (s *Server) flashbackStatus() flashbackStatusDTO {
 		dto.TLSFingerprint = fp
 	}
 	if !startup {
+		dto.SettingsFile = path
 		dto.HasPassword, dto.PasswordCreatedAt = saved.Password != "", saved.PasswordCreatedAt
 		// The file's own word, as flashbackManageable reads it: the router
 		// follows the file, not what this process remembers of it.
