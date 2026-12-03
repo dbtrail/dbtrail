@@ -210,9 +210,6 @@ func (g *pgMemoryGate) enter(opts pgshim.RunOptions) (release func(), in bool) {
 // out and the statement can go to its source, or ctx's when the client left;
 // nothing is held with one.
 func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, turnFree func() bool) (release func(), err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	w := &pgMemoryWaiter{}
 	g.mu.Lock()
 	g.line = append(g.line, w)

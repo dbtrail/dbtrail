@@ -175,6 +175,11 @@ func TestPlace_teachesNothing_3446(t *testing.T) {
 	if n := l.last(); n.WrittenOrder != WrittenOrderRemembered {
 		t.Fatalf("not remembered: %+v", n)
 	}
+	l.mu.Lock()
+	if !l.placed {
+		t.Error("the run was not told it has its place")
+	}
+	l.mu.Unlock()
 	mu.Lock()
 	if places != 2 || left != 2 {
 		t.Errorf("%d places, %d given back, want 2", places, left)

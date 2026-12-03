@@ -835,3 +835,66 @@ func TestPGRouter_startsWithTheMemoryGate_3446(t *testing.T) {
 		})
 	}
 }
+
+// The wait ends when it is over, not at the next look after it.
+func TestPGMemoryGate_endsOnTime_3446(t *testing.T) {
+	g := newTestGate(50*time.Millisecond, 0)
+	g.recheck = time.Hour
+	defer gateEnter(t, g, reportRun)()
+	select {
+	case e := <-gateAsync(context.Background(), g, reportRun):
+		if e.err == nil {
+			t.Error("let in")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting for its next look")
+	}
+}
+
+// A report that waited for memory takes a turn again before it runs, and
+// gives its memory back when it leaves while it waits for that turn.
+func TestPGCopyLanes_memoryThenATurn_3446(t *testing.T) {
+	l := newTestLanes(3, sqlsandbox.NoMaxWait, 9)
+	g := newTestGate(time.Minute, 0)
+	l.memory = g.pgMemoryGate
+	first, err := l.place(context.Background(), reportRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaves := range []bool{true, false} {
+		g.mem.Store(&pgMemoryNow{})
+		ctx, cancel := context.WithCancel(context.Background())
+		ch := make(chan laneEntered, 1)
+		go func() {
+			r, err := l.place(ctx, reportRun)
+			ch <- laneEntered{r, err}
+		}()
+		laneWaitFor(t, "it to wait for memory", func() bool { return g.doc().WaitingNow == 1 && l.numbers().LongAdmitted == 1 })
+		other, err := l.place(context.Background(), longRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.mem.Store(&pgMemoryNow{Available: 1 << 40})
+		laneWaitFor(t, "it to wait for a turn", func() bool { return g.doc().RunningNow == 2 && l.numbers().LongWaiting == 1 })
+		laneNotYet(t, "a report with no turn free", ch)
+		if leaves {
+			cancel()
+			if e := <-ch; !errors.Is(e.err, context.Canceled) {
+				t.Errorf("%v", e.err)
+			}
+			other()
+		} else {
+			other()
+			r := laneGotIn(t, "it, the turn free", ch)
+			if n := l.numbers(); n.LongAdmitted != 2 {
+				t.Errorf("it runs without a turn: %+v", n)
+			}
+			r()
+		}
+		cancel()
+		if d, n := g.doc(), l.numbers(); d.RunningNow != 1 || n.LongAdmitted != 1 || n.LongWaiting != 0 {
+			t.Errorf("leaves %v: %+v %+v", leaves, d, n)
+		}
+	}
+	first()
+}
