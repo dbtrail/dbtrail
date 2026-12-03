@@ -757,14 +757,13 @@ A `smart` shutdown refuses new connections and waits for the open ones to end. A
 | A snapshot or a check that is reading the source | yes, until it ends |
 | What the web interface, the port and the health reading (every 30 seconds) ask on their own | only while the read runs |
 
-Only the first two rows were measured, on PostgreSQL 17 with capture connected and nothing else: the smart
-shutdown was still waiting when its 25 second limit ended, and it finished within
-a tenth of a second once the catalog sessions were closed, with the replication
-stream still open. With capture stopped it took 0.1 seconds.
+Only the first two rows were measured, on PostgreSQL 17 with capture connected
+and nothing else: the smart shutdown was still waiting when its 25 second limit
+ended, and it finished within a tenth of a second once the catalog sessions were
+closed, with the replication stream still open. With capture stopped it took 0.1 seconds.
 
-CloudNativePG starts with a smart shutdown when the pod of the primary is deleted
-(a node drain, for example), and waits `smartShutdownTimeout`, 180 seconds by
-default, before a fast one. A switchover you ask it for uses a fast one, by its
+CloudNativePG starts with a smart shutdown when the pod of the primary is deleted,
+and waits `smartShutdownTimeout`, 180 seconds by default, before a fast one. A switchover you ask it for uses a fast one, by its
 documentation. Deleting that pod stopped writes for 180 seconds with DBTrail
 connected, against 2.7 without it. With this it was 6.8 seconds:
 
