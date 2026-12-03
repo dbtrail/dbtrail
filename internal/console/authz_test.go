@@ -77,6 +77,7 @@ var registeredAPIPatterns = []struct{ method, pattern string }{
 	{"GET", "/api/servers/{}/first-run"},
 	{"POST", "/api/servers/{}/baseline"},
 	{"GET", "/api/servers/{}/baseline"},
+	{"GET", "/api/servers/{}/baseline/estimate"},
 	{"POST", "/api/servers/{}/baseline/restore"},
 	{"GET", "/api/servers/{}/baseline/restore"},
 	{"POST", "/api/servers/{}/sql-export"},

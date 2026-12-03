@@ -1266,6 +1266,8 @@ func (s *Server) buildHandler() http.Handler {
 	// (BINTRAIL_CONSOLE_BASELINE_TRIGGER=1). GET polls the running/last state.
 	api.HandleFunc("POST /api/servers/{id}/baseline", s.recordAction("baseline", s.handleBaselineTrigger))
 	api.HandleFunc("GET /api/servers/{id}/baseline", s.handleBaselineStatus)
+	// The size of a full read, before one is started (#3442): server add says it.
+	api.HandleFunc("GET /api/servers/{id}/baseline/estimate", s.handleBaselineEstimate)
 	api.HandleFunc("POST /api/servers/{id}/baseline/restore", s.recordAction("baseline-restore", s.handleBaselineRestore))
 	api.HandleFunc("GET /api/servers/{id}/baseline/restore", s.handleBaselineRestoreStatus)
 	api.HandleFunc("GET /api/servers/{id}/copy-jobs", s.handleCopyJobs)

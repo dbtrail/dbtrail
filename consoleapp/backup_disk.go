@@ -128,6 +128,10 @@ func (s *baselineSupervisor) checkDumpDisk(req console.BaselineRequest) (check, 
 	ctx, cancel := context.WithTimeout(s.ctx, dumpEstimateTimeout)
 	defer cancel()
 	est, estErr := dumpSizeEstimateFn(ctx, req.SourceDSN, req.SourceSSL, req.Schemas)
+	if estErr == nil {
+		// The totals the read's progress counts to (#3442).
+		s.readTrackerFor(req.ServerID).noteEstimate(est.Tables, est.Bytes, nil)
+	}
 	return dumpDiskVerdict(s.stagingDir, req.LocalDir, est, estErr)
 }
 

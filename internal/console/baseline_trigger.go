@@ -385,6 +385,9 @@ type BaselineStatus struct {
 	// (#1684). The schedule does not answer it with a full read: that would
 	// publish into the same shared location.
 	ForeignSource bool `json:"foreign_source,omitempty"`
+	// Progress (full reads only, #3442) is how far the read has got, while it
+	// runs; nil before the first measurement and once it has ended.
+	Progress *ReadProgress `json:"progress,omitempty"`
 }
 
 // handleBaselineTrigger enqueues an in-process baseline for the selected server.

@@ -64,6 +64,11 @@ type Config struct {
 	// which exists to convert again from a dump that is still whole: Run
 	// refuses the pair.
 	RemoveConvertedData bool
+	// TableWritten, when set, is told each table whose Parquet file was
+	// converted and closed (#3442), from the worker that wrote it, so it may
+	// be called from several goroutines at once. The console counts the
+	// tables of a full read with it. A table --retry skips is not told.
+	TableWritten func(database, table string)
 }
 
 // Stats describes the outcome of a baseline run.
@@ -390,6 +395,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				// can take a while, and every worker that finishes waits on
 				// that lock with its slot still taken.
 				removeConvertedData(tf)
+			}
+			if err == nil && cfg.TableWritten != nil {
+				cfg.TableWritten(tf.Database, tf.Table)
 			}
 			mu.Lock()
 			defer mu.Unlock()

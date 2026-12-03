@@ -1067,7 +1067,7 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			if err == nil {
 				err = addCaptureAnswerPG(ctx, c, in, res, out)
 			}
-			fmt.Fprintf(out, "Next, the first copy of its tables:  bintrail-console snapshot run %s\n", res.Name)
+			printFirstSnapshotNext(ctx, c, res, out)
 			return err
 		}
 		// Saved for port connect before anything is printed about the port,
@@ -1078,10 +1078,10 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 		}
 		printNewServerPort(out, res.Port, res.Name, in.FwdUser == "", saved)
 		if err := addForwardUser(ctx, c, in, res, out); err != nil {
-			fmt.Fprintf(out, "Next, the first copy of its tables:  bintrail-console snapshot run %s\n", res.Name)
+			printFirstSnapshotNext(ctx, c, res, out)
 			return err
 		}
-		fmt.Fprintf(out, "Next, the first copy of its tables:  bintrail-console snapshot run %s\n", res.Name)
+		printFirstSnapshotNext(ctx, c, res, out)
 		return nil
 	case failed > 0:
 		it := "them"

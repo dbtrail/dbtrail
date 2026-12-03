@@ -117,6 +117,12 @@ type Config struct {
 	// snapshot's floor, which only the index knows (#3078).
 	BeforePublish func(Stats) error
 
+	// TableWritten, when set, is told each table whose Parquet file was
+	// written and closed (#3442), from the worker that copied it, so it may
+	// be called from several goroutines at once. The console counts the
+	// tables of a snapshot with it.
+	TableWritten func(schema, table string)
+
 	Logger *slog.Logger // nil → slog.Default()
 }
 
@@ -420,6 +426,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 					return
 				}
 				n, err := processTable(ctx, wconn, t, cfg.OutputDir, tsDir, tsStr, uint64(deltaStartLSN), uint64(anchorLSN), compression, rowGroupSize, logger)
+				if err == nil && cfg.TableWritten != nil {
+					cfg.TableWritten(t.Schema, t.Table)
+				}
 				mu.Lock()
 				if err != nil {
 					logger.Error("pgbaseline: failed to process table",

@@ -79,6 +79,8 @@ var (
 
 	// snapshotPoll is how often `snapshot run` asks how the read is going.
 	snapshotPoll = 2 * time.Second
+	// snapshotNoteEvery is how often `snapshot run` prints how it is going.
+	snapshotNoteEvery = time.Minute
 )
 
 func init() {
@@ -298,9 +300,11 @@ func runSnapshotRun(ctx context.Context, c *ctlClient, name string, wait bool, o
 			return fmt.Errorf("stopped waiting. The read goes on: see `bintrail-console snapshot status %s`", s.Name)
 		case <-time.After(snapshotPoll):
 		}
-		if time.Since(lastNote) >= time.Minute {
+		if time.Since(lastNote) >= snapshotNoteEvery {
 			lastNote = time.Now()
-			fmt.Fprintf(out, "  still reading (%s)\n", time.Since(started).Round(time.Minute))
+			// The daemon's progress line (#3442), the one `snapshot status`
+			// and the Snapshots page show too, or the time waited.
+			fmt.Fprintln(out, "  "+stillReadingLine(st.Baseline, time.Since(started)))
 		}
 		st = ctlBaseline{}
 		if err := c.do(ctx, http.MethodGet, snapshotRoute(s.ID), nil, &st); err != nil {
@@ -355,7 +359,7 @@ func runSnapshotStatus(ctx context.Context, c *ctlClient, name string, out io.Wr
 	b := st.Baseline
 	switch b.State {
 	case "running":
-		fmt.Fprintf(out, "%s: a read is running%s.\n", s.Name, sinceText(" since ", b.Since))
+		fmt.Fprintf(out, "%s: a read is running%s%s.\n", s.Name, sinceText(" since ", b.Since), readProgressTail(b))
 	case "succeeded":
 		fmt.Fprintf(out, "%s: the last read ended well%s: %s.\n", s.Name, sinceText(" at ", b.FinishedAt), plural(b.Tables, "table"))
 	case "failed":

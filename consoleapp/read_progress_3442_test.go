@@ -1,0 +1,136 @@
+package consoleapp
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/console"
+)
+
+const gib3442 = int64(1) << 30
+
+// The progress line of a running full read (#3442), every case written out
+// so the words are read, not assumed.
+func TestReadProgressLine(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		in   progressSample
+		want string
+	}{
+		{"mysql dump, estimate known, pace known",
+			progressSample{step: console.ReadStepDump, tables: 167, bytes: 180 * gib3442, bytesDone: 52 * gib3442, elapsed: 47 * time.Minute},
+			"reading the tables: 52.0 GiB of about 180.0 GiB read (about 1.1 GiB/min), about 2 hours left for this part; the copy is written from them next"},
+		{"mysql dump, the first seconds: no pace yet",
+			progressSample{step: console.ReadStepDump, tables: 167, bytes: 180 * gib3442, bytesDone: 52 << 20, elapsed: 10 * time.Second},
+			"reading the tables: 52.0 MiB of about 180.0 GiB read; the copy is written from them next"},
+		{"mysql dump, nothing written yet",
+			progressSample{step: console.ReadStepDump, tables: 3, bytes: gib3442, elapsed: 5 * time.Minute},
+			"reading the tables: 0 B of about 1.0 GiB read; the copy is written from them next"},
+		{"mysql dump, past the estimate: no 'of', no time left",
+			progressSample{step: console.ReadStepDump, tables: 3, bytes: gib3442, bytesDone: 2 * gib3442, elapsed: 10 * time.Minute},
+			"reading the tables: 2.0 GiB read (about 204.8 MiB/min); the copy is written from them next"},
+		{"mysql dump, no estimate",
+			progressSample{step: console.ReadStepDump, bytesDone: 3 * gib3442, elapsed: 3 * time.Minute},
+			"reading the tables: 3.0 GiB read (about 1.0 GiB/min); the copy is written from them next"},
+		{"mysql dump, an estimate of no tables is no estimate",
+			progressSample{step: console.ReadStepDump, bytesDone: 400, elapsed: time.Minute},
+			"reading the tables: 400 B read (about 400 B/min); the copy is written from them next"},
+		{"mysql write, tables and time left",
+			progressSample{step: console.ReadStepWrite, tables: 167, tablesDone: 40, bytesDone: 30 * gib3442, bytesLeft: 60 * gib3442, elapsed: 10 * time.Minute},
+			"the tables are read; writing the copy: 40 of 167 tables, about 20 minutes left"},
+		{"mysql write, nothing written into the copy yet",
+			progressSample{step: console.ReadStepWrite, tables: 167, bytesLeft: 60 * gib3442, elapsed: 2 * time.Minute},
+			"the tables are read; writing the copy: 0 of 167 tables"},
+		{"mysql write, more tables than counted (created since)",
+			progressSample{step: console.ReadStepWrite, tables: 2, tablesDone: 3, bytesDone: gib3442, bytesLeft: 10, elapsed: time.Minute},
+			"the tables are read; writing the copy: 3 tables written, less than a minute left"},
+		{"mysql write, no estimate",
+			progressSample{step: console.ReadStepWrite, tablesDone: 1, elapsed: time.Minute},
+			"the tables are read; writing the copy: 1 table written"},
+		{"postgres copy, all of it",
+			progressSample{step: console.ReadStepCopy, tables: 167, tablesDone: 40, bytes: 180 * gib3442, bytesDone: 52 * gib3442, elapsed: 47 * time.Minute},
+			"40 of 167 tables, 52.0 GiB of about 180.0 GiB (about 1.1 GiB/min), about 2 hours left"},
+		{"postgres copy, sizes not known",
+			progressSample{step: console.ReadStepCopy, tables: 167, tablesDone: 40, elapsed: 47 * time.Minute},
+			"40 of 167 tables"},
+		{"postgres copy, no estimate at all",
+			progressSample{step: console.ReadStepCopy, tablesDone: 4, elapsed: time.Minute},
+			"4 tables copied"},
+		// A table counts once it is closed, so the pace over the tables done
+		// leaves out the ones being copied: with the big one not done it
+		// would say years. Under a tenth of the read, no pace and no time.
+		{"postgres copy, the big table not done yet",
+			progressSample{step: console.ReadStepCopy, tables: 2, tablesDone: 1, bytes: 100 * gib3442, bytesDone: 1 << 20, elapsed: 20 * time.Minute},
+			"1 of 2 tables, 1.0 MiB of about 100.0 GiB"},
+		{"postgres copy, a tenth done",
+			progressSample{step: console.ReadStepCopy, tables: 2, tablesDone: 1, bytes: 100 * gib3442, bytesDone: 10 * gib3442, elapsed: 20 * time.Minute},
+			"1 of 2 tables, 10.0 GiB of about 100.0 GiB (about 512.0 MiB/min), about 3 hours left"},
+		{"mysql write, the big table not written yet",
+			progressSample{step: console.ReadStepWrite, tables: 2, tablesDone: 1, bytesDone: 1 << 20, bytesLeft: 100 * gib3442, elapsed: 20 * time.Minute},
+			"the tables are read; writing the copy: 1 of 2 tables"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := progressLine(c.in)
+			if got != c.want {
+				t.Errorf("\n got %q\nwant %q", got, c.want)
+			}
+			if c.in.step == console.ReadStepCopy {
+				for _, w := range []string{"MySQL", "mydumper", "dump"} {
+					if strings.Contains(got, w) {
+						t.Errorf("a PostgreSQL line says %q: %s", w, got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAboutDuration(t *testing.T) {
+	for _, c := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "less than a minute"},
+		{59 * time.Second, "less than a minute"},
+		{90 * time.Second, "about 2 minutes"},
+		{61 * time.Second, "about 1 minute"},
+		{59 * time.Minute, "about 59 minutes"},
+		{60 * time.Minute, "about 1 hour"},
+		{100 * time.Minute, "about 1.5 hours"},
+		{125 * time.Minute, "about 2 hours"},
+		{47 * time.Hour, "about 47 hours"},
+		{48 * time.Hour, "about 2 days"},
+		{-time.Minute, "less than a minute"},
+	} {
+		if got := aboutDuration(c.d); got != c.want {
+			t.Errorf("aboutDuration(%v) = %q, want %q", c.d, got, c.want)
+		}
+	}
+}
+
+// What `server add` says before the first snapshot (#3442).
+func TestFirstSnapshotEstimateLine(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		est  console.ReadEstimate
+		want string
+	}{
+		{"the issue's server", console.ReadEstimate{Tables: 167, Bytes: 180 * gib3442},
+			"shop: 167 tables, about 180.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 31 minutes, longer on a busy server."},
+		{"no tables", console.ReadEstimate{},
+			"shop: DBTrail sees no tables to copy yet."},
+		{"no size for any table", console.ReadEstimate{Tables: 2, Unsized: 2},
+			"shop: 2 tables. The source gave no size for them, so how long the first snapshot takes is not known."},
+		{"a size missing", console.ReadEstimate{Tables: 3, Bytes: 10 << 20, Unsized: 1},
+			"shop: 3 tables, about 10.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is less than a minute, longer on a busy server. The source gave no size for 1 of them, so there is more."},
+		{"one table", console.ReadEstimate{Tables: 1, Bytes: 6000 << 20},
+			"shop: 1 table, about 5.9 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 1 minute, longer on a busy server."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := firstSnapshotEstimateLine("shop", c.est); got != c.want {
+				t.Errorf("\n got %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}
