@@ -162,6 +162,12 @@ type Handler struct {
 	// its rows go back in the binary encoding, so nothing may stream text
 	// rows to conn. Read and written on the connection's own goroutine.
 	buffered bool
+	// preparedText is the statement a prepared statement executing on a
+	// port with no router was prepared with, its placeholders in place
+	// (prepared.go): MySQL heads a column by it (?+1), not by the text with
+	// the arguments written in (nameAsMySQL, #3451). Read and written on
+	// the connection's own goroutine.
+	preparedText string
 	// spooled is a copy's answer whose rows are in a file, waiting to be
 	// sent once the ladder has settled who answers (sendSpooled, #2575).
 	// Read and written on the connection's own goroutine.

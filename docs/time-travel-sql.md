@@ -2146,9 +2146,16 @@ What this is and is not:
   answered, and has a time limit of its own. If the source
   cannot say (it refuses to prepare the statement, or counts other columns
   than the copy returned), the answer keeps the copy's names and the log
-  says so, once per connection. The plain port without Engine Routing does
-  not ask the source: a client there reads the copy's column names. It
-  translates only backtick-quoted names and `STRAIGHT_JOIN`, as above.
+  says so, once per connection. The plain port without Engine Routing
+  (`<server>@copy`) has no source to ask: it reads the names from the
+  statement as the client wrote it, as MySQL does. An expression with no
+  alias is headed with its own text (`count(*)`, `n + 1`, `COUNT( * )`), and
+  a prepared statement's column with its template's (`?+1`). Where that
+  reading is not sure (an alias, a bare column, a string on its own, a
+  leading `+`, a `*` in the list, and the copy's own SQL such as
+  `* EXCLUDE (...)`, `COLUMNS(...)`, `DISTINCT ON` or `total: sum(x)`), the
+  column keeps the copy's name. That
+  port translates only backtick-quoted names and `STRAIGHT_JOIN`, as above.
 - **Where the copy answers differently without an error.** The veto list
   keeps the known cases on MySQL (`GROUP_CONCAT`, the clock forms the copy
   does not have,
