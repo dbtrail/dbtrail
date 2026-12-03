@@ -69,8 +69,11 @@ func TestCheckBinlogRetentionDeniedOffRDS(t *testing.T) {
 		{name: "basedir empty", probeErr: denied, paths: &paths{basedir: strp("  "), datadir: strp("/var/lib/mysql/")}},
 		{name: "datadir empty", probeErr: denied, paths: &paths{basedir: strp("/usr/"), datadir: strp("")}},
 		// Not a permission error: the paths are not the question. A code that
-		// asked anyway would read these non-RDS paths and go silent.
-		{name: "connection lost", probeErr: driver.ErrBadConn, paths: &paths{basedir: strp("/usr/"), datadir: strp("/var/lib/mysql/")}, unconsumed: true},
+		// asked anyway would read these non-RDS paths and go silent. The lost
+		// connection is the driver's ErrInvalidConn, not driver.ErrBadConn:
+		// database/sql retries a query on ErrBadConn, so the check would
+		// never see that error.
+		{name: "connection lost", probeErr: mysql.ErrInvalidConn, paths: &paths{basedir: strp("/usr/"), datadir: strp("/var/lib/mysql/")}, unconsumed: true},
 		{name: "lock wait timeout", probeErr: &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}, paths: &paths{basedir: strp("/usr/"), datadir: strp("/var/lib/mysql/")}, unconsumed: true},
 	}
 	for _, c := range cases {
