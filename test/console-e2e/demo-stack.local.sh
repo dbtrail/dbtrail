@@ -237,7 +237,7 @@ curl -fsS -X PUT \
 echo "==> seed a monitored source (per-source index left unprovisioned)"
 curl -fsS -X POST \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"name":"wp","source_host":"127.0.0.1","source_port":"13306","source_user":"dbtrail","source_password":"x"}' \
+  -d '{"name":"wp","source_host":"127.0.0.1","source_port":"13306","source_user":"dbtrail","source_password":"x","schemas":"shop"}' \
   "http://127.0.0.1:$PORT/api/servers" >/dev/null
 
 echo "==> install node deps"
