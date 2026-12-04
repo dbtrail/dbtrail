@@ -745,7 +745,9 @@ added and recording, the command says so and exits 1, and
 `server forward-user` sets it once that is fixed. On a MySQL or MariaDB the
 login is tried before it is saved, by `server add` and by
 `server forward-user`, from the machine DBTrail runs on and with the TLS the
-port uses: one that fails (a wrong password, a user that does not exist, an
+port uses, so not from a router on another machine: for a user that may log
+in only from there, save it in the web interface (edit the server), which does
+not try the login. One that fails (a wrong password, a user that does not exist, an
 address it may not come from) is refused the same way, and a user set before
 stays. Grants are not checked: a user that logs in and lacks one shows with
 the first statement that needs it. On a PostgreSQL no login is tried. In the

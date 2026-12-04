@@ -50,6 +50,8 @@ func TestLockTablesOn(t *testing.T) {
 		{name: "two spellings, neither", grants: []string{sel("`my\\_shop`.*"), sel("`my_shop`.*")}, schemas: []string{"my_shop"}, missing: []string{"my_shop"}},
 		{name: "two wildcards, one without", grants: []string{sel("`sh%`.*"), lock("`s%`.*")}, schemas: []string{"shop"}, unsure: []string{"shop"}},
 		{name: "other capitals", grants: []string{both("`Shop`.*")}, schemas: []string{"shop"}, unsure: []string{"shop"}},
+		{name: "a pattern in other capitals (lower_case_table_names=1)", grants: []string{both("`qa%`.*")}, schemas: []string{"QA_shop"}, unsure: []string{"QA_shop"}},
+		{name: "a pattern in other capitals without it", grants: []string{sel("`qa%`.*")}, schemas: []string{"QA_shop"}, missing: []string{"QA_shop"}},
 		{name: "other capitals without it", grants: []string{sel("`Shop`.*")}, schemas: []string{"shop"}, missing: []string{"shop"}},
 		{name: "ANSI_QUOTES", grants: []string{`GRANT SELECT ON "my\_shop".* TO "d"@"h"`}, schemas: []string{"my_shop"}, missing: []string{"my_shop"}, object: map[string]string{"my_shop": "`my\\_shop`.*"}},
 		{name: "ANSI_QUOTES with it", grants: []string{`GRANT SELECT, LOCK TABLES ON "shop".* TO "d"@"h"`}, schemas: []string{"shop"}, object: map[string]string{"shop": "`shop`.*"}},
@@ -111,9 +113,9 @@ func TestLockTablesOnEverySchema(t *testing.T) {
 		mock.ExpectQuery("SHOW GRANTS").WillReturnRows(grantRows(grants...))
 		switch {
 		case schemataErr != nil:
-			mock.ExpectQuery("SCHEMATA").WillReturnError(schemataErr)
+			mock.ExpectQuery("information_schema.TABLES WHERE TABLE_TYPE = .BASE TABLE.").WillReturnError(schemataErr)
 		case schemata != nil:
-			mock.ExpectQuery("SCHEMATA").WillReturnRows(schemata)
+			mock.ExpectQuery("information_schema.TABLES WHERE TABLE_TYPE = .BASE TABLE.").WillReturnRows(schemata)
 		}
 		got, err := LockTablesOn(context.Background(), db, nil)
 		if merr := mock.ExpectationsWereMet(); merr != nil {
@@ -136,6 +138,15 @@ func TestLockTablesOnEverySchema(t *testing.T) {
 	}
 	if got, err := ask(t, []string{"GRANT SELECT ON *.* TO `d`@`h`", "GRANT LOCK TABLES ON `a`.* TO `d`@`h`"}, names("a", "b"), nil); err != nil || !reflect.DeepEqual(got.Missing, []string{"b"}) {
 		t.Errorf("one of two: %+v %v", got, err)
+	}
+	if got, err := ask(t, []string{"GRANT LOCK TABLES ON `a`.* TO `d`@`h`"}, names(), nil); err != nil || !got.NoTables {
+		t.Errorf("no table seen: %+v %v", got, err)
+	}
+	if got, err := ask(t, []string{"GRANT LOCK TABLES ON *.* TO `d`@`h`"}, names(), nil); err != nil || got.NoTables || got.Missing != nil {
+		t.Errorf("no table seen, granted on everything: %+v %v", got, err)
+	}
+	if got, err := ask(t, []string{"GRANT LOCK TABLES ON *.* TO `d`@`h`", "REVOKE LOCK TABLES ON `a`.* FROM `d`@`h`"}, names(), nil); err != nil || !got.NoTables {
+		t.Errorf("no table seen, taken back somewhere: %+v %v", got, err)
 	}
 	if _, err := ask(t, []string{"GRANT LOCK TABLES ON `a`.* TO `d`@`h`"}, nil, errors.New("boom")); err == nil {
 		t.Error("an unreadable schema list passed")

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -28,7 +27,7 @@ func TestFullReadLockOf(t *testing.T) {
 		grants  string // "" = SHOW GRANTS is not read
 		want    string
 		missing []string
-		wantErr string
+		modeErr string
 	}{
 		{name: "nothing chosen, missing", grants: "GRANT SELECT ON `shop`.* TO `d`@`%`", want: "lock-all", missing: []string{"shop"}},
 		{name: "nothing chosen, RELOAD and BACKUP_ADMIN do not help there", grants: "GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO `d`@`%`", want: "lock-all", missing: []string{"shop"}},
@@ -36,7 +35,7 @@ func TestFullReadLockOf(t *testing.T) {
 		{name: "chosen at startup", env: baseline.LockModeFTWRL, want: "ftwrl"},
 		{name: "chosen no lock", env: baseline.LockModeNoLock, want: "no-lock"},
 		{name: "saved wins over startup", env: baseline.LockModeFTWRL, saved: "safe-no-lock", want: "safe-no-lock"},
-		{name: "a startup value nobody can read", envErr: errors.New("unknown lock mode"), wantErr: "unknown lock mode"},
+		{name: "a startup value nobody can read", envErr: errors.New("unknown lock mode"), modeErr: "unknown lock mode"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			upConsoleBaselineLockMode, upConsoleBaselineLockModeSet, upConsoleBaselineLockModeErr = baseline.DefaultLockMode, c.env != "", c.envErr
@@ -61,13 +60,7 @@ func TestFullReadLockOf(t *testing.T) {
 				mock.ExpectQuery("SHOW GRANTS").WillReturnRows(sqlmock.NewRows([]string{"g"}).AddRow(c.grants))
 			}
 			got, err := fullReadLockOf(reg)(context.Background(), db, []string{"shop"})
-			if c.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
-					t.Fatalf("err = %v", err)
-				}
-				return
-			}
-			if err != nil || got.Mode != c.want || !reflect.DeepEqual(got.Missing, c.missing) {
+			if err != nil || got.Mode != c.want || got.ModeErr != c.modeErr || !reflect.DeepEqual(got.Missing, c.missing) {
 				t.Errorf("got %+v %v", got, err)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {

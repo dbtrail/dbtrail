@@ -30,13 +30,18 @@ type LockTablesCover struct {
 	// Everywhere: no schema was asked about and LOCK TABLES is granted on
 	// none, so there is nothing to list in Missing.
 	Everywhere bool
+	// NoTables: no schema was asked about and the account sees no table, so
+	// there is nothing to decide about a grant that is not on everything.
+	NoTables bool
 }
 
 // systemSchemas are never in a full read.
 const systemSchemas = "'information_schema','performance_schema','mysql','sys'"
 
 // LockTablesOn reads the account's grants on db. With no schemas it asks
-// about every one the account sees, which is what a read of all of them dumps.
+// about every one the account sees a table in, which is what a read of all of
+// them locks: mydumper (measured with 1.0.3-1) locks nothing in a schema that
+// is empty or holds only views, routines or events.
 func LockTablesOn(ctx context.Context, db *sql.DB, schemas []string) (LockTablesCover, error) {
 	g, err := parseGrants(ctx, db)
 	if err != nil {
@@ -47,8 +52,11 @@ func LockTablesOn(ctx context.Context, db *sql.DB, schemas []string) (LockTables
 		if !g.grantedAnywhere("LOCK TABLES") {
 			return LockTablesCover{Everywhere: true}, nil
 		}
-		if schemas, err = visibleSchemas(ctx, db); err != nil {
+		if schemas, err = schemasWithTables(ctx, db); err != nil {
 			return LockTablesCover{}, err
+		}
+		if len(schemas) == 0 && (!g.grantedGlobally("LOCK TABLES") || len(g.revoked) > 0) {
+			return LockTablesCover{NoTables: true}, nil
 		}
 	}
 	for _, s := range schemas {
@@ -87,7 +95,7 @@ func (g *grantSet) lockTablesOn(schema string) (covered, unsure, byPattern bool,
 	const (
 		named = iota
 		pattern
-		folded // the same name in other capitals: the server's own setting decides
+		folded // the name, or a pattern, in other capitals: the server's own setting decides
 	)
 	var has, lacks [3]int
 	unread := false
@@ -120,7 +128,10 @@ func (g *grantSet) lockTablesOn(schema string) (covered, unsure, byPattern bool,
 				object = "`" + strings.ReplaceAll(name, "`", "``") + "`.*"
 			case strings.EqualFold(unescapeGrant(name), schema):
 				kind = folded
-			case !grantPatternMatches(name, schema):
+			case grantPatternMatches(name, schema):
+			case grantPatternMatches(strings.ToLower(name), strings.ToLower(schema)):
+				kind = folded
+			default:
 				continue
 			}
 			if lock[o] {
@@ -193,8 +204,8 @@ func grantPatternMatches(p, s string) bool {
 	return s == ""
 }
 
-func visibleSchemas(ctx context.Context, db *sql.DB) ([]string, error) {
-	rows, err := db.QueryContext(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ("+systemSchemas+") ORDER BY SCHEMA_NAME")
+func schemasWithTables(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT DISTINCT TABLE_SCHEMA FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ("+systemSchemas+") ORDER BY TABLE_SCHEMA")
 	if err != nil {
 		return nil, fmt.Errorf("cannot list the schemas a full read would dump: %w", err)
 	}

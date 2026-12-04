@@ -170,7 +170,7 @@ func (s *Server) tryRouteLogin(ctx context.Context, id string, req serverRequest
 	if err := s.routeAccountProbe(ctx, dsn, ssl, routeProbeTimeout); err != nil {
 		text := scrubDSNError(err, dsn)
 		slog.Info("console: forwarding user not saved, its login failed", "id", id, "user", config.DSNUser(dsn), "error", text)
-		return routeLoginTry{err: fmt.Sprintf("DBTrail could not log in as %s to %s, as its MySQL port would: %s. The forwarding user was not saved",
+		return routeLoginTry{err: fmt.Sprintf("DBTrail could not log in as %s to %s from the machine this process runs on: %s. The forwarding user was not saved. If that user may log in only from a router on another machine, save it in the web interface (edit the server), which does not try the login",
 			config.DSNUser(dsn), config.DSNHost(dsn), text)}
 	}
 	return routeLoginTry{dsn: dsn, ssl: ssl}

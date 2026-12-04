@@ -212,7 +212,7 @@ func TestRouteUserPutTriesTheLogin(t *testing.T) {
 	const good = `{"user":"shop_fwd","password":"Fw9-abc"}`
 
 	code, b := put(good)
-	if code != 400 || !strings.Contains(b, "could not log in as shop_fwd to db.example.com") || !strings.Contains(b, "Access denied") || !strings.Contains(b, "The forwarding user was not saved") {
+	if code != 400 || !strings.Contains(b, "could not log in as shop_fwd to db.example.com") || !strings.Contains(b, "Access denied") || !strings.Contains(b, "from the machine this process runs on") || !strings.Contains(b, "save it in the web interface") {
 		t.Fatalf("a login that fails: %d %s", code, b)
 	}
 	if strings.Contains(b, "Fw9-abc") {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,4 +149,36 @@ func quoteFor(ansi bool, name string) string {
 		return `"` + name + `"`
 	}
 	return "`" + name + "`"
+}
+
+// With no schemas named, a schema with no table in it (empty, or only a view)
+// takes no lock and asks for no grant; one with a table does.
+func TestIntegrationLockTablesOnEverySchema(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := context.Background()
+	with, withName := testutil.CreateTestDB(t)
+	_, empty := testutil.CreateTestDB(t)
+	views, viewsName := testutil.CreateTestDB(t)
+	testutil.MustExec(t, with, "CREATE TABLE t (id INT PRIMARY KEY)")
+	testutil.MustExec(t, views, "CREATE VIEW v AS SELECT 1 AS a")
+	user := fmt.Sprintf("lte%d", time.Now().UnixNano()%1_000_000_000)
+	acct := "'" + user + "'@'%'"
+	testutil.MustExec(t, with, "CREATE USER "+acct+" IDENTIFIED BY 'Ltc-pw-1'")
+	t.Cleanup(func() { _, _ = with.Exec("DROP USER " + acct) })
+	testutil.MustExec(t, with, "GRANT SELECT ON *.* TO "+acct)
+	testutil.MustExec(t, with, "GRANT LOCK TABLES ON `"+viewsName+"_x`.* TO "+acct) // somewhere, on none of them
+	base := testutil.BaseDSN()
+	db, err := sql.Open("mysql", user+":Ltc-pw-1@"+base[strings.LastIndex(base, "@")+1:]+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got, err := LockTablesOn(ctx, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Other tests' schemas may be there too.
+	if !slices.Contains(got.Missing, withName) || slices.Contains(got.Missing, empty) || slices.Contains(got.Missing, viewsName) {
+		t.Errorf("missing %v, want %s and neither %s nor %s", got.Missing, withName, empty, viewsName)
+	}
 }

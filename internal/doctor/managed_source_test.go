@@ -96,6 +96,9 @@ func TestFullReadLockGrantsOfAnRDSSource(t *testing.T) {
 		{name: "a line break in the name", lock: lockAll(FullReadLock{Missing: []string{"a\nb"}}), expect: acct, status: StatusFail, says: []string{"ON <schema>.* TO"}},
 		{name: "every schema, none granted", lock: lockAll(FullReadLock{Everywhere: true}), expect: acct, status: StatusFail, says: []string{"GRANT LOCK TABLES ON *.* TO `dbtrail`@`10.0.0.5`;"}},
 		{name: "a saved server warns", saved: true, lock: lockAll(FullReadLock{Missing: []string{"shop"}}), expect: acct, status: StatusWarn, says: []string{"GRANT LOCK TABLES ON `shop`.*"}},
+		{name: "no table seen is not ok", lock: lockAll(FullReadLock{NoTables: true}), status: StatusWarn, says: []string{"sees no table"}, saysNot: []string{"GRANT"}},
+		{name: "a lock mode nobody can read warns, about the mode", lock: FullReadLock{ModeErr: "unknown lock mode \"x\""}, status: StatusWarn,
+			says: []string{"unknown lock mode", "BINTRAIL_CONSOLE_BASELINE_LOCK_MODE", "recorded all the same"}, saysNot: []string{"GRANT", "SHOW GRANTS"}},
 		{name: "not decided warns", lock: lockAll(FullReadLock{Unsure: []string{"shop"}}), expect: acct, status: StatusWarn, says: []string{"could not tell", "GRANT LOCK TABLES ON `shop`.*"}},
 		{name: "account unreadable", lock: lockAll(FullReadLock{Missing: []string{"shop"}}), status: StatusFail,
 			expect: func(m sqlmock.Sqlmock) { m.ExpectQuery("CURRENT_USER").WillReturnError(errors.New("boom")) }, says: []string{"TO '<user>'@'%';"}},
@@ -116,6 +119,10 @@ func TestFullReadLockGrantsOfAnRDSSource(t *testing.T) {
 			text := got.Detail + "\n" + got.Remediation
 			if got.Name != FullReadLockGrantsCheckName || got.Status != c.status || got.Optional {
 				t.Fatalf("got %+v", got)
+			}
+			// Only a privilege known to be missing is said to be.
+			if claims := got.Kind == KindMissingPrivilege; claims != (c.lock.Everywhere || len(c.lock.Missing) > 0) || claims != (len(got.Subjects) > 0) {
+				t.Errorf("kind %q, subjects %v", got.Kind, got.Subjects)
 			}
 			for _, s := range c.says {
 				if !strings.Contains(text, s) {

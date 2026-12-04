@@ -394,7 +394,7 @@ func fullReadLockOf(reg *console.Registry) func(ctx context.Context, db *sql.DB,
 	return func(ctx context.Context, db *sql.DB, schemas []string) (doctor.FullReadLock, error) {
 		mode, src, err := effectiveLockMode(reg, upConsoleBaselineLockMode, upConsoleBaselineLockModeSet, upConsoleBaselineLockModeErr)
 		if err != nil {
-			return doctor.FullReadLock{}, err
+			return doctor.FullReadLock{ModeErr: err.Error()}, nil
 		}
 		if src == lockModeAutomatic {
 			mode = baseline.LockModeLockAll
@@ -407,7 +407,7 @@ func fullReadLockOf(reg *console.Registry) func(ctx context.Context, db *sql.DB,
 		if err != nil {
 			return doctor.FullReadLock{}, err
 		}
-		l.Missing, l.Unsure, l.Object, l.Everywhere = cover.Missing, cover.Unsure, cover.Object, cover.Everywhere
+		l.Missing, l.Unsure, l.Object, l.Everywhere, l.NoTables = cover.Missing, cover.Unsure, cover.Object, cover.Everywhere, cover.NoTables
 		return l, nil
 	}
 }

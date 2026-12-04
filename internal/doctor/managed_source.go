@@ -28,6 +28,11 @@ type FullReadLock struct {
 	Object          map[string]string
 	// Everywhere: every schema is recorded and LOCK TABLES is granted on none.
 	Everywhere bool
+	// NoTables: every schema is recorded and the account sees no table.
+	NoTables bool
+	// ModeErr is why the configured lock mode cannot be read; the rest is
+	// then empty. It stops copies and never capture.
+	ModeErr string
 }
 
 // WithFullReadLock makes the "Full read lock permissions" check of a source on
@@ -72,6 +77,12 @@ func (c *buildConfig) fullReadLockGrants(ctx context.Context, db *sql.DB, host s
 		return CheckResult{Name: FullReadLockGrantsCheckName, Status: bad,
 			Detail: "could not check what the first copy needs: " + err.Error(), Remediation: queryErrorRemediation("SHOW GRANTS and the lock settings")}
 	}
+	if l.ModeErr != "" {
+		return CheckResult{Name: FullReadLockGrantsCheckName, Status: StatusWarn,
+			Detail: "not checked: the lock mode of the copies cannot be read, so no copy is taken until it is fixed (changes are recorded all the same): " + l.ModeErr,
+			Remediation: "Set BINTRAIL_CONSOLE_BASELINE_LOCK_MODE to one of the lock modes, or remove it: " +
+				"DBTrail then picks lock-all for this source by itself. Restart DBTrail after."}
+	}
 	switch l.Mode {
 	case "lock-all":
 	case "ftwrl":
@@ -82,6 +93,10 @@ func (c *buildConfig) fullReadLockGrants(ctx context.Context, db *sql.DB, host s
 	default:
 		return CheckResult{Name: FullReadLockGrantsCheckName, Status: StatusSkip,
 			Detail: "not needed: full reads use lock mode " + l.Mode + ", which takes no lock on this source"}
+	}
+	if l.NoTables {
+		return CheckResult{Name: FullReadLockGrantsCheckName, Status: StatusWarn,
+			Detail: "not checked: the account sees no table, so it is not known where full reads need LOCK TABLES"}
 	}
 	if !l.Everywhere && len(l.Missing) == 0 && len(l.Unsure) == 0 {
 		return CheckResult{Name: FullReadLockGrantsCheckName, Status: StatusPass,
@@ -108,7 +123,9 @@ func (c *buildConfig) fullReadLockGrants(ctx context.Context, db *sql.DB, host s
 		res.Detail = "missing: LOCK TABLES on " + strings.Join(l.Missing, ", ")
 		res.Remediation = grantIntro + "\n\n" + on(l.Missing) + "\n" + why
 	default:
-		res.Status = StatusWarn
+		// Not known to be missing: the kind would have the Connect screen
+		// say that it is.
+		res.Status, res.Kind, res.Subjects = StatusWarn, "", nil
 		res.Detail = "could not tell whether the account's grants give LOCK TABLES on " + strings.Join(l.Unsure, ", ") +
 			": a grant with a wildcard or other capitals may or may not reach it"
 		res.Remediation = grantIntro + "\n\n" + on(l.Unsure) + "\n" + why
