@@ -298,14 +298,14 @@ func progressLine(p progressSample) string {
 		if pace, ok := paceOf(p.bytesDone, p.elapsed); ok {
 			line += " (about " + humanSize(int64(pace)) + "/min)"
 			if p.bytes > 0 && p.bytesDone < p.bytes {
-				line += ", " + aboutDuration(minutesAt(p.bytes-p.bytesDone, pace)) + " left for this part"
+				line += ", " + timeLeft(minutesAt(p.bytes-p.bytesDone, pace), " left for this part")
 			}
 		}
 		return line + "; the copy is written from them next"
 	case console.ReadStepWrite:
 		line := "the tables are read; writing the copy: " + tablesOf(p.tablesDone, p.tables, "written")
 		if pace, ok := paceOf(p.bytesDone, p.elapsed); ok && counted(p.bytesDone, p.bytesDone+p.bytesLeft) {
-			line += ", " + aboutDuration(minutesAt(p.bytesLeft, pace)) + " left"
+			line += ", " + timeLeft(minutesAt(p.bytesLeft, pace), " left")
 		}
 		return line
 	case console.ReadStepCopy:
@@ -317,7 +317,7 @@ func progressLine(p progressSample) string {
 		if pace, ok := paceOf(p.bytesDone, p.elapsed); ok && counted(p.bytesDone, p.bytes) {
 			line += " (about " + humanSize(int64(pace)) + "/min)"
 			if p.bytesDone < p.bytes {
-				line += ", " + aboutDuration(minutesAt(p.bytes-p.bytesDone, pace)) + " left"
+				line += ", " + timeLeft(minutesAt(p.bytes-p.bytesDone, pace), " left")
 			}
 		}
 		return line
@@ -356,6 +356,19 @@ func counted(done, total int64) bool { return total > 0 && done*10 >= total }
 
 func minutesAt(left int64, perMinute float64) time.Duration {
 	return time.Duration(float64(left) / perMinute * float64(time.Minute))
+}
+
+// timeLeft is a time left in words, tail after it ("about 20 minutes left").
+// The last stretch says no time at all: under a minute it is "almost done",
+// "almost done with this part" for a part ("left for this part").
+func timeLeft(d time.Duration, tail string) string {
+	if d < time.Minute {
+		if strings.HasSuffix(tail, " for this part") {
+			return "almost done with this part"
+		}
+		return "almost done"
+	}
+	return aboutDuration(d) + tail
 }
 
 // aboutDuration is a duration in round words: minutes under an hour, hours
