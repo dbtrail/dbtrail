@@ -92,15 +92,26 @@ func wordLike(t token) bool { return t.kind == kWord || t.kind == kQuoted }
 // standard_conforming_strings off) or a UESCAPE clause naming another
 // escape character, or where a string's pieces join ('...SUB'
 // then a line end then 'SCRIPTION...'). Allocation-free.
+//
+// It reads the text once. A quote whose next piece was looked for and not
+// found ends a stretch of blanks and comments; a quote inside that stretch
+// (in a -- comment) cannot start a piece either, so it is not looked at
+// again, or a line of '--'--'-- would cost its length squared.
 func mayHold(text string) bool {
+	noPiece := 0
 	for i := 0; i < len(text); i++ {
 		switch text[i] {
 		case '\\':
 			return true
 		case '\'':
-			if nextPiece(text, i+1) >= 0 {
+			if i < noPiece {
+				continue
+			}
+			next, stop := nextPiece(text, i+1)
+			if next >= 0 {
 				return true
 			}
+			noPiece = stop
 		case 's', 'S':
 			if hasFold(text, i, "subscription") {
 				return true

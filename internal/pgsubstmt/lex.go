@@ -141,7 +141,8 @@ func quotedBody(q string, i int, quote byte, escapes bool) (body string, end int
 // nextPiece returns where a string's next piece opens when only blanks and
 // -- comments with a line end among them stand between it and the end of
 // the piece before, as PostgreSQL joins them; -1 when no piece follows.
-func nextPiece(q string, end int) int {
+// stop is where the blanks and comments it read end.
+func nextPiece(q string, end int) (next, stop int) {
 	k, newline := end, false
 	for k < len(q) {
 		switch {
@@ -156,28 +157,35 @@ func nextPiece(q string, end int) int {
 			}
 		default:
 			if newline && q[k] == '\'' {
-				return k
+				return k, k
 			}
-			return -1
+			return -1, k
 		}
 	}
-	return -1
+	return -1, k
 }
 
 // stringPieces reads a '...' string starting at q[i] and every piece joined
 // to it; content is joined, escapes left for the caller.
 func stringPieces(q string, i int, escapes bool) (body string, end int, ok bool) {
 	body, end, ok = quotedBody(q, i, '\'', escapes)
-	for ok {
-		k := nextPiece(q, end)
-		if k < 0 {
-			break
-		}
+	k, _ := nextPiece(q, end)
+	if !ok || k < 0 {
+		return body, end, ok
+	}
+	// Joined in one builder: thousands of pieces cost their length, not
+	// its square.
+	var b strings.Builder
+	b.WriteString(body)
+	for ok && k >= 0 {
 		var more string
 		more, end, ok = quotedBody(q, k, '\'', escapes)
-		body += more
+		b.WriteString(more)
+		if ok {
+			k, _ = nextPiece(q, end)
+		}
 	}
-	return body, end, ok
+	return b.String(), end, ok
 }
 
 // readEscapes reads E'...' escapes: \b \f \n \r \t, \ooo, \xhh, \uXXXX,

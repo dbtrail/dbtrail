@@ -4,6 +4,7 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The cases a reader of PostgreSQL text gets wrong, each one written before
@@ -161,6 +162,27 @@ func TestMayHoldNeverStricter(t *testing.T) {
 	}
 	if refused < 2000 {
 		t.Fatalf("only %d random texts were refused: the test checks nothing", refused)
+	}
+}
+
+// A text built to make a reader go back over it, in the fast path and in
+// the full read, costs its length, not its square: the port reads every
+// statement, and one may be megabytes.
+func TestChangesIsLinear(t *testing.T) {
+	texts := map[string]string{
+		"quotes in a line comment":  strings.Repeat("'--", 100000),
+		"quotes and blanks":         "--" + strings.Repeat("' ", 150000),
+		"a string in many pieces":   "SELECT " + strings.Repeat("'ab'\n", 60000),
+		"escapes in many pieces":    "SELECT E" + strings.Repeat("'a\\x41'\n", 40000),
+		"dollar quotes never closed": strings.Repeat("$a$ ", 100000),
+		"comments nested deep":       strings.Repeat("/*", 100000) + strings.Repeat("*/", 100000) + " SELECT 1",
+	}
+	for name, q := range texts {
+		start := time.Now()
+		Changes(q)
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("%s (%d bytes): %v", name, len(q), d)
+		}
 	}
 }
 
