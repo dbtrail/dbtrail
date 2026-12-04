@@ -43,12 +43,15 @@ func TestIntegrationAddWithoutSchemasRecordsReadable(t *testing.T) {
 	}
 	for _, s := range srcs {
 		for _, path := range []string{"api", "change"} {
-			t.Run(s.name+"/"+path, func(t *testing.T) { addWithoutSchemas(t, s.base, s.flavor, path) })
+			t.Run(s.name+"/"+path, func(t *testing.T) { addWithoutSchemas(t, s.base, s.flavor, path, false) })
 		}
+		// The same user, also granted INSERT on otra: otra is then listed in
+		// information_schema for it, and still cannot be read.
+		t.Run(s.name+"/api-insert-elsewhere", func(t *testing.T) { addWithoutSchemas(t, s.base, s.flavor, "api", true) })
 	}
 }
 
-func addWithoutSchemas(t *testing.T, base, flavor, path string) {
+func addWithoutSchemas(t *testing.T, base, flavor, path string, insertOtra bool) {
 	base = strings.TrimSuffix(base, "/")
 	root, err := sql.Open("mysql", base+"/?parseTime=true")
 	if err != nil {
@@ -89,6 +92,9 @@ func addWithoutSchemas(t *testing.T, base, flavor, path string) {
 	}
 	mustExec("GRANT " + global + " ON *.* TO '" + user + "'@'%'")
 	mustExec("GRANT SELECT, SHOW VIEW ON `" + shop + "`.* TO '" + user + "'@'%'")
+	if insertOtra {
+		mustExec("GRANT INSERT ON `" + otra + "`.* TO '" + user + "'@'%'")
+	}
 
 	r := newChangeRig(t)
 	host, port := hostPortOf(t, base)
@@ -180,6 +186,18 @@ func addWithoutSchemas(t *testing.T, base, flavor, path string) {
 	_ = idx.QueryRow("SELECT COUNT(*) FROM binlog_events WHERE schema_name = ?", otra).Scan(&otraRows)
 	if otraRows != 0 {
 		t.Errorf("%d change(s) of %s were recorded; its user cannot read it", otraRows, otra)
+	}
+
+	// A table made in otra and one changed there: capture goes on.
+	mustExec("CREATE TABLE " + otra + ".t2 (id INT PRIMARY KEY)")
+	mustExec("ALTER TABLE " + otra + ".t ADD COLUMN note VARCHAR(10)")
+	mustExec("INSERT INTO " + shop + ".items VALUES (4, 4)")
+	deadline = time.Now().Add(45 * time.Second)
+	for count(shop, "items", "4") == 0 && time.Now().Before(deadline) {
+		time.Sleep(300 * time.Millisecond)
+	}
+	if st := r.sup.Status(e.ID); count(shop, "items", "4") == 0 || st.LastError != "" {
+		t.Errorf("after DDL in %s capture is %+v", otra, st)
 	}
 
 	// The first copy, as the console asks for it from this server.
