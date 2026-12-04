@@ -984,13 +984,23 @@ func TestPGPortLogin_placeIsTheLanes_3446(t *testing.T) {
 		_ = pgshim.Serve(ctx, ln, pgshim.Config{Logger: slog.Default(), Login: func(ctx context.Context, user, db string, pw *pgshim.Password, drop func()) (*pgshim.Binding, *pgshim.Error) {
 			b, perr := login(ctx, user, db, pw, drop)
 			if b != nil {
-				got <- b
+				select {
+				case got <- b:
+				default:
+				}
 			}
 			return b, perr
 		}})
 		close(done)
 	}()
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Error("the port did not stop")
+		}
+	}()
 	if code := pgLoginCode(t, ln.Addr().String(), "anyone", "port-pw", "prod"); code != "" {
 		t.Fatal(code)
 	}
