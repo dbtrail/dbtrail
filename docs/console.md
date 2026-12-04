@@ -640,13 +640,14 @@ page.
   copy is written from that folder (`writing the copy: 40 of 167 tables`).
   While less than a tenth of the read is counted, no pace or time left is
   given: a big table still in progress would make them meaningless. Before the
-  first snapshot, `server add` prints the size and a rough time
+  first snapshot, `server add` prints the size and a rough range of time
   (`shop: 167 tables, about 180.0 GiB by the sizes the source reports, an
-  estimate. The first snapshot reads all of it once; at about 100 MiB/s that
-  is about 31 minutes, longer on a busy server.`). Under what 100 MiB/s
-  reads in a minute (about 5.9 GiB) it gives no time and calls the read
-  short, since real reads ran several times slower than that pace; with a
-  table the source gave no size for, it does not call it short. When the sizes cannot be
+  estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s
+  that takes between about 31 minutes and 3.5 hours, longer on a busy
+  server.`). The slow end is the slowest full read measured on AWS (503 MiB
+  of MySQL in 34 seconds). Under what 15 MiB/s reads in a minute (900 MiB) it
+  gives no time and calls the read short; with a table the source gave no
+  size for, it does not call it short. When the sizes cannot be
   read, it says nothing about them and the server is added all the same. When the copy is ready it says how
   it is kept current: the interval of the server's update schedule, or that it
   has none and the command that gives it one. A read whose copy is complete on

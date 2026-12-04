@@ -155,6 +155,42 @@ func TestAboutDuration(t *testing.T) {
 	}
 }
 
+// The range `server add` gives: one unit said once, two units both said,
+// one time when both ends round alike, and no end under a minute.
+func TestAboutRange(t *testing.T) {
+	for _, c := range []struct {
+		lo, hi time.Duration
+		want   string
+	}{
+		{5 * time.Minute, 34 * time.Minute, "between about 5 and 34 minutes"},
+		{31 * time.Minute, 205 * time.Minute, "between about 31 minutes and 3.5 hours"},
+		{6 * time.Hour, 39 * time.Hour, "between about 6 and 39 hours"},
+		{58 * time.Hour, 388 * time.Hour, "between about 2 and 16 days"},
+		{40 * time.Hour, 50 * time.Hour, "between about 40 hours and 2 days"},
+		{59*time.Minute + 40*time.Second, 61 * time.Minute, "about 1 hour"},
+		{90 * time.Minute, 100 * time.Minute, "about 1.5 hours"},
+		{9 * time.Second, 60 * time.Second, "about 1 minute"},
+		{0, 0, "about 1 minute"},
+		{20 * time.Second, 7 * time.Minute, "between about 1 and 7 minutes"},
+		{30 * time.Second, 61 * time.Minute, "between about 1 minute and 1 hour"},
+	} {
+		if got := aboutRange(c.lo, c.hi); got != c.want {
+			t.Errorf("aboutRange(%v, %v) = %q, want %q", c.lo, c.hi, got, c.want)
+		}
+	}
+}
+
+// What is called a short read takes under a minute at the slow end too, so
+// no size called short is one the range would put at several minutes.
+func TestShortReadBelow_isAMinuteAtTheSlowEnd(t *testing.T) {
+	if took := time.Duration(float64(shortReadBelow) / firstSnapshotSlowRate * float64(time.Second)); took > time.Minute {
+		t.Errorf("a short read takes up to %v at the slow end", took)
+	}
+	if firstSnapshotSlowRate >= firstSnapshotRate {
+		t.Errorf("slow end %d is not slower than %d", firstSnapshotSlowRate, firstSnapshotRate)
+	}
+}
+
 // What `server add` says before the first snapshot (#3442).
 func TestFirstSnapshotEstimateLine(t *testing.T) {
 	for _, c := range []struct {
@@ -163,7 +199,7 @@ func TestFirstSnapshotEstimateLine(t *testing.T) {
 		want string
 	}{
 		{"the issue's server", console.ReadEstimate{Tables: 167, Bytes: 180 * gib3442},
-			"shop: 167 tables, about 180.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 31 minutes, longer on a busy server."},
+			"shop: 167 tables, about 180.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 31 minutes and 3.5 hours, longer on a busy server."},
 		{"no tables", console.ReadEstimate{},
 			"shop: DBTrail sees no tables to copy yet."},
 		{"no size for any table", console.ReadEstimate{Tables: 2, Unsized: 2},
@@ -172,7 +208,7 @@ func TestFirstSnapshotEstimateLine(t *testing.T) {
 		{"a size missing", console.ReadEstimate{Tables: 3, Bytes: 10 << 20, Unsized: 1},
 			"shop: 3 tables, about 10.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once. The source gave no size for 1 of them, so there is more."},
 		{"a size missing on a long read", console.ReadEstimate{Tables: 3, Bytes: 180 * gib3442, Unsized: 1},
-			"shop: 3 tables, about 180.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 31 minutes, longer on a busy server. The source gave no size for 1 of them, so there is more."},
+			"shop: 3 tables, about 180.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 31 minutes and 3.5 hours, longer on a busy server. The source gave no size for 1 of them, so there is more."},
 		{"one byte", console.ReadEstimate{Tables: 1, Bytes: 1},
 			"shop: 1 table, about 1 B by the sizes the source reports, an estimate. The first snapshot reads all of it once; at this size that is a short read, longer on a busy server."},
 		// The two reads of the 0.162.0 recording: 34 s and 16.6 s, where
@@ -181,10 +217,25 @@ func TestFirstSnapshotEstimateLine(t *testing.T) {
 			"shop: 8 tables, about 503.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at this size that is a short read, longer on a busy server."},
 		{"the recorded PostgreSQL read", console.ReadEstimate{Tables: 8, Bytes: 638 << 20},
 			"shop: 8 tables, about 638.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at this size that is a short read, longer on a busy server."},
-		{"a byte under a minute", console.ReadEstimate{Tables: 1, Bytes: shortReadBelow - 1},
-			"shop: 1 table, about 5.9 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at this size that is a short read, longer on a busy server."},
-		{"one table, exactly a minute", console.ReadEstimate{Tables: 1, Bytes: shortReadBelow},
-			"shop: 1 table, about 5.9 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 1 minute, longer on a busy server."},
+		// 1 byte under 900 MiB takes under a minute even at 15 MiB/s.
+		{"a byte under the short-read size", console.ReadEstimate{Tables: 1, Bytes: shortReadBelow - 1},
+			"shop: 1 table, about 900.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at this size that is a short read, longer on a busy server."},
+		// 900 MiB: 9 s at 100 MiB/s counts as a minute, 60 s at 15 MiB/s
+		// is a minute, so one time and no range.
+		{"exactly the short-read size", console.ReadEstimate{Tables: 1, Bytes: shortReadBelow},
+			"shop: 1 table, about 900.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes about 1 minute, longer on a busy server."},
+		// What used to be the short-read size: no longer short, since at
+		// 15 MiB/s it is about 7 minutes.
+		{"the old short-read size", console.ReadEstimate{Tables: 1, Bytes: 60 * firstSnapshotRate},
+			"shop: 1 table, about 5.9 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 1 and 7 minutes, longer on a busy server."},
+		{"30 GiB", console.ReadEstimate{Tables: 40, Bytes: 30 * gib3442},
+			"shop: 40 tables, about 30.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 5 and 34 minutes, longer on a busy server."},
+		{"2 TiB", console.ReadEstimate{Tables: 900, Bytes: 2048 * gib3442},
+			"shop: 900 tables, about 2.0 TiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 6 and 39 hours, longer on a busy server."},
+		{"20 TiB", console.ReadEstimate{Tables: 900, Bytes: 20480 * gib3442},
+			"shop: 900 tables, about 20.0 TiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 2 and 16 days, longer on a busy server."},
+		{"tables but 0 bytes", console.ReadEstimate{Tables: 3},
+			"shop: 3 tables. The source gave no size for them, so how long the first snapshot takes is not known."},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := firstSnapshotEstimateLine("shop", c.est); got != c.want {
@@ -195,19 +246,20 @@ func TestFirstSnapshotEstimateLine(t *testing.T) {
 }
 
 // No size gets a time in seconds or "less than a minute" (#3442's 5 s took
-// 34 s): a time starts at a minute, and every size under that is a short read.
+// 34 s): a time starts at a minute even at the fast end, and every size that
+// reads in under a minute at the slow end is a short read.
 func TestFirstSnapshotEstimateLine_noSeconds(t *testing.T) {
-	sizes := []int64{1, 1 << 10, 1 << 20, 503 << 20, 638 << 20, 3 << 30, shortReadBelow - 1, shortReadBelow, shortReadBelow + 1, 7 << 30, 100 * gib3442}
+	sizes := []int64{1, 1 << 10, 1 << 20, 503 << 20, 638 << 20, shortReadBelow - 1, shortReadBelow, shortReadBelow + 1, 3 << 30, 60 * firstSnapshotRate, 7 << 30, 30 * gib3442, 100 * gib3442, 180 * gib3442, 2048 * gib3442, 20480 * gib3442}
 	for _, b := range sizes {
 		for _, unsized := range []int{0, 1} {
 			line := firstSnapshotEstimateLine("shop", console.ReadEstimate{Tables: 2, Bytes: b, Unsized: unsized})
-			for _, bad := range []string{"second", "less than a minute"} {
+			for _, bad := range []string{"second", "less than a minute", "between about 1 and 1 "} {
 				if strings.Contains(line, bad) {
 					t.Errorf("%d bytes, %d unsized: says %q:\n%s", b, unsized, bad, line)
 				}
 			}
 			short := strings.Contains(line, "a short read")
-			timed := strings.Contains(line, "100 MiB/s")
+			timed := strings.Contains(line, "at 100 down to 15 MiB/s that takes ")
 			if want := b < shortReadBelow && unsized == 0; short != want {
 				t.Errorf("%d bytes, %d unsized: short read %v, want %v:\n%s", b, unsized, short, want, line)
 			}

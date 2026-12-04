@@ -65,18 +65,24 @@ var testHookReadProgressWrite func(*console.ReadProgress)
 // progressPaceAfter: a pace measured over less than this says nothing.
 const progressPaceAfter = 30 * time.Second
 
-// firstSnapshotRate is the pace `server add` assumes for its rough time,
-// in bytes per second: the 100 MB/s of #3442, in the binary units the sizes
-// are printed in.
-const firstSnapshotRate = 100 << 20
+// firstSnapshotRate and firstSnapshotSlowRate are the two ends of the time
+// `server add` gives for the first snapshot, in bytes per second, in the
+// binary units the sizes are printed in. firstSnapshotRate is the 100 MB/s of
+// #3442, the fast end. firstSnapshotSlowRate is the slowest full read
+// measured on AWS for the 0.162.0 recording: 503 MiB of MySQL in 34 s, about
+// 14.8 MiB/s, rounded to 15. The PostgreSQL read of the same recording, 638
+// MiB in 16.6 s, ran at about 38 MiB/s, inside the range. A single time at
+// 100 MiB/s promised several times too little.
+const (
+	firstSnapshotRate     = 100 << 20
+	firstSnapshotSlowRate = 15 << 20
+)
 
 // shortReadBelow is the size under which `server add` gives no time for the
-// first snapshot and calls it a short read: what would take under a minute
-// at firstSnapshotRate. Real reads ran far slower than that pace (503 MiB of
-// MySQL in 34 s, about 15 MiB/s; 638 MiB of PostgreSQL in 16.6 s, about
-// 38 MiB/s), so a time in seconds promised several times too little; at
-// 15 MiB/s this size is still a read of minutes.
-const shortReadBelow = 60 * firstSnapshotRate
+// first snapshot and calls it a short read: what takes under a minute even at
+// firstSnapshotSlowRate (900 MiB). Measured at the slow end, so no size
+// called short is one the range above it would put at several minutes.
+const shortReadBelow = 60 * firstSnapshotSlowRate
 
 // readTracker measures one full read while it runs. It is created by run()
 // before the read starts and stopped before the read's end is recorded.
@@ -385,16 +391,44 @@ func aboutDuration(d time.Duration) string {
 	if d < time.Minute {
 		return "less than a minute"
 	}
-	if m := int(math.Round(d.Minutes())); m < 60 {
-		return "about " + plural(m, "minute")
+	n, unit := roundDuration(d)
+	return "about " + countOf(n, unit)
+}
+
+// roundDuration is d rounded as aboutDuration says it, d a minute or more:
+// how many, and of which unit.
+func roundDuration(d time.Duration) (float64, string) {
+	if m := math.Round(d.Minutes()); m < 60 {
+		return m, "minute"
 	}
 	if h := math.Round(d.Hours()*2) / 2; h < 48 {
-		if h == 1 {
-			return "about 1 hour"
-		}
-		return "about " + strconv.FormatFloat(h, 'f', -1, 64) + " hours"
+		return h, "hour"
 	}
-	return "about " + plural(int(math.Round(d.Hours()/24)), "day")
+	return math.Round(d.Hours() / 24), "day"
+}
+
+// countOf is "1 hour", "1.5 hours", "34 minutes".
+func countOf(n float64, unit string) string {
+	if n != 1 {
+		unit += "s"
+	}
+	return strconv.FormatFloat(n, 'f', -1, 64) + " " + unit
+}
+
+// aboutRange is a range of durations in round words: "between about 5 and 34
+// minutes", "between about 31 minutes and 3.5 hours", or one time when both
+// ends round to the same words. An end under a minute counts as a minute:
+// no range starts in seconds.
+func aboutRange(lo, hi time.Duration) string {
+	nl, ul := roundDuration(max(lo, time.Minute))
+	nh, uh := roundDuration(max(hi, time.Minute))
+	switch {
+	case nl == nh && ul == uh:
+		return "about " + countOf(nh, uh)
+	case ul == uh:
+		return "between about " + strconv.FormatFloat(nl, 'f', -1, 64) + " and " + countOf(nh, uh)
+	}
+	return "between about " + countOf(nl, ul) + " and " + countOf(nh, uh)
 }
 
 // stillReadingLine is what `snapshot run` prints while it waits: the
@@ -458,9 +492,10 @@ func firstSnapshotEstimateLine(name string, est console.ReadEstimate) string {
 		name, plural(est.Tables, "table"), humanSize(est.Bytes))
 	switch {
 	case est.Bytes >= shortReadBelow:
-		took := time.Duration(float64(est.Bytes) / firstSnapshotRate * float64(time.Second))
-		line += fmt.Sprintf("The first snapshot reads all of it once; at about 100 MiB/s that is %s, longer on a busy server.",
-			aboutDuration(took))
+		fast := time.Duration(float64(est.Bytes) / firstSnapshotRate * float64(time.Second))
+		slow := time.Duration(float64(est.Bytes) / firstSnapshotSlowRate * float64(time.Second))
+		line += fmt.Sprintf("The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes %s, longer on a busy server.",
+			aboutRange(fast, slow))
 	case est.Unsized > 0:
 		// A table with no size can be of any size: not called short.
 		line += "The first snapshot reads all of it once."

@@ -128,7 +128,7 @@ func TestServerAddSaysTheFirstSnapshotSize(t *testing.T) {
 		want   string // "" = no line
 	}{
 		{"sized", 200, map[string]any{"estimate": map[string]any{"tables": 167, "bytes": 193273528320}},
-			"shop: 167 tables, about 180.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at about 100 MiB/s that is about 31 minutes, longer on a busy server.\n"},
+			"shop: 167 tables, about 180.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 31 minutes and 3.5 hours, longer on a busy server.\n"},
 		{"no tables", 200, map[string]any{"estimate": map[string]any{"tables": 0, "bytes": 0}}, "shop: DBTrail sees no tables to copy yet.\n"},
 		{"the size could not be read", 502, map[string]any{"error": "the table sizes could not be read from the source: i/o timeout"}, ""},
 		{"an older DBTrail", 404, map[string]any{"error": "not found"}, ""},
@@ -206,7 +206,7 @@ func TestServerAddEstimateThroughTheDaemon(t *testing.T) {
 
 	var out bytes.Buffer
 	printFirstSnapshotNext(context.Background(), c, ctlCheckResponse{Name: "shop", Server: &ctlServer{ID: myID}}, &out)
-	if want := "shop: 12 tables, about 3.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at this size that is a short read, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
+	if want := "shop: 12 tables, about 3.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 1 and 3 minutes, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
 		t.Errorf("mysql\n got %q\nwant %q", out.String(), want)
 	}
 	if strings.Join(mySchemas, ",") != "shop,crm" {
