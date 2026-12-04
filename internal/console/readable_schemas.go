@@ -53,7 +53,8 @@ func (s *Server) pickReadableSchemas(ctx context.Context, e *ServerEntry) readab
 	}
 	res, err := f.ReadableSchemas(ctx, *e)
 	p := readablePick{asked: true, res: res, err: err}
-	if err == nil && !res.All && len(res.Schemas) > 0 {
+	// res.All never comes with a list (readableschemas.Result).
+	if err == nil && len(res.Schemas) > 0 {
 		e.Schemas = strings.Join(res.Schemas, ",")
 	}
 	return p
@@ -62,7 +63,7 @@ func (s *Server) pickReadableSchemas(ctx context.Context, e *ServerEntry) readab
 // listed is the databases the pick put in the entry's schemas; nil when it
 // put none (the user reads every database, or the source was not asked).
 func (p readablePick) listed() []string {
-	if !p.asked || p.err != nil || p.res.All {
+	if !p.asked || p.err != nil {
 		return nil
 	}
 	return p.res.Schemas
