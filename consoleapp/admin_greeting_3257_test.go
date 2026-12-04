@@ -622,8 +622,8 @@ func TestAdminGreetingTimeUnderAttack(t *testing.T) {
 	}
 	a, n := median("admin"), median("nobody")
 	t.Logf("under attack, median failure over TLS: admin %s, unknown user %s", a, n)
-	if d := a - n; d > 50*time.Millisecond || d < -50*time.Millisecond {
-		t.Errorf("under attack the admin takes %s and an unknown user %s; want within 50ms", a, n)
+	if d := a - n; d > 30*time.Millisecond || d < -30*time.Millisecond {
+		t.Errorf("under attack the admin takes %s and an unknown user %s; want within 30ms", a, n)
 	}
 }
 
