@@ -111,11 +111,26 @@ func checkSaid(t *testing.T, r *unchangedRig, q *SQLOnCopy, res sqlsandbox.Resul
 	if !strings.Contains(res.Note, unsaid3215) || !strings.HasPrefix(res.Note, "Answered from its snapshot") {
 		t.Errorf("note %q, want the snapshot's warning", res.Note)
 	}
+	t.Logf("the warning: %s", res.Note)
 	if PGOlderKind(res.Note) != PGOlderTailsNotReady {
 		t.Errorf("the note's kind %q, want %q", PGOlderKind(res.Note), PGOlderTailsNotReady)
 	}
 	before := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]
 	q.NoteRoute("copy")
+	// last_answer: the copy's, with the snapshot's age (the snapshot is 72
+	// hours old, the changes an hour), never the age of recent changes.
+	status := q.lastAnswerStatus(context.Background())
+	t.Logf("last_answer: %v", status)
+	for _, row := range status {
+		if row[0] == "last_answer" && row[1] != "copy" {
+			t.Errorf("last_answer %q, want copy", row[1])
+		}
+		if row[0] == "last_answer_age_seconds" && row[1] != "unknown" {
+			if secs, _ := strconv.Atoi(row[1]); secs < 2*3600 {
+				t.Errorf("last_answer_age_seconds %s: the age of the recent changes, not the snapshot's", row[1])
+			}
+		}
+	}
 	after := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]
 	want := before
 	if sess.StrictStar {
