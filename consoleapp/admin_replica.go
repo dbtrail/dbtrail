@@ -49,6 +49,9 @@ type apiServer struct {
 	SourcePort string `json:"source_port"`
 	SourceUser string `json:"source_user"`
 	Schemas    string `json:"schemas"`
+	// MonitorDesired: the web interface is to capture this source, and
+	// starts it again at its next boot (STOP clears it, as Stop does).
+	MonitorDesired bool `json:"monitor_desired"`
 }
 
 // apiError is a request to the web interface that did not answer what was

@@ -81,6 +81,19 @@ func TestStartStopNoSource(t *testing.T) {
 	if code, _ := execErr(db, "START ALL SLAVES"); code != 0 {
 		t.Errorf("START ALL SLAVES with no source: %d, want OK", code)
 	}
+	if w := warnings(t, db); len(w) != 0 {
+		t.Errorf("START ALL SLAVES with no source: warnings %q, want none, as MariaDB", w)
+	}
+	// MariaDB's syntax gets MariaDB's answers (MariaDB 11.4.14).
+	if code, msg := execErr(db, "START SLAVE ''"); code != 1200 || msg != "Misconfigured slave: MASTER_HOST was not set; Fix in config file or with CHANGE MASTER TO" {
+		t.Errorf("START SLAVE '' with no source: %d %q", code, msg)
+	}
+	if code, _ := execErr(db, "STOP SLAVE ''"); code != 0 {
+		t.Errorf("STOP SLAVE '' with no source: %d, want OK", code)
+	}
+	if w := warnings(t, db); len(w) != 1 || w[0] != "Note 1255 Slave already has been stopped" {
+		t.Errorf("STOP SLAVE '' with no source: %q", w)
+	}
 	for q, want := range map[string]uint16{
 		"START REPLICA FOR CHANNEL 'nope'": 3074,
 		"STOP SLAVE 'nope'":                1617,
@@ -307,5 +320,164 @@ func TestAdminWarningCount(t *testing.T) {
 	var me *gomysql.MyError
 	if !errors.As(error(f), &me) || me.Message != "main" {
 		t.Error("an adminFailure is not read as its MySQL error")
+	}
+}
+
+// TestStopClearsTheIntent: STOP on a capture that is not running but is
+// meant to (one that gave up, or one the web interface would start at its
+// next boot) makes the web interface's Stop call, which clears that intent,
+// and still says what MySQL says of a stopped channel. A source stopped and
+// not meant to run is left alone.
+func TestStopClearsTheIntent(t *testing.T) {
+	const pw = "Adm1n-pass"
+	mon := &stubMonitor{}
+	addr, reg, added := replicaConsole(t, pw, []console.ServerEntry{
+		{Name: "gaveup", DSN: "root:x@tcp(127.0.0.1:1)/idx_g", SourceDSN: "dbtrail:p@tcp(db1:3306)/", MonitorDesired: true},
+		{Name: "boot", DSN: "root:x@tcp(127.0.0.1:1)/idx_b", SourceDSN: "dbtrail:p@tcp(db2:3306)/", MonitorDesired: true},
+		{Name: "idle", DSN: "root:x@tcp(127.0.0.1:1)/idx_i", SourceDSN: "dbtrail:p@tcp(db3:3306)/"},
+	}, mon, true)
+	g, b, i := added[0].ID, added[1].ID, added[2].ID
+	mon.set(g, console.MonitorStatus{State: "failed", LastError: "gave up after 6h of failures"})
+	db := openAdmin(t, addr, pw)
+	for _, c := range []struct {
+		q, id, want string
+		stops      int
+	}{
+		{"STOP REPLICA FOR CHANNEL 'gaveup'", g, "Note 3084 Replication thread(s) for channel 'gaveup' are already stopped.", 1},
+		{"STOP SLAVE 'boot'", b, "Note 1255 Slave already has been stopped", 1},
+		{"STOP REPLICA FOR CHANNEL 'idle'", i, "Note 3084 Replication thread(s) for channel 'idle' are already stopped.", 0},
+	} {
+		if code, msg := execErr(db, c.q); code != 0 {
+			t.Errorf("%s: %d %q", c.q, code, msg)
+		}
+		w := warnings(t, db)
+		t.Logf("%s -> OK; SHOW WARNINGS: %q", c.q, w)
+		if len(w) != 1 || w[0] != c.want {
+			t.Errorf("%s: warnings %q, want %q", c.q, w, c.want)
+		}
+		if _, stops := mon.counts(c.id); stops != c.stops {
+			t.Errorf("%s: Stop called %d times, want %d", c.q, stops, c.stops)
+		}
+		if e, _ := reg.Get(c.id); e.MonitorDesired {
+			t.Errorf("%s: the intent to capture is still on; the web interface would start it at its next boot", c.q)
+		}
+	}
+}
+
+// TestStopSaysItAcknowledgedALoss (#3257, B9): STOP acknowledges a loss of
+// events on record, as the web interface's Stop does, and says so with a
+// note, read from the index in every state: a stalled capture shows
+// "stalled" over a loss, and a failed one never shows lost_position. No loss,
+// or one already acknowledged, says nothing; a loss that cannot be read is a
+// warning.
+func TestStopSaysItAcknowledgedALoss(t *testing.T) {
+	const pw = "Adm1n-pass"
+	const detail = "events lost between binlog.000003:4 and binlog.000005:4"
+	mon := &stubMonitor{}
+	addr, _, added := replicaConsole(t, pw, []console.ServerEntry{
+		{Name: "shop", DSN: "root:x@tcp(127.0.0.1:1)/idx_shop", SourceDSN: "dbtrail:p@tcp(db1:3306)/", MonitorDesired: true},
+	}, mon, true)
+	id := added[0].ID
+	db := openAdmin(t, addr, pw)
+	for _, c := range []struct {
+		name    string
+		state   console.MonitorStatus
+		loss    console.ReplicaLoss
+		lossErr error
+		want    []string // substrings, one per warning row
+	}{
+		{"running, no loss", console.MonitorStatus{State: "running"}, console.ReplicaLoss{}, nil, nil},
+		{"lost_position", console.MonitorStatus{State: "lost_position", LastError: detail}, console.ReplicaLoss{Lost: true, Detail: detail}, nil,
+			[]string{"Note 1105 channel 'shop' had lost events (" + detail + "); stopping it acknowledged that loss"}},
+		{"stalled over a loss", console.MonitorStatus{State: "stalled", LastError: "no progress for 6m0s"}, console.ReplicaLoss{Lost: true, Detail: detail}, nil,
+			[]string{"Note 1105 channel 'shop' had lost events (" + detail + ")"}},
+		{"gave up after a loss", console.MonitorStatus{State: "failed", LastError: "gave up"}, console.ReplicaLoss{Lost: true}, nil,
+			[]string{"Note 3084 Replication thread(s) for channel 'shop' are already stopped.", "Note 1105 channel 'shop' had lost events; stopping it acknowledged"}},
+		{"loss unreadable, lost_position", console.MonitorStatus{State: "lost_position", LastError: detail}, console.ReplicaLoss{}, errors.New("index down"),
+			[]string{"Note 1105 channel 'shop' had lost events (" + detail + ")"}},
+		{"loss unreadable", console.MonitorStatus{State: "running"}, console.ReplicaLoss{}, errors.New("index down"),
+			[]string{"Warning 1105 could not read whether channel 'shop' had lost events (index down); if it had, stopping it may have acknowledged that loss"}},
+	} {
+		mon.set(id, c.state)
+		mon.mu.Lock()
+		mon.losses = map[string]console.ReplicaLoss{id: c.loss}
+		mon.lossErr = c.lossErr
+		mon.mu.Unlock()
+		_, before := mon.counts(id)
+		if code, msg := execErr(db, "STOP REPLICA"); code != 0 {
+			t.Errorf("%s: STOP REPLICA: %d %q", c.name, code, msg)
+			continue
+		}
+		w := warnings(t, db)
+		t.Logf("%s: STOP REPLICA -> OK; SHOW WARNINGS: %q", c.name, w)
+		if _, after := mon.counts(id); after != before+1 {
+			t.Errorf("%s: Stop not called", c.name)
+		}
+		if len(w) != len(c.want) {
+			t.Errorf("%s: warnings %q, want %d rows", c.name, w, len(c.want))
+			continue
+		}
+		for k, want := range c.want {
+			if !strings.Contains(w[k], want) {
+				t.Errorf("%s: row %d %q, want it to hold %q", c.name, k, w[k], want)
+			}
+		}
+		// Meant to run again for the next case.
+		execErr(db, "START REPLICA")
+	}
+}
+
+// TestStartStopPortOff (#3257, B11): with the MySQL port turned off the
+// admin still starts and stops capture, and a server's login is refused.
+func TestStartStopPortOff(t *testing.T) {
+	const pw = "Adm1n-pass"
+	mon := &stubMonitor{}
+	addr, _, added := replicaConsole(t, pw, []console.ServerEntry{
+		{Name: "shop", DSN: "root:x@tcp(127.0.0.1:1)/idx_shop", SourceDSN: "dbtrail:p@tcp(db1:3306)/"},
+	}, mon, true)
+	other, err := sql.Open("mysql", "shop:whatever@tcp("+addr+")/?tls=skip-verify&timeout=5s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	var me *drivermysql.MySQLError
+	if err := other.Ping(); !errors.As(err, &me) || me.Number != 1045 {
+		t.Fatalf("a server's login with the port off: %v, want 1045", err)
+	}
+	db := openAdmin(t, addr, pw)
+	if code, msg := execErr(db, "START REPLICA"); code != 0 {
+		t.Fatalf("START REPLICA with the port off: %d %q", code, msg)
+	}
+	if code, msg := execErr(db, "STOP REPLICA"); code != 0 {
+		t.Fatalf("STOP REPLICA with the port off: %d %q", code, msg)
+	}
+	if s, st := mon.counts(added[0].ID); s != 1 || st != 1 {
+		t.Errorf("starts %d stops %d, want 1 and 1", s, st)
+	}
+}
+
+// TestStartStopNeverForOthers: on a connection that is not the console
+// login's, START and STOP are refused with 1227 and reach no web interface,
+// even on a port whose console login is ready.
+func TestStartStopNeverForOthers(t *testing.T) {
+	const pw = "Adm1n-pass"
+	mon := &stubMonitor{}
+	var admin *adminLogin
+	_, _, added := replicaConsoleCtrl(t, pw, []console.ServerEntry{
+		{Name: "shop", DSN: "root:x@tcp(127.0.0.1:1)/idx_shop", SourceDSN: "dbtrail:p@tcp(db1:3306)/"},
+	}, mon, true, func(a *adminLogin) { admin = a; a.readLoss = mon.loss })
+	for name, r := range map[string]*routingHandler{
+		"monitor":    {monitor: true, adminVia: admin},
+		"unbound":    {fail: errors.New("bind failed"), adminVia: admin},
+		"terminal":   {terminal: true, adminVia: admin},
+		"no session": {adminVia: admin},
+	} {
+		for _, q := range []string{"START REPLICA", "STOP SLAVE", "START ALL SLAVES", "STOP REPLICA FOR CHANNEL 'shop'", "START SLAVE 'shop'"} {
+			_, err := r.HandleQuery(q)
+			wantDenied(t, name+": "+q, err)
+		}
+	}
+	if s, st := mon.counts(added[0].ID); s != 0 || st != 0 {
+		t.Errorf("a connection that is not the admin's started %d and stopped %d", s, st)
 	}
 }

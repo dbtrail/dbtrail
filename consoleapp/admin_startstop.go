@@ -26,15 +26,18 @@ import (
 // session, so the checks Start runs, the intent it records and the loss Stop
 // acknowledges are the button's.
 
-// adminStartTimeout bounds one START or STOP. A start runs the startup
-// checks against the source first, which can take a while for a source far
-// away; the request is given this long before the client is told it is
-// still going.
+// adminStartTimeout bounds one channel's START or STOP. A start runs the
+// startup checks against the source first, which can take a while for a
+// source far away; each channel is given this long before the client is told
+// it is still going, so a statement over several channels is not cut short
+// by the first slow one.
 const adminStartTimeout = 2 * time.Minute
 
-// The answers MySQL 8.0 and 8.4 and MariaDB 11.4 give (verified on the test
-// box), kept word for word, MySQL's misspelling of "running" included, as
-// tools match on them.
+// The answers MySQL 8.0.46 and 8.4.13 and MariaDB 11.4.14 give (measured on
+// the test box, 2026-12-04), kept word for word, MySQL's misspelling of
+// "running" included, as tools match on them. One is left out on purpose:
+// MySQL 8.0 adds warning 1287 ("'START SLAVE' is deprecated ...") to the old
+// spelling, which SHOW SLAVE STATUS here does not add either.
 const (
 	errnoReplicaNotConfigured = 1200 // ER_BAD_SLAVE
 	noteAlreadyRunningMySQL   = 3083 // "Replication thread(s) for channel 'x' are already runnning."
@@ -47,7 +50,10 @@ const (
 	noteDBTrail = gomysql.ER_UNKNOWN_ERROR
 )
 
-const replicaNotConfiguredText = "The server is not configured as replica; fix in config file or with CHANGE REPLICATION SOURCE TO"
+const (
+	replicaNotConfiguredText        = "The server is not configured as replica; fix in config file or with CHANGE REPLICATION SOURCE TO"
+	replicaNotConfiguredTextMariaDB = "Misconfigured slave: MASTER_HOST was not set; Fix in config file or with CHANGE MASTER TO"
+)
 
 // apiPost sends an empty JSON POST to path with the connection's console
 // session and decodes the answer into out. A request the web interface did
@@ -121,7 +127,7 @@ func (a *adminLogin) startStopReplica(s *adminSession, st *replicastmt.Statement
 			"START REPLICA with %s is not supported: DBTrail connects to the source with the account saved for it; set it with CHANGE REPLICATION SOURCE TO, or in the web console",
 			strings.Join(st.ConnectionOptions, ", ")))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), adminStartTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), adminStatementTimeout)
 	defer cancel()
 	var list struct {
 		Servers []apiServer `json:"servers"`
@@ -135,8 +141,15 @@ func (a *adminLogin) startStopReplica(s *adminSession, st *replicastmt.Statement
 	}
 	whole := !st.ChannelGiven || st.Channel == ""
 	if len(chosen) == 0 && !st.All {
-		if verb == "START" {
+		// No source: what MySQL, or MariaDB for its own syntax, says with no
+		// replication configured.
+		switch {
+		case verb == "START" && st.ConnectionName:
+			return nil, gomysql.NewError(errnoReplicaNotConfigured, replicaNotConfiguredTextMariaDB)
+		case verb == "START":
 			return nil, gomysql.NewError(errnoReplicaNotConfigured, replicaNotConfiguredText)
+		case st.ConnectionName:
+			return []adminNote{{"Note", noteAlreadyStoppedMariaDB, "Slave already has been stopped"}}, nil
 		}
 		return []adminNote{{"Note", noteAlreadyStoppedMySQL, "Replication thread(s) for channel '' are already stopped."}}, nil
 	}
@@ -150,7 +163,7 @@ func (a *adminLogin) startStopReplica(s *adminSession, st *replicastmt.Statement
 	var failRows []adminNote
 	var done []string
 	for _, sv := range chosen {
-		n, err := a.startStopOne(ctx, s, st, verb, sv)
+		n, err := a.startStopOne(s, st, verb, sv)
 		notes = append(notes, n...)
 		if err != nil {
 			var f *adminFailure
@@ -186,8 +199,10 @@ func (a *adminLogin) startStopReplica(s *adminSession, st *replicastmt.Statement
 	return nil, &adminFailure{MyError: first, more: append(notes, failRows...)}
 }
 
-// startStopOne starts or stops one source.
-func (a *adminLogin) startStopOne(ctx context.Context, s *adminSession, st *replicastmt.Statement, verb string, sv apiServer) ([]adminNote, error) {
+// startStopOne starts or stops one source, within its own adminStartTimeout.
+func (a *adminLogin) startStopOne(s *adminSession, st *replicastmt.Statement, verb string, sv apiServer) ([]adminNote, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), adminStartTimeout)
+	defer cancel()
 	defer a.channelLock(sv.Name)()
 	id := neturl.PathEscape(sv.ID)
 	var cur struct {
@@ -224,34 +239,72 @@ func (a *adminLogin) startStopOne(ctx context.Context, s *adminSession, st *repl
 		}
 		return nil, nil
 	}
+	// What MySQL says of a channel that is not running, by the threads SHOW
+	// REPLICA STATUS showed as not running.
+	var notes []adminNote
 	if !running {
 		switch {
 		case st.All:
-			return nil, nil
 		case maria:
-			return []adminNote{{"Note", noteAlreadyStoppedMariaDB, "Slave already has been stopped"}}, nil
+			notes = append(notes, adminNote{"Note", noteAlreadyStoppedMariaDB, "Slave already has been stopped"})
+		default:
+			notes = append(notes, adminNote{"Note", noteAlreadyStoppedMySQL, fmt.Sprintf("Replication thread(s) for channel '%s' are already stopped.", sv.Name)})
 		}
-		return []adminNote{{"Note", noteAlreadyStoppedMySQL, fmt.Sprintf("Replication thread(s) for channel '%s' are already stopped.", sv.Name)}}, nil
 	}
+	// A capture that is not running can still be meant to run: one that gave
+	// up waits for Start, and the web interface starts again at its next boot
+	// every source whose intent is on. The web interface's Stop clears that
+	// intent; so does this, the same call, unless there is nothing to stop
+	// and no intent to clear.
+	if cur.Monitor.State == "stopped" && !sv.MonitorDesired {
+		return notes, nil
+	}
+	// Stop acknowledges a recorded loss of events, as the web interface's
+	// button does (#3257, B9): read first whether one is on record unseen,
+	// so a script's STOP and START do not silence that alarm unsaid. The
+	// state shows such a loss as lost_position only while capture runs and
+	// is not stalled; the index says it in every state.
+	lossNote := a.lossNote(ctx, sv, cur.Monitor)
 	var out struct {
 		Monitor console.MonitorStatus `json:"monitor"`
 	}
 	if err := a.apiPost(ctx, s, "/api/servers/"+id+"/monitor/stop", &out); err != nil {
 		return nil, channelErr(sv.Name, err)
 	}
-	var notes []adminNote
-	if st.All {
+	if st.All && running {
 		notes = append(notes, adminNote{"Note", noteStoppedMariaDB, fmt.Sprintf("SLAVE '%s' stopped", sv.Name)})
 	}
-	if cur.Monitor.State == "lost_position" {
-		// The web interface's Stop acknowledges a recorded loss of events,
-		// and so does this (#3257, B9): said, so a script's STOP and START
-		// do not silence the alarm unseen.
-		notes = append(notes, adminNote{"Note", noteDBTrail, fmt.Sprintf(
-			"channel '%s' had lost events (%s); stopping it acknowledged that loss, as the web console's Stop does: the loss stays recorded, and a snapshot update or reconstruction across it is still refused",
-			sv.Name, cur.Monitor.LastError)})
+	if lossNote != nil {
+		notes = append(notes, *lossNote)
 	}
 	return notes, nil
+}
+
+// lossNote is the note STOP adds when the channel it stops has a loss of
+// events on record that nobody acknowledged, or a warning when that could
+// not be read; nil when there is none.
+func (a *adminLogin) lossNote(ctx context.Context, sv apiServer, m console.MonitorStatus) *adminNote {
+	said := func(detail string) *adminNote {
+		what := "had lost events"
+		if detail != "" {
+			what += " (" + detail + ")"
+		}
+		return &adminNote{"Note", noteDBTrail, fmt.Sprintf(
+			"channel '%s' %s; stopping it acknowledged that loss, as the web console's Stop does: the loss stays recorded, and a snapshot update or reconstruction across it is still refused",
+			sv.Name, what)}
+	}
+	loss, err := a.readLoss(ctx, sv.ID)
+	switch {
+	case err == nil && loss.Lost:
+		return said(loss.Detail)
+	case err == nil:
+		return nil
+	case m.State == "lost_position":
+		return said(m.LastError)
+	}
+	return &adminNote{"Warning", noteDBTrail, fmt.Sprintf(
+		"could not read whether channel '%s' had lost events (%v); if it had, stopping it may have acknowledged that loss, as the web console's Stop does: see its server page",
+		sv.Name, err)}
 }
 
 // channelErr names the channel in an error from the web interface.

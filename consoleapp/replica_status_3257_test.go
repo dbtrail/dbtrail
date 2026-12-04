@@ -562,6 +562,20 @@ type stubMonitor struct {
 	starts  map[string]int
 	stops   map[string]int
 	startIn time.Duration // how long Start takes
+	// losses is each source's unacknowledged loss of events, as its index
+	// would say it; lossErr, when set, is every such read's error.
+	losses  map[string]console.ReplicaLoss
+	lossErr error
+}
+
+// loss stands in for the read of a source's index STOP makes first.
+func (m *stubMonitor) loss(_ context.Context, id string) (console.ReplicaLoss, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lossErr != nil {
+		return console.ReplicaLoss{}, m.lossErr
+	}
+	return m.losses[id], nil
 }
 
 func (m *stubMonitor) DeriveIndexDSN(string) (string, error) { return "", errors.New("stub") }
@@ -635,6 +649,13 @@ func (m *stubMonitor) counts(id string) (starts, stops int) {
 // way, with the console's login on it. It returns the port's address.
 func replicaConsole(t *testing.T, password string, entries []console.ServerEntry, mon *stubMonitor, lazy bool) (string, *console.Registry, []console.ServerEntry) {
 	t.Helper()
+	return replicaConsoleCtrl(t, password, entries, mon, lazy, func(a *adminLogin) { a.readLoss = mon.loss })
+}
+
+// replicaConsoleCtrl is replicaConsole with any capture control, and a hook
+// to change the port's console login before it serves.
+func replicaConsoleCtrl(t *testing.T, password string, entries []console.ServerEntry, ctrl console.MonitorController, lazy bool, hook func(*adminLogin)) (string, *console.Registry, []console.ServerEntry) {
+	t.Helper()
 	dir := t.TempDir()
 	authPath := dir + "/console-auth.yaml"
 	if err := console.SetAuthPassword(authPath, "admin", password); err != nil {
@@ -652,7 +673,7 @@ func replicaConsole(t *testing.T, password string, entries []console.ServerEntry
 		}
 		added = append(added, a)
 	}
-	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Registry: reg, AuthPath: authPath, MonitorCtrl: mon, LazyIndex: lazy})
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Registry: reg, AuthPath: authPath, MonitorCtrl: ctrl, LazyIndex: lazy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -666,7 +687,11 @@ func replicaConsole(t *testing.T, password string, entries []console.ServerEntry
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := flashbackConfig{Admin: newAdminLogin(srv, "http://"+hl.Addr().String())}
+	admin := newAdminLogin(srv, "http://"+hl.Addr().String())
+	if hook != nil {
+		hook(admin)
+	}
+	cfg := flashbackConfig{Admin: admin}
 	done := make(chan error, 1)
 	go func() { done <- serveFlashback(ctx, srv, ln, cfg) }()
 	t.Cleanup(func() { cancel(); <-done })
