@@ -26,17 +26,20 @@ import (
 func TestRouterUseMadeCert(t *testing.T) {
 	dir := t.TempDir()
 	st := routerSettings{ServersFile: filepath.Join(dir, "servers.yaml")}
-	if line := routerUseMadeCert(&st); st.TLS != nil || !strings.Contains(line, "made up at start") {
-		t.Errorf("no certificate made: TLS %v, line %q", st.TLS, line)
+	// None made yet: one made up at start until the capture service makes
+	// it, and DBTrail's as soon as it is there (TestRouterServesMadeCertWhenMade).
+	if line := routerUseMadeCert(&st); st.TLS == nil || st.pendingCert == nil || !strings.Contains(line, "made up at start") || !strings.Contains(line, "without a restart") {
+		t.Errorf("no certificate made: TLS %v, pending %v, line %q", st.TLS, st.pendingCert, line)
 	}
 	if _, err := console.EnsurePortCert(dir); err != nil {
 		t.Fatal(err)
 	}
+	st = routerSettings{ServersFile: filepath.Join(dir, "servers.yaml")}
 	certPath, keyPath := console.PortCertPaths(dir)
 	pemBytes, _ := os.ReadFile(certPath)
 	fp, _ := console.PEMFingerprint(pemBytes)
 	line := routerUseMadeCert(&st)
-	if st.TLS == nil || !strings.Contains(line, fp) || !strings.Contains(line, "the one DBTrail made") {
+	if st.TLS == nil || st.pendingCert != nil || !strings.Contains(line, fp) || !strings.Contains(line, "the one DBTrail made") {
 		t.Errorf("certificate made: TLS %v, line %q; want it served and its fingerprint %s", st.TLS, line, fp)
 	}
 	if strings.Contains(strings.ToLower(line), "skip-verify") {
@@ -53,7 +56,7 @@ func TestRouterUseMadeCert(t *testing.T) {
 		t.Fatal(err)
 	}
 	st = routerSettings{ServersFile: filepath.Join(dir, "servers.yaml"), TLS: own}
-	if line := routerUseMadeCert(&st); st.TLS != own || !strings.Contains(line, "the operator's") {
+	if line := routerUseMadeCert(&st); st.TLS != own || st.pendingCert != nil || !strings.Contains(line, "the operator's") {
 		t.Errorf("the operator's certificate: %q", line)
 	}
 	_ = keyPath

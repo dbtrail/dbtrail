@@ -96,6 +96,10 @@ type flashbackConfig struct {
 	// encryption (#2636). nil: the one go-mysql makes up at start, which no
 	// client can verify (shim.NewMySQLServer).
 	TLS *shim.PortTLS
+	// PendingCert, set with TLS when the router waits for the certificate
+	// DBTrail makes for the port (routerUseMadeCert): the port looks for it
+	// while it serves, and serves it from the next connection on.
+	PendingCert *pendingPortCert
 	// MaxConns is how many clients may be connected at once (#3162); one
 	// more is refused with error 1040 before the handshake, as a MySQL
 	// server at its max_connections does. 0 = no limit. The router sets it
@@ -185,6 +189,9 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 		return errors.New("flashback port requires the static automation token, or a port password created in the web interface: set --token or BINTRAIL_CONSOLE_TOKEN (the web interface password store and the UI-managed MCP token cannot drive MySQL-protocol authentication)")
 	}
 	cfg = cfg.withDefaults()
+	if cfg.PendingCert != nil {
+		go cfg.PendingCert.wait(ctx, madeCertEvery)
+	}
 
 	// One *server.Server for the whole port: it owns the caching_sha2_password
 	// cache and the RSA keypair (see shim.NewMySQLServer). One shared *Gate so
