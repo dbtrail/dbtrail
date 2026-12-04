@@ -601,6 +601,12 @@ type costLogin struct {
 	// fastLane records RunOptions.FastLane of each statement the copy was
 	// given (fastlane.go).
 	fastLane []bool
+	// memoryWait is its MemoryWait and MemoryToSource.
+	memoryWait [][2]bool
+	// placed is the last run's Placed.
+	placed bool
+	// place, when set, is Binding.Place.
+	place func(context.Context, RunOptions) (context.Context, func(), error)
 	// keep, when set, is the port's pool of connections kept idle between
 	// statements (Forward.Park).
 	keep *keptSources
@@ -696,6 +702,8 @@ func (l *costLogin) run(_ context.Context, st string, opts RunOptions) (sqlsandb
 	l.needTails = append(l.needTails, opts.NeedTails)
 	l.noOlderTails = append(l.noOlderTails, opts.NoOlderTails)
 	l.fastLane = append(l.fastLane, opts.FastLane)
+	l.memoryWait = append(l.memoryWait, [2]bool{opts.MemoryWait, opts.MemoryToSource})
+	l.placed = opts.Placed
 	l.joinRun = append(l.joinRun, joinRun{st, opts.JoinNDV, opts.KeepJoinOrder})
 	l.mu.Unlock()
 	if opts.NeedTails && l.tailsPending.Load() {
@@ -733,7 +741,7 @@ func (l *costLogin) login(_ context.Context, _, _ string, password *Password, _ 
 	if !password.Matches([]string{portPassword}) {
 		return nil, &Error{Code: "28P01", Message: "no"}
 	}
-	b := &Binding{Run: l.run, Actor: "server:orders", Schema: "public", WrittenOrders: l.orders, Routed: func(n RouteNote) {
+	b := &Binding{Run: l.run, Place: l.place, Actor: "server:orders", Schema: "public", WrittenOrders: l.orders, Routed: func(n RouteNote) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.notes = append(l.notes, n)

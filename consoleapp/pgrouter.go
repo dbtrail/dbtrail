@@ -169,6 +169,9 @@ type pgRouterSettings struct {
 	MaxConns       int
 	MaxSourceConns int
 	MaxWait        time.Duration
+	// MemoryWait is how long a report waits for memory
+	// (pgmemorygate_3446.go), 0 for not at all.
+	MemoryWait     time.Duration
 	SQLPortMaxRows int
 	// StatusAddr is where /status is served (#2770), "" for nowhere;
 	// StatusStatements keeps its per-statement table.
@@ -254,6 +257,9 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 		return st, err
 	}
 	if st.MaxWait, err = parseRouterMaxWait(str("max-wait", "BINTRAIL_PG_ROUTER_MAX_WAIT")); err != nil {
+		return st, err
+	}
+	if st.MemoryWait, err = pgMemoryWaitFrom(os.Getenv(pgMemoryWaitEnv)); err != nil {
 		return st, err
 	}
 	if st.SQLPortMaxRows, err = num("sql-port-max-rows", "BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS", 1, 1<<31-1, "the most rows one statement returns"); err != nil {
@@ -579,6 +585,10 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	// One of the copy's workers kept for short statements, for the port
 	// and the status document (pgrouter_fastlane.go).
 	lanes := newPGCopyLanes(runner)
+	if lanes != nil {
+		lanes.memory = newPGMemoryGate(st.MemoryWait, memory, runner.Running, runner.MaxInFlight)
+		fmt.Fprint(os.Stderr, pgMemoryGateLine(lanes.memory))
+	}
 	routes.lanes = lanes
 	// One line a minute per server in this service's log (pgrouter_statuslog.go).
 	startPGPortStatusLog(ctx, func() map[string]pgRouterServerNumbers { return routes.doc(st.Listen).Servers }, srv.ServerName)
@@ -1315,6 +1325,20 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			return pgshim.CopyNoWait, why
 		}
 		lane := &pgConnLane{lanes: lanes}
+		// The waits before a client's statement runs, and the port's cap on it,
+		// which counts them.
+		bound.Place = func(ctx context.Context, opts pgshim.RunOptions) (context.Context, func(), error) {
+			cancel := func() {}
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+			}
+			leave, err := lane.place(ctx, opts)
+			if err != nil {
+				cancel()
+				return nil, nil, err
+			}
+			return ctx, func() { leave(); cancel() }, nil
+		}
 		bound.Run = func(ctx context.Context, statement string, opts pgshim.RunOptions) (sqlsandbox.Result, error) {
 			if timeout > 0 {
 				var cancel context.CancelFunc

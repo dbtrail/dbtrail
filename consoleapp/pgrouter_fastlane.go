@@ -66,6 +66,9 @@ type pgCopyLanes struct {
 	// refusedWait and refusedFull count the long statements refused here
 	// since the router started: their wait ran out, or the line was full.
 	refusedWait, refusedFull uint64
+	// memory, when set, is where a long statement waits for memory once it has
+	// its place (pgmemorygate_3446.go). Its lock is never taken under mu.
+	memory *pgMemoryGate
 }
 
 // pgLaneRecheck is pgCopyLanes.recheck in the router.
@@ -234,10 +237,34 @@ func (l *pgCopyLanes) grantLocked() {
 	}
 }
 
-// run runs f in its lane: a long statement first takes its place, given back
-// when f returns.
+// place takes a statement's place: a long one waits for its turn, and gives it
+// back while it waits for memory. Neither wait holds a worker or a lock. The
+// release gives both back; with an error nothing is held.
+func (l *pgCopyLanes) place(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
+	turn, err := l.enter(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if l == nil {
+		return turn, nil
+	}
+	mem, waiter := l.memory.enter(opts)
+	if waiter != nil {
+		turn()
+		if mem, err = l.memory.await(ctx, opts, waiter); err != nil {
+			return nil, err
+		}
+		if turn, err = l.enter(ctx, opts); err != nil {
+			mem()
+			return nil, err
+		}
+	}
+	return func() { mem(); turn() }, nil
+}
+
+// run runs f in its place (place), given back when f returns.
 func (l *pgCopyLanes) run(ctx context.Context, opts pgshim.RunOptions, f func(context.Context) (sqlsandbox.Result, error)) (sqlsandbox.Result, error) {
-	release, err := l.enter(ctx, opts)
+	release, err := l.place(ctx, opts)
 	if err != nil {
 		return sqlsandbox.Result{}, err
 	}
@@ -259,13 +286,31 @@ type pgConnLane struct {
 	unavailable atomic.Bool
 }
 
-// run is pgCopyLanes.run for this connection.
-func (c *pgConnLane) run(ctx context.Context, opts pgshim.RunOptions, f func(context.Context) (sqlsandbox.Result, error)) (sqlsandbox.Result, error) {
-	on := c.lanes
-	if c.unavailable.Load() {
-		on = nil
+// place is pgCopyLanes.place for this connection. A connection whose copy is
+// unavailable does not wait for a turn; a report of it waits for memory as any
+// other, since the copy may answer this one.
+func (c *pgConnLane) place(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
+	if c.lanes != nil && c.unavailable.Load() {
+		mem, waiter := c.lanes.memory.enter(opts)
+		if waiter == nil {
+			return mem, nil
+		}
+		return c.lanes.memory.await(ctx, opts, waiter)
 	}
-	res, err := on.run(ctx, opts, f)
+	return c.lanes.place(ctx, opts)
+}
+
+// run runs f in its place. One that has it already (RunOptions.Placed) does
+// not take another.
+func (c *pgConnLane) run(ctx context.Context, opts pgshim.RunOptions, f func(context.Context) (sqlsandbox.Result, error)) (sqlsandbox.Result, error) {
+	if !opts.Placed {
+		release, err := c.place(ctx, opts)
+		if err != nil {
+			return sqlsandbox.Result{}, err
+		}
+		defer release()
+	}
+	res, err := f(ctx)
 	var refused *sqlsandbox.UnavailableError
 	switch {
 	case errors.As(err, &refused):
