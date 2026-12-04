@@ -434,6 +434,15 @@ func TestServerInstaller_aFreshInstallSetsUpTheHistoryStore(t *testing.T) {
 	if !strings.Contains(r.out, "a MySQL 8.4.9 of its own, on port 3316,") || !strings.Contains(r.out, "apart from any MySQL this machine runs") {
 		t.Errorf("a MySQL user is not told the history store is a MySQL apart from theirs:\n%s", r.out)
 	}
+	// The MySQL end text names port connect as the PostgreSQL one does.
+	for _, want := range []string{"then prints the port connect line to use", "It prints a password once, for other machines.", "Then send heavy queries: sudo dbtrail port connect <name> (mysql; other machines: sudo dbtrail port status)."} {
+		if !strings.Contains(r.out, want) {
+			t.Errorf("the end text lacks %q:\n%s", want, r.out)
+		}
+	}
+	if strings.Contains(r.out, "shown only once") {
+		t.Errorf("the end text still says the password is shown only once:\n%s", r.out)
+	}
 }
 
 // Every file that holds a password is readable by root alone from the

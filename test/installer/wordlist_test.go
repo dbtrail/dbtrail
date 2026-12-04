@@ -268,7 +268,7 @@ func cleanRunSpeaksTheWordList(t *testing.T, env ...string) {
 	if slices.Contains(env, "STUB_NO_CLI=1") {
 		wants = append(wants, "Find it", "I ran it", "Read database now", "MySQL clients", "Turn on", "Then send heavy queries to that mysql line.")
 	} else {
-		wants = append(wants, "dbtrail server add -h <host> -u dbtrail -p", "dbtrail snapshot run <name>", "dbtrail port status", "Browser: ", "Then send heavy queries to the mysql line from step 2")
+		wants = append(wants, "dbtrail server add -h <host> -u dbtrail -p", "dbtrail snapshot run <name>", "dbtrail port status", "Browser: ", "Then send heavy queries: ", "dbtrail port connect <name> (mysql; other machines: ")
 	}
 	for _, want := range wants {
 		if !strings.Contains(r.out, want) {

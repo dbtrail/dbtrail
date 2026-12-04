@@ -643,7 +643,10 @@ page.
   first snapshot, `server add` prints the size and a rough time
   (`shop: 167 tables, about 180.0 GiB by the sizes the source reports, an
   estimate. The first snapshot reads all of it once; at about 100 MiB/s that
-  is about 31 minutes, longer on a busy server.`); when the sizes cannot be
+  is about 31 minutes, longer on a busy server.`). Under what 100 MiB/s
+  reads in a minute (about 5.9 GiB) it gives no time and calls the read
+  short, since real reads ran several times slower than that pace; with a
+  table the source gave no size for, it does not call it short. When the sizes cannot be
   read, it says nothing about them and the server is added all the same. When the copy is ready it says how
   it is kept current: the interval of the server's update schedule, or that it
   has none and the command that gives it one. A read whose copy is complete on
