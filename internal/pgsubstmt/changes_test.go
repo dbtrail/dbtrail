@@ -250,6 +250,25 @@ func TestChangesMemory(t *testing.T) {
 	}
 }
 
+// The fast path asks for a verb as well as SUBSCRIPTION, when no escape,
+// UESCAPE or string in pieces can write one: an application's reads of a
+// table called subscriptions never reach the full read.
+func TestMayHoldNeedsAVerb(t *testing.T) {
+	for q, want := range map[string]bool{
+		"SELECT * FROM subscriptions WHERE id IN (1, 2)":      false,
+		"SELECT s.* FROM subscription s JOIN plans p ON true": false,
+		"SELECT * FROM subscriptions; DELETE FROM x":          false,
+		"DROP TABLE x; SELECT * FROM subscriptions":           true,
+		"SELECT 'alter' FROM subscription":                    true,
+		`SELECT E'\x41' FROM subscriptions`:                   true,
+		"SELECT * FROM subscriptions WHERE x = 'a'\n'b'":      true,
+	} {
+		if got := mayHold(q); got != want {
+			t.Errorf("mayHold(%q) = %v, want %v", q, got, want)
+		}
+	}
+}
+
 // The fast path costs nothing on the statements that pass it.
 func TestMayHoldAllocatesNothing(t *testing.T) {
 	q := "SELECT id, name FROM orders WHERE created_at > now() - interval '1 day' ORDER BY id LIMIT 10"
