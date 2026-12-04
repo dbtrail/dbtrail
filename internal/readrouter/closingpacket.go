@@ -76,7 +76,7 @@ func (p *closingPacket) see(b []byte) {
 // it. An EOF packet is not one (the library reads its count), nor is anything
 // with another status.
 func (p *closingPacket) warnings(status uint16) (uint16, bool) {
-	if p.left != 0 || p.headerN != 0 || p.startN < 7 || p.start[0] != mysql.EOF_HEADER {
+	if p.left != 0 || p.headerN != 0 || p.start[0] != mysql.EOF_HEADER {
 		return 0, false
 	}
 	at := 1
