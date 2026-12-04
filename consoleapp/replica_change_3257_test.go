@@ -507,38 +507,48 @@ func TestChangeScrubsWhatTheConsoleRepeats(t *testing.T) {
 	}
 }
 
-// flipMonitor answers its first status read stopped and every later one
-// running: capture started by someone else between the router's reading
-// and the web interface's.
-type flipMonitor struct {
-	deriveMonitor
-	reads int
-}
-
-func (m *flipMonitor) Status(id string) console.MonitorStatus {
-	m.mu.Lock()
-	m.reads++
-	first := m.reads == 1
-	m.mu.Unlock()
-	if first {
-		return console.MonitorStatus{State: "stopped"}
-	}
-	return console.MonitorStatus{State: "running"}
-}
-
-// TestChangeStartedBetweenTheReadings: the web interface's own refusal of
-// an edit under a live capture reads as MySQL's 3021 too.
+// TestChangeStartedBetweenTheReadings: capture started by someone else
+// between the router's reading (stopped) and the save: the web interface's
+// own refusal (409) reads as MySQL's 3021 too, and MariaDB's 1198 for its
+// syntax.
 func TestChangeStartedBetweenTheReadings(t *testing.T) {
-	const pw = "Adm1n-pass"
-	mon := &flipMonitor{deriveMonitor: deriveMonitor{&stubMonitor{}}}
-	addr, reg, added := replicaConsoleCtrl(t, pw, []console.ServerEntry{{Name: "shop", DSN: "u:p@tcp(127.0.0.1:1)/i", SourceDSN: "repl:old@tcp(db1:3306)/"}},
-		mon, true, func(a *adminLogin) { a.readLoss = mon.loss })
-	db := openAdmin(t, addr, pw)
-	code, msg := execErr(db, "CHANGE REPLICATION SOURCE TO SOURCE_HOST='db2' FOR CHANNEL 'shop'")
-	if code != 3021 {
+	patches := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: consoleSessionCookie, Value: "s"})
+	})
+	mux.HandleFunc("POST /api/auth/logout", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("GET /api/servers", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"servers":[{"id":"s1","name":"shop","kind":"registry","has_source":true,"flavor":"mysql"}]}`))
+	})
+	mux.HandleFunc("GET /api/servers/s1/monitor", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"monitor":{"state":"stopped"}}`))
+	})
+	mux.HandleFunc("PATCH /api/servers/s1", func(w http.ResponseWriter, r *http.Request) {
+		patches++
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"this server is being monitored; stop monitoring before changing its source"}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	srv, _ := adminConsole(t, "admin", "Adm1n-pass", "")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveFlashback(ctx, srv, ln, flashbackConfig{Admin: newAdminLogin(srv, ts.URL)}) }()
+	defer func() { cancel(); <-done }()
+	db := openAdmin(t, ln.Addr().String(), "Adm1n-pass")
+	if code, msg := execErr(db, "CHANGE REPLICATION SOURCE TO SOURCE_HOST='db2' FOR CHANNEL 'shop'"); code != 3021 {
 		t.Errorf("started between the readings: %d %s, want 3021", code, msg)
 	}
-	if e, _ := reg.Get(added[0].ID); !strings.Contains(e.SourceDSN, "@tcp(db1:3306)") {
-		t.Errorf("the source changed under a live capture: %q", e.SourceDSN)
+	if code, msg := execErr(db, "CHANGE MASTER 'shop' TO MASTER_HOST='db2'"); code != 1198 {
+		t.Errorf("started between the readings, MariaDB's syntax: %d %s, want 1198", code, msg)
+	}
+	if patches != 2 {
+		t.Errorf("%d saves asked, want 2 (the router read the capture stopped)", patches)
 	}
 }
