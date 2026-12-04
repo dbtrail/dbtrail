@@ -82,7 +82,8 @@ type Binding struct {
 	// CopyTableNames, when set, is the schema and name of each table a
 	// statement on the copy can read, read without one of the copy's workers:
 	// what the capture gate asks of every statement sent to the source, which
-	// must not wait behind the copy's reports. Nil: Catalog is read.
+	// must not wait behind the copy's reports. Nil: Catalog is read. An
+	// *Error is sent to the client as it is.
 	CopyTableNames func(ctx context.Context) ([][2]string, error)
 	// TimeTravel, when set, answers the time-travel statements of this
 	// connection (single-row _flashback and _snapshot AS OF, as the first

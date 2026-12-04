@@ -475,5 +475,5 @@ func printFirstSnapshotNext(ctx context.Context, c *ctlClient, res ctlCheckRespo
 			fmt.Fprintln(out, firstSnapshotEstimateLine(res.Name, *got.Estimate))
 		}
 	}
-	fmt.Fprintf(out, "Next, the first copy of its tables:  bintrail-console snapshot run %s\n", res.Name)
+	fmt.Fprintf(out, "Next, the first copy of its tables:  %sbintrail-console snapshot run %s\n", sudoPrefix(), res.Name)
 }

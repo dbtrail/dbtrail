@@ -508,14 +508,17 @@ leave out is asked for.
 | Option | |
 |---|---|
 | `-h`, `--host` | Host of the database |
-| `-P`, `--port` | Its port (default 3306) |
+| `-P`, `--port` | Its port (default 3306; 5432 for a PostgreSQL) |
 | `-u`, `--user` | The user DBTrail logs in as |
 | `-p`, `--password` | Ask for the password. It takes no value: a password on the command line stays in the shell history and in `ps` |
 | `--password-stdin` | Read the password from the first line of stdin, for scripts |
 | `--defaults-file` | Read host, port, user and password from a MySQL option file. `-` reads it from standard input |
-| `--name` | What to call the server (default: made from its address). It is the user name on the MySQL port |
+| `--name` | What to call the server (default: made from its address). SQL clients give it to DBTrail's port: `psql` as the database, `mysql` as the user |
 | `--schemas` | Comma-separated schemas to record (default: every user schema) |
-| `--flavor` | `mysql` or `mariadb` (default: asked of the server) |
+| `--flavor` | `mysql`, `mariadb` or `postgres` (default: asked of the server; a PostgreSQL has to be named) |
+| `-d`, `--database` | PostgreSQL: the database to record |
+| `--publication` | PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it |
+| `--slot` | PostgreSQL: the replication slot, which DBTrail creates (default: `bintrail_<database>`) |
 | `--forward-user` | The forwarding user: what the MySQL port, or the PostgreSQL port, runs statements as on this database when the copy cannot answer (default: asked for on a terminal for a MySQL, never for a PostgreSQL, which is asked about the capture account instead; or `[dbtrail-forward]` in `--defaults-file`) |
 | `--no-forward` | Forward nothing: no forwarding user is asked for, and a PostgreSQL is not asked about the capture account |
 | `--capture-account` | PostgreSQL: yes, the port may forward read-only with the user DBTrail connects with, only a `SELECT` whose every table is a table of the copy (default: asked on a terminal, no without one) |
@@ -779,8 +782,8 @@ anything else is refused and not sent. The MySQL port does not yet: it saves
 the answer, keeps forwarding only as a user set with `-u`, and says so in
 `SHOW ROUTER STATUS`. An edit that points the server's source at another user
 or another host takes the answer back; a new password keeps it. In the web
-interface the answer is a box on a PostgreSQL server's form, unticked until
-somebody ticks it, with the forwarding user's two fields behind **Advanced:
+interface the answer is a box on a PostgreSQL server's form, ticked on a new
+server, with the forwarding user's two fields behind **Advanced:
 use a separate forwarding user**; a MySQL or MariaDB server's form has no such
 box and keeps its two forwarding fields. The API is
 `PUT /api/servers/{id}/route` with `{"capture_account": true}` (or `false`),
@@ -859,8 +862,8 @@ A change of address, user or password stops recording, saves, runs the checks
 against the new login and starts again. If a check fails the change stays
 saved and recording stays stopped, with the fix printed; `dbtrail server start
 shop` starts it once fixed. `server stop` and `server start` do just that. The
-name is also the user name on the MySQL port, so a rename changes what clients
-log in as.
+name is also what SQL clients give DBTrail's port (`psql` as the database,
+`mysql` as the user), so a rename changes how they connect.
 
 **S3.** Two places, each optional:
 

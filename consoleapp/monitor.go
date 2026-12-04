@@ -436,6 +436,7 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			// the same host on the same port (the DSN's, never empty: a
 			// PostgreSQL DSN with none is 5432).
 			LoopbackRetry: m.loopbackRetry,
+			Typed:         true,
 		}
 		if r = pgstreamrun.BuildPGReport(ctx, cfg); r.Failed > 0 &&
 			!slices.ContainsFunc(r.Checks, func(c doctor.CheckResult) bool {

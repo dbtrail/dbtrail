@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -99,11 +100,14 @@ func pgPortDaemon(t *testing.T, fx portFixture, listen string, names ...string) 
 	return d, c
 }
 
+var tempDirName = regexp.MustCompile(`/Test[A-Za-z_]\w*\d/`)
+
 // noOther fails when text, seen by a person with PostgreSQL servers, names
-// the other database or its port.
+// the other database or its port. The test's temporary folder is left out:
+// its name ends in a random number, which can hold the port's digits.
 func noOther(t *testing.T, text string) {
 	t.Helper()
-	low := strings.ToLower(text)
+	low := strings.ToLower(tempDirName.ReplaceAllString(text, "/"))
 	for _, w := range []string{"mysql", "mariadb", "3309"} {
 		if strings.Contains(low, w) {
 			t.Errorf("says %q:\n%s", w, text)
