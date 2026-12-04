@@ -23,6 +23,9 @@ import (
 // query (the SQL panel).
 var errNoViewSources = errors.New("this server has no archived partitions and no baseline snapshot yet")
 
+// sqlNoCopyMessage refuses a statement on the copy of such a server.
+var sqlNoCopyMessage = errNoViewSources.Error() + "; there is no copy to run SQL on yet"
+
 // buildViewsInput resolves the selected server's Parquet layout — archive
 // sources from archive_state plus the NEWEST baseline snapshot's tables — into
 // the generator input shared by GET /api/views.sql and the SQL panel. A

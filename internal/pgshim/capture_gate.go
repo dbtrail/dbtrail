@@ -2,6 +2,7 @@ package pgshim
 
 import (
 	"context"
+	"errors"
 	"strings"
 )
 
@@ -168,6 +169,10 @@ func (s *session) captureRefusal(up *upstream, qstr string) *pgErr {
 	ctx, done := s.statementContext()
 	copyTables, err := s.copyTableNames(ctx)
 	done()
+	var own *Error
+	if errors.As(err, &own) {
+		return &pgErr{own.Code, own.Message + captureNotSent}
+	}
 	if err != nil {
 		s.logger.Warn("pgshim: the copy's tables could not be listed for the capture gate; the statement is not sent", "err", err)
 		return captureRefused("the copy's tables could not be listed (" + err.Error() + ")")

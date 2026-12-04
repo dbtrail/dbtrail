@@ -1376,7 +1376,13 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			return copySQL.PGCopyViewNames(ctx)
+			names, err := copySQL.PGCopyViewNames(ctx)
+			var none *sqlsandbox.UnavailableError
+			if errors.As(err, &none) {
+				// No copy yet: told as it is, with the command that makes it.
+				err = &pgshim.Error{Code: "55000", Message: none.Reason}
+			}
+			return names, err
 		}
 		// Which snapshot the copy reads now, with no worker of the copy:
 		// the catalog a connection keeps is read again when it changes.

@@ -580,6 +580,8 @@ type costLogin struct {
 	// captureAccount is Forward.CaptureAccount, names Binding.CopyTableNames.
 	captureAccount bool
 	names          func() [][2]string
+	// namesErr, when set, is what CopyTableNames fails with.
+	namesErr error
 	// tailsPending is a copy whose tables' recent changes are not ready: a
 	// statement asked to have them (RunOptions.NeedTails) is refused before
 	// it runs, as the host's copy refuses it (#3086); any other runs from
@@ -767,7 +769,7 @@ func (l *costLogin) login(_ context.Context, _, _ string, password *Password, _ 
 		b.Forward.Park = l.keep.park
 	}
 	if l.names != nil {
-		b.CopyTableNames = func(context.Context) ([][2]string, error) { return l.names(), nil }
+		b.CopyTableNames = func(context.Context) ([][2]string, error) { return l.names(), l.namesErr }
 	}
 	b.RunAge = l.age
 	if l.catalog != nil {

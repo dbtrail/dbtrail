@@ -78,14 +78,14 @@ func TestSlotHealthResult_safeWalSizeRendering(t *testing.T) {
 // failure FAILs but does NOT skip (so a transient blip never suppresses slot-health).
 func TestWalLevelResult(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
-		res, skip := walLevelResult(nil)
+		res, skip := walLevelResult(nil, false)
 		if res.Status != doctor.StatusPass || skip {
 			t.Errorf("nil err → got (%s, skip=%t), want (pass, false)", res.Status, skip)
 		}
 	})
 	t.Run("not-logical-skips", func(t *testing.T) {
 		err := fmt.Errorf("wrap: %w", pgcapture.ErrWALLevelNotLogical)
-		res, skip := walLevelResult(err)
+		res, skip := walLevelResult(err, false)
 		if res.Status != doctor.StatusFail || !skip {
 			t.Errorf("not-logical → got (%s, skip=%t), want (fail, true)", res.Status, skip)
 		}
@@ -93,8 +93,23 @@ func TestWalLevelResult(t *testing.T) {
 			t.Errorf("not-logical remediation should mention the restart: %q", res.Remediation)
 		}
 	})
+	t.Run("not-logical-on-rds", func(t *testing.T) {
+		res, skip := walLevelResult(fmt.Errorf("wrap: %w", pgcapture.ErrWALLevelNotLogical), true)
+		t.Log(res.Remediation)
+		if res.Status != doctor.StatusFail || !skip {
+			t.Errorf("not-logical on RDS → got (%s, skip=%t), want (fail, true)", res.Status, skip)
+		}
+		for _, want := range []string{"rds.logical_replication to 1", "instance's parameter group", "on Aurora, in the cluster's parameter group", "reboot", "A default parameter group cannot be changed"} {
+			if !strings.Contains(res.Remediation, want) {
+				t.Errorf("RDS remediation lacks %q: %q", want, res.Remediation)
+			}
+		}
+		if strings.Contains(res.Remediation, "postgresql.conf") {
+			t.Errorf("RDS remediation names a file nobody can edit there: %q", res.Remediation)
+		}
+	})
 	t.Run("query-error-does-not-skip", func(t *testing.T) {
-		res, skip := walLevelResult(errors.New("connection refused"))
+		res, skip := walLevelResult(errors.New("connection refused"), true)
 		if res.Status != doctor.StatusFail || skip {
 			t.Errorf("query error → got (%s, skip=%t), want (fail, false — must not suppress dependents)", res.Status, skip)
 		}

@@ -440,7 +440,7 @@ func (s *Server) handleSQLInfo(w http.ResponseWriter, r *http.Request) {
 	var hiddenErr *hiddenRulesError
 	switch {
 	case errors.Is(err, errNoViewSources):
-		writeJSONError(w, http.StatusConflict, errNoViewSources.Error()+"; there is no copy to run SQL on yet")
+		writeJSONError(w, http.StatusConflict, sqlNoCopyMessage)
 		return
 	case errors.As(err, &hiddenErr):
 		writeJSONError(w, http.StatusConflict, hiddenErr.Error())
@@ -1297,8 +1297,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	var hiddenErr *hiddenRulesError
 	switch {
 	case errors.Is(err, errNoViewSources):
-		return sqlOutcome{}, &sqlRefusal{http.StatusConflict,
-			errNoViewSources.Error() + "; there is no copy to run SQL on yet"}
+		return sqlOutcome{}, &sqlRefusal{http.StatusConflict, sqlNoCopyMessage}
 	case errors.As(err, &hiddenErr):
 		return sqlOutcome{}, &sqlRefusal{http.StatusConflict, hiddenErr.Error()}
 	case err != nil:
