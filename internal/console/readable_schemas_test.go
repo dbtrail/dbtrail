@@ -221,7 +221,7 @@ func TestCreateSavesTheReadableSchemas(t *testing.T) {
 
 	// Index-only: no source, nothing to ask.
 	srv, ctrl = newFinderServer(t, readableschemas.Result{}, nil)
-	rec, body = doServersReq(t, srv, "POST", "/api/servers", `{"name":"idx","host":"idx.example.com","user":"u","password":"p","database":"bintrail"}`)
+	rec, body = doServersReq(t, srv, "POST", "/api/servers", `{"name":"idx","host":"idx.example.com","user":"u","password":"p","dbname":"bintrail"}`)
 	if rec.Code != 201 || len(ctrl.asked) != 0 {
 		t.Errorf("index-only: code=%d asked=%d %s", rec.Code, len(ctrl.asked), body)
 	}
