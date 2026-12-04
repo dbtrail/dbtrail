@@ -583,11 +583,11 @@ func autoPositionNote() *adminNote {
 // port's password, which the answer carries when the first server turned
 // the port on, has no field here: it is never decoded.
 type checkResponse struct {
-	OK     bool                 `json:"ok"`
-	Name   string               `json:"name"`
+	OK     bool                  `json:"ok"`
+	Name   string                `json:"name"`
 	Doctor *console.DoctorReport `json:"doctor"`
-	Error  string               `json:"error"`
-	Kept   bool                 `json:"kept"`
+	Error  string                `json:"error"`
+	Kept   bool                  `json:"kept"`
 	Server *struct {
 		HasRoute                  bool `json:"has_route"`
 		ForwardWithCaptureAccount bool `json:"forward_with_capture_account"`

@@ -420,8 +420,8 @@ func TestChangeChannels(t *testing.T) {
 		t.Errorf("CHANGE REPLICATION FILTER on a channel that does not exist: %d", code)
 	}
 	for q, want := range map[string]string{
-		"RESET REPLICA ALL":         "server remove",
-		"RESET SLAVE 'a' ALL":       "server remove",
+		"RESET REPLICA ALL":             "server remove",
+		"RESET SLAVE 'a' ALL":           "server remove",
 		"RESET REPLICA FOR CHANNEL 'a'": "starting it over leaves a gap",
 	} {
 		if code, msg := execErr(db, q); code != 1235 || !strings.Contains(msg, want) {
