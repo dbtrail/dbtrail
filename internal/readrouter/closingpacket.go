@@ -51,24 +51,42 @@ func (p *closingPacket) Read(b []byte) (int, error) {
 // see follows the packet frames (three bytes of length, one of sequence, the
 // payload) through b, which may start and end anywhere in one.
 func (p *closingPacket) see(b []byte) {
+	if p.left == 0 && p.headerN == 0 {
+		b = skipWhole(b)
+	}
 	for len(b) > 0 {
-		if p.left == 0 {
-			n := copy(p.header[p.headerN:], b)
-			p.headerN += n
-			b = b[n:]
-			if p.headerN == len(p.header) {
-				p.headerN, p.startN = 0, 0
-				p.left = int(p.header[0]) | int(p.header[1])<<8 | int(p.header[2])<<16
+		if p.left > 0 {
+			n := min(p.left, len(b))
+			if p.startN < len(p.start) {
+				p.startN += copy(p.start[p.startN:], b[:n])
+			}
+			p.left -= n
+			if b = b[n:]; p.left == 0 {
+				b = skipWhole(b)
 			}
 			continue
 		}
-		n := min(p.left, len(b))
-		if p.startN < len(p.start) {
-			p.startN += copy(p.start[p.startN:], b[:n])
-		}
-		p.left -= n
+		n := copy(p.header[p.headerN:], b)
+		p.headerN += n
 		b = b[n:]
+		if p.headerN == len(p.header) {
+			p.headerN, p.startN = 0, 0
+			p.left = int(p.header[0]) | int(p.header[1])<<8 | int(p.header[2])<<16
+		}
 	}
+}
+
+// skipWhole drops the frames b starts with that are whole and not its last:
+// the rows of a large result, read many at a time, cost a jump each.
+func skipWhole(b []byte) []byte {
+	for len(b) > 4 {
+		end := 4 + (int(b[0]) | int(b[1])<<8 | int(b[2])<<16)
+		if end >= len(b) {
+			break
+		}
+		b = b[end:]
+	}
+	return b
 }
 
 // warnings is the warning count of the OK packet that ended a resultset, when
