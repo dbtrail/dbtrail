@@ -530,7 +530,6 @@ func TestStopErrorKeepsTheLossNote(t *testing.T) {
 		}
 	}
 
-
 	mon.set(a, console.MonitorStatus{State: "running"})
 	mon.set(b, console.MonitorStatus{State: "running"})
 	mon.mu.Lock()

@@ -566,7 +566,7 @@ type stubMonitor struct {
 	// would say it; lossErr, when set, is every such read's error.
 	losses  map[string]console.ReplicaLoss
 	lossErr error
-	stopErr error // what Stop answers, after it stopped
+	stopErr error         // what Stop answers, after it stopped
 	stopIn  time.Duration // how long Stop takes
 }
 
