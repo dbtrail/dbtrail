@@ -3105,9 +3105,13 @@ What this is and is not:
   set up), the client gets the same error 1045 as for a wrong password, and
   the router's log says what the web interface answered. A new Linux
   installation's settings file (`/etc/bintrail/bintrail-console.env`) sets
-  `BINTRAIL_ROUTER_CONSOLE_URL=http://127.0.0.1:8090`; one installed before
-  keeps its file, and gets the same by adding that line and running `sudo
-  systemctl restart bintrail-router`.
+  `BINTRAIL_ROUTER_CONSOLE_URL=http://127.0.0.1:8090`. A file made by a
+  version before 0.163.1 is kept by every upgrade, and an upgrade to a version
+  after 0.163.1 adds that line to it, and says so, unless the file already names the variable in any form (an address of your
+  own, empty, which turns it off, or commented out) or the option file sets
+  it; and only while the web interface is at `127.0.0.1:8090` over plain
+  http. Otherwise it prints a line saying to set the web interface's address
+  yourself and run `sudo systemctl restart bintrail-router`.
   **What changes while the MySQL port is turned off:** before, nothing
   listened on the port and no login opened it, the access token included.
   With `--console-url` set, the router listens while the port is off too, and
@@ -4432,7 +4436,7 @@ one environment file serves both processes.
 |---|---|---|---|
 | `--listen` | `BINTRAIL_ROUTER_LISTEN` | `127.0.0.1:3309` | Where the MySQL port listens |
 | `--metrics-addr` | `BINTRAIL_ROUTER_METRICS_ADDR` | none | Where `/metrics` and `/status` are served |
-| `--console-url` | `BINTRAIL_ROUTER_CONSOLE_URL` | none (`http://bintrail:8090` in the Docker stack, `http://127.0.0.1:8090` in a new Linux installation's settings file) | The web interface's address. Given it, the web console's login may log in to the port, over TLS, to run replication statements, also while the port is off. See "The web console's login on the port" above |
+| `--console-url` | `BINTRAIL_ROUTER_CONSOLE_URL` | none (`http://bintrail:8090` in the Docker stack, `http://127.0.0.1:8090` in a Linux installation's settings file; an upgrade adds it to one made before 0.163.1) | The web interface's address. Given it, the web console's login may log in to the port, over TLS, to run replication statements, also while the port is off. See "The web console's login on the port" above |
 | `--token` | `BINTRAIL_CONSOLE_TOKEN` | none | The access token, one more password for the port. It does not open the port |
 | `--servers-file` | `BINTRAIL_CONSOLE_SERVERS` | `~/.config/bintrail/console-servers.yaml` | The servers file the web interface manages. Read, never written |
 | `--route-read-only` | `BINTRAIL_CONSOLE_ROUTE_READ_ONLY` | on | Refuse every statement that is not a read. `--route-read-only=false` or `BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0` forwards writes |
