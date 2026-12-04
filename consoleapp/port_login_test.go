@@ -177,8 +177,8 @@ type hookCreds struct {
 	after func()
 }
 
-func (h hookCreds) credentialWithLogin(user string) (server.Credential, bool, string, error) {
-	cred, found, loginServer, err := h.flashbackCreds.credentialWithLogin(user)
+func (h hookCreds) credentialWithLogin(user string, overTLS bool) (server.Credential, bool, string, error) {
+	cred, found, loginServer, err := h.flashbackCreds.credentialWithLogin(user, overTLS)
 	if h.after != nil {
 		h.after()
 	}
@@ -358,13 +358,13 @@ func TestFlashbackCreds_loginsOnlyUnderNativePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range []string{"", gomysql.AUTH_NATIVE_PASSWORD} {
-		cred, found, ls, _ := flashbackCreds{srv: srv, authMethod: m}.credentialWithLogin("app1")
+		cred, found, ls, _ := flashbackCreds{srv: srv, authMethod: m}.credentialWithLogin("app1", false)
 		if !found || strings.Join(cred.Passwords, ",") != "tok,pw1" || ls != prod.ID {
 			t.Errorf("method %q: %q %v %q, want the login offered", m, cred.Passwords, found, ls)
 		}
 	}
 	for _, m := range []string{gomysql.AUTH_CACHING_SHA2_PASSWORD, gomysql.AUTH_SHA256_PASSWORD} {
-		cred, found, ls, _ := flashbackCreds{srv: srv, authMethod: m}.credentialWithLogin("app1")
+		cred, found, ls, _ := flashbackCreds{srv: srv, authMethod: m}.credentialWithLogin("app1", false)
 		if !found || strings.Join(cred.Passwords, ",") != "tok" || ls != "" {
 			t.Errorf("method %q: %q %v %q, want only the port's password", m, cred.Passwords, found, ls)
 		}

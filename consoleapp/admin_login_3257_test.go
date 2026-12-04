@@ -19,6 +19,7 @@ import (
 	"time"
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
 	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/console"
@@ -126,8 +127,8 @@ func TestAdminLoginVerify(t *testing.T) {
 
 	var me *gomysql.MyError
 	for i := 0; i < adminLoginFailures; i++ {
-		if _, err := a.verify(tcpAddr("10.0.0.2"), "admin", "Wr0ng-guess-77"); !errors.As(err, &me) || me.Code != gomysql.ER_ACCESS_DENIED_ERROR {
-			t.Fatalf("wrong password %d: %v, want 1045", i, err)
+		if _, err := a.verify(tcpAddr("10.0.0.2"), "admin", "Wr0ng-guess-77"); !errors.Is(err, server.ErrAccessDenied) {
+			t.Fatalf("wrong password %d: %v, want go-mysql's own access denied (the 1045 every username gets)", i, err)
 		}
 	}
 	before := fc.logins
@@ -148,17 +149,19 @@ func TestAdminLoginVerify(t *testing.T) {
 	}
 	a.now = time.Now
 
+	// What a client without the password can cause is the 1045 a wrong
+	// password gets (#3257); the log says why.
 	fc.status = http.StatusTooManyRequests
-	if _, err := a.verify(tcpAddr("10.0.0.4"), "admin", pw); !errors.As(err, &me) || !strings.Contains(me.Message, "42s") {
-		t.Errorf("the console's own limit: %v, want its Retry-After", err)
+	if _, err := a.verify(tcpAddr("10.0.0.4"), "admin", pw); !errors.Is(err, server.ErrAccessDenied) || !strings.Contains(logs.String(), "retry_after_seconds=42") {
+		t.Errorf("the console's own limit: %v, want access denied and its Retry-After in the log", err)
 	}
 	fc.status = http.StatusInternalServerError
-	if _, err := a.verify(tcpAddr("10.0.0.4"), "admin", pw); !errors.As(err, &me) || !strings.Contains(me.Message, "500") {
-		t.Errorf("a console error: %v", err)
+	if _, err := a.verify(tcpAddr("10.0.0.4"), "admin", pw); !errors.Is(err, server.ErrAccessDenied) || !strings.Contains(logs.String(), "status=500") {
+		t.Errorf("a console error: %v, want access denied and the status in the log", err)
 	}
 	ts.Close()
-	if _, err := a.verify(tcpAddr("10.0.0.4"), "admin", pw); !errors.As(err, &me) || !strings.Contains(me.Message, "does not answer at "+ts.URL) {
-		t.Errorf("a console that does not answer: %v", err)
+	if _, err := a.verify(tcpAddr("10.0.0.4"), "admin", pw); !errors.Is(err, server.ErrAccessDenied) || !strings.Contains(logs.String(), "does not answer") {
+		t.Errorf("a console that does not answer: %v, want access denied and the reason in the log", err)
 	}
 	if strings.Contains(logs.String(), pw) || strings.Contains(logs.String(), "Wr0ng-guess-77") {
 		t.Errorf("the log holds a password:\n%s", logs.String())
@@ -253,20 +256,34 @@ func adminConsole(t *testing.T, user, password, serverName string) (*console.Ser
 }
 
 // TestAdminCredentialOffered: the port offers the admin credential for the
-// console login's username alone, while the port is off too, and never for
-// a username that also selects a server.
+// console login's username alone, over TLS alone, while the port is off too,
+// and never for a username that also selects a server. Without TLS the
+// admin's username is offered what any other username is.
 func TestAdminCredentialOffered(t *testing.T) {
 	srv, reg := adminConsole(t, "admin", "Adm1n-pass", "shop")
 	creds := flashbackCreds{srv: srv, admin: newAdminLogin(srv, "http://127.0.0.1:1")}
-	cred, found, login, err := creds.credentialWithLogin("admin")
+	cred, found, login, err := creds.credentialWithLogin("admin", true)
 	if err != nil || !found || login != console.AdminLoginKey || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD {
-		t.Fatalf("admin: %+v %v %q %v", cred, found, login, err)
+		t.Fatalf("admin over TLS: %+v %v %q %v", cred, found, login, err)
 	}
-	if _, _, login, _ := creds.credentialWithLogin("Admin"); login == console.AdminLoginKey {
+	if _, _, login, _ := creds.credentialWithLogin("Admin", true); login == console.AdminLoginKey {
 		t.Error("a username in another case got the admin credential (MySQL compares usernames by case)")
 	}
-	if cred, found, login, _ := creds.credentialWithLogin("shop"); !found || login != "" || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD {
-		t.Errorf("with the port off, a server's name got %+v %v %q; want the admin's path, as a decoy", cred, found, login)
+	for _, overTLS := range []bool{false, true} {
+		want := shim.UnusableCredential(gomysql.AUTH_NATIVE_PASSWORD)
+		if overTLS {
+			want = shim.UnusableCredential(gomysql.AUTH_CACHING_SHA2_PASSWORD)
+		}
+		users := []string{"shop", "nobody"}
+		if !overTLS {
+			users = append(users, "admin")
+		}
+		for _, u := range users {
+			cred, found, login, _ := creds.credentialWithLogin(u, overTLS)
+			if !found || login != "" || cred.AuthPluginName != want.AuthPluginName || strings.Join(cred.Passwords, ",") != strings.Join(want.Passwords, ",") {
+				t.Errorf("port off, tls=%v: %s got %+v %v %q; want a credential that opens nothing, under %s", overTLS, u, cred, found, login, want.AuthPluginName)
+			}
+		}
 	}
 	if (flashbackCreds{srv: srv}).admin.ready() {
 		t.Error("no console address, and the admin login is ready")
@@ -384,13 +401,19 @@ func TestAdminLoginEndToEnd(t *testing.T) {
 }
 
 // TestAdminNotByChangeUser: a connection cannot change its user to the
-// console's login: that login is checked by the console on a new connection
-// only.
+// console's login (that login is checked by the console on a new connection
+// only), and a change to its username is offered what one to any other
+// username is.
 func TestAdminNotByChangeUser(t *testing.T) {
-	srv, _ := adminConsole(t, "admin", "Adm1n-pass", "shop")
+	srv := adminConsoleOn(t)
 	creds := flashbackCreds{srv: srv, admin: newAdminLogin(srv, "http://127.0.0.1:1")}
-	if _, found, _ := changeUserCredential(creds, 0, "admin"); found {
-		t.Error("COM_CHANGE_USER to the console's login was offered a credential")
+	a, aFound, aTicket := changeUserCredential(creds, 0, "admin")
+	n, nFound, nTicket := changeUserCredential(creds, 0, "nobody")
+	if !aFound || !nFound || a.AuthPluginName != n.AuthPluginName || strings.Join(a.Passwords, ",") != strings.Join(n.Passwords, ",") {
+		t.Errorf("a change of user to the console's username: %+v %v; to an unknown one: %+v %v", a, aFound, n, nFound)
+	}
+	if at, ok := aTicket.(changeTicket); !ok || at.loginServer == console.AdminLoginKey || at != nTicket.(changeTicket) {
+		t.Errorf("tickets: the console's username %+v, an unknown one %+v", aTicket, nTicket)
 	}
 }
 
@@ -466,16 +489,12 @@ func TestAdminNotLockedOut(t *testing.T) {
 			t.Fatalf("good login %d in a row: %v", i+1, err)
 		}
 	}
-	prev := shim.DecoyDelay
-	shim.DecoyDelay = 0
-	defer func() { shim.DecoyDelay = prev }()
-	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, "x", "h", "YES")
 	var wg sync.WaitGroup
 	for i := 0; i < 1000; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_ = a.decoyFail(tcpAddr(fmt.Sprintf("10.8.%d.%d", i/200, i%200+1)), "ghost", denied)
+			_ = a.fail(tcpAddr(fmt.Sprintf("10.8.%d.%d", i/200, i%200+1)), "ghost")
 		}(i)
 	}
 	wg.Wait()
@@ -514,43 +533,46 @@ func adminConsoleOn(t *testing.T) *console.Server {
 	return srv
 }
 
-// TestAdminCredentialPortOn: with the port on, the console login's username
-// still gets the admin credential, and the decoy is off (every other
-// username logs in as it always has).
+// TestAdminCredentialPortOn: with the port on, over TLS every username is
+// offered caching_sha2_password (the admin's its own credential, any other
+// its passwords), and without TLS the port's own method, the admin's
+// username with the passwords any username gets.
 func TestAdminCredentialPortOn(t *testing.T) {
 	srv := adminConsoleOn(t)
 	a := newAdminLogin(srv, "http://127.0.0.1:1")
 	creds := flashbackCreds{srv: srv, admin: a}
-	if cred, found, login, _ := creds.credentialWithLogin("admin"); !found || login != console.AdminLoginKey || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD {
-		t.Errorf("port on, the admin: %+v %v %q", cred, found, login)
+	if cred, found, login, _ := creds.credentialWithLogin("admin", true); !found || login != console.AdminLoginKey || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD {
+		t.Errorf("port on, the admin over TLS: %+v %v %q", cred, found, login)
 	}
-	if cred, _, _, _ := creds.credentialWithLogin("shop"); cred.AuthPluginName != gomysql.AUTH_NATIVE_PASSWORD {
-		t.Errorf("port on, another username got %q, want mysql_native_password as before", cred.AuthPluginName)
+	if cred, found, login, _ := creds.credentialWithLogin("shop", true); !found || login != "" || cred.AuthPluginName != gomysql.AUTH_CACHING_SHA2_PASSWORD || strings.Join(cred.Passwords, ",") != "tok" {
+		t.Errorf("port on, another username over TLS: %+v %v %q, want the port's password under caching_sha2_password", cred, found, login)
 	}
-	if a.auth.Decoy("anyone") {
-		t.Error("port on, and every username is sent down the admin's path")
-	}
-	off, _ := adminConsole(t, "admin", "Adm1n-pass", "")
-	if !newAdminLogin(off, "http://127.0.0.1:1").auth.Decoy("anyone") {
-		t.Error("port off, and the decoy is not on")
+	for _, u := range []string{"admin", "shop"} {
+		if cred, found, login, _ := creds.credentialWithLogin(u, false); !found || login != "" || cred.AuthPluginName != gomysql.AUTH_NATIVE_PASSWORD || strings.Join(cred.Passwords, ",") != "tok" {
+			t.Errorf("port on, %s without TLS: %+v %v %q, want the port's password under mysql_native_password", u, cred, found, login)
+		}
 	}
 }
 
-// TestDecoysCountForTheirAddress: a decoy's failure counts against its own
-// address, as a wrong admin password does.
-func TestDecoysCountForTheirAddress(t *testing.T) {
-	prev := shim.DecoyDelay
-	shim.DecoyDelay = 0
-	defer func() { shim.DecoyDelay = prev }()
+// TestFailsCountForTheirAddress: a failed login of another username counts
+// against its own address, as a wrong admin password does, and gets the
+// same refusal once that address used up its attempts.
+func TestFailsCountForTheirAddress(t *testing.T) {
 	a := newAdminLogin(nil, "http://127.0.0.1:1")
-	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, "x", "h", "YES")
 	for i := 0; i < adminLoginFailures; i++ {
-		_ = a.decoyFail(tcpAddr("10.7.0.1"), "ghost", denied)
+		if err := a.fail(tcpAddr("10.7.0.1"), "ghost"); !errors.Is(err, server.ErrAccessDenied) {
+			t.Fatalf("failure %d: %v, want go-mysql's access denied", i+1, err)
+		}
 	}
 	if _, _, _, refused := a.reserve("10.7.0.1"); !refused {
-		t.Error("five decoys from one address did not use up its attempts")
+		t.Error("five failures from one address did not use up its attempts")
 	}
 	if _, _, _, refused := a.reserve("10.7.0.2"); refused {
 		t.Error("another address is refused for them")
+	}
+	ghost := a.fail(tcpAddr("10.7.0.1"), "ghost")
+	_, admin := a.verify(tcpAddr("10.7.0.1"), "admin", "x")
+	if ghost == nil || admin == nil || ghost.Error() != admin.Error() || !strings.Contains(ghost.Error(), "too many failed logins from this address") {
+		t.Errorf("a used-up address: another username gets %v, the admin %v; want the same refusal", ghost, admin)
 	}
 }

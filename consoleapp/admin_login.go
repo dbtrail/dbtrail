@@ -14,6 +14,7 @@ import (
 	"time"
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
 
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/shim"
@@ -116,19 +117,11 @@ func newAdminLogin(srv *console.Server, base string) *adminLogin {
 	}
 	a.slow = &http.Client{CheckRedirect: a.hc.CheckRedirect}
 	a.readLoss = srv.ReplicaUnacknowledgedLoss
-	a.auth = &shim.AdminAuth{IsAdmin: a.isAdmin, Verify: a.verify, Release: func(t any) {
+	a.auth = &shim.AdminAuth{IsAdmin: a.isAdmin, Verify: a.verify, Fail: a.fail, Release: func(t any) {
 		if s, ok := t.(*adminSession); ok {
 			a.logout(s)
 		}
 	}}
-	// With the port off the admin is the only login: every other username
-	// goes down the admin's path and is refused the same way, so neither the
-	// answer nor its time tells the admin's username apart (#3257).
-	a.auth.Decoy = func(string) bool { return srv != nil && len(srv.FlashbackPasswords()) == 0 }
-	a.auth.DecoyFail = a.decoyFail
-	a.auth.OnRefusedTLS = func(remote net.Addr) {
-		slog.Info("router: a login on the MySQL port was refused for not using TLS; the web console's login, and every login while the port is off, need an encrypted connection", "remote", remoteHost(remote))
-	}
 	return a
 }
 
@@ -225,14 +218,18 @@ func (a *adminLogin) reserve(host string) (done func(failed bool), delay, wait t
 }
 
 // verify is shim.AdminAuth.Verify: the console's own login, from the router.
+//
+// What a client without the password can cause (a wrong password, the
+// console's own limit, the console not answering or answering an error) is
+// answered with go-mysql's own wrong-password 1045, as any other username's
+// wrong password is: a different answer would tell the admin's username
+// apart (#3257). The reason goes to the router's log.
 func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error) {
 	host := remoteHost(remote)
-	// go-mysql's own wrong-password words, the address with its port.
-	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, user, fmt.Sprint(remote), "YES")
+	denied := server.ErrAccessDenied
 	done, delay, wait, refused := a.reserve(host)
 	if refused {
-		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
-			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))
+		return nil, tooManyLogins(wait)
 	}
 	// Kept as a failure only when the console said the password is wrong (or
 	// refused for its own limit); given back when it said yes or did not
@@ -255,9 +252,8 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.hc.Do(req)
 	if err != nil {
-		slog.Warn("router: the web console did not answer a login on the MySQL port", "console", a.base, "remote", host, "error", err.Error())
-		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
-			"the web console's login cannot be checked: DBTrail's web interface does not answer at "+a.base+" (BINTRAIL_ROUTER_CONSOLE_URL)")
+		slog.Warn("router: the web console's login on the MySQL port cannot be checked: the web interface does not answer (BINTRAIL_ROUTER_CONSOLE_URL); the client was told access denied", "console", a.base, "remote", host, "error", err.Error())
+		return nil, denied
 	}
 	defer resp.Body.Close()
 	switch {
@@ -275,16 +271,16 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR, "the web console accepted the login and opened no session; see the router's log")
 	case resp.StatusCode == http.StatusTooManyRequests:
 		failed = true
-		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
-			"too many failed logins with the web console's login; try again in "+retryAfter(resp)+"s")
+		slog.Warn("router: the web interface refused a login with its username on the MySQL port for too many failed logins (its own limit); the client was told access denied",
+			"user", user, "remote", host, "retry_after_seconds", retryAfter(resp))
+		return nil, denied
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		failed = true
 		slog.Warn("router: a login with the web console's username on the MySQL port failed", "user", user, "remote", host)
 		return nil, denied
 	default:
-		slog.Warn("router: the web console refused a login on the MySQL port", "console", a.base, "status", resp.StatusCode, "remote", host)
-		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
-			fmt.Sprintf("the web console's login cannot be checked: the web interface answered %d", resp.StatusCode))
+		slog.Warn("router: the web console's login on the MySQL port cannot be checked: the web interface answered an error; the client was told access denied", "console", a.base, "status", resp.StatusCode, "remote", host)
+		return nil, denied
 	}
 }
 
@@ -332,16 +328,22 @@ func routerAdminLine(consoleURL string) string {
 		"the router checks its password with the web interface at " + consoleURL + ". Every other login gets error 1227 for them.\n"
 }
 
-// decoyFail is shim.AdminAuth.DecoyFail: a username that is not the admin's,
-// while the port is off, counted and limited like a wrong admin password and
-// answered after the same time and with the same words.
-func (a *adminLogin) decoyFail(remote net.Addr, user string, denied error) error {
+// fail is shim.AdminAuth.Fail: a login over TLS with another username whose
+// password matched nothing, counted and limited for its address like a
+// wrong admin password, and answered with the same words.
+func (a *adminLogin) fail(remote net.Addr, _ string) error {
 	done, delay, wait, refused := a.reserve(remoteHost(remote))
 	if refused {
-		return gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
-			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))
+		return tooManyLogins(wait)
 	}
-	time.Sleep(delay + shim.DecoyDelay)
+	time.Sleep(delay)
 	done(true)
-	return denied
+	return server.ErrAccessDenied
+}
+
+// tooManyLogins is the refusal of an address that used up its failed logins
+// in the window: the same for every username, the admin's included.
+func tooManyLogins(wait time.Duration) error {
+	return gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
+		fmt.Sprintf("too many failed logins from this address; try again in %ds", int(wait.Seconds())+1))
 }

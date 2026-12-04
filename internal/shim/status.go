@@ -177,6 +177,17 @@ func NewConn(conn net.Conn, srv *server.Server, auth server.AuthenticationHandle
 	return srv.NewCustomizedConn(&handshakeConn{Conn: conn}, announceStatus{auth}, h)
 }
 
+// NewConnWithLogin is NewConn for a port whose server has the admin login
+// (NewMySQLServerWithAdmin): login learns whether the client asks for TLS
+// and what its credential offered, and over TLS every username is offered
+// the same method (sameMethodCreds), so none is told apart by it.
+func NewConnWithLogin(conn net.Conn, srv *server.Server, auth server.AuthenticationHandler, h server.Handler, login *Login) (*server.Conn, error) {
+	if login == nil {
+		return NewConn(conn, srv, auth, h)
+	}
+	return srv.NewCustomizedConn(&handshakeConn{Conn: conn, login: login}, announceStatus{sameMethodCreds{auth, login}}, h)
+}
+
 // announceStatus sets the new session's status on the connection once the
 // client is authenticated, before the library writes its OK.
 type announceStatus struct{ server.AuthenticationHandler }
@@ -194,6 +205,10 @@ func (a announceStatus) OnAuthSuccess(c *server.Conn) error {
 // sets none on a server connection.
 type handshakeConn struct {
 	net.Conn
+	// login, when set, is told the first bytes the client sends
+	// (Login.observe).
+	login   *Login
+	seen    bool
 	written bool
 	// stalled says the write timeout was already logged for this connection.
 	stalled bool
@@ -209,6 +224,14 @@ type handshakeConn struct {
 var portWriteTimeout atomic.Int64
 
 func init() { portWriteTimeout.Store(int64(60 * time.Second)) }
+
+func (c *handshakeConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.login != nil && !c.seen && n > 0 {
+		c.seen = c.login.observe(p[:n])
+	}
+	return n, err
+}
 
 func (c *handshakeConn) Write(p []byte) (int, error) {
 	if d := time.Duration(portWriteTimeout.Load()); d > 0 {

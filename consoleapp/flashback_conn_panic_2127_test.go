@@ -36,11 +36,11 @@ func (p panickyCreds) GetCredential(username string) (server.Credential, bool, e
 
 // credentialWithLogin is the path the port's per-connection credentials
 // take (connCreds): it panics for the same user name.
-func (p panickyCreds) credentialWithLogin(username string) (server.Credential, bool, string, error) {
+func (p panickyCreds) credentialWithLogin(username string, overTLS bool) (server.Credential, bool, string, error) {
 	if username == "boom" {
 		panic("index out of range [3] with length 2")
 	}
-	return p.flashbackCreds.credentialWithLogin(username)
+	return p.flashbackCreds.credentialWithLogin(username, overTLS)
 }
 
 // syncBuffer is a log sink two goroutines can write and read.

@@ -65,7 +65,7 @@ func adminPortWith(t *testing.T, auth *AdminAuth, creds server.AuthenticationHan
 			}
 			go func() {
 				defer c.Close()
-				conn, err := NewConn(c, srv, creds, adminTestHandler{})
+				conn, err := NewConnWithLogin(c, srv, creds, adminTestHandler{}, &Login{})
 				if err != nil {
 					return
 				}
@@ -98,11 +98,10 @@ func adminQuery(addr, user, pw, tlsParam string) error {
 }
 
 // TestAdminAuth (#3257): the console's login is checked by Verify, over TLS
-// only, and everyone else as before.
+// only; everyone else is checked against their own passwords, over TLS too.
 func TestAdminAuth(t *testing.T) {
 	const pw = `Adm1n;pw'"\x`
 	var seen []string
-	var refusedTLS atomic.Int32
 	var mu sync.Mutex
 	auth := &AdminAuth{
 		IsAdmin: func(u string) bool { return u == "admin" },
@@ -111,11 +110,10 @@ func TestAdminAuth(t *testing.T) {
 			seen = append(seen, password)
 			mu.Unlock()
 			if password != pw {
-				return nil, mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, user, remote.String(), "YES")
+				return nil, server.ErrAccessDenied
 			}
 			return "session-" + user, nil
 		},
-		OnRefusedTLS: func(net.Addr) { refusedTLS.Add(1) },
 	}
 	addr, taken := adminPort(t, auth)
 
@@ -127,9 +125,6 @@ func TestAdminAuth(t *testing.T) {
 	if !errors.As(err, &me) || me.Number != 1045 || !strings.Contains(me.Message, "Access denied for user 'admin'") {
 		t.Errorf("the admin without TLS: %v, want the generic 1045", err)
 	}
-	if refusedTLS.Load() != 1 {
-		t.Errorf("OnRefusedTLS told %d times, want once", refusedTLS.Load())
-	}
 	if err := adminQuery(addr, "admin", "nope", "skip-verify"); !errors.As(err, &me) || me.Number != 1045 {
 		t.Errorf("the admin with a wrong password: %v, want 1045", err)
 	}
@@ -138,6 +133,12 @@ func TestAdminAuth(t *testing.T) {
 	}
 	if err := adminQuery(addr, "app", "nope", "false"); err == nil {
 		t.Error("another user with a wrong password got in")
+	}
+	if err := adminQuery(addr, "app", "apppw", "skip-verify"); err != nil {
+		t.Errorf("another user over TLS, with its own password: %v", err)
+	}
+	if err := adminQuery(addr, "app", "nope", "skip-verify"); err == nil {
+		t.Error("another user over TLS with a wrong password got in")
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -153,8 +154,8 @@ func TestAdminAuth(t *testing.T) {
 }
 
 // TestAdminAuthNeedsBothReadings: a user taken as the admin by IsAdmin but
-// offered a native credential (the login changed between the two readings)
-// is refused, never let in.
+// offered another credential (the login changed between the two readings)
+// is checked against that credential's passwords, never by Verify.
 func TestAdminAuthNeedsBothReadings(t *testing.T) {
 	called := false
 	auth := &AdminAuth{
@@ -190,46 +191,95 @@ func TestAdminTicketsExpire(t *testing.T) {
 	}
 }
 
-// TestAdminAuthDecoy (#3257): with Decoy on, a username that is not the
-// admin's goes down the admin's path and gets the admin's wrong-password
-// answer, word for word but the username, over TLS and without it; Verify
-// is never asked about it.
-func TestAdminAuthDecoy(t *testing.T) {
-	prev := DecoyDelay
-	DecoyDelay = 10 * time.Millisecond
-	defer func() { DecoyDelay = prev }()
+// TestAdminAuthSameAnswers (#3257): the admin's username and any other get
+// the same answer to a wrong password, over TLS and without it, and the
+// same after an address used up its attempts (Fail); Verify is asked about
+// the admin's TLS logins only; and no failure over TLS is answered before
+// FailFloor.
+func TestAdminAuthSameAnswers(t *testing.T) {
+	prev := FailFloor
+	FailFloor = 80 * time.Millisecond
+	defer func() { FailFloor = prev }()
 	var verified []string
 	var mu sync.Mutex
+	var locked atomic.Bool
+	refusal := mysql.NewError(mysql.ER_ACCESS_DENIED_ERROR, "too many failed logins from this address; try again in 9s")
 	auth := &AdminAuth{
 		IsAdmin: func(u string) bool { return u == "admin" },
-		Decoy:   func(string) bool { return true },
 		Verify: func(remote net.Addr, user, _ string) (any, error) {
 			mu.Lock()
 			verified = append(verified, user)
 			mu.Unlock()
-			return nil, mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, user, remote.String(), "YES")
+			if locked.Load() {
+				return nil, refusal
+			}
+			return nil, server.ErrAccessDenied
+		},
+		Fail: func(net.Addr, string) error {
+			if locked.Load() {
+				return refusal
+			}
+			return server.ErrAccessDenied
 		},
 	}
-	// The port off: every username is offered the admin's credential.
-	addr, _ := adminPortWith(t, auth, decoyCreds{})
+	addr, _ := adminPortWith(t, auth, offCreds{})
 	norm := func(err error) string {
 		var me *drivermysql.MySQLError
 		if !errors.As(err, &me) {
 			return fmt.Sprintf("not a MySQL error: %v", err)
 		}
-		return fmt.Sprintf("%d %s", me.Number, hostPortRE.ReplaceAllString(strings.NewReplacer("'admin'", "'U'", "'ghost'", "'U'").Replace(me.Message), "@'H'"))
+		return fmt.Sprintf("%d %s", me.Number, hostPortRE.ReplaceAllString(strings.NewReplacer("'admin'", "'U'", "'ghost'", "'U'", "'app'", "'U'").Replace(me.Message), "@'H'"))
 	}
-	for _, tlsParam := range []string{"skip-verify", "false"} {
-		a := norm(adminQuery(addr, "admin", "wrong", tlsParam))
-		g := norm(adminQuery(addr, "ghost", "wrong", tlsParam))
-		if a != g || !strings.HasPrefix(a, "1045 Access denied for user 'U'") {
-			t.Errorf("tls=%s: the admin answers %q and an unknown user %q; want the same 1045", tlsParam, a, g)
+	for _, lock := range []bool{false, true} {
+		locked.Store(lock)
+		for _, tlsParam := range []string{"skip-verify", "false"} {
+			t0 := time.Now()
+			a := norm(adminQuery(addr, "admin", "wrong", tlsParam))
+			da := time.Since(t0)
+			t0 = time.Now()
+			g := norm(adminQuery(addr, "ghost", "wrong", tlsParam))
+			dg := time.Since(t0)
+			p := norm(adminQuery(addr, "app", "wrong", tlsParam))
+			if a != g || a != p || !strings.HasPrefix(a, "1045 ") {
+				t.Errorf("locked=%v tls=%s: the admin answers %q, an unknown user %q, a user with a password %q; want the same 1045", lock, tlsParam, a, g, p)
+			}
+			if tlsParam != "false" && (da < FailFloor || dg < FailFloor) {
+				t.Errorf("locked=%v: over TLS a failure was answered in %s (admin) and %s (unknown), under the floor %s", lock, da, dg, FailFloor)
+			}
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(verified) != 1 || verified[0] != "admin" {
-		t.Errorf("Verify was asked about %v, want the admin's TLS login only", verified)
+	if len(verified) != 2 || verified[0] != "admin" || verified[1] != "admin" {
+		t.Errorf("Verify was asked about %v, want the admin's two TLS logins only", verified)
+	}
+}
+
+// TestLoginTLSRequested: the first packet's length says whether the client
+// asked for TLS, however the bytes arrive.
+func TestLoginTLSRequested(t *testing.T) {
+	var nilLogin *Login
+	if nilLogin.TLSRequested() {
+		t.Error("a nil Login says TLS")
+	}
+	for _, c := range []struct {
+		chunks [][]byte
+		want   bool
+	}{
+		{[][]byte{{32, 0, 0, 1}}, true},
+		{[][]byte{{32}, {0, 0}, {1, 9, 9}}, true},
+		{[][]byte{{33, 0, 0, 1}}, false},
+		{[][]byte{{32, 0, 1, 1}}, false},
+		{[][]byte{{32, 0}}, false},
+		{nil, false},
+	} {
+		l := &Login{}
+		for _, ch := range c.chunks {
+			l.observe(ch)
+		}
+		if got := l.TLSRequested(); got != c.want {
+			t.Errorf("%v: TLSRequested = %v, want %v", c.chunks, got, c.want)
+		}
 	}
 }
 
@@ -237,8 +287,16 @@ func TestAdminAuthDecoy(t *testing.T) {
 // changes with every connection.
 var hostPortRE = regexp.MustCompile(`@'[^']*'`)
 
-type decoyCreds struct{ adminTestCreds }
+// offCreds: the admin's credential for "admin", a password for "app", and
+// nothing for anyone else (the port turned off).
+type offCreds struct{ adminTestCreds }
 
-func (decoyCreds) GetCredential(string) (server.Credential, bool, error) {
-	return AdminCredential(), true, nil
+func (offCreds) GetCredential(u string) (server.Credential, bool, error) {
+	switch u {
+	case "admin":
+		return AdminCredential(), true, nil
+	case "app":
+		return server.Credential{Passwords: []string{"apppw"}, AuthPluginName: mysql.AUTH_NATIVE_PASSWORD}, true, nil
+	}
+	return server.Credential{}, false, nil
 }

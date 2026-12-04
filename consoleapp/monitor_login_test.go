@@ -236,11 +236,11 @@ func TestMonitorLogin_pingAndAuthMethod(t *testing.T) {
 	}
 	p := newMonitorPort(t)
 	native := flashbackCreds{srv: p.srv}
-	if cred, found, ls, _ := native.credentialWithLogin("monitor"); !found || ls != console.MonitorLoginKey || len(cred.Passwords) != 1 || cred.Passwords[0] != "mon-pw" {
+	if cred, found, ls, _ := native.credentialWithLogin("monitor", false); !found || ls != console.MonitorLoginKey || len(cred.Passwords) != 1 || cred.Passwords[0] != "mon-pw" {
 		t.Fatalf("native: %+v %v %q", cred, found, ls)
 	}
 	sha := flashbackCreds{srv: p.srv, authMethod: gomysql.AUTH_CACHING_SHA2_PASSWORD}
-	if cred, found, ls, _ := sha.credentialWithLogin("monitor"); found || ls != "" {
+	if cred, found, ls, _ := sha.credentialWithLogin("monitor", false); found || ls != "" {
 		t.Fatalf("caching_sha2: %+v %v %q, want not offered", cred, found, ls)
 	}
 }

@@ -376,6 +376,10 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 	// (console.Server.LoginEpoch).
 	loginEpoch := srv.LoginEpoch()
 	cc := &connCreds{AuthenticationHandler: creds}
+	if cfg.Admin != nil {
+		// Over TLS every username is offered the same method (#3257).
+		cc.login = &shim.Login{}
+	}
 	// A client has flashbackLoginTimeout to log in (#3162): the socket is
 	// closed under a handshake that takes longer, which fails it below.
 	var loginTimedOut atomic.Bool
@@ -384,7 +388,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 		_ = c.Close()
 	})
 	// shim.NewConn: the handshake announces autocommit (#2110).
-	mysqlConn, err := shim.NewConn(wc, mysrv, cc, proxy)
+	mysqlConn, err := shim.NewConnWithLogin(wc, mysrv, cc, proxy, cc.login)
 	loginTimer.Stop()
 	if p, ok := c.(*preLoginConn); ok && err == nil && !p.loggedIn() {
 		// Closed to make room at the moment its login finished: not served.
@@ -1243,7 +1247,7 @@ type flashbackCreds struct {
 // in depth behind serveFlashback's startup guard: nothing may authorise a
 // passwordless MySQL handshake, and a login never opens a closed port.
 func (f flashbackCreds) GetCredential(username string) (server.Credential, bool, error) {
-	cred, found, _, err := f.credentialWithLogin(username)
+	cred, found, _, err := f.credentialWithLogin(username, false)
 	return cred, found, err
 }
 
@@ -1253,23 +1257,46 @@ func (f flashbackCreds) GetCredential(username string) (server.Credential, bool,
 // authenticated with a login password to exactly that server, never to what
 // the username resolves to later, so a login changed, moved or removed
 // between the password check and the binding cannot open another server.
+// overTLS says the client asked for TLS (shim.Login.TLSRequested).
 //
-// Login passwords are offered only under mysql_native_password, which checks
-// the stored list on every handshake. caching_sha2_password (and
+// Without the web console's login on the port (f.admin nil), login
+// passwords are offered only under mysql_native_password, which checks the
+// stored list on every handshake. caching_sha2_password (and
 // sha256_password) let go-mysql accept a user's last good password from its
 // own cache without asking again, so a rotated or moved login would keep
 // opening its username: under those methods logins are not offered at all.
-func (f flashbackCreds) credentialWithLogin(username string) (server.Credential, bool, string, error) {
+//
+// With it (#3257), nothing about the username may change how the port
+// answers before the password is checked, or a client could tell the
+// admin's username apart: over TLS every username is offered
+// caching_sha2_password, checked by shim.AdminAuth against the passwords
+// offered here (no cache: logins are offered under it too), and without TLS
+// the port's own method, the admin's username as any other (the console's
+// login needs TLS, so there it opens nothing of its own). A username with no
+// password is offered one that opens nothing (shim.UnusableCredential), not
+// "no such user", whose answer is another.
+func (f flashbackCreds) credentialWithLogin(username string, overTLS bool) (server.Credential, bool, string, error) {
 	plugin := f.authMethod
 	if plugin == "" {
 		plugin = gomysql.AUTH_NATIVE_PASSWORD
 	}
+	same := f.admin != nil
+	if same && overTLS {
+		plugin = gomysql.AUTH_CACHING_SHA2_PASSWORD
+	}
+	// Logins checked on every handshake, never from go-mysql's cache.
+	checked := plugin == gomysql.AUTH_NATIVE_PASSWORD || (same && overTLS)
+	none := func() (server.Credential, bool, string, error) {
+		if same {
+			return shim.UnusableCredential(plugin), true, "", nil
+		}
+		return server.Credential{}, false, "", nil
+	}
 	// The monitor login's username is the monitor's alone: its password and
 	// nothing else, decided in this same reading (console.MonitorPasswordFor).
-	// Native only, for the same reason as application logins.
 	if mp, ok, err := f.srv.MonitorPasswordFor(username); err != nil || ok {
-		if err != nil || plugin != gomysql.AUTH_NATIVE_PASSWORD {
-			return server.Credential{}, false, "", nil
+		if err != nil || !checked {
+			return none()
 		}
 		return server.Credential{Passwords: []string{mp}, AuthPluginName: plugin}, true, console.MonitorLoginKey, nil
 	}
@@ -1277,23 +1304,20 @@ func (f flashbackCreds) credentialWithLogin(username string) (server.Credential,
 	// console, through the port's authentication provider (shim.AdminAuth),
 	// and over TLS only. Offered while the port is turned off too: it is the
 	// one login the port then takes, for replication statements alone.
-	if f.admin != nil && f.admin.isAdmin(username) {
+	if same && overTLS && f.admin.isAdmin(username) {
 		return shim.AdminCredential(), true, console.AdminLoginKey, nil
 	}
 	// Read per handshake, so a password replaced in the web interface is the
 	// one the next client needs.
 	passwords, loginServer := f.srv.FlashbackPasswordsFor(username)
-	if plugin != gomysql.AUTH_NATIVE_PASSWORD && loginServer != "" {
+	if !checked && loginServer != "" {
 		passwords, loginServer = passwords[:len(passwords)-1], ""
 	}
 	if len(passwords) == 0 {
-		if f.admin != nil && len(f.srv.FlashbackPasswords()) == 0 {
-			// The port is off and listens for the console's login alone (#3257):
-			// every username takes the admin's path, and is refused the way a
-			// wrong admin password is (shim.AdminAuth.Decoy).
-			return shim.AdminCredential(), true, "", nil
-		}
-		return server.Credential{}, false, "", nil
+		// The port is off: with the console's login it listens for that
+		// login alone, and every other username is refused the way a wrong
+		// password is.
+		return none()
 	}
 	return server.Credential{Passwords: passwords, AuthPluginName: plugin}, true, loginServer, nil
 }
@@ -1303,15 +1327,17 @@ func (f flashbackCreds) credentialWithLogin(username string) (server.Credential,
 // of GetCredential: a wrapper of flashbackCreds that changes GetCredential
 // must change credentialWithLogin too, or the promoted one bypasses it.
 type loginCredentialer interface {
-	credentialWithLogin(username string) (server.Credential, bool, string, error)
+	credentialWithLogin(username string, overTLS bool) (server.Credential, bool, string, error)
 }
 
 // connCreds is one connection's credentials: it remembers which server's
 // application login password its handshake was offered (go-mysql asks once
-// per handshake), for bindFlashbackHandler to bind to.
+// per handshake), for bindFlashbackHandler to bind to. login, when set, is
+// the connection's shim.Login: whether the client asked for TLS.
 type connCreds struct {
 	server.AuthenticationHandler
 	loginServer string
+	login       *shim.Login
 }
 
 func (c *connCreds) GetCredential(username string) (server.Credential, bool, error) {
@@ -1319,7 +1345,7 @@ func (c *connCreds) GetCredential(username string) (server.Credential, bool, err
 	if !ok {
 		return c.AuthenticationHandler.GetCredential(username)
 	}
-	cred, found, loginServer, err := lc.credentialWithLogin(username)
+	cred, found, loginServer, err := lc.credentialWithLogin(username, c.login.TLSRequested())
 	c.loginServer = loginServer
 	return cred, found, err
 }
@@ -1327,8 +1353,19 @@ func (c *connCreds) GetCredential(username string) (server.Credential, bool, err
 // OnAuthSuccess and OnAuthFailure are server.AuthenticationHandler lifecycle
 // hooks; this port needs neither (routing happens in bindFlashbackHandler,
 // failure logging in handleFlashbackConn).
-func (flashbackCreds) OnAuthSuccess(*server.Conn) error  { return nil }
-func (flashbackCreds) OnAuthFailure(*server.Conn, error) {}
+func (flashbackCreds) OnAuthSuccess(*server.Conn) error { return nil }
+
+// OnAuthFailure says, in the router's log, why the console's login failed
+// when it came without TLS: the client reads the 1045 every username gets.
+func (f flashbackCreds) OnAuthFailure(c *server.Conn, _ error) {
+	if f.admin == nil || c == nil || c.Conn == nil {
+		return
+	}
+	if _, ok := c.Conn.Conn.(*tls.Conn); ok || !f.admin.isAdmin(c.GetUser()) {
+		return
+	}
+	slog.Info("router: a login with the web console's username on the MySQL port came without TLS; that login needs an encrypted connection (--ssl-mode=REQUIRED, or the driver's TLS option)", "remote", remoteHost(c.RemoteAddr()))
+}
 
 // routingHandler is the go-mysql Handler passed to NewCustomizedConn before the
 // authenticated username (and thus the target server) is known. Its inner

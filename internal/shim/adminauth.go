@@ -3,9 +3,11 @@ package shim
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,41 +25,45 @@ import (
 // The password reaches the port in clear only one way: caching_sha2_password's
 // full authentication over TLS, which every MySQL client speaks (verified:
 // mysql 8.0 and 8.4, mariadb 10.11 and 11.4, PyMySQL, mysql-connector-python,
-// go-sql-driver/mysql). Without TLS the admin is refused, with a message that
-// says to encrypt: the RSA exchange that would carry it otherwise needs the
-// handshake's salt, which go-mysql does not expose, and a login that is not
-// encrypted end to end is not one this port takes for its admin anyway. The
-// fast path of caching_sha2 (a cached hash) is never used for the admin, so a
-// password changed in the web interface is the one the next login needs.
+// go-sql-driver/mysql). The fast path of caching_sha2 (a cached hash) is
+// never used, so a password changed in the web interface is the one the next
+// login needs.
 //
-// Every other user goes to go-mysql's own provider, unchanged.
+// Nobody may tell the admin's username apart from any other by the way the
+// port answers it (#3257): not by the plugin, the packets, the error or,
+// within reason, the time. So the method a login is offered depends on the
+// connection, never on the username (Login, NewConnWithLogin):
+//
+//   - without TLS, every username gets the port's own method and go-mysql's
+//     own check, the admin's username as any other: it can only fail there,
+//     with go-mysql's own 1045;
+//   - over TLS, every username gets caching_sha2_password's full
+//     authentication, and this provider checks the password it carries: the
+//     admin's with Verify, any other against the passwords its credential
+//     offered (constant time, no cache). A failure is answered with
+//     go-mysql's own 1045 (or Fail's refusal), never sooner than FailFloor
+//     after the password was read.
 type AdminAuth struct {
 	// IsAdmin reports whether user is the console's login, read now. The
-	// credential the port offers must say the same (AdminCredential): a user
+	// credential the port offered must say the same (AdminCredential): a user
 	// is taken as the admin only when both agree, so a change of the login
 	// between the two readings fails closed.
 	IsAdmin func(user string) bool
 	// Verify checks password for user, from remote. It returns what the
 	// connection keeps for its life (a console session) or the error sent to
-	// the client. password is never logged or kept here.
+	// the client: server.ErrAccessDenied for anything a client without the
+	// password can cause, so it reads what every other username reads. The
+	// password is never logged or kept here.
 	Verify func(remote net.Addr, user, password string) (any, error)
 	// Release ends a ticket Verify returned, for a connection that does not
 	// live to use it (its handshake failed after the password was checked).
 	Release func(ticket any)
-	// Decoy, when set and true for user, sends a user that is not the admin
-	// down the admin's own path: the same plugin, the same TLS demand, the
-	// same full authentication and the same refusal, after about the time
-	// the admin's check takes. The port turned off sets it for every user:
-	// the admin is then the only login, and must not be told apart from a
-	// username that does not exist.
-	Decoy func(user string) bool
-	// DecoyFail answers a decoy once its password is read (with denied, the
-	// admin's own wrong-password answer, as a rule), so it can be counted
-	// and limited like the admin's attempts. nil: denied after DecoyDelay.
-	DecoyFail func(remote net.Addr, user string, denied error) error
-	// OnRefusedTLS is told about an admin-path login refused for having no
-	// TLS: the client reads the generic 1045, the operator reads why.
-	OnRefusedTLS func(remote net.Addr)
+	// Fail answers, over TLS, a username that is not the admin's whose
+	// password matched nothing, so it is counted and limited per address
+	// like the admin's wrong passwords: server.ErrAccessDenied, or the
+	// refusal of an address that used up its attempts (the same one Verify
+	// gives the admin then). nil: server.ErrAccessDenied.
+	Fail func(remote net.Addr, user string) error
 
 	def server.DefaultAuthenticationProvider
 
@@ -75,22 +81,174 @@ type adminTicket struct {
 // releases it past this age.
 const adminTicketTTL = 2 * time.Minute
 
-// adminPlaceholder is the admin credential's password: go-mysql refuses a
-// user with none, and this one is never compared (Authenticate takes the
-// admin out of go-mysql's comparison). Random per process, and it starts with
-// a NUL byte no client can send in a password.
-var adminPlaceholder = func() string {
+// adminPlaceholder is the admin credential's password, and unusablePlaceholder
+// the password of a credential that opens nothing (UnusableCredential): go-mysql
+// refuses a user with none, and neither is ever matched. Random per process,
+// and each starts with a NUL byte no client can send in a password.
+var adminPlaceholder, unusablePlaceholder = placeholder(), placeholder()
+
+func placeholder() string {
 	b := make([]byte, 24)
 	_, _ = rand.Read(b)
 	return "\x00" + hex.EncodeToString(b)
-}()
+}
 
 // AdminCredential is the credential the port offers for the admin's
-// username: caching_sha2_password, whatever the port's own method, so
-// go-mysql switches the client to the plugin whose full authentication
+// username over TLS: caching_sha2_password, whatever the port's own method,
+// so go-mysql switches the client to the plugin whose full authentication
 // carries the password.
 func AdminCredential() server.Credential {
 	return server.Credential{Passwords: []string{adminPlaceholder}, AuthPluginName: mysql.AUTH_CACHING_SHA2_PASSWORD}
+}
+
+// UnusableCredential is a credential under plugin that no password opens: what
+// a port with the admin login offers a username it has no password for (the
+// port turned off, say) instead of "no such user", which go-mysql answers
+// with another error than a wrong password's.
+func UnusableCredential(plugin string) server.Credential {
+	return server.Credential{Passwords: []string{unusablePlaceholder}, AuthPluginName: plugin}
+}
+
+// Login is what one connection's handshake learns before its password is
+// checked: whether the client asked for TLS (its first packet an SSLRequest,
+// the test go-mysql itself makes before it upgrades), and what the
+// credential chosen for its username offered. One per connection
+// (NewConnWithLogin); nil-safe.
+type Login struct {
+	mu      sync.Mutex
+	hdr     [4]byte
+	n       int
+	offered []string
+	admin   bool
+}
+
+// observe reads the first bytes the client sent: the first packet's header.
+// It reports whether the header is complete (nothing more to read).
+func (l *Login) observe(p []byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := 0; i < len(p) && l.n < len(l.hdr); i++ {
+		l.hdr[l.n] = p[i]
+		l.n++
+	}
+	return l.n >= len(l.hdr)
+}
+
+// sslRequestLen is the length of an SSLRequest packet's payload: the
+// handshake response cut after its fixed part (go-mysql's decodeFirstPart).
+const sslRequestLen = 4 + 4 + 1 + 23
+
+// TLSRequested reports whether the client's first packet asked for TLS. Read
+// once the username is known (GetCredential), it says whether the login
+// that follows runs over TLS.
+func (l *Login) TLSRequested() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.n < len(l.hdr) {
+		return false
+	}
+	return int(l.hdr[0])|int(l.hdr[1])<<8|int(l.hdr[2])<<16 == sslRequestLen
+}
+
+func (l *Login) offer(cred server.Credential) {
+	if l == nil {
+		return
+	}
+	var offered []string
+	admin := false
+	for _, p := range cred.Passwords {
+		switch p {
+		case adminPlaceholder:
+			admin = true
+		case unusablePlaceholder, "":
+		default:
+			offered = append(offered, p)
+		}
+	}
+	l.mu.Lock()
+	l.offered, l.admin = offered, admin
+	l.mu.Unlock()
+}
+
+// matches: password is one the credential offered, compared in constant time
+// with each.
+func (l *Login) matches(password string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	offered := l.offered
+	l.mu.Unlock()
+	ok := false
+	for _, p := range offered {
+		if subtle.ConstantTimeCompare([]byte(p), []byte(password)) == 1 {
+			ok = true
+		}
+	}
+	return ok
+}
+
+func (l *Login) offeredAdmin() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.admin
+}
+
+// loginOf is the Login of the connection c was opened on (NewConnWithLogin),
+// under its TLS layer when there is one; nil for any other connection.
+func loginOf(c *server.Conn) *Login {
+	if c == nil || c.Conn == nil {
+		return nil
+	}
+	nc := c.Conn.Conn
+	if t, ok := nc.(*tls.Conn); ok {
+		nc = t.NetConn()
+	}
+	if h, ok := nc.(*handshakeConn); ok {
+		return h.login
+	}
+	return nil
+}
+
+// sameMethodCreds is the credentials of a connection with a Login: over TLS
+// every username is offered caching_sha2_password, and a username with no
+// password a credential that opens nothing (never "no such user"); without
+// TLS the admin's credential is offered as one that opens nothing under
+// mysql_native_password (the caller should offer the port's own passwords
+// there; this is the belt). What each credential offered is kept on the
+// Login for the provider.
+type sameMethodCreds struct {
+	server.AuthenticationHandler
+	login *Login
+}
+
+func (s sameMethodCreds) GetCredential(user string) (server.Credential, bool, error) {
+	cred, found, err := s.AuthenticationHandler.GetCredential(user)
+	if err != nil {
+		return cred, found, err
+	}
+	tlsReq := s.login.TLSRequested()
+	if !found || len(cred.Passwords) == 0 {
+		plugin := mysql.AUTH_NATIVE_PASSWORD
+		if tlsReq {
+			plugin = mysql.AUTH_CACHING_SHA2_PASSWORD
+		}
+		cred, found = UnusableCredential(plugin), true
+	}
+	switch {
+	case tlsReq:
+		cred.AuthPluginName = mysql.AUTH_CACHING_SHA2_PASSWORD
+	case slices.Contains(cred.Passwords, adminPlaceholder):
+		cred = UnusableCredential(mysql.AUTH_NATIVE_PASSWORD)
+	}
+	s.login.offer(cred)
+	return cred, found, nil
 }
 
 // Validate implements server.AuthenticationProvider.
@@ -98,22 +256,24 @@ func (a *AdminAuth) Validate(method string) bool { return a.def.Validate(method)
 
 // Authenticate implements server.AuthenticationProvider.
 func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) error {
-	admin := plugin == mysql.AUTH_CACHING_SHA2_PASSWORD && a.IsAdmin != nil && a.IsAdmin(c.GetUser())
-	decoy := !admin && plugin == mysql.AUTH_CACHING_SHA2_PASSWORD && a.Decoy != nil && a.Decoy(c.GetUser())
-	if !admin && !decoy {
+	l := loginOf(c)
+	_, isTLS := c.Conn.Conn.(*tls.Conn)
+	if l == nil || !isTLS || plugin != mysql.AUTH_CACHING_SHA2_PASSWORD {
+		if l == nil && a.IsAdmin != nil && a.IsAdmin(c.GetUser()) {
+			// A connection opened without a Login cannot say what its
+			// credential offered: never the admin there.
+			return server.ErrAccessDenied
+		}
+		// Without TLS: the port's own method and go-mysql's own check, for
+		// every username alike.
 		return a.def.Authenticate(c, plugin, data)
 	}
-	// Word for word go-mysql's own wrong-password answer (the client's
-	// address with its port), so no login is told apart by its words.
-	denied := mysql.NewDefaultError(mysql.ER_ACCESS_DENIED_ERROR, c.GetUser(), c.RemoteAddr().String(), "YES")
-	if _, ok := c.Conn.Conn.(*tls.Conn); !ok {
-		if a.OnRefusedTLS != nil {
-			a.OnRefusedTLS(c.RemoteAddr())
-		}
-		return denied
+	// Over TLS, every username: an empty answer is an empty password, refused
+	// as go-mysql refuses it; any other gets the full authentication, which
+	// carries the password as it is, ended by a NUL.
+	if len(data) == 0 || (len(data) == 1 && data[0] == 0) {
+		return server.ErrAccessDeniedNoPassword
 	}
-	// AuthMoreData "perform full authentication": over TLS the client sends
-	// its password as it is, ended by a NUL.
 	if err := c.WritePacket([]byte{0, 0, 0, 0, mysql.MORE_DATE_HEADER, mysql.CACHE_SHA2_FULL_AUTH}); err != nil {
 		return err
 	}
@@ -121,20 +281,39 @@ func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) err
 	if err != nil {
 		return err
 	}
+	read := time.Now()
 	password := strings.TrimSuffix(string(pkt), "\x00")
-	if decoy {
-		if a.DecoyFail != nil {
-			return a.DecoyFail(c.RemoteAddr(), c.GetUser(), denied)
+	user := c.GetUser()
+	if l.offeredAdmin() && a.IsAdmin != nil && a.IsAdmin(user) {
+		ticket, err := a.Verify(c.RemoteAddr(), user, password)
+		if err != nil {
+			waitFloor(read)
+			return err
 		}
-		time.Sleep(DecoyDelay)
-		return denied
+		a.store(c.ConnectionID(), ticket, time.Now())
+		return nil
 	}
-	ticket, err := a.Verify(c.RemoteAddr(), c.GetUser(), password)
-	if err != nil {
-		return err
+	if l.matches(password) {
+		return nil
 	}
-	a.store(c.ConnectionID(), ticket, time.Now())
-	return nil
+	err = server.ErrAccessDenied
+	if a.Fail != nil {
+		err = a.Fail(c.RemoteAddr(), user)
+	}
+	waitFloor(read)
+	return err
+}
+
+// FailFloor is the least time a failed login over TLS is answered in, from
+// the moment its password is read: about what the admin's check takes (the
+// console's bcrypt compare and a request), so no username is told apart by
+// how soon it is refused.
+var FailFloor = 300 * time.Millisecond
+
+func waitFloor(from time.Time) {
+	if d := FailFloor - time.Since(from); d > 0 {
+		time.Sleep(d)
+	}
 }
 
 // store keeps ticket for connection id, and releases the tickets no Take
@@ -171,11 +350,6 @@ func (a *AdminAuth) Take(conn *server.Conn) (any, bool) {
 	}
 	return t.ticket, ok
 }
-
-// DecoyDelay is about what the admin's check takes (the console's bcrypt
-// compare, about 250ms, and a request), so a decoy is not told apart by its
-// time either.
-var DecoyDelay = 300 * time.Millisecond
 
 // NewMySQLServerWithAdmin is NewMySQLServerWithTLS with admin installed as
 // the authentication provider. nil admin is NewMySQLServerWithTLS.
