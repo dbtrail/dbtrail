@@ -377,6 +377,10 @@ func TestAdminGreetingSameForEveryUser(t *testing.T) {
 						if !strings.Contains(want, "ERR 1045") {
 							t.Errorf("%s: an unknown user's login ended %q, want a 1045", name, want)
 						}
+						// An empty password is refused as MySQL refuses it.
+						if wantNo := pw == ""; strings.Contains(want, "(using password: NO)") != wantNo {
+							t.Errorf("%s: %q, want \"using password: NO\" = %v", name, want, wantNo)
+						}
 						for _, u := range greetUsers {
 							if got := strings.Join(byUser[u], " | "); got != want {
 								t.Errorf("%s:\n  %-8s %s\n  %-8s %s", name, u, got, "nobody", want)
