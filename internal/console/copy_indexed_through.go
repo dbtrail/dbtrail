@@ -271,6 +271,10 @@ type copyAnswer struct {
 	// statement's FROM (sqlsandbox.Result.JoinOrderByShape), counted under
 	// join_orders once the run is the answer (NoteRoute).
 	joinOrder string
+	// heavyOlder is the kind of older data (PGOlderKind) the copy answered
+	// a routed statement with, counted under heavy_older_on_copy once the
+	// run is the answer (NoteRoute, #3215); "" for none.
+	heavyOlder string
 }
 
 // lastAnswerState is the SQLOnCopy's record of its connection's last answer.
@@ -320,6 +324,19 @@ func (q *SQLOnCopy) notePendingRun(out sqlOutcome, ranAt time.Time) {
 	q.last.mu.Unlock()
 }
 
+// notePendingOlder records the kind of older data (PGOlderKind) of the
+// pending run's answer, counted only if that run becomes the answer.
+func (q *SQLOnCopy) notePendingOlder(kind string) {
+	if q == nil || kind == "" {
+		return
+	}
+	q.last.mu.Lock()
+	if q.last.pending != nil {
+		q.last.pending.heavyOlder = kind
+	}
+	q.last.mu.Unlock()
+}
+
 // NoteAnswerShape names the statement whose run on the copy is pending, by
 // its row in the per-statement table. The port reports a statement the copy
 // answered before it decides the copy answered it (NoteRoute), so the shape
@@ -364,6 +381,7 @@ func (q *SQLOnCopy) NoteRoute(side string) {
 			// declare, a file it cannot read) went to MySQL and is never
 			// committed here.
 			q.s.routing.joinOrderByShape(q.id, q.last.a.joinOrder)
+			q.s.routing.heavyOlderOnCopy(q.id, q.last.a.heavyOlder)
 		}
 	} else {
 		q.last.a = copyAnswer{side: side}

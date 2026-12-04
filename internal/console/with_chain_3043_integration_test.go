@@ -28,13 +28,14 @@ import (
 // expression that prints a row as id=status, {t} is {T} without its schema.
 // Every statement returns the one row of one of the two tables in that form.
 //
-// snapshot marks the shapes answered from the snapshot alone with no note.
-// That is a decision (2026-11-21, with #3043), not a gap, for two kinds:
-// a statement over a table that cannot have a tail (its age is in the
-// answer's lag, TestIntegrationFreshOverATableThatCannotHaveATail), and a
-// statement whose tables are not known: a table function, which can read a
-// table it does not name, and a qualified name that is no view of the copy,
-// which the engine may still resolve to one of its tables (sqlTailTables).
+// snapshot marks the shapes answered from the snapshot alone, for two kinds:
+// a statement over a table that cannot have a tail ({N}), which on a MySQL
+// server's copy comes with a note that says so (#3215,
+// TestIntegrationFreshOverATableThatCannotHaveATail), and a statement whose
+// tables are not known, with no note (a decision of 2026-11-21, with #3043):
+// a table function, which can read a table it does not name, and a
+// qualified name that is no view of the copy, which the engine may still
+// resolve to one of its tables (sqlTailTables).
 //
 // pg marks the ones also run by PostgreSQL's rules. The rule is one piece of
 // code for every family, and each run starts a worker: the whole list runs
@@ -85,8 +86,12 @@ func checkWithChainShapes(t *testing.T, pgOnly bool, value, table, noTail, stale
 			if c.snapshot {
 				want = stale
 			}
-			if len(rows) != 1 || rows[0] != want || note != "" {
-				t.Errorf("%s\n\tanswered %v with note %q, want [%s] and no note", stmt, rows, note, want)
+			// A MySQL statement read from the snapshot because a table has
+			// no tail says so (#3215); these PostgreSQL runs are not the
+			// port's statements, which say nothing, as before.
+			said := c.snapshot && !pgOnly && strings.Contains(c.stmt, "{N}")
+			if len(rows) != 1 || rows[0] != want || said != (note != "") || said && !strings.Contains(note, "cannot all be laid over the snapshot now") {
+				t.Errorf("%s\n\tanswered %v with note %q, want [%s], a note %v", stmt, rows, note, want, said)
 			}
 		})
 	}

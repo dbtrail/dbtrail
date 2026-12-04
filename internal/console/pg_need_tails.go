@@ -101,8 +101,8 @@ func PGPortStatement(ctx context.Context) bool { return pgPortStatement(ctx) }
 // note. A statement that reads no table of the copy, or reads the change log
 // (read as it is, not at an instant), gets "".
 //
-// The MySQL port says nothing there, under routing or not; this is the
-// PostgreSQL port's only.
+// The MySQL port gives the same reason for the first two ways, as a
+// warning only, never a refusal (mysqlTailsUnsaid, #3215).
 func pgTailsUnsaid(tailsKnown bool, tailTables, readTables []views.BaselineTable, allTailed bool, statement string) string {
 	if allTailed || sqlMentionsEvents(statement) {
 		return ""

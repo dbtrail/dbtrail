@@ -55,6 +55,10 @@ type routingStats struct {
 	// order). Kept apart from perServer's reasons, whose counts are routing
 	// decisions.
 	joinOrders map[string]map[string]uint64
+	// heavyOlder counts, per server id, the copy's answers the client got
+	// on a routed connection with older data, by kind (PGOlderKind, #3215).
+	// Kept apart from perServer's reasons for the same reason as joinOrders.
+	heavyOlder map[string]map[string]uint64
 }
 
 // routingTally is one server's counts.
@@ -134,6 +138,25 @@ func (r *routingStats) joinOrderByShape(serverID, order string) {
 		r.joinOrders[serverID] = m
 	}
 	m[order]++
+}
+
+// heavyOlderOnCopy counts one answer of the copy with older data of kind;
+// "" counts nothing.
+func (r *routingStats) heavyOlderOnCopy(serverID, kind string) {
+	if r == nil || kind == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.heavyOlder == nil {
+		r.heavyOlder = map[string]map[string]uint64{}
+	}
+	m := r.heavyOlder[serverID]
+	if m == nil {
+		m = map[string]uint64{}
+		r.heavyOlder[serverID] = m
+	}
+	m[kind]++
 }
 
 // aloneSnapshot copies the counts of answeredAlone.
@@ -314,6 +337,9 @@ func (r *routingStats) snapshotLocked() map[string]routingServerDTO {
 	}
 	for id, orders := range r.joinOrders {
 		note(id, func(d *routingServerDTO) { d.JoinOrders = maps.Clone(orders) })
+	}
+	for id, kinds := range r.heavyOlder {
+		note(id, func(d *routingServerDTO) { d.HeavyOlderOnCopy = maps.Clone(kinds) })
 	}
 	return out
 }

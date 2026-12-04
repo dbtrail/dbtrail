@@ -230,6 +230,13 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 		return sqlsandbox.Result{}, err
 	}
 	q.notePendingRun(out, time.Now())
+	if sess.StrictStar {
+		// A routed MySQL statement reaches the copy for its cost (the cheap
+		// ones went to MySQL) or because it asked for the copy, so an
+		// answer of the copy with older data there is counted as the
+		// PostgreSQL router counts a heavy statement's (#3215).
+		q.notePendingOlder(PGOlderKind(out.OlderCopyNote))
+	}
 	if out.ReadCopyTables && !out.AllTailed && out.CopyUpdatedAt != nil {
 		for at := out.CopyUpdatedAt.UnixNano(); ; {
 			was := q.alone.Load()

@@ -1607,8 +1607,14 @@ alone there would read as fresh and be minutes old.
 A table that cannot have a tail is read as of its snapshot, every table of
 the statement with it, as in fast mode; the answer's lag (`data_as_of`,
 `behind_source_seconds` in the router's `/status`) is that snapshot's, and a
-server's lag limit (`max_behind_source_seconds`) decides as always. A table
-cannot have a tail when:
+server's lag limit (`max_behind_source_seconds`) decides as always. The
+answer comes with a warning that says so and names the tables
+(`SHOW WARNINGS`, code 1105), on a connection that routes and on one that
+does not. Such a statement is not sent to your MySQL for it: a table can stay
+without a tail until its next snapshot, or for good (a text key), and every
+heavy report over it would go there meanwhile. The router's `/status` counts
+these answers on routing connections per server under
+`heavy_older_on_copy`, as `tails_not_ready`. A table cannot have a tail when:
 
 - a column of its primary key is not an integer, `DECIMAL`, `DATE`,
   `DATETIME`, `BINARY` or `VARBINARY`. A text key, under any collation, has
