@@ -64,18 +64,24 @@ LOAD MYSQL VARIABLES TO RUNTIME; LOAD MYSQL SERVERS TO RUNTIME; LOAD MYSQL USERS
 				connect := admin("SELECT IFNULL(connect_error,'ok') FROM monitor.mysql_server_connect_log ORDER BY time_start_us DESC LIMIT 3")
 				ping := admin("SELECT IFNULL(ping_error,'ok') FROM monitor.mysql_server_ping_log ORDER BY time_start_us DESC LIMIT 3")
 				t.Logf("monitor connect log:\n%s\nmonitor ping log:\n%s", connect, ping)
-				for _, l := range strings.Split(strings.TrimSpace(connect+"\n"+ping), "\n") {
-					if strings.TrimSpace(l) != "ok" {
+				checks := 0
+				for _, l := range strings.Split(connect+"\n"+ping, "\n") {
+					l = strings.TrimSpace(l)
+					if l == "" || strings.Contains(l, "[Warning]") {
+						continue // the mysql client's own line about -p
+					}
+					checks++
+					if l != "ok" {
 						t.Errorf("ProxySQL's monitor (use_ssl=%d) recorded %q", useSSL, l)
 					}
 				}
-				if strings.TrimSpace(connect) == "" {
-					t.Error("ProxySQL's monitor recorded no connect check")
+				if checks < 4 {
+					t.Errorf("ProxySQL's monitor recorded %d checks, want its connect and ping checks", checks)
 				}
 				out, _ = exec.Command("docker", "run", "--rm", "--network", "host", "mysql:8.0", "mysql", "-h127.0.0.1", "-P6033",
 					"-uapp1", "-ppw1", "--ssl-mode=DISABLED", "-e", "SELECT @@version_comment").CombinedOutput()
 				t.Logf("a statement through ProxySQL as app1:\n%s", out)
-				if strings.Contains(string(out), "Access denied") || strings.Contains(string(out), "9001") {
+				if strings.Contains(string(out), "Access denied") || strings.Contains(string(out), "9001") || !strings.Contains(string(out), "DBTrail") {
 					t.Errorf("ProxySQL (use_ssl=%d) could not log in to the port as app1: %s", useSSL, out)
 				}
 			})
