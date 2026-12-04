@@ -3319,7 +3319,12 @@ What it adds up is each part's ceiling, not what it uses now:
 
 - the statements that can run on the copy at once (`--workers` plus the one
   kept for short statements), each at its SQL memory plus the headroom DuckDB
-  takes outside that limit (a quarter of it, at least 256 MiB);
+  takes outside that limit (a quarter of it, at least 256 MiB). Its ceiling,
+  where it has a memory cgroup of its own, is 512 MiB above that (3 GB with
+  2 GB of SQL memory): room for what it spilled and the disk has not taken
+  yet, which is not added up because the machine can give it up. Under a ceiling of
+  the service's own (`PG_ROUTER_MEMORY`, a container's limit, `MemoryMax=`)
+  those pages are charged to that ceiling too until they are written;
 - what the recent changes may hold, once for each PostgreSQL server listed:
   each server has its own budget (`BINTRAIL_SQL_TAIL_MAX_BYTES`, a fifth of
   the memory the router plans with unless set), and any of them can be

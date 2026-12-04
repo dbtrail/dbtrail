@@ -75,6 +75,15 @@ func pgMemoryPerSlot(memory string) (int64, error) {
 // pgMemoryMinHeadroom is sqlsandbox's fenceMinHeadroom.
 const pgMemoryMinHeadroom = 256 << 20
 
+// pgWorkerSpillRoom is what a worker's memory cgroup has here past
+// pgMemoryPerSlot (sqlsandbox.Config.SpillRoom, #3446): 3 GB for a statement
+// with 2 GB of SQL memory, where it was 2.5. It is room for pages spilled and
+// not written to disk yet, which the kernel charges to the statement and can
+// take back once they are. It is not counted in what a statement may need: the
+// machine gives those pages up, and counting them would warn on machines that
+// ran with gigabytes free.
+const pgWorkerSpillRoom = 512 << 20
+
 // pgMemoryLimitFor is the largest SQL memory whose statement, headroom
 // included, takes at most per bytes, in 128 MiB steps; 0 when none of at
 // least console.SQLMemoryFloor (the least the router starts with) does.
