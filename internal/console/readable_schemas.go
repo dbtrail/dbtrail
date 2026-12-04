@@ -99,6 +99,9 @@ func (p readablePick) refusal(user string) (detail, remediation string) {
 	remediation = "Let it read the databases to record, on your MySQL:\n\n" +
 		"  GRANT SELECT, SHOW VIEW ON `<database>`.* TO " + user + ";\n\n" +
 		"SELECT on single tables is not enough: DBTrail records and copies whole databases."
+	if len(p.res.Unreadable) > 0 {
+		remediation += "\nTo record one it reads only in part anyway, name it: --schemas, or Schemas in the web interface."
+	}
 	if p.res.Role {
 		remediation += "\nGranted through a role? Make it active on login: SET DEFAULT ROLE ALL TO " + user + ";"
 	}

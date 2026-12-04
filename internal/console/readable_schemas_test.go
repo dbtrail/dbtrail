@@ -136,7 +136,7 @@ func TestCheckRefusesAUserThatReadsNothing(t *testing.T) {
 		want []string
 	}{
 		{"nothing", readableschemas.Result{}, []string{"'dbtrail'@'<host>' can read no database", "GRANT SELECT, SHOW VIEW ON `<database>`.* TO 'dbtrail'@'<host>';", "SELECT on single tables is not enough"}},
-		{"other privileges", readableschemas.Result{Unreadable: []string{"shop"}}, []string{"it has other privileges on shop, not SELECT on the whole database"}},
+		{"other privileges", readableschemas.Result{Unreadable: []string{"shop"}}, []string{"it has other privileges on shop, not SELECT on the whole database", "To record one it reads only in part anyway, name it: --schemas"}},
 		{"a role", readableschemas.Result{Role: true}, []string{"SET DEFAULT ROLE ALL TO 'dbtrail'@'<host>';"}},
 		{"unlisted only", readableschemas.Result{Unlisted: []string{"a,b"}}, []string{`it reads "a,b", a name a comma-separated list`}},
 	} {
@@ -154,6 +154,9 @@ func TestCheckRefusesAUserThatReadsNothing(t *testing.T) {
 				if !strings.Contains(text, w) {
 					t.Errorf("the check does not say %q:\n%s", w, text)
 				}
+			}
+			if tc.name != "other privileges" && strings.Contains(text, "in part") {
+				t.Errorf("naming a database read in part is offered with none:\n%s", text)
 			}
 			if tc.name != "a role" && strings.Contains(text, "ROLE") {
 				t.Errorf("a role is mentioned with none granted:\n%s", text)
