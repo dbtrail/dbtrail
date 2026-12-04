@@ -1343,6 +1343,7 @@ func (h *Handler) forwardInto(stmt string, reason RouteReason, detail string, bi
 		// the connection like a copy result does (see setWarnings), before
 		// go-mysql writes the trailing EOF from this result.
 		h.putWireWarnings(res.Warnings)
+		h.wireForwarded = true
 		if buf != nil && res.Resultset.StreamingDone {
 			// No connection to stream to and the router streamed through
 			// the buffer: hand back a buffered resultset.
@@ -1825,6 +1826,10 @@ func (h *Handler) setWarningsCoded(code uint16, msgs []string) {
 	h.answerNote = ""
 	h.mu.Unlock()
 	h.putWireWarnings(uint16(min(len(msgs), math.MaxUint16)))
+	// A count of the port's own (the copy's, or its note) put on the
+	// connection after rows MySQL sent: ReleaseResult must keep it
+	// (TestCopyHint_warningsAndNote_3436).
+	h.wireForwarded = false
 }
 
 // showWarnings answers SHOW WARNINGS the way MySQL does: Level, Code,

@@ -256,6 +256,10 @@ type Handler struct {
 	wireWarnings uint16
 	answerNote   string
 
+	// wireForwarded: the count on the connection is of rows MySQL sent
+	// (ReleaseResult). On the connection's own goroutine.
+	wireForwarded bool
+
 	// copyOnlyWhy: Engine Routing is on and this connection's server has no
 	// account to forward with (SetCopyOnlyReason). Guarded by mu.
 	copyOnlyWhy string
