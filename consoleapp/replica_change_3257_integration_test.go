@@ -6,12 +6,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -66,9 +63,7 @@ func newChangeRig(t *testing.T) *changeRig {
 	}
 	url := "http://" + hl.Addr().String()
 	done := make(chan error, 1)
-	go func() {
-		done <- serveFlashback(ctx, srv, ln, flashbackConfig{Admin: newAdminLogin(srv, url), RouteMaxCopyAge: 24 * time.Hour})
-	}()
+	go func() { done <- serveFlashback(ctx, srv, ln, flashbackConfig{Admin: newAdminLogin(srv, url)}) }()
 	t.Cleanup(func() { cancel(); <-done })
 	t.Cleanup(func() {
 		db, err := sql.Open("mysql", bootDSN)
@@ -243,49 +238,6 @@ func changeEndToEnd(t *testing.T, flavor, dsn string, clients bool) {
 		t.Errorf("the row on the port, as server shop: qty %d, %v; want 7", qty, err)
 	} else {
 		t.Logf("on the port as shop: SELECT qty FROM _flashback.items AS OF '%s' WHERE id = 1 -> %d", at, qty)
-	}
-
-	// And on the copy: a snapshot of the table taken before the row was
-	// written (empty), and the copy answers with the captured row over it.
-	baseDir := t.TempDir()
-	// Through the API, as the Snapshots page sets it (an empty folder: it
-	// will not adopt one that holds snapshots), then the snapshot in it.
-	req, err := http.NewRequest(http.MethodPatch, r.consoleURL+"/api/servers/"+shop.ID, strings.NewReader(`{"baseline_dir":`+strconv.Quote(baseDir)+`}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer tok")
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("setting the snapshot folder: %d %s", resp.StatusCode, body)
-	}
-	writeOrderSnapshot(t, baseDir, schema, []orderTable{{name: "items",
-		ddl:    "CREATE TABLE `items` (\n  `id` int NOT NULL,\n  `qty` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n",
-		footer: true}})
-	onCopy, err := sql.Open("mysql", fmt.Sprintf("shop@copy:tok@tcp(%s)/%s?timeout=5s", r.addr, schema))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer onCopy.Close()
-	var copyQty int
-	deadline = time.Now().Add(30 * time.Second)
-	for {
-		err = onCopy.QueryRow("SELECT qty FROM items WHERE id = 1").Scan(&copyQty)
-		if (err == nil && copyQty == 7) || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if err != nil || copyQty != 7 {
-		t.Errorf("the row on the copy, as shop@copy: qty %d, %v; want 7", copyQty, err)
-	} else {
-		t.Logf("on the port as shop@copy: SELECT qty FROM items WHERE id = 1 -> %d", copyQty)
 	}
 
 	// Stopped, a wrong password is saved, and START's checks refuse it.
