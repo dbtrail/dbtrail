@@ -81,10 +81,10 @@ follows the writer by GTID.
 
 > **After a failover of the cluster, take a full copy:**
 > `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop`. Each node
-> numbers its binary logs on its own. in a test (0.160.0) where the writer went
-> to another node and back between two updates of the copy, the history kept
-> every change, and the copy missed the 546 rows written through the other
-> node, with no warning, until a full copy was taken.
+> numbers its binary logs on its own. When the writer went to another node and back
+> between two updates of the copy (once on 0.160.0 and once on 0.161.0), the
+> history kept every change, and the copy missed the rows written through the other
+> node (546 and 500), with no warning, until a full copy was taken.
 
 ## Use it
 
@@ -212,7 +212,7 @@ example) is gone with it.
 ## What was tested
 
 k3s v1.37.3 on three ARM64 nodes (m7g.xlarge, Ubuntu 24.04, `local-path`
-volumes), Helm 3.22.1 and 4.3.2, DBTrail 0.160.0 and 0.161.0, and as the source
+volumes, and once on ext4 block volumes), Helm 3.22.1 and 4.3.2, DBTrail 0.160.0 and 0.161.0, and as the source
 Percona XtraDB Cluster 8.4.8 (3 nodes, 2 HAProxy) through its operator 1.20.0,
 with a client that inserted rows the whole time. Each row it was told was saved
 was looked for in the history.
