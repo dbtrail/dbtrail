@@ -41,7 +41,12 @@ func TestSQLOnCopyBeforeTheFirstSnapshot(t *testing.T) {
 		}
 	}
 	_, err := q.PGCopyViewNames(context.Background())
-	says("the capture gate's list", err, want)
+	if got := q.PGNoCopyYet(err); got != want {
+		t.Errorf("the capture gate's list: %v, %q", err, got)
+	}
+	if got := q.PGNoCopyYet(nil) + q.PGNoCopyYet(errors.New("disk")); got != "" {
+		t.Errorf("any other error: %q", got)
+	}
 	_, err = q.Run(context.Background(), "SELECT 1 FROM orders", "", sqlsandbox.Session{PostgresRules: true})
 	says("a statement of the PostgreSQL port", err, want)
 	_, err = q.Run(context.Background(), "SELECT 1 FROM orders", "", sqlsandbox.Session{})
@@ -55,8 +60,7 @@ func TestSQLOnCopyBeforeTheFirstSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(f.root, 0o755) })
-	var un *sqlsandbox.UnavailableError
-	if _, err = q.PGCopyViewNames(context.Background()); err == nil || errors.As(err, &un) {
+	if _, err = q.PGCopyViewNames(context.Background()); err == nil || q.PGNoCopyYet(err) != "" {
 		t.Errorf("a folder that cannot be read: %v", err)
 	}
 }

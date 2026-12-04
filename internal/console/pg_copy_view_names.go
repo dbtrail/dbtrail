@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/views"
 )
 
@@ -16,13 +15,20 @@ import (
 // and of two names that differ only in case one has another name.
 func (q *SQLOnCopy) PGCopyViewNames(ctx context.Context) ([][2]string, error) {
 	in, err := q.s.buildViewsInput(ctx, q.b, viewsRequest{PinSnapshot: true, OmitEvents: true, StateOnly: true, ForStatement: true, LocalCopy: true, ApplyHidden: true})
-	if errors.Is(err, errNoViewSources) {
-		return nil, &sqlsandbox.UnavailableError{Reason: pgNoCopyYet(q.s.serverName(q.id))}
-	}
 	if err != nil {
 		return nil, err
 	}
 	return pgViewNames(in), nil
+}
+
+// PGNoCopyYet is what a client of the PostgreSQL port is told of err, an error
+// of reading the copy, when it says the server has no copy at all; "" for any
+// other.
+func (q *SQLOnCopy) PGNoCopyYet(err error) string {
+	if !errors.Is(err, errNoViewSources) {
+		return ""
+	}
+	return pgNoCopyYet(q.s.serverName(q.id))
 }
 
 // pgNoCopyYet is what a client of the PostgreSQL port is told while server

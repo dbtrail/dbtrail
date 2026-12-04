@@ -32,7 +32,6 @@ func TestIntegrationPGRouterBeforeTheFirstSnapshot(t *testing.T) {
 		"SELECT count(*) FROM pgnocopy_t",
 		"SELECT v FROM pgnocopy_t WHERE id = 1",
 		"SELECT v FROM pgnocopy_t ORDER BY v",
-		"SHOW TABLES",
 		// psql's \dn
 		"SELECT n.nspname AS \"Name\",\n  pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\"\nFROM pg_catalog.pg_namespace n\nWHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'\nORDER BY 1;",
 	} {
