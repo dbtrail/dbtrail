@@ -226,6 +226,52 @@ func startStopRealCapture(t *testing.T, base, flavor string, clients bool) {
 	if dups != 0 {
 		t.Errorf("%d events indexed twice across STOP and START", dups)
 	}
+
+	// A loss on record, the intent on and no capture to stop: STOP clears
+	// the intent, acknowledges nothing and says so. Started, the same STOP
+	// acknowledges it and says that.
+	if code, msg := execErr(port, "STOP REPLICA"); code != 0 {
+		t.Fatalf("STOP REPLICA: %d %s", code, msg)
+	}
+	if _, err := idx.Exec(`UPDATE stream_state SET gap_lost_at = UTC_TIMESTAMP(), gap_lost_detail = 'test loss', gap_acked_at = NULL WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpdateWith(id, func(e console.ServerEntry) (console.ServerEntry, bool) {
+		e.MonitorDesired = true
+		return e, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acked := func() bool {
+		var at sql.NullTime
+		if err := idx.QueryRow("SELECT gap_acked_at FROM stream_state WHERE id = 1").Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at.Valid
+	}
+	execErr(port, "STOP REPLICA")
+	w := warnings(t, port)
+	t.Logf("STOP REPLICA, a loss, nothing running: %q", w)
+	if len(w) != 2 || !strings.Contains(w[1], "had lost events (test loss), and that loss is still not acknowledged") || acked() {
+		t.Errorf("STOP with nothing to stop over a loss: %q, acknowledged %v", w, acked())
+	}
+	if e, _ := reg.Get(id); e.MonitorDesired {
+		t.Error("STOP left the intent on")
+	}
+	if code, msg := execErr(port, "START REPLICA"); code != 0 {
+		t.Fatalf("START REPLICA over a loss: %d %s", code, msg)
+	}
+	waitIO("Yes")
+	execErr(port, "STOP REPLICA")
+	w = warnings(t, port)
+	t.Logf("STOP REPLICA, a loss, capture running: %q", w)
+	if len(w) != 1 || !strings.Contains(w[0], "had lost events (test loss); stopping it acknowledged that loss") || !acked() {
+		t.Errorf("STOP over a loss: %q, acknowledged %v", w, acked())
+	}
+	if code, msg := execErr(port, "START REPLICA"); code != 0 {
+		t.Fatalf("START REPLICA again: %d %s", code, msg)
+	}
+	waitIO("Yes")
 	if !clients {
 		return
 	}
