@@ -37,11 +37,10 @@ type Result struct {
 	// pattern such as `%`, is not All: SHOW GRANTS does not show the one, and
 	// the other could be any pattern a probe name happens to match.
 	All bool
-	// Schemas are the databases it can read (none with All, which lists
-	// nothing), as information_schema.SCHEMATA
+	// Schemas are the databases it can read, as information_schema.SCHEMATA
 	// spells them (never folded to lower case: capture compares the names
-	// the binary log carries with them byte for byte), sorted. Empty with
-	// All false: it can read none.
+	// the binary log carries with them byte for byte), sorted. Always empty
+	// with All, which lists nothing; empty with All false: it reads none.
 	Schemas []string
 	// Unlisted are databases it can read and a server's list cannot hold:
 	// the list is comma-separated and each name is trimmed, so a comma in a
