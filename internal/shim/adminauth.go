@@ -64,6 +64,12 @@ type AdminAuth struct {
 	// refusal of an address that used up its attempts (the same one Verify
 	// gives the admin then). nil: server.ErrAccessDenied.
 	Fail func(remote net.Addr, user string) error
+	// Pause is how long a login over TLS waits before its password is
+	// checked by Verify, or before Fail answers a wrong one: the slowdown
+	// of many failed logins. It is waited out before the answer's floor
+	// (FailFloor) starts, for the admin and for every other username alike,
+	// so no wait hides one check's time and not another's. nil: none.
+	Pause func(remote net.Addr) time.Duration
 
 	def server.DefaultAuthenticationProvider
 
@@ -281,10 +287,10 @@ func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) err
 	if err != nil {
 		return err
 	}
-	read := time.Now()
 	password := strings.TrimSuffix(string(pkt), "\x00")
 	user := c.GetUser()
 	if l.offeredAdmin() && a.IsAdmin != nil && a.IsAdmin(user) {
+		read := a.pause(c.RemoteAddr())
 		ticket, err := a.Verify(c.RemoteAddr(), user, password)
 		if err != nil {
 			waitFloor(read)
@@ -296,6 +302,7 @@ func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) err
 	if l.matches(password) {
 		return nil
 	}
+	read := a.pause(c.RemoteAddr())
 	err = server.ErrAccessDenied
 	if a.Fail != nil {
 		err = a.Fail(c.RemoteAddr(), user)
@@ -304,10 +311,20 @@ func (a *AdminAuth) Authenticate(c *server.Conn, plugin string, data []byte) err
 	return err
 }
 
+// pause waits out Pause and returns when the answer's floor starts.
+func (a *AdminAuth) pause(remote net.Addr) time.Time {
+	if a.Pause != nil {
+		if d := a.Pause(remote); d > 0 {
+			time.Sleep(d)
+		}
+	}
+	return time.Now()
+}
+
 // FailFloor is the least time a failed login over TLS is answered in, from
-// the moment its password is read: about what the admin's check takes (the
-// console's bcrypt compare and a request), so no username is told apart by
-// how soon it is refused.
+// the moment its password is read and Pause is waited out: about what the
+// admin's check takes (the console's bcrypt compare and a request), so no
+// username is told apart by how soon it is refused.
 var FailFloor = 300 * time.Millisecond
 
 func waitFloor(from time.Time) {

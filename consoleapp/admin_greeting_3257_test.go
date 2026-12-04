@@ -585,3 +585,100 @@ func TestAdminGreetingLoginsStillWork(t *testing.T) {
 		}
 	}
 }
+
+// TestAdminGreetingTimeUnderAttack: with failed logins from many addresses
+// slowing every login down, and a console that takes a while to check, the
+// admin and an unknown user still take the same time: the slowdown is
+// waited out before the floor starts, for both, so it cannot hide the
+// console's check inside the floor for the admin alone.
+func TestAdminGreetingTimeUnderAttack(t *testing.T) {
+	prev := shim.FailFloor
+	shim.FailFloor = 150 * time.Millisecond
+	defer func() { shim.FailFloor = prev }()
+	p := newGreetPort(t, true, "")
+	p.fc.mu.Lock()
+	p.fc.wait = 100 * time.Millisecond
+	p.fc.mu.Unlock()
+	// 31 failures from 31 other addresses: every login waits a step.
+	attack := func() {
+		p.admin.mu.Lock()
+		p.admin.failures = map[string][]time.Time{}
+		for i := 0; i < adminLoginGlobal+1; i++ {
+			p.admin.failures[fmt.Sprintf("10.66.0.%d", i+1)] = []time.Time{time.Now()}
+		}
+		p.admin.mu.Unlock()
+	}
+	start := gomysql.AUTH_CACHING_SHA2_PASSWORD
+	median := func(u string) time.Duration {
+		var ds []time.Duration
+		for i := 0; i < 7; i++ {
+			attack()
+			t0 := time.Now()
+			rawAttempt(t, p.addr, u, "Wr0ng-pw", start, true)
+			ds = append(ds, time.Since(t0))
+		}
+		sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
+		return ds[len(ds)/2]
+	}
+	a, n := median("admin"), median("nobody")
+	t.Logf("under attack, median failure over TLS: admin %s, unknown user %s", a, n)
+	if d := a - n; d > 50*time.Millisecond || d < -50*time.Millisecond {
+		t.Errorf("under attack the admin takes %s and an unknown user %s; want within 50ms", a, n)
+	}
+}
+
+// TestAdminGreetingTimeRealConsole: the console's real login (bcrypt and a
+// request) against FailFloor: the admin's failure and an unknown user's take
+// about the same time, which says the floor covers the real check.
+func TestAdminGreetingTimeRealConsole(t *testing.T) {
+	srv, _ := adminConsole(t, "admin", "Adm1n-pass", "shop")
+	hl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, hl) }()
+	a := newAdminLogin(srv, "http://"+hl.Addr().String())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- serveFlashback(ctx, srv, ln, flashbackConfig{Admin: a}) }()
+	defer func() { cancel(); <-done }()
+	reset := func() {
+		a.mu.Lock()
+		a.failures = map[string][]time.Time{}
+		a.mu.Unlock()
+	}
+	start := gomysql.AUTH_CACHING_SHA2_PASSWORD
+	var verifyTimes []time.Duration
+	median := func(u string) time.Duration {
+		var ds []time.Duration
+		for i := 0; i < 9; i++ {
+			reset()
+			t0 := time.Now()
+			rawAttempt(t, ln.Addr().String(), u, "Wr0ng-pw", start, true)
+			ds = append(ds, time.Since(t0))
+		}
+		sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
+		return ds[len(ds)/2]
+	}
+	for i := 0; i < 5; i++ {
+		reset()
+		t0 := time.Now()
+		_, _ = a.verify(tcpAddr("10.5.0.1"), "admin", "Wr0ng-pw")
+		verifyTimes = append(verifyTimes, time.Since(t0))
+	}
+	sort.Slice(verifyTimes, func(i, j int) bool { return verifyTimes[i] < verifyTimes[j] })
+	am, nm := median("admin"), median("nobody")
+	t.Logf("the console's own check of a wrong password: median %s, slowest %s; floor %s; median failure over TLS: admin %s, unknown user %s",
+		verifyTimes[2], verifyTimes[4], shim.FailFloor, am, nm)
+	if verifyTimes[4] >= shim.FailFloor {
+		t.Errorf("the console's check took %s, past the floor %s: the admin's failures take longer than other usernames'", verifyTimes[4], shim.FailFloor)
+	}
+	if d := am - nm; d > 60*time.Millisecond || d < -60*time.Millisecond {
+		t.Errorf("median failure: the admin %s, an unknown user %s; want within 60ms", am, nm)
+	}
+}

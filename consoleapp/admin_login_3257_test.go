@@ -62,6 +62,7 @@ type fakeConsole struct {
 	logins  int
 	logouts []string
 	status  int // forced status for /api/auth/login, 0 = check the password
+	wait    time.Duration // how long each login takes to check, as bcrypt does
 }
 
 func (f *fakeConsole) handler(password string) http.Handler {
@@ -69,8 +70,9 @@ func (f *fakeConsole) handler(password string) http.Handler {
 	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.logins++
-		status := f.status
+		status, wait := f.status, f.wait
 		f.mu.Unlock()
+		time.Sleep(wait)
 		if r.Header.Get("Content-Type") != "application/json" {
 			http.Error(w, "json only", http.StatusUnsupportedMediaType)
 			return

@@ -117,7 +117,7 @@ func newAdminLogin(srv *console.Server, base string) *adminLogin {
 	}
 	a.slow = &http.Client{CheckRedirect: a.hc.CheckRedirect}
 	a.readLoss = srv.ReplicaUnacknowledgedLoss
-	a.auth = &shim.AdminAuth{IsAdmin: a.isAdmin, Verify: a.verify, Fail: a.fail, Release: func(t any) {
+	a.auth = &shim.AdminAuth{IsAdmin: a.isAdmin, Verify: a.verify, Fail: a.fail, Pause: a.pause, Release: func(t any) {
 		if s, ok := t.(*adminSession); ok {
 			a.logout(s)
 		}
@@ -227,7 +227,7 @@ func (a *adminLogin) reserve(host string) (done func(failed bool), delay, wait t
 func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error) {
 	host := remoteHost(remote)
 	denied := server.ErrAccessDenied
-	done, delay, wait, refused := a.reserve(host)
+	done, _, wait, refused := a.reserve(host)
 	if refused {
 		return nil, tooManyLogins(wait)
 	}
@@ -236,9 +236,6 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 	// answer.
 	failed := false
 	defer func() { done(failed) }()
-	if delay > 0 {
-		time.Sleep(delay)
-	}
 	body, err := json.Marshal(map[string]string{"username": user, "password": password})
 	if err != nil {
 		return nil, denied
@@ -332,13 +329,36 @@ func routerAdminLine(consoleURL string) string {
 // password matched nothing, counted and limited for its address like a
 // wrong admin password, and answered with the same words.
 func (a *adminLogin) fail(remote net.Addr, _ string) error {
-	done, delay, wait, refused := a.reserve(remoteHost(remote))
+	done, _, wait, refused := a.reserve(remoteHost(remote))
 	if refused {
 		return tooManyLogins(wait)
 	}
-	time.Sleep(delay)
 	done(true)
 	return server.ErrAccessDenied
+}
+
+// pause is shim.AdminAuth.Pause: how long a login whose password is about to
+// be found wrong, or checked by the console, waits first, from the failed
+// logins of every address together (reserve's delay, without reserving).
+// The port waits it out before its answer's floor starts counting, so the
+// wait does not hide the console's check inside the floor for the admin
+// alone.
+func (a *adminLogin) pause(net.Addr) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	total := 0
+	for _, ts := range a.failures {
+		for _, t := range ts {
+			if now.Sub(t) < adminLoginWindow {
+				total++
+			}
+		}
+	}
+	if over := total - adminLoginGlobal + 1; over > 0 {
+		return min(time.Duration(over)*adminLoginStep, adminLoginMaxDelay)
+	}
+	return 0
 }
 
 // tooManyLogins is the refusal of an address that used up its failed logins
