@@ -5,6 +5,7 @@ package consoleapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/dbtrail/dbtrail/ext"
 	"github.com/dbtrail/dbtrail/internal/audittest"
@@ -60,7 +63,7 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 		t.Run("simple: "+tc.name, func(t *testing.T) {
 			c := pgClient(t, ctx, env.portDSN(), nil)
 			_, err := c.Exec(ctx, tc.sql).ReadAll()
-			if code := pgCode(err); code != "42501" {
+			if code := sqlState(err); code != "42501" {
 				t.Errorf("answered %v, want 42501", err)
 			}
 			// The connection goes on: the refusal is a statement's error.
@@ -74,7 +77,7 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 		c := pgClient(t, ctx, env.portDSN(), nil)
 		one(ctx, c, "BEGIN")
 		_, err := c.Exec(ctx, "CREATE SUBSCRIPTION s1 CONNECTION "+conn+" PUBLICATION p1").ReadAll()
-		if code := pgCode(err); code != "42501" {
+		if code := sqlState(err); code != "42501" {
 			t.Errorf("answered %v, want 42501", err)
 		}
 		if c.TxStatus() != 'E' {
@@ -86,7 +89,7 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 	t.Run("extended: the statement's text", func(t *testing.T) {
 		c := pgClient(t, ctx, env.portDSN(), nil)
 		res := c.ExecParams(ctx, "CREATE SUBSCRIPTION s1 CONNECTION "+conn+" PUBLICATION p1", nil, nil, nil, nil).Read()
-		if code := pgCode(res.Err); code != "42501" {
+		if code := sqlState(res.Err); code != "42501" {
 			t.Errorf("answered %v, want 42501", res.Err)
 		}
 		if got := one(ctx, c, "SELECT 1"); got != "1" {
@@ -98,7 +101,7 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 		c := pgClient(t, ctx, env.portDSN(), nil)
 		res := c.ExecParams(ctx, "CREATE SUBSCRIPTION s1 CONNECTION $1 PUBLICATION p1",
 			[][]byte{[]byte("host=h password=" + subMarker)}, nil, nil, nil).Read()
-		if code := pgCode(res.Err); code != "42501" {
+		if code := sqlState(res.Err); code != "42501" {
 			t.Errorf("answered %v, want 42501", res.Err)
 		}
 	})
@@ -106,11 +109,11 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 	t.Run("extended: a named statement is never kept", func(t *testing.T) {
 		c := pgClient(t, ctx, env.portDSN(), nil)
 		_, err := c.Prepare(ctx, "sub", "ALTER SUBSCRIPTION s1 CONNECTION "+conn, nil)
-		if code := pgCode(err); code != "42501" {
+		if code := sqlState(err); code != "42501" {
 			t.Errorf("Parse answered %v, want 42501", err)
 		}
 		res := c.ExecPrepared(ctx, "sub", nil, nil, nil).Read()
-		if code := pgCode(res.Err); code != "26000" {
+		if code := sqlState(res.Err); code != "26000" {
 			t.Errorf("the statement was kept: Execute answered %v, want 26000", res.Err)
 		}
 	})
@@ -177,6 +180,15 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 	if got := one(ctx, source, "SELECT count(*) FROM pg_subscription"); got != "0" {
 		t.Errorf("the source holds %s subscriptions", got)
 	}
+}
+
+// sqlState is err's SQLSTATE, "" when it is not a PostgreSQL error.
+func sqlState(err error) string {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
 }
 
 func fileExists(p string) bool {
