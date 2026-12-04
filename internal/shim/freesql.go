@@ -1826,6 +1826,7 @@ func (h *Handler) setWarningsCoded(code uint16, msgs []string) {
 	h.answerNote = ""
 	h.mu.Unlock()
 	h.putWireWarnings(uint16(min(len(msgs), math.MaxUint16)))
+	h.wireForwarded = false
 }
 
 // showWarnings answers SHOW WARNINGS the way MySQL does: Level, Code,

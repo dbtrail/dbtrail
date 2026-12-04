@@ -305,7 +305,9 @@ func forwardedWarningCount(t *testing.T, srcDB *sql.DB, sourceDSN, srcName strin
 	t.Run("the note of a terminal adds one", func(t *testing.T) {
 		for _, name := range []string{"mysql", "mysqlsh"} {
 			pc := port(t, map[string]string{"program_name": name})
-			for q, want := range map[string]uint16{"SELECT 1 + 1": 1, "SELECT 1/0": 2, "SELECT 1/0, 2/0": 3} {
+			// The one with no warnings reads a table: MariaDB keeps the list of
+			// the statement before for one that reads none.
+			for q, want := range map[string]uint16{"SELECT status FROM orders WHERE id = 1": 1, "SELECT 1/0": 2, "SELECT 1/0, 2/0": 3} {
 				r, err := pc.Execute(q)
 				if err != nil || r.Warnings != want {
 					t.Errorf("%s, %s: %+v, %v; want %d warnings", name, q, r, err, want)
