@@ -344,7 +344,7 @@ func TestStopClearsTheIntent(t *testing.T) {
 	db := openAdmin(t, addr, pw)
 	for _, c := range []struct {
 		q, id, want string
-		stops      int
+		stops       int
 	}{
 		{"STOP REPLICA FOR CHANNEL 'gaveup'", g, "Note 3084 Replication thread(s) for channel 'gaveup' are already stopped.", 1},
 		{"STOP SLAVE 'boot'", b, "Note 1255 Slave already has been stopped", 1},
