@@ -48,7 +48,7 @@ func TestSnapshotRunWaitsForTheCopy(t *testing.T) {
 	if strings.Contains(out.String(), "--every 1h") {
 		t.Errorf("the old advice is back: following it made a 5m copy staler:\n%s", out.String())
 	}
-	for _, s := range []string{`The copy of "shop" is ready: 12 tables.`, "updated from the recorded changes every 5m", "port status"} {
+	for _, s := range []string{`The copy of "shop" is ready: 12 tables.`, "updated from the recorded changes every 5 minutes", "port status"} {
 		if !strings.Contains(out.String(), s) {
 			t.Errorf("output lacks %q:\n%s", s, out.String())
 		}
@@ -234,7 +234,7 @@ func TestSnapshotSchedule(t *testing.T) {
 	if got := d.bodies["PUT /api/servers/id1/backup-schedule"]["every"]; got != "1h" {
 		t.Errorf("every = %v", got)
 	}
-	if !strings.Contains(out.String(), "updated every 1h") {
+	if !strings.Contains(out.String(), "updated every hour") {
 		t.Errorf("output: %s", out.String())
 	}
 	// No S3 interval in the answer (no S3 destination, or an older daemon):
@@ -250,7 +250,7 @@ func TestSnapshotSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("with an S3 destination:\n%s", out.String())
-	if want := "The copy of \"shop\" is updated every 5m.\nA snapshot is sent to S3 every 1d. The updates in between are not sent, and DBTrail's machine keeps only the newest of them. Change it on the Snapshots page.\n"; out.String() != want {
+	if want := "The copy of \"shop\" is updated every 5 minutes.\nA snapshot is sent to S3 every day. The updates in between are not sent, and DBTrail's machine keeps only the newest of them. Change it on the Snapshots page.\n"; out.String() != want {
 		t.Errorf("output = %q, want %q", out.String(), want)
 	}
 	d.on("PUT /api/servers/id1/backup-schedule", 200, map[string]any{})

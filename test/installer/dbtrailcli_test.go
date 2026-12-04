@@ -60,6 +60,12 @@ func (r cliRun) field(name string) string {
 // runs `via` (the script itself when empty) from another folder.
 func runCLI(t *testing.T, stdin string, prep func(stack string) (via string), env []string, args ...string) cliRun {
 	t.Helper()
+	return runCLIIn(t, nil, stdin, prep, env, args...)
+}
+
+// runCLIIn is runCLI from the folder in(stack) names; nil is another folder.
+func runCLIIn(t *testing.T, in func(stack string) string, stdin string, prep func(stack string) (via string), env []string, args ...string) cliRun {
+	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -95,6 +101,9 @@ func runCLI(t *testing.T, stdin string, prep func(stack string) (via string), en
 	log := filepath.Join(tmp, "docker.log")
 	cmd := exec.Command(via, args...)
 	cmd.Dir = filepath.Join(tmp, "elsewhere")
+	if in != nil {
+		cmd.Dir = in(stack)
+	}
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Env = append([]string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + tmp, "STUB_LOG=" + log}, env...)
 	out, err := cmd.CombinedOutput()
@@ -119,7 +128,7 @@ func TestDbtrailCLI_runsTheCommandInTheContainer(t *testing.T) {
 	}
 	// Not a terminal here, so no terminal is asked of Docker (-T). Every
 	// word arrives as one word, the one with a space included.
-	want := []string{"compose", "exec", "-T", "-e", "DBTRAIL_PROG=" + r.stack + "/dbtrail", "bintrail", "bintrail-console", "server", "add", "-h", "db1", "--name", "my shop", "-u", "dbtrail", "--password-stdin"}
+	want := []string{"compose", "exec", "-T", "-e", "DBTRAIL_PROG=" + r.stack + "/dbtrail", "-e", "DBTRAIL_PROG_HERE=", "bintrail", "bintrail-console", "server", "add", "-h", "db1", "--name", "my shop", "-u", "dbtrail", "--password-stdin"}
 	if !sameArgs(r.args(), want) {
 		t.Errorf("docker was asked\n %q\nwant\n %q", r.args(), want)
 	}
@@ -149,7 +158,7 @@ func TestDbtrailCLI_sendsTheOptionFileOnStandardInput(t *testing.T) {
 			if r.code != 0 {
 				t.Fatalf("exit %d: %s", r.code, r.out)
 			}
-			want := []string{"compose", "exec", "-T", "-e", "DBTRAIL_PROG=" + r.stack + "/dbtrail", "bintrail", "bintrail-console", "server", "add", "--defaults-file=-", "--name", "shop"}
+			want := []string{"compose", "exec", "-T", "-e", "DBTRAIL_PROG=" + r.stack + "/dbtrail", "-e", "DBTRAIL_PROG_HERE=", "bintrail", "bintrail-console", "server", "add", "--defaults-file=-", "--name", "shop"}
 			if !sameArgs(r.args(), want) {
 				t.Errorf("docker was asked\n %q\nwant\n %q", r.args(), want)
 			}
@@ -213,7 +222,7 @@ func TestDbtrailCLI_anOptionFileAlreadyOnStandardInputIsLeftAlone(t *testing.T) 
 		{"server", "add", "--defaults-file=-"},
 	} {
 		r := runCLI(t, "[client]\nuser=u\n", nil, nil, args...)
-		want := []string{"compose", "exec", "-T", "-e", "DBTRAIL_PROG=" + r.stack + "/dbtrail", "bintrail", "bintrail-console", "server", "add", "--defaults-file=-"}
+		want := []string{"compose", "exec", "-T", "-e", "DBTRAIL_PROG=" + r.stack + "/dbtrail", "-e", "DBTRAIL_PROG_HERE=", "bintrail", "bintrail-console", "server", "add", "--defaults-file=-"}
 		if r.code != 0 || !sameArgs(r.args(), want) || r.field("stdin") != "[client]\nuser=u" {
 			t.Errorf("%q: exit %d, asked %q, stdin %q", args, r.code, r.args(), r.field("stdin"))
 		}
@@ -646,5 +655,123 @@ func TestInstaller_aReRunReplacesTheDbtrailCommand(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(r.dir, "dbtrail"))
 	if strings.Contains(string(got), "echo old") {
 		t.Errorf("the old command was kept:\n%s", r.out)
+	}
+}
+
+// Run from its own folder, as the guide types it (./dbtrail ...), the program
+// is told ./dbtrail (DBTRAIL_PROG_HERE), so the commands it suggests read as
+// the guide's do; DBTRAIL_PROG keeps the path for images older than that.
+// Anywhere else, or with a name the program would not take, it is not.
+func TestDbtrailCLI_saysDotSlashInItsOwnFolder(t *testing.T) {
+	env := func(r cliRun, name string) string {
+		args := r.args()
+		for i, a := range args {
+			if v, ok := strings.CutPrefix(a, name+"="); ok && i > 0 && args[i-1] == "-e" {
+				return v
+			}
+		}
+		return "(not sent)"
+	}
+	inStack := func(stack string) string { return stack }
+	for _, tc := range []struct {
+		name       string
+		in         func(stack string) string
+		prep       func(t *testing.T, stack string) string
+		here, prog string // prog "" = the file's path
+	}{
+		{name: "./dbtrail in its folder", in: inStack, prep: func(*testing.T, string) string { return "./dbtrail" }, here: "./dbtrail"},
+		{name: "its path, from its folder", in: inStack, here: "./dbtrail"},
+		{name: "another folder", here: ""},
+		{name: "a folder inside its folder", in: func(stack string) string {
+			d := filepath.Join(stack, "sub")
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}, prep: func(*testing.T, string) string { return "../dbtrail" }, here: ""},
+		{name: "its folder, reached through a link", in: func(stack string) string {
+			l := filepath.Join(filepath.Dir(stack), "via-link")
+			if err := os.Symlink(stack, l); err != nil {
+				t.Fatal(err)
+			}
+			return l
+		}, prep: func(*testing.T, string) string { return "./dbtrail" }, here: "./dbtrail", prog: "link"},
+		{name: "linked into the PATH: the word wins", in: inStack, prep: func(t *testing.T, stack string) string {
+			if err := os.Symlink(filepath.Join("..", "my stack", "dbtrail"), filepath.Join(filepath.Dir(stack), "bin", "dbtrail")); err != nil {
+				t.Fatal(err)
+			}
+			return "./dbtrail"
+		}, here: "", prog: "dbtrail"},
+		{name: "a file name the program would not take", in: inStack, prep: func(t *testing.T, stack string) string {
+			if err := os.Rename(filepath.Join(stack, "dbtrail"), filepath.Join(stack, "DBTrail.sh")); err != nil {
+				t.Fatal(err)
+			}
+			return "./DBTrail.sh"
+		}, here: "", prog: "/DBTrail.sh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var prep func(string) string
+			if tc.prep != nil {
+				prep = func(stack string) string { return tc.prep(t, stack) }
+			}
+			r := runCLIIn(t, tc.in, "", prep, nil, "server", "list")
+			if r.code != 0 {
+				t.Fatalf("exit %d: %s", r.code, r.out)
+			}
+			if got := env(r, "DBTRAIL_PROG_HERE"); got != tc.here {
+				t.Errorf("DBTRAIL_PROG_HERE = %q, want %q", got, tc.here)
+			}
+			wantProg := r.stack + "/dbtrail"
+			switch {
+			case tc.prog == "dbtrail":
+				wantProg = "dbtrail"
+			case tc.prog == "link":
+				wantProg = filepath.Join(filepath.Dir(r.stack), "via-link", "dbtrail")
+			case tc.prog != "":
+				wantProg = r.stack + tc.prog
+			}
+			if got := env(r, "DBTRAIL_PROG"); got != wantProg {
+				t.Errorf("DBTRAIL_PROG = %q, want %q", got, wantProg)
+			}
+		})
+	}
+
+	// A folder name the program would not take as one word is told the word
+	// dbtrail, which may not run; ./dbtrail does, from inside it.
+	body, err := os.ReadFile(filepath.Join("..", "..", "dbtrail.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var odd string
+	r := runCLIIn(t, func(string) string { return odd }, "", func(stack string) string {
+		odd = filepath.Join(filepath.Dir(stack), "it's")
+		if err := os.Mkdir(odd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(odd, "docker-compose.yml"), []byte("services: {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(odd, "dbtrail"), body, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return "./dbtrail"
+	}, nil, "server", "list")
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.out)
+	}
+	if got := env(r, "DBTRAIL_PROG_HERE"); got != "./dbtrail" {
+		t.Errorf("in a folder named it's: DBTRAIL_PROG_HERE = %q, want ./dbtrail", got)
+	}
+}
+
+// What dbtrail.sh says itself names the same command: ./dbtrail in its folder.
+func TestDbtrailCLI_itsOwnMessagesSayDotSlashInItsOwnFolder(t *testing.T) {
+	r := runConnect(t, []string{"mysql"}, []string{"RUN_IN_STACK=1", "STUB_PORT=127.0.0.1:3309", "STUB_FILE=[client]\n# nothing\n"}, "port", "connect", "shop")
+	if r.code != 1 || !strings.Contains(r.out, "See: ./dbtrail port status") {
+		t.Errorf("exit %d, output:\n%s", r.code, r.out)
+	}
+	r = runConnect(t, []string{"mysql"}, []string{"STUB_PORT=127.0.0.1:3309", "STUB_FILE=[client]\n# nothing\n"}, "port", "connect", "shop")
+	if r.code != 1 || !strings.Contains(r.out, "/my\\ stack/dbtrail port status") && !strings.Contains(r.out, "/my stack/dbtrail port status") {
+		t.Errorf("from another folder: exit %d, output:\n%s", r.code, r.out)
 	}
 }

@@ -268,15 +268,9 @@ func (n *watchNotifier) CaptureStopped(server, entryID string, r captureReading,
 	return true
 }
 
-// humanDown words an outage for a person: "10 minutes", or "6h10m" past an
-// hour. down_for in the details keeps Go's format for machines.
+// humanDown words an outage for a person, to the minute: "10 minutes", "6
+// hours and 10 minutes". down_for in the details keeps Go's format for
+// machines.
 func humanDown(d time.Duration) string {
-	m := int(d.Round(time.Minute) / time.Minute)
-	if m < 60 {
-		if m == 1 {
-			return "1 minute"
-		}
-		return fmt.Sprintf("%d minutes", m)
-	}
-	return fmt.Sprintf("%dh%02dm", m/60, m%60)
+	return spanWords(d.Round(time.Minute))
 }

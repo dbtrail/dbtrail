@@ -89,10 +89,10 @@ or in the **Full reads DBTrail starts on its own, only between** box of the sche
 `dbtrail snapshot status shop` and the Snapshots page say it while a full read waits:
 
 ```
-Updates: every 5m, from the recorded changes.
+Updates: every 5 minutes, from the recorded changes.
   Full reads DBTrail starts on its own: only between 02:00 and 05:00 UTC.
-  Next update: 2026-12-02T15:10:00Z (in 3m), from the recorded changes.
-  A full read is waiting for 02:00 UTC (in 10h). DBTrail starts full reads on its own only between 02:00 and 05:00 UTC. It is needed because an update from the recorded changes would take longer than a full read.
+  Next update: 2026-12-02T15:10:00Z (in 3 minutes), from the recorded changes.
+  A full read is waiting for 02:00 UTC (in 10 hours). DBTrail starts full reads on its own only between 02:00 and 05:00 UTC. It is needed because an update from the recorded changes would take longer than a full read.
 ```
 
 ## A quiet server whose source cannot be asked
