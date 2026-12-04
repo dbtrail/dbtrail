@@ -248,11 +248,8 @@ func changeEndToEnd(t *testing.T, flavor, dsn string, clients bool) {
 	// And on the copy: a snapshot of the table taken before the row was
 	// written (empty), and the copy answers with the captured row over it.
 	baseDir := t.TempDir()
-	writeOrderSnapshot(t, baseDir, schema, []orderTable{{name: "items",
-		ddl:    "CREATE TABLE `items` (\n  `id` int NOT NULL,\n  `qty` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n",
-		footer: true}})
-	// Through the API, as the Snapshots page sets it: the server's copy is
-	// worked out again from it.
+	// Through the API, as the Snapshots page sets it (an empty folder: it
+	// will not adopt one that holds snapshots), then the snapshot in it.
 	req, err := http.NewRequest(http.MethodPatch, r.consoleURL+"/api/servers/"+shop.ID, strings.NewReader(`{"baseline_dir":`+strconv.Quote(baseDir)+`}`))
 	if err != nil {
 		t.Fatal(err)
@@ -268,6 +265,9 @@ func changeEndToEnd(t *testing.T, flavor, dsn string, clients bool) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("setting the snapshot folder: %d %s", resp.StatusCode, body)
 	}
+	writeOrderSnapshot(t, baseDir, schema, []orderTable{{name: "items",
+		ddl:    "CREATE TABLE `items` (\n  `id` int NOT NULL,\n  `qty` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n",
+		footer: true}})
 	onCopy, err := sql.Open("mysql", fmt.Sprintf("shop@copy:tok@tcp(%s)/%s?timeout=5s", r.addr, schema))
 	if err != nil {
 		t.Fatal(err)
