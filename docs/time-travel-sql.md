@@ -3082,8 +3082,31 @@ What this is and is not:
   port's certificate (see "TLS on the port": `bintrail-console port cert` and
   `--ssl-mode=VERIFY_CA`): without that check, whoever sits in the middle
   could read the console's password. Without TLS it gets the same error 1045
-  as a wrong password (the router's log says it was refused for not using TLS),
-  so the answer does not tell the console's username apart.
+  as a wrong password (the router's log says it came without TLS).
+  **No username is told apart from another by the way the port answers it**:
+  with `--console-url` set, the login method depends on the connection, not on
+  the username. Without TLS every username, the console's included, gets the
+  port's own method (`mysql_native_password` unless set otherwise). Over TLS
+  every username gets `caching_sha2_password`, with the password sent whole
+  over the encrypted connection; the router checks it against that
+  username's passwords every time (no cache, so a login password replaced in
+  the web interface is the one the next login needs). A wrong password, an
+  empty one, a username that is nothing, a server's name, an application
+  login, the monitor login and the console's login get the same packets and
+  the same error 1045 (`using password: NO` for an empty password, as MySQL
+  says it). A failed login over TLS is answered no sooner than 300 ms after
+  its password arrives, whoever it names, which is about what the console's
+  own check takes. When the web interface does not answer, answers its own
+  limit or an error, the client gets that same 1045 and the router's log
+  says why. **What this changes for other logins:** application logins,
+  the monitor login and the port's password over TLS now log in with
+  `caching_sha2_password` instead of `mysql_native_password`, so a client
+  that cannot speak it over TLS (the Node.js `mysql` package, say) has to
+  connect without TLS, as it did, or use a driver that speaks it. A wrong
+  password over TLS counts toward the address's limit below, whatever the
+  username, and once the address used it up every username gets the same
+  "too many failed logins from this address" from it; a right password is
+  never refused for it, except the console's login's.
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
   mysql-connector-python and the Go driver. The connection is bound to no
   server and answers replication statements only (in this version it runs
@@ -3104,9 +3127,9 @@ What this is and is not:
   listened on the port and no login opened it, the access token included.
   With `--console-url` set, the router listens while the port is off too, and
   takes the web console's login alone, over TLS, for replication statements
-  alone. Every other username goes down the same path and gets the same
-  error 1045 as a wrong password, after about the same time, so the console's
-  username cannot be found by trying names. Without
+  alone. Every other username gets the same error 1045 as a wrong password,
+  after about the same time, so the console's username cannot be found by
+  trying names. Without
   `--console-url`, nothing changes: the port is closed while it is off.
 - **`SHOW REPLICA STATUS` on the web console's login.** It answers one row
   per MySQL or MariaDB source DBTrail records, with the columns a replica
