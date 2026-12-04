@@ -44,7 +44,7 @@ func TestIntegrationAdminGreetingProxySQL_3257(t *testing.T) {
 					var out []byte
 					for i := 0; i < 30; i++ {
 						out, err = exec.Command("docker", "run", "--rm", "--network", "host", "mysql:8.0", "mysql", "-h127.0.0.1", "-P6032",
-							"-uradmin", "-pradmin", "--ssl-mode=DISABLED", "-N", "-e", sql).CombinedOutput()
+							"-uadmin", "-padmin", "--ssl-mode=DISABLED", "-N", "-e", sql).CombinedOutput()
 						if err == nil {
 							return string(out)
 						}
