@@ -107,10 +107,9 @@ func pgSaysItsOwnSteps(t *testing.T, cli bool, r run) {
 			"\n       "+r.dir+"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>\n",
 			"may send to your PostgreSQL, read-only",
 			"then prints the port connect line to use",
-			"It prints a password once, for other machines:",
+			"It prints a password once, for other machines.",
 			"\n       "+r.dir+"/dbtrail snapshot run <name>\n",
-			"(other machines: "+r.dir+"/dbtrail port status)",
-			"\n       "+r.dir+"/dbtrail port connect <name>\n",
+			"Then run heavy reports: "+r.dir+"/dbtrail port connect <name> (psql; other machines: "+r.dir+"/dbtrail port status).",
 			"Browser: ",
 		)
 	} else {
