@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 // subLogin binds every connection to an executor that records what it ran
@@ -163,6 +164,49 @@ func TestSubscriptionParseKeepsNothing(t *testing.T) {
 	r := pc.ExecPrepared(ctx, "sub", nil, nil, nil).Read()
 	if !errors.As(r.Err, &pe) || pe.Code != "26000" {
 		t.Fatalf("the refused statement was kept: %v", r.Err)
+	}
+}
+
+// After the refused Parse, the client's Bind, Describe and Execute are
+// discarded up to its Sync, as after any error of the extended protocol:
+// the client sees one error, not one a message.
+func TestSubscriptionParseRefusalSkipsToSync(t *testing.T) {
+	conn := dialSub(t, &subLogin{}, pgx.QueryExecModeSimpleProtocol)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pc := conn.PgConn()
+	fe := pc.Frontend()
+	fe.Send(&pgproto3.Parse{Query: "CREATE SUBSCRIPTION s CONNECTION $1 PUBLICATION p"})
+	fe.Send(&pgproto3.Bind{Parameters: [][]byte{[]byte("password=MARCA3324")}})
+	fe.Send(&pgproto3.Describe{ObjectType: 'P'})
+	fe.Send(&pgproto3.Execute{})
+	fe.Send(&pgproto3.Sync{})
+	if err := fe.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := ctx.Deadline(); ok {
+		_ = pc.Conn().SetReadDeadline(d)
+	}
+	var got []string
+	for {
+		m, err := fe.Receive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch m := m.(type) {
+		case *pgproto3.ErrorResponse:
+			got = append(got, "error "+m.Code)
+		case *pgproto3.ReadyForQuery:
+			got = append(got, "ready "+string(m.TxStatus))
+		default:
+			got = append(got, fmt.Sprintf("%T", m))
+		}
+		if _, ok := m.(*pgproto3.ReadyForQuery); ok {
+			break
+		}
+	}
+	if strings.Join(got, ", ") != "error 42501, ready I" {
+		t.Fatalf("the client was sent %v, want one 42501 and ReadyForQuery", got)
 	}
 }
 

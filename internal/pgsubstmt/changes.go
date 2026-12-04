@@ -27,9 +27,9 @@ const maxNesting = 3
 // with or without UESCAPE, N'...', $tag$...$tag$), and the value read again
 // by the same rule (to maxNesting): PostgreSQL runs the text of a string
 // in a DO block's EXECUTE. The text is read with standard_conforming_strings
-// on and off, and once more with every quote read as a blank, so a value's
-// words count however its quotes pair up. A string, name or dollar quote
-// that never closes is read to the end of the text.
+// on and off: the port keeps it on, and the other reading costs little. A
+// string, name or dollar quote that never closes is read to the end of the
+// text.
 //
 // So the text of an application's value that holds the words ("remember to
 // drop subscription x") is refused too, with an error that says why.
@@ -47,7 +47,7 @@ func Changes(text string) bool {
 }
 
 // readings are the ways changes reads a text.
-var readings = []lexOptions{{}, {backslashQuotes: true}, {bare: true}, {bare: true, backslashQuotes: true}}
+var readings = []lexOptions{{}, {backslashQuotes: true}}
 
 func changes(text string, depth int) bool {
 	for _, opt := range readings {

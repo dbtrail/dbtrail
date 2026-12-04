@@ -64,7 +64,6 @@ func TestChanges(t *testing.T) {
 		"SELECT $tag$DROP SUBSCRIPTION s$tag$",
 		"SELECT $a$ $$ DROP SUBSCRIPTION s $$ $a$",
 		"DO $$BEGIN EXECUTE 'CREATE SUBSCRIPTION s CONNECTION ''host=h'' PUBLICATION p WITH (connect = false)'; END$$",
-		"SELECT 'drop' 'subscription'",
 		"SELECT 'DROP SUB'\n'SCRIPTION s'",
 		"SELECT 'DROP SUB' -- the rest\n  'SCRIPTION s'",
 		`SELECT E'DROP \x53UBSCRIPTION s'`,
@@ -72,8 +71,11 @@ func TestChanges(t *testing.T) {
 		// a value inside a value
 		"SELECT 'SELECT ''DROP SUBSCRIPTION s'''",
 		"SELECT $$ SELECT 'DROP SUBSCRIPTION s' $$",
-		// standard_conforming_strings off: a backslash escapes the quote
+		// standard_conforming_strings off: a backslash escapes the quote, so
+		// what the other reading takes for a comment is the statement
 		`SELECT 'a\' DROP SUBSCRIPTION s --'`,
+		`SELECT '\' /* ' DROP SUBSCRIPTION s -- */`,
+		"SELECT '\\' -- '\nDROP SUBSCRIPTION s",
 		// text that never closes: what follows is read too
 		"SELECT 'DROP SUBSCRIPTION s",
 		"SELECT $$DROP SUBSCRIPTION s",
@@ -115,6 +117,10 @@ func TestChanges(t *testing.T) {
 		"SELECT 1 /* DROP SUBSCRIPTION s",
 		// PostgreSQL folds only A to Z: a long s is not an s
 		"DROP ſubscription s",
+		// two strings on one line are two values (and a syntax error), not
+		// one: never the statement
+		"SELECT 'drop' 'subscription'",
+		`SELECT 'drop' "subscription"`,
 		// a bit string holds no text
 		"SELECT X'44524f50'",
 	}

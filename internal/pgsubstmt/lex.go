@@ -50,9 +50,6 @@ type lexOptions struct {
 	// backslashQuotes reads a backslash in a plain '...' string as an
 	// escape, as standard_conforming_strings off does.
 	backslashQuotes bool
-	// bare reads every quote character (' " $) as a blank, so the words in
-	// a quoted value count however its quotes pair up.
-	bare bool
 }
 
 // lexResult is a text's tokens.
@@ -334,10 +331,6 @@ func lex(q string, opt lexOptions) lexResult {
 	n := len(q)
 	for i := 0; i < n; {
 		c := q[i]
-		if opt.bare && (c == '\'' || c == '"' || c == '$') {
-			i++
-			continue
-		}
 		switch {
 		case isSpace(c):
 			i++
