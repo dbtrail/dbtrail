@@ -3086,10 +3086,10 @@ What this is and is not:
   so the answer does not tell the console's username apart.
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
   mysql-connector-python and the Go driver. The connection is bound to no
-  server and answers replication statements only (in this version it runs
-  `SHOW REPLICA STATUS`, `START REPLICA` and `STOP REPLICA`, below; `CHANGE
-  REPLICATION SOURCE TO` and `RESET REPLICA` answer error 1235: running them
-  comes next); anything else gets 1227.
+  server and answers replication statements only (`CHANGE REPLICATION
+  SOURCE TO`, `CHANGE REPLICATION FILTER`, `SHOW REPLICA STATUS`, `START
+  REPLICA` and `STOP REPLICA`, below; `RESET REPLICA` answers error 1235);
+  anything else gets 1227.
   Five failed logins from one address within
   a minute block that address for the rest of the minute, on top of the web
   interface's own limit; past 30 failures from every address together, each
@@ -3207,6 +3207,77 @@ What this is and is not:
   Two admin connections on one router starting or stopping the same channel
   take turns. Each source's `START` waits up to two minutes for its checks;
   past that the error says the start may still be happening.
+- **`CHANGE REPLICATION SOURCE TO` on the web console's login** (`CHANGE
+  MASTER TO`, and MariaDB's `CHANGE MASTER 'name' TO`). A channel is a
+  server's name. On a channel that does not exist it adds a server the way
+  `server add` and the Connect screen do: the same startup checks, run
+  before anything is saved, and the server is saved with its capture
+  **stopped**, as MySQL keeps a new channel until `START REPLICA`. It needs
+  `SOURCE_HOST`, `SOURCE_USER` and `SOURCE_PASSWORD` (`SOURCE_PORT` is 3306
+  when left out); without a channel name the server is named after its
+  address. On a channel that exists it changes what the statement names and
+  keeps the rest, as MySQL does. With no channel it edits the one MySQL or
+  MariaDB source, adds one when there is none, and with several answers
+  3079 (`Multiple channels exist on the replica. ...`), as MySQL does.
+  Channels compare ignoring case, as on MySQL, and are kept in lower case; a
+  name with a space at either end or longer than 64 characters gets 3076.
+  What each option does:
+  - used: `SOURCE_HOST`, `SOURCE_PORT`, `SOURCE_USER`, `SOURCE_PASSWORD`;
+    the TLS to the source from `SOURCE_SSL` (1: `required`, 0: `preferred`),
+    `SOURCE_SSL_CA` (`verify-ca`), `SOURCE_SSL_VERIFY_SERVER_CERT = 1`
+    (`verify-identity`), `SOURCE_SSL_CERT` and `SOURCE_SSL_KEY`. The files
+    are paths on the machine the web interface runs on. An option the
+    statement leaves out keeps what the server had, as MySQL keeps it.
+  - ignored, with one warning each in `SHOW WARNINGS`: `SOURCE_CONNECT_RETRY`,
+    `SOURCE_RETRY_COUNT`, `SOURCE_HEARTBEAT_PERIOD`, `SOURCE_DELAY`, the
+    compression options, `GET_SOURCE_PUBLIC_KEY`, `PRIVILEGE_CHECKS_USER`,
+    `REQUIRE_ROW_FORMAT`, `REQUIRE_TABLE_PRIMARY_KEY_CHECK`,
+    `ASSIGN_GTIDS_TO_ANONYMOUS_TRANSACTIONS`, `IGNORE_SERVER_IDS`,
+    `SOURCE_AUTO_POSITION = 0`, and MariaDB's `MASTER_USE_GTID = no`,
+    `DO_DOMAIN_IDS` and `IGNORE_DOMAIN_IDS`.
+  - refused with error 1235, because ignoring them would leave you with
+    less than you asked for: `SOURCE_SSL_CAPATH`, `SOURCE_SSL_CRL`,
+    `SOURCE_SSL_CRLPATH`, `SOURCE_SSL_CIPHER`, `SOURCE_TLS_VERSION`,
+    `SOURCE_TLS_CIPHERSUITES`, `SOURCE_PUBLIC_KEY_PATH`, `SOURCE_BIND`,
+    `NETWORK_NAMESPACE`, `SOURCE_CONNECTION_AUTO_FAILOVER = 1` and MariaDB's
+    `MASTER_DEMOTE_TO_SLAVE = 1`. Given the empty value (`''`, `0`), which
+    asks for nothing, they are taken without a word.
+  - a starting point is refused with error 1235: `SOURCE_LOG_FILE`,
+    `SOURCE_LOG_POS`, `RELAY_LOG_FILE`, `RELAY_LOG_POS`, `GTID_ONLY = 1` and
+    MariaDB's `MASTER_USE_GTID = slave_pos | current_pos`. DBTrail starts
+    copying at the moment `START REPLICA` starts its capture, as when a
+    server is added in the web console.
+  - `SOURCE_AUTO_POSITION = 1`: DBTrail follows GTIDs whenever the source has
+    them, and binary log positions when it does not. On a source already
+    captured by position it is error 1777, as MySQL answers without GTIDs;
+    otherwise a note says which one is read when capture starts.
+
+  The answers MySQL gives (measured on MySQL 8.0.46 and 8.4.13 and MariaDB
+  11.4.14): an option given twice keeps its last value; `MASTER_` and
+  `SOURCE_` names mixed in one statement are error 1064, as on MySQL 8.4
+  (8.0 takes them); an empty host or user is 1210 (`Incorrect arguments to
+  SOURCE_HOST`). DBTrail also refuses with 1210 a port that is not a whole
+  number from 1 to 65535 and a host or user with a space at either end,
+  which MySQL takes. A channel whose capture runs (also while it is
+  stalled, has lost its position, or failed and is retrying, since it would
+  carry on with the old settings) refuses a change of what it connects
+  with: error 3021 (`This operation cannot be performed with a running
+  replica io thread; run STOP REPLICA IO_THREAD FOR CHANNEL 'x' first.`), or
+  MariaDB's 1198 for its syntax. A statement with only ignored options is
+  taken on a running channel too. A source that fails the startup checks is
+  not added: error 1593 names the first failed check and its fix, `SHOW
+  WARNINGS` lists each, and nothing is saved. The source's password is never
+  in the router's log, an error, a warning or `SHOW REPLICA STATUS`.
+
+  The first source added turns the MySQL port on, as it does from the web
+  console. Its password is not sent over this connection: a warning says the
+  port was turned on, and `sudo dbtrail port new-password` (`./dbtrail port
+  new-password` with Docker) makes the one to use.
+  `CHANGE REPLICATION FILTER` is taken with one warning per filter: DBTrail
+  filters nothing this way (to record some schemas only, set **Schemas** on
+  the server's page or `server edit --schemas`). `RESET REPLICA ALL` is error
+  1235: remove a source in the web console or with `server remove`, which
+  asks first; `RESET REPLICA` too.
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects

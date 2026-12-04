@@ -894,6 +894,14 @@ Behind `server edit` is `PATCH /api/servers/{id}`: only the fields in the body
 change. `PUT` on the same address replaces the server, which is what the edit
 form needs and not what a script wants.
 
+A change of a server's source (its address, login or TLS), and the removal
+of a server, are refused (409) while its capture is live: running or
+starting, and also stalled, with a lost position, or failed and about to
+retry, since the stream goes on with the settings it started with. Before,
+those last three let the change through, and capture kept the old source
+until it was stopped and started (#3257). Stop it first; `server edit` does
+that for you. A capture that failed and gave up does not block them.
+
 **How a command is let in.** Once its port is open, DBTrail writes
 `console-cli.json` beside its login file (`~/.config/bintrail/`, or
 `/var/lib/bintrail/` in the Docker image and the Linux packages): its address
