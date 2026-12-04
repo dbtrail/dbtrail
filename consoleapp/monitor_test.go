@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -218,6 +219,10 @@ func TestMonitorJobSnapshot_stalledDerivation(t *testing.T) {
 	if !strings.Contains(st.LastError, "no progress") {
 		t.Errorf("LastError = %q, want a no-progress explanation", st.LastError)
 	}
+	// In words, as the web interface shows it to a person: not 6m0s.
+	if !regexp.MustCompile(`^no progress for 6 minutes( and \d+ seconds?)?: `).MatchString(st.LastError) {
+		t.Errorf("LastError = %q, want how long in words", st.LastError)
+	}
 	job.mu.Lock()
 	if job.state != "running" {
 		t.Errorf("stored state mutated to %q — derivation must be read-only", job.state)
@@ -360,6 +365,9 @@ func TestMonitorRun_circuitBreakerGivesUp(t *testing.T) {
 	}
 	if !strings.Contains(st.LastError, "gave up") {
 		t.Errorf("LastError = %q, want a gave-up explanation", st.LastError)
+	}
+	if !regexp.MustCompile(`gave up after \d+ (seconds?|minutes?|hours?)( and \d+ minutes?)? of crash-looping`).MatchString(st.LastError) {
+		t.Errorf("LastError = %q, want how long in words", st.LastError)
 	}
 	if st.Retrying {
 		t.Errorf("a failure the supervisor gave up on reports retrying: %+v", st)
