@@ -225,7 +225,23 @@ func (l *captureLock) heartbeat() {
 	// Cancelling this is the only thing that interrupts a question: on the
 	// way out, never while the lock is still wanted.
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var pending chan error // nil while no question is in flight
+	defer func() {
+		cancel()
+		// done closes only once the question cut here has returned: Release
+		// closes the connection after done, and database/sql does not make
+		// that safe while a query may still start on it. Conn.QueryContext
+		// checks that the Conn is open BEFORE it takes the lock Close waits
+		// for, so a Close that lands between the two leaves the query on a
+		// nil connection and the process panics (#3509). This waits no
+		// longer than before: Conn.Close already waited for a query that
+		// held the connection, and a cut question ends without the index,
+		// because the driver cancels by closing its socket. The cancel above
+		// must stay before this wait, or a stop waits for the index.
+		if pending != nil {
+			<-pending
+		}
+	}()
 
 	lose := func(err error) {
 		slog.Error("this process lost its capture lock: it stops writing to this index and waits to take the lock back",
@@ -238,7 +254,6 @@ func (l *captureLock) heartbeat() {
 	limit := time.NewTimer(time.Until(confirmed.Add(captureLockUnconfirmedLimit)))
 	defer limit.Stop()
 	var (
-		pending  chan error // nil while no question is in flight
 		sent     time.Time
 		lastWarn time.Time
 	)
@@ -257,7 +272,8 @@ func (l *captureLock) heartbeat() {
 			// over and nothing is cut, so Release can free the lock itself.
 			// One still unanswered cannot be told from a dead connection
 			// without waiting for the index, which a stop must not do: the
-			// deferred cancel cuts it and the connection closes.
+			// deferred cancel cuts it, the connection closes, and the
+			// heartbeat ends once the cut question has returned.
 			select {
 			case <-pending:
 				pending = nil
