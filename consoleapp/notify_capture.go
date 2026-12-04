@@ -2,7 +2,6 @@ package consoleapp
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"runtime/debug"
 	"time"
