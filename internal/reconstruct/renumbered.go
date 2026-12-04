@@ -582,9 +582,14 @@ func checkNumberingFromRead(ctx context.Context, db *sql.DB, anchor *query.Binlo
 			unchecked = note
 		}
 	}
-	if w.bounded() {
+	switch {
+	case w.bounded():
 		err = checkSameServerUntil(ctx, db, m, w.Since, w.Until)
-	} else {
+	case !w.Since.IsZero():
+		// The whole index, from a known snapshot time: capture that left the
+		// mark's server since then and came back refuses too (#3497).
+		err = checkSameServerUntil(ctx, db, m, w.Since, time.Time{})
+	default:
 		err = CheckSameServer(ctx, db, m)
 	}
 	if err != nil {

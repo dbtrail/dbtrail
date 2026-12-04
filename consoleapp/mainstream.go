@@ -100,6 +100,7 @@ func runMainStreamWithWriteDeadlineRetry(ctx context.Context, cfg streamrun.Conf
 func mainStreamRestarts(err error) bool {
 	return errors.Is(err, indexer.ErrWriteDeadline) ||
 		errors.Is(err, parser.ErrResentCutTransaction) ||
+		errors.Is(err, streamrun.ErrSourceServerChanged) ||
 		errors.Is(err, streamrun.ErrResumeCleanupLockWait)
 }
 

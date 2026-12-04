@@ -57,6 +57,11 @@ func TestCheckNumberingForRead_2182(t *testing.T) {
 				if w.bounded() && (w.Since != since || w.Until != until || w.Schema != "s" || w.Table != "t") {
 					t.Errorf("bounded window %+v, want s.t from %s to %s", w, since, until)
 				}
+				// The whole-index form keeps where the read starts: the
+				// server check counts moves from there (#3497).
+				if !w.bounded() && w.Since != since {
+					t.Errorf("whole-index window %+v, want Since %s", w, since)
+				}
 				if len(got) > len(tc.results) {
 					t.Fatalf("check ran %d times, want %d", len(got), len(tc.results))
 				}

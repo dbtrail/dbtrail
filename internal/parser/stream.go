@@ -48,6 +48,9 @@ type StreamParser struct {
 	// onFileOpened, when set, is told the identity of every binlog file the
 	// stream opens (see SetFileOpenedHook). Set before Run starts.
 	onFileOpened func(file, identity string)
+	// onConnection, when set, is asked at every artificial rotate event (see
+	// SetConnectionCheck). Set before Run starts.
+	onConnection func() error
 	// heartbeatPeriod is the replication heartbeat period the stream asked
 	// the source for (see SetHeartbeatPeriod); zero = unknown, and no
 	// EventCaughtUp is ever emitted.
@@ -115,6 +118,17 @@ func (sp *StreamParser) SetSkipCounters(c *SkipCounters) {
 // that runs Run is spawned (the SetFlavor contract). nil disables it.
 func (sp *StreamParser) SetFileOpenedHook(fn func(file, identity string)) {
 	sp.onFileOpened = fn
+}
+
+// SetConnectionCheck registers fn to be asked at every artificial rotate event:
+// the source starts every connection with one, before any other event of that
+// connection, the first connection and each one the replication client opens
+// by itself after a dropped connection alike (#3497). An error from fn ends
+// Run with that error, so nothing that connection sent is emitted. Must be
+// called before the goroutine that runs Run is spawned (the SetFlavor
+// contract). nil disables it.
+func (sp *StreamParser) SetConnectionCheck(fn func() error) {
+	sp.onConnection = fn
 }
 
 // BinlogFileIdentity is the identity of the binlog file whose
@@ -560,6 +574,13 @@ func (sp *StreamParser) Run(ctx context.Context, streamer *replication.BinlogStr
 		case *replication.RotateEvent:
 			currentFile = string(ev.NextLogName)
 			if binlogEv.Header.Flags&replication.LOG_EVENT_ARTIFICIAL_F != 0 {
+				// Every connection starts here, before any of its events
+				// (SetConnectionCheck, #3497).
+				if sp.onConnection != nil {
+					if err := sp.onConnection(); err != nil {
+						return err
+					}
+				}
 				// (Re)connect or file switch. currentGTID is kept: whether the
 				// pending transaction ended is decided at the next transaction
 				// start (beginTxn). A skip in progress ends: after a reconnect

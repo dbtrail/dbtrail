@@ -250,26 +250,44 @@ func (w *ReadWindow) firstBelowMark(ctx context.Context, db *sql.DB, m *EventMar
 // snapshot's time: that time and a record's come from different clocks.
 const moveMargin = 10 * time.Minute
 
-// checkSameServerUntil is CheckSameServer for a read that stops at until:
-// capture reading another server than the mark names refuses only when
-// capture moved to it at or before until. When it moved is when capture
-// recorded it (captureLeftServer), from the snapshot on; no record refuses.
+// checkSameServerUntil is CheckSameServer for a read that stops at until
+// (zero: up to now): capture reading another server than the mark names
+// refuses only when capture moved to it at or before until. When it moved is
+// when capture recorded it (captureLeftServer), from the snapshot on; no
+// record refuses.
+//
+// Capture back on the mark's server refuses too when it left that server
+// between the snapshot and until (#3497): the other server's changes are in
+// the index, numbered apart, and a read by position drops them.
 func checkSameServerUntil(ctx context.Context, db *sql.DB, m *EventMark, since, until time.Time) error {
 	if m == nil || m.ServerUUID == "" {
 		return nil
 	}
 	now, err := captureServerUUID(ctx, db)
-	if err != nil || now == "" || now == m.ServerUUID {
+	if err != nil || now == "" {
 		return err
 	}
 	left, ok, err := captureLeftServer(ctx, db, m.ServerUUID, since.Add(-moveMargin))
 	if err != nil {
 		return err
 	}
-	if ok && left.After(until) {
+	inRead := ok && (until.IsZero() || !left.After(until))
+	if now == m.ServerUUID {
+		if inRead {
+			return leftAndBackErr(left, m)
+		}
+		return nil
+	}
+	if ok && !inRead {
 		return nil
 	}
 	return anotherServerErr(now, m)
+}
+
+func leftAndBackErr(left time.Time, m *EventMark) error {
+	return fmt.Errorf("%w: capture left the server the snapshot was read with (server_uuid %s) at %s and reads it again now; "+
+		"the changes it captured from the other server in between are numbered apart, and a read by binlog position drops them. %s",
+		ErrBinlogRenumbered, m.ServerUUID, left.UTC().Format(time.RFC3339), renumberedRemedy)
 }
 
 // captureLeftServer returns when capture first recorded, at or after from
@@ -345,8 +363,13 @@ func parseUnixSeconds(s string) (time.Time, error) {
 // rotated hours from the archives with the same position filter. Otherwise,
 // and when rotation dropped the oldest partition while the bounded check ran
 // (the floor's hour may be gone from what it scanned), check runs again over
-// the whole index (a zero ReadWindow). bounded reports which form answered.
+// the whole index (a ReadWindow with only Since, the read's start, which the
+// server check needs, #3497). bounded reports which form answered.
 func checkNumberingForRead(ctx context.Context, db *sql.DB, dbName string, opts query.Options, until time.Time, check func(ReadWindow) error) (bool, error) {
+	whole := ReadWindow{}
+	if opts.Since != nil {
+		whole.Since = *opts.Since
+	}
 	before, live, err := liveHoldsRead(ctx, db, dbName, opts)
 	if err != nil {
 		return false, err
@@ -359,7 +382,7 @@ func checkNumberingForRead(ctx context.Context, db *sql.DB, dbName string, opts 
 		}
 	}
 	if !live {
-		return false, check(ReadWindow{})
+		return false, check(whole)
 	}
 	if err := check(ReadWindow{Schema: opts.Schema, Table: opts.Table, Since: *opts.Since, Until: until}); err != nil {
 		return true, err
@@ -369,7 +392,7 @@ func checkNumberingForRead(ctx context.Context, db *sql.DB, dbName string, opts 
 		return false, err
 	}
 	if after != before {
-		return false, check(ReadWindow{})
+		return false, check(whole)
 	}
 	return true, nil
 }

@@ -1800,6 +1800,17 @@ func ReconstructTable(
 		if err := checkSourceReplaced(ctx, db, fetchSince, until); err != nil {
 			return nil, err
 		}
+	} else if !boundedAt {
+		// A full read whose mark names the server capture was reading: capture
+		// leaving that server after the read refuses, even when it is back on
+		// it now (#3497), which the whole-index check above (CheckSameServer,
+		// which compares only now) cannot see. Only records that capture left
+		// the mark's own server count, so a server change capture noticed
+		// late, after a read that already read the new server, does not.
+		// (Under --at the bounded check above asked this up to At.)
+		if err := checkSameServerUntil(ctx, db, ParseEventMark(anchorMeta.EventMark), fetchSince, time.Time{}); err != nil {
+			return nil, err
+		}
 	}
 
 	// ── 3c. Refuse/warn on a stamped capture gap inside the window (#765) ──

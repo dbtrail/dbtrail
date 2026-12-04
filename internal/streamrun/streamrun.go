@@ -2542,6 +2542,10 @@ func drainParser(cancel context.CancelFunc, parseErrCh <-chan error) error {
 // same way again within a minute counts toward a limit; past it the error is
 // returned, so a source that keeps cutting transactions stops loudly instead
 // of spinning.
+//
+// It restarts the same way on ErrSourceServerChanged: a reconnect reached
+// another server (#3497), and the new run is what reads and records which
+// server capture reads now.
 func One(ctx context.Context, cfg Config) error {
 	const maxQuickRestarts = 5
 	quick := 0
@@ -2551,7 +2555,7 @@ func One(ctx context.Context, cfg Config) error {
 			cfg.Hooks.OnRunStart()
 		}
 		err := oneRunFn(ctx, cfg)
-		if err == nil || ctx.Err() != nil || !errors.Is(err, parser.ErrResentCutTransaction) {
+		if err == nil || ctx.Err() != nil || !restartsInProcess(err) {
 			return err
 		}
 		if time.Since(started) > time.Minute {
@@ -2561,8 +2565,11 @@ func One(ctx context.Context, cfg Config) error {
 		if quick > maxQuickRestarts {
 			return fmt.Errorf("gave up after %d quick restarts: %w", maxQuickRestarts, err)
 		}
-		slog.Warn("restarting capture from its last checkpoint so a transaction cut by a disconnect is indexed once",
-			"error", err, "restart", quick)
+		why := "restarting capture from its last checkpoint so a transaction cut by a disconnect is indexed once"
+		if errors.Is(err, ErrSourceServerChanged) {
+			why = "restarting capture from its last checkpoint: its connection reached another server, whose binary log is numbered apart"
+		}
+		slog.Warn(why, "error", err, "restart", quick)
 		// The restart resumes from the checkpoint the pass just left. The
 		// first pass's start instructions must not apply again: --reset would
 		// throw that checkpoint away (skipping the rest of the transaction and
@@ -2576,6 +2583,11 @@ func One(ctx context.Context, cfg Config) error {
 			return err
 		}
 	}
+}
+
+// restartsInProcess reports whether One restarts a run that ended with err.
+func restartsInProcess(err error) bool {
+	return errors.Is(err, parser.ErrResentCutTransaction) || errors.Is(err, ErrSourceServerChanged)
 }
 
 // notRestartableIfUnsaved keeps a cut-transaction error from restarting capture
@@ -3499,6 +3511,13 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// ── 8. Start sync ───────────────────────────────────────────────────────────────
 	// startBinlogSync carries the --ssl-mode preferred plaintext downgrade
 	// (#947), shared with the #2172 file check so the two cannot differ.
+	// Every replication connection, the first and each reconnect the client
+	// makes by itself, says which server it reached (#3497, server_moved.go).
+	// Set here, not with the rest of syncerCfg: the #2172 file probe above
+	// reads the checkpoint's file with a copy of it and is no connection of
+	// this stream.
+	watch := runServerWatch(srcIdentity, cfg.Flavor)
+	syncerCfg.Option = watch.option
 	syncer, streamer, startErr := startBinlogSync(syncerCfg, cfg.SSLMode, startStreamer)
 	defer syncer.Close()
 	if startErr != nil {
@@ -3583,6 +3602,9 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// Every file the stream enters reports its identity; the checkpoint
 	// stores the one of the file it names (#2172).
 	sp.SetFileOpenedHook(state.fileIdents.set)
+	// A connection that reached another server ends the run before any of
+	// its events (#3497).
+	sp.SetConnectionCheck(watch.check)
 	idx := indexer.New(indexDB, cfg.BatchSize)
 
 	// ── 11. DDL auto-snapshot hook — registered BEFORE Run starts so even a
