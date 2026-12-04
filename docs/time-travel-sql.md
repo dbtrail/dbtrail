@@ -3223,7 +3223,12 @@ What this is and is not:
   **stopped**, as MySQL keeps a new channel until `START REPLICA`. It needs
   `SOURCE_HOST`, `SOURCE_USER` and `SOURCE_PASSWORD` (`SOURCE_PORT` is 3306
   when left out); without a channel name the server is named after its
-  address. On a channel that exists it changes what the statement names and
+  address. The statement cannot name databases, so the server records the
+  ones `SOURCE_USER` can read, as `server add` without `--schemas` does
+  ([console.md](console.md)): every one when it has `SELECT` on `*.*`, else
+  the ones it reads now, which a `Note` in `SHOW WARNINGS` lists with the
+  `server edit --schemas` that adds one created later. A user that reads no
+  whole database is refused with 1593 and the `Readable databases` check. On a channel that exists it changes what the statement names and
   keeps the rest, as MySQL does. With no channel it edits the one MySQL or
   MariaDB source, adds one when there is none, and with several answers
   3079 (`Multiple channels exist on the replica. ...`), as MySQL does.

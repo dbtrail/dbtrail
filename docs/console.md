@@ -514,7 +514,7 @@ leave out is asked for.
 | `--password-stdin` | Read the password from the first line of stdin, for scripts |
 | `--defaults-file` | Read host, port, user and password from a MySQL option file. `-` reads it from standard input |
 | `--name` | What to call the server (default: made from its address). SQL clients give it to DBTrail's port: `psql` as the database, `mysql` as the user |
-| `--schemas` | Comma-separated schemas to record (default: every user schema) |
+| `--schemas` | Comma-separated schemas to record (default: the ones DBTrail's user can read; see below) |
 | `--flavor` | `mysql`, `mariadb` or `postgres` (default: asked of the server; a PostgreSQL has to be named) |
 | `-d`, `--database` | PostgreSQL: the database to record |
 | `--publication` | PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it |
@@ -524,6 +524,30 @@ leave out is asked for.
 | `--capture-account` | PostgreSQL: yes, the port may forward read-only with the user DBTrail connects with, only a `SELECT` whose every table is a table of the copy (default: asked on a terminal, no without one) |
 | `--no-capture-account` | PostgreSQL: no, the port does not forward with the user DBTrail connects with |
 | `-v`, `--verbose` | Also print how to turn on each optional improvement |
+
+**Without `--schemas`**, a MySQL or MariaDB is recorded and copied for the
+databases DBTrail's user can read, as the server itself answers it (roles
+active on login, patterns such as `` `sh%` `` and partial revokes included).
+The Connect screen with **Schemas** left empty, the new-server form and
+`CHANGE REPLICATION SOURCE TO` on the MySQL port do the same. Two cases:
+
+- The user has `SELECT` on `*.*`, granted to it directly and taken back
+  nowhere by a partial revoke: every database is recorded, those created
+  later too, as before. The server is saved with no list.
+- Any other user: the databases it can read now are saved as the server's
+  list, and `server add` prints it. A database created later, or granted
+  later, is not recorded until you add it to the list:
+  `dbtrail server edit shop --schemas shop,billing`. It is the same with a
+  pattern grant such as `` `sh%` ``: a new `shop2` is not recorded by itself.
+
+A user that can read no whole database (`SELECT` on single tables only, a
+role that is not active on login, no `SELECT` at all) is refused with the
+`Readable databases` check, and nothing is saved. So is a source whose
+databases cannot be asked: saved with no list, it would record every one. A
+database whose name holds a comma, or a space at either end, cannot be in a
+list; it is left out, and `server add` names it. Servers added before this
+keep what they were saved with, and `server edit --schemas ""` still means
+every database.
 
 `--defaults-file` reads the format of `~/.my.cnf`. It reads `[client]`, then
 `[dbtrail]`, which wins, so one file can hold your own login and DBTrail's:
