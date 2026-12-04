@@ -1140,7 +1140,6 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	cfg := routerPortConfig(st, srv.FlashbackRoutingOn)
 	if st.ConsoleURL != "" {
 		cfg.Admin = newAdminLogin(srv, st.ConsoleURL)
-		cfg.Admin.refreshRegistry = srv.RefreshFollowedFiles
 	}
 	_, statErr := os.Stat(st.ServersFile)
 	fmt.Fprint(os.Stderr, routerStartupLines(routerStartup{

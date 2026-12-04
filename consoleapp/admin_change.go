@@ -30,7 +30,9 @@ import (
 // in DBTrail is readChange's table. The source's password travels in the
 // statement and in the request to the web interface, and nowhere else: not
 // in the router's log, an error, a warning, SHOW REPLICA STATUS or the
-// port's statement table (an admin connection never reaches it).
+// port's statement table (an admin connection never reaches it). The
+// router's own copy of the server list learns an added server at its next
+// reading of the file (every 2 seconds); nothing here reads that copy.
 
 // MySQL's and MariaDB's errors for a CHANGE they will not run (measured on
 // MySQL 8.0.46 and 8.4.13 and MariaDB 11.4.14, 2026-12-04).
@@ -551,9 +553,6 @@ func (a *adminLogin) changeEdit(s *adminSession, st *replicastmt.Statement, plan
 		return nil, gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, fmt.Sprintf(
 			"Fatal error: channel '%s': DBTrail's web interface answered %d%s", sv.Name, status, suffix(plan.scrub(msg))))
 	}
-	if a.refreshRegistry != nil {
-		a.refreshRegistry()
-	}
 	return notes, nil
 }
 
@@ -717,9 +716,6 @@ func (a *adminLogin) changeAdd(s *adminSession, st *replicastmt.Statement, plan 
 	}
 	if res.Port != nil && res.Port.TurnedOn {
 		notes = append(notes, adminNote{"Warning", noteDBTrail, portTurnedOnNote})
-	}
-	if a.refreshRegistry != nil {
-		a.refreshRegistry()
 	}
 	return notes, nil
 }
