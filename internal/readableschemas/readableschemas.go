@@ -116,12 +116,13 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 		}
 	}
 	if global && !revoked {
-		// Asked of the server too: a database nobody has made.
-		everywhere, _, err := readable(ctx, db, newProbeSchema())
+		// Asked of the server too: a database nobody has made. MySQL says
+		// 1049 (unknown database) there, MariaDB 1146 (measured).
+		ok, unknown, err := readable(ctx, db, newProbeSchema())
 		if err != nil {
 			return Result{}, err
 		}
-		if everywhere {
+		if ok || unknown {
 			return Result{All: true, Role: out.Role}, nil
 		}
 	}

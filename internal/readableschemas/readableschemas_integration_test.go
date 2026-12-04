@@ -64,7 +64,7 @@ func findOn(t *testing.T, base string) {
 		for _, u := range users {
 			_, _ = root.Exec("DROP USER IF EXISTS '" + u + "'@'%'")
 		}
-		_, _ = root.Exec(fmt.Sprintf("DROP ROLE IF EXISTS 'rs%d_role'", n))
+		_, _ = root.Exec(fmt.Sprintf("DROP ROLE IF EXISTS 'rs%d_r'", n))
 	})
 	for _, s := range []string{shop, otra, shop2, caps} {
 		mustExec("CREATE DATABASE `" + s + "`")
@@ -137,7 +137,7 @@ func findOn(t *testing.T, base string) {
 	check("capitals kept", find(user("caps", "GRANT SELECT ON `"+caps+"`.* TO {u}")), Result{Schemas: []string{caps}})
 	check("an empty database it reads", find(user("empty", "GRANT SELECT ON `"+empty+"`.* TO {u}")), Result{Schemas: []string{empty}})
 
-	role := fmt.Sprintf("rs%d_role", n)
+	role := fmt.Sprintf("rs%d_r", n)
 	mustExec("CREATE ROLE '" + role + "'")
 	mustExec("GRANT SELECT ON `" + shop + "`.* TO '" + role + "'")
 	def := "SET DEFAULT ROLE '" + role + "' TO {u}"
