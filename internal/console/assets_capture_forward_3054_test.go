@@ -419,7 +419,7 @@ const look = (f) => ({ box: on(f, "forward_capture"), ticked: !!f.elements.forwa
 	}
 	// A server that hides tables or columns sends nothing: its hint does not
 	// say the port sends.
-	if got.HintHides != "This server hides tables or columns, so the port sends nothing to this PostgreSQL, ticked or not: the copy answers alone." {
+	if got.HintHides != "This server hides tables or columns, so the port sends nothing to this PostgreSQL, and the copy answers alone. Unticked, with no separate forwarding user, the port does not serve this server." {
 		t.Errorf("the hint of a server that hides tables reads %q", got.HintHides)
 	}
 	wantLinks := []string{

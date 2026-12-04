@@ -1414,7 +1414,7 @@ listener, its own workers, its own memory.
   once whether the port may forward as the user DBTrail connects with;
   `--forward-user`, or `[dbtrail-forward]` in the option file, names a
   forwarding user of its own instead. The web interface's form has a box for
-  the first, unticked until somebody ticks it, and the user's two fields
+  the first, ticked on a new server, and the user's two fields
   behind **Advanced: use a separate forwarding user**. With the capture account, a `SELECT` whose every table
   is a table of the copy, and that the copy is not known to answer as
   PostgreSQL does, runs on your PostgreSQL, read-only

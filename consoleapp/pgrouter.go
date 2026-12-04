@@ -1365,6 +1365,14 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			}
 			return res, err
 		}
+		// A server with no copy at all: told as it is, with the command that
+		// makes it.
+		noCopyYet := func(err error) error {
+			if why := copySQL.PGNoCopyYet(err); why != "" {
+				return &pgshim.Error{Code: "55000", Message: why}
+			}
+			return err
+		}
 		// The system catalog's statements are answered from the copy's own
 		// tables (#2769), read in UTC and in the port's schema: what the
 		// catalog lists does not depend on the session.
@@ -1376,7 +1384,8 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			return copySQL.PGCopyViewNames(ctx)
+			names, err := copySQL.PGCopyViewNames(ctx)
+			return names, noCopyYet(err)
 		}
 		// Which snapshot the copy reads now, with no worker of the copy:
 		// the catalog a connection keeps is read again when it changes.
@@ -1394,12 +1403,13 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			return pgCopyCatalog(ctx, copySQL, func(ctx context.Context, statement string) (sqlsandbox.Result, error) {
+			tables, err := pgCopyCatalog(ctx, copySQL, func(ctx context.Context, statement string) (sqlsandbox.Result, error) {
 				// Not held to the server's lag limit (#3125): it lists
 				// columns, and the screen cannot send a statement to the
 				// copy, or say why not, without it.
 				return copySQL.Run(console.WithPGCatalogRead(ctx), statement, pgPortSchema, sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, SkipCommonSubplan: true})
 			}, collations)
+			return tables, noCopyYet(err)
 		}
 		return bound, nil
 	}

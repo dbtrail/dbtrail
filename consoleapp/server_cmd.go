@@ -1217,7 +1217,7 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 // its own setting says otherwise, and this command cannot see that setting:
 // the line says so. The database a client names is the server's name. No
 // Engine Routing. noForwardYet: no forwarding user was named and none is
-// about to be asked for (#3020), so until one is set the copy answers alone.
+// about to be asked for (#3020), so until one is set the port does not serve it.
 // saved says whether the password reads back here: port connect then comes
 // first and the psql line is for other machines, as in printNewServerPort.
 func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noForwardYet bool, saved portSaved) {
@@ -1261,7 +1261,7 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 			fmt.Fprintf(out, "\nThe password could not be read back for port connect: %v\n", saved.err)
 		}
 		// A second PostgreSQL server: the port was on already, and this
-		// server still starts with the copy answering alone.
+		// server is not served yet.
 		if noForwardYet {
 			fmt.Fprintf(out, "\n%s\n", pgNoForwardYetLine(name))
 		}

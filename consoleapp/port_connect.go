@@ -443,11 +443,14 @@ func savePortClientFile(c *ctlClient, p *ctlPort) portSaved {
 	return portSaved{ok: true, path: path, keepErr: err}
 }
 
+// processEUID is the user this process runs as; a test says another.
+var processEUID = os.Geteuid
+
 // sudoPrefix is "sudo " when this command runs through sudo: the line it
 // prints then works when pasted. The Docker install's dbtrail command runs
 // it in the container, as DBTrail's own account, and needs none.
 func sudoPrefix() string {
-	if os.Geteuid() == 0 && os.Getenv("SUDO_USER") != "" {
+	if processEUID() == 0 && os.Getenv("SUDO_USER") != "" {
 		return "sudo "
 	}
 	return ""

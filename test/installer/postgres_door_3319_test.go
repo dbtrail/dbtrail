@@ -98,7 +98,6 @@ func pgSaysItsOwnSteps(t *testing.T, cli bool, r run) {
 		"a PostgreSQL login that can create roles",
 		"wal_level = logical",
 		"REPLICA IDENTITY FULL",
-		"psql line",
 		"Then run heavy reports",
 		"Docker volumes",
 		"docker compose down",
@@ -107,13 +106,14 @@ func pgSaysItsOwnSteps(t *testing.T, cli bool, r run) {
 		wants = append(wants,
 			"\n       "+r.dir+"/dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication <publication>\n",
 			"may send to your PostgreSQL, read-only",
-			"Keep the password it prints: it is shown only once.",
+			"then prints the port connect line to use",
+			"It prints a password once, for other machines.",
 			"\n       "+r.dir+"/dbtrail snapshot run <name>\n",
-			"(again: "+r.dir+"/dbtrail port status)",
+			"Then run heavy reports: "+r.dir+"/dbtrail port connect <name> (psql; other machines: "+r.dir+"/dbtrail port status).",
 			"Browser: ",
 		)
 	} else {
-		wants = append(wants, "Open the full form, and pick PostgreSQL", "Leave ticked the box", "Read database now", "PostgreSQL clients", "5  PostgreSQL port:")
+		wants = append(wants, "Open the full form, and pick PostgreSQL", "Leave ticked the box", "Read database now", "PostgreSQL clients", "5  PostgreSQL port:", "psql line")
 	}
 	for _, want := range wants {
 		if !strings.Contains(r.out, want) {

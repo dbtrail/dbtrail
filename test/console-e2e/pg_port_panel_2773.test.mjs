@@ -109,10 +109,10 @@ test("drawn for a PostgreSQL server: on", () => {
   const on = { enabled: true, can_manage: true, password_created_at: "2026-11-15T10:00:00Z" };
   const text = draw({ servers: [pg("shop")], fb: on, reveal: "bfp_secret" });
   for (const want of ['psql "host=dbtrail.example port=5433 dbname=shop user=dbtrail_connect sslmode=require"', "Database", "5433",
-    "the PostgreSQL router's usual number", "bfp_secret", "Nothing is sent to your PostgreSQL for a server until its form (Servers, Edit) lets the port forward", "The user can be anything, except that a server's application login opens that server alone, and the monitor login opens none. The password is what opens the port."]) {
+    "the PostgreSQL router's usual number", "bfp_secret", "Until a server's form (Servers, Edit) lets the port forward, the port does not serve that server", "The user can be anything, except that a server's application login opens that server alone, and the monitor login opens none. The password is what opens the port."]) {
     assert.ok(text.includes(want), "lacks " + JSON.stringify(want) + ":\n" + text);
   }
-  for (const not of ["mysql -h", "3309", "Engine Routing", "forwarding account", "_flashback", "MySQL"]) {
+  for (const not of ["mysql -h", "3309", "Engine Routing", "forwarding account", "_flashback", "MySQL", "every statement"]) {
     assert.ok(!text.includes(not), "says " + JSON.stringify(not) + ":\n" + text);
   }
 });
@@ -168,6 +168,8 @@ test("drawn for a PostgreSQL server: what the port forwards as", () => {
       "For shop, nothing is sent to your PostgreSQL: this server hides tables or columns, which your PostgreSQL would not hide, so the copy answers alone."],
     ["a forwarding user of its own, on a server that hides a column", { ...shop, has_route: true, route_user: "app_ro", hidden: { tables: [], columns: ["shop.users.email"] } },
       "For shop, nothing is sent to your PostgreSQL: this server hides tables or columns, which your PostgreSQL would not hide, so the copy answers alone."],
+    ["nobody said yes, on a server that hides a table", { ...shop, hidden: { tables: ["shop.audit"], columns: [] } },
+      "The PostgreSQL port does not serve shop: a client that connects gets an error that says why. Tick the box about the source user, or set a separate forwarding user. To change it, edit the server (Servers, Edit)."],
     ["ticked, and the source URL cannot be forwarded with", { ...shop, forward_with_capture_account: true, capture_account_refused: "the server's source URL asks for replication: set a separate forwarding user instead, or correct the source" },
       "The PostgreSQL port does not serve shop: the server's source URL asks for replication: set a separate forwarding user instead, or correct the source."],
   ];

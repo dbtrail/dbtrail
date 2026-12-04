@@ -183,12 +183,12 @@ func scheduleDoneLine(name, flavor string, st ctlScheduleState, err error) strin
 	case isForbidden(err):
 		return "Whether it is updated by itself is not shown here: " + sentence(err.Error())
 	case err != nil:
-		return fmt.Sprintf("Whether it is updated by itself could not be read: %s\nSee it:  bintrail-console snapshot status %s", sentence(err.Error()), name)
+		return fmt.Sprintf("Whether it is updated by itself could not be read: %s\nSee it:  %sbintrail-console snapshot status %s", sentence(err.Error()), sudoPrefix(), name)
 	case st.Schedule == nil && st.DefaultOnFirst:
-		return "Whether it is updated by itself is not settled yet. See:  bintrail-console snapshot status " + name
+		return "Whether it is updated by itself is not settled yet. See:  " + sudoPrefix() + "bintrail-console snapshot status " + name
 	case st.Schedule == nil:
-		return fmt.Sprintf("It is not updated by itself. To update it from the recorded changes, with no load on %s:  bintrail-console snapshot schedule %s --every %s",
-			db, name, console.DefaultBackupEvery)
+		return fmt.Sprintf("It is not updated by itself. To update it from the recorded changes, with no load on %s:  %sbintrail-console snapshot schedule %s --every %s",
+			db, sudoPrefix(), name, console.DefaultBackupEvery)
 	}
 	sc := st.Schedule
 	every := strings.TrimSpace(sc.Every)
