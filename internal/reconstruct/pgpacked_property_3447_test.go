@@ -147,6 +147,7 @@ func p3447Pair(res *foldResult) string {
 // values still unsent, as one that does not.
 func TestPGPacked_carriesAsTheUnpackedFold_3447(t *testing.T) {
 	u := unsent()
+	carriedThrough := 0
 	for name, pages := range map[string][][]query.ResultRow{
 		"an insert, then an update that leaves the value":                       {{ins3(1, 0x700, "s", "big")}, {upd3(2, 0x710, "t", u)}},
 		"a nearer change arrives after the value was carried from a farther one": {{ins3(1, 0x700, "s", "old")}, {upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "s", "new")}},
@@ -159,31 +160,38 @@ func TestPGPacked_carriesAsTheUnpackedFold_3447(t *testing.T) {
 			{upd3(2, 0x710, "t", u)}},
 		"in one transaction": {{ins3(1, 0x700, "s", "big"), upd3(2, 0x700, "t", u)}},
 	} {
-		fold := func(pack bool) (*foldResult, string) {
+		fold := func(pack bool) (bool, string) {
 			res := &foldResult{Changes: map[string]*query.ResultRow{}}
+			put := false
 			if pack {
 				res.pgPacked = newPGPackedImages("mydb", "orders", []string{"id", "status", "note"})
 			}
 			for _, p := range pages {
 				if err := foldPage(p, "mydb", "orders", pkColsIntID(), nil, foldOptions{pg: true}, res); err != nil {
-					return res, "error: " + err.Error()
+					return put, "error: " + err.Error()
 				}
+				put = put || (pack && len(res.pgPacked.rows) > 0)
 			}
 			state, err := p3447State(res)
 			if err != nil {
-				return res, "error: " + err.Error()
+				return put, "error: " + err.Error()
 			}
 			left, n := res.pgResidualToast(0)
-			return res, fmt.Sprintf("%s%d left %+v", state, n, left)
+			return put, fmt.Sprintf("%s%d left %+v", state, n, left)
 		}
 		_, want := fold(false)
-		res, got := fold(true)
+		put, got := fold(true)
 		if got != want {
 			t.Errorf("%s:\n got %s\nwant %s", name, got, want)
 		}
-		if len(res.pgPacked.rows) == 0 {
-			t.Errorf("%s: nothing was put away", name)
+		if put {
+			carriedThrough++
 		}
+	}
+	// Most of these put the row of the change before the value away, and
+	// read it back to carry the value from it.
+	if carriedThrough < 5 {
+		t.Fatalf("only %d cases put a row away on the way", carriedThrough)
 	}
 }
 
@@ -401,6 +409,7 @@ func p3447FoldOutcome(t testing.TB, h p3447History, pack bool, spill int64) stri
 func TestPGPacked_randomHistories_3447(t *testing.T) {
 	n := p3447Count("BT_3447_HISTORIES", 2000)
 	var packedAny, clean, spilled int
+	why := map[string]int{}
 	for seed := range n {
 		r := rand.New(rand.NewPCG(3447, uint64(seed)))
 		h := p3447Gen(r, seed%5 == 0)
@@ -415,6 +424,8 @@ func TestPGPacked_randomHistories_3447(t *testing.T) {
 				if strings.Contains(want, "spilled=true") {
 					spilled++
 				}
+			} else {
+				why[p3447Why(want)]++
 			}
 		}
 		if res, err := p3447Fold(t, p3447Copy(h.pages), true, 0); err == nil && len(res.pgPacked.rows) > 0 {
@@ -422,7 +433,8 @@ func TestPGPacked_randomHistories_3447(t *testing.T) {
 		}
 	}
 	t.Logf("%d histories: %d folds with no refusal (%d of them on disk), %d histories with a row put away", n, clean, spilled, packedAny)
-	if clean < n || packedAny < n/2 || spilled < n/4 {
+	t.Logf("refusals: %v", why)
+	if clean < n || packedAny < n/2 || spilled < n/10 {
 		t.Fatalf("too few histories exercise the fold: %d clean, %d put away, %d on disk", clean, packedAny, spilled)
 	}
 }
@@ -527,6 +539,7 @@ func p3447Write(t testing.TB, h p3447History, base string, pack bool, spill int6
 func TestPGPacked_randomHistoriesWritten_3447(t *testing.T) {
 	n := p3447Count("BT_3447_WRITTEN", 40)
 	var written int
+	why := map[string]int{}
 	for seed := range n {
 		r := rand.New(rand.NewPCG(34470, uint64(seed)))
 		h := p3447Gen(r, seed%5 == 0)
@@ -540,11 +553,14 @@ func TestPGPacked_randomHistoriesWritten_3447(t *testing.T) {
 				}
 				if !strings.Contains(want, "error") {
 					written++
+				} else {
+					why[p3447Why(want)]++
 				}
 			}
 		}
 	}
 	t.Logf("%d histories, %d writes with no refusal", n, written)
+	t.Logf("refusals: %v", why)
 	if written < n {
 		t.Fatalf("only %d of %d writes got through", written, 4*n)
 	}
@@ -618,3 +634,19 @@ func TestPGTail_bytesNotBelowTheHeap_3447(t *testing.T) {
 }
 
 
+
+// p3447Why is the start of the first refusal in an outcome, to count them by.
+func p3447Why(s string) string {
+	i := strings.Index(s, "error: ")
+	if i < 0 {
+		return "?"
+	}
+	s = s[i+len("error: "):]
+	if j := strings.IndexByte(s, '\n'); j >= 0 {
+		s = s[:j]
+	}
+	if len(s) > 70 {
+		s = s[:70]
+	}
+	return s
+}

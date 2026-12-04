@@ -22,18 +22,18 @@ import (
 func TestPackPGRow_roundTrip_3447(t *testing.T) {
 	names := []string{"id", "a", "b", "note"}
 	for name, img := range map[string]map[string]any{
-		"every value NULL":         {"id": nil, "a": nil, "b": nil, "note": nil},
-		"empty text is not NULL":   {"id": "", "a": "", "b": nil, "note": ""},
-		"unicode":                  {"id": "日本|語", "a": "é😀 ﬁ", "b": "Ω", "note": "👍🏽"},
-		"not UTF-8":                {"id": "1", "a": "a\xff\xfeb", "b": "\xc3", "note": "\x00"},
-		"what a lone \\ud800 is":   {"id": "1", "a": "a�b", "b": nil, "note": "�"},
-		"past 2^53 and decimals":   {"id": "9007199254740993", "a": "18446744073709551615", "b": "-123456789012345678901234567890.0000000001", "note": "1e-7"},
-		"JSON as text":             {"id": "1", "a": `{"a": [1, 2.50, null, true], "s": "q\"uo\\te"}`, "b": `[]`, "note": `{}`},
-		"bytea as hex":             {"id": "1", "a": `\x00ff10`, "b": `\x`, "note": nil},
-		"a key's separator":        {"id": `a|b\c`, "a": `\|`, "b": "|", "note": `\`},
-		"lines and tabs":           {"id": "1", "a": "two\nlines", "b": "\t\r\n", "note": "  spaces  "},
-		"a length of two bytes":    {"id": "1", "a": strings.Repeat("x", 127), "b": strings.Repeat("y", 128), "note": strings.Repeat("z", 300)},
-		"a length of three bytes":  {"id": "1", "a": strings.Repeat("é", 20000), "b": "", "note": nil},
+		"every value NULL":        {"id": nil, "a": nil, "b": nil, "note": nil},
+		"empty text is not NULL":  {"id": "", "a": "", "b": nil, "note": ""},
+		"unicode":                 {"id": "日本|語", "a": "é😀 ﬁ", "b": "Ω", "note": "👍🏽"},
+		"not UTF-8":               {"id": "1", "a": "a\xff\xfeb", "b": "\xc3", "note": "\x00"},
+		"what a lone \\ud800 is":  {"id": "1", "a": "a�b", "b": nil, "note": "�"},
+		"past 2^53 and decimals":  {"id": "9007199254740993", "a": "18446744073709551615", "b": "-123456789012345678901234567890.0000000001", "note": "1e-7"},
+		"JSON as text":            {"id": "1", "a": `{"a": [1, 2.50, null, true], "s": "q\"uo\\te"}`, "b": `[]`, "note": `{}`},
+		"bytea as hex":            {"id": "1", "a": `\x00ff10`, "b": `\x`, "note": nil},
+		"a key's separator":       {"id": `a|b\c`, "a": `\|`, "b": "|", "note": `\`},
+		"lines and tabs":          {"id": "1", "a": "two\nlines", "b": "\t\r\n", "note": "  spaces  "},
+		"a length of two bytes":   {"id": "1", "a": strings.Repeat("x", 127), "b": strings.Repeat("y", 128), "note": strings.Repeat("z", 300)},
+		"a length of three bytes": {"id": "1", "a": strings.Repeat("é", 20000), "b": "", "note": nil},
 	} {
 		row, ok := packPGRow(img, names)
 		if !ok {
@@ -62,18 +62,18 @@ func TestPackPGRow_roundTrip_3447(t *testing.T) {
 func TestPackPGRow_keepsWhatDoesNotRoundTrip_3447(t *testing.T) {
 	names := []string{"id", "a"}
 	for name, img := range map[string]map[string]any{
-		"no image":                {},
-		"nil image":               nil,
-		"a column missing":        {"id": "1"},
-		"another column instead":  {"id": "1", "b": "x"},
-		"a column more":           {"id": "1", "a": "x", "extra": "y"},
-		"a JSON number":           {"id": "1", "a": json.Number("12345678901234567890")},
-		"a float":                 {"id": "1", "a": 1.5},
-		"a bool":                  {"id": "1", "a": true},
-		"an unsent large value":   {"id": "1", "a": unsent()},
-		"a value not captured":    {"id": "1", "a": notCaptured()},
-		"a JSON array":            {"id": "1", "a": []any{"x"}},
-		"bytes":                   {"id": "1", "a": []byte("x")},
+		"no image":               {},
+		"nil image":              nil,
+		"a column missing":       {"id": "1"},
+		"another column instead": {"id": "1", "b": "x"},
+		"a column more":          {"id": "1", "a": "x", "extra": "y"},
+		"a JSON number":          {"id": "1", "a": json.Number("12345678901234567890")},
+		"a float":                {"id": "1", "a": 1.5},
+		"a bool":                 {"id": "1", "a": true},
+		"an unsent large value":  {"id": "1", "a": unsent()},
+		"a value not captured":   {"id": "1", "a": notCaptured()},
+		"a JSON array":           {"id": "1", "a": []any{"x"}},
+		"bytes":                  {"id": "1", "a": []byte("x")},
 	} {
 		if row, ok := packPGRow(img, names); ok {
 			t.Errorf("%s: put away as %q", name, row)
