@@ -71,6 +71,11 @@ type adminLogin struct {
 	// readLoss reads whether a source has an unacknowledged loss of events
 	// on record (srv.ReplicaUnacknowledgedLoss; tests replace it).
 	readLoss func(ctx context.Context, id string) (console.ReplicaLoss, error)
+	// refreshRegistry rereads the server list this process follows, after a
+	// CHANGE added or edited a server, so its name logs in to the port at
+	// once (the router's console.Server.RefreshFollowedFiles); nil where the
+	// list is not followed from a file.
+	refreshRegistry func()
 }
 
 // adminSession is what an admin connection keeps: the console session its

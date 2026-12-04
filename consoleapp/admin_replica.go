@@ -52,6 +52,10 @@ type apiServer struct {
 	// MonitorDesired: the web interface is to capture this source, and
 	// starts it again at its next boot (STOP clears it, as Stop does).
 	MonitorDesired bool `json:"monitor_desired"`
+	// SSLMode and SSLCA: the TLS to the source, which a CHANGE that names
+	// one of MySQL's TLS options rebuilds the mode from (sslModeFor).
+	SSLMode string `json:"ssl_mode"`
+	SSLCA   string `json:"ssl_ca"`
 }
 
 // apiError is a request to the web interface that did not answer what was

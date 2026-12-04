@@ -76,6 +76,11 @@ type Option struct {
 	List  []string
 	// Null: the value was NULL.
 	Null bool
+	// OldName: the option was written with its old MASTER_ keyword
+	// (MASTER_HOST for SOURCE_HOST). False for an option that has one
+	// keyword only. MySQL 8.4 knows the new keywords alone, so a statement
+	// that mixes the two is a syntax error there (verified); 8.0 takes it.
+	OldName bool
 }
 
 // Option returns the last value given for the option name (canonical
@@ -425,6 +430,7 @@ func (p *parser) change(st *Statement) error {
 		if err != nil {
 			return err
 		}
+		opt.OldName = def.alias != "" && word == strings.ToLower(def.alias)
 		st.Options = append(st.Options, opt)
 		if !p.acceptPunct(",") {
 			break
