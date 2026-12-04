@@ -484,3 +484,42 @@ func TestStartStopNeverForOthers(t *testing.T) {
 		t.Errorf("a connection that is not the admin's started %d and stopped %d", s, st)
 	}
 }
+
+// TestStopErrorKeepsTheLossNote: a Stop the web interface answers with an
+// error (capture slow to close) may still have acknowledged the loss of
+// events, so SHOW WARNINGS says it beside the error; over several channels
+// each channel's error has its own row.
+func TestStopErrorKeepsTheLossNote(t *testing.T) {
+	const pw = "Adm1n-pass"
+	mon := &stubMonitor{stopErr: errors.New("stream did not stop within 15s; it will finish shutting down in the background")}
+	addr, _, added := replicaConsole(t, pw, []console.ServerEntry{
+		{Name: "a1", DSN: "root:x@tcp(127.0.0.1:1)/idx_a", SourceDSN: "dbtrail:p@tcp(db1:3306)/"},
+		{Name: "b2", DSN: "root:x@tcp(127.0.0.1:1)/idx_b", SourceDSN: "dbtrail:p@tcp(db2:3306)/"},
+	}, mon, true)
+	a, b := added[0].ID, added[1].ID
+	mon.losses = map[string]console.ReplicaLoss{a: {Lost: true, Detail: "gap A"}, b: {Lost: true, Detail: "gap B"}}
+	db := openAdmin(t, addr, pw)
+
+	mon.set(a, console.MonitorStatus{State: "running"})
+	code, msg := execErr(db, "STOP REPLICA FOR CHANNEL 'a1'")
+	w := warnings(t, db)
+	t.Logf("STOP REPLICA FOR CHANNEL 'a1' -> ERROR %d: %s; SHOW WARNINGS: %q", code, msg, w)
+	if code != 1593 || !strings.Contains(msg, "did not stop within 15s") {
+		t.Errorf("one channel: %d %q", code, msg)
+	}
+	if len(w) != 2 || !strings.HasPrefix(w[0], "Error 1593") || !strings.Contains(w[1], "had lost events (gap A)") {
+		t.Errorf("one channel's warnings: %q", w)
+	}
+
+	mon.set(a, console.MonitorStatus{State: "running"})
+	mon.set(b, console.MonitorStatus{State: "running"})
+	code, msg = execErr(db, "STOP REPLICA")
+	w = warnings(t, db)
+	t.Logf("STOP REPLICA -> ERROR %d: %s; SHOW WARNINGS: %q", code, msg, w)
+	if code != 1593 || !strings.Contains(msg, "2 of 2 channels failed") {
+		t.Errorf("two channels: %d %q", code, msg)
+	}
+	if len(w) != 5 || !strings.Contains(w[1], "channel 'a1'") || !strings.Contains(w[2], "gap A") || !strings.Contains(w[3], "channel 'b2'") || !strings.Contains(w[4], "gap B") {
+		t.Errorf("two channels' warnings: %q", w)
+	}
+}

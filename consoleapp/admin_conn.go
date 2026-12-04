@@ -46,6 +46,10 @@ type adminNote struct {
 type adminFailure struct {
 	*gomysql.MyError
 	more []adminNote
+	// rowsSayIt: more already says this error, one row per cause (each
+	// failed check), so a statement over several channels lists no row of
+	// its own for it.
+	rowsSayIt bool
 }
 
 func (f *adminFailure) Unwrap() error { return f.MyError }

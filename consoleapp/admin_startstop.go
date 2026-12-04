@@ -171,6 +171,9 @@ func (a *adminLogin) startStopReplica(s *adminSession, st *replicastmt.Statement
 			switch {
 			case errors.As(err, &f):
 				failures = append(failures, f.MyError)
+				if len(chosen) > 1 && !f.rowsSayIt {
+					failRows = append(failRows, adminNote{"Error", f.Code, f.Message})
+				}
 				failRows = append(failRows, f.more...)
 			default:
 				if !errors.As(err, &me) {
@@ -269,7 +272,14 @@ func (a *adminLogin) startStopOne(s *adminSession, st *replicastmt.Statement, ve
 		Monitor console.MonitorStatus `json:"monitor"`
 	}
 	if err := a.apiPost(ctx, s, "/api/servers/"+id+"/monitor/stop", &out); err != nil {
-		return nil, channelErr(sv.Name, err)
+		err = channelErr(sv.Name, err)
+		var me *gomysql.MyError
+		if lossNote != nil && errors.As(err, &me) {
+			// A Stop that answered an error (capture slow to close) may
+			// still have acknowledged the loss: say it beside the error.
+			return nil, &adminFailure{MyError: me, more: []adminNote{*lossNote}}
+		}
+		return nil, err
 	}
 	if st.All && running {
 		notes = append(notes, adminNote{"Note", noteStoppedMariaDB, fmt.Sprintf("SLAVE '%s' stopped", sv.Name)})
@@ -346,7 +356,8 @@ func checksFailed(name string, report *console.DoctorReport) error {
 		more = fmt.Sprintf(" (%d checks failed; SHOW WARNINGS lists each)", len(rows))
 	}
 	return &adminFailure{
-		MyError: gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, fmt.Sprintf("Fatal error: channel '%s' did not start, a startup check failed: %s%s", name, first, more)),
-		more:    rows,
+		MyError:   gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, fmt.Sprintf("Fatal error: channel '%s' did not start, a startup check failed: %s%s", name, first, more)),
+		more:      rows,
+		rowsSayIt: true,
 	}
 }

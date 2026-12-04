@@ -566,6 +566,7 @@ type stubMonitor struct {
 	// would say it; lossErr, when set, is every such read's error.
 	losses  map[string]console.ReplicaLoss
 	lossErr error
+	stopErr error // what Stop answers, after it stopped
 }
 
 // loss stands in for the read of a source's index STOP makes first.
@@ -615,7 +616,7 @@ func (m *stubMonitor) Stop(_ context.Context, id string) error {
 	}
 	m.stops[id]++
 	m.states[id] = console.MonitorStatus{State: "stopped"}
-	return nil
+	return m.stopErr
 }
 func (m *stubMonitor) DiscardNew(context.Context, console.ServerEntry) error {
 	return errors.New("stub")
