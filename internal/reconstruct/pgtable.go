@@ -298,6 +298,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		Opts: fetchOpts, AllowGaps: cfg.AllowGaps, ArchiveFetcher: fetcher,
 		SpillOverBudget:        true,
 		PG:                     true,
+		PGColumns:              pgShapeColumnNames(rel),
 		NeverPartitionedBefore: pgNeverPartitionedBefore(ctx, db, p.dbName, schema, table, floor),
 	})
 	fold := &foldResult{Changes: map[string]*query.ResultRow{}}
@@ -422,6 +423,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		PKCols:            pkCols,
 		Columns:           tm.Columns,
 		Changes:           fold.Changes,
+		Packed:            fold.pgPacked,
 		Spill:             fold.Spill,
 		ImageColumns:      fold.ImageColumns,
 		SawImage:          fold.SawImage,
@@ -448,6 +450,9 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	// The values the window did not hold, from the file's rows; before the
 	// pair or the merge reads the changes.
 	if given, ferr := fold.pgFillFromBase(ctx, localPath, pkCols, cfg.DuckDBTuning, scaledEventThreshold(fc.MaxChangeBytes, fc.Parallelism)); ferr != nil {
+		if errors.Is(ferr, errPGFoldInternal) {
+			return nil, "", ferr
+		}
 		return nil, "", fmt.Errorf("%s.%s: its changes left large values as they were, which PostgreSQL did not send "+
 			"(the table was not at REPLICA IDENTITY FULL), and they could not be read from the table's copy: %w. "+
 			"Take a new snapshot of the table", schema, table, ferr)
@@ -549,6 +554,17 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		"merge_ms", time.Since(mergeAt).Milliseconds(),
 		"duration_ms", rep.Duration.Milliseconds())
 	return rep, "", nil
+}
+
+// pgShapeColumnNames are the columns of a snapshot's recorded shape, in its
+// order: the ones a change's row holds when the fold may put it away
+// (foldConfig.PGColumns).
+func pgShapeColumnNames(rel baseline.PGRelation) []string {
+	names := make([]string, len(rel.Columns))
+	for i, c := range rel.Columns {
+		names[i] = c.Name
+	}
+	return names
 }
 
 // pgBaseNotTheRow says why the table's file cannot be read for a large value

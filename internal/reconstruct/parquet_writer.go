@@ -284,8 +284,10 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		Table:             in.Table,
 		PKCols:            in.PKCols,
 		Changes:           in.Changes,
+		Packed:            in.Packed,
 		Spill:             in.Spill,
 		PGTextPK:          in.PG,
+		RefuseRowless:     in.PG,
 		Narrowings:        in.Narrowings,
 		CheckPass: func(m map[string]*query.ResultRow) error {
 			return checkPostBaselineColumns(in, m, colNames)

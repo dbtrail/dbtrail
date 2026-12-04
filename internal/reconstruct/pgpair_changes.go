@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
-	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/pgdelta"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
@@ -53,12 +52,15 @@ func (c *pgPairChanges) close() {
 // the guards prepareMerge runs on a fold held in memory.
 func pgPairChangesOf(ctx context.Context, fold *foldResult, colNames []string, check func(map[string]*query.ResultRow) error) (*pgPairChanges, error) {
 	if fold.Spill == nil {
-		return pgPairChangesInMemory(fold.Changes, colNames), nil
+		return pgPairChangesInMemory(fold.Changes, colNames, fold.pgPacked), nil
 	}
 	return pgPairChangesFromSpill(ctx, fold.Spill, colNames, check)
 }
 
-func pgPairChangesInMemory(changes map[string]*query.ResultRow, colNames []string) *pgPairChanges {
+// pgPairChangesInMemory is changes as a pair is written from them. packed
+// holds the rows the fold put away (nil: none), each decoded as its key is
+// handed over, one at a time.
+func pgPairChangesInMemory(changes map[string]*query.ResultRow, colNames []string, packed *pgPackedImages) *pgPairChanges {
 	keys := make([]string, 0, len(changes))
 	for k := range changes {
 		keys = append(keys, k)
@@ -66,11 +68,11 @@ func pgPairChangesInMemory(changes map[string]*query.ResultRow, colNames []strin
 	sort.Strings(keys)
 	del := make([]bool, len(keys))
 	for i, k := range keys {
-		del[i] = pgChangeDeletes(changes[k])
+		del[i] = packed.deletes(k, changes[k])
 	}
 	return &pgPairChanges{keys: keys, del: del, each: func(yield func(pgdelta.Change) error) error {
 		for _, k := range keys {
-			c, err := pgPairChange(k, changes[k], colNames)
+			c, err := pgPairChange(k, changes[k], colNames, packed)
 			if err != nil {
 				return err
 			}
@@ -82,21 +84,21 @@ func pgPairChangesInMemory(changes map[string]*query.ResultRow, colNames []strin
 	}}
 }
 
-// pgChangeDeletes says whether a change leaves no row: a DELETE, or a
-// change with no row after it, as in the full merge.
-func pgChangeDeletes(ev *query.ResultRow) bool {
-	return ev.EventType == event.EventDelete || ev.RowAfter == nil
-}
-
 // pgPairChange is the change of key k as a pair holds it: the row its last
-// change leaves, its columns' text in the order of colNames, or none.
-func pgPairChange(k string, ev *query.ResultRow, colNames []string) (pgdelta.Change, error) {
-	if pgChangeDeletes(ev) {
+// change leaves, its columns' text in the order of colNames, or none. A
+// change leaves none when it is a DELETE or has no row after it, as in the
+// full merge; a row the fold put away (packed) is its row, decoded here.
+func pgPairChange(k string, ev *query.ResultRow, colNames []string, packed *pgPackedImages) (pgdelta.Change, error) {
+	if packed.deletes(k, ev) {
 		return pgdelta.Change{Key: k, Delete: true}, nil
+	}
+	after, err := packed.image(k, ev)
+	if err != nil {
+		return pgdelta.Change{}, err
 	}
 	values, nulls := make([]string, len(colNames)), make([]bool, len(colNames))
 	for i, c := range colNames {
-		v, ok := ev.RowAfter[c]
+		v, ok := after[c]
 		if !ok {
 			return pgdelta.Change{}, fmt.Errorf("the row of key %q has no column %s", k, c)
 		}
@@ -144,7 +146,8 @@ func pgPairChangesFromSpill(ctx context.Context, s *changeSpill, colNames []stri
 		}
 		w := bufio.NewWriterSize(f, 256<<10)
 		for _, k := range keys {
-			c, err := pgPairChange(k, pass[k], colNames)
+			// A pass is read back from disk, where every row is decoded.
+			c, err := pgPairChange(k, pass[k], colNames, nil)
 			if err == nil {
 				err = writePGRunChange(w, c)
 			}

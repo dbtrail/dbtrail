@@ -96,14 +96,22 @@ func (r *foldResult) pgCarry(ev *query.ResultRow, image func(key string, cur *qu
 	}
 	key := ev.PKValues
 	cur, held := r.Changes[key]
-	imageOf := func() (map[string]any, error) {
+	// imageOf is the row of the change held for key. write: the caller
+	// changes it, which a row put away (pgPacked) would not keep. Never one
+	// put away then: a key whose row has a value carried from an earlier
+	// change is never put away (foldResult.fold), and only such a key gets
+	// here to write.
+	imageOf := func(write bool) (map[string]any, error) {
 		if cur.EventType == event.EventDelete {
 			return nil, nil
 		}
 		if image != nil {
 			return image(key, cur)
 		}
-		return cur.RowAfter, nil
+		if _, packed := r.pgPacked.held(key, cur); packed && write {
+			return nil, fmt.Errorf("internal: %s.%s: the last change of key %q carries a value from an earlier change and its row was put away: %w", ev.SchemaName, ev.TableName, key, errPGFoldInternal)
+		}
+		return r.pgPacked.image(key, cur)
 	}
 
 	if held && laterChange(cur, ev) {
@@ -140,7 +148,7 @@ func (r *foldResult) pgCarry(ev *query.ResultRow, image func(key string, cur *qu
 			}
 			if img == nil {
 				var err error
-				if img, err = imageOf(); err != nil {
+				if img, err = imageOf(true); err != nil {
 					return nil, err
 				}
 				if img == nil {
@@ -165,7 +173,7 @@ func (r *foldResult) pgCarry(ev *query.ResultRow, image func(key string, cur *qu
 	srcs := make(map[string]pgColSrc, len(cols))
 	if held {
 		was := r.pgSrc[key]
-		img, err := imageOf()
+		img, err := imageOf(false)
 		if err != nil {
 			return nil, err
 		}
@@ -278,8 +286,14 @@ func (r *foldResult) pgFillFromBase(ctx context.Context, basePath string, pkCols
 	var keys []string
 	colSet := map[string]bool{}
 	for key, srcs := range r.pgSrc {
-		if _, ok := r.Changes[key]; !ok {
+		cur, ok := r.Changes[key]
+		if !ok {
 			continue
+		}
+		// A key with a value to give is never put away (foldResult.fold):
+		// written into, a row put away would not keep it.
+		if _, packed := r.pgPacked.held(key, cur); packed {
+			return 0, fmt.Errorf("internal: %s.%s: the last change of key %q waits for a large value and its row was put away: %w", cur.SchemaName, cur.TableName, key, errPGFoldInternal)
 		}
 		wants := false
 		for c, s := range srcs {
