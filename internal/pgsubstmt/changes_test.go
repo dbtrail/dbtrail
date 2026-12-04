@@ -170,10 +170,10 @@ func TestMayHoldNeverStricter(t *testing.T) {
 // statement, and one may be megabytes.
 func TestChangesIsLinear(t *testing.T) {
 	texts := map[string]string{
-		"quotes in a line comment":  strings.Repeat("'--", 100000),
-		"quotes and blanks":         "--" + strings.Repeat("' ", 150000),
-		"a string in many pieces":   "SELECT " + strings.Repeat("'ab'\n", 60000),
-		"escapes in many pieces":    "SELECT E" + strings.Repeat("'a\\x41'\n", 40000),
+		"quotes in a line comment":   strings.Repeat("'--", 100000),
+		"quotes and blanks":          "--" + strings.Repeat("' ", 150000),
+		"a string in many pieces":    "SELECT " + strings.Repeat("'ab'\n", 60000),
+		"escapes in many pieces":     "SELECT E" + strings.Repeat("'a\\x41'\n", 40000),
 		"dollar quotes never closed": strings.Repeat("$a$ ", 100000),
 		"comments nested deep":       strings.Repeat("/*", 100000) + strings.Repeat("*/", 100000) + " SELECT 1",
 	}
