@@ -31,7 +31,7 @@ import (
 type Result struct {
 	// All: the account holds SELECT on *.* itself (SHOW GRANTS says so, and
 	// a database nobody made answers as readable) and no partial revoke
-	// takes it back anywhere: it reads every database, those made later
+	// takes SELECT back anywhere: it reads every database, those made later
 	// included. Its server records every database, as a server added with
 	// no databases named always did. SELECT on *.* through a role, or by a
 	// pattern such as `%`, is not All: SHOW GRANTS does not show the one, and
@@ -106,9 +106,7 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 	revoked, global := false, false
 	for _, g := range grants {
 		u := strings.ToUpper(strings.TrimSpace(g))
-		if strings.HasPrefix(u, "REVOKE ") {
-			revoked = true
-		}
+		revoked = revoked || revokesSelect(u)
 		global = global || selectOnEverything(u)
 		// A role's grant names no object: GRANT `r`@`%` TO `u`@`%`.
 		if strings.HasPrefix(u, "GRANT ") && !strings.Contains(u, " ON ") {
@@ -169,6 +167,22 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 func selectOnEverything(line string) bool {
 	privs, rest, ok := strings.Cut(strings.TrimPrefix(line, "GRANT "), " ON *.* TO ")
 	if !ok || !strings.HasPrefix(line, "GRANT ") || rest == "" {
+		return false
+	}
+	for p := range strings.SplitSeq(privs, ",") {
+		switch strings.TrimSpace(p) {
+		case "SELECT", "ALL", "ALL PRIVILEGES":
+			return true
+		}
+	}
+	return false
+}
+
+// revokesSelect says whether a SHOW GRANTS line, upper-cased, is a partial
+// revoke that takes SELECT (or every privilege) back somewhere.
+func revokesSelect(line string) bool {
+	privs, _, ok := strings.Cut(strings.TrimPrefix(line, "REVOKE "), " ON ")
+	if !ok || !strings.HasPrefix(line, "REVOKE ") {
 		return false
 	}
 	for p := range strings.SplitSeq(privs, ",") {

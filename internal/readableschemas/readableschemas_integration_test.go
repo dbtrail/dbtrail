@@ -18,8 +18,8 @@ import (
 )
 
 // TestIntegrationFind asks a real server, as accounts with each shape of
-// grant, which databases they read: the test MySQL, a MySQL 8.4 with
-// BINTRAIL_TEST_MYSQL84_DSN, and the test MariaDB.
+// grant, which databases they read: the test MySQL, and a MySQL 8.4 with
+// BINTRAIL_TEST_MYSQL84_DSN.
 func TestIntegrationFind(t *testing.T) {
 	t.Run("mysql", func(t *testing.T) {
 		testutil.SkipIfNoMySQL(t)
@@ -28,10 +28,13 @@ func TestIntegrationFind(t *testing.T) {
 	if d := os.Getenv("BINTRAIL_TEST_MYSQL84_DSN"); d != "" {
 		t.Run("mysql 8.4", func(t *testing.T) { findOn(t, d) })
 	}
-	t.Run("mariadb", func(t *testing.T) {
-		testutil.SkipIfNoMariaDB(t)
-		findOn(t, testutil.MariaDBBaseDSN())
-	})
+}
+
+// TestIntegrationFind_MariaDB is the same on the test MariaDB (the CI's
+// MariaDB job runs it by name).
+func TestIntegrationFind_MariaDB(t *testing.T) {
+	testutil.SkipIfNoMariaDB(t)
+	findOn(t, testutil.MariaDBBaseDSN())
 }
 
 func findOn(t *testing.T, base string) {

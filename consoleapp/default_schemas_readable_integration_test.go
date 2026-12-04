@@ -27,28 +27,34 @@ import (
 // The user has the Quick Start's grants, SELECT on one database (shop);
 // another database (otra) exists beside it. The server is saved with shop
 // as its schemas, a change in otra is not recorded, and the first copy
-// reads shop alone and finishes. The sources are the test MySQL, and a
-// MySQL 8.4 and a MariaDB when BINTRAIL_TEST_MYSQL84_DSN /
-// BINTRAIL_TEST_MARIADB_DSN are set.
+// reads shop alone and finishes. A user that reads no whole database is
+// refused. The sources are the test MySQL, and a MySQL 8.4 when
+// BINTRAIL_TEST_MYSQL84_DSN is set; the MariaDB has a test of its own.
 func TestIntegrationAddWithoutSchemasRecordsReadable(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
-	shortCaptureLockTimings(t)
-	type src struct{ name, base, flavor string }
-	srcs := []src{{"mysql 8.0", testutil.BaseDSN(), console.FlavorMySQL}}
+	addWithoutSchemasOn(t, "mysql", testutil.BaseDSN(), console.FlavorMySQL)
 	if d := os.Getenv("BINTRAIL_TEST_MYSQL84_DSN"); d != "" {
-		srcs = append(srcs, src{"mysql 8.4", d, console.FlavorMySQL})
+		addWithoutSchemasOn(t, "mysql 8.4", d, console.FlavorMySQL)
 	}
-	if d := os.Getenv("BINTRAIL_TEST_MARIADB_DSN"); d != "" {
-		srcs = append(srcs, src{"mariadb", d, console.FlavorMariaDB})
+}
+
+// TestIntegrationAddWithoutSchemasRecordsReadable_MariaDB is the same on
+// the test MariaDB (the CI's MariaDB job runs it by name).
+func TestIntegrationAddWithoutSchemasRecordsReadable_MariaDB(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	testutil.SkipIfNoMariaDB(t)
+	addWithoutSchemasOn(t, "mariadb", testutil.MariaDBBaseDSN(), console.FlavorMariaDB)
+}
+
+func addWithoutSchemasOn(t *testing.T, name, base, flavor string) {
+	shortCaptureLockTimings(t)
+	for _, path := range []string{"api", "change"} {
+		t.Run(name+"/"+path, func(t *testing.T) { addWithoutSchemas(t, base, flavor, path, false) })
 	}
-	for _, s := range srcs {
-		for _, path := range []string{"api", "change"} {
-			t.Run(s.name+"/"+path, func(t *testing.T) { addWithoutSchemas(t, s.base, s.flavor, path, false) })
-		}
-		// The same user, also granted INSERT on otra: otra is then listed in
-		// information_schema for it, and still cannot be read.
-		t.Run(s.name+"/api-insert-elsewhere", func(t *testing.T) { addWithoutSchemas(t, s.base, s.flavor, "api", true) })
-	}
+	// The same user, also granted INSERT on otra: otra is then listed in
+	// information_schema for it, and still cannot be read.
+	t.Run(name+"/api-insert-elsewhere", func(t *testing.T) { addWithoutSchemas(t, base, flavor, "api", true) })
+	t.Run(name+"/refused", func(t *testing.T) { refusedWithoutReadable(t, base, flavor) })
 }
 
 func addWithoutSchemas(t *testing.T, base, flavor, path string, insertOtra bool) {
@@ -218,5 +224,96 @@ func addWithoutSchemas(t *testing.T, base, flavor, path string, insertOtra bool)
 	t.Logf("the first copy: %d table(s), %d row(s)", out.stats.TablesProcessed, out.stats.RowsWritten)
 	if out.stats.TablesProcessed != 1 {
 		t.Errorf("the first copy read %d tables, want 1 (%s.items)", out.stats.TablesProcessed, shop)
+	}
+}
+
+// refusedWithoutReadable: a user that reads no whole database (no SELECT at
+// all, or SELECT on one table) is refused by the API and by CHANGE, with
+// the Readable databases check among the failed ones, and nothing is saved.
+func refusedWithoutReadable(t *testing.T, base, flavor string) {
+	base = strings.TrimSuffix(base, "/")
+	root, err := sql.Open("mysql", base+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	n := time.Now().UnixNano() % 1e9
+	shop := fmt.Sprintf("dr_shop_%d", n)
+	mustExec := func(q string) {
+		t.Helper()
+		if _, err := root.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var users []string
+	t.Cleanup(func() {
+		_, _ = root.Exec("DROP DATABASE IF EXISTS " + shop)
+		for _, u := range users {
+			_, _ = root.Exec("DROP USER IF EXISTS '" + u + "'@'%'")
+		}
+	})
+	mustExec("CREATE DATABASE " + shop)
+	mustExec("CREATE TABLE " + shop + ".t (id INT PRIMARY KEY)")
+	global := "REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, PROCESS"
+	if flavor == console.FlavorMySQL {
+		global += ", BACKUP_ADMIN"
+	}
+	host, port := hostPortOf(t, base)
+	r := newChangeRig(t)
+	for _, c := range []struct{ name, extra string }{
+		{"no SELECT", ""},
+		{"SELECT on one table", "GRANT SELECT ON `" + shop + "`.t TO "},
+	} {
+		user := fmt.Sprintf("dr_%s_%d", strings.ReplaceAll(c.name, " ", ""), n)
+		users = append(users, user)
+		mustExec("CREATE USER '" + user + "'@'%' IDENTIFIED BY 'Dr-pass-1'")
+		mustExec("GRANT " + global + " ON *.* TO '" + user + "'@'%'")
+		if c.extra != "" {
+			mustExec(c.extra + "'" + user + "'@'%'")
+		}
+		body, _ := json.Marshal(map[string]any{
+			"flavor": flavor, "name": "dr", "source_host": host, "source_port": port,
+			"source_user": user, "source_password": "Dr-pass-1", "no_draft": true,
+		})
+		req, _ := http.NewRequest(http.MethodPost, r.consoleURL+"/api/servers/check", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res struct {
+			OK     bool `json:"ok"`
+			Doctor *console.DoctorReport
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&res)
+		resp.Body.Close()
+		var failed []string
+		found := false
+		if res.Doctor != nil {
+			for _, ch := range res.Doctor.Checks {
+				if ch.Status == "fail" {
+					failed = append(failed, ch.Name+": "+ch.Detail)
+					found = found || ch.Name == console.ReadableSchemasCheckName
+				}
+			}
+		}
+		t.Logf("%s, the API's failed checks:\n  %s", c.name, strings.Join(failed, "\n  "))
+		if res.OK || !found {
+			t.Errorf("%s: the API answered ok=%v without the %s check failing", c.name, res.OK, console.ReadableSchemasCheckName)
+		}
+		login := fmt.Sprintf("SOURCE_HOST='%s', SOURCE_PORT=%s, SOURCE_USER='%s', SOURCE_PASSWORD='Dr-pass-1'", host, port, user)
+		change := fmt.Sprintf("CHANGE REPLICATION SOURCE TO %s FOR CHANNEL 'dr'", login)
+		if flavor == console.FlavorMariaDB {
+			change = fmt.Sprintf("CHANGE MASTER 'dr' TO %s", strings.NewReplacer("SOURCE_", "MASTER_").Replace(login))
+		}
+		code, msg := execErr(r.admin, change)
+		w := warnings(t, r.admin)
+		t.Logf("%s, CHANGE: %d %s\nSHOW WARNINGS:\n  %s", c.name, code, msg, strings.Join(w, "\n  "))
+		if code != 1593 || !strings.Contains(strings.Join(w, "\n"), console.ReadableSchemasCheckName) {
+			t.Errorf("%s: CHANGE answered %d without the %s check in SHOW WARNINGS", c.name, code, console.ReadableSchemasCheckName)
+		}
+		if _, ok := r.server("dr"); ok {
+			t.Errorf("%s: a server was saved", c.name)
+		}
 	}
 }

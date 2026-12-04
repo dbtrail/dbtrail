@@ -102,6 +102,16 @@ func TestFind(t *testing.T) {
 				probe:    map[string]int{"shop": noTable},
 			},
 			Result{Schemas: []string{"shop"}}},
+		{"a partial revoke of INSERT leaves SELECT on *.* whole",
+			mockSource{grants: []string{"GRANT SELECT, INSERT ON *.* TO `u`@`%`", "REVOKE INSERT ON `otra`.* FROM `u`@`%`"}, global: noTable},
+			Result{All: true}},
+		{"a partial revoke of every privilege: a list",
+			mockSource{
+				grants:   []string{"GRANT ALL PRIVILEGES ON *.* TO `u`@`%`", "REVOKE ALL PRIVILEGES ON `otra`.* FROM `u`@`%`"},
+				schemata: []string{"shop"},
+				probe:    map[string]int{"shop": noTable},
+			},
+			Result{Schemas: []string{"shop"}}},
 		{"SELECT on *.* that the server does not honour: a list",
 			mockSource{
 				grants:   []string{"GRANT SELECT ON *.* TO `u`@`%`"},
@@ -231,6 +241,22 @@ func TestFindErrors(t *testing.T) {
 				t.Errorf("err = %v, want it to hold %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestRevokesSelect(t *testing.T) {
+	for line, want := range map[string]bool{
+		"REVOKE SELECT ON `otra`.* FROM `u`@`%`":              true,
+		"REVOKE INSERT, SELECT ON `otra`.* FROM `u`@`%`":      true,
+		"REVOKE ALL PRIVILEGES ON `otra`.* FROM `u`@`%`":      true,
+		"REVOKE INSERT ON `otra`.* FROM `u`@`%`":              false,
+		"REVOKE SELECT INTO ON `otra`.* FROM `u`@`%`":         false,
+		"GRANT SELECT ON *.* TO `u`@`%`":                      false,
+		"REVOKE `r`@`%` FROM `u`@`%`":                         false,
+	} {
+		if got := revokesSelect(line); got != want {
+			t.Errorf("%s: %v, want %v", line, got, want)
+		}
 	}
 }
 
