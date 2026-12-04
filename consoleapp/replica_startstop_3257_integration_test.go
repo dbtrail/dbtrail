@@ -206,7 +206,7 @@ func startStopRealCapture(t *testing.T, base, flavor string, clients bool) {
 	mustExec("INSERT INTO " + schema + ".items VALUES (3, 1), (4, 2)")
 	mustExec("DELETE FROM " + schema + ".items WHERE id = 2")
 	time.Sleep(2 * time.Second)
-	if n := count(idx, "pk_values IN ('3','4') OR (pk_values = '2' AND event_type = 'DELETE')"); n != 0 {
+	if n := count(idx, "pk_values IN ('3','4') OR (pk_values = '2' AND event_type = 3)"); n != 0 {
 		t.Errorf("%d events captured while stopped", n)
 	}
 	if code, msg := execErr(port, "START REPLICA"); code != 0 {
@@ -214,7 +214,7 @@ func startStopRealCapture(t *testing.T, base, flavor string, clients bool) {
 	}
 	waitIO("Yes")
 	waitCount(idx, "pk_values IN ('3','4')", 2)
-	waitCount(idx, "pk_values = '2' AND event_type = 'DELETE'", 1)
+	waitCount(idx, "pk_values = '2' AND event_type = 3", 1)
 	if n := count(idx, "pk_values IN ('1','2')"); n != 4 {
 		t.Errorf("rows 1 and 2: %d events after the second START, want 4 (3 before STOP, the DELETE after)", n)
 	}
