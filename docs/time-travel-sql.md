@@ -3094,7 +3094,20 @@ What this is and is not:
   a username that also names a server (a hand-edited file) turns this login
   off, with a line in the router's log. Since the router sends the password
   to the web interface, give an address on the same machine, a private
-  network (the Docker stack's) or https.
+  network (the Docker stack's) or https. Over plain http to a name (the
+  Docker stack's `http://bintrail:8090`) the router tells the web interface
+  it is `localhost`: the web interface takes only IP addresses, `localhost`
+  and the names it is given (`console-allowed-hosts`), which keeps a web page
+  from reaching it under a name of its own (DNS rebinding), and the router is
+  not a browser. Over https it sends the address's own name, which the web
+  interface must then accept. When the web interface refuses a login before
+  it checks the password (a name it does not accept, or no password login
+  set up), the client gets the same error 1045 as for a wrong password, and
+  the router's log says what the web interface answered. A new Linux
+  installation's settings file (`/etc/bintrail/bintrail-console.env`) sets
+  `BINTRAIL_ROUTER_CONSOLE_URL=http://127.0.0.1:8090`; one installed before
+  keeps its file, and gets the same by adding that line and running `sudo
+  systemctl restart bintrail-router`.
   **What changes while the MySQL port is turned off:** before, nothing
   listened on the port and no login opened it, the access token included.
   With `--console-url` set, the router listens while the port is off too, and
@@ -4419,7 +4432,7 @@ one environment file serves both processes.
 |---|---|---|---|
 | `--listen` | `BINTRAIL_ROUTER_LISTEN` | `127.0.0.1:3309` | Where the MySQL port listens |
 | `--metrics-addr` | `BINTRAIL_ROUTER_METRICS_ADDR` | none | Where `/metrics` and `/status` are served |
-| `--console-url` | `BINTRAIL_ROUTER_CONSOLE_URL` | none (`http://bintrail:8090` in the Docker stack) | The web interface's address. Given it, the web console's login may log in to the port, over TLS, to run replication statements, also while the port is off. See "The web console's login on the port" above |
+| `--console-url` | `BINTRAIL_ROUTER_CONSOLE_URL` | none (`http://bintrail:8090` in the Docker stack, `http://127.0.0.1:8090` in a new Linux installation's settings file) | The web interface's address. Given it, the web console's login may log in to the port, over TLS, to run replication statements, also while the port is off. See "The web console's login on the port" above |
 | `--token` | `BINTRAIL_CONSOLE_TOKEN` | none | The access token, one more password for the port. It does not open the port |
 | `--servers-file` | `BINTRAIL_CONSOLE_SERVERS` | `~/.config/bintrail/console-servers.yaml` | The servers file the web interface manages. Read, never written |
 | `--route-read-only` | `BINTRAIL_CONSOLE_ROUTE_READ_ONLY` | on | Refuse every statement that is not a read. `--route-read-only=false` or `BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0` forwards writes |
@@ -4457,7 +4470,9 @@ that asks for it. With no certificate of yours, it serves the one DBTrail made
 for it: the capture service makes it once, keeps it beside the port's settings
 (`console-mysql-port-cert.pem` and its key, both readable by the service's
 account only), and the router serves it, so it stays the same across
-restarts. The router's startup lines, `bintrail-console port status` and the
+restarts. A router that starts before the capture service has made it (a new
+installation) serves one made up at start until then, and DBTrail's from the
+moment it is there, without a restart; its log says when. The router's startup lines, `bintrail-console port status` and the
 **Connect a SQL client** panel give its SHA-256 fingerprint.
 
 **Have your client check it.** A client that does not check the certificate is
