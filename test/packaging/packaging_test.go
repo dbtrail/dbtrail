@@ -193,7 +193,11 @@ func runScriptEnv(t *testing.T, script string, env []string, args ...string) (ca
 	// names another.
 	cmd.Env = append([]string{"PATH=" + bin + ":/usr/bin:/bin", "STUB_LOG=" + log,
 		"BINTRAIL_ROUTER_MARKER=" + filepath.Join(filepath.Dir(log), "router-started-once"),
-		"BINTRAIL_PG_ROUTER_MARKER=" + filepath.Join(filepath.Dir(log), "pg-router-started-once")}, env...)
+		"BINTRAIL_PG_ROUTER_MARKER=" + filepath.Join(filepath.Dir(log), "pg-router-started-once"),
+		// The settings and option files the router line is added to, absent
+		// unless the case names its own: never this host's /etc.
+		"BINTRAIL_PKG_SETTINGS=" + filepath.Join(filepath.Dir(log), "no-settings.env"),
+		"BINTRAIL_PKG_OPTIONS=" + filepath.Join(filepath.Dir(log), "no-options.cnf")}, env...)
 	b, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s %v: %v\n%s", script, args, err, b)
