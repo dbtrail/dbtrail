@@ -653,3 +653,40 @@ func p3447Why(s string) string {
 	}
 	return s
 }
+
+// The real writers, handed a fold whose rows were put away without the set
+// that holds them (mergeInput.Packed left out): an error, never a table
+// written without the updated row.
+func TestPGPacked_writerWithoutTheRowsRefuses_3447(t *testing.T) {
+	base := p3447WriteBase(t, t.TempDir(), map[string]map[string]any{"1": {"id": "1", "a": "old", "b": nil, "note": ""}})
+	was := map[string]any{"id": "1", "a": "old", "b": nil, "note": ""}
+	page := []query.ResultRow{{EventID: 1, BinlogFile: lsnText(0x1000), StartPos: 0x1000, EndPos: 0x1000, EventTimestamp: foldBase,
+		SchemaName: "public", TableName: "t", PKValues: "1", EventType: event.EventUpdate,
+		RowBefore: was, RowAfter: map[string]any{"id": "1", "a": "new", "b": nil, "note": ""}}}
+	md, err := baseline.ReadParquetMetadata(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	for _, psql := range []bool{false, true} {
+		res, err := p3447Fold(t, [][]query.ResultRow{page}, true, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.pgPacked.rows) != 1 {
+			t.Fatalf("%d rows put away, want 1", len(res.pgPacked.rows))
+		}
+		out := t.TempDir()
+		in := mergeInput{LocalBaselinePath: base, Schema: "public", Table: "t", PKCols: p3447PK(), Changes: res.Changes,
+			ImageColumns: res.ImageColumns, SawImage: res.SawImage, SnapshotDir: out, OutputDir: out, SnapshotAt: at,
+			PG: true, PGCutLSN: 0x2000, PGDeltaSince: at.Add(-time.Hour),
+			SourceBaseline: baselineMeta{Path: base, Time: at.Add(-12 * time.Hour), Metadata: md}}
+		merge := mergeBaselineIntoParquet
+		if psql {
+			merge = mergeBaselineIntoPsql
+		}
+		if err := merge(context.Background(), in, &TableReport{}); err == nil || !strings.Contains(err.Error(), `key "1"`) {
+			t.Errorf("psql %v: %v, want the refusal of a change with no row", psql, err)
+		}
+	}
+}

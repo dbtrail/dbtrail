@@ -109,7 +109,7 @@ func (r *foldResult) pgCarry(ev *query.ResultRow, image func(key string, cur *qu
 			return image(key, cur)
 		}
 		if _, packed := r.pgPacked.held(key, cur); packed && write {
-			return nil, fmt.Errorf("internal: %s.%s: the last change of key %q carries a value from an earlier change and its row was put away", ev.SchemaName, ev.TableName, key)
+			return nil, fmt.Errorf("internal: %s.%s: the last change of key %q carries a value from an earlier change and its row was put away: %w", ev.SchemaName, ev.TableName, key, errPGFoldInternal)
 		}
 		return r.pgPacked.image(key, cur)
 	}
@@ -286,8 +286,14 @@ func (r *foldResult) pgFillFromBase(ctx context.Context, basePath string, pkCols
 	var keys []string
 	colSet := map[string]bool{}
 	for key, srcs := range r.pgSrc {
-		if _, ok := r.Changes[key]; !ok {
+		cur, ok := r.Changes[key]
+		if !ok {
 			continue
+		}
+		// A key with a value to give is never put away (foldResult.fold):
+		// written into, a row put away would not keep it.
+		if _, packed := r.pgPacked.held(key, cur); packed {
+			return 0, fmt.Errorf("internal: %s.%s: the last change of key %q waits for a large value and its row was put away: %w", cur.SchemaName, cur.TableName, key, errPGFoldInternal)
 		}
 		wants := false
 		for c, s := range srcs {
@@ -331,13 +337,7 @@ func (r *foldResult) pgFillFromBase(ctx context.Context, basePath string, pkCols
 		if !ok {
 			continue
 		}
-		cur := r.Changes[key]
-		// A key with a value to give is never put away (foldResult.fold):
-		// written into, a row put away would not keep it.
-		if _, packed := r.pgPacked.held(key, cur); packed {
-			return 0, fmt.Errorf("internal: %s.%s: the last change of key %q waits for a large value and its row was put away", cur.SchemaName, cur.TableName, key)
-		}
-		img, srcs := cur.RowAfter, r.pgSrc[key]
+		img, srcs := r.Changes[key].RowAfter, r.pgSrc[key]
 		for c, s := range srcs {
 			if s.Have || s.Gone {
 				continue

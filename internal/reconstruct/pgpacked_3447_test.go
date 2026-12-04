@@ -1,13 +1,17 @@
 package reconstruct
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"maps"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/pgdelta"
 	"github.com/dbtrail/dbtrail/internal/query"
@@ -181,7 +185,7 @@ func TestPGPackedImages_aRowThatDoesNotReadIsAnError_3447(t *testing.T) {
 	if pair.del[0] {
 		t.Fatal("the pair takes a row it cannot read for a deleted one")
 	}
-	if err := pair.each(func(pgdelta.Change) error { return nil }); err == nil || !strings.Contains(err.Error(), "does not read back") {
+	if err := pair.each(func(pgdelta.Change) error { return nil }); err == nil || !errors.Is(err, errPGRowUnreadable) || !strings.Contains(err.Error(), "does not read back") {
 		t.Fatalf("pair: %v", err)
 	}
 
@@ -274,4 +278,86 @@ func TestPostBaselineColumnsOf_readsARowPutAway_3447(t *testing.T) {
 	if got := postBaselineColumnsOf(changes, []string{"id", "a"}, p); len(got) != 0 {
 		t.Fatalf("a row holding the file's columns reported %v", got)
 	}
+}
+
+// allocBytes is never below what the runtime gives an allocation: the sizes
+// where a step between two size classes is widest, and a sweep measured on
+// the heap.
+func TestAllocBytes_notBelowTheSizeClass_3447(t *testing.T) {
+	for n, class := range map[int]int64{1: 8, 17: 24, 33: 48, 49: 64, 1025: 1152, 6913: 8192, 24577: 27264, 28673: 32768, 32769: 40960} {
+		if got := allocBytes(n); got < class {
+			t.Errorf("allocBytes(%d) = %d, below its size class %d", n, got, class)
+		}
+	}
+	const k = 64
+	held := make([][]byte, k)
+	var before, after runtime.MemStats
+	for n := 1; n <= 40000; n += 37 {
+		real := int64(-1)
+		for range 3 {
+			runtime.ReadMemStats(&before)
+			for i := range held {
+				held[i] = make([]byte, n)
+			}
+			runtime.ReadMemStats(&after)
+			per := int64(after.TotalAlloc-before.TotalAlloc) / k
+			if real < 0 || per < real {
+				real = per
+			}
+		}
+		if got := allocBytes(n); got < real {
+			t.Errorf("allocBytes(%d) = %d, the heap gave it %d", n, got, real)
+		}
+	}
+	runtime.KeepAlive(held)
+}
+
+// A PostgreSQL merge refuses a change that leaves a row and has none, where
+// a MySQL merge logs it and goes on as it always did: the change the fold put
+// away and the merge was not handed (mergeInput.Packed missing) would
+// otherwise drop an updated row and still succeed.
+func TestMerge_aRowlessChangeRefusesOnlyPostgreSQL_3447(t *testing.T) {
+	changes := func() map[string]*query.ResultRow {
+		return map[string]*query.ResultRow{"1": {EventType: event.EventUpdate, PKValues: "1", EventID: 7}}
+	}
+	var stats mergeStats
+	emit := func(map[string]any) error { return nil }
+	if err := emitLeftoverChanges(mergeCore{Schema: "s", Table: "t"}, changes(), emit, &stats); err != nil {
+		t.Fatalf("MySQL merge: %v", err)
+	}
+	for name, in := range map[string]mergeCore{
+		"a PostgreSQL writer":          {Schema: "s", Table: "t", RefuseRowless: true},
+		"a merge handed rows put away": {Schema: "s", Table: "t", Packed: newPGPackedImages("s", "t", []string{"id"})},
+	} {
+		if err := emitLeftoverChanges(in, changes(), emit, &stats); err == nil || !strings.Contains(err.Error(), `key "1"`) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The fold's own guards over the rows it holds as bytes refuse as an
+// internal error, and say a new snapshot does not cure it: a key that waits
+// for a value and was put away, in pgCarry and in pgFillFromBase (before any
+// file is read).
+func TestPGPacked_internalGuardsSayInternal_3447(t *testing.T) {
+	held := func() *foldResult {
+		res := &foldResult{Changes: map[string]*query.ResultRow{}, pgPacked: newPGPackedImages("mydb", "orders", []string{"id", "status", "note"})}
+		cur := ins3(1, 0x720, "s", "big")
+		kept := &cur
+		res.pgPacked.pack("1", kept, false)
+		res.Changes["1"] = kept
+		res.pgSrc = map[string]map[string]pgColSrc{"1": {"note": {LSN: 0x700, ID: 1, Have: true}}}
+		return res
+	}
+	check := func(name string, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, errPGFoldInternal) || !strings.HasPrefix(err.Error(), "internal: ") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	nearer := upd3(2, 0x710, "s", "new")
+	_, err := held().pgCarry(&nearer, nil)
+	check("pgCarry", err)
+	_, err = held().pgFillFromBase(context.Background(), "/nonexistent/t.parquet", pkColsIntID(), duckdbutil.Tuning{}, 0)
+	check("pgFillFromBase", err)
 }

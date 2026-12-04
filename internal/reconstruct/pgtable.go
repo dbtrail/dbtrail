@@ -450,6 +450,9 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	// The values the window did not hold, from the file's rows; before the
 	// pair or the merge reads the changes.
 	if given, ferr := fold.pgFillFromBase(ctx, localPath, pkCols, cfg.DuckDBTuning, scaledEventThreshold(fc.MaxChangeBytes, fc.Parallelism)); ferr != nil {
+		if errors.Is(ferr, errPGFoldInternal) {
+			return nil, "", ferr
+		}
 		return nil, "", fmt.Errorf("%s.%s: its changes left large values as they were, which PostgreSQL did not send "+
 			"(the table was not at REPLICA IDENTITY FULL), and they could not be read from the table's copy: %w. "+
 			"Take a new snapshot of the table", schema, table, ferr)

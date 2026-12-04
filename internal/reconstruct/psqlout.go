@@ -309,6 +309,7 @@ func mergeBaselineIntoPsql(ctx context.Context, in mergeInput, rep *TableReport)
 		Packed:            in.Packed,
 		Spill:             in.Spill,
 		PGTextPK:          true,
+		RefuseRowless:     true,
 		CheckPass: func(m map[string]*query.ResultRow) error {
 			return checkPostBaselineColumns(in, m, colNames)
 		},

@@ -448,6 +448,19 @@ func writePGPair(ctx context.Context, in mergeInput, fold *foldResult, rep *Tabl
 			return false, fmt.Errorf("%s.%s: a table delta is already in this snapshot's folder: %w", in.Schema, in.Table, werr)
 		}
 		if werr != nil {
+			if errors.Is(werr, errPGRowUnreadable) {
+				// Not the delta's files nor the chain before it: a row the fold
+				// held, which the merge would read the same way. The table fails
+				// with what happened, once what this call wrote is removed, and
+				// the chain before is not blamed for it.
+				if uerr := unmake(); uerr != nil {
+					return false, uerr
+				}
+				if rerr := removePGPair(dst, seq); rerr != nil {
+					return false, rerr
+				}
+				return false, fmt.Errorf("%s.%s: the table delta was not written: %w", in.Schema, in.Table, werr)
+			}
 			return full("the delta could not be written", werr)
 		}
 		made = append(made, dead, rows)

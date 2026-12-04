@@ -2,6 +2,7 @@ package reconstruct
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/dbtrail/dbtrail/internal/event"
@@ -49,6 +50,16 @@ import (
 // change pointer and the slice header) at the map's lowest fill, right after
 // it grows.
 const pgPackedEntryBytesFold = 128
+
+// errPGRowUnreadable marks the error of a row put away that does not read
+// back (pgPackedImages.image): an internal error, never one of the table's
+// files, so a reader that reports it must not send anyone to look at them.
+var errPGRowUnreadable = errors.New("a changed row the fold held as bytes does not read back")
+
+// errPGFoldInternal marks a refusal of the fold's own bookkeeping of the rows
+// it holds as bytes (pgCarry, pgFillFromBase): a fault of this build, not of
+// the data, so nothing that reports it may advise a new snapshot.
+var errPGFoldInternal = errors.New("an internal error of this build, not a fault of the data: a new snapshot does not cure it, report it")
 
 // pgPackedImages is the rows a full-table fold of one PostgreSQL table put
 // away. nil holds none, and every method then reads RowAfter.
@@ -182,7 +193,7 @@ func (p *pgPackedImages) image(key string, ev *query.ResultRow) (map[string]any,
 	}
 	img, err := unpackPGRow(row, p.names)
 	if err != nil {
-		return nil, fmt.Errorf("internal: the row %s.%s holds for key %q does not read back: %w", p.schema, p.table, key, err)
+		return nil, fmt.Errorf("internal: %s.%s, key %q: %w: %w", p.schema, p.table, key, errPGRowUnreadable, err)
 	}
 	return img, nil
 }
@@ -226,8 +237,10 @@ func (p *pgPackedImages) bytes(key string, ev *query.ResultRow) int64 {
 }
 
 // allocBytes is at least what an allocation of n bytes takes: the runtime
-// rounds a small one up to its size class (up to 1/8 more, and more than that
-// below 128 bytes) and a large one to whole 8 KiB pages.
+// rounds a small one up to its size class and a large one (past 32 KiB) to
+// whole 8 KiB pages. Between two classes the step is up to about 18 % (6913
+// bytes take 8192, 28673 take 32768) and more below 128 bytes, so a quarter
+// plus 16 bytes covers every class.
 func allocBytes(n int) int64 {
 	if n <= 0 {
 		return 0
@@ -235,5 +248,20 @@ func allocBytes(n int) int64 {
 	if n > 32<<10 {
 		return int64(n) + 8<<10
 	}
-	return int64(n) + int64(n)/8 + 16
+	return int64(n) + int64(n)/4 + 16
+}
+
+// refusesRowless reports whether a change that is not a DELETE and leaves no
+// row stops the merge (mergeCore.RefuseRowless), as it does too whenever the
+// merge was handed rows put away.
+func (in mergeCore) refusesRowless() bool {
+	return in.RefuseRowless || in.Packed != nil
+}
+
+// rowlessChangeErr is the merge's refusal of such a change: the table would
+// be written without a row its last change left.
+func rowlessChangeErr(schema, table, key string, ev *query.ResultRow) error {
+	return fmt.Errorf("%s.%s: the last change of key %q (event %d, %v) leaves a row and no row was handed to the merge for it: "+
+		"its row image is missing from the index or could not be read, or the fold's rows were not passed on (an internal error); "+
+		"nothing is written for the table", schema, table, key, ev.EventID, ev.EventType)
 }

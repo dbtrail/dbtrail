@@ -2496,6 +2496,13 @@ type mergeCore struct {
 	// Packed is mergeInput.Packed: the rows of Changes a PostgreSQL fold put
 	// away, decoded as each is emitted. nil for every other caller.
 	Packed *pgPackedImages
+	// RefuseRowless makes a change that is not a DELETE and leaves no row an
+	// error instead of a logged skip: set by the PostgreSQL writers, whose
+	// fold puts rows away (#3447). There a change with no row is a row that
+	// was put away and not handed in, or an image the index could not
+	// read, and skipping it would drop an updated row with nothing to say
+	// so. A MySQL or MariaDB merge keeps the logged skip.
+	RefuseRowless bool
 	// Spill, when set, holds the changes on disk instead of Changes (#1107):
 	// the merge then runs in passes, each over the groups that fit under the
 	// fold's in-memory limit. See changespill.go.
@@ -2810,6 +2817,9 @@ func scanBaselineQuery(ctx context.Context, ddb *sql.DB, q string, in mergeCore,
 				// otherwise emit an all-NULL tuple. This indicates a
 				// corrupt event or parser bug, not a normal code path.
 				if after == nil {
+					if in.refusesRowless() {
+						return read, rowlessChangeErr(in.Schema, in.Table, pk, ev)
+					}
 					slog.Error("event has nil RowAfter; skipping to avoid emitting all-NULL tuple",
 						"schema", in.Schema, "table", in.Table, "pk", pk,
 						"event_type", ev.EventType, "event_id", ev.EventID)
@@ -2858,6 +2868,9 @@ func emitLeftoverChanges(in mergeCore, changes map[string]*query.ResultRow, emit
 			return err
 		}
 		if after == nil {
+			if in.refusesRowless() {
+				return rowlessChangeErr(in.Schema, in.Table, pk, ev)
+			}
 			slog.Error("event has nil RowAfter; skipping to avoid emitting all-NULL tuple",
 				"schema", in.Schema, "table", in.Table, "pk", pk,
 				"event_type", ev.EventType, "event_id", ev.EventID)
