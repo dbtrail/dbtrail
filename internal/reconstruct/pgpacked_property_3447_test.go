@@ -151,7 +151,7 @@ func TestPGPacked_carriesAsTheUnpackedFold_3447(t *testing.T) {
 	for name, pages := range map[string][][]query.ResultRow{
 		"an insert, then an update that leaves the value":                        {{ins3(1, 0x700, "s", "big")}, {upd3(2, 0x710, "t", u)}},
 		"a nearer change arrives after the value was carried from a farther one": {{ins3(1, 0x700, "s", "old")}, {upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "s", "new")}},
-		"a nearer change that leaves the value too changes nothing":             {{ins3(1, 0x700, "s", "old")}, {upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "x", u)}},
+		"a nearer change that leaves the value too changes nothing":              {{ins3(1, 0x700, "s", "old")}, {upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "x", u)}},
 		"the last change arrives first, then the nearer one, then the farther":   {{upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "s", "new")}, {ins3(1, 0x700, "s", "old")}},
 		"a delete that arrives late takes the value back":                        {{ins3(1, 0x700, "s", "first")}, {upd3(4, 0x730, "t", u)}, {del3(2, 0x710)}},
 		"and the insert after it gives the row's own":                            {{ins3(1, 0x700, "s", "first")}, {upd3(4, 0x730, "t", u)}, {del3(2, 0x710)}, {ins3(3, 0x720, "s", "second")}},
@@ -637,8 +637,6 @@ func TestPGTail_bytesNotBelowTheHeap_3447(t *testing.T) {
 	}
 	t.Fatalf("the tail counts less than it holds in every reading: %s", strings.Join(seen, "; "))
 }
-
-
 
 // p3447Why is the start of the first refusal in an outcome, to count them by.
 func p3447Why(s string) string {
