@@ -10,6 +10,8 @@ import (
 
 const gib3442 = int64(1) << 30
 
+const mib3442 = int64(1) << 20
+
 // The progress line of a running full read (#3442), every case written out
 // so the words are read, not assumed.
 func TestReadProgressLine(t *testing.T) {
@@ -44,7 +46,21 @@ func TestReadProgressLine(t *testing.T) {
 			"the tables are read; writing the copy: 0 of 167 tables"},
 		{"mysql write, more tables than counted (created since)",
 			progressSample{step: console.ReadStepWrite, tables: 2, tablesDone: 3, bytesDone: gib3442, bytesLeft: 10, elapsed: time.Minute},
-			"the tables are read; writing the copy: 3 tables written, less than a minute left"},
+			"the tables are read; writing the copy: 3 tables written, almost done"},
+		// The last stretch says no time at all (Dani, 2026-12-04): a time
+		// left under a minute is "almost done", in each step.
+		{"mysql dump, under a minute left for this part",
+			progressSample{step: console.ReadStepDump, tables: 3, bytes: 1000 * mib3442, bytesDone: 990 * mib3442, elapsed: 10 * time.Minute},
+			"reading the tables: 990.0 MiB of about 1000.0 MiB read (about 99.0 MiB/min), almost done with this part; the copy is written from them next"},
+		{"mysql write, exactly a minute left",
+			progressSample{step: console.ReadStepWrite, tables: 2, tablesDone: 1, bytesDone: 600, bytesLeft: 60, elapsed: 10 * time.Minute},
+			"the tables are read; writing the copy: 1 of 2 tables, about 1 minute left"},
+		{"mysql write, nothing left to write",
+			progressSample{step: console.ReadStepWrite, tables: 2, tablesDone: 2, bytesDone: 600, elapsed: 10 * time.Minute},
+			"the tables are read; writing the copy: 2 of 2 tables, almost done"},
+		{"postgres copy, under a minute left",
+			progressSample{step: console.ReadStepCopy, tables: 2, tablesDone: 1, bytes: 1000, bytesDone: 990, elapsed: 10 * time.Minute},
+			"1 of 2 tables, 990 B of about 1000 B (about 99 B/min), almost done"},
 		{"mysql write, no estimate",
 			progressSample{step: console.ReadStepWrite, tablesDone: 1, elapsed: time.Minute},
 			"the tables are read; writing the copy: 1 table written"},
@@ -72,8 +88,12 @@ func TestReadProgressLine(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := progressLine(c.in)
+			t.Log(got)
 			if got != c.want {
 				t.Errorf("\n got %q\nwant %q", got, c.want)
+			}
+			if strings.Contains(got, "almost done left") || strings.Count(got, "almost done") > 1 || strings.Contains(got, "less than a minute") {
+				t.Errorf("the last stretch said wrong: %s", got)
 			}
 			if c.in.step == console.ReadStepCopy {
 				for _, w := range []string{"MySQL", "mydumper", "dump"} {
@@ -83,6 +103,32 @@ func TestReadProgressLine(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTimeLeft(t *testing.T) {
+	for _, c := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "almost done"},
+		{30 * time.Second, "almost done"},
+		{59 * time.Second, "almost done"},
+		{-time.Minute, "almost done"},
+		{time.Minute, "about 1 minute left"},
+		{89 * time.Second, "about 1 minute left"},
+		{20 * time.Minute, "about 20 minutes left"},
+		{2 * time.Hour, "about 2 hours left"},
+	} {
+		if got := timeLeft(c.d, " left"); got != c.want {
+			t.Errorf("timeLeft(%v) = %q, want %q", c.d, got, c.want)
+		}
+	}
+	if got := timeLeft(30*time.Second, " left for this part"); got != "almost done with this part" {
+		t.Errorf("a part under a minute: %q", got)
+	}
+	if got := timeLeft(5*time.Minute, " left for this part"); got != "about 5 minutes left for this part" {
+		t.Errorf("a part of five minutes: %q", got)
 	}
 }
 
