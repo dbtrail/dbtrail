@@ -708,6 +708,12 @@ func TestDbtrailCLI_saysDotSlashInItsOwnFolder(t *testing.T) {
 			}
 			return "./DBTrail.sh"
 		}, here: "", prog: "/DBTrail.sh"},
+		{name: "a lower-case file name the program would not take", in: inStack, prep: func(t *testing.T, stack string) string {
+			if err := os.Rename(filepath.Join(stack, "dbtrail"), filepath.Join(stack, "dbtrail.sh")); err != nil {
+				t.Fatal(err)
+			}
+			return "./dbtrail.sh"
+		}, here: "", prog: "/dbtrail.sh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var prep func(string) string
