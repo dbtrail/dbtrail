@@ -65,3 +65,23 @@ func TestMonitorDoctorUnsavedPGLoopback(t *testing.T) {
 		t.Errorf("the detail carries the DSN's password: %q", r.Checks[0].Detail)
 	}
 }
+
+// The console's checks ask for what was typed, and name no option of
+// bintrail-pg.
+func TestDoctorUnsavedPostgresNamesNoBintrailPGOption(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := closed.Addr().String()
+	closed.Close()
+	m := &monitorSupervisor{baseCtx: context.Background(), jobs: map[string]*monitorJob{}, loopbackRetry: func(string, string) string { return "" }}
+	r, err := m.DoctorUnsaved(context.Background(), console.ServerEntry{ID: "pg1", Name: "shop", Flavor: console.FlavorPostgres,
+		SourceDSN: "postgres://dbtrail:pw@" + addr + "/shop?sslmode=disable&connect_timeout=3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Checks[0].Remediation; !strings.HasPrefix(got, "Check the host and the port") {
+		t.Errorf("remediation %q", got)
+	}
+}
