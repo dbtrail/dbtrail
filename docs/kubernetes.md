@@ -43,12 +43,12 @@ what stop it. For a MySQL outside the cluster, the host is the address your
 nodes leave with.
 
 ```sql
-CREATE USER 'dbtrail'@'10.42.%' IDENTIFIED BY '<password>';
+CREATE USER 'dbtrail'@'10.42.%' IDENTIFIED BY <quoted password>;
 GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'10.42.%';
 GRANT SELECT, SHOW VIEW ON shop.* TO 'dbtrail'@'10.42.%';
 
 -- the account port 3309 sends light reads to your MySQL with
-CREATE USER 'dbtrail_fwd'@'10.42.%' IDENTIFIED BY '<another password>';
+CREATE USER 'dbtrail_fwd'@'10.42.%' IDENTIFIED BY <another quoted password>;
 GRANT SELECT ON shop.* TO 'dbtrail_fwd'@'10.42.%';
 ```
 
