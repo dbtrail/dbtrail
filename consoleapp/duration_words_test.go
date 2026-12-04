@@ -19,16 +19,16 @@ func TestEveryWords(t *testing.T) {
 		"2d":   "2 days",
 		" 5m ": "5 minutes",
 		// Not that shape (a newer daemon's, or Go's): as it is.
-		"":       "",
-		"m":      "m",
-		"0m":     "0m",
-		"-5m":    "-5m",
-		"1.5h":   "1.5h",
-		"5M":     "5M",
-		"5s":     "5s",
-		"1h30m":  "1h30m",
-		"5 m":    "5 m",
-		"weekly": "weekly",
+		"":                      "",
+		"m":                     "m",
+		"0m":                    "0m",
+		"-5m":                   "-5m",
+		"1.5h":                  "1.5h",
+		"5M":                    "5M",
+		"5s":                    "5s",
+		"1h30m":                 "1h30m",
+		"5 m":                   "5 m",
+		"weekly":                "weekly",
 		"99999999999999999999m": "99999999999999999999m",
 	} {
 		if got := everyWords(in); got != want {
@@ -51,8 +51,8 @@ func TestSpanWords(t *testing.T) {
 		6 * time.Hour:                  "6 hours",
 		6*time.Hour + 10*time.Minute:   "6 hours and 10 minutes",
 		time.Hour + 2*time.Minute + 3*time.Second: "1 hour, 2 minutes and 3 seconds",
-		30 * time.Hour:                            "30 hours",
-		-90 * time.Second:                         "1 minute and 30 seconds",
+		30 * time.Hour:    "30 hours",
+		-90 * time.Second: "1 minute and 30 seconds",
 	} {
 		if got := spanWords(d); got != want {
 			t.Errorf("spanWords(%s) = %q, want %q", d, got, want)
