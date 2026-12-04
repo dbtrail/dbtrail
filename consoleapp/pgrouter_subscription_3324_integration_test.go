@@ -115,11 +115,11 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 
 	// Nothing of the text anywhere: the logs at debug level, the audit
 	// records, the port's status with its per-statement table, the source.
-	if strings.Contains(logs.String(), subMarker) {
-		t.Errorf("the password reached the log:\n%s", excerpt(logs.String(), subMarker))
+	if leaked(logs.String()) {
+		t.Errorf("the password reached the log:\n%s", excerpt(strings.ToLower(logs.String()), strings.ToLower(subMarker)))
 	}
 	for _, ev := range rec.Events() {
-		if b, _ := json.Marshal(ev); strings.Contains(string(b), subMarker) {
+		if b, _ := json.Marshal(ev); leaked(string(b)) {
 			t.Errorf("the password reached an audit record: %s", b)
 		}
 	}
@@ -127,18 +127,24 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(status), subMarker) {
-		t.Errorf("the password reached the port's status:\n%s", excerpt(string(status), subMarker))
+	if leaked(string(status)) {
+		t.Errorf("the password reached the port's status:\n%s", excerpt(strings.ToLower(string(status)), strings.ToLower(subMarker)))
 	}
 	if strings.Contains(strings.ToLower(string(status)), "subscription") {
 		t.Errorf("a subscription statement was counted in the port's status:\n%s", excerpt(strings.ToLower(string(status)), "subscription"))
 	}
-	if got := one(ctx, source, "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%"+subMarker+"%' AND pid <> pg_backend_pid()"); got != "0" {
+	if got := one(ctx, source, "SELECT count(*) FROM pg_stat_activity WHERE query ILIKE '%"+subMarker+"%' AND pid <> pg_backend_pid()"); got != "0" {
 		t.Errorf("the source saw the text: %s", got)
 	}
 	if got := one(ctx, source, "SELECT count(*) FROM pg_subscription"); got != "0" {
 		t.Errorf("the source holds %s subscriptions", got)
 	}
+}
+
+// leaked says whether s holds the marker, in any case: the port's
+// fingerprint of a statement writes its words in lower case.
+func leaked(s string) bool {
+	return strings.Contains(strings.ToLower(s), strings.ToLower(subMarker))
 }
 
 // excerpt is the text around each place s holds sub, for a failure message.
