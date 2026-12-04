@@ -353,6 +353,11 @@ func TestChangeOnALiveCapture(t *testing.T) {
 		if code != 1198 || msg != "This operation cannot be performed as you have a running slave 'shop'; run STOP SLAVE 'shop' first" {
 			t.Errorf("%+v, MariaDB's form: %d %q, want MariaDB's 1198", st, code, msg)
 		}
+		// The same host it has: MySQL refuses it on a running channel too,
+		// though the web interface would see nothing to refuse.
+		if code, msg := execErr(db, "CHANGE REPLICATION SOURCE TO SOURCE_HOST='db1' FOR CHANNEL 'shop'"); code != 3021 {
+			t.Errorf("%+v, the same host again: %d %q, want 3021", st, code, msg)
+		}
 		// Ignored options only: taken, with their warnings, nothing changed.
 		if code, msg := execErr(db, "CHANGE REPLICATION SOURCE TO SOURCE_HEARTBEAT_PERIOD=5 FOR CHANNEL 'shop'"); code != 0 || len(warnings(t, db)) != 1 {
 			t.Errorf("%+v, an ignored option alone: %d %s", st, code, msg)
