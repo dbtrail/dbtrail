@@ -497,7 +497,9 @@ func TestStopErrorKeepsTheLossNote(t *testing.T) {
 		{Name: "b2", DSN: "root:x@tcp(127.0.0.1:1)/idx_b", SourceDSN: "dbtrail:p@tcp(db2:3306)/"},
 	}, mon, true)
 	a, b := added[0].ID, added[1].ID
+	mon.mu.Lock()
 	mon.losses = map[string]console.ReplicaLoss{a: {Lost: true, Detail: "gap A"}, b: {Lost: true, Detail: "gap B"}}
+	mon.mu.Unlock()
 	db := openAdmin(t, addr, pw)
 
 	mon.set(a, console.MonitorStatus{State: "running"})
