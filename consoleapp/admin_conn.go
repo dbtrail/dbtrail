@@ -21,11 +21,16 @@ var errAdminOnly = gomysql.NewError(gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR,
 	"this connection logged in with the web console's login, which answers replication statements only "+
 		"(CHANGE REPLICATION SOURCE TO, START REPLICA, STOP REPLICA, SHOW REPLICA STATUS); log in with a server's name to query it")
 
-// errAdminNotYet answers a replication statement this version reads and
-// does not run yet: CHANGE and RESET.
-var errAdminNotYet = gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET,
-	"this version of DBTrail reads this replication statement and does not run it yet (it runs SHOW REPLICA STATUS, START REPLICA and STOP REPLICA): "+
-		"add, start and stop the databases DBTrail records in the web interface, or with bintrail-console server add, server start and server stop")
+// errResetAll and errReset answer RESET REPLICA ALL and RESET REPLICA
+// (#3257): removing a source deletes what DBTrail recorded of it, which is
+// asked and confirmed where it is shown, not done by a statement.
+var (
+	errResetAll = gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET,
+		"RESET REPLICA ALL is not supported: to remove a source, use the web console (Servers) or `bintrail-console server remove <name>`, which asks before deleting")
+	errReset = gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET,
+		"RESET REPLICA is not supported: DBTrail keeps where its capture is on its own, and starting it over leaves a gap in what it recorded, so it is not done by a statement; "+
+			"to start a source over, remove it (web console, Servers) and add it again with CHANGE REPLICATION SOURCE TO")
+)
 
 // errAdminPrepared answers a replication statement sent as a prepared
 // statement: MySQL takes some of them that way, this port does not.
@@ -103,27 +108,36 @@ func (r *routingHandler) adminAnswer(query string) (*gomysql.Result, error) {
 }
 
 // adminStatement answers a statement that is not the client's own chatter:
-// SHOW REPLICA STATUS and its spellings, START and STOP REPLICA; the
+// SHOW REPLICA STATUS and its spellings, START and STOP REPLICA, CHANGE
+// REPLICATION SOURCE TO and CHANGE REPLICATION FILTER; RESET's refusal; the
 // reader's refusal for a replication statement it cannot read;
-// errAdminNotYet for one it reads and this version does not run;
 // errAdminOnly for anything else. notes are what SHOW WARNINGS lists after
 // a statement that ran.
 func (r *routingHandler) adminStatement(query string) (*gomysql.Result, []adminNote, error) {
 	st, err := replicastmt.Parse(query)
 	var re *replicastmt.Error
 	switch {
-	case err == nil && (st.Verb == replicastmt.VerbShow || st.Verb == replicastmt.VerbStart || st.Verb == replicastmt.VerbStop):
+	case err == nil && st.Verb == replicastmt.VerbReset && st.ResetAll:
+		return nil, nil, errResetAll
+	case err == nil && st.Verb == replicastmt.VerbReset:
+		return nil, nil, errReset
+	case err == nil:
 		if r.adminVia == nil {
 			return nil, nil, gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, "Fatal error: this connection has no web interface to ask")
 		}
-		if st.Verb == replicastmt.VerbShow {
+		var notes []adminNote
+		switch st.Verb {
+		case replicastmt.VerbShow:
 			res, err := r.adminVia.showReplicaStatus(r.admin, st)
 			return res, nil, err
+		case replicastmt.VerbChangeSource:
+			notes, err = r.adminVia.changeReplicationSource(r.admin, st)
+		case replicastmt.VerbChangeFilter:
+			notes, err = r.adminVia.changeReplicationFilter(r.admin, st)
+		default:
+			notes, err = r.adminVia.startStopReplica(r.admin, st)
 		}
-		notes, err := r.adminVia.startStopReplica(r.admin, st)
 		return nil, notes, err
-	case err == nil:
-		return nil, nil, errAdminNotYet
 	case errors.As(err, &re):
 		return nil, nil, gomysql.NewError(re.Code, re.Message)
 	}
