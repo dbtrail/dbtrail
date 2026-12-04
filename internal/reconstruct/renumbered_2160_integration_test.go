@@ -143,7 +143,9 @@ func TestRefresh_afterTheBinlogNumberingStartsOver_refusesUntilAFullSnapshot(t *
 					t.Fatal(err)
 				}
 				m := reconstruct.ParseEventMark(md.EventMark)
-				if m == nil || *m != (reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200}) || md.BinlogFile != "binlog.000007" || md.BinlogPos != 200 {
+				// With the number of the newest server change: none yet, 0 (#3497).
+				if m == nil || m.ID != 10 || m.File != "binlog.000007" || m.End != 200 || m.ServerUUID != "" ||
+					m.ServerChange == nil || *m.ServerChange != 0 || md.BinlogFile != "binlog.000007" || md.BinlogPos != 200 {
 					t.Fatalf("first refresh's footer: anchor %s:%d, event mark %q; want binlog.000007:200 and the mark of event 10", md.BinlogFile, md.BinlogPos, md.EventMark)
 				}
 			}
