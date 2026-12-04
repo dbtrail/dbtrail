@@ -263,6 +263,20 @@ func changeEndToEnd(t *testing.T, flavor, dsn string, clients bool) {
 	if code, msg := execErr(r.admin, stopCmd); code != 0 {
 		t.Fatalf("STOP: %d %s", code, msg)
 	}
+	if !maria {
+		// GTIDs asked of a source captured by position: MySQL's 1777.
+		var gtidMode string
+		_ = srcDB.QueryRow("SELECT @@GLOBAL.gtid_mode").Scan(&gtidMode)
+		code, msg := execErr(r.admin, change("shop", "SOURCE_AUTO_POSITION=1"))
+		t.Logf("SOURCE_AUTO_POSITION=1, the source's gtid_mode %s: %d %s %q", gtidMode, code, msg, warnings(t, r.admin))
+		if want := uint16(0); gtidMode == "OFF" {
+			if code != 1777 {
+				t.Errorf("SOURCE_AUTO_POSITION=1 on a source captured by position: %d %s, want 1777", code, msg)
+			}
+		} else if code != want {
+			t.Errorf("SOURCE_AUTO_POSITION=1 on a source captured by GTID: %d %s, want it taken", code, msg)
+		}
+	}
 	if !clients {
 		return
 	}

@@ -506,3 +506,39 @@ func TestChangeScrubsWhatTheConsoleRepeats(t *testing.T) {
 		t.Errorf("the router's log holds a password:\n%s", logs.String())
 	}
 }
+
+// flipMonitor answers its first status read stopped and every later one
+// running: capture started by someone else between the router's reading
+// and the web interface's.
+type flipMonitor struct {
+	deriveMonitor
+	reads int
+}
+
+func (m *flipMonitor) Status(id string) console.MonitorStatus {
+	m.mu.Lock()
+	m.reads++
+	first := m.reads == 1
+	m.mu.Unlock()
+	if first {
+		return console.MonitorStatus{State: "stopped"}
+	}
+	return console.MonitorStatus{State: "running"}
+}
+
+// TestChangeStartedBetweenTheReadings: the web interface's own refusal of
+// an edit under a live capture reads as MySQL's 3021 too.
+func TestChangeStartedBetweenTheReadings(t *testing.T) {
+	const pw = "Adm1n-pass"
+	mon := &flipMonitor{deriveMonitor: deriveMonitor{&stubMonitor{}}}
+	addr, reg, added := replicaConsoleCtrl(t, pw, []console.ServerEntry{{Name: "shop", DSN: "u:p@tcp(127.0.0.1:1)/i", SourceDSN: "repl:old@tcp(db1:3306)/"}},
+		mon, true, func(a *adminLogin) { a.readLoss = mon.loss })
+	db := openAdmin(t, addr, pw)
+	code, msg := execErr(db, "CHANGE REPLICATION SOURCE TO SOURCE_HOST='db2' FOR CHANNEL 'shop'")
+	if code != 3021 {
+		t.Errorf("started between the readings: %d %s, want 3021", code, msg)
+	}
+	if e, _ := reg.Get(added[0].ID); !strings.Contains(e.SourceDSN, "@tcp(db1:3306)") {
+		t.Errorf("the source changed under a live capture: %q", e.SourceDSN)
+	}
+}
