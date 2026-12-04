@@ -39,11 +39,11 @@ func TestPackaging_theRouterConsoleURLLineIsTheTemplates(t *testing.T) {
 func TestPackaging_postinstallAddsTheRouterConsoleURLOnlyWhereNothingNamesIt(t *testing.T) {
 	const added = "Added " + consoleURLLine + " to "
 	for _, tc := range []struct {
-		name     string
-		settings string
-		options  string // "" = no option file
-		want     string // the file after; "" = unchanged
-		elsewhere bool  // the web interface is not where the line says: say so
+		name      string
+		settings  string
+		options   string // "" = no option file
+		want      string // the file after; "" = unchanged
+		elsewhere bool   // the web interface is not where the line says: say so
 	}{
 		{name: "no line", settings: "BINTRAIL_INDEX_DSN=u:p@tcp(db:3306)/idx\n",
 			want: "BINTRAIL_INDEX_DSN=u:p@tcp(db:3306)/idx\n" + consoleURLLine + "\n"},
