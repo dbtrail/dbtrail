@@ -234,6 +234,10 @@ func (r *foldResult) fold(ev *query.ResultRow, opts foldOptions) {
 	kept := retainEvent(ev)
 	if opts.pg {
 		r.trimPG(kept)
+		// The row put away (pgpacked.go), or the image kept: after pgCarry,
+		// which says whether the key carries a value from an earlier change.
+		_, carried := r.pgSrc[ev.PKValues]
+		r.pgPacked.pack(ev.PKValues, kept, carried)
 	}
 	r.Changes[ev.PKValues] = kept
 }
@@ -460,6 +464,11 @@ type foldConfig struct {
 	// text as captured (bytea as hex), with no ENUM ordinals and no base64
 	// to decode, so neither decoding pass runs.
 	PG bool
+	// PGColumns, for a PostgreSQL fold (PG), are the table's columns: a
+	// change's row that holds exactly these, each a text or NULL, is held
+	// as one run of bytes until it is read (pgpacked.go, #3447). Empty puts
+	// nothing away. Not read without PG.
+	PGColumns []string
 	// NeverPartitionedBefore is query.FetchMergedOptions' field of that
 	// name; zero for every fold but a PostgreSQL one that proved it.
 	NeverPartitionedBefore time.Time
@@ -484,7 +493,9 @@ type foldResult struct {
 	// page 1 and again in page 3 holds whichever of the two the binary log
 	// holds later. Once the fold spills, this map only holds the pages since
 	// the last drain and the same choice is made again when a group is read
-	// back (changeSpill.load).
+	// back (changeSpill.load). In a fold that puts rows away (pgPacked) a
+	// change whose row was put away has RowAfter nil: read it through
+	// pgPacked.image, never as a change that leaves no row.
 	Changes map[string]*query.ResultRow
 
 	// pgText is the schema name, the table name and the LSN text of the last
@@ -496,6 +507,12 @@ type foldResult struct {
 	// from (pgCarry). pgUSeen: the fold met one.
 	pgSrc   map[string]map[string]pgColSrc
 	pgUSeen bool
+
+	// pgPacked holds the rows of the changes a full-table fold of a
+	// PostgreSQL table put away (pgpacked.go); nil for any other fold, which
+	// keeps every image in its change. Every reader of a change's row in such
+	// a fold reads it through pgPacked.image.
+	pgPacked *pgPackedImages
 
 	// Total is the number of events folded across every page (the
 	// archive-inclusive, deduplicated count — the same number the old
@@ -636,6 +653,24 @@ func sampledChangeBytes(m map[string]*query.ResultRow) (total, perRow int64) {
 	return perRow * int64(len(m)), perRow
 }
 
+// sampledChangeBytes is sampledChangeBytes of the fold's changes, a row
+// put away counted as its bytes (pgPackedImages.bytes) where its change holds
+// no image.
+func (r *foldResult) sampledChangeBytes() (total, perRow int64) {
+	if r.pgPacked == nil || len(r.Changes) == 0 {
+		return sampledChangeBytes(r.Changes)
+	}
+	var sum, seen int64
+	for k, ev := range r.Changes {
+		sum += approxChangeBytes(ev) + r.pgPacked.bytes(k, ev)
+		if seen++; seen == changeSampleRows {
+			break
+		}
+	}
+	perRow = max(1, sum/seen)
+	return perRow * int64(len(r.Changes)), perRow
+}
+
 // admitPage is admit with no size budget.
 func (r *foldResult) admitPage(limit int64, tables int, spill bool) error {
 	return r.admit(limit, 0, tables, spill)
@@ -659,7 +694,7 @@ func (r *foldResult) admit(limit, maxBytes int64, tables int, spill bool) error 
 		overRows := limit > 0 && int64(len(r.Changes)) > limit
 		var total int64
 		if spill && maxBytes > 0 {
-			total, _ = sampledChangeBytes(r.Changes)
+			total, _ = r.sampledChangeBytes()
 		}
 		if !overRows && (maxBytes <= 0 || total <= maxBytes) {
 			return nil
@@ -675,10 +710,13 @@ func (r *foldResult) admit(limit, maxBytes int64, tables int, spill bool) error 
 		s.maxBytes = maxBytes
 		r.Spill = s
 	}
-	if err := r.Spill.drainTxn(r.Changes, r.pgTxn); err != nil {
+	// The rows put away go to disk decoded, as a fold that puts none away
+	// writes them: what is read back is the same either way.
+	if err := r.Spill.drainTxn(r.Changes, r.pgTxn, r.pgPacked); err != nil {
 		return err
 	}
 	r.Changes = make(map[string]*query.ResultRow)
+	r.pgPacked.reset()
 	// The records go to disk with the changes and start again empty, which
 	// gives the memory back. A change that follows is linked to the record
 	// on disk when the group is read back; a transaction delivered twice
@@ -816,6 +854,17 @@ func verifyFoldCoverage(ctx context.Context, fc foldConfig) error {
 	return query.VerifyMergedCoverage(ctx, fc.DB, foldFetchOptions(fc))
 }
 
+// newFoldResult is the empty result foldEventWindow folds fc's window into:
+// one that puts rows away (pgPacked) only for a PostgreSQL fold given its
+// columns. A MySQL or MariaDB fold never does, whatever else fc holds.
+func newFoldResult(fc foldConfig) *foldResult {
+	res := &foldResult{Changes: make(map[string]*query.ResultRow)}
+	if fc.PG {
+		res.pgPacked = newPGPackedImages(fc.Schema, fc.Table, fc.PGColumns)
+	}
+	return res
+}
+
 // foldEventWindow streams the event window described by fc and folds it into a
 // change map, running the per-event correctness guards on the way.
 //
@@ -839,7 +888,7 @@ func verifyFoldCoverage(ctx context.Context, fc foldConfig) error {
 // pkChangingUpdate/checkChangesToast on the map at all — a nil-before-image map
 // would make those calls unconditionally pass while still reading as guards.
 func foldEventWindow(ctx context.Context, fc foldConfig) (*foldResult, error) {
-	res := &foldResult{Changes: make(map[string]*query.ResultRow)}
+	res := newFoldResult(fc)
 	// A spill is deleted on every way out but success, a panic included: the
 	// per-table recover in ReconstructTables keeps the daemon running, and a
 	// spill left behind can hold gigabytes of temp disk.

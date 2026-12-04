@@ -2204,7 +2204,7 @@ func prepareMerge(ctx context.Context, in mergeInput) ([]string, error) {
 // the whole fold's in memory, or one pass's in a spilled merge (#1107), where
 // the fold's own map is empty.
 func checkPostBaselineColumns(in mergeInput, changes map[string]*query.ResultRow, colNames []string) error {
-	extra := postBaselineColumns(changes, colNames)
+	extra := postBaselineColumnsOf(changes, colNames, in.Packed)
 	if in.PG && len(in.PGGenerated) > 0 && len(extra) > 0 {
 		kept := extra[:0]
 		for _, col := range extra {
@@ -2274,6 +2274,10 @@ type mergeInput struct {
 	// and the query-text fields), which is why no guard reading a before-image
 	// may run against this map — see the note above mergeBaselineIntoWriter.
 	Changes map[string]*query.ResultRow
+	// Packed holds the rows of Changes a PostgreSQL fold put away
+	// (foldResult.pgPacked, #3447); nil for every other fold. Each is read
+	// through it: such a change's own RowAfter is nil.
+	Packed *pgPackedImages
 	// Spill holds the changes on disk when the fold passed its in-memory limit
 	// (#1107), and Changes is then empty. See mergeCore.Spill.
 	Spill *changeSpill
@@ -2453,6 +2457,7 @@ func mergeBaselineIntoWriter(ctx context.Context, in mergeInput, rep *TableRepor
 		Table:             in.Table,
 		PKCols:            in.PKCols,
 		Changes:           in.Changes,
+		Packed:            in.Packed,
 		Spill:             in.Spill,
 		Narrowings:        in.Narrowings,
 		CheckPass: func(m map[string]*query.ResultRow) error {
@@ -2488,6 +2493,9 @@ type mergeCore struct {
 	Table             string
 	PKCols            []metadata.ColumnMeta
 	Changes           map[string]*query.ResultRow
+	// Packed is mergeInput.Packed: the rows of Changes a PostgreSQL fold put
+	// away, decoded as each is emitted. nil for every other caller.
+	Packed *pgPackedImages
 	// Spill, when set, holds the changes on disk instead of Changes (#1107):
 	// the merge then runs in passes, each over the groups that fit under the
 	// fold's in-memory limit. See changespill.go.
@@ -2791,19 +2799,26 @@ func scanBaselineQuery(ctx context.Context, ddb *sql.DB, q string, in mergeCore,
 				stats.DeletesSkipped++
 				continue
 			case event.EventUpdate, event.EventInsert:
+				// A row a PostgreSQL fold put away, decoded; read once, so
+				// let go of here, as the change is above.
+				after, err := in.Packed.image(pk, ev)
+				if err != nil {
+					return read, err
+				}
+				in.Packed.forget(pk, ev)
 				// Defensive: a non-DELETE event with nil RowAfter would
 				// otherwise emit an all-NULL tuple. This indicates a
 				// corrupt event or parser bug, not a normal code path.
-				if ev.RowAfter == nil {
+				if after == nil {
 					slog.Error("event has nil RowAfter; skipping to avoid emitting all-NULL tuple",
 						"schema", in.Schema, "table", in.Table, "pk", pk,
 						"event_type", ev.EventType, "event_id", ev.EventID)
 					continue
 				}
-				if err := in.Narrowings.CheckRow(ev.RowAfter, ev); err != nil {
+				if err := in.Narrowings.CheckRow(after, ev); err != nil {
 					return read, err
 				}
-				if err := emit(ev.RowAfter); err != nil {
+				if err := emit(after); err != nil {
 					return read, err
 				}
 				stats.UpdatesApplied++
@@ -2838,16 +2853,20 @@ func emitLeftoverChanges(in mergeCore, changes map[string]*query.ResultRow, emit
 		if ev.EventType == event.EventDelete {
 			continue
 		}
-		if ev.RowAfter == nil {
+		after, err := in.Packed.image(pk, ev)
+		if err != nil {
+			return err
+		}
+		if after == nil {
 			slog.Error("event has nil RowAfter; skipping to avoid emitting all-NULL tuple",
 				"schema", in.Schema, "table", in.Table, "pk", pk,
 				"event_type", ev.EventType, "event_id", ev.EventID)
 			continue
 		}
-		if err := in.Narrowings.CheckRow(ev.RowAfter, ev); err != nil {
+		if err := in.Narrowings.CheckRow(after, ev); err != nil {
 			return err
 		}
-		if err := emit(ev.RowAfter); err != nil {
+		if err := emit(after); err != nil {
 			return err
 		}
 		stats.InsertsEmitted++
@@ -3995,13 +4014,31 @@ func zipMap(cols []string, vals []any) map[string]any {
 // dropped silently; mergeBaselineIntoWriter calls this up front to refuse the
 // run instead (#602). DELETE events carry no row_after and are skipped.
 func postBaselineColumns(changes map[string]*query.ResultRow, colNames []string) []string {
+	return postBaselineColumnsOf(changes, colNames, nil)
+}
+
+// postBaselineColumnsOf is postBaselineColumns over changes some of whose
+// rows a PostgreSQL fold put away (packed): such a row holds exactly
+// packed.names, without decoding it.
+func postBaselineColumnsOf(changes map[string]*query.ResultRow, colNames []string, packed *pgPackedImages) []string {
 	baseline := make(map[string]struct{}, len(colNames))
 	for _, c := range colNames {
 		baseline[c] = struct{}{}
 	}
 	extra := make(map[string]struct{})
-	for _, ev := range changes {
-		if ev == nil || ev.EventType == event.EventDelete || ev.RowAfter == nil {
+	for k, ev := range changes {
+		if ev == nil || ev.EventType == event.EventDelete {
+			continue
+		}
+		if _, ok := packed.held(k, ev); ok {
+			for _, col := range packed.names {
+				if _, ok := baseline[col]; !ok {
+					extra[col] = struct{}{}
+				}
+			}
+			continue
+		}
+		if ev.RowAfter == nil {
 			continue
 		}
 		for col := range ev.RowAfter {

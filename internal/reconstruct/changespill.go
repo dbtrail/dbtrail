@@ -149,13 +149,25 @@ func (s *changeSpill) path(b int) string {
 // binary log positions. Between two records at the same position the later
 // write wins, so calls still come in fold order.
 func (s *changeSpill) drain(changes map[string]*query.ResultRow) error {
-	return s.drainTxn(changes, nil)
+	return s.drainTxn(changes, nil, nil)
 }
 
 // drainTxn is drain with a PostgreSQL fold's per-key transaction records
-// (foldResult.pgTxn; nil for none), written beside each change.
-func (s *changeSpill) drainTxn(changes map[string]*query.ResultRow, txn *pgTxnRecords) error {
+// (foldResult.pgTxn; nil for none), written beside each change, and the rows
+// that fold put away (foldResult.pgPacked; nil for none), each written as
+// its decoded image: what is read back, and the estimate the merge's passes
+// are sized by (heldBytes), are those of the image a group holds once read.
+func (s *changeSpill) drainTxn(changes map[string]*query.ResultRow, txn *pgTxnRecords, packed *pgPackedImages) error {
 	for pk, ev := range changes {
+		after, err := packed.image(pk, ev)
+		if err != nil {
+			return err
+		}
+		if after != nil && ev.RowAfter == nil {
+			decoded := *ev
+			decoded.RowAfter = after
+			ev = &decoded
+		}
 		b := spillBucket(pk)
 		if s.encs[b] == nil {
 			f, err := os.OpenFile(s.path(b), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -167,7 +179,7 @@ func (s *changeSpill) drainTxn(changes map[string]*query.ResultRow, txn *pgTxnRe
 			s.encs[b] = gob.NewEncoder(s.bufs[b])
 			s.written[b] = true
 		}
-		if err := s.encs[b].Encode(spillRecord{PK: pk, Type: ev.EventType, ID: ev.EventID, After: ev.RowAfter, File: ev.BinlogFile, Pos: ev.StartPos, Txn: txn.get(pk)}); err != nil {
+		if err := s.encs[b].Encode(spillRecord{PK: pk, Type: ev.EventType, ID: ev.EventID, After: after, File: ev.BinlogFile, Pos: ev.StartPos, Txn: txn.get(pk)}); err != nil {
 			return fmt.Errorf("write changed row %q to the temporary directory %s: %w", pk, s.dir, err)
 		}
 		s.records++
