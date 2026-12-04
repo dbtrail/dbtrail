@@ -306,8 +306,9 @@ func TestCaptureLockHeartbeatErrorIsALossAtOnce(t *testing.T) {
 	}
 }
 
-// A clean stop while a question is in flight is not a loss: Release returns
-// without waiting for the answer and Lost stays open.
+// A clean stop while a question is in flight is not a loss: Release cuts the
+// question instead of waiting for the index to answer it, and Lost stays
+// open.
 func TestCaptureLockReleaseDuringASlowQuestionIsNotALoss(t *testing.T) {
 	setCaptureLockTimings(t, time.Second, 20*time.Millisecond, 5*time.Second)
 	asked, cut := make(chan struct{}), make(chan struct{})
