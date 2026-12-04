@@ -233,10 +233,11 @@ func (l *captureLock) heartbeat() {
 		// that safe while a query may still start on it. Conn.QueryContext
 		// checks that the Conn is open BEFORE it takes the lock Close waits
 		// for, so a Close that lands between the two leaves the query on a
-		// nil connection and the process panics (#3509). This is no longer
-		// a wait than before: Conn.Close already waited for a query that held
-		// the connection, and a cut question ends without the index, because
-		// the driver cancels by closing its socket.
+		// nil connection and the process panics (#3509). This waits no
+		// longer than before: Conn.Close already waited for a query that
+		// held the connection, and a cut question ends without the index,
+		// because the driver cancels by closing its socket. The cancel above
+		// must stay before this wait, or a stop waits for the index.
 		if pending != nil {
 			<-pending
 		}
