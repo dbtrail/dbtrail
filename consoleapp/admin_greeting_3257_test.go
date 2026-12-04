@@ -3,7 +3,12 @@ package consoleapp
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1" //nolint:gosec // what the protocol uses (RSA-OAEP with SHA-1)
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -276,6 +281,7 @@ func (r *rawLogin) record(user, password string) []string {
 				salt = salt[:20]
 			}
 			got = append(got, fmt.Sprintf("SWITCH %s salt=%d", plugin, len(rest)))
+			r.salt = append([]byte(nil), salt...)
 			if err := r.write(scramble(plugin, salt, password)); err != nil {
 				return append(got, "write: "+err.Error())
 			}
@@ -291,7 +297,26 @@ func (r *rawLogin) record(user, password string) []string {
 				return append(got, "write: "+err.Error())
 			}
 		case p[0] == 0x01:
-			return append(got, "PUBLIC_KEY")
+			// The server's public key: the password, ended by a NUL and mixed
+			// with the salt, encrypted with it (what a client does without TLS).
+			got = append(got, "PUBLIC_KEY")
+			blk, _ := pem.Decode(p[1:])
+			if blk == nil {
+				return append(got, "bad public key")
+			}
+			pub, err := x509.ParsePKIXPublicKey(blk.Bytes)
+			key, ok := pub.(*rsa.PublicKey)
+			if err != nil || !ok {
+				return append(got, "bad public key")
+			}
+			plain := gomysql.Xor(append([]byte(password), 0), r.salt)
+			enc, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, key, plain, nil)
+			if err != nil {
+				return append(got, "encrypt: "+err.Error())
+			}
+			if err := r.write(enc); err != nil {
+				return append(got, "write: "+err.Error())
+			}
 		default:
 			return append(got, "unexpected "+hex.EncodeToString(p))
 		}
