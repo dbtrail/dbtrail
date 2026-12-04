@@ -3160,8 +3160,11 @@ What this is and is not:
   session: `START` runs the startup checks again and starts capture, `STOP`
   stops it; both record what was asked, so a restart of the web interface
   keeps it. `STOP` keeps everything captured so far, and the next `START`
-  picks up from the saved position, so the changes made on the source while
-  capture was stopped are captured then, none twice. With no channel they
+  picks up from the saved position: the changes made on the source while
+  capture was stopped are captured then, none twice, as long as the source
+  still keeps the binary logs that hold them. If it purged them meanwhile,
+  those changes are lost: the loss is recorded, `SHOW REPLICA STATUS` shows
+  it in `Last_IO_Error`, and the server's page in the web interface too. With no channel they
   act on every MySQL and MariaDB source, as MySQL does; `START SLAVE 'name'`,
   `START REPLICA 'name'`, `START ALL SLAVES` and `STOP ALL SLAVES` are read
   as MariaDB writes them. The answers are MySQL's and MariaDB's, word for
@@ -3190,11 +3193,14 @@ What this is and is not:
     capture it, so the web interface does not start it again at its next
     restart.
   - `STOP` on a source that lost events nobody acknowledged acknowledges the
-    loss, as the Stop button does, and says so in a note naming the loss: the
-    loss stays recorded and still refuses a snapshot update or a
-    reconstruction across it. The router reads that from the source's index
-    before stopping, whatever capture is doing; if it cannot, a warning says
-    the loss may have been acknowledged.
+    loss when it stops a capture, as the Stop button does, and says so in a
+    note naming the loss: the loss stays recorded and still refuses a
+    snapshot update or a reconstruction across it. The router reads the
+    record in the source's index before stopping and again after, and says
+    the loss was acknowledged only when the record shows it: with no capture
+    running to stop, nothing is acknowledged and a warning says the loss
+    stands. When the record cannot be read, or the Stop answered an error,
+    a warning says the loss may have been acknowledged.
   - MySQL 8.0 also warns (1287) that `START SLAVE` and `STOP SLAVE` are
     deprecated; DBTrail does not, as it does not for `SHOW SLAVE STATUS`.
 

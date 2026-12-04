@@ -31,7 +31,7 @@ import (
 // source far away; each channel is given this long before the client is told
 // it is still going, so a statement over several channels is not cut short
 // by the first slow one.
-const adminStartTimeout = 2 * time.Minute
+var adminStartTimeout = 2 * time.Minute
 
 // The answers MySQL 8.0.46 and 8.4.13 and MariaDB 11.4.14 give (measured on
 // the test box, 2026-12-04), kept word for word, MySQL's misspelling of
@@ -204,9 +204,11 @@ func (a *adminLogin) startStopReplica(s *adminSession, st *replicastmt.Statement
 
 // startStopOne starts or stops one source, within its own adminStartTimeout.
 func (a *adminLogin) startStopOne(s *adminSession, st *replicastmt.Statement, verb string, sv apiServer) ([]adminNote, error) {
+	// The channel's turn first, then its time: a wait behind another
+	// connection's START does not eat into this one's.
+	defer a.channelLock(sv.Name)()
 	ctx, cancel := context.WithTimeout(context.Background(), adminStartTimeout)
 	defer cancel()
-	defer a.channelLock(sv.Name)()
 	id := neturl.PathEscape(sv.ID)
 	var cur struct {
 		Monitor console.MonitorStatus `json:"monitor"`
@@ -264,57 +266,107 @@ func (a *adminLogin) startStopOne(s *adminSession, st *replicastmt.Statement, ve
 	}
 	// Stop acknowledges a recorded loss of events, as the web interface's
 	// button does (#3257, B9): read first whether one is on record unseen,
-	// so a script's STOP and START do not silence that alarm unsaid. The
-	// state shows such a loss as lost_position only while capture runs and
-	// is not stalled; the index says it in every state.
-	lossNote := a.lossNote(ctx, sv, cur.Monitor)
+	// and again after, so a script's STOP and START do not silence that alarm
+	// unsaid, and STOP says it was acknowledged only when it was (with no
+	// capture to stop, Stop acknowledges nothing). The state shows such a
+	// loss as lost_position only while capture runs and is not stalled; the
+	// index says it in every state.
+	before, beforeErr := a.readLoss(ctx, sv.ID)
 	var out struct {
 		Monitor console.MonitorStatus `json:"monitor"`
 	}
 	if err := a.apiPost(ctx, s, "/api/servers/"+id+"/monitor/stop", &out); err != nil {
 		err = channelErr(sv.Name, err)
 		var me *gomysql.MyError
-		if lossNote != nil && errors.As(err, &me) {
-			// A Stop that answered an error (capture slow to close) may
-			// still have acknowledged the loss: say it beside the error.
-			return nil, &adminFailure{MyError: me, more: []adminNote{*lossNote}}
+		more := append([]adminNote(nil), notes...)
+		if n := lossMaybe(sv, before, beforeErr, cur.Monitor); n != nil {
+			more = append(more, *n)
+		}
+		if len(more) > 0 && errors.As(err, &me) {
+			return nil, &adminFailure{MyError: me, more: more}
 		}
 		return nil, err
 	}
 	if st.All && running {
 		notes = append(notes, adminNote{"Note", noteStoppedMariaDB, fmt.Sprintf("SLAVE '%s' stopped", sv.Name)})
 	}
-	if lossNote != nil {
-		notes = append(notes, *lossNote)
+	if n := a.lossAfterStop(ctx, sv, before, beforeErr, cur.Monitor); n != nil {
+		notes = append(notes, *n)
 	}
 	return notes, nil
 }
 
-// lossNote is the note STOP adds when the channel it stops has a loss of
-// events on record that nobody acknowledged, or a warning when that could
-// not be read; nil when there is none.
-func (a *adminLogin) lossNote(ctx context.Context, sv apiServer, m console.MonitorStatus) *adminNote {
-	said := func(detail string) *adminNote {
-		what := "had lost events"
-		if detail != "" {
-			what += " (" + detail + ")"
+// lostWhat is "had lost events", with what capture wrote of them.
+func lostWhat(detail string) string {
+	if detail != "" {
+		return "had lost events (" + detail + ")"
+	}
+	return "had lost events"
+}
+
+// lossBefore is what was known of an unacknowledged loss before STOP:
+// whether one was on record, its detail, and whether that is known at all.
+func lossBefore(before console.ReplicaLoss, beforeErr error, m console.MonitorStatus) (lost bool, detail string, known bool) {
+	switch {
+	case beforeErr == nil:
+		return before.Lost, before.Detail, true
+	case m.State == "lost_position":
+		return true, m.LastError, true
+	}
+	return false, "", false
+}
+
+// lossMaybe is the row a STOP the web interface answered with an error adds:
+// that Stop may or may not have acknowledged a loss; nil when none was on
+// record.
+func lossMaybe(sv apiServer, before console.ReplicaLoss, beforeErr error, m console.MonitorStatus) *adminNote {
+	lost, detail, known := lossBefore(before, beforeErr, m)
+	switch {
+	case known && !lost:
+		return nil
+	case known:
+		return &adminNote{"Warning", noteDBTrail, fmt.Sprintf(
+			"channel '%s' %s that nobody had acknowledged; the Stop that answered this error may have acknowledged that loss, as the web console's Stop does: see its server page",
+			sv.Name, lostWhat(detail))}
+	}
+	return &adminNote{"Warning", noteDBTrail, fmt.Sprintf(
+		"could not read whether channel '%s' had lost events (%v); if it had, the Stop that answered this error may have acknowledged that loss: see its server page",
+		sv.Name, beforeErr)}
+}
+
+// lossAfterStop is the row STOP adds about a loss of events: read again
+// after stopping, it says the loss was acknowledged only when the record
+// says so now; nil when there was none.
+func (a *adminLogin) lossAfterStop(ctx context.Context, sv apiServer, before console.ReplicaLoss, beforeErr error, m console.MonitorStatus) *adminNote {
+	lost, detail, known := lossBefore(before, beforeErr, m)
+	if known && !lost {
+		return nil
+	}
+	after, afterErr := a.readLoss(ctx, sv.ID)
+	switch {
+	case afterErr == nil && after.Lost:
+		if after.Detail != "" {
+			detail = after.Detail
 		}
+		return &adminNote{"Warning", noteDBTrail, fmt.Sprintf(
+			"channel '%s' %s, and that loss is still not acknowledged: no capture was running to stop, and the web console's Stop acknowledges a loss when it stops one; it stays on the server's page",
+			sv.Name, lostWhat(detail))}
+	case afterErr == nil && known:
 		return &adminNote{"Note", noteDBTrail, fmt.Sprintf(
 			"channel '%s' %s; stopping it acknowledged that loss, as the web console's Stop does: the loss stays recorded, and a snapshot update or reconstruction across it is still refused",
-			sv.Name, what)}
-	}
-	loss, err := a.readLoss(ctx, sv.ID)
-	switch {
-	case err == nil && loss.Lost:
-		return said(loss.Detail)
-	case err == nil:
-		return nil
-	case m.State == "lost_position":
-		return said(m.LastError)
+			sv.Name, lostWhat(detail))}
+	case afterErr == nil:
+		return &adminNote{"Warning", noteDBTrail, fmt.Sprintf(
+			"could not read before stopping it whether channel '%s' had lost events (%v); none is unacknowledged now, so if it had, stopping it acknowledged that loss, as the web console's Stop does",
+			sv.Name, beforeErr)}
+	case known:
+		return &adminNote{"Warning", noteDBTrail, fmt.Sprintf(
+			"channel '%s' %s that nobody had acknowledged; could not read whether stopping it acknowledged that loss (%v): see its server page",
+			sv.Name, lostWhat(detail), afterErr)}
 	}
 	return &adminNote{"Warning", noteDBTrail, fmt.Sprintf(
 		"could not read whether channel '%s' had lost events (%v); if it had, stopping it may have acknowledged that loss, as the web console's Stop does: see its server page",
-		sv.Name, err)}
+		sv.Name, beforeErr)}
 }
 
 // channelErr names the channel in an error from the web interface.

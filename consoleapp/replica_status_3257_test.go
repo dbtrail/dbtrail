@@ -567,6 +567,7 @@ type stubMonitor struct {
 	losses  map[string]console.ReplicaLoss
 	lossErr error
 	stopErr error // what Stop answers, after it stopped
+	stopIn  time.Duration // how long Stop takes
 }
 
 // loss stands in for the read of a source's index STOP makes first.
@@ -606,6 +607,7 @@ func (m *stubMonitor) Start(_ context.Context, e console.ServerEntry) error {
 	return nil
 }
 func (m *stubMonitor) Stop(_ context.Context, id string) error {
+	time.Sleep(m.stopIn)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.stops == nil {
@@ -615,6 +617,11 @@ func (m *stubMonitor) Stop(_ context.Context, id string) error {
 		m.states = map[string]console.MonitorStatus{}
 	}
 	m.stops[id]++
+	// As the supervisor: a job to stop is stopped and its loss of events
+	// acknowledged; with none ("stopped") nothing is acknowledged.
+	if st, ok := m.states[id]; ok && st.State != "stopped" {
+		delete(m.losses, id)
+	}
 	m.states[id] = console.MonitorStatus{State: "stopped"}
 	return m.stopErr
 }

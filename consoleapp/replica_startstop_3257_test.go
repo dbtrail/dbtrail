@@ -397,7 +397,11 @@ func TestStopSaysItAcknowledgedALoss(t *testing.T) {
 		{"gave up after a loss", console.MonitorStatus{State: "failed", LastError: "gave up"}, console.ReplicaLoss{Lost: true}, nil,
 			[]string{"Note 3084 Replication thread(s) for channel 'shop' are already stopped.", "Note 1105 channel 'shop' had lost events; stopping it acknowledged"}},
 		{"loss unreadable, lost_position", console.MonitorStatus{State: "lost_position", LastError: detail}, console.ReplicaLoss{}, errors.New("index down"),
-			[]string{"Note 1105 channel 'shop' had lost events (" + detail + ")"}},
+			[]string{"Warning 1105 channel 'shop' had lost events (" + detail + ") that nobody had acknowledged; could not read whether stopping it acknowledged that loss (index down)"}},
+		// Meant to run, no capture to stop: the web interface's Stop clears
+		// the intent and acknowledges nothing, and STOP says the loss stands.
+		{"stopped, meant to run, a loss", console.MonitorStatus{State: "stopped"}, console.ReplicaLoss{Lost: true, Detail: detail}, nil,
+			[]string{"Note 3084 Replication thread(s) for channel 'shop' are already stopped.", "Warning 1105 channel 'shop' had lost events (" + detail + "), and that loss is still not acknowledged: no capture was running to stop"}},
 		{"loss unreadable", console.MonitorStatus{State: "running"}, console.ReplicaLoss{}, errors.New("index down"),
 			[]string{"Warning 1105 could not read whether channel 'shop' had lost events (index down); if it had, stopping it may have acknowledged that loss"}},
 	} {
@@ -423,6 +427,14 @@ func TestStopSaysItAcknowledgedALoss(t *testing.T) {
 		for k, want := range c.want {
 			if !strings.Contains(w[k], want) {
 				t.Errorf("%s: row %d %q, want it to hold %q", c.name, k, w[k], want)
+			}
+		}
+		mon.mu.Lock()
+		_, stillLost := mon.losses[id]
+		mon.mu.Unlock()
+		for _, row := range w {
+			if stillLost && strings.Contains(row, "stopping it acknowledged that loss") {
+				t.Errorf("%s: %q, and the loss is not acknowledged", c.name, row)
 			}
 		}
 		// Meant to run again for the next case.
@@ -509,12 +521,21 @@ func TestStopErrorKeepsTheLossNote(t *testing.T) {
 	if code != 1593 || !strings.Contains(msg, "did not stop within 15s") {
 		t.Errorf("one channel: %d %q", code, msg)
 	}
-	if len(w) != 2 || !strings.HasPrefix(w[0], "Error 1593") || !strings.Contains(w[1], "had lost events (gap A)") {
+	if len(w) != 2 || !strings.HasPrefix(w[0], "Error 1593") || !strings.Contains(w[1], "had lost events (gap A)") || !strings.Contains(w[1], "may have acknowledged") {
 		t.Errorf("one channel's warnings: %q", w)
 	}
+	for _, row := range w {
+		if strings.Contains(row, "stopping it acknowledged") {
+			t.Errorf("a Stop that answered an error, and STOP says the loss was acknowledged: %q", row)
+		}
+	}
+
 
 	mon.set(a, console.MonitorStatus{State: "running"})
 	mon.set(b, console.MonitorStatus{State: "running"})
+	mon.mu.Lock()
+	mon.losses = map[string]console.ReplicaLoss{a: {Lost: true, Detail: "gap A"}, b: {Lost: true, Detail: "gap B"}}
+	mon.mu.Unlock()
 	code, msg = execErr(db, "STOP REPLICA")
 	w = warnings(t, db)
 	t.Logf("STOP REPLICA -> ERROR %d: %s; SHOW WARNINGS: %q", code, msg, w)
@@ -523,5 +544,62 @@ func TestStopErrorKeepsTheLossNote(t *testing.T) {
 	}
 	if len(w) != 5 || !strings.Contains(w[1], "channel 'a1'") || !strings.Contains(w[2], "gap A") || !strings.Contains(w[3], "channel 'b2'") || !strings.Contains(w[4], "gap B") {
 		t.Errorf("two channels' warnings: %q", w)
+	}
+	// A capture that gave up: the error keeps MySQL's note too.
+	mon.set(a, console.MonitorStatus{State: "failed", LastError: "gave up"})
+	code, _ = execErr(db, "STOP REPLICA FOR CHANNEL 'a1'")
+	w = warnings(t, db)
+	t.Logf("STOP REPLICA FOR CHANNEL 'a1' on one that gave up -> ERROR %d; SHOW WARNINGS: %q", code, w)
+	if code != 1593 || len(w) < 2 || w[1] != "Note 3084 Replication thread(s) for channel 'a1' are already stopped." {
+		t.Errorf("the error path of one that gave up: %d %q", code, w)
+	}
+}
+
+// TestStartStopTimeAfterTheTurn: a channel's time starts once its turn
+// comes, so a STOP waiting behind another connection's slow START still
+// has all of it.
+func TestStartStopTimeAfterTheTurn(t *testing.T) {
+	old := adminStartTimeout
+	adminStartTimeout = time.Second
+	t.Cleanup(func() { adminStartTimeout = old })
+	const pw = "Adm1n-pass"
+	mon := &stubMonitor{startIn: 800 * time.Millisecond, stopIn: 500 * time.Millisecond}
+	addr, _, added := replicaConsole(t, pw, []console.ServerEntry{
+		{Name: "shop", DSN: "root:x@tcp(127.0.0.1:1)/idx_shop", SourceDSN: "dbtrail:p@tcp(db1:3306)/"},
+	}, mon, true)
+	one, two := openAdmin(t, addr, pw), openAdmin(t, addr, pw)
+	if err := two.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan uint16, 1)
+	go func() { c, _ := execErr(one, "START REPLICA"); done <- c }()
+	time.Sleep(150 * time.Millisecond)
+	code, msg := execErr(two, "STOP REPLICA")
+	if c := <-done; c != 0 {
+		t.Fatalf("START: %d", c)
+	}
+	if code != 0 {
+		t.Errorf("STOP behind a slow START: %d %q, want OK", code, msg)
+	}
+	if s, st := mon.counts(added[0].ID); s != 1 || st != 1 {
+		t.Errorf("starts %d stops %d", s, st)
+	}
+}
+
+// TestStartNotCutAtTheLoginTimeout: START asks the web interface with the
+// client that has no timeout of its own (the startup checks can take longer
+// than a login), bounded by the statement's time only.
+func TestStartNotCutAtTheLoginTimeout(t *testing.T) {
+	const pw = "Adm1n-pass"
+	mon := &stubMonitor{startIn: 2 * time.Second}
+	addr, _, added := replicaConsoleCtrl(t, pw, []console.ServerEntry{
+		{Name: "shop", DSN: "root:x@tcp(127.0.0.1:1)/idx_shop", SourceDSN: "dbtrail:p@tcp(db1:3306)/"},
+	}, mon, true, func(a *adminLogin) { a.readLoss = mon.loss; a.hc.Timeout = time.Second })
+	db := openAdmin(t, addr, pw)
+	if code, msg := execErr(db, "START REPLICA"); code != 0 {
+		t.Errorf("a START longer than the login client's timeout: %d %q", code, msg)
+	}
+	if s, _ := mon.counts(added[0].ID); s != 1 {
+		t.Errorf("starts %d", s)
 	}
 }
