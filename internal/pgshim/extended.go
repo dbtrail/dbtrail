@@ -220,6 +220,14 @@ func (s *session) extFail(perr *pgErr) {
 
 // handleParse answers Parse.
 func (s *session) handleParse(m *pgproto3.Parse) {
+	// A subscription statement carries the source's password: refused
+	// before anything else reads the text, and never kept to bind
+	// (subscription_3324.go).
+	if e := subscriptionRefusal(m.Query); e != nil {
+		s.refuseSubscription(e)
+		s.ext.skip = true
+		return
+	}
 	if perr := s.abortedRefusal(m.Query); perr != nil {
 		s.extFail(perr)
 		return
