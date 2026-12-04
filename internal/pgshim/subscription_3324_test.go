@@ -92,6 +92,12 @@ func TestSubscriptionStatementsRefused(t *testing.T) {
 				if pe.Code != "42501" || pe.Message != c.msg || pe.Detail == "" || pe.Hint == "" {
 					t.Errorf("%s:\n got %s %q\n DETAIL %q\n HINT %q\n want 42501 %q with a DETAIL and a HINT", c.sql, pe.Code, pe.Message, pe.Detail, pe.Hint, c.msg)
 				}
+				if strings.HasPrefix(c.sql, "DROP") != strings.Contains(pe.Hint, "SELECT pg_drop_replication_slot('<slot>');") {
+					t.Errorf("%s: the HINT says how to drop the slot only for DROP SUBSCRIPTION: %q", c.sql, pe.Hint)
+				}
+				if strings.HasPrefix(c.sql, "DROP") && !strings.Contains(pe.Hint, "bintrail-console server remove ") {
+					t.Errorf("%s: the HINT does not say how to remove the server: %q", c.sql, pe.Hint)
+				}
 				if strings.Contains(pe.Message+pe.Detail+pe.Hint, pw) {
 					t.Errorf("%s: the answer repeats the password", c.sql)
 				}

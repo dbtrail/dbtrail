@@ -138,7 +138,11 @@ func TestMayHoldNeverStricter(t *testing.T) {
 	pieces := []string{
 		"create", "CREATE", "alter", "drop", "DROP", "subscription", "SUBSCRIPTION", "subscr", "iption", "SUB", "SCRIPTION",
 		" ", "\n", "\t", ";", "'", "''", `"`, "$$", "$a$", "$1", "E'", "e'", "U&'", `U&"`, "N'", "X'",
-		"/*", "*/", "--", "\\", `\x44`, `\104`, `\0044`, `D`, "UESCAPE", "uescape", "'!'", "!0044", "(", ")", ",", "=", "s", "x",
+		"/*", "*/", "--", "\\", `\x44`, `\104`, `\0044`, `\u0044`, "UESCAPE", "uescape", "'!'", "!0044", "(", ")", ",", "=", "s", "x",
+		// the pair, and the pair written so that only an escape, a
+		// UESCAPE or a string in pieces spells it
+		"drop subscription", "CREATE SUBSCRIPTION", "alter\tsubscription", "drop/**/subscription", "drop ",
+		`\x53UBSCRIPTION`, `\123UBSCRIPTION`, "!0053UBSCRIPTION", `\0053UBSCRIPTION`, "SUB'\n'SCRIPTION", "SUB' --c\n 'SCRIPTION",
 	}
 	r := rand.New(rand.NewSource(3324))
 	refused := 0
@@ -155,7 +159,7 @@ func TestMayHoldNeverStricter(t *testing.T) {
 			}
 		}
 	}
-	if refused < 100 {
+	if refused < 2000 {
 		t.Fatalf("only %d random texts were refused: the test checks nothing", refused)
 	}
 }
