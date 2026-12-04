@@ -1826,6 +1826,9 @@ func (h *Handler) setWarningsCoded(code uint16, msgs []string) {
 	h.answerNote = ""
 	h.mu.Unlock()
 	h.putWireWarnings(uint16(min(len(msgs), math.MaxUint16)))
+	// A count of the port's own (the copy's, or its note) put on the
+	// connection after rows MySQL sent: ReleaseResult must keep it
+	// (TestCopyHint_warningsAndNote_3436).
 	h.wireForwarded = false
 }
 

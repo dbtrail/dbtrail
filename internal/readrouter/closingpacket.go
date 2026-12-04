@@ -21,9 +21,14 @@ import (
 // it does all the reading, and a packet this does not recognize leaves the
 // library's own count. It sits above TLS, so it sees the protocol as it is,
 // and needs a connection without protocol compression, which the port does
-// not ask for. Only the goroutine that runs the connection's statements reads
-// the connection, so nothing here is locked; Close, from another goroutine
-// (Forwarder.interrupt), touches none of it.
+// not ask for. And it needs one result per statement: the connection never
+// asks for CLIENT_MULTI_STATEMENTS or CLIENT_MULTI_RESULTS, so the last packet
+// read is the end of the one result the statement answered with. With several
+// results to a statement the count of one would be put on another
+// (TestForwarder_asksForOneResultPerStatement_3457). Only the goroutine that
+// runs the connection's statements reads the connection, so nothing here is
+// locked; Close, from another goroutine (Forwarder.interrupt), touches none of
+// it.
 type closingPacket struct {
 	net.Conn
 	header  [4]byte // the frame header being read, headerN bytes of it

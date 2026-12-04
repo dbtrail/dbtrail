@@ -2,6 +2,7 @@ package readrouter
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"testing"
@@ -130,4 +131,28 @@ func BenchmarkClosingPacket_3457(b *testing.B) {
 		p.see(piece)
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*rows), "ns/row")
+}
+
+// The count is read off the last packet of what one statement answered,
+// which holds only while a statement answers with one result: the connection
+// to the source never asks for several (closingPacket). Tracked or not.
+func TestForwarder_asksForOneResultPerStatement_3457(t *testing.T) {
+	for _, track := range []bool{false, true} {
+		f, src := newTrackForwarder(t, "8.4.9", "")
+		f.TrackSession = track
+		if _, err := f.Forward(context.Background(), "SELECT 1", &BufferSink{}); err != nil {
+			t.Fatal(err)
+		}
+		src.mu.Lock()
+		asked := src.mc.Capability()
+		src.mu.Unlock()
+		if asked&mysql.CLIENT_PROTOCOL_41 == 0 {
+			t.Fatalf("tracked %v: the handshake's capabilities were not read (%#x)", track, asked)
+		}
+		for _, c := range []uint32{mysql.CLIENT_MULTI_STATEMENTS, mysql.CLIENT_MULTI_RESULTS, mysql.CLIENT_PS_MULTI_RESULTS} {
+			if asked&c != 0 {
+				t.Errorf("tracked %v: the connection asks for %s", track, mysql.CapNames[c])
+			}
+		}
+	}
 }
