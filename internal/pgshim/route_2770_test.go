@@ -241,6 +241,9 @@ func TestFingerprint(t *testing.T) {
 		`INSERT INTO t VALUES (1)`:                                       `insert …`,
 		`MARCA password`:                                                 `…`,
 		`SET TimeZone = 'UTC'`:                                           `set …`,
+		`SELECT 1; ALTER ROLE app PASSWORD MARCA`:                        `select …`,
+		`SELECT 1; CREATE SUBSCRIPTON s CONNECTION host=h password=MARCA PUBLICATION p`: `select …`,
+		`SELECT 1;`:                                                      `select ?;`,
 	} {
 		if got := Fingerprint(in); got != want {
 			t.Errorf("Fingerprint(%q) = %q, want %q", in, got, want)

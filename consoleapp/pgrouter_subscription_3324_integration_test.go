@@ -129,6 +129,8 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 			"CREATE USER u PASSWORD " + subMarker,
 			"CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'x', password " + subMarker + ")",
 			"ALTER USER app WITH PASSWORD=ab-" + subMarker,
+			"SELECT 1; ALTER ROLE app PASSWORD " + subMarker,
+			"SELECT 1; CREATE SUBSCRIPTON s1 CONNECTION host=h password=" + subMarker + " PUBLICATION p1",
 			subMarker,
 		} {
 			if _, err := c.Exec(ctx, q).ReadAll(); err == nil {
