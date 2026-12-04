@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -53,6 +54,14 @@ func TestRouterServesMadeCertWhenMade(t *testing.T) {
 	go func() { done <- serveFlashback(ctx, srv, ln, routerFlashbackConfig(st)) }()
 	defer func() { cancel(); <-done }()
 	addr := ln.Addr().String()
+	// The router's port answers a login to a server it does not know with
+	// 1049 once the login is done: the TLS handshake came first and passed.
+	// A certificate the client does not trust fails before, with no MySQL
+	// error.
+	tlsPassed := func(err error) bool {
+		var me *drivermysql.MySQLError
+		return err == nil || (errors.As(err, &me) && me.Number == 1049)
+	}
 	open := func(tlsName string) *sql.DB {
 		db, err := sql.Open("mysql", fmt.Sprintf("someone:tok@tcp(%s)/?tls=%s&timeout=5s", addr, tlsName))
 		if err != nil {
@@ -70,7 +79,7 @@ func TestRouterServesMadeCertWhenMade(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if err := conn.PingContext(ctx); err != nil {
+	if err := conn.PingContext(ctx); !tlsPassed(err) {
 		t.Fatalf("a connection before the certificate is made: %v", err)
 	}
 
@@ -95,7 +104,7 @@ func TestRouterServesMadeCertWhenMade(t *testing.T) {
 		db := open("dbtrail-port-made-later")
 		err = db.Ping()
 		db.Close()
-		if err == nil {
+		if tlsPassed(err) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -103,7 +112,7 @@ func TestRouterServesMadeCertWhenMade(t *testing.T) {
 		}
 		time.Sleep(madeCertEvery)
 	}
-	if err := conn.PingContext(ctx); err != nil {
+	if err := conn.PingContext(ctx); !tlsPassed(err) {
 		t.Errorf("the connection opened before the certificate was made: %v", err)
 	}
 }

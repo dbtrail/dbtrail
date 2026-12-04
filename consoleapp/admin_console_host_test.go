@@ -73,11 +73,13 @@ func TestAdminLoginConsoleByName(t *testing.T) {
 		t.Fatalf("the web console's login, the web interface named bintrail: %v", err)
 	}
 	s := tk.(*adminSession)
-	var servers []apiServer
-	if err := a.apiGet(ctx, s, "/api/servers", &servers); err != nil {
+	var list struct {
+		Servers []apiServer `json:"servers"`
+	}
+	if err := a.apiGet(ctx, s, "/api/servers", &list); err != nil {
 		t.Errorf("a request with the session (the router's short client): %v", err)
 	}
-	if len(servers) == 0 {
+	if len(list.Servers) == 0 {
 		t.Error("GET /api/servers answered no server")
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, a.base+"/api/servers", nil)
