@@ -75,11 +75,14 @@ type serverDTO struct {
 	// RouteIsCapture: the stored forwarding account is the capture account
 	// itself, so nothing is separated. RouteUnreadable: a value is stored
 	// and cannot be read; the port cannot route with it.
-	RouteIsCapture  bool   `json:"route_is_capture,omitempty"`
-	RouteUnreadable bool   `json:"route_unreadable,omitempty"`
-	SourceServerID  uint32 `json:"source_server_id,omitempty"`
-	Schemas         string `json:"schemas,omitempty"`
-	MonitorDesired  bool   `json:"monitor_desired"`
+	RouteIsCapture  bool `json:"route_is_capture,omitempty"`
+	RouteUnreadable bool `json:"route_unreadable,omitempty"`
+	// RouteNotTried: in the answer to saving a forwarding user only, why its
+	// login was not tried. Empty when it was, and worked.
+	RouteNotTried  string `json:"route_not_tried,omitempty"`
+	SourceServerID uint32 `json:"source_server_id,omitempty"`
+	Schemas        string `json:"schemas,omitempty"`
+	MonitorDesired bool   `json:"monitor_desired"`
 	// The TLS capture uses to the source (#879, #3257): the entry's ssl_*
 	// as saved, "" for ssl_mode meaning the default (preferred). File paths
 	// on this machine, not secrets.

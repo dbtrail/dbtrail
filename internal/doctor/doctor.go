@@ -103,18 +103,6 @@ func queryErrorRemediation(query string) string {
 		"  - Server overloaded — raise the per-check timeout or check server load"
 }
 
-// schemaGrantsRemediation is the "bintrail sees no tables at all" advice,
-// shared by the two outcomes checkSchemaVisibility reaches with it: a schema
-// that is verifiably invisible, and one where the probe that would have told
-// "empty" from "invisible" failed — still the likeliest cause, just not a
-// verified one.
-const schemaGrantsRemediation = "Bintrail needs at least SELECT on information_schema to read column metadata.\n" +
-	"Grant minimum read access:\n\n" +
-	"  GRANT SELECT ON *.* TO <bintrail-user>;\n\n" +
-	"Or scope to the schemas you want indexed:\n\n" +
-	"  GRANT SELECT ON <schema>.* TO <bintrail-user>;\n\n" +
-	"Also double-check the schema names for typos."
-
 // isUnknownDatabaseErr reports whether err (possibly wrapped) is MySQL error
 // 1049 (ER_BAD_DB, "Unknown database ..."): the DSN names a database that
 // doesn't exist yet. `bintrail init` (and therefore `up`) creates the index
@@ -159,6 +147,9 @@ type buildConfig struct {
 	// sourceSSL, when set, is how the source connection uses TLS (see
 	// WithSourceSSL). nil keeps the DSN's own tls= as the only TLS setting.
 	sourceSSL *config.SSL
+	// fullReadLock is WithFullReadLock: what the next full read of an RDS or
+	// Aurora source needs. nil where no full read is taken.
+	fullReadLock func(ctx context.Context, db *sql.DB, schemas []string) (FullReadLock, error)
 	// console is set by ForConsole: the report is for the web console.
 	console bool
 }
@@ -350,16 +341,16 @@ func Build(parent context.Context, sourceDSN, indexDSN, schemasCSV string, index
 	if c, ok := checkMariaDBVersion(version); ok {
 		report.add(c)
 	}
-	report.add(checkLogBin(ctx, sourceDB))
-	report.add(checkBinlogFormat(ctx, sourceDB))
-	report.add(checkBinlogRowImage(ctx, sourceDB))
+	for _, check := range []func(context.Context, *sql.DB) CheckResult{checkLogBin, checkBinlogFormat, checkBinlogRowImage} {
+		report.add(rdsBinlogFix(ctx, sourceDB, sourceDSN, check(ctx, sourceDB)))
+	}
 	report.add(checkBinlogRetention(ctx, sourceDB))
 	report.add(checkSyncBinlog(ctx, sourceDB))
 	report.add(checkStatementCapture(ctx, sourceDB))
 	report.add(checkRowMetadata(ctx, sourceDB))
 	report.add(checkBinlogRowValueOptions(ctx, sourceDB))
 	report.add(checkReplicationGrants(ctx, sourceDB))
-	report.add(checkFullReadLockGrants(ctx, sourceDB))
+	report.add(cfg.fullReadLockGrants(ctx, sourceDB, config.DSNHost(sourceDSN), schemas))
 	report.add(checkServerIDCollision(ctx, sourceDB, sourceDSN, indexDSN))
 	if !cfg.console {
 		report.add(checkFKCascades(sourceDB, schemas))
@@ -694,8 +685,7 @@ func deniedOffRDS(ctx context.Context, db *sql.DB, probeErr error) bool {
 		return false
 	}
 	for _, p := range []sql.NullString{basedir, datadir} {
-		v := strings.ToLower(strings.TrimSpace(p.String))
-		if !p.Valid || v == "" || strings.Contains(v, "/rdsdbbin") || strings.Contains(v, "/rdsdbdata") {
+		if !p.Valid || strings.TrimSpace(p.String) == "" || isRDSPath(p.String) {
 			return false
 		}
 	}
@@ -1477,14 +1467,14 @@ func checkSchemaVisibility(ctx context.Context, db *sql.DB, schemas []string) Ch
 				Name:        "Schema visibility",
 				Status:      StatusFail,
 				Detail:      "no tables visible in " + filter + " (schema probe failed: " + probeErr.Error() + ")",
-				Remediation: schemaGrantsRemediation,
+				Remediation: schemaGrantsRemediation(ctx, db, schemas),
 			}
 		}
 		return CheckResult{
 			Name:        SchemaAccessCheckName,
 			Status:      StatusFail,
 			Detail:      "no tables visible in " + filter,
-			Remediation: schemaGrantsRemediation,
+			Remediation: schemaGrantsRemediation(ctx, db, schemas),
 		}
 	}
 	return CheckResult{
@@ -1899,7 +1889,7 @@ func checkClass(name string) (string, int) {
 		return "db_connection", 3
 	case ExtensionPanicCheckName:
 		return "internal", 2
-	case ReplicationGrantsCheckName, IndexWriteAccessCheckName, SchemaAccessCheckName:
+	case ReplicationGrantsCheckName, IndexWriteAccessCheckName, SchemaAccessCheckName, FullReadLockGrantsCheckName:
 		return "db_permission", 1
 	}
 	return "config_invalid", 0

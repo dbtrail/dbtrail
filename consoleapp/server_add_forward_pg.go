@@ -56,7 +56,7 @@ func addForwardUserPG(ctx context.Context, c *ctlClient, in addInput, res ctlChe
 	}
 	// The refusals name the source by its family.
 	s.Flavor = console.FlavorPostgres
-	if err := setForwardUser(ctx, c, s, user, password); err != nil {
+	if _, err := setForwardUser(ctx, c, s, user, password); err != nil {
 		// Refused for being the capture user: the command to run names
 		// another user, not the one that was just refused.
 		again := pgShellUser(user)

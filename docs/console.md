@@ -742,11 +742,17 @@ saved: the capture user is refused, and so is a user with no password and
 nobody to ask. If DBTrail refuses the user when it saves it (the capture user,
 an empty password, a source the account cannot be built on), the server stays
 added and recording, the command says so and exits 1, and
-`server forward-user` sets it once that is fixed. No login is tried with the
-user when it is saved, by `server add` or by `server forward-user`: a wrong
-password, or a user that cannot log in or lacks grants, shows with the first
-statement the port forwards. In the web interface, Test connection on the
-server's form tries the login of a MySQL or MariaDB server's forwarding user.
+`server forward-user` sets it once that is fixed. On a MySQL or MariaDB the
+login is tried before it is saved, by `server add` and by
+`server forward-user`, from the machine DBTrail runs on and with the TLS the
+port uses, so not from a router on another machine: for a user that may log
+in only from there, save it in the web interface (edit the server), which does
+not try the login. One that fails (a wrong password, a user that does not exist, an
+address it may not come from) is refused the same way, and a user set before
+stays. Grants are not checked: a user that logs in and lacks one shows with
+the first statement that needs it. On a PostgreSQL no login is tried. In the
+web interface, Test connection on the server's form tries the login of a MySQL
+or MariaDB server's forwarding user.
 
 A PostgreSQL added with `--flavor postgres` is asked another question: may the
 PostgreSQL port forward, read-only and only to the copy's tables, as the user

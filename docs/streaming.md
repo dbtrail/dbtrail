@@ -127,6 +127,12 @@ The snapshot records the mode it used. `BINTRAIL_CONSOLE_BASELINE_LOCK_MODE`
 choice, for every server. `bintrail dump` does not choose: pass
 `--lock-mode lock-all` there.
 
+On a source that is on Amazon RDS or Aurora, adding a server (`server add`, the
+Connect screen) checks `LOCK TABLES` on the schemas to record and fails
+without it, with the `GRANT` to run; on a server already added it warns. It
+tells such a source by its host name or, behind an IP or a CNAME, by the
+server's own paths.
+
 If you grant neither, capture still runs and the baseline is refused, with a
 message naming the exact `GRANT` to run. Until it is granted there is no copy
 to query, to update or to rebuild a table from. It never quietly falls

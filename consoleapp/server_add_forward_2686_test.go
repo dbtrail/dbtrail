@@ -137,7 +137,8 @@ func TestServerAddSetsTheForwardingUserItWasGiven(t *testing.T) {
 
 func TestServerAddWhoseForwardingUserIsRefusedStaysAdded(t *testing.T) {
 	d, c := addDaemon(t)
-	d.on("PUT /api/servers/id9/route", 400, map[string]any{"error": "shop_fwd cannot log in to db1:3306: Access denied"})
+	// The daemon's own words for a login that failed.
+	d.on("PUT /api/servers/id9/route", 400, map[string]any{"error": "DBTrail could not log in as shop_fwd to db1, as its MySQL port would: Access denied. The forwarding user was not saved"})
 	var out bytes.Buffer
 	in := addInput{Host: "db1", Port: "3306", User: "dbtrail", Password: "capture-pw", Name: "shop", FwdUser: "shop_fwd", FwdPassword: "bad"}
 	err := runServerAdd(context.Background(), c, in, false, &out)
@@ -150,6 +151,9 @@ func TestServerAddWhoseForwardingUserIsRefusedStaysAdded(t *testing.T) {
 		}
 	}
 	o := out.String()
+	if strings.Contains(o, "forwards as") {
+		t.Errorf("says it forwards:\n%s", o)
+	}
 	for _, w := range []string{`Added "shop"`, "bfp_portpw", "snapshot run shop"} {
 		if !strings.Contains(o, w) {
 			t.Errorf("output lacks %q:\n%s", w, o)
@@ -226,4 +230,28 @@ func TestServerAddAsksForTheForwardingUser(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+}
+
+// Saved by a process that could not try the login: never said to forward.
+func TestServerAddWhoseForwardingUserWasNotTried(t *testing.T) {
+	answer := map[string]any{"id": "id9", "name": "shop", "has_route": true, "route_user": "shop_fwd", "route_not_tried": "this DBTrail process serves no MySQL port to forward from"}
+	const want = `"shop" is set to forward as shop_fwd. Its login was not tried: this DBTrail process serves no MySQL port to forward from.`
+	d, c := addDaemon(t)
+	d.on("PUT /api/servers/id9/route", 200, answer)
+	var out bytes.Buffer
+	in := addInput{Host: "db1", Port: "3306", User: "dbtrail", Password: "capture-pw", Name: "shop", FwdUser: "shop_fwd", FwdPassword: "fwd-pw"}
+	if err := runServerAdd(context.Background(), c, in, false, &out); err != nil {
+		t.Fatal(err)
+	}
+	if o := out.String(); !strings.Contains(o, want) || strings.Contains(o, `"shop" forwards as`) {
+		t.Errorf("output:\n%s", o)
+	}
+	d.on("GET /api/servers", 200, map[string]any{"servers": []map[string]any{{"id": "id9", "name": "shop", "has_source": true, "source_user": "dbtrail"}}})
+	out.Reset()
+	if err := runServerForwardUser(context.Background(), c, "shop", fwdFlags{User: "shop_fwd", PasswordStdin: true}, &fakeAsker{t: t}, strings.NewReader("fwd-pw\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if o := out.String(); !strings.Contains(o, want) || strings.Contains(o, `"shop" forwards as`) {
+		t.Errorf("forward-user:\n%s", o)
+	}
 }
