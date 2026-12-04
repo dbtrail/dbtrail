@@ -107,7 +107,7 @@ func TestCaptureWatcher_crashLoopFiresWarningOnceThenResolves(t *testing.T) {
 		t.Fatalf("a standing outage repeats once a day, not per cycle: %+v", h.f.events)
 	}
 	h.cycle(23*time.Hour, "e1", stRetrying)
-	if len(h.f.events) != 2 || h.f.events[1].Severity != notify.SeverityWarning || !strings.Contains(h.f.events[1].Summary, "24h11m") {
+	if len(h.f.events) != 2 || h.f.events[1].Severity != notify.SeverityWarning || !strings.Contains(h.f.events[1].Summary, "24 hours and 11 minutes") {
 		t.Fatalf("the daily reminder, saying how long: %+v", h.f.events)
 	}
 	h.f.events = h.f.events[:1]

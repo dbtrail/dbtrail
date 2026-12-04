@@ -493,7 +493,7 @@ func TestInstaller_terminalStepsComeFirst(t *testing.T) {
 				"2  Connect",
 				tc.connect,
 				"3  First copy",
-				"dbtrail snapshot run <name>",
+				"dbtrail snapshot run <", // <name>, or <dbname> for PostgreSQL
 				"dbtrail port status",
 				"Browser: http://127.0.0.1:8090",
 				"ssh -L 8090:127.0.0.1:8090 <user>@",
@@ -629,7 +629,7 @@ func TestInstaller_colorsOnlyOnATerminal(t *testing.T) {
 					}
 					if tc.color {
 						// The check in green and bold, the step numbers in bold, the commands in color.
-						for _, s := range []string{"\x1b[1m✓ DBTrail ", "\x1b[1m1\x1b[0m  ", "dbtrail snapshot run <name>\x1b[0m"} {
+						for _, s := range []string{"\x1b[1m✓ DBTrail ", "\x1b[1m1\x1b[0m  ", "name>\x1b[0m"} {
 							if !strings.Contains(out, s) {
 								t.Errorf("under a terminal the end text lacks %q:\n%q", s, ending(r, out))
 							}
@@ -695,7 +695,7 @@ func TestDbtrailCLI_saysDotSlashInItsOwnFolder(t *testing.T) {
 				t.Fatal(err)
 			}
 			return l
-		}, prep: func(*testing.T, string) string { return "./dbtrail" }, here: "./dbtrail", prog: "link"},
+		}, prep: func(*testing.T, string) string { return "./dbtrail" }, here: "./dbtrail", prog: "either"},
 		{name: "linked into the PATH: the word wins", in: inStack, prep: func(t *testing.T, stack string) string {
 			if err := os.Symlink(filepath.Join("..", "my stack", "dbtrail"), filepath.Join(filepath.Dir(stack), "bin", "dbtrail")); err != nil {
 				t.Fatal(err)
@@ -725,8 +725,12 @@ func TestDbtrailCLI_saysDotSlashInItsOwnFolder(t *testing.T) {
 			switch {
 			case tc.prog == "dbtrail":
 				wantProg = "dbtrail"
-			case tc.prog == "link":
-				wantProg = filepath.Join(filepath.Dir(r.stack), "via-link", "dbtrail")
+			case tc.prog == "either":
+				// The folder's path through the link or its own, as the
+				// shell that started it tells (PWD): either one runs it.
+				if got := env(r, "DBTRAIL_PROG"); got == filepath.Join(filepath.Dir(r.stack), "via-link", "dbtrail") {
+					wantProg = got
+				}
 			case tc.prog != "":
 				wantProg = r.stack + tc.prog
 			}
