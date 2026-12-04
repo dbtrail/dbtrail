@@ -25,6 +25,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/installid"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/pgstreamrun"
+	"github.com/dbtrail/dbtrail/internal/readableschemas"
 	"github.com/dbtrail/dbtrail/internal/rotation"
 	"github.com/dbtrail/dbtrail/internal/status"
 	"github.com/dbtrail/dbtrail/internal/streamdeps"
@@ -410,6 +411,28 @@ func (m *monitorSupervisor) Doctor(ctx context.Context, e console.ServerEntry) (
 // Doctor on a server not saved yet, source half only (#1767).
 func (m *monitorSupervisor) DoctorUnsaved(ctx context.Context, e console.ServerEntry) (*console.DoctorReport, error) {
 	return m.doctor(ctx, e, doctor.ForUnsavedServer())
+}
+
+// readableSchemasTimeout bounds asking a source which databases its capture
+// user can read: one query per database it sees.
+const readableSchemasTimeout = 30 * time.Second
+
+// ReadableSchemas asks e's source, as its capture user, which databases that
+// user can read (console.ReadableSchemasFinder): a server added with no
+// databases named records and copies those.
+func (m *monitorSupervisor) ReadableSchemas(ctx context.Context, e console.ServerEntry) (readableschemas.Result, error) {
+	db, err := connectSourceAsked(e.SourceDSN, e.SourceSSL())
+	if err != nil {
+		return readableschemas.Result{}, errors.New(config.ScrubDSNText(err.Error(), e.SourceDSN))
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(ctx, readableSchemasTimeout)
+	defer cancel()
+	res, err := readableschemas.Find(ctx, db)
+	if err != nil {
+		return readableschemas.Result{}, errors.New(config.ScrubDSNText(err.Error(), e.SourceDSN))
+	}
+	return res, nil
 }
 
 func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, opts ...doctor.BuildOption) (*console.DoctorReport, error) {

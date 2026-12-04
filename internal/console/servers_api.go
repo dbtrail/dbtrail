@@ -383,6 +383,18 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// No databases named: the ones its user can read, as the Connect check
+	// saves them. A source that cannot be asked, or whose user reads none,
+	// is not saved: saved with no list it would record every database.
+	pick := s.pickReadableSchemas(r.Context(), &entry)
+	if detail, fix := pick.refusal(sourceAccount(entry.SourceDSN)); detail != "" {
+		status := http.StatusBadRequest
+		if pick.err != nil {
+			status = http.StatusBadGateway
+		}
+		writeJSONError(w, status, detail+". "+fix)
+		return
+	}
 	added, _, err := s.persistNewEntry(entry, deriveIndex,
 		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req))
 	if err != nil {
