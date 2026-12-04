@@ -1390,10 +1390,10 @@ type routingHandler struct {
 	terminal bool
 	// admin is the console session of a connection opened with the web
 	// console's login (#3257), nil on any other: such a connection answers
-	// adminAnswer alone. adminLast is the refusal its last statement got,
-	// for SHOW WARNINGS.
+	// adminAnswer alone. adminDiag is what SHOW WARNINGS lists after its last
+	// statement.
 	admin     *adminSession
-	adminLast *gomysql.MyError
+	adminDiag []adminNote
 	// adminVia is the port's console login, which asks the web interface
 	// what an admin connection's statements need; nil on any other.
 	adminVia *adminLogin
@@ -1444,7 +1444,7 @@ func (r *routingHandler) ResetConnection() error {
 	if r.admin != nil {
 		// Bound to nothing: a reset leaves the console session as it is
 		// and forgets the last refusal, as MySQL clears its diagnostics.
-		r.adminLast = nil
+		r.adminDiag = nil
 		return nil
 	}
 	if r.rebind == nil || r.credentials == nil {

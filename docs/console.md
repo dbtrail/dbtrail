@@ -1428,6 +1428,8 @@ saved, shown with the reason `serve` is not running it.
   not start: a snapshot kept on this machine is being sent to S3 since
   ... UTC; the full read can start once it finishes." Before, it said "a
   baseline is already running for this server" whatever held it. Stopping a source from the web interface
+  (or with `STOP REPLICA` on the MySQL port, with the web console's login: the
+  same Stop, which says so in a note; see [Time-travel SQL](time-travel-sql.md))
   acknowledges its capture-gap record and does not erase it: the Stop
   stamps the time of the acknowledgement beside the record
   (`stream_state.gap_acked_at`), which silences the alarm (the

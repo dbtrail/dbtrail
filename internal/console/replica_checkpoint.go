@@ -184,3 +184,64 @@ func sourceServerIDOf(fileIdentity, sourceIdentity string) uint32 {
 	}
 	return 0
 }
+
+// ReplicaLoss is a loss of events recorded in a server's index that no
+// operator has acknowledged.
+type ReplicaLoss struct {
+	// Lost: such a loss is on record.
+	Lost bool
+	// Detail is what capture wrote about it, "" when it wrote nothing.
+	Detail string
+}
+
+// ReplicaUnacknowledgedLoss reads from server id's index whether a loss of
+// events is on record that nobody acknowledged, by status.GapLossAcknowledged,
+// the rule every other alarm applies. STOP REPLICA on the MySQL port reads it
+// first (#3257): the web interface's Stop, which STOP calls, acknowledges
+// such a loss, and STOP says so. The error never holds the index's
+// credentials.
+func (s *Server) ReplicaUnacknowledgedLoss(ctx context.Context, id string) (ReplicaLoss, error) {
+	if s.cm == nil || s.cm.reg == nil {
+		return ReplicaLoss{}, ErrReplicaUnknown
+	}
+	e, ok := s.cm.reg.Get(id)
+	if !ok {
+		return ReplicaLoss{}, ErrReplicaUnknown
+	}
+	ctx, cancel := context.WithTimeout(ctx, replicaCheckpointTimeout)
+	defer cancel()
+	b, err := s.cm.Resolve(ctx, id)
+	if errors.Is(err, ErrUnknownServer) {
+		return ReplicaLoss{}, ErrReplicaUnknown
+	}
+	if err != nil {
+		return ReplicaLoss{}, scrubbedFor(e, err)
+	}
+	loss, err := readReplicaLoss(ctx, b.db)
+	if err != nil {
+		return ReplicaLoss{}, scrubbedFor(e, err)
+	}
+	return loss, nil
+}
+
+// readReplicaLoss reads the loss record from an index. An index with no
+// database (1049), no stream_state (1146), no row, or no loss columns (1054:
+// an index no capture of this version started, which records no loss) has
+// no loss on record.
+func readReplicaLoss(ctx context.Context, db *sql.DB) (ReplicaLoss, error) {
+	var lostAt, ackedAt sql.NullTime
+	var detail sql.NullString
+	err := db.QueryRowContext(ctx,
+		`SELECT gap_lost_at, gap_lost_detail, gap_acked_at FROM stream_state WHERE id = 1`).
+		Scan(&lostAt, &detail, &ackedAt)
+	switch n := mysqlErrNumber(err); {
+	case errors.Is(err, sql.ErrNoRows), n == 1049, n == 1146, n == 1054:
+		return ReplicaLoss{}, nil
+	case err != nil:
+		return ReplicaLoss{}, fmt.Errorf("read the record of lost events: %w", err)
+	}
+	if !lostAt.Valid || status.GapLossAcknowledged(lostAt, ackedAt) {
+		return ReplicaLoss{}, nil
+	}
+	return ReplicaLoss{Lost: true, Detail: detail.String}, nil
+}
