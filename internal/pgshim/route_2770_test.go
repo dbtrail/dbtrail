@@ -231,19 +231,19 @@ func TestFingerprint(t *testing.T) {
 		`SELECT $$hidden value$$`:                                   `select …`,
 		`SELECT E'hidden'`:                                          `select …`,
 		"  -- nothing\n":                                            ``,
-		"(SELECT 1)":                                                 `(select ?)`,
+		"(SELECT 1)":                                                `(select ?)`,
 		// Only a read keeps its shape (#3324): a password written without
 		// quotes is a word.
-		`ALTER ROLE app PASSWORD MARCA`:                                  `alter …`,
-		`CREATE USER u PASSWORD MARCA`:                                   `create …`,
-		`CREATE SUBSCRIPTON s CONNECTION host=h password=ab-MARCA PUBLICATION p`: `create …`,
-		`CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'x', password MARCA)`:  `create …`,
-		`INSERT INTO t VALUES (1)`:                                       `insert …`,
-		`MARCA password`:                                                 `…`,
-		`SET TimeZone = 'UTC'`:                                           `set …`,
-		`SELECT 1; ALTER ROLE app PASSWORD MARCA`:                        `select …`,
+		`ALTER ROLE app PASSWORD MARCA`:                                                 `alter …`,
+		`CREATE USER u PASSWORD MARCA`:                                                  `create …`,
+		`CREATE SUBSCRIPTON s CONNECTION host=h password=ab-MARCA PUBLICATION p`:        `create …`,
+		`CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'x', password MARCA)`:         `create …`,
+		`INSERT INTO t VALUES (1)`:                                                      `insert …`,
+		`MARCA password`:                                                                `…`,
+		`SET TimeZone = 'UTC'`:                                                          `set …`,
+		`SELECT 1; ALTER ROLE app PASSWORD MARCA`:                                       `select …`,
 		`SELECT 1; CREATE SUBSCRIPTON s CONNECTION host=h password=MARCA PUBLICATION p`: `select …`,
-		`SELECT 1;`:                                                      `select ?;`,
+		`SELECT 1;`: `select ?;`,
 	} {
 		if got := Fingerprint(in); got != want {
 			t.Errorf("Fingerprint(%q) = %q, want %q", in, got, want)

@@ -230,11 +230,11 @@ func TestChangesMemory(t *testing.T) {
 	const size = 16 << 20
 	in := strings.Repeat("1,", size/2)
 	texts := map[string]string{
-		"a long IN list, no verb":           "SELECT * FROM subscriptions WHERE id IN (" + in + "1)",
-		"a long IN list, with a verb":       "CREATE TABLE x AS SELECT * FROM subscriptions WHERE id IN (" + in + "1)",
-		"backslashes in a string":           "CREATE TABLE subscription AS SELECT E'" + strings.Repeat(`\\`, size/2) + "'",
-		"many strings with doubled quotes":  "CREATE TABLE subscription AS SELECT " + strings.Repeat("'a''b',", size/7) + "1",
-		"many names, strings and comments":  "DROP TABLE subscription; SELECT " + strings.Repeat(`"Sub" /* c */ 'x' $q$y$q$ e'\x41',`, size/40) + "1",
+		"a long IN list, no verb":          "SELECT * FROM subscriptions WHERE id IN (" + in + "1)",
+		"a long IN list, with a verb":      "CREATE TABLE x AS SELECT * FROM subscriptions WHERE id IN (" + in + "1)",
+		"backslashes in a string":          "CREATE TABLE subscription AS SELECT E'" + strings.Repeat(`\\`, size/2) + "'",
+		"many strings with doubled quotes": "CREATE TABLE subscription AS SELECT " + strings.Repeat("'a''b',", size/7) + "1",
+		"many names, strings and comments": "DROP TABLE subscription; SELECT " + strings.Repeat(`"Sub" /* c */ 'x' $q$y$q$ e'\x41',`, size/40) + "1",
 	}
 	for name, q := range texts {
 		runtime.GC()

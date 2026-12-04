@@ -249,6 +249,7 @@ func readEscapes(s string) (string, bool) {
 		return s, true
 	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c != '\\' || i+1 >= len(s) {
@@ -335,6 +336,7 @@ func readUnicode(s string, esc byte) (string, bool) {
 		return s, true
 	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c != esc {
