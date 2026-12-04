@@ -995,6 +995,7 @@ func TestPGPortLogin_placeIsTheLanes_3446(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
+		_ = ln.Close()
 		select {
 		case <-done:
 		case <-time.After(20 * time.Second):
