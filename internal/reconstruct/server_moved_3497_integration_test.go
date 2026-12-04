@@ -120,6 +120,95 @@ func TestCheckNumberingFromRead_wholeIndexSeesAwayAndBack(t *testing.T) {
 	}
 }
 
+// newestChange is the id of the newest server_uuid change the index holds.
+func newestChange(t *testing.T, r *floorRig) uint64 {
+	t.Helper()
+	var id uint64
+	if err := r.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM bintrail_server_changes WHERE field_changed = 'server_uuid'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// The false refusal seen on a real cluster at 14:20:48: the writer moved
+// away and back minutes BEFORE a full read, and the full read's mark names
+// the server capture was on when it was taken. Counted by time, the moves
+// fell inside the 10-minute margin for clocks and the update after the full
+// read was refused, and refused again after every full read. A mark that
+// numbers the newest server change it saw counts only the changes after it.
+func TestRefresh_aMoveRightBeforeAFullReadDoesNotRefuseTheUpdateAfterIt(t *testing.T) {
+	r, T := renumberRigNamingServer(t)
+	failover(t, r, T.Add(25*time.Minute))
+	failback(t, r, T.Add(28*time.Minute))
+	seen := newestChange(t, r)
+	seedFullRead(t, r, T.Add(30*time.Minute), "binlog.000007", 900,
+		reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200, ServerUUID: uuidA, ServerChange: &seen}.Encode(),
+		[][]string{{"1", "A"}, {"2", "paid"}, {"3", "shipped"}})
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 40, 1000, T.Add(35*time.Minute), "3", `{"id":3,"status":"E"}`)
+	base, _, err := r.refreshErr(T.Add(time.Hour), false, false)
+	if err != nil {
+		t.Fatalf("update after a full read taken right after a round trip: %v", err)
+	}
+	if got, want := lagState(t, base, false), []string{"1=A", "2=paid", "3=E"}; !equalStrings(got, want) {
+		t.Fatalf("published %v, want %v", got, want)
+	}
+}
+
+// The same mark, and capture leaves and comes back after the full read: the
+// change numbered after the mark's refuses, whatever the clocks say.
+func TestRefresh_aMoveAfterAFullReadRefusesByNumber(t *testing.T) {
+	r, T := renumberRigNamingServer(t)
+	seen := newestChange(t, r)
+	seedFullRead(t, r, T.Add(30*time.Minute), "binlog.000007", 900,
+		reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200, ServerUUID: uuidA, ServerChange: &seen}.Encode(),
+		[][]string{{"1", "A"}, {"2", "paid"}, {"3", "shipped"}})
+	// Recorded with a time BEFORE the full read (a clock behind): the number
+	// still says it came after.
+	failover(t, r, T.Add(20*time.Minute))
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 30, 100, T.Add(45*time.Minute), "2", `{"id":2,"status":"D"}`)
+	failback(t, r, T.Add(21*time.Minute))
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 40, 1000, T.Add(55*time.Minute), "3", `{"id":3,"status":"E"}`)
+	if _, _, err := r.refreshErr(T.Add(time.Hour), false, false); !errors.Is(err, reconstruct.ErrBinlogRenumbered) {
+		t.Fatalf("update after a round trip that followed the full read: err = %v, want ErrBinlogRenumbered", err)
+	}
+}
+
+// An old mark (no number) keeps the count by time, with its margin: the
+// same round trip right before the full read refuses, as it did before.
+func TestRefresh_anOldMarkKeepsTheCountByTime(t *testing.T) {
+	r, T := renumberRigNamingServer(t)
+	failover(t, r, T.Add(25*time.Minute))
+	failback(t, r, T.Add(28*time.Minute))
+	seedFullRead(t, r, T.Add(30*time.Minute), "binlog.000007", 900,
+		reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200, ServerUUID: uuidA}.Encode(),
+		[][]string{{"1", "A"}, {"2", "paid"}, {"3", "shipped"}})
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 40, 1000, T.Add(35*time.Minute), "3", `{"id":3,"status":"E"}`)
+	if _, _, err := r.refreshErr(T.Add(time.Hour), false, false); !errors.Is(err, reconstruct.ErrBinlogRenumbered) {
+		t.Fatalf("old mark, round trip inside the margin: err = %v, want ErrBinlogRenumbered", err)
+	}
+}
+
+// The mark a snapshot is stamped with numbers the newest server_uuid change
+// of the index (a host change does not count), and none when there is none.
+func TestReadEventMark_numbersTheNewestServerChange(t *testing.T) {
+	r, T := renumberRigNamingServer(t)
+	m, err := reconstruct.ReadEventMark(r.ctx, r.db)
+	if err != nil || m == nil || m.ServerChange == nil || *m.ServerChange != 0 {
+		t.Fatalf("no change yet: mark %+v, %v; want server change 0", m, err)
+	}
+	failover(t, r, T.Add(10*time.Minute))
+	want := newestChange(t, r)
+	testutil.MustExec(t, r.db, serverChangeSQL, "host", "db-a", "db-b", T.Add(11*time.Minute).Unix())
+	m, err = reconstruct.ReadEventMark(r.ctx, r.db)
+	if err != nil || m == nil || m.ServerChange == nil || *m.ServerChange != want || want == 0 {
+		t.Fatalf("mark %+v, %v; want server change %d", m, err, want)
+	}
+	back := reconstruct.ParseEventMark(m.Encode())
+	if back == nil || back.ServerChange == nil || *back.ServerChange != want {
+		t.Fatalf("the number does not survive the footer: %q", m.Encode())
+	}
+}
+
 func joinStrings(s []string) string {
 	out := ""
 	for i, v := range s {

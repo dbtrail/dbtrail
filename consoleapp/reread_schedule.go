@@ -228,7 +228,7 @@ func (b *backupScheduler) afterReread(e console.ServerEntry, own scheduledStart,
 	}
 	slog.Warn("snapshot schedule: reading the refused tables again did not publish a snapshot; the full read is taken in place of the refused update, as before",
 		"server", e.Name, "id", e.ID, "tables", own.rereadTables, "reason", last.LastError)
-	b.fallBack(e, *own.rereadFor, true)
+	b.fallBack(e, *own.rereadFor, true, false)
 }
 
 // forgetRereads ends the bound: an ordinary update or a full read went through.

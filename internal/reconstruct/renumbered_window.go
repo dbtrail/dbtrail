@@ -267,7 +267,7 @@ func checkSameServerUntil(ctx context.Context, db *sql.DB, m *EventMark, since, 
 	if err != nil || now == "" {
 		return err
 	}
-	left, ok, err := captureLeftServer(ctx, db, m.ServerUUID, since.Add(-moveMargin))
+	left, ok, err := markLeft(ctx, db, m, since)
 	if err != nil {
 		return err
 	}
@@ -282,6 +282,28 @@ func checkSameServerUntil(ctx context.Context, db *sql.DB, m *EventMark, since, 
 		return nil
 	}
 	return anotherServerErr(now, m)
+}
+
+// markLeft returns when capture first left the server m names after m was
+// taken. A mark that numbers the newest server change it saw (ServerChange,
+// #3497) counts the changes numbered after it, with no clock: counted by
+// time, a move a few minutes BEFORE a full read fell inside moveMargin and
+// refused every update after that read. A move capture recorded as another
+// server record rather than a change row (another address) has no number,
+// so capture reading another server now still asks by time. A mark without
+// a number counts by time, from since less moveMargin, as before.
+func markLeft(ctx context.Context, db *sql.DB, m *EventMark, since time.Time) (time.Time, bool, error) {
+	if m.ServerChange != nil {
+		left, ok, err := serverChangedAfter(ctx, db, *m.ServerChange)
+		if err != nil || ok {
+			return left, ok, err
+		}
+		now, err := captureServerUUID(ctx, db)
+		if err != nil || now == "" || now == m.ServerUUID {
+			return time.Time{}, false, err
+		}
+	}
+	return captureLeftServer(ctx, db, m.ServerUUID, since.Add(-moveMargin))
 }
 
 func leftAndBackErr(left time.Time, m *EventMark) error {

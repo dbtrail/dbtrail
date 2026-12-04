@@ -35,6 +35,11 @@ func newScheduleFixture(t *testing.T, fullBackups bool) (*backupScheduler, *cons
 	t.Helper()
 	staging := t.TempDir()
 	histDir := t.TempDir()
+	// No index answers here: no server change on record (#3497). A test
+	// about server changes stubs it after this.
+	prevChange := serverChangeOf
+	t.Cleanup(func() { serverChangeOf = prevChange })
+	serverChangeOf = func(string) (uint64, bool) { return 0, true }
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	sup := newBaselineSupervisor(ctx, staging, baseline.DefaultLockMode)

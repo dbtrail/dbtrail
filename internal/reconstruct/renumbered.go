@@ -64,11 +64,17 @@ type EventMark struct {
 	// (bintrail_servers.server_uuid of the stream's bintrail_id); "" when the
 	// index does not say.
 	ServerUUID string `json:"server_uuid,omitempty"`
+	// ServerChange is the id of the newest server_uuid change in
+	// bintrail_server_changes when the mark was taken, read BEFORE ServerUUID
+	// (#3497): a change with a higher id was recorded after it, whatever the
+	// clocks say. nil on a mark written before it was recorded, or by an
+	// index without the table; such a mark counts changes by time.
+	ServerChange *uint64 `json:"server_change,omitempty"`
 }
 
 // Encode is the mark as baseline.MetaKeyEventMark stores it.
 func (m EventMark) Encode() string {
-	b, _ := json.Marshal(m) // a struct of a string and two numbers: cannot fail
+	b, _ := json.Marshal(m) // strings, numbers and a pointer to one: cannot fail
 	return string(b)
 }
 
@@ -95,7 +101,17 @@ func parseEventMark(raw string, w *ReadWindow) *EventMark {
 // when the index holds none.
 func ReadEventMark(ctx context.Context, db *sql.DB) (*EventMark, error) {
 	var m EventMark
-	err := db.QueryRowContext(ctx, `SELECT event_id, binlog_file, end_pos FROM binlog_events
+	// The newest server change first: one recorded after this read is
+	// numbered above it, so a later check counts it even when the server
+	// read below is already the new one (#3497).
+	change, ok, err := NewestServerChange(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		m.ServerChange = &change
+	}
+	err = db.QueryRowContext(ctx, `SELECT event_id, binlog_file, end_pos FROM binlog_events
 		WHERE binlog_file IS NOT NULL AND end_pos IS NOT NULL
 		ORDER BY event_id DESC LIMIT 1`).Scan(&m.ID, &m.File, &m.End)
 	switch {
@@ -133,6 +149,41 @@ func captureServerUUID(ctx context.Context, db *sql.DB) (string, error) {
 		}
 		return "", fmt.Errorf("read the server capture is reading: %w", err)
 	}
+}
+
+// NewestServerChange returns the id of the newest server_uuid change capture
+// recorded in bintrail_server_changes, 0 when it recorded none. ok is false
+// when the index has no such table (nothing to number against).
+func NewestServerChange(ctx context.Context, db *sql.DB) (id uint64, ok bool, err error) {
+	err = db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM bintrail_server_changes WHERE field_changed = 'server_uuid'`).Scan(&id)
+	if err != nil {
+		var me *mysqldriver.MySQLError
+		if errors.As(err, &me) && me.Number == 1146 {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("read the newest change of the source's server: %w", err)
+	}
+	return id, true, nil
+}
+
+// serverChangedAfter returns when capture first recorded a server_uuid change
+// numbered after id; ok false when it recorded none.
+func serverChangedAfter(ctx context.Context, db *sql.DB, id uint64) (time.Time, bool, error) {
+	var at sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT UNIX_TIMESTAMP(MIN(detected_at)) FROM bintrail_server_changes
+		WHERE field_changed = 'server_uuid' AND id > ?`, id).Scan(&at)
+	if err != nil {
+		var me *mysqldriver.MySQLError
+		if errors.As(err, &me) && me.Number == 1146 {
+			return time.Time{}, false, nil
+		}
+		return time.Time{}, false, fmt.Errorf("read the changes of the source's server: %w", err)
+	}
+	if !at.Valid {
+		return time.Time{}, false, nil
+	}
+	t, err := parseUnixSeconds(at.String)
+	return t, err == nil, err
 }
 
 // ReadStreamEventMark is ReadEventMark on an index a stream wrote, encoded:
@@ -195,7 +246,8 @@ const markAtOrBeforePages = 20
 // run would drop such a mark as newer than its own position. The events
 // between the two are the ones past the target: walked back, newest first,
 // to the first that ends at or before the cut. The server the mark names is
-// kept: it was read with it. No such event within the bound: no mark, said.
+// kept, and so is the number of its newest server change: both were read
+// with it. No such event within the bound: no mark, said.
 func markAtOrBefore(ctx context.Context, db *sql.DB, m *EventMark, cut *query.BinlogPos) *EventMark {
 	if m == nil || cut == nil {
 		return m
@@ -227,7 +279,7 @@ func markAtOrBefore(ctx context.Context, db *sql.DB, m *EventMark, cut *query.Bi
 			n++
 			below = e.ID
 			if at(e.File, e.End) {
-				e.ServerUUID = m.ServerUUID
+				e.ServerUUID, e.ServerChange = m.ServerUUID, m.ServerChange
 				found = &e
 				break
 			}

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/reconstruct"
 	"github.com/go-sql-driver/mysql"
@@ -113,6 +114,10 @@ type backupScheduler struct {
 	// run history is the durable copy; this covers a read still running,
 	// which has no record yet, and a daemon without a history.
 	emergency map[string]time.Time
+	// fullReadChange: per server, the newest server change capture had
+	// recorded when this process last started a scheduled full read
+	// (serverMovedSinceFullRead, #3497). Absent: not known (a restart).
+	fullReadChange map[string]uint64
 	// newTablesStarts: per server, when this process started full reads for
 	// new tables, for newTablesHeld; the run history keeps the durable copy.
 	newTablesStarts map[string][]time.Time
@@ -232,6 +237,7 @@ func newBackupScheduler(sup *baselineSupervisor, reg *console.Registry, fullBack
 		fullOwed:         make(map[string]string),
 		fallback:         make(map[string]scheduledFallback),
 		emergency:        make(map[string]time.Time),
+		fullReadChange:   make(map[string]uint64),
 		newTablesStarts:  make(map[string][]time.Time),
 		newTablesTried:   make(map[string]newTablesTry),
 		newTablesPending: make(map[string]newTablesTry),
@@ -1347,10 +1353,18 @@ func (b *backupScheduler) startFullBackup(e console.ServerEntry, stamp string, n
 	if because != "" {
 		prefix, when = because+"; ", "when the full read was tried"
 	}
+	// Read before the read starts: a server change recorded while it runs is
+	// numbered above this, and counts as new (#3497).
+	change, changeKnown := serverChangeOf(e.DSN)
 	switch err := b.sup.Trigger(req); {
 	case err == nil:
 		b.recordStart(e, scheduledStart{method: console.BackupMethodFull, at: stamp, since: b.sup.Status(e.ID).Since,
 			fallback: because != "", fullCopy: fullCopy, noUpdates: noUpdates, why: why})
+		if changeKnown {
+			b.mu.Lock()
+			b.fullReadChange[e.ID] = change
+			b.mu.Unlock()
+		}
 		return true
 	case errors.Is(err, console.ErrBaselineRunning):
 		// The collision the issue names: a manual backup, restore or export
@@ -1524,8 +1538,12 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 			return
 		}
 		if method == console.BackupMethodRefresh && fullReadStandsIn(*st.Last) {
-			if !b.fullReadCannotCure(e, *st.Last) {
-				b.fallBack(e, *st.Last, false)
+			// Capture moved to another server since the last full read
+			// (#3497): a full read cures that, so neither the stop below
+			// nor the daily cap holds it back.
+			moved := b.serverMovedSinceFullRead(e)
+			if moved || !b.fullReadCannotCure(e, *st.Last) {
+				b.fallBack(e, *st.Last, false, moved)
 			}
 		}
 		if method == console.BackupMethodFull && updateStandsIn(own, *st.Last) {
@@ -1669,7 +1687,9 @@ func (b *backupScheduler) standInNewTables(e console.ServerEntry, done console.B
 // is taken instead (#2640, rereadInstead), unless afterReread is the one
 // calling: the read of some tables already failed, and failed is the update
 // it stood in for.
-func (b *backupScheduler) fallBack(e console.ServerEntry, failed console.BaselineStatus, afterReread bool) {
+// serverMoved: capture moved to another server since the last full read
+// (serverMovedSinceFullRead, #3497); the daily cap does not hold that read.
+func (b *backupScheduler) fallBack(e console.ServerEntry, failed console.BaselineStatus, afterReread, serverMoved bool) {
 	reason := failed.LastError
 	cur, ok := b.reg.Get(e.ID)
 	if !ok || cur.BackupSchedule == nil || cur.BackupSchedule.Identity() != e.BackupSchedule.Identity() {
@@ -1699,7 +1719,7 @@ func (b *backupScheduler) fallBack(e console.ServerEntry, failed console.Baselin
 	if !afterReread && b.rereadInstead(e, failed, now) {
 		return
 	}
-	if next, held := b.emergencyHeld(e.ID, now); held {
+	if next, held := b.emergencyHeld(e.ID, now); held && !serverMoved {
 		// Said on the card (the skipped line) and in the log, not in the
 		// history: the update's own failure is recorded at every slot, and a
 		// record per slot here would push the real runs out of it.
@@ -1723,6 +1743,9 @@ func (b *backupScheduler) fallBack(e console.ServerEntry, failed console.Baselin
 		return
 	}
 	stamp := now.Format(time.RFC3339)
+	if serverMoved {
+		slog.Warn("snapshot schedule: capture moved to another server since the last full read, so the full read is taken whatever the daily cap says", "server", e.Name)
+	}
 	if b.startFull(e, stamp, now, because, because) {
 		b.noteEmergency(e.ID, now)
 		b.mu.Lock()
@@ -1954,6 +1977,51 @@ func (b *backupScheduler) fullReadCannotCure(e console.ServerEntry, failed conso
 		slog.Warn("snapshot schedule: could not record in the history that full reads stopped", "server", e.Name, "error", err)
 	}
 	return true
+}
+
+// serverMovedSinceFullRead reports whether capture recorded a change of the
+// source's server (a server_uuid change in bintrail_server_changes) numbered
+// after the newest one it had recorded when this process last started a
+// scheduled full read (#3497). Such a move is why an update is refused by
+// binlog position, and a full read cures it, so the stop after the same
+// refusal (fullReadCannotCure) and the daily cap (emergencyHeld) must not
+// hold that read back: they would leave the copy unpublished for up to a
+// day. Each full read records the number it started from, so this lets
+// through one full read per new move, at most one per update slot. A source
+// whose server never changes records none (0) and never gets here. Not known
+// after a restart: any change on record counts once, then the number is.
+func (b *backupScheduler) serverMovedSinceFullRead(e console.ServerEntry) bool {
+	now, ok := serverChangeOf(e.DSN)
+	if !ok || now == 0 {
+		return false
+	}
+	b.mu.Lock()
+	last, known := b.fullReadChange[e.ID]
+	b.mu.Unlock()
+	return !known || now > last
+}
+
+// serverChangeOf reads the newest server change number of the index at dsn
+// (reconstruct.NewestServerChange); ok false when it cannot say. A variable
+// so a test answers it without an index.
+var serverChangeOf = func(dsn string) (uint64, bool) {
+	if dsn == "" {
+		return 0, false
+	}
+	db, err := config.Connect(dsn)
+	if err != nil {
+		slog.Warn("snapshot schedule: could not reach the index to read the source's server changes", "error", err)
+		return 0, false
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id, ok, err := reconstruct.NewestServerChange(ctx, db)
+	if err != nil {
+		slog.Warn("snapshot schedule: could not read the source's server changes", "error", err)
+		return 0, false
+	}
+	return id, ok
 }
 
 // stuckRetryEvery is how long a stop lasts before one full read is tried

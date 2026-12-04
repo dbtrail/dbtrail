@@ -403,6 +403,11 @@ func TestRefresh_aCutBeforeTheNewestEventStillCarriesAUsableMark(t *testing.T) {
 	if m := reconstruct.ParseEventMark(md.EventMark); md.BinlogPos != 300 || m == nil || m.ID != 10 || m.End != 200 {
 		t.Fatalf("footer: anchor %s:%d, event mark %q; want binlog.000007:300 and the mark of event 10, the newest that ends at or before it", md.BinlogFile, md.BinlogPos, md.EventMark)
 	}
+	// The mark walked back keeps the number of the newest server change
+	// read with it (#3497).
+	if m := reconstruct.ParseEventMark(md.EventMark); m.ServerChange == nil {
+		t.Fatalf("footer: event mark %q lost its server change number when it was walked back to the cut", md.EventMark)
+	}
 	insertEventAt(t, r.db, r.schema, "orders", "binlog.000001", 20, 300, T.Add(20*time.Minute), "1", `{"id":1,"status":"B"}`)
 	if _, _, err := r.refreshErr(T.Add(time.Hour), false, false); !errors.Is(err, reconstruct.ErrBinlogRenumbered) {
 		t.Fatalf("refresh after the numbering started over: err = %v, want ErrBinlogRenumbered", err)
