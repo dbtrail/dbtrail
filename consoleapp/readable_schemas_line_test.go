@@ -15,7 +15,7 @@ func TestServerAddSaysWhichDatabasesItRecords(t *testing.T) {
 	a["schemas_readable"] = []string{"shop", "shop2"}
 	d.on("POST /api/servers/check", 200, a)
 	var out bytes.Buffer
-	in := addInput{Host: "db1", Port: "3306", User: "dbtrail", Password: "capture-pw", Name: "shop", NoForward: true}
+	in := addInput{Host: "db1", Port: "3306", User: "dbtrail", Password: "capture-pw", Name: "shop"}
 	if err := runServerAdd(context.Background(), c, in, false, &out); err != nil {
 		t.Fatalf("err = %v\n%s", err, out.String())
 	}
@@ -42,10 +42,10 @@ func TestServerAddSaysWhichDatabasesItRecords(t *testing.T) {
 
 func TestReadableSchemasLine(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		server, user       string
-		schemas, unlisted  []string
-		want               string
+		name              string
+		server, user      string
+		schemas, unlisted []string
+		want              string
 	}{
 		{"one", "shop", "dbtrail", []string{"shop"}, nil,
 			`"shop" records only the databases dbtrail can read: shop. A database made later is recorded once you name it:  X shop --schemas 'shop,<database>'`},
@@ -65,12 +65,12 @@ func TestReadableSchemasLine(t *testing.T) {
 
 func TestShellWord(t *testing.T) {
 	for in, want := range map[string]string{
-		"shop,shop2":  "shop,shop2",
-		"a-b.c_d":     "a-b.c_d",
+		"shop,shop2":   "shop,shop2",
+		"a-b.c_d":      "a-b.c_d",
 		"x,<database>": "'x,<database>'",
-		"it's":        `'it'\''s'`,
-		"a b":         "'a b'",
-		"$x":          "'$x'",
+		"it's":         `'it'\''s'`,
+		"a b":          "'a b'",
+		"$x":           "'$x'",
 	} {
 		if got := shellWord(in); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
