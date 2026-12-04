@@ -118,6 +118,28 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 		}
 	})
 
+	// A password written without quotes in statements that are not
+	// subscription statements (a typo of one included): refused as not a
+	// read, and kept out of the port's status all the same.
+	t.Run("unquoted passwords in other statements", func(t *testing.T) {
+		c := pgClient(t, ctx, env.portDSN(), nil)
+		for _, q := range []string{
+			"CREATE SUBSCRIPTON s1 CONNECTION host=h password=" + subMarker + " PUBLICATION p1",
+			"ALTER ROLE app PASSWORD " + subMarker,
+			"CREATE USER u PASSWORD " + subMarker,
+			"CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'x', password " + subMarker + ")",
+			"ALTER USER app WITH PASSWORD=ab-" + subMarker,
+			subMarker,
+		} {
+			if _, err := c.Exec(ctx, q).ReadAll(); err == nil {
+				t.Errorf("%s: answered without an error", q)
+			}
+		}
+		if got := one(ctx, c, "SELECT 1"); got != "1" {
+			t.Errorf("after the refusals: %q", got)
+		}
+	})
+
 	// What a DBA sees in psql: every psql on this machine (the one on the
 	// PATH, and each version a PGDG install keeps apart), the full answer
 	// with its DETAIL and HINT.

@@ -7,8 +7,11 @@
 // before the text is routed, fingerprinted, logged, audited or sent on.
 package pgsubstmt
 
+import "strings"
+
 // verbs are the words that, right before SUBSCRIPTION, make a statement
-// that changes a subscription.
+// that changes a subscription (Parse's list; changes and mayHold spell
+// them out to allocate nothing).
 var verbs = map[string]bool{"create": true, "alter": true, "drop": true}
 
 // maxNesting bounds how deep a value inside a value is read: a DO block's
@@ -25,7 +28,8 @@ const maxNesting = 3
 // names (which PostgreSQL never reads as the statement), and inside any
 // value that holds text, with its escapes read ('...', E'...', U&'...'
 // with or without UESCAPE, N'...', $tag$...$tag$), and the value read again
-// by the same rule (to maxNesting): PostgreSQL runs the text of a string
+// by the same rule (to maxNesting, past which a value that may hold the
+// words is refused unread): PostgreSQL runs the text of a string
 // in a DO block's EXECUTE. The text is read with standard_conforming_strings
 // on and off: the port keeps it on, and the other reading costs little. A
 // string, name or dollar quote that never closes is read to the end of the
@@ -46,20 +50,46 @@ func Changes(text string) bool {
 	return changes(text, 0)
 }
 
-// readings are the ways changes reads a text.
+// readings are the ways changes reads a text. The second differs from the
+// first only where a backslash is, and is skipped in a text without one.
 var readings = []lexOptions{{}, {backslashQuotes: true}}
 
+// changes reads text one token at a time, keeping only whether the token
+// before was a verb, and reads each string as it comes to it, so what it
+// holds in memory does not grow with the number of tokens. Past
+// maxNesting, a text that may hold the words (mayHold) is refused unread.
 func changes(text string, depth int) bool {
-	for _, opt := range readings {
-		toks := lex(text, opt).toks
-		if pairIn(toks) {
-			return true
-		}
-		if depth >= maxNesting {
+	if depth > maxNesting {
+		return mayHold(text)
+	}
+	for r, opt := range readings {
+		if r > 0 && strings.IndexByte(text, '\\') < 0 {
 			continue
 		}
-		for _, t := range toks {
-			if (t.kind == kString || t.kind == kQuoted) && mayHold(t.text) && changes(t.text, depth+1) {
+		sc := newScanner(text, opt, false)
+		prevVerb := false
+		for {
+			t, ok := sc.next()
+			if !ok {
+				break
+			}
+			word := t.kind == kWord || t.kind == kQuoted
+			if word && prevVerb && equalFold(t.text, "subscription") {
+				return true
+			}
+			prevVerb = word && (equalFold(t.text, "create") || equalFold(t.text, "alter") || equalFold(t.text, "drop"))
+			// A value is read only when what is written of it may spell the
+			// words: its letters, an escape, or a second piece.
+			if t.kind != kString && t.kind != kQuoted || !mayHold(text[t.start:t.end]) {
+				continue
+			}
+			inner := t.text
+			if t.enc != encNone {
+				if read, good := decodeText(t.text, t.enc, t.esc); good {
+					inner = read
+				}
+			}
+			if changes(inner, depth+1) {
 				return true
 			}
 		}
@@ -67,28 +97,14 @@ func changes(text string, depth int) bool {
 	return false
 }
 
-// pairIn reports whether one of the verbs and SUBSCRIPTION follow each
-// other among toks, as words or as quoted names.
-func pairIn(toks []token) bool {
-	for i := 0; i+1 < len(toks); i++ {
-		a, b := toks[i], toks[i+1]
-		if !wordLike(a) || !wordLike(b) {
-			continue
-		}
-		if verbs[lowerASCII(a.text)] && lowerASCII(b.text) == "subscription" {
-			return true
-		}
-	}
-	return false
-}
-
-func wordLike(t token) bool { return t.kind == kWord || t.kind == kQuoted }
+// equalFold says whether s is word, A to Z in either case.
+func equalFold(s, word string) bool { return len(s) == len(word) && hasFold(s, 0, word) }
 
 // mayHold is the fast path every statement on the port goes through, and
 // almost none holds the words. Never stricter than the full read
-// (TestMayHoldNeverStricter): a reading can only find SUBSCRIPTION where
-// the text spells it, A to Z in either case, or where an escape writes it,
-// which takes a backslash (E'...', U&'...', a plain string read with
+// (TestMayHoldNeverStricter): a reading can only find the pair where the
+// text spells both words, A to Z in either case, or where an escape writes
+// them, which takes a backslash (E'...', U&'...', a plain string read with
 // standard_conforming_strings off) or a UESCAPE clause naming another
 // escape character, or where a string's pieces join ('...SUB'
 // then a line end then 'SCRIPTION...'). Allocation-free.
@@ -99,6 +115,7 @@ func wordLike(t token) bool { return t.kind == kWord || t.kind == kQuoted }
 // again, or a line of '--'--'-- would cost its length squared.
 func mayHold(text string) bool {
 	noPiece := 0
+	sub, verb := false, false
 	for i := 0; i < len(text); i++ {
 		switch text[i] {
 		case '\\':
@@ -113,16 +130,20 @@ func mayHold(text string) bool {
 			}
 			noPiece = stop
 		case 's', 'S':
-			if hasFold(text, i, "subscription") {
-				return true
-			}
+			sub = sub || hasFold(text, i, "subscription")
 		case 'u', 'U':
 			if hasFold(text, i, "uescape") {
 				return true
 			}
+		case 'c', 'C':
+			verb = verb || hasFold(text, i, "create")
+		case 'a', 'A':
+			verb = verb || hasFold(text, i, "alter")
+		case 'd', 'D':
+			verb = verb || hasFold(text, i, "drop")
 		}
 	}
-	return false
+	return sub && verb
 }
 
 // hasFold reports whether text holds word at i, A to Z in either case.

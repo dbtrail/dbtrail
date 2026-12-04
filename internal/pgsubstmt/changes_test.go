@@ -1,7 +1,9 @@
 package pgsubstmt
 
 import (
+	"fmt"
 	"math/rand"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +114,8 @@ func TestChanges(t *testing.T) {
 		"COMMENT ON SUBSCRIPTION s IS 'x'",
 		"SELECT * FROM pg_subscription",
 		"SELECT * FROM pg_stat_subscription",
+		// the word without a verb anywhere
+		"SELECT * FROM subscriptions WHERE id IN (1, 1, 1)",
 		// comments are never run
 		"/* DROP SUBSCRIPTION s */ SELECT 1",
 		"-- DROP SUBSCRIPTION s\nSELECT 1",
@@ -182,6 +186,66 @@ func TestChangesIsLinear(t *testing.T) {
 		Changes(q)
 		if d := time.Since(start); d > 3*time.Second {
 			t.Errorf("%s (%d bytes): %v", name, len(q), d)
+		}
+	}
+}
+
+// A value inside a value, past maxNesting: a text that may hold the words
+// is refused unread, so no depth of quoting lets the statement through.
+func TestChangesPastMaxNesting(t *testing.T) {
+	wrap := func(s string, times int) string {
+		for range times {
+			s = "SELECT '" + strings.ReplaceAll(s, "'", "''") + "'"
+		}
+		return s
+	}
+	for _, n := range []int{1, 3, 4, 5, 10} {
+		if q := wrap("DROP SUBSCRIPTION s", n); !Changes(q) {
+			t.Errorf("%d quotings deep: not refused: %s", n, q)
+		}
+		if q := wrap("CREATE SUBSCRIPTION s CONNECTION 'password=x' PUBLICATION p", n); !Changes(q) {
+			t.Errorf("%d quotings deep, with a value of its own: not refused", n)
+		}
+	}
+	// DO inside DO: each DO's body is a dollar quote, its EXECUTE's text a
+	// string with its quotes doubled.
+	q := "DROP SUBSCRIPTION s"
+	for k := range 4 {
+		tag := fmt.Sprintf("$t%d$", k)
+		q = "DO " + tag + "BEGIN EXECUTE '" + strings.ReplaceAll(q, "'", "''") + "'; END" + tag
+	}
+	if !Changes(q) {
+		t.Errorf("DO inside DO, four deep: not refused: %s", q)
+	}
+	// Deep quoting of something else is not refused.
+	if q := wrap("SELECT 1", 10); Changes(q) {
+		t.Errorf("ten quotings of SELECT 1 refused")
+	}
+}
+
+// What a read costs in memory, against the length of the text, on the texts
+// built to make it grow: a reader that kept a token for each value used 200
+// to 260 times the text's length.
+func TestChangesMemory(t *testing.T) {
+	const size = 16 << 20
+	in := strings.Repeat("1,", size/2)
+	texts := map[string]string{
+		"a long IN list, no verb":           "SELECT * FROM subscriptions WHERE id IN (" + in + "1)",
+		"a long IN list, with a verb":       "CREATE TABLE x AS SELECT * FROM subscriptions WHERE id IN (" + in + "1)",
+		"backslashes in a string":           "CREATE TABLE subscription AS SELECT E'" + strings.Repeat(`\\`, size/2) + "'",
+		"many strings with doubled quotes":  "CREATE TABLE subscription AS SELECT " + strings.Repeat("'a''b',", size/7) + "1",
+		"many names, strings and comments":  "DROP TABLE subscription; SELECT " + strings.Repeat(`"Sub" /* c */ 'x' $q$y$q$ e'\x41',`, size/40) + "1",
+	}
+	for name, q := range texts {
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		Changes(q)
+		runtime.ReadMemStats(&after)
+		perByte := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(q))
+		t.Logf("%s: %d MB read, %.2f bytes allocated a byte", name, len(q)>>20, perByte)
+		if perByte > 4 {
+			t.Errorf("%s: %.2f bytes allocated for each byte of the text, want at most 4", name, perByte)
 		}
 	}
 }

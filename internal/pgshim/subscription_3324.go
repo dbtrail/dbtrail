@@ -28,7 +28,12 @@ const subscriptionDetail = "DBTrail's PostgreSQL port does not run CREATE, ALTER
 	"It refuses every message whose text holds those words, a quoted value included."
 
 // subscriptionHint is where the servers DBTrail records are changed.
-const subscriptionHint = "Add, start and stop the servers DBTrail records in the web interface, or with bintrail-console server add, server start and server stop."
+const subscriptionHint = "Add, start and stop the servers DBTrail records in the web interface, or with bintrail-console server add --flavor postgres, server start and server stop."
+
+// maxParseBytes bounds the text read whole for the refusal's words: past it
+// the refusal names no subscription. Parse keeps every token of what it
+// reads, and a message may be megabytes.
+const maxParseBytes = 64 << 10
 
 // subscriptionRefusal is the port's answer to a message that holds a
 // subscription statement, nil when it holds none.
@@ -37,7 +42,10 @@ func subscriptionRefusal(qstr string) *pgproto3.ErrorResponse {
 		return nil
 	}
 	e := &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "42501", Detail: subscriptionDetail, Hint: subscriptionHint}
-	st, err := pgsubstmt.Parse(qstr)
+	st, err := (*pgsubstmt.Statement)(nil), error(pgsubstmt.ErrNotSubscription)
+	if len(qstr) <= maxParseBytes {
+		st, err = pgsubstmt.Parse(qstr)
+	}
 	switch {
 	case err == nil && st.Verb == pgsubstmt.Create:
 		// PostgreSQL 16 to 18's words (15 says "must be superuser to

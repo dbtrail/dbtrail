@@ -220,6 +220,12 @@ func (s *session) extFail(perr *pgErr) {
 
 // handleParse answers Parse.
 func (s *session) handleParse(m *pgproto3.Parse) {
+	// A Parse into the unnamed statement ends the one before, even when it
+	// fails, as on PostgreSQL: a Bind after it finds none (26000), never
+	// the statement before.
+	if m.Name == "" {
+		delete(s.ext.stmts, "")
+	}
 	// A subscription statement carries the source's password: refused
 	// before anything else reads the text, and never kept to bind
 	// (subscription_3324.go).

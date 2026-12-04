@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -94,6 +95,9 @@ func TestSubscriptionStatementsRefused(t *testing.T) {
 				}
 				if strings.HasPrefix(c.sql, "DROP") != strings.Contains(pe.Hint, "SELECT pg_drop_replication_slot('<slot>');") {
 					t.Errorf("%s: the HINT says how to drop the slot only for DROP SUBSCRIPTION: %q", c.sql, pe.Hint)
+				}
+				if !strings.HasPrefix(c.sql, "DROP") && !strings.Contains(pe.Hint, "bintrail-console server add --flavor postgres,") {
+					t.Errorf("%s: the HINT does not name the PostgreSQL add: %q", c.sql, pe.Hint)
 				}
 				if strings.HasPrefix(c.sql, "DROP") && !strings.Contains(pe.Hint, "bintrail-console server remove ") {
 					t.Errorf("%s: the HINT does not say how to remove the server: %q", c.sql, pe.Hint)
@@ -213,6 +217,73 @@ func TestSubscriptionParseRefusalSkipsToSync(t *testing.T) {
 	}
 	if strings.Join(got, ", ") != "error 42501, ready I" {
 		t.Fatalf("the client was sent %v, want one 42501 and ReadyForQuery", got)
+	}
+}
+
+// A refused Parse into the unnamed statement ends the unnamed statement
+// before it, as PostgreSQL's failed Parse does: the next Bind of the unnamed
+// statement finds none (26000), never runs the one before.
+func TestSubscriptionParseEndsTheUnnamedStatement(t *testing.T) {
+	conn := dialSub(t, &subLogin{}, pgx.QueryExecModeSimpleProtocol)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pc := conn.PgConn()
+	fe := pc.Frontend()
+	if d, ok := ctx.Deadline(); ok {
+		_ = pc.Conn().SetReadDeadline(d)
+	}
+	cycle := func(msgs ...pgproto3.FrontendMessage) []string {
+		t.Helper()
+		for _, m := range msgs {
+			fe.Send(m)
+		}
+		fe.Send(&pgproto3.Sync{})
+		if err := fe.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for {
+			m, err := fe.Receive()
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch m := m.(type) {
+			case *pgproto3.ErrorResponse:
+				got = append(got, "error "+m.Code)
+			case *pgproto3.ReadyForQuery:
+				return got
+			default:
+				got = append(got, fmt.Sprintf("%T", m))
+			}
+		}
+	}
+	if got := cycle(&pgproto3.Parse{Query: "SELECT 1"}); strings.Join(got, ",") != "*pgproto3.ParseComplete" {
+		t.Fatalf("Parse SELECT 1: %v", got)
+	}
+	if got := cycle(&pgproto3.Parse{Query: "DROP SUBSCRIPTION s"}); strings.Join(got, ",") != "error 42501" {
+		t.Fatalf("Parse DROP SUBSCRIPTION: %v", got)
+	}
+	if got := cycle(&pgproto3.Bind{}, &pgproto3.Execute{}); strings.Join(got, ",") != "error 26000" {
+		t.Fatalf("a Bind of the unnamed statement after the refused Parse: %v, want 26000", got)
+	}
+}
+
+// A refused message megabytes long is not read whole again for the
+// refusal's words: what the refusal costs stays a few times the text.
+func TestSubscriptionRefusalMemory(t *testing.T) {
+	q := "DROP SUBSCRIPTION s; SELECT * FROM t WHERE id IN (" + strings.Repeat("1,", 8<<20) + "1)"
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	e := subscriptionRefusal(q)
+	runtime.ReadMemStats(&after)
+	if e == nil || e.Code != "42501" {
+		t.Fatalf("not refused: %v", e)
+	}
+	perByte := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(q))
+	t.Logf("%d MB: %.2f bytes allocated a byte", len(q)>>20, perByte)
+	if perByte > 4 {
+		t.Errorf("%.2f bytes allocated for each byte of the text, want at most 4", perByte)
 	}
 }
 

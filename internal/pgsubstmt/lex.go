@@ -36,14 +36,41 @@ type token struct {
 	text string
 	// raw is the token as written, for an error's "at or near".
 	raw string
-	// start is the token's first byte in the text.
-	start int
+	// start and end are the token's bytes in the text, [start, end), a
+	// U&'...' string's UESCAPE clause included.
+	start, end int
+	// enc is how a string's text is still to be read when the scanner left
+	// its escapes as written (scanner.decode off), and esc a U& string's
+	// escape character.
+	enc encoding
+	esc byte
 	// unclosed marks a string, quoted name or dollar quote that never
 	// closes: text is the rest of the text after its opening.
 	unclosed bool
 	// badEscape marks a string or name whose escapes PostgreSQL refuses
 	// (an invalid Unicode escape): text holds it as written.
 	badEscape bool
+}
+
+// encoding is what is left to read in a string's text.
+type encoding int
+
+const (
+	encNone    encoding = iota
+	encEscapes          // backslash escapes: E'...', or '...' read with standard_conforming_strings off
+	encUnicode          // U&'...' escapes, with token.esc
+)
+
+// decodeText reads what enc leaves to read in text; ok is false when
+// PostgreSQL refuses the escapes, text then as written.
+func decodeText(text string, enc encoding, esc byte) (string, bool) {
+	switch enc {
+	case encEscapes:
+		return readEscapes(text)
+	case encUnicode:
+		return readUnicode(text, esc)
+	}
+	return text, true
 }
 
 type lexOptions struct {
@@ -115,27 +142,54 @@ func blockCommentEnd(q string, i int) (end int, closed bool) {
 // content and the index past the closing quote; ok is false when it never
 // closes.
 func quotedBody(q string, i int, quote byte, escapes bool) (body string, end int, ok bool) {
-	var b strings.Builder
-	for j := i + 1; j < len(q); j++ {
+	doubled := false
+	j := i + 1
+	for ; j < len(q); j++ {
 		c := q[j]
 		if escapes && c == '\\' && j+1 < len(q) {
-			b.WriteByte(c)
-			b.WriteByte(q[j+1])
 			j++
 			continue
 		}
 		if c != quote {
-			b.WriteByte(c)
 			continue
 		}
 		if j+1 < len(q) && q[j+1] == quote {
-			b.WriteByte(quote)
+			doubled = true
 			j++
 			continue
 		}
-		return b.String(), j + 1, true
+		break
 	}
-	return b.String(), len(q), false
+	if j >= len(q) {
+		body, end = q[min(i+1, len(q)):], len(q)
+	} else {
+		body, end, ok = q[i+1:j], j+1, true
+	}
+	if doubled {
+		body = undouble(body, quote, escapes)
+	}
+	return body, end, ok
+}
+
+// undouble is a quoted text's content with each doubled quote read as one;
+// with escapes a backslash takes the next byte along, as written.
+func undouble(s string, quote byte, escapes bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for j := 0; j < len(s); j++ {
+		c := s[j]
+		if escapes && c == '\\' && j+1 < len(s) {
+			b.WriteByte(c)
+			b.WriteByte(s[j+1])
+			j++
+			continue
+		}
+		b.WriteByte(c)
+		if c == quote && j+1 < len(s) && s[j+1] == quote {
+			j++
+		}
+	}
+	return b.String()
 }
 
 // nextPiece returns where a string's next piece opens when only blanks and
@@ -319,7 +373,7 @@ func uescape(q string, end int) (esc byte, after int, ok bool) {
 	for k < len(q) && isSpace(q[k]) {
 		k++
 	}
-	if k+7 > len(q) || lowerASCII(q[k:k+7]) != "uescape" || k+7 < len(q) && isIdentByte(q[k+7]) {
+	if !hasFold(q, k, "uescape") || k+7 < len(q) && isIdentByte(q[k+7]) {
 		return 0, end, false
 	}
 	k += 7
@@ -332,50 +386,78 @@ func uescape(q string, end int) (esc byte, after int, ok bool) {
 	return 0, end, false
 }
 
-// lex cuts text into tokens, comments and blanks dropped.
-func lex(q string, opt lexOptions) lexResult {
-	res := lexResult{openComment: -1}
-	add := func(t token) { res.toks = append(res.toks, t) }
-	n := len(q)
-	for i := 0; i < n; {
+// scanner reads a text one token at a time, comments and blanks dropped,
+// holding nothing but where it is: a caller that keeps no token costs no
+// memory for the text's length.
+type scanner struct {
+	q   string
+	i   int
+	opt lexOptions
+	// decode reads each string's escapes and folds words to lower case.
+	// Off, a word is as written and a string's text keeps its escapes
+	// (token.enc says which), so a caller reads only the strings it needs.
+	decode bool
+	// openComment is where a /* comment that never closes starts, -1 when
+	// none does (yet).
+	openComment int
+}
+
+func newScanner(q string, opt lexOptions, decode bool) *scanner {
+	return &scanner{q: q, opt: opt, decode: decode, openComment: -1}
+}
+
+// str is the string token of a '...' string whose opening quote is at
+// quote, start being where its prefix begins.
+func (s *scanner) str(start, quote int, k kind, enc encoding) token {
+	body, end, ok := stringPieces(s.q, quote, enc == encEscapes)
+	t := token{kind: k, text: body, raw: s.q[start:end], start: start, end: end, unclosed: !ok, enc: enc}
+	if s.decode && enc != encNone {
+		var good bool
+		t.text, good = decodeText(body, enc, 0)
+		t.badEscape, t.enc = !good, encNone
+	}
+	s.i = end
+	return t
+}
+
+// next is the next token; false at the end of the text.
+func (s *scanner) next() (token, bool) {
+	q, n := s.q, len(s.q)
+	plain := encNone
+	if s.opt.backslashQuotes {
+		plain = encEscapes
+	}
+	for s.i < n {
+		i := s.i
 		c := q[i]
 		switch {
 		case isSpace(c):
-			i++
+			s.i++
 		case c == '-' && i+1 < n && q[i+1] == '-':
-			for i < n && q[i] != '\n' && q[i] != '\r' {
-				i++
+			for s.i < n && q[s.i] != '\n' && q[s.i] != '\r' {
+				s.i++
 			}
 		case c == '/' && i+1 < n && q[i+1] == '*':
 			end, closed := blockCommentEnd(q, i+2)
 			if !closed {
-				res.openComment = i
-				return res
+				s.openComment, s.i = i, n
+				return token{}, false
 			}
-			i = end
+			s.i = end
 		case c == '\'':
-			body, end, ok := stringPieces(q, i, opt.backslashQuotes)
-			t := token{kind: kString, start: i, raw: q[i:end], unclosed: !ok}
-			if opt.backslashQuotes {
-				body, ok = readEscapes(body)
-				t.badEscape = !ok
-			}
-			t.text = body
-			add(t)
-			i = end
+			return s.str(i, i, kString, plain), true
 		case c == '"':
 			body, end, ok := quotedBody(q, i, '"', false)
-			add(token{kind: kQuoted, text: body, raw: q[i:end], start: i, unclosed: !ok})
-			i = end
+			s.i = end
+			return token{kind: kQuoted, text: body, raw: q[i:end], start: i, end: end, unclosed: !ok}, true
 		case c == '$':
 			j := i + 1
 			if j < n && q[j] >= '0' && q[j] <= '9' {
 				for j < n && isIdentByte(q[j]) {
 					j++
 				}
-				add(token{kind: kParam, text: q[i:j], raw: q[i:j], start: i})
-				i = j
-				break
+				s.i = j
+				return token{kind: kParam, text: q[i:j], raw: q[i:j], start: i, end: j}, true
 			}
 			if j < n && isIdentStart(q[j]) {
 				for j < n && isIdentByte(q[j]) && q[j] != '$' {
@@ -383,51 +465,36 @@ func lex(q string, opt lexOptions) lexResult {
 				}
 			}
 			if j >= n || q[j] != '$' {
-				add(token{kind: kOp, text: "$", raw: "$", start: i})
-				i++
-				break
+				s.i = i + 1
+				return token{kind: kOp, text: "$", raw: "$", start: i, end: i + 1}, true
 			}
 			tag := q[i : j+1]
 			k := strings.Index(q[j+1:], tag)
 			if k < 0 {
-				add(token{kind: kString, text: q[j+1:], raw: q[i:], start: i, unclosed: true})
-				i = n
-				break
+				s.i = n
+				return token{kind: kString, text: q[j+1:], raw: q[i:], start: i, end: n, unclosed: true}, true
 			}
 			end := j + 1 + k + len(tag)
-			add(token{kind: kString, text: q[j+1 : j+1+k], raw: q[i:end], start: i})
-			i = end
+			s.i = end
+			return token{kind: kString, text: q[j+1 : j+1+k], raw: q[i:end], start: i, end: end}, true
 		case c >= '0' && c <= '9' || c == '.' && i+1 < n && q[i+1] >= '0' && q[i+1] <= '9':
 			j := i
 			for j < n && (isIdentByte(q[j]) || q[j] == '.') && q[j] != '$' {
 				j++
 			}
-			add(token{kind: kNumber, text: q[i:j], raw: q[i:j], start: i})
-			i = j
+			s.i = j
+			return token{kind: kNumber, text: q[i:j], raw: q[i:j], start: i, end: j}, true
 		case isIdentStart(c):
 			// A letter right before a quote opens a literal of its own kind
 			// only when it is the whole word: xe'..' is a name and a string.
 			if i+1 < n && q[i+1] == '\'' {
 				switch c | 0x20 {
 				case 'e':
-					body, end, ok := stringPieces(q, i+1, true)
-					text, good := readEscapes(body)
-					add(token{kind: kString, text: text, raw: q[i:end], start: i, unclosed: !ok, badEscape: !good})
-					i = end
-					continue
+					return s.str(i, i+1, kString, encEscapes), true
 				case 'n':
-					body, end, ok := stringPieces(q, i+1, opt.backslashQuotes)
-					if opt.backslashQuotes {
-						body, _ = readEscapes(body)
-					}
-					add(token{kind: kString, text: body, raw: q[i:end], start: i, unclosed: !ok})
-					i = end
-					continue
+					return s.str(i, i+1, kString, plain), true
 				case 'b', 'x':
-					body, end, ok := stringPieces(q, i+1, false)
-					add(token{kind: kBits, text: body, raw: q[i:end], start: i, unclosed: !ok})
-					i = end
-					continue
+					return s.str(i, i+1, kBits, encNone), true
 				}
 			}
 			if c|0x20 == 'u' && i+2 < n && q[i+1] == '&' && (q[i+2] == '\'' || q[i+2] == '"') {
@@ -444,26 +511,50 @@ func lex(q string, opt lexOptions) lexResult {
 				if !has {
 					esc, after = '\\', end
 				}
-				text, good := readUnicode(body, esc)
-				k := kString
+				t := token{kind: kString, text: body, raw: q[i:end], start: i, end: after, unclosed: !ok, enc: encUnicode, esc: esc}
 				if quote == '"' {
-					k = kQuoted
+					t.kind = kQuoted
 				}
-				add(token{kind: k, text: text, raw: q[i:end], start: i, unclosed: !ok, badEscape: !good})
-				i = after
-				continue
+				// A name is always read: it is compared whole.
+				if s.decode || quote == '"' {
+					var good bool
+					t.text, good = readUnicode(body, esc)
+					t.badEscape, t.enc = !good, encNone
+				}
+				s.i = after
+				return t, true
 			}
 			j := i
 			for j < n && isIdentByte(q[j]) {
 				j++
 			}
-			add(token{kind: kWord, text: lowerASCII(q[i:j]), raw: q[i:j], start: i})
-			i = j
+			s.i = j
+			t := token{kind: kWord, text: q[i:j], raw: q[i:j], start: i, end: j}
+			if s.decode {
+				t.text = lowerASCII(t.text)
+			}
+			return t, true
 		default:
 			_, size := utf8.DecodeRuneInString(q[i:])
-			add(token{kind: kOp, text: q[i : i+size], raw: q[i : i+size], start: i})
-			i += size
+			s.i = i + size
+			return token{kind: kOp, text: q[i : i+size], raw: q[i : i+size], start: i, end: i + size}, true
 		}
 	}
+	return token{}, false
+}
+
+// lex cuts text into tokens with their strings read and their words in
+// lower case: Parse's reading, for one statement.
+func lex(q string, opt lexOptions) lexResult {
+	sc := newScanner(q, opt, true)
+	var res lexResult
+	for {
+		t, ok := sc.next()
+		if !ok {
+			break
+		}
+		res.toks = append(res.toks, t)
+	}
+	res.openComment = sc.openComment
 	return res
 }
