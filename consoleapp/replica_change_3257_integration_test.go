@@ -6,9 +6,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -248,11 +251,22 @@ func changeEndToEnd(t *testing.T, flavor, dsn string, clients bool) {
 	writeOrderSnapshot(t, baseDir, schema, []orderTable{{name: "items",
 		ddl:    "CREATE TABLE `items` (\n  `id` int NOT NULL,\n  `qty` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n",
 		footer: true}})
-	if err := r.reg.UpdateWith(shop.ID, func(e console.ServerEntry) (console.ServerEntry, bool) {
-		e.BaselineDir = baseDir
-		return e, true
-	}); err != nil {
+	// Through the API, as the Snapshots page sets it: the server's copy is
+	// worked out again from it.
+	req, err := http.NewRequest(http.MethodPatch, r.consoleURL+"/api/servers/"+shop.ID, strings.NewReader(`{"baseline_dir":`+strconv.Quote(baseDir)+`}`))
+	if err != nil {
 		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("setting the snapshot folder: %d %s", resp.StatusCode, body)
 	}
 	onCopy, err := sql.Open("mysql", fmt.Sprintf("shop@copy:tok@tcp(%s)/%s?timeout=5s", r.addr, schema))
 	if err != nil {
