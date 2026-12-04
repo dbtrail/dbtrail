@@ -557,3 +557,46 @@ func TestChangeStartedBetweenTheReadings(t *testing.T) {
 		t.Errorf("%d saves asked, want 2 (the router read the capture stopped)", patches)
 	}
 }
+
+// TestChangeConcurrentAddsNoChannel: several CHANGEs with no channel at once
+// on an installation with no source add one server; the others edit it, as
+// they read the list after the one before them added it.
+func TestChangeConcurrentAddsNoChannel(t *testing.T) {
+	const pw = "Adm1n-pass"
+	mon := &stubMonitor{}
+	addr, reg, _ := replicaConsoleCtrl(t, pw, nil, deriveMonitor{mon}, true, func(a *adminLogin) { a.readLoss = mon.loss })
+	const n = 4
+	dbs := make([]*sql.DB, n)
+	for i := range dbs {
+		dbs[i] = openAdmin(t, addr, pw)
+		if err := dbs[i].Ping(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	errs := make(chan string, n)
+	start := make(chan struct{})
+	for i := range dbs {
+		go func(db *sql.DB) {
+			<-start
+			code, msg := execErr(db, "CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1', SOURCE_PORT=1, SOURCE_USER='repl', SOURCE_PASSWORD='pw'")
+			if code != 0 {
+				errs <- fmt.Sprintf("%d %s", code, msg)
+				return
+			}
+			errs <- ""
+		}(dbs[i])
+	}
+	close(start)
+	for range dbs {
+		if e := <-errs; e != "" {
+			t.Errorf("a CHANGE with no channel: %s", e)
+		}
+	}
+	if got := reg.List(); len(got) != 1 {
+		names := make([]string, len(got))
+		for i, e := range got {
+			names[i] = e.Name
+		}
+		t.Errorf("%d CHANGEs with no channel at once added %d servers %q, want 1", n, len(got), names)
+	}
+}

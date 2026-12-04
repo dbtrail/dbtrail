@@ -5,22 +5,23 @@ import (
 	"testing"
 )
 
-// TestMonitorActiveCountsEveryLiveState (#3257): an edit of the source, or a
-// delete, is refused while capture is live, and live is not only running
-// and starting: a stalled capture and one that lost its position are the
-// same running stream, and a failed one that retries starts again with the
-// entry it read. Only stopped, and failed with no retry, let them through.
-func TestMonitorActiveCountsEveryLiveState(t *testing.T) {
+// TestSourceEditAndDeleteByCaptureState (#3257): the web interface's refusal
+// of a source edit or a delete is for a capture that runs or starts, as
+// before. A capture that failed and will retry, is stalled or lost its
+// position is edited and deleted as before too: the web interface shows Start
+// for a failed one, and its Save must keep working. The MySQL port's CHANGE
+// treats those states as running on its own side (consoleapp).
+func TestSourceEditAndDeleteByCaptureState(t *testing.T) {
 	for _, c := range []struct {
-		st   MonitorStatus
-		live bool
+		st      MonitorStatus
+		refused bool
 	}{
 		{MonitorStatus{State: "running"}, true},
 		{MonitorStatus{State: "pending"}, true},
-		{MonitorStatus{State: "stalled"}, true},
-		{MonitorStatus{State: "lost_position"}, true},
-		{MonitorStatus{State: "failed", Retrying: true}, true},
+		{MonitorStatus{State: "failed", Retrying: true}, false},
 		{MonitorStatus{State: "failed"}, false},
+		{MonitorStatus{State: "stalled"}, false},
+		{MonitorStatus{State: "lost_position"}, false},
 		{MonitorStatus{State: "stopped"}, false},
 	} {
 		srv, ctrl := newSupervisorServer(t)
@@ -29,26 +30,25 @@ func TestMonitorActiveCountsEveryLiveState(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctrl.status = c.st
-		if got := srv.monitorActive(e.ID); got != c.live {
-			t.Errorf("%+v: monitorActive = %v, want %v", c.st, got, c.live)
+		for _, m := range []string{"PATCH", "PUT"} {
+			body := `{"source_host":"db2"}`
+			if m == "PUT" {
+				body = `{"name":"shop","dsn":"u:p@tcp(idx:3306)/i","source_host":"db3","schemas":""}`
+			}
+			rec, out := doServersReq(t, srv, m, "/api/servers/"+e.ID, body)
+			if c.refused && (rec.Code != 409 || !strings.Contains(string(out), "being monitored")) {
+				t.Errorf("%+v: %s of the source answered %d %s, want 409", c.st, m, rec.Code, out)
+			}
+			if !c.refused && rec.Code != 200 {
+				t.Errorf("%+v: %s of the source answered %d %s, want 200", c.st, m, rec.Code, out)
+			}
 		}
-		rec, body := doServersReq(t, srv, "PATCH", "/api/servers/"+e.ID, `{"source_host":"db2"}`)
-		if c.live && (rec.Code != 409 || !strings.Contains(string(body), "being monitored")) {
-			t.Errorf("%+v: an edit of the source answered %d %s, want 409", c.st, rec.Code, body)
+		rec, out := doServersReq(t, srv, "DELETE", "/api/servers/"+e.ID, "")
+		if c.refused && rec.Code != 409 {
+			t.Errorf("%+v: a delete answered %d %s, want 409", c.st, rec.Code, out)
 		}
-		if !c.live && rec.Code != 200 {
-			t.Errorf("%+v: an edit of the source answered %d %s, want 200", c.st, rec.Code, body)
-		}
-		rec, body = doServersReq(t, srv, "PATCH", "/api/servers/"+e.ID, `{"ssl_mode":"required"}`)
-		if c.live && rec.Code != 409 {
-			t.Errorf("%+v: an edit of the source's TLS answered %d %s, want 409", c.st, rec.Code, body)
-		}
-		rec, body = doServersReq(t, srv, "DELETE", "/api/servers/"+e.ID, "")
-		if c.live && rec.Code != 409 {
-			t.Errorf("%+v: a delete answered %d %s, want 409", c.st, rec.Code, body)
-		}
-		if !c.live && rec.Code != 204 {
-			t.Errorf("%+v: a delete answered %d %s, want 204", c.st, rec.Code, body)
+		if !c.refused && rec.Code != 204 {
+			t.Errorf("%+v: a delete answered %d %s, want 204", c.st, rec.Code, out)
 		}
 	}
 }

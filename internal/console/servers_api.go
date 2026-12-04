@@ -1172,24 +1172,15 @@ func (s *Server) handleServersDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// monitorActive reports whether the supervisor has a live stream for the
-// entry, or one that will be live again on its own: running and starting,
-// and also stalled and lost_position, which are the same running stream
-// seen at read time, and failed while it retries, which starts again with
-// the entry it read when it was started (#3257). An edit of the source in
-// any of those would be saved while capture goes on with the old one until
-// a Stop and Start. Only stopped, and failed with no retry (it waits for
-// Start), are not live. Always false on the standalone console.
+// monitorActive reports whether the supervisor has a live (running or
+// starting) stream for the entry. Always false on the standalone console.
 func (s *Server) monitorActive(id string) bool {
 	if s.monitorCtrl == nil {
 		return false
 	}
-	st := s.monitorCtrl.Status(id)
-	switch st.State {
-	case "running", "pending", "stalled", "lost_position":
+	switch s.monitorCtrl.Status(id).State {
+	case "running", "pending":
 		return true
-	case "failed":
-		return st.Retrying
 	}
 	return false
 }

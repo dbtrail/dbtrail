@@ -467,6 +467,18 @@ func (a *adminLogin) changeReplicationSource(s *adminSession, st *replicastmt.St
 	if err != nil {
 		return nil, err
 	}
+	// The channel's turn first, then the reading of the list and the choice
+	// of what this CHANGE edits or adds, so two CHANGEs on one channel (or
+	// two with none, on an installation with no source) cannot both read
+	// "it does not exist" and both add it. A CHANGE with no channel takes a
+	// lock of its own, then the edited server's. Order: that lock, then a
+	// channel's; nothing takes a channel's and then that one, so no two
+	// wait for each other.
+	key := st.Channel
+	if !st.ChannelGiven || key == "" {
+		key = "\x00no channel"
+	}
+	defer a.channelLock(key)()
 	ctx, cancel := context.WithTimeout(context.Background(), adminStatementTimeout)
 	var list struct {
 		Servers []apiServer `json:"servers"`
@@ -482,6 +494,9 @@ func (a *adminLogin) changeReplicationSource(s *adminSession, st *replicastmt.St
 	}
 	var notes []adminNote
 	if target != nil {
+		if strings.ToLower(target.Name) != key {
+			defer a.channelLock(target.Name)()
+		}
 		notes, err = a.changeEdit(s, st, plan, *target)
 	} else {
 		notes, err = a.changeAdd(s, st, plan)
@@ -497,7 +512,6 @@ func (a *adminLogin) changeReplicationSource(s *adminSession, st *replicastmt.St
 
 // changeEdit applies plan to the existing server sv.
 func (a *adminLogin) changeEdit(s *adminSession, st *replicastmt.Statement, plan *changePlan, sv apiServer) ([]adminNote, error) {
-	defer a.channelLock(sv.Name)()
 	ctx, cancel := context.WithTimeout(context.Background(), adminStartTimeout)
 	defer cancel()
 	notes := plan.notes
@@ -631,11 +645,7 @@ func (a *adminLogin) changeAdd(s *adminSession, st *replicastmt.Statement, plan 
 		return nil, gomysql.NewError(gomysql.ER_NOT_SUPPORTED_YET,
 			"channel 'default' is the name of the server given on DBTrail's command line, which is set there; name the channel otherwise")
 	}
-	lock := name
-	if lock == "" {
-		lock = "\x00new" // CHANGEs that add a channel named after its address, one at a time
-	}
-	defer a.channelLock(lock)()
+	// The channel's lock is held by changeReplicationSource.
 	ctx, cancel := context.WithTimeout(context.Background(), adminStartTimeout)
 	defer cancel()
 	notes := append([]adminNote(nil), plan.notes...)
