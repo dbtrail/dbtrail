@@ -512,7 +512,7 @@ func runSnapshotLocation(ctx context.Context, c *ctlClient, name string, f locFl
 	}
 	fmt.Fprintln(out, saved.text(s.Name))
 	if saved.ScheduleUploadSet != "" {
-		fmt.Fprintf(out, "Its schedule now sends a snapshot to S3 every %s, not at each update. Change it on the %s page.\n", saved.ScheduleUploadSet, console.PageSnapshots)
+		fmt.Fprintf(out, "Its schedule now sends a snapshot to S3 every %s, not at each update. Change it on the %s page.\n", everyWords(saved.ScheduleUploadSet), console.PageSnapshots)
 	}
 	if v, ok := body[locKeyS3Retain].(string); ok {
 		if v == "" {

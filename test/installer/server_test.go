@@ -844,7 +844,9 @@ func TestServerInstaller_postgresNamesNoOtherDatabase(t *testing.T) {
 		if !strings.Contains(r.out, pgPromise) || !strings.Contains(r.out, pgStartPage) {
 			t.Errorf("%s: no PostgreSQL promise or start page:\n%s", run, r.out)
 		}
-		for _, want := range []string{"then prints the port connect line to use", "It prints a password once, for other machines.", "Then run heavy reports: sudo dbtrail port connect <name> (psql; other machines: sudo dbtrail port status)."} {
+		for _, want := range []string{"then prints the port connect line to use", "It prints a password once, for other machines.", "Then run heavy reports: sudo dbtrail port connect <dbname> (psql; other machines: sudo dbtrail port status).",
+			"\n       sudo dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication bintrail_pub --name <dbname>\n",
+			"\n       sudo dbtrail snapshot run <dbname>\n", "the publication bintrail_pub."} {
 			if !strings.Contains(r.out, want) {
 				t.Errorf("%s: the end text lacks %q:\n%s", run, want, r.out)
 			}

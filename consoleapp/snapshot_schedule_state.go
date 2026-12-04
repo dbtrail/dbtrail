@@ -191,7 +191,7 @@ func scheduleDoneLine(name, flavor string, st ctlScheduleState, err error) strin
 			db, sudoPrefix(), name, console.DefaultBackupEvery)
 	}
 	sc := st.Schedule
-	every := strings.TrimSpace(sc.Every)
+	every := everyWords(sc.Every)
 	switch {
 	case !sc.Runnable:
 		return fmt.Sprintf("It has an update every %s that this DBTrail does not run: %s", every, sentence(orNoReason(sc.Reason)))
@@ -218,14 +218,14 @@ func scheduleStatusText(name string, st ctlScheduleState, now time.Time) string 
 			if every == "" {
 				every = console.DefaultBackupEvery
 			}
-			fmt.Fprintf(&b, "Updates: every %s, starting when a read of every table ends well.\n", every)
+			fmt.Fprintf(&b, "Updates: every %s, starting when a read of every table ends well.\n", everyWords(every))
 		} else {
 			fmt.Fprintf(&b, "Updates: none. The copy is not updated by itself. Keep it current:  bintrail-console snapshot schedule %s --every %s\n",
 				name, console.DefaultBackupEvery)
 		}
 		return b.String()
 	}
-	every := strings.TrimSpace(sc.Every)
+	every := everyWords(sc.Every)
 	if sc.Runnable {
 		// "From the recorded changes" only where the next run is one: the
 		// Next line below would otherwise contradict it.
@@ -391,7 +391,7 @@ func firstNonEmpty(s ...string) string {
 	return ""
 }
 
-// agoText is " (2m ago)" or " (in 3m)" for an RFC3339 instant, "" for one
+// agoText is " (2 minutes ago)" or " (in 3 minutes)" for an RFC3339 instant, "" for one
 // that does not parse.
 func agoText(now time.Time, at string) string {
 	t, err := time.Parse(time.RFC3339, at)
@@ -408,11 +408,11 @@ func agoText(now time.Time, at string) string {
 	case d < time.Minute:
 		span = "less than a minute"
 	case d < time.Hour:
-		span = fmt.Sprintf("%dm", int(d/time.Minute))
+		span = plural(int(d/time.Minute), "minute")
 	case d < 48*time.Hour:
-		span = fmt.Sprintf("%dh", int(d/time.Hour))
+		span = plural(int(d/time.Hour), "hour")
 	default:
-		span = fmt.Sprintf("%dd", int(d/(24*time.Hour)))
+		span = plural(int(d/(24*time.Hour)), "day")
 	}
 	if future {
 		return " (in " + span + ")"

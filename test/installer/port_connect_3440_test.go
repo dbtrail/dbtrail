@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -143,6 +144,11 @@ func runConnectWith(t *testing.T, clients []string, scripts map[string]string, e
 	dlog, clog := filepath.Join(dir, "docker.log"), filepath.Join(dir, "client.log")
 	cmd := exec.Command(script, args...)
 	cmd.Dir = dir
+	// RUN_IN_STACK=1: run as ./dbtrail from the stack's folder, as the guide does.
+	if slices.Contains(env, "RUN_IN_STACK=1") {
+		cmd = exec.Command("./dbtrail", args...)
+		cmd.Dir = stack
+	}
 	// A group of its own: a stand-in can signal it, as a terminal does.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdin = strings.NewReader("piped")

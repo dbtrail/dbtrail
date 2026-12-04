@@ -16,7 +16,7 @@ import (
 
 const schedPath = "GET /api/servers/id1/backup-schedule"
 
-// fixedNow pins the clock the relative times ("2m ago", "in 3m") read.
+// fixedNow pins the clock the relative times ("2 minutes ago", "in 3 minutes") read.
 func fixedNow(t *testing.T, at string) {
 	t.Helper()
 	now, err := time.Parse(time.RFC3339, at)
@@ -94,19 +94,19 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 		out, _ := runEnding(t, "mysql", refreshSchedule("5m"))
 		t.Logf("\n%s", out)
 		mustHave(t, out, `The copy of "shop" is ready: 4 tables.`,
-			"It is updated from the recorded changes every 5m, with no load on your MySQL.",
+			"It is updated from the recorded changes every 5 minutes, with no load on your MySQL.",
 			"The MySQL port:  bintrail-console port status")
 		mustLack(t, out, "--every", "snapshot schedule")
 	})
 	t.Run("an interval the operator chose is the one said", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", refreshSchedule("1h"))
-		mustHave(t, out, "every 1h, with no load")
-		mustLack(t, out, "every 5m")
+		mustHave(t, out, "every hour, with no load")
+		mustLack(t, out, "every 5 minutes")
 	})
 	t.Run("the default starts a moment after the read: it waits for it", func(t *testing.T) {
 		fastSettle(t, 5*time.Second)
 		out, d := runEnding(t, "mysql", noSchedule(true), noSchedule(true), refreshSchedule("5m"))
-		mustHave(t, out, "It is updated from the recorded changes every 5m")
+		mustHave(t, out, "It is updated from the recorded changes every 5 minutes")
 		mustLack(t, out, "--every")
 		n := 0
 		for _, call := range d.calls {
@@ -160,20 +160,20 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 	t.Run("a schedule this DBTrail does not run", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", map[string]any{"schedule": map[string]any{"every": "5m", "runnable": false,
 			"reason": "this console is read-only"}, "default_on_first": false})
-		mustHave(t, out, "every 5m", "this DBTrail does not run", "this console is read-only")
+		mustHave(t, out, "every 5 minutes", "this DBTrail does not run", "this console is read-only")
 		mustLack(t, out, "It is updated", "no load")
 	})
 	t.Run("the next update is a full read", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", map[string]any{"schedule": map[string]any{"every": "5m", "runnable": true,
 			"next_method": "backup", "next_method_why": "the index connection is not open"}, "default_on_first": false})
 		t.Logf("\n%s", out)
-		mustHave(t, out, "every 5m", "reads every table of your MySQL again", "the index connection is not open")
+		mustHave(t, out, "every 5 minutes", "reads every table of your MySQL again", "the index connection is not open")
 		mustLack(t, out, "no load")
 	})
 	t.Run("the next update cannot start", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", map[string]any{"schedule": map[string]any{"every": "5m", "runnable": true,
 			"next_method": "refresh", "next_method_error": "the snapshot folder cannot be read"}, "default_on_first": false})
-		mustHave(t, out, "every 5m", "the next update cannot start", "the snapshot folder cannot be read")
+		mustHave(t, out, "every 5 minutes", "the next update cannot start", "the snapshot folder cannot be read")
 		mustLack(t, out, "no load")
 	})
 	t.Run("PostgreSQL: the word MySQL never appears", func(t *testing.T) {
@@ -190,7 +190,7 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 	})
 	t.Run("spaces around the interval", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", refreshSchedule(" 5m "))
-		mustHave(t, out, "every 5m, with no load")
+		mustHave(t, out, "every 5 minutes, with no load")
 	})
 }
 
@@ -257,9 +257,9 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 		}
 		t.Logf("\n%s", out)
 		want := "shop: the last read ended well at 2026-12-02T14:00:00Z: 4 tables.\n" +
-			"Updates: every 5m, from the recorded changes.\n" +
-			"  Last update: 2026-12-02T15:05:02Z (1m ago), from the recorded changes, ended well: 4 tables.\n" +
-			"  Next update: 2026-12-02T15:10:00Z (in 3m), from the recorded changes.\n"
+			"Updates: every 5 minutes, from the recorded changes.\n" +
+			"  Last update: 2026-12-02T15:05:02Z (1 minute ago), from the recorded changes, ended well: 4 tables.\n" +
+			"  Next update: 2026-12-02T15:10:00Z (in 3 minutes), from the recorded changes.\n"
 		if out != want {
 			t.Errorf("output:\n%s\nwant:\n%s", out, want)
 		}
@@ -268,7 +268,7 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, scheduleWith(map[string]any{"last_run": map[string]any{"method": "refresh",
 			"finished_at": "2026-12-02T15:05:02Z", "ok": false, "error": "the recorded changes have a gap"}}))
 		t.Logf("\n%s", out)
-		mustHave(t, out, "Last update: 2026-12-02T15:05:02Z (1m ago), from the recorded changes, failed: the recorded changes have a gap")
+		mustHave(t, out, "Last update: 2026-12-02T15:05:02Z (1 minute ago), from the recorded changes, failed: the recorded changes have a gap")
 		mustLack(t, out, "ended well: 0")
 	})
 	t.Run("the last update wrote its snapshot and could not send it", func(t *testing.T) {
@@ -286,7 +286,7 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, scheduleWith(map[string]any{"last_run": okRun,
 			"last_skipped": map[string]any{"at": "2026-12-02T15:06:00Z", "reason": "a full read of this server was running"}}))
 		t.Logf("\n%s", out)
-		mustHave(t, out, "Skipped: 2026-12-02T15:06:00Z (1m ago): a full read of this server was running")
+		mustHave(t, out, "Skipped: 2026-12-02T15:06:00Z (1 minute ago): a full read of this server was running")
 	})
 	t.Run("a slot skipped before the last run is old news", func(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, scheduleWith(map[string]any{"last_run": okRun,
@@ -321,22 +321,22 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 	t.Run("next: a full read, a skip, or cannot start", func(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, scheduleWith(map[string]any{"next_run": "2026-12-02T15:10:00Z",
 			"next_method": "backup", "next_method_why": "the index connection is not open"}))
-		mustHave(t, out, "Updates: every 5m.\n", "Next update: 2026-12-02T15:10:00Z (in 3m), a full read of every table (the index connection is not open).")
+		mustHave(t, out, "Updates: every 5 minutes.\n", "Next update: 2026-12-02T15:10:00Z (in 3 minutes), a full read of every table (the index connection is not open).")
 		// The header does not say "from the recorded changes" above a Next
 		// line that says a full read.
-		mustLack(t, out, "Updates: every 5m, from the recorded changes.")
+		mustLack(t, out, "Updates: every 5 minutes, from the recorded changes.")
 		out, _ = statusWith(t, "mysql", 200, scheduleWith(map[string]any{"next_run": "2026-12-02T15:10:00Z",
 			"next_method": "skip", "next_method_why": "nothing new was recorded and the source cannot confirm capture"}))
-		mustHave(t, out, "Next update: 2026-12-02T15:10:00Z (in 3m), no new snapshot as things stand: nothing new was recorded")
+		mustHave(t, out, "Next update: 2026-12-02T15:10:00Z (in 3 minutes), no new snapshot as things stand: nothing new was recorded")
 		out, _ = statusWith(t, "mysql", 200, scheduleWith(map[string]any{"next_run": "2026-12-02T15:10:00Z",
 			"next_method": "refresh", "next_method_error": "the snapshot folder cannot be read"}))
-		mustHave(t, out, "Next update: 2026-12-02T15:10:00Z (in 3m) cannot start as things stand: the snapshot folder cannot be read")
+		mustHave(t, out, "Next update: 2026-12-02T15:10:00Z (in 3 minutes) cannot start as things stand: the snapshot folder cannot be read")
 	})
 	t.Run("a schedule this DBTrail does not run", func(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, map[string]any{"schedule": map[string]any{"every": "5m", "runnable": false,
 			"reason": "this console is read-only", "next_run": "2026-12-02T15:10:00Z", "next_method": "refresh"}, "default_on_first": false})
 		t.Logf("\n%s", out)
-		mustHave(t, out, "Updates: every 5m, and this DBTrail does not run them: this console is read-only")
+		mustHave(t, out, "Updates: every 5 minutes, and this DBTrail does not run them: this console is read-only")
 		mustLack(t, out, "Next update")
 	})
 	t.Run("no schedule", func(t *testing.T) {
@@ -346,14 +346,14 @@ func TestSnapshotStatusSaysTheSchedule(t *testing.T) {
 	})
 	t.Run("the default starts with the first snapshot", func(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, noSchedule(true))
-		mustHave(t, out, "Updates: every 5m, starting when a read of every table ends well.")
+		mustHave(t, out, "Updates: every 5 minutes, starting when a read of every table ends well.")
 		mustLack(t, out, "--every")
 	})
 	t.Run("missing fields leave no blanks", func(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, map[string]any{"schedule": map[string]any{"every": "5m", "runnable": true,
 			"last_run": map[string]any{"method": "refresh", "ok": true}}})
 		t.Logf("\n%s", out)
-		mustHave(t, out, "Updates: every 5m, from the recorded changes.", "Last update: from the recorded changes, ended well.")
+		mustHave(t, out, "Updates: every 5 minutes, from the recorded changes.", "Last update: from the recorded changes, ended well.")
 		mustLack(t, out, "Next update", "()", ": ,", "  ,", "0 tables")
 	})
 	t.Run("an older DBTrail: the read line alone, no error", func(t *testing.T) {
@@ -403,10 +403,10 @@ func TestAgoText(t *testing.T) {
 	for at, want := range map[string]string{
 		"2026-12-02T15:06:45Z": " (less than a minute ago)",
 		"2026-12-02T15:07:20Z": " (in less than a minute)",
-		"2026-12-02T15:05:02Z": " (1m ago)",
-		"2026-12-02T13:07:00Z": " (2h ago)",
-		"2026-11-29T15:07:00Z": " (3d ago)",
-		"2026-12-02T15:10:00Z": " (in 3m)",
+		"2026-12-02T15:05:02Z": " (1 minute ago)",
+		"2026-12-02T13:07:00Z": " (2 hours ago)",
+		"2026-11-29T15:07:00Z": " (3 days ago)",
+		"2026-12-02T15:10:00Z": " (in 3 minutes)",
 		"not a time":           "",
 		"":                     "",
 	} {

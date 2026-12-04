@@ -79,7 +79,7 @@ func TestPGOutageMessage(t *testing.T) {
 			}
 		}
 	}
-	if strings.Contains(short, "reached for ") || !strings.Contains(long, "reached for 7h05m") {
+	if strings.Contains(short, "reached for ") || !strings.Contains(long, "reached for 7 hours and 5 minutes") {
 		t.Errorf("how long it lasted: short %q, long %q", short, long)
 	}
 }

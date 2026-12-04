@@ -107,7 +107,7 @@ func TestCaptureWatcher_crashLoopFiresWarningOnceThenResolves(t *testing.T) {
 		t.Fatalf("a standing outage repeats once a day, not per cycle: %+v", h.f.events)
 	}
 	h.cycle(23*time.Hour, "e1", stRetrying)
-	if len(h.f.events) != 2 || h.f.events[1].Severity != notify.SeverityWarning || !strings.Contains(h.f.events[1].Summary, "24h11m") {
+	if len(h.f.events) != 2 || h.f.events[1].Severity != notify.SeverityWarning || !strings.Contains(h.f.events[1].Summary, "24 hours and 11 minutes") {
 		t.Fatalf("the daily reminder, saying how long: %+v", h.f.events)
 	}
 	h.f.events = h.f.events[:1]
@@ -337,7 +337,7 @@ func TestCaptureWatcher_keyedByIDNotName(t *testing.T) {
 func TestHumanDown(t *testing.T) {
 	for d, want := range map[time.Duration]string{
 		time.Minute: "1 minute", 10 * time.Minute: "10 minutes", 59*time.Minute + 20*time.Second: "59 minutes",
-		59*time.Minute + 40*time.Second: "1h00m", 6*time.Hour + 10*time.Minute: "6h10m", 30 * time.Hour: "30h00m",
+		59*time.Minute + 40*time.Second: "1 hour", 6*time.Hour + 10*time.Minute: "6 hours and 10 minutes", 30 * time.Hour: "30 hours",
 	} {
 		if got := humanDown(d); got != want {
 			t.Errorf("humanDown(%s) = %q, want %q", d, got, want)

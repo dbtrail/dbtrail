@@ -496,7 +496,7 @@ func runSnapshotScheduleChange(ctx context.Context, c *ctlClient, name string, c
 		return err
 	}
 	if ch.Every != "" {
-		fmt.Fprintf(out, "The copy of %q is updated every %s.\n", s.Name, ch.Every)
+		fmt.Fprintf(out, "The copy of %q is updated every %s.\n", s.Name, everyWords(ch.Every))
 	}
 	if ch.FullReads != nil {
 		switch got := strings.TrimSpace(saved.Schedule.FullReadsBetween); {
@@ -512,7 +512,7 @@ func runSnapshotScheduleChange(ctx context.Context, c *ctlClient, name string, c
 		}
 	}
 	if up := strings.TrimSpace(saved.Schedule.UploadEvery); up != "" {
-		fmt.Fprintf(out, "A snapshot is sent to S3 every %s. The updates in between are not sent, and DBTrail's machine keeps only the newest of them. Change it on the %s page.\n", up, console.PageSnapshots)
+		fmt.Fprintf(out, "A snapshot is sent to S3 every %s. The updates in between are not sent, and DBTrail's machine keeps only the newest of them. Change it on the %s page.\n", everyWords(up), console.PageSnapshots)
 	}
 	return nil
 }

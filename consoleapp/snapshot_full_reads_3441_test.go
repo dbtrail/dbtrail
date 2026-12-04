@@ -94,7 +94,7 @@ func TestSnapshotScheduleFullReads_3441(t *testing.T) {
 		if body := d.bodies[putSched]; body["every"] != "1h" || body["full_reads_between"] != "22:00-03:00" {
 			t.Fatalf("PUT body = %v", body)
 		}
-		mustHave(t, out.String(), "The copy of \"shop\" is updated every 1h.\n", "only between 22:00 and 03:00 UTC")
+		mustHave(t, out.String(), "The copy of \"shop\" is updated every hour.\n", "only between 22:00 and 03:00 UTC")
 	})
 	t.Run("--full-reads-any-time removes it", func(t *testing.T) {
 		d, c := newFakeDaemon(t)
@@ -180,11 +180,11 @@ func TestSnapshotStatusFullReadWaiting_3441(t *testing.T) {
 		}
 		t.Logf("\n%s", out)
 		want := "shop: the last read ended well at 2026-12-02T14:00:00Z: 4 tables.\n" +
-			"Updates: every 5m, from the recorded changes.\n" +
+			"Updates: every 5 minutes, from the recorded changes.\n" +
 			"  Full reads DBTrail starts on its own: only between 02:00 and 05:00 UTC.\n" +
 			"  No scheduled update has run yet.\n" +
-			"  Next update: 2026-12-02T15:10:00Z (in 3m), from the recorded changes.\n" +
-			"  A full read is waiting for 02:00 UTC (in 10h). DBTrail starts full reads on its own only between 02:00 and 05:00 UTC. " +
+			"  Next update: 2026-12-02T15:10:00Z (in 3 minutes), from the recorded changes.\n" +
+			"  A full read is waiting for 02:00 UTC (in 10 hours). DBTrail starts full reads on its own only between 02:00 and 05:00 UTC. " +
 			"It is needed because an update from the recorded changes would take longer than a full read.\n"
 		if out != want {
 			t.Errorf("output:\n%s\nwant:\n%s", out, want)
@@ -197,9 +197,9 @@ func TestSnapshotStatusFullReadWaiting_3441(t *testing.T) {
 			"last_skipped": map[string]any{"at": "2026-12-02T15:05:00Z", "reason": skipWhy}}))
 		t.Logf("\n%s", out)
 		mustHave(t, out,
-			"  Skipped: 2026-12-02T15:05:00Z (2m ago): a full read is waiting for 02:00 UTC: DBTrail starts full reads on its own only between 02:00 and 05:00 UTC; the full read is needed because there is no previous snapshot to update, and an update from the recorded changes cannot stand in for it, so no snapshot is made at this slot.\n",
-			"  Next update: 2026-12-02T15:10:00Z (in 3m), no new snapshot as things stand: the full read it needs waits for its window, and an update cannot stand in for it.\n",
-			"  A full read is waiting for 02:00 UTC (in 10h). DBTrail starts full reads on its own only between 02:00 and 05:00 UTC. It is needed because there is no previous snapshot to update.\n")
+			"  Skipped: 2026-12-02T15:05:00Z (2 minutes ago): a full read is waiting for 02:00 UTC: DBTrail starts full reads on its own only between 02:00 and 05:00 UTC; the full read is needed because there is no previous snapshot to update, and an update from the recorded changes cannot stand in for it, so no snapshot is made at this slot.\n",
+			"  Next update: 2026-12-02T15:10:00Z (in 3 minutes), no new snapshot as things stand: the full read it needs waits for its window, and an update cannot stand in for it.\n",
+			"  A full read is waiting for 02:00 UTC (in 10 hours). DBTrail starts full reads on its own only between 02:00 and 05:00 UTC. It is needed because there is no previous snapshot to update.\n")
 	})
 	t.Run("no run starts inside the window", func(t *testing.T) {
 		out, _ := statusWith(t, "mysql", 200, scheduleWith(map[string]any{"full_reads_between": "02:00-05:00",

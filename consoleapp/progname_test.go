@@ -180,3 +180,62 @@ func TestHelpNamesTheProgramItWasStartedAs(t *testing.T) {
 		t.Errorf("only %d help texts name a dbtrail command: the walk did not reach server, snapshot and port", seen)
 	}
 }
+
+// The dbtrail command of a Docker install run from its own folder says so
+// (DBTRAIL_PROG_HERE=./dbtrail), and the commands it is handed then read
+// ./dbtrail, as the guide does. Only that shape is taken: anything else
+// leaves DBTRAIL_PROG, or the command line, to decide. It wins over
+// DBTRAIL_PROG, which a dbtrail command sends beside it for images older than
+// it (they ignore this one).
+func TestProgramNameRunHereFromTheEnvironment(t *testing.T) {
+	args := []string{"/usr/local/bin/bintrail-console", "server", "list"}
+	for _, c := range []struct{ here, prog, want string }{
+		{"./dbtrail", "/home/u/dbtrail/dbtrail", "./dbtrail"},
+		{"./dbtrail", "", "./dbtrail"},
+		{"./dbtrail", "dbtrail", "./dbtrail"},
+		{"./my-dbtrail2", "", "./my-dbtrail2"},
+		{"", "/home/u/dbtrail/dbtrail", "/home/u/dbtrail/dbtrail"},
+		// Not ./ and a plain word: ignored.
+		{"dbtrail", "/home/u/dbtrail/dbtrail", "/home/u/dbtrail/dbtrail"},
+		{"./", "/home/u/dbtrail/dbtrail", "/home/u/dbtrail/dbtrail"},
+		{".//dbtrail", "", "bintrail-console"},
+		{"../dbtrail", "", "bintrail-console"},
+		{"./dbtrail/dbtrail", "", "bintrail-console"},
+		{"./DBTrail", "", "bintrail-console"},
+		{"./dbtrail.sh", "", "bintrail-console"},
+		{"./db trail", "", "bintrail-console"},
+		{"./$(id)", "", "bintrail-console"},
+		{"./dbtrail\n", "", "bintrail-console"},
+		{" ./dbtrail", "", "bintrail-console"},
+		{"./" + strings.Repeat("a", 40), "", "bintrail-console"},
+	} {
+		t.Setenv(progHereEnv, c.here)
+		t.Setenv(progNameEnv, c.prog)
+		if got := programName(args); got != c.want {
+			t.Errorf("%s=%q %s=%q: got %q, want %q", progHereEnv, c.here, progNameEnv, c.prog, got, c.want)
+		}
+	}
+}
+
+// ./dbtrail goes where the word went, and names the root command.
+func TestUseProgNameRunHere(t *testing.T) {
+	t.Setenv(progHereEnv, "./dbtrail")
+	t.Setenv(progNameEnv, "/tmp/my stack/dbtrail")
+	asProg(t, programName([]string{"/usr/local/bin/bintrail-console"}))
+	want := "Next, the first copy of its tables:  ./dbtrail snapshot run shop"
+	if got := useProgName("Next, the first copy of its tables:  bintrail-console snapshot run shop"); got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	if got := useProgName("systemctl status bintrail-console"); got != "systemctl status bintrail-console" {
+		t.Errorf("the service's name changed: %q", got)
+	}
+	root := &cobra.Command{Use: "bintrail-console"}
+	root.AddCommand(&cobra.Command{Use: "port", Long: "The MySQL port:  bintrail-console port status"})
+	applyProgName(root)
+	if root.Name() != "./dbtrail" {
+		t.Errorf("root Name() = %q, want ./dbtrail", root.Name())
+	}
+	if got := root.Commands()[0].Long; got != "The MySQL port:  ./dbtrail port status" {
+		t.Errorf("help = %q", got)
+	}
+}

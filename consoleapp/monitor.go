@@ -352,7 +352,7 @@ func (j *monitorJob) snapshot() console.MonitorStatus {
 	if j.state == "running" {
 		if idle := time.Since(j.lastProgress); !j.lastProgress.IsZero() && idle > monitorStalledAfter {
 			st.State = "stalled"
-			st.LastError = fmt.Sprintf("no progress for %s: no events indexed and no checkpoint saved; the stream is connected but not advancing", idle.Round(time.Second))
+			st.LastError = fmt.Sprintf("no progress for %s: no events indexed and no checkpoint saved; the stream is connected but not advancing", spanWords(idle))
 		} else if j.lostPosition != "" {
 			st.State = "lost_position"
 			st.LastError = j.lostPosition
@@ -1136,7 +1136,7 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 			slog.Error("monitored stream crash-looped past the give-up threshold; not retrying",
 				"server", e.Name, "entry", e.ID, "looping_for", looping.Round(time.Minute), "error", scrubbed)
 			job.fail(fmt.Sprintf("%s (gave up after %s of crash-looping; fix the issue, then press Start to retry)",
-				scrubbed, looping.Round(time.Minute)), monitorErrorCode(err), false)
+				scrubbed, spanWords(looping.Round(time.Minute))), monitorErrorCode(err), false)
 			return
 		}
 		slog.Warn("monitored stream failed; retrying with backoff",
