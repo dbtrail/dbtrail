@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +115,42 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 		}
 	})
 
+	// What a DBA sees in psql: every psql on this machine (the one on the
+	// PATH, and each version a PGDG install keeps apart), the full answer
+	// with its DETAIL and HINT.
+	t.Run("psql", func(t *testing.T) {
+		var psqls []string
+		if p, err := exec.LookPath("psql"); err == nil {
+			psqls = append(psqls, p)
+		}
+		for _, v := range []string{"15", "16", "17", "18"} {
+			if p := "/usr/lib/postgresql/" + v + "/bin/psql"; fileExists(p) {
+				psqls = append(psqls, p)
+			}
+		}
+		if len(psqls) == 0 {
+			if os.Getenv("BINTRAIL_REQUIRE_PSQL") != "" {
+				t.Fatal("psql is not installed, and BINTRAIL_REQUIRE_PSQL says it must be")
+			}
+			t.Skip("psql is not installed here; the wire was read with pgconn alone")
+		}
+		for _, psql := range psqls {
+			for _, c := range []struct{ sql, want string }{
+				{"CREATE SUBSCRIPTION shop CONNECTION " + conn + " PUBLICATION p1", "ERROR:  permission denied to create subscription"},
+				{"DROP SUBSCRIPTION shop", "ERROR:  must be owner of subscription shop"},
+			} {
+				cmd := exec.CommandContext(ctx, psql, "-h", env.host, "-p", env.port, "-U", "anyone", "-d", "pgsrv", "-X", "-c", c.sql)
+				cmd.Env = append(os.Environ(), "PGPASSWORD=tok", "PGSSLMODE=disable", "PGCONNECT_TIMEOUT=10")
+				b, err := cmd.CombinedOutput()
+				out := string(b)
+				t.Logf("%s -c %q\n%s", psql, c.sql, out)
+				if err == nil || !strings.Contains(out, c.want) || !strings.Contains(out, "DETAIL:  ") || !strings.Contains(out, "HINT:  ") {
+					t.Errorf("%s: err %v, printed:\n%s\nwant %q with a DETAIL and a HINT", psql, err, out, c.want)
+				}
+			}
+		}
+	})
+
 	// Nothing of the text anywhere: the logs at debug level, the audit
 	// records, the port's status with its per-statement table, the source.
 	if leaked(logs.String()) {
@@ -139,6 +177,11 @@ func TestIntegrationPGRouterSubscriptionRefused(t *testing.T) {
 	if got := one(ctx, source, "SELECT count(*) FROM pg_subscription"); got != "0" {
 		t.Errorf("the source holds %s subscriptions", got)
 	}
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }
 
 // leaked says whether s holds the marker, in any case: the port's
