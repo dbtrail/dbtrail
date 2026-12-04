@@ -21,8 +21,10 @@ func (fakeLockSession) Driver() driver.Driver                        { return ni
 func (fakeLockSession) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("fakeLockSession: no prepared statements")
 }
-func (fakeLockSession) Close() error              { return nil }
-func (fakeLockSession) Begin() (driver.Tx, error) { return nil, errors.New("fakeLockSession: no transactions") }
+func (fakeLockSession) Close() error { return nil }
+func (fakeLockSession) Begin() (driver.Tx, error) {
+	return nil, errors.New("fakeLockSession: no transactions")
+}
 func (fakeLockSession) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
