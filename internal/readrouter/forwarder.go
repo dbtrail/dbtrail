@@ -361,6 +361,10 @@ func (f *Forwarder) open(ctx context.Context, track bool) (*client.Conn, bool, e
 			return nil
 		})
 	})
+	if err == nil {
+		// Before anything that another goroutine may close it from.
+		watchClosingPacket(c)
+	}
 	var se *config.TLSSettingsError
 	if errors.As(err, &se) {
 		// A setting that was usable when the forwarder was made and is not
@@ -1750,6 +1754,8 @@ func (f *Forwarder) stream(sink RowSink, text bool, run func(*mysql.Result, clie
 		// An OK packet: the client library leaves an empty Resultset on
 		// it, which the server would mistake for a resultset.
 		res.Resultset = nil
+	} else if res.Resultset != nil {
+		f.closingWarnings(&res)
 	}
 	return &res, nil
 }

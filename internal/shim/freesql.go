@@ -1343,6 +1343,7 @@ func (h *Handler) forwardInto(stmt string, reason RouteReason, detail string, bi
 		// the connection like a copy result does (see setWarnings), before
 		// go-mysql writes the trailing EOF from this result.
 		h.putWireWarnings(res.Warnings)
+		h.wireForwarded = true
 		if buf != nil && res.Resultset.StreamingDone {
 			// No connection to stream to and the router streamed through
 			// the buffer: hand back a buffered resultset.
