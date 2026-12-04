@@ -78,6 +78,42 @@ func TestBackupScheduler_aNewServerChangeGetsItsFullReadDespiteTheCapAndTheStop_
 	}
 }
 
+// Seen on a real cluster: the writer moved to a node that was down, and the
+// full read taken for that move failed (the source did not answer through
+// the proxy). The move is read in full only once a full read goes through:
+// a failed one does not use it up, so the next refused update tries again
+// whatever the cap says, instead of leaving the copy where it was for a day.
+func TestBackupScheduler_aFailedFullReadDoesNotUseUpTheMove_3497(t *testing.T) {
+	refuseWith(t, func() []reconstruct.TableFailure { return []reconstruct.TableFailure{serverMovedRefusal("orders")} })
+	b, reg, sup := newScheduleFixture(t, true)
+	setChange, _ := stubServerChange(t)
+	reads := stubFullReads(t, sup)
+	e := addScheduled(t, reg, true)
+	b.tick(context.Background(), time.Date(2026, 8, 28, 8, 0, 5, 0, time.UTC))
+
+	setChange(1)
+	slotAt(t, b, e.ID, 9) // a first refusal, read in full
+	setChange(2)
+	reads.mu.Lock()
+	reads.fail = true
+	reads.mu.Unlock()
+	slotAt(t, b, e.ID, 10) // a move; its full read fails
+	if reads.count() != 2 {
+		t.Fatalf("the move's full read was not tried: %d attempts, want 2", reads.count())
+	}
+	reads.mu.Lock()
+	reads.fail = false
+	reads.mu.Unlock()
+	slotAt(t, b, e.ID, 11) // no new move: the failed read did not use it up
+	if reads.count() != 3 {
+		t.Fatalf("after a failed full read for a move: %d attempts, want 3 (the read is tried again)", reads.count())
+	}
+	slotAt(t, b, e.ID, 12) // that read went through: nothing more
+	if reads.count() != 3 {
+		t.Fatalf("after the move was read in full: %d attempts, want 3", reads.count())
+	}
+}
+
 // A source whose server never changes (no change recorded, 0): the cap and
 // the stop work exactly as before.
 func TestBackupScheduler_noServerChangeKeepsTheCapAndTheStop_3497(t *testing.T) {

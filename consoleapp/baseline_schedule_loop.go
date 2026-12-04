@@ -161,6 +161,11 @@ type seenSlot struct {
 
 type scheduledStart struct {
 	method string
+	// change is the newest server change number when a full read started
+	// (changeKnown: it could be read), noted as the server's once that
+	// read goes through (serverMovedSinceFullRead, #3497).
+	change      uint64
+	changeKnown bool
 	// at is the loop's own stamp (RFC3339 UTC), reported as LastStartedAt.
 	at string
 	// since is the supervisor's Since for the job, read back right after
@@ -1354,17 +1359,14 @@ func (b *backupScheduler) startFullBackup(e console.ServerEntry, stamp string, n
 		prefix, when = because+"; ", "when the full read was tried"
 	}
 	// Read before the read starts: a server change recorded while it runs is
-	// numbered above this, and counts as new (#3497).
+	// numbered above this, and counts as new. Noted as read in full only when
+	// this read goes through (#3497).
 	change, changeKnown := serverChangeOf(e.DSN)
 	switch err := b.sup.Trigger(req); {
 	case err == nil:
 		b.recordStart(e, scheduledStart{method: console.BackupMethodFull, at: stamp, since: b.sup.Status(e.ID).Since,
-			fallback: because != "", fullCopy: fullCopy, noUpdates: noUpdates, why: why})
-		if changeKnown {
-			b.mu.Lock()
-			b.fullReadChange[e.ID] = change
-			b.mu.Unlock()
-		}
+			fallback: because != "", fullCopy: fullCopy, noUpdates: noUpdates, why: why,
+			change: change, changeKnown: changeKnown})
 		return true
 	case errors.Is(err, console.ErrBaselineRunning):
 		// The collision the issue names: a manual backup, restore or export
@@ -1551,6 +1553,13 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 		}
 		if method == console.BackupMethodFull && st.Last.State == "succeeded" {
 			b.noteFallbackReadOK(e.ID, stamp)
+			// Only a full read that went through reads a move in full: one
+			// that failed leaves it to the next refused update (#3497).
+			if own.changeKnown {
+				b.mu.Lock()
+				b.fullReadChange[e.ID] = own.change
+				b.mu.Unlock()
+			}
 			// A full read brings every table up to date, as an update that
 			// goes through does: a table refused after it is read alone
 			// again (#2640), instead of waiting for the daily cap.
@@ -1981,14 +1990,18 @@ func (b *backupScheduler) fullReadCannotCure(e console.ServerEntry, failed conso
 
 // serverMovedSinceFullRead reports whether capture recorded a change of the
 // source's server (a server_uuid change in bintrail_server_changes) numbered
-// after the newest one it had recorded when this process last started a
-// scheduled full read (#3497). Such a move is why an update is refused by
+// after the newest one it had recorded when the last scheduled full read that
+// went through started (#3497). Such a move is why an update is refused by
 // binlog position, and a full read cures it, so the stop after the same
 // refusal (fullReadCannotCure) and the daily cap (emergencyHeld) must not
 // hold that read back: they would leave the copy unpublished for up to a
-// day. Each full read records the number it started from, so this lets
-// through one full read per new move, at most one per update slot. A source
-// whose server never changes records none (0) and never gets here. Not known
+// day. Each full read that goes through notes the number it started from, so
+// this lets through one full read per new move, at most one per update slot.
+// A full read that fails does not use the move up: seen on a cluster whose
+// writer moved to a node that was down, it would otherwise leave the copy
+// where it was until the next move, or for a day. While such reads keep
+// failing, each refused update tries one again. A source whose server never
+// changes records none (0) and never gets here. Not known
 // after a restart: any change on record counts once, then the number is.
 func (b *backupScheduler) serverMovedSinceFullRead(e console.ServerEntry) bool {
 	now, ok := serverChangeOf(e.DSN)
