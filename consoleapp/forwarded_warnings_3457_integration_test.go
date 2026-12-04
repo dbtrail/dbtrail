@@ -155,7 +155,7 @@ func forwardedWarningCount(t *testing.T, srcDB *sql.DB, sourceDSN, srcName strin
 		{many, -1},
 		{"SET @x = CAST('1a' AS UNSIGNED)", 1},
 		{"SELECT 2", 0},
-		{"INSERT INTO orders VALUES (9, CONCAT('a', 1/0))", -1},
+		{"INSERT IGNORE INTO orders VALUES (9, CONCAT('a', 1/0))", -1},
 		{"SELECT id FROM orders WHERE id = 1", 0},
 	}
 	compare := func(t *testing.T, how string, pc, dc *client.Conn, fixed bool, run func(*client.Conn, string) (*gomysql.Result, error)) {
