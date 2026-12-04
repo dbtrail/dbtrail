@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -48,6 +49,15 @@ func changeErr(t *testing.T, q string) (*changePlan, error) {
 		t.Fatalf("Parse(%q): %v", q, err)
 	}
 	return readChange(st)
+}
+
+// msgOf is a MySQL error's message alone.
+func msgOf(err error) string {
+	var me *gomysql.MyError
+	if errors.As(err, &me) {
+		return me.Message
+	}
+	return fmt.Sprint(err)
 }
 
 func codeOf(err error) uint16 {
@@ -151,7 +161,7 @@ func TestReadChangeOptions(t *testing.T) {
 		"CHANGE REPLICATION SOURCE TO SOURCE_SSL_CA=' /c '": "Incorrect arguments to SOURCE_SSL_CA: it starts or ends with a space",
 	} {
 		_, err := changeErr(t, q)
-		if codeOf(err) != 1210 || !strings.HasPrefix(err.Error(), want) {
+		if codeOf(err) != 1210 || !strings.HasPrefix(msgOf(err), want) {
 			t.Errorf("%s: %v, want 1210 %q", q, err, want)
 		}
 	}
@@ -201,7 +211,7 @@ func TestChangeTarget(t *testing.T) {
 	if got, err := changeTarget(none, []apiServer{src("shop", ""), src("pg", console.FlavorPostgres), {Name: "default", Kind: "ephemeral"}}); err != nil || got == nil || got.Name != "shop" {
 		t.Errorf("no channel, one MySQL source: %v %v", got, err)
 	}
-	if _, err := changeTarget(none, []apiServer{src("a", ""), src("b", "")}); codeOf(err) != 3079 || err.Error() != "Multiple channels exist on the replica. Please provide channel name as an argument." {
+	if _, err := changeTarget(none, []apiServer{src("a", ""), src("b", "")}); codeOf(err) != 3079 || msgOf(err) != "Multiple channels exist on the replica. Please provide channel name as an argument." {
 		t.Errorf("no channel, two sources: %v", err)
 	}
 	if got, err := changeTarget(parse("CHANGE REPLICATION SOURCE TO SOURCE_HOST='h' FOR CHANNEL ''"), []apiServer{src("a", "")}); err != nil || got == nil {
@@ -232,12 +242,20 @@ func TestCaptureLive(t *testing.T) {
 	}
 }
 
+// deriveMonitor is stubMonitor that gives a new server its index, as the
+// supervisor does when one is added.
+type deriveMonitor struct{ *stubMonitor }
+
+func (deriveMonitor) DeriveIndexDSN(id string) (string, error) {
+	return "u:p@tcp(127.0.0.1:1)/bintrail_idx_" + id, nil
+}
+
 // changePort is the console's real API with a stub capture and the port,
 // the admin logged in.
 func changePort(t *testing.T, mon *stubMonitor, entries ...console.ServerEntry) (*sql.DB, *console.Registry, []console.ServerEntry) {
 	t.Helper()
 	const pw = "Adm1n-pass"
-	addr, reg, added := replicaConsole(t, pw, entries, mon, true)
+	addr, reg, added := replicaConsoleCtrl(t, pw, entries, deriveMonitor{mon}, true, func(a *adminLogin) { a.readLoss = mon.loss })
 	return openAdmin(t, addr, pw), reg, added
 }
 

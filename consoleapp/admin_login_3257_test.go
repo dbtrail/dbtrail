@@ -188,7 +188,8 @@ func TestAdminConnectionAnswers(t *testing.T) {
 		t.Errorf("SHOW WARNINGS with nothing before: %+v, %v; want an empty set", res, err)
 	}
 	for q, want := range map[string]uint16{
-		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='h' FOR CHANNEL 'x'": gomysql.ER_NOT_SUPPORTED_YET,
+		// No web interface to ask here: CHANGE runs through it (#3257).
+		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='h' FOR CHANNEL 'x'": gomysql.ER_SLAVE_FATAL_ERROR,
 		"RESET REPLICA":     gomysql.ER_NOT_SUPPORTED_YET,
 		"RESET REPLICA ALL": gomysql.ER_NOT_SUPPORTED_YET,
 		"CHANGE REPLICATION SOURCE TO SOURCE_PORT='3306'": 1064,
