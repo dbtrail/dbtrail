@@ -153,7 +153,16 @@ func (h *Handler) holdResult(r *mysql.Result) error {
 // serving loop calls it once a command's answer has been written
 // (Session.HandleCommand), and Close does when the connection ends. Safe to
 // call when nothing is held, and more than once.
+//
+// The warning count of rows MySQL sent goes with them: it was on the
+// connection for the packet that ended them, and an answer this port gives
+// next without counting warnings (SHOW ROUTER STATUS, the SHOW WARNINGS after
+// a refusal) would carry it too (#3457).
 func (h *Handler) ReleaseResult() {
+	if h.wireForwarded {
+		h.wireForwarded = false
+		h.putWireWarnings(0)
+	}
 	if b := h.cfg.ResultBudget; b != nil {
 		b.held.Add(-h.heldResult.Swap(0))
 	}

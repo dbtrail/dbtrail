@@ -403,8 +403,8 @@ func TestInstaller_leavesTheDbtrailCommand(t *testing.T) {
 		"\n       " + r.dir + "/dbtrail server add --help\n",
 		"\n       " + r.dir + "/dbtrail server add -h <host> -u dbtrail -p\n",
 		"\n       " + r.dir + "/dbtrail snapshot run <name>\n",
-		"prints the mysql line to use",
-		"(again: " + r.dir + "/dbtrail port status)",
+		"prints the port connect line to use",
+		"(mysql; other machines: " + r.dir + "/dbtrail port status)",
 		"To type just dbtrail, link it once: sudo ln -s \"" + r.dir + "/dbtrail\" /usr/local/bin/dbtrail\n",
 	} {
 		if !strings.Contains(r.out, s) {
@@ -431,7 +431,9 @@ func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.
 			}
 			for _, s := range []string{
 				"Create DBTrail's user (shows the SQL to run on your MySQL with that login):\n       " + r.dir + "/dbtrail server add --help\n",
-				"Keep the password it prints: it is shown only once.",
+				"then prints the port connect line to use",
+				"It prints a password once, for other machines.",
+				"Then send heavy queries: " + r.dir + "/dbtrail port connect <name> (mysql; other machines: " + r.dir + "/dbtrail port status).",
 				"MySQL on this machine? Use -h host.docker.internal (it must listen beyond 127.0.0.1).",
 				"Browser: http://127.0.0.1:" + port + " · remote machine: ssh -L " + port + ":127.0.0.1:" + port + " <user>@<this machine>\n",
 				"History is in this stack's Docker volumes: docker compose down -v deletes it.\n",

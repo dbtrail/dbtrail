@@ -1839,12 +1839,7 @@ MySQL Shell prints the same notes as `Note (code 1105): ...`.
   above (a snapshot that does not record its binlog position), the note says
   `answered by the copy` and nothing more.
 - A statement with warnings of its own keeps them: `SHOW WARNINGS` and `\W`
-  list them, then the note. After an OK (a `SET`, an `INSERT`) the count is
-  MySQL's plus one. After rows MySQL sent, the count says 1 even when MySQL
-  raised warnings of its own: on a MySQL source the port does not receive
-  MySQL's count for rows it forwards (its connection to MySQL uses
-  `CLIENT_DEPRECATE_EOF`, and the count on the packet that ends the rows is
-  not read there). That was already so for every client before the note.
+  list them, then the note, and the count is MySQL's plus one.
 - Statements the port answers itself get no note: `SHOW ROUTER STATUS`,
   `SHOW WARNINGS`, a `USE` typed in the `mysql` client, a `SELECT DATABASE()`
   on a `<server>@copy` connection, and the `_flashback`, `_snapshot` and
@@ -3326,7 +3321,8 @@ What this is and is not:
   connection as before. Measured on MySQL 8.0: a `KILL QUERY` that arrives
   just after the statement ended does nothing to the connection's next one.
 - `SHOW WARNINGS` after a forwarded statement is MySQL's; after a statement
-  the copy served it is the copy's.
+  the copy served it is the copy's. The warning count on a forwarded answer
+  is MySQL's too.
 - A server with no source DSN (the capture process's own command-line
   source, a server registered without one), or whose copy is unavailable,
   keeps the copy-only behaviour and says so once per connection in the
