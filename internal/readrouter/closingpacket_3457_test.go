@@ -53,6 +53,7 @@ func TestClosingPacket_3457(t *testing.T) {
 		{"one", [][]byte{{1}, []byte("\x011"), closingOK(0, 0, status, 1, "")}, 1, true},
 		{"the most", [][]byte{closingOK(0, 0, status, 65535, "")}, 65535, true},
 		{"after a row longer than the bytes kept", [][]byte{long, closingOK(0, 0, status, 3, "")}, 3, true},
+		{"after rows that read like frames", [][]byte{bytes.Repeat([]byte{3, 0, 0, 0}, 20), bytes.Repeat([]byte{3, 0, 0, 0}, 5), closingOK(0, 0, status, 3, "")}, 3, true},
 		{"after an empty packet", [][]byte{{}, closingOK(0, 0, status, 3, "")}, 3, true},
 		{"after a row of several frames", [][]byte{bytes.Repeat([]byte{mysql.EOF_HEADER}, mysql.MaxPayloadLen+10), closingOK(0, 0, status, 3, "")}, 3, true},
 		{"after a row of exactly one full frame", [][]byte{bytes.Repeat([]byte{mysql.EOF_HEADER}, mysql.MaxPayloadLen), closingOK(0, 0, status, 3, "")}, 3, true},
@@ -91,6 +92,17 @@ func TestClosingPacket_3457(t *testing.T) {
 			}
 			if n, known := p.warnings(status); n != c.want || known != c.known {
 				t.Errorf("%s, %s: %d %v, want %d %v", c.name, how, n, known, c.want, c.known)
+			}
+		}
+		// In two reads, whatever the second starts in the middle of.
+		if len(wire) < 1<<20 {
+			for cut := range wire {
+				p := &closingPacket{}
+				p.see(wire[:cut])
+				p.see(wire[cut:])
+				if n, known := p.warnings(status); n != c.want || known != c.known {
+					t.Errorf("%s: in two reads, cut at %d: %d %v, want %d %v", c.name, cut, n, known, c.want, c.known)
+				}
 			}
 		}
 		// Every cut inside the last packet is a packet still on its way.
