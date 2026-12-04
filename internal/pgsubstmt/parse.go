@@ -205,7 +205,7 @@ func (p *parser) fail() error {
 	t, ok := p.peek()
 	if !ok {
 		if p.openComment >= 0 {
-			return &Error{"42601", fmt.Sprintf("unterminated /* comment at or near %q", p.text[p.openComment:]), p.pos(p.openComment)}
+			return &Error{"42601", fmt.Sprintf("unterminated /* comment at or near \"%s\"", p.text[p.openComment:]), p.pos(p.openComment)}
 		}
 		if p.semi >= 0 {
 			return &Error{"42601", `syntax error at or near ";"`, p.pos(p.semi)}
@@ -218,15 +218,15 @@ func (p *parser) fail() error {
 func (p *parser) failAt(t token) error {
 	switch {
 	case t.unclosed && t.kind == kString:
-		return &Error{"42601", fmt.Sprintf("unterminated quoted string at or near %q", t.raw), p.pos(t.start)}
+		return &Error{"42601", fmt.Sprintf("unterminated quoted string at or near \"%s\"", t.raw), p.pos(t.start)}
 	case t.unclosed && t.kind == kQuoted:
-		return &Error{"42601", fmt.Sprintf("unterminated quoted identifier at or near %q", t.raw), p.pos(t.start)}
+		return &Error{"42601", fmt.Sprintf("unterminated quoted identifier at or near \"%s\"", t.raw), p.pos(t.start)}
 	case t.badEscape:
 		return &Error{"42601", "invalid Unicode escape", p.pos(t.start)}
 	case t.kind == kQuoted && t.text == "":
-		return &Error{"42601", fmt.Sprintf("zero-length delimited identifier at or near %q", t.raw), p.pos(t.start)}
+		return &Error{"42601", fmt.Sprintf("zero-length delimited identifier at or near \"%s\"", t.raw), p.pos(t.start)}
 	}
-	return &Error{"42601", fmt.Sprintf("syntax error at or near %q", t.raw), p.pos(t.start)}
+	return &Error{"42601", fmt.Sprintf("syntax error at or near \"%s\"", t.raw), p.pos(t.start)}
 }
 
 // keyword takes the word w, if p stands on it.
