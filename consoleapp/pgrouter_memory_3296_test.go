@@ -182,7 +182,7 @@ func TestPGMemoryVerdict_edges(t *testing.T) {
 			t.Fatalf("%+v", d)
 		}
 		lines := pgMemoryLines(d)
-		if !strings.Contains(lines, "its own statements are stopped") || strings.Contains(lines, "index MySQL, which capture") {
+		if !strings.Contains(lines, "its own statements can be stopped") || strings.Contains(lines, "index MySQL, which capture") {
 			t.Errorf("own ceiling says the wrong consequence: %q", lines)
 		}
 		// 8.6 GiB needed, and the machine holds 5 beside the 3 GiB pool:

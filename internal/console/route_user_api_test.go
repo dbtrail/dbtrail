@@ -1,9 +1,14 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/config"
 )
 
 // addedWithSchemas adds a server through the Connect step, with a schema
@@ -167,5 +172,155 @@ func TestRouteUserRefusals(t *testing.T) {
 	}
 	if got := entryOf(t, srv, id); got.RouteDSN != "" || got.Schemas != "shop,billing" {
 		t.Errorf("a refused request changed the server: route=%q schemas=%q", got.RouteDSN, got.Schemas)
+	}
+}
+
+// routeProbeStub is Config.RouteAccountProbe for these tests: it keeps what it
+// was asked with and answers err.
+type routeProbeStub struct {
+	err    error
+	dsns   []string
+	ssl    []config.SSL
+	during func()
+}
+
+func (p *routeProbeStub) probe(_ context.Context, dsn string, ssl config.SSL, _ time.Duration) error {
+	p.dsns, p.ssl = append(p.dsns, dsn), append(p.ssl, ssl)
+	if p.during != nil {
+		p.during()
+	}
+	return p.err
+}
+
+// The login is tried before the account is saved: the port finds a user that
+// does not exist only when its first client connects.
+func TestRouteUserPutTriesTheLogin(t *testing.T) {
+	srv, _ := newSupervisorServer(t)
+	p := &routeProbeStub{err: errors.New("Error 1045 (28000): Access denied for user 'shop_fwd'@'10.0.0.5' (using password: YES) [shop_fwd:Fw9-abc@tcp(db.example.com:3306)/]")}
+	srv.routeAccountProbe = p.probe
+	id := addedWithSchemas(t, srv)
+	e := entryOf(t, srv, id)
+	e.SSLMode = "required"
+	if err := srv.cm.reg.Update(e); err != nil {
+		t.Fatal(err)
+	}
+	put := func(body string) (int, string) {
+		t.Helper()
+		rec, b := doServersReq(t, srv, "PUT", "/api/servers/"+id+"/route", body)
+		return rec.Code, string(b)
+	}
+	const good = `{"user":"shop_fwd","password":"Fw9-abc"}`
+
+	code, b := put(good)
+	if code != 400 || !strings.Contains(b, "could not log in as shop_fwd to db.example.com") || !strings.Contains(b, "Access denied") || !strings.Contains(b, "from the machine this process runs on") || !strings.Contains(b, "save it in the web interface") {
+		t.Fatalf("a login that fails: %d %s", code, b)
+	}
+	if strings.Contains(b, "Fw9-abc") {
+		t.Fatalf("the answer carries the password: %s", b)
+	}
+	t.Log(b)
+	if got := entryOf(t, srv, id).RouteDSN; got != "" {
+		t.Fatalf("a login that fails was saved: %q", got)
+	}
+	if len(p.dsns) != 1 || !strings.Contains(p.dsns[0], "shop_fwd:Fw9-abc@tcp(db.example.com:3306)") || p.ssl[0].Mode != "required" {
+		t.Fatalf("tried with %q %+v, want the source's address and TLS", p.dsns, p.ssl)
+	}
+
+	// Again, once it is fixed.
+	p.err = nil
+	if code, b = put(good); code != 200 || strings.Contains(b, "route_not_tried") {
+		t.Fatalf("the retry: %d %s", code, b)
+	}
+	saved := entryOf(t, srv, id).RouteDSN
+	if saved != p.dsns[1] {
+		t.Errorf("saved %q, tried %q", saved, p.dsns[1])
+	}
+	// The same account again, fixed on the source: what the page said of its
+	// refused login is over.
+	srv.routing.setAccountRefused(id, "access denied")
+	if code, b = put(good); code != 200 {
+		t.Fatalf("the same account again: %d %s", code, b)
+	}
+	srv.routing.mu.Lock()
+	refused := srv.routing.accountRefused[id]
+	srv.routing.mu.Unlock()
+	if refused != "" {
+		t.Errorf("still said to be refused: %q", refused)
+	}
+
+	// A bad one over a good one keeps the good one.
+	p.err = errors.New("access denied")
+	if code, _ = put(`{"user":"other","password":"x"}`); code != 400 || entryOf(t, srv, id).RouteDSN != saved {
+		t.Errorf("a refused change: %d, stored %q", code, entryOf(t, srv, id).RouteDSN)
+	}
+	// Removing it asks nothing.
+	n := len(p.dsns)
+	if rec, b := doServersReq(t, srv, "DELETE", "/api/servers/"+id+"/route", ""); rec.Code != 200 || len(p.dsns) != n {
+		t.Errorf("delete: %d %s, tried %d times", rec.Code, b, len(p.dsns)-n)
+	}
+	// Nor is the capture account opened in the port's name.
+	if code, b = put(`{"user":"dbtrail","password":"Ab3-xyz"}`); len(p.dsns) != n {
+		t.Errorf("the capture account was tried: %d %s", code, b)
+	}
+}
+
+// The server's address or TLS changed while the login was being tried: what
+// was tried is not what would be saved.
+func TestRouteUserPutWhileTheServerChanges(t *testing.T) {
+	for name, change := range map[string]func(*ServerEntry){
+		"address": func(e *ServerEntry) {
+			e.SourceDSN = strings.Replace(e.SourceDSN, "db.example.com", "db2.example.com", 1)
+		},
+		"TLS": func(e *ServerEntry) { e.SSLMode = "required" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, _ := newSupervisorServer(t)
+			p := &routeProbeStub{}
+			srv.routeAccountProbe = p.probe
+			id := addedWithSchemas(t, srv)
+			p.during = func() {
+				e := entryOf(t, srv, id) // the registry's lock is free while it is tried
+				change(&e)
+				if err := srv.cm.reg.Update(e); err != nil {
+					t.Error(err)
+				}
+			}
+			rec, b := doServersReq(t, srv, "PUT", "/api/servers/"+id+"/route", `{"user":"shop_fwd","password":"Fw9-abc"}`)
+			if rec.Code != 409 || !strings.Contains(string(b), "try again") || entryOf(t, srv, id).RouteDSN != "" {
+				t.Fatalf("%d %s, stored %q", rec.Code, b, entryOf(t, srv, id).RouteDSN)
+			}
+			p.during = nil
+			if rec, b := doServersReq(t, srv, "PUT", "/api/servers/"+id+"/route", `{"user":"shop_fwd","password":"Fw9-abc"}`); rec.Code != 200 {
+				t.Errorf("again: %d %s", rec.Code, b)
+			}
+		})
+	}
+}
+
+// A process with no port to forward from cannot try it: saved, and said.
+func TestRouteUserPutNotTried(t *testing.T) {
+	srv, _ := newSupervisorServer(t)
+	id := addedWithSchemas(t, srv)
+	rec, b := doServersReq(t, srv, "PUT", "/api/servers/"+id+"/route", `{"user":"shop_fwd","password":"Fw9-abc"}`)
+	if rec.Code != 200 || !strings.Contains(string(b), "route_not_tried") {
+		t.Fatalf("%d %s", rec.Code, b)
+	}
+	if rec, b := doServersReq(t, srv, "DELETE", "/api/servers/"+id+"/route", ""); strings.Contains(string(b), "route_not_tried") {
+		t.Errorf("delete: %d %s", rec.Code, b)
+	}
+}
+
+// A PostgreSQL's account is saved as before: no MySQL login is tried.
+func TestRouteUserPutPostgresIsNotTried(t *testing.T) {
+	srv, _ := newSupervisorServer(t)
+	p := &routeProbeStub{err: errors.New("a MySQL login to a PostgreSQL")}
+	srv.routeAccountProbe = p.probe
+	e, err := srv.cm.reg.Add(ServerEntry{Name: "pg", Flavor: FlavorPostgres, SourceDSN: "postgres://dbtrail:Ab3-xyz@pg1:5432/shop", DSN: "u:p@tcp(127.0.0.1:1)/db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, b := doServersReq(t, srv, "PUT", "/api/servers/"+e.ID+"/route", `{"user":"app_ro","password":"Fw9-abc"}`)
+	if rec.Code != 200 || len(p.dsns) != 0 || strings.Contains(string(b), "route_not_tried") {
+		t.Fatalf("%d %s, tried %d", rec.Code, b, len(p.dsns))
 	}
 }

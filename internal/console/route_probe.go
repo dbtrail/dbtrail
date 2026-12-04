@@ -27,8 +27,11 @@ type routeProbeResult struct {
 	LatencyMS int64  `json:"latency_ms"`
 }
 
-// routeProbeTimeout bounds the login attempt of Test connection.
-const routeProbeTimeout = 8 * time.Second
+// routeProbeTimeout bounds the login attempt of Test connection and of saving
+// a forwarding user: what the port gives its own connection
+// (readrouter's connectTimeout), so a slow login the port takes is not refused
+// here.
+const routeProbeTimeout = 10 * time.Second
 
 // probeRouteAccount tries the forwarding account the request would leave the
 // server with: the saved one, or the one being typed. nil when there is none

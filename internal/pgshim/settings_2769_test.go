@@ -494,7 +494,7 @@ func TestSettings_zoneAndSchemaReachTheCopy(t *testing.T) {
 	r.query("SET search_path TO sales")
 	want(t, "a timestamp with time zone", r.query("SELECT tstz FROM t"),
 		"Columns tstz:1184", "DataRow 2026-01-01 05:00:00-05", "DataRow infinity", "CommandComplete SELECT 2", "ReadyForQuery I")
-	if _, opts := l.last(); !reflect.DeepEqual(opts, RunOptions{Schema: "sales", TimeZone: "America/Bogota"}) {
+	if _, opts := l.last(); !reflect.DeepEqual(opts, RunOptions{Schema: "sales", TimeZone: "America/Bogota", MemoryWait: true}) {
 		t.Fatalf("the statement ran in %+v", opts)
 	}
 	// Binary: the instant, whatever the zone, and infinity's end of the count.

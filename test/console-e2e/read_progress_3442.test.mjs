@@ -42,6 +42,12 @@ test("a MySQL read's first step, capitalized as a sentence", () => {
   assert.equal(s, "Creating a snapshot: copying your data. Reading the tables: 3.0 GiB read; the copy is written from them next.");
 });
 
+test("the last stretch: almost done, one stop, no time", () => {
+  const s = dumpText({ state: "running", progress: { step: "copy", line: "1 of 2 tables, 990 B of about 1000 B (about 99 B/min), almost done" } });
+  assert.equal(s, "Creating a snapshot: copying your data. 1 of 2 tables, 990 B of about 1000 B (about 99 B/min), almost done.");
+  console.log(s);
+});
+
 test("no progress, or an empty line: the words it always had", () => {
   for (const progress of [undefined, null, {}, { line: "" }, { line: "   " }, { line: 7 }]) {
     assert.equal(dumpText({ state: "running", since: "2026-12-03T05:00:00Z", progress }),

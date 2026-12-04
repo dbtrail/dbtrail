@@ -57,12 +57,20 @@ type adminLogin struct {
 	srv  *console.Server
 	base string // the console's address, no trailing slash
 	hc   *http.Client
+	// slow is hc without its short timeout, for a START whose startup checks
+	// can take longer; the statement's context bounds it.
+	slow *http.Client
 	auth *shim.AdminAuth
 	now  func() time.Time
 
 	mu       sync.Mutex
 	failures map[string][]time.Time // client address → failed logins in the window
 	warned   string                 // the last username problem logged
+	// channels holds a lock per channel for START and STOP (channelLock).
+	channels map[string]*sync.Mutex
+	// readLoss reads whether a source has an unacknowledged loss of events
+	// on record (srv.ReplicaUnacknowledgedLoss; tests replace it).
+	readLoss func(ctx context.Context, id string) (console.ReplicaLoss, error)
 }
 
 // adminSession is what an admin connection keeps: the console session its
@@ -106,6 +114,8 @@ func newAdminLogin(srv *console.Server, base string) *adminLogin {
 		now:      time.Now,
 		failures: map[string][]time.Time{},
 	}
+	a.slow = &http.Client{CheckRedirect: a.hc.CheckRedirect}
+	a.readLoss = srv.ReplicaUnacknowledgedLoss
 	a.auth = &shim.AdminAuth{IsAdmin: a.isAdmin, Verify: a.verify, Release: func(t any) {
 		if s, ok := t.(*adminSession); ok {
 			a.logout(s)

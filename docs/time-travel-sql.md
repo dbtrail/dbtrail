@@ -3082,8 +3082,9 @@ What this is and is not:
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
   mysql-connector-python and the Go driver. The connection is bound to no
   server and answers replication statements only (in this version it runs
-  `SHOW REPLICA STATUS`, below; every other replication statement it reads
-  answers error 1235: running them comes next); anything else gets 1227.
+  `SHOW REPLICA STATUS`, `START REPLICA` and `STOP REPLICA`, below; `CHANGE
+  REPLICATION SOURCE TO` and `RESET REPLICA` answer error 1235: running them
+  comes next); anything else gets 1227.
   Five failed logins from one address within
   a minute block that address for the rest of the minute, on top of the web
   interface's own limit; past 30 failures from every address together, each
@@ -3149,6 +3150,58 @@ What this is and is not:
 
   No column holds a password. On a connection opened with a server's name
   the statement goes to that server's MySQL, as before.
+- **`START REPLICA` and `STOP REPLICA` on the web console's login.** They are
+  the web interface's Start and Stop buttons, asked of it with the login's
+  session: `START` runs the startup checks again and starts capture, `STOP`
+  stops it; both record what was asked, so a restart of the web interface
+  keeps it. `STOP` keeps everything captured so far, and the next `START`
+  picks up from the saved position: the changes made on the source while
+  capture was stopped are captured then, none twice, as long as the source
+  still keeps the binary logs that hold them. If it purged them meanwhile,
+  those changes are lost: the loss is recorded, `SHOW REPLICA STATUS` shows
+  it in `Last_IO_Error`, and the server's page in the web interface too. With no channel they
+  act on every MySQL and MariaDB source, as MySQL does; `START SLAVE 'name'`,
+  `START REPLICA 'name'`, `START ALL SLAVES` and `STOP ALL SLAVES` are read
+  as MariaDB writes them. The answers are MySQL's and MariaDB's, word for
+  word (measured on MySQL 8.0.46 and 8.4.13 and MariaDB 11.4.14):
+  - with no source, `START REPLICA` is error 1200 (`The server is not
+    configured as replica; ...`) and `STOP REPLICA` a note 3084; MariaDB's
+    syntax gets MariaDB's 1200 (`Misconfigured slave: ...`) and note 1255;
+  - a source already running gives note 3083 (`... are already runnning.`,
+    MySQL's spelling), or 1254 for MariaDB's syntax; one already stopped note
+    3084, or 1255; the `ALL SLAVES` forms give 1937 / 1938 per source they
+    start or stop, and nothing for one that already was, as MariaDB does;
+  - a channel that names none: 3074 (`Replica channel 'x' does not
+    exist.`), or 1617 for MariaDB's syntax.
+  - A source whose startup checks fail is not started: error 1593 names the
+    first failed check and its fix, and `SHOW WARNINGS` lists every one. With
+    several sources, the others are still started, and the error says how many
+    failed.
+  - `IO_THREAD` or `SQL_THREAD` alone act on capture whole, with a warning:
+    DBTrail reads and records in one step.
+  - `UNTIL`, and `USER` / `PASSWORD` / `DEFAULT_AUTH` / `PLUGIN_DIR`, get error
+    1235; the password is never repeated.
+  - A capture that is failing and will retry on its own, or is stalled,
+    counts as running (`START` answers 3083 and does not restart it; `STOP`
+    and then `START` does). One that gave up counts as stopped: `START`
+    starts it again, and `STOP` answers 3084 and still clears the intent to
+    capture it, so the web interface does not start it again at its next
+    restart.
+  - `STOP` on a source that lost events nobody acknowledged acknowledges the
+    loss when it stops a capture, as the Stop button does, and says so in a
+    note naming the loss: the loss stays recorded and still refuses a
+    snapshot update or a reconstruction across it. The router reads the
+    record in the source's index before stopping and again after, and says
+    the loss was acknowledged only when the record shows it: with no capture
+    running to stop, nothing is acknowledged and a warning says the loss
+    stands. When the record cannot be read, or the Stop answered an error,
+    a warning says the loss may have been acknowledged.
+  - MySQL 8.0 also warns (1287) that `START SLAVE` and `STOP SLAVE` are
+    deprecated; DBTrail does not, as it does not for `SHOW SLAVE STATUS`.
+
+  Two admin connections on one router starting or stopping the same channel
+  take turns. Each source's `START` waits up to two minutes for its checks;
+  past that the error says the start may still be happening.
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects

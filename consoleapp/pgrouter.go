@@ -169,6 +169,9 @@ type pgRouterSettings struct {
 	MaxConns       int
 	MaxSourceConns int
 	MaxWait        time.Duration
+	// MemoryWait is how long a report waits for memory
+	// (pgmemorygate_3446.go), 0 for not at all.
+	MemoryWait     time.Duration
 	SQLPortMaxRows int
 	// StatusAddr is where /status is served (#2770), "" for nowhere;
 	// StatusStatements keeps its per-statement table.
@@ -254,6 +257,9 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 		return st, err
 	}
 	if st.MaxWait, err = parseRouterMaxWait(str("max-wait", "BINTRAIL_PG_ROUTER_MAX_WAIT")); err != nil {
+		return st, err
+	}
+	if st.MemoryWait, err = pgMemoryWaitFrom(os.Getenv(pgMemoryWaitEnv)); err != nil {
 		return st, err
 	}
 	if st.SQLPortMaxRows, err = num("sql-port-max-rows", "BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS", 1, 1<<31-1, "the most rows one statement returns"); err != nil {
@@ -504,6 +510,16 @@ func pgRouterFreshLines(forced, read string, fresh []string) string {
 	return b.String()
 }
 
+// pgSharedSettings are the MySQL router's start-up settings this router gives
+// the console it shares with it.
+func pgSharedSettings(st pgRouterSettings) routerSettings {
+	return routerSettings{
+		Token: st.Token, ServersFile: st.ServersFile, AuthFile: st.AuthFile, MCPTokenFile: st.MCPTokenFile,
+		SQLMemory: st.SQLMemory, SQLPortMaxRows: st.SQLPortMaxRows, MaxWait: st.MaxWait,
+		WorkerSpillRoom: pgWorkerSpillRoom,
+	}
+}
+
 func runPGRouter(cmd *cobra.Command, _ []string) error {
 	cli.LoadEnvFile()
 	// Before anything reads the AWS variables: this service's own S3 keys
@@ -520,10 +536,7 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	// is not edited for this command): the saved SQL memory, and the console
 	// that follows the daemon's files with a pool of the size given, with
 	// the tails of PostgreSQL servers on (newPGRouterConsole).
-	shared := routerSettings{
-		Token: st.Token, ServersFile: st.ServersFile, AuthFile: st.AuthFile, MCPTokenFile: st.MCPTokenFile,
-		SQLMemory: st.SQLMemory, SQLPortMaxRows: st.SQLPortMaxRows, MaxWait: st.MaxWait,
-	}
+	shared := pgSharedSettings(st)
 	memoryFrom, memoryErr := routerMemory(&shared, sqlSettingsFilePath(st.ServersFile))
 	memory := shared.SQLMemory
 	if memory == "" {
@@ -579,6 +592,10 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	// One of the copy's workers kept for short statements, for the port
 	// and the status document (pgrouter_fastlane.go).
 	lanes := newPGCopyLanes(runner)
+	if lanes != nil {
+		lanes.memory = newPGMemoryGate(st.MemoryWait, memory, runner.Running, runner.MaxInFlight)
+		fmt.Fprint(os.Stderr, pgMemoryGateLine(lanes.memory))
+	}
 	routes.lanes = lanes
 	// One line a minute per server in this service's log (pgrouter_statuslog.go).
 	startPGPortStatusLog(ctx, func() map[string]pgRouterServerNumbers { return routes.doc(st.Listen).Servers }, srv.ServerName)
@@ -1315,6 +1332,20 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			return pgshim.CopyNoWait, why
 		}
 		lane := &pgConnLane{lanes: lanes}
+		// The waits before a client's statement runs, and the port's cap on it,
+		// which counts them.
+		bound.Place = func(ctx context.Context, opts pgshim.RunOptions) (context.Context, func(), error) {
+			cancel := func() {}
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+			}
+			leave, err := lane.place(ctx, opts)
+			if err != nil {
+				cancel()
+				return nil, nil, err
+			}
+			return ctx, func() { leave(); cancel() }, nil
+		}
 		bound.Run = func(ctx context.Context, statement string, opts pgshim.RunOptions) (sqlsandbox.Result, error) {
 			if timeout > 0 {
 				var cancel context.CancelFunc
@@ -1365,6 +1396,14 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			}
 			return res, err
 		}
+		// A server with no copy at all: told as it is, with the command that
+		// makes it.
+		noCopyYet := func(err error) error {
+			if why := copySQL.PGNoCopyYet(err); why != "" {
+				return &pgshim.Error{Code: "55000", Message: why}
+			}
+			return err
+		}
 		// The system catalog's statements are answered from the copy's own
 		// tables (#2769), read in UTC and in the port's schema: what the
 		// catalog lists does not depend on the session.
@@ -1376,7 +1415,8 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			return copySQL.PGCopyViewNames(ctx)
+			names, err := copySQL.PGCopyViewNames(ctx)
+			return names, noCopyYet(err)
 		}
 		// Which snapshot the copy reads now, with no worker of the copy:
 		// the catalog a connection keeps is read again when it changes.
@@ -1394,12 +1434,13 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			return pgCopyCatalog(ctx, copySQL, func(ctx context.Context, statement string) (sqlsandbox.Result, error) {
+			tables, err := pgCopyCatalog(ctx, copySQL, func(ctx context.Context, statement string) (sqlsandbox.Result, error) {
 				// Not held to the server's lag limit (#3125): it lists
 				// columns, and the screen cannot send a statement to the
 				// copy, or say why not, without it.
 				return copySQL.Run(console.WithPGCatalogRead(ctx), statement, pgPortSchema, sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, SkipCommonSubplan: true})
 			}, collations)
+			return tables, noCopyYet(err)
 		}
 		return bound, nil
 	}

@@ -5,7 +5,7 @@
   <img src="docs/img/dbtrailheader-light.png" alt="Heavy reports, from minutes to seconds. Your reports run on a columnar copy that DBTrail keeps up to date, not on your server. Connect with the client you already use. For PostgreSQL 15 to 18, RDS and Aurora; for MySQL 8.0+, RDS, Aurora, Percona and MariaDB." width="100%">
 </picture>
 
-**Transactions stay on your server. Heavy reports come back in seconds from a near real time columnar copy, routed on the same connection, with no ETL and nothing installed on your server.**
+**DBTrail is an open source replica built for reports: heavy PostgreSQL and MySQL queries come back in seconds, without touching production.**
 
 **[PostgreSQL →](#postgresql)** &nbsp;&nbsp; **[MySQL and MariaDB →](#mysql-and-mariadb)**
 

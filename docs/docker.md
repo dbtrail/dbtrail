@@ -894,8 +894,9 @@ the source by its plan
 The role DBTrail captures with is used there only when you allow it for the
 server, and then only for a plain `SELECT` on tables the copy holds
 ([forwarding with the capture account](postgres.md#forwarding-with-the-capture-account)).
-A server with neither is answered by the copy alone, and so is a server that
-hides tables or columns. A statement that is not a read is refused and never
+A server with neither is not served: a client that connects gets an error that
+says why and how to serve it. For a served server that hides tables or columns
+nothing is sent to your PostgreSQL, and the copy answers alone. A statement that is not a read is refused and never
 reaches the source.
 To see which side answered a statement and why, send `SHOW
 dbtrail.router_status` on the same connection

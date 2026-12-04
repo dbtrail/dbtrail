@@ -70,6 +70,7 @@ const (
 	ReasonResultOverRowCap  = "result_over_row_cap" // an expensive plan whose result is estimated over the copy's row cap: not tried on the copy (route_cost.go)
 	ReasonHeavyOnCopy       = "heavy_on_copy"       // expensive on the source, so the copy answers it, though it may answer otherwise than PostgreSQL (heavy.go)
 	ReasonJoinTooBig        = "join_too_big"        // the copy's plan of it has a join estimated far past its inputs in its own join order and in the order written: not run there (joinstats.go)
+	ReasonCopyNoMemory      = "copy_no_memory"      // the machine had no memory available for it beside the reports running on the copy (#3446)
 
 	// Nobody ran it.
 	ReasonReadOnly        = "read_only"         // not a read, and the port is read-only toward the source
@@ -400,6 +401,7 @@ func (s *session) copyFallback(err error, perr *pgErr) string {
 	var changed *sqlsandbox.MayHaveChangedError
 	var tooBig *sqlsandbox.JoinTooBigError
 	var stopped *stoppedErr
+	var noMemory *NoMemoryError
 	switch {
 	case errors.As(err, &stopped), errors.Is(err, errCanceledByUser), errors.Is(err, errStatementTimeout), errors.Is(err, errAdminShutdown):
 		return ""
@@ -407,6 +409,9 @@ func (s *session) copyFallback(err error, perr *pgErr) string {
 		// Refused by the copy's join check before it ran (joinstats.go): the
 		// statement's, not the moment's.
 		return ReasonJoinTooBig
+	case errors.As(err, &noMemory):
+		// Refused by the host before it ran (memorywait.go): the moment's.
+		return ReasonCopyNoMemory
 	case errors.As(err, &behind):
 		if behind.Unknown {
 			return ReasonCopyAgeUnknown
@@ -819,7 +824,7 @@ func parseLSN(s string) (uint64, bool) {
 // one ever to, it must not stay.
 func transientFallback(reason string) bool {
 	switch reason {
-	case ReasonCopyBehindSource, ReasonCopyAgeUnknown, ReasonCopyQueueFull, ReasonCopyWaitTimeout, ReasonCopyTooOld:
+	case ReasonCopyBehindSource, ReasonCopyAgeUnknown, ReasonCopyQueueFull, ReasonCopyWaitTimeout, ReasonCopyTooOld, ReasonCopyNoMemory:
 		return true
 	case ReasonTableNotCaptured:
 		// The table's next snapshot read after its last drop heals it.

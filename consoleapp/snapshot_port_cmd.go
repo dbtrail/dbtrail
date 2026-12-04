@@ -336,7 +336,7 @@ func snapshotDoneText(name, flavor string, b console.BaselineStatus, sched ctlSc
 	if flavor == console.FlavorPostgres {
 		port = "The PostgreSQL port:"
 	}
-	return text + "\n" + scheduleDoneLine(name, flavor, sched, schedErr) + fmt.Sprintf("\n%s  bintrail-console port status", port)
+	return text + "\n" + scheduleDoneLine(name, flavor, sched, schedErr) + fmt.Sprintf("\n%s  %sbintrail-console port status", port, sudoPrefix())
 }
 
 // snapshotFailure says why a read failed. A read can fail AFTER leaving a
