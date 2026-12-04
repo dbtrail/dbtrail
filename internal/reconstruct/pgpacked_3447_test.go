@@ -92,11 +92,11 @@ func TestUnpackPGRow_refusesARowThatDoesNotRead_3447(t *testing.T) {
 	names := []string{"id", "a"}
 	good, _ := packPGRow(map[string]any{"id": "1", "a": "hello"}, names)
 	for name, row := range map[string][]byte{
-		"empty":                {},
-		"one column only":      good[:2],
-		"cut inside a text":    good[:len(good)-1],
-		"a byte past the end":  append(append([]byte(nil), good...), 0),
-		"a length past it all": binary.AppendUvarint([]byte{0}, 1<<40),
+		"empty":                    {},
+		"one column only":          good[:2],
+		"cut inside a text":        good[:len(good)-1],
+		"a byte past the end":      append(append([]byte(nil), good...), 0),
+		"a length past it all":     binary.AppendUvarint([]byte{0}, 1<<40),
 		"a varint that never ends": {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
 	} {
 		if img, err := unpackPGRow(row, names); err == nil {
@@ -259,4 +259,19 @@ func newPGTestTail(t *testing.T) *PGTail {
 		t.Fatal(err)
 	}
 	return tail
+}
+
+// The #602 check reads a row put away as the columns it holds: a column of
+// the table's shape the file does not have is reported as for an image.
+func TestPostBaselineColumnsOf_readsARowPutAway_3447(t *testing.T) {
+	img := map[string]any{"id": "1", "a": "x"}
+	p, ev := pgPackedChange(t, event.EventUpdate, maps.Clone(img))
+	changes := map[string]*query.ResultRow{"1": ev}
+	want := postBaselineColumns(map[string]*query.ResultRow{"1": {EventType: event.EventUpdate, PKValues: "1", RowAfter: img}}, []string{"id"})
+	if got := postBaselineColumnsOf(changes, []string{"id"}, p); !reflect.DeepEqual(got, want) || len(got) != 1 || got[0] != "a" {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := postBaselineColumnsOf(changes, []string{"id", "a"}, p); len(got) != 0 {
+		t.Fatalf("a row holding the file's columns reported %v", got)
+	}
 }

@@ -149,13 +149,13 @@ func TestPGPacked_carriesAsTheUnpackedFold_3447(t *testing.T) {
 	u := unsent()
 	carriedThrough := 0
 	for name, pages := range map[string][][]query.ResultRow{
-		"an insert, then an update that leaves the value":                       {{ins3(1, 0x700, "s", "big")}, {upd3(2, 0x710, "t", u)}},
+		"an insert, then an update that leaves the value":                        {{ins3(1, 0x700, "s", "big")}, {upd3(2, 0x710, "t", u)}},
 		"a nearer change arrives after the value was carried from a farther one": {{ins3(1, 0x700, "s", "old")}, {upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "s", "new")}},
-		"a nearer change that leaves the value too changes nothing":            {{ins3(1, 0x700, "s", "old")}, {upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "x", u)}},
-		"the last change arrives first, then the nearer one, then the farther":  {{upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "s", "new")}, {ins3(1, 0x700, "s", "old")}},
-		"a delete that arrives late takes the value back":                       {{ins3(1, 0x700, "s", "first")}, {upd3(4, 0x730, "t", u)}, {del3(2, 0x710)}},
-		"and the insert after it gives the row's own":                           {{ins3(1, 0x700, "s", "first")}, {upd3(4, 0x730, "t", u)}, {del3(2, 0x710)}, {ins3(3, 0x720, "s", "second")}},
-		"a later change that holds every value forgets the rest":                {{upd3(2, 0x710, "t", u)}, {upd3(3, 0x720, "v", "sent")}, {ins3(1, 0x700, "s", "old")}},
+		"a nearer change that leaves the value too changes nothing":             {{ins3(1, 0x700, "s", "old")}, {upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "x", u)}},
+		"the last change arrives first, then the nearer one, then the farther":   {{upd3(3, 0x720, "t", u)}, {upd3(2, 0x710, "s", "new")}, {ins3(1, 0x700, "s", "old")}},
+		"a delete that arrives late takes the value back":                        {{ins3(1, 0x700, "s", "first")}, {upd3(4, 0x730, "t", u)}, {del3(2, 0x710)}},
+		"and the insert after it gives the row's own":                            {{ins3(1, 0x700, "s", "first")}, {upd3(4, 0x730, "t", u)}, {del3(2, 0x710)}, {ins3(3, 0x720, "s", "second")}},
+		"a later change that holds every value forgets the rest":                 {{upd3(2, 0x710, "t", u)}, {upd3(3, 0x720, "v", "sent")}, {ins3(1, 0x700, "s", "old")}},
 		"a row that arrived under the key by a change of key gives it": {{pgEv(1, 0x700, event.EventUpdate, row3("9", "s", "moved"), row3("1", "s", "moved"))},
 			{upd3(2, 0x710, "t", u)}},
 		"in one transaction": {{ins3(1, 0x700, "s", "big"), upd3(2, 0x700, "t", u)}},
@@ -237,7 +237,7 @@ func p3447Decoded(img map[string]any) map[string]any {
 // sometimes leaving the large column unsent), delete, or change of key.
 // anomalies puts in, now and then, an image a fold must not put away: a
 // column missing, a column more, a JSON number.
-func p3447Gen(r *rand.Rand, anomalies bool) p3447History {
+func p3447Gen(r *rand.Rand, anomalies, toast bool) p3447History {
 	keys := slices.Clone(p3447Keys)
 	r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 	keys = keys[:3+r.IntN(8)]
@@ -292,7 +292,7 @@ func p3447Gen(r *rand.Rand, anomalies bool) p3447History {
 			after := p3447Decoded(p3447Row(r, k))
 			if r.IntN(3) == 0 {
 				ev.RowBefore = keyOnly(k)
-				if r.IntN(2) == 0 {
+				if toast && r.IntN(2) == 0 {
 					after["note"] = unsent()
 				}
 			}
@@ -348,6 +348,11 @@ func p3447Text(v any) any {
 		return "a\ufffdb"
 	case "RAW":
 		return "a\ufffd\ufffdb"
+	}
+	// A file holds PostgreSQL's text, which is UTF-8: DuckDB refuses to read
+	// a Parquet text that is not.
+	if s, ok := v.(string); ok {
+		return strings.ToValidUTF8(s, "\ufffd")
 	}
 	return v
 }
@@ -412,7 +417,7 @@ func TestPGPacked_randomHistories_3447(t *testing.T) {
 	why := map[string]int{}
 	for seed := range n {
 		r := rand.New(rand.NewPCG(3447, uint64(seed)))
-		h := p3447Gen(r, seed%5 == 0)
+		h := p3447Gen(r, seed%5 == 0, seed%2 == 0)
 		for _, spill := range []int64{0, 2} {
 			want := p3447FoldOutcome(t, h, false, spill)
 			got := p3447FoldOutcome(t, h, true, spill)
@@ -542,7 +547,7 @@ func TestPGPacked_randomHistoriesWritten_3447(t *testing.T) {
 	why := map[string]int{}
 	for seed := range n {
 		r := rand.New(rand.NewPCG(34470, uint64(seed)))
-		h := p3447Gen(r, seed%5 == 0)
+		h := p3447Gen(r, seed%5 == 0, seed%2 == 0)
 		base := p3447WriteBase(t, t.TempDir(), h.base)
 		for _, spill := range []int64{0, 2} {
 			for _, psql := range []bool{false, true} {
