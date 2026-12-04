@@ -178,6 +178,9 @@ func TestStartStopOneSource(t *testing.T) {
 	}
 	// STOP over a loss of events says that it acknowledged it.
 	mon.set(id, console.MonitorStatus{State: "lost_position", LastError: "events lost between binlog.000003:4 and binlog.000005:4"})
+	mon.mu.Lock()
+	mon.losses = map[string]console.ReplicaLoss{id: {Lost: true, Detail: "events lost between binlog.000003:4 and binlog.000005:4"}}
+	mon.mu.Unlock()
 	execErr(db, "STOP REPLICA")
 	if w := warnings(t, db); len(w) != 1 || !strings.Contains(w[0], "had lost events (events lost between") || !strings.Contains(w[0], "acknowledged that loss") {
 		t.Errorf("STOP over a loss: %q", w)
