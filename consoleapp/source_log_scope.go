@@ -10,8 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
-
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/console"
 )
@@ -156,30 +154,16 @@ func (p *sourceLogScopes) readInto(ctx context.Context, slot *sourceLogScope, do
 	close(done)
 }
 
-// readSourceLogScope connects to the source and reads its scope, the
-// connection bounded like the read (sourceLogScopeDSN).
+// readSourceLogScope connects to the source and reads its scope. The
+// connect is bounded by windowProbeTimeout too (sourceProbeDSN, through
+// probeDSN), like the read.
 func readSourceLogScope(ctx context.Context, dsn string, ssl config.SSL) (bool, string) {
-	db, err := connectSource(sourceLogScopeDSN(dsn), ssl)
+	db, err := connectSource(sourceProbeDSN(dsn), ssl)
 	if err != nil {
 		return false, "the source could not be reached to read its binary log filters"
 	}
 	defer db.Close()
 	return sourceLogScopeOf(ctx, db)
-}
-
-// sourceLogScopeDSN is sourceProbeDSN with the connect timeout bounded by
-// windowProbeTimeout too: without it, a source that drops packets holds the
-// read for the driver's 10 s, past the bound every waiting statement has.
-func sourceLogScopeDSN(dsn string) string {
-	d := sourceProbeDSN(dsn)
-	cfg, err := mysql.ParseDSN(d)
-	if err != nil {
-		return d
-	}
-	if cfg.Timeout == 0 || cfg.Timeout > windowProbeTimeout {
-		cfg.Timeout = windowProbeTimeout
-	}
-	return cfg.FormatDSN()
 }
 
 // sourceLogScopeOf reads, over db, whether the server writes every change
