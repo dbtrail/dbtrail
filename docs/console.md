@@ -320,7 +320,10 @@ and searching events:
    discoverable snapshot in the same store, and **Build a .sql backup for
    any moment**, which folds a chosen instant into a mydumper-format dump
    downloaded as one `.tar.gz` — load it with `myloader`, nothing from
-   bintrail needed on the restore side (for a PostgreSQL server the archive
+   bintrail needed on the restore side; to look at it beside the live
+   tables, load it into a scratch database with `-s <database> -B scratch`
+   ([query-and-recovery.md](./query-and-recovery.md#loading-the-output)
+   has both ways, and the restore over the original) (for a PostgreSQL server the archive
    holds one `<schema>.<table>.sql` file per table instead, each loaded with
    `psql -v ON_ERROR_STOP=1 -f <file>`; [postgres.md](./postgres.md#full-table-snapshots)
    says what such a file makes and what it leaves out); the build is a full plaintext copy

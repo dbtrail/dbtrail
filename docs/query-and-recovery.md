@@ -427,7 +427,7 @@ With the flag:
 - the output directory is marked `_SUCCESS`, because the run wrote what was asked for;
 - the output directory holds a file named `_CHANGES_ONLY` that lists those tables, one JSON object per line (`{"schema":"shop","table":"orders"}`).
 
-The data files of such a table are ordinary `INSERT` files. The schema file carries the newest `CREATE TABLE` the index recorded for the table, with a `CREATE OR REPLACE TABLE` or a `CREATE TABLE IF NOT EXISTS` written as a plain `CREATE TABLE`: on a target that already has the table, the first would drop it and the second would load the rows into it, where a plain `CREATE TABLE` stops at "table exists" as a mydumper schema file does. A `CREATE TABLE IF NOT EXISTS` may have created nothing at the source, so the schema file says so above the definition. A statement whose clause it cannot take out (a comment between its words) gets an explanatory comment that names it instead of a definition. When the schema file carries the `CREATE TABLE` the index recorded, a loader such as myloader creates the table and loads those rows like any other table, so keep a changes-only dump apart from complete ones.
+The data files of such a table are ordinary `INSERT` files. The schema file carries the newest `CREATE TABLE` the index recorded for the table, with a `CREATE OR REPLACE TABLE` or a `CREATE TABLE IF NOT EXISTS` written as a plain `CREATE TABLE`: on a target that already has the table, the first would drop it and the second would load the rows into it, where a plain `CREATE TABLE` stops at "table exists" as a mydumper schema file does. A `CREATE TABLE IF NOT EXISTS` may have created nothing at the source, so the schema file says so above the definition. A statement whose clause it cannot take out (a comment between its words) gets an explanatory comment that names it instead of a definition. A recorded `CREATE TABLE shop.orders` is written as `CREATE TABLE orders`, so the table is created in the database the file is loaded into and not in `shop` ([#3545](https://github.com/dbtrail/dbtrail/issues/3545)); a name whose database part cannot be taken out (a comment inside it) gets the explanatory comment too. Such a folder has no `metadata` file when every table in it is changes only, and myloader refuses a folder without one: load it with the `mysql` client, as below. When the schema file carries the `CREATE TABLE` the index recorded, a loader such as myloader creates the table and loads those rows like any other table, so keep a changes-only dump apart from complete ones.
 
 `bintrail baseline` does not convert such a table into a snapshot. A snapshot is what every later reconstruct starts from, so a changes-only table converted into one would come back as a complete table with no flag and no warning. The conversion reads `_CHANGES_ONLY`, and the first line of each schema file in case that file was lost in a copy, and when a table it was asked to convert is one of them it converts nothing, exits non-zero and names the table. Name the other tables of the folder with `--tables` to convert those. It also refuses a folder marked `_INCOMPLETE`, which is what a reconstruct that failed or was stopped leaves behind.
 
@@ -439,6 +439,38 @@ The flag applies to `--output-format mydumper` only and is refused with any othe
 - a full-table `_snapshot` query through the shim returns an error when the shim was started with a snapshot location. Started with none, `_snapshot` answers from recorded changes alone, exactly like `_flashback`, as described above.
 
 To undo particular changes rather than rebuild a table, use `recover`, which needs no snapshot.
+
+### Loading the output
+
+No file names a database inside it: the schema file says ``CREATE TABLE `orders` `` and each data file ``INSERT INTO `orders` ``, as mydumper writes them. The database is the one the loader selects ([#3545](https://github.com/dbtrail/dbtrail/issues/3545)). Before, the data files said ``INSERT INTO `shop`.`orders` ``, so loading them into another database created an empty table there and wrote the rows into the live table.
+
+**To look at the past beside the live table**, load into an empty scratch database. With the `mysql` client, one table at a time, its schema file first and then its data files in order:
+
+```sh
+mysql -h your-host -u your-user -p -e 'CREATE DATABASE scratch'
+mysql -h your-host -u your-user -p scratch < pitr-output/shop.orders-schema.sql
+mysql -h your-host -u your-user -p scratch < pitr-output/shop.orders.00000.sql
+```
+
+A data file loaded with no database selected stops at `ERROR 1046 (3D000)`, "No database selected", and writes nothing.
+
+With myloader, name the database the files come from with `-s` and the scratch one with `-B`, and leave out `-o`:
+
+```sh
+myloader -h your-host -u your-user -p your-password -d pitr-output -s shop -B scratch
+```
+
+Keep `-s` when the folder holds two databases with a table of the same name (`shop.orders` and `archive.orders`): with `-B` alone both go to `scratch`, the second stops at "Table 'orders' already exists", and myloader 1.0.3 then waits instead of exiting. Load one database per run.
+
+**To restore over the original**, which replaces the live table with the past: without `-B`, myloader loads each table into the database its file name gives, and `-o` drops a table that is already there first.
+
+```sh
+myloader -h your-host -u your-user -p your-password -d pitr-output -s shop -o
+```
+
+With the `mysql` client, give the original database (`mysql ... shop < pitr-output/shop.orders.00000.sql`) once its table is dropped or emptied. Look at the rows in a scratch database first: the past may hold data you no longer want.
+
+The `metadata` file's `[config]` section holds `quote-character = BACKTICK`, the line mydumper 1.0.3 writes. With the `quote_character` line written before, myloader 1.0.3 stopped at "Unknown option --quote_character" and loaded nothing.
 
 ### Completeness marker
 
