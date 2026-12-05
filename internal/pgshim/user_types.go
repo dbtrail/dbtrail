@@ -124,7 +124,7 @@ func userTypeUse(toks []rtToken, types map[string][]string) string {
 	exempt := paddedExempt(toks, view)
 	// A word of PostgreSQL's syntax spelled like such a column (ORDER BY,
 	// extract(year FROM d)) is no use of it (#3390).
-	keywords := keywordsNotColumns(toks)
+	keywords := keywordsNotColumns(toks, true)
 	rest := append([]rtToken(nil), toks...)
 	shown, stars := false, 0
 	for i, t := range toks {

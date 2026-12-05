@@ -280,7 +280,7 @@ func paddedUseOrdered(toks []rtToken, types map[string][]string, mainOrder bool)
 // A word of PostgreSQL's syntax spelled like such a column (ORDER BY, extract(year
 // FROM d)) is no use of it (keywordNotColumn).
 func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) string {
-	return paddedReadExcept(toks, types, exemptions, keywordsNotColumns(toks), charWording)
+	return paddedReadExcept(toks, types, exemptions, keywordsNotColumns(toks, false), charWording)
 }
 
 // paddedWording is how paddedReadExcept names what it refuses: a char(n)

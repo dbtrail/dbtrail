@@ -27,7 +27,11 @@ func charKeywordCatalog(trimmed bool) []CatalogTable {
 			CatalogColumn{Name: "nulls", Type: "VARCHAR", SourceType: oidBpchar, SourceTypeMod: -1},
 			CatalogColumn{Name: "asc", Type: "VARCHAR"})
 	}
-	return []CatalogTable{{Schema: "public", Name: "v", Columns: cols}}
+	return []CatalogTable{{Schema: "public", Name: "v", Columns: cols}, {Schema: "public", Name: "w", Columns: []CatalogColumn{
+		{Name: "id", Type: "INTEGER", SourceType: oidInt4, SourceTypeMod: -1},
+		{Name: "partition", Type: "INTEGER", SourceType: oidInt4, SourceTypeMod: -1},
+		char("by", 5),
+	}}}
 }
 
 // charKeywordScreens is what a connection that can forward and one with no
@@ -51,8 +55,6 @@ func TestCharKeywordNotColumn(t *testing.T) {
 			`select id from v order by id asc nulls last`,
 			`SELECT extract(year FROM d) FROM v`,
 			`SELECT id, count(*) FROM v GROUP BY id ORDER BY id`,
-			`SELECT id AS year FROM v`,
-			`SELECT id AS "by" FROM v`,
 			`SELECT id FROM v /* WHERE by = 'x' */ ORDER BY id`,
 		} {
 			if forward, noSource := charKeywordScreens(t, q, trimmed); forward != "" || noSource != "" {
@@ -69,6 +71,13 @@ func TestCharKeywordNotColumn(t *testing.T) {
 			`SELECT id FROM v WHERE "order" LIKE 'a_'`,
 			`SELECT id FROM v WHERE v.order LIKE 'a_'`,
 			`SELECT id, 'a' < partition by FROM v`,
+			// A name given to another value, spelled like the column, counts
+			// as the column, as it always did: a key of GROUP BY or ORDER BY
+			// written with it is ambiguous on PostgreSQL.
+			`SELECT id AS year FROM v`,
+			`SELECT id AS "by" FROM v`,
+			`SELECT b.id AS by, count(*) FROM w b, v a WHERE a.id = b.id GROUP BY by`,
+			`SELECT b.partition by, count(*) FROM w b, v a WHERE a.id = b.id GROUP BY by`,
 		} {
 			forward, noSource := charKeywordScreens(t, q, trimmed)
 			if forward == "" || noSource == "" {

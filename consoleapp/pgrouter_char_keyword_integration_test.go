@@ -39,7 +39,6 @@ func pgCharKeywordCopy(table string) []string {
 		"SELECT id FROM " + table + " ORDER BY id DESC NULLS FIRST",
 		"SELECT id, extract(year FROM d) AS y FROM " + table + " ORDER BY id",
 		"SELECT id, count(*) AS n FROM " + table + " GROUP BY id ORDER BY id ASC",
-		"SELECT id AS year FROM " + table + " ORDER BY id",
 		// A use the copy answers as PostgreSQL does (trimmed.go).
 		"SELECT id FROM " + table + ` WHERE "by" = 'ab' ORDER BY id`,
 	}
@@ -52,6 +51,10 @@ func pgCharKeywordUse(table string) []string {
 		"SELECT id, length(year) AS n FROM " + table + " ORDER BY id",
 		"SELECT id, first || '|' AS f FROM " + table + " ORDER BY id",
 		"SELECT id FROM " + table + ` WHERE "order" LIKE 'a_' ORDER BY id`,
+		// A name given to another value, spelled like the column: it
+		// counts as the column, as it always did (a key of GROUP BY written
+		// with it is ambiguous on PostgreSQL).
+		"SELECT id AS year FROM " + table + " ORDER BY id",
 	}
 }
 
