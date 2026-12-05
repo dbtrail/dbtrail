@@ -43,9 +43,9 @@ func TestResolvePGRunEnd_reachID_3084(t *testing.T) {
 			}
 			defer db.Close()
 			mock.ExpectQuery("SELECT pg_caught_up_source_at FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"pg_caught_up_source_at"}))
-			rows := sqlmock.NewRows([]string{"end_pos", "event_timestamp", "event_id"})
+			rows := pgNewestRows()
 			if c.newestLSN != 0 {
-				rows.AddRow(c.newestLSN, at.Add(-time.Minute), uint64(100))
+				addPGNewest(rows, c.newestLSN, at.Add(-time.Minute), 100)
 			}
 			mock.ExpectQuery("ORDER BY event_id DESC LIMIT 1").WillReturnRows(rows)
 			if c.wantNone {

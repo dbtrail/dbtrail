@@ -118,9 +118,9 @@ func TestResolvePGRunEnd_eventWrittenBetweenTheTwoReads(t *testing.T) {
 			caught := at.Add(-time.Minute)
 			mock.ExpectQuery("SELECT pg_caught_up_source_at FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"pg_caught_up_source_at"}).AddRow(caught))
 			for _, n := range c.newest {
-				rows := sqlmock.NewRows([]string{"end_pos", "event_timestamp", "event_id"})
+				rows := pgNewestRows()
 				if n.lsn != 0 {
-					rows.AddRow(n.lsn, n.ts, n.id)
+					addPGNewest(rows, n.lsn, n.ts, n.id)
 				}
 				mock.ExpectQuery("ORDER BY event_id DESC LIMIT 1").WillReturnRows(rows)
 			}

@@ -33,7 +33,7 @@ func TestResolvePGFoldBounds(t *testing.T) {
 	baselineAt := at.Add(-6 * time.Hour)
 	const floor = 0x1000
 	newest := func(m sqlmock.Sqlmock, end uint64, ts time.Time) {
-		m.ExpectQuery("ORDER BY event_id DESC LIMIT 1").WillReturnRows(sqlmock.NewRows([]string{"end_pos", "event_timestamp", "event_id"}).AddRow(end, ts, uint64(100)))
+		m.ExpectQuery("ORDER BY event_id DESC LIMIT 1").WillReturnRows(addPGNewest(pgNewestRows(), end, ts, 100))
 	}
 	checkpoint := func(m sqlmock.Sqlmock, lsn any) {
 		r := sqlmock.NewRows([]string{"binlog_position"})
@@ -52,7 +52,7 @@ func TestResolvePGFoldBounds(t *testing.T) {
 		wantErr   string
 	}{
 		{name: "empty index", setup: func(m sqlmock.Sqlmock) {
-			m.ExpectQuery("ORDER BY event_id DESC LIMIT 1").WillReturnRows(sqlmock.NewRows([]string{"end_pos", "event_timestamp", "event_id"}))
+			m.ExpectQuery("ORDER BY event_id DESC LIMIT 1").WillReturnRows(pgNewestRows())
 		}, wantNext: floor, wantEmpty: true},
 		{name: "an event after the point: stop just before its LSN",
 			setup: func(m sqlmock.Sqlmock) { newest(m, 0x9000, at.Add(time.Hour)) },
