@@ -870,8 +870,8 @@ msg=status service=pg-port server=shop interval=1m0s queries=124 dbtrail=110 pos
   is `true` while capture tries again, and `false` when it does not: it gave
   up, or the server could not be started. The line stays that way through the
   retries, until capture saves progress again, and is written even when the
-  run failed before capture published any number (the counts are then left
-  out). A server stopped on purpose says `state=stopped`. For example:
+  run failed before capture published any number (`behind_s` and
+  `since_last_save_s` are then left out). A server stopped on purpose says `state=stopped`. For example:
 
   ```
   level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=2588 since_last_save_s=78 retrying=true reason="... (retrying)"
