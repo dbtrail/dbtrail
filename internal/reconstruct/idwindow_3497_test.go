@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
-
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
