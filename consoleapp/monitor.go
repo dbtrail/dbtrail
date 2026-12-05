@@ -175,11 +175,21 @@ type monitorJob struct {
 	// operator's acknowledgment) silences it, by stamping gap_acked_at beside
 	// the record, which stays — feeds the derived "lost_position" state.
 	lostPosition string
+	// failReason is the last failure of this job's capture, kept through
+	// the retries (which clear lastErr) until the capture proves progress
+	// again; failures counts every failure. Both feed the status line
+	// (captureLine, #3537).
+	failReason string
+	failures   uint64
 }
 
 func (j *monitorJob) set(state, lastErr string) {
 	j.mu.Lock()
 	j.state, j.lastErr, j.since = state, lastErr, time.Now().UTC()
+	if state == "failed" {
+		j.failReason = lastErr
+		j.failures++
+	}
 	j.retrying = false
 	j.errCode = ""
 	j.phase, j.phaseDetail = "", "" // a state change ends whatever startup step was running
@@ -220,6 +230,7 @@ func (j *monitorJob) storedState() string {
 func (j *monitorJob) progress() {
 	j.mu.Lock()
 	j.lastProgress = time.Now().UTC()
+	j.failReason = ""
 	if j.state == "pending" {
 		j.state, j.lastErr, j.since = "running", "", j.lastProgress
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
@@ -231,16 +242,27 @@ func (j *monitorJob) progress() {
 	j.streamed.mark()
 }
 
-// setRetrying stores a failure the run loop will retry after its backoff.
+// setRetrying stores a failure the run loop will retry after its backoff. Its
+// one caller relabels a failure start() already stored, so it is not counted
+// again (failures, the status line's errors).
 func (j *monitorJob) setRetrying(lastErr string) {
-	j.fail(lastErr, "", true)
+	j.store(lastErr, "", true, false)
 }
 
 // fail stores a failed run together with the code of its cause, in one step so
 // no reader sees the failure without it. retrying as in setRetrying.
 func (j *monitorJob) fail(lastErr, code string, retrying bool) {
+	j.store(lastErr, code, retrying, true)
+}
+
+// store is fail; count says whether this is a new failure (failures).
+func (j *monitorJob) store(lastErr, code string, retrying, count bool) {
 	j.mu.Lock()
 	j.state, j.lastErr, j.since, j.retrying = "failed", lastErr, time.Now().UTC(), retrying
+	j.failReason = lastErr
+	if count {
+		j.failures++
+	}
 	j.errCode = code
 	j.phase, j.phaseDetail = "", ""
 	j.mu.Unlock()

@@ -2433,8 +2433,9 @@ The source answers a cheap statement for:
   status, count(*) FROM t GROUP BY status`, the key selected or not): every
   value of a `char(n)` has the same length, so both sides make the same
   groups. A `bpchar` declared without a length keeps each value's own blanks
-  and is not grouped by the copy. There both sides write the same padded
-  value, and nothing reads it again under another name: the alias written a second time, a `NATURAL
+  and is not grouped by the copy. There the value is only written out (the
+  copy writes a `char(n)` without its padding, `ab` where PostgreSQL writes
+  `ab   `), and nothing reads it again under another name: the alias written a second time, a `NATURAL
   JOIN`, the table's name used as a value (`count(DISTINCT t)`), `TABLE t`
   inside a larger statement and a list that renames the columns (`t AS
   a(i, x)`) go to the source as well. So a comparison (`=`, `<>`, `<`, `BETWEEN`,
@@ -2491,7 +2492,14 @@ The source answers a cheap statement for:
   `char(4)` found no rows where PostgreSQL finds nine. **A statement that
   compares, groups, joins, sorts, aggregates, applies `DISTINCT` to or passes
   to a function such a column is not answered by the copy**: it goes to the
-  source, or is refused on a server without a forwarding user. The cost is
+  source, or is refused on a server without a forwarding user. The refusal
+  names the column and why the copy answers otherwise for its type: an enum
+  sorts in the order of its labels on PostgreSQL and alphabetically on the
+  copy, PostgreSQL reads `'\x6162'` compared with a `bytea` as two bytes and
+  the copy as three, an `inet` compares by value on PostgreSQL and as text on
+  the copy. A word of SQL is not a use of a column spelled the same:
+  `ORDER BY id` on a table with such a column named `by` stays on the copy,
+  and so it does for a `char(n)` column. The cost is
   plain: those reports run on the source, at the source's speed, even when the
   copy would have answered them right. **Only showing the column stays on the
   copy**, as a whole item of a plain select list or through its `*`

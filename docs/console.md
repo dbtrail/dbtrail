@@ -679,7 +679,13 @@ page.
   of MySQL in 34 seconds). Under what 15 MiB/s reads in a minute (900 MiB) it
   gives no time and calls the read short; with a table the source gave no
   size for, it does not call it short. When the sizes cannot be
-  read, it says nothing about them and the server is added all the same. When the copy is ready it says how
+  read, it says nothing about them and the server is added all the same. For
+  a MySQL or MariaDB server it then says to run DBTrail on a different
+  machine from the source: on the same machine, the first snapshot takes
+  processors from the application. The read does not ask the source to
+  compress what it sends, since that compression runs on the source's
+  processors too; `BINTRAIL_CONSOLE_BASELINE_COMPRESS=1` asks for it on a
+  slow link. When the copy is ready it says how
   it is kept current: the interval of the server's update schedule, or that it
   has none and the command that gives it one. A read whose copy is complete on
   this machine and whose copy to S3 failed is reported as that, not as "no
@@ -864,6 +870,18 @@ msg=status service=pg-port server=shop interval=1m0s queries=124 dbtrail=110 pos
   saved in the interval. `behind_s` is the time from a commit on your MySQL to
   that change being readable here, at the last save. `since_last_save_s`
   keeps growing when capture stops, which `behind_s` does not: watch that one.
+  When a run of a server's capture failed, its line is written at WARN with
+  `state=failed`, `retrying` and `reason`, the error that run ended with;
+  `errors` then also counts the runs that failed in the interval. `retrying`
+  is `true` while capture tries again, and `false` when it does not: it gave
+  up, or the server could not be started. The line stays that way through the
+  retries, until capture saves progress again, and is written even when the
+  run failed before capture published any number (`behind_s` and
+  `since_last_save_s` are then left out). A server stopped on purpose says `state=stopped`. For example:
+
+  ```
+  level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=2588 since_last_save_s=78 retrying=true reason="... (retrying)"
+  ```
 - `service=pg-port` is written by the PostgreSQL router (`bintrail-pg-router`,
   the `pg-router` container), one line per PostgreSQL server, whether or not a
   statement reached it in the interval. The fields are those of
