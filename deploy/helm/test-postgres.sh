@@ -140,12 +140,12 @@ is "$(gomem "$con" "")" none "console with no limit read"
 is "$(gomem "$rtr" 4.8G)" none "router with a limit that is not a number"
 # No memory limit: Kubernetes would pass the node's memory, so the chart asks
 # for nothing, and the script, which then gets no limit, sets none.
-for set in "--set console.resources.limits=null,router.resources.limits=null" \
-  "--set-json console.resources.limits={} --set-json router.resources.limits={}" \
-  "--set console.resources.limits.memory=null,router.resources.limits.memory=null,console.resources.limits.cpu=2"; do
-  # shellcheck disable=SC2086
-  out=$(helm template t "$chart" $set) || { fail "not rendered: $set"; continue; }
-  hasnot "$out" "DBTRAIL_MEMORY_LIMIT"
+# (A map given with --set or -f merges into the chart's: limits: {} keeps
+# its memory. null is what takes it out.)
+for set in "console.resources.limits=null,router.resources.limits=null" \
+  "console.resources.limits.memory=null,router.resources.limits.memory=null,console.resources.limits.cpu=2"; do
+  out=$(helm template t "$chart" --set "$set") || { fail "not rendered: $set"; continue; }
+  hasnot "$out" "- name: DBTRAIL_MEMORY_LIMIT"
   hasnot "$out" "resourceFieldRef"
   is "$(gomem "$(script "exec bintrail-console watch" "$out")" -)" none "console with no limit ($set)"
   is "$(gomem "$(script "exec bintrail-console pg-router" "$out")" -)" none "router with no limit ($set)"
