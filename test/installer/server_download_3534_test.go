@@ -18,8 +18,11 @@ const (
 	hsFirstTry  = "curl https://dev.mysql.com/get/Downloads/MySQL-8.4/" + hsTop + ".tar.xz"
 	hsSecondTry = "curl https://downloads.mysql.com/archives/get/p/23/file/" + hsTop + ".tar.xz"
 	hsBusyMsg   = "the history store's download service did not answer"
-	hsRerunMsg  = "Run the same command again in a few minutes; nothing needs to be undone first."
-	hsGoneMsg   = "could not download the history store (the addresses tried are in"
+	// The tries, not a time: a try that does not connect or stalls takes up
+	// to 30 or 60 seconds of its own on top of the waits.
+	hsTriedMsg = "(each of its addresses was tried 6 times)."
+	hsRerunMsg = "Run the same command again in a few minutes; nothing needs to be undone first."
+	hsGoneMsg  = "could not download the history store (the addresses tried are in"
 )
 
 // waits are the seconds of each sleep the run asked for, in order.
@@ -86,7 +89,10 @@ func TestServerInstaller_aLongOutageIsSaidAndARerunFinishes(t *testing.T) {
 	if !r.failed {
 		t.Fatalf("the install did not fail:\n%s", r.out)
 	}
-	for _, s := range []string{hsBusyMsg, hsRerunMsg, "/var/log/dbtrail-install.log"} {
+	if strings.Contains(r.out, "tried for") {
+		t.Errorf("the error promises a time:\n%s", r.out)
+	}
+	for _, s := range []string{hsBusyMsg, hsTriedMsg, hsRerunMsg, "/var/log/dbtrail-install.log"} {
 		if !strings.Contains(r.out, s) {
 			t.Errorf("the error does not say %q:\n%s", s, r.out)
 		}

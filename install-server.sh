@@ -540,7 +540,7 @@ history_store() {
     # Every address only failed in a way that passes on its own: nothing of
     # the history store is in place yet (the download is in $WORK, removed on
     # exit), so a re-run starts it over.
-    [ -n "$got" ] || [ -z "$busy" ] || die "the history store's download service did not answer (each of its addresses was tried for about 2 minutes).
+    [ -n "$got" ] || [ -z "$busy" ] || die "the history store's download service did not answer (each of its addresses was tried 6 times).
     Run the same command again in a few minutes; nothing needs to be undone first.
     The addresses tried are in $LOG."
     [ -n "$got" ] || die "could not download the history store (the addresses tried are in $LOG)."
