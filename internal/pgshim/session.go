@@ -279,14 +279,19 @@ func (s *session) handleSimpleQuery(qstr string) error {
 	// PostgreSQL.
 	s.dropUnnamed()
 	s.copyFailure = nil
-	if isEmptyQuery(qstr) {
+	if s.emptyQuery(qstr) {
 		s.be.Send(&pgproto3.EmptyQueryResponse{})
 		return s.readyFlush()
 	}
 	// A subscription statement carries the source's password: refused
 	// before anything else reads the text (subscription_3324.go).
-	if e := subscriptionRefusal(qstr); e != nil {
+	if e := s.subscriptionRefusal(qstr); e != nil {
 		s.refuseSubscription(e)
+		return s.readyFlush()
+	}
+	// A savepoint of a connection with no copy is the port's own
+	// (admin_3324.go).
+	if s.localSavepoint(qstr) {
 		return s.readyFlush()
 	}
 
@@ -594,10 +599,10 @@ func (s *session) classify(qstr string) classified {
 		switch {
 		case syntaxErr != nil:
 			return classified{kind: kindRefused, perr: syntaxErr}
-		case ok && cmd.kind == cmdShow && !cmd.all && gucs[cmd.param] == nil && s.bound != nil:
+		case ok && cmd.kind == cmdShow && !cmd.all && gucs[cmd.param] == nil && s.hasCopy():
 			// Not a parameter: the copy's own SHOW (SHOW TABLES), as before.
 			return classified{kind: kindFree}
-		case ok && cmd.kind == cmdFunc && cmd.unknownSetting() && s.bound != nil:
+		case ok && cmd.kind == cmdFunc && cmd.unknownSetting() && s.hasCopy():
 			// current_setting of a parameter this port does not take goes on,
 			// as its SHOW does: to the source for a forwarding role, and so
 			// does a prepared current_setting($1), which a Describe reads with
@@ -612,6 +617,14 @@ func (s *session) classify(qstr string) classified {
 		// tables and columns are answered here, any other is refused by
 		// name, and none reaches the copy's engine (catalog.go).
 		canon := catalogCanon(qstr)
+		if s.bound != nil && s.bound.Admin {
+			// The admin's connection opens no server: it answers the catalog
+			// statements clients send as they connect, with no row
+			// (admin_3324.go), and refuses the rest below.
+			if st, m := matchAdminCatalog(canon); st != nil {
+				return classified{kind: kindCatalog, cat: st, catArgs: m}
+			}
+		}
 		if catalogish := readsCatalog(qstr); catalogish || strings.HasPrefix(canon, "select current_setting(") {
 			if st, m := matchCatalog(canon); st != nil && s.bound != nil && s.bound.Catalog != nil {
 				return classified{kind: kindCatalog, cat: st, catArgs: m}
@@ -625,6 +638,9 @@ func (s *session) classify(qstr string) classified {
 		}
 		if s.bound != nil && s.bound.Monitor {
 			return classified{kind: kindRefused, perr: monitorRefusal}
+		}
+		if s.bound != nil && s.bound.Admin {
+			return classified{kind: kindRefused, perr: adminLoginRefusal}
 		}
 		if s.bound != nil {
 			return classified{kind: kindFree}

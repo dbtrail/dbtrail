@@ -91,6 +91,23 @@ func shellWord(name string) string {
 	return "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
 }
 
+// subscriptionRefusal is subscriptionRefusal for this connection. The admin
+// login (admin_3324.go) may run these statements once the port runs them,
+// so it is not told it lacks the privilege: it is told they cannot be run
+// yet (0A000), with the same detail and hint. Every other login gets the
+// privilege's refusal, 42501.
+func (s *session) subscriptionRefusal(qstr string) *pgproto3.ErrorResponse {
+	e := subscriptionRefusal(qstr)
+	if e != nil && s.bound != nil && s.bound.Admin {
+		e.Code, e.Message = "0A000", adminSubscriptionMessage
+	}
+	return e
+}
+
+// hasCopy says whether the connection has a copy to run statements on: one
+// bound to a server. The monitor's and the admin's connections open none.
+func (s *session) hasCopy() bool { return s.bound != nil && !s.bound.Monitor && !s.bound.Admin }
+
 // refuseSubscription sends e as a statement's error: in a transaction block
 // the block fails with it, as on PostgreSQL.
 func (s *session) refuseSubscription(e *pgproto3.ErrorResponse) {
