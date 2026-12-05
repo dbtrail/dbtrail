@@ -133,7 +133,9 @@ func mysqlTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bo
 // behind its own source with nothing said). The first stamp of a quiet source
 // can take two heartbeats at one position (parser.StreamParser's idle
 // pair), up to 2 * captureHeartbeatPeriod after capture connects, plus a
-// checkpoint: until then the warning stays.
+// checkpoint, and a sample read before it (no stamp) is kept for up to
+// captureReadEvery: until then the warning stays (84 s after server add,
+// measured on a quiet MySQL 8.4).
 func (s *Server) mysqlNothingMissing(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) bool {
 	why := s.mysqlNothingMissingWhy(ctx, b, k, tables)
 	if why != "" {

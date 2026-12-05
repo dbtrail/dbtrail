@@ -1639,8 +1639,10 @@ When capture reads a replica, caught up means caught up with that replica: a
 replica that stopped replicating, or one that leaves tables out with
 `replicate-*` filters, is behind its own source with nothing said. On a
 quiet MySQL, the first caught-up mark can take about a minute after capture
-connects (two heartbeats 30 seconds apart, plus a checkpoint), so a statement
-in that first minute still gets the warning. Three
+connects (two heartbeats 30 seconds apart, plus a checkpoint), and the router
+keeps what it read of capture's state for up to 30 seconds, so the warning
+can stay for about the first minute and a half (measured: 84 seconds after
+`server add` on a quiet MySQL 8.4). Three
 other cases say nothing, as in fast mode: a statement on a routing connection whose
 tables the router checked are unchanged on the source (`tables_unchanged`), a
 statement whose tables the port cannot tell from its text (below), and one
