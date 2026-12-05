@@ -738,6 +738,11 @@ func TestFindCapturedCreate_labels(t *testing.T) {
 		{"database named, if not exists", "CREATE TABLE", "CREATE TABLE IF NOT EXISTS mydb.orders (id int)", capturedCreate{DDL: "CREATE TABLE orders (id int)", Found: true, FromIfNotExists: true}},
 		{"database named, or replace", string(event.DDLReplaceTable), "CREATE OR REPLACE TABLE `MyDb` . `orders` (id int)", capturedCreate{DDL: "CREATE TABLE `orders` (id int)", Found: true}},
 		{"database named, it cannot rewrite", "CREATE TABLE", "CREATE TABLE mydb /* x */ .orders (id int)", capturedCreate{Unrewritable: qualifiedCreateForm}},
+		// #3545: a foreign key to the live parent would tie the copy to it.
+		{"foreign key to its own database", "CREATE TABLE", "CREATE TABLE mydb.orders (c int, FOREIGN KEY (c) REFERENCES `mydb`.`p` (id))",
+			capturedCreate{DDL: "CREATE TABLE orders (c int, FOREIGN KEY (c) REFERENCES `p` (id))", Found: true}},
+		{"foreign key to another database", "CREATE TABLE", "CREATE TABLE orders (c int, FOREIGN KEY (c) REFERENCES billing.p (id))",
+			capturedCreate{Unrewritable: crossDatabaseReferenceForm}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -766,14 +771,21 @@ func TestFindCapturedCreate_labels(t *testing.T) {
 
 	// #3545: the placeholder for a definition naming its database says why,
 	// and is all comments (any other line would run on load).
-	qualified := binlogOnlySchemaPlaceholderUnrewritable("my\ndb", "orders", qualifiedCreateForm)
-	t.Logf("rendered:\n%s", qualified)
-	if !strings.Contains(qualified, "names its database") || strings.Contains(qualified, "could drop or fill") {
-		t.Errorf("the placeholder does not say the recorded statement names its database:\n%s", qualified)
-	}
-	for _, line := range strings.Split(strings.TrimSuffix(qualified, "\n"), "\n") {
-		if !strings.HasPrefix(line, "--") {
-			t.Errorf("a line of the schema file is not a comment: %q", line)
+	for form, says := range map[string]string{
+		qualifiedCreateForm:        "names its database",
+		crossDatabaseReferenceForm: "foreign key to a table of\n-- another database",
+		notLoadableCreateForm:      "a loader cannot read as a\n-- table definition",
+	} {
+		text := binlogOnlySchemaPlaceholderUnrewritable("my\ndb", "orders", form)
+		t.Logf("rendered (%s):\n%s", form, text)
+		if !strings.Contains(text, says) || strings.Contains(text, "could drop or fill") ||
+			!strings.Contains(text, "myloader refuses it") {
+			t.Errorf("the placeholder for %q does not say why, or what to load it with:\n%s", form, text)
+		}
+		for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+			if !strings.HasPrefix(line, "--") {
+				t.Errorf("a line of the schema file is not a comment: %q", line)
+			}
 		}
 	}
 }

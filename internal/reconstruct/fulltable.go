@@ -1190,7 +1190,34 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	// user somehow reconstructs tables from baselines of different ages,
 	// the metadata file will reflect the first one and the rest will log
 	// a warning in ReconstructTable itself.
-	if len(reports) > 0 && cfg.OutputFormat == OutputFormatMydumper {
+	//
+	// Not when the folder holds a table myloader cannot read (#3545): its
+	// schema file has no CREATE TABLE, so myloader would load its rows into
+	// whatever table of that name is there, mixing the past into a live
+	// table. Without a metadata file myloader refuses the whole folder ("not
+	// a mydumper backup"); the mysql client still loads it file by file. The
+	// folder is read as it is now, tables of earlier runs included.
+	var unreadable []string
+	if cfg.OutputFormat == OutputFormatMydumper {
+		var uerr error
+		unreadable, uerr = schemaFilesMyloaderCannotRead(cfg.OutputDir)
+		switch {
+		case uerr != nil:
+			slog.Error("could not read the output folder's schema files; metadata file not written", "error", uerr)
+			errs = append(errs, fmt.Errorf("read the schema files of %s: %w", cfg.OutputDir, uerr))
+			unreadable = []string{"(unknown)"}
+		case len(unreadable) > 0:
+			slog.Warn("the folder holds a table whose schema file has no definition a loader can read, so no metadata file "+
+				"is written and myloader refuses the folder; load it with the mysql client, after creating those tables yourself",
+				"tables", strings.Join(unreadable, ", "))
+		}
+		if len(unreadable) > 0 {
+			if err := os.Remove(filepath.Join(cfg.OutputDir, "metadata")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove the metadata file an earlier run left in %s: %w", cfg.OutputDir, err))
+			}
+		}
+	}
+	if len(reports) > 0 && cfg.OutputFormat == OutputFormatMydumper && len(unreadable) == 0 {
 		// Pick the first report that actually produced output files from a
 		// real baseline (skip tables that had no baseline: an empty report,
 		// or a #766 binlog-only report — neither has baseline GTID/binlog
@@ -3554,10 +3581,20 @@ func reconstructBinlogOnly(
 		slog.Warn("could not query schema_changes for a captured CREATE TABLE; using placeholder schema file",
 			"schema", schema, "table", table, "error", err)
 	}
+	// The definition is written the way mydumper writes one (#3545), or not
+	// at all: a loader that cannot read it as a CREATE TABLE loads the rows
+	// into whatever table of that name is there.
+	if captured.Found {
+		if stmt, ok := schemaFileCreate(captured.DDL, table); ok {
+			captured.DDL = stmt
+		} else {
+			captured = capturedCreate{Unrewritable: notLoadableCreateForm}
+		}
+	}
 	createSQL, ddlFound := captured.DDL, captured.Found
 	switch {
 	case captured.FromIfNotExists:
-		createSQL = changesOnlyMarker(schema, table) + ifNotExistsHeader + createSQL
+		createSQL = changesOnlyMarker(schema, table) + ifNotExistsHeader + mydumperSchemaPreamble + createSQL
 	case ddlFound:
 		// The captured DDL is from CREATE time; it does not reflect any ALTER
 		// applied later, up to cfg.At (that class of point-in-time schema
@@ -3567,7 +3604,7 @@ func reconstructBinlogOnly(
 			"-- bintrail: CREATE TABLE captured from schema_changes at table-creation time\n" +
 			"-- (binlog-only fallback, #766). If the table was ALTERed afterwards, this may\n" +
 			"-- not match the columns in the accompanying data file(s) — verify before loading.\n" +
-			createSQL
+			mydumperSchemaPreamble + createSQL
 	case captured.Unrewritable != "":
 		slog.Warn("the newest CREATE TABLE recorded for the table could not be written as a plain CREATE TABLE without a database name; "+
 			"the schema file holds no definition",
@@ -3641,7 +3678,8 @@ func binlogOnlySchemaPlaceholder(schema, table string) string {
 			"-- it was found in schema_changes either. The rows in the accompanying data\n"+
 			"-- file(s) were recovered entirely from the binlog (binlog-only fallback, #766);\n"+
 			"-- the table structure is deliberately NOT fabricated here. Create the table\n"+
-			"-- structure yourself before loading the data file(s).\n",
+			"-- structure yourself before loading the data file(s), and load them with the mysql\n"+
+			"-- client: this folder has no metadata file, so myloader refuses it.\n",
 		schema, table)
 }
 
@@ -3662,15 +3700,30 @@ const ifNotExistsHeader = "-- bintrail: the newest CREATE TABLE recorded in sche
 func binlogOnlySchemaPlaceholderUnrewritable(schema, table, stmt string) string {
 	marker := changesOnlyMarker(schema, table)
 	schema, table = recovery.SanitizeForComment(schema), recovery.SanitizeForComment(table)
-	if stmt == qualifiedCreateForm {
+	why := ""
+	switch stmt {
+	case qualifiedCreateForm:
+		why = "-- statement recorded for it in schema_changes names its database, and that\n" +
+			"-- part of the name could not be taken out. As written it would create the\n" +
+			"-- table in that database whatever database this file is loaded into, so it is\n"
+	case crossDatabaseReferenceForm:
+		why = "-- statement recorded for it in schema_changes has a foreign key to a table of\n" +
+			"-- another database (or one whose name could not be read). Loaded anywhere, it\n" +
+			"-- would tie the new table to that live table, which could then not delete or\n" +
+			"-- change a referenced row while the new table exists, so it is\n"
+	case notLoadableCreateForm:
+		why = "-- statement recorded for it in schema_changes is one a loader cannot read as a\n" +
+			"-- table definition (CREATE TABLE ... LIKE, or ... AS SELECT with no column\n" +
+			"-- list), so it is\n"
+	}
+	if why != "" {
 		return marker + fmt.Sprintf(
 			"-- bintrail: no baseline snapshot exists for %s.%s. The newest CREATE TABLE\n"+
-				"-- statement recorded for it in schema_changes names its database, and that\n"+
-				"-- part of the name could not be taken out. As written it would create the\n"+
-				"-- table in that database whatever database this file is loaded into, so it is\n"+
+				why+
 				"-- not used here. The rows in the accompanying data file(s) were recovered\n"+
 				"-- entirely from the binlog (binlog-only fallback, #766). Create the table\n"+
-				"-- structure yourself before loading them.\n",
+				"-- structure yourself before loading them, and load them with the mysql\n"+
+				"-- client: this folder has no metadata file, so myloader refuses it.\n",
 			schema, table)
 	}
 	return marker + fmt.Sprintf(
@@ -3679,7 +3732,9 @@ func binlogOnlySchemaPlaceholderUnrewritable(schema, table, stmt string) string 
 			"-- not be rewritten as a plain CREATE TABLE, and as written it could drop or fill\n"+
 			"-- a table already on the target, so it is not used here. The rows in the\n"+
 			"-- accompanying data file(s) were recovered entirely from the binlog (binlog-only\n"+
-			"-- fallback, #766). Create the table structure yourself before loading them.\n",
+			"-- fallback, #766). Create the table structure yourself before loading them, and\n"+
+			"-- load them with the mysql client: this folder has no metadata file, so myloader\n"+
+			"-- refuses it.\n",
 		schema, table, stmt)
 }
 
@@ -3735,8 +3790,67 @@ func findCapturedCreate(ctx context.Context, db *sql.DB, schema, table string, a
 	if !ok {
 		return capturedCreate{Unrewritable: qualifiedCreateForm}, nil
 	}
+	// A foreign key to the table's own database loses the database part too:
+	// as written it would tie the copy to the live parent table, which then
+	// refuses to delete or change a referenced row while the copy exists. One
+	// to another database cannot be pointed anywhere else, so the statement
+	// is not used.
+	ddl, ok = ddltext.WithoutSameSchemaReferences(ddl, schema)
+	if !ok {
+		return capturedCreate{Unrewritable: crossDatabaseReferenceForm}, nil
+	}
 	c.DDL = ddl
 	return c, nil
+}
+
+// crossDatabaseReferenceForm is capturedCreate.Unrewritable for a recorded
+// CREATE TABLE with a foreign key to a table of another database (or one
+// whose name could not be read).
+const crossDatabaseReferenceForm = "CREATE TABLE with a foreign key to another database"
+
+// notLoadableCreateForm is capturedCreate.Unrewritable for a recorded CREATE
+// TABLE a loader cannot read as a table definition: CREATE TABLE ... LIKE,
+// CREATE TABLE ... AS SELECT with no column list, or one with a line that
+// ends in ";" inside it.
+const notLoadableCreateForm = "CREATE TABLE a loader cannot read as a table definition"
+
+// mydumperSchemaPreamble goes between the bintrail comments of a changes-only
+// schema file and its CREATE TABLE, as in a mydumper schema file. myloader
+// reads a schema file as statements that each end at a line ending in ";",
+// and takes one as the table's CREATE TABLE only when it STARTS with
+// "CREATE TABLE " (#3545): the comments have to end inside a statement of
+// their own. The foreign key checks are off for the CREATE, so a foreign key
+// to a table that is not loaded yet does not stop it, as in mydumper's file.
+const mydumperSchemaPreamble = "/*!40101 SET NAMES utf8mb4*/;\n/*!40014 SET FOREIGN_KEY_CHECKS=0*/;\n"
+
+// schemaFileCreate writes a recorded CREATE TABLE the way a mydumper schema
+// file holds one: CREATE TABLE `name` (...);\n, the name in backticks and
+// the statement ending in ";" at the end of its line. myloader reads the
+// table's name only between backticks, and with -o drops the table of that
+// name before creating it; read wrong, it loads the rows into the table that
+// is there instead (#3545). ok is false for a statement it cannot write so.
+func schemaFileCreate(ddl, table string) (string, bool) {
+	name, rest, ok := ddltext.SplitCreateTable(ddl)
+	if !ok || name != table {
+		return "", false
+	}
+	rest = strings.TrimRight(rest, " \t\r\n")
+	rest = strings.TrimRight(strings.TrimSuffix(rest, ";"), " \t\r\n")
+	// myloader needs "(" after the name (it refuses CREATE TABLE ... LIKE
+	// and an AS SELECT with no column list), and ends a statement at any
+	// line that ends in ";".
+	if !strings.HasPrefix(strings.TrimLeft(rest, " \t\r\n"), "(") ||
+		strings.Contains(rest, ";\n") || strings.Contains(rest, ";\r\n") {
+		return "", false
+	}
+	end := ";\n"
+	// A comment after the closing parenthesis would swallow a ";" on its
+	// line, so the ";" gets a line of its own there.
+	if tail := rest[strings.LastIndexByte(rest, ')')+1:]; strings.Contains(tail, "--") ||
+		strings.Contains(tail, "#") || strings.Contains(tail, "/*") {
+		end = "\n;\n"
+	}
+	return "CREATE TABLE " + recovery.QuoteName(table) + rest + end, true
 }
 
 // findCapturedCreateAsLogged is findCapturedCreate before the database part

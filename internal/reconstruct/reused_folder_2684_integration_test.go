@@ -200,7 +200,7 @@ func TestReconstruct2684_reusedFolderAndIfNotExists(t *testing.T) {
 		if !strings.Contains(string(schemaFile), "at\n-- the source it may have created nothing") {
 			t.Error("the schema file does not say the definition came from an IF NOT EXISTS")
 		}
-		if !strings.Contains(string(schemaFile), "CREATE TABLE t (id int NOT NULL, v varchar(16), PRIMARY KEY (id))") {
+		if !strings.Contains(string(schemaFile), "CREATE TABLE `t` (id int NOT NULL, v varchar(16), PRIMARY KEY (id));\n") {
 			t.Error("the schema file lost the recorded definition")
 		}
 	})

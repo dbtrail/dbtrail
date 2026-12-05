@@ -166,3 +166,28 @@ func TestChangesOnlyMarkerFile_roundTrip(t *testing.T) {
 		t.Errorf("still listed after removal: %v", listed)
 	}
 }
+
+// TestRun_changesOnlyFolderWithoutMetadataSaysSo: a reconstruct folder with a
+// table myloader cannot read has no metadata file on purpose (#3545), so that
+// myloader refuses it. The conversion must still say the folder holds a
+// changes-only table, not only that its metadata is missing.
+func TestRun_changesOnlyFolderWithoutMetadataSaysSo(t *testing.T) {
+	in := t.TempDir()
+	for name, body := range map[string]string{
+		"shop.t-schema.sql": ChangesOnlySchemaPrefix + " x\n-- no definition\n",
+		"shop.t.00000.sql":  "INSERT INTO `t` VALUES (1);\n",
+	} {
+		if err := os.WriteFile(filepath.Join(in, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := AppendChangesOnlyTable(in, "shop", "t"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Run(context.Background(), Config{InputDir: in, OutputDir: t.TempDir(), Compression: "zstd"})
+	t.Logf("rendered: %v", err)
+	if !errors.Is(err, ErrChangesOnlyTable) || !strings.Contains(err.Error(), "shop.t") ||
+		!strings.Contains(err.Error(), "no metadata file") {
+		t.Errorf("err = %v, want ErrChangesOnlyTable naming shop.t and the missing metadata file", err)
+	}
+}
