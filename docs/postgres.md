@@ -1408,6 +1408,31 @@ listener, its own workers, its own memory.
   interface, and closes with every connection when it is turned off or its
   password is replaced. Switching Engine Routing, which is the MySQL port's,
   does not disconnect anyone here.
+- **The web console's login**, when the router is given the web interface's
+  address (`--console-url`, `BINTRAIL_PG_ROUTER_CONSOLE_URL`), logs in with
+  the web console's username and password, over TLS only: the port asks for
+  that password in clear text inside the encrypted connection and checks it
+  with the web interface. Without TLS (`sslmode=disable`) it is refused with
+  `28000` before any password is asked for. Its connection opens no server
+  and, for now, runs no statement; `CREATE`, `ALTER` and `DROP SUBSCRIPTION`
+  answer `0A000` on it, and `42501` on every other connection. Three things
+  to know:
+  - **The username is no longer free for other logins.** With the address
+    set, a client that uses the web console's username with the port's
+    password is asked for the console's password instead. A web console
+    username that is already the monitor login, a server's application login
+    or `dbtrail_connect` keeps that meaning, and the router's log says the
+    web console's login cannot log in until one of them is renamed.
+  - **The username can be found out.** The port asks that one username for
+    a clear-text password and every other one for SCRAM, so whoever tries
+    names learns which one is the web console's. After 5 failed logins with
+    it in a minute, an address is refused for the rest of the minute; only
+    those failures count.
+  - **A client that forbids clear-text passwords cannot use it**: libpq's
+    `require_auth=scram-sha-256` and `channel_binding=require` refuse the
+    request on the client. `require_auth=password` (libpq 16 and later)
+    accepts it. psql, psycopg, SQLAlchemy, pgx, JDBC and node-postgres
+    connect with their defaults.
 - **PostgreSQL servers only.** A MySQL or MariaDB server is refused with an
   error that names it; its copy is read through the MySQL port.
 - **Who answers depends on what the server forwards with.** `server add` asks

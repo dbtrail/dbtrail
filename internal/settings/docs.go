@@ -853,6 +853,13 @@ var docs = map[string]Doc{
 		Example: "127.0.0.1:9092",
 		ReadBy:  "pg-router",
 	},
+	"BINTRAIL_PG_ROUTER_CONSOLE_URL": {
+		Group:   "pgrouter",
+		Text:    "Address of the web interface (bintrail-console watch), such as http://127.0.0.1:8090. Given it, the web console's login may log in to the PostgreSQL port, over TLS only; the router checks that password with the web interface. Its connection opens no server, and its username is no longer free on the port: a client that uses it is asked for the console's password. Give an address on the same machine, on a private network, or https: the password travels there.",
+		Default: "none: the web console's login cannot log in to the port",
+		Example: "http://127.0.0.1:8090",
+		ReadBy:  "pg-router",
+	},
 	"BINTRAIL_PG_ROUTER_STATUS_STATEMENTS": {
 		Group:   "pgrouter",
 		Text:    "When true, the PostgreSQL router keeps a row per statement shape and side in /status (values blanked, table and column names kept). Anyone who reaches the status address can then read the names of the tables and columns your clients query.",

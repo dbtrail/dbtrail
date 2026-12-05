@@ -229,7 +229,7 @@ func (s *session) handleParse(m *pgproto3.Parse) {
 	// A subscription statement carries the source's password: refused
 	// before anything else reads the text, and never kept to bind
 	// (subscription_3324.go).
-	if e := subscriptionRefusal(m.Query); e != nil {
+	if e := s.subscriptionRefusal(m.Query); e != nil {
 		s.refuseSubscription(e)
 		s.ext.skip = true
 		return
