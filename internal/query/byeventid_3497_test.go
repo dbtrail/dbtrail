@@ -96,8 +96,8 @@ func TestPartitionHeads_byID_3497(t *testing.T) {
 	if _, n := archivesMayHoldByID(unrecorded, since, 10, 0); n != 1 {
 		t.Errorf("an unrecorded archive written after the snapshot: %d, want 1", n)
 	}
-	// A writer other than one stream: every older partition is reached.
-	h.streamCaptured = false
+	// A `bintrail index` run still going: every older partition is reached.
+	h.fileIndexingUnfinished = true
 	if got := h.belowByID(since, 10); !slices.Equal(got, []string{"p0", "p1"}) {
 		t.Errorf("unproven order: belowByID = %v, want [p0 p1]", got)
 	}

@@ -139,7 +139,7 @@ type archiveHead struct {
 	// maxID is max_event_id when recorded (#3497).
 	maxID  uint64
 	hasPos bool
-	pos      BinlogPos
+	pos    BinlogPos
 	// archivedAt is when the row was written, in UTC by the index server's
 	// clock.
 	archivedAt time.Time

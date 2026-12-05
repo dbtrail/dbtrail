@@ -281,7 +281,7 @@ func TestLoadPartitionHeads_readsArchivesAfterThePartitions_2152(t *testing.T) {
 		t.Fatal(merr)
 	}
 	want := []archiveHead{
-		{name: "p_2026030102", lower: min, recorded: true, hasPos: true, pos: BinlogPos{File: "binlog.000003", Pos: 900}, archivedAt: now.Add(-10 * time.Minute)},
+		{name: "p_2026030102", lower: min, recorded: true, maxID: 77, hasPos: true, pos: BinlogPos{File: "binlog.000003", Pos: 900}, archivedAt: now.Add(-10 * time.Minute)},
 		{name: "p_2026030103", lower: time.Date(2026, 3, 1, 3, 0, 0, 0, time.UTC), recorded: true, archivedAt: now.Add(-time.Hour)},
 		{name: "p_2026030104", lower: time.Date(2026, 3, 1, 4, 0, 0, 0, time.UTC), archivedAt: now.Add(-2 * time.Hour)},
 	}

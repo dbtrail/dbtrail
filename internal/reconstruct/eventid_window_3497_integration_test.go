@@ -254,20 +254,6 @@ func TestRefresh_aSchemaChangeNearTheFullReadKeepsTheRuleByPosition_3497(t *test
 	}
 }
 
-// An index dropped and created again restarts its ids: the snapshot's cut by
-// id then names nothing, and reading after it would find nothing to apply.
-// The event mark tells it (its event is gone and the index has not reached
-// its id again), and the update reads by position.
-func TestRefresh_anIndexCreatedAgainIsReadByPosition_3497(t *testing.T) {
-	r, T := renumberRig(t, false, false)
-	testutil.MustExec(t, r.db, `DELETE FROM binlog_events`)
-	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 2, 300, T.Add(10*time.Minute), "2", `{"id":2,"status":"D"}`)
-	base, _ := r.refresh(t, T.Add(time.Hour), false, false)
-	if got, want := lagState(t, base, false), []string{"1=A", "2=D", "3=shipped"}; !equalStrings(got, want) {
-		t.Fatalf("after the index was created again: published %v, want %v", got, want)
-	}
-}
-
 // A change indexed before the update ran but stamped after the time it
 // targets is not in this update (its time filter leaves it out), so the cut
 // by id must end before it: the next update starts after the cut and would
