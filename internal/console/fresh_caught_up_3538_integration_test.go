@@ -37,8 +37,8 @@ func forgetCaptureSample(r *unchangedRig) {
 	r.s.copyAges.mu.Unlock()
 }
 
-// settled runs stmt until its answer is not one still waiting on a tail.
-func settled(t *testing.T, q *SQLOnCopy, stmt string, sess sqlsandbox.Session) (sqlsandbox.Result, error) {
+// answerSettled runs stmt until its answer is not one still waiting on a tail.
+func answerSettled(t *testing.T, q *SQLOnCopy, stmt string, sess sqlsandbox.Session) (sqlsandbox.Result, error) {
 	t.Helper()
 	return runUntil(t, q, stmt, sess, func(res sqlsandbox.Result, err error) bool {
 		return err == nil && !strings.Contains(res.Note, "not ready yet")
@@ -83,10 +83,10 @@ func TestIntegrationFreshCaughtUpNothingCapturedSilent_3538(t *testing.T) {
 						q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
 						testutil.MustExec(t, r.db, "UPDATE stream_state SET caught_up_at = NULL WHERE id = 1")
 						forgetCaptureSample(r)
-						res, err := settled(t, q, stmt, sc.sess)
+						res, err := answerSettled(t, q, stmt, sc.sess)
 						checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
 						stampCaughtUp(r, 5*time.Second)
-						res, err = settled(t, q, stmt, sc.sess)
+						res, err = answerSettled(t, q, stmt, sc.sess)
 						checkSilent(t, r, q, res, err, "[[1 new]]")
 					})
 				}
@@ -141,7 +141,7 @@ func TestIntegrationFreshNothingCapturedNotKnownSaid_3538(t *testing.T) {
 			for _, sc := range sessions3215 {
 				t.Run(sc.name, func(t *testing.T) {
 					q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
-					res, err := settled(t, q, stmt, sc.sess)
+					res, err := answerSettled(t, q, stmt, sc.sess)
 					checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
 				})
 			}
