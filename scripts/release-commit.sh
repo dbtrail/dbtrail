@@ -13,9 +13,10 @@
 #
 #   - one parent;
 #   - docs/CHANGELOG.md is in the commit, modified;
-#   - deploy/helm/dbtrail/Chart.yaml may be in it, modified, when every line
-#     its diff adds or removes is its version or appVersion (the chart names
-#     the release: deploy/helm/check-version.sh, which release.yaml runs);
+#   - deploy/helm/dbtrail/Chart.yaml and deploy/helm/dbtrail-postgres/Chart.yaml
+#     may be in it, modified, when every line each diff adds or removes is
+#     its version or appVersion (each chart names the release:
+#     deploy/helm/check-version.sh, which release.yaml runs for both);
 #   - every other file is a REMOVED docs/changelog.d/<name>, not the README,
 #     and at least one is (the entries the release moved into the changelog).
 #
@@ -65,8 +66,8 @@ if [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "$parent" ]; then
   exit 1
 fi
 
-chart_yaml=deploy/helm/dbtrail/Chart.yaml
-chart=0
+charts=" deploy/helm/dbtrail/Chart.yaml deploy/helm/dbtrail-postgres/Chart.yaml "
+touched=""
 changelog=0
 removed=0
 while IFS= read -r line; do
@@ -75,8 +76,8 @@ while IFS= read -r line; do
   path="${line#* }"
   if [ "$path" = docs/CHANGELOG.md ] && [ "$status" = modified ]; then
     changelog=1
-  elif [ "$path" = "$chart_yaml" ] && [ "$status" = modified ]; then
-    chart=1
+  elif [[ "$charts" == *" $path "* ]] && [ "$status" = modified ]; then
+    touched="$touched $path"
   elif [ "$status" = removed ] && [[ "$path" =~ ^docs/changelog\.d/[^/]+$ ]] \
     && [ "$path" != docs/changelog.d/README.md ]; then
     removed=$((removed + 1))
@@ -91,9 +92,9 @@ if [ "$changelog" != 1 ] || [ "$removed" = 0 ]; then
   exit 1
 fi
 
-# Chart.yaml, when present, may only move its two version lines. GitHub
+# A Chart.yaml, when present, may only move its two version lines. GitHub
 # leaves the patch out of very large diffs: no patch is not a release commit.
-if [ "$chart" = 1 ]; then
+for chart_yaml in $touched; do
   if ! patch="$(gh api --paginate "repos/$REPO/commits/$SHA" --jq ".files[] | select(.filename == \"$chart_yaml\") | .patch // \"\"")"; then
     say "Could not read the diff of $chart_yaml in $SHA from GitHub."
     exit 2
@@ -108,7 +109,7 @@ if [ "$chart" = 1 ]; then
     say "Not a release commit: $chart_yaml changes more than its version lines: $(head -n 1 <<<"$other")"
     exit 1
   fi
-fi
+done
 
 say "Release commit: $SHA modifies docs/CHANGELOG.md and removes $removed docs/changelog.d entries; its parent is $parent."
 exit 0

@@ -1,0 +1,23 @@
+DBTrail {{ .Values.image.tag | default .Chart.AppVersion }} is starting. Wait for it:
+
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ .Release.Name }}
+
+Add your PostgreSQL (asks for the dbtrail role's password), and take the first copy:
+
+  kubectl -n {{ .Release.Namespace }} exec -it {{ .Release.Name }}-0 -- dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication bintrail_pub --name <dbname>
+  kubectl -n {{ .Release.Namespace }} exec {{ .Release.Name }}-0 -- dbtrail snapshot run <dbname>
+
+Web interface: http://127.0.0.1:8090, user admin, while this runs:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8090
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.web-password}' | base64 -d
+
+PostgreSQL port, from the cluster:
+
+  psql "host={{ .Release.Name }}-postgres.{{ .Release.Namespace }}.svc.cluster.local port=5433 dbname=<dbname> user=dbtrail_connect sslmode=require"
+
+The password:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d
+
+Uninstalling leaves the volumes and the Secret{{ if not .Values.historyStore.externalDsnSecret }}: the history is in {{ .Release.Name }}-history{{ end }}.

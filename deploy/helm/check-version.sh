@@ -7,7 +7,8 @@
 # publishes anything.
 #
 # Usage: deploy/helm/check-version.sh [vX.Y.Z]
-#   CHART and CHANGELOG override the two files (for the tests).
+#   CHART and CHANGELOG override the two files: CHART for the PostgreSQL
+#   chart (deploy/helm/dbtrail-postgres/Chart.yaml), and for the tests.
 # Exit: 0 they agree; 1 they do not, or a number could not be read.
 set -euo pipefail
 
@@ -32,7 +33,7 @@ say() { echo "check-version: $*" >&2; bad=1; }
 if [ -z "$want" ]; then
   say "no release heading (## [X.Y.Z]) in $changelog"
 fi
-fix="set both to $want in deploy/helm/dbtrail/Chart.yaml, in the release commit"
+fix="set both to $want in ${chart#"$root"/}, in the release commit"
 [ "$app" = "$want" ] || say "appVersion is \"$app\", the newest release is \"$want\": $fix"
 [ "$version" = "$want" ] || say "version is \"$version\", the newest release is \"$want\": $fix"
 if [ -n "$tag" ] && [ "${tag#v}" != "$app" ]; then

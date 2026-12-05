@@ -1,0 +1,67 @@
+# The defaults of docker-compose.yml, for PostgreSQL servers.
+
+image:
+  repository: ghcr.io/dbtrail/bintrail-console
+  # Empty = the chart's appVersion.
+  tag: ""
+
+# A Secret of yours, instead of the one the chart makes, with the keys
+# index-password, web-password and port-password. Needed with a tool that
+# renders the chart without reading the cluster (helm template, Argo CD): the
+# chart would make new passwords each time. index-password: letters and digits.
+existingSecret: ""
+
+# Capture, snapshots and the web interface.
+console:
+  # More names the web interface answers to, beside its Service's
+  # (an Ingress host, for example).
+  allowedHosts: []
+  # Settings by environment variable, e.g. {BINTRAIL_CONSOLE_SQL_MEMORY: "4GB"}.
+  # A name set here replaces the chart's own value. GOMEMLIMIT, unset, is half
+  # of the memory limit below (a fifth of the 16 GB machine), at least
+  # 512 MiB; "off" is none.
+  env: {}
+  # The same, from a Secret of yours (AWS keys, for example).
+  envFromSecret: ""
+  # 0.4 of the 16 GB machine that is DBTrail's smallest (docs/capacity.md,
+  # docs/docker.md). The CPU requests keep the compose file's weights
+  # (1024 and 256).
+  resources:
+    requests: {cpu: "1", memory: 6400M}
+    limits: {memory: 6400M}
+
+# The PostgreSQL port, 5433. A container beside the console's.
+router:
+  # GOMEMLIMIT, unset, is 5/6 of the memory limit below (a quarter of the
+  # 16 GB machine), at least 512 MiB; "off" is none.
+  env: {}
+  envFromSecret: ""
+  # 0.3 of 16 GB.
+  resources:
+    requests: {cpu: 250m, memory: 4800M}
+    limits: {memory: 4800M}
+
+# Saved servers, logins and the snapshots (the copy), and room for a full
+# read, which takes about the size of the source while it runs.
+state:
+  size: 50Gi
+  # Empty = the cluster's default StorageClass.
+  storageClass: ""
+
+# The history store: DBTrail's own, for nothing else.
+historyStore:
+  # A history store of your own instead: the name of a Secret whose key
+  # INDEX_DSN is user:password@tcp(host:3306)/bintrail_index. Nothing is then
+  # started for the history.
+  externalDsnSecret: ""
+  image: mysql:8.4.9
+  # The compose file's rule for a container with a memory limit: a quarter of
+  # it. Raise both together.
+  bufferPool: 1G
+  # A quarter of 16 GB.
+  resources:
+    requests: {cpu: "1", memory: 4000M}
+    limits: {memory: 4000M}
+  # How much history takes: docs/capacity.md.
+  size: 50Gi
+  storageClass: ""

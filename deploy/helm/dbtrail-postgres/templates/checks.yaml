@@ -1,0 +1,15 @@
+{{- /* Values the schema cannot refuse in words of its own. Renders nothing. */ -}}
+{{- if gt (len .Release.Name) 40 }}
+{{- fail "the release name is longer than 40 characters, too long for the names made from it" }}
+{{- end }}
+{{- range $part, $env := dict "console" .Values.console.env "router" .Values.router.env }}
+{{- if hasKey ($env | default dict) "BINTRAIL_INDEX_DSN" }}
+{{- fail (printf "%s.env: BINTRAIL_INDEX_DSN is not set here: for a history store of your own, put it in a Secret under the key INDEX_DSN and name that Secret in historyStore.externalDsnSecret" $part) }}
+{{- end }}
+{{- if hasKey ($env | default dict) "BINTRAIL_CONSOLE_TOKEN" }}
+{{- fail (printf "%s.env: BINTRAIL_CONSOLE_TOKEN is not set here: the PostgreSQL port's password is the key port-password of the Secret (existingSecret for one of yours)" $part) }}
+{{- end }}
+{{- if hasKey ($env | default dict) "DBTRAIL_MEMORY_LIMIT" }}
+{{- fail (printf "%s.env: DBTRAIL_MEMORY_LIMIT is not set here: it is the container's memory limit, read from %s.resources.limits.memory; for the Go memory limit set GOMEMLIMIT" $part $part) }}
+{{- end }}
+{{- end }}

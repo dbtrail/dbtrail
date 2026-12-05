@@ -3,7 +3,8 @@
 The chart in [`deploy/helm/dbtrail`](../deploy/helm/dbtrail) installs DBTrail
 for **MySQL and MariaDB** sources: capture, the web interface, the MySQL port
 (3309) and the history store. It runs the services of `docker-compose.yml`,
-with their defaults. PostgreSQL sources are not in the chart yet.
+with their defaults. PostgreSQL servers have a chart of their own,
+[`deploy/helm/dbtrail-postgres`](../deploy/helm/dbtrail-postgres).
 
 It starts two pods:
 
