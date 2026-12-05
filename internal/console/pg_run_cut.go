@@ -146,3 +146,13 @@ func (k *tailKeeper) pgSameFloorStands(e *tailEntry, t views.BaselineTable, to t
 	}
 	return src.KeepsChainOver(e.table, t)
 }
+
+// pgSameFile says whether a and b name one file: the same device, inode,
+// size and modification time (baseFileID). A snapshot update links a table
+// it carries forward into its new folder, so the file under the new name is
+// the file under the old one. A name that is not a regular file, or cannot be
+// read, is no file.
+func pgSameFile(a, b string) bool {
+	id := baseFileID(a)
+	return id != "" && id == baseFileID(b)
+}
