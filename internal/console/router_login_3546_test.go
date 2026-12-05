@@ -2,6 +2,7 @@ package console
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -26,36 +27,12 @@ func TestRouterClientKey(t *testing.T) {
 		{"bintrail", "", false},
 		{"", "", false},
 		{" 10.0.0.5", "", false},
+		{"fe80::1%eth0", "fe80::1", true},
+		{"fe80::1%", "fe80::1", true},
 	} {
 		got, ok := routerClientKey(tc.in)
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("routerClientKey(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
-		}
-	}
-}
-
-// The proof is given only for the address the LocalAccess file names.
-func TestSameConsoleAddr(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		same bool
-	}{
-		{"http://127.0.0.1:8090", "http://127.0.0.1:8090", true},
-		{"http://127.0.0.1:8090", "http://127.0.0.1:8090/", true},
-		{"http://127.0.0.1:8090", "http://localhost:8090", true},
-		{"http://127.0.0.1:8090", "http://LOCALHOST.:8090", true},
-		{"http://[::1]:8090", "http://127.0.0.1:8090", true},
-		{"http://127.0.0.1:8090", "http://127.0.0.1:8091", false},
-		{"http://127.0.0.1:8090", "https://127.0.0.1:8090", false},
-		{"http://127.0.0.1:8090", "http://10.0.0.5:8090", false},
-		{"http://127.0.0.1:8090", "http://localhost.evil.com:8090", false},
-		{"https://10.0.0.5:8443", "https://10.0.0.5:8443", true},
-		{"https://10.0.0.5:8443", "https://console.example:8443", false},
-		{"http://127.0.0.1", "http://127.0.0.1", false},
-		{"", "http://127.0.0.1:8090", false},
-	} {
-		if got := sameConsoleAddr(tc.a, tc.b); got != tc.same {
-			t.Errorf("sameConsoleAddr(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.same)
 		}
 	}
 }
@@ -90,7 +67,7 @@ func TestLoginCountsTheClientARouterNames(t *testing.T) {
 		srv.Handler().ServeHTTP(rec, req)
 		return rec.Code
 	}
-	tok := srv.localToken
+	tok := RouterProofFor(srv.localToken)
 	for minute := range 4 {
 		for i := range ipShortMax {
 			if code := login("203.0.113.66", tok, "Wr0ng"); code != 401 {
@@ -130,36 +107,6 @@ func TestLoginCountsTheClientARouterNames(t *testing.T) {
 	}
 }
 
-// The global gate exempts the peer on this machine, as before: logins a
-// router passes on, from many clients together, do not shut the web
-// interface to the next client the router names.
-func TestLoginFromARouterSkipsTheGlobalGate(t *testing.T) {
-	p := writeFastAuthFile(t, "admin", "right-Pass-1")
-	srv, err := New(Config{Listen: "127.0.0.1:8090", Token: "secret", AuthPath: p, LocalAccessPath: filepath.Join(filepath.Dir(p), LocalAccessFileName)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	login := func(client, password string) int {
-		t.Helper()
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "http://127.0.0.1:8090/api/auth/login", strings.NewReader(`{"username":"admin","password":"`+password+`"}`))
-		req.RemoteAddr = "127.0.0.1:40000"
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(RouterClientHeader, client)
-		req.Header.Set(RouterProofHeader, srv.localToken)
-		srv.Handler().ServeHTTP(rec, req)
-		return rec.Code
-	}
-	for i := range globalMax + 2 {
-		if code := login(fmt.Sprintf("198.51.100.%d", i+1), "Wr0ng"); code != 401 {
-			t.Fatalf("failure %d: %d, want 401", i, code)
-		}
-	}
-	if code := login("203.0.113.9", "right-Pass-1"); code != 200 {
-		t.Errorf("a new client past the global count: %d, want 200", code)
-	}
-}
-
 // Without a LocalAccess file the console has no token: any name is ignored.
 func TestLoginIgnoresANameWithNoLocalAccess(t *testing.T) {
 	srv, _ := newPasswordServer(t, "secret", "admin", "right-Pass-1")
@@ -179,5 +126,89 @@ func TestLoginIgnoresANameWithNoLocalAccess(t *testing.T) {
 	}
 	if rec := postJSON(t, srv, "/api/auth/login", "", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 429 {
 		t.Errorf("the named failures were not counted by the peer: %d, want 429", rec.Code)
+	}
+}
+
+// routerLogin posts a login to srv from peer, naming client with proof when
+// client or proof is set.
+func routerLogin(t *testing.T, srv *Server, peer, client, proof, password string) int {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://127.0.0.1:8090/api/auth/login", strings.NewReader(`{"username":"admin","password":"`+password+`"}`))
+	req.RemoteAddr = peer + ":40000"
+	req.Header.Set("Content-Type", "application/json")
+	if client != "" || proof != "" {
+		req.Header.Set(RouterClientHeader, client)
+		req.Header.Set(RouterProofHeader, proof)
+	}
+	srv.Handler().ServeHTTP(rec, req)
+	return rec.Code
+}
+
+func routerServer(t *testing.T) *Server {
+	t.Helper()
+	p := writeFastAuthFile(t, "admin", "right-Pass-1")
+	srv, err := New(Config{Listen: "127.0.0.1:8090", Token: "secret", AuthPath: p, LocalAccessPath: filepath.Join(filepath.Dir(p), LocalAccessFileName)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// Clients a router names have a global gate of their own: past it the next
+// named client is refused, while remote browsers and a browser on this
+// machine are not, and their own gate is not filled by the router's guesses.
+func TestRouterLoginsHaveTheirOwnGlobalGate(t *testing.T) {
+	srv := routerServer(t)
+	proof := RouterProofFor(srv.localToken)
+	for i := range globalMax {
+		if code := routerLogin(t, srv, "127.0.0.1", fmt.Sprintf("198.51.100.%d", i+1), proof, "Wr0ng"); code != 401 {
+			t.Fatalf("failure %d: %d, want 401", i, code)
+		}
+	}
+	if code := routerLogin(t, srv, "127.0.0.1", "203.0.113.9", proof, "right-Pass-1"); code != 429 {
+		t.Errorf("a new named client past the routers' global count: %d, want 429", code)
+	}
+	if code := routerLogin(t, srv, "192.0.2.50", "", "", "right-Pass-1"); code != 200 {
+		t.Errorf("a remote browser after the router's guesses: %d, want 200", code)
+	}
+	if code := routerLogin(t, srv, "127.0.0.1", "", "", "right-Pass-1"); code != 200 {
+		t.Errorf("a browser on this machine after the router's guesses: %d, want 200", code)
+	}
+}
+
+// With the per-address map full, a flood of named clients is still counted
+// in the routers' global window.
+func TestRouterGlobalCountsWhenTheMapIsFull(t *testing.T) {
+	l := newLoginLimiter()
+	for i := range maxTrackedIPs {
+		l.Fail(fmt.Sprintf("10.%d.%d.1", i/256, i%256))
+	}
+	for i := range globalMax {
+		l.fail(fmt.Sprintf("172.16.%d.1", i), sourceRouter)
+	}
+	if ok, _ := l.allow("172.31.0.1", sourceRouter); ok {
+		t.Error("a full map let the routers' flood go uncounted")
+	}
+}
+
+// The raw LocalAccess token is not the proof, and headers without a valid
+// proof are logged at most once a minute.
+func TestRouterProof_rawTokenRefusedAndWarnedOnce(t *testing.T) {
+	var logs strings.Builder
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	srv := routerServer(t)
+	for range ipShortMax {
+		if code := routerLogin(t, srv, "127.0.0.1", "198.51.100.7", srv.localToken, "Wr0ng"); code != 401 {
+			t.Fatalf("raw token: %d", code)
+		}
+	}
+	if code := routerLogin(t, srv, "127.0.0.1", "", "", "right-Pass-1"); code != 429 {
+		t.Errorf("the raw token counted as a proof: the peer was not charged (%d, want 429)", code)
+	}
+	if n := strings.Count(logs.String(), "without a valid router proof"); n != 1 {
+		t.Errorf("the bad proof was logged %d times, want once:\n%s", n, logs.String())
 	}
 }

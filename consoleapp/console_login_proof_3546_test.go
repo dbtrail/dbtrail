@@ -36,6 +36,7 @@ func TestConsoleLoginKey(t *testing.T) {
 		{tcpAddr("2001:db8:1:2::1"), "2001:db8:1:2::/64"},
 		{tcpAddr("2001:db8:1:3::1"), "2001:db8:1:3::/64"},
 		{tcpAddr("::1"), "::/64"},
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0", Port: 1}, "fe80::/64"},
 		{nil, ""},
 	} {
 		if got := consoleLoginKey(tc.remote); got != tc.want {
@@ -46,7 +47,7 @@ func TestConsoleLoginKey(t *testing.T) {
 
 // proofConsole serves a real console with a password login and its
 // LocalAccess file, at an address that file names.
-func proofConsole(t *testing.T) (*console.Server, string) {
+func proofConsole(t *testing.T) (*console.Server, string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.yaml")
@@ -80,7 +81,7 @@ func proofConsole(t *testing.T) (*console.Server, string) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return srv, "http://" + hl.Addr().String()
+	return srv, "http://" + hl.Addr().String(), auth
 }
 
 // A client guessing the admin's password on the PostgreSQL port keeps
@@ -90,7 +91,7 @@ func proofConsole(t *testing.T) (*console.Server, string) {
 // guesses keep the admin out: the test can see the lockout it guards.
 func TestRouterLogin_oneClientsFailuresKeepOutOnlyThatClient(t *testing.T) {
 	logs := captureLog(t, slog.LevelDebug)
-	srv, base := proofConsole(t)
+	srv, base, _ := proofConsole(t)
 	ctx := context.Background()
 	pg := newPGAdminLogin(srv, base, nil)
 	pg.sleep = func(context.Context, time.Duration) {}
@@ -128,7 +129,7 @@ func TestRouterLogin_oneClientsFailuresKeepOutOnlyThatClient(t *testing.T) {
 	}
 
 	// The same guesses, the router not naming the client.
-	srv2, base2 := proofConsole(t)
+	srv2, base2, _ := proofConsole(t)
 	blind := newPGAdminLogin(srv2, base2, nil)
 	blind.sleep = func(context.Context, time.Duration) {}
 	blind.proofs = nil
@@ -145,41 +146,95 @@ func TestRouterLogin_oneClientsFailuresKeepOutOnlyThatClient(t *testing.T) {
 	}
 }
 
-// When the router cannot prove which client a login comes from, it says
-// why once per reason, and sends no name.
+// The proof is derived from the LocalAccess token, never the token itself;
+// with no LocalAccess file the router says why once, and sends no name.
 func TestRouterProofs_saysWhyOnce(t *testing.T) {
 	logs := captureLog(t, slog.LevelDebug)
-	srv, base := proofConsole(t)
-	for _, tc := range []struct {
-		base, why string
-	}{
-		{"http://127.0.0.1:1", "answers at another address"},
-		{base, ""},
-	} {
-		p := &routerProofs{srv: srv, base: tc.base, prefix: "PostgreSQL router:"}
-		for range 3 {
-			req := httptest.NewRequest("POST", tc.base+"/api/auth/login", nil)
-			p.set(req, "10.0.0.5")
-			named := req.Header.Get(console.RouterClientHeader) != ""
-			if named != (tc.why == "") {
-				t.Errorf("%s: named the client %v", tc.base, named)
-			}
-			if named && req.Header.Get(console.RouterProofHeader) == "" {
-				t.Errorf("%s: a name with no proof", tc.base)
-			}
-		}
-		if tc.why != "" {
-			if n := strings.Count(logs.String(), tc.why); n != 1 {
-				t.Errorf("%s: said %d times, want once:\n%s", tc.base, n, logs.String())
-			}
-		}
+	srv, base, auth := proofConsole(t)
+	acc, err := console.ReadLocalAccess(console.LocalAccessPath(auth))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &routerProofs{srv: srv, prefix: "PostgreSQL router:"}
+	req := httptest.NewRequest("POST", base+"/api/auth/login", nil)
+	p.set(req, "10.0.0.5")
+	if got := req.Header.Get(console.RouterProofHeader); got != console.RouterProofFor(acc.Token) || got == acc.Token || req.Header.Get(console.RouterClientHeader) != "10.0.0.5" {
+		t.Errorf("sent client %q proof %q; want the derived proof, never the token", req.Header.Get(console.RouterClientHeader), got)
 	}
 	// No console here at all: the file is missing.
 	lone := pgAdminConsole(t, pgAdminPassword)
-	p := &routerProofs{srv: lone, base: "http://127.0.0.1:8090", prefix: "router:"}
-	p.set(httptest.NewRequest("POST", "http://127.0.0.1:8090/api/auth/login", nil), "10.0.0.5")
-	if !strings.Contains(logs.String(), console.LocalAccessFileName) || !strings.Contains(logs.String(), "up to 15 minutes") {
-		t.Errorf("a missing LocalAccess file is not said:\n%s", logs.String())
+	q := &routerProofs{srv: lone, prefix: "router:"}
+	for range 3 {
+		r := httptest.NewRequest("POST", "http://127.0.0.1:8090/api/auth/login", nil)
+		q.set(r, "10.0.0.5")
+		if r.Header.Get(console.RouterClientHeader) != "" {
+			t.Error("a name sent with no proof")
+		}
+	}
+	if n := strings.Count(logs.String(), console.LocalAccessFileName); n != 1 || !strings.Contains(logs.String(), "up to 15 minutes") {
+		t.Errorf("a missing LocalAccess file said %d times, want once:\n%s", n, logs.String())
+	}
+}
+
+// The console's address in Docker is the service's name (http://bintrail:8090),
+// which the LocalAccess file (127.0.0.1:<port>) cannot know: the router names
+// the client all the same.
+func TestRouterLogin_byTheConsolesServiceName(t *testing.T) {
+	srv, base, _ := proofConsole(t)
+	addr := strings.TrimPrefix(base, "http://")
+	_, port, _ := net.SplitHostPort(addr)
+	dial := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}
+	pg := newPGAdminLogin(srv, "http://bintrail:"+port, dial)
+	pg.sleep = func(context.Context, time.Duration) {}
+	ctx := context.Background()
+	for range pgAdminLoginFailures {
+		_, _ = pg.login(ctx, tcpAddr("203.0.113.66"), "admin", "postgres", "Wr0ng-guess-77", func() {})
+	}
+	b, perr := pg.login(ctx, tcpAddr("198.51.100.7"), "admin", "postgres", pgAdminPassword, func() {})
+	if perr != nil {
+		t.Fatalf("the admin from another address, the console named as in Docker: %v", perr)
+	}
+	b.Close()
+}
+
+// IPv6 clients are counted by their /64 on the MySQL port too, and the PG
+// port's log holds the client's own address, not the /64.
+func TestAdminLogin_ipv6CountedBy64(t *testing.T) {
+	logs := captureLog(t, slog.LevelDebug)
+	fc := &fakeConsole{}
+	ts := httptest.NewServer(fc.handler("pw"))
+	defer ts.Close()
+	my := newAdminLoginOver(nil, ts.URL, nil)
+	for range adminLoginFailures {
+		_, _ = my.verify(tcpAddr("2001:db8:1:2::1"), "admin", "Wr0ng")
+	}
+	var me *gomysql.MyError
+	if _, err := my.verify(tcpAddr("2001:db8:1:2::99"), "admin", "pw"); !errors.As(err, &me) || !strings.Contains(me.Message, "too many failed logins") {
+		t.Errorf("another address of the same /64 on the MySQL port: %v, want the router's refusal", err)
+	}
+	if _, err := my.verify(tcpAddr("2001:db8:1:3::1"), "admin", "pw"); err != nil {
+		t.Errorf("another /64: %v", err)
+	}
+	pg := newPGAdminLogin(pgAdminConsole(t, pgAdminPassword), ts.URL, nil)
+	pg.sleep = func(context.Context, time.Duration) {}
+	_, _ = pg.login(context.Background(), tcpAddr("2001:db8:5:6::42"), "admin", "postgres", "Wr0ng", func() {})
+	if !strings.Contains(logs.String(), "remote=2001:db8:5:6::42") || strings.Contains(logs.String(), "remote=2001:db8:5:6::/64") {
+		t.Errorf("the PG port's log does not hold the client's own address:\n%s", logs.String())
+	}
+}
+
+// The router's requests to the web interface never go through a proxy from
+// the environment.
+func TestConsoleTransport_noProxy(t *testing.T) {
+	rt := consoleTransport("http://bintrail:8090", nil)
+	if h, ok := rt.(consoleHostTransport); ok {
+		rt = h.next
+	}
+	tr, ok := rt.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatalf("the router's transport %T may use a proxy", rt)
 	}
 }
 

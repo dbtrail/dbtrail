@@ -199,10 +199,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	// A login a router on this machine passes on is counted by the client it
 	// names (router_login.go), not by the router's one address.
-	ip, peer := s.loginClient(r)
+	ip, src := s.loginClient(r)
 	// Rate-limit check FIRST: a throttled attacker gets a cheap 429 before
 	// any file read or bcrypt work.
-	if ok, retry := s.loginLimiter.allow(ip, isLoopbackIP(peer)); !ok {
+	if ok, retry := s.loginLimiter.allow(ip, src); !ok {
 		secs := int(retry.Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
@@ -231,7 +231,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if backend := ext.ConsoleCredential(); backend != nil {
 		cred := backend.Verify(req.Username, req.Password)
 		if cred == nil {
-			s.loginLimiter.Fail(ip)
+			s.loginLimiter.fail(ip, src)
 			// Uniform body, and the attempted username is NEVER logged (as with
 			// the built-in path — a password often lands in the username field).
 			slog.Warn("console login failed", "remote", ip)
@@ -268,7 +268,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !verifyAndMaybeRehash(s.authPath, a, req.Username, req.Password) {
-		s.loginLimiter.Fail(ip)
+		s.loginLimiter.fail(ip, src)
 		// One uniform body for bad user and bad password, and the attempted
 		// username is NEVER logged (passwords get typed into username fields).
 		slog.Warn("console login failed", "remote", ip)

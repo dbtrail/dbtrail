@@ -126,7 +126,7 @@ func newAdminLoginOver(srv *console.Server, base string, rt http.RoundTripper) *
 		},
 		now:      time.Now,
 		failures: map[string][]time.Time{},
-		proofs:   &routerProofs{srv: srv, base: base, prefix: "router:"},
+		proofs:   &routerProofs{srv: srv, prefix: "router:"},
 	}
 	a.slow = &http.Client{Transport: transport, CheckRedirect: a.hc.CheckRedirect}
 	a.readLoss = srv.ReplicaUnacknowledgedLoss
@@ -240,10 +240,10 @@ func (a *adminLogin) reserve(host string) (done func(failed bool), delay, wait t
 
 // verify is shim.AdminAuth.Verify: the console's own login, from the router.
 func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error) {
-	host := remoteHost(remote)
+	host, key := remoteHost(remote), consoleLoginKey(remote)
 	// go-mysql's own wrong-password words, the address with its port.
 	denied := gomysql.NewDefaultError(gomysql.ER_ACCESS_DENIED_ERROR, user, fmt.Sprint(remote), "YES")
-	done, delay, wait, refused := a.reserve(host)
+	done, delay, wait, refused := a.reserve(key)
 	if refused {
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
 			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))
@@ -267,7 +267,7 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 		return nil, denied
 	}
 	req.Header.Set("Content-Type", "application/json")
-	a.proofs.set(req, host)
+	a.proofs.set(req, key)
 	resp, err := a.hc.Do(req)
 	if err != nil {
 		slog.Warn("router: the web console did not answer a login on the MySQL port", "console", a.base, "remote", host, "error", err.Error())
@@ -365,7 +365,7 @@ func routerAdminLine(consoleURL string) string {
 // while the port is off, counted and limited like a wrong admin password and
 // answered after the same time and with the same words.
 func (a *adminLogin) decoyFail(remote net.Addr, user string, denied error) error {
-	done, delay, wait, refused := a.reserve(remoteHost(remote))
+	done, delay, wait, refused := a.reserve(consoleLoginKey(remote))
 	if refused {
 		return gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
 			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))

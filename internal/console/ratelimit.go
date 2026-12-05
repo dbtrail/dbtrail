@@ -61,6 +61,12 @@ type loginLimiter struct {
 	// sustained brute force must not flood the operator's logs at the exact
 	// moment they need them readable.
 	lastLogged time.Time
+
+	// routerGlobal is the global gate of the clients routers name
+	// (sourceRouter), apart from the browsers' one.
+	routerGlobal failWindow
+	// lastRouterWarn throttles warnRouterName like lastLogged.
+	lastRouterWarn time.Time
 }
 
 func newLoginLimiter() *loginLimiter {
@@ -76,14 +82,19 @@ func newLoginLimiter() *loginLimiter {
 // a future construction path forgot it — failing closed surfaces that as
 // "logins are throttled" rather than silently disabling brute-force defense.
 func (l *loginLimiter) Allow(ip string) (bool, time.Duration) {
-	return l.allow(ip, isLoopbackIP(ip))
+	src := sourceRemote
+	if isLoopbackIP(ip) {
+		src = sourceLocal
+	}
+	return l.allow(ip, src)
 }
 
-// allow is Allow for a login counted under ip that reached the console from
-// a loopback peer or not (peerLoopback): the global gate exempts the peer on
-// this machine, which for a login a router passes on is the router, while
-// the per-address gates count the client the router named (loginClient).
-func (l *loginLimiter) allow(ip string, peerLoopback bool) (bool, time.Duration) {
+// allow is Allow for a login counted under ip, against the global gate of
+// src (loginClient): the browsers' one for a remote peer, none for a loopback
+// one, and the routers' own for a client a router named, so that guesses
+// through a router neither escape a total cap nor close the web interface to
+// remote browsers.
+func (l *loginLimiter) allow(ip string, src loginSource) (bool, time.Duration) {
 	if l == nil {
 		return false, ipShortWindow
 	}
@@ -93,12 +104,20 @@ func (l *loginLimiter) allow(ip string, peerLoopback bool) (bool, time.Duration)
 
 	// The global window caps attacker-driven bcrypt CPU, but it must never
 	// lock out the operator (the file's throttle-only invariant). A loopback
-	// peer is the operator on the same host: peerLoopback is about the real
-	// socket peer from r.RemoteAddr (never a spoofable X-Forwarded-For), so
-	// exempt it from the global gate. The per-IP gate below still applies.
-	if !peerLoopback && l.global.observe(now, globalWindow) >= globalMax {
-		l.logThrottledLocked(now, "global")
-		return false, l.global.retryAfter(now, globalWindow)
+	// peer naming no client is the operator on the same host: src comes from
+	// the real socket peer of r.RemoteAddr (never a spoofable X-Forwarded-For),
+	// so it is exempt from the global gate. The per-IP gate below still applies.
+	switch src {
+	case sourceRemote:
+		if l.global.observe(now, globalWindow) >= globalMax {
+			l.logThrottledLocked(now, "global")
+			return false, l.global.retryAfter(now, globalWindow)
+		}
+	case sourceRouter:
+		if l.routerGlobal.observe(now, globalWindow) >= globalMax {
+			l.logThrottledLocked(now, "router")
+			return false, l.routerGlobal.retryAfter(now, globalWindow)
+		}
 	}
 	w := l.perIP[ip]
 	if w == nil {
@@ -124,7 +143,11 @@ func isLoopbackIP(ip string) bool {
 }
 
 // Fail records a failed attempt from ip.
-func (l *loginLimiter) Fail(ip string) {
+func (l *loginLimiter) Fail(ip string) { l.fail(ip, sourceRemote) }
+
+// fail records a failed attempt counted under ip, in src's global window: a
+// router's guesses fill the routers' one, never the browsers'.
+func (l *loginLimiter) fail(ip string, src loginSource) {
 	if l == nil {
 		return
 	}
@@ -132,8 +155,13 @@ func (l *loginLimiter) Fail(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.global.observe(now, globalWindow)
-	l.global.count++
+	if src == sourceRouter {
+		l.routerGlobal.observe(now, globalWindow)
+		l.routerGlobal.count++
+	} else {
+		l.global.observe(now, globalWindow)
+		l.global.count++
+	}
 
 	w := l.perIP[ip]
 	if w == nil {
@@ -141,8 +169,8 @@ func (l *loginLimiter) Fail(ip string) {
 			l.pruneLocked(now)
 		}
 		if len(l.perIP) >= maxTrackedIPs {
-			// Still saturated: don't grow the map. The global window is
-			// already absorbing the flood; new IPs simply aren't tracked
+			// Still saturated: don't grow the map. The global window (the
+			// routers' one for a named client) is already absorbing the flood; new IPs simply aren't tracked
 			// individually until pressure drops.
 			return
 		}
@@ -181,4 +209,22 @@ func (l *loginLimiter) logThrottledLocked(now time.Time, scope string) {
 	}
 	l.lastLogged = now
 	slog.Warn("console login throttled", "scope", scope)
+}
+
+// warnRouterName logs msg about a request from peer at most once a window:
+// headers anyone can send must not flood the log before any limit applies.
+func (l *loginLimiter) warnRouterName(msg, peer string) {
+	if l == nil {
+		return
+	}
+	now := l.now()
+	l.mu.Lock()
+	say := now.Sub(l.lastRouterWarn) >= globalWindow
+	if say {
+		l.lastRouterWarn = now
+	}
+	l.mu.Unlock()
+	if say {
+		slog.Warn(msg+" (said once a minute)", "remote", peer)
+	}
 }

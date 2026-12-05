@@ -1443,10 +1443,13 @@ listener, its own workers, its own memory.
     it in a minute, an address (an IPv6 one by its /64) is refused for the
     rest of the minute. The web interface counts the same failures by the
     same address, never by the router's: the router names the client to it
-    with the token of the `console-cli.json` file beside the console's login
-    file, so one client guessing keeps out that client only. A router that
-    cannot read that file says so in its log, and then the web interface
-    counts the failures of every client together.
+    with a proof derived from the token of the `console-cli.json` file
+    beside the console's login file (in the Docker compose file the routers
+    read it from the shared state volume), so one client guessing keeps out
+    that client only. Failed logins through routers have a total limit of
+    their own (30 a minute), apart from the browsers'. A router that cannot
+    read that file says so in its log, and then the web interface counts the
+    failures of every client together.
   - **Each admin connection holds one web interface session**, closed with
     the connection. The web interface keeps 16 sessions at most and ends the
     oldest past that, a browser's included: a tool that opens many admin

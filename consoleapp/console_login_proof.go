@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/dbtrail/dbtrail/internal/console"
@@ -15,16 +16,20 @@ import (
 // console sees every such login come from the router's one address. Without
 // more, one client guessing passwords would make the console throttle that
 // address, and with it the real admin and a browser on this machine. So the
-// router names the client (console.RouterClientHeader) and proves it is the
-// router on this machine with the token of the console's LocalAccess file
-// (console.RouterProof). When it cannot, the login still goes through and
-// the log says, once per reason, that failures are counted together.
+// router names the client (console.RouterClientHeader) with a proof derived
+// from the token of the console's LocalAccess file (console.RouterProof),
+// which only an account that can read the console's folder has. When it
+// cannot, the login still goes through and the log says, once per reason,
+// that failures are counted together.
 
 // consoleLoginKey is the address a client's admin logins are counted under:
 // an IPv4 address (also written as IPv6) as itself, an IPv6 address by its
-// /64, which one client usually holds whole.
+// /64, which one client usually holds whole, its zone (%eth0) dropped.
 func consoleLoginKey(remote net.Addr) string {
 	host := remoteHost(remote)
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return host
@@ -40,7 +45,6 @@ func consoleLoginKey(remote net.Addr) string {
 // on. One per port.
 type routerProofs struct {
 	srv    *console.Server
-	base   string
 	prefix string // the log's "router:" or "PostgreSQL router:"
 
 	mu     sync.Mutex
@@ -53,18 +57,18 @@ func (p *routerProofs) set(req *http.Request, client string) {
 	if p == nil || p.srv == nil || client == "" {
 		return
 	}
-	token, err := p.srv.RouterProof(p.base)
+	proof, err := p.srv.RouterProof()
 	if err == nil {
 		p.mu.Lock()
 		p.warned = ""
 		p.mu.Unlock()
 		req.Header.Set(console.RouterClientHeader, client)
-		req.Header.Set(console.RouterProofHeader, token)
+		req.Header.Set(console.RouterProofHeader, proof)
 		return
 	}
 	why := err.Error()
 	if errors.Is(err, fs.ErrNotExist) {
-		why = "the web interface on this machine has not written " + console.LocalAccessFileName + " beside its login file (it is not running here, or it keeps its files elsewhere)"
+		why = "the web interface has not written " + console.LocalAccessFileName + " beside its login file where this router reads it (it is not running, or the router does not share its folder)"
 	}
 	p.mu.Lock()
 	said := p.warned == why

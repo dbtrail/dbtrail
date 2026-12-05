@@ -1,13 +1,12 @@
 package console
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
-	"errors"
-	"fmt"
-	"log/slog"
+	"encoding/hex"
 	"net"
 	"net/http"
-	neturl "net/url"
 	"strings"
 )
 
@@ -16,43 +15,78 @@ import (
 // /api/auth/login) the password a client sent, so every such login reaches
 // the console from the router's one address: counted there, the failures of
 // any client would throttle every other one, the real admin and a browser on
-// the same machine included. A router on this machine therefore names the
-// client a login comes from, and proves it is that router with the token of
-// this run's LocalAccess file (console-cli.json), which only an account that
-// can read the console's folder has. A name without that proof is ignored:
-// the login is counted by the address it comes from, as any other.
+// the same machine included. A router that can read the console's folder
+// therefore names the client a login comes from, with a proof derived from
+// the token of this run's LocalAccess file (console-cli.json), which only an
+// account that can read that folder has. A name without that proof is
+// ignored: the login is counted by the address it comes from, as any other.
+//
+// The proof is not the token: the token is full access to /api, while the
+// proof only lets its holder name the client of a login. The router sends it
+// to the web interface address it was given, the one it already sends the
+// client's password to (in Docker that is the service's name, which the
+// LocalAccess file cannot know), so a wrong address loses no more than the
+// password it would get anyway.
 const (
 	// RouterClientHeader names the client address (or IPv6 /64) a login
 	// passed on by a router comes from.
 	RouterClientHeader = "X-Dbtrail-Router-Client"
-	// RouterProofHeader carries the LocalAccess token beside it.
+	// RouterProofHeader carries RouterProofFor(token) beside it.
 	RouterProofHeader = "X-Dbtrail-Router-Proof"
 )
 
-// loginClient is the address a login is counted under (client) and the
-// connection's own peer (peer). client is the router's named client only
-// with a valid proof.
-func (s *Server) loginClient(r *http.Request) (client, peer string) {
-	peer = clientIP(r)
+// loginSource is which global gate a login is counted against.
+type loginSource int
+
+const (
+	// sourceRemote: a peer that is not this machine (a browser, a script).
+	sourceRemote loginSource = iota
+	// sourceLocal: a loopback peer naming no client (a browser on this
+	// machine): no global gate, as before.
+	sourceLocal
+	// sourceRouter: a client a router named, with a valid proof: the
+	// routers' own global gate, apart from the browsers'.
+	sourceRouter
+)
+
+// RouterProofFor is the proof a router sends for the LocalAccess token tok.
+func RouterProofFor(tok string) string {
+	m := hmac.New(sha256.New, []byte(tok))
+	m.Write([]byte("dbtrail router client v1"))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// loginClient is the address a login is counted under and the gate it is
+// counted against. A router's name counts only with a valid proof.
+func (s *Server) loginClient(r *http.Request) (string, loginSource) {
+	peer := clientIP(r)
+	src := sourceRemote
+	if isLoopbackIP(peer) {
+		src = sourceLocal
+	}
 	named, proof := r.Header.Get(RouterClientHeader), r.Header.Get(RouterProofHeader)
 	if named == "" && proof == "" {
-		return peer, peer
+		return peer, src
 	}
-	if s.localAccessPath == "" || s.localToken == "" || subtle.ConstantTimeCompare([]byte(proof), []byte(s.localToken)) != 1 {
-		slog.Warn("console login: a request named the client it passes on without a valid router proof; it is counted by its own address", "remote", peer)
-		return peer, peer
+	if s.localAccessPath == "" || s.localToken == "" ||
+		subtle.ConstantTimeCompare([]byte(proof), []byte(RouterProofFor(s.localToken))) != 1 {
+		s.loginLimiter.warnRouterName("console login: a request named the client it passes on without a valid router proof; it is counted by its own address", peer)
+		return peer, src
 	}
 	key, ok := routerClientKey(named)
 	if !ok {
-		slog.Warn("console login: a router named a client address that is not one; the login is counted by the router's address", "remote", peer)
-		return peer, peer
+		s.loginLimiter.warnRouterName("console login: a router named a client address that is not one; the login is counted by the router's address", peer)
+		return peer, src
 	}
-	return key, peer
+	return key, sourceRouter
 }
 
 // routerClientKey is the key a named client is counted under: an IP address
-// as Go writes it, or an IPv6 /64 network.
+// as Go writes it (an IPv6 zone dropped), or an IPv6 /64 network.
 func routerClientKey(v string) (string, bool) {
+	if i := strings.IndexByte(v, '%'); i >= 0 && !strings.Contains(v, "/") {
+		v = v[:i]
+	}
 	if ip := net.ParseIP(v); ip != nil {
 		return ip.String(), true
 	}
@@ -64,53 +98,14 @@ func routerClientKey(v string) (string, bool) {
 	return "", false
 }
 
-// errRouterProofElsewhere: the LocalAccess file is of a console at another
-// address than the one the router was given.
-var errRouterProofElsewhere = errors.New("the web interface on this machine answers at another address")
-
-// RouterProof is the token a router on this machine sends beside the client
-// it names (RouterProofHeader), read now from the LocalAccess file beside
-// the console's login file: a console restart makes a new one. It is given
-// only for base, the web interface's address the router uses, when it is the
-// address that file names (loopback names taken as one), so the token never
-// leaves for another host. A missing file wraps os.ErrNotExist.
-func (s *Server) RouterProof(base string) (string, error) {
-	path := LocalAccessPath(s.authPath)
-	acc, err := ReadLocalAccess(path)
+// RouterProof is the proof a router on this machine sends beside the client
+// it names (RouterProofHeader), from the LocalAccess file beside the
+// console's login file read now: a console restart makes a new token. A
+// missing file wraps os.ErrNotExist.
+func (s *Server) RouterProof() (string, error) {
+	acc, err := ReadLocalAccess(LocalAccessPath(s.authPath))
 	if err != nil {
 		return "", err
 	}
-	if !sameConsoleAddr(acc.URL, base) {
-		return "", fmt.Errorf("%s names %s and the router was given %s: %w", path, acc.URL, base, errRouterProofElsewhere)
-	}
-	return acc.Token, nil
-}
-
-// sameConsoleAddr reports whether a and b are the same web interface: the
-// same scheme and port, and the same host or two loopback names.
-func sameConsoleAddr(a, b string) bool {
-	ua, err := neturl.Parse(strings.TrimRight(a, "/"))
-	if err != nil {
-		return false
-	}
-	ub, err := neturl.Parse(strings.TrimRight(b, "/"))
-	if err != nil {
-		return false
-	}
-	if !strings.EqualFold(ua.Scheme, ub.Scheme) || ua.Port() == "" || ua.Port() != ub.Port() {
-		return false
-	}
-	ha, hb := strings.TrimSuffix(strings.ToLower(ua.Hostname()), "."), strings.TrimSuffix(strings.ToLower(ub.Hostname()), ".")
-	if ha == hb {
-		return true
-	}
-	return loopbackName(ha) && loopbackName(hb)
-}
-
-func loopbackName(h string) bool {
-	if h == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	return RouterProofFor(acc.Token), nil
 }
