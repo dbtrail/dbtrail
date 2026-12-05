@@ -183,24 +183,24 @@ func TestIntegrationMySQLNothingMissing_3538(t *testing.T) {
 	stampCaughtUp(r, 5*time.Second)
 	ctx := withTailsFor(context.Background(), bootServerID)
 	tables := []views.BaselineTable{tbl}
-	if !r.s.mysqlNothingMissing(ctx, r.b, k, tables) {
-		t.Fatal("caught up, nothing changed: want nothing missing")
+	if why := r.s.mysqlNothingMissingWhy(ctx, r.b, k, tables); why != "" {
+		t.Fatalf("caught up, nothing changed: %q, want nothing missing", why)
 	}
-	if r.s.mysqlNothingMissing(context.Background(), r.b, k, tables) {
-		t.Error("no server id: want the warning kept")
+	kept := func(name string, ctx context.Context, k *tailKeeper, tables []views.BaselineTable, want string) {
+		t.Helper()
+		why := r.s.mysqlNothingMissingWhy(ctx, r.b, k, tables)
+		t.Logf("%s: %s", name, why)
+		if !strings.Contains(why, want) || why == "" {
+			t.Errorf("%s: %q, want the warning kept, saying %q", name, why, want)
+		}
 	}
+	kept("no server id", context.Background(), k, tables, "names no server")
 	unknown := newTailKeeper(newIndexTailSource(r.s, r.b), t.TempDir(), tailBudget{Keys: 1000}, time.Minute, time.Hour)
-	if r.s.mysqlNothingMissing(ctx, r.b, unknown, tables) {
-		t.Error("which tables capture records not known: want the warning kept")
-	}
-	if r.s.mysqlNothingMissing(ctx, r.b, k, nil) {
-		t.Error("no table: want false")
-	}
+	kept("capture's tables not known", ctx, unknown, tables, "capture records is not known")
+	kept("no table", ctx, k, nil, "no table")
 	// A change indexed after the statement read the index empty, before the
 	// stamp is read: the proof's lookups find it.
 	r.change(tbl.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, time.Now().UTC().Truncate(time.Second))
 	forgetCaptureSample(r)
-	if r.s.mysqlNothingMissing(ctx, r.b, k, tables) {
-		t.Error("a change since the snapshot is in the index: want the warning kept")
-	}
+	kept("a change since the snapshot", ctx, k, tables, "changed since its snapshot")
 }

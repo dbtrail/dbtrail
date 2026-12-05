@@ -123,22 +123,40 @@ func mysqlTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bo
 // until it ages past the window: the warning comes back after about
 // caughtUpWindow + captureReadEvery.
 func (s *Server) mysqlNothingMissing(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) bool {
+	why := s.mysqlNothingMissingWhy(ctx, b, k, tables)
+	if why != "" {
+		slog.Debug("console: fresh mode keeps the nothing-captured warning", "reason", why)
+	}
+	return why == ""
+}
+
+// mysqlNothingMissingWhy is why mysqlNothingMissing is false, "" when it is
+// true.
+func (s *Server) mysqlNothingMissingWhy(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) string {
 	id, ok := tailsFor(ctx)
-	if !ok || b == nil || b.db == nil || k == nil || len(tables) == 0 {
-		return false
+	switch {
+	case !ok:
+		return "the statement names no server"
+	case b == nil || b.db == nil:
+		return "no index connection"
+	case k == nil:
+		return "no tails"
+	case len(tables) == 0:
+		return "no table"
 	}
 	src, ok := k.src.(*indexTailSource)
 	if !ok || src.capturesUnknown {
-		return false
+		return "which tables capture records is not known here"
 	}
-	now := time.Now()
 	sample, have := s.captureSampleFor(ctx, b, id)
+	// now AFTER the sample is read: a sample read just now is not after it.
+	now := time.Now()
 	wm := caughtUpWatermark(now, sample, have)
 	if wm.Through.IsZero() {
-		return false
+		return "capture is not known to be caught up now"
 	}
 	wm.Captures = src.captures
-	return s.copyUnchangedAt(ctx, b, id, tables, wm, now, caughtUpWindow, tailCaptureLoss) == ""
+	return s.copyUnchangedAt(ctx, b, id, tables, wm, now, caughtUpWindow, tailCaptureLoss)
 }
 
 // caughtUpWatermark is the capture watermark the caught-up stamp of sample
