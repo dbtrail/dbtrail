@@ -222,6 +222,12 @@ type tailEntry struct {
 	// segHigh is, for a PostgreSQL tail only, the highest position and the
 	// rows of each file of segs (pg_tail_chain.go); nil for any other.
 	segHigh map[string]pgSegment
+	// pgFile is, for a PostgreSQL tail only, the identity (baseFileID) of the
+	// file it was built over; "" for any other tail, or when it could not be
+	// read (pg_run_cut.go, pgSameFloorStands). Not moved by a prune: a newer
+	// file is another file, and a tail pruned to one is built again the next
+	// time it meets a cut at the same floor, as before.
+	pgFile string
 	// pgPruned is, for a PostgreSQL tail, how many leading files of segs are
 	// from before its last prune: no merge takes them in.
 	pgPruned int
@@ -977,7 +983,8 @@ func (k *tailKeeper) failBuild(key string, b *tailBuild, t views.BaselineTable, 
 //   - the newer cut is after the older one: one that moved back or did not
 //     move is another copy, not a later point of the same one (except, for a
 //     PostgreSQL source, the same point carried by an update from the same
-//     read of the source: pgSameFloorStands);
+//     read of the source, or the very file the tail was read over, linked
+//     into the newer snapshot: pgSameFloorStands);
 //   - the newer cut's last event id is not below the older's: the tail did
 //     not read the ids the newer window would;
 //   - the cursor has folded everything the newer cut holds (reached): an
@@ -1368,7 +1375,7 @@ func (k *tailKeeper) build(ctx context.Context, src tailSource, t views.Baseline
 	case why != "":
 		return refused(why)
 	}
-	return &tailEntry{table: t, cut: cut, from: from, base: base, tail: tail, dirty: true}, nil
+	return &tailEntry{table: t, cut: cut, from: from, base: base, tail: tail, dirty: true, pgFile: k.pgFileOf(t)}, nil
 }
 
 // view is what a statement reads of e: its newest version, written first if
