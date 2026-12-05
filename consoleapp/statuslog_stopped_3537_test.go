@@ -266,8 +266,8 @@ func TestCaptureStatusLine_throughTheRunLoop_3537(t *testing.T) {
 			map[string]float64{"e102dc38f5b61814": 2588}, map[string]float64{"e102dc38f5b61814": 982}),
 		nameOf: func(string) string { return "tpccpg" },
 		every:  time.Minute, last: map[string]captureCounts{}, now: func() time.Time { return at },
-		state:  m.captureLine,
-		log:    out.log,
+		state: m.captureLine,
+		log:   out.log,
 	}
 	c.write() // the first reading: every number is new
 

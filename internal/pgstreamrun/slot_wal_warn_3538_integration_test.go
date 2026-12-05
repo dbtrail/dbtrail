@@ -51,7 +51,9 @@ func TestStreamLoopPG_SlotWALWarning_3538(t *testing.T) {
 	extended := pgcapture.HealthSnapshot{Slot: slotAt("extended", 12*gib, 3*gib)}
 	readings := []func() (pgcapture.HealthSnapshot, error){
 		func() (pgcapture.HealthSnapshot, error) { return extended, nil },
-		func() (pgcapture.HealthSnapshot, error) { return pgcapture.HealthSnapshot{}, errors.New("connection refused") },
+		func() (pgcapture.HealthSnapshot, error) {
+			return pgcapture.HealthSnapshot{}, errors.New("connection refused")
+		},
 		func() (pgcapture.HealthSnapshot, error) { return extended, nil },
 		func() (pgcapture.HealthSnapshot, error) {
 			return pgcapture.HealthSnapshot{Slot: slotAt("reserved", gib, 40*gib)}, nil
