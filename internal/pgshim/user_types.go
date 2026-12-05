@@ -84,6 +84,9 @@ func userTypeUse(toks []rtToken, types map[string][]string) string {
 		return what + why
 	}
 	exempt := paddedExempt(toks, view)
+	// A word of PostgreSQL's syntax spelled like such a column (ORDER BY,
+	// extract(year FROM d)) is no use of it (#3390).
+	keywords := keywordsNotColumns(toks)
 	rest := append([]rtToken(nil), toks...)
 	shown, stars := false, 0
 	for i, t := range toks {
@@ -103,7 +106,7 @@ func userTypeUse(toks []rtToken, types map[string][]string) string {
 				!(toks[i+1].kind == rtWord && toks[i+1].text == "from") {
 				return "a * with something applied to it" + why
 			}
-		case t.kind == rtWord || t.kind == rtQuoted:
+		case (t.kind == rtWord || t.kind == rtQuoted) && !keywords[i]:
 			if _, marked := view[strings.ToLower(t.text)]; marked {
 				shown = true
 			}
@@ -121,7 +124,7 @@ func userTypeUse(toks []rtToken, types map[string][]string) string {
 			shown = true
 		}
 	}
-	if veto := paddedRead(rest, view, true); veto != "" {
+	if veto := paddedReadExcept(rest, view, true, keywords); veto != "" {
 		return "a column" + why + " (" + veto + ")"
 	}
 	if shown && orderedByPosition(toks) {
