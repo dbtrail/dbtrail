@@ -113,7 +113,7 @@ func TestUserTypeReasons(t *testing.T) {
 	tables := []CatalogTable{{Schema: "public", Name: "r", Columns: []CatalogColumn{
 		col("id", "INTEGER", oidInt4), col("e", "VARCHAR", enum), col("b", "BLOB", oidBytea),
 		col("o", "UINTEGER", oidOID), col("a", "VARCHAR", oidInet), col("j", "VARCHAR", oidJSONB), collated,
-		col("js", "VARCHAR", oidJSON), col("x", "VARCHAR", oidXML),
+		col("js", "VARCHAR", oidJSON), col("xm", "VARCHAR", oidXML),
 	}}}
 	for _, tc := range []struct{ stmt, reason string }{
 		{`SELECT id FROM r ORDER BY e`, "an enum in the order of its labels"},
@@ -122,7 +122,7 @@ func TestUserTypeReasons(t *testing.T) {
 		{`SELECT id FROM r WHERE a = '10.0.0.1/32'`, "a built-in type the copy holds as text"},
 		{`SELECT DISTINCT j FROM r`, "a built-in type the copy holds as text"},
 		{`SELECT id FROM r WHERE js = '{}'`, "PostgreSQL has no equality for its type"},
-		{`SELECT id FROM r ORDER BY x`, "PostgreSQL has no equality for its type"},
+		{`SELECT id FROM r ORDER BY xm`, "PostgreSQL has no equality for its type"},
 		{`SELECT id FROM r WHERE ci = 'AB'`, "collation is not deterministic"},
 		{`SELECT DISTINCT * FROM r`, "* of a table with such a column"},
 		{`SELECT x.id FROM r NATURAL JOIN r x`, "a column the copy does not compare as PostgreSQL does"},
