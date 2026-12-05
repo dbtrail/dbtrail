@@ -1446,10 +1446,13 @@ listener, its own workers, its own memory.
     with a proof derived from the token of the `console-cli.json` file
     beside the console's login file (in the Docker compose file the routers
     read it from the shared state volume), so one client guessing keeps out
-    that client only. Past 30 failed logins a minute through routers, each
-    login through a router is checked one at a time after a short wait (up
-    to 3 s), never refused,
-    and browsers do not wait. A router that cannot
+    that client only. Password checks through routers, all clients together,
+    run at most about one a second (bursts of 10), apart from the browsers'
+    limit: past that a login waits up to 3 s, then gets `too many failed
+    logins`. A client that logged in through a router in the last 24 hours
+    is not held by that limit, so during an attack the admin who logged in
+    before still gets in, and a new one may have to wait or retry for a
+    while. A router that cannot
     read that file says so in its log, and then the web interface counts the
     failures of every client together.
   - **Each admin connection holds one web interface session**, closed with

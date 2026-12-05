@@ -1,7 +1,6 @@
 package console
 
 import (
-	"context"
 	"log/slog"
 	"net"
 	"sync"
@@ -63,20 +62,18 @@ type loginLimiter struct {
 	// moment they need them readable.
 	lastLogged time.Time
 
-	// routerGlobal is the global gate of the clients routers name
-	// (sourceRouter), apart from the browsers' one.
-	routerGlobal failWindow
-	// routerStep and routerMax are routerDelay's step and cap (tests shorten
-	// them); routerLine is the one place of enterRouterLine.
-	routerStep, routerMax time.Duration
-	routerLine            chan struct{}
+	// routerBucket is the routers' token bucket (reserveRouterCheck);
+	// routerKnown the clients that logged in through a router lately.
+	routerBucket tokenBucket
+	routerKnown  map[string]time.Time
 	// routerWarned throttles warnRouterName like lastLogged, per message.
 	routerWarned map[string]time.Time
 }
 
 func newLoginLimiter() *loginLimiter {
 	return &loginLimiter{perIP: make(map[string]*ipWindows), now: time.Now,
-		routerStep: routerDelayStep, routerMax: routerMaxDelay, routerLine: make(chan struct{}, 1)}
+		routerBucket: tokenBucket{rate: routerCheckRate, burst: routerCheckBurst, maxWait: routerCheckMaxWait, tokens: routerCheckBurst},
+		routerKnown:  map[string]time.Time{}}
 }
 
 // Allow reports whether ip may attempt a login now. When denied it returns
@@ -119,8 +116,8 @@ func (l *loginLimiter) allow(ip string, src loginSource) (bool, time.Duration) {
 			l.logThrottledLocked(now, "global")
 			return false, l.global.retryAfter(now, globalWindow)
 		}
-		// The routers' gate slows, it never refuses (routerDelay): a refusal there
-		// would let anyone, from addresses of their own, keep the real admin out.
+		// A client a router names is limited by the routers' token bucket
+		// instead (reserveRouterCheck), apart from the browsers' gate.
 	}
 	w := l.perIP[ip]
 	if w == nil {
@@ -158,10 +155,9 @@ func (l *loginLimiter) fail(ip string, src loginSource) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if src == sourceRouter {
-		l.routerGlobal.observe(now, globalWindow)
-		l.routerGlobal.count++
-	} else {
+	// A router's guesses never fill the browsers' global window; the routers'
+	// token bucket bounds them (reserveRouterCheck).
+	if src != sourceRouter {
 		l.global.observe(now, globalWindow)
 		l.global.count++
 	}
@@ -235,43 +231,84 @@ func (l *loginLimiter) warnRouterName(msg, peer string) {
 	}
 }
 
-// Past the routers' global count, each login a router passes on waits this
-// much longer per failure over it, up to routerMaxDelay, before the password
-// is checked: it caps the bcrypt work guesses through routers can cause
-// without refusing anyone.
+// The routers' token bucket: password checks of clients a router names, not
+// known yet (routerKnown), at routerCheckRate a second with bursts of
+// routerCheckBurst. A check with no token waits for one up to
+// routerCheckMaxWait, longer is answered 429: guesses sent in parallel get no
+// faster than the rate, however many connections carry them.
 const (
-	routerDelayStep = 100 * time.Millisecond
-	routerMaxDelay  = 3 * time.Second
+	routerCheckRate    = 1.0
+	routerCheckBurst   = 10.0
+	routerCheckMaxWait = 3 * time.Second
+	// routerKnownMax and routerKnownFor bound the clients that skip the
+	// bucket after a good login through a router.
+	routerKnownMax = 1024
+	routerKnownFor = 24 * time.Hour
 )
 
-// routerDelay is how long a login from src waits before it is checked: zero
-// but for a client a router named while the routers' window is past its
-// count.
-func (l *loginLimiter) routerDelay(src loginSource) time.Duration {
-	if l == nil || src != sourceRouter {
-		return 0
+type tokenBucket struct {
+	rate, burst, tokens float64
+	maxWait             time.Duration
+	last                time.Time
+}
+
+// reserveRouterCheck takes a token for a password check of a client a router
+// named, reporting how long the check must wait for it. ok is false, and
+// nothing is taken, when that wait would pass the bucket's maxWait: the
+// caller answers 429, Retry-After wait. A client that logged in through a
+// router lately is not limited by the bucket (its own limits still apply).
+func (l *loginLimiter) reserveRouterCheck(key string) (wait time.Duration, ok bool) {
+	if l == nil {
+		return 0, true
 	}
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	over := l.routerGlobal.observe(now, globalWindow) - globalMax + 1
-	if over <= 0 {
-		return 0
+	if at, known := l.routerKnown[key]; known && now.Sub(at) < routerKnownFor {
+		return 0, true
 	}
-	l.logThrottledLocked(now, "router")
-	return min(time.Duration(over)*l.routerStep, l.routerMax)
+	b := &l.routerBucket
+	if !b.last.IsZero() {
+		b.tokens = min(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
+	}
+	b.last = now
+	if b.tokens >= 1 {
+		b.tokens--
+		return 0, true
+	}
+	wait = time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
+	if wait > b.maxWait {
+		l.logThrottledLocked(now, "router")
+		return wait, false
+	}
+	b.tokens--
+	return wait, true
 }
 
-// enterRouterLine waits for the one place in the routers' line: past the
-// routers' global count, logins a router passes on are checked one at a
-// time, each after its delay, so guesses sent in parallel get no faster
-// than one per delay while the real admin still gets in, in turn. It gives
-// up when ctx ends (the client left or timed out). release frees the place.
-func (l *loginLimiter) enterRouterLine(ctx context.Context) (release func(), ok bool) {
-	select {
-	case l.routerLine <- struct{}{}:
-		return func() { <-l.routerLine }, true
-	case <-ctx.Done():
-		return nil, false
+// routerLoggedIn records a good login of key through a router: for
+// routerKnownFor it skips the routers' bucket. The table keeps at most
+// routerKnownMax clients, the oldest going first.
+func (l *loginLimiter) routerLoggedIn(key string) {
+	if l == nil {
+		return
 	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.routerKnown[key]; !ok && len(l.routerKnown) >= routerKnownMax {
+		oldest, at := "", now
+		for k, t := range l.routerKnown {
+			if now.Sub(t) >= routerKnownFor {
+				delete(l.routerKnown, k)
+				continue
+			}
+			if t.Before(at) {
+				oldest, at = k, t
+			}
+		}
+		if len(l.routerKnown) >= routerKnownMax {
+			delete(l.routerKnown, oldest)
+		}
+	}
+	l.routerKnown[key] = now
 }

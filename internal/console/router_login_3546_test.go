@@ -1,7 +1,6 @@
 package console
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"net/http/httptest"
@@ -160,53 +159,6 @@ func routerServer(t *testing.T) *Server {
 	return srv
 }
 
-// Clients a router names have a global gate of their own: past it each
-// named login waits, never refused (6 addresses guessing must not keep the
-// real admin out), while remote browsers and a browser on this machine do
-// not wait, and their own gate is not filled by the router's guesses.
-func TestRouterLoginsHaveTheirOwnGlobalGate(t *testing.T) {
-	srv := routerServer(t)
-	proof := func(c string) string { return RouterProofFor(srv.localToken, c) }
-	for i := range globalMax {
-		c := fmt.Sprintf("198.51.100.%d", i+1)
-		if code := routerLogin(t, srv, "127.0.0.1", c, proof(c), "Wr0ng"); code != 401 {
-			t.Fatalf("failure %d: %d, want 401", i, code)
-		}
-	}
-	start := time.Now()
-	if code := routerLogin(t, srv, "127.0.0.1", "203.0.113.9", proof("203.0.113.9"), "right-Pass-1"); code != 200 {
-		t.Errorf("a new named client past the routers' global count: %d, want 200 (slowed, not refused)", code)
-	}
-	if waited := time.Since(start); waited < routerDelayStep {
-		t.Errorf("past the routers' global count the login waited %v, want at least %v", waited, routerDelayStep)
-	}
-	start = time.Now()
-	if code := routerLogin(t, srv, "192.0.2.50", "", "", "right-Pass-1"); code != 200 || time.Since(start) >= routerDelayStep {
-		t.Errorf("a remote browser after the router's guesses: %d after %v, want 200 at once", code, time.Since(start))
-	}
-	if code := routerLogin(t, srv, "127.0.0.1", "", "", "right-Pass-1"); code != 200 {
-		t.Errorf("a browser on this machine after the router's guesses: %d, want 200", code)
-	}
-}
-
-// With the per-address map full, a flood of named clients is still counted
-// in the routers' global window.
-func TestRouterGlobalCountsWhenTheMapIsFull(t *testing.T) {
-	l := newLoginLimiter()
-	for i := range maxTrackedIPs {
-		l.Fail(fmt.Sprintf("10.%d.%d.1", i/256, i%256))
-	}
-	for i := range globalMax {
-		l.fail(fmt.Sprintf("172.16.%d.1", i), sourceRouter)
-	}
-	if d := l.routerDelay(sourceRouter); d <= 0 {
-		t.Error("a full map let the routers' flood go uncounted")
-	}
-	if d := l.routerDelay(sourceRemote); d != 0 {
-		t.Errorf("a browser waits %v for the routers' guesses", d)
-	}
-}
-
 // A proof is bound to the client it names: the raw token, or a proof made
 // for another client, names nobody, and the login is counted by its peer.
 // Each kind of bad header is logged at most once a minute, apart.
@@ -245,18 +197,33 @@ func TestRouterProof_boundToTheClientAndWarnedOnce(t *testing.T) {
 	}
 }
 
-// Past the routers' global count, logins a router passes on are checked one
-// at a time, each after its delay: guesses sent in parallel get no faster
-// than one per delay, and the real admin, in the same line, gets in.
-func TestRouterLine_paceAndTheAdminGetsIn(t *testing.T) {
+// routerPost posts body as a login to srv from loopback, naming client.
+func routerPost(t *testing.T, srv *Server, client, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://127.0.0.1:8090/api/auth/login", strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:40000"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(RouterClientHeader, client)
+	req.Header.Set(RouterProofHeader, RouterProofFor(srv.localToken, client))
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+// setBucket gives srv's routers' bucket rate per second, burst and maxWait,
+// full.
+func setBucket(srv *Server, rate, burst float64, maxWait time.Duration) {
+	srv.loginLimiter.mu.Lock()
+	defer srv.loginLimiter.mu.Unlock()
+	srv.loginLimiter.routerBucket = tokenBucket{rate: rate, burst: burst, tokens: burst, maxWait: maxWait}
+}
+
+// Guesses through routers, sent in parallel from many clients, get no faster
+// than the routers' bucket; browsers are not slowed by them, and their own
+// global gate is not filled.
+func TestRouterBucket_paceInParallel(t *testing.T) {
 	srv := routerServer(t)
-	const step = 30 * time.Millisecond
-	srv.loginLimiter.routerStep, srv.loginLimiter.routerMax = step, step
-	proof := func(c string) string { return RouterProofFor(srv.localToken, c) }
-	for i := range globalMax {
-		c := fmt.Sprintf("198.51.100.%d", i+1)
-		routerLogin(t, srv, "127.0.0.1", c, proof(c), "Wr0ng")
-	}
+	setBucket(srv, 20, 2, 5*time.Second) // a token every 50 ms
 	const n = 8
 	var wg sync.WaitGroup
 	start := time.Now()
@@ -265,38 +232,84 @@ func TestRouterLine_paceAndTheAdminGetsIn(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			c := fmt.Sprintf("203.0.113.%d", i+1)
-			routerLogin(t, srv, "127.0.0.1", c, proof(c), "Wr0ng")
+			routerLogin(t, srv, "127.0.0.1", c, RouterProofFor(srv.localToken, c), "Wr0ng")
 		}()
 	}
-	admin := make(chan int, 1)
-	go func() { admin <- routerLogin(t, srv, "127.0.0.1", "192.0.2.77", proof("192.0.2.77"), "right-Pass-1") }()
 	wg.Wait()
-	if elapsed := time.Since(start); elapsed < (n-1)*step {
-		t.Errorf("%d guesses in parallel took %v; one at a time they take at least %v", n, elapsed, (n-1)*step)
+	if elapsed, least := time.Since(start), (n-2)*50*time.Millisecond; elapsed < least*9/10 {
+		t.Errorf("%d guesses in parallel took %v; the bucket allows them in no less than %v", n, elapsed, least)
 	}
-	if code := <-admin; code != 200 {
-		t.Errorf("the admin during the guesses: %d, want 200", code)
+	for i := range globalMax + 2 {
+		c := fmt.Sprintf("198.51.100.%d", i+1)
+		routerLogin(t, srv, "127.0.0.1", c, RouterProofFor(srv.localToken, c), "Wr0ng")
+	}
+	start = time.Now()
+	if code := routerLogin(t, srv, "192.0.2.50", "", "", "right-Pass-1"); code != 200 || time.Since(start) > 50*time.Millisecond {
+		t.Errorf("a remote browser after the router's guesses: %d after %v, want 200 at once", code, time.Since(start))
 	}
 }
 
-// A login in the routers' line leaves it when its client goes away.
-func TestRouterLine_leavesWithTheClient(t *testing.T) {
-	l := newLoginLimiter()
-	release, ok := l.enterRouterLine(context.Background())
-	if !ok {
-		t.Fatal("the empty line was not entered")
+// A body past the cap is refused before any token is taken, and one from a
+// named client that does not decode counts as a failure.
+func TestRouterBucket_bodyFirst(t *testing.T) {
+	srv := routerServer(t)
+	setBucket(srv, 0.001, 1, 10*time.Millisecond) // one token, none after
+	if rec := routerPost(t, srv, "203.0.113.5", `{"username":"admin","password":"`+strings.Repeat("x", maxLoginBody)+`"}`); rec.Code != 413 {
+		t.Fatalf("an oversized body: %d, want 413", rec.Code)
 	}
-	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	done := make(chan bool, 1)
-	go func() { _, ok := l.enterRouterLine(ctx); done <- ok }()
-	select {
-	case ok := <-done:
-		if ok {
-			t.Error("a second login entered a line of one")
+	if rec := routerPost(t, srv, "203.0.113.6", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 200 {
+		t.Errorf("the token after an oversized body: %d, want 200 (the body took none)", rec.Code)
+	}
+	for i := range ipShortMax {
+		if rec := routerPost(t, srv, "203.0.113.7", `{"username":`); rec.Code != 400 {
+			t.Fatalf("broken body %d: %d, want 400", i, rec.Code)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("a login whose client left stayed in the line")
+	}
+	if ok, _ := srv.loginLimiter.allow("203.0.113.7", sourceRouter); ok {
+		t.Error("broken bodies from a named client were not counted as failures")
+	}
+}
+
+// During an attack that empties the bucket, a client that already logged in
+// through a router gets in at once; a new one waits a bounded time or gets
+// 429 with Retry-After, never hangs.
+func TestRouterBucket_knownAdminGetsIn(t *testing.T) {
+	srv := routerServer(t)
+	if rec := routerPost(t, srv, "192.0.2.77", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 200 {
+		t.Fatalf("the admin's first login: %d", rec.Code)
+	}
+	setBucket(srv, 0.001, 1, 100*time.Millisecond)
+	routerPost(t, srv, "203.0.113.1", `{"username":"admin","password":"Wr0ng"}`) // takes the one token
+	start := time.Now()
+	if rec := routerPost(t, srv, "192.0.2.77", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 200 || time.Since(start) > 100*time.Millisecond {
+		t.Errorf("a known admin during the attack: %d after %v, want 200 at once", rec.Code, time.Since(start))
+	}
+	start = time.Now()
+	rec := routerPost(t, srv, "192.0.2.88", `{"username":"admin","password":"right-Pass-1"}`)
+	if rec.Code != 429 || rec.Header().Get("Retry-After") == "" || time.Since(start) > 2*time.Second {
+		t.Errorf("a new admin during the attack: %d (Retry-After %q) after %v, want 429 soon", rec.Code, rec.Header().Get("Retry-After"), time.Since(start))
+	}
+}
+
+// The table of known clients keeps at most routerKnownMax, the oldest going.
+func TestRouterKnown_bounded(t *testing.T) {
+	l := newLoginLimiter()
+	clock := time.Now()
+	l.now = func() time.Time { return clock }
+	const bound = 1024 // as docs/postgres.md and the pull request say
+	for i := range bound + 5 {
+		clock = clock.Add(time.Millisecond)
+		l.routerLoggedIn(fmt.Sprintf("10.%d.%d.1", i/256, i%256))
+	}
+	if n := len(l.routerKnown); n != bound {
+		t.Errorf("%d known clients, want %d", n, bound)
+	}
+	if _, ok := l.routerKnown["10.0.0.1"]; ok {
+		t.Error("the oldest known client was kept")
+	}
+	clock = clock.Add(routerKnownFor)
+	l.routerBucket = tokenBucket{rate: 0.001, burst: 0, maxWait: 0}
+	if _, ok := l.reserveRouterCheck(fmt.Sprintf("10.%d.%d.1", (bound+4)/256, (bound+4)%256)); ok {
+		t.Error("a client known more than a day ago still skips the bucket")
 	}
 }

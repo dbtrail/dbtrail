@@ -208,30 +208,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
 		return
 	}
-	// Past the routers' global count, logins a router passes on are checked
-	// one at a time, each after its delay: guesses sent in parallel get no
-	// faster than one per delay, and the real admin still gets in, in turn.
-	// The place is held until the password is checked (deferred release).
-	if s.loginLimiter.routerDelay(src) > 0 {
-		release, ok := s.loginLimiter.enterRouterLine(r.Context())
-		if !ok {
-			return // the client left, or its time ran out, while in line
-		}
-		defer release()
-		t := time.NewTimer(s.loginLimiter.routerDelay(src))
-		select {
-		case <-t.C:
-		case <-r.Context().Done():
-			t.Stop()
-			return
-		}
-	}
 
+	// The body is read (capped by requireJSONBody) before any wait: a client
+	// a router names that sends one that does not decode is a failure.
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if src == sourceRouter {
+			s.loginLimiter.fail(ip, src)
+		}
 		status := http.StatusBadRequest
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -239,6 +226,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, status, "invalid JSON body")
 		return
+	}
+	// Password checks of clients a router names, not known yet, take a token
+	// of the routers' bucket: guesses sent in parallel get no faster than its
+	// rate. With none in sight soon, 429.
+	if src == sourceRouter {
+		wait, ok := s.loginLimiter.reserveRouterCheck(ip)
+		if !ok {
+			secs := int(wait.Seconds()) + 1
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
+			return
+		}
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-t.C:
+			case <-r.Context().Done():
+				t.Stop()
+				return
+			}
+		}
 	}
 
 	// An installed credential backend (ext seam) SUPERSEDES the built-in auth
@@ -257,6 +265,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.loginLimiter.Success(ip)
+		if src == sourceRouter {
+			s.loginLimiter.routerLoggedIn(ip)
+		}
 		token, expires, err := s.sessions.IssueWithPolicy(cred.Identity, cred.Policy)
 		if err != nil {
 			slog.Error("console session issue failed", "error", err)
@@ -295,6 +306,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.loginLimiter.Success(ip)
+	if src == sourceRouter {
+		s.loginLimiter.routerLoggedIn(ip)
+	}
 	token, expires, err := s.sessions.IssueWithPolicy(a.Username, nil)
 	if err != nil {
 		slog.Error("console session issue failed", "error", err)
