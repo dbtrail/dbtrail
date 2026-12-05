@@ -1594,7 +1594,7 @@ func ReconstructTable(
 
 	// Whether this table's window is read by id instead of by binlog position
 	// (#3497, idwindow.go). A read that fails reads by position, as before.
-	idw, byID, err := idWindowFloor(ctx, db, &cfg, anchorMeta, prevDelta == nil, snapshotTime)
+	idw, byID, err := idWindowFloor(ctx, db, &cfg, anchorMeta, resumesFromFullRead(bmeta, anchorMeta), snapshotTime)
 	if err != nil {
 		slog.Warn("could not tell whether the changes after the snapshot can be read in the order they were indexed; reading them by binlog position",
 			"schema", schema, "table", table, "error", err)

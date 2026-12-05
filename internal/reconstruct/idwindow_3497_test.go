@@ -3,6 +3,8 @@ package reconstruct
 import (
 	"testing"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
+
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
@@ -127,5 +129,32 @@ func TestArchiveCuts_keepTheCutByID_3497(t *testing.T) {
 	}
 	if got["shop.a"].id != 1200 {
 		t.Errorf("table carried from its folder: %+v, want the id it was read with, 1200", got["shop.a"])
+	}
+}
+
+// The first update after a full read resumes from the read's own place, read
+// off the base or off a chain's start marker that repeats the base's footer.
+func TestResumesFromFullRead_3497(t *testing.T) {
+	dump := baseline.DumpMetadata{Producer: baseline.ProducerDump, BinlogFile: "binlog.000008", BinlogPos: 58526070,
+		EventMark: `{"id":202077,"binlog_file":"binlog.000008","end_pos":58524869}`}
+	marker := dump // a chain's start marker carries the base's footer
+	pair := dump
+	pair.BinlogFile, pair.BinlogPos, pair.CutEventID = "binlog.000011", 28489549, 207197
+	pair.EventMark = `{"id":207197,"binlog_file":"binlog.000011","end_pos":28489549}`
+	folded := dump
+	folded.Producer = baseline.ProducerReconstruct
+	for _, tc := range []struct {
+		name         string
+		base, anchor baseline.DumpMetadata
+		want         bool
+	}{
+		{"the full read itself", dump, dump, true},
+		{"a chain's start marker over it", dump, marker, true},
+		{"a pair a refresh wrote", dump, pair, false},
+		{"a base a refresh wrote", folded, folded, false},
+	} {
+		if got := resumesFromFullRead(tc.base, tc.anchor); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -180,3 +180,14 @@ func ddlNearFullRead(ctx context.Context, db *sql.DB, mark *DDLMark, readAt time
 	}
 	return false, fmt.Errorf("read the schema changes near the full read: %w", err)
 }
+
+// resumesFromFullRead reports whether the fetch resumes from the full read
+// itself: the base is a dump and the anchor is the dump's own place, whether
+// it was read off the base or off the first pair of a chain over it, which
+// carries the base's footer (a chain's start marker). Seen on a real cluster
+// (#3497): telling it by "no pair yet" missed that marker, and the first
+// update after the full read read by position.
+func resumesFromFullRead(base, anchor baseline.DumpMetadata) bool {
+	return base.Producer == baseline.ProducerDump && anchor.CutEventID == 0 &&
+		anchor.BinlogFile == base.BinlogFile && anchor.BinlogPos == base.BinlogPos && anchor.EventMark == base.EventMark
+}
