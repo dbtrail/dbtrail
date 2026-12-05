@@ -75,31 +75,13 @@ func trimmedOrderHidden(toks []rtToken, types map[string][]string, depth []int) 
 				}
 				continue
 			}
-			if isName(t) && !isOpTok(toks, j+1, ".") && trimmedName(types, strings.ToLower(t.text)) {
+			// A name before a dot spelled like the column counts too: a
+			// table so named is refused by trimmedUse anyway.
+			if isName(t) && trimmedName(types, strings.ToLower(t.text)) {
 				return fmt.Sprintf("the char(n) column %q", strings.ToLower(t.text)), star
 			}
 		}
 		return "", star
-	}
-	// alias is the name an item gives its value: after AS, or right after
-	// the value (code x); ok false when it gives none.
-	alias := func(it trimmedItem) (string, bool) {
-		if it.end-it.start < 2 {
-			return "", false
-		}
-		last, prev := toks[it.end-1], toks[it.end-2]
-		if !isName(last) {
-			return "", false
-		}
-		switch prev.kind {
-		case rtWord:
-			return last.text, prev.text == "as" || !aliasStop[prev.text]
-		case rtQuoted, rtNumber, rtString, rtTyped, rtParam:
-			return last.text, true
-		case rtOp:
-			return last.text, prev.text == ")" || prev.text == "]"
-		}
-		return "", false
 	}
 	// The keys, each [start, end), without ASC, DESC and NULLS FIRST|LAST.
 	start := order
@@ -117,7 +99,7 @@ func trimmedOrderHidden(toks []rtToken, types map[string][]string, depth []int) 
 		if n := len(key); n >= 2 && key[n-1].kind == rtWord && (key[n-1].text == "asc" || key[n-1].text == "desc") {
 			key = key[:n-1]
 		}
-		if why := trimmedOrderKey(toks, key, items, holds, alias); why != "" {
+		if why := trimmedOrderKey(toks, key, items, holds, types); why != "" {
 			return why
 		}
 		if end {
@@ -130,7 +112,7 @@ func trimmedOrderHidden(toks []rtToken, types map[string][]string, depth []int) 
 type trimmedItem struct{ start, end int }
 
 // trimmedOrderKey is trimmedOrderHidden for one key.
-func trimmedOrderKey(toks, key []rtToken, items []trimmedItem, holds func(trimmedItem) (string, bool), alias func(trimmedItem) (string, bool)) string {
+func trimmedOrderKey(toks, key []rtToken, items []trimmedItem, holds func(trimmedItem) (string, bool), types map[string][]string) string {
 	if len(key) != 1 {
 		// An expression: PostgreSQL reads a name inside one as a column,
 		// never as an item's name, and trimmedUse reads the columns.
@@ -166,22 +148,22 @@ func trimmedOrderKey(toks, key []rtToken, items []trimmedItem, holds func(trimme
 		}
 		return "a position in ORDER BY (" + k.text + ") this port cannot match to an item of the select list, beside a char(n) column" + trimmedOrderOther
 	case rtWord, rtQuoted:
+		if trimmedName(types, strings.ToLower(k.text)) {
+			// The column's own name: trimmedUse refuses it as it always did.
+			return ""
+		}
+		// The name of an item that holds the column: the one it gives it
+		// (code AS x, code x), or, with none, the one PostgreSQL gives it
+		// after a name in it (code::text is code, substr(code, 1, 2) is
+		// substr). Any name written in the item may be either, so each counts.
 		for _, it := range items {
 			what, _ := holds(it)
 			if what == "" {
 				continue
 			}
-			if a, ok := alias(it); ok {
-				if a == k.text {
-					return what + ", sorted by the name the select list gives it (" + strconv.Quote(k.text) + ")" + trimmedOrderOther
-				}
-				continue
-			}
-			// No name given: PostgreSQL names the item after a name in it
-			// (code::text is code, substr(code, 1, 2) is substr).
 			for j := it.start; j < it.end; j++ {
-				if t := toks[j]; (t.kind == rtWord || t.kind == rtQuoted) && t.text == k.text && !isOpTok(toks, j+1, ".") {
-					return what + ", sorted by the name PostgreSQL gives its item (" + strconv.Quote(k.text) + ")" + trimmedOrderOther
+				if t := toks[j]; (t.kind == rtWord || t.kind == rtQuoted) && t.text == k.text {
+					return what + ", sorted by a name of its item in the select list (" + strconv.Quote(k.text) + ")" + trimmedOrderOther
 				}
 			}
 		}
@@ -231,7 +213,7 @@ func trimmedStarClean(toks []rtToken, j int, types map[string][]string, depth []
 		if t.kind == rtOp && t.text == "*" && listStar(toks, m) {
 			return false
 		}
-		if (t.kind == rtWord || t.kind == rtQuoted) && !isOpTok(toks, m+1, ".") && trimmedName(types, strings.ToLower(t.text)) {
+		if (t.kind == rtWord || t.kind == rtQuoted) && trimmedName(types, strings.ToLower(t.text)) {
 			return false
 		}
 	}
