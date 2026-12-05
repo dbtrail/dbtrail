@@ -259,17 +259,17 @@ func TestCaptureStatusLine(t *testing.T) {
 	at := time.Unix(1060, 0)
 	before := captureCounts{recorded: 5000, errors: 1}
 	now := captureCounts{recorded: 5321, errors: 3, behind: 2.4, hasBehind: true, lastSave: 1000}
-	got := lineOf(captureStatusAttrs("shop", time.Minute, now, before, at))
+	got := lineOf(captureStatusAttrs("shop", time.Minute, now, before, at, captureLineState{}))
 	want := "level=INFO msg=status service=capture server=shop interval=1m0s changes=321 errors=2 behind_s=2 since_last_save_s=60"
 	if got != want {
 		t.Errorf("\n got %s\nwant %s", got, want)
 	}
 	// Nothing saved yet: no time since a save that never happened. A clock
 	// that reads earlier than the save is 0, not a negative number.
-	if got := lineOf(captureStatusAttrs("shop", time.Minute, captureCounts{}, captureCounts{}, at)); strings.Contains(got, "since_last_save_s") || strings.Contains(got, "behind_s") {
+	if got := lineOf(captureStatusAttrs("shop", time.Minute, captureCounts{}, captureCounts{}, at, captureLineState{})); strings.Contains(got, "since_last_save_s") || strings.Contains(got, "behind_s") {
 		t.Errorf("nothing known yet: %s", got)
 	}
-	if got := lineOf(captureStatusAttrs("shop", time.Minute, captureCounts{lastSave: 2000}, captureCounts{}, at)); !strings.Contains(got, "since_last_save_s=0") {
+	if got := lineOf(captureStatusAttrs("shop", time.Minute, captureCounts{lastSave: 2000}, captureCounts{}, at, captureLineState{})); !strings.Contains(got, "since_last_save_s=0") {
 		t.Errorf("a save in the future: %s", got)
 	}
 }
@@ -280,7 +280,7 @@ func TestCaptureStatusLogger(t *testing.T) {
 		gather: prometheus.NewRegistry(),
 		nameOf: func(id string) string { return "name-of-" + id },
 		every:  time.Minute, last: map[string]captureCounts{}, now: func() time.Time { return time.Unix(1060, 0) },
-		log: func(msg string, attrs ...any) { lines = append(lines, lineOf(attrs)) },
+		log: func(_ slog.Level, msg string, attrs ...any) { lines = append(lines, lineOf(attrs)) },
 	}
 	c.write()
 	if len(lines) != 1 || !strings.Contains(lines[0], "no server is being recorded yet") {
