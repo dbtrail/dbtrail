@@ -86,6 +86,9 @@ node --test "$HERE/route_grants.test.mjs"
 echo "==> the question before removing a server (remove_server_text_3079.test.mjs)"
 node --test "$HERE/remove_server_text_3079.test.mjs"
 
+echo "==> what Connect says of the databases it records (readable_schemas_connect.test.mjs)"
+node --test "$HERE/readable_schemas_connect.test.mjs"
+
 # Access profiles hidden unless the build shows it: no daemon either.
 echo "==> access profiles hidden in the stock build (access_profiles_hidden.test.mjs)"
 node --test "$HERE/access_profiles_hidden.test.mjs"

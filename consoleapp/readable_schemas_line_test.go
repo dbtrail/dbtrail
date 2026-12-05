@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -75,5 +76,20 @@ func TestShellWord(t *testing.T) {
 		if got := shellWord(in); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Thousands of databases: the line says 20 and a count, and the command a
+// placeholder, not 30 KB of names.
+func TestReadableSchemasLineManyDatabases(t *testing.T) {
+	many := make([]string, 3000)
+	for i := range many {
+		many[i] = fmt.Sprintf("db%04d", i)
+	}
+	got := readableSchemasLine("shop", "dbtrail", editSchemasCommand("X", "shop", many), many, many[:30])
+	t.Logf("%d bytes: %s", len(got), got)
+	if len(got) > 1200 || !strings.Contains(got, "db0019, and 2980 more. The server's page in the web interface lists them all.") ||
+		!strings.Contains(got, `"db0019", and 10 more (a comma`) || !strings.HasSuffix(got, "X shop --schemas '<its list>,<database>'") {
+		t.Errorf("got %d bytes:\n%s", len(got), got)
 	}
 }

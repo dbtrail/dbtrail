@@ -151,7 +151,7 @@ GRANT SELECT ON `shop`.* TO 'dbtrail'@'%';      -- repeat per monitored schema
 -- GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';
 ```
 
-The web interface writes this block for you: type the schemas in **Schemas** on the server's form and the SQL it shows grants `SELECT` on those, one line each. A server with **Schemas** left blank captures every schema, so it needs the global grant of the first block.
+The web interface writes this block for you: type the schemas in **Schemas** on the server's form and the SQL it shows grants `SELECT` on those, one line each. A MySQL or MariaDB added with **Schemas** left blank records the schemas its user can read: every one with the global grant of the first block, or, with a scoped grant like this one, the schemas it covers when the server is added, saved as its list (a schema created later is recorded once you name it). Revoking `SELECT` on `mysql.*` from a global grant keeps every schema: DBTrail never records the system schemas.
 
 In a `GRANT`, `_` and `%` in a schema name match any character, so `` `shop_eu` `` also covers a schema named `shopXeu`.
 

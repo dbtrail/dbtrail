@@ -3,6 +3,8 @@ package consoleapp
 import (
 	"fmt"
 	"strings"
+
+	"github.com/dbtrail/dbtrail/internal/console"
 )
 
 // readableSchemasLine says that a server added with no databases named
@@ -11,20 +13,26 @@ import (
 // command as the surface spells it, editSchemasCommand). Shared by `server
 // add` and CHANGE REPLICATION SOURCE TO on the MySQL port.
 func readableSchemasLine(server, user, edit string, schemas, unlisted []string) string {
-	s := fmt.Sprintf("%q records only the databases %s can read: %s.", server, user, strings.Join(schemas, ", "))
+	s := fmt.Sprintf("%q records only the databases %s can read: %s.", server, user, console.NamesUpTo(schemas, console.MaxNamesSaid, false))
+	if len(schemas) > console.MaxNamesSaid {
+		s += " The server's page in the web interface lists them all."
+	}
 	if len(unlisted) > 0 {
-		q := make([]string, len(unlisted))
-		for i, u := range unlisted {
-			q[i] = fmt.Sprintf("%q", u)
-		}
-		s += fmt.Sprintf(" Not recorded, though it can read them: %s (a comma, or a space at an end of a name, cannot be in a list of databases).", strings.Join(q, ", "))
+		s += fmt.Sprintf(" Not recorded, though it can read them: %s (a comma, or a space at an end of a name, cannot be in a list of databases).",
+			console.NamesUpTo(unlisted, console.MaxNamesSaid, true))
 	}
 	return s + " A database made later is recorded once you name it:  " + edit
 }
 
-// editSchemasCommand is the command that adds a database to server's list.
+// editSchemasCommand is the command that adds a database to server's list:
+// the list as it is, then the new one. A list too long to say whole is left
+// as a placeholder.
 func editSchemasCommand(prefix, server string, schemas []string) string {
-	return prefix + " " + mysqlLineUser(server) + " --schemas " + shellWord(strings.Join(schemas, ",")+",<database>")
+	list := strings.Join(schemas, ",")
+	if len(schemas) > console.MaxNamesSaid {
+		list = "<its list>"
+	}
+	return prefix + " " + mysqlLineUser(server) + " --schemas " + shellWord(list+",<database>")
 }
 
 // shellWord is w as one word for a POSIX shell: as is when it holds only

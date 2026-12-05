@@ -2,11 +2,14 @@ package readableschemas
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
@@ -29,6 +32,8 @@ func run(t *testing.T, m mockSource) (Result, error) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	// The probes run several at a time, in no set order.
+	mock.MatchExpectationsInOrder(false)
 	gr := sqlmock.NewRows([]string{"Grants"})
 	for _, g := range m.grants {
 		gr.AddRow(g)
@@ -42,7 +47,7 @@ func run(t *testing.T, m mockSource) (Result, error) {
 		}
 	}
 	if m.global != 0 {
-		answer(mock.ExpectQuery("SELECT 1 FROM `dbtrail_probe_[0-9a-f]{12}`\\.`dbtrail_readable_probe` LIMIT 0"), m.global)
+		answer(mock.ExpectQuery("SELECT 1 FROM `dbtrail_probe_[0-9a-f]{12}`\\.`dbtrail_readable_probe_[0-9a-f]{12}` LIMIT 0"), m.global)
 	}
 	if m.schemata != nil {
 		sr := sqlmock.NewRows([]string{"SCHEMA_NAME"})
@@ -55,7 +60,7 @@ func run(t *testing.T, m mockSource) (Result, error) {
 			if !asked {
 				continue
 			}
-			answer(mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM "+quote(s)+".`dbtrail_readable_probe` LIMIT 0")), n)
+			answer(mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM "+quote(s)+".`dbtrail_readable_probe_")+"[0-9a-f]{12}` LIMIT 0"), n)
 		}
 	}
 	res, err := Find(context.Background(), db)
@@ -187,6 +192,12 @@ func TestFind(t *testing.T) {
 		{"a table named like the probe that reads is readable",
 			mockSource{grants: quickStart, schemata: []string{"shop"}, probe: map[string]int{"shop": 0}},
 			Result{Schemas: []string{"shop"}}},
+		{"a broken view with the probe's name: the SELECT is there",
+			mockSource{grants: quickStart, schemata: []string{"shop"}, probe: map[string]int{"shop": 1356}},
+			Result{Schemas: []string{"shop"}}},
+		{"REVOKE SELECT ON mysql.* leaves every recorded database readable",
+			mockSource{grants: []string{"GRANT SELECT ON *.* TO `u`@`%`", "REVOKE SELECT ON `mysql`.* FROM `u`@`%`"}, global: noTable},
+			Result{All: true}},
 		{"access denied to the database is not readable",
 			mockSource{grants: quickStart, schemata: []string{"otra", "shop"}, probe: map[string]int{"otra": 1044, "shop": noTable}},
 			Result{Schemas: []string{"shop"}, Unreadable: []string{"otra"}}},
@@ -253,6 +264,11 @@ func TestRevokesSelect(t *testing.T) {
 		"REVOKE SELECT INTO ON `otra`.* FROM `u`@`%`":    false,
 		"GRANT SELECT ON *.* TO `u`@`%`":                 false,
 		"REVOKE `r`@`%` FROM `u`@`%`":                    false,
+		"REVOKE SELECT ON `mysql`.* FROM `u`@`%`":        false,
+		"REVOKE SELECT ON `SYS`.* FROM `u`@`%`":          false,
+		"REVOKE ALL PRIVILEGES ON `performance_schema`.* FROM `u`@`%`": false,
+		"REVOKE SELECT ON \"information_schema\".* FROM \"u\"@\"%\"":   false,
+		"REVOKE SELECT ON `mysqlx`.* FROM `u`@`%`":       true,
 	} {
 		if got := revokesSelect(line); got != want {
 			t.Errorf("%s: %v, want %v", line, got, want)
@@ -276,5 +292,75 @@ func TestSelectOnEverything(t *testing.T) {
 		if got := selectOnEverything(line); got != want {
 			t.Errorf("%s: %v, want %v", line, got, want)
 		}
+	}
+}
+
+// The probe's table name is new on every Find: a real table with a fixed
+// name, readable alone, would answer for its whole database.
+func TestProbeTableIsNewEachFind(t *testing.T) {
+	var tables []string
+	re := regexp.MustCompile("`(dbtrail_readable_probe_[0-9a-f]{12})`")
+	for range 2 {
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(want, got string) error {
+			if m := re.FindStringSubmatch(got); m != nil {
+				tables = append(tables, m[1])
+			}
+			return sqlmock.QueryMatcherRegexp.Match(want, got)
+		})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mock.ExpectQuery("SHOW GRANTS").WillReturnRows(sqlmock.NewRows([]string{"g"}))
+		mock.ExpectQuery("SCHEMATA").WillReturnRows(sqlmock.NewRows([]string{"s"}).AddRow("shop"))
+		mock.ExpectQuery("SELECT 1 FROM `shop`").WillReturnError(&mysql.MySQLError{Number: noTable})
+		if _, err := Find(context.Background(), db); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+	}
+	if len(tables) != 2 || tables[0] == tables[1] {
+		t.Errorf("probe tables %v: want two, each with a suffix of its own", tables)
+	}
+}
+
+// Probes run probeConns at a time: 16 databases at 200 ms each take about
+// 0.4 s, not 3.2 s. A context that ends first is an error, not a guess.
+func TestProbesRunAtOnce(t *testing.T) {
+	setup := func(delay time.Duration) (*sql.DB, func()) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mock.MatchExpectationsInOrder(false)
+		mock.ExpectQuery("SHOW GRANTS").WillReturnRows(sqlmock.NewRows([]string{"g"}))
+		rows := sqlmock.NewRows([]string{"s"})
+		for i := range 16 {
+			rows.AddRow(fmt.Sprintf("db%02d", i))
+		}
+		mock.ExpectQuery("SCHEMATA").WillReturnRows(rows)
+		for i := range 16 {
+			mock.ExpectQuery(fmt.Sprintf("SELECT 1 FROM `db%02d`", i)).WillDelayFor(delay).WillReturnError(&mysql.MySQLError{Number: noTable})
+		}
+		return db, func() { db.Close() }
+	}
+	db, done := setup(200 * time.Millisecond)
+	start := time.Now()
+	res, err := Find(context.Background(), db)
+	took := time.Since(start)
+	done()
+	if err != nil || len(res.Schemas) != 16 || res.Schemas[0] != "db00" || res.Schemas[15] != "db15" {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	if took > 1200*time.Millisecond {
+		t.Errorf("16 probes of 200 ms took %v: they ran one at a time", took)
+	}
+	t.Logf("16 probes of 200 ms: %v", took)
+
+	db, done = setup(time.Second)
+	defer done()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := Find(ctx, db); err == nil {
+		t.Error("a context that ended before the probes did answered with no error")
 	}
 }

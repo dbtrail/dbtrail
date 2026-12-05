@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -182,6 +183,10 @@ func TestCheckSourceNotAsked(t *testing.T) {
 	if srv.cm.reg.Len() != 0 || len(ctrl.started) != 0 {
 		t.Errorf("saved %d, started %d", srv.cm.reg.Len(), len(ctrl.started))
 	}
+	// Read on the Connect screen too, which has no Schemas field.
+	if !strings.Contains(c.Remediation, "Schemas in the web interface's full form (Open the full form, on the Connect screen)") {
+		t.Errorf("the fix sends nowhere the Connect screen has: %s", c.Remediation)
+	}
 
 	srv, ctrl = newFinderServer(t, readableschemas.Result{}, errors.New("dial tcp: refused"))
 	ctrl.report = &DoctorReport{Failed: 1, Checks: []DoctorCheck{{Name: "Source connection", Status: "fail"}}}
@@ -261,5 +266,30 @@ func TestSourceAccount(t *testing.T) {
 		if got := sourceAccount(dsn); got != want {
 			t.Errorf("%q: %q, want %q", dsn, got, want)
 		}
+	}
+}
+
+// Thousands of databases are said as the first MaxNamesSaid and a count.
+func TestNamesUpTo(t *testing.T) {
+	many := make([]string, 25)
+	for i := range many {
+		many[i] = "d" + strconv.Itoa(i)
+	}
+	if got := NamesUpTo(many, 20, false); !strings.HasPrefix(got, "d0, d1, ") || !strings.HasSuffix(got, "d19, and 5 more") {
+		t.Errorf("25 names: %q", got)
+	}
+	if got := NamesUpTo([]string{"a,b", "c"}, 20, true); got != `"a,b", "c"` {
+		t.Errorf("quoted: %q", got)
+	}
+	if got := NamesUpTo(many[:20], 20, false); strings.Contains(got, "more") {
+		t.Errorf("20 names: %q", got)
+	}
+	p := readablePick{asked: true, res: readableschemas.Result{Unreadable: many}}
+	detail, fix := p.refusal("'u'@'<host>'")
+	if !strings.Contains(detail, "d19, and 5 more, not SELECT") || strings.Contains(detail, "d20") {
+		t.Errorf("detail: %s", detail)
+	}
+	if strings.Contains(fix, "MySQL") {
+		t.Errorf("the fix names MySQL, and the source may be a MariaDB: %s", fix)
 	}
 }

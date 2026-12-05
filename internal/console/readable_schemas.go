@@ -86,22 +86,22 @@ func (p readablePick) refusal(user string) (detail, remediation string) {
 		return "", ""
 	case p.err != nil:
 		return "cannot tell which databases " + user + " can read: " + p.err.Error(),
-			"Name the databases to record (--schemas, or Schemas in the web interface), or fix what the error says and try again."
+			"Name the databases to record instead: " + nameThemHow + ". Or fix what the error says and try again."
 	case p.res.All || len(p.res.Schemas) > 0:
 		return "", ""
 	}
 	detail = user + " can read no database"
 	if len(p.res.Unreadable) > 0 {
-		detail += "; it has other privileges on " + strings.Join(p.res.Unreadable, ", ") + ", not SELECT on the whole database"
+		detail += "; it has other privileges on " + NamesUpTo(p.res.Unreadable, MaxNamesSaid, false) + ", not SELECT on the whole database"
 	}
 	if len(p.res.Unlisted) > 0 {
-		detail += "; it reads " + quotedNames(p.res.Unlisted) + ", a name a comma-separated list of databases cannot hold (a comma, or a space at an end)"
+		detail += "; it reads " + NamesUpTo(p.res.Unlisted, MaxNamesSaid, true) + ", a name a comma-separated list of databases cannot hold (a comma, or a space at an end)"
 	}
-	remediation = "Let it read the databases to record, on your MySQL:\n\n" +
+	remediation = "Let it read the databases to record, on the source:\n\n" +
 		"  GRANT SELECT, SHOW VIEW ON `<database>`.* TO " + user + ";\n\n" +
 		"SELECT on single tables is not enough: DBTrail records and copies whole databases."
 	if len(p.res.Unreadable) > 0 {
-		remediation += "\nTo record one it reads only in part anyway, name it: --schemas, or Schemas in the web interface."
+		remediation += "\nTo record one it reads only in part anyway, name it: " + nameThemHow + "."
 	}
 	if p.res.Role {
 		remediation += "\nGranted through a role? Make it active on login: SET DEFAULT ROLE ALL TO " + user + ";"
@@ -132,10 +132,31 @@ func sourceAccount(dsn string) string {
 	return "'" + strings.ReplaceAll(cfg.User, "'", "''") + "'@'<host>'"
 }
 
-func quotedNames(names []string) string {
-	q := make([]string, len(names))
-	for i, n := range names {
-		q[i] = fmt.Sprintf("%q", n)
+// nameThemHow is where databases are named by hand. Not "the Schemas field"
+// alone: the Connect screen, where this is often read, has none.
+const nameThemHow = "--schemas with `server add`, or Schemas in the web interface's full form (Open the full form, on the Connect screen)"
+
+// MaxNamesSaid is how many database names a sentence says before "and N
+// more": a source can hold thousands, and a line of every one is no answer.
+const MaxNamesSaid = 20
+
+// NamesUpTo says the first max names, comma-separated (quoted with quote),
+// and how many more there are.
+func NamesUpTo(names []string, max int, quote bool) string {
+	shown := names
+	if len(shown) > max {
+		shown = shown[:max]
 	}
-	return strings.Join(q, ", ")
+	q := make([]string, len(shown))
+	for i, n := range shown {
+		q[i] = n
+		if quote {
+			q[i] = fmt.Sprintf("%q", n)
+		}
+	}
+	out := strings.Join(q, ", ")
+	if more := len(names) - len(shown); more > 0 {
+		out += fmt.Sprintf(", and %d more", more)
+	}
+	return out
 }

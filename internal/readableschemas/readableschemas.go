@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -55,9 +56,16 @@ type Result struct {
 	Role bool
 }
 
-// probeTable is the table every probe reads. It is not meant to exist; if
-// it does, the read succeeds, which is the same answer.
-const probeTable = "dbtrail_readable_probe"
+// probePrefix starts the name of the table every probe of one Find reads,
+// followed by a random suffix made for that Find: a real table with a fixed
+// name, readable alone (SELECT on that table only), would answer "readable"
+// for its whole database.
+const probePrefix = "dbtrail_readable_probe_"
+
+// probeConns is how many probes run at once. Each is one round trip, so a
+// source far away with thousands of databases would take minutes one at a
+// time: at 20 ms, 1500 databases is the 30 s the console gives the question.
+const probeConns = 8
 
 // systemSchemas are never recorded nor copied (the copy's own exclusion).
 var systemSchemas = map[string]bool{"mysql": true, "sys": true, "performance_schema": true, "information_schema": true}
@@ -77,14 +85,14 @@ func errorNumber(err error) int {
 
 // readable says whether the account reads database schema. gone: the
 // database does not exist (dropped since it was listed).
-func readable(ctx context.Context, db *sql.DB, schema string) (ok, gone bool, err error) {
-	q := "SELECT 1 FROM " + quote(schema) + "." + quote(probeTable) + " LIMIT 0"
+func readable(ctx context.Context, db *sql.DB, schema, table string) (ok, gone bool, err error) {
+	q := "SELECT 1 FROM " + quote(schema) + "." + quote(table) + " LIMIT 0"
 	rows, qerr := db.QueryContext(ctx, q)
 	if qerr == nil {
 		rows.Close()
 	}
 	switch errorNumber(qerr) {
-	case 0, 1146: // read, or no such table: SELECT is there
+	case 0, 1146, 1356: // read, no such table, or a broken view of that name: SELECT is there
 		return true, false, nil
 	case 1142, 1044: // SELECT denied; access to the database denied
 		return false, false, nil
@@ -99,6 +107,7 @@ func quote(name string) string { return "`" + strings.ReplaceAll(name, "`", "``"
 // Find asks db, connected as the account, which databases it can read.
 func Find(ctx context.Context, db *sql.DB) (Result, error) {
 	var out Result
+	table := probePrefix + randomHex()
 	grants, err := showGrants(ctx, db)
 	if err != nil {
 		return Result{}, err
@@ -116,7 +125,7 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 	if global && !revoked {
 		// Asked of the server too: a database nobody has made. MySQL says
 		// 1049 (unknown database) there, MariaDB 1146 (measured).
-		ok, unknown, err := readable(ctx, db, newProbeSchema())
+		ok, unknown, err := readable(ctx, db, "dbtrail_probe_"+randomHex(), table)
 		if err != nil {
 			return Result{}, err
 		}
@@ -145,13 +154,14 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 	if err := rows.Err(); err != nil {
 		return Result{}, fmt.Errorf("cannot list the databases: %w", err)
 	}
-	for _, s := range names {
-		ok, gone, err := readable(ctx, db, s)
-		switch {
-		case err != nil:
-			return Result{}, err
-		case gone:
-		case !ok:
+	answers, err := probeAll(ctx, db, names, table)
+	if err != nil {
+		return Result{}, err
+	}
+	for i, s := range names {
+		switch a := answers[i]; {
+		case a.gone:
+		case !a.ok:
 			out.Unreadable = append(out.Unreadable, s)
 		case strings.Contains(s, ",") || strings.TrimSpace(s) != s:
 			out.Unlisted = append(out.Unlisted, s)
@@ -160,6 +170,55 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 		}
 	}
 	return out, nil
+}
+
+type probeAnswer struct{ ok, gone bool }
+
+// probeAll probes every name, probeConns at a time, and answers in the order
+// of names. The first error stops what is still to start and is returned, as
+// is a context that ends before every name was probed.
+func probeAll(ctx context.Context, db *sql.DB, names []string, table string) ([]probeAnswer, error) {
+	answers := make([]probeAnswer, len(names))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	sem := make(chan struct{}, probeConns)
+launch:
+	for i, s := range names {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break launch
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ok, gone, err := readable(ctx, db, s, table)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				cancel()
+				return
+			}
+			answers[i] = probeAnswer{ok: ok, gone: gone}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("cannot tell which databases can be read: %w", err)
+	}
+	return answers, nil
 }
 
 // selectOnEverything says whether a SHOW GRANTS line, upper-cased, grants
@@ -179,10 +238,15 @@ func selectOnEverything(line string) bool {
 }
 
 // revokesSelect says whether a SHOW GRANTS line, upper-cased, is a partial
-// revoke that takes SELECT (or every privilege) back somewhere.
+// revoke that takes SELECT (or every privilege) back somewhere that is
+// recorded. One on a system schema (REVOKE SELECT ON mysql.*, which the
+// least-privilege setup suggests) changes nothing: those are never recorded.
 func revokesSelect(line string) bool {
-	privs, _, ok := strings.Cut(strings.TrimPrefix(line, "REVOKE "), " ON ")
+	privs, object, ok := strings.Cut(strings.TrimPrefix(line, "REVOKE "), " ON ")
 	if !ok || !strings.HasPrefix(line, "REVOKE ") {
+		return false
+	}
+	if db, _, ok := strings.Cut(object, "."); ok && systemSchemas[strings.ToLower(strings.Trim(db, "`\""))] {
 		return false
 	}
 	for p := range strings.SplitSeq(privs, ",") {
@@ -215,9 +279,9 @@ func showGrants(ctx context.Context, db *sql.DB) ([]string, error) {
 	return out, nil
 }
 
-// newProbeSchema is a database name nobody has made.
-func newProbeSchema() string {
+// randomHex makes the random part of a probe's names.
+func randomHex() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
-	return "dbtrail_probe_" + hex.EncodeToString(b[:])
+	return hex.EncodeToString(b[:])
 }
