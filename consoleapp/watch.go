@@ -2564,6 +2564,7 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 	if upSourceDSN != "" {
 		bootSourceFlavor = bootFlavor.get
 	}
+	captureReporter := newCaptureStatusReporter(upSourceDSN).withBootFlavor(bootFlavor.get).withBootSSL(bootSourceSSL()).withBootFilters(upSchemas, upTables)
 	return console.Config{
 		// This process captures, so its registry holds the numbers.
 		SeriesGatherer: prometheus.DefaultGatherer,
@@ -2577,7 +2578,10 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		// The Overview asks the source whether capture is caught up (#1794).
 		// Here because both watch entry points reach this function; the
 		// read-only serve does not, and answers unknown.
-		CaptureStatus:    newCaptureStatusReporter(upSourceDSN).withBootFlavor(bootFlavor.get).withBootSSL(bootSourceSSL()).withBootFilters(upSchemas, upTables),
+		CaptureStatus:    captureReporter,
+		// Whether each source logs every change (#3547), read as the capture
+		// status reads its source.
+		SourceLogScope:   newSourceLogScopes(captureReporter.sourceOf),
 		BootSourceFlavor: bootSourceFlavor,
 
 		BaselineDir:      opts.BaselineDir,

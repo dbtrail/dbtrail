@@ -103,25 +103,37 @@ func mysqlTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bo
 // mysqlNothingMissing says that a statement given mysqlNothingCapturedReason
 // misses nothing, so it gets no warning at all (#3547): capture is KNOWN to
 // have held every change the source had at an instant within caughtUpWindow
-// of now (the caught-up stamp, captureSample.caughtUp), and copyUnchanged's
-// proof, from that instant, finds no change of tables since their snapshots
-// (no event after the cut, no schema change, no loss or drop in capture, no
-// change of source server, capture begun at or before each snapshot, every
-// table one capture records). Anything not known keeps the warning: no
-// server id, a tail source that is not the index's, which tables capture
-// records not known, no stamp or one not within the window, a sample that
-// could not be read, any reason the proof gives.
+// of now (the caught-up stamp, captureSample.caughtUp); the source writes
+// every change to its binary log (sourceLogsEverything: no binlog-do-db or
+// binlog-ignore-db, which leave writes out of the binlog while its
+// heartbeats keep the stamp fresh, so the index would stay empty for good
+// over a copy that ages; on a replica, log_replica_updates on); and
+// copyUnchanged's proof, from that instant, finds no change of tables since
+// their snapshots (no event after the cut, no schema change, no loss or drop
+// in capture, no change of source server, capture begun at or before each
+// snapshot, every table one capture records). Anything not known keeps the
+// warning: no server id, a tail source that is not the index's, which tables
+// capture records not known, no stamp or one not within the window, a sample
+// that could not be read, a source whose binary log scope is not known (not
+// read here, a MariaDB source, a read that failed), any reason the proof
+// gives.
 //
 // The stamp is read FIRST and the index after (copyUnchangedAt's order): a
 // change indexed between the statement's read of the index (holds) and the
 // stamp is found by the proof's own lookups.
 //
 // What the window leaves, said plainly: a change committed on the source
-// within the last caughtUpWindow (plus captureReadEvery for the sample kept)
-// that capture has not indexed yet is not seen, the bound the copy's lag
-// number already has. A capture cut from the source keeps its last stamp
-// until it ages past the window: the warning comes back after about
-// caughtUpWindow + captureReadEvery.
+// within the last caughtUpWindow that capture has not indexed yet is not
+// seen, the bound the copy's lag number already has. The stamp's age is
+// measured against now, so a capture cut from the source keeps the warning
+// away for at most caughtUpWindow after its last stamp (the sample kept for
+// captureReadEvery holds the stamp, not its age). A write the source never
+// logs (SET sql_log_bin = 0) is not seen by anything; on a replica, "caught
+// up" is with the replica (one stopped, or filtering with replicate-*, is
+// behind its own source with nothing said). The first stamp of a quiet source
+// can take two heartbeats at one position (parser.StreamParser's idle
+// pair), up to 2 * captureHeartbeatPeriod after capture connects, plus a
+// checkpoint: until then the warning stays.
 func (s *Server) mysqlNothingMissing(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) bool {
 	why := s.mysqlNothingMissingWhy(ctx, b, k, tables)
 	if why != "" {
@@ -155,8 +167,13 @@ func (s *Server) mysqlNothingMissingWhy(ctx context.Context, b *bundle, k *tailK
 	if wm.Through.IsZero() {
 		return "capture is not known to be caught up now"
 	}
+	// After the stamp, so a capture cut from a source that is down opens no
+	// connection to it: the stamp has already kept the warning.
+	if why := s.sourceLogsEverything(ctx, id); why != "" {
+		return why
+	}
 	wm.Captures = src.captures
-	return s.copyUnchangedAt(ctx, b, id, tables, wm, now, caughtUpWindow, tailCaptureLoss)
+	return s.copyUnchangedAt(ctx, b, id, tables, wm, now, caughtUpWindow, s.freshNoteUnchangedProof())
 }
 
 // caughtUpWatermark is the capture watermark the caught-up stamp of sample

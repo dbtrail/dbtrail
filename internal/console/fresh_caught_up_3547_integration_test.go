@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +71,7 @@ func TestIntegrationFreshCaughtUpNothingCapturedSilent_3547(t *testing.T) {
 		for _, key := range []string{"int", "text"} {
 			t.Run(mode+" mode, "+key+" key", func(t *testing.T) {
 				r := newUnsaidRig(t)
+				r.s.sourceLogScope = fakeLogScope{ok: true}
 				if mode == "position" {
 					testutil.MustExec(t, r.db, "UPDATE stream_state SET mode = 'position', gtid_set = NULL WHERE id = 1")
 				}
@@ -130,10 +132,17 @@ func TestIntegrationFreshNothingCapturedNotKnownSaid_3547(t *testing.T) {
 		{"index began after the snapshot", func(r *unchangedRig, _ views.BaselineTable) {
 			r.partitionFrom(time.Now().UTC().Add(-time.Hour))
 		}},
+		{"source leaves a database out of its binary log (binlog-do-db)", func(r *unchangedRig, _ views.BaselineTable) {
+			r.s.sourceLogScope = fakeLogScope{why: "the source writes only some databases to its binary log (binlog-do-db)"}
+		}},
+		{"source's binary log scope not read here", func(r *unchangedRig, _ views.BaselineTable) {
+			r.s.sourceLogScope = nil
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := newUnsaidRig(t)
+			r.s.sourceLogScope = fakeLogScope{ok: true}
 			tbl := r.table(nil)
 			stampCaughtUp(r, 5*time.Second)
 			c.setup(r, tbl)
@@ -154,6 +163,7 @@ func TestIntegrationFreshNothingCapturedNotKnownSaid_3547(t *testing.T) {
 // usual warning, and one that can reads its tail, as before.
 func TestIntegrationFreshCaughtUpFirstChange_3547(t *testing.T) {
 	r := newUnsaidRig(t)
+	r.s.sourceLogScope = fakeLogScope{ok: true}
 	text := textKeyTable(r)
 	good := r.table(nil)
 	stampCaughtUp(r, 5*time.Second)
@@ -179,6 +189,7 @@ func TestIntegrationFreshCaughtUpFirstChange_3547(t *testing.T) {
 // over the index's tail source, with the tables capture records known.
 func TestIntegrationMySQLNothingMissing_3547(t *testing.T) {
 	r, k := newTailRig(t)
+	r.s.sourceLogScope = fakeLogScope{ok: true}
 	tbl := r.table(nil)
 	stampCaughtUp(r, 5*time.Second)
 	ctx := withTailsFor(context.Background(), bootServerID)
@@ -198,9 +209,52 @@ func TestIntegrationMySQLNothingMissing_3547(t *testing.T) {
 	unknown := newTailKeeper(newIndexTailSource(r.s, r.b), t.TempDir(), tailBudget{Keys: 1000}, time.Minute, time.Hour)
 	kept("capture's tables not known", ctx, unknown, tables, "capture records is not known")
 	kept("no table", ctx, k, nil, "no table")
+	// The source's binary log scope: asked only once the stamp holds, so a
+	// capture cut from a source that is down opens no connection to it.
+	calls := &atomic.Int32{}
+	r.s.sourceLogScope = fakeLogScope{why: "the source writes only some databases to its binary log (binlog-do-db)", calls: calls}
+	kept("source filters its binary log", ctx, k, tables, "binlog-do-db")
+	if calls.Load() != 1 {
+		t.Errorf("the scope was asked %d times, want 1", calls.Load())
+	}
+	stampCaughtUp(r, 3*caughtUpWindow)
+	kept("stamp too old", ctx, k, tables, "not known to be caught up")
+	if calls.Load() != 1 {
+		t.Errorf("the scope was asked with a stale stamp (%d calls): the stamp comes first", calls.Load())
+	}
+	stampCaughtUp(r, 5*time.Second)
+	r.s.sourceLogScope = nil
+	kept("scope not read here", ctx, k, tables, "not read here")
+	r.s.sourceLogScope = fakeLogScope{ok: true}
+	kept("server not known", withTailsFor(context.Background(), "no-such-server"), k, tables, "not known")
+	// What the whole check costs a statement while the index is empty
+	// (#3547): measured, not cached.
+	const n = 20
+	began := time.Now()
+	for range n {
+		if why := r.s.mysqlNothingMissingWhy(ctx, r.b, k, tables); why != "" {
+			t.Fatalf("caught up, nothing changed: %q", why)
+		}
+	}
+	t.Logf("cost: %v per statement over %d runs (index on the test MySQL)", time.Since(began)/n, n)
 	// A change indexed after the statement read the index empty, before the
 	// stamp is read: the proof's lookups find it.
 	r.change(tbl.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, time.Now().UTC().Truncate(time.Second))
 	forgetCaptureSample(r)
 	kept("a change since the snapshot", ctx, k, tables, "changed since its snapshot")
+}
+
+// fakeLogScope is a SourceLogScopeReader that answers ok, or why not, and
+// counts its calls when calls is set.
+type fakeLogScope struct {
+	ok    bool
+	why   string
+	calls *atomic.Int32
+}
+
+func (f fakeLogScope) SourceLogsEverything(context.Context, ServerEntry) (bool, string) {
+	if f.calls != nil {
+		f.calls.Add(1)
+	}
+	return f.ok, f.why
 }

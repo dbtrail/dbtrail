@@ -1618,17 +1618,29 @@ these answers on routing connections per server under
 change at all, the warning says that instead (`no change of this server has
 been captured yet`), so a capture that never recorded anything shows, unless
 capture is known to be caught up with your MySQL and nothing changed since the
-snapshot: then nothing is missing and nothing is said. Known means capture
-was caught up (its last caught-up mark, from your MySQL's replication
-heartbeats) within the last 60 seconds, and since the snapshot the index
-records no schema change of the tables, no loss in capture, no change of
-source server, and holds every change from before the snapshot on; each table
-is one capture records. Anything not known keeps the warning: right after
-capture is cut from your MySQL, or falls behind, it comes back within about
-90 seconds (the 60 seconds of the mark, plus up to 30 that the router keeps
-what it read of capture's state). A write that reached your MySQL in the
-last of those seconds and is not captured yet is not seen, as for the
-answer's lag. Three
+snapshot: then nothing is missing and nothing is said. Known means:
+
+- capture was caught up (its last caught-up mark, from your MySQL's
+  replication heartbeats) within the last 60 seconds;
+- your MySQL writes every change to its binary log: no `binlog-do-db` or
+  `binlog-ignore-db`, and, when it is a replica, `log_replica_updates` on.
+  The router reads this with capture's account, at most every 30 seconds per
+  server. A MariaDB source is not read for this, so it keeps the warning;
+- since the snapshot the index records no schema change of the tables, no
+  loss in capture, no change of source server, and holds every change from
+  before the snapshot on; each table is one capture records.
+
+Anything not known keeps the warning. Right after capture is cut from your
+MySQL, or falls behind, the warning comes back within 60 seconds of its last
+caught-up mark. A write that reached your MySQL in those seconds and is not
+captured yet is not seen, as for the answer's lag. A write made with
+`SET sql_log_bin = 0` never reaches the binary log, and nothing can see it.
+When capture reads a replica, caught up means caught up with that replica: a
+replica that stopped replicating, or one that leaves tables out with
+`replicate-*` filters, is behind its own source with nothing said. On a
+quiet MySQL, the first caught-up mark can take about a minute after capture
+connects (two heartbeats 30 seconds apart, plus a checkpoint), so a statement
+in that first minute still gets the warning. Three
 other cases say nothing, as in fast mode: a statement on a routing connection whose
 tables the router checked are unchanged on the source (`tables_unchanged`), a
 statement whose tables the port cannot tell from its text (below), and one
