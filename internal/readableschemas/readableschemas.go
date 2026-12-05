@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -56,6 +57,10 @@ type Result struct {
 	// Role: SHOW GRANTS names a role granted to the account. One that is
 	// not active on login gives nothing to DBTrail's connections.
 	Role bool
+	// Account is the account SHOW GRANTS names after TO, quoted as the server
+	// writes it (`dbtrail`@`%`), so a GRANT built with it runs as written:
+	// the DSN knows the user and not the host part. "" when no line names it.
+	Account string
 }
 
 // probePrefix starts the name of the table every probe of one Find reads,
@@ -121,6 +126,9 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 	revoked, global := false, false
 	for _, g := range grants {
 		u := strings.ToUpper(strings.TrimSpace(g))
+		if out.Account == "" {
+			out.Account = grantAccount(g)
+		}
 		revoked = revoked || revokesSelect(g)
 		global = global || selectOnEverything(u)
 		// A role's grant names no object: GRANT `r`@`%` TO `u`@`%`.
@@ -136,7 +144,7 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 			return Result{}, err
 		}
 		if ok || unknown {
-			return Result{All: true, Role: out.Role}, nil
+			return Result{All: true, Role: out.Role, Account: out.Account}, nil
 		}
 	}
 	rows, err := db.QueryContext(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")
@@ -371,4 +379,21 @@ func randomHex() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// accountRE is the account a GRANT or REVOKE line names: `user`@`host` as
+// MySQL and MariaDB print it, or 'user'@'host', with the quote doubled
+// inside a name.
+var accountRE = regexp.MustCompile("\\s(?:TO|FROM)\\s+(`(?:[^`]|``)*`@`(?:[^`]|``)*`|'(?:[^']|'')*'@'(?:[^']|'')*')")
+
+// grantAccount is the account a SHOW GRANTS line grants to (or revokes
+// from): the last one the line names, since a role membership names the role
+// first. "" when the line names none this can read. Nothing after the account
+// (MariaDB's IDENTIFIED BY PASSWORD, WITH GRANT OPTION) is kept.
+func grantAccount(line string) string {
+	m := accountRE.FindAllStringSubmatch(line, -1)
+	if len(m) == 0 {
+		return ""
+	}
+	return m[len(m)-1][1]
 }
