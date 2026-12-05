@@ -175,11 +175,21 @@ type monitorJob struct {
 	// operator's acknowledgment) silences it, by stamping gap_acked_at beside
 	// the record, which stays — feeds the derived "lost_position" state.
 	lostPosition string
+	// failReason is the last failure of this job's capture, kept through
+	// the retries (which clear lastErr) until the capture proves progress
+	// again; failures counts every failure. Both feed the status line
+	// (captureLine, #3537).
+	failReason string
+	failures   uint64
 }
 
 func (j *monitorJob) set(state, lastErr string) {
 	j.mu.Lock()
 	j.state, j.lastErr, j.since = state, lastErr, time.Now().UTC()
+	if state == "failed" {
+		j.failReason = lastErr
+		j.failures++
+	}
 	j.retrying = false
 	j.errCode = ""
 	j.phase, j.phaseDetail = "", "" // a state change ends whatever startup step was running
@@ -220,6 +230,7 @@ func (j *monitorJob) storedState() string {
 func (j *monitorJob) progress() {
 	j.mu.Lock()
 	j.lastProgress = time.Now().UTC()
+	j.failReason = ""
 	if j.state == "pending" {
 		j.state, j.lastErr, j.since = "running", "", j.lastProgress
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
@@ -241,6 +252,8 @@ func (j *monitorJob) setRetrying(lastErr string) {
 func (j *monitorJob) fail(lastErr, code string, retrying bool) {
 	j.mu.Lock()
 	j.state, j.lastErr, j.since, j.retrying = "failed", lastErr, time.Now().UTC(), retrying
+	j.failReason = lastErr
+	j.failures++
 	j.errCode = code
 	j.phase, j.phaseDetail = "", ""
 	j.mu.Unlock()
