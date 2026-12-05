@@ -3569,7 +3569,7 @@ func reconstructBinlogOnly(
 			"-- not match the columns in the accompanying data file(s) — verify before loading.\n" +
 			createSQL
 	case captured.Unrewritable != "":
-		slog.Warn("the newest CREATE TABLE recorded for the table could not be written as a plain CREATE TABLE; "+
+		slog.Warn("the newest CREATE TABLE recorded for the table could not be written as a plain CREATE TABLE without a database name; "+
 			"the schema file holds no definition",
 			"schema", schema, "table", table, "statement", captured.Unrewritable)
 		createSQL = binlogOnlySchemaPlaceholderUnrewritable(schema, table, captured.Unrewritable)
@@ -3662,6 +3662,17 @@ const ifNotExistsHeader = "-- bintrail: the newest CREATE TABLE recorded in sche
 func binlogOnlySchemaPlaceholderUnrewritable(schema, table, stmt string) string {
 	marker := changesOnlyMarker(schema, table)
 	schema, table = recovery.SanitizeForComment(schema), recovery.SanitizeForComment(table)
+	if stmt == qualifiedCreateForm {
+		return marker + fmt.Sprintf(
+			"-- bintrail: no baseline snapshot exists for %s.%s. The newest CREATE TABLE\n"+
+				"-- statement recorded for it in schema_changes names its database, and that\n"+
+				"-- part of the name could not be taken out. As written it would create the\n"+
+				"-- table in that database whatever database this file is loaded into, so it is\n"+
+				"-- not used here. The rows in the accompanying data file(s) were recovered\n"+
+				"-- entirely from the binlog (binlog-only fallback, #766). Create the table\n"+
+				"-- structure yourself before loading them.\n",
+			schema, table)
+	}
 	return marker + fmt.Sprintf(
 		"-- bintrail: no baseline snapshot exists for %s.%s. The newest CREATE TABLE\n"+
 			"-- statement recorded for it in schema_changes is a %s that could\n"+
@@ -3702,9 +3713,35 @@ type capturedCreate struct {
 	Unrewritable string
 }
 
+// qualifiedCreateForm is capturedCreate.Unrewritable for a recorded CREATE
+// TABLE whose name has a database part that could not be taken out.
+const qualifiedCreateForm = "CREATE TABLE naming its database"
+
 // findCapturedCreate is findCapturedCreateTableDDL with what the caller needs
 // to label the schema file truthfully.
+//
+// The definition it returns never names a database (#3545): the schema file
+// is loaded into the database the loader selects, and a recorded CREATE TABLE
+// shop.t would create the table in shop, the live database, whatever database
+// it was loaded into. The database part comes out after the IF NOT EXISTS and
+// OR REPLACE rewrites, so a statement with both gets both; one whose database
+// part cannot be taken out gets the placeholder.
 func findCapturedCreate(ctx context.Context, db *sql.DB, schema, table string, at time.Time) (capturedCreate, error) {
+	c, err := findCapturedCreateAsLogged(ctx, db, schema, table, at)
+	if err != nil || !c.Found {
+		return c, err
+	}
+	ddl, ok := ddltext.WithoutSchemaQualifier(c.DDL)
+	if !ok {
+		return capturedCreate{Unrewritable: qualifiedCreateForm}, nil
+	}
+	c.DDL = ddl
+	return c, nil
+}
+
+// findCapturedCreateAsLogged is findCapturedCreate before the database part
+// of the name is taken out.
+func findCapturedCreateAsLogged(ctx context.Context, db *sql.DB, schema, table string, at time.Time) (capturedCreate, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT ddl_type, ddl_query FROM schema_changes
 		WHERE schema_name = ? AND table_name = ? AND ddl_type IN (?, ?) AND detected_at <= ?

@@ -732,6 +732,12 @@ func TestFindCapturedCreate_labels(t *testing.T) {
 		{"if not exists", "CREATE TABLE", "CREATE TABLE IF NOT EXISTS t (id int)", capturedCreate{DDL: "CREATE TABLE t (id int)", Found: true, FromIfNotExists: true}},
 		{"if not exists it cannot rewrite", "CREATE TABLE", "CREATE /* x */ TABLE IF NOT EXISTS t (id int)", capturedCreate{Unrewritable: "CREATE TABLE IF NOT EXISTS"}},
 		{"replace it cannot rewrite", string(event.DDLReplaceTable), "CREATE /* x */ OR REPLACE TABLE t (id int)", capturedCreate{Unrewritable: "CREATE OR REPLACE TABLE"}},
+		// #3545: a definition naming its database would be created in it,
+		// the live one, wherever the schema file is loaded.
+		{"database named", "CREATE TABLE", "CREATE TABLE `mydb`.`orders` (id int)", capturedCreate{DDL: "CREATE TABLE `orders` (id int)", Found: true}},
+		{"database named, if not exists", "CREATE TABLE", "CREATE TABLE IF NOT EXISTS mydb.orders (id int)", capturedCreate{DDL: "CREATE TABLE orders (id int)", Found: true, FromIfNotExists: true}},
+		{"database named, or replace", string(event.DDLReplaceTable), "CREATE OR REPLACE TABLE `MyDb` . `orders` (id int)", capturedCreate{DDL: "CREATE TABLE `orders` (id int)", Found: true}},
+		{"database named, it cannot rewrite", "CREATE TABLE", "CREATE TABLE mydb /* x */ .orders (id int)", capturedCreate{Unrewritable: qualifiedCreateForm}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -753,6 +759,19 @@ func TestFindCapturedCreate_labels(t *testing.T) {
 		t.Error("the placeholder says nothing was recorded, or does not name the statement")
 	}
 	for _, line := range strings.Split(strings.TrimSuffix(placeholder+ifNotExistsHeader, "\n"), "\n") {
+		if !strings.HasPrefix(line, "--") {
+			t.Errorf("a line of the schema file is not a comment: %q", line)
+		}
+	}
+
+	// #3545: the placeholder for a definition naming its database says why,
+	// and is all comments (any other line would run on load).
+	qualified := binlogOnlySchemaPlaceholderUnrewritable("my\ndb", "orders", qualifiedCreateForm)
+	t.Logf("rendered:\n%s", qualified)
+	if !strings.Contains(qualified, "names its database") || strings.Contains(qualified, "could drop or fill") {
+		t.Errorf("the placeholder does not say the recorded statement names its database:\n%s", qualified)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(qualified, "\n"), "\n") {
 		if !strings.HasPrefix(line, "--") {
 			t.Errorf("a line of the schema file is not a comment: %q", line)
 		}
