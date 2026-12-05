@@ -10,6 +10,10 @@ metadata:
 spec:
   # One, always. A StatefulSet never starts a second one beside the first.
   replicas: 1
+  # The old pod ends before the new one starts. Not OnDelete, which waits for
+  # a pod deleted by hand, nor Parallel or maxUnavailable, which could run
+  # two at once.
+  updateStrategy: {type: RollingUpdate}
   serviceName: {{ .Release.Name }}-history
   selector:
     matchLabels:

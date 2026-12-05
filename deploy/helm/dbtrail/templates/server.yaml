@@ -40,6 +40,10 @@ spec:
   # A StatefulSet starts the new pod after the old one has ended, also when
   # the pod is deleted by hand; a Deployment does not.
   replicas: 1
+  # The old pod ends before the new one starts. Not OnDelete, which waits for
+  # a pod deleted by hand, nor Parallel or maxUnavailable, which could run
+  # two at once.
+  updateStrategy: {type: RollingUpdate}
   serviceName: {{ $name }}
   selector:
     matchLabels:

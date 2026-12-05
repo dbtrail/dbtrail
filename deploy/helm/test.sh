@@ -39,6 +39,42 @@ hasnot "$ext" "image: mysql:"
 has "$ext" "{name: dsn, key: INDEX_DSN}"
 has "$ext" "{name: mine, key: port-password}"
 
+# The protections. Each is counted in both renders, so one taken out of one
+# pod or one container is seen.
+# The old pod ends before the new one starts.
+count "$all" "updateStrategy: {type: RollingUpdate}" 2
+count "$ext" "updateStrategy: {type: RollingUpdate}" 1
+for w in OnDelete Parallel maxUnavailable partition; do hasnot "$all" "$w"; done
+# Nothing runs as root: two pods, four containers (web-login, console, router,
+# history store) in $all; one pod and three containers in $ext.
+count "$all" "runAsNonRoot: true" 2
+count "$ext" "runAsNonRoot: true" 1
+count "$all" "runAsUser: 999" 2
+count "$ext" "runAsUser: 999" 1
+count "$all" 'drop: ["ALL"]' 4
+count "$ext" 'drop: ["ALL"]' 3
+count "$all" "allowPrivilegeEscalation: false" 4
+count "$ext" "allowPrivilegeEscalation: false" 3
+# Two minutes of TCP keepalive in the history store's pod.
+count "$all" "{name: net.ipv4.tcp_keepalive_time, value: \"60\"}" 1
+count "$all" "{name: net.ipv4.tcp_keepalive_intvl, value: \"10\"}" 1
+count "$all" "{name: net.ipv4.tcp_keepalive_probes, value: \"6\"}" 1
+# The web login is made at install: no open setup page.
+count "$all" "- name: web-login" 1
+count "$all" "exec dbtrail user set-password --username admin --password-stdin < /run/secret/web-password" 1
+count "$ext" "- name: web-login" 1
+# The router only reads the state volume.
+count "$all" "- {name: state, mountPath: /var/lib/bintrail, readOnly: true}" 1
+count "$ext" "- {name: state, mountPath: /var/lib/bintrail, readOnly: true}" 1
+# The port answers while capture is not ready.
+count "$all" "publishNotReadyAddresses: true" 1
+# An upgrade reads the Secret back instead of making new passwords. helm
+# template never reaches a cluster, so lookup is empty there: the template's
+# text is what can be checked.
+secret_tpl=$(cat "$chart/templates/secret.yaml")
+has "$secret_tpl" '(lookup "v1" "Secret" .Release.Namespace .Release.Name).data'
+has "$secret_tpl" 'index $old $key | default (randAlphaNum 32 | b64enc)'
+
 # A value set by hand replaces the chart's own, once.
 out=$(helm template t "$chart" --set-string router.env.BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0)
 count "$out" "BINTRAIL_CONSOLE_ROUTE_READ_ONLY" 1
