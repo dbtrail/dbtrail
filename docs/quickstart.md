@@ -24,18 +24,28 @@ rebuild a row or a table as it was.
 
   ```sql
   CREATE USER 'dbtrail'@'%' IDENTIFIED BY <choose a password>;
-  GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';
+  GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';
+  -- Once per database to record (shop here). SHOW VIEW lets the dump copy views.
+  GRANT SELECT, SHOW VIEW ON `shop`.* TO 'dbtrail'@'%';
   -- For the first copy of your tables (the baseline) and every later full
   -- read. A baseline is point-consistent by default, and that guarantee
-  -- needs a lock. SHOW VIEW lets the dump copy views. PROCESS lets the
-  -- read wait until no long query runs, so the lock does not stop writes.
-  GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  -- needs a lock. PROCESS lets the read wait until no long query runs, so
+  -- the lock does not stop writes.
+  GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';
   -- MariaDB and MySQL 5.7 have no BACKUP_ADMIN; run this instead:
-  -- GRANT RELOAD, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  -- GRANT RELOAD, PROCESS ON *.* TO 'dbtrail'@'%';
   -- Managed MySQL (RDS, Aurora, Cloud SQL) and RDS for MariaDB: run this
   -- instead of GRANT RELOAD (snapshots pick the matching mode on their own):
-  -- GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  -- GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';
+  -- On Amazon RDS or Aurora, also (the source check reads the binlog retention there):
+  -- GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';
   ```
+
+  DBTrail records the databases this user can read, so there is no list to
+  type twice. A database created later is not recorded until you grant it
+  and name it (`server edit --schemas`). `SELECT ON *.*` records every
+  database with no list, those created later too, and also lets this user
+  read the `mysql` schema, password hashes included.
 
   Put a password of your own in quotes where it says `<choose a password>`.
   As written, MySQL refuses the line on purpose, so no user is ever created
@@ -65,10 +75,12 @@ rebuild a row or a table as it was.
   there use the upgrade or the Dockerfile above.
 
   `RELOAD`/`BACKUP_ADMIN` let the baseline dump take a point-in-time snapshot.
-  **On managed MySQL (RDS, Aurora, Cloud SQL), `BACKUP_ADMIN` cannot be granted**, so grant `LOCK TABLES, SHOW VIEW` instead. Snapshots then use `lock-all` on their own (an Amazon RDS or Aurora host name picks it, and a refused default is retried once with it): equally point-consistent, and the mode mydumper itself names for RDS. `BASELINE_LOCK_MODE` in `.env` only overrides that choice. If you would rather grant nothing extra on a self-hosted source, `BASELINE_LOCK_MODE=safe-no-lock` never writes a torn snapshot, but it refuses on a write-active source.
-  `REPLICATION SLAVE`/`REPLICATION CLIENT` drive the binlog stream; `SELECT` lets
-  DBTrail snapshot the schema. DBTrail never writes to or locks the source.
-  (Least-privilege variant: [streaming.md](streaming.md#the-source-mysql-user).)
+  **On managed MySQL (RDS, Aurora, Cloud SQL), `BACKUP_ADMIN` cannot be granted**, so grant `LOCK TABLES` instead (and, on RDS and Aurora, `SELECT` on `mysql.rds_configuration`). Snapshots then use `lock-all` on their own (an Amazon RDS or Aurora host name picks it, and a refused default is retried once with it): equally point-consistent, and the mode mydumper itself names for RDS. `BASELINE_LOCK_MODE` in `.env` only overrides that choice. If you would rather grant nothing extra on a self-hosted source, `BASELINE_LOCK_MODE=safe-no-lock` never writes a torn snapshot, but it refuses on a write-active source.
+  `REPLICATION SLAVE`/`REPLICATION CLIENT` drive the binlog stream; `SELECT` and
+  `SHOW VIEW` on each recorded database let DBTrail snapshot the schema and copy
+  the tables and their views. DBTrail never writes to or locks the source.
+  (Each privilege, and what granting every database costs:
+  [streaming.md](streaming.md#the-source-mysql-user).)
 
 Works with self-managed MySQL **and** managed services (RDS, Aurora, Cloud SQL):
 DBTrail streams over the replication protocol and never needs the binlog files on

@@ -38,7 +38,7 @@ Before you start:
 
 **If you are using managed MySQL** (RDS, Aurora, Cloud SQL — no binlog file access):
 - [ ] Use `bintrail stream` instead of `bintrail index` — it connects over the replication protocol
-- [ ] Replication user with `REPLICATION SLAVE` and `REPLICATION CLIENT` privileges on the source (plus `LOCK TABLES` and `SHOW VIEW` for baselines, with the `lock-all` mode: `bintrail dump --lock-mode lock-all`; the console's snapshots pick `lock-all` on their own for an Amazon RDS or Aurora host and retry once with it when the default is refused, and `BINTRAIL_CONSOLE_BASELINE_LOCK_MODE` (`BASELINE_LOCK_MODE` in the compose `.env`) only overrides that; managed MySQL does not grant `BACKUP_ADMIN`, which the default mode needs)
+- [ ] Replication user with `REPLICATION SLAVE` and `REPLICATION CLIENT` privileges on the source, and `SELECT` and `SHOW VIEW` on each database to record (plus `LOCK TABLES` for baselines, with the `lock-all` mode: `bintrail dump --lock-mode lock-all`; the console's snapshots pick `lock-all` on their own for an Amazon RDS or Aurora host and retry once with it when the default is refused, and `BINTRAIL_CONSOLE_BASELINE_LOCK_MODE` (`BASELINE_LOCK_MODE` in the compose `.env`) only overrides that; managed MySQL does not grant `BACKUP_ADMIN`, which the default mode needs)
 - [ ] Source DSN uses TCP: `user:pass@tcp(host:3306)/` (unix socket is not supported for replication)
 
 ---
@@ -358,7 +358,7 @@ bintrail baseline --input /path/to/mydumper-output --output /tmp/baselines \
 
 **Situation:** continuous real-time indexing from a managed service with no binlog file access.
 
-Grant `REPLICATION SLAVE, REPLICATION CLIENT` (plus `SELECT` for schema snapshots) on the source — see [the source user](quickstart.md#prerequisites) — then start streaming. `bintrail up` (or `stream`) auto-discovers the start point on first run — GTID mode when the source reports `gtid_mode=ON` (so live-source `verify` works out of the box), the current binlog position otherwise — and resumes from its checkpoint afterward:
+Grant `REPLICATION SLAVE, REPLICATION CLIENT` (plus `SELECT` on each database to record, for schema snapshots) on the source — see [the source user](quickstart.md#prerequisites) — then start streaming. `bintrail up` (or `stream`) auto-discovers the start point on first run — GTID mode when the source reports `gtid_mode=ON` (so live-source `verify` works out of the box), the current binlog position otherwise — and resumes from its checkpoint afterward:
 
 ```sh
 bintrail up \

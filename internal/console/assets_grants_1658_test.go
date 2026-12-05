@@ -45,7 +45,7 @@ console.log(JSON.stringify(grantBlocks("dbtrail", "Ab3-xyzXYZ789_qq")));`
 	t.Logf("mysql:\n%s\nmariadb:\n%s", mysql, mariadb)
 
 	for flavor, b := range map[string]string{"mysql": mysql, "mariadb": mariadb} {
-		if !strings.Contains(b, "GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';") {
+		if !activeLine(b, "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';") {
 			t.Errorf("%s: the capture grant is gone", flavor)
 		}
 		if !activeLine(b, "GRANT RELOAD") {
@@ -54,7 +54,7 @@ console.log(JSON.stringify(grantBlocks("dbtrail", "Ab3-xyzXYZ789_qq")));`
 		if activeLine(b, "GRANT LOCK TABLES") {
 			t.Errorf("%s: LOCK TABLES is an active line; the default mode does not accept it in place of RELOAD", flavor)
 		}
-		if !strings.Contains(b, "-- GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';") {
+		if !strings.Contains(b, "-- GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") {
 			t.Errorf("%s: the RDS/Aurora alternative (LOCK TABLES with lock-all) is gone", flavor)
 		}
 		// #1986: snapshots pick lock-all on their own (RDS/Aurora host, or a
@@ -62,31 +62,28 @@ console.log(JSON.stringify(grantBlocks("dbtrail", "Ab3-xyzXYZ789_qq")));`
 		if strings.Contains(b, "BASELINE_LOCK_MODE") || strings.Contains(b, ".env") {
 			t.Errorf("%s: the RDS/Aurora alternative still asks for a lock-mode variable", flavor)
 		}
-		if !strings.Contains(b, "run this line instead of the GRANT RELOAD line above.\n-- GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';") {
+		if !strings.Contains(b, "run this line instead of the GRANT RELOAD line above.\n-- GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") {
 			t.Errorf("%s: the RDS/Aurora alternative does not say it replaces GRANT RELOAD", flavor)
 		}
-		// mydumper refuses the whole backup at the first view it cannot read.
-		for _, l := range strings.Split(b, "\n") {
-			if strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "--")), "GRANT RELOAD") ||
-				strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "--")), "GRANT LOCK TABLES") {
-				if !strings.Contains(l, "SHOW VIEW") {
-					t.Errorf("%s: snapshot grant without SHOW VIEW, so a schema with a view fails the snapshot: %q", flavor, l)
-				}
-			}
+		// mydumper refuses the whole backup at the first view it cannot read:
+		// SHOW VIEW rides on the per-database SELECT line (#3528), which with
+		// no schemas typed is the commented line to fill in.
+		if !strings.Contains(b, "-- GRANT SELECT, SHOW VIEW ON <database>.* TO 'dbtrail'@'%';") {
+			t.Errorf("%s: no per-database SELECT, SHOW VIEW line, so a schema with a view fails the snapshot", flavor)
 		}
 		if strings.Contains(b, "—") {
 			t.Errorf("%s: em dash in page copy", flavor)
 		}
 	}
-	if !strings.Contains(mysql, "-- GRANT RELOAD, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';") {
+	if !strings.Contains(mysql, "-- GRANT RELOAD, PROCESS ON *.* TO 'dbtrail'@'%';") {
 		t.Error("mysql: no MySQL 5.7 line; the 8.0 statement fails whole on 5.7, RELOAD included")
 	}
-	if !activeLine(mysql, "GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.*") {
+	if !activeLine(mysql, "GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.*") {
 		t.Error("mysql: BACKUP_ADMIN is not granted, and MySQL/Percona 8.0+ requires it for the default mode")
 	}
 	// #2530: the default mode waits for a quiet source before its lock, and
 	// sees other accounts' queries only with PROCESS.
-	if !activeLine(mariadb, "GRANT RELOAD, PROCESS, SHOW VIEW ON *.*") {
+	if !activeLine(mariadb, "GRANT RELOAD, PROCESS ON *.*") {
 		t.Error("mariadb: PROCESS is not granted, so a snapshot cannot see another account's ALTER or long write before its lock")
 	}
 	if strings.Contains(mariadb, "BACKUP_ADMIN") {

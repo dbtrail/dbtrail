@@ -166,7 +166,9 @@ exit 0
 for b in $SS_PORTS; do echo "LISTEN 0      4096       127.0.0.1:$b      0.0.0.0:*"; done
 exit 0
 `,
+	// sleep returns at once, and logs how long it was asked to wait.
 	"sleep": `#!/bin/sh
+echo "sleep $*" >> "$STUB_LOG"
 exit 0
 `,
 	// sha256sum: the stand-in downloads are not the real files, so the sum
@@ -182,9 +184,9 @@ echo "$v  $1"
 `,
 	"curl": `#!/bin/sh
 echo "curlflags $*" >> "$STUB_LOG"
-out=""; url=""
+out=""; url=""; wfmt=""
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out=$2; shift 2;; --max-time|--retry|--proto) shift 2;; -*) shift;; *) url=$1; shift;; esac
+  case "$1" in -o) out=$2; shift 2;; -w) wfmt=$2; shift 2;; --max-time|--retry|--proto|--connect-timeout|--speed-limit|--speed-time) shift 2;; -*) shift;; *) url=$1; shift;; esac
 done
 echo "curl $url" >> "$STUB_LOG"
 case "$url" in
@@ -192,7 +194,20 @@ case "$url" in
   */checksums.txt) for a in amd64 arm64; do for k in deb rpm; do printf '%s  bintrail-console_0.130.0_linux_%s.%s\n' "$STUB_SHA_PKG" "$a" "$k"; done; done > "$out" ;;
   *.deb) echo deb > "$out" ;;
   *.rpm) echo rpm > "$out" ;;
-  *.tar.xz) [ -n "$STUB_HS_DOWNLOAD_FAIL" ] && exit 22; cp "$HS_TARBALL" "$out" ;;
+  *.tar.xz)
+    # STUB_HS_ANSWERS: what each download of the history store gets, in
+    # order, the last one again once they run out: 200, an HTTP error code
+    # (502, 404), cut (half the file, then the connection drops) or full
+    # (the disk is full).
+    n=$(cat "$STUB_DIR/hs.tries" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STUB_DIR/hs.tries"
+    set -- ${STUB_HS_ANSWERS:-200}; a=""
+    while [ $# -gt 0 ] && [ "$n" -gt 0 ]; do a=$1; shift; n=$((n - 1)); done
+    case "$a" in
+      200) cp "$HS_TARBALL" "$out"; [ -n "$wfmt" ] && printf 200; exit 0 ;;
+      cut) head -c 100 "$HS_TARBALL" > "$out"; [ -n "$wfmt" ] && printf 200; echo "curl: (18) transfer closed" >&2; exit 18 ;;
+      full) : > "$out"; [ -n "$wfmt" ] && printf 200; echo "curl: (23) Failure writing output to destination" >&2; exit 23 ;;
+      *) [ -n "$wfmt" ] && printf '%s' "$a"; echo "curl: (22) The requested URL returned error: $a" >&2; exit 22 ;;
+    esac ;;
   */api/healthz) [ -n "$STUB_NOT_HEALTHY" ] && exit 7; exit 0 ;;
   *) exit 22 ;;
 esac
@@ -746,7 +761,7 @@ func TestServerInstaller_aFailedFirstStartCanBeRetried(t *testing.T) {
 // where the history store's programs speak of themselves, is named, not
 // shown.
 func TestServerInstaller_postgresFailuresNameNoOtherDatabase(t *testing.T) {
-	for _, env := range [][]string{{"STUB_INIT_FAIL=1"}, {"STUB_LDD_MISSING=libaio.so.1"}, {"STUB_SHA_HS=" + strings.Repeat("0", 64)}} {
+	for _, env := range [][]string{{"STUB_INIT_FAIL=1"}, {"STUB_LDD_MISSING=libaio.so.1"}, {"STUB_SHA_HS=" + strings.Repeat("0", 64)}, {"STUB_HS_ANSWERS=502"}, {"STUB_HS_ANSWERS=full"}} {
 		r := installServer(t, newServerRoot(t), append(env, "DBTRAIL_FOR=postgres")...)
 		if !r.failed {
 			t.Fatalf("%v did not fail:\n%s", env, r.out)

@@ -5,16 +5,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
-// TestGrantBlockScopesSelectToTheTypedSchemas (#2317): with schemas typed in
-// the form, the SQL it shows gives the capture account SELECT on those
-// schemas and not on every one, which would cover MySQL's own account
-// tables. With none typed the server captures every schema, so the grant
-// stays global. Rendered through the real grantBlocks.
-func TestGrantBlockScopesSelectToTheTypedSchemas(t *testing.T) {
+// renderGrants runs the page's own grantBlocks under node with the script's
+// tail and decodes what it prints into out.
+func renderGrants(t *testing.T, tail string, out any) {
+	t.Helper()
 	raw, err := os.ReadFile("assets/app.js")
 	if err != nil {
 		t.Fatal(err)
@@ -27,30 +26,43 @@ func TestGrantBlockScopesSelectToTheTypedSchemas(t *testing.T) {
 		}
 		t.Skip("node is not installed")
 	}
-	script := functionBody(t, js, "function sqlString(") + "\n" + functionBody(t, js, "function grantBlocks(") + `
-const g = (schemas, managed, connect, pw = "Ab3-xyzXYZ789_qq") => grantBlocks("dbtrail", pw, false, !!managed, !!connect, schemas);
-console.log(JSON.stringify({
-  none: g(""), undef: g(undefined), blanks: g(" , ,"),
-  one: g("shop"), many: g(" shop , billing ,,shop"), lines: g("shop\nbilling"),
-  backtick: g("we` + "`" + `ird"), wildcard: g("shop_eu"), system: g("information_schema, shop, PERFORMANCE_SCHEMA"),
-  onlySystem: g("information_schema"), managed: g("shop", true, true), managedGlobal: g("", true, true),
-  noPassword: g("shop", false, false, ""),
-}));`
+	script := functionBody(t, js, "function sqlString(") + "\n" + functionBody(t, js, "function grantBlocks(") + "\n" + tail
 	path := filepath.Join(t.TempDir(), "grants.js")
 	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(node, path).CombinedOutput()
+	b, err := exec.Command(node, path).CombinedOutput()
 	if err != nil {
-		t.Fatalf("node: %v\n%s", err, out)
+		t.Fatalf("node: %v\n%s", err, b)
 	}
+	if err := json.Unmarshal(b, out); err != nil {
+		t.Fatalf("decode %q: %v", b, err)
+	}
+}
+
+// TestGrantBlockScopesSelectToTheTypedSchemas (#2317, #3528): the SQL the
+// form shows gives the capture account SELECT and SHOW VIEW on named
+// databases only, never ON *.*, which would also cover MySQL's own account
+// tables. With schemas typed, one live line per schema. With none typed (the
+// Connect screen has no Schemas field), the line is there commented out, with
+// <database> unquoted where the name goes. Rendered through the real
+// grantBlocks.
+func TestGrantBlockScopesSelectToTheTypedSchemas(t *testing.T) {
 	var got map[string]map[string]string
-	if err := json.Unmarshal(out, &got); err != nil {
-		t.Fatalf("decode %q: %v", out, err)
-	}
-	const global = "GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';"
+	renderGrants(t, `
+const g = (schemas, managed, connect, pw = "Ab3-xyzXYZ789_qq") => grantBlocks("dbtrail", pw, false, !!managed, !!connect, schemas);
+console.log(JSON.stringify({
+  none: g(""), undef: g(undefined), blanks: g(" , ,"), connectNone: g("", false, true),
+  one: g("shop"), many: g(" shop , billing ,,shop"), lines: g("shop\nbilling"),
+  backtick: g("we`+"`"+`ird"), wildcard: g("shop_eu"), system: g("information_schema, shop, PERFORMANCE_SCHEMA"),
+  onlySystem: g("information_schema"), managed: g("shop", true, true), managedNone: g("", true, true),
+  noPassword: g("shop", false, false, ""), noPasswordNone: g("", false, false, ""),
+}));`, &got)
 	const repl = "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';"
-	sel := func(schema string) string { return "GRANT SELECT ON `" + schema + "`.* TO 'dbtrail'@'%';" }
+	const placeholder = "-- GRANT SELECT, SHOW VIEW ON <database>.* TO 'dbtrail'@'%';"
+	const later = "A database created later is not recorded until you grant it and add it to Schemas on the server's page."
+	const rds = "GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';"
+	sel := func(schema string) string { return "GRANT SELECT, SHOW VIEW ON `" + schema + "`.* TO 'dbtrail'@'%';" }
 	for _, flavor := range []string{"mysql", "mariadb"} {
 		b := func(k string) string {
 			t.Helper()
@@ -61,35 +73,46 @@ console.log(JSON.stringify({
 			return v
 		}
 		t.Logf("%s, one schema:\n%s", flavor, b("one"))
-		// No schema typed: the server captures every schema, the grant is
-		// global, and nothing speaks of scoping.
-		for _, k := range []string{"none", "undef", "blanks", "onlySystem", "managedGlobal"} {
-			if !activeLine(b(k), global) || strings.Contains(b(k), "GRANT SELECT ON `") || strings.Contains(b(k), "rds_configuration") {
-				t.Errorf("%s/%s: want the global capture grant and no scoped line:\n%s", k, flavor, b(k))
+		t.Logf("%s, Connect screen (no Schemas field):\n%s", flavor, b("connectNone"))
+		// No schema typed: the replication grant is live, SELECT is the
+		// commented line to fill in, and no line grants on a named schema.
+		for _, k := range []string{"none", "undef", "blanks", "onlySystem", "connectNone", "managedNone"} {
+			blk := b(k)
+			if !activeLine(blk, repl) || strings.Count(blk, placeholder) != 1 || strings.Contains(blk, "SHOW VIEW ON `") {
+				t.Errorf("%s/%s: want the live replication grant and the commented per-database line, once:\n%s", k, flavor, blk)
+			}
+			if !strings.Contains(blk, "remove the -- and put its name where it says <database>.") || !strings.Contains(blk, later) {
+				t.Errorf("%s/%s: the commented line does not say how to fill it in, or what a later database costs:\n%s", k, flavor, blk)
 			}
 		}
-		// Schemas typed: the replication grants stay global (MySQL has no
-		// other level for them), SELECT is per schema, and SELECT ON *.*
-		// is gone from every line, commented ones included.
+		// The full form points at its Schemas field; the Connect screen has none.
+		const typeThem = "-- Type the schemas to record in Schemas above, and a line for each appears here."
+		if !strings.Contains(b("none"), typeThem) || strings.Contains(b("connectNone"), typeThem) || strings.Contains(b("managedNone"), typeThem) {
+			t.Errorf("%s: the Schemas hint shows where there is no Schemas field, or not where there is:\nfull form:\n%s\nConnect:\n%s", flavor, b("none"), b("connectNone"))
+		}
+		// Schemas typed: one live line per schema.
 		for k, schemas := range map[string][]string{"one": {"shop"}, "many": {"shop", "billing"}, "lines": {"shop", "billing"},
 			"backtick": {"we``ird"}, "wildcard": {"shop_eu"}, "system": {"shop"}, "managed": {"shop"}} {
 			blk := b(k)
 			if !activeLine(blk, repl) {
 				t.Errorf("%s/%s: the replication grant is not an active line:\n%s", k, flavor, blk)
 			}
-			if strings.Contains(blk, "SELECT ON *.*") {
-				t.Errorf("%s/%s: SELECT on every schema is still granted:\n%s", k, flavor, blk)
+			if strings.Contains(blk, "<database>") {
+				t.Errorf("%s/%s: the placeholder line shows with schemas typed:\n%s", k, flavor, blk)
+			}
+			if !strings.Contains(blk, later) {
+				t.Errorf("%s/%s: nothing says a database created later is not recorded:\n%s", k, flavor, blk)
 			}
 			for _, s := range schemas {
 				if n := strings.Count(blk, sel(s)); n != 1 || !activeLine(blk, sel(s)) {
 					t.Errorf("%s/%s: %q appears %d time(s) as an active line, want once:\n%s", k, flavor, sel(s), n, blk)
 				}
 			}
-			if n := strings.Count(blk, "GRANT SELECT ON `"); n != len(schemas) {
-				t.Errorf("%s/%s: %d scoped SELECT lines, want %d:\n%s", k, flavor, n, len(schemas), blk)
+			if n := strings.Count(blk, "SHOW VIEW ON `"); n != len(schemas) {
+				t.Errorf("%s/%s: %d scoped lines, want %d:\n%s", k, flavor, n, len(schemas), blk)
 			}
 			// The snapshot line is untouched by the scoping.
-			if !strings.Contains(blk, "SHOW VIEW ON *.* TO 'dbtrail'@'%';") {
+			if !strings.Contains(blk, "PROCESS ON *.* TO 'dbtrail'@'%';") && !activeLine(blk, "GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") {
 				t.Errorf("%s/%s: the snapshot grant is gone:\n%s", k, flavor, blk)
 			}
 			// Every line is a comment or one whole statement.
@@ -109,23 +132,83 @@ console.log(JSON.stringify({
 		if strings.Contains(b("one"), "match any character") {
 			t.Errorf("one/%s: the wildcard note shows for a name with no wildcard:\n%s", flavor, b("one"))
 		}
-		// Amazon RDS: the health check reads one table of the mysql schema.
-		// The live line when the RDS box is ticked, a commented one otherwise.
-		const rds = "GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';"
-		if !activeLine(b("managed"), rds) {
-			t.Errorf("managed/%s: no active grant on mysql.rds_configuration:\n%s", flavor, b("managed"))
+		// Amazon RDS: the health check reads one table of the mysql schema,
+		// which no per-database grant covers. The live line when the RDS box
+		// is ticked, a commented one otherwise, schemas typed or not.
+		for _, k := range []string{"managed", "managedNone"} {
+			if !activeLine(b(k), rds) {
+				t.Errorf("%s/%s: no active grant on mysql.rds_configuration:\n%s", k, flavor, b(k))
+			}
 		}
-		if activeLine(b("one"), rds) || !strings.Contains(b("one"), "-- "+rds) {
-			t.Errorf("one/%s: the RDS line must be there, commented (the table exists on RDS only):\n%s", flavor, b("one"))
+		for _, k := range []string{"one", "none"} {
+			if activeLine(b(k), rds) || !strings.Contains(b(k), "-- "+rds) {
+				t.Errorf("%s/%s: the RDS line must be there, commented (the table exists on RDS only):\n%s", k, flavor, b(k))
+			}
+		}
+		// The Connect screen's RDS box swaps the live line in; unticked, the
+		// block does not say it twice.
+		if strings.Contains(b("connectNone"), "rds_configuration") {
+			t.Errorf("connectNone/%s: the RDS line shows beside the box that adds it:\n%s", flavor, b("connectNone"))
 		}
 		// With no password every line is commented, the scoped ones too.
-		for _, l := range strings.Split(b("noPassword"), "\n") {
-			if l != "" && !strings.HasPrefix(l, "--") {
-				t.Errorf("noPassword/%s: a runnable line with no password: %q", flavor, l)
+		for _, k := range []string{"noPassword", "noPasswordNone"} {
+			for _, l := range strings.Split(b(k), "\n") {
+				if l != "" && !strings.HasPrefix(l, "--") {
+					t.Errorf("%s/%s: a runnable line with no password: %q", k, flavor, l)
+				}
 			}
 		}
 		if !strings.Contains(b("noPassword"), "-- "+sel("shop")) {
 			t.Errorf("noPassword/%s: the scoped line is gone from the commented block:\n%s", flavor, b("noPassword"))
+		}
+	}
+}
+
+// grantSelectOnEverything is a GRANT, live or commented out, that gives
+// SELECT (alone or in a list) on every database (#3528). The REPLICATION and
+// snapshot privileges exist only ON *.* and do not match.
+var grantSelectOnEverything = regexp.MustCompile(`(?i)^\s*(--\s*)?GRANT\s[^;]*\bSELECT\b[^;]*\bON\s+\*\.\*`)
+
+// TestGrantBlocksNeverGrantSelectOnEverything (#3528): whatever the form
+// holds (user, password, the RDS box, either screen, any schemas), no line
+// of the SQL the web interface shows grants SELECT ON *.*, commented lines
+// included: a commented alternative is one keystroke from being run.
+func TestGrantBlocksNeverGrantSelectOnEverything(t *testing.T) {
+	for _, l := range []string{
+		"GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';",
+		"-- GRANT SELECT ON *.* TO x;", "GRANT SELECT, SHOW VIEW ON *.* TO 'u'@'%';",
+	} {
+		if !grantSelectOnEverything.MatchString(l) {
+			t.Fatalf("the rule misses %q", l)
+		}
+	}
+	for _, l := range []string{
+		"GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';",
+		"GRANT SELECT, SHOW VIEW ON `shop`.* TO 'dbtrail'@'%';", "GRANT SELECT ON mysql.rds_configuration TO x;",
+		"GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';",
+	} {
+		if grantSelectOnEverything.MatchString(l) {
+			t.Fatalf("the rule flags %q", l)
+		}
+	}
+	var blocks []map[string]string
+	renderGrants(t, `
+const all = [];
+for (const [u, p, saved] of [["dbtrail", "Pw-1", false], ["", "", false], ["dbtrail", "", true], ["dbtrail", "", false], ["d\\b", "Pw-1", false]])
+  for (const managed of [false, true]) for (const connect of [false, true])
+    for (const s of [undefined, "", " , ", "shop", "shop,billing", "information_schema", "*", "shop\nother"])
+      all.push(grantBlocks(u, p, saved, managed, connect, s));
+console.log(JSON.stringify(all));`, &blocks)
+	if len(blocks) != 5*2*2*8 {
+		t.Fatalf("rendered %d blocks", len(blocks))
+	}
+	for _, b := range blocks {
+		for flavor, text := range b {
+			for _, l := range strings.Split(text, "\n") {
+				if grantSelectOnEverything.MatchString(l) {
+					t.Errorf("%s: a line grants SELECT on every database: %q\n%s", flavor, l, text)
+				}
+			}
 		}
 	}
 }
