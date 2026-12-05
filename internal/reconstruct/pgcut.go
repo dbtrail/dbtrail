@@ -303,6 +303,16 @@ const pgRunEndAttempts = 3
 // witness id is again a row of the same transaction; that index follows the
 // same source from about the same start, and the rows below the floor are
 // those same transactions.
+//
+// It rests on ONE writer making the index's rows visible in id order: today
+// the TxnBatcher of a capture run (pgstreamrun), one goroutine, each batch
+// committed before the next begins. A row only ever appears above every row
+// a search could have seen. Writers committing in parallel would break that:
+// a transaction holding id 2 that commits after the one holding id 3 is
+// invisible to a search that then remembers a floor past 3, and every later
+// search starts above it (a reproduction ended a run at 0x1030 instead of
+// 0x101F: the copy ahead of the change it should have stopped before).
+// Parallelizing writes to the index means revisiting this floor first.
 var pgCutFloors = &cutFloorStore{m: map[string]cutFloor{}}
 
 // resolvePGRunEnd reads a run's pgRunEnd at the point at, searching from the
@@ -361,6 +371,7 @@ func resolvePGRunEndFloored(ctx context.Context, db *sql.DB, at time.Time, floor
 		}
 		var floor uint64
 		if floored {
+			// Sound only with one writer in id order: see pgCutFloors.
 			floor = pgCutFloors.floorFor(ctx, db, newest.index, at)
 		}
 		cut, cutID, err = pgFirstEventPast(ctx, db, at, floor)
