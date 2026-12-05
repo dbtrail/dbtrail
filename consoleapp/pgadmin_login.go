@@ -324,7 +324,7 @@ func (a *pgAdminLogin) login(ctx context.Context, remote net.Addr, user, _ strin
 	done, delay, wait, refused := a.reserve(key)
 	if refused {
 		return nil, &pgshim.Error{Code: "28000", Message: fmt.Sprintf(
-			"too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1)}
+			"too many failed logins with the web console's login from this address or its network; try again in %ds", int(wait.Seconds())+1)}
 	}
 	// Kept as a failure only when the console said the password is wrong;
 	// given back for any other answer, or none.

@@ -60,6 +60,9 @@ func TestLoginCountsTheClientARouterNames(t *testing.T) {
 		req := httptest.NewRequest("POST", "http://127.0.0.1:8090/api/auth/login", strings.NewReader(`{"username":"admin","password":"`+password+`"}`))
 		req.RemoteAddr = "127.0.0.1:40000"
 		req.Header.Set("Content-Type", "application/json")
+		if proof == "valid" {
+			proof = RouterProofFor(srv.localToken, client)
+		}
 		if client != "" || proof != "" {
 			req.Header.Set(RouterClientHeader, client)
 			req.Header.Set(RouterProofHeader, proof)
@@ -67,7 +70,7 @@ func TestLoginCountsTheClientARouterNames(t *testing.T) {
 		srv.Handler().ServeHTTP(rec, req)
 		return rec.Code
 	}
-	tok := RouterProofFor(srv.localToken)
+	const tok = "valid"
 	for minute := range 4 {
 		for i := range ipShortMax {
 			if code := login("203.0.113.66", tok, "Wr0ng"); code != 401 {
@@ -155,22 +158,29 @@ func routerServer(t *testing.T) *Server {
 	return srv
 }
 
-// Clients a router names have a global gate of their own: past it the next
-// named client is refused, while remote browsers and a browser on this
-// machine are not, and their own gate is not filled by the router's guesses.
+// Clients a router names have a global gate of their own: past it each
+// named login waits, never refused (6 addresses guessing must not keep the
+// real admin out), while remote browsers and a browser on this machine do
+// not wait, and their own gate is not filled by the router's guesses.
 func TestRouterLoginsHaveTheirOwnGlobalGate(t *testing.T) {
 	srv := routerServer(t)
-	proof := RouterProofFor(srv.localToken)
+	proof := func(c string) string { return RouterProofFor(srv.localToken, c) }
 	for i := range globalMax {
-		if code := routerLogin(t, srv, "127.0.0.1", fmt.Sprintf("198.51.100.%d", i+1), proof, "Wr0ng"); code != 401 {
+		c := fmt.Sprintf("198.51.100.%d", i+1)
+		if code := routerLogin(t, srv, "127.0.0.1", c, proof(c), "Wr0ng"); code != 401 {
 			t.Fatalf("failure %d: %d, want 401", i, code)
 		}
 	}
-	if code := routerLogin(t, srv, "127.0.0.1", "203.0.113.9", proof, "right-Pass-1"); code != 429 {
-		t.Errorf("a new named client past the routers' global count: %d, want 429", code)
+	start := time.Now()
+	if code := routerLogin(t, srv, "127.0.0.1", "203.0.113.9", proof("203.0.113.9"), "right-Pass-1"); code != 200 {
+		t.Errorf("a new named client past the routers' global count: %d, want 200 (slowed, not refused)", code)
 	}
-	if code := routerLogin(t, srv, "192.0.2.50", "", "", "right-Pass-1"); code != 200 {
-		t.Errorf("a remote browser after the router's guesses: %d, want 200", code)
+	if waited := time.Since(start); waited < routerDelayStep {
+		t.Errorf("past the routers' global count the login waited %v, want at least %v", waited, routerDelayStep)
+	}
+	start = time.Now()
+	if code := routerLogin(t, srv, "192.0.2.50", "", "", "right-Pass-1"); code != 200 || time.Since(start) >= routerDelayStep {
+		t.Errorf("a remote browser after the router's guesses: %d after %v, want 200 at once", code, time.Since(start))
 	}
 	if code := routerLogin(t, srv, "127.0.0.1", "", "", "right-Pass-1"); code != 200 {
 		t.Errorf("a browser on this machine after the router's guesses: %d, want 200", code)
@@ -187,28 +197,48 @@ func TestRouterGlobalCountsWhenTheMapIsFull(t *testing.T) {
 	for i := range globalMax {
 		l.fail(fmt.Sprintf("172.16.%d.1", i), sourceRouter)
 	}
-	if ok, _ := l.allow("172.31.0.1", sourceRouter); ok {
+	if d := l.routerDelay(sourceRouter); d <= 0 {
 		t.Error("a full map let the routers' flood go uncounted")
+	}
+	if d := l.routerDelay(sourceRemote); d != 0 {
+		t.Errorf("a browser waits %v for the routers' guesses", d)
 	}
 }
 
-// The raw LocalAccess token is not the proof, and headers without a valid
-// proof are logged at most once a minute.
-func TestRouterProof_rawTokenRefusedAndWarnedOnce(t *testing.T) {
+// A proof is bound to the client it names: the raw token, or a proof made
+// for another client, names nobody, and the login is counted by its peer.
+// Each kind of bad header is logged at most once a minute, apart.
+func TestRouterProof_boundToTheClientAndWarnedOnce(t *testing.T) {
 	var logs strings.Builder
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(prev)
-	srv := routerServer(t)
-	for range ipShortMax {
-		if code := routerLogin(t, srv, "127.0.0.1", "198.51.100.7", srv.localToken, "Wr0ng"); code != 401 {
-			t.Fatalf("raw token: %d", code)
+	for _, tc := range []struct{ name, proof string }{
+		{"the raw token", "raw"},
+		{"a proof made for another client", "other"},
+	} {
+		srv := routerServer(t)
+		p := srv.localToken
+		if tc.proof == "other" {
+			p = RouterProofFor(srv.localToken, "203.0.113.1")
+		}
+		for range ipShortMax {
+			if code := routerLogin(t, srv, "127.0.0.1", "198.51.100.7", p, "Wr0ng"); code != 401 {
+				t.Fatalf("%s: %d", tc.name, code)
+			}
+		}
+		if code := routerLogin(t, srv, "127.0.0.1", "", "", "right-Pass-1"); code != 429 {
+			t.Errorf("%s counted as a proof: the peer was not charged (%d, want 429)", tc.name, code)
 		}
 	}
-	if code := routerLogin(t, srv, "127.0.0.1", "", "", "right-Pass-1"); code != 429 {
-		t.Errorf("the raw token counted as a proof: the peer was not charged (%d, want 429)", code)
+	srv := routerServer(t)
+	routerLogin(t, srv, "127.0.0.1", "not-an-address", RouterProofFor(srv.localToken, "not-an-address"), "Wr0ng")
+	routerLogin(t, srv, "127.0.0.1", "not-an-address", RouterProofFor(srv.localToken, "not-an-address"), "Wr0ng")
+	routerLogin(t, srv, "127.0.0.1", "198.51.100.7", "forged", "Wr0ng")
+	if n := strings.Count(logs.String(), "without a valid router proof"); n != 3 {
+		t.Errorf("the bad proof was logged %d times, want once per server (3):\n%s", n, logs.String())
 	}
-	if n := strings.Count(logs.String(), "without a valid router proof"); n != 1 {
-		t.Errorf("the bad proof was logged %d times, want once:\n%s", n, logs.String())
+	if n := strings.Count(logs.String(), "is not one"); n != 1 {
+		t.Errorf("the name that is no address was logged %d times, want once, apart from the bad proof's:\n%s", n, logs.String())
 	}
 }

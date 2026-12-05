@@ -57,7 +57,7 @@ func (p *routerProofs) set(req *http.Request, client string) {
 	if p == nil || p.srv == nil || client == "" {
 		return
 	}
-	proof, err := p.srv.RouterProof()
+	proof, err := p.srv.RouterProof(client)
 	if err == nil {
 		p.mu.Lock()
 		p.warned = ""

@@ -246,7 +246,7 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 	done, delay, wait, refused := a.reserve(key)
 	if refused {
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
-			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))
+			fmt.Sprintf("too many failed logins with the web console's login from this address or its network; try again in %ds", int(wait.Seconds())+1))
 	}
 	// Kept as a failure only when the console said the password is wrong (or
 	// refused before checking it, below); given back when it said yes, did
@@ -368,7 +368,7 @@ func (a *adminLogin) decoyFail(remote net.Addr, user string, denied error) error
 	done, delay, wait, refused := a.reserve(consoleLoginKey(remote))
 	if refused {
 		return gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
-			fmt.Sprintf("too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1))
+			fmt.Sprintf("too many failed logins with the web console's login from this address or its network; try again in %ds", int(wait.Seconds())+1))
 	}
 	time.Sleep(delay + shim.DecoyDelay)
 	done(true)

@@ -22,7 +22,7 @@ import (
 // ignored: the login is counted by the address it comes from, as any other.
 //
 // The proof is not the token: the token is full access to /api, while the
-// proof only lets its holder name the client of a login. The router sends it
+// proof only lets its holder name that one client of a login. The router sends it
 // to the web interface address it was given, the one it already sends the
 // client's password to (in Docker that is the service's name, which the
 // LocalAccess file cannot know), so a wrong address loses no more than the
@@ -31,7 +31,7 @@ const (
 	// RouterClientHeader names the client address (or IPv6 /64) a login
 	// passed on by a router comes from.
 	RouterClientHeader = "X-Dbtrail-Router-Client"
-	// RouterProofHeader carries RouterProofFor(token) beside it.
+	// RouterProofHeader carries RouterProofFor(token, client) beside it.
 	RouterProofHeader = "X-Dbtrail-Router-Proof"
 )
 
@@ -49,10 +49,12 @@ const (
 	sourceRouter
 )
 
-// RouterProofFor is the proof a router sends for the LocalAccess token tok.
-func RouterProofFor(tok string) string {
+// RouterProofFor is the proof a router sends for the LocalAccess token tok and
+// the client it names: bound to that client, so a proof seen on the wire
+// names nobody else.
+func RouterProofFor(tok, client string) string {
 	m := hmac.New(sha256.New, []byte(tok))
-	m.Write([]byte("dbtrail router client v1"))
+	m.Write([]byte("dbtrail router client v1|" + client))
 	return hex.EncodeToString(m.Sum(nil))
 }
 
@@ -69,7 +71,7 @@ func (s *Server) loginClient(r *http.Request) (string, loginSource) {
 		return peer, src
 	}
 	if s.localAccessPath == "" || s.localToken == "" ||
-		subtle.ConstantTimeCompare([]byte(proof), []byte(RouterProofFor(s.localToken))) != 1 {
+		subtle.ConstantTimeCompare([]byte(proof), []byte(RouterProofFor(s.localToken, named))) != 1 {
 		s.loginLimiter.warnRouterName("console login: a request named the client it passes on without a valid router proof; it is counted by its own address", peer)
 		return peer, src
 	}
@@ -102,10 +104,10 @@ func routerClientKey(v string) (string, bool) {
 // it names (RouterProofHeader), from the LocalAccess file beside the
 // console's login file read now: a console restart makes a new token. A
 // missing file wraps os.ErrNotExist.
-func (s *Server) RouterProof() (string, error) {
+func (s *Server) RouterProof(client string) (string, error) {
 	acc, err := ReadLocalAccess(LocalAccessPath(s.authPath))
 	if err != nil {
 		return "", err
 	}
-	return RouterProofFor(acc.Token), nil
+	return RouterProofFor(acc.Token, client), nil
 }

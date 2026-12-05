@@ -208,6 +208,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
 		return
 	}
+	// Guesses through routers past their global count wait, never refused.
+	if d := s.loginLimiter.routerDelay(src); d > 0 {
+		t := time.NewTimer(d)
+		select {
+		case <-t.C:
+		case <-r.Context().Done():
+			t.Stop()
+			return
+		}
+	}
 
 	var req struct {
 		Username string `json:"username"`

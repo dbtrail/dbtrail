@@ -1446,8 +1446,9 @@ listener, its own workers, its own memory.
     with a proof derived from the token of the `console-cli.json` file
     beside the console's login file (in the Docker compose file the routers
     read it from the shared state volume), so one client guessing keeps out
-    that client only. Failed logins through routers have a total limit of
-    their own (30 a minute), apart from the browsers'. A router that cannot
+    that client only. Past 30 failed logins a minute through routers, each
+    login through a router waits a little longer (up to 3 s), never refused,
+    and browsers do not wait. A router that cannot
     read that file says so in its log, and then the web interface counts the
     failures of every client together.
   - **Each admin connection holds one web interface session**, closed with

@@ -65,8 +65,8 @@ type loginLimiter struct {
 	// routerGlobal is the global gate of the clients routers name
 	// (sourceRouter), apart from the browsers' one.
 	routerGlobal failWindow
-	// lastRouterWarn throttles warnRouterName like lastLogged.
-	lastRouterWarn time.Time
+	// routerWarned throttles warnRouterName like lastLogged, per message.
+	routerWarned map[string]time.Time
 }
 
 func newLoginLimiter() *loginLimiter {
@@ -113,11 +113,8 @@ func (l *loginLimiter) allow(ip string, src loginSource) (bool, time.Duration) {
 			l.logThrottledLocked(now, "global")
 			return false, l.global.retryAfter(now, globalWindow)
 		}
-	case sourceRouter:
-		if l.routerGlobal.observe(now, globalWindow) >= globalMax {
-			l.logThrottledLocked(now, "router")
-			return false, l.routerGlobal.retryAfter(now, globalWindow)
-		}
+		// The routers' gate slows, it never refuses (routerDelay): a refusal there
+		// would let anyone, from addresses of their own, keep the real admin out.
 	}
 	w := l.perIP[ip]
 	if w == nil {
@@ -219,12 +216,42 @@ func (l *loginLimiter) warnRouterName(msg, peer string) {
 	}
 	now := l.now()
 	l.mu.Lock()
-	say := now.Sub(l.lastRouterWarn) >= globalWindow
+	say := now.Sub(l.routerWarned[msg]) >= globalWindow
 	if say {
-		l.lastRouterWarn = now
+		if l.routerWarned == nil {
+			l.routerWarned = map[string]time.Time{}
+		}
+		l.routerWarned[msg] = now
 	}
 	l.mu.Unlock()
 	if say {
 		slog.Warn(msg+" (said once a minute)", "remote", peer)
 	}
+}
+
+// Past the routers' global count, each login a router passes on waits this
+// much longer per failure over it, up to routerMaxDelay, before the password
+// is checked: it caps the bcrypt work guesses through routers can cause
+// without refusing anyone.
+const (
+	routerDelayStep = 100 * time.Millisecond
+	routerMaxDelay  = 3 * time.Second
+)
+
+// routerDelay is how long a login from src waits before it is checked: zero
+// but for a client a router named while the routers' window is past its
+// count.
+func (l *loginLimiter) routerDelay(src loginSource) time.Duration {
+	if l == nil || src != sourceRouter {
+		return 0
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	over := l.routerGlobal.observe(now, globalWindow) - globalMax + 1
+	if over <= 0 {
+		return 0
+	}
+	l.logThrottledLocked(now, "router")
+	return min(time.Duration(over)*routerDelayStep, routerMaxDelay)
 }

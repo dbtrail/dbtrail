@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,7 +159,7 @@ func TestRouterProofs_saysWhyOnce(t *testing.T) {
 	p := &routerProofs{srv: srv, prefix: "PostgreSQL router:"}
 	req := httptest.NewRequest("POST", base+"/api/auth/login", nil)
 	p.set(req, "10.0.0.5")
-	if got := req.Header.Get(console.RouterProofHeader); got != console.RouterProofFor(acc.Token) || got == acc.Token || req.Header.Get(console.RouterClientHeader) != "10.0.0.5" {
+	if got := req.Header.Get(console.RouterProofHeader); got != console.RouterProofFor(acc.Token, "10.0.0.5") || got == acc.Token || req.Header.Get(console.RouterClientHeader) != "10.0.0.5" {
 		t.Errorf("sent client %q proof %q; want the derived proof, never the token", req.Header.Get(console.RouterClientHeader), got)
 	}
 	// No console here at all: the file is missing.
@@ -197,6 +198,23 @@ func TestRouterLogin_byTheConsolesServiceName(t *testing.T) {
 		t.Fatalf("the admin from another address, the console named as in Docker: %v", perr)
 	}
 	b.Close()
+
+	// The MySQL port, the same way.
+	srv2, base2, _ := proofConsole(t)
+	addr2 := strings.TrimPrefix(base2, "http://")
+	_, port2, _ := net.SplitHostPort(addr2)
+	dial2 := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr2)
+	}}
+	my := newAdminLoginOver(srv2, "http://bintrail:"+port2, dial2)
+	for range adminLoginFailures {
+		_, _ = my.verify(tcpAddr("203.0.113.66"), "admin", "Wr0ng-guess-77")
+	}
+	tok, err := my.verify(tcpAddr("198.51.100.7"), "admin", pgAdminPassword)
+	if err != nil {
+		t.Fatalf("the admin from another address on the MySQL port, the console named as in Docker: %v", err)
+	}
+	my.logout(tok.(*adminSession))
 }
 
 // IPv6 clients are counted by their /64 on the MySQL port too, and the PG
@@ -228,13 +246,25 @@ func TestAdminLogin_ipv6CountedBy64(t *testing.T) {
 // The router's requests to the web interface never go through a proxy from
 // the environment.
 func TestConsoleTransport_noProxy(t *testing.T) {
-	rt := consoleTransport("http://bintrail:8090", nil)
-	if h, ok := rt.(consoleHostTransport); ok {
-		rt = h.next
+	var hits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("http_proxy", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	// A name that does not resolve: without a proxy the request fails to
+	// connect; through one it would reach the proxy.
+	a := newPGAdminLogin(pgAdminConsole(t, pgAdminPassword), "http://dbtrail-console.invalid:8090", nil)
+	a.sleep = func(context.Context, time.Duration) {}
+	if _, perr := a.login(context.Background(), tcpAddr("10.0.0.5"), "admin", "postgres", pgAdminPassword, func() {}); perr == nil || perr.Code != "08004" {
+		t.Fatalf("a web interface that does not resolve: %v, want 08004", perr)
 	}
-	tr, ok := rt.(*http.Transport)
-	if !ok || tr.Proxy != nil {
-		t.Fatalf("the router's transport %T may use a proxy", rt)
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the login went through the environment's proxy (%d requests): it carries the client's password", n)
 	}
 }
 
