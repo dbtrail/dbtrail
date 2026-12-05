@@ -977,7 +977,8 @@ func (k *tailKeeper) failBuild(key string, b *tailBuild, t views.BaselineTable, 
 //   - the newer cut is after the older one: one that moved back or did not
 //     move is another copy, not a later point of the same one (except, for a
 //     PostgreSQL source, the same point carried by an update from the same
-//     read of the source: pgSameFloorStands);
+//     read of the source, or the very file the tail was read over, linked
+//     into the newer snapshot: pgSameFloorStands);
 //   - the newer cut's last event id is not below the older's: the tail did
 //     not read the ids the newer window would;
 //   - the cursor has folded everything the newer cut holds (reached): an

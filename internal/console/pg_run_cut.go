@@ -139,9 +139,24 @@ func (x *pgTailSource) runCutFloor(t views.BaselineTable, c pgCut) tailFloor {
 // same recorded changes over it, through the same point: the same rows. A
 // source with no change between two updates ends both at the same point, and
 // without this the tail was built again at the second.
+//
+// Or, with no run cut at all, when t's file IS the file e's tail was read
+// over (pgSameFile): an update that carries a table forward links that file
+// into its new folder. One file from one floor is one window, the window a
+// build over t would read. This is the case of a table nobody writes that a
+// full read loaded: its file keeps its read position, so runCutFloor never
+// moves its floor and no run cut speaks for it, and the tail was built again
+// at every snapshot update. The table had no tail until the build ended:
+// seconds on an idle machine, minutes under load, every snapshot interval.
 func (k *tailKeeper) pgSameFloorStands(e *tailEntry, t views.BaselineTable, to tailFloor) bool {
 	src, ok := k.src.(pgChainSource)
-	if !ok || to.reachID == 0 {
+	if !ok {
+		return false
+	}
+	if pgSameFile(e.table.Path, t.Path) {
+		return true
+	}
+	if to.reachID == 0 {
 		return false
 	}
 	return src.KeepsChainOver(e.table, t)
