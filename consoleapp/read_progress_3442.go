@@ -508,13 +508,20 @@ func firstSnapshotEstimateLine(name string, est console.ReadEstimate) string {
 	return line
 }
 
+// firstSnapshotMachineNote is said by `server add` for a MySQL or MariaDB
+// server before its first snapshot (#3521). Measured: with the dump on the
+// source's own machine, the application stalled for seconds whatever the
+// dump's settings; with DBTrail on another machine it did not.
+const firstSnapshotMachineNote = "Run DBTrail on a different machine from the source: the first snapshot reads with 4 connections at once, and on the source's own machine it takes processors from your application."
+
 // printFirstSnapshotNext ends `server add` (#3442): how big the first
-// snapshot is and roughly how long it takes, then the command that takes it.
+// snapshot is and roughly how long it takes, note when it is not "", then
+// the command that takes it.
 // The size is asked of the daemon, which reads it on the source as the read
 // itself will. A DBTrail that does not answer it (older, snapshots not
 // enabled, a source that did not say) leaves the size out: the add worked,
 // and an estimate is not worth an error.
-func printFirstSnapshotNext(ctx context.Context, c *ctlClient, res ctlCheckResponse, out io.Writer) {
+func printFirstSnapshotNext(ctx context.Context, c *ctlClient, res ctlCheckResponse, note string, out io.Writer) {
 	if res.Server != nil && res.Server.ID != "" {
 		var got struct {
 			Estimate *console.ReadEstimate `json:"estimate"`
@@ -522,6 +529,9 @@ func printFirstSnapshotNext(ctx context.Context, c *ctlClient, res ctlCheckRespo
 		if err := c.do(ctx, http.MethodGet, snapshotRoute(res.Server.ID)+"/estimate", nil, &got); err == nil && got.Estimate != nil {
 			fmt.Fprintln(out, firstSnapshotEstimateLine(res.Name, *got.Estimate))
 		}
+	}
+	if note != "" {
+		fmt.Fprintln(out, note)
 	}
 	fmt.Fprintf(out, "Next, the first copy of its tables:  %sbintrail-console snapshot run %s\n", sudoPrefix(), res.Name)
 }

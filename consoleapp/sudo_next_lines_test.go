@@ -31,7 +31,7 @@ func TestNextLinesKeepSudo(t *testing.T) {
 			t.Setenv("SUDO_USER", c.user)
 			asProg(t, c.prog)
 			var add bytes.Buffer
-			printFirstSnapshotNext(context.Background(), nil, ctlCheckResponse{Name: "shop"}, progWriter{&add})
+			printFirstSnapshotNext(context.Background(), nil, ctlCheckResponse{Name: "shop"}, "", progWriter{&add})
 			if want := "Next, the first copy of its tables:  " + c.prefix + " snapshot run shop\n"; add.String() != want {
 				t.Errorf("server add\n got %q\nwant %q", add.String(), want)
 			}

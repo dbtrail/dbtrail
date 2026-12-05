@@ -772,6 +772,15 @@ How a MySQL or MariaDB backup started from DBTrail makes all its threads see one
 - Environment variable: `BINTRAIL_CONSOLE_BASELINE_LOCK_MODE`
 - Read by: watch.
 
+### `console-baseline-compress`
+
+Set to 1 or true to have the MySQL or MariaDB source compress what a snapshot reads. Off by default: the source compresses on its own processors, which slows your application while the snapshot reads, and the read takes longer. Turn it on only for a slow link between DBTrail and the source, where the 2 to 3 times more bytes sent without it matter more. Any other value is logged and leaves it off. No effect on PostgreSQL.
+
+- Default: off.
+- Example: `console-baseline-compress = 1`
+- Environment variable: `BINTRAIL_CONSOLE_BASELINE_COMPRESS`
+- Read by: watch.
+
 ### `console-archive-staging`
 
 A local folder where old index partitions are written as Parquet files before they are uploaded to a server's archive S3 bucket and then deleted locally.
