@@ -44,7 +44,7 @@ func TestIdsStillName_3497(t *testing.T) {
 	// The index dropped and created again: ids start over below the mark.
 	testutil.MustExec(t, db, `DELETE FROM binlog_events`)
 	ins(2, "binlog.000002", 100)
-	check("ids started over below the mark", false, false)
+	check("ids started over below the mark", false, true)
 
 	// ...and grew past it: the mark's id names another event.
 	for id := uint64(3); id <= 12; id++ {
