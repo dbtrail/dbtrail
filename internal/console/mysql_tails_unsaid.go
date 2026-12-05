@@ -101,7 +101,7 @@ func mysqlTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bo
 }
 
 // mysqlNothingMissing says that a statement given mysqlNothingCapturedReason
-// misses nothing, so it gets no warning at all (#3538): capture is KNOWN to
+// misses nothing, so it gets no warning at all (#3547): capture is KNOWN to
 // have held every change the source had at an instant within caughtUpWindow
 // of now (the caught-up stamp, captureSample.caughtUp), and copyUnchanged's
 // proof, from that instant, finds no change of tables since their snapshots

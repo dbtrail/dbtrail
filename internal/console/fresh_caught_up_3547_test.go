@@ -5,10 +5,10 @@ import (
 	"time"
 )
 
-// #3538: the caught-up stamp lets an empty index's answer off its warning
+// #3547: the caught-up stamp lets an empty index's answer off its warning
 // only while it is known to be recent: read within captureReadEvery before
 // now and not after it, and within caughtUpWindow of now on either side.
-func TestCaughtUpWatermark_3538(t *testing.T) {
+func TestCaughtUpWatermark_3547(t *testing.T) {
 	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
 	fresh := captureSample{caughtUp: now.Add(-5 * time.Second), readAt: now.Add(-time.Second)}
 	cases := []struct {

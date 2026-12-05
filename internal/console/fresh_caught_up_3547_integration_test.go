@@ -15,7 +15,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/views"
 )
 
-// #3538: in fresh mode, while the index holds no captured change, a MySQL
+// #3547: in fresh mode, while the index holds no captured change, a MySQL
 // port statement is answered from the snapshot with #3215's warning in its
 // own words (mysqlNothingCapturedReason) unless capture is KNOWN to be caught
 // up with the source and nothing changed since the snapshot: then nothing
@@ -65,7 +65,7 @@ func checkSilent(t *testing.T, r *unchangedRig, q *SQLOnCopy, res sqlsandbox.Res
 // Capture caught up, nothing captured: no warning, for a table keyed by an
 // integer and one keyed by text, routed and not, with capture in GTID mode
 // and in position mode. The same rig with no stamp gives the warning first.
-func TestIntegrationFreshCaughtUpNothingCapturedSilent_3538(t *testing.T) {
+func TestIntegrationFreshCaughtUpNothingCapturedSilent_3547(t *testing.T) {
 	for _, mode := range []string{"gtid", "position"} {
 		for _, key := range []string{"int", "text"} {
 			t.Run(mode+" mode, "+key+" key", func(t *testing.T) {
@@ -97,7 +97,7 @@ func TestIntegrationFreshCaughtUpNothingCapturedSilent_3538(t *testing.T) {
 
 // Capture not known to be caught up, or something since the snapshot the
 // stamp does not cover: the warning stays, in the nothing-captured words.
-func TestIntegrationFreshNothingCapturedNotKnownSaid_3538(t *testing.T) {
+func TestIntegrationFreshNothingCapturedNotKnownSaid_3547(t *testing.T) {
 	cases := []struct {
 		name  string
 		setup func(r *unchangedRig, tbl views.BaselineTable)
@@ -152,7 +152,7 @@ func TestIntegrationFreshNothingCapturedNotKnownSaid_3538(t *testing.T) {
 // With capture caught up, the first change captured (of another table) ends
 // the nothing-captured case: a table that cannot have a tail gets #3215's
 // usual warning, and one that can reads its tail, as before.
-func TestIntegrationFreshCaughtUpFirstChange_3538(t *testing.T) {
+func TestIntegrationFreshCaughtUpFirstChange_3547(t *testing.T) {
 	r := newUnsaidRig(t)
 	text := textKeyTable(r)
 	good := r.table(nil)
@@ -177,7 +177,7 @@ func TestIntegrationFreshCaughtUpFirstChange_3538(t *testing.T) {
 // so a change indexed after the statement found the index empty is seen;
 // and it says nothing is missing only for a statement of a known server,
 // over the index's tail source, with the tables capture records known.
-func TestIntegrationMySQLNothingMissing_3538(t *testing.T) {
+func TestIntegrationMySQLNothingMissing_3547(t *testing.T) {
 	r, k := newTailRig(t)
 	tbl := r.table(nil)
 	stampCaughtUp(r, 5*time.Second)

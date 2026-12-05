@@ -622,7 +622,7 @@ func (s *Server) copyUnchanged(ctx context.Context, b *bundle, id string, tables
 // at now, before anything below asks the index): the same proof over another
 // source of "capture held everything the source had at wm.Through", the
 // caught-up stamp an empty index's fresh-mode answer is let off its warning
-// by (mysqlNothingMissing, #3538). lossSince is the capture-loss rule:
+// by (mysqlNothingMissing, #3547). lossSince is the capture-loss rule:
 // captureLossSince for the GTID watermark, tailCaptureLoss (the same rule
 // without GTID mode, which only a GTID comparison needs) for the stamp.
 func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tables []views.BaselineTable, wm CaptureWatermark, now time.Time, within time.Duration,
