@@ -615,7 +615,18 @@ func (s *Server) copyUnchanged(ctx context.Context, b *bundle, id string, tables
 	// budget below: the answer is normally a remembered one, and when it is
 	// not, the read of the source has its own bound.
 	now := time.Now()
-	wm := s.captureWatermarkFor(ctx, id, b)
+	return s.copyUnchangedAt(ctx, b, id, tables, s.captureWatermarkFor(ctx, id, b), now, within, captureLossSince)
+}
+
+// copyUnchangedAt is copyUnchanged with the watermark already read (wm, read
+// at now, before anything below asks the index): the same proof over another
+// source of "capture held everything the source had at wm.Through", the
+// caught-up stamp an empty index's fresh-mode answer is let off its warning
+// by (mysqlNothingMissing, #3538). lossSince is the capture-loss rule:
+// captureLossSince for the GTID watermark, tailCaptureLoss (the same rule
+// without GTID mode, which only a GTID comparison needs) for the stamp.
+func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tables []views.BaselineTable, wm CaptureWatermark, now time.Time, within time.Duration,
+	lossSince func(*status.StreamStateInfo, time.Time) string) string {
 	if why := captureBehind(wm, now, within); why != "" {
 		return why
 	}
@@ -670,7 +681,7 @@ func (s *Server) copyUnchanged(ctx context.Context, b *bundle, id string, tables
 	}
 	// A row in stream_state is also what makes the event-id floor an order:
 	// a stream wrote this index (query.StreamCaptured).
-	if why := captureLossSince(st, sourceRead); why != "" {
+	if why := lossSince(st, sourceRead); why != "" {
 		return why
 	}
 	if wm.StillHolds != nil && !wm.StillHolds(st.GTIDSet.String) {

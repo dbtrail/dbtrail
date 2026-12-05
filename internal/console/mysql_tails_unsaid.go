@@ -100,6 +100,62 @@ func mysqlTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bo
 	return unsaid
 }
 
+// mysqlNothingMissing says that a statement given mysqlNothingCapturedReason
+// misses nothing, so it gets no warning at all (#3538): capture is KNOWN to
+// have held every change the source had at an instant within caughtUpWindow
+// of now (the caught-up stamp, captureSample.caughtUp), and copyUnchanged's
+// proof, from that instant, finds no change of tables since their snapshots
+// (no event after the cut, no schema change, no loss or drop in capture, no
+// change of source server, capture begun at or before each snapshot, every
+// table one capture records). Anything not known keeps the warning: no
+// server id, a tail source that is not the index's, which tables capture
+// records not known, no stamp or one not within the window, a sample that
+// could not be read, any reason the proof gives.
+//
+// The stamp is read FIRST and the index after (copyUnchangedAt's order): a
+// change indexed between the statement's read of the index (holds) and the
+// stamp is found by the proof's own lookups.
+//
+// What the window leaves, said plainly: a change committed on the source
+// within the last caughtUpWindow (plus captureReadEvery for the sample kept)
+// that capture has not indexed yet is not seen, the bound the copy's lag
+// number already has. A capture cut from the source keeps its last stamp
+// until it ages past the window: the warning comes back after about
+// caughtUpWindow + captureReadEvery.
+func (s *Server) mysqlNothingMissing(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) bool {
+	id, ok := tailsFor(ctx)
+	if !ok || b == nil || b.db == nil || k == nil || len(tables) == 0 {
+		return false
+	}
+	src, ok := k.src.(*indexTailSource)
+	if !ok || src.capturesUnknown {
+		return false
+	}
+	now := time.Now()
+	sample, have := s.captureSampleFor(ctx, b, id)
+	wm := caughtUpWatermark(now, sample, have)
+	if wm.Through.IsZero() {
+		return false
+	}
+	wm.Captures = src.captures
+	return s.copyUnchangedAt(ctx, b, id, tables, wm, now, caughtUpWindow, tailCaptureLoss) == ""
+}
+
+// caughtUpWatermark is the capture watermark the caught-up stamp of sample
+// gives at now: Through is the stamp when the sample was read (have), within
+// captureReadEvery before now and not after it, and the stamp is within
+// caughtUpWindow of now on either side (behindBeforeRun's rule); zero
+// otherwise.
+func caughtUpWatermark(now time.Time, sample captureSample, have bool) CaptureWatermark {
+	if !have || sample.caughtUp.IsZero() || sample.readAt.After(now) || now.Sub(sample.readAt) > captureReadEvery {
+		return CaptureWatermark{}
+	}
+	if d := now.Sub(sample.caughtUp); d > caughtUpWindow || d < -caughtUpWindow {
+		return CaptureWatermark{}
+	}
+	return CaptureWatermark{Through: sample.caughtUp}
+}
+
 // mysqlHoldsUnreadSaid is when mysqlNoteHoldsUnread last logged, for the
 // process.
 var mysqlHoldsUnreadSaid struct {

@@ -1616,8 +1616,20 @@ heavy report over it would go there meanwhile. The router's `/status` counts
 these answers on routing connections per server under
 `heavy_older_on_copy`, as `tails_not_ready`. While the index holds no captured
 change at all, the warning says that instead (`no change of this server has
-been captured yet`), so a capture that never recorded anything shows. Three
-cases say nothing, as in fast mode: a statement on a routing connection whose
+been captured yet`), so a capture that never recorded anything shows, unless
+capture is known to be caught up with your MySQL and nothing changed since the
+snapshot: then nothing is missing and nothing is said. Known means capture
+was caught up (its last caught-up mark, from your MySQL's replication
+heartbeats) within the last 60 seconds, and since the snapshot the index
+records no schema change of the tables, no loss in capture, no change of
+source server, and holds every change from before the snapshot on; each table
+is one capture records. Anything not known keeps the warning: right after
+capture is cut from your MySQL, or falls behind, it comes back within about
+90 seconds (the 60 seconds of the mark, plus up to 30 that the router keeps
+what it read of capture's state). A write that reached your MySQL in the
+last of those seconds and is not captured yet is not seen, as for the
+answer's lag. Three
+other cases say nothing, as in fast mode: a statement on a routing connection whose
 tables the router checked are unchanged on the source (`tables_unchanged`), a
 statement whose tables the port cannot tell from its text (below), and one
 whose only tables without a tail have a snapshot that does not record its
