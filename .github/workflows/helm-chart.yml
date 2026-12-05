@@ -1,16 +1,18 @@
-# Lints and renders the Helm chart (deploy/helm/dbtrail), and checks that
-# wrong values are refused in words. It runs when the chart changes, and when
-# docker-compose.yml does: the chart's history store must stay the same MySQL,
-# with the same options. And when docs/CHANGELOG.md does: Chart.yaml must name
-# the newest release (check-version.sh).
+# Lints and renders the Helm charts (deploy/helm/dbtrail, and
+# deploy/helm/dbtrail-postgres for PostgreSQL servers), and checks that wrong
+# values are refused in words. It runs when a chart changes, and when
+# docker-compose.yml does: each chart's history store must stay the same
+# MySQL, with the same options. And when docs/CHANGELOG.md does: each
+# Chart.yaml must name the newest release (check-version.sh). And when
+# release.yaml does: it must check both charts against the tag.
 name: helm-chart
 
 on:
   push:
     branches: [main]
-    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml']
+    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml', '.github/workflows/release.yaml']
   pull_request:
-    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml']
+    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml', '.github/workflows/release.yaml']
 
 concurrency:
   group: helm-chart-${{ github.event.pull_request.number || github.run_id }}
@@ -34,3 +36,5 @@ jobs:
           version: ${{ matrix.helm }}
       - name: Lint, render, and refuse wrong values
         run: bash deploy/helm/test.sh
+      - name: The same for the PostgreSQL chart
+        run: bash deploy/helm/test-postgres.sh
