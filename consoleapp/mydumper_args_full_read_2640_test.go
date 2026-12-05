@@ -16,7 +16,6 @@ func TestBuildConsoleMydumperArgs_fullReadIsUnchanged_2640(t *testing.T) {
 		"--port", "3306",
 		"--user", "u",
 		"--threads", "4",
-		"--compress-protocol",
 		"--complete-insert",
 	}
 	lock := []string{"--sync-thread-lock-mode", "FTWRL", "--trx-tables"}

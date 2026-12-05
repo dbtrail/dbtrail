@@ -1111,7 +1111,7 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			if err == nil {
 				err = addCaptureAnswerPG(ctx, c, in, res, out)
 			}
-			printFirstSnapshotNext(ctx, c, res, out)
+			printFirstSnapshotNext(ctx, c, res, "", out)
 			return err
 		}
 		// Saved for port connect before anything is printed about the port,
@@ -1122,10 +1122,10 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 		}
 		printNewServerPort(out, res.Port, res.Name, in.FwdUser == "", saved)
 		if err := addForwardUser(ctx, c, in, res, out); err != nil {
-			printFirstSnapshotNext(ctx, c, res, out)
+			printFirstSnapshotNext(ctx, c, res, firstSnapshotMachineNote, out)
 			return err
 		}
-		printFirstSnapshotNext(ctx, c, res, out)
+		printFirstSnapshotNext(ctx, c, res, firstSnapshotMachineNote, out)
 		return nil
 	case failed > 0:
 		it := "them"
