@@ -1854,6 +1854,12 @@ func ReconstructTable(
 	if serr != nil {
 		return nil, fmt.Errorf("%s.%s: read stream_state for the event-id floor: %w", schema, table, serr)
 	}
+	// The stamp is an id, and an index dropped and created again starts its
+	// ids over (#3527): checked before it floors anything. See
+	// dropStaleEventIDFloor for why the anchor itself loses it.
+	if anchorMeta, err = dropStaleEventIDFloor(ctx, db, schema, table, anchorMeta, captured); err != nil {
+		return nil, err
+	}
 	fetchOpts.SinceEventID = eventIDFloor(anchorMeta, captured)
 	// In Parquet mode the window's upper bound is the run's binlog cut, not just
 	// the target time. This is what makes the emitted snapshot a valid anchor:
@@ -2121,6 +2127,76 @@ func eventIDFloor(anchor baseline.DumpMetadata, streamCaptured bool) uint64 {
 		return 0
 	}
 	return anchor.LastEventID
+}
+
+// dropStaleEventIDFloor returns anchor without its stamp (LastEventID 0) when
+// the index no longer vouches for it (eventIDFloorHolds), and anchor as it is
+// otherwise. No floor to take (no stamp, or no stream wrote the index): no
+// query. The stamp goes from the anchor, not only from the fetch: kept there,
+// lastEventIDFor would carry it into the files this fold writes, beside a
+// fresh event mark of the new index, and the next refresh would trust it.
+func dropStaleEventIDFloor(ctx context.Context, db *sql.DB, schema, table string, anchor baseline.DumpMetadata, captured bool) (baseline.DumpMetadata, error) {
+	floor := eventIDFloor(anchor, captured)
+	if floor == 0 {
+		return anchor, nil
+	}
+	holds, why, err := eventIDFloorHolds(ctx, db, floor, ParseEventMark(anchor.EventMark))
+	if err != nil {
+		return anchor, fmt.Errorf("%s.%s: check the event-id floor: %w", schema, table, err)
+	}
+	if !holds {
+		slog.Warn("the snapshot's event-id floor does not name events of this index any more; reading the window without it",
+			"schema", schema, "table", table, "floor", floor, "reason", why)
+		anchor.LastEventID = 0
+	}
+	return anchor, nil
+}
+
+// eventIDFloorHolds reports whether the ids of the index still name the
+// events the anchor's stamp (floor) was taken among (#3527). An index dropped
+// and created again starts event_id over from 1, and a floor from the old one
+// would then skip every new change below it, with no error.
+//
+// The anchor's event mark is the record that tells: it is written beside the
+// stamp, from the same run, and names its event by file and end position.
+//   - The mark's row is there: the same event, yes; another event, no.
+//   - The mark's row is gone: yes only while the index has reached its id
+//     (rotation took its hour, or a restarted capture's cleanup deleted it
+//     and indexed it again higher up). An index created again and still
+//     below that id answers no.
+//
+// No mark (a file written before marks were, or an index `bintrail index`
+// also wrote): yes only while the index has reached the floor. An index
+// created again that has already grown past the floor is not told from the
+// old one there; nothing the file keeps would tell it.
+//
+// why says, for a no, what was found.
+func eventIDFloorHolds(ctx context.Context, db *sql.DB, floor uint64, mark *EventMark) (holds bool, why string, err error) {
+	reach := floor
+	if mark != nil {
+		var file sql.NullString
+		var end sql.NullInt64
+		err := db.QueryRowContext(ctx, `SELECT binlog_file, end_pos FROM binlog_events WHERE event_id = ?`, mark.ID).Scan(&file, &end)
+		switch {
+		case err == nil:
+			if file.Valid && end.Valid && file.String == mark.File && uint64(end.Int64) == mark.End {
+				return true, "", nil
+			}
+			return false, fmt.Sprintf("event %d, which the snapshot's event mark names as %s:%d, is now %s:%d (the index was created again?)",
+				mark.ID, mark.File, mark.End, file.String, end.Int64), nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return false, "", fmt.Errorf("read the event the snapshot's event mark names: %w", err)
+		}
+		reach = max(reach, mark.ID)
+	}
+	var newest sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MAX(event_id) FROM binlog_events`).Scan(&newest); err != nil {
+		return false, "", fmt.Errorf("read the newest event id: %w", err)
+	}
+	if !newest.Valid || uint64(newest.Int64) < reach {
+		return false, fmt.Sprintf("the newest event id in the index is %d, below %d (the index was created again?)", newest.Int64, reach), nil
+	}
+	return true, "", nil
 }
 
 // lastEventIDFor is what a fold stamps as baseline.MetaKeyLastEventID: the
