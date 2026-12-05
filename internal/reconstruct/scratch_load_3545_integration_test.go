@@ -115,11 +115,17 @@ func TestMydumperOutput_loadsIntoTheDatabaseTheLoaderSelects(t *testing.T) {
 		}
 		return out
 	}
-	// load applies the files on ONE connection, as `mysql <db> < file` does:
-	// USE db (when given), then the statements.
+	// load applies the files on ONE new connection, as `mysql <db> < file`
+	// does: USE db (when given), then the statements. A new pool each time:
+	// a pooled connection keeps the database an earlier USE selected.
 	load := func(db string, files ...string) error {
 		t.Helper()
-		conn, err := root.Conn(ctx)
+		pool, err := config.Connect(testutil.BaseDSN() + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		conn, err := pool.Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
