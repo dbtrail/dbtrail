@@ -97,6 +97,8 @@ func findOn(t *testing.T, base string) {
 			t.Fatal(err)
 		}
 		defer udb.Close()
+		udb.SetMaxOpenConns(4) // as the console's connection
+		udb.SetMaxIdleConns(4)
 		r, err := Find(context.Background(), udb)
 		if err != nil {
 			t.Fatalf("%s: %v", u, err)
@@ -166,6 +168,25 @@ func findOn(t *testing.T, base string) {
 	// of every database there is now (measured on 11.4).
 	if maria && (got.All || !slices.Contains(got.Schemas, shop) || !slices.Contains(got.Schemas, otra)) {
 		t.Errorf("SELECT on *.* through a default role on MariaDB: got %+v, want a list of every database", got)
+	}
+
+	// An account allowed one connection at a time, with 300 databases: the
+	// probes that run at once are refused (1226) and Find goes on one at a
+	// time.
+	const many = 300
+	for i := range many {
+		mustExec(fmt.Sprintf("CREATE DATABASE `rs%d_mc_%03d`", n, i))
+	}
+	t.Cleanup(func() {
+		for i := range many {
+			_, _ = root.Exec(fmt.Sprintf("DROP DATABASE IF EXISTS `rs%d_mc_%03d`", n, i))
+		}
+	})
+	mc := user("mc", fmt.Sprintf("GRANT SELECT ON `rs%d\\_mc\\_%%`.* TO {u}", n), "ALTER USER {u} WITH MAX_USER_CONNECTIONS 1")
+	if got := find(mc); len(got.Schemas) != many || got.All {
+		t.Errorf("MAX_USER_CONNECTIONS 1: got %d databases (%+v), want %d", len(got.Schemas), got.All, many)
+	} else {
+		t.Logf("MAX_USER_CONNECTIONS 1: all %d databases found", many)
 	}
 
 	// A real table named like the probe, readable alone: its database is

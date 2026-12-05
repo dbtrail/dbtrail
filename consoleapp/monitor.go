@@ -426,6 +426,10 @@ func (m *monitorSupervisor) ReadableSchemas(ctx context.Context, e console.Serve
 		return readableschemas.Result{}, errors.New(config.ScrubDSNText(err.Error(), e.SourceDSN))
 	}
 	defer db.Close()
+	// Find's probes run four at a time; an account allowed fewer
+	// connections makes it go on one at a time.
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
 	ctx, cancel := context.WithTimeout(ctx, readableSchemasTimeout)
 	defer cancel()
 	res, err := readableschemas.Find(ctx, db)

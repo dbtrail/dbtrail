@@ -165,13 +165,20 @@ func TestFind(t *testing.T) {
 		{"a role that is not active: nothing, and the role is named",
 			mockSource{grants: []string{"GRANT USAGE ON *.* TO `u`@`%`", "GRANT `r_shop`@`%` TO `u`@`%`"}, schemata: []string{}},
 			Result{Role: true}},
-		{"capitals are kept as the server spells them; system schemas in capitals are left out",
+		{"capitals are kept as the server spells them; a user database named SYS or Mysql is one like any other",
 			mockSource{
-				grants:   []string{"GRANT SELECT ON `Shop`.* TO `u`@`%`"},
-				schemata: []string{"MYSQL", "Shop", "Sys"},
-				probe:    map[string]int{"Shop": noTable},
+				grants:   []string{"GRANT SELECT ON `Shop`.* TO `u`@`%`", "GRANT SELECT ON `SYS`.* TO `u`@`%`"},
+				schemata: []string{"Mysql", "SYS", "Shop", "mysql", "sys"},
+				probe:    map[string]int{"Mysql": denied, "SYS": noTable, "Shop": noTable},
 			},
-			Result{Schemas: []string{"Shop"}}},
+			Result{Schemas: []string{"SYS", "Shop"}, Unreadable: []string{"Mysql"}}},
+		{"a partial revoke on a database named Mysql takes SELECT back from a recorded one",
+			mockSource{
+				grants:   []string{"GRANT SELECT ON *.* TO `u`@`%`", "REVOKE SELECT ON `Mysql`.* FROM `u`@`%`"},
+				schemata: []string{"Mysql", "shop"},
+				probe:    map[string]int{"Mysql": denied, "shop": noTable},
+			},
+			Result{Schemas: []string{"shop"}, Unreadable: []string{"Mysql"}}},
 		{"a name a comma-separated list cannot hold is left out by name",
 			mockSource{
 				grants:   []string{"GRANT SELECT ON `a,b`.* TO `u`@`%`"},
@@ -265,10 +272,16 @@ func TestRevokesSelect(t *testing.T) {
 		"GRANT SELECT ON *.* TO `u`@`%`":                               false,
 		"REVOKE `r`@`%` FROM `u`@`%`":                                  false,
 		"REVOKE SELECT ON `mysql`.* FROM `u`@`%`":                      false,
-		"REVOKE SELECT ON `SYS`.* FROM `u`@`%`":                        false,
+		"REVOKE SELECT ON `SYS`.* FROM `u`@`%`":                        true,
 		"REVOKE ALL PRIVILEGES ON `performance_schema`.* FROM `u`@`%`": false,
 		"REVOKE SELECT ON \"information_schema\".* FROM \"u\"@\"%\"":   false,
 		"REVOKE SELECT ON `mysqlx`.* FROM `u`@`%`":                     true,
+		"REVOKE SELECT ON `Mysql`.* FROM `u`@`%`":                      true,
+		"REVOKE SELECT ON `mysql```.* FROM `u`@`%`":                    true,
+		"REVOKE SELECT ON `\"mysql\"`.* FROM `u`@`%`":                  true,
+		"REVOKE SELECT ON `mysql.x`.* FROM `u`@`%`":                    true,
+		"REVOKE SELECT ON \"mysql\".* FROM \"u\"@\"%\"":                false,
+		"revoke select on `otra`.* from `u`@`%`":                       true,
 	} {
 		if got := revokesSelect(line); got != want {
 			t.Errorf("%s: %v, want %v", line, got, want)
@@ -375,5 +388,31 @@ func TestProbesRunAtOnce(t *testing.T) {
 	defer cancel()
 	if _, err := Find(ctx, db); err == nil {
 		t.Error("a context that ended before the probes did answered with no error")
+	}
+}
+
+// An account allowed fewer connections than the probes use: the source
+// refuses one with 1226, and Find goes on one at a time on one connection.
+func TestTooManyConnectionsGoesOneAtATime(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery("SHOW GRANTS").WillReturnRows(sqlmock.NewRows([]string{"g"}))
+	mock.ExpectQuery("SCHEMATA").WillReturnRows(sqlmock.NewRows([]string{"s"}).AddRow("shop"))
+	mock.ExpectQuery("SELECT 1 FROM `shop`").WillReturnError(&mysql.MySQLError{Number: 1226, Message: "User 'u' has exceeded the 'max_user_connections' resource"})
+	mock.ExpectQuery("SELECT 1 FROM `shop`").WillReturnError(&mysql.MySQLError{Number: noTable})
+	res, err := Find(context.Background(), db)
+	if err != nil || !slices.Equal(res.Schemas, []string{"shop"}) {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	for _, n := range []uint16{1226, 1203, 1040} {
+		if !tooManyConnections(fmt.Errorf("x: %w", &mysql.MySQLError{Number: n})) {
+			t.Errorf("%d is not taken as too many connections", n)
+		}
+	}
+	if tooManyConnections(&mysql.MySQLError{Number: 1142}) || tooManyConnections(nil) {
+		t.Error("1142 or no error taken as too many connections")
 	}
 }

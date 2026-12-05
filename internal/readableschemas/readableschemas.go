@@ -67,7 +67,10 @@ const probePrefix = "dbtrail_readable_probe_"
 // probeConns is how many probes run at once. Each is one round trip, so a
 // source far away with thousands of databases would take minutes one at a
 // time: at 20 ms, 1500 databases is the 30 s the console gives the question.
-const probeConns = 8
+// Four, as the PostgreSQL copy's reads: an account with a low
+// MAX_USER_CONNECTIONS refuses more (Error 1226), and Find then goes on one
+// at a time on a single connection.
+const probeConns = 4
 
 // systemSchemas are never recorded nor copied (the copy's own exclusion).
 var systemSchemas = map[string]bool{"mysql": true, "sys": true, "performance_schema": true, "information_schema": true}
@@ -87,7 +90,7 @@ func errorNumber(err error) int {
 
 // readable says whether the account reads database schema. gone: the
 // database does not exist (dropped since it was listed).
-func readable(ctx context.Context, db *sql.DB, schema, table string) (ok, gone bool, err error) {
+func readable(ctx context.Context, db querier, schema, table string) (ok, gone bool, err error) {
 	q := "SELECT 1 FROM " + quote(schema) + "." + quote(table) + " LIMIT 0"
 	rows, qerr := db.QueryContext(ctx, q)
 	if qerr == nil {
@@ -117,7 +120,7 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 	revoked, global := false, false
 	for _, g := range grants {
 		u := strings.ToUpper(strings.TrimSpace(g))
-		revoked = revoked || revokesSelect(u)
+		revoked = revoked || revokesSelect(g)
 		global = global || selectOnEverything(u)
 		// A role's grant names no object: GRANT `r`@`%` TO `u`@`%`.
 		if strings.HasPrefix(u, "GRANT ") && !strings.Contains(u, " ON ") {
@@ -146,7 +149,9 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 			rows.Close()
 			return Result{}, fmt.Errorf("cannot list the databases: %w", err)
 		}
-		if !systemSchemas[strings.ToLower(s)] {
+		// Exact, as the copy's own exclusion: a user database named SYS or
+		// Mysql is recorded like any other.
+		if !systemSchemas[s] {
 			names = append(names, s)
 		}
 	}
@@ -157,6 +162,9 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 		return Result{}, fmt.Errorf("cannot list the databases: %w", err)
 	}
 	answers, err := probeAll(ctx, db, names, table)
+	if tooManyConnections(err) {
+		answers, err = probeOneByOne(ctx, db, names, table)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -175,6 +183,41 @@ func Find(ctx context.Context, db *sql.DB) (Result, error) {
 }
 
 type probeAnswer struct{ ok, gone bool }
+
+// querier is a pool or one connection of it.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// tooManyConnections says the source refused another connection: the
+// account's MAX_USER_CONNECTIONS (1226) or max_user_connections (1203), or
+// the server's max_connections (1040).
+func tooManyConnections(err error) bool {
+	switch errorNumber(err) {
+	case 1226, 1203, 1040:
+		return true
+	}
+	return false
+}
+
+// probeOneByOne probes every name in turn on one connection: what is left
+// for an account that may not open more.
+func probeOneByOne(ctx context.Context, db *sql.DB, names []string, table string) ([]probeAnswer, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cannot tell which databases can be read: %w", err)
+	}
+	defer conn.Close()
+	answers := make([]probeAnswer, len(names))
+	for i, s := range names {
+		ok, gone, err := readable(ctx, conn, s, table)
+		if err != nil {
+			return nil, err
+		}
+		answers[i] = probeAnswer{ok: ok, gone: gone}
+	}
+	return answers, nil
+}
 
 // probeAll probes every name, probeConns at a time, and answers in the order
 // of names. The first error stops what is still to start and is returned, as
@@ -245,16 +288,25 @@ func selectOnEverything(line string) bool {
 	return false
 }
 
-// revokesSelect says whether a SHOW GRANTS line, upper-cased, is a partial
-// revoke that takes SELECT (or every privilege) back somewhere that is
-// recorded. One on a system schema (REVOKE SELECT ON mysql.*, which the
-// least-privilege setup suggests) changes nothing: those are never recorded.
+// revokesSelect says whether a SHOW GRANTS line, as the server wrote it, is
+// a partial revoke that takes SELECT (or every privilege) back somewhere
+// that is recorded. One on a system schema (REVOKE SELECT ON mysql.*, which
+// the least-privilege setup suggests) changes nothing: those are never
+// recorded. The schema is read from the line as written and compared
+// exactly: `Mysql` or `mysql.x` is a user database like any other.
 func revokesSelect(line string) bool {
-	privs, object, ok := strings.Cut(strings.TrimPrefix(line, "REVOKE "), " ON ")
-	if !ok || !strings.HasPrefix(line, "REVOKE ") {
+	line = strings.TrimSpace(line)
+	upper := strings.ToUpper(line)
+	if !strings.HasPrefix(upper, "REVOKE ") {
 		return false
 	}
-	if db, _, ok := strings.Cut(object, "."); ok && systemSchemas[strings.ToLower(strings.Trim(db, "`\""))] {
+	// The privileges are ASCII keywords, so an offset in upper is one in line.
+	on := strings.Index(upper, " ON ")
+	if on < 0 {
+		return false
+	}
+	privs := upper[len("REVOKE "):on]
+	if db, ok := schemaOf(line[on+len(" ON "):]); ok && systemSchemas[db] {
 		return false
 	}
 	for p := range strings.SplitSeq(privs, ",") {
@@ -264,6 +316,32 @@ func revokesSelect(line string) bool {
 		}
 	}
 	return false
+}
+
+// schemaOf reads the schema of a grant's object (`db`.*, "db".*, db.*): the
+// quoted name with its doubled quotes undone, followed by a dot.
+func schemaOf(object string) (string, bool) {
+	if object == "" {
+		return "", false
+	}
+	if q := object[0]; q == '`' || q == '"' {
+		var b strings.Builder
+		for i := 1; i < len(object); i++ {
+			if object[i] != q {
+				b.WriteByte(object[i])
+				continue
+			}
+			if i+1 < len(object) && object[i+1] == q {
+				b.WriteByte(q)
+				i++
+				continue
+			}
+			return b.String(), i+1 < len(object) && object[i+1] == '.'
+		}
+		return "", false
+	}
+	db, _, ok := strings.Cut(object, ".")
+	return db, ok
 }
 
 // showGrants is SHOW GRANTS for the account itself.

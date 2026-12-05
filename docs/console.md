@@ -528,8 +528,9 @@ leave out is asked for.
 **Without `--schemas`**, a MySQL or MariaDB is recorded and copied for the
 databases DBTrail's user can read, as the server itself answers it (roles
 active on login, patterns such as `` `sh%` `` and partial revokes included).
-The Connect screen with **Schemas** left empty, the new-server form and
-`CHANGE REPLICATION SOURCE TO` on the MySQL port do the same. Two cases:
+The Connect screen (which has no **Schemas** field), the **+ Add server**
+form with **Schemas** left empty and `CHANGE REPLICATION SOURCE TO` on the
+MySQL port do the same. Two cases:
 
 - The user has `SELECT` on `*.*` (granted to it, or on MySQL through a role
   active on login), and no partial revoke takes `SELECT` back from a
@@ -540,7 +541,10 @@ The Connect screen with **Schemas** left empty, the new-server form and
 - Any other user: the databases it can read now are saved as the server's
   list, and `server add` and the Connect screen say it. A database created later, or granted
   later, is not recorded until you add it to the list:
-  `dbtrail server edit shop --schemas shop,billing`. It is the same with a
+  `dbtrail server edit shop --schemas shop,billing`. With more than 20,
+  `server add` names 20 and says how to see them all
+  (`server list --format json`); `server edit --schemas` refuses a value that
+  still holds `<its list>` or `<database>`. It is the same with a
   pattern grant such as `` `sh%` ``: a new `shop2` is not recorded by itself.
 
 A user that can read no whole database (`SELECT` on single tables only, a

@@ -88,8 +88,41 @@ func TestReadableSchemasLineManyDatabases(t *testing.T) {
 	}
 	got := readableSchemasLine("shop", "dbtrail", editSchemasCommand("X", "shop", many), many, many[:30])
 	t.Logf("%d bytes: %s", len(got), got)
-	if len(got) > 1200 || !strings.Contains(got, "db0019, and 2980 more. The server's page in the web interface lists them all.") ||
+	if len(got) > 1200 || !strings.Contains(got, `db0019, and 2980 more. See them all:  bintrail-console server list --format json  (the server's "schemas").`) ||
 		!strings.Contains(got, `"db0019", and 10 more (a comma`) || !strings.HasSuffix(got, "X shop --schemas '<its list>,<database>'") {
 		t.Errorf("got %d bytes:\n%s", len(got), got)
+	}
+}
+
+// The command the line suggests, copied with its placeholders left in, is
+// refused before anything is sent: saved, it would stop recording.
+func TestServerEditRefusesThePlaceholders(t *testing.T) {
+	for _, v := range []string{"<its list>,orders", "shop,<database>", "'<its list>,<database>'"} {
+		d, c := newFakeDaemon(t)
+		var out bytes.Buffer
+		err := runServerEdit(context.Background(), c, "shop", editFlags{Schemas: v}, namedFlags("schemas"), &fakeAsker{t: t}, strings.NewReader(""), &out)
+		if err == nil || !strings.Contains(err.Error(), "Nothing was changed") || !strings.Contains(err.Error(), "server list --format json") {
+			t.Errorf("%q: %v", v, err)
+		}
+		if len(d.bodies) != 0 {
+			t.Errorf("%q: the daemon was asked %v", v, d.bodies)
+		}
+	}
+	// Not named: a placeholder in an unset field changes nothing.
+	if placeholderLeft("shop,orders") != "" {
+		t.Error("a list with no placeholder is refused")
+	}
+}
+
+// The command the line names prints every server's whole list.
+func TestServerListJSONShowsTheSchemas(t *testing.T) {
+	d, c := newFakeDaemon(t)
+	d.on("GET /api/servers", 200, map[string]any{"servers": []map[string]any{{"id": "id9", "name": "shop", "schemas": "db0000,db0001,db2999"}}})
+	var out bytes.Buffer
+	if err := runServerList(context.Background(), c, "json", &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"schemas": "db0000,db0001,db2999"`) {
+		t.Errorf("server list --format json:\n%s", out.String())
 	}
 }
