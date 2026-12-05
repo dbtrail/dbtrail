@@ -54,6 +54,7 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, code FROM t ORDER BY 2 DESC, 1`,
 		`SELECT * FROM t ORDER BY 2`,
 		`SELECT * FROM t ORDER BY 1`,
+		`SELECT *, id FROM t ORDER BY 2`,
 		`SELECT x.* FROM t x ORDER BY 1`,
 		`SELECT id, code FROM t ORDER BY 5`,
 		`SELECT substr(code, 1, 2) FROM t ORDER BY substr`,

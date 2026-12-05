@@ -45,19 +45,9 @@ func trimmedOrderHidden(toks []rtToken, types map[string][]string, depth []int) 
 	}
 	var items [][2]int
 	if sel >= 0 {
+		// DISTINCT, ALL and DISTINCT ON (...) stay in the first item: they
+		// hold no column of the list's own, and give no name to it.
 		start := sel + 1
-		if word(start, "all") {
-			start++
-		} else if word(start, "distinct") {
-			start++
-			if word(start, "on") && isOpTok(toks, start+1, "(") {
-				end := closingParen(toks, start+1)
-				if end < 0 {
-					return "a DISTINCT ON this port does not read, beside a char(n) column" + trimmedOrderOther
-				}
-				start = end + 1
-			}
-		}
 		for j := start; ; j++ {
 			if j >= len(toks) || depth[j] == 0 && (word(j, "from") || isOpTok(toks, j, ";") ||
 				toks[j].kind == rtWord && (fromClauseEnd[toks[j].text] || toks[j].text == "union" || toks[j].text == "intersect" || toks[j].text == "except")) {
@@ -144,14 +134,14 @@ func trimmedOrderKey(key []rtToken, items [][2]int, holds func([2]int) string, a
 	switch k.kind {
 	case rtNumber:
 		n, err := strconv.Atoi(k.text)
-		if err != nil || n < 1 || n > len(items) {
-			return "a position in ORDER BY (" + k.text + ") this port cannot match to an item of the select list, beside a char(n) column" + trimmedOrderOther
-		}
-		for i := 0; i < n; i++ {
+		for i := 0; i < len(items) && (err != nil || i < n); i++ {
 			if what := holds(items[i]); what == "a *" {
 				// A star before or at it: which column it is is not known.
 				return "a position in ORDER BY (" + k.text + ") after a *, beside a char(n) column" + trimmedOrderOther
 			}
+		}
+		if err != nil || n < 1 || n > len(items) {
+			return "a position in ORDER BY (" + k.text + ") this port cannot match to an item of the select list, beside a char(n) column" + trimmedOrderOther
 		}
 		if what := holds(items[n-1]); what != "" {
 			return what + ", sorted by its position in the select list (" + k.text + ")" + trimmedOrderOther

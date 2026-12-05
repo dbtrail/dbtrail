@@ -2442,7 +2442,12 @@ The source answers a cheap statement for:
   `IN`, `LIKE`, `IS DISTINCT FROM`, `IS NULL`), a join's condition or
   `USING`, a `GROUP BY` of an expression over it or of an array of `char(n)`, `ORDER BY` (a `char(n)` is
   text, sorted by the source's collation), a function, `||`, a cast, a `CASE` or an
-  aggregate of such a column goes to the source. A `*` stays on the copy as
+  aggregate of such a column goes to the source. On a server that sends
+  nothing to its source, a main `ORDER BY` by the name the select list gives
+  such a column (`SELECT id, code AS x ... ORDER BY x`), or by a position that
+  is or may be it (`ORDER BY 2`, a position after a `*`), is refused as `ORDER
+  BY code` is: the copy would sort it by bytes (`B, a, ab`) where PostgreSQL
+  sorts by the collation (`a, ab, B`). A `*` stays on the copy as
   a whole item of that one select list (`SELECT * FROM t WHERE id = 7`), and
   inside a `WITH` or a subquery in `FROM` when nothing goes on to read the
   `char(n)` column (`SELECT count(*) FROM (SELECT * FROM t) s`, `WITH x AS
