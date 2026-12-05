@@ -197,10 +197,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !requireJSONBody(w, r) {
 		return
 	}
-	ip := clientIP(r)
+	// A login a router on this machine passes on is counted by the client it
+	// names (router_login.go), not by the router's one address.
+	ip, peer := s.loginClient(r)
 	// Rate-limit check FIRST: a throttled attacker gets a cheap 429 before
 	// any file read or bcrypt work.
-	if ok, retry := s.loginLimiter.Allow(ip); !ok {
+	if ok, retry := s.loginLimiter.allow(ip, isLoopbackIP(peer)); !ok {
 		secs := int(retry.Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))

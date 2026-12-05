@@ -1434,12 +1434,23 @@ listener, its own workers, its own memory.
     the certificate and connect with `sslmode=verify-full` to log in from
     other machines. A client that reaches the port through a port Docker
     publishes arrives from Docker's network, not from this machine, and is
-    refused the same way.
+    refused the same way. The other way round, a proxy on this machine in
+    front of the port (a sidecar, HAProxy, an SSH tunnel) makes every client
+    look like this machine: set the certificate there too.
   - **The username can be found out.** The port asks that one username for
     a clear-text password and every other one for SCRAM, so whoever tries
     names learns which one is the web console's. After 5 failed logins with
-    it in a minute, an address is refused for the rest of the minute; only
-    those failures count.
+    it in a minute, an address (an IPv6 one by its /64) is refused for the
+    rest of the minute. The web interface counts the same failures by the
+    same address, never by the router's: the router names the client to it
+    with the token of the `console-cli.json` file beside the console's login
+    file, so one client guessing keeps out that client only. A router that
+    cannot read that file says so in its log, and then the web interface
+    counts the failures of every client together.
+  - **Each admin connection holds one web interface session**, closed with
+    the connection. The web interface keeps 16 sessions at most and ends the
+    oldest past that, a browser's included: a tool that opens many admin
+    connections at once can sign the browser out.
   - **A client that forbids clear-text passwords cannot use it**: libpq's
     `require_auth=scram-sha-256` and `channel_binding=require` refuse the
     request on the client. `require_auth=password` (libpq 16 and later)

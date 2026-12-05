@@ -76,6 +76,14 @@ func newLoginLimiter() *loginLimiter {
 // a future construction path forgot it — failing closed surfaces that as
 // "logins are throttled" rather than silently disabling brute-force defense.
 func (l *loginLimiter) Allow(ip string) (bool, time.Duration) {
+	return l.allow(ip, isLoopbackIP(ip))
+}
+
+// allow is Allow for a login counted under ip that reached the console from
+// a loopback peer or not (peerLoopback): the global gate exempts the peer on
+// this machine, which for a login a router passes on is the router, while
+// the per-address gates count the client the router named (loginClient).
+func (l *loginLimiter) allow(ip string, peerLoopback bool) (bool, time.Duration) {
 	if l == nil {
 		return false, ipShortWindow
 	}
@@ -85,10 +93,10 @@ func (l *loginLimiter) Allow(ip string) (bool, time.Duration) {
 
 	// The global window caps attacker-driven bcrypt CPU, but it must never
 	// lock out the operator (the file's throttle-only invariant). A loopback
-	// peer is the operator on the same host — ip is the real socket peer from
-	// r.RemoteAddr (never a spoofable X-Forwarded-For), so exempt it from the
-	// global gate. The per-IP gate below still applies to loopback callers.
-	if !isLoopbackIP(ip) && l.global.observe(now, globalWindow) >= globalMax {
+	// peer is the operator on the same host: peerLoopback is about the real
+	// socket peer from r.RemoteAddr (never a spoofable X-Forwarded-For), so
+	// exempt it from the global gate. The per-IP gate below still applies.
+	if !peerLoopback && l.global.observe(now, globalWindow) >= globalMax {
 		l.logThrottledLocked(now, "global")
 		return false, l.global.retryAfter(now, globalWindow)
 	}

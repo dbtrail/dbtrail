@@ -27,6 +27,20 @@ func (s *Server) ConsoleLoginUser() string {
 	return a.Username
 }
 
+// ConsoleLoginUserErr is ConsoleLoginUser with why there is none: "" and nil
+// is no password login yet (no file); an error is a file that is there and
+// cannot be read or parsed, by this process.
+func (s *Server) ConsoleLoginUserErr() (string, error) {
+	if s.authPath == "" {
+		return "", nil
+	}
+	a, err := LoadAuthFile(s.authPath)
+	if err != nil || a == nil {
+		return "", err
+	}
+	return a.Username, nil
+}
+
 // AdminLoginProblem is why user cannot be the console's login on the MySQL
 // port ("" when it can): a username that also selects a server (its id or
 // name), is a server's application login, or is the monitor login. Only a

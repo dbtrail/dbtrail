@@ -29,10 +29,10 @@ import (
 //
 // The port asks the admin's username, and no other, for a clear-text
 // password, so whoever tries a username learns whether it is the admin's: a
-// known limit. Failed admin logins are counted per client address, and only
-// those: the console limits by address too, but every client reaches it from
-// the router's one address, and without this one client guessing passwords
-// would lock every admin out.
+// known limit. Failed admin logins are counted per client address (an IPv6
+// one by its /64), here and at the console: the router names the client to
+// the console with a proof only it has (console_login_proof.go), since every
+// login reaches the console from the router's one address.
 
 const (
 	pgAdminLoginFailures = 5
@@ -61,6 +61,8 @@ type pgAdminLogin struct {
 	// operatorCert: the port serves the operator's certificate (--tls-cert),
 	// not one made up at start (allow).
 	operatorCert bool
+	// proofs names the client of each login to the console.
+	proofs *routerProofs
 
 	mu       sync.Mutex
 	failures map[string][]time.Time // client address → failed admin logins in the window
@@ -92,6 +94,7 @@ func newPGAdminLogin(srv *console.Server, base string, rt http.RoundTripper) *pg
 		now:      time.Now,
 		sleep:    sleepCtx,
 		failures: map[string][]time.Time{},
+		proofs:   &routerProofs{srv: srv, base: base, prefix: "PostgreSQL router:"},
 	}
 }
 
@@ -219,7 +222,29 @@ func (a *pgAdminLogin) username() string {
 		}
 		return ""
 	}
+	// Said again if it comes back.
+	a.mu.Lock()
+	a.warned = ""
+	a.mu.Unlock()
 	return u
+}
+
+// pgAdminStartProblem is why the web console's login cannot log in to the
+// PostgreSQL port as the router starts ("" when it can): no password login
+// yet, a login file this process cannot read, or a username another login
+// of the port takes. All but the file are read again at every login.
+func pgAdminStartProblem(srv *console.Server) string {
+	u, err := srv.ConsoleLoginUserErr()
+	switch {
+	case err != nil:
+		return "the router cannot read the web console's login file (" + err.Error() + "); run the router as the account the web interface runs as, or give it the same --auth-file"
+	case u == "":
+		return "the web console has no password yet; once one is set (in the web interface, or with `bintrail-console user set-password`), it can, with no restart"
+	}
+	if why := pgAdminLoginProblem(srv, u); why != "" {
+		return fmt.Sprintf("its username %q is taken here until it is changed: %s", u, why)
+	}
+	return ""
 }
 
 func (a *pgAdminLogin) isAdmin(user string) bool {
@@ -284,77 +309,90 @@ func pgAdminWrongPassword(user string) *pgshim.Error {
 // login is pgshim.AdminLogin.Login: the console's own login, from the
 // router. password is never logged or kept.
 func (a *pgAdminLogin) login(ctx context.Context, remote net.Addr, user, _ string, password string, drop func()) (*pgshim.Binding, *pgshim.Error) {
+	key := consoleLoginKey(remote)
 	if !a.isAdmin(user) {
 		// The login changed between the port's question and this one: the
 		// port asked for a clear-text password, and nothing else is let in on
 		// it.
+		slog.Warn("PostgreSQL router: a login was asked for the web console's password and the web console's login changed meanwhile; it was refused as a wrong password", "user", user, "remote", key)
 		return nil, pgAdminWrongPassword(user)
 	}
 	if password == "" {
 		// Nothing for the console to check, and nothing counted.
 		return nil, pgAdminWrongPassword(user)
 	}
-	host := remoteHost(remote)
-	done, delay, wait, refused := a.reserve(host)
+	done, delay, wait, refused := a.reserve(key)
 	if refused {
 		return nil, &pgshim.Error{Code: "28000", Message: fmt.Sprintf(
 			"too many failed logins with the web console's login from this address; try again in %ds", int(wait.Seconds())+1)}
 	}
-	// Kept as a failure only when the console said the password is wrong
-	// (or refused for its own limit, or before checking it); given back when
-	// it said yes or did not answer.
+	// Kept as a failure only when the console said the password is wrong;
+	// given back for any other answer, or none.
 	failed := false
 	defer func() { done(failed) }()
 	a.sleep(ctx, delay)
 	body, err := json.Marshal(map[string]string{"username": user, "password": password})
 	if err != nil {
-		return nil, pgAdminWrongPassword(user)
+		slog.Warn("PostgreSQL router: a login with the web console's login could not be put into a request", "remote", key, "error", err.Error())
+		return nil, pgAdminUncheckable
 	}
 	rctx, cancel := context.WithTimeout(ctx, pgAdminLoginTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, a.base+"/api/auth/login", bytes.NewReader(body))
 	if err != nil {
-		return nil, pgAdminWrongPassword(user)
+		slog.Warn("PostgreSQL router: a login with the web console's login could not be put into a request", "console", a.base, "remote", key, "error", err.Error())
+		return nil, pgAdminUncheckable
 	}
 	req.Header.Set("Content-Type", "application/json")
+	a.proofs.set(req, key)
 	resp, err := a.hc.Do(req)
 	if err != nil {
-		slog.Warn("PostgreSQL router: the web interface did not answer a login with the web console's login; check BINTRAIL_PG_ROUTER_CONSOLE_URL", "console", a.base, "remote", host, "error", err.Error())
+		if ctx.Err() != nil {
+			// The client went away while its login was being checked: not the
+			// web interface's doing.
+			slog.Info("PostgreSQL router: a client left while its login with the web console's login was being checked", "remote", key)
+			return nil, pgAdminUncheckable
+		}
+		slog.Warn("PostgreSQL router: the web interface did not answer a login with the web console's login; check BINTRAIL_PG_ROUTER_CONSOLE_URL", "console", a.base, "remote", key, "error", err.Error())
 		return nil, pgAdminUncheckable
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
+		var names []string
 		for _, c := range resp.Cookies() {
 			// The console names its cookie after the port it answers on when
 			// that is not its default one (bintrail_session_<port>), and reads
 			// it back by the same name: kept as sent.
 			if (c.Name == consoleSessionCookie || strings.HasPrefix(c.Name, consoleSessionCookie+"_")) && c.Value != "" {
-				slog.Info("PostgreSQL router: the web console's login logged in to the PostgreSQL port", "user", user, "remote", host)
-				s := &pgAdminSession{user: user, remote: host, cookie: &http.Cookie{Name: c.Name, Value: c.Value}}
+				slog.Info("PostgreSQL router: the web console's login logged in to the PostgreSQL port", "user", user, "remote", key)
+				s := &pgAdminSession{user: user, remote: key, cookie: &http.Cookie{Name: c.Name, Value: c.Value}}
 				return &pgshim.Binding{Admin: true, Actor: "console:" + user, Schema: pgPortSchema, Close: func() { a.logout(s) }}, nil
 			}
+			names = append(names, c.Name)
 		}
-		slog.Warn("PostgreSQL router: the web interface accepted the web console's login and sent no session", "console", a.base, "remote", host)
+		slog.Warn("PostgreSQL router: the web interface accepted the web console's login with a session cookie the router does not know (it looks for "+consoleSessionCookie+"); the session it opened ends on its own",
+			"console", a.base, "remote", key, "cookies", strings.Join(names, ","))
 		return nil, pgAdminUncheckable
 	case http.StatusTooManyRequests:
-		failed = true
+		// The web interface's own limit. Not counted here as well: the client
+		// may be the real admin, kept out by someone else's failures.
+		slog.Warn("PostgreSQL router: the web interface refused a login with the web console's login for its own limit on failed logins", "console", a.base, "remote", key, "retry_after_s", retryAfter(resp))
 		return nil, &pgshim.Error{Code: "28000", Message: "too many failed logins with the web console's login; try again in " + retryAfter(resp) + "s"}
 	case http.StatusUnauthorized:
 		failed = true
-		slog.Warn("PostgreSQL router: a login with the web console's username failed", "user", user, "remote", host)
+		slog.Warn("PostgreSQL router: a login with the web console's username failed", "user", user, "remote", key)
 		return nil, pgAdminWrongPassword(user)
 	case http.StatusForbidden:
 		// The web interface refused the request before any password was
-		// checked (a Host it does not accept, no password login set up). The
-		// client reads a wrong password, counted the same way, so the limit
-		// cannot be walked around this way; the log says what happened.
-		failed = true
-		slog.Warn("PostgreSQL router: the web interface refused to check a login with the web console's login, before looking at its password: the client was told the password is wrong, and it may be right; fix what the web interface says",
-			"console", a.base, "status", resp.StatusCode, "said", apiErrorText(resp), "remote", host)
-		return nil, pgAdminWrongPassword(user)
+		// checked (a Host it does not accept, no password login set up): the
+		// router's setup, not the client's guess, so not counted and not
+		// called a wrong password.
+		slog.Warn("PostgreSQL router: the web interface refused to check a login with the web console's login, before looking at its password; fix what it says",
+			"console", a.base, "status", resp.StatusCode, "said", apiErrorText(resp), "remote", key)
+		return nil, pgAdminUncheckable
 	default:
-		slog.Warn("PostgreSQL router: the web interface refused a login with the web console's login", "console", a.base, "status", resp.StatusCode, "remote", host)
+		slog.Warn("PostgreSQL router: the web interface refused a login with the web console's login", "console", a.base, "status", resp.StatusCode, "remote", key)
 		return nil, pgAdminUncheckable
 	}
 }
@@ -366,8 +404,9 @@ func (a *pgAdminLogin) login(ctx context.Context, remote net.Addr, user, _ strin
 var pgAdminUncheckable = &pgshim.Error{Code: "08004", Message: "the admin login cannot be checked right now; see the dbtrail log"}
 
 // logout ends the console session of an admin connection that ended. A
-// session the console already ended (expired) is answered with an error,
-// which is not one: it is over either way.
+// session the console already ended (expired) is answered 401, which is not
+// a failure: it is over either way. Any other failure is logged: that
+// session stays open at the console until it expires.
 func (a *pgAdminLogin) logout(s *pgAdminSession) {
 	if s == nil || s.cookie == nil {
 		return
@@ -376,6 +415,7 @@ func (a *pgAdminLogin) logout(s *pgAdminSession) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/api/auth/logout", strings.NewReader("{}"))
 	if err != nil {
+		slog.Warn("PostgreSQL router: the console session of an ended admin connection could not be closed; it stays open until it expires", "console", a.base, "error", err.Error())
 		return
 	}
 	// The console's CSRF belt for a cookie session: the JSON marker.
@@ -383,17 +423,24 @@ func (a *pgAdminLogin) logout(s *pgAdminSession) {
 	req.AddCookie(s.cookie)
 	resp, err := a.hc.Do(req)
 	if err != nil {
-		slog.Debug("PostgreSQL router: the console session of an ended admin connection could not be closed; it ends on its own", "error", err.Error())
+		slog.Warn("PostgreSQL router: the web interface did not answer the close of an ended admin connection's console session; it stays open until it expires", "console", a.base, "remote", s.remote, "error", err.Error())
 		return
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 && resp.StatusCode != http.StatusUnauthorized {
+		slog.Warn("PostgreSQL router: the web interface refused to close an ended admin connection's console session; it stays open until it expires",
+			"console", a.base, "status", resp.StatusCode, "said", apiErrorText(resp), "remote", s.remote)
+	}
 }
 
 // pgRouterAdminLine says at startup whether the web console's login may log
-// in to the PostgreSQL port.
-func pgRouterAdminLine(consoleURL string, operatorCert bool) string {
+// in to the PostgreSQL port: problem is pgAdminStartProblem's answer.
+func pgRouterAdminLine(consoleURL string, operatorCert bool, problem string) string {
 	if consoleURL == "" {
 		return "PostgreSQL router: the web console's login cannot log in to this port, since the router was not told where the web interface is (BINTRAIL_PG_ROUTER_CONSOLE_URL, or --console-url).\n"
+	}
+	if problem != "" {
+		return "PostgreSQL router: the web console's login cannot log in to this port now: " + problem + ".\n"
 	}
 	line := "PostgreSQL router: the web console's login may log in to this port, over TLS only, with its password checked by the web interface at " + consoleURL +
 		". It opens no server and runs no statement yet. Its username is then that login's on this port: a client that uses it with the port's password is asked for the console's password instead.\n"

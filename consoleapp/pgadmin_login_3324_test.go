@@ -114,8 +114,11 @@ func TestPGAdminLogin(t *testing.T) {
 		counted   bool
 		why       string
 	}{
-		{http.StatusTooManyRequests, "28000", "42s", true, "the console's own limit, with its Retry-After"},
-		{http.StatusForbidden, "28P01", "password authentication failed", true, "the console refused before checking: read as a wrong password"},
+		// Not counted: the client may be the real admin, kept out by someone
+		// else's failures at the console.
+		{http.StatusTooManyRequests, "28000", "42s", false, "the console's own limit, with its Retry-After"},
+		// The router's setup, not the client's guess: not a wrong password.
+		{http.StatusForbidden, "08004", pgAdminUncheckable.Message, false, "the console refused before checking"},
 		{http.StatusInternalServerError, "08004", pgAdminUncheckable.Message, false, "a console error"},
 		{http.StatusOK, "08004", pgAdminUncheckable.Message, false, "a login with no session cookie"},
 	} {
@@ -130,6 +133,11 @@ func TestPGAdminLogin(t *testing.T) {
 		}
 		if _, _, _, refused := a.reserve(host); refused != tc.counted {
 			t.Errorf("%s: counted as a failure %v, want %v", tc.why, refused, tc.counted)
+		}
+	}
+	for _, said := range []string{"retry_after_s=42", "for its own limit", "before looking at its password", "a session cookie the router does not know", "cookies="} {
+		if !strings.Contains(logs.String(), said) {
+			t.Errorf("the log does not say %q:\n%s", said, logs.String())
 		}
 	}
 	fc.mu.Lock()
@@ -321,9 +329,9 @@ func TestPGRouterSettings_consoleURLOnlyOverLoopbackOrHTTPS(t *testing.T) {
 
 // The startup line, written with real values.
 func TestPGRouterAdminLine(t *testing.T) {
-	off := pgRouterAdminLine("", false)
-	on := pgRouterAdminLine("http://127.0.0.1:8090", true)
-	local := pgRouterAdminLine("http://127.0.0.1:8090", false)
+	off := pgRouterAdminLine("", false, "")
+	on := pgRouterAdminLine("http://127.0.0.1:8090", true, "")
+	local := pgRouterAdminLine("http://127.0.0.1:8090", false, "")
 	t.Logf("\n%s%s%s", off, on, local)
 	if !strings.Contains(off, "BINTRAIL_PG_ROUTER_CONSOLE_URL") || strings.Contains(off, "MySQL") {
 		t.Errorf("off: %q", off)

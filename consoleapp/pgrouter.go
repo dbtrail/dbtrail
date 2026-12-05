@@ -587,9 +587,16 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	_, statErr := os.Stat(st.ServersFile)
 	fmt.Fprint(os.Stderr, pgRouterStartupLines(st, memory, memoryFrom, memoryErr, srv.ServerCount(), statErr == nil))
 	fmt.Fprint(os.Stderr, awsKeysLine)
-	fmt.Fprint(os.Stderr, pgRouterAdminLine(st.ConsoleURL, st.TLS != nil))
-	if st.ConsoleURL != "" && st.TLS == nil {
+	var adminProblem string
+	if st.ConsoleURL != "" {
+		adminProblem = pgAdminStartProblem(srv)
+	}
+	fmt.Fprint(os.Stderr, pgRouterAdminLine(st.ConsoleURL, st.TLS != nil, adminProblem))
+	switch {
+	case adminProblem != "":
 		// In the log as well: the startup lines are plain text on stderr.
+		slog.Warn("PostgreSQL router: the web console's login cannot log in to the PostgreSQL port now: " + adminProblem)
+	case st.ConsoleURL != "" && st.TLS == nil:
 		slog.Warn(pgAdminLocalOnlyLine)
 	}
 	forced, read := console.SQLModeSetting()
