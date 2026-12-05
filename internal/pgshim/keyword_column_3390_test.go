@@ -116,7 +116,7 @@ func TestKeywordNotColumn_realUseRefused(t *testing.T) {
 		`SELECT CAST(by AS text) FROM v`,
 		`SELECT extract(year FROM d) FROM v WHERE year = '\x00'`,
 		`SELECT extract(year FROM year) FROM v`,
-		`SELECT extract(by) FROM v`,
+		`SELECT extract(year) FROM v`,
 		// Sorted or grouped by the column itself.
 		`SELECT id FROM v ORDER BY by`,
 		`SELECT id FROM v ORDER BY BY`,
