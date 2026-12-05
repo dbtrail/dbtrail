@@ -3,6 +3,7 @@
 package reconstruct_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -24,5 +25,26 @@ func TestReconstructTables_PGFoldLeavesAFloor_3553(t *testing.T) {
 	}
 	if n := reconstruct.PGCutFloorsHeld(); n != 1 {
 		t.Fatalf("%d floors left by an update, want 1", n)
+	}
+	// The next update starts from that floor. The first change after it is
+	// stamped past the update's point, the one after that before it: the
+	// run must stop before the first, where a search from the start of the
+	// hour stops.
+	f.other(0x650, 25*time.Minute)
+	f.other(0x660, 23*time.Minute)
+	at := f.at(24 * time.Minute)
+	if _, _, _, err := f.run(root, pgRun{at: at, carry: true, chainFloor: f.base}); err != nil {
+		t.Fatal(err)
+	}
+	cut, found := f.runCut3084(root, at)
+	if !found {
+		t.Fatal("the second update recorded no run cut")
+	}
+	want, err := reconstruct.PGRunNextNoFloor(context.Background(), f.db, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want != 0x650 || cut.LSN != want {
+		t.Fatalf("the second update ends with the next one starting at %X; a search from the start of the hour says %X (want 650)", cut.LSN, want)
 	}
 }

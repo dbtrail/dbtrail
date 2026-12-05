@@ -113,6 +113,89 @@ func TestPGCutFloor_sameRunEndAsASearchFromTheStart(t *testing.T) {
 	}
 }
 
+// The same comparison with capture starting again now and then, as
+// deleteEventsPastCheckpointPG does: the rows past a saved position are
+// removed and the transactions after it come again, with their own (lower
+// than the old newest) LSNs and stamps, under new and higher ids; sometimes
+// only some of them before the next update.
+func TestPGCutFloor_sameRunEndAcrossCaptureRestarts(t *testing.T) {
+	type txn struct {
+		lsn  uint64
+		ts   time.Time
+		rows int
+	}
+	for seed := int64(1); seed <= 6; seed++ {
+		t.Run(fmt.Sprint("seed ", seed), func(t *testing.T) {
+			pgCutFloors.reset()
+			t.Cleanup(pgCutFloors.reset)
+			db, first, add := pgIndex3044(t)
+			r := rand.New(rand.NewSource(seed))
+			clock := first.Add(50 * time.Minute)
+			lsn := uint64(0x1000)
+			var held []txn // the transactions the index holds, in commit order
+			write := func(x txn) {
+				for i := 0; i < x.rows; i++ {
+					add(x.lsn, x.ts)
+				}
+			}
+			restarts := 0
+			for round := 0; round < 30; round++ {
+				if len(held) > 2 && r.Intn(4) == 0 {
+					// Capture starts again from a saved position behind the
+					// newest transaction.
+					keep := 1 + r.Intn(len(held)-1)
+					saved := held[keep-1].lsn
+					testutil.MustExec(t, db, fmt.Sprintf("DELETE FROM binlog_events WHERE start_pos > %d", saved))
+					again := held[keep:]
+					held = held[:keep]
+					if r.Intn(2) == 0 {
+						again = again[:r.Intn(len(again)+1)] // not all of it yet
+					}
+					for _, x := range again {
+						write(x)
+						held = append(held, x)
+					}
+					restarts++
+				}
+				for n := r.Intn(6); n > 0; n-- {
+					lsn += uint64(0x10 + r.Intn(0x100))
+					clock = clock.Add(time.Duration(r.Intn(40)) * time.Second)
+					ts := clock
+					switch r.Intn(10) {
+					case 0:
+						ts = clock.Add(-time.Duration(r.Intn(600)) * time.Second)
+					case 1:
+						ts = clock.Add(time.Duration(1+r.Intn(300)) * time.Second)
+					}
+					x := txn{lsn: lsn, ts: ts, rows: 1 + r.Intn(3)}
+					write(x)
+					held = append(held, x)
+				}
+				if len(held) == 0 {
+					continue
+				}
+				newest := held[len(held)-1].lsn
+				if r.Intn(3) > 0 {
+					pgCheckpoint3553(t, db, newest)
+				} else {
+					pgCheckpoint3553(t, db, newest-1)
+				}
+				at := clock.Add(time.Duration(r.Intn(5)-1) * time.Second)
+				if r.Intn(6) == 0 {
+					at = clock.Add(-time.Duration(r.Intn(900)) * time.Second)
+				}
+				want := mustRunEnd3553(t, db, at)
+				if got := mustRefresh3553(t, db, at); !sameRunEnd(got, want) {
+					t.Fatalf("round %d (after %d restarts), at %s: run %s, want %s", round, restarts, at.Format("15:04:05"), runEndText(got), runEndText(want))
+				}
+			}
+			if restarts == 0 {
+				t.Fatal("capture never started again: the test did not exercise what it is for")
+			}
+		})
+	}
+}
+
 // The cost #3553 is about, counted in rows: 4,000 changes in the hour and 20
 // indexed since the last update; the update's search reads those 20, not the
 // hour's 4,000. Without the floor the second search reads the hour again.
