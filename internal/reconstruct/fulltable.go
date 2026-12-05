@@ -2157,16 +2157,22 @@ func dropStaleEventIDFloor(ctx context.Context, db *sql.DB, schema, table string
 // and created again starts event_id over from 1, and a floor from the old one
 // would then skip every new change below it, with no error.
 //
-// Two reads, both by primary key:
+// Every read is by primary key:
 //   - The newest id must have reached the floor, always. An index created
 //     again and still below it holds no event the floor could name. This
 //     also covers a copy an older build updated on such an index: it carried
 //     the old stamp beside a fresh mark the new index does name.
 //   - The anchor's event mark, written beside the stamp, names one event by
 //     id, file and end position. Its row there and another event: the index
-//     was created again and has grown past it. Its row gone (rotation took
-//     its hour, or a restarted capture's cleanup deleted it and indexed it
-//     again higher up): the newest id must have reached the mark's id too.
+//     was created again and has grown past it.
+//   - Its row gone: rotation took its hour, or a restarted capture's cleanup
+//     deleted it and indexed it again higher up, on this index or on one
+//     created again. The newest row left below the mark's id tells them
+//     apart: on the same index it was indexed before the mark, so it ends at
+//     or before the mark's end in the binary log; on an index created again
+//     it is a newer change, after it. Another base name cannot be compared,
+//     and is a no. No row below it (rotation took them too): the newest id
+//     must have reached the mark's id.
 //
 // No mark (a file written before marks were, or an index `bintrail index`
 // also wrote): an index created again that has already grown past the floor
@@ -2186,6 +2192,20 @@ func eventIDFloorHolds(ctx context.Context, db *sql.DB, floor uint64, mark *Even
 					mark.ID, mark.File, mark.End, file.String, end.Int64), nil
 			}
 		case errors.Is(err, sql.ErrNoRows):
+			var prev indexedEvent
+			err := db.QueryRowContext(ctx, `SELECT event_id, binlog_file, end_pos FROM binlog_events
+				WHERE event_id < ? AND binlog_file IS NOT NULL AND end_pos IS NOT NULL
+				ORDER BY event_id DESC LIMIT 1`, mark.ID).Scan(&prev.id, &prev.file, &prev.end)
+			switch {
+			case err == nil:
+				if BinlogBaseName(prev.file) != BinlogBaseName(mark.File) ||
+					!(query.BinlogPos{File: prev.file, Pos: prev.end}).AtOrBefore(query.BinlogPos{File: mark.File, Pos: mark.End}) {
+					return false, fmt.Sprintf("event %d, the snapshot's event mark, is gone, and event %d below it ends at %s, after the mark's %s:%d (the index was created again?)",
+						mark.ID, prev.id, prev, mark.File, mark.End), nil
+				}
+			case !errors.Is(err, sql.ErrNoRows):
+				return false, "", fmt.Errorf("read the event before the snapshot's event mark: %w", err)
+			}
 			reach = max(reach, mark.ID)
 		default:
 			return false, "", fmt.Errorf("read the event the snapshot's event mark names: %w", err)
@@ -2196,7 +2216,7 @@ func eventIDFloorHolds(ctx context.Context, db *sql.DB, floor uint64, mark *Even
 		return false, "", fmt.Errorf("read the newest event id: %w", err)
 	}
 	if !newest.Valid || uint64(newest.Int64) < reach {
-		return false, fmt.Sprintf("the newest event id in the index is %d, below %d (the index was created again?)", newest.Int64, reach), nil
+		return false, fmt.Sprintf("the newest event id in the index is %d, below %d, so it cannot be confirmed that the index still holds the events the floor names", newest.Int64, reach), nil
 	}
 	return true, "", nil
 }

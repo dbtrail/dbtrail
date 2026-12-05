@@ -3,6 +3,7 @@
 package reconstruct_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -116,4 +117,72 @@ func stateOf(t *testing.T, base string, deltas bool) []string {
 		return readOrdersState(t, base)
 	}
 	return readOrders(t, base)
+}
+
+// insertOtherEvent writes one event of another table, which only moves the
+// index's ids and positions.
+func insertOtherEvent(t *testing.T, r *floorRig, id, start uint64, at time.Time) {
+	t.Helper()
+	testutil.MustExec(t, r.db, `INSERT INTO binlog_events
+		(event_id, binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values, row_before, row_after)
+		VALUES (?, 'binlog.000001', ?, ?, ?, ?, 'other', 1, '9', NULL, '{"id":9}')`,
+		id, start, start+100, at.Format("2006-01-02 15:04:05"), r.schema)
+}
+
+// The index created again grows past the old mark's id, then a restarted
+// capture's cleanup deletes its newest events (40 to 45) and indexes them
+// again as 46 to 51. The mark's row is gone and the newest id is past it, as
+// after a cleanup on the old index; the row left below the mark is what
+// tells the two apart: a change that ends after the mark.
+func TestReconstructParquet_indexCreatedAgainThenCleanup_3527(t *testing.T) {
+	for _, deltas := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deltas=%v", deltas), func(t *testing.T) {
+			r := newFloorRig(t)
+			stampOnOldIndex(t, r, deltas)
+			hour := func(n int, d time.Duration) time.Time { return r.h0.Add(time.Duration(n)*time.Hour + d) }
+			insertOrdersEvent(t, r.db, r.schema, 2, 300, hour(1, 5*time.Minute), 3, "2", "")
+			pos := uint64(400)
+			for id := uint64(3); id <= 45; id++ {
+				insertOtherEvent(t, r, id, pos, hour(1, 10*time.Minute))
+				pos += 100
+			}
+			testutil.MustExec(t, r.db, `DELETE FROM binlog_events WHERE event_id >= 40`)
+			pos = 400 + 37*100 // where the new event 40 was
+			for id := uint64(46); id <= 51; id++ {
+				insertOtherEvent(t, r, id, pos, hour(1, 10*time.Minute))
+				pos += 100
+			}
+			base, _ := r.runWith(t, hour(1, 30*time.Minute), deltas)
+			if got := stateOf(t, base, deltas); !equalStrings(got, []string{"1=A", "3=shipped"}) {
+				t.Fatalf("state = %v, want order 2 deleted", got)
+			}
+		})
+	}
+}
+
+// The mark above the stamp: the table's last change is event 40, and the
+// newest event when the copy was cut is another table's, 60. The index
+// created again then reaches 50, past the stamp and below the mark.
+func TestReconstructParquet_markAboveTheStamp_3527(t *testing.T) {
+	for _, deltas := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deltas=%v", deltas), func(t *testing.T) {
+			r := newFloorRig(t)
+			markStreamCaptured(t, r.db)
+			insertOrdersEvent(t, r.db, r.schema, 40, 100, r.h0.Add(10*time.Minute), 2, "1", `{"id":1,"status":"A"}`)
+			insertOtherEvent(t, r, 60, 200, r.h0.Add(20*time.Minute))
+			base, _ := r.runWith(t, r.h0.Add(30*time.Minute), deltas)
+			m := footerOf(t, base, deltas)
+			if mk := reconstruct.ParseEventMark(m.EventMark); m.LastEventID != 40 || mk == nil || mk.ID != 60 {
+				t.Fatalf("first refresh: stamp %d, mark %q; want stamp 40 and a mark naming event 60", m.LastEventID, m.EventMark)
+			}
+			testutil.MustExec(t, r.db, `DELETE FROM binlog_events`)
+			hour := func(n int, d time.Duration) time.Time { return r.h0.Add(time.Duration(n)*time.Hour + d) }
+			insertOrdersEvent(t, r.db, r.schema, 2, 300, hour(1, 10*time.Minute), 3, "2", "")
+			insertOtherEvent(t, r, 50, 400, hour(1, 20*time.Minute))
+			base, _ = r.runWith(t, hour(1, 30*time.Minute), deltas)
+			if got := stateOf(t, base, deltas); !equalStrings(got, []string{"1=A", "3=shipped"}) {
+				t.Fatalf("state = %v, want order 2 deleted", got)
+			}
+		})
+	}
 }
