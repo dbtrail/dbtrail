@@ -121,8 +121,9 @@ func TestIntegrationOlderThanAnEarlierAnswer_3116(t *testing.T) {
 // not record) used to be read from its snapshot alone with nothing said, on
 // both ports. On the PostgreSQL port it now says so: a light statement (its
 // source can answer it) is refused and the source answers; a heavy one is
-// answered from the snapshot with the reason as its note. Both MySQL rows
-// pin that the MySQL port is unchanged.
+// answered from the snapshot with the reason as its note. Since #3215 the
+// MySQL port says so too, routed or not, and never refuses for it: both
+// MySQL rows are answered from the snapshot with the note.
 func TestIntegrationPGTailsUnsaid_3116(t *testing.T) {
 	t.Setenv("BINTRAIL_SQL_TAILS", "on")
 	exe, err := os.Executable()
@@ -150,8 +151,10 @@ func TestIntegrationPGTailsUnsaid_3116(t *testing.T) {
 		refused bool
 		said    bool
 	}{
-		{"a routed MySQL connection: the snapshot, as before", plain, sqlsandbox.Session{StrictStar: true}, false, false},
-		{"a MySQL connection that does not route: the snapshot, as before", plain, sqlsandbox.Session{}, false, false},
+		// #3215: the MySQL port says it too, as a warning, and never sends
+		// the statement to MySQL for it.
+		{"a routed MySQL connection: the snapshot, said", plain, sqlsandbox.Session{StrictStar: true}, false, true},
+		{"a MySQL connection that does not route: the snapshot, said", plain, sqlsandbox.Session{}, false, true},
 		{"a light PostgreSQL statement: refused", func(c context.Context) context.Context {
 			return WithPGNoOlderTails(WithPGNeedTails(WithPGPortStatement(c)))
 		}, pg, true, true},

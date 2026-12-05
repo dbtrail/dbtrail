@@ -101,8 +101,8 @@ func PGPortStatement(ctx context.Context) bool { return pgPortStatement(ctx) }
 // note. A statement that reads no table of the copy, or reads the change log
 // (read as it is, not at an instant), gets "".
 //
-// The MySQL port says nothing there, under routing or not; this is the
-// PostgreSQL port's only.
+// The MySQL port gives the same reason for the first two ways, as a
+// warning only, never a refusal (mysqlTailsUnsaid, #3215).
 func pgTailsUnsaid(tailsKnown bool, tailTables, readTables []views.BaselineTable, allTailed bool, statement string) string {
 	if allTailed || sqlMentionsEvents(statement) {
 		return ""
@@ -152,9 +152,10 @@ func pgTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bool,
 	return pgNothingCapturedReason
 }
 
-// indexHoldsChange reports whether the index of a PostgreSQL server holds
-// any captured change (#3421). The index is the server's own, one database
-// per source, so a row there is a change of this database.
+// indexHoldsChange reports whether the index of a server holds any captured
+// change (#3421 for a PostgreSQL server, #3215 for a MySQL one). The index is
+// the server's own, one database per source, so a row there is a change of
+// this server.
 func indexHoldsChange(ctx context.Context, db *sql.DB) (bool, error) {
 	var one int
 	err := db.QueryRowContext(ctx, "SELECT 1 FROM binlog_events LIMIT 1").Scan(&one)

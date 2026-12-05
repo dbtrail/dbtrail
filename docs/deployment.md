@@ -252,6 +252,10 @@ services:
 
 ### Kubernetes
 
+The Helm chart that installs all of DBTrail (capture, the web interface, the MySQL
+port and the history store) is in [kubernetes.md](kubernetes.md). What follows is
+`bintrail stream` alone, with an index of yours.
+
 Minimal Deployment:
 
 ```yaml

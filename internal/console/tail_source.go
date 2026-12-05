@@ -122,21 +122,39 @@ func (d decodingTail) Apply(page []query.ResultRow) error {
 	return d.Tail.Apply(page)
 }
 
+// startCut is Start's first checks, in its order: why t cannot have a tail
+// before its definition is read ("" when it may), and the cut of its files
+// when that is the reason. One function, so snapshotUnanchored decides as
+// Start does.
+func (x *indexTailSource) startCut(t views.BaselineTable) (copyCut, string) {
+	name := t.Schema + "." + t.Table
+	if x.capturesUnknown {
+		return copyCut{}, "which tables capture records is not known here"
+	}
+	if x.captures != nil && !x.captures(t.Schema, t.Table) {
+		return copyCut{}, name + " is outside what capture records"
+	}
+	cut := copyCutOf(t, x.s.copyCuts.footer)
+	return cut, cut.refusal
+}
+
+// snapshotUnanchored says Start refuses t's tail because its snapshot does
+// not record its binlog position (#3215): its files say nothing a tail could
+// start from, as on a backup converted from a dump that could not read the
+// position.
+func (x *indexTailSource) snapshotUnanchored(t views.BaselineTable) bool {
+	cut, why := x.startCut(t)
+	return why != "" && cut.unanchored
+}
+
 // Start builds t's tail from the footer of the file its view reads first
 // (the table's definition) and the schema snapshot (its key, which must be
 // the definition's: a snapshot loaded before the key changed would drop
 // published rows by a part of it).
 func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tailTable, string, error) {
 	name := t.Schema + "." + t.Table
-	if x.capturesUnknown {
-		return nil, "which tables capture records is not known here", nil
-	}
-	if x.captures != nil && !x.captures(t.Schema, t.Table) {
-		return nil, name + " is outside what capture records", nil
-	}
-	cut := copyCutOf(t, x.s.copyCuts.footer)
-	if cut.refusal != "" {
-		return nil, cut.refusal, nil
+	if _, why := x.startCut(t); why != "" {
+		return nil, why, nil
 	}
 	md, err := x.s.copyCuts.footer(t.Path)
 	if err != nil {

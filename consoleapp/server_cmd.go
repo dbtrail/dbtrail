@@ -1482,6 +1482,10 @@ func listServers(ctx context.Context, c *ctlClient) ([]ctlServer, error) {
 	return *res.Servers, nil
 }
 
+// emptyServerListHint is what `server list` prints with no servers.
+const emptyServerListHint = "No servers yet. Add one:  bintrail-console server add -h <host> -u dbtrail -p\n" +
+	"For PostgreSQL:  bintrail-console server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication bintrail_pub --name <dbname>\n"
+
 func runServerList(ctx context.Context, c *ctlClient, format string, out io.Writer) error {
 	servers, err := listServers(ctx, c)
 	if err != nil {
@@ -1494,7 +1498,11 @@ func runServerList(ctx context.Context, c *ctlClient, format string, out io.Writ
 		return printJSONTo(out, servers)
 	}
 	if len(servers) == 0 {
-		fmt.Fprintln(out, "No servers yet. Add one:  bintrail-console server add -h <host> -u dbtrail -p")
+		// Nothing on this machine says whether it was installed for MySQL
+		// or for PostgreSQL servers, so both lines are given. The second is
+		// the one the installers print for PostgreSQL. One write: the name
+		// of the program is rewritten in both (progWriter).
+		fmt.Fprint(out, emptyServerListHint)
 		return nil
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)

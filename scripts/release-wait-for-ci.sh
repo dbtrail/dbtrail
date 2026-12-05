@@ -6,8 +6,9 @@
 #
 #   1. ci.yml on a push to main, on the tagged commit.
 #   2. The same on its parent, when the tagged commit is a release commit
-#      (scripts/release-commit.sh: it modifies docs/CHANGELOG.md and only
-#      removes docs/changelog.d entries). main's CI cancels its own run on
+#      (scripts/release-commit.sh: it modifies docs/CHANGELOG.md, only
+#      removes docs/changelog.d entries, and may move the Helm chart's two
+#      version lines). main's CI cancels its own run on
 #      such a commit, so its parent's run is the one that tested the tree.
 #   3. Only for a tag whose message says "urgent": the CI of the merged pull
 #      request that made either of those commits.
