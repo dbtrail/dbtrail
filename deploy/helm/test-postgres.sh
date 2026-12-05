@@ -85,14 +85,16 @@ count "$all" "- {name: postgres, port: 5433, targetPort: postgres}" 1
 count "$all" "name: t-postgres" 1
 hasnot "$all" "3309"
 hasnot "$all" "BINTRAIL_CONSOLE_ROUTER_URL"
-# The web interface reads the router's status where the router serves it.
-count "$all" "- {name: router-status, containerPort: 9092}" 1
+# The web interface reads the router's status where the router serves it: on
+# the pod's own 127.0.0.1 (the compose file's port, on every interface there),
+# so nothing else in the cluster reaches it.
 status=$(sed -n 's/.*BINTRAIL_PG_ROUTER_STATUS_ADDR: \${PG_ROUTER_STATUS_ADDR-\(:[0-9]*\)}$/\1/p' "$compose")
 [ -n "$status" ] || fail "no BINTRAIL_PG_ROUTER_STATUS_ADDR default read from $compose"
 hasblock "$all" "- name: BINTRAIL_PG_ROUTER_STATUS_ADDR
-              value: \"$status\""
+              value: \"127.0.0.1$status\""
 hasblock "$all" "- name: BINTRAIL_CONSOLE_PG_ROUTER_URL
               value: \"http://127.0.0.1$status\""
+hasnot "$all" "containerPort: ${status#:}"
 # Every fixed setting of the compose file's pg-router, with its value.
 pgr=$(sed -n '/^  pg-router:/,/^  # ── /p' "$compose")
 fixed=$(grep -E '^      [A-Z][A-Z0-9_]*: [^$]+$' <<<"$pgr" || true)
@@ -103,16 +105,17 @@ while read -r k v; do
 done <<<"$fixed"
 
 # The Go memory limit: install.sh's share of the 16 GB machine, taken of each
-# container's own limit, at least 512 MiB; one set by hand wins. The scripts
+# container's own limit, at least 512 MiB but never above that limit, and none
+# without a limit; one set by hand wins. The scripts
 # the chart renders are run here, with the limit Kubernetes would give.
-script() { # script <exec line>: the rendered script that ends with it
+script() { # script <exec line> [render]: the rendered script that ends with it
   awk -v end="$1" '
     /^            - \|$/ { s = ""; on = 1; next }
     on { line = $0; sub(/^              /, "", line); s = s line "\n" }
-    on && index($0, end) { print s; exit }' <<<"$all"
+    on && index($0, end) { print s; exit }' <<<"${2:-$all}"
 }
 gomem() { # gomem <script> <limit bytes> [GOMEMLIMIT]: what the script sets
-  local env=(DBTRAIL_MEMORY_LIMIT="$2")
+  local env=(); [ "$2" = - ] || env=(DBTRAIL_MEMORY_LIMIT="$2")
   [ $# -ge 3 ] && env+=(GOMEMLIMIT="$3")
   env -i PATH="$PATH" "${env[@]}" sh -c "${1//exec bintrail-console/: }" 2>&1 >/dev/null |
     sed -n 's/^Go memory limit (GOMEMLIMIT): //p'
@@ -129,10 +132,28 @@ is "$(gomem "$rtr" 4800000000)" 4000000000 "router at its default 4800M (a quart
 is "$(gomem "$con" 2000000000)" 1000000000 "console at 2000M"
 is "$(gomem "$rtr" 1200000000)" 1000000000 "router at 1200M"
 is "$(gomem "$rtr" 600000000)" 536870912 "router at 600M (the 512 MiB floor)"
+is "$(gomem "$rtr" 400000000)" 400000000 "router at 400M (the floor is not above the limit)"
+is "$(gomem "$con" 536870912)" 536870912 "console at exactly 512 MiB"
 is "$(gomem "$con" 6400000000 off)" off "console, GOMEMLIMIT=off set by hand"
 is "$(gomem "$rtr" 4800000000 3GiB)" 3GiB "router, GOMEMLIMIT=3GiB set by hand"
 is "$(gomem "$con" "")" none "console with no limit read"
 is "$(gomem "$rtr" 4.8G)" none "router with a limit that is not a number"
+# No memory limit: Kubernetes would pass the node's memory, so the chart asks
+# for nothing, and the script, which then gets no limit, sets none.
+for set in "--set console.resources.limits=null,router.resources.limits=null" \
+  "--set-json console.resources.limits={} --set-json router.resources.limits={}" \
+  "--set console.resources.limits.memory=null,router.resources.limits.memory=null,console.resources.limits.cpu=2"; do
+  # shellcheck disable=SC2086
+  out=$(helm template t "$chart" $set) || { fail "not rendered: $set"; continue; }
+  hasnot "$out" "DBTRAIL_MEMORY_LIMIT"
+  hasnot "$out" "resourceFieldRef"
+  is "$(gomem "$(script "exec bintrail-console watch" "$out")" -)" none "console with no limit ($set)"
+  is "$(gomem "$(script "exec bintrail-console pg-router" "$out")" -)" none "router with no limit ($set)"
+done
+# One container with a limit and one without: only that one gets it.
+out=$(helm template t "$chart" --set router.resources.limits=null)
+count "$out" "resourceFieldRef: {containerName: console, resource: limits.memory}" 1
+hasnot "$out" "resourceFieldRef: {containerName: router"
 # The script goes on to start the program in every case above.
 out=$(env -i PATH="$PATH" DBTRAIL_MEMORY_LIMIT=x sh -c "${rtr//exec bintrail-console pg-router/echo started}" 2>/dev/null)
 [ "$out" = started ] || fail "the router's script stops before the program when the limit is not a number"
@@ -201,13 +222,25 @@ rm "$tmp/c/templates/NOTES.txt"
 printf 'notes: |\n{{- include "notes" . | nindent 2 }}\n' >"$tmp/c/templates/notes.yaml"
 notes=$(helm template t "$tmp/c" --show-only templates/notes.yaml) || fail "the notes do not render"
 has "$notes" "rollout status statefulset/t"
+# The port serves a database only once it may forward: the notes say so.
+has "$notes" "exec t-0 -- dbtrail server forward-user <dbname> --capture-account"
 has "$notes" "port=5433"
-for f in Chart.yaml values.yaml values.schema.json; do
+# The guide is the chart's README, what helm show readme prints.
+readme=$(helm show readme "$chart")
+has "$readme" "# DBTrail for PostgreSQL on Kubernetes"
+for f in Chart.yaml values.yaml values.schema.json README.md; do
   if grep -in mysql "$chart/$f" | grep -v '^[0-9]*:  image: mysql:[0-9.]*$'; then fail "$chart/$f names it (above)"; fi
 done
 if grep -i mysql <<<"$notes$said"; then fail "the notes or a refusal names it (above)"; fi
 allowed='image: mysql:[0-9.]+$|MYSQL_ROOT_PASSWORD_FILE$|MYSQL_DATABASE$|\[mysqladmin, ping|mountPath: /var/lib/mysql,'
 if grep -i mysql <<<"$all" | grep -vE "$allowed"; then fail "the render names it (above)"; fi
+
+# The release stops unless both charts name its tag: release.yaml runs
+# check-version.sh once for each.
+rel=$(grep -v '^[[:space:]]*#' ../../.github/workflows/release.yaml)
+count "$rel" 'bash deploy/helm/check-version.sh "$TAG"' 2
+count "$(grep -v 'CHART=' <<<"$rel")" 'bash deploy/helm/check-version.sh "$TAG"' 1
+count "$rel" 'CHART=deploy/helm/dbtrail-postgres/Chart.yaml bash deploy/helm/check-version.sh "$TAG"' 1
 
 # The chart is the newest release, as the other chart.
 CHART="$PWD/$chart/Chart.yaml" bash check-version.sh || fail "$chart/Chart.yaml is not the newest release of docs/CHANGELOG.md"

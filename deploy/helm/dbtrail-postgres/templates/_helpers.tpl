@@ -29,27 +29,34 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{/* The Go memory limit, as install.sh writes it for the compose file: a
 share of the memory, at least 512 MiB. There each service gets a share of the
 machine (a fifth, a quarter); here the same share of the 16 GB machine is
-taken of the container's own limit, so a smaller limit gets a smaller one.
-DBTRAIL_MEMORY_LIMIT is that limit in bytes, from Kubernetes. A GOMEMLIMIT the
-user sets wins ("off" is none). */}}
+taken of the container's own limit, so a smaller limit gets a smaller one, and
+never more than the limit itself. DBTRAIL_MEMORY_LIMIT is that limit in bytes,
+from Kubernetes, and only for a container that has one: without it Kubernetes
+would give the node's memory, and none is set, as with no limit in the
+compose file. A GOMEMLIMIT the user sets wins ("off" is none). */}}
 {{- define "dbtrail.goMemLimit" -}}
 if [ -z "${GOMEMLIMIT:-}" ]; then
   case "${DBTRAIL_MEMORY_LIMIT:-}" in
     ''|*[!0-9]*) ;;
     *)
       m=$((DBTRAIL_MEMORY_LIMIT / {{ .den }} * {{ .num }}))
-      [ "$m" -lt 536870912 ] && m=536870912
+      floor=536870912
+      [ "$floor" -gt "$DBTRAIL_MEMORY_LIMIT" ] && floor=$DBTRAIL_MEMORY_LIMIT
+      [ "$m" -lt "$floor" ] && m=$floor
       export GOMEMLIMIT=$m ;;
   esac
 fi
 echo "Go memory limit (GOMEMLIMIT): ${GOMEMLIMIT:-none}" >&2
 {{- end }}
 
-{{/* The container's memory limit in bytes, for dbtrail.goMemLimit. */}}
+{{/* The container's memory limit in bytes, for dbtrail.goMemLimit, when it
+has one: (dict "name" <container> "resources" <its resources>). */}}
 {{- define "dbtrail.memoryLimitEnv" -}}
+{{- if dig "limits" "memory" "" (.resources | default dict) }}
 - name: DBTRAIL_MEMORY_LIMIT
   valueFrom:
-    resourceFieldRef: {containerName: {{ . }}, resource: limits.memory}
+    resourceFieldRef: {containerName: {{ .name }}, resource: limits.memory}
+{{- end }}
 {{- end }}
 
 {{/* What both containers may do: nothing as root. 999 is the image's user. */}}

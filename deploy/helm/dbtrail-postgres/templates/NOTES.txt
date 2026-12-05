@@ -7,6 +7,11 @@ Add your PostgreSQL (asks for the dbtrail role's password), and take the first c
   kubectl -n {{ .Release.Namespace }} exec -it {{ .Release.Name }}-0 -- dbtrail server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication bintrail_pub --name <dbname>
   kubectl -n {{ .Release.Namespace }} exec {{ .Release.Name }}-0 -- dbtrail snapshot run <dbname>
 
+Answer yes when it asks whether the port may forward as dbtrail: without it, the
+PostgreSQL port does not serve that database. To say yes later:
+
+  kubectl -n {{ .Release.Namespace }} exec {{ .Release.Name }}-0 -- dbtrail server forward-user <dbname> --capture-account
+
 Web interface: http://127.0.0.1:8090, user admin, while this runs:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8090
