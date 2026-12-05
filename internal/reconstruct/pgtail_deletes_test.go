@@ -257,11 +257,11 @@ func TestPGGone_keyChangeOntoAGoneKey(t *testing.T) {
 // whole yet: the write waits the same, and then goes the same.
 func TestPGGone_deleteInATransactionDeliveredAgain(t *testing.T) {
 	const lsn = 0x700
-	ins := func(id uint64) query.ResultRow { return pgEv(id, lsn, event.EventInsert, nil, pgImg("9", "a")) }
-	del := func(id uint64) query.ResultRow { return pgEv(id, lsn, event.EventDelete, pgImg("9", "a"), nil) }
+	upd := func(id uint64) query.ResultRow { return pgEv(id, lsn, event.EventUpdate, pgImg("5", "a"), pgImg("5", "b")) }
+	del := func(id uint64) query.ResultRow { return pgEv(id, lsn, event.EventDelete, pgImg("5", "b"), nil) }
 	slim, out := checkPGTailPair(t, pgTailSteps(
-		pgPage{ins(10), del(11)}, "file",
-		pgPage{ins(12)}, "delta",
+		pgPage{upd(10), del(11)}, "file",
+		pgPage{upd(12)}, "delta",
 		pgPage{del(13)}, "delta"))
 	lines := strings.Split(out, "\n")
 	if len(slim.gone) != 1 || !strings.Contains(lines[1], "open true") || !strings.Contains(lines[2], "open false") || !strings.Contains(lines[2], "err <nil>") {
