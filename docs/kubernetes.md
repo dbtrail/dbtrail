@@ -84,7 +84,9 @@ follows the writer by GTID.
 > numbers its binary logs on its own. When the writer went to another node and back
 > between two updates of the copy (once on 0.160.0 and once on 0.161.0), the
 > history kept every change, and the copy missed the rows written through the other
-> node (546 and 500), with no warning, until a full copy was taken.
+> node (546 and 500), with no warning, until a full copy was taken. The same
+> can happen with any Galera cluster behind a load balancer. It is not fixed yet
+> ([#3497](https://github.com/dbtrail/dbtrail/issues/3497)).
 
 ## Use it
 
