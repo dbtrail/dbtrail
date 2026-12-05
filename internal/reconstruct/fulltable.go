@@ -209,6 +209,11 @@ type FullTableConfig struct {
 	// anchored at (nil when the index holds no events); see ResolveSnapshotCut.
 	snapshotDir string
 	cut         *query.BinlogPos
+	// cutEventID is the same cut by id (resolveSnapshotCutDetail, #3497), and
+	// idOrder says a stream alone wrote this MySQL index, so ascending id is
+	// the order of capture and a window may be read by id (byEventIDWindow).
+	cutEventID uint64
+	idOrder    bool
 	// heads is the live index as the run saw it right after resolving cut:
 	// what each table's fetch reads its time floor from (#2138). nil outside
 	// Parquet mode, where each fetch reads its own.
@@ -623,6 +628,8 @@ func fetchFloor(snapshotTime time.Time, bmeta baseline.DumpMetadata, prev *table
 		// id applied up to that position, and pairing it with another file's
 		// position would floor the fetch on an id that position never saw.
 		anchor.BinlogFile, anchor.BinlogPos, anchor.LastEventID = prev.Meta.BinlogFile, prev.Meta.BinlogPos, prev.Meta.LastEventID
+		// And the cut by id (#3497), from the same footer for the same reason.
+		anchor.CutEventID = prev.Meta.CutEventID
 		// The event mark too (#2160): it says where events stood when THAT
 		// position was taken, so it is only meaningful beside it.
 		anchor.EventMark = prev.Meta.EventMark
@@ -1070,15 +1077,15 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 		resolve := resolveRefreshCut
 		if len(cfg.BaselineOverride) > 0 {
 			// A run with a read of some tables (#2640): see resolveCutPastCapture.
-			resolve = func(ctx context.Context, db *sql.DB, at time.Time) (*query.BinlogPos, error) {
+			resolve = func(ctx context.Context, db *sql.DB, at time.Time) (*query.BinlogPos, uint64, error) {
 				return resolveCutPastCapture(ctx, db, at, true)
 			}
 		}
-		cut, cutErr := resolve(ctx, db, cfg.At)
+		cut, cutID, cutErr := resolve(ctx, db, cfg.At)
 		if cutErr != nil {
 			return nil, cutErr
 		}
-		cfg.cut = cut
+		cfg.cut, cfg.cutEventID = cut, cutID
 		cfg.eventMark = encodeMark(markAtOrBefore(ctx, db, mark, cut))
 		// Read AFTER the cut, for every table of the run: each fetch below is
 		// bounded above by the cut, so everything it may return was indexed
@@ -1114,6 +1121,14 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 		})
 	}
 	cfg.archiveCuts = newArchiveCuts(backfilled)
+	// Whether a window may be read by id (#3497): a MySQL index only a stream
+	// wrote, the same condition the event mark is stamped under
+	// (ReadStreamEventMark). A read that fails leaves it off, which reads by
+	// position as before.
+	if parquetMode && !pgSource && !backfilled && cfg.cutEventID > 0 {
+		captured, cerr := query.StreamCaptured(ctx, db)
+		cfg.idOrder = cerr == nil && captured
+	}
 
 	// Resolve archive sources once — the same set is used for every table.
 	archSources, archErr := query.ResolveArchiveSources(ctx, db)
@@ -1577,6 +1592,15 @@ func ReconstructTable(
 		fetchSince, anchorMeta = fetchFloor(snapshotTime, bmeta, prevDelta)
 	}
 
+	// Whether this table's window is read by id instead of by binlog position
+	// (#3497, idwindow.go). A read that fails reads by position, as before.
+	idw, byID, err := idWindowFloor(ctx, db, &cfg, anchorMeta, prevDelta == nil, snapshotTime)
+	if err != nil {
+		slog.Warn("could not tell whether the changes after the snapshot can be read in the order they were indexed; reading them by binlog position",
+			"schema", schema, "table", table, "error", err)
+		byID, err = false, nil
+	}
+
 	// ── 3. Resolve PK columns from the schema resolver ─────────────────────
 	tm, err := resolver.Resolve(schema, table)
 	if err != nil {
@@ -1757,6 +1781,11 @@ func ReconstructTable(
 	// line (the check's own notice) and its capturedBackBelow guard below.
 	var unchecked string
 	numberingCheck := numberingCheckFor(ctx, db, AnchorOf(anchorMeta), anchorMeta.EventMark, cfg.ExplicitAt, &unchecked)
+	if byID {
+		// A window read by id does not compare positions, so a numbering that
+		// started over (or two servers numbered apart, #3497) hides nothing.
+		numberingCheck = func(ReadWindow) error { return nil }
+	}
 	if boundedAt {
 		// Bounded only while the live binlog_events holds all the read
 		// reaches, before and after the check (checkNumberingForRead).
@@ -1855,6 +1884,11 @@ func ReconstructTable(
 		return nil, fmt.Errorf("%s.%s: read stream_state for the event-id floor: %w", schema, table, serr)
 	}
 	fetchOpts.SinceEventID = eventIDFloor(anchorMeta, captured)
+	if byID {
+		// The window by id (#3497): after the anchor's id, up to the run's.
+		// SincePos and UntilPos stay for the time floor; they are not compared.
+		fetchOpts.ByEventID, fetchOpts.SinceEventID, fetchOpts.UntilEventID = true, idw.after, cfg.cutEventID
+	}
 	// In Parquet mode the window's upper bound is the run's binlog cut, not just
 	// the target time. This is what makes the emitted snapshot a valid anchor:
 	// the set folded here (end_pos <= cut) and the set the NEXT reconstruct
@@ -1870,10 +1904,14 @@ func ReconstructTable(
 	if fetchOpts.SincePos != nil {
 		inherited := cfg.archiveCuts.forBaseline(baselinePath, schema, table)
 		fetchOpts.ArchivesCheckedThrough = inherited
+		inheritedID := cfg.archiveCuts.forBaselineID(baselinePath, schema, table)
+		if byID {
+			fetchOpts.ArchivesCheckedThroughID = inheritedID
+		}
 		// What this run's directory will say for the table: this run's cut
 		// when it checked the archives itself, otherwise the folder's value
 		// it was read with. Written only if the whole run completes.
-		cfg.archiveCuts.record(schema, table, cfg.archivesChecked, cfg.cut, inherited)
+		cfg.archiveCuts.record(schema, table, cfg.archivesChecked, cfg.cut, inherited, cutEventIDToStamp(&cfg), inheritedID)
 	}
 	// nil ArchiveFetcher → the container-safe parquetquery.Fetch. Resolved here
 	// at the point of use so both ReconstructTables and any direct
@@ -1926,7 +1964,7 @@ func ReconstructTable(
 		Heads:           cfg.heads,
 	})
 	fold := &foldResult{Changes: map[string]*query.ResultRow{}}
-	if windowEmptyByPosition(fetchOpts.SincePos, fetchOpts.UntilPos) {
+	if windowEmpty(fetchOpts) {
 		if cerr := verifyFoldCoverage(ctx, fc); cerr != nil {
 			// Wrapped exactly as the fetch wraps it, so the remediation an
 			// operator reads does not depend on which path ran.
@@ -1988,6 +2026,7 @@ func ReconstructTable(
 			basePath: baselinePath, chainStart: snapshotTime, baseMeta: bmeta, anchorMeta: anchorMeta,
 			prev: prevDelta, fold: fold, capGap: capGap, pkCols: pkCols,
 			currentGenerated: generatedByName(tm.Columns), streamCaptured: captured,
+			repeats: idw.repeats,
 			ddlMark: stampMark,
 		}, rep)
 		if err != nil {
@@ -2065,6 +2104,7 @@ func ReconstructTable(
 		in.SnapshotDir = cfg.snapshotDir
 		in.SnapshotAt = cfg.At
 		in.Cut = cfg.cut
+		in.CutEventID = cutEventIDToStamp(&cfg)
 		in.GapsAllowed = cfg.AllowGaps
 		in.DDLMark = stampMark
 		in.EventMark = cfg.eventMark
@@ -2315,6 +2355,10 @@ type mergeInput struct {
 	SnapshotDir string
 	SnapshotAt  time.Time
 	Cut         *query.BinlogPos
+	// CutEventID is the same cut by id, stamped as baseline.MetaKeyCutEventID
+	// beside Cut (#3497); 0 leaves it out. Set only on an index a stream alone
+	// wrote (FullTableConfig.idOrder).
+	CutEventID uint64
 	// GapsAllowed: the run was told to go on past what it could not read
 	// (AllowGaps), so finding nothing in its window does not mean the table
 	// is unchanged through Cut, and no fold cut is claimed (#2592).

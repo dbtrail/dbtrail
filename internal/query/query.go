@@ -373,6 +373,29 @@ type Options struct {
 	// index entries, not clustered-page reads. Measured on 8.4.9: the floor
 	// appears in the range itself ("... AND 4500 < event_id").
 	SinceEventID uint64
+	// ByEventID makes (SinceEventID, UntilEventID] the exact window, in the
+	// order events reached the index, instead of the binlog positions
+	// (#3497). Each server of a cluster numbers its own binlog files, so after
+	// capture's connection moved to another server and back, positions of the
+	// two servers do not compare and a window read by position drops the
+	// changes of one of them, with no error. The ids do not have that
+	// problem: one capture writes the index, in the order it reads the
+	// changes.
+	//
+	// SincePos and UntilPos stay set: they keep the time floor and its
+	// settling exactly as for a position window (the coarse floor, the look
+	// at partitions and archives, which then compare ids), and they are not
+	// filtered on. Set only for a MySQL or MariaDB index a stream alone wrote
+	// (StreamCaptured and not IndexBackfilled), where ascending id is the
+	// order of capture; never for PostgreSQL rows.
+	ByEventID bool
+	// UntilEventID is the window's last id, inclusive, under ByEventID. 0:
+	// no upper bound by id.
+	UntilEventID uint64
+	// ArchivesCheckedThroughID is ArchivesCheckedThrough under ByEventID: the
+	// id up to which the refresh that published the snapshot looked through
+	// every event of this table, archived or not. 0: not known.
+	ArchivesCheckedThroughID uint64
 	// ArchivesCheckedThrough, when set, is the binlog position up to which the
 	// caller already looked through every event of this table, archived or
 	// not (#2152): the cut of the refresh that published the snapshot SincePos
@@ -1073,7 +1096,7 @@ func buildWhere(opts Options) ([]string, []any) {
 		// A PostgreSQL anchor (#1596): the commit LSN, by number.
 		where = append(where, "start_pos >= ?")
 		args = append(args, opts.SincePos.Pos)
-	} else if opts.SincePos != nil {
+	} else if opts.SincePos != nil && !opts.ByEventID {
 		// Exact binlog lower bound: events whose start position is at-or-after
 		// the anchor (a later file, or the same file at-or-after the position).
 		// MySQL's SHOW MASTER STATUS position is the NEXT-write position at
@@ -1088,9 +1111,13 @@ func buildWhere(opts Options) ([]string, []any) {
 	}
 	if opts.SinceEventID > 0 {
 		// See Options.SinceEventID: an index-evaluable floor under the exact
-		// position gate above, never a gate of its own.
+		// position gate above, or under ByEventID the gate itself.
 		where = append(where, "event_id > ?")
 		args = append(args, opts.SinceEventID)
+	}
+	if opts.ByEventID && opts.UntilEventID > 0 {
+		where = append(where, "event_id <= ?")
+		args = append(args, opts.UntilEventID)
 	}
 	if opts.Until != nil {
 		until := *opts.Until
@@ -1106,7 +1133,7 @@ func buildWhere(opts Options) ([]string, []any) {
 		// A PostgreSQL anchor (#1596): the commit LSN, by number.
 		where = append(where, "end_pos <= ?")
 		args = append(args, opts.UntilPos.Pos)
-	} else if opts.UntilPos != nil {
+	} else if opts.UntilPos != nil && !opts.ByEventID {
 		// Exact binlog upper bound: events whose end position is at-or-before the
 		// anchor (an earlier file, or the same file no further than the position).
 		// "Earlier file" is length-then-lexicographic (see BinlogPos): MySQL pads

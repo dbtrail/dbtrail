@@ -103,6 +103,9 @@ type changeSpill struct {
 	// with it, and tables names the tables folding at once for the refusal.
 	limit  int64
 	tables int
+	// byID: the fold that wrote these records reads its window by id, so a
+	// key written on both sides of a drain keeps the higher id (#3497).
+	byID bool
 	// schema and table name the table in the PostgreSQL refusal load raises.
 	schema, table string
 	// maxBytes is the fold's size budget (#2207), what a merge pass should
@@ -259,7 +262,7 @@ func (s *changeSpill) load(b int) (map[string]*query.ResultRow, error) {
 			}
 		}
 		row := &query.ResultRow{EventType: rec.Type, EventID: rec.ID, PKValues: rec.PK, RowAfter: rec.After, BinlogFile: rec.File, StartPos: rec.Pos}
-		if cur, ok := m[rec.PK]; ok && laterChange(cur, row) {
+		if cur, ok := m[rec.PK]; ok && laterIn(s.byID, cur, row) {
 			continue
 		}
 		m[rec.PK] = row

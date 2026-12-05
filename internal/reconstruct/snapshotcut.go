@@ -124,7 +124,8 @@ var ErrNoIndexedCoordinates = errors.New("no indexed event carries a binlog file
 // Returns (nil, nil) when the index holds no events at all — there is nothing to
 // fold, and the caller keeps the source baseline's own coordinates.
 func ResolveSnapshotCut(ctx context.Context, db *sql.DB, at time.Time) (*query.BinlogPos, error) {
-	return resolveSnapshotCut(ctx, db, at, false)
+	cut, _, err := resolveSnapshotCut(ctx, db, at, false)
+	return cut, err
 }
 
 // resolveRefreshCut is ResolveSnapshotCut for a fold (ReconstructTables):
@@ -132,7 +133,7 @@ func ResolveSnapshotCut(ctx context.Context, db *sql.DB, at time.Time) (*query.B
 // (cutFloors, #2269). Kept apart from the exported name because that start
 // rests on one thing the index's own writers guarantee and another writer
 // does not: see cutFloorStore.
-func resolveRefreshCut(ctx context.Context, db *sql.DB, at time.Time) (*query.BinlogPos, error) {
+func resolveRefreshCut(ctx context.Context, db *sql.DB, at time.Time) (*query.BinlogPos, uint64, error) {
 	return resolveSnapshotCut(ctx, db, at, true)
 }
 
@@ -410,19 +411,25 @@ var afterNewestEventForTest = func() {}
 // floored says whether the search may start at a remembered floor and leave
 // one for the next (resolveRefreshCut); without it nothing is read from
 // cutFloors and nothing written.
-func resolveSnapshotCutOnce(ctx context.Context, db *sql.DB, at time.Time, floored bool) (*query.BinlogPos, error) {
-	cut, _, err := resolveSnapshotCutDetail(ctx, db, at, floored)
-	return cut, err
+func resolveSnapshotCutOnce(ctx context.Context, db *sql.DB, at time.Time, floored bool) (*query.BinlogPos, uint64, error) {
+	cut, _, id, err := resolveSnapshotCutDetail(ctx, db, at, floored)
+	return cut, id, err
 }
 
 // resolveSnapshotCutDetail is resolveSnapshotCutOnce, and whether the cut is
 // the newest indexed event's end: nothing indexed was past at.
-func resolveSnapshotCutDetail(ctx context.Context, db *sql.DB, at time.Time, floored bool) (*query.BinlogPos, bool, error) {
+//
+// id is the same cut in the order events reached the index (#3497): the id of
+// the last event the cut folds. Every event at or below it is before the cut,
+// every event above it after: the event the search found is the first past at
+// in id order, and with none found the newest event read first is the last
+// one folded. A window read by id (query.Options.ByEventID) ends there.
+func resolveSnapshotCutDetail(ctx context.Context, db *sql.DB, at time.Time, floored bool) (cut *query.BinlogPos, all bool, id uint64, err error) {
 	// Newest FIRST, then the search: see "Why the newest event is read FIRST"
 	// on ResolveSnapshotCut. Swapping these two back reopens #1695.
 	newest, err := newestIndexedEvent(ctx, db)
 	if err != nil || newest == nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	afterNewestEventForTest()
 	var floor uint64
@@ -431,7 +438,7 @@ func resolveSnapshotCutDetail(ctx context.Context, db *sql.DB, at time.Time, flo
 	}
 	cut, cutID, err := firstEventPast(ctx, db, at, floor)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	// What this search established, for the next one: every event below the
 	// one found is not past at; with none found, every event up to the
@@ -444,11 +451,11 @@ func resolveSnapshotCutDetail(ctx context.Context, db *sql.DB, at time.Time, flo
 		cutFloors.remember(newest.index, at, next, newest)
 	}
 	if cut != nil {
-		return cut, false, nil
+		return cut, false, cutID - 1, nil
 	}
 	// Nothing indexed past at, up to and including the newest event read above:
 	// fold everything, and resume after that event.
-	return &query.BinlogPos{File: newest.file, Pos: newest.end}, true, nil
+	return &query.BinlogPos{File: newest.file, Pos: newest.end}, true, newest.id, nil
 }
 
 // resolveCutPastCapture is the cut of a run that takes a read of some tables
@@ -481,19 +488,20 @@ func resolveSnapshotCutDetail(ctx context.Context, db *sql.DB, at time.Time, flo
 // column-count mismatch, tables outside its scope) and a schema_changes insert
 // whose failure the parser hook only logs are not, on this path as on every
 // fold whose cut a later change moved past them.
-func resolveCutPastCapture(ctx context.Context, db *sql.DB, at time.Time, floored bool) (*query.BinlogPos, error) {
+func resolveCutPastCapture(ctx context.Context, db *sql.DB, at time.Time, floored bool) (*query.BinlogPos, uint64, error) {
 	saved := captureCheckpoint(ctx, db)
-	cut, all, err := resolveSnapshotCutDetail(ctx, db, at, floored)
+	cut, all, id, err := resolveSnapshotCutDetail(ctx, db, at, floored)
 	if err != nil || cut == nil || !all || saved == nil || cut.IsLSN() {
-		return cut, err
+		return cut, id, err
 	}
 	// Only within one numbering of the binary log: AtOrBefore orders names
 	// of two numberings by length, and on a quiet source no event after the
 	// cut would show the renumbering to the fold's own checks.
+	// The id stays the newest event's: no indexed event lies between the two.
 	if sameBinlogSequence(cut.File, saved.File) && cut.AtOrBefore(*saved) && !saved.AtOrBefore(*cut) {
-		return saved, nil
+		return saved, id, nil
 	}
-	return cut, nil
+	return cut, id, nil
 }
 
 // captureCheckpoint is capture's position-mode checkpoint, or nil when there

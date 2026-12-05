@@ -1442,6 +1442,10 @@ type tableDeltaPublish struct {
 	streamCaptured   bool
 	currentGenerated map[string]bool
 	ddlMark          string // the mark to stamp, see markToStamp
+	// repeats, when not "", is why the window can hold changes the snapshot
+	// already holds (idWindow.repeats, #3497): the arithmetic is then logged
+	// and not checked.
+	repeats string
 }
 
 // foldedFromChain is the source read of the state a run with deltas on folds
@@ -1501,6 +1505,7 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 		SnapshotDir:      p.cfg.snapshotDir,
 		SnapshotAt:       p.cfg.At,
 		Cut:              p.cfg.cut,
+		CutEventID:       cutEventIDToStamp(&p.cfg),
 		GapsAllowed:      p.cfg.AllowGaps,
 		DDLMark:          p.ddlMark,
 		EventMark:        p.cfg.eventMark,
@@ -1664,6 +1669,9 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 	arith := refreshArithmetic{
 		Schema: p.schema, Table: p.table, Snapshot: filepath.Base(p.cfg.snapshotDir),
 		Inserts: p.fold.Inserts, Deletes: p.fold.Deletes, RowsBefore: -1, Pair: true, Seq: seq,
+	}
+	if p.repeats != "" {
+		arith.Unchecked = p.repeats
 	}
 	if !written {
 		seq = p.prev.Meta.DeltaSeq
@@ -1870,6 +1878,9 @@ func rewriteWithEmptyDelta(ctx context.Context, p tableDeltaPublish, in mergeInp
 			}
 			return n
 		})
+	}
+	if p.repeats != "" {
+		arith.Unchecked = p.repeats
 	}
 	if p.capGap != nil {
 		arith.Unchecked = "the window crosses a known capture gap"

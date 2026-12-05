@@ -403,6 +403,9 @@ func snapshotFileMetadata(in mergeInput) map[string]string {
 		if in.EventMark != "" {
 			md[baseline.MetaKeyEventMark] = in.EventMark
 		}
+		if in.CutEventID > 0 {
+			md[baseline.MetaKeyCutEventID] = strconv.FormatUint(in.CutEventID, 10)
+		}
 	case in.SourceBaseline.Metadata.BinlogFile != "":
 		// No cut means the index holds no events, so nothing was folded and the
 		// source's anchor is still exactly where deltas resume. Carrying it over
@@ -413,6 +416,10 @@ func snapshotFileMetadata(in mergeInput) map[string]string {
 		md[baseline.MetaKeyBinlogPos] = strconv.FormatInt(in.SourceBaseline.Metadata.BinlogPos, 10)
 		if m := in.SourceBaseline.Metadata.EventMark; m != "" {
 			md[baseline.MetaKeyEventMark] = m
+		}
+		// And its cut by id, which names the same place (#3497).
+		if id := in.SourceBaseline.Metadata.CutEventID; id > 0 {
+			md[baseline.MetaKeyCutEventID] = strconv.FormatUint(id, 10)
 		}
 	}
 	return md

@@ -237,7 +237,7 @@ func TestSinceFor_archives_2152(t *testing.T) {
 
 var (
 	partCols2152 = []string{"PARTITION_NAME", "PARTITION_DESCRIPTION"}
-	headCols2152 = []string{"part", "binlog_file", "start_pos"}
+	headCols2152 = []string{"part", "binlog_file", "start_pos", "event_id"}
 	archCols2152 = []string{"partition_name", "min_event_ts", "max_event_id", "max_binlog_file", "max_start_pos", "age", "now"}
 )
 
@@ -246,7 +246,7 @@ var (
 func expectPictureStart(m sqlmock.Sqlmock) {
 	m.ExpectQuery("information_schema.PARTITIONS").WillReturnRows(sqlmock.NewRows(partCols2152).AddRow(nil, nil))
 	m.ExpectQuery("FROM binlog_events ORDER BY event_id DESC LIMIT 1").WillReturnRows(
-		sqlmock.NewRows(headCols2152).AddRow(0, "binlog.000001", 10))
+		sqlmock.NewRows(headCols2152).AddRow(0, "binlog.000001", 10, uint64(0)))
 }
 
 func expectPictureEnd(m sqlmock.Sqlmock) {

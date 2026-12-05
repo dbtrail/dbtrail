@@ -192,7 +192,7 @@ func TestFetchMerged_refusesWhenTheFloorCannotBeSettled(t *testing.T) {
 	// One statement answers for both partitions; p_future holds nothing.
 	head := func(m sqlmock.Sqlmock, file string, pos uint64) {
 		m.ExpectQuery("UNION ALL").WillReturnRows(
-			sqlmock.NewRows([]string{"part", "binlog_file", "start_pos"}).AddRow(0, file, pos))
+			sqlmock.NewRows([]string{"part", "binlog_file", "start_pos", "event_id"}).AddRow(0, file, pos, uint64(0)))
 	}
 	for _, tc := range []struct {
 		name  string
@@ -215,7 +215,7 @@ func TestFetchMerged_refusesWhenTheFloorCannotBeSettled(t *testing.T) {
 		{"the server answers for a partition that was not asked", func(m sqlmock.Sqlmock) {
 			twoParts(m)
 			m.ExpectQuery("UNION ALL").WillReturnRows(
-				sqlmock.NewRows([]string{"part", "binlog_file", "start_pos"}).AddRow(7, "binlog.000001", 900))
+				sqlmock.NewRows([]string{"part", "binlog_file", "start_pos", "event_id"}).AddRow(7, "binlog.000001", 900, uint64(0)))
 		}},
 		{"archive_state does not read", func(m sqlmock.Sqlmock) {
 			twoParts(m)
@@ -284,7 +284,7 @@ func TestLoadPartitionHeads_missingIndexStateIsNoFileIndexing(t *testing.T) {
 	mock.ExpectQuery("information_schema.PARTITIONS").WillReturnRows(
 		sqlmock.NewRows([]string{"PARTITION_NAME", "PARTITION_DESCRIPTION"}).AddRow(nil, nil))
 	mock.ExpectQuery("FROM binlog_events ORDER BY event_id DESC LIMIT 1").WillReturnRows(
-		sqlmock.NewRows([]string{"part", "binlog_file", "start_pos"}).AddRow(0, "", 0))
+		sqlmock.NewRows([]string{"part", "binlog_file", "start_pos", "event_id"}).AddRow(0, "", 0, uint64(0)))
 	mock.ExpectQuery("FROM archive_state").WillReturnError(&mysql.MySQLError{Number: 1146, Message: "no such table"})
 	mock.ExpectQuery("FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1))
 	mock.ExpectQuery("FROM index_state").WillReturnError(&mysql.MySQLError{Number: 1146, Message: "no such table"})
@@ -307,13 +307,13 @@ func TestSinceFor_readsAgainWhenAPartitionWasDropped(t *testing.T) {
 	opts := Options{Schema: "shop", Table: "orders", Since: &since, SincePos: &BinlogPos{File: "binlog.000001", Pos: 500}}
 	gone := &mysql.MySQLError{Number: 1735, Message: "Unknown partition 'p0' in table 'binlog_events'"}
 	partCols := []string{"PARTITION_NAME", "PARTITION_DESCRIPTION"}
-	headCols := []string{"part", "binlog_file", "start_pos"}
+	headCols := []string{"part", "binlog_file", "start_pos", "event_id"}
 	// The fresh picture: p0 is gone, p1 is now the first partition and holds
 	// the late row.
 	fresh := func(m sqlmock.Sqlmock) {
 		m.ExpectQuery("information_schema.PARTITIONS").WillReturnRows(sqlmock.NewRows(partCols).
 			AddRow("p1", strconv.FormatInt(mysqlToSeconds(h0.Add(2*time.Hour)), 10)).AddRow("p_future", "MAXVALUE"))
-		m.ExpectQuery("PARTITION \\(`p1`\\) ORDER BY event_id DESC.*UNION ALL.*`p_future`").WillReturnRows(sqlmock.NewRows(headCols).AddRow(0, "binlog.000001", 700))
+		m.ExpectQuery("PARTITION \\(`p1`\\) ORDER BY event_id DESC.*UNION ALL.*`p_future`").WillReturnRows(sqlmock.NewRows(headCols).AddRow(0, "binlog.000001", 700, uint64(0)))
 		m.ExpectQuery("FROM archive_state").WillReturnError(&mysql.MySQLError{Number: 1146, Message: "no such table"})
 		m.ExpectQuery("FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"1"}))
 		m.ExpectQuery("FROM index_state").WillReturnRows(sqlmock.NewRows([]string{"m", "n"}).AddRow(nil, 0))
@@ -453,7 +453,7 @@ func expectPicture(m sqlmock.Sqlmock) {
 	m.ExpectQuery("information_schema.PARTITIONS").WillReturnRows(
 		sqlmock.NewRows([]string{"PARTITION_NAME", "PARTITION_DESCRIPTION"}).AddRow(nil, nil))
 	m.ExpectQuery("ORDER BY event_id DESC LIMIT 1").WillReturnRows(
-		sqlmock.NewRows([]string{"part", "binlog_file", "start_pos"}).AddRow(0, "binlog.000001", 100))
+		sqlmock.NewRows([]string{"part", "binlog_file", "start_pos", "event_id"}).AddRow(0, "binlog.000001", 100, uint64(0)))
 	m.ExpectQuery("FROM archive_state").WillReturnError(&mysql.MySQLError{Number: 1146, Message: "no such table"})
 	m.ExpectQuery("FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"1"}))
 	m.ExpectQuery("FROM index_state").WillReturnRows(sqlmock.NewRows([]string{"m", "n"}).AddRow(nil, 0))
