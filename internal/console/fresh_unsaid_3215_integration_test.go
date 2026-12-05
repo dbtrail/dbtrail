@@ -189,6 +189,89 @@ func TestIntegrationFreshTextKeyTableSaid_3215(t *testing.T) {
 	}
 }
 
+// While the index holds no captured change (a new install, before the first
+// write), a table that cannot have a tail is read from a snapshot that holds
+// everything there is: no warning and no count, as before #3215. With the
+// first change captured, of any table, the warning comes.
+func TestIntegrationFreshNothingCapturedSilent_3215(t *testing.T) {
+	r := newUnsaidRig(t)
+	text := textKeyTable(r)
+	other := r.table(nil)
+	stmt := "SELECT id, status FROM shop." + text.Table + " ORDER BY id"
+	for _, sc := range sessions3215 {
+		t.Run("nothing captured, "+sc.name, func(t *testing.T) {
+			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
+			// The keeper says the table cannot have a tail on its first
+			// update: until then a statement can be told it is not ready.
+			res, err := runUntil(t, q, stmt, sc.sess, func(res sqlsandbox.Result, err error) bool {
+				return err == nil && !strings.Contains(res.Note, "not ready yet")
+			})
+			if err != nil || fmt.Sprint(res.Rows) != "[[1 new]]" || res.Note != "" {
+				t.Fatalf("%v %v %q, want the snapshot's answer with no warning", res.Rows, err, res.Note)
+			}
+			before := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]
+			q.NoteRoute("copy")
+			if after := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]; after != before {
+				t.Errorf("heavy_older_on_copy tails_not_ready %d -> %d with nothing captured", before, after)
+			}
+		})
+	}
+	r.change(other.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, time.Now().UTC().Add(-time.Hour).Truncate(time.Second))
+	for _, sc := range sessions3215 {
+		t.Run("a change captured, "+sc.name, func(t *testing.T) {
+			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
+			res, err := runUntil(t, q, stmt, sc.sess, said)
+			checkSaid(t, r, q, res, err, sc.sess, "[[1 new]]")
+		})
+	}
+}
+
+// A snapshot that does not record its binlog position has no tail, and is
+// read as before #3215, with nothing said: alone, and beside a table whose
+// changes are ready. Beside a table keyed by text, the text key's warning
+// comes.
+func TestIntegrationFreshUnanchoredSnapshotSilent_3215(t *testing.T) {
+	r := newUnsaidRig(t)
+	unanchored := r.table(func(md map[string]string) {
+		delete(md, baseline.MetaKeyBinlogFile)
+		delete(md, baseline.MetaKeyBinlogPos)
+	})
+	good := r.table(nil)
+	text := textKeyTable(r)
+	r.change(good.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, time.Now().UTC().Add(-time.Hour).Truncate(time.Second))
+	silent := func(t *testing.T, q *SQLOnCopy, stmt string, sess sqlsandbox.Session, snapshot string) {
+		t.Helper()
+		res, err := runUntil(t, q, stmt, sess, func(res sqlsandbox.Result, err error) bool {
+			return err == nil && !strings.Contains(res.Note, "not ready yet")
+		})
+		if err != nil || fmt.Sprint(res.Rows) != snapshot || res.Note != "" {
+			t.Fatalf("%v %v %q, want %s with no warning", res.Rows, err, res.Note, snapshot)
+		}
+		before := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]
+		q.NoteRoute("copy")
+		if after := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]; after != before {
+			t.Errorf("heavy_older_on_copy tails_not_ready %d -> %d for a snapshot with no binlog position", before, after)
+		}
+	}
+	alone := "SELECT id, status FROM shop." + unanchored.Table + " ORDER BY id"
+	withGood := "SELECT a.id, a.status, b.status FROM shop." + unanchored.Table + " a JOIN shop." + good.Table + " b ON b.id = a.id ORDER BY a.id"
+	withText := "SELECT a.id, a.status, c.status FROM shop." + unanchored.Table + " a JOIN shop." + text.Table + " c ON c.id = '1' ORDER BY a.id"
+	for _, sc := range sessions3215 {
+		t.Run(sc.name, func(t *testing.T) {
+			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
+			t.Run("alone", func(t *testing.T) { silent(t, q, alone, sc.sess, "[[1 new]]") })
+			t.Run("beside a table whose changes are ready", func(t *testing.T) {
+				// All or nothing: the good table reads its snapshot too.
+				silent(t, q, withGood, sc.sess, "[[1 new new]]")
+			})
+			t.Run("beside a table keyed by text", func(t *testing.T) {
+				res, err := runUntil(t, q, withText, sc.sess, said)
+				checkSaid(t, r, q, res, err, sc.sess, "[[1 new new]]")
+			})
+		})
+	}
+}
+
 // A tail over its budget stops advancing while the other table's goes on:
 // tails at two instants, so a statement over both reads neither, and says so.
 func TestIntegrationFreshTailOverBudgetSaid_3215(t *testing.T) {

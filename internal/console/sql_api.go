@@ -1528,9 +1528,17 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			// The MySQL port's statement read without tails for the same
 			// reasons (#3215): never refused for it, under routing or not,
 			// but answered from the snapshot with the reason as its warning.
+			// Not while the index holds no captured change: the snapshot is
+			// all there is.
 			var unsaid string
 			if missing == "" && tails != nil {
-				unsaid = mysqlTailsUnsaid(ctx, sess, tailsKnown, tailTables, readTables, allTailed, statement)
+				holds := func(c context.Context) (bool, error) { return indexHoldsChange(c, b.db) }
+				unsaid = mysqlTailsUnsaidReason(ctx, holds, sess, tailsKnown, tailTables, readTables, allTailed, statement)
+				// Nor when the only tables without a tail are snapshots
+				// that record no binlog position.
+				if unsaid != "" && s.onlyUnanchoredKeepTails(ctx, tails, narrowed.Baselines, tailTables) {
+					unsaid = ""
+				}
 			}
 			if missing != "" {
 				if ctx.Err() != nil {

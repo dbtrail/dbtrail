@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,49 @@ func TestMySQLTailsUnsaid_3215(t *testing.T) {
 			note := freshSnapshotNote(got, time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC))
 			if PGOlderKind(note) != PGOlderTailsNotReady {
 				t.Errorf("note %q is of kind %q, want %q", note, PGOlderKind(note), PGOlderTailsNotReady)
+			}
+		})
+	}
+}
+
+// While the index holds no captured change the snapshot is all there is: no
+// warning. Asked only when there is one to give; on a failed or missing
+// answer the warning stays.
+func TestMySQLTailsUnsaidReason_3215(t *testing.T) {
+	a := views.BaselineTable{Schema: "shop", Table: "orders"}
+	one := []views.BaselineTable{a}
+	routed := sqlsandbox.Session{StrictStar: true}
+	pg := sqlsandbox.Session{PostgresRules: true}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		sess   sqlsandbox.Session
+		tailed bool
+		held   bool
+		err    error
+		nilFn  bool
+		said   bool
+		asked  bool
+	}{
+		{"nothing captured yet: silent", routed, false, false, nil, false, false, true},
+		{"a change captured: said", routed, false, true, nil, false, true, true},
+		{"the index cannot be read: said", routed, false, false, errors.New("index down"), false, true, true},
+		{"no way to ask: said", routed, false, false, nil, true, true, false},
+		{"every table tailed: not asked", routed, true, false, nil, false, false, false},
+		{"a PostgreSQL statement: not asked", pg, false, false, nil, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked := 0
+			holds := func(context.Context) (bool, error) { asked++; return tc.held, tc.err }
+			if tc.nilFn {
+				holds = nil
+			}
+			got := mysqlTailsUnsaidReason(ctx, holds, tc.sess, true, one, one, tc.tailed, "SELECT 1 FROM orders")
+			if tc.said != (got != "") || tc.said && !strings.Contains(got, "cannot all be laid over") {
+				t.Errorf("%q, said=%v wanted", got, tc.said)
+			}
+			if (asked > 0) != tc.asked || asked > 1 {
+				t.Errorf("the index was asked %d times, asked=%v wanted", asked, tc.asked)
 			}
 		})
 	}

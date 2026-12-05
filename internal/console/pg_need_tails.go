@@ -152,9 +152,10 @@ func pgTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bool,
 	return pgNothingCapturedReason
 }
 
-// indexHoldsChange reports whether the index of a PostgreSQL server holds
-// any captured change (#3421). The index is the server's own, one database
-// per source, so a row there is a change of this database.
+// indexHoldsChange reports whether the index of a server holds any captured
+// change (#3421 for a PostgreSQL server, #3215 for a MySQL one). The index is
+// the server's own, one database per source, so a row there is a change of
+// this server.
 func indexHoldsChange(ctx context.Context, db *sql.DB) (bool, error) {
 	var one int
 	err := db.QueryRowContext(ctx, "SELECT 1 FROM binlog_events LIMIT 1").Scan(&one)
