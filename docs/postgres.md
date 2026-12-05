@@ -1412,7 +1412,9 @@ listener, its own workers, its own memory.
   address (`--console-url`, `BINTRAIL_PG_ROUTER_CONSOLE_URL`), logs in with
   the web console's username and password, over TLS only: the port asks for
   that password in clear text inside the encrypted connection and checks it
-  with the web interface. Without TLS (`sslmode=disable`) it is refused with
+  with the web interface. The router sends it there too, so the address must
+  be `http://` on this machine (`127.0.0.1`, `[::1]`, `localhost`) or
+  `https://`; any other `http://` address is refused at start. Without TLS (`sslmode=disable`) it is refused with
   `28000` before any password is asked for. Its connection opens no server
   and, for now, runs no statement; `CREATE`, `ALTER` and `DROP SUBSCRIPTION`
   answer `0A000` on it, and `42501` on every other connection. Three things

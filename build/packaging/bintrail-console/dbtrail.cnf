@@ -1061,8 +1061,9 @@
 # PostgreSQL port, over TLS only; the router checks that password with the web
 # interface. Its connection opens no server, and its username is no longer
 # free on the port: a client that uses it is asked for the console's password.
-# Give an address on the same machine, on a private network, or https: the
-# password travels there.
+# The password travels there, so http:// is taken only to this machine
+# (127.0.0.1, [::1], localhost); any other host needs https://, and the router
+# refuses to start otherwise.
 # Default: none: the web console's login cannot log in to the port.
 # Read by: pg-router.
 #pg-router-console-url = http://127.0.0.1:8090

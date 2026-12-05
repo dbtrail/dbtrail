@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"time"
@@ -89,6 +90,33 @@ func newPGAdminLogin(srv *console.Server, base string, rt http.RoundTripper) *pg
 		sleep:    sleepCtx,
 		failures: map[string][]time.Time{},
 	}
+}
+
+// checkPGConsoleURL refuses a web interface address the admin's password
+// would cross a network in clear text to: http:// to anything but this
+// machine's loopback (127.0.0.0/8, ::1, an IPv4 loopback written as IPv6,
+// localhost). https:// is taken to any host. base is checkConsoleURL's
+// answer (scheme and host alone); "" is no address.
+func checkPGConsoleURL(name, base string) error {
+	if base == "" {
+		return nil
+	}
+	u, err := neturl.Parse(base)
+	if err != nil {
+		return fmt.Errorf("%s=%q is not the web interface's address", name, base)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || host == "localhost." {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("%s=%q sends the web console's password over the network unencrypted: the router hands it the password the client typed. "+
+		"Give an address on this machine (http://127.0.0.1:<port>, http://[::1]:<port> or http://localhost:<port>), or the web interface's https:// address", name, base)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) {
@@ -248,8 +276,8 @@ func (a *pgAdminLogin) login(ctx context.Context, remote net.Addr, user, _ strin
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.hc.Do(req)
 	if err != nil {
-		slog.Warn("PostgreSQL router: the web interface did not answer a login with the web console's login", "console", a.base, "remote", host, "error", err.Error())
-		return nil, &pgshim.Error{Code: "08004", Message: "the web console's login cannot be checked: DBTrail's web interface does not answer at " + a.base + " (BINTRAIL_PG_ROUTER_CONSOLE_URL)"}
+		slog.Warn("PostgreSQL router: the web interface did not answer a login with the web console's login; check BINTRAIL_PG_ROUTER_CONSOLE_URL", "console", a.base, "remote", host, "error", err.Error())
+		return nil, pgAdminUncheckable
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -264,8 +292,8 @@ func (a *pgAdminLogin) login(ctx context.Context, remote net.Addr, user, _ strin
 				return &pgshim.Binding{Admin: true, Actor: "console:" + user, Schema: pgPortSchema, Close: func() { a.logout(s) }}, nil
 			}
 		}
-		slog.Warn("PostgreSQL router: the web interface accepted the web console's login and sent no session", "console", a.base)
-		return nil, &pgshim.Error{Code: "08004", Message: "the web interface accepted the web console's login and opened no session; see the PostgreSQL router's log"}
+		slog.Warn("PostgreSQL router: the web interface accepted the web console's login and sent no session", "console", a.base, "remote", host)
+		return nil, pgAdminUncheckable
 	case http.StatusTooManyRequests:
 		failed = true
 		return nil, &pgshim.Error{Code: "28000", Message: "too many failed logins with the web console's login; try again in " + retryAfter(resp) + "s"}
@@ -284,9 +312,15 @@ func (a *pgAdminLogin) login(ctx context.Context, remote net.Addr, user, _ strin
 		return nil, pgAdminWrongPassword(user)
 	default:
 		slog.Warn("PostgreSQL router: the web interface refused a login with the web console's login", "console", a.base, "status", resp.StatusCode, "remote", host)
-		return nil, &pgshim.Error{Code: "08004", Message: fmt.Sprintf("the web console's login cannot be checked: the web interface answered %d", resp.StatusCode)}
+		return nil, pgAdminUncheckable
 	}
 }
+
+// pgAdminUncheckable is the client's answer when the web interface could
+// not check the password (it did not answer, answered an error, or opened
+// no session). The client has not logged in yet, so it is told nothing of
+// the web interface (its address, its answer): the router's log has that.
+var pgAdminUncheckable = &pgshim.Error{Code: "08004", Message: "the admin login cannot be checked right now; see the dbtrail log"}
 
 // logout ends the console session of an admin connection that ended. A
 // session the console already ended (expired) is answered with an error,

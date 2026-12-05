@@ -116,8 +116,8 @@ func TestPGAdminLogin(t *testing.T) {
 	}{
 		{http.StatusTooManyRequests, "28000", "42s", true, "the console's own limit, with its Retry-After"},
 		{http.StatusForbidden, "28P01", "password authentication failed", true, "the console refused before checking: read as a wrong password"},
-		{http.StatusInternalServerError, "08004", "500", false, "a console error"},
-		{http.StatusOK, "08004", "opened no session", false, "a login with no session cookie"},
+		{http.StatusInternalServerError, "08004", pgAdminUncheckable.Message, false, "a console error"},
+		{http.StatusOK, "08004", pgAdminUncheckable.Message, false, "a login with no session cookie"},
 	} {
 		host := fmt.Sprintf("10.1.%d.%d", tc.status/100, tc.status%100)
 		fc.mu.Lock()
@@ -138,10 +138,19 @@ func TestPGAdminLogin(t *testing.T) {
 
 	ts.Close()
 	for range pgAdminLoginFailures {
+		// The client has not logged in: it is told nothing of the web
+		// interface, whose address the router's log alone holds.
 		if _, perr := a.login(ctx, tcpAddr("10.0.0.4"), "admin", "postgres", pgAdminPassword, func() {}); perr == nil || perr.Code != "08004" ||
-			!strings.Contains(perr.Message, "does not answer at "+ts.URL) || !strings.Contains(perr.Message, "BINTRAIL_PG_ROUTER_CONSOLE_URL") {
+			perr.Message != "the admin login cannot be checked right now; see the dbtrail log" {
 			t.Fatalf("a console that does not answer: %v", perr)
 		}
+	}
+	consoleHost := strings.TrimPrefix(ts.URL, "http://")
+	if strings.Contains(pgAdminUncheckable.Message, consoleHost) {
+		t.Fatal("the client's answer holds the web interface's address")
+	}
+	if !strings.Contains(logs.String(), "console="+ts.URL) || !strings.Contains(logs.String(), "BINTRAIL_PG_ROUTER_CONSOLE_URL") {
+		t.Errorf("the router's log does not hold the web interface's address and setting:\n%s", logs.String())
 	}
 	if _, _, _, refused := a.reserve("10.0.0.4"); refused {
 		t.Error("a console that does not answer was counted as a failure")
@@ -268,6 +277,46 @@ func TestPGRouterSettings_consoleURL(t *testing.T) {
 			t.Errorf("%q: %v, want a refusal that names the setting and not the credential", bad, err)
 		}
 	}
+}
+
+// The web interface's address is refused at start when the admin's password
+// would cross a network to it unencrypted: http:// to anything but this
+// machine's loopback. The test is on the host itself, never on a prefix.
+func TestPGRouterSettings_consoleURLOnlyOverLoopbackOrHTTPS(t *testing.T) {
+	clearPGRouterEnv(t)
+	t.Setenv("BINTRAIL_PG_ROUTER_CONSOLE_URL", "")
+	for in, ok := range map[string]bool{
+		"http://127.0.0.1:8090":           true,
+		"http://127.10.20.30:8090":        true,
+		"http://[::1]:8090":               true,
+		"http://localhost:8090":           true,
+		"http://LOCALHOST:8090":           true,
+		"HTTP://LocalHost:8090":           true,
+		"http://localhost.:8090":          true,
+		"http://[::ffff:127.0.0.1]:8090":  true,
+		"https://console.example:8443":    true,
+		"https://10.0.0.5:8090":           true,
+		"http://localhost.evil.com:8090":  false,
+		"http://localhost.evil.com.:8090": false,
+		"http://evil-localhost:8090":      false,
+		"http://127.0.0.1.evil.com:8090":  false,
+		"http://bintrail:8090":            false,
+		"http://10.0.0.5:8090":            false,
+		"http://0.0.0.0:8090":             false,
+		"http://[::ffff:10.0.0.5]:8090":   false,
+		"http://[::]:8090":                false,
+		"http://console.example.com:8090": false,
+	} {
+		_, err := pgRouterSettingsFrom(pgRouterTestCmd(t, "--console-url", in))
+		if ok && err != nil {
+			t.Errorf("%s: refused, %v", in, err)
+		}
+		if !ok && (err == nil || !strings.Contains(err.Error(), "unencrypted") || !strings.Contains(err.Error(), "https://")) {
+			t.Errorf("%s: %v, want the refusal that says why and how", in, err)
+		}
+	}
+	_, err := pgRouterSettingsFrom(pgRouterTestCmd(t, "--console-url", "http://10.0.0.5:8090"))
+	t.Logf("the refusal, as written: %v", err)
 }
 
 // The startup line, written with real values.
