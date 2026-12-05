@@ -218,6 +218,9 @@ type captureCounts struct {
 	behind           float64 // seconds from the source's commit to queryable, at the last save
 	lastSave         float64 // unix time of the last batch saved; 0 = none yet
 	hasBehind        bool
+	// failedRuns is the supervisor's count of failed runs
+	// (captureLineState.failures), 0 for a source it does not run.
+	failedRuns uint64
 }
 
 // readCaptureCounts reads every source's counts from a metrics registry.
@@ -263,17 +266,31 @@ func readCaptureCounts(g prometheus.Gatherer) (map[string]captureCounts, error) 
 // captureStatusAttrs is one source's line. since_last_save_s is the one to
 // watch: behind_s is the stream's own gauge, which stops moving when the
 // stream does, while the time since the last save keeps growing.
-func captureStatusAttrs(name string, every time.Duration, now, before captureCounts, at time.Time) []any {
-	attrs := []any{
-		"service", "capture", "server", name, "interval", every.String(),
-		"changes", since(now.recorded, before.recorded),
-		"errors", since(now.errors, before.errors),
+//
+// A capture the supervisor has failed or stopped says so (#3537): state
+// after interval, and why at the end. errors adds the runs that failed in
+// the interval to the stream's own errors. A capture running as usual gets
+// the line it always had.
+func captureStatusAttrs(name string, every time.Duration, now, before captureCounts, at time.Time, line captureLineState) []any {
+	attrs := []any{"service", "capture", "server", name, "interval", every.String()}
+	if line.state != "" {
+		attrs = append(attrs, "state", line.state)
 	}
+	attrs = append(attrs,
+		"changes", since(now.recorded, before.recorded),
+		"errors", since(now.errors, before.errors)+since(now.failedRuns, before.failedRuns),
+	)
 	if now.hasBehind {
 		attrs = append(attrs, "behind_s", int64(math.Round(now.behind)))
 	}
 	if now.lastSave > 0 {
 		attrs = append(attrs, "since_last_save_s", max(int64(0), at.Unix()-int64(now.lastSave)))
+	}
+	switch line.state {
+	case "failed":
+		attrs = append(attrs, "retrying", line.retrying, "reason", line.reason)
+	case "stopped":
+		attrs = append(attrs, "note", "capture of this server is stopped and records nothing until it is started again")
 	}
 	return attrs
 }
@@ -281,10 +298,16 @@ func captureStatusAttrs(name string, every time.Duration, now, before captureCou
 type captureStatusLogger struct {
 	gather prometheus.Gatherer
 	nameOf func(id string) string
-	every  time.Duration
-	last   map[string]captureCounts
-	now    func() time.Time
-	log    func(msg string, attrs ...any)
+	// state is the supervisor's word on each source (captureLine); nil
+	// when there is no supervisor.
+	state func(id string) captureLineState
+	// ids lists the sources the supervisor has a word on, metrics or not
+	// (captureLineIDs); nil when there is no supervisor.
+	ids   func() []string
+	every time.Duration
+	last  map[string]captureCounts
+	now   func() time.Time
+	log   func(level slog.Level, msg string, attrs ...any)
 }
 
 func (c *captureStatusLogger) write() {
@@ -293,24 +316,55 @@ func (c *captureStatusLogger) write() {
 		slog.Warn("the status log could not read capture's numbers this time", "error", err.Error())
 		return
 	}
-	ids := make([]string, 0, len(counts))
+	seen := make(map[string]bool, len(counts))
 	for id := range counts {
+		seen[id] = true
+	}
+	if c.ids != nil {
+		for _, id := range c.ids() {
+			seen[id] = true
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	written := 0
 	for _, id := range ids {
-		c.log(statusLogMsg, captureStatusAttrs(c.nameOf(id), c.every, counts[id], c.last[id], c.now())...)
+		var line captureLineState
+		if c.state != nil {
+			line = c.state(id)
+		}
+		now, published := counts[id]
+		now.failedRuns = line.failures
+		counts[id] = now
+		// A source with nothing published and nothing to say is not being
+		// recorded yet: no line, as before.
+		if !published && line.state == "" {
+			continue
+		}
+		level := slog.LevelInfo
+		if line.state == "failed" {
+			level = slog.LevelWarn
+		}
+		c.log(level, statusLogMsg, captureStatusAttrs(c.nameOf(id), c.every, now, c.last[id], c.now(), line)...)
+		written++
 	}
-	if len(ids) == 0 {
-		c.log(statusLogMsg, "service", "capture", "interval", c.every.String(), "changes", 0, "note", "no server is being recorded yet")
+	if written == 0 {
+		c.log(slog.LevelInfo, statusLogMsg, "service", "capture", "interval", c.every.String(), "changes", 0, "note", "no server is being recorded yet")
 	}
 	c.last = counts
 }
 
-// startCaptureStatusLog writes capture's status line every interval.
-func startCaptureStatusLog(ctx context.Context, nameOf func(string) string) {
+// startCaptureStatusLog writes capture's status line every interval. state
+// and ids are the supervisor's word on each source (captureLine,
+// captureLineIDs).
+func startCaptureStatusLog(ctx context.Context, nameOf func(string) string, state func(string) captureLineState, ids func() []string) {
 	every := statusLogInterval()
-	c := &captureStatusLogger{gather: prometheus.DefaultGatherer, nameOf: nameOf, every: every,
-		last: map[string]captureCounts{}, now: time.Now, log: slog.Info}
+	c := &captureStatusLogger{gather: prometheus.DefaultGatherer, nameOf: nameOf, state: state, ids: ids, every: every,
+		last: map[string]captureCounts{}, now: time.Now, log: func(level slog.Level, msg string, attrs ...any) {
+			slog.Default().Log(context.Background(), level, msg, attrs...)
+		}}
 	go everyStatusInterval(ctx, every, c.write)
 }
