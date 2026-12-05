@@ -282,3 +282,27 @@ func TestRefresh_aChangePastTheTargetIsLeftToTheNextUpdate_3497(t *testing.T) {
 		t.Fatalf("the next update: published %v, want %v", got, want)
 	}
 }
+
+// A chain of table deltas over a full read (what the schedule writes): the
+// anchor is the newest pair, which a refresh wrote and which carries its cut
+// by id, while the base the chain stands on is a dump. Every update of the
+// chain reads by id, not only the first after the full read.
+func TestRefresh_deltaPairsOverAFullReadKeepReadingByID_3497(t *testing.T) {
+	r, T := renumberRig(t, true, false)
+	seedDump(t, r, T.Add(30*time.Minute), "binlog.000007", 900,
+		reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200}.Encode(), "",
+		[][]string{{"1", "A"}, {"2", "paid"}, {"3", "shipped"}})
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 20, 1000, T.Add(40*time.Minute), "3", `{"id":3,"status":"E"}`)
+	base, _ := r.refresh(t, T.Add(time.Hour), true, false)
+	if got := cutIDOf(t, base, true); got != 20 {
+		t.Fatalf("the first pair's cut by id = %d, want 20", got)
+	}
+	// The writer moves to a node numbered higher and back: by position the
+	// cut on node 1 drops node 3's change.
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 30, 100, T.Add(70*time.Minute), "2", `{"id":2,"status":"D"}`)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 40, 1200, T.Add(80*time.Minute), "1", `{"id":1,"status":"G"}`)
+	base, _ = r.refresh(t, T.Add(2*time.Hour), true, false)
+	if got, want := lagState(t, base, true), []string{"1=G", "2=D", "3=E"}; !equalStrings(got, want) {
+		t.Fatalf("the second pair over a full read: published %v, want %v", got, want)
+	}
+}

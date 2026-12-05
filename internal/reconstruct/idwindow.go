@@ -90,7 +90,11 @@ func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor
 	}
 	mark := ParseEventMark(anchor.EventMark)
 	switch {
-	case anchor.CutEventID > 0 && anchor.Producer != baseline.ProducerDump:
+	// A cut by id, from a file a refresh wrote: the table file, or the newest
+	// pair of a chain over any base (fetchFloor copies the pair's key, and
+	// leaves Producer the base's, which for a chain over a full read is a dump).
+	// A full read never writes this key.
+	case anchor.CutEventID > 0:
 		w.after = anchor.CutEventID
 	case fromFullRead && anchor.Producer == baseline.ProducerDump && mark != nil:
 		near, err := ddlNearFullRead(ctx, db, ParseDDLMark(anchor.DDLMark), readAt)
