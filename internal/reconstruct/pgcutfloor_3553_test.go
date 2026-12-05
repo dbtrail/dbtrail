@@ -81,8 +81,8 @@ func TestPGRefreshRunEnd_searchStartsAtTheFloor(t *testing.T) {
 		mock.ExpectQuery(pgWitnessQuery).WithArgs(id).WillReturnRows(rows)
 	}
 	floors := withFloorsSeen(t,
-		pgFound{}, // 1: the first update, nothing past the point
-		pgFound{}, // 2: the floor of 1
+		pgFound{},            // 1: the first update, nothing past the point
+		pgFound{},            // 2: the floor of 1
 		pgFound{0x7000, 130}, // 3: the floor of 2; a change past the point
 		pgFound{},            // 4: the floor of 3 is that change, not past it
 		pgFound{},            // 5: the witness of 4 is gone: from the start
