@@ -346,7 +346,7 @@ func TestProbeTableIsNewEachFind(t *testing.T) {
 }
 
 // Probes run ProbeConns at a time: 16 databases at 200 ms each take about
-// 0.4 s, not 3.2 s. A context that ends first is an error, not a guess.
+// 0.8 s, not 3.2 s. A context that ends first is an error, not a guess.
 func TestProbesRunAtOnce(t *testing.T) {
 	setup := func(delay time.Duration) (*sql.DB, func()) {
 		db, mock, err := sqlmock.New()
