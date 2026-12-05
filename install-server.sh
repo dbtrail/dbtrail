@@ -123,6 +123,31 @@ logged() {
 fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$1" -o "$2"; }
 fetch_stdout() { curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 "$1"; }
 
+# hs_fetch URL FILE: the history store's download from one address. A failure
+# that usually passes on its own (an HTTP 408, 429 or 5xx, a connection that
+# is refused, cut, or opens or moves too slowly) is tried again after 5, 10,
+# 20, 30 and 30 seconds; any other one (a 404, a file that cannot be written)
+# is not. HS_WHY says how the last try failed: busy (passes on its own), full
+# (the file could not be written) or gone (anything else). There is no time
+# limit on the whole file: a slow download that still moves is not cut.
+hs_fetch() {
+  for pause in 5 10 20 30 30 last; do
+    hs_rc=0
+    hs_code=$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+      -w '%{http_code}' "$1" -o "$2") || hs_rc=$?
+    [ "$hs_rc" = 0 ] && return 0
+    printf 'curl exit %s, HTTP %s\n' "$hs_rc" "$hs_code" >&2
+    case "$hs_rc:$hs_code" in
+      22:5??|22:408|22:429|7:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) HS_WHY=busy ;;
+      23:*) HS_WHY=full; return 1 ;;
+      *) HS_WHY=gone; return 1 ;;
+    esac
+    [ "$pause" = last ] && return 1
+    note "the download did not answer; trying again in $pause seconds"
+    sleep "$pause"
+  done
+}
+
 # sha_of FILE prints its SHA-256.
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
@@ -505,11 +530,19 @@ history_store() {
   if [ ! -x "$HS_OPT/$target/bin/mysqld" ]; then
     [ "$target" = "$HS_VERSION" ] || die "version $target of the history store is no longer in $HS_OPT/$target. See: $DOCS"
     note "downloading it ($( [ "$ARCH" = arm64 ] && printf 'about 820 MB' || printf 'about 80 MB'))"
-    got=""
+    got=""; busy=1
     for base in $HS_URLS; do
       printf '\n$ download %s\n' "$base/$HS_FILE" >> "$LOG"
-      if fetch "$base/$HS_FILE" "$WORK/hs.tar.xz" 2>>"$LOG"; then got=1; break; fi
+      if hs_fetch "$base/$HS_FILE" "$WORK/hs.tar.xz" 2>>"$LOG"; then got=1; break; fi
+      [ "$HS_WHY" != full ] || die "could not write the history store's download to ${WORK%/*} (is that disk full?)."
+      [ "$HS_WHY" = busy ] || busy=""
     done
+    # Every address only failed in a way that passes on its own: nothing of
+    # the history store is in place yet (the download is in $WORK, removed on
+    # exit), so a re-run starts it over.
+    [ -n "$got" ] || [ -z "$busy" ] || die "the history store's download service did not answer (each of its addresses was tried for about 2 minutes).
+    Run the same command again in a few minutes; nothing needs to be undone first.
+    The addresses tried are in $LOG."
     [ -n "$got" ] || die "could not download the history store (the addresses tried are in $LOG)."
     [ "$(sha_of "$WORK/hs.tar.xz")" = "$HS_SHA" ] || die "the history store's download is not the file this installer pins, so it is not installed."
     rm -rf "$HS_OPT/.unpack"; mkdir -p "$HS_OPT/.unpack"
