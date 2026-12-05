@@ -20,14 +20,15 @@ import (
 // source. ORDER BY, extract(year FROM d) and NULLS FIRST use none of them,
 // and the copy answers them.
 
-// pgKeywordSetup is the table: by, year, order, asc and first are bytea.
+// pgKeywordSetup is the table: by, year, order, asc, first and partition
+// are bytea.
 func pgKeywordSetup(table string) []string {
 	return []string{
-		"CREATE TABLE " + table + ` (id int PRIMARY KEY, d date, "by" bytea, "year" bytea, "order" bytea, "asc" bytea, "first" bytea)`,
+		"CREATE TABLE " + table + ` (id int PRIMARY KEY, d date, "by" bytea, "year" bytea, "order" bytea, "asc" bytea, "first" bytea, "partition" bytea)`,
 		"INSERT INTO " + table + ` VALUES
-		(1, '2024-05-01', '\x01', '\x02', '\x03', '\x04', '\x05'),
-		(2, '2025-06-02', '\x00', '\x00', '\x00', '\x00', '\x00'),
-		(3, '2023-01-03', '\x02', '\x01', '\x02', '\x01', '\x02')`,
+		(1, '2024-05-01', '\x01', '\x02', '\x03', '\x04', '\x05', '\x61'),
+		(2, '2025-06-02', '\x00', '\x00', '\x00', '\x00', '\x00', '\x62'),
+		(3, '2023-01-03', '\x02', '\x01', '\x02', '\x01', '\x02', '\x00')`,
 	}
 }
 
@@ -54,6 +55,9 @@ func pgKeywordUse(table string) []string {
 		"SELECT id FROM " + table + ` ORDER BY "by", id`,
 		"SELECT id FROM " + table + " ORDER BY first, id",
 		"SELECT id FROM " + table + ` ORDER BY "order" DESC, id`,
+		// A column named partition before by, where no window opens: by is
+		// the name given to the comparison.
+		"SELECT id, 'a' < partition by FROM " + table + " ORDER BY id",
 	}
 }
 

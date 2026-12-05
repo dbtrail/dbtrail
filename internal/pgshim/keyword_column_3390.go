@@ -43,9 +43,13 @@ func keywordNotColumn(toks []rtToken, i int) bool {
 		// Reserved: a column of that name is written quoted or after a dot.
 		return true
 	case "by":
-		// ORDER BY, GROUP BY, and PARTITION BY opening a window.
-		return word(i-1, "order", "group") || word(i-1, "partition") && isOpTok(toks, i-2, "(")
+		// ORDER BY, GROUP BY, PARTITION BY. After a partition that opens no
+		// window (SELECT partition by), by is a name given to that column, a
+		// bare alias: still no column of the table.
+		return word(i-1, "order", "group", "partition")
 	case "partition":
+		// Only where it opens a window: elsewhere, before by, it is a column
+		// (SELECT 'a' < partition by FROM v compares it).
 		return word(i+1, "by") && isOpTok(toks, i-1, "(")
 	case "first", "next":
 		if word(i-1, "fetch") {

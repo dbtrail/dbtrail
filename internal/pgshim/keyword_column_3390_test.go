@@ -152,3 +152,35 @@ func TestKeywordNotColumn_realUseRefused(t *testing.T) {
 		}
 	}
 }
+
+// A column named partition before by, where no window opens, is used (#3390):
+// on a table that holds no column named by, only partition can make the
+// statement the source's.
+func TestKeywordNotColumn_partitionOutsideAWindow(t *testing.T) {
+	col := func(name, typ string, oid uint32) CatalogColumn {
+		return CatalogColumn{Name: name, Type: typ, SourceType: oid, SourceTypeMod: -1}
+	}
+	tables := []CatalogTable{{Schema: "public", Name: "v", Columns: []CatalogColumn{
+		col("id", "INTEGER", oidInt4), col("partition", "BLOB", oidBytea),
+	}}}
+	for _, q := range []string{
+		`SELECT id, 'a' < partition by FROM v`,
+		`SELECT DISTINCT partition by FROM v`,
+	} {
+		text := RewriteForCopy(q)
+		toks, why := lexSQL(text)
+		if why != "" {
+			t.Fatalf("%s: %s", q, why)
+		}
+		types := screenTypes(tables, tablesRead(text, tables))
+		forward, alone, noSource := CopyScreenFor(q, tables), userTypeUse(toks, types), paddedForNoSource(toks, types)
+		if forward == "" || !strings.Contains(alone, "does not compare as PostgreSQL does") || !strings.Contains(noSource, "does not compare as PostgreSQL does") {
+			t.Errorf("%s: want the column's type\n  forwarding: %q\n  the rule:   %q\n  no source:  %q", q, forward, alone, noSource)
+		}
+	}
+	// In a window it is the syntax's.
+	toks, _ := lexSQL(RewriteForCopy(`SELECT row_number() OVER (PARTITION BY id) FROM v`))
+	if veto := userTypeUse(toks, screenTypes(tables, nil)); veto != "" {
+		t.Errorf("PARTITION BY in a window: %s", veto)
+	}
+}
