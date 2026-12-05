@@ -286,17 +286,58 @@ func noArchives(ctx context.Context, db *sql.DB) bool {
 // position, asks for more.
 const pgRunEndAttempts = 3
 
-// resolvePGRunEnd reads a run's pgRunEnd at the point at.
+// pgCutFloors is where a PostgreSQL fold's search for the first change past
+// its point may start (#3553): cutFloors' rule and checks (cutFloorStore),
+// kept apart from the MySQL one so neither path ever reads what the other
+// left. Without it the search of every update read the current hour's
+// changes from its first one, and took longer with every minute of the hour
+// (1 s at :10, 109 s at :55 at 7,300 changes a second).
+//
+// The witness is the newest change read with the search, by id, LSN text and
+// LSN (binlog_file, end_pos). A capture that starts again removes what it
+// indexed past its saved position (deleteEventsPastCheckpointPG) and writes
+// it again under new, higher ids: the witness is gone when it was among them,
+// and the floor is dropped. An index emptied and rebuilt starts its ids over:
+// the witness id is gone or names another change, and the floor is dropped.
+// What the check cannot tell apart is a rebuilt index whose row under the
+// witness id is again a row of the same transaction; that index follows the
+// same source from about the same start, and the rows below the floor are
+// those same transactions.
+var pgCutFloors = &cutFloorStore{m: map[string]cutFloor{}}
+
+// resolvePGRunEnd reads a run's pgRunEnd at the point at, searching from the
+// start of the point's hour. resolvePGRefreshRunEnd is the same for a fold.
 func resolvePGRunEnd(ctx context.Context, db *sql.DB, at time.Time) (pgRunEnd, error) {
+	return resolvePGRunEndFloored(ctx, db, at, false)
+}
+
+// resolvePGRefreshRunEnd is resolvePGRunEnd for a fold (ReconstructTables):
+// the search may start where an earlier fold's ended (pgCutFloors), and
+// leaves where this one ended for the next. The same split as
+// resolveRefreshCut, for the same reason: the start rests on the index's own
+// writers, see cutFloorStore.
+func resolvePGRefreshRunEnd(ctx context.Context, db *sql.DB, at time.Time) (pgRunEnd, error) {
+	return resolvePGRunEndFloored(ctx, db, at, true)
+}
+
+// resolvePGRunEndFloored is resolvePGRunEnd; floored says whether the search
+// may start at a remembered floor and leave one.
+func resolvePGRunEndFloored(ctx context.Context, db *sql.DB, at time.Time, floored bool) (pgRunEnd, error) {
 	// First: see pgRunEnd.caughtUpAt. Not read again with the newest event:
 	// an earlier stamp says less, never more.
 	run := pgRunEnd{at: at, caughtUpAt: readPGCaughtUpAt(ctx, db), held: &pgRunHeld{}}
 	var cut *query.BinlogPos
-	var newestID uint64
+	var newestID, cutID uint64
+	var newest newestEvent
 	for attempt := 1; ; attempt++ {
-		err := db.QueryRowContext(ctx, `SELECT end_pos, event_timestamp, event_id FROM binlog_events
+		// The index's name is read with the newest change, as
+		// newestIndexedEvent reads it: an index this cannot name gets no
+		// floor ("" is never remembered).
+		var file, host, dbName sql.NullString
+		var port sql.NullInt64
+		err := db.QueryRowContext(ctx, `SELECT binlog_file, end_pos, event_timestamp, event_id, @@hostname, @@port, DATABASE() FROM binlog_events
 			WHERE binlog_file IS NOT NULL AND end_pos IS NOT NULL
-			ORDER BY event_id DESC LIMIT 1`).Scan(&run.newestEnd, &run.newestAt, &newestID)
+			ORDER BY event_id DESC LIMIT 1`).Scan(&file, &run.newestEnd, &run.newestAt, &newestID, &host, &port, &dbName)
 		if errors.Is(err, sql.ErrNoRows) {
 			// No change in the live index. A fold of such a run reads nothing
 			// (pgFoldBounds.empty), archives included, so the bound may move
@@ -311,8 +352,18 @@ func resolvePGRunEnd(ctx context.Context, db *sql.DB, at time.Time) (pgRunEnd, e
 		if run.newestEnd == 0 {
 			return pgRunEnd{}, errors.New("the newest change in the index has LSN 0, which no PostgreSQL commit has: the index row is damaged; a fold cannot place its bounds")
 		}
-		var cutID uint64
-		cut, cutID, err = pgFirstEventPast(ctx, db, at, 0)
+		// Read with the search, never after it: a search that found nothing
+		// past at has shown it of every change up to the newest one read
+		// BEFORE it, and of no change written after.
+		newest = newestEvent{id: newestID, file: file.String, end: run.newestEnd}
+		if host.Valid && host.String != "" && port.Valid && dbName.Valid && dbName.String != "" {
+			newest.index = fmt.Sprintf("%s:%d/%s", host.String, port.Int64, dbName.String)
+		}
+		var floor uint64
+		if floored {
+			floor = pgCutFloors.floorFor(ctx, db, newest.index, at)
+		}
+		cut, cutID, err = pgFirstEventPast(ctx, db, at, floor)
 		if err != nil {
 			return pgRunEnd{}, err
 		}
@@ -340,12 +391,20 @@ func resolvePGRunEnd(ctx context.Context, db *sql.DB, at time.Time) (pgRunEnd, e
 				at.UTC().Format(time.RFC3339), lsnText(cut.Pos), lsnText(run.newestEnd))
 		}
 		run.until = cut.Pos - 1
+		if floored {
+			// No change below the one found is past at.
+			pgCutFloors.remember(newest.index, at, cutID, &newest)
+		}
 		return run, nil
 	}
 	var checkpoint sql.NullInt64
 	err := db.QueryRowContext(ctx, `SELECT binlog_position FROM stream_state WHERE id = 1 AND flavor = 'postgres'`).Scan(&checkpoint)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return pgRunEnd{}, fmt.Errorf("find where a PostgreSQL fold stops (stream checkpoint): %w", err)
+	}
+	if floored {
+		// No change up to the newest one read before the search is past at.
+		pgCutFloors.remember(newest.index, at, newestID+1, &newest)
 	}
 	run.until = run.newestEnd - 1
 	if checkpoint.Valid && uint64(checkpoint.Int64) >= run.newestEnd {
