@@ -116,6 +116,13 @@ func trimmedUse(toks []rtToken, types map[string][]string, mainOrder bool) strin
 		}
 	}
 	depth[len(toks)] = d
+	if !mainOrder {
+		// The main ORDER BY by a name or a position that stands for the
+		// column (trimmed_order.go).
+		if why := trimmedOrderHidden(toks, types, depth); why != "" {
+			return why
+		}
+	}
 	at := func(i int) rtToken {
 		if i < 0 || i >= len(toks) {
 			return rtToken{kind: rtOp, text: ";"}

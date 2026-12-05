@@ -1,0 +1,86 @@
+package pgshim
+
+import (
+	"strings"
+	"testing"
+)
+
+// On a connection with no source, the main ORDER BY of a trimmed char(n) is
+// refused (the copy's order of text would be the only answer), and so is a
+// key that stands for it without naming it: a name the select list gives it,
+// or a position.
+
+func trimmedOrderCatalog() []CatalogTable {
+	col := func(name, typ string, oid uint32) CatalogColumn {
+		return CatalogColumn{Name: name, Type: typ, SourceType: oid, SourceTypeMod: -1}
+	}
+	code := CatalogColumn{Name: "code", Type: "VARCHAR", SourceType: oidBpchar, SourceTypeMod: 3 + 4, TrimmedOnCopy: true}
+	return []CatalogTable{
+		{Schema: "public", Name: "t", Columns: []CatalogColumn{col("id", "INTEGER", oidInt4), code, col("label", "VARCHAR", oidText)}},
+		{Schema: "public", Name: "p", Columns: []CatalogColumn{col("id", "INTEGER", oidInt4), col("name", "VARCHAR", oidText)}},
+	}
+}
+
+// trimmedOrderScreens is what a connection with no source says of q, and what
+// trimmedUse says of it where the main sort is the copy's (a connection that
+// can forward), as the port reads it.
+func trimmedOrderScreens(t *testing.T, q string) (noSource, withSource string) {
+	t.Helper()
+	tables := trimmedOrderCatalog()
+	text := RewriteForCopy(q)
+	toks, why := lexSQL(text)
+	if why != "" {
+		t.Fatalf("%s: %s", q, why)
+	}
+	types := screenTypes(tables, tablesRead(text, tables))
+	return paddedForNoSource(toks, types), trimmedUse(toks, types, true)
+}
+
+func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
+	for _, q := range []string{
+		`SELECT id, code FROM t ORDER BY code`,
+		`SELECT id, code AS x FROM t ORDER BY x, id`,
+		`SELECT id, code x FROM t ORDER BY x`,
+		`SELECT id, CODE AS X FROM t ORDER BY x`,
+		`select id, code as x from t order by X`,
+		`SELECT id, t.code AS x FROM t ORDER BY x DESC NULLS LAST`,
+		`SELECT id, code AS "x" FROM t ORDER BY "x"`,
+		`SELECT id, substr(code, 1, 2) AS x FROM t ORDER BY x`,
+		`SELECT id, code AS x FROM t ORDER BY id, x`,
+		`SELECT id, code AS x FROM t ORDER BY x LIMIT 2`,
+		`SELECT DISTINCT id, code AS x FROM t ORDER BY x`,
+		`SELECT DISTINCT ON (id) id, code AS x FROM t ORDER BY id, x`,
+		`SELECT id, code FROM t ORDER BY 2`,
+		`SELECT id, code FROM t ORDER BY 2 DESC, 1`,
+		`SELECT * FROM t ORDER BY 2`,
+		`SELECT * FROM t ORDER BY 1`,
+		`SELECT x.* FROM t x ORDER BY 1`,
+		`SELECT id, code FROM t ORDER BY 5`,
+		`SELECT substr(code, 1, 2) FROM t ORDER BY substr`,
+	} {
+		noSource, withSource := trimmedOrderScreens(t, q)
+		if !strings.Contains(noSource, "order of text") {
+			t.Errorf("%s: %q, want it refused for the copy's order of text on a connection with no source", q, noSource)
+		}
+		if strings.Contains(withSource, "order of text") {
+			t.Errorf("%s: %q, where the main sort is the copy's", q, withSource)
+		}
+	}
+	for _, q := range []string{
+		`SELECT id, code AS x FROM t ORDER BY id`,
+		`SELECT id, code FROM t ORDER BY 1`,
+		`SELECT id AS x, code FROM t ORDER BY x`,
+		`SELECT code, count(*) AS n FROM t GROUP BY code ORDER BY n`,
+		`SELECT code, count(*) FROM t GROUP BY code ORDER BY 2`,
+		`SELECT id, code AS x FROM t WHERE code = 'a' ORDER BY id`,
+		`SELECT id, label FROM t ORDER BY label`,
+		`SELECT id, code, row_number() OVER (ORDER BY id) AS n FROM t ORDER BY n`,
+		`SELECT id, code AS x FROM t ORDER BY id + 1`,
+		`SELECT name FROM p ORDER BY 1`,
+		`SELECT * FROM p ORDER BY 2`,
+	} {
+		if noSource, _ := trimmedOrderScreens(t, q); noSource != "" {
+			t.Errorf("%s: %q, want it left to the copy", q, noSource)
+		}
+	}
+}
