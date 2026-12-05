@@ -2157,18 +2157,20 @@ func dropStaleEventIDFloor(ctx context.Context, db *sql.DB, schema, table string
 // and created again starts event_id over from 1, and a floor from the old one
 // would then skip every new change below it, with no error.
 //
-// The anchor's event mark is the record that tells: it is written beside the
-// stamp, from the same run, and names its event by file and end position.
-//   - The mark's row is there: the same event, yes; another event, no.
-//   - The mark's row is gone: yes only while the index has reached its id
-//     (rotation took its hour, or a restarted capture's cleanup deleted it
-//     and indexed it again higher up). An index created again and still
-//     below that id answers no.
+// Two reads, both by primary key:
+//   - The newest id must have reached the floor, always. An index created
+//     again and still below it holds no event the floor could name. This
+//     also covers a copy an older build updated on such an index: it carried
+//     the old stamp beside a fresh mark the new index does name.
+//   - The anchor's event mark, written beside the stamp, names one event by
+//     id, file and end position. Its row there and another event: the index
+//     was created again and has grown past it. Its row gone (rotation took
+//     its hour, or a restarted capture's cleanup deleted it and indexed it
+//     again higher up): the newest id must have reached the mark's id too.
 //
 // No mark (a file written before marks were, or an index `bintrail index`
-// also wrote): yes only while the index has reached the floor. An index
-// created again that has already grown past the floor is not told from the
-// old one there; nothing the file keeps would tell it.
+// also wrote): an index created again that has already grown past the floor
+// is not told from the old one; nothing the file keeps would tell it.
 //
 // why says, for a no, what was found.
 func eventIDFloorHolds(ctx context.Context, db *sql.DB, floor uint64, mark *EventMark) (holds bool, why string, err error) {
@@ -2179,15 +2181,15 @@ func eventIDFloorHolds(ctx context.Context, db *sql.DB, floor uint64, mark *Even
 		err := db.QueryRowContext(ctx, `SELECT binlog_file, end_pos FROM binlog_events WHERE event_id = ?`, mark.ID).Scan(&file, &end)
 		switch {
 		case err == nil:
-			if file.Valid && end.Valid && file.String == mark.File && uint64(end.Int64) == mark.End {
-				return true, "", nil
+			if !file.Valid || !end.Valid || file.String != mark.File || uint64(end.Int64) != mark.End {
+				return false, fmt.Sprintf("event %d, which the snapshot's event mark names as %s:%d, is now %s:%d (the index was created again?)",
+					mark.ID, mark.File, mark.End, file.String, end.Int64), nil
 			}
-			return false, fmt.Sprintf("event %d, which the snapshot's event mark names as %s:%d, is now %s:%d (the index was created again?)",
-				mark.ID, mark.File, mark.End, file.String, end.Int64), nil
-		case !errors.Is(err, sql.ErrNoRows):
+		case errors.Is(err, sql.ErrNoRows):
+			reach = max(reach, mark.ID)
+		default:
 			return false, "", fmt.Errorf("read the event the snapshot's event mark names: %w", err)
 		}
-		reach = max(reach, mark.ID)
 	}
 	var newest sql.NullInt64
 	if err := db.QueryRowContext(ctx, `SELECT MAX(event_id) FROM binlog_events`).Scan(&newest); err != nil {

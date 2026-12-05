@@ -62,10 +62,18 @@ func TestEventIDFloorHolds_3527(t *testing.T) {
 		expect func(sqlmock.Sqlmock)
 		want   bool
 	}{
-		// The intact index: the mark's own row, one read by primary key.
+		// The intact index: the mark's own row and the newest id, two reads
+		// by primary key.
 		{"mark names the same event", 40, mark, func(m sqlmock.Sqlmock) {
 			m.ExpectQuery(markRowQuery).WithArgs(40).WillReturnRows(markRow("binlog.000001", 200))
+			m.ExpectQuery(maxIDQuery).WillReturnRows(maxRow(57))
 		}, true},
+		// A copy an older build updated on an index created again: it carried
+		// the old stamp (90) beside a fresh mark (id 2) the new index names.
+		{"mark names the same event, index below the floor", 90, &EventMark{ID: 2, File: "binlog.000001", End: 400}, func(m sqlmock.Sqlmock) {
+			m.ExpectQuery(markRowQuery).WithArgs(2).WillReturnRows(markRow("binlog.000001", 400))
+			m.ExpectQuery(maxIDQuery).WillReturnRows(maxRow(3))
+		}, false},
 		// Created again and grown past the mark: its id names another event.
 		{"mark's id names another position", 40, mark, func(m sqlmock.Sqlmock) {
 			m.ExpectQuery(markRowQuery).WithArgs(40).WillReturnRows(markRow("binlog.000001", 500))
@@ -162,6 +170,7 @@ func TestDropStaleEventIDFloor_3527(t *testing.T) {
 	t.Run("intact index keeps the stamp", func(t *testing.T) {
 		mock, drop, _ := newFloorMock(t)
 		mock.ExpectQuery(markRowQuery).WithArgs(40).WillReturnRows(markRow("binlog.000001", 200))
+		mock.ExpectQuery(maxIDQuery).WillReturnRows(maxRow(40))
 		got, err := drop(stamped, true)
 		if err != nil || got.LastEventID != 40 {
 			t.Fatalf("got stamp %d, %v; want 40 kept", got.LastEventID, err)
