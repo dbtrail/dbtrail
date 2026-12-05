@@ -107,9 +107,13 @@ type pgTailStep struct {
 	op    string // "file", "delta", "since:<id>", "prune:<lsn>:<id>", "keep:<lsn>:<id>", "wants"
 }
 
-func pgTailOutcome(t testing.TB, tail *PGTail, dir string, steps []pgTailStep) string {
+//
+// "give" hands GiveCopyValues the keys and columns the last "wants" asked
+// for, which pages since may have deleted, with the rows of copyRows.
+func pgTailOutcome(t testing.TB, tail *PGTail, dir string, copyRows map[string]map[string]any, steps []pgTailStep) string {
 	t.Helper()
 	var b strings.Builder
+	var askedKeys, askedCols []string
 	for i, s := range steps {
 		if s.pages != nil {
 			if err := tail.Apply(pgCopyPage(s.pages)); err != nil {
@@ -129,8 +133,23 @@ func pgTailOutcome(t testing.TB, tail *PGTail, dir string, steps []pgTailStep) s
 		case s.op == "delta":
 			rows, err = tail.WriteDelta(path)
 		case s.op == "wants":
-			keys, cols := tail.CopyWants()
-			fmt.Fprintf(&b, "%d wants %q %q\n", i, keys, cols)
+			askedKeys, askedCols = tail.CopyWants()
+			fmt.Fprintf(&b, "%d wants %q %q\n", i, askedKeys, askedCols)
+			continue
+		case s.op == "give":
+			rows := map[string]map[string]*string{}
+			for _, k := range askedKeys {
+				if r, ok := copyRows[k]; ok {
+					rows[k] = map[string]*string{}
+					for _, c := range askedCols {
+						if v, ok := r[c].(string); ok {
+							rows[k][c] = &v
+						}
+					}
+				}
+			}
+			given, refusal := tail.GiveCopyValues(askedKeys, askedCols, rows)
+			fmt.Fprintf(&b, "%d give %q %q: given %d refusal %q dirty %d\n", i, askedKeys, askedCols, given, refusal, tail.Dirty())
 			continue
 		case strings.HasPrefix(s.op, "since:"):
 			fmt.Sscanf(s.op, "since:%d", &id)
@@ -173,8 +192,9 @@ func checkPGTailPair(t *testing.T, steps []pgTailStep) (*PGTail, string) {
 	slim, whole := pgTailPair(t, md, "mydb", "orders", pgTailCols, pkColsIntID())
 	slim.AwaitCopyValues()
 	whole.AwaitCopyValues()
-	got := pgTailOutcome(t, slim, t.TempDir(), steps)
-	want := pgTailOutcome(t, whole, t.TempDir(), steps)
+	copyRows := map[string]map[string]any{"1": {"id": "1", "status": "one"}, "5": {"id": "5", "status": "five"}}
+	got := pgTailOutcome(t, slim, t.TempDir(), copyRows, steps)
+	want := pgTailOutcome(t, whole, t.TempDir(), copyRows, steps)
 	if got != want {
 		t.Fatalf("a tail that slims its deleted keys answers\n%s\none that does not\n%s", got, want)
 	}
@@ -284,10 +304,16 @@ func TestPGGone_deleteWithALargeValueCarried(t *testing.T) {
 	unsentUpd := func(id, lsn uint64) query.ResultRow {
 		return pgEv(id, lsn, event.EventUpdate, keyOnly("5"), map[string]any{"id": "5", "status": unsent()})
 	}
-	checkPGTailPair(t, pgTailSteps(
+	_, out := checkPGTailPair(t, pgTailSteps(
 		pgPage{unsentUpd(10, 0x700)}, "wants",
-		pgPage{pgDel(11, 0x710, "5")}, "wants", "file",
-		pgPage{pgDel(21, 0x900, "1")}, pgPage{unsentUpd(20, 0x800)}, "wants", "delta"))
+		pgPage{pgDel(11, 0x710, "5")}, "give", "wants", "file",
+		pgPage{pgDel(21, 0x900, "1")}, pgPage{unsentUpd(20, 0x800)}, "wants", "delta",
+		pgPage{unsentUpd(30, 0xa00)}, "wants", "give", "delta"))
+	// The read of the copy asked for before the DELETE gives nothing to the
+	// deleted key, and refuses nothing.
+	if !strings.Contains(out, `give ["5"] ["status"]: given 0 refusal ""`) {
+		t.Fatalf("the reads of the copy are not the ones this case is about:\n%s", out)
+	}
 }
 
 // Prunes over gone keys: dropped by LSN and by id, the chain kept or not.
@@ -315,7 +341,7 @@ func TestPGGone_randomHistories(t *testing.T) {
 			t.Fatal(err)
 		}
 		var script []pgTailStep
-		ops := []string{"file", "delta", "delta", "wants"}
+		ops := []string{"file", "delta", "delta", "wants", "give"}
 		for i, p := range h.pages {
 			script = append(script, pgTailStep{pages: p})
 			if r.IntN(2) == 0 {
@@ -336,8 +362,8 @@ func TestPGGone_randomHistories(t *testing.T) {
 			slim.AwaitCopyValues()
 			whole.AwaitCopyValues()
 		}
-		got := pgTailOutcome(t, slim, t.TempDir(), script)
-		want := pgTailOutcome(t, whole, t.TempDir(), script)
+		got := pgTailOutcome(t, slim, t.TempDir(), h.base, script)
+		want := pgTailOutcome(t, whole, t.TempDir(), h.base, script)
 		if got != want {
 			t.Fatalf("seed %d:\n got %s\nwant %s", seed, got, want)
 		}

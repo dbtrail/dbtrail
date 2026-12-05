@@ -1738,7 +1738,7 @@ Two budgets bound the tails, because they live in the router's memory:
   500,000 when unset. For a PostgreSQL server whose tails have a memory
   bound (the next setting) it is that bound divided by 176 bytes, the least
   one key counts, and never below 2,000,000: the memory is then what holds
-  them. A deleted row's key is held as its key and its position only. A table whose changes since its snapshot pass it
+  them. A deleted row is held as its key and its position only. A table whose changes since its snapshot pass it
   freezes its tail: statements keep reading the changes it holds, nothing
   newer, until the next snapshot is published and the tail is rebuilt. The
   router logs it as "a table's tail is over its budget" with the reason. A
