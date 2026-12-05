@@ -411,7 +411,6 @@ func checkSourceConnection(ctx context.Context, db *sql.DB) (CheckResult, string
 			Status: StatusFail,
 			Detail: err.Error(),
 			Remediation: "The connection opened but SELECT VERSION() failed. Common causes:\n" +
-				"  - Permission denied: ensure the user has at least SELECT on *.*\n" +
 				"  - Transient network issue: retry once before investigating further\n" +
 				"  - Server restarted mid-handshake: wait and retry",
 		}, ""

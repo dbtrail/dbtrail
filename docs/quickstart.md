@@ -24,18 +24,26 @@ rebuild a row or a table as it was.
 
   ```sql
   CREATE USER 'dbtrail'@'%' IDENTIFIED BY <choose a password>;
-  GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';
+  GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';
+  -- Once per database to record (shop here). SHOW VIEW lets the dump copy views.
+  GRANT SELECT, SHOW VIEW ON `shop`.* TO 'dbtrail'@'%';
   -- For the first copy of your tables (the baseline) and every later full
   -- read. A baseline is point-consistent by default, and that guarantee
-  -- needs a lock. SHOW VIEW lets the dump copy views. PROCESS lets the
-  -- read wait until no long query runs, so the lock does not stop writes.
-  GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  -- needs a lock. PROCESS lets the read wait until no long query runs, so
+  -- the lock does not stop writes.
+  GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';
   -- MariaDB and MySQL 5.7 have no BACKUP_ADMIN; run this instead:
-  -- GRANT RELOAD, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  -- GRANT RELOAD, PROCESS ON *.* TO 'dbtrail'@'%';
   -- Managed MySQL (RDS, Aurora, Cloud SQL) and RDS for MariaDB: run this
   -- instead of GRANT RELOAD (snapshots pick the matching mode on their own):
-  -- GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  -- GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';
   ```
+
+  DBTrail records the databases this user can read, so there is no list to
+  type twice. A database created later is not recorded until you grant it
+  and name it (`server edit --schemas`). `SELECT ON *.*` records every
+  database with no list, those created later too, and also lets this user
+  read the `mysql` schema, password hashes included.
 
   Put a password of your own in quotes where it says `<choose a password>`.
   As written, MySQL refuses the line on purpose, so no user is ever created

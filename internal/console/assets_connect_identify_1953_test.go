@@ -226,19 +226,19 @@ console.log(JSON.stringify({ mysql: live(m.mysql), mariadb: live(m.mariadb), pla
 	}
 	for name, lines := range map[string][]string{"mysql": got.MySQL, "mariadb": got.MariaDB} {
 		joined := strings.Join(lines, "\n")
-		if !strings.Contains(joined, "GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';") || strings.Contains(joined, "RELOAD") || strings.Contains(joined, "BACKUP_ADMIN") {
+		if !strings.Contains(joined, "GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") || strings.Contains(joined, "RELOAD") || strings.Contains(joined, "BACKUP_ADMIN") {
 			t.Errorf("%s on RDS, live lines:\n%s", name, joined)
 		}
-		if !strings.Contains(joined, "GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';") {
+		if !strings.Contains(joined, "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';") || !strings.Contains(joined, "GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';") {
 			t.Errorf("%s on RDS lost the capture grant:\n%s", name, joined)
 		}
 	}
 	// #1986: what the permission is for, in the reader's words, and no
 	// setting to change: snapshots pick lock-all on an RDS/Aurora host.
-	if !strings.Contains(got.Note, "\n-- Amazon RDS and Aurora: this permission lets each snapshot start every table at the same point-in-time.\nGRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';") {
+	if !strings.Contains(got.Note, "\n-- Amazon RDS and Aurora: this permission lets each snapshot start every table at the same point-in-time.\nGRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") {
 		t.Errorf("the RDS block does not explain its permission with the agreed line:\n%s", got.Note)
 	}
-	if !strings.Contains(strings.Join(got.Plain, "\n"), "GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW") {
+	if !strings.Contains(strings.Join(got.Plain, "\n"), "GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.*") {
 		t.Errorf("a server that is not managed lost its default grant: %v", got.Plain)
 	}
 	// No password: nothing runnable, managed or not.
@@ -301,10 +301,10 @@ console.log(JSON.stringify({ cm: c.mysql, cd: c.mariadb, fm: f.mysql, fd: f.mari
 			t.Errorf("%s repeats the RDS grant the box swaps in:\n%s", name, b)
 		}
 	}
-	if !strings.HasSuffix(got.FM, "\n-- On Amazon RDS, Aurora or Cloud SQL, run this line instead of the GRANT RELOAD line above.\n-- GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';") {
+	if !strings.HasSuffix(got.FM, "\n-- On Amazon RDS, Aurora or Cloud SQL, run this line instead of the GRANT RELOAD line above.\n-- GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") {
 		t.Errorf("full form MySQL lost its commented alternative:\n%s", got.FM)
 	}
-	if !strings.HasSuffix(got.FD, "\n-- On Amazon RDS for MariaDB, run this line instead of the GRANT RELOAD line above.\n-- GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';") {
+	if !strings.HasSuffix(got.FD, "\n-- On Amazon RDS for MariaDB, run this line instead of the GRANT RELOAD line above.\n-- GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") {
 		t.Errorf("full form MariaDB lost its commented alternative:\n%s", got.FD)
 	}
 	if strings.Contains(got.FM+got.FD, "Tick the box") {

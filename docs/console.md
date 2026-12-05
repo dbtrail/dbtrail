@@ -972,7 +972,8 @@ supervised binlog stream. Auto-start: a green preflight starts streaming
 immediately; warnings (e.g. short binlog retention) show but don't block.
 
 The **source user** you paste into the form needs `REPLICATION SLAVE,
-REPLICATION CLIENT, SELECT` on the source MySQL for capture, and the form
+REPLICATION CLIENT` on the source MySQL for capture, and `SELECT` on each
+database to record (`ON *.*` would also let it read the `mysql` schema); the form
 spells out the exact `CREATE USER` / `GRANT` to copy. DBTrail never writes to
 the source, and capture never locks it. The first copy of your tables
 (**Read database now**) and every later full read need more, so the form's SQL
@@ -983,11 +984,11 @@ capture keeps running and only the baseline is refused, naming the exact
 mydumper's `SHOW VIEW command denied`. On
 managed MySQL (RDS, Aurora, Cloud SQL) the default lock mode is not available
 (`ftwrl` needs `BACKUP_ADMIN`, which managed MySQL will not grant): grant
-`LOCK TABLES` and `SHOW VIEW` instead. There is nothing to set: snapshots use
+`LOCK TABLES` instead. There is nothing to set: snapshots use
 `lock-all` on their own for an Amazon RDS or Aurora host name, and retry once
 with `lock-all` when the default is refused (an IP, a CNAME, Cloud SQL). Full
-per-privilege breakdown and the least-privilege (schema-scoped `SELECT`)
-variant: [streaming.md](streaming.md#the-source-mysql-user).
+per-privilege breakdown, and what granting every database costs:
+[streaming.md](streaming.md#the-source-mysql-user).
 
 - Each monitored source gets **its own index database** — per-source state
   (checkpoints, snapshots) stays structurally isolated, and the server

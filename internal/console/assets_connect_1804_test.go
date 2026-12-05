@@ -855,7 +855,7 @@ func TestConnectScreenWiring(t *testing.T) {
 	if fd.Flavor != "mariadb" || fd.Grant != "mariadb" || !fd.Managed {
 		t.Errorf("found: flavor %q, block %q, managed %v; want the MariaDB block for RDS", fd.Flavor, fd.Grant, fd.Managed)
 	}
-	if !strings.Contains(fd.Block, "\nGRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';") || strings.Contains(fd.Block, "\nGRANT RELOAD") {
+	if !strings.Contains(fd.Block, "\nGRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") || strings.Contains(fd.Block, "\nGRANT RELOAD") {
 		t.Errorf("on RDS the lock-all grant is the live line and RELOAD is not:\n%s", fd.Block)
 	}
 	if fd.User != "dbtrail" || fd.PwLen < 20 || !strings.Contains(fd.Block, "IDENTIFIED BY '") {

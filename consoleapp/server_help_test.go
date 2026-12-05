@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -35,7 +36,12 @@ func TestServerHelpIsForEitherDatabase(t *testing.T) {
 			"CREATE ROLE dbtrail WITH LOGIN REPLICATION PASSWORD",
 			"Without --flavor postgres, DBTrail's user",
 			"CREATE USER 'dbtrail'@'%' IDENTIFIED BY",
-			"GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';",
+			"GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';",
+			"GRANT SELECT, SHOW VIEW ON shop.* TO 'dbtrail'@'%';",
+			"GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';",
+			"A database created later is not recorded until you grant it and name it: server edit --schemas.",
+			"SELECT on *.* records every database, those made later too, and also lets DBTrail's user read the mysql schema, password hashes included.",
+			"GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';",
 			"With --flavor mariadb there is no BACKUP_ADMIN",
 			"GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';",
 			"[dbtrail-forward]", "mysql, mariadb or postgres",
@@ -48,8 +54,18 @@ func TestServerHelpIsForEitherDatabase(t *testing.T) {
 		"edit": {"psql as the database"},
 	} {
 		for _, want := range wants {
-			if !strings.Contains(help[cmd], want) {
+			if !strings.Contains(flat(help[cmd]), flat(want)) {
 				t.Errorf("server %s --help lacks %q", cmd, want)
+			}
+		}
+	}
+	// #3528: no help suggests a GRANT of SELECT on every database. The
+	// sentence that names SELECT on *.* and what it exposes is prose, not a
+	// GRANT line, and does not match.
+	for cmd, text := range help {
+		for _, l := range strings.Split(text, "\n") {
+			if grantSelectOnEverything.MatchString(l) {
+				t.Errorf("server %s --help suggests SELECT on every database: %q", cmd, l)
 			}
 		}
 	}
@@ -93,4 +109,24 @@ func TestPGPortAnyUserTextsSayTheException(t *testing.T) {
 		}
 	}
 	t.Log(texts["server add"], texts["port status"], texts["pg-router start-up"])
+}
+
+// grantSelectOnEverything is a GRANT, live or commented out, that gives
+// SELECT (alone or in a list) on every database (#3528). The REPLICATION and
+// snapshot privileges exist only ON *.* and do not match.
+var grantSelectOnEverything = regexp.MustCompile(`(?i)^\s*(--\s*)?GRANT\s[^;]*\bSELECT\b[^;]*\bON\s+\*\.\*`)
+
+func TestGrantSelectOnEverythingRule(t *testing.T) {
+	for l, want := range map[string]bool{
+		"  GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';": true,
+		"  -- GRANT SELECT, SHOW VIEW ON *.* TO 'dbtrail'@'%';":                           true,
+		"  GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';":         false,
+		"  GRANT SELECT, SHOW VIEW ON shop.* TO 'dbtrail'@'%';":                          false,
+		"  GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';":                 false,
+		"SELECT on *.* records every database, those made later too, and also lets":     false,
+	} {
+		if got := grantSelectOnEverything.MatchString(l); got != want {
+			t.Errorf("%q: match = %v, want %v", l, got, want)
+		}
+	}
 }
