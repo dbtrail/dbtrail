@@ -356,6 +356,19 @@ func TestProbesRunAtOnce(t *testing.T) {
 	}
 	t.Logf("16 probes of 200 ms: %v", took)
 
+	// Ended before any probe started: an error, never "none readable".
+	db0, mock0, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db0.Close()
+	_ = mock0
+	gone, stop := context.WithCancel(context.Background())
+	stop()
+	if a, err := probeAll(gone, db0, []string{"a", "b"}, "t"); err == nil {
+		t.Errorf("probes of an ended context answered %v and no error", a)
+	}
+
 	db, done = setup(time.Second)
 	defer done()
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)

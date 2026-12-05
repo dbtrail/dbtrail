@@ -189,13 +189,18 @@ func probeAll(ctx context.Context, db *sql.DB, names []string, table string) ([]
 		firstErr error
 	)
 	sem := make(chan struct{}, probeConns)
+	launched := 0
 launch:
 	for i, s := range names {
+		if ctx.Err() != nil {
+			break
+		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			break launch
 		}
+		launched++
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -217,8 +222,9 @@ launch:
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("cannot tell which databases can be read: %w", err)
+	// A name never probed must not read as "not readable".
+	if launched < len(names) {
+		return nil, fmt.Errorf("cannot tell which databases can be read: %d of %d were not asked: %w", len(names)-launched, len(names), context.Cause(ctx))
 	}
 	return answers, nil
 }
