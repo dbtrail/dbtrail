@@ -73,7 +73,7 @@ func TestReconstructParquet_indexCreatedAgain_3527(t *testing.T) {
 					t.Fatalf("after the index was created again: state = %v, want order 2 deleted", got)
 				}
 				if got := footerOf(t, base, deltas).LastEventID; got != 2 {
-					t.Fatalf("stamp = %d, want 2, the new index's id (the old 40 must not be carried)", got)
+					t.Errorf("stamp = %d, want 2, the new index's id (the old 40 must not be carried)", got)
 				}
 
 				// The refresh after: its anchor now carries a stamp and a mark of
