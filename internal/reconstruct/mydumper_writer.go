@@ -547,7 +547,11 @@ func WriteMetadataFile(outputDir string, at time.Time, gtid, binlogFile string, 
 	sb.WriteString("# Produced by bintrail reconstruct --output-format mydumper\n\n")
 
 	sb.WriteString("[config]\n")
-	sb.WriteString("quote_character = `\n\n")
+	// The key and value mydumper 1.0.3 writes, the version the repository
+	// pins. myloader reads [config] as its own options: with the former
+	// "quote_character = `" it stopped at "Unknown option --quote_character"
+	// and loaded nothing (#3545).
+	sb.WriteString("quote-character = BACKTICK\n\n")
 
 	sb.WriteString("[myloader_session_variables]\n\n")
 

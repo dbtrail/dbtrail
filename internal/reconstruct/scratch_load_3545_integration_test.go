@@ -26,8 +26,8 @@ import (
 //   - Into a scratch database (the careful way to look at the past: mysql
 //     scratch < file): scratch gets the past rows, the live table is left
 //     byte for byte as it was. Before the fix the INSERT named the live
-//     database, so the rows deleted since the target went back into the live
-//     table, and the ones still there failed on a duplicate key.
+//     database, so the rows went into the live table (or stopped at a
+//     duplicate key where a row was still there).
 //   - With no database selected: the load stops at "No database selected"
 //     instead of picking one.
 //   - Over the original on purpose (mysql shop < file): the live table gets
@@ -44,9 +44,10 @@ func TestMydumperOutput_loadsIntoTheDatabaseTheLoaderSelects(t *testing.T) {
 	const table = "Cust.Omers"
 	const create = "CREATE TABLE `Cust.Omers` (`id` INT PRIMARY KEY, `name` VARCHAR(20), `credit` INT);\n"
 	testutil.MustExec(t, liveDB, create)
-	// The live table today: rows 1 and 4 deleted since the target, 5 changed,
-	// 6 added.
-	testutil.MustExec(t, liveDB, "INSERT INTO `Cust.Omers` VALUES (2,'bob',21),(5,'eve',55),(6,'fay',60)")
+	// The live table today: every row of the target deleted since, 6 and 7
+	// added. No key is in both, so a load that writes into the live table
+	// changes its checksum instead of stopping at a duplicate key.
+	testutil.MustExec(t, liveDB, "INSERT INTO `Cust.Omers` VALUES (6,'fay',60),(7,'gus',70)")
 	past := [][]any{{int64(1), "ana", int64(10)}, {int64(2), "bob", int64(21)}, {int64(4), "dee", int64(40)}, {int64(5), "eve", int64(50)}}
 
 	dir := t.TempDir()
@@ -140,7 +141,7 @@ func TestMydumperOutput_loadsIntoTheDatabaseTheLoaderSelects(t *testing.T) {
 		return nil
 	}
 	wantPast := []string{"1,ana,10", "2,bob,21", "4,dee,40", "5,eve,50"}
-	wantLive := []string{"2,bob,21", "5,eve,55", "6,fay,60"}
+	wantLive := []string{"6,fay,60", "7,gus,70"}
 
 	// 1. Into scratch: the live table does not move.
 	before := checksum()
