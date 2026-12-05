@@ -23,20 +23,47 @@ permissions, then mark a class as the default or name it in `state.storageClass`
 `historyStore.storageClass`. Without one, both volumes stay `Pending` with "no
 storage class is set".
 
-```bash
-git clone --depth 1 https://github.com/dbtrail/dbtrail
-helm install dbtrail dbtrail/deploy/helm/dbtrail -n dbtrail --create-namespace
-kubectl -n dbtrail rollout status statefulset/dbtrail
-```
-
 The two pods ask for 15.2 GB of memory and 2.25 CPUs in all, the 16 GB machine
 that is the smallest DBTrail supports ([capacity.md](capacity.md)), in shares of
 0.4, 0.3 and a quarter ([docker.md](docker.md)). The pod with capture is the
 larger one, 11.2 GB. A pod that stays `Pending` with `Insufficient memory`
-needs a larger node. To try it on a small database, put smaller numbers in a
-values file, never only a smaller limit: `console.resources`,
-`router.resources`, `historyStore.resources`, and `historyStore.bufferPool`, a
-quarter of the history store's limit.
+needs a larger node.
+
+Every value you set goes in one file, `my-values.yaml`; an empty file is fine.
+Upgrades read it again (see [Upgrade](#upgrade)). To try DBTrail on a small
+database, these smaller numbers ran on two nodes of 8 GB. Change them all
+together, never only a limit, and keep `historyStore.bufferPool` a quarter of
+the history store's limit:
+
+```yaml
+# my-values.yaml
+console:
+  resources:
+    requests: {cpu: 500m, memory: 2000M}
+    limits: {memory: 2000M}
+router:
+  resources:
+    requests: {cpu: 100m, memory: 1200M}
+    limits: {memory: 1200M}
+state: {size: 10Gi}
+historyStore:
+  bufferPool: 400M
+  resources:
+    requests: {cpu: 250m, memory: 1600M}
+    limits: {memory: 1600M}
+  size: 10Gi
+```
+
+Install the newest release. The chart of each release installs that release
+of DBTrail:
+
+```bash
+tag=$(curl -fsSL https://api.github.com/repos/dbtrail/dbtrail/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+git clone --depth 1 --branch "${tag:?no release found}" https://github.com/dbtrail/dbtrail "dbtrail-$tag"
+touch my-values.yaml
+helm install dbtrail "dbtrail-$tag/deploy/helm/dbtrail" -n dbtrail --create-namespace -f my-values.yaml
+kubectl -n dbtrail rollout status statefulset/dbtrail
+```
 
 ### A user in your MySQL
 
@@ -90,7 +117,7 @@ follows the writer by GTID.
 > between two updates of the copy (once on 0.160.0 and once on 0.161.0), the
 > history kept every change, and the copy missed the rows written through the other
 > node (546 and 500), with no warning, until a full copy was taken. The same
-> can happen with any Galera cluster behind a load balancer. It is not fixed yet
+> may also happen with other Galera clusters behind a load balancer. It is not fixed yet
 > ([#3497](https://github.com/dbtrail/dbtrail/issues/3497)).
 
 ## Use it
@@ -126,8 +153,9 @@ one. Behind an Ingress, terminate TLS there and name its host in
 
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
-on the pod), which ask for no password. Port 8090 is plain HTTP. Where not every
-pod is yours, add a NetworkPolicy.
+on the pod), which ask for no password. Port 8090 is plain HTTP. Every pod also
+reaches the history store on 3306 (`dbtrail-history`), and only its password
+protects it. Where not every pod is yours, add a NetworkPolicy.
 
 ## Settings
 
@@ -143,34 +171,69 @@ router:
   envFromSecret: dbtrail-aws
 ```
 
-**A history store of your own** (MySQL 8.0 or newer). Nothing is then started for it:
+**A history store of your own** (MySQL 8.0 or newer). Nothing is then started
+for it. Make the Secret before the install:
 
 ```bash
+kubectl create namespace dbtrail
 kubectl -n dbtrail create secret generic dbtrail-index \
   --from-literal=INDEX_DSN='user:password@tcp(host:3306)/bintrail_index'
-helm install dbtrail dbtrail/deploy/helm/dbtrail -n dbtrail --set historyStore.externalDsnSecret=dbtrail-index
+```
+
+and name it in `my-values.yaml`:
+
+```yaml
+historyStore:
+  externalDsnSecret: dbtrail-index
 ```
 
 Choose before the first server is added: changing it later does not move the
-history.
+history. Keep it in the file: an upgrade without it starts a new, empty history
+store of the chart's own.
 
 **Passwords of your own, or Argo CD.** Helm reads the Secret back from the
 cluster on every upgrade. A tool that renders the chart without the cluster
-would make new passwords each time, so give it a Secret of yours, in
-`existingSecret`, with the keys `index-password` (letters and digits),
-`web-password` and `port-password`.
+would make new passwords each time, so give it a Secret of yours, with the keys
+`index-password` (letters and digits), `web-password` and `port-password`, made
+in the namespace before the install like the one above, and name it in
+`my-values.yaml`:
+
+```yaml
+existingSecret: dbtrail-passwords
+```
+
+Make each value with `--from-literal`: a value read from a file that ends in a
+line break keeps that line break, and the password then does not work. To move
+an existing install to a Secret of yours, its `index-password` must be the one
+already in the `dbtrail` Secret: the history store took it on its first start
+and does not change it.
 
 ## Upgrade
 
+Take the newest release in a new folder, and upgrade with your values file:
+
 ```bash
-git -C dbtrail pull
-helm upgrade dbtrail dbtrail/deploy/helm/dbtrail -n dbtrail --reset-values -f my-values.yaml
+tag=$(curl -fsSL https://api.github.com/repos/dbtrail/dbtrail/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+git clone --depth 1 --branch "${tag:?no release found}" https://github.com/dbtrail/dbtrail "dbtrail-$tag"
+helm upgrade dbtrail "dbtrail-$tag/deploy/helm/dbtrail" -n dbtrail --reset-values -f my-values.yaml
 ```
 
-`--reset-values`, with your values file if you have one: without it Helm goes on
-with the values of the last time, an `image.tag` included. The volumes and the
-Secret stay. The pod with capture stops before the new one starts, so there is
-never a second capture; the port is closed meanwhile.
+With no values file, because you never set a value:
+
+```bash
+helm upgrade dbtrail "dbtrail-$tag/deploy/helm/dbtrail" -n dbtrail --reset-values
+```
+
+`--reset-values` forgets every value of the last time, a `--set` included, and
+keeps only what this command gives: without it Helm goes on with the old ones,
+an `image.tag` included. So every value must be in the file. A value that is
+missing is lost: without `historyStore.externalDsnSecret` the chart starts a new,
+empty history store, and without `existingSecret` it makes new passwords. If you
+installed with `--set`, write those values to the file first:
+`helm get values dbtrail -n dbtrail -o yaml > my-values.yaml`.
+
+The volumes and the Secret stay. The pod with capture stops before the new one
+starts, so there is never a second capture; the port is closed meanwhile.
 
 If the new pod never gets ready (a wrong tag, for example), Kubernetes does not
 replace it on its own after you correct it. Delete it:
@@ -202,7 +265,10 @@ kubectl -n dbtrail delete secret dbtrail
 When a node dies and comes back, its pods start again on it. Right after a node
 was reset with no warning, capture waited 111 seconds for the old session's lock
 in the history store to expire (the chart shortens TCP keepalive there for this;
-with Linux's defaults that wait is about two hours).
+with Linux's defaults that wait is about two hours). With a history store of your
+own (`historyStore.externalDsnSecret`) the chart cannot shorten it: capture
+waits until your MySQL's host closes the old connection, by its TCP keepalive
+(about two hours with Linux's defaults) or by `wait_timeout` if that is shorter.
 
 When a node is gone for good and the volumes are on network storage, tell
 Kubernetes that nothing runs there any more, and only then:
