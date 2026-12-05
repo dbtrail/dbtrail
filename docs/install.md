@@ -215,6 +215,10 @@ systemd services of the machine, and sets up the store that keeps its change
 history by itself. There is nothing to prepare and no database to install
 first.
 
+Use a different machine from your database server. The first snapshot reads
+every table, and on the database's own machine it takes processors from your
+application while it reads.
+
 For MySQL and MariaDB servers:
 
 ```sh

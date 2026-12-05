@@ -629,6 +629,13 @@ var docs = map[string]Doc{
 		Example: "lock-all",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_CONSOLE_BASELINE_COMPRESS": {
+		Group:   "console",
+		Text:    "Set to 1 or true to have the MySQL or MariaDB source compress what a snapshot reads. Off by default: the source compresses on its own processors, which slows your application while the snapshot reads, and the read takes longer. Turn it on only for a slow link between DBTrail and the source, where the 2 to 3 times more bytes sent without it matter more. Any other value is logged and leaves it off. No effect on PostgreSQL.",
+		Default: "off",
+		Example: "1",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_CONSOLE_ARCHIVE_STAGING": {
 		Group:   "console",
 		Text:    "A local folder where old index partitions are written as Parquet files before they are uploaded to a server's archive S3 bucket and then deleted locally.",

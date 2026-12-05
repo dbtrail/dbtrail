@@ -679,7 +679,13 @@ page.
   of MySQL in 34 seconds). Under what 15 MiB/s reads in a minute (900 MiB) it
   gives no time and calls the read short; with a table the source gave no
   size for, it does not call it short. When the sizes cannot be
-  read, it says nothing about them and the server is added all the same. When the copy is ready it says how
+  read, it says nothing about them and the server is added all the same. For
+  a MySQL or MariaDB server it then says to run DBTrail on a different
+  machine from the source: on the same machine, the first snapshot takes
+  processors from the application. The read does not ask the source to
+  compress what it sends, since that compression runs on the source's
+  processors too; `BINTRAIL_CONSOLE_BASELINE_COMPRESS=1` asks for it on a
+  slow link. When the copy is ready it says how
   it is kept current: the interval of the server's update schedule, or that it
   has none and the command that gives it one. A read whose copy is complete on
   this machine and whose copy to S3 failed is reported as that, not as "no
