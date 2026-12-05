@@ -150,8 +150,8 @@ func TestSlotWALWarner_3538(t *testing.T) {
 	}
 }
 
-// The lines as they are written, from the numbers of the load test of
-// #3538: printed with -v, so the text is read from a real run.
+// The lines as they are written, with realistic numbers: printed with -v,
+// so the text is read from what the code writes.
 func TestSlotWALWarner_3538_text(t *testing.T) {
 	var w slotWALWarner
 	var log walWarnLog
