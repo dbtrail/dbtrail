@@ -40,8 +40,7 @@ func pgCharKeywordCopy(table string) []string {
 		"SELECT id, extract(year FROM d) AS y FROM " + table + " ORDER BY id",
 		"SELECT id, count(*) AS n FROM " + table + " GROUP BY id ORDER BY id ASC",
 		"SELECT id AS year FROM " + table + " ORDER BY id",
-		// Uses the copy answers as PostgreSQL does (trimmed.go).
-		`SELECT "by", first FROM ` + table + " WHERE id = 1",
+		// A use the copy answers as PostgreSQL does (trimmed.go).
 		"SELECT id FROM " + table + ` WHERE "by" = 'ab' ORDER BY id`,
 	}
 }

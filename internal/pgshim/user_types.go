@@ -1,6 +1,10 @@
 package pgshim
 
-import "strings"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // A column the copy does not hold as PostgreSQL does (#3233).
 //
@@ -43,12 +47,46 @@ func userTypeColumn(c CatalogColumn) bool {
 	return c.SourceType >= firstUserOID || onlyTextOnCopy(c) || c.SourceType == oidBytea || c.SourceType == oidOID
 }
 
+// userTypeReason is why the copy does not compare a column of userTypeColumn
+// as PostgreSQL does, as a refusal says it. Each was measured on PostgreSQL
+// 18 against the copy's engine.
+func userTypeReason(c CatalogColumn) string {
+	switch {
+	case collatedOtherwise(c):
+		return "a text column whose collation is not deterministic, or not known: PostgreSQL may take 'ab' and 'AB' for one value, the copy compares bytes"
+	case c.SourceType >= firstUserOID:
+		return "of a type made in the database (a domain, an enum, a composite, a range or an extension's type): PostgreSQL compares it by that type's rules, an enum in the order of its labels, the copy as the value it holds"
+	case c.SourceType == oidBytea:
+		return `a bytea: PostgreSQL reads a string compared with it as bytea ('\x6162' is two bytes), the copy by its own escapes ('\x6162' is three)`
+	case c.SourceType == oidOID:
+		return "an oid, which the copy holds as a plain number: PostgreSQL does not find '0010' equal to 10, the copy does"
+	}
+	return "of a built-in type the copy holds as text (inet, jsonb, money, a range...): PostgreSQL compares it by value ('10.0.0.1' is '10.0.0.1/32' as an inet), the copy compares the text"
+}
+
 // markUserType notes in the screen's types a column of a type not built in,
-// of a table the statement reads.
-func markUserType(out map[string][]string, table, column string) {
+// of a table the statement reads, with why (userTypeReason).
+func markUserType(out map[string][]string, table, column, why string) {
 	out[userTypeKey] = []string{relType}
-	out[userTypeColKey+column] = []string{relType}
+	if !slices.Contains(out[userTypeColKey+column], why) {
+		out[userTypeColKey+column] = append(out[userTypeColKey+column], why)
+	}
 	out[userTypeRelKey+strings.ToLower(table)] = []string{relType}
+}
+
+// userTypeWording is paddedReadExcept's wording for these columns: each
+// named with its own reason, as the screen's types hold it (markUserType).
+func userTypeWording(types map[string][]string) paddedWording {
+	return paddedWording{
+		holds: "a column the copy does not compare as PostgreSQL does",
+		column: func(n string, _ bool) string {
+			return fmt.Sprintf("the column %q, %s", n, strings.Join(types[userTypeColKey+n], "; or "))
+		},
+		used:        ", used where that counts",
+		grouped:     ", beside DISTINCT or GROUP BY",
+		star:        "* of a table with such a column, outside a plain select list",
+		starGrouped: "* of a table with such a column, beside DISTINCT or GROUP BY",
+	}
 }
 
 // userTypeView is the screen's types with only the columns of a type not built
@@ -124,7 +162,7 @@ func userTypeUse(toks []rtToken, types map[string][]string) string {
 			shown = true
 		}
 	}
-	if veto := paddedReadExcept(rest, view, true, keywords); veto != "" {
+	if veto := paddedReadExcept(rest, view, true, keywords, userTypeWording(types)); veto != "" {
 		return "a column" + why + " (" + veto + ")"
 	}
 	if shown && orderedByPosition(toks) {
