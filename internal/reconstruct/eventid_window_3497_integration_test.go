@@ -253,3 +253,38 @@ func TestRefresh_aSchemaChangeNearTheFullReadKeepsTheRuleByPosition_3497(t *test
 		t.Fatalf("a schema change near the full read: err = %v, want the rule by position (ErrBinlogRenumbered)", err)
 	}
 }
+
+// An index dropped and created again restarts its ids: the snapshot's cut by
+// id then names nothing, and reading after it would find nothing to apply.
+// The event mark tells it (its event is gone and the index has not reached
+// its id again), and the update reads by position.
+func TestRefresh_anIndexCreatedAgainIsReadByPosition_3497(t *testing.T) {
+	r, T := renumberRig(t, false, false)
+	testutil.MustExec(t, r.db, `DELETE FROM binlog_events`)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 2, 300, T.Add(10*time.Minute), "2", `{"id":2,"status":"D"}`)
+	base, _ := r.refresh(t, T.Add(time.Hour), false, false)
+	if got, want := lagState(t, base, false), []string{"1=A", "2=D", "3=shipped"}; !equalStrings(got, want) {
+		t.Fatalf("after the index was created again: published %v, want %v", got, want)
+	}
+}
+
+// A change indexed before the update ran but stamped after the time it
+// targets is not in this update (its time filter leaves it out), so the cut
+// by id must end before it: the next update starts after the cut and would
+// otherwise never read it.
+func TestRefresh_aChangePastTheTargetIsLeftToTheNextUpdate_3497(t *testing.T) {
+	r, T := renumberRig(t, false, false)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 20, 100, T.Add(10*time.Minute), "2", `{"id":2,"status":"D"}`)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 30, 1000, T.Add(90*time.Minute), "3", `{"id":3,"status":"E"}`)
+	base, _ := r.refresh(t, T.Add(time.Hour), false, false)
+	if got, want := lagState(t, base, false), []string{"1=A", "2=D", "3=shipped"}; !equalStrings(got, want) {
+		t.Fatalf("update at T+1h: published %v, want %v", got, want)
+	}
+	if got := cutIDOf(t, base, false); got != 29 {
+		t.Fatalf("cut by id = %d, want 29: the id before the first change past the target", got)
+	}
+	base, _ = r.refresh(t, T.Add(2*time.Hour), false, false)
+	if got, want := lagState(t, base, false), []string{"1=A", "2=D", "3=E"}; !equalStrings(got, want) {
+		t.Fatalf("the next update: published %v, want %v", got, want)
+	}
+}

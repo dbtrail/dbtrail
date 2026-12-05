@@ -109,3 +109,23 @@ func TestWindowEmpty_byID_3497(t *testing.T) {
 		}
 	}
 }
+
+// The record of how far each table's archives were checked keeps the cut by
+// id beside the position, so the next update reads by id from it too.
+func TestArchiveCuts_keepTheCutByID_3497(t *testing.T) {
+	dir := t.TempDir()
+	c := newArchiveCuts(false)
+	cut := &query.BinlogPos{File: "binlog.000005", Pos: 900}
+	c.record("shop", "q", true, cut, nil, 4600, 0)
+	c.record("shop", "a", false, cut, &query.BinlogPos{File: "binlog.000002", Pos: 10}, 4600, 1200)
+	if err := c.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := readArchiveCutFile(dir)
+	if got["shop.q"].id != 4600 || got["shop.q"].pos != *cut {
+		t.Errorf("checked table: %+v, want binlog.000005:900 and id 4600", got["shop.q"])
+	}
+	if got["shop.a"].id != 1200 {
+		t.Errorf("table carried from its folder: %+v, want the id it was read with, 1200", got["shop.a"])
+	}
+}
