@@ -18,8 +18,8 @@ disk, its backups and its upgrades are yours ([SUPPORT.md](SUPPORT.md)).
 ## Install
 
 You need `kubectl`, Helm 3 or 4, and a default StorageClass. A new EKS cluster
-has none: its `gp2` class is not the default. Add the EBS CSI driver add-on, then
-mark a class as the default or name it in `state.storageClass` and
+has none: its `gp2` class is not the default. Add the EBS CSI driver add-on, with its IAM
+permissions, then mark a class as the default or name it in `state.storageClass` and
 `historyStore.storageClass`. Without one, both volumes stay `Pending` with "no
 storage class is set".
 
@@ -237,7 +237,9 @@ in full and joined at the same time: console 2.5 GB, router 1.3 GB, history stor
 3.3 GB (1.6 GB without its file cache); nothing was stopped for memory.
 
 A shorter run on EKS 1.37 (two x86 nodes, t3a.large, EBS gp3 volumes through the
-EBS CSI driver, DBTrail 0.164.0, the smaller values of [Install](#install)), with
+EBS CSI driver, DBTrail 0.164.0; memory 2000M for the console, 1200M for the
+router, 1600M for the history store with `historyStore.bufferPool: 400M`, and
+10Gi volumes), with
 MySQL 8.4.9 in the cluster as the source: install, the first copy, 1,500 rows
 inserted during the test (1,500 in the history, none twice), reads on port 3309
 from the copy and from MySQL, `--ssl-mode=VERIFY_CA` with the port's certificate,
