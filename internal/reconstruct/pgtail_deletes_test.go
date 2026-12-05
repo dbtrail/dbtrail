@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"unsafe"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/event"
@@ -140,11 +141,17 @@ func TestPGTail_measureDeleteVsUpdate(t *testing.T) {
 			before := pgHeapBytes()
 			tail := newOLTail(t)
 			olApply(t, tail, typ, 0, keys, &id, &lsn)
-			dirty := pgHeapBytes() - before
-			clear(tail.dirty)
-			clean := pgHeapBytes() - before
-			t.Logf("%v round %d: %d keys, heap %d B/key with dirty marks, %d B/key without; Bytes() %d B/key; pgTxn %d, pgSrc %d, packed %d",
-				typ, round, tail.Keys(), dirty/keys, clean/keys, tail.Bytes()/keys, tail.fold.pgTxn.len(), len(tail.fold.pgSrc), len(tail.packed))
+			all := pgHeapBytes() - before
+			est := tail.Bytes()
+			n := tail.Keys()
+			tail.dirty = nil
+			noDirty := pgHeapBytes() - before
+			tail.fold.pgTxn = nil
+			noTxn := pgHeapBytes() - before
+			tail.packed = nil
+			noPacked := pgHeapBytes() - before
+			t.Logf("%v round %d: %d keys; heap %d B/key; Bytes() %d B/key; dirty marks %d, txn records %d, packed rows %d, the rest (changes map + ResultRow + key) %d B/key; sizeof(ResultRow)=%d",
+				typ, round, n, all/keys, est/keys, (all-noDirty)/keys, (noDirty-noTxn)/keys, (noTxn-noPacked)/keys, noPacked/keys, unsafe.Sizeof(query.ResultRow{}))
 			runtime.KeepAlive(tail)
 		}
 	}
