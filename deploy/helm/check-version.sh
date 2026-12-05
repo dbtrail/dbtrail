@@ -17,10 +17,13 @@ changelog="${CHANGELOG:-$root/docs/CHANGELOG.md}"
 tag="${1:-}"
 semver='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'
 
-# The first release heading, and only the first.
-want="$(tr -d '\r' <"$changelog" | sed -nE "/^## \[$semver\]/{s/^## \[($semver)\].*/\1/p;q;}")"
+# The first release heading, and only the first. sed reads the file itself:
+# fed by a pipe, it would stop reading early and break that pipe, and
+# pipefail would end this script with no word. A CR at the end of a line is
+# taken by .* here and by [[:space:]] below.
+want="$(sed -nE "/^## \[$semver\]/{s/^## \[($semver)\].*/\1/p;q;}" "$changelog")"
 # A top-level key's value, quoted or not, trailing spaces allowed.
-field() { tr -d '\r' <"$chart" | sed -nE "s/^$1:[[:space:]]*\"?($semver)\"?[[:space:]]*\$/\1/p"; }
+field() { sed -nE "s/^$1:[[:space:]]*\"?($semver)\"?[[:space:]]*\$/\1/p" "$chart"; }
 version="$(field version)"
 app="$(field appVersion)"
 

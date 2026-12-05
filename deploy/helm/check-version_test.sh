@@ -22,7 +22,7 @@ case_() {
   local name="$1" want="$2" chart="$3" changelog="${4-$log}" tag="${5:-}" got=0 out
   printf '%s' "$chart" >"$work/Chart.yaml"
   printf '%s' "$changelog" >"$work/CHANGELOG.md"
-  out="$(CHART="$work/Chart.yaml" CHANGELOG="$work/CHANGELOG.md" bash "$here/check-version.sh" $tag 2>&1)" || got=$?
+  out="$(CHART="$work/Chart.yaml" CHANGELOG="$work/CHANGELOG.md" bash "$here/check-version.sh" ${tag:+"$tag"} 2>&1)" || got=$?
   if [ "$got" = "$want" ]; then
     echo "ok   $name"
   else
@@ -52,6 +52,8 @@ case_ "a number that is not a version" 1 $'version: 0.164\nappVersion: "0.164"\n
 case_ "no release in the changelog" 1 "$ok" $'# Changelog\n\n## [Unreleased]\n'
 case_ "an empty changelog" 1 "$ok" ""
 case_ "Unreleased is skipped, the first release counts" 1 "$ok" $'## [Unreleased]\n\n## [0.165.0] - x\n\n## [0.164.0] - y\n'
+long="$log$(for i in $(seq 1 20000); do printf -- "- line %s of an old release\n" "$i"; done)"
+case_ "a long changelog, read until the first release only" 0 "$ok" "$long"
 case_ "a prerelease" 0 $'version: 0.165.0-rc1\nappVersion: "0.165.0-rc1"\n' $'## [0.165.0-rc1] - x\n' v0.165.0-rc1
 
 [ "$fail" = 0 ] && echo "check-version tests OK"

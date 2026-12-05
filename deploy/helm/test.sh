@@ -44,7 +44,9 @@ has "$ext" "{name: mine, key: port-password}"
 # The old pod ends before the new one starts.
 count "$all" "updateStrategy: {type: RollingUpdate}" 2
 count "$ext" "updateStrategy: {type: RollingUpdate}" 1
-for w in OnDelete Parallel maxUnavailable partition; do hasnot "$all" "$w"; done
+# Not in a comment: the templates explain why these are not used.
+yaml=$(grep -v '^[[:space:]]*#' <<<"$all")
+for w in OnDelete Parallel maxUnavailable partition; do hasnot "$yaml" "$w"; done
 # Nothing runs as root: two pods, four containers (web-login, console, router,
 # history store) in $all; one pod and three containers in $ext.
 count "$all" "runAsNonRoot: true" 2
