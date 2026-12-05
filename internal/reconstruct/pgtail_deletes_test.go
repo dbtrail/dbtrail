@@ -178,16 +178,24 @@ func checkPGTailPair(t *testing.T, steps []pgTailStep) (*PGTail, string) {
 	if got != want {
 		t.Fatalf("a tail that slims its deleted keys answers\n%s\none that does not\n%s", got, want)
 	}
-	for k := range slim.gone {
-		if _, ok := slim.fold.Changes[k]; ok {
-			t.Fatalf("key %q both gone and held whole", k)
-		}
-		if _, ok := slim.fold.pgSrc[k]; ok {
-			t.Fatalf("key %q gone with a large value carried", k)
-		}
-	}
+	checkGoneHoldsNothingElse(t, slim)
 	t.Logf("%s", got)
 	return slim, got
+}
+
+// checkGoneHoldsNothingElse: a key in gone is in no other record of the
+// tail that reads its change (slim's comment says why none can be).
+func checkGoneHoldsNothingElse(t testing.TB, tail *PGTail) {
+	t.Helper()
+	for k := range tail.gone {
+		_, whole := tail.fold.Changes[k]
+		_, carried := tail.fold.pgSrc[k]
+		_, packed := tail.packed[k]
+		_, wants := tail.wants[k]
+		if whole || carried || packed || wants {
+			t.Fatalf("key %q is gone and also held whole %v, with a value carried %v, packed %v, waiting on the copy %v", k, whole, carried, packed, wants)
+		}
+	}
 }
 
 func pgTailSteps(ops ...any) []pgTailStep {
@@ -333,6 +341,7 @@ func TestPGGone_randomHistories(t *testing.T) {
 		if got != want {
 			t.Fatalf("seed %d:\n got %s\nwant %s", seed, got, want)
 		}
+		checkGoneHoldsNothingElse(t, slim)
 		if len(slim.gone) > 0 {
 			goneAny++
 		}

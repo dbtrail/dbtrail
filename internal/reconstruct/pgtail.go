@@ -153,8 +153,10 @@ func (g pgGone) change(t *PGTail, key string) *query.ResultRow {
 
 // slim moves key's change to gone when it is a DELETE that pgGone gives back
 // field for field (query.ResultRow's every field compared: a field added to
-// it must be added here) and nothing else the tail holds reads more of it:
-// no large value carried (pgSrc), no packed row, no wait on the copy.
+// it must be added here). Nothing else the tail holds for key reads it then:
+// a DELETE that is the key's last change drops the key's carried values
+// (pgCarry: it holds none unsent), its packed row (pack) and its wait on the
+// copy (noteWant), all three before slim runs.
 func (t *PGTail) slim(key string) {
 	ev, ok := t.fold.Changes[key]
 	if !ok || t.keepGone || ev.EventType != event.EventDelete {
@@ -163,15 +165,6 @@ func (t *PGTail) slim(key string) {
 	if _, ok := pgRowLSN(ev); !ok || ev.EndPos != ev.StartPos || ev.PKValues != key || ev.SchemaName != t.schema || ev.TableName != t.table ||
 		ev.GTID != nil || ev.ConnectionID != nil || ev.ChangedColumns != nil || ev.RowBefore != nil || ev.RowAfter != nil ||
 		ev.QueryText != nil || ev.QueryHash != nil || ev.CommitTsUS != nil || ev.KeySpanFirst != "" || ev.KeySpanLast != "" {
-		return
-	}
-	if _, ok := t.fold.pgSrc[key]; ok {
-		return
-	}
-	if _, ok := t.packed[key]; ok {
-		return
-	}
-	if _, ok := t.wants[key]; ok {
 		return
 	}
 	t.gone[key] = pgGone{id: ev.EventID, lsn: ev.StartPos, at: ev.EventTimestamp, version: ev.SchemaVersion}
