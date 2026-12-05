@@ -409,11 +409,13 @@ func TestInstaller_leavesTheDbtrailCommand(t *testing.T) {
 		t.Error("the download's temporary file was left behind")
 	}
 	for _, s := range []string{
-		"\n       " + r.dir + "/dbtrail server add --help\n",
-		"\n       " + r.dir + "/dbtrail server add -h <host> -u dbtrail -p\n",
-		"\n       " + r.dir + "/dbtrail snapshot run <name>\n",
+		"Connect your MySQL server. In DBTrail's folder (cd " + r.dir + "), copy and paste each command:\n",
+		"\n       ./dbtrail server add --help\n",
+		"\n       ./dbtrail server add -h <host> -u dbtrail -p\n",
+		"\n       ./dbtrail snapshot run <name>\n",
+		"(pick a quiet time; `./dbtrail server list` shows the name)",
 		"prints the port connect line to use",
-		"(mysql; other machines: " + r.dir + "/dbtrail port status)",
+		"(mysql; other machines: ./dbtrail port status)",
 		"To type just dbtrail, link it once: sudo ln -s \"" + r.dir + "/dbtrail\" /usr/local/bin/dbtrail\n",
 	} {
 		if !strings.Contains(r.out, s) {
@@ -439,10 +441,10 @@ func TestInstaller_endTextCoversTheTerminalPostgresAndARemoteMachine(t *testing.
 				t.Fatalf("install failed:\n%s", r.out)
 			}
 			for _, s := range []string{
-				"Create DBTrail's user (shows the SQL to run on your MySQL with that login):\n       " + r.dir + "/dbtrail server add --help\n",
+				"Create DBTrail's user (shows the SQL to run on your MySQL with that login):\n       ./dbtrail server add --help\n",
 				"then prints the port connect line to use",
 				"It prints a password once, for other machines.",
-				"Then send heavy queries: " + r.dir + "/dbtrail port connect <name> (mysql; other machines: " + r.dir + "/dbtrail port status).",
+				"Then send heavy queries: ./dbtrail port connect <name> (mysql; other machines: ./dbtrail port status).",
 				"MySQL on this machine? Use -h host.docker.internal (it must listen beyond 127.0.0.1).",
 				"Browser: http://127.0.0.1:" + port + " · remote machine: ssh -L " + port + ":127.0.0.1:" + port + " <user>@<this machine>\n",
 				"History is in this stack's Docker volumes: docker compose down -v deletes it.\n",
@@ -489,7 +491,7 @@ func TestInstaller_terminalStepsComeFirst(t *testing.T) {
 				t.Fatalf("install failed:\n%s", r.out)
 			}
 			inOrder(t, r.out,
-				"Copy and paste each command:",
+				"), copy and paste each command:",
 				"2  Connect",
 				tc.connect,
 				"3  First copy",
@@ -518,7 +520,7 @@ func TestInstaller_withoutTheDbtrailCommandStillInstalls(t *testing.T) {
 	if !strings.Contains(r.out, "could not download the dbtrail command") {
 		t.Errorf("the failed download is not said:\n%s", r.out)
 	}
-	if strings.Contains(r.out, "dbtrail server add") || strings.Contains(r.out, "ln -s") {
+	if strings.Contains(r.out, "dbtrail server add") || strings.Contains(r.out, "ln -s") || strings.Contains(r.out, "In DBTrail's folder") {
 		t.Errorf("the end text shows commands that are not there:\n%s", r.out)
 	}
 	if strings.Contains(r.out, "Browser: ") || !strings.Contains(r.out, "1  Sign in: open http://127.0.0.1:8090") {
@@ -532,8 +534,8 @@ func TestInstaller_withoutTheDbtrailCommandStillInstalls(t *testing.T) {
 	}
 }
 
-// A folder with a space: the commands carry its full path in quotes, so
-// they still paste as one word.
+// A folder with a space: the way to it and the link line carry its full path
+// in quotes, so they still paste as one word.
 func TestInstaller_aFolderWithASpaceIsQuoted(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "my stack")
 	r := install(t, "DBTRAIL_DIR="+dir)
@@ -541,7 +543,8 @@ func TestInstaller_aFolderWithASpaceIsQuoted(t *testing.T) {
 		t.Fatalf("install failed:\n%s", r.out)
 	}
 	for _, s := range []string{
-		"\n       \"" + dir + "/dbtrail\" server add -h <host> -u dbtrail -p\n",
+		"In DBTrail's folder (cd \"" + dir + "\"), copy and paste each command:\n",
+		"\n       ./dbtrail server add -h <host> -u dbtrail -p\n",
 		"sudo ln -s \"" + dir + "/dbtrail\" /usr/local/bin/dbtrail",
 	} {
 		if !strings.Contains(r.out, s) {
