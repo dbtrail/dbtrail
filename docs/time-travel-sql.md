@@ -1614,11 +1614,15 @@ does not. Such a statement is not sent to your MySQL for it: a table can stay
 without a tail until its next snapshot, or for good (a text key), and every
 heavy report over it would go there meanwhile. The router's `/status` counts
 these answers on routing connections per server under
-`heavy_older_on_copy`, as `tails_not_ready`. Two cases say nothing, as in fast
-mode: while the index holds no captured change yet (the snapshot is all there
-is), and when the only tables without a tail are ones whose snapshot does not
-record its binary log position (a backup converted with `bintrail baseline`
-from a dump that could not read it). A table cannot have a tail when:
+`heavy_older_on_copy`, as `tails_not_ready`. While the index holds no captured
+change at all, the warning says that instead (`no change of this server has
+been captured yet`), so a capture that never recorded anything shows. Three
+cases say nothing, as in fast mode: a statement on a routing connection whose
+tables the router checked are unchanged on the source (`tables_unchanged`), a
+statement whose tables the port cannot tell from its text (below), and one
+whose only tables without a tail have a snapshot that does not record its
+binary log position (a backup converted with `bintrail baseline` from a dump
+that could not read it). A table cannot have a tail when:
 
 - a column of its primary key is not an integer, `DECIMAL`, `DATE`,
   `DATETIME`, `BINARY` or `VARBINARY`. A text key, under any collation, has
@@ -3919,7 +3923,10 @@ quotes, so a statement an ORM wrote is compared and not just refused),
 `SOURCE_ERROR`, `INCONCLUSIVE` (the copy cut the result at its cap, the
 source returned more than `--max-rows`, or the source's own answer changed
 between two reads: a live write, not a difference) or `SKIPPED`, plus what
-the router would do with it and why. The number that matters is the last
+the router would do with it and why. Any other warning of the copy (an answer
+from the snapshot without the newest captured changes, for one) does not
+change the verdict and is listed under it as `copy warning:` (`copy_notes` in
+JSON). The number that matters is the last
 line: statements the router **would send to the copy** that answer
 differently. Each is a veto to add or a difference to document; the command
 exits 1 when there is at least one. `--format json` for scripts.

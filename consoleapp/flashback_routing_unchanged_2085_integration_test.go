@@ -75,8 +75,6 @@ const unchangedTableDDL = "CREATE TABLE `%s` (\n  `id` int NOT NULL,\n  `side` v
 
 func TestIntegrationFlashbackRoutedUnchangedTables_2085(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
-	// Fast mode: this index has events but no schema snapshot, which capture never leaves, so fresh mode would warn (#3215).
-	t.Setenv("BINTRAIL_SQL_TAILS", "off")
 	ctx := context.Background()
 	now := time.Now().UTC()
 	snapAt := now.Add(-72 * time.Hour).Truncate(time.Second) // far past the 15-minute limit

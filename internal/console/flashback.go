@@ -231,10 +231,11 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 	}
 	q.notePendingRun(out, time.Now())
 	if sess.StrictStar {
-		// A routed MySQL statement reaches the copy for its cost (the cheap
-		// ones went to MySQL) or because it asked for the copy, so an
-		// answer of the copy with older data there is counted as the
-		// PostgreSQL router counts a heavy statement's (#3215).
+		// On a routed MySQL connection the one note of older data an answer
+		// of the copy can carry is the warning of #3215 (the other cases are
+		// refusals there, which MySQL answers), and a statement vouched for
+		// as unchanged (tables_unchanged) never gets it. Counted as the
+		// PostgreSQL router counts a heavy statement's.
 		q.notePendingOlder(PGOlderKind(out.OlderCopyNote))
 	}
 	if out.ReadCopyTables && !out.AllTailed && out.CopyUpdatedAt != nil {

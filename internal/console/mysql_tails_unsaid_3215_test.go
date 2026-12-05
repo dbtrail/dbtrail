@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/views"
 )
@@ -44,6 +45,9 @@ func TestMySQLTailsUnsaid_3215(t *testing.T) {
 		{"a PostgreSQL statement: its own port's rule", pgCtx, pg, true, three, three, false, "SELECT 1 FROM orders", ""},
 		{"a PostgreSQL catalog read (rules, no statement mark)", plain, pg, true, three, three, false, "SELECT 1 FROM orders", ""},
 		{"a statement marked for the PostgreSQL port", pgCtx, mysql, true, three, three, false, "SELECT 1 FROM orders", ""},
+		// Vouched for as unchanged: its tables are the source's, the
+		// snapshot is not behind.
+		{"a routed statement on tables vouched for as unchanged", plain, sqlsandbox.Session{StrictStar: true, UnchangedWithin: time.Minute}, true, three, three, false, "SELECT 1 FROM orders", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := mysqlTailsUnsaid(tc.ctx, tc.sess, tc.known, tc.tail, tc.read, tc.tailed, tc.stmt)
@@ -63,31 +67,26 @@ func TestMySQLTailsUnsaid_3215(t *testing.T) {
 	}
 }
 
-// While the index holds no captured change the snapshot is all there is: no
-// warning. Asked only when there is one to give; on a failed or missing
-// answer the warning stays.
+// While the index holds no captured change the warning says so, in its own
+// words. Asked only when there is a warning to give; on a failed or missing
+// answer the warning keeps its reason.
 func TestMySQLTailsUnsaidReason_3215(t *testing.T) {
-	a := views.BaselineTable{Schema: "shop", Table: "orders"}
-	one := []views.BaselineTable{a}
-	routed := sqlsandbox.Session{StrictStar: true}
-	pg := sqlsandbox.Session{PostgresRules: true}
+	const unsaid = "the newest captured changes of the tables it reads (shop.orders) cannot all be laid over the snapshot now"
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name   string
-		sess   sqlsandbox.Session
-		tailed bool
+		unsaid string
 		held   bool
 		err    error
 		nilFn  bool
-		said   bool
+		want   string
 		asked  bool
 	}{
-		{"nothing captured yet: silent", routed, false, false, nil, false, false, true},
-		{"a change captured: said", routed, false, true, nil, false, true, true},
-		{"the index cannot be read: said", routed, false, false, errors.New("index down"), false, true, true},
-		{"no way to ask: said", routed, false, false, nil, true, true, false},
-		{"every table tailed: not asked", routed, true, false, nil, false, false, false},
-		{"a PostgreSQL statement: not asked", pg, false, false, nil, false, false, false},
+		{"nothing captured yet: its own reason", unsaid, false, nil, false, mysqlNothingCapturedReason, true},
+		{"a change captured: the reason", unsaid, true, nil, false, unsaid, true},
+		{"the index cannot be read: the reason", unsaid, false, errors.New("index down"), false, unsaid, true},
+		{"no way to ask: the reason", unsaid, false, nil, true, unsaid, false},
+		{"no warning: not asked", "", false, nil, false, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			asked := 0
@@ -95,14 +94,42 @@ func TestMySQLTailsUnsaidReason_3215(t *testing.T) {
 			if tc.nilFn {
 				holds = nil
 			}
-			got := mysqlTailsUnsaidReason(ctx, holds, tc.sess, true, one, one, tc.tailed, "SELECT 1 FROM orders")
-			if tc.said != (got != "") || tc.said && !strings.Contains(got, "cannot all be laid over") {
-				t.Errorf("%q, said=%v wanted", got, tc.said)
+			if got := mysqlTailsUnsaidReason(ctx, holds, tc.unsaid); got != tc.want {
+				t.Errorf("%q, want %q", got, tc.want)
 			}
 			if (asked > 0) != tc.asked || asked > 1 {
 				t.Errorf("the index was asked %d times, asked=%v wanted", asked, tc.asked)
 			}
 		})
+	}
+	// The note the client reads, and its kind: counted as the others.
+	note := freshSnapshotNote(mysqlNothingCapturedReason, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+	t.Logf("the note: %s", note)
+	if PGOlderKind(note) != PGOlderTailsNotReady {
+		t.Errorf("note %q is of kind %q", note, PGOlderKind(note))
+	}
+}
+
+// Only the base file's missing position marks a snapshot unanchored (#3215):
+// a chain's last pair of changes written with none is a fault of the writer,
+// which the warning must not hide.
+func TestCopyCutUnanchoredOnlyForTheBase_3215(t *testing.T) {
+	stamp := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	anchored := baseline.DumpMetadata{BinlogFile: "binlog.000007", BinlogPos: 4200, SnapshotTimestamp: stamp}
+	bare := baseline.DumpMetadata{SnapshotTimestamp: stamp}
+	footers := func(m map[string]baseline.DumpMetadata) func(string) (baseline.DumpMetadata, error) {
+		return func(p string) (baseline.DumpMetadata, error) { return m[p], nil }
+	}
+	base := views.BaselineTable{Schema: "shop", Table: "orders", Path: "/snap/1/shop/orders.parquet"}
+	if c := copyCutOf(base, footers(map[string]baseline.DumpMetadata{base.Path: bare})); c.refusal == "" || !c.unanchored {
+		t.Errorf("a base file with no position: refusal %q, unanchored %v", c.refusal, c.unanchored)
+	}
+	chain := base
+	chain.Delta = true
+	chain.DeltaFiles = []baseline.TableDeltaFile{{Upserts: "/snap/2/shop/orders.000000.upserts"}}
+	c := copyCutOf(chain, footers(map[string]baseline.DumpMetadata{base.Path: anchored, chain.DeltaFiles[0].Upserts: bare}))
+	if c.refusal == "" || c.unanchored {
+		t.Errorf("a chain whose last pair has no position: refusal %q, unanchored %v", c.refusal, c.unanchored)
 	}
 }
 

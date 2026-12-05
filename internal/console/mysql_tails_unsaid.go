@@ -2,6 +2,9 @@ package console
 
 import (
 	"context"
+	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/views"
@@ -22,9 +25,11 @@ import (
 //
 // "" for a PostgreSQL statement (its port decides it, pgTailsUnsaid), for a
 // statement whose tables could not be told from its text (tailsKnown false:
-// that path is unchanged), and wherever pgTailsUnsaid gives "".
+// that path is unchanged), for one the router vouched for as unchanged
+// (sess.UnchangedWithin: its tables were shown to be the source's, so the
+// snapshot is not behind), and wherever pgTailsUnsaid gives "".
 func mysqlTailsUnsaid(ctx context.Context, sess sqlsandbox.Session, tailsKnown bool, tailTables, readTables []views.BaselineTable, allTailed bool, statement string) string {
-	if sess.PostgresRules || pgPortStatement(ctx) || !tailsKnown {
+	if sess.PostgresRules || pgPortStatement(ctx) || !tailsKnown || sess.UnchangedWithin > 0 {
 		return ""
 	}
 	return pgTailsUnsaid(true, tailTables, readTables, allTailed, statement)
@@ -67,20 +72,52 @@ func (s *Server) onlyUnanchoredKeepTails(ctx context.Context, k *tailKeeper, tab
 	return ok || missing != ""
 }
 
-// mysqlTailsUnsaidReason is mysqlTailsUnsaid, except while the index holds
-// no captured change at all (a new install, before the first write capture
-// records): then the snapshot holds everything there is, nothing could be
-// laid over it, and the answer says nothing, as it did before #3215. holds
-// reports whether the index holds a change; it is asked only when there is a
-// warning to give. When it fails, or is nil, the warning stays: never less
-// warning on a doubt.
-func mysqlTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bool, error), sess sqlsandbox.Session, tailsKnown bool, tailTables, readTables []views.BaselineTable, allTailed bool, statement string) string {
-	unsaid := mysqlTailsUnsaid(ctx, sess, tailsKnown, tailTables, readTables, allTailed, statement)
+// mysqlNothingCapturedReason is the reason unsaid gives way to when the index
+// holds no change of the MySQL server at all: on a fresh install, before
+// anything was written to a table capture records, or after rotation removed
+// every captured change. The warning stays, with this reason: with capture
+// broken from its first day, the same state answers with old rows, and this
+// warning is the only sign of it. pgNothingCapturedReason's, for a server.
+// No final period: freshSnapshotNote adds it.
+const mysqlNothingCapturedReason = "no change of this server has been captured yet: nothing was written to the tables capture records since capture began, or capture is behind"
+
+// mysqlTailsUnsaidReason is unsaid (mysqlTailsUnsaid's reason, "" for none),
+// or mysqlNothingCapturedReason when the index holds no captured change.
+// holds reports whether it holds one; it is asked only when there is a
+// warning to give. When it fails, or is nil, the reason is unsaid itself.
+func mysqlTailsUnsaidReason(ctx context.Context, holds func(context.Context) (bool, error), unsaid string) string {
 	if unsaid == "" || holds == nil {
 		return unsaid
 	}
-	if held, err := holds(ctx); err == nil && !held {
-		return ""
+	held, err := holds(ctx)
+	if err != nil {
+		mysqlNoteHoldsUnread(err)
+		return unsaid
+	}
+	if !held {
+		return mysqlNothingCapturedReason
 	}
 	return unsaid
+}
+
+// mysqlHoldsUnreadSaid is when mysqlNoteHoldsUnread last logged, for the
+// process.
+var mysqlHoldsUnreadSaid struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+// mysqlNoteHoldsUnread logs, at debug level and at most once a minute, that
+// whether the index holds a captured change could not be read: the warning
+// then keeps its own reason.
+func mysqlNoteHoldsUnread(err error) {
+	mysqlHoldsUnreadSaid.mu.Lock()
+	due := time.Since(mysqlHoldsUnreadSaid.at) >= time.Minute
+	if due {
+		mysqlHoldsUnreadSaid.at = time.Now()
+	}
+	mysqlHoldsUnreadSaid.mu.Unlock()
+	if due {
+		slog.Debug("console: whether the index holds a captured change could not be read; the fresh-mode warning keeps its reason (said once a minute)", "error", err)
+	}
 }

@@ -98,6 +98,12 @@ func said(res sqlsandbox.Result, err error) bool {
 // a routed connection once the port makes it the answer.
 func checkSaid(t *testing.T, r *unchangedRig, q *SQLOnCopy, res sqlsandbox.Result, err error, sess sqlsandbox.Session, snapshot string) {
 	t.Helper()
+	checkSaidWith(t, r, q, res, err, sess, snapshot, unsaid3215)
+}
+
+// checkSaidWith is checkSaid for a warning whose reason holds reason.
+func checkSaidWith(t *testing.T, r *unchangedRig, q *SQLOnCopy, res sqlsandbox.Result, err error, sess sqlsandbox.Session, snapshot, reason string) {
+	t.Helper()
 	var changed *sqlsandbox.MayHaveChangedError
 	if errors.As(err, &changed) {
 		t.Fatalf("refused (%s): the statement would go to MySQL", changed.Reason)
@@ -108,7 +114,7 @@ func checkSaid(t *testing.T, r *unchangedRig, q *SQLOnCopy, res sqlsandbox.Resul
 	if fmt.Sprint(res.Rows) != snapshot {
 		t.Errorf("rows %v, want the snapshot's %s", res.Rows, snapshot)
 	}
-	if !strings.Contains(res.Note, unsaid3215) || !strings.HasPrefix(res.Note, "Answered from its snapshot") {
+	if !strings.Contains(res.Note, reason) || !strings.HasPrefix(res.Note, "Answered from its snapshot") {
 		t.Errorf("note %q, want the snapshot's warning", res.Note)
 	}
 	t.Logf("the warning: %s", res.Note)
@@ -190,10 +196,11 @@ func TestIntegrationFreshTextKeyTableSaid_3215(t *testing.T) {
 }
 
 // While the index holds no captured change (a new install, before the first
-// write), a table that cannot have a tail is read from a snapshot that holds
-// everything there is: no warning and no count, as before #3215. With the
-// first change captured, of any table, the warning comes.
-func TestIntegrationFreshNothingCapturedSilent_3215(t *testing.T) {
+// write, or capture broken from its first day), a table that cannot have a
+// tail is read from its snapshot with a warning in its own words, counted as
+// the others. With the first change captured, of any table, the warning
+// gives the usual reason.
+func TestIntegrationFreshNothingCapturedSaid_3215(t *testing.T) {
 	r := newUnsaidRig(t)
 	text := textKeyTable(r)
 	other := r.table(nil)
@@ -201,19 +208,10 @@ func TestIntegrationFreshNothingCapturedSilent_3215(t *testing.T) {
 	for _, sc := range sessions3215 {
 		t.Run("nothing captured, "+sc.name, func(t *testing.T) {
 			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
-			// The keeper says the table cannot have a tail on its first
-			// update: until then a statement can be told it is not ready.
 			res, err := runUntil(t, q, stmt, sc.sess, func(res sqlsandbox.Result, err error) bool {
-				return err == nil && !strings.Contains(res.Note, "not ready yet")
+				return err == nil && strings.Contains(res.Note, mysqlNothingCapturedReason)
 			})
-			if err != nil || fmt.Sprint(res.Rows) != "[[1 new]]" || res.Note != "" {
-				t.Fatalf("%v %v %q, want the snapshot's answer with no warning", res.Rows, err, res.Note)
-			}
-			before := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]
-			q.NoteRoute("copy")
-			if after := r.s.RouterNumbers().Servers[q.id].HeavyOlderOnCopy[PGOlderTailsNotReady]; after != before {
-				t.Errorf("heavy_older_on_copy tails_not_ready %d -> %d with nothing captured", before, after)
-			}
+			checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
 		})
 	}
 	r.change(other.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, time.Now().UTC().Add(-time.Hour).Truncate(time.Second))
@@ -268,6 +266,30 @@ func TestIntegrationFreshUnanchoredSnapshotSilent_3215(t *testing.T) {
 				res, err := runUntil(t, q, withText, sc.sess, said)
 				checkSaid(t, r, q, res, err, sc.sess, "[[1 new new]]")
 			})
+		})
+	}
+}
+
+// A table capture does not record is warned of even when its snapshot also
+// records no binlog position: capture not recording it is the reason it has
+// no tail, as Start decides it, and that one is the issue's.
+func TestIntegrationFreshUncapturedUnanchoredSaid_3215(t *testing.T) {
+	r := newUnsaidRig(t)
+	uncaptured := r.table(func(md map[string]string) {
+		delete(md, baseline.MetaKeyBinlogFile)
+		delete(md, baseline.MetaKeyBinlogPos)
+	})
+	good := r.table(nil)
+	r.s.tailCapturesHook = func(string) (func(string, string) bool, bool) {
+		return func(_, table string) bool { return table != uncaptured.Table }, true
+	}
+	r.change(good.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, time.Now().UTC().Add(-time.Hour).Truncate(time.Second))
+	stmt := "SELECT id, status FROM shop." + uncaptured.Table + " ORDER BY id"
+	for _, sc := range sessions3215 {
+		t.Run(sc.name, func(t *testing.T) {
+			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
+			res, err := runUntil(t, q, stmt, sc.sess, said)
+			checkSaid(t, r, q, res, err, sc.sess, "[[1 new]]")
 		})
 	}
 }
