@@ -137,6 +137,19 @@ func TestIntegrationPGRouterKeywordNotColumn_3390(t *testing.T) {
 				t.Errorf("%s: %q, want PostgreSQL's %q", stmt, got, want)
 			}
 		}
+		// Sent to the source by other rules where it can forward; here, with
+		// none, the copy answers them.
+		for _, stmt := range []string{
+			"SELECT id, row_number() OVER (PARTITION BY d ORDER BY id) AS n FROM " + table + " ORDER BY id",
+			"SELECT id FROM " + table + " ORDER BY id FETCH FIRST 2 ROWS ONLY",
+		} {
+			want := pgRows(t, source, stmt)
+			got := pgRows(t, c, stmt)
+			t.Logf("port: %s -> %q; PostgreSQL: %q", stmt, got, want)
+			if got != want {
+				t.Errorf("%s: %q, want PostgreSQL's %q", stmt, got, want)
+			}
+		}
 		for _, stmt := range pgKeywordUse(table) {
 			got := pgRows(t, c, stmt)
 			t.Logf("port: %s -> %q", stmt, got)
