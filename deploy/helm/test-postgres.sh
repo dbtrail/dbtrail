@@ -190,8 +190,14 @@ release=$(printf 'a%.0s' {1..41}) refused "40 characters"
 # the other database's name: helm show chart and values, the words after
 # install, the refusals, and the names in the cluster. The history store's
 # image, its variables and its paths are the one exception.
-notes=$(helm install t "$chart" --dry-run=client 2>&1 | sed -n '/^NOTES:/,$p')
-[ -n "$notes" ] || fail "no NOTES from helm install --dry-run=client"
+# helm template leaves NOTES.txt out, and helm install --dry-run asks for a
+# cluster: the notes are rendered from a copy of the chart, as a template.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp -R "$chart" "$tmp/c"
+mv "$tmp/c/templates/NOTES.txt" "$tmp/c/templates/notes.yaml"
+notes=$(helm template t "$tmp/c" --show-only templates/notes.yaml) || fail "the notes do not render"
+has "$notes" "rollout status statefulset/t"
 has "$notes" "port=5433"
 for f in Chart.yaml values.yaml values.schema.json; do
   if grep -in mysql "$chart/$f" | grep -v '^[0-9]*:  image: mysql:[0-9.]*$'; then fail "$chart/$f names it (above)"; fi
