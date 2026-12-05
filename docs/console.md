@@ -538,7 +538,7 @@ The Connect screen with **Schemas** left empty, the new-server form and
   saved with no list. On MariaDB, `SELECT` on `*.*` through a role gets a
   list of every database there is.
 - Any other user: the databases it can read now are saved as the server's
-  list, and `server add` prints it. A database created later, or granted
+  list, and `server add` and the Connect screen say it. A database created later, or granted
   later, is not recorded until you add it to the list:
   `dbtrail server edit shop --schemas shop,billing`. It is the same with a
   pattern grant such as `` `sh%` ``: a new `shop2` is not recorded by itself.
