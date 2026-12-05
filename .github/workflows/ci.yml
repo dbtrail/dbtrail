@@ -118,7 +118,8 @@ jobs:
 
   # A push of the release commit to main cancels this run. That commit (the
   # "Bump version" one) only moves the changelog entries from
-  # docs/changelog.d/ into docs/CHANGELOG.md, so the full CI on it, about 500
+  # docs/changelog.d/ into docs/CHANGELOG.md, and the Helm chart's version
+  # lines, so the full CI on it, about 500
   # runner minutes, tested again the tree its parent's run had just tested,
   # and nothing read the result. What counts as a release commit is exact and
   # lives in scripts/release-commit.sh; a commit that adds an entry, edits the
