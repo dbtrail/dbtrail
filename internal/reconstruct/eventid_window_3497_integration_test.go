@@ -266,6 +266,10 @@ func TestRefresh_aChangePastTheTargetIsLeftToTheNextUpdate_3497(t *testing.T) {
 	r, T := renumberRig(t, false, false)
 	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 20, 100, T.Add(10*time.Minute), "2", `{"id":2,"status":"D"}`)
 	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 30, 1000, T.Add(90*time.Minute), "3", `{"id":3,"status":"E"}`)
+	// Indexed after that change, with a time inside the window (a statement
+	// that started early and committed late): after the cut by id, so it is
+	// the next update's, as it is by position.
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 35, 1200, T.Add(30*time.Minute), "1", `{"id":1,"status":"M"}`)
 	base, _ := r.refresh(t, T.Add(time.Hour), false, false)
 	if got, want := lagState(t, base, false), []string{"1=A", "2=D", "3=shipped"}; !equalStrings(got, want) {
 		t.Fatalf("update at T+1h: published %v, want %v", got, want)
@@ -274,7 +278,7 @@ func TestRefresh_aChangePastTheTargetIsLeftToTheNextUpdate_3497(t *testing.T) {
 		t.Fatalf("cut by id = %d, want 29: the id before the first change past the target", got)
 	}
 	base, _ = r.refresh(t, T.Add(2*time.Hour), false, false)
-	if got, want := lagState(t, base, false), []string{"1=A", "2=D", "3=E"}; !equalStrings(got, want) {
+	if got, want := lagState(t, base, false), []string{"1=M", "2=D", "3=E"}; !equalStrings(got, want) {
 		t.Fatalf("the next update: published %v, want %v", got, want)
 	}
 }
