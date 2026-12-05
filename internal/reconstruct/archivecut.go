@@ -61,9 +61,17 @@ import (
 type archiveCuts struct {
 	off bool
 	mu  sync.Mutex
-	dir map[string]map[string]query.BinlogPos
+	dir map[string]map[string]archiveCut
 	// next is what this run's snapshot directory will record, per table.
-	next map[string]query.BinlogPos
+	next map[string]archiveCut
+}
+
+// archiveCut is one table's record: the position it was checked through,
+// and the same cut by id (#3497) when the run that checked it had one, 0
+// otherwise (a record an older build wrote has none).
+type archiveCut struct {
+	pos query.BinlogPos
+	id  uint64
 }
 
 // archiveCutFile is the per-directory record beside _SUCCESS.
@@ -74,15 +82,29 @@ const archiveCutFile = "_ARCHIVE_CHECKED"
 var backfilledArchivesWarned sync.Once
 
 func newArchiveCuts(backfilled bool) *archiveCuts {
-	return &archiveCuts{off: backfilled, dir: map[string]map[string]query.BinlogPos{}, next: map[string]query.BinlogPos{}}
+	return &archiveCuts{off: backfilled, dir: map[string]map[string]archiveCut{}, next: map[string]archiveCut{}}
 }
 
 // forBaseline is how far schema.table has been checked according to the
 // directory baselinePath (<root>/<snapshot>/<schema>/<table>.parquet) lives
 // in, or nil.
 func (c *archiveCuts) forBaseline(baselinePath, schema, table string) *query.BinlogPos {
+	if r, ok := c.lookup(baselinePath, schema, table); ok {
+		return &r.pos
+	}
+	return nil
+}
+
+// forBaselineID is forBaseline by id (#3497): 0 when the directory records
+// none for the table.
+func (c *archiveCuts) forBaselineID(baselinePath, schema, table string) uint64 {
+	r, _ := c.lookup(baselinePath, schema, table)
+	return r.id
+}
+
+func (c *archiveCuts) lookup(baselinePath, schema, table string) (archiveCut, bool) {
 	if c == nil || c.off || strings.HasPrefix(baselinePath, "s3://") {
-		return nil
+		return archiveCut{}, false
 	}
 	dir := filepath.Dir(filepath.Dir(baselinePath))
 	c.mu.Lock()
@@ -92,29 +114,27 @@ func (c *archiveCuts) forBaseline(baselinePath, schema, table string) *query.Bin
 		rec = readArchiveCutFile(dir)
 		c.dir[dir] = rec
 	}
-	if p, ok := rec[schema+"."+table]; ok {
-		return &p
-	}
-	return nil
+	r, ok := rec[schema+"."+table]
+	return r, ok
 }
 
 // record notes what this run's directory will promise for schema.table:
 // checked when this run checked the archives up to cut, otherwise the value
 // it was read with (nil: nothing).
-func (c *archiveCuts) record(schema, table string, checked bool, cut, inherited *query.BinlogPos) {
+func (c *archiveCuts) record(schema, table string, checked bool, cut, inherited *query.BinlogPos, cutID, inheritedID uint64) {
 	if c == nil {
 		return
 	}
-	v := inherited
+	v, id := inherited, inheritedID
 	if checked && cut != nil {
-		v = cut
+		v, id = cut, cutID
 	}
 	if v == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.next[schema+"."+table] = *v
+	c.next[schema+"."+table] = archiveCut{pos: *v, id: id}
 }
 
 // write writes the record of this run into snapshotDir. Nothing to record
@@ -129,8 +149,8 @@ func (c *archiveCuts) write(snapshotDir string) error {
 		return nil
 	}
 	f := archiveCutRecord{Version: 1, Tables: map[string]archiveCutJSON{}}
-	for k, p := range c.next {
-		f.Tables[k] = archiveCutJSON{File: p.File, Pos: &p.Pos}
+	for k, r := range c.next {
+		f.Tables[k] = archiveCutJSON{File: r.pos.File, Pos: &r.pos.Pos, ID: r.id}
 	}
 	b, err := json.Marshal(f)
 	if err != nil {
@@ -151,11 +171,13 @@ type archiveCutRecord struct {
 type archiveCutJSON struct {
 	File string  `json:"binlog_file"`
 	Pos  *uint64 `json:"start_pos"`
+	// ID is the same cut by id (#3497); absent in a record without one.
+	ID uint64 `json:"event_id,omitempty"`
 }
 
 // readArchiveCutFile reads dir's record; nil when it is absent or does not
 // read. An entry with no file or position is left out.
-func readArchiveCutFile(dir string) map[string]query.BinlogPos {
+func readArchiveCutFile(dir string) map[string]archiveCut {
 	b, err := os.ReadFile(filepath.Join(dir, archiveCutFile))
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -168,12 +190,12 @@ func readArchiveCutFile(dir string) map[string]query.BinlogPos {
 		slog.Debug("the snapshot's archive record does not parse; its tables get no value", "dir", dir, "error", fmt.Sprint(err))
 		return nil
 	}
-	out := map[string]query.BinlogPos{}
+	out := map[string]archiveCut{}
 	for k, v := range f.Tables {
 		if v.File == "" || v.Pos == nil {
 			continue
 		}
-		out[k] = query.BinlogPos{File: v.File, Pos: *v.Pos}
+		out[k] = archiveCut{pos: query.BinlogPos{File: v.File, Pos: *v.Pos}, id: v.ID}
 	}
 	return out
 }

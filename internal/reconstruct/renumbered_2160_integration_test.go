@@ -120,6 +120,10 @@ func renumberRig(t *testing.T, deltas, carry bool) (*floorRig, time.Time) {
 }
 
 func TestRefresh_afterTheBinlogNumberingStartsOver_refusesUntilAFullSnapshot(t *testing.T) {
+	// Snapshots written as before #3497, with no cut by id: their updates read
+	// by position, which is what this refusal is for. An update in capture
+	// order reads the new numbering (eventid_window_3497_integration_test.go).
+	t.Cleanup(reconstruct.WithoutCutByIDForTest())
 	for _, tc := range []struct {
 		name          string
 		deltas, carry bool
@@ -196,6 +200,7 @@ func TestRefresh_afterTheBinlogNumberingStartsOver_refusesUntilAFullSnapshot(t *
 // before the refresh ran: the newest event sorts after the anchor, so only
 // the first event indexed after the mark shows it.
 func TestRefresh_aNumberingThatStartedOverAndGrewPastTheAnchorRefuses(t *testing.T) {
+	t.Cleanup(reconstruct.WithoutCutByIDForTest()) // read by position, see above
 	r, T := renumberRig(t, false, false)
 	insertEventAt(t, r.db, r.schema, "orders", "binlog.000001", 20, 300, T.Add(20*time.Minute), "1", `{"id":1,"status":"B"}`)
 	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 21, 300, T.Add(40*time.Minute), "3", `{"id":3,"status":"C"}`)
@@ -381,6 +386,7 @@ func TestRefresh_aBackfilledIndexIsNotARenumbering(t *testing.T) {
 // then be an event that ends at or before that cut, or the next run drops it
 // as newer than its own position and misses the numbering that started over.
 func TestRefresh_aCutBeforeTheNewestEventStillCarriesAUsableMark(t *testing.T) {
+	t.Cleanup(reconstruct.WithoutCutByIDForTest()) // read by position, see above
 	var T time.Time
 	r, _ := newLagRig(t, func(first time.Time) time.Time {
 		T = first.Add(6*time.Hour + 30*time.Minute)

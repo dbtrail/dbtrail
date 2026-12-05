@@ -32,7 +32,7 @@ func StubLinkFileForTest(fn func(oldname, newname string) error) (restore func()
 // resolved once per table would bump it from several goroutines at once.
 func CountSnapshotCutsForTest(calls *atomic.Int32) (restore func()) {
 	prev := resolveSnapshotCut
-	resolveSnapshotCut = func(ctx context.Context, db *sql.DB, at time.Time, floored bool) (*query.BinlogPos, error) {
+	resolveSnapshotCut = func(ctx context.Context, db *sql.DB, at time.Time, floored bool) (*query.BinlogPos, uint64, error) {
 		calls.Add(1)
 		return prev(ctx, db, at, floored)
 	}
@@ -95,4 +95,13 @@ func CountPGRowsPutAwayForTest(n *atomic.Int64) (restore func()) {
 		return r, err
 	}
 	return func() { foldWindow = prev }
+}
+
+// WithoutCutByIDForTest makes the snapshots written until restore carry no
+// cut by id, as a build before #3497 wrote them, so the updates from them are
+// read by binlog position: what keeps the rule by position under test.
+func WithoutCutByIDForTest() (restore func()) {
+	prev := stampsCutEventID
+	stampsCutEventID = false
+	return func() { stampsCutEventID = prev }
 }

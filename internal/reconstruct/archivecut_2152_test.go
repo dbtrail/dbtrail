@@ -21,7 +21,7 @@ func writeRecord2152(t *testing.T, dir string, entries map[string]*query.BinlogP
 	c := newArchiveCuts(false)
 	for k, v := range entries {
 		s, tb, _ := splitSchemaTable(k)
-		c.record(s, tb, true, v, nil)
+		c.record(s, tb, true, v, nil, 0, 0)
 	}
 	if err := c.write(dir); err != nil {
 		t.Fatal(err)
@@ -110,7 +110,7 @@ func TestArchiveCuts_record_2152(t *testing.T) {
 			c := newArchiveCuts(false)
 			for k, inh := range tc.inherited {
 				s, tb, _ := splitSchemaTable(k)
-				c.record(s, tb, tc.checked, tc.cut, inh)
+				c.record(s, tb, tc.checked, tc.cut, inh, 0, 0)
 			}
 			if err := c.write(dir); err != nil {
 				t.Fatal(err)
@@ -120,7 +120,7 @@ func TestArchiveCuts_record_2152(t *testing.T) {
 				t.Fatalf("record = %+v, want %+v", got, tc.want)
 			}
 			for k, w := range tc.want {
-				if g, ok := got[k]; !ok || g != *w {
+				if g, ok := got[k]; !ok || g.pos != *w || g.id != 0 {
 					t.Fatalf("%s = %+v, want %+v", k, g, *w)
 				}
 			}
@@ -129,7 +129,7 @@ func TestArchiveCuts_record_2152(t *testing.T) {
 	// A backfilled index records nothing, and nothing is written.
 	dir := t.TempDir()
 	c := newArchiveCuts(true)
-	c.record("shop", "q", true, cut, nil)
+	c.record("shop", "q", true, cut, nil, 0, 0)
 	if err := c.write(dir); err != nil {
 		t.Fatal(err)
 	}

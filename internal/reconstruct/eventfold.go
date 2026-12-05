@@ -228,7 +228,7 @@ func (r *foldResult) fold(ev *query.ResultRow, opts foldOptions) {
 	if opts.touched != nil {
 		opts.touched(ev.PKValues)
 	}
-	if cur, ok := r.Changes[ev.PKValues]; ok && laterChange(cur, ev) {
+	if cur, ok := r.Changes[ev.PKValues]; ok && laterIn(opts.byID, cur, ev) {
 		return
 	}
 	kept := retainEvent(ev)
@@ -240,6 +240,17 @@ func (r *foldResult) fold(ev *query.ResultRow, opts foldOptions) {
 		r.pgPacked.pack(ev.PKValues, kept, carried)
 	}
 	r.Changes[ev.PKValues] = kept
+}
+
+// laterIn is the fold's rule for which of two changes of one key is the later
+// one: by id in a window read by id (#3497), where one capture wrote the
+// ids in the order it read the changes, whichever server they came from;
+// laterChange (binary log position, or commit LSN) otherwise.
+func laterIn(byID bool, a, b *query.ResultRow) bool {
+	if byID {
+		return a.EventID > b.EventID
+	}
+	return laterChange(a, b)
 }
 
 // trimPG takes from kept, a copy retainEvent made, what no stage of a
@@ -283,6 +294,10 @@ type foldOptions struct {
 	// (#2495). Both keys of a PK change are reported, which is why a tail
 	// cannot take them from the page's own pk_values.
 	touched func(key string)
+	// byID orders two changes of one key by event_id instead of by binary log
+	// position: a MySQL window read by id (query.Options.ByEventID, #3497),
+	// where positions of two servers do not compare. Never for PostgreSQL.
+	byID bool
 	// pgImage, for a PostgreSQL fold whose caller keeps the rows of the
 	// changes somewhere else (a tail packs them): the row of the change the
 	// fold holds for key, to read and to change (pgCarry). nil: the
@@ -497,6 +512,9 @@ type foldResult struct {
 	// change whose row was put away has RowAfter nil: read it through
 	// pgPacked.image, never as a change that leaves no row.
 	Changes map[string]*query.ResultRow
+	// byID is foldOptions.byID for the whole fold, so a group read back from
+	// disk is ordered by the same rule (#3497).
+	byID bool
 
 	// pgText is the schema name, the table name and the LSN text of the last
 	// change a PostgreSQL fold kept, for the next one to share (trimPG).
@@ -708,6 +726,7 @@ func (r *foldResult) admit(limit, maxBytes int64, tables int, spill bool) error 
 		}
 		s.tables = tables
 		s.maxBytes = maxBytes
+		s.byID = r.byID
 		r.Spill = s
 	}
 	// The rows put away go to disk decoded, as a fold that puts none away
@@ -791,6 +810,19 @@ func windowEmptyByPosition(since, until *query.BinlogPos) bool {
 	return since != nil && until != nil && until.AtOrBefore(*since)
 }
 
+// windowEmpty is windowEmptyByPosition for the options a fold fetches with:
+// a window read by id (#3497) is empty when its last id is not past its
+// first, whatever the positions say. After capture moved between servers
+// that number their files apart, the cut's position can sort before the
+// anchor's while events lie between them, and skipping the fetch then carried
+// the table forward without them.
+func windowEmpty(opts query.Options) bool {
+	if opts.ByEventID {
+		return opts.UntilEventID <= opts.SinceEventID
+	}
+	return windowEmptyByPosition(opts.SincePos, opts.UntilPos)
+}
+
 // foldFetchOptions is the merged-fetch configuration a fold runs under, built
 // in ONE place because two paths need it to be IDENTICAL: the fetch, and the
 // coverage check that runs alone when the fetch is skipped (#1689). A second
@@ -858,7 +890,7 @@ func verifyFoldCoverage(ctx context.Context, fc foldConfig) error {
 // one that puts rows away (pgPacked) only for a PostgreSQL fold given its
 // columns. A MySQL or MariaDB fold never does, whatever else fc holds.
 func newFoldResult(fc foldConfig) *foldResult {
-	res := &foldResult{Changes: make(map[string]*query.ResultRow)}
+	res := &foldResult{Changes: make(map[string]*query.ResultRow), byID: fc.Opts.ByEventID && !fc.PG}
 	if fc.PG {
 		res.pgPacked = newPGPackedImages(fc.Schema, fc.Table, fc.PGColumns)
 	}
@@ -931,7 +963,7 @@ func foldEventWindow(ctx context.Context, fc foldConfig) (*foldResult, error) {
 			}
 		}
 
-		if err := foldPage(page, fc.Schema, fc.Table, fc.PKCols, fc.SysVersioned, foldOptions{pg: fc.PG}, res); err != nil {
+		if err := foldPage(page, fc.Schema, fc.Table, fc.PKCols, fc.SysVersioned, foldOptions{pg: fc.PG, byID: res.byID}, res); err != nil {
 			foldErr = err
 			return err
 		}

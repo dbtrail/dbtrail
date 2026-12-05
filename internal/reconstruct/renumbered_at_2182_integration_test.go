@@ -109,6 +109,9 @@ func failover(t *testing.T, r *floorRig, when time.Time) {
 }
 
 func TestReconstructAt_aRenumberingAfterTheTargetDoesNotRefuse_2182(t *testing.T) {
+	// Snapshots written as before #3497 (no cut by id), so the Parquet snapshot
+	// below is read by position, the rule this test is about.
+	t.Cleanup(reconstruct.WithoutCutByIDForTest())
 	r, T := renumberRig(t, false, false)
 	// One change in the snapshot's numbering, then the numbering starts over.
 	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 15, 300, T.Add(10*time.Minute), "2", `{"id":2,"status":"X"}`)

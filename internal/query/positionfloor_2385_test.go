@@ -41,7 +41,7 @@ func TestLoadPartitionHeads_boundedBranchesPerStatement(t *testing.T) {
 		// Each batch answers for its FIRST partition, numbered from the
 		// whole list: a batch that numbered from zero again is refused.
 		m.ExpectQuery("AS part").WillReturnRows(
-			sqlmock.NewRows([]string{"part", "binlog_file", "start_pos"}).AddRow(lo, "binlog.000001", uint64(100+lo)))
+			sqlmock.NewRows([]string{"part", "binlog_file", "start_pos", "event_id"}).AddRow(lo, "binlog.000001", uint64(100+lo), uint64(0)))
 	}
 	stop := errors.New("stop after the heads")
 	m.ExpectQuery("archive_state").WillReturnError(stop)

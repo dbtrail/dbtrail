@@ -192,7 +192,7 @@ func BaselineOverridesReached(ctx context.Context, p OverrideProbe) error {
 	}
 	defer db.Close()
 	// The cut such a run resolves, capture's saved position included.
-	cut, err := resolveCutPastCapture(ctx, db, cfg.At, false)
+	cut, _, err := resolveCutPastCapture(ctx, db, cfg.At, false)
 	if err != nil {
 		return err
 	}
