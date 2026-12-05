@@ -96,3 +96,12 @@ func CountPGRowsPutAwayForTest(n *atomic.Int64) (restore func()) {
 	}
 	return func() { foldWindow = prev }
 }
+
+// WithoutCutByIDForTest makes the snapshots written until restore carry no
+// cut by id, as a build before #3497 wrote them, so the updates from them are
+// read by binlog position: what keeps the rule by position under test.
+func WithoutCutByIDForTest() (restore func()) {
+	prev := stampsCutEventID
+	stampsCutEventID = false
+	return func() { stampsCutEventID = prev }
+}

@@ -54,8 +54,12 @@ const ddlNearFullReadMargin = 10 * time.Minute
 
 // cutEventIDToStamp is the cut by id this run stamps on what it writes: only
 // on an index a stream alone wrote and only beside a cut.
+// stampsCutEventID is false only in tests that write snapshots the way a build
+// before #3497 did, to keep the rule by position under test for them.
+var stampsCutEventID = true
+
 func cutEventIDToStamp(cfg *FullTableConfig) uint64 {
-	if cfg == nil || !cfg.idOrder || cfg.cut == nil {
+	if !stampsCutEventID || cfg == nil || !cfg.idOrder || cfg.cut == nil {
 		return 0
 	}
 	return cfg.cutEventID
