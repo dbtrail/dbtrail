@@ -39,6 +39,10 @@ type PGDoctorConfig struct {
 	// passes it, since it may run in a container, where that address is the
 	// container itself. nil (bintrail-pg doctor): the address as given only.
 	LoopbackRetry func(host, port string) string
+	// Typed: the host, user, password and database were given to the console
+	// (`server add`, the server's form), not as a DSN. A failed connection
+	// then says what to check there, and names no option of bintrail-pg.
+	Typed bool
 }
 
 // BuildPGReport runs the bintrail-pg preflight + WAL-retention health checks against
@@ -67,7 +71,7 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 			Name:        doctor.PGSourceConnectionCheckName,
 			Status:      doctor.StatusFail,
 			Detail:      err.Error(),
-			Remediation: "Check --query-dsn (or BINTRAIL_PG_QUERY_DSN) is reachable and the credentials are valid.",
+			Remediation: pgConnectionRemediation(cfg, err),
 		}
 		pgLoopbackFinding(&c, cfg, err)
 		r.Add(c)
@@ -81,7 +85,8 @@ func BuildPGReport(ctx context.Context, cfg PGDoctorConfig) *doctor.Report {
 	// query FAILURE, by contrast, must NOT skip them: the slot-health check runs its
 	// own query and would report the dangerous state honestly, so a transient blip must
 	// never silently suppress it.
-	walRes, skipDependents := walLevelResult(pgcapture.CheckWALLevel(ctx, conn))
+	walErr := pgcapture.CheckWALLevel(ctx, conn)
+	walRes, skipDependents := walLevelResult(walErr, errors.Is(walErr, pgcapture.ErrWALLevelNotLogical) && sourceOnRDS(ctx, conn))
 	r.Add(walRes)
 	filters := cliutil.BuildIndexFilters(cfg.Schemas, cfg.Tables)
 	if skipDependents {
@@ -152,18 +157,20 @@ func commitTimestampResult(setting string) doctor.CheckResult {
 // non-logical server. A genuine wal_level!=logical config error fails AND skips
 // (logical decoding is impossible); a query error fails but does NOT skip, so a
 // transient blip never suppresses the load-bearing slot-health check.
-func walLevelResult(err error) (doctor.CheckResult, bool) {
+//
+// rds: the source is on Amazon RDS or Aurora, where nobody edits postgresql.conf.
+func walLevelResult(err error, rds bool) (doctor.CheckResult, bool) {
 	const name = "wal_level = logical"
 	switch {
 	case err == nil:
 		return doctor.CheckResult{Name: name, Status: doctor.StatusPass}, false
 	case errors.Is(err, pgcapture.ErrWALLevelNotLogical):
-		return doctor.CheckResult{
-			Name:        name,
-			Status:      doctor.StatusFail,
-			Detail:      err.Error(),
-			Remediation: "Set wal_level=logical in postgresql.conf and restart the server (this setting is not reloadable).",
-		}, true
+		fix := "Set wal_level=logical in postgresql.conf and restart the server (this setting is not reloadable)."
+		if rds {
+			fix = "On Amazon RDS, set rds.logical_replication to 1 in the instance's parameter group (on Aurora, in the cluster's parameter group), then reboot the instance (on Aurora, the writer). " +
+				"A default parameter group cannot be changed: create one, set it there, and attach it first."
+		}
+		return doctor.CheckResult{Name: name, Status: doctor.StatusFail, Detail: err.Error(), Remediation: fix}, true
 	default:
 		return doctor.CheckResult{
 			Name:        name,

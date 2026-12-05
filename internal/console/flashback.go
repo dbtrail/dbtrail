@@ -218,6 +218,10 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 				msg = sqlCopyNotLocalPortMessage
 			case sqlEventsInS3Message:
 				msg = sqlEventsInS3PortMessage
+			case sqlNoCopyMessage:
+				if sess.PostgresRules {
+					msg = pgNoCopyYet(q.s.serverName(q.id))
+				}
 			}
 			return sqlsandbox.Result{}, &sqlsandbox.UnavailableError{Reason: msg}
 		case errors.Is(err, sqlsandbox.ErrCopyNotLocal):

@@ -97,10 +97,11 @@ realdir() {
 }
 prog="$dir/$(basename "$self")"
 on_path=$(command -v dbtrail 2>/dev/null || true)
+path_word=""
 case "$on_path" in
   /*)
     if [ "$(realdir "$on_path")" = "$(cd "$dir" && pwd -P)" ] && [ "$(basename "$self")" = dbtrail ]; then
-      prog=dbtrail
+      prog=dbtrail path_word=1
     fi
     ;;
 esac
@@ -109,6 +110,21 @@ esac
 case "$prog" in
   *[\'\"\\\$\`]*) prog=dbtrail ;;
 esac
+# Run from this file's own folder, the commands it suggests say ./dbtrail, as
+# the guide types them: they are pasted in this same folder, where it runs
+# whatever the folder is called. The word on the PATH still wins, since it
+# runs from anywhere. A file name the program would not take (./ and a plain
+# word) keeps the path. Sent as DBTRAIL_PROG_HERE beside DBTRAIL_PROG, which an
+# image older than it still reads.
+here=""
+base=$(basename "$self")
+if [ -z "$path_word" ] && [ "$(pwd -P)" = "$(cd "$dir" && pwd -P)" ] && [ "${#base}" -le 31 ]; then
+  case "$base" in
+    [a-z]*[!a-z0-9-]*) ;;
+    [a-z]*) here="./$base" ;;
+  esac
+fi
+shown=${here:-$prog}
 
 from=$PWD
 cd "$dir"
@@ -120,7 +136,7 @@ cd "$dir"
 # has no psql to open.
 if [ -n "$connect" ]; then
   rc=0
-  said=$(set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-psql kind "$3" < /dev/null 2>&1) || rc=$?
+  said=$(set_compose exec -T -e "DBTRAIL_PROG=$prog" -e "DBTRAIL_PROG_HERE=$here" bintrail bintrail-console port connect --print-psql kind "$3" < /dev/null 2>&1) || rc=$?
   if [ "$rc" != 0 ] && ! printf '%s\n' "$said" | grep -q 'unknown flag'; then
     printf '%s\n' "$said" >&2
     echo "dbtrail: DBTrail's container did not say which server \"$3\" is, so no client was run." >&2
@@ -173,12 +189,12 @@ if [ -n "$connect" ]; then
     tmpd=$(umask 077 && mktemp -d "$tmpd/dbtrail-port.XXXXXX") || exit 1
     trap 'rm -rf "$tmpd"' EXIT
     trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP QUIT
-    ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-psql connection "$3" < /dev/null > "$tmpd/from-container" ) || rc=$?
+    ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" -e "DBTRAIL_PROG_HERE=$here" bintrail bintrail-console port connect --print-psql connection "$3" < /dev/null > "$tmpd/from-container" ) || rc=$?
     [ "$rc" = 0 ] || exit "$rc"
     db=$(sed -n 's/^database=//p' "$tmpd/from-container")
     pw=$(sed -n 's/^password=//p' "$tmpd/from-container")
     if [ "$(grep -c '' "$tmpd/from-container")" != 2 ] || [ -z "$db" ] || ! printf '%s\n' "$pw" | LC_ALL=C grep -Eqx 'bfp_[0-9a-f]{48}'; then
-      echo "dbtrail: DBTrail's container did not answer with the port's database and password, so psql was not run. See: $prog port status" >&2
+      echo "dbtrail: DBTrail's container did not answer with the port's database and password, so psql was not run. See: $shown port status" >&2
       exit 1
     fi
     rm -f "$tmpd/from-container"
@@ -263,7 +279,7 @@ if [ -n "$connect" ]; then
   trap 'rm -rf "$tmpd"' EXIT
   trap 'rm -rf "$tmpd"; exit 130' INT TERM HUP QUIT
   rc=0
-  ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console port connect --print-option-file "$3" > "$tmpd/from-container" ) || rc=$?
+  ( umask 077 && set_compose exec -T -e "DBTRAIL_PROG=$prog" -e "DBTRAIL_PROG_HERE=$here" bintrail bintrail-console port connect --print-option-file "$3" > "$tmpd/from-container" ) || rc=$?
   [ "$rc" = 0 ] || exit "$rc"
   # From what the container printed, one user= and one password= line, each
   # a plain value or one quoted string, and nothing else: the client's file
@@ -281,7 +297,7 @@ if [ -n "$connect" ]; then
     v=$value
     [ "$k" = password ] && v='bfp_[0-9a-f]{48}'
     if [ "$(grep -c "^$k=" "$tmpd/from-container")" != 1 ] || ! LC_ALL=C grep -Eq "^$k=$v\$" "$tmpd/from-container"; then
-      echo "dbtrail: DBTrail's container did not answer with the port's $k. Is its version older than port connect? See: $prog port status" >&2
+      echo "dbtrail: DBTrail's container did not answer with the port's $k. Is its version older than port connect? See: $shown port status" >&2
       exit 1
     fi
   done
@@ -311,11 +327,11 @@ if [ -n "$file" ]; then
   # shellcheck disable=SC2088
   case "$file" in "~/"*) file=$HOME/${file#"~/"} ;; esac
   [ -r "$file" ] || { echo "dbtrail: cannot read the option file $file" >&2; exit 1; }
-  set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console "$@" < "$file"
+  set_compose exec -T -e "DBTRAIL_PROG=$prog" -e "DBTRAIL_PROG_HERE=$here" bintrail bintrail-console "$@" < "$file"
 elif [ -t 0 ] && [ -t 1 ]; then
-  set_compose exec -e "DBTRAIL_PROG=$prog" bintrail bintrail-console "$@"
+  set_compose exec -e "DBTRAIL_PROG=$prog" -e "DBTRAIL_PROG_HERE=$here" bintrail bintrail-console "$@"
 else
   # Not a terminal (a pipe, a script): no terminal is asked of Docker either,
   # which would refuse, and standard input is passed through as it is.
-  set_compose exec -T -e "DBTRAIL_PROG=$prog" bintrail bintrail-console "$@"
+  set_compose exec -T -e "DBTRAIL_PROG=$prog" -e "DBTRAIL_PROG_HERE=$here" bintrail bintrail-console "$@"
 fi

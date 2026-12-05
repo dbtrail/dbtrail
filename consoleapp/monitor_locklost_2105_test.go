@@ -100,8 +100,13 @@ func TestLockLostRestartRespectsTheRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	m := newMonitorSupervisor(ctx, "", reg, nil)
+	// The restart goroutine lockLost starts reads lockLostBackoffBase: wait
+	// for it, or the next test that sets that variable races with it.
+	t.Cleanup(func() {
+		cancel()
+		m.wg.Wait()
+	})
 	e := console.ServerEntry{ID: "s2105c", Name: "shop", SourceDSN: "root@tcp(127.0.0.1:1)/", DSN: "::not a dsn::", MonitorDesired: true}
 	lost := &monitorJob{cancel: func() {}, done: make(chan struct{})}
 	m.jobs[e.ID] = lost

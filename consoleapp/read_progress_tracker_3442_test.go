@@ -143,7 +143,7 @@ func TestReadProgressWriteStep(t *testing.T) {
 	if p.TablesDone != 1 || p.Bytes != 0 || p.BytesDone != 0 {
 		t.Fatalf("after a: %+v", p)
 	}
-	if want := "the tables are read; writing the copy: 1 of 2 tables, less than a minute left"; p.Line != want {
+	if want := "the tables are read; writing the copy: 1 of 2 tables, almost done"; p.Line != want {
 		t.Errorf("line\n got %q\nwant %q", p.Line, want)
 	}
 }
@@ -199,7 +199,7 @@ func TestReadProgressPostgres(t *testing.T) {
 	if p.Step != console.ReadStepCopy || p.TablesDone != 2 || p.BytesDone != 600 || p.Bytes != 1000 {
 		t.Fatalf("progress = %+v", p)
 	}
-	if want := "2 of 3 tables, 600 B of about 1000 B (about 600 B/min), less than a minute left"; p.Line != want {
+	if want := "2 of 3 tables, 600 B of about 1000 B (about 600 B/min), almost done"; p.Line != want {
 		t.Errorf("line\n got %q\nwant %q", p.Line, want)
 	}
 	for _, w := range []string{"MySQL", "mydumper", "dump"} {

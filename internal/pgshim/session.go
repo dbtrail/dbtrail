@@ -283,6 +283,12 @@ func (s *session) handleSimpleQuery(qstr string) error {
 		s.be.Send(&pgproto3.EmptyQueryResponse{})
 		return s.readyFlush()
 	}
+	// A subscription statement carries the source's password: refused
+	// before anything else reads the text (subscription_3324.go).
+	if e := subscriptionRefusal(qstr); e != nil {
+		s.refuseSubscription(e)
+		return s.readyFlush()
+	}
 
 	// Whatever result this statement counts in the port's budget is given
 	// back when this returns: its answer is written by then, or never will

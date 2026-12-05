@@ -31,7 +31,9 @@ import (
 // What is added up is each part's CEILING, not what it uses now: memory_limit
 // is a cap, and a statement under it can still take that much at the moment
 // the others do. The router says what it adds up, and what fits, at start
-// and in /status; it changes nothing, and it never refuses to start.
+// and in /status; this sum changes nothing, and it never refuses to start. What
+// a report does when the machine is short of memory at the moment is
+// pgmemorygate_3446.go.
 //
 // What is compared with what:
 //   - With no ceiling of its own (the default: no mem_limit, no
@@ -72,6 +74,15 @@ func pgMemoryPerSlot(memory string) (int64, error) {
 
 // pgMemoryMinHeadroom is sqlsandbox's fenceMinHeadroom.
 const pgMemoryMinHeadroom = 256 << 20
+
+// pgWorkerSpillRoom is what a worker's memory cgroup has here past
+// pgMemoryPerSlot (sqlsandbox.Config.SpillRoom, #3446): 3 GB for a statement
+// with 2 GB of SQL memory, where it was 2.5. It is room for pages spilled and
+// not written to disk yet, which the kernel charges to the statement and can
+// take back once they are. It is not counted in what a statement may need: the
+// machine gives those pages up, and counting them would warn on machines that
+// ran with gigabytes free.
+const pgWorkerSpillRoom = 512 << 20
 
 // pgMemoryLimitFor is the largest SQL memory whose statement, headroom
 // included, takes at most per bytes, in 128 MiB steps; 0 when none of at
@@ -495,10 +506,10 @@ func pgMemoryLines(d pgMemoryDoc) string {
 		fmt.Fprintf(&b, "PostgreSQL router: whether that fits is not said: %s. It is read again every minute (/status).\n", d.Why)
 	case "over":
 		if d.ComparedWith == "machine" {
-			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than this machine has. Under heavy reports the machine swaps and the kernel stops processes for memory, and it can stop the index MySQL, which capture writes to. Advice: %s.\n",
+			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than this machine has. Under heavy reports the machine can swap and the kernel can stop processes for memory, the index MySQL, which capture writes to, among them. Advice: %s.\n",
 				pgGiB(d.NeedBytes-d.AvailableBytes), d.Advice)
 		} else {
-			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than its ceiling. Under heavy reports its own statements are stopped for memory. Advice: %s.\n",
+			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than its ceiling. Under heavy reports its own statements can be stopped for memory. Advice: %s.\n",
 				pgGiB(d.NeedBytes-d.AvailableBytes), d.Advice)
 		}
 	}

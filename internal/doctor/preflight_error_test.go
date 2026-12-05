@@ -76,6 +76,7 @@ func TestPreflightErrorClassFollowsTheFailingChecks(t *testing.T) {
 		{"extension panic", []string{ExtensionPanicCheckName}, telemetry.ClassInternal},
 		{"panic beats grants and variables", []string{"log_bin enabled", ReplicationGrantsCheckName, ExtensionPanicCheckName}, telemetry.ClassInternal},
 		{"connection beats a panic", []string{ExtensionPanicCheckName, SourceConnectionCheckName}, telemetry.ClassDBConnection},
+		{"the copy's lock is a grant", []string{"log_bin enabled", FullReadLockGrantsCheckName}, telemetry.ClassDBPermission},
 		{"grants beat variables", []string{"log_bin enabled", ReplicationGrantsCheckName, "binlog_format=ROW"}, telemetry.ClassDBPermission},
 		{"connection beats grants", []string{ReplicationGrantsCheckName, IndexConnectionCheckName, IndexWriteAccessCheckName}, telemetry.ClassDBConnection},
 		{"connection beats everything, any position", []string{"binlog_format=ROW", SourceConnectionCheckName}, telemetry.ClassDBConnection},

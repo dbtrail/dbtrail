@@ -58,9 +58,7 @@ func TestIntegrationReplicaStatus_3257(t *testing.T) {
 	addr, _, added := replicaConsole(t, pw, []console.ServerEntry{
 		{Name: "shop", DSN: testutil.IntegrationDSN(dbName), SourceDSN: "dbtrail:Src-pass@tcp(db1:3307)/"},
 	}, mon, true)
-	mon.mu.Lock()
-	mon.states[added[0].ID] = console.MonitorStatus{State: "running"}
-	mon.mu.Unlock()
+	mon.set(added[0].ID, console.MonitorStatus{State: "running"})
 	port := openAdmin(t, addr, pw)
 
 	// The row, read by name.

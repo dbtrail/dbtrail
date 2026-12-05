@@ -80,3 +80,19 @@ func AfterDestructiveDDLCheckForTest(fn func()) (restore func()) {
 	afterDestructiveDDLCheck = fn
 	return func() { afterDestructiveDDLCheck = prev }
 }
+
+// CountPGRowsPutAwayForTest wraps the fold so an external test sees how many
+// changed rows a PostgreSQL fold held as bytes (#3447), counted as the fold
+// returns, before anything reads them: a fold that stopped putting rows away
+// counts none. Atomic: tables fold concurrently.
+func CountPGRowsPutAwayForTest(n *atomic.Int64) (restore func()) {
+	prev := foldWindow
+	foldWindow = func(ctx context.Context, fc foldConfig) (*foldResult, error) {
+		r, err := prev(ctx, fc)
+		if r != nil && r.pgPacked != nil {
+			n.Add(int64(len(r.pgPacked.rows)))
+		}
+		return r, err
+	}
+	return func() { foldWindow = prev }
+}

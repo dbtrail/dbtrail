@@ -391,8 +391,10 @@ func TestAnswerNote_offChangesNothing_3435(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h.ReleaseResult()
+			// As the packet that closes the answer carries it, before the answer
+			// is let go of.
 			counts = append(counts, conn.warnings, res.Warnings)
+			h.ReleaseResult()
 			if showWarningsRE.MatchString(q) {
 				// A SHOW WARNINGS MySQL answers is streamed to the wire as it
 				// comes, its rows never in the result; one the port answers or

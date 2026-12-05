@@ -81,7 +81,7 @@ func collectPGPairChanges(t *testing.T, c *pgPairChanges) []pgdelta.Change {
 func TestPGPairChanges_spilledAsInMemory(t *testing.T) {
 	cols := []string{"id", "note"}
 	changes := pgPairTestChanges()
-	mem := pgPairChangesInMemory(changes, cols)
+	mem := pgPairChangesInMemory(changes, cols, nil)
 	s := pgPairSpillOf(t, pgPairTestChanges(), 40)
 	passes := 0
 	disk, err := pgPairChangesFromSpill(context.Background(), s, cols, func(map[string]*query.ResultRow) error {

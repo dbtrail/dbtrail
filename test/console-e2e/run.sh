@@ -86,6 +86,9 @@ node --test "$HERE/route_grants.test.mjs"
 echo "==> the question before removing a server (remove_server_text_3079.test.mjs)"
 node --test "$HERE/remove_server_text_3079.test.mjs"
 
+echo "==> what Connect says of the databases it records (readable_schemas_connect.test.mjs)"
+node --test "$HERE/readable_schemas_connect.test.mjs"
+
 # Access profiles hidden unless the build shows it: no daemon either.
 echo "==> access profiles hidden in the stock build (access_profiles_hidden.test.mjs)"
 node --test "$HERE/access_profiles_hidden.test.mjs"
@@ -333,9 +336,12 @@ if ! kill -0 "$ROUTER2_PID" 2>/dev/null; then
 fi
 
 echo "==> seed a monitored source (per-source index left unprovisioned)"
+# Its login fails on purpose, so it names its schemas: a source added with
+# none is asked which databases its user reads, and one that cannot be asked
+# is not saved.
 curl -fsS -X POST \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"name":"wp","source_host":"127.0.0.1","source_port":"13306","source_user":"dbtrail","source_password":"x"}' \
+  -d '{"name":"wp","source_host":"127.0.0.1","source_port":"13306","source_user":"dbtrail","source_password":"x","schemas":"shop"}' \
   "http://127.0.0.1:$PORT/api/servers" >/dev/null
 
 echo "==> install node deps"

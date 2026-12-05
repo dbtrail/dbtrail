@@ -1735,8 +1735,13 @@ statements that run during the update that brings it.
 Two budgets bound the tails, because they live in the router's memory:
 
 - `BINTRAIL_SQL_TAIL_MAX_KEYS` is the most keys one table's tail holds,
-  500,000 when unset (2,000,000 for a PostgreSQL server whose tails have a
-  memory bound, the next setting: the memory is then what holds them). A table whose changes since its snapshot pass it
+  500,000 when unset. For a PostgreSQL server whose tails have a memory
+  bound (the next setting) it is that bound divided by 176 bytes, the least
+  one key counts, never below 2,000,000 and never above 8,000,000: below
+  8,000,000 the memory is then what holds them. The ceiling is for the
+  write of a table's whole tail, which fresh reads wait for: 6,000,000 keys
+  took 31.6 seconds, so 8,000,000 take about 42. A deleted row is held as
+  its key and its position only. A table whose changes since its snapshot pass it
   freezes its tail: statements keep reading the changes it holds, nothing
   newer, until the next snapshot is published and the tail is rebuilt. The
   router logs it as "a table's tail is over its budget" with the reason. A
@@ -1839,12 +1844,7 @@ MySQL Shell prints the same notes as `Note (code 1105): ...`.
   above (a snapshot that does not record its binlog position), the note says
   `answered by the copy` and nothing more.
 - A statement with warnings of its own keeps them: `SHOW WARNINGS` and `\W`
-  list them, then the note. After an OK (a `SET`, an `INSERT`) the count is
-  MySQL's plus one. After rows MySQL sent, the count says 1 even when MySQL
-  raised warnings of its own: on a MySQL source the port does not receive
-  MySQL's count for rows it forwards (its connection to MySQL uses
-  `CLIENT_DEPRECATE_EOF`, and the count on the packet that ends the rows is
-  not read there). That was already so for every client before the note.
+  list them, then the note, and the count is MySQL's plus one.
 - Statements the port answers itself get no note: `SHOW ROUTER STATUS`,
   `SHOW WARNINGS`, a `USE` typed in the `mysql` client, a `SELECT DATABASE()`
   on a `<server>@copy` connection, and the `_flashback`, `_snapshot` and
@@ -3086,9 +3086,10 @@ What this is and is not:
   so the answer does not tell the console's username apart.
   Checked with `mysql` 8.0 and 8.4, `mariadb` 10.11 and 11.4, PyMySQL,
   mysql-connector-python and the Go driver. The connection is bound to no
-  server and answers replication statements only (in this version it runs
-  `SHOW REPLICA STATUS`, below; every other replication statement it reads
-  answers error 1235: running them comes next); anything else gets 1227.
+  server and answers replication statements only (`CHANGE REPLICATION
+  SOURCE TO`, `CHANGE REPLICATION FILTER`, `SHOW REPLICA STATUS`, `START
+  REPLICA` and `STOP REPLICA`, below; `RESET REPLICA` answers error 1235);
+  anything else gets 1227.
   Five failed logins from one address within
   a minute block that address for the rest of the minute, on top of the web
   interface's own limit; past 30 failures from every address together, each
@@ -3098,7 +3099,24 @@ What this is and is not:
   a username that also names a server (a hand-edited file) turns this login
   off, with a line in the router's log. Since the router sends the password
   to the web interface, give an address on the same machine, a private
-  network (the Docker stack's) or https.
+  network (the Docker stack's) or https. Over plain http to a name (the
+  Docker stack's `http://bintrail:8090`) the router tells the web interface
+  it is `localhost`: the web interface takes only IP addresses, `localhost`
+  and the names it is given (`console-allowed-hosts`), which keeps a web page
+  from reaching it under a name of its own (DNS rebinding), and the router is
+  not a browser. Over https it sends the address's own name, which the web
+  interface must then accept. When the web interface refuses a login before
+  it checks the password (a name it does not accept, or no password login
+  set up), the client gets the same error 1045 as for a wrong password, and
+  the router's log says what the web interface answered. A new Linux
+  installation's settings file (`/etc/bintrail/bintrail-console.env`) sets
+  `BINTRAIL_ROUTER_CONSOLE_URL=http://127.0.0.1:8090`. A file made by a
+  version before 0.163.1 is kept by every upgrade, and an upgrade to a version
+  after 0.163.1 adds that line to it, and says so, unless the file already names the variable in any form (an address of your
+  own, empty, which turns it off, or commented out) or the option file sets
+  it; and only while the web interface is at `127.0.0.1:8090` over plain
+  http. Otherwise it prints a line saying to set the web interface's address
+  yourself and run `sudo systemctl restart bintrail-router`.
   **What changes while the MySQL port is turned off:** before, nothing
   listened on the port and no login opened it, the access token included.
   With `--console-url` set, the router listens while the port is off too, and
@@ -3154,6 +3172,134 @@ What this is and is not:
 
   No column holds a password. On a connection opened with a server's name
   the statement goes to that server's MySQL, as before.
+- **`START REPLICA` and `STOP REPLICA` on the web console's login.** They are
+  the web interface's Start and Stop buttons, asked of it with the login's
+  session: `START` runs the startup checks again and starts capture, `STOP`
+  stops it; both record what was asked, so a restart of the web interface
+  keeps it. `STOP` keeps everything captured so far, and the next `START`
+  picks up from the saved position: the changes made on the source while
+  capture was stopped are captured then, none twice, as long as the source
+  still keeps the binary logs that hold them. If it purged them meanwhile,
+  those changes are lost: the loss is recorded, `SHOW REPLICA STATUS` shows
+  it in `Last_IO_Error`, and the server's page in the web interface too. With no channel they
+  act on every MySQL and MariaDB source, as MySQL does; `START SLAVE 'name'`,
+  `START REPLICA 'name'`, `START ALL SLAVES` and `STOP ALL SLAVES` are read
+  as MariaDB writes them. The answers are MySQL's and MariaDB's, word for
+  word (measured on MySQL 8.0.46 and 8.4.13 and MariaDB 11.4.14):
+  - with no source, `START REPLICA` is error 1200 (`The server is not
+    configured as replica; ...`) and `STOP REPLICA` a note 3084; MariaDB's
+    syntax gets MariaDB's 1200 (`Misconfigured slave: ...`) and note 1255;
+  - a source already running gives note 3083 (`... are already runnning.`,
+    MySQL's spelling), or 1254 for MariaDB's syntax; one already stopped note
+    3084, or 1255; the `ALL SLAVES` forms give 1937 / 1938 per source they
+    start or stop, and nothing for one that already was, as MariaDB does;
+  - a channel that names none: 3074 (`Replica channel 'x' does not
+    exist.`), or 1617 for MariaDB's syntax.
+  - A source whose startup checks fail is not started: error 1593 names the
+    first failed check and its fix, and `SHOW WARNINGS` lists every one. With
+    several sources, the others are still started, and the error says how many
+    failed.
+  - `IO_THREAD` or `SQL_THREAD` alone act on capture whole, with a warning:
+    DBTrail reads and records in one step.
+  - `UNTIL`, and `USER` / `PASSWORD` / `DEFAULT_AUTH` / `PLUGIN_DIR`, get error
+    1235; the password is never repeated.
+  - A capture that is failing and will retry on its own, or is stalled,
+    counts as running (`START` answers 3083 and does not restart it; `STOP`
+    and then `START` does). One that gave up counts as stopped: `START`
+    starts it again, and `STOP` answers 3084 and still clears the intent to
+    capture it, so the web interface does not start it again at its next
+    restart.
+  - `STOP` on a source that lost events nobody acknowledged acknowledges the
+    loss when it stops a capture, as the Stop button does, and says so in a
+    note naming the loss: the loss stays recorded and still refuses a
+    snapshot update or a reconstruction across it. The router reads the
+    record in the source's index before stopping and again after, and says
+    the loss was acknowledged only when the record shows it: with no capture
+    running to stop, nothing is acknowledged and a warning says the loss
+    stands. When the record cannot be read, or the Stop answered an error,
+    a warning says the loss may have been acknowledged.
+  - MySQL 8.0 also warns (1287) that `START SLAVE` and `STOP SLAVE` are
+    deprecated; DBTrail does not, as it does not for `SHOW SLAVE STATUS`.
+
+  Two admin connections on one router starting or stopping the same channel
+  take turns. Each source's `START` waits up to two minutes for its checks;
+  past that the error says the start may still be happening.
+- **`CHANGE REPLICATION SOURCE TO` on the web console's login** (`CHANGE
+  MASTER TO`, and MariaDB's `CHANGE MASTER 'name' TO`). A channel is a
+  server's name. On a channel that does not exist it adds a server the way
+  `server add` and the Connect screen do: the same startup checks, run
+  before anything is saved, and the server is saved with its capture
+  **stopped**, as MySQL keeps a new channel until `START REPLICA`. It needs
+  `SOURCE_HOST`, `SOURCE_USER` and `SOURCE_PASSWORD` (`SOURCE_PORT` is 3306
+  when left out); without a channel name the server is named after its
+  address. The statement cannot name databases, so the server records the
+  ones `SOURCE_USER` can read, as `server add` without `--schemas` does
+  ([console.md](console.md)): every one when it has `SELECT` on `*.*`, else
+  the ones it reads now, which a `Note` in `SHOW WARNINGS` lists with the
+  `server edit --schemas` that adds one created later. A user that reads no
+  whole database is refused with 1593 and the `Readable databases` check. On a channel that exists it changes what the statement names and
+  keeps the rest, as MySQL does. With no channel it edits the one MySQL or
+  MariaDB source, adds one when there is none, and with several answers
+  3079 (`Multiple channels exist on the replica. ...`), as MySQL does.
+  Channels compare ignoring case, as on MySQL, and are kept in lower case; a
+  name with a space at either end or longer than 64 characters gets 3076.
+  What each option does:
+  - used: `SOURCE_HOST`, `SOURCE_PORT`, `SOURCE_USER`, `SOURCE_PASSWORD`;
+    the TLS to the source from `SOURCE_SSL` (1: `required`, 0: `preferred`),
+    `SOURCE_SSL_CA` (`verify-ca`), `SOURCE_SSL_VERIFY_SERVER_CERT = 1`
+    (`verify-identity`), `SOURCE_SSL_CERT` and `SOURCE_SSL_KEY`. The files
+    are paths on the machine the web interface runs on. An option the
+    statement leaves out keeps what the server had, as MySQL keeps it.
+  - ignored, with one warning each in `SHOW WARNINGS`: `SOURCE_CONNECT_RETRY`,
+    `SOURCE_RETRY_COUNT`, `SOURCE_HEARTBEAT_PERIOD`, `SOURCE_DELAY`, the
+    compression options, `GET_SOURCE_PUBLIC_KEY`, `PRIVILEGE_CHECKS_USER`,
+    `REQUIRE_ROW_FORMAT`, `REQUIRE_TABLE_PRIMARY_KEY_CHECK`,
+    `ASSIGN_GTIDS_TO_ANONYMOUS_TRANSACTIONS`, `IGNORE_SERVER_IDS`,
+    `SOURCE_AUTO_POSITION = 0`, and MariaDB's `MASTER_USE_GTID = no`,
+    `DO_DOMAIN_IDS` and `IGNORE_DOMAIN_IDS`.
+  - refused with error 1235, because ignoring them would leave you with
+    less than you asked for: `SOURCE_SSL_CAPATH`, `SOURCE_SSL_CRL`,
+    `SOURCE_SSL_CRLPATH`, `SOURCE_SSL_CIPHER`, `SOURCE_TLS_VERSION`,
+    `SOURCE_TLS_CIPHERSUITES`, `SOURCE_PUBLIC_KEY_PATH`, `SOURCE_BIND`,
+    `NETWORK_NAMESPACE`, `SOURCE_CONNECTION_AUTO_FAILOVER = 1` and MariaDB's
+    `MASTER_DEMOTE_TO_SLAVE = 1`. Given the empty value (`''`, `0`), which
+    asks for nothing, they are taken without a word.
+  - a starting point is refused with error 1235: `SOURCE_LOG_FILE`,
+    `SOURCE_LOG_POS`, `RELAY_LOG_FILE`, `RELAY_LOG_POS`, `GTID_ONLY = 1` and
+    MariaDB's `MASTER_USE_GTID = slave_pos | current_pos`. DBTrail starts
+    copying at the moment `START REPLICA` starts its capture, as when a
+    server is added in the web console.
+  - `SOURCE_AUTO_POSITION = 1`: DBTrail follows GTIDs whenever the source has
+    them, and binary log positions when it does not. On a source already
+    captured by position it is error 1777, as MySQL answers without GTIDs;
+    otherwise a note says which one is read when capture starts.
+
+  The answers MySQL gives (measured on MySQL 8.0.46 and 8.4.13 and MariaDB
+  11.4.14): an option given twice keeps its last value; `MASTER_` and
+  `SOURCE_` names mixed in one statement are error 1064, as on MySQL 8.4
+  (8.0 takes them); an empty host or user is 1210 (`Incorrect arguments to
+  SOURCE_HOST`). DBTrail also refuses with 1210 a port that is not a whole
+  number from 1 to 65535 and a host or user with a space at either end,
+  which MySQL takes. A channel whose capture runs (also while it is
+  stalled, has lost its position, or failed and is retrying, since it would
+  carry on with the old settings) refuses a change of what it connects
+  with: error 3021 (`This operation cannot be performed with a running
+  replica io thread; run STOP REPLICA IO_THREAD FOR CHANNEL 'x' first.`), or
+  MariaDB's 1198 for its syntax. A statement with only ignored options is
+  taken on a running channel too. A source that fails the startup checks is
+  not added: error 1593 names the first failed check and its fix, `SHOW
+  WARNINGS` lists each, and nothing is saved. The source's password is never
+  in the router's log, an error, a warning or `SHOW REPLICA STATUS`.
+
+  The first source added turns the MySQL port on, as it does from the web
+  console. Its password is not sent over this connection: a warning says the
+  port was turned on, and `sudo dbtrail port new-password` (`./dbtrail port
+  new-password` with Docker) makes the one to use.
+  `CHANGE REPLICATION FILTER` is taken with one warning per filter: DBTrail
+  filters nothing this way (to record some schemas only, set **Schemas** on
+  the server's page or `server edit --schemas`). `RESET REPLICA ALL` is error
+  1235: remove a source in the web console or with `server remove`, which
+  asks first; `RESET REPLICA` too.
 - **The port reaches the source over the TLS capture uses.** Its
   connection to a server's MySQL follows that server's `ssl_mode` (and
   `ssl_ca`, `ssl_cert`, `ssl_key`), the same settings capture connects
@@ -3202,7 +3348,8 @@ What this is and is not:
   connection as before. Measured on MySQL 8.0: a `KILL QUERY` that arrives
   just after the statement ended does nothing to the connection's next one.
 - `SHOW WARNINGS` after a forwarded statement is MySQL's; after a statement
-  the copy served it is the copy's.
+  the copy served it is the copy's. The warning count on a forwarded answer
+  is MySQL's too.
 - A server with no source DSN (the capture process's own command-line
   source, a server registered without one), or whose copy is unavailable,
   keeps the copy-only behaviour and says so once per connection in the
@@ -4299,7 +4446,7 @@ one environment file serves both processes.
 |---|---|---|---|
 | `--listen` | `BINTRAIL_ROUTER_LISTEN` | `127.0.0.1:3309` | Where the MySQL port listens |
 | `--metrics-addr` | `BINTRAIL_ROUTER_METRICS_ADDR` | none | Where `/metrics` and `/status` are served |
-| `--console-url` | `BINTRAIL_ROUTER_CONSOLE_URL` | none (`http://bintrail:8090` in the Docker stack) | The web interface's address. Given it, the web console's login may log in to the port, over TLS, to run replication statements, also while the port is off. See "The web console's login on the port" above |
+| `--console-url` | `BINTRAIL_ROUTER_CONSOLE_URL` | none (`http://bintrail:8090` in the Docker stack, `http://127.0.0.1:8090` in a Linux installation's settings file; an upgrade adds it to one made before 0.163.1) | The web interface's address. Given it, the web console's login may log in to the port, over TLS, to run replication statements, also while the port is off. See "The web console's login on the port" above |
 | `--token` | `BINTRAIL_CONSOLE_TOKEN` | none | The access token, one more password for the port. It does not open the port |
 | `--servers-file` | `BINTRAIL_CONSOLE_SERVERS` | `~/.config/bintrail/console-servers.yaml` | The servers file the web interface manages. Read, never written |
 | `--route-read-only` | `BINTRAIL_CONSOLE_ROUTE_READ_ONLY` | on | Refuse every statement that is not a read. `--route-read-only=false` or `BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0` forwards writes |
@@ -4337,7 +4484,9 @@ that asks for it. With no certificate of yours, it serves the one DBTrail made
 for it: the capture service makes it once, keeps it beside the port's settings
 (`console-mysql-port-cert.pem` and its key, both readable by the service's
 account only), and the router serves it, so it stays the same across
-restarts. The router's startup lines, `bintrail-console port status` and the
+restarts. A router that starts before the capture service has made it (a new
+installation) serves one made up at start until then, and DBTrail's from the
+moment it is there, without a restart; its log says when. The router's startup lines, `bintrail-console port status` and the
 **Connect a SQL client** panel give its SHA-256 fingerprint.
 
 **Have your client check it.** A client that does not check the certificate is

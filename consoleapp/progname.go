@@ -35,6 +35,16 @@ const progNameEnv = "DBTRAIL_PROG"
 
 var progNameShape = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
+// progHereEnv is set by that same dbtrail command when it runs from its own
+// folder, to ./ and its file name: the guide types ./dbtrail there, and a
+// command handed back with the folder's whole path reads as if it were
+// somewhere else. It is a variable of its own, sent beside progNameEnv, so an
+// image older than it, which ignores it, still names the path.
+const progHereEnv = "DBTRAIL_PROG_HERE"
+
+// progHereShape is ./ and a plain word: nothing a shell would split or expand.
+var progHereShape = regexp.MustCompile(`^\./[a-z][a-z0-9-]{0,30}$`)
+
 // progPathShape is an absolute path: no control characters, quotes,
 // backslashes, dollar signs or backticks, which a shell would read as
 // something else, and a last element of its own.
@@ -44,11 +54,14 @@ var progPathShape = regexp.MustCompile("^/[^\\x00-\\x1f\\x7f'\"\\\\$`]{0,1000}[^
 // with a backslash so the path prints as one word that can be pasted.
 var shellWordUnsafe = regexp.MustCompile(`[^A-Za-z0-9_./+:@%,=-]`)
 
-// programName is the name in progNameEnv when it is a plain word or an
-// absolute path (printed as one shell word), else the base name of the
-// command line's first word. A test binary, or an empty command line, is
-// the canonical name.
+// programName is the name in progHereEnv when it is ./ and a plain word, else
+// the one in progNameEnv when it is a plain word or an absolute path (printed
+// as one shell word), else the base name of the command line's first word. A
+// test binary, or an empty command line, is the canonical name.
 func programName(args []string) string {
+	if here := os.Getenv(progHereEnv); progHereShape.MatchString(here) {
+		return here
+	}
 	name := os.Getenv(progNameEnv)
 	if progNameShape.MatchString(name) {
 		return name

@@ -25,6 +25,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/installid"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/pgstreamrun"
+	"github.com/dbtrail/dbtrail/internal/readableschemas"
 	"github.com/dbtrail/dbtrail/internal/rotation"
 	"github.com/dbtrail/dbtrail/internal/status"
 	"github.com/dbtrail/dbtrail/internal/streamdeps"
@@ -352,7 +353,7 @@ func (j *monitorJob) snapshot() console.MonitorStatus {
 	if j.state == "running" {
 		if idle := time.Since(j.lastProgress); !j.lastProgress.IsZero() && idle > monitorStalledAfter {
 			st.State = "stalled"
-			st.LastError = fmt.Sprintf("no progress for %s: no events indexed and no checkpoint saved; the stream is connected but not advancing", idle.Round(time.Second))
+			st.LastError = fmt.Sprintf("no progress for %s: no events indexed and no checkpoint saved; the stream is connected but not advancing", spanWords(idle))
 		} else if j.lostPosition != "" {
 			st.State = "lost_position"
 			st.LastError = j.lostPosition
@@ -412,6 +413,32 @@ func (m *monitorSupervisor) DoctorUnsaved(ctx context.Context, e console.ServerE
 	return m.doctor(ctx, e, doctor.ForUnsavedServer())
 }
 
+// readableSchemasTimeout bounds asking a source which databases its capture
+// user can read: one query per database it sees.
+const readableSchemasTimeout = 30 * time.Second
+
+// ReadableSchemas asks e's source, as its capture user, which databases that
+// user can read (console.ReadableSchemasFinder): a server added with no
+// databases named records and copies those.
+func (m *monitorSupervisor) ReadableSchemas(ctx context.Context, e console.ServerEntry) (readableschemas.Result, error) {
+	db, err := connectSourceAsked(e.SourceDSN, e.SourceSSL())
+	if err != nil {
+		return readableschemas.Result{}, errors.New(config.ScrubDSNText(err.Error(), e.SourceDSN))
+	}
+	defer db.Close()
+	// Find's probes run four at a time; an account allowed fewer
+	// connections makes it go on one at a time.
+	db.SetMaxOpenConns(readableschemas.ProbeConns)
+	db.SetMaxIdleConns(readableschemas.ProbeConns)
+	ctx, cancel := context.WithTimeout(ctx, readableSchemasTimeout)
+	defer cancel()
+	res, err := readableschemas.Find(ctx, db)
+	if err != nil {
+		return readableschemas.Result{}, errors.New(config.ScrubDSNText(err.Error(), e.SourceDSN))
+	}
+	return res, nil
+}
+
 func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, opts ...doctor.BuildOption) (*console.DoctorReport, error) {
 	if e.SourceDSN == "" {
 		return nil, errors.New("entry has no source configured")
@@ -436,6 +463,7 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 			// the same host on the same port (the DSN's, never empty: a
 			// PostgreSQL DSN with none is 5432).
 			LoopbackRetry: m.loopbackRetry,
+			Typed:         true,
 		}
 		if r = pgstreamrun.BuildPGReport(ctx, cfg); r.Failed > 0 &&
 			!slices.ContainsFunc(r.Checks, func(c doctor.CheckResult) bool {
@@ -445,6 +473,10 @@ func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, o
 		}
 	default:
 		opts = append(opts, doctor.ForConsole(), doctor.WithLoopbackRetry(m.loopbackRetry), doctor.WithSourceSSL(e.SourceSSL()))
+		if upConsoleBaselineTrigger {
+			// This daemon takes the first copy (dbtrail snapshot run).
+			opts = append(opts, doctor.WithFullReadLock(fullReadLockOf(m.registry)))
+		}
 		w := m.rotationWindow(ctx, e.DSN)
 		opts = append(opts, doctor.WithRotationWindow(w.Note, w.Guard.Blocked, w.Guard.Oldest))
 		r = doctor.Build(ctx, e.SourceDSN, e.DSN, e.Schemas, w.Retain, opts...)
@@ -1131,7 +1163,7 @@ func (m *monitorSupervisor) run(ctx context.Context, job *monitorJob, e console.
 			slog.Error("monitored stream crash-looped past the give-up threshold; not retrying",
 				"server", e.Name, "entry", e.ID, "looping_for", looping.Round(time.Minute), "error", scrubbed)
 			job.fail(fmt.Sprintf("%s (gave up after %s of crash-looping; fix the issue, then press Start to retry)",
-				scrubbed, looping.Round(time.Minute)), monitorErrorCode(err), false)
+				scrubbed, spanWords(looping.Round(time.Minute))), monitorErrorCode(err), false)
 			return
 		}
 		slog.Warn("monitored stream failed; retrying with backoff",

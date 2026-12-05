@@ -839,6 +839,13 @@ var docs = map[string]Doc{
 		Example: "30s",
 		ReadBy:  "pg-router",
 	},
+	"BINTRAIL_PG_ROUTER_MEMORY_WAIT": {
+		Group:   "pgrouter",
+		Text:    "How long a report in the PostgreSQL router waits, when another runs on the copy, for the machine to have memory available for both, up to 1m, written with a unit. Past it, its own PostgreSQL answers it (copy_no_memory in /status); one that cannot go there runs on the copy. off or 0: a report starts whatever memory the machine has.",
+		Default: "5s",
+		Example: "off",
+		ReadBy:  "pg-router",
+	},
 	"BINTRAIL_PG_ROUTER_STATUS_ADDR": {
 		Group:   "pgrouter",
 		Text:    "Address (host:port) where the PostgreSQL router serves /status (JSON saying, per server, which side answered each statement and why) and /metrics (Prometheus). It asks for no password. The web interface reads it through console-pg-router-url.",
@@ -912,7 +919,7 @@ var docs = map[string]Doc{
 	"BINTRAIL_SQL_TAIL_MAX_KEYS": {
 		Group:   "sqlports",
 		Text:    "In fresh mode, the most changed rows (distinct keys) kept in memory per table for the copy, before the table falls back to reading the snapshot until the next refresh. A whole number above 0; a bad value prints a warning and the default is used.",
-		Default: "500000 per table for a MySQL or MariaDB server; 2000000 for a PostgreSQL server whose tails have a memory bound (sql-tail-max-bytes)",
+		Default: "500000 per table for a MySQL or MariaDB server. For a PostgreSQL server whose tails have a memory bound (sql-tail-max-bytes): that bound divided by 176 bytes, the least one key counts, never below 2000000 and never above 8000000 (about 6100000 for a bound of 1 GiB). Below 8000000 the memory bound is what stops a table; 8000000 keeps the write of a table's whole tail, which fresh reads wait for, to about 42 seconds (6000000 keys took 31.6 seconds)",
 		Example: "1000000",
 		ReadBy:  "router, pg-router",
 	},

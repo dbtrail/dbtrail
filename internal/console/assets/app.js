@@ -16465,11 +16465,11 @@ function pgForwardSaid(cur) {
   const how = " To change it, edit the server (Servers, Edit).";
   if (!cur || cur.flavor !== "postgres" || !cur.has_source) return "What it does not answer goes to your PostgreSQL, read-only. A server the port cannot forward for is not served: a client that connects gets an error that says why.";
   const name = cur.name || "this server";
-  if (cur.hidden) return "For " + name + ", nothing is sent to your PostgreSQL: this server hides tables or columns, which your PostgreSQL would not hide, so the copy answers alone.";
-  if (cur.has_route) return "For " + name + ", every other statement, and a transaction block (BEGIN to COMMIT or ROLLBACK), runs on your PostgreSQL as its forwarding user, " + cur.route_user + ", read-only." + how;
+  const hides = "For " + name + ", nothing is sent to your PostgreSQL: this server hides tables or columns, which your PostgreSQL would not hide, so the copy answers alone.";
+  if (cur.has_route) return cur.hidden ? hides : "For " + name + ", every other statement, and a transaction block (BEGIN to COMMIT or ROLLBACK), runs on your PostgreSQL as its forwarding user, " + cur.route_user + ", read-only." + how;
   if (cur.route_unreadable || (cur.route_is_capture && !cur.forward_with_capture_account)) return "The PostgreSQL port does not serve " + name + ": its saved forwarding user is one the port refuses. Edit the server (Servers, Edit) and tick the box about the source user, or remove that user and set another.";
   if (cur.forward_with_capture_account && cur.capture_account_refused) return "The PostgreSQL port does not serve " + name + ": " + String(cur.capture_account_refused).replace(/\.+$/, "") + ".";
-  if (cur.forward_with_capture_account) return "For " + name + ", a SELECT the copy does not answer runs on your PostgreSQL, read-only and as the source user (" + cur.source_user + "), when every table it reads is a table of the copy; anything else is refused and not sent." + how;
+  if (cur.forward_with_capture_account) return cur.hidden ? hides : "For " + name + ", a SELECT the copy does not answer runs on your PostgreSQL, read-only and as the source user (" + cur.source_user + "), when every table it reads is a table of the copy; anything else is refused and not sent." + how;
   return "The PostgreSQL port does not serve " + name + ": a client that connects gets an error that says why. Tick the box about the source user, or set a separate forwarding user." + how;
 }
 
@@ -16644,7 +16644,7 @@ function sqlClientPanel(servers, fb, reveal, live, rt, split) {
         "The user can be anything, except that a server's application login opens that server alone, and the monitor login opens none. The password is what opens the port."),
       reveal ? null : el("p", { class: "form-hint", text: "Password: the one shown when it was created" +
         (fb.password_created_at ? ", " + utcLabel(fb.password_created_at) : "") + ". It cannot be shown again." }),
-      el("p", { class: "form-hint", text: "This password reads the copy of every server in the sidebar. It is not an account on your PostgreSQL: DBTrail made it, and it opens only this port. A statement that is not a read is refused. Nothing is sent to your PostgreSQL for a server until its form (Servers, Edit) lets the port forward: the copy answers every statement." }),
+      el("p", { class: "form-hint", text: "This password reads the copy of every server in the sidebar. It is not an account on your PostgreSQL: DBTrail made it, and it opens only this port. A statement that is not a read is refused. Until a server's form (Servers, Edit) lets the port forward, the port does not serve that server: a client that connects gets an error that says why." }),
       el("p", { class: "form-hint", text: "5433 is the port the PostgreSQL router listens on unless it was started with another (BINTRAIL_PG_ROUTER_LISTEN). It answers on this machine only unless that setting says otherwise; for another machine, open a tunnel to it. Keep sslmode=require in the line: the login never sends the password, and the port does not refuse a client that asks for no encryption." })));
     return done("card");
   }
@@ -18313,7 +18313,7 @@ const PG_FORWARD_ASK = "Let the PostgreSQL port send to this PostgreSQL, read-on
 const PG_FORWARD_HINT = "Ticked: the port sends that SELECT to this PostgreSQL as the source user, read-only, and only when every table it reads is in the copy. No second user to create. Unticked, with no separate forwarding user, the PostgreSQL port does not serve this server.";
 // For a server that hides tables or columns: its port sends nothing to the
 // source, whatever the box holds, so the hint does not say it sends.
-const PG_FORWARD_HINT_HIDES = "This server hides tables or columns, so the port sends nothing to this PostgreSQL, ticked or not: the copy answers alone.";
+const PG_FORWARD_HINT_HIDES = "This server hides tables or columns, so the port sends nothing to this PostgreSQL, and the copy answers alone. Unticked, with no separate forwarding user, the port does not serve this server.";
 
 // captureWas remembers, per form, the answer its server had when the form
 // opened (false for a new server): the answer is sent only when the box
@@ -18605,7 +18605,8 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
 function refreshGrants(form) {
   const f = form.elements;
   const managed = !!(f.cx_managed && f.cx_managed.checked);
-  // The Connect screen has no Schemas field: it captures every schema.
+  // The Connect screen has no Schemas field: it records the schemas the user
+  // can read (every one with the global grant this block shows).
   const b = grantBlocks(f.source_user.value, f.source_password.value, !!savedSourcePasswords.get(form), managed, !!form.dataset.connect, f.schemas ? f.schemas.value : "");
   // The Connect screen shows one block, for the flavor step 1 found or chose.
   if (form.dataset.connect) $all("pre[data-grant]", form).forEach((p) => p.setAttribute("data-grant", f.flavor.value === "mariadb" ? "mariadb" : "mysql"));
@@ -19822,6 +19823,28 @@ function mysqlLineUser(name) {
 // connectNotice is the answer to a check that got past every light: capture
 // started (with what to look at when there is time), or it did not start.
 // The findings on top in plain words, every check one click away.
+// readableSchemasLines says, for a server added with no schemas named, which
+// databases DBTrail records: the ones its user can read, saved as its list
+// (schemas_readable), and that one created later is recorded only once it is
+// named. Nothing when the answer has no list: the user reads every database.
+// At most 20 names, then a count: a source can hold thousands.
+function readableSchemasLines(res) {
+  const upTo = (names, quote) => {
+    const shown = names.slice(0, 20).map((n) => quote ? JSON.stringify(n) : n).join(", ");
+    return names.length > 20 ? shown + ", and " + (names.length - 20) + " more" : shown;
+  };
+  const listed = Array.isArray(res && res.schemas_readable) ? res.schemas_readable : [];
+  if (!listed.length) return [];
+  const out = ["DBTrail records only the databases this user can read: " + upTo(listed, false) + ". " +
+    "A database created later is not recorded until you add it to Schemas on the server's page."];
+  const unlisted = Array.isArray(res.schemas_unlisted) ? res.schemas_unlisted : [];
+  if (unlisted.length) {
+    out.push("Not recorded, though the user can read them: " + upTo(unlisted, true) +
+      " (a comma, or a space at an end of a name, cannot be in a list of databases).");
+  }
+  return out;
+}
+
 function connectNotice(res) {
   const checks = (res.doctor && res.doctor.checks) || [];
   const count = (k, one, many) => k + " " + (k === 1 ? one : many);
@@ -19832,14 +19855,14 @@ function connectNotice(res) {
     const warns = warningChecks(checks);
     if (!warns.length) {
       return { tone: "ok", title: "Capture started", summary: "Capture started",
-        lines: ["Capture started for " + res.name + ". Changes appear within a minute."],
+        lines: ["Capture started for " + res.name + ". Changes appear within a minute."].concat(readableSchemasLines(res)),
         content: [newServerPortBlock(res), opt, all].filter(Boolean), button: "OK" };
     }
     // Named like the clean start: a table left out is the common warning
     // (#3369), and the person must still read that capture started.
     return { tone: "warn", title: "Capture started", summary: "Capture started, with " + count(warns.length, "warning", "warnings"),
-      lines: ["Capture started for " + res.name + ". Changes appear within a minute.",
-        warns.length === 1 ? "Check this when you can:" : "Check these when you can:"],
+      lines: ["Capture started for " + res.name + ". Changes appear within a minute."].concat(readableSchemasLines(res),
+        [warns.length === 1 ? "Check this when you can:" : "Check these when you can:"]),
       content: [newServerPortBlock(res), connectFindings(warns), opt, all].filter(Boolean), button: "OK" };
   }
   if (res.error) {

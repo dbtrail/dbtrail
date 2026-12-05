@@ -328,7 +328,7 @@ func TestSnapshotLocation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Logf("output:\n%s", out.String())
-		if !strings.Contains(out.String(), "Its schedule now sends a snapshot to S3 every 1d, not at each update. Change it on the Snapshots page.\n") {
+		if !strings.Contains(out.String(), "Its schedule now sends a snapshot to S3 every day, not at each update. Change it on the Snapshots page.\n") {
 			t.Errorf("output does not say the interval the daemon started:\n%s", out.String())
 		}
 	})

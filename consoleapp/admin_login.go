@@ -57,12 +57,20 @@ type adminLogin struct {
 	srv  *console.Server
 	base string // the console's address, no trailing slash
 	hc   *http.Client
+	// slow is hc without its short timeout, for a START whose startup checks
+	// can take longer; the statement's context bounds it.
+	slow *http.Client
 	auth *shim.AdminAuth
 	now  func() time.Time
 
 	mu       sync.Mutex
 	failures map[string][]time.Time // client address → failed logins in the window
 	warned   string                 // the last username problem logged
+	// channels holds a lock per channel for START and STOP (channelLock).
+	channels map[string]*sync.Mutex
+	// readLoss reads whether a source has an unacknowledged loss of events
+	// on record (srv.ReplicaUnacknowledgedLoss; tests replace it).
+	readLoss func(ctx context.Context, id string) (console.ReplicaLoss, error)
 }
 
 // adminSession is what an admin connection keeps: the console session its
@@ -94,11 +102,20 @@ func checkConsoleURL(name, raw string) (string, error) {
 }
 
 func newAdminLogin(srv *console.Server, base string) *adminLogin {
+	return newAdminLoginOver(srv, base, nil)
+}
+
+// newAdminLoginOver is newAdminLogin with the requests to the web interface
+// sent over rt (nil: http.DefaultTransport), with the Host the router says
+// (consoleTransport).
+func newAdminLoginOver(srv *console.Server, base string, rt http.RoundTripper) *adminLogin {
+	transport := consoleTransport(base, rt)
 	a := &adminLogin{
 		srv:  srv,
 		base: base,
 		hc: &http.Client{
-			Timeout: adminLoginTimeout,
+			Timeout:   adminLoginTimeout,
+			Transport: transport,
 			// The console never redirects its API; a redirect followed would
 			// send the login somewhere else.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -106,6 +123,8 @@ func newAdminLogin(srv *console.Server, base string) *adminLogin {
 		now:      time.Now,
 		failures: map[string][]time.Time{},
 	}
+	a.slow = &http.Client{Transport: transport, CheckRedirect: a.hc.CheckRedirect}
+	a.readLoss = srv.ReplicaUnacknowledgedLoss
 	a.auth = &shim.AdminAuth{IsAdmin: a.isAdmin, Verify: a.verify, Release: func(t any) {
 		if s, ok := t.(*adminSession); ok {
 			a.logout(s)
@@ -267,9 +286,21 @@ func (a *adminLogin) verify(remote net.Addr, user, password string) (any, error)
 		failed = true
 		return nil, gomysql.NewError(gomysql.ER_ACCESS_DENIED_ERROR,
 			"too many failed logins with the web console's login; try again in "+retryAfter(resp)+"s")
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case resp.StatusCode == http.StatusUnauthorized:
 		failed = true
 		slog.Warn("router: a login with the web console's username on the MySQL port failed", "user", user, "remote", host)
+		return nil, denied
+	case resp.StatusCode == http.StatusForbidden:
+		// Not a wrong password: the web interface refused the request before
+		// any password was checked (a Host it does not accept, or no password
+		// login set up). To the client it is a wrong password all the same:
+		// the same 1045 word for word, counted against its address the same
+		// way, since any other answer or limit would tell the console's
+		// username apart from the names that go down the decoy's path. The
+		// log says what happened.
+		failed = true
+		slog.Warn("router: the web console refused to check a login on the MySQL port, before looking at its password: the client got error 1045 as for a wrong password, and the password may be right; fix what the web interface says",
+			"console", a.base, "status", resp.StatusCode, "said", apiErrorText(resp), "remote", host)
 		return nil, denied
 	default:
 		slog.Warn("router: the web console refused a login on the MySQL port", "console", a.base, "status", resp.StatusCode, "remote", host)

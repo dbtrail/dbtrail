@@ -105,7 +105,7 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.Int("max-connections", defaultRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with error 1040 (Too many connections), as a MySQL server at its max_connections does. Env BINTRAIL_ROUTER_MAX_CONNECTIONS.", maxRouterMaxConns))
 	f.Int("sql-port-max-rows", console.DefaultSQLPortMaxRows, "Most rows one statement returns; a result with more is refused with error 1104, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
 	f.Bool("statement-table", false, "Keep a table of every statement shape each side answered, with how many times, how long and how many failed (values blanked, table and column names kept), and publish it on --metrics-addr /status, which asks for no password: whoever reaches that address then reads the names of the tables and columns your clients query. The web interface shows it only to sessions with no data profile. Env BINTRAIL_ROUTER_STATEMENT_TABLE.")
-	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port serves the certificate DBTrail made for it (beside the port's settings, the same across restarts; bintrail-console port cert prints it for clients to check), or, with none made, one made up at start that no client can verify. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
+	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port serves the certificate DBTrail made for it (beside the port's settings, the same across restarts; bintrail-console port cert prints it for clients to check), or, until the capture service has made it (a new installation), one made up at start that no client can verify, and DBTrail's from the moment it is made, without a restart. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
 	f.String("tls-key", "", "Private key file (PEM, not encrypted) of --tls-cert. Requires --tls-cert. Env BINTRAIL_ROUTER_TLS_KEY.")
 	f.Bool("route-read-only", true, "On unless set to false (--route-read-only=false, BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0). Refuse every statement that is not a read, and never send it to the source. It reads the statement's text, so it cannot see a stored function that writes: the forwarding account's grants are the guard for that. Env BINTRAIL_CONSOLE_ROUTE_READ_ONLY.")
 	f.Float64("route-cost-threshold", def.CostThreshold, "A SELECT whose plan query_cost is at least this goes to the copy (a point lookup costs about 1; a full scan over 200k rows about 20000). 0 disables the cost rule. Env BINTRAIL_CONSOLE_ROUTE_COST_THRESHOLD.")
@@ -138,9 +138,15 @@ type routerSettings struct {
 	ReadOnly bool
 	// StatementTable keeps and publishes the per-statement table (#2360).
 	StatementTable bool
+	// WorkerSpillRoom is sqlsandbox.Config.SpillRoom. The MySQL router leaves
+	// it 0; the PostgreSQL router, which shares this start-up, sets it.
+	WorkerSpillRoom int64
 	// TLS is the certificate the port offers (#2636), nil when none is set:
 	// the port then offers one made up at start.
 	TLS *shim.PortTLS
+	// pendingCert is set when TLS waits for the certificate DBTrail makes for
+	// the port (routerUseMadeCert); its wait runs with the router.
+	pendingCert *pendingPortCert
 }
 
 // routerSettingsFrom resolves the router's flags with the environment, a
@@ -321,6 +327,7 @@ func routerFlashbackConfig(st routerSettings) flashbackConfig {
 		RouteStatus:         true,
 		FailedBindFailsPing: true,
 		TLS:                 st.TLS,
+		PendingCert:         st.pendingCert,
 		MaxConns:            st.MaxConns,
 	}
 }
@@ -368,6 +375,7 @@ func newRouterConsole(st routerSettings, pool console.SQLPool) (*console.Server,
 		FlashbackFollowsSwitch: true,
 		SQLLimits:              sqlsandbox.Limits{MemoryLimit: st.SQLMemory, Threads: pool.Threads},
 		SQLPoolCoresNote:       pool.CoresNote,
+		SQLWorkerSpillRoom:     st.WorkerSpillRoom,
 		SQLMaxInFlight:         pool.Workers,
 		SQLPoolFastWorkers:     pool.Workers,
 		SQLPoolFreshWorkers:    pool.FreshWorkers,
@@ -855,6 +863,8 @@ type routerStartup struct {
 	// start; Now is when its dates are checked (zero: the time of the call).
 	TLS *shim.PortTLS
 	Now time.Time
+	// TLSPending: TLS waits for the certificate DBTrail makes for the port.
+	TLSPending bool
 }
 
 // routerStartupLines says, at startup, where the port will be, which files
@@ -916,7 +926,11 @@ func routerStartupLines(u routerStartup) string {
 			fmt.Fprintf(&b, "Router: the statement table is ON. http://%s/status lists each statement shape your clients sent, which names tables and columns (values are blanked), and that address asks for no password. The web interface shows it only to sessions with no data profile.\n", u.MetricsAddr)
 		}
 	}
-	b.WriteString(routerTLSLine(u.TLS, u.Now))
+	if u.TLSPending {
+		b.WriteString("Router: TLS: a client that asks for encryption gets a certificate made up at start, which it cannot verify, until the capture service has made the port's own (" + u.TLS.CertFile + "); from then on it gets that one, without a restart. A client that asks for no encryption is answered in clear text.\n")
+	} else {
+		b.WriteString(routerTLSLine(u.TLS, u.Now))
+	}
 	for _, line := range u.Ignored {
 		b.WriteString("Router: " + line + ".\n")
 	}
@@ -1142,7 +1156,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		Listen: st.Listen, Pool: pool, MemoryLimit: memoryLimit, MemoryFrom: memoryFrom, MemoryErr: savedErr, Cfg: cfg,
 		ServersFile: st.ServersFile, ServersExists: statErr == nil, Servers: srv.ServerCount(),
 		PortFile: routerPortFile(st), Token: st.Token != "", MaxWait: st.MaxWait, Ignored: routerIgnoredEnv(), InContainer: inContainer(),
-		StatementTable: st.StatementTable, MetricsAddr: st.MetricsAddr, TLS: st.TLS,
+		StatementTable: st.StatementTable, MetricsAddr: st.MetricsAddr, TLS: st.TLS, TLSPending: st.pendingCert != nil,
 	}))
 	if p := st.TLS.ValidityProblem(time.Now()); p != "" {
 		// In the log as well: the startup lines are plain text on stderr.
@@ -1167,8 +1181,16 @@ func routerUseMadeCert(st *routerSettings) string {
 	if st.TLS == nil {
 		certPath, keyPath := console.PortCertPaths(filepath.Dir(st.ServersFile))
 		if _, err := os.Stat(certPath); err != nil {
-			return "MySQL port TLS: a certificate made up at start, which no client can check, so a password sent over it (the web console's login) could be read by whoever sits in the middle. " +
-				"Start the capture service from this version, which makes one for good, or give the router one (--tls-cert, --tls-key).\n"
+			// Not made yet: the capture service makes it as it starts, and
+			// may start after the router (a new installation).
+			p, t, perr := newPendingPortCert(certPath, keyPath)
+			if perr != nil {
+				slog.Warn("router: could not make up a certificate to serve until DBTrail's is made; go-mysql's own is served, until a restart", "error", perr)
+				return "MySQL port TLS: a certificate made up at start, which no client can check, so a password sent over it (the web console's login) could be read by whoever sits in the middle.\n"
+			}
+			st.TLS, st.pendingCert = t, p
+			return "MySQL port TLS: the certificate DBTrail makes for this port (" + certPath + ") is not there yet. Until the capture service makes it, the port serves one made up at start, which no client can check, so a password sent over it (the web console's login) could be read by whoever sits in the middle; " +
+				"the router serves DBTrail's as soon as it is there, without a restart, and says so in its log. To serve your own instead, give the router one (--tls-cert, --tls-key).\n"
 		}
 		t, err := shim.LoadPortTLS(certPath, keyPath)
 		if err != nil {

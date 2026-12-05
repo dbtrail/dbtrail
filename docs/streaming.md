@@ -127,6 +127,12 @@ The snapshot records the mode it used. `BINTRAIL_CONSOLE_BASELINE_LOCK_MODE`
 choice, for every server. `bintrail dump` does not choose: pass
 `--lock-mode lock-all` there.
 
+On a source that is on Amazon RDS or Aurora, adding a server (`server add`, the
+Connect screen) checks `LOCK TABLES` on the schemas to record and fails
+without it, with the `GRANT` to run; on a server already added it warns. It
+tells such a source by its host name or, behind an IP or a CNAME, by the
+server's own paths.
+
 If you grant neither, capture still runs and the baseline is refused, with a
 message naming the exact `GRANT` to run. Until it is granted there is no copy
 to query, to update or to rebuild a table from. It never quietly falls
@@ -145,7 +151,7 @@ GRANT SELECT ON `shop`.* TO 'dbtrail'@'%';      -- repeat per monitored schema
 -- GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';
 ```
 
-The web interface writes this block for you: type the schemas in **Schemas** on the server's form and the SQL it shows grants `SELECT` on those, one line each. A server with **Schemas** left blank captures every schema, so it needs the global grant of the first block.
+The web interface writes this block for you: type the schemas in **Schemas** on the server's form and the SQL it shows grants `SELECT` on those, one line each. A MySQL or MariaDB added with **Schemas** left blank records the schemas its user can read: every one with the global grant of the first block, or, with a scoped grant like this one, the schemas it covers when the server is added, saved as its list (a schema created later is recorded once you name it). Revoking `SELECT` on `mysql.*` from a global grant keeps every schema: DBTrail never records the system schemas.
 
 In a `GRANT`, `_` and `%` in a schema name match any character, so `` `shop_eu` `` also covers a schema named `shopXeu`.
 

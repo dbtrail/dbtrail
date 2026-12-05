@@ -27,6 +27,52 @@ if [ ! -e "$options" ] && [ ! -L "$options" ]; then
     install -m 0644 /usr/share/bintrail-console/dbtrail.cnf "$options"
 fi
 
+# The web interface's address for the router (#3507): with it, the web
+# console's login may log in to the MySQL port to run replication statements.
+# A new settings file has the line; one from before 0.163.1 does not, so it is
+# added here, to a file where nothing names it. A line the operator wrote,
+# emptied (which turns it off) or commented out, in any case, or the option
+# file setting it, is their choice and is left alone. The router sends the
+# console's password to that address, so it is added only while the web
+# interface is where the line says (127.0.0.1:8090, plain http); elsewhere one
+# line says what to set. Appended, so the file keeps its owner and mode. The
+# router's restart below, done only when it runs, is the one that reads it.
+# The two paths change only for the tests.
+console_url_line='BINTRAIL_ROUTER_CONSOLE_URL=http://127.0.0.1:8090'
+url_settings=${BINTRAIL_PKG_SETTINGS:-$settings}
+url_options=${BINTRAIL_PKG_OPTIONS:-$options}
+# env_value NAME FILE: the value the last line that sets NAME gives it.
+env_value() {
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$2" | tail -n 1 | sed 's/[[:space:]]*$//' | tr -d "\"'"
+}
+if [ -f "$url_settings" ] \
+    && ! grep -Eiq '^[[:space:]]*([#;][#;[:space:]]*)?(export[[:space:]]+)?BINTRAIL_ROUTER_CONSOLE_URL[[:space:]]*=' "$url_settings" \
+    && ! { [ -f "$url_options" ] && grep -Eiq '^[[:space:]]*(loose[-_])?router[-_]console[-_]url[[:space:]]*=' "$url_options"; }; then
+    at_default=yes
+    case "$(env_value BINTRAIL_CONSOLE_LISTEN "$url_settings")" in
+        ''|127.0.0.1:8090|localhost:8090|0.0.0.0:8090|:8090) ;;
+        *) at_default=no ;;
+    esac
+    if [ -n "$(env_value BINTRAIL_CONSOLE_TLS_CERT "$url_settings")" ]; then
+        at_default=no
+    fi
+    if [ -f "$url_options" ] && grep -Eiq '^[[:space:]]*(loose[-_])?console[-_](listen|tls[-_]cert)[[:space:]]*=' "$url_options"; then
+        at_default=no
+    fi
+    lead=''
+    if [ -s "$url_settings" ] && [ -n "$(tail -c 1 "$url_settings")" ]; then
+        lead='
+'
+    fi
+    if [ "$at_default" = no ]; then
+        echo "BINTRAIL_ROUTER_CONSOLE_URL was not added to $url_settings: the web interface is not at http://127.0.0.1:8090 here. To let the web console's login run replication statements on the MySQL port (3309), set it to the web interface's address, then run: sudo systemctl restart bintrail-router"
+    elif printf '%s%s\n' "$lead" "$console_url_line" 2>/dev/null >> "$url_settings"; then
+        echo "Added $console_url_line to $url_settings: the web console's login may run replication statements on the MySQL port (3309)."
+    else
+        echo "WARNING: could not add $console_url_line to $url_settings. Add it by hand, then run: sudo systemctl restart bintrail-router"
+    fi
+fi
+
 # No systemd running (a container build, a chroot): nothing to tell.
 [ -d /run/systemd/system ] || exit 0
 
@@ -77,8 +123,9 @@ elif [ ! -e "$marker" ]; then
         router_check=yes
         touch "$marker" 2>/dev/null || true
         echo "The MySQL port (3309) is answered by the bintrail-router service,"
-        echo "started now. It accepts no connection until the port is on: adding"
-        echo "the first server turns it on (sudo dbtrail server add ...)."
+        echo "started now. Until the port is on (adding the first server turns it"
+        echo "on: sudo dbtrail server add ...), it takes only the web console's"
+        echo "login, over TLS, for replication statements."
     else
         echo "WARNING: the bintrail-router service could not be enabled."
         echo "Nothing answers on the MySQL port (3309) until it runs:"

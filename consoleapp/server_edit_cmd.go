@@ -91,7 +91,7 @@ func init() {
 	f.StringVarP(&srvEdit.User, "user", "u", "", "The user DBTrail logs in as")
 	f.BoolVarP(&srvEdit.AskPassword, "password", "p", false, "Ask for that user's new password (it is never taken on the command line)")
 	f.BoolVar(&srvEdit.PasswordStdin, "password-stdin", false, "Read that user's new password from the first line of stdin")
-	f.StringVar(&srvEdit.Schemas, "schemas", "", `Comma-separated schemas to record; "" records every user schema`)
+	f.StringVar(&srvEdit.Schemas, "schemas", "", `Comma-separated schemas to record; "" saves no list: every schema is recorded`)
 	f.StringVar(&srvEdit.ArchiveS3, "archive-s3", "", `Where the hours that leave the index are kept, as s3://bucket/prefix/; "" stops keeping them`)
 	f.StringVar(&srvEdit.S3Endpoint, "s3-endpoint", "", `Endpoint of an S3-compatible store for this server's buckets; "" is AWS`)
 	f.StringVar(&srvEdit.S3Region, "s3-region", "", "Region of this server's buckets")
@@ -260,6 +260,9 @@ func editBody(f editFlags, named func(string) bool, ask asker, stdin io.Reader, 
 }
 
 func runServerEdit(ctx context.Context, c *ctlClient, name string, f editFlags, named func(string) bool, ask asker, stdin io.Reader, out io.Writer) error {
+	if p := placeholderLeft(f.Schemas); named("schemas") && p != "" {
+		return fmt.Errorf("--schemas still holds %s: put the names in its place (%s shows the list saved now). Nothing was changed", p, listSchemasCommand)
+	}
 	s, err := serverByName(ctx, c, name)
 	if err != nil {
 		return err
@@ -512,7 +515,7 @@ func runSnapshotLocation(ctx context.Context, c *ctlClient, name string, f locFl
 	}
 	fmt.Fprintln(out, saved.text(s.Name))
 	if saved.ScheduleUploadSet != "" {
-		fmt.Fprintf(out, "Its schedule now sends a snapshot to S3 every %s, not at each update. Change it on the %s page.\n", saved.ScheduleUploadSet, console.PageSnapshots)
+		fmt.Fprintf(out, "Its schedule now sends a snapshot to S3 every %s, not at each update. Change it on the %s page.\n", everyWords(saved.ScheduleUploadSet), console.PageSnapshots)
 	}
 	if v, ok := body[locKeyS3Retain].(string); ok {
 		if v == "" {

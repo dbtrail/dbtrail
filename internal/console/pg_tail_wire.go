@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 )
 
 // pgTailsOn says this process gives PostgreSQL servers tails (#2756). Off
@@ -168,7 +170,29 @@ func (q *SQLOnCopy) LastRunAge() CopyRunAge {
 // the keys bound has no fresh mode until its next snapshot; one refused for
 // the memory bound tries again when idle tails can make its room
 // (pgTailRoomRetry).
+//
+// It is the least the count is: pgTailBudgetFor raises it to what the memory
+// bound would hold were every key the smallest a tail counts one
+// (reconstruct.PGTailKeyBytesFloor, a deleted key), up to pgTailCeilingKeys,
+// so below that ceiling a table is not held to the count while its tail is
+// within the memory bound. A DELETE of a
+// million rows twice on that source passed 2,000,000 keys with the memory
+// bound not reached, and the table read its copy as of its snapshot for 16
+// minutes.
 const pgTailDefaultMaxKeys = 2_000_000
+
+// pgTailCeilingKeys is the most that raise goes to, however large the memory
+// bound. A tail is written as a whole file under the keeper's lock, and the
+// fresh reads of every table of the server wait for it: a whole file of
+// 6,000,000 keys took 31.6 seconds to write. Unbounded, a host of 64 GB
+// would allow about 25,000,000 keys, and more than two minutes of that wait.
+const pgTailCeilingKeys = 8_000_000
+
+// pgTailKeysFor is the count of keys a PostgreSQL table's tail may hold when
+// it is not set, under a memory bound of bytes (above 0).
+func pgTailKeysFor(bytes int64) int {
+	return int(min(max(pgTailDefaultMaxKeys, bytes/reconstruct.PGTailKeyBytesFloor), pgTailCeilingKeys))
+}
 
 // pgTailRoomIdle is how long no statement asked for a PostgreSQL table's
 // tail before another table's may take its room in the bytes budget
@@ -199,9 +223,9 @@ var pgTailBudgetFromEnv = sync.OnceValue(func() tailBudget {
 })
 
 // pgTailBudgetFor is tailBudgetFor with PostgreSQL's default for the keys:
-// pgTailDefaultMaxKeys when the setting is not set (or cannot be read) and
-// the memory is bounded, the common default when it is not, since the count
-// is then the only bound there is.
+// pgTailKeysFor the memory bound when the setting is not set (or cannot be
+// read) and the memory is bounded, the common default when it is not, since
+// the count is then the only bound there is.
 func pgTailBudgetFor(keysRaw, bytesRaw string, host uint64) (tailBudget, []string) {
 	b, warnings := tailBudgetFor(keysRaw, bytesRaw, host)
 	if n, err := strconv.Atoi(strings.TrimSpace(keysRaw)); err == nil && n > 0 {
@@ -210,8 +234,8 @@ func pgTailBudgetFor(keysRaw, bytesRaw string, host uint64) (tailBudget, []strin
 	if b.Bytes <= 0 {
 		return b, warnings
 	}
-	b.Keys = pgTailDefaultMaxKeys
-	was, is := fmt.Sprintf("the default of %d keys per table stands", tailDefaultMaxKeys), fmt.Sprintf("the default of %d keys per table stands", pgTailDefaultMaxKeys)
+	b.Keys = pgTailKeysFor(b.Bytes)
+	was, is := fmt.Sprintf("the default of %d keys per table stands", tailDefaultMaxKeys), fmt.Sprintf("the default of %d keys per table stands", b.Keys)
 	for i := range warnings {
 		warnings[i] = strings.ReplaceAll(warnings[i], was, is)
 	}

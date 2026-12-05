@@ -553,21 +553,78 @@ func TestReplicaChannels(t *testing.T) {
 	}
 }
 
-// stubMonitor is a console.MonitorController that only reports states.
+// stubMonitor is a console.MonitorController that reports states, and whose
+// Start and Stop set them (counted), with the checks report given.
 type stubMonitor struct {
-	mu     sync.Mutex
-	states map[string]console.MonitorStatus
+	mu      sync.Mutex
+	states  map[string]console.MonitorStatus
+	report  *console.DoctorReport // nil: every check passes
+	starts  map[string]int
+	stops   map[string]int
+	startIn time.Duration // how long Start takes
+	// losses is each source's unacknowledged loss of events, as its index
+	// would say it; lossErr, when set, is every such read's error.
+	losses  map[string]console.ReplicaLoss
+	lossErr error
+	stopErr error         // what Stop answers, after it stopped
+	stopIn  time.Duration // how long Stop takes
+}
+
+// loss stands in for the read of a source's index STOP makes first.
+func (m *stubMonitor) loss(_ context.Context, id string) (console.ReplicaLoss, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lossErr != nil {
+		return console.ReplicaLoss{}, m.lossErr
+	}
+	return m.losses[id], nil
 }
 
 func (m *stubMonitor) DeriveIndexDSN(string) (string, error) { return "", errors.New("stub") }
 func (m *stubMonitor) Doctor(context.Context, console.ServerEntry) (*console.DoctorReport, error) {
-	return nil, errors.New("stub")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.report != nil {
+		return m.report, nil
+	}
+	return &console.DoctorReport{Passed: 1, Checks: []console.DoctorCheck{{Name: "ok", Status: "pass"}}}, nil
 }
-func (m *stubMonitor) DoctorUnsaved(context.Context, console.ServerEntry) (*console.DoctorReport, error) {
-	return nil, errors.New("stub")
+func (m *stubMonitor) DoctorUnsaved(ctx context.Context, e console.ServerEntry) (*console.DoctorReport, error) {
+	return m.Doctor(ctx, e)
 }
-func (m *stubMonitor) Start(context.Context, console.ServerEntry) error { return errors.New("stub") }
-func (m *stubMonitor) Stop(context.Context, string) error               { return errors.New("stub") }
+func (m *stubMonitor) Start(_ context.Context, e console.ServerEntry) error {
+	time.Sleep(m.startIn)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.starts == nil {
+		m.starts = map[string]int{}
+	}
+	if m.states == nil {
+		m.states = map[string]console.MonitorStatus{}
+	}
+	m.starts[e.ID]++
+	m.states[e.ID] = console.MonitorStatus{State: "running"}
+	return nil
+}
+func (m *stubMonitor) Stop(_ context.Context, id string) error {
+	time.Sleep(m.stopIn)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stops == nil {
+		m.stops = map[string]int{}
+	}
+	if m.states == nil {
+		m.states = map[string]console.MonitorStatus{}
+	}
+	m.stops[id]++
+	// As the supervisor: a job to stop is stopped and its loss of events
+	// acknowledged; with none ("stopped") nothing is acknowledged.
+	if st, ok := m.states[id]; ok && st.State != "stopped" {
+		delete(m.losses, id)
+	}
+	m.states[id] = console.MonitorStatus{State: "stopped"}
+	return m.stopErr
+}
 func (m *stubMonitor) DiscardNew(context.Context, console.ServerEntry) error {
 	return errors.New("stub")
 }
@@ -580,10 +637,32 @@ func (m *stubMonitor) Status(id string) console.MonitorStatus {
 	return console.MonitorStatus{State: "stopped"}
 }
 
+func (m *stubMonitor) set(id string, st console.MonitorStatus) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.states == nil {
+		m.states = map[string]console.MonitorStatus{}
+	}
+	m.states[id] = st
+}
+
+func (m *stubMonitor) counts(id string) (starts, stops int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.starts[id], m.stops[id]
+}
+
 // replicaConsole is a real web interface with a password login and the
 // servers given, its capture states from mon; and the port, the router's
 // way, with the console's login on it. It returns the port's address.
 func replicaConsole(t *testing.T, password string, entries []console.ServerEntry, mon *stubMonitor, lazy bool) (string, *console.Registry, []console.ServerEntry) {
+	t.Helper()
+	return replicaConsoleCtrl(t, password, entries, mon, lazy, func(a *adminLogin) { a.readLoss = mon.loss })
+}
+
+// replicaConsoleCtrl is replicaConsole with any capture control, and a hook
+// to change the port's console login before it serves.
+func replicaConsoleCtrl(t *testing.T, password string, entries []console.ServerEntry, ctrl console.MonitorController, lazy bool, hook func(*adminLogin)) (string, *console.Registry, []console.ServerEntry) {
 	t.Helper()
 	dir := t.TempDir()
 	authPath := dir + "/console-auth.yaml"
@@ -602,7 +681,7 @@ func replicaConsole(t *testing.T, password string, entries []console.ServerEntry
 		}
 		added = append(added, a)
 	}
-	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Registry: reg, AuthPath: authPath, MonitorCtrl: mon, LazyIndex: lazy})
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Registry: reg, AuthPath: authPath, MonitorCtrl: ctrl, LazyIndex: lazy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +695,11 @@ func replicaConsole(t *testing.T, password string, entries []console.ServerEntry
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := flashbackConfig{Admin: newAdminLogin(srv, "http://"+hl.Addr().String())}
+	admin := newAdminLogin(srv, "http://"+hl.Addr().String())
+	if hook != nil {
+		hook(admin)
+	}
+	cfg := flashbackConfig{Admin: admin}
 	done := make(chan error, 1)
 	go func() { done <- serveFlashback(ctx, srv, ln, cfg) }()
 	t.Cleanup(func() { cancel(); <-done })
@@ -646,9 +729,7 @@ func TestReplicaStatusEndToEnd(t *testing.T) {
 		{Name: "Billing", DSN: "root:secret-idx@tcp(127.0.0.1:1)/idx_billing", SourceDSN: "dbtrail:Src-pass@tcp(db2:3306)/", Flavor: console.FlavorMariaDB},
 		{Name: "viewonly", DSN: "root:secret-idx@tcp(127.0.0.1:1)/idx_view"},
 	}, mon, true)
-	mon.mu.Lock()
-	mon.states[added[0].ID] = console.MonitorStatus{State: "failed", Retrying: true, LastError: "the source refused the connection"}
-	mon.mu.Unlock()
+	mon.set(added[0].ID, console.MonitorStatus{State: "failed", Retrying: true, LastError: "the source refused the connection"})
 	db := openAdmin(t, addr, pw)
 
 	rows, err := db.Query("SHOW REPLICA STATUS")
@@ -717,8 +798,8 @@ func TestReplicaStatusEndToEnd(t *testing.T) {
 	if err := db.QueryRow("SHOW WARNINGS").Scan(&level, &code, &msg); err != nil || code != 3074 {
 		t.Errorf("SHOW WARNINGS after it: %v %d %q", err, code, msg)
 	}
-	if _, err := db.Exec("START REPLICA"); !errors.As(err, &me) || me.Number != 1235 {
-		t.Errorf("START REPLICA: %v, want 1235 (not yet)", err)
+	if _, err := db.Exec("RESET REPLICA"); !errors.As(err, &me) || me.Number != 1235 {
+		t.Errorf("RESET REPLICA: %v, want 1235 (not yet)", err)
 	}
 	for q, n := range map[string]int{"SHOW SLAVE STATUS FOR CHANNEL 'SHOP'": 60, "SHOW SLAVE 'billing' STATUS": 54, "SHOW ALL SLAVES STATUS": 62} {
 		rows, err := db.Query(q)

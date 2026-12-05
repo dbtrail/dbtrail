@@ -243,7 +243,7 @@ func init() {
 	f.BoolVar(&srvAdd.PasswordStdin, "password-stdin", false, "Read the password from the first line of stdin (for scripts)")
 	f.StringVar(&srvAdd.DefaultsFile, "defaults-file", "", "Read host, port, user and password from this option file (the format of ~/.my.cnf): [client], then [dbtrail]. - reads it from stdin")
 	f.StringVar(&srvAdd.Name, "name", "", "What to call the server (default: made from its address). SQL clients give it to DBTrail's port: psql as the database, mysql as the user")
-	f.StringVar(&srvAdd.Schemas, "schemas", "", "Comma-separated schemas to record (default: every user schema)")
+	f.StringVar(&srvAdd.Schemas, "schemas", "", "Comma-separated schemas to record (default: the ones the user can read; every one with SELECT on *.*)")
 	f.StringVar(&srvAdd.Flavor, "flavor", "", "mysql, mariadb or postgres (default: asked of the server; a PostgreSQL has to be named)")
 	f.StringVarP(&srvAdd.Database, "database", "d", "", "PostgreSQL: the database to record")
 	f.StringVar(&srvAdd.Publication, "publication", "", "PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it")
@@ -439,14 +439,15 @@ func runServerForwardUser(ctx context.Context, c *ctlClient, name string, f fwdF
 	if password == "" {
 		return errors.New("the password is empty")
 	}
-	if err := setForwardUser(ctx, c, s, user, password); err != nil {
+	notTried, err := setForwardUser(ctx, c, s, user, password)
+	if err != nil {
 		return err
 	}
 	if s.Flavor == console.FlavorPostgres {
 		fmt.Fprintln(out, pgForwardsAsLine(s.Name, user))
 		return nil
 	}
-	fmt.Fprintf(out, "%q forwards as %s. Engine Routing uses it once it is on:  bintrail-console port routing on\n", s.Name, user)
+	fmt.Fprintf(out, "%s Engine Routing uses it once it is on:  bintrail-console port routing on\n", forwardsAsLine(s.Name, user, notTried))
 	return nil
 }
 
@@ -462,24 +463,35 @@ func sourceWord(s ctlServer) string {
 // setForwardUser saves user as server s's forwarding account and checks
 // that DBTrail says so. The capture user is refused before anything is sent:
 // the port never forwards as it, and saving it would leave an account that
-// does nothing. Shared by `server forward-user` and `server add`.
-func setForwardUser(ctx context.Context, c *ctlClient, s ctlServer, user, password string) error {
+// does nothing. The daemon tries the login of a MySQL or MariaDB account
+// before it saves it, and refuses one that fails; notTried is why it could
+// not try. Shared by `server forward-user` and `server add`.
+func setForwardUser(ctx context.Context, c *ctlClient, s ctlServer, user, password string) (notTried string, err error) {
 	if s.SourceUser != "" && user == s.SourceUser {
-		return fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
+		return "", fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
 	}
 	var saved ctlServer
 	if err := c.do(ctx, http.MethodPut, "/api/servers/"+s.ID+"/route", map[string]string{"user": user, "password": password}, &saved); err != nil {
-		return err
+		return "", err
 	}
 	if !saved.HasRoute || saved.RouteUser != user {
-		return fmt.Errorf("DBTrail took the request and %q does not forward as %s. See `bintrail-console server list`", s.Name, user)
+		return "", fmt.Errorf("DBTrail took the request and %q does not forward as %s. See `bintrail-console server list`", s.Name, user)
 	}
 	// Saved, and of no use: the daemon knows the capture user better than
 	// this command does (a name the list did not carry).
 	if saved.RouteIsCapture {
-		return fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
+		return "", fmt.Errorf("%s is the user DBTrail reads %q with, and the port never forwards as that one: it can read far more than an application should. Create another user on your %s, with the application's grants, and set that one", user, s.Name, sourceWord(s))
 	}
-	return nil
+	return saved.RouteNotTried, nil
+}
+
+// forwardsAsLine says a MySQL or MariaDB server forwards as user, or, when
+// the login could not be tried, that it is set and not known to work.
+func forwardsAsLine(name, user, notTried string) string {
+	if notTried != "" {
+		return fmt.Sprintf("%q is set to forward as %s. Its login was not tried: %s.", name, user, notTried)
+	}
+	return fmt.Sprintf("%q forwards as %s.", name, user)
 }
 
 // addForwardUser sets the forwarding account of a server `server add` just
@@ -522,10 +534,11 @@ func addForwardUser(ctx context.Context, c *ctlClient, in addInput, res ctlCheck
 	if s.SourceUser == "" {
 		s.SourceUser = in.User
 	}
-	if err := setForwardUser(ctx, c, s, user, password); err != nil {
+	notTried, err := setForwardUser(ctx, c, s, user, password)
+	if err != nil {
 		return fmt.Errorf("%w: %v\nSet it once that is fixed:  bintrail-console server forward-user %s -u %s -p", errAddedNoForward, err, mysqlLineUser(res.Name), user)
 	}
-	fmt.Fprintf(out, "%q forwards as %s.\n\n", res.Name, user)
+	fmt.Fprintf(out, "%s\n\n", forwardsAsLine(res.Name, user, notTried))
 	return nil
 }
 
@@ -873,6 +886,10 @@ type ctlCheckResponse struct {
 	// Server is the server as it was saved; its id is where the forwarding
 	// account goes.
 	Server *ctlServer `json:"server"`
+	// SchemasReadable: no databases were named, and these, the ones the
+	// user can read, are what is recorded (console.connectCheckResponse).
+	SchemasReadable []string `json:"schemas_readable"`
+	SchemasUnlisted []string `json:"schemas_unlisted"`
 }
 
 // ctlNewServerPort is the port as the answer to an added server gives it:
@@ -898,6 +915,9 @@ type ctlServer struct {
 	// RouteIsCapture: the saved forwarding account is the one DBTrail
 	// captures with, which the port refuses to forward as.
 	RouteIsCapture bool `json:"route_is_capture,omitempty"`
+	// RouteNotTried: in the answer to saving a forwarding user, why its login
+	// was not tried; empty when it was, and worked.
+	RouteNotTried string `json:"route_not_tried,omitempty"`
 	// ForwardWithCaptureAccount is the saved answer about forwarding with
 	// the capture account (#3054).
 	ForwardWithCaptureAccount bool `json:"forward_with_capture_account,omitempty"`
@@ -1063,6 +1083,10 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	switch {
 	case res.OK:
 		fmt.Fprintf(out, "\nAdded %q. DBTrail is recording its changes.\n", res.Name)
+		if len(res.SchemasReadable) > 0 {
+			fmt.Fprintln(out, readableSchemasLine(res.Name, in.User,
+				editSchemasCommand("bintrail-console server edit", res.Name, res.SchemasReadable), res.SchemasReadable, res.SchemasUnlisted))
+		}
 		// The port's password exists in this answer only: printed before the
 		// forwarding user (MySQL) or the capture account (PostgreSQL) is
 		// asked about or set, so neither a Ctrl-C at the question nor a
@@ -1217,7 +1241,7 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 // its own setting says otherwise, and this command cannot see that setting:
 // the line says so. The database a client names is the server's name. No
 // Engine Routing. noForwardYet: no forwarding user was named and none is
-// about to be asked for (#3020), so until one is set the copy answers alone.
+// about to be asked for (#3020), so until one is set the port does not serve it.
 // saved says whether the password reads back here: port connect then comes
 // first and the psql line is for other machines, as in printNewServerPort.
 func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noForwardYet bool, saved portSaved) {
@@ -1261,7 +1285,7 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 			fmt.Fprintf(out, "\nThe password could not be read back for port connect: %v\n", saved.err)
 		}
 		// A second PostgreSQL server: the port was on already, and this
-		// server still starts with the copy answering alone.
+		// server is not served yet.
 		if noForwardYet {
 			fmt.Fprintf(out, "\n%s\n", pgNoForwardYetLine(name))
 		}

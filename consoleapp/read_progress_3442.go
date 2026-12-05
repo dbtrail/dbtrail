@@ -65,10 +65,24 @@ var testHookReadProgressWrite func(*console.ReadProgress)
 // progressPaceAfter: a pace measured over less than this says nothing.
 const progressPaceAfter = 30 * time.Second
 
-// firstSnapshotRate is the pace `server add` assumes for its rough time,
-// in bytes per second: the 100 MB/s of #3442, in the binary units the sizes
-// are printed in.
-const firstSnapshotRate = 100 << 20
+// firstSnapshotRate and firstSnapshotSlowRate are the two ends of the time
+// `server add` gives for the first snapshot, in bytes per second, in the
+// binary units the sizes are printed in. firstSnapshotRate is the 100 MB/s of
+// #3442, the fast end. firstSnapshotSlowRate is the slowest full read
+// measured on AWS for the 0.162.0 recording: 503 MiB of MySQL in 34 s, about
+// 14.8 MiB/s, rounded to 15. The PostgreSQL read of the same recording, 638
+// MiB in 16.6 s, ran at about 38 MiB/s, inside the range. A single time at
+// 100 MiB/s promised several times too little.
+const (
+	firstSnapshotRate     = 100 << 20
+	firstSnapshotSlowRate = 15 << 20
+)
+
+// shortReadBelow is the size under which `server add` gives no time for the
+// first snapshot and calls it a short read: what takes under a minute even at
+// firstSnapshotSlowRate (900 MiB). Measured at the slow end, so no size
+// called short is one the range above it would put at several minutes.
+const shortReadBelow = 60 * firstSnapshotSlowRate
 
 // readTracker measures one full read while it runs. It is created by run()
 // before the read starts and stopped before the read's end is recorded.
@@ -298,14 +312,14 @@ func progressLine(p progressSample) string {
 		if pace, ok := paceOf(p.bytesDone, p.elapsed); ok {
 			line += " (about " + humanSize(int64(pace)) + "/min)"
 			if p.bytes > 0 && p.bytesDone < p.bytes {
-				line += ", " + aboutDuration(minutesAt(p.bytes-p.bytesDone, pace)) + " left for this part"
+				line += ", " + timeLeft(minutesAt(p.bytes-p.bytesDone, pace), " left for this part")
 			}
 		}
 		return line + "; the copy is written from them next"
 	case console.ReadStepWrite:
 		line := "the tables are read; writing the copy: " + tablesOf(p.tablesDone, p.tables, "written")
 		if pace, ok := paceOf(p.bytesDone, p.elapsed); ok && counted(p.bytesDone, p.bytesDone+p.bytesLeft) {
-			line += ", " + aboutDuration(minutesAt(p.bytesLeft, pace)) + " left"
+			line += ", " + timeLeft(minutesAt(p.bytesLeft, pace), " left")
 		}
 		return line
 	case console.ReadStepCopy:
@@ -317,7 +331,7 @@ func progressLine(p progressSample) string {
 		if pace, ok := paceOf(p.bytesDone, p.elapsed); ok && counted(p.bytesDone, p.bytes) {
 			line += " (about " + humanSize(int64(pace)) + "/min)"
 			if p.bytesDone < p.bytes {
-				line += ", " + aboutDuration(minutesAt(p.bytes-p.bytesDone, pace)) + " left"
+				line += ", " + timeLeft(minutesAt(p.bytes-p.bytesDone, pace), " left")
 			}
 		}
 		return line
@@ -358,39 +372,63 @@ func minutesAt(left int64, perMinute float64) time.Duration {
 	return time.Duration(float64(left) / perMinute * float64(time.Minute))
 }
 
+// timeLeft is a time left in words, tail after it ("about 20 minutes left").
+// The last stretch says no time at all: under a minute it is "almost done",
+// "almost done with this part" for a part ("left for this part").
+func timeLeft(d time.Duration, tail string) string {
+	if d < time.Minute {
+		if strings.HasSuffix(tail, " for this part") {
+			return "almost done with this part"
+		}
+		return "almost done"
+	}
+	return aboutDuration(d) + tail
+}
+
 // aboutDuration is a duration in round words: minutes under an hour, hours
 // to the half under two days, days after.
 func aboutDuration(d time.Duration) string {
 	if d < time.Minute {
 		return "less than a minute"
 	}
-	if m := int(math.Round(d.Minutes())); m < 60 {
-		return "about " + plural(m, "minute")
-	}
-	if h := math.Round(d.Hours()*2) / 2; h < 48 {
-		if h == 1 {
-			return "about 1 hour"
-		}
-		return "about " + strconv.FormatFloat(h, 'f', -1, 64) + " hours"
-	}
-	return "about " + plural(int(math.Round(d.Hours()/24)), "day")
+	n, unit := roundDuration(d)
+	return "about " + countOf(n, unit)
 }
 
-// roughReadTime is aboutDuration for a time worked out from a size: under a
-// minute it says seconds, to the nearest 5, since the pace is assumed and the
-// size estimated. Not for a time left, whose error is a share of the whole
-// read and not of what is left.
-func roughReadTime(d time.Duration) string {
-	s := int(math.Round(d.Seconds()/5)) * 5
-	switch {
-	case s < 5:
-		return "a few seconds"
-	case s < 60:
-		return "about " + plural(s, "second")
-	case d < time.Minute: // rounded up to it
-		return "about 1 minute"
+// roundDuration is d rounded as aboutDuration says it, d a minute or more:
+// how many, and of which unit.
+func roundDuration(d time.Duration) (float64, string) {
+	if m := math.Round(d.Minutes()); m < 60 {
+		return m, "minute"
 	}
-	return aboutDuration(d)
+	if h := math.Round(d.Hours()*2) / 2; h < 48 {
+		return h, "hour"
+	}
+	return math.Round(d.Hours() / 24), "day"
+}
+
+// countOf is "1 hour", "1.5 hours", "34 minutes".
+func countOf(n float64, unit string) string {
+	if n != 1 {
+		unit += "s"
+	}
+	return strconv.FormatFloat(n, 'f', -1, 64) + " " + unit
+}
+
+// aboutRange is a range of durations in round words: "between about 5 and 34
+// minutes", "between about 31 minutes and 3.5 hours", or one time when both
+// ends round to the same words. An end under a minute counts as a minute:
+// no range starts in seconds.
+func aboutRange(lo, hi time.Duration) string {
+	nl, ul := roundDuration(max(lo, time.Minute))
+	nh, uh := roundDuration(max(hi, time.Minute))
+	switch {
+	case nl == nh && ul == uh:
+		return "about " + countOf(nh, uh)
+	case ul == uh:
+		return "between about " + strconv.FormatFloat(nl, 'f', -1, 64) + " and " + countOf(nh, uh)
+	}
+	return "between about " + countOf(nl, ul) + " and " + countOf(nh, uh)
 }
 
 // stillReadingLine is what `snapshot run` prints while it waits: the
@@ -450,10 +488,20 @@ func firstSnapshotEstimateLine(name string, est console.ReadEstimate) string {
 		return fmt.Sprintf("%s: %s. The source gave no size for them, so how long the first snapshot takes is not known.",
 			name, plural(est.Tables, "table"))
 	}
-	took := time.Duration(float64(est.Bytes) / firstSnapshotRate * float64(time.Second))
-	line := fmt.Sprintf("%s: %s, about %s by the sizes the source reports, an estimate. "+
-		"The first snapshot reads all of it once; at about 100 MiB/s that is %s, longer on a busy server.",
-		name, plural(est.Tables, "table"), humanSize(est.Bytes), roughReadTime(took))
+	line := fmt.Sprintf("%s: %s, about %s by the sizes the source reports, an estimate. ",
+		name, plural(est.Tables, "table"), humanSize(est.Bytes))
+	switch {
+	case est.Bytes >= shortReadBelow:
+		fast := time.Duration(float64(est.Bytes) / firstSnapshotRate * float64(time.Second))
+		slow := time.Duration(float64(est.Bytes) / firstSnapshotSlowRate * float64(time.Second))
+		line += fmt.Sprintf("The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes %s, longer on a busy server.",
+			aboutRange(fast, slow))
+	case est.Unsized > 0:
+		// A table with no size can be of any size: not called short.
+		line += "The first snapshot reads all of it once."
+	default:
+		line += "The first snapshot reads all of it once; at this size that is a short read, longer on a busy server."
+	}
 	if est.Unsized > 0 {
 		line += fmt.Sprintf(" The source gave no size for %d of them, so there is more.", est.Unsized)
 	}
@@ -475,5 +523,5 @@ func printFirstSnapshotNext(ctx context.Context, c *ctlClient, res ctlCheckRespo
 			fmt.Fprintln(out, firstSnapshotEstimateLine(res.Name, *got.Estimate))
 		}
 	}
-	fmt.Fprintf(out, "Next, the first copy of its tables:  bintrail-console snapshot run %s\n", res.Name)
+	fmt.Fprintf(out, "Next, the first copy of its tables:  %sbintrail-console snapshot run %s\n", sudoPrefix(), res.Name)
 }
