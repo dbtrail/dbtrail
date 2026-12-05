@@ -54,7 +54,7 @@ func WithoutSameSchemaReferences(stmt, schema string) (string, bool) {
 				i += nl + 1
 			}
 		case c == '\'' || c == '"' || c == '`':
-			end, ok := skipQuoted(stmt, i)
+			end, ok := skipQuotedText(stmt, i)
 			if !ok {
 				return "", false
 			}
@@ -114,10 +114,10 @@ func WithoutSameSchemaReferences(stmt, schema string) (string, bool) {
 	return out.String(), true
 }
 
-// skipQuoted returns the offset just past the quoted text that starts at s[i]
+// skipQuotedText returns the offset just past the quoted text that starts at s[i]
 // (a string or a quoted name). A doubled quote stands for itself; inside a
 // string, a backslash escapes the next byte.
-func skipQuoted(s string, i int) (int, bool) {
+func skipQuotedText(s string, i int) (int, bool) {
 	q := s[i]
 	for j := i + 1; j < len(s); j++ {
 		switch {

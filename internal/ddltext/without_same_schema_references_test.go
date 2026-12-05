@@ -13,7 +13,6 @@ func TestWithoutSameSchemaReferences(t *testing.T) {
 	for _, tc := range []struct {
 		name, in, want string
 		ok             bool
-		schema         string // "" is shop
 	}{
 		{"table constraint", "CREATE TABLE newt (cid INT, FOREIGN KEY (cid) REFERENCES shop.customers(id))",
 			"CREATE TABLE newt (cid INT, FOREIGN KEY (cid) REFERENCES customers(id))", true},
@@ -24,7 +23,7 @@ func TestWithoutSameSchemaReferences(t *testing.T) {
 		{"inline column reference", "CREATE TABLE t (cid INT REFERENCES shop.c(id))", "CREATE TABLE t (cid INT REFERENCES c(id))", true},
 		{"two of them", "CREATE TABLE t (a INT, b INT, FOREIGN KEY (a) REFERENCES shop.x(id),\n FOREIGN KEY (b) REFERENCES `shop`.y(id))",
 			"CREATE TABLE t (a INT, b INT, FOREIGN KEY (a) REFERENCES x(id),\n FOREIGN KEY (b) REFERENCES y(id))", true},
-		{"a dot inside the quoted database", "CREATE TABLE t (c INT, FOREIGN KEY (c) REFERENCES `sh.op`.p(id))", "CREATE TABLE t (c INT, FOREIGN KEY (c) REFERENCES p(id))", true, "sh.op"},
+		{"a dot inside the quoted database", "CREATE TABLE t (c INT, FOREIGN KEY (c) REFERENCES `sh.op`.p(id))", "CREATE TABLE t (c INT, FOREIGN KEY (c) REFERENCES p(id))", true},
 		{"unqualified is kept", "CREATE TABLE t (c INT, FOREIGN KEY (c) REFERENCES p(id))", "CREATE TABLE t (c INT, FOREIGN KEY (c) REFERENCES p(id))", true},
 		{"no reference", "CREATE TABLE t (id INT)", "CREATE TABLE t (id INT)", true},
 		{"in a string it is no reference", "CREATE TABLE t (n VARCHAR(40) DEFAULT 'REFERENCES other.x(id)')",
@@ -44,9 +43,9 @@ func TestWithoutSameSchemaReferences(t *testing.T) {
 		{"unclosed comment", "CREATE TABLE t (c INT) /* REFERENCES", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			schema := tc.schema
-			if schema == "" {
-				schema = "shop"
+			schema := "shop"
+			if tc.name == "a dot inside the quoted database" {
+				schema = "sh.op"
 			}
 			got, ok := WithoutSameSchemaReferences(tc.in, schema)
 			if ok != tc.ok || got != tc.want {
