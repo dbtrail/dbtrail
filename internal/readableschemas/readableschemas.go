@@ -30,13 +30,15 @@ import (
 
 // Result is what an account can read on a source.
 type Result struct {
-	// All: the account holds SELECT on *.* itself (SHOW GRANTS says so, and
-	// a database nobody made answers as readable) and no partial revoke
-	// takes SELECT back anywhere: it reads every database, those made later
-	// included. Its server records every database, as a server added with
-	// no databases named always did. SELECT on *.* through a role, or by a
-	// pattern such as `%`, is not All: SHOW GRANTS does not show the one, and
-	// the other could be any pattern a probe name happens to match.
+	// All: SHOW GRANTS says the account holds SELECT on *.*, a database
+	// nobody made answers as readable, and no partial revoke takes SELECT
+	// back from a database that is recorded: it reads every database, those
+	// made later included. Its server records every database, as a server
+	// added with no databases named always did. On MySQL SHOW GRANTS shows
+	// the privileges of a role active on login, so SELECT on *.* through one
+	// is All (measured on 8.0 and 8.4); MariaDB's names only the role, so
+	// there it is a list (11.4). SELECT by a pattern such as `%` is never
+	// All: it could be any pattern a probe name happens to match.
 	All bool
 	// Schemas are the databases it can read, as information_schema.SCHEMATA
 	// spells them (never folded to lower case: capture compares the names

@@ -162,8 +162,10 @@ func findOn(t *testing.T, base string) {
 	if !maria && !got.All {
 		t.Errorf("SELECT on *.* through a default role: got %+v, want every database", got)
 	}
-	if maria && !got.All && !slices.Contains(got.Schemas, shop) {
-		t.Errorf("SELECT on *.* through a default role on MariaDB: got %+v", got)
+	// MariaDB's SHOW GRANTS names the role, not its SELECT on *.*: a list
+	// of every database there is now (measured on 11.4).
+	if maria && (got.All || !slices.Contains(got.Schemas, shop) || !slices.Contains(got.Schemas, otra)) {
+		t.Errorf("SELECT on *.* through a default role on MariaDB: got %+v, want a list of every database", got)
 	}
 
 	// A real table named like the probe, readable alone: its database is

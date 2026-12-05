@@ -257,18 +257,18 @@ func TestFindErrors(t *testing.T) {
 
 func TestRevokesSelect(t *testing.T) {
 	for line, want := range map[string]bool{
-		"REVOKE SELECT ON `otra`.* FROM `u`@`%`":         true,
-		"REVOKE INSERT, SELECT ON `otra`.* FROM `u`@`%`": true,
-		"REVOKE ALL PRIVILEGES ON `otra`.* FROM `u`@`%`": true,
-		"REVOKE INSERT ON `otra`.* FROM `u`@`%`":         false,
-		"REVOKE SELECT INTO ON `otra`.* FROM `u`@`%`":    false,
-		"GRANT SELECT ON *.* TO `u`@`%`":                 false,
-		"REVOKE `r`@`%` FROM `u`@`%`":                    false,
-		"REVOKE SELECT ON `mysql`.* FROM `u`@`%`":        false,
-		"REVOKE SELECT ON `SYS`.* FROM `u`@`%`":          false,
+		"REVOKE SELECT ON `otra`.* FROM `u`@`%`":                       true,
+		"REVOKE INSERT, SELECT ON `otra`.* FROM `u`@`%`":               true,
+		"REVOKE ALL PRIVILEGES ON `otra`.* FROM `u`@`%`":               true,
+		"REVOKE INSERT ON `otra`.* FROM `u`@`%`":                       false,
+		"REVOKE SELECT INTO ON `otra`.* FROM `u`@`%`":                  false,
+		"GRANT SELECT ON *.* TO `u`@`%`":                               false,
+		"REVOKE `r`@`%` FROM `u`@`%`":                                  false,
+		"REVOKE SELECT ON `mysql`.* FROM `u`@`%`":                      false,
+		"REVOKE SELECT ON `SYS`.* FROM `u`@`%`":                        false,
 		"REVOKE ALL PRIVILEGES ON `performance_schema`.* FROM `u`@`%`": false,
 		"REVOKE SELECT ON \"information_schema\".* FROM \"u\"@\"%\"":   false,
-		"REVOKE SELECT ON `mysqlx`.* FROM `u`@`%`":       true,
+		"REVOKE SELECT ON `mysqlx`.* FROM `u`@`%`":                     true,
 	} {
 		if got := revokesSelect(line); got != want {
 			t.Errorf("%s: %v, want %v", line, got, want)

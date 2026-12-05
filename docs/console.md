@@ -531,9 +531,12 @@ active on login, patterns such as `` `sh%` `` and partial revokes included).
 The Connect screen with **Schemas** left empty, the new-server form and
 `CHANGE REPLICATION SOURCE TO` on the MySQL port do the same. Two cases:
 
-- The user has `SELECT` on `*.*`, granted to it directly, and no partial
-  revoke takes `SELECT` back anywhere: every database is recorded, those
-  created later too, as before. The server is saved with no list.
+- The user has `SELECT` on `*.*` (granted to it, or on MySQL through a role
+  active on login), and no partial revoke takes `SELECT` back from a
+  database DBTrail records (`REVOKE SELECT ON mysql.*` is fine): every
+  database is recorded, those created later too, as before. The server is
+  saved with no list. On MariaDB, `SELECT` on `*.*` through a role gets a
+  list of every database there is.
 - Any other user: the databases it can read now are saved as the server's
   list, and `server add` prints it. A database created later, or granted
   later, is not recorded until you add it to the list:
