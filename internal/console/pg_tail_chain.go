@@ -134,6 +134,7 @@ func (k *tailKeeper) pgPruneKeepingChain(e *tailEntry, t views.BaselineTable, cu
 	e.segs = append([]string(nil), e.segs[gone:]...)
 	e.pgPruned = len(e.segs)
 	e.table, e.cut, e.from, e.fileCut, e.dirty = t, cut, &to, cut, false
+	e.pgFile = k.pgFileOf(t)
 	slog.Debug("Engine Routing: a table's tail was pruned to its newer snapshot with its files kept", "table", t.Schema+"."+t.Table,
 		"dropped", n, "keys", e.tail.Keys(), "files", len(e.segs), "files_retired", gone)
 	return true

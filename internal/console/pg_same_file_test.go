@@ -4,42 +4,87 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/dbtrail/dbtrail/internal/views"
 )
 
-// pgSameFile is the file identity pgSameFloorStands compares: one file under two
-// names is one, two files are two, and a name that is not a file is no file.
-func TestPGSameFile(t *testing.T) {
+// sameFileChainSource is a PostgreSQL-like source for pgSameFloorStands: it
+// says two files never descend from one read, so only the file rule can make
+// a tail stand.
+type sameFileChainSource struct{ tailSource }
+
+func (sameFileChainSource) KeepsChainOver(old, t views.BaselineTable) bool { return false }
+
+// sameFileOtherSource is any other source (MySQL's): no KeepsChainOver.
+type sameFileOtherSource struct{ tailSource }
+
+// A tail read over one file stands for a newer snapshot at the same floor
+// when that snapshot's file is the same file, by the identity recorded with
+// the tail, whatever became of the older snapshot's name; never for another
+// file, a missing one, a tail with no identity, or a source that is not
+// PostgreSQL's.
+func TestPGSameFloorStands_sameFile(t *testing.T) {
 	dir := t.TempDir()
-	a := filepath.Join(dir, "a.parquet")
-	if err := os.WriteFile(a, []byte("rows"), 0o644); err != nil {
+	write := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first := write("snap1/public/item.parquet", "rows")
+	linked := filepath.Join(dir, "snap2", "public", "item.parquet")
+	if err := os.MkdirAll(filepath.Dir(linked), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(dir, "snap2", "a.parquet")
-	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+	if err := os.Link(first, linked); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(a, link); err != nil {
-		t.Fatal(err)
+	copied := write("snap3/public/item.parquet", "rows")
+	pg := &tailKeeper{src: sameFileChainSource{}}
+	other := &tailKeeper{src: sameFileOtherSource{}}
+	table := func(p string) views.BaselineTable {
+		return views.BaselineTable{Schema: "public", Table: "item", Path: p}
 	}
-	copyOf := filepath.Join(dir, "copy.parquet")
-	if err := os.WriteFile(copyOf, []byte("rows"), 0o644); err != nil {
-		t.Fatal(err)
+	recorded := pg.pgFileOf(table(first))
+	if recorded == "" {
+		t.Fatal("no identity for a regular file")
 	}
+	if got := other.pgFileOf(table(first)); got != "" {
+		t.Fatalf("another source's tail recorded an identity: %q", got)
+	}
+	floor := tailFloor{}
 	for _, c := range []struct {
 		name string
-		a, b string
+		k    *tailKeeper
+		file string
+		to   string
 		want bool
 	}{
-		{"one file under two names", a, link, true},
-		{"the same name", a, a, true},
-		{"a copy with the same bytes", a, copyOf, false},
-		{"a name with no file", a, filepath.Join(dir, "missing"), false},
-		{"both missing", filepath.Join(dir, "x"), filepath.Join(dir, "x"), false},
-		{"empty", "", "", false},
-		{"a directory", dir, dir, false},
+		{"the same file under the newer snapshot's name", pg, recorded, linked, true},
+		{"the same name", pg, recorded, first, true},
+		{"a copy with the same bytes", pg, recorded, copied, false},
+		{"a newer name with no file", pg, recorded, filepath.Join(dir, "missing.parquet"), false},
+		{"no identity recorded, and the newer file missing", pg, "", filepath.Join(dir, "missing.parquet"), false},
+		{"no identity recorded", pg, "", linked, false},
+		{"not a PostgreSQL source", other, recorded, linked, false},
 	} {
-		if got := pgSameFile(c.a, c.b); got != c.want {
-			t.Errorf("%s: pgSameFile = %v, want %v", c.name, got, c.want)
+		e := &tailEntry{table: table(first), pgFile: c.file}
+		if got := c.k.pgSameFloorStands(e, table(c.to), floor); got != c.want {
+			t.Errorf("%s: pgSameFloorStands = %v, want %v", c.name, got, c.want)
 		}
+	}
+	// The older snapshot's name removed (its folder cleaned up): the file
+	// lives on through the newer link, and the recorded identity still says
+	// it is the same.
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	if !pg.pgSameFloorStands(&tailEntry{table: table(first), pgFile: recorded}, table(linked), floor) {
+		t.Error("the older name removed: the tail no longer stands for the same file")
 	}
 }

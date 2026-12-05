@@ -124,18 +124,42 @@ func TestIntegrationPGTail_sameFileCarriedKeepsItsTail(t *testing.T) {
 		}
 	})
 
-	// The file the tail was read over is gone (its snapshot folder removed):
-	// nothing says the new one is it, so the tail is built again, as before.
-	t.Run("the earlier file gone: built again", func(t *testing.T) {
+	// The older snapshot's folder cleaned up during a pause: the file lives on
+	// through the newer link, and the identity recorded with the tail still
+	// says it is that file. The tail stands.
+	t.Run("the older snapshot's name removed: the tail stands", func(t *testing.T) {
 		r, static := rig(t)
+		kept := r.entry3084(r.k, static)
 		at := r.at.Add(time.Minute)
 		carried := r.carried3084(static, at)
 		if err := os.Remove(static.Path); err != nil {
 			t.Fatal(err)
 		}
-		if ok, _ := firstLook(t, r, carried); ok {
-			t.Fatal("a tail stands for a file its own file can no longer be compared with")
+		ok, tail := firstLook(t, r, carried)
+		if !ok || tail != kept {
+			t.Fatalf("the older name removed: tail %v, the same one %v; want the tail to stand", ok, tail == kept)
+		}
+	})
+
+	// A copy of the same bytes in the newer folder is another file: nothing
+	// says it holds what the tail's file held, so it is built again, as before.
+	t.Run("a copy of the file does not stand", func(t *testing.T) {
+		r, static := rig(t)
+		at := r.at.Add(time.Minute)
+		path := filepath.Join(r.root, reconstruct.SnapshotDirName(at), "public", static.Table+".parquet")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(static.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		copied := views.BaselineTable{Schema: static.Schema, Table: static.Table, Path: path}
+		if ok, _ := firstLook(t, r, copied); ok {
+			t.Fatal("a tail read over one file stands for a copy of it")
 		}
 	})
 }
-
