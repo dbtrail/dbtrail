@@ -58,6 +58,14 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT x.* FROM t x ORDER BY 1`,
 		`SELECT id, code FROM t ORDER BY 5`,
 		`SELECT substr(code, 1, 2) FROM t ORDER BY substr`,
+		`SELECT code::text FROM t ORDER BY code`,
+		// A * over a subquery that holds the column, or a * of its own.
+		`SELECT * FROM (SELECT id, code FROM t) s ORDER BY 2`,
+		`SELECT * FROM (SELECT * FROM t) s ORDER BY 2`,
+		`SELECT * FROM (SELECT id, label FROM t) s, t x ORDER BY 2`,
+		// A * that brings none, and the column after it.
+		`SELECT p.*, x.code FROM p, t x ORDER BY 3`,
+		`SELECT 0 FROM t ORDER BY 0`,
 	} {
 		noSource, withSource := trimmedOrderScreens(t, q)
 		if !strings.Contains(noSource, "order of text") {
@@ -71,6 +79,8 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, code AS x FROM t ORDER BY id`,
 		`SELECT id, code FROM t ORDER BY 1`,
 		`SELECT id AS x, code FROM t ORDER BY x`,
+		`SELECT id x, code FROM t ORDER BY x`,
+		`SELECT count(*) n, code FROM t GROUP BY code ORDER BY n`,
 		`SELECT code, count(*) AS n FROM t GROUP BY code ORDER BY n`,
 		`SELECT code, count(*) FROM t GROUP BY code ORDER BY 2`,
 		`SELECT id, code AS x FROM t WHERE code = 'a' ORDER BY id`,
@@ -78,6 +88,13 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, code, row_number() OVER (ORDER BY id) AS n FROM t ORDER BY n`,
 		`SELECT id, code AS x FROM t ORDER BY id + 1`,
 		`SELECT name FROM p ORDER BY 1`,
+		// A * over one subquery whose list holds no such column, as
+		// TestIntegrationPGRouterCharStar answers on the copy.
+		`SELECT * FROM (SELECT id, label FROM t) s ORDER BY 2`,
+		`SELECT s.* FROM (SELECT id, label FROM t) AS s ORDER BY 2, 1`,
+		`SELECT p.*, x.label FROM p, t x ORDER BY 3`,
+		// A name of a subquery's column, sorted (Q09's decile).
+		`SELECT decile, count(*) AS n FROM (SELECT id AS decile, code FROM t) s GROUP BY decile ORDER BY decile`,
 		`SELECT * FROM p ORDER BY 2`,
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource != "" {
