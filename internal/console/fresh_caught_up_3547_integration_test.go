@@ -63,96 +63,161 @@ func checkSilent(t *testing.T, r *unchangedRig, q *SQLOnCopy, res sqlsandbox.Res
 	}
 }
 
-// Capture caught up, nothing captured: no warning, for a table keyed by an
-// integer and one keyed by text, routed and not, with capture in GTID mode
-// and in position mode. The same rig with no stamp gives the warning first.
+// Capture caught up, nothing captured: no warning. A table keyed by an
+// integer in GTID mode, routed and not, and one keyed by text in position
+// mode (the quickstart's), not routed. The same rig with no stamp gives the
+// warning first. Kept to these statements on purpose: each runs on a real
+// worker, and the package's CI shard runs close to its time limit; the
+// decision's other cases are TestIntegrationMySQLNothingMissingKeeps_3547.
 func TestIntegrationFreshCaughtUpNothingCapturedSilent_3547(t *testing.T) {
-	for _, mode := range []string{"gtid", "position"} {
-		for _, key := range []string{"int", "text"} {
-			t.Run(mode+" mode, "+key+" key", func(t *testing.T) {
-				r := newUnsaidRig(t)
-				r.s.sourceLogScope = fakeLogScope{ok: true}
-				if mode == "position" {
-					testutil.MustExec(t, r.db, "UPDATE stream_state SET mode = 'position', gtid_set = NULL WHERE id = 1")
-				}
-				tbl := r.table(nil)
-				if key == "text" {
-					tbl = textKeyTable(r)
-				}
-				stmt := "SELECT id, status FROM shop." + tbl.Table + " ORDER BY id"
-				for _, sc := range sessions3215 {
-					t.Run(sc.name, func(t *testing.T) {
-						q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
-						testutil.MustExec(t, r.db, "UPDATE stream_state SET caught_up_at = NULL WHERE id = 1")
-						forgetCaptureSample(r)
-						res, err := answerSettled(t, q, stmt, sc.sess)
-						checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
-						stampCaughtUp(r, 5*time.Second)
-						res, err = answerSettled(t, q, stmt, sc.sess)
-						checkSilent(t, r, q, res, err, "[[1 new]]")
-					})
-				}
-			})
-		}
+	cases := []struct {
+		mode, key string
+		sessions  int
+	}{
+		{"gtid", "int", len(sessions3215)},
+		{"position", "text", 1},
+	}
+	for _, c := range cases {
+		t.Run(c.mode+" mode, "+c.key+" key", func(t *testing.T) {
+			r := newUnsaidRig(t)
+			r.s.sourceLogScope = fakeLogScope{ok: true}
+			if c.mode == "position" {
+				testutil.MustExec(t, r.db, "UPDATE stream_state SET mode = 'position', gtid_set = NULL WHERE id = 1")
+			}
+			tbl := r.table(nil)
+			if c.key == "text" {
+				tbl = textKeyTable(r)
+			}
+			stmt := "SELECT id, status FROM shop." + tbl.Table + " ORDER BY id"
+			for _, sc := range sessions3215[len(sessions3215)-c.sessions:] {
+				t.Run(sc.name, func(t *testing.T) {
+					q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
+					testutil.MustExec(t, r.db, "UPDATE stream_state SET caught_up_at = NULL WHERE id = 1")
+					forgetCaptureSample(r)
+					res, err := answerSettled(t, q, stmt, sc.sess)
+					checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
+					stampCaughtUp(r, 5*time.Second)
+					res, err = answerSettled(t, q, stmt, sc.sess)
+					checkSilent(t, r, q, res, err, "[[1 new]]")
+				})
+			}
+		})
 	}
 }
 
-// Capture not known to be caught up, or something since the snapshot the
-// stamp does not cover: the warning stays, in the nothing-captured words.
+// The warning stays, in the nothing-captured words, on real statements
+// routed and not: with no stamp, and with a source that leaves a database out
+// of its binary log (binlog-do-db) under a fresh stamp. Every other case is
+// decided by mysqlNothingMissingWhy alone, TestIntegrationMySQLNothingMissingKeeps_3547.
 func TestIntegrationFreshNothingCapturedNotKnownSaid_3547(t *testing.T) {
+	r := newUnsaidRig(t)
+	tbl := r.table(nil)
+	stmt := "SELECT id, status FROM shop." + tbl.Table + " ORDER BY id"
 	cases := []struct {
 		name  string
-		setup func(r *unchangedRig, tbl views.BaselineTable)
+		setup func()
 	}{
-		{"no stamp", func(r *unchangedRig, _ views.BaselineTable) {
+		{"no stamp", func() {
+			r.s.sourceLogScope = fakeLogScope{ok: true}
 			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET caught_up_at = NULL WHERE id = 1")
 			forgetCaptureSample(r)
 		}},
-		{"stamp older than the window (capture cut or behind)", func(r *unchangedRig, _ views.BaselineTable) {
-			stampCaughtUp(r, 3*caughtUpWindow)
-		}},
-		{"stamp far ahead of the index's clock", func(r *unchangedRig, _ views.BaselineTable) {
-			stampCaughtUp(r, -3*caughtUpWindow)
-		}},
-		{"table outside what capture records", func(r *unchangedRig, tbl views.BaselineTable) {
-			r.s.tailCapturesHook = func(string) (func(string, string) bool, bool) {
-				return func(_, table string) bool { return table != tbl.Table }, true
-			}
-		}},
-		{"schema change since the snapshot", func(r *unchangedRig, tbl views.BaselineTable) {
-			testutil.MustExec(r.t, r.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query) VALUES (UTC_TIMESTAMP(), 'binlog.000008', 40, 'shop', ?, 'ALTER TABLE', ?)`,
-				tbl.Table, "ALTER TABLE "+tbl.Table+" ADD COLUMN note varchar(8)")
-		}},
-		{"source server changed since the snapshot", func(r *unchangedRig, _ views.BaselineTable) {
-			testutil.MustExec(r.t, r.db, `INSERT INTO bintrail_server_changes (bintrail_id, field_changed, old_value, new_value, detected_at) VALUES ('11111111-2222-3333-4444-555555555555', 'server_uuid', 'a', 'b', UTC_TIMESTAMP())`)
-		}},
-		{"capture lost events since the snapshot", func(r *unchangedRig, _ views.BaselineTable) {
-			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = UTC_TIMESTAMP() WHERE id = 1")
-		}},
-		{"index began after the snapshot", func(r *unchangedRig, _ views.BaselineTable) {
-			r.partitionFrom(time.Now().UTC().Add(-time.Hour))
-		}},
-		{"source leaves a database out of its binary log (binlog-do-db)", func(r *unchangedRig, _ views.BaselineTable) {
+		{"source leaves a database out of its binary log (binlog-do-db)", func() {
 			r.s.sourceLogScope = fakeLogScope{why: "the source writes only some databases to its binary log (binlog-do-db)"}
-		}},
-		{"source's binary log scope not read here", func(r *unchangedRig, _ views.BaselineTable) {
-			r.s.sourceLogScope = nil
+			stampCaughtUp(r, 5*time.Second)
 		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newUnsaidRig(t)
-			r.s.sourceLogScope = fakeLogScope{ok: true}
-			tbl := r.table(nil)
-			stampCaughtUp(r, 5*time.Second)
-			c.setup(r, tbl)
-			stmt := "SELECT id, status FROM shop." + tbl.Table + " ORDER BY id"
+			c.setup()
 			for _, sc := range sessions3215 {
 				t.Run(sc.name, func(t *testing.T) {
 					q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
 					res, err := answerSettled(t, q, stmt, sc.sess)
 					checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
 				})
+			}
+		})
+	}
+}
+
+// mysqlNothingMissingWhy keeps the warning for each thing the stamp does not
+// cover, on one rig: each case is applied, asked, and undone, and the rig is
+// asked again after it to show the undo left nothing missing.
+func TestIntegrationMySQLNothingMissingKeeps_3547(t *testing.T) {
+	r, k := newTailRig(t)
+	r.s.sourceLogScope = fakeLogScope{ok: true}
+	tbl := r.table(nil)
+	stampCaughtUp(r, 5*time.Second)
+	ctx := withTailsFor(context.Background(), bootServerID)
+	tables := []views.BaselineTable{tbl}
+	outside := newTailKeeper(newIndexTailSource(r.s, r.b).capturing(func(_, table string) bool { return table != tbl.Table }),
+		t.TempDir(), tailBudget{Keys: 1000}, time.Minute, time.Hour)
+	restamp := func() { stampCaughtUp(r, 5*time.Second) }
+	cases := []struct {
+		name   string
+		keeper *tailKeeper
+		apply  func() (undo func())
+		want   string
+	}{
+		{"no stamp", nil, func() func() {
+			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET caught_up_at = NULL WHERE id = 1")
+			forgetCaptureSample(r)
+			return restamp
+		}, "not known to be caught up"},
+		{"stamp older than the window (capture cut or behind)", nil, func() func() {
+			stampCaughtUp(r, 3*caughtUpWindow)
+			return restamp
+		}, "not known to be caught up"},
+		{"stamp far ahead of the index's clock", nil, func() func() {
+			stampCaughtUp(r, -3*caughtUpWindow)
+			return restamp
+		}, "not known to be caught up"},
+		{"table outside what capture records", outside, func() func() { return func() {} }, "outside what capture records"},
+		{"schema change since the snapshot", nil, func() func() {
+			testutil.MustExec(r.t, r.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query) VALUES (UTC_TIMESTAMP(), 'binlog.000008', 40, 'shop', ?, 'ALTER TABLE', ?)`,
+				tbl.Table, "ALTER TABLE "+tbl.Table+" ADD COLUMN note varchar(8)")
+			return func() { testutil.MustExec(r.t, r.db, "DELETE FROM schema_changes") }
+		}, "had a schema change"},
+		{"source server changed since the snapshot", nil, func() func() {
+			testutil.MustExec(r.t, r.db, `INSERT INTO bintrail_server_changes (bintrail_id, field_changed, old_value, new_value, detected_at) VALUES ('11111111-2222-3333-4444-555555555555', 'server_uuid', 'a', 'b', UTC_TIMESTAMP())`)
+			return func() { testutil.MustExec(r.t, r.db, "DELETE FROM bintrail_server_changes") }
+		}, "identity changed"},
+		{"capture lost events since the snapshot", nil, func() func() {
+			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = UTC_TIMESTAMP() WHERE id = 1")
+			return func() { testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = NULL WHERE id = 1") }
+		}, "lost events"},
+		{"index began after the snapshot", nil, func() func() {
+			r.partitionFrom(time.Now().UTC().Add(-time.Hour))
+			return func() { r.partitionFrom(r.stamp.Truncate(time.Hour).Add(-8 * time.Hour)) }
+		}, "no longer holds every change"},
+		{"source leaves a database out of its binary log (binlog-do-db)", nil, func() func() {
+			r.s.sourceLogScope = fakeLogScope{why: "the source writes only some databases to its binary log (binlog-do-db)"}
+			return func() { r.s.sourceLogScope = fakeLogScope{ok: true} }
+		}, "binlog-do-db"},
+		{"source's binary log scope not read here", nil, func() func() {
+			r.s.sourceLogScope = nil
+			return func() { r.s.sourceLogScope = fakeLogScope{ok: true} }
+		}, "not read here"},
+	}
+	if why := r.s.mysqlNothingMissingWhy(ctx, r.b, k, tables); why != "" {
+		t.Fatalf("before the cases: %q, want nothing missing", why)
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			keeper := k
+			if c.keeper != nil {
+				keeper = c.keeper
+			}
+			undo := c.apply()
+			why := r.s.mysqlNothingMissingWhy(ctx, r.b, keeper, tables)
+			undo()
+			t.Logf("%s", why)
+			if why == "" || !strings.Contains(why, c.want) {
+				t.Errorf("%q, want the warning kept, saying %q", why, c.want)
+			}
+			if why := r.s.mysqlNothingMissingWhy(ctx, r.b, k, tables); why != "" {
+				t.Fatalf("after undoing it: %q, want nothing missing", why)
 			}
 		})
 	}
