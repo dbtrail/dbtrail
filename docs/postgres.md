@@ -2433,8 +2433,9 @@ The source answers a cheap statement for:
   status, count(*) FROM t GROUP BY status`, the key selected or not): every
   value of a `char(n)` has the same length, so both sides make the same
   groups. A `bpchar` declared without a length keeps each value's own blanks
-  and is not grouped by the copy. There both sides write the same padded
-  value, and nothing reads it again under another name: the alias written a second time, a `NATURAL
+  and is not grouped by the copy. There the value is only written out (the
+  copy writes a `char(n)` without its padding, `ab` where PostgreSQL writes
+  `ab   `), and nothing reads it again under another name: the alias written a second time, a `NATURAL
   JOIN`, the table's name used as a value (`count(DISTINCT t)`), `TABLE t`
   inside a larger statement and a list that renames the columns (`t AS
   a(i, x)`) go to the source as well. So a comparison (`=`, `<>`, `<`, `BETWEEN`,

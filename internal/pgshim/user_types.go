@@ -60,8 +60,10 @@ func userTypeReason(c CatalogColumn) string {
 		return `a bytea: PostgreSQL reads a string compared with it as bytea ('\x6162' is two bytes), the copy by its own escapes ('\x6162' is three)`
 	case c.SourceType == oidOID:
 		return "an oid, which the copy holds as a plain number: PostgreSQL does not find '0010' equal to 10, the copy does"
+	case c.SourceType == oidJSON || c.SourceType == oidXML:
+		return "a json or an xml: PostgreSQL has no equality for its type and refuses to compare, group or sort it, the copy compares the text"
 	}
-	return "of a built-in type the copy holds as text (inet, jsonb, money, a range...): PostgreSQL compares it by value ('10.0.0.1' is '10.0.0.1/32' as an inet), the copy compares the text"
+	return "of a built-in type the copy holds as text (inet, jsonb, money, a range...): PostgreSQL compares it by its type's rules ('10.0.0.1' is '10.0.0.1/32' as an inet), the copy compares the text"
 }
 
 // markUserType notes in the screen's types a column of a type not built in,

@@ -52,15 +52,19 @@ func keywordNotColumn(toks []rtToken, i int, aliases bool) bool {
 	case "by":
 		// ORDER BY, GROUP BY, PARTITION BY. After a partition that opens no
 		// window (SELECT partition by), by is a name given to that column, a
-		// bare alias: still no column of the table.
+		// bare alias: still no column of the table. After a dot the word
+		// before is a column (t.order by), and by the name given to it.
+		if isOpTok(toks, i-2, ".") {
+			return false
+		}
 		return word(i-1, "order", "group") || word(i-1, "partition") && (aliases || isOpTok(toks, i-2, "("))
 	case "partition":
 		// Only where it opens a window: elsewhere, before by, it is a column
 		// (SELECT 'a' < partition by FROM v compares it).
 		return word(i+1, "by") && isOpTok(toks, i-1, "(")
 	case "first", "next":
-		if word(i-1, "fetch") {
-			// FETCH FIRST n ROWS ONLY.
+		if word(i-1, "fetch") && !isOpTok(toks, i-2, ".") {
+			// FETCH FIRST n ROWS ONLY; t.fetch first is a column and its name.
 			return true
 		}
 	}

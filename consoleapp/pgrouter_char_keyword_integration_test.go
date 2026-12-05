@@ -51,6 +51,8 @@ func pgCharKeywordUse(table string) []string {
 		"SELECT id, length(year) AS n FROM " + table + " ORDER BY id",
 		"SELECT id, first || '|' AS f FROM " + table + " ORDER BY id",
 		"SELECT id FROM " + table + ` WHERE "order" LIKE 'a_' ORDER BY id`,
+		// After a dot, order is the column, and by the name given to it.
+		"SELECT t.order by, count(*) AS n FROM " + table + " t GROUP BY by, t.order ORDER BY t.order, by",
 		// A name given to another value, spelled like the column: it
 		// counts as the column, as it always did (a key of GROUP BY written
 		// with it is ambiguous on PostgreSQL).

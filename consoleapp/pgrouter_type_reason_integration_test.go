@@ -21,8 +21,8 @@ func TestIntegrationPGRouterTypeReasons(t *testing.T) {
 	env := startPGPortFor(t, ctx, nil, pgPortFixture{table: table, slot: "pgtr_alone_slot", pub: "pgtr_alone_pub", copyOnly: true, setup: []string{
 		"DROP TYPE IF EXISTS pgtr_mood",
 		"CREATE TYPE pgtr_mood AS ENUM ('sad', 'ok', 'happy')",
-		"CREATE TABLE " + table + " (id int PRIMARY KEY, e pgtr_mood, b bytea, a inet, o oid)",
-		"INSERT INTO " + table + ` VALUES (1, 'happy', '\x6162', '10.0.0.1', 10), (2, 'sad', '\x00', '10.0.0.2/32', 7)`,
+		"CREATE TABLE " + table + " (id int PRIMARY KEY, e pgtr_mood, b bytea, a inet, o oid, j json)",
+		"INSERT INTO " + table + ` VALUES (1, 'happy', '\x6162', '10.0.0.1', 10, '{"a": 1}'), (2, 'sad', '\x00', '10.0.0.2/32', 7, '{"a":1}')`,
 	}})
 	c := pgClient(t, ctx, env.portDSN(), nil)
 	for _, tc := range []struct{ stmt, column, reason string }{
@@ -30,6 +30,7 @@ func TestIntegrationPGRouterTypeReasons(t *testing.T) {
 		{"SELECT id FROM " + table + ` WHERE b = '\x6162'`, "b", "bytea"},
 		{"SELECT id FROM " + table + " WHERE a = '10.0.0.1/32'", "a", "holds as text"},
 		{"SELECT id FROM " + table + " WHERE o = '0010'", "o", "oid"},
+		{"SELECT DISTINCT j FROM " + table, "j", "PostgreSQL has no equality for its type"},
 	} {
 		got := pgRows(t, c, tc.stmt)
 		t.Logf("port: %s -> %q", tc.stmt, got)

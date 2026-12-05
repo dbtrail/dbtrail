@@ -78,6 +78,11 @@ func TestCharKeywordNotColumn(t *testing.T) {
 			`SELECT id AS "by" FROM v`,
 			`SELECT b.id AS by, count(*) FROM w b, v a WHERE a.id = b.id GROUP BY by`,
 			`SELECT b.partition by, count(*) FROM w b, v a WHERE a.id = b.id GROUP BY by`,
+			// After a dot, order, group and fetch are columns, and the word
+			// after them the name given to it.
+			`SELECT v.order by, count(*) FROM v GROUP BY by, v.order`,
+			`SELECT v.group by, count(*) FROM v GROUP BY by, v.group`,
+			`SELECT v.fetch first, count(*) FROM v GROUP BY first, v.fetch`,
 		} {
 			forward, noSource := charKeywordScreens(t, q, trimmed)
 			if forward == "" || noSource == "" {
@@ -108,6 +113,7 @@ func TestUserTypeReasons(t *testing.T) {
 	tables := []CatalogTable{{Schema: "public", Name: "r", Columns: []CatalogColumn{
 		col("id", "INTEGER", oidInt4), col("e", "VARCHAR", enum), col("b", "BLOB", oidBytea),
 		col("o", "UINTEGER", oidOID), col("a", "VARCHAR", oidInet), col("j", "VARCHAR", oidJSONB), collated,
+		col("js", "VARCHAR", oidJSON), col("x", "VARCHAR", oidXML),
 	}}}
 	for _, tc := range []struct{ stmt, reason string }{
 		{`SELECT id FROM r ORDER BY e`, "an enum in the order of its labels"},
@@ -115,6 +121,8 @@ func TestUserTypeReasons(t *testing.T) {
 		{`SELECT id FROM r WHERE o = '0010'`, "PostgreSQL does not find '0010' equal to 10, the copy does"},
 		{`SELECT id FROM r WHERE a = '10.0.0.1/32'`, "a built-in type the copy holds as text"},
 		{`SELECT DISTINCT j FROM r`, "a built-in type the copy holds as text"},
+		{`SELECT id FROM r WHERE js = '{}'`, "PostgreSQL has no equality for its type"},
+		{`SELECT id FROM r ORDER BY x`, "PostgreSQL has no equality for its type"},
 		{`SELECT id FROM r WHERE ci = 'AB'`, "collation is not deterministic"},
 		{`SELECT DISTINCT * FROM r`, "* of a table with such a column"},
 		{`SELECT x.id FROM r NATURAL JOIN r x`, "a column the copy does not compare as PostgreSQL does"},
