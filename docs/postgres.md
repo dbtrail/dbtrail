@@ -1447,7 +1447,8 @@ listener, its own workers, its own memory.
     beside the console's login file (in the Docker compose file the routers
     read it from the shared state volume), so one client guessing keeps out
     that client only. Past 30 failed logins a minute through routers, each
-    login through a router waits a little longer (up to 3 s), never refused,
+    login through a router is checked one at a time after a short wait (up
+    to 3 s), never refused,
     and browsers do not wait. A router that cannot
     read that file says so in its log, and then the web interface counts the
     failures of every client together.

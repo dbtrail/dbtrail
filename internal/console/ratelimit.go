@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"log/slog"
 	"net"
 	"sync"
@@ -65,12 +66,17 @@ type loginLimiter struct {
 	// routerGlobal is the global gate of the clients routers name
 	// (sourceRouter), apart from the browsers' one.
 	routerGlobal failWindow
+	// routerStep and routerMax are routerDelay's step and cap (tests shorten
+	// them); routerLine is the one place of enterRouterLine.
+	routerStep, routerMax time.Duration
+	routerLine            chan struct{}
 	// routerWarned throttles warnRouterName like lastLogged, per message.
 	routerWarned map[string]time.Time
 }
 
 func newLoginLimiter() *loginLimiter {
-	return &loginLimiter{perIP: make(map[string]*ipWindows), now: time.Now}
+	return &loginLimiter{perIP: make(map[string]*ipWindows), now: time.Now,
+		routerStep: routerDelayStep, routerMax: routerMaxDelay, routerLine: make(chan struct{}, 1)}
 }
 
 // Allow reports whether ip may attempt a login now. When denied it returns
@@ -253,5 +259,19 @@ func (l *loginLimiter) routerDelay(src loginSource) time.Duration {
 		return 0
 	}
 	l.logThrottledLocked(now, "router")
-	return min(time.Duration(over)*routerDelayStep, routerMaxDelay)
+	return min(time.Duration(over)*l.routerStep, l.routerMax)
+}
+
+// enterRouterLine waits for the one place in the routers' line: past the
+// routers' global count, logins a router passes on are checked one at a
+// time, each after its delay, so guesses sent in parallel get no faster
+// than one per delay while the real admin still gets in, in turn. It gives
+// up when ctx ends (the client left or timed out). release frees the place.
+func (l *loginLimiter) enterRouterLine(ctx context.Context) (release func(), ok bool) {
+	select {
+	case l.routerLine <- struct{}{}:
+		return func() { <-l.routerLine }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }

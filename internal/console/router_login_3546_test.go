@@ -1,11 +1,13 @@
 package console
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -240,5 +242,61 @@ func TestRouterProof_boundToTheClientAndWarnedOnce(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "is not one"); n != 1 {
 		t.Errorf("the name that is no address was logged %d times, want once, apart from the bad proof's:\n%s", n, logs.String())
+	}
+}
+
+// Past the routers' global count, logins a router passes on are checked one
+// at a time, each after its delay: guesses sent in parallel get no faster
+// than one per delay, and the real admin, in the same line, gets in.
+func TestRouterLine_paceAndTheAdminGetsIn(t *testing.T) {
+	srv := routerServer(t)
+	const step = 30 * time.Millisecond
+	srv.loginLimiter.routerStep, srv.loginLimiter.routerMax = step, step
+	proof := func(c string) string { return RouterProofFor(srv.localToken, c) }
+	for i := range globalMax {
+		c := fmt.Sprintf("198.51.100.%d", i+1)
+		routerLogin(t, srv, "127.0.0.1", c, proof(c), "Wr0ng")
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := fmt.Sprintf("203.0.113.%d", i+1)
+			routerLogin(t, srv, "127.0.0.1", c, proof(c), "Wr0ng")
+		}()
+	}
+	admin := make(chan int, 1)
+	go func() { admin <- routerLogin(t, srv, "127.0.0.1", "192.0.2.77", proof("192.0.2.77"), "right-Pass-1") }()
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed < (n-1)*step {
+		t.Errorf("%d guesses in parallel took %v; one at a time they take at least %v", n, elapsed, (n-1)*step)
+	}
+	if code := <-admin; code != 200 {
+		t.Errorf("the admin during the guesses: %d, want 200", code)
+	}
+}
+
+// A login in the routers' line leaves it when its client goes away.
+func TestRouterLine_leavesWithTheClient(t *testing.T) {
+	l := newLoginLimiter()
+	release, ok := l.enterRouterLine(context.Background())
+	if !ok {
+		t.Fatal("the empty line was not entered")
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() { _, ok := l.enterRouterLine(ctx); done <- ok }()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Error("a second login entered a line of one")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a login whose client left stayed in the line")
 	}
 }

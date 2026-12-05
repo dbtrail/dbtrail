@@ -208,9 +208,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
 		return
 	}
-	// Guesses through routers past their global count wait, never refused.
-	if d := s.loginLimiter.routerDelay(src); d > 0 {
-		t := time.NewTimer(d)
+	// Past the routers' global count, logins a router passes on are checked
+	// one at a time, each after its delay: guesses sent in parallel get no
+	// faster than one per delay, and the real admin still gets in, in turn.
+	// The place is held until the password is checked (deferred release).
+	if s.loginLimiter.routerDelay(src) > 0 {
+		release, ok := s.loginLimiter.enterRouterLine(r.Context())
+		if !ok {
+			return // the client left, or its time ran out, while in line
+		}
+		defer release()
+		t := time.NewTimer(s.loginLimiter.routerDelay(src))
 		select {
 		case <-t.C:
 		case <-r.Context().Done():
