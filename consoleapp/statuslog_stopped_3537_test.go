@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -128,6 +130,11 @@ func TestMonitorJobCaptureLine_3537(t *testing.T) {
 	if l := k.captureLine(); l.state != "failed" || l.reason != "cannot reach the index" || l.retrying || l.failures != 1 {
 		t.Fatalf("start failed: %+v", l)
 	}
+	// restartAfterLoss marks that same failure as retried: one failure.
+	k.setRetrying("cannot reach the index (retrying)")
+	if l := k.captureLine(); l.state != "failed" || !l.retrying || l.failures != 1 {
+		t.Fatalf("a start failure relabelled as retrying is counted twice: %+v", l)
+	}
 	// Stopped is stopped, whatever failed before.
 	j.set("stopped", "")
 	if l := j.captureLine(); l.state != "stopped" || l.reason != "" {
@@ -139,8 +146,14 @@ func TestMonitorJobCaptureLine_3537(t *testing.T) {
 // (stopped by the operator), and a source that is not one of its servers
 // (watch's own --source-dsn stream, labelled "default").
 func TestSupervisorCaptureLine_3537(t *testing.T) {
-	reg := testRegistryWithEntries(t, console.ServerEntry{Name: "idle", DSN: "dsn-idle"})
-	idle := reg.List()[0].ID
+	reg := testRegistryWithEntries(t,
+		console.ServerEntry{Name: "idle", DSN: "dsn-idle", SourceDSN: "src-idle"},
+		console.ServerEntry{Name: "starting", DSN: "dsn-starting", SourceDSN: "src-starting", MonitorDesired: true},
+		console.ServerEntry{Name: "indexonly", DSN: "dsn-indexonly"})
+	byName := map[string]string{}
+	for _, e := range reg.List() {
+		byName[e.Name] = e.ID
+	}
 	down := &monitorJob{}
 	down.beginRun()
 	down.fail("boom (retrying)", "", true)
@@ -148,11 +161,24 @@ func TestSupervisorCaptureLine_3537(t *testing.T) {
 	if l := m.captureLine("down"); l.state != "failed" || l.reason != "boom (retrying)" {
 		t.Errorf("running job: %+v", l)
 	}
-	if l := m.captureLine(idle); l.state != "stopped" {
+	if l := m.captureLine(byName["idle"]); l.state != "stopped" {
 		t.Errorf("a server the operator stopped: %+v", l)
+	}
+	// Still to be captured, with no job yet: a Start, a schema reload or the
+	// boot's reconcile is about to run it. Not stopped.
+	if l := m.captureLine(byName["starting"]); l != (captureLineState{}) {
+		t.Errorf("a server about to be started: %+v", l)
+	}
+	if l := m.captureLine(byName["indexonly"]); l != (captureLineState{}) {
+		t.Errorf("a server with no source to capture: %+v", l)
 	}
 	if l := m.captureLine("default"); l != (captureLineState{}) {
 		t.Errorf("a source the supervisor does not run: %+v", l)
+	}
+	want := []string{"down", byName["idle"], byName["starting"]}
+	sort.Strings(want)
+	if got := m.captureLineIDs(); !slices.Equal(got, want) {
+		t.Errorf("ids = %v, want %v (every job, every server with a source)", got, want)
 	}
 	if l := (&monitorSupervisor{jobs: map[string]*monitorJob{}}).captureLine("x"); l != (captureLineState{}) {
 		t.Errorf("no registry: %+v", l)
@@ -308,4 +334,101 @@ func TestCaptureStatusLine_throughTheRunLoop_3537(t *testing.T) {
 	if l := lines[3]; !strings.Contains(l.text, "state=stopped") {
 		t.Errorf("after the daemon stopped it: %s", l.text)
 	}
+}
+
+// A capture that failed before it published a metric (the source or the
+// index down at start), a server stopped by the operator after a daemon
+// restart (no metric either), a server about to be started and one with no
+// source: the first two get their line, the others none, and "no server is
+// being recorded yet" is not written beside a failed one.
+func TestCaptureStatusLogger_withoutMetrics_3537(t *testing.T) {
+	reg := testRegistryWithEntries(t,
+		console.ServerEntry{Name: "idle", DSN: "dsn-idle", SourceDSN: "src-idle"},
+		console.ServerEntry{Name: "starting", DSN: "dsn-starting", SourceDSN: "src-starting", MonitorDesired: true},
+		console.ServerEntry{Name: "indexonly", DSN: "dsn-indexonly"})
+	names := map[string]string{"x": "shop"}
+	for _, e := range reg.List() {
+		names[e.ID] = e.Name
+	}
+	down := &monitorJob{}
+	down.beginRun()
+	down.fail("dial tcp 10.0.0.9:3306: connect: connection refused (retrying)", "", true)
+	m := &monitorSupervisor{registry: reg, jobs: map[string]*monitorJob{"x": down}}
+	var out statusLines
+	c := &captureStatusLogger{gather: prometheus.NewRegistry(), nameOf: func(id string) string { return names[id] },
+		every: time.Minute, last: map[string]captureCounts{}, now: func() time.Time { return time.Unix(1060, 0) },
+		state: m.captureLine, ids: m.captureLineIDs, log: out.log}
+	c.write()
+	lines := out.take()
+	var all []string
+	for _, l := range lines {
+		all = append(all, l.text)
+	}
+	t.Logf("\n%s", strings.Join(all, "\n"))
+	if len(lines) != 2 {
+		t.Fatalf("%d lines, want the failed one and the stopped one", len(lines))
+	}
+	got := map[string]statusLine{}
+	for _, l := range lines {
+		for _, n := range []string{"shop", "idle"} {
+			if strings.Contains(l.text, "server="+n+" ") {
+				got[n] = l
+			}
+		}
+	}
+	wantShop := `level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 retrying=true reason="dial tcp 10.0.0.9:3306: connect: connection refused (retrying)"`
+	if got["shop"].text != wantShop {
+		t.Errorf("failed before any metric:\n got %s\nwant %s", got["shop"].text, wantShop)
+	}
+	if l := got["idle"]; l.level != slog.LevelInfo || !strings.Contains(l.text, "state=stopped") {
+		t.Errorf("stopped by the operator: %+v", l)
+	}
+
+	// The failure counted once: the next interval adds none.
+	c.write()
+	if lines := out.take(); len(lines) != 2 || !strings.Contains(lines[0].text+lines[1].text, "errors=0 retrying=true") {
+		t.Errorf("second interval: %+v", lines)
+	}
+
+	// Once it saves progress and still has no metric, it has no line, and
+	// with nothing else to say the line says nothing is being recorded.
+	down.progress()
+	m.registry = testRegistryWithEntries(t)
+	c.write()
+	if lines := out.take(); len(lines) != 1 || !strings.Contains(lines[0].text, "no server is being recorded yet") {
+		t.Errorf("after progress: %+v", lines)
+	}
+}
+
+// The line as the daemon starts it (watch calls this method): the real
+// logger, the default slog handler, and the supervisor's own word. A failed
+// capture comes out at WARN.
+func TestSupervisorStartCaptureStatusLog_3537(t *testing.T) {
+	t.Setenv(statusLogIntervalEnv, "1s")
+	var buf syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	down := &monitorJob{}
+	down.beginRun()
+	down.fail("the index cannot be reached (retrying)", "", true)
+	m := &monitorSupervisor{jobs: map[string]*monitorJob{"wired-3537": down}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.startCaptureStatusLog(ctx, func(id string) string { return "srv-" + id })
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, "server=srv-wired-3537 ") {
+				if !strings.Contains(line, "level=WARN msg=status") || !strings.Contains(line, `reason="the index cannot be reached (retrying)"`) {
+					t.Fatalf("the daemon's line: %s", line)
+				}
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("no line for the failed capture:\n%s", buf.String())
 }

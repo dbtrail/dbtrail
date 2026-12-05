@@ -242,18 +242,27 @@ func (j *monitorJob) progress() {
 	j.streamed.mark()
 }
 
-// setRetrying stores a failure the run loop will retry after its backoff.
+// setRetrying stores a failure the run loop will retry after its backoff. Its
+// one caller relabels a failure start() already stored, so it is not counted
+// again (failures, the status line's errors).
 func (j *monitorJob) setRetrying(lastErr string) {
-	j.fail(lastErr, "", true)
+	j.store(lastErr, "", true, false)
 }
 
 // fail stores a failed run together with the code of its cause, in one step so
 // no reader sees the failure without it. retrying as in setRetrying.
 func (j *monitorJob) fail(lastErr, code string, retrying bool) {
+	j.store(lastErr, code, retrying, true)
+}
+
+// store is fail; count says whether this is a new failure (failures).
+func (j *monitorJob) store(lastErr, code string, retrying, count bool) {
 	j.mu.Lock()
 	j.state, j.lastErr, j.since, j.retrying = "failed", lastErr, time.Now().UTC(), retrying
 	j.failReason = lastErr
-	j.failures++
+	if count {
+		j.failures++
+	}
 	j.errCode = code
 	j.phase, j.phaseDetail = "", ""
 	j.mu.Unlock()

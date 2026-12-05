@@ -1,5 +1,10 @@
 package consoleapp
 
+import (
+	"context"
+	"sort"
+)
+
 // What the capture status line says about a server whose capture is not
 // running as usual (#3537). The metrics a line is made of stop moving when
 // capture stops, so on their own a dead capture reads as a quiet one
@@ -9,10 +14,10 @@ package consoleapp
 // line. The zero value is "nothing to add": the line is the usual one.
 type captureLineState struct {
 	// state is "" for a capture running as usual, "failed" for one whose
-	// last run failed and that has not proved progress since (retrying or
+	// last run failed and that has not saved progress since (retrying or
 	// not), "stopped" for one that is not running on purpose.
 	state string
-	// reason is the failure, as the web interface shows it.
+	// reason is the last run's error.
 	reason   string
 	retrying bool
 	// failures counts the runs of this capture that failed since it was
@@ -22,8 +27,8 @@ type captureLineState struct {
 
 // captureLine is the job's word for the status line. A retry sets the job
 // back to pending with no error, so the failure is read from failReason,
-// which only progress clears: a capture is healthy again when it records,
-// not when it tries.
+// which only progress clears: a capture is healthy again when it saves
+// progress, not when it tries.
 func (j *monitorJob) captureLine() captureLineState {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -39,11 +44,13 @@ func (j *monitorJob) captureLine() captureLineState {
 	return l
 }
 
-// captureLine answers for the source labelled id: its job when it runs one,
-// "stopped" for a server of the registry it does not run (stopped by the
-// operator, or never started), and nothing for a source that is not one of
-// its servers (watch's own --source-dsn stream). It holds m.mu only to find
-// the job, never together with the job's own lock.
+// captureLine answers for the source labelled id: its job when it runs one;
+// for a server of the registry it does not run, "stopped" when the operator
+// stopped it, and nothing while it is still to be captured (a Start, a
+// schema reload or the boot's reconcile is about to run it); and nothing for
+// a source that is not one of its capturing servers (watch's own
+// --source-dsn stream). It holds m.mu only to find the job, never together
+// with the job's own lock.
 func (m *monitorSupervisor) captureLine(id string) captureLineState {
 	m.mu.Lock()
 	job, ok := m.jobs[id]
@@ -52,9 +59,41 @@ func (m *monitorSupervisor) captureLine(id string) captureLineState {
 		return job.captureLine()
 	}
 	if m.registry != nil {
-		if _, found := m.registry.Get(id); found {
+		if e, found := m.registry.Get(id); found && e.SourceDSN != "" && !e.MonitorDesired {
 			return captureLineState{state: "stopped"}
 		}
 	}
 	return captureLineState{}
+}
+
+// captureLineIDs lists the sources the supervisor has a word on, whether or
+// not their capture ever published a metric: a run that failed before it
+// did (the source or the index down at start) has no line otherwise. Every
+// job, and every server of the registry that captures from a source.
+func (m *monitorSupervisor) captureLineIDs() []string {
+	seen := map[string]bool{}
+	m.mu.Lock()
+	for id := range m.jobs {
+		seen[id] = true
+	}
+	m.mu.Unlock()
+	if m.registry != nil {
+		for _, e := range m.registry.List() {
+			if e.SourceDSN != "" {
+				seen[e.ID] = true
+			}
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// startCaptureStatusLog writes capture's status line every interval, with
+// this supervisor's word on each server.
+func (m *monitorSupervisor) startCaptureStatusLog(ctx context.Context, nameOf func(string) string) {
+	startCaptureStatusLog(ctx, nameOf, m.captureLine, m.captureLineIDs)
 }

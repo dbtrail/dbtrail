@@ -746,7 +746,7 @@ func runUpConsoleOnly(cmd *cobra.Command) error {
 		return err
 	}
 	// One line a minute of what capture did (statuslog.go).
-	startCaptureStatusLog(ctx, srv.ServerName, supervisor.captureLine)
+	supervisor.startCaptureStatusLog(ctx, srv.ServerName)
 	wireSQLChainLine(baselineSup, srv)
 	ln, err := srv.Listen()
 	if err != nil {
@@ -1109,7 +1109,7 @@ func runUpStreamWithConsole(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	// One line a minute of what capture did (statuslog.go).
-	startCaptureStatusLog(ctx, srv.ServerName, supervisor.captureLine)
+	supervisor.startCaptureStatusLog(ctx, srv.ServerName)
 	wireSQLChainLine(baselineSup, srv)
 
 	// Bind synchronously so a port conflict fails `watch` fast — otherwise the

@@ -301,6 +301,9 @@ type captureStatusLogger struct {
 	// state is the supervisor's word on each source (captureLine); nil
 	// when there is no supervisor.
 	state func(id string) captureLineState
+	// ids lists the sources the supervisor has a word on, metrics or not
+	// (captureLineIDs); nil when there is no supervisor.
+	ids   func() []string
 	every time.Duration
 	last  map[string]captureCounts
 	now   func() time.Time
@@ -313,36 +316,53 @@ func (c *captureStatusLogger) write() {
 		slog.Warn("the status log could not read capture's numbers this time", "error", err.Error())
 		return
 	}
-	ids := make([]string, 0, len(counts))
+	seen := make(map[string]bool, len(counts))
 	for id := range counts {
+		seen[id] = true
+	}
+	if c.ids != nil {
+		for _, id := range c.ids() {
+			seen[id] = true
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	written := 0
 	for _, id := range ids {
 		var line captureLineState
 		if c.state != nil {
 			line = c.state(id)
 		}
-		now := counts[id]
+		now, published := counts[id]
 		now.failedRuns = line.failures
 		counts[id] = now
+		// A source with nothing published and nothing to say is not being
+		// recorded yet: no line, as before.
+		if !published && line.state == "" {
+			continue
+		}
 		level := slog.LevelInfo
 		if line.state == "failed" {
 			level = slog.LevelWarn
 		}
 		c.log(level, statusLogMsg, captureStatusAttrs(c.nameOf(id), c.every, now, c.last[id], c.now(), line)...)
+		written++
 	}
-	if len(ids) == 0 {
+	if written == 0 {
 		c.log(slog.LevelInfo, statusLogMsg, "service", "capture", "interval", c.every.String(), "changes", 0, "note", "no server is being recorded yet")
 	}
 	c.last = counts
 }
 
 // startCaptureStatusLog writes capture's status line every interval. state
-// is the supervisor's word on each source (monitorSupervisor.captureLine).
-func startCaptureStatusLog(ctx context.Context, nameOf func(string) string, state func(string) captureLineState) {
+// and ids are the supervisor's word on each source (captureLine,
+// captureLineIDs).
+func startCaptureStatusLog(ctx context.Context, nameOf func(string) string, state func(string) captureLineState, ids func() []string) {
 	every := statusLogInterval()
-	c := &captureStatusLogger{gather: prometheus.DefaultGatherer, nameOf: nameOf, state: state, every: every,
+	c := &captureStatusLogger{gather: prometheus.DefaultGatherer, nameOf: nameOf, state: state, ids: ids, every: every,
 		last: map[string]captureCounts{}, now: time.Now, log: func(level slog.Level, msg string, attrs ...any) {
 			slog.Default().Log(context.Background(), level, msg, attrs...)
 		}}
