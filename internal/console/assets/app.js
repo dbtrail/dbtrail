@@ -18605,7 +18605,8 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
 function refreshGrants(form) {
   const f = form.elements;
   const managed = !!(f.cx_managed && f.cx_managed.checked);
-  // The Connect screen has no Schemas field: it captures every schema.
+  // The Connect screen has no Schemas field: it records the schemas the user
+  // can read (every one with the global grant this block shows).
   const b = grantBlocks(f.source_user.value, f.source_password.value, !!savedSourcePasswords.get(form), managed, !!form.dataset.connect, f.schemas ? f.schemas.value : "");
   // The Connect screen shows one block, for the flavor step 1 found or chose.
   if (form.dataset.connect) $all("pre[data-grant]", form).forEach((p) => p.setAttribute("data-grant", f.flavor.value === "mariadb" ? "mariadb" : "mysql"));
@@ -19822,6 +19823,28 @@ function mysqlLineUser(name) {
 // connectNotice is the answer to a check that got past every light: capture
 // started (with what to look at when there is time), or it did not start.
 // The findings on top in plain words, every check one click away.
+// readableSchemasLines says, for a server added with no schemas named, which
+// databases DBTrail records: the ones its user can read, saved as its list
+// (schemas_readable), and that one created later is recorded only once it is
+// named. Nothing when the answer has no list: the user reads every database.
+// At most 20 names, then a count: a source can hold thousands.
+function readableSchemasLines(res) {
+  const upTo = (names, quote) => {
+    const shown = names.slice(0, 20).map((n) => quote ? JSON.stringify(n) : n).join(", ");
+    return names.length > 20 ? shown + ", and " + (names.length - 20) + " more" : shown;
+  };
+  const listed = Array.isArray(res && res.schemas_readable) ? res.schemas_readable : [];
+  if (!listed.length) return [];
+  const out = ["DBTrail records only the databases this user can read: " + upTo(listed, false) + ". " +
+    "A database created later is not recorded until you add it to Schemas on the server's page."];
+  const unlisted = Array.isArray(res.schemas_unlisted) ? res.schemas_unlisted : [];
+  if (unlisted.length) {
+    out.push("Not recorded, though the user can read them: " + upTo(unlisted, true) +
+      " (a comma, or a space at an end of a name, cannot be in a list of databases).");
+  }
+  return out;
+}
+
 function connectNotice(res) {
   const checks = (res.doctor && res.doctor.checks) || [];
   const count = (k, one, many) => k + " " + (k === 1 ? one : many);
@@ -19832,14 +19855,14 @@ function connectNotice(res) {
     const warns = warningChecks(checks);
     if (!warns.length) {
       return { tone: "ok", title: "Capture started", summary: "Capture started",
-        lines: ["Capture started for " + res.name + ". Changes appear within a minute."],
+        lines: ["Capture started for " + res.name + ". Changes appear within a minute."].concat(readableSchemasLines(res)),
         content: [newServerPortBlock(res), opt, all].filter(Boolean), button: "OK" };
     }
     // Named like the clean start: a table left out is the common warning
     // (#3369), and the person must still read that capture started.
     return { tone: "warn", title: "Capture started", summary: "Capture started, with " + count(warns.length, "warning", "warnings"),
-      lines: ["Capture started for " + res.name + ". Changes appear within a minute.",
-        warns.length === 1 ? "Check this when you can:" : "Check these when you can:"],
+      lines: ["Capture started for " + res.name + ". Changes appear within a minute."].concat(readableSchemasLines(res),
+        [warns.length === 1 ? "Check this when you can:" : "Check these when you can:"]),
       content: [newServerPortBlock(res), connectFindings(warns), opt, all].filter(Boolean), button: "OK" };
   }
   if (res.error) {

@@ -243,7 +243,7 @@ func init() {
 	f.BoolVar(&srvAdd.PasswordStdin, "password-stdin", false, "Read the password from the first line of stdin (for scripts)")
 	f.StringVar(&srvAdd.DefaultsFile, "defaults-file", "", "Read host, port, user and password from this option file (the format of ~/.my.cnf): [client], then [dbtrail]. - reads it from stdin")
 	f.StringVar(&srvAdd.Name, "name", "", "What to call the server (default: made from its address). SQL clients give it to DBTrail's port: psql as the database, mysql as the user")
-	f.StringVar(&srvAdd.Schemas, "schemas", "", "Comma-separated schemas to record (default: every user schema)")
+	f.StringVar(&srvAdd.Schemas, "schemas", "", "Comma-separated schemas to record (default: the ones the user can read; every one with SELECT on *.*)")
 	f.StringVar(&srvAdd.Flavor, "flavor", "", "mysql, mariadb or postgres (default: asked of the server; a PostgreSQL has to be named)")
 	f.StringVarP(&srvAdd.Database, "database", "d", "", "PostgreSQL: the database to record")
 	f.StringVar(&srvAdd.Publication, "publication", "", "PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it")
@@ -886,6 +886,10 @@ type ctlCheckResponse struct {
 	// Server is the server as it was saved; its id is where the forwarding
 	// account goes.
 	Server *ctlServer `json:"server"`
+	// SchemasReadable: no databases were named, and these, the ones the
+	// user can read, are what is recorded (console.connectCheckResponse).
+	SchemasReadable []string `json:"schemas_readable"`
+	SchemasUnlisted []string `json:"schemas_unlisted"`
 }
 
 // ctlNewServerPort is the port as the answer to an added server gives it:
@@ -1079,6 +1083,10 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	switch {
 	case res.OK:
 		fmt.Fprintf(out, "\nAdded %q. DBTrail is recording its changes.\n", res.Name)
+		if len(res.SchemasReadable) > 0 {
+			fmt.Fprintln(out, readableSchemasLine(res.Name, in.User,
+				editSchemasCommand("bintrail-console server edit", res.Name, res.SchemasReadable), res.SchemasReadable, res.SchemasUnlisted))
+		}
 		// The port's password exists in this answer only: printed before the
 		// forwarding user (MySQL) or the capture account (PostgreSQL) is
 		// asked about or set, so neither a Ctrl-C at the question nor a

@@ -514,7 +514,7 @@ leave out is asked for.
 | `--password-stdin` | Read the password from the first line of stdin, for scripts |
 | `--defaults-file` | Read host, port, user and password from a MySQL option file. `-` reads it from standard input |
 | `--name` | What to call the server (default: made from its address). SQL clients give it to DBTrail's port: `psql` as the database, `mysql` as the user |
-| `--schemas` | Comma-separated schemas to record (default: every user schema) |
+| `--schemas` | Comma-separated schemas to record (default: the ones DBTrail's user can read; see below) |
 | `--flavor` | `mysql`, `mariadb` or `postgres` (default: asked of the server; a PostgreSQL has to be named) |
 | `-d`, `--database` | PostgreSQL: the database to record |
 | `--publication` | PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it |
@@ -524,6 +524,37 @@ leave out is asked for.
 | `--capture-account` | PostgreSQL: yes, the port may forward read-only with the user DBTrail connects with, only a `SELECT` whose every table is a table of the copy (default: asked on a terminal, no without one) |
 | `--no-capture-account` | PostgreSQL: no, the port does not forward with the user DBTrail connects with |
 | `-v`, `--verbose` | Also print how to turn on each optional improvement |
+
+**Without `--schemas`**, a MySQL or MariaDB is recorded and copied for the
+databases DBTrail's user can read, as the server itself answers it (roles
+active on login, patterns such as `` `sh%` `` and partial revokes included).
+The Connect screen (which has no **Schemas** field), the **+ Add server**
+form with **Schemas** left empty and `CHANGE REPLICATION SOURCE TO` on the
+MySQL port do the same. Two cases:
+
+- The user has `SELECT` on `*.*` (granted to it, or on MySQL through a role
+  active on login), and no partial revoke takes `SELECT` back from a
+  database DBTrail records (`REVOKE SELECT ON mysql.*` is fine): every
+  database is recorded, those created later too, as before. The server is
+  saved with no list. On MariaDB, `SELECT` on `*.*` through a role gets a
+  list of every database there is.
+- Any other user: the databases it can read now are saved as the server's
+  list, and `server add` and the Connect screen say it. A database created later, or granted
+  later, is not recorded until you add it to the list:
+  `dbtrail server edit shop --schemas shop,billing`. With more than 20,
+  `server add` names 20 and says how to see them all
+  (`server list --format json`); `server edit --schemas` refuses a value that
+  still holds `<its list>` or `<database>`. It is the same with a
+  pattern grant such as `` `sh%` ``: a new `shop2` is not recorded by itself.
+
+A user that can read no whole database (`SELECT` on single tables only, a
+role that is not active on login, no `SELECT` at all) is refused with the
+`Readable databases` check, and nothing is saved. So is a source whose
+databases cannot be asked: saved with no list, it would record every one. A
+database whose name holds a comma, or a space at either end, cannot be in a
+list; it is left out, and `server add` names it. Servers added before this
+keep what they were saved with, and `server edit --schemas ""` still means
+every database.
 
 `--defaults-file` reads the format of `~/.my.cnf`. It reads `[client]`, then
 `[dbtrail]`, which wins, so one file can hold your own login and DBTrail's:
@@ -2978,8 +3009,8 @@ All endpoints return JSON except `GET /api/views.sql`, which serves a SQL file. 
 | `GET /api/capabilities` | Reports enabled optional surfaces for the **selected server**, e.g. `{"reconstruct": true, "recover_cascade": true, "recover_cascade_baseline": false, "source": "mysql", "auth": {"password_set": true, "auth_kind": "session"}}`. The frontend uses it to show/hide gated tabs on every switch (`reconstruct` → Time-travel) and to gate the logout affordance (`auth_kind` says how this request authenticated). `recover_cascade` reports whether cascade synthesis is available (false under an RBAC redaction profile) — it gates the standalone `POST /api/recover-cascade` endpoint; the **Recover** tab's auto-detection follows the same server-side rule. `data_profile` is true while a data profile governs the request (a named startup `--profile`, even one with no rules yet, or the session's); the page then does not offer surfaces that hand out unredacted data, such as the Iceberg export command. `source` (`"mysql"` or `"postgresql"`, read from the index's `stream_state.flavor`) drives **source-aware presentation** only — never a gate; see [PostgreSQL sources](#postgresql-sources). `version` is the running build and `started_at` is when this process started (RFC 3339 UTC); the Overview's **Running for** tile reads `started_at` ([#2330](https://github.com/dbtrail/dbtrail/issues/2330)). |
 | `GET /api/reconstruct` | Single-row point-in-time reconstruct (baseline-gated **per server**; 404 when not configured). Query params: `schema, table, pk, at, history, allow_gaps`. Returns `{found, deleted, state, history, baseline_time, event_count, warnings}`. Refuses with `422` when a `TRUNCATE`, `DROP`, `RENAME` or `CREATE OR REPLACE` on the table falls between the snapshot and `at`, placed by time and by the snapshot's binlog position, as the CLI and the MCP tool do: that statement wrote no row changes, so the row would show as present when it was removed. `allow_gaps` does not override it; a newer snapshot does. The same `422` when an `ALTER TABLE` in that window narrowed a column's character set and the row carries a value from before it the new set cannot hold, which the source replaced with `?` ([#2750](https://github.com/dbtrail/dbtrail/issues/2750)); a change that cannot be checked value by value comes back as a `charset_narrowing_unchecked:` entry in `warnings`. Also refuses when the index recorded a permanent capture loss in that window, or is too old to say; `allow_gaps` overrides that one and the finding comes back as a `capture_gap:` entry in `warnings`. A snapshot whose file footer cannot be read is a `500`. |
 | `GET /api/servers` | List servers (masked: parsed host/port/user/dbname + `has_password`, never a DSN or password) plus `default_id`. |
-| `POST /api/servers` | Add a server to the registry (validates, does not connect; never runs DDL). |
-| `POST /api/servers/check` | Supervisor only: the startup checks against the source as typed and, when none fails, save the server and start its capture, in one call (what the Connect step and `server add` use). A failed check is `200` with `ok: false` and the report, and nothing is saved. `start: false` saves the server with its capture stopped and nothing recorded to start it, so a restart does not start it either; `POST /api/servers/{id}/monitor/start` starts it later, running the checks again. The answer is then `ok: true`, `started: false`, the server and its stopped `monitor` state. Adding the first server turns the MySQL port on either way, when nothing was saved about it, as `server add` does (see "The first copy and the MySQL port" above). |
+| `POST /api/servers` | Add a server to the registry (validates; never runs DDL). It does not run the startup checks. A MySQL or MariaDB source with no `schemas` is the one thing it connects for, on a daemon that captures: it asks which databases the user can read and saves them as `schemas` (see "Without `--schemas`" above). A user that reads none is `400`, a source it cannot ask `502`, and nothing is saved: name `schemas` to save one that cannot be reached yet. |
+| `POST /api/servers/check` | Supervisor only: the startup checks against the source as typed and, when none fails, save the server and start its capture, in one call (what the Connect step and `server add` use). A failed check is `200` with `ok: false` and the report, and nothing is saved. `start: false` saves the server with its capture stopped and nothing recorded to start it, so a restart does not start it either; `POST /api/servers/{id}/monitor/start` starts it later, running the checks again. The answer is then `ok: true`, `started: false`, the server and its stopped `monitor` state. Adding the first server turns the MySQL port on either way, when nothing was saved about it, as `server add` does (see "The first copy and the MySQL port" above). A MySQL or MariaDB with no `schemas` is saved with the databases its user can read, asked before the checks; the answer then holds them as `schemas_readable`, and `schemas_unlisted` the ones it reads and a list cannot hold. Neither is there when the user reads every database. A user that reads none, or a source that cannot be asked while the other checks pass, fails the `Readable databases` check. |
 | `GET /api/servers/{id}` | One masked entry (prefills the edit form). |
 | `PUT /api/servers/{id}` | Edit. Omitted password = keep stored; `""` = clear; value = replace. `409` for the command-line entry. |
 | `DELETE /api/servers/{id}` | Remove from the registry and close its cached connection. `409` for the command-line entry. |

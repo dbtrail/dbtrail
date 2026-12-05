@@ -608,6 +608,8 @@ type checkResponse struct {
 	Port *struct {
 		TurnedOn bool `json:"turned_on"`
 	} `json:"port"`
+	SchemasReadable []string `json:"schemas_readable"`
+	SchemasUnlisted []string `json:"schemas_unlisted"`
 }
 
 // portTurnedOnNote is the warning of the CHANGE that added the first source
@@ -716,6 +718,15 @@ func (a *adminLogin) changeAdd(s *adminSession, st *replicastmt.Statement, plan 
 			why = "the web interface did not add it and said no reason; see its log"
 		}
 		return nil, gomysql.NewError(gomysql.ER_SLAVE_FATAL_ERROR, fmt.Sprintf("Fatal error: %s was not added: %s", label, plan.scrub(why)))
+	}
+	if len(res.SchemasReadable) > 0 {
+		// The statement cannot name databases: say which are recorded.
+		server := res.Name
+		if server == "" {
+			server = name
+		}
+		notes = append(notes, adminNote{"Note", noteDBTrail, readableSchemasLine(server, *plan.user,
+			"`"+editSchemasCommand("server edit", server, res.SchemasReadable)+"`", res.SchemasReadable, res.SchemasUnlisted)})
 	}
 	if plan.autoPosition {
 		notes = append(notes, *autoPositionNote())
