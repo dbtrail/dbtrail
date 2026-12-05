@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
@@ -111,6 +112,93 @@ type PGTail struct {
 	// writtenHigh is the highest commit LSN among the rows of the last file
 	// written (WrittenHigh).
 	writtenHigh uint64
+	// gone holds, for a key whose last change deleted it, that change in
+	// place of the change itself (slim): a key is in fold.Changes or here,
+	// never both. A deleted row is written as its key alone, so its change
+	// needs no more than what orders it against the key's other changes. A
+	// DELETE of a million rows left a million changes of 240 bytes each, one
+	// table's tail passed its keys bound, and that table read its copy as of
+	// its snapshot until the next one.
+	gone map[string]pgGone
+	// keepGone, set by tests only, holds every change whole, as before gone.
+	keepGone bool
+}
+
+// pgGone is the change of a deleted key as the tail holds it: the change is
+// a DELETE of the tail's table at commit LSN lsn (its start and end position,
+// and its binlog_file the LSN's text), event id id, and nothing else but at
+// and version. slim makes one only of a change that this gives back exactly.
+type pgGone struct {
+	id, lsn uint64
+	at      time.Time
+	version uint32
+}
+
+// pgGoneEntryBytes is what Bytes counts for a key held in gone, beside its
+// key's own bytes: the map's slot for a pgGone and the key's header, at the
+// most room per key a map holds right after it grew (a little under half its
+// slots used). It is also the least Bytes counts for any key
+// (PGTailKeyBytesFloor): a change held whole counts more (changeRowBytes).
+const pgGoneEntryBytes = 176
+
+// PGTailKeyBytesFloor is the least Bytes counts for one key of a tail, of
+// any kind: a tail of n keys counts at least n times this.
+const PGTailKeyBytesFloor = pgGoneEntryBytes
+
+// change is the change of key this record was made from.
+func (g pgGone) change(t *PGTail, key string) *query.ResultRow {
+	return &query.ResultRow{EventID: g.id, BinlogFile: lsnText(g.lsn), StartPos: g.lsn, EndPos: g.lsn, EventTimestamp: g.at,
+		SchemaName: t.schema, TableName: t.table, EventType: event.EventDelete, PKValues: key, SchemaVersion: g.version}
+}
+
+// slim moves key's change to gone when it is a DELETE that pgGone gives back
+// field for field (query.ResultRow's every field compared: a field added to
+// it must be added here) and nothing else the tail holds reads more of it:
+// no large value carried (pgSrc), no packed row, no wait on the copy.
+func (t *PGTail) slim(key string) {
+	ev, ok := t.fold.Changes[key]
+	if !ok || t.keepGone || ev.EventType != event.EventDelete {
+		return
+	}
+	if _, ok := pgRowLSN(ev); !ok || ev.EndPos != ev.StartPos || ev.PKValues != key || ev.SchemaName != t.schema || ev.TableName != t.table ||
+		ev.GTID != nil || ev.ConnectionID != nil || ev.ChangedColumns != nil || ev.RowBefore != nil || ev.RowAfter != nil ||
+		ev.QueryText != nil || ev.QueryHash != nil || ev.CommitTsUS != nil || ev.KeySpanFirst != "" || ev.KeySpanLast != "" {
+		return
+	}
+	if _, ok := t.fold.pgSrc[key]; ok {
+		return
+	}
+	if _, ok := t.packed[key]; ok {
+		return
+	}
+	if _, ok := t.wants[key]; ok {
+		return
+	}
+	t.gone[key] = pgGone{id: ev.EventID, lsn: ev.StartPos, at: ev.EventTimestamp, version: ev.SchemaVersion}
+	delete(t.fold.Changes, key)
+}
+
+// unslim puts key's change back in fold.Changes, for the fold to compare a
+// change against; whether there was one in gone.
+func (t *PGTail) unslim(key string) bool {
+	g, ok := t.gone[key]
+	if !ok {
+		return false
+	}
+	t.fold.Changes[key] = g.change(t, key)
+	delete(t.gone, key)
+	return true
+}
+
+// change is key's last change, wherever the tail holds it.
+func (t *PGTail) change(key string) (*query.ResultRow, bool) {
+	if ev, ok := t.fold.Changes[key]; ok {
+		return ev, true
+	}
+	if g, ok := t.gone[key]; ok {
+		return g.change(t, key), true
+	}
+	return nil, false
 }
 
 // pgPackedRow is the row of one change, put away. of is the change it is
@@ -313,7 +401,8 @@ func NewPGTail(schema, table string, md baseline.DumpMetadata, fileColumns []str
 	}
 	return &PGTail{schema: schema, table: table, names: append([]string(nil), fileColumns...), inNames: inFile, cols: cols,
 		pkCols: pkCols, pkNames: pkNames, generated: gen,
-		fold: foldResult{Changes: map[string]*query.ResultRow{}}, dirty: map[string]struct{}{}, packed: map[string]pgPackedRow{}, wants: map[string]struct{}{}}, nil
+		fold: foldResult{Changes: map[string]*query.ResultRow{}}, dirty: map[string]struct{}{}, packed: map[string]pgPackedRow{}, wants: map[string]struct{}{},
+		gone: map[string]pgGone{}}, nil
 }
 
 // sameNames: the same names, in any order.
@@ -356,6 +445,20 @@ func (t *PGTail) Apply(page []query.ResultRow) error {
 			return fmt.Errorf("%s.%s: event %d has no LSN (%q:%d), so its order against the others cannot be told", t.schema, t.table, ev.EventID, ev.BinlogFile, ev.StartPos)
 		}
 	}
+	// The fold compares each change against the change it holds for the
+	// change's key, and only that key's: the page's keys, and the new key of
+	// a change of key (the INSERT half splitPGKeyChange files under it).
+	var back []string
+	if len(t.gone) > 0 {
+		for i := range own {
+			if t.unslim(own[i].PKValues) {
+				back = append(back, own[i].PKValues)
+			}
+			if _, after, changed := pkChangedInEvent(&own[i], t.pkCols); changed && t.unslim(after) {
+				back = append(back, after)
+			}
+		}
+	}
 	touched := make([]string, 0, len(own))
 	opts := foldOptions{pg: true, touched: func(key string) {
 		t.dirty[key] = struct{}{}
@@ -369,6 +472,10 @@ func (t *PGTail) Apply(page []query.ResultRow) error {
 	for _, key := range touched {
 		t.pack(key)
 		t.noteWant(key)
+		t.slim(key)
+	}
+	for _, key := range back {
+		t.slim(key)
 	}
 	for i := range own {
 		t.fold.LastEventID = max(t.fold.LastEventID, own[i].EventID)
@@ -410,8 +517,14 @@ func (t *PGTail) dropThrough(anchor query.BinlogPos, afterID uint64) (int, error
 			drop = append(drop, k)
 		}
 	}
+	for k, g := range t.gone {
+		if g.lsn < anchor.Pos || (afterID != 0 && g.id <= afterID) {
+			drop = append(drop, k)
+		}
+	}
 	for _, k := range drop {
 		delete(t.fold.Changes, k)
+		delete(t.gone, k)
 		t.fold.pgTxn.delete(k)
 		delete(t.fold.pgSrc, k)
 		delete(t.dirty, k)
@@ -423,13 +536,34 @@ func (t *PGTail) dropThrough(anchor query.BinlogPos, afterID uint64) (int, error
 }
 
 // Keys is how many keys the tail holds.
-func (t *PGTail) Keys() int { return len(t.fold.Changes) }
+func (t *PGTail) Keys() int { return len(t.fold.Changes) + len(t.gone) }
 
 // Bytes is an estimate of the heap the tail holds (see Tail.Bytes).
 //
 // A sample, as Tail's is: a packed row counts as its change, which holds no
-// image then, its bytes and pgPackedEntryBytes.
+// image then, its bytes and pgPackedEntryBytes; a deleted key held in gone,
+// pgGoneEntryBytes and its key's bytes.
 func (t *PGTail) Bytes() int64 {
+	return t.changesBytes() + t.goneBytes()
+}
+
+// goneBytes is Bytes' count of the keys in gone, from a sample of them.
+func (t *PGTail) goneBytes() int64 {
+	var sum, seen int64
+	for k := range t.gone {
+		sum += pgGoneEntryBytes + allocBytes(len(k))
+		if seen++; seen == changeSampleRows {
+			break
+		}
+	}
+	if seen == 0 {
+		return 0
+	}
+	return sum / seen * int64(len(t.gone))
+}
+
+// changesBytes is Bytes but for the keys in gone.
+func (t *PGTail) changesBytes() int64 {
 	var sum, seen int64
 	for k, ev := range t.fold.Changes {
 		sum += approxChangeBytes(ev)
@@ -459,8 +593,11 @@ func (t *PGTail) PKColumns() []string { return append([]string(nil), t.pkNames..
 // WriteFile writes the tail to path, one row per key, under Tail.WriteFile's
 // rules: a name no earlier version used, written beside it and renamed.
 func (t *PGTail) WriteFile(path string) (rows int64, retErr error) {
-	keys := make([]string, 0, len(t.fold.Changes))
+	keys := make([]string, 0, t.Keys())
 	for k := range t.fold.Changes {
+		keys = append(keys, k)
+	}
+	for k := range t.gone {
 		keys = append(keys, k)
 	}
 	rows, err := t.write(path, keys)
@@ -479,7 +616,7 @@ func (t *PGTail) WriteDelta(path string) (rows int64, retErr error) {
 	}
 	keys := make([]string, 0, len(t.dirty))
 	for k := range t.dirty {
-		if _, ok := t.fold.Changes[k]; !ok {
+		if _, ok := t.change(k); !ok {
 			return 0, fmt.Errorf("internal: key %q of %s.%s changed but the tail no longer holds it", k, t.schema, t.table)
 		}
 		keys = append(keys, k)
@@ -532,13 +669,14 @@ func (t *PGTail) write(path string, keys []string) (rows int64, retErr error) {
 	sort.Strings(keys)
 	var high uint64
 	for _, k := range keys {
-		row, rerr := t.tailRow(k, t.fold.Changes[k])
+		ev, _ := t.change(k)
+		row, rerr := t.tailRow(k, ev)
 		if rerr != nil {
 			return 0, rerr
 		}
 		// A change with no LSN never gets this far (Apply refuses it); 0 would
 		// read as "unknown" and keep the file (PGChainFilesToRetire).
-		if lsn, ok := pgRowLSN(t.fold.Changes[k]); ok {
+		if lsn, ok := pgRowLSN(ev); ok {
 			high = max(high, lsn)
 		}
 		if err := w.WriteRow(row, t.schema, t.table); err != nil {
@@ -706,8 +844,13 @@ func (t *PGTail) WriteSince(path string, afterID uint64) (int64, error) {
 			keys = append(keys, k)
 		}
 	}
+	for k, g := range t.gone {
+		if _, dirty := t.dirty[k]; dirty || g.id > afterID {
+			keys = append(keys, k)
+		}
+	}
 	for k := range t.dirty {
-		if _, ok := t.fold.Changes[k]; !ok {
+		if _, ok := t.change(k); !ok {
 			return 0, fmt.Errorf("internal: key %q of %s.%s changed but the tail no longer holds it", k, t.schema, t.table)
 		}
 	}
