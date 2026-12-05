@@ -3,7 +3,6 @@
 package reconstruct_test
 
 import (
-	"fmt"
 	"testing"
 	"time"
 
@@ -136,7 +135,7 @@ func insertOtherEvent(t *testing.T, r *floorRig, id, start uint64, at time.Time)
 // tells the two apart: a change that ends after the mark.
 func TestReconstructParquet_indexCreatedAgainThenCleanup_3527(t *testing.T) {
 	for _, deltas := range []bool{false, true} {
-		t.Run(fmt.Sprintf("deltas=%v", deltas), func(t *testing.T) {
+		t.Run(map[bool]string{false: "table file", true: "table delta"}[deltas], func(t *testing.T) {
 			r := newFloorRig(t)
 			stampOnOldIndex(t, r, deltas)
 			hour := func(n int, d time.Duration) time.Time { return r.h0.Add(time.Duration(n)*time.Hour + d) }
@@ -165,7 +164,7 @@ func TestReconstructParquet_indexCreatedAgainThenCleanup_3527(t *testing.T) {
 // created again then reaches 50, past the stamp and below the mark.
 func TestReconstructParquet_markAboveTheStamp_3527(t *testing.T) {
 	for _, deltas := range []bool{false, true} {
-		t.Run(fmt.Sprintf("deltas=%v", deltas), func(t *testing.T) {
+		t.Run(map[bool]string{false: "table file", true: "table delta"}[deltas], func(t *testing.T) {
 			r := newFloorRig(t)
 			markStreamCaptured(t, r.db)
 			insertOrdersEvent(t, r.db, r.schema, 40, 100, r.h0.Add(10*time.Minute), 2, "1", `{"id":1,"status":"A"}`)
