@@ -376,14 +376,7 @@ func One(ctx context.Context, cfg Config) error {
 	}
 	startLSN := resolveStartLSN(saved, cfg.StartLSN, logger)
 
-	state := &pgStreamState{lsn: startLSN, serverID: cfg.ServerID, slotName: cfg.SlotName, metrics: metrics, owner: owner}
-	if saved != nil {
-		state.eventsIndexed = saved.eventsIndexed
-		// Kept so a checkpoint saved before this run's first commit (#2746:
-		// a quiet database) does not clear the newest change's time.
-		state.lastEventTime = saved.lastEventTime
-		state.resumed = true
-	}
+	state := newRunState(cfg, startLSN, saved, metrics, owner)
 
 	// What the index holds past the position this run starts from is about
 	// to arrive again (deleteEventsPastCheckpointPG). Before the capturer
@@ -513,6 +506,20 @@ func One(ctx context.Context, cfg Config) error {
 	logger.Info("pgstreamrun: stopped", "events_indexed", state.eventsIndexed,
 		"last_lsn", pglogrepl.LSN(state.lsn))
 	return nil
+}
+
+// newRunState is the state One's loop starts from: the position, and what a
+// resumed run keeps of the saved one.
+func newRunState(cfg Config, startLSN uint64, saved *pgStreamState, metrics *pgMetrics, owner string) *pgStreamState {
+	state := &pgStreamState{lsn: startLSN, serverID: cfg.ServerID, slotName: cfg.SlotName, metrics: metrics, owner: owner}
+	if saved != nil {
+		state.eventsIndexed = saved.eventsIndexed
+		// Kept so a checkpoint saved before this run's first commit (#2746:
+		// a quiet database) does not clear the newest change's time.
+		state.lastEventTime = saved.lastEventTime
+		state.resumed = true
+	}
+	return state
 }
 
 // reportCaptureFailure logs a failure of the capture itself when the loop

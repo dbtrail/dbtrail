@@ -167,3 +167,15 @@ func TestSlotWALWarner_3538_text(t *testing.T) {
 	}
 	t.Logf("\n%s", log.buf.String())
 }
+
+// One's loop names the slot in the warning: the state it starts from carries
+// the configured slot's name, on a first run and on a resumed one.
+func TestNewRunStateNamesTheSlot_3538(t *testing.T) {
+	cfg := Config{SlotName: "bintrail_tpcc_a", ServerID: 7}
+	for _, saved := range []*pgStreamState{nil, {eventsIndexed: 3}} {
+		st := newRunState(cfg, 42, saved, nil, "owner")
+		if st.slotName != "bintrail_tpcc_a" || st.serverID != 7 || st.lsn != 42 || st.resumed != (saved != nil) {
+			t.Errorf("saved=%v: %+v", saved != nil, st)
+		}
+	}
+}
