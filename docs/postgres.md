@@ -2491,7 +2491,14 @@ The source answers a cheap statement for:
   `char(4)` found no rows where PostgreSQL finds nine. **A statement that
   compares, groups, joins, sorts, aggregates, applies `DISTINCT` to or passes
   to a function such a column is not answered by the copy**: it goes to the
-  source, or is refused on a server without a forwarding user. The cost is
+  source, or is refused on a server without a forwarding user. The refusal
+  names the column and why the copy answers otherwise for its type: an enum
+  sorts in the order of its labels on PostgreSQL and alphabetically on the
+  copy, PostgreSQL reads `'\x6162'` compared with a `bytea` as two bytes and
+  the copy as three, an `inet` compares by value on PostgreSQL and as text on
+  the copy. A word of SQL is not a use of a column spelled the same:
+  `ORDER BY id` on a table with such a column named `by` stays on the copy,
+  and so it does for a `char(n)` column. The cost is
   plain: those reports run on the source, at the source's speed, even when the
   copy would have answered them right. **Only showing the column stays on the
   copy**, as a whole item of a plain select list or through its `*`
