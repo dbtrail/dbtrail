@@ -70,13 +70,17 @@ func TestRefresh_writerMovesBetweenNodesNumberedApart_3497(t *testing.T) {
 			// numbered higher, and comes back to node 1 before the update. The
 			// newest change is node 1's, so a cut by position drops node 3's.
 			insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 20, 100, T.Add(10*time.Minute), "2", `{"id":2,"status":"D"}`)
+			// A change capture indexed late: it ran hours before the snapshot, on the
+			// node numbered lower, so its hour's newest position sorts before the
+			// anchor; its id is after it, and the read must reach back to it.
+			insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 25, 100, T.Add(-3*time.Hour), "1", `{"id":1,"status":"L"}`)
 			insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 30, 1000, T.Add(20*time.Minute), "3", `{"id":3,"status":"E"}`)
 			base, rep := r.refresh(t, T.Add(time.Hour), tc.deltas, tc.carry)
-			if got, want := lagState(t, base, tc.deltas), []string{"1=A", "2=D", "3=E"}; !equalStrings(got, want) {
+			if got, want := lagState(t, base, tc.deltas), []string{"1=L", "2=D", "3=E"}; !equalStrings(got, want) {
 				t.Fatalf("after node 3 and back: published %v, want %v", got, want)
 			}
-			if rep.EventsApplied != 2 {
-				t.Fatalf("applied %d events, want 2", rep.EventsApplied)
+			if rep.EventsApplied != 3 {
+				t.Fatalf("applied %d events, want 3", rep.EventsApplied)
 			}
 			if got := cutIDOf(t, base, tc.deltas); got != 30 {
 				t.Fatalf("cut by id = %d, want 30", got)
