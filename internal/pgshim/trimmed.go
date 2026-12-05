@@ -165,8 +165,11 @@ func trimmedUse(toks []rtToken, types map[string][]string, mainOrder bool) strin
 		}
 	}
 
+	// A word of PostgreSQL's syntax spelled like such a column (ORDER BY,
+	// extract(year FROM d)) is no use of it (keywordNotColumn).
+	keywords := keywordsNotColumns(toks, false)
 	for i, t := range toks {
-		if !isName(t) || isOpTok(toks, i+1, ".") {
+		if !isName(t) || isOpTok(toks, i+1, ".") || keywords[i] {
 			continue
 		}
 		n := strings.ToLower(t.text)
