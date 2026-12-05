@@ -325,6 +325,64 @@ func TestPGGone_prunes(t *testing.T) {
 		fmt.Sprintf("prune:%d:12", 0x900), "file"))
 }
 
+// Bytes counts a slimmed key's own bytes: a long key counts at least its
+// length beside the record.
+func TestPGGone_bytesCountTheKey(t *testing.T) {
+	_, md := writePGTailBase(t, t.TempDir(), nil)
+	tail := newTestPGTail(t, md)
+	key := strings.Repeat("k", 400)
+	if err := tail.Apply([]query.ResultRow{pgDel(7, 0x900, key)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tail.gone) != 1 {
+		t.Fatalf("%d gone", len(tail.gone))
+	}
+	if got, least := tail.goneBytes(), int64(pgGoneEntryBytes+len(key)); got < least {
+		t.Fatalf("a slimmed key of %d bytes counts %d, below %d", len(key), got, least)
+	}
+}
+
+// WriteSince writes the keys whose last change is after the id, and only
+// those (beside the changed ones): a key whose change is the id itself is in
+// the earlier file already. Slimmed keys and keys held whole alike.
+func TestPGGone_writeSinceWritesOnlyWhatIsAfter(t *testing.T) {
+	_, md := writePGTailBase(t, t.TempDir(), nil)
+	tail := newTestPGTail(t, md)
+	if err := tail.Apply([]query.ResultRow{pgDel(10, 0x700, "1"), pgIns(11, 0x710, "9", "n"), pgDel(12, 0x720, "5")}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if _, err := tail.WriteFile(filepath.Join(dir, "0.parquet")); err != nil {
+		t.Fatal(err)
+	}
+	if len(tail.gone) != 2 || len(tail.fold.Changes) != 1 {
+		t.Fatalf("%d gone, %d whole", len(tail.gone), len(tail.fold.Changes))
+	}
+	for i, c := range []struct {
+		after uint64
+		rows  int64
+	}{{12, 0}, {11, 1}, {10, 2}, {9, 3}} {
+		rows, err := tail.WriteSince(filepath.Join(dir, fmt.Sprintf("%d.parquet", i+1)), c.after)
+		if err != nil || rows != c.rows {
+			t.Errorf("WriteSince(%d): %d rows, %v; want %d", c.after, rows, err, c.rows)
+		}
+	}
+}
+
+// A key to write that the tail does not hold is an internal error, not a
+// crash: in watch a crash stops capture.
+func TestPGGone_writeOfAKeyNotHeldIsAnError(t *testing.T) {
+	_, md := writePGTailBase(t, t.TempDir(), nil)
+	tail := newTestPGTail(t, md)
+	if err := tail.Apply([]query.ResultRow{pgDel(10, 0x700, "1")}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := tail.write(filepath.Join(t.TempDir(), "0.parquet"), []string{"1", "nope"})
+	if err == nil || !strings.Contains(err.Error(), `internal: key "nope"`) {
+		t.Fatalf("write of a key not held: %v", err)
+	}
+}
+
 // ─── random histories ───────────────────────────────────────────────────────
 
 // Random histories through a tail that slims and one that does not, with

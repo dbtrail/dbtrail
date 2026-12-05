@@ -162,6 +162,8 @@ func (t *PGTail) slim(key string) {
 	if !ok || t.keepGone || ev.EventType != event.EventDelete {
 		return
 	}
+	// PKValues, SchemaName and TableName always match here (the fold files by
+	// key, Apply refuses another table's events): a belt, not a branch.
 	if _, ok := pgRowLSN(ev); !ok || ev.EndPos != ev.StartPos || ev.PKValues != key || ev.SchemaName != t.schema || ev.TableName != t.table ||
 		ev.GTID != nil || ev.ConnectionID != nil || ev.ChangedColumns != nil || ev.RowBefore != nil || ev.RowAfter != nil ||
 		ev.QueryText != nil || ev.QueryHash != nil || ev.CommitTsUS != nil || ev.KeySpanFirst != "" || ev.KeySpanLast != "" {
@@ -172,15 +174,12 @@ func (t *PGTail) slim(key string) {
 }
 
 // unslim puts key's change back in fold.Changes, for the fold to compare a
-// change against; whether there was one in gone.
-func (t *PGTail) unslim(key string) bool {
-	g, ok := t.gone[key]
-	if !ok {
-		return false
+// change against, when it is in gone.
+func (t *PGTail) unslim(key string) {
+	if g, ok := t.gone[key]; ok {
+		t.fold.Changes[key] = g.change(t, key)
+		delete(t.gone, key)
 	}
-	t.fold.Changes[key] = g.change(t, key)
-	delete(t.gone, key)
-	return true
 }
 
 // change is key's last change, wherever the tail holds it.
@@ -440,15 +439,13 @@ func (t *PGTail) Apply(page []query.ResultRow) error {
 	}
 	// The fold compares each change against the change it holds for the
 	// change's key, and only that key's: the page's keys, and the new key of
-	// a change of key (the INSERT half splitPGKeyChange files under it).
-	var back []string
+	// a change of key (the INSERT half splitPGKeyChange files under it). The
+	// fold reports each of them as touched, which slims it again below.
 	if len(t.gone) > 0 {
 		for i := range own {
-			if t.unslim(own[i].PKValues) {
-				back = append(back, own[i].PKValues)
-			}
-			if _, after, changed := pkChangedInEvent(&own[i], t.pkCols); changed && t.unslim(after) {
-				back = append(back, after)
+			t.unslim(own[i].PKValues)
+			if _, after, changed := pkChangedInEvent(&own[i], t.pkCols); changed {
+				t.unslim(after)
 			}
 		}
 	}
@@ -465,9 +462,6 @@ func (t *PGTail) Apply(page []query.ResultRow) error {
 	for _, key := range touched {
 		t.pack(key)
 		t.noteWant(key)
-		t.slim(key)
-	}
-	for _, key := range back {
 		t.slim(key)
 	}
 	for i := range own {
@@ -662,7 +656,10 @@ func (t *PGTail) write(path string, keys []string) (rows int64, retErr error) {
 	sort.Strings(keys)
 	var high uint64
 	for _, k := range keys {
-		ev, _ := t.change(k)
+		ev, ok := t.change(k)
+		if !ok {
+			return 0, fmt.Errorf("internal: key %q of %s.%s is to be written but the tail does not hold it", k, t.schema, t.table)
+		}
 		row, rerr := t.tailRow(k, ev)
 		if rerr != nil {
 			return 0, rerr

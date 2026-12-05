@@ -1737,8 +1737,11 @@ Two budgets bound the tails, because they live in the router's memory:
 - `BINTRAIL_SQL_TAIL_MAX_KEYS` is the most keys one table's tail holds,
   500,000 when unset. For a PostgreSQL server whose tails have a memory
   bound (the next setting) it is that bound divided by 176 bytes, the least
-  one key counts, and never below 2,000,000: the memory is then what holds
-  them. A deleted row is held as its key and its position only. A table whose changes since its snapshot pass it
+  one key counts, never below 2,000,000 and never above 8,000,000: below
+  8,000,000 the memory is then what holds them. The ceiling is for the
+  write of a table's whole tail, which fresh reads wait for: 6,000,000 keys
+  took 31.6 seconds, so 8,000,000 take about 42. A deleted row is held as
+  its key and its position only. A table whose changes since its snapshot pass it
   freezes its tail: statements keep reading the changes it holds, nothing
   newer, until the next snapshot is published and the tail is rebuilt. The
   router logs it as "a table's tail is over its budget" with the reason. A

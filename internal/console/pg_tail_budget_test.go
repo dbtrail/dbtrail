@@ -16,8 +16,10 @@ import (
 func TestPGTailBudgetFor(t *testing.T) {
 	const host = 8 << 30
 	share := int64(host / tailBytesShare)
-	derived := int(share / reconstruct.PGTailKeyBytesFloor)
+	// A fifth of 8 GiB at the floor is above the ceiling.
+	derived := pgTailCeilingKeys
 	stands := fmt.Sprintf("the default of %d keys per table stands", derived)
+	oneGiB := int((1 << 30) / reconstruct.PGTailKeyBytesFloor)
 	for name, c := range map[string]struct {
 		keys, bytes string
 		host        uint64
@@ -35,6 +37,10 @@ func TestPGTailBudgetFor(t *testing.T) {
 		"negative keys":                       {"-5", "", host, derived, share, stands},
 		"the memory set":                      {"", "512MiB", host, int((512 << 20) / reconstruct.PGTailKeyBytesFloor), 512 << 20, ""},
 		"little memory set":                   {"", "64MiB", host, pgTailDefaultMaxKeys, 64 << 20, ""},
+		"1 GiB set":                           {"", "1GiB", host, oneGiB, 1 << 30, ""},
+		"1 GiB set, keys not a number":        {"abc", "1GiB", host, oneGiB, 1 << 30, fmt.Sprintf("the default of %d keys per table stands", oneGiB)},
+		"much memory set":                     {"", "64GiB", host, pgTailCeilingKeys, 64 << 30, ""},
+		"the keys set above the ceiling":      {"20000000", "64GiB", host, 20000000, 64 << 30, ""},
 		"little memory, keys not a number":    {"abc", "64MiB", host, pgTailDefaultMaxKeys, 64 << 20, "the default of 2000000 keys per table stands"},
 		"no bound on the memory":              {"", "off", host, tailDefaultMaxKeys, 0, ""},
 		"no bound on the memory, as zero":     {"", "0", host, tailDefaultMaxKeys, 0, ""},
@@ -55,8 +61,8 @@ func TestPGTailBudgetFor(t *testing.T) {
 			t.Errorf("%s: the common budget is %d keys and %d bytes", name, common.Keys, common.Bytes)
 		}
 	}
-	if derived <= pgTailDefaultMaxKeys {
-		t.Fatalf("on a host of 8 GiB the count is %d, not above the least of %d: the case this exists for is not tested", derived, pgTailDefaultMaxKeys)
+	if oneGiB <= pgTailDefaultMaxKeys || oneGiB >= pgTailCeilingKeys || pgTailCeilingKeys != 8_000_000 {
+		t.Fatalf("1 GiB gives %d keys, not between the least %d and the ceiling %d: the raise is not tested", oneGiB, pgTailDefaultMaxKeys, pgTailCeilingKeys)
 	}
 	// The MySQL and MariaDB budget does not move, whatever the memory.
 	for _, h := range []uint64{0, 1 << 30, 8 << 30, 256 << 30} {
@@ -85,15 +91,34 @@ func (c countedTail) PKColumns() []string                               { return
 // were every key the smallest a tail counts. Where the memory is small the
 // least count stands, as before.
 func TestPGTailKeysBound_neverBeforeTheMemoryBound(t *testing.T) {
-	for _, bytes := range []string{"", "512MiB", "1GiB", "1200MiB", "4GiB", "64GiB"} {
+	for _, bytes := range []string{"512MiB", "1GiB", "1200MiB", "1300MiB"} {
 		b, _ := pgTailBudgetFor("", bytes, 8<<30)
 		k := &tailKeeper{budget: b}
+		if b.Keys >= pgTailCeilingKeys {
+			t.Fatalf("%q: %d keys, at the ceiling: not a case of this test", bytes, b.Keys)
+		}
 		over := countedTail{keys: b.Keys + 1, bytes: int64(b.Keys+1) * reconstruct.PGTailKeyBytesFloor}
 		if over.bytes <= b.Bytes {
 			t.Errorf("%q: a tail past %d keys counts %d bytes at the least, within the memory bound of %d", bytes, b.Keys, over.bytes, b.Bytes)
 		}
 		if why := k.judge(over, 0); why == "" {
 			t.Errorf("%q: a tail past both bounds is not refused", bytes)
+		}
+	}
+	// Above about 1342 MiB the ceiling holds: a tail of more keys is refused
+	// for its count, though the memory bound would take it, so no whole file
+	// written under the keeper's lock passes 8,000,000 rows.
+	for _, bytes := range []string{"1400MiB", "4GiB", "64GiB"} {
+		b, _ := pgTailBudgetFor("", bytes, 8<<30)
+		if b.Keys != pgTailCeilingKeys {
+			t.Fatalf("%q: %d keys, want the ceiling %d", bytes, b.Keys, pgTailCeilingKeys)
+		}
+		over := countedTail{keys: pgTailCeilingKeys + 1, bytes: int64(pgTailCeilingKeys+1) * reconstruct.PGTailKeyBytesFloor}
+		if over.bytes > b.Bytes {
+			t.Fatalf("%q: the case is not one the memory bound takes", bytes)
+		}
+		if why := (&tailKeeper{budget: b}).judge(over, 0); !strings.Contains(why, "BINTRAIL_SQL_TAIL_MAX_KEYS") {
+			t.Errorf("%q: a tail past the ceiling: %q, want the keys bound's refusal", bytes, why)
 		}
 	}
 }
