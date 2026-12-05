@@ -43,3 +43,7 @@ func (s *Server) sourceLogsEverything(ctx context.Context, id string) string {
 	}
 	return why
 }
+
+// SourceLogScope is the reader the server was configured with (nil: none),
+// for its host's tests that it is wired.
+func (s *Server) SourceLogScope() SourceLogScopeReader { return s.sourceLogScope }
