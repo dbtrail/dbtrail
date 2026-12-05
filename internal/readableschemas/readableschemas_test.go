@@ -219,6 +219,10 @@ func TestFind(t *testing.T) {
 				!slices.Equal(got.Unreadable, tc.want.Unreadable) {
 				t.Errorf("got %+v, want %+v", got, tc.want)
 			}
+			// Every case names its account on a GRANT line, as a server does.
+			if want := accountOfCase(tc.m.grants); got.Account != want {
+				t.Errorf("account %q, want %q", got.Account, want)
+			}
 		})
 	}
 }
@@ -423,5 +427,40 @@ func TestTooManyConnectionsGoesOneAtATime(t *testing.T) {
 	}
 	if tooManyConnections(&mysql.MySQLError{Number: 1142}) || tooManyConnections(nil) {
 		t.Error("1142 or no error taken as too many connections")
+	}
+}
+
+// accountOfCase is the account TestFind's grants name: `dbtrail`@`%`, `root`@`%` or
+// `u`@`%`, as its first line names, "" with none.
+func accountOfCase(grants []string) string {
+	if len(grants) == 0 {
+		return ""
+	}
+	for _, who := range []string{"dbtrail", "root"} {
+		if strings.Contains(grants[0], "`"+who+"`") {
+			return "`" + who + "`@`%`"
+		}
+	}
+	return "`u`@`%`"
+}
+
+// #3528: the account a GRANT built from it names is the one SHOW GRANTS
+// prints, host part included, so the statement runs as written.
+func TestGrantAccount(t *testing.T) {
+	for line, want := range map[string]string{
+		"GRANT SELECT, SHOW VIEW ON `shop`.* TO `dbtrail`@`10.0.%`":                                          "`dbtrail`@`10.0.%`",
+		"GRANT RELOAD, PROCESS ON *.* TO `dbtrail`@`%` IDENTIFIED BY PASSWORD '*34C67B4B481AE7CF5F4B933D3B'": "`dbtrail`@`%`",
+		"GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION":                                "`root`@`localhost`",
+		"GRANT `r_shop`@`%` TO `u`@`%`":                                                                      "`u`@`%`",
+		"REVOKE SELECT ON `mysql`.* FROM `u`@`%`":                                                            "`u`@`%`",
+		"GRANT USAGE ON *.* TO `we``ird`@`h`":                                                                "`we``ird`@`h`",
+		"GRANT USAGE ON *.* TO 'old'@'h'":                                                                    "'old'@'h'",
+		"GRANT SELECT ON `a TO b`.* TO `u`@`%`":                                                              "`u`@`%`",
+		"SET DEFAULT ROLE ALL":                                                                               "",
+		"":                                                                                                   "",
+	} {
+		if got := grantAccount(line); got != want {
+			t.Errorf("%q: %q, want %q", line, got, want)
+		}
 	}
 }

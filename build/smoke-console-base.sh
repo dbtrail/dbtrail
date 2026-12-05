@@ -146,8 +146,9 @@ CREATE TABLE shop.items (id INT PRIMARY KEY, name VARCHAR(40));
 INSERT INTO shop.items VALUES (1,'one'),(2,'two'),(3,'three');
 CREATE VIEW shop.big_items AS SELECT * FROM shop.items WHERE id > 1;
 CREATE USER 'dbtrail'@'%' IDENTIFIED BY 'smoke-pw';
-GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';
-GRANT RELOAD, BACKUP_ADMIN, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';
+GRANT SELECT, SHOW VIEW ON `shop`.* TO 'dbtrail'@'%';
+GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';
 SQL
   plugin="$(source_sql -N -e "SELECT plugin FROM mysql.user WHERE user='dbtrail' AND host='%'")" \
     || fail "$src: could not read the user's plugin"

@@ -41,10 +41,10 @@ With a bare `docker run`, that restart is yours to set up.
 - A **source MySQL 8.0, 8.4 or 9.7** with `binlog_format = ROW` and
   `binlog_row_image = FULL`. Don't guess: `bintrail doctor` checks everything
   and prints copy-pasteable remediation for whatever is missing.
-- A MySQL user on the source with `REPLICATION SLAVE`, `REPLICATION CLIENT`,
-  and `SELECT` for capture, plus `RELOAD` (and `BACKUP_ADMIN` on
-  MySQL/Percona 8.0+) and `SHOW VIEW` for the first copy of your tables (the
-  baseline) and every later full read. On managed MySQL (RDS, Aurora, Cloud
+- A MySQL user on the source with `REPLICATION SLAVE` and `REPLICATION CLIENT`,
+  and `SELECT` and `SHOW VIEW` on each database to record, for capture and the
+  first copy of your tables (the baseline), plus `RELOAD` (and `BACKUP_ADMIN` on
+  MySQL/Percona 8.0+) for that copy and every later full read. On managed MySQL (RDS, Aurora, Cloud
   SQL) grant `LOCK TABLES` instead of `RELOAD` and `BACKUP_ADMIN`. See
   [streaming.md](./streaming.md#the-baseline-needs-a-lock-privilege-and-show-view).
 - An **index MySQL 8.0, 8.4 or 9.7** database for DBTrail's data (the Compose stack
