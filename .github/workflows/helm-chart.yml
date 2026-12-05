@@ -1,15 +1,16 @@
 # Lints and renders the Helm chart (deploy/helm/dbtrail), and checks that
 # wrong values are refused in words. It runs when the chart changes, and when
 # docker-compose.yml does: the chart's history store must stay the same MySQL,
-# with the same options.
+# with the same options. And when docs/CHANGELOG.md does: Chart.yaml must name
+# the newest release (check-version.sh).
 name: helm-chart
 
 on:
   push:
     branches: [main]
-    paths: ['deploy/helm/**', 'docker-compose.yml', '.github/workflows/helm-chart.yml']
+    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml']
   pull_request:
-    paths: ['deploy/helm/**', 'docker-compose.yml', '.github/workflows/helm-chart.yml']
+    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml']
 
 concurrency:
   group: helm-chart-${{ github.event.pull_request.number || github.run_id }}

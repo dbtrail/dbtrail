@@ -134,6 +134,15 @@ jobs:
         if: needs.main-ci-passed.outputs.vouched-by != 'main'
         run: go test ./... -count=1
 
+      # Always, whoever vouched for the tree: the Helm chart in this tag must
+      # install this release. The release commit sets Chart.yaml's version
+      # and appVersion; main's CI does not run on that commit, so this is
+      # where a stale chart is caught, before anything is published.
+      - name: The Helm chart names this release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash deploy/helm/check-version.sh "$TAG"
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:

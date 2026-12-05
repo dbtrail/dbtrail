@@ -1942,6 +1942,6 @@ jobs:
         run: bash scripts/check-test-image-registry.sh
       - name: What counts as a release commit (ci.yml release-commit, release-wait-for-ci.sh)
         run: |
-          shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh scripts/check-changelog-readers.sh
+          shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh scripts/check-changelog-readers.sh deploy/helm/check-version.sh deploy/helm/check-version_test.sh
           bash scripts/release-commit_test.sh
           bash scripts/check-changelog-readers.sh

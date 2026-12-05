@@ -119,5 +119,10 @@ refused "historyStore.externalDsnSecret" --set console.env.BINTRAIL_INDEX_DSN=x
 refused "port-password" --set router.env.BINTRAIL_CONSOLE_TOKEN=x
 release=$(printf 'a%.0s' {1..41}) refused "40 characters"
 
+# The chart is the newest release (the release commit sets it), and the check
+# itself does what it says.
+bash check-version.sh || fail "Chart.yaml is not the newest release of docs/CHANGELOG.md"
+bash check-version_test.sh >/dev/null || fail "check-version_test.sh failed: run it to see which case"
+
 [ "$bad" = 0 ] && echo "chart OK"
 exit "$bad"
