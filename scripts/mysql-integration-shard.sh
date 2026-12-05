@@ -6,7 +6,7 @@
 #   scripts/mysql-integration-shard.sh list <shard>     -> that shard's packages
 #   scripts/mysql-integration-shard.sh run <shard> <log> -> build and run them
 #   scripts/mysql-integration-shard.sh check-split <log> -> over every shard's
-#       log together: each test of the split package ran exactly once
+#       log together: each test of each split package ran exactly once
 #   scripts/mysql-integration-shard.sh collect <dir> <mysql> <log> -> what the
 #       `integration` job does with the results its shards uploaded: one
 #       result per shard, the newest attempt's, into one log
@@ -22,7 +22,8 @@
 # package that has no integration tests any more (renamed, moved, tests
 # deleted) stops the run instead of quietly running nothing.
 #
-# One package runs in THREE shards, split by test name: see SPLIT_PKG below.
+# Two packages run in more than one shard, split by test name: see
+# SPLIT_PARTS below.
 #
 # How: every test binary of the shard is compiled first, in parallel
 # (`go test -c`), then the binaries run ONE AT A TIME from their package
@@ -47,29 +48,44 @@ SHARD_COUNT=5
 #   4: internal/reconstruct (453 s) and the next three largest;
 #   5: every other package (about 250 s of small ones) and the rest of
 #      consoleapp (370 s), with mydumper.
-# Keep the catch-all shard the one with many small packages. consoleapp is
-# named in no shard here: SPLIT_PARTS and SPLIT_REST_SHARD below decide
-# where it runs.
+# Keep the catch-all shard the one with many small packages.
+#
+# internal/console then grew to 806-878 s of the 900 a package gets (main's
+# runs of 2026-12-05, all three versions), so it runs in two parts since
+# then (SPLIT_PARTS): its TestIntegration tests (412-458 s) in shard 1, the
+# rest of it (378-418 s) in shard 4. internal/readrouter, internal/oracle and
+# internal/pgshim (142-204 s) moved from shard 4 to shard 1 to make room.
+# Measured totals of that run with this placement (8.0 / 8.4 / 9.7): shard
+# 1 about 725 / 705 / 655 s, shard 4 about 900 / 985 / 760 s, the others as
+# before (shard 2, the longest, 1059 / 962 / 1106 s). No sixth shard: the
+# shards of that run already waited up to 7.5 minutes for a runner, and
+# three more jobs would wait in the same queue.
+#
+# A split package is named in no shard here: SPLIT_PARTS and SPLIT_REST
+# below decide where it runs.
 shard_list() {
   case "$1" in
-    1) echo "internal/console internal/cli internal/cascade internal/doctor internal/metadata" ;;
+    1) echo "internal/cli internal/cascade internal/doctor internal/metadata internal/readrouter internal/oracle internal/pgshim" ;;
     2) echo "internal/streamrun cmd/bintrail-mcp internal/icebergexport internal/shim" ;;
     3) echo "test/e2e internal/verify" ;;
-    4) echo "internal/reconstruct internal/readrouter internal/oracle internal/pgshim" ;;
+    4) echo "internal/reconstruct" ;;
     *) echo "" ;;
   esac
 }
 
+# A package too long for one run is split by test name. Each entry of
+# SPLIT_PARTS is "<package>:<shard>:<pattern>": that shard runs the tests of
+# the package whose name matches the pattern (-test.run). Each entry of
+# SPLIT_REST is "<package>:<shard>": that shard runs every other test of the
+# package (-test.skip with all its patterns joined). Every split package has
+# exactly one SPLIT_REST entry and at least one part. Each part is its own
+# run of the binary, with its own time limit (15 minutes, see run_shard).
+#
 # consoleapp alone reached 550 s of the 600 s a package gets (#2132), most of
 # it tests that start one worker process per SQL statement. In two parts, the
 # SQLCompare and Flashback tests together reached 588 s on their own (#2820),
-# so it now runs in three. Each entry of SPLIT_PARTS is "<shard>:<pattern>":
-# that shard runs the tests whose name matches the pattern (-test.run), and
-# shard SPLIT_REST_SHARD runs every other test of the package (-test.skip with
-# all the patterns joined). Each part is its own run of the binary, with its
-# own time limit (10 minutes when these were measured, 15 since 2026-11-21).
-# Measured on 2026-11-14 (8.0): SQLCompare 394 s, Flashback
-# 192 s, the rest 368 s. Keep each part under about 300 s. SQLCompare reached
+# so it now runs in three. Measured on 2026-11-14 (8.0): SQLCompare 394 s,
+# Flashback 192 s, the rest 368 s. Keep each part under about 300 s. SQLCompare reached
 # 543 s in main's run of the same day, and one more test of its own took it
 # past the 600 s (#2849), so it runs in two parts: the tests whose name goes
 # on with A to D (about 300 s in that run), and the others with the bare
@@ -77,25 +93,39 @@ shard_list() {
 # (about 440 s together): a shard runs one part of the package.
 #
 # Flashback stays in shard 2: two of its tests need the GTID source, which
-# ci.yml starts only in shard 2 (with internal/streamrun).
+# ci.yml starts only in shard 2 (with internal/streamrun). The rest of
+# consoleapp stays in shard 5, where ci.yml installs mydumper.
 #
-# Patterns that do not overlap, used both ways, cannot leave a test out or
-# run it twice as long as none has a "/" (with one, -test.run and -test.skip
-# stop being opposites). Two checks do not take that on trust:
+# internal/console: see the note above shard_list. Its two parts need no
+# server of their own, so they can move freely.
+#
+# Patterns of one package that do not overlap, used both ways, cannot leave a
+# test out or run it twice as long as none has a "/" (with one, -test.run and
+# -test.skip stop being opposites). Two checks do not take that on trust:
 #   - before running, each part must hold at least one test, the rest too,
-#     and no test may match two patterns (split_guard), so a pattern that
-#     stopped matching anything does not quietly move its tests elsewhere;
+#     and no test may match two patterns of its package (split_guard), so a
+#     pattern that stopped matching anything does not quietly move its tests
+#     elsewhere;
 #   - after every shard ran, the `integration` job reads their logs together
-#     and fails unless each test the binary lists ran exactly once
-#     (check-split).
-SPLIT_PKG="consoleapp"
+#     and fails unless each test each binary lists ran exactly once, inside
+#     a run of its own package (check-split).
 SPLIT_PARTS=(
-  '3:^TestIntegrationSQLCompare[A-D]'
-  '2:^TestIntegration(Flashback|SQLCompare($|[E-Z]))'
+  'consoleapp:3:^TestIntegrationSQLCompare[A-D]'
+  'consoleapp:2:^TestIntegration(Flashback|SQLCompare($|[E-Z]))'
+  'internal/console:1:^TestIntegration'
 )
-SPLIT_REST_SHARD=5
+SPLIT_REST=(
+  'consoleapp:5'
+  'internal/console:4'
+)
 
-# What check-split reads in the logs.
+# What check-split reads in the logs. Every line names the package after the
+# word (list, begin, end): two split packages can hold tests of the same
+# name. scripts/pg-console-tests.sh reads the begin and end lines too, by
+# their start: keep "<SPLIT_MARK> begin " and "<SPLIT_MARK> end" first. It
+# reads every split package's parts that way, internal/console's too: a test
+# there that skipped for want of a PostgreSQL would run in no job (the
+# PostgreSQL job runs consoleapp only), and that check names it.
 SPLIT_MARK="mysql-integration-shard: split"
 
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
@@ -122,11 +152,19 @@ integration_packages() {
   comm -13 <(printf '%s\n' "$plain") <(printf '%s\n' "$tagged") | awk '{print $1}'
 }
 
-# split_pattern <shard>: the pattern of the part that shard runs with
-# -test.run. Returns 1 when the shard runs no such part.
-split_pattern() {
+# split_packages: each split package once, as SPLIT_REST names them.
+split_packages() {
   local entry
-  for entry in "${SPLIT_PARTS[@]}"; do
+  for entry in ${SPLIT_REST[@]+"${SPLIT_REST[@]}"}; do
+    printf '%s\n' "${entry%%:*}"
+  done
+}
+
+# split_rest_shard <package>: the shard that runs the rest of that package.
+# Returns 1 when the package is not split.
+split_rest_shard() {
+  local entry
+  for entry in ${SPLIT_REST[@]+"${SPLIT_REST[@]}"}; do
     if [ "${entry%%:*}" = "$1" ]; then
       printf '%s\n' "${entry#*:}"
       return 0
@@ -135,70 +173,134 @@ split_pattern() {
   return 1
 }
 
-# split_skip: every part's pattern in one, for the rest's -test.skip. Each is
-# wrapped in (?:...) so a flag such as (?i) at the start of one cannot reach
-# the next.
-split_skip() {
-  local entry out=""
-  for entry in "${SPLIT_PARTS[@]}"; do
-    out="$out${out:+|}(?:${entry#*:})"
+# split_parts <package>: "<shard>:<pattern>" for each part of that package.
+split_parts() {
+  local entry
+  for entry in ${SPLIT_PARTS[@]+"${SPLIT_PARTS[@]}"}; do
+    if [ "${entry%%:*}" = "$1" ]; then
+      printf '%s\n' "${entry#*:}"
+    fi
   done
+}
+
+# split_pattern <package> <shard>: the pattern of the part of that package
+# the shard runs with -test.run. Returns 1 when the shard runs no such part.
+split_pattern() {
+  local part
+  while IFS= read -r part; do
+    if [ -n "$part" ] && [ "${part%%:*}" = "$2" ]; then
+      printf '%s\n' "${part#*:}"
+      return 0
+    fi
+  done <<<"$(split_parts "$1")"
+  return 1
+}
+
+# split_skip <package>: every pattern of that package in one, for the rest's
+# -test.skip. Each is wrapped in (?:...) so a flag such as (?i) at the start
+# of one cannot reach the next.
+split_skip() {
+  local part out=""
+  while IFS= read -r part; do
+    [ -n "$part" ] || continue
+    out="$out${out:+|}(?:${part#*:})"
+  done <<<"$(split_parts "$1")"
   printf '%s\n' "$out"
 }
 
-# split_runs_in <shard>: whether that shard runs a part of the split package.
+# split_runs_in <package> <shard>: whether that shard runs a part of it.
 split_runs_in() {
-  [ "$1" = "$SPLIT_REST_SHARD" ] || split_pattern "$1" >/dev/null
+  [ "$2" = "$(split_rest_shard "$1")" ] || split_pattern "$1" "$2" >/dev/null
 }
 
-# Refuses a split configuration that cannot add up to the package, before
-# any Go runs: what can be told without the test binary.
+# split_check_shard <entry> <shard>: the shard of a SPLIT_PARTS or SPLIT_REST
+# entry is one of the shards.
+split_check_shard() {
+  case "$2" in
+    '' | *[!0-9]*) die "split entry '$1': the shard must be a number" ;;
+    # Shards are matched as text ("01" is not shard 1), so only one
+    # spelling of each number is accepted.
+    0?*) die "split entry '$1': write the shard without a leading zero" ;;
+  esac
+  [ "$2" -ge 1 ] && [ "$2" -le "$SHARD_COUNT" ] \
+    || die "split entry '$1': shard $2 is not from 1 to $SHARD_COUNT"
+}
+
+# Refuses a split configuration that cannot add up to its packages, before
+# any Go runs: what can be told without the test binaries.
 split_config_guard() {
-  local entry shard pattern i seen=" "
-  [ "${#SPLIT_PARTS[@]}" -gt 0 ] || die "SPLIT_PARTS is empty: name at least one part, or stop splitting $SPLIT_PKG"
-  for entry in "${SPLIT_PARTS[@]}" "$SPLIT_REST_SHARD:rest"; do
+  local entry pkg rest shard pattern part i pkgs=" " seen
+  [ "${#SPLIT_REST[@]}" -gt 0 ] || die "SPLIT_REST is empty: name the shard that runs the rest of each split package"
+  [ "${#SPLIT_PARTS[@]}" -gt 0 ] || die "SPLIT_PARTS is empty: name at least one part, or stop splitting $(split_packages | paste -sd' ' -)"
+  for entry in "${SPLIT_REST[@]}"; do
     case "$entry" in
-      *:*) ;;
-      *) die "SPLIT_PARTS entry '$entry' is not <shard>:<pattern>" ;;
+      *:*:*) die "SPLIT_REST entry '$entry' is not <package>:<shard>" ;;
+      ?*:*) ;;
+      *) die "SPLIT_REST entry '$entry' is not <package>:<shard>" ;;
     esac
-    shard="${entry%%:*}"
-    pattern="${entry#*:}"
-    case "$shard" in
-      '' | *[!0-9]*) die "SPLIT_PARTS entry '$entry': the shard must be a number" ;;
-      # Shards are matched as text ("01" is not shard 1), so only one
-      # spelling of each number is accepted.
-      0?*) die "SPLIT_PARTS entry '$entry': write the shard without a leading zero" ;;
+    pkg="${entry%%:*}"
+    case "$pkg" in
+      *[[:space:]]*) die "SPLIT_REST entry '$entry': a package name has no spaces" ;;
     esac
-    [ "$shard" -ge 1 ] && [ "$shard" -le "$SHARD_COUNT" ] \
-      || die "SPLIT_PARTS entry '$entry': shard $shard is not from 1 to $SHARD_COUNT"
-    case "$seen" in
-      *" $shard "*) die "shard $shard runs two parts of $SPLIT_PKG (SPLIT_PARTS, SPLIT_REST_SHARD); a shard runs a package once" ;;
+    case "$pkgs" in
+      *" $pkg "*) die "SPLIT_REST names $pkg twice: a split package has one rest" ;;
     esac
-    seen="$seen$shard "
-    [ -n "$pattern" ] || die "SPLIT_PARTS entry '$entry' has an empty pattern, which matches every test"
-    case "$pattern" in
-      */*) die "SPLIT_PARTS pattern '$pattern' must not contain '/': with one, -test.run and -test.skip are not opposites" ;;
+    pkgs="$pkgs$pkg "
+    split_check_shard "$entry" "${entry#*:}"
+  done
+  for entry in "${SPLIT_PARTS[@]}"; do
+    case "$entry" in
+      ?*:*:*) ;;
+      *) die "SPLIT_PARTS entry '$entry' is not <package>:<shard>:<pattern>" ;;
+    esac
+    pkg="${entry%%:*}"
+    case "$pkgs" in
+      *" $pkg "*) ;;
+      *) die "SPLIT_PARTS entry '$entry' names $pkg, which SPLIT_REST does not: every split package needs the shard that runs its rest" ;;
     esac
   done
-  for ((i = 1; i < SHARD_COUNT; i++)); do
-    case " $(shard_list "$i") " in
-      *" $SPLIT_PKG "*) die "shard $i names the split package $SPLIT_PKG in shard_list; SPLIT_PARTS and SPLIT_REST_SHARD decide where it runs" ;;
-    esac
+  for pkg in $pkgs; do
+    seen=" $(split_rest_shard "$pkg") "
+    part=0
+    while IFS= read -r rest; do
+      [ -n "$rest" ] || continue
+      part=$((part + 1))
+      entry="$pkg:$rest"
+      shard="${rest%%:*}"
+      pattern="${rest#*:}"
+      split_check_shard "$entry" "$shard"
+      case "$seen" in
+        *" $shard "*) die "shard $shard runs two parts of $pkg (SPLIT_PARTS, SPLIT_REST); a shard runs a package once" ;;
+      esac
+      seen="$seen$shard "
+      [ -n "$pattern" ] || die "SPLIT_PARTS entry '$entry' has an empty pattern, which matches every test"
+      case "$pattern" in
+        */*) die "SPLIT_PARTS pattern '$pattern' must not contain '/': with one, -test.run and -test.skip are not opposites" ;;
+      esac
+    done <<<"$(split_parts "$pkg")"
+    [ "$part" -gt 0 ] || die "SPLIT_PARTS names no part of $pkg: name at least one, or take it out of SPLIT_REST"
+    for ((i = 1; i < SHARD_COUNT; i++)); do
+      case " $(shard_list "$i") " in
+        *" $pkg "*) die "shard $i names the split package $pkg in shard_list; SPLIT_PARTS and SPLIT_REST decide where it runs" ;;
+      esac
+    done
   done
 }
 
 shard_packages() {
-  local shard="$1" module all named pkg i seen=" "
+  local shard="$1" module all named="" pkg i seen=" "
   split_config_guard
   module="$(go list -m)"
   all="$(integration_packages)"
   [ -n "$all" ] || die "go list found no package with integration tests"
-  grep -qxF "$module/$SPLIT_PKG" <<<"$all" \
-    || die "the split package $SPLIT_PKG has no integration tests; update SPLIT_PKG"
+  # The split packages count as named, so the catch-all shard does not take
+  # them whole.
+  for pkg in $(split_packages); do
+    grep -qxF "$module/$pkg" <<<"$all" \
+      || die "the split package $pkg has no integration tests; update SPLIT_PARTS and SPLIT_REST"
+    named="$named$module/$pkg"$'\n'
+  done
 
-  # The split package counts as named, so the catch-all shard does not take
-  # it whole.
-  named="$module/$SPLIT_PKG"$'\n'
   for ((i = 1; i < SHARD_COUNT; i++)); do
     for pkg in $(shard_list "$i"); do
       grep -qxF "$module/$pkg" <<<"$all" \
@@ -214,10 +316,12 @@ shard_packages() {
   else
     comm -23 <(printf '%s\n' "$all" | sort) <(printf '%s' "$named" | sort)
   fi
-  # This shard's part of the split package, if it runs one.
-  if split_runs_in "$shard"; then
-    echo "$module/$SPLIT_PKG"
-  fi
+  # This shard's part of each split package that runs one here.
+  for pkg in $(split_packages); do
+    if split_runs_in "$pkg" "$shard"; then
+      echo "$module/$pkg"
+    fi
+  done
 }
 
 # The tests, examples and fuzz targets a test binary holds whose name matches
@@ -229,56 +333,68 @@ list_tests() {
   grep -E '^(Test|Example|Fuzz)' <<<"$out" || true
 }
 
-# Refuses a split that is not one, over the test binary: a part with no test
-# in it, a test two patterns match, or no test left for the rest. Every shard
-# that runs a part checks every part, so each refuses the same way.
+# split_guard <package> <dir> <bin>: refuses a split of that package that is
+# not one, over its test binary: a part with no test in it, a test two of its
+# patterns match, or no test left for the rest. Every shard that runs a part
+# checks every part of the package, so each refuses the same way.
 split_guard() {
-  local dir="$1" bin="$2" all entry pattern names matched="" n twice rest
+  local pkg="$1" dir="$2" bin="$3" all part shard pattern names matched="" n twice rest
   all="$(list_tests "$dir" "$bin" '.*' | wc -l | tr -d ' ')"
-  for entry in "${SPLIT_PARTS[@]}"; do
-    pattern="${entry#*:}"
+  while IFS= read -r part; do
+    [ -n "$part" ] || continue
+    shard="${part%%:*}"
+    pattern="${part#*:}"
     names="$(list_tests "$dir" "$bin" "$pattern")"
     n="$(printf '%s' "$names" | grep -c . || true)"
     [ "$n" -gt 0 ] \
-      || die "SPLIT_PARTS pattern '$pattern' (shard ${entry%%:*}) matches none of the $all tests of $SPLIT_PKG: its shard would run nothing"
-    echo "$SPLIT_PKG: shard ${entry%%:*} runs $n of $all tests ($pattern)"
+      || die "SPLIT_PARTS pattern '$pattern' (shard $shard) matches none of the $all tests of $pkg: its shard would run nothing"
+    echo "$pkg: shard $shard runs $n of $all tests ($pattern)"
     matched="$matched$names"$'\n'
-  done
+  done <<<"$(split_parts "$pkg")"
   twice="$(printf '%s' "$matched" | grep . | sort | uniq -d | head -n 5 | paste -sd' ' -)"
   [ -z "$twice" ] \
-    || die "two SPLIT_PARTS patterns match the same tests of $SPLIT_PKG ($twice): each would run twice"
+    || die "two SPLIT_PARTS patterns match the same tests of $pkg ($twice): each would run twice"
   rest="$(list_tests "$dir" "$bin" '.*' | grep -cvxF -f <(printf '%s' "$matched" | grep .) || true)"
   [ "$rest" -gt 0 ] \
-    || die "the SPLIT_PARTS patterns match all $all tests of $SPLIT_PKG: shard $SPLIT_REST_SHARD would run nothing"
-  echo "$SPLIT_PKG: shard $SPLIT_REST_SHARD runs the other $rest"
+    || die "the SPLIT_PARTS patterns match all $all tests of $pkg: shard $(split_rest_shard "$pkg") would run nothing"
+  echo "$pkg: shard $(split_rest_shard "$pkg") runs the other $rest"
 }
 
-# check-split: over the logs of every shard, concatenated. Each test the
-# binary of the split package lists must have started exactly once, inside one
-# of that package's runs.
+# check-split: over the logs of every shard, concatenated. For each split
+# package, each test its binary lists must have started exactly once, inside
+# one of that package's runs: a test of the same name in another split
+# package does not count for it.
 check_split() {
-  local log="$1" listed ran name n bad=0 total=0
+  local log="$1" pkg listed ran name n bad=0 pkgbad total
   [ -f "$log" ] || die "check-split: no log at $log"
-  listed="$(awk -v mark="$SPLIT_MARK list " 'index($0, mark) == 1 { print substr($0, length(mark) + 1) }' "$log" | sort -u)"
-  [ -n "$listed" ] || die "check-split: no shard listed the tests of $SPLIT_PKG"
-  # Top-level tests only (no "/"), between a part's begin and end marks. The
-  # name may follow other output on its line: a test that left a line
-  # unfinished does not hide the next one.
-  ran="$(awk -v begin="$SPLIT_MARK begin" -v end="$SPLIT_MARK end" '
-    index($0, begin) == 1 { inside = 1; next }
-    index($0, end) == 1 { inside = 0; next }
-    inside && match($0, /=== RUN   [^ \/]+$/) { print substr($0, RSTART + 10) }
-  ' "$log" | sort | uniq -c | awk '{ print $2 " " $1 }')"
-  while IFS= read -r name; do
-    total=$((total + 1))
-    n="$(awk -v t="$name" '$1 == t { print $2 }' <<<"$ran")"
-    if [ "${n:-0}" != 1 ]; then
-      echo "check-split: $SPLIT_PKG $name ran ${n:-0} times across the shards, want 1" >&2
-      bad=1
+  [ "${#SPLIT_REST[@]}" -gt 0 ] || die "check-split: SPLIT_REST names no split package"
+  while IFS= read -r pkg; do
+    total=0
+    listed="$(awk -v mark="$SPLIT_MARK list $pkg " 'index($0, mark) == 1 { print substr($0, length(mark) + 1) }' "$log" | sort -u)"
+    [ -n "$listed" ] || die "check-split: no shard listed the tests of $pkg"
+    # Top-level tests only (no "/"), between the begin and end marks of one
+    # of the package's parts. The name may follow other output on its line:
+    # a test that left a line unfinished does not hide the next one.
+    ran="$(awk -v begin="$SPLIT_MARK begin " -v end="$SPLIT_MARK end" -v pkg="$pkg" '
+      index($0, begin) == 1 { split(substr($0, length(begin) + 1), f, " "); inside = (f[1] == pkg); next }
+      index($0, end) == 1 { inside = 0; next }
+      inside && match($0, /=== RUN   [^ \/]+$/) { print substr($0, RSTART + 10) }
+    ' "$log" | sort | uniq -c | awk '{ print $2 " " $1 }')"
+    pkgbad=0
+    while IFS= read -r name; do
+      total=$((total + 1))
+      n="$(awk -v t="$name" '$1 == t { print $2 }' <<<"$ran")"
+      if [ "${n:-0}" != 1 ]; then
+        echo "check-split: $pkg $name ran ${n:-0} times across the shards, want 1" >&2
+        pkgbad=1
+        bad=1
+      fi
+    done <<<"$listed"
+    if [ "$pkgbad" = 0 ]; then
+      echo "check-split: each of the $total tests of $pkg ran exactly once"
     fi
-  done <<<"$listed"
-  [ "$bad" = 0 ] || die "check-split: the parts of $SPLIT_PKG do not add up to the package (SPLIT_PARTS, SPLIT_REST_SHARD)"
-  echo "check-split: each of the $total tests of $SPLIT_PKG ran exactly once"
+  done <<<"$(split_packages)"
+  [ "$bad" = 0 ] || die "check-split: the parts of a split package do not add up to the package (SPLIT_PARTS, SPLIT_REST)"
 }
 
 # collect: reads the results the shards of one MySQL version uploaded, as
@@ -383,7 +499,7 @@ collect() {
 
 run_shard() {
   local shard="$1" log="$2" bindir t0 status=0 pkg dir bin rc start elapsed ran=0 dirs
-  local list module label name pattern
+  local list module label name pattern rel
   local -a pkgs=() part=()
   # Not a process substitution: a refusal inside shard_packages must stop the
   # run, not leave it with a partial list.
@@ -412,32 +528,33 @@ run_shard() {
       status=1
       continue
     fi
-    # The split package: which part of its tests this shard runs, and what
+    # A split package: which part of its tests this shard runs, and what
     # check-split needs in the log (the full list goes to the log file only).
     part=()
     label=""
-    if [ "$pkg" = "$module/$SPLIT_PKG" ]; then
-      split_guard "$dir" "$bin"
-      if pattern="$(split_pattern "$shard")"; then
+    rel="${pkg#"$module"/}"
+    if split_rest_shard "$rel" >/dev/null; then
+      split_guard "$rel" "$dir" "$bin"
+      if pattern="$(split_pattern "$rel" "$shard")"; then
         # Wrapped as in split_skip: -test.run splits a pattern on a top-level
         # "|", which would change what a flag such as (?i) covers, while
         # -test.list (split_guard) reads the pattern whole.
         part=("-test.run=(?:$pattern)")
-      elif [ "$shard" = "$SPLIT_REST_SHARD" ]; then
-        part=("-test.skip=$(split_skip)")
+      elif [ "$shard" = "$(split_rest_shard "$rel")" ]; then
+        part=("-test.skip=$(split_skip "$rel")")
       else
-        die "shard $shard runs $SPLIT_PKG but no part of it (SPLIT_PARTS, SPLIT_REST_SHARD)"
+        die "shard $shard runs $rel but no part of it (SPLIT_PARTS, SPLIT_REST)"
       fi
       label=$'\t'"[${part[0]}]"
       list_tests "$dir" "$bin" '.*' | while IFS= read -r name; do
-        printf '%s list %s\n' "$SPLIT_MARK" "$name"
+        printf '%s list %s %s\n' "$SPLIT_MARK" "$rel" "$name"
       done >>"$log"
-      printf '%s begin %s\n' "$SPLIT_MARK" "${part[0]}" | tee -a "$log"
+      printf '%s begin %s %s\n' "$SPLIT_MARK" "$rel" "${part[0]}" | tee -a "$log"
     fi
     start="$(now)"
     set +e
     # The flags `go test -v -count=1` passes, with 15 minutes for a package
-    # (or a part of the split one) where `go test` gives 10: internal/console
+    # (or a part of a split one) where `go test` gives 10: internal/console
     # reached 558 s of 600 on 8.0 on 2026-11-21, and the next test of its own
     # would have failed every pull request on time alone. Shard 1, which runs
     # it, took about 1100 s of tests that day, inside the job's 40 minutes.
@@ -449,7 +566,7 @@ run_shard() {
     set -e
     if [ -n "$label" ]; then
       # On its own line whatever the binary left unfinished.
-      printf '\n%s end\n' "$SPLIT_MARK" | tee -a "$log"
+      printf '\n%s end %s\n' "$SPLIT_MARK" "$rel" | tee -a "$log"
     fi
     elapsed="$(awk -v a="$start" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }')"
     if [ "$rc" = 0 ]; then
