@@ -17,7 +17,11 @@ disk, its backups and its upgrades are yours ([SUPPORT.md](SUPPORT.md)).
 
 ## Install
 
-You need `kubectl`, Helm 3 or 4, and a default StorageClass.
+You need `kubectl`, Helm 3 or 4, and a default StorageClass. A new EKS cluster
+has none: its `gp2` class is not the default. Add the EBS CSI driver add-on, then
+mark a class as the default or name it in `state.storageClass` and
+`historyStore.storageClass`. Without one, both volumes stay `Pending` with "no
+storage class is set".
 
 ```bash
 git clone --depth 1 https://github.com/dbtrail/dbtrail
@@ -37,7 +41,8 @@ quarter of the history store's limit.
 ### A user in your MySQL
 
 DBTrail connects from a pod, so the user's host is the **pod network** of your
-cluster (`10.42.%` on k3s; ask your cluster for its own). Any pod of the cluster
+cluster (`10.42.%` on k3s; on EKS the VPC range, `192.168.%` for a cluster made
+by eksctl; ask your cluster for its own). Any pod of the cluster
 can then try that login: its password, and a NetworkPolicy if you have one, are
 what stop it. For a MySQL outside the cluster, the host is the address your
 nodes leave with.
@@ -231,6 +236,15 @@ uninstall and an install. Memory, at the most, with 2 million rows updated, read
 in full and joined at the same time: console 2.5 GB, router 1.3 GB, history store
 3.3 GB (1.6 GB without its file cache); nothing was stopped for memory.
 
-Not tested: EKS or another managed cluster, network volumes, x86, Argo CD, an
+A shorter run on EKS 1.37 (two x86 nodes, t3a.large, EBS gp3 volumes through the
+EBS CSI driver, DBTrail 0.164.0, the smaller values of [Install](#install)), with
+MySQL 8.4.9 in the cluster as the source: install, the first copy, 1,500 rows
+inserted during the test (1,500 in the history, none twice), reads on port 3309
+from the copy and from MySQL, `--ssl-mode=VERIFY_CA` with the port's certificate,
+the web interface, and an uninstall and an install that took the history back.
+The kernel settings of the history store's pod were accepted, and no load
+balancer was made. Not run there: failover, node loss, upgrade.
+
+Not tested: another managed cluster, Argo CD, an
 Ingress, NetworkPolicies, MariaDB as the source, a Kubernetes older than 1.37
 (1.29 is the oldest that takes the keepalive settings).
