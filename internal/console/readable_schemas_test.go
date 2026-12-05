@@ -184,7 +184,7 @@ func TestCheckSourceNotAsked(t *testing.T) {
 		t.Errorf("saved %d, started %d", srv.cm.reg.Len(), len(ctrl.started))
 	}
 	// Read on the Connect screen too, which has no Schemas field.
-	if !strings.Contains(c.Remediation, "Schemas in the web interface's full form (Open the full form, on the Connect screen)") {
+	if !strings.Contains(c.Remediation, `the Schemas field of "+ Add server" in the web interface`) {
 		t.Errorf("the fix sends nowhere the Connect screen has: %s", c.Remediation)
 	}
 

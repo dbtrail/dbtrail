@@ -133,8 +133,9 @@ func sourceAccount(dsn string) string {
 }
 
 // nameThemHow is where databases are named by hand. Not "the Schemas field"
-// alone: the Connect screen, where this is often read, has none.
-const nameThemHow = "--schemas with `server add`, or Schemas in the web interface's full form (Open the full form, on the Connect screen)"
+// alone: the Connect screen, where this is often read, has none; the
+// "+ Add server" form does.
+const nameThemHow = "--schemas with `server add`, or the Schemas field of \"+ Add server\" in the web interface"
 
 // MaxNamesSaid is how many database names a sentence says before "and N
 // more": a source can hold thousands, and a line of every one is no answer.
