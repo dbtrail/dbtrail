@@ -1,0 +1,10 @@
+apiVersion: v2
+name: dbtrail-postgres
+description: DBTrail for PostgreSQL on Kubernetes. Capture, the web interface, the PostgreSQL port and the history store.
+type: application
+version: 0.165.0
+appVersion: "0.165.0"
+home: https://www.dbtrail.com/postgresql
+sources:
+  - https://github.com/dbtrail/dbtrail
+kubeVersion: ">=1.29.0-0"

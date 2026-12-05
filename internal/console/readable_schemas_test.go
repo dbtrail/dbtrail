@@ -136,7 +136,9 @@ func TestCheckRefusesAUserThatReadsNothing(t *testing.T) {
 		res  readableschemas.Result
 		want []string
 	}{
-		{"nothing", readableschemas.Result{}, []string{"'dbtrail'@'<host>' can read no database", "GRANT SELECT, SHOW VIEW ON `<database>`.* TO 'dbtrail'@'<host>';", "SELECT on single tables is not enough"}},
+		{"nothing", readableschemas.Result{}, []string{"'dbtrail'@'<host>' can read no database", "GRANT SELECT, SHOW VIEW ON <database>.* TO 'dbtrail'@'<host>';", "SELECT on single tables is not enough"}},
+		// #3528: the account SHOW GRANTS printed, so the GRANT runs as written.
+		{"the account the source names", readableschemas.Result{Account: "`dbtrail`@`10.0.%`", Role: true}, []string{"`dbtrail`@`10.0.%` can read no database", "  GRANT SELECT, SHOW VIEW ON <database>.* TO `dbtrail`@`10.0.%`;\n", "SET DEFAULT ROLE ALL TO `dbtrail`@`10.0.%`;"}},
 		{"other privileges", readableschemas.Result{Unreadable: []string{"shop"}}, []string{"it has other privileges on shop, not SELECT on the whole database", "To record one it reads only in part anyway, name it: --schemas"}},
 		{"a role", readableschemas.Result{Role: true}, []string{"SET DEFAULT ROLE ALL TO 'dbtrail'@'<host>';"}},
 		{"unlisted only", readableschemas.Result{Unlisted: []string{"a,b"}}, []string{`it reads "a,b", a name a comma-separated list`}},
@@ -159,7 +161,12 @@ func TestCheckRefusesAUserThatReadsNothing(t *testing.T) {
 			if tc.name != "other privileges" && strings.Contains(text, "in part") {
 				t.Errorf("naming a database read in part is offered with none:\n%s", text)
 			}
-			if tc.name != "a role" && strings.Contains(text, "ROLE") {
+			// <database> unquoted: run without its name it is a syntax error, never
+			// a grant on a database named "<database>".
+			if strings.Contains(text, "`<database>`") || (tc.res.Account != "" && strings.Contains(text, "<host>")) {
+				t.Errorf("a GRANT that runs as written on the wrong thing:\n%s", text)
+			}
+			if tc.name != "a role" && tc.name != "the account the source names" && strings.Contains(text, "ROLE") {
 				t.Errorf("a role is mentioned with none granted:\n%s", text)
 			}
 			if srv.cm.reg.Len() != 0 || len(ctrl.started) != 0 {

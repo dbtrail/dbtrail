@@ -152,13 +152,21 @@ nothing and forwards nothing.
 Without --flavor postgres, DBTrail's user, if it does not exist yet:
 
   CREATE USER 'dbtrail'@'%' IDENTIFIED BY <a password>;
-  GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';
-  GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';
+  GRANT SELECT, SHOW VIEW ON shop.* TO 'dbtrail'@'%';
+  GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';
+
+Run the second line once per database to record (shop here). Without
+--schemas, DBTrail records the databases its user can read. A database
+created later is not recorded until you grant it and name it: server edit
+--schemas.
+SELECT on *.* records every database, those made later too, and also lets
+DBTrail's user read the mysql schema, password hashes included.
 
 With --flavor mariadb there is no BACKUP_ADMIN: leave that word out. On
 Amazon RDS and Aurora the last line is these two instead:
 
-  GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';
   GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';`,
 	// Not cobra.NoArgs: its error repeats the argument, and the argument a
 	// mysql user leaves here is a password (`-p SECRET`).

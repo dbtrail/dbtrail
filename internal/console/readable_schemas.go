@@ -90,6 +90,12 @@ func (p readablePick) refusal(user string) (detail, remediation string) {
 	case p.res.All || len(p.res.Schemas) > 0:
 		return "", ""
 	}
+	// The account as the source names it, so the GRANT below runs as written
+	// (#3528): the DSN gives the user and not the host part, and '<host>'
+	// pasted as it is fails (1410 on MySQL, 1133 on MariaDB).
+	if p.res.Account != "" {
+		user = p.res.Account
+	}
 	detail = user + " can read no database"
 	if len(p.res.Unreadable) > 0 {
 		detail += "; it has other privileges on " + NamesUpTo(p.res.Unreadable, MaxNamesSaid, false) + ", not SELECT on the whole database"
@@ -97,8 +103,8 @@ func (p readablePick) refusal(user string) (detail, remediation string) {
 	if len(p.res.Unlisted) > 0 {
 		detail += "; it reads " + NamesUpTo(p.res.Unlisted, MaxNamesSaid, true) + ", a name a comma-separated list of databases cannot hold (a comma, or a space at an end)"
 	}
-	remediation = "Let it read the databases to record, on the source:\n\n" +
-		"  GRANT SELECT, SHOW VIEW ON `<database>`.* TO " + user + ";\n\n" +
+	remediation = "Let it read the databases to record, on the source, once per database with its name in place of <database>:\n\n" +
+		"  GRANT SELECT, SHOW VIEW ON <database>.* TO " + user + ";\n\n" +
 		"SELECT on single tables is not enough: DBTrail records and copies whole databases."
 	if len(p.res.Unreadable) > 0 {
 		remediation += "\nTo record one it reads only in part anyway, name it: " + nameThemHow + "."

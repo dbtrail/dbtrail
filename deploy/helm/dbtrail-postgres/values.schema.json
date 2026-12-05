@@ -1,0 +1,72 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {"type": "object"},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string"}
+      }
+    },
+    "existingSecret": {"type": "string"},
+    "console": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowedHosts": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9.-]+$"}},
+        "env": {"$ref": "#/definitions/env"},
+        "envFromSecret": {"type": "string"},
+        "resources": {"$ref": "#/definitions/resources"}
+      }
+    },
+    "router": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "env": {"$ref": "#/definitions/env"},
+        "envFromSecret": {"type": "string"},
+        "resources": {"$ref": "#/definitions/resources"}
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "size": {"$ref": "#/definitions/size"},
+        "storageClass": {"type": "string"}
+      }
+    },
+    "historyStore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "externalDsnSecret": {"type": "string"},
+        "image": {"type": "string", "minLength": 1},
+        "bufferPool": {"type": "string", "pattern": "^[1-9][0-9]*[MG]$"},
+        "resources": {"$ref": "#/definitions/resources"},
+        "size": {"$ref": "#/definitions/size"},
+        "storageClass": {"type": "string"}
+      }
+    }
+  },
+  "definitions": {
+    "env": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[A-Z][A-Z0-9_]*$"},
+      "additionalProperties": {"type": "string"}
+    },
+    "size": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti|M|G|T)$"},
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": {"type": "object"},
+        "limits": {"type": "object"}
+      }
+    }
+  }
+}

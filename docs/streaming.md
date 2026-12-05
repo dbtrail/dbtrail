@@ -10,30 +10,39 @@ Before streaming (or monitoring a source from the web interface's "+ Add server"
 
 ```sql
 CREATE USER 'dbtrail'@'%' IDENTIFIED BY <choose a password>;
-GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';
+GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';
+GRANT SELECT, SHOW VIEW ON `shop`.* TO 'dbtrail'@'%';      -- once per database to record
 -- For the first copy of your tables (the baseline) and every later full read.
 -- MySQL/Percona 8.0 or later:
-GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';
 -- MariaDB and MySQL 5.7 have no BACKUP_ADMIN; run this instead:
--- GRANT RELOAD, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+-- GRANT RELOAD, PROCESS ON *.* TO 'dbtrail'@'%';
 -- Managed MySQL (RDS, Aurora, Cloud SQL) and RDS for MariaDB: run this
 -- instead of GRANT RELOAD:
--- GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+-- GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';
+-- On Amazon RDS or Aurora only: the source check reads the binlog retention here.
+-- GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';
 ```
 
 Put a password of your own in quotes where it says `<choose a password>`. As written, MySQL refuses the line on purpose, so no user is created with a password copied from this page. On MariaDB or MySQL 5.7, run the `CREATE USER` line on its own first and check it worked: there, a `GRANT` to a user that does not exist can create it with no password.
 
-Run both `GRANT` lines. The first one is what capture uses, and each privilege in it maps to exactly one thing DBTrail does:
+A MySQL or MariaDB added with no schemas named (the **Schemas** field of the server left blank, no `--schemas` on the command line) records the databases its user can read, saved as its list, so the grant is the only place you name them. A database created later is not recorded until you grant it and name it (`server edit --schemas`, or **Schemas** on the server's page). In a `GRANT`, `_` and `%` in a database name match any character, so `` `shop_eu` `` also covers a database named `shopXeu`.
+
+Run the first three `GRANT` lines. The first two are what capture uses, and each privilege in them maps to exactly one thing DBTrail does:
 
 | Privilege | Why DBTrail needs it |
 |---|---|
 | `REPLICATION SLAVE` | Consume the binlog event stream — DBTrail registers as a replica (`COM_BINLOG_DUMP`). |
 | `REPLICATION CLIENT` | Discover the start position and detect gaps: `SHOW BINARY LOG STATUS` / `SHOW MASTER STATUS`, `SHOW BINARY LOGS`, `@@gtid_purged`, `@@gtid_executed`. |
-| `SELECT` | Snapshot the schema (column types, primary keys, foreign keys) from `information_schema`, and run the preflight checks. |
+| `SELECT` on each recorded database | Snapshot the schema (column types, primary keys, foreign keys) from `information_schema`, run the preflight checks, and read the tables for the first copy. |
 
-DBTrail **never writes to the source**, and nothing on the capture path ever locks it. Capture does not use `RELOAD`, `LOCK TABLES`, `PROCESS`, `SHOW VIEW`, or `EXECUTE`. The second `GRANT` is for the baseline, below.
+DBTrail **never writes to the source**, and nothing on the capture path ever locks it. Capture does not use `RELOAD`, `LOCK TABLES`, `PROCESS`, `SHOW VIEW`, or `EXECUTE`. The `SHOW VIEW` of the second `GRANT` and the whole third one are for the baseline, below. The two `REPLICATION` privileges and the baseline's `RELOAD`, `BACKUP_ADMIN` and `PROCESS` exist only globally in MySQL, so they stay `ON *.*`; `SELECT` is the one to scope.
 
-This account is for capture alone. The MySQL port (served by `bintrail-console router`) never forwards statements with it under [Engine Routing](time-travel-sql.md#engine-routing-mysql-answers-the-copy-takes-the-heavy-reads): it uses a server's [forwarding account](time-travel-sql.md#the-forwarding-account), a second user you create for it, and does not forward for a server that has none (the copy answers that server alone). What this account reads is every table its `SELECT` covers, and `SELECT ON *.*` covers the `mysql` schema too, password hashes included; the least-privilege variant below bounds it to the monitored schemas.
+`SELECT` must cover **every column of every recorded table**, or the schema snapshot fails with `no columns found for the requested schemas`.
+
+**Every database, with no list.** `GRANT SELECT, SHOW VIEW ON *.*` in place of the per-database line records every database, those created later too, and also lets this user read the `mysql` schema, password hashes included, and every database DBTrail does not record. Revoking `SELECT` on `mysql.*` from it keeps every database: DBTrail never records the system schemas.
+
+This account is for capture alone. The MySQL port (served by `bintrail-console router`) never forwards statements with it under [Engine Routing](time-travel-sql.md#engine-routing-mysql-answers-the-copy-takes-the-heavy-reads): it uses a server's [forwarding account](time-travel-sql.md#the-forwarding-account), a second user you create for it, and does not forward for a server that has none (the copy answers that server alone). What this account reads is every table its `SELECT` covers, which with `SELECT ON *.*` includes the `mysql` schema, password hashes included.
 
 <a id="if-you-also-want-baselines-add-a-lock-privilege-and-show-view"></a>
 
@@ -58,9 +67,11 @@ baseline is a `mydumper` run, and it needs:
 
 ```sql
 -- MySQL/Percona 8.0 or later:
-GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';
 -- MariaDB and MySQL 5.7 (BACKUP_ADMIN does not exist there):
--- GRANT RELOAD, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+-- GRANT RELOAD, PROCESS ON *.* TO 'dbtrail'@'%';
+-- And on each database to record, as in the first block:
+GRANT SELECT, SHOW VIEW ON `shop`.* TO 'dbtrail'@'%';
 ```
 
 `PROCESS` lets the read see every connection's running statement, so it waits
@@ -141,24 +152,7 @@ back to a snapshot it cannot vouch for. The low-privilege escape hatches are
 snapshot, so expect it to refuse on a write-active source) and `no-lock` (accepts
 a torn snapshot — see [dump-and-baseline.md](dump-and-baseline.md)).
 
-**Least-privilege variant, for a server that captures chosen schemas.** `SELECT ON *.*` covers every schema on the server, MySQL's own `mysql` schema with its account tables included, and capture reads none of that. When you name the schemas to capture (the **Schemas** field of the server, `--schemas` on the command line), grant `SELECT` on those alone. It is the only privilege you can scope: the two `REPLICATION` grants are global-only in MySQL.
-
-```sql
-CREATE USER 'dbtrail'@'%' IDENTIFIED BY <choose a password>;
-GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';
-GRANT SELECT ON `shop`.* TO 'dbtrail'@'%';      -- repeat per monitored schema
--- On Amazon RDS or Aurora only: the source check reads the binlog retention here.
--- GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';
-```
-
-The web interface writes this block for you: type the schemas in **Schemas** on the server's form and the SQL it shows grants `SELECT` on those, one line each. A MySQL or MariaDB added with **Schemas** left blank records the schemas its user can read: every one with the global grant of the first block, or, with a scoped grant like this one, the schemas it covers when the server is added, saved as its list (a schema created later is recorded once you name it). Revoking `SELECT` on `mysql.*` from a global grant keeps every schema: DBTrail never records the system schemas.
-
-In a `GRANT`, `_` and `%` in a schema name match any character, so `` `shop_eu` `` also covers a schema named `shopXeu`.
-
-The baseline `GRANT` from the first block stays as written: `RELOAD` and
-`BACKUP_ADMIN` are global-only as well.
-
-If you scope `SELECT`, it must cover **every column of every monitored table**, or the schema snapshot fails with `no columns found for the requested schemas`.
+The web interface writes the grant for you: type the databases in **Schemas** on the server's form and the SQL it shows grants `SELECT` and `SHOW VIEW` on those, one line each.
 
 > The source must also have `binlog_format = ROW` and `binlog_row_image = FULL`. The preflight check (and `bintrail doctor`) refuses to start otherwise — verify with `SHOW VARIABLES LIKE 'binlog_%';`. Set `binlog_row_image = FULL` **server-wide**: the preflight only sees its own connection, so a per-session `SET SESSION binlog_row_image = MINIMAL`/`NOBLOB` on another connection still writes partial images that index as incomplete (unsupported — see [SUPPORT.md](./SUPPORT.md)). Also keep `binlog_row_value_options` clear of `PARTIAL_JSON`, which logs only a JSON diff.
 

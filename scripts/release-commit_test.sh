@@ -30,13 +30,14 @@ fail=0
 # case <name> <want exit> <parents csv> [BEFORE] -- <status:path>...
 # CHART_PATCH, when set, is the diff GitHub shows for the chart's Chart.yaml
 # (unset: no patch field, as GitHub does for a diff too large to show).
+# PG_CHART_PATCH is the same for the PostgreSQL chart's; unset, CHART_PATCH.
 case_() {
   local name="$1" want="$2" parents="$3" before="$4"
   shift 4
   local files="[]" f
   for f in "$@"; do
-    files="$(jq -c --arg s "${f%%:*}" --arg p "${f#*:}" --arg patch "${CHART_PATCH--}" \
-      '. + [{status: $s, filename: $p} + (if $p == "deploy/helm/dbtrail/Chart.yaml" and $patch != "-" then {patch: $patch} else {} end)]' <<<"$files")"
+    files="$(jq -c --arg s "${f%%:*}" --arg p "${f#*:}" --arg patch "${CHART_PATCH--}" --arg pgpatch "${PG_CHART_PATCH-${CHART_PATCH--}}" \
+      '. + [{status: $s, filename: $p} + (if $p == "deploy/helm/dbtrail/Chart.yaml" and $patch != "-" then {patch: $patch} elif $p == "deploy/helm/dbtrail-postgres/Chart.yaml" and $pgpatch != "-" then {patch: $pgpatch} else {} end)]' <<<"$files")"
   done
   jq -n --arg parents "$parents" --argjson files "$files" \
     '{parents: ($parents | split(",") | map(select(. != "")) | map({sha: .})), files: $files}' \
@@ -115,6 +116,26 @@ case_ "another file of the chart" 1 p1 "" \
   modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/dbtrail/values.yaml
 CHART_PATCH="$bump" case_ "the release commit with the chart, pushed with others" 1 p1 p0 \
   modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/dbtrail/Chart.yaml
+
+# The PostgreSQL chart's Chart.yaml moves the same two lines, by the same rule.
+pg=deploy/helm/dbtrail-postgres/Chart.yaml
+CHART_PATCH="$bump" case_ "release commit with both charts' versions" 0 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/dbtrail/Chart.yaml modified:$pg
+CHART_PATCH="$bump" case_ "release commit with the PostgreSQL chart's version alone" 0 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:$pg
+CHART_PATCH="$bump" PG_CHART_PATCH=$'@@ -2,7 +2,7 @@\n-version: 0.164.0\n+version: 0.165.0\n-description: a\n+description: b' \
+  case_ "the PostgreSQL chart changes another line too" 1 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/dbtrail/Chart.yaml modified:$pg
+CHART_PATCH="$bump" PG_CHART_PATCH="" case_ "the PostgreSQL chart's diff is empty" 1 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/dbtrail/Chart.yaml modified:$pg
+CHART_PATCH="$bump" PG_CHART_PATCH=- case_ "the PostgreSQL chart's diff is too large to show" 1 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/dbtrail/Chart.yaml modified:$pg
+CHART_PATCH="$bump" case_ "the PostgreSQL chart added" 1 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md added:$pg
+case_ "another file of the PostgreSQL chart" 1 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/dbtrail-postgres/values.yaml
+CHART_PATCH="$bump" case_ "a Chart.yaml that is not one of the two" 1 p1 "" \
+  modified:docs/CHANGELOG.md removed:docs/changelog.d/3320.md modified:deploy/helm/other/Chart.yaml
 
 # GitHub not answering is "cannot tell", never "yes".
 export FAKE_GH_FAIL=1

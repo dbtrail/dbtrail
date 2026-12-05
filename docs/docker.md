@@ -184,11 +184,11 @@ is no limit.
 Notes:
 
 - `SOURCE_DSN` is the MySQL you want to watch. The user needs
-  `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT`, plus, for
-  baselines (point-consistent by default), `RELOAD` (and `BACKUP_ADMIN` on
-  MySQL/Percona 8.0+) and `SHOW VIEW`. On managed MySQL (RDS, Aurora,
-  Cloud SQL) the default lock mode is not available: grant `LOCK TABLES` and
-  `SHOW VIEW` instead. The console's snapshots then use `lock-all` on their
+  `REPLICATION SLAVE` and `REPLICATION CLIENT`, and `SELECT` and `SHOW VIEW`
+  on each database to record, plus, for baselines (point-consistent by
+  default), `RELOAD` (and `BACKUP_ADMIN` on MySQL/Percona 8.0+). On managed
+  MySQL (RDS, Aurora, Cloud SQL) the default lock mode is not available:
+  grant `LOCK TABLES` instead of `RELOAD`. The console's snapshots then use `lock-all` on their
   own (an Amazon RDS or Aurora host name picks it, and a refused default is
   retried once with it); `BASELINE_LOCK_MODE` in `.env` only overrides that
   choice. A MySQL on the
