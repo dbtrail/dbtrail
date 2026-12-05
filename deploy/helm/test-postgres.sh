@@ -191,11 +191,14 @@ release=$(printf 'a%.0s' {1..41}) refused "40 characters"
 # install, the refusals, and the names in the cluster. The history store's
 # image, its variables and its paths are the one exception.
 # helm template leaves NOTES.txt out, and helm install --dry-run asks for a
-# cluster: the notes are rendered from a copy of the chart, as a template.
+# cluster: the notes are rendered from a copy of the chart, as the text of a
+# YAML block.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -R "$chart" "$tmp/c"
-mv "$tmp/c/templates/NOTES.txt" "$tmp/c/templates/notes.yaml"
+{ echo '{{- define "notes" }}'; cat "$chart/templates/NOTES.txt"; echo '{{- end }}'; } >"$tmp/c/templates/_notes.tpl"
+rm "$tmp/c/templates/NOTES.txt"
+printf 'notes: |\n{{- include "notes" . | nindent 2 }}\n' >"$tmp/c/templates/notes.yaml"
 notes=$(helm template t "$tmp/c" --show-only templates/notes.yaml) || fail "the notes do not render"
 has "$notes" "rollout status statefulset/t"
 has "$notes" "port=5433"
