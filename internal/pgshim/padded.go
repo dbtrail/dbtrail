@@ -277,6 +277,13 @@ func paddedUseOrdered(toks []rtToken, types map[string][]string, mainOrder bool)
 // of the exemptions of padded_star.go and padded_lists.go, to tell whether
 // one of them is what let it pass (paddedForNoSource).
 func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) string {
+	return paddedReadExcept(toks, types, exemptions, nil)
+}
+
+// paddedReadExcept is paddedRead with the positions of keywords, words of
+// PostgreSQL's syntax there, read as no name (keywordNotColumn): the rule of
+// user_types.go reads them so. A char(n) column is read with none.
+func paddedReadExcept(toks []rtToken, types map[string][]string, exemptions bool, keywords map[int]bool) string {
 	anyPadded, allSized := paddedAmong(types)
 	if !anyPadded {
 		// A char(n) the view trims is reached without its name as any other
@@ -542,6 +549,9 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 					return fmt.Sprintf("the table %q, which holds a char(n) column, given the name %q, which the port reads as a keyword", n, a.text) + otherRows
 				}
 			}
+			if keywords[i] {
+				continue
+			}
 			padded, sized := paddedKind(types, n)
 			if !padded {
 				continue
@@ -590,7 +600,7 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 	// (SELECT c AS x ... WHERE x = 'ab', which the copy's engine takes), or
 	// the table's whole row (count(DISTINCT a), a = b).
 	for i, t := range toks {
-		if !name(t) {
+		if !name(t) || keywords[i] {
 			continue
 		}
 		n := strings.ToLower(t.text)
