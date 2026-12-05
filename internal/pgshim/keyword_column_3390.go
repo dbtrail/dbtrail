@@ -23,7 +23,7 @@ func keywordNotColumn(toks []rtToken, i int) bool {
 		return false
 	}
 	word := func(j int, words ...string) bool {
-		if j < 0 || j >= len(toks) || toks[j].kind != rtWord || isOpTok(toks, j-1, ".") {
+		if j < 0 || j >= len(toks) || toks[j].kind != rtWord {
 			return false
 		}
 		for _, w := range words {

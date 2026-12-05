@@ -55,6 +55,10 @@ func TestKeywordNotColumn_leftToTheCopy(t *testing.T) {
 		// An alias spelled like the column.
 		`SELECT id AS by FROM v`,
 		`SELECT id AS "by" FROM v ORDER BY id`,
+		`SELECT id AS year FROM v ORDER BY id`,
+		// A column shown under a name spelled like a keyword, the keyword
+		// written again.
+		`SELECT year AS by FROM v ORDER BY id`,
 		// The words inside a comment or a string.
 		`SELECT id FROM v /* WHERE by = 'x' ORDER BY year */ ORDER BY id`,
 		"SELECT id FROM v -- WHERE first = 'x'\nORDER BY id",
@@ -111,6 +115,8 @@ func TestKeywordNotColumn_realUseRefused(t *testing.T) {
 		`SELECT year FROM v WHERE year = '\x00'`,
 		`SELECT CAST(by AS text) FROM v`,
 		`SELECT extract(year FROM d) FROM v WHERE year = '\x00'`,
+		`SELECT extract(year FROM year) FROM v`,
+		`SELECT extract(by) FROM v`,
 		// Sorted or grouped by the column itself.
 		`SELECT id FROM v ORDER BY by`,
 		`SELECT id FROM v ORDER BY BY`,
@@ -132,6 +138,7 @@ func TestKeywordNotColumn_realUseRefused(t *testing.T) {
 		`SELECT id AS by FROM v ORDER BY by`,
 		// A column named partition, given the name by in a subquery.
 		`SELECT s.by FROM (SELECT partition by FROM v) s WHERE s.by = '\x00'`,
+		`SELECT DISTINCT partition by FROM v`,
 		// A position in ORDER BY with the column shown.
 		`SELECT by FROM v ORDER BY 1`,
 	} {
