@@ -141,8 +141,8 @@ func (x *pgTailSource) runCutFloor(t views.BaselineTable, c pgCut) tailFloor {
 // without this the tail was built again at the second.
 //
 // Or, with no run cut at all, when t's file IS the file e's tail was read
-// over or last pruned to (e.pgFile, pgFileOf): an update that carries a table
-// forward links that file into its new folder. One file from one floor is one
+// over (e.pgFile, pgFileOf): an update that carries a table forward links
+// that file into its new folder. One file from one floor is one
 // window, the window a build over t would read. This is the case of a table
 // nobody writes that a full read loaded: its file keeps its read position, so
 // runCutFloor never moves its floor and no run cut speaks for it, and the tail

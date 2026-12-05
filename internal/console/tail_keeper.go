@@ -223,8 +223,10 @@ type tailEntry struct {
 	// rows of each file of segs (pg_tail_chain.go); nil for any other.
 	segHigh map[string]pgSegment
 	// pgFile is, for a PostgreSQL tail only, the identity (baseFileID) of the
-	// file it was read over or last pruned to; "" for any other tail, or when
-	// it could not be read (pg_run_cut.go, pgSameFloorStands).
+	// file it was built over; "" for any other tail, or when it could not be
+	// read (pg_run_cut.go, pgSameFloorStands). Not moved by a prune: a newer
+	// file is another file, and a tail pruned to one is built again the next
+	// time it meets a cut at the same floor, as before.
 	pgFile string
 	// pgPruned is, for a PostgreSQL tail, how many leading files of segs are
 	// from before its last prune: no merge takes them in.
@@ -1008,7 +1010,6 @@ func (k *tailKeeper) pruneTo(e *tailEntry, t views.BaselineTable, cut string) bo
 	// Dirty even when nothing was dropped: the file written is laid only
 	// over the cut it was written for (fileCut).
 	e.table, e.cut, e.from, e.dirty = t, cut, &to, true
-	e.pgFile = k.pgFileOf(t)
 	slog.Debug("Engine Routing: a table's tail was pruned to its newer snapshot", "table", t.Schema+"."+t.Table, "dropped", n, "keys", e.tail.Keys())
 	return true
 }
