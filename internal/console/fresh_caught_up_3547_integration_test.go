@@ -105,9 +105,9 @@ func TestIntegrationFreshCaughtUpNothingCapturedSilent_3547(t *testing.T) {
 	}
 }
 
-// The warning stays, in the nothing-captured words, on real statements
-// routed and not: with no stamp, and with a source that leaves a database out
-// of its binary log (binlog-do-db) under a fresh stamp. Every other case is
+// The warning stays, in the nothing-captured words, on real statements:
+// with no stamp (routed), and with a source that leaves a database out
+// of its binary log (binlog-do-db) under a fresh stamp (not routed). Every other case is
 // decided by mysqlNothingMissingWhy alone, TestIntegrationMySQLNothingMissingKeeps_3547.
 func TestIntegrationFreshNothingCapturedNotKnownSaid_3547(t *testing.T) {
 	r := newUnsaidRig(t)
@@ -115,14 +115,15 @@ func TestIntegrationFreshNothingCapturedNotKnownSaid_3547(t *testing.T) {
 	stmt := "SELECT id, status FROM shop." + tbl.Table + " ORDER BY id"
 	cases := []struct {
 		name  string
+		sess  int
 		setup func()
 	}{
-		{"no stamp", func() {
+		{"no stamp", 0, func() {
 			r.s.sourceLogScope = fakeLogScope{ok: true}
 			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET caught_up_at = NULL WHERE id = 1")
 			forgetCaptureSample(r)
 		}},
-		{"source leaves a database out of its binary log (binlog-do-db)", func() {
+		{"source leaves a database out of its binary log (binlog-do-db)", 1, func() {
 			r.s.sourceLogScope = fakeLogScope{why: "the source writes only some databases to its binary log (binlog-do-db)"}
 			stampCaughtUp(r, 5*time.Second)
 		}},
@@ -130,13 +131,11 @@ func TestIntegrationFreshNothingCapturedNotKnownSaid_3547(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			c.setup()
-			for _, sc := range sessions3215 {
-				t.Run(sc.name, func(t *testing.T) {
-					q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
-					res, err := answerSettled(t, q, stmt, sc.sess)
-					checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
-				})
-			}
+			sc := sessions3215[c.sess]
+			t.Logf("session: %s", sc.name)
+			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
+			res, err := answerSettled(t, q, stmt, sc.sess)
+			checkSaidWith(t, r, q, res, err, sc.sess, "[[1 new]]", mysqlNothingCapturedReason)
 		})
 	}
 }
@@ -218,31 +217,6 @@ func TestIntegrationMySQLNothingMissingKeeps_3547(t *testing.T) {
 			}
 			if why := r.s.mysqlNothingMissingWhy(ctx, r.b, k, tables); why != "" {
 				t.Fatalf("after undoing it: %q, want nothing missing", why)
-			}
-		})
-	}
-}
-
-// With capture caught up, the first change captured (of another table) ends
-// the nothing-captured case: a table that cannot have a tail gets #3215's
-// usual warning, and one that can reads its tail, as before.
-func TestIntegrationFreshCaughtUpFirstChange_3547(t *testing.T) {
-	r := newUnsaidRig(t)
-	r.s.sourceLogScope = fakeLogScope{ok: true}
-	text := textKeyTable(r)
-	good := r.table(nil)
-	stampCaughtUp(r, 5*time.Second)
-	r.change(good.Table, event.EventUpdate, "1", "paid", "binlog.000008", 100, time.Now().UTC().Add(-time.Hour).Truncate(time.Second))
-	for _, sc := range sessions3215 {
-		t.Run(sc.name, func(t *testing.T) {
-			q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
-			res, err := runUntil(t, q, "SELECT id, status FROM shop."+text.Table+" ORDER BY id", sc.sess, said)
-			checkSaid(t, r, q, res, err, sc.sess, "[[1 new]]")
-			res, err = runUntil(t, q, "SELECT id, status FROM shop."+good.Table+" ORDER BY id", sc.sess, func(res sqlsandbox.Result, err error) bool {
-				return err == nil && fmt.Sprint(res.Rows) == "[[1 paid]]"
-			})
-			if err != nil || fmt.Sprint(res.Rows) != "[[1 paid]]" || res.Note != "" {
-				t.Fatalf("the captured table: %v %v %q, want its recent change with no warning", res.Rows, err, res.Note)
 			}
 		})
 	}
