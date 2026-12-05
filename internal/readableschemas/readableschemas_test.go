@@ -308,6 +308,15 @@ func TestSelectOnEverything(t *testing.T) {
 	}
 }
 
+// Four probes at once, as the PostgreSQL copy's reads (#3115): more is what
+// an account with a low MAX_USER_CONNECTIONS refuses first. consoleapp caps
+// its pool with the same constant.
+func TestProbeConnsIsFour(t *testing.T) {
+	if ProbeConns != 4 {
+		t.Errorf("ProbeConns = %d, want 4", ProbeConns)
+	}
+}
+
 // The probe's table name is new on every Find: a real table with a fixed
 // name, readable alone, would answer for its whole database.
 func TestProbeTableIsNewEachFind(t *testing.T) {
@@ -336,7 +345,7 @@ func TestProbeTableIsNewEachFind(t *testing.T) {
 	}
 }
 
-// Probes run probeConns at a time: 16 databases at 200 ms each take about
+// Probes run ProbeConns at a time: 16 databases at 200 ms each take about
 // 0.4 s, not 3.2 s. A context that ends first is an error, not a guess.
 func TestProbesRunAtOnce(t *testing.T) {
 	setup := func(delay time.Duration) (*sql.DB, func()) {

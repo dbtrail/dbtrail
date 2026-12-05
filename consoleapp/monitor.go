@@ -428,8 +428,8 @@ func (m *monitorSupervisor) ReadableSchemas(ctx context.Context, e console.Serve
 	defer db.Close()
 	// Find's probes run four at a time; an account allowed fewer
 	// connections makes it go on one at a time.
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(4)
+	db.SetMaxOpenConns(readableschemas.ProbeConns)
+	db.SetMaxIdleConns(readableschemas.ProbeConns)
 	ctx, cancel := context.WithTimeout(ctx, readableSchemasTimeout)
 	defer cancel()
 	res, err := readableschemas.Find(ctx, db)

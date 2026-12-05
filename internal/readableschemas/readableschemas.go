@@ -64,13 +64,14 @@ type Result struct {
 // for its whole database.
 const probePrefix = "dbtrail_readable_probe_"
 
-// probeConns is how many probes run at once. Each is one round trip, so a
+// ProbeConns is how many probes run at once, and the connections the
+// caller's pool should allow (consoleapp sets both from it). Each is one round trip, so a
 // source far away with thousands of databases would take minutes one at a
 // time: at 20 ms, 1500 databases is the 30 s the console gives the question.
 // Four, as the PostgreSQL copy's reads: an account with a low
 // MAX_USER_CONNECTIONS refuses more (Error 1226), and Find then goes on one
 // at a time on a single connection.
-const probeConns = 4
+const ProbeConns = 4
 
 // systemSchemas are never recorded nor copied (the copy's own exclusion).
 var systemSchemas = map[string]bool{"mysql": true, "sys": true, "performance_schema": true, "information_schema": true}
@@ -219,7 +220,7 @@ func probeOneByOne(ctx context.Context, db *sql.DB, names []string, table string
 	return answers, nil
 }
 
-// probeAll probes every name, probeConns at a time, and answers in the order
+// probeAll probes every name, ProbeConns at a time, and answers in the order
 // of names. The first error stops what is still to start and is returned, as
 // is a context that ends before every name was probed.
 func probeAll(ctx context.Context, db *sql.DB, names []string, table string) ([]probeAnswer, error) {
@@ -231,7 +232,7 @@ func probeAll(ctx context.Context, db *sql.DB, names []string, table string) ([]
 		mu       sync.Mutex
 		firstErr error
 	)
-	sem := make(chan struct{}, probeConns)
+	sem := make(chan struct{}, ProbeConns)
 	launched := 0
 launch:
 	for i, s := range names {
