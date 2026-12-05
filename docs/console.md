@@ -864,6 +864,16 @@ msg=status service=pg-port server=shop interval=1m0s queries=124 dbtrail=110 pos
   saved in the interval. `behind_s` is the time from a commit on your MySQL to
   that change being readable here, at the last save. `since_last_save_s`
   keeps growing when capture stops, which `behind_s` does not: watch that one.
+  When a server's capture failed and has not recorded since, its line is
+  written at WARN with `state=failed`, `retrying=true` (or `false` once it gave
+  up) and `reason`, the error the web interface shows; `errors` then also
+  counts the attempts that failed in the interval. The line stays that way
+  through the retries, until capture records again. A server whose capture is
+  stopped on purpose says `state=stopped`. For example:
+
+  ```
+  level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=2588 since_last_save_s=78 retrying=true reason="... (retrying)"
+  ```
 - `service=pg-port` is written by the PostgreSQL router (`bintrail-pg-router`,
   the `pg-router` container), one line per PostgreSQL server, whether or not a
   statement reached it in the interval. The fields are those of
