@@ -1525,6 +1525,21 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				}
 				missing = pgTailsUnsaidReason(ctx, holds, tailsKnown, tailTables, readTables, allTailed, statement)
 			}
+			// The MySQL port's statement read without tails for the same
+			// reasons (#3215): never refused for it, under routing or not,
+			// but answered from the snapshot with the reason as its warning.
+			var unsaid string
+			if missing == "" && tails != nil {
+				unsaid = mysqlTailsUnsaid(ctx, sess, tailsKnown, tailTables, readTables, allTailed, statement)
+				// Not when the only tables without a tail are snapshots
+				// that record no binlog position.
+				if unsaid != "" && s.onlyUnanchoredKeepTails(ctx, tails, narrowed.Baselines, tailTables) {
+					unsaid = ""
+				}
+				// With no change captured at all, its own reason.
+				holds := func(c context.Context) (bool, error) { return indexHoldsChange(c, b.db) }
+				unsaid = mysqlTailsUnsaidReason(ctx, holds, unsaid)
+			}
 			if missing != "" {
 				if ctx.Err() != nil {
 					// The client left, or the statement's time ran out,
@@ -1542,6 +1557,8 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 					return "", viewsRefusal
 				}
 				freshNote = freshSnapshotNote(missing, in.BaselineSnapshot)
+			} else if unsaid != "" {
+				freshNote = freshSnapshotNote(unsaid, in.BaselineSnapshot)
 			} else if olderNote != "" {
 				freshNote = olderNote
 			}

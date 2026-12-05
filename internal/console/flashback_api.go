@@ -139,6 +139,11 @@ type routingServerDTO struct {
 	// connected already), "connected" (written again in a connected order)
 	// or "failed" (an error; the copy's own order). Absent until one is.
 	JoinOrders map[string]uint64 `json:"join_orders,omitempty"`
+	// HeavyOlderOnCopy counts the copy's answers the client got on a routed
+	// connection with older data, by kind: "tails_not_ready", from the
+	// snapshot alone because a table it read cannot have its recent changes
+	// laid over it now (#3215). Absent until one is.
+	HeavyOlderOnCopy map[string]uint64 `json:"heavy_older_on_copy,omitempty"`
 }
 
 func (s *Server) routingStatus() *routingStatusDTO {

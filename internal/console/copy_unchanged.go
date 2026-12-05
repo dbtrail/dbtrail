@@ -157,6 +157,10 @@ type copyCut struct {
 	// that could not be read, which is worth a line in the log.
 	refusal string
 	fault   error
+	// unanchored is set with refusal when the reason is that the table's
+	// base snapshot file does not record its binlog position (#3215); never
+	// for a chain's last pair of changes.
+	unanchored bool
 
 	// mark is the event mark beside the anchor (#2160), the zero mark when the
 	// footer has none.
@@ -246,7 +250,11 @@ func copyCutOf(t views.BaselineTable, footer func(path string) (baseline.DumpMet
 	}
 	switch {
 	case at.BinlogFile == "" || at.BinlogPos <= 0:
-		return refuse("the snapshot of %s does not record its binlog position", name)
+		c := refuse("the snapshot of %s does not record its binlog position", name)
+		// Only the base file: a pair of changes our own refresh wrote
+		// without a position is a fault of that writer, warned of.
+		c.unanchored = last == nil
+		return c
 	case at.SnapshotTimestamp.IsZero():
 		return refuse("the snapshot of %s does not record when it was written", name)
 	case base.CaptureGap != "" || at.CaptureGap != "":

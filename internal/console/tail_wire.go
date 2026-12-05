@@ -290,7 +290,9 @@ const freshTailsWait = 3 * time.Second
 // changed, capture does not record it, the index holds no captured change,
 // tails at two instants after one stopped over its budget): no wait brings
 // it, and the statement reads the snapshot as without fresh mode, ok false
-// and missing "", its age in the answer's lag as always.
+// and missing "", its age in the answer's lag as always. The ports' callers
+// warn about it, never refusing for it on the MySQL port (pgTailsUnsaid,
+// mysqlTailsUnsaid).
 func (s *Server) statementTailsFresh(ctx context.Context, k *tailKeeper, tables, read []views.BaselineTable, wait time.Duration) (out []views.BaselineTable, through time.Time, throughID uint64, ok bool, missing string) {
 	deadline := time.Now().Add(wait)
 	woke := false
