@@ -272,30 +272,17 @@ func TestRunReconstruct_fullTableRoundTrip(t *testing.T) {
 
 	// ── 8. Apply the dump to a fresh destination within the same DB ──────
 	// Create a second database for restore so we don't clash with the
-	// bintrail index tables. The SQL chunk references `testdb.orders`, so
-	// we use testdb as the restore DB name.
+	// bintrail index tables. The files name no database, so any name would
+	// do; testdb keeps the SELECT below the same.
 	testutil.MustExec(t, db, "DROP DATABASE IF EXISTS `testdb`")
 	testutil.MustExec(t, db, "CREATE DATABASE `testdb`")
 	t.Cleanup(func() {
 		testutil.MustExec(t, db, "DROP DATABASE IF EXISTS `testdb`")
 	})
 
-	schemaSQL, err := os.ReadFile(schemaFile)
-	if err != nil {
-		t.Fatalf("read schema file: %v", err)
-	}
-	// The schema SQL references the unqualified `orders` table, so we must
-	// USE testdb before executing it.
-	testutil.MustExec(t, db, "USE `testdb`")
-	testutil.MustExec(t, db, string(schemaSQL))
-
-	chunkSQL, err := os.ReadFile(chunkFile)
-	if err != nil {
-		t.Fatalf("read chunk file: %v", err)
-	}
-	// Execute the INSERT chunk. The INSERTs are schema-qualified
-	// (`testdb`.`orders`) so they work regardless of the current database.
-	testutil.MustExec(t, db, string(chunkSQL))
+	// Neither file names the database (#3545): both go to the one selected
+	// on the connection, as with `mysql testdb < file`.
+	loadDumpFiles(t, db, "testdb", schemaFile, chunkFile)
 
 	// ── 9. Read the restored rows and assert the merged state ───────────
 	rows, err := db.Query("SELECT id, status FROM `testdb`.`orders` ORDER BY id")

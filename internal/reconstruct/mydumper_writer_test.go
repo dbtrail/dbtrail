@@ -66,7 +66,7 @@ func TestMydumperWriter_singleChunk(t *testing.T) {
 		t.Fatalf("read chunk: %v", err)
 	}
 	chunk := string(chunkBytes)
-	if !strings.HasPrefix(chunk, "INSERT INTO `mydb`.`orders` (`id`, `status`) VALUES\n") {
+	if !strings.HasPrefix(chunk, "INSERT INTO `orders` (`id`, `status`) VALUES\n") {
 		t.Errorf("chunk missing INSERT prefix, got:\n%s", chunk)
 	}
 	if !strings.Contains(chunk, "(1, 'new')") {

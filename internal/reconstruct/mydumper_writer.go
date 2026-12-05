@@ -30,9 +30,19 @@ var ErrWriterClosed = errors.New("MydumperWriter: already closed")
 //	└── ...
 //
 // Each chunk file holds a single multi-row INSERT statement terminated by
-// `;\n`, so concatenating `cat *.sql | mysql` works. When the accumulated
-// chunk size passes the configured threshold the writer closes the current
-// statement, opens the next chunk file, and starts a new INSERT.
+// `;\n`. When the accumulated chunk size passes the configured threshold the
+// writer closes the current statement, opens the next chunk file, and starts
+// a new INSERT.
+//
+// No file names the database inside it, as in a mydumper dump: the schema
+// file says CREATE TABLE `tab` and each chunk INSERT INTO `tab`. The loader
+// decides the database: myloader takes it from the file name, or from -B
+// when given, and the mysql client uses the one it connects to. So the same
+// files load beside the live table (mysql scratch < file) or over it on
+// purpose (mysql shop < file), and a client with no database selected stops
+// at "No database selected" (#3545). With the database written into the
+// INSERT, a load into a scratch database created the empty table there and
+// wrote the rows into the live one.
 type MydumperWriter struct {
 	outputDir string
 	schema    string
@@ -42,8 +52,9 @@ type MydumperWriter struct {
 	// (FullTableConfig.SpaceCheck).
 	spaceCheck func(dir string, need int64) error
 
-	// insertPrefix is the "INSERT INTO `db`.`tab` (`c1`, `c2`, ...) VALUES\n"
-	// header emitted once at the top of each chunk file.
+	// insertPrefix is the "INSERT INTO `tab` (`c1`, `c2`, ...) VALUES\n" header
+	// emitted once at the top of each chunk file. It never names the database
+	// (#3545): the loader decides it, see the type comment.
 	insertPrefix string
 
 	// cols is the column name list in the order WriteRow receives values.
@@ -137,8 +148,9 @@ func NewMydumperWriter(outputDir, schema, table string, cols []string, chunkSize
 	for i, c := range cols {
 		quotedCols[i] = recovery.QuoteName(c)
 	}
-	prefix := fmt.Sprintf("INSERT INTO %s.%s (%s) VALUES\n",
-		recovery.QuoteName(schema),
+	// No database name (#3545): the rows go to the database the loader
+	// selects, the same one the schema file's CREATE TABLE goes to.
+	prefix := fmt.Sprintf("INSERT INTO %s (%s) VALUES\n",
 		recovery.QuoteName(table),
 		strings.Join(quotedCols, ", "),
 	)
