@@ -100,14 +100,14 @@ func TestPGGone_keepsWhatItCannotGiveBack(t *testing.T) {
 
 // ─── the edge cases, slimmed against whole ──────────────────────────────────
 
-// pgTailOutcome is what a tail answers through a script: each page applied,
-// then each step's result, with the bytes of every file written.
+// pgTailStep is a page to apply or a step to take.
 type pgTailStep struct {
 	pages []query.ResultRow
-	op    string // "file", "delta", "since:<id>", "prune:<lsn>:<id>", "keep:<lsn>:<id>", "wants"
+	op    string // "file", "delta", "since:<id>", "prune:<lsn>:<id>", "keep:<lsn>:<id>", "wants", "give"
 }
 
-//
+// pgTailOutcome is what a tail answers through a script: each page applied,
+// then each step's result, with the bytes of every file written.
 // "give" hands GiveCopyValues the keys and columns the last "wants" asked
 // for, which pages since may have deleted, with the rows of copyRows.
 func pgTailOutcome(t testing.TB, tail *PGTail, dir string, copyRows map[string]map[string]any, steps []pgTailStep) string {
@@ -285,7 +285,9 @@ func TestPGGone_keyChangeOntoAGoneKey(t *testing.T) {
 // whole yet: the write waits the same, and then goes the same.
 func TestPGGone_deleteInATransactionDeliveredAgain(t *testing.T) {
 	const lsn = 0x700
-	upd := func(id uint64) query.ResultRow { return pgEv(id, lsn, event.EventUpdate, pgImg("5", "a"), pgImg("5", "b")) }
+	upd := func(id uint64) query.ResultRow {
+		return pgEv(id, lsn, event.EventUpdate, pgImg("5", "a"), pgImg("5", "b"))
+	}
 	del := func(id uint64) query.ResultRow { return pgEv(id, lsn, event.EventDelete, pgImg("5", "b"), nil) }
 	slim, out := checkPGTailPair(t, pgTailSteps(
 		pgPage{upd(10), del(11)}, "file",

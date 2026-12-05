@@ -27,9 +27,8 @@ import (
 // holding for a change of capture, deleted keys would weigh what they did
 // before and nothing else would say so. So: pgoutput messages through
 // pgcapture's decoder, the events through the indexer into a real index,
-// read back as the tail's source reads them, into a tail. A table whose old
-// rows are whole (REPLICA IDENTITY FULL) and one whose old rows are the key
-// only (the default).
+// read back as the tail's source reads them, into a tail. The table is at
+// REPLICA IDENTITY FULL: capture skips a table that is not.
 func TestPGGone_aDeleteAsCaptureWritesIt(t *testing.T) {
 	ctx := context.Background()
 	db, _ := testutil.CreateTestDB(t)
@@ -46,7 +45,6 @@ func TestPGGone_aDeleteAsCaptureWritesIt(t *testing.T) {
 	text := func(s string) *pglogrepl.TupleDataColumn {
 		return &pglogrepl.TupleDataColumn{DataType: pglogrepl.TupleDataTypeText, Length: uint32(len(s)), Data: []byte(s)}
 	}
-	null := &pglogrepl.TupleDataColumn{DataType: pglogrepl.TupleDataTypeNull}
 	row := func(cols ...*pglogrepl.TupleDataColumn) *pglogrepl.TupleData {
 		return &pglogrepl.TupleData{ColumnNum: uint16(len(cols)), Columns: cols}
 	}
@@ -61,11 +59,8 @@ func TestPGGone_aDeleteAsCaptureWritesIt(t *testing.T) {
 			evs = append(evs, ev)
 		}
 	}
-	tables := map[uint32]string{1: "orders", 2: "items"}
-	for oid, identity := range map[uint32]uint8{1: 'f', 2: 'd'} {
-		decode(&pglogrepl.RelationMessage{RelationID: oid, Namespace: "mydb", RelationName: tables[oid], ReplicaIdentity: identity, ColumnNum: 2,
-			Columns: []*pglogrepl.RelationMessageColumn{{Flags: 1, Name: "id", DataType: 25}, {Name: "status", DataType: 25}}})
-	}
+	decode(&pglogrepl.RelationMessage{RelationID: 1, Namespace: "mydb", RelationName: "orders", ReplicaIdentity: 'f', ColumnNum: 2,
+		Columns: []*pglogrepl.RelationMessageColumn{{Flags: 1, Name: "id", DataType: 25}, {Name: "status", DataType: 25}}})
 	at := time.Now().UTC().Truncate(time.Second)
 	txn := func(lsn pglogrepl.LSN, msgs ...pglogrepl.Message) {
 		decode(&pglogrepl.BeginMessage{FinalLSN: lsn, CommitTime: at})
@@ -74,14 +69,10 @@ func TestPGGone_aDeleteAsCaptureWritesIt(t *testing.T) {
 		}
 		decode(&pglogrepl.CommitMessage{CommitLSN: lsn, TransactionEndLSN: lsn + 8, CommitTime: at})
 	}
-	txn(0x1000,
-		&pglogrepl.InsertMessage{RelationID: 1, Tuple: row(text("7"), text("a"))},
-		&pglogrepl.InsertMessage{RelationID: 2, Tuple: row(text("7"), text("a"))})
-	txn(0x2000,
-		&pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: pglogrepl.UpdateMessageTupleTypeOld, OldTuple: row(text("7"), text("a"))},
-		&pglogrepl.DeleteMessage{RelationID: 2, OldTupleType: pglogrepl.UpdateMessageTupleTypeKey, OldTuple: row(text("7"), null)})
-	if len(evs) != 4 {
-		t.Fatalf("decoded %d row events, want 4", len(evs))
+	txn(0x1000, &pglogrepl.InsertMessage{RelationID: 1, Tuple: row(text("7"), text("a"))})
+	txn(0x2000, &pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: pglogrepl.UpdateMessageTupleTypeOld, OldTuple: row(text("7"), text("a"))})
+	if len(evs) != 2 {
+		t.Fatalf("decoded %d row events, want 2", len(evs))
 	}
 	if _, err := indexer.New(db, 100).InsertBatch(evs); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
@@ -89,7 +80,7 @@ func TestPGGone_aDeleteAsCaptureWritesIt(t *testing.T) {
 
 	_, md := writePGTailBase(t, t.TempDir(), nil)
 	engine := query.New(db)
-	for _, table := range []string{"orders", "items"} {
+	for _, table := range []string{"orders"} {
 		rows, err := engine.Fetch(ctx, query.Options{Schema: "mydb", Table: table})
 		if err != nil {
 			t.Fatalf("Fetch %s: %v", table, err)
