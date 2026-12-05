@@ -182,8 +182,8 @@ refused "/console/allowedHosts/0" --set 'console.allowedHosts={http://a}'
 refused "/historyStore/resources" --set historyStore.resources.memory=1Gi
 refused "historyStore.externalDsnSecret" --set console.env.BINTRAIL_INDEX_DSN=x
 refused "port-password" --set router.env.BINTRAIL_CONSOLE_TOKEN=x
-refused "router.resources.limits.memory" --set router.env.DBTRAIL_MEMORY_LIMIT=1
-refused "console.resources.limits.memory" --set console.env.DBTRAIL_MEMORY_LIMIT=1
+refused "router.resources.limits.memory" --set router.env.DBTRAIL_MEMORY_LIMIT=x
+refused "console.resources.limits.memory" --set console.env.DBTRAIL_MEMORY_LIMIT=x
 release=$(printf 'a%.0s' {1..41}) refused "40 characters"
 
 # What a PostgreSQL user reads says PostgreSQL and "history store", and never
