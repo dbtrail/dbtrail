@@ -1,0 +1,25 @@
+{{- /* Claims of their own, not of the StatefulSets: uninstall leaves them
+(keep), and a size can be raised where the StorageClass allows it. */ -}}
+{{- define "dbtrail.claim" }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "dbtrail.labels" .root | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .values.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .values.size }}
+{{- end }}
+{{- include "dbtrail.claim" (dict "root" . "name" (printf "%s-state" .Release.Name) "values" .Values.state) }}
+{{- if not .Values.historyStore.externalDsnSecret }}
+---
+{{- include "dbtrail.claim" (dict "root" . "name" (printf "%s-history" .Release.Name) "values" .Values.historyStore) }}
+{{- end }}

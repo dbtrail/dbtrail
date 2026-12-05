@@ -13,6 +13,9 @@
 #
 #   - one parent;
 #   - docs/CHANGELOG.md is in the commit, modified;
+#   - deploy/helm/dbtrail/Chart.yaml may be in it, modified, when every line
+#     its diff adds or removes is its version or appVersion (the chart names
+#     the release: deploy/helm/check-version.sh, which release.yaml runs);
 #   - every other file is a REMOVED docs/changelog.d/<name>, not the README,
 #     and at least one is (the entries the release moved into the changelog).
 #
@@ -62,6 +65,8 @@ if [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "$parent" ]; then
   exit 1
 fi
 
+chart_yaml=deploy/helm/dbtrail/Chart.yaml
+chart=0
 changelog=0
 removed=0
 while IFS= read -r line; do
@@ -70,6 +75,8 @@ while IFS= read -r line; do
   path="${line#* }"
   if [ "$path" = docs/CHANGELOG.md ] && [ "$status" = modified ]; then
     changelog=1
+  elif [ "$path" = "$chart_yaml" ] && [ "$status" = modified ]; then
+    chart=1
   elif [ "$status" = removed ] && [[ "$path" =~ ^docs/changelog\.d/[^/]+$ ]] \
     && [ "$path" != docs/changelog.d/README.md ]; then
     removed=$((removed + 1))
@@ -82,6 +89,25 @@ done <<<"$files"
 if [ "$changelog" != 1 ] || [ "$removed" = 0 ]; then
   say "Not a release commit: it needs docs/CHANGELOG.md modified and at least one docs/changelog.d entry removed (has changelog=$changelog, removed=$removed)."
   exit 1
+fi
+
+# Chart.yaml, when present, may only move its two version lines. GitHub
+# leaves the patch out of very large diffs: no patch is not a release commit.
+if [ "$chart" = 1 ]; then
+  if ! patch="$(gh api --paginate "repos/$REPO/commits/$SHA" --jq ".files[] | select(.filename == \"$chart_yaml\") | .patch // \"\"")"; then
+    say "Could not read the diff of $chart_yaml in $SHA from GitHub."
+    exit 2
+  fi
+  changed="$(grep -E '^[+-]' <<<"$patch" || true)"
+  if [ -z "$changed" ]; then
+    say "Not a release commit: GitHub shows no changed line of $chart_yaml."
+    exit 1
+  fi
+  other="$(grep -vE '^[+-](version|appVersion):[[:space:]]*"?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?"?[[:space:]]*$' <<<"$changed" || true)"
+  if [ -n "$other" ]; then
+    say "Not a release commit: $chart_yaml changes more than its version lines: $(head -n 1 <<<"$other")"
+    exit 1
+  fi
 fi
 
 say "Release commit: $SHA modifies docs/CHANGELOG.md and removes $removed docs/changelog.d entries; its parent is $parent."
