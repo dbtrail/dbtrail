@@ -69,7 +69,7 @@ func TestReconstructParquet_indexCreatedAgain_3527(t *testing.T) {
 				insertOrdersEvent(t, r.db, r.schema, 2, 300, hour(1, 10*time.Minute), 3, "2", "")
 				insertOrdersEvent(t, r.db, r.schema, 3, 400, hour(2, 10*time.Minute), 1, "4", `{"id":4,"status":"D"}`)
 				base, _ := r.runWith(t, hour(1, 30*time.Minute), deltas)
-				if got := readOrdersState(t, base); !equalStrings(got, []string{"1=A", "3=shipped"}) {
+				if got := stateOf(t, base, deltas); !equalStrings(got, []string{"1=A", "3=shipped"}) {
 					t.Fatalf("after the index was created again: state = %v, want order 2 deleted", got)
 				}
 				if got := footerOf(t, base, deltas).LastEventID; got != 2 {
@@ -82,7 +82,7 @@ func TestReconstructParquet_indexCreatedAgain_3527(t *testing.T) {
 				insertOrdersEvent(t, r.db, r.schema, 4, 500, hour(2, 20*time.Minute), 2, "1", `{"id":1,"status":"B"}`)
 				insertOrdersEvent(t, r.db, r.schema, 5, 600, hour(3, 10*time.Minute), 1, "5", `{"id":5,"status":"E"}`)
 				base, _ = r.runWith(t, hour(2, 30*time.Minute), deltas)
-				if got := readOrdersState(t, base); !equalStrings(got, []string{"1=B", "3=shipped", "4=D"}) {
+				if got := stateOf(t, base, deltas); !equalStrings(got, []string{"1=B", "3=shipped", "4=D"}) {
 					t.Fatalf("second refresh on the new index: state = %v", got)
 				}
 				if got := footerOf(t, base, deltas).LastEventID; got != 4 {
@@ -97,13 +97,23 @@ func TestReconstructParquet_indexCreatedAgain_3527(t *testing.T) {
 				stampOnOldIndex(t, r, deltas)
 				hour := func(n int, d time.Duration) time.Time { return r.h0.Add(time.Duration(n)*time.Hour + d) }
 				insertOrdersEvent(t, r.db, r.schema, 5, 300, hour(1, 10*time.Minute), 3, "2", "")
-				insertOrdersEvent(t, r.db, r.schema, 40, 350, hour(1, 20*time.Minute), 2, "3", `{"id":3,"status":"X"}`)
-				insertOrdersEvent(t, r.db, r.schema, 45, 400, hour(2, 10*time.Minute), 1, "4", `{"id":4,"status":"D"}`)
+				insertOrdersEvent(t, r.db, r.schema, 40, 400, hour(1, 20*time.Minute), 2, "3", `{"id":3,"status":"X"}`)
+				insertOrdersEvent(t, r.db, r.schema, 45, 500, hour(2, 10*time.Minute), 1, "4", `{"id":4,"status":"D"}`)
 				base, _ := r.runWith(t, hour(1, 30*time.Minute), deltas)
-				if got := readOrdersState(t, base); !equalStrings(got, []string{"1=A", "3=X"}) {
+				if got := stateOf(t, base, deltas); !equalStrings(got, []string{"1=A", "3=X"}) {
 					t.Fatalf("after the index was created again: state = %v, want order 2 deleted and order 3 changed", got)
 				}
 			})
 		})
 	}
+}
+
+// stateOf reads the table as the refresh left it: through the chain with
+// deltas, the table file alone without.
+func stateOf(t *testing.T, base string, deltas bool) []string {
+	t.Helper()
+	if deltas {
+		return readOrdersState(t, base)
+	}
+	return readOrders(t, base)
 }
