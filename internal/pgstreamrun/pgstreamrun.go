@@ -208,6 +208,9 @@ type pgStreamState struct {
 	eventsIndexed int64
 	lastEventTime sql.NullTime
 	serverID      uint32
+	// slotName names the replication slot in the warnings about the WAL
+	// it holds (slotWALWarner).
+	slotName string
 	// resumed is set when lsn is a checkpoint this index saved, so it is
 	// durable and may be saved again before this run commits anything (a
 	// flag LSN on a first run is not).
@@ -373,7 +376,7 @@ func One(ctx context.Context, cfg Config) error {
 	}
 	startLSN := resolveStartLSN(saved, cfg.StartLSN, logger)
 
-	state := &pgStreamState{lsn: startLSN, serverID: cfg.ServerID, metrics: metrics, owner: owner}
+	state := &pgStreamState{lsn: startLSN, serverID: cfg.ServerID, slotName: cfg.SlotName, metrics: metrics, owner: owner}
 	if saved != nil {
 		state.eventsIndexed = saved.eventsIndexed
 		// Kept so a checkpoint saved before this run's first commit (#2746:
@@ -892,6 +895,10 @@ func streamLoopPG(
 	// poll), so the first reading that finds it says it, at worst a second
 	// time.
 	truncateUnread, truncateWarned := false, false
+	// #3538: says in the log when the slot's WAL is at risk. Only this
+	// goroutine reads or writes it, so it needs no lock; a new run starts
+	// it again, so a restart may say it once more.
+	var walWarn slotWALWarner
 	pollHealth := func() {
 		pctx, cancel := context.WithTimeout(ctx, healthPollTimeout)
 		defer cancel()
@@ -918,6 +925,7 @@ func streamLoopPG(
 			return
 		}
 		state.metrics.slotRead(snap, time.Now())
+		walWarn.observe(snap.Slot, state.slotName, time.Now(), logger)
 		proof.asked(snap.FlushedLSN, asked, snap.FlushedSourceAt)
 		// A quiet source: the position received before the asking is
 		// already the one it answered.
