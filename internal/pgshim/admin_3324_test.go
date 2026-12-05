@@ -226,6 +226,75 @@ func TestAdminLogin_noTLSAsksNoPassword(t *testing.T) {
 	}
 }
 
+// The host's Allow is asked on a connection with TLS before the password:
+// a refusal is the client's first answer, and no password is asked for or
+// checked. An Allow that lets it through leaves the login as it was.
+func TestAdminLogin_allowBeforeThePassword(t *testing.T) {
+	_, cfg := testCertConfig(t, testutil.TestCertOptions{})
+	for _, refuse := range []bool{true, false} {
+		f := &adminFake{}
+		admin := f.admin()
+		var mu sync.Mutex
+		var asked []net.Addr
+		admin.Allow = func(remote net.Addr) *Error {
+			mu.Lock()
+			defer mu.Unlock()
+			asked = append(asked, remote)
+			if refuse {
+				return &Error{Code: "28000", Message: "not from there"}
+			}
+			return nil
+		}
+		addr := serveAddrCfg(t, Config{Login: (&portLogin{run: one}).login, Admin: admin, TLS: cfg})
+		var conn net.Conn = rawStart(t, addr)
+		if b := request(t, conn, sslRequestCode); b != 'S' {
+			t.Fatalf("SSLRequest answered %q", b)
+		}
+		tc := tls.Client(conn, &tls.Config{InsecureSkipVerify: true})
+		if err := tc.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		fe := pgproto3.NewFrontend(tc, tc)
+		fe.Send(&pgproto3.StartupMessage{ProtocolVersion: pgproto3.ProtocolVersionNumber,
+			Parameters: map[string]string{"user": "console", "database": "postgres"}})
+		if err := fe.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := fe.Receive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		n := len(asked)
+		mu.Unlock()
+		if n != 1 {
+			t.Fatalf("refuse=%v: Allow was asked %d times, want once", refuse, n)
+		}
+		if refuse {
+			if e, ok := msg.(*pgproto3.ErrorResponse); !ok || e.Severity != "FATAL" || e.Code != "28000" || e.Message != "not from there" {
+				t.Fatalf("refused: first answer %#v, want the host's FATAL 28000", msg)
+			}
+			if pw, _ := f.got(); len(pw) != 0 {
+				t.Fatal("the host checked a password Allow refused")
+			}
+			continue
+		}
+		if _, ok := msg.(*pgproto3.AuthenticationCleartextPassword); !ok {
+			t.Fatalf("let through: first answer %#v, want the password asked for", msg)
+		}
+		// The other usernames are not asked: Allow is the admin's.
+		if _, err := adminConnect(t, addr, "app", portPassword, "sslmode=require", nil); err != nil {
+			t.Fatalf("another username: %v", err)
+		}
+		mu.Lock()
+		n = len(asked)
+		mu.Unlock()
+		if n != 1 {
+			t.Fatalf("Allow was asked about another username")
+		}
+	}
+}
+
 // A client that will not send a clear-text password (libpq's
 // require_auth=scram-sha-256, channel_binding=require) leaves when asked for
 // one: nothing is checked, and nothing is counted. One that answers with

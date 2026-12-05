@@ -321,15 +321,65 @@ func TestPGRouterSettings_consoleURLOnlyOverLoopbackOrHTTPS(t *testing.T) {
 
 // The startup line, written with real values.
 func TestPGRouterAdminLine(t *testing.T) {
-	off := pgRouterAdminLine("")
-	on := pgRouterAdminLine("http://127.0.0.1:8090")
-	t.Logf("\n%s%s", off, on)
+	off := pgRouterAdminLine("", false)
+	on := pgRouterAdminLine("http://127.0.0.1:8090", true)
+	local := pgRouterAdminLine("http://127.0.0.1:8090", false)
+	t.Logf("\n%s%s%s", off, on, local)
 	if !strings.Contains(off, "BINTRAIL_PG_ROUTER_CONSOLE_URL") || strings.Contains(off, "MySQL") {
 		t.Errorf("off: %q", off)
 	}
-	if !strings.Contains(on, "over TLS only") || !strings.Contains(on, "http://127.0.0.1:8090") || strings.Contains(on, "MySQL") {
-		t.Errorf("on: %q", on)
+	if !strings.Contains(on, "over TLS only") || !strings.Contains(on, "http://127.0.0.1:8090") || strings.Contains(on, "MySQL") || strings.Contains(on, "this machine only") {
+		t.Errorf("on, with the operator's certificate: %q", on)
 	}
+	if !strings.Contains(local, "from this machine only") || !strings.Contains(local, "BINTRAIL_PG_ROUTER_TLS_CERT") || !strings.Contains(local, "verify-full") {
+		t.Errorf("on, with a made-up certificate: %q", local)
+	}
+}
+
+// The admin is asked for its password, per connection, when the port serves
+// the operator's certificate or the client is on this machine; with the
+// certificate made up at start a client from another machine is refused
+// (28000) before any password is asked for. A client that reaches the port
+// through a port Docker publishes arrives from the bridge's gateway, and is
+// refused the same way.
+func TestPGAdminLogin_allowPerConnection(t *testing.T) {
+	tcp := func(ip string) net.Addr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: 40000} }
+	for _, tc := range []struct {
+		remote       net.Addr
+		operatorCert bool
+		ok           bool
+		why          string
+	}{
+		{tcp("127.0.0.1"), false, true, "loopback, made-up certificate"},
+		{tcp("127.20.0.9"), false, true, "the rest of 127.0.0.0/8"},
+		{tcp("::1"), false, true, "IPv6 loopback"},
+		{tcp("::ffff:127.0.0.1"), false, true, "an IPv4 loopback written as IPv6"},
+		{tcp("10.0.0.5"), false, false, "another machine, made-up certificate"},
+		{tcp("::ffff:10.0.0.5"), false, false, "another machine written as IPv6"},
+		{tcp("172.17.0.1"), false, false, "Docker's bridge gateway (a published port)"},
+		{tcp("0.0.0.0"), false, false, "the unspecified address"},
+		{nil, false, false, "no address"},
+		{tcp("10.0.0.5"), true, true, "another machine, the operator's certificate"},
+		{tcp("::ffff:10.0.0.5"), true, true, "written as IPv6, the operator's certificate"},
+	} {
+		a := newPGAdminLogin(nil, "http://127.0.0.1:1", nil)
+		a.operatorCert = tc.operatorCert
+		// Through what the port is handed, so the rule is also wired.
+		adm := a.pgshimAdmin()
+		if adm.Allow == nil {
+			t.Fatal("the port's admin login is not handed the per-connection rule (Allow)")
+		}
+		got := adm.Allow(tc.remote)
+		if (got == nil) != tc.ok {
+			t.Errorf("%s: %v, want allowed %v", tc.why, got, tc.ok)
+			continue
+		}
+		if got != nil && (got.Code != "28000" || !strings.Contains(got.Message, "--tls-cert") || !strings.Contains(got.Message, "BINTRAIL_PG_ROUTER_TLS_CERT") ||
+			!strings.Contains(got.Message, "verify-full") || strings.Contains(got.Message, "MySQL")) {
+			t.Errorf("%s: %v, want 28000 that says what to set and to use verify-full", tc.why, got)
+		}
+	}
+	t.Logf("the refusal, as written: %s", pgAdminNeedsOperatorCert.Message)
 }
 
 // The console's real login API and the real PostgreSQL port: the admin logs

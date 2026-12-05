@@ -34,6 +34,13 @@ type AdminLogin struct {
 	// Binding with Admin set, or the error the client is sent as a FATAL.
 	// drop closes the connection. password must never be logged or kept.
 	Login func(ctx context.Context, remote net.Addr, user, database, password string, drop func()) (*Binding, *Error)
+	// Allow, when set, is asked on a connection with TLS before the password
+	// is asked for: an *Error it returns refuses the connection (sent as a
+	// FATAL) and no password is asked for. It is how the host keeps the
+	// password from a client that could not have checked whom it was sent
+	// to (a certificate made up at start, from another machine). Nil: every
+	// connection with TLS is asked.
+	Allow func(remote net.Addr) *Error
 }
 
 // applies says whether user logs in as the admin.

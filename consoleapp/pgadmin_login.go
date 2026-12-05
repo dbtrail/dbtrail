@@ -58,6 +58,9 @@ type pgAdminLogin struct {
 	now  func() time.Time
 	// sleep waits d or until ctx ends (a test replaces it).
 	sleep func(ctx context.Context, d time.Duration)
+	// operatorCert: the port serves the operator's certificate (--tls-cert),
+	// not one made up at start (allow).
+	operatorCert bool
 
 	mu       sync.Mutex
 	failures map[string][]time.Time // client address → failed admin logins in the window
@@ -136,7 +139,47 @@ func (a *pgAdminLogin) pgshimAdmin() *pgshim.AdminLogin {
 	if a == nil {
 		return nil
 	}
-	return &pgshim.AdminLogin{IsAdmin: a.isAdmin, Login: a.login}
+	return &pgshim.AdminLogin{IsAdmin: a.isAdmin, Login: a.login, Allow: a.allow}
+}
+
+// allow is pgshim.AdminLogin.Allow, decided per connection: the password
+// is asked for when the port serves the operator's certificate (a client
+// can check it, sslmode=verify-full), or when the client is on this machine
+// (its address is a loopback one). With the certificate made up at start, a
+// client from the network could not have told the port from something in
+// the middle holding another made-up certificate, so it is refused before
+// sending its password. A client that reaches the port through Docker's
+// published port arrives from the bridge's gateway, not from loopback, and
+// is refused the same way.
+func (a *pgAdminLogin) allow(remote net.Addr) *pgshim.Error {
+	if a.operatorCert || loopbackAddr(remote) {
+		return nil
+	}
+	return pgAdminNeedsOperatorCert
+}
+
+// pgAdminNeedsOperatorCert refuses the admin from another machine while the
+// port serves a certificate made up at start.
+var pgAdminNeedsOperatorCert = &pgshim.Error{Code: "28000", Message: "the web console's login connects from another machine only when this port serves a certificate the client can check, and it serves one made up at start: " +
+	"set the port's certificate (--tls-cert and --tls-key, or BINTRAIL_PG_ROUTER_TLS_CERT and BINTRAIL_PG_ROUTER_TLS_KEY) and connect with sslmode=verify-full, or connect from this machine"}
+
+// loopbackAddr says whether a connection's remote address is this machine's
+// loopback: 127.0.0.0/8, ::1, or an IPv4 loopback written as IPv6.
+func loopbackAddr(remote net.Addr) bool {
+	var ip net.IP
+	switch r := remote.(type) {
+	case *net.TCPAddr:
+		ip = r.IP
+	case nil:
+		return false
+	default:
+		host, _, err := net.SplitHostPort(r.String())
+		if err != nil {
+			return false
+		}
+		ip = net.ParseIP(host)
+	}
+	return ip != nil && ip.IsLoopback()
 }
 
 // pgAdminLoginProblem is why user cannot be the admin login on the PostgreSQL
@@ -348,10 +391,19 @@ func (a *pgAdminLogin) logout(s *pgAdminSession) {
 
 // pgRouterAdminLine says at startup whether the web console's login may log
 // in to the PostgreSQL port.
-func pgRouterAdminLine(consoleURL string) string {
+func pgRouterAdminLine(consoleURL string, operatorCert bool) string {
 	if consoleURL == "" {
 		return "PostgreSQL router: the web console's login cannot log in to this port, since the router was not told where the web interface is (BINTRAIL_PG_ROUTER_CONSOLE_URL, or --console-url).\n"
 	}
-	return "PostgreSQL router: the web console's login may log in to this port, over TLS only, with its password checked by the web interface at " + consoleURL +
+	line := "PostgreSQL router: the web console's login may log in to this port, over TLS only, with its password checked by the web interface at " + consoleURL +
 		". It opens no server and runs no statement yet. Its username is then that login's on this port: a client that uses it with the port's password is asked for the console's password instead.\n"
+	if !operatorCert {
+		line += pgAdminLocalOnlyLine + "\n"
+	}
+	return line
 }
+
+// pgAdminLocalOnlyLine says, at start and in the log, that the admin logs in
+// from this machine only while the port serves a made-up certificate.
+const pgAdminLocalOnlyLine = "PostgreSQL router: the web console's login logs in from this machine only, since the port serves a certificate made up at start that a client cannot check; " +
+	"to let it log in from other machines, set the port's certificate (--tls-cert and --tls-key, or BINTRAIL_PG_ROUTER_TLS_CERT and BINTRAIL_PG_ROUTER_TLS_KEY) and connect with sslmode=verify-full."

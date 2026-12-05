@@ -1425,6 +1425,16 @@ listener, its own workers, its own memory.
     username that is already the monitor login, a server's application login
     or `dbtrail_connect` keeps that meaning, and the router's log says the
     web console's login cannot log in until one of them is renamed.
+  - **From another machine it needs the port's own certificate.** With no
+    `--tls-cert` and `--tls-key` (`BINTRAIL_PG_ROUTER_TLS_CERT` and
+    `_TLS_KEY`), the port serves a certificate made up at start, which no
+    client can check, so the web console's login is taken only from this
+    machine (`127.0.0.1`, `::1`); a client from anywhere else gets `28000`
+    before any password is asked for, and the router says so at start. Set
+    the certificate and connect with `sslmode=verify-full` to log in from
+    other machines. A client that reaches the port through a port Docker
+    publishes arrives from Docker's network, not from this machine, and is
+    refused the same way.
   - **The username can be found out.** The port asks that one username for
     a clear-text password and every other one for SCRAM, so whoever tries
     names learns which one is the web console's. After 5 failed logins with

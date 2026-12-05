@@ -391,6 +391,13 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 			sendFatal(be, "28000", adminNeedsTLS)
 			return
 		}
+		if cfg.Admin.Allow != nil {
+			if no := cfg.Admin.Allow(c.RemoteAddr()); no != nil {
+				logger.Info("pgshim: the web console's login was refused before its password was asked for", "user", user, "code", no.Code, "reason", no.Message, "remote", c.RemoteAddr())
+				sendFatal(be, no.Code, no.Message)
+				return
+			}
+		}
 		clear, err := cleartextExchange(be)
 		if err != nil {
 			logger.Debug("pgshim: no password was sent", "err", err, "user", user, "remote", c.RemoteAddr())

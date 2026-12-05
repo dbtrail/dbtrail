@@ -587,7 +587,11 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	_, statErr := os.Stat(st.ServersFile)
 	fmt.Fprint(os.Stderr, pgRouterStartupLines(st, memory, memoryFrom, memoryErr, srv.ServerCount(), statErr == nil))
 	fmt.Fprint(os.Stderr, awsKeysLine)
-	fmt.Fprint(os.Stderr, pgRouterAdminLine(st.ConsoleURL))
+	fmt.Fprint(os.Stderr, pgRouterAdminLine(st.ConsoleURL, st.TLS != nil))
+	if st.ConsoleURL != "" && st.TLS == nil {
+		// In the log as well: the startup lines are plain text on stderr.
+		slog.Warn(pgAdminLocalOnlyLine)
+	}
 	forced, read := console.SQLModeSetting()
 	fmt.Fprint(os.Stderr, pgRouterFreshLines(forced, read, srv.FreshPostgresServerNames()))
 	// Whether the statements, the tails and an index MySQL on this machine
@@ -621,6 +625,9 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes}
 	if st.ConsoleURL != "" {
 		port.admin = newPGAdminLogin(srv, st.ConsoleURL, nil)
+		// The operator's certificate, which a client can check: the admin
+		// logs in from other machines too (pgAdminLogin.allow).
+		port.admin.operatorCert = st.TLS != nil
 	}
 	return port.serve(ctx)
 }
