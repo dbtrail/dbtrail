@@ -174,10 +174,27 @@ func TestIntegrationFlashbackNoDatabaseSelected3514(t *testing.T) {
 		out, _ := exec.Command(mysqlCLI, all...).CombinedOutput()
 		return string(out)
 	}
+	// The same client on the test MySQL, with no database: the line it
+	// prints is the reference.
+	cfg, err := drivermysql.ParseDSN(testutil.BaseDSN() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	myHost, myPort, _ := net.SplitHostPort(cfg.Addr)
+	errorLine := func(out []byte) string {
+		for _, l := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(l, "ERROR ") {
+				return l
+			}
+		}
+		return ""
+	}
 	without := cli("-e", "SELECT COUNT(*) FROM orders")
-	t.Logf("mysql -e (no database):\n%s", without)
-	if !strings.Contains(without, noDB) || strings.Contains(without, "Catalog Error") {
-		t.Errorf("client with no database:\n%s\nwant %q and no catalog error", without, noDB)
+	ref, _ := exec.Command(mysqlCLI, "-h", myHost, "-P", myPort, "-u", cfg.User, "-p"+cfg.Passwd, "--table",
+		"-e", "SELECT COUNT(*) FROM orders").CombinedOutput()
+	t.Logf("mysql -e (no database), port:\n%s\nMySQL:\n%s", without, ref)
+	if got, want := errorLine([]byte(without)), errorLine(ref); got != want || want != "ERROR 1046 (3D000) at line 1: No database selected" {
+		t.Errorf("client with no database: port %q, MySQL %q", got, want)
 	}
 	with := cli("--database=shop", "-e", "SELECT COUNT(*) FROM orders")
 	t.Logf("mysql --database=shop -e:\n%s", with)
