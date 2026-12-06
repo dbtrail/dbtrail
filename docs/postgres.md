@@ -2501,9 +2501,12 @@ The source answers a cheap statement for:
   aggregate of such a column goes to the source. On a server that sends
   nothing to its source, a main `ORDER BY` by the name the select list gives
   such a column (`SELECT id, code AS x ... ORDER BY x`), or by a position that
-  is or may be it (`ORDER BY 2`, a position after a `*`), is refused as `ORDER
-  BY code` is: the copy would sort it by bytes (`B, a, ab`) where PostgreSQL
-  sorts by the collation (`a, ab, B`). A `*` stays on the copy as
+  is or may be it (`ORDER BY 2`, `ORDER BY (2)`, a position behind a `*`), is
+  refused as `ORDER BY code` is: the copy would sort it by bytes (`B, a, ab`)
+  where PostgreSQL sorts by the collation (`a, ab, B`). A value that is not
+  the column's text (`count(code) AS n`, `code IS NULL AS z`) is not its sort.
+  A `WITH s(y) AS (SELECT code ...)` that renames the column goes to the
+  source, or is refused, as `code AS y` in a subquery does. A `*` stays on the copy as
   a whole item of that one select list (`SELECT * FROM t WHERE id = 7`), and
   inside a `WITH` or a subquery in `FROM` when nothing goes on to read the
   `char(n)` column (`SELECT count(*) FROM (SELECT * FROM t) s`, `WITH x AS
