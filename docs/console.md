@@ -713,7 +713,12 @@ page.
   is installed) on the MySQL port, logged in as the server, with no password
   to type. `port connect <server>@copy` is a connection only the copy answers.
   What follows the server goes to the client as it is: `port connect shop -e
-  "SELECT COUNT(*) FROM orders" --table`, or a database name. Run it on
+  "SELECT COUNT(*) FROM orders" --table`, or a database name. When the server
+  records exactly one database, the client opens on it, so a table needs no
+  database in front of it; with several, name one (`port connect shop crm`),
+  or a table named without its database gets MySQL's answer, `ERROR 1046
+  (3D000): No database selected`. The `dbtrail` command of the Docker install
+  opens the client on no database. Run it on
   DBTrail's machine, with `sudo` on an install without Docker: it reads the
   port's password from the port's saved setting each time, so a password
   replaced in the web interface needs nothing more. It checks that file before
