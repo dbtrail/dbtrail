@@ -599,7 +599,12 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			msg += fmt.Sprintf("; the current database %q is not in the copy, so unqualified names resolve in main: "+
 				"SHOW DATABASES lists the schemas that are, USE one of them", missingSchema)
 		}
-		return wireResult{Error: &wireError{Kind: errQuery, Message: msg}}
+		// No database at all (#3514): a table named without one was looked up
+		// in main, where the copy's tables are not. MySQL answers that with
+		// "No database selected", which the MySQL port says from this mark.
+		// The text stays the copy's for every other reader.
+		noDB := job.Schema == "" && !job.PostgresRules && noDatabaseTable(msg, tableRefs(stmt))
+		return wireResult{Error: &wireError{Kind: errQuery, Message: msg}, NoDatabase: noDB}
 	}
 	defer rows.Close()
 	types, err := rows.ColumnTypes()

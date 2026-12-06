@@ -24,6 +24,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/dbtrail/dbtrail/internal/cli"
+	"github.com/dbtrail/dbtrail/internal/cliutil"
 	"github.com/dbtrail/dbtrail/internal/console"
 )
 
@@ -676,7 +677,7 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	if err != nil {
 		return err
 	}
-	_, user, err := portTarget(servers, target)
+	s, user, err := portTarget(servers, target)
 	if err != nil {
 		return err
 	}
@@ -738,7 +739,15 @@ func runPortConnect(ctx context.Context, c *ctlClient, target string, extra []st
 	// --defaults-file must come first, and reads that file alone: with
 	// --defaults-extra-file, root's own ~/.my.cnf would be read after it and
 	// its password would win.
-	args := append([]string{"--defaults-file=" + cnf, "--user=" + user}, extra...)
+	args := []string{"--defaults-file=" + cnf, "--user=" + user}
+	// A server that records one database opens the client on it (#3514): a
+	// statement pasted here names its tables as the application does, with
+	// no database before them. Before extra, so the client's own -D,
+	// --database or database argument wins.
+	if db := onlyDatabase(s.Schemas); db != "" {
+		args = append(args, "--database="+db)
+	}
+	args = append(args, extra...)
 	env := append(clientEnv(deps.environ(), deps.fromEnvFile), "MYSQL_TEST_LOGIN_FILE="+filepath.Join(dir, noLoginPathFile))
 	if err := deps.run(client, args, env); err != nil {
 		var ee *exec.ExitError
@@ -812,4 +821,19 @@ and the port's password.`,
 	cmd.Flags().StringVar(&portConnectPrintPsql, "print-psql", "", "For the Docker install's dbtrail command: kind prints whether the server is a PostgreSQL one, connection prints its database name and the password")
 	_ = cmd.Flags().MarkHidden("print-psql")
 	return cmd
+}
+
+// onlyDatabase is the database a server records when it records exactly
+// one, from its schemas list (comma separated, as server add saves it), and
+// "" when it records none or several. Names compare as written: on most
+// MySQL servers Shop and shop are two databases.
+func onlyDatabase(schemas string) string {
+	one := ""
+	for _, s := range cliutil.ParseSchemaList(schemas) {
+		if one != "" && s != one {
+			return ""
+		}
+		one = s
+	}
+	return one
 }
