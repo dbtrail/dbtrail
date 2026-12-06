@@ -40,8 +40,16 @@ import (
 // is not.
 
 // serverVersion is what server_version reports, and version() begins with.
-// Drivers read the number in front.
-const serverVersion = "14.0 (bintrail time-travel)"
+// Drivers read the number in front, and psql prints it all in its banner
+// ("server 14.0 (DBTrail)").
+//
+// The number stays 14 whatever the source runs (#3566). It is not the
+// source's version: it is the PostgreSQL this port answers as. psql writes
+// its catalog statements for the server version it is told, and the ones
+// this port answers (catalog_stmts.go) were collected from psql 13 to 18
+// talking to a server that says 14; another number makes psql send other
+// statements, and \d would be refused. server_version_num says the same.
+const serverVersion = "14.0 (DBTrail)"
 
 // settings are a connection's values of the parameters it can set.
 type settings struct {

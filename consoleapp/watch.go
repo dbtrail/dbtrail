@@ -396,7 +396,7 @@ func runWatch(cmd *cobra.Command, args []string) error {
 	// boot into a restart loop (regenerating the console token each time).
 	// Wait for the index instead of dying.
 	if err := waitForIndexMySQL(cmd.Context(), upIndexDSN, 90*time.Second); err != nil {
-		return fmt.Errorf("index MySQL did not become reachable: %w", err)
+		return fmt.Errorf("the history store did not become reachable: %w", err)
 	}
 
 	// ── Phase 1: Preflight ──────────────────────────────────────────────────
@@ -583,7 +583,7 @@ func waitForIndexMySQL(ctx context.Context, dsn string, timeout time.Duration) e
 			return lastErr
 		}
 		if attempt%5 == 0 {
-			fmt.Fprintf(os.Stderr, "Waiting for index MySQL at %s…\n", cfg.Addr)
+			fmt.Fprintf(os.Stderr, "Waiting for the history store at %s…\n", cfg.Addr)
 		}
 		select {
 		case <-time.After(2 * time.Second):
@@ -775,7 +775,7 @@ func runUpConsoleOnly(cmd *cobra.Command) error {
 	}
 
 	startSQLPortSettings(srv)
-	printConsoleBanner(srv, "The DBTrail web interface is running: open it and add the MySQL servers to watch:")
+	printConsoleBanner(srv, "The DBTrail web interface is running: open it and add the servers to watch:")
 	go supervisor.Reconcile(registry)
 
 	serveErr := srv.Serve(ctx, ln)

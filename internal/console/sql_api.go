@@ -1524,6 +1524,13 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 					holds = func(c context.Context) (bool, error) { return indexHoldsChange(c, src.b.db) }
 				}
 				missing = pgTailsUnsaidReason(ctx, holds, tailsKnown, tailTables, readTables, allTailed, statement)
+				// Nothing captured, and capture known to have indexed every
+				// commit from each snapshot up to a moment it was caught up:
+				// nothing is missing, nothing to say or refuse (#3566, #3547's
+				// PostgreSQL side). Not known: the warning stays.
+				if missing == pgNothingCapturedReason && s.pgNothingMissing(ctx, b, tails, tailTables) {
+					missing = ""
+				}
 			}
 			// The MySQL port's statement read without tails for the same
 			// reasons (#3215): never refused for it, under routing or not,

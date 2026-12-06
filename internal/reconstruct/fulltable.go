@@ -1021,7 +1021,7 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	}
 	resolver, err := query.LatestSchemaResolverForFlavor(db, flavor)
 	if err != nil {
-		return nil, fmt.Errorf("load schema resolver: %w; run `bintrail snapshot` first", err)
+		return nil, resolverLoadError(err, pgSource)
 	}
 
 	engine := query.New(db)
