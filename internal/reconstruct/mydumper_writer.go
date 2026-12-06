@@ -540,7 +540,14 @@ func (w *MydumperWriter) resetChunkState() {
 // should come from baseline.ReadParquetMetadataAny so the metadata file
 // reflects the baseline's replication position, not some synthetic value.
 func WriteMetadataFile(outputDir string, at time.Time, gtid, binlogFile string, binlogPos int64) error {
-	path := filepath.Join(outputDir, "metadata")
+	return writeMetadataFileNamed(outputDir, "metadata", at, gtid, binlogFile, binlogPos)
+}
+
+// writeMetadataFileNamed is WriteMetadataFile under the given file name:
+// "metadata", or baseline.HeldBackMetadataFile for a folder myloader must
+// refuse (#3545).
+func writeMetadataFileNamed(outputDir, name string, at time.Time, gtid, binlogFile string, binlogPos int64) error {
+	path := filepath.Join(outputDir, name)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Started dump at: %s\n", time.Now().UTC().Format("2006-01-02 15:04:05"))
 	fmt.Fprintf(&sb, "# Target timestamp: %s\n", at.UTC().Format(time.RFC3339))

@@ -1191,33 +1191,35 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	// the metadata file will reflect the first one and the rest will log
 	// a warning in ReconstructTable itself.
 	//
-	// Not when the folder holds a table myloader cannot read (#3545): its
-	// schema file has no CREATE TABLE, so myloader would load its rows into
-	// whatever table of that name is there, mixing the past into a live
-	// table. Without a metadata file myloader refuses the whole folder ("not
-	// a mydumper backup"); the mysql client still loads it file by file. The
-	// folder is read as it is now, tables of earlier runs included.
-	var unreadable []string
+	// Under another name when the folder holds a table myloader cannot read
+	// (#3545): its schema file has no CREATE TABLE, so myloader would load its
+	// rows into whatever table of that name is there, mixing the past into a
+	// live table. With no file named "metadata" myloader refuses the whole
+	// folder ("not a mydumper backup"); the mysql client still loads it file
+	// by file, and `bintrail baseline` reads baseline.HeldBackMetadataFile.
+	// The folder is read as it is now, tables of earlier runs included, and
+	// the file an earlier run left under the other name is removed.
+	metaName, staleName := "metadata", baseline.HeldBackMetadataFile
 	if cfg.OutputFormat == OutputFormatMydumper {
-		var uerr error
-		unreadable, uerr = schemaFilesMyloaderCannotRead(cfg.OutputDir)
+		unreadable, uerr := schemaFilesMyloaderCannotRead(cfg.OutputDir)
 		switch {
 		case uerr != nil:
-			slog.Error("could not read the output folder's schema files; metadata file not written", "error", uerr)
+			slog.Error("could not read the output folder's schema files; the metadata file is written as "+
+				baseline.HeldBackMetadataFile+" so that myloader refuses the folder", "error", uerr)
 			errs = append(errs, fmt.Errorf("read the schema files of %s: %w", cfg.OutputDir, uerr))
-			unreadable = []string{"(unknown)"}
+			metaName, staleName = staleName, metaName
 		case len(unreadable) > 0:
-			slog.Warn("the folder holds a table whose schema file has no definition a loader can read, so no metadata file "+
-				"is written and myloader refuses the folder; load it with the mysql client, after creating those tables yourself",
+			slog.Warn("the folder holds a table whose schema file has no definition a loader can read, so the metadata file "+
+				"is written as "+baseline.HeldBackMetadataFile+" and myloader refuses the folder; load it with the mysql client, "+
+				"after creating those tables yourself",
 				"tables", strings.Join(unreadable, ", "))
+			metaName, staleName = staleName, metaName
 		}
-		if len(unreadable) > 0 {
-			if err := os.Remove(filepath.Join(cfg.OutputDir, "metadata")); err != nil && !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("remove the metadata file an earlier run left in %s: %w", cfg.OutputDir, err))
-			}
+		if err := os.Remove(filepath.Join(cfg.OutputDir, staleName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove the %s file an earlier run left in %s: %w", staleName, cfg.OutputDir, err))
 		}
 	}
-	if len(reports) > 0 && cfg.OutputFormat == OutputFormatMydumper && len(unreadable) == 0 {
+	if len(reports) > 0 && cfg.OutputFormat == OutputFormatMydumper {
 		// Pick the first report that actually produced output files from a
 		// real baseline (skip tables that had no baseline: an empty report,
 		// or a #766 binlog-only report — neither has baseline GTID/binlog
@@ -1235,7 +1237,7 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 			if perr == nil {
 				bmeta, merr := baseline.ReadParquetMetadataAny(ctx, baselinePath)
 				if merr == nil {
-					if err := WriteMetadataFile(cfg.OutputDir, cfg.At,
+					if err := writeMetadataFileNamed(cfg.OutputDir, metaName, cfg.At,
 						bmeta.GTIDSet, bmeta.BinlogFile, bmeta.BinlogPos); err != nil {
 						// FATAL to the run's completeness, not just a slog.Warn (#842):
 						// #842 itself calls the absent metadata file "the only hint" that
@@ -3679,7 +3681,7 @@ func binlogOnlySchemaPlaceholder(schema, table string) string {
 			"-- file(s) were recovered entirely from the binlog (binlog-only fallback, #766);\n"+
 			"-- the table structure is deliberately NOT fabricated here. Create the table\n"+
 			"-- structure yourself before loading the data file(s), and load them with the mysql\n"+
-			"-- client: this folder has no metadata file, so myloader refuses it.\n",
+			"-- client: the folder's metadata file is _METADATA, so myloader refuses it.\n",
 		schema, table)
 }
 
@@ -3723,7 +3725,7 @@ func binlogOnlySchemaPlaceholderUnrewritable(schema, table, stmt string) string 
 				"-- not used here. The rows in the accompanying data file(s) were recovered\n"+
 				"-- entirely from the binlog (binlog-only fallback, #766). Create the table\n"+
 				"-- structure yourself before loading them, and load them with the mysql\n"+
-				"-- client: this folder has no metadata file, so myloader refuses it.\n",
+				"-- client: the folder's metadata file is _METADATA, so myloader refuses it.\n",
 			schema, table)
 	}
 	return marker + fmt.Sprintf(
@@ -3733,8 +3735,8 @@ func binlogOnlySchemaPlaceholderUnrewritable(schema, table, stmt string) string 
 			"-- a table already on the target, so it is not used here. The rows in the\n"+
 			"-- accompanying data file(s) were recovered entirely from the binlog (binlog-only\n"+
 			"-- fallback, #766). Create the table structure yourself before loading them, and\n"+
-			"-- load them with the mysql client: this folder has no metadata file, so myloader\n"+
-			"-- refuses it.\n",
+			"-- load them with the mysql client: the folder's metadata file is _METADATA, so\n"+
+			"-- myloader refuses it.\n",
 		schema, table, stmt)
 }
 

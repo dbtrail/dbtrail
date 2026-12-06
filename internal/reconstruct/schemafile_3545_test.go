@@ -40,8 +40,8 @@ func TestSchemaFileCreate(t *testing.T) {
 }
 
 // TestSchemaFilesMyloaderCannotRead: the tables whose schema file leaves
-// myloader nothing to create, which makes the run leave the metadata file out
-// so that myloader refuses the folder (#3545). A snapshot table (mydumper's
+// myloader nothing to create, which makes the run write the metadata file as
+// _METADATA so that myloader refuses the folder (#3545). A snapshot table (mydumper's
 // own text) and a changes-only table in mydumper's shape are readable; a
 // changes-only placeholder and an older version's changes-only file are not.
 func TestSchemaFilesMyloaderCannotRead(t *testing.T) {

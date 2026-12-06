@@ -779,7 +779,7 @@ func TestFindCapturedCreate_labels(t *testing.T) {
 		text := binlogOnlySchemaPlaceholderUnrewritable("my\ndb", "orders", form)
 		t.Logf("rendered (%s):\n%s", form, text)
 		if !strings.Contains(text, says) || strings.Contains(text, "could drop or fill") ||
-			!strings.Contains(text, "myloader refuses it") {
+			!strings.Contains(text, "the folder's metadata file is _METADATA, so myloader refuses it") {
 			t.Errorf("the placeholder for %q does not say why, or what to load it with:\n%s", form, text)
 		}
 		for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {

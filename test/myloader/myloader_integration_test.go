@@ -50,8 +50,9 @@ const myloaderWait = 25 * time.Second
 //     theirs left over.
 //
 // Then a folder with a table that has no definition (no CREATE TABLE was
-// recorded for it): reconstruct writes no metadata file, and myloader refuses
-// the folder in all three ways, so the past is never mixed into a live table.
+// recorded for it): reconstruct writes its metadata as _METADATA, not
+// metadata, and myloader refuses the folder in all three ways, so the past is
+// never mixed into a live table.
 //
 // It also covers the metadata file's [config] line: with the line written
 // before, myloader 1.0.3 loaded nothing from any reconstruct folder.
@@ -292,6 +293,9 @@ func TestMyloaderLoadsReconstructOutput_3545(t *testing.T) {
 	nodef := build(live+".customers", live+".nodef")
 	if _, err := os.Stat(filepath.Join(nodef, "metadata")); err == nil {
 		t.Fatal("the folder with a table that has no definition has a metadata file: myloader would load its rows into the live table")
+	}
+	if _, err := os.Stat(filepath.Join(nodef, baseline.HeldBackMetadataFile)); err != nil {
+		t.Errorf("the position is not held back under %s: %v", baseline.HeldBackMetadataFile, err)
 	}
 	for _, mode := range [][]string{{"-s", live, "-B", scratch}, {}, {"-s", live, "-o"}} {
 		t.Run("no definition, myloader "+strings.Join(mode, " "), func(t *testing.T) {

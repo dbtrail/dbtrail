@@ -260,8 +260,15 @@ func TestReconstructFullTable_changesOnlyIsNeverAQuietSuccess(t *testing.T) {
 		// marked complete and carries the position of the tables that had a
 		// snapshot. It also lists the table that is changes only.
 		marked(t, outDir, baseline.SuccessMarker, baseline.IncompleteMarker)
-		if _, err := os.Stat(filepath.Join(outDir, "metadata")); err != nil {
-			t.Errorf("no metadata file: %v", err)
+		// testdb.orders has no definition (no CREATE TABLE was recorded), so
+		// the position is held back under _METADATA (#3545): with a file
+		// named metadata, myloader would load its rows into a live
+		// testdb.orders. `bintrail baseline` reads it below.
+		if _, err := os.Stat(filepath.Join(outDir, "metadata")); err == nil {
+			t.Errorf("the folder has a metadata file: myloader would load testdb.orders into the live table")
+		}
+		if _, err := os.Stat(filepath.Join(outDir, baseline.HeldBackMetadataFile)); err != nil {
+			t.Errorf("no %s file: %v", baseline.HeldBackMetadataFile, err)
 		}
 		listed, err := baseline.ReadChangesOnlyTables(outDir)
 		if err != nil || len(listed) != 1 || !listed["testdb.orders"] {
