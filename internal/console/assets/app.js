@@ -203,6 +203,8 @@ const ICONS = {
   folder: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
   check: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.6 2.6L16.5 9"/></svg>`,
   cross: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>`,
+  // A PostgreSQL source (#3564): a database drawn here, never the MySQL logo.
+  database: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8v-13"/><path d="M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8"/></svg>`,
   bucket: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="8.5" ry="2.8"/><path d="M3.5 5.5l2 13.2c.2 1.3 3.1 2.3 6.5 2.3s6.3-1 6.5-2.3l2-13.2"/></svg>`,
 };
 
@@ -1989,6 +1991,13 @@ function ovFlowModel(inp) {
   const sid = srv ? srv.id : "";
   const piece = (title, tone, line, sub, extra) => Object.assign({ title, tone, line: line || "", sub: sub || "" }, extra || {});
   const cards = [];
+  // A PostgreSQL server (#3564) names its own database, its WAL and the
+  // history store: its user never reads "MySQL" on this page. The server's
+  // flavor decides; with no server to read (the list did not answer), the
+  // installation's family (inp.pg). MariaDB and an unknown flavor read as
+  // before.
+  const pg = srv ? srv.flavor === "postgres" || srv.flavor === "postgresql" : !!inp.pg;
+  const arrow = pg ? "WAL" : "binlog";
 
   // Capture: the supervisor's word first (it knows a crashed stream before
   // the index shows it), then the index's own freshness verdict.
@@ -1996,9 +2005,9 @@ function ovFlowModel(inp) {
   let capture, cut = null;
   const mstate = registry ? (srv.monitor_state || "") : "";
   if (serverUnknown || cov.continuity === "unavailable") {
-    capture = piece("binlog", "warn", "state could not be read", serverUnknown ? "the server list did not answer" : "");
+    capture = piece(arrow, "warn", "state could not be read", serverUnknown ? "the server list did not answer" : "");
   } else if (mstate === "failed") {
-    capture = piece("binlog", "bad", "stopped", mon.since ? "since " + flowHHMM(mon.since) : "");
+    capture = piece(arrow, "bad", "stopped", mon.since ? "since " + flowHHMM(mon.since) : "");
     cut = { at: lastIndexed, piece: "capture" };
     // #1708: decided by the code the daemon sends, never by the error text.
     // No Start for this cause: starting again does not end the cleanup it is
@@ -2022,27 +2031,29 @@ function ovFlowModel(inp) {
       actions: earlierCleanup || (sameId && mon.retrying) ? [{ label: "Details", run: "status" }]
         : [{ label: "Start", primary: true, run: "start" }, { label: "Details", run: "status" }] });
   } else if (mstate === "stalled" || mstate === "lost_position") {
-    capture = piece("binlog", "bad", mstate === "stalled" ? "stalled" : "position lost", lastIndexed ? "last change " + lastIndexed : "");
+    capture = piece(arrow, "bad", mstate === "stalled" ? "stalled" : "position lost", lastIndexed ? "last change " + lastIndexed : "");
     cut = { at: lastIndexed, piece: "capture" };
     cards.push({ kind: "capture-stalled", key: sid + "|" + mstate + "|" + lastIndexed, tone: "bad",
-      title: mstate === "stalled" ? "Capture is not making progress" : "Capture lost its position in the binlog",
+      title: mstate === "stalled" ? "Capture is not making progress" : pg ? "Capture lost its position in the WAL" : "Capture lost its position in the binlog",
       lines: [mstate === "stalled"
         ? "The stream is alive but nothing new has reached the index" + (lastIndexed ? " since " + lastIndexed : "") + ". It restarts on its own; there is no button for this."
-        : "Events between the saved position and the oldest binlog still on the source are gone for good. Read the database again to make the copy whole."],
+        : (pg ? "Changes between the saved position and the oldest WAL still on the source are gone for good. Read the database again to make the copy whole."
+          : "Events between the saved position and the oldest binlog still on the source are gone for good. Read the database again to make the copy whole.")],
       recipe: ["Is the DBTrail process alive, and is its clock right?",
         "The last 100 lines of DBTrail's log: a stuck batch names itself there.",
-        "SHOW BINARY LOGS on the source: if the file the saved position points at is gone, capture ends in a permanent gap.",
+        pg ? "SELECT slot_name, wal_status FROM pg_replication_slots on the source: a slot whose wal_status is lost means capture ends in a permanent gap."
+          : "SHOW BINARY LOGS on the source: if the file the saved position points at is gone, capture ends in a permanent gap.",
         "Free disk and write errors on the index database."],
       actions: [{ label: "Details", run: "status" }] });
   } else if (mstate === "stopped") {
-    capture = piece("binlog", "none", "stopped", "not capturing");
+    capture = piece(arrow, "none", "stopped", "not capturing");
     cut = { at: lastIndexed, piece: "capture" };
     cards.push({ kind: "capture-stopped", key: sid + "|stopped|" + (mon.since || lastIndexed), tone: "none", title: "Capture is stopped for this server",
       lines: ["Nothing new reaches the copy until it starts again."],
       actions: [{ label: "Start", primary: true, run: "start" }] });
   } else if (mstate === "pending") {
     const ph = MON_PHASES[srv.monitor_phase];
-    capture = piece("binlog", "warn", "starting", ph ? ph.text.toLowerCase() : (srv.monitor_phase || ""));
+    capture = piece(arrow, "warn", "starting", ph ? ph.text.toLowerCase() : (srv.monitor_phase || ""));
   } else {
     const fresh = cov.freshness || "";
     const cont = cov.continuity || "";
@@ -2052,26 +2063,26 @@ function ovFlowModel(inp) {
     // coverage card beside it, and the copy's own piece turns red when an
     // update is refused because of it.
     if (cont === "gap_lost") {
-      capture = piece("binlog", "bad", "changes lost for good", lastIndexed ? "last change " + lastIndexed : "");
+      capture = piece(arrow, "bad", "changes lost for good", lastIndexed ? "last change " + lastIndexed : "");
       cut = { at: lastIndexed, piece: "capture" };
     } else if (fresh === "current") {
-      capture = piece("binlog", "ok", typeof cov.lag_seconds === "number" ? plainDuration(cov.lag_seconds) + " behind" : "reading", "");
+      capture = piece(arrow, "ok", typeof cov.lag_seconds === "number" ? plainDuration(cov.lag_seconds) + " behind" : "reading", "");
     } else if (fresh === "idle") {
       // Green, and "connected": the daemon is alive and checkpointing; what
       // it cannot tell apart is a quiet server from capture fallen far
       // behind, so the word is never "up to date".
-      capture = piece("binlog", "ok", "connected", lastIndexed ? "nothing new since " + lastIndexed : "nothing new yet");
+      capture = piece(arrow, "ok", "connected", lastIndexed ? "nothing new since " + lastIndexed : "nothing new yet");
       // Unless the source was asked (#1794): behind is amber, and nothing
       // is cut, since capture is running.
-      if (covCaptureState(cov) === "behind") capture = piece("binlog", "warn", "behind", lastIndexed ? "last change " + lastIndexed : "");
+      if (covCaptureState(cov) === "behind") capture = piece(arrow, "warn", "behind", lastIndexed ? "last change " + lastIndexed : "");
     } else if (fresh === "stalled") {
-      capture = piece("binlog", "bad", "stopped" + (lastIndexed ? " " + lastIndexed : ""),
+      capture = piece(arrow, "bad", "stopped" + (lastIndexed ? " " + lastIndexed : ""),
         typeof cov.checkpoint_age_seconds === "number" ? "position saved " + plainDuration(cov.checkpoint_age_seconds) + " ago" : "");
       cut = { at: lastIndexed, piece: "capture" };
     } else if (fresh === "unknown" || fresh === "unavailable") {
-      capture = piece("binlog", "warn", "state could not be read", "");
+      capture = piece(arrow, "warn", "state could not be read", "");
     } else if (fresh === "none") {
-      capture = piece("binlog", "none", "not capturing from here", "");
+      capture = piece(arrow, "none", "not capturing from here", "");
       // Three causes wear this label, and two have a fix from this page
       // (#1853): a server with no source database, and the daemon's own
       // index entry, which is not a server. A read-only console (no
@@ -2091,7 +2102,7 @@ function ovFlowModel(inp) {
           actions: [{ label: "Add a server", primary: true, run: "add-server" }] });
       }
     } else {
-      capture = piece("binlog", "none", "no data yet", "");
+      capture = piece(arrow, "none", "no data yet", "");
     }
   }
 
@@ -2102,7 +2113,7 @@ function ovFlowModel(inp) {
   if (falling) {
     const lagNow = typeof cov.lag_seconds === "number" ? plainDuration(cov.lag_seconds) : "";
     const grewBy = plainDuration(falling.grown_seconds) + " in the last " + plainDuration(falling.over_seconds);
-    capture = piece("binlog", "warn", "falling behind", lagNow ? lagNow + " behind" : (lastIndexed ? "last change " + lastIndexed : ""));
+    capture = piece(arrow, "warn", "falling behind", lagNow ? lagNow + " behind" : (lastIndexed ? "last change " + lastIndexed : ""));
     cards.push({ kind: "capture-falling-behind", key: sid + "|falling-behind", tone: "warn",
       title: "Capture is falling further behind",
       // Stuck (the gap grew by about all the time that passed) and slow
@@ -2112,7 +2123,7 @@ function ovFlowModel(inp) {
         : "Capture is " + lagNow + " behind your database, and " +
           (falling.grown_seconds >= 0.9 * falling.over_seconds ? "nothing newer was indexed in the last " + plainDuration(falling.over_seconds) + "." : "the gap grew " + grewBy + ".")) +
         " The copy cannot hold anything newer than what capture has read."],
-      recipe: ["Index buffer pool: run bintrail doctor. If its Index buffer pool check warns, the index MySQL still runs with the 128 MB default, which cannot keep up with a busy source. On the bundled index, set INDEX_BUFFER_POOL in .env (for example 8G) and run docker compose up -d.",
+      recipe: ["Index buffer pool: run bintrail doctor. If its Index buffer pool check warns, " + (pg ? "the history store" : "the index MySQL") + " still runs with the 128 MB default, which cannot keep up with a busy source. On the bundled index, set INDEX_BUFFER_POOL in .env (for example 8G) and run docker compose up -d.",
         "Source write rate: a batch job, a bulk load or a load test can write faster than capture indexes. The gap closes once it ends.",
         "Free disk and write errors on the index database."],
       actions: [{ label: "Details", run: "status" }] });
@@ -2136,7 +2147,7 @@ function ovFlowModel(inp) {
   // was asked and capture holds all it wrote (#1794). Not "quiet": equal
   // sets prove capture read all it can, not that nothing was written to
   // what it does not read. When it could not be asked the box says no word.
-  const source = piece("Your MySQL", "none", srv && srv.source_host ? srv.source_host : "", "");
+  const source = piece(pg ? "Your PostgreSQL" : "Your MySQL", "none", srv && srv.source_host ? srv.source_host : "", "", { logo: pg ? "postgres" : "mysql" });
   if (!cut && capture.tone === "ok" && capture.line === "connected" && covUpToDate(cov)) source.line = "up to date";
 
   // Table definitions (the DBTrail box): what the schema snapshot last did,
@@ -2318,7 +2329,7 @@ function ovFlowModel(inp) {
     if (cut.piece === "capture") { dim(engine); dim(update); }
     dim(bucket);
   }
-  return { pieces: [source, capture, engine, update, bucket, sql, reader], cards, cut, cta, viewsSQL };
+  return { pieces: [source, capture, engine, update, bucket, sql, reader], cards, cut, cta, viewsSQL, pg };
 }
 
 // ovFlowDismissed remembers the decision cards an operator closed, by server,
@@ -2384,16 +2395,18 @@ function flowGrid(pieces, ctx) {
       node.append(val);
     } else {
       const head = el("div", { class: "flow-box-head" });
-      const marks = { 0: "mysql", 2: "logo", 4: "bucket", 6: "duck" };
+      const marks = { 0: "source", 2: "logo", 4: "bucket", 6: "duck" };
       // The DBTrail box carries the white lockup in place of its title; the
-      // source box the MySQL logo beside it.
+      // source box the MySQL logo beside it, or a drawn database for a
+      // PostgreSQL source (#3564: p.logo).
       const dot = p.tone !== "none" ? el("span", { class: "health-dot " + p.tone }) : null;
       if (marks[i] === "logo") {
         const wrap = el("span", { class: "flow-lockup-wrap" }, el("img", { class: "flow-lockup", src: "/dbtrail-lockup-white.png", alt: p.title, width: "79", height: "30" }));
         if (dot) wrap.append(dot);
         head.append(wrap);
       } else {
-        if (marks[i] === "mysql") head.append(el("img", { class: "flow-ico flow-ico-mysql", src: "/mysql-logo.png", alt: "MySQL", width: "46", height: "30" }));
+        if (marks[i] === "source" && p.logo === "postgres") head.append(icon("database", "flow-ico flow-ico-pg"));
+        else if (marks[i] === "source") head.append(el("img", { class: "flow-ico flow-ico-mysql", src: "/mysql-logo.png", alt: "MySQL", width: "46", height: "30" }));
         else if (marks[i]) head.append(icon(marks[i], "flow-ico"));
         const title = el("b", { text: p.title });
         if (dot) title.append(dot);
@@ -2535,7 +2548,7 @@ function loadOvFlow(f, live, coverageP) {
     return Promise.all([baselines, uncaptured, monitor, schema]).then(([bl, unc, mon, sch]) => {
       if (!live() || seq !== ovFlowSeq) return;
       const inp = { coverage, baselines: bl, server: srv, serverUnknown: !!unknown, monitor: mon, schema: sch, uncaptured: unc,
-        monitorCap: !!capsCache.monitor, may: sessionMay };
+        monitorCap: !!capsCache.monitor, may: sessionMay, pg: installFamily.family === "postgres" };
       const pctx = { serverId: id, registry, monitorCap: !!capsCache.monitor };
       ovFlowLast = { inp, pctx, slot: f.flowSlot, use: f.use || null, gen: serverGen };
       const model = ovFlowModel(inp);
@@ -2742,21 +2755,24 @@ const USE_ART = {
 };
 
 // USE_CARDS: title, the tags that answer the two questions (the green ones
-// are the yes), one sentence, one action. The `cap` card exists only where
+// are the yes), one sentence, one action. A card that names the source's
+// database says PostgreSQL for a PostgreSQL server (#3564): pgTitle, and
+// line(pg). The `cap` card exists only where
 // the server reports the capability.
 const USE_CARDS = [
   { id: "sql", title: "Ask it here", cap: "sql", action: "Open SQL", primary: true,
     tags: [["now", true], ["always current", true], ["nothing to install", false]],
-    line: () => ["Write SQL in this page. It runs on DBTrail's copy, not on MySQL."] },
+    line: (pg) => [pg ? "Write SQL in this page. It runs on DBTrail's copy, not on PostgreSQL." : "Write SQL in this page. It runs on DBTrail's copy, not on MySQL."] },
   { id: "laptop", title: "Take it to your laptop", action: "Download",
     tags: [["fast", true], ["works offline", true], ["the copy at one moment", false]],
     line: () => ["One download: your tables plus ", el("code", { text: DUCKDB_VIEWS_FILE }), ". Open it in DuckDB."] },
   { id: "dash", title: "Dashboards for the team", action: "Set it up",
     tags: [["fast", true], ["always current", true], ["reads from S3", false]],
     line: () => ["Any DuckDB, Metabase included, reads the copy straight from your S3."] },
-  { id: "client", title: "From your MySQL client", action: "Show host and port",
+  { id: "client", title: "From your MySQL client", pgTitle: "From your PostgreSQL client", action: "Show host and port",
     tags: [["now", true], ["always current", true], ["one row or table, as it was", false]],
-    line: () => ["Point your client at the time-travel port and add ", el("code", { text: "AS OF" }), "."] },
+    line: (pg) => pg ? ["Point psql or any PostgreSQL client at port 5433 and add ", el("code", { text: "AS OF" }), "."]
+      : ["Point your client at the time-travel port and add ", el("code", { text: "AS OF" }), "."] },
 ];
 
 // ── SQL on the copy (#1952) ──────────────────────────────────────────────────
@@ -3386,7 +3402,19 @@ function useCopySection() {
   const grid = el("div", { class: "use-cards" });
   const panel = el("div", { class: "use-panel" });
   panel.hidden = true;
-  const state = { open: "", snap: null, cta: "none", viewsSQL: false, cards: {}, buttons: {} };
+  // pg: the server on screen is PostgreSQL (#3564). The installation's
+  // family until the flow's reads name the server, then the server's own.
+  const state = { open: "", snap: null, cta: "none", viewsSQL: false, cards: {}, buttons: {}, pg: installFamily.family === "postgres", words: {} };
+  const titleOf = (def) => (state.pg && def.pgTitle) || def.title;
+  const sayWords = () => {
+    for (const def of USE_CARDS) {
+      const w = state.words[def.id];
+      if (!w) continue;
+      w.title.textContent = titleOf(def);
+      // The same kids el() would take: a string becomes a text node.
+      w.line.replaceChildren(...def.line(state.pg).map((k) => (k.nodeType ? k : document.createTextNode(String(k)))));
+    }
+  };
   const mark = () => {
     for (const [id, card] of Object.entries(state.cards)) {
       card.className = "use-card" + (id === state.open ? " on" : "");
@@ -3400,7 +3428,7 @@ function useCopySection() {
     mark();
     const def = USE_CARDS.find((c) => c.id === id);
     clear(panel);
-    const title = el("b", { class: "use-panel-title", text: def.title, tabindex: "-1" });
+    const title = el("b", { class: "use-panel-title", text: titleOf(def), tabindex: "-1" });
     panel.append(el("div", { class: "use-panel-h" }, title,
       el("button", { class: "btn btn-sm btn-ghost use-panel-x", type: "button", text: "Close", onclick: close })));
     const body = el("div", { class: "use-panel-body" });
@@ -3414,11 +3442,14 @@ function useCopySection() {
     const art = el("div", { class: "use-art use-art-" + def.id, "aria-hidden": "true" });
     if (USE_ART[def.id]) art.append(svgEl(USE_ART[def.id]));
     card.append(art);
-    card.append(el("h3", { class: "use-card-t", text: def.title }));
+    const cardTitle = el("h3", { class: "use-card-t", text: titleOf(def) });
+    card.append(cardTitle);
     const tags = el("div", { class: "use-tags" });
     def.tags.forEach(([t, yes]) => tags.append(el("span", { class: "use-tag" + (yes ? " y" : ""), text: t })));
     card.append(tags);
-    card.append(el("p", { class: "use-line" }, ...def.line()));
+    const cardLine = el("p", { class: "use-line" }, ...def.line(state.pg));
+    card.append(cardLine);
+    state.words[def.id] = { title: cardTitle, line: cardLine };
     const btn = el("button", { class: "btn use-act" + (def.primary ? " btn-primary" : ""), type: "button", text: def.action, "aria-expanded": "false",
       onclick: (e) => { e.stopPropagation(); open(def.id); } });
     card.append(btn);
@@ -3436,6 +3467,8 @@ function useCopySection() {
     state.snap = (bl.snapshots || [])[0] || null;
     state.cta = (model && model.cta) || "none";
     state.viewsSQL = !!(model && model.viewsSQL);
+    const pg = !!(model && model.pg);
+    if (pg !== state.pg) { state.pg = pg; sayWords(); }
     section.hidden = state.cta === "setup";
     // The SQL card follows the capability of the server on screen.
     state.cards.sql.hidden = !capsCache.sql;
@@ -6105,7 +6138,7 @@ function statusFlowModel(data, capacity, caps, copy) {
   // 0. the source
   pieces.push(piece(pg ? "Your PostgreSQL" : "Your MySQL", "none",
     srv ? srv.host + ":" + srv.port : "source not recorded",
-    servers.length > 1 ? servers.length + " sources in this index" : "", { mono: !!srv }));
+    servers.length > 1 ? servers.length + " sources in this index" : "", { mono: !!srv, logo: pg ? "postgres" : "mysql" }));
 
   // 1. capture: liveness, from the daemon's checkpoint
   const label = pg ? "WAL" : "binlog";
