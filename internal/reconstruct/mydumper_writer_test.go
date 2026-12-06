@@ -66,7 +66,7 @@ func TestMydumperWriter_singleChunk(t *testing.T) {
 		t.Fatalf("read chunk: %v", err)
 	}
 	chunk := string(chunkBytes)
-	if !strings.HasPrefix(chunk, "INSERT INTO `mydb`.`orders` (`id`, `status`) VALUES\n") {
+	if !strings.HasPrefix(chunk, "INSERT INTO `orders` (`id`, `status`) VALUES\n") {
 		t.Errorf("chunk missing INSERT prefix, got:\n%s", chunk)
 	}
 	if !strings.Contains(chunk, "(1, 'new')") {
@@ -251,5 +251,19 @@ func TestWriteMetadataFile_roundTrips(t *testing.T) {
 	}
 	if m.GTIDSet != "3e11fa47-bee9-11e4-9716-8f2e7c74b0e5:1-100" {
 		t.Errorf("GTIDSet = %q", m.GTIDSet)
+	}
+
+	// myloader 1.0.3 takes [config] as its own options and refuses a key it
+	// does not know, loading nothing (#3545): the line must be the one
+	// mydumper 1.0.3 writes.
+	raw, err := os.ReadFile(filepath.Join(dir, "metadata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "[config]\nquote-character = BACKTICK\n") {
+		t.Errorf("metadata [config] is not mydumper 1.0.3's, got:\n%s", raw)
+	}
+	if strings.Contains(string(raw), "quote_character") {
+		t.Errorf("metadata carries quote_character, which myloader 1.0.3 refuses:\n%s", raw)
 	}
 }

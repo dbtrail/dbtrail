@@ -320,7 +320,10 @@ and searching events:
    discoverable snapshot in the same store, and **Build a .sql backup for
    any moment**, which folds a chosen instant into a mydumper-format dump
    downloaded as one `.tar.gz` — load it with `myloader`, nothing from
-   bintrail needed on the restore side (for a PostgreSQL server the archive
+   bintrail needed on the restore side; to look at it beside the live
+   tables, load it into a scratch database with `-s <database> -B scratch`
+   ([query-and-recovery.md](./query-and-recovery.md#loading-the-output)
+   has both ways, and the restore over the original) (for a PostgreSQL server the archive
    holds one `<schema>.<table>.sql` file per table instead, each loaded with
    `psql -v ON_ERROR_STOP=1 -f <file>`; [postgres.md](./postgres.md#full-table-snapshots)
    says what such a file makes and what it leaves out); the build is a full plaintext copy
@@ -766,6 +769,20 @@ page.
   and with no value it says the limit saved. `port status` lists each
   server's limit. A port saved as on that is not answering
   (the router is not running) exits 1 and says so.
+- `views [server] > views.sql` writes the server's DuckDB views file to
+  standard output: the file **Download views.sql** saves (see *Download a
+  DuckDB schema* below), byte for byte, because it asks the same route
+  (`GET /api/views.sql`). With one server the name can be left out; with
+  several it is asked for, since the route alone would answer for the default
+  one. The defaults are the button's: one view per table of the newest
+  snapshot. `--include-events` is **Include the change log**, and
+  `--portable` is **Works on another machine** (only for a server that keeps
+  its snapshots both on DBTrail's machine and in S3; on any other it is
+  refused and says to leave it out). Nothing is written to standard output
+  unless the whole file was read; a refusal goes to standard error with what
+  to do: no snapshot yet (`snapshot run <server>`), DBTrail not answering, a
+  token or permission refused (the file needs `settings:read`). Then, in
+  DuckDB: `.read views.sql`. With Docker: `./dbtrail views shop > views.sql`.
 
 **The forwarding user.** With Engine Routing on, a statement the copy cannot
 answer runs on your MySQL, as a user you name per server. Without one the copy
@@ -1882,7 +1899,9 @@ and lands on Retention.
   (`shop.orders`), plus
   an `events` view across every archive source registered in `archive_state`
   when you tick **Include the change log**. It
-  is the same file `bintrail views` writes. **The web interface does not run it.**
+  is the same file `bintrail views` writes, and from a terminal on DBTrail's
+  machine `dbtrail views <server> > views.sql` writes this download itself,
+  same boxes as flags. **The web interface does not run it.**
   You get a text file; your own DuckDB executes it, in your process, on your
   machine — which is why unrestricted SQL over your lake needs no sandbox, no
   timeout and no result cap here. No credentials appear in the file (S3 uses

@@ -166,3 +166,54 @@ func TestChangesOnlyMarkerFile_roundTrip(t *testing.T) {
 		t.Errorf("still listed after removal: %v", listed)
 	}
 }
+
+// TestRun_changesOnlyFolderWithoutMetadataSaysSo: a reconstruct folder with a
+// table myloader cannot read has no metadata file on purpose (#3545), so that
+// myloader refuses it. The conversion must still say the folder holds a
+// changes-only table, not only that its metadata is missing.
+func TestRun_changesOnlyFolderWithoutMetadataSaysSo(t *testing.T) {
+	in := t.TempDir()
+	for name, body := range map[string]string{
+		"shop.t-schema.sql": ChangesOnlySchemaPrefix + " x\n-- no definition\n",
+		"shop.t.00000.sql":  "INSERT INTO `t` VALUES (1);\n",
+	} {
+		if err := os.WriteFile(filepath.Join(in, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := AppendChangesOnlyTable(in, "shop", "t"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Run(context.Background(), Config{InputDir: in, OutputDir: t.TempDir(), Compression: "zstd"})
+	t.Logf("rendered: %v", err)
+	if !errors.Is(err, ErrChangesOnlyTable) || !strings.Contains(err.Error(), "shop.t") ||
+		!strings.Contains(err.Error(), "no metadata file") {
+		t.Errorf("err = %v, want ErrChangesOnlyTable naming shop.t and the missing metadata file", err)
+	}
+}
+
+// TestParseMetadata_readsTheHeldBackFile: a reconstruct folder myloader must
+// refuse keeps its metadata as _METADATA (#3545). The conversion reads it
+// there, so naming the folder's complete tables with --tables still works.
+// A file named metadata wins when both are there.
+func TestParseMetadata_readsTheHeldBackFile(t *testing.T) {
+	dir := t.TempDir()
+	held := "# Started dump at: 2026-12-05 21:30:42\n[config]\nquote-character = BACKTICK\n\n[master]\n\tLog: binlog.000003\n\tPos: 61723\n"
+	if err := os.WriteFile(filepath.Join(dir, HeldBackMetadataFile), []byte(held), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseMetadata(dir)
+	if err != nil || m.BinlogFile != "binlog.000003" || m.BinlogPos != 61723 {
+		t.Fatalf("ParseMetadata = %+v, %v; want the position from %s", m, err, HeldBackMetadataFile)
+	}
+	plain := strings.Replace(held, "binlog.000003", "binlog.000009", 1)
+	if err := os.WriteFile(filepath.Join(dir, "metadata"), []byte(plain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ParseMetadata(dir); err != nil || m.BinlogFile != "binlog.000009" {
+		t.Errorf("with both files, ParseMetadata = %+v, %v; want the one named metadata", m, err)
+	}
+	if _, err := ParseMetadata(t.TempDir()); err == nil {
+		t.Error("ParseMetadata read a folder with neither file")
+	}
+}

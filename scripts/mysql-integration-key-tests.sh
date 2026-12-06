@@ -92,6 +92,8 @@ grep -q -- '--- PASS: TestIntegrationCopyUnchanged_lateChangeArchivedAndDropped_
   || { echo "FATAL: read routing after a late change was archived and dropped did not run (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationFirstCopyWithTheRealMydumper ' "$log" \
   || { echo "FATAL: the first copy with the real mydumper did not run: is mydumper installed in the shard that runs the rest of consoleapp? (false-green tripwire)" >&2; exit 1; }
+grep -q -- '--- PASS: TestMyloaderLoadsReconstructOutput_3545 ' "$log" \
+  || { echo "FATAL: loading reconstruct's output with the real myloader did not run: is myloader installed in the shard that runs test/myloader? (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationRecoverCascadeRestoresTheSource ' "$log" \
   || { echo "FATAL: the applied recover-cascade end-to-end test did not run (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestCascade_afterTheBinlogNumberingStartsOver_2177 ' "$log" \

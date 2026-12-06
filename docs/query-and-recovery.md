@@ -427,7 +427,8 @@ With the flag:
 - the output directory is marked `_SUCCESS`, because the run wrote what was asked for;
 - the output directory holds a file named `_CHANGES_ONLY` that lists those tables, one JSON object per line (`{"schema":"shop","table":"orders"}`).
 
-The data files of such a table are ordinary `INSERT` files. The schema file carries the newest `CREATE TABLE` the index recorded for the table, with a `CREATE OR REPLACE TABLE` or a `CREATE TABLE IF NOT EXISTS` written as a plain `CREATE TABLE`: on a target that already has the table, the first would drop it and the second would load the rows into it, where a plain `CREATE TABLE` stops at "table exists" as a mydumper schema file does. A `CREATE TABLE IF NOT EXISTS` may have created nothing at the source, so the schema file says so above the definition. A statement whose clause it cannot take out (a comment between its words) gets an explanatory comment that names it instead of a definition. When the schema file carries the `CREATE TABLE` the index recorded, a loader such as myloader creates the table and loads those rows like any other table, so keep a changes-only dump apart from complete ones.
+The data files of such a table are ordinary `INSERT` files. The schema file carries the newest `CREATE TABLE` the index recorded for the table, with a `CREATE OR REPLACE TABLE` or a `CREATE TABLE IF NOT EXISTS` written as a plain `CREATE TABLE`: on a target that already has the table, the first would drop it and the second would load the rows into it, where a plain `CREATE TABLE` stops at "table exists" as a mydumper schema file does. A `CREATE TABLE IF NOT EXISTS` may have created nothing at the source, so the schema file says so above the definition. A statement whose clause it cannot take out (a comment between its words) gets an explanatory comment that names it instead of a definition. The definition is written the way a mydumper schema file holds one, after the comments and the same two `SET` lines mydumper writes: ``CREATE TABLE `orders` (...);``, the name in backticks and the statement ending in `;`. myloader takes a statement for the table's `CREATE TABLE` only in that shape; written as it was recorded, myloader read no table name, so `-o` could not drop the table and the rows went into the one already there ([#3545](https://github.com/dbtrail/dbtrail/issues/3545)). A recorded `CREATE TABLE shop.orders` is written as ``CREATE TABLE `orders` ``, and a foreign key to the same database (`REFERENCES shop.customers (id)`) as `REFERENCES customers (id)`, so both the table and its foreign key are in the database the file is loaded into, not in `shop`. A recorded statement that cannot be written so gets the explanatory comment instead of a definition: a database part that cannot be taken out (a comment inside the name), a foreign key to another database (loaded anywhere, it would tie the new table to that live table, which could then not delete or change a referenced row), or a `CREATE TABLE ... LIKE` or `... AS SELECT` with no column list. A folder that holds a table with the explanatory comment instead of a definition keeps its metadata (the snapshot position) in a file named `_METADATA` instead of `metadata`, and a `metadata` file an earlier run left there is removed, so myloader refuses the whole folder ("not a mydumper backup") rather than load the rows into a table of that name that is already there; the run warns with the tables' names. `bintrail baseline` reads `_METADATA`, so its other tables still convert with `--tables`. Load such a folder with the `mysql` client, after creating those tables yourself. When the schema file carries a definition, myloader creates the table and loads those rows like any other table, so keep a changes-only dump apart from complete ones.
+
 
 `bintrail baseline` does not convert such a table into a snapshot. A snapshot is what every later reconstruct starts from, so a changes-only table converted into one would come back as a complete table with no flag and no warning. The conversion reads `_CHANGES_ONLY`, and the first line of each schema file in case that file was lost in a copy, and when a table it was asked to convert is one of them it converts nothing, exits non-zero and names the table. Name the other tables of the folder with `--tables` to convert those. It also refuses a folder marked `_INCOMPLETE`, which is what a reconstruct that failed or was stopped leaves behind.
 
@@ -440,6 +441,40 @@ The flag applies to `--output-format mydumper` only and is refused with any othe
 
 To undo particular changes rather than rebuild a table, use `recover`, which needs no snapshot.
 
+### Loading the output
+
+No file names a database inside it: the schema file says ``CREATE TABLE `orders` `` and each data file ``INSERT INTO `orders` ``, as mydumper writes them. The database is the one the loader selects ([#3545](https://github.com/dbtrail/dbtrail/issues/3545)). Before, the data files said ``INSERT INTO `shop`.`orders` ``, so loading them into another database created an empty table there and wrote the rows into the live table.
+
+**To look at the past beside the live table**, load into an empty scratch database. With the `mysql` client, one table at a time, its schema file first and then its data files in order:
+
+```sh
+mysql -h your-host -u your-user -p -e 'CREATE DATABASE scratch'
+mysql -h your-host -u your-user -p scratch < pitr-output/shop.orders-schema.sql
+mysql -h your-host -u your-user -p --init-command='SET FOREIGN_KEY_CHECKS=0' scratch < pitr-output/shop.orders.00000.sql
+```
+
+The data files are loaded with foreign key checks off, as myloader loads them: a table whose foreign key points at a table you do not load (or load later) otherwise stops at `ERROR 1452`. A data file loaded with no database selected stops at `ERROR 1046 (3D000)`, "No database selected", and writes nothing.
+
+With myloader, name the database the files come from with `-s` and the scratch one with `-B`, and leave out `-o`:
+
+```sh
+myloader -h your-host -u your-user -p your-password -d pitr-output -s shop -B scratch
+```
+
+Keep `-s` when the folder holds two databases with a table of the same name (`shop.orders` and `archive.orders`): with `-B` alone both go to `scratch`, the second stops at "Table 'orders' already exists", and myloader 1.0.3 then waits instead of exiting. Load one database per run.
+
+**To restore over the original**, which replaces the live table with the past: without `-B`, myloader loads each table into the database its file name gives, and `-o` drops a table that is already there first.
+
+```sh
+myloader -h your-host -u your-user -p your-password -d pitr-output -s shop -o
+```
+
+With the `mysql` client, give the original database (`mysql ... shop < pitr-output/shop.orders.00000.sql`) once its table is dropped or emptied. Look at the rows in a scratch database first: the past may hold data you no longer want.
+
+A table from a snapshot keeps its definition as mydumper wrote it, so a foreign key to a table of ANOTHER database (``REFERENCES `billing`.`accounts` ``) still points at that live table when the table is loaded into scratch, and that table then refuses to delete or change a referenced row while the copy exists. Drop the copy, or its foreign key, when you are done with it. A foreign key to the same database names no database and points into scratch.
+
+The `metadata` file's `[config]` section holds `quote-character = BACKTICK`, the line mydumper 1.0.3 writes. With the `quote_character` line written before, myloader 1.0.3 stopped at "Unknown option --quote_character" and loaded nothing.
+
 ### Completeness marker
 
 `reconstruct --output-format mydumper` writes one mydumper-shaped output per table into `--output`. A run that gets killed uncatchably mid-way (the OOM-killer, `SIGKILL`, a power loss) leaves the tables that finished before the kill (data + schema files) on disk, with nothing distinguishing that directory from a genuinely complete dump missing only the tables that never started: the absent files are the only hint, and an automated loader has no way to tell "the other tables are just empty" from "the other tables were never dumped."
@@ -447,7 +482,7 @@ To undo particular changes rather than rebuild a table, use `recover`, which nee
 To close this, `reconstruct --output-format mydumper` writes a completeness marker into `--output`, reusing the exact `_SUCCESS` / `_INCOMPLETE` convention `bintrail baseline` established for the same failure mode ([#467](https://github.com/dbtrail/dbtrail/issues/467)) rather than inventing a second one ([#842](https://github.com/dbtrail/dbtrail/issues/842)):
 
 - `_INCOMPLETE` is written before any table is converted, and any stale `_SUCCESS` left by a prior run into the same (reused) directory is removed at that point too — that removal is itself fatal (aborts the run) rather than best-effort, since a surviving stale `_SUCCESS` would defeat the marker for the whole run.
-- `_SUCCESS` replaces it only when every requested table converts without error, the run was not cancelled, **and** the shared `metadata` file (binlog coordinates for the baseline anchor) was written successfully — a dump with every table's data but no `metadata` file is a smaller instance of the same incompleteness this marker exists to signal, so it is never marked `_SUCCESS` either.
+- `_SUCCESS` replaces it only when every requested table converts without error, the run was not cancelled, **and** the shared `metadata` file (binlog coordinates for the baseline anchor; `_METADATA` in a folder myloader must refuse, see above) was written successfully — a dump with every table's data but no `metadata` file is a smaller instance of the same incompleteness this marker exists to signal, so it is never marked `_SUCCESS` either.
 
 Under `--output-format parquet` the same discipline applies to the **snapshot** directory (`<output>/<timestamp>/`) rather than to `--output` itself: that is the directory baseline discovery reads, so a run killed mid-write is never discoverable as a baseline. There, a re-run into an existing snapshot directory is refused outright instead of clearing the stale marker: two runs sharing one timestamp would interleave tables folded at different points under a single anchor.
 
