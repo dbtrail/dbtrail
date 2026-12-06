@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/query"
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
@@ -140,7 +141,7 @@ func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor
 	}
 	if w.repeats == repeatsFullRead {
 		if !reached {
-			passed, err := fullReadPassed(ctx, db, mark.ID, cfg.cutEventID, readAt)
+			passed, err := fullReadPassed(ctx, db, mark.ID, cfg.cutEventID, AnchorOf(anchor), readAt)
 			if err != nil {
 				return idWindow{}, false, err
 			}
@@ -162,22 +163,45 @@ func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor
 }
 
 // fullReadPassed reports whether this run's window, the ids after the full
-// read's event mark up to the run's cut by id, holds an event stamped later
-// than the read started plus fullReadMargin. One capture indexes the changes
-// in the order it reads them, so every change before such an event, the
-// read's own among them, is indexed below it: the window then reaches past
-// the read. None (capture behind the read, or a source that wrote nothing
-// since): the window may end before the read.
+// read's event mark up to the run's cut by id, reaches past the read itself
+// (at, the read's binlog place, and readAt, when it started). One capture
+// indexes the changes in the order it reads them, so every change before an
+// event past the read, the read's own among them, is indexed below it. Not
+// past (capture behind the read, or a source that wrote nothing since): the
+// window may end before the read.
 //
-// The time is the source's clock and readAt the clock of the host that took
-// the read, so this holds while the two differ by less than the margin, and
-// while mydumper waited for its locks for less than it; a source clock that
-// runs ahead by more can take an event inside the read for one past it.
-// Binlog positions would not do: the read and capture can be on two servers
-// that number their files apart (#3497).
-func fullReadPassed(ctx context.Context, db *sql.DB, markID, cutID uint64, readAt time.Time) (bool, error) {
+// Two ways to tell, either is enough:
+//
+//   - The newest event of the window is at or after the read's place in the
+//     same binary log numbering, and was stamped no earlier than the read
+//     started. On one server that is exact, and an update right after a full
+//     read is not held. The time is the belt for a cluster, where capture and
+//     the read can be on two nodes whose files happen to share a name: a
+//     capture still behind the read holds no event stamped after it started,
+//     unless mydumper waited for its locks or the source's clock runs ahead.
+//   - An event of the window was stamped later than the read started plus
+//     fullReadMargin. Binlog positions play no part, so this holds across
+//     nodes that number their files apart (#3497), as long as the source's
+//     clock (which stamps the events) and the clock that stamped the read
+//     differ by less than the margin, and mydumper did not wait longer than it.
+func fullReadPassed(ctx context.Context, db *sql.DB, markID, cutID uint64, at *query.BinlogPos, readAt time.Time) (bool, error) {
 	if cutID <= markID {
 		return false, nil
+	}
+	if at != nil && !at.IsLSN() {
+		var newest query.BinlogPos
+		var ts time.Time
+		err := db.QueryRowContext(ctx, `SELECT binlog_file, end_pos, event_timestamp FROM binlog_events
+			WHERE event_id > ? AND event_id <= ? AND binlog_file IS NOT NULL AND end_pos IS NOT NULL
+			ORDER BY event_id DESC LIMIT 1`, markID, cutID).Scan(&newest.File, &newest.Pos, &ts)
+		switch {
+		case err == nil:
+			if sameBinlogSequence(newest.File, at.File) && at.AtOrBefore(newest) && !ts.Before(readAt.UTC().Truncate(time.Second)) {
+				return true, nil
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return false, fmt.Errorf("read the newest event after the full read's event mark: %w", err)
+		}
 	}
 	after := readAt.UTC().Add(fullReadMargin)
 	// The TO_SECONDS bound names the partitions the time can be in, as
@@ -288,7 +312,7 @@ func resumesFromFullRead(base, anchor baseline.DumpMetadata) bool {
 // done is false when the file cannot be carried (a snapshot read from S3):
 // the caller reads that window by position, as before #3497.
 func postponeAfterFullRead(ctx context.Context, cfg FullTableConfig, schema, table, basePath string, rep *TableReport) (done bool, err error) {
-	if strings.HasPrefix(basePath, "s3://") {
+	if !carriesAsRead(basePath) {
 		slog.Warn("capture has not passed the full read yet, and a snapshot read from S3 is not carried forward as it is; "+
 			"this update reads the changes after the read by binlog position",
 			"schema", schema, "table", table)
@@ -304,4 +328,10 @@ func postponeAfterFullRead(ctx context.Context, cfg FullTableConfig, schema, tab
 	slog.Info("table carried forward as the full read left it: capture has not passed the read yet, so the changes after it are applied at a later update",
 		"schema", schema, "table", table, "linked", linked)
 	return true, nil
+}
+
+// carriesAsRead says a table file can be carried forward as it is
+// (postponeAfterFullRead): not one read from S3, which would be downloaded.
+func carriesAsRead(basePath string) bool {
+	return !strings.HasPrefix(basePath, "s3://")
 }

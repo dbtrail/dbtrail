@@ -1635,16 +1635,6 @@ func ReconstructTable(
 			"schema", schema, "table", table, "error", err)
 		idw, byID, err = idWindow{}, false, nil
 	}
-	if idw.postpone {
-		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, rep)
-		if err != nil {
-			return nil, err
-		}
-		if done {
-			rep.Duration = time.Since(start)
-			return rep, nil
-		}
-	}
 
 	// ── 3. Resolve PK columns from the schema resolver ─────────────────────
 	tm, err := resolver.Resolve(schema, table)
@@ -1826,9 +1816,10 @@ func ReconstructTable(
 	// line (the check's own notice) and its capturedBackBelow guard below.
 	var unchecked string
 	numberingCheck := numberingCheckFor(ctx, db, AnchorOf(anchorMeta), anchorMeta.EventMark, cfg.ExplicitAt, &unchecked)
-	if byID {
+	if byID || (idw.postpone && carriesAsRead(baselinePath)) {
 		// A window read by id does not compare positions, so a numbering that
-		// started over (or two servers numbered apart, #3497) hides nothing.
+		// started over (or two servers numbered apart, #3497) hides nothing; nor
+		// does a window this update does not read (3d).
 		numberingCheck = func(ReadWindow) error { return nil }
 	}
 	if boundedAt {
@@ -1897,6 +1888,20 @@ func ReconstructTable(
 		anchor := query.BinlogPos{File: anchorMeta.BinlogFile, Pos: uint64(anchorMeta.BinlogPos)}
 		if err := capturedBackBelow(capGap, &anchor, cfg.cut); err != nil {
 			return nil, err
+		}
+	}
+
+	// ── 3d. The first update after a full read, capture behind the read ────
+	// After every refusal above (a TRUNCATE in the window still refuses), and
+	// before the fetch and the archive record: see postponeAfterFullRead.
+	if idw.postpone {
+		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, rep)
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			rep.Duration = time.Since(start)
+			return rep, nil
 		}
 	}
 

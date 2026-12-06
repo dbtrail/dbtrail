@@ -92,10 +92,12 @@ func TestRefresh_captureBehindTheFullReadCarriesTheReadForward_3497(t *testing.T
 	}
 }
 
-// Capture then indexes what the read already held, and an event stamped
-// exactly the margin after the read: not past it, so still carried forward.
-// One past it: the update reads by id from the read's event mark, and every
-// change up to the read is in the window, so nothing older is left on top.
+// Capture then indexes what the read already held, from a node whose files
+// are numbered lower than the read's (so positions say nothing), and an event
+// stamped exactly the margin after the read: not past it, so still carried
+// forward. One past it: the update reads by id from the read's event mark,
+// and every change up to the read is in the window, so nothing older is left
+// on top.
 func TestRefresh_captureCatchesUpWithTheFullRead_3497(t *testing.T) {
 	for _, tc := range idWindowVariants {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,12 +106,12 @@ func TestRefresh_captureCatchesUpWithTheFullRead_3497(t *testing.T) {
 			if _, _, err := r.refreshErr(T.Add(time.Hour), tc.deltas, tc.carry); err != nil {
 				t.Fatalf("first update: %v", err)
 			}
-			insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 17, 700, T.Add(25*time.Minute), "2", `{"id":2,"status":"new"}`)
+			insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 17, 700, T.Add(25*time.Minute), "2", `{"id":2,"status":"new"}`)
 			testutil.MustExec(t, r.db, `INSERT INTO binlog_events
 				(event_id, binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values, row_before, row_after)
-				VALUES (18, 'binlog.000007', 800, 850, ?, ?, 'orders', 3, '3', ?, NULL)`,
+				VALUES (18, 'binlog.000005', 800, 850, ?, ?, 'orders', 3, '3', ?, NULL)`,
 				T.Add(26*time.Minute).Format("2006-01-02 15:04:05"), r.schema, []byte(`{"id":3,"status":"x"}`))
-			insertEventAt(t, r.db, r.schema, "items", "binlog.000007", 19, 950, T.Add(40*time.Minute), "9", `{"id":9,"status":"y"}`)
+			insertEventAt(t, r.db, r.schema, "items", "binlog.000005", 19, 950, T.Add(40*time.Minute), "9", `{"id":9,"status":"y"}`)
 			base, _, err := r.refreshErr(T.Add(2*time.Hour), tc.deltas, tc.carry)
 			if err != nil {
 				t.Fatalf("second update: %v", err)
@@ -119,7 +121,7 @@ func TestRefresh_captureCatchesUpWithTheFullRead_3497(t *testing.T) {
 			}
 			assertStillTheFullRead(t, base, tc.deltas)
 
-			insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 20, 1000, T.Add(41*time.Minute), "1", `{"id":1,"status":"B"}`)
+			insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 20, 1000, T.Add(41*time.Minute), "1", `{"id":1,"status":"B"}`)
 			base, rep, err := r.refreshErr(T.Add(3*time.Hour), tc.deltas, tc.carry)
 			if err != nil {
 				t.Fatalf("third update: %v", err)
@@ -134,6 +136,57 @@ func TestRefresh_captureCatchesUpWithTheFullRead_3497(t *testing.T) {
 				t.Fatalf("arithmetic problems: %v", rep.ArithmeticProblems)
 			}
 		})
+	}
+}
+
+// One server: capture indexes the rest of the changes the read holds and one
+// after it, in the read's own binlog numbering, right after the read. The
+// newest event of the window is past the read's place and stamped after the
+// read started, so the update after the read is not held for the margin: it
+// reads by id and ends equal to the source.
+func TestRefresh_captureOnTheReadsServerPassesItAtOnce_3497(t *testing.T) {
+	for _, tc := range idWindowVariants {
+		t.Run(tc.name, func(t *testing.T) {
+			r, T := renumberRig(t, tc.deltas, tc.carry)
+			seedLaggingFullRead(t, r, T)
+			insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 17, 700, T.Add(25*time.Minute), "2", `{"id":2,"status":"new"}`)
+			testutil.MustExec(t, r.db, `INSERT INTO binlog_events
+				(event_id, binlog_file, start_pos, end_pos, event_timestamp, schema_name, table_name, event_type, pk_values, row_before, row_after)
+				VALUES (18, 'binlog.000007', 800, 850, ?, ?, 'orders', 3, '3', ?, NULL)`,
+				T.Add(26*time.Minute).Format("2006-01-02 15:04:05"), r.schema, []byte(`{"id":3,"status":"x"}`))
+			insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 19, 950, T.Add(31*time.Minute), "1", `{"id":1,"status":"B"}`)
+			base, _, err := r.refreshErr(T.Add(time.Hour), tc.deltas, tc.carry)
+			if err != nil {
+				t.Fatalf("update: %v", err)
+			}
+			if got, want := readState(t, base, tc.deltas), []string{"1=B", "2=new"}; !equalStrings(got, want) {
+				t.Fatalf("published %v, want %v", got, want)
+			}
+			if got := resumeFooterOf(t, base, tc.deltas).CutEventID; got != 19 {
+				t.Fatalf("stamped cut by id %d, want 19 (read by id)", got)
+			}
+		})
+	}
+}
+
+// A node whose files are numbered higher than the read's, and capture behind
+// the read: its newest event sorts after the read's place, but was stamped
+// before the read started. That is not past the read: the table is carried
+// forward as the read left it.
+func TestRefresh_aNodeNumberedHigherBehindTheReadDoesNotPassIt_3497(t *testing.T) {
+	r, T := renumberRig(t, false, false)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 15, 500, T.Add(20*time.Minute), "2", `{"id":2,"status":"old"}`)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 16, 600, T.Add(22*time.Minute), "3", `{"id":3,"status":"x"}`)
+	seedDump(t, r, T.Add(30*time.Minute), "binlog.000007", 900, lagMark, "", [][]string{{"1", "A"}, {"2", "new"}})
+	base, rep, err := r.refreshErr(T.Add(time.Hour), false, false)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if got, want := readState(t, base, false), []string{"1=A", "2=new"}; !equalStrings(got, want) {
+		t.Fatalf("published %v, want the full read %v", got, want)
+	}
+	if !rep.CarriedForward {
+		t.Fatal("the table was not carried forward as the read left it")
 	}
 }
 
@@ -166,6 +219,23 @@ func TestRefresh_truncateNotYetIndexed_3497(t *testing.T) {
 				t.Fatalf("second update published %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// A TRUNCATE after the full read, recorded while capture is still behind the
+// read: the update refuses, as any update with a destructive change in its
+// window does, and is not carried forward as the read left it. Waiting comes
+// after every refusal (the refusal is what asks for the table to be read
+// again).
+func TestRefresh_aTruncateAfterTheReadStillRefusesWhileCaptureIsBehind_3497(t *testing.T) {
+	r, T := renumberRig(t, false, false)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 15, 500, T.Add(20*time.Minute), "2", `{"id":2,"status":"old"}`)
+	seedDump(t, r, T.Add(30*time.Minute), "binlog.000007", 900, lagMark, "", [][]string{{"1", "A"}, {"2", "new"}})
+	testutil.MustExec(t, r.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query)
+		VALUES (?, 'binlog.000007', 950, ?, 'orders', 'TRUNCATE TABLE', 'TRUNCATE TABLE orders')`,
+		T.Add(35*time.Minute).Format("2006-01-02 15:04:05"), r.schema)
+	if _, _, err := r.refreshErr(T.Add(time.Hour), false, false); !errors.Is(err, reconstruct.ErrDestructiveDDL) {
+		t.Fatalf("update: err = %v, want ErrDestructiveDDL", err)
 	}
 }
 
