@@ -359,6 +359,10 @@ func newRouterConsole(st routerSettings, pool console.SQLPool) (*console.Server,
 	}
 	srv, err := console.New(console.Config{
 		SourcePosition: positions,
+		// Whether each source logs every change, for an empty index's
+		// fresh-mode warning (#3547): the router has no capture status, so
+		// it reads this itself, with the entry's source account.
+		SourceLogScope: newSourceLogScopes(nil),
 		FreshWait:      freshWait,
 		StatementShape: shape,
 		Token:          st.Token,

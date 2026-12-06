@@ -1408,6 +1408,62 @@ listener, its own workers, its own memory.
   interface, and closes with every connection when it is turned off or its
   password is replaced. Switching Engine Routing, which is the MySQL port's,
   does not disconnect anyone here.
+- **The web console's login**, when the router is given the web interface's
+  address (`--console-url`, `BINTRAIL_PG_ROUTER_CONSOLE_URL`), logs in with
+  the web console's username and password, over TLS only: the port asks for
+  that password in clear text inside the encrypted connection and checks it
+  with the web interface. The router sends it there too, so the address must
+  be `http://` on this machine (`127.0.0.1`, `[::1]`, `localhost`) or
+  `https://`; any other `http://` address is refused at start. Without TLS (`sslmode=disable`) it is refused with
+  `28000` before any password is asked for. Its connection opens no server
+  and, for now, runs no statement; `CREATE`, `ALTER` and `DROP SUBSCRIPTION`
+  answer `0A000` on it, and `42501` on every other connection. Three things
+  to know:
+  - **The username is no longer free for other logins.** With the address
+    set, a client that uses the web console's username with the port's
+    password is asked for the console's password instead. A web console
+    username that is already the monitor login, a server's application login
+    or `dbtrail_connect` keeps that meaning, and the router's log says the
+    web console's login cannot log in until one of them is renamed.
+  - **From another machine it needs the port's own certificate.** With no
+    `--tls-cert` and `--tls-key` (`BINTRAIL_PG_ROUTER_TLS_CERT` and
+    `_TLS_KEY`), the port serves a certificate made up at start, which no
+    client can check, so the web console's login is taken only from this
+    machine (`127.0.0.1`, `::1`); a client from anywhere else gets `28000`
+    before any password is asked for, and the router says so at start. Set
+    the certificate and connect with `sslmode=verify-full` to log in from
+    other machines. A client that reaches the port through a port Docker
+    publishes arrives from Docker's network, not from this machine, and is
+    refused the same way. The other way round, a proxy on this machine in
+    front of the port (a sidecar, HAProxy, an SSH tunnel) makes every client
+    look like this machine: set the certificate there too.
+  - **The username can be found out.** The port asks that one username for
+    a clear-text password and every other one for SCRAM, so whoever tries
+    names learns which one is the web console's. After 5 failed logins with
+    it in a minute, an address (an IPv6 one by its /64) is refused for the
+    rest of the minute. The web interface counts the same failures by the
+    same address, never by the router's: the router names the client to it
+    with a proof derived from the token of the `console-cli.json` file
+    beside the console's login file (in the Docker compose file the routers
+    read it from the shared state volume), so one client guessing keeps out
+    that client only. Password checks through routers, all clients together,
+    run at most about one a second (bursts of 10), apart from the browsers'
+    limit: past that a login waits up to 3 s, then gets `too many failed
+    logins`. A client that logged in through a router in the last 24 hours
+    is not held by that limit, so during an attack the admin who logged in
+    before still gets in, and a new one may have to wait or retry for a
+    while. A router that cannot
+    read that file says so in its log, and then the web interface counts the
+    failures of every client together.
+  - **Each admin connection holds one web interface session**, closed with
+    the connection. The web interface keeps 16 sessions at most and ends the
+    oldest past that, a browser's included: a tool that opens many admin
+    connections at once can sign the browser out.
+  - **A client that forbids clear-text passwords cannot use it**: libpq's
+    `require_auth=scram-sha-256` and `channel_binding=require` refuse the
+    request on the client. `require_auth=password` (libpq 16 and later)
+    accepts it. psql, psycopg, SQLAlchemy, pgx, JDBC and node-postgres
+    connect with their defaults.
 - **PostgreSQL servers only.** A MySQL or MariaDB server is refused with an
   error that names it; its copy is read through the MySQL port.
 - **Who answers depends on what the server forwards with.** `server add` asks

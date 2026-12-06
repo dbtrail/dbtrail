@@ -92,6 +92,11 @@ type Config struct {
 	// it decides who may connect and what the connection is bound to, and
 	// IndexDB, ShimConfig, Auth and AllowedSchemas above are not read.
 	Login LoginFunc
+	// Admin, when set with Login, is the port's admin login (admin_3324.go):
+	// the username it names is asked for its password in clear text over
+	// TLS, and refused without TLS, instead of logging in with SCRAM. Nil:
+	// every username logs in with SCRAM.
+	Admin *AdminLogin
 	// Logger; nil → slog.Default().
 	Logger *slog.Logger
 	// MaxConns caps concurrent connections; 0 = unlimited.

@@ -259,7 +259,11 @@ func TestDrain_aShutdownDuringLoginClosesBeforeTheClientIsLetIn(t *testing.T) {
 	}()
 	dialed := make(chan error, 1)
 	go func() {
-		cfg, _ := pgx.ParseConfig(fmt.Sprintf("postgres://app:%s@%s/orders", portPassword, ln.Addr()))
+		// sslmode=disable: with pgx's default (prefer) the client first opens
+		// a connection that asks for TLS and drops it on the port's "no"; a
+		// shutdown that lands before the port sees that one go counted it too
+		// (closed_before_login=2 in CI).
+		cfg, _ := pgx.ParseConfig(fmt.Sprintf("postgres://app:%s@%s/orders?sslmode=disable", portPassword, ln.Addr()))
 		cc, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer ccancel()
 		c, err := pgx.ConnectConfig(cc, cfg)

@@ -694,9 +694,13 @@ func catalogColType(oid uint32) colType {
 // answerCatalog answers a recognized catalog statement from the copy's
 // tables.
 func (s *session) answerCatalog(st *catalogStmt, m []string) (cols []string, types []colType, rows [][][]byte, tag string, perr *pgErr) {
-	v, perr := s.catalog()
-	if perr != nil {
-		return nil, nil, nil, "", perr
+	var v *catalogView
+	if s.bound == nil || !s.bound.Admin {
+		// The admin's connection has no catalog to read: its statements
+		// (adminCatalogStmts) read none.
+		if v, perr = s.catalog(); perr != nil {
+			return nil, nil, nil, "", perr
+		}
 	}
 	vals, perr := st.rows(v, m)
 	if perr != nil {

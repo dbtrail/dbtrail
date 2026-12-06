@@ -60,7 +60,11 @@ func (t consoleHostTransport) RoundTrip(r *http.Request) (*http.Response, error)
 // interface at base, over next (nil: http.DefaultTransport).
 func consoleTransport(base string, next http.RoundTripper) http.RoundTripper {
 	if next == nil {
-		next = http.DefaultTransport
+		// Never through a proxy from the environment (HTTP_PROXY): the
+		// requests carry the client's password and the router's proof.
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.Proxy = nil
+		next = t
 	}
 	if h := consoleRequestHost(base); h != "" {
 		return consoleHostTransport{host: h, next: next}

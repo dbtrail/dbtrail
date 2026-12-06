@@ -315,6 +315,7 @@ var table = []Entry{
 	{Env: "BINTRAIL_PG_ROUTER_MEMORY_WAIT"},
 	{Env: "BINTRAIL_PG_ROUTER_STATUS_ADDR"},
 	{Env: "BINTRAIL_PG_ROUTER_STATUS_STATEMENTS"},
+	{Env: "BINTRAIL_PG_ROUTER_CONSOLE_URL"},
 	// Which ROUTER_AWS_* the compose file was given (#2690), never values.
 	{Env: "BINTRAIL_ROUTER_OWN_AWS_KEYS", Kind: Internal},
 	// The same for PG_ROUTER_AWS_* and the pg-router service (#3142).
