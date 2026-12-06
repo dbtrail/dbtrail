@@ -226,12 +226,13 @@ func valuesFixtures() []valuesFixture {
 		{"SELECT SUM(qty), COUNT(*) FROM sales", eq, "", "an integer sum prints no point"},
 		{"SELECT CAST(qty AS DECIMAL(10,3)) FROM sales WHERE id = 1", eq, "", "3.000"},
 
-		// AVG and division: a DOUBLE on the copy, a DECIMAL with the operand's
-		// scale plus four on MySQL. Documented; nothing is rewritten for the
-		// copy, and no result type carries the operand's scale.
-		{"SELECT AVG(amount) FROM sales", diff, "precision", "MySQL: DECIMAL, operand scale + 4; the copy: DOUBLE"},
-		{"SELECT ROUND(AVG(amount), 1) FROM sales", diff, "precision", "MySQL keeps one decimal"},
-		{"SELECT AVG(qty) FROM sales", diff, "precision", "MySQL: four decimals"},
+		// AVG: a DECIMAL with the operand's scale plus four on MySQL, and on
+		// the copy too since #3515, which sends it the exact average.
+		{"SELECT AVG(amount) FROM sales", eq, "", "DECIMAL, operand scale + 4 on both"},
+		{"SELECT ROUND(AVG(amount), 1) FROM sales", eq, "", "one decimal on both"},
+		{"SELECT AVG(qty) FROM sales", eq, "", "four decimals on both"},
+		// Division: a DOUBLE on the copy, a DECIMAL with the operand's scale
+		// plus four on MySQL. Documented; nothing is rewritten for the copy.
 		{"SELECT id, amount / 3 FROM sales ORDER BY id", diff, "precision", "MySQL: six decimals"},
 		{"SELECT id, qty / 3 FROM sales ORDER BY id", diff, "precision", "MySQL: four decimals"},
 		{"SELECT id, amount / qty FROM sales ORDER BY id", diff, "precision", "MySQL: six decimals; the zero divisor is NULL on both"},
