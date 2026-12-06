@@ -3,20 +3,29 @@
 package consoleapp
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/readrouter"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
-// #3515: ROUND of an AVG of a DECIMAL, answered by the copy, has MySQL's type
-// and scale: ROUND(AVG(amount), 2) of a DECIMAL(10,2) is a DECIMAL with 2
-// decimals, 255.30 and not 255.3. Sent as text and prepared, an average that
-// ends in a zero, a half on each side of zero, a group of NULLs only, every
-// number of decimals, TRUNCATE, a SUM over a COUNT, and the AVG of a whole
-// number and of a DOUBLE (a DOUBLE on MySQL too).
+// #3515: ROUND of an AVG of a DECIMAL, answered by the copy, is MySQL's text
+// and type: ROUND(AVG(amount), 2) of a DECIMAL(10,2) is a DECIMAL with 2
+// decimals, 255.30 and not 255.3. On every way the copy answers: the routing
+// port (an expensive statement), a server with no forwarding account (server
+// add --no-forward), a <server>@copy connection and the DBTRAIL_COPY hint.
+// Sent as text and prepared; an average that ends in a zero, a half on each
+// side of zero, an average MySQL prints as 1.005000 and rounds to 1.00 (it
+// rounds the quotient, not the printed AVG), a group of NULLs only, every
+// number of decimals, a SUM over a COUNT, and the AVG of a whole number and
+// of a DOUBLE (a DOUBLE on MySQL too).
 func TestIntegrationSQLCompareRoundAvgDecimal(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
 	roundAvgDecimal(t, srcDB, srcName, testutil.IntegrationDSN(srcName))
@@ -27,6 +36,51 @@ func TestIntegrationSQLCompareRoundAvgDecimalMariaDB(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	srcDB, srcName := testutil.CreateTestMariaDB(t)
 	roundAvgDecimal(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true")
+}
+
+// roundAvgPorts are two servers over the same source and copy on one port:
+// routed, and with no forwarding account (the copy answers alone).
+type roundAvgPorts struct {
+	srv              *console.Server
+	routedID, bareID string
+	addr             string
+}
+
+func newRoundAvgPorts(t *testing.T, srcName, sourceDSN string, tables []orderTable) roundAvgPorts {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	indexDSN := seedFlashbackIndex(t, "alice", now.Truncate(time.Hour))
+	baseDir := t.TempDir()
+	writeOrderSnapshot(t, baseDir, srcName, tables)
+	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routed, err := reg.Add(console.ServerEntry{Name: "srva", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := reg.Add(console.ServerEntry{Name: "srvb", DSN: indexDSN, SourceDSN: sourceDSN, BaselineDir: baseDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Token: "tok", Registry: reg, StatementShape: readrouter.Fingerprint,
+		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: time.Hour, CostThreshold: 1, ScanRows: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		_ = serveFlashback(ctx, srv, ln, flashbackConfig{RouteMaxCopyAge: time.Hour, RoutePolicy: readrouter.Policy{CostThreshold: 1, ScanRows: 2}})
+		close(served)
+	}()
+	t.Cleanup(func() { cancel(); <-served })
+	return roundAvgPorts{srv: srv, routedID: routed.ID, bareID: bare.ID, addr: ln.Addr().String()}
 }
 
 func roundAvgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
@@ -53,6 +107,17 @@ func roundAvgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		// Not counted by the WHERE of the issue's statement.
 		{"9", "live", "2025-07-08 10:00:00", "GB", "8", "pending", "999.99", "9", "9.5"},
 	}
+	// 39,999 rows of 1.00 and one of 200.99, and the same below zero: the
+	// quotient is 1.00499975, which MySQL prints as AVG 1.005000 and rounds
+	// to 1.00 (it rounds the quotient, not the printed AVG).
+	for i := range 40000 {
+		a := "1.00"
+		if i == 0 {
+			a = "200.99"
+		}
+		rows = append(rows, []string{fmt.Sprint(1000 + i), "live", "2025-08-01 12:00:00", "DR", "9", "paid", a, "1", "1"},
+			[]string{fmt.Sprint(100000 + i), "live", "2025-08-01 12:00:00", "DN", "9", "paid", "-" + a, "1", "1"})
+	}
 	countries := []string{"DE", "FR", "US", "ES"}
 	for i := range 400 {
 		cents := (i*7919)%99991 + 1
@@ -61,18 +126,18 @@ func roundAvgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 			amount = "-" + amount
 		}
 		status := []string{"paid", "shipped", "pending"}[i%3]
-		rows = append(rows, []string{fmt.Sprint(100 + i), "live", fmt.Sprintf("2025-%02d-%02d 12:00:00", 6+i%3, 1+i%28), countries[i%4],
+		rows = append(rows, []string{fmt.Sprint(200000 + i), "live", fmt.Sprintf("2025-%02d-%02d 12:00:00", 6+i%3, 1+i%28), countries[i%4],
 			fmt.Sprint(i % 37), status, amount, fmt.Sprint(i % 11), fmt.Sprintf("%d.%d", i%13, i%7)})
 	}
 	tables := createAndSnapshot(t, openRaw(t, withZone(sourceDSN, "+00:00")), []struct {
 		create string
 		rows   [][]string
 	}{{
-		create: "CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, side VARCHAR(8), created_at DATETIME, country CHAR(2), customer_id INT, status VARCHAR(16), " +
+		create: "CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, side VARCHAR(8), created_at DATETIME, country VARCHAR(2), customer_id INT, status VARCHAR(16), " +
 			"amount DECIMAL(10,2), qty INT, price DOUBLE)",
 		rows: rows,
 	}})
-	port := newDivRoutedPort(t, srcName, sourceDSN, tables)
+	ports := newRoundAvgPorts(t, srcName, sourceDSN, tables)
 
 	const issue = `SELECT DATE_FORMAT(created_at, '%Y-%m') AS month, country,
        COUNT(*) AS orders,
@@ -86,21 +151,26 @@ ORDER BY month, country`
 	cases := []struct {
 		stmt string
 		args []any
-		// who: which side must answer, "copy" or "live"; "" for either.
-		who string
-		why string
+		// routed: which side the routing port must answer from, "copy" or
+		// "live"; "" for either.
+		routed string
+		why    string
+		// copyFails: the copy alone answers it with an error (MySQL's
+		// function is not the copy's).
+		copyFails bool
 	}{
 		{stmt: issue, why: "the issue's statement"},
-		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount), 2) AS revenue, ROUND(AVG(amount), 2) AS avg_order FROM orders GROUP BY country ORDER BY country", who: "copy", why: "ROUND(AVG, 2)"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount)), ROUND(AVG(amount), 0), ROUND(AVG(amount), 1) FROM orders GROUP BY country ORDER BY country", who: "copy", why: "no decimals, 0 and 1"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 4), ROUND(AVG(amount), 6), ROUND(AVG(amount), 8), ROUND(AVG(amount), 30) FROM orders GROUP BY country ORDER BY country", who: "copy", why: "as many decimals as the AVG has, and more"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), -1), ROUND(AVG(amount), -2) FROM orders GROUP BY country ORDER BY country", who: "copy", why: "fewer than none"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(DISTINCT amount), 2) FROM orders GROUP BY country ORDER BY country", who: "copy", why: "DISTINCT"},
-		{stmt: "SELECT MIN(side), country, TRUNCATE(AVG(amount), 2), TRUNCATE(AVG(amount), 0) FROM orders GROUP BY country ORDER BY country", why: "TRUNCATE"},
-		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount) / COUNT(*), 2), ROUND(SUM(amount) / COUNT(amount), 2) FROM orders GROUP BY country ORDER BY country", who: "copy", why: "a SUM over a COUNT"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(qty), 2), ROUND(AVG(qty)) FROM orders GROUP BY country ORDER BY country", who: "copy", why: "whole numbers"},
+		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount), 2) AS revenue, ROUND(AVG(amount), 2) AS avg_order FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "ROUND(AVG, 2)"},
+		{stmt: "SELECT MIN(side), country, AVG(amount), ROUND(AVG(amount)), ROUND(AVG(amount), 0), ROUND(AVG(amount), 1) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "no decimals, 0 and 1"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 4), ROUND(AVG(amount), 5), ROUND(AVG(amount), 6), ROUND(AVG(amount), 8), ROUND(AVG(amount), 30) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "as many decimals as the AVG has, and more"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), -1), ROUND(AVG(amount), -2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "fewer than none"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(DISTINCT amount), 2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "DISTINCT"},
+		{stmt: "SELECT MIN(side), country, ROUND((AVG(amount)), 2) AS a FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "in parentheses"},
+		{stmt: "SELECT MIN(side), country, TRUNCATE(AVG(amount), 2), TRUNCATE(AVG(amount), 0) FROM orders GROUP BY country ORDER BY country", why: "TRUNCATE", copyFails: true},
+		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount) / COUNT(*), 2), ROUND(SUM(amount) / COUNT(amount), 2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "a SUM over a COUNT"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(qty), 2), ROUND(AVG(qty)) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "whole numbers"},
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(price), 2) FROM orders GROUP BY country ORDER BY country", why: "a DOUBLE: a DOUBLE on MySQL too"},
-		{stmt: "SELECT MIN(side), ROUND(AVG(amount), 2) FROM orders WHERE country = 'NU'", who: "copy", why: "NULLs only"},
+		{stmt: "SELECT MIN(side), ROUND(AVG(amount), 2) FROM orders WHERE country = 'NU'", routed: "copy", why: "NULLs only"},
 		{stmt: "SELECT MIN(side), ROUND(AVG(amount), 2) FROM orders WHERE id < 0", why: "no row"},
 
 		{stmt: strings.Replace(issue, "WHERE status", "WHERE id > ? AND status", 1), args: []any{0}, why: "prepared, the issue's statement"},
@@ -115,20 +185,55 @@ ORDER BY month, country`
 		}
 		return db
 	}
-	routed, live := open(port.portDSN), open(sourceDSN)
+	portDSN := func(user string) string {
+		return fmt.Sprintf("%s:tok@tcp(%s)/%s?parseTime=true&timeout=5s", user, ports.addr, srcName)
+	}
+	routed, live := open(portDSN(ports.routedID)), open(sourceDSN)
+	// Where the copy answers alone.
+	alone := []struct {
+		name string
+		db   *sql.DB
+		hint bool
+	}{
+		{"no forwarding account", open(portDSN(ports.bareID)), false},
+		{"<server>@copy", open(portDSN(ports.routedID + "@copy")), false},
+		{"the copy hint", routed, true},
+	}
+	same := func(got string) string { return strings.ReplaceAll(got, "(copy,", "(live,") }
 	for _, c := range cases {
-		mark := heavyMark(t, port.srv, port.entID)
+		want := scaledAnswer(live, c.stmt, c.args...)
+		t.Logf("live   %-60.1500s %s", want, c.stmt)
+		if strings.HasPrefix(want, "ERROR ") {
+			t.Fatalf("%q (%s): MySQL answered %s", c.stmt, c.why, want)
+		}
+
+		mark := heavyMark(t, ports.srv, ports.routedID)
 		got := scaledAnswer(routed, c.stmt, c.args...)
 		added := mark()
-		want := scaledAnswer(live, c.stmt, c.args...)
-		t.Logf("routed %-60.1500s %s (%s)", got, c.stmt, added)
-		t.Logf("live   %-60.1500s", want)
-		if strings.HasPrefix(got, "ERROR ") || (c.who != "" && !strings.Contains(got, "("+c.who+",")) {
-			t.Errorf("%q (%s): got %s (%s), want it answered by %s", c.stmt, c.why, got, added, c.who)
-			continue
+		t.Logf("routed %-60.1500s (%s)", got, added)
+		if strings.HasPrefix(got, "ERROR ") || (c.routed != "" && !strings.Contains(got, "("+c.routed+",")) {
+			t.Errorf("routed %q (%s): got %s (%s), want it answered by %s", c.stmt, c.why, got, added, c.routed)
+		} else if same(got) != want {
+			t.Errorf("routed %q (%s):\n  got  %s\n  want %s, the source's own answer", c.stmt, c.why, got, want)
 		}
-		if strings.ReplaceAll(got, "(copy,", "(live,") != want {
-			t.Errorf("%q (%s):\n  got  %s\n  want %s, the source's own answer", c.stmt, c.why, got, want)
+
+		for _, a := range alone {
+			stmt := c.stmt
+			if a.hint {
+				stmt = strings.Replace(stmt, "SELECT ", "SELECT /*+ DBTRAIL_COPY */ ", 1)
+			}
+			got := scaledAnswer(a.db, stmt, c.args...)
+			t.Logf("%-22s %-60.1500s", a.name, got)
+			switch {
+			case c.copyFails:
+				if !strings.HasPrefix(got, "ERROR ") {
+					t.Errorf("%s %q (%s): got %s, want the copy's error", a.name, stmt, c.why, got)
+				}
+			case strings.HasPrefix(got, "ERROR ") || (strings.Contains(c.stmt, "MIN(side)") && strings.Contains(want, "(live,") && !strings.Contains(got, "(copy,")):
+				t.Errorf("%s %q (%s): got %s, want the copy's answer", a.name, stmt, c.why, got)
+			case same(got) != want:
+				t.Errorf("%s %q (%s):\n  got  %s\n  want %s, the source's own answer", a.name, stmt, c.why, got, want)
+			}
 		}
 	}
 }

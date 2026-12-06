@@ -80,4 +80,4 @@ var rawAvgCall = regexp.MustCompile(`(?i)(?:^|[^\pL\pN_$])avg[\s\v]*(?:\(|/\*|--
 
 // mayCallAvg is a word of AVG, or of the copy's macros the router writes it
 // as, anywhere in a statement.
-var mayCallAvg = regexp.MustCompile(`(?i)\b(avg|_bintrail_avg(?:_exact|_int)?(?:_distinct)?)\b`)
+var mayCallAvg = regexp.MustCompile(`(?i)\b(avg|_bintrail_avg(?:_exact|_int)?(?:_round)?(?:_distinct)?)\b`)

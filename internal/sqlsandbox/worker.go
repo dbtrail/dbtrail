@@ -437,6 +437,12 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			if _, err := conn.ExecContext(ctx, avgMacros); err != nil {
 				return sessionErr("define AVG: %v", err)
 			}
+			// And ROUND of an AVG, rounded once, as MySQL rounds it (#3515).
+			if avgRoundCall.MatchString(job.SQL) {
+				if _, err := conn.ExecContext(ctx, avgRoundMacros); err != nil {
+					return sessionErr("define ROUND of AVG: %v", err)
+				}
+			}
 		}
 		// And DATE_ADD, and d + INTERVAL n unit (#2800).
 		if _, err := conn.ExecContext(ctx, dateAddMacro); err != nil {

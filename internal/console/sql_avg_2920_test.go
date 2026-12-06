@@ -111,6 +111,14 @@ func TestSQLAvgRefusalFor_2920(t *testing.T) {
 	if got := sqlAvgRefusalFor(in, "SELECT _bintrail_avg(k) FROM a", asked); !strings.HasSuffix(got, "x") {
 		t.Errorf("refusal %q, want the reason", got)
 	}
+	// The rounded average (#3515) is an AVG too, in each of its spellings.
+	for _, text := range []string{"SELECT ROUND(_bintrail_avg_round(k, 2), 2) FROM a", "SELECT ROUND(_bintrail_avg_round_distinct(k, 2), 2) FROM a",
+		"SELECT ROUND(_bintrail_avg_exact_round(k, 2), 2) FROM a", "SELECT ROUND(_bintrail_avg_int_round_distinct(k, 2), 2) FROM a"} {
+		asked = &avgAsked{why: "x"}
+		if got := sqlAvgRefusalFor(in, text, asked); !strings.HasSuffix(got, "x") {
+			t.Errorf("%s: refusal %q, want AvgVeto's reason", text, got)
+		}
+	}
 	asked = &avgAsked{why: "x"}
 	if got := sqlAvgRefusalFor(in, "SELECT k, average FROM a", asked); got != "" || asked.calls != 0 {
 		t.Errorf("no AVG: %q after %d questions, want none asked", got, asked.calls)
