@@ -50,7 +50,7 @@ func TestNextLinesKeepSudo(t *testing.T) {
 					{ctlScheduleState{}, nil, ":  " + c.prefix + " snapshot schedule shop --every "},
 					{ctlScheduleState{}, errors.New("boom"), "See it:  " + c.prefix + " snapshot status shop"},
 				} {
-					got := useProgName(snapshotDoneText("shop", flavor, console.BaselineStatus{Tables: 2}, s.st, s.err))
+					got := useProgName(snapshotDoneText(ctlServer{Name: "shop", Flavor: flavor, HasSource: true, SQLFresh: true}, console.BaselineStatus{Tables: 2}, s.st, s.err))
 					t.Log(got)
 					if !strings.HasSuffix(got, "\n"+port+c.prefix+" port status") || !strings.Contains(got, s.line) {
 						t.Errorf("%s: snapshot run ends %q, want %q and %q", flavor, got, port+c.prefix+" port status", s.line)
