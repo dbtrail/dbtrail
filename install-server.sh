@@ -34,6 +34,11 @@
 # than the 2.34 DBTrail's programs need.
 
 set -eu
+# What this script makes takes the same modes whatever umask the caller has
+# (a hardened root has 077 or 027): the history store's programs must be
+# readable by its own account. Every file that holds a secret is made 0600
+# explicitly, never through the umask.
+umask 022
 
 # ── what this script pins ───────────────────────────────────────────────
 # The history store: the same MySQL as the image in docker-compose.yml
@@ -507,6 +512,15 @@ history_store() {
   installed=""
   [ -f "$HS_STATE" ] && installed=$(sed -n 's/^version=//p' "$HS_STATE")
   if [ -z "$installed" ] && [ -d "$HS_DATA" ] && [ -n "$(ls -A "$HS_DATA" 2>/dev/null)" ]; then
+    # An earlier version of this script recorded the history store only once
+    # it answered, so a first start that failed left its data directory and
+    # administrator login with no record. DBTrail was never pointed at it (the
+    # settings file names no server, or this would not run) and its database
+    # has no table yet, so it holds none of DBTrail's history.
+    if [ -f "$HS_CLIENT" ] && [ -z "$(ls -A "$HS_DATA/bintrail_index" 2>/dev/null)" ]; then die "an earlier run of this installer stopped before the history store first answered, and left
+    $HS_DATA behind. DBTrail was never pointed at it, so it holds none of DBTrail's
+    history. Remove that folder (sudo rm -rf $HS_DATA), then re-run. See: $DOCS"
+    fi
     die "$HS_DATA holds files this installer has no record of ($HS_STATE is missing).
     It is never written over, so nothing was changed. Move that folder away, or put back
     $HS_STATE, then re-run. See: $DOCS"
@@ -565,6 +579,9 @@ history_store() {
     t64=$(ls /usr/lib/*-linux-gnu/libaio.so.1t64 /lib/*-linux-gnu/libaio.so.1t64 2>/dev/null | head -n 1)
     [ -n "$t64" ] && ln -sf "$t64" "$compat/libaio.so.1"
   fi
+  # Readable by every account, the history store's own among them: a folder an
+  # earlier run unpacked under a umask of 077 is mended here too.
+  chmod -R a+rX "$HS_OPT/$target"
   missing=$(LD_LIBRARY_PATH="$compat" ldd "$HS_OPT/$target/bin/mysqld" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
   [ -z "$missing" ] || die "the history store cannot start: this machine has no ${missing% }."
 
@@ -710,10 +727,16 @@ history_store() {
     fi
     rm -f "$init"
     trap 'rm -rf "$WORK"' EXIT
-    logged systemctl enable --now dbtrail-history.service || die "the dbtrail-history service did not start: journalctl -u dbtrail-history -n 50"
-    hs_wait || die "the history store did not answer within 3 minutes: journalctl -u dbtrail-history -n 50"
+    # Recorded as soon as the data directory is made, before the first start:
+    # if the history store does not answer, a re-run knows the folder is its
+    # own and continues from here (it gives DBTrail's account a new password,
+    # as the settings file does not name the history store yet).
     { say "version=$target"; say "port=$port"; } > "$HS_STATE"
     chmod 0644 "$HS_STATE"
+    logged systemctl enable --now dbtrail-history.service || die "the dbtrail-history service did not start: journalctl -u dbtrail-history -n 50
+    Once the cause is fixed, run the installer again: it continues from here."
+    hs_wait || die "the history store did not answer within 3 minutes: journalctl -u dbtrail-history -n 50
+    Once the cause is fixed, run the installer again: it continues from here."
     set_env_dsn "dbtrail:$pw@tcp(127.0.0.1:$port)/bintrail_index"
     DSN_CHANGED=1
     if [ "$FOR" = postgres ]; then

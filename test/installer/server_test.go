@@ -360,7 +360,8 @@ func installServer(t *testing.T, root string, env ...string) serverRun {
 	}
 	bin, tarball, dir := serverStubDir(t)
 	log := filepath.Join(dir, "calls.log")
-	cmd := exec.Command("sh", filepath.Join(repo, "install-server.sh"))
+	// UMASK=nnn runs it under that umask, as a hardened root would (#3540).
+	cmd := exec.Command("sh", "-c", `[ -z "${UMASK:-}" ] || umask "$UMASK"; exec sh "$0"`, filepath.Join(repo, "install-server.sh"))
 	cmd.Env = append([]string{
 		"PATH=" + bin + ":/usr/bin:/bin",
 		"HOME=" + dir,
