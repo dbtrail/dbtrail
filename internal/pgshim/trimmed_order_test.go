@@ -100,6 +100,8 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, code AS x FROM t ORDER BY x || ''`,
 		`SELECT id, name AS x FROM p ORDER BY lower(x)`,
 		`SELECT id, name AS x, row_number() OVER (ORDER BY x) AS n FROM p`,
+		`SELECT id, name AS x, row_number() OVER (PARTITION BY id ORDER BY id, x DESC) AS n FROM p`,
+		`SELECT name AS x, string_agg(name, ',' ORDER BY x) AS l FROM p GROUP BY name`,
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource == "" {
 			t.Errorf("%s: left to the copy", q)
@@ -140,6 +142,11 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT count(code) AS n, id FROM t GROUP BY id ORDER BY n, id`,
 		`SELECT code IS NULL AS z, id FROM t ORDER BY z, id`,
 		`SELECT count(DISTINCT code) FROM t ORDER BY 1`,
+		// A subquery sorts by its own list's names; a window or a call by a
+		// column.
+		`SELECT * FROM (SELECT id AS x FROM p ORDER BY x) s`,
+		`SELECT string_agg(name, ',' ORDER BY id) AS x FROM p`,
+		`SELECT id AS x, row_number() OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS n FROM p ORDER BY x`,
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource != "" {
 			t.Errorf("%s: %q, want it left to the copy", q, noSource)

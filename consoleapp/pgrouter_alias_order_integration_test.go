@@ -57,8 +57,6 @@ func TestIntegrationPGRouterAliasOrderNoSource(t *testing.T) {
 		"SELECT id, code AS x FROM " + table + " ORDER BY ((x)) DESC, id",
 		"SELECT id, code FROM " + table + " ORDER BY (2), 1",
 		"SELECT * FROM " + table + " ORDER BY (2), 1",
-		// Renamed by a WITH's list of column names.
-		"WITH s(i, y) AS (SELECT id, code FROM " + table + ") SELECT i, y FROM s ORDER BY y, i",
 	} {
 		got := pgRows(t, c, stmt)
 		t.Logf("port: %s -> %q; PostgreSQL: %q", stmt, got, pgRows(t, source, stmt))
@@ -96,6 +94,14 @@ func TestIntegrationPGRouterAliasOrderNoSource(t *testing.T) {
 		if got != want {
 			t.Errorf("%s: %q, want PostgreSQL's %q", stmt, got, want)
 		}
+	}
+	// Renamed by a WITH's list of column names and sorted under the new name:
+	// refused for the renaming itself.
+	withList := "WITH s(i, y) AS (SELECT id, code FROM " + table + ") SELECT i, y FROM s ORDER BY y, i"
+	got := pgRows(t, c, withList)
+	t.Logf("port: %s -> %q; PostgreSQL: %q", withList, got, pgRows(t, source, withList))
+	if !strings.HasPrefix(got, "error 0A000") || !strings.Contains(got, "list of column names") {
+		t.Errorf("%s: %q, want it refused (0A000) for the WITH's list", withList, got)
 	}
 	// A name of the select list inside an expression of an ORDER BY or a
 	// window: PostgreSQL refuses it, and so does the port, where the copy

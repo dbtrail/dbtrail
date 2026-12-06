@@ -808,6 +808,10 @@ func paddedForNoSource(toks []rtToken, types map[string][]string) string {
 		// (42703) and the copy answers, alone here (aliasInOrderKey).
 		names, _ := aliases(toks)
 		veto = aliasInOrderKey(toks, names)
+		if veto == "" {
+			// Or a whole key of a window's or a call's ORDER BY.
+			veto = aliasInCallOrder(toks, names)
+		}
 	}
 	if padded, _ := paddedAmong(types); veto != "" || !padded {
 		return veto
