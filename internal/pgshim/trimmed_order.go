@@ -121,10 +121,8 @@ func trimmedOrderKey(toks, key []rtToken, items []trimmedItem, holds func(trimme
 	k := key[0]
 	switch k.kind {
 	case rtNumber:
-		n, err := strconv.Atoi(k.text)
-		if err != nil || n < 1 {
-			return "a position in ORDER BY (" + k.text + ") this port cannot match to an item of the select list, beside a char(n) column" + trimmedOrderOther
-		}
+		// Not a whole number (1.5), or 0: no item, and placed below.
+		n, _ := strconv.Atoi(k.text)
 		// Up to the first *, a position is its item. From there on how
 		// many columns each * brings is not known: the position is one of
 		// them or of an item after, and may be the column unless none of
@@ -133,7 +131,9 @@ func trimmedOrderKey(toks, key []rtToken, items []trimmedItem, holds func(trimme
 			what, star := holds(it)
 			if star {
 				for _, rest := range items[i:] {
-					if what, _ := holds(rest); what != "" {
+					if what, _ := holds(rest); what == "a *" {
+						return "a position in ORDER BY (" + k.text + ") at or after a * that may bring a char(n) column" + trimmedOrderOther
+					} else if what != "" {
 						return "a position in ORDER BY (" + k.text + ") at or after a *, which may be " + what + trimmedOrderOther
 					}
 				}

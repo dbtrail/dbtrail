@@ -58,12 +58,12 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT x.* FROM t x ORDER BY 1`,
 		`SELECT id, code FROM t ORDER BY 5`,
 		`SELECT substr(code, 1, 2) FROM t ORDER BY substr`,
-		`SELECT code::text FROM t ORDER BY code`,
 		// A * over a subquery that holds the column, or a * of its own.
 		`SELECT * FROM (SELECT id, code FROM t) s ORDER BY 2`,
 		// A * that brings none, and the column after it.
 		`SELECT p.*, x.code FROM p, t x ORDER BY 3`,
 		`SELECT 0 FROM t ORDER BY 0`,
+		`SELECT id, code FROM t ORDER BY 1.5`,
 	} {
 		noSource, withSource := trimmedOrderScreens(t, q)
 		if !strings.Contains(noSource, "order of text") {
@@ -82,6 +82,8 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 	for _, q := range []string{
 		`SELECT * FROM (SELECT * FROM t) s ORDER BY 2`,
 		`SELECT * FROM (SELECT id, label FROM t) s, t x ORDER BY 2`,
+		// The column cast: refused as a cast, its name the column's.
+		`SELECT code::text FROM t ORDER BY code`,
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource == "" {
 			t.Errorf("%s: left to the copy", q)
@@ -99,7 +101,8 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, label FROM t ORDER BY label`,
 		`SELECT id, code, row_number() OVER (ORDER BY id) AS n FROM t ORDER BY n`,
 		`SELECT id, code AS x FROM t ORDER BY id + 1`,
-		`SELECT name FROM p ORDER BY 1`,		// A * over one subquery whose list holds no such column, as
+		`SELECT name FROM p ORDER BY 1`,
+		// A * over one subquery whose list holds no such column, as
 		// TestIntegrationPGRouterCharStar answers on the copy.
 		`SELECT * FROM (SELECT id, label FROM t) s ORDER BY 2`,
 		`SELECT s.* FROM (SELECT id, label FROM t) AS s ORDER BY 2, 1`,
@@ -127,7 +130,8 @@ func TestTrimmedOrder_aCleanStar(t *testing.T) {
 		{`SELECT * FROM (SELECT id, label FROM t) s ORDER BY 2`, true},
 		{`SELECT * FROM (SELECT id, label FROM t) AS s ORDER BY 2`, true},
 		{`SELECT * FROM (SELECT id, code FROM t) s ORDER BY 2`, false},
-		{`SELECT * FROM (SELECT x.* FROM t x) s ORDER BY 2`, false},		{`SELECT * FROM (SELECT id, label FROM t) s JOIN t x ON x.id = s.id ORDER BY 4`, false},
+		{`SELECT * FROM (SELECT x.* FROM t x) s ORDER BY 2`, false},
+		{`SELECT * FROM (SELECT id, label FROM t) s JOIN t x ON x.id = s.id ORDER BY 4`, false},
 		{`SELECT * FROM (SELECT id, label FROM t) s, t x ORDER BY 4`, false},
 	} {
 		toks, why := lexSQL(RewriteForCopy(tc.q))
