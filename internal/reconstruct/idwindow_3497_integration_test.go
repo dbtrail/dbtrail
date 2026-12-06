@@ -24,9 +24,10 @@ func TestIdsStillName_3497(t *testing.T) {
 	ins(5, "binlog.000007", 0)
 	ins(10, "binlog.000007", 100)
 	mark := &EventMark{ID: 10, File: "binlog.000007", End: 200}
+	after := uint64(10)
 	check := func(what string, wantStill, wantGone bool) {
 		t.Helper()
-		still, gone, err := idsStillName(ctx, db, mark, 10)
+		still, gone, err := idsStillName(ctx, db, mark, after)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,7 +45,7 @@ func TestIdsStillName_3497(t *testing.T) {
 	// The index dropped and created again: ids start over below the mark.
 	testutil.MustExec(t, db, `DELETE FROM binlog_events`)
 	ins(2, "binlog.000002", 100)
-	check("ids started over below the mark", false, true)
+	check("ids started over below the mark", false, false)
 
 	// ...and grew past it: the mark's id names another event.
 	for id := uint64(3); id <= 12; id++ {
@@ -57,9 +58,8 @@ func TestIdsStillName_3497(t *testing.T) {
 	mark = &EventMark{ID: 10, File: "binlog.000002", End: 1100}
 	check("rotated away with every older row", true, false)
 
-	// No mark: the index must have reached the id.
-	mark = nil
-	check("no mark, index past the id", true, false)
-	testutil.MustExec(t, db, `DELETE FROM binlog_events`)
-	check("no mark, empty index", false, false)
+	// Gone, and the index has not reached the cut the window starts after
+	// (a cut by id above the mark): not the index the cut was taken on.
+	after = 20
+	check("gone, index below the cut by id", false, false)
 }

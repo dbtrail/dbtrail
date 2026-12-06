@@ -1623,11 +1623,27 @@ func ReconstructTable(
 
 	// Whether this table's window is read by id instead of by binlog position
 	// (#3497, idwindow.go). A read that fails reads by position, as before.
-	idw, byID, err := idWindowFloor(ctx, db, &cfg, anchorMeta, resumesFromFullRead(bmeta, anchorMeta), snapshotTime)
+	// The read's own start, from its footer: snapshotTime is the folder's
+	// time, which a table carried forward from the read does not share.
+	readAt := bmeta.SnapshotTimestamp
+	if readAt.IsZero() {
+		readAt = snapshotTime
+	}
+	idw, byID, err := idWindowFloor(ctx, db, &cfg, anchorMeta, resumesFromFullRead(bmeta, anchorMeta), overridden, readAt)
 	if err != nil {
 		slog.Warn("could not tell whether the changes after the snapshot can be read in the order they were indexed; reading them by binlog position",
 			"schema", schema, "table", table, "error", err)
-		byID, err = false, nil
+		idw, byID, err = idWindow{}, false, nil
+	}
+	if idw.postpone {
+		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, rep)
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			rep.Duration = time.Since(start)
+			return rep, nil
+		}
 	}
 
 	// ── 3. Resolve PK columns from the schema resolver ─────────────────────

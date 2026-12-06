@@ -214,8 +214,10 @@ func seedDump(t *testing.T, r *floorRig, at time.Time, file string, pos uint64, 
 
 // The first update after a full read. The read's position is wherever the
 // proxy sent it; its event mark, read before mydumper started, is an id. The
-// update reads every id after the mark: the changes the read lacks, and a few
-// it already holds (event 15 here), laid over it again with no effect.
+// update reads every id after the mark once capture has passed the read (an
+// event stamped more than the margin after it, event 20 here): the changes the
+// read lacks, and some it already holds (event 15 here), laid over it again
+// with no effect.
 func TestRefresh_theFirstUpdateAfterAFullReadReadsFromItsEventMark_3497(t *testing.T) {
 	for _, deltas := range []bool{false, true} {
 		t.Run("deltas="+strconv.FormatBool(deltas), func(t *testing.T) {
@@ -224,8 +226,9 @@ func TestRefresh_theFirstUpdateAfterAFullReadReadsFromItsEventMark_3497(t *testi
 			seedDump(t, r, T.Add(30*time.Minute), "binlog.000007", 900,
 				reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200}.Encode(), "",
 				[][]string{{"1", "A"}, {"2", "paid"}, {"3", "shipped"}})
-			// After the read, a node whose files are numbered lower.
-			insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 20, 100, T.Add(40*time.Minute), "2", `{"id":2,"status":"D"}`)
+			// After the read, a node whose files are numbered lower; stamped past
+			// the read plus the margin, so capture has passed the read.
+			insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 20, 100, T.Add(45*time.Minute), "2", `{"id":2,"status":"D"}`)
 			base, rep, err := r.refreshErr(T.Add(time.Hour), deltas, false)
 			if err != nil {
 				t.Fatalf("the update after a full read: %v", err)
@@ -252,7 +255,7 @@ func TestRefresh_aSchemaChangeNearTheFullReadKeepsTheRuleByPosition_3497(t *test
 	seedDump(t, r, T.Add(30*time.Minute), "binlog.000007", 900,
 		reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200}.Encode(), "",
 		[][]string{{"1", "A"}, {"2", "paid"}, {"3", "shipped"}})
-	insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 20, 100, T.Add(40*time.Minute), "2", `{"id":2,"status":"D"}`)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 20, 100, T.Add(45*time.Minute), "2", `{"id":2,"status":"D"}`)
 	if _, _, err := r.refreshErr(T.Add(time.Hour), false, false); !errors.Is(err, reconstruct.ErrBinlogRenumbered) {
 		t.Fatalf("a schema change near the full read: err = %v, want the rule by position (ErrBinlogRenumbered)", err)
 	}
@@ -292,7 +295,7 @@ func TestRefresh_deltaPairsOverAFullReadKeepReadingByID_3497(t *testing.T) {
 	seedDump(t, r, T.Add(30*time.Minute), "binlog.000007", 900,
 		reconstruct.EventMark{ID: 10, File: "binlog.000007", End: 200}.Encode(), "",
 		[][]string{{"1", "A"}, {"2", "paid"}, {"3", "shipped"}})
-	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 20, 1000, T.Add(40*time.Minute), "3", `{"id":3,"status":"E"}`)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 20, 1000, T.Add(45*time.Minute), "3", `{"id":3,"status":"E"}`)
 	base, _ := r.refresh(t, T.Add(time.Hour), true, false)
 	if got := cutIDOf(t, base, true); got != 20 {
 		t.Fatalf("the first pair's cut by id = %d, want 20", got)

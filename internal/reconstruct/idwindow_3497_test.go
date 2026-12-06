@@ -157,3 +157,49 @@ func TestResumesFromFullRead_3497(t *testing.T) {
 		}
 	}
 }
+
+// The same rule after the fold moved its changes to disk part way through a
+// window read by id: built by newFoldResult from the fetch options, spilled
+// by admit, the two changes of one row on either side of the drain, as
+// foldEventWindow runs them. The later change by id is the earlier one by
+// position (node 1 numbered lower), so a spill that read its group back by
+// position would keep node 3's older value.
+func TestFoldAdmit_spillKeepsTheRuleByID_3497(t *testing.T) {
+	row := func(id uint64, pk, file string, pos uint64, v string) query.ResultRow {
+		return query.ResultRow{EventType: event.EventUpdate, EventID: id, PKValues: pk, BinlogFile: file, StartPos: pos,
+			SchemaName: "mydb", TableName: "orders", RowAfter: map[string]any{"id": pk, "v": v}}
+	}
+	for _, tc := range []struct {
+		byID bool
+		want string
+	}{{true, "1848"}, {false, "1674"}} {
+		res := newFoldResult(foldConfig{Schema: "mydb", Table: "orders", Opts: query.Options{ByEventID: tc.byID}})
+		pages := [][]query.ResultRow{
+			{row(30, "1", "binlog.000009", 300, "1674"), row(31, "2", "binlog.000009", 400, "x")},
+			{row(40, "1", "binlog.000007", 1000, "1848")},
+		}
+		for i, p := range pages {
+			if err := foldPage(p, "mydb", "orders", pkColsIntID(), nil, foldOptions{byID: res.byID}, res); err != nil {
+				t.Fatalf("foldPage(page %d): %v", i, err)
+			}
+			// A limit of one row: the first page's two rows go to disk.
+			if err := res.admit(1, 0, 1, true); err != nil {
+				t.Fatalf("admit(page %d): %v", i, err)
+			}
+		}
+		if res.Spill == nil {
+			t.Fatal("the fold did not spill; the test does not reach the group read back from disk")
+		}
+		if err := res.Spill.finish(); err != nil {
+			t.Fatal(err)
+		}
+		m, err := res.Spill.load(spillBucket("1"))
+		_ = res.Spill.remove()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m["1"].RowAfter["v"]; got != tc.want {
+			t.Fatalf("byID %v: row 1 = %v after the spill, want %s", tc.byID, got, tc.want)
+		}
+	}
+}

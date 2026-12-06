@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
@@ -37,20 +40,31 @@ import (
 //   - A full read carries the event mark it read BEFORE mydumper started
 //     (dumpEventMarkFunc). Every event indexed after the mark is either in the
 //     dump or after it, so the ids after the mark hold every change the dump
-//     lacks, plus a few it already holds. Laying a change the dump holds over
-//     it again changes nothing: each row ends with the last change of the
-//     window, a whole row image, exactly as the binary log left it. What would
-//     not be harmless is a schema change in that overlap, a TRUNCATE above
-//     all (the rows before it would come back). So a full read with any
+//     lacks, plus some it already holds. Those are laid over the dump again,
+//     and that is harmless only once the window also holds every change up to
+//     the read: then each row ends with its last change in the window, which
+//     is the dump's own row or a newer one. While capture is still behind the
+//     read, the window ends before it and would lay OLDER rows over the dump
+//     (a row goes back to an earlier value, a deleted row comes back). So the
+//     first update after a full read reads by id only once an event indexed in
+//     its window shows capture has passed the read (fullReadPassed); until
+//     then the table is carried forward as the read left it, footer included,
+//     and the next update asks again (idWindow.postpone).
+//     A schema change in the overlap is not harmless even then, a TRUNCATE
+//     above all (the rows before it would come back), so a full read with a
 //     schema change recorded after its DDL mark and near its time reads by
 //     position, as before (ddlNearFullRead).
-//   - Anything else (a file from an older build, a full read with no mark)
-//     reads by position, as before. The file this run writes carries the key,
-//     so the next refresh reads by id.
+//   - Anything else (a file from an older build, a full read with no mark, a
+//     file with no event mark at all) reads by position, as before. The file
+//     this run writes carries the key, so the next refresh reads by id.
 
-// ddlNearFullReadMargin is how long after a full read started a schema change
-// still counts as possibly inside the read (mydumper can wait for its locks).
-const ddlNearFullReadMargin = 10 * time.Minute
+// fullReadMargin is how long after a full read started an event can still be
+// inside the read: mydumper can wait for its locks, and the source's clock,
+// which stamps the events, is not the clock that stamped the read. An event
+// stamped later than that shows capture has passed the read
+// (fullReadPassed); a schema change stamped no later than that may be inside
+// it (ddlNearFullRead).
+const fullReadMargin = 10 * time.Minute
 
 // cutEventIDToStamp is the cut by id this run stamps on what it writes: only
 // on an index a stream alone wrote and only beside a cut.
@@ -67,11 +81,18 @@ func cutEventIDToStamp(cfg *FullTableConfig) uint64 {
 
 // idWindow is how a table's window is read by id: the id after which its
 // changes are read, and repeats, when not "", why the window can hold
-// changes the snapshot already holds (laid over it again, harmlessly, but
-// counted by the refresh's arithmetic, which is then not checked).
+// changes the snapshot already holds (laid over it again, harmlessly once
+// the window reaches past them, but counted by the refresh's arithmetic,
+// which is then not checked).
+//
+// postpone is set, with ok false, for the first update after a full read
+// while capture has not shown it passed the read: the table is carried
+// forward as the read left it (postponeAfterFullRead), so nothing older than
+// the read is laid over it and the next update starts from the read again.
 type idWindow struct {
-	after   uint64
-	repeats string
+	after    uint64
+	repeats  string
+	postpone bool
 }
 
 // Why a window read by id can repeat changes (idWindow.repeats).
@@ -83,12 +104,24 @@ const (
 // idWindowFloor returns how a table's changes are read by id, and ok when its
 // window may be read that way. anchor is the footer the fetch resumes from;
 // fromFullRead says it is the full read itself (no table delta after it),
-// whose start was readAt.
-func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor baseline.DumpMetadata, fromFullRead bool, readAt time.Time) (w idWindow, ok bool, err error) {
+// whose start was readAt. reached says something else already established
+// that this run's cut has passed that read (a read of some tables,
+// checkOverrideReached), so it is not asked again.
+//
+// With ok false the window is read by position, as before, unless
+// w.postpone is set: see idWindow.
+func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor baseline.DumpMetadata, fromFullRead, reached bool, readAt time.Time) (w idWindow, ok bool, err error) {
 	if !cfg.idOrder || anchor.BinlogFile == "" || anchor.BinlogPos <= 0 {
 		return idWindow{}, false, nil
 	}
+	// Without an event mark nothing tells an index dropped and created again
+	// that has grown past the anchor's id from the one the id was taken on
+	// (eventIDFloorHolds says the same of the event-id floor), and a window
+	// by id would then skip every new change below it. By position, as before.
 	mark := ParseEventMark(anchor.EventMark)
+	if mark == nil {
+		return idWindow{}, false, nil
+	}
 	switch {
 	// A cut by id, from a file a refresh wrote: the table file, or the newest
 	// pair of a chain over any base (fetchFloor copies the pair's key, and
@@ -96,11 +129,7 @@ func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor
 	// A full read never writes this key.
 	case anchor.CutEventID > 0:
 		w.after = anchor.CutEventID
-	case fromFullRead && anchor.Producer == baseline.ProducerDump && mark != nil:
-		near, err := ddlNearFullRead(ctx, db, ParseDDLMark(anchor.DDLMark), readAt)
-		if err != nil || near {
-			return idWindow{}, false, err
-		}
+	case fromFullRead && anchor.Producer == baseline.ProducerDump:
 		w.after, w.repeats = mark.ID, repeatsFullRead
 	default:
 		return idWindow{}, false, nil
@@ -108,6 +137,21 @@ func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor
 	still, gone, err := idsStillName(ctx, db, mark, w.after)
 	if err != nil || !still {
 		return idWindow{}, false, err
+	}
+	if w.repeats == repeatsFullRead {
+		if !reached {
+			passed, err := fullReadPassed(ctx, db, mark.ID, cfg.cutEventID, readAt)
+			if err != nil {
+				return idWindow{}, false, err
+			}
+			if !passed {
+				return idWindow{postpone: true}, false, nil
+			}
+		}
+		near, err := ddlNearFullRead(ctx, db, ParseDDLMark(anchor.DDLMark), readAt)
+		if err != nil || near {
+			return idWindow{}, false, err
+		}
 	}
 	if gone && w.repeats == "" {
 		// The newest event the cut folded was deleted while the index went on:
@@ -117,49 +161,82 @@ func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor
 	return w, true, nil
 }
 
+// fullReadPassed reports whether this run's window, the ids after the full
+// read's event mark up to the run's cut by id, holds an event stamped later
+// than the read started plus fullReadMargin. One capture indexes the changes
+// in the order it reads them, so every change before such an event, the
+// read's own among them, is indexed below it: the window then reaches past
+// the read. None (capture behind the read, or a source that wrote nothing
+// since): the window may end before the read.
+//
+// The time is the source's clock and readAt the clock of the host that took
+// the read, so this holds while the two differ by less than the margin, and
+// while mydumper waited for its locks for less than it; a source clock that
+// runs ahead by more can take an event inside the read for one past it.
+// Binlog positions would not do: the read and capture can be on two servers
+// that number their files apart (#3497).
+func fullReadPassed(ctx context.Context, db *sql.DB, markID, cutID uint64, readAt time.Time) (bool, error) {
+	if cutID <= markID {
+		return false, nil
+	}
+	after := readAt.UTC().Add(fullReadMargin)
+	// The TO_SECONDS bound names the partitions the time can be in, as
+	// firstEventPastSQL does: the walk by id then stays inside them.
+	q := fmt.Sprintf(`SELECT 1 FROM binlog_events
+		WHERE TO_SECONDS(event_timestamp) >= %d AND event_timestamp > ?
+		  AND event_id > ? AND event_id <= ?
+		ORDER BY event_id ASC LIMIT 1`, toSeconds(after.Truncate(time.Hour)))
+	var one int
+	err := db.QueryRowContext(ctx, q, after, markID, cutID).Scan(&one)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	}
+	return false, fmt.Errorf("look for an event that shows capture passed the full read: %w", err)
+}
+
 // idsStillName reports whether the ids the anchor recorded still name the
-// events they named: the index was not dropped and created again, which
-// restarts the ids. With a mark, its row is read back: the same event, yes;
-// another event, no; gone (rotated, or deleted by a restarted capture's
-// cleanup, which indexes it again higher up), yes while the index has reached
-// its id. Without one, the index must have reached after. gone says the
-// mark's row was deleted while older rows stayed: a restarted capture's
-// cleanup.
+// events they named, by the rule the event-id floor uses (eventIDFloorHolds,
+// #3527): an index dropped and created again restarts the ids, and a window
+// by id from the old index's id would skip every change below it. gone says
+// the mark's row was deleted while older rows stayed and the ids still hold:
+// a restarted capture's cleanup, which indexes it again higher up.
 func idsStillName(ctx context.Context, db *sql.DB, mark *EventMark, after uint64) (still, gone bool, err error) {
-	reach := after
-	if mark != nil {
-		var file sql.NullString
-		var end sql.NullInt64
-		err := db.QueryRowContext(ctx, `SELECT binlog_file, end_pos FROM binlog_events WHERE event_id = ?`, mark.ID).Scan(&file, &end)
-		switch {
-		case err == nil:
-			return file.String == mark.File && end.Valid && uint64(end.Int64) == mark.End, false, nil
-		case !errors.Is(err, sql.ErrNoRows):
-			return false, false, fmt.Errorf("read the event the snapshot's event mark names: %w", err)
-		}
-		reach = mark.ID
-		// Gone with older rows still there: a restarted capture's cleanup
-		// (it deletes from its saved position on). Gone with every older
-		// row: rotation dropped its hour, which repeats nothing.
-		var one int
-		switch err := db.QueryRowContext(ctx, `SELECT 1 FROM binlog_events WHERE event_id < ? LIMIT 1`, mark.ID).Scan(&one); {
-		case err == nil:
-			gone = true
-		case !errors.Is(err, sql.ErrNoRows):
-			return false, false, fmt.Errorf("read the events before the snapshot's event mark: %w", err)
-		}
+	still, _, err = eventIDFloorHolds(ctx, db, after, mark)
+	if err != nil || !still {
+		return false, false, err
 	}
-	var newest sql.NullInt64
-	if err := db.QueryRowContext(ctx, `SELECT MAX(event_id) FROM binlog_events`).Scan(&newest); err != nil {
-		return false, false, fmt.Errorf("read the newest event id: %w", err)
+	var one int
+	switch err := db.QueryRowContext(ctx, `SELECT 1 FROM binlog_events WHERE event_id = ?`, mark.ID).Scan(&one); {
+	case err == nil:
+		return true, false, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return false, false, fmt.Errorf("read the event the snapshot's event mark names: %w", err)
 	}
-	return newest.Valid && uint64(newest.Int64) >= reach, gone, nil
+	// Gone with older rows still there: a restarted capture's cleanup
+	// (it deletes from its saved position on). Gone with every older
+	// row: rotation dropped its hour, which repeats nothing.
+	switch err := db.QueryRowContext(ctx, `SELECT 1 FROM binlog_events WHERE event_id < ? LIMIT 1`, mark.ID).Scan(&one); {
+	case err == nil:
+		return true, true, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return false, false, fmt.Errorf("read the events before the snapshot's event mark: %w", err)
+	}
+	return true, false, nil
 }
 
 // ddlNearFullRead reports whether a schema change was recorded after the full
 // read's DDL mark (nil: any) with a time before the read started plus the
 // margin: such a change may sit between the read's event mark and the read
 // itself, where a window from the mark would lay older rows over it.
+//
+// The change's time is the source's clock and readAt is not. A source clock
+// that runs ahead by more than the margin moves such a change out of reach
+// here, but not out of CheckDestructiveDDL's window, which places it by the
+// same time after the snapshot and refuses the update: a full read is asked
+// for, no rows come back.
 func ddlNearFullRead(ctx context.Context, db *sql.DB, mark *DDLMark, readAt time.Time) (bool, error) {
 	var after uint64
 	if mark != nil {
@@ -167,7 +244,7 @@ func ddlNearFullRead(ctx context.Context, db *sql.DB, mark *DDLMark, readAt time
 	}
 	var one int
 	err := db.QueryRowContext(ctx, `SELECT 1 FROM schema_changes WHERE id > ? AND detected_at <= ? LIMIT 1`,
-		after, readAt.UTC().Add(ddlNearFullReadMargin)).Scan(&one)
+		after, readAt.UTC().Add(fullReadMargin)).Scan(&one)
 	switch {
 	case err == nil:
 		return true, nil
@@ -190,4 +267,41 @@ func ddlNearFullRead(ctx context.Context, db *sql.DB, mark *DDLMark, readAt time
 func resumesFromFullRead(base, anchor baseline.DumpMetadata) bool {
 	return base.Producer == baseline.ProducerDump && anchor.CutEventID == 0 &&
 		anchor.BinlogFile == base.BinlogFile && anchor.BinlogPos == base.BinlogPos && anchor.EventMark == base.EventMark
+}
+
+// postponeAfterFullRead publishes a table whose first update after a full read
+// found capture still behind the read (idWindow.postpone): the read's file is
+// carried forward as it is, footer included, so the new snapshot holds the
+// table exactly as the read left it and the next update resumes from the read
+// again. Nothing is folded. Folding by position instead would publish the
+// right rows today, but stamp the run's cut, which is before the read, and the
+// update after it would lay the changes between that cut and the read over the
+// read's rows.
+//
+// A chain beside the read is left behind. Its newest pair still names the
+// read's own place (resumesFromFullRead), which a pair is stamped with only
+// when its update had no cut (an index that held no change) or, written by an
+// older build, a cut at the read itself: either way its window was empty, so
+// the chain holds no change. The views read a table with no chain as its file
+// alone (#1918), as they read the read.
+//
+// done is false when the file cannot be carried (a snapshot read from S3):
+// the caller reads that window by position, as before #3497.
+func postponeAfterFullRead(ctx context.Context, cfg FullTableConfig, schema, table, basePath string, rep *TableReport) (done bool, err error) {
+	if strings.HasPrefix(basePath, "s3://") {
+		slog.Warn("capture has not passed the full read yet, and a snapshot read from S3 is not carried forward as it is; "+
+			"this update reads the changes after the read by binlog position",
+			"schema", schema, "table", table)
+		return false, nil
+	}
+	linked, err := carryForward(ctx, basePath, cfg.snapshotDir, schema, table)
+	if err != nil {
+		return false, fmt.Errorf("carry %s.%s forward as the full read left it: %w", schema, table, err)
+	}
+	rep.CarriedForward = true
+	rep.CarriedByLink = linked
+	rep.Files = []string{filepath.Join(schema, table+".parquet")}
+	slog.Info("table carried forward as the full read left it: capture has not passed the read yet, so the changes after it are applied at a later update",
+		"schema", schema, "table", table, "linked", linked)
+	return true, nil
 }
