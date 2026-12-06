@@ -832,6 +832,10 @@ type Server struct {
 // for the same reason Authorization is: a cross-site form POST cannot set it.
 const serverHeader = "X-Bintrail-Server"
 
+// ServerHeader is serverHeader for the terminal commands that ask the daemon
+// about one server: without it a request answers for the default one.
+const ServerHeader = serverHeader
+
 // extAuthPrefix is where an installed ext.ConsoleAuthProvider is mounted.
 // The provider's login-initiation endpoint lives at extAuthPrefix + "start"
 // (the login screen links there); see ext.ConsoleAuthProvider.Handler for
