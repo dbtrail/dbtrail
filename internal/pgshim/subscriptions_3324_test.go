@@ -131,6 +131,16 @@ func TestAdminSubscriptions_pgStatSubscription(t *testing.T) {
 			}
 		}
 	}
+	// pg_lsn and timestamptz are 8 bytes, as PostgreSQL describes them.
+	r, err := conn.Query(context.Background(), "SELECT * FROM pg_stat_subscription")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fds := r.FieldDescriptions()
+	r.Close()
+	if fds[4].DataTypeSize != 8 || fds[5].DataTypeSize != 8 {
+		t.Errorf("received_lsn is %d bytes and last_msg_send_time %d, want 8 each", fds[4].DataTypeSize, fds[5].DataTypeSize)
+	}
 }
 
 func TestAdminSubscriptions_status(t *testing.T) {
@@ -261,9 +271,21 @@ func TestAdminSubscriptions_otherConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// They take the path they took before, not the admin's: never its
+	// refusal (42501) for want of a list.
+	for _, q := range []string{"SELECT * FROM pg_subscription", psqlListSubscriptions, "SHOW dbtrail.subscription_status"} {
+		if _, err := other.Exec(context.Background(), q, pgx.QueryExecModeSimpleProtocol); pgCode(err) == "42501" {
+			t.Errorf("another login, %q: %v, the admin's refusal", q, err)
+		}
+	}
 	for _, q := range []string{"SELECT * FROM pg_subscription", psqlListSubscriptions, "SHOW dbtrail.subscription_status"} {
 		r, err := other.Query(context.Background(), q, pgx.QueryExecModeSimpleProtocol)
 		if err == nil {
+			for _, fd := range r.FieldDescriptions() {
+				if fd.Name == "subname" || fd.Name == "Name" {
+					t.Errorf("%q on another login was answered as the admin's listing", q)
+				}
+			}
 			for r.Next() {
 				if v := r.RawValues(); len(v) > 0 && strings.Contains(string(v[0]), "Srv") {
 					t.Errorf("%q on another login listed the admin's subscriptions", q)
