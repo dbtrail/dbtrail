@@ -574,6 +574,16 @@ func (s *session) classify(qstr string) classified {
 	if c, own := s.classifyStatus(qstr); own {
 		return c
 	}
+	if s.bound != nil && s.bound.Admin {
+		// The admin's connection opens no server: it answers the catalog
+		// statements clients send as they connect, with no row, and the
+		// ones that list subscriptions (admin_3324.go), and refuses the rest
+		// below. Read before the session statements, which would take its
+		// SHOW dbtrail.subscription_status for a parameter.
+		if st, m := matchAdminCatalog(catalogCanon(qstr)); st != nil {
+			return classified{kind: kindCatalog, cat: st, catArgs: m}
+		}
+	}
 	q, err := shim.Parse(qstr, s.schema())
 	tt := !errors.Is(err, shim.ErrNotTimeTravel)
 	if s.h == nil && tt {
@@ -617,14 +627,6 @@ func (s *session) classify(qstr string) classified {
 		// tables and columns are answered here, any other is refused by
 		// name, and none reaches the copy's engine (catalog.go).
 		canon := catalogCanon(qstr)
-		if s.bound != nil && s.bound.Admin {
-			// The admin's connection opens no server: it answers the catalog
-			// statements clients send as they connect, with no row
-			// (admin_3324.go), and refuses the rest below.
-			if st, m := matchAdminCatalog(canon); st != nil {
-				return classified{kind: kindCatalog, cat: st, catArgs: m}
-			}
-		}
 		if catalogish := readsCatalog(qstr); catalogish || strings.HasPrefix(canon, "select current_setting(") {
 			if st, m := matchCatalog(canon); st != nil && s.bound != nil && s.bound.Catalog != nil {
 				return classified{kind: kindCatalog, cat: st, catArgs: m}

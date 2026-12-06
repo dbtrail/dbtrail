@@ -367,7 +367,8 @@ func (a *pgAdminLogin) login(ctx context.Context, remote net.Addr, user, _ strin
 			if (c.Name == consoleSessionCookie || strings.HasPrefix(c.Name, consoleSessionCookie+"_")) && c.Value != "" {
 				slog.Info("PostgreSQL router: the web console's login logged in to the PostgreSQL port", "user", user, "remote", host)
 				s := &pgAdminSession{user: user, remote: host, cookie: &http.Cookie{Name: c.Name, Value: c.Value}}
-				return &pgshim.Binding{Admin: true, Actor: "console:" + user, Schema: pgPortSchema, Close: func() { a.logout(s) }}, nil
+				return &pgshim.Binding{Admin: true, Actor: "console:" + user, Schema: pgPortSchema, Close: func() { a.logout(s) },
+					Subscriptions: func(ctx context.Context) ([]pgshim.Subscription, *pgshim.Error) { return a.subscriptions(ctx, s) }}, nil
 			}
 			names = append(names, c.Name)
 		}

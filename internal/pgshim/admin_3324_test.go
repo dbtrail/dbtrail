@@ -37,6 +37,8 @@ type adminFake struct {
 	closed    int
 	// notAdmin makes Login return a binding without Admin: a host's bug.
 	notAdmin bool
+	// subs, when set, is the binding's Subscriptions (#3324 views).
+	subs func(ctx context.Context) ([]Subscription, *Error)
 }
 
 func (f *adminFake) admin() *AdminLogin {
@@ -55,7 +57,7 @@ func (f *adminFake) admin() *AdminLogin {
 			if password != adminPassword {
 				return nil, &Error{Code: "28P01", Message: fmt.Sprintf("password authentication failed for user %q", user)}
 			}
-			return &Binding{Admin: !f.notAdmin, Actor: "console:" + user, Schema: "public", Close: func() {
+			return &Binding{Admin: !f.notAdmin, Actor: "console:" + user, Schema: "public", Subscriptions: f.subs, Close: func() {
 				f.mu.Lock()
 				defer f.mu.Unlock()
 				f.closed++

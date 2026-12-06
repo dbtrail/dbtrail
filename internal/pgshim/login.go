@@ -120,6 +120,11 @@ type Binding struct {
 	// (adminLoginRefusal). Only the admin login's own path may bind it: a
 	// LoginFunc that returns it is refused.
 	Admin bool
+	// Subscriptions, on the admin's connection, lists the PostgreSQL servers
+	// dbtrail captures, for the statements that list subscriptions
+	// (subscriptions_3324.go). An *Error is sent to the client as it is. Nil:
+	// those statements are refused like any other.
+	Subscriptions func(ctx context.Context) ([]Subscription, *Error)
 	// Forward, when set, is how the connection reaches the server's source,
 	// which answers a transaction block the client opens, a catalog
 	// statement the copy does not answer, and every statement the copy is

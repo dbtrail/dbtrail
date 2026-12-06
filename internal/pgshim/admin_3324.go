@@ -77,6 +77,7 @@ var adminCatalogStmts = func() []*catalogStmt {
 			"SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM pg_type t WHERE t.oid = to_regtype($w) ORDER BY t.oid",
 			catCol{"name", oidName}, catCol{"oid", oidOID}, catCol{"array_oid", oidOID}, catCol{"regtype", oidText}, catCol{"delimiter", oidChar}),
 	}
+	list = append(list, adminSubscriptionStmts()...)
 	for _, st := range list {
 		compileCatalogStmt(st)
 	}

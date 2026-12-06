@@ -118,6 +118,9 @@ type catalogView struct {
 	rels     []catalogRel
 	schemas  []string
 	database string
+	// subs are the admin's subscriptions, read for a statement that lists
+	// them only.
+	subs []Subscription
 }
 
 // catalog reads (or reuses) the copy's catalog for this connection. One it
@@ -408,6 +411,8 @@ type catalogStmt struct {
 	cols []catCol
 	// rows answers the statement; m are the parts $s, $n and $w read.
 	rows func(v *catalogView, m []string) ([][]any, *pgErr)
+	// subs: an admin statement that reads the subscriptions (v.subs).
+	subs bool
 }
 
 // The type OIDs the catalog's own answers use beyond the ones params.go and
@@ -685,7 +690,7 @@ func catalogColType(oid uint32) colType {
 		return colType{oid, 2, -1}
 	case oidInt4, oidOID, oidRegclass:
 		return colType{oid, 4, -1}
-	case oidInt8:
+	case oidInt8, oidPgLSN, oidTimestamptz:
 		return colType{oid, 8, -1}
 	}
 	return colType{oid, -1, -1}
@@ -701,6 +706,12 @@ func (s *session) answerCatalog(st *catalogStmt, m []string) (cols []string, typ
 		if v, perr = s.catalog(); perr != nil {
 			return nil, nil, nil, "", perr
 		}
+	} else if st.subs {
+		subs, perr := s.subscriptions()
+		if perr != nil {
+			return nil, nil, nil, "", perr
+		}
+		v = &catalogView{s: s, database: s.database, subs: subs}
 	}
 	vals, perr := st.rows(v, m)
 	if perr != nil {
