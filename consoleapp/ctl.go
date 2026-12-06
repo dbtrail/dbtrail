@@ -249,20 +249,47 @@ func listenToLocal(listen string) string {
 	return net.JoinHostPort(host, port)
 }
 
+// ctlAnswerLimit bounds an answer `do` reads: every JSON answer of the API
+// is far below it.
+const ctlAnswerLimit = 16 << 20
+
 // do sends one request. body and out may be nil. A status outside 2xx is a
 // *ctlAPIError carrying the daemon's own sentence.
 func (c *ctlClient) do(ctx context.Context, method, path string, body, out any) error {
+	data, _, err := c.send(ctx, method, path, body, nil, ctlAnswerLimit)
+	if err != nil {
+		return err
+	}
+	if out == nil || len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("%s answered something that is not DBTrail's: %w", c.base, err)
+	}
+	return nil
+}
+
+// send sends one request and returns the body of a 2xx answer as it came,
+// with its headers. header is added to the request (the server a request is
+// about, X-Bintrail-Server). An answer longer than limit is an error, never
+// a body cut short. Every other failure is the one do reports.
+func (c *ctlClient) send(ctx context.Context, method, path string, body any, header http.Header, limit int64) ([]byte, http.Header, error) {
 	var rd io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		rd = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
 	if err != nil {
-		return fmt.Errorf("%s is not an address DBTrail can be reached at: %w", c.base, err)
+		return nil, nil, fmt.Errorf("%s is not an address DBTrail can be reached at: %w", c.base, err)
+	}
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if body != nil {
@@ -274,24 +301,24 @@ func (c *ctlClient) do(ctx context.Context, method, path string, body, out any) 
 		var uerr *neturl.Error
 		switch {
 		case errors.As(err, &certErr):
-			return fmt.Errorf("%s answered with a certificate this machine does not accept for that address: %w\nGive the name the certificate was issued for: --url https://<name>", c.base, err)
+			return nil, nil, fmt.Errorf("%s answered with a certificate this machine does not accept for that address: %w\nGive the name the certificate was issued for: --url https://<name>", c.base, err)
 		case errors.As(err, &uerr) && uerr.Timeout():
-			return fmt.Errorf("%s did not answer within %s. What was asked may still have been done: see `bintrail-console server list`", c.base, ctlTimeout)
+			return nil, nil, fmt.Errorf("%s did not answer within %s. What was asked may still have been done: see `bintrail-console server list`", c.base, ctlTimeout)
 		}
-		return fmt.Errorf(`nothing answered at %s: %w
+		return nil, nil, fmt.Errorf(`nothing answered at %s: %w
 Is DBTrail running?  Docker: docker compose ps   Linux packages: systemctl status bintrail-console`, c.base, err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return fmt.Errorf("the answer from %s was cut short: %w", c.base, err)
+		return nil, nil, fmt.Errorf("the answer from %s was cut short: %w", c.base, err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		from := "BINTRAIL_CONSOLE_TOKEN"
 		if c.accessFile != "" {
 			from = c.accessFile
 		}
-		return &ctlAPIError{Status: resp.StatusCode, Msg: fmt.Sprintf(
+		return nil, nil, &ctlAPIError{Status: resp.StatusCode, Msg: fmt.Sprintf(
 			"DBTrail at %s did not accept the token from %s.\nIt makes a new one each time it starts; if another DBTrail runs on this machine, point at the right one with --url and --access-file",
 			c.base, from)}
 	}
@@ -302,15 +329,12 @@ Is DBTrail running?  Docker: docker compose ps   Linux packages: systemctl statu
 		if json.Unmarshal(data, &e) != nil || e.Error == "" {
 			e.Error = fmt.Sprintf("%s answered %s, which is not something DBTrail says. Is that address DBTrail's, and is it http or https there?", c.base, resp.Status)
 		}
-		return &ctlAPIError{Status: resp.StatusCode, Msg: e.Error}
+		return nil, nil, &ctlAPIError{Status: resp.StatusCode, Msg: e.Error}
 	}
-	if out == nil || len(bytes.TrimSpace(data)) == 0 {
-		return nil
+	if int64(len(data)) > limit {
+		return nil, nil, fmt.Errorf("the answer from %s is larger than the %d bytes this command reads, so none of it is used", c.base, limit)
 	}
-	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("%s answered something that is not DBTrail's: %w", c.base, err)
-	}
-	return nil
+	return data, resp.Header, nil
 }
 
 // asker asks the person at the terminal. Commands take it as a value so a

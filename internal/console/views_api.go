@@ -23,6 +23,25 @@ import (
 // query (the SQL panel).
 var errNoViewSources = errors.New("this server has no archived partitions and no baseline snapshot yet")
 
+// The refusals of GET /api/views.sql that `bintrail-console views` tells
+// apart, so it can name the terminal's fix instead of the web page's. Shared
+// by both sides, so a reworded refusal cannot quietly lose its fix.
+var (
+	// ViewsNothingToDescribe: the server has neither archives nor a
+	// snapshot (404).
+	ViewsNothingToDescribe = errNoViewSources.Error() + "; nothing to generate views over"
+	// ViewsNoViewPrefix starts the refusal of a file that would define no
+	// view at all, the change log left out and no snapshot to build state
+	// views from (404).
+	ViewsNoViewPrefix = "this would define no view at all"
+	// ViewsNoSnapshotNoViewPrefix starts the one of those refusals whose
+	// fix is the change log: no snapshot, and the change log left out.
+	ViewsNoSnapshotNoViewPrefix = ViewsNoViewPrefix + ": no baseline snapshot was found"
+	// ViewsNoPortableBaselinePrefix starts the refusal of portable_baseline
+	// on a server with one snapshot location (422).
+	ViewsNoPortableBaselinePrefix = "this server has no S3 snapshot prefix to read from"
+)
+
 // sqlNoCopyMessage refuses a statement on the copy of such a server.
 var sqlNoCopyMessage = errNoViewSources.Error() + "; there is no copy to run SQL on yet"
 
@@ -479,7 +498,7 @@ func (s *Server) handleViewsSQL(w http.ResponseWriter, r *http.Request) {
 	// avoid, delivered as a successful download.
 	if portableBaseline && b.baselineFallbackSrc == "" {
 		writeJSONError(w, http.StatusUnprocessableEntity,
-			"this server has no S3 snapshot prefix to read from: portable_baseline needs a server "+
+			ViewsNoPortableBaselinePrefix+": portable_baseline needs a server "+
 				"configured with BOTH a local snapshot directory and an S3 one, so there are two "+
 				"locations to choose between")
 		return
@@ -502,8 +521,7 @@ func (s *Server) handleViewsSQL(w http.ResponseWriter, r *http.Request) {
 		// Nothing to describe. A file of comments explaining that would be a
 		// worse answer than the UI simply not offering the button, which is
 		// what the matching capability arranges.
-		writeJSONError(w, http.StatusNotFound,
-			errNoViewSources.Error()+"; nothing to generate views over")
+		writeJSONError(w, http.StatusNotFound, ViewsNothingToDescribe)
 		return
 	case err != nil:
 		// Configured but unreadable is an upstream fault worth naming, and
@@ -544,12 +562,12 @@ func (s *Server) handleViewsSQL(w http.ResponseWriter, r *http.Request) {
 	// build state views from, the file would carry no view at all. Served as a
 	// 200 it looked like a successful download of an empty schema.
 	if why := viewsLeftOutMessage(in); why != "" && !in.RendersAnyView() {
-		writeJSONError(w, http.StatusNotFound, "this would define no view at all: "+why)
+		writeJSONError(w, http.StatusNotFound, ViewsNoViewPrefix+": "+why)
 		return
 	}
 	if !in.RendersAnyView() {
 		writeJSONError(w, http.StatusNotFound,
-			"this would define no view at all: no baseline snapshot was found to build "+
+			ViewsNoSnapshotNoViewPrefix+" to build "+
 				"state views from, and the change log is not included. Take a snapshot, or "+
 				"tick \"Include the change log\" to get a view over the archived changes")
 		return
