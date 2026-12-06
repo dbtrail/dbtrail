@@ -471,6 +471,8 @@ myloader -h your-host -u your-user -p your-password -d pitr-output -s shop -o
 
 With the `mysql` client, give the original database (`mysql ... shop < pitr-output/shop.orders.00000.sql`) once its table is dropped or emptied. Look at the rows in a scratch database first: the past may hold data you no longer want.
 
+A table from a snapshot keeps its definition as mydumper wrote it, so a foreign key to a table of ANOTHER database (``REFERENCES `billing`.`accounts` ``) still points at that live table when the table is loaded into scratch, and that table then refuses to delete or change a referenced row while the copy exists. Drop the copy, or its foreign key, when you are done with it. A foreign key to the same database names no database and points into scratch.
+
 The `metadata` file's `[config]` section holds `quote-character = BACKTICK`, the line mydumper 1.0.3 writes. With the `quote_character` line written before, myloader 1.0.3 stopped at "Unknown option --quote_character" and loaded nothing.
 
 ### Completeness marker
