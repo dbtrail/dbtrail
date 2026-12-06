@@ -417,6 +417,7 @@ const (
 	oidNodeTree   = 194
 	oidTextArray  = 1009
 	oidInt4Vector = 22
+	oidInt2Array  = 1005
 )
 
 var (

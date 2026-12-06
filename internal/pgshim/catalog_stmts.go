@@ -479,6 +479,12 @@ pg_catalog.pg_type_is_visible(t.oid) as "visible", n.nspname as "schema", e.enum
 		// and a table's comment is no row, as for a table with none.
 		none("SQLAlchemy table comment", `SELECT pgd.description as table_comment FROM pg_catalog.pg_description pgd WHERE pgd.objsubid = 0 AND pgd.objoid = $n`,
 			catCol{"table_comment", oidText}),
+		// Nor unique or check constraints: its only constraint is the
+		// primary key, which the statements above list.
+		none("SQLAlchemy unique constraints", `SELECT cons.conname as name, cons.conkey as key, a.attnum as col_num, a.attname as col_name FROM pg_catalog.pg_constraint cons join pg_attribute a on cons.conrelid = a.attrelid AND a.attnum = ANY(cons.conkey) WHERE cons.conrelid = $n AND cons.contype = 'u'`,
+			catCol{"name", oidName}, catCol{"key", oidInt2Array}, catCol{"col_num", oidInt2}, catCol{"col_name", oidName}),
+		none("SQLAlchemy check constraints", `SELECT cons.conname as name, pg_get_constraintdef(cons.oid) as src FROM pg_catalog.pg_constraint cons WHERE cons.conrelid = $n AND cons.contype = 'c'`,
+			catCol{"name", oidName}, catCol{"src", oidText}),
 		none("SQLAlchemy foreign keys", `SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true) as condef, n.nspname as conschema FROM pg_catalog.pg_constraint r, pg_namespace n, pg_class c WHERE r.conrelid = $n AND r.contype = 'f' AND c.oid = confrelid AND n.oid = c.relnamespace ORDER BY 1`,
 			catCol{"conname", oidName}, catCol{"condef", oidText}, catCol{"conschema", oidName}),
 		none("SQLAlchemy indexes", `SELECT i.relname as relname, ix.indisunique, ix.indexprs, a.attname, a.attnum, c.conrelid, ix.indkey::varchar, ix.indoption::varchar, i.reloptions, am.amname, pg_get_expr(ix.indpred, ix.indrelid), ix.indnkeyatts as indnkeyatts FROM pg_class t join pg_index ix on t.oid = ix.indrelid join pg_class i on i.oid = ix.indexrelid left outer join pg_attribute a on t.oid = a.attrelid and a.attnum = ANY(ix.indkey) left outer join pg_constraint c on (ix.indrelid = c.conrelid and ix.indexrelid = c.conindid and c.contype in ('p', 'u', 'x')) left outer join pg_am am on i.relam = am.oid WHERE t.relkind IN ('r', 'v', 'f', 'm', 'p') and t.oid = $n and ix.indisprimary = 'f' ORDER BY t.relname, i.relname`,

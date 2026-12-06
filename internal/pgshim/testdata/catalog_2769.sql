@@ -1,7 +1,8 @@
 -- The catalog statements psql 16 (to a server that says it is 14), JDBC 42.7.2,
 -- SQLAlchemy 1.4.50 with psycopg2 and Grafana's PostgreSQL data source sent on the
 -- test box (#2769), one per block, blocks separated by a line of ====. Superset 6.1.0
--- (SQLAlchemy 1.4) sent the foreign table list and the table comment, the last two.
+-- (SQLAlchemy 1.4) sent the foreign table list, the table comment and the unique and check
+-- constraints, the last four.
 ====
 SELECT
   d.datname as "Name",
@@ -546,4 +547,31 @@ SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace W
 	            WHERE
 	                pgd.objsubid = 0 AND
 	                pgd.objoid = 16385
+	        
+====
+
+	            SELECT
+	                cons.conname as name,
+	                cons.conkey as key,
+	                a.attnum as col_num,
+	                a.attname as col_name
+	            FROM
+	                pg_catalog.pg_constraint cons
+	                join pg_attribute a
+	                  on cons.conrelid = a.attrelid AND
+	                    a.attnum = ANY(cons.conkey)
+	            WHERE
+	                cons.conrelid = 16385 AND
+	                cons.contype = 'u'
+	        
+====
+
+	            SELECT
+	                cons.conname as name,
+	                pg_get_constraintdef(cons.oid) as src
+	            FROM
+	                pg_catalog.pg_constraint cons
+	            WHERE
+	                cons.conrelid = 16385 AND
+	                cons.contype = 'c'
 	        
