@@ -153,7 +153,13 @@ func TestRelFilterOf(t *testing.T) {
 		// A system table's type names no table of the copy.
 		"c.relname LIKE '%' AND (false OR ( c.relkind = 'r' AND (n.nspname = 'pg_catalog' OR n.nspname = 'information_schema') ) )": "",
 		"(n.nspname = 'sales') AND c.relname = 'items' AND c.relkind in ('r', 'v', 'm', 'f', 'p')":                                  "sales.items",
-		"c.relname = 'orders' AND c.relhasrules":        "refused",
+		// SQLAlchemy asks for one kind with =: the copy has no foreign table.
+		"n.nspname = 'public' AND c.relkind = 'f'": "",
+		"n.nspname = 'public' AND c.relkind = 'r'": "public.orders",
+		"c.relkind='r'":                            "public.orders sales.items",
+		"c.relkind = ''":                           "",
+		"c.relkind = 'r' OR true":                  "refused",
+		"c.relname = 'orders' AND c.relhasrules":   "refused",
 		"pg_catalog.pg_table_is_visible(c.oid) OR true": "refused",
 	} {
 		if got := names(w); got != want {

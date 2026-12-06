@@ -1,6 +1,7 @@
 -- The catalog statements psql 16 (to a server that says it is 14), JDBC 42.7.2,
 -- SQLAlchemy 1.4.50 with psycopg2 and Grafana's PostgreSQL data source sent on the
--- test box (#2769), one per block, blocks separated by a line of ====.
+-- test box (#2769), one per block, blocks separated by a line of ====. Superset 6.1.0
+-- (SQLAlchemy 1.4) sent the foreign table list and the table comment, the last two.
 ====
 SELECT
   d.datname as "Name",
@@ -534,3 +535,15 @@ SELECT
               ORDER BY
                   t.relname,
                   i.relname
+====
+SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'f'
+====
+
+	            SELECT
+	                pgd.description as table_comment
+	            FROM
+	                pg_catalog.pg_description pgd
+	            WHERE
+	                pgd.objsubid = 0 AND
+	                pgd.objoid = 16385
+	        

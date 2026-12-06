@@ -501,7 +501,7 @@ func splitAnd(w string) []string {
 }
 
 var (
-	condRelkindIn  = regexp.MustCompile(`^c\.relkind in \(((?:'[^']*'(?:, ?)?)*)\)$`)
+	condRelkindIn  = regexp.MustCompile(`^c\.relkind (?:in \(((?:'[^']*'(?:, ?)?)*)\)|= ?'[^']*')$`)
 	condRegex      = regexp.MustCompile(`^(c\.relname|n\.nspname) operator\(pg_catalog\.~\) ` + litRe + ` collate pg_catalog\.default$`)
 	condLike       = regexp.MustCompile(`^(c\.relname|n\.nspname) like ` + litRe + `$`)
 	condEq         = regexp.MustCompile(`^\(?(c\.relname|n\.nspname|ct\.relname) ?= ?` + litRe + `\)?$`)

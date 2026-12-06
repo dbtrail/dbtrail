@@ -475,6 +475,10 @@ pg_catalog.pg_type_is_visible(t.oid) as "visible", n.nspname as "schema", e.enum
 				}
 				return out, nil
 			}},
+		// The copy keeps no comments: its columns' comment is NULL above,
+		// and a table's comment is no row, as for a table with none.
+		none("SQLAlchemy table comment", `SELECT pgd.description as table_comment FROM pg_catalog.pg_description pgd WHERE pgd.objsubid = 0 AND pgd.objoid = $n`,
+			catCol{"table_comment", oidText}),
 		none("SQLAlchemy foreign keys", `SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true) as condef, n.nspname as conschema FROM pg_catalog.pg_constraint r, pg_namespace n, pg_class c WHERE r.conrelid = $n AND r.contype = 'f' AND c.oid = confrelid AND n.oid = c.relnamespace ORDER BY 1`,
 			catCol{"conname", oidName}, catCol{"condef", oidText}, catCol{"conschema", oidName}),
 		none("SQLAlchemy indexes", `SELECT i.relname as relname, ix.indisunique, ix.indexprs, a.attname, a.attnum, c.conrelid, ix.indkey::varchar, ix.indoption::varchar, i.reloptions, am.amname, pg_get_expr(ix.indpred, ix.indrelid), ix.indnkeyatts as indnkeyatts FROM pg_class t join pg_index ix on t.oid = ix.indrelid join pg_class i on i.oid = ix.indexrelid left outer join pg_attribute a on t.oid = a.attrelid and a.attnum = ANY(ix.indkey) left outer join pg_constraint c on (ix.indrelid = c.conrelid and ix.indexrelid = c.conindid and c.contype in ('p', 'u', 'x')) left outer join pg_am am on i.relam = am.oid WHERE t.relkind IN ('r', 'v', 'f', 'm', 'p') and t.oid = $n and ix.indisprimary = 'f' ORDER BY t.relname, i.relname`,
