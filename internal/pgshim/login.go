@@ -114,6 +114,12 @@ type Binding struct {
 	// session's own statements and SELECT pg_is_in_recovery(); any other
 	// statement is refused (monitorRefusal).
 	Monitor bool
+	// Admin is a connection opened with the admin login (Config.Admin,
+	// admin_3324.go): it opens no server, answers an empty query and the
+	// session's own statements, and refuses every other statement
+	// (adminLoginRefusal). Only the admin login's own path may bind it: a
+	// LoginFunc that returns it is refused.
+	Admin bool
 	// Forward, when set, is how the connection reaches the server's source,
 	// which answers a transaction block the client opens, a catalog
 	// statement the copy does not answer, and every statement the copy is
@@ -373,31 +379,74 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 		database = user
 	}
 	place.spoke.Store(true)
-	password, err := scramExchange(be, encrypted, pt.bindingData())
-	if err != nil {
-		// Debug: psql itself closes here once, to ask for the password and
-		// connect again. A malformed exchange was told why.
-		logger.Debug("pgshim: no password was proved", "err", err, "user", user, "remote", c.RemoteAddr())
-		return
-	}
-	// The client's proof reached the port: it has done its part of the login
-	// and keeps its place from here, while the proof is checked and its
-	// server is opened, however long that takes (prelogin.go). Unless its
-	// place went to a newer connection first: its socket is closed, and its
-	// proof is not checked, so nothing is logged as a wrong password.
-	if !place.loggedIn() {
-		logger.Info("pgshim: "+errLostPlace.Error(), "user", user, "database", database, "remote", c.RemoteAddr())
-		return
-	}
-	bound, refused := cfg.Login(connCtx, user, database, password, func() { _ = c.Close() })
-	if refused == nil && bound != nil && !password.matched() {
-		// The host let the client in without checking its password against
-		// any: a bug of the host's, and the client is not let in on it.
-		logger.Error("pgshim: the login let a client in without checking its password; refused", "user", user, "remote", c.RemoteAddr())
-		if bound.Close != nil {
-			bound.Close()
+	var bound *Binding
+	var refused *Error
+	var password *Password // the SCRAM proof; nil for the admin login
+	admin := cfg.Admin.applies(user)
+	if admin {
+		// The admin login (admin_3324.go): its password in clear text, so
+		// never asked for on a connection without TLS.
+		if !encrypted {
+			logger.Info("pgshim: the web console's login was refused for not using TLS", "user", user, "remote", c.RemoteAddr())
+			sendFatal(be, "28000", adminNeedsTLS)
+			return
 		}
-		bound, refused = nil, &Error{Code: "28P01", Message: fmt.Sprintf("password authentication failed for user %q", user)}
+		if cfg.Admin.Allow != nil {
+			if no := cfg.Admin.Allow(c.RemoteAddr()); no != nil {
+				logger.Info("pgshim: the web console's login was refused before its password was asked for", "user", user, "code", no.Code, "reason", no.Message, "remote", c.RemoteAddr())
+				sendFatal(be, no.Code, no.Message)
+				return
+			}
+		}
+		clear, err := cleartextExchange(be)
+		if err != nil {
+			logger.Debug("pgshim: no password was sent", "err", err, "user", user, "remote", c.RemoteAddr())
+			return
+		}
+		if !place.loggedIn() {
+			logger.Info("pgshim: "+errLostPlace.Error(), "user", user, "database", database, "remote", c.RemoteAddr())
+			return
+		}
+		bound, refused = cfg.Admin.Login(connCtx, c.RemoteAddr(), user, database, clear, func() { _ = c.Close() })
+		if refused == nil && bound != nil && !bound.Admin {
+			// The admin's check opens no server: a binding that is not the
+			// admin's is a bug of the host's, and the client is not let in on
+			// it.
+			logger.Error("pgshim: the admin login bound a connection that is not the admin's; refused", "user", user, "remote", c.RemoteAddr())
+			if bound.Close != nil {
+				bound.Close()
+			}
+			bound, refused = nil, &Error{Code: "28P01", Message: fmt.Sprintf("password authentication failed for user %q", user)}
+		}
+	} else {
+		var err error
+		password, err = scramExchange(be, encrypted, pt.bindingData())
+		if err != nil {
+			// Debug: psql itself closes here once, to ask for the password and
+			// connect again. A malformed exchange was told why.
+			logger.Debug("pgshim: no password was proved", "err", err, "user", user, "remote", c.RemoteAddr())
+			return
+		}
+		// The client's proof reached the port: it has done its part of the login
+		// and keeps its place from here, while the proof is checked and its
+		// server is opened, however long that takes (prelogin.go). Unless its
+		// place went to a newer connection first: its socket is closed, and its
+		// proof is not checked, so nothing is logged as a wrong password.
+		if !place.loggedIn() {
+			logger.Info("pgshim: "+errLostPlace.Error(), "user", user, "database", database, "remote", c.RemoteAddr())
+			return
+		}
+		bound, refused = cfg.Login(connCtx, user, database, password, func() { _ = c.Close() })
+		if refused == nil && bound != nil && (!password.matched() || bound.Admin) {
+			// The host let the client in without checking its password against
+			// any, or as the admin, whose password SCRAM never checks: a bug of
+			// the host's, and the client is not let in on it.
+			logger.Error("pgshim: the login let a client in without checking its password; refused", "user", user, "remote", c.RemoteAddr())
+			if bound.Close != nil {
+				bound.Close()
+			}
+			bound, refused = nil, &Error{Code: "28P01", Message: fmt.Sprintf("password authentication failed for user %q", user)}
+		}
 	}
 	if refused != nil || bound == nil {
 		if refused == nil {
@@ -453,7 +502,9 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 		}
 	}()
 	defer sess.drain.leave()
-	sendSASLFinal(be, password)
+	if !admin {
+		sendSASLFinal(be, password)
+	}
 	be.Send(&pgproto3.AuthenticationOk{})
 	// The start-up message's settings, as PostgreSQL applies them: after the
 	// login, and a value refused ends the connection with the reason.
