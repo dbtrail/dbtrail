@@ -22,7 +22,7 @@ import (
 func pgAliasOrderSetup(table string) []string {
 	return []string{
 		"CREATE TABLE " + table + " (id int PRIMARY KEY, code char(3), label text)",
-		"INSERT INTO " + table + " VALUES (1, 'B', 'one'), (2, 'a', 'two'), (3, 'ab', 'three')",
+		"INSERT INTO " + table + " VALUES (1, 'B', 'one'), (2, 'a', 'two'), (3, 'ab', 'three'), (4, 'á', 'four'), (5, 'Z', 'five')",
 	}
 }
 
@@ -37,8 +37,8 @@ func TestIntegrationPGRouterAliasOrderNoSource(t *testing.T) {
 	}
 	t.Cleanup(func() { source.Close(context.Background()) })
 	c := pgClient(t, ctx, env.portDSN(), nil)
-	if got := pgRows(t, source, "SELECT code FROM "+table+" ORDER BY code"); got != "a  \nab \nB  " {
-		t.Fatalf("PostgreSQL itself sorts the codes %q, want a, ab, B: the test's premise", got)
+	if got := pgRows(t, source, "SELECT code FROM "+table+" ORDER BY code"); got != "a  \ná  \nab \nB  \nZ  " {
+		t.Fatalf("PostgreSQL itself sorts the codes %q, want a, á, ab, B, Z: the test's premise", got)
 	}
 	// Sorted by the column, by a name given to it, or by its position: the
 	// copy's order of text, refused.
@@ -51,6 +51,14 @@ func TestIntegrationPGRouterAliasOrderNoSource(t *testing.T) {
 		"SELECT id, substr(code, 1, 2) AS x FROM " + table + " ORDER BY x, id",
 		"SELECT id, code FROM " + table + " ORDER BY 2, 1",
 		"SELECT * FROM " + table + " ORDER BY 2, 1",
+		"SELECT id, code AS x FROM " + table + " ORDER BY x DESC NULLS LAST, id",
+		// In parentheses.
+		"SELECT id, code AS x FROM " + table + " ORDER BY (x), id",
+		"SELECT id, code AS x FROM " + table + " ORDER BY ((x)) DESC, id",
+		"SELECT id, code FROM " + table + " ORDER BY (2), 1",
+		"SELECT * FROM " + table + " ORDER BY (2), 1",
+		// Renamed by a WITH's list of column names.
+		"WITH s(i, y) AS (SELECT id, code FROM " + table + ") SELECT i, y FROM s ORDER BY y, i",
 	} {
 		got := pgRows(t, c, stmt)
 		t.Logf("port: %s -> %q; PostgreSQL: %q", stmt, got, pgRows(t, source, stmt))
@@ -76,12 +84,36 @@ func TestIntegrationPGRouterAliasOrderNoSource(t *testing.T) {
 		"SELECT id, code FROM " + table + " ORDER BY 1",
 		"SELECT id AS x, code FROM " + table + " ORDER BY x",
 		"SELECT id, code AS x FROM " + table + " WHERE code = 'a' ORDER BY id",
+		// A * over the table: its first column is id.
+		"SELECT * FROM " + table + " ORDER BY 1",
+		// A value that is not the column's text.
+		"SELECT count(code) AS n, id FROM " + table + " GROUP BY id ORDER BY n, id",
+		"SELECT code IS NULL AS z, id FROM " + table + " ORDER BY z, id",
 	} {
 		want := unpadded(pgRows(t, source, stmt))
 		got := pgRows(t, c, stmt)
 		t.Logf("port: %s -> %q; PostgreSQL, unpadded: %q", stmt, got, want)
 		if got != want {
 			t.Errorf("%s: %q, want PostgreSQL's %q", stmt, got, want)
+		}
+	}
+	// A name of the select list inside an expression of an ORDER BY or a
+	// window: PostgreSQL refuses it, and so does the port, where the copy
+	// would answer.
+	for _, stmt := range []string{
+		"SELECT id, code AS x FROM " + table + ` ORDER BY x COLLATE "C"`,
+		"SELECT id, code AS x FROM " + table + " ORDER BY x || ''",
+		"SELECT id, label AS x FROM " + table + " ORDER BY lower(x)",
+		"SELECT id, label AS x, row_number() OVER (ORDER BY x) AS n FROM " + table,
+	} {
+		want := pgRows(t, source, stmt)
+		got := pgRows(t, c, stmt)
+		t.Logf("port: %s -> %q; PostgreSQL: %q", stmt, got, want)
+		if !strings.HasPrefix(want, "error 42703") {
+			t.Errorf("%s: PostgreSQL answers %q, want 42703: the test's premise", stmt, want)
+		}
+		if !strings.HasPrefix(got, "error 0A000") {
+			t.Errorf("%s: %q, want it refused (0A000)", stmt, got)
 		}
 	}
 }

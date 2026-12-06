@@ -287,6 +287,18 @@ func trimmedUse(toks []rtToken, types map[string][]string, mainOrder bool) strin
 					if alias && depth[k] > 0 {
 						break
 					}
+					// WITH w(y) AS [[NOT] MATERIALIZED] (SELECT c ...): the
+					// WITH's list renames it.
+					o := opens(k) - 1
+					if word(o, "materialized") {
+						o--
+						if word(o, "not") {
+							o--
+						}
+					}
+					if o >= 1 && word(o, "as") && isOpTok(toks, o-1, ")") {
+						return what + ", renamed by a WITH's list of column names and read again under the new name" + trimmedOther
+					}
 					if trimmedSelectList(toks, depth, opens, k) {
 						if n := trimmedRowName(toks, opens(k)); n != "" && trimmedRowRead(toks, n) {
 							return what + ", carried by " + strconv.Quote(n) + ", whose row is read whole: PostgreSQL writes it as a record with the padding, the copy as a struct without it"

@@ -53,10 +53,16 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, code FROM t ORDER BY 2`,
 		`SELECT id, code FROM t ORDER BY 2 DESC, 1`,
 		`SELECT * FROM t ORDER BY 2`,
-		`SELECT * FROM t ORDER BY 1`,
 		`SELECT *, id FROM t ORDER BY 2`,
-		`SELECT x.* FROM t x ORDER BY 1`,
+		`SELECT x.* FROM t x ORDER BY 2`,
+		`SELECT * FROM public.t ORDER BY 2`,
 		`SELECT id, code FROM t ORDER BY 5`,
+		`SELECT id, code FROM t WHERE code = 'a' ORDER BY 2`,
+		// In parentheses, a key sorts as it does without them.
+		`SELECT id, code AS x FROM t ORDER BY (x)`,
+		`SELECT id, code AS x FROM t ORDER BY ((x)) DESC`,
+		`SELECT id, code FROM t ORDER BY (2)`,
+		`SELECT * FROM t ORDER BY (2) NULLS FIRST`,
 		`SELECT substr(code, 1, 2) FROM t ORDER BY substr`,
 		// A * over a subquery that holds the column, or a * of its own.
 		`SELECT * FROM (SELECT id, code FROM t) s ORDER BY 2`,
@@ -84,10 +90,24 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT * FROM (SELECT id, label FROM t) s, t x ORDER BY 2`,
 		// The column cast: refused as a cast, its name the column's.
 		`SELECT code::text FROM t ORDER BY code`,
+		// The column renamed by a WITH's list of column names, sorted under
+		// the new name.
+		`WITH s(y) AS (SELECT code FROM t) SELECT y FROM s ORDER BY y`,
+		`WITH s(y) AS MATERIALIZED (SELECT code FROM t) SELECT y FROM s ORDER BY y`,
+		// A name of the select list inside an expression of an ORDER BY,
+		// which PostgreSQL refuses (42703), on any table.
+		`SELECT id, code AS x FROM t ORDER BY x COLLATE "C"`,
+		`SELECT id, code AS x FROM t ORDER BY x || ''`,
+		`SELECT id, name AS x FROM p ORDER BY lower(x)`,
+		`SELECT id, name AS x, row_number() OVER (ORDER BY x) AS n FROM p`,
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource == "" {
 			t.Errorf("%s: left to the copy", q)
 		}
+	}
+	// A WITH's list renames the column on a connection that can forward too.
+	if _, withSource := trimmedOrderScreens(t, `WITH s(y) AS (SELECT code FROM t) SELECT y FROM s ORDER BY y`); !strings.Contains(withSource, "list of column names") {
+		t.Errorf("a WITH's list, where the main sort is the copy's: %q", withSource)
 	}
 	for _, q := range []string{
 		`SELECT id, code AS x FROM t ORDER BY id`,
@@ -110,6 +130,16 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		// A name of a subquery's column, sorted (Q09's decile).
 		`SELECT decile, count(*) AS n FROM (SELECT id AS decile, code FROM t) s GROUP BY decile ORDER BY decile`,
 		`SELECT * FROM p ORDER BY 2`,
+		// A * over the table: its columns in their order, the second the
+		// char(n).
+		`SELECT * FROM t ORDER BY 1`,
+		`SELECT * FROM t ORDER BY 3`,
+		`SELECT x.* FROM t x ORDER BY 1`,
+		`SELECT * FROM t AS x ORDER BY (1) DESC`,
+		// A value that is not the column's text.
+		`SELECT count(code) AS n, id FROM t GROUP BY id ORDER BY n, id`,
+		`SELECT code IS NULL AS z, id FROM t ORDER BY z, id`,
+		`SELECT count(DISTINCT code) FROM t ORDER BY 1`,
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource != "" {
 			t.Errorf("%s: %q, want it left to the copy", q, noSource)
