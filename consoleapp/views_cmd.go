@@ -165,7 +165,11 @@ func viewsError(err error, s ctlServer, opts viewsOptions) error {
 		return fmt.Errorf("%q has no snapshot and no archived changes yet, so DuckDB views would have nothing to read. Take its first snapshot:  bintrail-console snapshot run %s",
 			s.Name, s.Name)
 	case apiErr.Status == http.StatusNotFound && strings.HasPrefix(msg, console.ViewsNoViewPrefix):
-		if !opts.IncludeEvents {
+		// The change log is the fix only when the snapshot is what is
+		// missing: a snapshot whose tables all sit in schemas DuckDB keeps
+		// for itself is refused with the same start, and there
+		// --include-events can lead to one more refusal.
+		if !opts.IncludeEvents && strings.HasPrefix(msg, console.ViewsNoSnapshotNoViewPrefix) {
 			return fmt.Errorf("DBTrail says: %s\nFrom the terminal, --include-events adds the view over the recorded changes:  bintrail-console views %s --include-events", msg, s.Name)
 		}
 		return fmt.Errorf("DBTrail says: %s", msg)

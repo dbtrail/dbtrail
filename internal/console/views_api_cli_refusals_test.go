@@ -54,8 +54,8 @@ func TestViewsRefusalsTheCLIRecognizes(t *testing.T) {
 		srv := newViewsServer(t, "", false)
 		srv.cm.boot.db = db
 		rec, body := doServersReq(t, srv, "GET", "/api/views.sql", "")
-		if rec.Code != 404 || !strings.HasPrefix(errorOf(t, body), ViewsNoViewPrefix+": ") {
-			t.Errorf("code = %d, body = %s; want 404 starting %q", rec.Code, body, ViewsNoViewPrefix)
+		if rec.Code != 404 || !strings.HasPrefix(errorOf(t, body), ViewsNoSnapshotNoViewPrefix+" ") {
+			t.Errorf("code = %d, body = %s; want 404 starting %q", rec.Code, body, ViewsNoSnapshotNoViewPrefix)
 		}
 	})
 

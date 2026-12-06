@@ -34,6 +34,9 @@ var (
 	// view at all, the change log left out and no snapshot to build state
 	// views from (404).
 	ViewsNoViewPrefix = "this would define no view at all"
+	// ViewsNoSnapshotNoViewPrefix starts the one of those refusals whose
+	// fix is the change log: no snapshot, and the change log left out.
+	ViewsNoSnapshotNoViewPrefix = ViewsNoViewPrefix + ": no baseline snapshot was found"
 	// ViewsNoPortableBaselinePrefix starts the refusal of portable_baseline
 	// on a server with one snapshot location (422).
 	ViewsNoPortableBaselinePrefix = "this server has no S3 snapshot prefix to read from"
@@ -564,7 +567,7 @@ func (s *Server) handleViewsSQL(w http.ResponseWriter, r *http.Request) {
 	}
 	if !in.RendersAnyView() {
 		writeJSONError(w, http.StatusNotFound,
-			ViewsNoViewPrefix+": no baseline snapshot was found to build "+
+			ViewsNoSnapshotNoViewPrefix+" to build "+
 				"state views from, and the change log is not included. Take a snapshot, or "+
 				"tick \"Include the change log\" to get a view over the archived changes")
 		return
