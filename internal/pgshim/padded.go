@@ -100,6 +100,9 @@ func screenTypes(tables []CatalogTable, read func(*CatalogTable) bool) map[strin
 		// The table is in the catalog, by name and by schema.name (paddedExempt).
 		out[listedKey+strings.ToLower(t.Name)] = []string{relType}
 		out[listedKey+strings.ToLower(t.Schema+"."+t.Name)] = []string{relType}
+		// Which of its columns, in order, is a char(n) the view trims: a
+		// position behind its * (trimmed_order.go).
+		trimmedColumnOrder(out, t, read)
 		for _, c := range t.Columns {
 			n := strings.ToLower(c.Name)
 			typ := strings.ToUpper(c.Type)
@@ -799,6 +802,17 @@ func paddedForNoSource(toks []rtToken, types map[string][]string) string {
 		return paddedCastWhy
 	}
 	veto := paddedUseOrdered(toks, types, false)
+	if veto == "" {
+		// A name of the select list inside an expression of an ORDER BY
+		// (lower(x), x COLLATE "C", a window's): PostgreSQL refuses it
+		// (42703) and the copy answers, alone here (aliasInOrderKey).
+		names, _ := aliases(toks)
+		veto = aliasInOrderKey(toks, names)
+		if veto == "" {
+			// Or a whole key of a window's or a call's ORDER BY.
+			veto = aliasInCallOrder(toks, names)
+		}
+	}
 	if padded, _ := paddedAmong(types); veto != "" || !padded {
 		return veto
 	}
