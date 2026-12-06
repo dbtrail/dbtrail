@@ -38,12 +38,12 @@ func TestUnrouted_avg_3515(t *testing.T) {
 	h := NewHandler(nil, nil)
 	h.BindFreeSQL(f)
 	for stmt, want := range map[string]string{
-		"SELECT ROUND(AVG(amount), 2) FROM t":                             "SELECT ROUND(_bintrail_avg_round(amount, 2), 2) FROM t",
-		"SELECT ROUND(AVG(amount)) AS a FROM `t`":                         `SELECT ROUND(_bintrail_avg_round(amount, 0)) AS a FROM "t"`,
-		"SELECT AVG(amount), AVG(DISTINCT k) FROM t":                      "SELECT _bintrail_avg(amount), _bintrail_avg_distinct(k) FROM t",
-		"SELECT ROUND(100 * AVG(amount), 2) FROM t":                       "SELECT ROUND(100 * _bintrail_avg(amount), 2) FROM t",
+		"SELECT ROUND(AVG(amount), 2) FROM t":                                  "SELECT ROUND(_bintrail_avg_round(amount, 2), 2) FROM t",
+		"SELECT ROUND(AVG(amount)) AS a FROM `t`":                              `SELECT ROUND(_bintrail_avg_round(amount, 0)) AS a FROM "t"`,
+		"SELECT AVG(amount), AVG(DISTINCT k) FROM t":                           "SELECT _bintrail_avg(amount), _bintrail_avg_distinct(k) FROM t",
+		"SELECT ROUND(100 * AVG(amount), 2) FROM t":                            "SELECT ROUND(100 * _bintrail_avg(amount), 2) FROM t",
 		"SELECT DATE_FORMAT(d, '%Y-%m') m, ROUND(AVG(a), 2) FROM t GROUP BY m": "SELECT strftime(d, '%Y-%m') m, ROUND(_bintrail_avg_round(a, 2), 2) FROM t GROUP BY m",
-		"SELECT ROUND(AVG(a), 2) FROM t LIMIT 1, 2":                       "SELECT ROUND(_bintrail_avg_round(a, 2), 2) FROM t LIMIT 2 OFFSET 1",
+		"SELECT ROUND(AVG(a), 2) FROM t LIMIT 1, 2":                            "SELECT ROUND(_bintrail_avg_round(a, 2), 2) FROM t LIMIT 2 OFFSET 1",
 		// An AVG the rewrite cannot write as the macro: every AVG as written,
 		// the rest still rewritten.
 		"SELECT AVG/**/(a), DATE_FORMAT(d, '%Y') FROM t": "SELECT AVG/**/(a), strftime(d, '%Y') FROM t",
