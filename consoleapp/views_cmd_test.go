@@ -140,6 +140,7 @@ func TestViewsCommandWritesStandardOutputUntouched(t *testing.T) {
 	if err != nil || cmd.Name() != "views" {
 		t.Fatalf("no views command in the tree: %v", err)
 	}
+	cmd.SetContext(context.Background())
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
