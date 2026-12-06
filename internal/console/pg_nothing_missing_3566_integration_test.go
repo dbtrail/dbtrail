@@ -102,6 +102,7 @@ func TestIntegrationPGNothingMissingKeeps_3566(t *testing.T) {
 		}, want: "lost events"},
 		{name: "no capture state", apply: func() func() {
 			testutil.MustExec(r.t, r.db, "DELETE FROM stream_state")
+			r.forgetSample()
 			return restamp
 		}, want: "not known to be caught up"},
 	}
