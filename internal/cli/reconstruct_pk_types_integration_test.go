@@ -182,18 +182,9 @@ func TestRunReconstruct_fullTableRoundTrip_datetimePK(t *testing.T) {
 		testutil.MustExec(t, db, "DROP DATABASE IF EXISTS `pkdatetime`")
 	})
 
-	schemaSQL, err := os.ReadFile(filepath.Join(outputDir, "pkdatetime.events-schema.sql"))
-	if err != nil {
-		t.Fatalf("read schema file: %v", err)
-	}
-	testutil.MustExec(t, db, "USE `pkdatetime`")
-	testutil.MustExec(t, db, string(schemaSQL))
-
-	chunkSQL, err := os.ReadFile(filepath.Join(outputDir, "pkdatetime.events.00000.sql"))
-	if err != nil {
-		t.Fatalf("read chunk file: %v", err)
-	}
-	testutil.MustExec(t, db, string(chunkSQL))
+	loadDumpFiles(t, db, "pkdatetime",
+		filepath.Join(outputDir, "pkdatetime.events-schema.sql"),
+		filepath.Join(outputDir, "pkdatetime.events.00000.sql"))
 
 	rows, err := db.Query("SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s'), payload FROM `pkdatetime`.`events` ORDER BY created_at")
 	if err != nil {
@@ -370,18 +361,9 @@ func TestRunReconstruct_fullTableRoundTrip_varcharPK(t *testing.T) {
 		testutil.MustExec(t, db, "DROP DATABASE IF EXISTS `pkvarchar`")
 	})
 
-	schemaSQL, err := os.ReadFile(filepath.Join(outputDir, "pkvarchar.tenants-schema.sql"))
-	if err != nil {
-		t.Fatalf("read schema file: %v", err)
-	}
-	testutil.MustExec(t, db, "USE `pkvarchar`")
-	testutil.MustExec(t, db, string(schemaSQL))
-
-	chunkSQL, err := os.ReadFile(filepath.Join(outputDir, "pkvarchar.tenants.00000.sql"))
-	if err != nil {
-		t.Fatalf("read chunk file: %v", err)
-	}
-	testutil.MustExec(t, db, string(chunkSQL))
+	loadDumpFiles(t, db, "pkvarchar",
+		filepath.Join(outputDir, "pkvarchar.tenants-schema.sql"),
+		filepath.Join(outputDir, "pkvarchar.tenants.00000.sql"))
 
 	rows, err := db.Query("SELECT slug, name FROM `pkvarchar`.`tenants` ORDER BY slug")
 	if err != nil {
@@ -588,18 +570,9 @@ func TestRunReconstruct_fullTableRoundTrip_decimalPK(t *testing.T) {
 		testutil.MustExec(t, db, "DROP DATABASE IF EXISTS `pkdecimal`")
 	})
 
-	schemaSQL, err := os.ReadFile(filepath.Join(outputDir, "pkdecimal.prices-schema.sql"))
-	if err != nil {
-		t.Fatalf("read schema file: %v", err)
-	}
-	testutil.MustExec(t, db, "USE `pkdecimal`")
-	testutil.MustExec(t, db, string(schemaSQL))
-
-	chunkSQL, err := os.ReadFile(filepath.Join(outputDir, "pkdecimal.prices.00000.sql"))
-	if err != nil {
-		t.Fatalf("read chunk file: %v", err)
-	}
-	testutil.MustExec(t, db, string(chunkSQL))
+	loadDumpFiles(t, db, "pkdecimal",
+		filepath.Join(outputDir, "pkdecimal.prices-schema.sql"),
+		filepath.Join(outputDir, "pkdecimal.prices.00000.sql"))
 
 	rows, err := db.Query("SELECT CAST(amount AS CHAR), label FROM `pkdecimal`.`prices` ORDER BY amount")
 	if err != nil {
@@ -968,18 +941,9 @@ func TestRunReconstruct_fullTableRoundTrip_datetime6PK(t *testing.T) {
 		testutil.MustExec(t, db, "DROP DATABASE IF EXISTS `pkdt6`")
 	})
 
-	schemaSQL, err := os.ReadFile(filepath.Join(outputDir, "pkdt6.events-schema.sql"))
-	if err != nil {
-		t.Fatalf("read schema file: %v", err)
-	}
-	testutil.MustExec(t, db, "USE `pkdt6`")
-	testutil.MustExec(t, db, string(schemaSQL))
-
-	chunkSQL, err := os.ReadFile(filepath.Join(outputDir, "pkdt6.events.00000.sql"))
-	if err != nil {
-		t.Fatalf("read chunk file: %v", err)
-	}
-	testutil.MustExec(t, db, string(chunkSQL))
+	loadDumpFiles(t, db, "pkdt6",
+		filepath.Join(outputDir, "pkdt6.events-schema.sql"),
+		filepath.Join(outputDir, "pkdt6.events.00000.sql"))
 
 	rows, err := db.Query("SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f'), payload FROM `pkdt6`.`events` ORDER BY created_at")
 	if err != nil {

@@ -303,6 +303,13 @@ func readStartedAtMarker(inputDir string) (t time.Time, ok bool) {
 func ParseMetadata(inputDir string) (DumpMetadata, error) {
 	path := filepath.Join(inputDir, "metadata")
 	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		// A reconstruct folder myloader must refuse keeps its metadata under
+		// this other name (#3545); read it when there is no metadata file.
+		if held, herr := os.Open(filepath.Join(inputDir, HeldBackMetadataFile)); herr == nil {
+			f, err = held, nil
+		}
+	}
 	if err != nil {
 		return DumpMetadata{}, fmt.Errorf("open metadata file: %w", err)
 	}

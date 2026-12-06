@@ -140,18 +140,9 @@ func TestRunReconstruct_fullTable_blobTextEpochDrift(t *testing.T) {
 		testutil.MustExec(t, db, "DROP DATABASE IF EXISTS `testdb`")
 	})
 
-	schemaSQL, err := os.ReadFile(filepath.Join(outputDir, "testdb.orders-schema.sql"))
-	if err != nil {
-		t.Fatalf("read schema file: %v", err)
-	}
-	testutil.MustExec(t, db, "USE `testdb`")
-	testutil.MustExec(t, db, string(schemaSQL))
-
-	chunkSQL, err := os.ReadFile(filepath.Join(outputDir, "testdb.orders.00000.sql"))
-	if err != nil {
-		t.Fatalf("read chunk file: %v", err)
-	}
-	testutil.MustExec(t, db, string(chunkSQL))
+	loadDumpFiles(t, db, "testdb",
+		filepath.Join(outputDir, "testdb.orders-schema.sql"),
+		filepath.Join(outputDir, "testdb.orders.00000.sql"))
 
 	rows, err := db.Query("SELECT id, body FROM `testdb`.`orders` ORDER BY id")
 	if err != nil {
