@@ -16,27 +16,118 @@ It starts two pods:
 
 DBTrail checks these and creates nothing in your database but its
 replication slot. Run them once, as a superuser, in the database to record
-(`shop` here, with its tables in `public`):
+(`shop` here, with its tables in `public`).
 
-```sql
-ALTER SYSTEM SET wal_level = 'logical';   -- then restart PostgreSQL
-CREATE ROLE dbtrail WITH LOGIN REPLICATION PASSWORD <choose a password>;
-GRANT CONNECT ON DATABASE shop TO dbtrail;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO dbtrail;
-ALTER TABLE public.orders REPLICA IDENTITY FULL;   -- every table to record
-CREATE PUBLICATION bintrail_pub FOR TABLE public.orders;
+If PostgreSQL runs in a pod of the cluster, open `psql` in that pod (the
+namespace, pod and user are yours):
+
+```bash
+kubectl -n <its namespace> exec -it <its pod> -- psql -U postgres -d shop
 ```
 
-Put a password of your own in quotes where it says `<choose a password>`.
+If it runs outside the cluster, open `psql` from a pod, which reaches it the
+way DBTrail will:
+
+```bash
+kubectl -n dbtrail run psql-setup --rm -it --image=postgres:17 -- psql "host=<host> dbname=shop user=postgres"
+```
+
+Then, in `psql`:
+
+```sql
+SHOW wal_level;   -- must say logical (see below)
+CREATE ROLE dbtrail WITH LOGIN REPLICATION;
+\password dbtrail
+GRANT CONNECT ON DATABASE shop TO dbtrail;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO dbtrail;
+ALTER TABLE public.orders REPLICA IDENTITY FULL;
+ALTER TABLE public.customers REPLICA IDENTITY FULL;
+CREATE PUBLICATION bintrail_pub FOR TABLE public.orders, public.customers;
+```
+
+`\password` asks for the new password twice and does not show it. Name each
+table to record twice: once with `REPLICA IDENTITY FULL`, once in the
+publication. The `GRANT SELECT` covers the tables that exist now. A table
+made later needs its own `GRANT`, its `REPLICA IDENTITY FULL`, and
+`ALTER PUBLICATION bintrail_pub ADD TABLE <table>;`.
+
+**If `wal_level` is not `logical`**, PostgreSQL must change it and restart.
+In a pod, a restart keeps the data only when the data directory is on a
+persistent volume. A pod with its data on an `emptyDir`, or on no volume,
+loses it all when it restarts. Check that first. Then either:
+
+- run `ALTER SYSTEM SET wal_level = 'logical';` and restart the pod
+  (`kubectl -n <its namespace> rollout restart statefulset/<its name>`), or
+- add `-c wal_level=logical` to the container's arguments, which restarts it.
+
+If an operator manages PostgreSQL, set `wal_level` to `logical` in the
+PostgreSQL parameters it reads, and let it restart the pods.
+
 DBTrail connects from a pod, so `pg_hba.conf` must let `dbtrail` in from the
-pod network of your cluster (`10.42.0.0/16` on k3s; ask your cluster for its
-own). Every step, and managed PostgreSQL:
+pod network of your cluster (`10.42.0.0/16` on k3s; on EKS the VPC range,
+`192.168.0.0/16` for a cluster made by eksctl; ask your cluster for its
+own). The official `postgres` image lets every address in with a password,
+so it needs no change. Every step, and managed PostgreSQL:
 [docs/postgres.md](../../../docs/postgres.md#postgresql-side-setup).
 
 ## Install
 
-You need `kubectl`, Helm 3 or 4, and a default StorageClass. The two pods ask
-for 15.2 GB of memory in all, the 16 GB machine that is DBTrail's smallest.
+You need `kubectl`, Helm 3 or 4, and a default StorageClass. A new EKS
+cluster has none: its `gp2` class is not the default. Add the EBS CSI driver
+add-on, with its IAM permissions, then make a `gp3` class the default:
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+  annotations: {storageclass.kubernetes.io/is-default-class: "true"}
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters: {type: gp3, encrypted: "true"}
+YAML
+```
+
+Or name a class of your own in `state.storageClass` and
+`historyStore.storageClass`. Without one, both volumes stay `Pending` with
+"no storage class is set".
+
+The two pods ask for 15.2 GB of memory in all, the 16 GB machine that is
+DBTrail's smallest. Every value you set goes in one file, `my-values.yaml`;
+an empty file is fine. To try DBTrail on a small database, these smaller
+numbers ran on EKS, both pods on one node of 8 GB:
+
+```yaml
+# my-values.yaml
+console:
+  resources:
+    requests: {cpu: 500m, memory: 2000M}
+    limits: {memory: 2000M}
+router:
+  resources:
+    requests: {cpu: 100m, memory: 1200M}
+    limits: {memory: 1200M}
+state: {size: 10Gi}
+historyStore:
+  bufferPool: 400M
+  resources:
+    requests: {cpu: 250m, memory: 1600M}
+    limits: {memory: 1600M}
+  size: 10Gi
+```
+
+They run stable: no pod restarted or ran out of memory. But with this
+memory, some heavy reports are answered by your PostgreSQL, not by the
+copy. The port starts a heavy report only when it has memory for it; with
+none free it waits 5 seconds, then sends the report to your PostgreSQL.
+`SHOW dbtrail.router_status` then says `copy_no_memory`, and at start the
+port's log says how much it would need ("need 15.0 GiB, available 1.1
+GiB"). In the test, with 4 heavy reports at a time on 5 million rows, 18 of
+500 went to the source. Give the port more memory to keep them on the copy.
+
+Then install the newest release:
 
 ```bash
 tag=$(curl -fsSL https://api.github.com/repos/dbtrail/dbtrail/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
@@ -55,8 +146,13 @@ kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop
 ```
 
 Answer yes when it asks whether the port may forward as `dbtrail`: without
-it, the PostgreSQL port does not serve `shop`. To say yes later:
-`kubectl -n dbtrail exec dbtrail-0 -- dbtrail server forward-user shop --capture-account`.
+it, the PostgreSQL port does not serve `shop`. With no terminal (no `-it`,
+or `--password-stdin` in a script) nobody is asked, and the answer is no.
+To say yes then, or later:
+
+```bash
+kubectl -n dbtrail exec dbtrail-0 -- dbtrail server forward-user shop --capture-account
+```
 
 ## Use it
 
@@ -113,6 +209,20 @@ kubectl -n dbtrail delete pvc dbtrail-state dbtrail-history
 kubectl -n dbtrail delete secret dbtrail
 ```
 
+Uninstalling also leaves DBTrail's replication slot on your PostgreSQL. Its
+name is `bintrail_` and the database's name (`bintrail_shop` here).
+PostgreSQL keeps WAL for a slot until the slot is dropped, so a forgotten
+slot can fill the source's disk. Once DBTrail is gone for good, drop it,
+connected to that database:
+
+```sql
+SELECT pg_drop_replication_slot('bintrail_shop');
+```
+
+`SELECT slot_name, active FROM pg_replication_slots;` lists the slots. An
+install that takes the history back needs the slot, so drop it only with
+the history.
+
 ## What was tested
 
 k3s 1.37.3 on one ARM64 node (32 GB, `local-path` volumes), Helm 3.22.1,
@@ -122,3 +232,9 @@ rows, and a client that inserted rows the whole time while the capture pod
 was deleted, and the chart uninstalled and installed again: 2,704 rows it was
 told were saved, 2,704 in the history, none twice. A `count(*)` on port 5433
 was answered by the copy with the source's number.
+
+EKS 1.37 on three nodes of 8 GB, DBTrail 0.168.0 with the smaller numbers
+above, and PostgreSQL 17 in the cluster with 5 million orders: the steps of
+this page, an application writing the whole time, and 4 heavy reports at a
+time on port 5433. No pod restarted or ran out of memory, and 18 of 500
+reports went to the source for lack of memory, as said above.
