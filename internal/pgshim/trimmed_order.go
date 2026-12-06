@@ -182,13 +182,11 @@ func (r *trimmedOrder) textOf(v []rtToken) string {
 	return ""
 }
 
-// implicitName is the name PostgreSQL gives an item of no name of its own:
-// a column's, or a call's ("" for any other value).
+// implicitName is the name PostgreSQL gives a call of no name of its own
+// (substr(code, 1, 2) is substr), "" for any other value. A column's is the
+// column's own name, which trimmedUse reads.
 func implicitName(v []rtToken) string {
-	switch {
-	case len(v) >= 1 && (v[len(v)-1].kind == rtWord || v[len(v)-1].kind == rtQuoted) && (len(v) == 1 || isOpTok(v, len(v)-2, ".")):
-		return v[len(v)-1].text
-	case len(v) >= 3 && v[0].kind == rtWord && isOpTok(v, 1, "(") && closingParen(v, 1) == len(v)-1:
+	if len(v) >= 3 && v[0].kind == rtWord && isOpTok(v, 1, "(") && closingParen(v, 1) == len(v)-1 {
 		return v[0].text
 	}
 	return ""
@@ -211,7 +209,7 @@ func (r *trimmedOrder) star(it trimmedItem, v []rtToken) (int, bool) {
 // starColumns is, for a * over one table of the catalog and nothing else in
 // the FROM clause, whether each column it brings is a trimmed char(n); ok
 // false when that is not known.
-func (r *trimmedOrder) starColumns(v []rtToken) (cols []bool, ok bool) {
+func (r *trimmedOrder) starColumns() (cols []bool, ok bool) {
 	toks := r.toks
 	if r.from < 0 {
 		return nil, false
@@ -228,20 +226,17 @@ func (r *trimmedOrder) starColumns(v []rtToken) (cols []bool, ok bool) {
 		table = toks[j+2].text
 		j += 2
 	}
-	name := table
+	// The table, with or without a name given to it; nothing else: a join
+	// adds columns, and USING or NATURAL puts its own first.
 	k := j + 1
 	if k < len(toks) && toks[k].kind == rtWord && toks[k].text == "as" {
 		k++
 	}
 	if k < len(toks) && toks[k].kind == rtWord && !aliasStop[toks[k].text] && !fromClauseEnd[toks[k].text] {
-		name = toks[k].text
 		k++
 	}
 	if k < len(toks) && !isOpTok(toks, k, ";") && !(toks[k].kind == rtWord && (fromClauseEnd[toks[k].text] ||
 		toks[k].text == "union" || toks[k].text == "intersect" || toks[k].text == "except")) {
-		return nil, false
-	}
-	if len(v) == 3 && strings.ToLower(v[0].text) != name {
 		return nil, false
 	}
 	marks := r.types[trimmedColsKey+strings.ToLower(table)]
@@ -303,7 +298,7 @@ func (r *trimmedOrder) position(text string) string {
 			slots = append(slots, r.textOf(v))
 			continue
 		}
-		if cols, ok := r.starColumns(v); ok {
+		if cols, ok := r.starColumns(); ok {
 			for _, trimmed := range cols {
 				col := ""
 				if trimmed {

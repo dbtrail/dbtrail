@@ -63,6 +63,11 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, code AS x FROM t ORDER BY ((x)) DESC`,
 		`SELECT id, code FROM t ORDER BY (2)`,
 		`SELECT * FROM t ORDER BY (2) NULLS FIRST`,
+		// The column first, after DISTINCT or DISTINCT ON (...).
+		`SELECT DISTINCT code AS x, id FROM t ORDER BY x`,
+		`SELECT DISTINCT ON (id) code AS x, id FROM t ORDER BY id, x`,
+		// USING puts its column first: the third is t.code.
+		`SELECT * FROM t JOIN t u USING (label) ORDER BY 3`,
 		`SELECT substr(code, 1, 2) FROM t ORDER BY substr`,
 		// A * over a subquery that holds the column, or a * of its own.
 		`SELECT * FROM (SELECT id, code FROM t) s ORDER BY 2`,
@@ -102,6 +107,7 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		`SELECT id, name AS x, row_number() OVER (ORDER BY x) AS n FROM p`,
 		`SELECT id, name AS x, row_number() OVER (PARTITION BY id ORDER BY id, x DESC) AS n FROM p`,
 		`SELECT name AS x, string_agg(name, ',' ORDER BY x) AS l FROM p GROUP BY name`,
+		`SELECT name AS x, row_number() OVER (ORDER BY x ROWS UNBOUNDED PRECEDING) AS n FROM p`,
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource == "" {
 			t.Errorf("%s: left to the copy", q)
@@ -151,6 +157,30 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource != "" {
 			t.Errorf("%s: %q, want it left to the copy", q, noSource)
 		}
+	}
+}
+
+// A table name two schemas share: which one a * of it reads is not known by
+// the name alone, so neither is the order of its columns; written with its
+// schema, it is.
+func TestTrimmedOrder_aNameTwoSchemasShare(t *testing.T) {
+	tables := append(trimmedOrderCatalog(), CatalogTable{Schema: "other", Name: "t", Columns: []CatalogColumn{
+		{Name: "label", Type: "VARCHAR", SourceType: oidText, SourceTypeMod: -1},
+		{Name: "id", Type: "INTEGER", SourceType: oidInt4, SourceTypeMod: -1},
+	}})
+	screen := func(q string) string {
+		text := RewriteForCopy(q)
+		toks, why := lexSQL(text)
+		if why != "" {
+			t.Fatalf("%s: %s", q, why)
+		}
+		return paddedForNoSource(toks, screenTypes(tables, tablesRead(text, tables)))
+	}
+	if veto := screen(`SELECT * FROM t ORDER BY 2`); !strings.Contains(veto, "order of text") {
+		t.Errorf("a * of a name two schemas share, by position: %q, want it refused", veto)
+	}
+	if veto := screen(`SELECT * FROM public.t ORDER BY 1`); veto != "" {
+		t.Errorf("a * of public.t, by its first column: %q, want it left to the copy", veto)
 	}
 }
 
