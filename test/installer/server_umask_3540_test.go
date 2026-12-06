@@ -17,21 +17,21 @@ import (
 
 // hsModes are the modes a run must leave, whatever its umask.
 var hsModes = map[string]os.FileMode{
-	"opt/dbtrail-history":                     0o755,
-	"opt/dbtrail-history/8.4.9":               0o755,
-	"opt/dbtrail-history/8.4.9/bin":           0o755,
-	"opt/dbtrail-history/8.4.9/bin/mysqld":    0o755,
-	"opt/dbtrail-history/8.4.9/lib/compat":    0o755,
-	"etc/dbtrail-history":                     0o755,
-	"etc/dbtrail-history/my.cnf":              0o644,
-	"etc/dbtrail-history/state":               0o644,
-	"etc/systemd/system/dbtrail-history.service": 0o644,
+	"opt/dbtrail-history":                                              0o755,
+	"opt/dbtrail-history/8.4.9":                                        0o755,
+	"opt/dbtrail-history/8.4.9/bin":                                    0o755,
+	"opt/dbtrail-history/8.4.9/bin/mysqld":                             0o755,
+	"opt/dbtrail-history/8.4.9/lib/compat":                             0o755,
+	"etc/dbtrail-history":                                              0o755,
+	"etc/dbtrail-history/my.cnf":                                       0o644,
+	"etc/dbtrail-history/state":                                        0o644,
+	"etc/systemd/system/dbtrail-history.service":                       0o644,
 	"etc/systemd/system/bintrail-console.service.d/history-store.conf": 0o644,
 	// Secrets: root only.
-	"etc/dbtrail-history/client.cnf":   0o600,
+	"etc/dbtrail-history/client.cnf":    0o600,
 	"etc/bintrail/bintrail-console.env": 0o600,
-	"var/log/dbtrail-install.log":      0o600,
-	"var/lib/dbtrail-history":          0o750,
+	"var/log/dbtrail-install.log":       0o600,
+	"var/lib/dbtrail-history":           0o750,
 }
 
 func checkModes(t *testing.T, r serverRun) {
