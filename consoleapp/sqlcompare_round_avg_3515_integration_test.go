@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,12 +130,26 @@ func roundAvgDecimal(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		rows = append(rows, []string{fmt.Sprint(200000 + i), "live", fmt.Sprintf("2025-%02d-%02d 12:00:00", 6+i%3, 1+i%28), countries[i%4],
 			fmt.Sprint(i % 37), status, amount, fmt.Sprint(i % 11), fmt.Sprintf("%d.%d", i%13, i%7)})
 	}
+	// d5 and d14: 5 and 14 decimals, where MySQL works the quotient out to
+	// exactly the decimals AVG prints (9 and 18) and cuts it there.
+	for i, r := range rows {
+		id, _ := strconv.Atoi(r[0])
+		sign := ""
+		if id%5 == 0 {
+			sign = "-"
+		}
+		d5, d14 := fmt.Sprintf("%s%d.%05d", sign, (id*7919)%997, (id*104729)%100000), fmt.Sprintf("%s0.%014d", sign, (id*15485863)%100000000000000)
+		if r[6] == n {
+			d5, d14 = n, n
+		}
+		rows[i] = append(r, d5, d14)
+	}
 	tables := createAndSnapshot(t, openRaw(t, withZone(sourceDSN, "+00:00")), []struct {
 		create string
 		rows   [][]string
 	}{{
 		create: "CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, side VARCHAR(8), created_at DATETIME, country VARCHAR(2), customer_id INT, status VARCHAR(16), " +
-			"amount DECIMAL(10,2), qty INT, price DOUBLE)",
+			"amount DECIMAL(10,2), qty INT, price DOUBLE, d5 DECIMAL(12,5), d14 DECIMAL(20,14))",
 		rows: rows,
 	}})
 	ports := newRoundAvgPorts(t, srcName, sourceDSN, tables)
@@ -158,6 +173,10 @@ ORDER BY month, country`
 		// copyFails: the copy alone answers it with an error (MySQL's
 		// function is not the copy's).
 		copyFails bool
+		// aloneDiffers: where the copy answers alone, its answer is known to
+		// differ from MySQL's, and why: it is logged beside MySQL's, and must
+		// not be an error.
+		aloneDiffers string
 	}{
 		{stmt: issue, why: "the issue's statement"},
 		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount), 2) AS revenue, ROUND(AVG(amount), 2) AS avg_order FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "ROUND(AVG, 2)"},
@@ -167,11 +186,16 @@ ORDER BY month, country`
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(DISTINCT amount), 2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "DISTINCT"},
 		{stmt: "SELECT MIN(side), country, ROUND((AVG(amount)), 2) AS a FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "in parentheses"},
 		{stmt: "SELECT MIN(side), country, TRUNCATE(AVG(amount), 2), TRUNCATE(AVG(amount), 0) FROM orders GROUP BY country ORDER BY country", why: "TRUNCATE", copyFails: true},
-		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount) / COUNT(*), 2), ROUND(SUM(amount) / COUNT(amount), 2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "a SUM over a COUNT"},
+		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount) / COUNT(*), 2), ROUND(SUM(amount) / COUNT(amount), 2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "a SUM over a COUNT",
+			aloneDiffers: "the copy alone divides as its own /, a DOUBLE"},
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(qty), 2), ROUND(AVG(qty)) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "whole numbers"},
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(price), 2) FROM orders GROUP BY country ORDER BY country", why: "a DOUBLE: a DOUBLE on MySQL too"},
 		{stmt: "SELECT MIN(side), ROUND(AVG(amount), 2) FROM orders WHERE country = 'NU'", routed: "copy", why: "NULLs only"},
 		{stmt: "SELECT MIN(side), ROUND(AVG(amount), 2) FROM orders WHERE id < 0", why: "no row"},
+		{stmt: "SELECT MIN(side), country, AVG(d5), ROUND(AVG(d5), 4), ROUND(AVG(d5), 8), ROUND(AVG(d5), 9), ROUND(AVG(d5), 10), ROUND(AVG(d5)) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "5 decimals: the quotient cut at 9"},
+		{stmt: "SELECT MIN(side), country, AVG(d14), ROUND(AVG(d14), 14), ROUND(AVG(d14), 17), ROUND(AVG(d14), 18), ROUND(AVG(d14), -1) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "14 decimals: the quotient cut at 18"},
+		{stmt: "SELECT id, country, AVG(amount) OVER (PARTITION BY country) AS w FROM orders WHERE id < 10 ORDER BY id", why: "a window",
+			aloneDiffers: "the copy alone averages a window as its own avg, a DOUBLE"},
 
 		{stmt: strings.Replace(issue, "WHERE status", "WHERE id > ? AND status", 1), args: []any{0}, why: "prepared, the issue's statement"},
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 2), ROUND(AVG(amount)), ROUND(AVG(amount), 8) FROM orders WHERE id > ? GROUP BY country ORDER BY country", args: []any{0}, why: "prepared"},
@@ -225,6 +249,12 @@ ORDER BY month, country`
 			got := scaledAnswer(a.db, stmt, c.args...)
 			t.Logf("%-22s %-60.1500s", a.name, got)
 			switch {
+			case c.aloneDiffers != "":
+				if strings.HasPrefix(got, "ERROR ") {
+					t.Errorf("%s %q (%s): got %s, want an answer", a.name, stmt, c.why, got)
+				} else {
+					t.Logf("%s %q (%s): %s; the same as MySQL's: %v", a.name, stmt, c.why, c.aloneDiffers, same(got) == want)
+				}
 			case c.copyFails:
 				if !strings.HasPrefix(got, "ERROR ") {
 					t.Errorf("%s %q (%s): got %s, want the copy's error", a.name, stmt, c.why, got)
@@ -234,6 +264,20 @@ ORDER BY month, country`
 			case same(got) != want:
 				t.Errorf("%s %q (%s):\n  got  %s\n  want %s, the source's own answer", a.name, stmt, c.why, got, want)
 			}
+		}
+	}
+
+	// The copy's own SQL, which only a connection the copy answers alone
+	// takes: an AVG with a FILTER is answered, as before.
+	for _, a := range alone {
+		stmt := "SELECT country, avg(amount) FILTER (WHERE qty > 1) AS f FROM orders GROUP BY country ORDER BY country"
+		if a.hint {
+			stmt = strings.Replace(stmt, "SELECT ", "SELECT /*+ DBTRAIL_COPY */ ", 1)
+		}
+		got := scaledAnswer(a.db, stmt)
+		t.Logf("%-22s %-60.1500s %s", a.name, got, stmt)
+		if strings.HasPrefix(got, "ERROR ") {
+			t.Errorf("%s %q: got %s, want the copy's answer", a.name, stmt, got)
 		}
 	}
 }
