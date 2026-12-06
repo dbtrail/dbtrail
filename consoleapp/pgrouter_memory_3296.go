@@ -206,7 +206,7 @@ func pgReadIndexPool(ctx context.Context, dsn string) pgIndexPool {
 	}
 	db, err := config.Open(dsn)
 	if err != nil {
-		slog.Debug("PostgreSQL router: the index MySQL's buffer pool could not be read", "addr", addr, "error", err)
+		slog.Debug("PostgreSQL router: the history store's buffer pool could not be read", "addr", addr, "error", err)
 		return unread
 	}
 	defer db.Close()
@@ -214,7 +214,7 @@ func pgReadIndexPool(ctx context.Context, dsn string) pgIndexPool {
 	var pool uint64
 	var host string
 	if err := db.QueryRowContext(ctx, "SELECT @@innodb_buffer_pool_size, @@hostname").Scan(&pool, &host); err != nil {
-		slog.Debug("PostgreSQL router: the index MySQL's buffer pool could not be read", "addr", addr, "error", err)
+		slog.Debug("PostgreSQL router: the history store's buffer pool could not be read", "addr", addr, "error", err)
 		return unread
 	}
 	if kind == "bundled" {
@@ -358,7 +358,7 @@ func pgMemoryVerdict(p pgMemoryPlan) pgMemoryDoc {
 		d.Advice = pgMemoryAdvice(d, p.Workers)
 	case d.IndexPoolUnread:
 		d.Verdict = "unknown"
-		d.Why = "the buffer pool of an index MySQL that may run on this machine could not be read, and without it the rest fits"
+		d.Why = "the buffer pool of a history store that may run on this machine could not be read, and without it the rest fits"
 	default:
 		d.Verdict = "fits"
 	}
@@ -377,7 +377,7 @@ func pgMemoryAdvice(d pgMemoryDoc, workers int) string {
 	// holds it beside the index pool, or the next start says to lower it.
 	more := "give the machine more memory"
 	if room := d.MachineBytes - min(d.MachineBytes, d.IndexPoolBytes); d.NeedBytes <= room {
-		more = fmt.Sprintf("raise PG_ROUTER_MEMORY to at least %s (at most %s fits this machine beside the index MySQL)", pgGiB(d.NeedBytes), pgGiB(room))
+		more = fmt.Sprintf("raise PG_ROUTER_MEMORY to at least %s (at most %s fits this machine beside the history store)", pgGiB(d.NeedBytes), pgGiB(room))
 	}
 	if d.ComparedWith == "machine" {
 		others += d.IndexPoolBytes
@@ -388,7 +388,7 @@ func pgMemoryAdvice(d pgMemoryDoc, workers int) string {
 	}
 	if others >= d.AvailableBytes {
 		if d.ComparedWith == "machine" {
-			return fmt.Sprintf("the tails, the results held for clients and the index MySQL's buffer pool take %s of the machine's %s alone; give the machine more memory, or lower the index MySQL's buffer pool",
+			return fmt.Sprintf("the tails, the results held for clients and the history store's buffer pool take %s of the machine's %s alone; give the machine more memory, or lower the history store's buffer pool",
 				pgGiB(others), pgGiB(d.AvailableBytes))
 		}
 		return fmt.Sprintf("the tails and the results held for clients take %s of its %s ceiling alone; %s, or bound the tails lower (BINTRAIL_SQL_TAIL_MAX_BYTES in this service's environment)",
@@ -493,7 +493,7 @@ func pgMemoryLines(d pgMemoryDoc) string {
 		if d.OwnCeilingBytes > 0 {
 			ceiling = fmt.Sprintf(" (it fits its own %s ceiling, which does not keep the machine from running out)", pgGiB(d.OwnCeilingBytes))
 		}
-		who := "it and the index MySQL on this machine"
+		who := "it and the history store on this machine"
 		if d.IndexPoolBytes == 0 {
 			who = "it"
 		}
@@ -506,7 +506,7 @@ func pgMemoryLines(d pgMemoryDoc) string {
 		fmt.Fprintf(&b, "PostgreSQL router: whether that fits is not said: %s. It is read again every minute (/status).\n", d.Why)
 	case "over":
 		if d.ComparedWith == "machine" {
-			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than this machine has. Under heavy reports the machine can swap and the kernel can stop processes for memory, the index MySQL, which capture writes to, among them. Advice: %s.\n",
+			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than this machine has. Under heavy reports the machine can swap and the kernel can stop processes for memory, the history store, which capture writes to, among them. Advice: %s.\n",
 				pgGiB(d.NeedBytes-d.AvailableBytes), d.Advice)
 		} else {
 			fmt.Fprintf(&b, "WARNING: PostgreSQL router: that is %s more than its ceiling. Under heavy reports its own statements can be stopped for memory. Advice: %s.\n",
@@ -519,13 +519,13 @@ func pgMemoryLines(d pgMemoryDoc) string {
 func pgPoolPart(d pgMemoryDoc) string {
 	switch {
 	case d.IndexPool == "none":
-		return "no index MySQL yet (no PostgreSQL server)"
+		return "no history store yet (no PostgreSQL server)"
 	case d.IndexPoolBytes == 0 && !d.IndexPoolUnread:
-		return "no index MySQL on this machine"
+		return "no history store on this machine"
 	case d.IndexPoolBytes == 0:
-		return "the buffer pool of the index MySQL, which could not be read and is not counted"
+		return "the buffer pool of the history store, which could not be read and is not counted"
 	}
-	s := fmt.Sprintf("the %s buffer pool of the index MySQL on this machine", pgGiB(d.IndexPoolBytes))
+	s := fmt.Sprintf("the %s buffer pool of the history store on this machine", pgGiB(d.IndexPoolBytes))
 	if d.IndexPoolUnread {
 		s += " (another one could not be read and is not counted)"
 	}
@@ -623,6 +623,6 @@ func logPGMemory(d *pgMemoryDoc) {
 	if d == nil || d.Verdict != "over" {
 		return
 	}
-	slog.Warn("PostgreSQL router: its statements, tails and the index MySQL may need more memory than there is",
+	slog.Warn("PostgreSQL router: its statements, tails and the history store may need more memory than there is",
 		"need", pgGiB(d.NeedBytes), "available", pgGiB(d.AvailableBytes), "compared_with", d.ComparedWith, "advice", d.Advice)
 }

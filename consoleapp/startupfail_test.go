@@ -49,7 +49,7 @@ var errCfg = configError{"--index-dsn must include a database name, e.g. " + ind
 // that died before its console listened, on a failure a restart cannot fix.
 func TestStartupFailureDecision(t *testing.T) {
 	denied := fmt.Errorf("init: %w", &mysql.MySQLError{Number: 1045, Message: "Access denied for user 'bt'@'10.0.0.9'"})
-	unreachable := fmt.Errorf("index MySQL did not become reachable: %w", context.DeadlineExceeded)
+	unreachable := fmt.Errorf("the history store did not become reachable: %w", context.DeadlineExceeded)
 	cases := []struct {
 		name string
 		fe   failureEnv

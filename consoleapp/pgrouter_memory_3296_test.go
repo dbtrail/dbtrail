@@ -182,7 +182,7 @@ func TestPGMemoryVerdict_edges(t *testing.T) {
 			t.Fatalf("%+v", d)
 		}
 		lines := pgMemoryLines(d)
-		if !strings.Contains(lines, "its own statements can be stopped") || strings.Contains(lines, "index MySQL, which capture") {
+		if !strings.Contains(lines, "its own statements can be stopped") || strings.Contains(lines, "history store, which capture") {
 			t.Errorf("own ceiling says the wrong consequence: %q", lines)
 		}
 		// 8.6 GiB needed, and the machine holds 5 beside the 3 GiB pool:
@@ -266,7 +266,7 @@ func TestPGMemoryAdvice(t *testing.T) {
 		p := pgMemoryPlan{Servers: 1, Workers: 1, Memory: "1GB", ResultsBytes: defaultFlashbackResultBudget, In: pgTestMachine(4 * pgTestGiB),
 			Pools: []pgIndexPool{{Bytes: 4 * pgTestGiB, Place: pgPoolThisMachine}}}
 		d := pgMemoryVerdict(p)
-		if d.Verdict != "over" || !strings.Contains(d.Advice, "lower the index MySQL's buffer pool") {
+		if d.Verdict != "over" || !strings.Contains(d.Advice, "lower the history store's buffer pool") {
 			t.Errorf("%+v", d)
 		}
 	})
