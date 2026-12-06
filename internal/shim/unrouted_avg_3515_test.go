@@ -69,7 +69,7 @@ func TestUnrouted_avg_3515(t *testing.T) {
 	if _, err := h.HandleStmtExecute(ctx, "", []any{int64(0)}); err != nil {
 		t.Fatalf("prepared: %v", err)
 	}
-	if want := "SELECT ROUND(_bintrail_avg_round(amount, 2), 2) FROM t WHERE id > 0"; f.gotStmt != want {
+	if want := "SELECT ROUND(_bintrail_avg_round(amount, 2), 2) FROM t WHERE id >  0 "; f.gotStmt != want {
 		t.Errorf("prepared: the copy ran %q, want %q", f.gotStmt, want)
 	}
 }

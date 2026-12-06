@@ -28,7 +28,7 @@ func TestForCopyOpts_avg_2920(t *testing.T) {
 		"SELECT myavg(k), average(k) FROM t":          "SELECT myavg(k), average(k) FROM t",
 		"SELECT AVG(DISTINCTROW k) FROM t":            "SELECT _bintrail_avg_exact(DISTINCTROW k) FROM t", // MySQL's error; the copy's too
 		"SELECT AVG(distinct_k) FROM t":               "SELECT _bintrail_avg(distinct_k) FROM t",
-		"SELECT ROUND(AVG(k), 2) FROM t":              "SELECT ROUND(_bintrail_avg(k), 2) FROM t", // RoundVeto keeps it on MySQL
+		"SELECT ROUND(AVG(k), 2) FROM t":              "SELECT ROUND(_bintrail_avg_round(k, 2), 2) FROM t", // RoundVeto keeps it on MySQL unless it is expensive (#3515)
 	}
 	for stmt, want := range written {
 		got, why := ForCopyOpts(stmt, avgRoutedOpts)
@@ -405,14 +405,16 @@ func TestAvgSources_3388(t *testing.T) {
 			if strings.HasPrefix(s, "WITH w AS (SELECT AVG(dc)") {
 				name = all[len(all)-1]
 			}
-			if name != g.macro {
+			// The family, whether ROUND stands around it (#3515) or not.
+			if name = strings.Replace(name, "_round", "", 1); name != g.macro {
 				t.Errorf("%q is written %q, want %s", s, got, g.macro)
 			}
 		}
 	}
 }
 
-var avgMacroName = regexp.MustCompile(`_bintrail_avg(?:_exact|_int)?(?:_distinct)?\b`)
+// avgMacroName is a call of the copy's average, rounded (#3515) or not.
+var avgMacroName = regexp.MustCompile(`_bintrail_avg(?:_exact|_int)?(?:_round)?(?:_distinct)?\b`)
 
 // #3388: an AVG of arithmetic on dates is kept on MySQL whatever the plan.
 func TestAvgDateVeto_3388(t *testing.T) {
