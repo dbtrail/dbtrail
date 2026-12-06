@@ -2609,10 +2609,15 @@ function ovStripModel(inp) {
     if (cap.reason !== "ok" && cap.reason !== "free_unknown" && cap.reason !== "not_enough_history" && word) parts.push(word);
     parts.push("change history " + humanBytes(cap.current_bytes));
     parts.push(cap.measured ? "grows " + humanBytes(cap.growth_bytes_per_day) + " a day" : "measuring the write rate");
-    // A disk nobody measured is never green, whatever the grade says.
+    // A disk nobody measured is never green, whatever the grade says. When
+    // the history store answers at another address (another machine, or
+    // another pod in Kubernetes), that is why, and a bare "not measured"
+    // read as a failure (#3556).
+    const elsewhere = !cap.free_known && cap.free_reason === "index_not_local";
+    if (elsewhere) parts.unshift("the history store runs on another machine or pod");
     disk = cap.free_known
       ? tile("Disk", graded, humanBytes(cap.free_bytes) + " free", parts.join(" · "), { link: "status" })
-      : tile("Disk", graded === "ok" ? "none" : graded, "free space not measured", parts.join(" · "), { link: "status", words: true });
+      : tile("Disk", graded === "ok" ? "none" : graded, elsewhere ? "free space not measured here" : "free space not measured", parts.join(" · "), { link: "status", words: true });
   }
   return { tiles: [running, disk] };
 }

@@ -88,21 +88,23 @@ GRANT SELECT ON shop.* TO 'dbtrail_fwd'@'10.42.%';
 
 For MariaDB the grants are in [mariadb.md](mariadb.md).
 
+Keep the binary logs 2 days or more, so a restart of DBTrail or a long copy
+does not leave a gap:
+
+```sql
+SET PERSIST binlog_expire_logs_seconds = 172800;
+```
+
 ### Add it, and take the first copy
 
+The two logins go in on standard input, so no file with the passwords is left
+behind:
+
 ```bash
-cat > add.cnf <<'CNF'
-[client]
-host=<host of your MySQL>
-user=dbtrail
-password=<password>
-[dbtrail-forward]
-user=dbtrail_fwd
-password=<another password>
-CNF
-kubectl -n dbtrail exec -i dbtrail-0 -- dbtrail server add --defaults-file /dev/stdin --name shop --schemas shop < add.cnf
+printf '[client]\nhost=%s\nuser=dbtrail\npassword=%s\n[dbtrail-forward]\nuser=dbtrail_fwd\npassword=%s\n' \
+  "<host of your MySQL>" "<password>" "<another password>" \
+  | kubectl -n dbtrail exec -i dbtrail-0 -- dbtrail server add --defaults-file /dev/stdin --name shop --schemas shop
 kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop
-rm add.cnf
 ```
 
 Every `dbtrail` command runs that way: `server list`, `snapshot status shop`,
@@ -125,13 +127,18 @@ follows the writer by GTID.
 ## Use it
 
 **The MySQL port.** From a pod: host `dbtrail-mysql.dbtrail.svc.cluster.local`,
-port 3309, the user is the server's name (`shop`; `shop@copy` for the copy
-alone). The password is in the Secret:
+port 3309. The user `shop@copy` reads the copy alone, which is what heavy
+reports want; `shop` sends light reads to your MySQL and heavy ones to the
+copy. The password is in the Secret:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo
-kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p
+kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop@copy -p
 ```
+
+The client asks for the password before kubectl shows its output: type it
+even when no question shows, then Enter. An Enter pressed to bring up the
+prompt is taken as an empty password.
 
 An application takes it with a `secretKeyRef` to the key `port-password`. DBTrail
 also makes a password of its own when the first server is added; both open the

@@ -90,6 +90,12 @@ spec:
               {{- include "dbtrail.goMemLimit" (dict "num" 1 "den" 2) | nindent 14 }}
               exec bintrail-console watch
           env:
+            # What the dbtrail commands run here name for a client pod (#3556).
+            - name: BINTRAIL_K8S_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+            - name: BINTRAIL_K8S_PORT_HOST
+              value: {{ $name }}-postgres
             {{- if .Values.historyStore.externalDsnSecret }}
             - name: BINTRAIL_INDEX_DSN
               valueFrom:

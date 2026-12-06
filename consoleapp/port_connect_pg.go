@@ -182,6 +182,9 @@ func findPsql(f clientFinder) (string, error) {
 	if p, err := f.lookPath("psql"); err == nil {
 		return p, nil
 	}
+	if inKubernetes() {
+		return "", fmt.Errorf("port connect does not run in a Kubernetes pod: DBTrail's image has no psql. Open it in a pod of its own:\n\n  %s\n\n%s", k8sPGLine("<server name>"), k8sPasswordNote)
+	}
 	if _, err := f.stat("/.dockerenv"); err == nil {
 		return "", errors.New("port connect ran inside DBTrail's container, which has no psql. With Docker, the dbtrail command beside docker-compose.yml runs the psql of the machine Docker runs on; the one that ran this is older than that. Run install-postgres.sh again to replace it, then install psql on this machine if it has none")
 	}

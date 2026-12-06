@@ -104,6 +104,10 @@ func TestOverviewStrip(t *testing.T) {
 		"unknown status": {"caps": caps, "capacity": with(pass, "status", "excellent", "reason", "brand_new"), "now": nowMS},
 		// A pass that could not see the disk cannot be drawn as a green disk.
 		"pass without free": {"caps": caps, "capacity": with(pass, "free_known", false, "free_bytes", 0), "now": nowMS},
+		// The history store in another pod or on another machine (#3556):
+		// why it is not measured, never a bare "not measured".
+		"store elsewhere": {"caps": caps, "capacity": with(pass, "status", "skip", "reason", "free_unknown",
+			"free_known", false, "free_bytes", 0, "free_reason", "index_not_local"), "now": nowMS},
 	}
 	arg, err := json.Marshal(cases)
 	if err != nil {
@@ -188,6 +192,8 @@ func TestOverviewStrip(t *testing.T) {
 	want("unknown status", 1, stripTile{Key: "Disk", Tone: "none", Value: "96.1 GB free", Sub: "excellent · change history 16.7 GB · grows 60.9 GB a day", Link: "status"})
 	want("pass without free", 1, stripTile{Key: "Disk", Tone: "none", Value: "free space not measured", Words: true,
 		Sub: "change history 16.7 GB · grows 60.9 GB a day", Link: "status"})
+	want("store elsewhere", 1, stripTile{Key: "Disk", Tone: "none", Value: "free space not measured here", Words: true,
+		Sub: "the history store runs on another machine or pod · change history 16.7 GB · grows 60.9 GB a day", Link: "status"})
 
 	want("no version", 0, running)
 	for name := range cases {
