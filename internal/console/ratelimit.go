@@ -66,6 +66,8 @@ type loginLimiter struct {
 	// routerKnown the clients that logged in through a router lately.
 	routerBucket tokenBucket
 	routerKnown  map[string]time.Time
+	// routerInFlight holds the known clients with a check in flight.
+	routerInFlight map[string]bool
 	// routerWarned throttles warnRouterName like lastLogged, per message.
 	routerWarned map[string]time.Time
 }
@@ -73,7 +75,7 @@ type loginLimiter struct {
 func newLoginLimiter() *loginLimiter {
 	return &loginLimiter{perIP: make(map[string]*ipWindows), now: time.Now,
 		routerBucket: tokenBucket{rate: routerCheckRate, burst: routerCheckBurst, maxWait: routerCheckMaxWait, tokens: routerCheckBurst},
-		routerKnown:  map[string]time.Time{}}
+		routerKnown:  map[string]time.Time{}, routerInFlight: map[string]bool{}}
 }
 
 // Allow reports whether ip may attempt a login now. When denied it returns
@@ -119,17 +121,22 @@ func (l *loginLimiter) allow(ip string, src loginSource) (bool, time.Duration) {
 		// A client a router names is limited by the routers' token bucket
 		// instead (reserveRouterCheck), apart from the browsers' gate.
 	}
-	w := l.perIP[ip]
-	if w == nil {
-		return true, 0
+	if w := l.perIP[ip]; w != nil {
+		if w.short.observe(now, ipShortWindow) >= ipShortMax {
+			l.logThrottledLocked(now, ip)
+			return false, w.short.retryAfter(now, ipShortWindow)
+		}
+		if w.long.observe(now, ipLongWindow) >= ipLongMax {
+			l.logThrottledLocked(now, ip)
+			return false, w.long.retryAfter(now, ipLongWindow)
+		}
 	}
-	if w.short.observe(now, ipShortWindow) >= ipShortMax {
-		l.logThrottledLocked(now, ip)
-		return false, w.short.retryAfter(now, ipShortWindow)
-	}
-	if w.long.observe(now, ipLongWindow) >= ipLongMax {
-		l.logThrottledLocked(now, ip)
-		return false, w.long.retryAfter(now, ipLongWindow)
+	// A client a router names is counted as it begins, in the same lock as
+	// the check, so attempts sent in parallel cannot pass its limit; a good
+	// login clears it (Success), a refused one stays (fail does not count it
+	// again).
+	if src == sourceRouter {
+		l.countLocked(ip, now)
 	}
 	return true, 0
 }
@@ -156,12 +163,20 @@ func (l *loginLimiter) fail(ip string, src loginSource) {
 	defer l.mu.Unlock()
 
 	// A router's guesses never fill the browsers' global window; the routers'
-	// token bucket bounds them (reserveRouterCheck).
-	if src != sourceRouter {
-		l.global.observe(now, globalWindow)
-		l.global.count++
+	// token bucket bounds them (reserveRouterCheck). Their attempt was counted
+	// as it began (allow); a failure only takes the client off the known
+	// ones.
+	if src == sourceRouter {
+		delete(l.routerKnown, ip)
+		return
 	}
+	l.global.observe(now, globalWindow)
+	l.global.count++
+	l.countLocked(ip, now)
+}
 
+// countLocked counts one attempt of ip in its windows.
+func (l *loginLimiter) countLocked(ip string, now time.Time) {
 	w := l.perIP[ip]
 	if w == nil {
 		if len(l.perIP) >= maxTrackedIPs {
@@ -169,8 +184,9 @@ func (l *loginLimiter) fail(ip string, src loginSource) {
 		}
 		if len(l.perIP) >= maxTrackedIPs {
 			// Still saturated: don't grow the map. The global window (the
-			// routers' one for a named client) is already absorbing the flood; new IPs simply aren't tracked
-			// individually until pressure drops.
+			// routers' token bucket for a named client) is already absorbing
+			// the flood; new IPs simply aren't tracked individually until
+			// pressure drops.
 			return
 		}
 		w = &ipWindows{}
@@ -255,17 +271,26 @@ type tokenBucket struct {
 // reserveRouterCheck takes a token for a password check of a client a router
 // named, reporting how long the check must wait for it. ok is false, and
 // nothing is taken, when that wait would pass the bucket's maxWait: the
-// caller answers 429, Retry-After wait. A client that logged in through a
-// router lately is not limited by the bucket (its own limits still apply).
-func (l *loginLimiter) reserveRouterCheck(key string) (wait time.Duration, ok bool) {
+// caller answers 429, Retry-After wait (a decision: the rate stays bounded,
+// and the known clients below are what keeps the admin in during an attack).
+// A client that logged in through a router lately is not limited by the
+// bucket for one check at a time: a second one in flight takes a token like
+// any other. release ends the check (it frees that client's one place).
+func (l *loginLimiter) reserveRouterCheck(key string) (release func(), wait time.Duration, ok bool) {
+	release = func() {}
 	if l == nil {
-		return 0, true
+		return release, 0, true
 	}
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if at, known := l.routerKnown[key]; known && now.Sub(at) < routerKnownFor {
-		return 0, true
+	if at, known := l.routerKnown[key]; known && now.Sub(at) < routerKnownFor && !l.routerInFlight[key] {
+		l.routerInFlight[key] = true
+		return func() {
+			l.mu.Lock()
+			delete(l.routerInFlight, key)
+			l.mu.Unlock()
+		}, 0, true
 	}
 	b := &l.routerBucket
 	if !b.last.IsZero() {
@@ -274,15 +299,29 @@ func (l *loginLimiter) reserveRouterCheck(key string) (wait time.Duration, ok bo
 	b.last = now
 	if b.tokens >= 1 {
 		b.tokens--
-		return 0, true
+		return release, 0, true
 	}
 	wait = time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
 	if wait > b.maxWait {
 		l.logThrottledLocked(now, "router")
-		return wait, false
+		return release, wait, false
 	}
 	b.tokens--
-	return wait, true
+	return release, wait, true
+}
+
+// uncount gives back the attempt allow counted for ip when no password was
+// checked (the routers' bucket said 429).
+func (l *loginLimiter) uncount(ip string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if w := l.perIP[ip]; w != nil {
+		w.short.count = max(0, w.short.count-1)
+		w.long.count = max(0, w.long.count-1)
+	}
 }
 
 // routerLoggedIn records a good login of key through a router: for

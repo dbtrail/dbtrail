@@ -231,13 +231,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// of the routers' bucket: guesses sent in parallel get no faster than its
 	// rate. With none in sight soon, 429.
 	if src == sourceRouter {
-		wait, ok := s.loginLimiter.reserveRouterCheck(ip)
+		release, wait, ok := s.loginLimiter.reserveRouterCheck(ip)
 		if !ok {
+			s.loginLimiter.uncount(ip) // no password was checked
 			secs := int(wait.Seconds()) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
 			return
 		}
+		defer release()
 		if wait > 0 {
 			t := time.NewTimer(wait)
 			select {

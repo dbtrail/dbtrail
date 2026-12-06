@@ -309,7 +309,68 @@ func TestRouterKnown_bounded(t *testing.T) {
 	}
 	clock = clock.Add(routerKnownFor)
 	l.routerBucket = tokenBucket{rate: 0.001, burst: 0, maxWait: 0}
-	if _, ok := l.reserveRouterCheck(fmt.Sprintf("10.%d.%d.1", (bound+4)/256, (bound+4)%256)); ok {
+	if _, _, ok := l.reserveRouterCheck(fmt.Sprintf("10.%d.%d.1", (bound+4)/256, (bound+4)%256)); ok {
 		t.Error("a client known more than a day ago still skips the bucket")
+	}
+}
+
+// A client a router names is counted as its attempt begins: attempts sent in
+// parallel reach no more password checks than its limit.
+func TestRouterAttempts_countedAsTheyBegin(t *testing.T) {
+	srv := routerServer(t)
+	setBucket(srv, 1000, 1000, time.Second)
+	const n = 12
+	codes := make(chan int, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- routerPost(t, srv, "203.0.113.9", `{"username":"admin","password":"Wr0ng"}`).Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	checked := 0
+	for c := range codes {
+		if c == 401 {
+			checked++
+		}
+	}
+	if checked > ipShortMax {
+		t.Errorf("%d attempts in parallel reached the password check, want at most %d", checked, ipShortMax)
+	}
+}
+
+// A failure of a known client takes it off the known ones.
+func TestRouterKnown_failureForgets(t *testing.T) {
+	srv := routerServer(t)
+	if rec := routerPost(t, srv, "192.0.2.77", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 200 {
+		t.Fatalf("the first login: %d", rec.Code)
+	}
+	if rec := routerPost(t, srv, "192.0.2.77", `{"username":"admin","password":"Wr0ng"}`); rec.Code != 401 {
+		t.Fatalf("a wrong password: %d", rec.Code)
+	}
+	setBucket(srv, 0.001, 0, 50*time.Millisecond) // no token at all
+	if rec := routerPost(t, srv, "192.0.2.77", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 429 {
+		t.Errorf("a known client after a failure: %d, want 429 (no longer known, so the empty bucket applies)", rec.Code)
+	}
+}
+
+// A known client skips the bucket for one check at a time.
+func TestRouterKnown_oneInFlight(t *testing.T) {
+	l := newLoginLimiter()
+	l.routerLoggedIn("192.0.2.77")
+	l.routerBucket = tokenBucket{rate: 0.001, burst: 0, maxWait: 0}
+	release, _, ok := l.reserveRouterCheck("192.0.2.77")
+	if !ok {
+		t.Fatal("a known client was held by the empty bucket")
+	}
+	if _, _, ok := l.reserveRouterCheck("192.0.2.77"); ok {
+		t.Error("a second check of the same known client in flight skipped the bucket")
+	}
+	release()
+	if _, _, ok := l.reserveRouterCheck("192.0.2.77"); !ok {
+		t.Error("after the first check ended, the known client was still held")
 	}
 }
