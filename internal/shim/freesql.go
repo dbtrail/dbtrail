@@ -1451,6 +1451,24 @@ func (h *Handler) runFreeSQL(schema, qstr string) (*mysql.Result, error) {
 	return res, err
 }
 
+// avgNotTaken reports whether err, the copy's answer to a statement with its
+// AVGs written as the exact average (#3515), says the copy did not take one
+// as written there, before it read a row: the macro's own refusal, or the
+// engine refusing the statement as it reads and binds it (a macro over a
+// window or with a FILTER, which only an aggregate takes). Run as written,
+// such a statement is answered as it was before AVG was rewritten, or gets
+// the error it got then. Errors that come later (a row cap, a cancel, a busy
+// copy) are the statement's.
+func avgNotTaken(err error) bool {
+	msg := err.Error()
+	for _, s := range []string{sqlsandbox.AvgRefusal, "Binder Error", "Parser Error", "Catalog Error", "is a Macro Function"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // copyText is the statement the routing ladder sends the copy: the client's
 // text with its backtick-quoted names in double quotes and STRAIGHT_JOIN
 // written as the join it means (readrouter.ForCopy), the two things
@@ -1471,7 +1489,8 @@ func copyText(qstr string, o readrouter.CopyOptions) (string, error) {
 // (copyText); a client on the port without routing gets the same rewrite
 // here when it can be made with certainty, and its own text otherwise, plus
 // LIMIT offset, count written LIMIT count OFFSET offset, DATE_FORMAT written
-// strftime and DATEDIFF written date_diff (#2628).
+// strftime and DATEDIFF written date_diff (#2628), and AVG and ROUND of AVG
+// written as the copy's exact average (#3515).
 // Nothing else is translated from MySQL's dialect, and a statement the copy
 // refuses is the caller's to forward. unchangedWithin is sqlsandbox.Session.UnchangedWithin (#2085).
 //
@@ -1633,11 +1652,12 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	sess.ResultToFile = toFile
 	sess.BinaryResult = toFile && binary // what it bounds is the file's
 	res, err := h.freeSQL.Run(ctx, stmt, schema, sess)
-	if err != nil && avgAsWritten != "" && strings.Contains(err.Error(), sqlsandbox.AvgRefusal) {
+	if err != nil && avgAsWritten != "" && avgNotTaken(err) {
 		// The copy does not average this as MySQL does (text, a date, a
-		// DECIMAL of more than 14 decimals, a sum past 33 digits), and there
-		// is no MySQL to send it to: it is answered as before, by the copy's
-		// own avg. The refusal comes before any row.
+		// DECIMAL of more than 14 decimals, a sum past 33 digits), or does
+		// not take the macro where the AVG stands (a window, a FILTER), and
+		// there is no MySQL to send it to: it is answered as before, by the
+		// copy's own avg.
 		if res.Spool != nil {
 			h.closeSpool(res.Spool)
 		}

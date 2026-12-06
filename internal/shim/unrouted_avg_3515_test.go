@@ -10,11 +10,12 @@ import (
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 )
 
-// avgRefusingFreeSQL is a copy that refuses the exact average of what it is
-// given, as the copy refuses AVG of text, and answers the rest.
+// avgRefusingFreeSQL is a copy that refuses the exact average with refusal,
+// as the copy refuses AVG of text, and answers the rest.
 type avgRefusingFreeSQL struct {
 	*fakeFreeSQL
-	ran []string
+	refusal string
+	ran     []string
 }
 
 func (f *avgRefusingFreeSQL) Run(ctx context.Context, statement, schema string, sess sqlsandbox.Session) (sqlsandbox.Result, error) {
@@ -23,7 +24,7 @@ func (f *avgRefusingFreeSQL) Run(ctx context.Context, statement, schema string, 
 	}
 	f.ran = append(f.ran, statement)
 	if strings.Contains(statement, "_bintrail_avg") {
-		return sqlsandbox.Result{}, errors.New("Conversion Error: Could not convert string '" + sqlsandbox.AvgRefusal + ": its argument is of a type the copy does not average' to INT32")
+		return sqlsandbox.Result{}, errors.New(f.refusal)
 	}
 	return f.fakeFreeSQL.Run(ctx, statement, schema, sess)
 }
@@ -74,24 +75,46 @@ func TestUnrouted_avg_3515(t *testing.T) {
 	}
 }
 
-// An AVG the copy refuses to average as MySQL does is answered as before,
-// by the copy's own avg: there is no MySQL to send it to. Only that refusal
-// is run again.
+// An AVG the copy refuses to average as MySQL does, or does not take as the
+// macro where it stands (a window, a FILTER), is answered as before, by the
+// copy's own avg: there is no MySQL to send it to. Only those refusals are
+// run again, once.
 func TestUnrouted_avgRefused_3515(t *testing.T) {
-	f := &avgRefusingFreeSQL{fakeFreeSQL: &fakeFreeSQL{res: oneCell("n", "INTEGER", json.Number("1"))}}
-	h := NewHandler(nil, nil)
-	h.BindFreeSQL(f)
-	if _, err := h.HandleQuery("SELECT DATE_FORMAT(d, '%Y') m, ROUND(AVG(s), 2) FROM t GROUP BY m"); err != nil {
-		t.Fatalf("refused AVG: %v, want the copy's own avg's answer", err)
-	}
-	want := []string{"SELECT strftime(d, '%Y') m, ROUND(_bintrail_avg_round(s, 2), 2) FROM t GROUP BY m", "SELECT strftime(d, '%Y') m, ROUND(AVG(s), 2) FROM t GROUP BY m"}
-	if strings.Join(f.ran, "\n") != strings.Join(want, "\n") {
-		t.Errorf("the copy ran %q, want %q", f.ran, want)
+	for _, refusal := range []string{
+		"Conversion Error: Could not convert string '" + sqlsandbox.AvgRefusal + ": its argument is of a type the copy does not average' to INT32",
+		"Invalid Input Error: " + sqlsandbox.AvgRefusalDigits,
+		"Binder Error: Window function macros must be functions",
+		`Invalid Input Error: Function "_bintrail_avg_int" is a Macro Function. "DISTINCT", "FILTER", and "ORDER BY" are only applicable to aggregate functions.`,
+		`Parser Error: syntax error at or near "("`,
+		"Catalog Error: Scalar Function with name _bintrail_avg does not exist!",
+	} {
+		f := &avgRefusingFreeSQL{fakeFreeSQL: &fakeFreeSQL{res: oneCell("n", "INTEGER", json.Number("1"))}, refusal: refusal}
+		h := NewHandler(nil, nil)
+		h.BindFreeSQL(f)
+		if _, err := h.HandleQuery("SELECT DATE_FORMAT(d, '%Y') m, ROUND(AVG(s), 2) FROM t GROUP BY m"); err != nil {
+			t.Errorf("%s: %v, want the copy's own avg's answer", refusal, err)
+		}
+		want := []string{"SELECT strftime(d, '%Y') m, ROUND(_bintrail_avg_round(s, 2), 2) FROM t GROUP BY m", "SELECT strftime(d, '%Y') m, ROUND(AVG(s), 2) FROM t GROUP BY m"}
+		if strings.Join(f.ran, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s: the copy ran %q, want %q", refusal, f.ran, want)
+		}
 	}
 
-	// Any other error is the statement's, run once.
-	f.ran = nil
-	f.fakeFreeSQL.err = errors.New("Binder Error: no such column")
+	// Another error of the macro's statement is its own, run once.
+	f := &avgRefusingFreeSQL{fakeFreeSQL: &fakeFreeSQL{res: oneCell("n", "INTEGER", json.Number("1"))}, refusal: "Out of Memory Error: could not allocate"}
+	h := NewHandler(nil, nil)
+	h.BindFreeSQL(f)
+	if _, err := h.HandleQuery("SELECT AVG(s) FROM t"); err == nil || !strings.Contains(err.Error(), "Out of Memory") {
+		t.Errorf("an error after the copy took the macro: %v, want it", err)
+	}
+	if len(f.ran) != 1 {
+		t.Errorf("the copy ran %q, want the statement once", f.ran)
+	}
+
+	// An error of a statement with no AVG written is its own, run once.
+	f = &avgRefusingFreeSQL{fakeFreeSQL: &fakeFreeSQL{res: oneCell("n", "INTEGER", json.Number("1")), err: errors.New("Binder Error: no such column")}}
+	h = NewHandler(nil, nil)
+	h.BindFreeSQL(f)
 	if _, err := h.HandleQuery("SELECT k FROM t"); err == nil {
 		t.Error("an error of the copy: answered, want the error")
 	}

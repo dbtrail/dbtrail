@@ -13,8 +13,9 @@ const (
 	AvgRefusalDigits = AvgRefusal + ": the argument of an AVG has more than 14 decimals, or its sum more than 33 digits"
 )
 
-// avgMacros are MySQL's AVG for the copy (#2920, #3388), the routing port's
-// spelling of AVG(x) and AVG(DISTINCT x) (readrouter.CopyOptions.MySQLAvg).
+// avgMacros are MySQL's AVG for the copy (#2920, #3388), the MySQL port's
+// spelling of AVG(x) and AVG(DISTINCT x) (readrouter.CopyOptions.MySQLAvg),
+// with routing and, since #3515, without.
 // DuckDB's avg is a DOUBLE: AVG of 1, 2 and 4 is 2.3333333333333335 there and
 // the DECIMAL 2.3333 on MySQL, and DuckDB divides a DECIMAL as a DOUBLE too.
 // So the average of whole numbers and of DECIMALs is computed with whole
@@ -124,7 +125,7 @@ CREATE OR REPLACE TEMP MACRO _bintrail_avg_int_distinct(x) AS (
 );`
 
 // avgRoundMacros are MySQL's ROUND(AVG(x), r) for the copy (#3515), which the
-// routing port writes ROUND(_bintrail_avg_round(x, r), r) (and _distinct,
+// MySQL port writes ROUND(_bintrail_avg_round(x, r), r) (and _distinct,
 // _exact_round, _int_round, as avgMacros). MySQL rounds the AVG it computes
 // inside, of more decimals than it prints, not the AVG it prints: of 39,999
 // rows of 1.00 and one of 200.99 it prints AVG as 1.005000 and ROUND(AVG, 2)

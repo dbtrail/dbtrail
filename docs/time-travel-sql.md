@@ -804,6 +804,26 @@ The decision, in order, for every statement:
    9 for a `TINYINT`). The length is a display width a client may use to size
    a column; the value and the decimals do not depend on it.
 
+   `ROUND(AVG(x), r)` answered by the copy rounds the quotient once, as
+   MySQL does, since #3515. MySQL rounds the `AVG` it computes inside, not
+   the one it prints: of 39,999 rows of `1.00` and one of `200.99` it prints
+   `AVG` as `1.005000` and `ROUND(AVG(x), 2)` as `1.00` (MySQL 8.0 and 8.4).
+   The copy is sent a function that rounds the exact quotient to `r`
+   decimals, half away from zero, when the `AVG` is the whole first argument
+   of the `ROUND` (parentheses around it are fine) and `r` is a whole number
+   written from -18 to 30, or absent. The column is a `DECIMAL` with `r`
+   decimals, or the `AVG`'s own when `r` is larger, as on MySQL.
+
+   A connection the copy answers alone (a server with no forwarding account,
+   `<server>@copy`, a statement with the copy hint) writes `AVG` and
+   `ROUND(AVG(x), r)` the same way since #3515, so `ROUND(AVG(amount), 2)`
+   of a `DECIMAL(10,2)` is `255.30` there, not the double `255.3`. Where the
+   copy cannot average that way (text, a date, a `DECIMAL` of more than 14
+   decimals, an `AVG` with `OVER` or `FILTER`), the statement runs again with
+   the copy's own `avg`, a double, as before. A division there is still the
+   copy's own `/`, a double: `ROUND(SUM(amount) / COUNT(*), 2)` is `1` where
+   MySQL prints `1.00`.
+
    A plain `INT` column that the copy answers (not an `AVG`) is declared
    `BIGINT` in the result's metadata, where MySQL declares `INT`; the values
    are identical. This is older than #2920 and has not changed.
