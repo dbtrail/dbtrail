@@ -31,6 +31,11 @@ hasnot "$all" "NodePort"
 # Any pod reaches the Service: no open setup page, no API token.
 hasnot "$all" "ALLOW_SETUP"
 count "$all" "BINTRAIL_CONSOLE_TOKEN" 1
+# The dbtrail commands run in the console container name a client pod on the
+# port's Service, in this namespace (#3556).
+count "$all" "name: BINTRAIL_K8S_NAMESPACE" 1
+has "$all" "fieldRef: {fieldPath: metadata.namespace}"
+has "$all" "value: t-mysql"
 
 count "$ext" "kind: StatefulSet" 1
 count "$ext" "kind: PersistentVolumeClaim" 1
@@ -93,7 +98,7 @@ while read -r o; do has "$all" "- $o"; done <<<"$options"
 
 # Every environment variable the chart sets by a fixed name is one of the
 # compose file's, or on this list.
-only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD "
+only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST "
 for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$all" | sort -u); do
   grep -q "^      $v: " "$compose" || [[ "$only_here" == *" $v "* ]] || fail "$v is not in $compose"
 done
@@ -120,6 +125,23 @@ refused "/historyStore/resources" --set historyStore.resources.memory=1Gi
 refused "historyStore.externalDsnSecret" --set console.env.BINTRAIL_INDEX_DSN=x
 refused "port-password" --set router.env.BINTRAIL_CONSOLE_TOKEN=x
 release=$(printf 'a%.0s' {1..41}) refused "40 characters"
+
+# The words after install give the guide's steps (#3556): the two logins on
+# standard input, the copy-only user, a client pod, and the hidden password
+# question. Rendered from a copy, as test-postgres.sh does.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp -R "$chart" "$tmp/c"
+{ echo '{{- define "notes" }}'; cat "$chart/templates/NOTES.txt"; echo '{{- end }}'; } >"$tmp/c/templates/_notes.tpl"
+rm "$tmp/c/templates/NOTES.txt"
+printf 'notes: |\n{{- include "notes" . | nindent 2 }}\n' >"$tmp/c/templates/notes.yaml"
+notes=$(helm template t "$tmp/c" --show-only templates/notes.yaml) || fail "the notes do not render"
+has "$notes" "server add --defaults-file /dev/stdin"
+has "$notes" "[dbtrail-forward]"
+has "$notes" "2 days"
+has "$notes" "run client --rm -it --image=mysql:8.4.9 -- mysql -h t-mysql -P 3309 -u shop@copy -p"
+has "$notes" "type it even"
+hasnot "$notes" "-u dbtrail -p --name"
 
 # The chart is the newest release (the release commit sets it), and the check
 # itself does what it says.

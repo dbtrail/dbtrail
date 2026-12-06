@@ -1185,7 +1185,9 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if !p.RoutingOn {
 			routing = "off, as it was saved"
 		}
-		if saved.ok {
+		if inKubernetes() {
+			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. %s\n", routing, k8sMySQLBlock(user, "the server's name"))
+		} else if saved.ok {
 			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, portConnectLine(user), p.where(), user)
 		} else {
 			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. The user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, p.where(), user)
@@ -1219,7 +1221,9 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if p.RoutingOn {
 			routing = "on"
 		}
-		if saved.ok {
+		if inKubernetes() {
+			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has. %s", routing, k8sMySQLBlock(user, "the server's name"))
+		} else if saved.ok {
 			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name and the password is the one the port already has:\n\n  mysql -h %s -u %s -p\n", routing, portConnectLine(user), p.where(), user)
 		} else {
 			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has:\n\n  mysql -h %s -u %s -p\n", routing, p.where(), user)
@@ -1265,6 +1269,11 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 	here := ""
 	if saved.ok {
 		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(mysqlLineUser(name)))
+	}
+	if inKubernetes() {
+		// Neither line works in a pod (#3556): a client pod does.
+		here = ""
+		line = "  " + k8sPGLine(mysqlLineUser(name)) + "\n\n" + k8sPasswordNote
 	}
 	switch {
 	case p.TurnedOn:

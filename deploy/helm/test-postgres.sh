@@ -177,7 +177,7 @@ while read -r o; do has "$all" "- $o"; done <<<"$options"
 
 # Every environment variable the chart sets by a fixed name is one of the
 # compose file's, or on this list.
-only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT "
+only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST "
 for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$all" | sort -u); do
   grep -q "^      $v: " "$compose" || [[ "$only_here" == *" $v "* ]] || fail "$v is not in $compose"
 done
@@ -225,6 +225,11 @@ has "$notes" "rollout status statefulset/t"
 # The port serves a database only once it may forward: the notes say so.
 has "$notes" "exec t-0 -- dbtrail server forward-user <dbname> --capture-account"
 has "$notes" "port=5433"
+# A client pod on the Service, and the password question kubectl may hide (#3556).
+has "$notes" "run psql --rm -it --image=postgres:17 -- psql \"host=t-postgres port=5433"
+has "$notes" "type it even when"
+count "$all" "name: BINTRAIL_K8S_NAMESPACE" 1
+has "$all" "value: t-postgres"
 # The guide is the chart's README, what helm show readme prints.
 readme=$(helm show readme "$chart")
 has "$readme" "# DBTrail for PostgreSQL on Kubernetes"

@@ -68,6 +68,10 @@ kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base
 kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql "host=dbtrail-postgres.dbtrail.svc.cluster.local port=5433 dbname=shop user=dbtrail_connect sslmode=require"
 ```
 
+psql asks for the password before kubectl shows its output: type it even
+when no question shows, then Enter. An Enter pressed to bring up the prompt
+is taken as an empty password.
+
 **The web interface**, at http://127.0.0.1:8090 while this runs, user `admin`:
 
 ```bash

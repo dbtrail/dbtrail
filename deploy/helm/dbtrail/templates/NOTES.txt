@@ -2,9 +2,13 @@ DBTrail {{ .Values.image.tag | default .Chart.AppVersion }} is starting. Wait fo
 
   kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ .Release.Name }}
 
-Add a database (asks for its password), and take the first copy:
+Add a database and take the first copy. Your MySQL needs a user for DBTrail
+and one for the port's light reads, and its binary logs kept 2 days or more
+(docs/kubernetes.md). The logins go in on standard input:
 
-  kubectl -n {{ .Release.Namespace }} exec -it {{ .Release.Name }}-0 -- dbtrail server add -h <host> -u dbtrail -p --name shop
+  printf '[client]\nhost=%s\nuser=dbtrail\npassword=%s\n[dbtrail-forward]\nuser=dbtrail_fwd\npassword=%s\n' \
+    "<host>" "<password>" "<another password>" \
+    | kubectl -n {{ .Release.Namespace }} exec -i {{ .Release.Name }}-0 -- dbtrail server add --defaults-file /dev/stdin --name shop --schemas shop
   kubectl -n {{ .Release.Namespace }} exec {{ .Release.Name }}-0 -- dbtrail snapshot run shop
 
 Web interface: http://127.0.0.1:8090, user admin, while this runs:
@@ -12,9 +16,14 @@ Web interface: http://127.0.0.1:8090, user admin, while this runs:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8090
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.web-password}' | base64 -d
 
-MySQL port, from the cluster: {{ .Release.Name }}-mysql.{{ .Release.Namespace }}.svc.cluster.local:3309, the
-user is the server's name (shop), the password:
+MySQL port, from the cluster: {{ .Release.Name }}-mysql.{{ .Release.Namespace }}.svc.cluster.local:3309. The
+user shop@copy reads the copy alone (shop sends light reads to your MySQL).
+The password, then a client in a pod of its own:
 
-  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d; echo
+  kubectl -n {{ .Release.Namespace }} run client --rm -it --image=mysql:8.4.9 -- mysql -h {{ .Release.Name }}-mysql -P 3309 -u shop@copy -p
+
+The client asks for the password before kubectl shows its output: type it even
+when no question shows.
 
 Uninstalling leaves the volumes and the Secret{{ if not .Values.historyStore.externalDsnSecret }}: the history is in {{ .Release.Name }}-history{{ end }}.

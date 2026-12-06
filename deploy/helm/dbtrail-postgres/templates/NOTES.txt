@@ -17,12 +17,13 @@ Web interface: http://127.0.0.1:8090, user admin, while this runs:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8090
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.web-password}' | base64 -d
 
-PostgreSQL port, from the cluster:
+PostgreSQL port, from the cluster: {{ .Release.Name }}-postgres.{{ .Release.Namespace }}.svc.cluster.local:5433.
+The password, then psql in a pod of its own:
 
-  psql "host={{ .Release.Name }}-postgres.{{ .Release.Namespace }}.svc.cluster.local port=5433 dbname=<dbname> user=dbtrail_connect sslmode=require"
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d; echo
+  kubectl -n {{ .Release.Namespace }} run psql --rm -it --image=postgres:17 -- psql "host={{ .Release.Name }}-postgres port=5433 dbname=<dbname> user=dbtrail_connect sslmode=require"
 
-The password:
-
-  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d
+psql asks for the password before kubectl shows its output: type it even when
+no question shows. An Enter pressed to bring up the prompt is an empty password.
 
 Uninstalling leaves the volumes and the Secret{{ if not .Values.historyStore.externalDsnSecret }}: the history is in {{ .Release.Name }}-history{{ end }}.
