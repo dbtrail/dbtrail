@@ -101,7 +101,9 @@ func TestIntegrationPGNothingMissingKeeps_3566(t *testing.T) {
 			return func() { testutil.MustExec(r.t, r.db, "DELETE FROM binlog_events") }
 		}, want: "a change was captured"},
 		{name: "capture lost events since the snapshot", apply: func() func() {
-			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = UTC_TIMESTAMP() WHERE id = 1")
+			// After the snapshot's rows were read (r.at, which can be ahead
+			// of the clock: the rig's snapshot is ten minutes into the hour).
+			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = ? WHERE id = 1", r.at.Add(time.Minute))
 			return func() { testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = NULL WHERE id = 1") }
 		}, want: "lost events"},
 		{name: "no capture state", apply: func() func() {
