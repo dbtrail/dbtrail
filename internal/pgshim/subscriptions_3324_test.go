@@ -272,7 +272,11 @@ func TestAdminSubscriptions_otherConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	// They take the path they took before, not the admin's: never its
-	// refusal (42501) for want of a list.
+	// refusal (42501) for want of a list, and the plain SELECT runs on the
+	// copy as any statement there did.
+	if _, err := other.Exec(context.Background(), "SELECT * FROM pg_subscription", pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Errorf("another login, SELECT * FROM pg_subscription: %v, want it run as before", err)
+	}
 	for _, q := range []string{"SELECT * FROM pg_subscription", psqlListSubscriptions, "SHOW dbtrail.subscription_status"} {
 		if _, err := other.Exec(context.Background(), q, pgx.QueryExecModeSimpleProtocol); pgCode(err) == "42501" {
 			t.Errorf("another login, %q: %v, the admin's refusal", q, err)
