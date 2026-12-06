@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
@@ -105,13 +106,15 @@ const (
 // idWindowFloor returns how a table's changes are read by id, and ok when its
 // window may be read that way. anchor is the footer the fetch resumes from;
 // fromFullRead says it is the full read itself (no table delta after it),
-// whose start was readAt. reached says something else already established
-// that this run's cut has passed that read (a read of some tables,
-// checkOverrideReached), so it is not asked again.
+// whose start was readAt.
+//
+// A table read again on its own (#2640) is asked the same: checkOverrideReached
+// compares binlog positions, which on a cluster can belong to two nodes whose
+// files are numbered apart, so it does not show capture passed the read (#3577).
 //
 // With ok false the window is read by position, as before, unless
 // w.postpone is set: see idWindow.
-func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor baseline.DumpMetadata, fromFullRead, reached bool, readAt time.Time) (w idWindow, ok bool, err error) {
+func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor baseline.DumpMetadata, fromFullRead bool, readAt time.Time) (w idWindow, ok bool, err error) {
 	if !cfg.idOrder || anchor.BinlogFile == "" || anchor.BinlogPos <= 0 {
 		return idWindow{}, false, nil
 	}
@@ -140,14 +143,12 @@ func idWindowFloor(ctx context.Context, db *sql.DB, cfg *FullTableConfig, anchor
 		return idWindow{}, false, err
 	}
 	if w.repeats == repeatsFullRead {
-		if !reached {
-			passed, err := fullReadPassed(ctx, db, mark.ID, cfg.cutEventID, AnchorOf(anchor), readAt)
-			if err != nil {
-				return idWindow{}, false, err
-			}
-			if !passed {
-				return idWindow{postpone: true}, false, nil
-			}
+		passed, err := fullReadPassed(ctx, db, mark.ID, cfg.cutEventID, AnchorOf(anchor), readAt)
+		if err != nil {
+			return idWindow{}, false, err
+		}
+		if !passed {
+			return idWindow{postpone: true}, false, nil
 		}
 		near, err := ddlNearFullRead(ctx, db, ParseDDLMark(anchor.DDLMark), readAt)
 		if err != nil || near {
@@ -309,9 +310,15 @@ func resumesFromFullRead(base, anchor baseline.DumpMetadata) bool {
 // the chain holds no change. The views read a table with no chain as its file
 // alone (#1918), as they read the read.
 //
+// The wait can last long on a cluster (#3577): when the read and capture are
+// on nodes that number their files apart, only an event stamped later than the
+// read plus fullReadMargin ends it. So it is said at Warn (once per read and
+// hour, waitWarnDue) and in the update's outcome (rep.NotCovered), never as a
+// table with no changes.
+//
 // done is false when the file cannot be carried (a snapshot read from S3):
 // the caller reads that window by position, as before #3497.
-func postponeAfterFullRead(ctx context.Context, cfg FullTableConfig, schema, table, basePath string, rep *TableReport) (done bool, err error) {
+func postponeAfterFullRead(ctx context.Context, cfg FullTableConfig, schema, table, basePath string, readAt time.Time, rep *TableReport) (done bool, err error) {
 	if !carriesAsRead(basePath) {
 		slog.Warn("capture has not passed the full read yet, and a snapshot read from S3 is not carried forward as it is; "+
 			"this update reads the changes after the read by binlog position",
@@ -325,9 +332,44 @@ func postponeAfterFullRead(ctx context.Context, cfg FullTableConfig, schema, tab
 	rep.CarriedForward = true
 	rep.CarriedByLink = linked
 	rep.Files = []string{filepath.Join(schema, table+".parquet")}
-	slog.Info("table carried forward as the full read left it: capture has not passed the read yet, so the changes after it are applied at a later update",
-		"schema", schema, "table", table, "linked", linked)
+	why := fmt.Sprintf("waiting for capture to pass the read of %s.%s from %s; the table is published as that read left it, and the changes after it are applied at a later update",
+		schema, table, readAt.UTC().Format(time.RFC3339))
+	rep.NotCovered = why
+	level := slog.LevelInfo
+	if waitWarnDue(schema+"."+table, readAt, time.Now()) {
+		level = slog.LevelWarn
+	}
+	slog.Log(ctx, level, why, "schema", schema, "table", table, "linked", linked)
 	return true, nil
+}
+
+// waitWarnEvery is how often the same wait (one table, one read) is said
+// again at Warn: an update runs every few minutes, and a Warn per update
+// would bury every other line while saying nothing new.
+const waitWarnEvery = time.Hour
+
+// waitWarnMu guards waitWarned, the last Warn per table ("schema.table") and
+// the read it was about. Tables fold in parallel goroutines; this lock is
+// taken alone, never inside another, and held only for the map access.
+var (
+	waitWarnMu sync.Mutex
+	waitWarned = map[string]waitWarn{}
+)
+
+type waitWarn struct{ readAt, at time.Time }
+
+// waitWarnDue reports whether the wait for capture to pass key's read from
+// readAt is said at Warn now: the first time, for another read, or once
+// waitWarnEvery has gone by since the last Warn. Otherwise it is said at Info.
+func waitWarnDue(key string, readAt, now time.Time) bool {
+	waitWarnMu.Lock()
+	defer waitWarnMu.Unlock()
+	last, seen := waitWarned[key]
+	if seen && last.readAt.Equal(readAt) && now.Sub(last.at) < waitWarnEvery {
+		return false
+	}
+	waitWarned[key] = waitWarn{readAt: readAt, at: now}
+	return true
 }
 
 // carriesAsRead says a table file can be carried forward as it is

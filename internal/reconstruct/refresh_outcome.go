@@ -22,7 +22,9 @@ const (
 	// of since its rows were read, published as the last update left it
 	// (the same file, its footer and all) and not brought up to date
 	// (pgskips.go); or one with no primary key, whose changes name no row
-	// (pgnokey.go, #3420). It did not stop the run.
+	// (pgnokey.go, #3420); or a MySQL table whose first update after a full
+	// read waits for capture to pass the read (postponeAfterFullRead, #3577).
+	// It did not stop the run.
 	RefreshVerdictNotCovered = "not-covered"
 )
 

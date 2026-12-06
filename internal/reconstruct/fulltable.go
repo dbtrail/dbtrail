@@ -488,8 +488,10 @@ type TableReport struct {
 	// CarriedForward, or it confirms a saving the daemon log denies.
 	CarriedByLink bool
 	// NotCovered, set with CarriedForward on a PostgreSQL table capture
-	// dropped changes of since its rows were read (pgskips.go), says why the
-	// table was published as it was instead of brought up to date.
+	// dropped changes of since its rows were read (pgskips.go), or on a MySQL
+	// table whose first update after a full read waits for capture to pass
+	// the read (postponeAfterFullRead, #3577), says why the table was
+	// published as it was instead of brought up to date.
 	NotCovered string
 	// PGChainFault, on a PostgreSQL table, says why it was written again in
 	// full, row by row, instead of as its file and a delta: the
@@ -1629,7 +1631,7 @@ func ReconstructTable(
 	if readAt.IsZero() {
 		readAt = snapshotTime
 	}
-	idw, byID, err := idWindowFloor(ctx, db, &cfg, anchorMeta, resumesFromFullRead(bmeta, anchorMeta), overridden, readAt)
+	idw, byID, err := idWindowFloor(ctx, db, &cfg, anchorMeta, resumesFromFullRead(bmeta, anchorMeta), readAt)
 	if err != nil {
 		slog.Warn("could not tell whether the changes after the snapshot can be read in the order they were indexed; reading them by binlog position",
 			"schema", schema, "table", table, "error", err)
@@ -1895,7 +1897,7 @@ func ReconstructTable(
 	// After every refusal above (a TRUNCATE in the window still refuses), and
 	// before the fetch and the archive record: see postponeAfterFullRead.
 	if idw.postpone {
-		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, rep)
+		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, readAt, rep)
 		if err != nil {
 			return nil, err
 		}
