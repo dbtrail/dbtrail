@@ -294,7 +294,7 @@ func runSnapshotRun(ctx context.Context, c *ctlClient, name string, wait bool, o
 			// The copy is ready whatever this read says: a failed read of
 			// the schedule is a line of the output, never the exit.
 			sched, serr := scheduleAfterRead(ctx, c, s.ID)
-			fmt.Fprintln(out, snapshotDoneText(s.Name, s.Flavor, st.Baseline, sched, serr))
+			fmt.Fprintln(out, snapshotDoneText(s, st.Baseline, sched, serr))
 			return nil
 		case "failed":
 			return snapshotFailure(st.Baseline)
@@ -322,12 +322,14 @@ func runSnapshotRun(ctx context.Context, c *ctlClient, name string, wait bool, o
 	}
 }
 
-// snapshotDoneText is what `snapshot run` prints once the copy is ready. Its
-// second line says how the copy is kept current, from the schedule the
-// server has now (scheduleDoneLine): a new server already updates every 5
-// minutes, and the line that used to advise `--every 1h` to everyone made
-// its copy staler for anyone who followed it.
-func snapshotDoneText(name, flavor string, b console.BaselineStatus, sched ctlScheduleState, schedErr error) string {
+// snapshotDoneText is what `snapshot run` prints once the copy is ready. The
+// lines after the first say how old the port's answers are and how the copy
+// is kept current, from the server's mode and the schedule it has now
+// (scheduleDoneLine): a new server already updates every 5 minutes, and the
+// line that used to advise `--every 1h` to everyone made its copy staler for
+// anyone who followed it.
+func snapshotDoneText(s ctlServer, b console.BaselineStatus, sched ctlScheduleState, schedErr error) string {
+	name, flavor := s.Name, s.Flavor
 	text := fmt.Sprintf("The copy of %q is ready: %s.", name, plural(b.Tables, "table"))
 	if n := len(b.LeftOutTables) + b.LeftOutTablesOmitted; n > 0 {
 		text += fmt.Sprintf(" %s left out: the web interface names each and says why"+console.OnPage(console.PageSnapshots)+".", plural(n, "table"))
@@ -336,7 +338,7 @@ func snapshotDoneText(name, flavor string, b console.BaselineStatus, sched ctlSc
 	if flavor == console.FlavorPostgres {
 		port = "The PostgreSQL port:"
 	}
-	return text + "\n" + scheduleDoneLine(name, flavor, sched, schedErr) + fmt.Sprintf("\n%s  %sbintrail-console port status", port, sudoPrefix())
+	return text + "\n" + scheduleDoneLine(s, sched, schedErr) + fmt.Sprintf("\n%s  %sbintrail-console port status", port, sudoPrefix())
 }
 
 // snapshotFailure says why a read failed. A read can fail AFTER leaving a

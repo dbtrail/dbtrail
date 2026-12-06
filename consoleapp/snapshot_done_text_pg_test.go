@@ -14,11 +14,11 @@ import (
 func TestSnapshotDoneTextNamesThePort(t *testing.T) {
 	b := console.BaselineStatus{Tables: 3}
 	sched := ctlScheduleState{Schedule: &ctlSchedule{Every: "5m", Runnable: true, NextMethod: console.BackupMethodRefresh}}
-	pg := snapshotDoneText("bankpg", console.FlavorPostgres, b, sched, nil)
+	pg := snapshotDoneText(ctlServer{Name: "bankpg", Flavor: console.FlavorPostgres, HasSource: true, SQLFresh: true}, b, sched, nil)
 	if !strings.Contains(pg, "The PostgreSQL port:  bintrail-console port status") || strings.Contains(pg, "MySQL") {
 		t.Fatalf("PostgreSQL server:\n%s", pg)
 	}
-	my := snapshotDoneText("shop", console.FlavorMySQL, b, sched, nil)
+	my := snapshotDoneText(ctlServer{Name: "shop", Flavor: console.FlavorMySQL, HasSource: true, SQLFresh: true}, b, sched, nil)
 	if !strings.Contains(my, "The MySQL port:  bintrail-console port status") || strings.Contains(my, "PostgreSQL") {
 		t.Fatalf("MySQL server:\n%s", my)
 	}

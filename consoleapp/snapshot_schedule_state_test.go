@@ -35,18 +35,33 @@ func fastSettle(t *testing.T, wait time.Duration) {
 	t.Cleanup(func() { scheduleSettleWait = old })
 }
 
-// oneServer lists a single server named shop of the given flavor.
+// oneServer lists a single server named shop of the given flavor, in fresh
+// mode with nothing saved: what the daemon sends for a new server.
 func oneServer(d *fakeDaemon, flavor string) {
-	d.on("GET /api/servers", 200, map[string]any{"servers": []map[string]any{
-		{"id": "id1", "name": "shop", "kind": "registry", "has_source": true, "flavor": flavor},
-	}})
+	oneServerWith(d, map[string]any{"flavor": flavor})
+}
+
+// oneServerWith lists a single server named shop: a registry server with a
+// source, fresh by default, with fields replacing any of that.
+func oneServerWith(d *fakeDaemon, fields map[string]any) {
+	s := map[string]any{"id": "id1", "name": "shop", "kind": "registry", "has_source": true, "sql_fresh": true, "sql_fresh_saved": false}
+	for k, v := range fields {
+		s[k] = v
+	}
+	d.on("GET /api/servers", 200, map[string]any{"servers": []map[string]any{s}})
 }
 
 func runEnding(t *testing.T, flavor string, answers ...map[string]any) (string, *fakeDaemon) {
 	t.Helper()
+	return runEndingAs(t, map[string]any{"flavor": flavor}, answers...)
+}
+
+// runEndingAs is runEnding for a server described by fields (oneServerWith).
+func runEndingAs(t *testing.T, fields map[string]any, answers ...map[string]any) (string, *fakeDaemon) {
+	t.Helper()
 	fastPoll(t)
 	d, c := newFakeDaemon(t)
-	oneServer(d, flavor)
+	oneServerWith(d, fields)
 	d.on("POST /api/servers/id1/baseline", 202, baselineAnswer(map[string]any{"state": "succeeded", "tables": 4}))
 	if len(answers) > 0 {
 		d.seq(schedPath, answers...)
@@ -93,20 +108,22 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 	t.Run("the default 5m schedule is on", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", refreshSchedule("5m"))
 		t.Logf("\n%s", out)
-		mustHave(t, out, `The copy of "shop" is ready: 4 tables.`,
-			"It is updated from the recorded changes every 5 minutes, with no load on your MySQL.",
-			"The MySQL port:  bintrail-console port status")
-		mustLack(t, out, "--every", "snapshot schedule")
+		want := `The copy of "shop" is ready: 4 tables.` + "\n" +
+			"Answers include the changes captured since then and say how old they are (SHOW WARNINGS).\n" +
+			"The files are rewritten every 5 minutes, with no load on your MySQL.\n" +
+			"The MySQL port:  bintrail-console port status"
+		mustHave(t, out, want)
+		mustLack(t, out, "--every", "snapshot schedule", "It is updated", "fast mode")
 	})
 	t.Run("an interval the operator chose is the one said", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", refreshSchedule("1h"))
-		mustHave(t, out, "every hour, with no load")
+		mustHave(t, out, "rewritten every hour, with no load")
 		mustLack(t, out, "every 5 minutes")
 	})
 	t.Run("the default starts a moment after the read: it waits for it", func(t *testing.T) {
 		fastSettle(t, 5*time.Second)
 		out, d := runEnding(t, "mysql", noSchedule(true), noSchedule(true), refreshSchedule("5m"))
-		mustHave(t, out, "It is updated from the recorded changes every 5 minutes")
+		mustHave(t, out, "The files are rewritten every 5 minutes")
 		mustLack(t, out, "--every")
 		n := 0
 		for _, call := range d.calls {
@@ -167,7 +184,8 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 		out, _ := runEnding(t, "mysql", map[string]any{"schedule": map[string]any{"every": "5m", "runnable": true,
 			"next_method": "backup", "next_method_why": "the index connection is not open"}, "default_on_first": false})
 		t.Logf("\n%s", out)
-		mustHave(t, out, "every 5 minutes", "reads every table of your MySQL again", "the index connection is not open")
+		mustHave(t, out, "Answers include the changes captured since then and say how old they are (SHOW WARNINGS).\nIt is updated every 5 minutes. The next update reads every table of your MySQL again",
+			"the index connection is not open")
 		mustLack(t, out, "no load")
 	})
 	t.Run("the next update cannot start", func(t *testing.T) {
@@ -191,6 +209,82 @@ func TestSnapshotDoneSaysTheRealSchedule(t *testing.T) {
 	t.Run("spaces around the interval", func(t *testing.T) {
 		out, _ := runEnding(t, "mysql", refreshSchedule(" 5m "))
 		mustHave(t, out, "every 5 minutes, with no load")
+	})
+}
+
+// #3563: the schedule is how often the files are rewritten. In fresh mode it
+// is not how old an answer is, and said alone it read as answers 5 minutes
+// old; in fast mode it is their age, and the line says so.
+func TestSnapshotDoneSaysHowOldAnswersAre(t *testing.T) {
+	const portLine = "\nThe MySQL port:  bintrail-console port status"
+	for _, c := range []struct {
+		name   string
+		fields map[string]any
+		want   string
+		lack   []string
+	}{
+		{"fresh, saved", map[string]any{"flavor": "mysql", "sql_fresh": true, "sql_fresh_saved": true},
+			"Answers include the changes captured since then and say how old they are (SHOW WARNINGS).\n" +
+				"The files are rewritten every 5 minutes, with no load on your MySQL." + portLine,
+			[]string{"fast mode", "It is updated"}},
+		{"fast, saved", map[string]any{"flavor": "mysql", "sql_fresh": false, "sql_fresh_saved": true},
+			"Answers are as old as its last update: this server answers in fast mode.\n" +
+				"It is updated from the recorded changes every 5 minutes, with no load on your MySQL." + portLine,
+			[]string{"SHOW WARNINGS", "captured since then", "rewritten"}},
+		{"MariaDB, fresh", map[string]any{"flavor": "mariadb"},
+			"Answers include the changes captured since then and say how old they are (SHOW WARNINGS).\n" +
+				"The files are rewritten every 5 minutes, with no load on your MariaDB." + portLine,
+			[]string{"your MySQL", "fast mode"}},
+		{"MariaDB, fast", map[string]any{"flavor": "mariadb", "sql_fresh": false, "sql_fresh_saved": true},
+			"Answers are as old as its last update: this server answers in fast mode.\n" +
+				"It is updated from the recorded changes every 5 minutes, with no load on your MariaDB." + portLine,
+			[]string{"your MySQL", "SHOW WARNINGS"}},
+		{"PostgreSQL, fresh", map[string]any{"flavor": "postgres"},
+			"Answers include the changes captured since then. SHOW dbtrail.router_status says how old the last one was.\n" +
+				"The files are rewritten every 5 minutes, with no load on your PostgreSQL.\n" +
+				"The PostgreSQL port:  bintrail-console port status",
+			[]string{"MySQL", "SHOW WARNINGS", "fast mode"}},
+		{"PostgreSQL, fast", map[string]any{"flavor": "postgres", "sql_fresh": false, "sql_fresh_saved": true},
+			"Answers are as old as its last update: this server answers in fast mode.\n" +
+				"It is updated from the recorded changes every 5 minutes, with no load on your PostgreSQL.\n" +
+				"The PostgreSQL port:  bintrail-console port status",
+			[]string{"MySQL", "SHOW", "rewritten"}},
+		// The one DBTrail was started with answers in fast mode, as `server
+		// list` says, whatever the entry carries.
+		{"the server DBTrail was started with", map[string]any{"flavor": "mysql", "kind": "ephemeral", "has_source": false, "sql_fresh": true},
+			"Answers are as old as its last update: this server answers in fast mode.\n" +
+				"It is updated from the recorded changes every 5 minutes, with no load on your MySQL." + portLine,
+			[]string{"SHOW WARNINGS", "rewritten"}},
+		// No source: the port does not answer it, so nothing about answers.
+		{"no source", map[string]any{"flavor": "mysql", "has_source": false},
+			`is ready: 4 tables.` + "\nIt is updated from the recorded changes every 5 minutes, with no load on your MySQL." + portLine,
+			[]string{"Answers", "rewritten"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, _ := runEndingAs(t, c.fields, refreshSchedule("5m"))
+			t.Logf("\n%s", out)
+			mustHave(t, out, c.want)
+			mustLack(t, out, c.lack...)
+		})
+	}
+	t.Run("an hour, in both modes", func(t *testing.T) {
+		out, _ := runEndingAs(t, map[string]any{"flavor": "mysql"}, refreshSchedule("1h"))
+		mustHave(t, out, "The files are rewritten every hour, with no load on your MySQL.")
+		out, _ = runEndingAs(t, map[string]any{"flavor": "mysql", "sql_fresh": false, "sql_fresh_saved": true}, refreshSchedule("1h"))
+		mustHave(t, out, "It is updated from the recorded changes every hour, with no load on your MySQL.")
+	})
+	t.Run("the next update is a full read, fast mode", func(t *testing.T) {
+		out, _ := runEndingAs(t, map[string]any{"flavor": "postgres", "sql_fresh": false, "sql_fresh_saved": true},
+			map[string]any{"schedule": map[string]any{"every": "5m", "runnable": true, "next_method": "backup"}, "default_on_first": false})
+		t.Logf("\n%s", out)
+		mustHave(t, out, "Answers are as old as its last update: this server answers in fast mode.\nIt is updated every 5 minutes. The next update reads every table of your PostgreSQL again.")
+		mustLack(t, out, "MySQL")
+	})
+	t.Run("no claim about answers where the schedule is not said", func(t *testing.T) {
+		for _, a := range []map[string]any{noSchedule(false), {"schedule": map[string]any{"every": "5m", "runnable": false, "reason": "read-only"}, "default_on_first": false}} {
+			out, _ := runEnding(t, "mysql", a)
+			mustLack(t, out, "Answers", "rewritten")
+		}
 	})
 }
 

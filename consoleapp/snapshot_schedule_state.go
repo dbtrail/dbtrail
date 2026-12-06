@@ -173,10 +173,46 @@ func orNoReason(s string) string {
 	return s
 }
 
+// portAnswersFresh says whether the SQL port answers server s (answered)
+// and whether in fresh mode, by the rule `server list` shows (ctlServer.mode):
+// the server DBTrail was started with is fast, one with no source is not
+// answered, any other has its saved choice or the default. It is the saved
+// mode, not what the router applies: SQL_FRESH in the compose .env overrides
+// it for every server, and only `port mode` reads that.
+func portAnswersFresh(s ctlServer) (answered, fresh bool) {
+	switch {
+	case s.Kind == "ephemeral":
+		return true, false
+	case !s.HasSource:
+		return false, false
+	}
+	return true, s.SQLFresh
+}
+
+// answersAgeLine says how old the port's answers for server s are (#3563):
+// in fresh mode they include the changes captured since the last update, so
+// the schedule is not their age; in fast mode it is. "" for a server the
+// port does not answer.
+func answersAgeLine(s ctlServer) string {
+	answered, fresh := portAnswersFresh(s)
+	switch {
+	case !answered:
+		return ""
+	case !fresh:
+		return "Answers are as old as its last update: this server answers in fast mode."
+	case s.Flavor == console.FlavorPostgres:
+		// The PostgreSQL port has no SHOW WARNINGS: the age of the last
+		// answer is a row of its status statement.
+		return "Answers include the changes captured since then. SHOW dbtrail.router_status says how old the last one was."
+	}
+	return "Answers include the changes captured since then and say how old they are (SHOW WARNINGS)."
+}
+
 // scheduleDoneLine is the line `snapshot run` prints after a read that ended
-// well: how the copy is kept current from now on.
-func scheduleDoneLine(name, flavor string, st ctlScheduleState, err error) string {
-	db := yourDatabase(flavor)
+// well: how the copy is kept current from now on, and how old the port's
+// answers are.
+func scheduleDoneLine(s ctlServer, st ctlScheduleState, err error) string {
+	name, db := s.Name, yourDatabase(s.Flavor)
 	switch {
 	case errors.Is(err, errScheduleNotServed):
 		return "Whether it is updated by itself is on the " + console.PageSnapshots + " page."
@@ -192,6 +228,10 @@ func scheduleDoneLine(name, flavor string, st ctlScheduleState, err error) strin
 	}
 	sc := st.Schedule
 	every := everyWords(sc.Every)
+	answers := answersAgeLine(s)
+	if answers != "" {
+		answers += "\n"
+	}
 	switch {
 	case !sc.Runnable:
 		return fmt.Sprintf("It has an update every %s that this DBTrail does not run: %s", every, sentence(orNoReason(sc.Reason)))
@@ -202,9 +242,15 @@ func scheduleDoneLine(name, flavor string, st ctlScheduleState, err error) strin
 		if w := strings.TrimSpace(sc.NextMethodWhy); w != "" {
 			why = ": " + sentence(w)
 		}
-		return fmt.Sprintf("It is updated every %s. The next update reads every table of %s again%s", every, db, why)
+		return fmt.Sprintf("%sIt is updated every %s. The next update reads every table of %s again%s", answers, every, db, why)
 	}
-	return fmt.Sprintf("It is updated from the recorded changes every %s, with no load on %s.", every, db)
+	// In fresh mode the schedule is when the files are rewritten, not how
+	// old an answer is: said alone, "updated every 5 minutes" read as
+	// answers 5 minutes old (#3563).
+	if _, fresh := portAnswersFresh(s); fresh {
+		return fmt.Sprintf("%sThe files are rewritten every %s, with no load on %s.", answers, every, db)
+	}
+	return fmt.Sprintf("%sIt is updated from the recorded changes every %s, with no load on %s.", answers, every, db)
 }
 
 // scheduleStatusText is what `snapshot status` adds to the last read: the
