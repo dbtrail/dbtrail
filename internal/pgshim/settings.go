@@ -631,9 +631,11 @@ func (s *session) pathSchema(path []string) (string, *pgErr) {
 			strings.Join(real, ", "))}
 	}
 	schema := real[0]
-	if schema == s.defaultSchema || s.bound == nil {
+	if schema == s.defaultSchema || !s.hasCopy() {
 		// The connection's own schema needs no asking, and the time-travel
 		// port has no copy to ask: its schema is checked by each statement.
+		// Nor have the monitor's and the admin's connections, which run no
+		// statement on a copy.
 		return schema, nil
 	}
 	return schema, s.copyHasSchema(schema)
@@ -1058,7 +1060,9 @@ var copyZonesAgreed sync.Map // duck zone + "|" + year -> struct{}
 // is let through (atStatement false) and the next statement asks again
 // (atStatement true), which then fails with what the copy answered.
 func (s *session) zoneOnCopy(z zoneSetting, atStatement bool) *pgErr {
-	if z.duck == "" || s.bound == nil {
+	if z.duck == "" || !s.hasCopy() {
+		// No copy to ask: the time-travel port refuses the zone itself, and
+		// the monitor's and the admin's connections run nothing on one.
 		return nil
 	}
 	year := time.Now().UTC().Year()

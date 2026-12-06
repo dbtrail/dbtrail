@@ -1539,6 +1539,12 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				// With no change captured at all, its own reason.
 				holds := func(c context.Context) (bool, error) { return indexHoldsChange(c, b.db) }
 				unsaid = mysqlTailsUnsaidReason(ctx, holds, unsaid)
+				// Nothing captured, and capture known to be caught up with
+				// nothing changed since the snapshot: nothing is missing,
+				// nothing to say (#3547). Not known: the warning stays.
+				if unsaid == mysqlNothingCapturedReason && s.mysqlNothingMissing(ctx, b, tails, tailTables) {
+					unsaid = ""
+				}
 			}
 			if missing != "" {
 				if ctx.Err() != nil {

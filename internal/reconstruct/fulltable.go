@@ -1047,7 +1047,7 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	if (parquetMode || psqlMode) && pgSource {
 		// PostgreSQL (#1596): the run's end, read once, by LSN. None of the
 		// MySQL marks below: they are binlog coordinates.
-		run, err := resolvePGRunEnd(ctx, db, cfg.At)
+		run, err := resolvePGRefreshRunEnd(ctx, db, cfg.At)
 		if err != nil {
 			return nil, err
 		}

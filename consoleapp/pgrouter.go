@@ -81,7 +81,8 @@ asks for no password.
 It runs beside 'bintrail-console watch' and reads the servers the web
 interface manages, never writing them. Connect with the server's id or name as
 the database (dbname), any username (except that a server's application login
-opens that server alone, and the monitor login opens none), and the password
+opens that server alone, and the monitor login opens none; with --console-url
+the web console's username is that login's, over TLS only), and the password
 created for SQL clients in the web interface (or the access token). The port is open while that
 password exists, and closes with every connection when it is withdrawn.
 
@@ -143,6 +144,7 @@ func addPGRouterFlags(cmd *cobra.Command) {
 	f.String("threads", pgRouterThreadsAuto, fmt.Sprintf("How many threads each statement may use, 1 to %d, or auto: the vCPUs this process may use (its container's CPU limit included) shared among the --workers, rounded up, with the same for the one kept for short statements; empty is auto too. Env BINTRAIL_PG_ROUTER_THREADS.", maxPGRouterThreads))
 	f.Int("max-connections", defaultPGRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with an error. Env BINTRAIL_PG_ROUTER_MAX_CONNECTIONS.", maxPGRouterMaxConns))
 	f.Int("max-source-connections", defaultPGRouterMaxSourceConns, fmt.Sprintf("How many connections to the servers' own PostgreSQL this process holds at once, across every server, 1 to %d. A client holds one while a statement the source answers, or its transaction block, runs there; past the limit, the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused with an error (53300). Env BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS.", maxPGRouterMaxSourceConns))
+	f.String("console-url", "", "Address of the web interface (bintrail-console watch), e.g. http://127.0.0.1:8090: given it, the web console's login may log in to the PostgreSQL port, over TLS only, with its password checked by the web interface's own login. Its connection opens no server, and its username is no longer free on the port: it is asked for the console's password. The router sends the password the client typed there, so http:// is taken only to this machine (127.0.0.1, [::1], localhost); any other host needs https://. Empty: the web console's login cannot log in. Env BINTRAIL_PG_ROUTER_CONSOLE_URL.")
 	f.String("status-addr", "", "Address to serve the port's status on (host:port, e.g. 127.0.0.1:9092): /status, as JSON, says per server which side answered each statement and why, and /metrics this process's Prometheus metrics. Empty: none. It asks for no password. Env BINTRAIL_PG_ROUTER_STATUS_ADDR.")
 	f.Bool("status-statements", false, "Keep a row per statement shape and side in /status (values blanked, table and column names kept): whoever reaches --status-addr then reads the names of the tables and columns your clients query. Env BINTRAIL_PG_ROUTER_STATUS_STATEMENTS.")
 	f.Float64("cost-threshold", pgshim.DefaultCostThreshold, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy only when it is expensive on the source: when the Total Cost at the top of its plan (EXPLAIN on the source, before it runs) is at least this, or a sequential scan in the plan is estimated at --scan-rows rows or more; otherwise the source answers it, by its indexes (a read by a primary key costs about 1 to 12). 0 turns this rule off. Env BINTRAIL_PG_ROUTER_COST_THRESHOLD.")
@@ -177,6 +179,10 @@ type pgRouterSettings struct {
 	// StatusStatements keeps its per-statement table.
 	StatusAddr       string
 	StatusStatements bool
+	// ConsoleURL is the web interface's address (--console-url), "" for
+	// none: the web console's login may log in to the port, checked there
+	// (pgadmin_login.go).
+	ConsoleURL string
 	// Cost is when a statement the copy answers as PostgreSQL does goes
 	// there rather than to the source (--cost-threshold,
 	// --scan-rows).
@@ -304,6 +310,12 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 			return env, v
 		}
 		return "--" + flag + " (" + env + ")", v
+	}
+	if st.ConsoleURL, err = checkConsoleURL("BINTRAIL_PG_ROUTER_CONSOLE_URL (--console-url)", str("console-url", "BINTRAIL_PG_ROUTER_CONSOLE_URL")); err != nil {
+		return st, err
+	}
+	if err := checkPGConsoleURL("BINTRAIL_PG_ROUTER_CONSOLE_URL (--console-url)", st.ConsoleURL); err != nil {
+		return st, err
 	}
 	certName, cert := named("tls-cert", "BINTRAIL_PG_ROUTER_TLS_CERT")
 	keyName, key := named("tls-key", "BINTRAIL_PG_ROUTER_TLS_KEY")
@@ -575,6 +587,18 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	_, statErr := os.Stat(st.ServersFile)
 	fmt.Fprint(os.Stderr, pgRouterStartupLines(st, memory, memoryFrom, memoryErr, srv.ServerCount(), statErr == nil))
 	fmt.Fprint(os.Stderr, awsKeysLine)
+	var adminProblem string
+	if st.ConsoleURL != "" {
+		adminProblem = pgAdminStartProblem(srv)
+	}
+	fmt.Fprint(os.Stderr, pgRouterAdminLine(st.ConsoleURL, st.TLS != nil, adminProblem))
+	switch {
+	case adminProblem != "":
+		// In the log as well: the startup lines are plain text on stderr.
+		slog.Warn("PostgreSQL router: the web console's login cannot log in to the PostgreSQL port now: " + adminProblem)
+	case st.ConsoleURL != "" && st.TLS == nil:
+		slog.Warn(pgAdminLocalOnlyLine)
+	}
 	forced, read := console.SQLModeSetting()
 	fmt.Fprint(os.Stderr, pgRouterFreshLines(forced, read, srv.FreshPostgresServerNames()))
 	// Whether the statements, the tails and an index MySQL on this machine
@@ -606,6 +630,12 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	}
 	port := &pgRouterPort{srv: srv, addr: st.Listen, maxConns: st.MaxConns, poll: console.DefaultFollowInterval, out: os.Stderr, tls: served.Config,
 		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes}
+	if st.ConsoleURL != "" {
+		port.admin = newPGAdminLogin(srv, st.ConsoleURL, nil)
+		// The operator's certificate, which a client can check: the admin
+		// logs in from other machines too (pgAdminLogin.allow).
+		port.admin.operatorCert = st.TLS != nil
+	}
 	return port.serve(ctx)
 }
 
@@ -686,6 +716,9 @@ type pgRouterPort struct {
 	// written on the copy (pgshim writtenorder.go); nil: serve makes one,
 	// kept however many times the port is opened again.
 	writtenOrders *pgWrittenOrders
+	// admin is the web console's login on the port (pgadmin_login.go); nil
+	// takes none.
+	admin *pgAdminLogin
 
 	mu    sync.Mutex
 	bound string
@@ -794,7 +827,7 @@ func (p *pgRouterPort) serve(ctx context.Context) error {
 		p.bound, p.stop, p.passwords = ln.Addr().String(), cancel, passwords
 		p.mu.Unlock()
 		slog.Info("PostgreSQL router: the port is open", "listen", ln.Addr().String())
-		err = servePGPortRouted(child, p.srv, ln, p.maxConns, budget, p.tls, sources, p.routes, p.cost, p.lanes, orders)
+		err = servePGPortAdmin(child, p.srv, ln, p.maxConns, budget, p.tls, sources, p.routes, p.cost, p.lanes, orders, p.admin)
 		cancel()
 		p.mu.Lock()
 		p.bound, p.stop, p.passwords = "", nil, nil
@@ -1033,6 +1066,12 @@ func servePGPortWith(ctx context.Context, srv *console.Server, ln net.Listener, 
 // short statements, and the shapes that needed the order written, nil for
 // the login's own.
 func servePGPortRouted(ctx context.Context, srv *console.Server, ln net.Listener, maxConns int, budget *pgshim.ResultBudget, tlsConfig *tls.Config, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy, lanes *pgCopyLanes, orders *pgWrittenOrders) error {
+	return servePGPortAdmin(ctx, srv, ln, maxConns, budget, tlsConfig, sources, routes, cost, lanes, orders, nil)
+}
+
+// servePGPortAdmin is servePGPortRouted with the web console's login
+// (pgadmin_login.go), nil taking none.
+func servePGPortAdmin(ctx context.Context, srv *console.Server, ln net.Listener, maxConns int, budget *pgshim.ResultBudget, tlsConfig *tls.Config, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy, lanes *pgCopyLanes, orders *pgWrittenOrders, admin *pgAdminLogin) error {
 	logger := slog.Default()
 	// Accept returns when the listener is closed; the connections end with
 	// ctx (pgshim closes each one's socket), and Serve waits for them.
@@ -1044,7 +1083,8 @@ func servePGPortRouted(ctx context.Context, srv *console.Server, ln net.Listener
 	// travel is refused on this wire, so nothing waits on it; the engine
 	// asks for it all the same.
 	gate := shim.NewGate(defaultFlashbackMaxFullTable)
-	return pgshim.Serve(ctx, ln, pgshim.Config{Login: pgPortLogin(srv, pgRouterQueryTimeout, gate, logger, sources, routes, cost, lanes, orders), Logger: logger, MaxConns: maxConns, ResultBudget: budget, TLS: tlsConfig})
+	return pgshim.Serve(ctx, ln, pgshim.Config{Login: pgPortLogin(srv, pgRouterQueryTimeout, gate, logger, sources, routes, cost, lanes, orders), Admin: admin.pgshimAdmin(),
+		Logger: logger, MaxConns: maxConns, ResultBudget: budget, TLS: tlsConfig})
 }
 
 // pgLoginOtherServer is the refusal of a connection opened with the
