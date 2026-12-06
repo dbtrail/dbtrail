@@ -55,11 +55,15 @@ SHARD_COUNT=5
 # then (SPLIT_PARTS): its TestIntegration tests (412-458 s) in shard 1, the
 # rest of it (378-418 s) in shard 4. internal/readrouter, internal/oracle and
 # internal/pgshim (142-204 s) moved from shard 4 to shard 1 to make room.
-# Measured totals of that run with this placement (8.0 / 8.4 / 9.7): shard
-# 1 about 725 / 705 / 655 s, shard 4 about 900 / 985 / 760 s, the others as
-# before (shard 2, the longest, 1059 / 962 / 1106 s). No sixth shard: the
-# shards of that run already waited up to 7.5 minutes for a runner, and
-# three more jobs would wait in the same queue.
+# Seconds of tests per shard in the first run with this placement (run
+# 47582278809, 8.0 / 8.4 / 9.7):
+#   1: 607 / 745 / 716    2: 1002 / 1068 / 943    3: 834 / 891 / 864
+#   4: 708 / 859 / 969    5: 928 / 885 / 809
+# internal/console's parts took 392 / 453 / 438 s (shard 1) and
+# 346 / 383 / 418 s (shard 4). Shard 4 swings with internal/reconstruct,
+# which took 344 to 602 s between runs that week (551 s on 9.7 there). No
+# sixth shard: the shards of main's runs already waited up to 7.5 minutes
+# for a runner, and three more jobs would wait in the same queue.
 #
 # A split package is named in no shard here: SPLIT_PARTS and SPLIT_REST
 # below decide where it runs.
