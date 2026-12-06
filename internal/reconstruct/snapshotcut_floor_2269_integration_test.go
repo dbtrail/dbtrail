@@ -68,7 +68,7 @@ func cutIndex(t *testing.T) *sql.DB {
 func mustCut(t *testing.T, db *sql.DB, at time.Time) *query.BinlogPos {
 	t.Helper()
 	// As a fold resolves it: the search that may use a floor.
-	cut, err := resolveRefreshCut(context.Background(), db, at)
+	cut, _, err := resolveRefreshCut(context.Background(), db, at)
 	if err != nil {
 		t.Fatalf("resolveRefreshCut(%s): %v", at.Format(time.RFC3339), err)
 	}

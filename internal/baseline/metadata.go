@@ -120,6 +120,14 @@ const (
 	// (query.Options.SinceEventID) when the index was written by a stream.
 	// Absent on a dump, and on any file written before this key existed.
 	MetaKeyLastEventID = "bintrail.last_event_id"
+	// MetaKeyCutEventID is the cut of the refresh that wrote this file, by id
+	// (#3497): the highest binlog_events.event_id the run folded through, for
+	// every table, on an index a stream alone wrote. The next refresh reads the
+	// changes after it by id instead of by binlog position, which still holds
+	// when capture moved between servers that number their binlog files apart.
+	// Absent on a dump, on a file written before this key existed, and on an
+	// index another writer also wrote: those are read by position as before.
+	MetaKeyCutEventID = "bintrail.cut_event_id"
 	// MetaKeyDDLMark names the newest schema_changes row that was already in
 	// the index when this file's check for a TRUNCATE, DROP or RENAME ran, or,
 	// on a dump, when the dump started (#1912). Every row up to it has been
@@ -189,6 +197,8 @@ type DumpMetadata struct {
 	DeltaRows int64
 	// LastEventID is MetaKeyLastEventID; 0 when absent.
 	LastEventID uint64
+	// CutEventID is MetaKeyCutEventID; 0 when absent.
+	CutEventID uint64
 	// DDLMark is MetaKeyDDLMark, verbatim; "" when absent.
 	DDLMark string
 	// EventMark is MetaKeyEventMark, verbatim; "" when absent.
@@ -578,6 +588,9 @@ func ReadParquetMetadata(path string) (DumpMetadata, error) {
 	if v, ok := pf.Lookup(MetaKeyLastEventID); ok {
 		m.LastEventID = parseLastEventID(path, v)
 	}
+	if v, ok := pf.Lookup(MetaKeyCutEventID); ok {
+		m.CutEventID = parseCutEventID(path, v)
+	}
 	if v, ok := pf.Lookup(MetaKeyRowCount); ok {
 		n, parseErr := strconv.ParseInt(v, 10, 64)
 		if parseErr != nil {
@@ -746,6 +759,8 @@ func applyS3FooterKV(m *DumpMetadata, path, key, val string) (corrupt bool) {
 		m.FoldCut = val
 	case MetaKeyLastEventID:
 		m.LastEventID = parseLastEventID(path, val)
+	case MetaKeyCutEventID:
+		m.CutEventID = parseCutEventID(path, val)
 	case MetaKeyRowCount:
 		if n, parseErr := strconv.ParseInt(val, 10, 64); parseErr == nil {
 			m.RowCount = n
@@ -808,6 +823,17 @@ func parseLastEventID(path, raw string) uint64 {
 	n, err := strconv.ParseUint(raw, 10, 64)
 	if err != nil {
 		slog.Warn("baseline footer: unreadable last event id; the next fetch keeps its time floor", "path", path, "value", raw)
+		return 0
+	}
+	return n
+}
+
+// parseCutEventID reads MetaKeyCutEventID. A value that does not parse is 0,
+// "absent": the next refresh then reads the window by position, as before.
+func parseCutEventID(path, raw string) uint64 {
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		slog.Warn("baseline footer: unreadable cut event id; the next update reads its changes by binlog position", "path", path, "value", raw)
 		return 0
 	}
 	return n

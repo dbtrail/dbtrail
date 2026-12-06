@@ -1064,9 +1064,10 @@ func buildFilters(opts query.Options, cols map[string]bool) ([]string, []any) {
 			// internal/query's buildQuery does.
 			where = append(where, "start_pos >= ?")
 			args = append(args, posArg(opts.SincePos.Pos))
-		} else {
+		} else if !opts.ByEventID {
 			// Exact binlog lower bound, mirroring UntilPos's rollover-safe file
-			// ordering (#840) below, inverted for a lower bound.
+			// ordering (#840) below, inverted for a lower bound. A window read by
+			// id (ByEventID, #3497) compares no position: its gate is below.
 			where = append(where, "(length(binlog_file) > length(?)"+
 				" OR (length(binlog_file) = length(?) AND binlog_file > ?)"+
 				" OR (binlog_file = ? AND start_pos >= ?))")
@@ -1076,6 +1077,10 @@ func buildFilters(opts query.Options, cols map[string]bool) ([]string, []any) {
 		where = append(where, "event_timestamp >= ?")
 		args = append(args, *opts.Since)
 	}
+	if opts.ByEventID && opts.SinceEventID > 0 {
+		where = append(where, "event_id > ?")
+		args = append(args, int64(opts.SinceEventID))
+	}
 	if opts.Until != nil {
 		where = append(where, "event_timestamp <= ?")
 		args = append(args, *opts.Until)
@@ -1084,6 +1089,11 @@ func buildFilters(opts query.Options, cols map[string]bool) ([]string, []any) {
 		// A PostgreSQL anchor (#1596): the commit LSN, by number.
 		where = append(where, "end_pos <= ?")
 		args = append(args, posArg(opts.UntilPos.Pos))
+	} else if opts.ByEventID {
+		if opts.UntilEventID > 0 {
+			where = append(where, "event_id <= ?")
+			args = append(args, int64(opts.UntilEventID))
+		}
 	} else if opts.UntilPos != nil {
 		// Exact binlog upper bound, mirroring the live-MySQL path (query.go):
 		// events whose end position is at-or-before the anchor. File order is

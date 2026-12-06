@@ -39,6 +39,9 @@ type partitionHead struct {
 	// when that row carries no usable coordinate.
 	pos     BinlogPos
 	unknown bool
+	// maxID is that row's event_id: the highest id the partition holds,
+	// whatever its coordinate (#3497).
+	maxID uint64
 }
 
 // PartitionHeads answers one question for a fetch that starts at a binlog
@@ -133,8 +136,10 @@ type archiveHead struct {
 	// file holds an event an anchored fetch returns. hasPos is false for a
 	// recorded file in which no row carries such a coordinate.
 	recorded bool
-	hasPos   bool
-	pos      BinlogPos
+	// maxID is max_event_id when recorded (#3497).
+	maxID  uint64
+	hasPos bool
+	pos    BinlogPos
 	// archivedAt is when the row was written, in UTC by the index server's
 	// clock.
 	archivedAt time.Time
@@ -237,7 +242,7 @@ func loadPartitionHeadsOnce(ctx context.Context, db *sql.DB) (*PartitionHeads, e
 			}
 			// The primary key leads with event_id, so each branch is one
 			// seek from the end of its partition's own index.
-			fmt.Fprintf(&q, "(SELECT %d AS part, binlog_file, start_pos FROM binlog_events%s ORDER BY event_id DESC LIMIT 1)",
+			fmt.Fprintf(&q, "(SELECT %d AS part, binlog_file, start_pos, event_id FROM binlog_events%s ORDER BY event_id DESC LIMIT 1)",
 				i, partitionClause([]string{h.parts[i].name}))
 		}
 		rows, err := db.QueryContext(ctx, q.String())
@@ -248,7 +253,8 @@ func loadPartitionHeadsOnce(ctx context.Context, db *sql.DB) (*PartitionHeads, e
 			var i int
 			var file string
 			var pos uint64
-			if err := rows.Scan(&i, &file, &pos); err != nil {
+			var maxID uint64
+			if err := rows.Scan(&i, &file, &pos, &maxID); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("read the newest event of each partition: %w", err)
 			}
@@ -257,6 +263,7 @@ func loadPartitionHeadsOnce(ctx context.Context, db *sql.DB) (*PartitionHeads, e
 				return nil, fmt.Errorf("read the newest event of each partition: the server answered for partition %d, outside %d to %d", i, lo, hi-1)
 			}
 			h.parts[i].empty = false
+			h.parts[i].maxID = maxID
 			if file == "" {
 				h.parts[i].unknown = true
 			} else {
@@ -371,7 +378,7 @@ func loadArchiveHeads(ctx context.Context, db *sql.DB, writtenSince time.Time) (
 		if !ok {
 			continue
 		}
-		a := archiveHead{name: name, lower: label, recorded: maxID.Valid,
+		a := archiveHead{name: name, lower: label, recorded: maxID.Valid, maxID: maxID.V,
 			archivedAt: now.UTC().Add(-time.Duration(age) * time.Second)}
 		if minTS.Valid && minTS.Time.Before(label) {
 			a.lower = minTS.Time.UTC()
@@ -488,6 +495,58 @@ func (h *PartitionHeads) below(since time.Time, anchor BinlogPos) []string {
 		}
 	}
 	return names
+}
+
+// belowByID is below for a window read by id (Options.ByEventID, #3497): the
+// partitions the floor leaves out that hold an event with an id above after.
+// A partition's newest id is its highest whatever server wrote its rows, so
+// no binlog coordinate is compared: after capture moved between servers that
+// number their files apart, a coordinate can sort before the anchor while
+// the event came after it.
+func (h *PartitionHeads) belowByID(since time.Time, after uint64) []string {
+	floor := CoarseSinceFloor(since)
+	proven := h.orderProven(since)
+	var names []string
+	for _, p := range h.parts {
+		if p.empty || !(p.open || p.lower.Before(floor)) {
+			continue
+		}
+		if !proven || p.maxID > after {
+			names = append(names, p.name)
+		}
+	}
+	return names
+}
+
+// archivesMayHoldByID is archivesMayHold for a window read by id: a recorded
+// archive may hold an event this window must read when its highest id is
+// above both after and checked (the id the refresh that published the
+// snapshot looked through, 0 when unknown); an archive with no record is
+// read when it was written after since, less the clock margin, as in the
+// rule by position.
+func archivesMayHoldByID(archives []archiveHead, since time.Time, after, checked uint64) (from time.Time, n int) {
+	floor := CoarseSinceFloor(since)
+	writtenAfter := since.Add(-archiveWrittenMargin)
+	seen := max(after, checked)
+	for _, a := range archives {
+		if !a.lower.Before(floor) {
+			continue
+		}
+		var may bool
+		if a.recorded {
+			may = a.maxID > seen
+		} else {
+			may = !a.archivedAt.Before(writtenAfter)
+		}
+		if !may {
+			continue
+		}
+		n++
+		if from.IsZero() || a.lower.Before(from) {
+			from = a.lower
+		}
+	}
+	return from, n
 }
 
 // archivesBelow is below for the archives (#2152): the oldest time an
@@ -772,8 +831,22 @@ func (h *PartitionHeads) sinceFor(ctx context.Context, db *sql.DB, opts Options)
 		return opts.Since, nil
 	}
 	since := *opts.Since
-	names := h.below(since, *opts.SincePos)
-	archFrom, archN := h.archivesBelow(since, *opts.SincePos, opts.ArchivesCheckedThrough, opts.UntilPos)
+	var names []string
+	var archFrom time.Time
+	var archN int
+	if opts.ByEventID {
+		names = h.belowByID(since, opts.SinceEventID)
+		// An id checked through past this window's own end is not one this
+		// window can trust (as usableCheckedThrough says of a position).
+		checked := opts.ArchivesCheckedThroughID
+		if opts.UntilEventID > 0 && checked > opts.UntilEventID {
+			checked = 0
+		}
+		archFrom, archN = archivesMayHoldByID(h.archives, since, opts.SinceEventID, checked)
+	} else {
+		names = h.below(since, *opts.SincePos)
+		archFrom, archN = h.archivesBelow(since, *opts.SincePos, opts.ArchivesCheckedThrough, opts.UntilPos)
+	}
 	if len(names) == 0 {
 		if archN == 0 {
 			return opts.Since, nil
