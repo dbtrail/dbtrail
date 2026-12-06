@@ -1,0 +1,40 @@
+# Lints and renders the Helm charts (deploy/helm/dbtrail, and
+# deploy/helm/dbtrail-postgres for PostgreSQL servers), and checks that wrong
+# values are refused in words. It runs when a chart changes, and when
+# docker-compose.yml does: each chart's history store must stay the same
+# MySQL, with the same options. And when docs/CHANGELOG.md does: each
+# Chart.yaml must name the newest release (check-version.sh). And when
+# release.yaml does: it must check both charts against the tag.
+name: helm-chart
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml', '.github/workflows/release.yaml']
+  pull_request:
+    paths: ['deploy/helm/**', 'docker-compose.yml', 'docs/CHANGELOG.md', '.github/workflows/helm-chart.yml', '.github/workflows/release.yaml']
+
+concurrency:
+  group: helm-chart-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  chart:
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        helm: [v3.22.1, v4.3.2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ matrix.helm }}
+      - name: Lint, render, and refuse wrong values
+        run: bash deploy/helm/test.sh
+      - name: The same for the PostgreSQL chart
+        run: bash deploy/helm/test-postgres.sh

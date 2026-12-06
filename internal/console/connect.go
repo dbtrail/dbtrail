@@ -50,6 +50,15 @@ type connectCheckResponse struct {
 	// request when nothing was saved about it, with the password it made,
 	// which no later answer carries (#2686). Absent when nothing was added.
 	Port *newServerPortDTO `json:"port,omitempty"`
+	// SchemasReadable: no databases were named, and these are the ones the
+	// capture user can read, saved as the server's schemas: what DBTrail
+	// records and copies. A database made later is recorded once it is
+	// named. Absent when databases were named, and when the user reads every
+	// database (SELECT on *.*): then every one is recorded, as before.
+	SchemasReadable []string `json:"schemas_readable,omitempty"`
+	// SchemasUnlisted are databases the user can read and the list cannot
+	// hold (a comma in the name, or a space at an end): not recorded.
+	SchemasUnlisted []string `json:"schemas_unlisted,omitempty"`
 	// Kept reports that something WAS left behind: the launch failed and
 	// removing the entry, or the database its start had already created,
 	// failed too. It is reported rather than
@@ -195,11 +204,15 @@ func (s *Server) handleServersCheck(w http.ResponseWriter, r *http.Request) {
 		s.saveConnectDraft(req, entry.Name)
 	}
 
+	// No databases named: the ones its user can read, asked BEFORE the checks
+	// so they check the databases that will be recorded and copied.
+	pick := s.pickReadableSchemas(r.Context(), &entry)
 	report, err := s.monitorCtrl.DoctorUnsaved(r.Context(), entry)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "the startup checks could not run: "+err.Error())
 		return
 	}
+	pick.readableFailure(report, sourceAccount(entry.SourceDSN))
 	if report.Failed > 0 {
 		slog.Info("connect: startup checks failed, nothing was saved",
 			"name", name, "failed", report.Failed, "passed", report.Passed,
@@ -234,7 +247,8 @@ func (s *Server) handleServersCheck(w http.ResponseWriter, r *http.Request) {
 		slog.Info("connect: server saved with its capture stopped", "server", added.Name, "id", added.ID)
 		writeJSON(w, http.StatusOK, connectCheckResponse{
 			OK: true, Name: added.Name, Doctor: report, Server: &dto, Monitor: &status,
-			Port: s.portOnForNewServer(r, first),
+			Port:            s.portOnForNewServer(r, first),
+			SchemasReadable: pick.listed(), SchemasUnlisted: pick.unlisted(),
 		})
 		return
 	}
@@ -258,7 +272,8 @@ func (s *Server) handleServersCheck(w http.ResponseWriter, r *http.Request) {
 	slog.Info("connect: capture started", "server", added.Name, "id", added.ID)
 	writeJSON(w, http.StatusOK, connectCheckResponse{
 		OK: true, Name: added.Name, Doctor: report, Started: true, Server: &dto, Monitor: &status,
-		Port: s.portOnForNewServer(r, first),
+		Port:            s.portOnForNewServer(r, first),
+		SchemasReadable: pick.listed(), SchemasUnlisted: pick.unlisted(),
 	})
 }
 

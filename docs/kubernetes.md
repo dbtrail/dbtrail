@@ -1,0 +1,327 @@
+# DBTrail on Kubernetes, with Helm
+
+The chart in [`deploy/helm/dbtrail`](../deploy/helm/dbtrail) installs DBTrail
+for **MySQL and MariaDB** sources: capture, the web interface, the MySQL port
+(3309) and the history store. It runs the services of `docker-compose.yml`,
+with their defaults. PostgreSQL servers have a chart of their own,
+`deploy/helm/dbtrail-postgres`, with
+[its guide](../deploy/helm/dbtrail-postgres/README.md).
+
+It starts two pods:
+
+| Pod | What runs in it | Its volume |
+|---|---|---|
+| `dbtrail-0` | the console (capture, snapshots, the web interface) and the router (port 3309), two containers | `dbtrail-state`: saved servers, logins, the snapshots |
+| `dbtrail-history-0` | a MySQL 8.4 LTS of DBTrail's own, the history store | `dbtrail-history` |
+
+Kubernetes runs that MySQL and restarts it; DBTrail's program does not. Its
+disk, its backups and its upgrades are yours ([SUPPORT.md](SUPPORT.md)).
+
+## Install
+
+You need `kubectl`, Helm 3 or 4, and a default StorageClass. A new EKS cluster
+has none: its `gp2` class is not the default. Add the EBS CSI driver add-on, with its IAM
+permissions, then mark a class as the default or name it in `state.storageClass` and
+`historyStore.storageClass`. Without one, both volumes stay `Pending` with "no
+storage class is set".
+
+The two pods ask for 15.2 GB of memory and 2.25 CPUs in all, the 16 GB machine
+that is the smallest DBTrail supports ([capacity.md](capacity.md)), in shares of
+0.4, 0.3 and a quarter ([docker.md](docker.md)). The pod with capture is the
+larger one, 11.2 GB. A pod that stays `Pending` with `Insufficient memory`
+needs a larger node.
+
+Every value you set goes in one file, `my-values.yaml`; an empty file is fine.
+Upgrades read it again (see [Upgrade](#upgrade)). To try DBTrail on a small
+database, these smaller numbers ran on two nodes of 8 GB. Change them all
+together, never only a limit, and keep `historyStore.bufferPool` a quarter of
+the history store's limit:
+
+```yaml
+# my-values.yaml
+console:
+  resources:
+    requests: {cpu: 500m, memory: 2000M}
+    limits: {memory: 2000M}
+router:
+  resources:
+    requests: {cpu: 100m, memory: 1200M}
+    limits: {memory: 1200M}
+state: {size: 10Gi}
+historyStore:
+  bufferPool: 400M
+  resources:
+    requests: {cpu: 250m, memory: 1600M}
+    limits: {memory: 1600M}
+  size: 10Gi
+```
+
+Install the newest release. The chart of each release installs that release
+of DBTrail:
+
+```bash
+tag=$(curl -fsSL https://api.github.com/repos/dbtrail/dbtrail/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+git clone --depth 1 --branch "${tag:?no release found}" https://github.com/dbtrail/dbtrail "dbtrail-$tag"
+touch my-values.yaml
+helm install dbtrail "dbtrail-$tag/deploy/helm/dbtrail" -n dbtrail --create-namespace -f my-values.yaml
+kubectl -n dbtrail rollout status statefulset/dbtrail
+```
+
+### A user in your MySQL
+
+DBTrail connects from a pod, so the user's host is the **pod network** of your
+cluster (`10.42.%` on k3s; on EKS the VPC range, `192.168.%` for a cluster made
+by eksctl; ask your cluster for its own). Any pod of the cluster
+can then try that login: its password, and a NetworkPolicy if you have one, are
+what stop it. For a MySQL outside the cluster, the host is the address your
+nodes leave with.
+
+```sql
+CREATE USER 'dbtrail'@'10.42.%' IDENTIFIED BY <quoted password>;
+GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'10.42.%';
+GRANT SELECT, SHOW VIEW ON shop.* TO 'dbtrail'@'10.42.%';
+
+-- the account port 3309 sends light reads to your MySQL with
+CREATE USER 'dbtrail_fwd'@'10.42.%' IDENTIFIED BY <another quoted password>;
+GRANT SELECT ON shop.* TO 'dbtrail_fwd'@'10.42.%';
+```
+
+For MariaDB the grants are in [mariadb.md](mariadb.md).
+
+Keep the binary logs 2 days or more, so a restart of DBTrail or a long copy
+does not leave a gap:
+
+```sql
+SET PERSIST binlog_expire_logs_seconds = 172800;
+```
+
+### Add it, and take the first copy
+
+The two logins go in on standard input, so no file with the passwords is left
+behind:
+
+```bash
+printf '[client]\nhost=%s\nuser=dbtrail\npassword=%s\n[dbtrail-forward]\nuser=dbtrail_fwd\npassword=%s\n' \
+  "<host of your MySQL>" "<password>" "<another password>" \
+  | kubectl -n dbtrail exec -i dbtrail-0 -- dbtrail server add --defaults-file /dev/stdin --name shop --schemas shop
+kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop
+```
+
+Every `dbtrail` command runs that way: `server list`, `snapshot status shop`,
+`port status`, `user set-password` (with `-it` for a command that asks for a
+password).
+
+With **Percona XtraDB Cluster**, the host is the Service of HAProxy
+(`<cluster>-haproxy.<namespace>.svc.cluster.local`), not one node: capture then
+follows the writer by GTID.
+
+> **After a failover of the cluster, take a full copy:**
+> `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop`. Each node
+> numbers its binary logs on its own. When the writer went to another node and back
+> between two updates of the copy (once on 0.160.0 and once on 0.161.0), the
+> history kept every change, and the copy missed the rows written through the other
+> node (546 and 500), with no warning, until a full copy was taken. The same
+> may also happen with other Galera clusters behind a load balancer. It is not fixed yet
+> ([#3497](https://github.com/dbtrail/dbtrail/issues/3497)).
+
+## Use it
+
+**The MySQL port.** From a pod: host `dbtrail-mysql.dbtrail.svc.cluster.local`,
+port 3309. The user `shop@copy` reads the copy alone, which is what heavy
+reports want; `shop` sends light reads to your MySQL and heavy ones to the
+copy. The password is in the Secret:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo
+kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop@copy -p
+```
+
+The client asks for the password before kubectl shows its output: type it
+even when no question shows, then Enter. An Enter pressed to bring up the
+prompt is taken as an empty password.
+
+An application takes it with a `secretKeyRef` to the key `port-password`. DBTrail
+also makes a password of its own when the first server is added; both open the
+port. `dbtrail port connect` does not work inside the pod: the image has no
+MySQL client. The port's certificate, for `--ssl-mode=VERIFY_CA --ssl-ca=`:
+
+```bash
+kubectl -n dbtrail exec dbtrail-0 -- dbtrail port cert > dbtrail-port.pem
+```
+
+**The web interface**, at http://127.0.0.1:8090 while this runs, user `admin`:
+
+```bash
+kubectl -n dbtrail port-forward svc/dbtrail 8090
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.web-password}' | base64 -d; echo
+```
+
+A password changed in the web interface stays, and the Secret then holds the old
+one. Behind an Ingress, terminate TLS there and name its host in
+`console.allowedHosts`.
+
+**Who reaches it.** The Services are ClusterIP: nothing is open outside the
+cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
+on the pod), which ask for no password. Port 8090 is plain HTTP. Every pod also
+reaches the history store on 3306 (`dbtrail-history`), and only its password
+protects it. Where not every pod is yours, add a NetworkPolicy.
+
+## Settings
+
+`values.yaml` is short, and a value that does not exist is refused. Any setting
+of [docker.md](docker.md) is an environment variable:
+
+```yaml
+console:
+  env: {BINTRAIL_CONSOLE_NOTIFY_WEBHOOK: "https://..."}
+  envFromSecret: dbtrail-aws      # a Secret of yours with AWS_ACCESS_KEY_ID, ...
+router:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "4GB"}
+  envFromSecret: dbtrail-aws
+```
+
+**A history store of your own** (MySQL 8.0 or newer). Nothing is then started
+for it. Make the Secret before the install:
+
+```bash
+kubectl create namespace dbtrail
+kubectl -n dbtrail create secret generic dbtrail-index \
+  --from-literal=INDEX_DSN='user:password@tcp(host:3306)/bintrail_index'
+```
+
+and name it in `my-values.yaml`:
+
+```yaml
+historyStore:
+  externalDsnSecret: dbtrail-index
+```
+
+Choose before the first server is added: changing it later does not move the
+history. Keep it in the file: an upgrade without it starts a new, empty history
+store of the chart's own.
+
+**Passwords of your own, or Argo CD.** Helm reads the Secret back from the
+cluster on every upgrade. A tool that renders the chart without the cluster
+would make new passwords each time, so give it a Secret of yours, with the keys
+`index-password` (letters and digits), `web-password` and `port-password`, made
+in the namespace before the install like the one above, and name it in
+`my-values.yaml`:
+
+```yaml
+existingSecret: dbtrail-passwords
+```
+
+Make each value with `--from-literal`: a value read from a file that ends in a
+line break keeps that line break, and the password then does not work. To move
+an existing install to a Secret of yours, its `index-password` must be the one
+already in the `dbtrail` Secret: the history store took it on its first start
+and does not change it.
+
+## Upgrade
+
+Take the newest release in a new folder, and upgrade with your values file:
+
+```bash
+tag=$(curl -fsSL https://api.github.com/repos/dbtrail/dbtrail/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+git clone --depth 1 --branch "${tag:?no release found}" https://github.com/dbtrail/dbtrail "dbtrail-$tag"
+helm upgrade dbtrail "dbtrail-$tag/deploy/helm/dbtrail" -n dbtrail --reset-values -f my-values.yaml
+```
+
+With no values file, because you never set a value:
+
+```bash
+helm upgrade dbtrail "dbtrail-$tag/deploy/helm/dbtrail" -n dbtrail --reset-values
+```
+
+`--reset-values` forgets every value of the last time, a `--set` included, and
+keeps only what this command gives: without it Helm goes on with the old ones,
+an `image.tag` included. So every value must be in the file. A value that is
+missing is lost: without `historyStore.externalDsnSecret` the chart starts a new,
+empty history store, and without `existingSecret` it makes new passwords. If you
+installed with `--set`, write those values to the file first:
+`helm get values dbtrail -n dbtrail -o yaml > my-values.yaml`.
+
+The volumes and the Secret stay. The pod with capture stops before the new one
+starts, so there is never a second capture; the port is closed meanwhile.
+
+If the new pod never gets ready (a wrong tag, for example), Kubernetes does not
+replace it on its own after you correct it. Delete it:
+`kubectl -n dbtrail delete pod dbtrail-0`.
+
+## Uninstall
+
+```bash
+helm uninstall dbtrail -n dbtrail
+```
+
+It removes the pods and the Services. It **leaves** the two volumes and the
+Secret, and an install with the same name takes them again. To delete the
+history for good:
+
+```bash
+kubectl -n dbtrail delete pvc dbtrail-state dbtrail-history
+kubectl -n dbtrail delete secret dbtrail
+```
+
+## When something stops
+
+| What | What happens |
+|---|---|
+| A pod is deleted or crashes | Kubernetes starts it again and capture goes on from its position |
+| The history store is away | Capture waits. What your MySQL writes meanwhile is captured afterwards, if its binary logs still hold it |
+| A node dies | A StatefulSet does not start a pod elsewhere while the node may still run it: that is what keeps two captures apart. See below |
+
+When a node dies and comes back, its pods start again on it. Right after a node
+was reset with no warning, capture waited 111 seconds for the old session's lock
+in the history store to expire (the chart shortens TCP keepalive there for this;
+with Linux's defaults that wait is about two hours). With a history store of your
+own (`historyStore.externalDsnSecret`) the chart cannot shorten it: capture
+waits until your MySQL's host closes the old connection, by its TCP keepalive
+(about two hours with Linux's defaults) or by `wait_timeout` if that is shorter.
+
+When a node is gone for good and the volumes are on network storage, tell
+Kubernetes that nothing runs there any more, and only then:
+
+```bash
+kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+```
+
+That is Kubernetes' own
+[non-graceful node shutdown](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown);
+we did not test it. A volume that lives on the node (k3s's `local-path`, for
+example) is gone with it.
+
+## What was tested
+
+k3s v1.37.3 on three ARM64 nodes (m7g.xlarge, Ubuntu 24.04, `local-path`
+volumes, and once on ext4 block volumes), Helm 3.22.1 and 4.3.2, DBTrail 0.160.0 and 0.161.0, and as the source
+Percona XtraDB Cluster 8.4.8 (3 nodes, 2 HAProxy) through its operator 1.20.0,
+with a client that inserted rows the whole time. Each row it was told was saved
+was looked for in the history.
+
+| | Saved | In the history | Twice |
+|---|---|---|---|
+| Delete and force-delete each DBTrail pod, stop the router alone, delete the writer pod of the cluster | 3,035 | 3,035 | 0 |
+| `helm upgrade` from 0.160.0 to 0.161.0 (8 seconds), and one to a tag that does not exist, for 9 minutes | 5,603 | 5,603 | 0 |
+| The history store's node stopped for about 3 min 40 s; capture was back about 2 and a half minutes after the store | 7,974 | 7,974 | 0 |
+
+The last run counts the rows of the ones before it. The volumes, the Secret and
+the saved logins were the same before and after the upgrade, and after an
+uninstall and an install. Memory, at the most, with 2 million rows updated, read
+in full and joined at the same time: console 2.5 GB, router 1.3 GB, history store
+3.3 GB (1.6 GB without its file cache); nothing was stopped for memory.
+
+A shorter run on EKS 1.37 (two x86 nodes, t3a.large, EBS gp3 volumes through the
+EBS CSI driver, DBTrail 0.164.0; memory 2000M for the console, 1200M for the
+router, 1600M for the history store with `historyStore.bufferPool: 400M`, and
+10Gi volumes), with
+MySQL 8.4.9 in the cluster as the source: install, the first copy, 1,500 rows
+inserted during the test (1,500 in the history, none twice), reads on port 3309
+from the copy and from MySQL, `--ssl-mode=VERIFY_CA` with the port's certificate,
+the web interface, and an uninstall and an install that took the history back.
+The kernel settings of the history store's pod were accepted, and no load
+balancer was made. Not run there: failover, node loss, upgrade.
+
+Not tested: another managed cluster, Argo CD, an
+Ingress, NetworkPolicies, MariaDB as the source, a Kubernetes older than 1.37
+(1.29 is the oldest that takes the keepalive settings).

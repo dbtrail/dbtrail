@@ -139,10 +139,38 @@ func (x *pgTailSource) runCutFloor(t views.BaselineTable, c pgCut) tailFloor {
 // same recorded changes over it, through the same point: the same rows. A
 // source with no change between two updates ends both at the same point, and
 // without this the tail was built again at the second.
+//
+// Or, with no run cut at all, when t's file IS the file e's tail was read
+// over (e.pgFile, pgFileOf): an update that carries a table forward links
+// that file into its new folder. One file from one floor is one
+// window, the window a build over t would read. This is the case of a table
+// nobody writes that a full read loaded: its file keeps its read position, so
+// runCutFloor never moves its floor and no run cut speaks for it, and the tail
+// was built again at every snapshot update. The table had no tail until the
+// build ended: seconds on an idle machine, minutes under load, every snapshot
+// interval. The identity is the one recorded with the tail, not read again
+// through the older snapshot's name: that folder may be cleaned up while no
+// statement asks, and the file lives on through the newer link.
 func (k *tailKeeper) pgSameFloorStands(e *tailEntry, t views.BaselineTable, to tailFloor) bool {
 	src, ok := k.src.(pgChainSource)
-	if !ok || to.reachID == 0 {
+	if !ok {
+		return false
+	}
+	if e.pgFile != "" && e.pgFile == baseFileID(t.Path) {
+		return true
+	}
+	if to.reachID == 0 {
 		return false
 	}
 	return src.KeepsChainOver(e.table, t)
+}
+
+// pgFileOf is the identity of t's file for a PostgreSQL tail (baseFileID: the
+// same device, inode, size and modification time is the same file); "" for
+// any other source, which never compares it.
+func (k *tailKeeper) pgFileOf(t views.BaselineTable) string {
+	if _, ok := k.src.(pgChainSource); !ok {
+		return ""
+	}
+	return baseFileID(t.Path)
 }

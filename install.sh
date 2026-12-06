@@ -402,6 +402,9 @@ fi
 
 # ── 2. download the compose file into a self-contained directory ────────
 step "Setting up the stack in ${B}${DIR}${RST}"
+# The folder the person's shell is in, which this script's `cd` does not
+# change: the end text says how to get from it to the stack (5. below).
+SHELL_DIR=$(pwd -P 2>/dev/null) || SHELL_DIR=""
 mkdir -p "$DIR"
 cd "$DIR"
 
@@ -799,23 +802,48 @@ fi
 # the first run's closed word list (test/installer reads it from the walk's
 # scoreboard); commands may say anything, since they are copied, not read.
 #
-# The dbtrail command: the steps carry its full path (quoted when it has a
-# space), so they work from any folder, and one line says how to type just
-# dbtrail. The installer never links it itself: a link in a folder of the
-# PATH runs this file for whoever types dbtrail, root included, and whether
-# that is safe depends on who else can change this folder and what compose
-# reads from it, which is the person's call, not the installer's.
-DBT=""; LINK_SAY=""
+# The dbtrail command: the steps say ./dbtrail, as the quickstart guide and
+# the program's own messages do in the stack's folder (#3518). `curl ... | sh`
+# runs in a shell of its own, so the person's shell is still in the folder it
+# was in. When that is not the stack's, the line before the steps says how to
+# get there: `cd dbtrail` from the folder it hangs from (the guide's case,
+# which types that `cd` right after the installer), or the stack's full path
+# from anywhere else. Folders are compared with `pwd -P`, so a linked folder
+# does not count as another one. One line says how to type just dbtrail, with
+# the full path, since a link to ./dbtrail would point nowhere. The installer
+# never links it itself: a link in a folder of the PATH runs this file for
+# whoever types dbtrail, root included, and whether that is safe depends on
+# who else can change this folder and what compose reads from it, which is
+# the person's call, not the installer's.
+DBT=""; LINK_SAY=""; GO_THERE=""
 if [ -n "$CLI" ]; then
+  DBT="./dbtrail"
   here="$PWD/dbtrail"
-  case "$here" in
-    *[!A-Za-z0-9_./=:+@%,-]*) DBT="\"$here\"" ;;
-    *) DBT="$here" ;;
-  esac
   LINK_SAY="To type just dbtrail, link it once: sudo ln -s \"$here\" /usr/local/bin/dbtrail"
+  stack=$(pwd -P 2>/dev/null) || stack=""
+  if [ -z "$stack" ] || [ "$stack" != "$SHELL_DIR" ]; then
+    to="$PWD"
+    if [ -n "$stack" ] && [ -n "$SHELL_DIR" ]; then
+      case "$stack" in
+        "$SHELL_DIR"/*) to=${stack#"$SHELL_DIR"/} ;;
+      esac
+    fi
+    case "$to" in -*) to="./$to" ;; esac
+    case "$to" in
+      *[!A-Za-z0-9_./=:+@%,-]*) to="\"$to\"" ;;
+    esac
+    GO_THERE="cd $to"
+  fi
 fi
 
 CMDC=$(fg 86 204 242 36)   # commands: cyan
+# The sentence that opens the steps, with the way to the stack's folder when
+# the person's shell is not in it.
+if [ -n "$GO_THERE" ]; then
+  PASTE="In DBTrail's folder (${CMDC}${GO_THERE}${RST}), copy and paste each command:"
+else
+  PASTE="Copy and paste each command:"
+fi
 num()  { printf '  %s%s%s  %s\n' "$B" "$1" "$RST" "$2"; }
 cmdl() { printf '       %s%s%s\n' "$CMDC" "$*" "$RST"; }
 hint() { printf '       %s%s%s\n' "$DIM" "$*" "$RST"; }
@@ -833,7 +861,7 @@ if [ "$FOR" = postgres ]; then
   say "You need the ${B}host and port${RST} of your PostgreSQL, its dbname, and ${B}a PostgreSQL login that can create roles${RST}."
   say ""
   if [ -n "$CLI" ]; then
-    say "${B}Connect your PostgreSQL.${RST} Copy and paste each command:"
+    say "${B}Connect your PostgreSQL.${RST} $PASTE"
     say ""
     num 1 "Prepare it once: wal_level = logical, REPLICA IDENTITY FULL, a dbtrail role and"
     say "     the publication bintrail_pub. Every command: ${START_PG}"
@@ -871,7 +899,7 @@ else
   say "You need the ${B}host and port${RST} of your MySQL server, and ${B}a MySQL login that can create users${RST}."
   say ""
   if [ -n "$CLI" ]; then
-    say "${B}Connect your MySQL server.${RST} Copy and paste each command:"
+    say "${B}Connect your MySQL server.${RST} $PASTE"
     say ""
     num 1 "Create DBTrail's user (shows the SQL to run on your MySQL with that login):"
     cmdl "$DBT server add --help"

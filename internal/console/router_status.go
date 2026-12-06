@@ -241,6 +241,13 @@ type RouterServerNumbers struct {
 	// connected order; "failed", picking it failed on an error and the
 	// statement ran in the copy's own order. Absent until one is.
 	JoinOrders map[string]uint64 `json:"join_orders,omitempty"`
+	// HeavyOlderOnCopy counts the copy's answers the client got for this
+	// server on a routed connection with older data, by kind:
+	// "tails_not_ready", answered from the snapshot alone, with a warning,
+	// because a table it read cannot have its recent changes laid over it
+	// now (#3215). The PostgreSQL router's field of the same name. Absent
+	// until one is.
+	HeavyOlderOnCopy map[string]uint64 `json:"heavy_older_on_copy,omitempty"`
 	// Unrouted is what the copy finished on connections that do not route
 	// (Engine Routing off, or a server that cannot route): nothing was
 	// decided for them, so they are in none of the counts above. Errors are
@@ -287,6 +294,7 @@ func (s *Server) RouterNumbers() RouterNumbers {
 		}
 		n.Answers = t.Answers
 		n.JoinOrders = t.JoinOrders
+		n.HeavyOlderOnCopy = t.HeavyOlderOnCopy
 		if s.routing.statementsOn {
 			n.Statements = tables[id]
 			if n.Statements == nil {

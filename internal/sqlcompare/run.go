@@ -60,6 +60,10 @@ type Result struct {
 	CopyRows   int     `json:"copy_rows"`
 	SourceMS   float64 `json:"source_ms"`
 	CopyMS     float64 `json:"copy_ms"`
+	// CopyNotes are the copy's warnings for the statement that do not say it
+	// cut the result, such as an answer from the snapshot without the newest
+	// captured changes (#3215). They do not change the verdict.
+	CopyNotes []string `json:"copy_notes,omitempty"`
 }
 
 // Report is the whole run.
@@ -255,11 +259,12 @@ func compareOne(ctx context.Context, src, cp *conn, opts Options, stmt string) R
 		return res
 	}
 	res.CopyRows = len(cpRows.Rows)
-	cut, err := warnings(ctx, cp.c)
+	cut, notes, err := warnings(ctx, cp.c)
 	if err != nil {
 		res.Verdict, res.Kind, res.Detail = Inconclusive, "copy_warnings_unreadable", "could not read the copy's warnings after the statement: "+err.Error()
 		return res
 	}
+	res.CopyNotes = notes
 	cpCut := cut > 0 || cpOver
 	// A row-count difference is provable across a cap: one side was cut
 	// and the other, complete, has FEWER rows than the cut side returned.
@@ -399,20 +404,36 @@ func fetch(ctx context.Context, c *sql.Conn, stmt string, max int) (out Rows, ov
 
 func sinceMS(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 
-// warnings counts the warnings of the last statement on the connection;
-// the port raises one when it cut a result at its row or cell cap. An
-// error is returned, not swallowed: "0 warnings" must mean none.
-func warnings(ctx context.Context, c *sql.Conn) (int, error) {
+// cutWarningCode is the code of the port's warning for a result it cut at its
+// cell cap, MySQL's ER_WARN_TOO_MANY_RECORDS. Beside a cut, the port gives
+// its other warnings of that statement the same code, so any row with it
+// means a cut.
+const cutWarningCode = 1262
+
+// warnings reads the warnings of the last statement on the connection: how
+// many say the port cut the result (cutWarningCode), and the messages of the
+// others, which say something about the answer but do not cut it (#3215: an
+// answer from the snapshot without the newest captured changes). An error is
+// returned, not swallowed: "0 warnings" must mean none.
+func warnings(ctx context.Context, c *sql.Conn) (cut int, notes []string, err error) {
 	rows, err := c.QueryContext(ctx, "SHOW WARNINGS")
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer rows.Close()
-	n := 0
 	for rows.Next() {
-		n++
+		var level, msg string
+		var code int64
+		if err := rows.Scan(&level, &code, &msg); err != nil {
+			return 0, nil, err
+		}
+		if code == cutWarningCode {
+			cut++
+			continue
+		}
+		notes = append(notes, msg)
 	}
-	return n, rows.Err()
+	return cut, notes, rows.Err()
 }
 
 // SampleSource reads up to n distinct recent SELECTs the source actually ran,
@@ -483,6 +504,9 @@ func WriteText(w io.Writer, rep *Report) {
 			} else {
 				fmt.Fprintf(w, "             %s\n", r.Detail)
 			}
+		}
+		for _, n := range r.CopyNotes {
+			fmt.Fprintf(w, "             copy warning: %s\n", n)
 		}
 	}
 	fmt.Fprintf(w, "\n%d statements:", len(rep.Results))

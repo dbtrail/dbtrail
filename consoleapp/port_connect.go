@@ -562,6 +562,10 @@ func (f clientFinder) find() (string, error) {
 	if st, err := f.stat(historyStoreClient); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
 		return historyStoreClient, nil
 	}
+	if inKubernetes() {
+		// The image has no client, and a pod is not where to install one (#3556).
+		return "", fmt.Errorf("port connect does not run in a Kubernetes pod: DBTrail's image has no mysql client. Open one in a pod of its own:\n\n  %s\n\n%s", k8sMySQLLine("<server name>"), k8sPasswordNote)
+	}
 	if _, err := f.stat("/.dockerenv"); err == nil {
 		// Installing a client in here is not the way: the next container
 		// would not have it.

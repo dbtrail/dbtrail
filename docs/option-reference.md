@@ -772,6 +772,15 @@ How a MySQL or MariaDB backup started from DBTrail makes all its threads see one
 - Environment variable: `BINTRAIL_CONSOLE_BASELINE_LOCK_MODE`
 - Read by: watch.
 
+### `console-baseline-compress`
+
+Set to 1 or true to have the MySQL or MariaDB source compress what a snapshot reads. Off by default: the source compresses on its own processors, which slows your application while the snapshot reads, and the read takes longer. Turn it on only for a slow link between DBTrail and the source, where the 2 to 3 times more bytes sent without it matter more. Any other value is logged and leaves it off. No effect on PostgreSQL.
+
+- Default: off.
+- Example: `console-baseline-compress = 1`
+- Environment variable: `BINTRAIL_CONSOLE_BASELINE_COMPRESS`
+- Read by: watch.
+
 ### `console-archive-staging`
 
 A local folder where old index partitions are written as Parquet files before they are uploaded to a server's archive S3 bucket and then deleted locally.
@@ -1074,6 +1083,15 @@ When true, the PostgreSQL router keeps a row per statement shape and side in /st
 - Environment variable: `BINTRAIL_PG_ROUTER_STATUS_STATEMENTS`
 - Read by: pg-router.
 
+### `pg-router-console-url`
+
+Address of the web interface (bintrail-console watch), such as http://127.0.0.1:8090. Given it, the web console's login may log in to the PostgreSQL port, over TLS only; the router checks that password with the web interface. Its connection opens no server, and its username is no longer free on the port: a client that uses it is asked for the console's password. The password travels there, so http:// is taken only to this machine (127.0.0.1, [::1], localhost); any other host needs https://, and the router refuses to start otherwise.
+
+- Default: none: the web console's login cannot log in to the port.
+- Example: `pg-router-console-url = http://127.0.0.1:8090`
+- Environment variable: `BINTRAIL_PG_ROUTER_CONSOLE_URL`
+- Read by: pg-router.
+
 ## SQL on the copy: routing and fresh mode, both ports
 
 ### `console-sql-port-max-rows`
@@ -1152,7 +1170,7 @@ In fresh mode on the MySQL port, makes a statement first wait until capture has 
 
 In fresh mode, the most changed rows (distinct keys) kept in memory per table for the copy, before the table falls back to reading the snapshot until the next refresh. A whole number above 0; a bad value prints a warning and the default is used.
 
-- Default: 500000 per table for a MySQL or MariaDB server; 2000000 for a PostgreSQL server whose tails have a memory bound (sql-tail-max-bytes).
+- Default: 500000 per table for a MySQL or MariaDB server. For a PostgreSQL server whose tails have a memory bound (sql-tail-max-bytes): that bound divided by 176 bytes, the least one key counts, never below 2000000 and never above 8000000 (about 6100000 for a bound of 1 GiB). Below 8000000 the memory bound is what stops a table; 8000000 keeps the write of a table's whole tail, which fresh reads wait for, to about 42 seconds (6000000 keys took 31.6 seconds).
 - Example: `sql-tail-max-keys = 1000000`
 - Environment variable: `BINTRAIL_SQL_TAIL_MAX_KEYS`
 - Read by: router, pg-router.

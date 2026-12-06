@@ -109,6 +109,21 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		var err error
 		meta, err = ParseMetadata(cfg.InputDir)
 		if err != nil {
+			// A reconstruct folder holding a table written from recorded
+			// changes alone may have no metadata file on purpose (#3545):
+			// with a table myloader cannot read, it leaves it out so that
+			// myloader refuses the folder. Say what the folder is, not only
+			// that its metadata is missing.
+			if listed, lerr := ReadChangesOnlyTables(cfg.InputDir); lerr == nil && len(listed) > 0 {
+				names := make([]string, 0, len(listed))
+				for n := range listed {
+					names = append(names, n)
+				}
+				slices.Sort(names)
+				return Stats{}, fmt.Errorf("%w: %s in %s, and the folder has no metadata file to date a snapshot by (%v). "+
+					"Nothing was converted. Take a snapshot of %s from the source instead (`bintrail dump`, then `bintrail baseline`)",
+					ErrChangesOnlyTable, strings.Join(names, ", "), cfg.InputDir, err, itOrThem(len(names)))
+			}
 			return Stats{}, fmt.Errorf("parse mydumper metadata: %w", err)
 		}
 		ts = meta.StartedAt

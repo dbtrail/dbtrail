@@ -118,7 +118,8 @@ jobs:
 
   # A push of the release commit to main cancels this run. That commit (the
   # "Bump version" one) only moves the changelog entries from
-  # docs/changelog.d/ into docs/CHANGELOG.md, so the full CI on it, about 500
+  # docs/changelog.d/ into docs/CHANGELOG.md, and the Helm chart's version
+  # lines, so the full CI on it, about 500
   # runner minutes, tested again the tree its parent's run had just tested,
   # and nothing read the result. What counts as a release commit is exact and
   # lives in scripts/release-commit.sh; a commit that adds an entry, edits the
@@ -375,9 +376,10 @@ jobs:
   # share that server's binlog) while the shards overlap. What runs where, and
   # why only packages with integration-tagged tests, is in
   # scripts/mysql-integration-shard.sh: the last shard takes every package the
-  # others do not name, so a new package can never go unrun. One package runs
-  # in three shards, split by test name; the `integration` job checks that the
-  # three parts add up to the package. Five shards since 2026-11-29: with
+  # others do not name, so a new package can never go unrun. Two packages run
+  # in more than one shard each, split by test name (consoleapp in three,
+  # internal/console in two); the `integration` job checks that each one's
+  # parts add up to the package. Five shards since 2026-11-29: with
   # three, shards 1 and 3 took 24 to 27 minutes and set the length of the run.
   #
   # These cells are NOT the required checks. `integration (8.0)` and
@@ -571,7 +573,7 @@ jobs:
           exit 1
 
       # The real mydumper, in the shard that runs the rest of consoleapp
-      # (SPLIT_REST_SHARD in scripts/mysql-integration-shard.sh, the last one):
+      # (its SPLIT_REST entry in scripts/mysql-integration-shard.sh, the last one):
       # TestIntegrationFirstCopyWithTheRealMydumper makes a first copy of this
       # cell's MySQL with it (on 9.7 that copy needs the console's
       # explain_format session setting, #2211). The version and checksum are
@@ -741,13 +743,14 @@ jobs:
         if: env.RUN == 'true'
         run: bash scripts/mysql-integration-shard.sh collect /tmp/mysql-it-shards "${{ matrix.mysql }}" /tmp/mysql-it.out
 
-      # One package (consoleapp) runs in three of the shards, split by test
-      # name: two shards each run the tests one pattern matches, a third the
-      # rest. Over
-      # all the logs together, every test its binary lists must have run exactly
-      # once, so a change to the split can neither drop a test nor run it
-      # twice (scripts/mysql-integration-shard.sh, SPLIT_PKG).
-      - name: The split package ran whole
+      # Two packages run in more than one shard, split by test name
+      # (consoleapp in three, internal/console in two): some shards each run
+      # the tests one pattern matches, another the rest. Over all the logs
+      # together, every test each binary lists must have run exactly once,
+      # inside a run of its own package, so a change to a split can neither
+      # drop a test nor run it twice (scripts/mysql-integration-shard.sh,
+      # SPLIT_PARTS and SPLIT_REST).
+      - name: The split packages ran whole
         if: env.RUN == 'true'
         run: bash scripts/mysql-integration-shard.sh check-split /tmp/mysql-it.out
 
@@ -1942,6 +1945,6 @@ jobs:
         run: bash scripts/check-test-image-registry.sh
       - name: What counts as a release commit (ci.yml release-commit, release-wait-for-ci.sh)
         run: |
-          shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh scripts/check-changelog-readers.sh
+          shellcheck scripts/release-commit.sh scripts/release-commit_test.sh scripts/release-wait-for-ci.sh scripts/check-changelog-readers.sh deploy/helm/check-version.sh deploy/helm/check-version_test.sh
           bash scripts/release-commit_test.sh
           bash scripts/check-changelog-readers.sh

@@ -18,6 +18,7 @@ it, and that is what matters once it runs unattended.
 |---|---|---|---|
 | [Docker Compose](#docker-compose-the-bundled-default) | Yes | Capture, the web interface, an index MySQL, mydumper for full reads, restart after a crash, a health check | Back up the index volumes and watch their disk. Re-download the compose file on every upgrade |
 | [Linux server, without Docker](#install-on-a-linux-server-without-docker) | Yes | Capture, the web interface, the history store (a MySQL 8.4 of its own), mydumper, systemd services that start at boot and restart after a crash | Back up the history store's folder and watch its disk. Ubuntu 22.04/24.04, Debian 12, Amazon Linux 2023, and RHEL, Rocky Linux and AlmaLinux 9 only |
+| [Kubernetes, with Helm](./kubernetes.md) | Tested on k3s, and briefly on EKS; MySQL and MariaDB sources | Capture, the web interface, the MySQL port, the history store (a MySQL 8.4 of its own), mydumper, restart after a crash, a health check | Back up the two volumes and watch their disk |
 | [Amazon ECS](./ecs.md) | Yes | The `bintrail-console` image as one Fargate task: capture, the web interface, mydumper, a health check | An index MySQL (RDS), EFS for the saved state, a load balancer |
 | [Docker image](#docker-image-without-compose) | Yes | The binaries. The `bintrail-console` image also carries mydumper; the `bintrail` image does not | An index MySQL, a volume for the state, a restart policy |
 | [Linux packages](#linux-packages) | Yes | The binaries and their license texts. The `bintrail-console` package also brings a systemd service that starts at boot and restarts after a crash | An index MySQL, mydumper ([how to get it](./dump-and-baseline.md#getting-mydumper)). On releases up to 0.102.0, the service unit too ([deployment.md](./deployment.md#5-deployment-options) has one) |
@@ -40,10 +41,10 @@ With a bare `docker run`, that restart is yours to set up.
 - A **source MySQL 8.0, 8.4 or 9.7** with `binlog_format = ROW` and
   `binlog_row_image = FULL`. Don't guess: `bintrail doctor` checks everything
   and prints copy-pasteable remediation for whatever is missing.
-- A MySQL user on the source with `REPLICATION SLAVE`, `REPLICATION CLIENT`,
-  and `SELECT` for capture, plus `RELOAD` (and `BACKUP_ADMIN` on
-  MySQL/Percona 8.0+) and `SHOW VIEW` for the first copy of your tables (the
-  baseline) and every later full read. On managed MySQL (RDS, Aurora, Cloud
+- A MySQL user on the source with `REPLICATION SLAVE` and `REPLICATION CLIENT`,
+  and `SELECT` and `SHOW VIEW` on each database to record, for capture and the
+  first copy of your tables (the baseline), plus `RELOAD` (and `BACKUP_ADMIN` on
+  MySQL/Percona 8.0+) for that copy and every later full read. On managed MySQL (RDS, Aurora, Cloud
   SQL) grant `LOCK TABLES` instead of `RELOAD` and `BACKUP_ADMIN`. See
   [streaming.md](./streaming.md#the-baseline-needs-a-lock-privilege-and-show-view).
 - An **index MySQL 8.0, 8.4 or 9.7** database for DBTrail's data (the Compose stack
@@ -213,6 +214,10 @@ For a machine that does not run Docker. One command leaves DBTrail running as
 systemd services of the machine, and sets up the store that keeps its change
 history by itself. There is nothing to prepare and no database to install
 first.
+
+Use a different machine from your database server. The first snapshot reads
+every table, and on the database's own machine it takes processors from your
+application while it reads.
 
 For MySQL and MariaDB servers:
 

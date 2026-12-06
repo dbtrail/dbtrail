@@ -205,7 +205,7 @@ func TestChangesOnly_refusedByDefaultWrittenAndMarkedOnRequest(t *testing.T) {
 		if !strings.HasPrefix(string(schemaFile), "-- bintrail: CHANGES ONLY.") {
 			t.Errorf("schema file does not open with the marker:\n%s", schemaFile)
 		}
-		if !strings.Contains(string(schemaFile), "CREATE TABLE t (") {
+		if !strings.Contains(string(schemaFile), "CREATE TABLE `t` (") {
 			t.Errorf("schema file lost the recorded CREATE TABLE:\n%s", schemaFile)
 		}
 	})

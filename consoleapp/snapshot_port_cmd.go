@@ -659,11 +659,15 @@ func printPortPG(out io.Writer, p ctlPort, db string) {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	here := ""
-	if p.SettingsFile != "" {
-		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(db))
+	if inKubernetes() {
+		fmt.Fprintf(out, "The port for SQL clients is on. PostgreSQL clients connect to the PostgreSQL port (5433). %s, and the user can be anything, except that %s. %s\n", who, pgPortUserExcept, k8sPGBlock(db))
+	} else {
+		here := ""
+		if p.SettingsFile != "" {
+			here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(db))
+		}
+		fmt.Fprintf(out, "The port for SQL clients is on. %sPostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything, except that %s:\n\n  psql \"host=%s port=5433 dbname=%s user=%s sslmode=require\"\n\n", here, who, pgPortUserExcept, host, db, pgPortUser)
 	}
-	fmt.Fprintf(out, "The port for SQL clients is on. %sPostgreSQL clients connect to the PostgreSQL port (5433, unless the PostgreSQL router was given another). %s, and the user can be anything, except that %s:\n\n  psql \"host=%s port=5433 dbname=%s user=%s sslmode=require\"\n\n", here, who, pgPortUserExcept, host, db, pgPortUser)
 	fmt.Fprintln(out, "The copy answers what it is known to answer as PostgreSQL does. Every other statement, and a transaction block a client opens, goes to your PostgreSQL as the server's forwarding user, read-only, or as the user DBTrail connects with when the server allows it (bintrail-console server forward-user); a server with neither is not served, and a client that connects to it gets an error that says why.")
 	fmt.Fprintln(out, "The copy's answers are fresh unless fast is chosen for the server: fresh lays the changes captured since the last snapshot over it, fast reads the last snapshot alone (bintrail-console port mode <server> [fresh|fast]).")
 	if p.Notice != "" {
@@ -681,7 +685,9 @@ func printPort(out io.Writer, p ctlPort, user string) {
 	if user != "<server name>" {
 		whose = "the server's name"
 	}
-	if p.SettingsFile != "" {
+	if inKubernetes() {
+		fmt.Fprintf(out, "The MySQL port is on. %s\n", k8sMySQLBlock(user, whose))
+	} else if p.SettingsFile != "" {
 		// The daemon runs here (portAnswer): the client can open on this
 		// machine with the saved password.
 		fmt.Fprintf(out, "The MySQL port is on. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is %s:\n\n  mysql -h %s -u %s -p\n\n", portConnectLine(user), whose, p.where(), user)
@@ -779,10 +785,15 @@ func runPortNewPassword(ctx context.Context, c *ctlClient, out io.Writer) error 
 	fmt.Fprintf(out, "New password (shown only now, keep it): %s\nThe port takes it within a few seconds; the old one stops working.\n", p.Password)
 	// Saved for port connect; for PostgreSQL servers it is only read back.
 	servers, lerr := listServers(ctx, c)
+	line := portConnectLine(portUserOf(servers, lerr))
+	if inKubernetes() {
+		// port connect does not run in a pod (#3556): port status says what does.
+		line = ""
+	}
 	if postgresInstall(servers, lerr) {
-		printPortSaved(out, checkPortPasswordPG(c, &p), portConnectLine(portUserOf(servers, lerr)))
+		printPortSaved(out, checkPortPasswordPG(c, &p), line)
 	} else {
-		printPortSaved(out, savePortClientFile(c, &p), portConnectLine(portUserOf(servers, lerr)))
+		printPortSaved(out, savePortClientFile(c, &p), line)
 	}
 	return nil
 }

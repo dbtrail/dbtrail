@@ -320,7 +320,10 @@ and searching events:
    discoverable snapshot in the same store, and **Build a .sql backup for
    any moment**, which folds a chosen instant into a mydumper-format dump
    downloaded as one `.tar.gz` — load it with `myloader`, nothing from
-   bintrail needed on the restore side (for a PostgreSQL server the archive
+   bintrail needed on the restore side; to look at it beside the live
+   tables, load it into a scratch database with `-s <database> -B scratch`
+   ([query-and-recovery.md](./query-and-recovery.md#loading-the-output)
+   has both ways, and the restore over the original) (for a PostgreSQL server the archive
    holds one `<schema>.<table>.sql` file per table instead, each loaded with
    `psql -v ON_ERROR_STOP=1 -f <file>`; [postgres.md](./postgres.md#full-table-snapshots)
    says what such a file makes and what it leaves out); the build is a full plaintext copy
@@ -514,7 +517,7 @@ leave out is asked for.
 | `--password-stdin` | Read the password from the first line of stdin, for scripts |
 | `--defaults-file` | Read host, port, user and password from a MySQL option file. `-` reads it from standard input |
 | `--name` | What to call the server (default: made from its address). SQL clients give it to DBTrail's port: `psql` as the database, `mysql` as the user |
-| `--schemas` | Comma-separated schemas to record (default: every user schema) |
+| `--schemas` | Comma-separated schemas to record (default: the ones DBTrail's user can read; see below) |
 | `--flavor` | `mysql`, `mariadb` or `postgres` (default: asked of the server; a PostgreSQL has to be named) |
 | `-d`, `--database` | PostgreSQL: the database to record |
 | `--publication` | PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it |
@@ -524,6 +527,37 @@ leave out is asked for.
 | `--capture-account` | PostgreSQL: yes, the port may forward read-only with the user DBTrail connects with, only a `SELECT` whose every table is a table of the copy (default: asked on a terminal, no without one) |
 | `--no-capture-account` | PostgreSQL: no, the port does not forward with the user DBTrail connects with |
 | `-v`, `--verbose` | Also print how to turn on each optional improvement |
+
+**Without `--schemas`**, a MySQL or MariaDB is recorded and copied for the
+databases DBTrail's user can read, as the server itself answers it (roles
+active on login, patterns such as `` `sh%` `` and partial revokes included).
+The Connect screen (which has no **Schemas** field), the **+ Add server**
+form with **Schemas** left empty and `CHANGE REPLICATION SOURCE TO` on the
+MySQL port do the same. Two cases:
+
+- The user has `SELECT` on `*.*` (granted to it, or on MySQL through a role
+  active on login), and no partial revoke takes `SELECT` back from a
+  database DBTrail records (`REVOKE SELECT ON mysql.*` is fine): every
+  database is recorded, those created later too, as before. The server is
+  saved with no list. On MariaDB, `SELECT` on `*.*` through a role gets a
+  list of every database there is.
+- Any other user: the databases it can read now are saved as the server's
+  list, and `server add` and the Connect screen say it. A database created later, or granted
+  later, is not recorded until you add it to the list:
+  `dbtrail server edit shop --schemas shop,billing`. With more than 20,
+  `server add` names 20 and says how to see them all
+  (`server list --format json`); `server edit --schemas` refuses a value that
+  still holds `<its list>` or `<database>`. It is the same with a
+  pattern grant such as `` `sh%` ``: a new `shop2` is not recorded by itself.
+
+A user that can read no whole database (`SELECT` on single tables only, a
+role that is not active on login, no `SELECT` at all) is refused with the
+`Readable databases` check, and nothing is saved. So is a source whose
+databases cannot be asked: saved with no list, it would record every one. A
+database whose name holds a comma, or a space at either end, cannot be in a
+list; it is left out, and `server add` names it. Servers added before this
+keep what they were saved with, and `server edit --schemas ""` still means
+every database.
 
 `--defaults-file` reads the format of `~/.my.cnf`. It reads `[client]`, then
 `[dbtrail]`, which wins, so one file can hold your own login and DBTrail's:
@@ -648,7 +682,13 @@ page.
   of MySQL in 34 seconds). Under what 15 MiB/s reads in a minute (900 MiB) it
   gives no time and calls the read short; with a table the source gave no
   size for, it does not call it short. When the sizes cannot be
-  read, it says nothing about them and the server is added all the same. When the copy is ready it says how
+  read, it says nothing about them and the server is added all the same. For
+  a MySQL or MariaDB server it then says to run DBTrail on a different
+  machine from the source: on the same machine, the first snapshot takes
+  processors from the application. The read does not ask the source to
+  compress what it sends, since that compression runs on the source's
+  processors too; `BINTRAIL_CONSOLE_BASELINE_COMPRESS=1` asks for it on a
+  slow link. When the copy is ready it says how
   it is kept current: the interval of the server's update schedule, or that it
   has none and the command that gives it one. A read whose copy is complete on
   this machine and whose copy to S3 failed is reported as that, not as "no
@@ -729,6 +769,20 @@ page.
   and with no value it says the limit saved. `port status` lists each
   server's limit. A port saved as on that is not answering
   (the router is not running) exits 1 and says so.
+- `views [server] > views.sql` writes the server's DuckDB views file to
+  standard output: the file **Download views.sql** saves (see *Download a
+  DuckDB schema* below), byte for byte, because it asks the same route
+  (`GET /api/views.sql`). With one server the name can be left out; with
+  several it is asked for, since the route alone would answer for the default
+  one. The defaults are the button's: one view per table of the newest
+  snapshot. `--include-events` is **Include the change log**, and
+  `--portable` is **Works on another machine** (only for a server that keeps
+  its snapshots both on DBTrail's machine and in S3; on any other it is
+  refused and says to leave it out). Nothing is written to standard output
+  unless the whole file was read; a refusal goes to standard error with what
+  to do: no snapshot yet (`snapshot run <server>`), DBTrail not answering, a
+  token or permission refused (the file needs `settings:read`). Then, in
+  DuckDB: `.read views.sql`. With Docker: `./dbtrail views shop > views.sql`.
 
 **The forwarding user.** With Engine Routing on, a statement the copy cannot
 answer runs on your MySQL, as a user you name per server. Without one the copy
@@ -833,6 +887,18 @@ msg=status service=pg-port server=shop interval=1m0s queries=124 dbtrail=110 pos
   saved in the interval. `behind_s` is the time from a commit on your MySQL to
   that change being readable here, at the last save. `since_last_save_s`
   keeps growing when capture stops, which `behind_s` does not: watch that one.
+  When a run of a server's capture failed, its line is written at WARN with
+  `state=failed`, `retrying` and `reason`, the error that run ended with;
+  `errors` then also counts the runs that failed in the interval. `retrying`
+  is `true` while capture tries again, and `false` when it does not: it gave
+  up, or the server could not be started. The line stays that way through the
+  retries, until capture saves progress again, and is written even when the
+  run failed before capture published any number (`behind_s` and
+  `since_last_save_s` are then left out). A server stopped on purpose says `state=stopped`. For example:
+
+  ```
+  level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=2588 since_last_save_s=78 retrying=true reason="... (retrying)"
+  ```
 - `service=pg-port` is written by the PostgreSQL router (`bintrail-pg-router`,
   the `pg-router` container), one line per PostgreSQL server, whether or not a
   statement reached it in the interval. The fields are those of
@@ -941,7 +1007,8 @@ supervised binlog stream. Auto-start: a green preflight starts streaming
 immediately; warnings (e.g. short binlog retention) show but don't block.
 
 The **source user** you paste into the form needs `REPLICATION SLAVE,
-REPLICATION CLIENT, SELECT` on the source MySQL for capture, and the form
+REPLICATION CLIENT` on the source MySQL for capture, and `SELECT` on each
+database to record (`ON *.*` would also let it read the `mysql` schema); the form
 spells out the exact `CREATE USER` / `GRANT` to copy. DBTrail never writes to
 the source, and capture never locks it. The first copy of your tables
 (**Read database now**) and every later full read need more, so the form's SQL
@@ -952,11 +1019,11 @@ capture keeps running and only the baseline is refused, naming the exact
 mydumper's `SHOW VIEW command denied`. On
 managed MySQL (RDS, Aurora, Cloud SQL) the default lock mode is not available
 (`ftwrl` needs `BACKUP_ADMIN`, which managed MySQL will not grant): grant
-`LOCK TABLES` and `SHOW VIEW` instead. There is nothing to set: snapshots use
+`LOCK TABLES` instead. There is nothing to set: snapshots use
 `lock-all` on their own for an Amazon RDS or Aurora host name, and retry once
 with `lock-all` when the default is refused (an IP, a CNAME, Cloud SQL). Full
-per-privilege breakdown and the least-privilege (schema-scoped `SELECT`)
-variant: [streaming.md](streaming.md#the-source-mysql-user).
+per-privilege breakdown, and what granting every database costs:
+[streaming.md](streaming.md#the-source-mysql-user).
 
 - Each monitored source gets **its own index database** — per-source state
   (checkpoints, snapshots) stays structurally isolated, and the server
@@ -1832,7 +1899,9 @@ and lands on Retention.
   (`shop.orders`), plus
   an `events` view across every archive source registered in `archive_state`
   when you tick **Include the change log**. It
-  is the same file `bintrail views` writes. **The web interface does not run it.**
+  is the same file `bintrail views` writes, and from a terminal on DBTrail's
+  machine `dbtrail views <server> > views.sql` writes this download itself,
+  same boxes as flags. **The web interface does not run it.**
   You get a text file; your own DuckDB executes it, in your process, on your
   machine — which is why unrestricted SQL over your lake needs no sandbox, no
   timeout and no result cap here. No credentials appear in the file (S3 uses
@@ -2978,8 +3047,8 @@ All endpoints return JSON except `GET /api/views.sql`, which serves a SQL file. 
 | `GET /api/capabilities` | Reports enabled optional surfaces for the **selected server**, e.g. `{"reconstruct": true, "recover_cascade": true, "recover_cascade_baseline": false, "source": "mysql", "auth": {"password_set": true, "auth_kind": "session"}}`. The frontend uses it to show/hide gated tabs on every switch (`reconstruct` → Time-travel) and to gate the logout affordance (`auth_kind` says how this request authenticated). `recover_cascade` reports whether cascade synthesis is available (false under an RBAC redaction profile) — it gates the standalone `POST /api/recover-cascade` endpoint; the **Recover** tab's auto-detection follows the same server-side rule. `data_profile` is true while a data profile governs the request (a named startup `--profile`, even one with no rules yet, or the session's); the page then does not offer surfaces that hand out unredacted data, such as the Iceberg export command. `source` (`"mysql"` or `"postgresql"`, read from the index's `stream_state.flavor`) drives **source-aware presentation** only — never a gate; see [PostgreSQL sources](#postgresql-sources). `version` is the running build and `started_at` is when this process started (RFC 3339 UTC); the Overview's **Running for** tile reads `started_at` ([#2330](https://github.com/dbtrail/dbtrail/issues/2330)). |
 | `GET /api/reconstruct` | Single-row point-in-time reconstruct (baseline-gated **per server**; 404 when not configured). Query params: `schema, table, pk, at, history, allow_gaps`. Returns `{found, deleted, state, history, baseline_time, event_count, warnings}`. Refuses with `422` when a `TRUNCATE`, `DROP`, `RENAME` or `CREATE OR REPLACE` on the table falls between the snapshot and `at`, placed by time and by the snapshot's binlog position, as the CLI and the MCP tool do: that statement wrote no row changes, so the row would show as present when it was removed. `allow_gaps` does not override it; a newer snapshot does. The same `422` when an `ALTER TABLE` in that window narrowed a column's character set and the row carries a value from before it the new set cannot hold, which the source replaced with `?` ([#2750](https://github.com/dbtrail/dbtrail/issues/2750)); a change that cannot be checked value by value comes back as a `charset_narrowing_unchecked:` entry in `warnings`. Also refuses when the index recorded a permanent capture loss in that window, or is too old to say; `allow_gaps` overrides that one and the finding comes back as a `capture_gap:` entry in `warnings`. A snapshot whose file footer cannot be read is a `500`. |
 | `GET /api/servers` | List servers (masked: parsed host/port/user/dbname + `has_password`, never a DSN or password) plus `default_id`. |
-| `POST /api/servers` | Add a server to the registry (validates, does not connect; never runs DDL). |
-| `POST /api/servers/check` | Supervisor only: the startup checks against the source as typed and, when none fails, save the server and start its capture, in one call (what the Connect step and `server add` use). A failed check is `200` with `ok: false` and the report, and nothing is saved. `start: false` saves the server with its capture stopped and nothing recorded to start it, so a restart does not start it either; `POST /api/servers/{id}/monitor/start` starts it later, running the checks again. The answer is then `ok: true`, `started: false`, the server and its stopped `monitor` state. Adding the first server turns the MySQL port on either way, when nothing was saved about it, as `server add` does (see "The first copy and the MySQL port" above). |
+| `POST /api/servers` | Add a server to the registry (validates; never runs DDL). It does not run the startup checks. A MySQL or MariaDB source with no `schemas` is the one thing it connects for, on a daemon that captures: it asks which databases the user can read and saves them as `schemas` (see "Without `--schemas`" above). A user that reads none is `400`, a source it cannot ask `502`, and nothing is saved: name `schemas` to save one that cannot be reached yet. |
+| `POST /api/servers/check` | Supervisor only: the startup checks against the source as typed and, when none fails, save the server and start its capture, in one call (what the Connect step and `server add` use). A failed check is `200` with `ok: false` and the report, and nothing is saved. `start: false` saves the server with its capture stopped and nothing recorded to start it, so a restart does not start it either; `POST /api/servers/{id}/monitor/start` starts it later, running the checks again. The answer is then `ok: true`, `started: false`, the server and its stopped `monitor` state. Adding the first server turns the MySQL port on either way, when nothing was saved about it, as `server add` does (see "The first copy and the MySQL port" above). A MySQL or MariaDB with no `schemas` is saved with the databases its user can read, asked before the checks; the answer then holds them as `schemas_readable`, and `schemas_unlisted` the ones it reads and a list cannot hold. Neither is there when the user reads every database. A user that reads none, or a source that cannot be asked while the other checks pass, fails the `Readable databases` check. |
 | `GET /api/servers/{id}` | One masked entry (prefills the edit form). |
 | `PUT /api/servers/{id}` | Edit. Omitted password = keep stored; `""` = clear; value = replace. `409` for the command-line entry. |
 | `DELETE /api/servers/{id}` | Remove from the registry and close its cached connection. `409` for the command-line entry. |

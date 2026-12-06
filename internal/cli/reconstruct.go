@@ -79,8 +79,11 @@ Full-table mode reconstructs entire tables at a target point in time. Use
 destination. Two output formats:
 
   --output-format mydumper   a mydumper-compatible dump directory (schema
-                             file + chunked INSERT files + metadata),
-                             restorable with a plain mysql client.
+                             file + chunked INSERT files + metadata). The
+                             files name no database: the loader picks it
+                             (mysql scratch < file, myloader -s <db>
+                             -B scratch), and a mysql client with none
+                             selected stops at "No database selected".
   --output-format parquet    a baseline snapshot: the same artifact
                              "bintrail baseline" produces, written under
                              --output/<timestamp>/ and discoverable as

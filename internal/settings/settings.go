@@ -278,6 +278,7 @@ var table = []Entry{
 	{Env: "BINTRAIL_CONSOLE_BASELINE_STAGING"},
 	{Env: "BINTRAIL_CONSOLE_BASELINE_TRIGGER"},
 	{Env: "BINTRAIL_CONSOLE_BASELINE_LOCK_MODE"},
+	{Env: "BINTRAIL_CONSOLE_BASELINE_COMPRESS"},
 	{Env: "BINTRAIL_CONSOLE_ARCHIVE_STAGING"},
 	{Env: "BINTRAIL_CONSOLE_VERIFY_TRIGGER"},
 	{Env: "BINTRAIL_CONSOLE_VERIFY_INTERVAL"},
@@ -314,6 +315,7 @@ var table = []Entry{
 	{Env: "BINTRAIL_PG_ROUTER_MEMORY_WAIT"},
 	{Env: "BINTRAIL_PG_ROUTER_STATUS_ADDR"},
 	{Env: "BINTRAIL_PG_ROUTER_STATUS_STATEMENTS"},
+	{Env: "BINTRAIL_PG_ROUTER_CONSOLE_URL"},
 	// Which ROUTER_AWS_* the compose file was given (#2690), never values.
 	{Env: "BINTRAIL_ROUTER_OWN_AWS_KEYS", Kind: Internal},
 	// The same for PG_ROUTER_AWS_* and the pg-router service (#3142).
@@ -357,6 +359,10 @@ var table = []Entry{
 	// A process starting a SQL worker or a verify child marks it with these.
 	{Env: "BINTRAIL_SQL_SANDBOX_WORKER", Kind: Internal},
 	{Env: "BINTRAIL_VERIFY_CHILD_LOG_LEVEL", Kind: Internal},
+	// The Helm charts tell the console container its namespace and the
+	// port's Service, for the client pod line the dbtrail commands print (#3556).
+	{Env: "BINTRAIL_K8S_NAMESPACE", Kind: Internal},
+	{Env: "BINTRAIL_K8S_PORT_HOST", Kind: Internal},
 
 	// Read only to say they no longer do anything.
 	{Env: "BINTRAIL_CONSOLE_SQL_PANEL", Kind: Retired},

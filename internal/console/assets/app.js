@@ -2609,10 +2609,15 @@ function ovStripModel(inp) {
     if (cap.reason !== "ok" && cap.reason !== "free_unknown" && cap.reason !== "not_enough_history" && word) parts.push(word);
     parts.push("change history " + humanBytes(cap.current_bytes));
     parts.push(cap.measured ? "grows " + humanBytes(cap.growth_bytes_per_day) + " a day" : "measuring the write rate");
-    // A disk nobody measured is never green, whatever the grade says.
+    // A disk nobody measured is never green, whatever the grade says. When
+    // the history store answers at another address (another machine, or
+    // another pod in Kubernetes), that is why, and a bare "not measured"
+    // read as a failure (#3556).
+    const elsewhere = !cap.free_known && cap.free_reason === "index_not_local";
+    if (elsewhere) parts.unshift("the history store runs on another machine or pod");
     disk = cap.free_known
       ? tile("Disk", graded, humanBytes(cap.free_bytes) + " free", parts.join(" · "), { link: "status" })
-      : tile("Disk", graded === "ok" ? "none" : graded, "free space not measured", parts.join(" · "), { link: "status", words: true });
+      : tile("Disk", graded === "ok" ? "none" : graded, elsewhere ? "free space not measured here" : "free space not measured", parts.join(" · "), { link: "status", words: true });
   }
   return { tiles: [running, disk] };
 }
@@ -18494,11 +18499,17 @@ function genSourcePassword() {
 // the RDS/Aurora path: the commented alternative (#1658), or the live line
 // when managed is set (the Connect screen's RDS box, #1953).
 //
-// schemas is the form's Schemas field (#2317). Blank, the server captures
-// every schema and the account needs SELECT on every one. With schemas
-// typed, SELECT is granted on those alone: SELECT ON *.* also covers MySQL's
-// own account tables, which capture never reads. The two REPLICATION
-// privileges have no level but the global one.
+// schemas is the form's Schemas field (#2317). SELECT and SHOW VIEW are
+// granted per database, never ON *.* (#3528): SELECT ON *.* also covers
+// MySQL's own mysql schema, password hashes included, and every database
+// DBTrail does not record. With schemas typed, one line per schema. Blank (the
+// Connect screen has no Schemas field), the line is shown commented out, with
+// <database> unquoted where the name goes: uncommented as it is, it is a
+// syntax error, never a grant on a database named "<database>". A server
+// added with no schemas records the databases its user can read (#3519), so
+// the name is typed once, here. The two REPLICATION privileges and the
+// snapshot line's RELOAD, BACKUP_ADMIN and PROCESS have no level but the
+// global one.
 function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas) {
   const typedUser = String(user || "").trim();
   const acct = sqlString(typedUser || "dbtrail") + "@'%'";
@@ -18516,20 +18527,25 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
     if (!name || /^(information_schema|performance_schema)$/i.test(name) || scoped.includes(name)) continue;
     scoped.push(name);
   }
-  let grantRead = "GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO " + acct + ";\n";
-  if (scoped.length) {
-    grantRead = "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO " + acct + ";\n" +
-      "-- SELECT on the schemas typed above only. Add a schema there and this adds its line.\n" +
+  // The cost of naming databases, said once beside the lines: what #3519
+  // does with a database created after the server is added.
+  const later = "A database created later is not recorded until you grant it and add it to Schemas on the server's page.";
+  const perSchema = scoped.length
+    ? "-- SELECT and SHOW VIEW on the schemas typed above, one line each (SHOW VIEW lets the snapshot copy views). Add a schema there and this adds its line.\n" + "-- " + later + "\n" +
       (scoped.some((n) => /[_%]/.test(n)) ? "-- In a GRANT, _ and % in a schema name match any character: a name with one also covers schemas named alike.\n" : "") +
-      scoped.map((n) => "GRANT SELECT ON `" + n.split("`").join("``") + "`.* TO " + acct + ";\n").join("") +
-      // The source check reads one table outside those schemas, and only
-      // Amazon RDS and Aurora have it: the live line where the form knows
-      // the source is one, a commented one elsewhere (it fails where the
-      // table does not exist).
-      (managed ? "-- Amazon RDS and Aurora keep their binlog retention here; the source check reads it.\n"
-        : "-- On Amazon RDS or Aurora, run this too (the source check reads the binlog retention there):\n-- ") +
-      "GRANT SELECT ON mysql.rds_configuration TO " + acct + ";\n";
-  }
+      scoped.map((n) => "GRANT SELECT, SHOW VIEW ON `" + n.split("`").join("``") + "`.* TO " + acct + ";\n").join("")
+    : (connect ? "" : "-- Type the schemas to record in Schemas above, and a line for each appears here.\n") +
+      "-- Once per database to record: remove the -- and put its name where it says <database>. " + later + "\n" +
+      "-- GRANT SELECT, SHOW VIEW ON <database>.* TO " + acct + ";\n";
+  const grantRead = "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO " + acct + ";\n" + perSchema +
+    // The source check reads one table outside those schemas, and only
+    // Amazon RDS and Aurora have it: the live line where the form knows
+    // the source is one, a commented one on the full form (it fails where
+    // the table does not exist), and nothing on the Connect screen, whose
+    // RDS box swaps the live line in.
+    (managed ? "-- Amazon RDS and Aurora keep their binlog retention here; the source check reads it.\nGRANT SELECT ON mysql.rds_configuration TO " + acct + ";\n"
+      : connect ? ""
+      : "-- On Amazon RDS or Aurora, run this too (the source check reads the binlog retention there):\n-- GRANT SELECT ON mysql.rds_configuration TO " + acct + ";\n");
   const grantBase =
     "CREATE USER " + acct + " IDENTIFIED BY " + secret + ";\n" +
     "-- Created it already on an earlier try? Run this instead of CREATE USER:\n" +
@@ -18549,31 +18565,33 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
   const grantLockAll = (who, where) => connect
     ? "-- On " + where + "? Tick the box below."
     : "-- " + who + ", run this line instead of the GRANT RELOAD line above.\n" +
-      "-- GRANT LOCK TABLES, SHOW VIEW ON *.* TO " + acct + ";";
-  // SHOW VIEW is on every backup line: mydumper stops at the first view it
-  // cannot read ("SHOW VIEW command denied"), so a schema holding one view
-  // fails the whole backup on RELOAD alone.
+      "-- GRANT LOCK TABLES ON *.* TO " + acct + ";";
+  // SHOW VIEW is on every per-database line (#3528; it was on the backup
+  // lines, ON *.*): mydumper stops at the first view it cannot read ("SHOW
+  // VIEW command denied"), so a schema holding one view fails the whole backup
+  // without it. Granted per database it is enough: mydumper reads only the
+  // recorded databases, and its privilege check takes SHOW VIEW at any level.
   // PROCESS (#2530): a snapshot waits until no long query runs before it
   // takes the global lock, and only PROCESS lets it see other accounts'
   // queries. Not on the lock-all lines: lock-all does not wait.
-  const grantBackups = "-- Snapshots (point-consistent by default). SHOW VIEW lets the snapshot copy views.\n" +
+  const grantBackups = "-- Snapshots (point-consistent by default).\n" +
     "-- PROCESS lets it wait until no long query runs, so its lock does not stop your writes.\n";
   // On Amazon RDS or Aurora (#1953) the lock-all line is the live one: the
   // default lock mode cannot work there at all, so offering it would only
   // fail on the first snapshot.
   const grantManaged = (who) =>
     "-- " + who + ": this permission lets each snapshot start every table at the same point-in-time.\n" +
-    "GRANT LOCK TABLES, SHOW VIEW ON *.* TO " + acct + ";";
+    "GRANT LOCK TABLES ON *.* TO " + acct + ";";
   const blocks = managed ? {
     mysql: grantBase + grantBackups + grantManaged("Amazon RDS and Aurora"),
     mariadb: grantBase + grantBackups + grantManaged("Amazon RDS for MariaDB"),
   } : {
     mysql: grantBase + grantBackups +
       "-- BACKUP_ADMIN is MySQL/Percona 8.0 or later. On MySQL 5.7 run this instead:\n" +
-      "-- GRANT RELOAD, PROCESS, SHOW VIEW ON *.* TO " + acct + ";\n" +
-      "GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO " + acct + ";\n" + grantLockAll("On Amazon RDS, Aurora or Cloud SQL", "Amazon RDS or Aurora"),
+      "-- GRANT RELOAD, PROCESS ON *.* TO " + acct + ";\n" +
+      "GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO " + acct + ";\n" + grantLockAll("On Amazon RDS, Aurora or Cloud SQL", "Amazon RDS or Aurora"),
     mariadb: grantBase + grantBackups +
-      "GRANT RELOAD, PROCESS, SHOW VIEW ON *.* TO " + acct + ";\n" + grantLockAll("On Amazon RDS for MariaDB", "Amazon RDS"),
+      "GRANT RELOAD, PROCESS ON *.* TO " + acct + ";\n" + grantLockAll("On Amazon RDS for MariaDB", "Amazon RDS"),
   };
   // Three cases where no line may be runnable, because the block would not
   // create the account the form is about to save.
@@ -18605,7 +18623,8 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
 function refreshGrants(form) {
   const f = form.elements;
   const managed = !!(f.cx_managed && f.cx_managed.checked);
-  // The Connect screen has no Schemas field: it captures every schema.
+  // The Connect screen has no Schemas field: it records the databases the
+  // user can read, and its block says how to grant one (#3528).
   const b = grantBlocks(f.source_user.value, f.source_password.value, !!savedSourcePasswords.get(form), managed, !!form.dataset.connect, f.schemas ? f.schemas.value : "");
   // The Connect screen shows one block, for the flavor step 1 found or chose.
   if (form.dataset.connect) $all("pre[data-grant]", form).forEach((p) => p.setAttribute("data-grant", f.flavor.value === "mariadb" ? "mariadb" : "mysql"));
@@ -18766,13 +18785,16 @@ function buildServerForm(offered, familyLine) {
   mon.append(el("p", { class: "form-hint", text: "Leave the S3 fields blank for AWS. They apply to the Archive and Snapshots locations set on this server, for uploads and reads alike, not to the default Snapshots location DBTrail was started with. A bucket has one store and one pair of keys, so two servers sharing a bucket must agree. Clearing the access key removes both keys." }));
   // The source user is the #1 friction point — spell out the grant inline,
   // never behind a <details>. REPLICATION SLAVE/CLIENT drive the stream;
-  // SELECT covers the information_schema snapshot of columns/PKs/FKs. The
+  // SELECT on the recorded schemas covers the information_schema snapshot of
+  // columns/PKs/FKs and the first copy. The
   // text comes from grantBlocks and is redrawn from the user and password
   // fields (showServerForm), so the block creates the user the form saves.
   const grantHint = tagFlavor(el("p", { class: "form-hint", style: "margin-top:10px" }), "mysql mariadb");
   grantHint.append("Source user needs ");
-  grantHint.append(el("code", { text: "REPLICATION SLAVE, REPLICATION CLIENT, SELECT" }));
-  grantHint.append(" to capture, and the snapshot line for the first copy of your tables. Type the schemas to capture in Schemas and the SELECT below is granted on those alone. Create one on the source; copy and run:");
+  grantHint.append(el("code", { text: "REPLICATION SLAVE, REPLICATION CLIENT" }));
+  grantHint.append(" to capture, ");
+  grantHint.append(el("code", { text: "SELECT, SHOW VIEW" }));
+  grantHint.append(" on each schema to record, and the snapshot line for the first copy of your tables. Type the schemas in Schemas and the SQL below grants them. Create one on the source; copy and run:");
   mon.append(grantHint);
   const grants = grantBlocks("", "");
   mon.append(tagFlavor(el("pre", { class: "form-code", "data-grant": "mysql", text: grants.mysql }), "mysql"));
@@ -19822,6 +19844,28 @@ function mysqlLineUser(name) {
 // connectNotice is the answer to a check that got past every light: capture
 // started (with what to look at when there is time), or it did not start.
 // The findings on top in plain words, every check one click away.
+// readableSchemasLines says, for a server added with no schemas named, which
+// databases DBTrail records: the ones its user can read, saved as its list
+// (schemas_readable), and that one created later is recorded only once it is
+// named. Nothing when the answer has no list: the user reads every database.
+// At most 20 names, then a count: a source can hold thousands.
+function readableSchemasLines(res) {
+  const upTo = (names, quote) => {
+    const shown = names.slice(0, 20).map((n) => quote ? JSON.stringify(n) : n).join(", ");
+    return names.length > 20 ? shown + ", and " + (names.length - 20) + " more" : shown;
+  };
+  const listed = Array.isArray(res && res.schemas_readable) ? res.schemas_readable : [];
+  if (!listed.length) return [];
+  const out = ["DBTrail records only the databases this user can read: " + upTo(listed, false) + ". " +
+    "A database created later is not recorded until you add it to Schemas on the server's page."];
+  const unlisted = Array.isArray(res.schemas_unlisted) ? res.schemas_unlisted : [];
+  if (unlisted.length) {
+    out.push("Not recorded, though the user can read them: " + upTo(unlisted, true) +
+      " (a comma, or a space at an end of a name, cannot be in a list of databases).");
+  }
+  return out;
+}
+
 function connectNotice(res) {
   const checks = (res.doctor && res.doctor.checks) || [];
   const count = (k, one, many) => k + " " + (k === 1 ? one : many);
@@ -19832,14 +19876,14 @@ function connectNotice(res) {
     const warns = warningChecks(checks);
     if (!warns.length) {
       return { tone: "ok", title: "Capture started", summary: "Capture started",
-        lines: ["Capture started for " + res.name + ". Changes appear within a minute."],
+        lines: ["Capture started for " + res.name + ". Changes appear within a minute."].concat(readableSchemasLines(res)),
         content: [newServerPortBlock(res), opt, all].filter(Boolean), button: "OK" };
     }
     // Named like the clean start: a table left out is the common warning
     // (#3369), and the person must still read that capture started.
     return { tone: "warn", title: "Capture started", summary: "Capture started, with " + count(warns.length, "warning", "warnings"),
-      lines: ["Capture started for " + res.name + ". Changes appear within a minute.",
-        warns.length === 1 ? "Check this when you can:" : "Check these when you can:"],
+      lines: ["Capture started for " + res.name + ". Changes appear within a minute."].concat(readableSchemasLines(res),
+        [warns.length === 1 ? "Check this when you can:" : "Check these when you can:"]),
       content: [newServerPortBlock(res), connectFindings(warns), opt, all].filter(Boolean), button: "OK" };
   }
   if (res.error) {

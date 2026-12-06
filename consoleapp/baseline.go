@@ -2176,9 +2176,11 @@ func consoleMydumperArgs(host string, port uint16, user string, selection []stri
 		"--port", strconv.Itoa(int(port)),
 		"--user", user,
 		"--threads", "4",
-		"--compress-protocol",
-		"--complete-insert",
 	}
+	if upConsoleBaselineCompress {
+		args = append(args, "--compress-protocol")
+	}
+	args = append(args, "--complete-insert")
 	if sendLockFlags {
 		args = append(args, "--sync-thread-lock-mode", lockMode.MydumperValue(), "--trx-tables")
 	}

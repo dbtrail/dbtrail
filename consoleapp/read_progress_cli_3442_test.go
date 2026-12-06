@@ -146,10 +146,10 @@ func TestServerAddSaysTheFirstSnapshotSize(t *testing.T) {
 				t.Fatalf("err = %v\n%s", err, out.String())
 			}
 			next := "Next, the first copy of its tables:  bintrail-console snapshot run shop\n"
-			if !strings.HasSuffix(out.String(), c.want+next) {
-				t.Errorf("output does not end with\n%q\n%s", c.want+next, out.String())
+			if !strings.HasSuffix(out.String(), c.want+firstSnapshotMachineNote+"\n"+next) {
+				t.Errorf("output does not end with\n%q\n%s", c.want+firstSnapshotMachineNote+"\n"+next, out.String())
 			}
-			if c.want == "" && strings.Contains(out.String(), "first snapshot") {
+			if c.want == "" && strings.Count(out.String(), "first snapshot") != 1 {
 				t.Errorf("a size line from a failed answer:\n%s", out.String())
 			}
 			t.Logf("server add:\n%s", out.String())
@@ -205,8 +205,8 @@ func TestServerAddEstimateThroughTheDaemon(t *testing.T) {
 	t.Cleanup(func() { pgCopyEstimateFn = oldPG })
 
 	var out bytes.Buffer
-	printFirstSnapshotNext(context.Background(), c, ctlCheckResponse{Name: "shop", Server: &ctlServer{ID: myID}}, &out)
-	if want := "shop: 12 tables, about 3.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 1 and 3 minutes, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
+	printFirstSnapshotNext(context.Background(), c, ctlCheckResponse{Name: "shop", Server: &ctlServer{ID: myID}}, firstSnapshotMachineNote, &out)
+	if want := "shop: 12 tables, about 3.0 GiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at 100 down to 15 MiB/s that takes between about 1 and 3 minutes, longer on a busy server.\n" + firstSnapshotMachineNote + "\nNext, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
 		t.Errorf("mysql\n got %q\nwant %q", out.String(), want)
 	}
 	if strings.Join(mySchemas, ",") != "shop,crm" {
@@ -214,7 +214,7 @@ func TestServerAddEstimateThroughTheDaemon(t *testing.T) {
 	}
 
 	out.Reset()
-	printFirstSnapshotNext(context.Background(), pgc, ctlCheckResponse{Name: "pgshop", Server: &ctlServer{ID: pgID}}, &out)
+	printFirstSnapshotNext(context.Background(), pgc, ctlCheckResponse{Name: "pgshop", Server: &ctlServer{ID: pgID}}, "", &out)
 	if want := "pgshop: 4 tables, about 500.0 MiB by the sizes the source reports, an estimate. The first snapshot reads all of it once; at this size that is a short read, longer on a busy server.\nNext, the first copy of its tables:  bintrail-console snapshot run pgshop\n"; out.String() != want {
 		t.Errorf("postgres\n got %q\nwant %q", out.String(), want)
 	}
@@ -227,8 +227,8 @@ func TestServerAddEstimateThroughTheDaemon(t *testing.T) {
 
 	myErr = errors.New("dial tcp 127.0.0.1:2: connect: connection refused")
 	out.Reset()
-	printFirstSnapshotNext(context.Background(), c, ctlCheckResponse{Name: "shop", Server: &ctlServer{ID: myID}}, &out)
-	if want := "Next, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
+	printFirstSnapshotNext(context.Background(), c, ctlCheckResponse{Name: "shop", Server: &ctlServer{ID: myID}}, firstSnapshotMachineNote, &out)
+	if want := firstSnapshotMachineNote + "\nNext, the first copy of its tables:  bintrail-console snapshot run shop\n"; out.String() != want {
 		t.Errorf("unsized\n got %q\nwant %q", out.String(), want)
 	}
 }

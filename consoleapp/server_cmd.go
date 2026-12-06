@@ -152,13 +152,21 @@ nothing and forwards nothing.
 Without --flavor postgres, DBTrail's user, if it does not exist yet:
 
   CREATE USER 'dbtrail'@'%' IDENTIFIED BY <a password>;
-  GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'dbtrail'@'%';
-  GRANT RELOAD, BACKUP_ADMIN, PROCESS, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail'@'%';
+  GRANT SELECT, SHOW VIEW ON shop.* TO 'dbtrail'@'%';
+  GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail'@'%';
+
+Run the second line once per database to record (shop here). Without
+--schemas, DBTrail records the databases its user can read. A database
+created later is not recorded until you grant it and name it: server edit
+--schemas.
+SELECT on *.* records every database, those made later too, and also lets
+DBTrail's user read the mysql schema, password hashes included.
 
 With --flavor mariadb there is no BACKUP_ADMIN: leave that word out. On
 Amazon RDS and Aurora the last line is these two instead:
 
-  GRANT LOCK TABLES, SHOW VIEW ON *.* TO 'dbtrail'@'%';
+  GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';
   GRANT SELECT ON mysql.rds_configuration TO 'dbtrail'@'%';`,
 	// Not cobra.NoArgs: its error repeats the argument, and the argument a
 	// mysql user leaves here is a password (`-p SECRET`).
@@ -243,7 +251,7 @@ func init() {
 	f.BoolVar(&srvAdd.PasswordStdin, "password-stdin", false, "Read the password from the first line of stdin (for scripts)")
 	f.StringVar(&srvAdd.DefaultsFile, "defaults-file", "", "Read host, port, user and password from this option file (the format of ~/.my.cnf): [client], then [dbtrail]. - reads it from stdin")
 	f.StringVar(&srvAdd.Name, "name", "", "What to call the server (default: made from its address). SQL clients give it to DBTrail's port: psql as the database, mysql as the user")
-	f.StringVar(&srvAdd.Schemas, "schemas", "", "Comma-separated schemas to record (default: every user schema)")
+	f.StringVar(&srvAdd.Schemas, "schemas", "", "Comma-separated schemas to record (default: the ones the user can read; every one with SELECT on *.*)")
 	f.StringVar(&srvAdd.Flavor, "flavor", "", "mysql, mariadb or postgres (default: asked of the server; a PostgreSQL has to be named)")
 	f.StringVarP(&srvAdd.Database, "database", "d", "", "PostgreSQL: the database to record")
 	f.StringVar(&srvAdd.Publication, "publication", "", "PostgreSQL: the publication that names the tables to record. You create it; DBTrail checks it")
@@ -886,6 +894,10 @@ type ctlCheckResponse struct {
 	// Server is the server as it was saved; its id is where the forwarding
 	// account goes.
 	Server *ctlServer `json:"server"`
+	// SchemasReadable: no databases were named, and these, the ones the
+	// user can read, are what is recorded (console.connectCheckResponse).
+	SchemasReadable []string `json:"schemas_readable"`
+	SchemasUnlisted []string `json:"schemas_unlisted"`
 }
 
 // ctlNewServerPort is the port as the answer to an added server gives it:
@@ -1079,6 +1091,10 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	switch {
 	case res.OK:
 		fmt.Fprintf(out, "\nAdded %q. DBTrail is recording its changes.\n", res.Name)
+		if len(res.SchemasReadable) > 0 {
+			fmt.Fprintln(out, readableSchemasLine(res.Name, in.User,
+				editSchemasCommand("bintrail-console server edit", res.Name, res.SchemasReadable), res.SchemasReadable, res.SchemasUnlisted))
+		}
 		// The port's password exists in this answer only: printed before the
 		// forwarding user (MySQL) or the capture account (PostgreSQL) is
 		// asked about or set, so neither a Ctrl-C at the question nor a
@@ -1095,7 +1111,7 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			if err == nil {
 				err = addCaptureAnswerPG(ctx, c, in, res, out)
 			}
-			printFirstSnapshotNext(ctx, c, res, out)
+			printFirstSnapshotNext(ctx, c, res, "", out)
 			return err
 		}
 		// Saved for port connect before anything is printed about the port,
@@ -1106,10 +1122,10 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 		}
 		printNewServerPort(out, res.Port, res.Name, in.FwdUser == "", saved)
 		if err := addForwardUser(ctx, c, in, res, out); err != nil {
-			printFirstSnapshotNext(ctx, c, res, out)
+			printFirstSnapshotNext(ctx, c, res, firstSnapshotMachineNote, out)
 			return err
 		}
-		printFirstSnapshotNext(ctx, c, res, out)
+		printFirstSnapshotNext(ctx, c, res, firstSnapshotMachineNote, out)
 		return nil
 	case failed > 0:
 		it := "them"
@@ -1169,7 +1185,9 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if !p.RoutingOn {
 			routing = "off, as it was saved"
 		}
-		if saved.ok {
+		if inKubernetes() {
+			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. %s\n", routing, k8sMySQLBlock(user, "the server's name"))
+		} else if saved.ok {
 			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, portConnectLine(user), p.where(), user)
 		} else {
 			fmt.Fprintf(out, "\nThe MySQL port is on now, with Engine Routing %s. The user is the server's name:\n\n  mysql -h %s -u %s -p\n\n", routing, p.where(), user)
@@ -1203,7 +1221,9 @@ func printNewServerPort(out io.Writer, p *ctlNewServerPort, name string, noForwa
 		if p.RoutingOn {
 			routing = "on"
 		}
-		if saved.ok {
+		if inKubernetes() {
+			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has. %s", routing, k8sMySQLBlock(user, "the server's name"))
+		} else if saved.ok {
 			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s. From this machine, with no password to type:\n\n  %s\n\nFrom another machine, the user is the server's name and the password is the one the port already has:\n\n  mysql -h %s -u %s -p\n", routing, portConnectLine(user), p.where(), user)
 		} else {
 			fmt.Fprintf(out, "\nThe MySQL port is on, with Engine Routing %s, and takes the password it already has:\n\n  mysql -h %s -u %s -p\n", routing, p.where(), user)
@@ -1249,6 +1269,11 @@ func printNewServerPortPG(out io.Writer, p *ctlNewServerPort, name string, noFor
 	here := ""
 	if saved.ok {
 		here = fmt.Sprintf("From this machine, with no password to type:\n\n  %s\n\nFrom another machine: ", portConnectLine(mysqlLineUser(name)))
+	}
+	if inKubernetes() {
+		// Neither line works in a pod (#3556): a client pod does.
+		here = ""
+		line = "  " + k8sPGLine(mysqlLineUser(name)) + "\n\n" + k8sPasswordNote
 	}
 	switch {
 	case p.TurnedOn:
@@ -1466,6 +1491,10 @@ func listServers(ctx context.Context, c *ctlClient) ([]ctlServer, error) {
 	return *res.Servers, nil
 }
 
+// emptyServerListHint is what `server list` prints with no servers.
+const emptyServerListHint = "No servers yet. Add one:  bintrail-console server add -h <host> -u dbtrail -p\n" +
+	"For PostgreSQL:  bintrail-console server add --flavor postgres -h <host> -u dbtrail -p -d <dbname> --publication bintrail_pub --name <dbname>\n"
+
 func runServerList(ctx context.Context, c *ctlClient, format string, out io.Writer) error {
 	servers, err := listServers(ctx, c)
 	if err != nil {
@@ -1478,7 +1507,11 @@ func runServerList(ctx context.Context, c *ctlClient, format string, out io.Writ
 		return printJSONTo(out, servers)
 	}
 	if len(servers) == 0 {
-		fmt.Fprintln(out, "No servers yet. Add one:  bintrail-console server add -h <host> -u dbtrail -p")
+		// Nothing on this machine says whether it was installed for MySQL
+		// or for PostgreSQL servers, so both lines are given. The second is
+		// the one the installers print for PostgreSQL. One write: the name
+		// of the program is rewritten in both (progWriter).
+		fmt.Fprint(out, emptyServerListHint)
 		return nil
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)

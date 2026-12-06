@@ -23,8 +23,8 @@ jobs:
   #   1. ci.yml on a push to main, on the tagged commit itself.
   #   2. The same on its parent, when the tagged commit is the release
   #      commit the release-oss steps make (scripts/release-commit.sh: it
-  #      modifies docs/CHANGELOG.md and only removes docs/changelog.d
-  #      entries). main's CI cancels its own run on that commit, and the
+  #      modifies docs/CHANGELOG.md, only removes docs/changelog.d
+  #      entries, and may move the Helm chart's two version lines). main's CI cancels its own run on that commit, and the
   #      parent's run is usually done already, so the release starts at once.
   #   3. Only for a tag whose message says "urgent": the CI of the pull
   #      request that made the commit (or its parent, as in 2). A pull request
@@ -133,6 +133,17 @@ jobs:
       - name: Unit tests (the tree was not tested by main's CI)
         if: needs.main-ci-passed.outputs.vouched-by != 'main'
         run: go test ./... -count=1
+
+      # Always, whoever vouched for the tree: the Helm chart in this tag must
+      # install this release. The release commit sets Chart.yaml's version
+      # and appVersion; main's CI does not run on that commit, so this is
+      # where a stale chart is caught, before anything is published.
+      - name: The Helm charts name this release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          bash deploy/helm/check-version.sh "$TAG"
+          CHART=deploy/helm/dbtrail-postgres/Chart.yaml bash deploy/helm/check-version.sh "$TAG"
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

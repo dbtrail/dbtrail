@@ -172,6 +172,13 @@ var (
 	// so the baseline supervisor can refuse with it. Startup is NOT failed:
 	// see the parse site in resolveUpConsoleEnv.
 	upConsoleBaselineLockModeErr error
+	// upConsoleBaselineCompress asks the source to compress what a
+	// MySQL/MariaDB dump reads (mydumper --compress-protocol). Off by default
+	// (#3521): the compression runs on the source's processors, and on a
+	// 4-vCPU source it filled all four and slowed the application by 27% for
+	// the whole read, against 10% for a read six times shorter without it.
+	// Env-only (BINTRAIL_CONSOLE_BASELINE_COMPRESS), for a slow link.
+	upConsoleBaselineCompress bool
 	// upConsoleVerifyTrigger opts into in-process bintrail verify runs from the
 	// console (#677). Env-only (BINTRAIL_CONSOLE_VERIFY_TRIGGER=1) — off by
 	// default for a bare `watch` invocation; unlike baseline-trigger it starts
@@ -746,7 +753,7 @@ func runUpConsoleOnly(cmd *cobra.Command) error {
 		return err
 	}
 	// One line a minute of what capture did (statuslog.go).
-	startCaptureStatusLog(ctx, srv.ServerName)
+	supervisor.startCaptureStatusLog(ctx, srv.ServerName)
 	wireSQLChainLine(baselineSup, srv)
 	ln, err := srv.Listen()
 	if err != nil {
@@ -1109,7 +1116,7 @@ func runUpStreamWithConsole(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	// One line a minute of what capture did (statuslog.go).
-	startCaptureStatusLog(ctx, srv.ServerName)
+	supervisor.startCaptureStatusLog(ctx, srv.ServerName)
 	wireSQLChainLine(baselineSup, srv)
 
 	// Bind synchronously so a port conflict fails `watch` fast — otherwise the
@@ -1404,6 +1411,7 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 		upBaselineStageDir = v
 	}
 	resolveBaselineLockModeEnv()
+	upConsoleBaselineCompress = baselineCompressFromEnv()
 	// Verify trigger is env-only (no flag), same shape as baseline trigger.
 	if v := os.Getenv("BINTRAIL_CONSOLE_VERIFY_TRIGGER"); v == "1" || v == "true" {
 		upConsoleVerifyTrigger = true
@@ -2564,6 +2572,7 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 	if upSourceDSN != "" {
 		bootSourceFlavor = bootFlavor.get
 	}
+	captureReporter := newCaptureStatusReporter(upSourceDSN).withBootFlavor(bootFlavor.get).withBootSSL(bootSourceSSL()).withBootFilters(upSchemas, upTables)
 	return console.Config{
 		// This process captures, so its registry holds the numbers.
 		SeriesGatherer: prometheus.DefaultGatherer,
@@ -2577,7 +2586,10 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		// The Overview asks the source whether capture is caught up (#1794).
 		// Here because both watch entry points reach this function; the
 		// read-only serve does not, and answers unknown.
-		CaptureStatus:    newCaptureStatusReporter(upSourceDSN).withBootFlavor(bootFlavor.get).withBootSSL(bootSourceSSL()).withBootFilters(upSchemas, upTables),
+		CaptureStatus:    captureReporter,
+		// Whether each source logs every change (#3547), read as the capture
+		// status reads its source.
+		SourceLogScope:   newSourceLogScopes(captureReporter.sourceOf),
 		BootSourceFlavor: bootSourceFlavor,
 
 		BaselineDir:      opts.BaselineDir,
@@ -2921,6 +2933,24 @@ func baselinePruneSweep(ctx context.Context, reg *console.Registry, globalDir, g
 	// After the local prune, never before it: that one removes a local
 	// snapshot only while its copy is in S3 (#2596).
 	runS3PruneCycle(ctx, entries, globalS3, retain, time.Now())
+}
+
+// baselineCompressFromEnv reads BINTRAIL_CONSOLE_BASELINE_COMPRESS: a value
+// strconv.ParseBool takes (1, true, 0, false, ...), unset is off. Any other
+// value is said in the log and leaves compression off; both ways make a
+// correct snapshot, so a typo does not stop one.
+func baselineCompressFromEnv() bool {
+	v := strings.TrimSpace(os.Getenv("BINTRAIL_CONSOLE_BASELINE_COMPRESS"))
+	if v == "" {
+		return false
+	}
+	on, err := strconv.ParseBool(v)
+	if err != nil {
+		slog.Warn("console: BINTRAIL_CONSOLE_BASELINE_COMPRESS is not 1, true, 0 or false; MySQL snapshots read without compression",
+			"value", v)
+		return false
+	}
+	return on
 }
 
 // resolveBaselineLockModeEnv reads BINTRAIL_CONSOLE_BASELINE_LOCK_MODE. Empty

@@ -242,11 +242,11 @@ func schemaGrantsRemediation(ctx context.Context, db *sql.DB, schemas []string) 
 	acct := currentAccount(ctx, db)
 	lines := ""
 	for _, s := range schemas {
-		lines += "  GRANT SELECT ON " + grantObject(s) + " TO " + acct + ";\n"
+		lines += "  GRANT SELECT, SHOW VIEW ON " + grantObject(s) + " TO " + acct + ";\n"
 	}
 	if lines == "" {
-		lines = "  GRANT SELECT ON <schema>.* TO " + acct + ";\n"
+		lines = "  GRANT SELECT, SHOW VIEW ON <schema>.* TO " + acct + ";\n"
 	}
-	return "DBTrail needs SELECT on the tables it records. Grant it on the schemas to record:\n\n" + lines +
+	return "DBTrail needs SELECT on the tables it records, and SHOW VIEW to copy their views. Grant both on the schemas to record:\n\n" + lines +
 		"\nAlso double-check the schema names for typos."
 }

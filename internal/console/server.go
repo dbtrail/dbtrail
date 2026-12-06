@@ -152,6 +152,11 @@ type Config struct {
 	// SourcePosition reads where a server's source binary log stands, for
 	// fresh mode's wait (#2645); nil, no statement waits.
 	SourcePosition SourcePositionReader
+	// SourceLogScope reads whether a server's source writes every change to
+	// its binary log (no binlog-do-db / binlog-ignore-db; on a replica,
+	// log_replica_updates on), for an empty index's fresh-mode warning
+	// (#3547); nil: not known, and the warning is kept.
+	SourceLogScope SourceLogScopeReader
 	// FreshWait is how long a fresh-mode statement on the SQL port may wait
 	// for its tails to reach the source's position (#2645,
 	// BINTRAIL_SQL_FRESH_WAIT); 0, none waits.
@@ -560,6 +565,12 @@ type Server struct {
 	// copyFaults limits the warnings of that question's faults.
 	copyFaults  copyFaultLog
 	copyChanged copyChangedMemo
+	// freshNoteFaults limits the warnings of the same question asked for an
+	// empty index's fresh-mode warning (#3547), apart from the router's.
+	freshNoteFaults copyFaultLog
+	// sourceLogScope reads whether a source writes every change to its
+	// binary log (#3547); nil: not known here.
+	sourceLogScope SourceLogScopeReader
 	// tails are the SQL port's tails, by server (#2369; tail_wire.go).
 	tails tailKeepers
 	// fresh is which servers read tails because of their switch (#2546).
@@ -821,6 +832,10 @@ type Server struct {
 // for the same reason Authorization is: a cross-site form POST cannot set it.
 const serverHeader = "X-Bintrail-Server"
 
+// ServerHeader is serverHeader for the terminal commands that ask the daemon
+// about one server: without it a request answers for the default one.
+const ServerHeader = serverHeader
+
 // extAuthPrefix is where an installed ext.ConsoleAuthProvider is mounted.
 // The provider's login-initiation endpoint lives at extAuthPrefix + "start"
 // (the login screen links there); see ext.ConsoleAuthProvider.Handler for
@@ -983,6 +998,7 @@ func New(cfg Config) (*Server, error) {
 		baselineRestore:         cfg.BaselineRestore,
 		backupSchedules:         cfg.BackupSchedules,
 		captureStatus:           cfg.CaptureStatus,
+		sourceLogScope:          cfg.SourceLogScope,
 		sourcePos:               cfg.SourcePosition,
 		freshWait:               cfg.FreshWait,
 		sqlExport:               cfg.SQLExport,

@@ -78,13 +78,13 @@ On-demand (DBA workstation):
 
 ### Replication user
 
-`bintrail` connects to the source as a replication client. The grants capture uses (`REPLICATION SLAVE`, `REPLICATION CLIENT`, plus `SELECT` for schema snapshots and preflight checks) and the minimal-permissions guidance are in [streaming.md → The Source MySQL User](streaming.md#the-source-mysql-user). The first copy of your tables (the baseline) and every later full read need `RELOAD` (plus `BACKUP_ADMIN` on MySQL/Percona 8.0+) and `SHOW VIEW` as well, or `LOCK TABLES` and `SHOW VIEW` with the `lock-all` mode on managed MySQL (the console's snapshots pick it on their own there; `bintrail dump` needs `--lock-mode lock-all`). Grant them from the start: without them capture runs, but the snapshot is refused and there is no copy to query or rebuild from.
+`bintrail` connects to the source as a replication client. The grants capture uses (`REPLICATION SLAVE`, `REPLICATION CLIENT`, plus `SELECT` on each database to record, for schema snapshots and preflight checks) are in [streaming.md → The Source MySQL User](streaming.md#the-source-mysql-user). The first copy of your tables (the baseline) and every later full read need `SHOW VIEW` on those databases and `RELOAD` (plus `BACKUP_ADMIN` on MySQL/Percona 8.0+) as well, or `LOCK TABLES` instead of `RELOAD` with the `lock-all` mode on managed MySQL (the console's snapshots pick it on their own there; `bintrail dump` needs `--lock-mode lock-all`). Grant them from the start: without them capture runs, but the snapshot is refused and there is no copy to query or rebuild from.
 
 ### Managed MySQL (RDS / Aurora / Cloud SQL)
 
 | Platform | Notes |
 |----------|-------|
-| AWS RDS MySQL 8.0 | Enable automated backups (required for binlog). Set `binlog_format=ROW`, `binlog_row_image=FULL` in parameter group. Grants: `REPLICATION SLAVE, REPLICATION CLIENT, SELECT` as on any MySQL, plus `LOCK TABLES` and `SHOW VIEW` in place of `RELOAD`, `BACKUP_ADMIN` and `PROCESS`, and `SELECT ON mysql.rds_configuration`. |
+| AWS RDS MySQL 8.0 | Enable automated backups (required for binlog). Set `binlog_format=ROW`, `binlog_row_image=FULL` in parameter group. Grants as on any MySQL (`REPLICATION SLAVE, REPLICATION CLIENT`, and `SELECT, SHOW VIEW` on each database to record), plus `LOCK TABLES` in place of `RELOAD`, `BACKUP_ADMIN` and `PROCESS`, and `SELECT ON mysql.rds_configuration`. |
 | AWS Aurora MySQL | Same parameter group requirements and grants. Binlog retention: `CALL mysql.rds_set_configuration('binlog retention hours', 168)`. |
 | Google Cloud SQL | Enable binary logging in instance settings. Create user with `REPLICATION SLAVE` via IAM or native auth. |
 | Azure Database for MySQL | Enable `binlog_row_image=FULL` in server parameters. Flexible Server supports replication. |
@@ -251,6 +251,10 @@ services:
 ```
 
 ### Kubernetes
+
+The Helm chart that installs all of DBTrail (capture, the web interface, the MySQL
+port and the history store) is in [kubernetes.md](kubernetes.md). What follows is
+`bintrail stream` alone, with an index of yours.
 
 Minimal Deployment:
 

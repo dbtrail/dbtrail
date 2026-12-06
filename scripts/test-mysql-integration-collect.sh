@@ -137,9 +137,31 @@ rm "$work/in/mysql-it-8.0-shard-2-attempt-1/mysql-it.out"
 expect "a result without its test log" 1 true \
   "log of shard 1 attempt 1|log of shard 3 attempt 1" "shard 2 of 3: the result of attempt 1 has no test log"
 
-# check-split over made-up logs: every listed test of the split package must
-# have started exactly once, between a part's begin and end marks.
+# The split configuration of the cases below replaces the real one in a copy
+# of the 3-shard script: the real one names shards past 3.
+# variant <rest entries, space-separated> <parts...>: writes that copy to
+# $work/variant.sh, with SPLIT_REST and SPLIT_PARTS as given.
+variant() {
+  local rest="$1" entry parts="" rests=""
+  shift
+  for entry in "$@"; do parts="$parts  '$entry'"$'\n'; done
+  for entry in $rest; do rests="$rests  '$entry'"$'\n'; done
+  awk -v parts="$parts" -v rests="$rests" '
+    /^SPLIT_PARTS=\($/ { print; printf "%s", parts; skip = 1; next }
+    /^SPLIT_REST=\($/ { print; printf "%s", rests; skip = 1; next }
+    skip && /^\)$/ { skip = 0 }
+    skip { next }
+    { print }
+  ' "$script" > "$work/variant.sh"
+}
+
+# check-split over made-up logs: every listed test of each split package must
+# have started exactly once, between the begin and end marks of one of that
+# package's parts. Two packages, as in ci.yml: consoleapp in three parts and
+# internal/console in two. Both hold a TestShared, as two real packages can.
 mark="mysql-integration-shard: split"
+variant 'consoleapp:3 internal/console:2' 'consoleapp:1:^TestA' 'consoleapp:2:^TestB' 'internal/console:1:^TestIntegration'
+cp "$work/variant.sh" "$work/split.sh"
 
 # split_log <file> <lines...>: a log, one argument per line.
 split_log() {
@@ -148,14 +170,19 @@ split_log() {
   printf '%s\n' "$@" > "$f"
 }
 
-# expect_split <name> <want exit> <text the output must hold>
+# expect_split <name> <want exit> <text the output must hold> [more texts]
 expect_split() {
-  local name="$1" want_rc="$2" want_text="$3" out rc
-  out="$(bash "$script" check-split "$work/split.log" 2>&1)"
+  local name="$1" want_rc="$2" out rc text bad=0
+  shift 2
+  out="$(bash "$work/split.sh" check-split "$work/split.log" 2>&1)"
   rc=$?
-  if [ "$rc" != "$want_rc" ] || ! grep -qF -- "$want_text" <<<"$out"; then
+  [ "$rc" = "$want_rc" ] || bad=1
+  for text in "$@"; do
+    grep -qF -- "$text" <<<"$out" || bad=1
+  done
+  if [ "$bad" != 0 ]; then
     echo "FAIL: $name"
-    echo "  exit got $rc, want $want_rc; output must hold: $want_text"
+    echo "  exit got $rc, want $want_rc; output must hold: $*"
     echo "$out" | sed 's/^/  | /'
     failed=1
   else
@@ -163,54 +190,83 @@ expect_split() {
   fi
 }
 
-list3=("$mark list TestA" "$mark list TestB" "$mark list TestC")
+app=("$mark list consoleapp TestA" "$mark list consoleapp TestB" "$mark list consoleapp TestC" "$mark list consoleapp TestShared")
+con=("$mark list internal/console TestIntegrationX" "$mark list internal/console TestShared")
+# Each internal/console part once, as shards 1 and 2 of the variant run them.
+con_ok=("${con[@]}" "$mark begin internal/console -test.run=(?:^TestIntegration)" "=== RUN   TestIntegrationX" "" "$mark end internal/console"
+  "${con[@]}" "$mark begin internal/console -test.skip=(?:^TestIntegration)" "=== RUN   TestShared" "" "$mark end internal/console")
 
-split_log "$work/split.log" "${list3[@]}" \
-  "$mark begin -test.run=^TestA" "=== RUN   TestA" "$mark end" \
-  "${list3[@]}" "$mark begin -test.run=^TestB" "=== RUN   TestB" "$mark end" \
-  "${list3[@]}" "$mark begin -test.skip=(?:^TestA)|(?:^TestB)" "=== RUN   TestC" "$mark end"
-expect_split "three parts, each test once" 0 "each of the 3 tests of consoleapp ran exactly once"
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=(?:^TestA)" "=== RUN   TestA" "$mark end consoleapp" \
+  "${app[@]}" "$mark begin consoleapp -test.run=(?:^TestB)" "=== RUN   TestB" "$mark end consoleapp" \
+  "${app[@]}" "$mark begin consoleapp -test.skip=(?:^TestA)|(?:^TestB)" "=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp" \
+  "${con_ok[@]}"
+expect_split "two split packages, each test once" 0 \
+  "each of the 4 tests of consoleapp ran exactly once" "each of the 2 tests of internal/console ran exactly once"
 
-split_log "$work/split.log" "${list3[@]}" \
-  "$mark begin -test.run=^TestA" "=== RUN   TestA" "=== RUN   TestB" "$mark end" \
-  "$mark begin -test.run=^TestB" "=== RUN   TestB" "$mark end" \
-  "$mark begin -test.skip=x" "=== RUN   TestC" "$mark end"
-expect_split "a test two parts ran" 1 "consoleapp TestB ran 2 times across the shards, want 1"
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "=== RUN   TestB" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.run=^TestB" "=== RUN   TestB" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.skip=x" "=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp" \
+  "${con_ok[@]}"
+expect_split "a test two parts ran" 1 "consoleapp TestB ran 2 times across the shards, want 1" \
+  "each of the 2 tests of internal/console ran exactly once"
 
-split_log "$work/split.log" "${list3[@]}" \
-  "$mark begin -test.run=^TestA" "=== RUN   TestA" "$mark end" \
-  "$mark begin -test.skip=x" "=== RUN   TestC" "$mark end"
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.skip=x" "=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp" \
+  "${con_ok[@]}"
 expect_split "a test no part ran" 1 "consoleapp TestB ran 0 times across the shards, want 1"
 
-split_log "$work/split.log" "${list3[@]}" \
-  "$mark begin -test.run=^TestA" "=== RUN   TestA" "=== RUN   TestC" "$mark end" \
-  "=== RUN   TestB"
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp" \
+  "=== RUN   TestB" "${con_ok[@]}"
 expect_split "a run line outside every part does not count" 1 "consoleapp TestB ran 0 times"
 
-split_log "$work/split.log" "${list3[@]}" \
-  "$mark begin -test.run=^TestA" "=== RUN   TestA" "=== RUN   TestA/sub" "=== RUN   TestB" "$mark end" \
-  "$mark begin -test.skip=x" "unfinished output=== RUN   TestC" "$mark end"
-expect_split "subtests do not count; a name after unfinished output does" 0 "each of the 3 tests"
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "=== RUN   TestA/sub" "=== RUN   TestB" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.skip=x" "unfinished output=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp" \
+  "${con_ok[@]}"
+expect_split "subtests do not count; a name after unfinished output does" 0 "each of the 4 tests of consoleapp"
 
-split_log "$work/split.log" "$mark begin -test.run=^TestA" "=== RUN   TestA" "$mark end"
-expect_split "a log no shard listed the tests in" 1 "no shard listed the tests of consoleapp"
+split_log "$work/split.log" "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "$mark end consoleapp" "${con_ok[@]}"
+expect_split "a log no shard listed consoleapp's tests in" 1 "no shard listed the tests of consoleapp"
+
+# The same name in the other package does not stand in for a missing run:
+# internal/console's TestShared never ran, consoleapp's did.
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.run=^TestB" "=== RUN   TestB" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.skip=x" "=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp" \
+  "${con[@]}" "$mark begin internal/console -test.run=(?:^TestIntegration)" "=== RUN   TestIntegrationX" "$mark end internal/console"
+expect_split "an internal/console test no part ran, under a name consoleapp also has" 1 \
+  "internal/console TestShared ran 0 times across the shards, want 1" "each of the 4 tests of consoleapp ran exactly once"
+
+# ... nor does a run of it inside the other package's part.
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.run=^TestB" "=== RUN   TestB" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.skip=x" "=== RUN   TestC" "=== RUN   TestShared" "=== RUN   TestIntegrationX" "$mark end consoleapp" \
+  "${con[@]}" "$mark begin internal/console -test.skip=(?:^TestIntegration)" "=== RUN   TestShared" "$mark end internal/console"
+expect_split "an internal/console test that ran only inside consoleapp's part" 1 \
+  "internal/console TestIntegrationX ran 0 times across the shards, want 1"
+
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.run=^TestB" "=== RUN   TestB" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.skip=x" "=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp" \
+  "${con_ok[@]}" "$mark begin internal/console -test.run=(?:^TestIntegration)" "=== RUN   TestIntegrationX" "$mark end internal/console"
+expect_split "an internal/console test two parts ran" 1 \
+  "internal/console TestIntegrationX ran 2 times across the shards, want 1"
+
+split_log "$work/split.log" "${app[@]}" \
+  "$mark begin consoleapp -test.run=^TestA" "=== RUN   TestA" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.run=^TestB" "=== RUN   TestB" "$mark end consoleapp" \
+  "$mark begin consoleapp -test.skip=x" "=== RUN   TestC" "=== RUN   TestShared" "$mark end consoleapp"
+expect_split "a log with no part of internal/console" 1 "no shard listed the tests of internal/console"
 
 # The split configuration is refused before any Go runs. Each case runs a
-# copy of the script whose SPLIT_PARTS (and SPLIT_REST_SHARD) are replaced.
-# variant <rest shard> <parts...>: writes that copy to $work/variant.sh.
-variant() {
-  local rest="$1" entry body=""
-  shift
-  for entry in "$@"; do body="$body  '$entry'"$'\n'; done
-  awk -v body="$body" -v rest="$rest" '
-    /^SPLIT_PARTS=\($/ { print; printf "%s", body; skip = 1; next }
-    skip && /^\)$/ { skip = 0 }
-    skip { next }
-    /^SPLIT_REST_SHARD=/ { print "SPLIT_REST_SHARD=" rest; next }
-    { print }
-  ' "$script" > "$work/variant.sh"
-}
-
+# copy of the script whose SPLIT_PARTS and SPLIT_REST are replaced.
 # expect_refused <name> <text the refusal must hold>
 expect_refused() {
   local name="$1" want_text="$2" out rc
@@ -226,31 +282,57 @@ expect_refused() {
   fi
 }
 
-variant 3
+variant 'consoleapp:3'
 expect_refused "no part at all" "SPLIT_PARTS is empty"
-variant 3 '1:'
+variant '' 'consoleapp:1:^TestA'
+expect_refused "no rest at all" "SPLIT_REST is empty"
+variant 'consoleapp:3' 'consoleapp:1:'
 expect_refused "an empty pattern" "has an empty pattern, which matches every test"
-variant 3 '1:^TestA/sub'
+variant 'consoleapp:3' 'consoleapp:1:^TestA/sub'
 expect_refused "a pattern with a slash" "must not contain '/'"
-variant 3 '^TestA'
-expect_refused "an entry without a shard" "is not <shard>:<pattern>"
-variant 3 'x:^TestA'
+variant 'consoleapp:3' 'consoleapp:^TestA'
+expect_refused "an entry without a shard" "is not <package>:<shard>:<pattern>"
+variant 'consoleapp:3' '1:^TestA'
+expect_refused "an entry without a package" "is not <package>:<shard>:<pattern>"
+variant 'consoleapp:3' 'consoleapp:x:^TestA'
 expect_refused "a shard that is not a number" "the shard must be a number"
-variant 3 '01:^TestA'
+variant 'consoleapp:3' 'consoleapp:01:^TestA'
 expect_refused "a shard with a leading zero" "write the shard without a leading zero"
-variant 03 '1:^TestA'
+variant 'consoleapp:03' 'consoleapp:1:^TestA'
 expect_refused "a rest shard with a leading zero" "write the shard without a leading zero"
-variant 3 '4:^TestA'
+variant 'consoleapp:3' 'consoleapp:4:^TestA'
 expect_refused "a part past SHARD_COUNT" "shard 4 is not from 1 to 3"
-variant 0 '1:^TestA'
+variant 'consoleapp:0' 'consoleapp:1:^TestA'
 expect_refused "a rest shard of 0" "shard 0 is not from 1 to 3"
-variant 3 '1:^TestA' '1:^TestB'
+variant 'consoleapp' 'consoleapp:1:^TestA'
+expect_refused "a rest entry without a shard" "SPLIT_REST entry 'consoleapp' is not <package>:<shard>"
+variant 'consoleapp:3:x' 'consoleapp:1:^TestA'
+expect_refused "a rest entry with a pattern" "SPLIT_REST entry 'consoleapp:3:x' is not <package>:<shard>"
+variant 'consoleapp:3' 'consoleapp:1:^TestA' 'consoleapp:1:^TestB'
 expect_refused "two parts in one shard" "shard 1 runs two parts of consoleapp"
-variant 3 '1:^TestA' '3:^TestB'
+variant 'consoleapp:3' 'consoleapp:1:^TestA' 'consoleapp:3:^TestB'
 expect_refused "a part in the rest shard" "shard 3 runs two parts of consoleapp"
-variant 3 '1:^TestA'
+variant 'consoleapp:3' 'consoleapp:1:^TestA'
 sed -i.bak 's|^    2) echo "|    2) echo "consoleapp |' "$work/variant.sh"
 expect_refused "the split package named in shard_list" "shard 2 names the split package consoleapp"
+# Every rule holds for each split package, not only the first.
+variant 'consoleapp:3 internal/console:2' 'consoleapp:1:^TestA' 'internal/console:1:^TestB' 'internal/console:1:^TestC'
+expect_refused "two parts of the second package in one shard" "shard 1 runs two parts of internal/console"
+variant 'consoleapp:3 internal/console:2' 'consoleapp:1:^TestA' 'internal/console:2:^TestB'
+expect_refused "a part of the second package in its rest shard" "shard 2 runs two parts of internal/console"
+variant 'consoleapp:3 internal/console:2' 'consoleapp:1:^TestA' 'internal/console:1:'
+expect_refused "an empty pattern of the second package" "has an empty pattern, which matches every test"
+variant 'consoleapp:3 internal/console:2' 'consoleapp:1:^TestA' 'internal/console:1:^TestB/sub'
+expect_refused "a slash in a pattern of the second package" "must not contain '/'"
+variant 'consoleapp:3 internal/console:2' 'consoleapp:1:^TestA'
+expect_refused "a split package with no part" "SPLIT_PARTS names no part of internal/console"
+variant 'consoleapp:3' 'consoleapp:1:^TestA' 'internal/console:1:^TestB'
+expect_refused "a part of a package SPLIT_REST does not name" "names internal/console, which SPLIT_REST does not"
+variant 'consoleapp:3 consoleapp:2' 'consoleapp:1:^TestA'
+expect_refused "a package with two rests" "SPLIT_REST names consoleapp twice"
+variant 'consoleapp:3 internal/console:2' 'consoleapp:1:^TestA' 'internal/console:1:^TestB'
+sed -i.bak 's|^    2) echo "|    2) echo "internal/console |' "$work/variant.sh"
+expect_refused "the second split package named in shard_list" "shard 2 names the split package internal/console"
 
 if [ "$failed" != 0 ]; then
   echo "test-mysql-integration-collect: some cases failed" >&2

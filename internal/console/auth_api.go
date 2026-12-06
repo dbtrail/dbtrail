@@ -197,21 +197,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !requireJSONBody(w, r) {
 		return
 	}
-	ip := clientIP(r)
+	// A login a router on this machine passes on is counted by the client it
+	// names (router_login.go), not by the router's one address.
+	ip, src := s.loginClient(r)
 	// Rate-limit check FIRST: a throttled attacker gets a cheap 429 before
 	// any file read or bcrypt work.
-	if ok, retry := s.loginLimiter.Allow(ip); !ok {
+	if ok, retry := s.loginLimiter.allow(ip, src); !ok {
 		secs := int(retry.Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
 		return
 	}
 
+	// The body is read (capped by requireJSONBody) before any wait: a client
+	// a router names that sends one that does not decode is a failure.
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if src == sourceRouter {
+			s.loginLimiter.fail(ip, src)
+		}
 		status := http.StatusBadRequest
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -219,6 +226,29 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, status, "invalid JSON body")
 		return
+	}
+	// Password checks of clients a router names, not known yet, take a token
+	// of the routers' bucket: guesses sent in parallel get no faster than its
+	// rate. With none in sight soon, 429.
+	if src == sourceRouter {
+		release, wait, ok := s.loginLimiter.reserveRouterCheck(ip)
+		if !ok {
+			s.loginLimiter.uncount(ip) // no password was checked
+			secs := int(wait.Seconds()) + 1
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many attempts; retry in %ds", secs))
+			return
+		}
+		defer release()
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-t.C:
+			case <-r.Context().Done():
+				t.Stop()
+				return
+			}
+		}
 	}
 
 	// An installed credential backend (ext seam) SUPERSEDES the built-in auth
@@ -229,7 +259,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if backend := ext.ConsoleCredential(); backend != nil {
 		cred := backend.Verify(req.Username, req.Password)
 		if cred == nil {
-			s.loginLimiter.Fail(ip)
+			s.loginLimiter.fail(ip, src)
 			// Uniform body, and the attempted username is NEVER logged (as with
 			// the built-in path — a password often lands in the username field).
 			slog.Warn("console login failed", "remote", ip)
@@ -237,6 +267,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.loginLimiter.Success(ip)
+		if src == sourceRouter {
+			s.loginLimiter.routerLoggedIn(ip)
+		}
 		token, expires, err := s.sessions.IssueWithPolicy(cred.Identity, cred.Policy)
 		if err != nil {
 			slog.Error("console session issue failed", "error", err)
@@ -266,7 +299,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !verifyAndMaybeRehash(s.authPath, a, req.Username, req.Password) {
-		s.loginLimiter.Fail(ip)
+		s.loginLimiter.fail(ip, src)
 		// One uniform body for bad user and bad password, and the attempted
 		// username is NEVER logged (passwords get typed into username fields).
 		slog.Warn("console login failed", "remote", ip)
@@ -275,6 +308,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.loginLimiter.Success(ip)
+	if src == sourceRouter {
+		s.loginLimiter.routerLoggedIn(ip)
+	}
 	token, expires, err := s.sessions.IssueWithPolicy(a.Username, nil)
 	if err != nil {
 		slog.Error("console session issue failed", "error", err)

@@ -25,6 +25,15 @@ import (
 // object per line, {"schema":"..","table":".."}.
 const ChangesOnlyMarkerFile = "_CHANGES_ONLY"
 
+// HeldBackMetadataFile is where a reconstruct folder keeps its metadata when
+// it holds a table whose schema file has no definition (#3545). myloader
+// reads only a file named "metadata" and refuses a folder without one, which
+// is the point: it would otherwise load that table's rows into a live table
+// of the same name. ParseMetadata reads this file when there is no
+// "metadata", so the conversion of the folder's other tables (--tables)
+// works as before.
+const HeldBackMetadataFile = "_METADATA"
+
 // ChangesOnlySchemaPrefix is how the schema file of such a table opens. It is
 // the second check, for a folder whose marker file was lost on the way (a
 // copy of the *.sql files alone).

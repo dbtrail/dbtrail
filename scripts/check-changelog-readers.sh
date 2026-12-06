@@ -21,6 +21,10 @@ READERS=(
   "test/installer/server_test.go|go test ./test/installer/ -count=1"
   # Walks every .md of the repository for runnable passwords (#2921).
   "cliapp/docspassword_test.go|go test ./cliapp/ -count=1 -run 'MarkdownPages|PublishedPages'"
+  # Walks every .md of the repository for a GRANT of SELECT on *.* (#3528),
+  # and skips docs/CHANGELOG.md and docs/changelog.d by name before reading:
+  # it never reads the changelog. Nothing to run at release.
+  "cliapp/docs_capture_grant_test.go|-"
   # Names the changelog in a comment only; reads docs/console.md and its
   # sibling by path, never the changelog. Nothing to run at release.
   "internal/console/assets_backuprefresh_test.go|-"

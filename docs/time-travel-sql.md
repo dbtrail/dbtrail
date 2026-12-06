@@ -1607,8 +1607,48 @@ alone there would read as fresh and be minutes old.
 A table that cannot have a tail is read as of its snapshot, every table of
 the statement with it, as in fast mode; the answer's lag (`data_as_of`,
 `behind_source_seconds` in the router's `/status`) is that snapshot's, and a
-server's lag limit (`max_behind_source_seconds`) decides as always. A table
-cannot have a tail when:
+server's lag limit (`max_behind_source_seconds`) decides as always. The
+answer comes with a warning that says so and names the tables
+(`SHOW WARNINGS`, code 1105), on a connection that routes and on one that
+does not. Such a statement is not sent to your MySQL for it: a table can stay
+without a tail until its next snapshot, or for good (a text key), and every
+heavy report over it would go there meanwhile. The router's `/status` counts
+these answers on routing connections per server under
+`heavy_older_on_copy`, as `tails_not_ready`. While the index holds no captured
+change at all, the warning says that instead (`no change of this server has
+been captured yet`), so a capture that never recorded anything shows, unless
+capture is known to be caught up with your MySQL and nothing changed since the
+snapshot: then nothing is missing and nothing is said. Known means:
+
+- capture was caught up (its last caught-up mark, from your MySQL's
+  replication heartbeats) within the last 60 seconds;
+- your MySQL writes every change to its binary log: no `binlog-do-db` or
+  `binlog-ignore-db`, and, when it is a replica, `log_replica_updates` on.
+  The router reads this with capture's account, at most every 30 seconds per
+  server. A MariaDB source is not read for this, so it keeps the warning;
+- since the snapshot the index records no schema change of the tables, no
+  loss in capture, no change of source server, and holds every change from
+  before the snapshot on; each table is one capture records.
+
+Anything not known keeps the warning. Right after capture is cut from your
+MySQL, or falls behind, the warning comes back within 60 seconds of its last
+caught-up mark. A write that reached your MySQL in those seconds and is not
+captured yet is not seen, as for the answer's lag. A write made with
+`SET sql_log_bin = 0` never reaches the binary log, and nothing can see it.
+When capture reads a replica, caught up means caught up with that replica: a
+replica that stopped replicating, or one that leaves tables out with
+`replicate-*` filters, is behind its own source with nothing said. On a
+quiet MySQL, the first caught-up mark can take about a minute after capture
+connects (two heartbeats 30 seconds apart, plus a checkpoint), and the router
+keeps what it read of capture's state for up to 30 seconds, so the warning
+can stay for about the first minute and a half (measured: 84 seconds after
+`server add` on a quiet MySQL 8.4). Three
+other cases say nothing, as in fast mode: a statement on a routing connection whose
+tables the router checked are unchanged on the source (`tables_unchanged`), a
+statement whose tables the port cannot tell from its text (below), and one
+whose only tables without a tail have a snapshot that does not record its
+binary log position (a backup converted with `bintrail baseline` from a dump
+that could not read it). A table cannot have a tail when:
 
 - a column of its primary key is not an integer, `DECIMAL`, `DATE`,
   `DATETIME`, `BINARY` or `VARBINARY`. A text key, under any collation, has
@@ -1735,8 +1775,13 @@ statements that run during the update that brings it.
 Two budgets bound the tails, because they live in the router's memory:
 
 - `BINTRAIL_SQL_TAIL_MAX_KEYS` is the most keys one table's tail holds,
-  500,000 when unset (2,000,000 for a PostgreSQL server whose tails have a
-  memory bound, the next setting: the memory is then what holds them). A table whose changes since its snapshot pass it
+  500,000 when unset. For a PostgreSQL server whose tails have a memory
+  bound (the next setting) it is that bound divided by 176 bytes, the least
+  one key counts, never below 2,000,000 and never above 8,000,000: below
+  8,000,000 the memory is then what holds them. The ceiling is for the
+  write of a table's whole tail, which fresh reads wait for: 6,000,000 keys
+  took 31.6 seconds, so 8,000,000 take about 42. A deleted row is held as
+  its key and its position only. A table whose changes since its snapshot pass it
   freezes its tail: statements keep reading the changes it holds, nothing
   newer, until the next snapshot is published and the tail is rebuilt. The
   router logs it as "a table's tail is over its budget" with the reason. A
@@ -3227,7 +3272,12 @@ What this is and is not:
   **stopped**, as MySQL keeps a new channel until `START REPLICA`. It needs
   `SOURCE_HOST`, `SOURCE_USER` and `SOURCE_PASSWORD` (`SOURCE_PORT` is 3306
   when left out); without a channel name the server is named after its
-  address. On a channel that exists it changes what the statement names and
+  address. The statement cannot name databases, so the server records the
+  ones `SOURCE_USER` can read, as `server add` without `--schemas` does
+  ([console.md](console.md)): every one when it has `SELECT` on `*.*`, else
+  the ones it reads now, which a `Note` in `SHOW WARNINGS` lists with the
+  `server edit --schemas` that adds one created later. A user that reads no
+  whole database is refused with 1593 and the `Readable databases` check. On a channel that exists it changes what the statement names and
   keeps the rest, as MySQL does. With no channel it edits the one MySQL or
   MariaDB source, adds one when there is none, and with several answers
   3079 (`Multiple channels exist on the replica. ...`), as MySQL does.
@@ -3913,7 +3963,10 @@ quotes, so a statement an ORM wrote is compared and not just refused),
 `SOURCE_ERROR`, `INCONCLUSIVE` (the copy cut the result at its cap, the
 source returned more than `--max-rows`, or the source's own answer changed
 between two reads: a live write, not a difference) or `SKIPPED`, plus what
-the router would do with it and why. The number that matters is the last
+the router would do with it and why. Any other warning of the copy (an answer
+from the snapshot without the newest captured changes, for one) does not
+change the verdict and is listed under it as `copy warning:` (`copy_notes` in
+JSON). The number that matters is the last
 line: statements the router **would send to the copy** that answer
 differently. Each is a veto to add or a difference to document; the command
 exits 1 when there is at least one. `--format json` for scripts.

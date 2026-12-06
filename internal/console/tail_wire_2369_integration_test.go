@@ -5,6 +5,7 @@ package console
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,9 +118,10 @@ func TestIntegrationPortReadsTheTail(t *testing.T) {
 }
 
 // Fresh mode over a table that cannot have a tail (capture does not record
-// it) reads its snapshot as without fresh mode: no warning, and a routing
-// connection is not sent to MySQL for it (its lag, in the answer's numbers,
-// is the snapshot's). Only a tail on its way is waited for.
+// it) reads its snapshot as without fresh mode, with a warning that says so
+// (#3215), and a routing connection is not sent to MySQL for it (its lag, in
+// the answer's numbers, is the snapshot's). Only a tail on its way is
+// waited for.
 func TestIntegrationFreshOverATableThatCannotHaveATail(t *testing.T) {
 	t.Setenv("BINTRAIL_SQL_TAILS", "on")
 	exe, err := os.Executable()
@@ -143,7 +145,7 @@ func TestIntegrationFreshOverATableThatCannotHaveATail(t *testing.T) {
 		if err != nil {
 			t.Fatalf("routing %v: %v", sess.StrictStar, err)
 		}
-		if len(res.Rows) != 1 || res.Rows[0][0].(string) != "1=new" || res.Note != "" {
+		if len(res.Rows) != 1 || res.Rows[0][0].(string) != "1=new" || !strings.Contains(res.Note, "cannot all be laid over the snapshot now") {
 			t.Fatalf("routing %v: rows %v, note %q", sess.StrictStar, res.Rows, res.Note)
 		}
 		if took := time.Since(start); took >= freshTailsWait {

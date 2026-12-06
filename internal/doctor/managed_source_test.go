@@ -268,9 +268,9 @@ func TestSchemaGrantsRemediationNamesTheSchemas(t *testing.T) {
 		cu      any
 		says    []string
 	}{
-		{"the chosen ones", []string{"shop", "a`b"}, "dbtrail@10.0.0.5", []string{"  GRANT SELECT ON `shop`.* TO `dbtrail`@`10.0.0.5`;\n", "ON `a``b`.* TO"}},
-		{"none chosen", nil, "dbtrail@%", []string{"GRANT SELECT ON <schema>.* TO `dbtrail`@`%`;"}},
-		{"account unreadable", []string{"shop"}, "", []string{"GRANT SELECT ON `shop`.* TO '<user>'@'%';"}},
+		{"the chosen ones", []string{"shop", "a`b"}, "dbtrail@10.0.0.5", []string{"  GRANT SELECT, SHOW VIEW ON `shop`.* TO `dbtrail`@`10.0.0.5`;\n", "ON `a``b`.* TO"}},
+		{"none chosen", nil, "dbtrail@%", []string{"GRANT SELECT, SHOW VIEW ON <schema>.* TO `dbtrail`@`%`;"}},
+		{"account unreadable", []string{"shop"}, "", []string{"GRANT SELECT, SHOW VIEW ON `shop`.* TO '<user>'@'%';"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db, mock := mockDB(t)

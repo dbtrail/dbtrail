@@ -1054,7 +1054,7 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	if (parquetMode || psqlMode) && pgSource {
 		// PostgreSQL (#1596): the run's end, read once, by LSN. None of the
 		// MySQL marks below: they are binlog coordinates.
-		run, err := resolvePGRunEnd(ctx, db, cfg.At)
+		run, err := resolvePGRefreshRunEnd(ctx, db, cfg.At)
 		if err != nil {
 			return nil, err
 		}
@@ -1205,6 +1205,35 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	// user somehow reconstructs tables from baselines of different ages,
 	// the metadata file will reflect the first one and the rest will log
 	// a warning in ReconstructTable itself.
+	//
+	// Under another name when the folder holds a table myloader cannot read
+	// (#3545): its schema file has no CREATE TABLE, so myloader would load its
+	// rows into whatever table of that name is there, mixing the past into a
+	// live table. With no file named "metadata" myloader refuses the whole
+	// folder ("not a mydumper backup"); the mysql client still loads it file
+	// by file, and `bintrail baseline` reads baseline.HeldBackMetadataFile.
+	// The folder is read as it is now, tables of earlier runs included, and
+	// the file an earlier run left under the other name is removed.
+	metaName, staleName := "metadata", baseline.HeldBackMetadataFile
+	if cfg.OutputFormat == OutputFormatMydumper {
+		unreadable, uerr := schemaFilesMyloaderCannotRead(cfg.OutputDir)
+		switch {
+		case uerr != nil:
+			slog.Error("could not read the output folder's schema files; the metadata file is written as "+
+				baseline.HeldBackMetadataFile+" so that myloader refuses the folder", "error", uerr)
+			errs = append(errs, fmt.Errorf("read the schema files of %s: %w", cfg.OutputDir, uerr))
+			metaName, staleName = staleName, metaName
+		case len(unreadable) > 0:
+			slog.Warn("the folder holds a table whose schema file has no definition a loader can read, so the metadata file "+
+				"is written as "+baseline.HeldBackMetadataFile+" and myloader refuses the folder; load it with the mysql client, "+
+				"after creating those tables yourself",
+				"tables", strings.Join(unreadable, ", "))
+			metaName, staleName = staleName, metaName
+		}
+		if err := os.Remove(filepath.Join(cfg.OutputDir, staleName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove the %s file an earlier run left in %s: %w", staleName, cfg.OutputDir, err))
+		}
+	}
 	if len(reports) > 0 && cfg.OutputFormat == OutputFormatMydumper {
 		// Pick the first report that actually produced output files from a
 		// real baseline (skip tables that had no baseline: an empty report,
@@ -1223,7 +1252,7 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 			if perr == nil {
 				bmeta, merr := baseline.ReadParquetMetadataAny(ctx, baselinePath)
 				if merr == nil {
-					if err := WriteMetadataFile(cfg.OutputDir, cfg.At,
+					if err := writeMetadataFileNamed(cfg.OutputDir, metaName, cfg.At,
 						bmeta.GTIDSet, bmeta.BinlogFile, bmeta.BinlogPos); err != nil {
 						// FATAL to the run's completeness, not just a slog.Warn (#842):
 						// #842 itself calls the absent metadata file "the only hint" that
@@ -1883,6 +1912,12 @@ func ReconstructTable(
 	if serr != nil {
 		return nil, fmt.Errorf("%s.%s: read stream_state for the event-id floor: %w", schema, table, serr)
 	}
+	// The stamp is an id, and an index dropped and created again starts its
+	// ids over (#3527): checked before it floors anything. See
+	// dropStaleEventIDFloor for why the anchor itself loses it.
+	if anchorMeta, err = dropStaleEventIDFloor(ctx, db, schema, table, anchorMeta, captured); err != nil {
+		return nil, err
+	}
 	fetchOpts.SinceEventID = eventIDFloor(anchorMeta, captured)
 	if byID {
 		// The window by id (#3497): after the anchor's id, up to the run's.
@@ -2161,6 +2196,98 @@ func eventIDFloor(anchor baseline.DumpMetadata, streamCaptured bool) uint64 {
 		return 0
 	}
 	return anchor.LastEventID
+}
+
+// dropStaleEventIDFloor returns anchor without its stamp (LastEventID 0) when
+// the index no longer vouches for it (eventIDFloorHolds), and anchor as it is
+// otherwise. No floor to take (no stamp, or no stream wrote the index): no
+// query. The stamp goes from the anchor, not only from the fetch: kept there,
+// lastEventIDFor would carry it into the files this fold writes, beside a
+// fresh event mark of the new index, and the next refresh would trust it.
+func dropStaleEventIDFloor(ctx context.Context, db *sql.DB, schema, table string, anchor baseline.DumpMetadata, captured bool) (baseline.DumpMetadata, error) {
+	floor := eventIDFloor(anchor, captured)
+	if floor == 0 {
+		return anchor, nil
+	}
+	holds, why, err := eventIDFloorHolds(ctx, db, floor, ParseEventMark(anchor.EventMark))
+	if err != nil {
+		return anchor, fmt.Errorf("%s.%s: check the event-id floor: %w", schema, table, err)
+	}
+	if !holds {
+		slog.Warn("the snapshot's event-id floor does not name events of this index any more; reading the window without it",
+			"schema", schema, "table", table, "floor", floor, "reason", why)
+		anchor.LastEventID = 0
+	}
+	return anchor, nil
+}
+
+// eventIDFloorHolds reports whether the ids of the index still name the
+// events the anchor's stamp (floor) was taken among (#3527). An index dropped
+// and created again starts event_id over from 1, and a floor from the old one
+// would then skip every new change below it, with no error.
+//
+// Every read is by primary key:
+//   - The newest id must have reached the floor, always. An index created
+//     again and still below it holds no event the floor could name. This
+//     also covers a copy an older build updated on such an index: it carried
+//     the old stamp beside a fresh mark the new index does name.
+//   - The anchor's event mark, written beside the stamp, names one event by
+//     id, file and end position. Its row there and another event: the index
+//     was created again and has grown past it.
+//   - Its row gone: rotation took its hour, or a restarted capture's cleanup
+//     deleted it and indexed it again higher up, on this index or on one
+//     created again. The newest row left below the mark's id tells them
+//     apart: on the same index it was indexed before the mark, so it ends at
+//     or before the mark's end in the binary log; on an index created again
+//     it is a newer change, after it. Another base name cannot be compared,
+//     and is a no. No row below it (rotation took them too): the newest id
+//     must have reached the mark's id.
+//
+// No mark (a file written before marks were, or an index `bintrail index`
+// also wrote): an index created again that has already grown past the floor
+// is not told from the old one; nothing the file keeps would tell it.
+//
+// why says, for a no, what was found.
+func eventIDFloorHolds(ctx context.Context, db *sql.DB, floor uint64, mark *EventMark) (holds bool, why string, err error) {
+	reach := floor
+	if mark != nil {
+		var file sql.NullString
+		var end sql.NullInt64
+		err := db.QueryRowContext(ctx, `SELECT binlog_file, end_pos FROM binlog_events WHERE event_id = ?`, mark.ID).Scan(&file, &end)
+		switch {
+		case err == nil:
+			if !file.Valid || !end.Valid || file.String != mark.File || uint64(end.Int64) != mark.End {
+				return false, fmt.Sprintf("event %d, which the snapshot's event mark names as %s:%d, is now %s:%d (the index was created again?)",
+					mark.ID, mark.File, mark.End, file.String, end.Int64), nil
+			}
+		case errors.Is(err, sql.ErrNoRows):
+			var prev indexedEvent
+			err := db.QueryRowContext(ctx, `SELECT event_id, binlog_file, end_pos FROM binlog_events
+				WHERE event_id < ? AND binlog_file IS NOT NULL AND end_pos IS NOT NULL
+				ORDER BY event_id DESC LIMIT 1`, mark.ID).Scan(&prev.id, &prev.file, &prev.end)
+			switch {
+			case err == nil:
+				if BinlogBaseName(prev.file) != BinlogBaseName(mark.File) ||
+					!(query.BinlogPos{File: prev.file, Pos: prev.end}).AtOrBefore(query.BinlogPos{File: mark.File, Pos: mark.End}) {
+					return false, fmt.Sprintf("event %d, the snapshot's event mark, is gone, and event %d below it ends at %s, after the mark's %s:%d (the index was created again?)",
+						mark.ID, prev.id, prev, mark.File, mark.End), nil
+				}
+			case !errors.Is(err, sql.ErrNoRows):
+				return false, "", fmt.Errorf("read the event before the snapshot's event mark: %w", err)
+			}
+			reach = max(reach, mark.ID)
+		default:
+			return false, "", fmt.Errorf("read the event the snapshot's event mark names: %w", err)
+		}
+	}
+	var newest sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MAX(event_id) FROM binlog_events`).Scan(&newest); err != nil {
+		return false, "", fmt.Errorf("read the newest event id: %w", err)
+	}
+	if !newest.Valid || uint64(newest.Int64) < reach {
+		return false, fmt.Sprintf("the newest event id in the index is %d, below %d, so it cannot be confirmed that the index still holds the events the floor names", newest.Int64, reach), nil
+	}
+	return true, "", nil
 }
 
 // lastEventIDFor is what a fold stamps as baseline.MetaKeyLastEventID: the
@@ -3500,10 +3627,20 @@ func reconstructBinlogOnly(
 		slog.Warn("could not query schema_changes for a captured CREATE TABLE; using placeholder schema file",
 			"schema", schema, "table", table, "error", err)
 	}
+	// The definition is written the way mydumper writes one (#3545), or not
+	// at all: a loader that cannot read it as a CREATE TABLE loads the rows
+	// into whatever table of that name is there.
+	if captured.Found {
+		if stmt, ok := schemaFileCreate(captured.DDL, table); ok {
+			captured.DDL = stmt
+		} else {
+			captured = capturedCreate{Unrewritable: notLoadableCreateForm}
+		}
+	}
 	createSQL, ddlFound := captured.DDL, captured.Found
 	switch {
 	case captured.FromIfNotExists:
-		createSQL = changesOnlyMarker(schema, table) + ifNotExistsHeader + createSQL
+		createSQL = changesOnlyMarker(schema, table) + ifNotExistsHeader + mydumperSchemaPreamble + createSQL
 	case ddlFound:
 		// The captured DDL is from CREATE time; it does not reflect any ALTER
 		// applied later, up to cfg.At (that class of point-in-time schema
@@ -3513,9 +3650,9 @@ func reconstructBinlogOnly(
 			"-- bintrail: CREATE TABLE captured from schema_changes at table-creation time\n" +
 			"-- (binlog-only fallback, #766). If the table was ALTERed afterwards, this may\n" +
 			"-- not match the columns in the accompanying data file(s) — verify before loading.\n" +
-			createSQL
+			mydumperSchemaPreamble + createSQL
 	case captured.Unrewritable != "":
-		slog.Warn("the newest CREATE TABLE recorded for the table could not be written as a plain CREATE TABLE; "+
+		slog.Warn("the newest CREATE TABLE recorded for the table could not be written as a plain CREATE TABLE without a database name; "+
 			"the schema file holds no definition",
 			"schema", schema, "table", table, "statement", captured.Unrewritable)
 		createSQL = binlogOnlySchemaPlaceholderUnrewritable(schema, table, captured.Unrewritable)
@@ -3587,7 +3724,8 @@ func binlogOnlySchemaPlaceholder(schema, table string) string {
 			"-- it was found in schema_changes either. The rows in the accompanying data\n"+
 			"-- file(s) were recovered entirely from the binlog (binlog-only fallback, #766);\n"+
 			"-- the table structure is deliberately NOT fabricated here. Create the table\n"+
-			"-- structure yourself before loading the data file(s).\n",
+			"-- structure yourself before loading the data file(s), and load them with the mysql\n"+
+			"-- client: the folder's metadata file is _METADATA, so myloader refuses it.\n",
 		schema, table)
 }
 
@@ -3608,13 +3746,41 @@ const ifNotExistsHeader = "-- bintrail: the newest CREATE TABLE recorded in sche
 func binlogOnlySchemaPlaceholderUnrewritable(schema, table, stmt string) string {
 	marker := changesOnlyMarker(schema, table)
 	schema, table = recovery.SanitizeForComment(schema), recovery.SanitizeForComment(table)
+	why := ""
+	switch stmt {
+	case qualifiedCreateForm:
+		why = "-- statement recorded for it in schema_changes names its database, and that\n" +
+			"-- part of the name could not be taken out. As written it would create the\n" +
+			"-- table in that database whatever database this file is loaded into, so it is\n"
+	case crossDatabaseReferenceForm:
+		why = "-- statement recorded for it in schema_changes has a foreign key to a table of\n" +
+			"-- another database (or one whose name could not be read). Loaded anywhere, it\n" +
+			"-- would tie the new table to that live table, which could then not delete or\n" +
+			"-- change a referenced row while the new table exists, so it is\n"
+	case notLoadableCreateForm:
+		why = "-- statement recorded for it in schema_changes is one a loader cannot read as a\n" +
+			"-- table definition (CREATE TABLE ... LIKE, or ... AS SELECT with no column\n" +
+			"-- list), so it is\n"
+	}
+	if why != "" {
+		return marker + fmt.Sprintf(
+			"-- bintrail: no baseline snapshot exists for %s.%s. The newest CREATE TABLE\n"+
+				why+
+				"-- not used here. The rows in the accompanying data file(s) were recovered\n"+
+				"-- entirely from the binlog (binlog-only fallback, #766). Create the table\n"+
+				"-- structure yourself before loading them, and load them with the mysql\n"+
+				"-- client: the folder's metadata file is _METADATA, so myloader refuses it.\n",
+			schema, table)
+	}
 	return marker + fmt.Sprintf(
 		"-- bintrail: no baseline snapshot exists for %s.%s. The newest CREATE TABLE\n"+
 			"-- statement recorded for it in schema_changes is a %s that could\n"+
 			"-- not be rewritten as a plain CREATE TABLE, and as written it could drop or fill\n"+
 			"-- a table already on the target, so it is not used here. The rows in the\n"+
 			"-- accompanying data file(s) were recovered entirely from the binlog (binlog-only\n"+
-			"-- fallback, #766). Create the table structure yourself before loading them.\n",
+			"-- fallback, #766). Create the table structure yourself before loading them, and\n"+
+			"-- load them with the mysql client: the folder's metadata file is _METADATA, so\n"+
+			"-- myloader refuses it.\n",
 		schema, table, stmt)
 }
 
@@ -3648,9 +3814,94 @@ type capturedCreate struct {
 	Unrewritable string
 }
 
+// qualifiedCreateForm is capturedCreate.Unrewritable for a recorded CREATE
+// TABLE whose name has a database part that could not be taken out.
+const qualifiedCreateForm = "CREATE TABLE naming its database"
+
 // findCapturedCreate is findCapturedCreateTableDDL with what the caller needs
 // to label the schema file truthfully.
+//
+// The definition it returns never names a database (#3545): the schema file
+// is loaded into the database the loader selects, and a recorded CREATE TABLE
+// shop.t would create the table in shop, the live database, whatever database
+// it was loaded into. The database part comes out after the IF NOT EXISTS and
+// OR REPLACE rewrites, so a statement with both gets both; one whose database
+// part cannot be taken out gets the placeholder.
 func findCapturedCreate(ctx context.Context, db *sql.DB, schema, table string, at time.Time) (capturedCreate, error) {
+	c, err := findCapturedCreateAsLogged(ctx, db, schema, table, at)
+	if err != nil || !c.Found {
+		return c, err
+	}
+	ddl, ok := ddltext.WithoutSchemaQualifier(c.DDL)
+	if !ok {
+		return capturedCreate{Unrewritable: qualifiedCreateForm}, nil
+	}
+	// A foreign key to the table's own database loses the database part too:
+	// as written it would tie the copy to the live parent table, which then
+	// refuses to delete or change a referenced row while the copy exists. One
+	// to another database cannot be pointed anywhere else, so the statement
+	// is not used.
+	ddl, ok = ddltext.WithoutSameSchemaReferences(ddl, schema)
+	if !ok {
+		return capturedCreate{Unrewritable: crossDatabaseReferenceForm}, nil
+	}
+	c.DDL = ddl
+	return c, nil
+}
+
+// crossDatabaseReferenceForm is capturedCreate.Unrewritable for a recorded
+// CREATE TABLE with a foreign key to a table of another database (or one
+// whose name could not be read).
+const crossDatabaseReferenceForm = "CREATE TABLE with a foreign key to another database"
+
+// notLoadableCreateForm is capturedCreate.Unrewritable for a recorded CREATE
+// TABLE a loader cannot read as a table definition: CREATE TABLE ... LIKE,
+// CREATE TABLE ... AS SELECT with no column list, or one with a line that
+// ends in ";" inside it.
+const notLoadableCreateForm = "CREATE TABLE a loader cannot read as a table definition"
+
+// mydumperSchemaPreamble goes between the bintrail comments of a changes-only
+// schema file and its CREATE TABLE, as in a mydumper schema file. myloader
+// reads a schema file as statements that each end at a line ending in ";",
+// and takes one as the table's CREATE TABLE only when it STARTS with
+// "CREATE TABLE " (#3545): the comments have to end inside a statement of
+// their own. The foreign key checks are off for the CREATE, so a foreign key
+// to a table that is not loaded yet does not stop it, as in mydumper's file.
+const mydumperSchemaPreamble = "/*!40101 SET NAMES utf8mb4*/;\n/*!40014 SET FOREIGN_KEY_CHECKS=0*/;\n"
+
+// schemaFileCreate writes a recorded CREATE TABLE the way a mydumper schema
+// file holds one: CREATE TABLE `name` (...);\n, the name in backticks and
+// the statement ending in ";" at the end of its line. myloader reads the
+// table's name only between backticks, and with -o drops the table of that
+// name before creating it; read wrong, it loads the rows into the table that
+// is there instead (#3545). ok is false for a statement it cannot write so.
+func schemaFileCreate(ddl, table string) (string, bool) {
+	name, rest, ok := ddltext.SplitCreateTable(ddl)
+	if !ok || name != table {
+		return "", false
+	}
+	rest = strings.TrimRight(rest, " \t\r\n")
+	rest = strings.TrimRight(strings.TrimSuffix(rest, ";"), " \t\r\n")
+	// myloader needs "(" after the name (it refuses CREATE TABLE ... LIKE
+	// and an AS SELECT with no column list), and ends a statement at any
+	// line that ends in ";".
+	if !strings.HasPrefix(strings.TrimLeft(rest, " \t\r\n"), "(") ||
+		strings.Contains(rest, ";\n") || strings.Contains(rest, ";\r\n") {
+		return "", false
+	}
+	end := ";\n"
+	// A comment after the closing parenthesis would swallow a ";" on its
+	// line, so the ";" gets a line of its own there.
+	if tail := rest[strings.LastIndexByte(rest, ')')+1:]; strings.Contains(tail, "--") ||
+		strings.Contains(tail, "#") || strings.Contains(tail, "/*") {
+		end = "\n;\n"
+	}
+	return "CREATE TABLE " + recovery.QuoteName(table) + rest + end, true
+}
+
+// findCapturedCreateAsLogged is findCapturedCreate before the database part
+// of the name is taken out.
+func findCapturedCreateAsLogged(ctx context.Context, db *sql.DB, schema, table string, at time.Time) (capturedCreate, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT ddl_type, ddl_query FROM schema_changes
 		WHERE schema_name = ? AND table_name = ? AND ddl_type IN (?, ?) AND detected_at <= ?

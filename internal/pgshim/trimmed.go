@@ -116,6 +116,13 @@ func trimmedUse(toks []rtToken, types map[string][]string, mainOrder bool) strin
 		}
 	}
 	depth[len(toks)] = d
+	if !mainOrder {
+		// The main ORDER BY by a name or a position that stands for the
+		// column (trimmed_order.go).
+		if why := trimmedOrderHidden(toks, types, depth); why != "" {
+			return why
+		}
+	}
 	at := func(i int) rtToken {
 		if i < 0 || i >= len(toks) {
 			return rtToken{kind: rtOp, text: ";"}
@@ -165,8 +172,11 @@ func trimmedUse(toks []rtToken, types map[string][]string, mainOrder bool) strin
 		}
 	}
 
+	// A word of PostgreSQL's syntax spelled like such a column (ORDER BY,
+	// extract(year FROM d)) is no use of it (keywordNotColumn).
+	keywords := keywordsNotColumns(toks, false)
 	for i, t := range toks {
-		if !isName(t) || isOpTok(toks, i+1, ".") {
+		if !isName(t) || isOpTok(toks, i+1, ".") || keywords[i] {
 			continue
 		}
 		n := strings.ToLower(t.text)
@@ -276,6 +286,18 @@ func trimmedUse(toks []rtToken, types map[string][]string, mainOrder bool) strin
 					// new name is read only by the main ORDER BY.
 					if alias && depth[k] > 0 {
 						break
+					}
+					// WITH w(y) AS [[NOT] MATERIALIZED] (SELECT c ...): the
+					// WITH's list renames it.
+					o := opens(k) - 1
+					if word(o, "materialized") {
+						o--
+						if word(o, "not") {
+							o--
+						}
+					}
+					if o >= 1 && word(o, "as") && isOpTok(toks, o-1, ")") {
+						return what + ", renamed by a WITH's list of column names and read again under the new name" + trimmedOther
 					}
 					if trimmedSelectList(toks, depth, opens, k) {
 						if n := trimmedRowName(toks, opens(k)); n != "" && trimmedRowRead(toks, n) {

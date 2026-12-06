@@ -100,6 +100,9 @@ func screenTypes(tables []CatalogTable, read func(*CatalogTable) bool) map[strin
 		// The table is in the catalog, by name and by schema.name (paddedExempt).
 		out[listedKey+strings.ToLower(t.Name)] = []string{relType}
 		out[listedKey+strings.ToLower(t.Schema+"."+t.Name)] = []string{relType}
+		// Which of its columns, in order, is a char(n) the view trims: a
+		// position behind its * (trimmed_order.go).
+		trimmedColumnOrder(out, t, read)
 		for _, c := range t.Columns {
 			n := strings.ToLower(c.Name)
 			typ := strings.ToUpper(c.Type)
@@ -125,7 +128,7 @@ func screenTypes(tables []CatalogTable, read func(*CatalogTable) bool) map[strin
 				out[starUnprovenKey] = []string{relType}
 			}
 			if userTypeColumn(c) && (read == nil || read(t)) {
-				markUserType(out, t.Name, n)
+				markUserType(out, t.Name, n, userTypeReason(c))
 			}
 			if paddedType(typ) {
 				// The table itself: its name, or its alias, written as a
@@ -276,7 +279,44 @@ func paddedUseOrdered(toks []rtToken, types map[string][]string, mainOrder bool)
 // paddedRead is paddedUse. exemptions false reads the statement without any
 // of the exemptions of padded_star.go and padded_lists.go, to tell whether
 // one of them is what let it pass (paddedForNoSource).
+//
+// A word of PostgreSQL's syntax spelled like such a column (ORDER BY, extract(year
+// FROM d)) is no use of it (keywordNotColumn).
 func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) string {
+	return paddedReadExcept(toks, types, exemptions, keywordsNotColumns(toks, false), charWording)
+}
+
+// paddedWording is how paddedReadExcept names what it refuses: a char(n)
+// column and its padding (charWording), or a column of user_types.go and its
+// own reason.
+type paddedWording struct {
+	// holds names such a column after "a table with" or "a copy that holds".
+	holds string
+	// otherRows closes a veto that names no column.
+	otherRows string
+	// column names a column of that name; sized as in paddedWhat.
+	column func(name string, sized bool) string
+	// used and grouped close a veto that names one.
+	used, grouped string
+	// star and starGrouped are the vetoes of a star.
+	star, starGrouped string
+}
+
+// charWording is paddedRead's wording.
+var charWording = paddedWording{
+	holds:       "a char(n) column",
+	otherRows:   " (PostgreSQL ignores a char(n) column's trailing blanks, the copy compares them)",
+	column:      paddedWhat,
+	used:        ", used where its trailing blanks count (PostgreSQL ignores them, the copy compares them)",
+	grouped:     ", beside DISTINCT or GROUP BY (PostgreSQL takes values that differ in trailing blanks for one)",
+	star:        "* of a table with a char(n) column, outside a plain select list (PostgreSQL ignores its trailing blanks, the copy compares them)",
+	starGrouped: "* of a table with a bpchar column, or one of a type the snapshot does not record, beside DISTINCT or GROUP BY",
+}
+
+// paddedReadExcept is paddedRead with the positions of keywords, words of
+// PostgreSQL's syntax there, read as no name (keywordNotColumn), and what it
+// refuses named as w names it.
+func paddedReadExcept(toks []rtToken, types map[string][]string, exemptions bool, keywords map[int]bool, w paddedWording) string {
 	anyPadded, allSized := paddedAmong(types)
 	if !anyPadded {
 		// A char(n) the view trims is reached without its name as any other
@@ -289,7 +329,7 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 	}
 
 	if why := keywordColumnList(toks); why != "" {
-		return why + " on a copy that holds a char(n) column"
+		return why + " on a copy that holds " + w.holds
 	}
 
 	// The stars whose padded columns the statement never reads (padded_star.go).
@@ -485,7 +525,7 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 	// else, a column's stands for the column, and a table's, with no dot
 	// after it, for the whole row.
 	colAlias, relAlias := map[string]int{}, map[string]int{}
-	const otherRows = " (PostgreSQL ignores a char(n) column's trailing blanks, the copy compares them)"
+	otherRows := w.otherRows
 
 	for i, t := range toks {
 		// What reaches a column without writing its name. Each is the
@@ -494,15 +534,15 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 		// for the connection whose statements the copy answers alone.
 		switch {
 		case t.kind == rtWord && t.text == "natural":
-			return "NATURAL JOIN of a table with a char(n) column: it joins by the column without naming it" + otherRows
+			return "NATURAL JOIN of a table with " + w.holds + ": it joins by the column without naming it" + otherRows
 		case t.kind == rtWord && t.text == "table" && !isOpTok(toks, i-1, ".") && !(i == 0 && !setOps && selects == 0):
-			return "TABLE of a table with a char(n) column, where its rows are compared" + otherRows
+			return "TABLE of a table with " + w.holds + ", where its rows are compared" + otherRows
 		case t.kind == rtWord && t.text == "from" && (isOpTok(toks, i-1, "(") || firstWord(toks) == "from"):
-			return "FROM written first, the copy's own syntax, on a copy that holds a char(n) column" + otherRows
+			return "FROM written first, the copy's own syntax, on a copy that holds " + w.holds + otherRows
 		case t.kind == rtWord && t.text == "columns" && isOpTok(toks, i+1, "("):
-			return "COLUMNS() on a copy that holds a char(n) column" + otherRows
+			return "COLUMNS() on a copy that holds " + w.holds + otherRows
 		case t.kind == rtOp && strings.Contains(t.text, "#"):
-			return "a column named by its position (#n) on a copy that holds a char(n) column" + otherRows
+			return "a column named by its position (#n) on a copy that holds " + w.holds + otherRows
 		case t.kind == rtWord && isOpTok(toks, i+1, "(") && !parenWords[t.text] && t.text != "over" && t.text != "filter" && t.text != "within":
 			// t AS a(i, x), ) s(p, q): a list that gives the columns other
 			// names. A call is never written right after a name, AS or a
@@ -514,7 +554,7 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 			if end := closingParen(toks, i+1); after && end > 0 {
 				for _, in := range toks[i+2 : end] {
 					if name(in) {
-						return "a list of column names after a table (" + t.text + "(...)) on a copy that holds a char(n) column: it gives the column another name" + otherRows
+						return "a list of column names after a table (" + t.text + "(...)) on a copy that holds " + w.holds + ": it gives the column another name" + otherRows
 					}
 				}
 			}
@@ -527,7 +567,7 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 				// in FROM (its alias is noted), or written as a value.
 				p := at(i - 1)
 				if !(p.kind == rtWord && (p.text == "from" || p.text == "join" || p.text == "table") || isOpTok(toks, i-1, ".") || lists && fromListItem(toks, i)) {
-					return fmt.Sprintf("the table %q, which holds a char(n) column, written where a value or a second table of a list stands", n) + otherRows
+					return fmt.Sprintf("the table %q, which holds %s, written where a value or a second table of a list stands", n, w.holds) + otherRows
 				}
 				j := i + 1
 				if at(j).kind == rtWord && at(j).text == "as" {
@@ -539,8 +579,11 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 					// A name PostgreSQL takes as the table's alias and this
 					// reads as a keyword (FROM codes last): its uses as the
 					// whole row could not be told from the keyword's.
-					return fmt.Sprintf("the table %q, which holds a char(n) column, given the name %q, which the port reads as a keyword", n, a.text) + otherRows
+					return fmt.Sprintf("the table %q, which holds %s, given the name %q, which the port reads as a keyword", n, w.holds, a.text) + otherRows
 				}
+			}
+			if keywords[i] {
+				continue
 			}
 			padded, sized := paddedKind(types, n)
 			if !padded {
@@ -558,10 +601,10 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 				continue
 			}
 			if !whole {
-				return paddedWhat(n, sized) + ", used where its trailing blanks count (PostgreSQL ignores them, the copy compares them)"
+				return w.column(n, sized) + w.used
 			}
 			if !sized && groups {
-				return paddedWhat(n, sized) + ", beside DISTINCT or GROUP BY (PostgreSQL takes values that differ in trailing blanks for one)"
+				return w.column(n, sized) + w.grouped
 			}
 			if alias >= 0 {
 				colAlias[strings.ToLower(toks[alias].text)] = alias
@@ -579,10 +622,10 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 				continue
 			}
 			if whole, _ := wholeItem(i); !whole {
-				return "* of a table with a char(n) column, outside a plain select list (PostgreSQL ignores its trailing blanks, the copy compares them)"
+				return w.star
 			}
 			if !allSized && groups {
-				return "* of a table with a bpchar column, or one of a type the snapshot does not record, beside DISTINCT or GROUP BY"
+				return w.starGrouped
 			}
 		}
 	}
@@ -590,15 +633,15 @@ func paddedRead(toks []rtToken, types map[string][]string, exemptions bool) stri
 	// (SELECT c AS x ... WHERE x = 'ab', which the copy's engine takes), or
 	// the table's whole row (count(DISTINCT a), a = b).
 	for i, t := range toks {
-		if !name(t) {
+		if !name(t) || keywords[i] {
 			continue
 		}
 		n := strings.ToLower(t.text)
 		if def, ok := colAlias[n]; ok && def != i {
-			return fmt.Sprintf("the name %q, given to a char(n) column, used again", n) + otherRows
+			return fmt.Sprintf("the name %q, given to %s, used again", n, w.holds) + otherRows
 		}
 		if def, ok := relAlias[n]; ok && def != i && !isOpTok(toks, i+1, ".") {
-			return fmt.Sprintf("the name %q, given to a table that holds a char(n) column, written where a value stands", n) + otherRows
+			return fmt.Sprintf("the name %q, given to a table that holds %s, written where a value stands", n, w.holds) + otherRows
 		}
 	}
 	return ""
@@ -759,6 +802,17 @@ func paddedForNoSource(toks []rtToken, types map[string][]string) string {
 		return paddedCastWhy
 	}
 	veto := paddedUseOrdered(toks, types, false)
+	if veto == "" {
+		// A name of the select list inside an expression of an ORDER BY
+		// (lower(x), x COLLATE "C", a window's): PostgreSQL refuses it
+		// (42703) and the copy answers, alone here (aliasInOrderKey).
+		names, _ := aliases(toks)
+		veto = aliasInOrderKey(toks, names)
+		if veto == "" {
+			// Or a whole key of a window's or a call's ORDER BY.
+			veto = aliasInCallOrder(toks, names)
+		}
+	}
 	if padded, _ := paddedAmong(types); veto != "" || !padded {
 		return veto
 	}
