@@ -97,6 +97,14 @@ func (s *Server) pgNothingMissingWhy(ctx context.Context, b *bundle, k *tailKeep
 	case !sentOK:
 		return "the index does not record how far capture has indexed the source"
 	}
+	// The index is asked again for a change AFTER sent is read: the caller
+	// asked before the stamp, and a change indexed between the two is below
+	// sent, so it is seen here.
+	if held, err := indexHoldsChange(ctx, b.db); err != nil {
+		return unreadable("whether the index holds a captured change", err)
+	} else if held {
+		return "a change was captured while this statement was being answered"
+	}
 	st, err := status.LoadStreamState(ctx, b.db)
 	if err != nil {
 		return unreadable("the capture's state", err)

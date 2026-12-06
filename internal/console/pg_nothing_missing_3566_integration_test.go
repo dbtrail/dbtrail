@@ -96,6 +96,10 @@ func TestIntegrationPGNothingMissingKeeps_3566(t *testing.T) {
 				0x550, tbl.Table, string(event.DDLAlterPublication), event.InferredDDLPrefix+" */ ALTER PUBLICATION p ADD TABLE "+tbl.Table)
 			return func() { testutil.MustExec(r.t, r.db, "DELETE FROM schema_changes") }
 		}, want: "entered capture"},
+		{name: "a change captured after the caller saw an empty index", apply: func() func() {
+			r.change(tbl.Table, event.EventUpdate, "1", "paid", 0x550, 20*time.Minute)
+			return func() { testutil.MustExec(r.t, r.db, "DELETE FROM binlog_events") }
+		}, want: "a change was captured"},
 		{name: "capture lost events since the snapshot", apply: func() func() {
 			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = UTC_TIMESTAMP() WHERE id = 1")
 			return func() { testutil.MustExec(r.t, r.db, "UPDATE stream_state SET gap_lost_at = NULL WHERE id = 1") }
