@@ -263,10 +263,8 @@ func (r *trimmedOrder) key(key []rtToken) string {
 	case rtNumber:
 		return r.position(k.text)
 	case rtWord, rtQuoted:
-		if trimmedName(r.types, strings.ToLower(k.text)) {
-			// The column's own name: trimmedUse refuses it as it always did.
-			return ""
-		}
+		// The column's own name is no name an item gives or a call's:
+		// trimmedUse refuses it as it always did.
 		for _, it := range r.items {
 			v, name, named := r.value(it)
 			if !named {

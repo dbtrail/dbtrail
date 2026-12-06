@@ -39,8 +39,9 @@ func aliasInCallOrder(toks []rtToken, names map[string]bool) string {
 			if budget--; budget < 0 {
 				return "an ORDER BY the port does not read whole, in a statement with aliases"
 			}
-			end := j >= len(toks) || depth == 0 && (isOpTok(toks, j, ")") || isOpTok(toks, j, ";") ||
-				word(j, "rows") || word(j, "range") || word(j, "groups"))
+			// A frame (ROWS ...) after a key makes it more than one token,
+			// an expression to aliasInOrderKey, which reads it.
+			end := j >= len(toks) || depth == 0 && (isOpTok(toks, j, ")") || isOpTok(toks, j, ";"))
 			if end || depth == 0 && isOpTok(toks, j, ",") {
 				if key := bareOrderKey(toks[start:j]); len(key) == 1 && (key[0].kind == rtWord || key[0].kind == rtQuoted) && names[key[0].text] {
 					return fmt.Sprintf("the name %s, given in the select list, used as a key of an ORDER BY inside a window or a call", key[0].text)

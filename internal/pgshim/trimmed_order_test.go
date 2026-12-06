@@ -98,7 +98,6 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 		// The column renamed by a WITH's list of column names, sorted under
 		// the new name.
 		`WITH s(y) AS (SELECT code FROM t) SELECT y FROM s ORDER BY y`,
-		`WITH s(y) AS MATERIALIZED (SELECT code FROM t) SELECT y FROM s ORDER BY y`,
 		// A name of the select list inside an expression of an ORDER BY,
 		// which PostgreSQL refuses (42703), on any table.
 		`SELECT id, code AS x FROM t ORDER BY x COLLATE "C"`,
@@ -111,6 +110,15 @@ func TestTrimmedOrder_byANameOrAPosition(t *testing.T) {
 	} {
 		if noSource, _ := trimmedOrderScreens(t, q); noSource == "" {
 			t.Errorf("%s: left to the copy", q)
+		}
+	}
+	// MATERIALIZED between AS and the body.
+	for _, q := range []string{
+		`WITH s(y) AS MATERIALIZED (SELECT code FROM t) SELECT y FROM s ORDER BY y`,
+		`WITH s(y) AS NOT MATERIALIZED (SELECT code FROM t) SELECT y FROM s ORDER BY y`,
+	} {
+		if noSource, _ := trimmedOrderScreens(t, q); !strings.Contains(noSource, "list of column names") {
+			t.Errorf("%s: %q, want it refused for the WITH's list", q, noSource)
 		}
 	}
 	// A WITH's list renames the column on a connection that can forward too.
