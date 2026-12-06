@@ -332,7 +332,7 @@ func postponeAfterFullRead(ctx context.Context, cfg FullTableConfig, schema, tab
 	rep.CarriedForward = true
 	rep.CarriedByLink = linked
 	rep.Files = []string{filepath.Join(schema, table+".parquet")}
-	why := fmt.Sprintf("waiting for capture to pass the read of %s.%s from %s; the table is published as that read left it, and the changes after it are applied at a later update",
+	why := fmt.Sprintf("waiting for capture to pass the read of %s.%s from %s; the changes after the read are applied at a later update",
 		schema, table, readAt.UTC().Format(time.RFC3339))
 	rep.NotCovered = why
 	level := slog.LevelInfo
