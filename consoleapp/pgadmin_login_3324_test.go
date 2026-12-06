@@ -478,7 +478,7 @@ func TestPGRouter_adminLoginEndToEnd(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err == nil {
 		out, err := exec.Command("docker", "run", "--rm", "--network", "host", "-e", "PGPASSWORD="+pgAdminPassword, "postgres:17", "psql",
 			fmt.Sprintf("host=127.0.0.1 port=%s user=admin dbname=postgres sslmode=require", port), "-X", "-At", "-c", "SHOW server_version").CombinedOutput()
-		if err != nil || !strings.Contains(string(out), "bintrail") {
+		if err != nil || !strings.Contains(string(out), "14.0 (DBTrail)") {
 			t.Errorf("psql over TLS: %v\n%s", err, out)
 		}
 	} else {
