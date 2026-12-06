@@ -1929,7 +1929,8 @@ func quoteDuckIdent(name string) string {
 
 // freeSQLError maps the executor's errors to MySQL wire errors. The two
 // shapes a client caused get client-input codes (1064 for a statement the
-// sandbox would not run, 1317 for one it stopped); the rest is 1105 with
+// sandbox would not run, 1317 for one it stopped), a table named with no
+// database on a connection with none is MySQL's 1046; the rest is 1105 with
 // the message, except a worker failure, which is replaced (its text can
 // carry host paths) and logged.
 func (h *Handler) freeSQLError(err error) error {
@@ -1948,6 +1949,10 @@ func (h *Handler) freeSQLError(err error) error {
 		// said to the client, and not a warning in the log per statement.
 		h.logger.Debug("free sql: the copy is further behind the source than its server's limit", "reason", behind.Reason)
 		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, behind.Reason)
+	case errors.As(err, &qerr) && qerr.NoDatabase:
+		// A table written with no database, on a connection with none
+		// (#3514): MySQL's own answer, not the copy's catalog error.
+		return mysql.NewError(mysql.ER_NO_DB_ERROR, "No database selected")
 	case errors.As(err, &qerr):
 		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, qerr.Message)
 	case errors.As(err, &timeout):

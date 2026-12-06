@@ -755,6 +755,11 @@ type QueryError struct {
 	// written, as the worker's answer said, or its stderr when the kernel
 	// stopped it. For writtenOrderRetryWanted.
 	ranWrittenOrder bool
+	// NoDatabase: the statement ran with no database and named a table
+	// without one, which the copy looked up in main and did not find
+	// (#3514). MySQL answers that with "No database selected" (1046); the
+	// MySQL port does too. Message is still the copy's own text.
+	NoDatabase bool
 }
 
 func (e *QueryError) Error() string { return e.Message }
@@ -784,7 +789,7 @@ func ranWrittenOrder(joinOrder string) bool {
 // engine's (errQuery): its text, and the join order it ran in, which the
 // retry in the order written reads (oomretry.go).
 func engineError(out wireResult, spill spillSpec, noSpill error) *QueryError {
-	return &QueryError{Message: spillCapMessage(out.Error.Message, spill, noSpill), ranWrittenOrder: ranWrittenOrder(out.JoinOrder)}
+	return &QueryError{Message: spillCapMessage(out.Error.Message, spill, noSpill), ranWrittenOrder: ranWrittenOrder(out.JoinOrder), NoDatabase: out.NoDatabase}
 }
 
 // TimeoutError: the worker ran past Limits.Timeout and was killed.

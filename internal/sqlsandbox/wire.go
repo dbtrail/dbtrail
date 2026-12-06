@@ -114,6 +114,9 @@ type wireResult struct {
 	LockdownNS int64      `json:"lockdown_ns,omitempty"`
 	ViewsNS    int64      `json:"views_ns,omitempty"`
 	Error      *wireError `json:"error,omitempty"`
+	// NoDatabase: Error is the copy's catalog error for a table written
+	// with no database, on a job with none (noDatabaseTable, #3514).
+	NoDatabase bool `json:"no_database,omitempty"`
 	// JoinOrder is joinOrderWritten when the join check ran the statement
 	// in the order written, joinOrderConnected when it ran it in the order
 	// written of a connected order of its tables (JoinOrderTables, the
