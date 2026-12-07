@@ -174,8 +174,9 @@ func (r *Resolver) excludeExtensionTypedTables() {
 // snapshots the rows they read were captured under (schema_version): only a
 // build before #3467 wrote such a column into a snapshot, and the rows it
 // captured under one hold that column's bytes as broken text, also after the
-// column was dropped. A build with #3467 never captures such a table, so a
-// table left out now has no rows to read. No ids, no query.
+// column was dropped. A build with #3467 captures no row of such a table
+// (the rows from before an ALTER added the column are clean). No ids, no
+// query.
 func ExtensionColumnsAt(ctx context.Context, db *sql.DB, schema, table string, ids []int) (string, error) {
 	var args []any
 	seen := map[int]bool{}

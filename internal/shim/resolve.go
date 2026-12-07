@@ -199,6 +199,11 @@ func (h *Handler) resolveFlashbackRow(ctx context.Context, q TimeTravelQuery, my
 	} else {
 		opts.PKValuesIn = []string{encoded}
 	}
+	// A table the newest snapshot leaves out for a column of an extension
+	// type (#3467): its rows stop at the ALTER that added the column.
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "the row is not read"); err != nil {
+		return nil, nil, err
+	}
 	engine := query.New(h.indexDB)
 	rows, _, err := reconstruct.FetchEventsAtomic(ctx, h.indexDB, engine, query.FetchMergedOptions{
 		Opts:           opts,
@@ -457,6 +462,11 @@ func (h *Handler) resolveSnapshotRow(ctx context.Context, q TimeTravelQuery, mys
 		opts.PKValues = encoded
 	} else {
 		opts.PKValuesIn = []string{encoded}
+	}
+	// A table the newest snapshot leaves out for a column of an extension
+	// type (#3467): its rows stop at the ALTER that added the column.
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "the row is not read"); err != nil {
+		return nil, nil, err
 	}
 	engine := query.New(h.indexDB)
 	rows, _, err := reconstruct.FetchEventsAtomic(ctx, h.indexDB, engine, query.FetchMergedOptions{

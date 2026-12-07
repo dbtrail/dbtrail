@@ -612,6 +612,15 @@ func (s *Server) handleReconstruct(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// A table capture leaves out now: its rows stop at the ALTER.
+	if err := reconstruct.CheckLeftOutNow(ctx, b.db, schema, table, "the row is not reconstructed"); err != nil {
+		if errors.Is(err, reconstruct.ErrExtensionType) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "time-travel stopped: "+err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(rows) > reconstructMaxEvents {
 		writeJSONError(w, http.StatusUnprocessableEntity,
 			fmt.Sprintf("too many events (>%d) for this row between the baseline and the target time to reconstruct safely; narrow the time or use the offline `bintrail reconstruct`%s", reconstructMaxEvents, reconstruct.PGEventCapNote(deltaFrom != nil)))

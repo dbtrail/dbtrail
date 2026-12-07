@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/console"
 )
 
@@ -49,5 +50,23 @@ func TestLeftOutKeysSkipExtensionTyped_3467(t *testing.T) {
 	})
 	if !slices.Equal(keys, []string{"shop.a/b"}) {
 		t.Errorf("LeftOutKeys = %v, want only the name-problem table", keys)
+	}
+}
+
+// The call in checkNewTables: a table the index leaves out for a column of an
+// extension type is not named as new by an update (#3467).
+func TestCheckNewTables_extensionTypedIsNotNew_3467(t *testing.T) {
+	prevList, prevExt := listSourceTables, extensionTypedTables
+	t.Cleanup(func() { listSourceTables, extensionTypedTables = prevList, prevExt })
+	listSourceTables = func(context.Context, string, config.SSL, []string) ([]string, bool, error) {
+		return []string{"demo.plain", "demo.later", "demo.fresh"}, false, nil
+	}
+	extensionTypedTables = func(context.Context, string) (map[string]string, error) {
+		return map[string]string{"demo.later": "extension type: column x is vsql_uuid.uuid"}, nil
+	}
+	sup := refusedFixture(t)
+	c := sup.checkNewTables(refreshRequest{ServerID: "a", SourceDSN: "src:pw@tcp(h:3306)/", IndexDSN: "idx:pw@tcp(h:3306)/i"}, []string{"demo.plain"})
+	if !slices.Equal(c.all, []string{"demo.fresh"}) {
+		t.Fatalf("new tables = %q, want only demo.fresh", c.all)
 	}
 }

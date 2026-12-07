@@ -467,6 +467,23 @@ func NewLatestPerTableResolver(db *sql.DB) (*Resolver, error) {
 	// #3467, with a column of an extension type: left out, as NewResolver
 	// leaves it out.
 	r.excludeExtensionTypedTables()
+	// And a table the NEWEST snapshot leaves out for such a column (#3467):
+	// the union still holds its shape from an older snapshot, from before an
+	// ALTER TABLE added the column, and nothing after that ALTER is captured.
+	// Resolved, it would answer any later moment with the state before it.
+	// Best effort, like NewResolver's exclusions, and loud when it fails.
+	if left, exErr := ExtensionTypeExcludedTables(context.Background(), db); exErr != nil {
+		slog.Warn("could not read which tables the newest schema snapshot leaves out for a column of an extension type; such a table may be answered as it was before that column was added",
+			"error", exErr)
+	} else {
+		for key, reason := range left {
+			delete(r.tables, key)
+			if r.excluded == nil {
+				r.excluded = make(map[string]string)
+			}
+			r.excluded[key] = reason
+		}
+	}
 
 	// Same pre-#212 stale-snapshot warning as NewResolver (see the rationale
 	// there, including the PG all-empty-data_type suppression from #533), but

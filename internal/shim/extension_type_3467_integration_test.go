@@ -83,3 +83,54 @@ func TestShimRefusesExtensionTypedRows_3467(t *testing.T) {
 	testutil.InsertSnapshot(t, db, 2, now.Add(20*time.Minute).Format("2006-01-02 15:04:05"), "shop", "items", "name", 2, "", "varchar", "YES")
 	run("after DROP COLUMN, a row captured before it")
 }
+
+// #3467: a clean table captured under snapshot 1; an ALTER TABLE adds a UUID
+// column and snapshot 2 leaves it out, so nothing more is captured. Every
+// virtual schema refuses it with the reason, instead of answering a later
+// moment with the rows from before the ALTER. Adapted from the review of #3591.
+func TestShimRefusesTableLeftOutNow_3467(t *testing.T) {
+	db, dbName := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, db)
+	if err := indexer.EnsureSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Hour)
+	addHourlyPartition(t, db, now)
+	ts := func(m int) string { return now.Add(time.Duration(m) * time.Minute).Format("2006-01-02 15:04:05") }
+	testutil.InsertSnapshot(t, db, 1, ts(0), "shop", "later", "id", 1, "PRI", "int", "NO")
+	testutil.InsertSnapshot(t, db, 1, ts(0), "shop", "later", "v", 2, "", "int", "YES")
+	testutil.InsertEvent(t, db, "mysql-bin.000001", 100, 200, ts(5), nil,
+		"shop", "later", 1, "1", nil, nil, []byte(`{"id":1,"v":3}`))
+	testutil.MustExec(t, db, "UPDATE binlog_events SET schema_version = 1")
+	testutil.InsertSnapshot(t, db, 2, ts(10), "shop", "other", "id", 1, "PRI", "int", "NO")
+	testutil.MustExec(t, db, metadata.DDLSnapshotExclusions)
+	testutil.MustExec(t, db, "INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (2, 'shop', 'later', 'extension type: column x is vsql_uuid.uuid')")
+	baselineDir := writeBaselineSnapshot(t, now.Add(time.Minute), "shop", "later", []baseline.Column{
+		{Name: "id", MySQLType: "int", ParquetType: baseline.MysqlToParquetNode("int")},
+		{Name: "v", MySQLType: "int", ParquetType: baseline.MysqlToParquetNode("int")},
+	}, [][]string{{"2", "4"}})
+
+	// The production resolver: it must carry the newest snapshot's exclusion.
+	h := NewHandlerWithConfig(db, Config{AllowGaps: true, NoArchive: true, IndexDBName: dbName, BaselineDir: baselineDir}, slog.Default())
+	asOf := now.Add(30 * time.Minute)
+	for name, q := range map[string]TimeTravelQuery{
+		"full-table _flashback": {Type: TypeFlashback, Schema: "shop", Table: "later", AsOf: asOf},
+		"single-row _flashback": {Type: TypeFlashback, Schema: "shop", Table: "later", PKColumn: "id", PKValue: "1", AsOf: asOf},
+		"full-table _snapshot":  {Type: TypeSnapshot, Schema: "shop", Table: "later", AsOf: asOf},
+		"single-row _snapshot":  {Type: TypeSnapshot, Schema: "shop", Table: "later", PKColumn: "id", PKValue: "1", AsOf: asOf},
+		"_diff":                 {Type: TypeDiff, Schema: "shop", Table: "later", PKColumn: "id", PKValue: "1", Since: now, Until: asOf},
+	} {
+		var err error
+		switch q.Type {
+		case TypeDiff:
+			_, err = h.runDiff(q)
+		case TypeSnapshot:
+			_, err = h.runSnapshot(q)
+		default:
+			_, err = h.runPointInTime(q)
+		}
+		if err == nil || !strings.Contains(err.Error(), "column x is vsql_uuid.uuid") {
+			t.Errorf("%s = %v, want the extension-type refusal", name, err)
+		}
+	}
+}

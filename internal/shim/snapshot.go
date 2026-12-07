@@ -269,11 +269,11 @@ func (h *Handler) runSnapshotFullTable(q TimeTravelQuery) (*mysql.Result, error)
 		return h.runFullTable(q)
 	}
 
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "the table is not read"); err != nil {
+		return nil, err
+	}
 	pkCols, ok := h.pkColumnMetas(q.Schema, q.Table)
 	if !ok || len(pkCols) == 0 {
-		if err := h.extensionTypeExclusion(q.Schema, q.Table, "the table is not read"); err != nil {
-			return nil, err
-		}
 		// A baseline source IS configured, so the operator opted into full-table
 		// completeness — but we can't determine the table's PK to canonicalize
 		// baseline rows against. Degrading to runFullTable here would silently
@@ -936,14 +936,17 @@ func (h *Handler) pkDataType(schema, table, pkCol string) (string, bool) {
 
 // extensionTypeExclusion is the extension-type refusal (#3467) for a table
 // the resolver leaves out for a column of a type a server extension defines,
-// nil otherwise. For the paths that need the table's key before they read a
-// row: told the real reason, the client is not sent to `bintrail snapshot`,
-// which leaves the table out again.
+// nil otherwise. Every virtual schema calls it before it reads: after an
+// ALTER TABLE added such a column nothing more is captured, so the rows it
+// would read describe the table only up to that ALTER and would answer a
+// later moment with an older state. The resolver (NewLatestPerTableResolver)
+// carries the newest snapshot's exclusions for this. A resolver that cannot
+// be loaded refuses nothing here; each path reports that failure itself.
 func (h *Handler) extensionTypeExclusion(schema, table, what string) error {
 	if h.resolverFn == nil {
 		return nil
 	}
-	r, err := h.resolverFn()
+	r, err := h.resolverCache.get(time.Now, resolverCacheTTL, h.resolverFn, h.logger)
 	if err != nil || r == nil {
 		return nil
 	}
