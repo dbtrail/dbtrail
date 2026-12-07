@@ -46,6 +46,27 @@ var addTargetsNotColumns = map[string]bool{
 // It reads the statement through NormalizeUpTo and Scanner, the same
 // reading the capture parser gives the verb and the table.
 func AddedColumns(queryStr, defaultSchema string) (tbl event.DDLTable, cols []string, ok bool) {
+	tbl, defs, ok := AddedColumnDefs(queryStr, defaultSchema)
+	if !ok {
+		return event.DDLTable{}, nil, false
+	}
+	for _, d := range defs {
+		cols = append(cols, d.Name)
+	}
+	return tbl, cols, true
+}
+
+// AddedColumnDef is one column an ALTER TABLE adds: its name as written and
+// the text of its definition after the name (type, attributes, FIRST or
+// AFTER), as Normalize leaves it: comments gone, runs of whitespace one
+// space, quoted strings verbatim.
+type AddedColumnDef struct {
+	Name, Definition string
+}
+
+// AddedColumnDefs is AddedColumns with each column's definition (#3520). It
+// reads exactly the statements AddedColumns reads, and no others.
+func AddedColumnDefs(queryStr, defaultSchema string) (tbl event.DDLTable, defs []AddedColumnDef, ok bool) {
 	none := event.DDLTable{}
 	if strings.Contains(queryStr, "/*!") || strings.Contains(queryStr, "/*M!") ||
 		strings.ContainsRune(queryStr, '\\') ||
@@ -103,12 +124,12 @@ func AddedColumns(queryStr, defaultSchema string) (tbl event.DDLTable, cols []st
 		} else {
 			seen[key] = true
 		}
-		cols = append(cols, name)
+		defs = append(defs, AddedColumnDef{Name: name, Definition: strings.TrimSpace(c.S[c.I:])})
 	}
-	if len(cols) == 0 {
+	if len(defs) == 0 {
 		return none, nil, false
 	}
-	return tbl, cols, true
+	return tbl, defs, true
 }
 
 // blockCommentsClosed reports whether every /* in s is closed by a */ after

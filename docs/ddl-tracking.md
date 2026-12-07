@@ -96,6 +96,42 @@ Two cases still refuse or stay unseen:
 
 ---
 
+## Updating a Copy Past an Added Column
+
+On a MySQL source, an update of the copy (the scheduled one, or `bintrail baseline refresh`) whose window holds an `ALTER TABLE ... ADD COLUMN` no longer refuses the table, so it does not end in a full read of the source ([#3520](https://github.com/dbtrail/dbtrail/issues/3520)). The table is written again from the previous copy, with the new column in the place the statement put it (`FIRST`, `AFTER`, or last):
+
+- a row changed after the `ALTER TABLE` gets the value in its row image;
+- every other row gets what MySQL gave the rows that existed when the column was added: `NULL`, or the `DEFAULT` written in the statement. A later `SET DEFAULT` does not change those rows, and the copy follows the statement, not the current default.
+
+The published `CREATE TABLE` carries the new column. With table deltas on, that run writes a new base file and the next update starts a new chain from it.
+
+The update fills a column in only when the statement says exactly what MySQL wrote. A column is filled in when it is:
+
+| Column | Value for the rows that were there |
+|---|---|
+| nullable, with no `DEFAULT` or `DEFAULT NULL`, of any type (`ENUM`, `SET`, `JSON`, `TEXT`, `BLOB`, `DATETIME`, `DECIMAL` ...) | `NULL` |
+| an integer type with a number as `DEFAULT` | that number |
+| `CHAR` or `VARCHAR` with a quoted `DEFAULT` of plain ASCII that fits the column, in `utf8mb4`, `utf8mb3`, `latin1` or `ascii` | that text |
+| `NOT NULL` with no `DEFAULT`, of an integer type | `0` |
+| `NOT NULL` with no `DEFAULT`, `CHAR` or `VARCHAR` | an empty string |
+
+A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, and the refusal adds why:
+
+- a `DEFAULT` that is an expression or a function (`CURRENT_TIMESTAMP`, `(id + 1)`, `UUID()`), or a `DEFAULT` on a type not in the table above (a date, a decimal, an `ENUM`), or an empty string `DEFAULT`;
+- a generated column, `AUTO_INCREMENT`, `SERIAL`, a column that is part of the primary key, `TIMESTAMP`, `ZEROFILL`, `INVISIBLE`, or a column with its own `CHARACTER SET` or `COLLATE`;
+- any other DDL on the table inside the window, including `ALTER COLUMN ... SET DEFAULT`, `DROP`, `MODIFY`, `CHANGE`, `RENAME` and `ADD INDEX`, or the same column added twice;
+- a statement that cannot be read (the same rules as in [the section above](#restoring-to-before-a-column-was-added)), or with no binlog position, or a backup with none;
+- a statement capture has not passed yet: the update reaches it only once a row change, on any table, was captured after it. On a source with no writes after the `ALTER TABLE`, the table refuses until one comes;
+- a type, nullability or column order in the statement that differs from the newest schema snapshot;
+- capture read the `ALTER TABLE` while behind the source: the schema snapshot it took then shows a column of a later `ALTER TABLE`, or something else that statement did not leave, or no snapshot was taken. Rows changed between the two statements may then be missing from the index;
+- capture recorded dropped row changes (`stream_state.capture_skips`) that may be of this table, after the backup; or it has not yet saved its position up to the update, so that record may be incomplete;
+- an index with no live capture on record (one loaded with `bintrail index`), or a source flavor that cannot be read;
+- a MariaDB source, and a system-versioned table.
+
+An online schema change tool (`pt-online-schema-change`, `gh-ost`) ends with a `RENAME TABLE`, which still refuses. A full-table `reconstruct` to a dump refuses as before.
+
+---
+
 ## The schema_changes Table
 
 ```sql

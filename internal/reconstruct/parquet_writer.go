@@ -240,7 +240,18 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		if cols, err = baseline.ParseSchemaText(in.CreateTableSQL); err != nil {
 			return fmt.Errorf("parse the baseline's embedded CREATE TABLE for %s.%s: %w", in.Schema, in.Table, err)
 		}
-		if err := checkSchemaMatchesBaseline(cols, colNames, in.Schema, in.Table); err != nil {
+		// The file is compared with the statement it was written under: the
+		// new one less the columns this merge adds (#3520).
+		fileCols := cols
+		if in.Added != nil {
+			fileCols = nil
+			for _, c := range cols {
+				if !in.Added.has(c.Name) {
+					fileCols = append(fileCols, c)
+				}
+			}
+		}
+		if err := checkSchemaMatchesBaseline(fileCols, colNames, in.Schema, in.Table); err != nil {
 			return err
 		}
 	}
@@ -294,7 +305,9 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		},
 		DuckDBTuning: in.DuckDBTuning,
 	}, func(rowMap map[string]any) error {
-		return w.WriteRow(rowMap, in.Schema, in.Table)
+		// A row without an added column existed at its ADD, or is the
+		// image of a change before it (#3520).
+		return w.WriteRow(in.Added.fill(rowMap), in.Schema, in.Table)
 	})
 	if err != nil {
 		return err

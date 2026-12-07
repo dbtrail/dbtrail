@@ -56,8 +56,11 @@ takes it with **Read database now**, and the command line with
 changes made from now on (row history and undo): a row nobody has touched
 since is not in it.
 
-DBTrail reads the source in full again later too: when a column is added,
-dropped, renamed, retyped or given another character set, on a `TRUNCATE`, `DROP` or `RENAME` of a table,
+DBTrail reads the source in full again later too: when a column is dropped,
+renamed, retyped or given another character set, when a column is added that
+the update cannot fill in from the statement
+([which ones it can](ddl-tracking.md#updating-a-copy-past-an-added-column)),
+on a `TRUNCATE`, `DROP` or `RENAME` of a table,
 and when a new table appears. So the account needs these privileges for as
 long as it is in use, not just on the first day.
 
