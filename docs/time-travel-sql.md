@@ -812,7 +812,9 @@ The decision, in order, for every statement:
    decimals, half away from zero, when the `AVG` is the whole first argument
    of the `ROUND` (parentheses around it are fine) and `r` is a whole number
    written from -18 to 30, or absent. The column is a `DECIMAL` with `r`
-   decimals, or the `AVG`'s own when `r` is larger, as on MySQL.
+   decimals, or the `AVG`'s own when `r` is larger, as on MySQL. MariaDB
+   10.11 answers a larger `r` with `r` decimals (`ROUND(AVG(x), 8)` is
+   `1.00499975` there, `1.005000` on MySQL and on the copy).
 
    A connection the copy answers alone (a server with no forwarding account,
    `<server>@copy`, a statement with the copy hint) writes `AVG` and

@@ -177,28 +177,38 @@ ORDER BY month, country`
 		// differ from MySQL's, and why: it is logged beside MySQL's, and must
 		// not be an error.
 		aloneDiffers string
+		// mariaDBDiffers, mysql9Differs: on that source, every answer is
+		// known to differ from the source's, and why. Each is logged beside
+		// the source's, and must not be an error.
+		mariaDBDiffers, mysql9Differs string
 	}{
 		{stmt: issue, why: "the issue's statement"},
 		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount), 2) AS revenue, ROUND(AVG(amount), 2) AS avg_order FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "ROUND(AVG, 2)"},
 		{stmt: "SELECT MIN(side), country, AVG(amount), ROUND(AVG(amount)), ROUND(AVG(amount), 0), ROUND(AVG(amount), 1) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "no decimals, 0 and 1"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 4), ROUND(AVG(amount), 5), ROUND(AVG(amount), 6), ROUND(AVG(amount), 8), ROUND(AVG(amount), 30) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "as many decimals as the AVG has, and more"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 4), ROUND(AVG(amount), 5), ROUND(AVG(amount), 6) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "up to as many decimals as the AVG has"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 8), ROUND(AVG(amount), 30) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "more decimals than the AVG has",
+			mariaDBDiffers: "MariaDB widens the scale to the ROUND's digits (1.00499975), MySQL and the copy keep the AVG's (1.005000)"},
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), -1), ROUND(AVG(amount), -2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "fewer than none"},
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(DISTINCT amount), 2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "DISTINCT"},
 		{stmt: "SELECT MIN(side), country, ROUND((AVG(amount)), 2) AS a FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "in parentheses"},
 		{stmt: "SELECT MIN(side), country, TRUNCATE(AVG(amount), 2), TRUNCATE(AVG(amount), 0) FROM orders GROUP BY country ORDER BY country", why: "TRUNCATE", copyFails: true},
 		{stmt: "SELECT MIN(side), country, ROUND(SUM(amount) / COUNT(*), 2), ROUND(SUM(amount) / COUNT(amount), 2) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "a SUM over a COUNT",
-			aloneDiffers: "the copy alone divides as its own /, a DOUBLE"},
+			aloneDiffers:  "the copy alone divides as its own /, a DOUBLE",
+			mysql9Differs: "MySQL 9.7 rounds this quotient to 1.01 where 8.0 and 8.4 round it to 1.00; the copy's division (#3384) follows 8.0 and 8.4"},
 		{stmt: "SELECT MIN(side), country, ROUND(AVG(qty), 2), ROUND(AVG(qty)) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "whole numbers"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(price), 2) FROM orders GROUP BY country ORDER BY country", why: "a DOUBLE: a DOUBLE on MySQL too"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(price), 2) FROM orders GROUP BY country ORDER BY country", why: "a DOUBLE: a DOUBLE on MySQL too",
+			mariaDBDiffers: "the same values; MariaDB declares 2 decimals for the DOUBLE, the copy 31"},
 		{stmt: "SELECT MIN(side), ROUND(AVG(amount), 2) FROM orders WHERE country = 'NU'", routed: "copy", why: "NULLs only"},
 		{stmt: "SELECT MIN(side), ROUND(AVG(amount), 2) FROM orders WHERE id < 0", why: "no row"},
-		{stmt: "SELECT MIN(side), country, AVG(d5), ROUND(AVG(d5), 4), ROUND(AVG(d5), 8), ROUND(AVG(d5), 9), ROUND(AVG(d5), 10), ROUND(AVG(d5)) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "5 decimals: the quotient cut at 9"},
+		{stmt: "SELECT MIN(side), country, AVG(d5), ROUND(AVG(d5), 4), ROUND(AVG(d5), 8), ROUND(AVG(d5), 9), ROUND(AVG(d5)) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "5 decimals: the quotient cut at 9"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(d5), 10) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "5 decimals, rounded past the AVG's 9",
+			mariaDBDiffers: "MariaDB widens the scale to the ROUND's digits, MySQL and the copy keep the AVG's"},
 		{stmt: "SELECT MIN(side), country, AVG(d14), ROUND(AVG(d14), 14), ROUND(AVG(d14), 17), ROUND(AVG(d14), 18), ROUND(AVG(d14), -1) FROM orders GROUP BY country ORDER BY country", routed: "copy", why: "14 decimals: the quotient cut at 18"},
 		{stmt: "SELECT id, country, AVG(amount) OVER (PARTITION BY country) AS w FROM orders WHERE id < 10 ORDER BY id", why: "a window",
 			aloneDiffers: "the copy alone averages a window as its own avg, a DOUBLE"},
 
 		{stmt: strings.Replace(issue, "WHERE status", "WHERE id > ? AND status", 1), args: []any{0}, why: "prepared, the issue's statement"},
-		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 2), ROUND(AVG(amount)), ROUND(AVG(amount), 8) FROM orders WHERE id > ? GROUP BY country ORDER BY country", args: []any{0}, why: "prepared"},
+		{stmt: "SELECT MIN(side), country, ROUND(AVG(amount), 2), ROUND(AVG(amount)), ROUND(AVG(amount), 6) FROM orders WHERE id > ? GROUP BY country ORDER BY country", args: []any{0}, why: "prepared"},
 	}
 	asText := func(dsn string) string { return strings.Replace(dsn, "parseTime=true", "parseTime=false", 1) }
 	open := func(dsn string) *sql.DB {
@@ -224,7 +234,16 @@ ORDER BY month, country`
 		{"the copy hint", routed, true},
 	}
 	same := func(got string) string { return strings.ReplaceAll(got, "(copy,", "(live,") }
+	mariaDB := strings.Contains(strings.ToLower(version), "mariadb")
+	major, _ := strconv.Atoi(strings.SplitN(version, ".", 2)[0])
 	for _, c := range cases {
+		known := ""
+		switch {
+		case mariaDB && c.mariaDBDiffers != "":
+			known = c.mariaDBDiffers
+		case !mariaDB && major >= 9 && c.mysql9Differs != "":
+			known = c.mysql9Differs
+		}
 		want := scaledAnswer(live, c.stmt, c.args...)
 		t.Logf("live   %-60.1500s %s", want, c.stmt)
 		if strings.HasPrefix(want, "ERROR ") {
@@ -237,6 +256,8 @@ ORDER BY month, country`
 		t.Logf("routed %-60.1500s (%s)", got, added)
 		if strings.HasPrefix(got, "ERROR ") || (c.routed != "" && !strings.Contains(got, "("+c.routed+",")) {
 			t.Errorf("routed %q (%s): got %s (%s), want it answered by %s", c.stmt, c.why, got, added, c.routed)
+		} else if known != "" {
+			t.Logf("routed %q (%s): %s; the same as the source's: %v", c.stmt, c.why, known, same(got) == want)
 		} else if same(got) != want {
 			t.Errorf("routed %q (%s):\n  got  %s\n  want %s, the source's own answer", c.stmt, c.why, got, want)
 		}
@@ -248,12 +269,16 @@ ORDER BY month, country`
 			}
 			got := scaledAnswer(a.db, stmt, c.args...)
 			t.Logf("%-22s %-60.1500s", a.name, got)
+			why := c.aloneDiffers
+			if known != "" {
+				why = known
+			}
 			switch {
-			case c.aloneDiffers != "":
+			case why != "":
 				if strings.HasPrefix(got, "ERROR ") {
 					t.Errorf("%s %q (%s): got %s, want an answer", a.name, stmt, c.why, got)
 				} else {
-					t.Logf("%s %q (%s): %s; the same as MySQL's: %v", a.name, stmt, c.why, c.aloneDiffers, same(got) == want)
+					t.Logf("%s %q (%s): %s; the same as the source's: %v", a.name, stmt, c.why, why, same(got) == want)
 				}
 			case c.copyFails:
 				if !strings.HasPrefix(got, "ERROR ") {
