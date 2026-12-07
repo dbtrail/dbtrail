@@ -26,6 +26,10 @@ const (
 	// read waits for capture to pass the read (postponeAfterFullRead, #3577).
 	// It did not stop the run.
 	RefreshVerdictNotCovered = "not-covered"
+	// RefreshVerdictLeftOut: a table with a column of a type a server extension
+	// defines (#3467), left out of the published snapshot as capture leaves
+	// it out. It did not stop the run.
+	RefreshVerdictLeftOut = "left-out"
 )
 
 // RefreshOutcome is one table's verdict in a refresh run.
@@ -67,6 +71,7 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 	// rewrite each cycle.
 	unchanged := make(map[string]bool, len(reports))
 	notCovered := make(map[string]string, len(reports))
+	leftOut := make(map[string]string, len(reports))
 	// With --table-deltas (#1638) "refreshed" alone would say the opposite of
 	// what happened for most tables: the file was NOT rewritten. The verdict
 	// stays "refreshed" (the table is current), and the detail says how.
@@ -80,6 +85,9 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 		unchanged[k] = r.CarriedForward
 		if r.NotCovered != "" {
 			notCovered[k] = r.NotCovered
+		}
+		if r.LeftOut != "" {
+			leftOut[k] = r.LeftOut
 		}
 		switch {
 		case r.PGChainFault != "":
@@ -123,6 +131,8 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 			out = append(out, RefreshOutcome{t, RefreshVerdictRefusedDDL, err.Error()})
 		case bad:
 			out = append(out, RefreshOutcome{t, RefreshVerdictRefused, err.Error()})
+		case done[t] && leftOut[t] != "":
+			out = append(out, RefreshOutcome{t, RefreshVerdictLeftOut, "left out of the snapshot: " + leftOut[t]})
 		case done[t] && notCovered[t] != "":
 			out = append(out, RefreshOutcome{t, RefreshVerdictNotCovered, "published as the last update left it, not brought up to date: " + notCovered[t]})
 		case done[t] && unchanged[t]:

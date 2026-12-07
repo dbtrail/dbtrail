@@ -199,6 +199,11 @@ func (h *Handler) resolveFlashbackRow(ctx context.Context, q TimeTravelQuery, my
 	} else {
 		opts.PKValuesIn = []string{encoded}
 	}
+	// A table the newest snapshot leaves out for a column of an extension
+	// type (#3467): its rows stop at the ALTER that added the column.
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "the row is not read"); err != nil {
+		return nil, nil, err
+	}
 	engine := query.New(h.indexDB)
 	rows, _, err := reconstruct.FetchEventsAtomic(ctx, h.indexDB, engine, query.FetchMergedOptions{
 		Opts:           opts,
@@ -209,6 +214,10 @@ func (h *Handler) resolveFlashbackRow(ctx context.Context, q TimeTravelQuery, my
 	}, q.AsOf)
 	if err != nil {
 		return nil, nil, classifyFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the row is not read"); err != nil {
+		return nil, nil, err
 	}
 
 	// ENUM/SET ordinals → labels (#472/#475) BEFORE the fold: ApplyAt replaces
@@ -454,6 +463,11 @@ func (h *Handler) resolveSnapshotRow(ctx context.Context, q TimeTravelQuery, mys
 	} else {
 		opts.PKValuesIn = []string{encoded}
 	}
+	// A table the newest snapshot leaves out for a column of an extension
+	// type (#3467): its rows stop at the ALTER that added the column.
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "the row is not read"); err != nil {
+		return nil, nil, err
+	}
 	engine := query.New(h.indexDB)
 	rows, _, err := reconstruct.FetchEventsAtomic(ctx, h.indexDB, engine, query.FetchMergedOptions{
 		Opts:           opts,
@@ -464,6 +478,10 @@ func (h *Handler) resolveSnapshotRow(ctx context.Context, q TimeTravelQuery, mys
 	}, q.AsOf)
 	if err != nil {
 		return nil, nil, classifyFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the row is not read"); err != nil {
+		return nil, nil, err
 	}
 
 	h.mapEventImages(q.Schema, q.Table, rows)
@@ -547,6 +565,11 @@ func (h *Handler) PKColumnCheck(q TimeTravelQuery) (msg string, reject bool) {
 		), true
 	}
 	tm, err := r.Resolve(q.Schema, q.Table)
+	if reason, left := r.ExclusionReason(q.Schema, q.Table); err != nil && left && metadata.IsExtensionTypeReason(reason) {
+		// The table IS in a snapshot; it is left out for a column of an
+		// extension type (#3467), and that is what the client is told.
+		return metadata.ExtensionTypeRefusalError(q.Schema, q.Table, reason, "the row is not read").Error(), true
+	}
 	if err != nil {
 		h.logger.Warn("shim: table not in any snapshot; rejecting column-qualified WHERE",
 			"err", err, "schema", q.Schema, "table", q.Table, "pk_column", q.PKColumn)

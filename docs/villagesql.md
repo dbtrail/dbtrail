@@ -5,14 +5,23 @@ framework. DBTrail records a VillageSQL server as a MySQL server: the same
 binary log, GTIDs, checks, first copy, MySQL port, undo and point-in-time
 reads.
 
-**Supported: tables whose columns use only MySQL's own types.** A column whose
-type an extension defines (`UUID` from `vsql_uuid`, `INET`, `COMPLEX` and
-others) is not supported yet. Its value reaches DBTrail as raw bytes, which
-DBTrail does not record correctly, with no warning: the history, the copy and
-the undo SQL get a wrong value. When such a column is part of a table's
-primary key, capture of the whole server stops, and its copy is no longer
-updated. Keep such tables out of the databases DBTrail records until
-[#3467](https://github.com/dbtrail/dbtrail/issues/3467) is done.
+**Supported: tables whose columns use only MySQL's own types.** A table with a
+column whose type an extension defines (`UUID` from `vsql_uuid`, `INET`,
+`COMPLEX` and others) is left out: its changes are not recorded, it is not in
+the copy, and undo and point-in-time reads refuse it. Every other table of the
+server is recorded as usual. Such a value reaches DBTrail as raw bytes it
+cannot turn back into the value, so DBTrail leaves the table out rather than
+keep a wrong one. `server add` and `doctor` name each such table with every
+such column and its type (the check "No column of an extension type"); the
+web interface and the capture log name the table and its first such column.
+
+An `ALTER TABLE` that adds such a column leaves the table out from then on:
+the next update of the copy publishes every other table without it. One that
+drops it brings the table back to capture from its next change, and the copy
+counts it as a new table, read at the next full read the schedule allows
+(`dbtrail snapshot run <name>` reads it now). Changes an earlier version of
+DBTrail stored while the table had such a column are refused by undo and
+point-in-time reads.
 
 VillageSQL calls itself alpha.
 
@@ -72,5 +81,5 @@ interface first reaches the address (before any login, both 8.4 bases look
 the same), and "VillageSQL 0.0.8 on Percona Server 8.4.11" in the source
 connection check that `server add`, `doctor` and the web interface run, read
 from `@@villagesql_server_version`. `server add` says it is VillageSQL, and
-that columns of extension-defined types are not supported yet, before its
-checks.
+that tables with a column of an extension-defined type are left out, before
+its checks.

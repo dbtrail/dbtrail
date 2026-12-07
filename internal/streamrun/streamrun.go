@@ -3642,16 +3642,10 @@ func oneRun(ctx context.Context, cfg Config) error {
 			}
 			return fmt.Errorf("auto-snapshot after DDL on %s.%s: %w", ev.Schema, ev.Table, snapErr)
 		}
-		if len(stats.ExcludedTables) > 0 {
-			// #1051: prominent, so the operator learns these tables are
-			// invisible to bintrail from the log rather than from a failed
-			// recovery attempt.
-			slog.Warn("auto-snapshot EXCLUDED tables that are not InnoDB or lack an explicit primary key — "+
-				"their row events are not captured and they are absent from this snapshot; "+
-				"add a primary key (and use InnoDB) to capture them",
-				"excluded_tables", strings.Join(stats.ExcludedTables, ", "),
-				"snapshot_id", stats.SnapshotID)
-		}
+		// #1051: prominent, so the operator learns these tables are invisible
+		// to bintrail from the log rather than from a failed recovery attempt.
+		// Each table with its reason (#3467).
+		metadata.WarnDDLExclusions(stats)
 
 		snapID := &stats.SnapshotID
 		newResolver, resolverErr := metadata.NewResolver(indexDB, stats.SnapshotID)

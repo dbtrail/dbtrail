@@ -235,6 +235,38 @@ func DialectForIndex(db *sql.DB) Dialect {
 	return DialectForFlavor(query.SourceFlavor(db))
 }
 
+// checkExtensionTypes refuses rows of a table with a column of a type a
+// server extension defines (#3467). It reads the resolvers the rendering
+// below reads anyway, so it adds no query: the newest snapshot's, and the one
+// each row was captured under (resolverForRow). Both leave such a table out
+// with the extension-type reason, a snapshot written before #3467 included
+// (metadata.NewResolver), so a row an earlier build stored is caught even
+// after the column was dropped. With no resolver there is nothing to read,
+// as for every other per-table rule here.
+func (g *Generator) checkExtensionTypes(rows []query.ResultRow) error {
+	if g.dialect == PostgresDialect {
+		return nil
+	}
+	refusal := func(r *metadata.Resolver, schema, table string) error {
+		if r == nil {
+			return nil
+		}
+		if reason, ok := r.ExclusionReason(schema, table); ok && metadata.IsExtensionTypeReason(reason) {
+			return metadata.ExtensionTypeRefusalError(schema, table, reason, "no reversal SQL is generated for it")
+		}
+		return nil
+	}
+	for _, row := range rows {
+		if err := refusal(g.resolver, row.SchemaName, row.TableName); err != nil {
+			return err
+		}
+		if err := refusal(g.resolverForRow(row), row.SchemaName, row.TableName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // resolverForRow returns the resolver matching the row's schema version.
 // It loads resolvers lazily and caches them. Falls back to the default
 // resolver for SchemaVersion=0 (pre-migration data) or on load failure.
@@ -357,6 +389,12 @@ func (g *Generator) generate(rows []query.ResultRow, w *countingWriter) (int, []
 	// and the script-budget refusal (#654). Both images are scanned because
 	// both are consumed (SET from row_before, WHERE from row_after).
 	if err := CheckRowsUndoable(rows); err != nil {
+		return 0, nil, err
+	}
+	// Up front for the same reason (#3467): a table with a column of a type
+	// a server extension defines has no value DBTrail can write back, and an
+	// event a build before #3467 stored for it holds broken bytes as text.
+	if err := g.checkExtensionTypes(rows); err != nil {
 		return 0, nil, err
 	}
 

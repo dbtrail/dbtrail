@@ -431,6 +431,14 @@ func MakeReconstructTool(cfg Config) func(context.Context, *mcp.CallToolRequest,
 		if err != nil {
 			return ErrorResult(reconstructFetchError(err)), nil, nil
 		}
+		// Rows a build before #3467 stored for a column of an extension type.
+		if err := reconstruct.CheckExtensionTypeRows(ctx, t.DB, args.Schema, args.Table, rows, "the row is not reconstructed"); err != nil {
+			return ErrorResult(err), nil, nil
+		}
+		// A table capture leaves out now: its rows stop at the ALTER.
+		if err := reconstruct.CheckLeftOutNow(ctx, t.DB, args.Schema, args.Table, "the row is not reconstructed"); err != nil {
+			return ErrorResult(err), nil, nil
+		}
 		if len(rows) > MaxReconstructEvents {
 			return ErrorResult(fmt.Errorf(
 				"too many events (>%d) for this row between the baseline and the target time to reconstruct safely; "+

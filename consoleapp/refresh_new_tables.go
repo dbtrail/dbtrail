@@ -15,6 +15,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/pgbaseline"
 	"github.com/dbtrail/dbtrail/internal/reconstruct"
 )
@@ -164,6 +165,9 @@ func (s *baselineSupervisor) checkNewTables(req refreshRequest, snapshot []strin
 			fmt.Sprintf("could not ask the source which tables it has: %v", err), req.SourceDSN)}
 	}
 	all := withoutKnownLeftOut(tablesLeftOut(snapshot, source, foldCase), snapshot, s.knownLeftOut(req.ServerID), foldCase)
+	if !req.SourcePostgres {
+		all = withoutExtensionTyped(ctx, req.IndexDSN, all, foldCase)
+	}
 	kept, omitted := console.NewTablesOf(all)
 	return newTablesCheck{all: all, tables: kept, omitted: omitted, pgShapes: pgShapes}
 }
@@ -559,4 +563,55 @@ func (b *backupScheduler) newTablesHeld(serverID string, now time.Time) (next ti
 	sort.Slice(inWindow, func(i, j int) bool { return inWindow[i].Before(inWindow[j]) })
 	// The oldest start that must leave the window for one more to fit.
 	return inWindow[len(inWindow)-newTablesMaxAttempts].Add(newTablesWindow), true
+}
+
+// extensionTypedTables is metadata.ExtensionTypeExcludedTables over the
+// index at dsn, behind a variable so unit tests need no index.
+var extensionTypedTables = func(ctx context.Context, dsn string) (map[string]string, error) {
+	db, err := config.Connect(dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return metadata.ExtensionTypeExcludedTables(ctx, db)
+}
+
+// withoutExtensionTyped drops from the new tables those capture leaves out
+// for a column of a type a server extension defines (#3467): the copy leaves
+// them out too, on purpose, so they are not new, and counting them would ask
+// for a full read at every update that leaves them out again. Read from the
+// index's newest snapshot, not from the last full read, so a table whose
+// column was dropped since counts as new again and the copy takes it back.
+// The index not answering keeps the list as it is: at worst a full read that
+// leaves the table out again.
+func withoutExtensionTyped(ctx context.Context, indexDSN string, newTables []string, foldCase bool) []string {
+	if len(newTables) == 0 || indexDSN == "" {
+		return newTables
+	}
+	left, err := extensionTypedTables(ctx, indexDSN)
+	if err != nil {
+		slog.Warn("snapshot update: could not read which tables capture leaves out for a column of an extension type; they may be named as new tables",
+			"error", console.ScrubReason(err.Error(), indexDSN))
+		return newTables
+	}
+	if len(left) == 0 {
+		return newTables
+	}
+	key := func(s string) string {
+		if foldCase {
+			return strings.ToLower(s)
+		}
+		return s
+	}
+	skip := make(map[string]bool, len(left))
+	for k := range left {
+		skip[key(k)] = true
+	}
+	out := newTables[:0:0]
+	for _, t := range newTables {
+		if !skip[key(t)] {
+			out = append(out, t)
+		}
+	}
+	return out
 }

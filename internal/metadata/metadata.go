@@ -246,6 +246,9 @@ func NewResolver(db *sql.DB, snapshotID int) (*Resolver, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A snapshot written before #3467 still holds tables with a column of an
+	// extension type: they are left out here as a new snapshot leaves them out.
+	r.excludeExtensionTypedTables()
 
 	// Pre-#212 snapshots have no column_type, so coerceUnsigned cannot tell which
 	// integer columns are UNSIGNED and silently indexes them as-is. Warn once (not
@@ -460,6 +463,27 @@ func NewLatestPerTableResolver(db *sql.DB) (*Resolver, error) {
 	if len(r.tables) == 0 {
 		return nil, ErrNoSnapshots
 	}
+	// The union can hold a table's shape from a snapshot written before
+	// #3467, with a column of an extension type: left out, as NewResolver
+	// leaves it out.
+	r.excludeExtensionTypedTables()
+	// And a table the NEWEST snapshot leaves out for such a column (#3467):
+	// the union still holds its shape from an older snapshot, from before an
+	// ALTER TABLE added the column, and nothing after that ALTER is captured.
+	// Resolved, it would answer any later moment with the state before it.
+	// Best effort, like NewResolver's exclusions, and loud when it fails.
+	if left, exErr := ExtensionTypeExcludedTables(context.Background(), db); exErr != nil {
+		slog.Warn("could not read which tables the newest schema snapshot leaves out for a column of an extension type; such a table may be answered as it was before that column was added",
+			"error", exErr)
+	} else {
+		for key, reason := range left {
+			delete(r.tables, key)
+			if r.excluded == nil {
+				r.excluded = make(map[string]string)
+			}
+			r.excluded[key] = reason
+		}
+	}
 
 	// Same pre-#212 stale-snapshot warning as NewResolver (see the rationale
 	// there, including the PG all-empty-data_type suppression from #533), but
@@ -563,6 +587,12 @@ func (r *Resolver) Resolve(schema, table string) (*TableMeta, error) {
 		// here would send the operator down a remediation that can never
 		// converge (#1199). Tell the truth: the table itself must change.
 		if reason, excludedByValidation := r.excluded[key]; excludedByValidation {
+			if IsExtensionTypeReason(reason) {
+				// No statement makes such a column capturable, so the
+				// primary-key advice below would be wrong (#3467).
+				return nil, fmt.Errorf("table %s.%s is excluded from snapshot %d (%s): DBTrail does not capture a table with a column of a type a server extension defines, and re-snapshotting excludes it again; every other table is captured as usual",
+					schema, table, r.snapshotID, reason)
+			}
 			return nil, fmt.Errorf("table %s.%s is excluded from snapshot %d (%s) — the table is not capturable as-is and re-snapshotting excludes it again; to capture it, add an explicit primary key and use InnoDB, then re-run `bintrail snapshot`; otherwise leave it out of --schemas/--tables",
 				schema, table, r.snapshotID, reason)
 		}
@@ -1367,7 +1397,7 @@ func TablesTheSnapshotRefuses(sourceDB *sql.DB, schemas []string) (noPK, nonInno
 		// caller decides what to say; it must not be the reassuring answer.
 		return nil, nil, ErrNoColumnsVisible
 	}
-	nonInnoDB, noPK, _, _, err = invalidTables(sourceDB, schemas, columns)
+	nonInnoDB, noPK, _, _, _, err = invalidTables(sourceDB, schemas, columns)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1379,17 +1409,29 @@ func TablesTheSnapshotRefuses(sourceDB *sql.DB, schemas []string) (noPK, nonInno
 // table that is both not on InnoDB and without a key. The snapshot and
 // RefusedTables both use it, so the setup check and the Overview card read
 // the same reason for the same table and build the same fix from it.
-func refusalReasons(nonInnoDB, noPK []string) map[string]string {
-	reasonByKey := make(map[string]string, len(nonInnoDB)+len(noPK))
+func refusalReasons(nonInnoDB, noPK []string, ext map[string][]ExtensionColumn) map[string]string {
+	reasonByKey := make(map[string]string, len(nonInnoDB)+len(noPK)+len(ext))
+	add := func(key, reason string) {
+		if r, ok := reasonByKey[key]; ok {
+			reasonByKey[key] = r + ExclusionReasonSeparator + reason
+		} else {
+			reasonByKey[key] = reason
+		}
+	}
 	for _, key := range nonInnoDB {
-		reasonByKey[key] = ExclusionReasonNotInnoDB
+		add(key, ExclusionReasonNotInnoDB)
 	}
 	for _, key := range noPK {
-		if r, ok := reasonByKey[key]; ok {
-			reasonByKey[key] = r + ExclusionReasonSeparator + ExclusionReasonNoPrimaryKey
-		} else {
-			reasonByKey[key] = ExclusionReasonNoPrimaryKey
-		}
+		add(key, ExclusionReasonNoPrimaryKey)
+	}
+	// Last, so the reasons a statement can fix read first (#3467).
+	extKeys := make([]string, 0, len(ext))
+	for key := range ext {
+		extKeys = append(extKeys, key)
+	}
+	slices.Sort(extKeys)
+	for _, key := range extKeys {
+		add(key, ExtensionTypeReason(ext[key]))
 	}
 	return reasonByKey
 }
@@ -1407,6 +1449,10 @@ type RefusedTable struct {
 	// NotInnoDB and NoPrimaryKey are the two parts of Reason, as flags, so a
 	// reader never has to parse the recorded text to know which applies.
 	NotInnoDB, NoPrimaryKey bool
+	// ExtensionColumns are the table's columns of a type a server extension
+	// defines (#3467), all of them, in column order; the third part of
+	// Reason, which names only the first.
+	ExtensionColumns []ExtensionColumn
 }
 
 // RefusedTables is TablesTheSnapshotRefuses with each table described in
@@ -1439,7 +1485,7 @@ func SnapshotTables(sourceDB *sql.DB, schemas []string) (SnapshotScope, error) {
 	if len(columns) == 0 {
 		return SnapshotScope{}, ErrNoColumnsVisible
 	}
-	nonInnoDB, noPK, _, baseTableCount, err := invalidTables(sourceDB, schemas, columns)
+	nonInnoDB, noPK, _, baseTableCount, ext, err := invalidTables(sourceDB, schemas, columns)
 	if err != nil {
 		return SnapshotScope{}, err
 	}
@@ -1457,7 +1503,7 @@ func SnapshotTables(sourceDB *sql.DB, schemas []string) (SnapshotScope, error) {
 		}
 		n.cols = append(n.cols, c.columnName)
 	}
-	reasons := refusalReasons(nonInnoDB, noPK)
+	reasons := refusalReasons(nonInnoDB, noPK, ext)
 	needsKey := make(map[string]bool, len(noPK))
 	for _, key := range noPK {
 		needsKey[key] = true
@@ -1478,7 +1524,7 @@ func SnapshotTables(sourceDB *sql.DB, schemas []string) (SnapshotScope, error) {
 			continue
 		}
 		rt := RefusedTable{Schema: n.schema, Table: n.table, Reason: reasons[key],
-			NotInnoDB: wrongEngine[key], NoPrimaryKey: needsKey[key]}
+			NotInnoDB: wrongEngine[key], NoPrimaryKey: needsKey[key], ExtensionColumns: ext[key]}
 		if needsKey[key] {
 			rt.PKColumn = SuggestPKColumn(n.cols)
 		}
@@ -1610,7 +1656,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 	}
 
 	// ── 1b. Validate: all tables must be InnoDB with explicit PKs ────────────
-	nonInnoDB, noPK, versionedTables, baseTableCount, err := invalidTables(sourceDB, schemas, columns)
+	nonInnoDB, noPK, versionedTables, baseTableCount, extCols, err := invalidTables(sourceDB, schemas, columns)
 	if err != nil {
 		return SnapshotStats{}, err
 	}
@@ -1618,14 +1664,14 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 		excludedTables []string
 		exclusions     []snapshotExclusion
 	)
-	if len(nonInnoDB) > 0 || len(noPK) > 0 {
+	if len(nonInnoDB) > 0 || len(noPK) > 0 || len(extCols) > 0 {
 		if mode == snapshotStrict {
-			return SnapshotStats{}, validationError(nonInnoDB, noPK)
+			return SnapshotStats{}, validationError(nonInnoDB, noPK, extCols)
 		}
 		// Degraded mode (#1051): drop the offending tables from the snapshot
 		// instead of failing it. A table can be both non-InnoDB and PK-less —
 		// one exclusion entry, combined reason.
-		reasonByKey := refusalReasons(nonInnoDB, noPK)
+		reasonByKey := refusalReasons(nonInnoDB, noPK, extCols)
 		// The excluded tables' COLUMN NAMES, gathered while they go past:
 		// this is the only moment anything sees them. They are not written to
 		// the snapshot, so no later reader of the index can tell which names
@@ -1668,7 +1714,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 			// Nothing capturable remains — an empty snapshot would silently
 			// blind the resolver to every table, so this stays a hard error.
 			// For capture, views left over do not count (TakeCaptureSnapshot).
-			return SnapshotStats{}, nothingToCaptureError(nonInnoDB, noPK)
+			return SnapshotStats{}, nothingToCaptureError(nonInnoDB, noPK, extCols)
 		}
 		sort.Slice(exclusions, func(i, j int) bool {
 			return exclusions[i].schema+"."+exclusions[i].table < exclusions[j].schema+"."+exclusions[j].table
@@ -1860,20 +1906,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 		// not be migrated (#1802): the exclusion itself must still land, since
 		// it is what every consumer reads to tell a permanent skip from a
 		// stale snapshot.
-		if exclusionsHavePKColumn {
-			var pkColumn any
-			if e.pkColumn != "" {
-				pkColumn = e.pkColumn
-			}
-			_, err = tx.Exec(
-				"INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason, pk_column) VALUES (?, ?, ?, ?, ?)",
-				nextID, e.schema, e.table, e.reason, pkColumn)
-		} else {
-			_, err = tx.Exec(
-				"INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (?, ?, ?, ?)",
-				nextID, e.schema, e.table, e.reason)
-		}
-		if err != nil {
+		if err = insertSnapshotExclusion(tx, nextID, e, exclusionsHavePKColumn); err != nil {
 			var me *mysql.MySQLError
 			if errors.As(err, &me) && me.Number == 1062 {
 				return SnapshotStats{}, fmt.Errorf("failed to insert snapshot exclusion %s.%s: snapshot_exclusions still compares names without case or accents and could not be converted (#1815; see the earlier warning): %w", e.schema, e.table, err)
@@ -1977,7 +2010,7 @@ func queryFKConstraints(sourceDB *sql.DB, schemas []string) ([]fkRow, error) {
 // fourth counts the base tables in scope, views not included, so a caller
 // can tell whether any table is left to capture once the violations are out
 // (#3369).
-func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (nonInnoDBTables, noPKTables []string, versioned []tableRef, baseTableCount int, err error) {
+func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (nonInnoDBTables, noPKTables []string, versioned []tableRef, baseTableCount int, ext map[string][]ExtensionColumn, err error) {
 	var (
 		tabQuery string
 		tabArgs  []any
@@ -2013,7 +2046,7 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 
 	tabRows, err := sourceDB.Query(tabQuery, tabArgs...)
 	if err != nil {
-		return nil, nil, nil, 0, fmt.Errorf("failed to query information_schema.TABLES: %w", err)
+		return nil, nil, nil, 0, nil, fmt.Errorf("failed to query information_schema.TABLES: %w", err)
 	}
 	defer tabRows.Close()
 
@@ -2024,7 +2057,7 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 		var schemaName, tableName, tableType string
 		var engine sql.NullString
 		if err := tabRows.Scan(&schemaName, &tableName, &engine, &tableType); err != nil {
-			return nil, nil, nil, 0, fmt.Errorf("failed to scan table row: %w", err)
+			return nil, nil, nil, 0, nil, fmt.Errorf("failed to scan table row: %w", err)
 		}
 		key := schemaName + "." + tableName
 		baseTables[key] = struct{}{}
@@ -2036,7 +2069,7 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 		}
 	}
 	if err := tabRows.Err(); err != nil {
-		return nil, nil, nil, 0, fmt.Errorf("failed to iterate tables: %w", err)
+		return nil, nil, nil, 0, nil, fmt.Errorf("failed to iterate tables: %w", err)
 	}
 
 	// Build the set of tables that have at least one PK column.
@@ -2057,18 +2090,31 @@ func invalidTables(sourceDB *sql.DB, schemas []string, columns []columnRow) (non
 
 	sort.Strings(nonInnoDB)
 	sort.Strings(noPK)
-	return nonInnoDB, noPK, versioned, len(baseTables), nil
+	// Columns of an extension type (#3467), on base tables only: a view over
+	// such a table reports the same DATA_TYPE and is never captured anyway.
+	for key, cols := range extensionColumnsByTable(columns) {
+		if _, base := baseTables[key]; base {
+			if ext == nil {
+				ext = make(map[string][]ExtensionColumn)
+			}
+			ext[key] = cols
+		}
+	}
+	return nonInnoDB, noPK, versioned, len(baseTables), ext, nil
 }
 
 // validationError renders invalidTables' findings as the strict-mode snapshot
 // error. Only called when at least one list is non-empty.
-func validationError(nonInnoDB, noPK []string) error {
+func validationError(nonInnoDB, noPK []string, ext map[string][]ExtensionColumn) error {
 	var msgs []string
 	if len(nonInnoDB) > 0 {
 		msgs = append(msgs, fmt.Sprintf("tables not using InnoDB: %s", strings.Join(nonInnoDB, ", ")))
 	}
 	if len(noPK) > 0 {
 		msgs = append(msgs, fmt.Sprintf("tables without a primary key: %s", strings.Join(noPK, ", ")))
+	}
+	if line := extensionTablesLine(ext); line != "" {
+		msgs = append(msgs, line)
 	}
 	return fmt.Errorf(
 		"snapshot validation failed — bintrail requires all tables to use InnoDB with an explicit primary key\n%s",
@@ -2079,7 +2125,7 @@ func validationError(nonInnoDB, noPK []string) error {
 // nothingToCaptureError is the refusal when a snapshot that leaves tables
 // out has no table left: there is nothing to capture, and an empty snapshot
 // would start a capture that captures nothing.
-func nothingToCaptureError(nonInnoDB, noPK []string) error {
+func nothingToCaptureError(nonInnoDB, noPK []string, ext map[string][]ExtensionColumn) error {
 	var msgs []string
 	if len(nonInnoDB) > 0 {
 		msgs = append(msgs, fmt.Sprintf("tables not using InnoDB: %s", strings.Join(nonInnoDB, ", ")))
@@ -2087,11 +2133,19 @@ func nothingToCaptureError(nonInnoDB, noPK []string) error {
 	if len(noPK) > 0 {
 		msgs = append(msgs, fmt.Sprintf("tables without a primary key: %s", strings.Join(noPK, ", ")))
 	}
+	why := "bintrail captures InnoDB tables with a primary key, and every table in scope lacks one or the other"
+	fix := "Give at least one of them a primary key on InnoDB (`bintrail doctor` prints the statement for each), or capture schemas that hold such a table"
+	if line := extensionTablesLine(ext); line != "" {
+		msgs = append(msgs, line)
+		why = "bintrail captures InnoDB tables with a primary key and no column of a type a server extension defines, and no table in scope is one"
+	}
+	if len(nonInnoDB) == 0 && len(noPK) == 0 {
+		// Only columns of extension types: no statement makes these capturable.
+		fix = "Capture schemas that hold a table without such a column"
+	}
 	return fmt.Errorf(
 		"no table in scope can be captured, refusing to write an empty snapshot: "+
-			"bintrail captures InnoDB tables with a primary key, and every table in scope lacks one or the other\n%s\n"+
-			"Give at least one of them a primary key on InnoDB (`bintrail doctor` prints the statement for each), "+
-			"or capture schemas that hold such a table",
+			why+"\n%s\n"+fix,
 		strings.Join(msgs, "\n"),
 	)
 }
@@ -2487,9 +2541,10 @@ func CascadeParentRulesInIndex(indexDB *sql.DB, schema, table string) (onDelete,
 // captured, and how one gets in: a primary key on InnoDB, after which a
 // running capture reads the ALTER TABLE, takes a new snapshot by itself and
 // captures the table from its next change.
-const ExcludedTablesWarning = "schema snapshot LEFT OUT tables that have no primary key or are not InnoDB: " +
+const ExcludedTablesWarning = "schema snapshot LEFT OUT tables that have no primary key, are not InnoDB, or have a column of a type a server extension defines: " +
 	"their changes are NOT captured, every other table is. " +
-	"To capture one, give it a primary key (and use InnoDB): a running capture reads that ALTER TABLE, " +
+	"A table with a column of an extension type stays out until that column is gone; DBTrail does not read such values. " +
+	"To capture any other one, give it a primary key (and use InnoDB): a running capture reads that ALTER TABLE, " +
 	"takes a new schema snapshot by itself and captures the table from its next change " +
 	"(changes made before then are not kept). For `bintrail index` without --source-dsn, run `bintrail snapshot` again first. " +
 	"`bintrail doctor` and `bintrail status` print the statement for each table"

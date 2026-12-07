@@ -940,6 +940,9 @@ func foldEventWindow(ctx context.Context, fc foldConfig) (*foldResult, error) {
 	// that state per page would turn one schema_snapshots query into one per
 	// page. Its typed-ness accumulates across pages for the same reason.
 	dec := newEventDecoder(fc.DB, fc.Schema, fc.Table, fc.Resolver)
+	// Rows a build before #3467 stored for a column of an extension type hold
+	// broken bytes; refused here, per schema version, before any is folded.
+	ext := &extensionRowGuard{db: fc.DB, schema: fc.Schema, table: fc.Table}
 
 	walkStart := time.Now()
 	_, err := query.FetchMergedStream(ctx, fc.DB, fc.Engine, foldFetchOptions(fc), fc.BatchSize, func(page []query.ResultRow) error {
@@ -963,6 +966,12 @@ func foldEventWindow(ctx context.Context, fc foldConfig) (*foldResult, error) {
 			}
 		}
 
+		if !fc.PG {
+			if err := ext.check(ctx, page); err != nil {
+				foldErr = err
+				return err
+			}
+		}
 		if err := foldPage(page, fc.Schema, fc.Table, fc.PKCols, fc.SysVersioned, foldOptions{pg: fc.PG, byID: res.byID}, res); err != nil {
 			foldErr = err
 			return err

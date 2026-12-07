@@ -92,7 +92,14 @@ const VerdictLeftOut = "left-out"
 
 // LeftOut is one table a full read left out of its snapshot and why: the
 // converter's list, as this package takes it.
-type LeftOut struct{ Table, Reason, Schema, Name string }
+type LeftOut struct {
+	Table, Reason, Schema, Name string
+	// ExtensionType: left out for a column of a type a server extension
+	// defines (#3467). Such a table is not a key of LeftOutKeys: whether it
+	// is still left out is the index's newest snapshot to say, so that once
+	// the column is dropped the new-tables check counts it again.
+	ExtensionType bool
+}
 
 // LeftOutKeys is every left-out table the source can be matched against, as
 // "schema.table", or ".table" when the schema's real name is unknown; one whose
@@ -101,7 +108,7 @@ type LeftOut struct{ Table, Reason, Schema, Name string }
 func LeftOutKeys(left []LeftOut) []string {
 	var out []string
 	for _, l := range left {
-		if l.Name != "" {
+		if l.Name != "" && !l.ExtensionType {
 			out = append(out, l.Schema+"."+l.Name)
 		}
 	}

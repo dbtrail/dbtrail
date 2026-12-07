@@ -362,6 +362,7 @@ func Build(parent context.Context, sourceDSN, indexDSN, schemasCSV string, index
 	}
 	report.add(checkPrimaryKeys(sourceDB, schemas, snapshot))
 	report.add(checkInnoDB(sourceDB, schemas, snapshot))
+	report.add(checkExtensionTypes(sourceDB, schemas, snapshot))
 
 	// ── Index MySQL checks (optional) ─────────────────────────────────────────
 	if cfg.sourceOnly {
@@ -1398,6 +1399,64 @@ func checkInnoDB(db *sql.DB, schemas []string, snapshot snapshotState) CheckResu
 			"only. Convert each one (it rewrites the table, so pick a quiet moment):\n\n" +
 			"  ALTER TABLE <schema>.<table> ENGINE=InnoDB;\n\n" +
 			"Once a table is on InnoDB, a running capture reads the ALTER TABLE, takes a\n" +
+			"new schema snapshot by itself and captures the table from its next change.\n\n" +
+			verdict,
+	}
+}
+
+// ExtensionTypeCheckName is the check that reports tables with a column of a
+// type a server extension defines (#3467), the third kind the snapshot leaves
+// out beside a missing primary key and a table not on InnoDB.
+const ExtensionTypeCheckName = "No column of an extension type"
+
+// checkExtensionTypes reports the tables the snapshot leaves out for a column
+// of a type a server extension defines (VillageSQL's vsql_uuid.uuid and the
+// like), naming each column and its type. Graded like checkPrimaryKeys: a
+// FAIL only while the first snapshot is pending and no table in scope is left
+// to capture, a WARN otherwise, a WARN on its own query error. The same
+// classifier call as the snapshot, so the two cannot disagree.
+func checkExtensionTypes(db *sql.DB, schemas []string, snapshot snapshotState) CheckResult {
+	scope, err := metadata.SnapshotTables(db, schemas)
+	var tables, described []string
+	for _, rt := range scope.Refused {
+		if len(rt.ExtensionColumns) == 0 {
+			continue
+		}
+		tables = append(tables, rt.Schema+"."+rt.Table)
+		described = append(described, rt.Schema+"."+rt.Table+" ("+metadata.DescribeExtensionColumns(rt.ExtensionColumns)+")")
+	}
+	switch {
+	case errors.Is(err, metadata.ErrNoColumnsVisible):
+		return CheckResult{Name: ExtensionTypeCheckName, Status: StatusSkip,
+			Detail: "no tables are visible in the requested scope, so this was not checked"}
+	case err != nil:
+		return CheckResult{Name: ExtensionTypeCheckName, Status: StatusWarn,
+			Detail: "could not be checked: " + err.Error(),
+			Remediation: "The account needs to read information_schema.COLUMNS and\n" +
+				"information_schema.TABLES for the monitored schemas."}
+	case len(tables) == 0:
+		return CheckResult{Name: ExtensionTypeCheckName, Status: StatusPass}
+	}
+	names := described
+	if len(names) > pkNameLimit {
+		names = names[:pkNameLimit]
+	}
+	detail := fmt.Sprintf("%d table(s) with a column of a type a server extension defines: %s", len(tables), strings.Join(names, "; "))
+	if len(tables) > len(names) {
+		detail += fmt.Sprintf("; and %d more", len(tables)-len(names))
+	}
+	status, verdict := firstSnapshotVerdict(snapshot, scope.Capturable)
+	return CheckResult{
+		Name:     ExtensionTypeCheckName,
+		Status:   status,
+		Detail:   detail,
+		Subjects: tables,
+		Remediation: "These tables are NOT captured and are not in the copy. Their columns above have\n" +
+			"a type a server extension defines (for example VillageSQL's vsql_uuid.uuid).\n" +
+			"The binary log carries such a value as bytes DBTrail cannot turn back into\n" +
+			"the value, so DBTrail leaves the whole table out rather than keep wrong data.\n\n" +
+			"There is no statement to run for it. A table stops being left out when it no\n" +
+			"longer has such a column: a running capture reads that ALTER TABLE, takes a\n" +
 			"new schema snapshot by itself and captures the table from its next change.\n\n" +
 			verdict,
 	}

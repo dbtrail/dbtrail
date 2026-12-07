@@ -81,7 +81,8 @@ type Stats struct {
 	ViewsSkipped []string
 	// TablesLeftOut are the tables the dump held that this snapshot leaves
 	// out because their real name cannot be read back from the dump or
-	// cannot be stored as a file name (#2006). The rest were published.
+	// cannot be stored as a file name (#2006), or because a column has a type
+	// a server extension defines (#3467). The rest were published.
 	TablesLeftOut []LeftOutTable
 }
 
@@ -217,6 +218,22 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		if len(tables) == 0 {
 			return Stats{}, fmt.Errorf("--tables filter %v matched none of the %d table(s) in the dump", cfg.Tables, discovered)
 		}
+	}
+	// After the filter, so a table asked for by name and left out is said to
+	// be left out, not "not matched" (#3467).
+	tables, extLeft := leaveOutExtensionTyped(tables)
+	if len(extLeft) > 0 {
+		for _, l := range extLeft {
+			slog.Warn("leaving a table out of the snapshot: "+l.Reason, "table", l.Table)
+		}
+		leftOut = append(leftOut, extLeft...)
+	}
+	if len(tables) == 0 {
+		parts := make([]string, len(extLeft))
+		for i, l := range extLeft {
+			parts[i] = l.Table + ": " + l.Reason
+		}
+		return Stats{TablesLeftOut: leftOut}, fmt.Errorf("every table to convert was left out: %s", strings.Join(parts, "; "))
 	}
 	// Before anything is converted: a folder a reconstruct did not finish,
 	// and a table it wrote from recorded changes alone, never become a

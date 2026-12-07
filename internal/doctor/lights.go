@@ -44,6 +44,7 @@ var checkLights = map[string]string{
 	SchemaAccessCheckName:                          LightPermissions,
 	PrimaryKeyCheckName:                            LightKeys,
 	InnoDBCheckName:                                LightKeys,
+	ExtensionTypeCheckName:                         LightKeys,
 	FKCascadeCheckName:                             LightOther,
 	"Replication server-id collision":              LightOther,
 	// Index and storage checks: not run for a server being connected
