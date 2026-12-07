@@ -420,7 +420,7 @@ func TestRecoverSaysTheCascade(t *testing.T) {
 // No text of this command says MySQL: someone with a PostgreSQL server
 // reads all of it. The help, every refusal it makes itself, and every line it
 // adds to an answer.
-func TestRecoverTextsSayNoMySQL(t *testing.T) {
+func TestRecoverTextsForPGReaders(t *testing.T) {
 	var all strings.Builder
 	cmd := newRecoverCmd()
 	all.WriteString(cmd.Short + cmd.Long)

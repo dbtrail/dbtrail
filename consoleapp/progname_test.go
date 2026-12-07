@@ -77,6 +77,7 @@ func TestUseProgName(t *testing.T) {
 	asProg(t, "dbtrail")
 	for in, want := range map[string]string{
 		"Next:  bintrail-console snapshot run shop":                       "Next:  dbtrail snapshot run shop",
+		"  bintrail-console recover shop --schema shop > undo.sql":         "  dbtrail recover shop --schema shop > undo.sql",
 		"see `bintrail-console server list`":                              "see `dbtrail server list`",
 		"  bintrail-console port on            turn it on":                "  dbtrail port on            turn it on",
 		"bintrail-console  server add":                                    "dbtrail  server add",
