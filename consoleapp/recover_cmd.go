@@ -197,13 +197,33 @@ func runRecover(ctx context.Context, c *ctlClient, name string, f recoverFilters
 	return nil
 }
 
+// writeScript writes the script into the open file. A variable so a test can
+// make the write fail halfway.
+var writeScript = func(w io.Writer, sql string) error {
+	_, err := io.WriteString(w, sql)
+	return err
+}
+
 // writeScriptFile writes the script readable by its owner alone: it holds
 // rows of the database. A file that could not be written whole is removed,
-// since part of an undo script is one someone may run.
+// since part of an undo script is one someone may run. A file that could not
+// even be opened is left as it was: it may be someone else's.
 func writeScriptFile(path, sql string) error {
-	if err := os.WriteFile(path, []byte(sql), 0o600); err != nil {
-		_ = os.Remove(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return fmt.Errorf("writing the script to %s: %w", path, err)
+	}
+	werr := writeScript(f, sql)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		// Only a regular file: --output /dev/stdout names a device, which
+		// is not this command's to remove.
+		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
+			_ = os.Remove(path)
+		}
+		return fmt.Errorf("writing the script to %s: %w", path, werr)
 	}
 	return nil
 }

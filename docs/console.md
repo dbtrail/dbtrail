@@ -797,9 +797,10 @@ page.
   `--limit` (the newest changes of the window, 1000 by default, at most
   10000) and `--limit-per-pk`. `--schema` is required; for a PostgreSQL
   server it is usually `public`. The script goes to standard output, or to
-  the file `--output` names (mode 0600). What it undoes, and every warning
-  that makes it partial, goes to standard error. On any failure nothing is
-  written. With Docker, save it with `>`, since `--output` would write inside
+  the file `--output` names (a new file is readable by its owner alone).
+  What it undoes, and every warning that makes it partial, goes to standard
+  error. On any failure nothing is written, and a file that was not written
+  whole is removed. With Docker, save it with `>`, since `--output` would write inside
   the container:
 
   ```sh

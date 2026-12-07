@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -240,6 +241,45 @@ func TestRecoverLeavesNoFileOnFailure(t *testing.T) {
 				t.Errorf("standard output got %q", out.String())
 			}
 		})
+	}
+}
+
+// A write that fails halfway leaves no file: half an undo script is one
+// someone may run.
+func TestRecoverRemovesAHalfWrittenFile(t *testing.T) {
+	old := writeScript
+	writeScript = func(w io.Writer, sql string) error {
+		_, _ = io.WriteString(w, sql[:len(sql)/2])
+		return errors.New("no space left on device")
+	}
+	t.Cleanup(func() { writeScript = old })
+	f := &recoverFake{servers: []ctlServer{shopServer}}
+	path := filepath.Join(t.TempDir(), "undo.sql")
+	err := runRecover(context.Background(), f.client(t), "shop", recoverFilters{Schema: "shop"}, path, new(bytes.Buffer), new(bytes.Buffer))
+	if err == nil || !strings.Contains(err.Error(), "no space left on device") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, serr := os.Stat(path); !errors.Is(serr, os.ErrNotExist) {
+		t.Errorf("the half-written file is still at %s (%v)", path, serr)
+	}
+}
+
+// A file --output names that cannot be opened is left as it was: it may be
+// someone else's, and removing it "because the write failed" would delete it.
+func TestRecoverLeavesAFileItCannotOpen(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a read-only file")
+	}
+	path := filepath.Join(t.TempDir(), "keep.sql")
+	if err := os.WriteFile(path, []byte("someone's file\n"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	f := &recoverFake{servers: []ctlServer{shopServer}}
+	if err := runRecover(context.Background(), f.client(t), "shop", recoverFilters{Schema: "shop"}, path, new(bytes.Buffer), new(bytes.Buffer)); err == nil {
+		t.Fatal("no error writing over a read-only file")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "someone's file\n" {
+		t.Errorf("the file was changed or removed: %q, %v", got, err)
 	}
 }
 
