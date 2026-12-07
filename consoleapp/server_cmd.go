@@ -1018,10 +1018,11 @@ type saidError struct{ error }
 func (e saidError) Unwrap() error { return e.error }
 
 // villageSQLAddNote is what server add says before the checks of a VillageSQL
-// (#3466): what it is recorded as, and the one kind of table that is not
-// supported yet (#3467: such a column's value reaches DBTrail as raw bytes).
-const villageSQLAddNote = "This is VillageSQL. DBTrail records it as a MySQL server, for tables whose columns use MySQL's own types:\n" +
-	"a column whose type an extension defines (UUID, INET, COMPLEX and others) is not supported yet."
+// (#3466): what it is recorded as, and the one kind of table it leaves out
+// (#3467: such a column's value reaches DBTrail as raw bytes). The check "No
+// column of an extension type" below it names each such table.
+const villageSQLAddNote = "This is VillageSQL. DBTrail records it as a MySQL server. A table with a column whose type an extension defines\n" +
+	"(UUID, INET, COMPLEX and others) is left out of capture and of the copy; the checks below name each one."
 
 func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, out io.Writer) error {
 	// What answers there, before any login: its flavor, and the one mistake
