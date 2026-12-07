@@ -231,7 +231,7 @@ type timeTravelFloats struct {
 	lower map[string]floatPrint
 	// times and timesLower are the date and time columns, the same way.
 	times, timesLower map[string]timePrint
-	binary bool
+	binary            bool
 	// undeclared are the FLOAT and DOUBLE columns the snapshot recorded no
 	// declaration for, in table order.
 	undeclared []string
