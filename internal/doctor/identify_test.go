@@ -82,6 +82,10 @@ func TestIdentify_namesTheServerFromItsGreeting(t *testing.T) {
 		// Engines that speak the protocol and are not MySQL: left unknown.
 		{"tidb", "8.0.11-TiDB-v7.5.1", "8.0.11-TiDB-v7.5.1", "", ""},
 		{"vitess", "8.0.30-Vitess", "8.0.30-Vitess", "", ""},
+		// VillageSQL 0.0.8 (#3466), as its images greet: captured as MySQL.
+		// Both 8.4 bases (MySQL and Percona Server) send the first string.
+		{"villagesql 8.4", "8.4.11-villagesql-0.0.8", "8.4.11-villagesql-0.0.8", FlavorMySQL, ""},
+		{"villagesql 9.7", "9.7.2-villagesql-0.0.8", "9.7.2-villagesql-0.0.8", FlavorMySQL, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
