@@ -252,9 +252,19 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 		return why, nil
 	}
 	floor := copyTimeFloor(since)
+	// The id floor: the table's last folded event, or, over a full read, the
+	// event mark it read before the dump started: every event indexed up to
+	// it is in the dump. On one server those events also sit before the
+	// read's position; behind a cluster address a change read from a node
+	// that numbers its files higher sorts after it however old it is, and
+	// laid over the read it brought back a row deleted before it (#3497).
+	idFloor := cut.lastEventID
+	if !cut.folded && cut.mark.ID > idFloor {
+		idFloor = cut.mark.ID
+	}
 	// The window, as the refresh reads it.
 	if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
-		Since: &since, SincePos: &cut.anchor, SinceEventID: cut.lastEventID}.SearchesBelowItsOwnFloor(), upTo, page); err != nil {
+		Since: &since, SincePos: &cut.anchor, SinceEventID: idFloor}.SearchesBelowItsOwnFloor(), upTo, page); err != nil {
 		return "", err
 	}
 	// And the hours below its time floor, where a statement that began long
@@ -270,7 +280,7 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 	}
 	if search {
 		if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
-			Until: &floor, SincePos: &cut.anchor, SinceEventID: cut.lastEventID}, upTo, page); err != nil {
+			Until: &floor, SincePos: &cut.anchor, SinceEventID: idFloor}, upTo, page); err != nil {
 			return "", err
 		}
 	}
