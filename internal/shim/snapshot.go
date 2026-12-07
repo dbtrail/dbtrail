@@ -750,7 +750,7 @@ func (h *Handler) checkGeneratedPKFullTable(qType QueryType, schema, table strin
 //     []byte too — not DuckDB's native decimal type;
 //   - time.Time (DuckDB datetime/timestamp/date scan output) is formatted UTC,
 //     since bintrail stores temporal values UTC-anchored and the full-table
-//     merge does not pin the DuckDB session;
+//     merge does not pin the DuckDB session, with its fractional seconds;
 //   - numerics and other scalars go through go-mysql's text formatter so the
 //     bytes match what the wire protocol emits.
 //
@@ -787,7 +787,11 @@ func (h *Handler) fullTableTextCell(schema, table, column string, v any) any {
 		// logged once per answer by timeTravelFloats.logOdd, which counted it.
 		return []byte(fmt.Sprint(x))
 	case time.Time:
-		return []byte(x.UTC().Format("2006-01-02 15:04:05"))
+		// A DATETIME or TIMESTAMP of a column the snapshot at AS OF does not
+		// describe (timeTravelFloats prints the others with their declared
+		// digits, #3594): as many fractional digits as the value needs, so
+		// none is dropped.
+		return []byte(mysqlDateTimeText(x.UTC(), -1))
 	default:
 		if b, err := mysql.FormatTextValue(v); err == nil {
 			return b
