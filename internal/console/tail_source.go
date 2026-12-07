@@ -153,8 +153,7 @@ func (x *indexTailSource) snapshotUnanchored(t views.BaselineTable) bool {
 // published rows by a part of it).
 func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tailTable, string, error) {
 	name := t.Schema + "." + t.Table
-	cut, why := x.startCut(t)
-	if why != "" {
+	if _, why := x.startCut(t); why != "" {
 		return nil, why, nil
 	}
 	md, err := x.s.copyCuts.footer(t.Path)
@@ -181,11 +180,14 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 		}
 		return nil, "", err
 	}
-	if cut.cutEventID > 0 {
-		// Fill reads this table's window by id (fillByID), from the same
-		// footer: the tail keeps a key's last change by id too.
-		tail.OrderByID()
-	}
+	// Of two changes of one key the tail keeps the one indexed last, also
+	// when Fill reads its window by position (a full read's file, an older
+	// build's): the keeper builds tails only on an index a stream alone
+	// wrote (Newest has no mark on any other), where ids are the order
+	// capture read the changes in, and on one server the order of the binary
+	// log. Behind a cluster address the position of a change from a node
+	// numbered higher sorts after every later change from another (#3497).
+	tail.OrderByID()
 	return decodingTail{tail, reconstruct.NewTailDecoder(x.b.db, t.Schema, t.Table, resolver)}, "", nil
 }
 

@@ -52,8 +52,8 @@ func TestTail_orderByID_keepsTheChangeCaptureReadLast_3497(t *testing.T) {
 		}
 	}
 
-	// Not ordered by id: the rule by position, as before (and as an old
-	// snapshot without a cut by id is still read).
+	// Not ordered by id: the rule by position (the port orders every tail by
+	// id since #3497; Tail keeps the rule for any other caller).
 	tail, err := NewTail("shop", "orders", tailOrdersDDL, writeTailBase(t, t.TempDir(), "orders.parquet", tailOrdersDDL), tailOrdersPK)
 	if err != nil {
 		t.Fatal(err)

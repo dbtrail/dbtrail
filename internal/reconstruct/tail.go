@@ -456,10 +456,10 @@ func (t *Tail) PruneThrough(anchor query.BinlogPos, afterID uint64) (int, error)
 }
 
 // OrderByID makes the tail keep, of two changes of one key, the one with the
-// higher event_id rather than the one later in the binary log (#3497). Its
-// caller reads the tail's window by id, on an index a stream alone wrote,
-// where one capture gives the ids in the order it read the changes whichever
-// server they came from. Behind a cluster address each server numbers its own
+// higher event_id rather than the one later in the binary log (#3497). Only
+// for an index a stream alone wrote, where one capture gives the ids in the
+// order it read the changes whichever server they came from (on one server,
+// the binary log's order). Behind a cluster address each server numbers its own
 // binlog files, so by position a change read from a server numbered higher
 // stays the "last" one over every later change of the same row. Called
 // before the first Apply.
