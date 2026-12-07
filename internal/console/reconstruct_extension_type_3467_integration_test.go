@@ -83,15 +83,16 @@ func TestIntegrationReconstructLeftOutNow_3467(t *testing.T) {
 	testutil.InsertEvent(t, db, "bin.000001", 4, 40, "2026-06-01 12:00:00", nil, "app", "users", 2, "1",
 		[]byte(`["name"]`), []byte(`{"id":1,"name":"alice"}`), []byte(`{"id":1,"name":"ana"}`))
 	testutil.MustExec(t, db, "UPDATE binlog_events SET schema_version = 1")
-	testutil.InsertSnapshot(t, db, 2, "2026-06-01 13:00:00", "app", "other", "id", 1, "PRI", "int", "NO")
-	testutil.MustExec(t, db, metadata.DDLSnapshotExclusions)
-	testutil.MustExec(t, db, "INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (2, 'app', 'users', 'extension type: column u is vsql_uuid.uuid')")
+	// The server loads the schema before the ALTER, as a running one has.
 	baseDir := t.TempDir()
 	writeBaselineParquet(t, baseDir, "app", "users", time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), "1", "alice")
 	srv, err := New(Config{DB: db, DBName: dbName, Listen: "127.0.0.1:8090", Token: intToken, BaselineDir: baseDir})
 	if err != nil {
 		t.Fatal(err)
 	}
+	testutil.InsertSnapshot(t, db, 2, "2026-06-01 13:00:00", "app", "other", "id", 1, "PRI", "int", "NO")
+	testutil.MustExec(t, db, metadata.DDLSnapshotExclusions)
+	testutil.MustExec(t, db, "INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (2, 'app', 'users', 'extension type: column u is vsql_uuid.uuid')")
 	rec, body := doReq(t, srv, "GET", "/api/reconstruct?schema=app&table=users&pk=1&at=2026-06-01%2014:00:00&allow_gaps=true", "")
 	if rec.Code != 422 || !strings.Contains(string(body), "column u is vsql_uuid.uuid") {
 		t.Errorf("code=%d body=%s, want 422 with the extension-type reason", rec.Code, body)

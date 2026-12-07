@@ -50,12 +50,13 @@ func TestIntegrationReconstructToolLeftOutNow_3467(t *testing.T) {
 	testutil.InsertEvent(t, db, "bin.000001", 4, 40, "2026-06-01 12:00:00", nil, "app", "users", 2, "1",
 		[]byte(`["name"]`), []byte(`{"id":1,"name":"alice"}`), []byte(`{"id":1,"name":"ana"}`))
 	testutil.MustExec(t, db, "UPDATE binlog_events SET schema_version = 1")
+	// The session loads the schema before the ALTER, as a running one has.
+	cs := reconstructSession(t, db, dbName)
 	testutil.InsertSnapshot(t, db, 2, "2026-06-01 13:00:00", "app", "other", "id", 1, "PRI", "int", "NO")
 	testutil.MustExec(t, db, metadata.DDLSnapshotExclusions)
 	testutil.MustExec(t, db, "INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (2, 'app', 'users', 'extension type: column u is vsql_uuid.uuid')")
 	baseDir := t.TempDir()
 	writeReconstructBaseline(t, baseDir, "app", "users", time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), "1", "alice")
-	cs := reconstructSession(t, db, dbName)
 	res := callReconstructTool(t, cs, map[string]any{
 		"schema": "app", "table": "users", "pk": "1",
 		"at": "2026-06-01 14:00:00", "baseline_dir": baseDir, "allow_gaps": true,
