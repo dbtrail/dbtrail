@@ -36,8 +36,12 @@ func TestGenerateSQL_refusesExtensionTypedTables_3467(t *testing.T) {
 
 	recoverTable := func(t *testing.T, table string) (string, error) {
 		t.Helper()
+		latest, err := metadata.NewResolver(db, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var buf bytes.Buffer
-		_, err := New(db, nil).GenerateSQL(context.Background(), query.Options{Schema: "shop", Table: table, Limit: 100}, &buf)
+		_, err = New(db, latest).GenerateSQL(context.Background(), query.Options{Schema: "shop", Table: table, Limit: 100}, &buf)
 		return buf.String(), err
 	}
 	wantRefused := func(t *testing.T, step string) {

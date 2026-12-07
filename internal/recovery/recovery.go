@@ -236,35 +236,32 @@ func DialectForIndex(db *sql.DB) Dialect {
 }
 
 // checkExtensionTypes refuses rows of a table with a column of a type a
-// server extension defines (#3467), read from the index: the newest snapshot
-// and the snapshots the rows were captured under. Nothing to read without an
-// index connection, and nothing to refuse for a PostgreSQL source, whose
-// snapshots carry no MySQL data type.
+// server extension defines (#3467). It reads the resolvers the rendering
+// below reads anyway, so it adds no query: the newest snapshot's, and the one
+// each row was captured under (resolverForRow). Both leave such a table out
+// with the extension-type reason, a snapshot written before #3467 included
+// (metadata.NewResolver), so a row an earlier build stored is caught even
+// after the column was dropped. With no resolver there is nothing to read,
+// as for every other per-table rule here.
 func (g *Generator) checkExtensionTypes(rows []query.ResultRow) error {
-	if g.db == nil || g.dialect == PostgresDialect {
+	if g.dialect == PostgresDialect {
 		return nil
 	}
-	type tableKey struct{ schema, table string }
-	versions := map[tableKey][]int{}
-	var order []tableKey
-	for _, r := range rows {
-		k := tableKey{r.SchemaName, r.TableName}
-		v, seen := versions[k]
-		if !seen {
-			order = append(order, k)
+	refusal := func(r *metadata.Resolver, schema, table string) error {
+		if r == nil {
+			return nil
 		}
-		if r.SchemaVersion > 0 && !slices.Contains(v, int(r.SchemaVersion)) {
-			v = append(v, int(r.SchemaVersion))
+		if reason, ok := r.ExclusionReason(schema, table); ok && metadata.IsExtensionTypeReason(reason) {
+			return metadata.ExtensionTypeRefusalError(schema, table, reason, "no reversal SQL is generated")
 		}
-		versions[k] = v
+		return nil
 	}
-	for _, k := range order {
-		reason, err := metadata.ExtensionTypeRefusal(context.Background(), g.db, k.schema, k.table, versions[k]...)
-		if err != nil {
-			return fmt.Errorf("recover: could not check %s.%s for columns of an extension type: %w", k.schema, k.table, err)
+	for _, row := range rows {
+		if err := refusal(g.resolver, row.SchemaName, row.TableName); err != nil {
+			return err
 		}
-		if reason != "" {
-			return metadata.ExtensionTypeRefusalError(k.schema, k.table, reason, "no reversal SQL is generated")
+		if err := refusal(g.resolverForRow(row), row.SchemaName, row.TableName); err != nil {
+			return err
 		}
 	}
 	return nil
