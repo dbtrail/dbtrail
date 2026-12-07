@@ -105,3 +105,12 @@ func WithoutCutByIDForTest() (restore func()) {
 	stampsCutEventID = false
 	return func() { stampsCutEventID = prev }
 }
+
+// ResetWaitWarnsForTest forgets every wait already said at Warn
+// (waitWarnDue), so a test that looks for the Warn does not depend on which
+// test of the same binary warned about the same table and read before it.
+func ResetWaitWarnsForTest() {
+	waitWarnMu.Lock()
+	defer waitWarnMu.Unlock()
+	clear(waitWarned)
+}
