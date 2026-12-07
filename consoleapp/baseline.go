@@ -1126,7 +1126,12 @@ func (s *baselineSupervisor) execute(req console.BaselineRequest) (dumpOutcome, 
 	tr := s.readTrackerFor(req.ServerID)
 	tr.beginStep(console.ReadStepWrite, dumpDir)
 	cfg.TableWritten = tr.tableWritten
-	stats, err := baseline.Run(s.ctx, cfg)
+	// The key index each converted table gets sorts under the snapshot
+	// lane's budget. The tables convert in parallel, but their key indexes
+	// build one at a time (keyidx.buildSlots), so a build gets the solo
+	// budget, as PostgreSQL's do. On a bare daemon context each sort fell
+	// back to DefaultTuning's 4 GB, whatever the container's ceiling.
+	stats, err := baselineRun(soloLaneCtx(s.ctx, laneSnapshot), cfg)
 	if err != nil {
 		convErr := err
 		err = fmt.Errorf("convert: %w", err)
@@ -1604,6 +1609,9 @@ var dumpEventMarkFunc = func(req console.BaselineRequest) string {
 // pgBaselineRun is pgbaseline.Run; a test replaces it.
 var pgBaselineRun = pgbaseline.Run
 
+// baselineRun is baseline.Run, the MySQL dump's conversion; a test replaces it.
+var baselineRun = baseline.Run
+
 // executePG returns the snapshot it wrote (out.snapDir and out.at), which is
 // what completeDump publishes and uploads. Both stay unset when pgbaseline
 // reports no snapshot time, since the folder cannot then be named.
@@ -1651,7 +1659,12 @@ func (s *baselineSupervisor) executePG(req console.BaselineRequest) (dumpOutcome
 	// A gap the index already knows of fails the read before it is
 	// published (#3078).
 	cfg.BeforePublish = func(st pgbaseline.Stats) error { return pgRefuseKnownGap(req, st) }
-	pgStats, err := pgBaselineRun(s.ctx, cfg)
+	// The key indexes the read builds sort under the snapshot lane's budget,
+	// one table at a time (pgdelta.keyIndexSlots), like a table delta. On a
+	// bare daemon context they fell back to DefaultTuning's 4 GB, whatever
+	// the container's ceiling, and a 200M-row table's sort killed a 5 GB
+	// console on its first copy.
+	pgStats, err := pgBaselineRun(soloLaneCtx(s.ctx, laneSnapshot), cfg)
 	if err != nil {
 		readErr := err
 		err = fmt.Errorf("pg baseline: %w", err)
