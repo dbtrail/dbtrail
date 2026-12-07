@@ -116,7 +116,7 @@ func TestInvalidTables_versionedTablesAreValidated(t *testing.T) {
 		{schemaName: "svdb", tableName: "nopk", columnName: "x", ordinalPosition: 1},
 		{schemaName: "svdb", tableName: "plain", columnName: "id", ordinalPosition: 1, columnKey: "PRI"},
 	}
-	nonInnoDB, noPK, versioned, _, err := invalidTables(db, []string{"svdb"}, columns)
+	nonInnoDB, noPK, versioned, _, _, err := invalidTables(db, []string{"svdb"}, columns)
 	if err != nil {
 		t.Fatalf("invalidTables: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestInvalidTables_versionedTablesAreValidatedWithNoSchemaFilter(t *testing.
 		{schemaName: "svdb", tableName: "nopk", columnName: "x", ordinalPosition: 1},
 		{schemaName: "svdb", tableName: "plain", columnName: "id", ordinalPosition: 1, columnKey: "PRI"},
 	}
-	nonInnoDB, noPK, versioned, _, err := invalidTables(db, nil, columns)
+	nonInnoDB, noPK, versioned, _, _, err := invalidTables(db, nil, columns)
 	if err != nil {
 		t.Fatalf("invalidTables: %v", err)
 	}

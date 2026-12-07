@@ -56,6 +56,10 @@ const (
 	UncapturedNotInnoDB             = "not_innodb"
 	UncapturedNotInnoDBNoPrimaryKey = "not_innodb_no_primary_key"
 	UncapturedOther                 = "other"
+	// UncapturedExtensionType: a column of a type a server extension
+	// defines (#3467), whatever else the reason says: no statement makes
+	// such a table capturable, so it gets no fix.
+	UncapturedExtensionType = "extension_type"
 )
 
 // TableRef names one table exactly as the snapshot recorded it.
@@ -400,6 +404,9 @@ func reasonParts(reason string) (notInnoDB, noPK, ok bool) {
 
 // Kind classifies the recorded reason.
 func (u UncapturedTable) Kind() string {
+	if metadata.IsExtensionTypeReason(u.Reason) {
+		return UncapturedExtensionType
+	}
 	notInnoDB, noPK, ok := reasonParts(u.Reason)
 	switch {
 	case !ok:
@@ -426,6 +433,8 @@ func (u UncapturedTable) Summary() string {
 		return u.Name() + " is not captured: not an InnoDB table."
 	case UncapturedNotInnoDBNoPrimaryKey:
 		return u.Name() + " is not captured: not an InnoDB table, and no primary key."
+	case UncapturedExtensionType:
+		return u.Name() + " is not captured: it has a column of a type a server extension defines (" + u.Reason + ")."
 	}
 	if strings.TrimSpace(u.Reason) == "" {
 		return u.Name() + " is not captured, and no reason was recorded."
@@ -444,6 +453,9 @@ func (u UncapturedTable) FixIntro() string {
 	// leaving the table named with nothing to do about it.
 	const noStatement = " DBTrail cannot write the statement for it: read this server's tables again, and it will."
 	switch u.Kind() {
+	case UncapturedExtensionType:
+		return "Its changes are not kept and it is not in the copy: DBTrail does not read values of a type a server extension defines. " +
+			"There is no statement to run for it. Every other table is captured as usual."
 	case UncapturedNoPrimaryKey:
 		if u.PKColumn == "" {
 			return "Its changes are not kept until it has a primary key." + noStatement

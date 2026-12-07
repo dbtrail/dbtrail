@@ -506,6 +506,16 @@ func (s *Server) handleReconstruct(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// A table with a column of an extension type (#3467): nothing captured
+	// for it can be laid over the snapshot.
+	if err := reconstruct.CheckExtensionTypes(ctx, b.db, schema, table); err != nil {
+		if errors.Is(err, reconstruct.ErrExtensionType) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "time-travel stopped: "+err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	//   - stream_state.gap_lost_at records events lost at the SOURCE, which no
 	//     archive can refill (#765). allow_gaps overrides it, as it does on the
 	//     CLI and MCP, and the finding then travels as a capture_gap warning:

@@ -392,6 +392,9 @@ func (h *Handler) runSnapshotFullTable(q TimeTravelQuery) (*mysql.Result, error)
 	if err := reconstruct.CheckDestructiveDDL(ctx, h.indexDB, q.Schema, q.Table, ddlWin); err != nil {
 		return nil, err
 	}
+	if err := reconstruct.CheckExtensionTypes(ctx, h.indexDB, q.Schema, q.Table); err != nil {
+		return nil, err
+	}
 	// A narrowing ALTER (#2735): the merge refuses a row carrying a value it
 	// replaced with '?', and what cannot be checked becomes a warning.
 	narrowings, err := reconstruct.FindCharsetNarrowings(ctx, h.indexDB, q.Schema, q.Table, ddlWin)

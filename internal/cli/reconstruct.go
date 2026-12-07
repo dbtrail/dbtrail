@@ -409,6 +409,11 @@ func runReconstruct(cmd *cobra.Command, args []string) error {
 	if err := reconstruct.CheckDestructiveDDL(cmd.Context(), db, recSchema, recTable, ddlWin); err != nil {
 		return err
 	}
+	// A table with a column of an extension type (#3467): nothing captured
+	// for it can be laid over the snapshot.
+	if err := reconstruct.CheckExtensionTypes(cmd.Context(), db, recSchema, recTable); err != nil {
+		return err
+	}
 
 	engine := query.New(db)
 

@@ -235,6 +235,41 @@ func DialectForIndex(db *sql.DB) Dialect {
 	return DialectForFlavor(query.SourceFlavor(db))
 }
 
+// checkExtensionTypes refuses rows of a table with a column of a type a
+// server extension defines (#3467), read from the index: the newest snapshot
+// and the snapshots the rows were captured under. Nothing to read without an
+// index connection, and nothing to refuse for a PostgreSQL source, whose
+// snapshots carry no MySQL data type.
+func (g *Generator) checkExtensionTypes(rows []query.ResultRow) error {
+	if g.db == nil || g.dialect == PostgresDialect {
+		return nil
+	}
+	type tableKey struct{ schema, table string }
+	versions := map[tableKey][]int{}
+	var order []tableKey
+	for _, r := range rows {
+		k := tableKey{r.SchemaName, r.TableName}
+		v, seen := versions[k]
+		if !seen {
+			order = append(order, k)
+		}
+		if r.SchemaVersion > 0 && !slices.Contains(v, int(r.SchemaVersion)) {
+			v = append(v, int(r.SchemaVersion))
+		}
+		versions[k] = v
+	}
+	for _, k := range order {
+		reason, err := metadata.ExtensionTypeRefusal(context.Background(), g.db, k.schema, k.table, versions[k]...)
+		if err != nil {
+			return fmt.Errorf("recover: could not check %s.%s for columns of an extension type: %w", k.schema, k.table, err)
+		}
+		if reason != "" {
+			return metadata.ExtensionTypeRefusalError(k.schema, k.table, reason, "no reversal SQL is generated")
+		}
+	}
+	return nil
+}
+
 // resolverForRow returns the resolver matching the row's schema version.
 // It loads resolvers lazily and caches them. Falls back to the default
 // resolver for SchemaVersion=0 (pre-migration data) or on load failure.
@@ -357,6 +392,12 @@ func (g *Generator) generate(rows []query.ResultRow, w *countingWriter) (int, []
 	// and the script-budget refusal (#654). Both images are scanned because
 	// both are consumed (SET from row_before, WHERE from row_after).
 	if err := CheckRowsUndoable(rows); err != nil {
+		return 0, nil, err
+	}
+	// Up front for the same reason (#3467): a table with a column of a type
+	// a server extension defines has no value DBTrail can write back, and an
+	// event a build before #3467 stored for it holds broken bytes as text.
+	if err := g.checkExtensionTypes(rows); err != nil {
 		return 0, nil, err
 	}
 

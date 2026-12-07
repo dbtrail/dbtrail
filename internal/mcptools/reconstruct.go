@@ -343,6 +343,9 @@ func MakeReconstructTool(cfg Config) func(context.Context, *mcp.CallToolRequest,
 		if err := reconstruct.CheckDestructiveDDL(ctx, t.DB, args.Schema, args.Table, ddlWin); err != nil {
 			return ErrorResult(err), nil, nil
 		}
+		if err := reconstruct.CheckExtensionTypes(ctx, t.DB, args.Schema, args.Table); err != nil {
+			return ErrorResult(err), nil, nil
+		}
 		//      CaptureGapStatus rather than CheckCaptureGap: the shared helper
 		//      swallows the finding entirely under allowGaps (it logs to stderr,
 		//      which no MCP client reads) and its refusal names a CLI flag. Here

@@ -420,6 +420,9 @@ func (h *Handler) resolveSnapshotRow(ctx context.Context, q TimeTravelQuery, mys
 	if err := reconstruct.CheckDestructiveDDL(ctx, h.indexDB, q.Schema, q.Table, ddlWin); err != nil {
 		return nil, nil, err
 	}
+	if err := reconstruct.CheckExtensionTypes(ctx, h.indexDB, q.Schema, q.Table); err != nil {
+		return nil, nil, err
+	}
 	numberingNote, err := h.checkSnapshotNumbering(ctx, q, snapshotTime, sincePos, eventMark)
 	if err != nil {
 		return nil, nil, err

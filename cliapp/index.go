@@ -39,10 +39,8 @@ func ddlAutoSnapshot(sourceDB, indexDB *sql.DB, schemas []string) (metadata.Snap
 	if len(stats.ExcludedTables) > 0 {
 		// #1051: prominent, so the operator learns these tables are invisible
 		// to bintrail from the log rather than from a failed recovery attempt.
-		slog.Warn("auto-snapshot EXCLUDED tables that are not InnoDB or lack an explicit primary key — "+
-			"their row events are not captured and they are absent from this snapshot; "+
-			"add a primary key (and use InnoDB) to capture them",
-			"excluded_tables", strings.Join(stats.ExcludedTables, ", "),
+		slog.Warn(metadata.DDLSnapshotExcludedWarning,
+			"excluded_tables", metadata.DescribeExcluded(stats.Excluded),
 			"snapshot_id", stats.SnapshotID)
 	}
 	return stats, nil
