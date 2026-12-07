@@ -316,6 +316,7 @@ func (t *fakeTail) PruneThrough(anchor query.BinlogPos, afterID uint64) (int, er
 	t.needFull = true
 	return n, nil
 }
+
 // PruneThroughID is reconstruct.Tail's rule by id (#3497): positions play no
 // part.
 func (t *fakeTail) PruneThroughID(afterID uint64) (int, error) {
