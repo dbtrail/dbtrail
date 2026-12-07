@@ -7,10 +7,12 @@ reads.
 
 **Supported: tables whose columns use only MySQL's own types.** A column whose
 type an extension defines (`UUID` from `vsql_uuid`, `INET`, `COMPLEX` and
-others) is not supported yet: its value reaches DBTrail as raw bytes, which
-DBTrail does not record correctly. Keep such tables out of the databases
-DBTrail records until [#3467](https://github.com/dbtrail/dbtrail/issues/3467)
-is done.
+others) is not supported yet. Its value reaches DBTrail as raw bytes, which
+DBTrail does not record correctly, with no warning: the history, the copy and
+the undo SQL get a wrong value. When such a column is part of a table's
+primary key, capture of the whole server stops, and its copy is no longer
+updated. Keep such tables out of the databases DBTrail records until
+[#3467](https://github.com/dbtrail/dbtrail/issues/3467) is done.
 
 VillageSQL calls itself alpha.
 
@@ -39,10 +41,17 @@ installed by `install-server.sh` on the same machine:
   outside RDS; on the two 8.4 bases mydumper also takes
   `LOCK INSTANCE FOR BACKUP`), `lock-all` (needs `LOCK TABLES` on the
   recorded databases), and `safe-no-lock`. Under constant writes
-  `safe-no-lock` stops, as it does on MySQL, rather than make a copy from
-  several moments; with writes paused it completes.
-- The MySQL port: the copy answers the same rows as the source, table by
-  table. With Engine Routing on, the port asks VillageSQL for the plan
+  `safe-no-lock` stopped on the two 8.4 bases rather than make a copy from
+  several moments, which is what that mode is for; with writes paused it
+  completed on all three.
+- The copy: after a minute of inserts, updates and deletes, the copy alone
+  (`<server>@copy`) was compared with the source row by row and column by
+  column, on three tables of about 20,000 rows. It was the same on all three
+  bases, both in fresh mode and after a scheduled update from the recorded
+  changes. One difference in how values are printed: a JSON value changed
+  after the first copy is printed without spaces (`{"n":14}` where MySQL
+  prints `{"n": 14}`). It is the same JSON value.
+- The MySQL port: with Engine Routing on, the port asks VillageSQL for the plan
   (`EXPLAIN FORMAT=JSON`; on the 9.7 base it first sets
   `explain_json_format_version = 1`), sends a lookup by key to VillageSQL and
   an expensive report to the copy (measured with
@@ -50,8 +59,9 @@ installed by `install-server.sh` on the same machine:
   small). `<server>@copy` reads the copy only.
 - Undo and point-in-time reads: the undo SQL for deleted rows and an
   overwritten row, run on VillageSQL, put both tables back exactly as they
-  were. One row and a whole table read with `_snapshot ... AS OF` matched the
-  state before the change.
+  were. One row and a whole table read with `_snapshot ... AS OF` had the
+  rows and values the source had at that moment, except that a
+  `DATETIME(6)` value comes back without its microseconds.
 - The installer: with VillageSQL listening on 3306, `install-server.sh` put
   its own history store on 3316 and did not touch VillageSQL.
 
