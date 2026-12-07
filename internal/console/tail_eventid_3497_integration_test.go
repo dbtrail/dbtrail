@@ -72,15 +72,15 @@ func (c *cutRig) writeCut(file string, end uint64, mark reconstruct.EventMark, b
 func (c *cutRig) writeCutWith(file string, end uint64, mark reconstruct.EventMark, byID bool, edit func(md map[string]string)) {
 	c.t.Helper()
 	c.rewrite(c.tbl, func(md map[string]string) {
-		if edit != nil {
-			edit(md)
-		}
 		md[baseline.MetaKeyBinlogFile] = file
 		md[baseline.MetaKeyBinlogPos] = strconv.FormatUint(end, 10)
 		md[baseline.MetaKeyLastEventID] = strconv.FormatUint(c.id, 10)
 		md[baseline.MetaKeyEventMark] = mark.Encode()
 		if byID {
 			md[baseline.MetaKeyCutEventID] = strconv.FormatUint(c.id, 10)
+		}
+		if edit != nil {
+			edit(md)
 		}
 	})
 }
