@@ -73,6 +73,17 @@ const (
 	recoverMaxScriptBytes = 32 << 20
 )
 
+// RecoverMaxLimit is the most events POST /api/recover reverses in one
+// script: a larger limit is silently lowered to it. `recover` (consoleapp)
+// refuses a larger --limit instead, so the number it says is the one used.
+const RecoverMaxLimit = recoverMaxLimit
+
+// RecoverBudgetRefusalPrefix starts the 422 answer of POST /api/recover for
+// a script over recoverMaxScriptBytes. `recover` (consoleapp) matches on it
+// to say the fix in its own flags: the rest of the sentence names
+// `bintrail recover`, which an install without the core package lacks.
+const RecoverBudgetRefusalPrefix = "refusing to generate the reversal script: the matched events hold"
+
 // filterParams is the source-agnostic set of query filters parsed from either
 // a URL query string (events) or a JSON body (recover).
 type filterParams struct {
@@ -1356,7 +1367,7 @@ func writeRecoverError(w http.ResponseWriter, err error) {
 	var be *recovery.ScriptBudgetError
 	if errors.As(err, &be) {
 		writeJSONError(w, http.StatusUnprocessableEntity, fmt.Sprintf(
-			"refusing to generate the reversal script: the matched events hold ~%.1f MiB of row data, "+
+			RecoverBudgetRefusalPrefix+" ~%.1f MiB of row data, "+
 				"over the %.0f MiB budget the web interface allows for a single recovery. Narrow the recovery filter "+
 				"(schema/table/pk/time range) to shrink the window, or use `bintrail recover` from the CLI "+
 				"for large recoveries; it runs outside DBTrail's shared process and supports "+

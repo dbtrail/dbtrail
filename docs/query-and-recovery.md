@@ -518,6 +518,19 @@ For `reconstruct --output-format mydumper` and `verify`, this budget also covers
 
 ## Recovery
 
+> **Installed with `install-server.sh` or Docker Compose?** There is no
+> `bintrail` command there, and no index DSN to type. `dbtrail recover` asks
+> the running service for the same script, with the same filters except `--pks`,
+> `--pk-min`/`--pk-max`, `--flag` and `--column-eq`:
+>
+> ```sh
+> sudo dbtrail recover shop --schema shop --table orders --event-type DELETE \
+>   --since "2026-12-07 09:00:00" > undo.sql
+> ```
+>
+> With Docker, `./dbtrail recover ...` from the folder of `docker-compose.yml`.
+> See [the terminal commands of the web interface](console.md#from-the-terminal).
+
 The `recover` command also supports archive auto-discovery and the `--no-archive` flag, using the same merge logic as `query`. When archives are available, events are fetched from both MySQL and Parquet, merged, and then turned into reversal SQL.
 
 > **`recover` vs `reconstruct` vs `verify` — three different jobs.**
