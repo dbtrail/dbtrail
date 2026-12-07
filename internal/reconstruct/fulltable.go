@@ -1887,12 +1887,15 @@ func ReconstructTable(
 	// record are still read, and the position checks above see them when the
 	// new server's files sort below the mark; when they sort above it, the
 	// read by position includes them.
+	// A window read by id compares no positions, so a capture that moved to
+	// another node of the same Galera cluster (a restart behind a proxy) is
+	// no reason to refuse it (#3586); a change to any other server still is.
 	if anchorMeta.Producer == baseline.ProducerReconstruct {
 		until := time.Time{}
 		if m := ParseEventMark(anchorMeta.EventMark); boundedAt && m != nil && m.ServerUUID != "" {
 			until = cfg.At
 		}
-		if err := checkSourceReplaced(ctx, db, fetchSince, until); err != nil {
+		if err := checkSourceReplaced(ctx, db, fetchSince, until, byID); err != nil {
 			return nil, err
 		}
 	}

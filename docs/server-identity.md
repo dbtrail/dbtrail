@@ -40,6 +40,7 @@ Rule 5 (conflict) detects a cloned server — two physical machines presenting t
 | `user` | MySQL user from the source DSN |
 | `first_seen` | When this server was first registered |
 | `last_seen` | When `ResolveServer` last ran for this server |
+| `cluster_uuid` | The Galera cluster (`wsrep_cluster_state_uuid`) the server was a ready node of when last seen; empty when it is not one or that is not known |
 
 **`bintrail_server_changes`** — audit trail for identity changes:
 
@@ -50,6 +51,7 @@ Rule 5 (conflict) detects a cloned server — two physical machines presenting t
 | `change_type` | `"migration"` or `"uuid_regeneration"` |
 | `old_value` | Previous value |
 | `new_value` | New value |
+| `cluster_uuid` | For a new `server_uuid` at the same address: the cluster the old and the new server were both nodes of (a capture restart that landed on another node behind a proxy); empty otherwise. A snapshot update read by event id, and the MySQL port's fresh mode over it, do not count such a change ([#3586](https://github.com/dbtrail/dbtrail/issues/3586)) |
 
 ### Where `bintrail_id` Appears
 

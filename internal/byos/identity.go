@@ -15,13 +15,17 @@ import (
 // (@@server_uuid on MySQL, or a synthesized address-derived anchor on MariaDB —
 // see LoadSourceIdentity), parses the host, port, and username from sourceDSN,
 // then resolves or registers the server in the index database. Returns the
-// stable bintrail_id.
+// stable bintrail_id. The Galera cluster the source is a node of, if any
+// (LoadClusterUUID), is recorded beside it, so a capture that reconnects to
+// another node of the same cluster is told from one that reaches another
+// server (#3586).
 func ResolveServerIdentity(ctx context.Context, sourceDB, indexDB *sql.DB, sourceDSN string) (string, error) {
 	ident, err := LoadSourceIdentity(ctx, sourceDB, sourceDSN)
 	if err != nil {
 		return "", err
 	}
-	return serverid.ResolveServer(ctx, indexDB, ident.ServerUUID, ident.Host, uint16(ident.Port), ident.User)
+	cluster := LoadClusterUUID(ctx, sourceDB, ident.ServerUUID)
+	return serverid.ResolveServerInCluster(ctx, indexDB, ident.ServerUUID, ident.Host, uint16(ident.Port), ident.User, cluster)
 }
 
 // LoadSourceIdentity captures the source server's identity anchor plus

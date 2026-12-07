@@ -18,6 +18,7 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/metadata"
+	"github.com/dbtrail/dbtrail/internal/serverid"
 )
 
 // WriteTimeout bounds a single index write (e.g. a batch INSERT, the checkpoint
@@ -1091,6 +1092,36 @@ func EnsureSchema(db *sql.DB) error {
 				"run any bintrail command once with an account that has ALTER on the index database to add it",
 				"error", err)
 		})
+	}
+	return ensureClusterColumns(db)
+}
+
+// ensureClusterColumns adds cluster_uuid to bintrail_servers and
+// bintrail_server_changes (#3586): which Galera cluster a server was a node
+// of, and that a change of server_uuid was a move between two nodes of one.
+// Not needed to read anything: without them every change of server counts
+// as it always did (serverid.IsUnknownColumn), so an account without ALTER
+// (a read-only console) keeps working, and so does an index that has no
+// bintrail_servers yet (`bintrail init` creates both with the column).
+func ensureClusterColumns(db *sql.DB) error {
+	for _, c := range []struct{ table, alter string }{
+		{"bintrail_servers", "ALTER TABLE bintrail_servers ADD COLUMN cluster_uuid CHAR(36) NULL DEFAULT NULL COMMENT '" + serverid.ClusterUUIDServersComment + "'"},
+		{"bintrail_server_changes", "ALTER TABLE bintrail_server_changes ADD COLUMN cluster_uuid CHAR(36) NULL DEFAULT NULL COMMENT '" + serverid.ClusterUUIDChangesComment + "'"},
+	} {
+		exists, err := tableExists(db, c.table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if err := ensureColumn(db, c.table, "cluster_uuid", c.alter); err != nil {
+			var mysqlErr *mysql.MySQLError
+			if errors.As(err, &mysqlErr) && (mysqlErr.Number == 1142 || mysqlErr.Number == 1044) {
+				continue
+			}
+			return err
+		}
 	}
 	return nil
 }

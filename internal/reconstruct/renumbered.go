@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/query"
+	"github.com/dbtrail/dbtrail/internal/serverid"
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
@@ -519,16 +520,21 @@ func startedOverErr(e indexedEvent, m *EventMark) error {
 // MariaDB has no server_uuid: capture derives its identity from the address,
 // so a failover behind the same address records nothing here.
 func CheckSourceReplaced(ctx context.Context, db *sql.DB, since time.Time) error {
-	return checkSourceReplaced(ctx, db, since, time.Time{})
+	return checkSourceReplaced(ctx, db, since, time.Time{}, false)
 }
 
 // checkSourceReplaced is CheckSourceReplaced counting only changes recorded
-// at or before until (zero: up to now).
-func checkSourceReplaced(ctx context.Context, db *sql.DB, since, until time.Time) error {
+// at or before until (zero: up to now). byID says the window is read by
+// event id (#3497), which compares no binary log positions: a move between
+// two nodes of one Galera cluster (a change row that carries the cluster,
+// #3586) then hides nothing, and is not counted. Any other change of server
+// still is: another server may not hold the history the snapshot was read
+// from.
+func checkSourceReplaced(ctx context.Context, db *sql.DB, since, until time.Time, byID bool) error {
 	if since.IsZero() {
 		return nil
 	}
-	return checkSourceReplacedSince(ctx, db, since, until)
+	return checkSourceReplacedSince(ctx, db, since, until, byID)
 }
 
 // CheckNumberingFrom runs the two checks that read a snapshot's event mark
@@ -615,7 +621,7 @@ func anotherServerErr(now string, m *EventMark) error {
 		ErrBinlogRenumbered, now, m.ServerUUID, renumberedRemedy)
 }
 
-func checkSourceReplacedSince(ctx context.Context, db *sql.DB, since, until time.Time) error {
+func checkSourceReplacedSince(ctx context.Context, db *sql.DB, since, until time.Time, byID bool) error {
 	var oldUUID, newUUID string
 	var at time.Time
 	// Compared as an instant: detected_at is a TIMESTAMP the index server
@@ -627,7 +633,20 @@ func checkSourceReplacedSince(ctx context.Context, db *sql.DB, since, until time
 		q += ` AND UNIX_TIMESTAMP(detected_at) <= ?`
 		args = append(args, until.Unix())
 	}
-	err := db.QueryRowContext(ctx, q+` ORDER BY id DESC LIMIT 1`, args...).Scan(&oldUUID, &newUUID, &at)
+	q += ` ORDER BY id DESC LIMIT 1`
+	read := func(q string) error {
+		return db.QueryRowContext(ctx, q, args...).Scan(&oldUUID, &newUUID, &at)
+	}
+	var err error
+	if byID {
+		// An index whose table predates the column has no move between
+		// nodes on record: every row counts, as before.
+		if err = read(strings.Replace(q, "WHERE ", "WHERE "+serverid.NotSameClusterSQL+" AND ", 1)); serverid.IsUnknownColumn(err) {
+			err = read(q)
+		}
+	} else {
+		err = read(q)
+	}
 	switch {
 	case err == nil:
 		return fmt.Errorf("%w: capture found another server answering at the source's address at %s (server_uuid %s, before it %s), and two servers number their binary logs apart. %s",
