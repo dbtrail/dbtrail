@@ -183,6 +183,27 @@ func TestNormalizeSnapshotValue_timeFormatsUTC(t *testing.T) {
 	}
 }
 
+// A DATETIME(n) or TIMESTAMP(n) of a baseline row keeps its fractional
+// seconds (#3594): the file holds microseconds, and printing whole seconds
+// changed the value. The column's declaration is not known here, so the
+// fraction is printed as the value needs it; whole seconds print none.
+func TestNormalizeSnapshotValue_keepsFractionalSeconds(t *testing.T) {
+	for _, c := range []struct {
+		nsec int
+		want string
+	}{
+		{865116000, "2026-04-15 18:30:45.865116"},
+		{120000000, "2026-04-15 18:30:45.12"},
+		{1000, "2026-04-15 18:30:45.000001"},
+		{0, "2026-04-15 18:30:45"},
+	} {
+		in := time.Date(2026, 4, 15, 13, 30, 45, c.nsec, time.FixedZone("UTC-5", -5*3600))
+		if got := normalizeSnapshotValue(in); got != c.want {
+			t.Errorf("normalizeSnapshotValue(%v) = %v, want %q", in, got, c.want)
+		}
+	}
+}
+
 // TestEventSnapshot_notParsed sanity-checks that EventSnapshot is distinct
 // from every real parser-emitted event type. A regression where the parser
 // starts producing EventSnapshot would leak synthetic rows into the indexer
