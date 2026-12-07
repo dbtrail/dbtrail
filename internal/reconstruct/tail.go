@@ -66,6 +66,9 @@ type Tail struct {
 	// older change, which the chain would lay over the newer cut's row.
 	// WriteDelta refuses until a whole file starts a new chain.
 	needFull bool
+	// byID keeps, of two changes of one key, the one with the higher
+	// event_id instead of the later binary log position (OrderByID).
+	byID bool
 }
 
 // keyKind is how a tail compares a key column's values with the copy's.
@@ -402,7 +405,7 @@ func (t *Tail) Apply(page []query.ResultRow) error {
 	// only the old key would leave the moved row out. No pg option here: the
 	// PostgreSQL safety of that split comes from the check above, which
 	// refuses a row without a binary log coordinate (an LSN holds a "/").
-	opts := foldOptions{touched: func(key string) { t.dirty[key] = struct{}{} }}
+	opts := foldOptions{touched: func(key string) { t.dirty[key] = struct{}{} }, byID: t.byID}
 	if err := foldPage(page, t.schema, t.table, t.pkCols, nil, opts, &t.fold); err != nil {
 		return err
 	}
@@ -441,6 +444,49 @@ func (t *Tail) PruneThrough(anchor query.BinlogPos, afterID uint64) (int, error)
 				t.schema, t.table, k, ev.BinlogFile, ev.StartPos, anchor.File, anchor.Pos)
 		}
 		if !anchor.AtOrBefore(at) || (afterID != 0 && ev.EventID <= afterID) {
+			drop = append(drop, k)
+		}
+	}
+	for _, k := range drop {
+		delete(t.fold.Changes, k)
+		delete(t.dirty, k)
+	}
+	t.needFull = true
+	return len(drop), nil
+}
+
+// OrderByID makes the tail keep, of two changes of one key, the one with the
+// higher event_id rather than the one later in the binary log (#3497). Only
+// for an index a stream alone wrote, where one capture gives the ids in the
+// order it read the changes whichever server they came from (on one server,
+// the binary log's order). Behind a cluster address each server numbers its own
+// binlog files, so by position a change read from a server numbered higher
+// stays the "last" one over every later change of the same row. Called
+// before the first Apply.
+func (t *Tail) OrderByID() {
+	t.byID = true
+	t.fold.byID = true
+}
+
+// OrderedByID says the tail was ordered by id (OrderByID).
+func (t *Tail) OrderedByID() bool { return t.byID }
+
+// PruneThroughID is PruneThrough for a newer cut stamped by id (#3497): it
+// drops every key whose last change has an id at or below afterID, the
+// changes that cut already holds. Binary log positions play no part: the
+// newer cut and a key's last change can sit on two servers that number their
+// files apart. Only for a tail ordered by id; any other refuses with an error
+// and drops nothing.
+func (t *Tail) PruneThroughID(afterID uint64) (int, error) {
+	if !t.byID {
+		return 0, fmt.Errorf("%s.%s: the tail is ordered by binary log position, so it cannot be pruned to a cut by id", t.schema, t.table)
+	}
+	if afterID == 0 {
+		return 0, fmt.Errorf("%s.%s: the cut has no event id", t.schema, t.table)
+	}
+	var drop []string
+	for k, ev := range t.fold.Changes {
+		if ev.EventID <= afterID {
 			drop = append(drop, k)
 		}
 	}

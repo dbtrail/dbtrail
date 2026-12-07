@@ -180,6 +180,14 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 		}
 		return nil, "", err
 	}
+	// Of two changes of one key the tail keeps the one indexed last, also
+	// when Fill reads its window by position (a full read's file, an older
+	// build's): the keeper builds tails only on an index a stream alone
+	// wrote (Newest has no mark on any other), where ids are the order
+	// capture read the changes in, and on one server the order of the binary
+	// log. Behind a cluster address the position of a change from a node
+	// numbered higher sorts after every later change from another (#3497).
+	tail.OrderByID()
 	return decodingTail{tail, reconstruct.NewTailDecoder(x.b.db, t.Schema, t.Table, resolver)}, "", nil
 }
 
@@ -231,6 +239,9 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 	if cut.refusal != "" {
 		return cut.refusal, nil
 	}
+	if cut.cutEventID > 0 {
+		return x.fillByID(ctx, t, cut, upTo, page)
+	}
 	// A loss in capture is Broken's, asked before any tail is built and at
 	// every refresh after.
 	since, why, err := copyLookupSince(ctx, db, t, cut)
@@ -241,9 +252,19 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 		return why, nil
 	}
 	floor := copyTimeFloor(since)
+	// The id floor: the table's last folded event, or, over a full read, the
+	// event mark it read before the dump started: every event indexed up to
+	// it is in the dump. On one server those events also sit before the
+	// read's position; behind a cluster address a change read from a node
+	// that numbers its files higher sorts after it however old it is, and
+	// laid over the read it brought back a row deleted before it (#3497).
+	idFloor := cut.lastEventID
+	if !cut.folded && cut.mark.ID > idFloor {
+		idFloor = cut.mark.ID
+	}
 	// The window, as the refresh reads it.
 	if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
-		Since: &since, SincePos: &cut.anchor, SinceEventID: cut.lastEventID}.SearchesBelowItsOwnFloor(), upTo, page); err != nil {
+		Since: &since, SincePos: &cut.anchor, SinceEventID: idFloor}.SearchesBelowItsOwnFloor(), upTo, page); err != nil {
 		return "", err
 	}
 	// And the hours below its time floor, where a statement that began long
@@ -259,7 +280,7 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 	}
 	if search {
 		if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
-			Until: &floor, SincePos: &cut.anchor, SinceEventID: cut.lastEventID}, upTo, page); err != nil {
+			Until: &floor, SincePos: &cut.anchor, SinceEventID: idFloor}, upTo, page); err != nil {
 			return "", err
 		}
 	}
@@ -292,6 +313,92 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 		return "the index keeps no record of its archives", nil
 	}
 	if n := archives.MayHoldAfter(since, cut.anchor); n > 0 {
+		return fmt.Sprintf("%d archive(s) of older hours may hold changes of %s since its snapshot", n, name), nil
+	}
+	return "", nil
+}
+
+// fillByID is Fill for a table whose snapshot was cut by id (copyCut.
+// cutEventID, #3497): the window is the table's events with an id above the
+// cut's, whichever server of a cluster capture read them from. By position,
+// a cut taken on one server dropped every change capture read from another
+// that numbers its binlog files lower, and the tail kept, of two changes of
+// one row, the one from the server numbered higher: the port answered an old
+// value as the current one.
+//
+// Its checks are Fill's, by id where Fill compares positions. The two lookups
+// (the window, and the hours below its time floor) read ids, and the one-row
+// proof that the second is not needed compares ids. The archives are counted
+// by their highest id. The binlog numbering check is not asked: a window by
+// id hides nothing when a numbering starts over, as for the refresh's own
+// window by id. In its place, the ids must still name what the snapshot
+// recorded (reconstruct.CutIDsStillName, the refresh's rule): an index created
+// again, or a restarted capture's cleanup that deleted the mark's event,
+// refuses the tail, as the numbering check refused it before.
+func (x *indexTailSource) fillByID(ctx context.Context, t views.BaselineTable, cut copyCut, upTo uint64, page func([]query.ResultRow) error) (string, error) {
+	db := x.b.db
+	name := t.Schema + "." + t.Table
+	cut.readByID = true
+	if indexBackfilled(ctx, db) {
+		// Not reached while the keeper reads a stream's index (Newest has
+		// no mark on any other), but the order of ids is this read's premise.
+		return "`bintrail index` also wrote into the index, so the order of its event ids is not the order changes of " + name + " were captured in", nil
+	}
+	still, gone, err := reconstruct.CutIDsStillName(ctx, db, &cut.mark, cut.cutEventID)
+	switch {
+	case err != nil:
+		return "", err
+	case !still:
+		return "the index no longer holds the events the snapshot of " + name + " was cut at (it was created again?)", nil
+	case gone:
+		return "the event the snapshot of " + name + " was cut at was deleted while older ones remain (a restarted capture's cleanup), so changes it holds are indexed again after it", nil
+	}
+	since, why, err := copyLookupSince(ctx, db, t, cut)
+	if err != nil {
+		return "", err
+	}
+	if why != "" {
+		return why, nil
+	}
+	floor := copyTimeFloor(since)
+	if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
+		Since: &since, SincePos: &cut.anchor, SinceEventID: cut.cutEventID, ByEventID: true, UntilEventID: upTo}.SearchesBelowItsOwnFloor(), upTo, page); err != nil {
+		return "", err
+	}
+	newest, found, err := newestEventIDOlderThan(ctx, db, floor)
+	if err != nil {
+		return "", err
+	}
+	if found && newest > cut.cutEventID {
+		if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
+			Until: &floor, SincePos: &cut.anchor, SinceEventID: cut.cutEventID, ByEventID: true, UntilEventID: upTo}, upTo, page); err != nil {
+			return "", err
+		}
+	}
+	var changedServer int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, floor.Unix()).Scan(&changedServer); err != nil {
+		return "", fmt.Errorf("read the source's identity record: %w", err)
+	}
+	if changedServer > 0 {
+		return "the source server's identity changed since the snapshot of " + name, nil
+	}
+	parts, err := status.LoadPartitionStats(ctx, db, x.b.dbName)
+	if err != nil {
+		return "", fmt.Errorf("read the index's partitions: %w", err)
+	}
+	if lacks, err := indexMayLackSince(ctx, db, x.b.dbName, parts, floor, since, []query.BinlogPos{cut.anchor}); err != nil {
+		return "", err
+	} else if lacks {
+		return "the index no longer holds every change since the snapshot of " + name + " (older partitions were rotated out, or the index began after the snapshot)", nil
+	}
+	archives, present, err := query.LoadArchivesWrittenSince(ctx, db, since)
+	if err != nil {
+		return "", fmt.Errorf("read the index's archives: %w", err)
+	}
+	if !present {
+		return "the index keeps no record of its archives", nil
+	}
+	if n := archives.MayHoldAfterID(since, cut.cutEventID); n > 0 {
 		return fmt.Sprintf("%d archive(s) of older hours may hold changes of %s since its snapshot", n, name), nil
 	}
 	return "", nil
@@ -381,11 +488,12 @@ func (x *indexTailSource) Cut(t views.BaselineTable) (tailFloor, string) {
 	if cut.refusal != "" {
 		return tailFloor{}, cut.refusal
 	}
-	return tailFloor{anchor: cut.anchor, lastEventID: cut.lastEventID}, ""
+	return tailFloor{anchor: cut.anchor, lastEventID: cut.lastEventID, cutID: cut.cutEventID}, ""
 }
 
 // Broken says why each table's tail cannot go on, asked at every refresh:
-// a schema change placed after its cut (as copyUnchanged places them), a
+// a schema change placed after its cut (as copyUnchanged places them, and for
+// a cut by id also by the cut's DDL mark: tail_ddl_byid.go), a
 // loss in capture recorded since its rows were read from the source, or a
 // change of the source server since. What Fill ruled out once can happen
 // after the tail was built.
@@ -394,10 +502,19 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	var oldest query.BinlogPos
 	var read time.Time
 	any := false
+	// byID: a cut by id among them, and markID the lowest DDL mark of those
+	// (loadDDLAfterOrAbove).
+	byID, markID := false, uint64(0)
 	for i, t := range tables {
 		cuts[i] = copyCutOf(t, x.s.copyCuts.footer)
 		if cuts[i].refusal != "" {
 			continue // no tail: Start refuses it
+		}
+		if cuts[i].cutEventID > 0 {
+			if !byID || cuts[i].ddlMarkID < markID {
+				markID = cuts[i].ddlMarkID
+			}
+			byID = true
 		}
 		if !any || cuts[i].anchor.AtOrBefore(oldest) {
 			oldest = cuts[i].anchor
@@ -418,7 +535,17 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	if err := x.b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, read.Unix()).Scan(&changedServer); err != nil {
 		return nil, fmt.Errorf("read the source's identity record: %w", err)
 	}
-	ddl, complete, err := loadDDLAfter(ctx, x.b.db, oldest)
+	var ddl []tailDDLRow
+	var complete bool
+	if byID {
+		ddl, complete, err = loadDDLAfterOrAbove(ctx, x.b.db, oldest, markID)
+	} else {
+		var rows []ddlRow
+		rows, complete, err = loadDDLAfter(ctx, x.b.db, oldest)
+		for _, r := range rows {
+			ddl = append(ddl, tailDDLRow{ddlRow: r})
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read the schema changes: %w", err)
 	}
@@ -441,7 +568,7 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 			continue
 		}
 		for _, r := range ddl {
-			if ddlTouches(r, t.Schema, t.Table, cuts[i].anchor) {
+			if ddlTouchesCut(r, t.Schema, t.Table, cuts[i]) {
 				out[key] = fmt.Sprintf("%s.%s had a schema change since its snapshot", t.Schema, t.Table)
 				break
 			}

@@ -59,6 +59,8 @@ type fakeIndex struct {
 	cutAt   map[string]query.BinlogPos
 	cutWhy  map[string]string
 	cutLast map[string]uint64
+	// cutIDs stamps a table's cut by id (tailFloor.cutID, #3497).
+	cutIDs map[string]uint64
 	// fillGate holds a table's Fill (a build in flight) until the channel is
 	// closed or the build's context ends (fillDeaf: only the channel, a read
 	// that finishes after it was no longer wanted); fillEntered is told the
@@ -232,6 +234,7 @@ func (f *fakeIndex) Cut(t views.BaselineTable) (tailFloor, string) {
 	if last, ok := f.cutLast[key]; ok {
 		c.lastEventID = last
 	}
+	c.cutID = f.cutIDs[key]
 	return c, ""
 }
 
@@ -305,6 +308,25 @@ func (t *fakeTail) PruneThrough(anchor query.BinlogPos, afterID uint64) (int, er
 	n := 0
 	for k, ev := range t.keys {
 		if !anchor.AtOrBefore(query.BinlogPos{File: ev.BinlogFile, Pos: ev.StartPos}) || afterID != 0 && ev.EventID <= afterID {
+			delete(t.keys, k)
+			delete(t.dirty, k)
+			n++
+		}
+	}
+	t.needFull = true
+	return n, nil
+}
+
+// PruneThroughID is reconstruct.Tail's rule by id (#3497): positions play no
+// part.
+func (t *fakeTail) PruneThroughID(afterID uint64) (int, error) {
+	if t.pruneErr != nil {
+		return 0, t.pruneErr
+	}
+	t.prunes++
+	n := 0
+	for k, ev := range t.keys {
+		if ev.EventID <= afterID {
 			delete(t.keys, k)
 			delete(t.dirty, k)
 			n++
