@@ -252,7 +252,7 @@ func (g *Generator) checkExtensionTypes(rows []query.ResultRow) error {
 			return nil
 		}
 		if reason, ok := r.ExclusionReason(schema, table); ok && metadata.IsExtensionTypeReason(reason) {
-			return metadata.ExtensionTypeRefusalError(schema, table, reason, "no reversal SQL is generated")
+			return metadata.ExtensionTypeRefusalError(schema, table, reason, "no reversal SQL is generated for it")
 		}
 		return nil
 	}

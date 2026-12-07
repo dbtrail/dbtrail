@@ -12,18 +12,23 @@ import (
 )
 
 // CheckExtensionTypeRows is the check every surface that folds or shows
-// captured rows of one table runs right after reading them (#3467). It refuses rows of schema.table read from the index
-// when the newest snapshot leaves the table out for a column of an extension
-// type, or when any of the rows was captured under a snapshot that held such
-// a column (its schema_version): a build before #3467 stored that column's
-// bytes as broken text, and folding such a row gives a wrong value. what is
-// the thing not done, for the message.
+// captured rows of one table runs right after reading them (#3467). It
+// refuses the rows when any of them was captured under a snapshot that held
+// a column of an extension type (its schema_version): only a build before
+// #3467 captured such a table, and it stored that column's bytes as broken
+// text, so folding or showing such a row gives a wrong value, also after the
+// column was dropped. A table left out now has no rows to refuse. Rows with
+// no schema version (captured before it was recorded) are not checked, and
+// with none to check nothing is read. what is the thing not done.
 func CheckExtensionTypeRows(ctx context.Context, db *sql.DB, schema, table string, rows []query.ResultRow, what string) error {
 	return checkExtensionTypes(ctx, db, schema, table, rowVersions(schema, table, rows, nil), what)
 }
 
 func checkExtensionTypes(ctx context.Context, db *sql.DB, schema, table string, versions []int, what string) error {
-	reason, err := metadata.ExtensionTypeRefusal(ctx, db, schema, table, versions...)
+	if len(versions) == 0 {
+		return nil
+	}
+	reason, err := metadata.ExtensionColumnsAt(ctx, db, schema, table, versions)
 	if err != nil {
 		return fmt.Errorf("could not check %s.%s for columns of an extension type: %w", schema, table, err)
 	}
@@ -49,23 +54,18 @@ func rowVersions(schema, table string, rows []query.ResultRow, seen map[uint32]b
 }
 
 // extensionRowGuard is CheckExtensionTypeRows across the pages of one fold:
-// the newest snapshot is read once, and each schema version once.
+// each schema version is read once.
 type extensionRowGuard struct {
 	db            *sql.DB
 	schema, table string
-	started       bool
 	seen          map[uint32]bool
 }
 
 func (g *extensionRowGuard) check(ctx context.Context, page []query.ResultRow) error {
 	versions := rowVersions(g.schema, g.table, page, g.seen)
-	if g.started && len(versions) == 0 {
-		return nil
-	}
 	if err := checkExtensionTypes(ctx, g.db, g.schema, g.table, versions, "the table is not reconstructed"); err != nil {
 		return err
 	}
-	g.started = true
 	if g.seen == nil {
 		g.seen = make(map[uint32]bool)
 	}

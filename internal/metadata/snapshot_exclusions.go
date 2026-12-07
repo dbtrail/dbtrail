@@ -361,7 +361,7 @@ func IdentEqualFold(a, b string) bool {
 // strict sql_mode would fail the whole snapshot, which on the DDL hook stops
 // capture. And on an index whose default character set is not utf8mb4, where
 // reason took that character set, a column name it cannot hold fails with
-// ERROR 1366 the same way: the row is then written again with every
+// ERROR 1366 or 3988 the same way: the row is then written again with every
 // character past ASCII as "?", and the reason still says what and why.
 func insertSnapshotExclusion(tx execQuerier, snapshotID int, e snapshotExclusion, hasPKColumn bool) error {
 	insert := func(reason string) error {
@@ -383,7 +383,7 @@ func insertSnapshotExclusion(tx execQuerier, snapshotID int, e snapshotExclusion
 	reason := fitExclusionReason(e.reason)
 	err := insert(reason)
 	var me *mysql.MySQLError
-	if errors.As(err, &me) && me.Number == 1366 {
+	if errors.As(err, &me) && (me.Number == 1366 || me.Number == 3988) {
 		if ascii := asciiReason(reason); ascii != reason {
 			err = insert(ascii)
 		}

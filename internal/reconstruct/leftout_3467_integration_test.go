@@ -90,6 +90,9 @@ func TestRefreshLeavesOutExtensionTypedTables_3467(t *testing.T) {
 				t.Fatalf("the update must publish the other table: err=%v failures=%+v", err, failures)
 			}
 			outcomes := reconstruct.RefreshOutcomes(tables, reports, failures)
+			for _, r := range reports {
+				t.Logf("report %s.%s files=%v left_out=%q", r.Schema, r.Table, r.Files, r.LeftOut)
+			}
 			for _, o := range outcomes {
 				t.Logf("%s: %s %s", o.Table, o.Verdict, o.Detail)
 			}

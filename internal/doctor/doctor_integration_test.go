@@ -113,7 +113,8 @@ func TestBuildRegistersThePrimaryKeyCheck(t *testing.T) {
 }
 
 // The extension-type check (#3467) runs in a real report, beside the key and
-// engine checks, and passes on a plain MySQL: no built-in type has a dot.
+// engine checks, and finds nothing on a plain MySQL: no built-in type has a
+// dot (SKIP when the scope shows no table).
 func TestBuildRegistersTheExtensionTypeCheck_3467(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 
@@ -122,8 +123,8 @@ func TestBuildRegistersTheExtensionTypeCheck_3467(t *testing.T) {
 		if c.Name != ExtensionTypeCheckName {
 			continue
 		}
-		if c.Status != StatusPass {
-			t.Errorf("%q on a plain MySQL = %v (%s), want PASS", ExtensionTypeCheckName, c.Status, c.Detail)
+		if c.Status == StatusFail || c.Status == StatusWarn {
+			t.Errorf("%q on a plain MySQL = %v (%s), want PASS or SKIP", ExtensionTypeCheckName, c.Status, c.Detail)
 		}
 		return
 	}

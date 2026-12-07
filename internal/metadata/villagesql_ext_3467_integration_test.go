@@ -114,11 +114,9 @@ func TestIntegrationVillageSQLExtensionTypes_3467(t *testing.T) {
 	if _, err := r.Resolve(schema, "ukeys"); err == nil || !strings.Contains(err.Error(), "column k is vsql_uuid.uuid") {
 		t.Errorf("Resolve(ukeys) = %v", err)
 	}
-	if reason, err := ExtensionTypeRefusal(context.Background(), indexDB, schema, "items"); err != nil || !IsExtensionTypeReason(reason) {
-		t.Errorf("ExtensionTypeRefusal(items) = %q, %v", reason, err)
-	}
-	if reason, err := ExtensionTypeRefusal(context.Background(), indexDB, schema, "orders"); err != nil || reason != "" {
-		t.Errorf("ExtensionTypeRefusal(orders) = %q, %v; want nothing", reason, err)
+	left, err := ExtensionTypeExcludedTables(context.Background(), indexDB)
+	if err != nil || !IsExtensionTypeReason(left[schema+".items"]) || left[schema+".orders"] != "" {
+		t.Errorf("ExtensionTypeExcludedTables = %v, %v; want items and not orders", left, err)
 	}
 
 	// An ALTER that adds one, written bare: the next snapshot (the DDL hook's)

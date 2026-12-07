@@ -168,68 +168,28 @@ func (r *Resolver) excludeExtensionTypedTables() {
 	}
 }
 
-// ExtensionTypeRefusal reports why schema.table must not be read back from
-// the index, or "" when nothing stops it: the table is recorded as left out
-// for a column of an extension type, or a snapshot still holds such a column
-// for it. It reads the newest snapshot and every snapshot in also (the ones
-// the events at hand were captured under), so an event a build before #3467
-// stored with such a column is refused too, not turned into a wrong value.
-//
-// Recovery and reconstruction call it before they build anything: neither
-// can write a value of such a type back, and the bytes such a build stored
-// are not the value.
-func ExtensionTypeRefusal(ctx context.Context, db *sql.DB, schema, table string, also ...int) (string, error) {
-	var latest int
-	if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(snapshot_id), 0) FROM schema_snapshots").Scan(&latest); err != nil {
-		// No schema_snapshots at all: nothing was ever snapshotted, so
-		// nothing records such a column. Any other error is said.
-		var me *mysql.MySQLError
-		if errors.As(err, &me) && me.Number == 1146 {
-			return "", nil
-		}
-		return "", fmt.Errorf("metadata: read the newest schema snapshot: %w", err)
-	}
-	ids := []any{}
+// ExtensionColumnsAt reports, as an exclusion reason, the columns of an
+// extension type that any of the snapshots ids held for schema.table, or ""
+// when none did. Recovery, reconstruction and the shim call it with the
+// snapshots the rows they read were captured under (schema_version): only a
+// build before #3467 wrote such a column into a snapshot, and the rows it
+// captured under one hold that column's bytes as broken text, also after the
+// column was dropped. A build with #3467 never captures such a table, so a
+// table left out now has no rows to read. No ids, no query.
+func ExtensionColumnsAt(ctx context.Context, db *sql.DB, schema, table string, ids []int) (string, error) {
+	var args []any
 	seen := map[int]bool{}
-	for _, id := range append([]int{latest}, also...) {
+	for _, id := range ids {
 		if id > 0 && !seen[id] {
 			seen[id] = true
-			ids = append(ids, id)
+			args = append(args, id)
 		}
 	}
-	if len(ids) == 0 {
+	if len(args) == 0 {
 		return "", nil
 	}
-	in := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
-	args := append(append([]any{}, ids...), schema, table)
-
-	var hasExclusions bool
-	if err := db.QueryRowContext(ctx,
-		"SELECT COUNT(*) > 0 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'snapshot_exclusions'",
-	).Scan(&hasExclusions); err != nil {
-		return "", fmt.Errorf("metadata: check snapshot_exclusions table: %w", err)
-	}
-	if hasExclusions {
-		rows, err := db.QueryContext(ctx,
-			"SELECT reason FROM snapshot_exclusions WHERE snapshot_id IN ("+in+") AND schema_name = ? AND table_name = ?", args...)
-		if err != nil {
-			return "", fmt.Errorf("metadata: read snapshot_exclusions for %s.%s: %w", schema, table, err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var reason string
-			if err := rows.Scan(&reason); err != nil {
-				return "", fmt.Errorf("metadata: scan snapshot_exclusions row: %w", err)
-			}
-			if IsExtensionTypeReason(reason) {
-				return reason, nil
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return "", fmt.Errorf("metadata: iterate snapshot_exclusions: %w", err)
-		}
-	}
-
+	in := strings.TrimRight(strings.Repeat("?,", len(args)), ",")
+	args = append(args, schema, table)
 	rows, err := db.QueryContext(ctx,
 		"SELECT column_name, data_type FROM schema_snapshots WHERE snapshot_id IN ("+in+") AND schema_name = ? AND table_name = ? AND data_type LIKE '%_._%' ORDER BY snapshot_id DESC, ordinal_position",
 		args...)
@@ -264,7 +224,7 @@ type extensionTypeError struct{ schema, table, reason, what string }
 
 func (e *extensionTypeError) Error() string {
 	return fmt.Sprintf("%s.%s has a column of a type a server extension defines (%s): DBTrail does not capture or read values of such types, "+
-		"and any it stored before this check are not the real values, so %s for this table", e.schema, e.table, e.reason, e.what)
+		"and any it stored before this check are not the real values, so %s", e.schema, e.table, e.reason, e.what)
 }
 
 func (e *extensionTypeError) Is(target error) bool { return target == ErrExtensionType }

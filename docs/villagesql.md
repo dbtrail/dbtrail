@@ -11,13 +11,17 @@ column whose type an extension defines (`UUID` from `vsql_uuid`, `INET`,
 the copy, and undo and point-in-time reads refuse it. Every other table of the
 server is recorded as usual. Such a value reaches DBTrail as raw bytes it
 cannot turn back into the value, so DBTrail leaves the table out rather than
-keep a wrong one. `server add`, `doctor` and the web interface name each table,
-column and type (the check "No column of an extension type"), and the capture
-log says it once.
+keep a wrong one. `server add` and `doctor` name each such table with every
+such column and its type (the check "No column of an extension type"); the
+web interface and the capture log name the table and its first such column.
 
-An `ALTER TABLE` that adds such a column leaves the table out from then on.
-One that drops it brings the table back to capture from its next change; the
-copy gets it back at its next full read (`dbtrail snapshot run <name>`).
+An `ALTER TABLE` that adds such a column leaves the table out from then on:
+the next update of the copy publishes every other table without it. One that
+drops it brings the table back to capture from its next change, and the copy
+counts it as a new table, read at the next full read the schedule allows
+(`dbtrail snapshot run <name>` reads it now). Changes an earlier version of
+DBTrail stored while the table had such a column are refused by undo and
+point-in-time reads.
 
 VillageSQL calls itself alpha.
 
