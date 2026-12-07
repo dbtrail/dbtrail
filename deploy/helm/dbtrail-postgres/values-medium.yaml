@@ -1,0 +1,21 @@
+# Medium: one 16 GB node. helm install ... -f values-medium.yaml
+# Measured on EKS with sources of 5 and 50 GB (docs/capacity.md). A 50 GB
+# source needs version 0.169.0 or later for its first copy to fit here.
+console:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "2GB"}
+  resources:
+    requests: {cpu: "1", memory: 5000M}
+    limits: {memory: 5000M}
+router:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "2GB"}
+  resources:
+    requests: {cpu: 1500m, memory: 4800M}
+    limits: {memory: 4800M}
+state:
+  size: 120Gi
+historyStore:
+  bufferPool: 900M
+  resources:
+    requests: {cpu: 750m, memory: 3600M}
+    limits: {memory: 3600M}
+  size: 50Gi

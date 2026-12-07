@@ -143,6 +143,21 @@ has "$notes" "run client --rm -it --image=mysql:8.4.9 -- mysql -h t-mysql -P 330
 has "$notes" "type it even"
 hasnot "$notes" "-u dbtrail -p --name"
 
+# The three sizes (docs/capacity.md, values-*.yaml): each lints, renders the
+# memory limits it sets, and fits its node (8, 16, 32 GiB) with room for the
+# node's own pods: the three limits (M = 10^6 bytes) add up to at most 85%
+# of its GiB.
+for size in small:8 medium:16 large:32; do
+  f="$chart/values-${size%%:*}.yaml"; gb=${size##*:}
+  helm lint --strict "$chart" -f "$f" >/dev/null || fail "$f does not lint"
+  r=$(helm template t "$chart" -f "$f") || { fail "$f does not render"; continue; }
+  lim=$(grep -oE 'limits: \{memory: [0-9]+M\}' "$f" | grep -oE '[0-9]+') || true
+  [ "$(wc -l <<<"$lim")" = 3 ] || fail "$f: not three memory limits"
+  for m in $lim; do has "$r" "${m}M"; done
+  sum=$(awk '{s+=$1} END {print s}' <<<"$lim")
+  [ "$sum" -le $((gb * 1073741824 / 1000000 * 85 / 100)) ] || fail "$f: limits add up to ${sum}M, more than 85% of ${gb} GiB"
+done
+
 # The chart is the newest release (the release commit sets it), and the check
 # itself does what it says.
 bash check-version.sh || fail "Chart.yaml is not the newest release of docs/CHANGELOG.md"
