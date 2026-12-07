@@ -21,10 +21,12 @@ func TestGenerateSQLFromRows_refusesExtensionTypedTable_3467(t *testing.T) {
 	const reason = "extension type: column u is vsql_uuid.uuid"
 	orders := &metadata.TableMeta{Schema: "shop", Table: "orders", Columns: []metadata.ColumnMeta{{Name: "id", OrdinalPosition: 1, IsPK: true}}}
 	items := &metadata.TableMeta{Schema: "shop", Table: "items", Columns: []metadata.ColumnMeta{{Name: "id", OrdinalPosition: 1, IsPK: true}}}
-	// Newest snapshot: items left out. Snapshot 10 (row captured under it):
-	// items clean, as after the column was dropped and the snapshot taken.
-	left := metadata.NewResolverFromTablesAtExcluding(20, time.Time{}, map[string]*metadata.TableMeta{"shop.orders": orders}, map[string]string{"shop.items": reason})
-	clean := metadata.NewResolverFromTables(10, map[string]*metadata.TableMeta{"shop.orders": orders, "shop.items": items})
+	leftAs := func(id int) *metadata.Resolver {
+		return metadata.NewResolverFromTablesAtExcluding(id, time.Time{}, map[string]*metadata.TableMeta{"shop.orders": orders}, map[string]string{"shop.items": reason})
+	}
+	cleanAs := func(id int) *metadata.Resolver {
+		return metadata.NewResolverFromTables(id, map[string]*metadata.TableMeta{"shop.orders": orders, "shop.items": items})
+	}
 
 	itemRow := query.ResultRow{EventID: 1, SchemaName: "shop", TableName: "items", EventType: parser.EventDelete,
 		SchemaVersion: 10, PKValues: "1", RowBefore: map[string]any{"id": 1}}
@@ -35,8 +37,9 @@ func TestGenerateSQLFromRows_refusesExtensionTypedTable_3467(t *testing.T) {
 		name          string
 		latest, atRow *metadata.Resolver
 	}{
-		{"left out in the newest snapshot", left, clean},
-		{"left out in the row's own snapshot", clean, left},
+		// The rows were captured under snapshot 10; the newest is 20.
+		{"left out in the newest snapshot", leftAs(20), cleanAs(10)},
+		{"left out in the row's own snapshot", cleanAs(20), leftAs(10)},
 	} {
 		g := New(new(sql.DB), tc.latest)
 		g.cache = map[uint32]*metadata.Resolver{10: tc.atRow}
