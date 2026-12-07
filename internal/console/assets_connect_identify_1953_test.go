@@ -159,6 +159,10 @@ func TestConnectTileWords(t *testing.T) {
     rdsProxy: [{ version: "8.0.39", proxy: "rds_proxy", managed: "rds" }, "mysql"],
     notAllowed: [{ server_error: 1130 }, "mysql"],
     tidb: [{ version: "8.0.11-TiDB-v7.5.1" }, "mysql"],
+    village84: [{ version: "8.4.11-villagesql-0.0.8", flavor: "mysql" }, "mysql"],
+    village97: [{ version: "9.7.2-villagesql-0.0.8", flavor: "mysql" }, "mysql"],
+    villageUpper: [{ version: "8.4.11-VillageSQL-0.0.8", flavor: "mysql" }, "mysql"],
+    villageChosenMaria: [{ version: "8.4.11-villagesql-0.0.8", flavor: "mysql" }, "mariadb"],
   };
   const out = {};
   for (const [k, [id, fl]] of Object.entries(ids)) {
@@ -185,12 +189,19 @@ func TestConnectTileWords(t *testing.T) {
 		"rdsProxy":    "MySQL on Amazon RDS",
 		"notAllowed":  "MySQL",
 		"tidb":        "MySQL",
+		// VillageSQL (#3466): its name, and the code base's number, which is
+		// all the greeting says (both 8.4 bases send the same string).
+		"village84":    "VillageSQL (8.4)",
+		"village97":    "VillageSQL (9.7)",
+		"villageUpper": "VillageSQL (8.4)",
+		// A flavor the person chose over what was read is said as chosen.
+		"villageChosenMaria": "MariaDB",
 	} {
 		if got[k].Title != want {
 			t.Errorf("%s: title %q, want %q", k, got[k].Title, want)
 		}
 	}
-	for _, k := range []string{"mariaRDS", "mysql", "aurora"} {
+	for _, k := range []string{"mariaRDS", "mysql", "aurora", "village84", "village97"} {
 		if got[k].Note != "" {
 			t.Errorf("%s: a flavor read from the greeting is offered as a choice: %q", k, got[k].Note)
 		}

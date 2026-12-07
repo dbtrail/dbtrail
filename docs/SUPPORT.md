@@ -153,6 +153,7 @@ at a non-MySQL server is **not** supported.
 | Source | Status | Capture mechanism | Guide |
 |---|---|---|---|
 | **MySQL** 8.0, 8.4 and 9.7 LTS (incl. Percona, RDS, Aurora, Cloud SQL) | Supported | ROW-format binlog over the replication protocol | [streaming.md](./streaming.md) |
+| **VillageSQL** 0.0.8 (MySQL 8.4, Percona Server 8.4 and MySQL 9.7 bases) | Supported for tables whose columns use only MySQL's own types; columns of types an extension defines are not supported yet ([#3467](https://github.com/dbtrail/dbtrail/issues/3467)) | Same as MySQL | [villagesql.md](./villagesql.md) |
 | **MariaDB** 10.11+ (10.11, 11.4, 11.8 and 12.3 tested) | Supported | ROW-format binlog (MariaDB GTID) | [mariadb.md](./mariadb.md) |
 | **PostgreSQL** 15 to 18 (14 may work, best effort) | Supported, via the separate `bintrail-pg` binary | Logical replication (`pgoutput`) | [postgres.md](./postgres.md) |
 

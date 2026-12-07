@@ -167,6 +167,7 @@ All of them: [Limitations](https://www.dbtrail.com/docs/limitations/).
 |---|---|---|
 | MySQL 8.0, 8.4, 9.7 | Yes | Yes |
 | Percona Server for MySQL 8.0, 8.4, 9.7 | Yes | Yes |
+| VillageSQL 0.0.8 (tables with MySQL's own types) | Yes. See [VillageSQL source](docs/villagesql.md) | Yes |
 | Amazon RDS for MySQL | Yes (verified) | Yes (verified) |
 | Amazon Aurora MySQL | Yes (verified) | Yes (verified) |
 | Google Cloud SQL for MySQL | Should work, please report issues | Should work |
