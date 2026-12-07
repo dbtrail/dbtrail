@@ -1446,6 +1446,9 @@ type tableDeltaPublish struct {
 	// already holds (idWindow.repeats, #3497): the arithmetic is then logged
 	// and not checked.
 	repeats string
+	// added is the columns added inside the window, filled in by a rewrite
+	// (#3520); nil when there are none.
+	added *addedColumnsPlan
 }
 
 // foldedFromChain is the source read of the state a run with deltas on folds
@@ -1514,6 +1517,19 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 		FoldedFrom:       foldedFromChain(p),
 	}
 	newBase := filepath.Join(p.cfg.snapshotDir, p.schema, p.table+".parquet")
+
+	// Columns added inside the window (#3520): a delta keeps the base file and
+	// its CREATE TABLE as they are, so the table is rewritten from the copy
+	// with them filled in, and a new chain starts from that file.
+	if p.added != nil {
+		in.CreateTableSQL, in.Added = p.added.CreateTableSQL, p.added
+		reserved := ""
+		if cols, err := baseline.ParseSchemaText(in.CreateTableSQL); err == nil {
+			reserved = reservedDeltaColumn(cols)
+		}
+		return rewriteWithEmptyDelta(ctx, p, in, newBase,
+			"column(s) "+p.added.names()+" added since the backup file was written", reserved != "", rep)
+	}
 
 	hasAnchor := p.cfg.cut != nil || (p.anchorMeta.BinlogFile != "" && p.anchorMeta.BinlogPos > 0)
 	reserved := ""

@@ -139,6 +139,11 @@ func (f addedColumnFold) run(t *testing.T) ([]reconstruct.TableFailure, error) {
 func TestFold_beforeAnAddedColumn(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	const addD = "ALTER TABLE t ADD COLUMN d INT"
+	// addDExpr adds d with a default #3520 does not fill in (an expression),
+	// so a d added inside the window still refuses, and the cases below keep
+	// showing that #1675 does not exempt it. A plain addD there is filled in
+	// by #3520 and publishes (the last case).
+	const addDExpr = "ALTER TABLE t ADD COLUMN d INT DEFAULT (id + 1)"
 	// A change on another table between the target and the DDL: the first
 	// event past the target, so the cut lands at its start, before the DDL.
 	between := addedColumnEvent{at: 40 * time.Second, start: 300, end: 400}
@@ -190,29 +195,43 @@ func TestFold_beforeAnAddedColumn(t *testing.T) {
 	// first reason found, and the plainest one.
 	t.Run("the target is after the DDL and its snapshot", func(t *testing.T) {
 		failures, err := addedColumnFold{target: 2 * time.Minute, snapshotAt: 60 * time.Second,
-			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addD},
+			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addDExpr},
 			events: []addedColumnEvent{between, after}}.run(t)
-		refuses(t, failures, err, "the schema snapshot in effect at the target already has d")
+		refuses(t, failures, err, "the schema snapshot in effect at the target already has d", "expression")
 	})
 	t.Run("g: the target is in the second of the DDL and its snapshot", func(t *testing.T) {
 		failures, err := addedColumnFold{target: 60 * time.Second, snapshotAt: 60 * time.Second,
-			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addD},
+			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addDExpr},
 			events: []addedColumnEvent{between, after}}.run(t)
-		refuses(t, failures, err, "the schema snapshot in effect at the target already has d")
+		refuses(t, failures, err, "the schema snapshot in effect at the target already has d", "expression")
 	})
 	// With no snapshot until later, the recorded statement is what refuses,
 	// by the index server's own comparison of detected_at with the target.
 	t.Run("the target is after the DDL, which left no snapshot", func(t *testing.T) {
 		failures, err := addedColumnFold{target: 2 * time.Minute, snapshotAt: time.Hour,
-			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addD, noSnapshot: true},
+			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addDExpr, noSnapshot: true},
 			events: []addedColumnEvent{between, after}}.run(t)
-		refuses(t, failures, err, "is not after the target by both its time and its binlog position")
+		refuses(t, failures, err, "is not after the target by both its time and its binlog position", "expression")
 	})
 	t.Run("g: the target is in the second of the DDL, which left no snapshot", func(t *testing.T) {
 		failures, err := addedColumnFold{target: 60 * time.Second, snapshotAt: time.Hour,
-			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addD, noSnapshot: true},
+			ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addDExpr, noSnapshot: true},
 			events: []addedColumnEvent{between, after}}.run(t)
-		refuses(t, failures, err, "is not after the target by both its time and its binlog position")
+		refuses(t, failures, err, "is not after the target by both its time and its binlog position", "expression")
+	})
+	// #3520: the same column with nothing to prove past what the statement
+	// says (nullable, no default) is filled in with NULL and publishes.
+	t.Run("the target is after the DDL of a plain nullable column: filled in", func(t *testing.T) {
+		for _, noSnapshot := range []bool{false, true} {
+			snapAt := 60 * time.Second
+			if noSnapshot {
+				snapAt = time.Hour
+			}
+			failures, err := addedColumnFold{target: 2 * time.Minute, snapshotAt: snapAt,
+				ddl:    &addedColumnDDL{at: 60 * time.Second, pos: 500, table: "t", query: addD, noSnapshot: noSnapshot},
+				events: []addedColumnEvent{between, after}}.run(t)
+			publishes(t, failures, err)
+		}
 	})
 	t.Run("g: no change was captured between the target and the DDL, so the cut is past it", func(t *testing.T) {
 		failures, err := addedColumnFold{target: 30 * time.Second, snapshotAt: 60 * time.Second,

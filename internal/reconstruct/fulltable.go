@@ -1707,6 +1707,18 @@ func ReconstructTable(
 	// mode: a mydumper dump is read by a human or myloader against a table they
 	// chose, while a baseline is picked up automatically by every later
 	// reconstruct.
+	//
+	// The window the DDL checks place statements in (3b, and the added
+	// columns below): by position as well as by time (#1912). The anchor is
+	// the BASE's, the start of everything this run replays whether or not it
+	// resumes from a delta, and the cut is the run's (nil outside Parquet
+	// mode). The mark comes from the same footer as the anchor it qualifies.
+	ddlWin := DDLWindow{Since: snapshotTime, Until: cfg.At, Anchor: AnchorOf(bmeta), Cut: cfg.cut, Mark: ParseDDLMark(bmeta.DDLMark)}
+	// createSQL is the CREATE TABLE this run publishes: the backup's, or the
+	// backup's with the columns added inside the window (#3520), which added
+	// then fills in.
+	createSQL := bmeta.CreateTableSQL
+	var added *addedColumnsPlan
 	if cfg.OutputFormat == OutputFormatParquet {
 		// Types only against a schema snapshot taken after this baseline and in
 		// effect at the target (see checkBaselineSchemaCurrent).
@@ -1731,8 +1743,24 @@ func ReconstructTable(
 		// Names against the latest snapshot, less the columns proven to have
 		// been added after the target (#1675). Unproven, they stay and refuse.
 		namesTM, unplaced := foldNamesAtTarget(ctx, db, cfg, bmeta, tm, asOf, schema, table)
-		if err := checkBaselineSchemaCurrent(bmeta.CreateTableSQL, namesTM, typesTM, schema, table); err != nil {
-			return nil, explainUnplacedColumns(err, unplaced)
+		if err := checkBaselineSchemaCurrent(createSQL, namesTM, typesTM, schema, table); err != nil {
+			// Columns added inside the window are filled in, not read from
+			// the source again, when the index proves what they hold (#3520).
+			// The new CREATE TABLE must then pass the same check; if it does
+			// not, the refusal is the one above, with the reason.
+			plan, why := planAddedColumns(ctx, addedColumnsInput{
+				DB: db, Schema: schema, Table: table, CreateSQL: createSQL, Names: namesTM,
+				SystemVersioned: sv != nil, Window: ddlWin,
+			})
+			if plan != nil {
+				if perr := checkBaselineSchemaCurrent(plan.CreateTableSQL, namesTM, typesTM, schema, table); perr != nil {
+					plan, why = nil, "with them added, the table still differs from the schema snapshot: "+perr.Error()
+				}
+			}
+			if plan == nil {
+				return nil, explainAddedColumns(explainUnplacedColumns(err, unplaced), why)
+			}
+			createSQL, added = plan.CreateTableSQL, plan
 		}
 		// A DDL on this table that ran between the CREATE TABLE and the target
 		// but was recorded after the target (capture behind, #1667) is not in
@@ -1752,9 +1780,14 @@ func ReconstructTable(
 			if t, rerr := resolveSnapshotTable(db, resolver, ddlSnap, schema, table); rerr != nil {
 				slog.Warn("the schema snapshot taken for a DDL before the target does not describe this table; column types are not compared with it",
 					"schema", schema, "table", table, "snapshot_id", ddlSnap, "error", rerr)
-			} else if err := checkBaselineSchemaCurrent(bmeta.CreateTableSQL, namesTM, t, schema, table); err != nil {
+			} else if err := checkBaselineSchemaCurrent(createSQL, namesTM, t, schema, table); err != nil {
 				return nil, explainUnplacedColumns(err, unplaced)
 			}
+		}
+		if added != nil {
+			slog.Info("columns added since the backup are filled in from the recorded ALTER TABLE; "+
+				"the table is written again from the copy, not read from the source",
+				"schema", schema, "table", table, "columns", added.names())
 		}
 		// A gapped ancestor taints every descendant: the events it lost are
 		// still lost. Warn on READ as well as stamping on write, so an operator
@@ -1778,12 +1811,7 @@ func ReconstructTable(
 	// ── 3b. Refuse if a TRUNCATE/DROP/RENAME hit this table in the window ──
 	// TRUNCATE/DROP emit no row events (#764): without this check the merge
 	// below would replay the baseline straight through and silently
-	// resurrect rows the DDL actually deleted.
-	// By position as well as by time (#1912): the anchor is the BASE's, the
-	// start of everything this run replays whether or not it resumes from a
-	// delta, and the cut is the run's (nil outside Parquet mode).
-	// The mark comes from the same footer as the anchor it qualifies.
-	ddlWin := DDLWindow{Since: snapshotTime, Until: cfg.At, Anchor: AnchorOf(bmeta), Cut: cfg.cut, Mark: ParseDDLMark(bmeta.DDLMark)}
+	// resurrect rows the DDL actually deleted. ddlWin is defined at 3a-bis.
 	if err := CheckDestructiveDDL(ctx, db, schema, table, ddlWin); err != nil {
 		return nil, err
 	}
@@ -1896,6 +1924,14 @@ func ReconstructTable(
 	// ── 3d. The first update after a full read, capture behind the read ────
 	// After every refusal above (a TRUNCATE in the window still refuses), and
 	// before the fetch and the archive record: see postponeAfterFullRead.
+	if idw.postpone && added != nil {
+		// Carried forward as the read left it, the table would keep the old
+		// CREATE TABLE. The plan proved its ADDs after the read's anchor and
+		// at or before a cut capture has not passed the read by, so this
+		// cannot happen; if it does, refuse as before (#3520).
+		return nil, fmt.Errorf("%w: %s.%s: column(s) %s were added since the backup, and capture has not passed the full read yet",
+			ErrSchemaChanged, schema, table, added.names())
+	}
 	if idw.postpone {
 		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, readAt, rep)
 		if err != nil {
@@ -2086,6 +2122,7 @@ func ReconstructTable(
 			currentGenerated: generatedByName(tm.Columns), streamCaptured: captured,
 			repeats: idw.repeats,
 			ddlMark: stampMark,
+			added:   added,
 		}, rep)
 		if err != nil {
 			return nil, err
@@ -2108,7 +2145,9 @@ func ReconstructTable(
 	// for why a known gap disqualifies a table from being carried at all.
 	// Not across a narrowing ALTER (#2735): carrying the file forward keeps
 	// every row without reading it, and the merge below checks each one.
-	if !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
+	// Nor with columns added in the window (#3520): the file carried would
+	// keep the old CREATE TABLE and lack them.
+	if added == nil && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
 		linked, cerr := carryForward(ctx, baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
@@ -2141,7 +2180,8 @@ func ReconstructTable(
 	// The merge loop is extracted so it can be unit-tested without MySQL.
 	in := mergeInput{
 		LocalBaselinePath: localPath,
-		CreateTableSQL:    bmeta.CreateTableSQL,
+		CreateTableSQL:    createSQL,
+		Added:             added,
 		Schema:            schema,
 		Table:             table,
 		PKCols:            pkCols,
@@ -2395,6 +2435,17 @@ func prepareMerge(ctx context.Context, in mergeInput) ([]string, error) {
 // the fold's own map is empty.
 func checkPostBaselineColumns(in mergeInput, changes map[string]*query.ResultRow, colNames []string) error {
 	extra := postBaselineColumnsOf(changes, colNames, in.Packed)
+	if in.Added != nil && len(extra) > 0 {
+		// The columns added inside the window are expected in the images
+		// after the ADD (#3520); only they are.
+		kept := extra[:0]
+		for _, col := range extra {
+			if !in.Added.has(col) {
+				kept = append(kept, col)
+			}
+		}
+		extra = kept
+	}
 	if in.PG && len(in.PGGenerated) > 0 && len(extra) > 0 {
 		kept := extra[:0]
 		for _, col := range extra {
@@ -2453,6 +2504,10 @@ type mergeInput struct {
 	Schema            string
 	Table             string
 	PKCols            []metadata.ColumnMeta
+	// Added, when set, is the columns added inside the window that this merge
+	// fills in (#3520). CreateTableSQL is then the NEW statement, with them;
+	// the backup file lacks them, and a row without one gets its fill.
+	Added *addedColumnsPlan
 	// Narrowings checks each emitted row against the narrowing ALTERs in the
 	// window (#2735); nil checks nothing.
 	Narrowings *CharsetNarrowings
