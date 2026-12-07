@@ -788,6 +788,24 @@ page.
   to do: no snapshot yet (`snapshot run <server>`), DBTrail not answering, a
   token or permission refused (the file needs `settings:read`). Then, in
   DuckDB: `.read views.sql`. With Docker: `./dbtrail views shop > views.sql`.
+- `recover <server> --schema <schema> [filters]` writes the SQL that undoes
+  recorded changes: the script the **Undo** of the web interface gives, made
+  by the same route (`POST /api/recover`) and recorded in the audit trail the
+  same way (`recover.generate`). It runs nothing. The filters are the route's:
+  `--table`, `--pk` (needs `--table`), `--event-type`, `--gtid`, `--since`,
+  `--until` (UTC unless the time carries an offset), `--changed-column`,
+  `--limit` (the newest changes of the window, 1000 by default, at most
+  10000) and `--limit-per-pk`. `--schema` is required; for a PostgreSQL
+  server it is usually `public`. The script goes to standard output, or to
+  the file `--output` names (mode 0600). What it undoes, and every warning
+  that makes it partial, goes to standard error. On any failure nothing is
+  written. With Docker, save it with `>`, since `--output` would write inside
+  the container:
+
+  ```sh
+  sudo dbtrail recover shop --schema shop --table orders --event-type DELETE \
+    --since "2026-12-07 09:00:00" > undo.sql
+  ```
 
 **The forwarding user.** With Engine Routing on, a statement the copy cannot
 answer runs on your MySQL, as a user you name per server. Without one the copy
