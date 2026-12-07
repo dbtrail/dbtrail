@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -280,6 +281,74 @@ func ExtensionTypeRefusalError(schema, table, reason, what string) error {
 // each table carries its reason: a column of an extension type is fixed
 // differently from a missing key, and its reason names the column and type.
 // Shared by the stream's DDL hook and `bintrail index`.
-const DDLSnapshotExcludedWarning = "auto-snapshot EXCLUDED tables that are not InnoDB, lack an explicit primary key, or have a column of a type a server extension defines — " +
+const DDLSnapshotExcludedWarning = "auto-snapshot EXCLUDED tables that are not InnoDB, lack an explicit primary key, or have a column of a type a server extension defines: " +
 	"their row events are not captured and they are absent from this snapshot; every other table is captured. " +
 	"Add a primary key (and use InnoDB) to capture a table left out for those; one with a column of an extension type stays out until that column is gone"
+
+// ExtensionTypeExcludedTables returns the tables ("schema.table" → reason) the
+// newest schema snapshot leaves out for a column of an extension type, and
+// those it still holds with such a column (a snapshot a build before #3467
+// wrote). The copy's check for tables new since its snapshot reads it: such a
+// table is absent from the copy on purpose, and counting it as new would ask
+// for a full read at every update that leaves it out again. An index with no
+// snapshot gives none.
+func ExtensionTypeExcludedTables(ctx context.Context, db *sql.DB) (map[string]string, error) {
+	var latest int
+	if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(snapshot_id), 0) FROM schema_snapshots").Scan(&latest); err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1146 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("metadata: read the newest schema snapshot: %w", err)
+	}
+	if latest == 0 {
+		return nil, nil
+	}
+	out := map[string]string{}
+	excluded, err := loadSnapshotExclusions(db, latest)
+	if err != nil {
+		return nil, err
+	}
+	for key, reason := range excluded {
+		if IsExtensionTypeReason(reason) {
+			out[key] = reason
+		}
+	}
+	rows, err := db.QueryContext(ctx,
+		"SELECT schema_name, table_name, column_name, data_type FROM schema_snapshots WHERE snapshot_id = ? AND data_type LIKE '%_._%' ORDER BY schema_name, table_name, ordinal_position", latest)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: read the snapshot columns: %w", err)
+	}
+	defer rows.Close()
+	legacy := map[string][]ExtensionColumn{}
+	for rows.Next() {
+		var s, t, c, d string
+		if err := rows.Scan(&s, &t, &c, &d); err != nil {
+			return nil, fmt.Errorf("metadata: scan snapshot column: %w", err)
+		}
+		if IsExtensionType(d) {
+			legacy[s+"."+t] = append(legacy[s+"."+t], ExtensionColumn{Name: c, Type: strings.TrimSpace(d)})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metadata: iterate snapshot columns: %w", err)
+	}
+	for key, cols := range legacy {
+		if _, ok := out[key]; !ok {
+			out[key] = ExtensionTypeReason(cols)
+		}
+	}
+	return out, nil
+}
+
+// WarnDDLExclusions logs DDLSnapshotExcludedWarning for the tables a snapshot
+// taken after a schema change left out, each with its reason, and nothing
+// when none was. The stream's DDL hook and `bintrail index` both call it.
+func WarnDDLExclusions(stats SnapshotStats) {
+	if len(stats.Excluded) == 0 {
+		return
+	}
+	slog.Warn(DDLSnapshotExcludedWarning,
+		"excluded_tables", DescribeExcluded(stats.Excluded),
+		"snapshot_id", stats.SnapshotID)
+}

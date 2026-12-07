@@ -81,6 +81,7 @@ func leaveOutExtensionTyped(tables []TableFiles) (kept []TableFiles, left []Left
 				"), which DBTrail does not capture or copy",
 			Schema: t.Database,
 			Name:   t.Table,
+			ExtensionType: true,
 		})
 	}
 	return kept, left

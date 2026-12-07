@@ -343,9 +343,6 @@ func MakeReconstructTool(cfg Config) func(context.Context, *mcp.CallToolRequest,
 		if err := reconstruct.CheckDestructiveDDL(ctx, t.DB, args.Schema, args.Table, ddlWin); err != nil {
 			return ErrorResult(err), nil, nil
 		}
-		if err := reconstruct.CheckExtensionTypes(ctx, t.DB, args.Schema, args.Table); err != nil {
-			return ErrorResult(err), nil, nil
-		}
 		//      CaptureGapStatus rather than CheckCaptureGap: the shared helper
 		//      swallows the finding entirely under allowGaps (it logs to stderr,
 		//      which no MCP client reads) and its refusal names a CLI flag. Here
@@ -433,6 +430,10 @@ func MakeReconstructTool(cfg Config) func(context.Context, *mcp.CallToolRequest,
 		rows, plan, skippedSources, diverged, archivesElided, err := query.FetchMergedFull(ctx, t.DB, query.New(t.DB), fmOpts)
 		if err != nil {
 			return ErrorResult(reconstructFetchError(err)), nil, nil
+		}
+		// Rows a build before #3467 stored for a column of an extension type.
+		if err := reconstruct.CheckExtensionTypeRows(ctx, t.DB, args.Schema, args.Table, rows, "the row is not reconstructed"); err != nil {
+			return ErrorResult(err), nil, nil
 		}
 		if len(rows) > MaxReconstructEvents {
 			return ErrorResult(fmt.Errorf(

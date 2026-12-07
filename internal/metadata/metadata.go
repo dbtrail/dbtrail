@@ -573,7 +573,7 @@ func (r *Resolver) Resolve(schema, table string) (*TableMeta, error) {
 			if IsExtensionTypeReason(reason) {
 				// No statement makes such a column capturable, so the
 				// primary-key advice below would be wrong (#3467).
-				return nil, fmt.Errorf("table %s.%s is excluded from snapshot %d (%s) — DBTrail does not capture a table with a column of a type a server extension defines, and re-snapshotting excludes it again; every other table is captured as usual",
+				return nil, fmt.Errorf("table %s.%s is excluded from snapshot %d (%s): DBTrail does not capture a table with a column of a type a server extension defines, and re-snapshotting excludes it again; every other table is captured as usual",
 					schema, table, r.snapshotID, reason)
 			}
 			return nil, fmt.Errorf("table %s.%s is excluded from snapshot %d (%s) — the table is not capturable as-is and re-snapshotting excludes it again; to capture it, add an explicit primary key and use InnoDB, then re-run `bintrail snapshot`; otherwise leave it out of --schemas/--tables",
@@ -1889,20 +1889,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 		// not be migrated (#1802): the exclusion itself must still land, since
 		// it is what every consumer reads to tell a permanent skip from a
 		// stale snapshot.
-		if exclusionsHavePKColumn {
-			var pkColumn any
-			if e.pkColumn != "" {
-				pkColumn = e.pkColumn
-			}
-			_, err = tx.Exec(
-				"INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason, pk_column) VALUES (?, ?, ?, ?, ?)",
-				nextID, e.schema, e.table, fitExclusionReason(e.reason), pkColumn)
-		} else {
-			_, err = tx.Exec(
-				"INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (?, ?, ?, ?)",
-				nextID, e.schema, e.table, fitExclusionReason(e.reason))
-		}
-		if err != nil {
+		if err = insertSnapshotExclusion(tx, nextID, e, exclusionsHavePKColumn); err != nil {
 			var me *mysql.MySQLError
 			if errors.As(err, &me) && me.Number == 1062 {
 				return SnapshotStats{}, fmt.Errorf("failed to insert snapshot exclusion %s.%s: snapshot_exclusions still compares names without case or accents and could not be converted (#1815; see the earlier warning): %w", e.schema, e.table, err)
@@ -2130,15 +2117,18 @@ func nothingToCaptureError(nonInnoDB, noPK []string, ext map[string][]ExtensionC
 		msgs = append(msgs, fmt.Sprintf("tables without a primary key: %s", strings.Join(noPK, ", ")))
 	}
 	why := "bintrail captures InnoDB tables with a primary key, and every table in scope lacks one or the other"
+	fix := "Give at least one of them a primary key on InnoDB (`bintrail doctor` prints the statement for each), or capture schemas that hold such a table"
 	if line := extensionTablesLine(ext); line != "" {
 		msgs = append(msgs, line)
 		why = "bintrail captures InnoDB tables with a primary key and no column of a type a server extension defines, and no table in scope is one"
 	}
+	if len(nonInnoDB) == 0 && len(noPK) == 0 {
+		// Only columns of extension types: no statement makes these capturable.
+		fix = "Capture schemas that hold a table without such a column"
+	}
 	return fmt.Errorf(
 		"no table in scope can be captured, refusing to write an empty snapshot: "+
-			why+"\n%s\n"+
-			"Give at least one of them a primary key on InnoDB (`bintrail doctor` prints the statement for each), "+
-			"or capture schemas that hold such a table",
+			why+"\n%s\n"+fix,
 		strings.Join(msgs, "\n"),
 	)
 }

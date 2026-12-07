@@ -111,3 +111,21 @@ func TestBuildRegistersThePrimaryKeyCheck(t *testing.T) {
 			"refuses to boot watch and up on a source that captures fine", PrimaryKeyCheckName, found.Detail)
 	}
 }
+
+// The extension-type check (#3467) runs in a real report, beside the key and
+// engine checks, and passes on a plain MySQL: no built-in type has a dot.
+func TestBuildRegistersTheExtensionTypeCheck_3467(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+
+	report := Build(t.Context(), testutil.BaseDSN()+"/?parseTime=true", "", "", 0)
+	for _, c := range report.Checks {
+		if c.Name != ExtensionTypeCheckName {
+			continue
+		}
+		if c.Status != StatusPass {
+			t.Errorf("%q on a plain MySQL = %v (%s), want PASS", ExtensionTypeCheckName, c.Status, c.Detail)
+		}
+		return
+	}
+	t.Fatalf("Build produced no %q check, so it never runs. Checks: %d", ExtensionTypeCheckName, len(report.Checks))
+}

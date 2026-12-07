@@ -1286,6 +1286,10 @@ func (h *Handler) runFullTable(q TimeTravelQuery) (*mysql.Result, error) {
 	if err != nil {
 		return nil, wrapFetchError(ctx, q.Type, err, h.logger)
 	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the table is not read"); err != nil {
+		return nil, err
+	}
 
 	if capped && len(rows) > cap {
 		return nil, fullTableCapError(q, cap, nil)
@@ -2104,6 +2108,10 @@ func (h *Handler) runDiff(q TimeTravelQuery) (*mysql.Result, error) {
 	})
 	if err != nil {
 		return nil, wrapFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "its changes are not shown"); err != nil {
+		return nil, err
 	}
 
 	// Compute the source-table column order once per query so the

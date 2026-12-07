@@ -392,9 +392,6 @@ func (h *Handler) runSnapshotFullTable(q TimeTravelQuery) (*mysql.Result, error)
 	if err := reconstruct.CheckDestructiveDDL(ctx, h.indexDB, q.Schema, q.Table, ddlWin); err != nil {
 		return nil, err
 	}
-	if err := reconstruct.CheckExtensionTypes(ctx, h.indexDB, q.Schema, q.Table); err != nil {
-		return nil, err
-	}
 	// A narrowing ALTER (#2735): the merge refuses a row carrying a value it
 	// replaced with '?', and what cannot be checked becomes a warning.
 	narrowings, err := reconstruct.FindCharsetNarrowings(ctx, h.indexDB, q.Schema, q.Table, ddlWin)
@@ -436,6 +433,10 @@ func (h *Handler) runSnapshotFullTable(q TimeTravelQuery) (*mysql.Result, error)
 	})
 	if err != nil {
 		return nil, wrapFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the table is not read"); err != nil {
+		return nil, err
 	}
 	// The note becomes this statement's warning only once the read has
 	// succeeded (finishWithOrderNote): a later step that fails must leave

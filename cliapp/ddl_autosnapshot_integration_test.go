@@ -52,4 +52,9 @@ func TestDDLAutoSnapshot_degradesLikeStream(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "EXCLUDED") {
 		t.Errorf("expected the prominent EXCLUDED warning (stream-hook contract), got logs: %s", logBuf.String())
 	}
+	// Each table with its reason (#3467): a column of an extension type is
+	// fixed differently from a missing key, so the reason has to be there.
+	if !strings.Contains(logBuf.String(), sourceName+".nopk_tbl (no primary key)") {
+		t.Errorf("the warning must name each table with its reason, got logs: %s", logBuf.String())
+	}
 }

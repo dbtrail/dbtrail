@@ -210,6 +210,10 @@ func (h *Handler) resolveFlashbackRow(ctx context.Context, q TimeTravelQuery, my
 	if err != nil {
 		return nil, nil, classifyFetchError(ctx, q.Type, err, h.logger)
 	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the row is not read"); err != nil {
+		return nil, nil, err
+	}
 
 	// ENUM/SET ordinals → labels (#472/#475) BEFORE the fold: ApplyAt replaces
 	// the image wholesale per event, so pre-mapped events make the final state
@@ -420,9 +424,6 @@ func (h *Handler) resolveSnapshotRow(ctx context.Context, q TimeTravelQuery, mys
 	if err := reconstruct.CheckDestructiveDDL(ctx, h.indexDB, q.Schema, q.Table, ddlWin); err != nil {
 		return nil, nil, err
 	}
-	if err := reconstruct.CheckExtensionTypes(ctx, h.indexDB, q.Schema, q.Table); err != nil {
-		return nil, nil, err
-	}
 	numberingNote, err := h.checkSnapshotNumbering(ctx, q, snapshotTime, sincePos, eventMark)
 	if err != nil {
 		return nil, nil, err
@@ -467,6 +468,10 @@ func (h *Handler) resolveSnapshotRow(ctx context.Context, q TimeTravelQuery, mys
 	}, q.AsOf)
 	if err != nil {
 		return nil, nil, classifyFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the row is not read"); err != nil {
+		return nil, nil, err
 	}
 
 	h.mapEventImages(q.Schema, q.Table, rows)
@@ -550,6 +555,11 @@ func (h *Handler) PKColumnCheck(q TimeTravelQuery) (msg string, reject bool) {
 		), true
 	}
 	tm, err := r.Resolve(q.Schema, q.Table)
+	if reason, left := r.ExclusionReason(q.Schema, q.Table); err != nil && left && metadata.IsExtensionTypeReason(reason) {
+		// The table IS in a snapshot; it is left out for a column of an
+		// extension type (#3467), and that is what the client is told.
+		return metadata.ExtensionTypeRefusalError(q.Schema, q.Table, reason, "the row is not read").Error(), true
+	}
 	if err != nil {
 		h.logger.Warn("shim: table not in any snapshot; rejecting column-qualified WHERE",
 			"err", err, "schema", q.Schema, "table", q.Table, "pk_column", q.PKColumn)

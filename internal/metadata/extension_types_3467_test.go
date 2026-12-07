@@ -1,7 +1,9 @@
 package metadata
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -214,5 +216,32 @@ func TestExtensionTablesLineNamesEveryColumn_3467(t *testing.T) {
 	}
 	if extensionTablesLine(nil) != "" {
 		t.Error("no tables must give no line")
+	}
+}
+
+// The one warning the DDL hook and `bintrail index` log: each table with its
+// reason, so the column and type of an extension-typed table are in the log.
+func TestWarnDDLExclusions_3467(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	WarnDDLExclusions(SnapshotStats{SnapshotID: 4})
+	if buf.Len() != 0 {
+		t.Fatalf("no table left out must log nothing, got %q", buf.String())
+	}
+	WarnDDLExclusions(SnapshotStats{SnapshotID: 4, Excluded: []ExcludedTable{
+		{Schema: "shop", Table: "ukeys", Reason: "extension type: column k is vsql_uuid.uuid"},
+		{Schema: "shop", Table: "logs", Reason: ExclusionReasonNoPrimaryKey},
+	}})
+	out := buf.String()
+	for _, want := range []string{"level=WARN", "server extension defines", "shop.ukeys (extension type: column k is vsql_uuid.uuid)", "shop.logs (no primary key)", "snapshot_id=4"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("warning %q does not say %q", out, want)
+		}
+	}
+	if strings.Contains(out, "—") {
+		t.Errorf("the warning holds a long dash: %q", out)
 	}
 }

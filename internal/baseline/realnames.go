@@ -234,6 +234,9 @@ type LeftOutTable struct {
 	// them, each "" when it could not be read: what a comparison with the
 	// source's own table list matches on. Table is for reading.
 	Schema, Name string
+	// ExtensionType: left out for a column of a type a server extension
+	// defines (#3467), not for its name.
+	ExtensionType bool
 }
 
 // quoteName writes a name the way the messages below show it.

@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // DDLSnapshotExclusions records which base tables a DEGRADED snapshot
@@ -347,4 +350,53 @@ func IdentEqualFold(a, b string) bool {
 		return r
 	}
 	return strings.EqualFold(strings.Map(dotless, a), strings.Map(dotless, b))
+}
+
+// insertSnapshotExclusion writes one exclusion row in the snapshot's
+// transaction. pk_column is left out on an index whose table predates it and
+// could not be migrated (#1802).
+//
+// The reason is cut to the column's width (fitExclusionReason): a reason that
+// names a column and its type (#3467) can be longer, and ERROR 1406 under a
+// strict sql_mode would fail the whole snapshot, which on the DDL hook stops
+// capture. And on an index whose default character set is not utf8mb4, where
+// reason took that character set, a column name it cannot hold fails with
+// ERROR 1366 the same way: the row is then written again with every
+// character past ASCII as "?", and the reason still says what and why.
+func insertSnapshotExclusion(tx execQuerier, snapshotID int, e snapshotExclusion, hasPKColumn bool) error {
+	insert := func(reason string) error {
+		if hasPKColumn {
+			var pkColumn any
+			if e.pkColumn != "" {
+				pkColumn = e.pkColumn
+			}
+			_, err := tx.ExecContext(context.Background(),
+				"INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason, pk_column) VALUES (?, ?, ?, ?, ?)",
+				snapshotID, e.schema, e.table, reason, pkColumn)
+			return err
+		}
+		_, err := tx.ExecContext(context.Background(),
+			"INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (?, ?, ?, ?)",
+			snapshotID, e.schema, e.table, reason)
+		return err
+	}
+	reason := fitExclusionReason(e.reason)
+	err := insert(reason)
+	var me *mysql.MySQLError
+	if errors.As(err, &me) && me.Number == 1366 {
+		if ascii := asciiReason(reason); ascii != reason {
+			err = insert(ascii)
+		}
+	}
+	return err
+}
+
+// asciiReason replaces every character past ASCII with "?".
+func asciiReason(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r > 0x7e || (r < 0x20 && r != '\t') {
+			return '?'
+		}
+		return r
+	}, s)
 }

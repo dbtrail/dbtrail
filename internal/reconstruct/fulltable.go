@@ -428,6 +428,12 @@ func applyDuckDBTuning(ctx context.Context, db *sql.DB, t duckdbutil.Tuning) {
 // plus what the run needs from each table afterwards (SourceSnapshotDir).
 type TableReport struct {
 	Schema, Table string
+	// LeftOut, when set, is why a snapshot update left this table out of the
+	// snapshot it published (#3467): a column of a type a server extension
+	// defines, so capture records nothing for it, or rows a build before
+	// #3467 stored with such a column. No file is written for it, and the
+	// other tables publish: one such table never holds back the server's copy.
+	LeftOut string
 	// SourceSnapshot is the snapshot the table's baseline was read from, a
 	// local directory or an s3:// URL ("" for no baseline). The record of
 	// skipped views is carried from the newest of them (#1879).
@@ -1170,6 +1176,12 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	}
 	for _, entry := range cfg.Tables {
 		schema, table, _ := splitSchemaTable(entry)
+		if parquetMode && !pgSource {
+			if reason, ok := resolver.ExclusionReason(schema, table); ok && metadata.IsExtensionTypeReason(reason) {
+				reports = append(reports, leftOutReport(schema, table, reason))
+				continue
+			}
+		}
 		wg.Add(1)
 		go func(schema, table string) {
 			defer wg.Done()
@@ -1187,6 +1199,12 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 			rep, err := foldOneTable(ctx, cfg, schema, table, db, engine, archSources, resolver, dbName)
 			mu.Lock()
 			defer mu.Unlock()
+			if err != nil && parquetMode && errors.Is(err, ErrExtensionType) {
+				// Refused by the fold before anything of the table was written
+				// (extensionRowGuard): left out, like a table capture leaves out.
+				reports = append(reports, leftOutReport(schema, table, err.Error()))
+				return
+			}
 			if err != nil {
 				slog.Error("full-table reconstruct failed",
 					"schema", schema, "table", table, "error", err)
