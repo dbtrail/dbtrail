@@ -40,20 +40,22 @@ the history store's limit:
 ```yaml
 # my-values.yaml
 console:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "512MB"}
   resources:
-    requests: {cpu: 500m, memory: 2000M}
-    limits: {memory: 2000M}
+    requests: {cpu: 500m, memory: 2400M}
+    limits: {memory: 2400M}
 router:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "512MB"}
   resources:
-    requests: {cpu: 100m, memory: 1200M}
-    limits: {memory: 1200M}
-state: {size: 10Gi}
+    requests: {cpu: 100m, memory: 2000M}
+    limits: {memory: 2000M}
+state: {size: 20Gi}
 historyStore:
   bufferPool: 400M
   resources:
     requests: {cpu: 250m, memory: 1600M}
     limits: {memory: 1600M}
-  size: 10Gi
+  size: 20Gi
 ```
 
 Install the newest release. The chart of each release installs that release
@@ -167,6 +169,12 @@ reaches the history store on 3306 (`dbtrail-history`), and only its password
 protects it. Where not every pod is yours, add a NetworkPolicy.
 
 ## Settings
+
+**Node size.** The chart ships three files of memory and volume sizes measured
+on EKS: `values-small.yaml` (8 GB node, sources up to about 5 GB),
+`values-medium.yaml` (16 GB) and `values-large.yaml` (32 GB). Add
+`-f deploy/helm/dbtrail/values-medium.yaml` before your own `-f my-values.yaml`;
+what to expect from each is in [capacity.md](capacity.md#kubernetes-three-sizes-measured-on-eks).
 
 `values.yaml` is short, and a value that does not exist is refused. Any setting
 of [docker.md](docker.md) is an environment variable:
@@ -320,7 +328,23 @@ inserted during the test (1,500 in the history, none twice), reads on port 3309
 from the copy and from MySQL, `--ssl-mode=VERIFY_CA` with the port's certificate,
 the web interface, and an uninstall and an install that took the history back.
 The kernel settings of the history store's pod were accepted, and no load
-balancer was made. Not run there: failover, node loss, upgrade.
+balancer was made.
+
+On EKS 1.37 with DBTrail 0.168.0 (x86 nodes of 16 GB, gp3 volumes), MySQL 8.4.9
+in the cluster with 5 GB of data and 50 new rows a second, and an application
+connecting to port 3309 twice a second the whole time. Each case three times;
+after each one the rows written during it were counted in the history:
+
+| | Port 3309 closed | Rows written | In the history | Twice |
+|---|---|---|---|---|
+| `kubectl delete pod dbtrail-0` | 4 to 22 s | 11,969 | 11,969 | 0 |
+| `kubectl delete pod dbtrail-history-0` | never | 12,561 | 12,561 | 0 |
+| The node drained and its instance stopped | 21 to 101 s | 27,964 | 27,964 | 0 |
+| `helm upgrade` | 9 to 40 s | 13,498 | 13,498 | 0 |
+
+The history caught up within 4 to 9 seconds of the last write each time. Losing
+the node took longest because the new pod waited for its EBS volume to detach
+from the old node. Sizes on the same cluster: [capacity.md](capacity.md#kubernetes-three-sizes-measured-on-eks).
 
 Not tested: another managed cluster, Argo CD, an
 Ingress, NetworkPolicies, MariaDB as the source, a Kubernetes older than 1.37

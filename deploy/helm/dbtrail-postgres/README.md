@@ -102,30 +102,34 @@ numbers ran on EKS, both pods on one node of 8 GB:
 ```yaml
 # my-values.yaml
 console:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "512MB"}
   resources:
-    requests: {cpu: 500m, memory: 2000M}
-    limits: {memory: 2000M}
+    requests: {cpu: 500m, memory: 2400M}
+    limits: {memory: 2400M}
 router:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "512MB"}
   resources:
-    requests: {cpu: 100m, memory: 1200M}
-    limits: {memory: 1200M}
-state: {size: 10Gi}
+    requests: {cpu: 100m, memory: 2000M}
+    limits: {memory: 2000M}
+state: {size: 20Gi}
 historyStore:
   bufferPool: 400M
   resources:
     requests: {cpu: 250m, memory: 1600M}
     limits: {memory: 1600M}
-  size: 10Gi
+  size: 20Gi
 ```
 
-They run stable: no pod restarted or ran out of memory. But with this
-memory, some heavy reports are answered by your PostgreSQL, not by the
-copy. The port starts a heavy report only when it has memory for it; with
+They are `values-small.yaml` of this chart, for a database of up to about
+5 GB ([capacity.md](../../../docs/capacity.md#kubernetes-three-sizes-measured-on-eks)).
+In a test on 5 GB, with up to 1,000 new rows a second, no pod restarted or ran
+out of memory. But with this memory, some heavy reports are answered by your
+PostgreSQL, not by the copy. The port starts a heavy report only when it has memory for it; with
 none free it waits 5 seconds, then sends the report to your PostgreSQL.
 `SHOW dbtrail.router_status` then says `copy_no_memory`, and at start the
 port's log says how much it would need ("need 15.0 GiB, available 1.1
-GiB"). In the test, with 4 heavy reports at a time on 5 million rows, 18 of
-500 went to the source. Give the port more memory to keep them on the copy.
+GiB"). In the test, with 2 heavy reports at a time, 30 of 205 went to the
+source. Give the port more memory to keep them on the copy.
 
 Then install the newest release:
 

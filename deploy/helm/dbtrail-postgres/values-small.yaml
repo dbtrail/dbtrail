@@ -1,6 +1,7 @@
 # Small: one 8 GB node (t3a.large). helm install ... -f values-small.yaml
 # Measured on EKS for sources up to about 5 GB (docs/capacity.md). A source
-# of 50 GB does not fit: its first copy runs out of memory here.
+# of 50 GB does not fit: its first copy needs more memory and a bigger state
+# volume than this.
 console:
   env: {BINTRAIL_CONSOLE_SQL_MEMORY: "512MB"}
   resources:
