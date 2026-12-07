@@ -138,11 +138,14 @@ type CopyOptions struct {
 	// _exact (an expression: no FLOAT or DOUBLE) or _int (whole numbers alone)
 	// where the copy may type or compute the argument otherwise (avgSources). An AVG
 	// it cannot write so is refused (VetoAvgLeft), and VetoOpts lets AVG past
-	// the veto list only when every call was written. Only the routing port
-	// sets it, and the caller keeps on MySQL an AVG of anything but a
+	// the veto list only when every call was written. An AVG that is the
+	// whole first argument of a ROUND is written with _round and the ROUND's
+	// digits, rounded once as MySQL rounds it (roundOfAvg, #3515). The routing
+	// port sets it, and the caller keeps on MySQL an AVG of anything but a
 	// whole-number or DECIMAL column, or one used other than as a column of the select
-	// list (AvgVeto). Off, AVG is sent as written: the copy's own avg, a
-	// DOUBLE.
+	// list (AvgVeto). The port without routing sets it too (#3515), and runs
+	// the statement again with AVG as written when the copy does not take
+	// the macro. Off, AVG is sent as written: the copy's own avg, a DOUBLE.
 	MySQLAvg bool
 	// MySQLLength writes MySQL's LENGTH and OCTET_LENGTH as the copy's strlen,
 	// its count of a text's bytes (#2918): the copy's own length counts

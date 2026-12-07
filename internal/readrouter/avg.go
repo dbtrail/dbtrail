@@ -241,13 +241,19 @@ func selectItems(shape string, from int) (items [][2]int, end int) {
 // parentheses (a comment before the parenthesis, a piece of a prepared
 // statement cut at a placeholder): the call is then left as written, and
 // ForCopyOpts refuses it (VetoAvgLeft).
+//
+// An AVG that is the whole first argument of a ROUND (roundOfAvg) is written
+// with _round before _distinct and the ROUND's digits as a second argument,
+// _bintrail_avg_round(x, 2) (#3515): MySQL rounds the exact quotient, while
+// ROUND over the macro would round the AVG it prints, a second time. The
+// ROUND around it is left as written.
 func mysqlAvgCall(rest, bl string, at int, sources *avgSources) (call string, n int, ok bool) {
 	args, n, ok := callArgs(rest)
 	if !ok || len(args) != 1 || strings.TrimSpace(args[0]) == "" {
 		return "", 0, false
 	}
-	name := "_bintrail_avg_int"
-	if blArgs, _, ok := callArgs(bl[at:]); ok && len(blArgs) == 1 {
+	name, digits := "_bintrail_avg_int", ""
+	if blArgs, nb, ok := callArgs(bl[at:]); ok && len(blArgs) == 1 {
 		t := argText(blArgs[0])
 		if avgDistinct.MatchString(t) {
 			t = t[len("distinct"):]
@@ -258,12 +264,69 @@ func mysqlAvgCall(rest, bl string, at int, sources *avgSources) (call string, n 
 				name = "_bintrail_avg"
 			}
 		}
+		if d, ok := roundOfAvg(bl, at-len("avg"), at+nb); ok {
+			name, digits = name+"_round", ", "+strconv.Itoa(d)
+		}
 	}
 	arg := argText(args[0])
 	if avgDistinct.MatchString(arg) {
-		return name + "_distinct(" + argText(arg[len("distinct"):]) + ")", n, true
+		return name + "_distinct(" + argText(arg[len("distinct"):]) + digits + ")", n, true
 	}
-	return name + "(" + arg + ")", n, true
+	return name + "(" + arg + digits + ")", n, true
+}
+
+// The digits a ROUND around an AVG may have for the copy's rounded average:
+// from -18 (with up to 14 decimals in the sum, 10^32 is the widest power of
+// ten the macro takes) to 30 (MySQL's most decimals; past the AVG's own it
+// is the AVG).
+const (
+	minAvgRoundDigits = -18
+	maxAvgRoundDigits = 30
+)
+
+// avgRoundDigits is what follows the AVG in ROUND(AVG(x), r): the comma, a
+// whole number written with its sign, and the ROUND's closing parenthesis.
+var avgRoundDigits = regexp.MustCompile(`^,[\s\v]*([+-]?)[\s\v]*(\d{1,2})[\s\v]*\)`)
+
+// roundOfAvg reads where an AVG call stands in bl, a statement blanked: its
+// word starts at at and its closing parenthesis ends right before end. ok is
+// true when the call is the whole first argument of a ROUND, in parentheses
+// or not, and the ROUND's second argument is a whole number written from
+// minAvgRoundDigits to maxAvgRoundDigits, or absent (0). digits is that
+// number. ROUND after a dot, or as the end of a longer name, is not MySQL's.
+func roundOfAvg(bl string, at, end int) (digits int, ok bool) {
+	const space = " \t\n\r\f\v"
+	before, after := strings.TrimRight(bl[:at], space), bl[end:]
+	for {
+		after = strings.TrimLeft(after, space)
+		if !strings.HasSuffix(before, "(") {
+			return 0, false
+		}
+		before = strings.TrimRight(before[:len(before)-1], space)
+		if l := len(before); l >= len("round") && strings.EqualFold(before[l-len("round"):], "round") &&
+			(l == len("round") || !(wordByte(before[l-len("round")-1]) || strings.IndexByte(".\"`", before[l-len("round")-1]) >= 0)) {
+			if strings.HasPrefix(after, ")") {
+				return 0, true
+			}
+			m := avgRoundDigits.FindStringSubmatch(after)
+			if m == nil {
+				return 0, false
+			}
+			d, _ := strconv.Atoi(m[2])
+			if m[1] == "-" {
+				d = -d
+			}
+			if d < minAvgRoundDigits || d > maxAvgRoundDigits {
+				return 0, false
+			}
+			return d, true
+		}
+		// One more pair of parentheses around the call.
+		if !strings.HasPrefix(after, ")") {
+			return 0, false
+		}
+		after = after[1:]
+	}
 }
 
 // avgSources is what a statement's own names stand for, as far as the copy's

@@ -1,5 +1,7 @@
 package sqlsandbox
 
+import "regexp"
+
 // AvgRefusal starts every refusal of avgMacros. The routing port reads it to
 // tell such a refusal from a fault of the copy, and sends the statement to
 // MySQL under AVG's veto. AvgRefusalDigits is about the digits: an argument
@@ -11,8 +13,9 @@ const (
 	AvgRefusalDigits = AvgRefusal + ": the argument of an AVG has more than 14 decimals, or its sum more than 33 digits"
 )
 
-// avgMacros are MySQL's AVG for the copy (#2920, #3388), the routing port's
-// spelling of AVG(x) and AVG(DISTINCT x) (readrouter.CopyOptions.MySQLAvg).
+// avgMacros are MySQL's AVG for the copy (#2920, #3388), the MySQL port's
+// spelling of AVG(x) and AVG(DISTINCT x) (readrouter.CopyOptions.MySQLAvg),
+// with routing and, since #3515, without.
 // DuckDB's avg is a DOUBLE: AVG of 1, 2 and 4 is 2.3333333333333335 there and
 // the DECIMAL 2.3333 on MySQL, and DuckDB divides a DECIMAL as a DOUBLE too.
 // So the average of whole numbers and of DECIMALs is computed with whole
@@ -120,3 +123,67 @@ CREATE OR REPLACE TEMP MACRO _bintrail_avg_int(x) AS (
 CREATE OR REPLACE TEMP MACRO _bintrail_avg_int_distinct(x) AS (
   _bintrail_avg_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'int')), sum(DISTINCT x))
 );`
+
+// avgRoundMacros are MySQL's ROUND(AVG(x), r) for the copy (#3515), which the
+// MySQL port writes ROUND(_bintrail_avg_round(x, r), r) (and _distinct,
+// _exact_round, _int_round, as avgMacros). MySQL rounds the AVG it computes
+// inside, of more decimals than it prints, not the AVG it prints: of 39,999
+// rows of 1.00 and one of 200.99 it prints AVG as 1.005000 and ROUND(AVG, 2)
+// as 1.00 (MySQL 8.0.46 and 8.4.13). ROUND over _bintrail_avg would round
+// twice and answer 1.01. The quotient inside is cut, not rounded, at 9 or 18
+// decimals, and ROUND to fewer decimals than the AVG prints lands on the same
+// side of a half whether it reads that or the exact quotient, so the exact
+// quotient is rounded here, half away from zero, from the exact sum and count
+// as avgMacros work them out:
+//
+//   - r of at least the AVG's decimals (k + 4), r past -18 decimals from the
+//     sum's (2 * n * 10^(k - r) would pass 128 bits), a DOUBLE or no row: the
+//     AVG itself, which a ROUND to r leaves as it is;
+//   - r of k or more: (2 * |U| * 10^(r - k) + n) // (2 * n), of 10^-r;
+//   - fewer: 0 when 2 * |U| // n is under 10^(k - r), where every quotient
+//     rounds to 0 and the next line would pass 128 bits, else
+//     (2 * |U| + n * 10^(k - r)) // (2 * n * 10^(k - r)), of 10^-r;
+//
+// with the sum's sign, held at the AVG's own type, DECIMAL(38, k + 4). The
+// ROUND around it gives it r decimals, as MySQL types ROUND of a DECIMAL: so
+// its type is the one ROUND over _bintrail_avg has. The refusals are the AVG's:
+// n is what the macro names first.
+//
+// Installed with avgMacros, whose _bintrail_avg_of and helpers they use, for
+// a statement that calls one.
+const avgRoundMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_avg_round_units(n, a, k, r) AS (
+  CASE WHEN r >= k THEN (2 * a * _bintrail_div_pow10(r - k) + n) // (2 * n)
+  WHEN (2 * a) // n < _bintrail_div_pow10(k - r) THEN 0
+  ELSE (2 * a + n * _bintrail_div_pow10(k - r)) // (2 * n * _bintrail_div_pow10(k - r)) END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_round_of(n, s, r) AS (
+  CASE WHEN n IS NULL OR n = 0 OR typeof(s) IN ('DOUBLE', 'FLOAT') OR r >= _bintrail_avg_scale(s) + 4 OR _bintrail_avg_scale(s) - r > 32
+    THEN _bintrail_avg_of(n, s)
+  WHEN abs(_bintrail_avg_units(s)) > 8400000000000000000000000000000000 THEN error('` + AvgRefusalDigits + `')
+  ELSE CAST(sign(_bintrail_avg_units(s))
+      * _bintrail_avg_round_units(n, abs(_bintrail_avg_units(s)), _bintrail_avg_scale(s), r)
+      * _bintrail_div_pow10(_bintrail_avg_scale(s) + 4 - r) AS DECIMAL(38,0))
+    * _bintrail_div_unit(_bintrail_avg_scale(s) + 4)
+  END
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_round(x, r) AS (
+  _bintrail_avg_round_of(count(_bintrail_avg_arg(x, 'any')), sum(x), r)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_round_distinct(x, r) AS (
+  _bintrail_avg_round_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'any')), sum(DISTINCT x), r)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_exact_round(x, r) AS (
+  _bintrail_avg_round_of(count(_bintrail_avg_arg(x, 'exact')), sum(x), r)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_exact_round_distinct(x, r) AS (
+  _bintrail_avg_round_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'exact')), sum(DISTINCT x), r)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_int_round(x, r) AS (
+  _bintrail_avg_round_of(count(_bintrail_avg_arg(x, 'int')), sum(x), r)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_avg_int_round_distinct(x, r) AS (
+  _bintrail_avg_round_of(count(DISTINCT _bintrail_avg_arg_distinct(x, 'int')), sum(DISTINCT x), r)
+);`
+
+// avgRoundCall is a call of one of avgRoundMacros.
+var avgRoundCall = regexp.MustCompile(`_bintrail_avg(?:_exact|_int)?_round(?:_distinct)?[\s\v]*\(`)
