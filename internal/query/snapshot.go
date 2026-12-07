@@ -300,7 +300,8 @@ func snapshotFilters(opts Options) ([]string, []any, error) {
 // the payload's first non-whitespace byte is '{' or '[' — this avoids silently
 // promoting a TEXT column containing the literal "null" to Go nil, or "123"
 // to a number, which would diverge from the binlog index's string-preserving
-// storage. time.Time is formatted MySQL-style; everything else passes through.
+// storage. time.Time is formatted MySQL-style, in UTC and with its fractional
+// seconds; everything else passes through.
 func normalizeSnapshotValue(v any) any {
 	switch x := v.(type) {
 	case []byte:
@@ -312,7 +313,9 @@ func normalizeSnapshotValue(v any) any {
 		}
 		return string(x)
 	case time.Time:
-		return x.UTC().Format("2006-01-02 15:04:05")
+		// With the fractional seconds the file holds, as many digits as the
+		// value needs (#3594): the column's declaration is not read here.
+		return x.UTC().Format("2006-01-02 15:04:05.999999")
 	default:
 		return v
 	}

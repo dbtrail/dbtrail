@@ -2255,12 +2255,17 @@ func numberToText(n json.Number) []byte {
 // An empty string becomes an empty, non-nil []byte: go-mysql's builder
 // renders a Go "" to a nil slice and writes every nil as NULL (0xfb), so a
 // column that held an empty string would reach the client as NULL,
-// indistinguishable from a real one. Every other value passes through
-// unchanged.
+// indistinguishable from a real one. A time.Time is printed with its
+// fractional seconds. Every other value passes through unchanged.
 func resultsetValue(v any) any {
 	switch x := v.(type) {
 	case json.Number:
 		return numberToText(x)
+	case time.Time:
+		// A baseline DATETIME or TIMESTAMP of a column the snapshot does not
+		// describe (timeTravelFloats prints the others): go-mysql's own text
+		// for a time drops the fractional seconds (#3594).
+		return []byte(mysqlDateTimeText(x.UTC(), -1))
 	case string:
 		if x == "" {
 			return []byte{}
