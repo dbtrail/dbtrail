@@ -283,6 +283,26 @@ func TestIntegrationTail_cutByID_3497(t *testing.T) {
 		}
 	})
 
+	// Hours before a full read, a row was inserted on node 3 (numbered
+	// higher) and deleted on node 1. Both were indexed before the read's
+	// event mark, so the read does not hold the row. By position the insert
+	// sorts after the read's place and the delete before it: the tail must
+	// not bring the row back.
+	t.Run("a full read: a row inserted on a node numbered higher and deleted before the read stays deleted", func(t *testing.T) {
+		c := newCutRigAfter(t, "binlog.000005", false, func(r *unchangedRig) {
+			r.change("t1", event.EventInsert, "7", "gone", "binlog.000009", 100, r.stamp.Add(-30*time.Minute))
+			r.change("t1", event.EventDelete, "7", "gone", "binlog.000004", 100, r.stamp.Add(-29*time.Minute))
+		})
+		if c.tbl.Table != "t1" {
+			t.Fatalf("setup: the rig's table is %s", c.tbl.Table)
+		}
+		c.writeCutWith("binlog.000005", 150, reconstruct.EventMark{ID: c.id, File: "binlog.000005", End: 150}, false, asFullRead)
+		c.set("1", "after", "binlog.000005", 300, c.at(1))
+		if got := c.settled(); got != "1=after" {
+			t.Fatalf("the port reads %s, want 1=after", got)
+		}
+	})
+
 	t.Run("a full read on one server: the same answer as before", func(t *testing.T) {
 		c := newCutRig(t, "binlog.000005", false)
 		c.writeCutWith("binlog.000005", 150, reconstruct.EventMark{ID: c.id, File: "binlog.000005", End: 150}, false, asFullRead)
