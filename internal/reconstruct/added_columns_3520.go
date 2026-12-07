@@ -182,11 +182,21 @@ func planAddedColumns(ctx context.Context, in addedColumnsInput) (*addedColumnsP
 			return nil, "a column is also gone since the backup was taken"
 		}
 	}
-	switch query.SourceFlavor(in.DB) {
-	case "mariadb":
-		return nil, "the source is MariaDB, where this is not done"
+	// The source's flavor and the capture's ledger, read strictly: an
+	// unknown flavor is not taken for MySQL (query.SourceFlavor answers ""
+	// for a missing row and for a failed read alike).
+	st, why := readCaptureState(ctx, in.DB)
+	if why != "" {
+		return nil, why
+	}
+	switch st.flavor {
+	case "mysql":
 	case "postgres":
 		return nil, ""
+	case "mariadb":
+		return nil, "the source is MariaDB, where this is not done"
+	default:
+		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL", st.flavor)
 	}
 	if in.SystemVersioned {
 		return nil, "the table is system-versioned"
@@ -206,7 +216,17 @@ func planAddedColumns(ctx context.Context, in addedColumnsInput) (*addedColumnsP
 	if why != "" {
 		return nil, why
 	}
-	return buildAddedColumnsPlan(in.CreateSQL, in.Names, adds)
+	if why := captureForFill(st, w, in.Schema, in.Table); why != "" {
+		return nil, why
+	}
+	plan, why := buildAddedColumnsPlan(in.CreateSQL, in.Names, adds)
+	if plan == nil {
+		return nil, why
+	}
+	if why := checkAddSnapshots(ctx, in.DB, in.CreateSQL, plan, adds, in.Schema, in.Table); why != "" {
+		return nil, why
+	}
+	return plan, ""
 }
 
 // windowDDL is one schema_changes row of the table, placed by the index
@@ -216,6 +236,10 @@ type windowDDL struct {
 	destructiveDDL
 	Schema, Table string
 	Query         string
+	// SnapshotID is the schema snapshot capture took when it read the
+	// statement and decoded the rows after it with (schema_changes.snapshot_id);
+	// not valid when that snapshot failed.
+	SnapshotID sql.NullInt64
 }
 
 func (d windowDDL) at() string {
@@ -228,7 +252,7 @@ func (d windowDDL) at() string {
 // only refuse.
 func loadWindowDDLs(ctx context.Context, db *sql.DB, schema, table string, w DDLWindow) ([]windowDDL, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, detected_at, binlog_file, binlog_pos, schema_name, table_name,
-			ddl_type, ddl_query, detected_at > ?, detected_at <= ?
+			ddl_type, ddl_query, snapshot_id, detected_at > ?, detected_at <= ?
 		FROM schema_changes
 		WHERE (LOWER(schema_name) = LOWER(?) OR schema_name = '') AND LOWER(table_name) = LOWER(?)
 		ORDER BY id`, w.Since, w.Until, schema, table)
@@ -246,7 +270,7 @@ func loadWindowDDLs(ctx context.Context, db *sql.DB, schema, table string, w DDL
 		var file sql.NullString
 		var pos sql.NullInt64
 		if err := rows.Scan(&d.ID, &d.DetectedAt, &file, &pos, &d.Schema, &d.Table,
-			&d.Type, &d.Query, &d.AfterSince, &d.AtOrBeforeUntil); err != nil {
+			&d.Type, &d.Query, &d.SnapshotID, &d.AfterSince, &d.AtOrBeforeUntil); err != nil {
 			return nil, err
 		}
 		d.File = file.String
@@ -287,6 +311,10 @@ type windowAdd struct {
 	at   string
 	pos  query.BinlogPos
 	defs []ddltext.AddedColumnDef
+	// snapshots are the schema snapshots recorded with the statement, one
+	// per time capture read it (a replay after a restart reads it again and
+	// takes another). An invalid one is a snapshot that failed.
+	snapshots []sql.NullInt64
 }
 
 // placeWindowAdds returns the recorded ALTER TABLEs that add columns inside
@@ -300,17 +328,20 @@ func placeWindowAdds(rows []windowDDL, w DDLWindow, schema, table string) ([]win
 		pos   uint64
 		query string
 	}
-	seenRow := map[key]bool{}
+	seenRow := map[key]int{}
 	var adds []windowAdd
 	for _, d := range rows {
 		if w.place(d.destructiveDDL) == ddlOutside {
 			continue
 		}
 		k := key{d.File, d.Pos, d.Query}
-		if seenRow[k] {
+		if i, ok := seenRow[k]; ok {
+			if i >= 0 {
+				adds[i].snapshots = append(adds[i].snapshots, d.SnapshotID)
+			}
 			continue
 		}
-		seenRow[k] = true
+		seenRow[k] = -1
 		if d.Schema != schema || d.Table != table {
 			return nil, fmt.Sprintf("the %s recorded at %s names %q.%q, which cannot be told apart from this table",
 				d.Type, d.at(), d.Schema, d.Table)
@@ -340,7 +371,8 @@ func placeWindowAdds(rows []windowDDL, w DDLWindow, schema, table string) ([]win
 			return nil, fmt.Sprintf("capture has not passed the ALTER TABLE recorded at %s: this update stops at %s:%d",
 				d.at(), w.Cut.File, w.Cut.Pos)
 		}
-		adds = append(adds, windowAdd{at: d.at(), pos: pos, defs: defs})
+		seenRow[k] = len(adds)
+		adds = append(adds, windowAdd{at: d.at(), pos: pos, defs: defs, snapshots: []sql.NullInt64{d.SnapshotID}})
 	}
 	sort.SliceStable(adds, func(i, j int) bool {
 		return adds[i].pos.AtOrBefore(adds[j].pos) && adds[i].pos != adds[j].pos
@@ -795,6 +827,12 @@ func addedColumnFor(def ddltext.AddedColumnDef, c metadata.ColumnMeta) (addedCol
 	case d.hasDef && isText:
 		if d.def.kind != 's' {
 			return out, fmt.Sprintf("its DEFAULT %s is not a quoted string", d.def.raw)
+		}
+		// ddltext does not read a statement with an empty quote (#1675), so
+		// this is never reached from a recorded one; refused here too, so the
+		// rule is one rule wherever it is read from.
+		if d.def.text == "" {
+			return out, "its DEFAULT is an empty string, which is not filled in here"
 		}
 		if why := textFillWhy(d.def.text, c, dataType); why != "" {
 			return out, why

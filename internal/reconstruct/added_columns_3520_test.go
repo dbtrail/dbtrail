@@ -79,7 +79,7 @@ func TestAddedColumnFor_3520(t *testing.T) {
 		{name: "varchar keeps trailing spaces", def: "VARCHAR(10) NULL DEFAULT 'a '", col: snapCol("s", "varchar", "varchar(10)", "YES", "latin1"),
 			wantFill: "a ", wantLine: "`s` varchar(10) DEFAULT 'a '"},
 		{name: "empty string default", def: "CHAR(3) NOT NULL DEFAULT ''", col: snapCol("s", "char", "char(3)", "NO", "utf8mb3"),
-			wantFill: "", wantLine: "`s` char(3) NOT NULL DEFAULT ''"},
+			wantWhy: "empty string"},
 
 		// NOT NULL with no DEFAULT: MySQL gives existing rows the type's zero.
 		{name: "not null int, no default", def: "INT NOT NULL", col: intCol,

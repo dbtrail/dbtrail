@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -51,6 +52,7 @@ func newFold3520(t *testing.T) *fold3520 {
 	f := &fold3520{db: db, dsn: testutil.BaseDSN() + "/" + dbName, root: t.TempDir(), h0: h0,
 		stamp: func(d time.Duration) string { return h0.Add(d).Format("2006-01-02 15:04:05") }}
 	f.snapshot(t, 1, -time.Hour, false)
+	f.captureState(t, "mysql", 100000, "{}")
 
 	snapDir := filepath.Join(f.root, strings.ReplaceAll(h0.Format(time.RFC3339), ":", "-"))
 	cols, err := baseline.ParseSchemaText(orders3520Create)
@@ -83,9 +85,20 @@ func newFold3520(t *testing.T) *fold3520 {
 	return f
 }
 
+// captureState writes stream_state as a MySQL capture leaves it: its flavor,
+// its saved position in binlog.000001, and its ledger of dropped changes.
+func (f *fold3520) captureState(t *testing.T, flavor string, pos uint64, skips string) {
+	t.Helper()
+	testutil.MustExec(t, f.db, `INSERT INTO stream_state (id, mode, binlog_file, binlog_position, flavor, server_id, last_checkpoint, capture_skips)
+		VALUES (1, 'position', 'binlog.000001', ?, ?, 1, UTC_TIMESTAMP(), ?)
+		ON DUPLICATE KEY UPDATE binlog_position = VALUES(binlog_position), flavor = VALUES(flavor), capture_skips = VALUES(capture_skips)`,
+		pos, flavor, skips)
+}
+
 // snapshot records schema snapshot id at h0+at: (id, status), or (id, flag,
 // status) once flag was added after id.
-func (f *fold3520) snapshot(t *testing.T, id int, at time.Duration, withFlag bool) {
+// extra columns, nullable ints, come last.
+func (f *fold3520) snapshot(t *testing.T, id int, at time.Duration, withFlag bool, extra ...string) {
 	t.Helper()
 	type col struct{ name, key, dataType, columnType, nullable, charset string }
 	cols := []col{{"id", "PRI", "int", "int", "NO", ""}}
@@ -93,6 +106,9 @@ func (f *fold3520) snapshot(t *testing.T, id int, at time.Duration, withFlag boo
 		cols = append(cols, col{"flag", "", "int", "int", "NO", ""})
 	}
 	cols = append(cols, col{"status", "", "varchar", "varchar(32)", "YES", "utf8mb4"})
+	for _, e := range extra {
+		cols = append(cols, col{e, "", "int", "int", "YES", ""})
+	}
 	for i, c := range cols {
 		var cs any
 		if c.charset != "" {
@@ -284,6 +300,32 @@ func TestFold_addedColumnNoRowChanged_3520(t *testing.T) {
 	}
 }
 
+// TestFold_addedColumnDropsElsewhere_3520: the capture's ledger refuses only
+// for a drop that may be of this table after the backup. A drop of another
+// table, or of this one before the backup, leaves the fill alone.
+func TestFold_addedColumnDropsElsewhere_3520(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	for _, tc := range []struct{ name, skips string }{
+		{"another table", `{"column_count_mismatch":{"count":3,"last_at":"2026-01-01T00:00:00Z","last_file":"binlog.000001","last_pos":300,"tables":["shop.other"]}}`},
+		{"this table, before the backup by position", `{"column_count_mismatch":{"count":1,"last_at":"2026-01-01T00:00:00Z","last_file":"binlog.000001","last_pos":4,"tables":["shop.orders"]}}`},
+		{"this table, long before the backup by time", `{"table_not_in_snapshot":{"count":1,"last_at":"2020-01-01T00:00:00Z","tables":["shop.orders"]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFold3520(t)
+			seedWindow3520(t, f)
+			f.captureState(t, "mysql", 100000, tc.skips)
+			_, failures, err := f.run(t, 30*time.Minute, false)
+			if err != nil || len(failures) > 0 {
+				t.Fatalf("update: err=%v failures=%+v", err, failures)
+			}
+			got, _ := f.state(t, 30*time.Minute)
+			if want := []string{"1=5/a", "2=5/b-before", "3=9/c-after", "7=11/g-after"}; !equalStrings(got, want) {
+				t.Errorf("state = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 // TestFold_addedColumnStillRefused_3520: what cannot be proven keeps the
 // refusal, which still names the column and now says why.
 func TestFold_addedColumnStillRefused_3520(t *testing.T) {
@@ -313,6 +355,61 @@ func TestFold_addedColumnStillRefused_3520(t *testing.T) {
 			f.snapshot(t, 2, 10*time.Minute, true)
 			f.event(t, 15*time.Minute, 400, 2, "3", `{"id":3,"flag":9,"status":"c-after"}`)
 		}, "no ALTER TABLE recorded inside the window adds flag"},
+		// Capture read the ADD late: the snapshot it took then already had
+		// the column of a later ALTER (#3520 review).
+		{"the ADD's snapshot has a later ALTER's column", func(t *testing.T, f *fold3520) {
+			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"status":"b-before"}`)
+			f.ddl(t, 10*time.Minute, 250, addFlag3520, 2)
+			f.snapshot(t, 2, 10*time.Minute, true, "c2")
+			f.ddl(t, 12*time.Minute, 350, "ALTER TABLE orders ADD COLUMN c2 INT NULL", 3)
+			f.snapshot(t, 3, 12*time.Minute, true, "c2")
+			f.event(t, 15*time.Minute, 400, 2, "3", `{"id":3,"flag":9,"status":"c-after","c2":null}`)
+		}, "does not show the table as that statement left it"},
+		{"a replay of the ADD took a snapshot with a later column", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.ddl(t, 10*time.Minute, 250, addFlag3520, 3)
+			f.snapshot(t, 3, 11*time.Minute, true, "c2")
+			f.snapshot(t, 4, 20*time.Minute, true)
+		}, "does not show the table as that statement left it"},
+		{"the ADD left no snapshot", func(t *testing.T, f *fold3520) {
+			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"status":"b-before"}`)
+			f.ddl(t, 10*time.Minute, 250, addFlag3520, nil)
+			f.snapshot(t, 2, 10*time.Minute, true)
+			f.event(t, 15*time.Minute, 400, 2, "3", `{"id":3,"flag":9,"status":"c-after"}`)
+		}, "took no schema snapshot"},
+		{"capture dropped a change of the table after the backup", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.captureState(t, "mysql", 100000, `{"column_count_mismatch":{"count":1,"last_at":"2026-01-01T00:00:00Z","last_file":"binlog.000001","last_pos":300,"tables":["shop.orders"]}}`)
+		}, "capture dropped row changes"},
+		{"capture dropped a change, the ledger names no table", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.captureState(t, "mysql", 100000, `{"column_count_mismatch":{"count":1,"last_at":"2026-01-01T00:00:00Z","last_file":"binlog.000001","last_pos":300}}`)
+		}, "capture dropped row changes"},
+		{"capture dropped a change at an unknown position, after the backup by time", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.captureState(t, "mysql", 100000, fmt.Sprintf(`{"table_not_in_snapshot":{"count":1,"last_at":%q,"tables":["shop.orders"]}}`,
+				f.h0.Add(3*time.Minute).Format(time.RFC3339)))
+		}, "capture dropped row changes"},
+		{"the ledger is not readable", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.captureState(t, "mysql", 100000, `[1]`)
+		}, "not readable"},
+		{"capture has not saved its position past the update", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.captureState(t, "mysql", 450, "{}")
+		}, "capture has saved its position up to binlog.000001:450 only"},
+		{"no capture on record", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			testutil.MustExec(t, f.db, "DELETE FROM stream_state")
+		}, "no live capture is on record"},
+		{"the source is MariaDB", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.captureState(t, "mariadb", 100000, "{}")
+		}, "MariaDB"},
+		{"an unknown flavor", func(t *testing.T, f *fold3520) {
+			seedWindow3520(t, f)
+			f.captureState(t, "oracle", 100000, "{}")
+		}, `flavor is "oracle"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFold3520(t)
@@ -334,7 +431,7 @@ func TestFold_addedColumnStillRefused_3520(t *testing.T) {
 				t.Fatalf("published; want a refusal saying %q", tc.want)
 			}
 			t.Logf("refusal: %s", msg)
-			if !strings.Contains(msg, "added since: flag") || !strings.Contains(msg, tc.want) {
+			if !regexp.MustCompile(`added since: [^;]*\bflag\b`).MatchString(msg) || !strings.Contains(msg, tc.want) {
 				t.Errorf("refusal = %q, want it to keep \"added since: flag\" and say %q", msg, tc.want)
 			}
 		})

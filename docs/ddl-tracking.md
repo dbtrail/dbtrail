@@ -123,6 +123,9 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 - a statement that cannot be read (the same rules as in [the section above](#restoring-to-before-a-column-was-added)), or with no binlog position, or a backup with none;
 - a statement capture has not passed yet: the update reaches it only once a row change, on any table, was captured after it. On a source with no writes after the `ALTER TABLE`, the table refuses until one comes;
 - a type, nullability or column order in the statement that differs from the newest schema snapshot;
+- capture read the `ALTER TABLE` while behind the source: the schema snapshot it took then shows a column of a later `ALTER TABLE`, or something else that statement did not leave, or no snapshot was taken. Rows changed between the two statements may then be missing from the index;
+- capture recorded dropped row changes (`stream_state.capture_skips`) that may be of this table, after the backup; or it has not yet saved its position up to the update, so that record may be incomplete;
+- an index with no live capture on record (one loaded with `bintrail index`), or a source flavor that cannot be read;
 - a MariaDB source, and a system-versioned table.
 
 An online schema change tool (`pt-online-schema-change`, `gh-ost`) ends with a `RENAME TABLE`, which still refuses. A full-table `reconstruct` to a dump refuses as before.
