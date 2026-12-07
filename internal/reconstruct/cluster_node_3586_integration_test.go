@@ -44,7 +44,7 @@ func TestRefresh_aMoveToAnotherNodeOfTheClusterIsNotARenumbering_3586(t *testing
 
 func TestRefresh_aChangeOfServerOutsideTheClusterStillRefuses_3586(t *testing.T) {
 	for name, cluster := range map[string]string{
-		"no cluster on record": "",
+		"no cluster on record":                    "",
 		"another cluster row, then one with none": "both",
 	} {
 		t.Run(name, func(t *testing.T) {
