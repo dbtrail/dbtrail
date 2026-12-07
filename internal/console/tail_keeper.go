@@ -128,6 +128,13 @@ type tailFloor struct {
 	// event id of its own (reachedFloor). Only a PostgreSQL source sets it
 	// (pg_run_cut.go); it does not bound the read the way lastEventID does.
 	reachID uint64
+	// cutID, when not 0, is the published cut by id (copyCut.cutEventID,
+	// #3497): the window is the events with an id above it, and anchor and
+	// lastEventID bound nothing. Behind a cluster address each server numbers
+	// its own binlog files, so a position on one says nothing about a change
+	// read from another; the ids are the order one capture indexed them in.
+	// Never set for a PostgreSQL source.
+	cutID uint64
 }
 
 // tailTable is a reconstruct.Tail as the keeper drives it.
@@ -471,7 +478,10 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 	if newest.ID == 0 {
 		return nil, nil
 	}
-	why := tailStartOver(k.mark, newest)
+	var why string
+	if !readByIDOnly(k.tables) {
+		why = tailStartOver(k.mark, newest)
+	}
 	if why == "" && k.mark.ID != 0 {
 		// Ids grow on a rebuilt index too, past the old mark in time: the
 		// mark's own event says whether this is the index it was read from.
@@ -620,6 +630,7 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 	if len(live) == 0 {
 		return nil
 	}
+	byID := readByIDOnly(entries)
 	last := from.Pos
 	return src.Since(ctx, live, from.ID, upTo, func(page []query.ResultRow) error {
 		byTable := map[string][]query.ResultRow{}
@@ -639,7 +650,7 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 				continue
 			}
 			at := query.BinlogPos{File: ev.BinlogFile, Pos: ev.StartPos}
-			if at.File == "" || reconstruct.BinlogBaseName(at.File) != reconstruct.BinlogBaseName(last.File) || !last.AtOrBefore(at) {
+			if !byID && (at.File == "" || reconstruct.BinlogBaseName(at.File) != reconstruct.BinlogBaseName(last.File) || !last.AtOrBefore(at)) {
 				return errTailRenumbered
 			}
 			last = at
@@ -674,6 +685,28 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 		}
 		return nil
 	})
+}
+
+// readByIDOnly says every tail of entries that is advancing was read by id
+// (tailFloor.cutID, #3497), so none of them orders a key's changes by binary
+// log position: a numbering that goes back (a cluster's writer moving to a
+// server that numbers its files lower) leaves each of them right, and the
+// check that would drop them all (errTailRenumbered, tailStartOver) is not
+// asked. With a single tail read by position among them it is, as before,
+// and so it is with none advancing at all (a PostgreSQL keeper's tails are
+// never read by id). A refused or frozen tail no longer folds anything.
+func readByIDOnly(entries map[string]*tailEntry) bool {
+	n := 0
+	for _, e := range entries {
+		if e.refused != "" || e.frozen {
+			continue
+		}
+		if e.from == nil || e.from.cutID == 0 {
+			return false
+		}
+		n++
+	}
+	return n > 0
 }
 
 // entryFor is key's tail over t's published cut; a refused one records why
@@ -1002,7 +1035,18 @@ func (k *tailKeeper) pruneTo(e *tailEntry, t views.BaselineTable, cut string) bo
 	if k.pgPruneKeepingChain(e, t, cut, to) {
 		return true
 	}
-	n, err := e.tail.PruneThrough(to.anchor, to.lastEventID)
+	var n int
+	var err error
+	if to.cutID != 0 {
+		// By id (#3497): standsFor let only a tail read by id get here.
+		p, ok := e.tail.(interface{ PruneThroughID(uint64) (int, error) })
+		if !ok {
+			return false
+		}
+		n, err = p.PruneThroughID(to.cutID)
+	} else {
+		n, err = e.tail.PruneThrough(to.anchor, to.lastEventID)
+	}
 	if err != nil {
 		slog.Warn("Engine Routing: a table's tail could not be pruned to its newer snapshot; it is built again", "table", t.Schema+"."+t.Table, "error", err)
 		return false
@@ -1026,6 +1070,17 @@ func (k *tailKeeper) standsFor(e *tailEntry, t views.BaselineTable) (tailFloor, 
 	to, why := k.src.Cut(t)
 	if why != "" {
 		return tailFloor{}, false
+	}
+	if to.cutID != 0 || e.from.cutID != 0 {
+		// By id (#3497): the tail read the ids after its older cut, so it
+		// holds every change after the newer one when that cut is no older
+		// and the cursor has folded through it. A tail read by position
+		// and a cut by id (or the reverse) are rebuilt: neither says where
+		// the other's window starts.
+		if e.from.cutID == 0 || to.cutID == 0 || to.cutID < e.from.cutID || !k.reachedFloor(to) {
+			return tailFloor{}, false
+		}
+		return to, true
 	}
 	from, mark := e.from.anchor, k.mark.Pos
 	base := reconstruct.BinlogBaseName(to.anchor.File)
@@ -1073,6 +1128,10 @@ func (k *tailKeeper) sameBase(e *tailEntry, t views.BaselineTable) bool {
 // update that published it can say the id it held every change through
 // (tailFloor.reachID, pg_run_cut.go).
 func (k *tailKeeper) reachedFloor(to tailFloor) bool {
+	if to.cutID != 0 {
+		// A cut by id holds every change with an id up to it (#3497).
+		return to.cutID <= k.mark.ID
+	}
 	mark := k.mark.Pos
 	if to.anchor.File == "" || to.anchor.IsLSN() || mark.IsLSN() ||
 		reconstruct.BinlogBaseName(to.anchor.File) != reconstruct.BinlogBaseName(mark.File) {
@@ -1089,6 +1148,10 @@ func (k *tailKeeper) reachedFloor(to tailFloor) bool {
 // another numbering than at, or none on record, admits it (the numbering is
 // the cursor's check, errTailRenumbered).
 func (f *tailFloor) admits(at query.BinlogPos, id uint64) bool {
+	if f != nil && f.cutID != 0 {
+		// By id (#3497): at may be on another server's numbering.
+		return id > f.cutID
+	}
 	if f == nil || f.anchor.File == "" || reconstruct.BinlogBaseName(f.anchor.File) != reconstruct.BinlogBaseName(at.File) {
 		return true
 	}

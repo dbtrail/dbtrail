@@ -153,7 +153,8 @@ func (x *indexTailSource) snapshotUnanchored(t views.BaselineTable) bool {
 // published rows by a part of it).
 func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tailTable, string, error) {
 	name := t.Schema + "." + t.Table
-	if _, why := x.startCut(t); why != "" {
+	cut, why := x.startCut(t)
+	if why != "" {
 		return nil, why, nil
 	}
 	md, err := x.s.copyCuts.footer(t.Path)
@@ -179,6 +180,11 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 			return nil, r.Reason, nil
 		}
 		return nil, "", err
+	}
+	if cut.cutEventID > 0 {
+		// Fill reads this table's window by id (fillByID), from the same
+		// footer: the tail keeps a key's last change by id too.
+		tail.OrderByID()
 	}
 	return decodingTail{tail, reconstruct.NewTailDecoder(x.b.db, t.Schema, t.Table, resolver)}, "", nil
 }
@@ -230,6 +236,9 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 	cut := x.s.tailLookupCut(t)
 	if cut.refusal != "" {
 		return cut.refusal, nil
+	}
+	if cut.cutEventID > 0 {
+		return x.fillByID(ctx, t, cut, upTo, page)
 	}
 	// A loss in capture is Broken's, asked before any tail is built and at
 	// every refresh after.
@@ -292,6 +301,92 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 		return "the index keeps no record of its archives", nil
 	}
 	if n := archives.MayHoldAfter(since, cut.anchor); n > 0 {
+		return fmt.Sprintf("%d archive(s) of older hours may hold changes of %s since its snapshot", n, name), nil
+	}
+	return "", nil
+}
+
+// fillByID is Fill for a table whose snapshot was cut by id (copyCut.
+// cutEventID, #3497): the window is the table's events with an id above the
+// cut's, whichever server of a cluster capture read them from. By position,
+// a cut taken on one server dropped every change capture read from another
+// that numbers its binlog files lower, and the tail kept, of two changes of
+// one row, the one from the server numbered higher: the port answered an old
+// value as the current one.
+//
+// Its checks are Fill's, by id where Fill compares positions. The two lookups
+// (the window, and the hours below its time floor) read ids, and the one-row
+// proof that the second is not needed compares ids. The archives are counted
+// by their highest id. The binlog numbering check is not asked: a window by
+// id hides nothing when a numbering starts over, as for the refresh's own
+// window by id. In its place, the ids must still name what the snapshot
+// recorded (reconstruct.CutIDsStillName, the refresh's rule): an index created
+// again, or a restarted capture's cleanup that deleted the mark's event,
+// refuses the tail, as the numbering check refused it before.
+func (x *indexTailSource) fillByID(ctx context.Context, t views.BaselineTable, cut copyCut, upTo uint64, page func([]query.ResultRow) error) (string, error) {
+	db := x.b.db
+	name := t.Schema + "." + t.Table
+	cut.readByID = true
+	if indexBackfilled(ctx, db) {
+		// Not reached while the keeper reads a stream's index (Newest has
+		// no mark on any other), but the order of ids is this read's premise.
+		return "`bintrail index` also wrote into the index, so the order of its event ids is not the order changes of " + name + " were captured in", nil
+	}
+	still, gone, err := reconstruct.CutIDsStillName(ctx, db, &cut.mark, cut.cutEventID)
+	switch {
+	case err != nil:
+		return "", err
+	case !still:
+		return "the index no longer holds the events the snapshot of " + name + " was cut at (it was created again?)", nil
+	case gone:
+		return "the event the snapshot of " + name + " was cut at was deleted while older ones remain (a restarted capture's cleanup), so changes it holds are indexed again after it", nil
+	}
+	since, why, err := copyLookupSince(ctx, db, t, cut)
+	if err != nil {
+		return "", err
+	}
+	if why != "" {
+		return why, nil
+	}
+	floor := copyTimeFloor(since)
+	if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
+		Since: &since, SincePos: &cut.anchor, SinceEventID: cut.cutEventID, ByEventID: true, UntilEventID: upTo}.SearchesBelowItsOwnFloor(), upTo, page); err != nil {
+		return "", err
+	}
+	newest, found, err := newestEventIDOlderThan(ctx, db, floor)
+	if err != nil {
+		return "", err
+	}
+	if found && newest > cut.cutEventID {
+		if err := x.pages(ctx, query.Options{Schema: t.Schema, Table: t.Table,
+			Until: &floor, SincePos: &cut.anchor, SinceEventID: cut.cutEventID, ByEventID: true, UntilEventID: upTo}, upTo, page); err != nil {
+			return "", err
+		}
+	}
+	var changedServer int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, floor.Unix()).Scan(&changedServer); err != nil {
+		return "", fmt.Errorf("read the source's identity record: %w", err)
+	}
+	if changedServer > 0 {
+		return "the source server's identity changed since the snapshot of " + name, nil
+	}
+	parts, err := status.LoadPartitionStats(ctx, db, x.b.dbName)
+	if err != nil {
+		return "", fmt.Errorf("read the index's partitions: %w", err)
+	}
+	if lacks, err := indexMayLackSince(ctx, db, x.b.dbName, parts, floor, since, []query.BinlogPos{cut.anchor}); err != nil {
+		return "", err
+	} else if lacks {
+		return "the index no longer holds every change since the snapshot of " + name + " (older partitions were rotated out, or the index began after the snapshot)", nil
+	}
+	archives, present, err := query.LoadArchivesWrittenSince(ctx, db, since)
+	if err != nil {
+		return "", fmt.Errorf("read the index's archives: %w", err)
+	}
+	if !present {
+		return "the index keeps no record of its archives", nil
+	}
+	if n := archives.MayHoldAfterID(since, cut.cutEventID); n > 0 {
 		return fmt.Sprintf("%d archive(s) of older hours may hold changes of %s since its snapshot", n, name), nil
 	}
 	return "", nil
@@ -381,7 +476,7 @@ func (x *indexTailSource) Cut(t views.BaselineTable) (tailFloor, string) {
 	if cut.refusal != "" {
 		return tailFloor{}, cut.refusal
 	}
-	return tailFloor{anchor: cut.anchor, lastEventID: cut.lastEventID}, ""
+	return tailFloor{anchor: cut.anchor, lastEventID: cut.lastEventID, cutID: cut.cutEventID}, ""
 }
 
 // Broken says why each table's tail cannot go on, asked at every refresh:

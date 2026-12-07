@@ -172,6 +172,19 @@ type copyCut struct {
 	// table's directory, not the table's own (promoteToRunCut, #2592), so
 	// the lookup starts at the time of that cut's mark.
 	sinceMark bool
+
+	// cutEventID is the table's own cut by id (baseline.MetaKeyCutEventID,
+	// #3497), set only when the same footer has an event mark: without one
+	// nothing tells an index created again from the one the id was taken on.
+	// 0: none, and a tail reads its window by position, as before. A move to
+	// the directory's refresh cut (promoteToRunCut) keeps it: that refresh
+	// found no change of the table between the two.
+	cutEventID uint64
+	// readByID is set by the tail's read alone (indexTailSource.Fill): the
+	// window is the ids after cutEventID, so copyLookupSince places the
+	// table's last change by id. The router's question (copyUnchanged) reads
+	// by position and never sets it.
+	readByID bool
 }
 
 // copyCutKey identifies the bytes a cut was read from: a snapshot's files are
@@ -270,7 +283,7 @@ func copyCutOf(t views.BaselineTable, footer func(path string) (baseline.DumpMet
 	if !read.Known() {
 		return refuse("the snapshot of %s does not record when its rows were last read from the source", name)
 	}
-	return copyCut{
+	c := copyCut{
 		anchor:      query.BinlogPos{File: at.BinlogFile, Pos: uint64(at.BinlogPos)},
 		stamp:       at.SnapshotTimestamp,
 		lastEventID: at.LastEventID,
@@ -278,6 +291,10 @@ func copyCutOf(t views.BaselineTable, footer func(path string) (baseline.DumpMet
 		mark:        eventMarkOf(at),
 		folded:      at.Producer == baseline.ProducerReconstruct,
 	}
+	if c.mark.ID > 0 {
+		c.cutEventID = at.CutEventID
+	}
+	return c
 }
 
 // copyTimeFloor is the oldest event_timestamp the lookup that starts from
@@ -348,7 +365,12 @@ func copyLookupSince(ctx context.Context, db *sql.DB, t views.BaselineTable, cut
 			return time.Time{}, "", err
 		case !strings.EqualFold(schema, t.Schema) || !strings.EqualFold(table, t.Table):
 			return time.Time{}, fmt.Sprintf("the last change the snapshot of %s records is another table's in this index", name), nil
-		case cut.anchor.AtOrBefore(at):
+		case cut.readByID && cut.lastEventID > cut.cutEventID:
+			// By id (#3497): the cut and the table's last change can sit on
+			// two servers of a cluster that number their files apart, where
+			// positions do not compare.
+			return time.Time{}, fmt.Sprintf("the last change the snapshot of %s records is not before its cut in this index", name), nil
+		case !cut.readByID && cut.anchor.AtOrBefore(at):
 			return time.Time{}, fmt.Sprintf("the last change the snapshot of %s records is not before its binlog position in this index", name), nil
 		}
 	}
@@ -435,6 +457,21 @@ func newestEventOlderThan(ctx context.Context, db *sql.DB, floor time.Time) (at 
 		return query.BinlogPos{}, false, nil
 	}
 	return at, err == nil, err
+}
+
+// newestEventIDOlderThan is newestEventOlderThan for a window read by id
+// (#3497): the id of the event with the highest id among those that ran
+// before floor, in any table; found is false when the index holds none. The
+// same one-row read, on an index a stream alone wrote: when that id is at or
+// below a cut's, every event that ran before floor is in the cut.
+func newestEventIDOlderThan(ctx context.Context, db *sql.DB, floor time.Time) (id uint64, found bool, err error) {
+	err = db.QueryRowContext(ctx,
+		`SELECT event_id FROM binlog_events FORCE INDEX (PRIMARY)
+		  WHERE event_timestamp < ? ORDER BY event_id DESC LIMIT 1`, floor.UTC()).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return id, err == nil, err
 }
 
 // captureLossSince says why the capture's own record rules out vouching for
