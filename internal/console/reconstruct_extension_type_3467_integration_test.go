@@ -33,14 +33,19 @@ func TestIntegrationReconstructExtensionType_3467(t *testing.T) {
 	testutil.MustExec(t, db, "UPDATE binlog_events SET schema_version = 2")
 	baseDir := t.TempDir()
 	writeBaselineParquet(t, baseDir, "app", "users", time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), "1", "alice")
-	srv, err := New(Config{DB: db, DBName: dbName, Listen: "127.0.0.1:8090", Token: intToken, BaselineDir: baseDir})
-	if err != nil {
-		t.Fatal(err)
+	// A server per step: each loads the schema as the index holds it then.
+	newServer := func() *Server {
+		t.Helper()
+		srv, err := New(Config{DB: db, DBName: dbName, Listen: "127.0.0.1:8090", Token: intToken, BaselineDir: baseDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
 	}
 	const q = "/api/reconstruct?schema=app&table=users&pk=1&at=2026-06-01%2012:30:00&allow_gaps=true"
 	refused := func(step string) {
 		t.Helper()
-		rec, body := doReq(t, srv, "GET", q, "")
+		rec, body := doReq(t, newServer(), "GET", q, "")
 		if rec.Code != 422 || !strings.Contains(string(body), "server extension defines") || !strings.Contains(string(body), "column u is vsql_uuid.uuid") {
 			t.Errorf("%s: code=%d body=%s, want 422 with the extension-type reason", step, rec.Code, body)
 		}
@@ -61,11 +66,7 @@ func TestIntegrationReconstructExtensionType_3467(t *testing.T) {
 	testutil.InsertEvent(t, db, "bin.000001", 40, 80, "2026-06-01 15:00:00", nil, "app", "users", 2, "1",
 		[]byte(`["name"]`), []byte(`{"id":1,"name":"alice"}`), []byte(`{"id":1,"name":"ana"}`))
 	testutil.MustExec(t, db, "UPDATE binlog_events SET schema_version = 4")
-	srv2, err := New(Config{DB: db, DBName: dbName, Listen: "127.0.0.1:8090", Token: intToken, BaselineDir: baseDir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := reconstructAt(t, srv2, "schema=app&table=users&pk=1&at=2026-06-01%2015:30:00&allow_gaps=true")
+	r := reconstructAt(t, newServer(), "schema=app&table=users&pk=1&at=2026-06-01%2015:30:00&allow_gaps=true")
 	if !strings.Contains(mustJSON(t, r), "ana") {
 		t.Errorf("a row captured after the drop must reconstruct: %+v", r)
 	}
