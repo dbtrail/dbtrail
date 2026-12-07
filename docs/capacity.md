@@ -295,6 +295,81 @@ No fraction of the tables' size is a line every real snapshot stays above, so re
 
 **From the command line.** `bintrail-pg baseline` writes where `--output` says and does not run this check, as `bintrail baseline` does not for MySQL: the check belongs to the snapshots DBTrail takes for a server it manages. `bintrail-pg doctor` does not report it either: it does not know the snapshot folder, and may run on another machine.
 
+## Kubernetes: three sizes measured on EKS
+
+Both Helm charts (`deploy/helm/dbtrail` and `deploy/helm/dbtrail-postgres`)
+ship `values-small.yaml`, `values-medium.yaml` and `values-large.yaml`, one for
+each node size. Install with `-f deploy/helm/<chart>/values-medium.yaml`, or
+copy the numbers into your own values file. Without a file the chart takes the
+16 GB machine of [Memory](#memory).
+
+| | Small | Medium | Large |
+|---|---|---|---|
+| Node | 8 GB (t3a.large) | 16 GB (m7a.xlarge) | 32 GB (m7a.2xlarge) |
+| console / router / history store | 2400M / 2000M / 1600M | 5000M / 4800M / 3600M | 10000M / 11000M / 7000M |
+| `SQL_MEMORY` (console and router) | 512MB | 2GB | 3GB |
+| Volumes: state / history | 20Gi / 20Gi | 120Gi / 50Gi | 160Gi / 100Gi |
+| A source of 5 GB | yes | yes | yes |
+| A source of 50 GB | no | from 0.169.0 | yes |
+| USD an hour, the node alone | 0.075 | 0.232 | 0.464 |
+
+Prices are us-west-2, on demand, Linux, as of 2026-12-07, without the EKS
+control plane (0.10 an hour) or the volumes.
+
+What was measured, on EKS 1.37 with gp3 volumes and DBTrail 0.168.0: one
+install on each node, a MySQL 8.4 and a PostgreSQL 17 in the same cluster as
+the sources, 50 and then 1,000 new rows a second for 8 minutes each, and two
+heavy reports at a time on the port the whole time.
+
+With a source of 5 GB, the files as shipped:
+
+| | Small | Medium | Large |
+|---|---|---|---|
+| First copy, MySQL / PostgreSQL | 313 s / 173 s | 126 s / 54 s | 108 s / 57 s |
+| Heavy reports a minute, MySQL, at 50 / 1,000 rows a second | 5.3 / 3.8 | 16.7 / 16.0 | 33.2 / 31.9 |
+| Heavy reports a minute, PostgreSQL, at 50 / 1,000 rows a second | 13.1 / 11.3 | 34.4 / 30.1 | 103 / 89 |
+| Reports sent to the source for lack of memory | PostgreSQL: 30 of 205 | none | none |
+| Capture caught up after the writes stopped | 2 to 7 s | 5 to 14 s | 9 to 18 s |
+| Containers stopped or restarted | none | none | none |
+
+The reports were the same three joins and groupings over the orders table on
+both ports; the two sources do not hold the same rows, so do not compare a
+MySQL column with a PostgreSQL one. The copy was refreshed every 5 minutes,
+and a report read a copy 2 to 3 minutes old in the median. With the router of
+an earlier small file, 1200M, the PostgreSQL port was stopped for memory 4
+times in the same test and 90 of 162 reports failed; 2000M with `SQL_MEMORY`
+512MB is what fixed it.
+
+- **The first copy is the largest single need for memory.** It sorts each
+  table's key index after reading it. Up to 0.168.0 that sort took 4 GB whatever
+  the container's limit, so at 50 GB only the large size finished its first copy
+  (PostgreSQL in 715 s, MySQL in 1,403 s); the console of the small and medium
+  sizes was stopped for memory each time. From 0.169.0 the sort takes the
+  snapshot's share of the container: medium then finished the same first copy
+  in 741 s (PostgreSQL) and 1,298 s (MySQL). Small still did not: its
+  PostgreSQL console was stopped for memory twice, a minute into the largest
+  table's key index. Plan small for sources up to about 5 GB.
+- **At 50 GB, large answered** 13.0 / 11.7 heavy reports a minute on
+  PostgreSQL and 4.1 / 4.0 on MySQL (50 / 1,000 rows a second), all from the
+  copy, with no restart.
+- **After the first copy, memory is mostly file cache.** Kubernetes counts it
+  against the limit but takes it back when needed, so a container at its limit
+  is not about to be stopped. `memory.stat` in the container (`anon` against
+  `file`) tells the two apart.
+- **Disk.** After the first copy the state volume held up to about 1 GB for each
+  GB of the source (3.2 to 4.6 GB for 5 GB; 27 GB for a 51 GB MySQL and 43 to
+  46 GB for a 50 GB PostgreSQL), and a full read needs about
+  the size of the source again while it runs ([above](#disk-for-a-full-read-the-dump-is-on-disk-before-it-is-parquet)).
+  The history volume grows with the rows written, not with the size of the
+  source (see [the sizing formula](#the-sizing-formula)).
+- **Small refuses a 50 GB source before reading it.** Its 20Gi state volume is
+  too small for the full read, and the snapshot says so ("not enough free disk
+  space for this snapshot: the full read was not started") without touching
+  the source.
+- **Two installs copying one MySQL at the same time can wait on each other.** In
+  the test, a full read's table flush waited behind another install's long
+  read for 40 minutes. Take first copies one after the other.
+
 ## Monitoring
 
 The index is a regular MySQL table — every tool you already have works. The primitives DBTrail exposes:
