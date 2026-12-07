@@ -520,9 +520,6 @@ func captureLossSince(st *status.StreamStateInfo, sourceRead time.Time) string {
 type ddlRow struct {
 	schema, table, query string
 	at                   query.BinlogPos
-	// id is the row's schema_changes.id; read only by the tails' own
-	// question (loadDDLAfterOrAbove), 0 from loadDDLAfter.
-	id uint64
 }
 
 // ddlTouches reports whether r may have changed schema.table after cut. The

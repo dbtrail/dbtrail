@@ -523,12 +523,16 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	if err := x.b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, read.Unix()).Scan(&changedServer); err != nil {
 		return nil, fmt.Errorf("read the source's identity record: %w", err)
 	}
-	var ddl []ddlRow
+	var ddl []tailDDLRow
 	var complete bool
 	if byID {
 		ddl, complete, err = loadDDLAfterOrAbove(ctx, x.b.db, oldest, markID)
 	} else {
-		ddl, complete, err = loadDDLAfter(ctx, x.b.db, oldest)
+		var rows []ddlRow
+		rows, complete, err = loadDDLAfter(ctx, x.b.db, oldest)
+		for _, r := range rows {
+			ddl = append(ddl, tailDDLRow{ddlRow: r})
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read the schema changes: %w", err)

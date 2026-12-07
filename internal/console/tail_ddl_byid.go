@@ -21,10 +21,16 @@ import (
 // by position, never fewer. The router's question (copyUnchanged) keeps
 // loadDDLAfter and ddlTouches as they are.
 
+// tailDDLRow is a ddlRow with its schema_changes.id.
+type tailDDLRow struct {
+	ddlRow
+	id uint64
+}
+
 // loadDDLAfterOrAbove is loadDDLAfter (rows positioned after cut, and rows with
 // no position) plus the rows with an id above markID, in one read, bounded the
 // same way.
-func loadDDLAfterOrAbove(ctx context.Context, db *sql.DB, cut query.BinlogPos, markID uint64) (rows []ddlRow, complete bool, err error) {
+func loadDDLAfterOrAbove(ctx context.Context, db *sql.DB, cut query.BinlogPos, markID uint64) (rows []tailDDLRow, complete bool, err error) {
 	rs, err := db.QueryContext(ctx,
 		`SELECT id, schema_name, table_name, ddl_query, binlog_file, binlog_pos
 		   FROM schema_changes
@@ -39,7 +45,7 @@ func loadDDLAfterOrAbove(ctx context.Context, db *sql.DB, cut query.BinlogPos, m
 	}
 	defer rs.Close()
 	for rs.Next() {
-		var r ddlRow
+		var r tailDDLRow
 		if err := rs.Scan(&r.id, &r.schema, &r.table, &r.query, &r.at.File, &r.at.Pos); err != nil {
 			return nil, false, err
 		}
@@ -53,9 +59,9 @@ func loadDDLAfterOrAbove(ctx context.Context, db *sql.DB, cut query.BinlogPos, m
 
 // ddlTouchesCut is ddlTouches against a table's cut: for a cut by id, a row
 // above its DDL mark is after it whatever its position.
-func ddlTouchesCut(r ddlRow, schema, table string, cut copyCut) bool {
+func ddlTouchesCut(r tailDDLRow, schema, table string, cut copyCut) bool {
 	if cut.cutEventID > 0 && r.id > cut.ddlMarkID {
 		r.at.File = "" // placed after the cut, as a row with no position is
 	}
-	return ddlTouches(r, schema, table, cut.anchor)
+	return ddlTouches(r.ddlRow, schema, table, cut.anchor)
 }
