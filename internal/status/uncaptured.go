@@ -434,7 +434,10 @@ func (u UncapturedTable) Summary() string {
 	case UncapturedNotInnoDBNoPrimaryKey:
 		return u.Name() + " is not captured: not an InnoDB table, and no primary key."
 	case UncapturedExtensionType:
-		return u.Name() + " is not captured: it has a column of a type a server extension defines (" + u.Reason + ")."
+		// The recorded reason minus its "extension type: " part, which the
+		// sentence already says; a reason joined with others is kept whole.
+		detail := strings.TrimPrefix(u.Reason, metadata.ExclusionReasonExtensionType+": ")
+		return u.Name() + " is not captured: it has a column of a type a server extension defines (" + detail + ")."
 	}
 	if strings.TrimSpace(u.Reason) == "" {
 		return u.Name() + " is not captured, and no reason was recorded."

@@ -30,6 +30,9 @@ func TestUncapturedExtensionType_3467(t *testing.T) {
 		}
 		t.Logf("%s\n  %s", u.Summary(), u.FixIntro())
 	}
+	if s := (UncapturedTable{Schema: "shop", Table: "ukeys", Reason: "extension type: column k is vsql_uuid.uuid"}).Summary(); s != "shop.ukeys is not captured: it has a column of a type a server extension defines (column k is vsql_uuid.uuid)." {
+		t.Errorf("Summary = %q", s)
+	}
 	// The kinds before it are unchanged.
 	if k := (UncapturedTable{Reason: "no primary key"}).Kind(); k != UncapturedNoPrimaryKey {
 		t.Errorf("no primary key now reads as %q", k)
