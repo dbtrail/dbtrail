@@ -40,7 +40,7 @@ Rule 5 (conflict) detects a cloned server — two physical machines presenting t
 | `user` | MySQL user from the source DSN |
 | `first_seen` | When this server was first registered |
 | `last_seen` | When `ResolveServer` last ran for this server |
-| `cluster_uuid` | The Galera cluster (`wsrep_cluster_state_uuid`) the server was a ready node of when last seen; empty when it is not one or that is not known |
+| `cluster_uuid` | The Galera cluster (`wsrep_cluster_state_uuid`) the server was a ready node of when last seen; empty when it is not one, its GTIDs are off, or that is not known |
 
 **`bintrail_server_changes`** — audit trail for identity changes:
 
