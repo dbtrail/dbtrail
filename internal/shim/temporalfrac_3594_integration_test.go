@@ -123,7 +123,19 @@ func TestIntegrationSnapshotTemporalFractions_3594(t *testing.T) {
 	if err := indexer.EnsureSchema(indexDB); err != nil {
 		t.Fatalf("EnsureSchema: %v", err)
 	}
-	conn, err := sourceDB.Conn(ctx)
+	// A connection of its own that reads every value as the text MySQL
+	// sends (no parseTime), which is what the time-travel port must send.
+	dsn, err := drivermysql.ParseDSN(testutil.IntegrationDSN(sourceName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsn.ParseTime = false
+	textDB, err := sql.Open("mysql", dsn.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer textDB.Close()
+	conn, err := textDB.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
