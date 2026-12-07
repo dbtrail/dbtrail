@@ -24,6 +24,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/parser"
 	"github.com/dbtrail/dbtrail/internal/query"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 	"github.com/dbtrail/dbtrail/internal/recovery"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
@@ -295,11 +296,69 @@ func TestIntegrationSnapshotTemporalFractions_3594(t *testing.T) {
 	if _, err := recovery.New(indexDB, resolver).GenerateSQL(ctx, query.Options{Schema: sourceName, Table: "tf", Limit: 100}, &sqlOut); err != nil {
 		t.Fatalf("GenerateSQL: %v", err)
 	}
+	// A DATETIME or TIMESTAMP literal is MySQL's text exactly. A TIME the
+	// capture holds without its zero fraction (go-mysql writes a TIME(n)
+	// with no fractional part as "838:59:59"), which MySQL reads as the
+	// same value.
 	for _, n := range names {
-		if lit := "'" + atBaseline["2"][n] + "'"; !strings.Contains(sqlOut.String(), lit) {
+		lit := "'" + atBaseline["2"][n] + "'"
+		if strings.HasPrefix(n, "tm") {
+			if whole, frac, ok := strings.Cut(atBaseline["2"][n], "."); ok && strings.Trim(frac, "0") == "" {
+				lit = "'" + whole + "'"
+			}
+		}
+		if !strings.Contains(sqlOut.String(), "`"+n+"` = "+lit) {
 			t.Errorf("recover: reversal SQL does not hold %s's value before the UPDATE, %s:\n%s", n, lit, sqlOut.String())
 		}
 	}
+
+	// reconstruct, one row from the baseline (the CLI's single-row path):
+	// the table and JSON outputs print a time in Go's own forms, with its
+	// fraction.
+	asOfTime, err := time.Parse("2006-01-02 15:04:05", asOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _, _, err := reconstruct.FindBaseline(ctx, baselineDir, sourceName, "tf", asOfTime)
+	if err != nil {
+		t.Fatalf("FindBaseline: %v", err)
+	}
+	tm, err := resolver.Resolve(sourceName, "tf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRow, err := reconstruct.ReadBaselineRow(ctx, path, map[string]string{"id": "1"}, tm.PKColumnMetas())
+	if err != nil {
+		t.Fatalf("ReadBaselineRow: %v", err)
+	}
+	state, err := reconstruct.ApplyAt(baseRow, nil, asOfTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table, js strings.Builder
+	if err := reconstruct.WriteStateTable(state, &table); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconstruct.WriteStateJSON(state, &js); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("reconstruct id=1 dt6, table: %q", lineOf(table.String(), "dt6 "))
+	t.Logf("reconstruct id=1 dt6, JSON: %q", lineOf(js.String(), `"dt6"`))
+	for _, out := range []string{table.String(), js.String()} {
+		if !strings.Contains(out, "15:31:42.865116") {
+			t.Errorf("reconstruct: id=1 dt6 lost its fraction:\n%s", out)
+		}
+	}
+}
+
+// lineOf is the first line of s holding sub, trimmed.
+func lineOf(s, sub string) string {
+	for l := range strings.SplitSeq(s, "\n") {
+		if strings.Contains(l, sub) {
+			return strings.TrimSpace(l)
+		}
+	}
+	return ""
 }
 
 // captureEvents streams the source's binary log from file:pos, as the
