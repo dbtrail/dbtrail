@@ -1393,3 +1393,42 @@ func TestServerAddPortTexts_afterSomethingWasSavedBeforeTheFirstServer(t *testin
 		})
 	}
 }
+
+// A VillageSQL (#3466) is said before the checks, with the one kind of table
+// that is not supported yet (#3467); a plain MySQL, and a flavor the person
+// named over what was read, are not.
+func TestServerAddSaysVillageSQL(t *testing.T) {
+	cases := []struct {
+		name, version, flavor, given string
+		want                         bool
+	}{
+		{"villagesql 8.4", "8.4.11-villagesql-0.0.8", "mysql", "", true},
+		{"villagesql 9.7", "9.7.2-villagesql-0.0.8", "mysql", "", true},
+		{"villagesql named mysql", "8.4.11-villagesql-0.0.8", "mysql", "mysql", true},
+		{"plain mysql", "8.4.3", "mysql", "", false},
+		{"named mariadb", "8.4.11-villagesql-0.0.8", "mysql", "mariadb", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, c := newFakeDaemon(t)
+			d.on("POST /api/servers/identify", 200, map[string]any{"addr": "db1:3306", "flavor": tc.flavor, "version": tc.version})
+			d.on("POST /api/servers/check", 200, map[string]any{"ok": true, "name": "shop", "started": true, "doctor": passReport()})
+			var out bytes.Buffer
+			in := addInput{Host: "db1", Port: "3306", User: "dbtrail", Password: "p", Name: "shop", Flavor: tc.given}
+			if err := runServerAdd(context.Background(), c, in, false, &out); err != nil {
+				t.Fatalf("err = %v\n%s", err, out.String())
+			}
+			t.Logf("%s:\n%s", tc.name, out.String())
+			note := strings.Index(out.String(), villageSQLAddNote)
+			if got := note >= 0; got != tc.want {
+				t.Fatalf("note said = %v, want %v", got, tc.want)
+			}
+			if tc.want && note > strings.Index(out.String(), "Checking db1:3306") {
+				t.Errorf("the note comes after the checks start")
+			}
+			if f := d.bodies["POST /api/servers/check"]["flavor"]; tc.given == "" && f != "mysql" {
+				t.Errorf("flavor sent = %v, want mysql", f)
+			}
+		})
+	}
+}

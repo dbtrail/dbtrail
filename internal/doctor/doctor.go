@@ -418,7 +418,7 @@ func checkSourceConnection(ctx context.Context, db *sql.DB) (CheckResult, string
 	return CheckResult{
 		Name:   SourceConnectionCheckName,
 		Status: StatusPass,
-		Detail: "MySQL " + version,
+		Detail: sourceDescription(ctx, db, version),
 	}, version
 }
 

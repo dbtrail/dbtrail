@@ -19131,6 +19131,10 @@ function shortVersion(v) {
 // connectTitle names what answered, as the found tile says it.
 function connectTitle(id, flavor) {
   const v = id.flavor === flavor ? shortVersion(id.version) : "";
+  // VillageSQL (#3466) greets with its name in the version, which is all
+  // step 1 has: it is captured as MySQL, and the number is its code base's
+  // (two 8.4 bases send the same one, so which is said after login).
+  if (v && flavor === "mysql" && /villagesql/i.test(String(id.version || ""))) return "VillageSQL (" + v + ")";
   return (FLAVOR_LABEL[flavor] || "MySQL") + (v ? " " + v : "") + (MANAGED_LABEL[id.managed] ? " on " + MANAGED_LABEL[id.managed] : "");
 }
 

@@ -1017,6 +1017,12 @@ type saidError struct{ error }
 
 func (e saidError) Unwrap() error { return e.error }
 
+// villageSQLAddNote is what server add says before the checks of a VillageSQL
+// (#3466): what it is recorded as, and the one kind of table that is not
+// supported yet (#3467: such a column's value reaches DBTrail as raw bytes).
+const villageSQLAddNote = "This is VillageSQL. DBTrail records it as a MySQL server, for tables whose columns use MySQL's own types:\n" +
+	"a column whose type an extension defines (UUID, INET, COMPLEX and others) is not supported yet."
+
 func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, out io.Writer) error {
 	// What answers there, before any login: its flavor, and the one mistake
 	// worth fixing without asking, a 127.0.0.1 typed for a DBTrail that runs
@@ -1030,6 +1036,7 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			return err
 		}
 	}
+	village := false
 	if !pg {
 		var id doctor.Identification
 		err := c.do(ctx, http.MethodPost, "/api/servers/identify",
@@ -1047,6 +1054,7 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 			if in.Flavor == "" {
 				in.Flavor = id.Flavor
 			}
+			village = id.Flavor == doctor.FlavorMySQL && doctor.IsVillageSQL(id.Version)
 		case errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest:
 			// An address it would not even try. The checks below say why.
 		default:
@@ -1055,6 +1063,9 @@ func runServerAdd(ctx context.Context, c *ctlClient, in addInput, verbose bool, 
 	}
 	if in.Flavor == "" {
 		in.Flavor = doctor.FlavorMySQL
+	}
+	if village && in.Flavor == doctor.FlavorMySQL {
+		fmt.Fprintln(out, villageSQLAddNote)
 	}
 
 	fmt.Fprintf(out, "Checking %s as %s ...\n", net.JoinHostPort(in.Host, in.Port), in.User)
