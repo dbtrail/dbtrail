@@ -1,6 +1,7 @@
 package baseline
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,5 +100,60 @@ func TestLeaveOutExtensionTyped_3467(t *testing.T) {
 	}
 	if l := left[1]; l.Name != "ukeys" || !strings.Contains(l.Reason, "k vsql_uuid.uuid") {
 		t.Errorf("ukeys left out as %+v", l)
+	}
+}
+
+// The wiring: Run leaves the table out of the published snapshot, reports it
+// with its reason in TablesLeftOut, and still publishes the other tables. A
+// dump holding only such tables is refused with the reason, not "no tables".
+func TestRun_leavesOutExtensionTypedTables_3467(t *testing.T) {
+	inputDir, outputDir := t.TempDir(), t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(inputDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("metadata", sampleMetadata)
+	write("shop.orders-schema.sql", sampleSchema)
+	write("shop.orders.00000.sql", "INSERT INTO `orders` VALUES(1,10,'9.99','note','2025-01-01 00:00:00','2025-01-15');\n")
+	write("shop.items-schema.sql", vsqlItemsSchema)
+	write("shop.items.00000.sql", "INSERT INTO `items` VALUES(1,_binary \"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\",_binary \"(1.5,-2)\",_binary \"192.168.1.10\",\"one\");\n")
+
+	stats, err := Run(context.Background(), Config{InputDir: inputDir, OutputDir: outputDir, Compression: "none", RowGroupSize: 100})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if stats.TablesProcessed != 1 {
+		t.Errorf("TablesProcessed = %d, want 1 (orders)", stats.TablesProcessed)
+	}
+	if len(stats.TablesLeftOut) != 1 || stats.TablesLeftOut[0].Name != "items" ||
+		!strings.Contains(stats.TablesLeftOut[0].Reason, "u vsql_uuid.uuid") {
+		t.Errorf("TablesLeftOut = %+v, want shop.items with its columns", stats.TablesLeftOut)
+	}
+	var files []string
+	_ = filepath.Walk(outputDir, func(p string, info os.FileInfo, err error) error {
+		if err == nil && filepath.Ext(p) == ".parquet" {
+			files = append(files, filepath.Base(p))
+		}
+		return nil
+	})
+	if len(files) != 1 || files[0] != "orders.parquet" {
+		t.Errorf("published files = %v, want only orders.parquet", files)
+	}
+
+	only := t.TempDir()
+	if err := os.WriteFile(filepath.Join(only, "metadata"), []byte(sampleMetadata), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(only, "shop.ukeys-schema.sql"), []byte(vsqlUkeysSchema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(only, "shop.ukeys.00000.sql"), []byte("INSERT INTO `ukeys` VALUES(_binary \"11111111-2222-3333-4444-555555555555\",1);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), Config{InputDir: only, OutputDir: t.TempDir(), Compression: "none", RowGroupSize: 100})
+	if err == nil || !strings.Contains(err.Error(), "k vsql_uuid.uuid") {
+		t.Errorf("a dump of only such tables = %v, want a refusal naming the column", err)
 	}
 }
