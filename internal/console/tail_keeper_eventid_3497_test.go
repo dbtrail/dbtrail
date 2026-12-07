@@ -97,23 +97,27 @@ func TestTailKeeper_byID_3497(t *testing.T) {
 		return f, k
 	}
 
-	t.Run("a newer cut by id on a server numbered lower is pruned to, not rebuilt", func(t *testing.T) {
-		f, k := started(t, true)
-		// The newer cut is event 3 (key 2), stamped on binlog.000001: by
-		// position it sorts before the tail's own cut, binlog.000003.
-		f.cuts[ko], f.cutIDs[ko] = 3, 3
-		f.cutAt = map[string]query.BinlogPos{ko: {File: "binlog.000001", Pos: 50}}
-		settled(t, ctx, k, newerCut(orders))
-		if f.fills != 1 {
-			t.Errorf("filled %d times: the newer cut was read from the index", f.fills)
-		}
-		if got := keys(k); got != "3,4" {
-			t.Errorf("kept %s, want 3,4", got)
-		}
-		if e := k.tables[ko]; e.tail.(*fakeTail).prunes != 1 || e.from == nil || e.from.cutID != 3 {
-			t.Errorf("not pruned to the cut by id: %+v", e)
-		}
-	})
+	// The newer cut is event 3 (key 2), stamped on a server numbered lower
+	// than the tail's events (binlog.000003), or higher. By position the
+	// first sorts before the tail's own cut, and the second after every
+	// change the tail holds, which a prune by position would all drop.
+	for _, file := range []string{"binlog.000001", "binlog.000009"} {
+		t.Run("a newer cut by id on "+file+" is pruned to, not rebuilt", func(t *testing.T) {
+			f, k := started(t, true)
+			f.cuts[ko], f.cutIDs[ko] = 3, 3
+			f.cutAt = map[string]query.BinlogPos{ko: {File: file, Pos: 50}}
+			settled(t, ctx, k, newerCut(orders))
+			if f.fills != 1 {
+				t.Errorf("filled %d times: the newer cut was read from the index", f.fills)
+			}
+			if got := keys(k); got != "3,4" {
+				t.Errorf("kept %s, want 3,4", got)
+			}
+			if e := k.tables[ko]; e.tail.(*fakeTail).prunes != 1 || e.from == nil || e.from.cutID != 3 {
+				t.Errorf("not pruned to the cut by id: %+v", e)
+			}
+		})
+	}
 
 	t.Run("a newer cut by id the cursor has not reached is rebuilt", func(t *testing.T) {
 		f, k := started(t, true)
