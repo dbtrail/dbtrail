@@ -1178,7 +1178,12 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 		schema, table, _ := splitSchemaTable(entry)
 		if parquetMode && !pgSource {
 			if reason, ok := resolver.ExclusionReason(schema, table); ok && metadata.IsExtensionTypeReason(reason) {
-				reports = append(reports, leftOutReport(schema, table, reason))
+				// Under mu: the tables before this one are already folding, and
+				// their goroutines append to reports under it.
+				rep := leftOutReport(schema, table, reason)
+				mu.Lock()
+				reports = append(reports, rep)
+				mu.Unlock()
 				continue
 			}
 		}
