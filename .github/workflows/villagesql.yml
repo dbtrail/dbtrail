@@ -1,0 +1,80 @@
+name: villagesql
+
+# VillageSQL as a source (#3466): the capture integration tests and the
+# end-to-end pipeline against VillageSQL's MySQL 8.4 code base, nightly and
+# on demand. Kept out of ci.yml on purpose: VillageSQL is alpha and its image
+# comes from Docker Hub, so a change there must not turn every PR red. It
+# also runs on a PR that edits this file, so a change to it is proven before
+# it merges.
+
+on:
+  schedule:
+    - cron: "40 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/villagesql.yml
+
+permissions:
+  contents: read
+
+jobs:
+  villagesql-8-4:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    env:
+      # The pinned release the docs list as tested (docs/villagesql.md).
+      IMAGE: villagesql/server:mysql-8.4_0.0.8
+      BINTRAIL_TEST_DSN: "root:testroot@tcp(127.0.0.1:13306)"
+      BINTRAIL_REQUIRE_MYSQL: "1"
+      BINTRAIL_REQUIRE_VILLAGESQL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Download Go modules
+        run: bash scripts/go-mod-download.sh
+
+      # Named bintrail-test-mysql, with the flags of ci.yml's server: the
+      # integration tests copy binlog files out of a container of exactly
+      # that name.
+      - name: Start VillageSQL (bintrail-test-mysql)
+        run: |
+          for i in 1 2 3; do docker pull -q "$IMAGE" && break; sleep 10; done
+          docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
+            -e MYSQL_ROOT_PASSWORD=testroot \
+            -p 13306:3306 \
+            "$IMAGE" \
+            --binlog-format=ROW \
+            --binlog-row-image=FULL \
+            --log-bin=binlog \
+            --server-id=1 \
+            --gtid-mode=OFF \
+            --enforce-gtid-consistency=OFF
+          # Three answers in a row over the path the tests use, as ci.yml
+          # does: the image's first start runs a temporary server first.
+          consecutive=0
+          for i in $(seq 1 90); do
+            if docker exec bintrail-test-mysql mysql --protocol=TCP -h 127.0.0.1 -P 3306 -uroot -ptestroot -e "SELECT 1" >/dev/null 2>&1; then
+              consecutive=$((consecutive + 1))
+              if [ "$consecutive" -ge 3 ]; then
+                docker exec bintrail-test-mysql mysql --protocol=TCP -h 127.0.0.1 -uroot -ptestroot -N -e "SELECT VERSION(), @@villagesql_server_version"
+                exit 0
+              fi
+            else
+              consecutive=0
+            fi
+            sleep 2
+          done
+          docker logs bintrail-test-mysql >&2 || true
+          exit 1
+
+      - name: Doctor names it
+        run: go test -tags integration -count=1 -run 'TestBuild_namesVillageSQL' -v ./internal/doctor/
+
+      - name: Capture and the end-to-end pipeline
+        run: go test -tags integration -count=1 -p 1 ./internal/parser/... ./internal/indexer/... ./test/e2e/
