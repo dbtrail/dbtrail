@@ -109,9 +109,10 @@ func readTF(t *testing.T, conn *sql.Conn, names []string) map[string]map[string]
 // a DATE, must come out of the time-travel port as MySQL sends it: from a
 // baseline row never touched since, from one updated after the baseline
 // and from one inserted after it, on one row, on the whole table
-// buffered, and streamed over a real connection. The baseline is written
-// from MySQL's own text, as mydumper writes it, and the changes after it
-// are captured from the source's binary log as the stream captures them.
+// buffered, and streamed over a real connection, and on `_flashback`. The
+// baseline is written from MySQL's own text, as mydumper writes it, and
+// the changes after it are captured from the source's binary log as the
+// stream captures them.
 //
 // Along the way it pins the two other surfaces of the same values that
 // already keep the fraction: the reversal SQL of `recover`, and the row a
@@ -270,6 +271,14 @@ func TestIntegrationSnapshotTemporalFractions_3594(t *testing.T) {
 	compare("full table, buffered", handlerRows(full+" LIMIT 100"), all...)
 	for _, id := range all {
 		compare("one row", handlerRows(full+" WHERE id = "+id), id)
+	}
+
+	// _flashback shares the printer: the rows the history holds (2 and 4),
+	// where a whole-second TIME(n) is captured without its digits.
+	flash := "SELECT * FROM _flashback.tf AS OF '" + asOf + "'"
+	compare("_flashback, full table", handlerRows(flash+" LIMIT 100"), "2", "4")
+	for _, id := range []string{"2", "4"} {
+		compare("_flashback, one row", handlerRows(flash+" WHERE id = "+id), id)
 	}
 
 	addr := startShimServer(t, indexDB, cfg, sourceName)
