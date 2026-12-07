@@ -256,6 +256,44 @@ func TestIntegrationTail_cutByID_3497(t *testing.T) {
 		}
 	})
 
+	// A full read's file records no cut by id: its window stays by position
+	// until the next update stamps one. Which change of a row wins is still
+	// decided by id, so a node numbered higher cannot keep an old value; a
+	// node numbered lower is still refused by the numbering check, out loud.
+	asFullRead := func(md map[string]string) {
+		md[baseline.MetaKeySnapshotProducer] = baseline.ProducerDump
+		delete(md, baseline.MetaKeyLastEventID)
+	}
+	t.Run("a full read, then the writer to a node numbered higher and back: the newest value", func(t *testing.T) {
+		c := newCutRig(t, "binlog.000005", false)
+		c.writeCutWith("binlog.000005", 150, reconstruct.EventMark{ID: c.id, File: "binlog.000005", End: 150}, false, asFullRead)
+		c.set("1", "node3-old", "binlog.000009", 100, c.at(1))
+		c.set("1", "node1-new", "binlog.000006", 100, c.at(2))
+		if got := c.settled(); got != "1=node1-new" {
+			t.Fatalf("the port reads %s, want 1=node1-new", got)
+		}
+	})
+
+	t.Run("a full read, then the writer on a node numbered lower: refused out loud, as before", func(t *testing.T) {
+		c := newCutRig(t, "binlog.000011", false)
+		c.writeCutWith("binlog.000011", 150, reconstruct.EventMark{ID: c.id, File: "binlog.000011", End: 150}, false, asFullRead)
+		c.set("1", "node2", "binlog.000007", 100, c.at(1))
+		if got := c.settled(); !strings.Contains(got, "no tail: ") || !strings.Contains(got, "numbering") {
+			t.Fatalf("the port reads %s, want the refusal by position", got)
+		}
+	})
+
+	t.Run("a full read on one server: the same answer as before", func(t *testing.T) {
+		c := newCutRig(t, "binlog.000005", false)
+		c.writeCutWith("binlog.000005", 150, reconstruct.EventMark{ID: c.id, File: "binlog.000005", End: 150}, false, asFullRead)
+		c.set("1", "x", "binlog.000005", 300, c.at(1))
+		c.change(c.tbl.Table, event.EventInsert, "2", "y", "binlog.000005", 400, c.at(2))
+		c.set("1", "z", "binlog.000006", 100, c.at(3))
+		if got := c.settled(); got != "1=z,2=y" {
+			t.Fatalf("the port reads %s, want 1=z,2=y", got)
+		}
+	})
+
 	t.Run("an index created again: the snapshot's ids name other events, refused", func(t *testing.T) {
 		c := newCutRig(t, "binlog.000005", true)
 		c.writeCut("binlog.000005", 150, reconstruct.EventMark{ID: c.id, File: "binlog.000099", End: 150}, true)
