@@ -65,7 +65,16 @@ func newCutRigAfter(t *testing.T, file string, byID bool, before func(r *unchang
 
 func (c *cutRig) writeCut(file string, end uint64, mark reconstruct.EventMark, byID bool) {
 	c.t.Helper()
+	c.writeCutWith(file, end, mark, byID, nil)
+}
+
+// writeCutWith is writeCut with more of the footer edited by edit.
+func (c *cutRig) writeCutWith(file string, end uint64, mark reconstruct.EventMark, byID bool, edit func(md map[string]string)) {
+	c.t.Helper()
 	c.rewrite(c.tbl, func(md map[string]string) {
+		if edit != nil {
+			edit(md)
+		}
 		md[baseline.MetaKeyBinlogFile] = file
 		md[baseline.MetaKeyBinlogPos] = strconv.FormatUint(end, 10)
 		md[baseline.MetaKeyLastEventID] = strconv.FormatUint(c.id, 10)
@@ -158,6 +167,47 @@ func TestIntegrationTail_cutByID_3497(t *testing.T) {
 			t.Fatalf("the next statement reads %s, want 1=b", s)
 		}
 	})
+
+	// A TRUNCATE run on a node numbered lower after the cut writes no row
+	// event, and by position it sorts before the cut. Before #3497 the move to
+	// that node dropped the tail; a tail that now goes on must still end at
+	// the statement: the snapshot's DDL mark (read before its cut) says every
+	// schema change indexed after it may come after the cut.
+	for name, ddlMark := range map[string]func(c *cutRig) string{
+		"no schema change in the index when the snapshot was cut": func(*cutRig) string { return "" },
+		"an older schema change was the snapshot's DDL mark": func(c *cutRig) string {
+			testutil.MustExec(t, c.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query)
+				VALUES (?, 'binlog.000011', 50, 'shop', 'other', 'ALTER TABLE', 'ALTER TABLE other ADD COLUMN x INT')`, c.at(-30))
+			var id uint64
+			if err := c.db.QueryRow("SELECT MAX(id) FROM schema_changes").Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			return reconstruct.DDLMark{ID: id, File: "binlog.000011", Pos: 50, DetectedAt: c.at(-30).UTC().Truncate(time.Second), Type: "ALTER TABLE"}.Encode()
+		},
+	} {
+		t.Run("a TRUNCATE on a node numbered lower after a tail was built ends the tail: "+name, func(t *testing.T) {
+			c := newCutRig(t, "binlog.000011", true)
+			if m := ddlMark(c); m != "" {
+				c.writeCutWith("binlog.000011", 150, reconstruct.EventMark{ID: c.id, File: "binlog.000011", End: 150}, true,
+					func(md map[string]string) { md[baseline.MetaKeyDDLMark] = m })
+			}
+			c.set("1", "a", "binlog.000011", 300, c.at(1))
+			if got := c.settled(); got != "1=a" {
+				t.Fatalf("setup: %s", got)
+			}
+			testutil.MustExec(t, c.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query)
+				VALUES (?, 'binlog.000007', 100, 'shop', ?, 'TRUNCATE', ?)`, c.at(2), c.tbl.Table, "TRUNCATE TABLE "+c.tbl.Table)
+			c.change(c.tbl.Table, event.EventInsert, "5", "after-truncate", "binlog.000007", 200, c.at(3))
+			got, err := c.k.refresh(context.Background(), []views.BaselineTable{c.tbl})
+			c.k.settle()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := c.answer(got); !strings.HasPrefix(s, "no tail: ") {
+				t.Fatalf("the port reads %s across a TRUNCATE, want no tail", s)
+			}
+		})
+	}
 
 	t.Run("a statement that began before the floor, on a node numbered lower, committed after the cut", func(t *testing.T) {
 		c := newCutRig(t, "binlog.000005", true)

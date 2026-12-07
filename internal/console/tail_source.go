@@ -480,7 +480,8 @@ func (x *indexTailSource) Cut(t views.BaselineTable) (tailFloor, string) {
 }
 
 // Broken says why each table's tail cannot go on, asked at every refresh:
-// a schema change placed after its cut (as copyUnchanged places them), a
+// a schema change placed after its cut (as copyUnchanged places them, and for
+// a cut by id also by the cut's DDL mark: tail_ddl_byid.go), a
 // loss in capture recorded since its rows were read from the source, or a
 // change of the source server since. What Fill ruled out once can happen
 // after the tail was built.
@@ -489,10 +490,19 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	var oldest query.BinlogPos
 	var read time.Time
 	any := false
+	// byID: a cut by id among them, and markID the lowest DDL mark of those
+	// (loadDDLAfterOrAbove).
+	byID, markID := false, uint64(0)
 	for i, t := range tables {
 		cuts[i] = copyCutOf(t, x.s.copyCuts.footer)
 		if cuts[i].refusal != "" {
 			continue // no tail: Start refuses it
+		}
+		if cuts[i].cutEventID > 0 {
+			if !byID || cuts[i].ddlMarkID < markID {
+				markID = cuts[i].ddlMarkID
+			}
+			byID = true
 		}
 		if !any || cuts[i].anchor.AtOrBefore(oldest) {
 			oldest = cuts[i].anchor
@@ -513,7 +523,13 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	if err := x.b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, read.Unix()).Scan(&changedServer); err != nil {
 		return nil, fmt.Errorf("read the source's identity record: %w", err)
 	}
-	ddl, complete, err := loadDDLAfter(ctx, x.b.db, oldest)
+	var ddl []ddlRow
+	var complete bool
+	if byID {
+		ddl, complete, err = loadDDLAfterOrAbove(ctx, x.b.db, oldest, markID)
+	} else {
+		ddl, complete, err = loadDDLAfter(ctx, x.b.db, oldest)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read the schema changes: %w", err)
 	}
@@ -536,7 +552,7 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 			continue
 		}
 		for _, r := range ddl {
-			if ddlTouches(r, t.Schema, t.Table, cuts[i].anchor) {
+			if ddlTouchesCut(r, t.Schema, t.Table, cuts[i]) {
 				out[key] = fmt.Sprintf("%s.%s had a schema change since its snapshot", t.Schema, t.Table)
 				break
 			}

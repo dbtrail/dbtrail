@@ -180,6 +180,11 @@ type copyCut struct {
 	// the directory's refresh cut (promoteToRunCut) keeps it: that refresh
 	// found no change of the table between the two.
 	cutEventID uint64
+	// ddlMarkID is, beside cutEventID, the id of the footer's DDL mark
+	// (baseline.MetaKeyDDLMark), read before the refresh resolved its cut:
+	// every schema_changes row above it may come after the cut, wherever its
+	// binlog position sorts (tailSource.Broken). 0: no mark, every row may.
+	ddlMarkID uint64
 	// readByID is set by the tail's read alone (indexTailSource.Fill): the
 	// window is the ids after cutEventID, so copyLookupSince places the
 	// table's last change by id. The router's question (copyUnchanged) reads
@@ -291,8 +296,11 @@ func copyCutOf(t views.BaselineTable, footer func(path string) (baseline.DumpMet
 		mark:        eventMarkOf(at),
 		folded:      at.Producer == baseline.ProducerReconstruct,
 	}
-	if c.mark.ID > 0 {
+	if c.mark.ID > 0 && at.CutEventID > 0 {
 		c.cutEventID = at.CutEventID
+		if m := reconstruct.ParseDDLMark(at.DDLMark); m != nil {
+			c.ddlMarkID = m.ID
+		}
 	}
 	return c
 }
@@ -512,6 +520,9 @@ func captureLossSince(st *status.StreamStateInfo, sourceRead time.Time) string {
 type ddlRow struct {
 	schema, table, query string
 	at                   query.BinlogPos
+	// id is the row's schema_changes.id; read only by the tails' own
+	// question (loadDDLAfterOrAbove), 0 from loadDDLAfter.
+	id uint64
 }
 
 // ddlTouches reports whether r may have changed schema.table after cut. The
