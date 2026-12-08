@@ -285,3 +285,40 @@ func TestIntegrationPGQuietFirstRunAckIsSpaced3599(t *testing.T) {
 	}
 	t.Logf("%d writes for %d keepalives in %s", got, n, elapsed.Round(time.Millisecond))
 }
+
+// With no saved position, a slot found between where it was first seen and
+// pg_slot_acked_lsn is the same slot only when this run did not make it: a
+// slot this run made is new whatever its position, which lands in that range
+// when the source's positions went back (a standby promoted while behind, a
+// restored backup, the index pointed at another server).
+func TestIntegrationPGAckedRangeIsNotANewSlot3599(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	for _, tc := range []struct {
+		name     string
+		created  bool
+		wantLoss bool
+	}{
+		{"a slot this run made, in the range: a loss", true, true},
+		{"the slot that was there, in the range: the same slot", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := lockIndex(t)
+			token := mustClaim(t, db)
+			if _, err := db.Exec(`INSERT INTO stream_state (id, mode, flavor, server_id, last_checkpoint, binlog_position, pg_slot_from_lsn, pg_slot_acked_lsn)
+				VALUES (1, 'gtid', ?, 93599, UTC_TIMESTAMP(), 0, 1000, 5000)`, pgFlavor); err != nil {
+				t.Fatalf("seed stream_state: %v", err)
+			}
+			if err := recordAttached(context.Background(), db, token, 93599, "bintrail_acked3599", 0, 3000, tc.created, slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatalf("recordAttached: %v", err)
+			}
+			var lost sql.NullTime
+			var detail sql.NullString
+			if err := db.QueryRow("SELECT gap_lost_at, gap_lost_detail FROM stream_state WHERE id = 1").Scan(&lost, &detail); err != nil {
+				t.Fatalf("read stream_state: %v", err)
+			}
+			if lost.Valid != tc.wantLoss {
+				t.Fatalf("loss recorded %v (%q); want %v", lost.Valid, detail.String, tc.wantLoss)
+			}
+		})
+	}
+}

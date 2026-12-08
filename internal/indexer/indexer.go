@@ -892,7 +892,7 @@ func EnsureSchema(db *sql.DB) error {
 	// MySQL, or an older PostgreSQL capture. pg_sent_through_at ties it to
 	// the save that wrote it: see its column comment.
 	if err := ensureColumn(db, "stream_state", "pg_sent_through_lsn",
-		`ALTER TABLE stream_state ADD COLUMN pg_sent_through_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'walsender position below which every PostgreSQL commit is indexed (#2746): the newest keepalive position the capture received, saved after every change received before it was indexed; proves coverage on a quiet database; 0 = this run has received none yet; NULL = MySQL, or a capture built before #2746; trusted only while pg_sent_through_at equals last_checkpoint'`,
+		`ALTER TABLE stream_state ADD COLUMN pg_sent_through_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'walsender position below which every PostgreSQL commit is indexed (#2746): the newest keepalive position the capture received, saved after every change received before it was indexed; proves coverage on a quiet database; a resumed capture starts from the saved one; 0 = none received yet; NULL = MySQL, or a capture built before #2746; trusted only while pg_sent_through_at equals last_checkpoint'`,
 	); err != nil {
 		return err
 	}
