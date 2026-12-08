@@ -128,8 +128,8 @@ func TestBuildProbeErrorJSON(t *testing.T) {
 // ─── loadStreamStatePG (sqlmock; the #1082 fresh-start contract) ────────────────
 
 func mockStateRows(flavor string, lsn uint64) *sqlmock.Rows {
-	return sqlmock.NewRows([]string{"flavor", "binlog_position", "events_indexed", "server_id", "last_event_time"}).
-		AddRow(flavor, lsn, 12, 9, nil)
+	return sqlmock.NewRows([]string{"flavor", "binlog_position", "events_indexed", "server_id", "last_event_time", "sent_through"}).
+		AddRow(flavor, lsn, 12, 9, nil, nil)
 }
 
 // TestLoadStreamStatePG_ZeroPositionIsFresh (#1082): a stream_state row without a
