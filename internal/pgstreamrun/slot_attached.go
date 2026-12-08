@@ -18,7 +18,9 @@ import (
 // received. It records a loss when the slot is not the one an earlier run of
 // this capture was reading, and writes where the slot starts
 // (stream_state.pg_slot_from_lsn) when there is no saved position or when it
-// records a loss. saved is the saved position, 0 with none.
+// records a loss. saved is the saved position, 0 with none, or the saved sent
+// position when that is further: a checkpoint acknowledges up to it when the
+// publication is quiet (ackPosition, #3599).
 //
 // A slot moves only when a position is acknowledged, and that comes after the
 // save. So with a saved position, a slot that stands past it is another one

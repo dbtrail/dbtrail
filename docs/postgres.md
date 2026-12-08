@@ -648,6 +648,15 @@ slot (named by `--slot`) on first run and resumes from it on every restart.
 > resume rather than silently skipping data). To decommission a capture, use
 > `bintrail-pg reset` (below) rather than dropping the slot by hand.
 
+The slot keeps moving when the published tables are quiet and the rest of the
+server writes a lot: once nothing of the publication is waiting to be saved,
+DBTrail confirms how far the server has sent, so the source can recycle that
+WAL.
+
+**Before `pg_upgrade` on PostgreSQL 17 or later:** stop the writes, let DBTrail
+catch up, then stop DBTrail and the server. `pg_upgrade` does not carry over a
+logical slot that is behind; it refuses to run instead.
+
 #### Checking slot health
 
 `bintrail-pg doctor` reports the slot's live WAL-retention state on demand,

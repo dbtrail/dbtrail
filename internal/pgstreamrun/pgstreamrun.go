@@ -239,7 +239,8 @@ type pgStreamState struct {
 	resendFloor uint64
 	// sentThrough is the newest walsender position (EventSentThrough, #2746)
 	// below which every commit is in the index; saved with each checkpoint
-	// in pg_sent_through_lsn. 0 until this run has received one.
+	// in pg_sent_through_lsn. A resumed run starts from the saved one
+	// (#3599); 0 until a first run has received one.
 	sentThrough uint64
 	// captureFrom is where this capture started reading its source from
 	// (pgcapture.Capturer.StartedFrom), on a first run only; 0 on a resume,
@@ -422,7 +423,11 @@ func One(ctx context.Context, cfg Config) error {
 	var onAttached func(uint64, bool) error
 	var savedLSN uint64
 	if saved != nil {
-		savedLSN = saved.lsn
+		// The slot is acknowledged up to the saved sent position too, once
+		// nothing of the capture's own is in flight (checkpoint, #3599). Up
+		// to there it is the same slot: no transaction of the publication
+		// commits between the saved commit and that position.
+		savedLSN = max(saved.lsn, saved.sentThrough)
 	}
 	if saved != nil || cfg.StartLSN == 0 {
 		onAttached = func(from uint64, created bool) error {
@@ -517,6 +522,12 @@ func newRunState(cfg Config, startLSN uint64, saved *pgStreamState, metrics *pgM
 		// Kept so a checkpoint saved before this run's first commit (#2746:
 		// a quiet database) does not clear the newest change's time.
 		state.lastEventTime = saved.lastEventTime
+		// Still true after the start's cleanup, which removes only rows of
+		// transactions that commit past the saved position, none of them
+		// below this one. Kept so this run's first save does not write 0 over
+		// the position the slot may already stand at (#3599): a restart
+		// before the next keepalive would then read that slot as replaced.
+		state.sentThrough = saved.sentThrough
 		state.resumed = true
 	}
 	return state
@@ -570,6 +581,29 @@ var beforeWrite func(step string)
 // ackCheckpoint tells the capturer the position is durable. A variable so a
 // test can see whether it was called.
 var ackCheckpoint = (*pgcapture.Capturer).AckCommitted
+
+// ackPosition is what a checkpoint acknowledges to the slot, after it saved
+// commit (the position) and sent (pg_sent_through_lsn) in the same write.
+//
+// The commit alone held a slot still when the publication's tables are quiet
+// on a busy source: the walsender skips every other transaction, nothing of
+// the publication ever commits, and the source keeps all its WAL until its
+// disk fills (#3599). The sent position is past every transaction of the
+// publication that committed below it, all in the index by then, so it is
+// acknowledged instead once it is ahead, unless rows of a transaction of the
+// publication are held waiting for its commit (inTxn). That transaction's
+// commit is at or past the sent position (pgcapture.sentMarker), so
+// PostgreSQL would send it again; it is held back anyway, so that a slot is
+// never moved over a transaction the index holds part of.
+//
+// A restart then finds the slot past the saved commit, up to the saved sent
+// position, and takes it for the same slot (One, recordAttached).
+func ackPosition(commit, sent uint64, inTxn bool) uint64 {
+	if inTxn || sent <= commit {
+		return commit
+	}
+	return sent
+}
 
 // persistSlotLostPG durably records a lost/missing replication slot in the shared
 // stream_state.gap_lost_at/gap_lost_detail columns — the same machinery the MySQL path
@@ -882,8 +916,8 @@ func streamLoopPG(
 	}
 	// pendingSent is the newest EventSentThrough received. It becomes
 	// state.sentThrough only in checkpoint(), after the commit of everything
-	// received before it.
-	var pendingSent uint64
+	// received before it. A resumed run starts from the saved one.
+	pendingSent := state.sentThrough
 	// The reading of the source waiting to be reached, and the moment the
 	// last one reached in time was taken, which the next checkpoint hands to
 	// state.caughtUpAt (caughtup.go).
@@ -1128,7 +1162,22 @@ func streamLoopPG(
 			caughtUpMoment, caughtUpSourceAt = time.Time{}, time.Time{}
 		}
 		if lastCommitLSN == 0 {
-			return nil // nothing committed yet — nothing durable to checkpoint
+			// Nothing committed yet. On a first run whose publication stays
+			// quiet that held the slot where it was made, and the source kept
+			// all the WAL written since (#3599). The position the capturer
+			// started from is safe to save once the walsender has passed it
+			// with no change of the publication in flight: every transaction
+			// of it that commits there or later is still delivered, and none
+			// committed between it and the sent position, or its commit would
+			// be here.
+			from := uint64(0)
+			if cap != nil {
+				from = capturerStart(cap)
+			}
+			if from == 0 || w.InTxn() || state.sentThrough <= from {
+				return nil // nothing durable to checkpoint
+			}
+			lastCommitLSN = from
 		}
 		// A first run's start, once the capturer knows it (replication has
 		// started by the time anything was committed).
@@ -1173,7 +1222,7 @@ func streamLoopPG(
 			return streamrun.ErrStopWithoutFlush
 		}
 		if cap != nil {
-			ackCheckpoint(cap, lastCommitLSN)
+			ackCheckpoint(cap, ackPosition(lastCommitLSN, state.sentThrough, w.InTxn()))
 		}
 		state.lsn = lastCommitLSN
 		return nil
@@ -1560,9 +1609,15 @@ func loadStreamStatePG(db *sql.DB) (*pgStreamState, error) {
 		eventsIndexed int64
 		serverID      uint32
 		lastEventTime sql.NullTime
+		sentThrough   sql.Null[uint64]
 	)
-	err := db.QueryRow(`SELECT flavor, binlog_position, events_indexed, server_id, last_event_time
-		FROM stream_state WHERE id = 1`).Scan(&flavor, &lsn, &eventsIndexed, &serverID, &lastEventTime)
+	// pg_sent_through_lsn only while pg_sent_through_at is the save's own
+	// stamp, the rule every reader of it keeps: a writer that does not set
+	// it (an older capture, `bintrail-pg reset`) leaves it untrusted, read
+	// as 0 here.
+	err := db.QueryRow(`SELECT flavor, binlog_position, events_indexed, server_id, last_event_time,
+		IF(pg_sent_through_at <=> last_checkpoint, pg_sent_through_lsn, NULL)
+		FROM stream_state WHERE id = 1`).Scan(&flavor, &lsn, &eventsIndexed, &serverID, &lastEventTime, &sentThrough)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1583,7 +1638,7 @@ func loadStreamStatePG(db *sql.DB) (*pgStreamState, error) {
 		// dropped — and leave the loss record untouched for `status` to surface.
 		return nil, nil
 	}
-	return &pgStreamState{lsn: lsn, eventsIndexed: eventsIndexed, serverID: serverID, lastEventTime: lastEventTime}, nil
+	return &pgStreamState{lsn: lsn, eventsIndexed: eventsIndexed, serverID: serverID, lastEventTime: lastEventTime, sentThrough: sentThrough.V}, nil
 }
 
 // deleteEventsPastCheckpointPG removes the changes the index holds past lsn,
