@@ -418,10 +418,16 @@ it went backwards. Cases this check cannot see:
   cluster bootstrapped again from a node that was behind keeps that UUID, and
   its new transactions reuse the numbers of the ones it lost; capture that
   resumes there skips them, with no error. When capture starts on such a node
-  it does not record it as a move within the cluster (the node's
-  `@@gtid_executed` does not hold capture's saved GTID set), so the MySQL
-  port's fresh mode and the copy's updates stop, as for any other server
-  ([#3586](https://github.com/dbtrail/dbtrail/issues/3586)). Take a full read.
+  while it still lacks transactions capture recorded (the node's
+  `@@gtid_executed` does not hold capture's saved GTID set), it does not
+  record it as a move within the cluster, so the MySQL port's fresh mode and
+  the copy's updates stop, as for any other server
+  ([#3586](https://github.com/dbtrail/dbtrail/issues/3586)). If the cluster
+  has already written more transactions than it lost by the time capture
+  starts there, its GTID numbers cover capture's set again and the move is
+  taken as one within the cluster: fresh mode stays on and keeps rows the
+  cluster no longer has, with no notice. After bootstrapping a cluster from a
+  node that was behind, take a full read.
 - MariaDB Galera (`wsrep_on=ON`): nodes can share `server_id` and GTIDs while
   each numbers its own binlog files, so a Galera node records no identity and
   its files are never compared.
