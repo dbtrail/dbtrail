@@ -125,24 +125,36 @@ func TestIntegrationPGQuietCheckpointAcksSentPosition3599(t *testing.T) {
 	}
 }
 
-// A first run that has committed nothing saves nothing and acknowledges
-// nothing, even with a capturer that knows where it started and the
-// walsender past it: a saved position would make the next run a resumed one,
-// which treats a slot that went missing differently (#3468). Its slot moves
-// from the first commit on.
-func TestIntegrationPGQuietFirstRunSavesNothingBeforeACommit3599(t *testing.T) {
+// A first run that has captured no change of the publication acknowledges
+// the sent position once the walsender passed where it started, after
+// recording it in pg_slot_acked_lsn, and saves no position: the next run is
+// still a first run (#3468). From the first commit on, positions are saved
+// as before.
+func TestIntegrationPGQuietFirstRunAcksWithoutAPosition3599(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	send, finish, acks, db := startAckLoop(t, &pgStreamState{serverID: 93599}, 1000)
-	send(sentMarkerAt(2000))
-	send(sentMarkerAt(3000))
+
+	// Not past the start: nothing recorded, nothing acknowledged.
+	send(sentMarkerAt(900))
+	send(sentMarkerAt(1000))
 	time.Sleep(100 * time.Millisecond) // ten checkpoint intervals
-	if r, found := readSentRow(t, db); found {
-		t.Fatalf("a first run saved with no commit: %+v", r)
-	}
 	if got := acks.all(); len(got) != 0 {
-		t.Fatalf("acknowledged %v with nothing saved", got)
+		t.Fatalf("acknowledged %v with the walsender not past the start", got)
 	}
-	// The first commit: saved, and the sent position acknowledged from then on.
+	if acked, found := readSlotAcked(t, db); found {
+		t.Fatalf("pg_slot_acked_lsn %+v with the walsender not past the start", acked)
+	}
+
+	send(sentMarkerAt(2000))
+	waitAck(t, acks, 2000)
+	if acked, _ := readSlotAcked(t, db); !acked.Valid || acked.Int64 != 2000 {
+		t.Fatalf("pg_slot_acked_lsn %+v once 2000 was acknowledged; want 2000, recorded before it", acked)
+	}
+	if saved, err := loadStreamStatePG(db); err != nil || saved != nil {
+		t.Fatalf("loadStreamStatePG = (%+v, %v); want no checkpoint: the next run is still a first run", saved, err)
+	}
+
+	// The first commit: its position saved, the sent position acknowledged.
 	send(event.Event{EventType: event.EventCommit, EndPos: 3500})
 	send(sentMarkerAt(5000))
 	waitAck(t, acks, 5000)
@@ -151,6 +163,20 @@ func TestIntegrationPGQuietFirstRunSavesNothingBeforeACommit3599(t *testing.T) {
 		t.Fatalf("binlog_position %d (tied %v); want the commit, 3500", r.pos.Int64, r.tied)
 	}
 	finish()
+}
+
+// readSlotAcked reads pg_slot_acked_lsn; found is false with no row.
+func readSlotAcked(t *testing.T, db *sql.DB) (sql.NullInt64, bool) {
+	t.Helper()
+	var v sql.NullInt64
+	err := db.QueryRow("SELECT pg_slot_acked_lsn FROM stream_state WHERE id = 1").Scan(&v)
+	if err == sql.ErrNoRows {
+		return v, false
+	}
+	if err != nil {
+		t.Fatalf("read pg_slot_acked_lsn: %v", err)
+	}
+	return v, true
 }
 
 // A first run holding rows of a transaction of the publication saves nothing
@@ -167,6 +193,9 @@ func TestIntegrationPGQuietFirstRunHoldingRowsSavesNothing3599(t *testing.T) {
 	}
 	if got := acks.all(); len(got) != 0 {
 		t.Fatalf("acknowledged %v with rows waiting for their commit", got)
+	}
+	if acked, found := readSlotAcked(t, db); found {
+		t.Fatalf("pg_slot_acked_lsn %+v with rows waiting for their commit", acked)
 	}
 	finish()
 }

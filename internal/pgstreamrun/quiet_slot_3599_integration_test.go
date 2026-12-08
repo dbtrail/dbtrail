@@ -21,8 +21,7 @@ import (
 // held the slot where it was made, and the source kept all the WAL written
 // since. Once a change of the publication is captured, the slot must move
 // with the writes of the other table, and a restart must not take the moved
-// slot for a replaced one. (A first run moves it from its first commit on:
-// TestIntegrationPGQuietFirstRunSavesNothingBeforeACommit3599.)
+// slot for a replaced one.
 func TestIntegrationPGQuietPublicationSlotAdvances3599(t *testing.T) {
 	q := newQuietSource(t, "pgq3599a")
 	stop := q.start()
@@ -49,14 +48,74 @@ func TestIntegrationPGQuietPublicationSlotAdvances3599(t *testing.T) {
 	q.noLoss()
 }
 
-// A transaction of the publication left open while the slot moves with the
-// other table's writes: once committed, after a restart, it is captured.
+// A new capture whose published table never receives a write: the slot moves
+// from the start, with no position saved, and restarts take the moved slot
+// for the same one, still as first runs.
+func TestIntegrationPGQuietFreshInstallSlotAdvances3599(t *testing.T) {
+	q := newQuietSource(t, "pgq3599c")
+	stop := q.start()
+
+	made := q.confirmed()
+	q.busyUntil(func() bool { return q.confirmed() > made }, "the slot to move with nothing of the publication ever written")
+	q.slotNotPastSaved("first run")
+	if pos := q.savedPosition(); pos != 0 {
+		t.Fatalf("a position %d was saved with no change captured; the next run must still be a first run", pos)
+	}
+
+	// Two restarts, the second before anything moves the slot again.
+	stop()
+	q.waitReleased()
+	q.start()
+	before := q.confirmed()
+	q.busyUntil(func() bool { return q.confirmed() > before }, "the slot to move again after a restart")
+	q.slotNotPastSaved("restarted first run")
+	q.noLoss()
+	q.stopLast()
+	q.waitReleased()
+	q.start()
+	time.Sleep(3 * time.Second)
+	q.noLoss()
+
+	// The first change still arrives, and is saved as a position.
+	q.firstChange()
+	q.noLoss()
+}
+
+// A slot made again after a run moved its slot with no change captured, so
+// before any position was saved: the loss is still recorded (#3468), since a
+// new slot starts past everything the old one was acknowledged to.
+func TestIntegrationPGQuietFreshInstallSlotMadeAgainIsALoss3599(t *testing.T) {
+	q := newQuietSource(t, "pgq3599d")
+	q.start()
+	made := q.confirmed()
+	q.busyUntil(func() bool { return q.confirmed() > made }, "the slot to move with nothing of the publication ever written")
+	if q.acked() == 0 {
+		t.Fatal("the slot moved with nothing recorded in pg_slot_acked_lsn")
+	}
+	q.stopLast()
+	q.waitReleased()
+	q.mustExec("SELECT pg_drop_replication_slot('" + q.slot + "')")
+	q.mustExec(fmt.Sprintf("INSERT INTO %s VALUES (9, 'lost')", q.table))
+	q.mustExec("SELECT pg_create_logical_replication_slot('" + q.slot + "', 'pgoutput')")
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	go func() { _ = pgstreamrun.One(runCtx, q.cfg) }()
+	waitFor(t, 30*time.Second, func() bool {
+		var lost sql.NullTime
+		return q.index.QueryRow("SELECT gap_lost_at FROM stream_state WHERE id = 1").Scan(&lost) == nil && lost.Valid
+	}, "the loss recorded for a slot made again")
+	cancel()
+	q.waitReleased()
+}
+
+// A transaction of the publication left open on a first run while the slot
+// moves with the other table's writes: once committed, after a restart, it
+// is captured.
 // pgoutput sends a transaction at its commit, and the slot is never moved past
 // a commit the walsender has not sent.
 func TestIntegrationPGQuietSlotOpenTransactionIsNotLost3599(t *testing.T) {
 	q := newQuietSource(t, "pgq3599b")
 	stop := q.start()
-	q.firstChange()
 
 	open, err := pgx.Connect(context.Background(), q.pgDSN)
 	if err != nil {
@@ -82,7 +141,7 @@ func TestIntegrationPGQuietSlotOpenTransactionIsNotLost3599(t *testing.T) {
 	if err := tx.Commit(context.Background()); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	waitFor(t, 60*time.Second, func() bool { return q.indexed() == 2 }, "the transaction left open indexed after the restart")
+	waitFor(t, 60*time.Second, func() bool { return q.indexed() == 1 }, "the transaction left open indexed after the restart")
 	q.noLoss()
 }
 
@@ -217,12 +276,12 @@ func (q *quietSource) busyUntil(cond func() bool, what string) {
 // slotNotPastSaved: the slot is never moved past what the index saved.
 func (q *quietSource) slotNotPastSaved(when string) {
 	q.t.Helper()
-	var pos, sent uint64
-	if err := q.index.QueryRow("SELECT binlog_position, IF(pg_sent_through_at <=> last_checkpoint, pg_sent_through_lsn, 0) FROM stream_state WHERE id = 1").Scan(&pos, &sent); err != nil {
+	var pos, sent, acked uint64
+	if err := q.index.QueryRow("SELECT binlog_position, IF(pg_sent_through_at <=> last_checkpoint, COALESCE(pg_sent_through_lsn, 0), 0), COALESCE(pg_slot_acked_lsn, 0) FROM stream_state WHERE id = 1").Scan(&pos, &sent, &acked); err != nil {
 		q.t.Fatalf("%s: read stream_state: %v", when, err)
 	}
-	if c := q.confirmed(); c > max(pos, sent) {
-		q.t.Fatalf("%s: the slot stands at %d, past what the index saved (position %d, sent through %d)", when, c, pos, sent)
+	if c := q.confirmed(); c > max(pos, sent, acked) {
+		q.t.Fatalf("%s: the slot stands at %d, past what the index recorded (position %d, sent through %d, acknowledged with no position %d)", when, c, pos, sent, acked)
 	}
 }
 
@@ -258,4 +317,20 @@ func (q *quietSource) firstChange() uint64 {
 		return q.index.QueryRow("SELECT binlog_position FROM stream_state WHERE id = 1").Scan(&commit) == nil && commit > 0
 	}, "the first change's commit saved")
 	return commit
+}
+
+// savedPosition is stream_state.binlog_position, 0 with no row.
+func (q *quietSource) savedPosition() uint64 {
+	var pos uint64
+	if err := q.index.QueryRow("SELECT binlog_position FROM stream_state WHERE id = 1").Scan(&pos); err != nil {
+		return 0
+	}
+	return pos
+}
+
+// acked is stream_state.pg_slot_acked_lsn, 0 when none.
+func (q *quietSource) acked() uint64 {
+	var v sql.NullInt64
+	_ = q.index.QueryRow("SELECT pg_slot_acked_lsn FROM stream_state WHERE id = 1").Scan(&v)
+	return uint64(v.Int64)
 }

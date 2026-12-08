@@ -20,7 +20,9 @@ import (
 // (stream_state.pg_slot_from_lsn) when there is no saved position or when it
 // records a loss. saved is the saved position, 0 with none, or the saved sent
 // position when that is further: a checkpoint acknowledges up to it when the
-// publication is quiet (ackPosition, #3599).
+// publication is quiet (ackPosition, #3599). With no saved position, a slot
+// between where it was first seen and pg_slot_acked_lsn, how far a run
+// acknowledged it before its first save, is the same slot too.
 //
 // A slot moves only when a position is acknowledged, and that comes after the
 // save. So with a saved position, a slot that stands past it is another one
@@ -65,13 +67,19 @@ func recordAttached(ctx context.Context, db *sql.DB, owner string, serverID uint
 	defer cancel()
 	var detail string
 	err := withOwner(wctx, db, owner, "attached", "record where the replication slot starts", func(conn *sql.Conn) error {
-		var recorded sql.Null[uint64]
-		err := conn.QueryRowContext(wctx, `SELECT pg_slot_from_lsn FROM stream_state WHERE id = 1`).Scan(&recorded)
+		var recorded, acked sql.Null[uint64]
+		err := conn.QueryRowContext(wctx, `SELECT pg_slot_from_lsn, pg_slot_acked_lsn FROM stream_state WHERE id = 1`).Scan(&recorded, &acked)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("pgstreamrun: read where the replication slot started: %w", err)
 		}
 		switch {
 		case recorded.Valid && recorded.V == from:
+			return nil
+		case saved == 0 && recorded.Valid && acked.Valid && recorded.V < from && from <= acked.V:
+			// The same slot, moved by this capture before it saved a position
+			// (pg_slot_acked_lsn, written before each acknowledgement, #3599).
+			// Nothing of the publication committed in between. A slot made
+			// again starts past all the WAL there was then, so past this.
 			return nil
 		case saved != 0:
 			detail = fmt.Sprintf("replication slot %q starts at %s, past %s, the last position saved: it is not the slot this capture was reading, or something else moved it", slot, pglogrepl.LSN(from), pglogrepl.LSN(saved))

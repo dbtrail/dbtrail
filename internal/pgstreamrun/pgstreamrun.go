@@ -242,6 +242,10 @@ type pgStreamState struct {
 	// in pg_sent_through_lsn. A resumed run starts from the saved one
 	// (#3599); 0 until a first run has received one.
 	sentThrough uint64
+	// firstRunAcked is how far a run with no position to save acknowledged
+	// its slot, recorded in pg_slot_acked_lsn (firstRunAck, #3599); 0 until
+	// it has.
+	firstRunAcked uint64
 	// captureFrom is where this capture started reading its source from
 	// (pgcapture.Capturer.StartedFrom), on a first run only; 0 on a resume,
 	// where the index already holds it, and when it is not known. A first
@@ -1139,6 +1143,43 @@ func streamLoopPG(
 		}
 	}()
 
+	// firstRunAck acknowledges the walsender's sent position on a run that has
+	// captured no change of the publication yet, so has no position to save
+	// (#3599). It records it first, in pg_slot_acked_lsn and not as a
+	// position: a saved position would make the next run a resumed one, which
+	// handles a slot that went missing differently (#3468). The next start
+	// takes a slot it finds up to there for the same one (recordAttached).
+	//
+	// Not while rows of a transaction of the publication wait for their
+	// commit, nor below where the capturer started. Every transaction of the
+	// publication that commits at or past the sent position is still
+	// delivered, and none committed between the start and it, or its commit
+	// would have arrived before the keepalive that carried it.
+	firstRunAck := func() error {
+		if cap == nil || w.InTxn() || state.sentThrough <= state.firstRunAcked {
+			return nil
+		}
+		if from := capturerStart(cap); from == 0 || state.sentThrough <= from {
+			return nil
+		}
+		if beforeWrite != nil {
+			beforeWrite("firstack")
+		}
+		if lostCaptureLock(ctx) {
+			return streamrun.ErrStopWithoutFlush
+		}
+		if err := saveFirstRunAckedPG(indexDB, state, state.sentThrough); err != nil {
+			state.metrics.failed(errTypeCheckpoint)
+			return err
+		}
+		state.firstRunAcked = state.sentThrough
+		if lostCaptureLock(ctx) {
+			return streamrun.ErrStopWithoutFlush
+		}
+		ackCheckpoint(cap, state.firstRunAcked)
+		return nil
+	}
+
 	// checkpoint commits the rows of complete transactions, then persists the
 	// last commit LSN. The order is commit → saveCheckpointPG → AckCommitted:
 	// PostgreSQL releases WAL only after the rows are durably indexed AND the
@@ -1162,12 +1203,10 @@ func streamLoopPG(
 			caughtUpMoment, caughtUpSourceAt = time.Time{}, time.Time{}
 		}
 		if lastCommitLSN == 0 {
-			// Nothing committed yet — nothing durable to checkpoint. So a
-			// first run acknowledges nothing until a change of the publication
-			// is captured, and its slot stays where it was made (#3599): a
-			// saved position would make the next run a resumed one, which
-			// treats a slot that went missing differently (#3468).
-			return nil
+			// Nothing committed yet — no position to save. A first run
+			// still moves its slot (#3599), or a publication that stays quiet
+			// on a busy source holds all the source's WAL: firstRunAck.
+			return firstRunAck()
 		}
 		// A first run's start, once the capturer knows it (replication has
 		// started by the time anything was committed).
@@ -2075,4 +2114,30 @@ func inferredOID(q string) (uint32, bool) {
 	}
 	n, err := strconv.ParseUint(v, 10, 32)
 	return uint32(n), err == nil && n != 0
+}
+
+// saveFirstRunAckedPG records in pg_slot_acked_lsn how far a run that has no
+// position to save is about to acknowledge its slot (firstRunAck, #3599). It
+// leaves the position and every other column as they are: a row it creates has
+// position 0, which loadStreamStatePG reads as no checkpoint.
+func saveFirstRunAckedPG(db *sql.DB, state *pgStreamState, lsn uint64) error {
+	stmt := `INSERT INTO stream_state (id, mode, flavor, server_id, last_checkpoint, pg_slot_acked_lsn)
+		VALUES (1, 'gtid', ?, ?, UTC_TIMESTAMP(), ?)
+		ON DUPLICATE KEY UPDATE pg_slot_acked_lsn = VALUES(pg_slot_acked_lsn)`
+	args := []any{pgFlavor, state.serverID, lsn}
+	if state.owner != "" {
+		if err := saveOwned(db, state.owner, stmt, args...); err != nil {
+			if errors.Is(err, errCaptureOwnerChanged) {
+				return err
+			}
+			return fmt.Errorf("pgstreamrun: record how far the slot is acknowledged (%s): %w", pglogrepl.LSN(lsn), err)
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), indexer.WriteTimeout)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, stmt, args...); err != nil {
+		return fmt.Errorf("pgstreamrun: record how far the slot is acknowledged (%s): %w", pglogrepl.LSN(lsn), err)
+	}
+	return nil
 }

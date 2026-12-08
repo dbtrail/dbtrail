@@ -937,6 +937,14 @@ func EnsureSchema(db *sql.DB) error {
 		return err
 	}
 
+	// pg_slot_acked_lsn (#3599): how far a capture with no saved position
+	// acknowledged its slot (pgstreamrun.recordAttached).
+	if err := ensureColumn(db, "stream_state", "pg_slot_acked_lsn",
+		`ALTER TABLE stream_state ADD COLUMN pg_slot_acked_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'how far a PostgreSQL capture that has saved no position yet acknowledged its replication slot (#3599): written before the acknowledgement, while no change of the publication has been captured; a slot found between pg_slot_from_lsn and this is the same slot; removed by bintrail-pg reset; NULL = MySQL, or none written yet'`,
+	); err != nil {
+		return err
+	}
+
 	// source_identity names the server whose binlog coordinates the
 	// checkpoint carries (MySQL @@server_uuid, MariaDB "server_id:<n>"), so a
 	// resume compares binlog file numbers only against a checkpoint of the
