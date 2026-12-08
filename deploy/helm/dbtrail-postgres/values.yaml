@@ -65,3 +65,36 @@ historyStore:
   # How much history takes: docs/capacity.md.
   size: 50Gi
   storageClass: ""
+  # Where the history store's pod may run, as for server below. To keep it
+  # off the server pod's node, so that one node lost stops only one of the
+  # two (this needs two nodes; put your release's name in place of <release>):
+  #   affinity:
+  #     podAntiAffinity:
+  #       requiredDuringSchedulingIgnoredDuringExecution:
+  #         - topologyKey: kubernetes.io/hostname
+  #           labelSelector:
+  #             matchLabels:
+  #               app.kubernetes.io/instance: <release>
+  #               app.kubernetes.io/component: server
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# Where the server pod (capture, the web interface and the port) may run.
+# Kubernetes' own fields, copied into the pod as written. Empty = any node, as
+# before. Each pod's volume is a disk in one zone (an EBS volume on EKS), so
+# the pod only runs in that zone, whatever is set here.
+server:
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# Off by default. On: a node drain (a cluster upgrade, for example) evicts the
+# two pods one at a time; the second waits until the first is ready again on
+# another node. It never blocks a drain: with one pod each, a budget that
+# kept one always up would. With the history store of your own
+# (externalDsnSecret) there is one pod, and it changes nothing.
+podDisruptionBudget:
+  enabled: false

@@ -28,6 +28,9 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 120
+      {{- with (include "dbtrail.placement" .Values.historyStore | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
         # A node that dies does not close its connections, and the capture

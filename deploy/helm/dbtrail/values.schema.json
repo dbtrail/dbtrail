@@ -49,11 +49,32 @@
         "bufferPool": {"type": "string", "pattern": "^[1-9][0-9]*[MG]$"},
         "resources": {"$ref": "#/definitions/resources"},
         "size": {"$ref": "#/definitions/size"},
-        "storageClass": {"type": "string"}
+        "storageClass": {"type": "string"},
+        "nodeSelector": {"$ref": "#/definitions/nodeSelector"},
+        "tolerations": {"$ref": "#/definitions/objects"},
+        "affinity": {"type": ["object", "null"]},
+        "topologySpreadConstraints": {"$ref": "#/definitions/objects"}
       }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodeSelector": {"$ref": "#/definitions/nodeSelector"},
+        "tolerations": {"$ref": "#/definitions/objects"},
+        "affinity": {"type": ["object", "null"]},
+        "topologySpreadConstraints": {"$ref": "#/definitions/objects"}
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"enabled": {"type": "boolean"}}
     }
   },
   "definitions": {
+    "nodeSelector": {"type": ["object", "null"], "additionalProperties": {"type": "string"}},
+    "objects": {"type": ["array", "null"], "items": {"type": "object"}},
     "env": {
       "type": "object",
       "propertyNames": {"pattern": "^[A-Z][A-Z0-9_]*$"},

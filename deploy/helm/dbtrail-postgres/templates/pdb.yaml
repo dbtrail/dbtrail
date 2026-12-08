@@ -1,0 +1,20 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- /* One budget over both pods (and the history store's only when the chart
+runs it): a node drain evicts one of them, then waits until it is ready again,
+on another node, before it evicts the other. maxUnavailable 1, never
+minAvailable: each pod is alone, and a budget that keeps one of them up at all
+times would stop every drain. A pod that is not ready may always be evicted,
+so a pod that keeps failing does not hold up a drain either. */ -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "dbtrail.selector" . | nindent 6 }}
+{{- end }}

@@ -193,6 +193,39 @@ at least 512 MiB but never more than the limit. A container with no memory
 limit gets none. `GOMEMLIMIT` in `console.env` or `router.env` wins (`off`
 is none).
 
+## Where the pods run, node drains and zones
+
+From DBTrail 0.169.0, and off by default. `server` and `historyStore` each take
+Kubernetes' own `nodeSelector`, `tolerations`, `affinity` and
+`topologySpreadConstraints`, copied into that pod as written. To keep the two pods on different nodes, so that one
+node lost stops only one of them (this needs two nodes):
+
+```yaml
+historyStore:
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: dbtrail   # your release's name
+              app.kubernetes.io/component: server
+podDisruptionBudget:
+  enabled: true
+```
+
+With `podDisruptionBudget.enabled`, a node drain (a cluster upgrade, for
+example) evicts the two pods one at a time: the second waits until the first is
+ready again on another node. It never blocks a drain. A pod that is not ready
+can always be evicted, and there is no `minAvailable`: with one pod each, a
+budget that kept one always up would stop every drain.
+
+**A zone fails.** Each volume is a disk in one zone (an EBS volume on EKS), so
+its pod only starts on a node of that zone. While no node of that zone is
+left, the pod stays `Pending` and the port is closed; capture goes on from its
+position once a node of that zone is back. Keep nodes in every zone your
+volumes are in (a managed node group per zone, or one that spans them).
+
 ## Upgrade and uninstall
 
 Take the newest release as above, then:
