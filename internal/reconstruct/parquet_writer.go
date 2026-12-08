@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -235,7 +236,15 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 			return fmt.Errorf("%s.%s: a PostgreSQL fold to LSN %s was given no bound on how far back the changes after it reach; refusing to write a snapshot its reader would read from too late",
 				in.Schema, in.Table, lsnText(in.PGCutLSN))
 		}
-		cols = rawTextColumns(colNames)
+		// The columns added since the file was read follow its own (#3533).
+		names := colNames
+		if in.Added != nil {
+			names = slices.Clone(colNames)
+			for _, c := range in.Added.Columns {
+				names = append(names, c.Name)
+			}
+		}
+		cols = rawTextColumns(names)
 	} else {
 		if cols, err = baseline.ParseSchemaText(in.CreateTableSQL); err != nil {
 			return fmt.Errorf("parse the baseline's embedded CREATE TABLE for %s.%s: %w", in.Schema, in.Table, err)
@@ -325,7 +334,7 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		// fold keeps them (#3315), before the key index is tied to the
 		// file. The text file is whole and right: if writing it typed
 		// fails, it is published as it is, and the log says why.
-		_, unsorted, err := pgRetypeFile(ctx, path, in.SourceBaseline.Metadata.PGRelation, in.DuckDBTuning)
+		_, unsorted, err := pgRetypeFile(ctx, path, pgPublishedRelation(in), in.DuckDBTuning)
 		if err != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr

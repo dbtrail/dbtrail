@@ -29,7 +29,14 @@ func pgSourceShapes(now []pgbaseline.SourceTable) (names []string, shapes map[re
 	shapes = make(map[reconstruct.PGTableName]reconstruct.PGSourceShape, len(now))
 	for _, t := range now {
 		names = append(names, t.Schema+"."+t.Table)
-		shapes[reconstruct.PGTableName{Schema: t.Schema, Table: t.Table}] = reconstruct.PGSourceShape{OID: t.OID, Columns: t.Columns}
+		s := reconstruct.PGSourceShape{OID: t.OID, Columns: t.Columns, RelFileNode: t.RelFileNode}
+		if t.Missing != nil {
+			s.Missing = make(map[string]reconstruct.PGMissingValue, len(t.Missing))
+			for name, v := range t.Missing {
+				s.Missing[name] = reconstruct.PGMissingValue{Text: v.Text, OK: v.OK}
+			}
+		}
+		shapes[reconstruct.PGTableName{Schema: t.Schema, Table: t.Table}] = s
 	}
 	return names, shapes
 }

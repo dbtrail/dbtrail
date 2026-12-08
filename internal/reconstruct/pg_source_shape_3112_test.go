@@ -27,29 +27,29 @@ func TestCheckPGSourceShape_3112(t *testing.T) {
 		source map[PGTableName]PGSourceShape
 		want   []string // every one in the refusal; nil = not refused
 	}{
-		{"the same columns", file, map[PGTableName]PGSourceShape{name: {500, same()}}, nil},
-		{"a column dropped", file, map[PGTableName]PGSourceShape{name: {500, same()[:2]}},
+		{"the same columns", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: same()}}, nil},
+		{"a column dropped", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: same()[:2]}},
 			[]string{"public.orders", "dropped amount", "on the source"}},
-		{"a column added", file, map[PGTableName]PGSourceShape{name: {500, append(same(), col("region", text, -1, 4))}},
+		{"a column added", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: append(same(), col("region", text, -1, 4))}},
 			[]string{"added region"}},
-		{"a column renamed", file, map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{
+		{"a column renamed", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{
 			col("id", int4, -1, 1), col("state", text, -1, 2), col("amount", numeric, 655366, 3)}}},
 			[]string{"added state", "dropped status"}},
-		{"a type changed", file, map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{
+		{"a type changed", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{
 			col("id", int8, -1, 1), col("status", text, -1, 2), col("amount", numeric, 655366, 3)}}},
 			[]string{"retyped id"}},
-		{"only a type's modifier changed", file, map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{
+		{"only a type's modifier changed", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{
 			col("id", int4, -1, 1), col("status", text, -1, 2), col("amount", numeric, 786442, 3)}}},
 			[]string{"retyped amount"}},
-		{"dropped and added again with the same name and type", file, map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{
+		{"dropped and added again with the same name and type", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{
 			col("id", int4, -1, 1), col("status", text, -1, 2), col("amount", numeric, 655366, 4)}}},
 			[]string{"dropped and added again amount"}},
-		{"several at once are all said", file, map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{
+		{"several at once are all said", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{
 			col("id", int8, -1, 1), col("amount", numeric, 655366, 5), col("region", text, -1, 4)}}},
 			[]string{"added region", "dropped status", "retyped id", "dropped and added again amount"}},
-		{"every column gone", file, map[PGTableName]PGSourceShape{name: {500, nil}},
+		{"every column gone", file, map[PGTableName]PGSourceShape{name: {OID: 500, Columns: nil}},
 			[]string{"dropped id, status, amount"}},
-		{"another table under the name", file, map[PGTableName]PGSourceShape{name: {501, same()}},
+		{"another table under the name", file, map[PGTableName]PGSourceShape{name: {OID: 501, Columns: same()}},
 			[]string{"OID 501", "OID 500", "dropped and created again"}},
 
 		// A file written before attnum was recorded: its columns are still
@@ -57,28 +57,28 @@ func TestCheckPGSourceShape_3112(t *testing.T) {
 		// not have.
 		{"a file with no attnum, same columns", baseline.PGRelation{OID: 500, Columns: []baseline.PGColumn{
 			col("id", int4, -1, 0), col("status", text, -1, 0), col("amount", numeric, 655366, 0)}},
-			map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{
+			map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{
 				col("id", int4, -1, 1), col("status", text, -1, 2), col("amount", numeric, 655366, 7)}}}, nil},
 		{"a file with no attnum, a column dropped", baseline.PGRelation{OID: 500, Columns: []baseline.PGColumn{
 			col("id", int4, -1, 0), col("status", text, -1, 0)}},
-			map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{col("id", int4, -1, 1)}}},
+			map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{col("id", int4, -1, 1)}}},
 			[]string{"dropped status"}},
 
 		// What a file records beyond the list of columns is not compared: a
 		// default, NOT NULL, the key. The source's shape never carries them.
 		{"a default and NOT NULL on the file only", baseline.PGRelation{OID: 500, Columns: []baseline.PGColumn{
 			{Name: "id", TypeOID: int4, TypeMod: -1, Ordinal: 1, NotNull: true, Default: "7", Type: "integer"}}},
-			map[PGTableName]PGSourceShape{name: {500, []baseline.PGColumn{col("id", int4, -1, 1)}}}, nil},
+			map[PGTableName]PGSourceShape{name: {OID: 500, Columns: []baseline.PGColumn{col("id", int4, -1, 1)}}}, nil},
 
 		// Which table: the two parts of the name, exactly.
 		{"nothing was read from the source", file, nil, nil},
 		{"the table is not among the source's", file, map[PGTableName]PGSourceShape{}, nil},
 		{"a name that differs by case is another table", file,
-			map[PGTableName]PGSourceShape{{"public", "Orders"}: {501, nil}, {"Public", "orders"}: {502, nil}}, nil},
+			map[PGTableName]PGSourceShape{{"public", "Orders"}: {OID: 501}, {"Public", "orders"}: {OID: 502}}, nil},
 		{"the same table name in another schema is another table", file,
-			map[PGTableName]PGSourceShape{{"other", "orders"}: {501, nil}, name: {500, same()}}, nil},
+			map[PGTableName]PGSourceShape{{"other", "orders"}: {OID: 501}, name: {OID: 500, Columns: same()}}, nil},
 		{"a dot inside a name does not move it to another schema", file,
-			map[PGTableName]PGSourceShape{{"public.orders", ""}: {501, nil}, {"", "public.orders"}: {502, nil}}, nil},
+			map[PGTableName]PGSourceShape{{"public.orders", ""}: {OID: 501}, {"", "public.orders"}: {OID: 502}}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.what, func(t *testing.T) {
@@ -105,8 +105,8 @@ func TestCheckPGSourceShape_3112(t *testing.T) {
 func TestCheckPGSourceShape_dottedName_3112(t *testing.T) {
 	rel := baseline.PGRelation{OID: 500, Columns: []baseline.PGColumn{{Name: "id", TypeOID: 23, TypeMod: -1, Ordinal: 1}}}
 	shapes := map[PGTableName]PGSourceShape{
-		{"a.b", "c"}: {500, rel.Columns},
-		{"a", "b.c"}: {500, nil}, // this one changed
+		{"a.b", "c"}: {OID: 500, Columns: rel.Columns},
+		{"a", "b.c"}: {OID: 500}, // this one changed
 	}
 	ctx := WithPGSourceShapes(context.Background(), shapes)
 	if err := checkPGSourceShape(ctx, "a.b", "c", rel); err != nil {

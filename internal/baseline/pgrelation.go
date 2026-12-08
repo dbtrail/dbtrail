@@ -43,6 +43,13 @@ type PGRelation struct {
 	// column's Nondeterministic is known (#3111). Absent on snapshots taken
 	// before it was recorded: then no column's collation is known.
 	Collations bool `json:"collations,omitempty"`
+	// RelFileNode is pg_class.relfilenode, read in the same transaction as
+	// the rows (#3533). PostgreSQL changes it whenever it rewrites the
+	// table, so the source still reporting this one proves the rows were not
+	// rewritten since: what lets a column added with no default be filled in
+	// as NULL. A fold carries the file's value unchanged. 0 when not
+	// recorded (a snapshot taken before it was, or a partitioned parent).
+	RelFileNode uint32 `json:"relfilenode,omitempty"`
 }
 
 // PGGeneratedColumn is one STORED generated column: its type as format_type

@@ -131,8 +131,11 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	}
 	// The source's columns now, when the caller read them (#3112): before
 	// every way this table can be published, the carried-forward ones too.
-	if err := checkPGSourceShape(ctx, schema, table, rel); err != nil {
-		return nil, "", err
+	// A difference is refused below unless it is columns added since the
+	// file was read, which are then filled in (#3533).
+	srcShapeErr := checkPGSourceShape(ctx, schema, table, rel)
+	if srcShapeErr != nil && prev != nil {
+		return nil, "columns differ from the source's; the table is written again from its file", nil
 	}
 	since, from, _, err := PGDeltaWindow(bmeta, p.snapshotTime)
 	if err != nil {
@@ -166,6 +169,9 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if why, err := pgHeldForFullRead(ctx, db, cfg, p.baselinePath, bmeta, b); err != nil {
 		return nil, "", fmt.Errorf("%s.%s: %w", schema, table, err)
 	} else if why != "" {
+		if srcShapeErr != nil {
+			return nil, "", srcShapeErr
+		}
 		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table, p.chainFault)
 		if cerr != nil {
 			return nil, "", fmt.Errorf("carry %s.%s forward as its full read left it: %w", schema, table, cerr)
@@ -181,8 +187,17 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if err != nil {
 		return nil, "", fmt.Errorf("%s.%s: %w", schema, table, err)
 	}
-	key, err := checkPGShapeKey(schema, table, rel, floor, b.Next, shapes)
-	if err != nil {
+	var added *pgAddedPlan
+	var key []string
+	if srcShapeErr != nil {
+		plan, why := planPGAddedColumns(ctx, schema, table, rel, floor, b.Next, shapes)
+		if plan == nil {
+			return nil, "", explainPGAddedColumns(srcShapeErr, why)
+		}
+		added, key = plan, plan.key
+		slog.Info("columns added since the table's copy was read are filled in from it, not read from the source again",
+			"schema", schema, "table", table, "columns", plan.fill.names())
+	} else if key, err = checkPGShapeKey(schema, table, rel, floor, b.Next, shapes); err != nil {
 		return nil, "", err
 	}
 	tm, err := p.resolver.Resolve(schema, table)
@@ -264,6 +279,10 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			notCovered = true
 			slog.Warn("the table is rebuilt from the index although capture dropped some of its changes; they are missing from the result",
 				"schema", schema, "table", table, "reason", why)
+		case added != nil:
+			// The file lacks the added columns: carried as it is, it would
+			// not be the source's table (#3533).
+			return nil, "", srcShapeErr
 		case carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, p.baselinePath, 0, nil) && bmeta.PGDeltaSince != "":
 			linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table, p.chainFault)
 			if cerr != nil {
@@ -344,6 +363,14 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 				"It is not read from the copy: %s. Take a new snapshot of the table", schema, table, n, why)
 		}
 	}
+	if noShape != nil && added != nil {
+		return nil, "", srcShapeErr
+	}
+	if added != nil && capGap != nil {
+		// A lost change of the table may be one the added column's fill
+		// would then stand in for (#3533).
+		return nil, "", explainPGAddedColumns(srcShapeErr, "capture lost changes inside the window")
+	}
 	if noShape != nil {
 		// A change of a table the index has no shape of was captured under
 		// a shape this run cannot read: refused as it always was.
@@ -369,7 +396,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	// Nothing changed: publish the previous file instead of rewriting it
 	// (#2757). After the fold, so the change map is known, and after every
 	// refusal above (see ReconstructTable's step 5b for why each matters).
-	if pgCarryForwardEligible(cfg, p.baselinePath, bmeta, fileSince, b.Since, fold.changeCount(), capGap) {
+	if added == nil && pgCarryForwardEligible(cfg, p.baselinePath, bmeta, fileSince, b.Since, fold.changeCount(), capGap) {
 		linked, delta, cerr := pgCarryForward(ctx, p.baselinePath, cfg.snapshotDir, schema, table, p.chainFault)
 		if cerr != nil {
 			return nil, "", fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
@@ -440,6 +467,8 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		PGCutLSN:          b.Next,
 		PGDeltaSince:      b.Since,
 		PGGenerated:       generated,
+		Added:             added.fillPlan(),
+		PGRelationNow:     added.relationText(),
 	}
 	// A table that changed, as its previous file and a delta beside it
 	// (#2757, on unless PGTableDeltaEnv turns it off). After every refusal above,
@@ -463,7 +492,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if left, n := fold.pgResidualToast(1); n > 0 {
 		return nil, "", pgToastResidueErr(schema, table, left[0], n-1)
 	}
-	tryPair := fromPair == "" && p.chainFault == nil && pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap)
+	tryPair := added == nil && fromPair == "" && p.chainFault == nil && pgPairEligible(cfg, p.baselinePath, bmeta, fileSince, fold, capGap)
 	// A window written to disk ends a chain the same way (pgPairFromFold).
 	foldPair := prev != nil && fromPair != "" && pgPairFromFold(fold) && capGap == nil
 	if tryPair || foldPair {

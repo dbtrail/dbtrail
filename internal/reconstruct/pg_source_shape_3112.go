@@ -34,6 +34,20 @@ type PGTableName struct{ Schema, Table string }
 type PGSourceShape struct {
 	OID     uint32
 	Columns []baseline.PGColumn
+	// RelFileNode and Missing are what fills in a column added since the
+	// file was read (#3533, pg_added_columns_3533.go): the table's
+	// relfilenode now, and the value PostgreSQL keeps for rows older than
+	// a column's ADD. Missing nil: the source did not say, so nothing is
+	// filled in.
+	RelFileNode uint32
+	Missing     map[string]PGMissingValue
+}
+
+// PGMissingValue is pgbaseline.MissingValue: a column's value for rows older
+// than its ADD, as text, and whether it could be read.
+type PGMissingValue struct {
+	Text string
+	OK   bool
 }
 
 type pgSourceShapesKey struct{}
