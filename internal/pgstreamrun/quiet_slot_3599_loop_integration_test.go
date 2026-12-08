@@ -124,33 +124,30 @@ func TestIntegrationPGQuietCheckpointAcksSentPosition3599(t *testing.T) {
 	}
 }
 
-// A first run that has committed nothing saves the position it started from
-// once the walsender passed it, and acknowledges the sent position: before,
-// it saved nothing, and the slot never moved.
-func TestIntegrationPGQuietFirstRunSavesItsStart3599(t *testing.T) {
+// A first run that has committed nothing saves nothing and acknowledges
+// nothing, even with a capturer that knows where it started and the
+// walsender past it: a saved position would make the next run a resumed one,
+// which treats a slot that went missing differently (#3468). Its slot moves
+// from the first commit on.
+func TestIntegrationPGQuietFirstRunSavesNothingBeforeACommit3599(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	send, finish, acks, db := startAckLoop(t, &pgStreamState{serverID: 93599}, 1000)
-
-	// Not past the start: nothing to save.
-	send(sentMarkerAt(900))
-	send(sentMarkerAt(1000))
-	time.Sleep(100 * time.Millisecond)
+	send(sentMarkerAt(2000))
+	send(sentMarkerAt(3000))
+	time.Sleep(100 * time.Millisecond) // ten checkpoint intervals
 	if r, found := readSentRow(t, db); found {
-		t.Fatalf("saved with the walsender not past the start: %+v", r)
+		t.Fatalf("a first run saved with no commit: %+v", r)
 	}
 	if got := acks.all(); len(got) != 0 {
 		t.Fatalf("acknowledged %v with nothing saved", got)
 	}
-
-	send(sentMarkerAt(2000))
-	waitAck(t, acks, 2000)
-	r := waitSentRow(t, db, "the start saved", func(r sentRow) bool { return r.sent.Int64 == 2000 })
-	if r.pos.Int64 != 1000 || !r.tied {
-		t.Fatalf("binlog_position %d (tied %v); want the start, 1000", r.pos.Int64, r.tied)
-	}
-	var from int64
-	if err := db.QueryRow("SELECT pg_capture_from_lsn FROM stream_state WHERE id = 1").Scan(&from); err != nil || from != 1000 {
-		t.Fatalf("pg_capture_from_lsn %d (%v); want the start, 1000", from, err)
+	// The first commit: saved, and the sent position acknowledged from then on.
+	send(event.Event{EventType: event.EventCommit, EndPos: 3500})
+	send(sentMarkerAt(5000))
+	waitAck(t, acks, 5000)
+	r := waitSentRow(t, db, "the sent position saved", func(r sentRow) bool { return r.sent.Int64 == 5000 })
+	if r.pos.Int64 != 3500 || !r.tied {
+		t.Fatalf("binlog_position %d (tied %v); want the commit, 3500", r.pos.Int64, r.tied)
 	}
 	finish()
 }

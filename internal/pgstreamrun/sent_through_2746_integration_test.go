@@ -127,9 +127,8 @@ func TestIntegrationPGSentThroughSavedAfterItsChanges_2746(t *testing.T) {
 	}
 }
 
-// A first run that has committed nothing, and has no capturer to say where it
-// started, saves nothing, marker or not: there is no durable position to save
-// it with. (With one it saves its start: #3599.)
+// A first run that has committed nothing saves nothing, marker or not: there
+// is no durable position to save it with.
 func TestIntegrationPGSentThroughNotSavedWithoutACheckpoint_2746(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	send, finish, db := startSentLoop(t, &pgStreamState{serverID: 92746})

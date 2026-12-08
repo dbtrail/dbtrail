@@ -19,29 +19,17 @@ import (
 // walsender skips every transaction of the other tables, so nothing of the
 // publication ever commits; a capture that acknowledged only its own commits
 // held the slot where it was made, and the source kept all the WAL written
-// since. The slot must move with the writes of the other table, from the
-// first run on (before any change of the publication), after a change of it,
-// and again after a restart, which must not take the moved slot for a
-// replaced one.
+// since. Once a change of the publication is captured, the slot must move
+// with the writes of the other table, and a restart must not take the moved
+// slot for a replaced one. (A first run moves it from its first commit on:
+// TestIntegrationPGQuietFirstRunSavesNothingBeforeACommit3599.)
 func TestIntegrationPGQuietPublicationSlotAdvances3599(t *testing.T) {
 	q := newQuietSource(t, "pgq3599a")
 	stop := q.start()
 
-	// The first run, with nothing of the publication committed: the slot
-	// moves past where it was made.
-	made := q.confirmed()
-	q.busyUntil(func() bool { return q.confirmed() > made }, "the slot to move past where it was made, with the publication quiet")
-	q.slotNotPastSaved("first run")
-
-	// One change of the publication, then quiet again: the slot moves past
-	// its commit.
-	q.mustExec(fmt.Sprintf("INSERT INTO %s VALUES (2, 'b')", q.table))
-	waitFor(t, 60*time.Second, func() bool { return q.indexed() == 1 }, "the change indexed")
-	// The saved position is the change's commit once it is past the start.
-	var commit uint64
-	waitFor(t, 30*time.Second, func() bool {
-		return q.index.QueryRow("SELECT binlog_position FROM stream_state WHERE id = 1").Scan(&commit) == nil && commit > made
-	}, "the change's commit saved")
+	// One change of the publication, then quiet: the slot moves past its
+	// commit.
+	commit := q.firstChange()
 	q.busyUntil(func() bool { return q.confirmed() > commit }, "the slot to move past the change's commit")
 	q.slotNotPastSaved("after a change")
 
@@ -68,6 +56,7 @@ func TestIntegrationPGQuietPublicationSlotAdvances3599(t *testing.T) {
 func TestIntegrationPGQuietSlotOpenTransactionIsNotLost3599(t *testing.T) {
 	q := newQuietSource(t, "pgq3599b")
 	stop := q.start()
+	q.firstChange()
 
 	open, err := pgx.Connect(context.Background(), q.pgDSN)
 	if err != nil {
@@ -93,7 +82,7 @@ func TestIntegrationPGQuietSlotOpenTransactionIsNotLost3599(t *testing.T) {
 	if err := tx.Commit(context.Background()); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	waitFor(t, 60*time.Second, func() bool { return q.indexed() == 1 }, "the transaction left open indexed after the restart")
+	waitFor(t, 60*time.Second, func() bool { return q.indexed() == 2 }, "the transaction left open indexed after the restart")
 	q.noLoss()
 }
 
@@ -256,4 +245,17 @@ func (q *quietSource) noLoss() {
 	if lostAt.Valid {
 		q.t.Fatalf("a loss was recorded for a slot that only moved over the other table's writes: %s", detail.String)
 	}
+}
+
+// firstChange commits one change of the publication, waits for it in the
+// index and returns its commit, the saved position.
+func (q *quietSource) firstChange() uint64 {
+	q.t.Helper()
+	q.mustExec(fmt.Sprintf("INSERT INTO %s VALUES (2, 'b')", q.table))
+	waitFor(q.t, 60*time.Second, func() bool { return q.indexed() == 1 }, "the first change indexed")
+	var commit uint64
+	waitFor(q.t, 30*time.Second, func() bool {
+		return q.index.QueryRow("SELECT binlog_position FROM stream_state WHERE id = 1").Scan(&commit) == nil && commit > 0
+	}, "the first change's commit saved")
+	return commit
 }

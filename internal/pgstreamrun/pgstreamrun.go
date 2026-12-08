@@ -1162,22 +1162,12 @@ func streamLoopPG(
 			caughtUpMoment, caughtUpSourceAt = time.Time{}, time.Time{}
 		}
 		if lastCommitLSN == 0 {
-			// Nothing committed yet. On a first run whose publication stays
-			// quiet that held the slot where it was made, and the source kept
-			// all the WAL written since (#3599). The position the capturer
-			// started from is safe to save once the walsender has passed it
-			// with no change of the publication in flight: every transaction
-			// of it that commits there or later is still delivered, and none
-			// committed between it and the sent position, or its commit would
-			// be here.
-			from := uint64(0)
-			if cap != nil {
-				from = capturerStart(cap)
-			}
-			if from == 0 || w.InTxn() || state.sentThrough <= from {
-				return nil // nothing durable to checkpoint
-			}
-			lastCommitLSN = from
+			// Nothing committed yet — nothing durable to checkpoint. So a
+			// first run acknowledges nothing until a change of the publication
+			// is captured, and its slot stays where it was made (#3599): a
+			// saved position would make the next run a resumed one, which
+			// treats a slot that went missing differently (#3468).
+			return nil
 		}
 		// A first run's start, once the capturer knows it (replication has
 		// started by the time anything was committed).
