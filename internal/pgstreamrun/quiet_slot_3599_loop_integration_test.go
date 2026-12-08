@@ -43,6 +43,12 @@ func (a *ackLog) newest() uint64 {
 // recorded in the returned log, and the capturer's start set to start.
 func startAckLoop(t *testing.T, state *pgStreamState, start uint64) (send func(event.Event), finish func(), acks *ackLog, db *sql.DB) {
 	t.Helper()
+	return startAckLoopEvery(t, state, start, 10*time.Millisecond)
+}
+
+// startAckLoopEvery is startAckLoop with a checkpoint interval of its own.
+func startAckLoopEvery(t *testing.T, state *pgStreamState, start uint64, every time.Duration) (send func(event.Event), finish func(), acks *ackLog, db *sql.DB) {
+	t.Helper()
 	acks = &ackLog{}
 	prevAck, prevStart := ackCheckpoint, capturerStart
 	t.Cleanup(func() { ackCheckpoint, capturerStart = prevAck, prevStart })
@@ -61,7 +67,7 @@ func startAckLoop(t *testing.T, state *pgStreamState, start uint64) (send func(e
 	done := make(chan error, 1)
 	go func() {
 		done <- streamLoopPG(context.Background(), events, indexer.New(sqlDB, 1000), sqlDB, pgcapture.New(pgcapture.Config{}),
-			10*time.Millisecond, nil, time.Hour, state, slog.New(slog.DiscardHandler), nil)
+			every, nil, time.Hour, state, slog.New(slog.DiscardHandler), nil)
 	}()
 	send = func(ev event.Event) {
 		select {
@@ -241,4 +247,41 @@ func TestIntegrationPGLoadStateSentThroughTrusted3599(t *testing.T) {
 	if saved, err = loadStreamStatePG(db); err != nil || saved == nil || saved.sentThrough != 0 {
 		t.Fatalf("loadStreamStatePG = (%+v, %v); want the sent position untrusted, 0", saved, err)
 	}
+}
+
+// A busy source sends hundreds of keepalives a second. A first run records
+// how far it acknowledges at most once per checkpointSoonest, as a save of
+// the position is spaced: one write per keepalive left the loop behind them,
+// and the slot with it.
+func TestIntegrationPGQuietFirstRunAckIsSpaced3599(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	prevSoonest, prevStep := checkpointSoonest, beforeWrite
+	t.Cleanup(func() { checkpointSoonest, beforeWrite = prevSoonest, prevStep })
+	checkpointSoonest = 50 * time.Millisecond
+	var mu sync.Mutex
+	writes := 0
+	beforeWrite = func(step string) {
+		if step == "firstack" {
+			mu.Lock()
+			writes++
+			mu.Unlock()
+		}
+	}
+	// No interval save in the test's time: only saveSoon writes.
+	send, finish, acks, _ := startAckLoopEvery(t, &pgStreamState{serverID: 93599}, 1000, time.Hour)
+	started := time.Now()
+	const n = 500
+	for i := 1; i <= n; i++ {
+		send(sentMarkerAt(1000 + uint64(i)*100))
+	}
+	waitAck(t, acks, 1000+n*100)
+	elapsed := time.Since(started)
+	finish()
+	mu.Lock()
+	got := writes
+	mu.Unlock()
+	if limit := int(elapsed/checkpointSoonest) + 3; got > limit {
+		t.Fatalf("%d writes of pg_slot_acked_lsn for %d keepalives in %s; want at most %d, one per %s", got, n, elapsed.Round(time.Millisecond), limit, checkpointSoonest)
+	}
+	t.Logf("%d writes for %d keepalives in %s", got, n, elapsed.Round(time.Millisecond))
 }

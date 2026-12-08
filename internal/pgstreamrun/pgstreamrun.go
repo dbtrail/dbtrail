@@ -1173,6 +1173,10 @@ func streamLoopPG(
 			return err
 		}
 		state.firstRunAcked = state.sentThrough
+		// A save, for saveSoon's spacing: without it every keepalive (a busy
+		// source sends hundreds a second) made a write to the index, the
+		// loop fell behind them, and the slot with it.
+		lastSave = time.Now()
 		if lostCaptureLock(ctx) {
 			return streamrun.ErrStopWithoutFlush
 		}
