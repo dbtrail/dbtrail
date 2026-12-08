@@ -36,6 +36,7 @@ var checkLights = map[string]string{
 	"binlog_row_value_options (JSON capture)":      LightRows,
 	"Binlog retention >= 2 days":                   LightRows,
 	"Source sync_binlog=1 (crash-safety)":          LightRows,
+	galeraGTIDCheckName:                            LightRows,
 	"Statement capture (query_text)":               LightRows,
 	"Schema-drift detection (binlog_row_metadata)": LightRows,
 	ReplicationGrantsCheckName:                     LightPermissions,
