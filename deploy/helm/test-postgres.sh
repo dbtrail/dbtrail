@@ -233,12 +233,27 @@ has "$all" "value: t-postgres"
 # The guide is the chart's README, what helm show readme prints.
 readme=$(helm show readme "$chart")
 has "$readme" "# DBTrail for PostgreSQL on Kubernetes"
-for f in Chart.yaml values.yaml values.schema.json README.md; do
+for f in Chart.yaml values.yaml values-small.yaml values-medium.yaml values-large.yaml values.schema.json README.md; do
   if grep -in mysql "$chart/$f" | grep -v '^[0-9]*:  image: mysql:[0-9.]*$'; then fail "$chart/$f names it (above)"; fi
 done
 if grep -i mysql <<<"$notes$said"; then fail "the notes or a refusal names it (above)"; fi
 allowed='image: mysql:[0-9.]+$|MYSQL_ROOT_PASSWORD_FILE$|MYSQL_DATABASE$|\[mysqladmin, ping|mountPath: /var/lib/mysql,'
 if grep -i mysql <<<"$all" | grep -vE "$allowed"; then fail "the render names it (above)"; fi
+
+# The three sizes (docs/capacity.md, values-*.yaml): each lints, renders the
+# memory limits it sets, and fits its node (8, 16, 32 GiB) with room for the
+# node's own pods: the three limits (M = 10^6 bytes) add up to at most 85%
+# of its GiB.
+for size in small:8 medium:16 large:32; do
+  f="$chart/values-${size%%:*}.yaml"; gb=${size##*:}
+  helm lint --strict "$chart" -f "$f" >/dev/null || fail "$f does not lint"
+  r=$(helm template t "$chart" -f "$f") || { fail "$f does not render"; continue; }
+  lim=$(grep -oE 'limits: \{memory: [0-9]+M\}' "$f" | grep -oE '[0-9]+') || true
+  [ "$(wc -l <<<"$lim")" = 3 ] || fail "$f: not three memory limits"
+  for m in $lim; do has "$r" "${m}M"; done
+  sum=$(awk '{s+=$1} END {print s}' <<<"$lim")
+  [ "$sum" -le $((gb * 1073741824 / 1000000 * 85 / 100)) ] || fail "$f: limits add up to ${sum}M, more than 85% of ${gb} GiB"
+done
 
 # The release stops unless both charts name its tag: release.yaml runs
 # check-version.sh once for each.

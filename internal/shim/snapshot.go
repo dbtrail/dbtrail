@@ -269,6 +269,9 @@ func (h *Handler) runSnapshotFullTable(q TimeTravelQuery) (*mysql.Result, error)
 		return h.runFullTable(q)
 	}
 
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "the table is not read"); err != nil {
+		return nil, err
+	}
 	pkCols, ok := h.pkColumnMetas(q.Schema, q.Table)
 	if !ok || len(pkCols) == 0 {
 		// A baseline source IS configured, so the operator opted into full-table
@@ -433,6 +436,10 @@ func (h *Handler) runSnapshotFullTable(q TimeTravelQuery) (*mysql.Result, error)
 	})
 	if err != nil {
 		return nil, wrapFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the table is not read"); err != nil {
+		return nil, err
 	}
 	// The note becomes this statement's warning only once the read has
 	// succeeded (finishWithOrderNote): a later step that fails must leave
@@ -929,4 +936,26 @@ func (h *Handler) pkDataType(schema, table, pkCol string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// extensionTypeExclusion is the extension-type refusal (#3467) for a table
+// the resolver leaves out for a column of a type a server extension defines,
+// nil otherwise. Every virtual schema calls it before it reads: after an
+// ALTER TABLE added such a column nothing more is captured, so the rows it
+// would read describe the table only up to that ALTER and would answer a
+// later moment with an older state. The resolver (NewLatestPerTableResolver)
+// carries the newest snapshot's exclusions for this. A resolver that cannot
+// be loaded refuses nothing here; each path reports that failure itself.
+func (h *Handler) extensionTypeExclusion(schema, table, what string) error {
+	if h.resolverFn == nil {
+		return nil
+	}
+	r, err := h.resolverCache.get(time.Now, resolverCacheTTL, h.resolverFn, h.logger)
+	if err != nil || r == nil {
+		return nil
+	}
+	if reason, ok := r.ExclusionReason(schema, table); ok && metadata.IsExtensionTypeReason(reason) {
+		return metadata.ExtensionTypeRefusalError(schema, table, reason, what)
+	}
+	return nil
 }

@@ -2408,7 +2408,7 @@ func mydumperEnv(base []string, password string) []string {
 func leftOutOf(st baseline.Stats) []console.LeftOut {
 	out := make([]console.LeftOut, len(st.TablesLeftOut))
 	for i, l := range st.TablesLeftOut {
-		out[i] = console.LeftOut{Table: l.Table, Reason: l.Reason, Schema: l.Schema, Name: l.Name}
+		out[i] = console.LeftOut{Table: l.Table, Reason: l.Reason, Schema: l.Schema, Name: l.Name, ExtensionType: l.ExtensionType}
 	}
 	return out
 }

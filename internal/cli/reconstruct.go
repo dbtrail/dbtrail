@@ -522,6 +522,14 @@ func runReconstruct(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("fetch binlog events: %w", err)
 	}
 	slog.Debug("fetched binlog events", "count", len(events))
+	// Rows a build before #3467 stored for a column of an extension type, and
+	// a table capture leaves out now (its rows stop at the ALTER).
+	if err := reconstruct.CheckExtensionTypeRows(cmd.Context(), db, recSchema, recTable, events, "the row is not reconstructed"); err != nil {
+		return err
+	}
+	if err := reconstruct.CheckLeftOutNow(cmd.Context(), db, recSchema, recTable, "the row is not reconstructed"); err != nil {
+		return err
+	}
 	if sysVer != nil {
 		if events, err = sysVer.Normalize(events); err != nil {
 			return err

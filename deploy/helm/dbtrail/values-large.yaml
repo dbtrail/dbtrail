@@ -1,0 +1,20 @@
+# Large: one 32 GB node. helm install ... -f values-large.yaml
+# Measured on EKS with sources of 5 and 50 GB (docs/capacity.md).
+console:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "3GB"}
+  resources:
+    requests: {cpu: 1500m, memory: 10000M}
+    limits: {memory: 10000M}
+router:
+  env: {BINTRAIL_CONSOLE_SQL_MEMORY: "3GB"}
+  resources:
+    requests: {cpu: "4", memory: 11000M}
+    limits: {memory: 11000M}
+state:
+  size: 160Gi
+historyStore:
+  bufferPool: 1750M
+  resources:
+    requests: {cpu: 1500m, memory: 7000M}
+    limits: {memory: 7000M}
+  size: 100Gi

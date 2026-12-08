@@ -1233,6 +1233,11 @@ func (h *Handler) runFullTable(q TimeTravelQuery) (*mysql.Result, error) {
 	if err := h.checkGeneratedPKFullTable(q.Type, q.Schema, q.Table); err != nil {
 		return nil, err
 	}
+	// A table the newest snapshot leaves out for a column of an extension
+	// type (#3467): its rows stop at the ALTER that added the column.
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "the table is not read"); err != nil {
+		return nil, err
+	}
 
 	ctx, cancel := h.queryContext()
 	defer cancel()
@@ -1285,6 +1290,10 @@ func (h *Handler) runFullTable(q TimeTravelQuery) (*mysql.Result, error) {
 	rows, _, err := query.FetchMerged(ctx, h.indexDB, engine, fetch)
 	if err != nil {
 		return nil, wrapFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "the table is not read"); err != nil {
+		return nil, err
 	}
 
 	if capped && len(rows) > cap {
@@ -2088,6 +2097,11 @@ func (h *Handler) runDiff(q TimeTravelQuery) (*mysql.Result, error) {
 	// See the matching comment in runPointInTime: q.PKValue is raw/unescaped
 	// (#826); binlog_events.pk_values is BuildPKValues-encoded, so re-encode
 	// before matching.
+	// A table the newest snapshot leaves out for a column of an extension
+	// type (#3467): its changes stop at the ALTER that added the column.
+	if err := h.extensionTypeExclusion(q.Schema, q.Table, "its changes are not shown"); err != nil {
+		return nil, err
+	}
 	engine := query.New(h.indexDB)
 	rows, _, err := query.FetchMerged(ctx, h.indexDB, engine, query.FetchMergedOptions{
 		Opts: query.Options{
@@ -2104,6 +2118,10 @@ func (h *Handler) runDiff(q TimeTravelQuery) (*mysql.Result, error) {
 	})
 	if err != nil {
 		return nil, wrapFetchError(ctx, q.Type, err, h.logger)
+	}
+	// Rows a build before #3467 stored for a column of an extension type.
+	if err := reconstruct.CheckExtensionTypeRows(ctx, h.indexDB, q.Schema, q.Table, rows, "its changes are not shown"); err != nil {
+		return nil, err
 	}
 
 	// Compute the source-table column order once per query so the

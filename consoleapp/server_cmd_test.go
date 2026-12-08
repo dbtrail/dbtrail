@@ -1395,7 +1395,7 @@ func TestServerAddPortTexts_afterSomethingWasSavedBeforeTheFirstServer(t *testin
 }
 
 // A VillageSQL (#3466) is said before the checks, with the one kind of table
-// that is not supported yet (#3467); a plain MySQL, and a flavor the person
+// it leaves out (#3467); a plain MySQL, and a flavor the person
 // named over what was read, are not.
 func TestServerAddSaysVillageSQL(t *testing.T) {
 	cases := []struct {
