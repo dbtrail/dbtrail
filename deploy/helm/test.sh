@@ -115,6 +115,9 @@ refused() {
 }
 refused "postgres" --set postgres.enabled=true
 refused "replicas" --set console.replicas=2
+refused "/server" --set server.replicas=2
+refused "/server/nodeSelector/pool" --set server.nodeSelector.pool=1
+refused "/podDisruptionBudget" --set podDisruptionBudget.minAvailable=1
 refused "/state/size" --set state.size=lots
 refused "/state/size" --set state.size=5Goo
 refused "/historyStore/size" --set historyStore.size=0Gi
@@ -142,6 +145,37 @@ has "$notes" "2 days"
 has "$notes" "run client --rm -it --image=mysql:8.4.9 -- mysql -h t-mysql -P 3309 -u shop@copy -p"
 has "$notes" "type it even"
 hasnot "$notes" "-u dbtrail -p --name"
+
+# Placement and the disruption budget (#3583): off by default, so a pod is
+# rendered as before; each value lands once, in its own pod.
+for w in "kind: PodDisruptionBudget" "nodeSelector:" "tolerations:" "affinity:" "topologySpreadConstraints:"; do
+  hasnot "$all" "$w"; hasnot "$ext" "$w"
+done
+pdb=$(helm template t "$chart" --set podDisruptionBudget.enabled=true)
+count "$pdb" "kind: PodDisruptionBudget" 1
+count "$pdb" "maxUnavailable: 1" 1
+count "$pdb" "unhealthyPodEvictionPolicy: AlwaysAllow" 1
+hasnot "$pdb" "minAvailable"
+has "$(helm template t "$chart" --set podDisruptionBudget.enabled=true --show-only templates/pdb.yaml)" "app.kubernetes.io/instance: t"
+pdbext=$(helm template t "$chart" --set podDisruptionBudget.enabled=true,historyStore.externalDsnSecret=dsn)
+count "$pdbext" "kind: PodDisruptionBudget" 1
+place=$(helm template t "$chart" --set server.nodeSelector.pool=a,historyStore.nodeSelector.pool=b \
+  --set 'server.tolerations[0].key=k,server.tolerations[0].operator=Exists' \
+  --set historyStore.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey=kubernetes.io/hostname \
+  --set 'server.topologySpreadConstraints[0].maxSkew=1,server.topologySpreadConstraints[0].topologyKey=zone,server.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway')
+count "$place" "nodeSelector:" 2
+has "$place" "pool: a"
+has "$place" "pool: b"
+count "$place" "tolerations:" 1
+count "$place" "affinity:" 1
+count "$place" "topologySpreadConstraints:" 1
+srv=$(helm template t "$chart" --set server.nodeSelector.pool=a --show-only templates/server.yaml)
+has "$srv" "pool: a"
+hist=$(helm template t "$chart" --set historyStore.nodeSelector.pool=b --show-only templates/history.yaml)
+has "$hist" "pool: b"
+hasnot "$(helm template t "$chart" --set historyStore.nodeSelector.pool=b,historyStore.externalDsnSecret=dsn)" "pool: b"
+helm template t "$chart" --set server.nodeSelector=null,server.tolerations=null,server.affinity=null >/dev/null || fail "placement: null is refused"
+helm lint --strict "$chart" --set podDisruptionBudget.enabled=true,server.nodeSelector.pool=a >/dev/null || fail "placement values do not lint"
 
 # The three sizes (docs/capacity.md, values-*.yaml): each lints, renders the
 # memory limits it sets, and fits its node (8, 16, 32 GiB) with room for the

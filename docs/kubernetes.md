@@ -188,6 +188,33 @@ router:
   envFromSecret: dbtrail-aws
 ```
 
+**Where the pods run, and node drains** (DBTrail 0.169.0 and newer). Both are
+off by default. `server` and `historyStore` each take Kubernetes' own
+`nodeSelector`, `tolerations`, `affinity` and `topologySpreadConstraints`, copied
+into that pod as written. To keep the two pods on different nodes, so that one
+node lost stops only one of them (this needs two nodes):
+
+```yaml
+historyStore:
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: dbtrail   # your release's name
+              app.kubernetes.io/component: server
+podDisruptionBudget:
+  enabled: true
+```
+
+With `podDisruptionBudget.enabled`, a node drain (a cluster upgrade, for
+example) evicts the two pods one at a time: the second waits until the first is
+ready again on another node. If the first cannot start anywhere else (no
+other node in its disk's zone), the drain waits until it can, or until you
+stop the drain. There is no `minAvailable`: with one pod each, a budget that
+kept one always up would stop every drain.
+
 **A history store of your own** (MySQL 8.0 or newer). Nothing is then started
 for it. Make the Secret before the install:
 
@@ -294,6 +321,12 @@ later, and the new pod started on another node once its EBS volume was free:
 about six minutes after the stop, almost all of it in `Waiting for detach`
 while the volume stayed attached to the stopped instance. Port 3309
 was closed that long ([measured below](#what-was-tested)).
+
+**A zone fails.** Each volume is a disk in one zone (an EBS volume on EKS), so
+its pod only starts on a node of that zone. While no node of that zone is
+left, the pod stays `Pending` and the port is closed; capture goes on from its
+position once a node of that zone is back. Keep nodes in every zone your
+volumes are in (a managed node group per zone, or one that spans them).
 
 When a node is gone for good, Kubernetes does not remove it by itself, and the
 volumes are on network storage, tell Kubernetes that nothing runs there any

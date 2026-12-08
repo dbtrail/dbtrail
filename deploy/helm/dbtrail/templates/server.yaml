@@ -61,6 +61,9 @@ spec:
       enableServiceLinks: false
       # Time for capture to save its position.
       terminationGracePeriodSeconds: 60
+      {{- with (include "dbtrail.placement" .Values.server | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
       initContainers:
