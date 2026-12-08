@@ -139,7 +139,7 @@ func clusterCheckFrom(status map[string]string, saved captureCheckpoint) Cluster
 	if mode := strings.TrimSpace(status["gtid_mode"]); !strings.EqualFold(mode, "ON") {
 		return ClusterCheck{Off: "this source is a node of a Galera cluster with gtid_mode=" + mode +
 			"; DBTrail needs gtid_mode=ON (and enforce_gtid_consistency=ON) on every node for capture to move between nodes " +
-			"without stopping fresh mode, so a capture restart on another node stops it until the next full read"}
+			"without stopping fresh mode, so a capture restart on another node stops it for one to two hours"}
 	}
 	if !strings.EqualFold(strings.TrimSpace(status["wsrep_ready"]), "ON") ||
 		!strings.EqualFold(strings.TrimSpace(status["wsrep_cluster_status"]), "Primary") {

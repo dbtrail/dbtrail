@@ -1121,7 +1121,7 @@ func ensureClusterColumns(db *sql.DB) error {
 				clusterColumnsWarn.Do(func() {
 					slog.Warn("could not add column cluster_uuid to "+c.table+" (no ALTER on the index database); "+
 						"on a Percona XtraDB Cluster or Galera cluster a capture restart on another node keeps stopping "+
-						"fresh mode until the next full read; run any bintrail command once with an account that has ALTER to add it",
+						"fresh mode for one to two hours; run any bintrail command once with an account that has ALTER to add it",
 						"error", err)
 				})
 				continue

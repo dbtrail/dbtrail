@@ -38,7 +38,7 @@ func checkGaleraGTID(ctx context.Context, db *sql.DB) (c CheckResult, ok bool) {
 		Status: StatusWarn,
 		Detail: fmt.Sprintf("this source is a node of a Galera cluster with gtid_mode=%s and enforce_gtid_consistency=%s. "+
 			"DBTrail needs both ON on every node for capture to move between nodes: with GTIDs off, a capture restart that "+
-			"lands on another node stops the MySQL port's fresh mode until the next full read", gtidMode, consistency),
+			"lands on another node stops the MySQL port's fresh mode for one to two hours", gtidMode, consistency),
 		Remediation: "Turn GTIDs on, on every node, one step at a time:\n\n" +
 			"  SET PERSIST enforce_gtid_consistency = ON;\n" +
 			"  SET PERSIST gtid_mode = OFF_PERMISSIVE;\n" +
