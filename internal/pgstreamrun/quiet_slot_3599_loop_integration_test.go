@@ -84,7 +84,8 @@ func waitAck(t *testing.T, acks *ackLog, want uint64) {
 	deadline := time.Now().Add(10 * time.Second)
 	for acks.newest() < want {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d to be acknowledged; acknowledged %v", want, acks.all())
+			got := acks.all()
+			t.Fatalf("timed out waiting for %d to be acknowledged; acknowledged %d times, newest %d", want, len(got), acks.newest())
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

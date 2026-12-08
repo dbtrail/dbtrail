@@ -20,3 +20,15 @@ func TestAckPosition3599(t *testing.T) {
 		}
 	}
 }
+
+// A resumed run starts from the saved sent position: its first save, before
+// any keepalive, must not write 0 over the position the slot may stand at.
+func TestNewRunStateKeepsSavedSentThrough3599(t *testing.T) {
+	st := newRunState(Config{ServerID: 9}, 1500, &pgStreamState{lsn: 1500, sentThrough: 3000}, nil, "owner")
+	if !st.resumed || st.sentThrough != 3000 {
+		t.Fatalf("resumed %v, sent through %d; want a resumed run from the saved 3000", st.resumed, st.sentThrough)
+	}
+	if st := newRunState(Config{ServerID: 9}, 0, nil, nil, "owner"); st.sentThrough != 0 {
+		t.Fatalf("a first run starts with sent through %d; want 0", st.sentThrough)
+	}
+}
