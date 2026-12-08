@@ -18,6 +18,8 @@ Web interface: http://127.0.0.1:8090, user admin, while this runs:
 
 MySQL port, from the cluster: {{ .Release.Name }}-mysql.{{ .Release.Namespace }}.svc.cluster.local:3309. The
 user shop@copy reads the copy alone (shop sends light reads to your MySQL).
+For an application or a BI tool, connect as shop: shop@copy refuses some
+statements those tools send on their own, such as ROLLBACK and SHOW GRANTS.
 The password, then a client in a pod of its own:
 
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d; echo
