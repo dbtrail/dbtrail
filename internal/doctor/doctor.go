@@ -346,6 +346,9 @@ func Build(parent context.Context, sourceDSN, indexDSN, schemasCSV string, index
 	}
 	report.add(checkBinlogRetention(ctx, sourceDB))
 	report.add(checkSyncBinlog(ctx, sourceDB))
+	if c, ok := checkGaleraGTID(ctx, sourceDB); ok {
+		report.add(c)
+	}
 	report.add(checkStatementCapture(ctx, sourceDB))
 	report.add(checkRowMetadata(ctx, sourceDB))
 	report.add(checkBinlogRowValueOptions(ctx, sourceDB))

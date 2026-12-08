@@ -1691,7 +1691,8 @@ that could not read it). A table cannot have a tail when:
   `gtid_mode=ON` behind a proxy, a capture restart that lands on another
   node of the same cluster does not count as a change of server for a
   snapshot an update wrote (it records its cut as `bintrail.cut_event_id`):
-  capture records that both nodes are in one cluster, and that snapshot's
+  capture records that both nodes are in one cluster and that the new node
+  holds every transaction it already recorded, and that snapshot's
   recent changes are read in the order capture indexed them, not by binlog
   position. A change to any other server still counts, and so does any
   change with GTIDs off, and any change for a full read before its first

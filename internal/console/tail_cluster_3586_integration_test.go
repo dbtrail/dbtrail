@@ -145,3 +145,33 @@ func TestIntegrationTail_clusterNodeChange_3586(t *testing.T) {
 		}
 	})
 }
+
+// The port's other answer, "the copy is unchanged since its snapshot"
+// (copyUnchanged), agrees with the tails: for a table cut by id a move within
+// the cluster is not a change of server, so the copy is not sent to MySQL
+// where a tail would answer; for a table cut by position, or a statement
+// over one, it still is.
+func TestIntegrationCopyUnchanged_clusterNodeChange_3586(t *testing.T) {
+	t.Run("cut by id: a move within the cluster keeps it unchanged, another server refuses", func(t *testing.T) {
+		c := newCutRig(t, "binlog.000005", true)
+		c.wantUnchanged(c.tbl)
+		c.moved("server_uuid", clusterID)
+		c.wantUnchanged(c.tbl)
+		c.moved("server_uuid", "-")
+		c.wantNot("identity changed", c.tbl)
+	})
+	t.Run("cut by position: a move within the cluster refuses, as before", func(t *testing.T) {
+		c := newCutRig(t, "binlog.000005", false)
+		c.wantUnchanged(c.tbl)
+		c.moved("server_uuid", clusterID)
+		c.wantNot("identity changed", c.tbl)
+	})
+	t.Run("a statement over a table cut by id and one cut by position refuses", func(t *testing.T) {
+		c := newCutRig(t, "binlog.000005", true)
+		other := c.table(nil)
+		c.wantUnchanged(c.tbl, other)
+		c.moved("server_uuid", clusterID)
+		c.wantUnchanged(c.tbl)
+		c.wantNot("identity changed", c.tbl, other)
+	})
+}

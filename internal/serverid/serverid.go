@@ -228,12 +228,14 @@ func logChange(ctx context.Context, tx *sql.Tx, bintrailID, field, oldVal, newVa
 
 // sameClusterOf is the Galera cluster a change from old to a server that
 // reports cluster is a move within, or "" when it is not shown to be one:
-// both must report the same cluster. An old record with none (a server
+// both must report the same cluster, and capture must be able to go on
+// reading the new one where it stopped (continues: GTID mode, and its
+// @@gtid_executed holds every transaction capture recorded). An old record with none (a server
 // registered by a build that did not read it, or seen outside a cluster) or
 // a new server that reports none is not one cluster: a reader then refuses
 // as it always did.
-func sameClusterOf(old *Server, cluster string) string {
-	if old == nil || cluster == "" || old.ClusterUUID != cluster {
+func sameClusterOf(old *Server, cluster string, continues bool) string {
+	if !continues || old == nil || cluster == "" || old.ClusterUUID != cluster {
 		return ""
 	}
 	return cluster
@@ -259,7 +261,7 @@ func NormalizeClusterUUID(s string) string {
 // active records (cloned-server situation). The caller should log a warning and
 // refuse to operate until the conflict is resolved manually.
 func ResolveServer(ctx context.Context, db *sql.DB, serverUUID, host string, port uint16, username string) (string, error) {
-	return ResolveServerInCluster(ctx, db, serverUUID, host, port, username, "")
+	return ResolveServerInCluster(ctx, db, serverUUID, host, port, username, "", false)
 }
 
 // ResolveServerInCluster is ResolveServer for a server that reports which
@@ -268,18 +270,19 @@ func ResolveServer(ctx context.Context, db *sql.DB, serverUUID, host string, por
 //
 // The server's record keeps the cluster it was last seen in. When the same
 // address answers with another server_uuid (rule 3) and the old record and
-// the new server name the same cluster, the change row carries it
+// the new server name the same cluster, and continues says capture can go on
+// reading the new server where it stopped, the change row carries it
 // (bintrail_server_changes.cluster_uuid): capture reconnected to another node
 // of one cluster, as behind a proxy after a restart (#3586). Readers that do
 // not compare binary log positions do not count such a row.
-func ResolveServerInCluster(ctx context.Context, db *sql.DB, serverUUID, host string, port uint16, username, cluster string) (string, error) {
+func ResolveServerInCluster(ctx context.Context, db *sql.DB, serverUUID, host string, port uint16, username, cluster string, continues bool) (string, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	id, err := resolveInTx(ctx, tx, serverUUID, host, port, username, NormalizeClusterUUID(cluster))
+	id, err := resolveInTx(ctx, tx, serverUUID, host, port, username, NormalizeClusterUUID(cluster), continues)
 	if err != nil {
 		return "", err
 	}
@@ -290,7 +293,7 @@ func ResolveServerInCluster(ctx context.Context, db *sql.DB, serverUUID, host st
 	return id, nil
 }
 
-func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port uint16, username, cluster string) (string, error) {
+func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port uint16, username, cluster string, continues bool) (string, error) {
 	withCluster, err := hasClusterColumns(ctx, tx)
 	if err != nil {
 		return "", fmt.Errorf("check the cluster columns: %w", err)
@@ -369,7 +372,7 @@ func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port 
 
 	case resUUIDRegen:
 		id := matched.BintrailID
-		if err := logChange(ctx, tx, id, "server_uuid", matched.ServerUUID, serverUUID, sameClusterOf(matched, cluster)); err != nil {
+		if err := logChange(ctx, tx, id, "server_uuid", matched.ServerUUID, serverUUID, sameClusterOf(matched, cluster, continues)); err != nil {
 			return "", fmt.Errorf("log uuid change: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx,

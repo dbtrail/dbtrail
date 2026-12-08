@@ -414,6 +414,14 @@ it went backwards. Cases this check cannot see:
   part of the old history looks like a lagging replica.
 - Group Replication / InnoDB Cluster: transactions carry the group's UUID, not
   the member's `server_uuid`, so only the "no shared history" case applies.
+- Percona XtraDB Cluster: transactions carry the cluster's UUID too. A
+  cluster bootstrapped again from a node that was behind keeps that UUID, and
+  its new transactions reuse the numbers of the ones it lost; capture that
+  resumes there skips them, with no error. When capture starts on such a node
+  it does not record it as a move within the cluster (the node's
+  `@@gtid_executed` does not hold capture's saved GTID set), so the MySQL
+  port's fresh mode and the copy's updates stop, as for any other server
+  ([#3586](https://github.com/dbtrail/dbtrail/issues/3586)). Take a full read.
 - MariaDB Galera (`wsrep_on=ON`): nodes can share `server_id` and GTIDs while
   each numbers its own binlog files, so a Galera node records no identity and
   its files are never compared.

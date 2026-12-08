@@ -28,7 +28,15 @@ const (
 
 func resolve(t *testing.T, db *sql.DB, uuid, host, cluster string) string {
 	t.Helper()
-	id, err := serverid.ResolveServerInCluster(context.Background(), db, uuid, host, 3306, "capture", cluster)
+	return resolveC(t, db, uuid, host, cluster, true)
+}
+
+// resolveC is resolve with continues as given: whether capture can go on
+// reading the new server where it stopped (GTID mode, and the node holds
+// every transaction capture recorded).
+func resolveC(t *testing.T, db *sql.DB, uuid, host, cluster string, continues bool) string {
+	t.Helper()
+	id, err := serverid.ResolveServerInCluster(context.Background(), db, uuid, host, 3306, "capture", cluster, continues)
 	if err != nil {
 		t.Fatalf("resolve %s at %s in %q: %v", uuid, host, cluster, err)
 	}
@@ -110,6 +118,22 @@ func TestResolveServerInCluster_3586(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("same cluster, but capture cannot go on reading the new node: no cluster on the change", func(t *testing.T) {
+		// A node bootstrapped again from one that was behind keeps the cluster's
+		// id and lacks transactions capture recorded; or capture follows
+		// positions. The record still names its cluster.
+		db := newIndex(t)
+		resolve(t, db, nodeA, "haproxy", clusterX)
+		id := resolveC(t, db, nodeB, "haproxy", clusterX, false)
+		want := [4]string{"server_uuid", nodeA, nodeB, "-"}
+		if got := changes(t, db); len(got) != 1 || got[0] != want {
+			t.Fatalf("changes %v, want [%v]", got, want)
+		}
+		if got := recordCluster(t, db, id); got != clusterX {
+			t.Fatalf("record's cluster %s, want %s", got, clusterX)
+		}
+	})
 
 	t.Run("the cluster id is compared in one form: case and spaces do not matter", func(t *testing.T) {
 		db := newIndex(t)

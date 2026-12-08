@@ -117,6 +117,15 @@ With **Percona XtraDB Cluster**, the host is the Service of HAProxy
 (`<cluster>-haproxy.<namespace>.svc.cluster.local`), not one node: capture then
 follows the writer by GTID.
 
+**On Percona XtraDB Cluster, DBTrail requires `gtid_mode=ON` and
+`enforce_gtid_consistency=ON` on every node.** Then a capture restart (a pod
+restart is enough) that lands on another node of the cluster keeps the MySQL
+port's fresh mode on. With GTIDs off, capture follows binary log positions,
+which each node numbers on its own, and that restart stops fresh mode for one
+to two hours. The source checks (the web interface's
+doctor, and `bintrail doctor`) warn when a cluster node
+has GTIDs off; the daemon log says it at every start.
+
 > **After a failover of the cluster, take a full copy:**
 > `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop`. Each node
 > numbers its binary logs on its own. When the writer went to another node and back

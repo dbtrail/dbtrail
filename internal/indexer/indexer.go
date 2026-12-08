@@ -1118,6 +1118,12 @@ func ensureClusterColumns(db *sql.DB) error {
 		if err := ensureColumn(db, c.table, "cluster_uuid", c.alter); err != nil {
 			var mysqlErr *mysql.MySQLError
 			if errors.As(err, &mysqlErr) && (mysqlErr.Number == 1142 || mysqlErr.Number == 1044) {
+				clusterColumnsWarn.Do(func() {
+					slog.Warn("could not add column cluster_uuid to "+c.table+" (no ALTER on the index database); "+
+						"on a Percona XtraDB Cluster or Galera cluster a capture restart on another node keeps stopping "+
+						"fresh mode until the next full read; run any bintrail command once with an account that has ALTER to add it",
+						"error", err)
+				})
 				continue
 			}
 			return err
@@ -1125,6 +1131,10 @@ func ensureClusterColumns(db *sql.DB) error {
 	}
 	return nil
 }
+
+// clusterColumnsWarn says once per process that ensureClusterColumns could not
+// add a column.
+var clusterColumnsWarn sync.Once
 
 // snapshotIndexWarn keeps the missing-ALTER warning to once per process:
 // EnsureSchema runs on every command and, in the console, per request.
