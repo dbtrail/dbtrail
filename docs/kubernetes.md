@@ -140,7 +140,9 @@ has GTIDs off; the daemon log says it at every start.
 **The MySQL port.** From a pod: host `dbtrail-mysql.dbtrail.svc.cluster.local`,
 port 3309. The user `shop@copy` reads the copy alone, which is what heavy
 reports want; `shop` sends light reads to your MySQL and heavy ones to the
-copy. The password is in the Secret:
+copy. For an application or a BI tool, connect as `shop`. The user
+`shop@copy` refuses some statements those tools send on their own, such as
+`ROLLBACK` and `SHOW GRANTS`. The password is in the Secret:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo
