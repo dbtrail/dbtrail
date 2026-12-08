@@ -954,6 +954,9 @@ func (b *backupScheduler) tick(ctx context.Context, now time.Time) {
 		regular := b.crossed(e.ID, e.BackupSchedule.Identity(), p.SlotAtOrBefore(now))
 		full := b.crossedFull(e.ID, e.BackupSchedule.Identity(), p, now)
 		if !regular && !full {
+			// No slot this minute; a PostgreSQL table whose columns
+			// changed is updated now anyway (#3533).
+			b.pgShapeEarly(ctx, e, p, now)
 			continue
 		}
 		// A full backup a busy server kept from starting is taken by the

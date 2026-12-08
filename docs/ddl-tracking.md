@@ -150,7 +150,7 @@ Everything else refuses as before, and the refusal adds why:
 - no change of the table after the `ADD` captured before the update's cut: until one is, the update does not know the column came inside its window. A table nothing writes to after the `ALTER TABLE` refuses, as in [#3112](https://github.com/dbtrail/dbtrail/issues/3112);
 - capture lost changes inside the window, or the source did not answer what the older rows hold.
 
-Until the update is published, the PostgreSQL port sends statements on the table to the source (`copy_shape_differs`), as it did before.
+**The update comes right away.** A scheduled PostgreSQL server does not wait for its next slot: once a minute the schedule looks for a table shape capture recorded since its last look, and when capture has indexed past it, it starts an update then. Only an update, never a full read, and only when no other snapshot job is running for the server. Until that update is published the PostgreSQL port sends statements on the table to the source (`copy_shape_differs`); with it, that lasts about as long as the update takes. The first change of each table after capture restarts also records a shape, which starts one such update more.
 
 ---
 
