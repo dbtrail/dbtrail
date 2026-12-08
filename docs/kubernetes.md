@@ -277,7 +277,7 @@ kubectl -n dbtrail delete secret dbtrail
 |---|---|
 | A pod is deleted or crashes | Kubernetes starts it again and capture goes on from its position |
 | The history store is away | Capture waits. What your MySQL writes meanwhile is captured afterwards, if its binary logs still hold it |
-| A node dies | A StatefulSet does not start a pod elsewhere while the node may still run it: that is what keeps two captures apart. See below |
+| A node dies | A StatefulSet does not start a pod elsewhere while the node may still run it: that is what keeps two captures apart. On EKS a stopped instance needed nothing by hand. See below |
 
 When a node dies and comes back, its pods start again on it. Right after a node
 was reset with no warning, capture waited 111 seconds for the old session's lock
@@ -287,8 +287,17 @@ own (`historyStore.externalDsnSecret`) the chart cannot shorten it: capture
 waits until your MySQL's host closes the old connection, by its TCP keepalive
 (about two hours with Linux's defaults) or by `wait_timeout` if that is shorter.
 
-When a node is gone for good and the volumes are on network storage, tell
-Kubernetes that nothing runs there any more, and only then:
+On EKS 1.37 (managed node groups, EBS volumes), stopping a node's EC2 instance
+with no cordon and no drain needed nothing by hand. The node's own shutdown
+stopped its pods within seconds, the cluster removed the node 1.5 to 3 minutes
+later, and the new pod started on another node once its EBS volume was free:
+about six minutes after the stop, almost all of it in `Waiting for detach`
+while the volume stayed attached to the stopped instance. Port 3309
+was closed that long ([measured below](#what-was-tested)).
+
+When a node is gone for good, Kubernetes does not remove it by itself, and the
+volumes are on network storage, tell Kubernetes that nothing runs there any
+more, and only then:
 
 ```bash
 kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
@@ -341,10 +350,25 @@ after each one the rows written during it were counted in the history:
 | `kubectl delete pod dbtrail-history-0` | never | 12,561 | 12,561 | 0 |
 | The node drained and its instance stopped | 21 to 101 s | 27,964 | 27,964 | 0 |
 | `helm upgrade` | 9 to 40 s | 13,498 | 13,498 | 0 |
+| The node of `dbtrail-0` stopped, no cordon, no drain | 368 to 370 s, once 38 s | 54,073 | 54,073 | 0 |
+| The node of `dbtrail-history-0` stopped, no cordon, no drain | never | 69,295 | 69,295 | 0 |
+| `helm upgrade` from 0.167.0 to 0.168.0, a new image | 9 to 24 s | 15,296 | 15,296 | 0 |
 
-The history caught up within 4 to 9 seconds of the last write each time. Losing
-the node took longest because the new pod waited for its EBS volume to detach
-from the old node. Sizes on the same cluster: [capacity.md](capacity.md#kubernetes-three-sizes-measured-on-eks).
+The history caught up within 4 to 9 seconds of the last write each time, and
+within 50 seconds after the history store's node stopped. Losing a node took
+longest because the new pod waited for its EBS volume: after a drain, until it
+detached from the old node; after a plain stop, about six minutes, until
+it was released from the stopped instance. Once, a stopped node let go of
+its volume after 38 seconds.
+
+The last three rows are a second run on the same kind of cluster: 2 GB of
+data, `dbtrail-0` and the history store each on a node of its own, so that
+stopping one node stops one pod (`aws ec2 stop-instances --force`). With the
+history store's node stopped, port 3309 kept answering from the copy and
+capture waited for the store. Each upgrade started from a fresh 0.167.0
+install; the volumes, the saved server and capture's position came through,
+and the history store's pod did not restart. Sizes on the same cluster:
+[capacity.md](capacity.md#kubernetes-three-sizes-measured-on-eks).
 
 Not tested: another managed cluster, Argo CD, an
 Ingress, NetworkPolicies, MariaDB as the source, a Kubernetes older than 1.37
