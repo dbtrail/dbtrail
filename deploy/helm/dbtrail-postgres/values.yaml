@@ -93,8 +93,10 @@ server:
 
 # Off by default. On: a node drain (a cluster upgrade, for example) evicts the
 # two pods one at a time; the second waits until the first is ready again on
-# another node. It never blocks a drain: with one pod each, a budget that
-# kept one always up would. With the history store of your own
-# (externalDsnSecret) there is one pod, and it changes nothing.
+# another node. If the first cannot start anywhere else (its disk's zone has
+# no other node), the drain waits until it can, or until you stop the drain.
+# There is no minAvailable: with one pod each, it would stop every drain.
+# With a history store of your own (externalDsnSecret) there is one pod,
+# and the budget changes nothing.
 podDisruptionBudget:
   enabled: false

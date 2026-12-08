@@ -216,9 +216,10 @@ podDisruptionBudget:
 
 With `podDisruptionBudget.enabled`, a node drain (a cluster upgrade, for
 example) evicts the two pods one at a time: the second waits until the first is
-ready again on another node. It never blocks a drain. A pod that is not ready
-can always be evicted, and there is no `minAvailable`: with one pod each, a
-budget that kept one always up would stop every drain.
+ready again on another node. If the first cannot start anywhere else (no
+other node in its disk's zone), the drain waits until it can, or until you
+stop the drain. There is no `minAvailable`: with one pod each, a budget that
+kept one always up would stop every drain.
 
 **A zone fails.** Each volume is a disk in one zone (an EBS volume on EKS), so
 its pod only starts on a node of that zone. While no node of that zone is

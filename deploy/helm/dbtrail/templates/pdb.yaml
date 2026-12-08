@@ -3,8 +3,8 @@
 runs it): a node drain evicts one of them, then waits until it is ready again,
 on another node, before it evicts the other. maxUnavailable 1, never
 minAvailable: each pod is alone, and a budget that keeps one of them up at all
-times would stop every drain. A pod that is not ready may always be evicted,
-so a pod that keeps failing does not hold up a drain either. */ -}}
+times would stop every drain. If the first cannot start again anywhere, the
+drain waits for it. A pod that is not ready may always be evicted itself. */ -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
