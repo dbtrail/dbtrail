@@ -1687,7 +1687,17 @@ that could not read it). A table cannot have a tail when:
   number of decimals than the column's, or a key its row does not spell the
   way capture stored it;
 - its definition changed since its snapshot, capture lost events since, or
-  the source server changed;
+  the source server changed. On a Percona XtraDB Cluster with
+  `gtid_mode=ON` behind a proxy, a capture restart that lands on another
+  node of the same cluster does not count as a change of server for a
+  snapshot an update wrote (it records its cut as `bintrail.cut_event_id`):
+  capture records that both nodes are in one cluster and that the new node
+  holds every transaction it already recorded, and that snapshot's
+  recent changes are read in the order capture indexed them, not by binlog
+  position. A change to any other server still counts, and so does any
+  change with GTIDs off, and any change for a full read before its first
+  update. On MariaDB, a move between nodes behind one address records no
+  change of server at all;
 - capture does not record it, `bintrail index` also wrote the index, or the
   index holds no captured change yet;
 - its tail would pass its budget when it is built, or a build of it failed

@@ -12,7 +12,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
@@ -30,6 +32,7 @@ const DDLBintrailServers = `CREATE TABLE IF NOT EXISTS bintrail_servers (
     created_at        TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     decommissioned_at TIMESTAMP       NULL DEFAULT NULL,
+    cluster_uuid      CHAR(36)        NULL DEFAULT NULL COMMENT ` + "'" + ClusterUUIDServersComment + "'" + `,
     PRIMARY KEY (bintrail_id),
     INDEX idx_server_uuid    (server_uuid),
     INDEX idx_host_port_user (host, port, username)
@@ -44,10 +47,35 @@ const DDLBintrailServerChanges = `CREATE TABLE IF NOT EXISTS bintrail_server_cha
     old_value     VARCHAR(255)    NOT NULL,
     new_value     VARCHAR(255)    NOT NULL,
     detected_at   TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    cluster_uuid  CHAR(36)        NULL DEFAULT NULL COMMENT ` + "'" + ClusterUUIDChangesComment + "'" + `,
     PRIMARY KEY (id),
     INDEX idx_bintrail_id (bintrail_id),
     INDEX idx_detected_at (detected_at)
 ) ENGINE=InnoDB`
+
+// The comments of the two cluster_uuid columns (#3586), shared by the CREATE
+// TABLE statements above and the ALTER TABLE that adds them to an older index
+// (indexer.EnsureSchema).
+const (
+	ClusterUUIDServersComment = "Galera cluster (wsrep_cluster_state_uuid) the server was a ready node of in the Primary component when last seen; NULL = not a cluster node, or not known (#3586)"
+	ClusterUUIDChangesComment = "for a server_uuid change: the Galera cluster the old and the new server were both ready nodes of; NULL = not shown to be one cluster (#3586)"
+)
+
+// NotSameClusterSQL is the WHERE condition of a bintrail_server_changes row
+// that is NOT a move between two nodes of one Galera cluster (#3586): a
+// change of host, port or user, or of server_uuid where nothing showed both
+// servers in one cluster. A reader that does not compare binary log
+// positions (a window read by event id) counts only these; a move between
+// nodes leaves it nothing to compare.
+const NotSameClusterSQL = "(field_changed <> 'server_uuid' OR cluster_uuid IS NULL OR cluster_uuid = '')"
+
+// IsUnknownColumn says err is MySQL's 1054 (unknown column): an index whose
+// bintrail_server_changes predates cluster_uuid, where no row can be a move
+// between nodes of one cluster.
+func IsUnknownColumn(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == 1054
+}
 
 // ErrConflict is returned by ResolveServer when the observed server_uuid matches
 // one active record while the observed host+port+username matches a different
@@ -74,6 +102,10 @@ type Server struct {
 	Host       string
 	Port       uint16
 	Username   string
+	// ClusterUUID is the Galera cluster the server was a node of when last
+	// seen (bintrail_servers.cluster_uuid); "" when not one, not known, or
+	// the index has no such column.
+	ClusterUUID string
 }
 
 // resolution is the outcome of resolveIdentity.
@@ -136,9 +168,13 @@ func resolveIdentity(servers []Server, serverUUID, host string, port uint16, use
 // The SELECT ... FOR UPDATE + InnoDB gap locks ensure that no other transaction
 // can insert a matching row between the SELECT and the subsequent INSERT/UPDATE
 // in this transaction.
-func loadCandidatesForUpdate(ctx context.Context, tx *sql.Tx, serverUUID, host string, port uint16, username string) ([]Server, error) {
+func loadCandidatesForUpdate(ctx context.Context, tx *sql.Tx, serverUUID, host string, port uint16, username string, withCluster bool) ([]Server, error) {
+	cluster := "''"
+	if withCluster {
+		cluster = "COALESCE(cluster_uuid, '')"
+	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT bintrail_id, server_uuid, host, port, username
+		`SELECT bintrail_id, server_uuid, host, port, username, `+cluster+`
 		 FROM bintrail_servers
 		 WHERE (server_uuid = ? OR (host = ? AND port = ? AND username = ?))
 		   AND decommissioned_at IS NULL
@@ -152,7 +188,7 @@ func loadCandidatesForUpdate(ctx context.Context, tx *sql.Tx, serverUUID, host s
 	var servers []Server
 	for rows.Next() {
 		var s Server
-		if err := rows.Scan(&s.BintrailID, &s.ServerUUID, &s.Host, &s.Port, &s.Username); err != nil {
+		if err := rows.Scan(&s.BintrailID, &s.ServerUUID, &s.Host, &s.Port, &s.Username, &s.ClusterUUID); err != nil {
 			return nil, err
 		}
 		servers = append(servers, s)
@@ -160,13 +196,60 @@ func loadCandidatesForUpdate(ctx context.Context, tx *sql.Tx, serverUUID, host s
 	return servers, rows.Err()
 }
 
-// logChange inserts a row into bintrail_server_changes to audit an identity component change.
-func logChange(ctx context.Context, tx *sql.Tx, bintrailID, field, oldVal, newVal string) error {
+// hasClusterColumns says both tables carry cluster_uuid (#3586). An index
+// created by an older build that no command migrated yet has neither, and
+// resolution then runs exactly as it did before.
+func hasClusterColumns(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'cluster_uuid'
+		  AND TABLE_NAME IN ('bintrail_servers', 'bintrail_server_changes')`).Scan(&n)
+	return n == 2, err
+}
+
+// logChange inserts a row into bintrail_server_changes to audit an identity
+// component change. cluster, when not "", is the Galera cluster the old and
+// the new server were both nodes of (only for a server_uuid change); it is
+// written only where the column exists.
+func logChange(ctx context.Context, tx *sql.Tx, bintrailID, field, oldVal, newVal, cluster string) error {
+	if cluster != "" {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO bintrail_server_changes (bintrail_id, field_changed, old_value, new_value, cluster_uuid)
+			 VALUES (?, ?, ?, ?, ?)`,
+			bintrailID, field, oldVal, newVal, cluster)
+		return err
+	}
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO bintrail_server_changes (bintrail_id, field_changed, old_value, new_value)
 		 VALUES (?, ?, ?, ?)`,
 		bintrailID, field, oldVal, newVal)
 	return err
+}
+
+// sameClusterOf is the Galera cluster a change from old to a server that
+// reports cluster is a move within, or "" when it is not shown to be one:
+// both must report the same cluster, and capture must be able to go on
+// reading the new one where it stopped (continues: GTID mode, and its
+// @@gtid_executed holds every transaction capture recorded). An old record with none (a server
+// registered by a build that did not read it, or seen outside a cluster) or
+// a new server that reports none is not one cluster: a reader then refuses
+// as it always did.
+func sameClusterOf(old *Server, cluster string, continues bool) string {
+	if !continues || old == nil || cluster == "" || old.ClusterUUID != cluster {
+		return ""
+	}
+	return cluster
+}
+
+// NormalizeClusterUUID is a cluster id as bintrail_servers stores it: the
+// lowercase canonical form of a UUID, or "" for anything that is not one,
+// and for the all-zero UUID a node reports before it joins a cluster.
+func NormalizeClusterUUID(s string) string {
+	u, err := uuid.Parse(strings.TrimSpace(s))
+	if err != nil || u == uuid.Nil {
+		return ""
+	}
+	return u.String()
 }
 
 // ResolveServer looks up or registers a server in bintrail_servers, returning its
@@ -178,13 +261,28 @@ func logChange(ctx context.Context, tx *sql.Tx, bintrailID, field, oldVal, newVa
 // active records (cloned-server situation). The caller should log a warning and
 // refuse to operate until the conflict is resolved manually.
 func ResolveServer(ctx context.Context, db *sql.DB, serverUUID, host string, port uint16, username string) (string, error) {
+	return ResolveServerInCluster(ctx, db, serverUUID, host, port, username, "", false)
+}
+
+// ResolveServerInCluster is ResolveServer for a server that reports which
+// Galera cluster it is a node of (cluster, a wsrep_cluster_state_uuid; ""
+// when it is not one or that is not known, NormalizeClusterUUID's form).
+//
+// The server's record keeps the cluster it was last seen in. When the same
+// address answers with another server_uuid (rule 3) and the old record and
+// the new server name the same cluster, and continues says capture can go on
+// reading the new server where it stopped, the change row carries it
+// (bintrail_server_changes.cluster_uuid): capture reconnected to another node
+// of one cluster, as behind a proxy after a restart (#3586). Readers that do
+// not compare binary log positions do not count such a row.
+func ResolveServerInCluster(ctx context.Context, db *sql.DB, serverUUID, host string, port uint16, username, cluster string, continues bool) (string, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	id, err := resolveInTx(ctx, tx, serverUUID, host, port, username)
+	id, err := resolveInTx(ctx, tx, serverUUID, host, port, username, NormalizeClusterUUID(cluster), continues)
 	if err != nil {
 		return "", err
 	}
@@ -195,16 +293,39 @@ func ResolveServer(ctx context.Context, db *sql.DB, serverUUID, host string, por
 	return id, nil
 }
 
-func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port uint16, username string) (string, error) {
-	servers, err := loadCandidatesForUpdate(ctx, tx, serverUUID, host, port, username)
+func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port uint16, username, cluster string, continues bool) (string, error) {
+	withCluster, err := hasClusterColumns(ctx, tx)
+	if err != nil {
+		return "", fmt.Errorf("check the cluster columns: %w", err)
+	}
+	if !withCluster {
+		cluster = ""
+	}
+	servers, err := loadCandidatesForUpdate(ctx, tx, serverUUID, host, port, username, withCluster)
 	if err != nil {
 		return "", fmt.Errorf("load candidates: %w", err)
 	}
 
 	matched, rule := resolveIdentity(servers, serverUUID, host, port, username)
 
+	// setCluster records the cluster the server reports now on its record:
+	// set, changed, or cleared when it no longer reports one.
+	setCluster := func(id, was string) error {
+		if !withCluster || was == cluster {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE bintrail_servers SET cluster_uuid = NULLIF(?, '') WHERE bintrail_id = ?`, cluster, id)
+		if err != nil {
+			return fmt.Errorf("record the server's cluster: %w", err)
+		}
+		return nil
+	}
+
 	switch rule {
 	case resNoChange:
+		if err := setCluster(matched.BintrailID, matched.ClusterUUID); err != nil {
+			return "", err
+		}
 		return matched.BintrailID, nil
 
 	case resConflict:
@@ -224,17 +345,17 @@ func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port 
 	case resMigration:
 		id := matched.BintrailID
 		if matched.Host != host {
-			if err := logChange(ctx, tx, id, "host", matched.Host, host); err != nil {
+			if err := logChange(ctx, tx, id, "host", matched.Host, host, ""); err != nil {
 				return "", fmt.Errorf("log host change: %w", err)
 			}
 		}
 		if matched.Port != port {
-			if err := logChange(ctx, tx, id, "port", fmt.Sprint(matched.Port), fmt.Sprint(port)); err != nil {
+			if err := logChange(ctx, tx, id, "port", fmt.Sprint(matched.Port), fmt.Sprint(port), ""); err != nil {
 				return "", fmt.Errorf("log port change: %w", err)
 			}
 		}
 		if matched.Username != username {
-			if err := logChange(ctx, tx, id, "username", matched.Username, username); err != nil {
+			if err := logChange(ctx, tx, id, "username", matched.Username, username, ""); err != nil {
 				return "", fmt.Errorf("log username change: %w", err)
 			}
 		}
@@ -244,11 +365,14 @@ func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port 
 			host, port, username, id); err != nil {
 			return "", fmt.Errorf("update server record: %w", err)
 		}
+		if err := setCluster(id, matched.ClusterUUID); err != nil {
+			return "", err
+		}
 		return id, nil
 
 	case resUUIDRegen:
 		id := matched.BintrailID
-		if err := logChange(ctx, tx, id, "server_uuid", matched.ServerUUID, serverUUID); err != nil {
+		if err := logChange(ctx, tx, id, "server_uuid", matched.ServerUUID, serverUUID, sameClusterOf(matched, cluster, continues)); err != nil {
 			return "", fmt.Errorf("log uuid change: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -256,6 +380,9 @@ func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port 
 			 WHERE bintrail_id = ?`,
 			serverUUID, id); err != nil {
 			return "", fmt.Errorf("update server uuid: %w", err)
+		}
+		if err := setCluster(id, matched.ClusterUUID); err != nil {
+			return "", err
 		}
 		return id, nil
 
@@ -266,6 +393,9 @@ func resolveInTx(ctx context.Context, tx *sql.Tx, serverUUID, host string, port 
 			 VALUES (?, ?, ?, ?, ?)`,
 			id, serverUUID, host, port, username); err != nil {
 			return "", fmt.Errorf("register server: %w", err)
+		}
+		if err := setCluster(id, ""); err != nil {
+			return "", err
 		}
 		return id, nil
 	}

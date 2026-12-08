@@ -851,14 +851,34 @@ func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tabl
 	// about the other. Compared as an instant, not as the session's wall
 	// clock: detected_at is a TIMESTAMP, which the index server reads in its
 	// own time zone.
-	var changedServer int
 	// From the tables' own reads, not the moved lookups (#2592): a refresh
 	// checks only the server's uuid in its window, this asks of any change.
 	serverFloor := floor
 	if f := copyTimeFloor(sourceRead); f.Before(serverFloor) {
 		serverFloor = f
 	}
-	err = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, serverFloor.Unix()).Scan(&changedServer)
+	// A table cut by event id does not count a move between nodes of one
+	// cluster (#3586), as its tail and its update do not, so the copy is not
+	// sent to MySQL where the tail would answer: the lookups above are by
+	// position, but every event indexed after its event mark that sorts
+	// before it has already refused (numberingStartedOver), so a node whose
+	// files are numbered lower hides nothing from them. A table cut by
+	// position counts every change, as before.
+	byPos, byID := false, false
+	for i := range cuts {
+		if cuts[i].cutEventID > 0 {
+			byID = true
+		} else {
+			byPos = true
+		}
+	}
+	changedServer := 0
+	if byPos {
+		changedServer, err = serverChangesSince(ctx, b.db, serverFloor, false)
+	}
+	if err == nil && changedServer == 0 && byID {
+		changedServer, err = serverChangesSince(ctx, b.db, serverFloor, true)
+	}
 	if err != nil {
 		return unreadable("the source's identity record", err)
 	}

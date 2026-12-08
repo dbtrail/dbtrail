@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS bintrail_servers (
     created_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     decommissioned_at TIMESTAMP    NULL DEFAULT NULL,
+    cluster_uuid      CHAR(36)     NULL DEFAULT NULL COMMENT 'Galera cluster (wsrep_cluster_state_uuid) the server was a ready node of in the Primary component when last seen; NULL = not a cluster node, or not known (#3586)',
     PRIMARY KEY (bintrail_id),
     INDEX idx_server_uuid    (server_uuid),
     INDEX idx_host_port_user (host, port, username)
@@ -131,6 +132,7 @@ CREATE TABLE IF NOT EXISTS bintrail_server_changes (
     old_value     VARCHAR(255)    NOT NULL,
     new_value     VARCHAR(255)    NOT NULL,
     detected_at   TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    cluster_uuid  CHAR(36)        NULL DEFAULT NULL COMMENT 'for a server_uuid change: the Galera cluster the old and the new server were both ready nodes of; NULL = not shown to be one cluster (#3586)',
     PRIMARY KEY (id),
     INDEX idx_bintrail_id (bintrail_id),
     INDEX idx_detected_at (detected_at)

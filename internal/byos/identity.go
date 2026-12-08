@@ -15,13 +15,28 @@ import (
 // (@@server_uuid on MySQL, or a synthesized address-derived anchor on MariaDB —
 // see LoadSourceIdentity), parses the host, port, and username from sourceDSN,
 // then resolves or registers the server in the index database. Returns the
-// stable bintrail_id.
+// stable bintrail_id. The Galera cluster the source is a node of, if any, and
+// whether capture can go on reading this node where it stopped
+// (LoadClusterCheck, against capture's checkpoint in the index) are recorded
+// beside it, so a capture that reconnects to another node of the same cluster
+// is told from one that reaches another server or a history that lost
+// transactions (#3586). Why a cluster node does not get that is logged once
+// per start.
 func ResolveServerIdentity(ctx context.Context, sourceDB, indexDB *sql.DB, sourceDSN string) (string, error) {
 	ident, err := LoadSourceIdentity(ctx, sourceDB, sourceDSN)
 	if err != nil {
 		return "", err
 	}
-	return serverid.ResolveServer(ctx, indexDB, ident.ServerUUID, ident.Host, uint16(ident.Port), ident.User)
+	var cluster ClusterCheck
+	// MariaDB's identity is synthesized from the address (no @@server_uuid):
+	// a move between nodes behind one records no change, so nothing to read.
+	if ident.ServerUUID != serverid.SyntheticServerUUID(ident.Host, uint16(ident.Port)) {
+		cluster = LoadClusterCheck(ctx, sourceDB, ident.ServerUUID, loadCaptureCheckpoint(ctx, indexDB))
+	}
+	if cluster.Off != "" {
+		slog.Warn("cluster: a capture restart on another node will stop fresh mode: " + cluster.Off)
+	}
+	return serverid.ResolveServerInCluster(ctx, indexDB, ident.ServerUUID, ident.Host, uint16(ident.Port), ident.User, cluster.UUID, cluster.Continues)
 }
 
 // LoadSourceIdentity captures the source server's identity anchor plus

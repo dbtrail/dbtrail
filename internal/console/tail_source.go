@@ -289,9 +289,9 @@ func (x *indexTailSource) Fill(ctx context.Context, t views.BaselineTable, upTo 
 	} else if why != "" {
 		return why, nil
 	}
-	var changedServer int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, floor.Unix()).Scan(&changedServer); err != nil {
-		return "", fmt.Errorf("read the source's identity record: %w", err)
+	changedServer, err := serverChangesSince(ctx, db, floor, false)
+	if err != nil {
+		return "", err
 	}
 	if changedServer > 0 {
 		return "the source server's identity changed since the snapshot of " + name, nil
@@ -375,9 +375,11 @@ func (x *indexTailSource) fillByID(ctx context.Context, t views.BaselineTable, c
 			return "", err
 		}
 	}
-	var changedServer int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, floor.Unix()).Scan(&changedServer); err != nil {
-		return "", fmt.Errorf("read the source's identity record: %w", err)
+	// A move between nodes of one cluster is not counted (#3586): this
+	// window is read by id.
+	changedServer, err := serverChangesSince(ctx, db, floor, true)
+	if err != nil {
+		return "", err
 	}
 	if changedServer > 0 {
 		return "the source server's identity changed since the snapshot of " + name, nil
@@ -495,16 +497,17 @@ func (x *indexTailSource) Cut(t views.BaselineTable) (tailFloor, string) {
 // a schema change placed after its cut (as copyUnchanged places them, and for
 // a cut by id also by the cut's DDL mark: tail_ddl_byid.go), a
 // loss in capture recorded since its rows were read from the source, or a
-// change of the source server since. What Fill ruled out once can happen
-// after the tail was built.
+// change of the source server since (for a cut by id, not a move between
+// nodes of one cluster: serverChangesSince). What Fill ruled out once can
+// happen after the tail was built.
 func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTable) (map[string]string, error) {
 	cuts := make([]copyCut, len(tables))
 	var oldest query.BinlogPos
 	var read time.Time
 	any := false
 	// byID: a cut by id among them, and markID the lowest DDL mark of those
-	// (loadDDLAfterOrAbove).
-	byID, markID := false, uint64(0)
+	// (loadDDLAfterOrAbove). byPos: a cut by position among them.
+	byID, byPos, markID := false, false, uint64(0)
 	for i, t := range tables {
 		cuts[i] = copyCutOf(t, x.s.copyCuts.footer)
 		if cuts[i].refusal != "" {
@@ -515,6 +518,8 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 				markID = cuts[i].ddlMarkID
 			}
 			byID = true
+		} else {
+			byPos = true
 		}
 		if !any || cuts[i].anchor.AtOrBefore(oldest) {
 			oldest = cuts[i].anchor
@@ -531,9 +536,19 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	if err != nil {
 		return nil, fmt.Errorf("read the capture's state: %w", err)
 	}
-	var changedServer int
-	if err := x.b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bintrail_server_changes WHERE UNIX_TIMESTAMP(detected_at) >= ?`, read.Unix()).Scan(&changedServer); err != nil {
-		return nil, fmt.Errorf("read the source's identity record: %w", err)
+	// The changes of server a tail cannot go on across: every one for a tail
+	// read by position, and for one read by id every one but a move between
+	// nodes of one cluster (#3586). Each asked only when such a tail is here.
+	var changedServer, changedServerByID int
+	if byPos {
+		if changedServer, err = serverChangesSince(ctx, x.b.db, read, false); err != nil {
+			return nil, err
+		}
+	}
+	if byID {
+		if changedServerByID, err = serverChangesSince(ctx, x.b.db, read, true); err != nil {
+			return nil, err
+		}
 	}
 	var ddl []tailDDLRow
 	var complete bool
@@ -559,7 +574,7 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 		case !complete:
 			out[key] = "too many schema changes since the snapshot to check each one"
 			continue
-		case changedServer > 0:
+		case cuts[i].cutEventID == 0 && changedServer > 0, cuts[i].cutEventID > 0 && changedServerByID > 0:
 			out[key] = "the source server's identity changed since the snapshot"
 			continue
 		}
