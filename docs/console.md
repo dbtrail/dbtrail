@@ -918,7 +918,14 @@ msg=status service=pg-port server=shop interval=1m0s queries=124 dbtrail=110 pos
   up, or the server could not be started. The line stays that way through the
   retries, until capture saves progress again, and is written even when the
   run failed before capture published any number (`behind_s` and
-  `since_last_save_s` are then left out). A server stopped on purpose says `state=stopped`. For example:
+  `since_last_save_s` are then left out). A server stopped on purpose says `state=stopped`.
+  A MySQL or MariaDB capture that has received nothing from its source for a
+  minute (two heartbeat periods: the source down, unreachable, or refusing
+  the capture user) says `state=failed` and `retrying=true` too, with how long,
+  since when and why in `reason`, while it reconnects by itself; `errors`
+  counts each such outage once. It is healthy again once it receives from the
+  source and saves progress. In the console the server reads failed and
+  retrying for that time, not stalled. For example:
 
   ```
   level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=2588 since_last_save_s=78 retrying=true reason="... (retrying)"

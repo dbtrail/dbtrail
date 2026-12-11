@@ -181,6 +181,15 @@ type monitorJob struct {
 	// (captureLine, #3537).
 	failReason string
 	failures   uint64
+	// sourceLostSince is when this run's MySQL stream last received anything
+	// from its source, set while it is cut off from it (the OnSourceLost hook,
+	// #3549), zero otherwise; sourceLostReason says why. The run goes on (the
+	// replication client reconnects by itself), so the stored state does not
+	// change: snapshot and captureLine show it as a failure the capture
+	// retries. Cleared by progress, which a stream cut off from its source
+	// does not report, and by every state change.
+	sourceLostSince  time.Time
+	sourceLostReason string
 }
 
 func (j *monitorJob) set(state, lastErr string) {
@@ -193,6 +202,7 @@ func (j *monitorJob) set(state, lastErr string) {
 	j.retrying = false
 	j.errCode = ""
 	j.phase, j.phaseDetail = "", "" // a state change ends whatever startup step was running
+	j.sourceLostSince, j.sourceLostReason = time.Time{}, ""
 	if state == "pending" {
 		j.sourceConnected = false // every run connects again
 	}
@@ -231,6 +241,7 @@ func (j *monitorJob) progress() {
 	j.mu.Lock()
 	j.lastProgress = time.Now().UTC()
 	j.failReason = ""
+	j.sourceLostSince, j.sourceLostReason = time.Time{}, ""
 	if j.state == "pending" {
 		j.state, j.lastErr, j.since = "running", "", j.lastProgress
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
@@ -263,6 +274,7 @@ func (j *monitorJob) store(lastErr, code string, retrying, count bool) {
 	if count {
 		j.failures++
 	}
+	j.sourceLostSince, j.sourceLostReason = time.Time{}, ""
 	j.errCode = code
 	j.phase, j.phaseDetail = "", ""
 	j.mu.Unlock()
@@ -324,6 +336,27 @@ func (j *monitorJob) setPhaseDetail(detail string) {
 	j.mu.Unlock()
 }
 
+// sourceLost records that this run's stream is cut off from its source
+// (streamrun's OnSourceLost, #3549). The first report of an outage counts as
+// one failure (the status line's errors); the next ones, one per checkpoint
+// until the source is back, only update the reason.
+func (j *monitorJob) sourceLost(since time.Time, reason string) {
+	j.mu.Lock()
+	if j.sourceLostSince.IsZero() {
+		j.failures++
+	}
+	j.sourceLostSince, j.sourceLostReason = since.UTC(), reason
+	j.mu.Unlock()
+}
+
+// sourceLostMessage is the error a stream cut off from its source shows:
+// for how long and why. It ends in "(retrying)", as every failure capture
+// retries does. Called with j.mu held.
+func (j *monitorJob) sourceLostMessage(now time.Time) string {
+	return fmt.Sprintf("no data from the MySQL source for %s (since %s): %s. Capture reconnects by itself and resumes from where it stopped when the source is back (retrying)",
+		spanWords(now.Sub(j.sourceLostSince)), j.sourceLostSince.Format(time.RFC3339), j.sourceLostReason)
+}
+
 func (j *monitorJob) markLostPosition(detail string) {
 	j.mu.Lock()
 	j.lostPosition = detail
@@ -340,6 +373,7 @@ func (j *monitorJob) streamHooks() *streamrun.Hooks {
 		OnPhase:           j.setPhase,
 		OnPhaseDetail:     j.setPhaseDetail,
 		OnRunStart:        j.newPass,
+		OnSourceLost:      j.sourceLost,
 	}
 }
 
@@ -372,6 +406,14 @@ func (j *monitorJob) snapshot() console.MonitorStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	st := console.MonitorStatus{State: j.state, LastError: j.lastErr, SourceConnected: j.sourceConnected, Retrying: j.retrying, Phase: j.phase, PhaseDetail: j.phaseDetail, ErrorCode: j.errCode, FlavorWarning: j.flavorWarning}
+	if !j.sourceLostSince.IsZero() && (j.state == "running" || j.state == "pending") {
+		// Cut off from the source (#3549): a failure capture retries, never
+		// "stalled", which says the stream is connected and needs a restart.
+		st.State, st.Retrying, st.ErrorCode = "failed", true, ""
+		st.LastError = j.sourceLostMessage(time.Now())
+		st.Since = j.sourceLostSince.Format(time.RFC3339)
+		return st
+	}
 	if j.state == "running" {
 		if idle := time.Since(j.lastProgress); !j.lastProgress.IsZero() && idle > monitorStalledAfter {
 			st.State = "stalled"

@@ -52,6 +52,26 @@ type StreamParser struct {
 	// the source for (see SetHeartbeatPeriod); zero = unknown, and no
 	// EventCaughtUp is ever emitted.
 	heartbeatPeriod time.Duration
+	// waitingSince is when Run last asked the replication client for an
+	// event that has not arrived yet, in Unix nanoseconds; 0 while Run is
+	// not waiting for one (it is handling an event, or sending one on).
+	// See WaitingSince.
+	waitingSince atomic.Int64
+}
+
+// WaitingSince reports since when Run has been waiting for the next packet
+// from the source, or the zero time when it is not waiting (#3549). A
+// connected source sends at least a heartbeat every heartbeat period, so a
+// wait much longer than that means nothing is arriving: the connection is
+// down and the replication client is reconnecting, or the source stopped
+// answering. Only the wait inside GetEvent counts, never the time Run spends
+// handing events on: an index that is slow to write holds Run on its way
+// out, which says nothing about the source. Safe to call from any goroutine.
+func (sp *StreamParser) WaitingSince() time.Time {
+	if ns := sp.waitingSince.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
 }
 
 // SetHeartbeatPeriod tells Run the heartbeat period the replication client
@@ -777,7 +797,9 @@ func (sp *StreamParser) Run(ctx context.Context, streamer *replication.BinlogStr
 
 	for {
 		asked := time.Now()
+		sp.waitingSince.Store(asked.UnixNano())
 		binlogEv, err := streamer.GetEvent(ctx)
+		sp.waitingSince.Store(0)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil // context cancelled — graceful shutdown
