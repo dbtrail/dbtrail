@@ -239,6 +239,8 @@ func TestClearCheckpoint_RealCheckpointStampsLoss(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`UPDATE stream_state SET pg_slot_from_lsn = NULL WHERE id = 1`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE stream_state SET pg_slot_acked_lsn = NULL WHERE id = 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
 	res, err := clearCheckpoint(context.Background(), db)
@@ -288,6 +290,8 @@ func TestClearCheckpoint_IndexWithoutGapAckedAt(t *testing.T) {
 		WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'pg_capture_from_lsn' in 'field list'"})
 	mock.ExpectExec(`UPDATE stream_state SET pg_slot_from_lsn = NULL WHERE id = 1`).
 		WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'pg_slot_from_lsn' in 'field list'"})
+	mock.ExpectExec(`UPDATE stream_state SET pg_slot_acked_lsn = NULL WHERE id = 1`).
+		WillReturnError(&mysql.MySQLError{Number: 1054, Message: "Unknown column 'pg_slot_acked_lsn' in 'field list'"})
 	mock.ExpectCommit()
 
 	res, err := clearCheckpoint(context.Background(), db)
@@ -324,6 +328,8 @@ func TestClearCheckpoint_IndexWithoutGapLostFrom(t *testing.T) {
 	mock.ExpectExec(`UPDATE stream_state SET pg_capture_from_lsn = NULL WHERE id = 1`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`UPDATE stream_state SET pg_slot_from_lsn = NULL WHERE id = 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE stream_state SET pg_slot_acked_lsn = NULL WHERE id = 1`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -385,6 +391,8 @@ func TestClearCheckpoint_NoCheckpointPreservesPriorLoss(t *testing.T) {
 	mock.ExpectExec(`UPDATE stream_state SET pg_capture_from_lsn = NULL WHERE id = 1`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`UPDATE stream_state SET pg_slot_from_lsn = NULL WHERE id = 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE stream_state SET pg_slot_acked_lsn = NULL WHERE id = 1`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 

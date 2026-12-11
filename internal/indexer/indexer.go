@@ -893,7 +893,7 @@ func EnsureSchema(db *sql.DB) error {
 	// MySQL, or an older PostgreSQL capture. pg_sent_through_at ties it to
 	// the save that wrote it: see its column comment.
 	if err := ensureColumn(db, "stream_state", "pg_sent_through_lsn",
-		`ALTER TABLE stream_state ADD COLUMN pg_sent_through_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'walsender position below which every PostgreSQL commit is indexed (#2746): the newest keepalive position the capture received, saved after every change received before it was indexed; proves coverage on a quiet database; 0 = this run has received none yet; NULL = MySQL, or a capture built before #2746; trusted only while pg_sent_through_at equals last_checkpoint'`,
+		`ALTER TABLE stream_state ADD COLUMN pg_sent_through_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'walsender position below which every PostgreSQL commit is indexed (#2746): the newest keepalive position the capture received, saved after every change received before it was indexed; proves coverage on a quiet database; a resumed capture starts from the saved one; 0 = none received yet; NULL = MySQL, or a capture built before #2746; trusted only while pg_sent_through_at equals last_checkpoint'`,
 	); err != nil {
 		return err
 	}
@@ -934,6 +934,14 @@ func EnsureSchema(db *sql.DB) error {
 	// tell later whether it is the same slot (pgstreamrun.recordAttached).
 	if err := ensureColumn(db, "stream_state", "pg_slot_from_lsn",
 		`ALTER TABLE stream_state ADD COLUMN pg_slot_from_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'where a replication slot this PostgreSQL capture reads from stood when it was first seen (#3468): written by a run with no saved position when it attaches, and with every loss recorded because the slot was replaced; finding it elsewhere later means another slot, and the same place means the one already recorded; removed by bintrail-pg reset; NULL = MySQL, or none written yet'`,
+	); err != nil {
+		return err
+	}
+
+	// pg_slot_acked_lsn (#3599): how far a capture with no saved position
+	// acknowledged its slot (pgstreamrun.recordAttached).
+	if err := ensureColumn(db, "stream_state", "pg_slot_acked_lsn",
+		`ALTER TABLE stream_state ADD COLUMN pg_slot_acked_lsn BIGINT UNSIGNED DEFAULT NULL COMMENT 'how far a PostgreSQL capture that has saved no position yet acknowledged its replication slot (#3599): written before the acknowledgement, while no change of the publication has been captured; a slot found between pg_slot_from_lsn and this is the same slot; removed by bintrail-pg reset; NULL = MySQL, or none written yet'`,
 	); err != nil {
 		return err
 	}

@@ -315,15 +315,16 @@ func clearCheckpoint(ctx context.Context, db *sql.DB) (clearOutcome, error) {
 
 // clearCaughtUp removes what the index holds about the capture this reset
 // ends: the stamp of when it was last caught up (caught_up_at, #2845),
-// where it started reading from (pg_capture_from_lsn, #2843) and where its
-// slot stood then (pg_slot_from_lsn, #3468). All were about
+// where it started reading from (pg_capture_from_lsn, #2843), where its
+// slot stood then (pg_slot_from_lsn, #3468) and how far it was acknowledged
+// before a position was saved (pg_slot_acked_lsn, #3599). All were about
 // the slot this reset drops; the next stream starts from a new one and
 // records its own. In the transaction that clears the cursor. An index
 // without one of the columns (the stream adds them when it starts; reset does
 // not migrate) has nothing of it to remove, so each is its own statement; a
 // failed statement does not end the transaction.
 func clearCaughtUp(ctx context.Context, tx *sql.Tx) error {
-	for _, column := range []string{"caught_up_at", "pg_caught_up_source_at", "pg_capture_from_lsn", "pg_slot_from_lsn"} {
+	for _, column := range []string{"caught_up_at", "pg_caught_up_source_at", "pg_capture_from_lsn", "pg_slot_from_lsn", "pg_slot_acked_lsn"} {
 		_, err := tx.ExecContext(ctx, "UPDATE stream_state SET "+column+" = NULL WHERE id = 1")
 		if err != nil && !isUnknownColumnErr(err) {
 			return err
