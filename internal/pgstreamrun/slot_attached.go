@@ -18,7 +18,17 @@ import (
 // received. It records a loss when the slot is not the one an earlier run of
 // this capture was reading, and writes where the slot starts
 // (stream_state.pg_slot_from_lsn) when there is no saved position or when it
-// records a loss. saved is the saved position, 0 with none.
+// records a loss. saved is the saved position, 0 with none, or the saved sent
+// position when that is further: a checkpoint acknowledges up to it when the
+// publication is quiet (ackPosition, #3599). With no saved position, a slot
+// between where it was first seen and pg_slot_acked_lsn, how far a run
+// acknowledged it before its first save, is the same slot too.
+// (Not one this run made: created.)
+//
+// Known limit: with a saved position there is no created check to lean on, so
+// a slot made by someone else that happens to stand between the saved commit
+// and the saved sent position, which takes the source's positions going back,
+// is taken for the same slot and its loss is not recorded.
 //
 // A slot moves only when a position is acknowledged, and that comes after the
 // save. So with a saved position, a slot that stands past it is another one
@@ -63,13 +73,22 @@ func recordAttached(ctx context.Context, db *sql.DB, owner string, serverID uint
 	defer cancel()
 	var detail string
 	err := withOwner(wctx, db, owner, "attached", "record where the replication slot starts", func(conn *sql.Conn) error {
-		var recorded sql.Null[uint64]
-		err := conn.QueryRowContext(wctx, `SELECT pg_slot_from_lsn FROM stream_state WHERE id = 1`).Scan(&recorded)
+		var recorded, acked sql.Null[uint64]
+		err := conn.QueryRowContext(wctx, `SELECT pg_slot_from_lsn, pg_slot_acked_lsn FROM stream_state WHERE id = 1`).Scan(&recorded, &acked)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("pgstreamrun: read where the replication slot started: %w", err)
 		}
 		switch {
 		case recorded.Valid && recorded.V == from:
+			return nil
+		case !created && saved == 0 && recorded.Valid && acked.Valid && recorded.V < from && from <= acked.V:
+			// The same slot, moved by this capture before it saved a position
+			// (pg_slot_acked_lsn, written before each acknowledgement, #3599).
+			// Nothing of the publication committed in between. Never a slot
+			// this run made: that one is new whatever its position, which
+			// lands in the range when the source's positions went back (a
+			// standby promoted while behind, a restored backup, the index
+			// pointed at another server).
 			return nil
 		case saved != 0:
 			detail = fmt.Sprintf("replication slot %q starts at %s, past %s, the last position saved: it is not the slot this capture was reading, or something else moved it", slot, pglogrepl.LSN(from), pglogrepl.LSN(saved))
