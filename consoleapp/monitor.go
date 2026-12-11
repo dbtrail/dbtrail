@@ -187,7 +187,9 @@ type monitorJob struct {
 	// replication client reconnects by itself), so the stored state does not
 	// change: snapshot and captureLine show it as a failure the capture
 	// retries. Cleared by progress, which a stream cut off from its source
-	// does not report, and by every state change.
+	// does not report, and by every state change through set. A stored
+	// failure (fail) wins over it while it lasts, and its retry goes through
+	// set("pending").
 	sourceLostSince  time.Time
 	sourceLostReason string
 }
@@ -274,7 +276,6 @@ func (j *monitorJob) store(lastErr, code string, retrying, count bool) {
 	if count {
 		j.failures++
 	}
-	j.sourceLostSince, j.sourceLostReason = time.Time{}, ""
 	j.errCode = code
 	j.phase, j.phaseDetail = "", ""
 	j.mu.Unlock()
