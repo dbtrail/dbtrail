@@ -1,0 +1,481 @@
+//go:build unix
+
+package consoleapp
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/dbtrail/dbtrail/internal/console"
+)
+
+// #3606: `export iceberg <server>` finds the server's own index and its
+// snapshots in the daemon's list of servers and starts `bintrail export
+// iceberg` with them, the index's password in the environment only.
+
+const (
+	exportPw3606  = "s3cr3t-Idx-Pw-3606"
+	exportDSN3606 = "bintrail:" + exportPw3606 + "@tcp(127.0.0.1:3316)/bintrail_idx_e69649d24ad1846f"
+)
+
+// exportFixture is the daemon's folder, with its access file and its list of
+// servers, and the snapshot folders the list names.
+type exportFixture struct {
+	dir, access, registry, snaps string
+}
+
+func newExportFixture(t *testing.T) exportFixture {
+	t.Helper()
+	root := t.TempDir()
+	f := exportFixture{dir: filepath.Join(root, "state"), snaps: filepath.Join(root, "state", "snapshots")}
+	f.access = filepath.Join(f.dir, console.LocalAccessFileName)
+	f.registry = filepath.Join(f.dir, serverRegistryFileName)
+	// shop has a snapshot; fresh has a folder with none; nofolder has not
+	// even the folder.
+	for _, d := range []string{"e69649d24ad1846f/2026-12-08T17-29-40Z", "aaaa000000000002", "aaaa000000000006/2026-12-08T17-00-00Z"} {
+		if err := os.MkdirAll(filepath.Join(f.snaps, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(f.access, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.write(t, `version: 1
+rotation:
+  retain: 7d
+servers:
+  - id: e69649d24ad1846f
+    name: shop
+    index_dsn: "`+exportDSN3606+`"
+    baseline_dir: `+filepath.Join(f.snaps, "e69649d24ad1846f")+`
+    source_dsn: "dbtrail:src-pw@tcp(db:3306)/"
+    schemas: shop
+    monitor_desired: true
+  - id: aaaa000000000002
+    name: fresh
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000002"
+    baseline_dir: `+filepath.Join(f.snaps, "aaaa000000000002")+`
+  - id: aaaa000000000003
+    name: nofolder
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000003"
+    baseline_dir: `+filepath.Join(f.snaps, "aaaa000000000003")+`
+  - id: aaaa000000000004
+    name: pg1
+    flavor: postgres
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000004"
+    baseline_dir: `+filepath.Join(f.snaps, "aaaa000000000004")+`
+  - id: aaaa000000000005
+    name: Billing
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000005"
+    baseline_dir: `+filepath.Join(f.snaps, "aaaa000000000005")+`
+    baseline_s3: s3://my-bucket/snapshots/billing
+  - id: aaaa000000000006
+    name: both
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000006"
+    baseline_dir: `+filepath.Join(f.snaps, "aaaa000000000006")+`
+    baseline_s3: s3://my-bucket/snapshots/both
+  - id: aaaa000000000007
+    name: noindex
+    baseline_dir: `+filepath.Join(f.snaps, "e69649d24ad1846f")+`
+  - id: aaaa000000000008
+    name: my shop's
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000008"
+`)
+	return f
+}
+
+func (f exportFixture) write(t *testing.T, text string) {
+	t.Helper()
+	if err := os.WriteFile(f.registry, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f exportFixture) client() *ctlClient {
+	return &ctlClient{accessFile: f.access, base: "http://127.0.0.1:8090"}
+}
+
+// exportRun is what the stand-in for exec was given.
+type exportRun struct {
+	path string
+	argv []string
+	env  []string
+	n    int
+}
+
+// exportTestDeps stands in for the machine: a bintrail program on the PATH
+// (or none), a caller's environment, and an exec that only records.
+func exportTestDeps(run *exportRun, program string, inContainer bool, env ...string) exportDeps {
+	return exportDeps{
+		lookPath: func(name string) (string, error) {
+			if program == "" || name != exportProgram {
+				return "", exec.ErrNotFound
+			}
+			return program, nil
+		},
+		inContainer: func() bool { return inContainer },
+		environ:     func() []string { return env },
+		fromEnvFile: func(k string) bool { return k == "FROM_ENV_FILE" },
+		exec: func(path string, argv, env []string) error {
+			run.path, run.argv, run.env = path, argv, env
+			run.n++
+			return nil
+		},
+	}
+}
+
+// noSecret3606 fails when text holds the index's password or its DSN.
+func noSecret3606(t *testing.T, what, text string) {
+	t.Helper()
+	if strings.Contains(text, exportPw3606) || strings.Contains(text, "src-pw") {
+		t.Errorf("%s holds a password: %q", what, text)
+	}
+}
+
+func TestExportIceberg3606_startsTheProgramWithTheServersOwnData(t *testing.T) {
+	f := newExportFixture(t)
+	shopDir := filepath.Join(f.snaps, "e69649d24ad1846f")
+	for _, tc := range []struct {
+		name, target string
+		extra        []string
+		wantArgv     []string
+		wantDB       string
+	}{
+		{name: "by name", target: "shop",
+			extra:    []string{"--warehouse", "/data/iceberg"},
+			wantArgv: []string{"bintrail", "export", "iceberg", "--baseline-dir", shopDir, "--warehouse", "/data/iceberg"},
+			wantDB:   "bintrail_idx_e69649d24ad1846f"},
+		// Found without regard to capital letters, as every other command.
+		{name: "capital letters", target: "SHOP",
+			wantArgv: []string{"bintrail", "export", "iceberg", "--baseline-dir", shopDir},
+			wantDB:   "bintrail_idx_e69649d24ad1846f"},
+		{name: "by id", target: "e69649d24ad1846f",
+			wantArgv: []string{"bintrail", "export", "iceberg", "--baseline-dir", shopDir},
+			wantDB:   "bintrail_idx_e69649d24ad1846f"},
+		// What follows the server reaches the export as it is, in order,
+		// empty and odd words included.
+		{name: "options as they are", target: "shop",
+			extra: []string{"--catalog", "glue", "--warehouse=s3://b/iceberg", "--tables", "shop.orders,shop.customers", "--every", "15m", "--format", "json", "--help", "", "a b", "--", "-x"},
+			wantArgv: []string{"bintrail", "export", "iceberg", "--baseline-dir", shopDir,
+				"--catalog", "glue", "--warehouse=s3://b/iceberg", "--tables", "shop.orders,shop.customers", "--every", "15m", "--format", "json", "--help", "", "a b", "--", "-x"},
+			wantDB: "bintrail_idx_e69649d24ad1846f"},
+		// No snapshot folder on this machine, and an S3 location saved.
+		{name: "snapshots in S3", target: "billing",
+			wantArgv: []string{"bintrail", "export", "iceberg", "--baseline-s3", "s3://my-bucket/snapshots/billing"},
+			wantDB:   "bintrail_idx_aaaa000000000005"},
+		// Both: the folder of this machine, which holds a snapshot.
+		{name: "local before S3", target: "both",
+			wantArgv: []string{"bintrail", "export", "iceberg", "--baseline-dir", filepath.Join(f.snaps, "aaaa000000000006")},
+			wantDB:   "bintrail_idx_aaaa000000000006"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var run exportRun
+			deps := exportTestDeps(&run, "/usr/bin/bintrail", false,
+				"HOME=/root", "PATH=/tmp/evil", "AWS_REGION=us-west-2", "BINTRAIL_ICEBERG_CATALOG_TOKEN=tok",
+				"BINTRAIL_INDEX_DSN=other:pw@tcp(elsewhere:3306)/bintrail_index", "FROM_ENV_FILE=1", "novalue")
+			if err := runExportIceberg(f.client(), tc.target, tc.extra, deps); err != nil {
+				t.Fatal(err)
+			}
+			if run.n != 1 || run.path != "/usr/bin/bintrail" {
+				t.Fatalf("ran %d time(s), %q", run.n, run.path)
+			}
+			if !slices.Equal(run.argv, tc.wantArgv) {
+				t.Errorf("argv:\n got %q\nwant %q", run.argv, tc.wantArgv)
+			}
+			// The password is in the environment, once, and nowhere on the
+			// command line.
+			noSecret3606(t, "the command line", strings.Join(run.argv, "\x00"))
+			var dsns []string
+			for _, kv := range run.env {
+				if v, ok := strings.CutPrefix(kv, "BINTRAIL_INDEX_DSN="); ok {
+					dsns = append(dsns, v)
+				}
+			}
+			if len(dsns) != 1 || !strings.HasSuffix(dsns[0], "/"+tc.wantDB) || !strings.Contains(dsns[0], exportPw3606) {
+				t.Errorf("BINTRAIL_INDEX_DSN in the environment: %d value(s), want the one of %s", len(dsns), tc.wantDB)
+			}
+			// The caller's own environment, minus the PATH and what an env
+			// file added.
+			for _, want := range []string{"PATH=" + clientPATH, "HOME=/root", "AWS_REGION=us-west-2", "BINTRAIL_ICEBERG_CATALOG_TOKEN=tok"} {
+				if !slices.Contains(run.env, want) {
+					t.Errorf("no %q in the environment %q", want, run.env)
+				}
+			}
+			for _, kv := range run.env {
+				if kv == "PATH=/tmp/evil" || strings.HasPrefix(kv, "FROM_ENV_FILE=") || kv == "novalue" || strings.Contains(kv, "elsewhere") {
+					t.Errorf("%q reached the export", kv)
+				}
+			}
+		})
+	}
+}
+
+// Every refusal says what to do, starts nothing, and prints no password.
+func TestExportIceberg3606_refusals(t *testing.T) {
+	f := newExportFixture(t)
+	for _, tc := range []struct {
+		name, target string
+		extra        []string
+		client       *ctlClient
+		want         []string
+	}{
+		{name: "no such server", target: "nope",
+			want: []string{`there is no server "nope". The list has: shop, fresh, nofolder, pg1, Billing, both, noindex, my shop's`}},
+		// A name is not trimmed: with a space it is another name.
+		{name: "a space before the name", target: " shop", want: []string{`there is no server " shop"`}},
+		{name: "an empty name", target: "", want: []string{`there is no server ""`}},
+		{name: "PostgreSQL", target: "pg1",
+			want: []string{`"pg1" is a PostgreSQL server, and the Iceberg export does not read PostgreSQL servers`}},
+		{name: "a folder with no snapshot", target: "fresh",
+			want: []string{`"fresh" has no snapshot yet, and the export starts from one. Take it:  bintrail-console snapshot run fresh`}},
+		{name: "no snapshot folder", target: "nofolder",
+			want: []string{`"nofolder" has no snapshot yet`, "bintrail-console snapshot run nofolder"}},
+		// The command it hands back can be pasted.
+		{name: "a name a shell would split", target: "my shop's",
+			want: []string{`bintrail-console snapshot run 'my shop'\''s'`}},
+		{name: "no index", target: "noindex", want: []string{f.registry + ` names no index for "noindex"`}},
+		{name: "--index-dsn", target: "shop", extra: []string{"--warehouse", "/w", "--index-dsn", "x:y@tcp(h)/d"},
+			want: []string{"--index-dsn is not given here", "run bintrail export iceberg"}},
+		{name: "--index-dsn=", target: "shop", extra: []string{"--index-dsn=x:y@tcp(h)/d"}, want: []string{"--index-dsn is not given here"}},
+		{name: "--baseline-dir", target: "shop", extra: []string{"--baseline-dir", "/elsewhere"}, want: []string{"--baseline-dir is not given here"}},
+		{name: "--baseline-s3", target: "shop", extra: []string{"--baseline-s3=s3://b/x"}, want: []string{"--baseline-s3 is not given here"}},
+		{name: "let in by a token", target: "shop", client: &ctlClient{base: "http://127.0.0.1:8090"},
+			want: []string{"was not let in by that file (BINTRAIL_CONSOLE_TOKEN)"}},
+		{name: "another machine", target: "shop", client: &ctlClient{base: "https://dbtrail.example.com"},
+			want: []string{"https://dbtrail.example.com is another one. Run it there"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var run exportRun
+			c := tc.client
+			if c == nil {
+				c = f.client()
+			}
+			err := runExportIceberg(c, tc.target, tc.extra, exportTestDeps(&run, "/usr/bin/bintrail", false, "HOME=/root"))
+			if err == nil {
+				t.Fatalf("no error; ran %q", run.argv)
+			}
+			if run.n != 0 {
+				t.Errorf("the program was started: %q", run.argv)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q\n does not say %q", err, w)
+				}
+			}
+			noSecret3606(t, "the error", err.Error())
+			if strings.Contains(err.Error(), "x:y@") {
+				t.Errorf("the error repeats the DSN it was given: %q", err)
+			}
+		})
+	}
+	// A PostgreSQL user is never told about another database.
+	err := runExportIceberg(f.client(), "pg1", nil, exportTestDeps(&exportRun{}, "/usr/bin/bintrail", false))
+	if err == nil || strings.Contains(strings.ToLower(err.Error()), "mysql") || strings.Contains(strings.ToLower(err.Error()), "mariadb") {
+		t.Errorf("PostgreSQL refusal: %v", err)
+	}
+}
+
+// The list of servers is read only as the file the daemon wrote, and what
+// is wrong with it is said without quoting it.
+func TestExportIceberg3606_theListOfServers(t *testing.T) {
+	run := func(f exportFixture) error {
+		var r exportRun
+		err := runExportIceberg(f.client(), "shop", nil, exportTestDeps(&r, "/usr/bin/bintrail", false))
+		if err == nil {
+			t.Fatalf("no error; ran %q", r.argv)
+		}
+		if r.n != 0 {
+			t.Errorf("the program was started: %q", r.argv)
+		}
+		noSecret3606(t, "the error", err.Error())
+		return err
+	}
+	wantErr := func(err error, want string) {
+		t.Helper()
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q\n does not say %q", err, want)
+		}
+	}
+
+	t.Run("missing", func(t *testing.T) {
+		f := newExportFixture(t)
+		os.Remove(f.registry)
+		wantErr(run(f), "there is no list of servers at "+f.registry+". Add a server first:  bintrail-console server add --help")
+	})
+	t.Run("empty", func(t *testing.T) {
+		f := newExportFixture(t)
+		f.write(t, "")
+		wantErr(run(f), `there is no server "shop": the list is empty`)
+	})
+	t.Run("not YAML", func(t *testing.T) {
+		f := newExportFixture(t)
+		f.write(t, "servers:\n  - id: a\n    index_dsn: \"bintrail:"+exportPw3606+"@tcp(h)/d\n   bad indent: [\n")
+		err := run(f)
+		wantErr(err, f.registry+" could not be read as DBTrail's list of servers")
+		if strings.Contains(err.Error(), "yaml") || strings.Contains(err.Error(), "line ") {
+			t.Errorf("the error carries the parser's words: %q", err)
+		}
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads every file")
+		}
+		f := newExportFixture(t)
+		if err := os.Chmod(f.registry, 0); err != nil {
+			t.Fatal(err)
+		}
+		wantErr(run(f), "this account may not read "+f.registry+", the list of servers DBTrail keeps. Run the command with sudo")
+	})
+	t.Run("a link", func(t *testing.T) {
+		f := newExportFixture(t)
+		real := filepath.Join(t.TempDir(), "real.yaml")
+		if err := os.Rename(f.registry, real); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, f.registry); err != nil {
+			t.Fatal(err)
+		}
+		wantErr(run(f), "it must be a regular file, not a link")
+	})
+	t.Run("writable by others", func(t *testing.T) {
+		f := newExportFixture(t)
+		if err := os.Chmod(f.registry, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		wantErr(run(f), f.registry+" is not a file DBTrail wrote")
+	})
+	t.Run("a folder", func(t *testing.T) {
+		f := newExportFixture(t)
+		os.Remove(f.registry)
+		if err := os.Mkdir(f.registry, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wantErr(run(f), f.registry+" is not a file DBTrail wrote")
+	})
+	t.Run("too large", func(t *testing.T) {
+		f := newExportFixture(t)
+		f.write(t, "servers: []\n#"+strings.Repeat("x", maxServerRegistrySize))
+		wantErr(run(f), f.registry+" is larger than DBTrail writes it")
+	})
+	t.Run("a snapshot folder that cannot be listed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root lists every folder")
+		}
+		f := newExportFixture(t)
+		dir := filepath.Join(f.snaps, "e69649d24ad1846f")
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0o700) })
+		wantErr(run(f), `the snapshots of "shop", in `+dir+`, could not be listed: permission denied`)
+	})
+}
+
+// With no bintrail program: which package brings it, or, in DBTrail's
+// container, the stack's own service and what to set for this server.
+func TestExportIceberg3606_noProgram(t *testing.T) {
+	f := newExportFixture(t)
+	var run exportRun
+	err := runExportIceberg(f.client(), "shop", []string{"--warehouse", "/w"}, exportTestDeps(&run, "", false))
+	if err == nil || run.n != 0 {
+		t.Fatalf("err %v, ran %d", err, run.n)
+	}
+	t.Logf("no program:\n%s", err)
+	for _, want := range []string{
+		"export iceberg runs the bintrail program, and there is none on this machine",
+		"install-server.sh installs it: run it again, or install the bintrail package of the release bintrail-console came from",
+		"https://github.com/dbtrail/dbtrail/releases",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q\n does not say %q", err, want)
+		}
+	}
+	noSecret3606(t, "the error", err.Error())
+
+	err = runExportIceberg(f.client(), "shop", []string{"--warehouse", "/w"}, exportTestDeps(&run, "", true))
+	if err == nil || run.n != 0 {
+		t.Fatalf("in a container: err %v, ran %d", err, run.n)
+	}
+	t.Logf("in DBTrail's container:\n%s", err)
+	for _, want := range []string{
+		"ran inside DBTrail's container, which has no export program",
+		"\n  docker compose --profile iceberg-export run --rm iceberg-export\n",
+		"\n  BASELINE_DIR=" + filepath.Join(f.snaps, "e69649d24ad1846f") + "\n",
+		"\n  INDEX_DSN=<the DSN of the history store, ending in /bintrail_idx_e69649d24ad1846f>\n",
+		exportDocs,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q\n does not say %q", err, want)
+		}
+	}
+	noSecret3606(t, "the error", err.Error())
+	if strings.Contains(err.Error(), "install-server.sh") {
+		t.Errorf("a container is told to install a package: %q", err)
+	}
+
+	err = runExportIceberg(f.client(), "billing", nil, exportTestDeps(&run, "", true))
+	if err == nil || !strings.Contains(err.Error(), "\n  BASELINE_S3=s3://my-bucket/snapshots/billing\n") {
+		t.Errorf("in a container, snapshots in S3: %v", err)
+	}
+
+	// A program that is there and does not start is said as that.
+	deps := exportTestDeps(&run, "/usr/bin/bintrail", false)
+	deps.exec = func(string, []string, []string) error { return errors.New("exec format error") }
+	err = runExportIceberg(f.client(), "shop", nil, deps)
+	if err == nil || err.Error() != "could not run /usr/bin/bintrail: exec format error" {
+		t.Errorf("a program that does not start: %v", err)
+	}
+}
+
+// exportCmdErr runs the real command tree with args and returns its error.
+func exportCmdErr(t *testing.T, args ...string) error {
+	t.Helper()
+	t.Setenv("DO_NOT_TRACK", "1")
+	rootCmd.SetArgs(args)
+	t.Cleanup(func() { rootCmd.SetArgs(nil) })
+	return rootCmd.Execute()
+}
+
+// The command line: the server first, and the name people type in what the
+// command hands back.
+func TestExportIceberg3606_commandLine(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"export", "iceberg"}, "name the server first, then the export's options: bintrail-console export iceberg <server> --warehouse <where the tables go>"},
+		{[]string{"export", "iceberg", "--warehouse", "/data/iceberg", "shop"}, "unknown flag: --warehouse. name the server first, then the export's options"},
+	} {
+		err := exportCmdErr(t, tc.args...)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: error %v, want %q", tc.args, err, tc.want)
+		}
+	}
+	// Started as dbtrail, the commands it names are dbtrail's.
+	for _, text := range []string{errExportServerFirst.Error(), "Take it:  bintrail-console snapshot run shop"} {
+		if !progVerbs.MatchString(text) {
+			t.Errorf("%q would keep the name bintrail-console when the program is started as dbtrail", text)
+		}
+	}
+	help := mainHelp(t, "export", "iceberg", "--help")
+	t.Logf("export iceberg --help:\n%s", help)
+	for _, want := range []string{
+		"bintrail-console export iceberg shop --warehouse /data/iceberg",
+		"bintrail-console export iceberg shop --catalog glue --warehouse s3://my-bucket/iceberg",
+		"docker compose --profile iceberg-export run --rm iceberg-export",
+		"never on a command line",
+		"--access-file",
+	} {
+		if !strings.Contains(help, want) {
+			t.Errorf("the help does not say %q:\n%s", want, help)
+		}
+	}
+	if top := mainHelp(t, "--help"); !strings.Contains(top, "\n  export ") {
+		t.Errorf("--help does not list export:\n%s", top)
+	}
+}
