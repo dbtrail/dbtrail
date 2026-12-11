@@ -126,7 +126,12 @@ func TestCaptureStatusLogger_mainSource_3549(t *testing.T) {
 	if got := ids(); len(got) != 1 {
 		t.Fatalf("ids before the main stream has a label: %v", got)
 	}
-	if got := state(""); got != (captureLineState{}) {
+	// A main source with something to say and no label yet answers for no
+	// id, the empty one included (a metric with an empty source label).
+	early := &mainSourceLine{}
+	early.failed("index write deadline exceeded (retrying)", true)
+	earlyState, _ := captureLineWithMain(m.captureLine, m.captureLineIDs, early)
+	if got := earlyState(""); got != (captureLineState{}) {
 		t.Fatalf("an empty id matched the label-less main source: %+v", got)
 	}
 
