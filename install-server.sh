@@ -422,37 +422,49 @@ main() {
   # Two packages of the same release: bintrail-console, the services and the
   # dbtrail command; and, for MySQL and MariaDB servers, bintrail, the program
   # `dbtrail export iceberg` runs (the export does not read a PostgreSQL
-  # server, so an installation for PostgreSQL does not download it).
+  # server, so an installation for PostgreSQL does not download it). Both are
+  # downloaded and checked before either is installed.
   step "Installing DBTrail $VERSION"
   fetch "$RELEASES/$REF/checksums.txt" "$WORK/checksums.txt" || die "could not download $RELEASES/$REF/checksums.txt (is $REF a release?)"
   names="bintrail-console"
-  [ "$FOR" = postgres ] || names="bintrail bintrail-console"
-  set --
+  [ "$FOR" = postgres ] || names="bintrail-console bintrail"
   for name in $names; do
     pkg="${name}_${VERSION}_linux_${ARCH}.${PKG}"
     fetch "$RELEASES/$REF/$pkg" "$WORK/$pkg" || die "could not download $RELEASES/$REF/$pkg"
     want=$(awk -v f="$pkg" '$2 == f { print $1 }' "$WORK/checksums.txt")
     [ -n "$want" ] || die "the release's checksums.txt does not list $pkg, so it is not installed."
     [ "$(sha_of "$WORK/$pkg")" = "$want" ] || die "$pkg does not match the release's checksums.txt, so it is not installed."
-    # rpm installs again a package that is already there; apt does not.
-    if [ "$PKG" = rpm ] && [ "$(rpm -q --qf '%{VERSION}' "$name" 2>/dev/null)" = "$VERSION" ]; then
-      continue
-    fi
-    set -- "$@" "$WORK/$pkg"
   done
-  if [ $# -gt 0 ] && [ "$PKG" = deb ]; then
-    logged apt-get install -y -q "$@" || die "installing DBTrail's packages failed."
-  elif [ $# -gt 0 ]; then
-    # rpm, not dnf: the packages need only ca-certificates, so nothing has to
-    # be resolved, and no other package is brought in or upgraded with them.
-    logged rpm -U --oldpackage --replacepkgs "$@" || die "installing DBTrail's packages failed."
+  pkg="bintrail-console_${VERSION}_linux_${ARCH}.${PKG}"
+  if [ "$PKG" = deb ]; then
+    logged apt-get install -y -q "$WORK/$pkg" || die "installing $pkg failed."
+  elif [ "$(rpm -q --qf '%{VERSION}' bintrail-console 2>/dev/null)" != "$VERSION" ]; then
+    # rpm, not dnf: the package needs only ca-certificates, so nothing has to
+    # be resolved, and no other package is brought in or upgraded with it.
+    logged rpm -U --oldpackage --replacepkgs "$WORK/$pkg" || die "installing $pkg failed."
   fi
   [ -f "$ENVF" ] || die "the package did not leave its settings file at $ENVF."
-  if [ "$FOR" = postgres ]; then
-    note "bintrail-console $VERSION, checked against the release's checksums.txt"
-  else
-    note "bintrail-console and bintrail (the Iceberg export) $VERSION, checked against the release's checksums.txt"
+  # The export program, in a call of its own and after the services: a
+  # bintrail package newer than this release (installed by hand) is left as it
+  # is, never moved back, and that must not stop DBTrail itself from being
+  # installed. `dbtrail export iceberg` runs only a bintrail of its own
+  # version, and says so when the two differ.
+  EXPORT_NOTE=""
+  if [ "$FOR" != postgres ]; then
+    pkg="bintrail_${VERSION}_linux_${ARCH}.${PKG}"
+    rc=0
+    if [ "$PKG" = deb ]; then
+      logged apt-get install -y -q "$WORK/$pkg" || rc=$?
+    elif [ "$(rpm -q --qf '%{VERSION}' bintrail 2>/dev/null)" != "$VERSION" ]; then
+      logged rpm -U --replacepkgs "$WORK/$pkg" || rc=$?
+    fi
+    if [ "$rc" = 0 ]; then
+      EXPORT_NOTE=" and bintrail (the Iceberg export)"
+    else
+      warn "the bintrail package $VERSION, the program dbtrail export iceberg runs, was not installed (why: $LOG). If a newer bintrail is already on this machine, it is left as it is. DBTrail itself is installed; the export says what to do when it is run."
+    fi
   fi
+  note "bintrail-console${EXPORT_NOTE} $VERSION, checked against the release's checksums.txt"
 
   # ── 5. the history store ──────────────────────────────────────────────
   DSN_CHANGED=""

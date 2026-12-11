@@ -25,15 +25,15 @@ func TestServerInstaller_bringsTheExportProgram3606(t *testing.T) {
 				t.Errorf("no %q in:\n%s", want, r.calls)
 			}
 		}
-		// One apt-get call installs the two files, each by its path.
-		var line string
+		// Each in a call of its own, the services first.
+		var lines []string
 		for _, l := range strings.Split(r.calls, "\n") {
 			if strings.HasPrefix(l, "apt-get install -y -q "+root+"/var/tmp/") {
-				line = l
+				lines = append(lines, l[strings.LastIndex(l, "/")+1:])
 			}
 		}
-		if !strings.Contains(line, "/bintrail_0.130.0_linux_amd64.deb ") || !strings.HasSuffix(line, "/bintrail-console_0.130.0_linux_amd64.deb") {
-			t.Errorf("apt-get did not install the two packages in one call: %q\n%s", line, r.calls)
+		if len(lines) != 2 || lines[0] != "bintrail-console_0.130.0_linux_amd64.deb" || lines[1] != "bintrail_0.130.0_linux_amd64.deb" {
+			t.Errorf("apt-get did not install bintrail-console, then bintrail: %q\n%s", lines, r.calls)
 		}
 		if !strings.Contains(r.out, "bintrail-console and bintrail (the Iceberg export) 0.130.0, checked against the release's checksums.txt") {
 			t.Errorf("the step does not say what it installed:\n%s", r.out)
@@ -43,19 +43,49 @@ func TestServerInstaller_bringsTheExportProgram3606(t *testing.T) {
 	t.Run("rpm", func(t *testing.T) {
 		root := newAL2023Root(t)
 		r := mustInstall(t, root, alEnv(t, "x86_64")...)
-		var line string
+		var lines []string
 		for _, l := range strings.Split(r.calls, "\n") {
-			if strings.HasPrefix(l, "rpm -U --oldpackage --replacepkgs ") && strings.Contains(l, "bintrail") {
-				line = l
+			if strings.HasPrefix(l, "rpm -U ") && strings.Contains(l, "bintrail") {
+				lines = append(lines, l)
 			}
 		}
-		if !strings.Contains(line, "/bintrail_0.130.0_linux_amd64.rpm ") || !strings.HasSuffix(line, "/bintrail-console_0.130.0_linux_amd64.rpm") {
-			t.Errorf("rpm did not install the two packages in one call: %q\n%s", line, r.calls)
+		if len(lines) != 2 || !strings.HasSuffix(lines[0], "/bintrail-console_0.130.0_linux_amd64.rpm") || !strings.HasSuffix(lines[1], "/bintrail_0.130.0_linux_amd64.rpm") {
+			t.Errorf("rpm did not install bintrail-console, then bintrail: %q\n%s", lines, r.calls)
+		}
+		// The export program is never moved back to an older version.
+		if len(lines) == 2 && strings.Contains(lines[1], "--oldpackage") {
+			t.Errorf("rpm may move the bintrail package back: %s", lines[1])
 		}
 		// A re-run of the same release installs neither again.
 		again := mustInstall(t, root, alEnv(t, "x86_64")...)
 		if strings.Contains(again.calls, "rpm -U") {
 			t.Errorf("a re-run installed a package again:\n%s", again.calls)
+		}
+	})
+
+	// A bintrail newer than the release, installed by hand: apt and rpm
+	// refuse to move it back. DBTrail itself is installed all the same, and
+	// the installer says what was left out.
+	t.Run("a newer bintrail already here", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			run  func() serverRun
+		}{
+			{"apt", func() serverRun { return mustInstall(t, newServerRoot(t), "STUB_BINTRAIL_NEWER=1") }},
+			{"rpm", func() serverRun {
+				return mustInstall(t, newAL2023Root(t), alEnv(t, "x86_64", "STUB_BINTRAIL_NEWER=1")...)
+			}},
+		} {
+			r := c.run()
+			if !strings.Contains(r.out, "the bintrail package 0.130.0, the program dbtrail export iceberg runs, was not installed") {
+				t.Errorf("%s: the installer does not say the export program was left out:\n%s", c.name, r.out)
+			}
+			if strings.Contains(r.out, "and bintrail (the Iceberg export)") {
+				t.Errorf("%s: the step says it installed the export program:\n%s", c.name, r.out)
+			}
+			if !strings.Contains(r.out, "bintrail-console 0.130.0, checked against the release's checksums.txt") {
+				t.Errorf("%s: the step does not say what it installed:\n%s", c.name, r.out)
+			}
 		}
 	})
 

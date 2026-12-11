@@ -40,6 +40,9 @@ echo "needrestart=${NEEDRESTART_SUSPEND:-unset} for apt-get $1" >> "$STUB_LOG"
 [ -n "$STUB_MOVE_MYCNF" ] && [ "$1" = install ] && [ -L "$DBTRAIL_ROOT/etc/mysql/my.cnf" ] && ln -sfn "$DBTRAIL_ROOT/etc/mysql/mariadb.cnf" "$DBTRAIL_ROOT/etc/mysql/my.cnf"
 for a in "$@"; do
 case "$a" in
+  */bintrail_*.deb)
+    # apt does not move a package back to an older version under -y.
+    [ -z "$STUB_BINTRAIL_NEWER" ] || { echo "E: Packages were downgraded and -y was used without --allow-downgrades."; exit 100; } ;;
   *bintrail-console_*.deb)
     # What the package's postinstall does with its settings file.
     if [ ! -e "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env" ]; then
@@ -90,6 +93,8 @@ case "$1" in
             install -m 0600 "$ENV_TEMPLATE" "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env"
           fi ;;
         bintrail_*.rpm)
+          # rpm does not either, without --oldpackage.
+          [ -z "$STUB_BINTRAIL_NEWER" ] || { echo "package bintrail-9.9.9 (which is newer than this one) is already installed"; exit 1; }
           v=${a##*/bintrail_}; printf '%s' "${v%%_linux*}" > "$db/bintrail" ;;
         mydumper-*.rpm)
           : > "$db/mydumper"

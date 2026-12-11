@@ -1,20 +1,25 @@
 package consoleapp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	drivermysql "github.com/go-sql-driver/mysql"
 	"github.com/spf13/cobra"
 	yaml "go.yaml.in/yaml/v2"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/cli"
 	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/snapshotdir"
 )
 
 // `export iceberg <server>` (#3606): the Iceberg export of one server, by
@@ -37,8 +42,17 @@ import (
 // and the signals sent to it (a --every loop stops on SIGTERM) are the
 // export's own, with nothing in between.
 
-// exportProgram is the program that exports, from the bintrail package.
-const exportProgram = "bintrail"
+// exportProgram is the program that exports, and exportProgramPath where
+// the bintrail package puts it. Only that file is run, never a bintrail
+// found on a PATH: a copy installed by hand in /usr/local/bin can be older
+// than this command and would not know what it is told (exportProgramVersion).
+const (
+	exportProgram     = "bintrail"
+	exportProgramPath = "/usr/bin/bintrail"
+)
+
+// exportVersionTimeout bounds the program's answer to --version.
+const exportVersionTimeout = 15 * time.Second
 
 // serverRegistryFileName is the list of servers, beside the file the daemon
 // writes for commands on its machine.
@@ -170,19 +184,27 @@ func exportTarget(servers []exportServer, target, registry string) (exportServer
 }
 
 // exportSnapshotSource is the option that tells the export where s keeps its
-// snapshots: its folder on this machine when it holds one, else its S3
-// location. A folder that is not there, or holds no folder of a snapshot, is
-// a server whose first copy was not taken.
+// snapshots: its folder on this machine when it holds a complete one, else
+// its S3 location. The rule for complete is the one the export itself and
+// the daemon apply (baseline.SnapshotComplete over the folders named as a
+// snapshot's time): a folder being written, or one whose read failed, is not
+// a snapshot to export, and the export would answer it with the commands of
+// another program.
 func exportSnapshotSource(s exportServer) ([]string, error) {
 	dir, s3 := strings.TrimSpace(s.BaselineDir), strings.TrimSpace(s.BaselineS3)
+	unfinished := false
 	if dir != "" {
 		entries, err := os.ReadDir(dir)
 		switch {
 		case err == nil:
 			for _, e := range entries {
-				if e.IsDir() {
+				if _, ok := snapshotdir.ParseTime(e.Name()); !ok || !e.IsDir() {
+					continue
+				}
+				if baseline.SnapshotComplete(filepath.Join(dir, e.Name())) {
 					return []string{exportDirFlag, dir}, nil
 				}
+				unfinished = true
 			}
 		case errors.Is(err, fs.ErrNotExist):
 		case s3 == "":
@@ -196,7 +218,11 @@ func exportSnapshotSource(s exportServer) ([]string, error) {
 	if s3 != "" {
 		return []string{exportS3Flag, s3}, nil
 	}
-	return nil, fmt.Errorf("%q has no snapshot yet, and the export starts from one. Take it:  bintrail-console snapshot run %s", s.Name, shellWord(s.Name))
+	name := shellWord(s.Name)
+	if unfinished {
+		return nil, fmt.Errorf("%q has no complete snapshot yet, and the export starts from one: its first copy is still being read, or did not finish. See which:  bintrail-console snapshot status %s\nTake it again:  bintrail-console snapshot run %s", s.Name, name, name)
+	}
+	return nil, fmt.Errorf("%q has no snapshot yet, and the export starts from one. Take it:  bintrail-console snapshot run %s", s.Name, name)
 }
 
 // exportOwnFlag returns the first of extra that is one of exportOwnFlags,
@@ -240,8 +266,14 @@ func exportEnv(env []string, fromEnvFile func(string) bool, dsn string) []string
 // exportDeps is what export iceberg reaches outside its own files, so tests
 // can stand in for it.
 type exportDeps struct {
-	// lookPath finds a program on clientPATH.
-	lookPath func(string) (string, error)
+	// program is exportProgramPath.
+	program string
+	// stat is os.Stat.
+	stat func(string) (fs.FileInfo, error)
+	// version asks the program at a path for its version (exportProgramVersion).
+	version func(path string) (string, error)
+	// ownVersion is the version of this command.
+	ownVersion string
 	// inContainer: DBTrail's image, which has no export program.
 	inContainer func() bool
 	environ     func() []string
@@ -254,7 +286,10 @@ type exportDeps struct {
 
 func defaultExportDeps() exportDeps {
 	return exportDeps{
-		lookPath:    lookClientPath,
+		program:     exportProgramPath,
+		stat:        os.Stat,
+		version:     exportProgramVersion,
+		ownVersion:  appVersion,
 		inContainer: inContainer,
 		environ:     os.Environ,
 		fromEnvFile: cli.FromEnvFile,
@@ -262,10 +297,55 @@ func defaultExportDeps() exportDeps {
 	}
 }
 
+// exportProgramVersion asks the program at path for its version: the third
+// word of "bintrail version 0.170.0 (commit ..., built ...)". The program is
+// not trusted yet when this runs, so it gets none of the caller's
+// environment (no index, no secret), is told not to read the env file of its
+// working folder, and is started in / in case it is too old to be told.
+func exportProgramVersion(path string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), exportVersionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd.Dir = "/"
+	cmd.Env = []string{"PATH=" + clientPATH, cli.NoWorkdirEnvFileEnv + "=1", "DO_NOT_TRACK=1"}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	line, _, _ := strings.Cut(string(out), "\n")
+	f := strings.Fields(line)
+	if len(f) < 3 || f[0] != exportProgram || f[1] != "version" {
+		return "", errors.New("its answer to --version is not a version")
+	}
+	return f[2], nil
+}
+
+// exportProgramCheck refuses a program that is not the one of this
+// command's own release. The two are installed together, and an older one
+// would not do what this command relies on: it reads .bintrail.env of the
+// working folder whatever it is told (cli.NoWorkdirEnvFileEnv), so whoever
+// can write to the folder the command is run in would choose where the
+// tables go. Nothing of the server's is given to the program before this.
+func exportProgramCheck(deps exportDeps) error {
+	const fix = "The two are installed together: run install-server.sh again, or install the bintrail and bintrail-console packages of one release (https://github.com/dbtrail/dbtrail/releases)"
+	got, err := deps.version(deps.program)
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			err = errors.New("it exited with an error")
+		}
+		return fmt.Errorf("export iceberg could not tell the version of %s (%v), so it was not started. %s", deps.program, err, fix)
+	}
+	if got != deps.ownVersion {
+		return fmt.Errorf("%s is version %s and this command is version %s, so it was not started: the export program must be the one of the same release. %s", deps.program, got, deps.ownVersion, fix)
+	}
+	return nil
+}
+
 // exportProgramMissing is why there is no program to run, and what to do.
 func exportProgramMissing(s exportServer, src []string, inContainer bool) error {
 	if !inContainer {
-		return fmt.Errorf("export iceberg runs the %[1]s program, and there is none on this machine (looked in %[2]s). install-server.sh installs it: run it again, or install the %[1]s package of the release bintrail-console came from (https://github.com/dbtrail/dbtrail/releases)", exportProgram, clientPATH)
+		return fmt.Errorf("export iceberg runs %[2]s, the program of the %[1]s package, and it is not on this machine. install-server.sh installs it: run it again, or install the %[1]s package of the release bintrail-console came from (https://github.com/dbtrail/dbtrail/releases)", exportProgram, exportProgramPath)
 	}
 	// The stack's own service reads these from its .env file. The index is
 	// named without its password.
@@ -312,9 +392,12 @@ func runExportIceberg(c *ctlClient, target string, extra []string, deps exportDe
 	if err != nil {
 		return err
 	}
-	path, err := deps.lookPath(exportProgram)
-	if err != nil {
+	path := deps.program
+	if st, err := deps.stat(path); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
 		return exportProgramMissing(s, src, deps.inContainer())
+	}
+	if err := exportProgramCheck(deps); err != nil {
+		return err
 	}
 	argv := append([]string{exportProgram, "export", "iceberg"}, src...)
 	argv = append(argv, extra...)
@@ -362,8 +445,9 @@ tables written to a folder of this machine belong to the account that ran it.
 The command takes the server's index and its snapshots from the list of
 servers DBTrail keeps, and starts the bintrail program with them. The index's
 password reaches that program in its environment, never on a command line.
-install-server.sh installs the program. It is a process of its own, apart
-from the service that records changes.
+install-server.sh installs the program, /usr/bin/bintrail, and only that one
+is run, when it is the same version as this command. It is a process of its
+own, apart from the service that records changes.
 
 With Docker Compose the export is a service of the stack instead:
 

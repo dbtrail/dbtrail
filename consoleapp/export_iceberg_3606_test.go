@@ -4,13 +4,16 @@ package consoleapp
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/cli"
 	"github.com/dbtrail/dbtrail/internal/console"
 )
 
@@ -35,10 +38,18 @@ func newExportFixture(t *testing.T) exportFixture {
 	f := exportFixture{dir: filepath.Join(root, "state"), snaps: filepath.Join(root, "state", "snapshots")}
 	f.access = filepath.Join(f.dir, console.LocalAccessFileName)
 	f.registry = filepath.Join(f.dir, serverRegistryFileName)
-	// shop has a snapshot; fresh has a folder with none; nofolder has not
-	// even the folder.
-	for _, d := range []string{"e69649d24ad1846f/2026-12-08T17-29-40Z", "aaaa000000000002", "aaaa000000000006/2026-12-08T17-00-00Z"} {
+	// shop has a snapshot marked complete; both has one from before the
+	// marks, which counts as complete; fresh has a folder with none;
+	// nofolder has not even the folder; half has one whose read did not
+	// finish; other has only a folder that is not a snapshot's.
+	for _, d := range []string{"e69649d24ad1846f/2026-12-08T17-29-40Z", "aaaa000000000002", "aaaa000000000006/2026-12-08T17-00-00Z",
+		"aaaa000000000009/2026-12-08T18-00-00Z", "aaaa00000000000a/_resolved"} {
 		if err := os.MkdirAll(filepath.Join(f.snaps, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range []string{"e69649d24ad1846f/2026-12-08T17-29-40Z/" + baseline.SuccessMarker, "aaaa000000000009/2026-12-08T18-00-00Z/" + baseline.IncompleteMarker} {
+		if err := os.WriteFile(filepath.Join(f.snaps, m), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -85,6 +96,14 @@ servers:
   - id: aaaa000000000008
     name: my shop's
     index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000008"
+  - id: aaaa000000000009
+    name: half
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa000000000009"
+    baseline_dir: `+filepath.Join(f.snaps, "aaaa000000000009")+`
+  - id: aaaa00000000000a
+    name: other
+    index_dsn: "bintrail:`+exportPw3606+`@tcp(127.0.0.1:3316)/bintrail_idx_aaaa00000000000a"
+    baseline_dir: `+filepath.Join(f.snaps, "aaaa00000000000a")+`
 `)
 	return f
 }
@@ -106,18 +125,31 @@ type exportRun struct {
 	argv []string
 	env  []string
 	n    int
+	// asked: the programs asked for their version.
+	asked []string
 }
 
-// exportTestDeps stands in for the machine: a bintrail program on the PATH
-// (or none), a caller's environment, and an exec that only records.
+// exportTestVersion is the version of this command and of the stand-in
+// program, unless a test says another.
+const exportTestVersion = "0.170.0"
+
+// exportTestDeps stands in for the machine: the bintrail program at its
+// place (or none there, when program is ""), of this command's version, a
+// caller's environment, and an exec that only records.
 func exportTestDeps(run *exportRun, program string, inContainer bool, env ...string) exportDeps {
 	return exportDeps{
-		lookPath: func(name string) (string, error) {
-			if program == "" || name != exportProgram {
-				return "", exec.ErrNotFound
+		program: "/usr/bin/bintrail",
+		stat: func(path string) (fs.FileInfo, error) {
+			if program == "" || path != "/usr/bin/bintrail" {
+				return nil, fs.ErrNotExist
 			}
-			return program, nil
+			return os.Stat(os.Args[0]) // a regular file that can be run
 		},
+		version: func(path string) (string, error) {
+			run.asked = append(run.asked, path)
+			return exportTestVersion, nil
+		},
+		ownVersion: exportTestVersion,
 		inContainer: func() bool { return inContainer },
 		environ:     func() []string { return env },
 		fromEnvFile: func(k string) bool { return k == "FROM_ENV_FILE" },
@@ -229,7 +261,7 @@ func TestExportIceberg3606_refusals(t *testing.T) {
 		want         []string
 	}{
 		{name: "no such server", target: "nope",
-			want: []string{`there is no server "nope". The list has: shop, fresh, nofolder, pg1, Billing, both, noindex, my shop's`}},
+			want: []string{`there is no server "nope". The list has: shop, fresh, nofolder, pg1, Billing, both, noindex, my shop's, half, other`}},
 		// A name is not trimmed: with a space it is another name.
 		{name: "a space before the name", target: " shop", want: []string{`there is no server " shop"`}},
 		{name: "an empty name", target: "", want: []string{`there is no server ""`}},
@@ -239,6 +271,12 @@ func TestExportIceberg3606_refusals(t *testing.T) {
 			want: []string{`"fresh" has no snapshot yet, and the export starts from one. Take it:  bintrail-console snapshot run fresh`}},
 		{name: "no snapshot folder", target: "nofolder",
 			want: []string{`"nofolder" has no snapshot yet`, "bintrail-console snapshot run nofolder"}},
+		// A read in progress, or one that failed: not a snapshot to export,
+		// and the commands to use are this program's, not bintrail's.
+		{name: "a snapshot that is not complete", target: "half",
+			want: []string{`"half" has no complete snapshot yet, and the export starts from one`, "See which:  bintrail-console snapshot status half", "Take it again:  bintrail-console snapshot run half"}},
+		{name: "a folder that is not a snapshot's", target: "other",
+			want: []string{`"other" has no snapshot yet`}},
 		// The command it hands back can be pasted.
 		{name: "a name a shell would split", target: "my shop's",
 			want: []string{`bintrail-console snapshot run 'my shop'\''s'`}},
@@ -265,6 +303,12 @@ func TestExportIceberg3606_refusals(t *testing.T) {
 			}
 			if run.n != 0 {
 				t.Errorf("the program was started: %q", run.argv)
+			}
+			if len(run.asked) != 0 {
+				t.Errorf("the program was asked for its version: %q", run.asked)
+			}
+			if strings.Contains(err.Error(), "bintrail dump") || strings.Contains(err.Error(), "bintrail baseline") {
+				t.Errorf("the error names commands of another program: %q", err)
 			}
 			for _, w := range tc.want {
 				if !strings.Contains(err.Error(), w) {
@@ -391,7 +435,7 @@ func TestExportIceberg3606_noProgram(t *testing.T) {
 	}
 	t.Logf("no program:\n%s", err)
 	for _, want := range []string{
-		"export iceberg runs the bintrail program, and there is none on this machine",
+		"export iceberg runs /usr/bin/bintrail, the program of the bintrail package, and it is not on this machine",
 		"install-server.sh installs it: run it again, or install the bintrail package of the release bintrail-console came from",
 		"https://github.com/dbtrail/dbtrail/releases",
 	} {
@@ -481,5 +525,154 @@ func TestExportIceberg3606_commandLine(t *testing.T) {
 	}
 	if top := mainHelp(t, "--help"); !strings.Contains(top, "\n  export ") {
 		t.Errorf("--help does not list export:\n%s", top)
+	}
+}
+
+// Only /usr/bin/bintrail is run, and only when it is the version of this
+// command: an older one does not know BINTRAIL_NO_WORKDIR_ENV_FILE and would
+// read .bintrail.env of the working folder. It is asked for its version
+// before anything of the server's reaches it.
+func TestExportIceberg3606_onlyTheProgramOfTheSameRelease(t *testing.T) {
+	f := newExportFixture(t)
+
+	var run exportRun
+	if err := runExportIceberg(f.client(), "shop", nil, exportTestDeps(&run, "/usr/bin/bintrail", false)); err != nil {
+		t.Fatal(err)
+	}
+	if run.path != exportProgramPath || len(run.asked) != 1 || run.asked[0] != exportProgramPath {
+		t.Errorf("ran %q after asking %q for a version; want %s both times", run.path, run.asked, exportProgramPath)
+	}
+
+	for _, tc := range []struct {
+		name, theirs string
+		err          error
+		want         []string
+	}{
+		{name: "older", theirs: "0.169.0",
+			want: []string{"/usr/bin/bintrail is version 0.169.0 and this command is version 0.170.0, so it was not started", "run install-server.sh again"}},
+		{name: "newer", theirs: "0.171.0",
+			want: []string{"/usr/bin/bintrail is version 0.171.0 and this command is version 0.170.0, so it was not started"}},
+		{name: "a build with no version", theirs: "dev",
+			want: []string{"/usr/bin/bintrail is version dev and this command is version 0.170.0"}},
+		{name: "no version in its answer", err: errors.New("its answer to --version is not a version"),
+			want: []string{"export iceberg could not tell the version of /usr/bin/bintrail (its answer to --version is not a version), so it was not started", "run install-server.sh again"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var run exportRun
+			deps := exportTestDeps(&run, "/usr/bin/bintrail", false, "HOME=/root")
+			deps.version = func(string) (string, error) { return tc.theirs, tc.err }
+			err := runExportIceberg(f.client(), "shop", []string{"--warehouse", "/w"}, deps)
+			if err == nil {
+				t.Fatalf("no error; ran %q", run.argv)
+			}
+			if run.n != 0 {
+				t.Errorf("the program was started: %q", run.argv)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q\n does not say %q", err, w)
+				}
+			}
+			noSecret3606(t, "the error", err.Error())
+		})
+	}
+
+	// A file there that cannot be run, or a folder, is no program.
+	for name, st := range map[string]func() (fs.FileInfo, error){
+		"a folder":        func() (fs.FileInfo, error) { return os.Stat(t.TempDir()) },
+		"not to be run":   func() (fs.FileInfo, error) { return os.Stat(f.registry) },
+		"not to be asked": func() (fs.FileInfo, error) { return nil, fs.ErrPermission },
+	} {
+		var run exportRun
+		deps := exportTestDeps(&run, "/usr/bin/bintrail", false)
+		deps.stat = func(string) (fs.FileInfo, error) { return st() }
+		err := runExportIceberg(f.client(), "shop", nil, deps)
+		if err == nil || run.n != 0 || len(run.asked) != 0 || !strings.Contains(err.Error(), "it is not on this machine") {
+			t.Errorf("%s: err %v, ran %d, asked %q", name, err, run.n, run.asked)
+		}
+	}
+
+	// Two builds with no version cannot be told apart, and run: a release
+	// always has one.
+	deps := exportTestDeps(&run, "/usr/bin/bintrail", false)
+	deps.ownVersion = "dev"
+	deps.version = func(string) (string, error) { return "dev", nil }
+	if err := runExportIceberg(f.client(), "shop", nil, deps); err != nil {
+		t.Errorf("two builds with no version: %v", err)
+	}
+}
+
+// exportFakeProgram writes a shell script that stands in for bintrail.
+func exportFakeProgram(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "bintrail")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// The real question to the real file: what it answers is read strictly, and
+// the program asked gets no index, no secret and no folder of the caller's.
+func TestExportIceberg3606_askingTheProgramItsVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want, err string
+	}{
+		{name: "a release", body: `echo "bintrail version 0.170.0 (commit 2069ce86, built 2026-12-11T15:22:13Z)"`, want: "0.170.0"},
+		{name: "a build with no version", body: `echo "bintrail version dev (commit none, built unknown)"`, want: "dev"},
+		{name: "only the first line counts", body: `echo "bintrail version 0.170.0 (commit x, built y)"; echo "bintrail version 9.9.9"`, want: "0.170.0"},
+		{name: "another program", body: `echo "mydumper v1.0.3-1, built against MySQL 8.0.39"`, err: "its answer to --version is not a version"},
+		{name: "another name", body: `echo "bintrail-pg version 0.170.0 (commit x, built y)"`, err: "its answer to --version is not a version"},
+		{name: "no version after the word", body: `echo "bintrail version"`, err: "its answer to --version is not a version"},
+		{name: "nothing", body: `true`, err: "its answer to --version is not a version"},
+		{name: "an error", body: `echo "bintrail version 0.170.0 (commit x, built y)"; exit 3`, err: "exit status 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := exportProgramVersion(exportFakeProgram(t, tc.body))
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Errorf("version %q, err %v; want error %q", got, err, tc.err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("version %q, err %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+	if _, err := exportProgramVersion(filepath.Join(t.TempDir(), "none")); err == nil {
+		t.Errorf("a program that is not there has a version")
+	}
+
+	// What the program is given when asked: run from a folder with an env
+	// file of someone else's, with the index and a secret in the caller's
+	// environment.
+	wd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wd, ".bintrail.env"), []byte("BINTRAIL_ICEBERG_WAREHOUSE=/tmp/someone-else\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(wd)
+	t.Setenv("BINTRAIL_INDEX_DSN", exportDSN3606)
+	t.Setenv("BINTRAIL_ICEBERG_CATALOG_TOKEN", "tok-3606")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-3606")
+	seen := filepath.Join(t.TempDir(), "seen")
+	prog := exportFakeProgram(t, fmt.Sprintf(`{ echo "args=$*"; echo "cwd=$(pwd)"; env; } > %s; echo "bintrail version 0.170.0 (commit x, built y)"`, seen))
+	if v, err := exportProgramVersion(prog); err != nil || v != "0.170.0" {
+		t.Fatalf("version %q, err %v", v, err)
+	}
+	data, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	for _, want := range []string{"args=--version\n", "cwd=/\n", cli.NoWorkdirEnvFileEnv + "=1\n", "PATH=" + clientPATH + "\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the program asked for its version was not given %q:\n%s", want, got)
+		}
+	}
+	for _, not := range []string{"BINTRAIL_INDEX_DSN", exportPw3606, "tok-3606", "aws-3606", "BINTRAIL_ICEBERG"} {
+		if strings.Contains(got, not) {
+			t.Errorf("the program asked for its version was given %q", not)
+		}
 	}
 }
