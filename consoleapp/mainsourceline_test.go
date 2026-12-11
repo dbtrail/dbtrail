@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -249,4 +250,37 @@ func TestWatchSetsTheMainSourceLine_3549(t *testing.T) {
 	if strings.Count(body, "mainSourceStatus = ") != 1 {
 		t.Error("mainSourceStatus is set more than once in watch.go")
 	}
+}
+
+// The status log the daemon starts (the supervisor's own method) asks the
+// main source's line: no metric needed, the line names the main source.
+func TestSupervisorStartCaptureStatusLog_mainSource_3549(t *testing.T) {
+	t.Setenv(statusLogIntervalEnv, "1s")
+	var buf syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	main := &mainSourceLine{}
+	main.setID("wired-main-3549")
+	main.failed("index write deadline exceeded (retrying)", true)
+	setMainSourceStatus(t, main)
+	m := &monitorSupervisor{jobs: map[string]*monitorJob{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.startCaptureStatusLog(ctx, func(id string) string { return "srv-" + id })
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, "server=srv-wired-main-3549 ") {
+				if !strings.Contains(line, "level=WARN msg=status") || !strings.Contains(line, `reason="index write deadline exceeded (retrying)"`) {
+					t.Fatalf("the daemon's line: %s", line)
+				}
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("no line for the main source:\n%s", buf.String())
 }
