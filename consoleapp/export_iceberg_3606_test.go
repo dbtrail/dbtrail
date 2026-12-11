@@ -151,7 +151,7 @@ func exportTestDeps(run *exportRun, program string, inContainer bool, env ...str
 			run.asked = append(run.asked, path)
 			return exportTestVersion, nil
 		},
-		ownVersion: exportTestVersion,
+		ownVersion:  exportTestVersion,
 		inContainer: func() bool { return inContainer },
 		environ:     func() []string { return env },
 		fromEnvFile: func(k string) bool { return k == "FROM_ENV_FILE" },
@@ -746,7 +746,9 @@ func TestExportIceberg3606_theVersionTheProgramMustBe(t *testing.T) {
 		{name: "no build information", own: "0.170.0", want: "0.170.0",
 			info: func() (*debug.BuildInfo, bool) { return nil, false }},
 		{name: "build information with no main module", own: "0.170.0", want: "0.170.0",
-			info: func() (*debug.BuildInfo, bool) { return &debug.BuildInfo{Deps: []*debug.Module{core("v0.169.1", false)}}, true }},
+			info: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Deps: []*debug.Module{core("v0.169.1", false)}}, true
+			}},
 		{name: "embedded, a release of the module", own: "0.76.0", want: "0.169.1", info: embeds(other, core("v0.169.1", false))},
 		{name: "embedded, the module built from a folder", own: "0.76.0", want: "dev", info: embeds(core("(devel)", false))},
 		{name: "embedded, the module replaced", own: "0.76.0", want: "dev", info: embeds(core("v0.169.1", true))},
@@ -824,9 +826,9 @@ func TestExportIceberg3606_theVersionQuestionHasATimeLimit(t *testing.T) {
 	exportVersionTimeout, exportVersionWaitDelay = 400*time.Millisecond, 300*time.Millisecond
 	t.Cleanup(func() { exportVersionTimeout, exportVersionWaitDelay = prevT, prevW })
 	for name, body := range map[string]string{
-		"never answers":                    `sleep 60`,
-		"a process of its own is left":     `sleep 60 & sleep 60`,
-		"answers and leaves one behind":    `sleep 60 & echo "bintrail version 0.170.0 (commit x, built y)"`,
+		"never answers":                     `sleep 60`,
+		"a process of its own is left":      `sleep 60 & sleep 60`,
+		"answers and leaves one behind":     `sleep 60 & echo "bintrail version 0.170.0 (commit x, built y)"`,
 		"ignores being told to stop nicely": `trap "" TERM INT; sleep 60 & sleep 60`,
 	} {
 		t.Run(name, func(t *testing.T) {
