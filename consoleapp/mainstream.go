@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/parser"
 	"github.com/dbtrail/dbtrail/internal/streamrun"
@@ -62,7 +63,7 @@ var mainStreamFn = streamrun.One
 func runMainStreamWithWriteDeadlineRetry(ctx context.Context, cfg streamrun.Config) error {
 	var policy crashLoopPolicy
 	var clock streamClock
-	cfg.Hooks = withStreamClock(cfg.Hooks, &clock)
+	cfg.Hooks = withMainSourceLine(withStreamClock(cfg.Hooks, &clock), mainSourceStatus)
 	for {
 		clock.reset()
 		err := mainStreamFn(ctx, cfg)
@@ -80,9 +81,16 @@ func runMainStreamWithWriteDeadlineRetry(ctx context.Context, cfg streamrun.Conf
 		now := time.Now()
 		delay, looping, giveUp := policy.failed(clock.streamedFor(now), now)
 		if giveUp {
+			if mainSourceStatus != nil {
+				mainSourceStatus.failed(config.ScrubDSNError(err, cfg.SourceDSN, cfg.IndexDSN), false)
+			}
 			slog.Error("main source stream kept exhausting the index write deadline; giving up and stopping capture",
 				"looping_for", looping.Round(time.Minute), "error", err)
 			return err
+		}
+		// The status line says it until the restarted stream saves progress.
+		if mainSourceStatus != nil {
+			mainSourceStatus.failed(config.ScrubDSNError(err, cfg.SourceDSN, cfg.IndexDSN)+" (retrying)", true)
 		}
 		slog.Warn("main source stream failed with a restartable index error; restarting capture from its last checkpoint",
 			"delay", delay, "error", err)
