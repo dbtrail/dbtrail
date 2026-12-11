@@ -126,10 +126,13 @@ func pgSaysItsOwnSteps(t *testing.T, cli bool, r run) {
 	if i, j := strings.Index(r.out, "Then run heavy reports"), strings.LastIndex(r.out, "\n  3  "); j < 0 || i < j {
 		t.Errorf("the heavy report does not come after the steps:\n%s", r.out)
 	}
-	for _, gone := range []string{"  6  ", startPage, "INDEX_DSN", "A PostgreSQL server instead", "3309"} {
+	for _, gone := range []string{"  6  ", startPage, "INDEX_DSN", "A PostgreSQL server instead"} {
 		if strings.Contains(r.out, gone) {
 			t.Errorf("the install for PostgreSQL still says %q:\n%s", gone, r.out)
 		}
+	}
+	if saysPort(r.out, "3309") {
+		t.Errorf("the install for PostgreSQL still says %q:\n%s", "3309", r.out)
 	}
 }
 

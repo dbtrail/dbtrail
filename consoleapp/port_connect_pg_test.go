@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -107,12 +108,30 @@ var tempDirName = regexp.MustCompile(`/Test[A-Za-z_]\w*\d/`)
 // its name ends in a random number, which can hold the port's digits.
 func noOther(t *testing.T, text string) {
 	t.Helper()
+	for _, w := range namesOther(text) {
+		t.Errorf("says %q:\n%s", w, text)
+	}
+}
+
+// mysqlPortNumber is 3309 as a whole number. A plain substring test would
+// also match a longer number that holds those digits, such as the random
+// port of a test server (127.0.0.1:33097).
+var mysqlPortNumber = regexp.MustCompile(`(^|[^0-9])3309([^0-9]|$)`)
+
+// namesOther returns what text says of the other database: its names, and
+// its port as a number of its own.
+func namesOther(text string) []string {
 	low := strings.ToLower(tempDirName.ReplaceAllString(text, "/"))
-	for _, w := range []string{"mysql", "mariadb", "3309"} {
+	var said []string
+	for _, w := range []string{"mysql", "mariadb"} {
 		if strings.Contains(low, w) {
-			t.Errorf("says %q:\n%s", w, text)
+			said = append(said, w)
 		}
 	}
+	if mysqlPortNumber.MatchString(low) {
+		said = append(said, "3309")
+	}
+	return said
 }
 
 // oddNames are server names a connection string, a shell or a file would
@@ -189,6 +208,38 @@ func TestPortConnectPGRunsPsql(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(tmp); len(left) != 0 {
 		t.Errorf("left behind after a failure: %v", left)
+	}
+}
+
+// TestNamesOtherPortIsAWholeNumber: 3309 inside a longer number is not the
+// port. A test server's random port once came out as 33097, and the old
+// substring test failed a correct message that named that address.
+func TestNamesOtherPortIsAWholeNumber(t *testing.T) {
+	for _, text := range []string{
+		"http://127.0.0.1:33097 answered",
+		"port 13309",
+		"433090 rows",
+		"in /tmp/TestPortConnectPGRefusals133091/001/state",
+		"",
+	} {
+		if got := namesOther(text); len(got) != 0 {
+			t.Errorf("%q: says %v", text, got)
+		}
+	}
+	for _, text := range []string{
+		"127.0.0.1:3309",
+		"mysql -h 127.0.0.1 -P 3309 -u shop",
+		"host=127.0.0.1\nport=3309\n",
+		"3309",
+		"the port is 3309.",
+		"(3309)",
+	} {
+		if got := namesOther(text); !slices.Contains(got, "3309") {
+			t.Errorf("%q: does not say 3309 (%v)", text, got)
+		}
+	}
+	if got := namesOther("Connect with MySQL or MariaDB"); !slices.Contains(got, "mysql") || !slices.Contains(got, "mariadb") {
+		t.Errorf("names not found: %v", got)
 	}
 }
 

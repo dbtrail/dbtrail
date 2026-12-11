@@ -456,7 +456,7 @@ func TestInstaller_aTakenPostgreSQLPortIsLeftUnpublished(t *testing.T) {
 	if r.failed || !strings.Contains(r.compose(t), `"127.0.0.1:5433:5433"`) {
 		t.Fatalf("with 5433 free the PostgreSQL port must be published on loopback (failed=%v):\n%s", r.failed, portLines(r.compose(t)))
 	}
-	if strings.Contains(r.out, "5433") {
+	if saysPort(r.out, "5433") {
 		t.Errorf("nothing about 5433 should be said when it is free:\n%s", r.out)
 	}
 
@@ -478,7 +478,7 @@ func TestInstaller_aTakenPostgreSQLPortIsLeftUnpublished(t *testing.T) {
 			t.Errorf("%s: the skip is not said:\n%s", env, r.out)
 		}
 		// The MySQL port's own notice is about 3309 only.
-		if strings.Contains(r.out, "3309") {
+		if saysPort(r.out, "3309") {
 			t.Errorf("%s: 3309 is free and is named:\n%s", env, r.out)
 		}
 		for _, h := range sentenceHits(t, r.out, r.dir) {
