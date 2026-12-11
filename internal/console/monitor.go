@@ -66,13 +66,19 @@ type MonitorStatus struct {
 	//   - "failed" carries LastError; the supervisor keeps retrying with
 	//     backoff — "unhealthy, recovering", not terminal — unless the
 	//     circuit breaker gave up after hours of continuous crash-looping
-	//     (the message says so; Start re-arms it).
+	//     (the message says so; Start re-arms it). A MySQL or MariaDB stream
+	//     that has received nothing from its source for two heartbeat periods
+	//     also reads "failed" with Retrying, derived at read time (#3549): its
+	//     run is alive and its replication client reconnects by itself, so
+	//     the stored state stays running (or pending), and Since is when the
+	//     stream last received anything.
 	State     string `json:"state"`
 	LastError string `json:"last_error,omitempty"`
 	// Since is when the underlying STORED state was entered (RFC3339), empty
 	// for stopped. For the derived stalled/lost_position presentations it
 	// still reflects the running transition, not when the stream stalled or
-	// lost its position.
+	// lost its position. For the derived "failed" of a stream cut off from
+	// its source it is when the stream last received anything.
 	Since string `json:"since,omitempty"`
 	// SourceConnected: the latest run's stream opened the source connection
 	// (#1606). It resets when a run starts, and keeps that run's value while
@@ -115,6 +121,12 @@ const MonitorErrEarlierCleanup = "earlier_cleanup_running"
 // source keeps one reader per id, so two of them disconnect each other in
 // turn for as long as both run.
 const MonitorErrSameReplicationID = "same_replication_id"
+
+// MonitorErrSourceLost is the ErrorCode of a MySQL or MariaDB stream that has
+// received nothing from its source for two heartbeat periods (#3549). Its run
+// is alive and its replication client reconnects by itself, so the stored
+// state stays running: Start does nothing for it, and Stop is what ends it.
+const MonitorErrSourceLost = "source_lost"
 
 // MonitorController is the control-plane supervisor as the console sees it.
 // All methods must be safe for concurrent use. Errors returned to handlers

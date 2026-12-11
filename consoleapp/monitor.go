@@ -351,11 +351,17 @@ func (j *monitorJob) sourceLost(since time.Time, reason string) {
 }
 
 // sourceLostMessage is the error a stream cut off from its source shows:
-// for how long and why. It ends in "(retrying)", as every failure capture
-// retries does. Called with j.mu held.
+// since when and why, and for how long when now is not zero. It ends in
+// "(retrying)", as every failure capture retries does. The console's text
+// leaves the length out: it would change on every read, and the Overview
+// keys its card on the text. Called with j.mu held.
 func (j *monitorJob) sourceLostMessage(now time.Time) string {
-	return fmt.Sprintf("no data from the MySQL source for %s (since %s): %s. Capture reconnects by itself and resumes from where it stopped when the source is back (retrying)",
-		spanWords(now.Sub(j.sourceLostSince)), j.sourceLostSince.Format(time.RFC3339), j.sourceLostReason)
+	lasted := ""
+	if !now.IsZero() {
+		lasted = " for " + spanWords(now.Sub(j.sourceLostSince))
+	}
+	return fmt.Sprintf("no data from the source%s (since %s): %s. Capture reconnects by itself and resumes from where it stopped when the source is back (retrying)",
+		lasted, j.sourceLostSince.Format(time.RFC3339), j.sourceLostReason)
 }
 
 func (j *monitorJob) markLostPosition(detail string) {
@@ -410,8 +416,9 @@ func (j *monitorJob) snapshot() console.MonitorStatus {
 	if !j.sourceLostSince.IsZero() && (j.state == "running" || j.state == "pending") {
 		// Cut off from the source (#3549): a failure capture retries, never
 		// "stalled", which says the stream is connected and needs a restart.
-		st.State, st.Retrying, st.ErrorCode = "failed", true, ""
-		st.LastError = j.sourceLostMessage(time.Now())
+		// The code tells a screen the run is alive: Stop, not Start.
+		st.State, st.Retrying, st.ErrorCode = "failed", true, console.MonitorErrSourceLost
+		st.LastError = j.sourceLostMessage(time.Time{})
 		st.Since = j.sourceLostSince.Format(time.RFC3339)
 		return st
 	}

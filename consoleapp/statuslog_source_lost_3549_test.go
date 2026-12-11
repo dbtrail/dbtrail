@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/dbtrail/dbtrail/internal/console"
 )
 
 // #3549: a MySQL stream whose source is down keeps running (the replication
@@ -30,8 +32,14 @@ func runningJob() *monitorJob {
 
 func TestMonitorJobSourceLost_3549(t *testing.T) {
 	since := time.Now().Add(-3 * time.Minute)
+	// The status line says for how long; the console's text does not, as it
+	// would change on every read.
 	wantMsg := func(reason string) string {
-		return "no data from the MySQL source for 3 minutes (since " + since.UTC().Format(time.RFC3339) + "): " + reason +
+		return "no data from the source for 3 minutes (since " + since.UTC().Format(time.RFC3339) + "): " + reason +
+			". Capture reconnects by itself and resumes from where it stopped when the source is back (retrying)"
+	}
+	wantConsole := func(reason string) string {
+		return "no data from the source (since " + since.UTC().Format(time.RFC3339) + "): " + reason +
 			". Capture reconnects by itself and resumes from where it stopped when the source is back (retrying)"
 	}
 
@@ -61,8 +69,14 @@ func TestMonitorJobSourceLost_3549(t *testing.T) {
 		j.mu.Unlock()
 		j.sourceLost(since, lostRefused)
 		st := j.snapshot()
-		if st.State != "failed" || !st.Retrying || st.LastError != wantMsg(lostRefused) || st.Since != since.UTC().Format(time.RFC3339) {
+		if st.State != "failed" || !st.Retrying || st.ErrorCode != console.MonitorErrSourceLost ||
+			st.LastError != wantConsole(lostRefused) || st.Since != since.UTC().Format(time.RFC3339) {
 			t.Fatalf("snapshot = %+v", st)
+		}
+		// The console's text is the same on every read of one outage.
+		time.Sleep(1100 * time.Millisecond)
+		if again := j.snapshot(); again.LastError != st.LastError {
+			t.Errorf("the console's text changed between two reads: %q then %q", st.LastError, again.LastError)
 		}
 		if r := readCapture(st, time.Now()); r != captureRetrying {
 			t.Errorf("capture alert reads %v, want captureRetrying (not stalled: nothing needs pressing)", r)
@@ -88,7 +102,7 @@ func TestMonitorJobSourceLost_3549(t *testing.T) {
 		if l := j.captureLine(); l.state != "" || l.reason != "" {
 			t.Fatalf("after progress: %+v", l)
 		}
-		if st := j.snapshot(); st.State != "running" || st.LastError != "" {
+		if st := j.snapshot(); st.State != "running" || st.LastError != "" || st.ErrorCode != "" {
 			t.Fatalf("after progress: %+v", st)
 		}
 		j.sourceLost(since, lostRefused)
@@ -182,7 +196,7 @@ func TestCaptureStatusLogger_sourceLost_3549(t *testing.T) {
 	if lines[0].level != slog.LevelInfo || lines[0].text != wantCrm {
 		t.Errorf("the other server:\n got %s\nwant %s", lines[0].text, wantCrm)
 	}
-	shopPrefix := "level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=1 since_last_save_s=60 retrying=true reason=\"no data from the MySQL source for 1 minute and 30 seconds (since "
+	shopPrefix := "level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=1 since_last_save_s=60 retrying=true reason=\"no data from the source for 1 minute and 30 seconds (since "
 	if lines[1].level != slog.LevelWarn || !strings.HasPrefix(lines[1].text, shopPrefix) || !strings.Contains(lines[1].text, "connection refused") {
 		t.Errorf("the server whose source is down:\n got %s\nwant prefix %s", lines[1].text, shopPrefix)
 	}

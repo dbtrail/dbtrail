@@ -2399,7 +2399,9 @@ type Config struct {
 type Hooks struct {
 	// OnCheckpoint fires after every successful checkpoint save — the
 	// "attached and healthy" signal (the ticker checkpoints even with zero
-	// events, so an idle source still reports progress).
+	// events, so an idle source still reports progress) — except while the
+	// stream receives nothing from its source: such a save fires
+	// OnSourceLost instead (#3549).
 	OnCheckpoint func()
 	// OnIndexed fires after every successful batch flush with rows written.
 	OnIndexed func(n int64)
