@@ -99,10 +99,10 @@ func TestTableTailCaptureLoss(t *testing.T) {
 		st      *status.StreamStateInfo
 		refused bool
 	}{
-		"no capture on record":                {nil, true},
-		"an index without the loss columns":   {&status.StreamStateInfo{CaptureSkips: other}, true},
-		"a binlog gap since the read":         {&status.StreamStateInfo{GapColumnsPresent: true, CaptureSkips: other, GapLostAt: sql.NullTime{Time: after, Valid: true}}, true},
-		"a binlog gap before the read":        {&status.StreamStateInfo{GapColumnsPresent: true, CaptureSkips: other, GapLostAt: sql.NullTime{Time: before, Valid: true}}, false},
+		"no capture on record":                 {nil, true},
+		"an index without the loss columns":    {&status.StreamStateInfo{CaptureSkips: other}, true},
+		"a binlog gap since the read":          {&status.StreamStateInfo{GapColumnsPresent: true, CaptureSkips: other, GapLostAt: sql.NullTime{Time: after, Valid: true}}, true},
+		"a binlog gap before the read":         {&status.StreamStateInfo{GapColumnsPresent: true, CaptureSkips: other, GapLostAt: sql.NullTime{Time: before, Valid: true}}, false},
 		"another table's drop before the read": {&status.StreamStateInfo{GapColumnsPresent: true, CaptureSkips: other}, false},
 	} {
 		if why := tableTailCaptureLoss(c.st, read, "shop", "plain"); (why != "") != c.refused {
