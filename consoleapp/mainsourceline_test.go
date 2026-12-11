@@ -284,3 +284,23 @@ func TestSupervisorStartCaptureStatusLog_mainSource_3549(t *testing.T) {
 	}
 	t.Fatalf("no line for the main source:\n%s", buf.String())
 }
+
+// A stream the loop gives up on says so: not retrying.
+func TestMainSourceLineWhenTheLoopGivesUp_3549(t *testing.T) {
+	shrinkMonitorBackoff(t)
+	monitorGiveUpAfter = 0
+	main := &mainSourceLine{}
+	setMainSourceStatus(t, main)
+	prev := mainStreamFn
+	t.Cleanup(func() { mainStreamFn = prev })
+	mainStreamFn = func(ctx context.Context, cfg streamrun.Config) error {
+		cfg.Hooks.OnMetricsSource(mainID)
+		return fmt.Errorf("flush: %w", indexer.ErrWriteDeadline)
+	}
+	if err := runMainStreamWithWriteDeadlineRetry(context.Background(), streamrun.Config{}); err == nil {
+		t.Fatal("the loop did not give up")
+	}
+	if l := main.line(time.Now()); l.state != "failed" || l.retrying || strings.HasSuffix(l.reason, "(retrying)") {
+		t.Fatalf("line after the loop gave up: %+v", l)
+	}
+}
