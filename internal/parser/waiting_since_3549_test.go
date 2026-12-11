@@ -2,6 +2,7 @@ package parser
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,11 @@ func TestWaitingSince_3549(t *testing.T) {
 
 		eventually(t, "Run waits for the first packet", func() bool { return !sp.WaitingSince().IsZero() })
 		first := sp.WaitingSince()
+		// Monotonic, so a wall clock step does not change how long the wait
+		// reads (time.Time prints its monotonic reading as "m=").
+		if !strings.Contains(first.String(), "m=") {
+			t.Errorf("WaitingSince = %v carries no monotonic reading", first)
+		}
 		if first.Before(before) {
 			t.Fatalf("WaitingSince = %v, before Run started (%v)", first, before)
 		}

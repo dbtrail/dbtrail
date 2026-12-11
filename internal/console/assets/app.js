@@ -151,7 +151,7 @@ const MON_ERROR_TITLES = {
 
 // SOURCE_LOST_FIX is what to do about a capture that receives nothing from its
 // source: the daemon's first-run fix for the same code says the same.
-const SOURCE_LOST_FIX = "Capture reconnects on its own and resumes where it stopped once the source answers. If the source moved to a new address, press Stop on this server in Servers, then Edit, enter the new address, Save, and press Start.";
+const SOURCE_LOST_FIX = "Capture reconnects on its own and resumes where it stopped once the source answers. If the source moved to a new address or the capture user's password changed, press Stop on this server in Servers, then Edit, enter the new address or password, Save, and press Start.";
 
 // monitorChip renders the monitoring chip for a server row, phase included.
 // Both the Servers list and the Settings list call it, so the two cannot drift.
@@ -2012,7 +2012,7 @@ function ovFlowModel(inp) {
   if (serverUnknown || cov.continuity === "unavailable") {
     capture = piece(arrow, "warn", "state could not be read", serverUnknown ? "the server list did not answer" : "");
   } else if (mstate === "failed") {
-    capture = piece(arrow, "bad", "stopped", mon.since ? "since " + flowHHMM(mon.since) : "");
+    capture = piece(arrow, "bad", mon.error_code === "source_lost" ? "reconnecting" : "stopped", mon.since ? "since " + flowHHMM(mon.since) : "");
     cut = { at: lastIndexed, piece: "capture" };
     // #1708: decided by the code the daemon sends, never by the error text.
     // No Start for this cause: starting again does not end the cleanup it is
@@ -2032,7 +2032,7 @@ function ovFlowModel(inp) {
     cards.push({ kind: "capture-failed", key: sameId ? sid + "|failed|same_replication_id"
       : sourceLost ? sid + "|failed|source_lost|" + (mon.since || "")
       : sid + "|failed|" + (mon.since || "") + "|" + (mon.last_error || ""), tone: "bad",
-      title: "Capture stopped" + (lastIndexed ? " " + lastIndexed : ""),
+      title: (sourceLost ? "Capture cannot reach the source, and keeps reconnecting" : "Capture stopped") + (lastIndexed ? " " + lastIndexed : ""),
       lines: sameId ? sameReplicationIdLines(!!mon.retrying)
         : sourceLost ? [mon.last_error || "DBTrail reported no error text.", SOURCE_LOST_FIX]
         : earlierCleanup
@@ -7863,6 +7863,11 @@ function snapshotHeroTone(b, cov, cur) {
   if (!snap) return { tone: "none", why: "", link: "" };
   const sch = b.schedule;
   const mstate = (cur && cur.kind === "registry" && cur.monitor_state) || "";
+  if (mstate === "failed" && cur.monitor_error_code === "source_lost") {
+    // #3549: the run is alive and reconnects by itself; "stopped" would send
+    // the reader to Start, which does nothing for it.
+    return { tone: "bad", why: "Capture cannot reach the source and keeps reconnecting, so nothing new reaches the copy.", link: "overview" };
+  }
   if (/^(failed|stalled|lost_position|stopped)$/.test(mstate)) {
     return { tone: "bad", why: "Capture is " + (mstate === "lost_position" ? "lost" : mstate === "stalled" ? "stalled" : "stopped") + ", so nothing new reaches the copy.", link: "overview" };
   }
@@ -20199,7 +20204,8 @@ async function saveServer(form) {
 
   // Zero-terminal auto-start: a monitor-capable process with a source DSN starts
   // streaming on save (after preflight). Doctor warnings keep the form open.
-  if (capsCache.monitor && saved.has_source && !isLiveMonitorState(saved.monitor_state)) {
+  // A capture that lost its source is live too (#3549): Start does nothing for it.
+  if (capsCache.monitor && saved.has_source && !monitorRowLive(saved)) {
     formMsg("Running startup checks…", false);
     const res = await startMonitor(saved.id);
     await refreshServersList();

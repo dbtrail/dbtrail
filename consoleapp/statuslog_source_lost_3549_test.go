@@ -216,3 +216,48 @@ func TestCaptureStatusLogger_sourceLost_3549(t *testing.T) {
 		t.Errorf("back:\n got %s\nwant %s", lines[1].text, wantShop)
 	}
 }
+
+// A recorded data loss is never hidden behind an outage: Stop acknowledges
+// the loss, and the outage's fix says "press Stop". Both are said, and the
+// state stays lost_position, a live state with Stop on every screen.
+func TestSourceLostKeepsALostPositionVisible_3549(t *testing.T) {
+	since := time.Now().Add(-3 * time.Minute)
+	gap := "binlog.000003 was purged before capture read it; the changes in it are lost"
+	j := runningJob()
+	j.streamHooks().OnGapAutoAdvance(gap)
+	j.sourceLost(since, lostRefused)
+	st := j.snapshot()
+	if st.State != "lost_position" || !strings.HasPrefix(st.LastError, gap) || !strings.Contains(st.LastError, "connection refused") {
+		t.Fatalf("snapshot = %+v, want lost_position saying the loss first and the outage too", st)
+	}
+	if st.ErrorCode == console.MonitorErrSourceLost {
+		t.Errorf("the loss's state carries the outage's code: %+v", st)
+	}
+	t.Logf("console: %s: %s", st.State, st.LastError)
+	// The status line, which acknowledges nothing, still says the outage.
+	if l := j.captureLine(); l.state != "failed" || !strings.Contains(l.reason, "connection refused") {
+		t.Errorf("captureLine = %+v", l)
+	}
+	// Back: lost_position as before, with the loss alone.
+	j.progress()
+	if st := j.snapshot(); st.State != "lost_position" || st.LastError != gap {
+		t.Errorf("after the source is back: %+v", st)
+	}
+}
+
+// failReason outlives its run until progress (#3537). A new run that loses
+// its source says that, on the line as in the console, not the old error.
+func TestSourceLostBeatsAnEarlierRunsError_3549(t *testing.T) {
+	since := time.Now().Add(-3 * time.Minute)
+	j := runningJob()
+	j.fail("index write deadline exceeded (retrying)", "", true)
+	j.set("pending", "") // the supervisor's retry: failReason stays until progress
+	j.sourceLost(since, lostRefused)
+	l, st := j.captureLine(), j.snapshot()
+	if !strings.Contains(l.reason, "connection refused") || l.reason == "index write deadline exceeded (retrying)" {
+		t.Errorf("the line says %q, want the outage of this run", l.reason)
+	}
+	if !strings.Contains(st.LastError, "connection refused") {
+		t.Errorf("the console says %q", st.LastError)
+	}
+}

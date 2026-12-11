@@ -103,7 +103,7 @@ type firstRunInput struct {
 // sourceLostFix is what to do about a capture that receives nothing from its
 // source (MonitorErrSourceLost, #3549): usually nothing, and Stop, not Start,
 // when the source moved.
-const sourceLostFix = "Capture reconnects on its own and resumes where it stopped once the source answers. If the source moved to a new address, press Stop on this server in Servers, then Edit, enter the new address, Save, and press Start."
+const sourceLostFix = "Capture reconnects on its own and resumes where it stopped once the source answers. If the source moved to a new address or the capture user's password changed, press Stop on this server in Servers, then Edit, enter the new address or password, Save, and press Start."
 
 // firstRunSteps computes the list. Each capture step is done from evidence: the
 // index database, the supervisor's report that this run reached the source,

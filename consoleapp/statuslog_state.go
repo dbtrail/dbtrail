@@ -38,14 +38,16 @@ func (j *monitorJob) captureLine() captureLineState {
 	switch {
 	case j.state == "stopped":
 		l.state = "stopped"
+	case j.sourceLostLive():
+		// The run goes on while its client reconnects (#3549). Ahead of
+		// failReason, which may still hold an earlier run's error (only
+		// progress clears it): the line says what the console says.
+		l.state, l.retrying = "failed", true
+		l.reason = j.sourceLostMessage(time.Now())
 	case j.failReason != "":
 		l.state, l.reason = "failed", j.failReason
 		// Pending after a failure is the retry itself.
 		l.retrying = j.state != "failed" || j.retrying
-	case !j.sourceLostSince.IsZero():
-		// The run goes on while its client reconnects (#3549).
-		l.state, l.retrying = "failed", true
-		l.reason = j.sourceLostMessage(time.Now())
 	}
 	return l
 }

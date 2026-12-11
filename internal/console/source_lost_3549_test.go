@@ -78,8 +78,15 @@ func TestFirstRunSourceLost_3549(t *testing.T) {
 }
 
 // The page says the daemon's fix for the code in its own card: one text.
+// Saving the server's form does not press Start for a live capture either.
 func TestSourceLostFixIsOneText_3549(t *testing.T) {
 	js := readAsset(t, "app.js")
+	if save := jsFunctionBody(t, js, "saveServer"); !strings.Contains(save, "!monitorRowLive(saved)") {
+		t.Error("saveServer starts a capture whose source is lost: Start does nothing for it, and the form reads as failed startup checks")
+	}
+	if !strings.Contains(sourceLostFix, "password changed") {
+		t.Errorf("the fix names only a moved source: %q", sourceLostFix)
+	}
 	if want := "const SOURCE_LOST_FIX = " + mustJSON(t, sourceLostFix) + ";"; !strings.Contains(js, want) {
 		t.Errorf("app.js does not say the daemon's fix for source_lost:\n  want %s", want)
 	}
@@ -150,6 +157,15 @@ func TestSourceLostOnScreen_3549(t *testing.T) {
 		t.Logf("%s card: %q lines %q buttons %v key %v", name, o.Cards[0].Title, o.Cards[0].Lines, o.Buttons, o.Keys)
 	}
 	lost := cards["lost"]
+	if !strings.HasPrefix(lost.Cards[0].Title, "Capture cannot reach the source, and keeps reconnecting") {
+		t.Errorf("lost: title %q says stopped while capture keeps reconnecting", lost.Cards[0].Title)
+	}
+	if !strings.Contains(lost.Screen, "reconnecting") {
+		t.Errorf("lost: the flow drawing does not say reconnecting: %q", lost.Screen)
+	}
+	if !strings.HasPrefix(cards["pg-retrying"].Cards[0].Title, "Capture stopped") {
+		t.Errorf("a failed capture without the code changed its title: %q", cards["pg-retrying"].Cards[0].Title)
+	}
 	if got := lost.Cards[0].Lines; len(got) != 2 || got[0] != sourceLostText || got[1] != sourceLostFix {
 		t.Errorf("lost: lines = %q", got)
 	}
@@ -195,7 +211,9 @@ const fixes = (rep) => { const out = []; walk(card(rep), (n) => { if ((" " + (n.
 console.log(JSON.stringify({
   lost: button(` + row(lostSt) + `), pg: button(` + row(pgSt) + `), running: button(` + row(MonitorStatus{State: "running"}) + `),
   stopped: button(` + row(MonitorStatus{State: "stopped"}) + `),
-  chipLost: tip(` + row(lostSt) + `), fixLost: fixes(` + report(lostSt) + `) }));
+  chipLost: tip(` + row(lostSt) + `), fixLost: fixes(` + report(lostSt) + `),
+  heroLost: vm.runInContext("snapshotHeroTone", ctx)({ snapshots: [{}] }, {}, ` + row(lostSt) + `).why,
+  heroPG: vm.runInContext("snapshotHeroTone", ctx)({ snapshots: [{}] }, {}, ` + row(pgSt) + `).why }));
 `
 	path = filepath.Join(t.TempDir(), "row3549.js")
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
@@ -206,13 +224,19 @@ console.log(JSON.stringify({
 		t.Fatalf("node: %v\n%s", err, raw)
 	}
 	var got struct {
-		Lost, PG, Running, Stopped, ChipLost string
+		Lost, PG, Running, Stopped, ChipLost, HeroLost, HeroPG string
 		FixLost                              []string
 	}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("decode %q: %v", raw, err)
 	}
 	t.Logf("row buttons: lost %q pg %q running %q stopped %q; chip %q; first-run fix %q", got.Lost, got.PG, got.Running, got.Stopped, got.ChipLost, got.FixLost)
+	if want := "Capture cannot reach the source and keeps reconnecting, so nothing new reaches the copy."; got.HeroLost != want {
+		t.Errorf("snapshot summary = %q\n  want %q", got.HeroLost, want)
+	}
+	if got.HeroPG != "Capture is stopped, so nothing new reaches the copy." {
+		t.Errorf("snapshot summary without the code changed: %q", got.HeroPG)
+	}
 	if got.Lost != "Stop" {
 		t.Errorf("source lost: the row offers %q, want Stop: its run is alive and Start does nothing for it", got.Lost)
 	}

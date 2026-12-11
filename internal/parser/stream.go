@@ -53,10 +53,12 @@ type StreamParser struct {
 	// EventCaughtUp is ever emitted.
 	heartbeatPeriod time.Duration
 	// waitingSince is when Run last asked the replication client for an
-	// event that has not arrived yet, in Unix nanoseconds; 0 while Run is
-	// not waiting for one (it is handling an event, or sending one on).
-	// See WaitingSince.
+	// event that has not arrived yet, as nanoseconds after clockBase plus
+	// one; 0 while Run is not waiting for one (it is handling an event, or
+	// sending one on). Measured on clockBase's monotonic clock, so a wall
+	// clock step never turns a short wait into a long one. See WaitingSince.
 	waitingSince atomic.Int64
+	clockBase    time.Time
 }
 
 // WaitingSince reports since when Run has been waiting for the next packet
@@ -69,7 +71,9 @@ type StreamParser struct {
 // out, which says nothing about the source. Safe to call from any goroutine.
 func (sp *StreamParser) WaitingSince() time.Time {
 	if ns := sp.waitingSince.Load(); ns != 0 {
-		return time.Unix(0, ns)
+		// clockBase.Add keeps the monotonic reading, so a caller's
+		// time.Now().Sub(...) is monotonic too.
+		return sp.clockBase.Add(time.Duration(ns - 1))
 	}
 	return time.Time{}
 }
@@ -90,7 +94,7 @@ func NewStreamParser(resolver *metadata.Resolver, filters Filters, logger *slog.
 	if logger == nil {
 		logger = slog.Default()
 	}
-	sp := &StreamParser{filters: filters, logger: logger}
+	sp := &StreamParser{filters: filters, logger: logger, clockBase: time.Now()}
 	if resolver != nil {
 		sp.schemaVersion.Store(uint32(resolver.SnapshotID()))
 		sp.resolver.Store(resolver)
@@ -797,7 +801,7 @@ func (sp *StreamParser) Run(ctx context.Context, streamer *replication.BinlogStr
 
 	for {
 		asked := time.Now()
-		sp.waitingSince.Store(asked.UnixNano())
+		sp.waitingSince.Store(int64(asked.Sub(sp.clockBase)) + 1)
 		binlogEv, err := streamer.GetEvent(ctx)
 		sp.waitingSince.Store(0)
 		if err != nil {
