@@ -113,3 +113,34 @@ func decodeLedger(t *testing.T, c *SkipCounters) map[string]SkipStat {
 	}
 	return m
 }
+
+// A count with no table, after the list was started, leaves a list that does
+// not name every table the count is of (#3621): a reader that judges one
+// table by the list would take the others for untouched. Both ways of
+// recording without a table mark it, and a reason that never names a table
+// stays unmarked, as an empty list already reads as every table.
+func TestRecordSkip_withoutATableAfterTheListMarksItIncomplete(t *testing.T) {
+	check := func(name string, record func(*SkipCounters)) {
+		c := NewSkipCounters(nil)
+		c.RecordSkipAttributed(SkipRowMapFailed, SkipAttribution{Schema: "shop", Table: "orders"})
+		if st := decodeLedger(t, c)[SkipRowMapFailed]; st.TablesTruncated {
+			t.Fatalf("%s: one named table is the whole list", name)
+		}
+		record(c)
+		st := decodeLedger(t, c)[SkipRowMapFailed]
+		if st.Count != 2 || len(st.Tables) != 1 || !st.TablesTruncated {
+			t.Errorf("%s: count %d, tables %v, truncated %v; want 2, the one table, and the list marked incomplete", name, st.Count, st.Tables, st.TablesTruncated)
+		}
+	}
+	check("no attribution", func(c *SkipCounters) { c.RecordSkip(SkipRowMapFailed) })
+	check("an attribution, no table", func(c *SkipCounters) {
+		c.RecordSkipAttributed(SkipRowMapFailed, SkipAttribution{File: "binlog.000042", Pos: 900})
+	})
+
+	c := NewSkipCounters(nil)
+	c.RecordSkipAttributed(SkipStatementFormatDML, SkipAttribution{File: "binlog.000042", Pos: 100, StatementType: "UPDATE"})
+	c.RecordSkipAttributed(SkipStatementFormatDML, SkipAttribution{File: "binlog.000042", Pos: 200, StatementType: "UPDATE"})
+	if st := decodeLedger(t, c)[SkipStatementFormatDML]; st.TablesTruncated || len(st.Tables) != 0 {
+		t.Errorf("a reason that names no table: tables %v, truncated %v", st.Tables, st.TablesTruncated)
+	}
+}

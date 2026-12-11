@@ -578,7 +578,7 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 			out[key] = "the source server's identity changed since the snapshot"
 			continue
 		}
-		if why := tailCaptureLoss(st, cuts[i].sourceRead); why != "" {
+		if why := tableTailCaptureLoss(st, cuts[i].sourceRead, t.Schema, t.Table); why != "" {
 			out[key] = why
 			continue
 		}
@@ -638,7 +638,28 @@ var _ tailSource = (*indexTailSource)(nil)
 // the table's rows were last read from the source, or a record that cannot
 // be read, still refuses. So does a loss an operator acknowledged: the
 // acknowledgement is beside the record (GapAckedAt), not in place of it.
+//
+// It asks about every table at once: any dropped event since sourceRead
+// refuses. One table's tail asks tableTailCaptureLoss.
 func tailCaptureLoss(st *status.StreamStateInfo, sourceRead time.Time) string {
+	return tailCaptureLossOver(st, sourceRead, nil)
+}
+
+// tableTailCaptureLoss is tailCaptureLoss for the tail of one table (#3621):
+// of the events capture dropped, only those that may be schema.table's refuse
+// (skipCoversTable). A table capture leaves out (no primary key, a column of
+// an extension type) has every one of its changes counted in the ledger, and
+// those say nothing of the other tables' tails, which lose nothing by them.
+// A binlog gap, and a record that cannot be read, are of every table.
+func tableTailCaptureLoss(st *status.StreamStateInfo, sourceRead time.Time, schema, table string) string {
+	return tailCaptureLossOver(st, sourceRead, func(sk status.CaptureSkipStat) bool {
+		return skipCoversTable(sk, schema, table)
+	})
+}
+
+// tailCaptureLossOver is the rule of both: covers says which entries of the
+// ledger of dropped events count (nil: all of them).
+func tailCaptureLossOver(st *status.StreamStateInfo, sourceRead time.Time, covers func(status.CaptureSkipStat) bool) string {
 	switch {
 	case st == nil:
 		return "the index has no live capture on record"
@@ -652,9 +673,45 @@ func tailCaptureLoss(st *status.StreamStateInfo, sourceRead time.Time) string {
 		return "the capture's record of dropped events is not readable"
 	}
 	for _, sk := range skips {
+		if covers != nil && !covers(sk) {
+			continue
+		}
 		if sk.Count > 0 && (sk.LastAt.IsZero() || !sk.LastAt.Before(sourceRead)) {
 			return "capture dropped events since the snapshot"
 		}
 	}
 	return ""
+}
+
+// skipCoversTable says whether one entry of the capture's ledger of dropped
+// events (stream_state.capture_skips) may hold a dropped event of
+// schema.table: it names the table, or it does not say which tables it is
+// about. That is an entry with no list (a ledger from before the list, or a
+// reason that is of no one table: a statement-format change, a previous
+// ledger that could not be read) and one whose list is cut short
+// (parser.MaxLedgerTables names, or a count from before the list).
+//
+// Names are compared as metadata.IdentEqualFold compares identifiers:
+// without case, and with the Turkish dotted İ and dotless ı as i, which
+// strings.EqualFold keeps apart from it. The ledger has the names as the
+// binary log spells them and the copy as the source's information_schema
+// does, and a server that compares table names without case
+// (lower_case_table_names 2) need not spell both alike. Folding more than
+// the server does is the safe side here: on one that tells t from T, a drop
+// of one also refuses the other's tail. More refused, never a tail over a
+// dropped event.
+//
+// An entry dates only its newest drop, of whichever table it names, so a
+// table named beside a newer drop of another is refused as well.
+func skipCoversTable(sk status.CaptureSkipStat, schema, table string) bool {
+	if len(sk.Tables) == 0 || sk.TablesTruncated {
+		return true
+	}
+	name := schema + "." + table
+	for _, t := range sk.Tables {
+		if metadata.IdentEqualFold(t, name) {
+			return true
+		}
+	}
+	return false
 }
