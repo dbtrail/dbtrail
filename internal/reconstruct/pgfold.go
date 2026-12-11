@@ -236,7 +236,7 @@ func pgSnapshotFileMetadata(in mergeInput, built map[string]string) map[string]s
 		lsn = in.SourceBaseline.Metadata.LSN
 	}
 	md[baseline.MetaKeyLSN] = strconv.FormatUint(lsn, 10)
-	if v := in.SourceBaseline.Metadata.PGRelation; v != "" {
+	if v := pgPublishedRelation(in); v != "" {
 		md[baseline.MetaKeyPGRelation] = v
 	}
 	if v := in.SourceBaseline.Metadata.RenderGUCs; v != "" {

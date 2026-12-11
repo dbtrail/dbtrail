@@ -130,6 +130,28 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 
 An online schema change tool (`pt-online-schema-change`, `gh-ost`) ends with a `RENAME TABLE`, which still refuses. A full-table `reconstruct` to a dump refuses as before.
 
+### On a PostgreSQL source
+
+A scheduled update of a PostgreSQL copy whose table got a column with `ALTER TABLE ... ADD COLUMN` fills the column in the same way, instead of refusing the table and reading it from the source again ([#3533](https://github.com/dbtrail/dbtrail/issues/3533)). PostgreSQL's stream carries no statement text, so what proves the value is the source's own catalog, which the update reads anyway:
+
+| Column | Value for the rows that were there |
+|---|---|
+| added with no default, or a default that is `NULL`, of any type, nullable, and the table not rewritten since the copy was read | `NULL` |
+| added with a constant default PostgreSQL keeps for the older rows (`pg_attribute.atthasmissing`), of type `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `char` or `uuid`, up to 1 KiB | that default, as PostgreSQL stored it |
+
+A later `SET DEFAULT` does not change the older rows, and neither does the fill. Whether the table was rewritten is told by its `relfilenode`, which PostgreSQL changes on every rewrite: a copy records it from the full read on, so a copy read before this version fills `NULL` columns only after its next full read.
+
+Everything else refuses as before, and the refusal adds why:
+
+- a default PostgreSQL computes per row (`random()`, `now()`, a sequence, an identity column): the `ADD` rewrote the table;
+- a date, time, `bytea`, float or other type with a default (their text depends on session settings), or a default longer than 1 KiB;
+- `NOT NULL` with nothing kept for the older rows;
+- any other change of the table's columns since the copy was read (dropped, retyped, renamed, moved, a column dropped and added again), another table under the name, or the table rewritten (`VACUUM FULL`, `CLUSTER`, an `ALTER` that rewrites);
+- no change of the table after the `ADD` captured before the update's cut: until one is, the update does not know the column came inside its window. A table nothing writes to after the `ALTER TABLE` refuses, as in [#3112](https://github.com/dbtrail/dbtrail/issues/3112);
+- capture lost changes inside the window, or the source did not answer what the older rows hold.
+
+Until the update is published, the PostgreSQL port sends statements on the table to the source (`copy_shape_differs`), as it did before.
+
 ---
 
 ## The schema_changes Table

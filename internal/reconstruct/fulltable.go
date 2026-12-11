@@ -2610,6 +2610,10 @@ type mergeInput struct {
 	// never holds them, so a change carrying one is not a column added after
 	// it, and the output leaves it out like a MySQL generated column.
 	PGGenerated map[string]bool
+	// PGRelationNow, when set, is the shape a PostgreSQL merge publishes in
+	// place of the source baseline's: that one with the columns Added fills
+	// in appended (#3533). The file is still checked against its own.
+	PGRelationNow string
 	// FoldedFrom is when the state this run folds last came from a real read
 	// of the source, and how many folds since (#1570). Every file the run
 	// writes stamps FoldedFrom.Next(). NOT derived from SourceBaseline: with

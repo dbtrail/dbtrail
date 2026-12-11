@@ -135,7 +135,7 @@ type pgQdRun struct {
 // pgQdScenario creates the busy table and tables, takes the full read, runs
 // alters on the tables (which stay quiet afterwards), writes to the busy
 // table, and lets the schedule's slot and whatever it starts come to rest.
-func pgQdScenario(t *testing.T, tables []pgQdTable, columns map[string]string, alters []string) pgQdRun {
+func pgQdScenario(t *testing.T, tables []pgQdTable, columns map[string]string, alters []string, writes ...bool) pgQdRun {
 	t.Helper()
 	testutil.SkipIfNoMySQL(t)
 	baseDSN := testutil.SkipIfNoPostgres(t)
@@ -236,7 +236,7 @@ func pgQdScenario(t *testing.T, tables []pgQdTable, columns map[string]string, a
 	})
 	// The quiet tables stayed quiet as far as capture knows.
 	var quietEvents int
-	if err := idx.QueryRowContext(ctx, "SELECT COUNT(*) FROM binlog_events WHERE table_name <> ?", pgQdBusy).Scan(&quietEvents); err != nil || quietEvents != 0 {
+	if err := idx.QueryRowContext(ctx, "SELECT COUNT(*) FROM binlog_events WHERE table_name <> ?", pgQdBusy).Scan(&quietEvents); err != nil || (quietEvents != 0 && len(writes) == 0) {
 		t.Fatalf("capture recorded %d changes of the tables that were to stay quiet (err %v)", quietEvents, err)
 	}
 

@@ -36,6 +36,12 @@ type tableInfo struct {
 	// (#1596 slice 1). It equals the RelationID pgoutput puts on every
 	// message for this table and survives a rename (#2441).
 	OID uint32
+	// RelFileNode is pg_class.relfilenode, read with OID (#3533): PostgreSQL
+	// gives a table a new one each time it rewrites it (an ADD COLUMN with a
+	// volatile default, an ALTER of a column's type, VACUUM FULL, CLUSTER,
+	// TRUNCATE), so an unchanged one proves no rewrite since it was read.
+	// 0 for a partitioned table's parent, which has no storage.
+	RelFileNode uint32
 
 	// Columns are the live, non-dropped, non-generated columns in attnum
 	// order, resolved inside the snapshot transaction (loadColumns).
@@ -64,7 +70,7 @@ func discoverTables(ctx context.Context, conn *pgx.Conn, publication string, fil
 	}
 
 	rows, err := conn.Query(ctx, `
-		SELECT pt.schemaname, pt.tablename, c.relkind = 'p', c.relispartition, c.oid
+		SELECT pt.schemaname, pt.tablename, c.relkind = 'p', c.relispartition, c.oid, c.relfilenode
 		FROM pg_publication_tables pt
 		JOIN pg_namespace n ON n.nspname = pt.schemaname
 		JOIN pg_class c ON c.relname = pt.tablename AND c.relnamespace = n.oid
@@ -78,7 +84,7 @@ func discoverTables(ctx context.Context, conn *pgx.Conn, publication string, fil
 	var tables []tableInfo
 	for rows.Next() {
 		var t tableInfo
-		if err := rows.Scan(&t.Schema, &t.Table, &t.PartitionParent, &t.LeafPartition, &t.OID); err != nil {
+		if err := rows.Scan(&t.Schema, &t.Table, &t.PartitionParent, &t.LeafPartition, &t.OID, &t.RelFileNode); err != nil {
 			return nil, fmt.Errorf("pgbaseline: scanning tables of publication %q: %w", publication, err)
 		}
 		if !filters.Matches(t.Schema, t.Table) {
