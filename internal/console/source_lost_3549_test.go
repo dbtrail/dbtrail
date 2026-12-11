@@ -160,8 +160,18 @@ func TestSourceLostOnScreen_3549(t *testing.T) {
 	if !strings.HasPrefix(lost.Cards[0].Title, "Capture cannot reach the source, and keeps reconnecting") {
 		t.Errorf("lost: title %q says stopped while capture keeps reconnecting", lost.Cards[0].Title)
 	}
-	if !strings.Contains(lost.Screen, "reconnecting") {
-		t.Errorf("lost: the flow drawing does not say reconnecting: %q", lost.Screen)
+	// The drawing's capture piece (not the card, which says it too).
+	drawn := false
+	for _, p := range lost.Pieces {
+		if p.Line == "reconnecting" {
+			drawn = true
+		}
+		if p.Line == "stopped" {
+			t.Errorf("lost: the flow drawing says stopped: %+v", p)
+		}
+	}
+	if !drawn {
+		t.Errorf("lost: the flow drawing does not say reconnecting: %+v", lost.Pieces)
 	}
 	if !strings.HasPrefix(cards["pg-retrying"].Cards[0].Title, "Capture stopped") {
 		t.Errorf("a failed capture without the code changed its title: %q", cards["pg-retrying"].Cards[0].Title)
