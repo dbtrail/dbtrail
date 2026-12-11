@@ -142,7 +142,7 @@ notes=$(helm template t "$tmp/c" --show-only templates/notes.yaml) || fail "the 
 has "$notes" "server add --defaults-file /dev/stdin"
 has "$notes" "[dbtrail-forward]"
 has "$notes" "2 days"
-has "$notes" "run client --rm -it --image=mysql:8.4.9 -- mysql -h t-mysql -P 3309 -u shop@copy -p"
+has "$notes" "run client --rm -it --image=mysql:8.4.9 -- mysql -h t-mysql -P 3309 -u shop@copy -p --default-character-set=utf8mb4"
 has "$notes" "type it even"
 hasnot "$notes" "-u dbtrail -p --name"
 

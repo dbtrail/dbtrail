@@ -181,6 +181,17 @@ type monitorJob struct {
 	// (captureLine, #3537).
 	failReason string
 	failures   uint64
+	// sourceLostSince is when this run's MySQL stream last received anything
+	// from its source, set while it is cut off from it (the OnSourceLost hook,
+	// #3549), zero otherwise; sourceLostReason says why. The run goes on (the
+	// replication client reconnects by itself), so the stored state does not
+	// change: snapshot and captureLine show it as a failure the capture
+	// retries. Cleared by progress, which a stream cut off from its source
+	// does not report, and by every state change through set. A stored
+	// failure (fail) wins over it while it lasts, and its retry goes through
+	// set("pending").
+	sourceLostSince  time.Time
+	sourceLostReason string
 }
 
 func (j *monitorJob) set(state, lastErr string) {
@@ -193,6 +204,7 @@ func (j *monitorJob) set(state, lastErr string) {
 	j.retrying = false
 	j.errCode = ""
 	j.phase, j.phaseDetail = "", "" // a state change ends whatever startup step was running
+	j.sourceLostSince, j.sourceLostReason = time.Time{}, ""
 	if state == "pending" {
 		j.sourceConnected = false // every run connects again
 	}
@@ -231,6 +243,7 @@ func (j *monitorJob) progress() {
 	j.mu.Lock()
 	j.lastProgress = time.Now().UTC()
 	j.failReason = ""
+	j.sourceLostSince, j.sourceLostReason = time.Time{}, ""
 	if j.state == "pending" {
 		j.state, j.lastErr, j.since = "running", "", j.lastProgress
 		j.phase, j.phaseDetail = "", "" // capture is producing: no startup step is still running
@@ -324,6 +337,41 @@ func (j *monitorJob) setPhaseDetail(detail string) {
 	j.mu.Unlock()
 }
 
+// sourceLost records that this run's stream is cut off from its source
+// (streamrun's OnSourceLost, #3549). The first report of an outage counts as
+// one failure (the status line's errors); the next ones, one per checkpoint
+// until the source is back, only update the reason.
+func (j *monitorJob) sourceLost(since time.Time, reason string) {
+	j.mu.Lock()
+	if j.sourceLostSince.IsZero() {
+		j.failures++
+	}
+	j.sourceLostSince, j.sourceLostReason = since.UTC(), reason
+	j.mu.Unlock()
+}
+
+// sourceLostLive reports whether this run's stream is cut off from its source
+// right now: the hook said so and the run it came from is still the job's
+// (a stored failure or a stop ends that run; its retry clears the fields).
+// Called with j.mu held.
+func (j *monitorJob) sourceLostLive() bool {
+	return !j.sourceLostSince.IsZero() && (j.state == "running" || j.state == "pending")
+}
+
+// sourceLostMessage is the error a stream cut off from its source shows:
+// since when and why, and for how long when now is not zero. It ends in
+// "(retrying)", as every failure capture retries does. The console's text
+// leaves the length out: it would change on every read, and the Overview
+// keys its card on the text. Called with j.mu held.
+func (j *monitorJob) sourceLostMessage(now time.Time) string {
+	lasted := ""
+	if !now.IsZero() {
+		lasted = " for " + spanWords(now.Sub(j.sourceLostSince))
+	}
+	return fmt.Sprintf("no data from the source%s (since %s): %s. Capture reconnects by itself and resumes from where it stopped when the source is back (retrying)",
+		lasted, j.sourceLostSince.Format(time.RFC3339), j.sourceLostReason)
+}
+
 func (j *monitorJob) markLostPosition(detail string) {
 	j.mu.Lock()
 	j.lostPosition = detail
@@ -340,6 +388,7 @@ func (j *monitorJob) streamHooks() *streamrun.Hooks {
 		OnPhase:           j.setPhase,
 		OnPhaseDetail:     j.setPhaseDetail,
 		OnRunStart:        j.newPass,
+		OnSourceLost:      j.sourceLost,
 	}
 }
 
@@ -372,6 +421,27 @@ func (j *monitorJob) snapshot() console.MonitorStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	st := console.MonitorStatus{State: j.state, LastError: j.lastErr, SourceConnected: j.sourceConnected, Retrying: j.retrying, Phase: j.phase, PhaseDetail: j.phaseDetail, ErrorCode: j.errCode, FlavorWarning: j.flavorWarning}
+	if j.sourceLostLive() {
+		if j.lostPosition != "" {
+			// A recorded data loss beats the outage, and both are said
+			// (#3549): the loss is what Stop acknowledges, so it must never
+			// be hidden behind an outage whose fix is "press Stop".
+			// lost_position is a live state on every screen (Stop, not Start).
+			st.State = "lost_position"
+			st.LastError = j.lostPosition + ". Also: " + j.sourceLostMessage(time.Time{})
+			if !j.since.IsZero() {
+				st.Since = j.since.Format(time.RFC3339)
+			}
+			return st
+		}
+		// Cut off from the source (#3549): a failure capture retries, never
+		// "stalled", which says the stream is connected and needs a restart.
+		// The code tells a screen the run is alive: Stop, not Start.
+		st.State, st.Retrying, st.ErrorCode = "failed", true, console.MonitorErrSourceLost
+		st.LastError = j.sourceLostMessage(time.Time{})
+		st.Since = j.sourceLostSince.Format(time.RFC3339)
+		return st
+	}
 	if j.state == "running" {
 		if idle := time.Since(j.lastProgress); !j.lastProgress.IsZero() && idle > monitorStalledAfter {
 			st.State = "stalled"

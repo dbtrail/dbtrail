@@ -152,7 +152,26 @@ func LoadEnvFile() { envOnce.Do(loadEnvFile) }
 // Then it reads the option file (/etc/dbtrail/dbtrail.cnf), for what is
 // still unset.
 func loadEnvFile() {
-	paths := []string{".bintrail.env"}
+	loadEnvFiles()
+	loadOptionFile()
+}
+
+// NoWorkdirEnvFileEnv, set to 1 in the environment a program is started
+// with, makes it skip .bintrail.env in the working folder (#3606). A command
+// that starts another of these programs on someone's behalf sets it:
+// `dbtrail export iceberg`, run as root, starts bintrail in whatever folder
+// the caller stood in, and whoever can write there would otherwise choose
+// that program's settings (where it writes, which S3 endpoint it talks to)
+// with a file of theirs. config.env in the home folder and the option file
+// are still read: they are the caller's own and the administrator's.
+const NoWorkdirEnvFileEnv = "BINTRAIL_NO_WORKDIR_ENV_FILE"
+
+// loadEnvFiles reads the first env file found, as loadEnvFile describes.
+func loadEnvFiles() {
+	var paths []string
+	if os.Getenv(NoWorkdirEnvFileEnv) != "1" {
+		paths = append(paths, ".bintrail.env")
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		paths = append(paths, filepath.Join(home, ".config", "bintrail", "config.env"))
 	}
@@ -173,7 +192,6 @@ func loadEnvFile() {
 		envFileUsed.Store(p)
 		break // use first found
 	}
-	loadOptionFile()
 }
 
 // parseAndSetEnv parses key=value lines from data and sets them as

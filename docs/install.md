@@ -250,7 +250,12 @@ What it does, in order, and what it prints for each step:
    `/var/log/dbtrail-install.log`, not to the screen.
 3. Downloads the `bintrail-console` package of the newest release (or the one
    `DBTRAIL_REF=v0.154.1` names), the `.deb` or the `.rpm`, checks it against
-   the release's `checksums.txt`, and installs it.
+   the release's `checksums.txt`, and installs it. For MySQL servers it does
+   the same with the `bintrail` package of that release, which holds the
+   program `sudo dbtrail export iceberg <server>` runs
+   ([Iceberg export](./iceberg-export.md#on-a-server-installed-without-docker)).
+   A `bintrail` package newer than the release, installed by hand, is left as
+   it is: the installer says so and goes on.
 4. Sets up the **history store** (below) and writes its address in
    `/etc/bintrail/bintrail-console.env`.
 5. For MySQL servers, installs mydumper 1.0.3-1 (the build the Docker image
@@ -363,6 +368,7 @@ later finds it (the history, the servers you added, the login):
 ```sh
 sudo systemctl disable --now bintrail-console bintrail-router bintrail-pg-router dbtrail-history
 sudo apt-get remove bintrail-console      # with dnf: sudo rpm -e bintrail-console
+sudo apt-get remove bintrail              # with dnf: sudo rpm -e bintrail
 sudo rm -rf /opt/dbtrail-history
 sudo rm -f /etc/systemd/system/dbtrail-history.service /etc/systemd/system/bintrail-console.service.d/history-store.conf
 sudo systemctl daemon-reload
@@ -378,12 +384,18 @@ To remove everything, the history too, run the commands above, then:
 
 ```sh
 sudo apt-get purge bintrail-console
+sudo apt-get purge bintrail
 sudo rm -rf /var/lib/dbtrail-history /etc/dbtrail-history /var/lib/bintrail
 sudo userdel dbtrail-history
 ```
 
 On the dnf systems, `rpm -e` keeps the settings files, so the first line there is
 `sudo rm -rf /etc/bintrail /etc/dbtrail` instead.
+
+`bintrail` is the Iceberg export program, a package of its own. An
+installation for PostgreSQL servers, or one made before the installer brought
+it, does not have it: its line then answers that the package is not there,
+and the other lines are not affected.
 
 mydumper, if the installer put it there, stays: `sudo apt-get purge mydumper`
 (with dnf, `sudo rpm -e mydumper`) removes it.

@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"context"
 	"sort"
+	"time"
 )
 
 // What the capture status line says about a server whose capture is not
@@ -15,7 +16,8 @@ import (
 type captureLineState struct {
 	// state is "" for a capture running as usual, "failed" for one whose
 	// last run failed and that has not saved progress since (retrying or
-	// not), "stopped" for one that is not running on purpose.
+	// not) or whose stream is cut off from its source (#3549), "stopped" for
+	// one that is not running on purpose.
 	state string
 	// reason is the last run's error.
 	reason   string
@@ -36,6 +38,12 @@ func (j *monitorJob) captureLine() captureLineState {
 	switch {
 	case j.state == "stopped":
 		l.state = "stopped"
+	case j.sourceLostLive():
+		// The run goes on while its client reconnects (#3549). Ahead of
+		// failReason, which may still hold an earlier run's error (only
+		// progress clears it): the line says what the console says.
+		l.state, l.retrying = "failed", true
+		l.reason = j.sourceLostMessage(time.Now())
 	case j.failReason != "":
 		l.state, l.reason = "failed", j.failReason
 		// Pending after a failure is the retry itself.

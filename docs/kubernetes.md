@@ -146,12 +146,20 @@ copy. For an application or a BI tool, connect as `shop`. The user
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo
-kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop@copy -p
+kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop@copy -p --default-character-set=utf8mb4
 ```
 
 The client asks for the password before kubectl shows its output: type it
 even when no question shows, then Enter. An Enter pressed to bring up the
 prompt is taken as an empty password.
+
+Keep `--default-character-set=utf8mb4`. The `mysql` client takes its character
+set from the locale, and a pod, a container or a cron job usually has none: the
+client then asks for `latin1`, and the port sends every heavy statement of `shop`
+to your MySQL, because the copy answers in utf8mb4 (the port's log says
+`character_set_results = latin1`). Measured on a 5.8 GB source: the same three
+reports took 23 to 121 seconds on MySQL that way, and 3 to 6 seconds from the
+copy with the option.
 
 An application takes it with a `secretKeyRef` to the key `port-password`. DBTrail
 also makes a password of its own when the first server is added; both open the

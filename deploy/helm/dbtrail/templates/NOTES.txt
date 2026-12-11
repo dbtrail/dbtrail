@@ -23,7 +23,7 @@ statements those tools send on their own, such as ROLLBACK and SHOW GRANTS.
 The password, then a client in a pod of its own:
 
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d; echo
-  kubectl -n {{ .Release.Namespace }} run client --rm -it --image=mysql:8.4.9 -- mysql -h {{ .Release.Name }}-mysql -P 3309 -u shop@copy -p
+  kubectl -n {{ .Release.Namespace }} run client --rm -it --image=mysql:8.4.9 -- mysql -h {{ .Release.Name }}-mysql -P 3309 -u shop@copy -p --default-character-set=utf8mb4
 
 The client asks for the password before kubectl shows its output: type it even
 when no question shows.
