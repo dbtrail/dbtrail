@@ -749,24 +749,24 @@ func TestExportIceberg3606_theVersionTheProgramMustBe(t *testing.T) {
 			info: func() (*debug.BuildInfo, bool) {
 				return &debug.BuildInfo{Deps: []*debug.Module{core("v0.169.1", false)}}, true
 			}},
-		{name: "embedded, a release of the module", own: "0.76.0", want: "0.169.1", info: embeds(other, core("v0.169.1", false))},
-		{name: "embedded, the module built from a folder", own: "0.76.0", want: "dev", info: embeds(core("(devel)", false))},
-		{name: "embedded, the module replaced", own: "0.76.0", want: "dev", info: embeds(core("v0.169.1", true))},
-		{name: "embedded, a commit with no tag", own: "0.76.0", want: "dev", info: embeds(core("v0.169.2-0.20261211152213-a4cc87e498f9", false))},
-		{name: "embedded, a version with something after it", own: "0.76.0", want: "dev", info: embeds(core("v0.170.0-rc.1", false))},
-		{name: "embedded, the module with no version", own: "0.76.0", want: "dev", info: embeds(core("", false))},
-		{name: "another main module without this one", own: "0.76.0", want: "0.76.0", info: embeds(other, nil)},
+		{name: "embedded, a release of the module", own: "3.4.5", want: "0.169.1", info: embeds(other, core("v0.169.1", false))},
+		{name: "embedded, the module built from a folder", own: "3.4.5", want: "dev", info: embeds(core("(devel)", false))},
+		{name: "embedded, the module replaced", own: "3.4.5", want: "dev", info: embeds(core("v0.169.1", true))},
+		{name: "embedded, a commit with no tag", own: "3.4.5", want: "dev", info: embeds(core("v0.169.2-0.20261211152213-a4cc87e498f9", false))},
+		{name: "embedded, a version with something after it", own: "3.4.5", want: "dev", info: embeds(core("v0.170.0-rc.1", false))},
+		{name: "embedded, the module with no version", own: "3.4.5", want: "dev", info: embeds(core("", false))},
+		{name: "another main module without this one", own: "3.4.5", want: "3.4.5", info: embeds(other, nil)},
 	} {
 		if got := exportNeededVersion(tc.own, tc.info); got != tc.want {
 			t.Errorf("%s: the program must be %q, want %q", tc.name, got, tc.want)
 		}
 	}
 
-	// End to end, for a program that embeds consoleapp as 0.76.0 over the
+	// End to end, for a program that embeds consoleapp as 3.4.5 over the
 	// module at v0.169.1: the bintrail of 0.169.1 runs, and another is
 	// refused by the module's version, never by the embedding program's.
 	f := newExportFixture(t)
-	need := exportNeededVersion("0.76.0", embeds(core("v0.169.1", false)))
+	need := exportNeededVersion("3.4.5", embeds(core("v0.169.1", false)))
 	var run exportRun
 	deps := exportTestDeps(&run, "/usr/bin/bintrail", false)
 	deps.ownVersion = need
@@ -777,7 +777,7 @@ func TestExportIceberg3606_theVersionTheProgramMustBe(t *testing.T) {
 	run = exportRun{}
 	deps.version = func(string) (string, error) { return "0.168.0", nil }
 	err := runExportIceberg(f.client(), "shop", nil, deps)
-	if err == nil || run.n != 0 || !strings.Contains(err.Error(), "is version 0.168.0, older than the 0.169.1 this command needs") || strings.Contains(err.Error(), "0.76.0") {
+	if err == nil || run.n != 0 || !strings.Contains(err.Error(), "is version 0.168.0, older than the 0.169.1 this command needs") || strings.Contains(err.Error(), "3.4.5") {
 		t.Errorf("embedded, another bintrail: err %v, ran %d", err, run.n)
 	}
 	// With no program there, the version to install is the module's too.
@@ -786,7 +786,7 @@ func TestExportIceberg3606_theVersionTheProgramMustBe(t *testing.T) {
 		d.ownVersion = need
 		return d
 	}())
-	if err == nil || !strings.Contains(err.Error(), "Install the bintrail package of version 0.169.1 (") || strings.Contains(err.Error(), "0.76.0") {
+	if err == nil || !strings.Contains(err.Error(), "Install the bintrail package of version 0.169.1 (") || strings.Contains(err.Error(), "3.4.5") {
 		t.Errorf("embedded, no bintrail: %v", err)
 	}
 	// A build with no version names none to install.
