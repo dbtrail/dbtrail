@@ -1186,13 +1186,18 @@ func (s *Server) handleServersDelete(w http.ResponseWriter, r *http.Request) {
 
 // monitorActive reports whether the supervisor has a live (running or
 // starting) stream for the entry. Always false on the standalone console.
+// A MySQL stream cut off from its source reads failed (MonitorErrSourceLost,
+// #3549) but its run is alive and still reconnects to the source it has: it
+// counts as live, so its source is not changed or deleted under it.
 func (s *Server) monitorActive(id string) bool {
 	if s.monitorCtrl == nil {
 		return false
 	}
-	switch s.monitorCtrl.Status(id).State {
+	switch st := s.monitorCtrl.Status(id); st.State {
 	case "running", "pending":
 		return true
+	case "failed":
+		return st.ErrorCode == MonitorErrSourceLost
 	}
 	return false
 }

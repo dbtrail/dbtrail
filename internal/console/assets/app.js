@@ -146,7 +146,12 @@ const MON_PHASES = {
 // cause instead of the generic line. Keyed by the code, never by error text.
 const MON_ERROR_TITLES = {
   same_replication_id: "something else is reading this database's changes with the same replication id, so the two keep disconnecting each other; stop capture for this server in one of the two installations",
+  source_lost: "capture receives nothing from the source and reconnects on its own; it resumes where it stopped once the source answers",
 };
+
+// SOURCE_LOST_FIX is what to do about a capture that receives nothing from its
+// source: the daemon's first-run fix for the same code says the same.
+const SOURCE_LOST_FIX = "Capture reconnects on its own and resumes where it stopped once the source answers. If the source moved to a new address or the capture user's password changed, press Stop on this server in Servers, then Edit, enter the new address or password, Save, and press Start.";
 
 // monitorChip renders the monitoring chip for a server row, phase included.
 // Both the Servers list and the Settings list call it, so the two cannot drift.
@@ -2007,7 +2012,7 @@ function ovFlowModel(inp) {
   if (serverUnknown || cov.continuity === "unavailable") {
     capture = piece(arrow, "warn", "state could not be read", serverUnknown ? "the server list did not answer" : "");
   } else if (mstate === "failed") {
-    capture = piece(arrow, "bad", "stopped", mon.since ? "since " + flowHHMM(mon.since) : "");
+    capture = piece(arrow, "bad", mon.error_code === "source_lost" ? "reconnecting" : "stopped", mon.since ? "since " + flowHHMM(mon.since) : "");
     cut = { at: lastIndexed, piece: "capture" };
     // #1708: decided by the code the daemon sends, never by the error text.
     // No Start for this cause: starting again does not end the cleanup it is
@@ -2019,16 +2024,24 @@ function ovFlowModel(inp) {
     // closed. No Start while the daemon retries: starting here only
     // disconnects the other reader sooner.
     const sameId = mon.error_code === "same_replication_id";
-    cards.push({ kind: "capture-failed", key: sameId ? sid + "|failed|same_replication_id" : sid + "|failed|" + (mon.since || "") + "|" + (mon.last_error || ""), tone: "bad",
-      title: "Capture stopped" + (lastIndexed ? " " + lastIndexed : ""),
+    // A capture that receives nothing from its source (#3549) is alive and
+    // reconnects by itself: Start does nothing for it. Its text follows the
+    // client's latest error, so the card is keyed on the outage (since), and
+    // a card closed once stays closed until the next outage.
+    const sourceLost = mon.error_code === "source_lost";
+    cards.push({ kind: "capture-failed", key: sameId ? sid + "|failed|same_replication_id"
+      : sourceLost ? sid + "|failed|source_lost|" + (mon.since || "")
+      : sid + "|failed|" + (mon.since || "") + "|" + (mon.last_error || ""), tone: "bad",
+      title: (sourceLost ? "Capture cannot reach the source, and keeps reconnecting" : "Capture stopped") + (lastIndexed ? " " + lastIndexed : ""),
       lines: sameId ? sameReplicationIdLines(!!mon.retrying)
+        : sourceLost ? [mon.last_error || "DBTrail reported no error text.", SOURCE_LOST_FIX]
         : earlierCleanup
         ? ["An earlier run's write to the index is still running. " + (mon.retrying
           ? "DBTrail checks again on its own, and capture starts when it finishes."
           : "Capture stays stopped. Start it from Servers once it finishes.")].concat(mon.last_error ? [mon.last_error] : [])
         : [mon.last_error || "DBTrail reported no error text."],
       raw: sameId ? (mon.last_error || "") : "",
-      actions: earlierCleanup || (sameId && mon.retrying) ? [{ label: "Details", run: "status" }]
+      actions: earlierCleanup || sourceLost || (sameId && mon.retrying) ? [{ label: "Details", run: "status" }]
         : [{ label: "Start", primary: true, run: "start" }, { label: "Details", run: "status" }] });
   } else if (mstate === "stalled" || mstate === "lost_position") {
     capture = piece(arrow, "bad", mstate === "stalled" ? "stalled" : "position lost", lastIndexed ? "last change " + lastIndexed : "");
@@ -7850,6 +7863,11 @@ function snapshotHeroTone(b, cov, cur) {
   if (!snap) return { tone: "none", why: "", link: "" };
   const sch = b.schedule;
   const mstate = (cur && cur.kind === "registry" && cur.monitor_state) || "";
+  if (mstate === "failed" && cur.monitor_error_code === "source_lost") {
+    // #3549: the run is alive and reconnects by itself; "stopped" would send
+    // the reader to Start, which does nothing for it.
+    return { tone: "bad", why: "Capture cannot reach the source and keeps reconnecting, so nothing new reaches the copy.", link: "overview" };
+  }
   if (/^(failed|stalled|lost_position|stopped)$/.test(mstate)) {
     return { tone: "bad", why: "Capture is " + (mstate === "lost_position" ? "lost" : mstate === "stalled" ? "stalled" : "stopped") + ", so nothing new reaches the copy.", link: "overview" };
   }
@@ -18290,6 +18308,14 @@ async function refreshServersList() {
 
 function isLiveMonitorState(st) { return st === "running" || st === "pending" || st === "stalled" || st === "lost_position"; }
 
+// monitorRowLive is whether a server's row offers Stop rather than Start. A
+// MySQL capture that receives nothing from its source reads failed (error
+// code "source_lost", #3549), but its run is alive and reconnects by itself:
+// Start does nothing for it, and Stop is what ends it.
+function monitorRowLive(s) {
+  return isLiveMonitorState(s.monitor_state) || (s.monitor_state === "failed" && s.monitor_error_code === "source_lost");
+}
+
 function serverRow(s) {
   const item = el("div", { class: "srv-item" });
   const nm = el("span", { class: "nm" },
@@ -18319,7 +18345,7 @@ function serverRow(s) {
   const acts = el("span", { class: "acts row-acts" });
   const monitorable = capsCache.monitor && s.has_source && s.kind !== "ephemeral";
   if (monitorable) {
-    const running = isLiveMonitorState(s.monitor_state);
+    const running = monitorRowLive(s);
     acts.append(el("button", { class: "btn btn-sm", type: "button", text: running ? "Stop" : "Start",
       onclick: () => running ? stopMonitorRow(s.id) : startMonitorRow(s.id) }));
   }
@@ -20178,7 +20204,8 @@ async function saveServer(form) {
 
   // Zero-terminal auto-start: a monitor-capable process with a source DSN starts
   // streaming on save (after preflight). Doctor warnings keep the form open.
-  if (capsCache.monitor && saved.has_source && !isLiveMonitorState(saved.monitor_state)) {
+  // A capture that lost its source is live too (#3549): Start does nothing for it.
+  if (capsCache.monitor && saved.has_source && !monitorRowLive(saved)) {
     formMsg("Running startup checks…", false);
     const res = await startMonitor(saved.id);
     await refreshServersList();

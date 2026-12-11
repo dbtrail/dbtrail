@@ -124,6 +124,9 @@ type streamState struct {
 	// stamp says nothing about (#2556). One-shot: a successful save clears
 	// it, since the advanced state can become the running one.
 	clearCaughtUp bool
+	// link says whether the stream still receives from its source (#3549);
+	// nil = it is not known, and every save counts as progress.
+	link *sourceLink
 
 	// accGTID is the in-memory accumulated GTID set (GTID mode only).
 	// It is serialized to gtidSet on checkpoint. Typed as the gomysql.GTIDSet
@@ -2102,9 +2105,7 @@ func streamLoop(
 			// keeps it, so the next tick retries with the same read time.
 			state.caughtUpReadAt = time.Time{}
 			m.CheckpointSaves.Inc()
-			if hooks != nil && hooks.OnCheckpoint != nil {
-				hooks.OnCheckpoint()
-			}
+			reportCheckpoint(hooks, state.link, time.Now())
 			level := slog.LevelInfo
 			if often {
 				level = slog.LevelDebug
@@ -2398,7 +2399,9 @@ type Config struct {
 type Hooks struct {
 	// OnCheckpoint fires after every successful checkpoint save — the
 	// "attached and healthy" signal (the ticker checkpoints even with zero
-	// events, so an idle source still reports progress).
+	// events, so an idle source still reports progress). Not while the
+	// stream receives nothing from its source: such a save fires
+	// OnSourceLost instead (#3549).
 	OnCheckpoint func()
 	// OnIndexed fires after every successful batch flush with rows written.
 	OnIndexed func(n int64)
@@ -2433,6 +2436,14 @@ type Hooks struct {
 	// hands the flavor to other work (extension source jobs) takes it from
 	// here, not from the declared Config.Flavor, which may be empty.
 	OnFlavorResolved func(flavor string)
+	// OnSourceLost fires instead of OnCheckpoint when a checkpoint is saved
+	// while the stream has received nothing from its source for longer than
+	// two heartbeat periods (#3549): the replication client reconnects by
+	// itself and without limit, so One keeps running and the save only writes
+	// the position again. since is when the stream last received anything;
+	// reason says why in words (the client's last error, when it logged one).
+	// The next OnCheckpoint or OnIndexed means the source is back.
+	OnSourceLost func(since time.Time, reason string)
 }
 
 // FlavorOnce wraps fn for use as Hooks.OnFlavorResolved by a caller that runs
@@ -3499,6 +3510,12 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// ── 8. Start sync ───────────────────────────────────────────────────────────────
 	// startBinlogSync carries the --ssl-mode preferred plaintext downgrade
 	// (#947), shared with the #2172 file check so the two cannot differ.
+	// The stream's own client keeps its last error, which says why when the
+	// stream loses its source (#3549). Set here, not with the rest of
+	// syncerCfg: the #2172 file check uses the same settings and its errors
+	// belong to no outage of the stream.
+	syncerErrs := newSyncerErrors()
+	syncerCfg.Logger = syncerErrs.logger(slog.Default().Handler())
 	syncer, streamer, startErr := startBinlogSync(syncerCfg, cfg.SSLMode, startStreamer)
 	defer syncer.Close()
 	if startErr != nil {
@@ -3583,6 +3600,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// Every file the stream enters reports its identity; the checkpoint
 	// stores the one of the file it names (#2172).
 	sp.SetFileOpenedHook(state.fileIdents.set)
+	state.link = &sourceLink{waiting: sp.WaitingSince, errs: syncerErrs, dsn: cfg.SourceDSN}
 	idx := indexer.New(indexDB, cfg.BatchSize)
 
 	// ── 11. DDL auto-snapshot hook — registered BEFORE Run starts so even a
