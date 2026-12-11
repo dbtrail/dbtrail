@@ -359,6 +359,9 @@ var table = []Entry{
 	// A process starting a SQL worker or a verify child marks it with these.
 	{Env: "BINTRAIL_SQL_SANDBOX_WORKER", Kind: Internal},
 	{Env: "BINTRAIL_VERIFY_CHILD_LOG_LEVEL", Kind: Internal},
+	// `dbtrail export iceberg` starts bintrail with this, so it does not read
+	// .bintrail.env of the folder the caller stood in (#3606).
+	{Env: "BINTRAIL_NO_WORKDIR_ENV_FILE", Kind: Internal},
 	// The Helm charts tell the console container its namespace and the
 	// port's Service, for the client pod line the dbtrail commands print (#3556).
 	{Env: "BINTRAIL_K8S_NAMESPACE", Kind: Internal},

@@ -38,8 +38,11 @@ echo "apt-get $*" >> "$STUB_LOG"
 echo "needrestart=${NEEDRESTART_SUSPEND:-unset} for apt-get $1" >> "$STUB_LOG"
 # A package that moves /etc/mysql/my.cnf, as mariadb-common does.
 [ -n "$STUB_MOVE_MYCNF" ] && [ "$1" = install ] && [ -L "$DBTRAIL_ROOT/etc/mysql/my.cnf" ] && ln -sfn "$DBTRAIL_ROOT/etc/mysql/mariadb.cnf" "$DBTRAIL_ROOT/etc/mysql/my.cnf"
-for a in "$@"; do last=$a; done
-case "$last" in
+for a in "$@"; do
+case "$a" in
+  */bintrail_*.deb)
+    # apt does not move a package back to an older version under -y.
+    [ -z "$STUB_BINTRAIL_NEWER" ] || { echo "E: Packages were downgraded and -y was used without --allow-downgrades."; exit 100; } ;;
   *bintrail-console_*.deb)
     # What the package's postinstall does with its settings file.
     if [ ! -e "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env" ]; then
@@ -47,6 +50,7 @@ case "$last" in
       install -m 0600 "$ENV_TEMPLATE" "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env"
     fi ;;
 esac
+done
 exit 0
 `,
 	// apt-cache policy: a t64 name is only referred to by another package
@@ -81,19 +85,23 @@ case "$1" in
   -q) [ -e "$db/$last" ] || { echo "package $last is not installed"; exit 1; }
       [ "$2" = --qf ] && cat "$db/$last"
       exit 0 ;;
-  -U) case "${last##*/}" in
+  -U) for a in "$@"; do case "${a##*/}" in
         bintrail-console_*.rpm)
-          v=${last##*/bintrail-console_}; printf '%s' "${v%%_linux*}" > "$db/bintrail-console"
+          v=${a##*/bintrail-console_}; printf '%s' "${v%%_linux*}" > "$db/bintrail-console"
           if [ ! -e "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env" ]; then
             mkdir -p "$DBTRAIL_ROOT/etc/bintrail"
             install -m 0600 "$ENV_TEMPLATE" "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env"
           fi ;;
+        bintrail_*.rpm)
+          # rpm does not either, without --oldpackage.
+          [ -z "$STUB_BINTRAIL_NEWER" ] || { echo "package bintrail-9.9.9 (which is newer than this one) is already installed"; exit 1; }
+          v=${a##*/bintrail_}; printf '%s' "${v%%_linux*}" > "$db/bintrail" ;;
         mydumper-*.rpm)
           : > "$db/mydumper"
           mkdir -p "$DBTRAIL_ROOT/usr/bin"
           echo "echo 'mydumper v1.0.3-1, built against MySQL 8.0.39'" > "$DBTRAIL_ROOT/usr/bin/mydumper"
           chmod 0755 "$DBTRAIL_ROOT/usr/bin/mydumper" ;;
-      esac ;;
+      esac; done ;;
 esac
 exit 0
 `,
@@ -191,7 +199,7 @@ done
 echo "curl $url" >> "$STUB_LOG"
 case "$url" in
   https://api.github.com/repos/dbtrail/dbtrail/releases/latest) printf '%s' "$STUB_RELEASE_BODY" ;;
-  */checksums.txt) for a in amd64 arm64; do for k in deb rpm; do printf '%s  bintrail-console_0.130.0_linux_%s.%s\n' "$STUB_SHA_PKG" "$a" "$k"; done; done > "$out" ;;
+  */checksums.txt) for n in ${STUB_RELEASE_PKGS:-bintrail bintrail-console}; do for a in amd64 arm64; do for k in deb rpm; do printf '%s  %s_0.130.0_linux_%s.%s\n' "$STUB_SHA_PKG" "$n" "$a" "$k"; done; done; done > "$out" ;;
   *.deb) echo deb > "$out" ;;
   *.rpm) echo rpm > "$out" ;;
   *.tar.xz)

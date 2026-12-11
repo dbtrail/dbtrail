@@ -83,7 +83,7 @@ func programName(args []string) string {
 // progVerbs matches the program's name where it is a command to run: right
 // before one of its verbs. The name alone is left as it is, because it also
 // names the service (`systemctl status bintrail-console`) and the package.
-var progVerbs = regexp.MustCompile(`(^|[^A-Za-z0-9_-])bintrail-console( +)(server|snapshot|port|views|recover|user|watch|serve|router|telemetry|sql-compare|completion|help|--help|--version)\b`)
+var progVerbs = regexp.MustCompile(`(^|[^A-Za-z0-9_-])bintrail-console( +)(server|snapshot|port|export|views|recover|user|watch|serve|router|telemetry|sql-compare|completion|help|--help|--version)\b`)
 
 // useProgName rewrites the commands a text names to the name this process
 // was started as.

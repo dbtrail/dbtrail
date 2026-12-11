@@ -44,6 +44,56 @@ and Snowflake read Iceberg through a catalog: export with `--catalog glue` or
 `--catalog rest` (see "Writing to AWS Glue or a REST catalog") and they find
 the tables by name.
 
+## On a server installed without Docker
+
+[`install-server.sh`](install.md#install-on-a-linux-server-without-docker)
+installs the export program with the rest, and the `dbtrail` command starts
+it for a server by its name (`sudo dbtrail server list` shows the names):
+
+```bash
+sudo dbtrail export iceberg shop --warehouse /data/iceberg
+```
+
+`dbtrail` takes that server's index and its snapshots from the list of
+servers DBTrail keeps, so there is no `--index-dsn` and no `--baseline-dir`
+to find. The index's password reaches the export in its environment, never
+on a command line. Everything after the server's name goes to
+`bintrail export iceberg` as it is: `--catalog`, `--tables`, `--every` and
+the rest of this page apply unchanged, and
+`sudo dbtrail export iceberg shop --help` lists them.
+
+```bash
+# AWS Glue, data on S3. sudo drops the variables before it, so they go after.
+sudo AWS_REGION=us-west-2 dbtrail export iceberg shop \
+  --catalog glue --warehouse s3://my-bucket/iceberg
+
+# From cron, hourly (root's crontab)
+17 * * * * dbtrail export iceberg shop --warehouse /data/iceberg
+```
+
+What to know:
+
+- The server needs its first copy (`sudo dbtrail snapshot run shop`); without
+  one the command says so and exports nothing.
+- It runs as root, like the other `dbtrail` commands of that install, so the
+  tables written to a local `--warehouse` belong to root.
+- A `.bintrail.env` in the folder you run it from is not read (the command
+  runs as root, and that folder may be anyone's). Settings of your own go on
+  the command line, in the environment after `sudo`, in root's
+  `~/.config/bintrail/config.env` or in `/etc/dbtrail/dbtrail.cnf`.
+- It runs `/usr/bin/bintrail`, the file of the `bintrail` package, and only
+  when that program is the same version as `dbtrail`. A `bintrail` installed
+  by hand elsewhere (`/usr/local/bin`) is not used. When the two versions
+  differ the command says so and starts nothing: run the installer again.
+- It is a process of its own, never part of the service that records changes.
+  With `--every` it stays in the foreground until stopped.
+- A PostgreSQL server is refused: the export does not read one.
+- An installation made for PostgreSQL servers (`DBTRAIL_FOR=postgres`) does
+  not download the export program. An installation made before the installer
+  brought it gets it by running the installer again.
+- With Docker Compose, `./dbtrail export iceberg` answers with the stack's own
+  service instead (see [With docker compose](#with-docker-compose)).
+
 ## Running it on a timetable
 
 The public guide sends the reader here for this, because the website carries no
