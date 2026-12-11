@@ -539,6 +539,10 @@ func TestExportIceberg3606_onlyTheProgramOfTheSameRelease(t *testing.T) {
 	if err := runExportIceberg(f.client(), "shop", nil, exportTestDeps(&run, "/usr/bin/bintrail", false)); err != nil {
 		t.Fatal(err)
 	}
+	// The real command's place for it: the package's, not one found on a PATH.
+	if d := defaultExportDeps(); d.program != "/usr/bin/bintrail" || d.ownVersion != appVersion {
+		t.Errorf("the command runs %q as version %q; want /usr/bin/bintrail, %q", d.program, d.ownVersion, appVersion)
+	}
 	if run.path != exportProgramPath || len(run.asked) != 1 || run.asked[0] != exportProgramPath {
 		t.Errorf("ran %q after asking %q for a version; want %s both times", run.path, run.asked, exportProgramPath)
 	}
