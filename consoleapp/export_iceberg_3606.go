@@ -383,7 +383,9 @@ func exportProgramVersion(path string) (string, error) {
 	// program started keeps it open, whatever the time limit says.
 	cmd.WaitDelay = exportVersionWaitDelay
 	out, err := cmd.Output()
-	if ctx.Err() != nil {
+	// The limit passed, or the program ended and something it started kept
+	// the pipe open past the delay: either way it gave no answer to wait for.
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
 		return "", errExportVersionTimeout
 	}
 	if err != nil {
