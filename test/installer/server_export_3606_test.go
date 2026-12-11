@@ -80,6 +80,16 @@ func TestServerInstaller_bringsTheExportProgram3606(t *testing.T) {
 			if !strings.Contains(r.out, "the bintrail package 0.130.0, the program dbtrail export iceberg runs, was not installed") {
 				t.Errorf("%s: the installer does not say the export program was left out:\n%s", c.name, r.out)
 			}
+			// The refusal is expected here and said in the installer's own
+			// words: apt's and rpm's stay in the log.
+			for _, not := range []string{"Packages were downgraded", "is already installed", "The last lines of"} {
+				if strings.Contains(r.out, not) {
+					t.Errorf("%s: the installer shows the package tool's own words (%q):\n%s", c.name, not, r.out)
+				}
+			}
+			if !strings.Contains(r.out, "A bintrail package newer than 0.130.0, already on this machine, is the usual reason, and it is left as it is. DBTrail 0.130.0 itself is installed") {
+				t.Errorf("%s: the installer does not say why, or that DBTrail is installed:\n%s", c.name, r.out)
+			}
 			if strings.Contains(r.out, "and bintrail (the Iceberg export)") {
 				t.Errorf("%s: the step says it installed the export program:\n%s", c.name, r.out)
 			}

@@ -8,9 +8,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/cli"
@@ -436,8 +438,7 @@ func TestExportIceberg3606_noProgram(t *testing.T) {
 	t.Logf("no program:\n%s", err)
 	for _, want := range []string{
 		"export iceberg runs /usr/bin/bintrail, the program of the bintrail package, and it is not on this machine",
-		"install-server.sh installs it: run it again, or install the bintrail package of the release bintrail-console came from",
-		"https://github.com/dbtrail/dbtrail/releases",
+		"Install the bintrail package of version 0.170.0 (https://github.com/dbtrail/dbtrail/releases). install-server.sh does that when it is run again",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q\n does not say %q", err, want)
@@ -550,16 +551,29 @@ func TestExportIceberg3606_onlyTheProgramOfTheSameRelease(t *testing.T) {
 	for _, tc := range []struct {
 		name, theirs string
 		err          error
-		want         []string
+		want, not    []string
 	}{
+		// Older: the installer brings the right one.
 		{name: "older", theirs: "0.169.0",
-			want: []string{"/usr/bin/bintrail is version 0.169.0 and this command is version 0.170.0, so it was not started", "run install-server.sh again"}},
+			want: []string{"/usr/bin/bintrail is version 0.169.0, older than the 0.170.0 this command needs, so it was not started. Install the bintrail package of version 0.170.0", "install-server.sh does that when it is run again"},
+			not:  []string{"never moves", "DBTRAIL_REF"}},
+		{name: "older by a part that sorts the other way as text", theirs: "0.99.9",
+			want: []string{"is version 0.99.9, older than the 0.170.0"}},
+		// Newer: running the installer again changes nothing, so the advice
+		// is to move DBTrail up, or the program back.
 		{name: "newer", theirs: "0.171.0",
-			want: []string{"/usr/bin/bintrail is version 0.171.0 and this command is version 0.170.0, so it was not started"}},
+			want: []string{"/usr/bin/bintrail is version 0.171.0, newer than the 0.170.0 this command needs, so it was not started. Running install-server.sh again does not change that: it never moves bintrail back.",
+				"Update DBTrail to 0.171.0 (install-server.sh with DBTRAIL_REF=v0.171.0, or the bintrail-console package of that release), or install the bintrail package of version 0.170.0 over the newer one"},
+			not: []string{"when it is run again"}},
+		{name: "a v before it", theirs: "v0.171.0", want: []string{"is version 0.171.0, newer than the 0.170.0"}},
 		{name: "a build with no version", theirs: "dev",
-			want: []string{"/usr/bin/bintrail is version dev and this command is version 0.170.0"}},
+			want: []string{"/usr/bin/bintrail is version dev, and this command needs version 0.170.0, so it was not started"},
+			not:  []string{"older", "newer"}},
 		{name: "no version in its answer", err: errors.New("its answer to --version is not a version"),
-			want: []string{"export iceberg could not tell the version of /usr/bin/bintrail (its answer to --version is not a version), so it was not started", "run install-server.sh again"}},
+			want: []string{"export iceberg could not tell the version of /usr/bin/bintrail (its answer to --version is not a version), so it was not started. This command needs version 0.170.0 of the bintrail program there"}},
+		{name: "no answer in time", err: errExportVersionTimeout,
+			want: []string{"could not tell the version of /usr/bin/bintrail (it did not answer --version within 15s), so it was not started"},
+			not:  []string{"exited with an error"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var run exportRun
@@ -572,13 +586,30 @@ func TestExportIceberg3606_onlyTheProgramOfTheSameRelease(t *testing.T) {
 			if run.n != 0 {
 				t.Errorf("the program was started: %q", run.argv)
 			}
+			t.Logf("%s:\n%s", tc.name, err)
 			for _, w := range tc.want {
 				if !strings.Contains(err.Error(), w) {
 					t.Errorf("error %q\n does not say %q", err, w)
 				}
 			}
+			for _, w := range tc.not {
+				if strings.Contains(err.Error(), w) {
+					t.Errorf("error %q\n says %q", err, w)
+				}
+			}
 			noSecret3606(t, "the error", err.Error())
 		})
+	}
+
+	// The same version with a v on one side only is the same version.
+	for _, pair := range [][2]string{{"v0.170.0", "0.170.0"}, {"0.170.0", "v0.170.0"}} {
+		var run exportRun
+		deps := exportTestDeps(&run, "/usr/bin/bintrail", false)
+		deps.ownVersion = pair[0]
+		deps.version = func(string) (string, error) { return pair[1], nil }
+		if err := runExportIceberg(f.client(), "shop", nil, deps); err != nil || run.n != 1 {
+			t.Errorf("this command %s, the program %s: err %v, ran %d", pair[0], pair[1], err, run.n)
+		}
 	}
 
 	// A file there that cannot be run, or a folder, is no program.
@@ -678,5 +709,145 @@ func TestExportIceberg3606_askingTheProgramItsVersion(t *testing.T) {
 		if strings.Contains(got, not) {
 			t.Errorf("the program asked for its version was given %q", not)
 		}
+	}
+}
+
+// The version the program must be is this module's. A program that embeds
+// consoleapp passes Main a version of its own numbering; there, the module's
+// version is the one the build recorded for it as a dependency.
+func TestExportIceberg3606_theVersionTheProgramMustBe(t *testing.T) {
+	core := func(v string, replaced bool) *debug.Module {
+		m := &debug.Module{Path: coreModule, Version: v}
+		if replaced {
+			m.Replace = &debug.Module{Path: "../dbtrail"}
+		}
+		return m
+	}
+	other := &debug.Module{Path: "github.com/spf13/cobra", Version: "v1.9.1"}
+	embeds := func(deps ...*debug.Module) func() (*debug.BuildInfo, bool) {
+		return func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{Main: debug.Module{Path: "example.com/embedder", Version: "(devel)"}, Deps: deps}, true
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		info func() (*debug.BuildInfo, bool)
+		own  string
+		want string
+	}{
+		{name: "the module's own program", own: "0.170.0", want: "0.170.0",
+			info: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Main: debug.Module{Path: coreModule, Version: "(devel)"}, Deps: []*debug.Module{other}}, true
+			}},
+		{name: "the module's own program, no version", own: "dev", want: "dev",
+			info: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Main: debug.Module{Path: coreModule}}, true
+			}},
+		{name: "no build information", own: "0.170.0", want: "0.170.0",
+			info: func() (*debug.BuildInfo, bool) { return nil, false }},
+		{name: "build information with no main module", own: "0.170.0", want: "0.170.0",
+			info: func() (*debug.BuildInfo, bool) { return &debug.BuildInfo{Deps: []*debug.Module{core("v0.169.1", false)}}, true }},
+		{name: "embedded, a release of the module", own: "0.76.0", want: "0.169.1", info: embeds(other, core("v0.169.1", false))},
+		{name: "embedded, the module built from a folder", own: "0.76.0", want: "dev", info: embeds(core("(devel)", false))},
+		{name: "embedded, the module replaced", own: "0.76.0", want: "dev", info: embeds(core("v0.169.1", true))},
+		{name: "embedded, a commit with no tag", own: "0.76.0", want: "dev", info: embeds(core("v0.169.2-0.20261211152213-a4cc87e498f9", false))},
+		{name: "embedded, a version with something after it", own: "0.76.0", want: "dev", info: embeds(core("v0.170.0-rc.1", false))},
+		{name: "embedded, the module with no version", own: "0.76.0", want: "dev", info: embeds(core("", false))},
+		{name: "another main module without this one", own: "0.76.0", want: "0.76.0", info: embeds(other, nil)},
+	} {
+		if got := exportNeededVersion(tc.own, tc.info); got != tc.want {
+			t.Errorf("%s: the program must be %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// End to end, for a program that embeds consoleapp as 0.76.0 over the
+	// module at v0.169.1: the bintrail of 0.169.1 runs, and another is
+	// refused by the module's version, never by the embedding program's.
+	f := newExportFixture(t)
+	need := exportNeededVersion("0.76.0", embeds(core("v0.169.1", false)))
+	var run exportRun
+	deps := exportTestDeps(&run, "/usr/bin/bintrail", false)
+	deps.ownVersion = need
+	deps.version = func(string) (string, error) { return "0.169.1", nil }
+	if err := runExportIceberg(f.client(), "shop", nil, deps); err != nil || run.n != 1 {
+		t.Errorf("embedded, the module's own bintrail: err %v, ran %d", err, run.n)
+	}
+	run = exportRun{}
+	deps.version = func(string) (string, error) { return "0.168.0", nil }
+	err := runExportIceberg(f.client(), "shop", nil, deps)
+	if err == nil || run.n != 0 || !strings.Contains(err.Error(), "is version 0.168.0, older than the 0.169.1 this command needs") || strings.Contains(err.Error(), "0.76.0") {
+		t.Errorf("embedded, another bintrail: err %v, ran %d", err, run.n)
+	}
+	// With no program there, the version to install is the module's too.
+	err = runExportIceberg(f.client(), "shop", nil, func() exportDeps {
+		d := exportTestDeps(&run, "", false)
+		d.ownVersion = need
+		return d
+	}())
+	if err == nil || !strings.Contains(err.Error(), "Install the bintrail package of version 0.169.1 (") || strings.Contains(err.Error(), "0.76.0") {
+		t.Errorf("embedded, no bintrail: %v", err)
+	}
+	// A build with no version names none to install.
+	err = runExportIceberg(f.client(), "shop", nil, func() exportDeps {
+		d := exportTestDeps(&run, "", false)
+		d.ownVersion = exportNoVersion
+		return d
+	}())
+	if err == nil || !strings.Contains(err.Error(), "Install the bintrail package (") || strings.Contains(err.Error(), "version dev") {
+		t.Errorf("no version, no bintrail: %v", err)
+	}
+}
+
+func TestVersionOrder3606(t *testing.T) {
+	for _, tc := range []struct {
+		a, b  string
+		order int
+		ok    bool
+	}{
+		{"0.169.0", "0.170.0", -1, true}, {"0.170.0", "0.169.9", 1, true}, {"0.170.0", "0.170.0", 0, true},
+		{"0.99.9", "0.170.0", -1, true}, {"1.0.0", "0.170.0", 1, true}, {"0.170.1", "0.170.0", 1, true},
+		{"dev", "0.170.0", 0, false}, {"0.170.0", "dev", 0, false}, {"0.170", "0.170.0", 0, false},
+		{"0.170.0-rc.1", "0.170.0", 0, false}, {"", "", 0, false},
+		{"99999999999999999999.0.0", "0.170.0", 0, false},
+	} {
+		if order, ok := versionOrder(tc.a, tc.b); order != tc.order || ok != tc.ok {
+			t.Errorf("versionOrder(%q, %q) = %d, %v; want %d, %v", tc.a, tc.b, order, ok, tc.order, tc.ok)
+		}
+	}
+}
+
+// The time limit on --version holds for a program that never answers, and
+// for one that leaves a process of its own holding the answer's pipe: the
+// command comes back near the limit and says the program did not answer.
+func TestExportIceberg3606_theVersionQuestionHasATimeLimit(t *testing.T) {
+	prevT, prevW := exportVersionTimeout, exportVersionWaitDelay
+	exportVersionTimeout, exportVersionWaitDelay = 400*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { exportVersionTimeout, exportVersionWaitDelay = prevT, prevW })
+	for name, body := range map[string]string{
+		"never answers":                    `sleep 60`,
+		"a process of its own is left":     `sleep 60 & sleep 60`,
+		"answers and leaves one behind":    `sleep 60 & echo "bintrail version 0.170.0 (commit x, built y)"`,
+		"ignores being told to stop nicely": `trap "" TERM INT; sleep 60 & sleep 60`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now()
+			v, err := exportProgramVersion(exportFakeProgram(t, body))
+			took := time.Since(start)
+			if !errors.Is(err, errExportVersionTimeout) {
+				t.Errorf("version %q, err %v; want the time limit", v, err)
+			}
+			if took > 10*time.Second {
+				t.Errorf("it took %s to come back from a limit of %s", took, exportVersionTimeout)
+			}
+		})
+	}
+	// What the person reads, through the real check.
+	deps := exportTestDeps(&exportRun{}, "/usr/bin/bintrail", false)
+	deps.program = exportFakeProgram(t, `sleep 60 & sleep 60`)
+	deps.version = exportProgramVersion
+	err := exportProgramCheck(deps)
+	t.Logf("no answer in time:\n%v", err)
+	if err == nil || !strings.Contains(err.Error(), "it did not answer --version within 400ms") || strings.Contains(err.Error(), "exited with an error") {
+		t.Errorf("the check on a program that does not answer: %v", err)
 	}
 }

@@ -107,6 +107,14 @@ step() { printf '%s==>%s %s\n' "$CYN" "$RST" "$*"; }
 warn() { printf '%s!  %s%s\n' "$YEL" "$*" "$RST"; }
 die()  { printf '%sERROR:%s %s\n' "$RED" "$RST" "$*" >&2; exit 1; }
 
+# quietly CMD...: runs CMD with its output in the install log, and shows
+# none of it, whatever CMD's result: for a step whose failure is expected and
+# explained by the caller in its own words.
+quietly() {
+  printf '\n$ %s\n' "$*" >> "$LOG"
+  "$@" >> "$LOG" 2>&1 < /dev/null
+}
+
 # logged CMD...: runs CMD with its output in the install log, not on the
 # screen (a package speaks of things this installation does not use). On a
 # failure the end of the log is shown.
@@ -454,14 +462,14 @@ main() {
     pkg="bintrail_${VERSION}_linux_${ARCH}.${PKG}"
     rc=0
     if [ "$PKG" = deb ]; then
-      logged apt-get install -y -q "$WORK/$pkg" || rc=$?
+      quietly apt-get install -y -q "$WORK/$pkg" || rc=$?
     elif [ "$(rpm -q --qf '%{VERSION}' bintrail 2>/dev/null)" != "$VERSION" ]; then
-      logged rpm -U --replacepkgs "$WORK/$pkg" || rc=$?
+      quietly rpm -U --replacepkgs "$WORK/$pkg" || rc=$?
     fi
     if [ "$rc" = 0 ]; then
       EXPORT_NOTE=" and bintrail (the Iceberg export)"
     else
-      warn "the bintrail package $VERSION, the program dbtrail export iceberg runs, was not installed (why: $LOG). If a newer bintrail is already on this machine, it is left as it is. DBTrail itself is installed; the export says what to do when it is run."
+      warn "the bintrail package $VERSION, the program dbtrail export iceberg runs, was not installed: apt or rpm refused it (its words are at the end of $LOG). A bintrail package newer than $VERSION, already on this machine, is the usual reason, and it is left as it is. DBTrail $VERSION itself is installed; dbtrail export iceberg says what to do when it is run."
     fi
   fi
   note "bintrail-console${EXPORT_NOTE} $VERSION, checked against the release's checksums.txt"

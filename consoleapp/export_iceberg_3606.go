@@ -9,6 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,8 +54,76 @@ const (
 	exportProgramPath = "/usr/bin/bintrail"
 )
 
-// exportVersionTimeout bounds the program's answer to --version.
-const exportVersionTimeout = 15 * time.Second
+// exportVersionTimeout bounds the program's answer to --version, and
+// exportVersionWaitDelay how long after it the answer's pipe is waited for:
+// a program that left a process of its own holding the pipe would otherwise
+// be waited for as long as that process lives. Variables for the tests.
+var (
+	exportVersionTimeout   = 15 * time.Second
+	exportVersionWaitDelay = 2 * time.Second
+)
+
+// coreModule is the module this package is part of. A program that embeds
+// consoleapp has another main module and this one among its dependencies.
+const coreModule = "github.com/dbtrail/dbtrail"
+
+// exportNoVersion is the version of a build that was given none.
+const exportNoVersion = "dev"
+
+// A released version of the module, as a dependency records it (v0.170.0),
+// and the tail of a version made up for a commit that has no tag.
+var (
+	releasedModuleVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+	plainVersion          = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
+)
+
+// exportNeededVersion is the version the export program must be. It is the
+// version of this module, because that is what the bintrail packages are
+// numbered by. In the module's own console program that is the version the
+// program was built as (own). A program that embeds consoleapp passes Main a
+// version of its own numbering, which says nothing about the module: there,
+// the version is the one its build recorded for this module as a dependency.
+// When that is not a release (a local replacement, a commit with no tag),
+// the build is treated as one with no version.
+func exportNeededVersion(own string, buildInfo func() (*debug.BuildInfo, bool)) string {
+	bi, ok := buildInfo()
+	if !ok || bi == nil || bi.Main.Path == "" || bi.Main.Path == coreModule {
+		return own
+	}
+	for _, d := range bi.Deps {
+		if d == nil || d.Path != coreModule {
+			continue
+		}
+		if d.Replace != nil || !releasedModuleVersion.MatchString(d.Version) {
+			return exportNoVersion
+		}
+		return strings.TrimPrefix(d.Version, "v")
+	}
+	return own
+}
+
+// versionOrder compares two versions of the form 1.2.3: -1, 0 or 1, and
+// false when either is not of that form.
+func versionOrder(a, b string) (int, bool) {
+	ma, mb := plainVersion.FindStringSubmatch(a), plainVersion.FindStringSubmatch(b)
+	if ma == nil || mb == nil {
+		return 0, false
+	}
+	for i := 1; i <= 3; i++ {
+		x, errX := strconv.Atoi(ma[i])
+		y, errY := strconv.Atoi(mb[i])
+		if errX != nil || errY != nil {
+			return 0, false
+		}
+		if x != y {
+			if x < y {
+				return -1, true
+			}
+			return 1, true
+		}
+	}
+	return 0, true
+}
 
 // serverRegistryFileName is the list of servers, beside the file the daemon
 // writes for commands on its machine.
@@ -272,7 +343,7 @@ type exportDeps struct {
 	stat func(string) (fs.FileInfo, error)
 	// version asks the program at a path for its version (exportProgramVersion).
 	version func(path string) (string, error)
-	// ownVersion is the version of this command.
+	// ownVersion is the version the program must be (exportNeededVersion).
 	ownVersion string
 	// inContainer: DBTrail's image, which has no export program.
 	inContainer func() bool
@@ -289,7 +360,7 @@ func defaultExportDeps() exportDeps {
 		program:     exportProgramPath,
 		stat:        os.Stat,
 		version:     exportProgramVersion,
-		ownVersion:  appVersion,
+		ownVersion:  exportNeededVersion(appVersion, debug.ReadBuildInfo),
 		inContainer: inContainer,
 		environ:     os.Environ,
 		fromEnvFile: cli.FromEnvFile,
@@ -308,7 +379,13 @@ func exportProgramVersion(path string) (string, error) {
 	cmd := exec.CommandContext(ctx, path, "--version")
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=" + clientPATH, cli.NoWorkdirEnvFileEnv + "=1", "DO_NOT_TRACK=1"}
+	// Without it, Output waits for the pipe as long as any process the
+	// program started keeps it open, whatever the time limit says.
+	cmd.WaitDelay = exportVersionWaitDelay
 	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", errExportVersionTimeout
+	}
 	if err != nil {
 		return "", err
 	}
@@ -320,32 +397,63 @@ func exportProgramVersion(path string) (string, error) {
 	return f[2], nil
 }
 
-// exportProgramCheck refuses a program that is not the one of this
-// command's own release. The two are installed together, and an older one
-// would not do what this command relies on: it reads .bintrail.env of the
-// working folder whatever it is told (cli.NoWorkdirEnvFileEnv), so whoever
-// can write to the folder the command is run in would choose where the
-// tables go. Nothing of the server's is given to the program before this.
+// errExportVersionTimeout: the program did not answer --version in time.
+var errExportVersionTimeout = errors.New("it did not answer --version in time")
+
+// exportReleases is where the packages of a release are.
+const exportReleases = "https://github.com/dbtrail/dbtrail/releases"
+
+// exportProgramCheck refuses a program that is not of the version this
+// command needs (exportNeededVersion). An older one would not do what this
+// command relies on: it reads .bintrail.env of the working folder whatever
+// it is told (cli.NoWorkdirEnvFileEnv), so whoever can write to the folder
+// the command is run in would choose where the tables go. Nothing of the
+// server's is given to the program before this.
+//
+// What to do depends on which of the two is behind. install-server.sh
+// installs both at one version and never moves bintrail back, so with a
+// newer bintrail, running it again changes nothing.
 func exportProgramCheck(deps exportDeps) error {
-	const fix = "The two are installed together: run install-server.sh again, or install the bintrail and bintrail-console packages of one release (https://github.com/dbtrail/dbtrail/releases)"
+	need := strings.TrimPrefix(deps.ownVersion, "v")
+	needs := "version " + need
+	if need == exportNoVersion {
+		needs = "a build with no version, like itself"
+	}
 	got, err := deps.version(deps.program)
 	if err != nil {
 		var ee *exec.ExitError
-		if errors.As(err, &ee) {
+		switch {
+		case errors.Is(err, errExportVersionTimeout):
+			err = fmt.Errorf("it did not answer --version within %s", exportVersionTimeout)
+		case errors.As(err, &ee):
 			err = errors.New("it exited with an error")
 		}
-		return fmt.Errorf("export iceberg could not tell the version of %s (%v), so it was not started. %s", deps.program, err, fix)
+		return fmt.Errorf("export iceberg could not tell the version of %s (%v), so it was not started. This command needs %s of the %s program there", deps.program, err, needs, exportProgram)
 	}
-	if got != deps.ownVersion {
-		return fmt.Errorf("%s is version %s and this command is version %s, so it was not started: the export program must be the one of the same release. %s", deps.program, got, deps.ownVersion, fix)
+	got = strings.TrimPrefix(got, "v")
+	if got == need {
+		return nil
 	}
-	return nil
+	switch order, ok := versionOrder(got, need); {
+	case ok && order < 0:
+		return fmt.Errorf("%[1]s is version %[2]s, older than the %[3]s this command needs, so it was not started. Install the %[4]s package of version %[3]s (%[5]s). install-server.sh does that when it is run again",
+			deps.program, got, need, exportProgram, exportReleases)
+	case ok && order > 0:
+		return fmt.Errorf("%[1]s is version %[2]s, newer than the %[3]s this command needs, so it was not started. Running install-server.sh again does not change that: it never moves %[4]s back. Update DBTrail to %[2]s (install-server.sh with DBTRAIL_REF=v%[2]s, or the bintrail-console package of that release), or install the %[4]s package of version %[3]s over the newer one (%[5]s)",
+			deps.program, got, need, exportProgram, exportReleases)
+	}
+	return fmt.Errorf("%s is version %s, and this command needs %s, so it was not started. Put the %s program this command was built with there (%s)",
+		deps.program, got, needs, exportProgram, exportReleases)
 }
 
 // exportProgramMissing is why there is no program to run, and what to do.
-func exportProgramMissing(s exportServer, src []string, inContainer bool) error {
+func exportProgramMissing(s exportServer, src []string, inContainer bool, need string) error {
 	if !inContainer {
-		return fmt.Errorf("export iceberg runs %[2]s, the program of the %[1]s package, and it is not on this machine. install-server.sh installs it: run it again, or install the %[1]s package of the release bintrail-console came from (https://github.com/dbtrail/dbtrail/releases)", exportProgram, exportProgramPath)
+		of := " of version " + strings.TrimPrefix(need, "v")
+		if need == exportNoVersion {
+			of = ""
+		}
+		return fmt.Errorf("export iceberg runs %[2]s, the program of the %[1]s package, and it is not on this machine. Install the %[1]s package%[3]s (%[4]s). install-server.sh does that when it is run again", exportProgram, exportProgramPath, of, exportReleases)
 	}
 	// The stack's own service reads these from its .env file. The index is
 	// named without its password.
@@ -394,7 +502,7 @@ func runExportIceberg(c *ctlClient, target string, extra []string, deps exportDe
 	}
 	path := deps.program
 	if st, err := deps.stat(path); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
-		return exportProgramMissing(s, src, deps.inContainer())
+		return exportProgramMissing(s, src, deps.inContainer(), deps.ownVersion)
 	}
 	if err := exportProgramCheck(deps); err != nil {
 		return err
