@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	drivermysql "github.com/go-sql-driver/mysql"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )

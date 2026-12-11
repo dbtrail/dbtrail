@@ -91,10 +91,10 @@ func TestMainSourceLine_3549(t *testing.T) {
 	t.Run("the caller's hooks still run", func(t *testing.T) {
 		var calls []string
 		h := withMainSourceLine(&streamrun.Hooks{
-			OnCheckpoint:    func() { calls = append(calls, "checkpoint") },
-			OnIndexed:       func(int64) { calls = append(calls, "indexed") },
-			OnSourceLost:    func(time.Time, string) { calls = append(calls, "lost") },
-			OnMetricsSource: func(string) { calls = append(calls, "label") },
+			OnCheckpoint:     func() { calls = append(calls, "checkpoint") },
+			OnIndexed:        func(int64) { calls = append(calls, "indexed") },
+			OnSourceLost:     func(time.Time, string) { calls = append(calls, "lost") },
+			OnMetricsSource:  func(string) { calls = append(calls, "label") },
 			OnFlavorResolved: func(string) { calls = append(calls, "flavor") },
 		}, &mainSourceLine{})
 		h.OnCheckpoint()
