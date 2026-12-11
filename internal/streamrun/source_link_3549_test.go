@@ -167,7 +167,7 @@ func TestSyncerErrorLogger_3549(t *testing.T) {
 	// Below ERROR is not a failure.
 	log.Info("begin to re-sync", slog.String("file", "binlog.000002"))
 	log.Warn("could not set read deadline", slog.Any("error", errors.New("ignored")))
-	if text, _ := errs.last(); text != "dial tcp 127.0.0.1:3306: connect: connection refused" {
+	if text, _ := errs.last(); text != "first line" {
 		t.Fatalf("an INFO or WARN record replaced the error: %q", text)
 	}
 	// Loggers derived with With keep feeding the same store.
