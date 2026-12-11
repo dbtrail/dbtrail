@@ -177,7 +177,7 @@ func TestExportIceberg3606_startsTheProgramWithTheServersOwnData(t *testing.T) {
 			var run exportRun
 			deps := exportTestDeps(&run, "/usr/bin/bintrail", false,
 				"HOME=/root", "PATH=/tmp/evil", "AWS_REGION=us-west-2", "BINTRAIL_ICEBERG_CATALOG_TOKEN=tok",
-				"BINTRAIL_INDEX_DSN=other:pw@tcp(elsewhere:3306)/bintrail_index", "FROM_ENV_FILE=1", "novalue")
+				"BINTRAIL_INDEX_DSN=other:pw@tcp(elsewhere:3306)/bintrail_index", "FROM_ENV_FILE=1", "novalue", "BINTRAIL_NO_WORKDIR_ENV_FILE=0")
 			if err := runExportIceberg(f.client(), tc.target, tc.extra, deps); err != nil {
 				t.Fatal(err)
 			}
@@ -200,8 +200,12 @@ func TestExportIceberg3606_startsTheProgramWithTheServersOwnData(t *testing.T) {
 				t.Errorf("BINTRAIL_INDEX_DSN in the environment: %d value(s), want the one of %s", len(dsns), tc.wantDB)
 			}
 			// The caller's own environment, minus the PATH and what an env
-			// file added.
-			for _, want := range []string{"PATH=" + clientPATH, "HOME=/root", "AWS_REGION=us-west-2", "BINTRAIL_ICEBERG_CATALOG_TOKEN=tok"} {
+			// file added; and the export is told not to read the env file of
+			// the working folder itself, whatever the caller's said.
+			if n := strings.Count("\x00"+strings.Join(run.env, "\x00")+"\x00", "\x00BINTRAIL_NO_WORKDIR_ENV_FILE="); n != 1 {
+				t.Errorf("BINTRAIL_NO_WORKDIR_ENV_FILE is set %d time(s) in %q", n, run.env)
+			}
+			for _, want := range []string{"PATH=" + clientPATH, "HOME=/root", "AWS_REGION=us-west-2", "BINTRAIL_ICEBERG_CATALOG_TOKEN=tok", "BINTRAIL_NO_WORKDIR_ENV_FILE=1"} {
 				if !slices.Contains(run.env, want) {
 					t.Errorf("no %q in the environment %q", want, run.env)
 				}

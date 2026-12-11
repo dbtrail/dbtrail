@@ -210,16 +210,24 @@ func exportOwnFlag(extra []string) string {
 // where the AWS settings and the catalog's secrets are, without what an env
 // file put there (.bintrail.env in the working folder), with the PATH this
 // command looks for programs on, and with the server's index.
+//
+// The export is started in the caller's working folder, so a --warehouse
+// given as ./out means what it says, and it loads env files itself. It is
+// told not to read the one of that folder (cli.NoWorkdirEnvFileEnv): this
+// runs as root, and a .bintrail.env left there by whoever can write to the
+// folder would otherwise choose where the tables go (the warehouse, the S3
+// endpoint, the catalog's token). Dropping here what this process took from
+// that file is not enough, because the export would read it again.
 func exportEnv(env []string, fromEnvFile func(string) bool, dsn string) []string {
 	out := []string{"PATH=" + clientPATH}
 	for _, kv := range env {
 		k, _, ok := strings.Cut(kv, "=")
-		if !ok || k == "PATH" || k == "BINTRAIL_INDEX_DSN" || fromEnvFile(k) {
+		if !ok || k == "PATH" || k == "BINTRAIL_INDEX_DSN" || k == cli.NoWorkdirEnvFileEnv || fromEnvFile(k) {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, "BINTRAIL_INDEX_DSN="+dsn)
+	return append(out, "BINTRAIL_INDEX_DSN="+dsn, cli.NoWorkdirEnvFileEnv+"=1")
 }
 
 // exportDeps is what export iceberg reaches outside its own files, so tests
