@@ -401,7 +401,12 @@ func sessionFromReadBack(cells []any, instants []time.Time, copyZone func(duckZo
 	case bigSelects != "1":
 		return differ("sql_big_selects", bigSelects, "MySQL refuses large reads under it (max_join_size) and the copy would answer them")
 	case !reproducibleResultCharsets[strings.ToLower(csResults)]:
-		return differ("character_set_results", csResults, "the copy answers in utf8mb4")
+		// The mysql client takes its character set from the locale, and with
+		// none set (a container, kubectl run, cron) it asks for latin1 (#3609):
+		// the log line is where that user finds out why nothing heavy goes to
+		// the copy, so it says what to change.
+		return differ("character_set_results", csResults, "the copy answers in utf8mb4. "+
+			"The mysql client asks for latin1 where no UTF-8 locale is set (a container, kubectl run, cron): start it with --default-character-set=utf8mb4")
 	case !strings.EqualFold(csConnection, "utf8mb4") && !isUTF8MB3(csConnection):
 		// A literal is converted to this character set before it is
 		// compared: under latin1 a literal outside it becomes '?' on MySQL

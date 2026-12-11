@@ -12,6 +12,8 @@ import (
 // argument with its own collation (MIN and MAX), and the length functions,
 // which return a number counted from their argument and compare nothing
 // (#2918; whether the copy counts a column as MySQL does is LengthVeto's).
+// DATE is one of the functions that return a date (#3609): it returns a DATE,
+// never text, whatever its argument.
 // A function that returns text from something other than a column (CONCAT,
 // DATE_FORMAT, CAST, LOWER, IFNULL and the rest) is left out: MySQL gives
 // that text the connection's collation, and comparing, sorting or grouping
@@ -22,7 +24,7 @@ var collationFreeCalls = map[string]bool{
 	"then": true, "else": true, "having": true,
 	"count": true, "sum": true, "avg": true, "min": true, "max": true,
 	"abs": true, "round": true, "floor": true, "ceil": true, "ceiling": true, "mod": true,
-	"year": true, "month": true, "day": true, "dayofmonth": true, "dayofyear": true, "quarter": true,
+	"date": true, "year": true, "month": true, "day": true, "dayofmonth": true, "dayofyear": true, "quarter": true,
 	"hour": true, "minute": true, "second": true,
 	"now": true, "curdate": true, "utc_timestamp": true, "utc_date": true,
 	"unix_timestamp": true, "datediff": true, "timestampdiff": true,
