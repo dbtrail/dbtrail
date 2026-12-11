@@ -57,7 +57,14 @@ var errExportNoAccessFile = errors.New("export iceberg finds the server's index 
 // exportOwnFlags are the options of `bintrail export iceberg` that the
 // server's name stands for. Given as well, they would either point the export
 // at another server's data or put the index's password on a command line.
-var exportOwnFlags = []string{"--index-dsn", "--baseline-dir", "--baseline-s3"}
+var exportOwnFlags = []string{"--index-dsn", exportDirFlag, exportS3Flag}
+
+// exportDirFlag and exportS3Flag are the two options of `bintrail export
+// iceberg` that say where a server's snapshots are.
+const (
+	exportDirFlag = "--baseline-dir"
+	exportS3Flag  = "--baseline-s3"
+)
 
 // exportServer is what the export needs of one entry of the list of servers.
 // The other fields of an entry are not read.
@@ -174,7 +181,7 @@ func exportSnapshotSource(s exportServer) ([]string, error) {
 		case err == nil:
 			for _, e := range entries {
 				if e.IsDir() {
-					return []string{"--baseline-dir", dir}, nil
+					return []string{exportDirFlag, dir}, nil
 				}
 			}
 		case errors.Is(err, fs.ErrNotExist):
@@ -187,7 +194,7 @@ func exportSnapshotSource(s exportServer) ([]string, error) {
 		}
 	}
 	if s3 != "" {
-		return []string{"--baseline-s3", s3}, nil
+		return []string{exportS3Flag, s3}, nil
 	}
 	return nil, fmt.Errorf("%q has no snapshot yet, and the export starts from one. Take it:  bintrail-console snapshot run %s", s.Name, shellWord(s.Name))
 }
@@ -267,7 +274,7 @@ func exportProgramMissing(s exportServer, src []string, inContainer bool) error 
 		"  docker compose --profile iceberg-export run --rm iceberg-export\n\n" +
 		"It exports the stack's own index and snapshots unless the stack's .env file names others.")
 	fmt.Fprintf(&b, " For %q, set there:\n\n", s.Name)
-	if src[0] == "--baseline-s3" {
+	if src[0] == exportS3Flag {
 		fmt.Fprintf(&b, "  BASELINE_S3=%s\n", src[1])
 	} else {
 		fmt.Fprintf(&b, "  BASELINE_DIR=%s\n", src[1])
