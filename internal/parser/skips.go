@@ -241,6 +241,14 @@ func (c *SkipCounters) RecordSkipAttributed(reason string, attr SkipAttribution)
 			addLedgerTable(&st, attr.Schema, attr.Table)
 		}
 	}
+	// The other order (#3621): a count with no table after the list was
+	// started. The list no longer names every table the count is of, and a
+	// reader that judges one table by it (the copy's tails) would take the
+	// tables it does not name for untouched. No reason records both ways
+	// today; this keeps the list honest if one ever does.
+	if attr.Table == "" && len(st.Tables) > 0 {
+		st.TablesTruncated = true
+	}
 	c.byReason[reason] = st
 	c.consecutive++
 	if c.consecutive >= SkipEscalationThreshold && !c.escalated {
