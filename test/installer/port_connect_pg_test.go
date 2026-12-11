@@ -3,6 +3,7 @@ package installer
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -46,11 +47,22 @@ func (r connectRun) vars() map[string]string {
 func noOther(t *testing.T, text string) {
 	t.Helper()
 	low := strings.ToLower(text)
-	for _, w := range []string{"mysql", "mariadb", "3309"} {
+	for _, w := range []string{"mysql", "mariadb"} {
 		if strings.Contains(low, w) {
 			t.Errorf("says %q:\n%s", w, text)
 		}
 	}
+	if saysPort(text, "3309") {
+		t.Errorf("says %q:\n%s", "3309", text)
+	}
+}
+
+// saysPort reports whether text names port as a number of its own. A plain
+// substring test would also match a longer number holding those digits, and
+// the text can carry one by chance: the test's temporary folder ends in a
+// random number.
+func saysPort(text, port string) bool {
+	return regexp.MustCompile(`(^|[^0-9])` + regexp.QuoteMeta(port) + `([^0-9]|$)`).MatchString(text)
 }
 
 func TestDbtrailCLI_portConnectPGRunsPsql(t *testing.T) {
@@ -194,5 +206,19 @@ func TestDbtrailCLI_portConnectPGRelativeTMPDIR(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(r.tmp); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
+	}
+}
+
+// TestSaysPortIsAWholeNumber: a port inside a longer number is not named.
+func TestSaysPortIsAWholeNumber(t *testing.T) {
+	for _, text := range []string{"installing the Docker stack → /tmp/TestInstaller1433095/001/stack", "127.0.0.1:33097", "54330", ""} {
+		if saysPort(text, "3309") || saysPort(text, "5433") {
+			t.Errorf("%q: taken as naming a port", text)
+		}
+	}
+	for _, text := range []string{"port 3309 is taken", "127.0.0.1:3309:3309", "-P 3309", "3309", "(5433)", "port=5433\n"} {
+		if !saysPort(text, "3309") && !saysPort(text, "5433") {
+			t.Errorf("%q: the port is not found", text)
+		}
 	}
 }
