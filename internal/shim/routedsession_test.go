@@ -232,6 +232,8 @@ func TestRoutedSession_settingsTheCopyDoesNotReproduce(t *testing.T) {
 		{"sql_auto_is_null", func(s *fakeSource) { s.autoNull = "1" }, "sql_auto_is_null = 1"},
 		{"sql_big_selects off", func(s *fakeSource) { s.big = "0" }, "sql_big_selects = 0"},
 		{"character_set_results latin1", func(s *fakeSource) { s.cs = "latin1" }, "character_set_results = latin1"},
+		// What the mysql client asks for with no UTF-8 locale, and the way out (#3609).
+		{"character_set_results latin1 names the client flag", func(s *fakeSource) { s.cs = "latin1" }, "start it with --default-character-set=utf8mb4"},
 		// utf8mb3 results and connection are the copy's (#2917):
 		// TestRoutedSession_copyRunsUnderTheSourcesSession.
 		{"a latin1 connection character set, whose default collation also ignores case and accents", func(s *fakeSource) { s.csConn = "latin1" }, "character_set_connection = latin1"},
