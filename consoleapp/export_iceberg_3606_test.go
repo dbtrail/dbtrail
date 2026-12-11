@@ -321,7 +321,7 @@ func TestExportIceberg3606_theListOfServers(t *testing.T) {
 		f.write(t, "servers:\n  - id: a\n    index_dsn: \"bintrail:"+exportPw3606+"@tcp(h)/d\n   bad indent: [\n")
 		err := run(f)
 		wantErr(err, f.registry+" could not be read as DBTrail's list of servers")
-		if strings.Contains(err.Error(), "yaml") || strings.Contains(err.Error(), "line ") {
+		if strings.Contains(err.Error(), "yaml:") || strings.Contains(err.Error(), "line ") || strings.Contains(err.Error(), "indent") {
 			t.Errorf("the error carries the parser's words: %q", err)
 		}
 	})
