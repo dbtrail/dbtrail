@@ -77,6 +77,10 @@ What to know:
   one the command says so and exports nothing.
 - It runs as root, like the other `dbtrail` commands of that install, so the
   tables written to a local `--warehouse` belong to root.
+- A `.bintrail.env` in the folder you run it from is not read (the command
+  runs as root, and that folder may be anyone's). Settings of your own go on
+  the command line, in the environment after `sudo`, in root's
+  `~/.config/bintrail/config.env` or in `/etc/dbtrail/dbtrail.cnf`.
 - It is a process of its own, never part of the service that records changes.
   With `--every` it stays in the foreground until stopped.
 - A PostgreSQL server is refused: the export does not read one.
