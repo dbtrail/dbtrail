@@ -198,6 +198,9 @@ func TestIntegrationSourceLostIsNotProgress_3549(t *testing.T) {
 	if !strings.Contains(reason, "reconnecting fails") || !strings.Contains(reason, "connection refused") {
 		t.Errorf("reason = %q, want the client's error (connection refused)", reason)
 	}
+	if strings.Contains(reason, "\n") {
+		t.Errorf("reason carries the client's stack trace: %q", reason)
+	}
 	if since.After(downAt.Add(time.Second)) || since.Before(downAt.Add(-5*time.Second)) {
 		t.Errorf("since = %v, want about when the source went down (%v)", since, downAt)
 	}

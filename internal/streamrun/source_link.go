@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -137,11 +138,18 @@ func (h *syncerErrorHandler) Handle(ctx context.Context, r slog.Record) error {
 		text := r.Message
 		r.Attrs(func(a slog.Attr) bool {
 			if a.Key == "error" {
-				text = a.Value.String()
+				if err, ok := a.Value.Any().(error); ok {
+					text = err.Error()
+				} else {
+					text = a.Value.String()
+				}
 				return false
 			}
 			return true
 		})
+		// The client's errors are traced: printed with %+v they carry a
+		// stack. The reason is a line of the status log, not a trace.
+		text, _, _ = strings.Cut(text, "\n")
 		h.errs.record(text)
 	}
 	if !h.next.Enabled(ctx, r.Level) {

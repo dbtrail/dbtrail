@@ -3,6 +3,8 @@ package streamrun
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -123,6 +125,19 @@ func TestSourceLinkReason_3549(t *testing.T) {
 	}
 }
 
+// tracedErr prints like a pingcap/errors trace: its message with Error, and a
+// stack after it with %+v.
+type tracedErr struct{}
+
+func (tracedErr) Error() string { return "dial tcp 127.0.0.1:3306: connect: connection refused" }
+
+func (e tracedErr) Format(f fmt.State, verb rune) {
+	io.WriteString(f, e.Error())
+	if f.Flag('+') {
+		io.WriteString(f, "\ngithub.com/pingcap/errors.Trace\n\t/go/pkg/mod/juju_adaptor.go:15")
+	}
+}
+
 func TestSyncerErrorLogger_3549(t *testing.T) {
 	var buf bytes.Buffer
 	next := slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})
@@ -138,6 +153,16 @@ func TestSyncerErrorLogger_3549(t *testing.T) {
 		slog.Any("error", errors.New("dial tcp 127.0.0.1:3306: connect: connection refused")), slog.Int("retryCount", 3))
 	if text, _ := errs.last(); text != "dial tcp 127.0.0.1:3306: connect: connection refused" {
 		t.Fatalf("kept %q from an error logged in the error attribute", text)
+	}
+	// The client's errors are traced (pingcap/errors): the reason keeps the
+	// message, never a stack.
+	log.Error("retry sync err, wait 1s and retry again", slog.Any("error", tracedErr{}))
+	if text, _ := errs.last(); text != "dial tcp 127.0.0.1:3306: connect: connection refused" {
+		t.Fatalf("kept %q from a traced error", text)
+	}
+	log.Error("first line\ngithub.com/x.F\n\t/src/f.go:1")
+	if text, _ := errs.last(); text != "first line" {
+		t.Fatalf("kept %q from a message with a stack", text)
 	}
 	// Below ERROR is not a failure.
 	log.Info("begin to re-sync", slog.String("file", "binlog.000002"))
