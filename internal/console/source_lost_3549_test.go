@@ -222,7 +222,9 @@ console.log(JSON.stringify({
 	if want := "capture receives nothing from the source and reconnects on its own; it resumes where it stopped once the source answers"; got.ChipLost != want {
 		t.Errorf("chip title = %q\n  want %q", got.ChipLost, want)
 	}
-	if len(got.FixLost) != 1 || got.FixLost[0] != sourceLostFix+" Open Servers ›" {
+	// The way to Servers follows the fix (the harness drops the space a
+	// browser puts between them).
+	if len(got.FixLost) != 1 || !strings.HasPrefix(got.FixLost[0], sourceLostFix) || !strings.HasSuffix(got.FixLost[0], "Open Servers ›") {
 		t.Errorf("first-run fix = %q", got.FixLost)
 	}
 }
