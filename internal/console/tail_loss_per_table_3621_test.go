@@ -93,6 +93,31 @@ func TestTableTailCaptureLoss(t *testing.T) {
 		}
 	}
 
+	// Names as MySQL compares identifiers: the Turkish dotted İ, and the
+	// dotless ı, are the same letter as i and I, which strings.EqualFold does
+	// not know. A binary log and a copy that spell such a name differently
+	// are still about one table; a name that differs by another letter, or
+	// by an accent, is another table.
+	for _, c := range []struct {
+		ledger, schema, table string
+		refused               bool
+	}{
+		{"shop.İx", "shop", "ix", true},
+		{"shop.ix", "shop", "İx", true},
+		{"shop.İx", "shop", "IX", true},
+		{"shop.ıx", "shop", "Ix", true},
+		{"shop.Ix", "shop", "ıx", true},
+		{"İ.plain", "i", "plain", true},
+		{"shop.İx", "shop", "iy", false},
+		{"shop.ıx", "shop", "ax", false},
+		{"shop.éx", "shop", "ex", false},
+	} {
+		st := &status.StreamStateInfo{GapColumnsPresent: true, CaptureSkips: one(entry{1, after, []string{c.ledger}, false})}
+		if why := tableTailCaptureLoss(st, read, c.schema, c.table); (why != "") != c.refused {
+			t.Errorf("a drop of %q, asked of %s.%s: %q, want refused=%v", c.ledger, c.schema, c.table, why, c.refused)
+		}
+	}
+
 	// What is not in the ledger is of every table, whatever the ledger names.
 	other := one(entry{2, before, []string{"shop.nokey"}, false})
 	for name, c := range map[string]struct {

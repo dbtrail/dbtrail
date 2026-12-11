@@ -691,11 +691,15 @@ func tailCaptureLossOver(st *status.StreamStateInfo, sourceRead time.Time, cover
 // ledger that could not be read) and one whose list is cut short
 // (parser.MaxLedgerTables names, or a count from before the list).
 //
-// Names are compared without case. The ledger has them as the binary log
-// spells them and the copy as the source's information_schema does, and a
-// server that compares table names without case (lower_case_table_names 2)
-// need not spell both alike. On one that tells t from T, a drop of one also
-// refuses the other's tail: more refused, never a tail over a dropped event.
+// Names are compared as metadata.IdentEqualFold compares identifiers:
+// without case, and with the Turkish dotted İ and dotless ı as i, which
+// strings.EqualFold keeps apart from it. The ledger has the names as the
+// binary log spells them and the copy as the source's information_schema
+// does, and a server that compares table names without case
+// (lower_case_table_names 2) need not spell both alike. Folding more than
+// the server does is the safe side here: on one that tells t from T, a drop
+// of one also refuses the other's tail. More refused, never a tail over a
+// dropped event.
 //
 // An entry dates only its newest drop, of whichever table it names, so a
 // table named beside a newer drop of another is refused as well.
@@ -705,7 +709,7 @@ func skipCoversTable(sk status.CaptureSkipStat, schema, table string) bool {
 	}
 	name := schema + "." + table
 	for _, t := range sk.Tables {
-		if strings.EqualFold(t, name) {
+		if metadata.IdentEqualFold(t, name) {
 			return true
 		}
 	}
