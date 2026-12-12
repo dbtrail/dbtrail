@@ -792,12 +792,16 @@ func (h *Handler) copyDialectHint(qstr string) func(*mysql.Result, error) (*mysq
 
 // clientProbe reports whether stmt, failed with err, is a statement a client
 // sends on its own and expects to fail (#2565), so that the failure is not
-// counted as one of the source's: the mysql client (8.1 and later) sends
+// counted as one of the source's, nor as the copy's where it answers alone
+// (#3608): the mysql client (8.1 and later) sends
 // "select $$" on every connection to learn whether the server reads $$ as a
 // dollar quote, and ignores the error (client/mysql.cc,
 // server_supports_dollar_quote): 1064 where it does, 1054 (unknown column
 // '$$') on MySQL 8.0. Matched byte for byte and by error code, so a person's
 // own syntax error is never hidden: the client sends exactly these 9 bytes.
+// One exception, kept on purpose: where the copy answers alone, the copy hint
+// is taken out before this is asked, so `select /*+ DBTRAIL_COPY */ $$` is
+// counted as the probe. Its error still reaches the client.
 func clientProbe(stmt string, err error) bool {
 	var me *mysql.MyError
 	return stmt == "select $$" && errors.As(err, &me) &&
@@ -1522,7 +1526,12 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 			}
 			h.noteAnswer(side)
 			if c, ok := h.freeSQL.(answerCounter); ok {
-				c.NoteAnswered(time.Since(started), refused != nil)
+				// A client's own probe, whose error the client expects and
+				// ignores, is an answer and not a failure, as on the branch
+				// that forwards to MySQL (#2565, #3608). The client still
+				// gets the error, and qstr is the text the copy ran: with
+				// the copy hint taken out (handleQuery).
+				c.NoteAnswered(time.Since(started), refused != nil && !clientProbe(qstr, refused))
 			}
 		}()
 	}
