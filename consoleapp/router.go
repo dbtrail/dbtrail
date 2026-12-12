@@ -1180,7 +1180,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	port := &routerPort{srv: srv, addr: st.Listen, cfg: cfg, poll: console.DefaultFollowInterval, out: os.Stderr}
 	if st.MetricsAddr != "" {
 		last := &routerCopySnapshots{}
-		ready := &portReadiness{drain: st.drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last, name: srv.ServerName}
+		ready := &portReadiness{drain: st.drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last}
 		stopMetrics, err := streamrun.StartMetricsServerWith(st.MetricsAddr, map[string]http.Handler{
 			"GET " + routerStatusPath: resolveCopyAgesFirst(srv.ResolveCopyAges, routerStatusHandler(st, srv.RouterNumbers, last)),
 			"GET " + readyzPath:       ready.handler(),

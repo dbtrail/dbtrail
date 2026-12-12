@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"slices"
 	"time"
 )
 
@@ -27,6 +26,11 @@ import (
 //     that copy read here, at the last check, which is no older than
 //     portReadyCopiesAge. A router without its copy would send that server's
 //     heavy reports to the source.
+//
+// The reasons are fixed sentences with counts and ages only, never a
+// server's name or an error's text: the address asks for no password, and
+// in Kubernetes it is reachable from the pod network. The router's log says
+// which server and why.
 
 // readyzPath is where readiness is served.
 const readyzPath = "/readyz"
@@ -49,9 +53,7 @@ type portReadiness struct {
 	// settingsReadAt is console.Server.FollowedFilesReadAt.
 	settingsReadAt func() time.Time
 	copies         *routerCopySnapshots
-	// name is a server's display name, for a reason.
-	name func(id string) string
-	now  func() time.Time
+	now            func() time.Time
 }
 
 // portReadyDoc is the /readyz answer.
@@ -86,19 +88,14 @@ func (r *portReadiness) check() portReadyDoc {
 	case now().Sub(readAt) > portReadyCopiesAge:
 		why = append(why, fmt.Sprintf("the copies were last checked %s ago (more than %s)", now().Sub(readAt).Round(time.Second), portReadyCopiesAge))
 	}
-	ids := make([]string, 0, len(unreadable))
-	for id := range unreadable {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		name := id
-		if r.name != nil {
-			if n := r.name(id); n != "" {
-				name = n
-			}
-		}
-		why = append(why, fmt.Sprintf("the copy of server %s cannot be read here: %s", name, unreadable[id]))
+	// The count only: /readyz asks for no password, and an error's text can
+	// carry paths and other internals. Which server and why are in the
+	// router's log (followCopyStates).
+	switch n := len(unreadable); {
+	case n == 1:
+		why = append(why, "the copy of 1 server cannot be read here; see the router's log")
+	case n > 1:
+		why = append(why, fmt.Sprintf("the copies of %d servers cannot be read here; see the router's log", n))
 	}
 	return portReadyDoc{Ready: len(why) == 0, Reasons: why}
 }
@@ -124,6 +121,7 @@ func (r *portReadiness) handler() http.Handler {
 func followCopyStates(ctx context.Context, read func(context.Context) (map[string]time.Time, map[string]error), keep func(id string) bool, every time.Duration, last *routerCopySnapshots, onRead func(map[string]time.Time)) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	said := map[string]string{}
 	for {
 		at, bad := read(ctx)
 		if keep != nil {
@@ -136,7 +134,18 @@ func followCopyStates(ctx context.Context, read func(context.Context) (map[strin
 		reasons := make(map[string]string, len(bad))
 		for id, err := range bad {
 			reasons[id] = err.Error()
+			// Once per server and reason: the full reason goes to the log,
+			// never to /readyz.
+			if said[id] != reasons[id] {
+				slog.Warn("router: a server's copy cannot be read here, so the router reports itself not ready (/readyz)", "server", id, "error", err)
+			}
 		}
+		for id := range said {
+			if _, ok := reasons[id]; !ok {
+				slog.Info("router: a server's copy can be read again", "server", id)
+			}
+		}
+		said = reasons
 		last.setAll(at, reasons, time.Now())
 		if onRead != nil {
 			onRead(at)

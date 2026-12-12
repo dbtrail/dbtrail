@@ -648,7 +648,7 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes, drain: drain}
 	if st.StatusAddr != "" {
 		last := &routerCopySnapshots{}
-		ready := &portReadiness{drain: drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last, name: srv.ServerName}
+		ready := &portReadiness{drain: drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last}
 		// Kept up until the drain is over: /readyz says not ready through it.
 		defer startPGRouterStatus(st.StatusAddr, map[string]http.Handler{
 			"GET " + routerStatusPath: pgRouterStatusHandler(routes, st.Listen),
