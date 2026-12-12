@@ -17641,16 +17641,23 @@ function routerSides(m) {
 // address, its state in a word, and what it finished or why it gave
 // nothing; a router that gave nothing is never drawn as one that answered
 // zero statements. Pure, for the tests.
-const ROUTER_STATE_WORD = { ready: "Ready", not_ready: "Not ready", unknown: "Answering", no_answer: "No answer" };
+// A router that answered 401 or 403 is up and refused its status (a token
+// missing or not its own, #3637): "Refused", never "No answer". The words
+// are the server's own (fetchRouterStatus, fetchPGRouter: "it answered HTTP
+// 401: ..."), so the reason it gives is shown as it is.
+const ROUTER_STATE_WORD = { ready: "Ready", not_ready: "Not ready", unknown: "Answering", refused: "Refused", no_answer: "No answer" };
+const routerRefusedStatus = (r) => r.state === "no_answer" && /^it answered HTTP 40[13]\b/.test(String(r.error || ""));
 function routerFleetModel(view) {
-  const rs = view && Array.isArray(view.routers) ? view.routers : null;
-  if (!rs) return null;
+  const raw = view && Array.isArray(view.routers) ? view.routers : null;
+  if (!raw) return null;
+  const rs = raw.map((r) => (routerRefusedStatus(r) ? Object.assign({}, r, { state: "refused" }) : r));
   const n = (v, one, many) => (v || 0) + " " + ((v || 0) === 1 ? one : many);
   const done = (t) => n(t.statements, "statement", "statements") + ", " + n(t.errors, "error", "errors") + (t.refused ? ", " + t.refused + " refused" : "");
   const rows = rs.map((r) => {
     const where = String(r.url || "").replace(/^(dns\+)?https?:\/\//, "$1").replace(/\/status$/, "");
     let detail;
-    if (r.state === "no_answer") detail = r.error || "it gave no numbers";
+    if (r.state === "refused") detail = "it refused to show its status: " + r.error;
+    else if (r.state === "no_answer") detail = r.error || "it gave no numbers";
     else {
       // Counts that could not be read are said, never drawn as zeros.
       detail = r.counts_unknown ? (r.error || "what it finished could not be read") : done(r);
@@ -17662,7 +17669,7 @@ function routerFleetModel(view) {
     return { where: where, state: r.state, word: ROUTER_STATE_WORD[r.state] || String(r.state || ""), detail: detail };
   });
   const parts = [];
-  for (const [st, w] of [["ready", "ready"], ["not_ready", "not ready"], ["unknown", "answering, readiness not known"], ["no_answer", "not answering"]]) {
+  for (const [st, w] of [["ready", "ready"], ["not_ready", "not ready"], ["unknown", "answering, readiness not known"], ["refused", "refused its status"], ["no_answer", "not answering"]]) {
     const c = rs.filter((r) => r.state === st).length;
     if (c) parts.push(c + " " + w);
   }

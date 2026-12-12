@@ -50,3 +50,30 @@ func TestFetchRouterStatus_token(t *testing.T) {
 		}
 	}
 }
+
+// #3637: with a list of routers (router_fleet.go), every router is asked
+// with the token too, not only the one address of routerView.
+func TestRouterFleetView_sendsTheToken(t *testing.T) {
+	servers := map[string]RouterServerNumbers{"s1": {Copy: 1, Reasons: map[string]uint64{}, Answers: map[string]RouteAnswers{"copy": {Count: 1}}}}
+	a := &fakeRouter{readyCode: 200, readyBody: `{"ready":true}`, doc: routerDocID(t, "proc-a", "2026-12-10T10:00:00Z", servers)}
+	b := &fakeRouter{readyCode: 200, readyBody: `{"ready":true}`, doc: routerDocID(t, "proc-b", "2026-12-10T10:00:00Z", servers)}
+	list, err := ParseRouterURLs(a.server(t).URL + "," + b.server(t).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tok := range []string{"fleet-tok", ""} {
+		v := (&Server{routerURL: list, routerToken: tok}).routerView(context.Background())
+		if len(v.Routers) != 2 {
+			t.Fatalf("token %q: routers %+v", tok, v.Routers)
+		}
+		want := ""
+		if tok != "" {
+			want = "Bearer " + tok
+		}
+		for name, f := range map[string]*fakeRouter{"first": a, "second": b} {
+			if got, _ := f.auth.Load().(string); got != want {
+				t.Errorf("token %q: the %s router was asked with Authorization %q, want %q", tok, name, got, want)
+			}
+		}
+	}
+}
