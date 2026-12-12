@@ -4606,8 +4606,10 @@ When the router runs with `--metrics-addr`, the same address answers
   why.
 
 ```
-$ curl -s -i http://127.0.0.1:9091/readyz
-HTTP/1.1 503 Service Unavailable
+$ curl -s http://127.0.0.1:9091/readyz
+{"ready":true}
+$ kill -TERM <router pid>
+$ curl -s http://127.0.0.1:9091/readyz
 {"ready":false,"reasons":["the router is stopping: it takes no new connections"]}
 ```
 
