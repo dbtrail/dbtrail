@@ -110,7 +110,33 @@ func TestOverviewFlowModel(t *testing.T) {
 		return c{"input": c{"coverage": cov, "baselines": c{"configured": true, "snapshots": snaps, "schedule": sched},
 			"server": registry, "schema": c{"state": "idle"}, "uncaptured": c{}}}
 	}
+	// #3612: the falling-behind card, per install and family.
+	installCase := func(install string, pg bool) c {
+		in := lagCase(behindCov(c{"lag_growth": growing}), []any{fresh(nil)})
+		inp := in["input"].(c)
+		if install != "" {
+			inp["install"] = install
+		}
+		if pg {
+			srv := c{}
+			for k, v := range registry {
+				srv[k] = v
+			}
+			srv["flavor"] = "postgres"
+			inp["server"] = srv
+		}
+		return in
+	}
 	cases := map[string]c{
+		"falling-kubernetes":    installCase("kubernetes", false),
+		"falling-kubernetes-pg": installCase("kubernetes", true),
+		"falling-container":     installCase("container", false),
+		"falling-container-pg":  installCase("container", true),
+		"falling-system":        installCase("system", false),
+		"falling-system-pg":     installCase("system", true),
+		"falling-unknown-pg":    installCase("", true),
+		// A value this build does not know reads as unknown.
+		"falling-other": installCase("nomad", false),
 		// The data is as old as the newest change the copy holds, not as
 		// young as its files: recorded by the update that wrote it...
 		"lag-hour-recorded": lagCase(behindCov(nil), []any{fresh(c{"data_as_of": "2026-09-23 13:53:00"})}),
@@ -443,13 +469,63 @@ const origPaint = paint;`, 1)
 			t.Errorf("%s: capture arrow = %+v, want warn 'falling behind'", name, o.Pieces[capture])
 		}
 		// The recipe names the first things to check, in words on screen.
-		for _, w := range []string{"Index buffer pool", "INDEX_BUFFER_POOL", "write rate"} {
+		for _, w := range []string{"Index buffer pool", "innodb_buffer_pool_size", "write rate"} {
 			if !strings.Contains(o.Screen, w) {
 				t.Errorf("%s: the screen does not name %q: %q", name, w, o.Screen)
 			}
 		}
+		// #3612: where the console cannot tell how DBTrail was installed,
+		// no tool of one install.
+		for _, w := range []string{"docker compose", ".env", "helm", "systemctl"} {
+			if strings.Contains(o.Screen, w) {
+				t.Errorf("%s: the screen names %q with no install known: %q", name, w, o.Screen)
+			}
+		}
 		if strings.Contains(o.Screen, "—") {
 			t.Errorf("%s: an em dash on screen: %q", name, o.Screen)
+		}
+	}
+	// #3612: the first check in the words of each install; a PostgreSQL
+	// server's never says MySQL.
+	recipeOf := func(name string) string {
+		s := get(name).Screen
+		i, j := strings.Index(s, "Index buffer pool:"), strings.Index(s, "Source write rate")
+		if i < 0 || j < i {
+			return ""
+		}
+		return s[i:j]
+	}
+	for name, w := range map[string]struct{ want, not []string }{
+		"falling-kubernetes":    {[]string{"historyStore.bufferPool", "helm upgrade", "--reset-values", "historyStore.externalDsnSecret"}, []string{"docker compose", ".env", "systemctl", "install-server.sh"}},
+		"falling-kubernetes-pg": {[]string{"historyStore.bufferPool", "helm upgrade"}, []string{"docker compose", "systemctl"}},
+		"falling-container":     {[]string{"INDEX_BUFFER_POOL in .env", "docker compose up -d", "the index MySQL"}, []string{"helm", "systemctl"}},
+		"falling-container-pg":  {[]string{"INDEX_BUFFER_POOL in .env", "docker compose up -d", "the history store"}, []string{"helm", "systemctl"}},
+		"falling-system":        {[]string{"install-server.sh", "sudo systemctl edit dbtrail-history", "ExecStart=", "systemctl cat dbtrail-history", "--innodb-buffer-pool-size=8G", "sudo systemctl restart dbtrail-history"}, []string{"docker compose", ".env", "helm"}},
+		"falling-system-pg":     {[]string{"sudo systemctl edit dbtrail-history", "sudo systemctl restart dbtrail-history"}, []string{"docker compose", "helm"}},
+		"falling-unknown-pg":    {[]string{"the history store", "innodb_buffer_pool_size"}, []string{"docker compose", ".env", "helm", "systemctl"}},
+		"falling-other":         {[]string{"the index MySQL", "innodb_buffer_pool_size"}, []string{"docker compose", ".env", "helm", "systemctl"}},
+	} {
+		if fallingBehind(name) == nil {
+			t.Errorf("%s: no falling-behind card: %+v", name, get(name).Cards)
+			continue
+		}
+		r := recipeOf(name)
+		t.Logf("%s: %s", name, r)
+		for _, s := range w.want {
+			if !strings.Contains(r, s) {
+				t.Errorf("%s: the first check does not name %q: %q", name, s, r)
+			}
+		}
+		for _, s := range w.not {
+			if strings.Contains(r, s) {
+				t.Errorf("%s: the first check names %q: %q", name, s, r)
+			}
+		}
+		if strings.HasSuffix(name, "-pg") && strings.Contains(strings.ToLower(get(name).Screen), "mysql") {
+			t.Errorf("%s: a PostgreSQL server's page says MySQL: %q", name, get(name).Screen)
+		}
+		if strings.Contains(r, "—") {
+			t.Errorf("%s: an em dash: %q", name, r)
 		}
 	}
 	if k := fallingBehind("lag-growing-behind"); k == nil || len(k.Lines) == 0 || k.Lines[0] != "Capture is 1h 5m behind your database, and nothing newer was indexed in the last 5m. The copy cannot hold anything newer than what capture has read." {

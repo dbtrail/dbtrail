@@ -1979,6 +1979,25 @@ function captureFallingBehind(cov) {
   return null;
 }
 
+// bufferPoolRecipe is the falling-behind card's first check, in the words of
+// the way DBTrail was installed here (#3612, capabilities.install): the
+// chart's value and helm upgrade on Kubernetes, .env and docker compose in a
+// container, the history store's service on a system install. Where the
+// console cannot tell, it names the setting and no tool.
+function bufferPoolRecipe(install, pg) {
+  const store = pg ? "the history store" : "the index MySQL";
+  if (install === "kubernetes") {
+    return "Index buffer pool: the history store's memory for its cache is historyStore.bufferPool in the chart's values (1G by default), a quarter of historyStore.resources.limits.memory. Raise the two together in your values file, then run helm upgrade with --reset-values -f and that file, as in the chart's upgrade steps. On a history store of your own (historyStore.externalDsnSecret), raise innodb_buffer_pool_size there.";
+  }
+  if (install === "container") {
+    return "Index buffer pool: run bintrail doctor. If its Index buffer pool check warns, " + store + " still runs with the 128 MB default, which cannot keep up with a busy source. On the bundled index, set INDEX_BUFFER_POOL in .env (for example 8G) and run docker compose up -d.";
+  }
+  if (install === "system") {
+    return "Index buffer pool: install-server.sh gave the history store a quarter of this machine's memory, at most 32G. To give it more, run sudo systemctl edit dbtrail-history and, under [Service], add an empty ExecStart= line, then the ExecStart line that systemctl cat dbtrail-history shows with --innodb-buffer-pool-size=8G at its end. Then run sudo systemctl restart dbtrail-history. A re-run of install-server.sh leaves that change in place.";
+  }
+  return "Index buffer pool: run bintrail doctor. If its Index buffer pool check warns, " + store + " still runs with the 128 MB default, which cannot keep up with a busy source. Raise innodb_buffer_pool_size on it (for example to 8G) and restart it.";
+}
+
 function ovFlowModel(inp) {
   const cov = inp.coverage || {};
   const bl = inp.baselines || {};
@@ -2136,7 +2155,7 @@ function ovFlowModel(inp) {
         : "Capture is " + lagNow + " behind your database, and " +
           (falling.grown_seconds >= 0.9 * falling.over_seconds ? "nothing newer was indexed in the last " + plainDuration(falling.over_seconds) + "." : "the gap grew " + grewBy + ".")) +
         " The copy cannot hold anything newer than what capture has read."],
-      recipe: ["Index buffer pool: run bintrail doctor. If its Index buffer pool check warns, " + (pg ? "the history store" : "the index MySQL") + " still runs with the 128 MB default, which cannot keep up with a busy source. On the bundled index, set INDEX_BUFFER_POOL in .env (for example 8G) and run docker compose up -d.",
+      recipe: [bufferPoolRecipe(inp.install, pg),
         "Source write rate: a batch job, a bulk load or a load test can write faster than capture indexes. The gap closes once it ends.",
         "Free disk and write errors on the index database."],
       actions: [{ label: "Details", run: "status" }] });
@@ -2561,7 +2580,7 @@ function loadOvFlow(f, live, coverageP) {
     return Promise.all([baselines, uncaptured, monitor, schema]).then(([bl, unc, mon, sch]) => {
       if (!live() || seq !== ovFlowSeq) return;
       const inp = { coverage, baselines: bl, server: srv, serverUnknown: !!unknown, monitor: mon, schema: sch, uncaptured: unc,
-        monitorCap: !!capsCache.monitor, may: sessionMay, pg: installFamily.family === "postgres" };
+        monitorCap: !!capsCache.monitor, may: sessionMay, pg: installFamily.family === "postgres", install: capsCache.install || "" };
       const pctx = { serverId: id, registry, monitorCap: !!capsCache.monitor };
       ovFlowLast = { inp, pctx, slot: f.flowSlot, use: f.use || null, gen: serverGen };
       const model = ovFlowModel(inp);
