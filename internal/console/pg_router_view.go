@@ -205,10 +205,10 @@ func (s *Server) pgRouterFleetView(ctx context.Context) pgRouterViewDTO {
 			continue
 		}
 		if out.Status == nil {
-			out.Status = r.modes
+			out.Status = r.doc.modes
 			continue
 		}
-		differ = pgModesDiffer(out.Status, r.modes, differ)
+		differ = pgModesDiffer(out.Status, r.doc.modes, differ)
 	}
 	if out.Status == nil {
 		out.Error = fleetNoAnswer(out.Routers, notAsked)
