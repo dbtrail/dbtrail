@@ -1019,9 +1019,9 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	}
 
 	// Derive DBName for the query planner.
-	var dbName string
+	var dbName, indexAddr string
 	if dsnCfg, perr := mysqldriver.ParseDSN(cfg.IndexDSN); perr == nil {
-		dbName = dsnCfg.DBName
+		dbName, indexAddr = dsnCfg.DBName, dsnCfg.Addr
 	}
 
 	// Load schema resolver once (latest snapshot). All PK encoding goes
@@ -1034,10 +1034,14 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	if psqlMode && !pgSource {
 		return nil, ErrPsqlNeedsPostgres
 	}
-	resolver, err := query.LatestSchemaResolverForFlavor(db, flavor)
-	if err != nil {
-		// A PostgreSQL index with no shape yet goes on with none (#3610).
-		if resolver, err = runResolver(err, pgSource, dbName); err != nil {
+	// A PostgreSQL run reads its shapes after its end, below (#3610): capture
+	// writes a table's shape before its rows, so every row up to the end then
+	// has its shape in what is read.
+	pgRunFirst := (parquetMode || psqlMode) && pgSource
+	indexKey := indexAddr + "/" + dbName
+	var resolver *metadata.Resolver
+	if !pgRunFirst {
+		if resolver, err = loadRunResolver(db, flavor, pgSource, indexKey); err != nil {
 			return nil, err
 		}
 	}
@@ -1062,7 +1066,7 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	// must be pinned before the first fetch: reading it afterwards would anchor
 	// the snapshot at a coordinate later than the events it actually folded, and
 	// the next refresh would skip everything in between.
-	if (parquetMode || psqlMode) && pgSource {
+	if pgRunFirst {
 		// PostgreSQL (#1596): the run's end, read once, by LSN. None of the
 		// MySQL marks below: they are binlog coordinates.
 		run, err := resolvePGRefreshRunEnd(ctx, db, cfg.At)
@@ -1070,7 +1074,11 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 			return nil, err
 		}
 		run.shapes = &pgRunShapes{}
+		run.indexKey = indexKey
 		cfg.pgRun = &run
+		if resolver, err = loadRunResolver(db, flavor, pgSource, indexKey); err != nil {
+			return nil, err
+		}
 		// Capture behind the point: the snapshot holds the tables as of the
 		// newest change the index has, under the point's name. The next fold
 		// applies what capture delivers later (pgRunEnd.foldedDeltaSince);

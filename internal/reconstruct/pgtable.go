@@ -381,7 +381,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		// writes to stays in this state, and the line at every update said
 		// nothing new.
 		level := slog.LevelDebug
-		if noShapeFromFileFirst(p.dbName, schema, table) {
+		if noShapeFromFileFirst(cfg.pgRun.indexKey, schema, table) {
 			level = slog.LevelInfo
 		}
 		slog.Log(ctx, level, "the index records no shape of this table and no change of it since its snapshot; its shape is read from its own file until its first captured change. Said once per table",

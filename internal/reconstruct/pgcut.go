@@ -174,6 +174,9 @@ func resolvePGFoldBounds(ctx context.Context, db *sql.DB, at time.Time, floor ui
 // foldedDeltaSince derives from it, past where this source's capture is.
 type pgRunEnd struct {
 	at time.Time
+	// indexKey names the index this run reads (its server's address and
+	// database), for the lines said once per index (#3610).
+	indexKey string
 	// none: the index holds no event.
 	none bool
 	// until is the last LSN a fold of this run may take.

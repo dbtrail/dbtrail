@@ -3,6 +3,8 @@
 package reconstruct_test
 
 import (
+	"bytes"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +29,11 @@ func TestReconstructTables_PGIndexWithNoShapeYet_3610(t *testing.T) {
 	// nothing to index.
 	f.checkpoint(0x600)
 
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
 	at1 := f.at(20 * time.Minute)
 	got, _, reps, err := f.run(root, pgRun{at: at1, carry: true})
 	if err != nil {
@@ -49,6 +56,26 @@ func TestReconstructTables_PGIndexWithNoShapeYet_3610(t *testing.T) {
 	}
 	if !f.sameFile(f.tableFile(root, at1), f.tableFile(root, at2)) {
 		t.Fatal("the carried file is not the previous snapshot's file")
+	}
+
+	// Two updates in the same state: each line is said once at Info, the
+	// table's again only at Debug.
+	var runInfo, tableInfo, tableDebug int
+	for _, line := range strings.Split(logs.String(), "\n") {
+		switch {
+		case strings.Contains(line, "the index records no table shape yet") && strings.Contains(line, "level=INFO"):
+			runInfo++
+		case strings.Contains(line, "the index records no shape of this table") && strings.Contains(line, "table=orders"):
+			if strings.Contains(line, "level=INFO") {
+				tableInfo++
+			} else if strings.Contains(line, "level=DEBUG") {
+				tableDebug++
+			}
+		}
+	}
+	if runInfo != 1 || tableInfo != 1 || tableDebug != 1 {
+		t.Fatalf("over two updates: run notice at Info %d, table line at Info %d and at Debug %d; want 1, 1 and 1:\n%s",
+			runInfo, tableInfo, tableDebug, logs.String())
 	}
 }
 

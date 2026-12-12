@@ -2,7 +2,6 @@ package reconstruct
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -22,8 +21,6 @@ func TestResolverLoadError_3566(t *testing.T) {
 		noSnaps  bool // errors.Is(..., metadata.ErrNoSnapshots)
 		contains string
 	}{
-		{"PostgreSQL, no schema snapshot yet", metadata.ErrNoSnapshots, true, 0, true, "with the first change it captures of it"},
-		{"PostgreSQL, no schema snapshot yet, wrapped", fmt.Errorf("latest: %w", metadata.ErrNoSnapshots), true, 0, true, "no table shape yet"},
 		{"PostgreSQL, the index cannot be read", other, true, 0, false, "connection refused"},
 		{"MySQL, no schema snapshot yet", metadata.ErrNoSnapshots, false, 1, true, "no snapshots found"},
 		{"MySQL, the index cannot be read", other, false, 1, false, "connection refused"},
