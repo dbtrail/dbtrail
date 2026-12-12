@@ -4578,8 +4578,11 @@ that shuts down does, in this order:
    statement waiting for a worker of the copy counts as running.
 5. Past that time, each statement still running is stopped, and its client
    gets error 1053, `Server shutdown in progress`, the error a MySQL server
-   gives while it shuts down. A connection whose statement does not give it
-   back 2 seconds later is closed without a word, and the log says so.
+   gives while it shuts down. A statement forwarded to MySQL is ended there
+   too: the router sends `KILL` for its connection, with the server's
+   forwarding account, so a report does not keep running on MySQL for a
+   client that is gone. A connection whose statement does not give it back
+   2 seconds later is closed without a word, and the log says so.
 
 A second SIGTERM skips the rest of the wait: step 5 happens at once.
 `--drain-timeout 0` does the same from the first signal. Whatever stops the
