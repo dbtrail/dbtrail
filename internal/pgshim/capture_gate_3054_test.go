@@ -25,6 +25,10 @@ func TestCaptureTextRefusal(t *testing.T) {
 		{name: "a derived table", q: "SELECT * FROM (SELECT * FROM pg_catalog.pg_authid) a", refs: []string{"pg_catalog.pg_authid"}},
 		{name: "a WITH over another table", q: "WITH v AS (SELECT * FROM secret.vip) SELECT * FROM v", refs: []string{"secret.vip", "v"}},
 		{name: "no table at all", q: "SELECT 1", refs: nil},
+		// A number with an exponent is a number to the gate too (#3614):
+		// Grafana's 30-day group.
+		{name: "a number with an exponent", q: `SELECT floor(extract(epoch from created_at)/2.592e+06)*2.592e+06 AS "time" FROM orders`, refs: []string{"orders"}},
+		{name: "an exponent no form is written for", q: "SELECT 1e100 FROM orders", why: "a number with an exponent"},
 		{name: "the system catalog, unqualified (the source resolves it)", q: "SELECT rolpassword FROM pg_authid", refs: []string{"pg_authid"}},
 
 		{name: "a function that runs a query", q: "SELECT query_to_xml('select * from secret.vip', true, true, '')", why: "the function query_to_xml()"},

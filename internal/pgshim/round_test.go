@@ -193,8 +193,8 @@ func TestRewriteForCopy_leavesOtherShapes(t *testing.T) {
 		"SELECT extract(epoch)",               // no FROM
 		"SELECT to_timestamp('2026', 'YYYY')", // another function, of text
 		"SELECT to_timestamp()",
-		`SELECT "round"(a / b, 2)`, // quoted
-		"SELECT round(1e2 / 3, 2)", // the lexer refuses the statement
+		`SELECT "round"(a / b, 2)`,   // quoted
+		"SELECT round(1e100 / 3, 2)", // the lexer refuses the statement
 		"SELECT x FROM t",
 		"",
 	} {
@@ -355,7 +355,7 @@ func TestCopyText_refusesWhatTheCopyWouldAnswerOtherwise(t *testing.T) {
 		"SELECT pg_catalog.round(amount, 2) FROM pgcmp_orders":                          "round(",
 		`SELECT "round"(amount, 2) FROM pgcmp_orders`:                                   "round(",
 		`SELECT "AVG"(amount) FROM pgcmp_orders`:                                        "",
-		"SELECT round(1e2, 2)":                                                          "round(",
+		"SELECT round(1e100, 2)":                                                        "round(",
 		"SELECT E'\\n', avg(qty) FROM pgcmp_orders":                                     "avg(",
 		"SELECT round(amount, 2) FROM pgcmp_orders UNION ALL SELECT 0":                  "UNION",
 		"SELECT 0 INTERSECT SELECT round(amount, 2) FROM pgcmp_orders":                  "INTERSECT",
@@ -390,6 +390,7 @@ func TestCopyText_refusesWhatTheCopyWouldAnswerOtherwise(t *testing.T) {
 		"SELECT nullif(x, 0) FROM t UNION SELECT 1",
 		"SELECT coalesce(round(avg(amount), 2), 0), CASE WHEN qty > 1 THEN round(amount, 1) ELSE 0 END FROM pgcmp_orders",
 		"SELECT floor(amount / 5) FROM pgcmp_orders",
+		"SELECT round(1e2, 2)", // written out (#3614): round(100., 2)
 		"SELECT lag(round(amount, 2)) OVER (ORDER BY id), lag(qty, 1, 0) OVER (ORDER BY id) FROM pgcmp_orders",
 		"",
 	} {

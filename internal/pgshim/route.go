@@ -1014,12 +1014,23 @@ func lexSQLSpans(q string) (toks []rtToken, spans [][2]int, why string) {
 				// number run into a name.
 				return toks, spans, "a number written in another form"
 			}
-			if strings.ContainsAny(q[i:j], "eE") || len(q[i:j]) > 18 {
+			num := q[i:j]
+			if strings.ContainsAny(num, "eE") {
 				// A numeric on PostgreSQL, a DOUBLE on the copy (1e-1 * 3 is
-				// 0.3 there and 0.30000000000000004 here).
+				// 0.3 there and 0.30000000000000004 here): read as the
+				// numeric PostgreSQL makes of it, written without the
+				// exponent (#3614), the form writeExponents hands the copy.
+				// One it would not write stays unread.
+				plain, ok := exponentToDecimal(num)
+				if !ok || !exponentWritable(q, i, j) {
+					return toks, spans, "a number with an exponent or of more than 18 digits"
+				}
+				num = plain
+			}
+			if len(num) > 18 {
 				return toks, spans, "a number with an exponent or of more than 18 digits"
 			}
-			toks = append(toks, rtToken{rtNumber, q[i:j]})
+			toks = append(toks, rtToken{rtNumber, num})
 			i = j
 		case isWordStart(c):
 			j := i

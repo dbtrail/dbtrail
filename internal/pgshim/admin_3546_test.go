@@ -56,10 +56,9 @@ func TestAdminLogin_oversizedPasswordIsRefused(t *testing.T) {
 	}
 }
 
-// A text of comments only is answered as an empty query on a connection with
-// no copy (the monitor's, the admin's), and left alone on a server's: that
-// one keeps what it did.
-func TestEmptyQuery_commentsOnlyOnConnectionsWithNoCopy(t *testing.T) {
+// A text of comments only is answered as an empty query on every connection,
+// as on PostgreSQL: the monitor's, the admin's, and a server's too (#3614).
+func TestEmptyQuery_commentsOnlyOnEveryConnection(t *testing.T) {
 	for _, tc := range []struct {
 		bound *Binding
 		q     string
@@ -68,9 +67,16 @@ func TestEmptyQuery_commentsOnlyOnConnectionsWithNoCopy(t *testing.T) {
 	}{
 		{&Binding{Admin: true}, "/* ping */", true, "the admin's connection"},
 		{&Binding{Monitor: true}, "-- ping", true, "the monitor's connection"},
-		{&Binding{}, "/* ping */", false, "a server's connection"},
-		{&Binding{}, "-- ping", false, "a server's connection, line comment"},
-		{nil, "/* ping */", false, "a port with no login of its own"},
+		{&Binding{}, "/* ping */", true, "a server's connection"},
+		{&Binding{}, "-- ping", true, "a server's connection, line comment"},
+		{nil, "/* ping */", true, "a port with no login of its own"},
+		{&Binding{}, "/* a /* nested */ b */ -- c\n;", true, "nested and line comments with a semicolon"},
+		{&Binding{}, "-- ping\nSELECT 1", false, "a statement after a line comment"},
+		{&Binding{}, "/* unclosed", false, "an unclosed comment, a server's connection"},
+		{&Binding{}, "-- ping\r\n", true, "a line comment ended by CRLF"},
+		{&Binding{}, "-- ping \xff", false, "a comment that is not valid UTF-8 (PostgreSQL: 22021)"},
+		{&Binding{}, "/* \xc3 */", false, "a cut UTF-8 sequence in a block comment"},
+		{&Binding{}, "-- ping é", true, "a comment with a valid UTF-8 letter"},
 		{&Binding{}, " ; ", true, "blanks and semicolons, on any"},
 		{&Binding{Admin: true}, "/* unclosed", false, "an unclosed comment"},
 		{&Binding{Admin: true}, "/* x */ SELECT 1", false, "a statement after a comment"},
