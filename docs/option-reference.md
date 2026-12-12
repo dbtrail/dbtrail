@@ -939,10 +939,10 @@ How long a statement waits for a free worker on the copy when all are busy, writ
 
 ### `router-drain-timeout`
 
-When the router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0 stops them at once, still with 1053. A bare number other than 0 is refused. Whatever stops the router (Docker, Kubernetes, systemd) must wait a few seconds longer than this.
+When the router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0 stops them at once, still with 1053. A bare number other than 0 is refused. Keep it a few seconds under the time whatever stops the router waits before it kills it: 40s in the Docker Compose stack (stop_grace_period), 45s under the packages' systemd unit (TimeoutStopSec), 60s in the Helm charts; raise those first to go past 30s.
 
 - Default: 30s.
-- Example: `router-drain-timeout = 60s`
+- Example: `router-drain-timeout = 20s`
 - Environment variable: `BINTRAIL_ROUTER_DRAIN_TIMEOUT`
 - Read by: router.
 
@@ -1067,10 +1067,10 @@ How long a statement waits for a free worker in the PostgreSQL router when all a
 
 ### `pg-router-drain-timeout`
 
-When the PostgreSQL router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and tells the idle ones the server is shutting down (57P01); past this time each statement still running is stopped and its client gets 57P01 (admin_shutdown). 0 stops them at once, still with 57P01. A bare number other than 0 is refused. Whatever stops the router (Docker, Kubernetes, systemd) must wait a few seconds longer than this.
+When the PostgreSQL router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and tells the idle ones the server is shutting down (57P01); past this time each statement still running is stopped and its client gets 57P01 (admin_shutdown). 0 stops them at once, still with 57P01. A bare number other than 0 is refused. Keep it a few seconds under the time whatever stops the router waits before it kills it: 40s in the Docker Compose stack (stop_grace_period), 45s under the packages' systemd unit (TimeoutStopSec); raise those first to go past 30s.
 
 - Default: 30s.
-- Example: `pg-router-drain-timeout = 60s`
+- Example: `pg-router-drain-timeout = 20s`
 - Environment variable: `BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT`
 - Read by: pg-router.
 
