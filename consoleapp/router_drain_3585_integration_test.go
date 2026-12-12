@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -28,7 +29,8 @@ type drainRouter3585 struct {
 	srcDB   *sql.DB
 	drain   *portDrain
 	cancel  context.CancelFunc
-	done    chan error
+	// ended is closed when the router returned.
+	ended   chan struct{}
 	stopped time.Time
 }
 
@@ -67,13 +69,18 @@ func startDrainRouter3585(t *testing.T, timeout time.Duration) *drainRouter3585 
 	ctx, cancel := context.WithCancel(context.Background())
 	srv.RefreshFollowedFiles()
 	go srv.FollowFiles(ctx, 50*time.Millisecond)
-	r := &drainRouter3585{addr: freeAddr(t), id: ent.ID, srcDB: srcDB, drain: st.drain, cancel: cancel, done: make(chan error, 1)}
+	r := &drainRouter3585{addr: freeAddr(t), id: ent.ID, srcDB: srcDB, drain: st.drain, cancel: cancel, ended: make(chan struct{})}
 	port := &routerPort{srv: srv, addr: r.addr, cfg: routerFlashbackConfig(st), poll: 50 * time.Millisecond, out: &bytes.Buffer{}}
-	go func() { r.done <- port.serve(ctx) }()
+	go func() {
+		if err := port.serve(ctx); err != nil {
+			t.Errorf("the router ended with %v", err)
+		}
+		close(r.ended)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-r.done:
+		case <-r.ended:
 		case <-time.After(60 * time.Second):
 			t.Error("the router did not return")
 		}
@@ -94,7 +101,7 @@ func (r *drainRouter3585) sigterm() {
 func (r *drainRouter3585) served(t *testing.T, within time.Duration) time.Duration {
 	t.Helper()
 	select {
-	case <-r.done:
+	case <-r.ended:
 		return time.Since(r.stopped)
 	case <-time.After(within):
 		t.Fatalf("the router did not return within %v of the stop", within)
@@ -263,4 +270,51 @@ func TestIntegrationRouterDrain_aWithdrawalDoesNotWait_3585(t *testing.T) {
 		t.Fatal("a withdrawal waited on the drain: the statement is still running 5s later")
 	}
 	r.served(t, 10*time.Second)
+}
+
+// The copies a router checks for /readyz: a server whose copy's folder is not
+// there yet (its first copy not taken) is not counted as unreadable, one whose
+// folder cannot be listed is, and one with a snapshot is read.
+func TestIntegrationRouterCopyStates_3585(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	now := time.Now().UTC().Truncate(time.Hour)
+	indexDSN := seedFlashbackIndex(t, "alice", now)
+	_, srcName := testutil.CreateTestDB(t)
+	good := t.TempDir()
+	writeRoutingBaseline(t, good, srcName, time.Hour, 2)
+	broken := t.TempDir() + "/not-a-folder"
+	if err := os.WriteFile(broken, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := newRouterFiles(t)
+	add := func(name, dir string) string {
+		e, err := f.owner.Add(console.ServerEntry{Name: name, DSN: indexDSN, SourceDSN: testutil.IntegrationDSN(srcName), BaselineDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.ID
+	}
+	okID := add("withcopy", good)
+	notYetID := add("nocopyyet", t.TempDir()+"/made-at-first-copy")
+	brokenID := add("broken", broken)
+	st := f.settings("tok")
+	srv, runner, err := newRouterConsole(st, console.SQLPool{Workers: 1, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runner.Close)
+	srv.RefreshFollowedFiles()
+	at, bad := srv.CopyStates(context.Background())
+	if at[okID].IsZero() {
+		t.Errorf("the server with a snapshot has no snapshot time: %v", at)
+	}
+	if _, ok := bad[notYetID]; ok {
+		t.Errorf("a server whose first copy was not taken counts as unreadable: %v", bad[notYetID])
+	}
+	if _, ok := bad[brokenID]; !ok {
+		t.Errorf("a copy folder that cannot be listed is not counted as unreadable: %v", bad)
+	}
+	if _, ok := bad[okID]; ok {
+		t.Errorf("the readable copy counts as unreadable: %v", bad[okID])
+	}
 }

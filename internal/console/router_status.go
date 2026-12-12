@@ -2,7 +2,9 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math"
 	"slices"
@@ -110,7 +112,8 @@ func (s *Server) CopySnapshots(ctx context.Context) map[string]time.Time {
 // cannot read a server's copy would send that server's heavy reports to its
 // source). A server that cannot be resolved, or has no SQL on the copy, is in
 // neither: that is not this copy failing, and every router would fail it the
-// same way. A server with no snapshot yet is in neither either.
+// same way. A server with no snapshot yet, its copy's folder not made yet
+// included, is in neither either.
 func (s *Server) CopyStates(ctx context.Context) (at map[string]time.Time, unreadable map[string]error) {
 	out := map[string]time.Time{}
 	unreadable = map[string]error{}
@@ -130,7 +133,9 @@ func (s *Server) CopyStates(ctx context.Context) (at map[string]time.Time, unrea
 		when, err := q.snapshotTimeWhy(ctx)
 		if err != nil {
 			slog.Debug("copy snapshots: a server's copy could not be read, so its snapshot time is not known", "server", e.ID, "error", err)
-			if ctx.Err() == nil {
+			// A folder that is not there yet is a server whose first copy
+			// was not taken: nothing published, nothing to read.
+			if ctx.Err() == nil && !errors.Is(err, fs.ErrNotExist) {
 				unreadable[e.ID] = err
 			}
 			continue
