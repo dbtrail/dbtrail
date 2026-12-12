@@ -211,3 +211,20 @@ func TestSessionDrain_anErrorNotCausedByTheStopKeepsItsCode(t *testing.T) {
 		t.Fatalf("got %v, want the statement's own 1146", err)
 	}
 }
+
+// A command the shutdown stopped is answered 1053 even when the handler
+// answered it as if it had run: KILL QUERY ends a SLEEP on MySQL with the
+// value 1, not an error.
+func TestSessionDrain_aStoppedStatementThatAnsweredIsStill1053(t *testing.T) {
+	h := &drainHandler{started: make(chan struct{}), release: make(chan struct{})}
+	d := &fakeDrainer{}
+	conn, _ := serveDrainSession(t, h, d)
+	got := make(chan error, 1)
+	go func() { _, err := conn.Execute("SELECT long"); got <- err }()
+	<-h.started
+	d.set(func(d *fakeDrainer) { d.cut, d.closeOut = true, true })
+	close(h.release)
+	if err := <-got; myCode(err) != mysql.ER_SERVER_SHUTDOWN {
+		t.Fatalf("a stopped statement that answered read %v, want error 1053", err)
+	}
+}

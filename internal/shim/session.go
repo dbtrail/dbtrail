@@ -57,8 +57,8 @@ type Drainer interface {
 	// port is shutting down, and the connection ends now.
 	Leave() bool
 	// Cut reports whether the shutdown stopped the command being answered:
-	// an error it answered with is then replaced by ER_SERVER_SHUTDOWN, so
-	// the client reads why, not the stop's own error.
+	// its answer, error or not, is then replaced by ER_SERVER_SHUTDOWN, so
+	// the client reads why, never what the stop made of the command.
 	Cut() bool
 }
 
@@ -168,9 +168,11 @@ func (s *Session) HandleCommand() error {
 			c.Conn = nil
 			return fmt.Errorf("%w (%s): %w", ErrChangeUserRefused, ca.why, ca.err)
 		}
-		if _, failed := v.(error); failed && s.drainer != nil && s.drainer.Cut() {
+		if s.drainer != nil && s.drainer.Cut() {
 			// Stopped by the port's shutdown: the client reads that, not
-			// the cancellation the stop showed up as.
+			// the cancellation the stop showed up as, and not an answer
+			// the stop made up either (MySQL answers a SLEEP that KILL
+			// QUERY ended with 1, as if it had run).
 			v = ServerShutdownError()
 		}
 		// The session's status flags as they are now that the command ran
