@@ -3665,7 +3665,9 @@ as the router applies it:
   network only your applications reach.
 - **What else ends a wait.** The client disconnecting: the statement leaves
   the line at once and nothing runs, on the copy or on MySQL (`cancelled`
-  in the counter). The router stopping does the same.
+  in the counter). A statement waiting when the router is stopped is
+  treated as running: it has `--drain-timeout` to get its turn and finish
+  (see [Stopping the router](#stopping-the-router-the-drain-and-readyz)).
 - **The wait is not counted as the statement running.** The port stops a
   statement after 5 minutes in all, and one on the copy after 60 seconds
   there. The 60 seconds start when the statement gets its turn, and the 5
@@ -4019,6 +4021,13 @@ BY` resolve differently on each engine, and so does a collation difference
 in the sort key; read those by hand.
 
 #### When the router stops
+
+The table below was measured before the router drained on a stop. Since
+then, a stop (`docker compose stop router`, `systemctl stop`, a pod
+deleted) no longer cuts the statement in flight: it has `--drain-timeout`
+to finish, and past it the client gets error 1053 (server shutdown). See
+[Stopping the router](#stopping-the-router-the-drain-and-readyz). A kill
+and a freeze behave as measured.
 
 An application that connects to this port depends on the router, which is
 one process. While the router is down the application gets errors on this
@@ -4551,6 +4560,56 @@ default is used.
 Forwarding to a replica is not something the router does. To read from
 replicas, put ProxySQL in front of the source and point the server's source
 address at it.
+
+#### Stopping the router: the drain and /readyz
+
+When the router is stopped (SIGTERM or SIGINT), it does what a MySQL server
+that shuts down does, in this order:
+
+1. It reports itself not ready on `/readyz` (below), so a load balancer or
+   Kubernetes stops sending it new clients.
+2. It closes the port: new connections are refused.
+3. It closes the connections that wait for their next statement. A
+   connection inside a transaction it opened on MySQL is closed too: its
+   connection to MySQL goes with it, which rolls the transaction back. The
+   router waits for statements, not for transactions.
+4. It lets the statements already running finish and be answered, for up to
+   `--drain-timeout` (`BINTRAIL_ROUTER_DRAIN_TIMEOUT`, default `30s`). A
+   statement waiting for a worker of the copy counts as running.
+5. Past that time, each statement still running is stopped, and its client
+   gets error 1053, `Server shutdown in progress`, the error a MySQL server
+   gives while it shuts down. A connection whose statement does not give it
+   back 2 seconds later is closed without a word, and the log says so.
+
+A second SIGTERM skips the rest of the wait: step 5 happens at once.
+`--drain-timeout 0` does the same from the first signal. Whatever stops the
+router must wait longer than the timeout before it kills it: the Docker
+Compose stack gives the router 40 seconds (`stop_grace_period`), systemd
+waits 90 seconds by default, and the Helm charts give the pod 60
+(`terminationGracePeriodSeconds`). With a longer `--drain-timeout`, raise
+those too.
+
+The drain is for a stop only. Turning the port off in the web interface, or
+replacing its password, still closes every connection at once.
+
+When the router runs with `--metrics-addr`, the same address answers
+`GET /readyz`, with no password, like `/status`:
+
+- `200 {"ready":true}` when the router can serve: it is not stopping, the
+  port is open (turned on in the web interface), the servers file and the
+  port's settings were read without an error in the last 30 seconds, and
+  the copy of every MySQL and MariaDB server that has a snapshot could be
+  read here at the last check (every 30 seconds).
+- `503 {"ready":false,"reasons":[...]}` otherwise, one plain reason per
+  problem. The reasons never name a server or carry an error's text, since
+  the address asks for no password; the router's log says which server and
+  why.
+
+```
+$ curl -s -i http://127.0.0.1:9091/readyz
+HTTP/1.1 503 Service Unavailable
+{"ready":false,"reasons":["the router is stopping: it takes no new connections"]}
+```
 
 #### TLS on the port
 
