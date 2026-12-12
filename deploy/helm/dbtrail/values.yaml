@@ -48,7 +48,8 @@ router:
 # running statements finish. A lost node still closes it. The node needs room
 # for dbtrail-0 and every router pod (with 1, for one more during an
 # upgrade): with the default resources, 2 router pods and dbtrail-0 ask for
-# 16 GB. 2 or more also get a disruption budget that keeps one serving.
+# 16 GB. A node drain moves them all with dbtrail-0 (no disruption budget over
+# them: one that kept a router would stop the drain for good).
 # A router pod is ready only while the port is open: from the first server
 # added, until it is turned off in the web interface. Before that, and while
 # it is off, an upgrade of the router pods waits (helm --wait too).
@@ -57,6 +58,18 @@ port:
   # How long a stopping router pod gives the statements still running; past
   # it they are stopped (0: at once). The pod is given 30 s more than this.
   drainTimeoutSeconds: 30
+  # The router serves its /status on the pod network (port 9091), where it
+  # asks for a token; the web interface sends it. Empty: the chart makes it,
+  # in a Secret of its own (<release>-router-token), with 0 replicas too. Or
+  # the name of a Secret of yours with the key router_status_token (needed
+  # with helm template or Argo CD, as for existingSecret).
+  statusTokenSecret: ""
+  # The token travels in clear text inside the cluster. With replicas, a
+  # NetworkPolicy lets only dbtrail-0 reach port 9091 of the router pods (the
+  # MySQL port stays open to every pod). It holds only where the cluster's
+  # network plugin enforces NetworkPolicy. false leaves it out (for a
+  # Prometheus that reads /metrics there, for one).
+  networkPolicy: true
 
 # Saved servers, logins and the snapshots (the copy), and room for a full
 # read, which takes about the size of the source while it runs.

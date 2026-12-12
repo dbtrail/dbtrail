@@ -188,12 +188,16 @@ where `<service>` is a headless Service (`clusterIP: None`) over the router
 pods. Its name resolves to one address per pod and is looked up at every
 read. That Service needs `publishNotReadyAddresses: true`: a headless Service
 leaves out the pods that are not ready, and the page could then never show a
-router as **Not ready**, only one fewer router. The PostgreSQL router serves its
-status beyond `127.0.0.1` only with a token
-(`BINTRAIL_PG_ROUTER_STATUS_TOKEN`, sent by the web interface as
-`BINTRAIL_CONSOLE_PG_ROUTER_TOKEN`). With `port.replicas` (below) the chart
-sets all of this up; without it the router runs inside `dbtrail-0` and the web
-interface reads it on `127.0.0.1`, as before.
+router as **Not ready**, only one fewer router. Both routers serve their
+status beyond `127.0.0.1` only with a token (`BINTRAIL_ROUTER_STATUS_TOKEN` and
+`BINTRAIL_PG_ROUTER_STATUS_TOKEN`, sent by the web interface as
+`BINTRAIL_CONSOLE_ROUTER_TOKEN` and `BINTRAIL_CONSOLE_PG_ROUTER_TOKEN`). With
+`port.replicas` (below) the chart sets all of this up. Without it the router
+runs inside `dbtrail-0`. The MySQL router still serves its status on the pod
+network (port 9091, where the probes and Prometheus read `/metrics`), so the
+chart gives it a token from the Secret `dbtrail-router-token` (or yours in
+`port.statusTokenSecret`), and the web interface reads it on `127.0.0.1` with
+that token.
 
 **The port in pods of its own.** By default (`port.replicas: 0`) the router is
 a container of `dbtrail-0`, and the port closes while that pod restarts: an
@@ -230,13 +234,18 @@ port:
   replication statements (`CHANGE REPLICATION SOURCE TO`, `START REPLICA`)
   through the port: the password it checks there would cross the pod network
   in clear text. Use `port.replicas: 0` for them.
-- PostgreSQL: the routers' status asks for a token, which travels in clear
-  text inside the cluster; a NetworkPolicy lets only `dbtrail-0` reach it
-  (`port.networkPolicy`, see the chart's README).
-- With 2 or more router pods, a PodDisruptionBudget keeps one of them serving
-  (`minAvailable: 1`); the chart's other budget
-  (`podDisruptionBudget.enabled`) then leaves the router pods out, since an
-  eviction refuses a pod under two budgets.
+- The routers' status asks for a token, which travels in clear text inside
+  the cluster; a NetworkPolicy lets only `dbtrail-0` reach it
+  (`port.networkPolicy`, default `true`; it holds only where your network
+  plugin enforces NetworkPolicy, on EKS the VPC CNI with network policy turned
+  on; `false` for a Prometheus that reads `/metrics` there).
+- No PodDisruptionBudget covers the router pods. They follow `dbtrail-0`'s
+  node, so a node drain has to move them all together; a budget that kept one
+  serving stopped the drain for good on EKS (the evicted router could not
+  start again while the kept one held the node). The chart's own budget
+  (`podDisruptionBudget.enabled`) leaves the router pods out for the same
+  reason. During a drain the port closes until everything is up on the other
+  node.
 - A lost node still closes the port: everything on it moves together.
 - Each router pod has its own connections to your MySQL, the history store
   and its own memory limit (`router.resources`).
@@ -248,7 +257,11 @@ port:
 
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
-on the pod), which ask for no password. Port 8090 is plain HTTP. Every pod also
+on the pod). `/metrics` and `/readyz` ask for no password. The router's
+`/status` on 9091 asks for the token of `dbtrail-router-token`, which travels
+in clear text inside the cluster; with `port.replicas` a NetworkPolicy lets
+only `dbtrail-0` reach 9091 of the router pods (`port.networkPolicy`). Port 8090
+is plain HTTP. Every pod also
 reaches the history store on 3306 (`dbtrail-history`), and only its password
 protects it. Where not every pod is yours, add a NetworkPolicy.
 

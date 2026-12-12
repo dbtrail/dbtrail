@@ -34,6 +34,12 @@ With port.replicas (1 or more) the router leaves this pod for pods of its own
   "BINTRAIL_TELEMETRY_DIR" "/var/lib/bintrail/telemetry"
 -}}
 {{- $drain := int .Values.port.drainTimeoutSeconds }}
+{{- /* The router serves /status on the pod network (:9091, where the probes
+and Prometheus reach /metrics), so /status asks for a token: from a Secret of
+its own, the compose file's path, in the router and the web interface. */ -}}
+{{- $token := "/run/router-token/router_status_token" }}
+{{- $_ := set $router "BINTRAIL_ROUTER_STATUS_TOKEN_FILE" $token }}
+{{- $_ := set $console "BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE" $token }}
 {{- if $replicas }}
 {{- /* The web interface reads every router pod by the headless Service. The
 router pods are not given the web interface's address: serving the port
@@ -156,6 +162,7 @@ spec:
             {{- toYaml .Values.console.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
+            - {name: router-token, mountPath: /run/router-token, readOnly: true}
         {{- if not $replicas }}
         {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
         {{- end }}
@@ -169,6 +176,7 @@ spec:
             defaultMode: 0440
             items:
               - {key: web-password, path: web-password}
+        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
 {{- if $replicas }}
 ---
 {{- /* The MySQL port in pods of their own (port.replicas): the port stays open
@@ -221,4 +229,5 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: {{ $name }}-state
+        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
 {{- end }}

@@ -10,6 +10,16 @@
 {{- fail (printf "%s.env: BINTRAIL_CONSOLE_TOKEN is not set here: the MySQL port's password is the key port-password of the Secret (existingSecret for one of yours)" $part) }}
 {{- end }}
 {{- end }}
+{{- range $k := list "BINTRAIL_ROUTER_STATUS_TOKEN" "BINTRAIL_ROUTER_STATUS_TOKEN_FILE" }}
+{{- if hasKey ($.Values.router.env | default dict) $k }}
+{{- fail (printf "router.env: %s is not set here: the router reads the token of port.statusTokenSecret, which the web interface sends" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k := list "BINTRAIL_CONSOLE_ROUTER_TOKEN" "BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here: the web interface reads the token of port.statusTokenSecret" $k) }}
+{{- end }}
+{{- end }}
 {{- if ne (include "dbtrail.portReplicas" .) "0" }}
 {{- if hasKey (.Values.router.env | default dict) "BINTRAIL_ROUTER_DRAIN_TIMEOUT" }}
 {{- fail "router.env: BINTRAIL_ROUTER_DRAIN_TIMEOUT is not set here with port.replicas: set port.drainTimeoutSeconds, which also gives the router pods the time to finish it" }}

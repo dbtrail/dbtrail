@@ -50,8 +50,9 @@ router:
 # and lets its running statements finish. A lost node still closes it. The
 # node needs room for dbtrail-0 and every router pod (with 1, for one more
 # during an upgrade): with the default resources, 2 router pods and dbtrail-0
-# ask for 16 GB. 2 or more also get a disruption budget that keeps one
-# serving. A router pod is ready only while the port is open: from the first
+# ask for 16 GB. A node drain moves them all with dbtrail-0 (no disruption
+# budget over them: one that kept a router would stop the drain for good).
+# A router pod is ready only while the port is open: from the first
 # server added, until it is turned off in the web interface. Before that, and
 # while it is off, an upgrade of the router pods waits (helm --wait too).
 port:

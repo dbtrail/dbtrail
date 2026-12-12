@@ -414,19 +414,19 @@ count "$(doc "$r" StatefulSet t)" "secretName: tok" 1
 r=$(helm template t "$chart" --set port.replicas=1,existingSecret=mine,port.tlsSecret=mycert)
 count "$r" "kind: Secret" 1
 has "$(doc "$r" Secret t-router-token)" "router_status_token"
-# 2 and 3: one at a time and none extra, and a budget that keeps one serving;
-# the other budget leaves the router pods out.
+# 2 and 3: one at a time and none extra. No budget over the router pods (a
+# drain moves them all with dbtrail-0; one kept would wait forever, EKS
+# #3640); the other budget leaves them out.
 for n in 2 3; do
   r=$(helm template t "$chart" --set port.replicas=$n,podDisruptionBudget.enabled=true)
   d=$(doc "$r" Deployment t-router)
   count "$d" "replicas: $n" 1
   count "$d" "rollingUpdate: {maxSurge: 0, maxUnavailable: 1}" 1
-  count "$r" "kind: PodDisruptionBudget" 2
-  b=$(doc "$r" PodDisruptionBudget t-router)
-  has "$b" "minAvailable: 1"
-  has "$b" "unhealthyPodEvictionPolicy: AlwaysAllow"
+  count "$r" "kind: PodDisruptionBudget" 1
+  hasnot "$r" "minAvailable"
   has "$(doc "$r" PodDisruptionBudget t)" "- {key: app.kubernetes.io/component, operator: NotIn, values: [router]}"
 done
+hasnot "$(helm template t "$chart" --set port.replicas=3)" "kind: PodDisruptionBudget"
 d=$(doc "$(helm template t "$chart" --set port.replicas=1,port.drainTimeoutSeconds=120)" Deployment t-router)
 has "$d" "terminationGracePeriodSeconds: 150"
 has "$d" 'value: "120s"'

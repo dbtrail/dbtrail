@@ -81,6 +81,7 @@ wait before the stop. (dict "root" $ "env" <its settings> ["pod" true]) */}}
     {{- toYaml $root.Values.router.resources | nindent 4 }}
   volumeMounts:
     - {name: state, mountPath: /var/lib/bintrail, readOnly: true}
+    - {name: router-token, mountPath: /run/router-token, readOnly: true}
 {{- end }}
 
 {{/* A router pod's readiness and its wait before the stop, on the named port
@@ -102,6 +103,24 @@ lifecycle:
   # (port.drainTimeoutSeconds).
   preStop:
     exec: {command: ["/bin/sh", "-c", "sleep 10"]}
+{{- end }}
+
+{{/* The Secret with the token of the router's /status, which it serves on
+the pod network (port 9091): port.statusTokenSecret, else the chart's own.
+Never the Secret with the index password. */}}
+{{- define "dbtrail.routerTokenSecret" -}}
+{{ .Values.port.statusTokenSecret | default (printf "%s-router-token" .Release.Name) }}
+{{- end }}
+
+{{/* The router's status token as a volume: the one key, read by the owner's
+group only. */}}
+{{- define "dbtrail.routerTokenVolume" -}}
+- name: router-token
+  secret:
+    secretName: {{ include "dbtrail.routerTokenSecret" . }}
+    defaultMode: 0440
+    items:
+      - {key: router_status_token, path: router_status_token}
 {{- end }}
 
 {{/* port.replicas as a number: 0 is the router inside dbtrail-0. */}}

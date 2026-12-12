@@ -280,8 +280,11 @@ port:
   enforces NetworkPolicy (on EKS, the VPC CNI with network policy turned
   on). `port.networkPolicy: false` leaves it out, for a Prometheus that reads
   `/metrics` there, for one.
-- With 2 or more port pods, a PodDisruptionBudget keeps one of them serving
-  (`minAvailable: 1`); the chart's other budget then leaves them out.
+- No PodDisruptionBudget covers the port pods: they follow `dbtrail-0`'s
+  node, so a node drain moves them all together, and a budget that kept one
+  serving stopped the drain for good on EKS. `podDisruptionBudget.enabled`
+  leaves them out too. During a drain the port closes until everything is up
+  on the other node.
 - A lost node still closes the port: everything on it moves together.
 - Going from 0 to port pods (or back) is an upgrade that moves the port: it
   is closed until the new pods are ready.
