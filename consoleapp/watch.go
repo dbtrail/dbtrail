@@ -128,6 +128,9 @@ var (
 	upRouterURL string
 	// upRouterURLError is why --router-url could not be used, if so.
 	upRouterURLError string
+	// upRouterToken is BINTRAIL_CONSOLE_ROUTER_TOKEN (or _FILE), sent to
+	// every MySQL router's /status (#3637).
+	upRouterToken string
 	// upPGRouterURL is --pg-router-url, resolved the same way;
 	// upPGRouterURLError is why it could not be used.
 	upPGRouterURL, upPGRouterURLError string
@@ -322,7 +325,7 @@ func init() {
 	watchCmd.Flags().BoolVar(&upConsoleAllowSetup, "console-allow-setup", false, "Allow browser first-run password setup on a non-loopback bind (assert the bind is access-controlled, e.g. published only on the host loopback)")
 	watchCmd.Flags().IntVar(&upSQLMaxInFlight, "sql-max-in-flight", sqlsandbox.DefaultMaxInFlight, "How many SQL-on-the-copy statements run at once, on the SQL card of the web interface (the MySQL port is served by the router, which sizes its own); one more waits up to 30 s for a free slot, then is refused. Each runs as its own process with 2 threads and up to --sql-memory, on the host that captures, and every result is held in this process while it is sent, so raise it only with cores and memory to spare. Env BINTRAIL_CONSOLE_SQL_MAX_IN_FLIGHT.")
 	watchCmd.Flags().IntVar(&upSQLPortMaxRows, "sql-port-max-rows", console.DefaultSQLPortMaxRows, "No longer acts in this process: the MySQL port is served by the router (bintrail-console router), which takes its own --sql-port-max-rows, or BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS. Given on this command line, it only prints a warning at startup. The SQL page of the web interface shows 1,000 rows whatever this is.")
-	watchCmd.Flags().StringVar(&upRouterURL, "router-url", "", "Address a router (bintrail-console router) serves its metrics on, e.g. http://127.0.0.1:9091. Given it, the web interface shows the router's numbers on its "+console.PageMySQLClients+" page: who answered each server's statements, the copy's age, the pool. Several routers: a comma-separated list, or dns+http://<name>:<port>, whose name is looked up at every read (a Kubernetes headless Service); their numbers are added up and each router is listed as ready, not ready or not answering. This process asks the router; the router never asks this one. Empty = the page shows nothing about a router. Env BINTRAIL_CONSOLE_ROUTER_URL.")
+	watchCmd.Flags().StringVar(&upRouterURL, "router-url", "", "Address a router (bintrail-console router) serves its metrics on, e.g. http://127.0.0.1:9091. Given it, the web interface shows the router's numbers on its "+console.PageMySQLClients+" page: who answered each server's statements, the copy's age, the pool. Several routers: a comma-separated list, or dns+http://<name>:<port>, whose name is looked up at every read (a Kubernetes headless Service); their numbers are added up and each router is listed as ready, not ready or not answering. A router whose status is served beyond its own machine asks for a token: BINTRAIL_CONSOLE_ROUTER_TOKEN (or _FILE). This process asks the router; the router never asks this one. Empty = the page shows nothing about a router. Env BINTRAIL_CONSOLE_ROUTER_URL.")
 	watchCmd.Flags().StringVar(&upPGRouterURL, "pg-router-url", "", "Address the PostgreSQL router (bintrail-console pg-router) serves its status on (its --status-addr), e.g. http://127.0.0.1:9092. Given it, a PostgreSQL server's "+console.PageSnapshots+" page says which mode, fresh or fast, that router answers it in. Several routers: a comma-separated list, or dns+http://<name>:<port>, looked up at every read. A router whose status is served beyond its own machine asks for a token: BINTRAIL_CONSOLE_PG_ROUTER_TOKEN (or _FILE). Empty = the page says it cannot be shown. Env BINTRAIL_CONSOLE_PG_ROUTER_URL.")
 	watchCmd.Flags().StringVar(&upSQLMemory, "sql-memory", "", "Memory each SQL-on-the-copy statement may use (the SQL card; the MySQL port is served by the router, which takes its own --sql-memory), e.g. 4GB; default 2GB, at least 512MB. It runs on the host that captures, times --sql-max-in-flight at once. A table with more changes not yet merged than this memory can merge (384 MB at 2 GB, in proportion) is answered from an earlier copy, or refused with a pointer to your own DuckDB when none fits. Past its memory a statement spills to a temporary folder, up to four times it. Env BINTRAIL_CONSOLE_SQL_MEMORY. Unset, the web interface can set it (Settings, MySQL clients); set, it wins there.")
 	watchCmd.Flags().StringVar(&upConsoleFlashbackListen, "flashback-listen", "", "No longer opens a port in this process: the MySQL port is served by the router (bintrail-console router, port 3309 unless set) and is turned on and off in the web interface (Settings, MySQL clients, Connect a SQL client). Given, it has one effect, once: a port that has no saved setting yet is saved as on, so an installation that opened it with this setting keeps it. Remove it. Env BINTRAIL_CONSOLE_FLASHBACK_LISTEN.")
@@ -2481,6 +2484,8 @@ type consoleOpts struct {
 	// RouterURL is the resolved --router-url (#2318), "" when none;
 	// RouterURLError is why a value given could not be used.
 	RouterURL, RouterURLError string
+	// RouterToken is the resolved BINTRAIL_CONSOLE_ROUTER_TOKEN.
+	RouterToken string
 	// PGRouterURL is the resolved --pg-router-url, "" when none;
 	// PGRouterURLError is why a value given could not be used.
 	PGRouterURL, PGRouterURLError string
@@ -2517,6 +2522,7 @@ func upConsoleOpts() consoleOpts {
 		SQLPortNotice:    sqlPortOldComposeNotice(os.Getenv("BINTRAIL_COMPOSE_VERSION")),
 		RouterURL:        upRouterURL,
 		RouterURLError:   upRouterURLError,
+		RouterToken:      upRouterToken,
 		PGRouterURL:      upPGRouterURL,
 		PGRouterURLError: upPGRouterURLError,
 		PGRouterToken:    upPGRouterToken,
@@ -2649,6 +2655,7 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		FlashbackNotice:  opts.SQLPortNotice,
 		RouterURL:        opts.RouterURL,
 		RouterURLError:   opts.RouterURLError,
+		RouterToken:      opts.RouterToken,
 		PGRouterURL:      opts.PGRouterURL,
 		PGRouterURLError: opts.PGRouterURLError,
 		PGRouterToken:    opts.PGRouterToken,
@@ -3201,6 +3208,14 @@ func resolveRouterURL(cmd *cobra.Command, warn io.Writer) {
 	if err != nil {
 		upRouterURLError = from + ": " + err.Error()
 		fmt.Fprintf(warn, "WARNING: %s. The web interface will show no numbers of the router until this is corrected; everything else starts as usual.\n", upRouterURLError)
+	}
+	// The token for its /status (#3637). One that cannot be read is said,
+	// and none is sent: the router then answers 401 or 403, which the page
+	// shows with what to set.
+	tok, err := readConsoleRouterToken()
+	upRouterToken = tok
+	if err != nil {
+		fmt.Fprintf(warn, "WARNING: %v. The web interface sends the MySQL router no token; everything else starts as usual.\n", err)
 	}
 }
 

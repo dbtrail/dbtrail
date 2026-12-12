@@ -485,7 +485,10 @@ func (s *Server) routerFleetView(ctx context.Context) routerViewDTO {
 	}
 	out := routerViewDTO{Configured: true, URL: s.routerURL}
 	targets, notAsked := expandRouters(ctx, s.routerResolve, s.routerURL)
-	reads := sameRouterReads(readRouters(ctx, client, targets, fetchRouterStatus), func(d *RouterStatusDoc) string { return d.Instance })
+	token := s.routerToken
+	reads := sameRouterReads(readRouters(ctx, client, targets, func(ctx context.Context, client *http.Client, addr string) (*RouterStatusDoc, error) {
+		return fetchRouterStatus(ctx, client, addr, token)
+	}), func(d *RouterStatusDoc) string { return d.Instance })
 	out.Routers, out.RoutersTotal = fleetEntries(reads, func(d *RouterStatusDoc) (routerTotals, error) { return routerDocTotals(d), nil }, func(d *RouterStatusDoc) string { return d.CountingSince },
 		func(d *RouterStatusDoc) []string { return d.CopiesUnreadable })
 	out.RoutersNotAsked = notAsked

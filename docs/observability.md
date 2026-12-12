@@ -491,8 +491,10 @@ kept. A server keeps up to 200 rows; a shape first seen past that is counted
 in `not_counted`, so the table never reads as complete when it is not.
 
 It is published in the router's `/status` document, under each server's
-`statements`, on the `--metrics-addr` address, which asks for no password.
-Whoever reaches that address reads the names of the tables and columns your
+`statements`, on the `--metrics-addr` address. On an address of the router's
+own machine it asks for no password; on any other it answers only with the
+token in `BINTRAIL_ROUTER_STATUS_TOKEN`. Whoever reaches that address, with
+that token when one is set, reads the names of the tables and columns your
 clients query. The web interface passes it on only to sessions with no data
 profile, and tells the others it was withheld.
 

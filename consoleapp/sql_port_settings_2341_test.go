@@ -257,7 +257,7 @@ func TestRouterMetricsOffLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := strings.Index(string(src), "streamrun.StartMetricsServerWith(st.MetricsAddr")
+	i := strings.Index(string(src), "startRouterMetrics(st.MetricsAddr")
 	if i < 0 {
 		t.Fatal("router.go no longer starts its metrics server where this test looks")
 	}

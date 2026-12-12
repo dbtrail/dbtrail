@@ -27,7 +27,6 @@ import (
 	"github.com/dbtrail/dbtrail/internal/readrouter"
 	"github.com/dbtrail/dbtrail/internal/shim"
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
-	"github.com/dbtrail/dbtrail/internal/streamrun"
 )
 
 // routerCmd is the MySQL-protocol port and its read routing as a process of
@@ -93,7 +92,7 @@ func addRouterFlags(cmd *cobra.Command) {
 	def := readrouter.DefaultPolicy()
 	f := cmd.Flags()
 	f.String("listen", defaultRouterListen, "Address the MySQL-protocol port listens on (host:port). Env BINTRAIL_ROUTER_LISTEN.")
-	f.String("metrics-addr", "", "Address to expose Prometheus metrics on (e.g. 127.0.0.1:9091); empty = none. The same address answers /status, the router's numbers as JSON, which the web interface reads when it is given this address (BINTRAIL_CONSOLE_ROUTER_URL). Neither asks for a password. Not the capture process's address: each process serves its own. Env BINTRAIL_ROUTER_METRICS_ADDR.")
+	f.String("metrics-addr", "", "Address to expose Prometheus metrics on (e.g. 127.0.0.1:9091); empty = none. The same address answers /status, the router's numbers as JSON, which the web interface reads when it is given this address (BINTRAIL_CONSOLE_ROUTER_URL). On an address of this machine (127.0.0.1, ::1, localhost) /status asks for no password; on any other it answers only with the token in BINTRAIL_ROUTER_STATUS_TOKEN (or _FILE), and refuses every request without one. /metrics and /readyz ask for none. Not the capture process's address: each process serves its own. Env BINTRAIL_ROUTER_METRICS_ADDR.")
 	f.String("token", "", "Access token: one more password for the port, beside the one created in the web interface. It does not open the port: the port is open while the MySQL port is turned on in the web interface, and closed when it is turned off there. Env BINTRAIL_CONSOLE_TOKEN.")
 	f.String("servers-file", "", "Path to the server registry the web interface manages (default ~/.config/bintrail/console-servers.yaml). Read, never written. Env BINTRAIL_CONSOLE_SERVERS.")
 	f.String("auth-file", "", "Path to the web interface auth file, when it is not the default: only so a statement cannot read it through a copy directory that contains it. Env BINTRAIL_CONSOLE_AUTH.")
@@ -104,7 +103,7 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.String("max-wait", "", "How long a statement waits for its turn on the copy when every worker is busy, e.g. 30s or 2m; past it the client gets an error (1040 on a routed connection, 1203 on one that is not). Empty or 0: no limit, it waits for as long as its client stays connected. Env BINTRAIL_ROUTER_MAX_WAIT.")
 	f.Int("max-connections", defaultRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with error 1040 (Too many connections), as a MySQL server at its max_connections does. Env BINTRAIL_ROUTER_MAX_CONNECTIONS.", maxRouterMaxConns))
 	f.Int("sql-port-max-rows", console.DefaultSQLPortMaxRows, "Most rows one statement returns; a result with more is refused with error 1104, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
-	f.Bool("statement-table", false, "Keep a table of every statement shape each side answered, with how many times, how long and how many failed (values blanked, table and column names kept), and publish it on --metrics-addr /status, which asks for no password: whoever reaches that address then reads the names of the tables and columns your clients query. The web interface shows it only to sessions with no data profile. Env BINTRAIL_ROUTER_STATEMENT_TABLE.")
+	f.Bool("statement-table", false, "Keep a table of every statement shape each side answered, with how many times, how long and how many failed (values blanked, table and column names kept), and publish it on --metrics-addr /status: whoever reaches that address, with its token when one is set (BINTRAIL_ROUTER_STATUS_TOKEN), then reads the names of the tables and columns your clients query. The web interface shows it only to sessions with no data profile. Env BINTRAIL_ROUTER_STATEMENT_TABLE.")
 	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port serves the certificate DBTrail made for it (beside the port's settings, the same across restarts; bintrail-console port cert prints it for clients to check), or, until the capture service has made it (a new installation), one made up at start that no client can verify, and DBTrail's from the moment it is made, without a restart. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
 	f.String("tls-key", "", "Private key file (PEM, not encrypted) of --tls-cert. Requires --tls-cert. Env BINTRAIL_ROUTER_TLS_KEY.")
 	f.String("drain-timeout", defaultDrainTimeout.String(), "When the router is stopped (SIGTERM), how long the statements still running have to finish, e.g. 30s or 2m. It first reports itself not ready (/readyz), takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0: stop them at once, still with 1053. A second SIGTERM stops them at once too. Whatever stops the router (docker compose's stop_grace_period, Kubernetes' terminationGracePeriodSeconds, systemd's TimeoutStopSec) must wait a few seconds longer than this. Env BINTRAIL_ROUTER_DRAIN_TIMEOUT.")
@@ -996,7 +995,7 @@ func routerStartupLines(u routerStartup) string {
 		if u.MetricsAddr == "" {
 			b.WriteString("Router: the statement table is ON, and there is no --metrics-addr: it is kept and nobody can read it. Set BINTRAIL_ROUTER_METRICS_ADDR or --metrics-addr to see it in the web interface.\n")
 		} else {
-			fmt.Fprintf(&b, "Router: the statement table is ON. http://%s/status lists each statement shape your clients sent, which names tables and columns (values are blanked), and that address asks for no password. The web interface shows it only to sessions with no data profile.\n", u.MetricsAddr)
+			fmt.Fprintf(&b, "Router: the statement table is ON. http://%s/status lists each statement shape your clients sent, which names tables and columns (values are blanked); %s. The web interface shows it only to sessions with no data profile.\n", u.MetricsAddr, newRouterStatusGuard(u.MetricsAddr).words())
 		}
 	}
 	if u.TLSPending {
@@ -1222,10 +1221,11 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	if st.MetricsAddr != "" {
 		last := &routerCopySnapshots{}
 		ready := &portReadiness{drain: st.drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last}
-		stopMetrics, err := streamrun.StartMetricsServerWith(st.MetricsAddr, map[string]http.Handler{
+		// /status guarded by its token, or this machine only (#3637).
+		stopMetrics, err := startRouterMetrics(st.MetricsAddr, map[string]http.Handler{
 			"GET " + routerStatusPath: resolveCopyAgesFirst(srv.ResolveCopyAges, routerStatusHandler(st, srv.RouterNumbers, last)),
 			"GET " + readyzPath:       ready.handler(),
-		})
+		}, os.Stderr)
 		if err != nil {
 			// Not a reason to leave the MySQL port closed: the numbers are
 			// an extra, and their address may simply be taken.
