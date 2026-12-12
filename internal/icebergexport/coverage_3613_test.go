@@ -71,6 +71,12 @@ func TestCoverageGap(t *testing.T) {
 		{name: "no record: built from files, or a GTID start whose position was not read", first: first, start: oldestAfter, startOK: true,
 			hist: noRecord,
 			want: "the index does not record where capture started"},
+		{name: "a restored index: a start before the anchor does not vouch for it", first: first, start: oldestAfter, startOK: true,
+			hist: indexer.PartitionHistory{Known: false, CreatedAt: created, CaptureFromFile: "binlog.000003", CaptureFromPos: 4000000},
+			want: "the index's history is not known"},
+		{name: "a restored index with no capture start", first: first, start: oldestAfter, startOK: true,
+			hist: indexer.PartitionHistory{Known: false, CreatedAt: created},
+			want: "the index's history is not known"},
 		{name: "no history row: an index an older version created", first: first, start: oldestAfter, startOK: true,
 			hist: indexer.PartitionHistory{},
 			want: "created by an older version"},
@@ -102,7 +108,7 @@ func TestCoverageGap(t *testing.T) {
 			case tc.want != "" && !strings.Contains(got, tc.want):
 				t.Fatalf("reason = %q, want one containing %q", got, tc.want)
 			}
-			if tc.want != "" && tc.startOK && tc.start.BinlogFile != "" && tc.hist.CaptureFromFile == "" &&
+			if tc.want != "" && tc.startOK && tc.start.BinlogFile != "" && (tc.hist.CaptureFromFile == "" || !tc.hist.Known) &&
 				!strings.Contains(got, "its oldest event, ") {
 				t.Fatalf("reason = %q, want it to name the oldest event", got)
 			}

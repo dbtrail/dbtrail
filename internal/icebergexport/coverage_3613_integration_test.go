@@ -21,8 +21,14 @@ func TestIntegrationExport_coverageFromCaptureStart_3613(t *testing.T) {
 		name     string
 		fromFile string // "" = no capture start recorded
 		fromPos  uint64
+		restored bool   // the index is then marked as restored (history unknown)
 		want     string // "" = no warning
 	}{
+		// restore-index keeps the start an earlier capture recorded, but the
+		// archives it rebuilt the index from may lack hours: that start no
+		// longer shows what the index holds.
+		{name: "a restored index whose capture had started before the dump", fromFile: "binlog.000001", fromPos: 2, restored: true,
+			want: "coverage between the dump and the start of capture is unproven: the index's history is not known"},
 		{name: "capture started before the dump", fromFile: "binlog.000001", fromPos: 2},
 		{name: "capture started at the dump's position", fromFile: "binlog.000001", fromPos: 4},
 		{name: "capture started after the dump", fromFile: "binlog.000001", fromPos: 50,
@@ -42,6 +48,11 @@ func TestIntegrationExport_coverageFromCaptureStart_3613(t *testing.T) {
 				f.schema, "early", 2, "1", nil, []byte(`{"id":1,"v":"a"}`), []byte(`{"id":1,"v":"b"}`))
 			if tc.fromFile != "" {
 				if err := indexer.RecordCaptureStart(context.Background(), f.db, tc.fromFile, tc.fromPos); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.restored {
+				if err := indexer.MarkPartitionHistoryUnknown(context.Background(), f.db); err != nil {
 					t.Fatal(err)
 				}
 			}

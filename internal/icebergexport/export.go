@@ -1206,7 +1206,9 @@ func sameBinlogBase(a, b string) bool {
 //
 // A capture start proves where capture began, not that it never stopped;
 // losses after that are on record in stream_state and refused before this
-// (CheckCaptureGapStatus). The start and the anchor are compared as
+// (CheckCaptureGapStatus). It is trusted only while the index's history is
+// known, as the console's LossBound does: restore-index keeps the start an
+// earlier capture recorded, but the archives it rebuilt from may lack hours. The start and the anchor are compared as
 // coordinates of one server, as the cursor itself is compared with the
 // index's events: the baseline records no server identity. Under two base
 // names they cannot be ordered, which proves nothing.
@@ -1222,7 +1224,7 @@ func coverageGap(flavor string, anchor cursor, first query.ResultRow, start quer
 		return ""
 	}
 	at := fmt.Sprintf("%s:%d", anchor.File, anchor.Pos)
-	if histErr == nil && hist.CaptureFromFile != "" {
+	if histErr == nil && hist.Known && hist.CaptureFromFile != "" {
 		from := fmt.Sprintf("%s:%d", hist.CaptureFromFile, hist.CaptureFromPos)
 		switch {
 		case !sameBinlogBase(hist.CaptureFromFile, anchor.File):
@@ -1239,6 +1241,8 @@ func coverageGap(flavor string, anchor cursor, first query.ResultRow, start quer
 		why = fmt.Sprintf("where capture started could not be read (%v)", histErr)
 	case hist.CreatedAt.IsZero():
 		why = "the index does not record where capture started (it was created by an older version)"
+	case !hist.Known:
+		why = "the index's history is not known (it was restored from archives, or its event table was created again), so where capture started does not show what it holds"
 	default:
 		why = "the index does not record where capture started (it was built from binary log files, or capture could not read the source's position when it started)"
 	}
