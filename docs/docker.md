@@ -377,11 +377,11 @@ DBTrail read it from there. The password is baked into the datadir at init,
 so `bintrail-index-data` and `bintrail-index-secret` are a pair: back them up
 together, and changing the password later means resetting both volumes.
 
-`index-init` also makes a random token for the pg-router's status in a volume
+`index-init` also makes a random token for the routers' status in a volume
 of its own, `bintrail-router-token`: the web interface sends it, and the
-pg-router's `/status`, served on the compose network, answers only with it. It
-is apart from the password so the pg-router, which needs the token, never
-mounts the password's volume. Losing it costs nothing: the next `up` makes a
+`/status` of the router and of the pg-router, served on the compose network,
+answers only with it. It is apart from the password so the two routers, which
+need the token, never mount the password's volume. Losing it costs nothing: the next `up` makes a
 new one, and the two services read it at start.
 
 **Troubleshooting**: if `docker compose up` never gets the web interface listening,
@@ -989,7 +989,7 @@ that is already there).
 | `PG_ROUTER_MAX_CONNECTIONS` | clients connected at once; one more is refused | 256 |
 | `PG_ROUTER_MAX_SOURCE_CONNECTIONS` | connections to the servers' own PostgreSQL held at once, every server together (1 to 1024); past it a statement that needs one waits up to 30 seconds and is then refused | 16 |
 | `PG_ROUTER_MAX_WAIT` | how long a statement waits for its turn, e.g. `30s` | no limit of its own |
-| `PG_ROUTER_STATUS_STATEMENTS` | `true` keeps a row per statement shape and side in the service's status (values blanked). It names your tables and columns, and the status address asks for no password | off |
+| `PG_ROUTER_STATUS_STATEMENTS` | `true` keeps a row per statement shape and side in the service's status (values blanked). It names your tables and columns: whoever holds the status token reads them | off |
 | `PG_ROUTER_MEMORY`, `PG_ROUTER_CPUS` | ceilings for the whole service, e.g. `8g` and `4` | none |
 | `PG_ROUTER_CPU_SHARES` | CPU priority of the service against the others (`cpu_shares`); `1024` is the default priority, the same as capture's | 256, below capture |
 | `SQL_WORKER_NICE` | how many nice steps below the router's own process each statement on the copy runs (0 to 19); `off` runs them at its priority (shared with the other services) | 10 |
@@ -1085,7 +1085,8 @@ surface, use the demo image ([demo.md](./demo.md)).
 | `ROUTER_CONCURRENCY` | compose `router` service (optional) | How many statements run on the copy at once, 1 to 64. Unset = the router works it out: one per two of its cores, as many as its memory holds. The rest wait their turn. Needs the current `docker-compose.yml` |
 | `ROUTER_MAX_WAIT` | compose `router` service (optional) | How long a statement waits for its turn on the copy when every worker is busy (e.g. `30s`); past it the client gets an error. Unset = no limit: it waits for as long as its client stays connected |
 | `ROUTER_READ_ONLY` | compose `router` service (optional) | The router refuses every statement that is not a read, and never sends it to the source (default `1`). `0` forwards writes too |
-| `ROUTER_METRICS_ADDR` | compose `router` service (optional) | Container-side bind for the router's Prometheus `/metrics` and its `/status` document (default `:9091`, reachable as `router:9091` on the compose network and not published on the host; set empty to disable) |
+| `ROUTER_METRICS_ADDR` | compose `router` service (optional) | Container-side bind for the router's Prometheus `/metrics` and its `/status` document (default `:9091`, reachable as `router:9091` on the compose network and not published on the host; set empty to disable). `/status` asks for the token in `bintrail-router-token` |
+| `ROUTER_STATUS_TOKEN_FILE` | compose `router` and `bintrail` services (optional) | Path, inside both containers, of the file that holds the router's status token (default `/run/router-token/router_status_token`, made by `index-init`) |
 | `ROUTER_URL` | compose (optional) | Where the web interface reads the router's numbers to show them on its MySQL clients page (default `http://router:9091`, the `router` service; set empty to show nothing about a router) |
 | `INDEX_MYSQL_ROOT_PASSWORD` | compose (optional) | Pin the bundled index root password (set *before* first boot; default: randomly generated into the `bintrail-index-secret` volume) |
 | `BINTRAIL_TAG` | compose (optional) | Image tag to run (default `latest`): the release version without the `v` (`0.130.0`). The install script writes the version it installed |
