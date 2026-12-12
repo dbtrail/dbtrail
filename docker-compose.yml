@@ -162,8 +162,9 @@ services:
   # Stores binlog_events, schema_snapshots, and stream_state. Pinned to an
   # exact 8.4 LTS minor — bump it deliberately (swap the container; the
   # datadir volume persists, PMM-style). Bring your own instead: set
-  # INDEX_DSN in .env and remove this service, index-init, and the
-  # bintrail-index-secret mount on `bintrail` (see docs/docker.md).
+  # INDEX_DSN in .env and remove this service and the bintrail-index-secret
+  # mount on `bintrail`; keep index-init, which the routers wait for and
+  # which makes their status token (see docs/docker.md).
   index-mysql:
     image: mysql:8.4.9
     # --innodb-flush-log-at-trx-commit=2 is the one safe index-side tuning
