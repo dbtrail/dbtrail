@@ -231,10 +231,13 @@ count "$dep" "claimName: t-state" 1
 count "$dep" "runAsNonRoot: true" 1
 count "$dep" 'drop: ["ALL"]' 1
 count "$dep" "automountServiceAccountToken: false" 1
-# Each side reaches the other by its Service.
+# The web interface reads the router pods by the headless Service.
 has "$sts" 'value: "dns+http://t-port-routers:9091"'
-has "$dep" 'value: "http://t:8090"'
-hasnot "$dep" "127.0.0.1:8090"
+# The router pods are not given the web interface's address: the web
+# console's login would send its password over the pod network in clear text.
+hasnot "$dep" "BINTRAIL_ROUTER_CONSOLE_URL"
+hasnot "$dep" ":8090"
+has "$(doc "$r0" StatefulSet t)" 'value: "http://127.0.0.1:8090"'
 port_svc=$(doc "$r1" Service t-mysql)
 has "$port_svc" "app.kubernetes.io/component: router"
 has "$port_svc" "publishNotReadyAddresses: false"

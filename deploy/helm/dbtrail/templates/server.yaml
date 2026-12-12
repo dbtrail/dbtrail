@@ -35,11 +35,13 @@ With port.replicas (1 or more) the router leaves this pod for pods of its own
 -}}
 {{- $drain := int .Values.port.drainTimeoutSeconds }}
 {{- if $replicas }}
-{{- /* The web interface reads every router pod by the headless Service, and
-each router reaches the web interface by its Service (plain http on the pod
-network, as the compose file's http://bintrail:8090). */ -}}
+{{- /* The web interface reads every router pod by the headless Service. The
+router pods are not given the web interface's address: serving the port
+needs only the state volume, and that address is only for the web console's
+login to run replication statements on the port, whose password would then
+cross the pod network in clear text. */ -}}
 {{- $_ := set $console "BINTRAIL_CONSOLE_ROUTER_URL" (printf "dns+http://%s-port-routers:9091" $name) }}
-{{- $_ := set $router "BINTRAIL_ROUTER_CONSOLE_URL" (printf "http://%s:8090" $name) }}
+{{- $_ := unset $router "BINTRAIL_ROUTER_CONSOLE_URL" }}
 {{- $_ := set $router "BINTRAIL_ROUTER_DRAIN_TIMEOUT" (printf "%ds" $drain) }}
 {{- end }}
 apiVersion: apps/v1

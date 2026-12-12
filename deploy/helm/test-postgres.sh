@@ -390,6 +390,20 @@ ptpl=$(cat "$chart/templates/port-secrets.yaml")
 count "$ptpl" '(lookup "v1" "Secret" .Release.Namespace $name).data | default dict' 2
 has "$ptpl" 'index $old "router_status_token" | default (randAlphaNum 48 | b64enc)'
 has "$ptpl" 'if and (index $old "tls.crt") (index $old "tls.key")'
+# The token travels in clear text: only dbtrail-0 reaches the status port,
+# every pod the PostgreSQL port; off with port.networkPolicy false, none with 0.
+np=$(doc "$r1" NetworkPolicy t-port-routers)
+[ -n "$np" ] || fail "port.replicas=1: no NetworkPolicy over the router pods"
+has "$np" "policyTypes: [Ingress]"
+has "$np" "- {port: postgres, protocol: TCP}"
+has "$np" "- {port: status, protocol: TCP}"
+count "$np" "app.kubernetes.io/component: router" 1
+count "$np" "app.kubernetes.io/component: server" 1
+count "$np" "from:" 1
+[ "$(awk '/- ports:/{p=1} /- from:/{p=0} p' <<<"$np" | grep -c 'port: status')" = 0 ] || fail "the open rule lets the status port through"
+hasnot "$(helm template t "$chart" --set port.replicas=1,port.networkPolicy=false)" "kind: NetworkPolicy"
+hasnot "$all" "kind: NetworkPolicy"
+refused "/port/networkPolicy" --set-string port.networkPolicy=no
 # Yours instead: none of the chart's made.
 r=$(helm template t "$chart" --set port.replicas=1,port.statusTokenSecret=tok,port.tlsSecret=mycert)
 count "$r" "kind: Secret" 1

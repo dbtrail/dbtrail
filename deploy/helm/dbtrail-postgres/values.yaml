@@ -65,6 +65,12 @@ port:
   # router_status_token (needed with helm template or Argo CD, as for
   # existingSecret).
   statusTokenSecret: ""
+  # The token travels in clear text inside the cluster (plain http to port
+  # 9092 of each pod). With replicas, a NetworkPolicy lets only dbtrail-0
+  # reach that port (the PostgreSQL port stays open to every pod). It holds
+  # only where the cluster's network plugin enforces NetworkPolicy. false
+  # leaves it out (for a Prometheus that reads /metrics there, for one).
+  networkPolicy: true
   # The port's certificate: the name of a Secret of yours of type
   # kubernetes.io/tls (keys tls.crt and tls.key), for a certificate your
   # clients can verify. Empty with replicas: the chart makes one,

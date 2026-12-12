@@ -225,6 +225,14 @@ port:
   `helm upgrade --wait`) waits.
 - The web interface reads every router pod's numbers through a headless
   Service (`dbtrail-port-routers`) and adds them up.
+- The router pods are not given the web interface's address
+  (`BINTRAIL_ROUTER_CONSOLE_URL`), so the web console's login cannot run
+  replication statements (`CHANGE REPLICATION SOURCE TO`, `START REPLICA`)
+  through the port: the password it checks there would cross the pod network
+  in clear text. Use `port.replicas: 0` for them.
+- PostgreSQL: the routers' status asks for a token, which travels in clear
+  text inside the cluster; a NetworkPolicy lets only `dbtrail-0` reach it
+  (`port.networkPolicy`, see the chart's README).
 - With 2 or more router pods, a PodDisruptionBudget keeps one of them serving
   (`minAvailable: 1`); the chart's other budget
   (`podDisruptionBudget.enabled`) then leaves the router pods out, since an

@@ -39,6 +39,7 @@
         "replicas": {"type": "integer", "minimum": 0, "maximum": 10},
         "drainTimeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 3600},
         "statusTokenSecret": {"type": "string"},
+        "networkPolicy": {"type": "boolean"},
         "tlsSecret": {"type": "string"}
       }
     },

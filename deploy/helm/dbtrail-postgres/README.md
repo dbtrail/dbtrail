@@ -273,7 +273,13 @@ port:
   store's password. With `helm template` or Argo CD, name Secrets of yours in
   `port.statusTokenSecret` (key `router_status_token`) and `port.tlsSecret`,
   as for `existingSecret`: a render that cannot read the cluster would make
-  new ones every time.
+  new ones every time. The token travels in clear text inside the cluster
+  (plain http to port 9092 of each port pod), so the chart adds a
+  NetworkPolicy that lets only `dbtrail-0` reach that port; the PostgreSQL
+  port stays open to every pod. It holds only where your network plugin
+  enforces NetworkPolicy (on EKS, the VPC CNI with network policy turned
+  on). `port.networkPolicy: false` leaves it out, for a Prometheus that reads
+  `/metrics` there, for one.
 - With 2 or more port pods, a PodDisruptionBudget keeps one of them serving
   (`minAvailable: 1`); the chart's other budget then leaves them out.
 - A lost node still closes the port: everything on it moves together.
