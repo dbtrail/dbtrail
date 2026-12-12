@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -26,6 +27,11 @@ import (
 // The drain is for a stop only. A password withdrawn in the web interface, or
 // the port turned off there, still closes the port's connections as before:
 // that is someone being put out, and it must not wait.
+
+// errPortWithdrawn is the cause the port's context ends with when the port
+// is closed from the web interface (a password withdrawn, the port turned
+// off): its connections close at once, whether or not a stop begins.
+var errPortWithdrawn = errors.New("the port was closed from the web interface")
 
 // defaultDrainTimeout is how long the statements running when the router is
 // asked to stop have to finish.

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/testutil/mysqlwire"
 )
 
@@ -399,13 +400,59 @@ func TestOnlyTheRouterDrains_3585(t *testing.T) {
 // began; a close before that (a password withdrawn) keeps pgshim's own.
 func TestPGDrainGrace_3585(t *testing.T) {
 	d := newPortDrain(45 * time.Second)
-	g := pgDrainGrace(d)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	g := pgDrainGrace(ctx, d)
 	if _, set := g(); set {
 		t.Fatal("before the stop the router's timeout applies: a withdrawn password would keep serving for it")
 	}
 	d.begin()
 	if got, set := g(); !set || got != 45*time.Second {
 		t.Fatalf("during the stop: %v, %v; want 45s", got, set)
+	}
+	// The port was closed from the web interface first, the stop began a
+	// moment after: pgshim's own grace, not the router's.
+	cancel(errPortWithdrawn)
+	if _, set := g(); set {
+		t.Fatal("a port withdrawn just before the stop got the router's timeout")
+	}
+}
+
+// A withdrawal (password replaced, port turned off) during the router's stop
+// stops the running statements now; before any stop it does not touch the
+// drain. MySQL port and PostgreSQL port alike.
+func TestWithdrawalDuringTheStopCutsNow_3585(t *testing.T) {
+	closedNow := func(d *portDrain) bool {
+		select {
+		case <-d.now:
+			return true
+		default:
+			return false
+		}
+	}
+	d := newPortDrain(time.Hour)
+	stopped := 0
+	p := &routerPort{cfg: flashbackConfig{Drain: d}, stop: func() { stopped++ }}
+	p.withdraw()
+	if stopped != 1 || closedNow(d) {
+		t.Fatalf("before the stop: port stopped %d times, drain cut %v; want 1 and false", stopped, closedNow(d))
+	}
+	d.begin()
+	p.withdraw()
+	if !closedNow(d) {
+		t.Fatal("MySQL port: a withdrawal during the stop did not stop the running statements")
+	}
+
+	pd := newPortDrain(time.Hour)
+	pp := &pgRouterPort{srv: newFlashbackConsole(t, "tok"), drain: pd, passwords: []string{"old"}, stop: func() {}}
+	pp.withdrawn()
+	if closedNow(pd) {
+		t.Fatal("PostgreSQL port: a withdrawal before any stop cut the drain")
+	}
+	pd.begin()
+	pp.withdrawn()
+	if !closedNow(pd) {
+		t.Fatal("PostgreSQL port: a withdrawal during the stop did not stop the running statements")
 	}
 }
 
@@ -426,7 +473,7 @@ func TestPortReadiness_3585(t *testing.T) {
 	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 	ready := func() *readiness3585 {
 		c := &routerCopySnapshots{}
-		c.setAll(map[string]time.Time{"a": now}, nil, now.Add(-time.Second))
+		c.setAll(map[string]time.Time{"a": now}, nil, 1, now.Add(-time.Second))
 		return &readiness3585{listening: "127.0.0.1:3309", readAt: now.Add(-2 * time.Second), drain: newPortDrain(time.Second), copies: c}
 	}
 	if doc := ready().r(now).check(); !doc.Ready || len(doc.Reasons) != 0 {
@@ -442,13 +489,13 @@ func TestPortReadiness_3585(t *testing.T) {
 		{"settings never read", func(f *readiness3585) { f.readAt = time.Time{} }, "have not been read yet"},
 		{"settings stale", func(f *readiness3585) { f.readAt = now.Add(-31 * time.Second) }, "were last read 31s ago"},
 		{"copies never checked", func(f *readiness3585) { f.copies = &routerCopySnapshots{} }, "have not been checked yet"},
-		{"copies check stale", func(f *readiness3585) { f.copies.setAll(nil, nil, now.Add(-2*time.Minute)) }, "last checked 2m0s ago"},
-		{"one copy unreadable", func(f *readiness3585) {
-			f.copies.setAll(nil, map[string]string{"srv1": "boom"}, now)
-		}, "the copy of 1 server cannot be read here; see the router's log"},
-		{"two copies unreadable", func(f *readiness3585) {
-			f.copies.setAll(nil, map[string]string{"srv1": "boom", "srv2": "bang"}, now)
-		}, "the copies of 2 servers cannot be read here"},
+		{"copies check stale", func(f *readiness3585) { f.copies.setAll(nil, nil, 0, now.Add(-2*time.Minute)) }, "last checked 2m0s ago"},
+		{"the one copy unreadable", func(f *readiness3585) {
+			f.copies.setAll(nil, map[string]string{"srv1": "boom"}, 0, now)
+		}, "the one copy with a snapshot cannot be read here; see the router's log"},
+		{"every copy unreadable", func(f *readiness3585) {
+			f.copies.setAll(nil, map[string]string{"srv1": "boom", "srv2": "bang"}, 0, now)
+		}, "none of the 2 copies with a snapshot can be read here"},
 	} {
 		f := ready()
 		c.turn(f)
@@ -474,7 +521,7 @@ func TestReadyzDoesNotLeakServerNamesOrErrors_3585(t *testing.T) {
 	done := make(chan struct{})
 	go func() { followCopyStates(ctx, read, keep, time.Hour, last, nil); close(done) }()
 	for deadline := time.Now().Add(5 * time.Second); ; {
-		if _, _, at := last.getAll(); !at.IsZero() {
+		if _, _, _, at := last.getAll(); !at.IsZero() {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -484,7 +531,7 @@ func TestReadyzDoesNotLeakServerNamesOrErrors_3585(t *testing.T) {
 	}
 	cancel()
 	<-done
-	_, bad, _ := last.getAll()
+	_, bad, _, _ := last.getAll()
 	if _, ok := bad["pg-billing-id"]; ok || len(bad) != 1 {
 		t.Fatalf("kept %v: the other family's server must not count", bad)
 	}
@@ -507,11 +554,63 @@ func TestReadyzDoesNotLeakServerNamesOrErrors_3585(t *testing.T) {
 	}
 	t.Logf("/readyz -> %d %s", rec.Code, strings.TrimSpace(string(body)))
 	// And 200 when ready.
-	last.setAll(nil, nil, time.Now())
+	last.setAll(nil, nil, 0, time.Now())
 	rec = httptest.NewRecorder()
 	r.handler().ServeHTTP(rec, httptest.NewRequest("GET", readyzPath, nil))
 	if rec.Code != 200 {
 		t.Fatalf("ready: status %d, body %s", rec.Code, rec.Body)
 	}
 	t.Logf("/readyz -> %d %s", rec.Code, strings.TrimSpace(rec.Body.String()))
+}
+
+// One copy unreadable among readable ones leaves the router ready (#3585):
+// with several routers on one disk it is unreadable for all of them, and
+// failing them all would close the port for every server over one. It is in
+// /status instead, by id, without its error.
+func TestReadyzOneUnreadableCopyAmongReadableOnes_3585(t *testing.T) {
+	now := time.Now()
+	last := &routerCopySnapshots{}
+	last.setAll(map[string]time.Time{"good": now}, map[string]string{"bad-id": "open /secret: permission denied"}, 1, now)
+	r := &portReadiness{drain: newPortDrain(time.Second), listening: func() string { return "x" }, settingsReadAt: time.Now, copies: last}
+	if doc := r.check(); !doc.Ready {
+		t.Fatalf("one unreadable copy among readable ones: %+v, want ready", doc)
+	}
+	doc := routerStatus(routerSettings{}, console.RouterNumbers{}, last)
+	if len(doc.CopiesUnreadable) != 1 || doc.CopiesUnreadable[0] != "bad-id" {
+		t.Fatalf("/status copies_unreadable = %v, want [bad-id]", doc.CopiesUnreadable)
+	}
+	stats := newPGRouteStats(now, false)
+	stats.copies = last
+	if got := stats.doc("x").CopiesUnreadable; len(got) != 1 || got[0] != "bad-id" {
+		t.Fatalf("pg-router /status copies_unreadable = %v, want [bad-id]", got)
+	}
+	b, _ := json.Marshal(doc)
+	if strings.Contains(string(b), "permission denied") {
+		t.Fatalf("/status carries the error's text: %s", b)
+	}
+	// The family filter counts readable copies too: a readable copy of the
+	// other family does not make this port ready.
+	other := &routerCopySnapshots{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		followCopyStates(ctx, func(context.Context) (map[string]time.Time, map[string]error) {
+			return map[string]time.Time{"pg-one": now}, map[string]error{"my-one": errors.New("x")}
+		}, func(id string) bool { return id != "pg-one" }, time.Hour, other, nil)
+		close(done)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, _, _, at := other.getAll(); !at.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("followCopyStates never read")
+		}
+	}
+	cancel()
+	<-done
+	r.copies = other
+	if doc := r.check(); doc.Ready {
+		t.Fatal("this port's only copy is unreadable, the readable one is the other family's: want not ready")
+	}
 }

@@ -432,6 +432,11 @@ type RouterStatusDoc struct {
 	// and the snapshot times are then the last ones known, not the
 	// current ones.
 	CopySnapshotsReadAt string `json:"copy_snapshots_read_at,omitempty"`
+	// CopiesUnreadable is the servers, by registry id, whose copy has a
+	// snapshot and could not be read at the last reading (#3585), sorted;
+	// absent when none. Why is in the router's log. One alone does not make
+	// the router not ready (/readyz): only every copy unreadable does.
+	CopiesUnreadable []string `json:"copies_unreadable,omitempty"`
 	// Fresh says BINTRAIL_SQL_TAILS=on puts every server in fresh mode: the
 	// port lays each table's newest captured changes over its snapshot.
 	// False says it does not, and each server's sql_mode is then its own.

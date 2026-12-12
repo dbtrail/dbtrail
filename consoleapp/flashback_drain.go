@@ -2,11 +2,12 @@ package consoleapp
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/readrouter"
 	"github.com/dbtrail/dbtrail/internal/shim"
 )
 
@@ -21,7 +22,12 @@ import (
 // other. Closing a socket or stopping a statement happens outside both.
 
 // errPortShutdown is the cause a statement stopped by the drain ends with.
-var errPortShutdown = errors.New("the port is shutting down")
+// It asks the forwarder to stop a statement it sent the source ON the
+// source, with its own checks (readrouter.ErrStopOnSource): a KILL QUERY of
+// this connection's thread only once the source shows that thread running
+// this statement under this account. A statement on the copy has no
+// forwarder behind it, and nothing is sent to the source for it.
+var errPortShutdown = fmt.Errorf("the port is shutting down: %w", readrouter.ErrStopOnSource)
 
 // flashbackDrain is one serveFlashback's connections, for its drain.
 type flashbackDrain struct {
@@ -48,14 +54,12 @@ func newFlashbackDrain(stop *portDrain) *flashbackDrain {
 type connDrain struct {
 	closeConn func()
 	cutStmt   context.CancelCauseFunc
-	// sourceKill ends, on the source, the statement a connection forwarded
-	// there (setSourceKill); nil for one that forwards nothing.
-	sourceKill func(context.Context) error
 
 	mu       sync.Mutex
 	busy     bool // a command is being answered
 	draining bool // the drain began: no next command
 	cut      bool // the drain stopped the command being answered
+	told     bool // the stopped command's 1053 was written to the client
 	// busyAtStart: a command was being answered when the drain began.
 	busyAtStart bool
 }
@@ -81,12 +85,15 @@ func (p *flashbackDrain) add(closeConn func(), cutStmt context.CancelCauseFunc) 
 // remove is the connection ending, however it ends.
 func (p *flashbackDrain) remove(cd *connDrain) {
 	cd.mu.Lock()
-	busyAtStart, cut := cd.busyAtStart, cd.cut
+	busyAtStart, cut, told := cd.busyAtStart, cd.cut, cd.told
 	cd.mu.Unlock()
 	p.mu.Lock()
 	delete(p.conns, cd)
 	if p.draining && busyAtStart && !cut {
 		p.finished++
+	}
+	if told {
+		p.stopped++
 	}
 	p.mu.Unlock()
 	select {
@@ -145,31 +152,11 @@ func (p *flashbackDrain) run(logger *slog.Logger, closeAll func()) {
 	timeout := make(chan struct{})
 	t := time.AfterFunc(p.stop.timeout, func() { close(timeout) })
 	defer t.Stop()
-	var kills sync.WaitGroup
-	defer kills.Wait()
 	if !p.waitEmpty(timeout, p.stop.now) {
 		for _, cd := range p.snapshot() {
-			stopped, kill := cd.stopStatement()
-			if !stopped {
-				continue
-			}
-			p.mu.Lock()
-			p.stopped++
-			p.mu.Unlock()
-			if kill == nil {
-				continue
-			}
-			// Beside the client's answer, not before it: a source that is
-			// slow to take the KILL does not hold the 1053.
-			kills.Add(1)
-			go func() {
-				defer kills.Done()
-				ctx, cancel := context.WithTimeout(context.Background(), sourceKillTimeout)
-				defer cancel()
-				if err := kill(ctx); err != nil {
-					logger.Warn("router: a statement stopped by the shutdown could not be ended on its source; it runs there until it finishes or the source notices the closed connection", "error", err)
-				}
-			}()
+			// Counted when its client is told (remove), not here: a stop
+			// whose 1053 never reached the client is not one.
+			cd.stopStatement()
 		}
 		hard := make(chan struct{})
 		h := time.AfterFunc(p.hardStop, func() { close(hard) })
@@ -205,35 +192,19 @@ func (cd *connDrain) begin() bool {
 	return idle
 }
 
-// setSourceKill sets what ends this connection's statement on the source.
-// nil-safe: a port that does not drain has no connDrain.
-func (cd *connDrain) setSourceKill(kill func(context.Context) error) {
-	if cd == nil {
-		return
-	}
+// stopStatement stops the command being answered, if any. True: one was.
+func (cd *connDrain) stopStatement() bool {
 	cd.mu.Lock()
-	cd.sourceKill = kill
-	cd.mu.Unlock()
-}
-
-// stopStatement stops the command being answered, if any. stopped: one was;
-// kill, when set, ends it on the source as well, and is the caller's to run.
-func (cd *connDrain) stopStatement() (stopped bool, kill func(context.Context) error) {
-	cd.mu.Lock()
-	stopped = cd.busy && !cd.cut
-	if stopped {
+	stop := cd.busy && !cd.cut
+	if stop {
 		cd.cut = true
-		kill = cd.sourceKill
 	}
 	cd.mu.Unlock()
-	if stopped {
+	if stop {
 		cd.cutStmt(errPortShutdown)
 	}
-	return stopped, kill
+	return stop
 }
-
-// sourceKillTimeout bounds the KILLs the drain sends the sources.
-const sourceKillTimeout = 5 * time.Second
 
 // Enter, Leave and Cut are shim.Drainer.
 func (cd *connDrain) Enter() bool {
@@ -249,6 +220,11 @@ func (cd *connDrain) Enter() bool {
 func (cd *connDrain) Leave() bool {
 	cd.mu.Lock()
 	defer cd.mu.Unlock()
+	if cd.cut && cd.busy {
+		// The answer written was the 1053 (shim.Session answers a cut
+		// command with it, and calls Leave only once it is written).
+		cd.told = true
+	}
 	cd.busy = false
 	return !cd.draining
 }

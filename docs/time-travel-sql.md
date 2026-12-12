@@ -4566,9 +4566,10 @@ address at it.
 When the router is stopped (SIGTERM or SIGINT), it does what a MySQL server
 that shuts down does, in this order:
 
-1. It reports itself not ready on `/readyz` (below), so a load balancer or
-   Kubernetes stops sending it new clients.
-2. It closes the port: new connections are refused.
+1. It reports itself not ready on `/readyz` (below).
+2. At the same moment it closes the port: new connections are refused. The
+   router does not wait in between for a load balancer to notice; that pause
+   is the job of whatever stops it (a `preStop` in Kubernetes).
 3. It closes the connections that wait for their next statement. A
    connection inside a transaction it opened on MySQL is closed too: its
    connection to MySQL goes with it, which rolls the transaction back. The
@@ -4578,10 +4579,13 @@ that shuts down does, in this order:
    statement waiting for a worker of the copy counts as running.
 5. Past that time, each statement still running is stopped, and its client
    gets error 1053, `Server shutdown in progress`, the error a MySQL server
-   gives while it shuts down. A statement forwarded to MySQL is ended there
-   too: the router sends `KILL` for its connection, with the server's
-   forwarding account, so a report does not keep running on MySQL for a
-   client that is gone. A connection whose statement does not give it back
+   gives while it shuts down. A statement forwarded to MySQL is stopped there
+   too, the way the port's time limit stops one: from a second connection
+   with the server's forwarding account, the router checks that it reached
+   the same MySQL and that MySQL shows that connection running that
+   statement under that account, and only then sends `KILL QUERY`. When it
+   cannot check (a load balancer in front of MySQL, MySQL restarted), it
+   kills nothing and closes its connection to MySQL instead. A connection whose statement does not give it back
    2 seconds later is closed without a word, and the log says so.
 
 A second SIGTERM skips the rest of the wait: step 5 happens at once.
@@ -4595,16 +4599,20 @@ its pod with capture, so a pod that is deleted or upgraded while a report
 runs waits for it, up to the timeout, before the new pod starts.
 
 The drain is for a stop only. Turning the port off in the web interface, or
-replacing its password, still closes every connection at once.
+replacing its password, still closes every connection at once. The router
+keeps reading those settings during the stop: turning the port off then
+stops the running statements at once, with 1053.
 
 When the router runs with `--metrics-addr`, the same address answers
 `GET /readyz`, with no password, like `/status`:
 
 - `200 {"ready":true}` when the router can serve: it is not stopping, the
   port is open (turned on in the web interface), the servers file and the
-  port's settings were read without an error in the last 30 seconds, and
-  the copy of every MySQL and MariaDB server that has a snapshot could be
-  read here at the last check (every 30 seconds).
+  port's settings were read without an error in the last 30 seconds, and at
+  the last check (every 30 seconds) at least one copy of a MySQL or MariaDB
+  server could be read here, when any has a snapshot. One copy that cannot
+  be read among others that can does not make the router not ready: it is
+  in the log, and in `/status` under `copies_unreadable` (server ids).
 - `503 {"ready":false,"reasons":[...]}` otherwise, one plain reason per
   problem. The reasons never name a server or carry an error's text, since
   the address asks for no password; the router's log says which server and

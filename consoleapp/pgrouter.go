@@ -495,7 +495,7 @@ func pgRouterStartupLines(st pgRouterSettings, memory, memoryFrom string, memory
 	}
 	b.WriteString(drainLine("PostgreSQL router", st.DrainTimeout, "57P01 (admin_shutdown)"))
 	if st.StatusAddr != "" {
-		fmt.Fprintf(&b, "PostgreSQL router: http://%s%s answers 200 while the port is open and can serve every PostgreSQL server's copy, and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", st.StatusAddr, readyzPath)
+		fmt.Fprintf(&b, "PostgreSQL router: http://%s%s answers 200 while the port is open and the PostgreSQL servers' copies can be read here (one that cannot among others is only logged), and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", st.StatusAddr, readyzPath)
 	}
 	return b.String()
 }
@@ -589,7 +589,6 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	// Read once before the port opens, so the first client finds the
 	// servers and the password that are in the files now.
 	srv.RefreshFollowedFiles()
-	go srv.FollowFiles(ctx, 0)
 	// What each answer's lag is measured against is placed here, on a clock,
 	// never by a statement, so what waits on it does not pile up. The tails'
 	// housekeeping rides the same clock, as in the MySQL router: a server
@@ -648,6 +647,7 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes, drain: drain}
 	if st.StatusAddr != "" {
 		last := &routerCopySnapshots{}
+		routes.copies = last
 		ready := &portReadiness{drain: drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last}
 		// Kept up until the drain is over: /readyz says not ready through it.
 		defer startPGRouterStatus(st.StatusAddr, map[string]http.Handler{
@@ -663,7 +663,8 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 		// logs in from other machines too (pgAdminLogin.allow).
 		port.admin.operatorCert = st.TLS != nil
 	}
-	return port.serve(ctx)
+	// The files are followed until the port is done, its stop included.
+	return port.serveFollowing(ctx, 0)
 }
 
 // pgRouterStatusOffLine says that the router's status could not be served on
@@ -772,13 +773,31 @@ type pgRouterPort struct {
 // the first by the passwords, which a withdrawal always changes (one is
 // replaced, or the port is turned off and there are none) and a switch of
 // routing leaves as they were.
+//
+// During the router's stop the statements still running are stopped now
+// (portDrain.cutNow) rather than given the rest of --drain-timeout.
 func (p *pgRouterPort) withdrawn() {
 	now := p.srv.FlashbackPasswords()
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.stop != nil && !slices.Equal(now, p.passwords) {
+	out := p.stop != nil && !slices.Equal(now, p.passwords)
+	if out {
 		p.stop()
 	}
+	p.mu.Unlock()
+	if out && p.drain.draining() {
+		p.drain.cutNow()
+	}
+}
+
+// serveFollowing is serve with the files followed (console.Server.
+// FollowFiles) until it returns, the router's stop included: a password
+// withdrawn in the web interface while statements drain still takes effect.
+// every is how often they are read (0: the default).
+func (p *pgRouterPort) serveFollowing(ctx context.Context, every time.Duration) error {
+	followCtx, stopFollowing := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopFollowing()
+	go p.srv.FollowFiles(followCtx, every)
+	return p.serve(ctx)
 }
 
 // listening is the address the port is bound on now, "" while it is closed.
@@ -854,13 +873,13 @@ func (p *pgRouterPort) serve(ctx context.Context) error {
 			continue
 		}
 		opened, saidRebind = true, false
-		child, cancel := context.WithCancel(ctx)
+		child, cancel := context.WithCancelCause(ctx)
 		p.mu.Lock()
-		p.bound, p.stop, p.passwords = ln.Addr().String(), cancel, passwords
+		p.bound, p.stop, p.passwords = ln.Addr().String(), func() { cancel(errPortWithdrawn) }, passwords
 		p.mu.Unlock()
 		slog.Info("PostgreSQL router: the port is open", "listen", ln.Addr().String())
 		err = servePGPortDrain(child, p.srv, ln, p.maxConns, budget, p.tls, sources, p.routes, p.cost, p.lanes, orders, p.admin, p.drain)
-		cancel()
+		cancel(nil)
 		p.mu.Lock()
 		p.bound, p.stop, p.passwords = "", nil, nil
 		p.mu.Unlock()
@@ -1108,11 +1127,12 @@ func servePGPortAdmin(ctx context.Context, srv *console.Server, ln net.Listener,
 }
 
 // pgDrainGrace is pgshim.Config.DrainGrace for the router's stop: the
-// router's --drain-timeout once the stop began; until then (a password
-// withdrawn closes the port too) pgshim's own.
-func pgDrainGrace(d *portDrain) func() (time.Duration, bool) {
+// router's --drain-timeout once the stop began, unless the port (ctx) was
+// closed from the web interface first (a password withdrawn), which keeps
+// pgshim's own even when the stop begins a moment later.
+func pgDrainGrace(ctx context.Context, d *portDrain) func() (time.Duration, bool) {
 	return func() (time.Duration, bool) {
-		if d.draining() {
+		if d.draining() && !errors.Is(context.Cause(ctx), errPortWithdrawn) {
 			return d.timeout, true
 		}
 		return 0, false
@@ -1136,7 +1156,7 @@ func servePGPortDrain(ctx context.Context, srv *console.Server, ln net.Listener,
 	cfg := pgshim.Config{Login: pgPortLogin(srv, pgRouterQueryTimeout, gate, logger, sources, routes, cost, lanes, orders), Admin: admin.pgshimAdmin(),
 		Logger: logger, MaxConns: maxConns, ResultBudget: budget, TLS: tlsConfig}
 	if drain != nil {
-		cfg.DrainGrace, cfg.DrainNow = pgDrainGrace(drain), drain.now
+		cfg.DrainGrace, cfg.DrainNow = pgDrainGrace(ctx, drain), drain.now
 	}
 	return pgshim.Serve(ctx, ln, cfg)
 }

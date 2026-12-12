@@ -440,18 +440,39 @@ type routerCopySnapshots struct {
 	at     map[string]time.Time
 	readAt time.Time
 	// unreadable is the servers whose copy is there and could not be read,
-	// with why (#3585, /readyz).
+	// with why (#3585, /readyz); readable is how many of this port's
+	// servers had a copy read at the same reading.
 	unreadable map[string]string
+	readable   int
 }
 
 func (c *routerCopySnapshots) set(at map[string]time.Time, readAt time.Time) {
-	c.setAll(at, nil, readAt)
+	c.setAll(at, nil, len(at), readAt)
 }
 
-func (c *routerCopySnapshots) setAll(at map[string]time.Time, unreadable map[string]string, readAt time.Time) {
+func (c *routerCopySnapshots) setAll(at map[string]time.Time, unreadable map[string]string, readable int, readAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.at, c.unreadable, c.readAt = at, unreadable, readAt
+	c.at, c.unreadable, c.readable, c.readAt = at, unreadable, readable, readAt
+}
+
+// unreadableIDs is the servers whose copy could not be read, sorted; nil for
+// none.
+func (c *routerCopySnapshots) unreadableIDs() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.unreadable) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(c.unreadable))
+	for id := range c.unreadable {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // get is the last reading and when it was taken; a zero time is "not read
@@ -462,11 +483,11 @@ func (c *routerCopySnapshots) get() (map[string]time.Time, time.Time) {
 	return c.at, c.readAt
 }
 
-// getAll is get with the copies that could not be read.
-func (c *routerCopySnapshots) getAll() (map[string]time.Time, map[string]string, time.Time) {
+// getAll is get with the copies that could not be read and how many could.
+func (c *routerCopySnapshots) getAll() (map[string]time.Time, map[string]string, int, time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.at, c.unreadable, c.readAt
+	return c.at, c.unreadable, c.readable, c.readAt
 }
 
 // exportCopySnapshots keeps bintrail_read_routing_copy_snapshot_timestamp_seconds
@@ -573,6 +594,7 @@ func routerStatus(st routerSettings, numbers console.RouterNumbers, last *router
 	if !readAt.IsZero() {
 		doc.CopySnapshotsReadAt = readAt.UTC().Format(time.RFC3339)
 	}
+	doc.CopiesUnreadable = last.unreadableIDs()
 	for id, when := range at {
 		if when.IsZero() {
 			continue
@@ -769,6 +791,35 @@ type routerPort struct {
 	stop  context.CancelFunc
 }
 
+// withdraw closes every connection of the port: a password was withdrawn,
+// the port turned off, or routing switched, in the web interface. The port
+// cannot tell which connection came in with the password that is gone; one
+// made with the token reconnects at once. The port's context ends with
+// errPortWithdrawn as its cause, which serveFlashback reads as "close at
+// once" even when a stop begins a moment later; during a stop, the running
+// statements are stopped now (portDrain.cutNow) rather than left to finish.
+func (p *routerPort) withdraw() {
+	p.mu.Lock()
+	if p.stop != nil {
+		p.stop()
+	}
+	p.mu.Unlock()
+	if p.cfg.Drain.draining() {
+		p.cfg.Drain.cutNow()
+	}
+}
+
+// serveFollowing is serve with the files followed (console.Server.
+// FollowFiles) until it returns, a stop included: a password withdrawn or an
+// account changed in the web interface while statements drain still takes
+// effect. every is how often they are read (0: the default).
+func (p *routerPort) serveFollowing(ctx context.Context, every time.Duration) error {
+	followCtx, stopFollowing := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopFollowing()
+	go p.srv.FollowFiles(followCtx, every)
+	return p.serve(ctx)
+}
+
 // listening is the address the port is bound on now, "" while it is closed.
 func (p *routerPort) listening() string {
 	p.mu.Lock()
@@ -789,16 +840,7 @@ func (p *routerPort) open() bool {
 }
 
 func (p *routerPort) serve(ctx context.Context) error {
-	p.srv.OnFlashbackPasswordWithdrawn(func() {
-		// Every connection: the port cannot tell which of them came in
-		// with the password that is gone. One made with the token
-		// reconnects at once.
-		p.mu.Lock()
-		if p.stop != nil {
-			p.stop()
-		}
-		p.mu.Unlock()
-	})
+	p.srv.OnFlashbackPasswordWithdrawn(p.withdraw)
 	// Before anything else, and before waiting for a credential: an address
 	// that cannot be bound is said now, not on the day a password is created.
 	probe, err := net.Listen("tcp", p.addr)
@@ -837,13 +879,13 @@ func (p *routerPort) serve(ctx context.Context) error {
 			continue
 		}
 		opened, saidRebind = true, false
-		child, cancel := context.WithCancel(ctx)
+		child, cancel := context.WithCancelCause(ctx)
 		p.mu.Lock()
-		p.bound, p.stop = ln.Addr().String(), cancel
+		p.bound, p.stop = ln.Addr().String(), func() { cancel(errPortWithdrawn) }
 		p.mu.Unlock()
 		slog.Info("router: the MySQL-protocol port is open", "listen", ln.Addr().String())
 		err = serveFlashback(child, p.srv, ln, p.cfg)
-		cancel()
+		cancel(nil)
 		p.mu.Lock()
 		p.bound, p.stop = "", nil
 		p.mu.Unlock()
@@ -964,7 +1006,7 @@ func routerStartupLines(u routerStartup) string {
 	}
 	b.WriteString(drainLine("Router", u.DrainTimeout, "error 1053 (server shutdown)"))
 	if u.MetricsAddr != "" {
-		fmt.Fprintf(&b, "Router: http://%s%s answers 200 while the port is open and can serve every server's copy, and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", u.MetricsAddr, readyzPath)
+		fmt.Fprintf(&b, "Router: http://%s%s answers 200 while the port is open and the copies can be read here (one that cannot among others is only logged), and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", u.MetricsAddr, readyzPath)
 	}
 	for _, line := range u.Ignored {
 		b.WriteString("Router: " + line + ".\n")
@@ -1159,7 +1201,6 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	// Read once before the port opens, so the first client finds the
 	// servers and the password that are in the files now.
 	srv.RefreshFollowedFiles()
-	go srv.FollowFiles(ctx, 0)
 	if !startedWithMemory {
 		go followRouterMemory(ctx, sqlSettingsFilePath(st.ServersFile), st.SQLMemory, routerMemoryEvery, slog.Warn)
 	}
@@ -1216,7 +1257,8 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	fmt.Fprint(os.Stderr, routerAdminLine(st.ConsoleURL))
 	fmt.Fprint(os.Stderr, certLine)
 	fmt.Fprint(os.Stderr, awsKeysLine)
-	return port.serve(ctx)
+	// The files are followed until the port is done, its stop included.
+	return port.serveFollowing(ctx, 0)
 }
 
 // routerUseMadeCert serves the certificate the capture process made for the

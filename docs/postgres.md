@@ -1995,13 +1995,15 @@ once. Whatever stops the router must wait longer than the timeout: the
 Docker Compose stack gives `pg-router` 40 seconds (`stop_grace_period`),
 the packages' `bintrail-pg-router.service` 45 (`TimeoutStopSec`). Turning the port off in the web
 interface, or replacing its password, still ends the connections after 5
-seconds, as before.
+seconds, as before; during a stop it stops the running statements at once.
 
 With `--status-addr`, the same address answers `GET /readyz`, with no
 password: `200 {"ready":true}` while the router is not stopping, the port is
 open, the servers file and the port's settings were read without an error in
-the last 30 seconds, and the copy of every PostgreSQL server that has a
-snapshot could be read at the last check (every 30 seconds); otherwise `503`
+the last 30 seconds, and at the last check (every 30 seconds) at least one
+PostgreSQL server's copy could be read, when any has a snapshot (one that
+cannot be read among others is in the log and in `/status` under
+`copies_unreadable`); otherwise `503`
 with plain reasons that never name a server or carry an error's text (the
 router's log has those). Point a load balancer's or Kubernetes' readiness
 check at it.

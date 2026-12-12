@@ -22,10 +22,14 @@ import (
 //   - the servers file and the port's saved setting were read without an
 //     error within portReadySettingsAge: the logins and settings it serves
 //     are the ones in force;
-//   - every server of this port's family whose copy has a snapshot can have
-//     that copy read here, at the last check, which is no older than
-//     portReadyCopiesAge. A router without its copy would send that server's
-//     heavy reports to the source.
+//   - at the last check, no older than portReadyCopiesAge, at least one
+//     copy of this port's family could be read here, when any has a
+//     snapshot. Every copy unreadable is a router that would send every
+//     heavy report to the sources: not ready. One copy unreadable among
+//     readable ones is not: with several routers on one disk it is unreadable
+//     for all of them, and failing them all would close the port for every
+//     server over one. That one is in the log and in /status
+//     (copies_unreadable).
 //
 // The reasons are fixed sentences with counts and ages only, never a
 // server's name or an error's text: the address asks for no password, and
@@ -81,7 +85,7 @@ func (r *portReadiness) check() portReadyDoc {
 	case now().Sub(at) > portReadySettingsAge:
 		why = append(why, fmt.Sprintf("the servers file and the port's settings were last read %s ago (more than %s): the logins served here may no longer be the ones in force; see the router's log", now().Sub(at).Round(time.Second), portReadySettingsAge))
 	}
-	_, unreadable, readAt := r.copies.getAll()
+	_, unreadable, readable, readAt := r.copies.getAll()
 	switch {
 	case readAt.IsZero():
 		why = append(why, "the copies have not been checked yet")
@@ -92,10 +96,11 @@ func (r *portReadiness) check() portReadyDoc {
 	// carry paths and other internals. Which server and why are in the
 	// router's log (followCopyStates).
 	switch n := len(unreadable); {
+	case n == 0 || readable > 0:
 	case n == 1:
-		why = append(why, "the copy of 1 server cannot be read here; see the router's log")
-	case n > 1:
-		why = append(why, fmt.Sprintf("the copies of %d servers cannot be read here; see the router's log", n))
+		why = append(why, "the one copy with a snapshot cannot be read here; see the router's log")
+	default:
+		why = append(why, fmt.Sprintf("none of the %d copies with a snapshot can be read here; see the router's log", n))
 	}
 	return portReadyDoc{Ready: len(why) == 0, Reasons: why}
 }
@@ -124,6 +129,12 @@ func followCopyStates(ctx context.Context, read func(context.Context) (map[strin
 	said := map[string]string{}
 	for {
 		at, bad := read(ctx)
+		readable := 0
+		for id, when := range at {
+			if !when.IsZero() && (keep == nil || keep(id)) {
+				readable++
+			}
+		}
 		if keep != nil {
 			for id := range bad {
 				if !keep(id) {
@@ -146,7 +157,7 @@ func followCopyStates(ctx context.Context, read func(context.Context) (map[strin
 			}
 		}
 		said = reasons
-		last.setAll(at, reasons, time.Now())
+		last.setAll(at, reasons, readable, time.Now())
 		if onRead != nil {
 			onRead(at)
 		}

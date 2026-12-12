@@ -32,6 +32,8 @@ type drainRouter3585 struct {
 	// ended is closed when the router returned.
 	ended   chan struct{}
 	stopped time.Time
+	port    *routerPort
+	files   routerFiles
 }
 
 func startDrainRouter3585(t *testing.T, timeout time.Duration) *drainRouter3585 {
@@ -68,11 +70,12 @@ func startDrainRouter3585(t *testing.T, timeout time.Duration) *drainRouter3585 
 	t.Cleanup(runner.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	srv.RefreshFollowedFiles()
-	go srv.FollowFiles(ctx, 50*time.Millisecond)
-	r := &drainRouter3585{addr: freeAddr(t), id: ent.ID, srcDB: srcDB, drain: st.drain, cancel: cancel, ended: make(chan struct{})}
+	r := &drainRouter3585{addr: freeAddr(t), id: ent.ID, srcDB: srcDB, drain: st.drain, cancel: cancel, ended: make(chan struct{}), files: f}
 	port := &routerPort{srv: srv, addr: r.addr, cfg: routerFlashbackConfig(st), poll: 50 * time.Millisecond, out: &bytes.Buffer{}}
+	r.port = port
 	go func() {
-		if err := port.serve(ctx); err != nil {
+		// As runRouter serves it: the files followed through the stop.
+		if err := port.serveFollowing(ctx, 50*time.Millisecond); err != nil {
 			t.Errorf("the router ended with %v", err)
 		}
 		close(r.ended)
@@ -339,5 +342,53 @@ func TestIntegrationRouterCopyStates_3585(t *testing.T) {
 	}
 	if _, ok := bad[okID]; ok {
 		t.Errorf("the readable copy counts as unreadable: %v", bad[okID])
+	}
+}
+
+// The port turned off in the web interface while statements drain: the
+// router still follows its files during the stop, and stops the running
+// statement now rather than at the end of the hour.
+func TestIntegrationRouterDrain_turnedOffDuringTheStopCutsNow_3585(t *testing.T) {
+	r := startDrainRouter3585(t, time.Hour)
+	c := pinned(t, r.addr, r.id+console.CopyOnlySuffix)
+	got := run(c, endlessCopyStatement)
+	time.Sleep(time.Second)
+	r.sigterm()
+	time.Sleep(300 * time.Millisecond)
+	r.files.savePortFile(t, false, "made-in-the-web")
+	select {
+	case err := <-got:
+		if mysqlNumber(err) != 1053 {
+			t.Fatalf("after the port was turned off during the stop: %v, want 1053", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the port was turned off during the stop and the statement still runs 10s later: the files are not followed during the stop")
+	}
+	r.served(t, 10*time.Second)
+}
+
+// A withdrawal that lands just before the stop (the port's context ends
+// with the withdrawal as its cause, then the drain begins before the port
+// looks) closes the connections at once, as a withdrawal does: the drain is
+// not a way to keep serving someone who was put out.
+func TestIntegrationRouterDrain_aWithdrawalJustBeforeTheStopDoesNotWait_3585(t *testing.T) {
+	r := startDrainRouter3585(t, time.Hour)
+	c := pinned(t, r.addr, r.id+console.CopyOnlySuffix)
+	got := run(c, endlessCopyStatement)
+	time.Sleep(time.Second)
+	// The order of the window, made certain: the drain has begun when the
+	// port reads why its context ended, and that reason is the withdrawal.
+	r.drain.begin()
+	r.port.mu.Lock()
+	stop := r.port.stop
+	r.port.mu.Unlock()
+	stop()
+	select {
+	case err := <-got:
+		if err == nil {
+			t.Fatal("the endless statement answered")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a withdrawal that came before the stop waited on the drain")
 	}
 }
