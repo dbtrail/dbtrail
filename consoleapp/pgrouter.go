@@ -75,8 +75,9 @@ the connection to the source is read-only.
 
 With --status-addr, http://<address>/status says, per server, how many
 statements each side answered and why; --status-statements adds a row per
-statement shape (values blanked, table and column names kept). That address
-asks for no password.
+statement shape (values blanked, table and column names kept). On an
+address of this machine it asks for no password; on any other, /status
+answers only with the token in BINTRAIL_PG_ROUTER_STATUS_TOKEN (or _FILE).
 
 It runs beside 'bintrail-console watch' and reads the servers the web
 interface manages, never writing them. Connect with the server's id or name as
@@ -145,7 +146,7 @@ func addPGRouterFlags(cmd *cobra.Command) {
 	f.Int("max-connections", defaultPGRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with an error. Env BINTRAIL_PG_ROUTER_MAX_CONNECTIONS.", maxPGRouterMaxConns))
 	f.Int("max-source-connections", defaultPGRouterMaxSourceConns, fmt.Sprintf("How many connections to the servers' own PostgreSQL this process holds at once, across every server, 1 to %d. A client holds one while a statement the source answers, or its transaction block, runs there; past the limit, the statement that needed one waits for one to be given back, up to 30 seconds, and is then refused with an error (53300). Env BINTRAIL_PG_ROUTER_MAX_SOURCE_CONNECTIONS.", maxPGRouterMaxSourceConns))
 	f.String("console-url", "", "Address of the web interface (bintrail-console watch), e.g. http://127.0.0.1:8090: given it, the web console's login may log in to the PostgreSQL port, over TLS only, with its password checked by the web interface's own login. Its connection opens no server, and its username is no longer free on the port: it is asked for the console's password. The router sends the password the client typed there, so http:// is taken only to this machine (127.0.0.1, [::1], localhost); any other host needs https://. Empty: the web console's login cannot log in. Env BINTRAIL_PG_ROUTER_CONSOLE_URL.")
-	f.String("status-addr", "", "Address to serve the port's status on (host:port, e.g. 127.0.0.1:9092): /status, as JSON, says per server which side answered each statement and why, and /metrics this process's Prometheus metrics. Empty: none. It asks for no password. Env BINTRAIL_PG_ROUTER_STATUS_ADDR.")
+	f.String("status-addr", "", "Address to serve the port's status on (host:port, e.g. 127.0.0.1:9092): /status, as JSON, says per server which side answered each statement and why, and /metrics this process's Prometheus metrics. Empty: none. On an address of this machine (127.0.0.1, ::1, localhost) /status asks for no password; on any other it answers only with the token in BINTRAIL_PG_ROUTER_STATUS_TOKEN (or _FILE), and refuses every request without one. /metrics asks for none. Env BINTRAIL_PG_ROUTER_STATUS_ADDR.")
 	f.Bool("status-statements", false, "Keep a row per statement shape and side in /status (values blanked, table and column names kept): whoever reaches --status-addr then reads the names of the tables and columns your clients query. Env BINTRAIL_PG_ROUTER_STATUS_STATEMENTS.")
 	f.Float64("cost-threshold", pgshim.DefaultCostThreshold, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy only when it is expensive on the source: when the Total Cost at the top of its plan (EXPLAIN on the source, before it runs) is at least this, or a sequential scan in the plan is estimated at --scan-rows rows or more; otherwise the source answers it, by its indexes (a read by a primary key costs about 1 to 12). 0 turns this rule off. Env BINTRAIL_PG_ROUTER_COST_THRESHOLD.")
 	f.Int64("scan-rows", pgshim.DefaultScanRows, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy when a sequential scan in its plan on the source (any Seq Scan node, at any depth) is estimated at this many rows or more, whatever its cost. 0 turns this rule off. Env BINTRAIL_PG_ROUTER_SCAN_ROWS.")
@@ -473,9 +474,9 @@ func pgRouterStartupLines(st pgRouterSettings, memory, memoryFrom string, memory
 	fmt.Fprintf(&b, "PostgreSQL router: with a server's forwarding user (bintrail-console server forward-user), each statement is answered by the copy only when the copy is known to answer it as PostgreSQL does, and by the server's own PostgreSQL otherwise, as well as a transaction block a client opens; read-only, at most %d connections there at once (--max-source-connections). Of what the copy can answer, only a statement that is expensive on the source goes to the copy, which has no index: %s. A server without a forwarding user is answered from the copy alone, unless it allows forwarding with the user DBTrail connects with (bintrail-console server forward-user <server> --capture-account): read-only, and only a SELECT whose every table is a table of the copy.\n", st.MaxSourceConns, pgCostRuleWords(st.Cost))
 	switch {
 	case st.StatusAddr != "" && st.StatusStatements:
-		fmt.Fprintf(&b, "PostgreSQL router: http://%s/status says which side answered each statement and why, with a row per statement shape, which names tables and columns (values are blanked); that address asks for no password.\n", st.StatusAddr)
+		fmt.Fprintf(&b, "PostgreSQL router: http://%s/status says which side answered each statement and why, with a row per statement shape, which names tables and columns (values are blanked); %s.\n", st.StatusAddr, newPGStatusGuard(st.StatusAddr).words())
 	case st.StatusAddr != "":
-		fmt.Fprintf(&b, "PostgreSQL router: http://%s/status says, per server, how many statements each side answered and why; that address asks for no password.\n", st.StatusAddr)
+		fmt.Fprintf(&b, "PostgreSQL router: http://%s/status says, per server, how many statements each side answered and why; %s.\n", st.StatusAddr, newPGStatusGuard(st.StatusAddr).words())
 	case st.StatusStatements:
 		b.WriteString("PostgreSQL router: --status-statements is set but --status-addr is not, so the per-statement table is not served anywhere.\n")
 	}
@@ -679,7 +680,7 @@ func pgRouterStatusOffLine(addr string, err error) string {
 // status is an extra, and its address may simply be taken. The MySQL router
 // does the same with its numbers.
 func startPGRouterStatus(addr string, handlers map[string]http.Handler, out io.Writer) (stop func()) {
-	stop, err := streamrun.StartMetricsServerWith(addr, handlers)
+	stop, err := streamrun.StartMetricsServerWith(addr, guardPGRouterStatus(addr, handlers, out))
 	if err != nil {
 		fmt.Fprint(out, pgRouterStatusOffLine(addr, err))
 		// In the log as well: the startup lines are plain text on stderr.

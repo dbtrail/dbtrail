@@ -62,6 +62,17 @@ func TestPortModeSays(t *testing.T) {
 			[]string{"older than the per-server choice"}, nil},
 		{"a router older than fresh by default, nothing saved", true, false, map[string]any{"configured": true, "status": map[string]any{"fresh": false, "per_server_mode": true}},
 			[]string{"older than fresh being the default"}, nil},
+		// #3585: several routers that do not agree on this server's mode.
+		{"several routers, not all in one mode", true, false, func() map[string]any {
+			v := routerSays(fresh, nil)
+			v["routers_differ"] = []string{"sql_mode of id1"}
+			return v
+		}(), []string{"The routers do not all answer it in the same mode: the first one answers it in fresh mode."}, []string{"The router answers it in"}},
+		{"several routers, another server differs", true, false, func() map[string]any {
+			v := routerSays(fresh, nil)
+			v["routers_differ"] = []string{"sql_mode of id9", "listen"}
+			return v
+		}(), []string{"The router answers it in fresh mode."}, []string{"do not all"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, c := newFakeDaemon(t)

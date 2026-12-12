@@ -181,6 +181,20 @@ A password changed in the web interface stays, and the Secret then holds the old
 one. Behind an Ingress, terminate TLS there and name its host in
 `console.allowedHosts`.
 
+**Several routers.** The web interface can read the status of every pod that
+serves the port and add them up: set `BINTRAIL_CONSOLE_ROUTER_URL` (and
+`BINTRAIL_CONSOLE_PG_ROUTER_URL` for PostgreSQL) to `dns+http://<service>:9091`,
+where `<service>` is a headless Service (`clusterIP: None`) over the router
+pods. Its name resolves to one address per pod and is looked up at every
+read. That Service needs `publishNotReadyAddresses: true`: a headless Service
+leaves out the pods that are not ready, and the page could then never show a
+router as **Not ready**, only one fewer router. The PostgreSQL router serves its
+status beyond `127.0.0.1` only with a token
+(`BINTRAIL_PG_ROUTER_STATUS_TOKEN`, sent by the web interface as
+`BINTRAIL_CONSOLE_PG_ROUTER_TOKEN`). The chart does not create router pods of
+their own yet; today both routers run inside `dbtrail-0` and the web interface
+reads them on `127.0.0.1`, as before.
+
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
 on the pod), which ask for no password. Port 8090 is plain HTTP. Every pod also

@@ -377,6 +377,13 @@ DBTrail read it from there. The password is baked into the datadir at init,
 so `bintrail-index-data` and `bintrail-index-secret` are a pair: back them up
 together, and changing the password later means resetting both volumes.
 
+`index-init` also makes a random token for the pg-router's status in a volume
+of its own, `bintrail-router-token`: the web interface sends it, and the
+pg-router's `/status`, served on the compose network, answers only with it. It
+is apart from the password so the pg-router, which needs the token, never
+mounts the password's volume. Losing it costs nothing: the next `up` makes a
+new one, and the two services read it at start.
+
 **Troubleshooting**: if `docker compose up` never gets the web interface listening,
 the index MySQL likely isn't healthy yet (the `bintrail` service waits for it
 via `depends_on`, so its own log stays empty until then). Check the index

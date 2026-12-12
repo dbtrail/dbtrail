@@ -81,9 +81,13 @@ type routerViewDTO struct {
 	// session may not see it (a data profile), so it was taken out.
 	StatementsWithheld bool             `json:"statements_withheld,omitempty"`
 	Status             *RouterStatusDoc `json:"status,omitempty"`
+	// With a list of routers or a dns+ address (router_fleet.go): every
+	// router asked and its state, and Status adds up those that answered.
+	routerFleetDTO
 }
 
-// routerView reads the router's document once.
+// routerView reads the router's document once; with a list of routers or a
+// dns+ address, every router's (routerFleetView).
 func (s *Server) routerView(ctx context.Context) routerViewDTO {
 	if s.routerURLErr != "" {
 		// An address was given and cannot be used: said on the page, where
@@ -92,6 +96,9 @@ func (s *Server) routerView(ctx context.Context) routerViewDTO {
 	}
 	if s.routerURL == "" {
 		return routerViewDTO{}
+	}
+	if !routerSingle(s.routerURL) {
+		return s.routerFleetView(ctx)
 	}
 	out := routerViewDTO{Configured: true, URL: s.routerURL}
 	doc, err := fetchRouterStatus(ctx, s.routerClient, s.routerURL)

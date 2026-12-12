@@ -253,7 +253,9 @@ type Config struct {
 	// port that shares its process with capture.
 	SQLPortSharedSlots bool
 	// RouterURL is where a router (bintrail-console router) serves its
-	// status document, as ParseRouterURL resolved it (#2318). Set, GET
+	// status document, as ParseRouterURL resolved it (#2318), or several
+	// such addresses joined by commas, any of them dns+ (ParseRouterURLs,
+	// #3585: every router is asked and their numbers added up). Set, GET
 	// /api/router reads it and the Connect page shows the router's numbers;
 	// empty, the page shows nothing about a router. Only the operator sets
 	// it, at startup: this process then makes requests to that address.
@@ -263,6 +265,10 @@ type Config struct {
 	// it; PGRouterURLError is why a value given could not be used. Set, GET
 	// /api/pg-router reads each PostgreSQL server's mode from it.
 	PGRouterURL, PGRouterURLError string
+	// PGRouterToken is sent to the PostgreSQL router's /status as a bearer
+	// token, for a router started with BINTRAIL_PG_ROUTER_STATUS_TOKEN
+	// (#3585); empty, none is sent.
+	PGRouterToken string
 	// StatementShape turns the per-statement table on (#2360): the shape a
 	// statement is counted under (readrouter.Fingerprint, which the router
 	// passes: this package must not link the MySQL protocol library that
@@ -714,6 +720,11 @@ type Server struct {
 	routerClient *http.Client
 	// pgRouterURL is Config.PGRouterURL, asked with routerClient.
 	pgRouterURL, pgRouterURLErr string
+	// pgRouterToken is Config.PGRouterToken.
+	pgRouterToken string
+	// routerResolve looks up a dns+ router address's name (router_fleet.go);
+	// nil is the system's resolver.
+	routerResolve routerResolver
 	// sqlMem is the SQL memory setting (#2210): MemoryLimit above is the
 	// startup value or the default, and sqlMemoryNow says which applies.
 	sqlMem sqlMemoryState
@@ -1055,7 +1066,7 @@ func New(cfg Config) (*Server, error) {
 	s.sqlPortMaxRows = cfg.SQLPortMaxRows
 	s.flashbackNotice = cfg.FlashbackNotice
 	s.routerURL, s.routerURLErr, s.routerClient = cfg.RouterURL, cfg.RouterURLError, newRouterClient(routerStatusTimeout)
-	s.pgRouterURL, s.pgRouterURLErr = cfg.PGRouterURL, cfg.PGRouterURLError
+	s.pgRouterURL, s.pgRouterURLErr, s.pgRouterToken = cfg.PGRouterURL, cfg.PGRouterURLError, cfg.PGRouterToken
 	// Standby (#2236): after a statement, a worker per free slot waits with
 	// its DuckDB open, so a short statement does not pay the start. They stop
 	// on their own after a few minutes with no statement, and with this
