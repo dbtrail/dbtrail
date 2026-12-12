@@ -10,6 +10,7 @@ image:
 # index-password, web-password and port-password. Needed with a tool that
 # renders the chart without reading the cluster (helm template, Argo CD): the
 # chart would make new passwords each time. index-password: letters and digits.
+# With such a tool, name a Secret of yours in port.statusTokenSecret as well.
 existingSecret: ""
 
 # Capture, snapshots and the web interface.
