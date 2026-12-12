@@ -113,3 +113,25 @@ func TestPGRouterFleetTokenWiredAndRefusedCountedOnce(t *testing.T) {
 		t.Errorf("the router that is down: %+v", v.Routers[1])
 	}
 }
+
+// Both routers name their process in their status (#3585), so the web
+// interface can count each once at any number of addresses.
+func TestRouterStatusCarriesTheInstance(t *testing.T) {
+	if console.ProcessInstance() == "" {
+		t.Fatal("no process instance")
+	}
+	if got := newPGRouteStats(time.Now(), false).counts(":5433").Instance; got != console.ProcessInstance() {
+		t.Errorf("the pg-router's status names instance %q, want %q", got, console.ProcessInstance())
+	}
+	t.Setenv("HOME", t.TempDir())
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:8090", Token: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := srv.SQLSandbox(); r != nil {
+		t.Cleanup(r.Close)
+	}
+	if got := srv.RouterNumbers().Instance; got != console.ProcessInstance() {
+		t.Errorf("the MySQL router's numbers name instance %q, want %q", got, console.ProcessInstance())
+	}
+}
