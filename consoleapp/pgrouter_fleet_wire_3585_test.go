@@ -65,6 +65,7 @@ func TestPGRouterFleetTokenWiredAndRefusedCountedOnce(t *testing.T) {
 	opts := upConsoleOpts()
 	opts.ServersFile, opts.AuthFile, opts.MCPTokenFile = home+"/servers.yaml", home+"/auth.yaml", home+"/mcp-token.yaml"
 	opts.CopyMirror = nil
+	opts.Listen = "127.0.0.1:8090"
 	cfg, err := upConsoleConfigFor(nil, "user:pass@tcp(127.0.0.1:3306)/binlog_index", opts, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +78,7 @@ func TestPGRouterFleetTokenWiredAndRefusedCountedOnce(t *testing.T) {
 		t.Cleanup(r.Close)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/pg-router", nil)
+	req.Host = "127.0.0.1:8090"
 	req.Header.Set("Authorization", "Bearer console-tok")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
