@@ -852,6 +852,22 @@
 # Read by: watch.
 #console-router-url = http://127.0.0.1:9091
 
+# Token the web interface sends to the MySQL router's /status, as a bearer
+# token: the router's router-status-token. Needed when the router's
+# metrics-addr is not an address of its own machine. Sent to every router of
+# console-router-url.
+# Default: none: no token is sent.
+# Read by: watch.
+# It holds a secret: keep this file readable by DBTrail only.
+#console-router-token = a long random string
+
+# File that holds console-router-token, for a token kept out of the
+# environment (spaces and line ends around it are ignored). Set one of the
+# two, not both.
+# Default: none.
+# Read by: watch.
+#console-router-token-file = /run/secret/router_status_token
+
 # Address where the PostgreSQL router (bintrail-console pg-router) serves its
 # status (the router's status-addr), so the web interface's Snapshots page can
 # say, for each PostgreSQL server, whether the router answers it in fresh or
@@ -911,12 +927,31 @@
 #router-listen = 0.0.0.0:3309
 
 # Address where the router exposes Prometheus metrics and /status (its numbers
-# as JSON, which the web interface reads through console-router-url). Neither
-# asks for a password. If the address cannot be opened, the MySQL port is
-# still served, without numbers.
+# as JSON, which the web interface reads through console-router-url). On an
+# address of the router's own machine /status asks for no password; on any
+# other it answers only with router-status-token. /metrics and /readyz never
+# ask for one. If the address cannot be opened, the MySQL port is still
+# served, without numbers.
 # Default: none: no metrics or status are served.
 # Read by: router.
 #router-metrics-addr = 127.0.0.1:9091
+
+# Token the MySQL router's /status asks for, as a bearer token (Authorization:
+# Bearer <token>), on any metrics-addr. Without one, /status is served on an
+# address of the router's own machine only. /metrics and /readyz never ask for
+# it. The web interface sends it with console-router-token.
+# Default: none: /status is served on this machine only.
+# Read by: router.
+# It holds a secret: keep this file readable by DBTrail only.
+#router-status-token = a long random string
+
+# File that holds router-status-token, for a token kept out of the environment
+# (spaces and line ends around it are ignored). Set one of the two, not both.
+# A file that cannot be read, or holds nothing, makes /status refuse every
+# request.
+# Default: none.
+# Read by: router.
+#router-status-token-file = /run/secret/router_status_token
 
 # Address of the web interface (bintrail-console watch), such as
 # http://127.0.0.1:8090. Given it, the web console's login may log in to the
@@ -968,9 +1003,9 @@
 
 # When true, the router keeps a table of every statement shape each side
 # answered (how many times, how long, how many failed; values blanked but
-# table and column names kept) and publishes it on the metrics address. That
-# address has no password, so anyone who reaches it can read the table and
-# column names your clients query.
+# table and column names kept) and publishes it on the metrics address'
+# /status. Whoever reaches that address, with router-status-token when one is
+# set, can read the table and column names your clients query.
 # Default: off.
 # Read by: router.
 #router-statement-table = true

@@ -61,7 +61,7 @@
 # instead of leaving you to diff two files (#1529). It is passed to the
 # console service below through the YAML anchor, so there is one number to
 # bump: raise it whenever this file gains wiring a running stack would need.
-x-bintrail-compose-version: &compose_version 15
+x-bintrail-compose-version: &compose_version 16
 
 volumes:
   bintrail-index-data:    # MySQL 8.4 datadir — the forensic record (NEW volume:
@@ -69,10 +69,11 @@ volumes:
                           # server auto-upgrades an 8.0 datadir irreversibly).
   bintrail-index-secret:  # the generated index password (shares fate with the
                           # datadir — back up / reset the two together).
-  bintrail-router-token:  # the token the web interface sends to the pg-router's
-                          # status (#3585), made by index-init. A volume of its
-                          # own: the pg-router reads it, and must not read the
-                          # index password beside it in bintrail-index-secret.
+  bintrail-router-token:  # the token the web interface sends to the router's and
+                          # the pg-router's status (#3585, #3637), made by
+                          # index-init. A volume of its own: both routers read
+                          # it, and must not read the index password beside it
+                          # in bintrail-index-secret.
   bintrail-state:         # bintrail runtime state (saved console servers,
                           # archive staging, baseline snapshots, …).
   bintrail-dump:          # transient mydumper output for the `baseline`
@@ -126,16 +127,17 @@ services:
     command:
       - |
         set -e
-        # The token the web interface sends to the pg-router's /status, which
-        # is served on the compose network and so asks for one (#3585). Made
-        # on every start where it is missing, an existing installation's too.
+        # The token the web interface sends to the router's and the
+        # pg-router's /status, which are served on the compose network and so
+        # ask for one (#3585, #3637). Made on every start where it is missing,
+        # an existing installation's too.
         t=/router-token/router_status_token
         if [ ! -s "$$t" ]; then
           od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$$t"
           if [ ! -s "$$t" ]; then echo "FATAL: failed to write the router status token" >&2; rm -f "$$t"; exit 1; fi
           chown 999:999 "$$t"
           chmod 0600 "$$t"
-          echo "Generated a random token for the pg-router's status (stored in the bintrail-router-token volume)."
+          echo "Generated a random token for the routers' status (stored in the bintrail-router-token volume)."
         fi
         f=/secret/index_password
         if [ -s "$$f" ]; then exit 0; fi   # already seeded; password is fixed at datadir init
@@ -467,6 +469,10 @@ services:
       # if you stop the router for good or turn its metrics off, or the page
       # goes on saying the router does not answer.
       BINTRAIL_CONSOLE_ROUTER_URL: ${ROUTER_URL-http://router:9091}
+      # The token the router's /status asks for, made by index-init (#3637);
+      # the same ROUTER_STATUS_TOKEN_FILE as the router's, if you keep it
+      # elsewhere.
+      BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE: ${ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}
       # The same for the pg-router service below: a PostgreSQL server's
       # Snapshots page reads from there which mode, fresh or fast, it is
       # answered in. PG_ROUTER_URL= (empty) in .env: the page says it cannot
@@ -808,8 +814,8 @@ services:
       BINTRAIL_ROUTER_MAX_WAIT: ${ROUTER_MAX_WAIT:-}
       # Off unless ROUTER_STATEMENT_TABLE=1 in .env: a table of each statement
       # shape the router answered (values blanked), with counts and times,
-      # shown on the router panel. It names your tables and columns, and the
-      # router's status address asks for no password.
+      # shown on the router panel. It names your tables and columns: whoever
+      # holds the router's status token (below) reads them.
       BINTRAIL_ROUTER_STATEMENT_TABLE: ${ROUTER_STATEMENT_TABLE:-}
       # READ-ONLY unless you say otherwise: a statement that is not a read is
       # refused and never reaches the source. This service starts with the
@@ -823,7 +829,10 @@ services:
       # (router:9091). Not published on the host: add a `ports:` line to
       # scrape it from outside. Empty in .env turns it off. The same address
       # says the router's numbers to the web interface (ROUTER_URL above).
+      # /status asks for the token index-init made (#3637), which the web
+      # interface sends; /metrics and /readyz ask for none.
       BINTRAIL_ROUTER_METRICS_ADDR: ${ROUTER_METRICS_ADDR-:9091}
+      BINTRAIL_ROUTER_STATUS_TOKEN_FILE: ${ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}
       # The usage telemetry choice made in the web interface, read from the
       # state volume. The mount below is read-only, so this service follows
       # that choice and reports nothing itself. See docs/TELEMETRY.md.
@@ -849,6 +858,13 @@ services:
     volumes:
       - ./dbtrail-config:/etc/dbtrail-config   # the option file (#2671), see the bintrail service
       - bintrail-state:/var/lib/bintrail:ro
+      # The status token (#3637), the pg-router's file in the same volume:
+      # this service never mounts bintrail-index-secret, which holds the
+      # index password.
+      - bintrail-router-token:/run/router-token:ro
+    depends_on:
+      index-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # ── PostgreSQL router: the PostgreSQL port, served apart from capture ──

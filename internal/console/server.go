@@ -260,6 +260,10 @@ type Config struct {
 	// empty, the page shows nothing about a router. Only the operator sets
 	// it, at startup: this process then makes requests to that address.
 	RouterURL string
+	// RouterToken is sent to every MySQL router's /status as a bearer
+	// token, for a router started with BINTRAIL_ROUTER_STATUS_TOKEN
+	// (#3637); empty, none is sent.
+	RouterToken string
 	// PGRouterURL is where the PostgreSQL router (bintrail-console
 	// pg-router --status-addr) serves its status, as ParseRouterURL resolved
 	// it; PGRouterURLError is why a value given could not be used. Set, GET
@@ -718,6 +722,8 @@ type Server struct {
 	routerURL    string
 	routerURLErr string
 	routerClient *http.Client
+	// routerToken is Config.RouterToken.
+	routerToken string
 	// pgRouterURL is Config.PGRouterURL, asked with routerClient.
 	pgRouterURL, pgRouterURLErr string
 	// pgRouterToken is Config.PGRouterToken.
@@ -1066,6 +1072,7 @@ func New(cfg Config) (*Server, error) {
 	s.sqlPortMaxRows = cfg.SQLPortMaxRows
 	s.flashbackNotice = cfg.FlashbackNotice
 	s.routerURL, s.routerURLErr, s.routerClient = cfg.RouterURL, cfg.RouterURLError, newRouterClient(routerStatusTimeout)
+	s.routerToken = cfg.RouterToken
 	s.pgRouterURL, s.pgRouterURLErr, s.pgRouterToken = cfg.PGRouterURL, cfg.PGRouterURLError, cfg.PGRouterToken
 	// Standby (#2236): after a statement, a worker per free slot waits with
 	// its DuckDB open, so a short statement does not pay the start. They stop

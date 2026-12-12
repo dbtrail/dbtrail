@@ -2505,6 +2505,17 @@ server's statements instead of serving without it.
   address: `BINTRAIL_METRICS_ADDR` is the capture process's, and two processes
   cannot serve one address. The compose stack sets `:9091` and the packages
   `127.0.0.1:9091`.
+- `BINTRAIL_ROUTER_STATUS_TOKEN` or `BINTRAIL_ROUTER_STATUS_TOKEN_FILE`
+  (`router` only): the token its `/status` asks for, as
+  `Authorization: Bearer <token>`. Without one, `/status` is served on an
+  address of the router's own machine only (`127.0.0.1`, `::1`, `localhost`):
+  on any other address it answers 403 and the router says why at start. With
+  one, any address. `/metrics` and `/readyz` ask for none. Read from the
+  environment or a file, never from a flag, which other users can read in the
+  process list. A file that cannot be read, or holds nothing, makes `/status`
+  refuse every request. The compose stack gives it the file `index-init`
+  makes in the volume `bintrail-router-token`, the pg-router's; the packages
+  serve the status on `127.0.0.1:9091` and need none.
 - `BINTRAIL_ROUTER_DRAIN_TIMEOUT` (`router` only): same as `router
   --drain-timeout` (default `30s`): when the router is stopped, how long the
   statements still running have to finish before they are answered with
@@ -2556,6 +2567,10 @@ server's statements instead of serving without it.
   the first router's, and a setting or a server's mode that another router
   says otherwise is named on the page. With one address and no `dns+`,
   nothing changes: the page shows that router as before.
+- `BINTRAIL_CONSOLE_ROUTER_TOKEN` or `BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE`
+  (`watch` only): the token sent to every MySQL router's `/status`, the same
+  as its `BINTRAIL_ROUTER_STATUS_TOKEN`. Needed when the router's metrics
+  address is not one of its own machine. The compose stack sets the file.
 - `BINTRAIL_CONSOLE_PG_ROUTER_URL` (`watch` only): same as `--pg-router-url`:
   where the PostgreSQL router serves its status (its `--status-addr`), for the
   mode each PostgreSQL server is answered in. It takes a list or a `dns+`
@@ -2575,7 +2590,7 @@ server's statements instead of serving without it.
   process list. A file that cannot be read, or holds nothing, makes `/status`
   refuse every request. The compose stack makes a random one on first start
   (`index-init`, in its own volume `bintrail-router-token`) and gives it to
-  both sides; the packages and the Helm chart serve the status on
+  both sides, and to the MySQL router; the packages and the Helm chart serve the status on
   `127.0.0.1:9092` and need none.
 - `BINTRAIL_CONSOLE_FLASHBACK_LISTEN` (`watch` only): same as `--flashback-listen`.
   It no longer opens a port: the MySQL port is served by the router. If it is

@@ -692,6 +692,20 @@ var docs = map[string]Doc{
 		Example: "http://127.0.0.1:9091",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_CONSOLE_ROUTER_TOKEN": {
+		Group:   "console",
+		Text:    "Token the web interface sends to the MySQL router's /status, as a bearer token: the router's router-status-token. Needed when the router's metrics-addr is not an address of its own machine. Sent to every router of console-router-url.",
+		Default: "none: no token is sent",
+		Example: "a long random string",
+		ReadBy:  "watch",
+	},
+	"BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE": {
+		Group:   "console",
+		Text:    "File that holds console-router-token, for a token kept out of the environment (spaces and line ends around it are ignored). Set one of the two, not both.",
+		Default: "none",
+		Example: "/run/secret/router_status_token",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_CONSOLE_PG_ROUTER_URL": {
 		Group:   "console",
 		Text:    "Address where the PostgreSQL router (bintrail-console pg-router) serves its status (the router's status-addr), so the web interface's Snapshots page can say, for each PostgreSQL server, whether the router answers it in fresh or fast mode. Several routers: a comma-separated list, or an address that starts with dns+ (http only), looked up at every read; each router is listed as ready, not ready or not answering, with what it finished. An unusable address only prints a warning; capture starts as usual.",
@@ -736,9 +750,23 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_ROUTER_METRICS_ADDR": {
 		Group:   "router",
-		Text:    "Address where the router exposes Prometheus metrics and /status (its numbers as JSON, which the web interface reads through console-router-url). Neither asks for a password. If the address cannot be opened, the MySQL port is still served, without numbers.",
+		Text:    "Address where the router exposes Prometheus metrics and /status (its numbers as JSON, which the web interface reads through console-router-url). On an address of the router's own machine /status asks for no password; on any other it answers only with router-status-token. /metrics and /readyz never ask for one. If the address cannot be opened, the MySQL port is still served, without numbers.",
 		Default: "none: no metrics or status are served",
 		Example: "127.0.0.1:9091",
+		ReadBy:  "router",
+	},
+	"BINTRAIL_ROUTER_STATUS_TOKEN": {
+		Group:   "router",
+		Text:    "Token the MySQL router's /status asks for, as a bearer token (Authorization: Bearer <token>), on any metrics-addr. Without one, /status is served on an address of the router's own machine only. /metrics and /readyz never ask for it. The web interface sends it with console-router-token.",
+		Default: "none: /status is served on this machine only",
+		Example: "a long random string",
+		ReadBy:  "router",
+	},
+	"BINTRAIL_ROUTER_STATUS_TOKEN_FILE": {
+		Group:   "router",
+		Text:    "File that holds router-status-token, for a token kept out of the environment (spaces and line ends around it are ignored). Set one of the two, not both. A file that cannot be read, or holds nothing, makes /status refuse every request.",
+		Default: "none",
+		Example: "/run/secret/router_status_token",
 		ReadBy:  "router",
 	},
 	"BINTRAIL_ROUTER_CONCURRENCY": {
@@ -778,7 +806,7 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_ROUTER_STATEMENT_TABLE": {
 		Group:   "router",
-		Text:    "When true, the router keeps a table of every statement shape each side answered (how many times, how long, how many failed; values blanked but table and column names kept) and publishes it on the metrics address. That address has no password, so anyone who reaches it can read the table and column names your clients query.",
+		Text:    "When true, the router keeps a table of every statement shape each side answered (how many times, how long, how many failed; values blanked but table and column names kept) and publishes it on the metrics address' /status. Whoever reaches that address, with router-status-token when one is set, can read the table and column names your clients query.",
 		Default: "off",
 		Example: "true",
 		ReadBy:  "router",

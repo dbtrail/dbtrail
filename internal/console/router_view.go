@@ -101,7 +101,7 @@ func (s *Server) routerView(ctx context.Context) routerViewDTO {
 		return s.routerFleetView(ctx)
 	}
 	out := routerViewDTO{Configured: true, URL: s.routerURL}
-	doc, err := fetchRouterStatus(ctx, s.routerClient, s.routerURL)
+	doc, err := fetchRouterStatus(ctx, s.routerClient, s.routerURL, s.routerToken)
 	if err != nil {
 		out.Error = err.Error()
 		return out
@@ -129,13 +129,17 @@ func newRouterClient(timeout time.Duration) *http.Client {
 // fetchRouterStatus asks the router and reads its document, or says in
 // words for the page why there is none. An answer that parses and is not
 // the document (another service on that port, an empty object) is an
-// error: its zeros would read as a router nobody uses.
-func fetchRouterStatus(ctx context.Context, client *http.Client, addr string) (*RouterStatusDoc, error) {
+// error: its zeros would read as a router nobody uses. token, when not
+// empty, is sent as a bearer token (#3637).
+func fetchRouterStatus(ctx context.Context, client *http.Client, addr, token string) (*RouterStatusDoc, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the router's address cannot be asked: %v", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		var ue *url.Error
@@ -150,8 +154,13 @@ func fetchRouterStatus(ctx context.Context, client *http.Client, addr string) (*
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		hint := ""
-		if resp.StatusCode == http.StatusNotFound {
+		switch resp.StatusCode {
+		case http.StatusNotFound:
 			hint = ": that address answers, and has no status document. It may be another program's, or a router too old to serve one"
+		case http.StatusUnauthorized:
+			hint = ": the router asks for a token, and the one this process sends (BINTRAIL_CONSOLE_ROUTER_TOKEN or BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE) is missing or not the router's (BINTRAIL_ROUTER_STATUS_TOKEN)"
+		case http.StatusForbidden:
+			hint = ": the router refuses its status. It serves it beyond its own machine only with a token (set BINTRAIL_ROUTER_STATUS_TOKEN or _FILE where it runs, and the same token in BINTRAIL_CONSOLE_ROUTER_TOKEN or _FILE here), or its token could not be read, which its log says"
 		}
 		return nil, fmt.Errorf("it answered HTTP %d%s", resp.StatusCode, hint)
 	}
