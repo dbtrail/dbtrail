@@ -31,7 +31,10 @@ WorkingDirectory=/var/lib/bintrail
 # systemd ends it.
 Restart=always
 RestartSec=5
-TimeoutStopSec=30
+# A stop lets running statements finish for up to --drain-timeout (30s
+# unless set) before they are answered with the shutdown error: systemd must
+# wait longer than that before it kills the service.
+TimeoutStopSec=45
 # Hands the control groups below this unit to the service, which gives each
 # statement on the copy a memory ceiling of its own. That needs a systemd that
 # marks the group it hands over: 255 (Ubuntu 24.04) does, 249 (Ubuntu 22.04)

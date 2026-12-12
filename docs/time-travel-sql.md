@@ -4584,10 +4584,12 @@ that shuts down does, in this order:
 A second SIGTERM skips the rest of the wait: step 5 happens at once.
 `--drain-timeout 0` does the same from the first signal. Whatever stops the
 router must wait longer than the timeout before it kills it: the Docker
-Compose stack gives the router 40 seconds (`stop_grace_period`), systemd
-waits 90 seconds by default, and the Helm charts give the pod 60
-(`terminationGracePeriodSeconds`). With a longer `--drain-timeout`, raise
-those too.
+Compose stack gives the router 40 seconds (`stop_grace_period`), the deb and
+rpm packages' `bintrail-router.service` 45 (`TimeoutStopSec`), and the Helm
+charts give the pod 60 (`terminationGracePeriodSeconds`). With a longer
+`--drain-timeout`, raise those too. In the Helm charts the router shares
+its pod with capture, so a pod that is deleted or upgraded while a report
+runs waits for it, up to the timeout, before the new pod starts.
 
 The drain is for a stop only. Turning the port off in the web interface, or
 replacing its password, still closes every connection at once.

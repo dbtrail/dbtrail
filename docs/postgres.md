@@ -1993,7 +1993,7 @@ and be answered; past it each one is stopped and its client gets `57P01`
 (`admin_shutdown`). A second SIGTERM, or `--drain-timeout 0`, stops them at
 once. Whatever stops the router must wait longer than the timeout: the
 Docker Compose stack gives `pg-router` 40 seconds (`stop_grace_period`),
-systemd waits 90 seconds by default. Turning the port off in the web
+the packages' `bintrail-pg-router.service` 45 (`TimeoutStopSec`). Turning the port off in the web
 interface, or replacing its password, still ends the connections after 5
 seconds, as before.
 

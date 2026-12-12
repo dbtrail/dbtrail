@@ -27,8 +27,11 @@ import (
 // told and closed. One that does not give the connection back drainHardStop
 // later is closed without a word, and that is logged as a warning. A
 // connection that has not been told its login succeeded is closed at once,
-// as before: it was never let in. The whole shutdown stays inside Docker's
-// 10 s stop: drainGrace + drainHardStop + drainWrite (TestDrain_fitsDockerStop).
+// as before: it was never let in. With the default grace the whole shutdown
+// stays inside Docker's 10 s stop: drainGrace + drainHardStop + drainWrite
+// (TestDrain_fitsDockerStop). A port given its own grace (Config.DrainGrace,
+// the PostgreSQL router's --drain-timeout, #3585) takes that instead, and
+// whatever stops it must wait for it.
 
 // The production values; tests lower drainGrace, never these.
 const (

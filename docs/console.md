@@ -2501,6 +2501,11 @@ server's statements instead of serving without it.
   address: `BINTRAIL_METRICS_ADDR` is the capture process's, and two processes
   cannot serve one address. The compose stack sets `:9091` and the packages
   `127.0.0.1:9091`.
+- `BINTRAIL_ROUTER_DRAIN_TIMEOUT` (`router` only): same as `router
+  --drain-timeout` (default `30s`): when the router is stopped, how long the
+  statements still running have to finish before they are answered with
+  error 1053. Its `--metrics-addr` also answers `/readyz`. See
+  [Stopping the router](time-travel-sql.md#stopping-the-router-the-drain-and-readyz).
 - `BINTRAIL_ROUTER_TLS_CERT` and `BINTRAIL_ROUTER_TLS_KEY` (`router` only):
   same as `router --tls-cert` and `--tls-key`: a certificate and its key (PEM
   files) the MySQL port offers to clients that ask for TLS, so they can
