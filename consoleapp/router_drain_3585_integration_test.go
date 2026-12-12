@@ -297,6 +297,7 @@ func TestIntegrationRouterCopyStates_3585(t *testing.T) {
 	okID := add("withcopy", good)
 	notYetID := add("nocopyyet", t.TempDir()+"/made-at-first-copy")
 	brokenID := add("broken", broken)
+	noneID := add("nocopyatall", "")
 	st := f.settings("tok")
 	srv, runner, err := newRouterConsole(st, console.SQLPool{Workers: 1, Threads: 1})
 	if err != nil {
@@ -310,6 +311,9 @@ func TestIntegrationRouterCopyStates_3585(t *testing.T) {
 	}
 	if _, ok := bad[notYetID]; ok {
 		t.Errorf("a server whose first copy was not taken counts as unreadable: %v", bad[notYetID])
+	}
+	if _, ok := bad[noneID]; ok {
+		t.Errorf("a server with no snapshot and no archive counts as unreadable: %v", bad[noneID])
 	}
 	if _, ok := bad[brokenID]; !ok {
 		t.Errorf("a copy folder that cannot be listed is not counted as unreadable: %v", bad)

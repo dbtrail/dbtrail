@@ -133,9 +133,10 @@ func (s *Server) CopyStates(ctx context.Context) (at map[string]time.Time, unrea
 		when, err := q.snapshotTimeWhy(ctx)
 		if err != nil {
 			slog.Debug("copy snapshots: a server's copy could not be read, so its snapshot time is not known", "server", e.ID, "error", err)
-			// A folder that is not there yet is a server whose first copy
-			// was not taken: nothing published, nothing to read.
-			if ctx.Err() == nil && !errors.Is(err, fs.ErrNotExist) {
+			// No snapshot and no archive yet, or a folder that is not there
+			// yet: a server whose first copy was not taken. Nothing
+			// published, nothing to read.
+			if ctx.Err() == nil && !errors.Is(err, errNoViewSources) && !errors.Is(err, fs.ErrNotExist) {
 				unreadable[e.ID] = err
 			}
 			continue
