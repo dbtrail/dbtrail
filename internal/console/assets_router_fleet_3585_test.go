@@ -46,7 +46,7 @@ func TestRouterFleetPanelSaysEachRouter(t *testing.T) {
 	fleet := (&Server{routerURL: list}).routerView(context.Background())
 	all := (&Server{routerURL: mustRouterURLs(t, downURL)}).routerView(context.Background())
 	one, _ := ParseRouterURLs(ready.server(t).URL)
-	single := (&Server{routerURL: one}).routerView(context.Background())
+	single := (&Server{routerURL: one, routerClient: newRouterClient(routerStatusTimeout)}).routerView(context.Background())
 	views, err := json.Marshal(map[string]any{"fleet": fleet, "none": all, "single": single})
 	if err != nil {
 		t.Fatal(err)
