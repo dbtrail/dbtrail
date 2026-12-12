@@ -855,24 +855,38 @@ func startSQLPortSettings(srv *console.Server) {
 		migrated = sqlPortMigratedWords(srv.EnsureFlashbackOn())
 	}
 	fmt.Fprint(os.Stderr, sqlPortStartupLines(upConsoleFlashbackListen, migrated, upRouteMaxCopyAge, srv.Token() != "", routeFlagsGiven))
-	fmt.Fprint(os.Stderr, sqlPortServedElsewhereLine(srv.FlashbackSwitchOn(), os.Getenv("BINTRAIL_COMPOSE_VERSION")))
+	mysqlServers, pgServers := srv.SQLPortFamilies()
+	fmt.Fprint(os.Stderr, sqlPortServedElsewhereLine(srv.FlashbackSwitchOn(), mysqlServers, pgServers, os.Getenv("BINTRAIL_COMPOSE_VERSION")))
 }
 
-// sqlPortServedElsewhereLine says, when the MySQL port is turned on, who
-// answers it, since it is not this process. Under a docker-compose.yml from
-// before the router served the port (composeVersion, the number the file
-// passes, below 4) nobody does, and that is a warning with the way out: an
-// image updated under an old file is the one upgrade that takes the port
+// sqlPortServedElsewhereLine says, when the port for SQL clients is turned
+// on, who answers it, since it is not this process. mysql and pg are the
+// families of the servers this console reads (console.SQLPortFamilies): a
+// PostgreSQL-only installation is told about the PostgreSQL router alone and
+// never reads "MySQL" (#3611). Under a docker-compose.yml from before the
+// router served the MySQL port (composeVersion, the number the file passes,
+// below 4) nobody answers that one, and that is a warning with the way out:
+// an image updated under an old file is the one upgrade that takes the port
 // away. A file that passes no number says nothing about its age, so it gets
 // the plain line. Empty while the port is off.
-func sqlPortServedElsewhereLine(on bool, composeVersion string) string {
+func sqlPortServedElsewhereLine(on, mysql, pg bool, composeVersion string) string {
 	if !on {
 		return ""
 	}
-	if notice := sqlPortOldComposeNotice(composeVersion); notice != "" {
-		return "WARNING: the MySQL port is turned on and " + notice + "\n"
+	const pgLine = "The PostgreSQL router answers it for PostgreSQL clients (bintrail-console pg-router, port 5433 unless set), not this process: if nothing answers there, the PostgreSQL router is not running.\n"
+	if pg && !mysql {
+		return "The port for SQL clients is turned on. " + pgLine
 	}
-	return "The MySQL port is turned on. The router answers it (bintrail-console router, port 3309 unless set), not this process: if nothing answers there, the router is not running.\n"
+	var out string
+	if notice := sqlPortOldComposeNotice(composeVersion); notice != "" {
+		out = "WARNING: the MySQL port is turned on and " + notice + "\n"
+	} else {
+		out = "The MySQL port is turned on. The router answers it (bintrail-console router, port 3309 unless set), not this process: if nothing answers there, the router is not running.\n"
+	}
+	if pg {
+		out += pgLine
+	}
+	return out
 }
 
 // sqlPortOldComposeNotice is what to say, at startup and in the web

@@ -43,7 +43,7 @@ const defaultFlashbackPort = "3309"
 
 // ErrFlashbackFileReadOnly is returned by write paths when the file on disk
 // was written by a newer bintrail.
-var ErrFlashbackFileReadOnly = errors.New("the MySQL port settings file was written by a newer bintrail; changes are refused")
+var ErrFlashbackFileReadOnly = errors.New("the settings file of the port for SQL clients was written by a newer DBTrail; changes are refused")
 
 // FlashbackFile is the saved setting. Password is stored AS TYPED BY THE
 // CLIENT, not hashed: MySQL-protocol authentication derives its challenge
