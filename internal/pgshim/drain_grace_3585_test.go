@@ -34,6 +34,8 @@ func drainPortWith(t *testing.T, p *portLogin, grace func() (time.Duration, bool
 		once.Do(func() {
 			began := time.Now()
 			cancel()
+			// Serve does not close its listener; its callers do.
+			_ = ln.Close()
 			select {
 			case <-done:
 			case <-time.After(20 * time.Second):
