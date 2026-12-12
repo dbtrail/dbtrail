@@ -2,6 +2,8 @@ package console
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,24 @@ import (
 // client, which is safe for that. No lock is needed or taken. The whole read
 // (name lookups and every request) runs under one deadline,
 // routerStatusTimeout, so ten slow routers cost about what one does.
+
+// processInstance names this process to whoever reads its router status
+// (#3585): random, made once at start. Two addresses that reach one router
+// (a pod's IPv4 and IPv6 from a dual-stack headless Service, 127.0.0.1 and
+// localhost) give the same instance, and the router is counted once. An
+// address cannot tell that: it is text, and one router has many.
+var processInstance = func() string {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b)
+}()
+
+// ProcessInstance is this process's instance, for a router's status
+// document; "" when no random bytes could be had, which a reader takes as
+// an older router (told apart by its address only).
+func ProcessInstance() string { return processInstance }
 
 // routerDNSPrefix marks an address whose name is looked up at every read.
 // Explicit on purpose: looking up every name would ask "localhost" twice
@@ -231,6 +251,11 @@ type routerRead[T any] struct {
 	err     error
 	state   string
 	reasons []string
+	// readyWhy is why readiness is not known (state unknown).
+	readyWhy string
+	// alsoAt is the other addresses that reached this same router
+	// (sameRouterReads).
+	alsoAt []string
 }
 
 // routerFetch reads one router's document.
@@ -250,12 +275,12 @@ func readRouters[T any](ctx context.Context, client *http.Client, targets []rout
 		wg.Add(1)
 		go func(r *routerRead[T]) {
 			defer wg.Done()
-			var ready string
+			var ready, why string
 			var reasons []string
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				ready, reasons = fetchRouterReadyz(ctx, client, r.target.URL)
+				ready, reasons, why = fetchRouterReadyz(ctx, client, r.target.URL)
 			}()
 			r.doc, r.err = fetch(ctx, client, r.target.URL)
 			<-done
@@ -263,36 +288,71 @@ func readRouters[T any](ctx context.Context, client *http.Client, targets []rout
 				r.state = routerStateNoAnswer
 				return
 			}
-			r.state, r.reasons = ready, reasons
+			r.state, r.reasons, r.readyWhy = ready, reasons, why
 		}(&reads[i])
 	}
 	wg.Wait()
 	return reads
 }
 
+// sameRouterReads keeps one read per router. Reads whose documents carry
+// the same instance reached one router at several addresses: the first is
+// kept and names the others in alsoAt, so the router is listed and added
+// up once. A read with no instance (a router older than it, or no document)
+// stays as it is: its address is all that tells it apart.
+func sameRouterReads[T any](reads []routerRead[T], instance func(*T) string) []routerRead[T] {
+	out := make([]routerRead[T], 0, len(reads))
+	at := map[string]int{}
+	for _, r := range reads {
+		id := ""
+		if r.err == nil && r.doc != nil {
+			id = instance(r.doc)
+		}
+		if id != "" {
+			if i, ok := at[id]; ok {
+				out[i].alsoAt = append(out[i].alsoAt, r.target.URL)
+				continue
+			}
+			at[id] = len(out)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // fetchRouterReadyz asks the router's /readyz, beside its /status: 200 is
-// ready, 503 not ready with its reasons, anything else (404 from a router
-// older than readiness, no answer) unknown. Its reasons are fixed sentences
+// ready, 503 not ready with its reasons, anything else unknown, with why
+// (a 404 is a router older than readiness; a timeout, another status or a
+// connection that failed are said as such). Its reasons are fixed sentences
 // with counts and ages (the router keeps names out of them); they are cut
 // all the same, as an answer from another program could be anything.
-func fetchRouterReadyz(ctx context.Context, client *http.Client, statusURL string) (string, []string) {
+func fetchRouterReadyz(ctx context.Context, client *http.Client, statusURL string) (string, []string, string) {
 	addr := strings.TrimSuffix(statusURL, "/status") + "/readyz"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
 	if err != nil {
-		return routerStateUnknown, nil
+		return routerStateUnknown, nil, "its /readyz cannot be asked"
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return routerStateUnknown, nil
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Timeout() {
+			return routerStateUnknown, nil, fmt.Sprintf("its /readyz gave no answer within %s", client.Timeout)
+		}
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return routerStateUnknown, nil, fmt.Sprintf("its /readyz could not be reached: %v", err)
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return routerStateReady, nil
+		return routerStateReady, nil, ""
 	case http.StatusServiceUnavailable:
+	case http.StatusNotFound:
+		return routerStateUnknown, nil, "it has no /readyz: it is older than readiness"
 	default:
-		return routerStateUnknown, nil
+		return routerStateUnknown, nil, fmt.Sprintf("its /readyz answered HTTP %d", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, routerReadyzMaxBytes))
 	var doc struct {
@@ -309,7 +369,7 @@ func fetchRouterReadyz(ctx context.Context, client *http.Client, statusURL strin
 		}
 		out = append(out, r)
 	}
-	return routerStateNotReady, out
+	return routerStateNotReady, out, ""
 }
 
 // routerEntryDTO is one router in GET /api/router's and /api/pg-router's
@@ -325,6 +385,14 @@ type routerEntryDTO struct {
 	Error string `json:"error,omitempty"`
 	// Reasons is why it is not ready, as it says.
 	Reasons []string `json:"reasons,omitempty"`
+	// ReadyUnknown is why readiness is not known (State unknown).
+	ReadyUnknown string `json:"ready_unknown,omitempty"`
+	// AlsoAt is the other addresses that reached this same router (its
+	// status gave the same instance): it is listed and added up once.
+	AlsoAt []string `json:"also_at,omitempty"`
+	// CountsUnknown: it answered, and what it finished could not be read
+	// from its answer (Error says why). It is not counted as zero.
+	CountsUnknown bool `json:"counts_unknown,omitempty"`
 	// CountingSince is when its counts started (its start).
 	CountingSince string `json:"counting_since,omitempty"`
 	// CopiesUnreadable is the servers whose copy this router has and
@@ -366,16 +434,24 @@ type routerFleetDTO struct {
 }
 
 // fleetEntries makes the routers list and its total from the reads, given
-// each document's totals and counting start.
-func fleetEntries[T any](reads []routerRead[T], totals func(*T) routerTotals, since func(*T) string, unreadable func(*T) []string) ([]routerEntryDTO, *routerTotals) {
+// each document's totals (or why they cannot be read) and counting start.
+func fleetEntries[T any](reads []routerRead[T], totals func(*T) (routerTotals, error), since func(*T) string, unreadable func(*T) []string) ([]routerEntryDTO, *routerTotals) {
 	entries := make([]routerEntryDTO, 0, len(reads))
 	var sum *routerTotals
 	for _, r := range reads {
-		e := routerEntryDTO{URL: r.target.URL, From: r.target.From, State: r.state, Reasons: r.reasons}
+		e := routerEntryDTO{URL: r.target.URL, From: r.target.From, State: r.state, Reasons: r.reasons, ReadyUnknown: r.readyWhy, AlsoAt: r.alsoAt}
 		if r.err != nil {
 			e.Error = r.err.Error()
 		} else {
-			e.routerTotals, e.CountingSince, e.CopiesUnreadable = totals(r.doc), since(r.doc), unreadable(r.doc)
+			e.CountingSince, e.CopiesUnreadable = since(r.doc), unreadable(r.doc)
+			t, err := totals(r.doc)
+			if err != nil {
+				// Not zero: unknown, and said. The total leaves it out.
+				e.Error, e.CountsUnknown = err.Error(), true
+				entries = append(entries, e)
+				continue
+			}
+			e.routerTotals = t
 			if sum == nil {
 				sum = &routerTotals{}
 			}
@@ -409,8 +485,8 @@ func (s *Server) routerFleetView(ctx context.Context) routerViewDTO {
 	}
 	out := routerViewDTO{Configured: true, URL: s.routerURL}
 	targets, notAsked := expandRouters(ctx, s.routerResolve, s.routerURL)
-	reads := readRouters(ctx, client, targets, fetchRouterStatus)
-	out.Routers, out.RoutersTotal = fleetEntries(reads, routerDocTotals, func(d *RouterStatusDoc) string { return d.CountingSince },
+	reads := sameRouterReads(readRouters(ctx, client, targets, fetchRouterStatus), func(d *RouterStatusDoc) string { return d.Instance })
+	out.Routers, out.RoutersTotal = fleetEntries(reads, func(d *RouterStatusDoc) (routerTotals, error) { return routerDocTotals(d), nil }, func(d *RouterStatusDoc) string { return d.CountingSince },
 		func(d *RouterStatusDoc) []string { return d.CopiesUnreadable })
 	out.RoutersNotAsked = notAsked
 	docs := []*RouterStatusDoc{}

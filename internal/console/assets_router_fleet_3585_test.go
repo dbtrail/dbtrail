@@ -121,3 +121,68 @@ func mustRouterURLs(t *testing.T, raw string) string {
 	// A dns+ form so the list path is taken with one router.
 	return "dns+" + list
 }
+
+// #3585 QA: what the list says of a router reached at two addresses, of one
+// whose readiness is not known for a reason other than its age, and of a
+// PostgreSQL router whose counts could not be read, drawn by the real app.js
+// from views made by asking test routers.
+func TestRouterFleetPanelSaysWhyAndCountsOnce(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv(requireNodeEnv) != "" {
+			t.Fatalf("%s is set and node is not on PATH", requireNodeEnv)
+		}
+		t.Skip("node is not installed")
+	}
+	appJS, err := filepath.Abs("assets/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := map[string]RouterServerNumbers{"s1": {Copy: 4, Reasons: map[string]uint64{}, Answers: map[string]RouteAnswers{"copy": {Count: 4}}}}
+	twice := &fakeRouter{readyCode: 200, doc: routerDocID(t, "proc-a", "2026-12-10T10:00:00Z", servers)}
+	ts := twice.server(t)
+	port := ts.URL[strings.LastIndex(ts.URL, ":")+1:]
+	broken := &fakeRouter{readyCode: 500, doc: routerDocID(t, "proc-b", "2026-12-10T10:00:00Z", servers)}
+	list, _ := ParseRouterURLs("http://127.0.0.1:" + port + ",http://localhost:" + port + "," + broken.server(t).URL)
+	mysqlView := (&Server{routerURL: list}).routerView(context.Background())
+	odd := &fakeRouter{readyCode: 200, doc: `{"version":1,"listen":":5433","counting_since":"2026-12-10T10:00:00Z","servers":{"p":{"copy":5,"answers":[]}},"per_server_mode":true}`}
+	plist, _ := ParseRouterURLs(odd.server(t).URL + ",http://127.0.0.1:1")
+	pgView := (&Server{pgRouterURL: plist}).pgRouterView(context.Background())
+	views, err := json.Marshal(map[string]any{"mysql": mysqlView, "pg": pgView})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := renderHarnessJS + `
+const model = vm.runInContext("routerFleetModel", ctx);
+const views = ` + string(views) + `;
+const say = (m) => [m.summary, ...m.rows.map((r) => r.word + " · " + r.where + " · " + r.detail), m.total].join("\n");
+console.log(JSON.stringify({ mysql: say(model(views.mysql)), pg: say(model(views.pg)) }));
+`
+	path := filepath.Join(t.TempDir(), "fleet2.js")
+	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := exec.Command(node, path, appJS).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node: %v\n%s", err, raw)
+	}
+	var got struct{ MySQL, PG string }
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("%v\n%s", err, raw)
+	}
+	t.Logf("mysql:\n%s", got.MySQL)
+	t.Logf("pg:\n%s", got.PG)
+	for _, want := range []string{
+		"2 routers: 1 ready, 1 answering, readiness not known.",
+		"4 statements, 0 errors. The same router answers at localhost:" + port + ", counted once",
+		"Whether it is ready is not known: its /readyz answered HTTP 500",
+		"Together, since each one started: 8 statements, 0 errors.",
+	} {
+		if !strings.Contains(got.MySQL, want) {
+			t.Errorf("the list lacks %q:\n%s", want, got.MySQL)
+		}
+	}
+	if !strings.Contains(got.PG, "Ready · 127.0.0.1:") || !strings.Contains(got.PG, "what it finished could not be read") || strings.Contains(got.PG, "0 statements") {
+		t.Errorf("unreadable counts:\n%s", got.PG)
+	}
+}

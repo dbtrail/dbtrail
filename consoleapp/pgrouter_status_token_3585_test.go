@@ -50,6 +50,8 @@ func TestReadStatusToken(t *testing.T) {
 		{name: "empty file", file: file("t3", "\n  \n"), says: "holds no token"},
 		{name: "missing file", file: filepath.Join(dir, "nope"), says: "cannot be read"},
 		{name: "both", val: "a", file: file("t4", "b"), says: "set one"},
+		{name: "file of two lines", file: file("t5", "first-secret\nsecond-secret\n"), says: "more than one line"},
+		{name: "value of two lines", val: "first-secret\r\nsecond-secret", says: "more than one line"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv(pgStatusTokenEnv, c.val)
@@ -58,6 +60,9 @@ func TestReadStatusToken(t *testing.T) {
 			if c.says != "" {
 				if err == nil || !strings.Contains(err.Error(), c.says) || got != "" {
 					t.Fatalf("got %q, %v: want a refusal that says %q", got, err, c.says)
+				}
+				if strings.Contains(err.Error(), "secret") {
+					t.Errorf("the refusal repeats the value: %v", err)
 				}
 				return
 			}

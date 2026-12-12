@@ -862,6 +862,9 @@ var (
 type ctlRouterView struct {
 	Configured bool   `json:"configured"`
 	Error      string `json:"error"`
+	// RoutersDiffer is what the routers do not all say, when the console
+	// reads several (#3585): Status is then the first one's.
+	RoutersDiffer []string `json:"routers_differ"`
 	Status     *struct {
 		Fresh          *bool  `json:"fresh"`
 		SQLModeForced  string `json:"sql_mode_forced"`
@@ -872,6 +875,19 @@ type ctlRouterView struct {
 			SQLModeFrom string `json:"sql_mode_from"`
 		} `json:"servers"`
 	} `json:"status"`
+}
+
+// modeDiffers says the routers do not all answer server id in one mode
+// (#3585): its own mode, or a setting that decides it, differs between
+// them, and the mode read is the first router's only.
+func (v ctlRouterView) modeDiffers(id string) bool {
+	for _, d := range v.RoutersDiffer {
+		switch d {
+		case "sql_mode of " + id, "fresh", "sql_mode_forced", "per_server_mode", "fresh_by_default":
+			return true
+		}
+	}
+	return false
 }
 
 // routerApplies is the mode the router answers server s in, and why it is
@@ -959,10 +975,15 @@ func runPortMode(ctx context.Context, c *ctlClient, name, want string, wait time
 		}
 		applied, note := v.routerApplies(s)
 		forced := v.Status != nil && (v.Status.SQLModeForced != "" || v.Status.Fresh != nil && *v.Status.Fresh)
-		if applied == savedMode || applied == "" || forced || want == "" || !time.Now().Before(deadline) {
+		differs := applied != "" && v.modeDiffers(s.ID)
+		if (applied == savedMode && !differs) || applied == "" || forced || want == "" || !time.Now().Before(deadline) {
 			switch {
 			case applied == "":
 				fmt.Fprintln(out, note)
+			case differs:
+				// Several routers, not all in one mode: the first one's is
+				// all that was read, and is not said as every router's.
+				fmt.Fprintf(out, "The routers do not all answer it in the same mode: the first one answers it in %s mode. Each reads the choice every few seconds; one that stays different reads other files, or was not restarted after a change.\n", applied)
 			case applied == savedMode:
 				fmt.Fprintf(out, "The router answers it in %s mode.\n", applied)
 				if note != "" {

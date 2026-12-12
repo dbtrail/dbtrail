@@ -58,6 +58,9 @@ type pgRouterStatusDoc struct {
 	PerServerMode     bool   `json:"per_server_mode,omitempty"`
 	// CopiesUnreadable: the MySQL router's field of that name (#3585).
 	CopiesUnreadable []string `json:"copies_unreadable,omitempty"`
+	// Instance: the MySQL router's field of that name (#3585), so the web
+	// interface counts this router once at any number of addresses.
+	Instance string `json:"instance,omitempty"`
 	// CopyLanes is the copy's lane for short statements now
 	// (pgrouter_fastlane.go): how many workers are kept for them, and the
 	// long statements that run and wait. Absent when the router keeps none.
@@ -633,7 +636,7 @@ func (r *pgRouteStats) counts(listen string) pgRouterStatusDoc {
 	defer r.mu.Unlock()
 	d := pgRouterStatusDoc{Version: pgRouterStatusVersion, Listen: listen, ReadOnly: true,
 		CountingSince: r.since.UTC().Format(time.RFC3339), StatementTable: r.statements,
-		Servers: map[string]pgRouterServerNumbers{}}
+		Servers: map[string]pgRouterServerNumbers{}, Instance: console.ProcessInstance()}
 	for id, t := range r.perServer {
 		n := pgRouterServerNumbers{Copy: t.copy, Source: t.source, Refused: t.refused,
 			Reasons: maps.Clone(t.reasons), JoinChecks: maps.Clone(t.joinChecks), HeavyOlderOnCopy: maps.Clone(t.heavyOlder), ShapeUnchecked: maps.Clone(t.shapeUnchecked), ResultTooLarge: maps.Clone(t.tooLarge), CaptureStateOnCopy: maps.Clone(t.captureOnCopy), Answers: map[string]console.RouteAnswers{}, ForwardingOff: t.barred}

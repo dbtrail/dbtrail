@@ -157,6 +157,11 @@ type RouterNumbers struct {
 	// CountingSince is when the counts started (this process's start), RFC
 	// 3339 UTC.
 	CountingSince string `json:"counting_since"`
+	// Instance names this router process (ProcessInstance, #3585): random,
+	// made when it starts. A reader that reaches the same router at two
+	// addresses (a pod's IPv4 and IPv6, 127.0.0.1 and localhost) tells it
+	// is one by this, and counts it once. Absent from an older router.
+	Instance string `json:"instance,omitempty"`
 	// Pool is absent when this process runs no SQL on the copy.
 	Pool *RouterPoolNumbers `json:"pool,omitempty"`
 	// StatementTable: this router keeps the per-statement table (#2360),
@@ -285,6 +290,7 @@ type RouterServerNumbers struct {
 func (s *Server) RouterNumbers() RouterNumbers {
 	out := RouterNumbers{
 		CountingSince:  s.routing.since.UTC().Format(time.RFC3339),
+		Instance:       ProcessInstance(),
 		StatementTable: s.routing.statementsOn,
 		Servers:        map[string]RouterServerNumbers{},
 	}

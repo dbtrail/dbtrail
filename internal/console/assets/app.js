@@ -17652,10 +17652,12 @@ function routerFleetModel(view) {
     let detail;
     if (r.state === "no_answer") detail = r.error || "it gave no numbers";
     else {
-      detail = done(r);
+      // Counts that could not be read are said, never drawn as zeros.
+      detail = r.counts_unknown ? (r.error || "what it finished could not be read") : done(r);
       if (r.state === "not_ready") detail += ". Not ready" + (Array.isArray(r.reasons) && r.reasons.length ? ": " + r.reasons.join("; ") : "");
-      if (r.state === "unknown") detail += ". It does not say whether it is ready: it is older than readiness";
+      if (r.state === "unknown") detail += ". Whether it is ready is not known: " + (r.ready_unknown || "it does not say");
       if (Array.isArray(r.copies_unreadable) && r.copies_unreadable.length) detail += ". It cannot read the copy of " + r.copies_unreadable.join(", ");
+      if (Array.isArray(r.also_at) && r.also_at.length) detail += ". The same router answers at " + r.also_at.map((u) => String(u).replace(/^https?:\/\//, "").replace(/\/status$/, "")).join(", ") + ", counted once";
     }
     return { where: where, state: r.state, word: ROUTER_STATE_WORD[r.state] || String(r.state || ""), detail: detail };
   });

@@ -160,6 +160,7 @@ func TestExpandRouters(t *testing.T) {
 // fakeRouter is a router's /status and /readyz.
 type fakeRouter struct {
 	doc        string
+	readyDelay time.Duration
 	readyCode  int
 	readyBody  string
 	delay      time.Duration
@@ -183,6 +184,13 @@ func (f *fakeRouter) server(t *testing.T) *httptest.Server {
 			f.auth.Store(r.Header.Get("Authorization"))
 			w.Write([]byte(f.doc))
 		case "/readyz":
+			if f.readyDelay > 0 {
+				select {
+				case <-time.After(f.readyDelay):
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if f.readyCode == 0 {
 				http.NotFound(w, r)
 				return
@@ -342,10 +350,11 @@ func TestRouterViewSingleUnchanged(t *testing.T) {
 
 // No router answers: the page says so, and lists each with why.
 func TestRouterFleetViewNoneAnswers(t *testing.T) {
-	down := httptest.NewServer(http.NotFoundHandler())
-	u := down.URL
-	down.Close()
-	list, _ := ParseRouterURLs(u + "," + strings.Replace(u, "127.0.0.1", "localhost", 1))
+	down1, down2 := httptest.NewServer(http.NotFoundHandler()), httptest.NewServer(http.NotFoundHandler())
+	u, u2 := down1.URL, down2.URL
+	down1.Close()
+	down2.Close()
+	list, _ := ParseRouterURLs(u + "," + u2)
 	v := (&Server{routerURL: list}).routerView(context.Background())
 	if v.Status != nil || !strings.HasPrefix(v.Error, "none of the 2 routers gave its numbers (the first: it could not be reached") || len(v.Routers) != 2 || v.RoutersTotal != nil {
 		t.Errorf("%+v", v)
@@ -572,7 +581,7 @@ func TestMergeRouterDocsKnowsEveryField(t *testing.T) {
 	known := map[string][]string{
 		"RouterStatusDoc": {"Version", "Listen", "ReadOnly", "CostThreshold", "ScanRows", "CopySnapshotsReadAt", "CopiesUnreadable",
 			"Fresh", "SQLModeForced", "SQLModeForcedFrom", "FreshByDefault", "PerServerMode", "RouterNumbers"},
-		"RouterNumbers":     {"CountingSince", "Pool", "StatementTable", "Servers"},
+		"RouterNumbers":     {"CountingSince", "Instance", "Pool", "StatementTable", "Servers"},
 		"RouterPoolNumbers": {"Workers", "Running", "Waiting", "ThreadsEach", "MemoryEach", "WorkerProcessesStarted", "StatementsPerWorker", "CoresNote"},
 		"RouterServerNumbers": {"Copy", "MySQL", "Refused", "Reasons", "CannotRoute", "AccountRefused", "SessionUntracked", "CopySnapshot",
 			"DataAsOf", "DataAgeSeconds", "DataAgeMaxSeconds", "SQLMode", "SQLModeFrom", "SQLModeWarming", "DataAgeUnknown",
@@ -597,5 +606,141 @@ func TestMergeRouterDocsKnowsEveryField(t *testing.T) {
 		if !slices.Equal(have, want) {
 			t.Errorf("%s has fields %v; mergeRouterDocs has a rule for %v. Give the new field its rule (added, the worst, the first router's...) in router_fleet_merge.go, then list it here", typ.Name(), have, want)
 		}
+	}
+}
+
+// routerDocID is routerDoc from the router process named id.
+func routerDocID(t *testing.T, id, since string, servers map[string]RouterServerNumbers) string {
+	t.Helper()
+	var d RouterStatusDoc
+	if err := json.Unmarshal([]byte(routerDoc(t, since, servers)), &d); err != nil {
+		t.Fatal(err)
+	}
+	d.Instance = id
+	data, _ := json.Marshal(d)
+	return string(data)
+}
+
+// One router reached at two addresses is one router (#3585): by its IP and
+// by a name of it, or, on a dual-stack headless Service, by its IPv4 and its
+// IPv6. Its status names its process, and that is what is compared: listed
+// once, counted once, the other address named beside it. A router older
+// than the instance can only be told apart by its address.
+func TestRouterFleetSameRouterAtTwoAddresses(t *testing.T) {
+	servers := map[string]RouterServerNumbers{"s": {Copy: 4, Refused: 1, Reasons: map[string]uint64{}, Answers: map[string]RouteAnswers{"copy": {Count: 4}}}}
+	one := &fakeRouter{readyCode: 200, doc: routerDocID(t, "proc-a", "2026-12-10T10:00:00Z", servers)}
+	ts := one.server(t)
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(ts.URL, "http://"))
+	list, _ := ParseRouterURLs("http://127.0.0.1:" + port + ",http://localhost:" + port)
+	v := (&Server{routerURL: list}).routerView(context.Background())
+	if len(v.Routers) != 1 || v.Routers[0].Statements != 4 || v.Routers[0].Refused != 1 || fmt.Sprint(v.Routers[0].AlsoAt) != "[http://localhost:"+port+"/status]" {
+		t.Fatalf("one router by its IP and a name: %+v", v.Routers)
+	}
+	if v.Status.Servers["s"].Copy != 4 || v.RoutersTotal.Statements != 4 || len(v.RoutersDiffer) != 0 {
+		t.Errorf("counted more than once: copy %d, total %+v, differ %v", v.Status.Servers["s"].Copy, v.RoutersTotal, v.RoutersDiffer)
+	}
+
+	// Dual stack: the name gives the pod's IPv4 and IPv6.
+	ln, err := net.Listen("tcp", "[::]:0")
+	if err == nil {
+		dual := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/readyz" {
+				return
+			}
+			w.Write([]byte(one.doc))
+		}))
+		dual.Listener = ln
+		dual.Start()
+		defer dual.Close()
+		_, dport, _ := net.SplitHostPort(ln.Addr().String())
+		s := &Server{routerURL: "dns+http://routers:" + dport + "/status", routerResolve: fakeResolver(map[string][]string{"routers": {"127.0.0.1", "::1"}})}
+		v = s.routerView(context.Background())
+		if len(v.Routers) != 1 || v.Routers[0].Statements != 4 || len(v.Routers[0].AlsoAt) != 1 || v.Status.Servers["s"].Copy != 4 {
+			t.Errorf("one pod by its IPv4 and IPv6: %+v, status copy %d", v.Routers, v.Status.Servers["s"].Copy)
+		}
+	} else {
+		t.Logf("no IPv6 here, the dual-stack half is not run: %v", err)
+	}
+
+	// Two processes: two routers.
+	other := &fakeRouter{readyCode: 200, doc: routerDocID(t, "proc-b", "2026-12-10T10:00:00Z", servers)}
+	list, _ = ParseRouterURLs(ts.URL + "," + other.server(t).URL)
+	if v = (&Server{routerURL: list}).routerView(context.Background()); len(v.Routers) != 2 || v.RoutersTotal.Statements != 8 {
+		t.Errorf("two routers: %+v", v.Routers)
+	}
+	// A router older than the instance, at two addresses: its address is all
+	// there is, so two rows.
+	old := &fakeRouter{readyCode: 200, doc: routerDoc(t, "2026-12-10T10:00:00Z", servers)}
+	ots := old.server(t)
+	_, oport, _ := net.SplitHostPort(strings.TrimPrefix(ots.URL, "http://"))
+	list, _ = ParseRouterURLs("http://127.0.0.1:" + oport + ",http://localhost:" + oport)
+	if v = (&Server{routerURL: list}).routerView(context.Background()); len(v.Routers) != 2 {
+		t.Errorf("an older router at two addresses: %+v", v.Routers)
+	}
+	// The instance is in the router's own numbers.
+	if ProcessInstance() == "" || len(ProcessInstance()) != 24 {
+		t.Errorf("ProcessInstance() = %q", ProcessInstance())
+	}
+}
+
+// A median cannot be added up: with two or more routers that have one it is
+// dropped, in any order and with any number of them.
+func TestMergeRouterDocsMedianWithThree(t *testing.T) {
+	mk := func(m *float64) *RouterStatusDoc {
+		return &RouterStatusDoc{Version: 1, RouterNumbers: RouterNumbers{CountingSince: "2026-12-10T10:00:00Z", Servers: map[string]RouterServerNumbers{
+			"s": {Reasons: map[string]uint64{}, FreshWait: &RouterFreshWait{LimitMS: 100, Statements: 1, MedianWaitMS: m}}}}}
+	}
+	for name, c := range map[string]struct {
+		docs []*RouterStatusDoc
+		want string
+	}{
+		"three with one":       {[]*RouterStatusDoc{mk(ptrF(1)), mk(ptrF(2)), mk(ptrF(900))}, "<nil>"},
+		"two with one":         {[]*RouterStatusDoc{mk(ptrF(1)), mk(ptrF(2))}, "<nil>"},
+		"one of three has one": {[]*RouterStatusDoc{mk(nil), mk(ptrF(7)), mk(nil)}, "7"},
+		"two of three":         {[]*RouterStatusDoc{mk(nil), mk(ptrF(7)), mk(ptrF(3))}, "<nil>"},
+	} {
+		got, _ := mergeRouterDocs(c.docs)
+		m := got.Servers["s"].FreshWait.MedianWaitMS
+		s := "<nil>"
+		if m != nil {
+			s = fmt.Sprint(*m)
+		}
+		if s != c.want || got.Servers["s"].FreshWait.Statements != uint64(len(c.docs)) {
+			t.Errorf("%s: median %s, statements %d; want %s", name, s, got.Servers["s"].FreshWait.Statements, c.want)
+		}
+	}
+}
+
+// Readiness not known is said with its real reason: only a 404 is a router
+// older than readiness.
+func TestRouterFleetReadyzReasons(t *testing.T) {
+	doc := routerDoc(t, "2026-12-10T10:00:00Z", map[string]RouterServerNumbers{})
+	r404 := &fakeRouter{doc: doc}
+	r500 := &fakeRouter{doc: doc, readyCode: 500}
+	slow := &fakeRouter{doc: doc, readyCode: 200, readyDelay: 10 * time.Second}
+	list, _ := ParseRouterURLs(r404.server(t).URL + "," + r500.server(t).URL + "," + slow.server(t).URL)
+	v := (&Server{routerURL: list}).routerView(context.Background())
+	want := []string{"it has no /readyz: it is older than readiness", "its /readyz answered HTTP 500", "its /readyz gave no answer within"}
+	for i, w := range want {
+		if r := v.Routers[i]; r.State != routerStateUnknown || !strings.HasPrefix(r.ReadyUnknown, w) {
+			t.Errorf("router %d: %s %q, want unknown with %q", i, r.State, r.ReadyUnknown, w)
+		}
+	}
+}
+
+// A pg-router whose counts are not of a shape this console reads is said so,
+// never listed as one that finished nothing, and left out of the total.
+func TestPGRouterFleetCountsUnreadable(t *testing.T) {
+	odd := `{"version":1,"listen":":5433","counting_since":"2026-12-10T10:00:00Z","servers":{"p":{"copy":5,"source":1,"refused":0,"reasons":{},"answers":[]}},"per_server_mode":true}`
+	good := `{"version":1,"listen":":5433","counting_since":"2026-12-10T10:00:00Z","instance":"pg-b","servers":{"p":{"copy":1,"source":0,"refused":0,"reasons":{},"answers":{"copy":{"count":1}}}},"per_server_mode":true}`
+	a, b := &fakeRouter{readyCode: 200, doc: odd}, &fakeRouter{readyCode: 200, doc: good}
+	list, _ := ParseRouterURLs(a.server(t).URL + "," + b.server(t).URL)
+	v := (&Server{pgRouterURL: list}).pgRouterView(context.Background())
+	r := v.Routers[0]
+	if !r.CountsUnknown || !strings.Contains(r.Error, "could not be read") || r.Statements != 0 || v.RoutersTotal == nil || v.RoutersTotal.Statements != 1 {
+		t.Errorf("unreadable counts: %+v, total %+v", r, v.RoutersTotal)
+	}
+	if v.Status == nil {
+		t.Errorf("its modes were readable and are shown")
 	}
 }

@@ -1031,8 +1031,8 @@ services:
       BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE: ${PG_ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}
       # Off unless PG_ROUTER_STATUS_STATEMENTS=true in .env: a row per
       # statement shape and side in that status (values blanked), with counts.
-      # It names your tables and columns, and the status address asks for no
-      # password.
+      # It names your tables and columns: whoever holds the status token
+      # (above) reads them.
       BINTRAIL_PG_ROUTER_STATUS_STATEMENTS: ${PG_ROUTER_STATUS_STATEMENTS:-}
       # A certificate clients can verify: the two paths INSIDE this container
       # of a certificate and its key that you mount into it.

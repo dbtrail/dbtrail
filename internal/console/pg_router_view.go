@@ -102,6 +102,10 @@ type pgRouterRead struct {
 	totals        routerTotals
 	countingSince string
 	unreadable    []string
+	instance      string
+	// countsErr is why what it finished could not be read from its answer
+	// (its modes could): the routers list says so instead of a zero.
+	countsErr error
 }
 
 // pgRouterCounts is the part of the PostgreSQL router's /status the
@@ -110,11 +114,19 @@ type pgRouterRead struct {
 type pgRouterCounts struct {
 	CountingSince    string   `json:"counting_since"`
 	CopiesUnreadable []string `json:"copies_unreadable"`
-	Servers       map[string]struct {
+	Instance         string   `json:"instance"`
+	Servers          map[string]struct {
 		Refused uint64                  `json:"refused"`
 		Answers map[string]RouteAnswers `json:"answers"`
 	} `json:"servers"`
 }
+
+// pgAnswerRefused is the answers side the PostgreSQL router keeps for the
+// statements it refused (pgshim.RouteRefused). They are its Refused count
+// already, and were never run: as on the MySQL port, Statements and Errors
+// are what ran, and a refusal is one Refused, not also a statement with an
+// error.
+const pgAnswerRefused = "refused"
 
 func fetchPGRouter(ctx context.Context, client *http.Client, addr, token string) (*pgRouterRead, error) {
 	if client == nil {
@@ -168,14 +180,19 @@ func fetchPGRouter(ctx context.Context, client *http.Client, addr, token string)
 	}
 	out := &pgRouterRead{modes: &doc}
 	var counts pgRouterCounts
-	if json.Unmarshal(body, &counts) == nil {
-		out.countingSince, out.unreadable = counts.CountingSince, counts.CopiesUnreadable
-		for _, n := range counts.Servers {
-			out.totals.Refused += n.Refused
-			for _, a := range n.Answers {
-				out.totals.Statements += a.Count
-				out.totals.Errors += a.Errors
+	if err := json.Unmarshal(body, &counts); err != nil {
+		out.countsErr = errors.New("it answered, and what it finished could not be read from its answer (not the shape this DBTrail knows: the router may be of another version)")
+		return out, nil
+	}
+	out.countingSince, out.unreadable, out.instance = counts.CountingSince, counts.CopiesUnreadable, counts.Instance
+	for _, n := range counts.Servers {
+		out.totals.Refused += n.Refused
+		for side, a := range n.Answers {
+			if side == pgAnswerRefused {
+				continue
 			}
+			out.totals.Statements += a.Count
+			out.totals.Errors += a.Errors
 		}
 	}
 	return out, nil
@@ -196,10 +213,10 @@ func (s *Server) pgRouterFleetView(ctx context.Context) pgRouterViewDTO {
 	out := pgRouterViewDTO{Configured: true, URL: s.pgRouterURL}
 	targets, notAsked := expandRouters(ctx, s.routerResolve, s.pgRouterURL)
 	token := s.pgRouterToken
-	reads := readRouters(ctx, client, targets, func(ctx context.Context, client *http.Client, addr string) (*pgRouterRead, error) {
+	reads := sameRouterReads(readRouters(ctx, client, targets, func(ctx context.Context, client *http.Client, addr string) (*pgRouterRead, error) {
 		return fetchPGRouter(ctx, client, addr, token)
-	})
-	out.Routers, out.RoutersTotal = fleetEntries(reads, func(r *pgRouterRead) routerTotals { return r.totals }, func(r *pgRouterRead) string { return r.countingSince },
+	}), func(r *pgRouterRead) string { return r.instance })
+	out.Routers, out.RoutersTotal = fleetEntries(reads, func(r *pgRouterRead) (routerTotals, error) { return r.totals, r.countsErr }, func(r *pgRouterRead) string { return r.countingSince },
 		func(r *pgRouterRead) []string { return r.unreadable })
 	out.RoutersNotAsked = notAsked
 	differ := []string{}

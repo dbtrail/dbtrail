@@ -53,11 +53,17 @@ func readStatusToken(env, envFile string) (string, error) {
 		if tok == "" {
 			return "", fmt.Errorf("%s names a file that holds no token", envFile)
 		}
+		if strings.ContainsAny(tok, "\r\n") {
+			return "", fmt.Errorf("%s names a file of more than one line: a token is one line", envFile)
+		}
 		return tok, nil
 	case val != "":
 		tok := strings.TrimSpace(val)
 		if tok == "" {
 			return "", fmt.Errorf("%s holds only spaces", env)
+		}
+		if strings.ContainsAny(tok, "\r\n") {
+			return "", fmt.Errorf("%s holds more than one line: a token is one line", env)
 		}
 		return tok, nil
 	}

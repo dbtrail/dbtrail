@@ -37,13 +37,16 @@ import (
 //     only if every router says so: a router older than the switch answers
 //     every server in one mode.
 //   - A median (fresh_wait's median_wait_ms) cannot be added up: kept when
-//     one router has it, dropped when several do.
+//     one router has it, dropped when two or more do (counted per server
+//     over every document, so a third router cannot bring one back).
 //   - The per-statement table: rows of the same statement and side are one
 //     row; then most time first, cut at the limit, the statements of the
 //     rows cut counted as not counted.
 //   - copies_unreadable (servers whose copy a router cannot read): every
 //     server any router names, once, sorted.
 //   - version: the highest, so a newer router is said so.
+//   - instance (which router process): the document's with one router;
+//     none with several, which are no one process.
 //
 // The documents are not changed: every map and pointer of the result is new.
 func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
@@ -60,6 +63,8 @@ func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
 			Pool: clonePool(first.Pool), Servers: map[string]RouterServerNumbers{}},
 	}
 	differ := []string{}
+	// medians counts, per server, the routers that sent a median wait.
+	medians := map[string]int{}
 	note := func(name string, same bool) {
 		if !same && !slices.Contains(differ, name) {
 			differ = append(differ, name)
@@ -89,6 +94,9 @@ func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
 		}
 		for _, id := range slices.Sorted(maps.Keys(d.Servers)) {
 			n := d.Servers[id]
+			if n.FreshWait != nil && n.FreshWait.MedianWaitMS != nil {
+				medians[id]++
+			}
 			have, ok := out.Servers[id]
 			if !ok {
 				out.Servers[id] = cloneServerNumbers(n)
@@ -98,6 +106,12 @@ func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
 		}
 	}
 	for id, n := range out.Servers {
+		if medians[id] > 1 && n.FreshWait != nil {
+			fw := *n.FreshWait
+			fw.MedianWaitMS = nil
+			n.FreshWait = &fw
+			out.Servers[id] = n
+		}
 		if n.Statements != nil && len(docs) > 1 {
 			n.Statements = settleStatementTable(n.Statements)
 			out.Servers[id] = n
@@ -105,6 +119,8 @@ func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
 	}
 	if len(docs) > 1 {
 		slices.Sort(out.CopiesUnreadable)
+	} else {
+		out.Instance = first.Instance
 	}
 	if len(differ) == 0 {
 		differ = nil
@@ -342,9 +358,9 @@ func addFreshWait(id string, a, b *RouterFreshWait, note func(string, bool)) *Ro
 	if out.Skipped == nil {
 		out.Skipped = map[string]uint64{}
 	}
-	if a.MedianWaitMS != nil && b.MedianWaitMS != nil {
-		out.MedianWaitMS = nil
-	} else if out.MedianWaitMS == nil {
+	// The first median found is carried; mergeRouterDocs drops it once a
+	// second router has one (medians), whatever order they come in.
+	if out.MedianWaitMS == nil {
 		out.MedianWaitMS = cloneFloat(b.MedianWaitMS)
 	}
 	out.PositionRefused = cmp.Or(a.PositionRefused, b.PositionRefused)
