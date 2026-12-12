@@ -329,11 +329,14 @@ tokcheck() { # tokcheck <label> <render> <token Secret>
     if grep -q 'name: BINTRAIL_ROUTER_METRICS_ADDR$' "$f"; then
       routers=$((routers + 1))
       addr=$(grep -A1 'name: BINTRAIL_ROUTER_METRICS_ADDR$' "$f" | sed -n 's/.*value: "\(.*\)"$/\1/p')
-      case "$addr" in 127.*|localhost:*|"[::1]:"*) continue ;; esac
-      grep -A1 'name: BINTRAIL_ROUTER_STATUS_TOKEN_FILE$' "$f" | grep -qF "value: \"$tok\"" || fail "$1: the router serves /status on $addr with no token file at $tok"
-      grep -qF "- {name: router-token, mountPath: $(dirname "$tok"), readOnly: true}" "$f" || fail "$1: the router does not mount the token"
-      grep -qF "secretName: $3" "$f" || fail "$1: the token is not from the Secret $3"
-      grep -qF "- {key: router_status_token, path: $(basename "$tok")}" "$f" || fail "$1: the token's key"
+      case "$addr" in
+        127.*|localhost:*|"[::1]:"*) ;;
+        *)
+          grep -A1 'name: BINTRAIL_ROUTER_STATUS_TOKEN_FILE$' "$f" | grep -qF -- "value: \"$tok\"" || fail "$1: the router serves /status on $addr with no token file at $tok"
+          grep -qF -- "- {name: router-token, mountPath: $(dirname "$tok"), readOnly: true}" "$f" || fail "$1: the router does not mount the token"
+          grep -qF -- "secretName: $3" "$f" || fail "$1: the token is not from the Secret $3"
+          grep -qF -- "- {key: router_status_token, path: $(basename "$tok")}" "$f" || fail "$1: the token's key" ;;
+      esac
     fi
     if grep -q 'name: BINTRAIL_CONSOLE_ROUTER_URL$' "$f"; then
       consoles=$((consoles + 1))
