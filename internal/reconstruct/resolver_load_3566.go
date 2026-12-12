@@ -19,7 +19,9 @@ import (
 // change it captures of the table, so an index with none is a capture that
 // has seen no write to a published table yet (a new install). The error then
 // says so (pgNoShapesYet), and still answers errors.Is(err,
-// metadata.ErrNoSnapshots).
+// metadata.ErrNoSnapshots). Since #3610 a full-table run does not refuse
+// that case (runResolver goes on with no shapes), so this branch is only what
+// a caller that does refuse it says.
 //
 // Any other failure is a read of the index that failed, not a missing
 // snapshot: for MySQL it keeps the advice it always had; for PostgreSQL it

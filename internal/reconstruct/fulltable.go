@@ -1036,7 +1036,10 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	}
 	resolver, err := query.LatestSchemaResolverForFlavor(db, flavor)
 	if err != nil {
-		return nil, resolverLoadError(err, pgSource)
+		// A PostgreSQL index with no shape yet goes on with none (#3610).
+		if resolver, err = runResolver(err, pgSource, dbName); err != nil {
+			return nil, err
+		}
 	}
 
 	engine := query.New(db)
