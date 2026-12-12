@@ -513,15 +513,22 @@ A healthy index lists its servers, a recent stream position, and its partitions.
 ### Connecting to an external index MySQL (bring your own)
 
 To run your own index instead of the bundled 8.4, set `INDEX_DSN` in `.env` to a MySQL 8.0, 8.4 or 9.7 you operate and
-remove the bundled index from the compose file: delete the `index-init` and
-`index-mysql` services, the `bintrail-index-data` / `bintrail-index-secret`
-volumes, the `bintrail-index-secret` mount, the `bintrail-index-data`
+remove the bundled index from the compose file: delete the `index-mysql`
+service, the `bintrail-index-data` volume, the `bintrail-index-secret` mount, the `bintrail-index-data`
 read-only mount (`/var/lib/bintrail-index-ro`, used only by `doctor`'s
 disk-capacity check against the *bundled* index — see above; harmless to
 leave but pointless once you delete the volume it points at), and the
 `depends_on: index-mysql` on the `bintrail` service (the opt-in `flashback`
 and `iceberg-export` services carry the same mount and dependency, so do the
-same there if you use those profiles). DBTrail installs only its schema on your server;
+same there if you use those profiles).
+
+**Keep `index-init`**, with its two volumes `bintrail-index-secret` and
+`bintrail-router-token`: the `router` and `pg-router` services wait for it
+(`depends_on`), and Docker Compose refuses a file where a service waits for one
+that is not there. It is also what makes the token the routers' `/status` asks
+for. With your own index it still writes a random password into
+`bintrail-index-secret` on its first run, which nothing reads once the mounts
+above are gone. DBTrail installs only its schema on your server;
 its sizing, backups, and upgrades are yours — see
 [Capacity Planning](./capacity.md), [deployment.md](./deployment.md), and
 [SUPPORT.md](./SUPPORT.md). (The BYO contract floor stays MySQL **8.0+** —
