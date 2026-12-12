@@ -64,6 +64,10 @@ func runMainStreamWithWriteDeadlineRetry(ctx context.Context, cfg streamrun.Conf
 	var policy crashLoopPolicy
 	var clock streamClock
 	cfg.Hooks = withMainSourceLine(withStreamClock(cfg.Hooks, &clock), mainSourceStatus)
+	if mainSourceStatus != nil {
+		// Every return is a run that is over; a restart goes through failed().
+		defer mainSourceStatus.runEnded()
+	}
 	for {
 		clock.reset()
 		err := mainStreamFn(ctx, cfg)

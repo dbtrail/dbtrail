@@ -309,3 +309,80 @@ func TestMainSourceLineWhenTheLoopGivesUp_3549(t *testing.T) {
 		t.Fatalf("line after the loop gave up: %+v", l)
 	}
 }
+
+// A main stream that returns without a restart is over: while watch waits to
+// take the capture lock back (another process captures, for hours maybe), its
+// line must not keep saying the source has been unreachable for hours. A
+// failed run's error, when there is one, stays.
+func TestMainSourceLineWhenTheRunEnds_3549(t *testing.T) {
+	shrinkMonitorBackoff(t)
+	for _, c := range []struct {
+		name string
+		end  func(cancel context.CancelFunc) error
+	}{
+		{"the capture lock was lost (context cancelled)", func(cancel context.CancelFunc) error { cancel(); return context.Canceled }},
+		{"another process took the capture", func(context.CancelFunc) error { return streamrun.ErrCaptureOwnerChanged }},
+		{"the stream ended cleanly", func(context.CancelFunc) error { return nil }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			main := &mainSourceLine{}
+			setMainSourceStatus(t, main)
+			prev := mainStreamFn
+			t.Cleanup(func() { mainStreamFn = prev })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var during captureLineState
+			mainStreamFn = func(ctx context.Context, cfg streamrun.Config) error {
+				cfg.Hooks.OnMetricsSource(mainID)
+				cfg.Hooks.OnSourceLost(time.Now().Add(-3*time.Hour), lostRefused)
+				during = main.line(time.Now())
+				return c.end(cancel)
+			}
+			_ = runMainStreamWithWriteDeadlineRetry(ctx, streamrun.Config{})
+			if during.state != "failed" {
+				t.Fatalf("during the run: %+v", during)
+			}
+			if got := main.line(time.Now()); got.state != "" || got.reason != "" {
+				t.Fatalf("after the run ended: %+v, want nothing said about an outage of a stream that no longer runs", got)
+			}
+		})
+	}
+	t.Run("a given-up run keeps its error", func(t *testing.T) {
+		main := &mainSourceLine{}
+		setMainSourceStatus(t, main)
+		monitorGiveUpAfter = 0
+		prev := mainStreamFn
+		t.Cleanup(func() { mainStreamFn = prev })
+		mainStreamFn = func(ctx context.Context, cfg streamrun.Config) error {
+			cfg.Hooks.OnMetricsSource(mainID)
+			cfg.Hooks.OnSourceLost(time.Now().Add(-time.Minute), lostRefused)
+			return fmt.Errorf("flush: %w", indexer.ErrWriteDeadline)
+		}
+		_ = runMainStreamWithWriteDeadlineRetry(context.Background(), streamrun.Config{})
+		if got := main.line(time.Now()); got.state != "failed" || got.retrying || strings.Contains(got.reason, "no data from the source") {
+			t.Fatalf("after giving up: %+v", got)
+		}
+	})
+}
+
+// A main stream whose server identity could not be resolved writes its
+// series under "default" (observe.ForSource); its line is found under that
+// name too.
+func TestCaptureStatusLogger_mainSourceWithoutIdentity_3549(t *testing.T) {
+	main := &mainSourceLine{}
+	withMainSourceLine(nil, main).OnMetricsSource("default")
+	main.sourceLost(time.Now().Add(-2*time.Minute), lostRefused)
+	m := &monitorSupervisor{jobs: map[string]*monitorJob{}}
+	state, ids := captureLineWithMain(m.captureLine, m.captureLineIDs, main)
+	var out statusLines
+	c := &captureStatusLogger{
+		nameOf: func(id string) string { return id }, every: time.Minute, last: map[string]captureCounts{},
+		now: func() time.Time { return time.Unix(1060, 0) }, state: state, ids: ids, log: out.log,
+		gather: captureRegistry(t, map[string]float64{"default": 5}, nil, map[string]float64{"default": 1}, map[string]float64{"default": 1000}),
+	}
+	c.write()
+	lines := out.take()
+	if got := lineFor(lines, "default"); !strings.Contains(got, "level=WARN") || !strings.Contains(got, "state=failed") {
+		t.Fatalf("the unidentified main source's line: %q", got)
+	}
+}

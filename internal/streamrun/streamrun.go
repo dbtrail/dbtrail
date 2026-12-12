@@ -2447,7 +2447,8 @@ type Hooks struct {
 	// OnMetricsSource fires once per pass with the source label this run's
 	// bintrail_stream_* metrics carry: the id a status line keys its words
 	// on. A stream that sets no Config.MetricsSource (watch's main source)
-	// learns it only here, since it is the server identity One resolves.
+	// learns it only here, since it is the server identity One resolves;
+	// "default" when that could not be resolved, as on the series.
 	OnMetricsSource func(label string)
 }
 
@@ -2853,7 +2854,9 @@ func oneRun(ctx context.Context, cfg Config) error {
 	}
 	metrics := observe.ForSource(metricsSource)
 	if cfg.Hooks != nil && cfg.Hooks.OnMetricsSource != nil {
-		cfg.Hooks.OnMetricsSource(metricsSource)
+		// The label the series carry, "default" included when the server
+		// identity could not be resolved: a status line keys on it.
+		cfg.Hooks.OnMetricsSource(observe.SourceLabel(metricsSource))
 	}
 
 	// ── 4. Schema snapshot + resolver ─────────────────────────────────────────

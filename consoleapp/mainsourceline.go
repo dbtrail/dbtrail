@@ -72,6 +72,17 @@ func (l *mainSourceLine) sourceLost(since time.Time, reason string) {
 	l.mu.Unlock()
 }
 
+// runEnded: the main stream returned without a restart (the daemon stops,
+// or it lost the capture lock and waits to take it back, for as long as
+// another process captures). Its outage was the running stream's: the line
+// must not go on saying "no data from the source … (retrying)" while
+// nothing runs. A failed run's error stays, as it does through a restart.
+func (l *mainSourceLine) runEnded() {
+	l.mu.Lock()
+	l.lostSince, l.lostReason = time.Time{}, ""
+	l.mu.Unlock()
+}
+
 // failed records a run that ended with err (already scrubbed). The run that
 // was cut off from its source is over, so its outage is too.
 func (l *mainSourceLine) failed(err string, retrying bool) {

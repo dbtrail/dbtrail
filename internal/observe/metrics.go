@@ -395,13 +395,20 @@ type StreamMetrics struct {
 	IndexCommitLatency prometheus.Observer
 }
 
-// ForSource returns the stream metrics curried to the given source label.
-// An empty source falls back to "default" so a standalone stream without a
-// resolved identity still produces well-formed series.
-func ForSource(source string) *StreamMetrics {
+// SourceLabel is the label ForSource puts on a source's series: source, or
+// "default" when it is empty, so a standalone stream without a resolved
+// identity still produces well-formed series.
+func SourceLabel(source string) string {
 	if source == "" {
-		source = "default"
+		return "default"
 	}
+	return source
+}
+
+// ForSource returns the stream metrics curried to the given source label
+// (SourceLabel).
+func ForSource(source string) *StreamMetrics {
+	source = SourceLabel(source)
 	return &StreamMetrics{
 		EventsReceived:     streamEventsReceived.WithLabelValues(source),
 		EventsIndexed:      streamEventsIndexed.WithLabelValues(source),
