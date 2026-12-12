@@ -150,6 +150,7 @@ func addPGRouterFlags(cmd *cobra.Command) {
 	f.Float64("cost-threshold", pgshim.DefaultCostThreshold, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy only when it is expensive on the source: when the Total Cost at the top of its plan (EXPLAIN on the source, before it runs) is at least this, or a sequential scan in the plan is estimated at --scan-rows rows or more; otherwise the source answers it, by its indexes (a read by a primary key costs about 1 to 12). 0 turns this rule off. Env BINTRAIL_PG_ROUTER_COST_THRESHOLD.")
 	f.Int64("scan-rows", pgshim.DefaultScanRows, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy when a sequential scan in its plan on the source (any Seq Scan node, at any depth) is estimated at this many rows or more, whatever its cost. 0 turns this rule off. Env BINTRAIL_PG_ROUTER_SCAN_ROWS.")
 	f.String("max-wait", "", "How long a statement waits for its turn when every worker is busy, e.g. 30s or 2m; past it the client gets an error (53000) to run it again, and the statement is not sent to the source. Empty or 0: no limit of its own, and the five minutes one statement may take, its wait included, is what ends it. Env BINTRAIL_PG_ROUTER_MAX_WAIT.")
+	f.String("drain-timeout", defaultDrainTimeout.String(), "When the router is stopped (SIGTERM), how long the statements still running have to finish, e.g. 30s or 2m. It first reports itself not ready (/readyz), takes no new connections and tells the idle ones the server is shutting down (57P01); past this time each statement still running is stopped and its client gets 57P01 (admin_shutdown). 0: stop them at once, still with 57P01. A second SIGTERM stops them at once too. Whatever stops the router (docker compose's stop_grace_period, Kubernetes' terminationGracePeriodSeconds, systemd's TimeoutStopSec) must wait a few seconds longer than this. Env BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT.")
 	f.Int("sql-port-max-rows", defaultPGRouterMaxRows, "Most rows one statement returns; a result with more is refused, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
 }
 
@@ -190,6 +191,9 @@ type pgRouterSettings struct {
 	// TLS is the operator's certificate (--tls-cert, --tls-key), nil when
 	// none is set: the port then serves one made up at start.
 	TLS *shim.PortTLS
+	// DrainTimeout is how long running statements have to finish when the
+	// router is stopped (port_drain.go, #3585).
+	DrainTimeout time.Duration
 }
 
 // pgRouterSettingsFrom resolves the flags with the environment, a flag
@@ -266,6 +270,13 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 		return st, err
 	}
 	if st.MemoryWait, err = pgMemoryWaitFrom(os.Getenv(pgMemoryWaitEnv)); err != nil {
+		return st, err
+	}
+	drainName := "--drain-timeout"
+	if !f.Changed("drain-timeout") && os.Getenv("BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT") != "" {
+		drainName = "BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT"
+	}
+	if st.DrainTimeout, err = parseDrainTimeout(drainName, str("drain-timeout", "BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT")); err != nil {
 		return st, err
 	}
 	if st.SQLPortMaxRows, err = num("sql-port-max-rows", "BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS", 1, 1<<31-1, "the most rows one statement returns"); err != nil {
@@ -482,6 +493,10 @@ func pgRouterStartupLines(st pgRouterSettings, memory, memoryFrom string, memory
 	if memoryErr != nil {
 		fmt.Fprintf(&b, "PostgreSQL router: the SQL memory saved in the web interface could NOT be read, so the default is used: %v\n", memoryErr)
 	}
+	b.WriteString(drainLine("PostgreSQL router", st.DrainTimeout, "57P01 (admin_shutdown)"))
+	if st.StatusAddr != "" {
+		fmt.Fprintf(&b, "PostgreSQL router: http://%s%s answers 200 while the port is open and can serve every PostgreSQL server's copy, and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", st.StatusAddr, readyzPath)
+	}
 	return b.String()
 }
 
@@ -563,7 +578,13 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	if runner != nil {
 		defer runner.Close()
 	}
-	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	// The first SIGINT or SIGTERM drains the port, a second one cuts the
+	// drain short (port_drain.go, #3585).
+	drain := newPortDrain(st.DrainTimeout)
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	ctx, stop := drainOnSignals(cmd.Context(), drain, sigs, "PostgreSQL router")
 	defer stop()
 	// Read once before the port opens, so the first client finds the
 	// servers and the password that are in the files now.
@@ -623,13 +644,19 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	routes.lanes = lanes
 	// One line a minute per server in this service's log (pgrouter_statuslog.go).
 	startPGPortStatusLog(ctx, func() map[string]pgRouterServerNumbers { return routes.doc(st.Listen).Servers }, srv.ServerName)
+	port := &pgRouterPort{srv: srv, addr: st.Listen, maxConns: st.MaxConns, poll: console.DefaultFollowInterval, out: os.Stderr, tls: served.Config,
+		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes, drain: drain}
 	if st.StatusAddr != "" {
+		last := &routerCopySnapshots{}
+		ready := &portReadiness{drain: drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last, name: srv.ServerName}
+		// Kept up until the drain is over: /readyz says not ready through it.
 		defer startPGRouterStatus(st.StatusAddr, map[string]http.Handler{
 			"GET " + routerStatusPath: pgRouterStatusHandler(routes, st.Listen),
+			"GET " + readyzPath:       ready.handler(),
 		}, os.Stderr)()
+		// This port's servers are the PostgreSQL ones.
+		go followCopyStates(ctx, srv.CopyStates, srv.SourceIsPostgres, routerCopySnapshotEvery, last, nil)
 	}
-	port := &pgRouterPort{srv: srv, addr: st.Listen, maxConns: st.MaxConns, poll: console.DefaultFollowInterval, out: os.Stderr, tls: served.Config,
-		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes}
 	if st.ConsoleURL != "" {
 		port.admin = newPGAdminLogin(srv, st.ConsoleURL, nil)
 		// The operator's certificate, which a client can check: the admin
@@ -719,6 +746,11 @@ type pgRouterPort struct {
 	// admin is the web console's login on the port (pgadmin_login.go); nil
 	// takes none.
 	admin *pgAdminLogin
+	// drain is the router's stop (port_drain.go, #3585): once it began, a
+	// statement running when the port closes has its timeout to finish,
+	// and a second signal ends that wait. nil, or a close that is not a
+	// stop (a password withdrawn), keeps pgshim's own grace.
+	drain *portDrain
 
 	mu    sync.Mutex
 	bound string
@@ -827,7 +859,7 @@ func (p *pgRouterPort) serve(ctx context.Context) error {
 		p.bound, p.stop, p.passwords = ln.Addr().String(), cancel, passwords
 		p.mu.Unlock()
 		slog.Info("PostgreSQL router: the port is open", "listen", ln.Addr().String())
-		err = servePGPortAdmin(child, p.srv, ln, p.maxConns, budget, p.tls, sources, p.routes, p.cost, p.lanes, orders, p.admin)
+		err = servePGPortDrain(child, p.srv, ln, p.maxConns, budget, p.tls, sources, p.routes, p.cost, p.lanes, orders, p.admin, p.drain)
 		cancel()
 		p.mu.Lock()
 		p.bound, p.stop, p.passwords = "", nil, nil
@@ -1072,6 +1104,24 @@ func servePGPortRouted(ctx context.Context, srv *console.Server, ln net.Listener
 // servePGPortAdmin is servePGPortRouted with the web console's login
 // (pgadmin_login.go), nil taking none.
 func servePGPortAdmin(ctx context.Context, srv *console.Server, ln net.Listener, maxConns int, budget *pgshim.ResultBudget, tlsConfig *tls.Config, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy, lanes *pgCopyLanes, orders *pgWrittenOrders, admin *pgAdminLogin) error {
+	return servePGPortDrain(ctx, srv, ln, maxConns, budget, tlsConfig, sources, routes, cost, lanes, orders, admin, nil)
+}
+
+// pgDrainGrace is pgshim.Config.DrainGrace for the router's stop: the
+// router's --drain-timeout once the stop began; until then (a password
+// withdrawn closes the port too) pgshim's own.
+func pgDrainGrace(d *portDrain) func() (time.Duration, bool) {
+	return func() (time.Duration, bool) {
+		if d.draining() {
+			return d.timeout, true
+		}
+		return 0, false
+	}
+}
+
+// servePGPortDrain is servePGPortAdmin with the router's stop
+// (port_drain.go), nil for none.
+func servePGPortDrain(ctx context.Context, srv *console.Server, ln net.Listener, maxConns int, budget *pgshim.ResultBudget, tlsConfig *tls.Config, sources *pgSourceSlots, routes *pgRouteStats, cost *pgshim.CostPolicy, lanes *pgCopyLanes, orders *pgWrittenOrders, admin *pgAdminLogin, drain *portDrain) error {
 	logger := slog.Default()
 	// Accept returns when the listener is closed; the connections end with
 	// ctx (pgshim closes each one's socket), and Serve waits for them.
@@ -1083,8 +1133,12 @@ func servePGPortAdmin(ctx context.Context, srv *console.Server, ln net.Listener,
 	// travel is refused on this wire, so nothing waits on it; the engine
 	// asks for it all the same.
 	gate := shim.NewGate(defaultFlashbackMaxFullTable)
-	return pgshim.Serve(ctx, ln, pgshim.Config{Login: pgPortLogin(srv, pgRouterQueryTimeout, gate, logger, sources, routes, cost, lanes, orders), Admin: admin.pgshimAdmin(),
-		Logger: logger, MaxConns: maxConns, ResultBudget: budget, TLS: tlsConfig})
+	cfg := pgshim.Config{Login: pgPortLogin(srv, pgRouterQueryTimeout, gate, logger, sources, routes, cost, lanes, orders), Admin: admin.pgshimAdmin(),
+		Logger: logger, MaxConns: maxConns, ResultBudget: budget, TLS: tlsConfig}
+	if drain != nil {
+		cfg.DrainGrace, cfg.DrainNow = pgDrainGrace(drain), drain.now
+	}
+	return pgshim.Serve(ctx, ln, cfg)
 }
 
 // pgLoginOtherServer is the refusal of a connection opened with the

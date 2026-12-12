@@ -38,7 +38,43 @@ type Session struct {
 	next  uint32
 	// longBytes is the long data held across the connection's statements.
 	longBytes int
+	// drainer, when set, is told when a command starts and ends, so the
+	// host can let a statement finish before it closes the connection
+	// (SetDrainer). nil: commands are served as they come.
+	drainer Drainer
 }
+
+// Drainer lets a host stop a session the way a MySQL server that shuts down
+// does (#3585): a connection waiting for its next command is closed, a
+// command already being answered may finish, and one that does not finish in
+// time is stopped and answered with ER_SERVER_SHUTDOWN (1053).
+type Drainer interface {
+	// Enter is called once a command has been read, before it is handled.
+	// False: the port is shutting down; the command is answered with
+	// ER_SERVER_SHUTDOWN and the connection ends.
+	Enter() bool
+	// Leave is called once the command's answer is written. False: the
+	// port is shutting down, and the connection ends now.
+	Leave() bool
+	// Cut reports whether the shutdown stopped the command being answered:
+	// an error it answered with is then replaced by ER_SERVER_SHUTDOWN, so
+	// the client reads why, not the stop's own error.
+	Cut() bool
+}
+
+// ErrServerShutdown is what HandleCommand returns when its Drainer ended
+// the connection.
+var ErrServerShutdown = errors.New("the port is shutting down")
+
+// ServerShutdownError is the answer to a command the port's shutdown
+// stopped or did not take: MySQL's own for a server that shuts down.
+func ServerShutdownError() error {
+	return mysql.NewError(mysql.ER_SERVER_SHUTDOWN, "Server shutdown in progress")
+}
+
+// SetDrainer sets what is told when each command starts and ends (Drainer).
+// Before the first HandleCommand.
+func (s *Session) SetDrainer(d Drainer) { s.drainer = d }
 
 // sessionStmt is one prepared statement of the connection.
 type sessionStmt struct {
@@ -103,6 +139,13 @@ func (s *Session) HandleCommand() error {
 		c.Conn = nil
 		return err
 	}
+	if s.drainer != nil && !s.drainer.Enter() {
+		// Read as the port began to shut down: not taken, and said so.
+		_ = c.WriteValue(ServerShutdownError())
+		c.Close()
+		c.Conn = nil
+		return ErrServerShutdown
+	}
 	if len(data) == 0 {
 		err = c.WriteValue(mysql.ErrMalformPacket)
 	} else if data[0] == mysql.COM_QUIT {
@@ -125,6 +168,11 @@ func (s *Session) HandleCommand() error {
 			c.Conn = nil
 			return fmt.Errorf("%w (%s): %w", ErrChangeUserRefused, ca.why, ca.err)
 		}
+		if _, failed := v.(error); failed && s.drainer != nil && s.drainer.Cut() {
+			// Stopped by the port's shutdown: the client reads that, not
+			// the cancellation the stop showed up as.
+			v = ServerShutdownError()
+		}
 		// The session's status flags as they are now that the command ran
 		// (#2110): on this answer, and on the connection for the EOF and OK
 		// packets the library writes from it.
@@ -142,8 +190,17 @@ func (s *Session) HandleCommand() error {
 	if err != nil {
 		c.Close()
 		c.Conn = nil
+		return err
 	}
-	return err
+	if s.drainer != nil && !s.drainer.Leave() {
+		// Answered; the port is shutting down, so no next command.
+		if c.Conn != nil {
+			c.Close()
+			c.Conn = nil
+		}
+		return ErrServerShutdown
+	}
+	return nil
 }
 
 // dispatch answers one command: nil is OK, an error is sent as an error

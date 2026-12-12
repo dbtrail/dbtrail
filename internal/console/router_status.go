@@ -101,7 +101,19 @@ func (q *SQLOnCopy) snapshotTimeWhy(ctx context.Context) (time.Time, error) {
 // opens nothing: a server is resolved as a connection to it would resolve
 // it.
 func (s *Server) CopySnapshots(ctx context.Context) map[string]time.Time {
+	at, _ := s.CopyStates(ctx)
+	return at
+}
+
+// CopyStates is CopySnapshots with the servers whose copy is there and
+// could not be read, by server id, each with why (#3585: a router that
+// cannot read a server's copy would send that server's heavy reports to its
+// source). A server that cannot be resolved, or has no SQL on the copy, is in
+// neither: that is not this copy failing, and every router would fail it the
+// same way. A server with no snapshot yet is in neither either.
+func (s *Server) CopyStates(ctx context.Context) (at map[string]time.Time, unreadable map[string]error) {
 	out := map[string]time.Time{}
+	unreadable = map[string]error{}
 	for _, e := range s.cm.reg.List() {
 		// A server left out for a fault reads, to whoever watches the
 		// result, like one that never had a copy: the log tells them apart.
@@ -115,16 +127,19 @@ func (s *Server) CopySnapshots(ctx context.Context) map[string]time.Time {
 			slog.Debug("copy snapshots: a server has no SQL on the copy", "server", e.ID, "reason", why)
 			continue
 		}
-		at, err := q.snapshotTimeWhy(ctx)
+		when, err := q.snapshotTimeWhy(ctx)
 		if err != nil {
 			slog.Debug("copy snapshots: a server's copy could not be read, so its snapshot time is not known", "server", e.ID, "error", err)
+			if ctx.Err() == nil {
+				unreadable[e.ID] = err
+			}
 			continue
 		}
-		if !at.IsZero() {
-			out[e.ID] = at
+		if !when.IsZero() {
+			out[e.ID] = when
 		}
 	}
-	return out
+	return out, unreadable
 }
 
 // RouterNumbers is what a router tells whoever asks over HTTP (#2318): who

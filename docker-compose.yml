@@ -687,6 +687,10 @@ services:
   # can turn it on and nothing listens.
   router:
     image: ghcr.io/dbtrail/bintrail-console:${BINTRAIL_TAG:-latest}
+    # A stop lets the statements still running finish, up to --drain-timeout
+    # (30s unless set), then answers them with the protocol's shutdown error:
+    # Docker must wait longer than that before it kills the router.
+    stop_grace_period: 40s
     extra_hosts:
       - "host.docker.internal:${HOST_GATEWAY:-host-gateway}"
     command: ["router"]
@@ -893,6 +897,10 @@ services:
   # can turn it on and nothing listens.
   pg-router:
     image: ghcr.io/dbtrail/bintrail-console:${BINTRAIL_TAG:-latest}
+    # A stop lets the statements still running finish, up to --drain-timeout
+    # (30s unless set), then answers them with the protocol's shutdown error:
+    # Docker must wait longer than that before it kills the router.
+    stop_grace_period: 40s
     extra_hosts:
       - "host.docker.internal:${HOST_GATEWAY:-host-gateway}"
     command: ["pg-router"]

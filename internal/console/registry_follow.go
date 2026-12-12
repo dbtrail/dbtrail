@@ -142,10 +142,15 @@ func (s *Server) FollowFiles(ctx context.Context, interval time.Duration) {
 // read before stays in force, except the port's password and the monitor
 // login: see refreshFlashbackPassword.
 func (s *Server) RefreshFollowedFiles() {
-	s.refreshFlashbackPassword()
+	portErr := s.refreshFlashbackPassword()
 	changes, err := s.cm.reg.Reload()
 	s.noteFollow("registry", "console: the server registry could not be read again; the servers read before stay in force, except their application logins on the MySQL port, which are refused until it can be read", err)
 	s.setLoginsUnreadable(err != nil)
+	if err == nil && portErr == nil {
+		s.followMu.Lock()
+		s.followReadAt = time.Now()
+		s.followMu.Unlock()
+	}
 	for _, c := range changes {
 		s.applyRegistryChange(c)
 	}
@@ -202,13 +207,13 @@ func (s *Server) applyRegistryChange(c RegistryChange) {
 // cannot be read or parsed also leaves no password from it: a credential
 // this process cannot read is not one it goes on accepting, and the token,
 // when there is one, still opens the port.
-func (s *Server) refreshFlashbackPassword() {
+func (s *Server) refreshFlashbackPassword() error {
 	fb := &s.flashback
 	fb.mu.Lock()
 	path, startup := fb.path, fb.startup
 	fb.mu.Unlock()
 	if path == "" || startup {
-		return
+		return nil
 	}
 	f, err := LoadFlashbackFile(path)
 	s.noteFollow("port", "console: the MySQL port's saved setting could not be read; the password created in the web interface and the monitor login are not accepted until it can", err)
@@ -243,7 +248,7 @@ func (s *Server) refreshFlashbackPassword() {
 	// the passwords under it.
 	s.noteMonitorLoginChange(oldMonitorUser, oldMonitorPassword, monitorUser, monitorPassword)
 	if onWithdrawn == nil {
-		return
+		return err
 	}
 	switch {
 	case withdrawn:
@@ -253,6 +258,18 @@ func (s *Server) refreshFlashbackPassword() {
 		slog.Info("console: Engine Routing was turned on or off in the web interface; connections open on this port are closed and come back under the new setting", "routing", routing)
 		onWithdrawn()
 	}
+	return err
+}
+
+// FollowedFilesReadAt is when the followed files (FollowFiles) were last
+// read in full without an error: the server registry and the port's saved
+// setting. Zero until the first such reading. A router reports itself not
+// ready when this is old (#3585): it serves logins and settings that may
+// no longer be the ones in force.
+func (s *Server) FollowedFilesReadAt() time.Time {
+	s.followMu.Lock()
+	defer s.followMu.Unlock()
+	return s.followReadAt
 }
 
 // FlashbackSwitchOn reports whether the saved setting this process follows
