@@ -180,7 +180,7 @@ func TestCompose_pgRouterStatusToken(t *testing.T) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	const path = "/run/router-token/router_status_token"
+	const path = "${PG_ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}"
 	pg, console := doc.Services["pg-router"], doc.Services["bintrail"]
 	if addr := fmt.Sprint(pg.Environment["BINTRAIL_PG_ROUTER_STATUS_ADDR"]); statusAddrLocal(strings.TrimSuffix(strings.TrimPrefix(addr, "${PG_ROUTER_STATUS_ADDR-"), "}")) {
 		t.Fatalf("the compose status address is local (%s): this test no longer guards anything", addr)

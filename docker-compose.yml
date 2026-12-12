@@ -472,8 +472,9 @@ services:
       # answered in. PG_ROUTER_URL= (empty) in .env: the page says it cannot
       # be shown.
       BINTRAIL_CONSOLE_PG_ROUTER_URL: ${PG_ROUTER_URL-http://pg-router:9092}
-      # The token that status asks for, made by index-init (#3585).
-      BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE: /run/router-token/router_status_token
+      # The token that status asks for, made by index-init (#3585); the same
+      # PG_ROUTER_STATUS_TOKEN_FILE as the pg-router's, if you keep it elsewhere.
+      BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE: ${PG_ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}
       # Memory each SQL statement on the copy may use (#2210). Empty = the
       # value saved in the web interface (Settings, MySQL clients), else 2GB;
       # set here, it wins and that panel only shows it.
@@ -1027,7 +1028,7 @@ services:
       # web interface sends; /metrics asks for none. PG_ROUTER_STATUS_ADDR=
       # (empty) turns it off.
       BINTRAIL_PG_ROUTER_STATUS_ADDR: ${PG_ROUTER_STATUS_ADDR-:9092}
-      BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE: /run/router-token/router_status_token
+      BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE: ${PG_ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}
       # Off unless PG_ROUTER_STATUS_STATEMENTS=true in .env: a row per
       # statement shape and side in that status (values blanked), with counts.
       # It names your tables and columns, and the status address asks for no
