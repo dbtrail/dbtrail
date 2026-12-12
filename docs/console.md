@@ -2523,6 +2523,48 @@ server's statements instead of serving without it.
   password, is warned about at startup and said on that panel in place of
   the numbers; it never stops this process from starting. Compose default `http://router:9091`
   (`ROUTER_URL`); the packages set `http://127.0.0.1:9091`. `GET /api/router` (`settings:read`) is what the page reads.
+
+  **Several routers.** When more than one router serves the port, give all of
+  them, separated by commas (`http://10.0.0.5:9091,http://10.0.0.6:9091`), or
+  one address that starts with `dns+` (`dns+http://dbtrail-port-routers:9091`).
+  A `dns+` name is looked up at every read and every address it resolves to is
+  asked: a Kubernetes headless Service resolves to one address per pod, so pods
+  that come and go are followed with no restart. `dns+` works over `http://`
+  only, since each router is then asked by its IP, which a certificate does not
+  name. All routers are asked at once, in the same two seconds. The page adds
+  up the numbers of those that answered and lists every router with its state:
+  **Ready**, **Not ready** (with the reasons its `/readyz` gives),
+  **Answering** (it gave its numbers and is too old to say whether it is
+  ready) or **No answer** (with why: not reachable, no answer within two
+  seconds, a token refused, or an answer that is not a router's). A router
+  that does not answer never breaks the page, and is never counted as a
+  router with zero statements. The same router given twice is asked once.
+  At most 64 routers are asked. Counts and times of work add up; the worst
+  lag and the oldest snapshot are shown, never a smaller one; settings are
+  the first router's, and a setting or a server's mode that another router
+  says otherwise is named on the page. With one address and no `dns+`,
+  nothing changes: the page shows that router as before.
+- `BINTRAIL_CONSOLE_PG_ROUTER_URL` (`watch` only): same as `--pg-router-url`:
+  where the PostgreSQL router serves its status (its `--status-addr`), for the
+  mode each PostgreSQL server is answered in. It takes a list or a `dns+`
+  address like `BINTRAIL_CONSOLE_ROUTER_URL`; the page then lists each
+  PostgreSQL router, its state and what it finished.
+- `BINTRAIL_CONSOLE_PG_ROUTER_TOKEN` or `BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE`
+  (`watch` only): the token sent to the PostgreSQL router's `/status`, the same
+  as its `BINTRAIL_PG_ROUTER_STATUS_TOKEN`. Needed when the router's status
+  address is not one of its own machine. The compose stack sets the file.
+- `BINTRAIL_PG_ROUTER_STATUS_TOKEN` or `BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE`
+  (`pg-router` only): the token its `/status` asks for, as
+  `Authorization: Bearer <token>`. Without one, `/status` is served on an
+  address of the router's own machine only (`127.0.0.1`, `::1`, `localhost`):
+  on any other address it answers 403 and the router says why at start. With
+  one, any address. `/metrics` and `/readyz` ask for none. Read from the
+  environment or a file, never from a flag, which other users can read in the
+  process list. A file that cannot be read, or holds nothing, makes `/status`
+  refuse every request. The compose stack makes a random one on first start
+  (`index-init`, in its own volume `bintrail-router-token`) and gives it to
+  both sides; the packages and the Helm chart serve the status on
+  `127.0.0.1:9092` and need none.
 - `BINTRAIL_CONSOLE_FLASHBACK_LISTEN` (`watch` only): same as `--flashback-listen`.
   It no longer opens a port: the MySQL port is served by the router. If it is
   still set, it does one thing, once: a port with no saved setting yet is
@@ -3103,7 +3145,7 @@ All endpoints return JSON except `GET /api/views.sql`, which serves a SQL file. 
 | `PUT /api/flashback` | `settings:write`. `{enabled, listen, routing}`, where `enabled` or `routing` must be given. `routing` (true or false) saves Engine Routing as on or off, alone or with `enabled`; it is kept while the port is off, the port itself is not touched, and no password is created. Every change starts from what the settings file holds at that moment, and a file that cannot be read is not changed (409). `enabled`: save the port as on, with `listen` as its address (omitted = the address saved last, else one with the web interface's own reach on port 3309), or as off. Nothing is bound by this process: the router opens and closes the port when it reads the change. Answers the same document as the GET plus, in the response that creates it, `password`: the port's own password, never returned again. `400` for an address that cannot be read; `409` on `serve`, or when the saved settings file cannot be read or was written by a newer version; `403` from a session with a data access policy. |
 | `POST /api/flashback/password` | `settings:write`. Replaces the port's password and returns the new one once. The router closes the connections that were open when it reads the change; clients reconnect with the new password. Same refusals as the PUT. |
 | `GET /api/sql-settings` | `settings:read`. Process-global: the memory each SQL-on-the-copy statement uses (#2210): `{memory, memory_bytes, value, source, saved, default, floor_mb, max_unmerged_mb, disk, no_disk, own_ceiling, no_own_ceiling, max_in_flight, host_memory_bytes, warning, can_manage, locked, error}`. `source` is `startup` (`--sql-memory` / `BINTRAIL_CONSOLE_SQL_MEMORY`, which wins), `saved` or `default`; `saved` names a saved value a startup one overrides; `max_unmerged_mb` is the changes a statement's tables may hold unmerged at that memory; `warning` is set when `max_in_flight` statements could take more than the host's memory (`host_memory_bytes`, omitted when unknown); `locked` says why `can_manage` is false; `own_ceiling` is true when each statement runs under a memory cgroup of its own, and `no_own_ceiling` is why not (#2226; both absent off Linux); `error` is why the saved file did not load. Backs the **Memory for SQL on the copy** panel on Settings → MySQL clients. |
-| `GET /api/router` | `settings:read`. Process-global: the numbers of a router (`bintrail-console router`), read from it by this process when `--router-url` names it: `{configured, url, error, newer, read_at, status}`. `configured: false` alone when no address was given. `error` and no `status` when the router did not answer or answered something else; `status` is the router's own `/status` document (counts per server, the pool, its settings). One request to the router per call, at most two seconds. |
+| `GET /api/router` | `settings:read`. Process-global: the numbers of a router (`bintrail-console router`), read from it by this process when `--router-url` names it: `{configured, url, error, newer, read_at, status}`. With several routers (a list or a `dns+` address) it adds `routers` (each one's `url`, `from` for a `dns+` address, `state`: `ready`, `not_ready`, `unknown` or `no_answer`, `error`, `reasons`, `counting_since`, `statements`, `errors`, `refused`), `routers_total`, `routers_not_asked` and `routers_differ`, and `status` adds up the routers that answered; `error` is then set only when none did. `configured: false` alone when no address was given. `error` and no `status` when the router did not answer or answered something else; `status` is the router's own `/status` document (counts per server, the pool, its settings). One request to the router per call, at most two seconds. |
 | `PUT /api/sql-settings` | `settings:write`. `{"memory":"4GB"}` saves the memory (KB/MB/GB or KiB/MiB/GiB, at least 512MB) and applies it to the next statement; `{"memory":""}` goes back to the default. Answers the GET document. `400` for a value that is not such a size (or no `memory` field); `409` when the memory was set at startup, when this console keeps no settings file, or when the saved file cannot be read. |
 | `GET /api/profiles` | RBAC data-profile **names** defined on the selected server's index: `{"profiles": ["..."]}`, sorted; empty on a legacy index without the table. Vocabulary for administration panels (e.g. a settings-surface profile picker) — never the rules or flagged tables/columns behind a name. |
 | `GET /api/access-profiles` | The selected server's access-profile configuration in one document: `{flags: [{schema, table, column, flag, created_at}], profiles: [{name, description, created_at}], rules: [{profile, flag, permission, created_at}]}` (`column` empty = a table-level flag). `settings:read`. `403` while an access-control profile is active (a startup `--profile`, even one with no rules yet, or the session's own data profile: the flagged tables and columns are what that profile withholds). `422` on an index without the RBAC tables. |
