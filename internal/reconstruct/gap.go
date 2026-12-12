@@ -71,6 +71,8 @@ const (
 	// anchor and a quiet table's first event is just "no writes to this
 	// table", not a hole (#1163: a per-table first event is EXPECTED to sit
 	// past the anchor on a healthy run, so it alone can never prove a gap).
+	// For a MySQL or MariaDB source, DecideBaselineGapWithHistory also
+	// returns it when capture STARTED at or before the anchor (#3613).
 	GapVerdictNone GapVerdict = iota
 	// GapVerdictUnproven means coverage could NOT be proven: this table's
 	// first event sits past the anchor AND the earliest surviving indexed
@@ -195,14 +197,19 @@ func LateEntryWarning(entry query.CaptureEntry, bmeta baseline.DumpMetadata, fir
 // sorted by (event_timestamp, event_id)). schema/table are added to every
 // record so the warning is attributable when several tables reconstruct
 // concurrently.
-func WarnBaselineFirstEventGap(flavor string, bmeta baseline.DumpMetadata, first query.ResultRow, start query.IndexStart, startOK bool, schema, table string) {
-	WarnBaselineFirstEventGapForTable(flavor, bmeta, first, start, startOK, query.CaptureEntry{}, schema, table)
+//
+// hist is where the index records capture started (ReadCaptureHistory): for
+// a MySQL or MariaDB source, a start at or before the anchor proves coverage
+// on its own (#3613), and otherwise the warning carries the reason. A
+// PostgreSQL source ignores it.
+func WarnBaselineFirstEventGap(flavor string, bmeta baseline.DumpMetadata, first query.ResultRow, start query.IndexStart, startOK bool, hist CaptureHistory, schema, table string) {
+	WarnBaselineFirstEventGapForTable(flavor, bmeta, first, start, startOK, query.CaptureEntry{}, hist, schema, table)
 }
 
 // WarnBaselineFirstEventGapForTable is WarnBaselineFirstEventGap with what
 // the index records about the table entering capture (entry, from
 // TableCaptureEntry; the zero value is WarnBaselineFirstEventGap itself).
-func WarnBaselineFirstEventGapForTable(flavor string, bmeta baseline.DumpMetadata, first query.ResultRow, start query.IndexStart, startOK bool, entry query.CaptureEntry, schema, table string) {
+func WarnBaselineFirstEventGapForTable(flavor string, bmeta baseline.DumpMetadata, first query.ResultRow, start query.IndexStart, startOK bool, entry query.CaptureEntry, hist CaptureHistory, schema, table string) {
 	// Mirror of cli.resolveGapCheck: force PG semantics when the flavor read
 	// came back empty but the baseline carries an LSN anchor (its lineage is
 	// provably PostgreSQL — LSN text must never be compared lexically), then
@@ -239,13 +246,13 @@ func WarnBaselineFirstEventGapForTable(flavor string, bmeta baseline.DumpMetadat
 			"baseline_lsn", bmeta.LSN,
 			"flavor", flavor)
 	default:
-		switch DecideBaselineGapForTable(flavor, bmeta, first, start, startOK, entry) {
+		verdict, why := DecideBaselineGapWithHistory(flavor, bmeta, first, start, startOK, entry, hist)
+		switch verdict {
 		case GapVerdictLateEntry:
 			msg, args := LateEntryWarning(entry, bmeta, first)
 			slog.Warn(msg, append([]any{"schema", schema, "table", table}, args...)...)
 		case GapVerdictUnproven:
-			slog.Warn("possible gap between baseline and this table's first indexed event — the index's earliest surviving event also starts past the baseline anchor, so coverage of the window between them cannot be proven (capture may have started after the baseline, or older events may have been rotated out)",
-				"schema", schema, "table", table,
+			args := []any{"schema", schema, "table", table,
 				"baseline_file", bmeta.BinlogFile,
 				"baseline_pos", bmeta.BinlogPos,
 				"baseline_lsn", bmeta.LSN,
@@ -254,7 +261,12 @@ func WarnBaselineFirstEventGapForTable(flavor string, bmeta baseline.DumpMetadat
 				"oldest_indexed_file", start.BinlogFile,
 				"oldest_indexed_pos", start.StartPos,
 				"oldest_indexed_known", startOK,
-				"flavor", flavor)
+				"flavor", flavor}
+			if why != "" {
+				args = append(args, "reason", why)
+			}
+			slog.Warn("possible gap between baseline and this table's first indexed event — the index's earliest surviving event also starts past the baseline anchor, so coverage of the window between them cannot be proven (capture may have started after the baseline, or older events may have been rotated out)",
+				args...)
 		}
 	}
 }

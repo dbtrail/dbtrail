@@ -239,7 +239,7 @@ func TestWarnBaselineFirstEventGap(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 			defer slog.SetDefault(prev)
 
-			WarnBaselineFirstEventGap(tc.flavor, tc.bmeta, tc.first, tc.start, tc.startOK, "s", "t")
+			WarnBaselineFirstEventGap(tc.flavor, tc.bmeta, tc.first, tc.start, tc.startOK, CaptureHistory{}, "s", "t")
 
 			got := strings.Contains(buf.String(), msgUnproven)
 			if got != tc.wantWarn {
@@ -385,7 +385,7 @@ func TestWarnBaselineFirstEventGapForTable_2862(t *testing.T) {
 				f = query.ResultRow{BinlogFile: "binlog.000042", StartPos: 5000}
 				s = query.IndexStart{BinlogFile: "binlog.000041", StartPos: 4}
 			}
-			WarnBaselineFirstEventGapForTable(tc.flavor, tc.bmeta, f, s, true, tc.entry, "public", "audit_log")
+			WarnBaselineFirstEventGapForTable(tc.flavor, tc.bmeta, f, s, true, tc.entry, CaptureHistory{}, "public", "audit_log")
 			out := buf.String()
 			if len(tc.want) == 0 && strings.Contains(out, "possible gap") {
 				t.Fatalf("warned:\n%s", out)
