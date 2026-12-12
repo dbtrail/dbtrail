@@ -207,7 +207,7 @@ func TestSQLPortServedElsewhereLine(t *testing.T) {
 		{"on, a number that is not one", true, "latest", []string{"The router answers it"}, []string{"WARNING"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := sqlPortServedElsewhereLine(tc.on, tc.version)
+			got := sqlPortServedElsewhereLine(tc.on, true, false, tc.version)
 			if len(tc.want) == 0 && got != "" {
 				t.Fatalf("want nothing said, got %q", got)
 			}
@@ -306,5 +306,46 @@ func TestUpConsoleConfig_theOldComposeNoticeReachesTheConsole(t *testing.T) {
 	t.Setenv("BINTRAIL_COMPOSE_VERSION", "4")
 	if got := upConsoleOpts().SQLPortNotice; got != "" {
 		t.Errorf("under a current file: %q, want none", got)
+	}
+}
+
+// #3611: a PostgreSQL-only installation is told about the PostgreSQL router
+// and never reads "MySQL", whatever compose file it runs under; one with
+// a server given on the command line beside PostgreSQL ones is told about both.
+func TestSQLPortServedElsewhereLine_byFamily_3611(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		on        bool
+		mysql, pg bool
+		version   string
+		want, not []string
+	}{
+		{"off, PostgreSQL only", false, false, true, "", nil, nil},
+		{"on, PostgreSQL only", true, false, true, "", []string{"The port for SQL clients is turned on", "pg-router", "5433"}, []string{"MySQL", "3309", "WARNING"}},
+		{"on, PostgreSQL only, an old compose number", true, false, true, "2", []string{"5433"}, []string{"MySQL", "3309", "WARNING"}},
+		{"on, both families", true, true, true, "", []string{"The MySQL port is turned on", "3309", "pg-router", "5433"}, []string{"WARNING"}},
+		{"on, both families, a file from before the router", true, true, true, "2", []string{"WARNING", "NOTHING ANSWERS", "3309", "5433"}, nil},
+		{"on, MySQL only", true, true, false, "", []string{"The MySQL port is turned on", "3309"}, []string{"5433", "PostgreSQL"}},
+		{"on, no server yet", true, false, false, "", []string{"The MySQL port is turned on"}, []string{"5433"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sqlPortServedElsewhereLine(tc.on, tc.mysql, tc.pg, tc.version)
+			if len(tc.want) == 0 && got != "" {
+				t.Fatalf("want nothing said, got %q", got)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("missing %q in %q", w, got)
+				}
+			}
+			for _, n := range tc.not {
+				if strings.Contains(got, n) {
+					t.Errorf("unexpected %q in %q", n, got)
+				}
+			}
+			if got != "" && !strings.HasSuffix(got, "\n") {
+				t.Errorf("the line does not end: %q", got)
+			}
+		})
 	}
 }

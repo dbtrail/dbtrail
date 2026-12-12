@@ -258,18 +258,20 @@ type flashbackChangeDTO struct {
 // flashbackManageable says why this console cannot change the port, or
 // returns the pieces a change needs. Callers hold flashback.mutate.
 func (s *Server) flashbackManageable() (path string, control FlashbackController, saved FlashbackFile, listen string, refusal string) {
+	// Named before the lock: the name reads the registry (#3611).
+	port := s.sqlPortName()
 	fb := &s.flashback
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
 	switch {
 	case fb.startup:
-		return "", nil, saved, "", "the MySQL port's address was set where DBTrail is started, so it is changed there, not here"
+		return "", nil, saved, "", port + "'s address was set where DBTrail is started, so it is changed there, not here"
 	case fb.control == nil || fb.path == "":
-		return "", nil, saved, "", "this console does not run the MySQL port"
+		return "", nil, saved, "", "this console does not run " + port
 	case fb.saved.readOnly:
 		return "", nil, saved, "", ErrFlashbackFileReadOnly.Error()
 	case fb.loadErr != "":
-		return "", nil, saved, "", "the MySQL port's settings file could not be read, so it is not changed: " + fb.loadErr + ". Fix or remove the file and restart DBTrail."
+		return "", nil, saved, "", port + "'s settings file could not be read, so it is not changed: " + fb.loadErr + ". Fix or remove the file and restart DBTrail."
 	}
 	// The file is the setting, and the router follows it (#2341): every
 	// change starts from what it holds NOW, not from what this process read
@@ -279,7 +281,7 @@ func (s *Server) flashbackManageable() (path string, control FlashbackController
 	// that cannot be read now is not changed at all, for the same reason.
 	f, err := LoadFlashbackFile(fb.path)
 	if err != nil {
-		return "", nil, saved, "", "the MySQL port's settings file could not be read, so it is not changed: " + err.Error() + ". Fix or remove the file"
+		return "", nil, saved, "", port + "'s settings file could not be read, so it is not changed: " + err.Error() + ". Fix or remove the file"
 	}
 	if f.readOnly {
 		return "", nil, saved, "", ErrFlashbackFileReadOnly.Error()
@@ -356,7 +358,7 @@ func (s *Server) handleFlashbackPut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.publishSaved(next)
-		slog.Info("console: Engine Routing on the MySQL port changed from the web interface", "routing", next.Routing)
+		slog.Info("console: Engine Routing on "+s.sqlPortName()+" changed from the web interface", "routing", next.Routing)
 		writeJSON(w, http.StatusOK, flashbackChangeDTO{flashbackStatusDTO: s.flashbackStatus()})
 		return
 	}
@@ -377,7 +379,7 @@ func (s *Server) handleFlashbackPut(w http.ResponseWriter, r *http.Request) {
 		fb.mu.Lock()
 		fb.saved, fb.listen, fb.lastErr = next, control.Listening(), ""
 		fb.mu.Unlock()
-		slog.Info("console: MySQL port turned off from the web interface")
+		slog.Info("console: " + s.sqlPortName() + " turned off from the web interface")
 		writeJSON(w, http.StatusOK, flashbackChangeDTO{flashbackStatusDTO: s.flashbackStatus()})
 		return
 	}
@@ -426,7 +428,7 @@ func (s *Server) handleFlashbackPut(w http.ResponseWriter, r *http.Request) {
 		// Back to where it was; if that address is gone, closed. Never left
 		// open on an address neither the file nor the status names.
 		if rerr := control.Apply(was); rerr != nil {
-			slog.Warn("console: MySQL port could not be put back after a failed save; it is closed", "listen", was, "error", rerr)
+			slog.Warn("console: "+s.sqlPortName()+" could not be put back after a failed save; it is closed", append(s.sqlPortWhereAttrs(was), "error", rerr)...)
 			_ = control.Apply("")
 		}
 		restore()
@@ -436,7 +438,7 @@ func (s *Server) handleFlashbackPut(w http.ResponseWriter, r *http.Request) {
 	fb.mu.Lock()
 	fb.listen, fb.lastErr = listen, ""
 	fb.mu.Unlock()
-	slog.Info("console: MySQL port turned on from the web interface", "listen", listen, "password_created", created != "")
+	slog.Info("console: "+s.sqlPortName()+" turned on from the web interface", append(s.sqlPortWhereAttrs(listen), "password_created", created != "")...)
 	writeJSON(w, http.StatusOK, flashbackChangeDTO{flashbackStatusDTO: s.flashbackStatus(), Password: created})
 }
 
@@ -542,8 +544,8 @@ func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortD
 	fb.mu.Lock()
 	fb.saved, fb.listen, fb.lastErr = next, control.Listening(), ""
 	fb.mu.Unlock()
-	slog.Info("console: the MySQL port was turned on as the first server was added",
-		"listen", next.Listen, "routing", next.Routing, "password_created", created != "")
+	slog.Info("console: "+s.sqlPortName()+" was turned on as the first server was added",
+		append(s.sqlPortWhereAttrs(next.Listen), "routing", next.Routing, "password_created", created != "")...)
 	return &newServerPortDTO{flashbackStatusDTO: s.flashbackStatus(), TurnedOn: true, Password: created}
 }
 
@@ -633,6 +635,6 @@ func (s *Server) handleFlashbackPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.publishSaved(next)
-	slog.Info("console: MySQL port password replaced from the web interface")
+	slog.Info("console: " + s.sqlPortName() + " password replaced from the web interface")
 	writeJSON(w, http.StatusOK, flashbackChangeDTO{flashbackStatusDTO: s.flashbackStatus(), Password: pw})
 }
