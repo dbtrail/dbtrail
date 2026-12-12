@@ -91,7 +91,7 @@ console.log(JSON.stringify(out));
 		"No answer · 127.0.0.1:",
 		"it could not be reached",
 		"Together, since each one started: 11 statements, 2 errors, 1 refused.",
-		"The routers do not all say the same sql_mode of s1.",
+		"The routers do not all say the same mode for server s1.",
 	} {
 		if !strings.Contains(got.Fleet, want) {
 			t.Errorf("the panel lacks %q:\n%s", want, got.Fleet)

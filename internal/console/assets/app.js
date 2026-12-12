@@ -17668,7 +17668,7 @@ function routerFleetModel(view) {
   const total = t ? "Together, since each one started: " + done(t) + "." : "";
   const notAsked = view.routers_not_asked ? view.routers_not_asked + " more were not asked: at most 64 are." : "";
   const differ = Array.isArray(view.routers_differ) && view.routers_differ.length
-    ? "The routers do not all say the same " + view.routers_differ.join(", ") + ". Shown is the first one's. A router that says otherwise reads other files, or was not restarted after a change."
+    ? "The routers do not all say the same " + view.routers_differ.map((d) => String(d).replace(/^sql_mode of /, "mode for server ")).join(", ") + ". Shown is the first one's. A router that says otherwise reads other files, or was not restarted after a change."
     : "";
   return { rows: rows, summary: summary, total: total, notAsked: notAsked, differ: differ };
 }

@@ -178,7 +178,7 @@ func TestCompose_pgRouterStatusToken(t *testing.T) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	const path = "/run/secret/router_status_token"
+	const path = "/run/router-token/router_status_token"
 	pg, console := doc.Services["pg-router"], doc.Services["bintrail"]
 	if addr := fmt.Sprint(pg.Environment["BINTRAIL_PG_ROUTER_STATUS_ADDR"]); statusAddrLocal(strings.TrimSuffix(strings.TrimPrefix(addr, "${PG_ROUTER_STATUS_ADDR-"), "}")) {
 		t.Fatalf("the compose status address is local (%s): this test no longer guards anything", addr)
@@ -187,15 +187,18 @@ func TestCompose_pgRouterStatusToken(t *testing.T) {
 		t.Errorf("pg-router %v, bintrail %v: both must read %s", pg.Environment[pgStatusTokenFileEnv], console.Environment["BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE"], path)
 	}
 	for name, vols := range map[string][]string{"pg-router": pg.Volumes, "bintrail": console.Volumes} {
-		if !slices.Contains(vols, "bintrail-index-secret:/run/secret:ro") {
-			t.Errorf("%s does not mount the secret volume read-only: %v", name, vols)
+		if !slices.Contains(vols, "bintrail-router-token:/run/router-token:ro") {
+			t.Errorf("%s does not mount the token volume read-only: %v", name, vols)
 		}
+	}
+	if !slices.Contains(doc.Services["index-init"].Volumes, "bintrail-router-token:/router-token") {
+		t.Errorf("index-init does not mount the token volume to write it: %v", doc.Services["index-init"].Volumes)
 	}
 	if pg.DependsOn["index-init"].Condition != "service_completed_successfully" {
 		t.Errorf("pg-router starts before index-init made the token: %+v", pg.DependsOn)
 	}
 	script := strings.Join(doc.Services["index-init"].Command, "\n")
-	made, exit := strings.Index(script, "/secret/router_status_token"), strings.Index(script, "exit 0")
+	made, exit := strings.Index(script, "/router-token/router_status_token"), strings.Index(script, "exit 0")
 	if made < 0 || exit < 0 || made > exit {
 		t.Errorf("index-init must make the token before its early exit:\n%s", script)
 	}
@@ -203,5 +206,40 @@ func TestCompose_pgRouterStatusToken(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Errorf("index-init lacks %s", want)
 		}
+	}
+}
+
+// The index password is read only by the services that connect to the index
+// with it (#3585): the token beside it moved to a volume of its own so the
+// pg-router, which needs the token, does not get the password with it. A new
+// service that mounts bintrail-index-secret must be added here on purpose.
+func TestCompose_onlyIndexUsersMountThePassword(t *testing.T) {
+	data, err := os.ReadFile("../docker-compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			Volumes []string `yaml:"volumes"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{"index-init": true, "index-mysql": true, "bintrail": true, "shim": true, "baseline": true}
+	seen := 0
+	for name, svc := range doc.Services {
+		for _, v := range svc.Volumes {
+			if !strings.HasPrefix(v, "bintrail-index-secret:") {
+				continue
+			}
+			seen++
+			if !allowed[name] {
+				t.Errorf("service %s mounts the index password volume (%s), and does not connect to the index with it", name, v)
+			}
+		}
+	}
+	if seen < 2 {
+		t.Fatalf("found %d mounts of bintrail-index-secret: the file's shape changed under this test", seen)
 	}
 }

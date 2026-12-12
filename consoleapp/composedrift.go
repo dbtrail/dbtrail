@@ -58,7 +58,7 @@ import (
 // two together (TestComposeVersionMatchesTheBinary asserts they agree) and add
 // a composeVersionAdded entry saying what the new number buys, or the daemon
 // can only tell an operator that their file is old and not what it is missing.
-const bundledComposeVersion = 14
+const bundledComposeVersion = 15
 
 // composeVersionAdded names, per version, the wiring that version added. Only
 // versions ABOVE the operator's are read, so version 1 (the first numbered
@@ -77,6 +77,7 @@ var composeVersionAdded = map[int]string{
 	12: "the PostgreSQL router's memory share (PG_ROUTER_MEMORY_SHARE in .env) and its optional memory ceiling per statement: with an older file it sizes itself from the whole machine whatever .env says, and a statement that outgrows its memory can take the whole PostgreSQL port down",
 	13: "the pg-router service is given the S3 variables (and PG_ROUTER_AWS_* for read-only keys of its own), the usage telemetry folder, and PG_ROUTER_MAX_SOURCE_CONNECTIONS, PG_ROUTER_STATUS_STATEMENTS and SQL_PORT_MAX_ROWS from .env: with an older file time travel on the PostgreSQL port for a moment older than the local snapshots fails for lack of S3 credentials unless the machine has a role, telemetry turned off in the web interface is not followed by that service, and those three settings do nothing there",
 	14: "SQL_WORKER_NICE from .env reaches the bintrail, router and pg-router services: with an older file the statements on the copy still run 10 steps below each service on the CPU, and that setting does nothing, so it cannot be changed or turned off",
+	15: "the pg-router's status asks for a token, which index-init makes in the bintrail-router-token volume and the web interface sends (#3585): with an older file the pg-router serves its status on the compose network with no token, which it now refuses (403), so a PostgreSQL server's Snapshots page cannot show which mode, fresh or fast, the router answers it in",
 }
 
 // composeIndexHost is the bundled index MySQL's service name in
