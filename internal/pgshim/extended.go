@@ -478,7 +478,7 @@ func (s *session) handleDescribe(m *pgproto3.Describe) {
 		if !p.ran {
 			// A statement that returns no rows says so without running: a
 			// BEGIN described must not open its block before it executes.
-			if c := s.classify(p.text); isEmptyQuery(p.text) || c.kind == kindProbe {
+			if c := s.classify(p.text); s.emptyQuery(p.text) || c.kind == kindProbe {
 				s.be.Send(&pgproto3.NoData{})
 				return
 			}
@@ -525,7 +525,7 @@ func (s *session) describeStatement(st *preparedStatement) (cols []string, types
 	if perr := s.abortedRefusal(st.query); perr != nil {
 		return nil, nil, false, perr
 	}
-	if isEmptyQuery(st.query) {
+	if s.emptyQuery(st.query) {
 		return nil, nil, true, nil
 	}
 	c := s.classify(st.probeText())
@@ -812,7 +812,7 @@ func (s *session) runPortal(p *portal) (perr *pgErr) {
 		return nil
 	}
 	p.ran = true
-	if isEmptyQuery(p.text) {
+	if s.emptyQuery(p.text) {
 		p.empty = true
 		return nil
 	}

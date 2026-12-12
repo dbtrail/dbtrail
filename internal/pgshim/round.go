@@ -115,14 +115,16 @@ func writtenAsScreened(screened, out string) bool {
 // A division on its own becomes the copy's macro for it too
 // (rewriteDivisions, division_3219.go): only here, as floor's, because the
 // macro refuses a divisor of zero, and a refusal needs a source to go to.
-// What a column's type decides is written after it (retypeForCopy).
+// What a column's type decides is written after it (retypeForCopy), and a
+// number with an exponent is written before anything else reads the text,
+// without one (writeExponents, exponent_3614.go).
 // The rest of the text is left as written, byte for byte, and so is a round
 // of any other shape: the screen then sends it to the source (round is not
 // among copyFuncs). Every statement such a connection hands the copy goes
 // through it, and so does the screen (CopyScreen, routeFree), so what is
 // screened is what runs.
 func RewriteForCopy(stmt string) string {
-	out, _ := rewriteRounds(quoteCopyWords(stmt), true)
+	out, _ := rewriteRounds(quoteCopyWords(writeExponents(stmt)), true)
 	return packMixedScale(rewriteDivisions(out, nil))
 }
 
@@ -139,7 +141,7 @@ func RewriteForCopyAlone(stmt string) (string, error) {
 		// PostgreSQL has no such function: the statement fails there.
 		return "", &Error{Code: "42883", Message: "function does not exist: " + w}
 	}
-	out, _ := rewriteRounds(quoteCopyWords(stmt), false)
+	out, _ := rewriteRounds(quoteCopyWords(writeExponents(stmt)), false)
 	out = packMixedScale(out)
 	if why := aloneRefusal(out); why != "" {
 		return "", &Error{Code: "0A000", Message: "the copy does not answer this as PostgreSQL would: " + why +

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 )
@@ -95,8 +96,13 @@ func matchAdminCatalog(canon string) (*catalogStmt, []string) {
 
 // commentsOnly says whether q holds nothing but comments, blanks and
 // semicolons, each comment closed: PostgreSQL answers it as an empty query.
-// pgx's Ping sends one ("-- ping").
+// pgx's Ping sends one ("-- ping"). A text that is not valid UTF-8 is not
+// one: PostgreSQL refuses it (22021) before reading any comment, so it goes
+// the way of any other statement here (#3614).
 func commentsOnly(q string) bool {
+	if !utf8.ValidString(q) {
+		return false
+	}
 	toks, why := scanSQL(q)
 	if why != "" {
 		return false
@@ -110,11 +116,13 @@ func commentsOnly(q string) bool {
 }
 
 // emptyQuery says whether qstr is answered as an empty query on this
-// connection: a text of blanks and semicolons on any, and also one of
-// comments on a connection with no copy (the monitor's, the admin's), where
-// nothing else could answer it. A server's connection keeps what it did.
+// connection: a text of blanks, semicolons and closed comments, on every
+// connection, as PostgreSQL answers it. A server's connection included: its
+// copy has nothing to run, and a connection with no forwarding account has
+// no source to send it to, so pgx's Ping ("-- ping", a dashboard's "test
+// the connection") would fail there (#3614).
 func (s *session) emptyQuery(qstr string) bool {
-	return isEmptyQuery(qstr) || !s.hasCopy() && s.bound != nil && commentsOnly(qstr)
+	return isEmptyQuery(qstr) || commentsOnly(qstr)
 }
 
 // localSavepoint answers SAVEPOINT, RELEASE and ROLLBACK TO on a connection
