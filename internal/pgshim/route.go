@@ -1561,20 +1561,28 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 	// text takes the column's type on PostgreSQL ('5' next to an integer
 	// column is the integer 5), so the comparison is not of text.
 	typedBy := func(col, lit rtToken) bool {
+		col = columnName(col)
 		if lit.kind != rtString && lit.kind != rtParam && lit.kind != rtNumber {
 			return false
 		}
 		if lit.kind == rtString && zonedLiteral.MatchString(lit.text) && col.kind == rtWord {
 			// A time zone in the text: PostgreSQL drops it for a timestamp
-			// column, the copy applies it.
-			return false
+			// column, the copy applies it. An offset of zero is the same
+			// moment either way (utcLiteral).
+			if _, utc := utcLiteral(lit.text); !utc {
+				return false
+			}
 		}
 		return col.kind == rtWord && all(col.text, func(ty string) bool { return !typeIsText(ty) })
 	}
 	// textCol: a column that is text wherever its name is found.
-	textCol := func(t rtToken) bool { return t.kind == rtWord && all(t.text, typeIsText) }
+	textCol := func(t rtToken) bool {
+		t = columnName(t)
+		return t.kind == rtWord && all(t.text, typeIsText)
+	}
 	// timeCol: a column that is a timestamp without a time zone.
 	timeCol := func(t rtToken) bool {
+		t = columnName(t)
 		return t.kind == rtWord && all(t.text, func(ty string) bool { return ty == "TIMESTAMP" })
 	}
 	// endsNeverText: the ")" at j closes a call of a function whose answer
@@ -1645,12 +1653,17 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 	// zonedAgainst: a string that names a time zone, compared with a
 	// timestamp column.
 	zonedAgainst := func(col, lit rtToken) bool {
-		return timeCol(col) && lit.kind == rtString && zonedLiteral.MatchString(lit.text)
+		if !timeCol(col) || lit.kind != rtString || !zonedLiteral.MatchString(lit.text) {
+			return false
+		}
+		_, utc := utcLiteral(lit.text)
+		return !utc
 	}
 	// looseAgainst: a string compared with a date, timestamp or time column,
 	// which takes the column's type, not written in the form both sides read
-	// alike (strictTyped).
+	// alike (strictTyped). A timestamp in UTC is judged without its zone.
 	looseAgainst := func(col, lit rtToken) bool {
+		col = columnName(col)
 		if lit.kind != rtString || col.kind != rtWord {
 			return false
 		}
@@ -1664,7 +1677,11 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 				return false
 			}
 		}
-		return family != "" && !strictTyped(family, lit.text)
+		text := lit.text
+		if bare, utc := utcLiteral(text); utc && family == "timestamp" {
+			text = bare
+		}
+		return family != "" && !strictTyped(family, text)
 	}
 	// betweenAnd finds the AND of the BETWEEN at i: the first one outside
 	// any parenthesis and any CASE ... END opened after it, since a lower
@@ -2138,6 +2155,37 @@ var textMakers = map[string]bool{"concat": true, "string_agg": true, "substring"
 // zonedLiteral is a date and time written with a time zone: an offset, Z,
 // or a zone's name after the time (Europe/Paris, PST8PDT, Etc/GMT+5).
 var zonedLiteral = regexp.MustCompile(`\d:\d\d(:\d\d(\.\d+)?)?\s*([+-]\d{1,2}(:?\d\d(:\d\d)?)?|[zZ]|[A-Za-z][A-Za-z0-9_/+-]*)\s*$`)
+
+// utcForm is a date and a time with its seconds, written as strictTyped
+// reads a timestamp, followed by an offset of zero: Z, or +00, +00:00, +0000
+// (or with -), as Grafana writes $__timeFilter's bounds (RFC 3339 in UTC).
+var utcForm = regexp.MustCompile(`^(` + strictDateForm + `[ T]([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,6})?)(?:[zZ]|[+-]00(?::?00)?)$`)
+
+// utcLiteral reports whether text is a timestamp written in UTC with an
+// offset of zero, and returns it without the offset. Against a timestamp
+// column PostgreSQL drops a zone and an engine that applied it would move
+// the moment by the offset: by nothing when it is zero. Against a timestamp
+// with time zone it is the same instant in any session zone. The seconds
+// are required: the copy refuses a zoned time written without them (#3024).
+func utcLiteral(text string) (string, bool) {
+	m := utcForm.FindStringSubmatch(text)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// columnName reads a quoted name written in small letters as the same name
+// unquoted ("placed_at" is placed_at), so a comparison judges the column a
+// builder quotes as it judges the one written bare. A quoted name with
+// capitals is another name on PostgreSQL, and the screen refuses it on its
+// own.
+func columnName(t rtToken) rtToken {
+	if t.kind == rtQuoted && t.text != "" && strings.ToLower(t.text) == t.text {
+		return rtToken{rtWord, t.text}
+	}
+	return t
+}
 
 // zonedDate is a date alone followed by a time zone (2026-03-02+02,
 // 2026-03-02 Z), which PostgreSQL reads as the date.

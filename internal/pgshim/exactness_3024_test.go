@@ -111,7 +111,7 @@ func TestCopyScreen_bothBoundsOfBetween(t *testing.T) {
 		`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 10:00:00+02'`:                             zonedCompareVeto,
 		`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 10:00:00 Europe/Paris'`:                   zonedCompareVeto,
 		`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-02 12:00:00+02' AND '2026-03-03 10:00:00'`:                             zonedCompareVeto,
-		`SELECT id FROM ` + o + ` o WHERE o.placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03T10:00:00Z'`:                           zonedCompareVeto,
+		`SELECT id FROM ` + o + ` o WHERE o.placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03T10:00:00+02:00'`:                      zonedCompareVeto,
 		`SELECT id FROM ` + o + ` WHERE qty BETWEEN 1 AND 5 AND placed_at BETWEEN '2026-03-02' AND '2026-03-03 10:00:00+02'`:              zonedCompareVeto,
 		`SELECT id FROM ` + o + ` WHERE (placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 10:00:00+02') AND qty BETWEEN 1 AND 100`: zonedCompareVeto,
 		`SELECT id FROM ` + o + ` WHERE (qty BETWEEN 1 AND 5) = (placed_at BETWEEN '2026-03-02' AND '2026-03-03 10:00:00+02')`:            zonedCompareVeto,
