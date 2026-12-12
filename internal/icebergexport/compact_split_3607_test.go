@@ -230,17 +230,18 @@ func TestCompact_fileSplitIntoSeveralScanTasks(t *testing.T) {
 	}
 	tbl = reload(t, cat)
 
-	// The expected rows, kept by hand.
+	// The expected rows, kept by hand. Arrow prints a decimal without its
+	// trailing zeros (10.00 reads back as "10").
 	var want []string
 	for id := int64(1); id <= 41; id++ {
 		switch id {
 		case 2:
-			want = append(want, "2=paid/2.50")
+			want = append(want, "2=paid/2.5")
 		case 21:
-			want = append(want, "21=paid/21.50")
+			want = append(want, "21=paid/21.5")
 		case 26, 33, 38, 40:
 		default:
-			want = append(want, fmt.Sprintf("%d=new/%s", id, amount(id)))
+			want = append(want, fmt.Sprintf("%d=new/%d", id, id))
 		}
 	}
 	sort.Strings(want)
