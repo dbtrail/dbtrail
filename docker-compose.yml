@@ -61,7 +61,7 @@
 # instead of leaving you to diff two files (#1529). It is passed to the
 # console service below through the YAML anchor, so there is one number to
 # bump: raise it whenever this file gains wiring a running stack would need.
-x-bintrail-compose-version: &compose_version 14
+x-bintrail-compose-version: &compose_version 15
 
 volumes:
   bintrail-index-data:    # MySQL 8.4 datadir — the forensic record (NEW volume:
@@ -69,6 +69,10 @@ volumes:
                           # server auto-upgrades an 8.0 datadir irreversibly).
   bintrail-index-secret:  # the generated index password (shares fate with the
                           # datadir — back up / reset the two together).
+  bintrail-router-token:  # the token the web interface sends to the pg-router's
+                          # status (#3585), made by index-init. A volume of its
+                          # own: the pg-router reads it, and must not read the
+                          # index password beside it in bintrail-index-secret.
   bintrail-state:         # bintrail runtime state (saved console servers,
                           # archive staging, baseline snapshots, …).
   bintrail-dump:          # transient mydumper output for the `baseline`
@@ -122,6 +126,17 @@ services:
     command:
       - |
         set -e
+        # The token the web interface sends to the pg-router's /status, which
+        # is served on the compose network and so asks for one (#3585). Made
+        # on every start where it is missing, an existing installation's too.
+        t=/router-token/router_status_token
+        if [ ! -s "$$t" ]; then
+          od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$$t"
+          if [ ! -s "$$t" ]; then echo "FATAL: failed to write the router status token" >&2; rm -f "$$t"; exit 1; fi
+          chown 999:999 "$$t"
+          chmod 0600 "$$t"
+          echo "Generated a random token for the pg-router's status (stored in the bintrail-router-token volume)."
+        fi
         f=/secret/index_password
         if [ -s "$$f" ]; then exit 0; fi   # already seeded; password is fixed at datadir init
         if [ -n "$$INDEX_MYSQL_ROOT_PASSWORD" ]; then
@@ -139,6 +154,7 @@ services:
         chmod 0600 "$$f"
     volumes:
       - bintrail-index-secret:/secret
+      - bintrail-router-token:/router-token
 
   # ── Index MySQL 8.4 (the forensic record) ────────────────
   # Stores binlog_events, schema_snapshots, and stream_state. Pinned to an
@@ -456,6 +472,9 @@ services:
       # answered in. PG_ROUTER_URL= (empty) in .env: the page says it cannot
       # be shown.
       BINTRAIL_CONSOLE_PG_ROUTER_URL: ${PG_ROUTER_URL-http://pg-router:9092}
+      # The token that status asks for, made by index-init (#3585); the same
+      # PG_ROUTER_STATUS_TOKEN_FILE as the pg-router's, if you keep it elsewhere.
+      BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE: ${PG_ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}
       # Memory each SQL statement on the copy may use (#2210). Empty = the
       # value saved in the web interface (Settings, MySQL clients), else 2GB;
       # set here, it wins and that panel only shows it.
@@ -560,6 +579,7 @@ services:
       - ./dbtrail-config:/etc/dbtrail-config
       - bintrail-state:/var/lib/bintrail
       - bintrail-index-secret:/run/secret:ro
+      - bintrail-router-token:/run/router-token:ro   # the pg-router's status token (#3585)
       # Read-only mount of the SAME named volume index-mysql writes its
       # datadir to (#948). `doctor`'s disk-capacity check needs an OS-level
       # `statfs` to measure free space — there is no SQL equivalent
@@ -1004,9 +1024,11 @@ services:
       # Its status, per server: which side answered and why, and each
       # server's mode, read by the web interface (PG_ROUTER_URL above). On
       # the compose network only (pg-router:9092), not published on the
-      # host; it asks for no password. PG_ROUTER_STATUS_ADDR= (empty) turns
-      # it off.
+      # host. /status asks for the token index-init made (#3585), which the
+      # web interface sends; /metrics asks for none. PG_ROUTER_STATUS_ADDR=
+      # (empty) turns it off.
       BINTRAIL_PG_ROUTER_STATUS_ADDR: ${PG_ROUTER_STATUS_ADDR-:9092}
+      BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE: ${PG_ROUTER_STATUS_TOKEN_FILE-/run/router-token/router_status_token}
       # Off unless PG_ROUTER_STATUS_STATEMENTS=true in .env: a row per
       # statement shape and side in that status (values blanked), with counts.
       # It names your tables and columns, and the status address asks for no
@@ -1044,6 +1066,12 @@ services:
     volumes:
       - ./dbtrail-config:/etc/dbtrail-config   # the option file (#2671), see the bintrail service
       - bintrail-state:/var/lib/bintrail:ro
+      # The status token (#3585), in a volume of its own: this service never
+      # mounts bintrail-index-secret, which holds the index password.
+      - bintrail-router-token:/run/router-token:ro
+    depends_on:
+      index-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # ── Time-travel SQL terminal (opt-in `flashback` profile) ─

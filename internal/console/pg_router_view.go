@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 )
 
@@ -49,6 +51,11 @@ type pgRouterViewDTO struct {
 	Error      string           `json:"error,omitempty"`
 	ReadAt     string           `json:"read_at,omitempty"`
 	Status     *pgRouterModeDoc `json:"status,omitempty"`
+	// With a list of routers or a dns+ address (router_fleet.go): every
+	// router asked, its state and what it finished. Status is then the
+	// first router's modes that answered, and RoutersDiffer names a mode
+	// another one says otherwise.
+	routerFleetDTO
 }
 
 func (s *Server) pgRouterView(ctx context.Context) pgRouterViewDTO {
@@ -58,8 +65,11 @@ func (s *Server) pgRouterView(ctx context.Context) pgRouterViewDTO {
 	if s.pgRouterURL == "" {
 		return pgRouterViewDTO{}
 	}
+	if !routerSingle(s.pgRouterURL) {
+		return s.pgRouterFleetView(ctx)
+	}
 	out := pgRouterViewDTO{Configured: true, URL: s.pgRouterURL}
-	doc, err := fetchPGRouterModes(ctx, s.routerClient, s.pgRouterURL)
+	doc, err := fetchPGRouterModes(ctx, s.routerClient, s.pgRouterURL, s.pgRouterToken)
 	if err != nil {
 		out.Error = err.Error()
 		return out
@@ -76,7 +86,37 @@ func (s *Server) handlePGRouterGet(w http.ResponseWriter, r *http.Request) {
 
 // fetchPGRouterModes reads the PostgreSQL router's /status at addr. The
 // errors are said to the card as they are, so none carries the address.
-func fetchPGRouterModes(ctx context.Context, client *http.Client, addr string) (*pgRouterModeDoc, error) {
+// token, when not empty, is sent as a bearer token (#3585).
+func fetchPGRouterModes(ctx context.Context, client *http.Client, addr, token string) (*pgRouterModeDoc, error) {
+	f, err := fetchPGRouter(ctx, client, addr, token)
+	if err != nil {
+		return nil, err
+	}
+	return f.modes, nil
+}
+
+// pgRouterRead is what one read of the PostgreSQL router's /status gives:
+// the modes the card reads, and what it finished, for the routers list.
+type pgRouterRead struct {
+	modes         *pgRouterModeDoc
+	totals        routerTotals
+	countingSince string
+	unreadable    []string
+}
+
+// pgRouterCounts is the part of the PostgreSQL router's /status the
+// routers list adds up; kept apart from pgRouterModeDoc, whose fields are
+// passed on to the page as they are.
+type pgRouterCounts struct {
+	CountingSince    string   `json:"counting_since"`
+	CopiesUnreadable []string `json:"copies_unreadable"`
+	Servers       map[string]struct {
+		Refused uint64                  `json:"refused"`
+		Answers map[string]RouteAnswers `json:"answers"`
+	} `json:"servers"`
+}
+
+func fetchPGRouter(ctx context.Context, client *http.Client, addr, token string) (*pgRouterRead, error) {
 	if client == nil {
 		client = newRouterClient(routerStatusTimeout)
 	}
@@ -85,6 +125,9 @@ func fetchPGRouterModes(ctx context.Context, client *http.Client, addr string) (
 		return nil, fmt.Errorf("the PostgreSQL router's address cannot be asked: %v", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		var ue *url.Error
@@ -99,8 +142,13 @@ func fetchPGRouterModes(ctx context.Context, client *http.Client, addr string) (
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		hint := ""
-		if resp.StatusCode == http.StatusNotFound {
+		switch resp.StatusCode {
+		case http.StatusNotFound:
 			hint = ": that address answers, and has no status document. It may be another program's, or a PostgreSQL router started without --status-addr"
+		case http.StatusUnauthorized:
+			hint = ": the PostgreSQL router asks for a token, and the one this process sends (BINTRAIL_CONSOLE_PG_ROUTER_TOKEN or BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE) is missing or not the router's (BINTRAIL_PG_ROUTER_STATUS_TOKEN)"
+		case http.StatusForbidden:
+			hint = ": the PostgreSQL router refuses its status. It serves it beyond its own machine only with a token (set BINTRAIL_PG_ROUTER_STATUS_TOKEN or _FILE where it runs, and the same token in BINTRAIL_CONSOLE_PG_ROUTER_TOKEN or _FILE here), or its token could not be read, which its log says"
 		}
 		return nil, fmt.Errorf("it answered HTTP %d%s", resp.StatusCode, hint)
 	}
@@ -118,5 +166,81 @@ func fetchPGRouterModes(ctx context.Context, client *http.Client, addr string) (
 	if doc.Servers == nil {
 		doc.Servers = map[string]pgRouterModeServer{}
 	}
-	return &doc, nil
+	out := &pgRouterRead{modes: &doc}
+	var counts pgRouterCounts
+	if json.Unmarshal(body, &counts) == nil {
+		out.countingSince, out.unreadable = counts.CountingSince, counts.CopiesUnreadable
+		for _, n := range counts.Servers {
+			out.totals.Refused += n.Refused
+			for _, a := range n.Answers {
+				out.totals.Statements += a.Count
+				out.totals.Errors += a.Errors
+			}
+		}
+	}
+	return out, nil
+}
+
+// pgRouterFleetView is pgRouterView for a list or a dns+ address: every
+// router is asked and listed with its state and what it finished. The card
+// reads one set of modes: the first router's that answered. Routers that
+// read the same files agree on them; a mode another one says otherwise is
+// named in RoutersDiffer.
+func (s *Server) pgRouterFleetView(ctx context.Context) pgRouterViewDTO {
+	ctx, cancel := context.WithTimeout(ctx, routerStatusTimeout)
+	defer cancel()
+	client := s.routerClient
+	if client == nil {
+		client = newRouterClient(routerStatusTimeout)
+	}
+	out := pgRouterViewDTO{Configured: true, URL: s.pgRouterURL}
+	targets, notAsked := expandRouters(ctx, s.routerResolve, s.pgRouterURL)
+	token := s.pgRouterToken
+	reads := readRouters(ctx, client, targets, func(ctx context.Context, client *http.Client, addr string) (*pgRouterRead, error) {
+		return fetchPGRouter(ctx, client, addr, token)
+	})
+	out.Routers, out.RoutersTotal = fleetEntries(reads, func(r *pgRouterRead) routerTotals { return r.totals }, func(r *pgRouterRead) string { return r.countingSince },
+		func(r *pgRouterRead) []string { return r.unreadable })
+	out.RoutersNotAsked = notAsked
+	differ := []string{}
+	for _, r := range reads {
+		if r.err != nil {
+			continue
+		}
+		if out.Status == nil {
+			out.Status = r.doc.modes
+			continue
+		}
+		differ = pgModesDiffer(out.Status, r.doc.modes, differ)
+	}
+	if out.Status == nil {
+		out.Error = fleetNoAnswer(out.Routers, notAsked)
+		return out
+	}
+	if len(differ) > 0 {
+		out.RoutersDiffer = differ
+	}
+	out.ReadAt = time.Now().UTC().Format(time.RFC3339)
+	return out
+}
+
+// pgModesDiffer adds to differ what b says otherwise than a: the settings
+// for every server, and the mode of a server both list.
+func pgModesDiffer(a, b *pgRouterModeDoc, differ []string) []string {
+	note := func(name string, same bool) {
+		if !same && !slices.Contains(differ, name) {
+			differ = append(differ, name)
+		}
+	}
+	note("fresh", sameBool(a.Fresh, b.Fresh))
+	note("sql_mode_forced", a.SQLModeForced == b.SQLModeForced && a.SQLModeForcedFrom == b.SQLModeForcedFrom)
+	note("fresh_by_default", a.FreshByDefault == b.FreshByDefault)
+	note("per_server_mode", a.PerServerMode == b.PerServerMode)
+	note("listen", a.Listen == b.Listen)
+	for _, id := range slices.Sorted(maps.Keys(a.Servers)) {
+		if m, ok := b.Servers[id]; ok {
+			note("sql_mode of "+id, m == a.Servers[id])
+		}
+	}
+	return differ
 }

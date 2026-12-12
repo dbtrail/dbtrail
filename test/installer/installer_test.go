@@ -553,9 +553,12 @@ func TestCompose_pgRouterService(t *testing.T) {
 		}
 	}
 	// The state volume read-only, and the option file's folder (#2671).
-	if len(svc.Volumes) != 2 || !slices.Contains(svc.Volumes, "bintrail-state:/var/lib/bintrail:ro") ||
-		!slices.Contains(svc.Volumes, "./dbtrail-config:/etc/dbtrail-config") {
-		t.Errorf("volumes = %v, want the state volume read-only and the option file's folder", svc.Volumes)
+	// And the status token's own volume, read-only (#3585): never the index
+	// password's.
+	if len(svc.Volumes) != 3 || !slices.Contains(svc.Volumes, "bintrail-state:/var/lib/bintrail:ro") ||
+		!slices.Contains(svc.Volumes, "./dbtrail-config:/etc/dbtrail-config") ||
+		!slices.Contains(svc.Volumes, "bintrail-router-token:/run/router-token:ro") {
+		t.Errorf("volumes = %v, want the state volume read-only, the option file's folder and the status token's volume read-only", svc.Volumes)
 	}
 }
 
