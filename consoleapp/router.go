@@ -107,6 +107,7 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.Bool("statement-table", false, "Keep a table of every statement shape each side answered, with how many times, how long and how many failed (values blanked, table and column names kept), and publish it on --metrics-addr /status, which asks for no password: whoever reaches that address then reads the names of the tables and columns your clients query. The web interface shows it only to sessions with no data profile. Env BINTRAIL_ROUTER_STATEMENT_TABLE.")
 	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port serves the certificate DBTrail made for it (beside the port's settings, the same across restarts; bintrail-console port cert prints it for clients to check), or, until the capture service has made it (a new installation), one made up at start that no client can verify, and DBTrail's from the moment it is made, without a restart. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
 	f.String("tls-key", "", "Private key file (PEM, not encrypted) of --tls-cert. Requires --tls-cert. Env BINTRAIL_ROUTER_TLS_KEY.")
+	f.String("drain-timeout", defaultDrainTimeout.String(), "When the router is stopped (SIGTERM), how long the statements still running have to finish, e.g. 30s or 2m. It first reports itself not ready (/readyz), takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0: stop them at once, still with 1053. A second SIGTERM stops them at once too. Whatever stops the router (docker compose's stop_grace_period, Kubernetes' terminationGracePeriodSeconds, systemd's TimeoutStopSec) must wait a few seconds longer than this. Env BINTRAIL_ROUTER_DRAIN_TIMEOUT.")
 	f.Bool("route-read-only", true, "On unless set to false (--route-read-only=false, BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0). Refuse every statement that is not a read, and never send it to the source. It reads the statement's text, so it cannot see a stored function that writes: the forwarding account's grants are the guard for that. Env BINTRAIL_CONSOLE_ROUTE_READ_ONLY.")
 	f.Float64("route-cost-threshold", def.CostThreshold, "A SELECT whose plan query_cost is at least this goes to the copy (a point lookup costs about 1; a full scan over 200k rows about 20000). 0 disables the cost rule. Env BINTRAIL_CONSOLE_ROUTE_COST_THRESHOLD.")
 	f.Int64("route-scan-rows", def.ScanRows, "A SELECT whose plan has a full table scan over at least this many rows goes to the copy (on a MariaDB source, whose plans carry no comparable cost, a full index scan too, a range of an index over at least this many rows unless a LIMIT under it ends the read, and a plan whose joins read at least this many rows in all). 0 disables the scan rule. Env BINTRAIL_CONSOLE_ROUTE_SCAN_ROWS.")
@@ -147,6 +148,11 @@ type routerSettings struct {
 	// pendingCert is set when TLS waits for the certificate DBTrail makes for
 	// the port (routerUseMadeCert); its wait runs with the router.
 	pendingCert *pendingPortCert
+	// DrainTimeout is how long running statements have to finish when the
+	// router is stopped (port_drain.go, #3585).
+	DrainTimeout time.Duration
+	// drain is the router's stop, made from DrainTimeout where it starts.
+	drain *portDrain
 }
 
 // routerSettingsFrom resolves the router's flags with the environment, a
@@ -193,6 +199,13 @@ func routerSettingsFrom(cmd *cobra.Command) (routerSettings, error) {
 		return st, err
 	}
 	if st.MaxWait, err = parseRouterMaxWait(str("max-wait", "BINTRAIL_ROUTER_MAX_WAIT")); err != nil {
+		return st, err
+	}
+	drainName := "--drain-timeout"
+	if !f.Changed("drain-timeout") && os.Getenv("BINTRAIL_ROUTER_DRAIN_TIMEOUT") != "" {
+		drainName = "BINTRAIL_ROUTER_DRAIN_TIMEOUT"
+	}
+	if st.DrainTimeout, err = parseDrainTimeout(drainName, str("drain-timeout", "BINTRAIL_ROUTER_DRAIN_TIMEOUT")); err != nil {
 		return st, err
 	}
 	st.MaxConns, _ = f.GetInt("max-connections")
@@ -320,6 +333,7 @@ func portTLSFiles(port, certName, cert, keyName, key string) (*shim.PortTLS, err
 // that cannot route is answered from the copy alone (#2341).
 func routerFlashbackConfig(st routerSettings) flashbackConfig {
 	return flashbackConfig{
+		Drain:               st.drain,
 		RoutePolicy:         st.Policy,
 		RouteReadOnly:       st.ReadOnly,
 		RouteAnyCopyAge:     true,
@@ -425,12 +439,40 @@ type routerCopySnapshots struct {
 	mu     sync.Mutex
 	at     map[string]time.Time
 	readAt time.Time
+	// unreadable is the servers whose copy is there and could not be read,
+	// with why (#3585, /readyz); readable is how many of this port's
+	// servers had a copy read at the same reading.
+	unreadable map[string]string
+	readable   int
 }
 
 func (c *routerCopySnapshots) set(at map[string]time.Time, readAt time.Time) {
+	c.setAll(at, nil, len(at), readAt)
+}
+
+func (c *routerCopySnapshots) setAll(at map[string]time.Time, unreadable map[string]string, readable int, readAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.at, c.readAt = at, readAt
+	c.at, c.unreadable, c.readable, c.readAt = at, unreadable, readable, readAt
+}
+
+// unreadableIDs is the servers whose copy could not be read, sorted; nil for
+// none.
+func (c *routerCopySnapshots) unreadableIDs() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.unreadable) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(c.unreadable))
+	for id := range c.unreadable {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // get is the last reading and when it was taken; a zero time is "not read
@@ -441,18 +483,27 @@ func (c *routerCopySnapshots) get() (map[string]time.Time, time.Time) {
 	return c.at, c.readAt
 }
 
+// getAll is get with the copies that could not be read and how many could.
+func (c *routerCopySnapshots) getAll() (map[string]time.Time, map[string]string, int, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at, c.unreadable, c.readable, c.readAt
+}
+
 // exportCopySnapshots keeps bintrail_read_routing_copy_snapshot_timestamp_seconds
 // in step with the copies, until ctx ends, and leaves each reading in last
 // for the status document. A server whose copy can no longer be read loses
 // its series, so an alert on the age does not go on reading a number that
 // stopped moving.
 func exportCopySnapshots(ctx context.Context, read func(context.Context) map[string]time.Time, every time.Duration, last *routerCopySnapshots) {
+	followCopyStates(ctx, func(ctx context.Context) (map[string]time.Time, map[string]error) { return read(ctx), nil }, nil, every, last, copySnapshotMetric())
+}
+
+// copySnapshotMetric is what keeps the metric in step with each reading of
+// the copies (exportCopySnapshots).
+func copySnapshotMetric() func(map[string]time.Time) {
 	known := map[string]bool{}
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		now := read(ctx)
-		last.set(now, time.Now())
+	return func(now map[string]time.Time) {
 		for id, at := range now {
 			observe.SetCopySnapshot(id, at)
 			known[id] = true
@@ -462,11 +513,6 @@ func exportCopySnapshots(ctx context.Context, read func(context.Context) map[str
 				observe.SetCopySnapshot(id, time.Time{})
 				delete(known, id)
 			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
 		}
 	}
 }
@@ -548,6 +594,7 @@ func routerStatus(st routerSettings, numbers console.RouterNumbers, last *router
 	if !readAt.IsZero() {
 		doc.CopySnapshotsReadAt = readAt.UTC().Format(time.RFC3339)
 	}
+	doc.CopiesUnreadable = last.unreadableIDs()
 	for id, when := range at {
 		if when.IsZero() {
 			continue
@@ -744,6 +791,35 @@ type routerPort struct {
 	stop  context.CancelFunc
 }
 
+// withdraw closes every connection of the port: a password was withdrawn,
+// the port turned off, or routing switched, in the web interface. The port
+// cannot tell which connection came in with the password that is gone; one
+// made with the token reconnects at once. The port's context ends with
+// errPortWithdrawn as its cause, which serveFlashback reads as "close at
+// once" even when a stop begins a moment later; during a stop, the running
+// statements are stopped now (portDrain.cutNow) rather than left to finish.
+func (p *routerPort) withdraw() {
+	p.mu.Lock()
+	if p.stop != nil {
+		p.stop()
+	}
+	p.mu.Unlock()
+	if p.cfg.Drain.draining() {
+		p.cfg.Drain.cutNow()
+	}
+}
+
+// serveFollowing is serve with the files followed (console.Server.
+// FollowFiles) until it returns, a stop included: a password withdrawn or an
+// account changed in the web interface while statements drain still takes
+// effect. every is how often they are read (0: the default).
+func (p *routerPort) serveFollowing(ctx context.Context, every time.Duration) error {
+	followCtx, stopFollowing := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopFollowing()
+	go p.srv.FollowFiles(followCtx, every)
+	return p.serve(ctx)
+}
+
 // listening is the address the port is bound on now, "" while it is closed.
 func (p *routerPort) listening() string {
 	p.mu.Lock()
@@ -764,16 +840,7 @@ func (p *routerPort) open() bool {
 }
 
 func (p *routerPort) serve(ctx context.Context) error {
-	p.srv.OnFlashbackPasswordWithdrawn(func() {
-		// Every connection: the port cannot tell which of them came in
-		// with the password that is gone. One made with the token
-		// reconnects at once.
-		p.mu.Lock()
-		if p.stop != nil {
-			p.stop()
-		}
-		p.mu.Unlock()
-	})
+	p.srv.OnFlashbackPasswordWithdrawn(p.withdraw)
 	// Before anything else, and before waiting for a credential: an address
 	// that cannot be bound is said now, not on the day a password is created.
 	probe, err := net.Listen("tcp", p.addr)
@@ -812,13 +879,13 @@ func (p *routerPort) serve(ctx context.Context) error {
 			continue
 		}
 		opened, saidRebind = true, false
-		child, cancel := context.WithCancel(ctx)
+		child, cancel := context.WithCancelCause(ctx)
 		p.mu.Lock()
-		p.bound, p.stop = ln.Addr().String(), cancel
+		p.bound, p.stop = ln.Addr().String(), func() { cancel(errPortWithdrawn) }
 		p.mu.Unlock()
 		slog.Info("router: the MySQL-protocol port is open", "listen", ln.Addr().String())
 		err = serveFlashback(child, p.srv, ln, p.cfg)
-		cancel()
+		cancel(nil)
 		p.mu.Lock()
 		p.bound, p.stop = "", nil
 		p.mu.Unlock()
@@ -869,6 +936,8 @@ type routerStartup struct {
 	Now time.Time
 	// TLSPending: TLS waits for the certificate DBTrail makes for the port.
 	TLSPending bool
+	// DrainTimeout is --drain-timeout.
+	DrainTimeout time.Duration
 }
 
 // routerStartupLines says, at startup, where the port will be, which files
@@ -934,6 +1003,10 @@ func routerStartupLines(u routerStartup) string {
 		b.WriteString("Router: TLS: a client that asks for encryption gets a certificate made up at start, which it cannot verify, until the capture service has made the port's own (" + u.TLS.CertFile + "); from then on it gets that one, without a restart. A client that asks for no encryption is answered in clear text.\n")
 	} else {
 		b.WriteString(routerTLSLine(u.TLS, u.Now))
+	}
+	b.WriteString(drainLine("Router", u.DrainTimeout, "error 1053 (server shutdown)"))
+	if u.MetricsAddr != "" {
+		fmt.Fprintf(&b, "Router: http://%s%s answers 200 while the port is open and the copies can be read here (one that cannot among others is only logged), and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", u.MetricsAddr, readyzPath)
 	}
 	for _, line := range u.Ignored {
 		b.WriteString("Router: " + line + ".\n")
@@ -1117,12 +1190,17 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		defer runner.Close()
 	}
 
-	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	// The first SIGINT or SIGTERM drains the port, a second one cuts the
+	// drain short (port_drain.go).
+	st.drain = newPortDrain(st.DrainTimeout)
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	ctx, stop := drainOnSignals(cmd.Context(), st.drain, sigs, "router")
 	defer stop()
 	// Read once before the port opens, so the first client finds the
 	// servers and the password that are in the files now.
 	srv.RefreshFollowedFiles()
-	go srv.FollowFiles(ctx, 0)
 	if !startedWithMemory {
 		go followRouterMemory(ctx, sqlSettingsFilePath(st.ServersFile), st.SQLMemory, routerMemoryEvery, slog.Warn)
 	}
@@ -1136,24 +1214,31 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		// The tails' housekeeping rides the same clock (#2407).
 		srv.TidyTails()
 	}, routerCopySnapshotEvery)
+	cfg := routerPortConfig(st, srv.FlashbackRoutingOn)
+	if st.ConsoleURL != "" {
+		cfg.Admin = newAdminLogin(srv, st.ConsoleURL)
+	}
+	port := &routerPort{srv: srv, addr: st.Listen, cfg: cfg, poll: console.DefaultFollowInterval, out: os.Stderr}
 	if st.MetricsAddr != "" {
 		last := &routerCopySnapshots{}
+		ready := &portReadiness{drain: st.drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last}
 		stopMetrics, err := streamrun.StartMetricsServerWith(st.MetricsAddr, map[string]http.Handler{
 			"GET " + routerStatusPath: resolveCopyAgesFirst(srv.ResolveCopyAges, routerStatusHandler(st, srv.RouterNumbers, last)),
+			"GET " + readyzPath:       ready.handler(),
 		})
 		if err != nil {
 			// Not a reason to leave the MySQL port closed: the numbers are
 			// an extra, and their address may simply be taken.
 			fmt.Fprint(os.Stderr, routerMetricsOffLine(st.MetricsAddr, err))
 		} else {
+			// Kept up until the drain is over: /readyz says not ready
+			// through it.
 			defer stopMetrics()
-			go exportCopySnapshots(ctx, srv.CopySnapshots, routerCopySnapshotEvery, last)
+			// This port's servers are the MySQL and MariaDB ones: a
+			// PostgreSQL server's copy is read through pg-router.
+			notPostgres := func(id string) bool { return !srv.SourceIsPostgres(id) }
+			go followCopyStates(ctx, srv.CopyStates, notPostgres, routerCopySnapshotEvery, last, copySnapshotMetric())
 		}
-	}
-
-	cfg := routerPortConfig(st, srv.FlashbackRoutingOn)
-	if st.ConsoleURL != "" {
-		cfg.Admin = newAdminLogin(srv, st.ConsoleURL)
 	}
 	_, statErr := os.Stat(st.ServersFile)
 	fmt.Fprint(os.Stderr, routerStartupLines(routerStartup{
@@ -1161,6 +1246,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		ServersFile: st.ServersFile, ServersExists: statErr == nil, Servers: srv.ServerCount(),
 		PortFile: routerPortFile(st), Token: st.Token != "", MaxWait: st.MaxWait, Ignored: routerIgnoredEnv(), InContainer: inContainer(),
 		StatementTable: st.StatementTable, MetricsAddr: st.MetricsAddr, TLS: st.TLS, TLSPending: st.pendingCert != nil,
+		DrainTimeout: st.DrainTimeout,
 	}))
 	if p := st.TLS.ValidityProblem(time.Now()); p != "" {
 		// In the log as well: the startup lines are plain text on stderr.
@@ -1171,8 +1257,8 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	fmt.Fprint(os.Stderr, routerAdminLine(st.ConsoleURL))
 	fmt.Fprint(os.Stderr, certLine)
 	fmt.Fprint(os.Stderr, awsKeysLine)
-	port := &routerPort{srv: srv, addr: st.Listen, cfg: cfg, poll: console.DefaultFollowInterval, out: os.Stderr}
-	return port.serve(ctx)
+	// The files are followed until the port is done, its stop included.
+	return port.serveFollowing(ctx, 0)
 }
 
 // routerUseMadeCert serves the certificate the capture process made for the

@@ -1979,6 +1979,34 @@ only), each worker competes as a group of its own and the step has no effect.
 | `--sql-port-max-rows` | `BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS` | 200,000 | Most rows one statement returns; a result with more is refused with `54000`, not cut |
 | `--token` | `BINTRAIL_CONSOLE_TOKEN` | none | The access token, one more password. It does not open the port |
 | `--servers-file` | `BINTRAIL_CONSOLE_SERVERS` | `~/.config/bintrail/console-servers.yaml` | The servers file the web interface manages. Read, never written |
+| `--drain-timeout` | `BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT` | `30s` | When the router is stopped, how long the statements still running have to finish ([below](#stopping-the-postgresql-router)) |
+
+#### Stopping the PostgreSQL router
+
+When the router is stopped (SIGTERM or SIGINT), it first reports itself not
+ready on `/readyz`, then closes the port to new connections and tells each
+connection waiting for its next statement that the server is shutting down
+(`FATAL 57P01`, as PostgreSQL does), which closes it. A transaction block
+open on your PostgreSQL ends with its connection, rolled back. The
+statements already running have `--drain-timeout` (default `30s`) to finish
+and be answered; past it each one is stopped and its client gets `57P01`
+(`admin_shutdown`). A second SIGTERM, or `--drain-timeout 0`, stops them at
+once. Whatever stops the router must wait longer than the timeout: the
+Docker Compose stack gives `pg-router` 40 seconds (`stop_grace_period`),
+the packages' `bintrail-pg-router.service` 45 (`TimeoutStopSec`). Turning the port off in the web
+interface, or replacing its password, still ends the connections after 5
+seconds, as before; during a stop it stops the running statements at once.
+
+With `--status-addr`, the same address answers `GET /readyz`, with no
+password: `200 {"ready":true}` while the router is not stopping, the port is
+open, the servers file and the port's settings were read without an error in
+the last 30 seconds, and at the last check (every 30 seconds) at least one
+PostgreSQL server's copy could be read, when any has a snapshot (one that
+cannot be read among others is in the log and in `/status` under
+`copies_unreadable`); otherwise `503`
+with plain reasons that never name a server or carry an error's text (the
+router's log has those). Point a load balancer's or Kubernetes' readiness
+check at it.
 
 
 ### Session settings and query cancel on the PostgreSQL port

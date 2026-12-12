@@ -741,6 +741,13 @@ var docs = map[string]Doc{
 		Example: "512",
 		ReadBy:  "router",
 	},
+	"BINTRAIL_ROUTER_DRAIN_TIMEOUT": {
+		Group:   "router",
+		Text:    "When the router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0 stops them at once, still with 1053. A bare number other than 0 is refused. Keep it a few seconds under the time whatever stops the router waits before it kills it: 40s in the Docker Compose stack (stop_grace_period), 45s under the packages' systemd unit (TimeoutStopSec), 60s in the Helm charts; raise those first to go past 30s.",
+		Default: "30s",
+		Example: "20s",
+		ReadBy:  "router",
+	},
 	"BINTRAIL_ROUTER_MAX_WAIT": {
 		Group:   "router",
 		Text:    "How long a statement waits for a free worker on the copy when all are busy, written with a unit like 30s or 2m. Past it the client gets an error (1040 on a routed connection, 1203 otherwise). A bare number without a unit is refused; empty or 0 means it waits as long as the client stays connected.",
@@ -809,6 +816,13 @@ var docs = map[string]Doc{
 		Text:    "How many CPU threads each statement on the copy may use in the PostgreSQL router, 1 to 16, or auto. auto shares the vCPUs the router may use (a container's CPU limit included) among the workers, rounded up, and the one kept for short statements gets as many: 2 each on 8 vCPUs with 4 workers, 4 with 2. A number is used exactly as it is.",
 		Default: "auto",
 		Example: "4",
+		ReadBy:  "pg-router",
+	},
+	"BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT": {
+		Group:   "pgrouter",
+		Text:    "When the PostgreSQL router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and tells the idle ones the server is shutting down (57P01); past this time each statement still running is stopped and its client gets 57P01 (admin_shutdown). 0 stops them at once, still with 57P01. A bare number other than 0 is refused. Keep it a few seconds under the time whatever stops the router waits before it kills it: 40s in the Docker Compose stack (stop_grace_period), 45s under the packages' systemd unit (TimeoutStopSec); raise those first to go past 30s.",
+		Default: "30s",
+		Example: "20s",
 		ReadBy:  "pg-router",
 	},
 	"BINTRAIL_PG_ROUTER_MAX_CONNECTIONS": {

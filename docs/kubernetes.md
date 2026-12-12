@@ -322,6 +322,7 @@ kubectl -n dbtrail delete secret dbtrail
 | What | What happens |
 |---|---|
 | A pod is deleted or crashes | Kubernetes starts it again and capture goes on from its position |
+| The router is stopped (a pod deleted, an upgrade) | Reports in flight get up to 30 seconds to finish (`--drain-timeout`, `BINTRAIL_ROUTER_DRAIN_TIMEOUT` in `router.env`), then error 1053; the pod's 60-second grace period covers that. The router shares `dbtrail-0` with capture, so while a report finishes the new pod waits: up to 30 seconds more with the port closed to new clients and capture paused (nothing is lost; capture goes on from its position). See [Stopping the router](time-travel-sql.md#stopping-the-router-the-drain-and-readyz) |
 | The history store is away | Capture waits. What your MySQL writes meanwhile is captured afterwards, if its binary logs still hold it |
 | A node dies | A StatefulSet does not start a pod elsewhere while the node may still run it: that is what keeps two captures apart. On EKS a stopped instance needed nothing by hand. See below |
 

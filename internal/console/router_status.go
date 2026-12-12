@@ -2,7 +2,9 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math"
 	"slices"
@@ -101,7 +103,20 @@ func (q *SQLOnCopy) snapshotTimeWhy(ctx context.Context) (time.Time, error) {
 // opens nothing: a server is resolved as a connection to it would resolve
 // it.
 func (s *Server) CopySnapshots(ctx context.Context) map[string]time.Time {
+	at, _ := s.CopyStates(ctx)
+	return at
+}
+
+// CopyStates is CopySnapshots with the servers whose copy is there and
+// could not be read, by server id, each with why (#3585: a router that
+// cannot read a server's copy would send that server's heavy reports to its
+// source). A server that cannot be resolved, or has no SQL on the copy, is in
+// neither: that is not this copy failing, and every router would fail it the
+// same way. A server with no snapshot yet, its copy's folder not made yet
+// included, is in neither either.
+func (s *Server) CopyStates(ctx context.Context) (at map[string]time.Time, unreadable map[string]error) {
 	out := map[string]time.Time{}
+	unreadable = map[string]error{}
 	for _, e := range s.cm.reg.List() {
 		// A server left out for a fault reads, to whoever watches the
 		// result, like one that never had a copy: the log tells them apart.
@@ -115,16 +130,22 @@ func (s *Server) CopySnapshots(ctx context.Context) map[string]time.Time {
 			slog.Debug("copy snapshots: a server has no SQL on the copy", "server", e.ID, "reason", why)
 			continue
 		}
-		at, err := q.snapshotTimeWhy(ctx)
+		when, err := q.snapshotTimeWhy(ctx)
 		if err != nil {
 			slog.Debug("copy snapshots: a server's copy could not be read, so its snapshot time is not known", "server", e.ID, "error", err)
+			// No snapshot and no archive yet, or a folder that is not there
+			// yet: a server whose first copy was not taken. Nothing
+			// published, nothing to read.
+			if ctx.Err() == nil && !errors.Is(err, errNoViewSources) && !errors.Is(err, fs.ErrNotExist) {
+				unreadable[e.ID] = err
+			}
 			continue
 		}
-		if !at.IsZero() {
-			out[e.ID] = at
+		if !when.IsZero() {
+			out[e.ID] = when
 		}
 	}
-	return out
+	return out, unreadable
 }
 
 // RouterNumbers is what a router tells whoever asks over HTTP (#2318): who
@@ -411,6 +432,11 @@ type RouterStatusDoc struct {
 	// and the snapshot times are then the last ones known, not the
 	// current ones.
 	CopySnapshotsReadAt string `json:"copy_snapshots_read_at,omitempty"`
+	// CopiesUnreadable is the servers, by registry id, whose copy has a
+	// snapshot and could not be read at the last reading (#3585), sorted;
+	// absent when none. Why is in the router's log. One alone does not make
+	// the router not ready (/readyz): only every copy unreadable does.
+	CopiesUnreadable []string `json:"copies_unreadable,omitempty"`
 	// Fresh says BINTRAIL_SQL_TAILS=on puts every server in fresh mode: the
 	// port lays each table's newest captured changes over its snapshot.
 	// False says it does not, and each server's sql_mode is then its own.
