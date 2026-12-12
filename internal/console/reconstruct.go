@@ -186,6 +186,11 @@ type capabilitiesResponse struct {
 	// only renames or annotates what one shows. Defaults to "mysql" when the
 	// bundle can't be resolved, so a degraded console reads as the common case.
 	Source string `json:"source"`
+	// Install says how DBTrail was installed on this machine (#3612):
+	// "kubernetes", "container" or "system" (install-server.sh's history
+	// store), omitted when it cannot tell. Presentation only, like Source:
+	// advice that names a setting to change names the one this install has.
+	Install string `json:"install,omitempty"`
 }
 
 // authCapsInfo tells the authenticated SPA how it got in and whether a
@@ -251,7 +256,8 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		Series:    s.series != nil,
 		// Default until the bundle resolves: a degraded console renders MySQL
 		// vocabulary (the common case), never a blank source.
-		Source: sourceMySQL,
+		Source:  sourceMySQL,
+		Install: installKind(),
 	}
 	if b, err := s.resolve(r); err == nil {
 		// A per-session data profile refuses reconstruct/cascade (baseline reads
