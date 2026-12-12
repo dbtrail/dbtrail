@@ -927,7 +927,11 @@ msg=status service=pg-port server=shop interval=1m0s queries=124 dbtrail=110 pos
   source and saves progress. In the web interface the server reads failed
   and retrying for that time, not stalled, and its row still offers Stop:
   capture is running and reconnecting, so Start has nothing to do. To point
-  it at a new address, press Stop, then Edit, then Start. For example:
+  it at a new address, press Stop, then Edit, then Start. The main source of
+  `bintrail-console watch --source-dsn` (the compose stack's `SOURCE_DSN`),
+  which is not in the server list, says the same: `state=failed` while its
+  source is lost or while its stream restarts after an index write deadline,
+  and the usual line again once it saves progress. For example:
 
   ```
   level=WARN msg=status service=capture server=shop interval=1m0s state=failed changes=0 errors=1 behind_s=2588 since_last_save_s=78 retrying=true reason="... (retrying)"

@@ -947,6 +947,9 @@ var routeFlagsGiven []string
 // context, so a single Ctrl-C drains both. The console gets its own index DB
 // connection (the stream owns its own).
 func runUpStreamWithConsole(cmd *cobra.Command, args []string) error {
+	// The status line's word on the main source, which is no supervisor job:
+	// set before the status log and the main stream start (mainsourceline.go).
+	mainSourceStatus = &mainSourceLine{}
 	serverID := upServerID
 	if serverID == 0 {
 		id, err := autoServerID(cmd.Context(), os.Stderr)

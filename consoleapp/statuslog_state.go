@@ -102,6 +102,8 @@ func (m *monitorSupervisor) captureLineIDs() []string {
 
 // startCaptureStatusLog writes capture's status line every interval, with
 // this supervisor's word on each server.
+// watch's main source, which is no job, answers from mainSourceStatus.
 func (m *monitorSupervisor) startCaptureStatusLog(ctx context.Context, nameOf func(string) string) {
-	startCaptureStatusLog(ctx, nameOf, m.captureLine, m.captureLineIDs)
+	state, ids := captureLineWithMain(m.captureLine, m.captureLineIDs, mainSourceStatus)
+	startCaptureStatusLog(ctx, nameOf, state, ids)
 }

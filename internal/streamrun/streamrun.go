@@ -2444,6 +2444,12 @@ type Hooks struct {
 	// reason says why in words (the client's last error, when it logged one).
 	// The next OnCheckpoint or OnIndexed means the source is back.
 	OnSourceLost func(since time.Time, reason string)
+	// OnMetricsSource fires once per pass with the source label this run's
+	// bintrail_stream_* metrics carry: the id a status line keys its words
+	// on. A stream that sets no Config.MetricsSource (watch's main source)
+	// learns it only here, since it is the server identity One resolves;
+	// "default" when that could not be resolved, as on the series.
+	OnMetricsSource func(label string)
 }
 
 // FlavorOnce wraps fn for use as Hooks.OnFlavorResolved by a caller that runs
@@ -2847,6 +2853,11 @@ func oneRun(ctx context.Context, cfg Config) error {
 		metricsSource = bintrailID
 	}
 	metrics := observe.ForSource(metricsSource)
+	if cfg.Hooks != nil && cfg.Hooks.OnMetricsSource != nil {
+		// The label the series carry, "default" included when the server
+		// identity could not be resolved: a status line keys on it.
+		cfg.Hooks.OnMetricsSource(observe.SourceLabel(metricsSource))
+	}
 
 	// ── 4. Schema snapshot + resolver ─────────────────────────────────────────
 	resolver, err := cfg.Deps.EnsureResolver(indexDB, sourceDB, cfg.Deps.ParseSchemaList(cfg.Schemas))

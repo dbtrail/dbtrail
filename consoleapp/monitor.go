@@ -364,12 +364,18 @@ func (j *monitorJob) sourceLostLive() bool {
 // leaves the length out: it would change on every read, and the Overview
 // keys its card on the text. Called with j.mu held.
 func (j *monitorJob) sourceLostMessage(now time.Time) string {
+	return sourceLostText(j.sourceLostSince, j.sourceLostReason, now)
+}
+
+// sourceLostText is sourceLostMessage for any holder of an outage (a job, or
+// watch's main source).
+func sourceLostText(since time.Time, reason string, now time.Time) string {
 	lasted := ""
 	if !now.IsZero() {
-		lasted = " for " + spanWords(now.Sub(j.sourceLostSince))
+		lasted = " for " + spanWords(now.Sub(since))
 	}
 	return fmt.Sprintf("no data from the source%s (since %s): %s. Capture reconnects by itself and resumes from where it stopped when the source is back (retrying)",
-		lasted, j.sourceLostSince.Format(time.RFC3339), j.sourceLostReason)
+		lasted, since.Format(time.RFC3339), reason)
 }
 
 func (j *monitorJob) markLostPosition(detail string) {

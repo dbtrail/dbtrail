@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	drivermysql "github.com/go-sql-driver/mysql"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
@@ -134,6 +134,7 @@ func TestIntegrationSourceLostIsNotProgress_3549(t *testing.T) {
 	}()
 
 	var checkpoints atomic.Int64
+	var label atomic.Value // OnMetricsSource
 	var mu sync.Mutex
 	var lost []string
 	var lostSince []time.Time
@@ -150,7 +151,8 @@ func TestIntegrationSourceLostIsNotProgress_3549(t *testing.T) {
 		SSLMode:    "preferred",
 		Deps:       testStreamDeps(),
 		Hooks: &Hooks{
-			OnCheckpoint: func() { checkpoints.Add(1) },
+			OnCheckpoint:    func() { checkpoints.Add(1) },
+			OnMetricsSource: func(l string) { label.Store(l) },
 			OnSourceLost: func(since time.Time, reason string) {
 				mu.Lock()
 				lost = append(lost, reason)
@@ -179,6 +181,11 @@ func TestIntegrationSourceLostIsNotProgress_3549(t *testing.T) {
 	lostCount := func() int { mu.Lock(); defer mu.Unlock(); return len(lost) }
 
 	waitFor("the first checkpoint", 60*time.Second, func() bool { return checkpoints.Load() > 0 })
+	// The label the main source's status line keys on: this run's metrics
+	// label, its server identity when no MetricsSource is set.
+	if l, _ := label.Load().(string); l == "" {
+		t.Error("OnMetricsSource did not fire with the stream's metrics label")
+	}
 	if n := lostCount(); n != 0 {
 		t.Fatalf("a connected stream reported a lost source %d times: %v", n, lost)
 	}
