@@ -384,7 +384,7 @@ func plainText(q string) string {
 
 // catalogRefusal is the error of a catalog statement this port does not
 // recognize.
-var catalogRefusal = &pgErr{"0A000", "this statement reads the system catalog (pg_catalog or information_schema), which this port answers only for the statements psql, JDBC, SQLAlchemy and Grafana send to list schemas, tables and columns; " +
+var catalogRefusal = &pgErr{"0A000", "this statement reads the system catalog (pg_catalog or information_schema), which this port answers only for the statements psql, JDBC, SQLAlchemy, Grafana and Metabase send to list schemas, tables and columns; " +
 	"it is not run on the copy, whose engine has a catalog of its own. List the copy's tables with SHOW TABLES, a table's columns with DESCRIBE <table>"}
 
 // --- recognized statements -----------------------------------------------------

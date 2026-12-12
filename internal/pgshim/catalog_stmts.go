@@ -30,7 +30,7 @@ const (
 var catalogStmts []*catalogStmt
 
 func init() {
-	for _, st := range catalogStmtList() {
+	for _, st := range append(catalogStmtList(), metabaseCatalogStmts()...) {
 		compileCatalogStmt(st)
 		catalogStmts = append(catalogStmts, st)
 	}
@@ -294,32 +294,7 @@ func catalogStmtList() []*catalogStmt {
 			text: `SELECT * FROM (SELECT n.nspname,c.relname,a.attname,a.atttypid,a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull,a.atttypmod,a.attlen,t.typtypmod,row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum, nullif(a.attidentity, '') as attidentity,nullif(a.attgenerated, '') as attgenerated,pg_catalog.pg_get_expr(def.adbin, def.adrelid) AS adsrc,dsc.description,t.typbasetype,t.typtype FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid) JOIN pg_catalog.pg_attribute a ON (a.attrelid=c.oid) JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) LEFT JOIN pg_catalog.pg_attrdef def ON (a.attrelid=def.adrelid AND a.attnum = def.adnum) LEFT JOIN pg_catalog.pg_description dsc ON (c.oid=dsc.objoid AND a.attnum = dsc.objsubid) LEFT JOIN pg_catalog.pg_class dc ON (dc.oid=dsc.classoid AND dc.relname='pg_class') LEFT JOIN pg_catalog.pg_namespace dn ON (dc.relnamespace=dn.oid AND dn.nspname='pg_catalog') WHERE c.relkind in ('r','p','v','f','m') and a.attnum > 0 AND NOT a.attisdropped$w) c WHERE true$w ORDER BY nspname,c.relname,attnum`,
 			cols: []catCol{{"nspname", oidName}, {"relname", oidName}, {"attname", oidName}, {"atttypid", oidOID}, {"attnotnull", oidBool}, {"atttypmod", oidInt4}, {"attlen", oidInt2}, {"typtypmod", oidInt4},
 				{"attnum", oidInt8}, {"attidentity", oidChar}, {"attgenerated", oidChar}, {"adsrc", oidText}, {"description", oidText}, {"typbasetype", oidOID}, {"typtype", oidChar}},
-			rows: func(v *catalogView, m []string) ([][]any, *pgErr) {
-				f, perr := relFilterOf(strings.TrimPrefix(strings.TrimSpace(m[0]), "and "))
-				if perr != nil {
-					return nil, perr
-				}
-				colRe, perr := optionalLike(m[1], "attname")
-				if perr != nil {
-					return nil, perr
-				}
-				var out [][]any
-				for i := range v.rels {
-					r := &v.rels[i]
-					if r.kind != 'r' || !f.keep(v, r) {
-						continue
-					}
-					for n, c := range r.table.Columns {
-						if colRe != nil && !colRe.MatchString(c.Name) {
-							continue
-						}
-						t, info, _ := typeOf(c)
-						out = append(out, []any{r.schema, r.name, c.Name, t.oid, c.NotNull, int(t.typmod), info.length, -1, n + 1,
-							nullIfEmpty(c.Identity), nil, nullIfEmpty(c.Default), nil, uint32(0), byte('b')})
-					}
-				}
-				return out, nil
-			}},
+			rows: jdbcColumnRows},
 		{name: "JDBC getPrimaryKeys",
 			text: `SELECT result.TABLE_CAT, result.TABLE_SCHEM, result.TABLE_NAME, result.COLUMN_NAME, result.KEY_SEQ, result.PK_NAME FROM (SELECT NULL AS TABLE_CAT, n.nspname AS TABLE_SCHEM, ct.relname AS TABLE_NAME, a.attname AS COLUMN_NAME, (information_schema._pg_expandarray(i.indkey)).n AS KEY_SEQ, ci.relname AS PK_NAME, information_schema._pg_expandarray(i.indkey) AS KEYS, a.attnum AS A_ATTNUM FROM pg_catalog.pg_class ct JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid) JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) JOIN pg_catalog.pg_index i ON ( a.attrelid = i.indrelid) JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) WHERE true$w AND i.indisprimary ) result where result.A_ATTNUM = (result.KEYS).x ORDER BY result.table_name, result.pk_name, result.key_seq`,
 			cols: []catCol{{"table_cat", oidText}, {"table_schem", oidName}, {"table_name", oidName}, {"column_name", oidName}, {"key_seq", oidInt4}, {"pk_name", oidName}},
