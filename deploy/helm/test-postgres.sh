@@ -336,7 +336,9 @@ count "$dep" "- {name: state, mountPath: /var/lib/bintrail, readOnly: true}" 1
 count "$dep" "runAsNonRoot: true" 1
 count "$dep" 'drop: ["ALL"]' 1
 count "$dep" "resourceFieldRef: {containerName: router, resource: limits.memory}" 1
-is "$(gomem "$(script "exec bintrail-console pg-router" "$dep")" 4800000000)" 4000000000 "a router pod at its default 4800M"
+# (Without the wait for the status token, checked below: here it would wait
+# for a file this machine does not have.)
+is "$(gomem "$(script "exec bintrail-console pg-router" "$dep" | grep -v router-status-token)" 4800000000)" 4000000000 "a router pod at its default 4800M"
 hasblock "$sts" "- name: BINTRAIL_CONSOLE_PG_ROUTER_URL
               value: \"dns+http://t-port-routers:9092\""
 port_svc=$(doc "$r1" Service t-postgres)

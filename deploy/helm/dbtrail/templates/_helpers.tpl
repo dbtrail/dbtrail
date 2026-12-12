@@ -183,8 +183,6 @@ they spread, and these have to be together. (dict "root" $ "router" bool) */}}
 {{- end }}
 {{- include "dbtrail.placement" $place }}
 {{- end }}
-{{- include "dbtrail.placement" $place }}
-{{- end }}
 
 {{/* Where a pod may run, from its block of values (server or historyStore):
 nodeSelector, tolerations, affinity, topologySpreadConstraints. Each only when

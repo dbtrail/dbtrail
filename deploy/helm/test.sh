@@ -52,16 +52,16 @@ count "$ext" "updateStrategy: {type: RollingUpdate}" 1
 # Not in a comment: the templates explain why these are not used.
 yaml=$(grep -v '^[[:space:]]*#' <<<"$all")
 for w in OnDelete Parallel maxUnavailable partition; do hasnot "$yaml" "$w"; done
-# Nothing runs as root: two pods, four containers (web-login, console, router,
-# history store) in $all; one pod and three containers in $ext.
+# Nothing runs as root: two pods, five containers (status-token, web-login,
+# console, router, history store) in $all; one pod and four containers in $ext.
 count "$all" "runAsNonRoot: true" 2
 count "$ext" "runAsNonRoot: true" 1
 count "$all" "runAsUser: 999" 2
 count "$ext" "runAsUser: 999" 1
-count "$all" 'drop: ["ALL"]' 4
-count "$ext" 'drop: ["ALL"]' 3
-count "$all" "allowPrivilegeEscalation: false" 4
-count "$ext" "allowPrivilegeEscalation: false" 3
+count "$all" 'drop: ["ALL"]' 5
+count "$ext" 'drop: ["ALL"]' 4
+count "$all" "allowPrivilegeEscalation: false" 5
+count "$ext" "allowPrivilegeEscalation: false" 4
 # Two minutes of TCP keepalive in the history store's pod.
 count "$all" "{name: net.ipv4.tcp_keepalive_time, value: \"60\"}" 1
 count "$all" "{name: net.ipv4.tcp_keepalive_intvl, value: \"10\"}" 1
