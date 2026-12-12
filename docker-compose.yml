@@ -122,6 +122,17 @@ services:
     command:
       - |
         set -e
+        # The token the web interface sends to the pg-router's /status, which
+        # is served on the compose network and so asks for one (#3585). Made
+        # on every start where it is missing, an existing installation's too.
+        t=/secret/router_status_token
+        if [ ! -s "$$t" ]; then
+          od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$$t"
+          if [ ! -s "$$t" ]; then echo "FATAL: failed to write the router status token" >&2; rm -f "$$t"; exit 1; fi
+          chown 999:999 "$$t"
+          chmod 0600 "$$t"
+          echo "Generated a random token for the pg-router's status (stored in the bintrail-index-secret volume)."
+        fi
         f=/secret/index_password
         if [ -s "$$f" ]; then exit 0; fi   # already seeded; password is fixed at datadir init
         if [ -n "$$INDEX_MYSQL_ROOT_PASSWORD" ]; then
@@ -456,6 +467,8 @@ services:
       # answered in. PG_ROUTER_URL= (empty) in .env: the page says it cannot
       # be shown.
       BINTRAIL_CONSOLE_PG_ROUTER_URL: ${PG_ROUTER_URL-http://pg-router:9092}
+      # The token that status asks for, made by index-init (#3585).
+      BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE: /run/secret/router_status_token
       # Memory each SQL statement on the copy may use (#2210). Empty = the
       # value saved in the web interface (Settings, MySQL clients), else 2GB;
       # set here, it wins and that panel only shows it.
@@ -996,9 +1009,11 @@ services:
       # Its status, per server: which side answered and why, and each
       # server's mode, read by the web interface (PG_ROUTER_URL above). On
       # the compose network only (pg-router:9092), not published on the
-      # host; it asks for no password. PG_ROUTER_STATUS_ADDR= (empty) turns
-      # it off.
+      # host. /status asks for the token index-init made (#3585), which the
+      # web interface sends; /metrics asks for none. PG_ROUTER_STATUS_ADDR=
+      # (empty) turns it off.
       BINTRAIL_PG_ROUTER_STATUS_ADDR: ${PG_ROUTER_STATUS_ADDR-:9092}
+      BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE: /run/secret/router_status_token
       # Off unless PG_ROUTER_STATUS_STATEMENTS=true in .env: a row per
       # statement shape and side in that status (values blanked), with counts.
       # It names your tables and columns, and the status address asks for no
@@ -1036,6 +1051,11 @@ services:
     volumes:
       - ./dbtrail-config:/etc/dbtrail-config   # the option file (#2671), see the bintrail service
       - bintrail-state:/var/lib/bintrail:ro
+      # The status token only (#3585): this service reads no password there.
+      - bintrail-index-secret:/run/secret:ro
+    depends_on:
+      index-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # ── Time-travel SQL terminal (opt-in `flashback` profile) ─

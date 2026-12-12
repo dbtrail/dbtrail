@@ -197,7 +197,7 @@ func (f *fakeRouter) server(t *testing.T) *httptest.Server {
 
 func routerDoc(t *testing.T, since string, servers map[string]RouterServerNumbers) string {
 	t.Helper()
-	d := RouterStatusDoc{Version: 1, Listen: ":3309", ReadOnly: true, CostThreshold: 10000, ScanRows: 100000,
+	d := RouterStatusDoc{Version: 1, Listen: ":3309", ReadOnly: true, CostThreshold: 10000, ScanRows: 100000, PerServerMode: true, FreshByDefault: true,
 		RouterNumbers: RouterNumbers{CountingSince: since, Servers: servers,
 			Pool: &RouterPoolNumbers{Workers: 4, Running: 1, ThreadsEach: 2, MemoryEach: "2048MiB", StatementsPerWorker: 500}}}
 	data, err := json.Marshal(d)

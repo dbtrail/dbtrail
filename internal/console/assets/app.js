@@ -12447,7 +12447,22 @@ function routerModeWhere(st) {
     : " It is set where the router starts: remove SQL_FRESH from the compose .env and run docker compose up -d router to choose each server's mode on its Snapshots page.";
 }
 
+// sqlModeModel is sqlModeModelOne, with what several routers add (#3585):
+// how many there are and in what state, and a mode they do not all say.
 function sqlModeModel(cur, rt, mayWrite) {
+  const out = sqlModeModelOne(cur, rt, mayWrite);
+  const fm = routerFleetModel(rt);
+  if (!fm) return out;
+  const R = cur && cur.flavor === "postgres" ? "PostgreSQL routers" : "Routers";
+  out.state += " " + R + ": " + fm.summary.replace(/^[^:]*: /, "");
+  if (cur && Array.isArray(rt.routers_differ) && rt.routers_differ.includes("sql_mode of " + cur.id)) {
+    out.state += " They do not all say the same mode for this server: shown is the first one's. One that says otherwise reads other files, or was not restarted after a change.";
+    out.tone = "warn";
+  }
+  return out;
+}
+
+function sqlModeModelOne(cur, rt, mayWrite) {
   // A PostgreSQL server's mode is applied by the PostgreSQL router (rt is
   // then GET /api/pg-router), a MySQL or MariaDB server's by the router.
   const pg = !!cur && cur.flavor === "postgres";
@@ -17619,6 +17634,60 @@ function routerSides(m) {
   return wrap;
 }
 
+// routerFleetModel (#3585): GET /api/router's or /api/pg-router's list of
+// routers, in words, when the port is served by several (a list of
+// addresses, or a name that resolves to one per pod). Null when the view
+// lists none: one router, the panel as before. Each row is a router's
+// address, its state in a word, and what it finished or why it gave
+// nothing; a router that gave nothing is never drawn as one that answered
+// zero statements. Pure, for the tests.
+const ROUTER_STATE_WORD = { ready: "Ready", not_ready: "Not ready", unknown: "Answering", no_answer: "No answer" };
+function routerFleetModel(view) {
+  const rs = view && Array.isArray(view.routers) ? view.routers : null;
+  if (!rs) return null;
+  const n = (v, one, many) => (v || 0) + " " + ((v || 0) === 1 ? one : many);
+  const done = (t) => n(t.statements, "statement", "statements") + ", " + n(t.errors, "error", "errors") + (t.refused ? ", " + t.refused + " refused" : "");
+  const rows = rs.map((r) => {
+    const where = String(r.url || "").replace(/^(dns\+)?https?:\/\//, "$1").replace(/\/status$/, "");
+    let detail;
+    if (r.state === "no_answer") detail = r.error || "it gave no numbers";
+    else {
+      detail = done(r);
+      if (r.state === "not_ready") detail += ". Not ready" + (Array.isArray(r.reasons) && r.reasons.length ? ": " + r.reasons.join("; ") : "");
+      if (r.state === "unknown") detail += ". It does not say whether it is ready: it is older than readiness";
+    }
+    return { where: where, state: r.state, word: ROUTER_STATE_WORD[r.state] || String(r.state || ""), detail: detail };
+  });
+  const parts = [];
+  for (const [st, w] of [["ready", "ready"], ["not_ready", "not ready"], ["unknown", "answering, readiness not known"], ["no_answer", "not answering"]]) {
+    const c = rs.filter((r) => r.state === st).length;
+    if (c) parts.push(c + " " + w);
+  }
+  const summary = rs.length ? n(rs.length, "router", "routers") + ": " + parts.join(", ") + "." : "No router was found to ask.";
+  const t = view.routers_total;
+  const total = t ? "Together, since each one started: " + done(t) + "." : "";
+  const notAsked = view.routers_not_asked ? view.routers_not_asked + " more were not asked: at most 64 are." : "";
+  const differ = Array.isArray(view.routers_differ) && view.routers_differ.length
+    ? "The routers do not all say the same " + view.routers_differ.join(", ") + ". Shown is the first one's. A router that says otherwise reads other files, or was not restarted after a change."
+    : "";
+  return { rows: rows, summary: summary, total: total, notAsked: notAsked, differ: differ };
+}
+
+// routerFleetBlock draws routerFleetModel, or null for one router.
+function routerFleetBlock(view) {
+  const m = routerFleetModel(view);
+  if (!m) return null;
+  const box = el("div", { class: "cn-rt-fleet" });
+  box.append(el("p", { class: "form-hint" }, el("b", { text: "Routers. " }), m.summary));
+  if (m.rows.length) {
+    const ul = el("ul", { class: "form-hint", style: "margin:4px 0 0 18px; padding:0" });
+    for (const r of m.rows) ul.append(el("li", { class: "cn-rt-" + r.state }, el("b", { text: r.word }), " · " + r.where + " · " + r.detail));
+    box.append(ul);
+  }
+  for (const line of [m.total, m.notAsked, m.differ]) if (line) box.append(el("p", { class: "form-hint", text: line }));
+  return box;
+}
+
 // routerNumbers (#2318) draws routerLines inside the MySQL port's panel,
 // with a Refresh (refresh asks again and redraws the whole panel) and the
 // reasons folded under it. A router that did not answer is said in the open;
@@ -17641,10 +17710,14 @@ function routerNumbers(view, cur, refresh) {
   const again = el("button", { class: "btn btn-sm", type: "button", text: "Refresh" });
   again.onclick = () => { again.disabled = true; refresh(); };
   const links = el("div", { class: "cn-links" }, again);
-  if (down) return el("div", { class: "cn-rt" }, ...rows, links);
+  // Several routers (#3585): each one's state, in the open, since one that
+  // does not answer is what the reader must see.
+  const fleet = routerFleetBlock(view);
+  if (down) return el("div", { class: "cn-rt" }, ...rows, ...(fleet ? [fleet] : []), links);
   const t = view.status && cur && view.status.servers && view.status.servers[cur.id];
   const reasons = Object.entries((t && t.reasons) || {}).sort((x, y) => y[1] - x[1]);
   const out = el("div", { class: "cn-rt" }, cnFine("The router's numbers", ...rows, links));
+  if (fleet) out.append(fleet);
   if (reasons.length) {
     const ul = el("ul", { class: "form-hint", style: "margin:4px 0 0 18px; padding:0" });
     for (const [key, n] of reasons) ul.append(el("li", { text: n + " × " + (ROUTER_REASON_TEXT[key] || ROUTE_REASON_TEXT[key] || key) }));

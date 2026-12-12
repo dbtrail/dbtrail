@@ -2,12 +2,16 @@ package consoleapp
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v2"
 )
 
 // #3585: which status addresses serve this machine only.
@@ -149,5 +153,55 @@ func TestPGStatusGuardWords(t *testing.T) {
 	t.Setenv(pgStatusTokenEnv, "x")
 	if w := newPGStatusGuard(":9092").words(); !strings.Contains(w, "asks for the token") || strings.Contains(w, "x ") {
 		t.Errorf("token: %s", w)
+	}
+}
+
+// docker-compose.yml serves the pg-router's status on the compose network,
+// beyond the container's own machine, so it must ask for a token (#3585):
+// index-init makes it before it may exit early (an existing installation's
+// password is already there), and both sides read the same file.
+func TestCompose_pgRouterStatusToken(t *testing.T) {
+	data, err := os.ReadFile("../docker-compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			Command     []string       `yaml:"command"`
+			Environment map[string]any `yaml:"environment"`
+			Volumes     []string       `yaml:"volumes"`
+			DependsOn   map[string]struct {
+				Condition string `yaml:"condition"`
+			} `yaml:"depends_on"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/run/secret/router_status_token"
+	pg, console := doc.Services["pg-router"], doc.Services["bintrail"]
+	if addr := fmt.Sprint(pg.Environment["BINTRAIL_PG_ROUTER_STATUS_ADDR"]); statusAddrLocal(strings.TrimSuffix(strings.TrimPrefix(addr, "${PG_ROUTER_STATUS_ADDR-"), "}")) {
+		t.Fatalf("the compose status address is local (%s): this test no longer guards anything", addr)
+	}
+	if pg.Environment[pgStatusTokenFileEnv] != path || console.Environment["BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE"] != path {
+		t.Errorf("pg-router %v, bintrail %v: both must read %s", pg.Environment[pgStatusTokenFileEnv], console.Environment["BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE"], path)
+	}
+	for name, vols := range map[string][]string{"pg-router": pg.Volumes, "bintrail": console.Volumes} {
+		if !slices.Contains(vols, "bintrail-index-secret:/run/secret:ro") {
+			t.Errorf("%s does not mount the secret volume read-only: %v", name, vols)
+		}
+	}
+	if pg.DependsOn["index-init"].Condition != "service_completed_successfully" {
+		t.Errorf("pg-router starts before index-init made the token: %+v", pg.DependsOn)
+	}
+	script := strings.Join(doc.Services["index-init"].Command, "\n")
+	made, exit := strings.Index(script, "/secret/router_status_token"), strings.Index(script, "exit 0")
+	if made < 0 || exit < 0 || made > exit {
+		t.Errorf("index-init must make the token before its early exit:\n%s", script)
+	}
+	for _, want := range []string{"chown 999:999 \"$$t\"", "chmod 0600 \"$$t\"", "[ ! -s \"$$t\" ]"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("index-init lacks %s", want)
+		}
 	}
 }
