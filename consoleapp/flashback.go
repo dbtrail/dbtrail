@@ -114,6 +114,15 @@ type flashbackConfig struct {
 	// replication statements (#3257), even while the port is turned off.
 	// nil: no such login (the router was not told where the console is).
 	Admin *adminLogin
+	// Drain, when set, is the router's stop (port_drain.go, #3585): when
+	// the port's context ends after Drain began, idle connections are
+	// closed and running statements get Drain's timeout to finish, then
+	// end with 1053. A context that ends without it (the password
+	// withdrawn, the port turned off) closes every connection at once, as
+	// it does with Drain nil, which is the port inside watch.
+	Drain *portDrain
+	// drainPort is serveFlashback's set of connections for Drain.
+	drainPort *flashbackDrain
 }
 
 const (
@@ -226,6 +235,32 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	// The connections end with ctx, unless the router drains them
+	// (flashback_drain.go): then they end when the drain says so, and ctx
+	// ending without a drain begun ends them at once, as before.
+	connCtx := ctx
+	if cfg.Drain != nil {
+		var closeAll context.CancelFunc
+		connCtx, closeAll = context.WithCancel(context.WithoutCancel(ctx))
+		cfg.drainPort = newFlashbackDrain(cfg.Drain)
+		drained := make(chan struct{})
+		// Runs before wg.Wait: the drain ends the connections it waits for.
+		defer func() { <-drained }()
+		go func() {
+			defer close(drained)
+			<-ctx.Done()
+			// A port closed from the web interface closes its connections
+			// at once, even when a stop began a moment after: the cause
+			// says which came first.
+			if cfg.Drain.draining() && !errors.Is(context.Cause(ctx), errPortWithdrawn) {
+				cfg.drainPort.run(logger, closeAll)
+			}
+			closeAll()
+		}()
+	}
 
 	// cfg.MaxConns bounds the clients connected at once, the way the
 	// standalone shim's --max-connections does (#3162): a place is taken
@@ -239,9 +274,6 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 		connSem = make(chan struct{}, cfg.MaxConns)
 		pre = newPreLoginSet()
 	}
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
 	refusedLog := refusalLog{every: flashbackRefusedLogEvery}
 	var backoff time.Duration
 	for {
@@ -285,7 +317,7 @@ func serveFlashback(ctx context.Context, srv *console.Server, ln net.Listener, c
 					pre.ended(p)
 				}()
 			}
-			handleFlashbackConn(ctx, srv, c, mysrv, creds, gate, cfg, logger)
+			handleFlashbackConn(connCtx, srv, c, mysrv, creds, gate, cfg, logger)
 		}(conn)
 	}
 }
@@ -377,6 +409,19 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 	defer stop()
 	stopCloser := context.AfterFunc(connCtx, func() { _ = c.Close() })
 	defer stopCloser()
+	// What the connection's statements run under. With the router's drain
+	// (flashback_drain.go) it is a context of its own, so the drain can stop
+	// a statement and still answer it with 1053 over the open socket:
+	// connCtx ending closes the socket.
+	stmtCtx := connCtx
+	var drain *connDrain
+	if cfg.drainPort != nil {
+		var cutStmt context.CancelCauseFunc
+		stmtCtx, cutStmt = context.WithCancelCause(connCtx)
+		defer cutStmt(nil)
+		drain = cfg.drainPort.add(func() { _ = c.Close() }, cutStmt)
+		defer cfg.drainPort.remove(drain)
+	}
 
 	// Before the handshake checks the password: a connection opened with
 	// an application login is served only if no login changed since
@@ -427,6 +472,9 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 			proxy.admin, proxy.adminVia = s, cfg.Admin
 			proxy.user, proxy.loginServer = mysqlConn.GetUser(), console.AdminLoginKey
 			session := shim.NewSession(mysqlConn, proxy)
+			if drain != nil {
+				session.SetDrainer(drain)
+			}
 			for {
 				if err := session.HandleCommand(); err != nil {
 					logFlashbackConnEnd(logger, "flashback admin connection ended", err, "remote", c.RemoteAddr(), "user", proxy.user)
@@ -448,7 +496,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 	// another method than the port's (--default-auth) has none here, and gets
 	// no note.
 	proxy.terminal = shim.TerminalClient(mysqlConn.Attributes())
-	untrack, err := bindFlashbackHandler(connCtx, srv, proxy, mysqlConn, mysqlConn.GetUser(), cc.loginServer, loginEpoch, gate, cfg, logger, closeConn)
+	untrack, err := bindFlashbackHandler(stmtCtx, srv, proxy, mysqlConn, mysqlConn.GetUser(), cc.loginServer, loginEpoch, gate, cfg, logger, closeConn)
 	proxy.untrack = untrack
 	// The connection's tracking as it is when it ends: a change of user
 	// replaces it (proxy.rebind).
@@ -472,7 +520,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 			proxy.inner = nil
 		}
 		proxy.fail, proxy.onPanic, proxy.pendingDB, proxy.currentDB = nil, nil, "", ""
-		u, err := bindFlashbackHandler(connCtx, srv, proxy, mysqlConn, user, t.loginServer, t.epoch, gate, cfg, logger, closeConn)
+		u, err := bindFlashbackHandler(stmtCtx, srv, proxy, mysqlConn, user, t.loginServer, t.epoch, gate, cfg, logger, closeConn)
 		proxy.untrack = u
 		if err != nil {
 			return err
@@ -506,6 +554,9 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 	}()
 
 	session := shim.NewSession(mysqlConn, proxy)
+	if drain != nil {
+		session.SetDrainer(drain)
+	}
 	for {
 		if err := session.HandleCommand(); err != nil {
 			logFlashbackConnEnd(logger, "flashback connection ended", err, "remote", c.RemoteAddr(),
@@ -528,6 +579,10 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 func logFlashbackConnEnd(logger *slog.Logger, msg string, err error, attrs ...any) {
 	switch {
 	case errors.Is(err, net.ErrClosed):
+	case errors.Is(err, shim.ErrServerShutdown):
+		// The router's drain ended it (flashback_drain.go), which logs
+		// what it did once for the port.
+		logger.Debug(msg, append([]any{"err", err.Error()}, attrs...)...)
 	case errors.Is(err, shim.ErrChangeUserRefused):
 		logger.Warn(msg, append([]any{"err", err.Error()}, attrs...)...)
 	case shim.ClientEnded(err):

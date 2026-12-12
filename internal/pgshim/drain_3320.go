@@ -27,8 +27,11 @@ import (
 // told and closed. One that does not give the connection back drainHardStop
 // later is closed without a word, and that is logged as a warning. A
 // connection that has not been told its login succeeded is closed at once,
-// as before: it was never let in. The whole shutdown stays inside Docker's
-// 10 s stop: drainGrace + drainHardStop + drainWrite (TestDrain_fitsDockerStop).
+// as before: it was never let in. With the default grace the whole shutdown
+// stays inside Docker's 10 s stop: drainGrace + drainHardStop + drainWrite
+// (TestDrain_fitsDockerStop). A port given its own grace (Config.DrainGrace,
+// the PostgreSQL router's --drain-timeout, #3585) takes that instead, and
+// whatever stops it must wait for it.
 
 // The production values; tests lower drainGrace, never these.
 const (
@@ -65,6 +68,8 @@ type drainStats struct {
 	unspoken    atomic.Int64 // closed without a word: the statement did not give the connection back
 	writeFailed atomic.Int64 // the 57P01 could not be written (the client had left, or read nothing)
 	beforeLogin atomic.Int64 // closed before their login was confirmed, as before
+	grace       atomic.Int64 // the grace the shutdown gave, as a time.Duration
+	graceSet    atomic.Bool  // grace was stored: a connection's shutdown began
 }
 
 func (d *drainStats) log(logger *slog.Logger) {
@@ -75,10 +80,14 @@ func (d *drainStats) log(logger *slog.Logger) {
 	if told+unspoken+failed+before == 0 {
 		return
 	}
+	grace := drainGrace
+	if d.graceSet.Load() {
+		grace = time.Duration(d.grace.Load())
+	}
 	args := []any{"connections", told + unspoken + failed + before, "told", told,
 		"statements_finished", d.waited.Load(), "statements_stopped", d.stopped.Load(),
 		"closed_without_a_word", unspoken, "not_told_write_failed", failed, "closed_before_login", before,
-		"grace", drainGrace}
+		"grace", grace}
 	if unspoken+failed > 0 {
 		logger.Warn("pgshim: the port shut down; some connections could not be told so (57P01)", args...)
 		return
@@ -112,6 +121,9 @@ type drain struct {
 	entered atomic.Uint64
 	stop    func()                  // closes the connection
 	cut     context.CancelCauseFunc // stops the session's statements
+	// graceFor and now are the port's Config.DrainGrace and DrainNow.
+	graceFor func() (time.Duration, bool)
+	now      <-chan struct{}
 	stats   *drainStats
 	logger  *slog.Logger
 	who     []any // remote and user, for a warning about this connection
@@ -123,6 +135,17 @@ func newDrain(stop func(), cut context.CancelCauseFunc, stats *drainStats, logge
 	}
 	return &drain{gate: make(chan struct{}, 1), done: make(chan struct{}), ended: make(chan struct{}),
 		stop: stop, cut: cut, stats: stats, logger: logger, who: who}
+}
+
+// grace is how long a running statement has to finish: the port's own when
+// it set one, else drainGrace.
+func (d *drain) grace() time.Duration {
+	if d.graceFor != nil {
+		if g, ok := d.graceFor(); ok {
+			return g
+		}
+	}
+	return drainGrace
 }
 
 // enter is the command loop taking the session for what it is about to write
@@ -180,6 +203,9 @@ func (d *drain) leave() {
 // the client and closes the connection.
 func (d *drain) shutdown(be *pgproto3.Backend) {
 	defer close(d.ended)
+	grace := d.grace()
+	d.stats.grace.Store(int64(grace))
+	d.stats.graceSet.Store(true)
 	select {
 	case d.gate <- struct{}{}:
 	default:
@@ -195,14 +221,20 @@ func (d *drain) shutdown(be *pgproto3.Backend) {
 		if hook := drainWaitHook; hook != nil {
 			hook()
 		}
-		t := time.NewTimer(drainGrace)
+		t := time.NewTimer(grace)
+		cutNow := false
 		select {
 		case d.gate <- struct{}{}:
-			t.Stop()
-			if counted() {
-				d.stats.waited.Add(1)
-			}
 		case <-t.C:
+			cutNow = true
+		case <-d.now:
+			cutNow = true
+		}
+		t.Stop()
+		if !cutNow && counted() {
+			d.stats.waited.Add(1)
+		}
+		if cutNow {
 			d.cut(errAdminShutdown)
 			hard := time.NewTimer(drainHardStop)
 			select {
@@ -214,7 +246,7 @@ func (d *drain) shutdown(be *pgproto3.Backend) {
 			case <-hard.C:
 				d.stats.unspoken.Add(1)
 				d.logger.Warn("pgshim: a statement did not stop when the port shut down; its connection is closed without being told why",
-					append([]any{"waited", drainGrace + drainHardStop}, d.who...)...)
+					append([]any{"waited", grace + drainHardStop}, d.who...)...)
 				close(d.done)
 				d.stop()
 				return

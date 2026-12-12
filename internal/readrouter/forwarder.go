@@ -1280,7 +1280,11 @@ func (f *Forwarder) watchStatement(ctx context.Context, stmt string, prepared bo
 	after := context.AfterFunc(ctx, func() {
 		defer close(done)
 		cause := ctx.Err()
-		if errors.Is(cause, context.DeadlineExceeded) && f.StopOnSource && stmt != "" {
+		// A deadline, or a cancellation whose cause asks for it (the
+		// router's stop, #3585): stopped on the source, with the checks
+		// below, rather than left running there for nobody.
+		stop := errors.Is(cause, context.DeadlineExceeded) || errors.Is(context.Cause(ctx), ErrStopOnSource)
+		if stop && f.StopOnSource && stmt != "" {
 			why := f.stopOnSource(stmt, prepared, w, returned)
 			if why == nil {
 				return
@@ -1312,6 +1316,16 @@ func (f *Forwarder) watchStatement(ctx context.Context, stmt string, prepared bo
 	}
 	return w
 }
+
+// ErrStopOnSource, as the cause a statement's context is cancelled with
+// (context.WithCancelCause, wrapped or not), asks for what a deadline gets:
+// the statement is stopped on the source with KILL QUERY, after the same
+// checks (the second connection reached the same server, and its process
+// list shows this connection's thread running this statement under this
+// account). A plain cancellation closes the connection, as a client that
+// left does. The router's stop uses it (#3585): a thread id alone may name
+// another client's connection after a restart or behind a load balancer.
+var ErrStopOnSource = errors.New("the statement is to be stopped on the source")
 
 // errReturned: the statement ended on its own while it was being stopped.
 var errReturned = errors.New("the statement ended on its own")

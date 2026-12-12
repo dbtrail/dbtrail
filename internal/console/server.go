@@ -798,6 +798,8 @@ type Server struct {
 	// (FollowFiles), so its trouble is logged once. Guarded by followMu.
 	followMu    sync.Mutex
 	followNotes map[string]string
+	// followReadAt is FollowedFilesReadAt. Guarded by followMu.
+	followReadAt time.Time
 	// flashback: the embedded MySQL-protocol port's state: where it listens
 	// (Config.FlashbackListen at startup, or the setting saved from the web
 	// interface) and the password that setting carries.

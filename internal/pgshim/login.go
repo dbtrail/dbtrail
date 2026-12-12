@@ -492,6 +492,7 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 		return
 	}
 	sess.drain = newDrain(stop, cutStatements, drained, logger, "remote", c.RemoteAddr().String(), "user", user, "database", database)
+	sess.drain.graceFor, sess.drain.now = cfg.DrainGrace, cfg.DrainNow
 	sess.drain.enter() // held while the login is confirmed; the loop gives it back
 	speak := context.AfterFunc(ctx, func() { sess.drain.shutdown(be) })
 	defer func() {

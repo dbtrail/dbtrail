@@ -56,6 +56,8 @@ type pgRouterStatusDoc struct {
 	SQLModeForcedFrom string `json:"sql_mode_forced_from,omitempty"`
 	FreshByDefault    bool   `json:"fresh_by_default,omitempty"`
 	PerServerMode     bool   `json:"per_server_mode,omitempty"`
+	// CopiesUnreadable: the MySQL router's field of that name (#3585).
+	CopiesUnreadable []string `json:"copies_unreadable,omitempty"`
 	// CopyLanes is the copy's lane for short statements now
 	// (pgrouter_fastlane.go): how many workers are kept for them, and the
 	// long statements that run and wait. Absent when the router keeps none.
@@ -213,7 +215,10 @@ type pgRouteStats struct {
 	lanes *pgCopyLanes
 	// memory, when set, gives the document whether the router's memory fits
 	// the machine (#3296, pgrouter_memory_3296.go).
-	memory     *pgMemoryWatch
+	memory *pgMemoryWatch
+	// copies, when set, gives the document the copies that could not be
+	// read at the last check (#3585, port_ready.go).
+	copies     *routerCopySnapshots
 	mu         sync.Mutex
 	since      time.Time
 	statements bool
@@ -618,6 +623,7 @@ func (r *pgRouteStats) doc(listen string) pgRouterStatusDoc {
 			d.Servers[id] = n
 		}
 	}
+	d.CopiesUnreadable = r.copies.unreadableIDs()
 	return d
 }
 

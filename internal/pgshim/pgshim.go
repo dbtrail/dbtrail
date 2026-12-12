@@ -112,6 +112,14 @@ type Config struct {
 	// never requires it: a client that must not talk in clear text says so
 	// (sslmode=require or stricter). Not changed by the port.
 	TLS *tls.Config
+	// DrainGrace, when set, says how long a statement running when the port
+	// shuts down has to finish (drain_3320.go), read as each connection's
+	// shutdown begins: set false is the default (5 seconds), and 0 stops it
+	// at once. nil: the default.
+	DrainGrace func() (grace time.Duration, set bool)
+	// DrainNow, when closed, ends every grace at once: the statements still
+	// running are stopped and told 57P01. nil: never.
+	DrainNow <-chan struct{}
 }
 
 // Serve accepts PostgreSQL wire-protocol connections until ctx is canceled or
