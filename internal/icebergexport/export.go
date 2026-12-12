@@ -1015,21 +1015,22 @@ func (d *deps) increment(ctx context.Context, schema, tbl string, tm *metadata.T
 	if !dec.Typed() && needsEpochDecoding(tm) {
 		return nil, fmt.Errorf("%s.%s: at least one event in the window could not be decoded against the schema snapshot in effect at its timestamp, so ENUM/SET labels or BLOB/TEXT values would be guessed; run `bintrail snapshot`, check schema_snapshots covers the window, and retry", schema, tbl)
 	}
-	// The first window after a load starts at the baseline's anchor. When
-	// the oldest event the index still holds is AFTER that anchor and this
-	// table's first event is too, the index cannot PROVE it covers the span
-	// between the dump and the start of capture (#781). It cannot disprove it
-	// either: the first row event of a transaction always starts a few bytes
-	// past the position a dump records, so this is the same hedged verdict
-	// the full-table reconstruct gives, carried in the outcome (and the JSON)
-	// rather than only in a log line.
+	// The first window after a load starts at the baseline's anchor. The
+	// index must show it holds every change from there on (#781), or the
+	// outcome (and the JSON) says it cannot, and why (#3613). A warning, not a
+	// refusal: it cannot disprove coverage either.
 	if cur.FromBaseline && first != nil {
-		bmeta := baseline.DumpMetadata{BinlogFile: cur.File, BinlogPos: int64(cur.Pos)}
 		start, startOK := query.OldestIndexedEvent(d.db)
-		if reconstruct.DecideBaselineGap(query.SourceFlavor(d.db), bmeta, *first, start, startOK) == reconstruct.GapVerdictUnproven {
-			res.note += fmt.Sprintf("; the index's oldest surviving event does not reach back to the baseline anchor (%s), so coverage between the dump and the start of capture is unproven", cur.String())
+		var hist indexer.PartitionHistory
+		histErr := errors.New("the index database name is not known")
+		if d.dbName != "" {
+			hist, histErr = indexer.ReadPartitionHistory(ctx, d.db, d.dbName)
+		}
+		if why := coverageGap(query.SourceFlavor(d.db), *cur, *first, start, startOK, hist, histErr); why != "" {
+			res.note += "; coverage between the dump and the start of capture is unproven: " + why
 			slog.Warn("iceberg export: coverage between the baseline anchor and the first indexed event is unproven",
-				"schema", schema, "table", tbl, "anchor", cur.String(), "first_event", fmt.Sprintf("%s:%d", first.BinlogFile, first.StartPos))
+				"schema", schema, "table", tbl, "anchor", cur.String(), "first_event", fmt.Sprintf("%s:%d", first.BinlogFile, first.StartPos),
+				"why", why)
 		}
 	}
 
@@ -1168,6 +1169,16 @@ func streamCheckpoint(ctx context.Context, db *sql.DB) (file string, pos uint64,
 // numbering schemes with no order between them, so that, a name without a
 // number, or an empty one, proves nothing.
 func captureReachedAnchor(file string, pos uint64, cur cursor) bool {
+	if !sameBinlogBase(file, cur.File) {
+		return false
+	}
+	return !binlogBefore(file, pos, cur.File, cur.Pos)
+}
+
+// sameBinlogBase reports whether two binary log names share a base name
+// ("binlog" in "binlog.000008"), the only case in which they can be ordered.
+// A name without a number, or an empty one, shares none.
+func sameBinlogBase(a, b string) bool {
 	base := func(name string) (string, bool) {
 		i := strings.LastIndexByte(name, '.')
 		if i <= 0 || i == len(name)-1 {
@@ -1175,12 +1186,75 @@ func captureReachedAnchor(file string, pos uint64, cur cursor) bool {
 		}
 		return name[:i], true
 	}
-	fb, ok1 := base(file)
-	cb, ok2 := base(cur.File)
-	if !ok1 || !ok2 || fb != cb {
-		return false
+	ab, ok1 := base(a)
+	bb, ok2 := base(b)
+	return ok1 && ok2 && ab == bb
+}
+
+// coverageGap says why the index cannot show that it holds every change
+// between a baseline's anchor and the first event of the window after the
+// load, or "" when it can (#781, #3613). Three things prove it, the first
+// two as reconstruct reads them (reconstruct.DecideBaselineGap):
+//
+//   - this table's first event is at or before the anchor;
+//   - the index's oldest event is, so capture was running then;
+//   - capture STARTED at or before the anchor (partition_history,
+//     capture_from_*, written by a capture with no checkpoint before its
+//     first one, #2606). This is the one a fresh install has: capture is
+//     started, then the dump is taken, and the first change indexed after
+//     it is necessarily past the anchor.
+//
+// A capture start proves where capture began, not that it never stopped;
+// losses after that are on record in stream_state and refused before this
+// (CheckCaptureGapStatus). It is trusted only while the index's history is
+// known, as the console's LossBound does: restore-index keeps the start an
+// earlier capture recorded, but the archives it rebuilt from may lack hours. The start and the anchor are compared as
+// coordinates of one server, as the cursor itself is compared with the
+// index's events: the baseline records no server identity. Under two base
+// names they cannot be ordered, which proves nothing.
+//
+// The capture start is a binary log coordinate in both capture modes: a
+// GTID-mode capture reads the source's position right after its start set,
+// and records none if that read failed.
+func coverageGap(flavor string, anchor cursor, first query.ResultRow, start query.IndexStart, startOK bool,
+	hist indexer.PartitionHistory, histErr error) string {
+
+	bmeta := baseline.DumpMetadata{BinlogFile: anchor.File, BinlogPos: int64(anchor.Pos)}
+	if reconstruct.DecideBaselineGap(flavor, bmeta, first, start, startOK) == reconstruct.GapVerdictNone {
+		return ""
 	}
-	return !binlogBefore(file, pos, cur.File, cur.Pos)
+	at := fmt.Sprintf("%s:%d", anchor.File, anchor.Pos)
+	if histErr == nil && hist.Known && hist.CaptureFromFile != "" {
+		from := fmt.Sprintf("%s:%d", hist.CaptureFromFile, hist.CaptureFromPos)
+		switch {
+		case !sameBinlogBase(hist.CaptureFromFile, anchor.File):
+			return fmt.Sprintf("capture started at %s and the snapshot's position is %s, binary logs under two names that cannot be ordered", from, at)
+		case !binlogBefore(anchor.File, anchor.Pos, hist.CaptureFromFile, hist.CaptureFromPos):
+			return ""
+		default:
+			return fmt.Sprintf("capture started at %s, after the snapshot's position %s, so changes made between the two may be in neither", from, at)
+		}
+	}
+	var why string
+	switch {
+	case histErr != nil:
+		why = fmt.Sprintf("where capture started could not be read (%v)", histErr)
+	case hist.CreatedAt.IsZero():
+		why = "the index does not record where capture started (it was created by an older version)"
+	case !hist.Known:
+		why = "the index's history is not known (it was restored from archives, or its event table was created again), so where capture started does not show what it holds"
+	default:
+		why = "the index does not record where capture started (it was built from binary log files, or capture could not read the source's position when it started)"
+	}
+	switch {
+	case !startOK:
+		return why + ", and its oldest event could not be read"
+	case start.BinlogFile == "":
+		return why + ", and its oldest event has no binary log position"
+	default:
+		return fmt.Sprintf("%s, and its oldest event, %s:%d, is after the snapshot's position %s (older events may have been rotated away)",
+			why, start.BinlogFile, start.StartPos, at)
+	}
 }
 
 // binlogBefore reports whether a is strictly before b in binlog order: the
