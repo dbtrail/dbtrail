@@ -847,7 +847,7 @@ How many SQL statements on the copy the web interface's SQL card runs at once; o
 
 ### `console-router-url`
 
-Address where the MySQL router (bintrail-console router) publishes its numbers, so the web interface can show them on its MySQL clients page: which side answered each server's statements, the age of the copy, the worker pool. An address that cannot be used does not stop the start: it prints a warning and the page shows the problem instead of the numbers.
+Address where the MySQL router (bintrail-console router) publishes its numbers, so the web interface can show them on its MySQL clients page: which side answered each server's statements, the age of the copy, the worker pool. Several routers: a comma-separated list, or an address that starts with dns+ (http only), whose name is looked up at every read and every address it resolves to is asked, such as a Kubernetes headless Service. The page then adds up their numbers and lists each router as ready, not ready or not answering. An address that cannot be used does not stop the start: it prints a warning and the page shows the problem instead of the numbers.
 
 - Default: none: the web interface shows nothing about the router.
 - Example: `console-router-url = http://127.0.0.1:9091`
@@ -856,11 +856,30 @@ Address where the MySQL router (bintrail-console router) publishes its numbers, 
 
 ### `console-pg-router-url`
 
-Address where the PostgreSQL router (bintrail-console pg-router) serves its status (the router's status-addr), so the web interface's Snapshots page can say, for each PostgreSQL server, whether the router answers it in fresh or fast mode. An unusable address only prints a warning; capture starts as usual.
+Address where the PostgreSQL router (bintrail-console pg-router) serves its status (the router's status-addr), so the web interface's Snapshots page can say, for each PostgreSQL server, whether the router answers it in fresh or fast mode. Several routers: a comma-separated list, or an address that starts with dns+ (http only), looked up at every read; each router is listed as ready, not ready or not answering, with what it finished. An unusable address only prints a warning; capture starts as usual.
 
 - Default: none: the page says the mode cannot be shown.
 - Example: `console-pg-router-url = http://127.0.0.1:9092`
 - Environment variable: `BINTRAIL_CONSOLE_PG_ROUTER_URL`
+- Read by: watch.
+
+### `console-pg-router-token`
+
+Token the web interface sends to the PostgreSQL router's /status, as a bearer token: the router's pg-router-status-token. Needed when the router's status-addr is not an address of its own machine.
+
+- Default: none: no token is sent.
+- Example: `console-pg-router-token = a long random string`
+- Environment variable: `BINTRAIL_CONSOLE_PG_ROUTER_TOKEN`
+- Read by: watch.
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
+### `console-pg-router-token-file`
+
+File that holds console-pg-router-token, for a token kept out of the environment (spaces and line ends around it are ignored). Set one of the two, not both.
+
+- Default: none.
+- Example: `console-pg-router-token-file = /run/secret/router_status_token`
+- Environment variable: `BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE`
 - Read by: watch.
 
 ### `console-flashback-listen`
@@ -1067,7 +1086,7 @@ How long a report in the PostgreSQL router waits, when another runs on the copy,
 
 ### `pg-router-status-addr`
 
-Address (host:port) where the PostgreSQL router serves /status (JSON saying, per server, which side answered each statement and why) and /metrics (Prometheus). It asks for no password. The web interface reads it through console-pg-router-url.
+Address (host:port) where the PostgreSQL router serves /status (JSON saying, per server, which side answered each statement and why) and /metrics (Prometheus). On an address of its own machine (127.0.0.1, ::1, localhost) /status asks for no password; on any other it answers only with pg-router-status-token, and refuses every request without one. /metrics asks for none. The web interface reads it through console-pg-router-url.
 
 - Default: none: no status or metrics are served.
 - Example: `pg-router-status-addr = 127.0.0.1:9092`
@@ -1090,6 +1109,25 @@ Address of the web interface (bintrail-console watch), such as http://127.0.0.1:
 - Default: none: the web console's login cannot log in to the port.
 - Example: `pg-router-console-url = http://127.0.0.1:8090`
 - Environment variable: `BINTRAIL_PG_ROUTER_CONSOLE_URL`
+- Read by: pg-router.
+
+### `pg-router-status-token`
+
+Token the PostgreSQL router's /status asks for, as a bearer token (Authorization: Bearer &lt;token&gt;), on any status-addr. Without one, /status is served on an address of the router's own machine only. /metrics and /readyz never ask for it. The web interface sends it with console-pg-router-token.
+
+- Default: none: /status is served on this machine only.
+- Example: `pg-router-status-token = a long random string`
+- Environment variable: `BINTRAIL_PG_ROUTER_STATUS_TOKEN`
+- Read by: pg-router.
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
+### `pg-router-status-token-file`
+
+File that holds pg-router-status-token, for a token kept out of the environment (spaces and line ends around it are ignored). Set one of the two, not both. A file that cannot be read, or holds nothing, makes /status refuse every request.
+
+- Default: none.
+- Example: `pg-router-status-token-file = /run/secret/router_status_token`
+- Environment variable: `BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE`
 - Read by: pg-router.
 
 ## SQL on the copy: routing and fresh mode, both ports

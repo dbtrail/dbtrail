@@ -228,7 +228,7 @@ func TestCompose_onlyIndexUsersMountThePassword(t *testing.T) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	allowed := map[string]bool{"index-init": true, "index-mysql": true, "bintrail": true, "shim": true, "baseline": true}
+	allowed := map[string]bool{"index-init": true, "index-mysql": true, "bintrail": true, "shim": true, "baseline": true, "iceberg-export": true, "iceberg-export-loop": true}
 	seen := 0
 	for name, svc := range doc.Services {
 		for _, v := range svc.Volumes {
