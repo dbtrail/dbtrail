@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v2"
 )
@@ -241,5 +243,43 @@ func TestCompose_onlyIndexUsersMountThePassword(t *testing.T) {
 	}
 	if seen < 2 {
 		t.Fatalf("found %d mounts of bintrail-index-secret: the file's shape changed under this test", seen)
+	}
+}
+
+// The router's status server itself guards /status: the guard is wired where
+// the address is opened, not only defined.
+func TestStartPGRouterStatusGuards(t *testing.T) {
+	t.Setenv(pgStatusTokenEnv, "wired-token")
+	t.Setenv(pgStatusTokenFileEnv, "")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	stop := startPGRouterStatus(addr, map[string]http.Handler{"GET " + routerStatusPath: ok}, &bytes.Buffer{})
+	defer stop()
+	get := func(auth string) int {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+routerStatusPath, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		for range 50 {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+				return resp.StatusCode
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("the status server did not answer on %s", addr)
+		return 0
+	}
+	if c := get(""); c != http.StatusUnauthorized {
+		t.Errorf("no token: %d", c)
+	}
+	if c := get("Bearer wired-token"); c != http.StatusOK {
+		t.Errorf("the token: %d", c)
 	}
 }
