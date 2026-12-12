@@ -188,6 +188,10 @@ func TestIntegrationRouterDrain_aCopyStatementPastTheTimeoutGets1053_3585(t *tes
 func TestIntegrationRouterDrain_aForwardedStatementPastTheTimeoutGets1053_3585(t *testing.T) {
 	r := startDrainRouter3585(t, 2*time.Second)
 	c := pinned(t, r.addr, r.id)
+	var thread int64
+	if err := c.QueryRowContext(context.Background(), "SELECT CONNECTION_ID()").Scan(&thread); err != nil {
+		t.Fatal(err)
+	}
 	got := run(c, "SELECT SLEEP(60)")
 	time.Sleep(500 * time.Millisecond)
 	r.sigterm()
@@ -201,6 +205,13 @@ func TestIntegrationRouterDrain_aForwardedStatementPastTheTimeoutGets1053_3585(t
 	}
 	r.served(t, 10*time.Second)
 	t.Logf("forwarded statement: %v, %v after SIGTERM", err, after.Round(time.Millisecond))
+	// The statement is not left running on the source for nobody: its
+	// connection there goes with the client's.
+	waitUntil(t, "the stopped statement's thread to leave the source", func() bool {
+		var n int
+		_ = r.srcDB.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?", thread).Scan(&n)
+		return n == 0
+	})
 }
 
 // An idle connection inside a transaction it opened on the source is closed
@@ -298,6 +309,11 @@ func TestIntegrationRouterCopyStates_3585(t *testing.T) {
 	notYetID := add("nocopyyet", t.TempDir()+"/made-at-first-copy")
 	brokenID := add("broken", broken)
 	noneID := add("nocopyatall", "")
+	// The copy is fine and the index is away: not this copy failing.
+	idxDown, err := f.owner.Add(console.ServerEntry{Name: "indexdown", DSN: "u:p@tcp(127.0.0.1:1)/idx", SourceDSN: testutil.IntegrationDSN(srcName), BaselineDir: good})
+	if err != nil {
+		t.Fatal(err)
+	}
 	st := f.settings("tok")
 	srv, runner, err := newRouterConsole(st, console.SQLPool{Workers: 1, Threads: 1})
 	if err != nil {
@@ -311,6 +327,9 @@ func TestIntegrationRouterCopyStates_3585(t *testing.T) {
 	}
 	if _, ok := bad[notYetID]; ok {
 		t.Errorf("a server whose first copy was not taken counts as unreadable: %v", bad[notYetID])
+	}
+	if _, ok := bad[idxDown.ID]; ok {
+		t.Errorf("a server whose index is away and whose copy is fine counts as unreadable: %v", bad[idxDown.ID])
 	}
 	if _, ok := bad[noneID]; ok {
 		t.Errorf("a server with no snapshot and no archive counts as unreadable: %v", bad[noneID])
