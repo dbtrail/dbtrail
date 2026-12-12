@@ -32,6 +32,14 @@
         "resources": {"$ref": "#/definitions/resources"}
       }
     },
+    "port": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "replicas": {"type": "integer", "minimum": 0, "maximum": 10},
+        "drainTimeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 3600}
+      }
+    },
     "state": {
       "type": "object",
       "additionalProperties": false,

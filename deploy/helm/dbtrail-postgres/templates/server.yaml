@@ -3,8 +3,14 @@
 Each has its own memory limit: one that runs out of memory is restarted alone.
 The settings are docker-compose.yml's (its bintrail and pg-router services),
 but for the router's status: it asks for no password, and only the console
-reads it, so it is on the pod's own 127.0.0.1, not on the pod network. */ -}}
+reads it, so it is on the pod's own 127.0.0.1, not on the pod network.
+
+With port.replicas (1 or more) the router leaves this pod for pods of its own
+(a Deployment, below), on the same node: they read the same state volume.
+Their status is then on the pod network, where it asks for a token. */ -}}
 {{- $name := .Release.Name }}
+{{- $replicas := include "dbtrail.portReplicas" . | int }}
+{{- $tls := include "dbtrail.portTLSSecret" . }}
 {{- $hosts := list $name (printf "%s.%s" $name .Release.Namespace) (printf "%s.%s.svc" $name .Release.Namespace) (printf "%s.%s.svc.cluster.local" $name .Release.Namespace) }}
 {{- $console := dict
   "BINTRAIL_CONSOLE_LISTEN" "0.0.0.0:8090"
@@ -29,6 +35,21 @@ reads it, so it is on the pod's own 127.0.0.1, not on the pod network. */ -}}
   "BINTRAIL_CONSOLE_MCP_TOKEN_FILE" "/var/lib/bintrail/console-mcp-token.yaml"
   "BINTRAIL_TELEMETRY_DIR" "/var/lib/bintrail/telemetry"
 -}}
+{{- $drain := int .Values.port.drainTimeoutSeconds }}
+{{- $token := "/run/router-token/router_status_token" }}
+{{- if $tls }}
+{{- $_ := set $router "BINTRAIL_PG_ROUTER_TLS_CERT" "/run/port-tls/tls.crt" }}
+{{- $_ := set $router "BINTRAIL_PG_ROUTER_TLS_KEY" "/run/port-tls/tls.key" }}
+{{- end }}
+{{- if $replicas }}
+{{- /* The web interface reads every router pod by the headless Service, with
+the token their status asks for on the pod network. */ -}}
+{{- $_ := set $console "BINTRAIL_CONSOLE_PG_ROUTER_URL" (printf "dns+http://%s-port-routers:9092" $name) }}
+{{- $_ := set $console "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE" $token }}
+{{- $_ := set $router "BINTRAIL_PG_ROUTER_STATUS_ADDR" ":9092" }}
+{{- $_ := set $router "BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE" $token }}
+{{- $_ := set $router "BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT" (printf "%ds" $drain) }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -61,8 +82,12 @@ spec:
       enableServiceLinks: false
       # Time for capture to save its position.
       terminationGracePeriodSeconds: 60
+      {{- if $replicas }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "spread" true) | trim | nindent 6 }}
+      {{- else }}
       {{- with (include "dbtrail.placement" .Values.server | trim) }}
       {{- . | nindent 6 }}
+      {{- end }}
       {{- end }}
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
@@ -142,34 +167,12 @@ spec:
             {{- toYaml .Values.console.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
-        - name: router
-          image: {{ include "dbtrail.image" . }}
-          # It makes its own certificate when it starts: nothing to wait for.
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              {{- include "dbtrail.goMemLimit" (dict "num" 5 "den" 6) | nindent 14 }}
-              exec bintrail-console pg-router
-          env:
-            # One more password of the PostgreSQL port, beside the one DBTrail
-            # makes. Only here: in the console it would be an API token.
-            - name: BINTRAIL_CONSOLE_TOKEN
-              valueFrom:
-                secretKeyRef: {name: {{ include "dbtrail.secret" . }}, key: port-password}
-            {{- include "dbtrail.memoryLimitEnv" (dict "name" "router" "resources" .Values.router.resources) | nindent 12 }}
-            {{- include "dbtrail.env" (merge (deepCopy (.Values.router.env | default dict)) $router) | nindent 12 }}
-          {{- with .Values.router.envFromSecret }}
-          envFrom:
-            - secretRef: {name: {{ . }}}
-          {{- end }}
-          ports:
-            - {name: postgres, containerPort: 5433}
-          securityContext:
-            {{- include "dbtrail.containerSecurity" . | nindent 12 }}
-          resources:
-            {{- toYaml .Values.router.resources | nindent 12 }}
-          volumeMounts:
-            - {name: state, mountPath: /var/lib/bintrail, readOnly: true}
+            {{- if $replicas }}
+            - {name: router-token, mountPath: /run/router-token, readOnly: true}
+            {{- end }}
+        {{- if not $replicas }}
+        {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
+        {{- end }}
       volumes:
         - name: state
           persistentVolumeClaim:
@@ -180,3 +183,63 @@ spec:
             defaultMode: 0440
             items:
               - {key: web-password, path: web-password}
+        {{- if $replicas }}
+        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
+        {{- else if $tls }}
+        {{- include "dbtrail.portTLSVolume" . | nindent 8 }}
+        {{- end }}
+{{- if $replicas }}
+---
+{{- /* The PostgreSQL port in pods of their own (port.replicas): the port stays
+open while dbtrail-0 restarts or is upgraded, and while one of these does.
+They only read: the logins, the port's settings and the copy, from dbtrail-0's
+state volume, on dbtrail-0's node (dbtrail.portPlacement). A lost node still
+closes the port. */}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-router
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: RollingUpdate
+    {{- if eq $replicas 1 }}
+    # One pod: the new one is ready before the old one stops, so the node
+    # needs room for two for a moment.
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+    {{- else }}
+    # One at a time and none extra: the others serve meanwhile, and the node
+    # needs no room for one more.
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "dbtrail.selector" . | nindent 6 }}
+      app.kubernetes.io/component: router
+  template:
+    metadata:
+      labels:
+        {{- include "dbtrail.selector" . | nindent 8 }}
+        app.kubernetes.io/component: router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The wait before the stop (10 s), the drain (port.drainTimeoutSeconds)
+      # and 20 s more.
+      terminationGracePeriodSeconds: {{ add 10 $drain 20 }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "spread" false) | trim | nindent 6 }}
+      securityContext:
+        {{- include "dbtrail.podSecurity" . | nindent 8 }}
+      containers:
+        {{- include "dbtrail.routerContainer" (dict "root" . "env" $router "pod" true) | nindent 8 }}
+      volumes:
+        # dbtrail-0's, mounted read-only by the container.
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ $name }}-state
+        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
+        {{- include "dbtrail.portTLSVolume" . | nindent 8 }}
+{{- end }}

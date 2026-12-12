@@ -32,6 +32,16 @@
         "resources": {"$ref": "#/definitions/resources"}
       }
     },
+    "port": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "replicas": {"type": "integer", "minimum": 0, "maximum": 10},
+        "drainTimeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+        "statusTokenSecret": {"type": "string"},
+        "tlsSecret": {"type": "string"}
+      }
+    },
     "state": {
       "type": "object",
       "additionalProperties": false,

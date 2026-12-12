@@ -39,6 +39,25 @@ router:
     requests: {cpu: 250m, memory: 4800M}
     limits: {memory: 4800M}
 
+# The MySQL port in pods of its own. 0: the router container above runs in
+# the server pod (dbtrail-0), as it always has, and the port closes while that
+# pod restarts. 1 or more: that many router pods (a Deployment), each with
+# router's env and resources, on dbtrail-0's node, reading its state volume.
+# The port then stays open while dbtrail-0 restarts or is upgraded, and while
+# a router pod stops: a pod that is stopping takes no new clients and lets its
+# running statements finish. A lost node still closes it. The node needs room
+# for dbtrail-0 and every router pod (with 1, for one more during an
+# upgrade): with the default resources, 2 router pods and dbtrail-0 ask for
+# 16 GB. 2 or more also get a disruption budget that keeps one serving.
+# A router pod is ready only while the port is open: from the first server
+# added, until it is turned off in the web interface. Before that, and while
+# it is off, an upgrade of the router pods waits (helm --wait too).
+port:
+  replicas: 0
+  # How long a stopping router pod gives the statements still running; past
+  # it they are stopped (0: at once). The pod is given 30 s more than this.
+  drainTimeoutSeconds: 30
+
 # Saved servers, logins and the snapshots (the copy), and room for a full
 # read, which takes about the size of the source while it runs.
 state:

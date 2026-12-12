@@ -289,6 +289,163 @@ for size in small:8 medium:16 large:32; do
   [ "$sum" -le $((gb * 1073741824 / 1000000 * 85 / 100)) ] || fail "$f: limits add up to ${sum}M, more than 85% of ${gb} GiB"
 done
 
+# The PostgreSQL port in pods of its own (port.replicas, #3585).
+# doc <render> <kind> <name>: that one object of the render.
+doc() { awk -v k="kind: $2" -v n="  name: $3" 'BEGIN { RS = "\n---\n" } index($0, k "\n") && index($0, "\n" n "\n")' <<<"$1"; }
+nopw() { grep -v -- '-password: ' <<<"$1"; }
+# 0, the default, renders as before: the same as nothing set, the router in
+# dbtrail-0 with its status on 127.0.0.1, and nothing of the router pods.
+r0=$(helm template t "$chart" --set port.replicas=0)
+[ "$(nopw "$r0")" = "$(nopw "$all")" ] || fail "port.replicas=0 does not render as the default"
+for w in "kind: Deployment" "port-routers" "component: router" "/readyz" "preStop" "DRAIN_TIMEOUT" "podAffinity" "router-token" "port-tls" "TLS_CERT" "publishNotReadyAddresses: false"; do
+  hasnot "$all" "$w"; hasnot "$ext" "$w"; hasnot "$pdb" "$w"
+done
+# A certificate of yours with 0: in the router in dbtrail-0, and nothing else.
+t0=$(helm template t "$chart" --set port.tlsSecret=mycert)
+sts=$(doc "$t0" StatefulSet t)
+count "$sts" "secretName: mycert" 1
+count "$sts" "- {name: port-tls, mountPath: /run/port-tls, readOnly: true}" 1
+hasblock "$sts" "- name: BINTRAIL_PG_ROUTER_TLS_CERT
+              value: \"/run/port-tls/tls.crt\""
+hasblock "$sts" "- name: BINTRAIL_PG_ROUTER_TLS_KEY
+              value: \"/run/port-tls/tls.key\""
+count "$t0" "kind: Secret" 1
+hasnot "$t0" "kind: Deployment"
+# 1: one router pod, the router out of dbtrail-0, its status on the pod
+# network with a token, the port's Service on the ready router pods.
+r1=$(helm template t "$chart" --set port.replicas=1)
+sts=$(doc "$r1" StatefulSet t)
+dep=$(doc "$r1" Deployment t-router)
+[ -n "$sts" ] && [ -n "$dep" ] || fail "port.replicas=1: no dbtrail-0 or no router Deployment"
+count "$dep" "replicas: 1" 1
+count "$r1" "exec bintrail-console pg-router" 1
+count "$dep" "exec bintrail-console pg-router" 1
+if grep -qx ' *- name: router' <<<"$sts"; then fail "port.replicas=1: the router container is still in dbtrail-0"; fi
+hasnot "$sts" "/readyz"
+hasnot "$r1" "kind: PodDisruptionBudget"
+count "$dep" "rollingUpdate: {maxSurge: 1, maxUnavailable: 0}" 1
+count "$dep" "httpGet: {path: /readyz, port: status}" 1
+count "$dep" "- {name: status, containerPort: 9092}" 1
+count "$dep" 'exec: {command: ["/bin/sh", "-c", "sleep 10"]}' 1
+count "$dep" "terminationGracePeriodSeconds: 60" 1
+hasblock "$dep" "- name: BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT
+              value: \"30s\""
+hasblock "$dep" "- name: BINTRAIL_PG_ROUTER_STATUS_ADDR
+              value: \":9092\""
+count "$dep" "- {name: state, mountPath: /var/lib/bintrail, readOnly: true}" 1
+count "$dep" "runAsNonRoot: true" 1
+count "$dep" 'drop: ["ALL"]' 1
+count "$dep" "resourceFieldRef: {containerName: router, resource: limits.memory}" 1
+is "$(gomem "$(script "exec bintrail-console pg-router" "$dep")" 4800000000)" 4000000000 "a router pod at its default 4800M"
+hasblock "$sts" "- name: BINTRAIL_CONSOLE_PG_ROUTER_URL
+              value: \"dns+http://t-port-routers:9092\""
+port_svc=$(doc "$r1" Service t-postgres)
+has "$port_svc" "app.kubernetes.io/component: router"
+has "$port_svc" "publishNotReadyAddresses: false"
+heads=$(doc "$r1" Service t-port-routers)
+has "$heads" "clusterIP: None"
+has "$heads" "publishNotReadyAddresses: true"
+has "$heads" "- {name: status, port: 9092, targetPort: status}"
+for d in "$sts" "$dep"; do
+  count "$d" "podAffinity:" 1
+  count "$d" "topologyKey: kubernetes.io/hostname" 1
+done
+# The status token: a Secret of its own, in the router pods and the console
+# at the path the compose file uses, and never the Secret with the index
+# password in a router pod.
+tok=$(sed -n 's/.*BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE: \${PG_ROUTER_STATUS_TOKEN_FILE-\(.*\)}$/\1/p' "$compose")
+[ -n "$tok" ] || fail "no BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE default read from $compose"
+grep -qF "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE: \${PG_ROUTER_STATUS_TOKEN_FILE-$tok}" "$compose" || fail "the compose file's two token paths differ"
+hasblock "$dep" "- name: BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE
+              value: \"$tok\""
+hasblock "$sts" "- name: BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE
+              value: \"$tok\""
+for d in "$sts" "$dep"; do
+  count "$d" "- {name: router-token, mountPath: $(dirname "$tok"), readOnly: true}" 1
+  count "$d" "secretName: t-router-token" 1
+  count "$d" "- {key: router_status_token, path: $(basename "$tok")}" 1
+done
+if grep -qE 'secretName: t$|index-password' <<<"$dep"; then fail "a router pod mounts the Secret with the index password"; fi
+tsec=$(doc "$r1" Secret t-router-token)
+has "$tsec" "helm.sh/resource-policy: keep"
+[ "$(sed -n 's/^  router_status_token: //p' <<<"$tsec" | base64 -d | wc -c | tr -d ' ')" = 48 ] || fail "the status token is not 48 characters"
+hasnot "$(doc "$r1" Secret t)" "router_status_token"
+# The certificate: the chart's own, one for every router pod, for the port's
+# Service names, its key the certificate's.
+csec=$(doc "$r1" Secret t-port-tls)
+has "$csec" "type: kubernetes.io/tls"
+has "$csec" "helm.sh/resource-policy: keep"
+count "$dep" "secretName: t-port-tls" 1
+hasblock "$dep" "- name: BINTRAIL_PG_ROUTER_TLS_CERT
+              value: \"/run/port-tls/tls.crt\""
+crt=$(sed -n 's/^  tls.crt: //p' <<<"$csec" | base64 -d)
+key=$(sed -n 's/^  tls.key: //p' <<<"$csec" | base64 -d)
+sans=$(openssl x509 -noout -ext subjectAltName <<<"$crt" 2>/dev/null) || fail "the chart's certificate cannot be read"
+for n in t-postgres t-postgres.default t-postgres.default.svc t-postgres.default.svc.cluster.local; do has "$sans" "DNS:$n"; done
+[ "$(openssl x509 -noout -pubkey <<<"$crt" 2>/dev/null)" = "$(openssl pkey -pubout <<<"$key" 2>/dev/null)" ] || fail "the chart's key is not its certificate's"
+[ "$(openssl x509 -noout -checkend $((3600 * 24 * 3000)) <<<"$crt" >/dev/null 2>&1; echo $?)" = 0 ] || fail "the chart's certificate expires within 3000 days"
+# An upgrade reads both back instead of making new ones (helm template never
+# reaches a cluster: the template's text is what can be checked).
+ptpl=$(cat "$chart/templates/port-secrets.yaml")
+count "$ptpl" '(lookup "v1" "Secret" .Release.Namespace $name).data | default dict' 2
+has "$ptpl" 'index $old "router_status_token" | default (randAlphaNum 48 | b64enc)'
+has "$ptpl" 'if and (index $old "tls.crt") (index $old "tls.key")'
+# Yours instead: none of the chart's made.
+r=$(helm template t "$chart" --set port.replicas=1,port.statusTokenSecret=tok,port.tlsSecret=mycert)
+count "$r" "kind: Secret" 1
+d=$(doc "$r" Deployment t-router)
+count "$d" "secretName: tok" 1
+count "$d" "secretName: mycert" 1
+count "$(doc "$r" StatefulSet t)" "secretName: tok" 1
+r=$(helm template t "$chart" --set port.replicas=1,existingSecret=mine,port.tlsSecret=mycert)
+count "$r" "kind: Secret" 1
+has "$(doc "$r" Secret t-router-token)" "router_status_token"
+# 2 and 3: one at a time and none extra, and a budget that keeps one serving;
+# the other budget leaves the router pods out.
+for n in 2 3; do
+  r=$(helm template t "$chart" --set port.replicas=$n,podDisruptionBudget.enabled=true)
+  d=$(doc "$r" Deployment t-router)
+  count "$d" "replicas: $n" 1
+  count "$d" "rollingUpdate: {maxSurge: 0, maxUnavailable: 1}" 1
+  count "$r" "kind: PodDisruptionBudget" 2
+  b=$(doc "$r" PodDisruptionBudget t-router)
+  has "$b" "minAvailable: 1"
+  has "$b" "unhealthyPodEvictionPolicy: AlwaysAllow"
+  has "$(doc "$r" PodDisruptionBudget t)" "- {key: app.kubernetes.io/component, operator: NotIn, values: [router]}"
+done
+d=$(doc "$(helm template t "$chart" --set port.replicas=1,port.drainTimeoutSeconds=120)" Deployment t-router)
+has "$d" "terminationGracePeriodSeconds: 150"
+has "$d" 'value: "120s"'
+r=$(helm template t "$chart" --set port.replicas=2,server.nodeSelector.pool=a \
+  --set 'server.tolerations[0].key=k,server.tolerations[0].operator=Exists')
+has "$(doc "$r" Deployment t-router)" "pool: a"
+has "$(doc "$r" Deployment t-router)" "key: k"
+# Every environment variable of the router pods is one of the compose file's,
+# or on this list; and the render names no other database.
+r=$(helm template t "$chart" --set port.replicas=2)
+for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$r" | sort -u); do
+  grep -q "^      $v: " "$compose" || [[ "$only_here BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT " == *" $v "* ]] || fail "$v is not in $compose"
+done
+if grep -i mysql <<<"$r" | grep -vE "$allowed"; then fail "the render with port.replicas names it (above)"; fi
+helm lint --strict "$chart" --set port.replicas=2 >/dev/null || fail "port.replicas=2 does not lint"
+said=""
+refused "/port/replicas" --set port.replicas=-1
+refused "/port/replicas" --set port.replicas=1.5
+refused "/port/replicas" --set-string port.replicas=2
+refused "/port/drainTimeoutSeconds" --set port.drainTimeoutSeconds=-1
+refused "/port" --set port.other=x
+refused "port.drainTimeoutSeconds" --set port.replicas=1,router.env.BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT=1m
+refused "BINTRAIL_PG_ROUTER_STATUS_ADDR is not set here" --set port.replicas=1,router.env.BINTRAIL_PG_ROUTER_STATUS_ADDR=127.0.0.1:9092
+refused "BINTRAIL_PG_ROUTER_STATUS_TOKEN is not set here" --set port.replicas=1,router.env.BINTRAIL_PG_ROUTER_STATUS_TOKEN=x
+refused "BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE is not set here" --set port.replicas=1,router.env.BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE=/x
+refused "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN is not set here" --set port.replicas=1,console.env.BINTRAIL_CONSOLE_PG_ROUTER_TOKEN=x
+refused "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE is not set here" --set port.replicas=1,console.env.BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE=/x
+helm template t "$chart" --set router.env.BINTRAIL_PG_ROUTER_STATUS_ADDR=127.0.0.1:9093,router.env.BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT=1m >/dev/null || fail "with port.replicas 0 the router's own settings are refused"
+if grep -i mysql <<<"$said"; then fail "a refusal names it (above)"; fi
+notes2=$(helm template t "$tmp/c" --set port.replicas=2 --show-only templates/notes.yaml) || fail "the notes do not render with port.replicas"
+has "$notes2" "rollout status deployment/t-router"
+if grep -i mysql <<<"$notes2"; then fail "the notes with port.replicas name it (above)"; fi
+
 # The release stops unless both charts name its tag: release.yaml runs
 # check-version.sh once for each.
 rel=$(grep -v '^[[:space:]]*#' ../../.github/workflows/release.yaml)

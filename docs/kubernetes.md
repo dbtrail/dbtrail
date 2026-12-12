@@ -191,9 +191,52 @@ leaves out the pods that are not ready, and the page could then never show a
 router as **Not ready**, only one fewer router. The PostgreSQL router serves its
 status beyond `127.0.0.1` only with a token
 (`BINTRAIL_PG_ROUTER_STATUS_TOKEN`, sent by the web interface as
-`BINTRAIL_CONSOLE_PG_ROUTER_TOKEN`). The chart does not create router pods of
-their own yet; today both routers run inside `dbtrail-0` and the web interface
-reads them on `127.0.0.1`, as before.
+`BINTRAIL_CONSOLE_PG_ROUTER_TOKEN`). With `port.replicas` (below) the chart
+sets all of this up; without it the router runs inside `dbtrail-0` and the web
+interface reads it on `127.0.0.1`, as before.
+
+**The port in pods of its own.** By default (`port.replicas: 0`) the router is
+a container of `dbtrail-0`, and the port closes while that pod restarts: an
+upgrade, a deleted pod, a crash. With `port.replicas: 2` the port is served
+by two router pods of their own (a Deployment, `dbtrail-router`):
+
+```yaml
+port:
+  replicas: 2
+  drainTimeoutSeconds: 30   # what a stopping router pod gives running statements
+```
+
+- The router pods read `dbtrail-0`'s state volume (the logins, the port's
+  settings and the copy), read-only, so they run on `dbtrail-0`'s node: the
+  volume is a `ReadWriteOnce` disk. The chart pins them together with a pod
+  affinity; whichever starts first picks the node. They get `server`'s
+  `nodeSelector` and `tolerations` (not its `topologySpreadConstraints`).
+  The node needs room for `dbtrail-0` and every router pod: with the default
+  resources, `dbtrail-0` and two router pods ask for 16 GB (with
+  `port.replicas: 1`, room for one more during an upgrade).
+- The port's Service (`dbtrail-mysql`) sends clients only to router pods whose
+  `/readyz` says ready. A router pod that is stopped leaves the Service at
+  once, keeps answering for 10 seconds while every node learns it, then takes
+  no new connections and gives running statements `drainTimeoutSeconds`.
+  Its grace period is that plus 30 seconds.
+- A router pod is ready only while the port is open: from the first server
+  added, until it is turned off in the web interface. Before that, and while
+  it is off, `kubectl rollout status deployment/dbtrail-router` (and
+  `helm upgrade --wait`) waits.
+- The web interface reads every router pod's numbers through a headless
+  Service (`dbtrail-port-routers`) and adds them up.
+- With 2 or more router pods, a PodDisruptionBudget keeps one of them serving
+  (`minAvailable: 1`); the chart's other budget
+  (`podDisruptionBudget.enabled`) then leaves the router pods out, since an
+  eviction refuses a pod under two budgets.
+- A lost node still closes the port: everything on it moves together.
+- Each router pod has its own connections to your MySQL, the history store
+  and its own memory limit (`router.resources`).
+- `BINTRAIL_ROUTER_DRAIN_TIMEOUT` is not set in `router.env` with
+  `port.replicas`: set `port.drainTimeoutSeconds`, which also sets the grace
+  period.
+- Going from 0 to router pods (or back) is an upgrade that moves the port: it
+  is closed until the new pods are ready.
 
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091

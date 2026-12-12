@@ -192,6 +192,132 @@ for size in small:8 medium:16 large:32; do
   [ "$sum" -le $((gb * 1073741824 / 1000000 * 85 / 100)) ] || fail "$f: limits add up to ${sum}M, more than 85% of ${gb} GiB"
 done
 
+# The MySQL port in pods of its own (port.replicas, #3585).
+# doc <render> <kind> <name>: that one object of the render.
+doc() { awk -v k="kind: $2" -v n="  name: $3" 'BEGIN { RS = "\n---\n" } index($0, k "\n") && index($0, "\n" n "\n")' <<<"$1"; }
+nopw() { grep -v -- '-password: ' <<<"$1"; }
+# 0, the default, renders as before: the same as nothing set, the router in
+# dbtrail-0, and nothing of the router pods.
+r0=$(helm template t "$chart" --set port.replicas=0)
+[ "$(nopw "$r0")" = "$(nopw "$all")" ] || fail "port.replicas=0 does not render as the default"
+for w in "kind: Deployment" "port-routers" "component: router" "/readyz" "preStop" "DRAIN_TIMEOUT" "podAffinity" "publishNotReadyAddresses: false"; do
+  hasnot "$all" "$w"; hasnot "$ext" "$w"; hasnot "$pdb" "$w"
+done
+r0=$(helm template t "$chart" --set port.replicas=0,router.env.BINTRAIL_ROUTER_DRAIN_TIMEOUT=1m) || fail "with port.replicas 0 the router's own drain timeout is refused"
+# 1: one router pod, the router out of dbtrail-0, the port's Service on the
+# router pods and only the ready ones, the headless Service on all of them,
+# and no budget (one pod).
+r1=$(helm template t "$chart" --set port.replicas=1)
+sts=$(doc "$r1" StatefulSet t)
+dep=$(doc "$r1" Deployment t-router)
+[ -n "$sts" ] && [ -n "$dep" ] || fail "port.replicas=1: no dbtrail-0 or no router Deployment"
+count "$r1" "kind: Deployment" 1
+count "$dep" "replicas: 1" 1
+count "$r1" "exec bintrail-console router" 1
+count "$dep" "exec bintrail-console router" 1
+if grep -qx ' *- name: router' <<<"$sts"; then fail "port.replicas=1: the router container is still in dbtrail-0"; fi
+hasnot "$sts" "/readyz"
+has "$sts" "- name: console"
+hasnot "$r1" "kind: PodDisruptionBudget"
+count "$dep" "rollingUpdate: {maxSurge: 1, maxUnavailable: 0}" 1
+count "$dep" "httpGet: {path: /readyz, port: router-metrics}" 1
+count "$dep" '- {name: router-metrics, containerPort: 9091}' 1
+count "$dep" 'exec: {command: ["/bin/sh", "-c", "sleep 10"]}' 1
+# The wait before the stop, the drain and 20 s more.
+count "$dep" "terminationGracePeriodSeconds: 60" 1
+has "$dep" 'value: "30s"'
+count "$dep" "- {name: state, mountPath: /var/lib/bintrail, readOnly: true}" 1
+count "$dep" "claimName: t-state" 1
+count "$dep" "runAsNonRoot: true" 1
+count "$dep" 'drop: ["ALL"]' 1
+count "$dep" "automountServiceAccountToken: false" 1
+# Each side reaches the other by its Service.
+has "$sts" 'value: "dns+http://t-port-routers:9091"'
+has "$dep" 'value: "http://t:8090"'
+hasnot "$dep" "127.0.0.1:8090"
+port_svc=$(doc "$r1" Service t-mysql)
+has "$port_svc" "app.kubernetes.io/component: router"
+has "$port_svc" "publishNotReadyAddresses: false"
+hasnot "$port_svc" "component: server"
+heads=$(doc "$r1" Service t-port-routers)
+has "$heads" "clusterIP: None"
+has "$heads" "publishNotReadyAddresses: true"
+has "$heads" "app.kubernetes.io/component: router"
+has "$heads" "- {name: router-metrics, port: 9091, targetPort: router-metrics}"
+has "$(doc "$r1" Service t)" "app.kubernetes.io/component: server"
+# dbtrail-0 and every router pod on one node: one term each, over both.
+for d in "$sts" "$dep"; do
+  count "$d" "podAffinity:" 1
+  count "$d" "topologyKey: kubernetes.io/hostname" 1
+  has "$d" "- server"
+  has "$d" "- router"
+done
+# 2 and 3: one at a time and none extra, and a budget that keeps one serving;
+# the other budget leaves the router pods out (a pod under two cannot be
+# evicted at all).
+for n in 2 3; do
+  r=$(helm template t "$chart" --set port.replicas=$n,podDisruptionBudget.enabled=true)
+  d=$(doc "$r" Deployment t-router)
+  count "$d" "replicas: $n" 1
+  count "$d" "rollingUpdate: {maxSurge: 0, maxUnavailable: 1}" 1
+  count "$r" "kind: PodDisruptionBudget" 2
+  b=$(doc "$r" PodDisruptionBudget t-router)
+  has "$b" "minAvailable: 1"
+  has "$b" "unhealthyPodEvictionPolicy: AlwaysAllow"
+  has "$b" "app.kubernetes.io/component: router"
+  has "$(doc "$r" PodDisruptionBudget t)" "- {key: app.kubernetes.io/component, operator: NotIn, values: [router]}"
+done
+r=$(helm template t "$chart" --set port.replicas=2)
+count "$r" "kind: PodDisruptionBudget" 1
+hasnot "$(doc "$r" PodDisruptionBudget t-router)" "maxUnavailable"
+# The drain sets the time the pod is given.
+d=$(doc "$(helm template t "$chart" --set port.replicas=1,port.drainTimeoutSeconds=120)" Deployment t-router)
+has "$d" "terminationGracePeriodSeconds: 150"
+has "$d" 'value: "120s"'
+d=$(doc "$(helm template t "$chart" --set port.replicas=1,port.drainTimeoutSeconds=0)" Deployment t-router)
+has "$d" "terminationGracePeriodSeconds: 30"
+has "$d" 'value: "0s"'
+# server's placement reaches the router pods, its affinity with the chart's
+# term added; its spread does not (they have to be together).
+r=$(helm template t "$chart" --set port.replicas=2,server.nodeSelector.pool=a \
+  --set 'server.tolerations[0].key=k,server.tolerations[0].operator=Exists' \
+  --set 'server.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey=zone' \
+  --set 'server.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchLabels.app=x' \
+  --set 'server.topologySpreadConstraints[0].maxSkew=1,server.topologySpreadConstraints[0].topologyKey=spread,server.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway')
+for d in "$(doc "$r" StatefulSet t)" "$(doc "$r" Deployment t-router)"; do
+  has "$d" "pool: a"
+  has "$d" "key: k"
+  count "$d" "topologyKey: zone" 1
+  count "$d" "topologyKey: kubernetes.io/hostname" 1
+done
+has "$(doc "$r" StatefulSet t)" "topologySpreadConstraints:"
+hasnot "$(doc "$r" Deployment t-router)" "topologySpreadConstraints:"
+helm template t "$chart" --set port.replicas=2,server.affinity=null,server.nodeSelector=null,server.tolerations=null >/dev/null || fail "port.replicas with placement null is refused"
+# Every environment variable of the router pods is one of the compose file's,
+# or on this list.
+r=$(helm template t "$chart" --set port.replicas=2)
+for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$r" | sort -u); do
+  grep -q "^      $v: " "$compose" || [[ "$only_here BINTRAIL_ROUTER_DRAIN_TIMEOUT " == *" $v "* ]] || fail "$v is not in $compose"
+done
+helm lint --strict "$chart" --set port.replicas=2 >/dev/null || fail "port.replicas=2 does not lint"
+for f in small medium large; do
+  helm template t "$chart" -f "$chart/values-$f.yaml" --set port.replicas=2 >/dev/null || fail "values-$f.yaml with port.replicas=2 does not render"
+done
+refused "/port/replicas" --set port.replicas=-1
+refused "/port/replicas" --set port.replicas=1.5
+refused "/port/replicas" --set-string port.replicas=2
+refused "/port/replicas" --set port.replicas=11
+refused "/port/drainTimeoutSeconds" --set port.drainTimeoutSeconds=-1
+refused "/port/drainTimeoutSeconds" --set port.drainTimeoutSeconds=3601
+refused "/port" --set port.tlsSecret=x
+refused "port.drainTimeoutSeconds" --set port.replicas=1,router.env.BINTRAIL_ROUTER_DRAIN_TIMEOUT=1m
+refused "port 9091" --set port.replicas=1,router.env.BINTRAIL_ROUTER_METRICS_ADDR=127.0.0.1:9091
+helm template t "$chart" --set router.env.BINTRAIL_ROUTER_METRICS_ADDR=127.0.0.1:9091 >/dev/null || fail "with port.replicas 0 the router's own metrics address is refused"
+# The words after install name the router pods' rollout with replicas.
+notes2=$(helm template t "$tmp/c" --set port.replicas=2 --show-only templates/notes.yaml) || fail "the notes do not render with port.replicas"
+has "$notes2" "rollout status deployment/t-router"
+hasnot "$notes" "deployment/"
+
 # The chart is the newest release (the release commit sets it), and the check
 # itself does what it says.
 bash check-version.sh || fail "Chart.yaml is not the newest release of docs/CHANGELOG.md"

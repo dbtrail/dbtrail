@@ -17,4 +17,28 @@ spec:
   selector:
     matchLabels:
       {{- include "dbtrail.selector" . | nindent 6 }}
+    {{- if include "dbtrail.portReplicas" . | int }}
+    # Not the router pods, which have a budget of their own: a pod under two
+    # budgets cannot be evicted at all.
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: NotIn, values: [router]}
+    {{- end }}
+{{- end }}
+{{- if ge (include "dbtrail.portReplicas" . | int) 2 }}
+---
+{{- /* The router pods (port.replicas 2 or more): one evicted at a time, the
+others serving. */}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-router
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "dbtrail.selector" . | nindent 6 }}
+      app.kubernetes.io/component: router
 {{- end }}

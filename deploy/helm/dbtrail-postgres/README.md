@@ -227,6 +227,59 @@ left, the pod stays `Pending` and the port is closed; capture goes on from its
 position once a node of that zone is back. Keep nodes in every zone your
 volumes are in (a managed node group per zone, or one that spans them).
 
+## The port in pods of its own
+
+By default (`port.replicas: 0`) the port runs inside `dbtrail-0`, and it
+closes while that pod restarts: an upgrade, a deleted pod, a crash. With
+`port.replicas: 2` it is served by two pods of their own (a Deployment,
+`dbtrail-router`):
+
+```yaml
+port:
+  replicas: 2
+  drainTimeoutSeconds: 30   # what a stopping pod gives running statements
+```
+
+- They read `dbtrail-0`'s state volume (the logins, the port's settings and
+  the copy), read-only, so they run on `dbtrail-0`'s node: the volume is a
+  `ReadWriteOnce` disk. The chart pins them together; whichever starts first
+  picks the node. They get `server`'s `nodeSelector` and `tolerations`. The
+  node needs room for `dbtrail-0` and every port pod: with the default
+  resources, `dbtrail-0` and two port pods ask for 16 GB.
+- The port's Service (`dbtrail-postgres`) sends clients only to pods whose
+  `/readyz` says ready. A pod that is stopped leaves the Service at once,
+  keeps answering for 10 seconds while every node learns it, then takes no new
+  connections and gives running statements `drainTimeoutSeconds` (then
+  `57P01`).
+- A port pod is ready only while the port is open: from the first database
+  added. Before that `kubectl rollout status deployment/dbtrail-router` (and
+  `helm upgrade --wait`) waits.
+- Every port pod offers the same certificate to a client that asks for TLS:
+  one the chart makes, self-signed, for the port's Service names, kept in the
+  Secret `dbtrail-port-tls`. To verify it, take its `tls.crt` as the client's
+  `sslrootcert` (`sslmode=verify-full`):
+
+  ```bash
+  kubectl -n dbtrail get secret dbtrail-port-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > dbtrail-port.crt
+  ```
+
+  Or name a Secret of yours of type `kubernetes.io/tls` in `port.tlsSecret`
+  (with `port.replicas: 0` too, for a certificate your clients already
+  trust).
+- The web interface reads every port pod's numbers and adds them up. Their
+  status asks for a token on the pod network; the chart makes it in a Secret
+  of its own (`dbtrail-router-token`), which the port pods and the web
+  interface mount. The port pods never mount the Secret with the history
+  store's password. With `helm template` or Argo CD, name Secrets of yours in
+  `port.statusTokenSecret` (key `router_status_token`) and `port.tlsSecret`,
+  as for `existingSecret`: a render that cannot read the cluster would make
+  new ones every time.
+- With 2 or more port pods, a PodDisruptionBudget keeps one of them serving
+  (`minAvailable: 1`); the chart's other budget then leaves them out.
+- A lost node still closes the port: everything on it moves together.
+- Going from 0 to port pods (or back) is an upgrade that moves the port: it
+  is closed until the new pods are ready.
+
 ## Upgrade and uninstall
 
 Take the newest release as above, then:

@@ -19,13 +19,42 @@ metadata:
   labels:
     {{- include "dbtrail.labels" . | nindent 4 }}
 spec:
+  {{- if include "dbtrail.portReplicas" . | int }}
+  # The router pods (port.replicas), each only while its /readyz says ready:
+  # one that is stopping or cannot serve gets no new clients.
+  publishNotReadyAddresses: false
+  selector:
+    {{- include "dbtrail.selector" . | nindent 4 }}
+    app.kubernetes.io/component: router
+  {{- else }}
   # The port goes on answering while capture is not ready.
   publishNotReadyAddresses: true
   selector:
     {{- include "dbtrail.selector" . | nindent 4 }}
     app.kubernetes.io/component: server
+  {{- end }}
   ports:
     - {name: mysql, port: 3309, targetPort: mysql}
+{{- if include "dbtrail.portReplicas" . | int }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-port-routers
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  # Headless: its name gives one address per router pod, for the web
+  # interface, which reads each router's numbers and adds them up. The pods
+  # that are not ready too: the page shows them as not ready.
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "dbtrail.selector" . | nindent 4 }}
+    app.kubernetes.io/component: router
+  ports:
+    - {name: router-metrics, port: 9091, targetPort: router-metrics}
+{{- end }}
 {{- if not .Values.historyStore.externalDsnSecret }}
 ---
 apiVersion: v1

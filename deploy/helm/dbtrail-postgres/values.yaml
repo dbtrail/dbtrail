@@ -41,6 +41,38 @@ router:
     requests: {cpu: 250m, memory: 4800M}
     limits: {memory: 4800M}
 
+# The PostgreSQL port in pods of its own. 0: the router container above runs
+# in the server pod (dbtrail-0), as it always has, and the port closes while
+# that pod restarts. 1 or more: that many router pods (a Deployment), each
+# with router's env and resources, on dbtrail-0's node, reading its state
+# volume. The port then stays open while dbtrail-0 restarts or is upgraded,
+# and while a router pod stops: a pod that is stopping takes no new clients
+# and lets its running statements finish. A lost node still closes it. The
+# node needs room for dbtrail-0 and every router pod (with 1, for one more
+# during an upgrade): with the default resources, 2 router pods and dbtrail-0
+# ask for 16 GB. 2 or more also get a disruption budget that keeps one
+# serving. A router pod is ready only while the port is open: from the first
+# server added, until it is turned off in the web interface. Before that, and
+# while it is off, an upgrade of the router pods waits (helm --wait too).
+port:
+  replicas: 0
+  # How long a stopping router pod gives the statements still running; past
+  # it they are stopped (0: at once). The pod is given 30 s more than this.
+  drainTimeoutSeconds: 30
+  # The routers' status asks for a token on the pod network, which the web
+  # interface sends. Empty: the chart makes it, in a Secret of its own
+  # (<release>-router-token). Or the name of a Secret of yours with the key
+  # router_status_token (needed with helm template or Argo CD, as for
+  # existingSecret).
+  statusTokenSecret: ""
+  # The port's certificate: the name of a Secret of yours of type
+  # kubernetes.io/tls (keys tls.crt and tls.key), for a certificate your
+  # clients can verify. Empty with replicas: the chart makes one,
+  # self-signed, for the port's Service names, in <release>-port-tls, the
+  # same in every router pod (sslrootcert=its tls.crt verifies it). Empty
+  # with 0: the router makes one up at start, as before.
+  tlsSecret: ""
+
 # Saved servers, logins and the snapshots (the copy), and room for a full
 # read, which takes about the size of the source while it runs.
 state:
