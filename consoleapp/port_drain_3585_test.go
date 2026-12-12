@@ -614,3 +614,19 @@ func TestReadyzOneUnreadableCopyAmongReadableOnes_3585(t *testing.T) {
 		t.Fatal("this port's only copy is unreadable, the readable one is the other family's: want not ready")
 	}
 }
+
+// statements_stopped_1053 counts a stopped statement only when its 1053 was
+// written to the client (Leave after the cut): one whose connection ended
+// without the answer is not counted as told.
+func TestFlashbackDrain_countsOnlyTold1053_3585(t *testing.T) {
+	p := newFlashbackDrain(newPortDrain(0))
+	var told, untold *fakeConn3585
+	told = addFake3585(p, nil, func(*fakeConn3585) { go func() { told.cd.Leave(); told.end(p) }() })
+	untold = addFake3585(p, nil, func(*fakeConn3585) { go untold.end(p) })
+	told.cd.Enter()
+	untold.cd.Enter()
+	runDrain3585(t, p)
+	if p.stopped != 1 {
+		t.Fatalf("statements_stopped_1053 = %d, want 1: only the client that was answered", p.stopped)
+	}
+}
