@@ -186,6 +186,9 @@ func compactTable(ctx context.Context, tbl *table.Table, threshold int, beforeCo
 	if err != nil {
 		return fail(fmt.Errorf("plan the scan: %w", err))
 	}
+	if tasks, err = wholeFileTasks(tasks); err != nil {
+		return fail(err)
+	}
 	// Removing every delete file is safe only because every data file is
 	// rewritten. The scan plan and the manifests are two readings of the same
 	// snapshot; if they ever disagree on the data files, the removal is no
@@ -302,8 +305,58 @@ func removeFiles(ctx context.Context, tbl *table.Table, files []iceberg.DataFile
 	}
 }
 
+// wholeFileTasks turns the scan plan back into one task per data file (#3607).
+// Since v0.7.0, iceberg-go splits a Parquet file larger than
+// read.split.target-size (128 MiB by default) into several byte-range tasks.
+// A compaction replaces whole files, so it reads whole files: the first task
+// of each file is kept, widened to the whole file, and the file's other tasks
+// are dropped. This is the read the compaction did before iceberg-go split
+// files, and it names each old file once, which RewriteFiles requires (it
+// refuses a path given twice).
+//
+// The split tasks are copies of one task, so they carry the same delete
+// files. If they ever do not, which deletes apply to which rows is no longer
+// clear, and nothing is done.
+func wholeFileTasks(tasks []table.FileScanTask) ([]table.FileScanTask, error) {
+	out := make([]table.FileScanTask, 0, len(tasks))
+	at := make(map[string]int, len(tasks))
+	for _, t := range tasks {
+		p := t.File.FilePath()
+		if i, ok := at[p]; ok {
+			k := out[i]
+			if !samePaths(k.DeleteFiles, t.DeleteFiles) || !samePaths(k.EqualityDeleteFiles, t.EqualityDeleteFiles) ||
+				!samePaths(k.DeletionVectorFiles, t.DeletionVectorFiles) {
+				return nil, fmt.Errorf("the scan plan splits data file %s into tasks with different delete files; not compacting", p)
+			}
+			continue
+		}
+		at[p] = len(out)
+		t.Start, t.Length = 0, t.File.FileSizeBytes()
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// samePaths reports whether a and b name the same files, in any order.
+func samePaths(a, b []iceberg.DataFile) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	n := make(map[string]int, len(a))
+	for _, f := range a {
+		n[f.FilePath()]++
+	}
+	for _, f := range b {
+		n[f.FilePath()]--
+		if n[f.FilePath()] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // sameDataFiles checks that the scan plan names exactly the data files the
-// manifests list.
+// manifests list, each in one task.
 func sameDataFiles(tasks []table.FileScanTask, data []iceberg.DataFile) error {
 	want := make(map[string]bool, len(data))
 	for _, df := range data {
