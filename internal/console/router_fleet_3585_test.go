@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -221,12 +223,12 @@ func TestRouterFleetView(t *testing.T) {
 				DataAgeSeconds: i64(4), DataAsOf: "2026-12-10T10:59:56Z", CopySnapshot: "2026-12-10T10:55:00Z", SQLMode: "fresh", SQLModeFrom: "default"},
 		})}
 	notReady := &fakeRouter{readyCode: 503, readyBody: `{"ready":false,"reasons":["the router is stopping: it takes no new connections"]}`,
-		doc: routerDoc(t, "2026-12-10T09:00:00Z", map[string]RouterServerNumbers{
+		doc: strings.Replace(routerDoc(t, "2026-12-10T09:00:00Z", map[string]RouterServerNumbers{
 			"s1": {Copy: 2, MySQL: 1, Reasons: map[string]uint64{"expensive_plan": 2, "cheap_plan": 1},
 				Answers:        map[string]RouteAnswers{"copy": {Count: 2, Seconds: 3, SlowestSeconds: 2.5}, "mysql": {Count: 1, Errors: 1, Seconds: 0.1, SlowestSeconds: 0.1}},
 				DataAgeSeconds: i64(9), DataAsOf: "2026-12-10T10:59:51Z", CopySnapshot: "2026-12-10T10:50:00Z", SQLMode: "fresh", SQLModeFrom: "default"},
 			"s2": {Copy: 7, Reasons: map[string]uint64{"expensive_plan": 7}, Answers: map[string]RouteAnswers{"copy": {Count: 7}}},
-		})}
+		}), `{"version":1,`, `{"version":1,"copies_unreadable":["s2"],`, 1)}
 	old := &fakeRouter{doc: routerDoc(t, "2026-12-10T11:00:00Z", map[string]RouterServerNumbers{
 		"s2": {MySQL: 2, Reasons: map[string]uint64{"cheap_plan": 2}, Answers: map[string]RouteAnswers{"mysql": {Count: 2}}},
 	})}
@@ -269,6 +271,9 @@ func TestRouterFleetView(t *testing.T) {
 	}
 	if r := v.Routers[5]; !strings.Contains(r.Error, "could not be reached") {
 		t.Errorf("down: %q", r.Error)
+	}
+	if fmt.Sprint(v.Routers[1].CopiesUnreadable) != "[s2]" || v.Routers[0].CopiesUnreadable != nil || fmt.Sprint(v.Status.CopiesUnreadable) != "[s2]" {
+		t.Errorf("copies unreadable: router %v, status %v", v.Routers[1].CopiesUnreadable, v.Status.CopiesUnreadable)
 	}
 	if r := v.Routers[0]; r.Statements != 8 || r.Errors != 1 || r.Refused != 1 || r.CountingSince != "2026-12-10T10:00:00Z" {
 		t.Errorf("one router's totals: %+v", r)
@@ -377,7 +382,7 @@ func TestRouterFleetViewDNS(t *testing.T) {
 // The merge rules, field by field (mergeRouterDocs' comment).
 func TestMergeRouterDocs(t *testing.T) {
 	tr, fa := true, false
-	a := &RouterStatusDoc{Version: 1, Listen: ":3309", CostThreshold: 10, Fresh: &tr, PerServerMode: true, FreshByDefault: true,
+	a := &RouterStatusDoc{Version: 1, Listen: ":3309", CostThreshold: 10, Fresh: &tr, PerServerMode: true, FreshByDefault: true, CopiesUnreadable: []string{"z", "s"},
 		CopySnapshotsReadAt: "2026-12-10T10:00:30Z",
 		RouterNumbers: RouterNumbers{CountingSince: "2026-12-10T10:00:00Z", Servers: map[string]RouterServerNumbers{
 			"s": {Copy: 1, Reasons: map[string]uint64{"x": 1}, CannotRoute: false, DataAgeMaxSeconds: i64(5), BehindSourceSeconds: i64(2), BehindSourceRan: "A",
@@ -392,7 +397,7 @@ func TestMergeRouterDocs(t *testing.T) {
 					{Statement: "select b", Side: "mysql", RouteAnswers: RouteAnswers{Count: 4, Seconds: 0.5}, Reasons: map[string]uint64{"y": 4}},
 				}}},
 		}}}
-	b := &RouterStatusDoc{Version: 2, Listen: ":3310", CostThreshold: 10, Fresh: &fa, PerServerMode: false, FreshByDefault: true,
+	b := &RouterStatusDoc{Version: 2, Listen: ":3310", CostThreshold: 10, Fresh: &fa, PerServerMode: false, FreshByDefault: true, CopiesUnreadable: []string{"s", "m"},
 		CopySnapshotsReadAt: "2026-12-10T09:59:00Z",
 		RouterNumbers: RouterNumbers{CountingSince: "2026-12-10T11:00:00Z", StatementTable: true, Servers: map[string]RouterServerNumbers{
 			"s": {Copy: 2, Reasons: map[string]uint64{"x": 2, "z": 1}, CannotRoute: true, DataAgeMaxSeconds: i64(7), BehindSourceSeconds: i64(1), BehindSourceRan: "B",
@@ -414,6 +419,9 @@ func TestMergeRouterDocs(t *testing.T) {
 	}
 	if got.Version != 2 || got.Listen != ":3309" || !*got.Fresh || got.PerServerMode || !got.StatementTable {
 		t.Errorf("top: %+v", got)
+	}
+	if fmt.Sprint(got.CopiesUnreadable) != "[m s z]" {
+		t.Errorf("copies unreadable: %v, want every server any router names, once", got.CopiesUnreadable)
 	}
 	if got.CountingSince != "2026-12-10T10:00:00Z" || got.CopySnapshotsReadAt != "2026-12-10T09:59:00Z" {
 		t.Errorf("times: %s %s", got.CountingSince, got.CopySnapshotsReadAt)
@@ -552,5 +560,42 @@ func TestPGRouterViewForbiddenHint(t *testing.T) {
 	v := (&Server{pgRouterURL: one}).pgRouterView(context.Background())
 	if !strings.Contains(v.Error, "HTTP 403") || !strings.Contains(v.Error, "BINTRAIL_PG_ROUTER_STATUS_TOKEN") {
 		t.Errorf("%+v", v)
+	}
+}
+
+// mergeRouterDocs copies fields by name: a field added to a router's
+// document and not to the merge is dropped from the page in silence as soon
+// as there are two routers (copies_unreadable nearly was). Each field below
+// has its rule in mergeRouterDocs' comment; a new one fails here until it
+// gets one.
+func TestMergeRouterDocsKnowsEveryField(t *testing.T) {
+	known := map[string][]string{
+		"RouterStatusDoc": {"Version", "Listen", "ReadOnly", "CostThreshold", "ScanRows", "CopySnapshotsReadAt", "CopiesUnreadable",
+			"Fresh", "SQLModeForced", "SQLModeForcedFrom", "FreshByDefault", "PerServerMode", "RouterNumbers"},
+		"RouterNumbers":     {"CountingSince", "Pool", "StatementTable", "Servers"},
+		"RouterPoolNumbers": {"Workers", "Running", "Waiting", "ThreadsEach", "MemoryEach", "WorkerProcessesStarted", "StatementsPerWorker", "CoresNote"},
+		"RouterServerNumbers": {"Copy", "MySQL", "Refused", "Reasons", "CannotRoute", "AccountRefused", "SessionUntracked", "CopySnapshot",
+			"DataAsOf", "DataAgeSeconds", "DataAgeMaxSeconds", "SQLMode", "SQLModeFrom", "SQLModeWarming", "DataAgeUnknown",
+			"DataAgeUnknownReason", "DataAgePending", "BehindSourceSeconds", "BehindSourceRan", "BehindSourcePending",
+			"BehindSourceUnknownReason", "FreshWait", "Answers", "JoinOrders", "HeavyOlderOnCopy", "Unrouted", "Statements"},
+		"RouterFreshWait":      {"LimitMS", "Statements", "Reached", "RanOut", "Cancelled", "Skipped", "MedianWaitMS", "PositionRefused", "LastSkipDetail"},
+		"RouteAnswers":         {"Count", "Errors", "Timeouts", "Seconds", "SlowestSeconds"},
+		"RouterStatementTable": {"Rows", "NotCounted", "Limit"},
+		"RouterStatementRow":   {"Statement", "Side", "RouteAnswers", "Reasons", "Fresh"},
+		"RouterStatementFresh": {"LastAgeSeconds", "LastAsOf", "MinAgeSeconds", "MaxAgeSeconds", "Known", "Unknown", "UnknownReason", "Pending", "Tailed", "Snapshot"},
+	}
+	for _, v := range []any{RouterStatusDoc{}, RouterNumbers{}, RouterPoolNumbers{}, RouterServerNumbers{}, RouterFreshWait{},
+		RouteAnswers{}, RouterStatementTable{}, RouterStatementRow{}, RouterStatementFresh{}} {
+		typ := reflect.TypeOf(v)
+		var have []string
+		for i := range typ.NumField() {
+			have = append(have, typ.Field(i).Name)
+		}
+		want := slices.Clone(known[typ.Name()])
+		slices.Sort(have)
+		slices.Sort(want)
+		if !slices.Equal(have, want) {
+			t.Errorf("%s has fields %v; mergeRouterDocs has a rule for %v. Give the new field its rule (added, the worst, the first router's...) in router_fleet_merge.go, then list it here", typ.Name(), have, want)
+		}
 	}
 }

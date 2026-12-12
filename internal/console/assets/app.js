@@ -17655,6 +17655,7 @@ function routerFleetModel(view) {
       detail = done(r);
       if (r.state === "not_ready") detail += ". Not ready" + (Array.isArray(r.reasons) && r.reasons.length ? ": " + r.reasons.join("; ") : "");
       if (r.state === "unknown") detail += ". It does not say whether it is ready: it is older than readiness";
+      if (Array.isArray(r.copies_unreadable) && r.copies_unreadable.length) detail += ". It cannot read the copy of " + r.copies_unreadable.join(", ");
     }
     return { where: where, state: r.state, word: ROUTER_STATE_WORD[r.state] || String(r.state || ""), detail: detail };
   });

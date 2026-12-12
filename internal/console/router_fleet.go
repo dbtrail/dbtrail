@@ -327,6 +327,9 @@ type routerEntryDTO struct {
 	Reasons []string `json:"reasons,omitempty"`
 	// CountingSince is when its counts started (its start).
 	CountingSince string `json:"counting_since,omitempty"`
+	// CopiesUnreadable is the servers whose copy this router has and
+	// cannot read, as its /status says (copies_unreadable).
+	CopiesUnreadable []string `json:"copies_unreadable,omitempty"`
 	routerTotals
 }
 
@@ -364,7 +367,7 @@ type routerFleetDTO struct {
 
 // fleetEntries makes the routers list and its total from the reads, given
 // each document's totals and counting start.
-func fleetEntries[T any](reads []routerRead[T], totals func(*T) routerTotals, since func(*T) string) ([]routerEntryDTO, *routerTotals) {
+func fleetEntries[T any](reads []routerRead[T], totals func(*T) routerTotals, since func(*T) string, unreadable func(*T) []string) ([]routerEntryDTO, *routerTotals) {
 	entries := make([]routerEntryDTO, 0, len(reads))
 	var sum *routerTotals
 	for _, r := range reads {
@@ -372,7 +375,7 @@ func fleetEntries[T any](reads []routerRead[T], totals func(*T) routerTotals, si
 		if r.err != nil {
 			e.Error = r.err.Error()
 		} else {
-			e.routerTotals, e.CountingSince = totals(r.doc), since(r.doc)
+			e.routerTotals, e.CountingSince, e.CopiesUnreadable = totals(r.doc), since(r.doc), unreadable(r.doc)
 			if sum == nil {
 				sum = &routerTotals{}
 			}
@@ -407,7 +410,8 @@ func (s *Server) routerFleetView(ctx context.Context) routerViewDTO {
 	out := routerViewDTO{Configured: true, URL: s.routerURL}
 	targets, notAsked := expandRouters(ctx, s.routerResolve, s.routerURL)
 	reads := readRouters(ctx, client, targets, fetchRouterStatus)
-	out.Routers, out.RoutersTotal = fleetEntries(reads, routerDocTotals, func(d *RouterStatusDoc) string { return d.CountingSince })
+	out.Routers, out.RoutersTotal = fleetEntries(reads, routerDocTotals, func(d *RouterStatusDoc) string { return d.CountingSince },
+		func(d *RouterStatusDoc) []string { return d.CopiesUnreadable })
 	out.RoutersNotAsked = notAsked
 	docs := []*RouterStatusDoc{}
 	for _, r := range reads {

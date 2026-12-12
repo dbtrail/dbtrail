@@ -41,6 +41,8 @@ import (
 //   - The per-statement table: rows of the same statement and side are one
 //     row; then most time first, cut at the limit, the statements of the
 //     rows cut counted as not counted.
+//   - copies_unreadable (servers whose copy a router cannot read): every
+//     server any router names, once, sorted.
 //   - version: the highest, so a newer router is said so.
 //
 // The documents are not changed: every map and pointer of the result is new.
@@ -53,7 +55,7 @@ func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
 		Version: first.Version, Listen: first.Listen, ReadOnly: first.ReadOnly, CostThreshold: first.CostThreshold,
 		ScanRows: first.ScanRows, CopySnapshotsReadAt: first.CopySnapshotsReadAt, Fresh: cloneBool(first.Fresh),
 		SQLModeForced: first.SQLModeForced, SQLModeForcedFrom: first.SQLModeForcedFrom, FreshByDefault: first.FreshByDefault,
-		PerServerMode: first.PerServerMode,
+		PerServerMode: first.PerServerMode, CopiesUnreadable: slices.Clone(first.CopiesUnreadable),
 		RouterNumbers: RouterNumbers{CountingSince: first.CountingSince, StatementTable: first.StatementTable,
 			Pool: clonePool(first.Pool), Servers: map[string]RouterServerNumbers{}},
 	}
@@ -79,6 +81,11 @@ func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
 			out.CopySnapshotsReadAt = earlierTime(out.CopySnapshotsReadAt, d.CopySnapshotsReadAt)
 			out.StatementTable = out.StatementTable || d.StatementTable
 			out.Pool = addPool(out.Pool, d.Pool, note)
+			for _, id := range d.CopiesUnreadable {
+				if !slices.Contains(out.CopiesUnreadable, id) {
+					out.CopiesUnreadable = append(out.CopiesUnreadable, id)
+				}
+			}
 		}
 		for _, id := range slices.Sorted(maps.Keys(d.Servers)) {
 			n := d.Servers[id]
@@ -95,6 +102,9 @@ func mergeRouterDocs(docs []*RouterStatusDoc) (*RouterStatusDoc, []string) {
 			n.Statements = settleStatementTable(n.Statements)
 			out.Servers[id] = n
 		}
+	}
+	if len(docs) > 1 {
+		slices.Sort(out.CopiesUnreadable)
 	}
 	if len(differ) == 0 {
 		differ = nil

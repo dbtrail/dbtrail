@@ -101,13 +101,15 @@ type pgRouterRead struct {
 	modes         *pgRouterModeDoc
 	totals        routerTotals
 	countingSince string
+	unreadable    []string
 }
 
 // pgRouterCounts is the part of the PostgreSQL router's /status the
 // routers list adds up; kept apart from pgRouterModeDoc, whose fields are
 // passed on to the page as they are.
 type pgRouterCounts struct {
-	CountingSince string `json:"counting_since"`
+	CountingSince    string   `json:"counting_since"`
+	CopiesUnreadable []string `json:"copies_unreadable"`
 	Servers       map[string]struct {
 		Refused uint64                  `json:"refused"`
 		Answers map[string]RouteAnswers `json:"answers"`
@@ -167,7 +169,7 @@ func fetchPGRouter(ctx context.Context, client *http.Client, addr, token string)
 	out := &pgRouterRead{modes: &doc}
 	var counts pgRouterCounts
 	if json.Unmarshal(body, &counts) == nil {
-		out.countingSince = counts.CountingSince
+		out.countingSince, out.unreadable = counts.CountingSince, counts.CopiesUnreadable
 		for _, n := range counts.Servers {
 			out.totals.Refused += n.Refused
 			for _, a := range n.Answers {
@@ -197,7 +199,8 @@ func (s *Server) pgRouterFleetView(ctx context.Context) pgRouterViewDTO {
 	reads := readRouters(ctx, client, targets, func(ctx context.Context, client *http.Client, addr string) (*pgRouterRead, error) {
 		return fetchPGRouter(ctx, client, addr, token)
 	})
-	out.Routers, out.RoutersTotal = fleetEntries(reads, func(r *pgRouterRead) routerTotals { return r.totals }, func(r *pgRouterRead) string { return r.countingSince })
+	out.Routers, out.RoutersTotal = fleetEntries(reads, func(r *pgRouterRead) routerTotals { return r.totals }, func(r *pgRouterRead) string { return r.countingSince },
+		func(r *pgRouterRead) []string { return r.unreadable })
 	out.RoutersNotAsked = notAsked
 	differ := []string{}
 	for _, r := range reads {
