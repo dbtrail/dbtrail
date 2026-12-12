@@ -1021,12 +1021,8 @@ func (d *deps) increment(ctx context.Context, schema, tbl string, tm *metadata.T
 	// refusal: it cannot disprove coverage either.
 	if cur.FromBaseline && first != nil {
 		start, startOK := query.OldestIndexedEvent(d.db)
-		var hist indexer.PartitionHistory
-		histErr := errors.New("the index database name is not known")
-		if d.dbName != "" {
-			hist, histErr = indexer.ReadPartitionHistory(ctx, d.db, d.dbName)
-		}
-		if why := coverageGap(query.SourceFlavor(d.db), *cur, *first, start, startOK, hist, histErr); why != "" {
+		ch := reconstruct.ReadCaptureHistory(ctx, d.db, d.dbName)
+		if why := coverageGap(query.SourceFlavor(d.db), *cur, *first, start, startOK, ch.History, ch.Err); why != "" {
 			res.note += "; coverage between the dump and the start of capture is unproven: " + why
 			slog.Warn("iceberg export: coverage between the baseline anchor and the first indexed event is unproven",
 				"schema", schema, "table", tbl, "anchor", cur.String(), "first_event", fmt.Sprintf("%s:%d", first.BinlogFile, first.StartPos),
@@ -1175,21 +1171,13 @@ func captureReachedAnchor(file string, pos uint64, cur cursor) bool {
 	return !binlogBefore(file, pos, cur.File, cur.Pos)
 }
 
-// sameBinlogBase reports whether two binary log names share a base name
-// ("binlog" in "binlog.000008"), the only case in which they can be ordered.
-// A name without a number, or an empty one, shares none.
-func sameBinlogBase(a, b string) bool {
-	base := func(name string) (string, bool) {
-		i := strings.LastIndexByte(name, '.')
-		if i <= 0 || i == len(name)-1 {
-			return "", false
-		}
-		return name[:i], true
-	}
-	ab, ok1 := base(a)
-	bb, ok2 := base(b)
-	return ok1 && ok2 && ab == bb
-}
+// sameBinlogBase and binlogBefore are the binary log ordering rules the
+// reconstruct gap check uses too (#3613): one definition, so the two
+// surfaces cannot drift.
+var (
+	sameBinlogBase = reconstruct.SameBinlogBase
+	binlogBefore   = reconstruct.BinlogBefore
+)
 
 // coverageGap says why the index cannot show that it holds every change
 // between a baseline's anchor and the first event of the window after the
@@ -1223,51 +1211,10 @@ func coverageGap(flavor string, anchor cursor, first query.ResultRow, start quer
 	if reconstruct.DecideBaselineGap(flavor, bmeta, first, start, startOK) == reconstruct.GapVerdictNone {
 		return ""
 	}
-	at := fmt.Sprintf("%s:%d", anchor.File, anchor.Pos)
-	if histErr == nil && hist.Known && hist.CaptureFromFile != "" {
-		from := fmt.Sprintf("%s:%d", hist.CaptureFromFile, hist.CaptureFromPos)
-		switch {
-		case !sameBinlogBase(hist.CaptureFromFile, anchor.File):
-			return fmt.Sprintf("capture started at %s and the snapshot's position is %s, binary logs under two names that cannot be ordered", from, at)
-		case !binlogBefore(anchor.File, anchor.Pos, hist.CaptureFromFile, hist.CaptureFromPos):
-			return ""
-		default:
-			return fmt.Sprintf("capture started at %s, after the snapshot's position %s, so changes made between the two may be in neither", from, at)
-		}
-	}
-	var why string
-	switch {
-	case histErr != nil:
-		why = fmt.Sprintf("where capture started could not be read (%v)", histErr)
-	case hist.CreatedAt.IsZero():
-		why = "the index does not record where capture started (it was created by an older version)"
-	case !hist.Known:
-		why = "the index's history is not known (it was restored from archives, or its event table was created again), so where capture started does not show what it holds"
-	default:
-		why = "the index does not record where capture started (it was built from binary log files, or capture could not read the source's position when it started)"
-	}
-	switch {
-	case !startOK:
-		return why + ", and its oldest event could not be read"
-	case start.BinlogFile == "":
-		return why + ", and its oldest event has no binary log position"
-	default:
-		return fmt.Sprintf("%s, and its oldest event, %s:%d, is after the snapshot's position %s (older events may have been rotated away)",
-			why, start.BinlogFile, start.StartPos, at)
-	}
-}
-
-// binlogBefore reports whether a is strictly before b in binlog order: the
-// file compared by length then lexically (binlog.000099 < binlog.000100), then
-// the position. The same rule the index's positional predicates use.
-func binlogBefore(aFile string, aPos uint64, bFile string, bPos uint64) bool {
-	if len(aFile) != len(bFile) {
-		return len(aFile) < len(bFile)
-	}
-	if aFile != bFile {
-		return aFile < bFile
-	}
-	return aPos < bPos
+	// The capture start and the reason are reconstruct's, shared with its own
+	// gap check so both say the same thing about the same index.
+	return reconstruct.BinlogCoverageReason(anchor.File, anchor.Pos, start, startOK,
+		reconstruct.CaptureHistory{History: hist, Err: histErr})
 }
 
 // writeDelta commits the net change of one window as ONE snapshot and moves

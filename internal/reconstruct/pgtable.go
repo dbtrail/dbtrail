@@ -396,7 +396,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		// The start is about the index; whether capture held THIS table when
 		// the snapshot was taken is what the index records of it (#2862).
 		entry := TableCaptureEntry(db, "postgres", bmeta, schema, table)
-		WarnBaselineFirstEventGapForTable("postgres", bmeta, *fold.First, start, startOK, entry, schema, table)
+		WarnBaselineFirstEventGapForTable("postgres", bmeta, *fold.First, start, startOK, entry, CaptureHistory{}, schema, table)
 	}
 
 	rep.PG = true

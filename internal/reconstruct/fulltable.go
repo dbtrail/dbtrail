@@ -2135,10 +2135,17 @@ func ReconstructTable(
 	// the coverage-gap fetch above and CheckCaptureGap, not this
 	// baseline-vs-first-event visibility warning. bmeta was read in step 2; the
 	// first event is carried out of the fold because its page is gone by now.
+	// Where capture started proves coverage for a MySQL or MariaDB source on a
+	// fresh install, where the oldest event cannot (#3613); PostgreSQL has its
+	// own in CoverageStart.
 	if fold.First != nil {
 		flavor := query.SourceFlavor(db)
 		start, startOK := query.CoverageStart(db, flavor)
-		WarnBaselineFirstEventGap(flavor, anchorMeta, *fold.First, start, startOK, schema, table)
+		var hist CaptureHistory
+		if flavor != "postgres" {
+			hist = ReadCaptureHistory(ctx, db, dbName)
+		}
+		WarnBaselineFirstEventGap(flavor, anchorMeta, *fold.First, start, startOK, hist, schema, table)
 	}
 
 	// ── 5a. Table deltas (#1638) take over publication entirely ────────────

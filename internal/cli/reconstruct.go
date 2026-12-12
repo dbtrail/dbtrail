@@ -647,13 +647,19 @@ func runReconstruct(cmd *cobra.Command, args []string) error {
 			// What the index records of this table entering capture (#2862):
 			// read for a PostgreSQL source only.
 			entry := reconstruct.TableCaptureEntry(db, flavor, bmeta, recSchema, recTable)
-			switch reconstruct.DecideBaselineGapForTable(flavor, bmeta, first, start, startOK, entry) {
+			// Where capture started (#3613): for a MySQL or MariaDB source the
+			// proof a fresh install has, where the oldest event cannot give one.
+			var hist reconstruct.CaptureHistory
+			if flavor != "postgres" {
+				hist = reconstruct.ReadCaptureHistory(cmd.Context(), db, dbName)
+			}
+			verdict, why := reconstruct.DecideBaselineGapWithHistory(flavor, bmeta, first, start, startOK, entry, hist)
+			switch verdict {
 			case reconstruct.GapVerdictLateEntry:
 				msg, args := reconstruct.LateEntryWarning(entry, bmeta, first)
 				slog.Warn(msg, args...)
 			case reconstruct.GapVerdictUnproven:
-				slog.Warn("possible gap between baseline and first indexed event — the index's earliest surviving event also starts past the baseline anchor, so coverage of the window between them cannot be proven (capture may have started after the baseline, or older events may have been rotated out)",
-					"baseline_file", bmeta.BinlogFile,
+				args := []any{"baseline_file", bmeta.BinlogFile,
 					"baseline_pos", bmeta.BinlogPos,
 					"baseline_lsn", bmeta.LSN,
 					"first_event_file", first.BinlogFile,
@@ -661,7 +667,12 @@ func runReconstruct(cmd *cobra.Command, args []string) error {
 					"oldest_indexed_file", start.BinlogFile,
 					"oldest_indexed_pos", start.StartPos,
 					"oldest_indexed_known", startOK,
-					"flavor", flavor)
+					"flavor", flavor}
+				if why != "" {
+					args = append(args, "reason", why)
+				}
+				slog.Warn("possible gap between baseline and first indexed event — the index's earliest surviving event also starts past the baseline anchor, so coverage of the window between them cannot be proven (capture may have started after the baseline, or older events may have been rotated out)",
+					args...)
 			}
 		}
 	}
