@@ -35,9 +35,10 @@ With port.replicas (1 or more) the router leaves this pod for pods of its own
 -}}
 {{- $drain := int .Values.port.drainTimeoutSeconds }}
 {{- /* The router serves /status on the pod network (:9091, where the probes
-and Prometheus reach /metrics), so /status asks for a token: from a Secret of
-its own, the compose file's path, in the router and the web interface. */ -}}
-{{- $token := "/run/router-token/router_status_token" }}
+and Prometheus reach /metrics), so /status asks for a token: the file on the
+state volume that dbtrail-0 makes once (dbtrail.statusTokenFile), read by the
+router and the web interface. */ -}}
+{{- $token := include "dbtrail.statusTokenFile" . }}
 {{- $_ := set $router "BINTRAIL_ROUTER_STATUS_TOKEN_FILE" $token }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE" $token }}
 {{- if $replicas }}
@@ -83,7 +84,7 @@ spec:
       # Time for capture to save its position.
       terminationGracePeriodSeconds: 60
       {{- if $replicas }}
-      {{- include "dbtrail.portPlacement" (dict "root" . "spread" true) | trim | nindent 6 }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "router" false) | trim | nindent 6 }}
       {{- else }}
       {{- with (include "dbtrail.placement" .Values.server | trim) }}
       {{- . | nindent 6 }}
@@ -92,6 +93,7 @@ spec:
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
       initContainers:
+        {{- include "dbtrail.statusTokenInit" . | nindent 8 }}
         # The web login, once. A password changed later in the web interface
         # stays. With it in place nobody finds an open setup page: every pod
         # of the cluster reaches this Service.
@@ -162,7 +164,6 @@ spec:
             {{- toYaml .Values.console.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
-            - {name: router-token, mountPath: /run/router-token, readOnly: true}
         {{- if not $replicas }}
         {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
         {{- end }}
@@ -176,7 +177,6 @@ spec:
             defaultMode: 0440
             items:
               - {key: web-password, path: web-password}
-        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
 {{- if $replicas }}
 ---
 {{- /* The MySQL port in pods of their own (port.replicas): the port stays open
@@ -219,7 +219,7 @@ spec:
       # The wait before the stop (10 s), the drain (port.drainTimeoutSeconds)
       # and 20 s more.
       terminationGracePeriodSeconds: {{ add 10 $drain 20 }}
-      {{- include "dbtrail.portPlacement" (dict "root" . "spread" false) | trim | nindent 6 }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "router" true) | trim | nindent 6 }}
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
       containers:
@@ -229,5 +229,4 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: {{ $name }}-state
-        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
 {{- end }}

@@ -20,11 +20,10 @@ count() { local n; n=$(grep -cF -- "$2" <<<"$1") || true; [ "$n" = "$3" ] || fai
 
 count "$all" "kind: StatefulSet" 2
 count "$all" "kind: PersistentVolumeClaim" 2
-# The passwords, and the router's status token in a Secret of its own.
-count "$all" "kind: Secret" 2
+count "$all" "kind: Secret" 1
 count "$all" "replicas: 1" 2
-# Kept by helm uninstall: the two Secrets and the two volumes.
-count "$all" "helm.sh/resource-policy: keep" 4
+# Kept by helm uninstall: the Secret and the two volumes.
+count "$all" "helm.sh/resource-policy: keep" 3
 # Nothing may run two captures at once, and nothing leaves the cluster.
 hasnot "$all" "kind: Deployment"
 hasnot "$all" "LoadBalancer"
@@ -40,9 +39,7 @@ has "$all" "value: t-mysql"
 
 count "$ext" "kind: StatefulSet" 1
 count "$ext" "kind: PersistentVolumeClaim" 1
-# Only the status token's Secret: the passwords are yours.
-count "$ext" "kind: Secret" 1
-count "$ext" "name: t-router-token" 1
+hasnot "$ext" "kind: Secret"
 hasnot "$ext" "image: mysql:"
 has "$ext" "{name: dsn, key: INDEX_DSN}"
 has "$ext" "{name: mine, key: port-password}"
@@ -198,7 +195,7 @@ done
 # The MySQL port in pods of its own (port.replicas, #3585).
 # doc <render> <kind> <name>: that one object of the render.
 doc() { awk -v k="kind: $2" -v n="  name: $3" 'BEGIN { RS = "\n---\n" } index($0, k "\n") && index($0, "\n" n "\n")' <<<"$1"; }
-nopw() { grep -v -e '-password: ' -e 'router_status_token: ' <<<"$1"; }
+nopw() { grep -v -- '-password: ' <<<"$1"; }
 # 0, the default, renders as before: the same as nothing set, the router in
 # dbtrail-0, and nothing of the router pods.
 r0=$(helm template t "$chart" --set port.replicas=0)
@@ -251,13 +248,35 @@ has "$heads" "publishNotReadyAddresses: true"
 has "$heads" "app.kubernetes.io/component: router"
 has "$heads" "- {name: router-metrics, port: 9091, targetPort: router-metrics}"
 has "$(doc "$r1" Service t)" "app.kubernetes.io/component: server"
-# dbtrail-0 and every router pod on one node: one term each, over both.
-for d in "$sts" "$dep"; do
-  count "$d" "podAffinity:" 1
-  count "$d" "topologyKey: kubernetes.io/hostname" 1
-  has "$d" "- server"
-  has "$d" "- router"
-done
+# dbtrail-0 and every router pod on one node. The router pods have a
+# REQUIRED term on dbtrail-0 alone: they follow it and never pick the node (a
+# Deployment is created before the StatefulSet; a router placed first could
+# leave dbtrail-0 Pending on a node too small for it). dbtrail-0 has a
+# PREFERRED term on the router pods: it goes back to them, and is never held
+# by them (a dead node's router pods must not pin the new dbtrail-0 there).
+# aff <doc>: its affinity block, from "affinity:" to the pod's next field.
+aff() { awk '/^      affinity:$/ { on = 1; print; next } on && /^      [a-zA-Z]/ { exit } on' <<<"$1"; }
+want_term() { # want_term <label> <affinity block> <component> <required|preferred>
+  local a=$2 kind
+  [ "$4" = required ] && kind="requiredDuringSchedulingIgnoredDuringExecution:" || kind="preferredDuringSchedulingIgnoredDuringExecution:"
+  grep -qF -- "$kind" <<<"$a" || fail "$1: no $4 pod affinity"
+  grep -qF -- "app.kubernetes.io/component: $3" <<<"$a" || fail "$1: the term does not select component $3"
+  grep -qF -- "app.kubernetes.io/instance: t" <<<"$a" || fail "$1: the term does not select this release"
+  grep -qF -- "app.kubernetes.io/name: $(sed -n 's/^name: //p' "$chart/Chart.yaml")" <<<"$a" || fail "$1: the term does not select this chart's pods"
+  grep -qF -- "topologyKey: kubernetes.io/hostname" <<<"$a" || fail "$1: the term is not by node"
+  for w in matchExpressions namespaceSelector namespaces: matchLabelKeys; do
+    if grep -qF -- "$w" <<<"$a"; then fail "$1: the term carries $w"; fi
+  done
+}
+a=$(aff "$dep"); want_term "router pods" "$a" server required
+hasnot "$a" "preferredDuringScheduling"
+hasnot "$a" "component: router"
+a=$(aff "$sts"); want_term "dbtrail-0" "$a" router preferred
+hasnot "$a" "requiredDuringScheduling"
+hasnot "$a" "component: server"
+has "$a" "weight: 100"
+count "$sts" "podAffinity:" 1
+count "$dep" "podAffinity:" 1
 # 2 and 3: one at a time and none extra. No budget over the router pods: they
 # follow dbtrail-0's node, so a drain moves them all, and a budget that kept
 # one would wait forever (EKS, #3640). The other budget leaves them out.
@@ -311,55 +330,69 @@ refused "/port/replicas" --set port.replicas=11
 refused "/port/drainTimeoutSeconds" --set port.drainTimeoutSeconds=-1
 refused "/port/drainTimeoutSeconds" --set port.drainTimeoutSeconds=3601
 refused "/port" --set port.tlsSecret=x
+refused "/port" --set port.statusTokenSecret=x
 refused "port.drainTimeoutSeconds" --set port.replicas=1,router.env.BINTRAIL_ROUTER_DRAIN_TIMEOUT=1m
 refused "port 9091" --set port.replicas=1,router.env.BINTRAIL_ROUTER_METRICS_ADDR=127.0.0.1:9091
 helm template t "$chart" --set router.env.BINTRAIL_ROUTER_METRICS_ADDR=127.0.0.1:9091 >/dev/null || fail "with port.replicas 0 the router's own metrics address is refused"
-# The router's /status asks for a token beyond 127.0.0.1 (#3637): in every
-# render where the router serves its metrics address on the pod network, it
-# gets the token file from the Secret of its own, at the compose file's path,
-# and the web interface sends the same file. Never the passwords' Secret.
-tok=$(sed -n 's/.*BINTRAIL_ROUTER_STATUS_TOKEN_FILE: \${ROUTER_STATUS_TOKEN_FILE-\(.*\)}$/\1/p' "$compose")
-[ -n "$tok" ] || fail "no BINTRAIL_ROUTER_STATUS_TOKEN_FILE default read from $compose"
-grep -qF "BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE: \${ROUTER_STATUS_TOKEN_FILE-$tok}" "$compose" || fail "the compose file's two router token paths differ"
-tokcheck() { # tokcheck <label> <render> <token Secret>
-  local d=$tmp/tok routers=0 consoles=0 f addr
+# The router's /status asks for a token beyond 127.0.0.1 (#3637). The token
+# is a file on the state volume that dbtrail-0's status-token step makes once
+# (no Secret: a Secret made by the chart would change at every render of a
+# tool that does not read the cluster, helm template or Argo CD). Checked
+# container by container: every router whose metrics address is beyond
+# 127.0.0.1 reads that file, the web interface sends the same file, both
+# mount the state volume, and the step that makes it runs in dbtrail-0.
+tok=/var/lib/bintrail/router-status-token
+# ctr <doc> <container>: that container's block (containers and initContainers
+# are list items at 8 spaces in a pod template).
+ctr() { awk -v n="$2" '$0 == "        - name: " n { on = 1; print; next } on && /^        - name: / { exit } on && /^      [a-zA-Z]/ { exit } on' <<<"$1"; }
+tokcheck() { # tokcheck <label> <render>
+  local d=$tmp/tok routers=0 consoles=0 inits=0 f c addr
   rm -rf "$d"; mkdir -p "$d"
   awk -v d="$d" 'BEGIN { RS = "\n---\n" } { f = d "/" NR; printf "%s", $0 > f; close(f) }' <<<"$2"
   for f in "$d"/*; do
-    if grep -q 'name: BINTRAIL_ROUTER_METRICS_ADDR$' "$f"; then
+    c=$(ctr "$(cat "$f")" router)
+    if [ -n "$c" ]; then
       routers=$((routers + 1))
-      addr=$(grep -A1 'name: BINTRAIL_ROUTER_METRICS_ADDR$' "$f" | sed -n 's/.*value: "\(.*\)"$/\1/p')
+      grep -qF -- "- {name: state, mountPath: /var/lib/bintrail, readOnly: true}" <<<"$c" || fail "$1: the router does not mount the state volume read-only"
+      grep -qF -- "[ -s $tok ] || {" <<<"$c" || fail "$1: the router does not wait for its token"
+      addr=$(grep -A1 'name: BINTRAIL_ROUTER_METRICS_ADDR$' <<<"$c" | sed -n 's/.*value: "\(.*\)"$/\1/p')
       case "$addr" in
         127.*|localhost:*|"[::1]:"*) ;;
-        *)
-          grep -A1 'name: BINTRAIL_ROUTER_STATUS_TOKEN_FILE$' "$f" | grep -qF -- "value: \"$tok\"" || fail "$1: the router serves /status on $addr with no token file at $tok"
-          grep -qF -- "- {name: router-token, mountPath: $(dirname "$tok"), readOnly: true}" "$f" || fail "$1: the router does not mount the token"
-          grep -qF -- "secretName: $3" "$f" || fail "$1: the token is not from the Secret $3"
-          grep -qF -- "- {key: router_status_token, path: $(basename "$tok")}" "$f" || fail "$1: the token's key" ;;
+        *) grep -A1 'name: BINTRAIL_ROUTER_STATUS_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: \"$tok\"" || fail "$1: the router serves /status on $addr with no token file at $tok" ;;
       esac
     fi
-    if grep -q 'name: BINTRAIL_CONSOLE_ROUTER_URL$' "$f"; then
+    c=$(ctr "$(cat "$f")" console)
+    if [ -n "$c" ]; then
       consoles=$((consoles + 1))
-      grep -A1 'name: BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE$' "$f" | grep -qF "value: \"$tok\"" || fail "$1: the web interface sends no token"
+      grep -A1 'name: BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: \"$tok\"" || fail "$1: the web interface sends no token"
+      grep -qF -- "- {name: state, mountPath: /var/lib/bintrail}" <<<"$c" || fail "$1: the web interface does not mount the state volume"
+    fi
+    c=$(ctr "$(cat "$f")" status-token)
+    if [ -n "$c" ]; then
+      inits=$((inits + 1))
+      grep -qF -- "f=$tok" <<<"$c" || fail "$1: the status-token step writes elsewhere"
+      grep -qF -- "- {name: state, mountPath: /var/lib/bintrail}" <<<"$c" || fail "$1: the status-token step does not mount the state volume"
+      grep -qF -- 'mv "$f.new" "$f"' <<<"$c" || fail "$1: the status-token step does not write the file whole"
     fi
   done
-  [ "$routers" -ge 1 ] && [ "$consoles" = 1 ] || fail "$1: $routers routers and $consoles web interfaces found"
+  [ "$routers" -ge 1 ] && [ "$consoles" = 1 ] && [ "$inits" = 1 ] || fail "$1: $routers routers, $consoles web interfaces and $inits status-token steps found"
 }
-tokcheck default "$all" t-router-token
-tokcheck ext "$ext" t-router-token
-tokcheck replicas "$(helm template t "$chart" --set port.replicas=2)" t-router-token
-tokcheck yours "$(helm template t "$chart" --set port.statusTokenSecret=mytok)" mytok
-tokcheck "yours, replicas" "$(helm template t "$chart" --set port.replicas=2,port.statusTokenSecret=mytok)" mytok
-tokcheck "router metrics on 127.0.0.1" "$(helm template t "$chart" --set router.env.BINTRAIL_ROUTER_METRICS_ADDR=127.0.0.1:9091)" t-router-token
-hasnot "$(helm template t "$chart" --set port.statusTokenSecret=mytok)" "name: t-router-token"
-tsec=$(doc "$all" Secret t-router-token)
-has "$tsec" "helm.sh/resource-policy: keep"
-[ "$(sed -n 's/^  router_status_token: //p' <<<"$tsec" | base64 -d | wc -c | tr -d ' ')" = 48 ] || fail "the status token is not 48 characters"
-hasnot "$(doc "$all" Secret t)" "router_status_token"
-if grep -qE 'secretName: t$|index-password' <<<"$(doc "$(helm template t "$chart" --set port.replicas=2)" Deployment t-router)"; then fail "a router pod mounts the passwords' Secret"; fi
-ptpl=$(cat "$chart/templates/port-secrets.yaml")
-has "$ptpl" '(lookup "v1" "Secret" .Release.Namespace $name).data | default dict'
-has "$ptpl" 'index $old "router_status_token" | default (randAlphaNum 48 | b64enc)'
+tokcheck default "$all"
+tokcheck ext "$ext"
+tokcheck replicas "$(helm template t "$chart" --set port.replicas=2)"
+tokcheck "router metrics on 127.0.0.1" "$(helm template t "$chart" --set router.env.BINTRAIL_ROUTER_METRICS_ADDR=127.0.0.1:9091)"
+# No Secret for it, nothing the render makes up: two renders give the same.
+hasnot "$all" "router-token"
+hasnot "$all" "lookup"
+[ "$(nopw "$(helm template t "$chart" --set port.replicas=2)")" = "$(nopw "$(helm template t "$chart" --set port.replicas=2)")" ] || fail "two renders with port.replicas differ"
+# The step that makes it, run: 48 hex characters, one line, the owner's only,
+# and a second run keeps the first token.
+init=$(ctr "$(doc "$all" StatefulSet t)" status-token | awk '/^            - \|$/ { on = 1; next } on && /^          [a-z]/ { exit } on { sub(/^              /, ""); print }')
+mkdir -p "$tmp/vol"; sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}" || fail "the status-token step fails"
+t1=$(cat "$tmp/vol/router-status-token" 2>/dev/null)
+[[ "$t1" =~ ^[0-9a-f]{48}$ ]] || fail "the status token is not 48 hex characters on one line: '$t1'"
+[ "$(stat -c %a "$tmp/vol/router-status-token" 2>/dev/null || stat -f %Lp "$tmp/vol/router-status-token")" = 600 ] || fail "the status token is not the owner's only"
+sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}"; [ "$(cat "$tmp/vol/router-status-token")" = "$t1" ] || fail "a second run of the status-token step changed the token"
 for k in BINTRAIL_ROUTER_STATUS_TOKEN BINTRAIL_ROUTER_STATUS_TOKEN_FILE; do refused "router.env: $k is not set here" --set router.env.$k=x; done
 for k in BINTRAIL_CONSOLE_ROUTER_TOKEN BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE; do refused "console.env: $k is not set here" --set console.env.$k=x; done
 # With replicas, only dbtrail-0 reaches 9091 of the router pods; every pod the
@@ -371,6 +404,7 @@ has "$np" "- {port: mysql, protocol: TCP}"
 has "$np" "- {port: router-metrics, protocol: TCP}"
 count "$np" "app.kubernetes.io/component: server" 1
 count "$np" "from:" 1
+for w in namespaceSelector ipBlock namespaces:; do hasnot "$np" "$w"; done
 [ "$(awk '/- ports:/{p=1} /- from:/{p=0} p' <<<"$np" | grep -c 'port: router-metrics')" = 0 ] || fail "the open rule lets the status port through"
 hasnot "$(helm template t "$chart" --set port.replicas=1,port.networkPolicy=false)" "kind: NetworkPolicy"
 hasnot "$all" "kind: NetworkPolicy"

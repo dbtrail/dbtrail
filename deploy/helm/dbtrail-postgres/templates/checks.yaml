@@ -19,12 +19,12 @@
 {{- end }}
 {{- range $k := list "BINTRAIL_PG_ROUTER_STATUS_ADDR" "BINTRAIL_PG_ROUTER_STATUS_TOKEN" "BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE" }}
 {{- if hasKey ($.Values.router.env | default dict) $k }}
-{{- fail (printf "router.env: %s is not set here with port.replicas: the router pods serve their status on port 9092 with the token of port.statusTokenSecret, where their readiness check and the web interface read it" $k) }}
+{{- fail (printf "router.env: %s is not set here with port.replicas: the router pods serve their status on port 9092 with the token dbtrail-0 makes on the state volume, where their readiness check and the web interface read it" $k) }}
 {{- end }}
 {{- end }}
 {{- range $k := list "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN" "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE" }}
 {{- if hasKey ($.Values.console.env | default dict) $k }}
-{{- fail (printf "console.env: %s is not set here with port.replicas: the web interface reads the token of port.statusTokenSecret" $k) }}
+{{- fail (printf "console.env: %s is not set here with port.replicas: the web interface reads the token dbtrail-0 makes on the state volume" $k) }}
 {{- end }}
 {{- end }}
 {{- end }}

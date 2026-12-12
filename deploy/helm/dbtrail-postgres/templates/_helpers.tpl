@@ -93,6 +93,13 @@ pod network and gets its readiness and its wait before the stop.
   command: ["/bin/sh", "-c"]
   args:
     - |
+      {{- if .pod }}
+      # Its status token, which dbtrail-0's status-token step makes (up to 5
+      # minutes): without it, it stops and Kubernetes starts it again.
+      n=0
+      while [ ! -s {{ include "dbtrail.statusTokenFile" . }} ] && [ $n -lt 300 ]; do sleep 1; n=$((n+1)); done
+      [ -s {{ include "dbtrail.statusTokenFile" . }} ] || { echo "The router's status token {{ include "dbtrail.statusTokenFile" . }} is not there yet: dbtrail-0 makes it when it starts." >&2; exit 1; }
+      {{- end }}
       {{- include "dbtrail.goMemLimit" (dict "num" 5 "den" 6) | nindent 6 }}
       exec bintrail-console pg-router
   env:
@@ -121,9 +128,6 @@ pod network and gets its readiness and its wait before the stop.
     {{- toYaml $root.Values.router.resources | nindent 4 }}
   volumeMounts:
     - {name: state, mountPath: /var/lib/bintrail, readOnly: true}
-    {{- if .pod }}
-    - {name: router-token, mountPath: /run/router-token, readOnly: true}
-    {{- end }}
     {{- if include "dbtrail.portTLSSecret" $root }}
     - {name: port-tls, mountPath: /run/port-tls, readOnly: true}
     {{- end }}
@@ -166,21 +170,37 @@ router pod (each router would otherwise make up a certificate of its own). */}}
 {{- end }}
 {{- end }}
 
-{{/* The Secret with the token of the routers' status: port.statusTokenSecret,
-else the chart's own. Never the Secret with the index password. */}}
-{{- define "dbtrail.routerTokenSecret" -}}
-{{ .Values.port.statusTokenSecret | default (printf "%s-router-token" .Release.Name) }}
+{{/* The token the routers' status asks for on the pod network (with
+port.replicas), which the web interface sends. A file on the state volume,
+made once by dbtrail-0's status-token step (dbtrail.statusTokenInit) and read
+by the router pods and the web interface, which all mount that volume. Not a
+Secret: a Secret made by the chart has to be read back with lookup, which is
+empty for a render that does not read the cluster (helm template, Argo CD), so
+every sync would make a new token, and the routers and the web interface,
+which read it once at start, would disagree after one of them restarted. The
+file stays until the volume is deleted, and is no more secret than the logins
+beside it. */}}
+{{- define "dbtrail.statusTokenFile" -}}
+/var/lib/bintrail/router-status-token
 {{- end }}
 
-{{/* The routers' status token as a volume: the one key, read by the owner's
-group only. */}}
-{{- define "dbtrail.routerTokenVolume" -}}
-- name: router-token
-  secret:
-    secretName: {{ include "dbtrail.routerTokenSecret" . }}
-    defaultMode: 0440
-    items:
-      - {key: router_status_token, path: router_status_token}
+{{/* The init container that makes the status token when it is not there:
+48 random hex characters, one line, readable by the image's user only. */}}
+{{- define "dbtrail.statusTokenInit" -}}
+# The routers' status token, once (dbtrail.statusTokenFile).
+- name: status-token
+  image: {{ include "dbtrail.image" . }}
+  command: ["/bin/sh", "-c"]
+  args:
+    - |
+      f={{ include "dbtrail.statusTokenFile" . }}
+      [ -s "$f" ] && exit 0
+      umask 077
+      od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$f.new" && [ -s "$f.new" ] && mv "$f.new" "$f" || { echo "the routers' status token could not be written in $f" >&2; exit 1; }
+  securityContext:
+    {{- include "dbtrail.containerSecurity" . | nindent 4 }}
+  volumeMounts:
+    - {name: state, mountPath: /var/lib/bintrail}
 {{- end }}
 
 {{/* The port's certificate as a volume, when there is one. */}}
@@ -197,25 +217,43 @@ group only. */}}
 {{- end }}
 
 {{/* Where the server pod runs with port.replicas, and where each router pod
-runs: server's own placement, with one more required podAffinity term that
-puts dbtrail-0 and every router pod on one node. They share the state volume,
-a ReadWriteOnce disk: on two nodes, the second pod could not attach it
-(Multi-Attach). The term selects both kinds of pod, so whichever starts first
-(no other is running) may start on any node, and every other one follows it.
+runs: server's own placement, plus one podAffinity term. They share the state
+volume, a ReadWriteOnce disk: on two nodes, the second pod could not attach it
+(Multi-Attach).
+
+- A router pod ("router" true) has a REQUIRED term on dbtrail-0 alone
+  (component server): it goes where dbtrail-0 is and never picks the node.
+  Until dbtrail-0 is placed it waits (Pending).
+- dbtrail-0 has a PREFERRED term (weight 100) on the router pods: a new
+  dbtrail-0 goes back to their node, and the volume stays where it is. Only a
+  preference, so dbtrail-0 is never held by them: if their node is gone, cut
+  off or full, it starts on another node, and new router pods follow it once
+  the old ones are gone. (If it ever starts elsewhere while router pods still
+  hold the volume, it waits for the volume: delete the router pods, and the
+  new ones follow it.)
+
 nodeSelector and tolerations are server's, so a router pod may run where
 dbtrail-0 does. topologySpreadConstraints are not copied to the router pods:
-they spread, and these have to be together. (dict "root" $ "spread" bool) */}}
+they spread, and these have to be together. (dict "root" $ "router" bool) */}}
 {{- define "dbtrail.portPlacement" -}}
 {{- $v := .root.Values.server }}
 {{- $affinity := deepCopy ($v.affinity | default dict) }}
 {{- $pod := get $affinity "podAffinity" | default dict }}
+{{- $selector := dict "matchLabels" (merge (include "dbtrail.selector" .root | fromYaml) (dict "app.kubernetes.io/component" (ternary "server" "router" .router))) }}
+{{- $term := dict "topologyKey" "kubernetes.io/hostname" "labelSelector" $selector }}
+{{- if .router }}
 {{- $terms := get $pod "requiredDuringSchedulingIgnoredDuringExecution" | default list }}
-{{- $term := dict "topologyKey" "kubernetes.io/hostname" "labelSelector" (dict "matchLabels" (include "dbtrail.selector" .root | fromYaml) "matchExpressions" (list (dict "key" "app.kubernetes.io/component" "operator" "In" "values" (list "server" "router")))) }}
 {{- $_ := set $pod "requiredDuringSchedulingIgnoredDuringExecution" (append $terms $term) }}
+{{- else }}
+{{- $terms := get $pod "preferredDuringSchedulingIgnoredDuringExecution" | default list }}
+{{- $_ := set $pod "preferredDuringSchedulingIgnoredDuringExecution" (append $terms (dict "weight" 100 "podAffinityTerm" $term)) }}
+{{- end }}
 {{- $_ := set $affinity "podAffinity" $pod }}
 {{- $place := dict "nodeSelector" $v.nodeSelector "tolerations" $v.tolerations "affinity" $affinity }}
-{{- if .spread }}
+{{- if not .router }}
 {{- $_ := set $place "topologySpreadConstraints" $v.topologySpreadConstraints }}
+{{- end }}
+{{- include "dbtrail.placement" $place }}
 {{- end }}
 {{- include "dbtrail.placement" $place }}
 {{- end }}

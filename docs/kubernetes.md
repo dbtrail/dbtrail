@@ -194,10 +194,14 @@ status beyond `127.0.0.1` only with a token (`BINTRAIL_ROUTER_STATUS_TOKEN` and
 `BINTRAIL_CONSOLE_ROUTER_TOKEN` and `BINTRAIL_CONSOLE_PG_ROUTER_TOKEN`). With
 `port.replicas` (below) the chart sets all of this up. Without it the router
 runs inside `dbtrail-0`. The MySQL router still serves its status on the pod
-network (port 9091, where the probes and Prometheus read `/metrics`), so the
-chart gives it a token from the Secret `dbtrail-router-token` (or yours in
-`port.statusTokenSecret`), and the web interface reads it on `127.0.0.1` with
-that token.
+network (port 9091, where the probes and Prometheus read `/metrics`), so it
+asks for a token there too, and the web interface reads it on `127.0.0.1` with
+that token. The token is a file on the state volume,
+`/var/lib/bintrail/router-status-token`, that `dbtrail-0` makes once when it
+first starts (its `status-token` step); the routers and the web interface read
+it from there. There is nothing to set, and it stays the same through
+`helm template` and Argo CD. To change it, delete that file in `dbtrail-0`
+and restart `dbtrail-0` and the router pods.
 
 **The port in pods of its own.** By default (`port.replicas: 0`) the router is
 a container of `dbtrail-0`, and the port closes while that pod restarts: an
@@ -212,12 +216,22 @@ port:
 
 - The router pods read `dbtrail-0`'s state volume (the logins, the port's
   settings and the copy), read-only, so they run on `dbtrail-0`'s node: the
-  volume is a `ReadWriteOnce` disk. The chart pins them together with a pod
-  affinity; whichever starts first picks the node. They get `server`'s
-  `nodeSelector` and `tolerations` (not its `topologySpreadConstraints`).
-  The node needs room for `dbtrail-0` and every router pod: with the default
-  resources, `dbtrail-0` and two router pods ask for 16 GB (with
-  `port.replicas: 1`, room for one more during an upgrade).
+  volume is a `ReadWriteOnce` disk. The router pods must run where
+  `dbtrail-0` runs (a required pod affinity on it): they follow it and never
+  pick the node, and wait `Pending` until it is placed. `dbtrail-0` prefers
+  their node (a preferred affinity), so a new `dbtrail-0` goes back to it, but
+  is never held there. They get `server`'s `nodeSelector` and `tolerations`
+  (not its `topologySpreadConstraints`). The node needs room for `dbtrail-0`
+  and every router pod: with the default resources, `dbtrail-0` and two router
+  pods ask for 16 GB (with `port.replicas: 1`, room for one more during an
+  upgrade). Router pods that do not fit stay `Pending`.
+- If `dbtrail-0` starts on another node while router pods are still running
+  on the old one (their node was full, say), it waits for the volume
+  (`kubectl describe pod dbtrail-0` shows `Multi-Attach`). Delete the router
+  pods: `kubectl -n dbtrail delete pod -l app.kubernetes.io/component=router`.
+  The volume is then free, and the new router pods follow `dbtrail-0`. If
+  `dbtrail-0` itself stays `Pending`, `kubectl describe pod dbtrail-0` says
+  why (most often no node with room in its volume's zone).
 - The port's Service (`dbtrail-mysql`) sends clients only to router pods whose
   `/readyz` says ready. A router pod that is stopped leaves the Service at
   once, keeps answering for 10 seconds while every node learns it, then takes
@@ -225,8 +239,10 @@ port:
   Its grace period is that plus 30 seconds.
 - A router pod is ready only while the port is open: from the first server
   added, until it is turned off in the web interface. Before that, and while
-  it is off, `kubectl rollout status deployment/dbtrail-router` (and
-  `helm upgrade --wait`) waits.
+  it is off, `kubectl rollout status deployment/dbtrail-router` waits, and so
+  does `helm install --wait` (or `helm upgrade --wait`) with `port.replicas`:
+  on a new install it does not finish until you add a server. Install
+  without `--wait`, or give it a `--timeout` and add the server meanwhile.
 - The web interface reads every router pod's numbers through a headless
   Service (`dbtrail-port-routers`) and adds them up.
 - The router pods are not given the web interface's address
@@ -244,8 +260,15 @@ port:
   serving stopped the drain for good on EKS (the evicted router could not
   start again while the kept one held the node). The chart's own budget
   (`podDisruptionBudget.enabled`) leaves the router pods out for the same
-  reason. During a drain the port closes until everything is up on the other
-  node.
+  reason.
+- **Draining `dbtrail-0`'s node closes the port for a few minutes.** A drain
+  moves `dbtrail-0` and every router pod to another node, and the port is
+  closed until they are up there. On EKS that took 22 s (MySQL) and 248 s
+  (PostgreSQL): the new pods wait until the old ones are gone, and Kubernetes
+  retries pods it could not place only every 5 minutes. With the router inside
+  `dbtrail-0` (`port.replicas: 0`) a drain closed it 21 to 101 s. Step 2 of
+  the design (router pods spread over several nodes, each with its own copy)
+  is what keeps the port open through a drain or a lost node.
 - A lost node still closes the port: everything on it moves together.
 - Each router pod has its own connections to your MySQL, the history store
   and its own memory limit (`router.resources`).
@@ -258,8 +281,8 @@ port:
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
 on the pod). `/metrics` and `/readyz` ask for no password. The router's
-`/status` on 9091 asks for the token of `dbtrail-router-token`, which travels
-in clear text inside the cluster; with `port.replicas` a NetworkPolicy lets
+`/status` on 9091 asks for the token on the state volume (above), which
+travels in clear text inside the cluster; with `port.replicas` a NetworkPolicy lets
 only `dbtrail-0` reach 9091 of the router pods (`port.networkPolicy`). Port 8090
 is plain HTTP. Every pod also
 reaches the history store on 3306 (`dbtrail-history`), and only its password
@@ -348,6 +371,13 @@ line break keeps that line break, and the password then does not work. To move
 an existing install to a Secret of yours, its `index-password` must be the one
 already in the `dbtrail` Secret: the history store took it on its first start
 and does not change it.
+
+The router's status token needs nothing: it is a file `dbtrail-0` makes on its
+volume, not something the chart renders, so every sync leaves it as it is.
+With the PostgreSQL chart and `port.replicas`, also give a certificate of yours
+in `port.tlsSecret` (a Secret of type `kubernetes.io/tls`): the chart's own
+would be made anew at every sync, and the router pods would serve different
+ones.
 
 ## Upgrade
 

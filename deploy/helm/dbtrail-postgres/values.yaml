@@ -9,8 +9,8 @@ image:
 # index-password, web-password and port-password. Needed with a tool that
 # renders the chart without reading the cluster (helm template, Argo CD): the
 # chart would make new passwords each time. index-password: letters and digits.
-# With such a tool and port.replicas, name Secrets of yours in
-# port.statusTokenSecret and port.tlsSecret as well.
+# With such a tool and port.replicas, name a Secret of yours in port.tlsSecret
+# as well.
 existingSecret: ""
 
 # Capture, snapshots and the web interface.
@@ -63,11 +63,8 @@ port:
   # it they are stopped (0: at once). The pod is given 30 s more than this.
   drainTimeoutSeconds: 30
   # The routers' status asks for a token on the pod network, which the web
-  # interface sends. Empty: the chart makes it, in a Secret of its own
-  # (<release>-router-token). Or the name of a Secret of yours with the key
-  # router_status_token (needed with helm template or Argo CD, as for
-  # existingSecret).
-  statusTokenSecret: ""
+  # interface sends. dbtrail-0 makes it once, in a file on the state volume:
+  # nothing to set, and it stays the same through helm template and Argo CD.
   # The token travels in clear text inside the cluster (plain http to port
   # 9092 of each pod). With replicas, a NetworkPolicy lets only dbtrail-0
   # reach that port (the PostgreSQL port stays open to every pod). It holds

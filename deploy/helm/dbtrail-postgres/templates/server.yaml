@@ -36,7 +36,7 @@ Their status is then on the pod network, where it asks for a token. */ -}}
   "BINTRAIL_TELEMETRY_DIR" "/var/lib/bintrail/telemetry"
 -}}
 {{- $drain := int .Values.port.drainTimeoutSeconds }}
-{{- $token := "/run/router-token/router_status_token" }}
+{{- $token := include "dbtrail.statusTokenFile" . }}
 {{- if $tls }}
 {{- $_ := set $router "BINTRAIL_PG_ROUTER_TLS_CERT" "/run/port-tls/tls.crt" }}
 {{- $_ := set $router "BINTRAIL_PG_ROUTER_TLS_KEY" "/run/port-tls/tls.key" }}
@@ -83,7 +83,7 @@ spec:
       # Time for capture to save its position.
       terminationGracePeriodSeconds: 60
       {{- if $replicas }}
-      {{- include "dbtrail.portPlacement" (dict "root" . "spread" true) | trim | nindent 6 }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "router" false) | trim | nindent 6 }}
       {{- else }}
       {{- with (include "dbtrail.placement" .Values.server | trim) }}
       {{- . | nindent 6 }}
@@ -92,6 +92,9 @@ spec:
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
       initContainers:
+        {{- if $replicas }}
+        {{- include "dbtrail.statusTokenInit" . | nindent 8 }}
+        {{- end }}
         # The web login, once. A password changed later in the web interface
         # stays. With it in place nobody finds an open setup page: every pod
         # of the cluster reaches this Service.
@@ -167,9 +170,6 @@ spec:
             {{- toYaml .Values.console.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
-            {{- if $replicas }}
-            - {name: router-token, mountPath: /run/router-token, readOnly: true}
-            {{- end }}
         {{- if not $replicas }}
         {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
         {{- end }}
@@ -183,9 +183,7 @@ spec:
             defaultMode: 0440
             items:
               - {key: web-password, path: web-password}
-        {{- if $replicas }}
-        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
-        {{- else if $tls }}
+        {{- if and $tls (not $replicas) }}
         {{- include "dbtrail.portTLSVolume" . | nindent 8 }}
         {{- end }}
 {{- if $replicas }}
@@ -230,7 +228,7 @@ spec:
       # The wait before the stop (10 s), the drain (port.drainTimeoutSeconds)
       # and 20 s more.
       terminationGracePeriodSeconds: {{ add 10 $drain 20 }}
-      {{- include "dbtrail.portPlacement" (dict "root" . "spread" false) | trim | nindent 6 }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "router" true) | trim | nindent 6 }}
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
       containers:
@@ -240,6 +238,5 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: {{ $name }}-state
-        {{- include "dbtrail.routerTokenVolume" . | nindent 8 }}
         {{- include "dbtrail.portTLSVolume" . | nindent 8 }}
 {{- end }}
