@@ -418,6 +418,7 @@ func handleFlashbackConn(ctx context.Context, srv *console.Server, c net.Conn, m
 		defer cutStmt(nil)
 		drain = cfg.drainPort.add(func() { _ = c.Close() }, cutStmt)
 		defer cfg.drainPort.remove(drain)
+		proxy.drain = drain
 	}
 
 	// Before the handshake checks the password: a connection opened with
@@ -630,6 +631,8 @@ func flashbackConnPanicked(logger *slog.Logger, remote net.Addr, r any, stack []
 func bindFlashbackHandler(ctx context.Context, srv *console.Server, proxy *routingHandler, mysqlConn *server.Conn, user, loginServer string, loginEpoch uint64, gate *shim.Gate, cfg flashbackConfig, logger *slog.Logger, closeConn func()) (untrack func(), err error) {
 	untrack = func() {}
 	proxy.monitor = false
+	// What the drain sends the source is this binding's, or nothing.
+	proxy.drain.setSourceKill(nil)
 	if loginServer == console.MonitorLoginKey {
 		// The monitor login (connCreds): a session that opens no server and
 		// answers the proxy's health checks alone (monitorAnswer). Tracked,
@@ -781,6 +784,17 @@ func bindFlashbackHandler(ctx context.Context, srv *console.Server, proxy *routi
 		// dropped is ended there too.
 		var ok bool
 		untrackLogin := untrack
+		// A statement the router's stop cuts is ended on the source too,
+		// with this account: closing the connection to the source alone
+		// would leave it running there to its end (flashback_drain.go).
+		dsn, ssl := tgt.ForwardDSN, tgt.SourceSSL
+		proxy.drain.setSourceKill(func(ctx context.Context) error {
+			id := fw.ThreadID()
+			if id == 0 {
+				return nil
+			}
+			return readrouter.KillThreads(ctx, dsn, ssl, []uint32{id}, sourceKillTimeout)
+		})
 		untrackRouted, ok := srv.TrackRoutedConn(tgt.ID, tgt.ForwardGen, closeConn, fw.ThreadID)
 		untrack = func() { untrackRouted(); untrackLogin() }
 		if !ok {
@@ -1399,6 +1413,10 @@ type routingHandler struct {
 	server.EmptyHandler
 	inner *shim.Handler
 	fail  error
+	// drain is the connection's part of the router's stop
+	// (flashback_drain.go), nil on a port that does not drain. Set before
+	// the handler is bound, never changed.
+	drain *connDrain
 	// monitor: the connection was opened with the port's monitor login
 	// (bindFlashbackHandler). It is bound to no server and answers only
 	// monitorAnswer's statements and PING.

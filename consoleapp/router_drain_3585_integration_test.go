@@ -205,8 +205,8 @@ func TestIntegrationRouterDrain_aForwardedStatementPastTheTimeoutGets1053_3585(t
 	}
 	r.served(t, 10*time.Second)
 	t.Logf("forwarded statement: %v, %v after SIGTERM", err, after.Round(time.Millisecond))
-	// The statement is not left running on the source for nobody: its
-	// connection there goes with the client's.
+	// The statement is not left running on the source for nobody: the
+	// router ends it there too (KILL with the forwarding account).
 	waitUntil(t, "the stopped statement's thread to leave the source", func() bool {
 		var n int
 		_ = r.srcDB.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?", thread).Scan(&n)
