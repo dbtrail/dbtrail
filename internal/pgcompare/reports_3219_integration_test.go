@@ -24,6 +24,16 @@ func reportShapes() []expectation {
 		stay(`SELECT date_part('day', seen_at), count(*) FROM ` + o + ` GROUP BY 1 ORDER BY 1`),
 		// The column written with its table, for a timestamp too.
 		stay(`SELECT date_trunc('day', o.placed_at) AS day, count(*) FROM ` + o + ` o GROUP BY 1 ORDER BY 1`),
+		// As Metabase writes a sum by month: the schema, table and column
+		// quoted, the function in capitals, the alias the column's name.
+		stay(`SELECT DATE_TRUNC('month', "public"."` + o + `"."seen_at") AS "seen_at", SUM("public"."` + o + `"."qty") AS "sum" FROM "public"."` + o + `" GROUP BY DATE_TRUNC('month', "public"."` + o + `"."seen_at") ORDER BY DATE_TRUNC('month', "public"."` + o + `"."seen_at") ASC`),
+		stay(`SELECT DATE_TRUNC('month', "public"."` + o + `"."placed_at") AS "placed_at", COUNT(*) AS "count" FROM "public"."` + o + `" GROUP BY DATE_TRUNC('month', "public"."` + o + `"."placed_at") ORDER BY DATE_TRUNC('month', "public"."` + o + `"."placed_at") ASC`),
+		stay(`SELECT date_trunc('MONTH', "seen_at") AS m, count(*) FROM ` + o + ` GROUP BY 1 ORDER BY 1`),
+		// A week from Monday and a quarter, on both kinds of timestamp.
+		stay(`SELECT date_trunc('week', seen_at) AS w, count(*), sum(qty) FROM ` + o + ` GROUP BY 1 ORDER BY 1`),
+		stay(`SELECT date_trunc('week', placed_at) AS w, count(*) FROM ` + o + ` GROUP BY 1 ORDER BY 1`),
+		stay(`SELECT DATE_TRUNC('quarter', "public"."` + o + `"."seen_at") AS "seen_at", COUNT(*) AS "count" FROM "public"."` + o + `" GROUP BY DATE_TRUNC('quarter', "public"."` + o + `"."seen_at") ORDER BY DATE_TRUNC('quarter', "public"."` + o + `"."seen_at") ASC`),
+		stay(`SELECT date_trunc('quarter', o.placed_at) AS q, count(*) FROM ` + o + ` o GROUP BY 1 ORDER BY 1`),
 		// Still the source's: a date (PostgreSQL answers a timestamp with
 		// time zone, the copy a timestamp) and a field below the day.
 		{stmt: `SELECT date_trunc('month', signup) FROM ` + c, verdict: sqlcompare.Different, kind: "rows", why: "#2770: date_trunc of a date"},
@@ -34,6 +44,8 @@ func reportShapes() []expectation {
 		stay(`SELECT id, date_trunc('day', atz) FROM ` + itEpoch + ` ORDER BY id`),
 		stay(`SELECT id, date_trunc('month', atz) FROM ` + itEpoch + ` ORDER BY id`),
 		stay(`SELECT id, date_trunc('year', atz) FROM ` + itEpoch + ` ORDER BY id`),
+		stay(`SELECT id, date_trunc('week', atz) FROM ` + itEpoch + ` ORDER BY id`),
+		stay(`SELECT id, date_trunc('quarter', atz) FROM ` + itEpoch + ` ORDER BY id`),
 
 		// A name of the select list inside an expression of ORDER BY:
 		// PostgreSQL reads a column there, so with no such column it fails
