@@ -118,10 +118,10 @@ func TestCopyScreen_bothBoundsOfBetween(t *testing.T) {
 		// With NOT the column is not the word before BETWEEN: a string in
 		// either bound is the source's.
 		`SELECT id FROM ` + o + ` WHERE placed_at NOT BETWEEN '2026-01-01 00:00:00' AND '2026-03-03 10:00:00+02'`: text,
-		// A column with a time zone: a zone in a bound is compared as text
-		// by the screen, as with < and >.
-		`SELECT id FROM ` + o + ` WHERE seen_at BETWEEN '2026-03-02 10:00:00+00' AND '2026-03-03 12:00:00+02'`: text,
-		`SELECT id FROM ` + o + ` WHERE seen_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 12:00:00+02'`:    text,
+		// A column with a time zone: a zone other than UTC in a bound is not
+		// a form the screen reads alike on both sides.
+		`SELECT id FROM ` + o + ` WHERE seen_at BETWEEN '2026-03-02 10:00:00+00' AND '2026-03-03 12:00:00+02'`: looseTypedVeto,
+		`SELECT id FROM ` + o + ` WHERE seen_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 12:00:00+02'`:    looseTypedVeto,
 		// Text in the upper bound.
 		`SELECT id FROM ` + o + ` WHERE qty BETWEEN 1 AND note`:         text,
 		`SELECT id FROM ` + o + ` WHERE 5 BETWEEN 1 AND note`:           text,

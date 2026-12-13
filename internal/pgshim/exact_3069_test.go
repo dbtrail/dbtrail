@@ -187,14 +187,17 @@ func TestCopyScreen_strictLiterals(t *testing.T) {
 		`SELECT id FROM ` + x + ` WHERE word = '26-01-05' OR word IN ('24:00:00')`,
 		`SELECT id FROM ` + x + ` WHERE whole = '5'`,
 		`SELECT id, '26-01-05' AS label FROM ` + x,
-		// A column with a time zone reads its strings by its own rules.
+		// A column with a time zone, against a moment in UTC.
 		`SELECT id FROM ` + x + ` WHERE seen = '2026-01-05 10:30:00+00'`,
 	})
 	// A column of that name that is a date in one table and text in another
-	// is not known to take the string as a date.
+	// may take the string as a date: a loose date stays the source's.
 	mixed := map[string][]string{"day": {"DATE", "VARCHAR"}, "id": {"INTEGER"}}
-	if why := CopyScreen(`SELECT id FROM t WHERE day = '26-01-05'`, mixed); why != "" {
-		t.Errorf("a name that is a date and text: sent to the source (%s)", why)
+	if why := CopyScreen(`SELECT id FROM t WHERE day = '26-01-05'`, mixed); !strings.Contains(why, looseTypedVeto) {
+		t.Errorf("a name that is a date and text, with a loose date: %q, want the source for %q (the statement may read the date)", why, looseTypedVeto)
+	}
+	if why := CopyScreen(`SELECT id FROM t WHERE day = '2026-01-05'`, mixed); why != "" {
+		t.Errorf("a name that is a date and text, with a strict date: sent to the source (%s)", why)
 	}
 }
 
