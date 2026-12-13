@@ -131,12 +131,20 @@ func TestCopyScreen_grafanaTimeFilter(t *testing.T) {
 	mixed := map[string][]string{
 		"id": {"INTEGER"}, "stamp": {"TIMESTAMP", "TIMESTAMP WITH TIME ZONE"}, "day": {"DATE", "TIMESTAMP"},
 		"zoned": {"TIMESTAMP WITH TIME ZONE", "DATE"}, "t": {"TIMESTAMP", "TIME WITH TIME ZONE"},
+		"startz": {"TIME WITH TIME ZONE"}, "tz2": {"TIMETZ"},
 	}
 	for q, why := range map[string]string{
 		`SELECT a.id FROM a JOIN b ON b.id = a.id WHERE stamp = '2026-03-02 10:00:00+02'`: zonedCompareVeto,
 		`SELECT a.id FROM a JOIN b ON b.id = a.id WHERE day = '2026-03-02 10:00:00'`:      looseTypedVeto,
 		`SELECT a.id FROM a JOIN b ON b.id = a.id WHERE zoned >= '2026-03-02T00:00:00Z'`:  looseTypedVeto,
-		`SELECT a.id FROM a JOIN b ON b.id = a.id WHERE t >= '2026-03-02T00:00:00Z'`:      "text compared by order",
+		`SELECT a.id FROM a JOIN b ON b.id = a.id WHERE t >= '2026-03-02T00:00:00Z'`:      looseTypedVeto,
+		// A time with a time zone: no string is read alike on both sides.
+		`SELECT id FROM a WHERE startz = '10:00:00.1234567+00'`: looseTypedVeto,
+		`SELECT id FROM a WHERE startz IN ('24:00:00+00')`:      looseTypedVeto,
+		`SELECT id FROM a WHERE startz >= '24:00:00'`:           looseTypedVeto,
+		`SELECT id FROM a WHERE startz = '10:00:00+00'`:         looseTypedVeto,
+		`SELECT id FROM a WHERE '10:00:00' <> "startz"`:         looseTypedVeto,
+		`SELECT id FROM a WHERE tz2 = '10:00:00+00'`:            looseTypedVeto,
 	} {
 		got := CopyScreen(q, mixed)
 		if got == "" || !strings.Contains(got, why) {

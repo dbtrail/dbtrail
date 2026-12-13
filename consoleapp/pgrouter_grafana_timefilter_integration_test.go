@@ -53,10 +53,14 @@ func TestIntegrationPGRouterGrafanaTimeFilter(t *testing.T) {
 		`SELECT id FROM ` + tbl + ` WHERE "created_at" BETWEEN '2025-03-30T00:00:00-00:00' AND '2025-03-30T02:00:00+0000' ORDER BY id`,
 		`SELECT id FROM ` + tbl + ` WHERE "public"."` + tbl + `"."seen_at" BETWEEN '2025-03-30T00:00:00Z' AND '2025-03-30T01:00:00Z' ORDER BY id`,
 	}
-	// Another offset against a timestamp: PostgreSQL drops it; the source answers.
+	// Another offset against a timestamp: PostgreSQL drops it; the source
+	// answers, as it does for a loose date.
 	toSource := []string{
 		`SELECT id FROM ` + tbl + ` WHERE created_at BETWEEN '2024-06-03T10:00:00+02:00' AND '2024-07-01T00:00:00Z' ORDER BY id`,
 		`SELECT id FROM ` + tbl + ` WHERE "created_at" >= '2024-06-03T05:00:00-05:00' ORDER BY id`,
+		// A loose date against a timestamp with time zone: the year 2024 on
+		// PostgreSQL, 24 on the copy.
+		`SELECT id FROM ` + tbl + ` WHERE "seen_at" >= '24-06-21' ORDER BY id`,
 	}
 
 	for _, tc := range []struct {

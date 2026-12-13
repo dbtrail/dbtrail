@@ -1575,7 +1575,9 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 			_, utc := utcLiteral(lit.text)
 			// Without the columns' types every name is taken for a number
 			// (untypedAsInteger): the types decide it later.
-			if !utc || !untyped && !all(col.text, func(ty string) bool { return ty == "TIMESTAMP" || ty == "TIMESTAMP WITH TIME ZONE" }) {
+			if !utc || !untyped && !all(col.text, func(ty string) bool {
+				return ty == "TIMESTAMP" || ty == "TIMESTAMP WITH TIME ZONE" || ty == "TIMESTAMPTZ"
+			}) {
 				return false
 			}
 		}
@@ -1688,8 +1690,15 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		}
 		for _, ty := range types[col.text] {
 			family := literalFamily(ty)
-			if ty == "TIMESTAMP WITH TIME ZONE" {
+			switch ty {
+			case "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ":
 				family = "timestamp"
+			case "TIME WITH TIME ZONE", "TIMETZ":
+				// A time with a time zone: its strings were measured alike
+				// only on a few rows (pgcompare zoneAndBetween), and none of
+				// the forms strictTyped judges is its own. Every string
+				// against it stays the source's.
+				return true
 			}
 			if family == "" {
 				continue
