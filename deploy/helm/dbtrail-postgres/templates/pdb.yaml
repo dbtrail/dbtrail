@@ -17,4 +17,12 @@ spec:
   selector:
     matchLabels:
       {{- include "dbtrail.selector" . | nindent 6 }}
+    {{- if include "dbtrail.portReplicas" . | int }}
+    # Not the router pods (port.replicas). They live on dbtrail-0's node and
+    # follow it, so a drain has to move them all: a router evicted first
+    # cannot start again until the others have left that node, and a budget
+    # over them would wait for it forever (measured on EKS, #3640).
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: NotIn, values: [router]}
+    {{- end }}
 {{- end }}

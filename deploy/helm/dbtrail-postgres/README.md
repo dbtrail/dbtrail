@@ -227,6 +227,87 @@ left, the pod stays `Pending` and the port is closed; capture goes on from its
 position once a node of that zone is back. Keep nodes in every zone your
 volumes are in (a managed node group per zone, or one that spans them).
 
+## The port in pods of its own
+
+By default (`port.replicas: 0`) the port runs inside `dbtrail-0`, and it
+closes while that pod restarts: an upgrade, a deleted pod, a crash. With
+`port.replicas: 2` it is served by two pods of their own (a Deployment,
+`dbtrail-router`):
+
+```yaml
+port:
+  replicas: 2
+  drainTimeoutSeconds: 30   # what a stopping pod gives running statements
+```
+
+- They read `dbtrail-0`'s state volume (the logins, the port's settings and
+  the copy), read-only, so they run on `dbtrail-0`'s node: the volume is a
+  `ReadWriteOnce` disk. The port pods must run where `dbtrail-0` runs: they
+  follow it and never pick the node, and wait `Pending` until it is placed.
+  `dbtrail-0` prefers their node, so a new `dbtrail-0` goes back to it, but
+  is never held there. They get `server`'s `nodeSelector` and `tolerations`.
+  The node needs room for `dbtrail-0` and every port pod: with the default
+  resources, `dbtrail-0` and two port pods ask for 16 GB.
+- If `dbtrail-0` starts on another node while port pods still run on the old
+  one, it waits for the volume (`kubectl describe pod dbtrail-0` shows
+  `Multi-Attach`): delete the port pods
+  (`kubectl -n dbtrail delete pod -l app.kubernetes.io/component=router`),
+  and the new ones follow it. If `dbtrail-0` itself stays `Pending`,
+  `kubectl describe pod dbtrail-0` says why (most often no node with room in
+  its volume's zone).
+- The port's Service (`dbtrail-postgres`) sends clients only to pods whose
+  `/readyz` says ready. A pod that is stopped leaves the Service at once,
+  keeps answering for 10 seconds while every node learns it, then takes no new
+  connections and gives running statements `drainTimeoutSeconds` (then
+  `57P01`).
+- A port pod is ready only while the port is open: from the first database
+  added. Before that `kubectl rollout status deployment/dbtrail-router` waits,
+  and so does `helm install --wait` (or `helm upgrade --wait`): on a new
+  install it does not finish until you add a database. Install without
+  `--wait`, or give it a `--timeout` and add the database meanwhile.
+- Every port pod offers the same certificate to a client that asks for TLS:
+  one the chart makes, self-signed, for the port's Service names, kept in the
+  Secret `dbtrail-port-tls`. To verify it, take its `tls.crt` as the client's
+  `sslrootcert` (`sslmode=verify-full`):
+
+  ```bash
+  kubectl -n dbtrail get secret dbtrail-port-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > dbtrail-port.crt
+  ```
+
+  Or name a Secret of yours of type `kubernetes.io/tls` in `port.tlsSecret`
+  (with `port.replicas: 0` too, for a certificate your clients already
+  trust).
+- With `helm template` or Argo CD, name a certificate of yours in
+  `port.tlsSecret`, as for `existingSecret`: a render that cannot read the
+  cluster would make a new one every time.
+- The web interface reads every port pod's numbers and adds them up. Their
+  status asks for a token on the pod network: a file on the state volume,
+  `/var/lib/bintrail/router-status-token`, that `dbtrail-0` makes once
+  when it first starts, and the port pods and the web interface read. There
+  is nothing to set, and it stays the same through `helm template` and Argo
+  CD. The port pods never mount the Secret with the history store's password.
+  The token travels in clear text inside the cluster
+  (plain http to port 9092 of each port pod), so the chart adds a
+  NetworkPolicy that lets only `dbtrail-0` reach that port; the PostgreSQL
+  port stays open to every pod. It holds only where your network plugin
+  enforces NetworkPolicy (on EKS, the VPC CNI with network policy turned
+  on). `port.networkPolicy: false` leaves it out, for a Prometheus that reads
+  `/metrics` there, for one.
+- No PodDisruptionBudget covers the port pods: they follow `dbtrail-0`'s
+  node, so a node drain moves them all together, and a budget that kept one
+  serving stopped the drain for good on EKS. `podDisruptionBudget.enabled`
+  leaves them out too.
+- **Draining `dbtrail-0`'s node closes the port for a few minutes.** A drain
+  moves `dbtrail-0` and every port pod to another node, and the port is closed
+  until they are up there: 248 s on EKS, because the new pods wait until the
+  old ones are gone and Kubernetes retries pods it could not place only every
+  5 minutes. Step 2 of the design (port pods spread over several nodes, each
+  with its own copy) is what keeps the port open through a drain or a lost
+  node.
+- A lost node still closes the port: everything on it moves together.
+- Going from 0 to port pods (or back) is an upgrade that moves the port: it
+  is closed until the new pods are ready.
+
 ## Upgrade and uninstall
 
 Take the newest release as above, then:

@@ -683,6 +683,54 @@ func TestRouterFleetSameRouterAtTwoAddresses(t *testing.T) {
 	}
 }
 
+// The same rule for the PostgreSQL router (#3585): its status names its
+// process too, and one pg-router reached at two addresses (a pod's IPv4 and
+// IPv6 on a headless Service) is listed and counted once; two processes are
+// two routers, and one older than the instance has only its address.
+func TestPGRouterFleetSameRouterAtTwoAddresses(t *testing.T) {
+	pgDoc := func(instance string) string {
+		inst := ""
+		if instance != "" {
+			inst = `"instance":"` + instance + `",`
+		}
+		return `{"version":1,"listen":":5433","counting_since":"2026-12-10T10:00:00Z",` + inst + `"servers":{"p":{"copy":3,"source":1,"refused":2,"reasons":{},"answers":{"copy":{"count":3,"errors":1},"source":{"count":1}},"sql_mode":"fresh","sql_mode_from":"default"}},"per_server_mode":true}`
+	}
+	twoAddresses := func(doc string) string {
+		ts := (&fakeRouter{readyCode: 200, doc: doc}).server(t)
+		_, port, _ := net.SplitHostPort(strings.TrimPrefix(ts.URL, "http://"))
+		list, err := ParseRouterURLs("http://127.0.0.1:" + port + ",http://localhost:" + port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+
+	list := twoAddresses(pgDoc("pg-a"))
+	v := (&Server{pgRouterURL: list}).pgRouterView(context.Background())
+	if len(v.Routers) != 1 || len(v.Routers[0].AlsoAt) != 1 || !strings.Contains(v.Routers[0].AlsoAt[0], "localhost") {
+		t.Fatalf("one pg-router at two addresses is not one router: %+v", v.Routers)
+	}
+	if r := v.Routers[0]; r.Statements != 4 || r.Errors != 1 || r.Refused != 2 {
+		t.Errorf("one pg-router at two addresses: %+v", r)
+	}
+	if v.RoutersTotal == nil || v.RoutersTotal.Statements != 4 || v.RoutersTotal.Refused != 2 {
+		t.Errorf("counted more than once: %+v", v.RoutersTotal)
+	}
+
+	// Two processes: two routers, each counted.
+	a := (&fakeRouter{readyCode: 200, doc: pgDoc("pg-a")}).server(t)
+	b := (&fakeRouter{readyCode: 200, doc: pgDoc("pg-b")}).server(t)
+	list, _ = ParseRouterURLs(a.URL + "," + b.URL)
+	if v = (&Server{pgRouterURL: list}).pgRouterView(context.Background()); len(v.Routers) != 2 || v.RoutersTotal.Statements != 8 {
+		t.Errorf("two pg-routers: %+v, total %+v", v.Routers, v.RoutersTotal)
+	}
+
+	// No instance (a pg-router older than it) at two addresses: two rows.
+	if v = (&Server{pgRouterURL: twoAddresses(pgDoc(""))}).pgRouterView(context.Background()); len(v.Routers) != 2 {
+		t.Errorf("an older pg-router at two addresses: %+v", v.Routers)
+	}
+}
+
 // A median cannot be added up: with two or more routers that have one it is
 // dropped, in any order and with any number of them.
 func TestMergeRouterDocsMedianWithThree(t *testing.T) {

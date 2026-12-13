@@ -11,6 +11,13 @@ Answer yes when it asks whether the port may forward as dbtrail: without it, the
 PostgreSQL port does not serve that database. To say yes later:
 
   kubectl -n {{ .Release.Namespace }} exec {{ .Release.Name }}-0 -- dbtrail server forward-user <dbname> --capture-account
+{{- if include "dbtrail.portReplicas" . | int }}
+
+The port's pods ({{ .Values.port.replicas }}) are ready once the port is open, which it is from the first
+database added:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ .Release.Name }}-router
+{{- end }}
 
 Web interface: http://127.0.0.1:8090, user admin, while this runs:
 

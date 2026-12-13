@@ -9,6 +9,8 @@ image:
 # index-password, web-password and port-password. Needed with a tool that
 # renders the chart without reading the cluster (helm template, Argo CD): the
 # chart would make new passwords each time. index-password: letters and digits.
+# With such a tool and port.replicas, name a Secret of yours in port.tlsSecret
+# as well.
 existingSecret: ""
 
 # Capture, snapshots and the web interface.
@@ -40,6 +42,42 @@ router:
   resources:
     requests: {cpu: 250m, memory: 4800M}
     limits: {memory: 4800M}
+
+# The PostgreSQL port in pods of its own. 0: the router container above runs
+# in the server pod (dbtrail-0), as it always has, and the port closes while
+# that pod restarts. 1 or more: that many router pods (a Deployment), each
+# with router's env and resources, on dbtrail-0's node, reading its state
+# volume. The port then stays open while dbtrail-0 restarts or is upgraded,
+# and while a router pod stops: a pod that is stopping takes no new clients
+# and lets its running statements finish. A lost node still closes it. The
+# node needs room for dbtrail-0 and every router pod (with 1, for one more
+# during an upgrade): with the default resources, 2 router pods and dbtrail-0
+# ask for 16 GB. A node drain moves them all with dbtrail-0 (no disruption
+# budget over them: one that kept a router would stop the drain for good).
+# A router pod is ready only while the port is open: from the first
+# server added, until it is turned off in the web interface. Before that, and
+# while it is off, an upgrade of the router pods waits (helm --wait too).
+port:
+  replicas: 0
+  # How long a stopping router pod gives the statements still running; past
+  # it they are stopped (0: at once). The pod is given 30 s more than this.
+  drainTimeoutSeconds: 30
+  # The routers' status asks for a token on the pod network, which the web
+  # interface sends. dbtrail-0 makes it once, in a file on the state volume:
+  # nothing to set, and it stays the same through helm template and Argo CD.
+  # The token travels in clear text inside the cluster (plain http to port
+  # 9092 of each pod). With replicas, a NetworkPolicy lets only dbtrail-0
+  # reach that port (the PostgreSQL port stays open to every pod). It holds
+  # only where the cluster's network plugin enforces NetworkPolicy. false
+  # leaves it out (for a Prometheus that reads /metrics there, for one).
+  networkPolicy: true
+  # The port's certificate: the name of a Secret of yours of type
+  # kubernetes.io/tls (keys tls.crt and tls.key), for a certificate your
+  # clients can verify. Empty with replicas: the chart makes one,
+  # self-signed, for the port's Service names, in <release>-port-tls, the
+  # same in every router pod (sslrootcert=its tls.crt verifies it). Empty
+  # with 0: the router makes one up at start, as before.
+  tlsSecret: ""
 
 # Saved servers, logins and the snapshots (the copy), and room for a full
 # read, which takes about the size of the source while it runs.

@@ -1,8 +1,12 @@
 {{- /* One pod: the console (capture, snapshots, web interface) and the router
 (the MySQL port) share the state volume, so they run on the same node. Each has
 its own memory limit: one that runs out of memory is restarted alone. The
-settings are docker-compose.yml's. */ -}}
+settings are docker-compose.yml's.
+
+With port.replicas (1 or more) the router leaves this pod for pods of its own
+(a Deployment, below), on the same node: they read the same state volume. */ -}}
 {{- $name := .Release.Name }}
+{{- $replicas := include "dbtrail.portReplicas" . | int }}
 {{- $hosts := list $name (printf "%s.%s" $name .Release.Namespace) (printf "%s.%s.svc" $name .Release.Namespace) (printf "%s.%s.svc.cluster.local" $name .Release.Namespace) }}
 {{- $console := dict
   "BINTRAIL_CONSOLE_LISTEN" "0.0.0.0:8090"
@@ -29,6 +33,24 @@ settings are docker-compose.yml's. */ -}}
   "BINTRAIL_CONSOLE_ROUTE_READ_ONLY" "1"
   "BINTRAIL_TELEMETRY_DIR" "/var/lib/bintrail/telemetry"
 -}}
+{{- $drain := int .Values.port.drainTimeoutSeconds }}
+{{- /* The router serves /status on the pod network (:9091, where the probes
+and Prometheus reach /metrics), so /status asks for a token: the file on the
+state volume that dbtrail-0 makes once (dbtrail.statusTokenFile), read by the
+router and the web interface. */ -}}
+{{- $token := include "dbtrail.statusTokenFile" . }}
+{{- $_ := set $router "BINTRAIL_ROUTER_STATUS_TOKEN_FILE" $token }}
+{{- $_ := set $console "BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE" $token }}
+{{- if $replicas }}
+{{- /* The web interface reads every router pod by the headless Service. The
+router pods are not given the web interface's address: serving the port
+needs only the state volume, and that address is only for the web console's
+login to run replication statements on the port, whose password would then
+cross the pod network in clear text. */ -}}
+{{- $_ := set $console "BINTRAIL_CONSOLE_ROUTER_URL" (printf "dns+http://%s-port-routers:9091" $name) }}
+{{- $_ := unset $router "BINTRAIL_ROUTER_CONSOLE_URL" }}
+{{- $_ := set $router "BINTRAIL_ROUTER_DRAIN_TIMEOUT" (printf "%ds" $drain) }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -61,12 +83,17 @@ spec:
       enableServiceLinks: false
       # Time for capture to save its position.
       terminationGracePeriodSeconds: 60
+      {{- if $replicas }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "router" false) | trim | nindent 6 }}
+      {{- else }}
       {{- with (include "dbtrail.placement" .Values.server | trim) }}
       {{- . | nindent 6 }}
+      {{- end }}
       {{- end }}
       securityContext:
         {{- include "dbtrail.podSecurity" . | nindent 8 }}
       initContainers:
+        {{- include "dbtrail.statusTokenInit" . | nindent 8 }}
         # The web login, once. A password changed later in the web interface
         # stays. With it in place nobody finds an open setup page: every pod
         # of the cluster reaches this Service.
@@ -137,36 +164,9 @@ spec:
             {{- toYaml .Values.console.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
-        - name: router
-          image: {{ include "dbtrail.image" . }}
-          # The router reads the port's certificate once, at start. The console
-          # makes it on its first start: wait for it there (up to 5 minutes).
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              n=0
-              while [ ! -s /var/lib/bintrail/console-mysql-port-cert.pem ] && [ $n -lt 300 ]; do sleep 1; n=$((n+1)); done
-              exec bintrail-console router
-          env:
-            # One more password of the MySQL port, beside the one DBTrail
-            # makes. Only here: in the console it would be an API token.
-            - name: BINTRAIL_CONSOLE_TOKEN
-              valueFrom:
-                secretKeyRef: {name: {{ include "dbtrail.secret" . }}, key: port-password}
-            {{- include "dbtrail.env" (merge (deepCopy (.Values.router.env | default dict)) $router) | nindent 12 }}
-          {{- with .Values.router.envFromSecret }}
-          envFrom:
-            - secretRef: {name: {{ . }}}
-          {{- end }}
-          ports:
-            - {name: mysql, containerPort: 3309}
-            - {name: router-metrics, containerPort: 9091}
-          securityContext:
-            {{- include "dbtrail.containerSecurity" . | nindent 12 }}
-          resources:
-            {{- toYaml .Values.router.resources | nindent 12 }}
-          volumeMounts:
-            - {name: state, mountPath: /var/lib/bintrail, readOnly: true}
+        {{- if not $replicas }}
+        {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
+        {{- end }}
       volumes:
         - name: state
           persistentVolumeClaim:
@@ -177,3 +177,56 @@ spec:
             defaultMode: 0440
             items:
               - {key: web-password, path: web-password}
+{{- if $replicas }}
+---
+{{- /* The MySQL port in pods of their own (port.replicas): the port stays open
+while dbtrail-0 restarts or is upgraded, and while one of these does. They only
+read: the logins, the port's settings and the copy, from dbtrail-0's state
+volume, on dbtrail-0's node (dbtrail.portPlacement). A lost node still closes
+the port. */}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-router
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: RollingUpdate
+    {{- if eq $replicas 1 }}
+    # One pod: the new one is ready before the old one stops, so the node
+    # needs room for two for a moment.
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+    {{- else }}
+    # One at a time and none extra: the others serve meanwhile, and the node
+    # needs no room for one more.
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "dbtrail.selector" . | nindent 6 }}
+      app.kubernetes.io/component: router
+  template:
+    metadata:
+      labels:
+        {{- include "dbtrail.selector" . | nindent 8 }}
+        app.kubernetes.io/component: router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The wait before the stop (10 s), the drain (port.drainTimeoutSeconds)
+      # and 20 s more.
+      terminationGracePeriodSeconds: {{ add 10 $drain 20 }}
+      {{- include "dbtrail.portPlacement" (dict "root" . "router" true) | trim | nindent 6 }}
+      securityContext:
+        {{- include "dbtrail.podSecurity" . | nindent 8 }}
+      containers:
+        {{- include "dbtrail.routerContainer" (dict "root" . "env" $router "pod" true) | nindent 8 }}
+      volumes:
+        # dbtrail-0's, mounted read-only by the container.
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ $name }}-state
+{{- end }}

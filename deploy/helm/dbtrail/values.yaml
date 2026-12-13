@@ -39,6 +39,36 @@ router:
     requests: {cpu: 250m, memory: 4800M}
     limits: {memory: 4800M}
 
+# The MySQL port in pods of its own. 0: the router container above runs in
+# the server pod (dbtrail-0), as it always has, and the port closes while that
+# pod restarts. 1 or more: that many router pods (a Deployment), each with
+# router's env and resources, on dbtrail-0's node, reading its state volume.
+# The port then stays open while dbtrail-0 restarts or is upgraded, and while
+# a router pod stops: a pod that is stopping takes no new clients and lets its
+# running statements finish. A lost node still closes it. The node needs room
+# for dbtrail-0 and every router pod (with 1, for one more during an
+# upgrade): with the default resources, 2 router pods and dbtrail-0 ask for
+# 16 GB. A node drain moves them all with dbtrail-0 (no disruption budget over
+# them: one that kept a router would stop the drain for good).
+# A router pod is ready only while the port is open: from the first server
+# added, until it is turned off in the web interface. Before that, and while
+# it is off, an upgrade of the router pods waits (helm --wait too).
+port:
+  replicas: 0
+  # How long a stopping router pod gives the statements still running; past
+  # it they are stopped (0: at once). The pod is given 30 s more than this.
+  drainTimeoutSeconds: 30
+  # The router serves its /status on the pod network (port 9091), where it
+  # asks for a token; the web interface sends it. dbtrail-0 makes it once,
+  # in a file on the state volume, with 0 replicas too: nothing to set, and
+  # it stays the same through helm template and Argo CD.
+  # The token travels in clear text inside the cluster. With replicas, a
+  # NetworkPolicy lets only dbtrail-0 reach port 9091 of the router pods (the
+  # MySQL port stays open to every pod). It holds only where the cluster's
+  # network plugin enforces NetworkPolicy. false leaves it out (for a
+  # Prometheus that reads /metrics there, for one).
+  networkPolicy: true
+
 # Saved servers, logins and the snapshots (the copy), and room for a full
 # read, which takes about the size of the source while it runs.
 state:

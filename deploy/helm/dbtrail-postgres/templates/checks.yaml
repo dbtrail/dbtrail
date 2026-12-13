@@ -13,3 +13,18 @@
 {{- fail (printf "%s.env: DBTRAIL_MEMORY_LIMIT is not set here: it is the container's memory limit, read from %s.resources.limits.memory; for the Go memory limit set GOMEMLIMIT" $part $part) }}
 {{- end }}
 {{- end }}
+{{- if ne (include "dbtrail.portReplicas" .) "0" }}
+{{- if hasKey (.Values.router.env | default dict) "BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT" }}
+{{- fail "router.env: BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT is not set here with port.replicas: set port.drainTimeoutSeconds, which also gives the router pods the time to finish it" }}
+{{- end }}
+{{- range $k := list "BINTRAIL_PG_ROUTER_STATUS_ADDR" "BINTRAIL_PG_ROUTER_STATUS_TOKEN" "BINTRAIL_PG_ROUTER_STATUS_TOKEN_FILE" }}
+{{- if hasKey ($.Values.router.env | default dict) $k }}
+{{- fail (printf "router.env: %s is not set here with port.replicas: the router pods serve their status on port 9092 with the token dbtrail-0 makes on the state volume, where their readiness check and the web interface read it" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k := list "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN" "BINTRAIL_CONSOLE_PG_ROUTER_TOKEN_FILE" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here with port.replicas: the web interface reads the token dbtrail-0 makes on the state volume" $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
