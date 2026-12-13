@@ -88,6 +88,10 @@ var (
 	strictDate      = regexp.MustCompile(`^` + strictDateForm + `$`)
 	strictTime      = regexp.MustCompile(`^` + strictTimeForm + `$`)
 	strictTimestamp = regexp.MustCompile(`^` + strictDateForm + `([ T]` + strictTimeForm + `)?$`)
+	// dateLike is a string that starts as a date or a time does: digits, then
+	// a dash, a slash or a colon, then a digit ('26-03-02', '2026/3/2',
+	// '24:00'). Not a decimal point: '1.5' is a number.
+	dateLike = regexp.MustCompile(`^\s*[+-]?\d{1,4}[-/:]\d`)
 )
 
 // strictTyped reports whether text, the string of a literal of type typ

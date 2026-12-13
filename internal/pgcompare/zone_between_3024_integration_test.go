@@ -23,6 +23,9 @@ func zoneAndBetween() []expectation {
 	refused := func(says, stmt string) expectation {
 		return expectation{stmt: stmt, verdict: sqlcompare.NotOnCopy, says: says, why: "#3024: the copy refuses this spelling of a time zone"}
 	}
+	loose := func(stmt string) expectation {
+		return expectation{stmt: stmt, verdict: sqlcompare.Different, kind: "rows", why: "a loose date: the year 2026 on PostgreSQL, 26 on the copy"}
+	}
 	return []expectation{
 		// No zone: both bounds of a BETWEEN, strings and typed literals.
 		eq(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 10:00:00'`),
@@ -102,5 +105,21 @@ func zoneAndBetween() []expectation {
 		eq(`SELECT id FROM ` + itTimes + ` WHERE startz < '12:00:00+00' ORDER BY id`),
 		eq(`SELECT id FROM ` + itTimes + ` WHERE startz = '10:00:00' ORDER BY id`),
 		eq(`SELECT id FROM ` + itTimes + ` WHERE latez = '24:00:00+00' ORDER BY id`),
+		// A loose date beyond a bare column: PostgreSQL reads '26-03-02' as
+		// the year 2026, the copy as the year 26. The screen sends these to
+		// the source (pgshim looseDate); checkRouting holds it to that.
+		loose(`SELECT id FROM ` + o + ` WHERE placed_at IS NOT DISTINCT FROM '26-03-02 10:00:00' ORDER BY id`),
+		loose(`SELECT id FROM ` + o + ` WHERE placed_at IS DISTINCT FROM '26-03-02 10:00:00' ORDER BY id`),
+		loose(`SELECT id FROM ` + o + ` WHERE (placed_at) = '26-03-02 10:00:00' ORDER BY id`),
+		loose(`SELECT id FROM ` + o + ` WHERE placed_at = ('26-03-02 10:00:00') ORDER BY id`),
+		loose(`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) = '26-03-02' ORDER BY id`),
+		loose(`SELECT id FROM ` + o + ` WHERE placed_at::date = '26-03-02' ORDER BY id`),
+		// The form both sides read alike: the copy's.
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at IS NOT DISTINCT FROM '2026-03-02 10:00:00' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE (placed_at) = '2026-03-02 10:00:00' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) = '2026-03-02' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02 10:00:00' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE CAST(placed_at AS date) = '2026-03-02 10:00' ORDER BY id`),
+		loose(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN ('26-03-01') AND ('26-03-05') ORDER BY id`),
 	}
 }
