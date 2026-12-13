@@ -175,6 +175,9 @@ type session struct {
 	argsBound bool
 	// argsPadded: one of those arguments is declared bpchar (paddedArgument).
 	argsPadded bool
+	// argsLoose: why one of those arguments is a date or a time the copy
+	// reads otherwise than PostgreSQL (looseArguments), "" when none is.
+	argsLoose string
 	// costVerdicts are the source's plans' verdicts this connection
 	// remembers, by statement shape (route_cost.go).
 	costVerdicts map[string]costVerdict
