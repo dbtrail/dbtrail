@@ -833,11 +833,13 @@ func (s *session) runPortal(p *portal) (perr *pgErr) {
 	s.screened = p.stmt.query
 	s.argsBound = len(p.stmt.paramOIDs) > 0
 	s.argsPadded = paddedArgument(p.stmt.paramOIDs)
-	if p.route.side == RouteCopy && len(p.args) > 0 {
-		s.argsLoose = s.looseArgumentsOf(p.stmt.query, p.args)
-	}
 	s.fastLane = fastLaneFor(p.stmt, p.route)
 	s.portalHeavy, s.copyReason = s.expensive(p.route), p.route.reason
+	// An expensive statement is the copy's even where it may answer
+	// otherwise (heavy.go), a loose literal included; so is its argument.
+	if p.route.side == RouteCopy && len(p.args) > 0 && !s.portalHeavy {
+		s.argsLoose = s.looseArgumentsOf(p.stmt.query, p.args)
+	}
 	defer func() {
 		// Refused after the copy ran it: its notice of tables not compared
 		// with the source's (shape_3251.go) goes with it. Kept, it is sent

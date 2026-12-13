@@ -579,7 +579,7 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// date or a time the copy reads otherwise (args_loose_date.go): the
 		// source's, before the copy does any work.
 		if why := s.argsLoose; why != "" {
-			s.fallTo(ReasonVeto)
+			s.fallTo(ReasonLooseArgument)
 			return nil, nil, nil, "", &pgErr{"0A000", "the copy does not answer this as PostgreSQL would: " + why}
 		}
 		if refusal := s.shapeRefusal(ctx, text); refusal != nil {

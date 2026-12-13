@@ -4,6 +4,7 @@ package consoleapp
 
 import (
 	"context"
+	"encoding/binary"
 	"strings"
 	"testing"
 	"time"
@@ -22,76 +23,134 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	tbl := pgTimeFilterTable
-	env := startPGPortFor(t, ctx, nil, pgPortFixture{table: tbl, slot: "argloose_slot", pub: "argloose_pub", setup: pgTimeFilterSetup()})
-	reasons := func() map[string]uint64 {
-		out := map[string]uint64{}
-		for k, v := range env.routes.doc("").Servers[env.serverID].Reasons {
-			out[k] = v
-		}
-		return out
-	}
-	read := func(c *pgconn.PgConn, sql, v string, oid uint32) string {
-		res := c.ExecParams(ctx, sql, [][]byte{[]byte(v)}, []uint32{oid}, nil, nil).Read()
-		if res.Err != nil {
-			if pe, ok := res.Err.(*pgconn.PgError); ok {
+	const (
+		unknown   = 0
+		date      = 1082
+		timestamp = 1114
+	)
+	result := func(res *pgconn.ResultReader) string {
+		r := res.Read()
+		if r.Err != nil {
+			if pe, ok := r.Err.(*pgconn.PgError); ok {
 				return "error " + pe.Code
 			}
-			return "error " + res.Err.Error()
+			return "error " + r.Err.Error()
 		}
 		var out []string
-		for _, r := range res.Rows {
-			out = append(out, string(r[0]))
+		for _, row := range r.Rows {
+			out = append(out, string(row[0]))
 		}
 		return strings.Join(out, ",")
 	}
-	source, err := pgconn.Connect(ctx, env.sourceDSN)
-	if err != nil {
-		t.Fatal(err)
+	read := func(c *pgconn.PgConn, sql string, v []byte, oid uint32, format int16) string {
+		return result(c.ExecParams(ctx, sql, [][]byte{v}, []uint32{oid}, []int16{format}, nil))
 	}
-	t.Cleanup(func() { source.Close(context.Background()) })
+	// days is a date in PostgreSQL's binary form: days since 2000-01-01.
+	days := func(y int, m time.Month, d int) []byte {
+		b := make([]byte, 4)
+		binary.BigEndian.PutUint32(b, uint32(int32(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Sub(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Hours()/24)))
+		return b
+	}
 
-	const (
-		unknown   = 0
-		timestamp = 1114
-	)
-	for _, c := range []struct {
-		sql    string
-		value  string
-		oid    uint32
-		onCopy bool
-	}{
-		{`SELECT id FROM ` + tbl + ` WHERE date_trunc('day', created_at) = $1 ORDER BY id`, "25-03-30", unknown, false},
-		{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, "25-03-30", unknown, false},
-		{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, "25-03-30", timestamp, false},
-		{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, "2025-03-30 01:30:00+02", timestamp, false},
-		{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, "2025-3-30", unknown, false},
-		// The form both sides read alike: the copy's.
-		{`SELECT id FROM ` + tbl + ` WHERE date_trunc('day', created_at) = $1 ORDER BY id`, "2025-03-30", unknown, true},
-		{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, "2025-03-30 00:00:00", timestamp, true},
-	} {
-		want := read(source, c.sql, c.value, c.oid)
-		// A connection of its own: one the source answered for keeps later
-		// reads from an older copy (#2985).
-		port := pgClient(t, ctx, env.portDSN(), nil)
-		before := reasons()
-		got := read(port, c.sql, c.value, c.oid)
-		reason := ""
-		for range 100 {
-			for k, v := range reasons() {
-				if v > before[k] {
-					reason = k
+	t.Run("a server with a forwarding account", func(t *testing.T) {
+		env := startPGPortFor(t, ctx, nil, pgPortFixture{table: tbl, slot: "argloose_slot", pub: "argloose_pub", setup: pgTimeFilterSetup()})
+		reasons := func() map[string]uint64 {
+			out := map[string]uint64{}
+			for k, v := range env.routes.doc("").Servers[env.serverID].Reasons {
+				out[k] = v
+			}
+			return out
+		}
+		// routed is the reason the port counted since before, "" for none.
+		routed := func(before map[string]uint64) string {
+			for range 100 {
+				for k, v := range reasons() {
+					if v > before[k] {
+						return k
+					}
 				}
+				time.Sleep(20 * time.Millisecond)
 			}
-			if reason != "" {
-				break
+			return ""
+		}
+		source, err := pgconn.Connect(ctx, env.sourceDSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { source.Close(context.Background()) })
+
+		for _, c := range []struct {
+			sql    string
+			value  []byte
+			oid    uint32
+			format int16
+			onCopy bool
+		}{
+			{`SELECT id FROM ` + tbl + ` WHERE date_trunc('day', created_at) = $1 ORDER BY id`, []byte("25-03-30"), unknown, 0, false},
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("25-03-30"), unknown, 0, false},
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $01 ORDER BY id`, []byte("25-03-30"), unknown, 0, false},
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("25-03-30"), timestamp, 0, false},
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("2025-03-30 01:30:00+02"), timestamp, 0, false},
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("2025-3-30"), unknown, 0, false},
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("20250330"), unknown, 0, false},
+			// The form both sides read alike: the copy's, as text, as a
+			// timestamp, and as a date in binary.
+			{`SELECT id FROM ` + tbl + ` WHERE date_trunc('day', created_at) = $1 ORDER BY id`, []byte("2025-03-30"), unknown, 0, true},
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("2025-03-30 00:00:00"), timestamp, 0, true},
+			{`SELECT id FROM ` + tbl + ` WHERE date_trunc('day', created_at) = $1 ORDER BY id`, days(2025, 3, 30), date, 1, true},
+		} {
+			want := read(source, c.sql, c.value, c.oid, c.format)
+			// A connection of its own: one the source answered for keeps
+			// later reads from an older copy (#2985).
+			port := pgClient(t, ctx, env.portDSN(), nil)
+			before := reasons()
+			got := read(port, c.sql, c.value, c.oid, c.format)
+			reason := routed(before)
+			if got != want {
+				t.Errorf("%s with %q (oid %d):\n the port: %q (%s)\nthe source: %q", c.sql, c.value, c.oid, got, reason, want)
 			}
-			time.Sleep(20 * time.Millisecond)
+			if reason == "" {
+				t.Errorf("%s with %q (oid %d): no route counted", c.sql, c.value, c.oid)
+			} else if onCopy := reason == pgshim.ReasonAnswersTheSame; onCopy != c.onCopy {
+				t.Errorf("%s with %q (oid %d): answered for %q, want on the copy %v", c.sql, c.value, c.oid, reason, c.onCopy)
+			}
 		}
-		if got != want {
-			t.Errorf("%s with %q (oid %d):\n the port: %q (%s)\nthe source: %q", c.sql, c.value, c.oid, got, reason, want)
+
+		// One named statement on one connection, described first: a loose
+		// argument sends that execution to the source, and the next one,
+		// strict, is decided again (the reason does not stick to the
+		// statement).
+		port := pgClient(t, ctx, env.portDSN(), nil)
+		sql := `SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`
+		if _, err := port.Prepare(ctx, "loose_then_strict", sql, []uint32{unknown}); err != nil {
+			t.Fatal(err)
 		}
-		if onCopy := reason == pgshim.ReasonAnswersTheSame; onCopy != c.onCopy {
-			t.Errorf("%s with %q (oid %d): answered for %q, want on the copy %v", c.sql, c.value, c.oid, reason, c.onCopy)
+		for i, v := range []string{"25-03-30", "2025-03-30 00:00:00"} {
+			want := read(source, sql, []byte(v), unknown, 0)
+			before := reasons()
+			got := result(port.ExecPrepared(ctx, "loose_then_strict", [][]byte{[]byte(v)}, []int16{0}, nil))
+			reason := routed(before)
+			if got != want {
+				t.Errorf("prepared, %q: the port %q (%s), the source %q", v, got, reason, want)
+			}
+			switch {
+			case i == 0 && reason != pgshim.ReasonLooseArgument:
+				t.Errorf("prepared, loose %q: answered for %q, want %q", v, reason, pgshim.ReasonLooseArgument)
+			case i == 1 && (reason == "" || reason == pgshim.ReasonLooseArgument || reason == pgshim.ReasonVeto):
+				t.Errorf("prepared, strict %q after a loose one: answered for %q, want it decided again", v, reason)
+			}
 		}
-	}
+	})
+
+	t.Run("a server whose copy answers alone", func(t *testing.T) {
+		env := startPGPortFor(t, ctx, nil, pgPortFixture{table: tbl, slot: "argloose_alone_slot", pub: "argloose_alone_pub", copyOnly: true, setup: pgTimeFilterSetup()})
+		port := pgClient(t, ctx, env.portDSN(), nil)
+		sql := `SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`
+		if got := read(port, sql, []byte("25-03-30"), unknown, 0); got != "error 0A000" {
+			t.Errorf("a loose argument with no source to send it to: got %q, want the refusal (error 0A000)", got)
+		}
+		if got := read(port, sql, []byte("2025-03-30 00:00:00"), unknown, 0); strings.HasPrefix(got, "error") {
+			t.Errorf("a strict argument with no source: got %q, want the copy's rows", got)
+		}
+	})
 }
