@@ -1161,6 +1161,11 @@ var orderingFuncs = map[string]bool{"min": true, "max": true, "greatest": true, 
 // timestamp.
 var dateFields = map[string]bool{"year": true, "month": true, "day": true}
 
+// truncFields are the fields date_trunc cuts a timestamp to alike on
+// PostgreSQL and on the copy, measured in UTC (pgcompare reportShapes): the
+// date fields, the ISO week (from Monday) and the quarter.
+var truncFields = map[string]bool{"year": true, "quarter": true, "month": true, "week": true, "day": true}
+
 // parenWords are the keywords that may stand before a parenthesis without
 // being a function.
 var parenWords = map[string]bool{
@@ -1953,22 +1958,39 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					// the copy a timestamp: only a timestamp column is measured,
 					// with or without a time zone (#3219). With one, where a day
 					// starts is the session's time zone: the copy answers in UTC
-					// alone (routeFree sends a session in any other zone to the
-					// source), and so does this. The column may be written with
-					// its table (o.placed_at).
-					ok := len(a) == 2 && len(a[0]) == 1 && a[0][0].kind == rtString && dateFields[strings.ToLower(a[0][0].text)] && len(a[1])%2 == 1
+					// alone (on a server with a source, routeFree sends a session
+					// in any other zone there), and so does this. The column may
+					// be written with its table (o.placed_at), and quoted in small
+					// letters, as Metabase writes it
+					// ("public"."orders"."created_at"). A week starts on Monday on
+					// both, and a quarter in January, April, July and October.
+					ok := len(a) == 2 && len(a[0]) == 1 && a[0][0].kind == rtString && truncFields[strings.ToLower(a[0][0].text)] && len(a[1])%2 == 1
 					for j := 0; ok && j < len(a[1]); j++ {
 						if j%2 == 1 {
 							ok = isOpTok(a[1], j, ".")
 						} else {
-							ok = a[1][j].kind == rtWord
+							ok = columnName(a[1][j]).kind == rtWord
 						}
 					}
 					if ok && !untyped {
-						ok = all(a[1][len(a[1])-1].text, func(ty string) bool { return ty == "TIMESTAMP" || ty == "TIMESTAMP WITH TIME ZONE" })
+						col := columnName(a[1][len(a[1])-1]).text
+						stamp := func(ty string) bool { return ty == "TIMESTAMP" || ty == "TIMESTAMP WITH TIME ZONE" }
+						ok = all(col, stamp)
+						if !ok && len(a[1]) == 5 {
+							// A name with its schema and its table is a table's
+							// column, never a name the statement defines: Metabase
+							// gives the date_trunc the column's own name as its
+							// alias (AS "created_at"). Every table's column of
+							// that name must be a timestamp.
+							ts := catalogTypes[col]
+							ok = len(ts) > 0
+							for _, ty := range ts {
+								ok = ok && stamp(ty)
+							}
+						}
 					}
 					if !ok {
-						return "date_trunc() other than of year, month or day of a timestamp column"
+						return "date_trunc() other than of year, quarter, month, week or day of a timestamp column"
 					}
 				case "substring":
 					if !substringOK(a) {
