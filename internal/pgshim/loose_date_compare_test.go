@@ -64,6 +64,39 @@ func TestCopyScreen_looseDateBeyondABareColumn(t *testing.T) {
 	if got := CopyScreen(`SELECT id FROM t WHERE date = '26-03-02'`, csv); got != "" {
 		t.Errorf("the text column named date against a date-like string: sent to the source for %q", got)
 	}
+	// A name the statement gives a date, that is a text column's name too.
+	for _, q := range []string{
+		`WITH c AS (SELECT id, note::date AS note FROM ` + o + `) SELECT id FROM c WHERE c.note = '26-03-02'`,
+		`WITH c AS (SELECT id, CAST(note AS date) AS note FROM ` + o + `) SELECT id FROM c WHERE c.note = '26-03-02'`,
+		`SELECT id FROM (SELECT id, note::date AS note FROM ` + o + `) s WHERE s.note = '26-03-02'`,
+	} {
+		if got := CopyScreen(q, routeTypes); got == "" {
+			t.Errorf("%s:\n  sent to the copy, want the source", q)
+		}
+	}
+	if got := CopyScreen(`WITH c AS (SELECT id, date::date AS date FROM t) SELECT id FROM c WHERE c.date = '26-03-02'`, csv); got == "" {
+		t.Errorf("a text column named date, given a date by the statement: sent to the copy, want the source")
+	}
+	// A time with a time zone in parentheses: every string against it is
+	// the source's, as against the bare column.
+	tz := map[string][]string{"id": {"INTEGER"}, "startz": {"TIME WITH TIME ZONE"}, "note": {"VARCHAR"}}
+	for _, q := range []string{
+		`SELECT id FROM t WHERE (startz) = '10:00:00'`,
+		`SELECT id FROM t WHERE '10:00:00' = ((startz))`,
+		`SELECT id FROM t WHERE (startz) IN ('10:00:00')`,
+		`SELECT id FROM t WHERE (startz) IS DISTINCT FROM '10:00:00'`,
+	} {
+		if got := CopyScreen(q, tz); !strings.Contains(got, looseTypedVeto) {
+			t.Errorf("%s:\n  got %q, want the source for %q", q, got, looseTypedVeto)
+		}
+	}
+	// A text column in parentheses is still text; a call is not a column.
+	if got := CopyScreen(`SELECT id FROM t WHERE (note) = '26-03-02'`, tz); got != "" {
+		t.Errorf("a text column in parentheses: sent to the source for %q", got)
+	}
+	if got := CopyScreen(`SELECT id FROM t WHERE date_trunc('day', note) = '26-03-02'`, tz); got == "" {
+		t.Errorf("a call against a loose date: sent to the copy, want the source")
+	}
 	copyOK := []string{
 		// The form both sides read alike, against an expression.
 		`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) = '2026-03-02'`,

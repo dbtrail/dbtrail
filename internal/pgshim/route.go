@@ -1734,13 +1734,18 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		for isOpTok(toks, j+n, "(") {
 			n++
 		}
-		if n > 0 && at(j+n).kind == rtString {
+		if inner := at(j + n); n > 0 && (inner.kind == rtString || inner.kind == rtWord || inner.kind == rtQuoted) {
 			k := 1
 			for k <= n && isOpTok(toks, j+n+k, ")") {
 				k++
 			}
-			if k > n {
-				return operand{lit: at(j + n), col: noCol}
+			switch {
+			case k <= n:
+			case inner.kind == rtString:
+				return operand{lit: inner, col: noCol}
+			default:
+				// A name alone in parentheses is that column ((t) = '...').
+				return operand{lit: inner, col: inner, bare: true}
 			}
 		}
 		v, e := at(j), j
@@ -1761,13 +1766,22 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		for isOpTok(toks, e-n, ")") {
 			n++
 		}
-		if n > 0 && at(e-n).kind == rtString {
+		if inner := at(e - n); n > 0 && (inner.kind == rtString || inner.kind == rtWord || inner.kind == rtQuoted) {
 			k := 1
 			for k <= n && isOpTok(toks, e-n-k, "(") {
 				k++
 			}
-			if k > n {
-				return operand{lit: at(e - n), col: noCol}
+			// Before the first parenthesis, a function's name makes it a
+			// call (f(x)), not a value in parentheses.
+			before := at(e - 2*n - 1)
+			call := before.kind == rtQuoted || before.kind == rtWord && !parenWords[before.text]
+			switch {
+			case k <= n:
+			case inner.kind == rtString:
+				return operand{lit: inner, col: noCol}
+			case !call:
+				// A name alone in parentheses is that column ((t) = '...').
+				return operand{lit: inner, col: inner, bare: true}
 			}
 		}
 		t := at(e)
@@ -1791,7 +1805,13 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 	looseDate := func(other operand, lit rtToken) bool {
 		// Without the columns' types a text column is not told from the
 		// rest: the typed screen decides it.
-		if untyped || lit.kind != rtString || !dateLike.MatchString(lit.text) || other.bare && textCol(other.col) {
+		// A name the statement gives a column of text (WITH c AS (SELECT
+		// note::date AS note ...)) is not known to be text: maybeTextType.
+		plainText := func(t rtToken) bool {
+			t = columnName(t)
+			return t.kind == rtWord && all(t.text, func(ty string) bool { return ty != maybeTextType && typeIsText(ty) })
+		}
+		if untyped || lit.kind != rtString || !dateLike.MatchString(lit.text) || other.bare && plainText(other.col) {
 			return false
 		}
 		text := lit.text
@@ -1992,13 +2012,13 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 			case next.kind == rtOp && next.text == "(":
 				if t.text == "in" {
 					// x IN ('...', ...): each string takes x's type.
-					col, subject := prev, leftOperand(i-1)
-					if col.kind == rtWord && col.text == "not" {
-						col, subject = at(i-2), leftOperand(i-2)
+					subject := leftOperand(i - 1)
+					if prev.kind == rtWord && prev.text == "not" {
+						subject = leftOperand(i - 2)
 					}
 					for _, arg := range args(i + 1) {
 						item := unwrapArg(arg)
-						if looseAgainst(col, item) || looseDate(subject, item) {
+						if looseAgainst(subject.col, item) || looseDate(subject, item) {
 							return looseTypedVeto
 						}
 					}
