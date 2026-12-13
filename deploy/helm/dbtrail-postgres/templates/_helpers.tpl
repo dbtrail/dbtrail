@@ -194,7 +194,7 @@ beside it. */}}
   args:
     - |
       f={{ include "dbtrail.statusTokenFile" . }}
-      [ -s "$f" ] && exit 0
+      [ -n "$(tr -d ' \t\r\n' < "$f" 2>/dev/null)" ] && exit 0
       umask 077
       od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$f.new" && [ -s "$f.new" ] && mv "$f.new" "$f" || { echo "the routers' status token could not be written in $f" >&2; exit 1; }
   securityContext:

@@ -393,6 +393,8 @@ t1=$(cat "$tmp/vol/router-status-token" 2>/dev/null)
 [[ "$t1" =~ ^[0-9a-f]{48}$ ]] || fail "the status token is not 48 hex characters on one line: '$t1'"
 [ "$(stat -c %a "$tmp/vol/router-status-token" 2>/dev/null || stat -f %Lp "$tmp/vol/router-status-token")" = 600 ] || fail "the status token is not the owner's only"
 sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}"; [ "$(cat "$tmp/vol/router-status-token")" = "$t1" ] || fail "a second run of the status-token step changed the token"
+printf '\n' > "$tmp/vol/router-status-token"; sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}"
+[ "$(wc -c < "$tmp/vol/router-status-token" | tr -d ' ')" = 48 ] || fail "a status token file holding only a newline was kept: the router would refuse every reader forever"
 for k in BINTRAIL_ROUTER_STATUS_TOKEN BINTRAIL_ROUTER_STATUS_TOKEN_FILE; do refused "router.env: $k is not set here" --set router.env.$k=x; done
 for k in BINTRAIL_CONSOLE_ROUTER_TOKEN BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE; do refused "console.env: $k is not set here" --set console.env.$k=x; done
 # With replicas, only dbtrail-0 reaches 9091 of the router pods; every pod the
