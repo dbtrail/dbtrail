@@ -46,6 +46,7 @@ func reportShapes() []expectation {
 		stay(`SELECT id, date_trunc('year', atz) FROM ` + itEpoch + ` ORDER BY id`),
 		stay(`SELECT id, date_trunc('week', atz) FROM ` + itEpoch + ` ORDER BY id`),
 		stay(`SELECT id, date_trunc('quarter', atz) FROM ` + itEpoch + ` ORDER BY id`),
+		stay(`SELECT id, date_trunc('week', at), date_trunc('quarter', at) FROM ` + itEpoch + ` ORDER BY id`),
 
 		// A name of the select list inside an expression of ORDER BY:
 		// PostgreSQL reads a column there, so with no such column it fails

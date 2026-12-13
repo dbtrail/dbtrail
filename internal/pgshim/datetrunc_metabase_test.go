@@ -52,21 +52,52 @@ func TestCopyScreen_metabaseDateTrunc(t *testing.T) {
 		`SELECT DATE_TRUNC('month', ` + q("qty") + `) FROM "public"."` + o + `"`:  "date_trunc",
 		`SELECT DATE_TRUNC('month', ` + q("note") + `) FROM "public"."` + o + `"`: "date_trunc",
 		// A name with capitals is another name on PostgreSQL.
-		`SELECT DATE_TRUNC('month', "public"."` + o + `"."Placed_at") FROM "public"."` + o + `"`: "",
+		`SELECT DATE_TRUNC('month', "public"."` + o + `"."Placed_at") FROM "public"."` + o + `"`: "date_trunc",
 		// Metabase's week from Sunday: an expression, not a column.
-		`SELECT DATE_TRUNC('week', (` + q("seen_at") + ` + INTERVAL '1 day')) + INTERVAL '-1 day' AS "seen_at" FROM "public"."` + o + `"`: "",
+		`SELECT DATE_TRUNC('week', (` + q("seen_at") + ` + INTERVAL '1 day')) + INTERVAL '-1 day' AS "seen_at" FROM "public"."` + o + `"`: "date_trunc",
 		// A third argument, a zone.
 		`SELECT DATE_TRUNC('month', ` + q("seen_at") + `, 'UTC') FROM "public"."` + o + `"`: "date_trunc",
 		// The field as a parameter, or quoted as a name.
 		`SELECT DATE_TRUNC($1, ` + q("seen_at") + `) FROM "public"."` + o + `"`:      "date_trunc",
 		`SELECT DATE_TRUNC("month", ` + q("seen_at") + `) FROM "public"."` + o + `"`: "date_trunc",
 		// A quoted name left open between dots.
-		`SELECT DATE_TRUNC('month', "public"."` + o + `".) FROM "public"."` + o + `"`: "",
-		`SELECT DATE_TRUNC('month', "public".."seen_at") FROM "public"."` + o + `"`:   "",
+		`SELECT DATE_TRUNC('month', "public"."` + o + `".) FROM "public"."` + o + `"`: "date_trunc",
+		`SELECT DATE_TRUNC('month', "public".."seen_at") FROM "public"."` + o + `"`:   "date_trunc",
 	}
 	for s, why := range toSource {
 		got := CopyScreen(s, routeTypes)
 		if got == "" || !strings.Contains(got, why) {
+			t.Errorf("%s:\n  got %q, want the source for %q", s, got, why)
+		}
+	}
+}
+
+// The shortcut a name with its schema and table takes (the tables' own
+// columns of that name) holds only when every one of them is a timestamp;
+// and a name a column list defines is of a type the screen does not read.
+func TestCopyScreen_metabaseDateTruncNames(t *testing.T) {
+	mixed := map[string][]string{"id": {"INTEGER"}, "placed_at": {"TIMESTAMP", "DATE"}, "total": {"DECIMAL(10,2)"}}
+	for _, s := range []string{
+		// placed_at is a timestamp in one table and a date in another.
+		`SELECT DATE_TRUNC('month', "public"."orders"."placed_at") AS "placed_at", SUM("public"."orders"."total") AS "sum" FROM "public"."orders" GROUP BY DATE_TRUNC('month', "public"."orders"."placed_at")`,
+		`SELECT DATE_TRUNC('month', "public"."orders"."placed_at") AS m FROM "public"."orders"`,
+	} {
+		if got := CopyScreen(s, mixed); !strings.Contains(got, "date_trunc") {
+			t.Errorf("%s:\n  got %q, want the source for date_trunc", s, got)
+		}
+	}
+	// A column list after a subquery or a WITH renames what it reads: signup
+	// is a date there, whatever placed_at is in the catalog. The screen
+	// refuses the list itself before date_trunc is reached: the one after a
+	// subquery reads as a call (o(...)), the WITH's names a column of a table.
+	for s, why := range map[string]string{
+		`SELECT date_trunc('month', o.placed_at) FROM (SELECT signup FROM pgcmp_customers) AS o(placed_at)`:            "the function o()",
+		`SELECT date_trunc('month', "o"."placed_at") FROM (SELECT signup FROM pgcmp_customers) AS o(placed_at)`:        "the function o()",
+		`SELECT date_trunc('month', placed_at) FROM (SELECT signup FROM pgcmp_customers) o(placed_at)`:                 "the function o()",
+		`WITH o(placed_at) AS (SELECT signup FROM pgcmp_customers) SELECT date_trunc('month', placed_at) FROM o`:       "the column list of the WITH o",
+		`WITH o(placed_at) AS (SELECT signup FROM pgcmp_customers) SELECT date_trunc('month', "o"."placed_at") FROM o`: "the column list of the WITH o",
+	} {
+		if got := CopyScreen(s, routeTypes); got == "" || !strings.Contains(got, why) {
 			t.Errorf("%s:\n  got %q, want the source for %q", s, got, why)
 		}
 	}

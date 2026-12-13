@@ -1958,12 +1958,12 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					// the copy a timestamp: only a timestamp column is measured,
 					// with or without a time zone (#3219). With one, where a day
 					// starts is the session's time zone: the copy answers in UTC
-					// alone (routeFree sends a session in any other zone to the
-					// source), and so does this. The column may be written with
-					// its table (o.placed_at), and quoted in small letters, as
-					// Metabase writes it ("public"."orders"."created_at"). A
-					// week starts on Monday on both, and a quarter in January,
-					// April, July and October.
+					// alone (on a server with a source, routeFree sends a session
+					// in any other zone there), and so does this. The column may
+					// be written with its table (o.placed_at), and quoted in small
+					// letters, as Metabase writes it
+					// ("public"."orders"."created_at"). A week starts on Monday on
+					// both, and a quarter in January, April, July and October.
 					ok := len(a) == 2 && len(a[0]) == 1 && a[0][0].kind == rtString && truncFields[strings.ToLower(a[0][0].text)] && len(a[1])%2 == 1
 					for j := 0; ok && j < len(a[1]); j++ {
 						if j%2 == 1 {
