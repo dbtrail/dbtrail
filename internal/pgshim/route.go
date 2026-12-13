@@ -1718,6 +1718,39 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		}
 		return false
 	}
+	// looseDate: a string written like a date or a time, but not in a form
+	// both sides read alike, compared with something that is not known to
+	// be text: an expression, a parenthesis, a cast, a column of a type the
+	// screen does not see there. PostgreSQL gives the string the other
+	// side's type ('26-03-02' is the year 2026 against a timestamp or a
+	// date), the copy reads it otherwise (the year 26). looseAgainst judges
+	// a bare column of a known type; this is the rest.
+	looseDate := func(other, lit rtToken) bool {
+		// Without the columns' types a text column is not told from the
+		// rest: the typed screen decides it.
+		if untyped || lit.kind != rtString || !dateLike.MatchString(lit.text) || textCol(other) {
+			return false
+		}
+		text := lit.text
+		if bare, utc := utcLiteral(text); utc {
+			text = bare
+		}
+		return !strictTimestamp.MatchString(text) && !strictTime.MatchString(text)
+	}
+	// rightOf and leftOf are the operand after and before the operator at
+	// i, a string alone in parentheses read as that string (= ('...')).
+	rightOf := func(i int) rtToken {
+		if isOpTok(toks, i+1, "(") && at(i+2).kind == rtString && isOpTok(toks, i+3, ")") {
+			return at(i + 2)
+		}
+		return valueAt(i + 1)
+	}
+	leftOf := func(i int) rtToken {
+		if isOpTok(toks, i-1, ")") && at(i-2).kind == rtString && isOpTok(toks, i-3, "(") {
+			return at(i - 2)
+		}
+		return at(i - 1)
+	}
 	// betweenAnd finds the AND of the BETWEEN at i: the first one outside
 	// any parenthesis and any CASE ... END opened after it, since a lower
 	// bound holds no AND of its own outside those. -1 when the statement
@@ -1809,6 +1842,9 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					if looseAgainst(prev, qnext) || looseAgainst(qnext, prev) {
 						return looseTypedVeto
 					}
+					if looseDate(prev, rightOf(i)) || looseDate(qnext, leftOf(i)) {
+						return looseTypedVeto
+					}
 				}
 				if orderingOps[t.text] {
 					// Two parameters, or a parameter and a string, compare
@@ -1846,6 +1882,23 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					}
 					return "text sorted by ORDER BY (the source sorts it by its collation)"
 				}
+			case t.text == "from" && prev.kind == rtWord && prev.text == "distinct" &&
+				(at(i-2).kind == rtWord && at(i-2).text == "is" || at(i-2).kind == rtWord && at(i-2).text == "not" && at(i-3).kind == rtWord && at(i-3).text == "is"):
+				// x IS [NOT] DISTINCT FROM y compares as = does, NULLs aside.
+				left := i - 3
+				if at(i-2).text == "not" {
+					left = i - 4
+				}
+				lhs, rhs := at(left), rightOf(i)
+				if isOpTok(toks, left, ")") && at(left-1).kind == rtString && isOpTok(toks, left-2, "(") {
+					lhs = at(left - 1)
+				}
+				if zonedAgainst(lhs, rhs) || zonedAgainst(rhs, lhs) {
+					return zonedCompareVeto
+				}
+				if looseAgainst(lhs, rhs) || looseAgainst(rhs, lhs) || looseDate(lhs, rhs) || looseDate(rhs, lhs) {
+					return looseTypedVeto
+				}
 			case t.text == "between":
 				// x BETWEEN a AND b is x >= a AND x <= b: each bound is
 				// judged as the lower one always was, against x.
@@ -1858,7 +1911,7 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					if zonedAgainst(prev, bound) {
 						return zonedCompareVeto
 					}
-					if looseAgainst(prev, bound) {
+					if looseAgainst(prev, bound) || looseDate(prev, bound) {
 						return looseTypedVeto
 					}
 					untyped := (prev.kind == rtParam || prev.kind == rtString) && (bound.kind == rtParam || bound.kind == rtString)
@@ -1874,7 +1927,7 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 						col = at(i - 2)
 					}
 					for _, arg := range args(i + 1) {
-						if len(arg) == 1 && looseAgainst(col, arg[0]) {
+						if len(arg) == 1 && (looseAgainst(col, arg[0]) || looseDate(col, arg[0])) {
 							return looseTypedVeto
 						}
 					}
