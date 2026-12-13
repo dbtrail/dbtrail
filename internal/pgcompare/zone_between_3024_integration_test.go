@@ -26,6 +26,9 @@ func zoneAndBetween() []expectation {
 	loose := func(stmt string) expectation {
 		return expectation{stmt: stmt, verdict: sqlcompare.Different, kind: "rows", why: "a loose date: the year 2026 on PostgreSQL, 26 on the copy"}
 	}
+	looseAs := func(kind, stmt string) expectation {
+		return expectation{stmt: stmt, verdict: sqlcompare.Different, kind: kind, why: "a loose date given a timestamp's type: the year 2026 on PostgreSQL, 26 on the copy"}
+	}
 	return []expectation{
 		// No zone: both bounds of a BETWEEN, strings and typed literals.
 		eq(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 10:00:00'`),
@@ -120,6 +123,18 @@ func zoneAndBetween() []expectation {
 		eq(`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) = '2026-03-02' ORDER BY id`),
 		eq(`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02 10:00:00' ORDER BY id`),
 		eq(`SELECT id FROM ` + o + ` WHERE CAST(placed_at AS date) = '2026-03-02 10:00' ORDER BY id`),
+		// A loose date given a timestamp's type by a simple CASE, coalesce,
+		// nullif or a UNION: the source's (pgshim caseLoose, coalesce, setOp).
+		looseAs("null", `SELECT id, CASE placed_at WHEN '26-03-02 10:00:00' THEN 1 END AS m FROM `+o+` ORDER BY id`),
+		looseAs("text", `SELECT id, coalesce(placed_at, '26-03-02') FROM `+o+` ORDER BY id`),
+		looseAs("null", `SELECT id, nullif(placed_at, '26-03-02 10:00:00') FROM `+o+` ORDER BY id`),
+		looseAs("text", `SELECT placed_at FROM `+o+` UNION SELECT '26-03-02' ORDER BY 1`),
+		// A loose literal in parentheses, cast: the source's.
+		looseAs("rows", `SELECT ('26-03-02')::date AS d FROM `+o+` WHERE id = 1`),
+		looseAs("rows", `SELECT id FROM `+o+` WHERE placed_at::date = CAST(('26-03-02') AS date) ORDER BY id`),
+		// A date against a moment in UTC: alike on both sides.
+		eq(`SELECT name FROM ` + c + ` WHERE (signup) = '2026-01-15 10:00:00Z' ORDER BY name`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02T10:00:00Z' ORDER BY id`),
 		loose(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN ('26-03-01') AND ('26-03-05') ORDER BY id`),
 	}
 }
