@@ -118,5 +118,8 @@ func zoneAndBetween() []expectation {
 		eq(`SELECT id FROM ` + o + ` WHERE placed_at IS NOT DISTINCT FROM '2026-03-02 10:00:00' ORDER BY id`),
 		eq(`SELECT id FROM ` + o + ` WHERE (placed_at) = '2026-03-02 10:00:00' ORDER BY id`),
 		eq(`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) = '2026-03-02' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02 10:00:00' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE CAST(placed_at AS date) = '2026-03-02 10:00' ORDER BY id`),
+		loose(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN ('26-03-01') AND ('26-03-05') ORDER BY id`),
 	}
 }

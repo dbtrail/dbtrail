@@ -1718,17 +1718,80 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		}
 		return false
 	}
+	// operand is one side of a comparison, as the date checks read it. lit
+	// is a string alone in any number of parentheses (= (('...'))), else the
+	// value itself; col is the column a bare name stands for, else no token
+	// (a cast, a call, an expression: never a column's type); bare is a name
+	// alone, perhaps with its table.
+	type operand struct {
+		lit, col rtToken
+		bare     bool
+	}
+	noCol := rtToken{rtOp, ""}
+	// rightOperand is the operand that starts at j.
+	rightOperand := func(j int) operand {
+		n := 0
+		for isOpTok(toks, j+n, "(") {
+			n++
+		}
+		if n > 0 && at(j+n).kind == rtString {
+			k := 1
+			for k <= n && isOpTok(toks, j+n+k, ")") {
+				k++
+			}
+			if k > n {
+				return operand{lit: at(j + n), col: noCol}
+			}
+		}
+		v, e := at(j), j
+		for ; columnName(at(e)).kind == rtWord && isOpTok(toks, e+1, ".") && (at(e+2).kind == rtWord || at(e+2).kind == rtQuoted); e += 2 {
+			v = at(e + 2)
+		}
+		if v.kind != rtWord && v.kind != rtQuoted {
+			return operand{lit: v, col: noCol}
+		}
+		if isOpTok(toks, e+1, "::") || isOpTok(toks, e+1, "[") || isOpTok(toks, e+1, "(") {
+			return operand{lit: v, col: noCol}
+		}
+		return operand{lit: v, col: v, bare: true}
+	}
+	// leftOperand is the operand that ends at e.
+	leftOperand := func(e int) operand {
+		n := 0
+		for isOpTok(toks, e-n, ")") {
+			n++
+		}
+		if n > 0 && at(e-n).kind == rtString {
+			k := 1
+			for k <= n && isOpTok(toks, e-n-k, "(") {
+				k++
+			}
+			if k > n {
+				return operand{lit: at(e - n), col: noCol}
+			}
+		}
+		t := at(e)
+		if isOpTok(toks, e-1, "::") {
+			// The type of a cast, never a column of that name.
+			return operand{lit: noCol, col: noCol}
+		}
+		if t.kind != rtWord && t.kind != rtQuoted {
+			return operand{lit: t, col: noCol}
+		}
+		return operand{lit: t, col: t, bare: true}
+	}
 	// looseDate: a string written like a date or a time, but not in a form
 	// both sides read alike, compared with something that is not known to
 	// be text: an expression, a parenthesis, a cast, a column of a type the
 	// screen does not see there. PostgreSQL gives the string the other
 	// side's type ('26-03-02' is the year 2026 against a timestamp or a
 	// date), the copy reads it otherwise (the year 26). looseAgainst judges
-	// a bare column of a known type; this is the rest.
-	looseDate := func(other, lit rtToken) bool {
+	// a bare column of a known type; this judges every other operand of =,
+	// <>, <, >, <=, >=, BETWEEN, IN and IS DISTINCT FROM.
+	looseDate := func(other operand, lit rtToken) bool {
 		// Without the columns' types a text column is not told from the
 		// rest: the typed screen decides it.
-		if untyped || lit.kind != rtString || !dateLike.MatchString(lit.text) || textCol(other) {
+		if untyped || lit.kind != rtString || !dateLike.MatchString(lit.text) || other.bare && textCol(other.col) {
 			return false
 		}
 		text := lit.text
@@ -1737,19 +1800,25 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		}
 		return !strictTimestamp.MatchString(text) && !strictTime.MatchString(text)
 	}
-	// rightOf and leftOf are the operand after and before the operator at
-	// i, a string alone in parentheses read as that string (= ('...')).
-	rightOf := func(i int) rtToken {
-		if isOpTok(toks, i+1, "(") && at(i+2).kind == rtString && isOpTok(toks, i+3, ")") {
-			return at(i + 2)
+	// unwrapArg is an item of a list read as rightOperand reads an operand.
+	unwrapArg := func(arg []rtToken) rtToken {
+		n := 0
+		for n < len(arg) && arg[n].kind == rtOp && arg[n].text == "(" {
+			n++
 		}
-		return valueAt(i + 1)
-	}
-	leftOf := func(i int) rtToken {
-		if isOpTok(toks, i-1, ")") && at(i-2).kind == rtString && isOpTok(toks, i-3, "(") {
-			return at(i - 2)
+		if n < len(arg) && arg[n].kind == rtString && len(arg) == 2*n+1 {
+			closed := true
+			for k := n + 1; k < len(arg); k++ {
+				closed = closed && arg[k].kind == rtOp && arg[k].text == ")"
+			}
+			if closed {
+				return arg[n]
+			}
 		}
-		return at(i - 1)
+		if len(arg) == 1 {
+			return arg[0]
+		}
+		return noCol
 	}
 	// betweenAnd finds the AND of the BETWEEN at i: the first one outside
 	// any parenthesis and any CASE ... END opened after it, since a lower
@@ -1836,13 +1905,14 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 						return "a text column compared with a number"
 					}
 					// A time zone in a string compared with a timestamp column.
-					if zonedAgainst(prev, qnext) || zonedAgainst(qnext, prev) {
+					lo, ro := leftOperand(i-1), rightOperand(i+1)
+					if zonedAgainst(lo.col, ro.lit) || zonedAgainst(ro.col, lo.lit) {
 						return zonedCompareVeto
 					}
-					if looseAgainst(prev, qnext) || looseAgainst(qnext, prev) {
+					if looseAgainst(lo.col, ro.lit) || looseAgainst(ro.col, lo.lit) {
 						return looseTypedVeto
 					}
-					if looseDate(prev, rightOf(i)) || looseDate(qnext, leftOf(i)) {
+					if looseDate(lo, ro.lit) || looseDate(ro, lo.lit) {
 						return looseTypedVeto
 					}
 				}
@@ -1889,14 +1959,11 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 				if at(i-2).text == "not" {
 					left = i - 4
 				}
-				lhs, rhs := at(left), rightOf(i)
-				if isOpTok(toks, left, ")") && at(left-1).kind == rtString && isOpTok(toks, left-2, "(") {
-					lhs = at(left - 1)
-				}
-				if zonedAgainst(lhs, rhs) || zonedAgainst(rhs, lhs) {
+				lo, ro := leftOperand(left), rightOperand(i+1)
+				if zonedAgainst(lo.col, ro.lit) || zonedAgainst(ro.col, lo.lit) {
 					return zonedCompareVeto
 				}
-				if looseAgainst(lhs, rhs) || looseAgainst(rhs, lhs) || looseDate(lhs, rhs) || looseDate(rhs, lhs) {
+				if looseAgainst(lo.col, ro.lit) || looseAgainst(ro.col, lo.lit) || looseDate(lo, ro.lit) || looseDate(ro, lo.lit) {
 					return looseTypedVeto
 				}
 			case t.text == "between":
@@ -1906,12 +1973,15 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 				if andAt < 0 {
 					return "a BETWEEN whose AND was not found"
 				}
+				// With NOT the word before BETWEEN is no column: a loose bound is
+				// the source's, as text in either bound already is.
+				subject := leftOperand(i - 1)
 				for _, b := range []int{i + 1, andAt + 1} {
-					bound := valueAt(b)
+					bound := rightOperand(b).lit
 					if zonedAgainst(prev, bound) {
 						return zonedCompareVeto
 					}
-					if looseAgainst(prev, bound) || looseDate(prev, bound) {
+					if looseAgainst(prev, bound) || looseDate(subject, bound) {
 						return looseTypedVeto
 					}
 					untyped := (prev.kind == rtParam || prev.kind == rtString) && (bound.kind == rtParam || bound.kind == rtString)
@@ -1922,12 +1992,13 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 			case next.kind == rtOp && next.text == "(":
 				if t.text == "in" {
 					// x IN ('...', ...): each string takes x's type.
-					col := prev
+					col, subject := prev, leftOperand(i-1)
 					if col.kind == rtWord && col.text == "not" {
-						col = at(i - 2)
+						col, subject = at(i-2), leftOperand(i-2)
 					}
 					for _, arg := range args(i + 1) {
-						if len(arg) == 1 && (looseAgainst(col, arg[0]) || looseDate(col, arg[0])) {
+						item := unwrapArg(arg)
+						if looseAgainst(col, item) || looseDate(subject, item) {
 							return looseTypedVeto
 						}
 					}

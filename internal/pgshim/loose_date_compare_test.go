@@ -29,11 +29,40 @@ func TestCopyScreen_looseDateBeyondABareColumn(t *testing.T) {
 		`SELECT id FROM ` + o + ` WHERE (placed_at) BETWEEN '26-03-01' AND '26-03-05'`,
 		`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) IN ('26-03-02', '2026-03-03')`,
 		`SELECT id FROM ` + o + ` WHERE coalesce(placed_at, seen_at) <> '24:00:00'`,
+		// A cast on the right: note is text, note::date is not.
+		`SELECT id FROM ` + o + ` WHERE '26-03-02' = note::date`,
+		`SELECT id FROM ` + o + ` WHERE '26-03-02' IS NOT DISTINCT FROM note::date`,
+		// Bounds and items in parentheses, as deep as they go.
+		`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN ('26-03-01') AND ('26-03-05')`,
+		`SELECT id FROM ` + o + ` WHERE (placed_at) BETWEEN ('26-03-01') AND '2026-03-05'`,
+		`SELECT id FROM ` + o + ` WHERE placed_at = (('26-03-02 10:00:00'))`,
+		`SELECT id FROM ` + o + ` WHERE ((('26-03-02 10:00:00'))) = placed_at`,
+		`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) IN ('2026-03-01', ('26-03-02'))`,
+		`SELECT id FROM ` + o + ` WHERE placed_at = (('2026-03-02 10:00:00+02'))`,
+		// NOT BETWEEN and NOT IN with an expression on the left.
+		`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) NOT BETWEEN '26-03-01' AND '2026-03-05'`,
+		`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) NOT IN ('26-03-02')`,
 	}
 	for _, q := range toSource {
 		if got := CopyScreen(q, routeTypes); !strings.Contains(got, looseTypedVeto) && !strings.Contains(got, zonedCompareVeto) {
 			t.Errorf("%s:\n  got %q, want the source for %q", q, got, looseTypedVeto)
 		}
+	}
+	// A text column named date, as a table loaded from a CSV may have: the
+	// type of a cast is never that column.
+	csv := map[string][]string{"id": {"INTEGER"}, "placed_at": {"TIMESTAMP"}, "date": {"VARCHAR"}, "note": {"VARCHAR"}}
+	for _, q := range []string{
+		`SELECT id FROM t WHERE placed_at::date = '26-03-02'`,
+		`SELECT id FROM t WHERE placed_at::date BETWEEN '26-03-01' AND '2026-03-05'`,
+		`SELECT id FROM t WHERE placed_at::date IN ('26-03-02')`,
+		`SELECT id FROM t WHERE placed_at::date IS DISTINCT FROM '26-03-02'`,
+	} {
+		if got := CopyScreen(q, csv); !strings.Contains(got, looseTypedVeto) {
+			t.Errorf("%s:\n  got %q, want the source for %q", q, got, looseTypedVeto)
+		}
+	}
+	if got := CopyScreen(`SELECT id FROM t WHERE date = '26-03-02'`, csv); got != "" {
+		t.Errorf("the text column named date against a date-like string: sent to the source for %q", got)
 	}
 	copyOK := []string{
 		// The form both sides read alike, against an expression.
@@ -41,9 +70,16 @@ func TestCopyScreen_looseDateBeyondABareColumn(t *testing.T) {
 		`SELECT id FROM ` + o + ` WHERE placed_at IS NOT DISTINCT FROM '2026-03-02 10:00:00'`,
 		`SELECT id FROM ` + o + ` WHERE (placed_at) = '2026-03-02 10:00:00'`,
 		`SELECT id FROM ` + o + ` WHERE placed_at = ('2026-03-02T10:00:00Z')`,
+		`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02'`,
+		// A date against a moment: PostgreSQL reads the date out of the
+		// string, and the copy answers the same (measured in pgcompare).
+		`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02 10:00:00'`,
+		`SELECT id FROM ` + o + ` WHERE CAST(placed_at AS date) = '2026-03-02 10:00'`,
+		`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN (('2026-03-01')) AND '2026-03-05 10:00:00'`,
 		// Text against a date-like string is a comparison of text.
 		`SELECT id FROM ` + o + ` WHERE note = '26-03-02'`,
 		`SELECT id FROM ` + o + ` WHERE status IN ('1-2', '24:00')`,
+		`SELECT id FROM ` + o + ` WHERE status NOT IN ('1-2', ('24:00'))`,
 		// A decimal point is a number, not a date.
 		`SELECT id FROM ` + o + ` WHERE amount = '1.5'`,
 	}
