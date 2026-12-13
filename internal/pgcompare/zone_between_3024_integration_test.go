@@ -78,5 +78,29 @@ func zoneAndBetween() []expectation {
 		eq(`SELECT id FROM ` + o + ` WHERE qty =-5`),
 		eq(`SELECT id, qty+-1, qty*-2 FROM ` + o + ` WHERE qty <>-5 AND qty >=-5`),
 		{stmt: `SELECT id FROM ` + o + ` WHERE qty !=-5`, verdict: sqlcompare.SourceError},
+		// Grafana's $__timeFilter: RFC 3339 bounds in UTC. The screen sends
+		// these to the copy (pgshim utcLiteral), so checkRouting holds each
+		// to EQUAL. Order 8, placed at 2026-03-02 10:00, sits on a bound.
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-02T10:00:00Z' AND '2026-03-03T10:00:00Z' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-01T00:00:00.000Z' AND '2026-03-02T10:00:00.000Z' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at >= '2026-03-02T10:00:00Z' AND placed_at < '2026-03-02T10:00:00.000001Z' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at = '2026-03-02 10:00:00+00' OR placed_at = '2026-03-02T10:00:00-00:00' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at = '2026-03-02T10:00:00+0000' OR placed_at = '2026-03-02 10:00:00+00:00' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE '2026-03-02T10:00:00Z' = "public"."` + o + `"."placed_at" ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` o WHERE '2026-03-02 10:00:00Z' = "o"."placed_at" ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE "placed_at" BETWEEN '2026-01-01T00:00:00Z' AND '2026-03-02T10:00:00Z' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE seen_at BETWEEN '2026-01-01T00:00:00Z' AND '2026-12-31T23:59:59.999999Z' ORDER BY id`),
+		eq(`SELECT id FROM ` + o + ` WHERE "public"."` + o + `"."seen_at" >= '2026-03-02T00:00:00+0000' ORDER BY id`),
+		eq(`SELECT date_trunc('day', placed_at) AS "time", count(*) FROM ` + o + ` WHERE placed_at BETWEEN '2026-01-01T00:00:00Z' AND '2026-12-31T00:00:00Z' GROUP BY 1 ORDER BY 1`),
+		// A time with a time zone against a string: alike on these rows, and
+		// still the source's (pgshim looseAgainst), since a few rows do not
+		// measure every form of its strings.
+		eq(`SELECT id FROM ` + itTimes + ` WHERE startz = '10:00:00+00' ORDER BY id`),
+		eq(`SELECT id FROM ` + itTimes + ` WHERE startz = '12:00:00+02' ORDER BY id`),
+		eq(`SELECT id FROM ` + itTimes + ` WHERE startz <> '12:00:00+00' ORDER BY id`),
+		eq(`SELECT id FROM ` + itTimes + ` WHERE startz IN ('10:00:00+00', '08:30:00-05:30') ORDER BY id`),
+		eq(`SELECT id FROM ` + itTimes + ` WHERE startz < '12:00:00+00' ORDER BY id`),
+		eq(`SELECT id FROM ` + itTimes + ` WHERE startz = '10:00:00' ORDER BY id`),
+		eq(`SELECT id FROM ` + itTimes + ` WHERE latez = '24:00:00+00' ORDER BY id`),
 	}
 }
