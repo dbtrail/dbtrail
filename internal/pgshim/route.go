@@ -1830,8 +1830,9 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 	// side's type ('26-03-02' is the year 2026 against a timestamp or a
 	// date), the copy reads it otherwise (the year 26). looseAgainst judges
 	// a bare column of a known type; this judges the operands of =, <>, <,
-	// >, <=, >=, BETWEEN, IN, IS DISTINCT FROM, a simple CASE and the
-	// arguments of coalesce and nullif (a set operation is judged apart).
+	// >, <=, >=, BETWEEN, IN, IS DISTINCT FROM, the subject and values of a
+	// simple CASE, the results of any CASE, the arguments of coalesce and
+	// nullif and lag's default (a set operation is judged apart).
 	looseDate := func(other operand, lit rtToken) bool {
 		// Without the columns' types a text column is not told from the
 		// rest: the typed screen decides it.
@@ -1867,13 +1868,41 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		}
 		return operand{lit: last, col: last, bare: true}
 	}
-	// caseLoose reports whether the simple CASE at i (CASE x WHEN v ...)
-	// compares its subject with a loose date: each WHEN value is compared
-	// with x as = compares it. A CASE inside another is judged at its own
-	// CASE.
 	var unwrapArg func([]rtToken) rtToken
-	caseLoose := func(i int) bool {
-		depth, nested, subjEnd := 0, 0, -1
+	// looseAmong reports whether one of values is a loose date given the
+	// type of another, as coalesce, nullif and the results of a CASE give
+	// it: each string is judged against every other value that is neither
+	// a string nor NULL (strings alone resolve to text on both sides).
+	looseAmong := func(values [][]rtToken) bool {
+		for k, v := range values {
+			item := unwrapArg(v)
+			for m, w := range values {
+				other := argOperand(w)
+				if m == k || unwrapArg(w).kind == rtString || other.bare && other.col.kind == rtWord && other.col.text == "null" {
+					continue
+				}
+				if looseDate(other, item) || looseAgainst(other.col, item) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// caseParts splits the CASE at i, at its own level, into its subject
+	// (none for CASE WHEN ...), its WHEN values and its results (the THEN
+	// and ELSE values). A CASE inside another is part of a value.
+	caseParts := func(i int) (subject []rtToken, whens, results [][]rtToken) {
+		depth, nested, start, part := 0, 0, i+1, "subject"
+		cut := func(end int) {
+			switch v := toks[start:end]; part {
+			case "subject":
+				subject = v
+			case "when":
+				whens = append(whens, v)
+			default:
+				results = append(results, v)
+			}
+		}
 		for j := i + 1; j < len(toks); j++ {
 			x := toks[j]
 			switch {
@@ -1882,39 +1911,43 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 			case x.kind == rtOp && x.text == ")":
 				depth--
 				if depth < 0 {
-					return false
+					cut(j)
+					return
 				}
 			case depth > 0 || x.kind != rtWord:
 			case x.text == "case":
 				nested++
-			case x.text == "end":
-				if nested == 0 {
-					return false
-				}
+			case x.text == "end" && nested > 0:
 				nested--
-			case x.text == "when" && nested == 0:
-				if subjEnd < 0 {
-					subjEnd = j
+			case nested > 0:
+			case x.text == "when" || x.text == "then" || x.text == "else" || x.text == "end":
+				cut(j)
+				if x.text == "end" {
+					return
 				}
-				// The value runs to its THEN, outside any parenthesis.
-				k, d := j+1, 0
-				for ; k < len(toks); k++ {
-					if isOpTok(toks, k, "(") {
-						d++
-					} else if isOpTok(toks, k, ")") {
-						d--
-					} else if d == 0 && toks[k].kind == rtWord && toks[k].text == "then" {
-						break
-					}
-				}
-				subject := argOperand(toks[i+1 : subjEnd])
-				item := unwrapArg(toks[j+1 : min(k, len(toks))])
-				if looseDate(subject, item) || looseAgainst(subject.col, item) {
+				start, part = j+1, x.text
+			}
+		}
+		cut(len(toks))
+		return
+	}
+	// caseLoose reports whether the CASE at i gives a loose date the type
+	// of something else: in CASE x WHEN v, x and each v are compared as =
+	// compares them, both ways; the results are typed as coalesce types its
+	// arguments.
+	caseLoose := func(i int) bool {
+		subject, whens, results := caseParts(i)
+		if len(subject) > 0 {
+			subj, subjLit := argOperand(subject), unwrapArg(subject)
+			for _, w := range whens {
+				val := argOperand(w)
+				if looseDate(subj, unwrapArg(w)) || looseAgainst(subj.col, unwrapArg(w)) ||
+					looseDate(val, subjLit) || looseAgainst(val.col, subjLit) {
 					return true
 				}
 			}
 		}
-		return false
+		return looseAmong(results)
 	}
 	// unwrapArg is an item of a list read as rightOperand reads an operand.
 	unwrapArg = func(arg []rtToken) rtToken {
@@ -1972,7 +2005,11 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 
 	// A set operation (UNION, INTERSECT, EXCEPT) gives a string of one branch
 	// the type of the column beside it in another: SELECT placed_at ...
-	// UNION SELECT '26-03-02' reads it as a timestamp on PostgreSQL.
+	// UNION SELECT '26-03-02' reads it as a timestamp on PostgreSQL. A
+	// string that is not in a date's form at all ('20260302', 'tomorrow')
+	// is left to the copy: which column stands beside it is not read here,
+	// and the copy almost surely fails to read it as a date, which sends the
+	// statement to the source.
 	setOp := false
 	for _, t := range toks {
 		setOp = setOp || t.kind == rtWord && (t.text == "union" || t.text == "intersect" || t.text == "except")
@@ -2078,8 +2115,9 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					}
 					return "text sorted by ORDER BY (the source sorts it by its collation)"
 				}
-			case t.text == "case" && !(next.kind == rtWord && next.text == "when"):
-				// CASE x WHEN '...' compares x with each value as = does.
+			case t.text == "case":
+				// CASE x WHEN '...' compares x with each value as = does;
+				// THEN '...' ELSE placed_at types the string as coalesce does.
 				if caseLoose(i) {
 					return looseTypedVeto
 				}
@@ -2272,13 +2310,13 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 				case "coalesce", "nullif":
 					// Each string takes the type of the other values, as in a
 					// comparison: coalesce(placed_at, '26-03-02').
-					for k, arg := range a {
-						item := unwrapArg(arg)
-						for m, other := range a {
-							if m != k && looseDate(argOperand(other), item) {
-								return looseTypedVeto
-							}
-						}
+					if looseAmong(a) {
+						return looseTypedVeto
+					}
+				case "lag":
+					// lag(x, n, d): the default d takes x's type.
+					if len(a) == 3 && looseAmong([][]rtToken{a[0], a[2]}) {
+						return looseTypedVeto
 					}
 				}
 				if orderingFuncs[t.text] {

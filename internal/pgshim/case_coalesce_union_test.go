@@ -6,9 +6,10 @@ import (
 )
 
 // A loose date ('26-03-02': the year 2026 on PostgreSQL against a timestamp,
-// the year 26 on the copy) given the type of a timestamp by a simple CASE,
-// by coalesce or nullif, or by the column beside it in another branch of a
-// UNION: measured DIFFERENT in pgcompare, and answered by the copy.
+// the year 26 on the copy) given the type of a timestamp by a CASE (its
+// subject, its values or its results), by coalesce, nullif or lag's
+// default, or by the column beside it in another branch of a UNION:
+// measured DIFFERENT in pgcompare, and answered by the copy.
 
 func TestCopyScreen_looseDateInCaseCoalesceUnion(t *testing.T) {
 	const o = "pgcmp_orders"
@@ -27,6 +28,19 @@ func TestCopyScreen_looseDateInCaseCoalesceUnion(t *testing.T) {
 		`SELECT placed_at FROM ` + o + ` UNION ALL SELECT '26-03-02 10:00'`,
 		`SELECT placed_at FROM ` + o + ` EXCEPT SELECT '2026-3-2'`,
 		`SELECT placed_at FROM ` + o + ` INTERSECT SELECT '24:00:00'`,
+		// The results of a CASE are typed together, as coalesce types its
+		// arguments: a searched CASE and a simple one.
+		`SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE '26-03-02' END FROM ` + o,
+		`SELECT id, CASE status WHEN 'new' THEN placed_at ELSE '26-03-02' END FROM ` + o,
+		`SELECT id, CASE WHEN status = 'new' THEN '26-03-02 10:00' WHEN status = 'old' THEN x.placed_at END FROM ` + o + ` x`,
+		// A simple CASE compares both ways: the subject a loose date, a
+		// WHEN value the column.
+		`SELECT id, CASE '26-03-02' WHEN placed_at THEN 1 END FROM ` + o,
+		// lag's default takes its value's type.
+		`SELECT id, lag(placed_at, 1, '26-03-02') OVER (ORDER BY id) FROM ` + o,
+		// Not a date's form at all, beside a column of a known type.
+		`SELECT id, coalesce(placed_at, '20260302') FROM ` + o,
+		`SELECT id, nullif(placed_at, 'today') FROM ` + o,
 	}
 	for _, q := range toSource {
 		if got := CopyScreen(q, routeTypes); !strings.Contains(got, looseTypedVeto) {
@@ -56,6 +70,12 @@ func TestCopyScreen_looseDateInCaseCoalesceUnion(t *testing.T) {
 		`SELECT placed_at FROM ` + o + ` UNION SELECT '2026-03-02' ORDER BY 1`,
 		`SELECT ('2026-03-02')::date AS d FROM ` + o,
 		`SELECT id FROM ` + o + ` WHERE placed_at::date = CAST(('2026-03-02') AS date)`,
+		// Results that are strings or NULL only: text on both sides.
+		`SELECT id, CASE WHEN status = 'new' THEN 'a' ELSE '26-03-02' END FROM ` + o,
+		`SELECT id, CASE WHEN status = 'new' THEN NULL ELSE '26-03-02' END FROM ` + o,
+		`SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE '2026-03-02' END FROM ` + o,
+		`SELECT id, coalesce(note, '20260302') FROM ` + o,
+		`SELECT id, lag(placed_at, 1, '2026-03-02 00:00:00') OVER (ORDER BY id) FROM ` + o,
 		// A call's parentheses are not a literal's: trim's result is cast.
 		`SELECT trim(' 2026-03-02')::date AS d FROM ` + o,
 	}

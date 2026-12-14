@@ -129,6 +129,17 @@ func zoneAndBetween() []expectation {
 		looseAs("text", `SELECT id, coalesce(placed_at, '26-03-02') FROM `+o+` ORDER BY id`),
 		looseAs("null", `SELECT id, nullif(placed_at, '26-03-02 10:00:00') FROM `+o+` ORDER BY id`),
 		looseAs("text", `SELECT placed_at FROM `+o+` UNION SELECT '26-03-02' ORDER BY 1`),
+		// A CASE's results typed together, a simple CASE read both ways, and
+		// lag's default: the source's.
+		looseAs("text", `SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE '26-03-02' END FROM `+o+` ORDER BY id`),
+		looseAs("text", `SELECT id, CASE status WHEN 'new' THEN placed_at ELSE '26-03-02' END FROM `+o+` ORDER BY id`),
+		{stmt: `SELECT id, CASE '26-03-02 10:00:00' WHEN placed_at THEN 1 END AS m FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.SourceError,
+			why: "a loose date as a simple CASE's subject, compared with a timestamp: PostgreSQL refuses it, the copy answered"},
+		looseAs("text", `SELECT id, lag(placed_at, 1, '26-03-02') OVER (ORDER BY id) FROM `+o+` ORDER BY id`),
+		// Not a date's form at all beside a timestamp: the copy fails to
+		// read it, so it never answered otherwise.
+		{stmt: `SELECT id, coalesce(placed_at, '20260302') FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.NotOnCopy, says: "invalid timestamp field format",
+			why: "a string not in a date's form beside a timestamp: the copy does not read it as one"},
 		// A loose literal in parentheses, cast: the source's.
 		looseAs("rows", `SELECT ('26-03-02')::date AS d FROM `+o+` WHERE id = 1`),
 		looseAs("rows", `SELECT id FROM `+o+` WHERE placed_at::date = CAST(('26-03-02') AS date) ORDER BY id`),
