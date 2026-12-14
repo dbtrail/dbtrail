@@ -2240,6 +2240,40 @@ read before; the daemon log names each server and what was moved. The change his
 a server whose change log is only in S3, statements over the tables work and
 `events` is not offered.
 
+#### Publishing snapshots for the port's replicas
+
+Off unless `--port-feed-s3` (or `BINTRAIL_PORT_FEED_S3`) names an S3 prefix.
+With it, `watch` publishes each server's newest snapshot to that prefix after
+every snapshot update, so that routers on other machines can keep a copy of
+their own with the same mirror described above. It is separate from backups:
+the backup upload keeps its own destination and schedule.
+
+- **Where.** `<prefix>/<server id>/<snapshot>/`, with `<prefix>/<server id>/_NEWEST`
+  naming the newest one. The prefix must be used for nothing else: `watch`
+  refuses one that overlaps a backup destination, and one whose folder holds
+  snapshots it did not publish.
+- **What it sends.** A table file whose checksum is the same as in the
+  snapshot published before is copied from that snapshot by S3 itself, so its
+  bytes do not leave the machine. Only the files that changed are uploaded. A copy is
+  still one request, billed like an upload; the daemon log line
+  `port feed: snapshot published` gives the counts of each kind.
+- **In what order.** The snapshot is marked incomplete first, its files go
+  next, then its checksums and its completion mark, and `_NEWEST` last. A
+  reader never takes a snapshot that is half sent, and a publish cut short
+  (network, permissions, a restart) leaves the previous one in place.
+- **What it keeps.** The two newest complete snapshots of each server. An
+  older one, or what a cut publish left, is hidden first (its completion mark
+  is removed) and then deleted.
+- **When it fails.** The capture and the updates go on. The daemon log says
+  so at error level under `port feed`, once an hour while it lasts, and
+  again when it works. The next update tries again. The metrics
+  `bintrail_port_feed_last_published_timestamp_seconds` and
+  `bintrail_port_feed_rounds_total{outcome="failed"}` say the same.
+- **A removed server.** Nothing more is published for it. Its folder in the
+  prefix is not deleted.
+
+The routers do not read this prefix yet.
+
 The API behind it is `POST /api/sql` with `{"sql": "..."}` (JSON result, or CSV
 with `?format=csv`), and `GET /api/sql` for the list of tables, the copy's age
 and the limits. Both need `sql:execute`.

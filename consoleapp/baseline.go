@@ -147,6 +147,12 @@ type baselineSupervisor struct {
 	// (#2261). Unset: such a table keeps sqlChainLine's rule.
 	sqlChainLimit atomic.Pointer[func() int64]
 
+	// portFeed publishes each server's newest snapshot to the port feed
+	// prefix after every refresh cycle (#3585, --port-feed-s3). Nil when no
+	// prefix is set, and then nothing is asked of any bucket. Set once,
+	// before the first refresh, and read without a lock after that.
+	portFeed portFeedKicker
+
 	mu   sync.Mutex
 	jobs map[string]*console.BaselineStatus
 	// readProgress is the tracker of each server's running full read

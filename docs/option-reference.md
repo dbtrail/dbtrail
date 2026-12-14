@@ -310,6 +310,15 @@ When a scheduled snapshot update is refused for tables changed by a statement th
 - Environment variable: `BINTRAIL_BASELINE_REREAD_REFUSED_TABLES`
 - Read by: watch.
 
+### `port-feed-s3`
+
+An S3 prefix of its own where watch publishes, after every snapshot update, each server's newest snapshot for the SQL port's replicas to copy to their own disk, under &lt;prefix&gt;/&lt;server id&gt;/. Only the files whose checksum changed are sent; the others are copied by S3 from the snapshot before. The newest 2 snapshots of each server are kept and older ones removed, so it must never be a backup destination: watch refuses a prefix that overlaps one.
+
+- Default: off: nothing is published.
+- Example: `port-feed-s3 = s3://acme-dbtrail/port-feed/`
+- Environment variable: `BINTRAIL_PORT_FEED_S3`
+- Read by: watch.
+
 ### `key-index`
 
 During a snapshot refresh that writes table deltas, finds the changed rows through a small key index file kept beside each table (&lt;table&gt;.keyidx), building it when missing, instead of scanning the whole table file. 0, false, no or off turns it off: every refresh scans the file and no key index is built.
