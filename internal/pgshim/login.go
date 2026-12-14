@@ -575,15 +575,15 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// ALTER TABLE since, shape_3251.go): the source answers, before the
 		// copy does any work, heavy or not. First: what follows reads the
 		// snapshot's types.
-		// An argument of a prepared statement written into the text as a
-		// date or a time the copy reads otherwise (args_loose_date.go): the
-		// source's, before the copy does any work.
-		if why := s.argsLoose; why != "" {
-			s.fallTo(ReasonLooseArgument)
-			return nil, nil, nil, "", &pgErr{"0A000", "the copy does not answer this as PostgreSQL would: " + why}
-		}
 		if refusal := s.shapeRefusal(ctx, text); refusal != nil {
 			return nil, nil, nil, "", refusal
+		}
+		// An argument of a prepared statement written into the text as a
+		// literal the copy answers otherwise (args_loose_date.go): the
+		// source's, before the copy does any work.
+		if why := s.argsLoose; why != "" {
+			s.fallTo(argumentReason(why))
+			return nil, nil, nil, "", &pgErr{"0A000", "the copy does not answer this as PostgreSQL would: " + why}
 		}
 		// A char(n) column used where the copy counts its padding (#3068):
 		// the source's, or refused where nothing is sent there.

@@ -1,6 +1,7 @@
 package pgshim
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,13 @@ func TestLooseArguments(t *testing.T) {
 		{`SELECT id FROM ` + o + ` WHERE placed_at > $1`, []arg{text("today")}, routeTypes, true},
 		{`SELECT id FROM ` + o + ` WHERE starts = $1`, []arg{text("1030")}, routeTypes, true},
 		{`SELECT id FROM ` + o + ` WHERE placed_at = $1`, []arg{text("{25-03-30}")}, routeTypes, true},
+		// A strict form of another type: a moment against a date, a date
+		// against a time, a time against a timestamp. Judged as the literal.
+		{`SELECT name FROM pgcmp_customers WHERE signup = $1`, []arg{text("2025-03-30 10:00:00")}, routeTypes, true},
+		{`SELECT name FROM pgcmp_customers WHERE signup >= $1`, []arg{text("2025-03-30T10:00:00Z")}, routeTypes, true},
+		{`SELECT id FROM ` + o + ` WHERE starts = $1`, []arg{text("2025-03-30")}, routeTypes, true},
+		{`SELECT id FROM ` + o + ` WHERE placed_at > $1`, []arg{text("10:00")}, routeTypes, true},
+		{`SELECT name FROM pgcmp_customers WHERE signup = $1`, []arg{text("2025-03-30")}, routeTypes, false},
 		// Text and numbers bound as text, where they are compared as such.
 		{`SELECT id FROM ` + o + ` WHERE amount = $1`, []arg{text("12.5")}, routeTypes, false},
 		{`SELECT id FROM ` + o + ` WHERE note = $1 AND status IN ($2, $3)`, []arg{text("O'Brien"), text("today"), text("20250330")}, routeTypes, false},
@@ -70,6 +78,48 @@ func TestLooseArguments(t *testing.T) {
 		}
 		if got != "" && !strings.HasPrefix(got, "$") {
 			t.Errorf("%s: %q does not name the argument", c.query, got)
+		}
+	}
+
+	// Screened together in one pass: past maxNarrowedArguments the refused
+	// arguments are not looked for one by one, and refused together.
+	in := func(n int) (string, []arg) {
+		marks := make([]string, n)
+		args := make([]arg, n)
+		for i := range n {
+			marks[i] = "$" + strconv.Itoa(i+1)
+			args[i] = text("2025-03-30")
+		}
+		return `SELECT id FROM ` + o + ` WHERE placed_at IN (` + strings.Join(marks, ", ") + `)`, args
+	}
+	q, args := in(maxNarrowedArguments)
+	args[maxNarrowedArguments-1] = text("25-03-30")
+	if got, want := looseArguments(q, args, routeTypes), "$"+strconv.Itoa(maxNarrowedArguments)+", "; !strings.HasPrefix(got, want) {
+		t.Errorf("%d arguments, the last loose: got %q, want it named (%q...)", maxNarrowedArguments, got, want)
+	}
+	q, args = in(maxNarrowedArguments + 1)
+	args[maxNarrowedArguments] = text("25-03-30")
+	if got := looseArguments(q, args, routeTypes); !strings.HasPrefix(got, "the arguments together, ") {
+		t.Errorf("%d arguments, the last loose: got %q, want them refused together", maxNarrowedArguments+1, got)
+	}
+	q, args = in(1000)
+	if got := looseArguments(q, args, routeTypes); got != "" {
+		t.Errorf("1000 strict arguments: got %q, want the copy", got)
+	}
+}
+
+// A refusal for a date or a time is loose_argument, decided again at the
+// next execution; any other refusal an argument brings is a veto.
+func TestArgumentReason(t *testing.T) {
+	for why, want := range map[string]string{
+		"$1, " + looseArgumentVeto:                    ReasonLooseArgument,
+		"$2, " + looseTypedVeto:                       ReasonLooseArgument,
+		"the arguments together, " + zonedTypedVeto:   ReasonLooseArgument,
+		"$1, text sorted by ORDER BY (the source...)": ReasonVeto,
+		"$3, " + substringVeto:                        ReasonVeto,
+	} {
+		if got := argumentReason(why); got != want {
+			t.Errorf("%q: got %q, want %q", why, got, want)
 		}
 	}
 }

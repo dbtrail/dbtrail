@@ -93,6 +93,8 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("2025-03-30 01:30:00+02"), timestamp, 0, false},
 			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("2025-3-30"), unknown, 0, false},
 			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("20250330"), unknown, 0, false},
+			// A strict form of another type: a time against a timestamp.
+			{`SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`, []byte("10:00"), unknown, 0, false},
 			// The form both sides read alike: the copy's, as text, as a
 			// timestamp, and as a date in binary.
 			{`SELECT id FROM ` + tbl + ` WHERE date_trunc('day', created_at) = $1 ORDER BY id`, []byte("2025-03-30"), unknown, 0, true},
@@ -109,10 +111,12 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 			if got != want {
 				t.Errorf("%s with %q (oid %d):\n the port: %q (%s)\nthe source: %q", c.sql, c.value, c.oid, got, reason, want)
 			}
-			if reason == "" {
-				t.Errorf("%s with %q (oid %d): no route counted", c.sql, c.value, c.oid)
-			} else if onCopy := reason == pgshim.ReasonAnswersTheSame; onCopy != c.onCopy {
-				t.Errorf("%s with %q (oid %d): answered for %q, want on the copy %v", c.sql, c.value, c.oid, reason, c.onCopy)
+			wantReason := pgshim.ReasonLooseArgument
+			if c.onCopy {
+				wantReason = pgshim.ReasonAnswersTheSame
+			}
+			if reason != wantReason {
+				t.Errorf("%s with %q (oid %d): answered for %q, want %q", c.sql, c.value, c.oid, reason, wantReason)
 			}
 		}
 
@@ -139,6 +143,40 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 			case i == 1 && (reason == "" || reason == pgshim.ReasonLooseArgument || reason == pgshim.ReasonVeto):
 				t.Errorf("prepared, strict %q after a loose one: answered for %q, want it decided again", v, reason)
 			}
+		}
+	})
+
+	// Routing by plan on, every plan expensive: the copy answers a
+	// statement that is expensive on the source even where it may answer
+	// otherwise, a loose literal included (heavy.go), and a loose argument
+	// with it (a product decision: an argument is judged as the same value
+	// written in the statement).
+	t.Run("an expensive statement", func(t *testing.T) {
+		env := startPGPortFor(t, ctx, nil, pgPortFixture{table: tbl, slot: "argloose_heavy_slot", pub: "argloose_heavy_pub",
+			cost: &pgshim.CostPolicy{CostThreshold: 0.001, Remember: -1}, setup: pgTimeFilterSetup()})
+		sql := `SELECT id FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`
+		port := pgClient(t, ctx, env.portDSN(), nil)
+		before := map[string]uint64{}
+		for k, v := range env.routes.doc("").Servers[env.serverID].Reasons {
+			before[k] = v
+		}
+		if got := read(port, sql, []byte("25-03-30"), unknown, 0); strings.HasPrefix(got, "error") {
+			t.Errorf("an expensive statement with a loose argument: got %q, want the copy's rows", got)
+		}
+		var reason string
+		for range 100 {
+			for k, v := range env.routes.doc("").Servers[env.serverID].Reasons {
+				if v > before[k] {
+					reason = k
+				}
+			}
+			if reason != "" {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if reason != pgshim.ReasonAnswersTheSame && reason != pgshim.ReasonHeavyOnCopy {
+			t.Errorf("an expensive statement with a loose argument: answered for %q, want the copy", reason)
 		}
 	})
 
