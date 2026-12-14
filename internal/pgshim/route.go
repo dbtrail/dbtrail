@@ -1914,7 +1914,8 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					cut(j)
 					return
 				}
-			case depth > 0 || x.kind != rtWord:
+			case depth > 0 || x.kind != rtWord || isOpTok(toks, j-1, "."):
+				// A column named case or end, after its table (b.end), is no keyword.
 			case x.text == "case":
 				nested++
 			case x.text == "end" && nested > 0:

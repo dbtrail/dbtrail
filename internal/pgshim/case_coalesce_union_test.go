@@ -33,6 +33,17 @@ func TestCopyScreen_looseDateInCaseCoalesceUnion(t *testing.T) {
 		`SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE '26-03-02' END FROM ` + o,
 		`SELECT id, CASE status WHEN 'new' THEN placed_at ELSE '26-03-02' END FROM ` + o,
 		`SELECT id, CASE WHEN status = 'new' THEN '26-03-02 10:00' WHEN status = 'old' THEN x.placed_at END FROM ` + o + ` x`,
+		// A column named end or case, after its table, is no keyword: the
+		// ELSE is still this CASE's.
+		`SELECT id, CASE WHEN b.id > 1 THEN b.end ELSE '26-03-02' END FROM ` + o + ` b`,
+		`SELECT id, CASE WHEN b.case > 1 THEN placed_at ELSE '26-03-02' END FROM ` + o + ` b`,
+		// Beside a value that is not a string, NULL or a text column, the
+		// string takes that value's type: the source's.
+		`SELECT id, CASE WHEN status = 'new' THEN NULL::timestamp ELSE '26-03-02' END FROM ` + o,
+		`SELECT CASE WHEN count(*) > 1 THEN max(placed_at) ELSE '26-03-02' END FROM ` + o,
+		`SELECT id, CASE WHEN status = 'new' THEN $1 ELSE '26-03-02' END FROM ` + o,
+		`SELECT id, CASE WHEN status = 'new' THEN placed_at + interval '1 day' ELSE '26-03-02' END FROM ` + o,
+		`SELECT id, CASE WHEN status = 'new' THEN date_trunc('day', placed_at) ELSE '26-03-02' END FROM ` + o,
 		// A simple CASE compares both ways: the subject a loose date, a
 		// WHEN value the column.
 		`SELECT id, CASE '26-03-02' WHEN placed_at THEN 1 END FROM ` + o,
@@ -61,6 +72,13 @@ func TestCopyScreen_looseDateInCaseCoalesceUnion(t *testing.T) {
 		}
 	}
 	copyOK := []string{
+		// Strings beside strings or a text column, and a nested CASE of a
+		// timestamp: typed alike on both sides.
+		`SELECT id, CASE WHEN status = 'new' THEN 'yes' ELSE CASE WHEN qty > 5 THEN 'maybe' ELSE 'no' END END FROM ` + o,
+		`SELECT id, coalesce(note, CASE WHEN qty > 5 THEN 'x' END) FROM ` + o,
+		`SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE CASE WHEN qty > 5 THEN placed_at END END FROM ` + o,
+		`SELECT date_part('year', placed_at) AS y FROM ` + o,
+		`SELECT extract(year FROM placed_at) AS y FROM ` + o,
 		`SELECT id, CASE placed_at WHEN '2026-03-02 10:00:00' THEN 1 END AS m FROM ` + o,
 		`SELECT id, CASE note WHEN '26-03-02' THEN 1 END FROM ` + o,
 		`SELECT id, CASE WHEN placed_at > '2026-03-02' THEN 1 ELSE 0 END FROM ` + o,

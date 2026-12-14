@@ -26,6 +26,9 @@ func zoneAndBetween() []expectation {
 	loose := func(stmt string) expectation {
 		return expectation{stmt: stmt, verdict: sqlcompare.Different, kind: "rows", why: "a loose date: the year 2026 on PostgreSQL, 26 on the copy"}
 	}
+	srcErr := func(stmt string) expectation {
+		return expectation{stmt: stmt, verdict: sqlcompare.SourceError, why: "PostgreSQL refuses it, and so does the copy: the port falls to the source"}
+	}
 	looseAs := func(kind, stmt string) expectation {
 		return expectation{stmt: stmt, verdict: sqlcompare.Different, kind: kind, why: "a loose date given a timestamp's type: the year 2026 on PostgreSQL, 26 on the copy"}
 	}
@@ -136,6 +139,22 @@ func zoneAndBetween() []expectation {
 		{stmt: `SELECT id, CASE '26-03-02 10:00:00' WHEN placed_at THEN 1 END AS m FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.SourceError,
 			why: "a loose date as a simple CASE's subject, compared with a timestamp: PostgreSQL refuses it, the copy answered"},
 		looseAs("text", `SELECT id, lag(placed_at, 1, '26-03-02') OVER (ORDER BY id) FROM `+o+` ORDER BY id`),
+		// Beside strings or NULL only, a loose date is text on both sides:
+		// the copy's.
+		{stmt: `SELECT id, CASE WHEN status = 'new' THEN 'a' ELSE '26-03-02' END FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.Equal, stay: true},
+		{stmt: `SELECT id, CASE WHEN status = 'new' THEN NULL ELSE '26-03-02' END FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.Equal, stay: true},
+		// PostgreSQL refuses a CASE, coalesce or nullif of strings only
+		// beside a timestamp, and date_part or extract of a string; so does
+		// the copy (checkRouting runs each), and the port falls to the source.
+		srcErr(`SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE CASE WHEN qty > 5 THEN '26-03-02' END END FROM ` + o + ` ORDER BY id`),
+		srcErr(`SELECT id, coalesce(placed_at, CASE WHEN qty > 5 THEN '26-03-02' END) FROM ` + o + ` ORDER BY id`),
+		srcErr(`SELECT id, coalesce(placed_at, nullif('26-03-02', '')) FROM ` + o + ` ORDER BY id`),
+		srcErr(`SELECT date_part('year', '26-03-02') AS y FROM ` + o + ` WHERE id = 1`),
+		srcErr(`SELECT extract(year FROM '26-03-02') AS y FROM ` + o + ` WHERE id = 1`),
+		// A string beside arithmetic on a timestamp: the copy does not
+		// choose a function for it, so it never answered otherwise.
+		{stmt: `SELECT id, placed_at - '26-03-02' AS d FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.NotOnCopy, says: "Could not choose a best candidate function",
+			why: "a string beside arithmetic on a timestamp: the copy does not choose a function for it"},
 		// Not a date's form at all beside a timestamp: the copy fails to
 		// read it, so it never answered otherwise.
 		{stmt: `SELECT id, coalesce(placed_at, '20260302') FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.NotOnCopy, says: "invalid timestamp field format",
