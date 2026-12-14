@@ -71,6 +71,7 @@ const (
 	ReasonHeavyOnCopy       = "heavy_on_copy"       // expensive on the source, so the copy answers it, though it may answer otherwise than PostgreSQL (heavy.go)
 	ReasonJoinTooBig        = "join_too_big"        // the copy's plan of it has a join estimated far past its inputs in its own join order and in the order written: not run there (joinstats.go)
 	ReasonCopyNoMemory      = "copy_no_memory"      // the machine had no memory available for it beside the reports running on the copy (#3446)
+	ReasonLooseArgument     = "loose_argument"      // an argument of the prepared statement is a date or a time the copy reads otherwise than PostgreSQL (args_loose_date.go)
 
 	// Nobody ran it.
 	ReasonReadOnly        = "read_only"         // not a read, and the port is read-only toward the source
@@ -828,6 +829,9 @@ func transientFallback(reason string) bool {
 		return true
 	case ReasonTableNotCaptured:
 		// The table's next snapshot read after its last drop heals it.
+		return true
+	case ReasonLooseArgument:
+		// Each execution's arguments are judged again.
 		return true
 	case ReasonCaptureStateStale:
 		// Capture's next save heals it.
@@ -2407,6 +2411,13 @@ const (
 	zonedTypedVeto   = "a date or time literal written with a time zone, which its type does not hold"
 	zonedCompareVeto = "a timestamp compared with a string that names a time zone"
 )
+
+// dateTimeVetoes are the screen's refusals of a date or a time string the
+// copy reads otherwise than PostgreSQL. An argument of a prepared statement
+// refused for one of them falls to the source as loose_argument, decided
+// again at its next execution (argumentReason): a new refusal of that kind
+// belongs here.
+var dateTimeVetoes = []string{looseTypedVeto, zonedTypedVeto, zonedCompareVeto}
 
 // aliasStop are the words that end a select item or a FROM item: never an
 // alias.
