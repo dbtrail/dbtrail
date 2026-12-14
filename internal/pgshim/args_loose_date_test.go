@@ -56,6 +56,13 @@ func TestLooseArguments(t *testing.T) {
 		{`SELECT id FROM ` + o + ` WHERE amount = $1`, []arg{text("12.5")}, routeTypes, false},
 		{`SELECT id FROM ` + o + ` WHERE note = $1 AND status IN ($2, $3)`, []arg{text("O'Brien"), text("today"), text("20250330")}, routeTypes, false},
 		{`SELECT id FROM ` + o + ` WHERE qty > $1`, []arg{text("7")}, routeTypes, false},
+		// Refused with its $n already, for lower() (a server whose copy
+		// answers alone runs it all the same), or not read, for its
+		// dollar-quoted string: a loose date's form is refused.
+		{`SELECT lower(note) FROM ` + o + ` WHERE placed_at >= $1`, []arg{text("25-03-30")}, routeTypes, true},
+		{`SELECT lower(note) FROM ` + o + ` WHERE placed_at >= $1`, []arg{text("2025-03-30")}, routeTypes, false},
+		{`SELECT id FROM ` + o + ` WHERE note <> $$x$$ AND placed_at >= $1`, []arg{text("25-03-30")}, routeTypes, true},
+		{`SELECT id FROM ` + o + ` WHERE note <> $$x$$ AND placed_at >= $1`, []arg{text("2025-03-30")}, routeTypes, false},
 		// Column types not read: only a loose date's form is refused.
 		{`SELECT id FROM ` + o + ` WHERE placed_at > $1`, []arg{text("today")}, nil, false},
 		// Bound with its own type: cast to it, read as that type reads it.
@@ -70,6 +77,12 @@ func TestLooseArguments(t *testing.T) {
 		{`SELECT name FROM pgcmp_customers WHERE signup = $1`, []arg{typed("DATE", "2025-03-30")}, routeTypes, false},
 		{`SELECT id FROM ` + o + ` WHERE starts = $1`, []arg{typed("TIME", "10:00:00")}, routeTypes, false},
 		{`SELECT id FROM ` + o + ` WHERE span = $1`, []arg{typed("INTERVAL", "1-2")}, routeTypes, false},
+	}
+	// The floor's premise: these are refused, or not read, with their $n.
+	for _, q := range []string{`SELECT lower(note) FROM ` + o + ` WHERE placed_at >= $1`, `SELECT id FROM ` + o + ` WHERE note <> $$x$$ AND placed_at >= $1`} {
+		if CopyScreen(q, routeTypes) == "" {
+			t.Errorf("%s: not refused with its $n, so it does not test the floor", q)
+		}
 	}
 	for _, c := range cases {
 		got := looseArguments(c.query, c.args, c.types)
@@ -115,6 +128,7 @@ func TestArgumentReason(t *testing.T) {
 		"$1, " + looseArgumentVeto:                    ReasonLooseArgument,
 		"$2, " + looseTypedVeto:                       ReasonLooseArgument,
 		"the arguments together, " + zonedTypedVeto:   ReasonLooseArgument,
+		"$1, " + zonedCompareVeto:                     ReasonLooseArgument,
 		"$1, text sorted by ORDER BY (the source...)": ReasonVeto,
 		"$3, " + substringVeto:                        ReasonVeto,
 	} {

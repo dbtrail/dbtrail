@@ -76,7 +76,8 @@ const maxNarrowedArguments = 16
 // be read, and then a text argument in a loose date form is refused. The
 // text arguments are screened together, in one pass; only when that is
 // refused are they screened one by one, up to maxNarrowedArguments, to name
-// the one.
+// the one. A statement refused with its $n already, or one the screen does
+// not read, has a text argument in a loose date form refused.
 func looseArguments(query string, args []arg, types map[string][]string) string {
 	lits := map[int]string{}
 	var judged []int
@@ -98,13 +99,29 @@ func looseArguments(query string, args []arg, types map[string][]string) string 
 		return ""
 	}
 	base := CopyScreen(query, types)
-	veto := CopyScreen(withArguments(query, lits), types)
+	all, read := withArguments(query, lits)
+	if base != "" || !read {
+		// The statement is refused with its $n already (a server whose copy
+		// answers alone runs it all the same), or not read: an argument's
+		// own refusal is not told from it. A loose date's form is refused,
+		// as without the columns' types.
+		for _, n := range judged {
+			if looseText(args[n-1].text) {
+				return fmt.Sprintf("$%d, %s", n, looseArgumentVeto)
+			}
+		}
+		if !read {
+			return ""
+		}
+	}
+	veto := CopyScreen(all, types)
 	if veto == "" || veto == base {
 		return ""
 	}
 	if len(judged) <= maxNarrowedArguments {
 		for _, n := range judged {
-			if v := CopyScreen(withArguments(query, map[int]string{n: lits[n]}), types); v != "" && v != base {
+			one, _ := withArguments(query, map[int]string{n: lits[n]})
+			if v := CopyScreen(one, types); v != "" && v != base {
 				return fmt.Sprintf("$%d, %s", n, v)
 			}
 		}
@@ -118,7 +135,10 @@ func looseArguments(query string, args []arg, types map[string][]string) string 
 // brings (a char(n) compared, a construct the copy answers otherwise) is a
 // veto, as the same literal written in the statement is.
 func argumentReason(why string) string {
-	for _, v := range []string{looseArgumentVeto, looseTypedVeto, zonedTypedVeto} {
+	if strings.HasSuffix(why, looseArgumentVeto) {
+		return ReasonLooseArgument
+	}
+	for _, v := range dateTimeVetoes {
 		if strings.HasSuffix(why, v) {
 			return ReasonLooseArgument
 		}
@@ -146,11 +166,12 @@ func (s *session) looseArgumentsOf(query string, args []arg) string {
 
 // withArguments is query with every placeholder of an argument in lits
 // ($n, $0n, as PostgreSQL and splitParams read its number) written as that
-// argument's literal, in one pass over the statement.
-func withArguments(query string, lits map[int]string) string {
+// argument's literal, in one pass over the statement; false, with query as
+// it is, when the statement is not read (a dollar-quoted string).
+func withArguments(query string, lits map[int]string) (string, bool) {
 	toks, spans, why := lexSQLSpans(query)
 	if why != "" {
-		return query
+		return query, false
 	}
 	var b strings.Builder
 	last := 0
@@ -168,5 +189,5 @@ func withArguments(query string, lits map[int]string) string {
 		last = spans[i][1]
 	}
 	b.WriteString(query[last:])
-	return b.String()
+	return b.String(), true
 }

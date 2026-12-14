@@ -129,7 +129,9 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 		if _, err := port.Prepare(ctx, "loose_then_strict", sql, []uint32{unknown}); err != nil {
 			t.Fatal(err)
 		}
-		for i, v := range []string{"25-03-30", "2025-03-30 00:00:00"} {
+		// The same after a string that names a time zone, refused for
+		// another date rule (zonedCompareVeto).
+		for i, v := range []string{"25-03-30", "2025-03-30 00:00:00", "2025-03-30 10:00:00+02", "2025-03-30 00:00:00"} {
 			want := read(source, sql, []byte(v), unknown, 0)
 			before := reasons()
 			got := result(port.ExecPrepared(ctx, "loose_then_strict", [][]byte{[]byte(v)}, []int16{0}, nil))
@@ -138,9 +140,9 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 				t.Errorf("prepared, %q: the port %q (%s), the source %q", v, got, reason, want)
 			}
 			switch {
-			case i == 0 && reason != pgshim.ReasonLooseArgument:
+			case i%2 == 0 && reason != pgshim.ReasonLooseArgument:
 				t.Errorf("prepared, loose %q: answered for %q, want %q", v, reason, pgshim.ReasonLooseArgument)
-			case i == 1 && (reason == "" || reason == pgshim.ReasonLooseArgument || reason == pgshim.ReasonVeto):
+			case i%2 == 1 && (reason == "" || reason == pgshim.ReasonLooseArgument || reason == pgshim.ReasonVeto):
 				t.Errorf("prepared, strict %q after a loose one: answered for %q, want it decided again", v, reason)
 			}
 		}
@@ -150,7 +152,8 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 	// statement that is expensive on the source even where it may answer
 	// otherwise, a loose literal included (heavy.go), and a loose argument
 	// with it (a product decision: an argument is judged as the same value
-	// written in the statement).
+	// written in the statement). Only that it is not refused is checked:
+	// the copy's answer may differ from the source's, by that decision.
 	t.Run("an expensive statement", func(t *testing.T) {
 		env := startPGPortFor(t, ctx, nil, pgPortFixture{table: tbl, slot: "argloose_heavy_slot", pub: "argloose_heavy_pub",
 			cost: &pgshim.CostPolicy{CostThreshold: 0.001, Remember: -1}, setup: pgTimeFilterSetup()})
@@ -189,6 +192,20 @@ func TestIntegrationPGRouterLooseDateArguments(t *testing.T) {
 		}
 		if got := read(port, sql, []byte("2025-03-30 00:00:00"), unknown, 0); strings.HasPrefix(got, "error") {
 			t.Errorf("a strict argument with no source: got %q, want the copy's rows", got)
+		}
+		// A statement the screen refuses with its $n already (lower()), or
+		// does not read (a dollar-quoted string): the copy runs it on such a
+		// server, and a loose argument is refused all the same.
+		refused := `SELECT id, lower('X') FROM ` + tbl + ` WHERE created_at >= $1 ORDER BY id`
+		if got := read(port, refused, []byte("25-03-30"), unknown, 0); got != "error 0A000" {
+			t.Errorf("%s with a loose argument: got %q, want the refusal (error 0A000)", refused, got)
+		}
+		if got := read(port, refused, []byte("2025-03-30 00:00:00"), unknown, 0); strings.HasPrefix(got, "error") {
+			t.Errorf("%s with a strict argument: got %q, want the copy's rows", refused, got)
+		}
+		dollar := `SELECT id FROM ` + tbl + ` WHERE $$x$$ <> 'y' AND created_at >= $1 ORDER BY id`
+		if got := read(port, dollar, []byte("25-03-30"), unknown, 0); got != "error 0A000" {
+			t.Errorf("%s with a loose argument: got %q, want the refusal (error 0A000)", dollar, got)
 		}
 	})
 }

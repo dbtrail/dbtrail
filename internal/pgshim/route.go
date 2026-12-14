@@ -2412,6 +2412,13 @@ const (
 	zonedCompareVeto = "a timestamp compared with a string that names a time zone"
 )
 
+// dateTimeVetoes are the screen's refusals of a date or a time string the
+// copy reads otherwise than PostgreSQL. An argument of a prepared statement
+// refused for one of them falls to the source as loose_argument, decided
+// again at its next execution (argumentReason): a new refusal of that kind
+// belongs here.
+var dateTimeVetoes = []string{looseTypedVeto, zonedTypedVeto, zonedCompareVeto}
+
 // aliasStop are the words that end a select item or a FROM item: never an
 // alias.
 var aliasStop = map[string]bool{
