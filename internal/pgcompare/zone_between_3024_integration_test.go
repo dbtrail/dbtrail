@@ -26,6 +26,12 @@ func zoneAndBetween() []expectation {
 	loose := func(stmt string) expectation {
 		return expectation{stmt: stmt, verdict: sqlcompare.Different, kind: "rows", why: "a loose date: the year 2026 on PostgreSQL, 26 on the copy"}
 	}
+	srcErr := func(stmt string) expectation {
+		return expectation{stmt: stmt, verdict: sqlcompare.SourceError, why: "PostgreSQL refuses it, and so does the copy: the port falls to the source"}
+	}
+	looseAs := func(kind, stmt string) expectation {
+		return expectation{stmt: stmt, verdict: sqlcompare.Different, kind: kind, why: "a loose date given a timestamp's type: the year 2026 on PostgreSQL, 26 on the copy"}
+	}
 	return []expectation{
 		// No zone: both bounds of a BETWEEN, strings and typed literals.
 		eq(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN '2026-03-02 10:00:00' AND '2026-03-03 10:00:00'`),
@@ -120,6 +126,45 @@ func zoneAndBetween() []expectation {
 		eq(`SELECT id FROM ` + o + ` WHERE date_trunc('day', placed_at) = '2026-03-02' ORDER BY id`),
 		eq(`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02 10:00:00' ORDER BY id`),
 		eq(`SELECT id FROM ` + o + ` WHERE CAST(placed_at AS date) = '2026-03-02 10:00' ORDER BY id`),
+		// A loose date given a timestamp's type by a simple CASE, coalesce,
+		// nullif or a UNION: the source's (pgshim caseLoose, coalesce, setOp).
+		looseAs("null", `SELECT id, CASE placed_at WHEN '26-03-02 10:00:00' THEN 1 END AS m FROM `+o+` ORDER BY id`),
+		looseAs("text", `SELECT id, coalesce(placed_at, '26-03-02') FROM `+o+` ORDER BY id`),
+		looseAs("null", `SELECT id, nullif(placed_at, '26-03-02 10:00:00') FROM `+o+` ORDER BY id`),
+		looseAs("text", `SELECT placed_at FROM `+o+` UNION SELECT '26-03-02' ORDER BY 1`),
+		// A CASE's results typed together, a simple CASE read both ways, and
+		// lag's default: the source's.
+		looseAs("text", `SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE '26-03-02' END FROM `+o+` ORDER BY id`),
+		looseAs("text", `SELECT id, CASE status WHEN 'new' THEN placed_at ELSE '26-03-02' END FROM `+o+` ORDER BY id`),
+		{stmt: `SELECT id, CASE '26-03-02 10:00:00' WHEN placed_at THEN 1 END AS m FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.SourceError,
+			why: "a loose date as a simple CASE's subject, compared with a timestamp: PostgreSQL refuses it, the copy answered"},
+		looseAs("text", `SELECT id, lag(placed_at, 1, '26-03-02') OVER (ORDER BY id) FROM `+o+` ORDER BY id`),
+		// Beside strings or NULL only, a loose date is text on both sides:
+		// the copy's.
+		{stmt: `SELECT id, CASE WHEN status = 'new' THEN 'a' ELSE '26-03-02' END FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.Equal, stay: true},
+		{stmt: `SELECT id, CASE WHEN status = 'new' THEN NULL ELSE '26-03-02' END FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.Equal, stay: true},
+		// PostgreSQL refuses a CASE, coalesce or nullif of strings only
+		// beside a timestamp, and date_part or extract of a string; so does
+		// the copy (checkRouting runs each), and the port falls to the source.
+		srcErr(`SELECT id, CASE WHEN status = 'new' THEN placed_at ELSE CASE WHEN qty > 5 THEN '26-03-02' END END FROM ` + o + ` ORDER BY id`),
+		srcErr(`SELECT id, coalesce(placed_at, CASE WHEN qty > 5 THEN '26-03-02' END) FROM ` + o + ` ORDER BY id`),
+		srcErr(`SELECT id, coalesce(placed_at, nullif('26-03-02', '')) FROM ` + o + ` ORDER BY id`),
+		srcErr(`SELECT date_part('year', '26-03-02') AS y FROM ` + o + ` WHERE id = 1`),
+		srcErr(`SELECT extract(year FROM '26-03-02') AS y FROM ` + o + ` WHERE id = 1`),
+		// A string beside arithmetic on a timestamp: the copy does not
+		// choose a function for it, so it never answered otherwise.
+		{stmt: `SELECT id, placed_at - '26-03-02' AS d FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.NotOnCopy, says: "Could not choose a best candidate function",
+			why: "a string beside arithmetic on a timestamp: the copy does not choose a function for it"},
+		// Not a date's form at all beside a timestamp: the copy fails to
+		// read it, so it never answered otherwise.
+		{stmt: `SELECT id, coalesce(placed_at, '20260302') FROM ` + o + ` ORDER BY id`, verdict: sqlcompare.NotOnCopy, says: "invalid timestamp field format",
+			why: "a string not in a date's form beside a timestamp: the copy does not read it as one"},
+		// A loose literal in parentheses, cast: the source's.
+		looseAs("rows", `SELECT ('26-03-02')::date AS d FROM `+o+` WHERE id = 1`),
+		looseAs("rows", `SELECT id FROM `+o+` WHERE placed_at::date = CAST(('26-03-02') AS date) ORDER BY id`),
+		// A date against a moment in UTC: alike on both sides.
+		eq(`SELECT name FROM ` + c + ` WHERE (signup) = '2026-01-15 10:00:00Z' ORDER BY name`),
+		eq(`SELECT id FROM ` + o + ` WHERE placed_at::date = '2026-03-02T10:00:00Z' ORDER BY id`),
 		loose(`SELECT id FROM ` + o + ` WHERE placed_at BETWEEN ('26-03-01') AND ('26-03-05') ORDER BY id`),
 	}
 }

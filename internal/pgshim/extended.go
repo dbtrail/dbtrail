@@ -102,6 +102,9 @@ type portal struct {
 	// sourcePath is the search_path the source had when the portal was
 	// bound there, under which it resolved the statement's names.
 	sourcePath string
+	// args are the arguments bound, judged before the copy runs the
+	// portal (looseArguments).
+	args []arg
 	// ran is set once the statement ran; what it answered is below.
 	ran   bool
 	empty bool
@@ -385,7 +388,7 @@ func (s *session) handleBind(m *pgproto3.Bind) {
 	// The unnamed portal a new Bind replaces gives back what it kept.
 	s.dropPortal(m.DestinationPortal)
 	p := &portal{
-		name: m.DestinationPortal, stmt: st, text: text,
+		name: m.DestinationPortal, stmt: st, text: text, args: args,
 		// The message's buffer is reused for the next one.
 		resultFormats: append([]int16(nil), m.ResultFormatCodes...),
 		route:         route,
@@ -832,6 +835,11 @@ func (s *session) runPortal(p *portal) (perr *pgErr) {
 	s.argsPadded = paddedArgument(p.stmt.paramOIDs)
 	s.fastLane = fastLaneFor(p.stmt, p.route)
 	s.portalHeavy, s.copyReason = s.expensive(p.route), p.route.reason
+	// An expensive statement is the copy's even where it may answer
+	// otherwise (heavy.go), a loose literal included; so is its argument.
+	if p.route.side == RouteCopy && len(p.args) > 0 && !s.portalHeavy {
+		s.argsLoose = s.looseArgumentsOf(p.stmt.query, p.args)
+	}
 	defer func() {
 		// Refused after the copy ran it: its notice of tables not compared
 		// with the source's (shape_3251.go) goes with it. Kept, it is sent
@@ -845,7 +853,7 @@ func (s *session) runPortal(p *portal) (perr *pgErr) {
 	cols, types, rows, tag, perr := s.run(p.text)
 	p.copyFailure = s.takeCopyFailure()
 	s.screened = ""
-	s.argsBound, s.argsPadded = false, false
+	s.argsBound, s.argsPadded, s.argsLoose = false, false, ""
 	s.fastLane, s.portalHeavy, s.copyReason = false, false, ""
 	if why := s.takeBusyRefused(); why != "" && perr != nil && p.route.side == RouteCopy {
 		// The copy was busy (#3109, route.go): refused, and counted so.

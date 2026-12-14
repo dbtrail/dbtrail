@@ -71,6 +71,7 @@ const (
 	ReasonHeavyOnCopy       = "heavy_on_copy"       // expensive on the source, so the copy answers it, though it may answer otherwise than PostgreSQL (heavy.go)
 	ReasonJoinTooBig        = "join_too_big"        // the copy's plan of it has a join estimated far past its inputs in its own join order and in the order written: not run there (joinstats.go)
 	ReasonCopyNoMemory      = "copy_no_memory"      // the machine had no memory available for it beside the reports running on the copy (#3446)
+	ReasonLooseArgument     = "loose_argument"      // an argument of the prepared statement is a date or a time the copy reads otherwise than PostgreSQL (args_loose_date.go)
 
 	// Nobody ran it.
 	ReasonReadOnly        = "read_only"         // not a read, and the port is read-only toward the source
@@ -829,6 +830,9 @@ func transientFallback(reason string) bool {
 	case ReasonTableNotCaptured:
 		// The table's next snapshot read after its last drop heals it.
 		return true
+	case ReasonLooseArgument:
+		// Each execution's arguments are judged again.
+		return true
 	case ReasonCaptureStateStale:
 		// Capture's next save heals it.
 		return true
@@ -1324,6 +1328,31 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 			j++
 			continue
 		}
+		// A string alone in parentheses before :: is cast as the string
+		// is: ('26-03-02')::date.
+		call := j > 0 && (in[j-1].kind == rtQuoted || in[j-1].kind == rtWord && !parenWords[in[j-1].text])
+		if t.kind == rtOp && t.text == "(" && !call {
+			n := 0
+			for j+n < len(in) && in[j+n].kind == rtOp && in[j+n].text == "(" {
+				n++
+			}
+			closed := j+2*n+2 < len(in) && in[j+n].kind == rtString
+			for k := 1; closed && k <= n; k++ {
+				closed = in[j+n+k].kind == rtOp && in[j+n+k].text == ")"
+			}
+			if closed && in[j+2*n+1].kind == rtOp && in[j+2*n+1].text == "::" && in[j+2*n+2].kind == rtWord && typedLiterals[in[j+2*n+2].text] {
+				lit, typ := in[j+n].text, in[j+2*n+2].text
+				if zonedTyped(typ, lit) {
+					return zonedTypedVeto
+				}
+				if !strictTyped(typ, lit) {
+					return looseTypedVeto
+				}
+				toks = append(toks, rtToken{rtTyped, typ})
+				j += 2 * n
+				continue
+			}
+		}
 		if t.kind == rtString && j+2 < len(in) && in[j+1].kind == rtOp && in[j+1].text == "::" && in[j+2].kind == rtWord && typedLiterals[in[j+2].text] {
 			if zonedTyped(in[j+2].text, t.text) {
 				return zonedTypedVeto
@@ -1800,8 +1829,10 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 	// screen does not see there. PostgreSQL gives the string the other
 	// side's type ('26-03-02' is the year 2026 against a timestamp or a
 	// date), the copy reads it otherwise (the year 26). looseAgainst judges
-	// a bare column of a known type; this judges every other operand of =,
-	// <>, <, >, <=, >=, BETWEEN, IN and IS DISTINCT FROM.
+	// a bare column of a known type; this judges the operands of =, <>, <,
+	// >, <=, >=, BETWEEN, IN, IS DISTINCT FROM, the subject and values of a
+	// simple CASE, the results of any CASE, the arguments of coalesce and
+	// nullif and lag's default (a set operation is judged apart).
 	looseDate := func(other operand, lit rtToken) bool {
 		// Without the columns' types a text column is not told from the
 		// rest: the typed screen decides it.
@@ -1820,8 +1851,107 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		}
 		return !strictTimestamp.MatchString(text) && !strictTime.MatchString(text)
 	}
+	// argOperand is an argument of a call read as an operand: a name alone,
+	// perhaps with its table, is that column; anything else is no column.
+	argOperand := func(arg []rtToken) operand {
+		if len(arg) == 0 || len(arg)%2 == 0 {
+			return operand{lit: noCol, col: noCol}
+		}
+		for j := 1; j < len(arg); j += 2 {
+			if arg[j].kind != rtOp || arg[j].text != "." || columnName(arg[j-1]).kind != rtWord {
+				return operand{lit: noCol, col: noCol}
+			}
+		}
+		last := arg[len(arg)-1]
+		if last.kind != rtWord && last.kind != rtQuoted {
+			return operand{lit: last, col: noCol}
+		}
+		return operand{lit: last, col: last, bare: true}
+	}
+	var unwrapArg func([]rtToken) rtToken
+	// looseAmong reports whether one of values is a loose date given the
+	// type of another, as coalesce, nullif and the results of a CASE give
+	// it: each string is judged against every other value that is neither
+	// a string nor NULL (strings alone resolve to text on both sides).
+	looseAmong := func(values [][]rtToken) bool {
+		for k, v := range values {
+			item := unwrapArg(v)
+			for m, w := range values {
+				other := argOperand(w)
+				if m == k || unwrapArg(w).kind == rtString || other.bare && other.col.kind == rtWord && other.col.text == "null" {
+					continue
+				}
+				if looseDate(other, item) || looseAgainst(other.col, item) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// caseParts splits the CASE at i, at its own level, into its subject
+	// (none for CASE WHEN ...), its WHEN values and its results (the THEN
+	// and ELSE values). A CASE inside another is part of a value.
+	caseParts := func(i int) (subject []rtToken, whens, results [][]rtToken) {
+		depth, nested, start, part := 0, 0, i+1, "subject"
+		cut := func(end int) {
+			switch v := toks[start:end]; part {
+			case "subject":
+				subject = v
+			case "when":
+				whens = append(whens, v)
+			default:
+				results = append(results, v)
+			}
+		}
+		for j := i + 1; j < len(toks); j++ {
+			x := toks[j]
+			switch {
+			case x.kind == rtOp && x.text == "(":
+				depth++
+			case x.kind == rtOp && x.text == ")":
+				depth--
+				if depth < 0 {
+					cut(j)
+					return
+				}
+			case depth > 0 || x.kind != rtWord || isOpTok(toks, j-1, "."):
+				// A column named case or end, after its table (b.end), is no keyword.
+			case x.text == "case":
+				nested++
+			case x.text == "end" && nested > 0:
+				nested--
+			case nested > 0:
+			case x.text == "when" || x.text == "then" || x.text == "else" || x.text == "end":
+				cut(j)
+				if x.text == "end" {
+					return
+				}
+				start, part = j+1, x.text
+			}
+		}
+		cut(len(toks))
+		return
+	}
+	// caseLoose reports whether the CASE at i gives a loose date the type
+	// of something else: in CASE x WHEN v, x and each v are compared as =
+	// compares them, both ways; the results are typed as coalesce types its
+	// arguments.
+	caseLoose := func(i int) bool {
+		subject, whens, results := caseParts(i)
+		if len(subject) > 0 {
+			subj, subjLit := argOperand(subject), unwrapArg(subject)
+			for _, w := range whens {
+				val := argOperand(w)
+				if looseDate(subj, unwrapArg(w)) || looseAgainst(subj.col, unwrapArg(w)) ||
+					looseDate(val, subjLit) || looseAgainst(val.col, subjLit) {
+					return true
+				}
+			}
+		}
+		return looseAmong(results)
+	}
 	// unwrapArg is an item of a list read as rightOperand reads an operand.
-	unwrapArg := func(arg []rtToken) rtToken {
+	unwrapArg = func(arg []rtToken) rtToken {
 		n := 0
 		for n < len(arg) && arg[n].kind == rtOp && arg[n].text == "(" {
 			n++
@@ -1874,8 +2004,22 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 		return -1
 	}
 
+	// A set operation (UNION, INTERSECT, EXCEPT) gives a string of one branch
+	// the type of the column beside it in another: SELECT placed_at ...
+	// UNION SELECT '26-03-02' reads it as a timestamp on PostgreSQL. A
+	// string that is not in a date's form at all ('20260302', 'tomorrow')
+	// is left to the copy: which column stands beside it is not read here,
+	// and the copy almost surely fails to read it as a date, which sends the
+	// statement to the source.
+	setOp := false
+	for _, t := range toks {
+		setOp = setOp || t.kind == rtWord && (t.text == "union" || t.text == "intersect" || t.text == "except")
+	}
 	for i, t := range toks {
 		next, prev := at(i+1), at(i-1)
+		if setOp && !untyped && t.kind == rtString && looseText(t.text) {
+			return looseTypedVeto
+		}
 		qnext := valueAt(i + 1)
 		switch t.kind {
 		case rtQuoted:
@@ -1972,6 +2116,12 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					}
 					return "text sorted by ORDER BY (the source sorts it by its collation)"
 				}
+			case t.text == "case":
+				// CASE x WHEN '...' compares x with each value as = does;
+				// THEN '...' ELSE placed_at types the string as coalesce does.
+				if caseLoose(i) {
+					return looseTypedVeto
+				}
 			case t.text == "from" && prev.kind == rtWord && prev.text == "distinct" &&
 				(at(i-2).kind == rtWord && at(i-2).text == "is" || at(i-2).kind == rtWord && at(i-2).text == "not" && at(i-3).kind == rtWord && at(i-3).text == "is"):
 				// x IS [NOT] DISTINCT FROM y compares as = does, NULLs aside.
@@ -2044,12 +2194,18 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 					if w := in[len(in)-2]; w.kind != rtWord || w.text != "as" || in[len(in)-1].kind != rtWord || in[len(in)-1].text != "date" {
 						return "a CAST to a type other than date"
 					}
-					// The same literal as DATE '...' and '...'::date.
+					// The same literal as DATE '...' and '...'::date, in any
+					// number of parentheses (CAST(('26-03-02') AS date)).
 					if in[0].kind == rtString && zonedTyped("date", in[0].text) {
 						return zonedTypedVeto
 					}
-					if len(in) == 3 && in[0].kind == rtString && !strictTyped("date", in[0].text) {
-						return looseTypedVeto
+					if lit := unwrapArg(in[:len(in)-2]); lit.kind == rtString {
+						if zonedTyped("date", lit.text) {
+							return zonedTypedVeto
+						}
+						if !strictTyped("date", lit.text) {
+							return looseTypedVeto
+						}
 					}
 					break
 				}
@@ -2151,6 +2307,17 @@ func screenWith(in []rtToken, types map[string][]string, untyped, sortsLikeSourc
 						if len(arg) != 1 || !concatOK(arg[0]) {
 							return "concat() of a value the copy may write otherwise as text"
 						}
+					}
+				case "coalesce", "nullif":
+					// Each string takes the type of the other values, as in a
+					// comparison: coalesce(placed_at, '26-03-02').
+					if looseAmong(a) {
+						return looseTypedVeto
+					}
+				case "lag":
+					// lag(x, n, d): the default d takes x's type.
+					if len(a) == 3 && looseAmong([][]rtToken{a[0], a[2]}) {
+						return looseTypedVeto
 					}
 				}
 				if orderingFuncs[t.text] {
@@ -2407,6 +2574,13 @@ const (
 	zonedTypedVeto   = "a date or time literal written with a time zone, which its type does not hold"
 	zonedCompareVeto = "a timestamp compared with a string that names a time zone"
 )
+
+// dateTimeVetoes are the screen's refusals of a date or a time string the
+// copy reads otherwise than PostgreSQL. An argument of a prepared statement
+// refused for one of them falls to the source as loose_argument, decided
+// again at its next execution (argumentReason): a new refusal of that kind
+// belongs here.
+var dateTimeVetoes = []string{looseTypedVeto, zonedTypedVeto, zonedCompareVeto}
 
 // aliasStop are the words that end a select item or a FROM item: never an
 // alias.

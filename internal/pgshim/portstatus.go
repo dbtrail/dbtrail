@@ -112,6 +112,7 @@ var reasonMeans = map[string]string{
 	ReasonCaptureStateStale: "capture has not saved its state for longer than its bound while the source wrote past the last position it saved, so its record of the changes it dropped is not current and any table of the copy may be missing changes",
 	ReasonJoinTooBig:        "the copy's plan of the statement has a join estimated far larger than its inputs, in the copy's join order and in the order written, so it was not run there",
 	ReasonCopyNoMemory:      "the machine had no memory available to run the statement on the copy beside the reports already running there, and none came free in the few seconds it waited, so the source was asked to answer it",
+	ReasonLooseArgument:     "an argument the prepared statement was executed with is a date or a time not written as YYYY-MM-DD, HH:MM:SS, which PostgreSQL and the copy read differently; the next execution's arguments are judged again",
 
 	ReasonCopyRefusedAfterWrittenOrder: "the copy ran out of memory for the statement in its own join order, and again when it ran the statement with its joins in the order written; or, for a statement shape the port remembered as needing the order written, in that order, after which the shape is forgotten",
 }

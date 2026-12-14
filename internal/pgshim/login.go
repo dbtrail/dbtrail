@@ -578,6 +578,13 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		if refusal := s.shapeRefusal(ctx, text); refusal != nil {
 			return nil, nil, nil, "", refusal
 		}
+		// An argument of a prepared statement written into the text as a
+		// literal the copy answers otherwise (args_loose_date.go): the
+		// source's, before the copy does any work.
+		if why := s.argsLoose; why != "" {
+			s.fallTo(argumentReason(why))
+			return nil, nil, nil, "", &pgErr{"0A000", "the copy does not answer this as PostgreSQL would: " + why}
+		}
 		// A char(n) column used where the copy counts its padding (#3068):
 		// the source's, or refused where nothing is sent there.
 		if !s.heavy {
