@@ -28,6 +28,9 @@ type Store interface {
 	GetSmall(ctx context.Context, key string, max int64) (body []byte, found bool, err error)
 	// Exists asks whether an object is at key.
 	Exists(ctx context.Context, key string) (bool, error)
+	// Stat is Exists with the time the object was last written, zero when
+	// the store does not say.
+	Stat(ctx context.Context, key string) (exists bool, modified time.Time, err error)
 	// PutBytes writes body at key.
 	PutBytes(ctx context.Context, key string, body []byte) error
 	// PutFile sends the local file at path to key.
@@ -71,6 +74,17 @@ func (s *s3Store) GetSmall(ctx context.Context, key string, max int64) ([]byte, 
 
 func (s *s3Store) Exists(ctx context.Context, key string) (bool, error) {
 	return storage.S3ObjectExists(ctx, s.client, s.bucket, key)
+}
+
+func (s *s3Store) Stat(ctx context.Context, key string) (bool, time.Time, error) {
+	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	if err != nil {
+		if baselineintegrity.S3ObjectAbsent(err) {
+			return false, time.Time{}, nil
+		}
+		return false, time.Time{}, fmt.Errorf("head s3://%s/%s: %w", s.bucket, key, err)
+	}
+	return true, aws.ToTime(out.LastModified), nil
 }
 
 func (s *s3Store) PutBytes(ctx context.Context, key string, body []byte) error {
@@ -192,6 +206,13 @@ func (t timedStore) Exists(parent context.Context, key string) (bool, error) {
 	return ok, timeoutErr(ctx, parent, t.stall, err)
 }
 
+func (t timedStore) Stat(parent context.Context, key string) (bool, time.Time, error) {
+	ctx, cancel := t.ctx(parent, t.stall)
+	defer cancel()
+	ok, mod, err := t.Store.Stat(ctx, key)
+	return ok, mod, timeoutErr(ctx, parent, t.stall, err)
+}
+
 func (t timedStore) PutBytes(parent context.Context, key string, body []byte) error {
 	ctx, cancel := t.ctx(parent, t.stall)
 	defer cancel()
@@ -253,6 +274,11 @@ func (c *countingStore) GetSmall(ctx context.Context, key string, max int64) ([]
 func (c *countingStore) Exists(ctx context.Context, key string) (bool, error) {
 	c.heads.Add(1)
 	return c.Store.Exists(ctx, key)
+}
+
+func (c *countingStore) Stat(ctx context.Context, key string) (bool, time.Time, error) {
+	c.heads.Add(1)
+	return c.Store.Stat(ctx, key)
 }
 
 func (c *countingStore) PutBytes(ctx context.Context, key string, body []byte) error {

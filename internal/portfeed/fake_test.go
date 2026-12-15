@@ -21,7 +21,10 @@ import (
 type memStore struct {
 	mu   sync.Mutex
 	objs map[string][]byte
-	ops  []string // "op key", in the order they were asked
+	// mod is when each object was written, by clock; zero when clock is nil.
+	mod   map[string]time.Time
+	clock func() time.Time
+	ops   []string // "op key", in the order they were asked
 	// fail, when set, is asked before every operation; an error fails it.
 	fail func(op, key string) error
 	// block, when set, is called before every PutFile (tests that hold a
@@ -29,7 +32,26 @@ type memStore struct {
 	block func(key string)
 }
 
-func newMemStore() *memStore { return &memStore{objs: map[string][]byte{}} }
+func newMemStore() *memStore {
+	return &memStore{objs: map[string][]byte{}, mod: map[string]time.Time{}}
+}
+
+// stamp records when key was written. Callers hold mu.
+func (m *memStore) stamp(key string) {
+	if m.clock != nil {
+		m.mod[key] = m.clock()
+	}
+}
+
+func (m *memStore) Stat(_ context.Context, key string) (bool, time.Time, error) {
+	if err := m.record("head", key); err != nil {
+		return false, time.Time{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.objs[key]
+	return ok, m.mod[key], nil
+}
 
 func (m *memStore) record(op, key string) error {
 	m.mu.Lock()
@@ -75,6 +97,7 @@ func (m *memStore) PutBytes(_ context.Context, key string, body []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.objs[key] = bytes.Clone(body)
+	m.stamp(key)
 	return nil
 }
 
@@ -92,6 +115,7 @@ func (m *memStore) PutFile(_ context.Context, key, path string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.objs[key] = b
+	m.stamp(key)
 	return nil
 }
 
@@ -106,6 +130,7 @@ func (m *memStore) Copy(_ context.Context, src, dst string) error {
 		return fmt.Errorf("copy %s: %w", src, ErrCopySourceGone)
 	}
 	m.objs[dst] = bytes.Clone(b)
+	m.stamp(dst)
 	return nil
 }
 

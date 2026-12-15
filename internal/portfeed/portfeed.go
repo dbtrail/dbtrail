@@ -29,7 +29,7 @@
 //
 //  5. the root is trimmed: the two newest complete snapshots (Keep) stay,
 //     and so does every complete snapshot younger than MinAge (30 minutes by
-//     default). The count alone is not enough: a reader that starts from
+//     default), counted from when its _SUCCESS landed in the bucket. The count alone is not enough: a reader that starts from
 //     nothing on a large copy can take longer than two updates, and a
 //     snapshot removed under it makes copymirror throw away everything it
 //     downloaded and start again, forever if the copy is large enough. With
@@ -640,12 +640,20 @@ func (p *publisher) trim(ctx context.Context, newest string) {
 	for _, s := range snaps {
 		whole := s.name == newest
 		if !whole {
-			ok, err := p.store.Exists(ctx, p.key(s.name, baseline.SuccessMarker))
+			ok, completed, err := p.store.Stat(ctx, p.key(s.name, baseline.SuccessMarker))
 			if err != nil {
 				p.note("could not tell whether snapshot %s is complete, so nothing was removed: %v", s.name, err)
 				return
 			}
 			whole = ok
+			// Its age counts from when it became complete in the bucket,
+			// not from the time in its name: an update that took 25
+			// minutes, a publish that kept failing, or a wait behind
+			// another server's round would otherwise eat the floor. When
+			// the bucket gives no time, the later of the two counts.
+			if completed.After(s.at) {
+				s.at = completed
+			}
 		}
 		switch {
 		case whole && complete < Keep:

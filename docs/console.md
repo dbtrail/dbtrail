@@ -2266,7 +2266,8 @@ the backup upload keeps its own destination and schedule.
   (network, permissions, a restart) leaves the previous one in place.
 - **What it keeps.** The two newest complete snapshots of each server, and
   every complete snapshot younger than `--port-feed-keep-for`
-  (`BINTRAIL_PORT_FEED_KEEP_FOR`, 30 minutes by default), so that a replica
+  (`BINTRAIL_PORT_FEED_KEEP_FOR`, 30 minutes by default, counted from when
+  the snapshot became complete in the bucket), so that a replica
   copying a large snapshot from nothing can finish before it is removed.
   Each kept snapshot is a full copy in the bucket: with updates every 5
   minutes, the default keeps about 7 per server (an estimate). Raise it for

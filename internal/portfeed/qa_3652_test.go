@@ -3,6 +3,7 @@ package portfeed
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -315,5 +316,75 @@ func TestPublish_defaultAgeFloorIsThirtyMinutes(t *testing.T) {
 	dirs, _ := m.ListDirs(context.Background(), root+"/")
 	if want := append(names[1:], last); !slices.Equal(dirs, want) {
 		t.Errorf("the root holds %v, want %v (the 31-minute-old one removed)", dirs, want)
+	}
+}
+
+// The floor counts from when a snapshot became complete in the bucket, not
+// from the time in its name: snapshots named every 5 minutes, each published
+// 25 minutes late (a slow update, a failing publisher, a wait behind another
+// server). With the name, the one published at 10:25 went at 10:35.
+func TestPublish_ageFloorCountsFromCompletionInTheBucket(t *testing.T) {
+	local := t.TempDir()
+	m := newMemStore()
+	var clock time.Time
+	m.clock = func() time.Time { return clock }
+	var names []string
+	for i := range 7 {
+		at := t0.Add(time.Duration(i) * 5 * time.Minute)
+		names = append(names, snap(t, local, at, map[string]string{"a/t.parquet": fmt.Sprint(i)}))
+		clock = at.Add(25 * time.Minute)
+		if _, err := Publish(context.Background(), Config{LocalRoot: local, Store: m, Root: root, Now: func() time.Time { return clock }}); err != nil {
+			t.Fatal(err)
+		}
+		dirs, _ := m.ListDirs(context.Background(), root+"/")
+		// Every snapshot completed less than 30 minutes ago is still there.
+		for j := 0; j <= i; j++ {
+			done := t0.Add(time.Duration(j)*5*time.Minute + 25*time.Minute)
+			if clock.Sub(done) < DefaultMinAge && !slices.Contains(dirs, names[j]) {
+				t.Errorf("at %s, %s (complete in the bucket since %s) was removed", clock.Format("15:04"), names[j], done.Format("15:04"))
+			}
+		}
+	}
+	// And the floor still ends: the first one, complete 30 minutes before
+	// the last publish, is gone.
+	dirs, _ := m.ListDirs(context.Background(), root+"/")
+	if want := names[1:]; !slices.Equal(dirs, want) {
+		t.Errorf("the root holds %v, want %v", dirs, want)
+	}
+}
+
+// slowStore takes its time with each upload, as a slow link does, and gives
+// up only when its context ends.
+type slowStore struct {
+	*memStore
+	took time.Duration
+}
+
+func (s *slowStore) PutFile(ctx context.Context, key, path string) error {
+	select {
+	case <-time.After(s.took):
+		return s.memStore.PutFile(ctx, key, path)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// A large file gets more time than the stall limit: a second per MiB on top.
+// Without it, every upload longer than the limit would be cut, every round.
+func TestTimedStore_aLargeUploadGetsTimeForItsSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "big.parquet")
+	if err := os.WriteFile(path, make([]byte, 3<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := timedStore{Store: &slowStore{memStore: newMemStore(), took: time.Second}, stall: 300 * time.Millisecond}
+	if err := s.PutFile(context.Background(), "k", path); err != nil {
+		t.Errorf("a 3 MiB upload taking 1s was cut with a 300ms limit: %v", err)
+	}
+	small := filepath.Join(t.TempDir(), "small.parquet")
+	if err := os.WriteFile(small, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutFile(context.Background(), "k2", small); err == nil || !strings.Contains(err.Error(), "no answer from the bucket") {
+		t.Errorf("a small upload that hangs past the limit = %v, want it cut", err)
 	}
 }
