@@ -2266,11 +2266,11 @@ the backup upload keeps its own destination and schedule.
   (network, permissions, a restart) leaves the previous one in place.
 - **What it keeps.** The two newest complete snapshots of each server, and
   every complete snapshot younger than `--port-feed-keep-for`
-  (`BINTRAIL_PORT_FEED_KEEP_FOR`, 2 hours by default), so that a replica
+  (`BINTRAIL_PORT_FEED_KEEP_FOR`, 30 minutes by default), so that a replica
   copying a large snapshot from nothing can finish before it is removed.
   Each kept snapshot is a full copy in the bucket: with updates every 5
-  minutes, the default keeps about 25 per server. `0` keeps only the newest
-  two. An older one, or what a cut publish left, is hidden first (its
+  minutes, the default keeps about 7 per server (an estimate). Raise it for
+  very large copies or slow networks. `0` keeps only the newest two. An older one, or what a cut publish left, is hidden first (its
   completion mark is removed) and then deleted.
 - **When it fails.** The capture and the updates go on. Each request to the
   bucket has a time limit (2 minutes, plus a second per MiB for a file

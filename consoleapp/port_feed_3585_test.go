@@ -196,7 +196,7 @@ func TestNewPortFeed_keepFor(t *testing.T) {
 	for _, tc := range []struct {
 		v    string
 		want time.Duration
-	}{{"", 2 * time.Hour}, {"6h", 6 * time.Hour}, {"0", -1}, {"0s", -1}, {"soon", 2 * time.Hour}, {"-1h", 2 * time.Hour}} {
+	}{{"", 30 * time.Minute}, {"6h", 6 * time.Hour}, {"0", -1}, {"0s", -1}, {"soon", 30 * time.Minute}, {"-1h", 30 * time.Minute}} {
 		f := newPortFeed(context.Background(), "s3://b/feed", tc.v, nil, "")
 		if got := portFeedMinAge(f); got != tc.want {
 			t.Errorf("keep-for %q: min age %s, want %s", tc.v, got, tc.want)

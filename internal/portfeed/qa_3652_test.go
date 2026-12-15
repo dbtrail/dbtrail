@@ -293,3 +293,27 @@ func TestFeed_passesItsLimitsToEachRound(t *testing.T) {
 		t.Errorf("round config = MinAge %s, StallTimeout %s", got.MinAge, got.StallTimeout)
 	}
 }
+
+// The default floor is 30 minutes: past the newest two, a snapshot 29
+// minutes old stays and one 31 minutes old goes.
+func TestPublish_defaultAgeFloorIsThirtyMinutes(t *testing.T) {
+	local := t.TempDir()
+	m := newMemStore()
+	now := t0.Add(time.Hour)
+	var names []string
+	for _, age := range []time.Duration{31 * time.Minute, 29 * time.Minute, 10 * time.Minute, 5 * time.Minute} {
+		at := now.Add(-age)
+		names = append(names, snap(t, local, at, map[string]string{"a/t.parquet": age.String()}))
+		if _, err := Publish(context.Background(), Config{LocalRoot: local, Store: m, Root: root, Now: func() time.Time { return at }}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := snap(t, local, now, map[string]string{"a/t.parquet": "now"})
+	if _, err := Publish(context.Background(), Config{LocalRoot: local, Store: m, Root: root, Now: func() time.Time { return now }}); err != nil {
+		t.Fatal(err)
+	}
+	dirs, _ := m.ListDirs(context.Background(), root+"/")
+	if want := append(names[1:], last); !slices.Equal(dirs, want) {
+		t.Errorf("the root holds %v, want %v (the 31-minute-old one removed)", dirs, want)
+	}
+}

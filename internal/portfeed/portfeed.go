@@ -28,13 +28,14 @@
 // is what lets the removal of an old snapshot hide it at once (step 5).
 //
 //  5. the root is trimmed: the two newest complete snapshots (Keep) stay,
-//     and so does every complete snapshot younger than MinAge (two hours by
+//     and so does every complete snapshot younger than MinAge (30 minutes by
 //     default). The count alone is not enough: a reader that starts from
 //     nothing on a large copy can take longer than two updates, and a
 //     snapshot removed under it makes copymirror throw away everything it
 //     downloaded and start again, forever if the copy is large enough. With
-//     updates every five minutes and the default, a root holds about 25
-//     snapshots, each a full copy in the bucket. A snapshot is removed by
+//     updates every five minutes and the default, a root holds about 7
+//     snapshots (an estimate), each a full copy in the bucket; a copy
+//     too large to download in 30 minutes needs a longer MinAge. A snapshot is removed by
 //     deleting its _SUCCESS first, which makes it incomplete for every
 //     reader, then its files. Leftovers of an interrupted round are removed
 //     the same way, whatever their age.
@@ -84,7 +85,7 @@ const (
 	// DefaultMinAge is how long a complete snapshot stays at least, past
 	// Keep: the time a reader starting from nothing has to finish
 	// downloading one.
-	DefaultMinAge = 2 * time.Hour
+	DefaultMinAge = 30 * time.Minute
 	// DefaultStallTimeout bounds one request to the bucket that is not a
 	// file upload; a file upload gets it plus a second per MiB
 	// (minUploadRate). A request that hangs must not hold every server's

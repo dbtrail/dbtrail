@@ -321,9 +321,9 @@ An S3 prefix of its own where watch publishes a server's newest snapshot, for th
 
 ### `port-feed-keep-for`
 
-With BINTRAIL_PORT_FEED_S3: besides the newest 2, every snapshot of a server younger than this stays in the prefix, so a replica copying a large snapshot from nothing can finish before it is removed. Each kept snapshot is a full copy in the bucket: with updates every 5 minutes, 2h keeps about 25 per server. 0 keeps only the newest 2.
+With BINTRAIL_PORT_FEED_S3: besides the newest 2, every snapshot of a server younger than this stays in the prefix, so a replica copying a large snapshot from nothing can finish before it is removed. Each kept snapshot is a full copy in the bucket: with updates every 5 minutes, 30m keeps about 7 per server (an estimate). Raise it for very large copies or slow networks. 0 keeps only the newest 2.
 
-- Default: 2h.
+- Default: 30m.
 - Example: `port-feed-keep-for = 6h`
 - Environment variable: `BINTRAIL_PORT_FEED_KEEP_FOR`
 - Read by: watch.
