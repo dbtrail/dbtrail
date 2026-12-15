@@ -2243,9 +2243,12 @@ a server whose change log is only in S3, statements over the tables work and
 #### Publishing snapshots for the port's replicas
 
 Off unless `--port-feed-s3` (or `BINTRAIL_PORT_FEED_S3`) names an S3 prefix.
-With it, `watch` publishes each server's newest snapshot to that prefix after
-every snapshot update, so that routers on other machines can keep a copy of
-their own with the same mirror described above. It is separate from backups:
+With it, `watch` publishes a server's newest snapshot to that prefix after
+each snapshot update and each full read it makes: the updates of a server's
+schedule, those of `--baseline-refresh-interval`, and a full read. A server
+this daemon makes no snapshots for is not published; without a refresh
+interval, the daemon says so when it starts. Routers on other machines can
+then keep a copy of their own with the same mirror described above. It is separate from backups:
 the backup upload keeps its own destination and schedule.
 
 - **Where.** `<prefix>/<server id>/<snapshot>/`, with `<prefix>/<server id>/_NEWEST`
@@ -2261,10 +2264,18 @@ the backup upload keeps its own destination and schedule.
   next, then its checksums and its completion mark, and `_NEWEST` last. A
   reader never takes a snapshot that is half sent, and a publish cut short
   (network, permissions, a restart) leaves the previous one in place.
-- **What it keeps.** The two newest complete snapshots of each server. An
-  older one, or what a cut publish left, is hidden first (its completion mark
-  is removed) and then deleted.
-- **When it fails.** The capture and the updates go on. The daemon log says
+- **What it keeps.** The two newest complete snapshots of each server, and
+  every complete snapshot younger than `--port-feed-keep-for`
+  (`BINTRAIL_PORT_FEED_KEEP_FOR`, 2 hours by default), so that a replica
+  copying a large snapshot from nothing can finish before it is removed.
+  Each kept snapshot is a full copy in the bucket: with updates every 5
+  minutes, the default keeps about 25 per server. `0` keeps only the newest
+  two. An older one, or what a cut publish left, is hidden first (its
+  completion mark is removed) and then deleted.
+- **When it fails.** The capture and the updates go on. Each request to the
+  bucket has a time limit (2 minutes, plus a second per MiB for a file
+  upload), and a publish still running after 15 minutes is said in the log
+  every 15 minutes, since the other servers' publishes wait for it. The daemon log says
   so at error level under `port feed`, once an hour while it lasts, and
   again when it works. The next update tries again. The metrics
   `bintrail_port_feed_last_published_timestamp_seconds` and

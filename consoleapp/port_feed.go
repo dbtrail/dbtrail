@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/portfeed"
@@ -19,9 +20,21 @@ type portFeedKicker interface {
 // not parse. A bad value is said and turns the feed off: under `watch` this
 // process is also the capture, and a typo in a publishing option must not
 // stop it.
-func newPortFeed(ctx context.Context, rawURL string, reg *console.Registry, bootS3 string) *portfeed.Feed {
+func newPortFeed(ctx context.Context, rawURL, keepFor string, reg *console.Registry, bootS3 string) *portfeed.Feed {
 	if strings.TrimSpace(rawURL) == "" {
 		return nil
+	}
+	minAge := portfeed.DefaultMinAge
+	if v := strings.TrimSpace(keepFor); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			slog.Warn("port feed: --port-feed-keep-for is not a duration like 2h or 30m; keeping the default",
+				"value", keepFor, "default", portfeed.DefaultMinAge)
+		} else if d == 0 {
+			minAge = -1 // only the newest two
+		} else {
+			minAge = d
+		}
 	}
 	f, err := portfeed.New(ctx, rawURL, portFeedBackupRoots(reg, bootS3))
 	if err != nil {
@@ -29,9 +42,17 @@ func newPortFeed(ctx context.Context, rawURL string, reg *console.Registry, boot
 			"value", rawURL, "error", err)
 		return nil
 	}
-	slog.Info("port feed: after every snapshot update, each server's newest snapshot is published for the port's replicas",
-		"prefix", f.URL(), "keeps", portfeed.Keep)
+	f.SetMinAge(minAge)
+	slog.Info("port feed: after each snapshot update and each full read, the server's newest snapshot is published for the port's replicas",
+		"prefix", f.URL(), "keeps_newest", portfeed.Keep, "and_every_snapshot_younger_than", keepForWords(minAge))
 	return f
+}
+
+func keepForWords(d time.Duration) string {
+	if d < 0 {
+		return "none"
+	}
+	return d.String()
 }
 
 // portFeedBackupRoots names every backup destination the feed must stay out
@@ -53,4 +74,21 @@ func portFeedBackupRoots(reg *console.Registry, bootS3 string) func() []string {
 		}
 		return out
 	}
+}
+
+// portFeedBootWarning is the line said at start when the feed is set and
+// this daemon may publish nothing, or not on a schedule: the feed publishes
+// after a snapshot update or a full read, and only this daemon's own.
+func portFeedBootWarning(feed string, jobs bool, refreshEvery string) string {
+	switch {
+	case strings.TrimSpace(feed) == "":
+		return ""
+	case !jobs && refreshEvery == "":
+		return "port feed: --port-feed-s3 is set, but DBTrail makes no snapshots here (the snapshot jobs of the web interface are off " +
+			"and no refresh interval is set), so nothing will be published"
+	case refreshEvery == "":
+		return "port feed: no refresh interval is set, so a server's snapshot is published only after a full read and after the updates " +
+			"its schedule in the web interface runs; a server with neither is not published again"
+	}
+	return ""
 }

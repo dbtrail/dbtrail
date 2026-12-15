@@ -65,7 +65,7 @@ func TestPublish_liveS3RoundTrip(t *testing.T) {
 	for i, v := range []string{"v1", "v2", "v3"} {
 		at := base.Add(time.Duration(i) * 5 * time.Minute)
 		names = append(names, snap(t, local, at, files(v)))
-		res, err := Publish(ctx, Config{LocalRoot: local, Store: store, Root: root})
+		res, err := Publish(ctx, Config{LocalRoot: local, Store: store, Root: root, MinAge: -1})
 		if err != nil {
 			t.Fatalf("publish %s: %v (%+v)", v, err, res)
 		}

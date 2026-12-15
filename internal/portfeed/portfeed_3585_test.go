@@ -51,7 +51,9 @@ func snap(t *testing.T, dir string, at time.Time, files map[string]string) strin
 
 func publish(t *testing.T, m *memStore, local string, now time.Time) (Result, error) {
 	t.Helper()
-	return Publish(context.Background(), Config{LocalRoot: local, Store: m, Root: root, Now: func() time.Time { return now }})
+	// The count alone, as the tests of the count expect; the age floor has
+	// tests of its own.
+	return Publish(context.Background(), Config{LocalRoot: local, Store: m, Root: root, Now: func() time.Time { return now }, MinAge: -1})
 }
 
 func mustPublish(t *testing.T, m *memStore, local string, now time.Time) Result {

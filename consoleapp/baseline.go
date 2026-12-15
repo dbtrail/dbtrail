@@ -470,6 +470,12 @@ func (s *baselineSupervisor) Trigger(req console.BaselineRequest) error {
 		defer s.pruneAfterPublish(req.LocalDir)
 		defer end()
 		s.run(req)
+		// A full read makes a server's first snapshot, and a new newest one
+		// any time after: the port feed (#3585) publishes it now rather than
+		// at the next update, which a server may not have. Kick only queues.
+		if s.portFeed != nil {
+			s.portFeed.Kick(req.ServerID, req.ServerName, req.LocalDir)
+		}
 	}()
 	return nil
 }

@@ -312,11 +312,20 @@ When a scheduled snapshot update is refused for tables changed by a statement th
 
 ### `port-feed-s3`
 
-An S3 prefix of its own where watch publishes, after every snapshot update, each server's newest snapshot for the SQL port's replicas to copy to their own disk, under &lt;prefix&gt;/&lt;server id&gt;/. Only the files whose checksum changed are sent; the others are copied by S3 from the snapshot before. The newest 2 snapshots of each server are kept and older ones removed, so it must never be a backup destination: watch refuses a prefix that overlaps one.
+An S3 prefix of its own where watch publishes a server's newest snapshot, for the SQL port's replicas to copy to their own disk, under &lt;prefix&gt;/&lt;server id&gt;/: after each snapshot update and each full read this daemon makes (scheduled updates, the refresh interval, a full read). A server this daemon makes no snapshots for is not published. Only the files whose checksum changed are sent; the others are copied by S3 from the snapshot before. Older snapshots are removed (see BINTRAIL_PORT_FEED_KEEP_FOR), so it must never be a backup destination: watch refuses a prefix that overlaps one.
 
 - Default: off: nothing is published.
 - Example: `port-feed-s3 = s3://acme-dbtrail/port-feed/`
 - Environment variable: `BINTRAIL_PORT_FEED_S3`
+- Read by: watch.
+
+### `port-feed-keep-for`
+
+With BINTRAIL_PORT_FEED_S3: besides the newest 2, every snapshot of a server younger than this stays in the prefix, so a replica copying a large snapshot from nothing can finish before it is removed. Each kept snapshot is a full copy in the bucket: with updates every 5 minutes, 2h keeps about 25 per server. 0 keeps only the newest 2.
+
+- Default: 2h.
+- Example: `port-feed-keep-for = 6h`
+- Environment variable: `BINTRAIL_PORT_FEED_KEEP_FOR`
 - Read by: watch.
 
 ### `key-index`

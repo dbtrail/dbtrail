@@ -27,11 +27,17 @@
 // _INCOMPLETE is left in place: next to _SUCCESS it changes nothing, and it
 // is what lets the removal of an old snapshot hide it at once (step 5).
 //
-//  5. the root is trimmed to the two newest complete snapshots (Keep): the
-//     one a reader downloads now and the one a reader that started just
-//     before may still be on. A snapshot is removed by deleting its _SUCCESS
-//     first, which makes it incomplete for every reader, then its files.
-//     Leftovers of an interrupted round are removed the same way.
+//  5. the root is trimmed: the two newest complete snapshots (Keep) stay,
+//     and so does every complete snapshot younger than MinAge (two hours by
+//     default). The count alone is not enough: a reader that starts from
+//     nothing on a large copy can take longer than two updates, and a
+//     snapshot removed under it makes copymirror throw away everything it
+//     downloaded and start again, forever if the copy is large enough. With
+//     updates every five minutes and the default, a root holds about 25
+//     snapshots, each a full copy in the bucket. A snapshot is removed by
+//     deleting its _SUCCESS first, which makes it incomplete for every
+//     reader, then its files. Leftovers of an interrupted round are removed
+//     the same way, whatever their age.
 //
 // Copying instead of linking: copymirror takes a snapshot only whole under
 // its own directory (its manifest naming a file the listing does not is
@@ -75,6 +81,16 @@ const (
 	// DefaultCopyMax is the largest object one CopyObject request copies (5
 	// GiB); a larger unchanged file is sent again instead.
 	DefaultCopyMax = 5 << 30
+	// DefaultMinAge is how long a complete snapshot stays at least, past
+	// Keep: the time a reader starting from nothing has to finish
+	// downloading one.
+	DefaultMinAge = 2 * time.Hour
+	// DefaultStallTimeout bounds one request to the bucket that is not a
+	// file upload; a file upload gets it plus a second per MiB
+	// (minUploadRate). A request that hangs must not hold every server's
+	// publish, silently, for good.
+	DefaultStallTimeout = 2 * time.Minute
+	minUploadRate       = 1 << 20 // bytes per second
 
 	// pointerMax bounds the read of _NEWEST (one snapshot name).
 	pointerMax = 256
@@ -116,6 +132,12 @@ type Config struct {
 	// CopyMax is the largest file copied inside the bucket. Zero is
 	// DefaultCopyMax.
 	CopyMax int64
+	// MinAge keeps every complete snapshot younger than it, past Keep. Zero
+	// is DefaultMinAge; negative keeps only Keep.
+	MinAge time.Duration
+	// StallTimeout bounds each request (see DefaultStallTimeout). Zero is
+	// the default.
+	StallTimeout time.Duration
 }
 
 // Requests counts what a round asked the bucket, by kind. A COPY is billed
@@ -162,7 +184,11 @@ func Publish(ctx context.Context, cfg Config) (Result, error) {
 	if cfg.LocalRoot == "" || cfg.Store == nil || cfg.Root == "" || strings.HasSuffix(cfg.Root, "/") {
 		return res, errors.New("portfeed: a round needs a local folder, a store and a root without a trailing slash")
 	}
-	p := &publisher{cfg: cfg, res: &res, store: &countingStore{Store: cfg.Store, n: &res.Requests}}
+	stall := cfg.StallTimeout
+	if stall <= 0 {
+		stall = DefaultStallTimeout
+	}
+	p := &publisher{cfg: cfg, res: &res, store: &countingStore{Store: timedStore{Store: cfg.Store, stall: stall}, n: &res.Requests}}
 	err := p.round(ctx)
 	p.store.flush()
 	return res, err
@@ -201,6 +227,9 @@ func (p *publisher) round(ctx context.Context) error {
 	// the listing and the pin.
 	release := baseline.PinSnapshot(p.cfg.LocalRoot, name, "the port feed upload", 0)
 	defer release()
+	if afterPin != nil {
+		afterPin(dir)
+	}
 	if !hasSuccess(dir) {
 		return fmt.Errorf("local snapshot %s was removed before it could be published", dir)
 	}
@@ -344,6 +373,25 @@ func (p *publisher) plan(dir string) (files []localFile, manifestRaw []byte, dig
 	digests = usableDigests(manifestRaw)
 	if digests == nil {
 		p.note("the manifest of local snapshot %s is of a kind this build cannot read, so every file is sent", filepath.Base(dir))
+		return files, manifestRaw, nil, nil
+	}
+	// Every file the manifest records has to be sent: a mirror refuses a
+	// snapshot whose manifest names a file its listing lacks, and would
+	// stay on the older one while _NEWEST said this one was published.
+	sent := make(map[string]bool, len(files))
+	for _, f := range files {
+		sent[f.rel] = true
+	}
+	var missing []string
+	for rel := range digests {
+		if !sent[rel] {
+			missing = append(missing, rel)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return nil, nil, nil, fmt.Errorf("%w: the manifest of %s records %s, which the snapshot does not hold as a file to publish",
+			ErrCorrupt, dir, strings.Join(missing, ", "))
 	}
 	return files, manifestRaw, digests, nil
 }
@@ -405,6 +453,9 @@ func (p *publisher) readPointer(ctx context.Context) (string, error) {
 	}
 	return name, nil
 }
+
+// afterPin, when set, runs between the pin and the second look (tests).
+var afterPin func(dir string)
 
 // newerName reports whether snapshot a is dated after snapshot b. Both
 // parse; readPointer and localNewest only hand over names that do.
@@ -577,6 +628,11 @@ func (p *publisher) trim(ctx context.Context, newest string) {
 		}
 	}
 	sort.Slice(snaps, func(i, j int) bool { return snaps[i].at.After(snaps[j].at) })
+	minAge := p.cfg.MinAge
+	if minAge == 0 {
+		minAge = DefaultMinAge
+	}
+	now := p.now()
 	keep := map[string]bool{newest: true}
 	complete := 0
 	var drop []string
@@ -593,6 +649,9 @@ func (p *publisher) trim(ctx context.Context, newest string) {
 		switch {
 		case whole && complete < Keep:
 			complete++
+			keep[s.name] = true
+		case whole && now.Sub(s.at) < minAge:
+			// A reader starting from nothing may be on it still.
 			keep[s.name] = true
 		case !keep[s.name]:
 			drop = append(drop, s.name)

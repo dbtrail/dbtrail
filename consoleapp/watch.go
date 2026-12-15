@@ -97,6 +97,7 @@ var (
 	upConsoleBaselineRetain string
 	upBaselineRefreshEvery  string
 	upPortFeedS3            string
+	upPortFeedKeepFor       string
 	upBaselineCarryForward  bool
 	upBaselineTableDeltas   bool
 	upBaselineRereadRefused bool
@@ -316,10 +317,13 @@ func init() {
 			"a read that runs out of disk in the working folder takes none, since a full read needs that space too, and the slot says so. "+
 			"Off, every such refusal takes the full read.")
 	watchCmd.Flags().StringVar(&upBaselineRefreshEvery, "baseline-refresh-interval", "", "Periodically refresh each server's newest baseline snapshot from the index (Nm/Nh/Nd; default: off). Runs with the conservative DuckDB budget, folds at most 2 tables at a time, and never publishes over a known capture gap.")
-	watchCmd.Flags().StringVar(&upPortFeedS3, "port-feed-s3", "", "Off unless set (BINTRAIL_PORT_FEED_S3). An s3:// prefix of its own where, after every snapshot update, "+
-		"each server's newest snapshot is published for the SQL port's replicas to mirror, under <prefix>/<server id>/: only the files whose "+
-		"checksum changed are sent, the others are copied by S3 from the snapshot before, the newest 2 snapshots are kept and older ones removed. "+
+	watchCmd.Flags().StringVar(&upPortFeedS3, "port-feed-s3", "", "Off unless set (BINTRAIL_PORT_FEED_S3). An s3:// prefix of its own where, after each snapshot update and each full read this daemon makes, "+
+		"the server's newest snapshot is published for the SQL port's replicas to mirror, under <prefix>/<server id>/: only the files whose "+
+		"checksum changed are sent, the others are copied by S3 from the snapshot before, older snapshots are removed (see --port-feed-keep-for). "+
 		"Never point it at the S3 location the snapshots are sent to: the daemon refuses a prefix that overlaps one.")
+	watchCmd.Flags().StringVar(&upPortFeedKeepFor, "port-feed-keep-for", "", "With --port-feed-s3 (BINTRAIL_PORT_FEED_KEEP_FOR): besides the newest 2, every snapshot of a server younger than this stays in the prefix "+
+		"(default 2h), so a replica copying a large snapshot from nothing can finish before it is removed. Each kept snapshot is a full copy in the bucket: "+
+		"with updates every 5 minutes, 2h keeps about 25 per server. 0 keeps only the newest 2.")
 	watchCmd.Flags().StringVar(&upConsoleBaselineRetain, snapshotRetainFlag, "", "The old way to bound local snapshots, still honored: prune those older than this (Nd/Nh) once a durable copy exists in S3 (never the only copy or the newest snapshot per table). Each server's own count, Keep by count"+console.OnPage(console.PageSnapshots)+", is the control now")
 	watchCmd.Flags().StringVar(&upConsoleServersFile, "console-servers-file", "", "Path to the server registry YAML managed by the web interface (default ~/.config/bintrail/console-servers.yaml)")
 	watchCmd.Flags().StringVar(&upConsoleAuthFile, "console-auth-file", "", "Path to the web interface auth file enabling password login (default ~/.config/bintrail/console-auth.yaml; created with `bintrail-console user set-password`)")
@@ -1312,7 +1316,7 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 	}
 	// The port feed (#3585): opt-in, nil without --port-feed-s3, and then no
 	// bucket is ever asked anything.
-	if f := newPortFeed(ctx, upPortFeedS3, reg, upConsoleBaselineS3); f != nil {
+	if f := newPortFeed(ctx, upPortFeedS3, upPortFeedKeepFor, reg, upConsoleBaselineS3); f != nil {
 		sup.portFeed = f
 	}
 	// The download TTL for staged .sql builds (#1448) needs a clock nobody
@@ -1390,6 +1394,11 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	if !cmd.Flags().Changed("port-feed-s3") {
 		if v := os.Getenv("BINTRAIL_PORT_FEED_S3"); v != "" {
 			upPortFeedS3 = v
+		}
+	}
+	if !cmd.Flags().Changed("port-feed-keep-for") {
+		if v := os.Getenv("BINTRAIL_PORT_FEED_KEEP_FOR"); v != "" {
+			upPortFeedKeepFor = v
 		}
 	}
 	if !cmd.Flags().Changed("baseline-reread-refused-tables") {
@@ -1471,9 +1480,8 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	}
 	// Here, after the baseline trigger above: both switches that run an
 	// update are known.
-	if strings.TrimSpace(upPortFeedS3) != "" && !upConsoleBaselineTrigger && upBaselineRefreshEvery == "" {
-		slog.Warn("port feed: --port-feed-s3 is set, but this daemon runs no snapshot update (neither the snapshot jobs of the web interface "+
-			"nor a refresh interval are on), so nothing will be published", "prefix", upPortFeedS3)
+	if msg := portFeedBootWarning(upPortFeedS3, upConsoleBaselineTrigger, upBaselineRefreshEvery); msg != "" {
+		slog.Warn(msg, "prefix", upPortFeedS3)
 	}
 	return nil
 }

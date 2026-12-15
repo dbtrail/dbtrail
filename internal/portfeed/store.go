@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -154,6 +156,85 @@ func (s *s3Store) ListKeys(ctx context.Context, prefix string) ([]string, error)
 
 func (s *s3Store) Delete(ctx context.Context, key string) error {
 	return storage.DeleteObject(ctx, s.client, s.bucket, key)
+}
+
+// timedStore bounds every request: a store that never answers ends the
+// request with an error instead of holding the round, and with it every
+// server's publish, for good.
+type timedStore struct {
+	Store
+	stall time.Duration
+}
+
+func (t timedStore) ctx(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, d)
+}
+
+// timeoutErr says which wait ran out, when it did.
+func timeoutErr(ctx, parent context.Context, d time.Duration, err error) error {
+	if err != nil && ctx.Err() != nil && parent.Err() == nil {
+		return fmt.Errorf("no answer from the bucket in %s: %w", d, err)
+	}
+	return err
+}
+
+func (t timedStore) GetSmall(parent context.Context, key string, max int64) ([]byte, bool, error) {
+	ctx, cancel := t.ctx(parent, t.stall)
+	defer cancel()
+	b, ok, err := t.Store.GetSmall(ctx, key, max)
+	return b, ok, timeoutErr(ctx, parent, t.stall, err)
+}
+
+func (t timedStore) Exists(parent context.Context, key string) (bool, error) {
+	ctx, cancel := t.ctx(parent, t.stall)
+	defer cancel()
+	ok, err := t.Store.Exists(ctx, key)
+	return ok, timeoutErr(ctx, parent, t.stall, err)
+}
+
+func (t timedStore) PutBytes(parent context.Context, key string, body []byte) error {
+	ctx, cancel := t.ctx(parent, t.stall)
+	defer cancel()
+	return timeoutErr(ctx, parent, t.stall, t.Store.PutBytes(ctx, key, body))
+}
+
+// PutFile gets the stall timeout plus a second per MiB of the file, so a
+// large file on a slow link is not cut while it is making progress.
+func (t timedStore) PutFile(parent context.Context, key, path string) error {
+	d := t.stall
+	if fi, err := os.Stat(path); err == nil {
+		d += time.Duration(fi.Size()/minUploadRate) * time.Second
+	}
+	ctx, cancel := t.ctx(parent, d)
+	defer cancel()
+	return timeoutErr(ctx, parent, d, t.Store.PutFile(ctx, key, path))
+}
+
+func (t timedStore) Copy(parent context.Context, src, dst string) error {
+	ctx, cancel := t.ctx(parent, t.stall)
+	defer cancel()
+	return timeoutErr(ctx, parent, t.stall, t.Store.Copy(ctx, src, dst))
+}
+
+// A listing is a request per thousand keys: several waits.
+func (t timedStore) ListDirs(parent context.Context, prefix string) ([]string, error) {
+	ctx, cancel := t.ctx(parent, 10*t.stall)
+	defer cancel()
+	out, err := t.Store.ListDirs(ctx, prefix)
+	return out, timeoutErr(ctx, parent, 10*t.stall, err)
+}
+
+func (t timedStore) ListKeys(parent context.Context, prefix string) ([]string, error) {
+	ctx, cancel := t.ctx(parent, 10*t.stall)
+	defer cancel()
+	out, err := t.Store.ListKeys(ctx, prefix)
+	return out, timeoutErr(ctx, parent, 10*t.stall, err)
+}
+
+func (t timedStore) Delete(parent context.Context, key string) error {
+	ctx, cancel := t.ctx(parent, t.stall)
+	defer cancel()
+	return timeoutErr(ctx, parent, t.stall, t.Store.Delete(ctx, key))
 }
 
 // countingStore counts the requests of one round. Safe for the round's

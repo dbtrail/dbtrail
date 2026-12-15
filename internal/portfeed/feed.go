@@ -48,6 +48,13 @@ type Feed struct {
 	publish func(ctx context.Context, cfg Config) (Result, error)
 	now     func() time.Time
 
+	// minAge is Config.MinAge for every round (SetMinAge); stall is
+	// Config.StallTimeout. slowAfter is how long a round runs before it is
+	// said to be slow, and again every slowAfter after that.
+	minAge    time.Duration
+	stall     time.Duration
+	slowAfter time.Duration
+
 	mu      sync.Mutex
 	pending map[string]job // server id -> the newest request
 	order   []string       // server ids waiting, first come first served
@@ -67,10 +74,22 @@ func New(ctx context.Context, rawURL string, backupRoots func() []string) (*Feed
 	}
 	return &Feed{
 		ctx: ctx, url: "s3://" + strings.TrimSuffix(bucket+"/"+prefix, "/"), bucket: bucket, prefix: prefix,
-		backupRoots: backupRoots, open: OpenS3, publish: Publish, now: time.Now,
+		backupRoots: backupRoots, open: OpenS3, publish: Publish, now: time.Now, slowAfter: DefaultSlowRound,
 		pending: map[string]job{}, failing: map[string]bool{}, said: map[string]time.Time{},
 	}, nil
 }
+
+// DefaultSlowRound is how long a round runs before the log says it is still
+// running. Every request is bounded (DefaultStallTimeout), so a round ends;
+// this says so while it lasts, since nothing else is published meanwhile.
+const DefaultSlowRound = 15 * time.Minute
+
+// SetMinAge sets how long a complete snapshot is kept at least, past the
+// newest two (Config.MinAge). Call before the first Kick.
+func (f *Feed) SetMinAge(d time.Duration) { f.minAge = d }
+
+// MinAge is what SetMinAge set (zero: Config's default).
+func (f *Feed) MinAge() time.Duration { return f.minAge }
 
 // URL is the feed's prefix as it was cleaned.
 func (f *Feed) URL() string { return f.url }
@@ -211,7 +230,9 @@ func (f *Feed) round(id string, j job) {
 	if f.ctx.Err() != nil {
 		return // the daemon is stopping; what is half sent stays incomplete
 	}
+	stopSlow := f.watchSlow(id, j.name)
 	res, err := f.once(id, j)
+	stopSlow()
 	switch {
 	case err != nil && f.ctx.Err() != nil:
 		slog.Debug("port feed: round stopped with the daemon", "server", j.name, "id", id, "error", err)
@@ -243,6 +264,32 @@ func (f *Feed) round(id string, j job) {
 	}
 }
 
+// watchSlow says, every slowAfter while a round runs, that it is still
+// running: the rounds of every other server wait behind it. It returns what
+// stops it.
+func (f *Feed) watchSlow(id, name string) (stop func()) {
+	if f.slowAfter <= 0 {
+		return func() {}
+	}
+	done := make(chan struct{})
+	started := time.Now()
+	go func() {
+		t := time.NewTicker(f.slowAfter)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				slog.Warn("port feed: a publish is still running; the other servers' publishes wait for it",
+					"server", name, "id", id, "running_for", time.Since(started).Round(time.Second))
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
+}
+
 func (f *Feed) once(id string, j job) (Result, error) {
 	root, err := f.Root(id)
 	if err != nil {
@@ -263,7 +310,7 @@ func (f *Feed) once(id string, j job) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("open the port feed bucket %s: %w", f.bucket, err)
 	}
-	return f.publish(f.ctx, Config{LocalRoot: j.dir, Store: store, Root: root, Now: f.now})
+	return f.publish(f.ctx, Config{LocalRoot: j.dir, Store: store, Root: root, Now: f.now, MinAge: f.minAge, StallTimeout: f.stall})
 }
 
 func roundArgs(res Result) []any {
