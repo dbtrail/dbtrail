@@ -15,7 +15,8 @@
 //     newest COMPLETE one, by the readers' own rule: _INCOMPLETE without
 //     _SUCCESS is not complete, anything else is (baseline.SnapshotComplete).
 //     If the mirror already holds that one, or a newer one, the round brings
-//     nothing;
+//     nothing. With Config.KeepTarget, a download an earlier round left
+//     unfinished is picked first while the source still lists it complete;
 //   - reads the snapshot's _MANIFEST, which records a CRC-32C for each table
 //     file and each delta file;
 //   - builds the snapshot in a directory whose name does not parse as a
@@ -143,6 +144,14 @@ type Config struct {
 	// StallTimeout is how long the source may stay silent. Zero is
 	// DefaultStallTimeout.
 	StallTimeout time.Duration
+	// KeepTarget: a round that finds the download an earlier round left
+	// unfinished goes on with that snapshot, when the source still lists it
+	// complete and it is newer than what the mirror holds, instead of
+	// starting over on the source's newest. Off, a cut round throws its
+	// download away as soon as a newer snapshot is published, so a mirror
+	// starting from nothing whose rounds keep being cut never holds one. The
+	// round after brings the newest, linking what did not change.
+	KeepTarget bool
 	// OnDownload, when set, is called once the round knows it is bringing a
 	// snapshot and that it fits, before the first file: a download can take
 	// long, and the round reports nothing else until it ends.
@@ -580,6 +589,16 @@ func (m *mirror) pick(ctx context.Context, held []snapshot) (target string, objs
 		snaps = append(snaps, snapshot{d, at})
 	}
 	sort.Slice(snaps, func(i, j int) bool { return snaps[i].at.After(snaps[j].at) })
+	if m.cfg.KeepTarget {
+		// The unfinished download first, if it is still one to bring: what
+		// it holds is kept (actResumed) instead of swept.
+		if left, err := m.unfinished(); err != nil {
+			return "", nil, err
+		} else if i := slices.IndexFunc(snaps, func(s snapshot) bool { return s.name == left }); i > 0 &&
+			(have == nil || snaps[i].at.After(have.at)) {
+			snaps = append([]snapshot{snaps[i]}, slices.Delete(slices.Clone(snaps), i, i+1)...)
+		}
+	}
 	for _, s := range snaps {
 		if have != nil && !s.at.After(have.at) {
 			// The mirror has this one or a newer one, so there is nothing
@@ -620,6 +639,27 @@ func (m *mirror) pick(ctx context.Context, held []snapshot) (target string, objs
 		return s.name, rel, nil
 	}
 	return "", nil, nil
+}
+
+// unfinished names the snapshot an earlier round was downloading and did not
+// finish, the newest when there are several, "" when there is none.
+func (m *mirror) unfinished() (string, error) {
+	entries, err := m.entries()
+	if err != nil {
+		return "", err
+	}
+	var name string
+	var at time.Time
+	for _, e := range entries {
+		n, ok := strings.CutSuffix(strings.TrimPrefix(e.Name(), "."), downloadingSuffix)
+		if !e.IsDir() || !ok || !strings.HasPrefix(e.Name(), ".") || !plainName(n) {
+			continue
+		}
+		if t, ok := snapshotdir.ParseTime(n); ok && (name == "" || t.After(at)) {
+			name, at = n, t
+		}
+	}
+	return name, nil
 }
 
 // plainName reports whether a snapshot directory's name is made only of what

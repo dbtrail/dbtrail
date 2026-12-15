@@ -1253,6 +1253,11 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	if strings.HasPrefix(b.sqlCopySource(), "s3://") {
 		return sqlOutcome{}, &sqlRefusal{http.StatusConflict, s.sqlNotLocalMessage(b)}
 	}
+	// A router that reads from the port feed (#3585) with no copy of this
+	// server yet: refused here, so it never falls back to another folder.
+	if b.sqlFeedCopyMissing() {
+		return sqlOutcome{}, &sqlRefusal{http.StatusConflict, sqlPortFeedNotHereMessage}
+	}
 	// The slot first (#2026): a statement that will be refused as busy must
 	// not pay for the view build below, which reads the index and walks the
 	// copy. An unused slot is given back on every early return, and said so
@@ -2998,6 +3003,14 @@ func (s *Server) sqlNotLocalMessage(b *bundle) string {
 	}
 	return sqlCopyNotLocalMessage
 }
+
+// sqlPortFeedNotHereMessage refuses a statement on a router that reads its
+// copies from the port feed (#3585) and holds none of this server yet: its
+// first download is running, failed, or nothing is published for it. Said
+// to clients of either port, so it names neither, and short: a client cuts a
+// message at 512 bytes.
+const sqlPortFeedNotHereMessage = "this server's copy is not on this machine yet: this router brings each new snapshot of it from S3 by itself. " +
+	"Its log says how that stands, under \"port feed mirror\""
 
 // sqlCopyNotLocalMessage is the 409 for a copy the worker cannot reach.
 const sqlCopyNotLocalMessage = "the copy for this server is only on S3; SQL in the browser needs a local copy"

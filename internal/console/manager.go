@@ -74,6 +74,13 @@ type bundle struct {
 	// (Registry.CopyMirrorOff): it has no folder because someone said so,
 	// which the page and the refusal say instead of "not ready yet".
 	sqlMirrorOff bool
+	// sqlFeedOnly: SQL on the copy reads this server from sqlMirrorDir, the
+	// router's copy from the port feed (Config.PortFeedMirrorRoot), and never
+	// from baselineSrc, whether the mirror holds a snapshot yet or not. The
+	// router that sets it may run where baselineSrc is not (#3585): reading
+	// it when the mirror is empty would serve a copy this router was told
+	// not to use, and stop working, unseen, where that folder is not there.
+	sqlFeedOnly bool
 	// baselineConfigured gates the reconstruct surface per server: a baseline
 	// is present AND archives are enabled AND no RBAC profile is active. See
 	// the rationale on newBundleDerived.
@@ -123,6 +130,10 @@ type connManager struct {
 	// first server is added. Written once before serving (console.New);
 	// read under mu.
 	hideBoot bool
+
+	// portFeedMirrorRoot is Config.PortFeedMirrorRoot. Written once before
+	// serving (console.New), like hideBoot; read-only afterwards.
+	portFeedMirrorRoot string
 
 	mu      sync.Mutex
 	bundles map[string]*bundle
@@ -393,16 +404,28 @@ func (b *bundle) sqlCopySource() string {
 	if b == nil {
 		return ""
 	}
-	if b.usesSQLMirror() {
+	if b.sqlFeedOnly || b.usesSQLMirror() {
 		return b.sqlMirrorDir
 	}
 	return b.baselineSrc
 }
 
-// usesSQLMirror reports whether sqlCopySource answers with the mirror.
+// usesSQLMirror reports whether sqlCopySource answers with the mirror. A
+// server read from the port feed only (sqlFeedOnly) always is, with or
+// without a snapshot in it.
 func (b *bundle) usesSQLMirror() bool {
+	if b != nil && b.sqlFeedOnly {
+		return true
+	}
 	return b != nil && b.sqlMirrorDir != "" && strings.HasPrefix(b.baselineSrc, "s3://") &&
 		reconstruct.HasLocalSnapshot(b.sqlMirrorDir)
+}
+
+// sqlFeedCopyMissing reports whether b is read from the port feed only and
+// its copy there holds no complete snapshot yet (or the server's id cannot
+// name a folder of it).
+func (b *bundle) sqlFeedCopyMissing() bool {
+	return b != nil && b.sqlFeedOnly && (b.sqlMirrorDir == "" || !reconstruct.HasLocalSnapshot(b.sqlMirrorDir))
 }
 
 // findBaseline locates a baseline for schema.table at-or-before at via
@@ -542,6 +565,9 @@ func (cm *connManager) evict(id string) {
 func (cm *connManager) newBundle(db *sql.DB, dbName string, entry ServerEntry) *bundle {
 	b := newBundleDerived(db, dbName, entry, cm.profileActive)
 	b.sqlMirrorDir, b.sqlMirrorOff = cm.reg.CopyMirrorDir(entry), cm.reg.CopyMirrorOff(entry)
+	if cm.portFeedMirrorRoot != "" {
+		b.sqlMirrorDir, b.sqlMirrorOff, b.sqlFeedOnly = PortFeedMirrorDir(cm.portFeedMirrorRoot, entry.ID), false, true
+	}
 	return b
 }
 

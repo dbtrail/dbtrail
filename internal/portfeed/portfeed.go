@@ -455,6 +455,27 @@ func (p *publisher) readPointer(ctx context.Context) (string, error) {
 	return name, nil
 }
 
+// ReadNewest is the snapshot a root's _NEWEST names, for a reader that polls
+// that one small object instead of listing the root (the routers' mirror,
+// #3585). found is false when there is no _NEWEST: nothing published there
+// yet, or another prefix. A _NEWEST that names no snapshot is found with
+// name "": the reader should list the root, as copymirror does.
+func ReadNewest(ctx context.Context, store Store, root string) (name string, found bool, err error) {
+	key := root + "/" + baseline.NewestPointerName
+	body, found, err := store.GetSmall(ctx, key, pointerMax)
+	if err != nil {
+		return "", false, fmt.Errorf("read %s: %w", key, err)
+	}
+	if !found {
+		return "", false, nil
+	}
+	name = strings.TrimSpace(string(body))
+	if _, ok := snapshotdir.ParseTime(name); !ok || !plainName(name) {
+		return "", true, nil
+	}
+	return name, true, nil
+}
+
 // afterPin, when set, runs between the pin and the second look (tests).
 var afterPin func(dir string)
 
