@@ -2240,6 +2240,52 @@ read before; the daemon log names each server and what was moved. The change his
 a server whose change log is only in S3, statements over the tables work and
 `events` is not offered.
 
+#### Publishing snapshots for the port's replicas
+
+Off unless `--port-feed-s3` (or `BINTRAIL_PORT_FEED_S3`) names an S3 prefix.
+With it, `watch` publishes a server's newest snapshot to that prefix after
+each snapshot update and each full read it makes: the updates of a server's
+schedule, those of `--baseline-refresh-interval`, and a full read. A server
+this daemon makes no snapshots for is not published; without a refresh
+interval, the daemon says so when it starts. Routers on other machines can
+then keep a copy of their own with the same mirror described above. It is separate from backups:
+the backup upload keeps its own destination and schedule.
+
+- **Where.** `<prefix>/<server id>/<snapshot>/`, with `<prefix>/<server id>/_NEWEST`
+  naming the newest one. The prefix must be used for nothing else: `watch`
+  refuses one that overlaps a backup destination, and one whose folder holds
+  snapshots it did not publish.
+- **What it sends.** A table file whose checksum is the same as in the
+  snapshot published before is copied from that snapshot by S3 itself, so its
+  bytes do not leave the machine. Only the files that changed are uploaded. A copy is
+  still one request, billed like an upload; the daemon log line
+  `port feed: snapshot published` gives the counts of each kind.
+- **In what order.** The snapshot is marked incomplete first, its files go
+  next, then its checksums and its completion mark, and `_NEWEST` last. A
+  reader never takes a snapshot that is half sent, and a publish cut short
+  (network, permissions, a restart) leaves the previous one in place.
+- **What it keeps.** The two newest complete snapshots of each server, and
+  every complete snapshot younger than `--port-feed-keep-for`
+  (`BINTRAIL_PORT_FEED_KEEP_FOR`, 30 minutes by default, counted from when
+  the snapshot became complete in the bucket), so that a replica
+  copying a large snapshot from nothing can finish before it is removed.
+  Each kept snapshot is a full copy in the bucket: with updates every 5
+  minutes, the default keeps about 7 per server (an estimate). Raise it for
+  very large copies or slow networks. `0` keeps only the newest two. An older one, or what a cut publish left, is hidden first (its
+  completion mark is removed) and then deleted.
+- **When it fails.** The capture and the updates go on. Each request to the
+  bucket has a time limit (2 minutes, plus a second per MiB for a file
+  upload), and a publish still running after 15 minutes is said in the log
+  every 15 minutes, since the other servers' publishes wait for it. The daemon log says
+  so at error level under `port feed`, once an hour while it lasts, and
+  again when it works. The next update tries again. The metrics
+  `bintrail_port_feed_last_published_timestamp_seconds` and
+  `bintrail_port_feed_rounds_total{outcome="failed"}` say the same.
+- **A removed server.** Nothing more is published for it. Its folder in the
+  prefix is not deleted.
+
+The routers do not read this prefix yet.
+
 The API behind it is `POST /api/sql` with `{"sql": "..."}` (JSON result, or CSV
 with `?format=csv`), and `GET /api/sql` for the list of tables, the copy's age
 and the limits. Both need `sql:execute`.
