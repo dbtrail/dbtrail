@@ -806,7 +806,7 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_ROUTER_PORT_FEED_DIR": {
 		Group:   "router",
-		Text:    "With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
+		Text:    "With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, plus, for the tables with changes waiting, one more copy of those changes merged (the resolved pairs, written by the router itself), and 1 GB is always left free.",
 		Default: "none: required with BINTRAIL_ROUTER_PORT_FEED_S3",
 		Example: "/var/lib/dbtrail-router/copies",
 		ReadBy:  "router",

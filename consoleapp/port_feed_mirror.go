@@ -116,12 +116,12 @@ func feedMirrorFrom(s3Name, s3, dirName, dir, stateDir string) (feedMirrorSettin
 // whose variables are envS3 and envDir: the router's own, never the capture
 // service's BINTRAIL_PORT_FEED_S3, so one environment file serving both does
 // not switch a router over by itself.
-func addFeedMirrorFlags(cmd *cobra.Command, envS3, envDir string) {
+func addFeedMirrorFlags(cmd *cobra.Command, envS3, envDir, diskMore string) {
 	f := cmd.Flags()
 	f.String("port-feed-s3", "", "The s3:// prefix the capture service publishes each server's newest snapshot to (its own --port-feed-s3): set with --port-feed-dir, this router keeps its own copy of each of its servers from there, on its own disk, "+
 		"checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy here yet has its statements answered by its source where the port forwards them, and /readyz says not ready while a server with a snapshot published has none. "+
 		"The servers file, the port's settings and its certificate are still read from the state folder. Empty: the copies are read from the state folder, as before. Env "+envS3+".")
-	f.String("port-feed-dir", "", "Folder on this machine's own disk for the copies brought from --port-feed-s3, a full path outside the state folder and not the other router's (MySQL or PostgreSQL) copies folder: up to two snapshots per server, plus one being downloaded, and 1 GB is always left free. Env "+envDir+".")
+	f.String("port-feed-dir", "", "Folder on this machine's own disk for the copies brought from --port-feed-s3, a full path outside the state folder and not the other router's (MySQL or PostgreSQL) copies folder: up to two snapshots per server, plus one being downloaded"+diskMore+", and 1 GB is always left free. Env "+envDir+".")
 }
 
 // feedMirrorFromFlags resolves the two options of addFeedMirrorFlags, a flag
@@ -222,6 +222,10 @@ type feedMirror struct {
 	wg      sync.WaitGroup
 	// passAt is when the supervisor last looked at the registry.
 	passAt time.Time
+	// resolveRetry is when a table of a copy whose merge into a resolved
+	// pair failed may be merged again (port_feed_resolve.go), by
+	// resolveRetryKey.
+	resolveRetry map[string]time.Time
 }
 
 // newFeedMirror is the loop for set over srv's servers that serves accepts,
@@ -493,6 +497,12 @@ func (f *feedMirror) step(ctx context.Context, id, dir string, mem *followMemory
 	mem.first = false
 	mem.lastRound = f.now()
 	f.round(ctx, id, dir)
+	if ctx.Err() == nil {
+		// The pairs of whatever the copy holds now (port_feed_resolve.go):
+		// a new snapshot's, the ones a failed merge still owes, and, on the
+		// first step, those of a copy left on disk by an earlier run.
+		f.resolveCopy(ctx, id, dir)
+	}
 }
 
 // readPointer reads server id's _NEWEST under its own time limit.
