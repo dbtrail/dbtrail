@@ -16,12 +16,21 @@ import {
   TableRow,
   Typography,
 } from '@mui/material';
-import { Check, getStatus, stateWords, StatusResponse } from './api';
+import {
+  Check,
+  getStatus,
+  notRecordedText,
+  otherFamilyText,
+  stateWords,
+  StatusResponse,
+  unsupportedText,
+} from './api';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
 
 interface Props {
   pluginFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  k8sCluster: string;
   namespace: string;
   instanceName: string;
 }
@@ -142,23 +151,30 @@ const DBTrailCard = ({ status }: { status: StatusResponse }) => {
       </Alert>
     );
   } else if (d.other_family) {
+    body = <Alert severity="info">{otherFamilyText(status.family)}</Alert>;
+  } else if (d.other_cluster) {
     body = (
       <Alert severity="info">
-        The DBTrail this plugin uses records {d.family === 'postgres' ? 'PostgreSQL' : 'MySQL'} databases.
-        One DBTrail installation records one family of databases.
+        Not recorded here: this database runs in another cluster than the DBTrail this plugin uses.
       </Alert>
     );
   } else if (d.error && !d.registered) {
     body = <Alert severity="warning">{d.error}</Alert>;
+  } else if (d.ambiguous) {
+    body = (
+      <Alert severity="warning">
+        More than one DBTrail server may record this database ({(d.candidates ?? []).join(', ')}), so this tab
+        does not say which one does, or show its state. Check them in DBTrail's server list.
+      </Alert>
+    );
   } else if (!d.registered || !d.server) {
     body = (
       <Alert severity="info">
-        DBTrail does not record this database yet. Add it to DBTrail with{' '}
-        <code>dbtrail server add</code> in the DBTrail pod (
+        {notRecordedText(d.address)} (
         <a href={DOCS_URL} target="_blank" rel="noreferrer">
           docs
         </a>
-        ).
+        )
       </Alert>
     );
   } else {
@@ -176,15 +192,15 @@ const DBTrailCard = ({ status }: { status: StatusResponse }) => {
             Since {new Date(d.server.since).toLocaleString()}
           </Typography>
         ) : null}
+        {d.error ? (
+          <Alert severity="warning" sx={{ mt: 1 }}>
+            Its capture state could not be read: {d.error}
+          </Alert>
+        ) : null}
         {d.server.last_error ? (
           <Alert severity="error" sx={{ mt: 1 }}>
             {d.server.last_error}
           </Alert>
-        ) : null}
-        {d.others ? (
-          <Typography variant="body2" color="text.secondary">
-            {d.others} more DBTrail server(s) record the same address.
-          </Typography>
         ) : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
       </>
@@ -202,10 +218,10 @@ const DBTrailCard = ({ status }: { status: StatusResponse }) => {
   );
 };
 
-export const DBTrailTab = ({ pluginFetch, namespace, instanceName }: Props) => {
+export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props) => {
   const query = useQuery({
-    queryKey: ['dbtrail-status', namespace, instanceName],
-    queryFn: () => getStatus(pluginFetch, namespace, instanceName),
+    queryKey: ['dbtrail-status', k8sCluster, namespace, instanceName],
+    queryFn: () => getStatus(pluginFetch, k8sCluster, namespace, instanceName),
     refetchInterval: 30_000,
   });
 
@@ -227,7 +243,7 @@ export const DBTrailTab = ({ pluginFetch, namespace, instanceName }: Props) => {
   if (!status.supported) {
     return (
       <Alert severity="info" sx={{ m: 2 }}>
-        DBTrail records MySQL and PostgreSQL databases. This one runs on {status.provider || 'an unknown provider'}.
+        {unsupportedText(status.provider)}
       </Alert>
     );
   }

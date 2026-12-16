@@ -9,7 +9,6 @@ func TestNormHost(t *testing.T) {
 	same := [][2]string{
 		{"db-haproxy.ns.svc.cluster.local", "db-haproxy.ns"},
 		{"DB-HAProxy.NS.svc.cluster.local.", "db-haproxy.ns.svc"},
-		{"db-haproxy", "db-haproxy.ns"},
 		{" db-primary.ns.svc ", "db-primary.ns"},
 	}
 	for _, p := range same {
@@ -17,9 +16,16 @@ func TestNormHost(t *testing.T) {
 			t.Errorf("%q -> %q, %q -> %q: want equal", p[0], a, p[1], b)
 		}
 	}
+	// A name with no namespace is completed with the namespace it is
+	// resolved in, which the caller passes.
+	if got := normHost("db-haproxy", "dbtrail"); got != "db-haproxy.dbtrail" {
+		t.Errorf("unqualified: %q", got)
+	}
+	if normHost("db-haproxy", "dbtrail") == normHost("db-haproxy.ns.svc", "ns") {
+		t.Error("a name resolved in DBTrail's namespace compared equal to the instance's Service")
+	}
 	differ := [][2]string{
 		{"db-haproxy.ns", "db-haproxy.other"},
-		{"db-haproxy", "db-haproxy.other"},
 		{"db-haproxy.ns", "db-haproxy-replicas.ns"},
 		{"10.0.0.1", "10.0.0.2"},
 	}
@@ -36,6 +42,14 @@ func TestNormHost(t *testing.T) {
 	}
 }
 
+func names(s []dbtrailServer) string {
+	var out []string
+	for _, x := range s {
+		out = append(out, x.Name)
+	}
+	return strings.Join(out, ",")
+}
+
 func TestMatchServers(t *testing.T) {
 	servers := []dbtrailServer{
 		{ID: "1", Name: "shop", HasSource: true, SourceHost: "db-haproxy.ns.svc.cluster.local"},
@@ -43,27 +57,54 @@ func TestMatchServers(t *testing.T) {
 		{ID: "3", Name: "index-only", HasSource: false, SourceHost: "db-haproxy.ns"},
 		{ID: "4", Name: "other-ns", HasSource: true, SourceHost: "db-haproxy.ns2"},
 		{ID: "5", Name: "shop-again", HasSource: true, SourceHost: "DB-HAPROXY.ns", SourcePort: "3306"},
+		{ID: "6", Name: "bare", HasSource: true, SourceHost: "db-haproxy"},
 	}
-	got := matchServers(servers, "db-haproxy.ns.svc", "", familyMySQL, "ns")
-	var names []string
-	for _, s := range got {
-		names = append(names, s.Name)
+	target := matchTarget{host: "db-haproxy.ns.svc", family: familyMySQL, instanceNS: "ns", dbtrailNS: "dbtrail"}
+	got, unsure := matchServers(servers, target)
+	if names(got) != "shop,shop-again" || unsure {
+		t.Errorf("matched %s, unsure %v", names(got), unsure)
 	}
-	if strings.Join(names, ",") != "shop,shop-again" {
-		t.Errorf("matched %v", names)
+
+	// DBTrail in the instance's namespace: the bare name is the same Service.
+	target.dbtrailNS = "ns"
+	if got, unsure := matchServers(servers, target); names(got) != "shop,shop-again,bare" || unsure {
+		t.Errorf("DBTrail in ns: %s %v", names(got), unsure)
 	}
-	if got := matchServers(servers, "db-haproxy.ns.svc", "3307", familyMySQL, "ns"); len(got) != 1 || got[0].ID != "2" {
-		t.Errorf("port 3307: %+v", got)
+
+	// DBTrail's namespace unknown: the bare name is a guess.
+	target.dbtrailNS = ""
+	if got, unsure := matchServers(servers, target); names(got) != "shop,shop-again,bare" || !unsure {
+		t.Errorf("DBTrail's namespace unknown: %s %v", names(got), unsure)
 	}
-	if got := matchServers(servers, "", "", familyMySQL, "ns"); got != nil {
-		t.Errorf("no host: %+v", got)
+
+	target.dbtrailNS = "dbtrail"
+	target.port = "3307"
+	if got, _ := matchServers(servers, target); names(got) != "other-port" {
+		t.Errorf("port 3307: %s", names(got))
 	}
-	pg := []dbtrailServer{{ID: "p", Name: "pg", HasSource: true, SourceHost: "pg-primary.ns.svc"}}
-	if got := matchServers(pg, "pg-primary.ns.svc.cluster.local", "5432", familyPostgres, "ns"); len(got) != 1 {
-		t.Errorf("postgres default port: %+v", got)
+	if got, _ := matchServers(servers, matchTarget{family: familyMySQL, instanceNS: "ns"}); got != nil {
+		t.Errorf("no host: %s", names(got))
 	}
-	if got := matchServers(pg, "pg-primary.ns.svc.cluster.local", "6432", familyPostgres, "ns"); len(got) != 0 {
-		t.Errorf("postgres other port: %+v", got)
+
+	pg := []dbtrailServer{
+		{ID: "p", Name: "pg", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "shop"},
+		{ID: "q", Name: "pg-billing", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "billing"},
+	}
+	pt := matchTarget{host: "pg-primary.ns.svc.cluster.local", port: "5432", family: familyPostgres, instanceNS: "ns", dbtrailNS: "dbtrail"}
+	if got, _ := matchServers(pg, pt); names(got) != "pg,pg-billing" {
+		t.Errorf("postgres, no database: %s", names(got))
+	}
+	pt.database = "shop"
+	if got, _ := matchServers(pg, pt); names(got) != "pg" {
+		t.Errorf("postgres, database shop: %s", names(got))
+	}
+	pt.database = "nowhere"
+	if got, _ := matchServers(pg, pt); names(got) != "pg,pg-billing" {
+		t.Errorf("postgres, a database none captures: %s", names(got))
+	}
+	pt.port = "6432"
+	if got, _ := matchServers(pg, pt); len(got) != 0 {
+		t.Errorf("postgres other port: %s", names(got))
 	}
 }
 

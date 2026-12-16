@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const defaultK8sCluster = "main"
@@ -35,18 +37,21 @@ type server struct {
 	dbtrail *dbtrailClient
 	// family is the database family the configured DBTrail serves: one
 	// installation serves one.
-	family      string
-	namespace   string
+	family    string
+	namespace string
+	// k8sCluster is the OpenEverest cluster name of the cluster DBTrail runs in.
+	k8sCluster  string
 	portHost    string
 	publication string
-	// skipCAVerify: the checks connect over TLS without verifying the
-	// server against the CA the database publishes (DBTRAIL_DB_TLS=encrypt),
-	// for a provider whose published CA does not verify its own server.
+	// skipCAVerify: the checks require TLS and do not verify the server
+	// (DBTRAIL_DB_TLS=encrypt), for a database that publishes no CA, or one
+	// whose published CA does not verify its own server. Off, they verify
+	// against the published CA, and without one they do not connect.
 	skipCAVerify bool
 
 	// probe functions, replaced in tests.
-	probeMySQL    func(context.Context, *connection) (map[string]string, error)
-	probePostgres func(context.Context, *connection, string) (map[string]string, bool, []string, error)
+	probeMySQL    func(ctx context.Context, conn *connection, encrypt bool) (map[string]string, error)
+	probePostgres func(ctx context.Context, conn *connection, publication string, encrypt bool) (pgProbe, error)
 }
 
 type captureView struct {
@@ -70,13 +75,21 @@ type dbtrailView struct {
 	Configured bool   `json:"configured"`
 	Family     string `json:"family,omitempty"`
 	// OtherFamily: this DBTrail serves the other family of databases.
-	OtherFamily bool        `json:"other_family,omitempty"`
-	Error       string      `json:"error,omitempty"`
-	Registered  bool        `json:"registered"`
-	Server      *serverView `json:"server,omitempty"`
-	// Others is how many more saved servers capture from the same address.
-	Others   int    `json:"others,omitempty"`
-	PortLine string `json:"port_line,omitempty"`
+	OtherFamily bool `json:"other_family,omitempty"`
+	// OtherCluster: the instance runs in another Kubernetes cluster than
+	// this DBTrail, so it is not matched to a server here.
+	OtherCluster bool   `json:"other_cluster,omitempty"`
+	Error        string `json:"error,omitempty"`
+	// Address is the host:port the instance was looked up by.
+	Address    string      `json:"address,omitempty"`
+	Registered bool        `json:"registered"`
+	Server     *serverView `json:"server,omitempty"`
+	// Ambiguous: more than one saved server may capture this instance (or
+	// one may, by a host whose namespace is unknown). Then Candidates names
+	// them, and no state or port line is shown for any.
+	Ambiguous  bool     `json:"ambiguous,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
+	PortLine   string   `json:"port_line,omitempty"`
 }
 
 type statusResponse struct {
@@ -122,6 +135,9 @@ func parseInstanceRef(r *http.Request) (instanceRef, error) {
 	return ref, nil
 }
 
+// statusDeadline bounds one status answer, under the server's WriteTimeout.
+const statusDeadline = 20 * time.Second
+
 // GET /api/status?k8sCluster=&namespace=&instance=
 //
 // What the DBTrail tab shows for one instance: whether its settings let
@@ -129,6 +145,8 @@ func parseInstanceRef(r *http.Request) (instanceRef, error) {
 // instance is read with the caller's token, so a caller sees only instances
 // OpenEverest lets them read.
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), statusDeadline)
+	defer cancel()
 	token, err := userToken(r)
 	if err != nil {
 		writeError(w, err)
@@ -139,8 +157,9 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	in, err := s.everest.getInstance(r.Context(), token, ref)
+	in, err := s.everest.getInstance(ctx, token, ref)
 	if err != nil {
+		log.Printf("instance %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
 		writeError(w, err)
 		return
 	}
@@ -154,19 +173,19 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := s.everest.getConnection(r.Context(), token, ref)
+	conn, err := s.everest.getConnection(ctx, token, ref)
 	switch {
 	case err == nil:
-		resp.Capture = s.capture(r.Context(), resp.Family, resp.Provider, conn)
+		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, conn)
 	case isStatus(err, http.StatusForbidden):
 		resp.Capture.Reason = "you may not read this database's connection details, so its settings were not checked"
 	case isStatus(err, http.StatusNotFound):
 		resp.Capture.Reason = "the database publishes no connection details yet"
 	default:
-		log.Printf("connection details of %s/%s: %v", ref.namespace, ref.name, err)
+		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
 		resp.Capture.Reason = "the connection details could not be read: " + err.Error()
 	}
-	resp.DBTrail = s.dbtrailState(r.Context(), resp.Family, ref.namespace, conn)
+	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -181,13 +200,21 @@ func certFailure(err error) bool {
 	return strings.Contains(m, "x509:") || strings.Contains(m, "certificate") || strings.Contains(m, "verification error")
 }
 
-// probeFailure is why the settings could not be read, for the tab.
-func probeFailure(err error, withCA bool) string {
-	if withCA && certFailure(err) {
-		return "the CA certificate this database publishes does not verify the certificate its server presents (" +
-			err.Error() + "). Set databaseTLS: encrypt in the plugin's values to read its settings over TLS without verifying the server."
+// probeFailure is why the settings could not be read, for the tab. The
+// database's password never appears in it, whatever a driver put in err.
+func probeFailure(err error, verifying bool, password string) string {
+	msg := err.Error()
+	if password != "" {
+		msg = strings.ReplaceAll(msg, password, "[password]")
 	}
-	return "its settings could not be read: " + err.Error()
+	switch {
+	case errors.Is(err, errBadCA), errors.Is(err, errNoCA):
+		return msg
+	case verifying && certFailure(err):
+		return "the CA certificate this database publishes does not verify the certificate its server presents (" +
+			msg + "). Set databaseTLS: encrypt in the plugin's values to read its settings over TLS without verifying the server."
+	}
+	return "its settings could not be read: " + msg
 }
 
 func isStatus(err error, status int) bool {
@@ -196,32 +223,36 @@ func isStatus(err error, status int) bool {
 }
 
 // capture runs the read-only checks of the instance's settings.
-func (s *server) capture(ctx context.Context, family, provider string, conn *connection) captureView {
+func (s *server) capture(ctx context.Context, ref instanceRef, family, provider string, conn *connection) captureView {
 	v := captureView{Checks: []check{}}
 	if conn.Host == "" {
 		v.Reason = "the database publishes no host to connect to"
 		return v
 	}
-	probe := *conn
-	if s.skipCAVerify {
-		probe.CA = ""
+	encrypt := s.skipCAVerify
+	if !encrypt && conn.CA == "" {
+		// Never in plain text, and nothing to verify against: no connection.
+		v.Reason = errNoCA.Error()
+		return v
 	}
+	var err error
 	switch family {
 	case familyMySQL:
-		vars, err := s.probeMySQL(ctx, &probe)
-		if err != nil {
-			v.Reason = probeFailure(err, probe.CA != "")
-			return v
+		var vars map[string]string
+		if vars, err = s.probeMySQL(ctx, conn, encrypt); err == nil {
+			v.Checks = evalMySQL(vars, provider)
 		}
-		v.Checks = evalMySQL(vars, provider)
 	case familyPostgres:
-		v.Database = pgDatabase(&probe)
-		vars, exists, notFull, err := s.probePostgres(ctx, &probe, s.publication)
-		if err != nil {
-			v.Reason = probeFailure(err, probe.CA != "")
-			return v
+		v.Database = pgDatabase(conn)
+		var p pgProbe
+		if p, err = s.probePostgres(ctx, conn, s.publication, encrypt); err == nil {
+			v.Checks = evalPostgres(p, s.publication)
 		}
-		v.Checks = evalPostgres(vars, s.publication, exists, notFull)
+	}
+	if err != nil {
+		v.Reason = probeFailure(err, !encrypt, conn.Password)
+		log.Printf("settings of %s/%s/%s: %s", ref.k8sCluster, ref.namespace, ref.name, v.Reason)
+		return v
 	}
 	v.Checked = true
 	v.Ready = ready(v.Checks)
@@ -231,7 +262,7 @@ func (s *server) capture(ctx context.Context, family, provider string, conn *con
 // dbtrailState says whether the configured DBTrail captures the instance.
 // conn is nil when its connection details could not be read: then the
 // instance cannot be matched to a saved server.
-func (s *server) dbtrailState(ctx context.Context, family, ns string, conn *connection) dbtrailView {
+func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family string, conn *connection) dbtrailView {
 	v := dbtrailView{Configured: s.dbtrail != nil, Family: s.family}
 	if s.dbtrail == nil {
 		return v
@@ -240,33 +271,54 @@ func (s *server) dbtrailState(ctx context.Context, family, ns string, conn *conn
 		v.OtherFamily = true
 		return v
 	}
+	if ref.k8sCluster != s.k8sCluster {
+		// DBTrail resolves Service names in its own cluster only.
+		v.OtherCluster = true
+		return v
+	}
 	if conn == nil || conn.Host == "" {
 		v.Error = "without the database's address, it cannot be matched to a DBTrail server"
 		return v
 	}
+	port := conn.Port
+	if port == "" {
+		port = defaultPort(family)
+	}
+	v.Address = net.JoinHostPort(conn.Host, port)
 	servers, err := s.dbtrail.servers(ctx)
 	if err != nil {
 		log.Printf("dbtrail servers: %v", err)
 		v.Error = err.Error()
 		return v
 	}
-	found := matchServers(servers, conn.Host, conn.Port, family, ns)
+	found, unsure := matchServers(servers, matchTarget{
+		host: conn.Host, port: conn.Port, family: family,
+		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: conn.Database,
+	})
 	if len(found) == 0 {
 		return v
 	}
-	first := found[0]
 	v.Registered = true
-	v.Others = len(found) - 1
-	v.Server = &serverView{ID: first.ID, Name: first.Name}
-	st, err := s.dbtrail.monitor(ctx, first.ID)
+	if len(found) > 1 || unsure {
+		// Which one captures this instance is not known: name them, and
+		// show no one's state or port line as if it were this instance's.
+		v.Ambiguous = true
+		for _, f := range found {
+			v.Candidates = append(v.Candidates, f.Name)
+		}
+		return v
+	}
+	only := found[0]
+	v.Server = &serverView{ID: only.ID, Name: only.Name}
+	st, err := s.dbtrail.monitor(ctx, only.ID)
 	if err != nil {
-		log.Printf("dbtrail monitor %s: %v", first.ID, err)
+		log.Printf("dbtrail monitor %s: %v", only.ID, err)
 		v.Server.State = "unknown"
 		v.Error = err.Error()
 	} else {
 		v.Server.State, v.Server.LastError, v.Server.Since = st.State, st.LastError, st.Since
 	}
-	v.PortLine = portLine(family, s.namespace, s.portHost, first.Name)
+	v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
 	return v
 }
 

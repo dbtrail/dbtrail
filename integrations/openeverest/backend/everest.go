@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -89,6 +90,8 @@ func (c *everestClient) get(ctx context.Context, token, apiURL string, out any) 
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// The token travels in a header, never in the URL this error names.
+		log.Printf("everest API: %v", err)
 		return &statusError{status: http.StatusBadGateway, message: "the OpenEverest API does not answer"}
 	}
 	defer resp.Body.Close()

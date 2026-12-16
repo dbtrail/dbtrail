@@ -1,13 +1,11 @@
 # DBTrail tab for OpenEverest 2 (prototype)
 
 A generic plugin for [OpenEverest](https://openeverest.io) 2 that adds a
-**DBTrail** tab to the page of a MySQL or PostgreSQL database OpenEverest runs.
-For that database it shows:
+**DBTrail** tab to the page of a database OpenEverest runs. For that database
+it shows:
 
 - whether its settings let DBTrail record it, and what to change when they do
-  not (`binlog_format`, `binlog_row_image`, GTIDs and binary log retention on
-  MySQL; `wal_level`, replication slots, `max_slot_wal_keep_size`, the
-  publication and `REPLICA IDENTITY` on PostgreSQL);
+  not;
 - whether a DBTrail installed with its Helm chart records it, and the state of
   that capture;
 - the command that reaches DBTrail's port for it, from a pod of the cluster.
@@ -22,7 +20,7 @@ still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/34
 ```
 OpenEverest UI (DBTrail tab) -> everest-server (plugin proxy, user's token) -> plugin backend
 plugin backend -> Everest API, as the user: the Instance, and its connection details
-plugin backend -> the database: SHOW GLOBAL VARIABLES / pg_settings, pg_publication (read only)
+plugin backend -> the database: its settings (read only)
 plugin backend -> DBTrail's web interface: GET /api/servers, GET /api/servers/{id}/monitor
 ```
 
@@ -31,28 +29,51 @@ plugin backend -> DBTrail's web interface: GET /api/servers, GET /api/servers/{i
   and the settings only for databases whose connection details they may read
   (`read-connection`).
 - The database is matched to a DBTrail server by the address capture reads
-  from (`<name>-haproxy.<namespace>.svc`, `<name>-primary.<namespace>.svc`,
-  ...) and its port.
+  from and its port.
 - Passwords never reach the browser.
+- One DBTrail installation records one kind of database. On a database of
+  another kind, the tab says which chart records it.
 
 ## Install
 
 You need OpenEverest 2.0.0-alpha.1 and, for the DBTrail half, DBTrail installed
-with `deploy/helm/dbtrail` (MySQL) or `deploy/helm/dbtrail-postgres`
-(PostgreSQL) of this repository.
-
-The plugin logs in to DBTrail's web interface as `admin`. Copy that password
-into the plugin's namespace:
+with its Helm chart from this repository. The plugin logs in to DBTrail's web
+interface as `admin`. Copy that password into the plugin's namespace:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.web-password}' | base64 -d \
   | kubectl -n everest-system create secret generic dbtrail-web --from-file=web-password=/dev/stdin
 ```
 
-Build the image (from this directory) and install the chart:
+Build the image (from this directory):
 
 ```bash
 docker build -t <registry>/openeverest-plugin:0.1.0 .
+```
+
+### PostgreSQL
+
+DBTrail installed with `deploy/helm/dbtrail-postgres`. The tab checks
+`wal_level`, `max_replication_slots`, `max_wal_senders`,
+`max_slot_wal_keep_size`, the publication (`dbtrail.publication`, default
+`bintrail_pub`) and the `REPLICA IDENTITY` of its tables, in the database the
+instance publishes (else `postgres`).
+
+```bash
+helm install plugin-dbtrail chart/plugin-dbtrail -n everest-system \
+  --set image.repository=<registry>/openeverest-plugin \
+  --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
+  --set dbtrail.family=postgres \
+  --set dbtrail.portHost=dbtrail-postgres.dbtrail.svc.cluster.local
+```
+
+### MySQL
+
+DBTrail installed with `deploy/helm/dbtrail`. The tab checks `log_bin`,
+`binlog_format`, `binlog_row_image`, GTIDs (required on XtraDB Cluster) and
+`binlog_expire_logs_seconds`.
+
+```bash
 helm install plugin-dbtrail chart/plugin-dbtrail -n everest-system \
   --set image.repository=<registry>/openeverest-plugin \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
@@ -60,10 +81,24 @@ helm install plugin-dbtrail chart/plugin-dbtrail -n everest-system \
   --set dbtrail.portHost=dbtrail-mysql.dbtrail.svc.cluster.local
 ```
 
-For PostgreSQL: `dbtrail.family=postgres` and
-`dbtrail.portHost=dbtrail-postgres.dbtrail.svc.cluster.local`. One DBTrail
-installation records one family of databases; the tab says so on a database
-of the other family.
+On 2.0.0-alpha.1 with `provider-percona-xtradb-cluster` 0.5.1, the CA the
+instance publishes (from `<name>-ssl`) does not verify the certificate its
+server presents (signed by the CA of `<name>-ssl-internal`), and the tab says
+so. With `databaseTLS: encrypt` the checks use TLS without verifying the
+server.
+
+## Matching a database to a DBTrail server
+
+- A saved server matches when it captures from the same Service and port. A
+  host saved without a namespace is DBTrail's namespace (`dbtrail.namespace`);
+  if that is unknown, the match is reported as unsure.
+- When more than one server may capture the database, the tab names them and
+  shows no state or port line. On PostgreSQL the database narrows them first.
+- An instance of another OpenEverest cluster than DBTrail's
+  (`dbtrail.k8sCluster`, default `main`) is not matched.
+- A database recorded under another host name (an IP address, another cluster
+  domain, a single node) is not found; the tab says to check DBTrail's server
+  list before adding it.
 
 ## Limits of the prototype
 
@@ -72,17 +107,18 @@ of the other family.
   than a prototype.
 - It does not register a database in DBTrail, create DBTrail's users, or change
   a database's settings. Those are open questions in #3465.
-- Without a CA in the connection details, the checks connect to the database
-  with TLS when it offers it, without verifying the server.
-- With a CA, the server is verified against it. On 2.0.0-alpha.1 with
-  `provider-percona-xtradb-cluster` 0.5.1, the CA the instance publishes
-  (from `<name>-ssl`) does not verify the certificate its server presents
-  (signed by the CA of `<name>-ssl-internal`), and the tab says so. With
-  `databaseTLS: encrypt` the checks use TLS without verifying the server.
+- The chart adds no NetworkPolicy and no `imagePullSecrets`, and the plugin
+  reaches DBTrail's web interface over plain http inside the cluster, as the
+  DBTrail charts expose it.
+- The checks send the database's password, so they never connect in plain
+  text, and never use clear-text password authentication. With
+  `databaseTLS: verify` (the default) they verify the server against the CA
+  the database publishes, and with no CA they do not connect: the tab says to
+  set `databaseTLS: encrypt`, which requires TLS without verifying the server.
 
 ## Develop
 
 ```bash
 cd backend && go test -race ./...
-npm install && npm test && npm run build   # writes backend/dist/main.js
+npm ci && npm test && npm run build   # writes backend/dist/main.js
 ```

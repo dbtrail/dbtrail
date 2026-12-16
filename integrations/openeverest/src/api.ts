@@ -24,7 +24,9 @@ export interface StatusResponse {
     configured: boolean;
     family?: string;
     other_family?: boolean;
+    other_cluster?: boolean;
     error?: string;
+    address?: string;
     registered: boolean;
     server?: {
       id: string;
@@ -33,19 +35,30 @@ export interface StatusResponse {
       last_error?: string;
       since?: string;
     };
-    others?: number;
+    ambiguous?: boolean;
+    candidates?: string[];
     port_line?: string;
   };
 }
 
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
 
+// clusterOf is the OpenEverest cluster an instance lives in, read the way the
+// host passes the Instance to a tab: clusterName, else spec.clusterName,
+// else the default cluster.
+export const clusterOf = (cluster: unknown): string => {
+  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const c = (cluster ?? {}) as { clusterName?: unknown; spec?: { clusterName?: unknown } };
+  return text(c.clusterName) ?? text(c.spec?.clusterName) ?? 'main';
+};
+
 export const getStatus = async (
   pluginFetch: PluginFetch,
+  k8sCluster: string,
   namespace: string,
   instance: string
 ): Promise<StatusResponse> => {
-  const params = new URLSearchParams({ namespace, instance });
+  const params = new URLSearchParams({ k8sCluster, namespace, instance });
   const response = await pluginFetch(`/api/status?${params}`);
   if (!response.ok) {
     const body = await response.json().catch(() => null);
@@ -53,6 +66,34 @@ export const getStatus = async (
   }
   return response.json();
 };
+
+// otherFamilyText is what the tab says when the DBTrail the plugin uses
+// records the other kind of database. It names only this database's kind:
+// someone looking at a PostgreSQL database is not told about MySQL, and the
+// other way round.
+export const otherFamilyText = (family: StatusResponse['family']): string => {
+  const chart =
+    family === 'postgres'
+      ? "DBTrail's PostgreSQL chart (deploy/helm/dbtrail-postgres)"
+      : "DBTrail's chart (deploy/helm/dbtrail)";
+  return (
+    'This DBTrail installation records a different kind of database. To record this one, install ' +
+    `${chart} and set the plugin's dbtrail.url to it.`
+  );
+};
+
+// notRecordedText is what the tab says when no DBTrail server captures this
+// database's address. It may still be recorded under another host name, so
+// adding it is not the only way out.
+export const notRecordedText = (address: string | undefined): string =>
+  `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. ` +
+  'It may be recorded under another host name for the same database: an IP address, another cluster ' +
+  'domain, or a single node of it. Check DBTrail\'s server list (dbtrail server list in the DBTrail pod) ' +
+  'before adding it with dbtrail server add.';
+
+// unsupportedText is what the tab says on a database DBTrail does not record.
+export const unsupportedText = (provider: string): string =>
+  `DBTrail does not record this kind of database (provider ${provider || 'unknown'}).`;
 
 // stateWords says a capture state in words, and whether it is healthy.
 export const stateWords = (state: string): { text: string; good: boolean } => {

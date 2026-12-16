@@ -11,26 +11,41 @@ import (
 	"testing"
 )
 
-// fakeEverest answers the two Everest API calls for instance db in ns.
+// fakeEverest answers the two Everest API calls for instance db in ns, in
+// cluster ("main" when empty).
 type fakeEverest struct {
 	provider   string
 	connStatus int
 	conn       map[string]string
 	token      string
+	cluster    string
 }
 
 func (f *fakeEverest) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/clusters/main/namespaces/ns/instances/db", func(w http.ResponseWriter, r *http.Request) {
+	ok := func(w http.ResponseWriter, r *http.Request) bool {
+		cluster := f.cluster
+		if cluster == "" {
+			cluster = "main"
+		}
+		if r.PathValue("cluster") != cluster {
+			w.WriteHeader(http.StatusNotFound)
+			return false
+		}
 		if r.Header.Get("Authorization") != "Bearer "+f.token {
 			w.WriteHeader(http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("GET /v1/clusters/{cluster}/namespaces/ns/instances/db", func(w http.ResponseWriter, r *http.Request) {
+		if !ok(w, r) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"providerRef": map[string]any{"name": f.provider}}})
 	})
-	mux.HandleFunc("GET /v1/clusters/main/namespaces/ns/instances/db/connection", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+f.token {
-			w.WriteHeader(http.StatusUnauthorized)
+	mux.HandleFunc("GET /v1/clusters/{cluster}/namespaces/ns/instances/db/connection", func(w http.ResponseWriter, r *http.Request) {
+		if !ok(w, r) {
 			return
 		}
 		if f.connStatus != 0 {
@@ -44,10 +59,11 @@ func (f *fakeEverest) handler() http.Handler {
 
 // fakeDBTrail is DBTrail's web interface: a login, the servers and a monitor.
 type fakeDBTrail struct {
-	password string
-	servers  []dbtrailServer
-	logins   atomic.Int32
-	expire   atomic.Bool // the next servers call finds the session expired
+	password    string
+	servers     []dbtrailServer
+	logins      atomic.Int32
+	expire      atomic.Bool // the next servers call finds the session expired
+	monitorDown bool
 }
 
 func (f *fakeDBTrail) handler() http.Handler {
@@ -79,6 +95,10 @@ func (f *fakeDBTrail) handler() http.Handler {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if f.monitorDown {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"monitor": map[string]string{"state": "running", "since": "2026-12-16T10:00:00Z"}})
 	})
 	return mux
@@ -94,7 +114,7 @@ func newHarness(t *testing.T, provider string) *harness {
 	t.Helper()
 	h := &harness{
 		ev: &fakeEverest{provider: provider, token: "tok", conn: map[string]string{
-			"host": "db-haproxy.ns.svc.cluster.local", "port": "3306", "username": "root", "password": "secret-pw",
+			"host": "db-haproxy.ns.svc.cluster.local", "port": "3306", "username": "root", "password": "secret-pw", "ca.crt": "published-ca",
 		}},
 		dt: &fakeDBTrail{password: "web-pw", servers: []dbtrailServer{
 			{ID: "id1", Name: "shop", HasSource: true, SourceHost: "db-haproxy.ns.svc"},
@@ -111,11 +131,12 @@ func newHarness(t *testing.T, provider string) *harness {
 		namespace:   "dbtrail",
 		portHost:    "dbtrail-mysql",
 		publication: "bintrail_pub",
-		probeMySQL: func(context.Context, *connection) (map[string]string, error) {
+		k8sCluster:  "main",
+		probeMySQL: func(context.Context, *connection, bool) (map[string]string, error) {
 			return goodMySQL(), nil
 		},
-		probePostgres: func(context.Context, *connection, string) (map[string]string, bool, []string, error) {
-			return goodPG(), true, nil, nil
+		probePostgres: func(context.Context, *connection, string, bool) (pgProbe, error) {
+			return pgProbe{vars: goodPG(), pubExists: true, pubTables: 1}, nil
 		},
 	}
 	return h
@@ -223,7 +244,7 @@ func TestStatusNoConnectionPermission(t *testing.T) {
 
 func TestStatusProbeFails(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
-	h.srv.probeMySQL = func(context.Context, *connection) (map[string]string, error) {
+	h.srv.probeMySQL = func(context.Context, *connection, bool) (map[string]string, error) {
 		return nil, errors.New("dial tcp: i/o timeout")
 	}
 	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
@@ -275,14 +296,14 @@ func TestStatusPostgres(t *testing.T) {
 	h := newHarness(t, "provider-percona-postgresql")
 	h.srv.family = familyPostgres
 	h.srv.portHost = "dbtrail-postgres"
-	h.ev.conn = map[string]string{"host": "pg-primary.ns.svc", "port": "5432", "username": "postgres", "password": "pw", "database": "shop"}
+	h.ev.conn = map[string]string{"host": "pg-primary.ns.svc", "port": "5432", "username": "postgres", "password": "pw", "database": "shop", "ca.crt": "published-ca"}
 	h.dt.servers = []dbtrailServer{{ID: "p1", Name: "shop", HasSource: true, SourceHost: "pg-primary.ns.svc.cluster.local", SourcePort: "5432"}}
 	var gotPub string
-	h.srv.probePostgres = func(_ context.Context, _ *connection, pub string) (map[string]string, bool, []string, error) {
+	h.srv.probePostgres = func(_ context.Context, _ *connection, pub string, _ bool) (pgProbe, error) {
 		gotPub = pub
 		v := goodPG()
 		v["wal_level"] = "replica"
-		return v, true, []string{"public.orders"}, nil
+		return pgProbe{vars: v, pubExists: true, pubTables: 1, notFull: []string{"public.orders"}}, nil
 	}
 	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
 	if gotPub != "bintrail_pub" || resp.Capture.Database != "shop" || resp.Capture.Ready {
@@ -293,11 +314,140 @@ func TestStatusPostgres(t *testing.T) {
 	}
 }
 
-func TestBundleNotBuilt(t *testing.T) {
+// The bundle is served when the build put it in dist/, and 404 otherwise:
+// exactly one of the two, by what is embedded.
+func TestBundle(t *testing.T) {
+	_, err := distFS.ReadFile("dist/main.js")
+	want := http.StatusOK
+	if err != nil {
+		want = http.StatusNotFound
+	}
 	rec := httptest.NewRecorder()
 	newMux(&server{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/main.js", nil))
-	if rec.Code != http.StatusOK && rec.Code != http.StatusNotFound {
-		t.Fatalf("code %d", rec.Code)
+	if rec.Code != want {
+		t.Fatalf("code %d, want %d", rec.Code, want)
+	}
+}
+
+func TestStatusAmbiguous(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.dt.servers = []dbtrailServer{
+		{ID: "a", Name: "shop", HasSource: true, SourceHost: "db-haproxy.ns.svc"},
+		{ID: "b", Name: "shop-copy", HasSource: true, SourceHost: "db-haproxy.ns.svc.cluster.local", SourcePort: "3306"},
+	}
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	d := resp.DBTrail
+	if !d.Registered || !d.Ambiguous || d.Server != nil || d.PortLine != "" || strings.Join(d.Candidates, ",") != "shop,shop-copy" {
+		t.Fatalf("two servers: %+v", d)
+	}
+}
+
+func TestStatusPostgresNarrowsByDatabase(t *testing.T) {
+	h := newHarness(t, "provider-percona-postgresql")
+	h.srv.family = familyPostgres
+	h.ev.conn = map[string]string{"host": "pg-primary.ns.svc", "username": "postgres", "password": "pw", "database": "shop", "ca.crt": "published-ca"}
+	h.dt.servers = []dbtrailServer{
+		{ID: "o", Name: "other-db", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "billing"},
+		{ID: "s", Name: "shop", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "shop"},
+	}
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	if d := resp.DBTrail; d.Ambiguous || d.Server == nil || d.Server.Name != "shop" {
+		t.Fatalf("narrowed by database: %+v", d)
+	}
+}
+
+func TestStatusUnqualifiedSavedHost(t *testing.T) {
+	// DBTrail resolves a saved name with no namespace in its own namespace.
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.dt.servers = []dbtrailServer{{ID: "x", Name: "dbtrail-local", HasSource: true, SourceHost: "db-haproxy"}}
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	if resp.DBTrail.Registered {
+		t.Fatalf("a host in DBTrail's namespace matched the instance's: %+v", resp.DBTrail)
+	}
+	h.srv.namespace = "ns"
+	_, resp, _ = h.status(t, "namespace=ns&instance=db", "tok")
+	if d := resp.DBTrail; !d.Registered || d.Ambiguous || d.Server == nil {
+		t.Fatalf("DBTrail in the instance's namespace: %+v", d)
+	}
+	h.srv.namespace = ""
+	_, resp, _ = h.status(t, "namespace=ns&instance=db", "tok")
+	if d := resp.DBTrail; !d.Registered || !d.Ambiguous || d.Server != nil {
+		t.Fatalf("DBTrail's namespace unknown: %+v", d)
+	}
+}
+
+func TestStatusOtherCluster(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.ev.cluster = "east"
+	code, resp, body := h.status(t, "k8sCluster=east&namespace=ns&instance=db", "tok")
+	if code != http.StatusOK {
+		t.Fatalf("code %d: %s", code, body)
+	}
+	if d := resp.DBTrail; !d.OtherCluster || d.Registered || d.Server != nil || d.PortLine != "" {
+		t.Fatalf("another cluster: %+v", d)
+	}
+	if !resp.Capture.Checked {
+		t.Fatalf("the settings are still checked: %+v", resp.Capture)
+	}
+}
+
+func TestStatusConcurrentLoginOnce(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	done := make(chan int, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			code, _, _ := h.status(t, "namespace=ns&instance=db", "tok")
+			done <- code
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if code := <-done; code != http.StatusOK {
+			t.Errorf("code %d", code)
+		}
+	}
+	if n := h.dt.logins.Load(); n != 1 {
+		t.Errorf("logins = %d, want 1 for 8 callers at once", n)
+	}
+}
+
+func TestStatusMonitorFails(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.dt.monitorDown = true
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	d := resp.DBTrail
+	if !d.Registered || d.Server == nil || d.Server.State != "unknown" || d.Error == "" {
+		t.Fatalf("monitor down: %+v", d)
+	}
+}
+
+// A driver error that carries the password must not reach the answer.
+func TestStatusErrorKeepsPasswordOut(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.srv.probeMySQL = func(context.Context, *connection, bool) (map[string]string, error) {
+		return nil, errors.New("Error 1045: Access denied for user 'root' using password secret-pw")
+	}
+	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	if strings.Contains(body, "secret-pw") || !strings.Contains(resp.Capture.Reason, "[password]") {
+		t.Fatalf("answer: %s", body)
+	}
+}
+
+func TestStatusEmptyPublication(t *testing.T) {
+	h := newHarness(t, "provider-percona-postgresql")
+	h.srv.family = familyPostgres
+	h.srv.probePostgres = func(context.Context, *connection, string, bool) (pgProbe, error) {
+		return pgProbe{vars: goodPG(), pubExists: true, pubTables: 0}, nil
+	}
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	if resp.Capture.Ready || !resp.Capture.Checked {
+		t.Fatalf("empty publication: %+v", resp.Capture)
+	}
+}
+
+func TestProbeFailureBadCA(t *testing.T) {
+	got := probeFailure(errBadCA, true, "")
+	if strings.Contains(got, "databaseTLS") || !strings.Contains(got, "does not parse") {
+		t.Errorf("bad CA: %q", got)
 	}
 }
 
@@ -319,44 +469,81 @@ func TestConfig(t *testing.T) {
 	}
 	t.Setenv("DBTRAIL_PUBLICATION", "")
 	s, err := config()
-	if err != nil || s.publication != "bintrail_pub" || s.dbtrail == nil || s.dbtrail.user != "admin" {
+	if err != nil || s.publication != "bintrail_pub" || s.dbtrail == nil || s.dbtrail.user != "admin" || s.k8sCluster != "main" {
 		t.Fatalf("config: %v %+v", err, s)
+	}
+	t.Setenv("DBTRAIL_K8S_CLUSTER", "east")
+	if s, err := config(); err != nil || s.k8sCluster != "east" {
+		t.Fatalf("cluster: %v %+v", err, s)
+	}
+	for _, bad := range []string{"http://admin:pw@dbtrail.dbtrail.svc:8090", "dbtrail.dbtrail.svc:8090", "ftp://dbtrail"} {
+		t.Setenv("DBTRAIL_URL", bad)
+		if _, err := config(); err == nil {
+			t.Errorf("DBTRAIL_URL %q accepted", bad)
+		} else if strings.Contains(err.Error(), "pw@") {
+			t.Errorf("the error repeats the URL's login: %v", err)
+		}
 	}
 }
 
 func TestStatusCAThatDoesNotVerify(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
-	h.ev.conn["ca.crt"] = "-----BEGIN CERTIFICATE-----"
-	var gotCA string
-	h.srv.probeMySQL = func(_ context.Context, c *connection) (map[string]string, error) {
-		gotCA = c.CA
-		if c.CA != "" {
+	var gotEncrypt bool
+	h.srv.probeMySQL = func(_ context.Context, _ *connection, encrypt bool) (map[string]string, error) {
+		gotEncrypt = encrypt
+		if !encrypt {
 			return nil, errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority (possibly because of \"crypto/rsa: verification error\")")
 		}
 		return goodMySQL(), nil
 	}
 	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
-	if gotCA == "" || resp.Capture.Checked || !strings.Contains(resp.Capture.Reason, "does not verify") || !strings.Contains(resp.Capture.Reason, "databaseTLS: encrypt") {
-		t.Fatalf("verify: CA %q, capture %+v", gotCA, resp.Capture)
+	if gotEncrypt || resp.Capture.Checked || !strings.Contains(resp.Capture.Reason, "does not verify") || !strings.Contains(resp.Capture.Reason, "databaseTLS: encrypt") {
+		t.Fatalf("verify: encrypt %v, capture %+v", gotEncrypt, resp.Capture)
 	}
 
 	h.srv.skipCAVerify = true
 	_, resp, _ = h.status(t, "namespace=ns&instance=db", "tok")
-	if gotCA != "" || !resp.Capture.Checked || !resp.Capture.Ready {
-		t.Fatalf("encrypt: CA %q, capture %+v", gotCA, resp.Capture)
+	if !gotEncrypt || !resp.Capture.Checked || !resp.Capture.Ready {
+		t.Fatalf("encrypt: encrypt %v, capture %+v", gotEncrypt, resp.Capture)
+	}
+}
+
+// With no CA published and no encrypt, the checks do not connect at all.
+func TestStatusNoCADoesNotConnect(t *testing.T) {
+	for _, family := range []string{"percona-xtradb-cluster", "provider-cloudnative-pg"} {
+		h := newHarness(t, family)
+		delete(h.ev.conn, "ca.crt")
+		called := false
+		h.srv.probeMySQL = func(context.Context, *connection, bool) (map[string]string, error) {
+			called = true
+			return goodMySQL(), nil
+		}
+		h.srv.probePostgres = func(context.Context, *connection, string, bool) (pgProbe, error) {
+			called = true
+			return pgProbe{vars: goodPG(), pubExists: true, pubTables: 1}, nil
+		}
+		_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+		if called || resp.Capture.Checked || !strings.Contains(resp.Capture.Reason, "no CA certificate") || !strings.Contains(resp.Capture.Reason, "databaseTLS: encrypt") {
+			t.Fatalf("%s: called %v, capture %+v", family, called, resp.Capture)
+		}
+		h.srv.skipCAVerify = true
+		_, resp, _ = h.status(t, "namespace=ns&instance=db", "tok")
+		if !called || !resp.Capture.Checked {
+			t.Fatalf("%s encrypt: called %v, capture %+v", family, called, resp.Capture)
+		}
 	}
 }
 
 func TestProbeFailureWords(t *testing.T) {
 	timeout := errors.New("dial tcp 10.0.0.1:3306: i/o timeout")
-	if got := probeFailure(timeout, true); !strings.HasPrefix(got, "its settings could not be read: ") {
+	if got := probeFailure(timeout, true, ""); !strings.HasPrefix(got, "its settings could not be read: ") {
 		t.Errorf("timeout with a CA: %q", got)
 	}
 	cert := errors.New("x509: certificate signed by unknown authority")
-	if got := probeFailure(cert, false); !strings.HasPrefix(got, "its settings could not be read: ") {
+	if got := probeFailure(cert, false, ""); !strings.HasPrefix(got, "its settings could not be read: ") {
 		t.Errorf("cert error with no CA given: %q", got)
 	}
-	if got := probeFailure(cert, true); !strings.Contains(got, "does not verify") {
+	if got := probeFailure(cert, true, ""); !strings.Contains(got, "does not verify") {
 		t.Errorf("cert error with a CA: %q", got)
 	}
 }

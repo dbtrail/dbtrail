@@ -92,7 +92,7 @@ func goodPG() map[string]string {
 }
 
 func TestEvalPostgresReady(t *testing.T) {
-	checks := evalPostgres(goodPG(), "bintrail_pub", true, nil)
+	checks := evalPostgres(pgProbe{vars: goodPG(), pubExists: true, pubTables: 2}, "bintrail_pub")
 	for _, c := range checks {
 		if !c.OK {
 			t.Errorf("%s: want ok, got %+v", c.Name, c)
@@ -128,7 +128,7 @@ func TestEvalPostgresValues(t *testing.T) {
 			} else {
 				vars[tc.setting] = tc.value
 			}
-			checks := evalPostgres(vars, "bintrail_pub", true, nil)
+			checks := evalPostgres(pgProbe{vars: vars, pubExists: true, pubTables: 2}, "bintrail_pub")
 			c := byName(t, checks, tc.setting)
 			if c.OK != tc.ok {
 				t.Errorf("ok = %v, want %v (%+v)", c.OK, tc.ok, c)
@@ -141,7 +141,7 @@ func TestEvalPostgresValues(t *testing.T) {
 }
 
 func TestEvalPostgresPublication(t *testing.T) {
-	checks := evalPostgres(goodPG(), "bintrail_pub", false, []string{"public.orders"})
+	checks := evalPostgres(pgProbe{vars: goodPG(), notFull: []string{"public.orders"}}, "bintrail_pub")
 	pub := byName(t, checks, "publication bintrail_pub")
 	if pub.OK || pub.Have != "missing" || !strings.Contains(pub.Fix, `CREATE PUBLICATION "bintrail_pub"`) {
 		t.Fatalf("missing publication: %+v", pub)
@@ -158,7 +158,7 @@ func TestEvalPostgresPublication(t *testing.T) {
 
 func TestEvalPostgresReplicaIdentity(t *testing.T) {
 	notFull := []string{"public.a", "public.b", "public.c", "public.d", "public.e", "public.f", `public."Mixed Case"`}
-	checks := evalPostgres(goodPG(), "bintrail_pub", true, notFull)
+	checks := evalPostgres(pgProbe{vars: goodPG(), pubExists: true, pubTables: 9, notFull: notFull}, "bintrail_pub")
 	ri := byName(t, checks, "REPLICA IDENTITY FULL")
 	if ri.OK || ready(checks) {
 		t.Fatalf("want not ok: %+v", ri)
@@ -170,7 +170,7 @@ func TestEvalPostgresReplicaIdentity(t *testing.T) {
 		t.Errorf("fix = %q", ri.Fix)
 	}
 
-	one := byName(t, evalPostgres(goodPG(), "bintrail_pub", true, []string{"public.a"}), "REPLICA IDENTITY FULL")
+	one := byName(t, evalPostgres(pgProbe{vars: goodPG(), pubExists: true, pubTables: 1, notFull: []string{"public.a"}}, "bintrail_pub"), "REPLICA IDENTITY FULL")
 	if one.Have != "not on public.a" {
 		t.Errorf("one table: have = %q", one.Have)
 	}
@@ -195,27 +195,5 @@ func TestPGDatabase(t *testing.T) {
 	}
 	if got := pgDatabase(&connection{Database: "shop"}); got != "shop" {
 		t.Errorf("shop: %q", got)
-	}
-}
-
-func TestPGURLKeepsSecretsEncoded(t *testing.T) {
-	u := pgURL(&connection{Host: "db-primary.ns.svc", Username: "u@x", Password: "p/a:s?s#"}, "my db")
-	for _, want := range []string{"postgres://u%40x:p%2Fa%3As%3Fs%23@db-primary.ns.svc:5432/my%20db?", "sslmode=prefer"} {
-		if !strings.Contains(u, want) {
-			t.Errorf("%s: want %q", u, want)
-		}
-	}
-}
-
-func TestMySQLDSN(t *testing.T) {
-	dsn, name, err := mysqlDSN(&connection{Host: "db-haproxy.ns.svc", Username: "root", Password: "p@ss/word"})
-	if err != nil || name != "" {
-		t.Fatalf("dsn: %v %q", err, name)
-	}
-	if !strings.Contains(dsn, "tcp(db-haproxy.ns.svc:3306)") || !strings.Contains(dsn, "tls=preferred") {
-		t.Errorf("dsn = %s", dsn)
-	}
-	if _, _, err := mysqlDSN(&connection{Host: "h", CA: "not a pem"}); err == nil {
-		t.Error("a CA that does not parse was accepted")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -69,8 +70,12 @@ func config() (*server, error) {
 		namespace:     strings.TrimSpace(os.Getenv("DBTRAIL_NAMESPACE")),
 		portHost:      strings.TrimSpace(os.Getenv("DBTRAIL_PORT_HOST")),
 		publication:   strings.TrimSpace(os.Getenv("DBTRAIL_PUBLICATION")),
+		k8sCluster:    strings.TrimSpace(os.Getenv("DBTRAIL_K8S_CLUSTER")),
 		probeMySQL:    probeMySQL,
 		probePostgres: probePostgres,
+	}
+	if s.k8sCluster == "" {
+		s.k8sCluster = defaultK8sCluster
 	}
 	if s.publication == "" {
 		s.publication = "bintrail_pub"
@@ -91,6 +96,14 @@ func config() (*server, error) {
 		return nil, fmt.Errorf("DBTRAIL_FAMILY must be %s or %s, not %q", familyMySQL, familyPostgres, s.family)
 	}
 	if base := strings.TrimSpace(os.Getenv("DBTRAIL_URL")); base != "" {
+		u, err := url.Parse(base)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, errors.New("DBTRAIL_URL must be an http or https URL of DBTrail's web interface")
+		}
+		if u.User != nil {
+			// It would be logged and shown in errors; the login comes from DBTRAIL_PASSWORD.
+			return nil, errors.New("DBTRAIL_URL must not carry a login; the password goes in DBTRAIL_PASSWORD")
+		}
 		password := os.Getenv("DBTRAIL_PASSWORD")
 		if password == "" {
 			return nil, errors.New("DBTRAIL_URL is set and DBTRAIL_PASSWORD is empty: the plugin cannot log in to DBTrail")

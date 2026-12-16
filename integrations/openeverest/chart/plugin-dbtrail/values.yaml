@@ -32,6 +32,9 @@ dbtrail:
   url: ""
   # mysql or postgres: the family that installation records.
   family: ""
+  # The OpenEverest cluster name of the cluster DBTrail runs in: instances of
+  # other clusters are not matched to its servers.
+  k8sCluster: main
   # The namespace and the port's Service, for the connection line.
   namespace: dbtrail
   portHost: ""
@@ -50,7 +53,8 @@ resources:
   limits: {cpu: 200m, memory: 128Mi}
   requests: {cpu: 20m, memory: 32Mi}
 
-# How the checks connect to a database that publishes a CA: verify (check
-# the server against that CA) or encrypt (TLS without verifying the server,
-# for a provider whose published CA does not verify its own server).
+# How the checks connect to the database (they send its password, so never in
+# plain text): verify checks the server against the CA the database
+# publishes, and does not connect when it publishes none; encrypt requires
+# TLS without verifying the server.
 databaseTLS: verify

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getStatus, stateWords } from './api';
+import { clusterOf, getStatus, notRecordedText, otherFamilyText, stateWords, unsupportedText } from './api';
 
 describe('stateWords', () => {
   it('calls only running and pending healthy', () => {
@@ -13,6 +13,21 @@ describe('stateWords', () => {
   });
 });
 
+describe('family texts', () => {
+  it('names only the database kind in front of the user', () => {
+    const pg = otherFamilyText('postgres');
+    expect(pg).toContain('PostgreSQL chart');
+    expect(pg).not.toMatch(/mysql/i);
+    const my = otherFamilyText('mysql');
+    expect(my).toContain('deploy/helm/dbtrail)');
+    expect(my).not.toMatch(/postgres/i);
+    for (const t of [unsupportedText('valkey'), unsupportedText('')]) {
+      expect(t).not.toMatch(/mysql|postgres/i);
+    }
+    expect(unsupportedText('')).toContain('provider unknown');
+  });
+});
+
 describe('getStatus', () => {
   it('sends the instance and throws the backend error', async () => {
     let asked = '';
@@ -20,10 +35,31 @@ describe('getStatus', () => {
       asked = path;
       return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403 });
     };
-    await expect(getStatus(fetch403, 'team a', 'db')).rejects.toThrow('Forbidden');
-    expect(asked).toBe('/api/status?namespace=team+a&instance=db');
+    await expect(getStatus(fetch403, 'main', 'team a', 'db')).rejects.toThrow('Forbidden');
+    expect(asked).toBe('/api/status?k8sCluster=main&namespace=team+a&instance=db');
 
     const fetch502 = async () => new Response('not json', { status: 502 });
-    await expect(getStatus(fetch502, 'ns', 'db')).rejects.toThrow('HTTP 502');
+    await expect(getStatus(fetch502, 'main', 'ns', 'db')).rejects.toThrow('HTTP 502');
+  });
+});
+
+describe('clusterOf', () => {
+  it('reads the Instance the way the host passes it', () => {
+    expect(clusterOf({ clusterName: 'east' })).toBe('east');
+    expect(clusterOf({ spec: { clusterName: ' west ' } })).toBe('west');
+    expect(clusterOf({ clusterName: '', spec: { clusterName: 'west' } })).toBe('west');
+    expect(clusterOf({ clusterName: 7 })).toBe('main');
+    expect(clusterOf(undefined)).toBe('main');
+    expect(clusterOf(null)).toBe('main');
+  });
+});
+
+describe('notRecordedText', () => {
+  it('names the address and other ways it may be recorded', () => {
+    const t = notRecordedText('db-haproxy.ns.svc.cluster.local:3306');
+    expect(t).toContain('db-haproxy.ns.svc.cluster.local:3306');
+    expect(t).toContain('another host name');
+    expect(t).toContain('server list');
+    expect(notRecordedText(undefined)).toContain("this database's address");
   });
 });

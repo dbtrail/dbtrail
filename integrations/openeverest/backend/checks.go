@@ -127,10 +127,22 @@ func atLeastOne(vars map[string]string, name, level string) check {
 // pgIdent quotes a PostgreSQL identifier.
 func pgIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
+// pgProbe is what probePostgres reads.
+type pgProbe struct {
+	vars map[string]string
+	// pubExists says whether the publication exists, and pubTables how many
+	// tables it has.
+	pubExists bool
+	pubTables int
+	// notFull are the tables in it whose REPLICA IDENTITY is not FULL.
+	notFull []string
+}
+
 // evalPostgres judges the settings of a PostgreSQL server, the publication
 // capture reads, and the tables in it whose REPLICA IDENTITY is not FULL
 // (without it an UPDATE or DELETE carries no full before image).
-func evalPostgres(vars map[string]string, publication string, pubExists bool, notFull []string) []check {
+func evalPostgres(p pgProbe, publication string) []check {
+	vars := p.vars
 	checks := []check{
 		setting(vars, "wal_level", "logical", levelRequired),
 		atLeastOne(vars, "max_replication_slots", levelRequired),
@@ -154,22 +166,27 @@ func evalPostgres(vars map[string]string, publication string, pubExists bool, no
 
 	pub := check{
 		Name:  "publication " + publication,
-		Want:  "exists",
+		Want:  "exists, with the tables to record",
 		Level: levelRequired,
-		OK:    pubExists,
-		Fix:   fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE <the tables to record>;", pgIdent(publication)),
 	}
-	if pubExists {
-		pub.Have = "exists"
-		pub.Fix = ""
-	} else {
+	switch {
+	case !p.pubExists:
 		pub.Have = "missing"
+		pub.Fix = fmt.Sprintf("CREATE PUBLICATION %s FOR TABLE <the tables to record>;", pgIdent(publication))
+	case p.pubTables == 0:
+		// A publication with no tables records nothing.
+		pub.Have = "exists, with no tables"
+		pub.Fix = fmt.Sprintf("ALTER PUBLICATION %s ADD TABLE <the tables to record>;", pgIdent(publication))
+	default:
+		pub.Have = fmt.Sprintf("exists, %d table(s)", p.pubTables)
+		pub.OK = true
 	}
 	checks = append(checks, pub)
-	if !pubExists {
+	if !p.pubExists || p.pubTables == 0 {
 		return checks
 	}
 
+	notFull := p.notFull
 	ri := check{
 		Name:  "REPLICA IDENTITY FULL",
 		Want:  "every table in " + publication,
@@ -203,12 +220,35 @@ var pgSettings = []string{"wal_level", "max_replication_slots", "max_wal_senders
 // tlsSeq names each TLS config registered with the MySQL driver.
 var tlsSeq atomic.Uint64
 
-// mysqlDSN builds the driver config for conn. With a CA it verifies the
-// server, under a TLS config registered with the driver whose name it
-// returns (to deregister after use: the driver keeps them in a global map).
-// Without one it asks for TLS and falls back to none, as a client with no
-// CA file does.
-func mysqlDSN(conn *connection) (dsn, tlsName string, err error) {
+// The checks send the database's password, so they never connect in plain
+// text. Verified (the default) checks the server against the CA the
+// database publishes; with no CA there is nothing to verify against and
+// they do not connect. Encrypt (databaseTLS: encrypt) requires TLS and does
+// not verify the server.
+
+// errNoCA is a database that publishes no CA while the checks verify.
+var errNoCA = errors.New("the database publishes no CA certificate to verify its server, so its settings were not read; " +
+	"set databaseTLS: encrypt in the plugin's values to read them over TLS without verifying the server")
+
+// errBadCA is a CA the database publishes that does not parse. Turning off
+// verification is no answer to it: the CA itself is broken.
+var errBadCA = errors.New("the CA certificate this database publishes does not parse, so its settings were not read")
+
+// caPool parses the CA a database publishes.
+func caPool(pem string) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(pem)) {
+		return nil, errBadCA
+	}
+	return pool, nil
+}
+
+// mysqlDSN builds the driver config for conn. Verified, it registers a TLS
+// config with the driver and returns its name, to deregister after use (the
+// driver keeps them in a global map). Encrypted, it uses the driver's
+// skip-verify: TLS, never plain. Clear-text password authentication is off
+// either way.
+func mysqlDSN(conn *connection, encrypt bool) (dsn, tlsName string, err error) {
 	cfg := mysql.NewConfig()
 	cfg.User = conn.Username
 	cfg.Passwd = conn.Password
@@ -220,24 +260,29 @@ func mysqlDSN(conn *connection) (dsn, tlsName string, err error) {
 	cfg.Addr = net.JoinHostPort(conn.Host, port)
 	cfg.Timeout = probeTimeout
 	cfg.ReadTimeout = probeTimeout
-	cfg.TLSConfig = "preferred"
-	if conn.CA != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(conn.CA)) {
-			return "", "", errors.New("the instance's CA certificate does not parse")
-		}
-		tlsName = fmt.Sprintf("openeverest-%d", tlsSeq.Add(1))
-		if err := mysql.RegisterTLSConfig(tlsName, &tls.Config{RootCAs: pool, ServerName: conn.Host, MinVersion: tls.VersionTLS12}); err != nil {
-			return "", "", err
-		}
-		cfg.TLSConfig = tlsName
+	cfg.AllowCleartextPasswords = false
+	if encrypt {
+		cfg.TLSConfig = "skip-verify"
+		return cfg.FormatDSN(), "", nil
 	}
+	if conn.CA == "" {
+		return "", "", errNoCA
+	}
+	pool, err := caPool(conn.CA)
+	if err != nil {
+		return "", "", err
+	}
+	tlsName = fmt.Sprintf("openeverest-%d", tlsSeq.Add(1))
+	if err := mysql.RegisterTLSConfig(tlsName, &tls.Config{RootCAs: pool, ServerName: conn.Host, MinVersion: tls.VersionTLS12}); err != nil {
+		return "", "", err
+	}
+	cfg.TLSConfig = tlsName
 	return cfg.FormatDSN(), tlsName, nil
 }
 
 // probeMySQL reads the variables capture needs. Read only.
-func probeMySQL(ctx context.Context, conn *connection) (map[string]string, error) {
-	dsn, tlsName, err := mysqlDSN(conn)
+func probeMySQL(ctx context.Context, conn *connection, encrypt bool) (map[string]string, error) {
+	dsn, tlsName, err := mysqlDSN(conn, encrypt)
 	if err != nil {
 		return nil, err
 	}
@@ -270,8 +315,9 @@ func probeMySQL(ctx context.Context, conn *connection) (map[string]string, error
 	return vars, rows.Err()
 }
 
-// pgURL builds the connection URL for conn, on database.
-func pgURL(conn *connection, database string) string {
+// pgURL builds the connection URL for conn, on database: verify-full, or
+// require when encrypted, and never clear-text password authentication.
+func pgURL(conn *connection, database string, encrypt bool) string {
 	port := conn.Port
 	if port == "" {
 		port = "5432"
@@ -283,7 +329,12 @@ func pgURL(conn *connection, database string) string {
 		Path:   "/" + database,
 	}
 	q := url.Values{}
-	q.Set("sslmode", "prefer")
+	if encrypt {
+		q.Set("sslmode", "require")
+	} else {
+		q.Set("sslmode", "verify-full")
+	}
+	q.Set("require_auth", "!password")
 	q.Set("connect_timeout", strconv.Itoa(int(probeTimeout/time.Second)))
 	q.Set("application_name", "openeverest-dbtrail-plugin")
 	u.RawQuery = q.Encode()
@@ -299,56 +350,80 @@ func pgDatabase(conn *connection) string {
 	return "postgres"
 }
 
-// probePostgres reads the settings, whether the publication exists, and the
-// tables in it without REPLICA IDENTITY FULL. Read only.
-func probePostgres(ctx context.Context, conn *connection, publication string) (map[string]string, bool, []string, error) {
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	cfg, err := pgx.ParseConfig(pgURL(conn, pgDatabase(conn)))
-	if err != nil {
-		return nil, false, nil, err
+// pgConfig is the connection config of the checks: TLS on every attempt
+// (no plain-text fallback), verified against the database's CA unless
+// encrypt.
+func pgConfig(conn *connection, encrypt bool) (*pgx.ConnConfig, error) {
+	if !encrypt && conn.CA == "" {
+		return nil, errNoCA
 	}
-	if conn.CA != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(conn.CA)) {
-			return nil, false, nil, errors.New("the instance's CA certificate does not parse")
+	cfg, err := pgx.ParseConfig(pgURL(conn, pgDatabase(conn), encrypt))
+	if err != nil {
+		return nil, err
+	}
+	if !encrypt {
+		pool, err := caPool(conn.CA)
+		if err != nil {
+			return nil, err
 		}
 		cfg.TLSConfig = &tls.Config{RootCAs: pool, ServerName: conn.Host, MinVersion: tls.VersionTLS12}
-		cfg.Fallbacks = nil
+	}
+	if cfg.TLSConfig == nil {
+		return nil, errors.New("no TLS configured for the checks")
+	}
+	cfg.Fallbacks = nil
+	return cfg, nil
+}
+
+// probePostgres reads the settings, whether the publication exists and how
+// many tables it has, and the tables in it without REPLICA IDENTITY FULL.
+// Read only.
+func probePostgres(ctx context.Context, conn *connection, publication string, encrypt bool) (pgProbe, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	var p pgProbe
+	cfg, err := pgConfig(conn, encrypt)
+	if err != nil {
+		return p, err
 	}
 	pg, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
-		return nil, false, nil, err
+		return p, err
 	}
-	defer pg.Close(context.Background())
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), time.Second)
+		defer ccancel()
+		_ = pg.Close(cctx)
+	}()
 
-	vars := map[string]string{}
+	p.vars = map[string]string{}
 	rows, err := pg.Query(ctx, "SELECT name, setting FROM pg_settings WHERE name = ANY($1)", pgSettings)
 	if err != nil {
-		return nil, false, nil, err
+		return p, err
 	}
 	for rows.Next() {
 		var name, value string
 		if err := rows.Scan(&name, &value); err != nil {
 			rows.Close()
-			return nil, false, nil, err
+			return p, err
 		}
-		vars[name] = value
+		p.vars[name] = value
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, false, nil, err
+		return p, err
 	}
 
-	var pubExists bool
-	if err := pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", publication).Scan(&pubExists); err != nil {
-		return nil, false, nil, err
+	if err := pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", publication).Scan(&p.pubExists); err != nil {
+		return p, err
 	}
-	if !pubExists {
-		return vars, false, nil, nil
+	if !p.pubExists {
+		return p, nil
+	}
+	if err := pg.QueryRow(ctx, "SELECT count(*) FROM pg_publication_tables WHERE pubname = $1", publication).Scan(&p.pubTables); err != nil {
+		return p, err
 	}
 
-	var notFull []string
 	rows, err = pg.Query(ctx, `
 SELECT format('%I.%I', pt.schemaname, pt.tablename)
 FROM pg_publication_tables pt
@@ -357,17 +432,17 @@ JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename
 WHERE pt.pubname = $1 AND c.relreplident <> 'f'
 ORDER BY 1`, publication)
 	if err != nil {
-		return nil, false, nil, err
+		return p, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return nil, false, nil, err
+			return p, err
 		}
-		notFull = append(notFull, name)
+		p.notFull = append(p.notFull, name)
 	}
-	return vars, true, notFull, rows.Err()
+	return p, rows.Err()
 }
 
 // publicationName is what a DBTrail publication may be called here: the
