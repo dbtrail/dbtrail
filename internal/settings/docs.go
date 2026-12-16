@@ -797,6 +797,20 @@ var docs = map[string]Doc{
 		Example: "512",
 		ReadBy:  "router",
 	},
+	"BINTRAIL_ROUTER_PORT_FEED_S3": {
+		Group:   "router",
+		Text:    "The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_ROUTER_PORT_FEED_DIR, the router keeps its own copy of each of its servers on its own disk, brought from <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.",
+		Default: "off: the copies are read from the state folder",
+		Example: "s3://acme-dbtrail/port-feed/",
+		ReadBy:  "router",
+	},
+	"BINTRAIL_ROUTER_PORT_FEED_DIR": {
+		Group:   "router",
+		Text:    "With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
+		Default: "none: required with BINTRAIL_ROUTER_PORT_FEED_S3",
+		Example: "/var/lib/dbtrail-router/copies",
+		ReadBy:  "router",
+	},
 	"BINTRAIL_ROUTER_DRAIN_TIMEOUT": {
 		Group:   "router",
 		Text:    "When the router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0 stops them at once, still with 1053. A bare number other than 0 is refused. Keep it a few seconds under the time whatever stops the router waits before it kills it: 40s in the Docker Compose stack (stop_grace_period), 45s under the packages' systemd unit (TimeoutStopSec), 60s in the Helm charts; raise those first to go past 30s.",
@@ -872,6 +886,20 @@ var docs = map[string]Doc{
 		Text:    "How many CPU threads each statement on the copy may use in the PostgreSQL router, 1 to 16, or auto. auto shares the vCPUs the router may use (a container's CPU limit included) among the workers, rounded up, and the one kept for short statements gets as many: 2 each on 8 vCPUs with 4 workers, 4 with 2. A number is used exactly as it is.",
 		Default: "auto",
 		Example: "4",
+		ReadBy:  "pg-router",
+	},
+	"BINTRAIL_PG_ROUTER_PORT_FEED_S3": {
+		Group:   "pgrouter",
+		Text:    "The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_PG_ROUTER_PORT_FEED_DIR, the PostgreSQL router keeps its own copy of each of its servers on its own disk, brought from <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.",
+		Default: "off: the copies are read from the state folder",
+		Example: "s3://acme-dbtrail/port-feed/",
+		ReadBy:  "pg-router",
+	},
+	"BINTRAIL_PG_ROUTER_PORT_FEED_DIR": {
+		Group:   "pgrouter",
+		Text:    "With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
+		Default: "none: required with BINTRAIL_PG_ROUTER_PORT_FEED_S3",
+		Example: "/var/lib/dbtrail-pg-router/copies",
 		ReadBy:  "pg-router",
 	},
 	"BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT": {
