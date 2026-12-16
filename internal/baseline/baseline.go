@@ -257,7 +257,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 
 	rowGroupSize := cfg.RowGroupSize
 	if rowGroupSize <= 0 {
-		rowGroupSize = 500_000
+		rowGroupSize = DefaultRowGroupSize
 	}
 	compression := cfg.Compression
 	if compression == "" {

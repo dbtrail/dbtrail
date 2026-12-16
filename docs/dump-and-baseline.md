@@ -337,7 +337,7 @@ bintrail baseline \
 | `--timestamp` | *(from mydumper metadata)* | Override the snapshot timestamp (ISO 8601) |
 | `--tables` | *(all)* | Comma-separated `db.table` filter |
 | `--compression` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `none` |
-| `--row-group-size` | `500000` | Rows per Parquet row group |
+| `--row-group-size` | `122880` | Rows per Parquet row group. The default is DuckDB's own: DuckDB splits a scan across threads by row group, so smaller groups let a query use more threads and a lookup by key read fewer rows. Files written with another size (500,000 before this default) read the same |
 | `--encrypt` | `false` | Decrypt encrypted dump files (`.enc`, from `dump --encrypt`) before processing, verifying each file's `.enc.hmac` integrity sidecar first — a mismatch is a hard error, a missing sidecar (legacy dump) warns and proceeds (requires `openssl` on `$PATH`) |
 | `--encrypt-key` | `~/.config/bintrail/dump.key` | Path to the decryption key file |
 | `--upload` | *(disabled)* | S3 URL to upload Parquet files after generation |

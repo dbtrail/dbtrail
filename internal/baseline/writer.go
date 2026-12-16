@@ -32,6 +32,26 @@ import (
 // by a NULL and must still fail loud.
 var errZeroDate = errors.New("zero date sentinel (mydumper pseudo-NULL)")
 
+// DefaultRowGroupSize is the rows per row group of the Parquet files written
+// for a MySQL or MariaDB server when nothing else asks for a size: the
+// baseline (`bintrail baseline --row-group-size` and the daemon's full
+// backups), the table deltas of a refresh (.upserts and .posdel), a table
+// rewritten by reconstruct, the event archive, and the BYOS and buffer
+// writers (#3655). It is DuckDB's own default, so the files DuckDB writes
+// (a resolved state, a compacted chain) and these come out alike.
+//
+// DuckDB splits a Parquet scan across threads by row group: with 500,000 rows
+// per group a table under 500,000 rows was one group and one thread, and a
+// key lookup read a whole 500,000-row group. Measured on a 2,000,000-row
+// table (DuckDB 1.5.6, 8 vCPU): a lookup by primary key took 0.005 s instead
+// of 0.025 s at 2 and at 8 threads, a GROUP BY 1.5 to 1.8 times less at
+// 8 threads and the same at 2, for a file 0.2% larger.
+//
+// Nothing reads a row group's size: files written with 500,000-row groups
+// before this stay readable, and a chain may mix them with newer ones.
+// PostgreSQL's writers keep their own sizes.
+const DefaultRowGroupSize = 122_880
+
 // WriterConfig carries Parquet writer options.
 type WriterConfig struct {
 	Compression  string            // "zstd", "snappy", "gzip", "none"

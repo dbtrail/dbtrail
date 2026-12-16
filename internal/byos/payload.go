@@ -67,6 +67,20 @@ func (w *PayloadWriter) WriteRecords(ctx context.Context, records []PayloadRecor
 	return nil
 }
 
+// writerConfig is the Parquet writer a payload file of first's table is
+// written with: row groups of baseline.DefaultRowGroupSize (#3655).
+func (w *PayloadWriter) writerConfig(first PayloadRecord) baseline.WriterConfig {
+	return baseline.WriterConfig{
+		Compression:  "zstd",
+		RowGroupSize: baseline.DefaultRowGroupSize,
+		Metadata: map[string]string{
+			"bintrail.byos.server_id": w.serverID,
+			"bintrail.byos.schema":    first.SchemaName,
+			"bintrail.byos.table":     first.TableName,
+		},
+	}
+}
+
 // writeGroup writes a slice of same-table records to a temp Parquet file
 // and uploads it via the storage backend.
 func (w *PayloadWriter) writeGroup(ctx context.Context, records []PayloadRecord) error {
@@ -88,16 +102,7 @@ func (w *PayloadWriter) writeGroup(ctx context.Context, records []PayloadRecord)
 	}
 	defer os.Remove(tmpPath)
 
-	cfg := baseline.WriterConfig{
-		Compression:  "zstd",
-		RowGroupSize: 500_000,
-		Metadata: map[string]string{
-			"bintrail.byos.server_id": w.serverID,
-			"bintrail.byos.schema":    first.SchemaName,
-			"bintrail.byos.table":     first.TableName,
-		},
-	}
-	pw, err := baseline.NewWriter(tmpPath, payloadColumns, cfg)
+	pw, err := baseline.NewWriter(tmpPath, payloadColumns, w.writerConfig(first))
 	if err != nil {
 		return fmt.Errorf("create parquet writer: %w", err)
 	}
