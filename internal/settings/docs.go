@@ -806,7 +806,7 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_ROUTER_PORT_FEED_DIR": {
 		Group:   "router",
-		Text:    "With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
+		Text:    "With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
 		Default: "none: required with BINTRAIL_ROUTER_PORT_FEED_S3",
 		Example: "/var/lib/dbtrail-router/copies",
 		ReadBy:  "router",
@@ -897,9 +897,9 @@ var docs = map[string]Doc{
 	},
 	"BINTRAIL_PG_ROUTER_PORT_FEED_DIR": {
 		Group:   "pgrouter",
-		Text:    "With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
+		Text:    "With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
 		Default: "none: required with BINTRAIL_PG_ROUTER_PORT_FEED_S3",
-		Example: "/var/lib/dbtrail-router/copies",
+		Example: "/var/lib/dbtrail-pg-router/copies",
 		ReadBy:  "pg-router",
 	},
 	"BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT": {

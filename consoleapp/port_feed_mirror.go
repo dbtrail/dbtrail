@@ -121,7 +121,7 @@ func addFeedMirrorFlags(cmd *cobra.Command, envS3, envDir string) {
 	f.String("port-feed-s3", "", "The s3:// prefix the capture service publishes each server's newest snapshot to (its own --port-feed-s3): set with --port-feed-dir, this router keeps its own copy of each of its servers from there, on its own disk, "+
 		"checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy here yet has its statements answered by its source where the port forwards them, and /readyz says not ready while a server with a snapshot published has none. "+
 		"The servers file, the port's settings and its certificate are still read from the state folder. Empty: the copies are read from the state folder, as before. Env "+envS3+".")
-	f.String("port-feed-dir", "", "Folder on this machine's own disk for the copies brought from --port-feed-s3, a full path outside the state folder: up to two snapshots per server, plus one being downloaded, and 1 GB is always left free. Env "+envDir+".")
+	f.String("port-feed-dir", "", "Folder on this machine's own disk for the copies brought from --port-feed-s3, a full path outside the state folder and not the other router's (MySQL or PostgreSQL) copies folder: up to two snapshots per server, plus one being downloaded, and 1 GB is always left free. Env "+envDir+".")
 }
 
 // feedMirrorFromFlags resolves the two options of addFeedMirrorFlags, a flag
@@ -290,7 +290,12 @@ func (f *feedMirror) pass(ctx context.Context) {
 		}
 	}()
 	want := map[string]bool{}
+	// Every server still in the registry, whatever its family: the sweep
+	// never touches one. The other router may keep its copies in this same
+	// folder, and its servers are not this router's to remove.
+	registered := map[string]bool{}
 	for _, id := range f.ids() {
+		registered[id] = true
 		if !f.serves(id) {
 			continue
 		}
@@ -328,14 +333,14 @@ func (f *feedMirror) pass(ctx context.Context) {
 	}
 	f.passAt = f.now()
 	f.mu.Unlock()
-	f.sweep(want, held)
+	f.sweep(registered, held)
 }
 
 // sweep removes the copies under the folder that no server has: a server
 // removed while the router was not running. Only what is shown to be a copy
 // of this feed goes: a folder carrying copymirror's source file that names a
 // root of this feed, or an empty folder. Anything else is said once and left.
-func (f *feedMirror) sweep(want, held map[string]bool) {
+func (f *feedMirror) sweep(registered, held map[string]bool) {
 	entries, err := os.ReadDir(f.set.Dir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) { // not made yet: run said why
@@ -349,7 +354,7 @@ func (f *feedMirror) sweep(want, held map[string]bool) {
 	}
 	for _, e := range entries {
 		id := e.Name()
-		if want[id] || held[id] || !e.IsDir() {
+		if registered[id] || held[id] || !e.IsDir() {
 			continue
 		}
 		f.removeCopy(id, filepath.Join(f.set.Dir, id))
@@ -376,6 +381,18 @@ func (f *feedMirror) removeCopy(id, dir string) {
 		warnCopyMirrorSweepOnce(dir, "port feed mirror: a folder among the copies follows another feed and was left as it is", "it follows "+got)
 		return
 	}
+	// Under the lock a round holds: a round still writing it (another
+	// process's, the other router sharing this folder) keeps it until the
+	// next pass.
+	unlock, busy, err := copymirror.TryLock(dir)
+	switch {
+	case err != nil:
+		warnCopyMirrorSweepOnce(dir, "port feed mirror: could not remove the copy of a server no longer in the registry", err.Error())
+		return
+	case busy:
+		return
+	}
+	defer unlock()
 	if err := os.RemoveAll(dir); err != nil {
 		warnCopyMirrorSweepOnce(dir, "port feed mirror: could not remove the copy of a server no longer in the registry", err.Error())
 		return
@@ -454,10 +471,15 @@ func (f *feedMirror) step(ctx context.Context, id, dir string, mem *followMemory
 	if ctx.Err() != nil {
 		return
 	}
-	st := f.state(id)
+	// What the copy holds, read from the folder at every poll: at start a
+	// copy already on disk is served before any round ends, and a folder
+	// that went away (removed by hand, a disk replaced) is no copy, for
+	// /readyz and for the round it makes due.
+	disk := newestLocalCopy(dir)
 	f.update(id, func(s *feedServerState) {
-		s.checkedAt, s.published, s.feedErr = f.now(), found, perr != nil
+		s.checkedAt, s.published, s.feedErr, s.local = f.now(), found, perr != nil, disk
 	})
+	st := f.state(id)
 	f.reportPointer(id, found, perr, st)
 	// Due: the first time (what the folder holds is learned from the
 	// round), a feed that cannot be read (the round says more), a round

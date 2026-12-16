@@ -280,6 +280,13 @@ var ErrOtherSource = errors.New("the directory is the mirror of another source")
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
+// TryLock takes the lock a round holds on the mirror at dir, without
+// waiting: busy is true while a round, in this process or another, holds it.
+// For whoever deletes a mirror (a router sweeping the copy of a server that
+// left its registry, #3585): never in the middle of a round writing it. dir
+// must exist.
+func TryLock(dir string) (unlock func(), busy bool, err error) { return lockMirror(dir) }
+
 // linkFile is os.Link; a test replaces it with a file system that cannot.
 var linkFile = os.Link
 

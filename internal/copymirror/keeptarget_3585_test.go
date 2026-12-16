@@ -107,3 +107,25 @@ func TestSync_keepTargetNeverBringsWhatIsOlderThanTheMirror(t *testing.T) {
 		t.Fatalf("round = %+v, want nothing brought", res)
 	}
 }
+
+// The unfinished download is older than what the mirror holds, and a newer
+// one is published: the newest is brought, never the older leftover.
+func TestSync_keepTargetSkipsAnUnfinishedSnapshotOlderThanTheMirror(t *testing.T) {
+	src := newSource()
+	cfg := testConfig(t, src)
+	cfg.KeepTarget = true
+	src.publish(t1, map[string]string{"a/one.parquet": "one", "b/two.parquet": "two"})
+	cutRound(t, src, cfg) // leaves .t1.downloading
+	src.publish(t2, map[string]string{"a/one.parquet": "one", "b/two.parquet": "TWO"})
+	src.remove(t1)
+	mustSync(t, cfg) // the mirror holds t2; t1's leftover is swept
+	if err := os.MkdirAll(filepath.Join(cfg.Dir, "."+t1+downloadingSuffix, "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src.publish(t1, map[string]string{"a/one.parquet": "one", "b/two.parquet": "two"})
+	src.publish(t3, map[string]string{"a/one.parquet": "one", "b/two.parquet": "THREE"})
+	res := mustSync(t, cfg)
+	if res.Downloaded != t3 {
+		t.Fatalf("round = %+v, want %s: the leftover of %s is older than the mirror's %s", res, t3, t1, t2)
+	}
+}
