@@ -79,11 +79,14 @@ func TestRun_noRowGroupSizeWritesTheDefault(t *testing.T) {
 	if stats.RowsWritten != DefaultRowGroupSize+1 {
 		t.Fatalf("RowsWritten = %d", stats.RowsWritten)
 	}
+	// The snapshot's folder and its "current" link name the same file.
 	files, _ := filepath.Glob(filepath.Join(out, "*", "shop", "users.parquet"))
-	if len(files) != 1 {
-		t.Fatalf("users.parquet: %v", files)
+	if len(files) == 0 {
+		t.Fatal("no users.parquet written")
 	}
-	wantDefaultGroups(t, "baseline", files[0])
+	for _, f := range files {
+		wantDefaultGroups(t, f, f)
+	}
 }
 
 // A refresh's pair writes both of its files with groups of
