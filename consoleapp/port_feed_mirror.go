@@ -101,7 +101,7 @@ func feedMirrorFrom(s3Name, s3, dirName, dir, stateDir string) (feedMirrorSettin
 	dir = filepath.Clean(dir)
 	if stateDir != "" {
 		state := filepath.Clean(stateDir)
-		if within(dir, state) || within(state, dir) {
+		if insideDir(dir, state) || insideDir(state, dir) {
 			return feedMirrorSettings{}, fmt.Errorf("%s=%s and the folder of the servers file (%s) are one inside the other: the copies need a folder of their own, outside the capture service's", dirName, dir, state)
 		}
 	}
@@ -143,8 +143,8 @@ func feedMirrorFromFlags(cmd *cobra.Command, envS3, envDir, stateDir string) (fe
 	return feedMirrorFrom(s3Name, s3, dirName, dir, stateDir)
 }
 
-// within reports whether path is dir or below it.
-func within(path, dir string) bool {
+// insideDir reports whether path is dir or below it.
+func insideDir(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
@@ -402,31 +402,60 @@ func (f *feedMirror) follow(ctx context.Context, id string) {
 		delete(f.servers, id)
 		f.mu.Unlock()
 	}()
-	var lastRound time.Time
-	first := true
+	mem := &followMemory{first: true}
 	t := time.NewTicker(f.poll)
 	defer t.Stop()
 	for ctx.Err() == nil {
-		name, found, perr := f.readPointer(ctx, id)
-		if ctx.Err() != nil {
-			return
-		}
-		st := f.state(id)
-		f.update(id, func(s *feedServerState) {
-			s.checkedAt, s.published, s.feedErr = f.now(), found, perr != nil
-		})
-		f.reportPointer(id, found, perr, st)
-		due := first || perr != nil || st.failed || (found && (name == "" || name != st.local)) || f.now().Sub(lastRound) >= f.fallback
-		if due {
-			first = false
-			lastRound = f.now()
-			f.round(ctx, id, dir)
-		}
+		f.guardedStep(ctx, id, dir, mem)
 		select {
 		case <-ctx.Done():
 		case <-t.C:
 		}
 	}
+}
+
+// followMemory is what one server's goroutine keeps between its steps.
+type followMemory struct {
+	first     bool
+	lastRound time.Time
+}
+
+// guardedStep is step with its panic recovered and logged: the router is
+// the port, and a copy that cannot be followed must not end it.
+func (f *feedMirror) guardedStep(ctx context.Context, id, dir string, mem *followMemory) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("port feed mirror: following this server's copy hit an internal error; the router and the other servers' copies are unaffected, and the next poll runs as usual",
+				"server", f.name(id), "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	f.step(ctx, id, dir, mem)
+}
+
+// step is one poll of server id: read _NEWEST, and run a round when it is
+// due. Never two at once for a server: its goroutine runs them in turn.
+func (f *feedMirror) step(ctx context.Context, id, dir string, mem *followMemory) {
+	name, found, perr := f.readPointer(ctx, id)
+	if ctx.Err() != nil {
+		return
+	}
+	st := f.state(id)
+	f.update(id, func(s *feedServerState) {
+		s.checkedAt, s.published, s.feedErr = f.now(), found, perr != nil
+	})
+	f.reportPointer(id, found, perr, st)
+	// Due: the first time (what the folder holds is learned from the
+	// round), a feed that cannot be read (the round says more), a round
+	// that failed (tried again at once, not at the next publish), a
+	// _NEWEST naming what the copy does not hold or nothing readable, and
+	// in any case every fallback.
+	due := mem.first || perr != nil || st.failed || (found && (name == "" || name != st.local)) || f.now().Sub(mem.lastRound) >= f.fallback
+	if !due {
+		return
+	}
+	mem.first = false
+	mem.lastRound = f.now()
+	f.round(ctx, id, dir)
 }
 
 // readPointer reads server id's _NEWEST under its own time limit.
