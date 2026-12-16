@@ -650,12 +650,6 @@ func skipped(rel string) bool {
 	return false
 }
 
-// SafeKey reports whether the mirror takes a file of a snapshot whose key,
-// relative to the snapshot directory, is rel. One the mirror refuses makes it
-// refuse the whole snapshot (ErrUnsafeName), so a producer that publishes for
-// this mirror (internal/portfeed) asks it before sending one.
-func SafeKey(rel string) bool { return safeRel(rel) }
-
 // safeRel reports whether rel can be written below a directory exactly as it
 // is spelled: forward-slashed segments, none empty, none a dot name that
 // walks, nothing a file system reads as a separator or a terminator.

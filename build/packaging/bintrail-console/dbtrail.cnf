@@ -323,29 +323,6 @@
 # Read by: watch.
 #baseline-reread-refused-tables = false
 
-# An S3 prefix of its own where watch publishes a server's newest snapshot,
-# for the SQL port's replicas to copy to their own disk, under
-# <prefix>/<server id>/: after each snapshot update and each full read this
-# daemon makes (scheduled updates, the refresh interval, a full read). A
-# server this daemon makes no snapshots for is not published. Only the files
-# whose checksum changed are sent; the others are copied by S3 from the
-# snapshot before. Older snapshots are removed (see port-feed-keep-for), so it
-# must never be a backup destination: watch refuses a prefix that overlaps
-# one.
-# Default: off: nothing is published.
-# Read by: watch.
-#port-feed-s3 = s3://acme-dbtrail/port-feed/
-
-# With port-feed-s3: besides the newest 2, every snapshot of a server younger
-# than this stays in the prefix, so a replica copying a large snapshot from
-# nothing can finish before it is removed. Each kept snapshot is a full copy
-# in the bucket: with updates every 5 minutes, 30m keeps about 7 per server
-# (an estimate). Raise it for very large copies or slow networks. 0 keeps only
-# the newest 2.
-# Default: 30m.
-# Read by: watch.
-#port-feed-keep-for = 6h
-
 # During a snapshot refresh that writes table deltas, finds the changed rows
 # through a small key index file kept beside each table (<table>.keyidx),
 # building it when missing, instead of scanning the whole table file. 0,
