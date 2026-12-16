@@ -392,3 +392,23 @@ func TestCopyMirrorLoop_writesNoPairs_3659(t *testing.T) {
 		t.Error("the watch daemon's mirror loop wrote resolved pairs")
 	}
 }
+
+// A pair already current is not handed to the merge at all (no disk check,
+// no call): a pass over an unchanged copy only reads footers.
+func TestResolveCopy_aCurrentPairIsNotMergedAgain_3659(t *testing.T) {
+	ft := newFeedTest(t)
+	dir := copyDir(t, ft, "a1")
+	chainCopy(t, dir, feedT0, 2)
+	ft.f.resolveCopy(context.Background(), "a1", dir)
+	calls := 0
+	prev := resolveTableDelta
+	t.Cleanup(func() { resolveTableDelta = prev })
+	resolveTableDelta = func(ctx context.Context, base string, c *baseline.TableDeltaChain, prevBase string) (bool, bool, error) {
+		calls++
+		return prev(ctx, base, c, prevBase)
+	}
+	ft.f.resolveCopy(context.Background(), "a1", dir)
+	if calls != 0 {
+		t.Errorf("a current pair was handed to the merge %d times", calls)
+	}
+}

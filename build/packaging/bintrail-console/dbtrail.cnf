@@ -1041,7 +1041,9 @@
 # copies, a full path outside the state folder, one folder per server. A
 # folder of its own: not the one the other router (MySQL or PostgreSQL) keeps
 # its copies in. Up to two snapshots per server are kept, plus one being
-# downloaded, and 1 GB is always left free.
+# downloaded, plus, for the tables with changes waiting, one more copy of
+# those changes merged (the resolved pairs, written by the router itself), and
+# 1 GB is always left free.
 # Default: none: required with router-port-feed-s3.
 # Read by: router.
 #router-port-feed-dir = /var/lib/dbtrail-router/copies
