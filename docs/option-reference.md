@@ -1032,7 +1032,7 @@ The S3 prefix the capture service publishes each server's newest snapshot to (wa
 
 ### `router-port-feed-dir`
 
-With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
+With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
 
 - Default: none: required with BINTRAIL_ROUTER_PORT_FEED_S3.
 - Example: `router-port-feed-dir = /var/lib/dbtrail-router/copies`
@@ -1178,10 +1178,10 @@ The S3 prefix the capture service publishes each server's newest snapshot to (wa
 
 ### `pg-router-port-feed-dir`
 
-With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
+With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
 
 - Default: none: required with BINTRAIL_PG_ROUTER_PORT_FEED_S3.
-- Example: `pg-router-port-feed-dir = /var/lib/dbtrail-router/copies`
+- Example: `pg-router-port-feed-dir = /var/lib/dbtrail-pg-router/copies`
 - Environment variable: `BINTRAIL_PG_ROUTER_PORT_FEED_DIR`
 - Read by: pg-router.
 
