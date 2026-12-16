@@ -43,9 +43,9 @@ var errZeroDate = errors.New("zero date sentinel (mydumper pseudo-NULL)")
 // DuckDB splits a Parquet scan across threads by row group: with 500,000 rows
 // per group a table under 500,000 rows was one group and one thread, and a
 // key lookup read a whole 500,000-row group. Measured on a 2,000,000-row
-// table (DuckDB 1.5.6, 8 vCPU): a lookup by primary key took 0.005 s instead
-// of 0.025 s at 2 and at 8 threads, a GROUP BY 1.5 to 1.8 times less at
-// 8 threads and the same at 2, for a file 0.2% larger.
+// table (DuckDB 1.5.6): a lookup by primary key took 0.004 s instead of
+// 0.023 s at 2 and at 8 threads, a GROUP BY 1.8 times less at 8 threads and
+// the same at 2, for a file 0.4% larger.
 //
 // Nothing reads a row group's size: files written with 500,000-row groups
 // before this stay readable, and a chain may mix them with newer ones.
