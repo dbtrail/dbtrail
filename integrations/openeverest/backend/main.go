@@ -1,0 +1,129 @@
+// Command plugin-dbtrail is the backend of the DBTrail plugin for
+// OpenEverest: it serves the plugin's UI bundle and, for one database
+// OpenEverest runs, whether DBTrail can capture it and whether it does.
+//
+// It only reads. It changes nothing in the database and nothing in DBTrail.
+package main
+
+import (
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+// dist holds main.js, the UI bundle the build copies in (and .gitkeep, so
+// the package builds before that).
+//
+//go:embed all:dist
+var distFS embed.FS
+
+var (
+	bundleOnce sync.Once
+	bundle     []byte
+	bundleETag string
+)
+
+// GET /main.js: a stable URL, revalidated by a content ETag.
+func handleBundle(w http.ResponseWriter, r *http.Request) {
+	bundleOnce.Do(func() {
+		if b, err := distFS.ReadFile("dist/main.js"); err == nil {
+			sum := sha256.Sum256(b)
+			bundle, bundleETag = b, `"`+hex.EncodeToString(sum[:])+`"`
+		}
+	})
+	if bundle == nil {
+		http.Error(w, "bundle not built", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", bundleETag)
+	if r.Header.Get("If-None-Match") == bundleETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_, _ = w.Write(bundle)
+}
+
+func newMux(s *server) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /main.js", handleBundle)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	return mux
+}
+
+// config reads the environment the chart sets.
+func config() (*server, error) {
+	s := &server{
+		everest:       newEverestClient(everestAPIURL()),
+		family:        strings.TrimSpace(os.Getenv("DBTRAIL_FAMILY")),
+		namespace:     strings.TrimSpace(os.Getenv("DBTRAIL_NAMESPACE")),
+		portHost:      strings.TrimSpace(os.Getenv("DBTRAIL_PORT_HOST")),
+		publication:   strings.TrimSpace(os.Getenv("DBTRAIL_PUBLICATION")),
+		probeMySQL:    probeMySQL,
+		probePostgres: probePostgres,
+	}
+	if s.publication == "" {
+		s.publication = "bintrail_pub"
+	}
+	if !publicationName.MatchString(s.publication) {
+		return nil, fmt.Errorf("DBTRAIL_PUBLICATION %q is not a plain lower-case name", s.publication)
+	}
+	switch tlsMode := strings.TrimSpace(os.Getenv("DBTRAIL_DB_TLS")); tlsMode {
+	case "", "verify":
+	case "encrypt":
+		s.skipCAVerify = true
+	default:
+		return nil, fmt.Errorf("DBTRAIL_DB_TLS must be verify or encrypt, not %q", tlsMode)
+	}
+	switch s.family {
+	case "", familyMySQL, familyPostgres:
+	default:
+		return nil, fmt.Errorf("DBTRAIL_FAMILY must be %s or %s, not %q", familyMySQL, familyPostgres, s.family)
+	}
+	if base := strings.TrimSpace(os.Getenv("DBTRAIL_URL")); base != "" {
+		password := os.Getenv("DBTRAIL_PASSWORD")
+		if password == "" {
+			return nil, errors.New("DBTRAIL_URL is set and DBTRAIL_PASSWORD is empty: the plugin cannot log in to DBTrail")
+		}
+		user := strings.TrimSpace(os.Getenv("DBTRAIL_USER"))
+		if user == "" {
+			user = "admin"
+		}
+		s.dbtrail = newDBTrailClient(base, user, password)
+	}
+	return s, nil
+}
+
+func main() {
+	s, err := config()
+	if err != nil {
+		log.Fatal(err)
+	}
+	addr := ":8080"
+	if p := os.Getenv("PORT"); p != "" {
+		addr = ":" + p
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newMux(s),
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	dbtrailURL := "none"
+	if s.dbtrail != nil {
+		dbtrailURL = s.dbtrail.base
+	}
+	log.Printf("plugin-dbtrail listening on %s (everest API: %s, DBTrail: %s)", addr, s.everest.baseURL, dbtrailURL)
+	log.Fatal(srv.ListenAndServe())
+}

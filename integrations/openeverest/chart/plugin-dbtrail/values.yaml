@@ -1,0 +1,56 @@
+image:
+  repository: ghcr.io/dbtrail/openeverest-plugin
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  port: 8080
+
+plugin:
+  displayName: "DBTrail"
+  description: "Whether DBTrail can record a database, and whether it does."
+  vendor: "DBTrail"
+  enabled: true
+  bundlePath: "/main.js"
+  compatibleUiContractVersions: "^18.0.0"
+  extensionPoints:
+    - type: clusterDetailTab
+      path: dbtrail
+      label: DBTrail
+      providers:
+        - percona-xtradb-cluster
+        - percona-server-mysql
+        - mariadb
+        - provider-percona-postgresql
+        - provider-cloudnative-pg
+
+# The DBTrail installed with its Helm chart (deploy/helm/dbtrail or
+# deploy/helm/dbtrail-postgres in the DBTrail repository). Empty url: the tab
+# only checks the database's settings.
+dbtrail:
+  # Its web interface, by a Service name its chart accepts.
+  url: ""
+  # mysql or postgres: the family that installation records.
+  family: ""
+  # The namespace and the port's Service, for the connection line.
+  namespace: dbtrail
+  portHost: ""
+  # The publication DBTrail reads on PostgreSQL.
+  publication: bintrail_pub
+  user: admin
+  # A Secret in this release's namespace with the web interface's password
+  # (a copy of key web-password of the Secret "dbtrail" of DBTrail's chart).
+  passwordSecret:
+    name: dbtrail-web
+    key: web-password
+
+everestAPIURL: ""
+
+resources:
+  limits: {cpu: 200m, memory: 128Mi}
+  requests: {cpu: 20m, memory: 32Mi}
+
+# How the checks connect to a database that publishes a CA: verify (check
+# the server against that CA) or encrypt (TLS without verifying the server,
+# for a provider whose published CA does not verify its own server).
+databaseTLS: verify
