@@ -404,7 +404,7 @@ func (b *bundle) sqlCopySource() string {
 	if b == nil {
 		return ""
 	}
-	if b.sqlFeedOnly || b.usesSQLMirror() {
+	if b.usesSQLMirror() {
 		return b.sqlMirrorDir
 	}
 	return b.baselineSrc

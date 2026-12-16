@@ -303,24 +303,45 @@ func TestFeedMirror_roundsOnlyWhenDue_3585(t *testing.T) {
 		t.Fatalf("state = %+v", st)
 	}
 
+	// A round that fails with nothing published (the bucket's client cannot
+	// be made): the next poll tries again, not the fallback ten minutes on.
+	open := ft.f.source
+	ft.f.source = func(context.Context, string) (copymirror.Source, error) { return nil, errors.New("no credentials") }
+	ft.advance(20 * time.Second)
+	ft.f.step(ctx, "a1", dir, mem) // nothing due yet: no round
+	if n := ft.syncCount("a1"); n != 1 {
+		t.Fatalf("nothing published, nothing due: %d rounds", n)
+	}
+	mem.lastRound = time.Time{} // the fallback, once, to start a round that fails
+	ft.f.step(ctx, "a1", dir, mem)
+	if !ft.f.state("a1").failed {
+		t.Fatal("a round whose bucket cannot be opened is not a failure")
+	}
+	ft.f.source = open
+	ft.advance(20 * time.Second)
+	ft.f.step(ctx, "a1", dir, mem)
+	if st := ft.f.state("a1"); st.failed || ft.syncCount("a1") != 2 {
+		t.Fatalf("after a failed round with nothing published: %+v, %d rounds; want the next poll to try again", st, ft.syncCount("a1"))
+	}
+
 	// Published: a round, and the copy holds it.
 	s1 := ft.src("a1").publish(feedT0, map[string]string{"shop/orders.parquet": "one"})
 	ft.point("a1", pointerAnswer{name: s1, found: true})
 	ft.f.step(ctx, "a1", dir, mem)
-	if st := ft.f.state("a1"); st.local != s1 || ft.syncCount("a1") != 2 {
+	if st := ft.f.state("a1"); st.local != s1 || ft.syncCount("a1") != 3 {
 		t.Fatalf("after a publish: %+v, %d rounds", st, ft.syncCount("a1"))
 	}
 	// _NEWEST names what the copy holds: no round.
 	ft.advance(20 * time.Second)
 	ft.f.step(ctx, "a1", dir, mem)
-	if n := ft.syncCount("a1"); n != 2 {
-		t.Fatalf("pointer unchanged: %d rounds, want 2", n)
+	if n := ft.syncCount("a1"); n != 3 {
+		t.Fatalf("pointer unchanged: %d rounds, want 3", n)
 	}
 	// The fallback runs one anyway.
 	ft.advance(10 * time.Minute)
 	ft.f.step(ctx, "a1", dir, mem)
-	if n := ft.syncCount("a1"); n != 3 {
-		t.Fatalf("after the fallback: %d rounds, want 3", n)
+	if n := ft.syncCount("a1"); n != 4 {
+		t.Fatalf("after the fallback: %d rounds, want 4", n)
 	}
 
 	// A newer one is named but cannot be brought (its manifest records a
@@ -340,7 +361,7 @@ func TestFeedMirror_roundsOnlyWhenDue_3585(t *testing.T) {
 	src.publish(feedT0.Add(5*time.Minute), map[string]string{"shop/orders.parquet": "two"})
 	ft.advance(20 * time.Second)
 	ft.f.step(ctx, "a1", dir, mem)
-	if st := ft.f.state("a1"); st.failed || st.local != s2 || ft.syncCount("a1") != 5 {
+	if st := ft.f.state("a1"); st.failed || st.local != s2 || ft.syncCount("a1") != 6 {
 		t.Fatalf("the retry: %+v, %d rounds; want %s and no failure", st, ft.syncCount("a1"), s2)
 	}
 
@@ -348,14 +369,14 @@ func TestFeedMirror_roundsOnlyWhenDue_3585(t *testing.T) {
 	ft.point("a1", pointerAnswer{found: true})
 	ft.advance(20 * time.Second)
 	ft.f.step(ctx, "a1", dir, mem)
-	if n := ft.syncCount("a1"); n != 6 {
-		t.Fatalf("junk pointer: %d rounds, want 6", n)
+	if n := ft.syncCount("a1"); n != 7 {
+		t.Fatalf("junk pointer: %d rounds, want 7", n)
 	}
 	// A feed that cannot be read: a round too, and the state says so.
 	ft.point("a1", pointerAnswer{err: errors.New("AccessDenied: no")})
 	ft.advance(20 * time.Second)
 	ft.f.step(ctx, "a1", dir, mem)
-	if st := ft.f.state("a1"); !st.feedErr || st.local != s2 || ft.syncCount("a1") != 7 {
+	if st := ft.f.state("a1"); !st.feedErr || st.local != s2 || ft.syncCount("a1") != 8 {
 		t.Fatalf("feed unreadable: %+v, %d rounds", st, ft.syncCount("a1"))
 	}
 }
@@ -412,7 +433,14 @@ func TestFeedMirror_aHungFeedIsGivenUp_3585(t *testing.T) {
 	defer close(release)
 	ft.f.pointer = func(context.Context, string) (string, bool, error) { <-release; return "", false, nil }
 	start := time.Now()
-	_, _, err := ft.f.readPointer(context.Background(), "a1")
+	errc := make(chan error, 1)
+	go func() { _, _, err := ft.f.readPointer(context.Background(), "a1"); errc <- err }()
+	var err error
+	select {
+	case err = <-errc:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reading a feed that does not answer was not given up on")
+	}
 	if err == nil || !strings.Contains(err.Error(), "no answer") || time.Since(start) > 5*time.Second {
 		t.Fatalf("a hung feed: %v after %s", err, time.Since(start))
 	}
