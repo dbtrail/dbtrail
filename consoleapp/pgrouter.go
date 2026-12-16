@@ -505,7 +505,7 @@ func pgRouterStartupLines(st pgRouterSettings, memory, memoryFrom string, memory
 	}
 	b.WriteString(drainLine("PostgreSQL router", st.DrainTimeout, "57P01 (admin_shutdown)"))
 	if st.StatusAddr != "" {
-		fmt.Fprintf(&b, "PostgreSQL router: http://%s%s answers 200 while the port is open and the PostgreSQL servers' copies can be read here (one that cannot among others is only logged), and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", st.StatusAddr, readyzPath)
+		fmt.Fprintf(&b, "PostgreSQL router: http://%s%s answers 200 while the port is open and the PostgreSQL servers' copies can be read here %s, and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", st.StatusAddr, readyzPath, readyzCopiesWords(st.Feed.on()))
 	}
 	return b.String()
 }

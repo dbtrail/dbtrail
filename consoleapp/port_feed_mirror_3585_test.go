@@ -641,3 +641,27 @@ func TestPortReadiness_coldRouterBecomesReady_3585(t *testing.T) {
 	close(gate)
 	waitFor(t, "ready", func() bool { return check().Ready })
 }
+
+// The /readyz start line says what counts with the feed: every copy here.
+func TestReadyzStartLineWithTheFeed_3585(t *testing.T) {
+	on := feedMirrorSettings{URL: "s3://bucket/feed", Dir: "/copies"}
+	mysql := routerStartupLines(routerStartup{Listen: "127.0.0.1:3309", MetricsAddr: "127.0.0.1:9091", DrainTimeout: 30 * time.Second, Feed: true})
+	pg := pgRouterStartupLines(pgRouterSettings{Listen: "127.0.0.1:5433", StatusAddr: "127.0.0.1:9092", Workers: 2, Threads: 1, MaxConns: 10, Feed: on}, "2GB", "the default", nil, 1, true)
+	for _, l := range []string{mysql, pg} {
+		if !strings.Contains(l, "every server with a snapshot in the port feed needs its copy here") || strings.Contains(l, "is only logged") {
+			t.Errorf("start lines with the feed:\n%s", l)
+		}
+	}
+	off := routerStartupLines(routerStartup{Listen: "127.0.0.1:3309", MetricsAddr: "127.0.0.1:9091"})
+	if !strings.Contains(off, "is only logged") {
+		t.Errorf("start lines without the feed changed:\n%s", off)
+	}
+	for _, l := range strings.Split(mysql+pg, "\n") {
+		if strings.Contains(l, "readyz") {
+			t.Log(l)
+		}
+	}
+	if strings.Contains(pg, "MySQL") {
+		t.Errorf("the PostgreSQL router's start lines name MySQL:\n%s", pg)
+	}
+}

@@ -912,6 +912,8 @@ func (p *routerPort) serve(ctx context.Context) error {
 
 // routerStartup is what the router says when it starts.
 type routerStartup struct {
+	// Feed: the copies come from the port feed (port_feed_mirror.go).
+	Feed bool
 	Listen      string
 	Pool        console.SQLPool
 	MemoryLimit string
@@ -1016,7 +1018,7 @@ func routerStartupLines(u routerStartup) string {
 	}
 	b.WriteString(drainLine("Router", u.DrainTimeout, "error 1053 (server shutdown)"))
 	if u.MetricsAddr != "" {
-		fmt.Fprintf(&b, "Router: http://%s%s answers 200 while the port is open and the copies can be read here (one that cannot among others is only logged), and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", u.MetricsAddr, readyzPath)
+		fmt.Fprintf(&b, "Router: http://%s%s answers 200 while the port is open and the copies can be read here %s, and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", u.MetricsAddr, readyzPath, readyzCopiesWords(u.Feed))
 	}
 	for _, line := range u.Ignored {
 		b.WriteString("Router: " + line + ".\n")
@@ -1269,7 +1271,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		ServersFile: st.ServersFile, ServersExists: statErr == nil, Servers: srv.ServerCount(),
 		PortFile: routerPortFile(st), Token: st.Token != "", MaxWait: st.MaxWait, Ignored: routerIgnoredEnv(), InContainer: inContainer(),
 		StatementTable: st.StatementTable, MetricsAddr: st.MetricsAddr, TLS: st.TLS, TLSPending: st.pendingCert != nil,
-		DrainTimeout: st.DrainTimeout,
+		DrainTimeout: st.DrainTimeout, Feed: st.Feed.on(),
 	}))
 	if p := st.TLS.ValidityProblem(time.Now()); p != "" {
 		// In the log as well: the startup lines are plain text on stderr.

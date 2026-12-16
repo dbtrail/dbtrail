@@ -143,6 +143,15 @@ func feedMirrorFromFlags(cmd *cobra.Command, envS3, envDir, stateDir string) (fe
 	return feedMirrorFrom(s3Name, s3, dirName, dir, stateDir)
 }
 
+// readyzCopiesWords is the part of the /readyz start line about the copies:
+// with the feed, each router holds its own, so every one counts.
+func readyzCopiesWords(feed bool) string {
+	if feed {
+		return "(every server with a snapshot in the port feed needs its copy here, readable)"
+	}
+	return "(one that cannot among others is only logged)"
+}
+
 // insideDir reports whether path is dir or below it.
 func insideDir(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
@@ -347,7 +356,10 @@ func (f *feedMirror) sweep(want, held map[string]bool) {
 // removeCopy deletes dir, server id's copy, if it is shown to be a copy of
 // this feed's root for id.
 func (f *feedMirror) removeCopy(id, dir string) {
-	if ownFolder(dir) != "" {
+	if why := ownFolder(dir); why != "" {
+		if _, err := os.Lstat(dir); err == nil {
+			warnCopyMirrorSweepOnce(dir, "port feed mirror: the copy of a server no longer in the registry is left as it is, because its folder cannot be trusted", why)
+		}
 		return
 	}
 	b, err := os.ReadFile(filepath.Join(dir, copymirror.SourceFile))
@@ -665,7 +677,7 @@ func (f *feedMirror) readiness(now time.Time) (reasons, notes []string) {
 		notes = append(notes, fmt.Sprintf("%s: nothing is published in the port feed yet, so there is no copy here and the source answers", countOfServers(nothing)))
 	}
 	if behind > 0 {
-		notes = append(notes, fmt.Sprintf("%s: the port feed cannot be read; the copy here is answered from, and may be behind", countOfServers(behind)))
+		notes = append(notes, fmt.Sprintf("%s: the port feed cannot be read; statements are answered from the copy here, which may be behind", countOfServers(behind)))
 	}
 	return reasons, notes
 }
