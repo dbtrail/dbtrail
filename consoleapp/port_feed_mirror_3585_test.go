@@ -451,7 +451,7 @@ func TestFeedMirror_aHungFeedIsGivenUp_3585(t *testing.T) {
 	}
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
+func waitFeed(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for !cond() {
@@ -503,7 +503,7 @@ func TestFeedMirror_passFollowsTheRegistry_3585(t *testing.T) {
 	stray := mk("stray6", "", true)
 
 	go ft.f.run(ctx)
-	waitFor(t, "both copies", func() bool {
+	waitFeed(t, "both copies", func() bool {
 		return ft.f.state("a1").local != "" && ft.f.state("b2").local != ""
 	})
 	if ft.syncCount("pg3") != 0 {
@@ -512,7 +512,7 @@ func TestFeedMirror_passFollowsTheRegistry_3585(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "pg3")); err == nil {
 		t.Error("a folder was made for the other family's server")
 	}
-	waitFor(t, "the sweep", func() bool { _, err := os.Stat(old); return errors.Is(err, os.ErrNotExist) })
+	waitFeed(t, "the sweep", func() bool { _, err := os.Stat(old); return errors.Is(err, os.ErrNotExist) })
 	if _, err := os.Stat(empty); !errors.Is(err, os.ErrNotExist) {
 		t.Error("an empty folder among the copies was left")
 	}
@@ -527,8 +527,8 @@ func TestFeedMirror_passFollowsTheRegistry_3585(t *testing.T) {
 	ft.mu.Lock()
 	ft.ids = []string{"a1", "pg3"}
 	ft.mu.Unlock()
-	waitFor(t, "b2's copy removed", func() bool { _, err := os.Stat(b2); return errors.Is(err, os.ErrNotExist) })
-	waitFor(t, "b2's goroutine gone", func() bool {
+	waitFeed(t, "b2's copy removed", func() bool { _, err := os.Stat(b2); return errors.Is(err, os.ErrNotExist) })
+	waitFeed(t, "b2's goroutine gone", func() bool {
 		ft.f.mu.Lock()
 		defer ft.f.mu.Unlock()
 		return ft.f.servers["b2"] == nil
@@ -537,7 +537,7 @@ func TestFeedMirror_passFollowsTheRegistry_3585(t *testing.T) {
 	ft.mu.Lock()
 	ft.ids = []string{"a1", "b2", "pg3"}
 	ft.mu.Unlock()
-	waitFor(t, "b2 back", func() bool { return ft.f.state("b2").local != "" })
+	waitFeed(t, "b2 back", func() bool { return ft.f.state("b2").local != "" })
 
 	cancel()
 	done := make(chan struct{})
@@ -662,12 +662,12 @@ func TestPortReadiness_coldRouterBecomesReady_3585(t *testing.T) {
 	defer func() { cancel(); ft.f.wg.Wait() }()
 	go ft.f.run(ctx)
 	check := func() portReadyDoc { return readyFor(ft.f, time.Now(), nil, 0).check() }
-	waitFor(t, "the first poll", func() bool { return !ft.f.state("a1").checkedAt.IsZero() })
+	waitFeed(t, "the first poll", func() bool { return !ft.f.state("a1").checkedAt.IsZero() })
 	if doc := check(); doc.Ready {
 		t.Fatalf("downloading the first copy: %+v, want not ready", doc)
 	}
 	close(gate)
-	waitFor(t, "ready", func() bool { return check().Ready })
+	waitFeed(t, "ready", func() bool { return check().Ready })
 }
 
 // The /readyz start line says what counts with the feed: every copy here.
