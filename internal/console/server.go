@@ -316,14 +316,6 @@ type Config struct {
 	// the Snapshots page. Set with FillsCopyMirrors; nil elsewhere, and the
 	// page then says only what the disk says.
 	CopyMirror CopyMirrorReporter
-	// PortFeedMirrorRoot is where a router keeps its own copies of the
-	// servers' snapshots, brought from the port feed in S3 (#3585, the
-	// router's --port-feed-dir): <root>/<server id> each
-	// (PortFeedMirrorDir). Set, SQL on the copy reads every registry server
-	// from there and from nowhere else, its snapshot folder included: a
-	// server with no copy there yet is refused as not here yet. "" (every
-	// other process): as before.
-	PortFeedMirrorRoot string
 	// AuthPath locates the console credential file (username + bcrypt hash,
 	// written by `bintrail-console user set-password`). Empty means
 	// DefaultAuthPath(). A missing file means password login is not
@@ -1067,7 +1059,6 @@ func New(cfg Config) (*Server, error) {
 	s.drafts = NewDraftStore(DefaultConnectDraftPath(s.cm.reg.Path()))
 	s.managedTok.initFromDisk(mcpTokenPath, mcpTokFile)
 	s.cm.hideBoot = cfg.HideBoot
-	s.cm.portFeedMirrorRoot = cfg.PortFeedMirrorRoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
 	s.bootSourceFlavor = cfg.BootSourceFlavor
 	// The process flags are the command-line server's location. They back

@@ -69,31 +69,7 @@ func OpenS3(ctx context.Context, bucket string) (Store, error) {
 }
 
 func (s *s3Store) GetSmall(ctx context.Context, key string, max int64) ([]byte, bool, error) {
-	body, found, err := storage.GetSmallObject(ctx, s.client, s.bucket, key, max)
-	if err == nil && !found {
-		// storage.GetSmallObject reads every 404 as a missing key, and a
-		// bucket that does not exist answers 404 too (NoSuchBucket). For
-		// the feed that is not "nothing published": a reader (the routers'
-		// /readyz, #3585) would call a misspelled bucket ready. Asked only
-		// when the key is missing, one request more.
-		if _, herr := s.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(s.bucket)}); herr != nil && bucketMissing(herr) {
-			return nil, false, fmt.Errorf("get s3://%s/%s: the bucket does not exist: %w", s.bucket, key, herr)
-		}
-	}
-	return body, found, err
-}
-
-// bucketMissing reports whether err from HeadBucket says the bucket is not
-// there (404, NoSuchBucket or NotFound). Anything else (a refusal, a network
-// error) is not taken as an answer: the key's own read decided.
-func bucketMissing(err error) bool {
-	var nb *types.NoSuchBucket
-	var nf *types.NotFound
-	if errors.As(err, &nb) || errors.As(err, &nf) {
-		return true
-	}
-	var re *smithyhttp.ResponseError
-	return errors.As(err, &re) && re.Response != nil && re.Response.StatusCode == 404
+	return storage.GetSmallObject(ctx, s.client, s.bucket, key, max)
 }
 
 func (s *s3Store) Exists(ctx context.Context, key string) (bool, error) {

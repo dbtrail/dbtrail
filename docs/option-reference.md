@@ -1021,24 +1021,6 @@ When the router is stopped (SIGTERM), how long the statements still running have
 - Environment variable: `BINTRAIL_ROUTER_DRAIN_TIMEOUT`
 - Read by: router.
 
-### `router-port-feed-s3`
-
-The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_ROUTER_PORT_FEED_DIR, the router keeps its own copy of each of its servers on its own disk, brought from &lt;prefix&gt;/&lt;server id&gt;/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.
-
-- Default: off: the copies are read from the state folder.
-- Example: `router-port-feed-s3 = s3://acme-dbtrail/port-feed/`
-- Environment variable: `BINTRAIL_ROUTER_PORT_FEED_S3`
-- Read by: router.
-
-### `router-port-feed-dir`
-
-With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
-
-- Default: none: required with BINTRAIL_ROUTER_PORT_FEED_S3.
-- Example: `router-port-feed-dir = /var/lib/dbtrail-router/copies`
-- Environment variable: `BINTRAIL_ROUTER_PORT_FEED_DIR`
-- Read by: router.
-
 ### `router-statement-table`
 
 When true, the router keeps a table of every statement shape each side answered (how many times, how long, how many failed; values blanked but table and column names kept) and publishes it on the metrics address' /status. Whoever reaches that address, with router-status-token when one is set, can read the table and column names your clients query.
@@ -1165,24 +1147,6 @@ When the PostgreSQL router is stopped (SIGTERM), how long the statements still r
 - Default: 30s.
 - Example: `pg-router-drain-timeout = 20s`
 - Environment variable: `BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT`
-- Read by: pg-router.
-
-### `pg-router-port-feed-s3`
-
-The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_PG_ROUTER_PORT_FEED_DIR, the PostgreSQL router keeps its own copy of each of its servers on its own disk, brought from &lt;prefix&gt;/&lt;server id&gt;/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.
-
-- Default: off: the copies are read from the state folder.
-- Example: `pg-router-port-feed-s3 = s3://acme-dbtrail/port-feed/`
-- Environment variable: `BINTRAIL_PG_ROUTER_PORT_FEED_S3`
-- Read by: pg-router.
-
-### `pg-router-port-feed-dir`
-
-With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
-
-- Default: none: required with BINTRAIL_PG_ROUTER_PORT_FEED_S3.
-- Example: `pg-router-port-feed-dir = /var/lib/dbtrail-pg-router/copies`
-- Environment variable: `BINTRAIL_PG_ROUTER_PORT_FEED_DIR`
 - Read by: pg-router.
 
 ### `pg-router-memory-wait`

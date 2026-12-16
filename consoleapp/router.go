@@ -107,7 +107,6 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.String("tls-cert", "", "Certificate file (PEM, its chain after it if it has one) the MySQL port offers to clients that ask for encryption, so they can verify it (--ssl-mode=VERIFY_CA or VERIFY_IDENTITY). Requires --tls-key. Unset, the port serves the certificate DBTrail made for it (beside the port's settings, the same across restarts; bintrail-console port cert prints it for clients to check), or, until the capture service has made it (a new installation), one made up at start that no client can verify, and DBTrail's from the moment it is made, without a restart. Read when the router starts: restart it to serve a renewed certificate. Env BINTRAIL_ROUTER_TLS_CERT.")
 	f.String("tls-key", "", "Private key file (PEM, not encrypted) of --tls-cert. Requires --tls-cert. Env BINTRAIL_ROUTER_TLS_KEY.")
 	f.String("drain-timeout", defaultDrainTimeout.String(), "When the router is stopped (SIGTERM), how long the statements still running have to finish, e.g. 30s or 2m. It first reports itself not ready (/readyz), takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0: stop them at once, still with 1053. A second SIGTERM stops them at once too. Whatever stops the router (docker compose's stop_grace_period, Kubernetes' terminationGracePeriodSeconds, systemd's TimeoutStopSec) must wait a few seconds longer than this. Env BINTRAIL_ROUTER_DRAIN_TIMEOUT.")
-	addFeedMirrorFlags(cmd, "BINTRAIL_ROUTER_PORT_FEED_S3", "BINTRAIL_ROUTER_PORT_FEED_DIR")
 	f.Bool("route-read-only", true, "On unless set to false (--route-read-only=false, BINTRAIL_CONSOLE_ROUTE_READ_ONLY=0). Refuse every statement that is not a read, and never send it to the source. It reads the statement's text, so it cannot see a stored function that writes: the forwarding account's grants are the guard for that. Env BINTRAIL_CONSOLE_ROUTE_READ_ONLY.")
 	f.Float64("route-cost-threshold", def.CostThreshold, "A SELECT whose plan query_cost is at least this goes to the copy (a point lookup costs about 1; a full scan over 200k rows about 20000). 0 disables the cost rule. Env BINTRAIL_CONSOLE_ROUTE_COST_THRESHOLD.")
 	f.Int64("route-scan-rows", def.ScanRows, "A SELECT whose plan has a full table scan over at least this many rows goes to the copy (on a MariaDB source, whose plans carry no comparable cost, a full index scan too, a range of an index over at least this many rows unless a LIMIT under it ends the read, and a plan whose joins read at least this many rows in all). 0 disables the scan rule. Env BINTRAIL_CONSOLE_ROUTE_SCAN_ROWS.")
@@ -153,9 +152,6 @@ type routerSettings struct {
 	DrainTimeout time.Duration
 	// drain is the router's stop, made from DrainTimeout where it starts.
 	drain *portDrain
-	// Feed is where the router brings its copies from (port_feed_mirror.go,
-	// #3585); off, it reads them from the state folder.
-	Feed feedMirrorSettings
 }
 
 // routerSettingsFrom resolves the router's flags with the environment, a
@@ -187,10 +183,6 @@ func routerSettingsFrom(cmd *cobra.Command) (routerSettings, error) {
 	}
 	if st.ServersFile == "" {
 		st.ServersFile = console.DefaultRegistryPath()
-	}
-	var feedErr error
-	if st.Feed, feedErr = feedMirrorFromFlags(cmd, "BINTRAIL_ROUTER_PORT_FEED_S3", "BINTRAIL_ROUTER_PORT_FEED_DIR", filepath.Dir(st.ServersFile)); feedErr != nil {
-		return st, feedErr
 	}
 	if _, port, err := net.SplitHostPort(st.Listen); err != nil {
 		return st, fmt.Errorf("--listen %q is not an address: want host:port, e.g. %s", st.Listen, defaultRouterListen)
@@ -414,9 +406,6 @@ func newRouterConsole(st routerSettings, pool console.SQLPool) (*console.Server,
 		// copy's tables do not read it. Time travel and the events view
 		// do, and fail then with the reason.
 		LazyIndex: true,
-		// The copies this router brings from the port feed, "" when it
-		// reads them from the state folder.
-		PortFeedMirrorRoot: st.Feed.Dir,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -912,8 +901,6 @@ func (p *routerPort) serve(ctx context.Context) error {
 
 // routerStartup is what the router says when it starts.
 type routerStartup struct {
-	// Feed: the copies come from the port feed (port_feed_mirror.go).
-	Feed bool
 	Listen      string
 	Pool        console.SQLPool
 	MemoryLimit string
@@ -1018,7 +1005,7 @@ func routerStartupLines(u routerStartup) string {
 	}
 	b.WriteString(drainLine("Router", u.DrainTimeout, "error 1053 (server shutdown)"))
 	if u.MetricsAddr != "" {
-		fmt.Fprintf(&b, "Router: http://%s%s answers 200 while the port is open and the copies can be read here %s, and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", u.MetricsAddr, readyzPath, readyzCopiesWords(u.Feed))
+		fmt.Fprintf(&b, "Router: http://%s%s answers 200 while the port is open and the copies can be read here (one that cannot among others is only logged), and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", u.MetricsAddr, readyzPath)
 	}
 	for _, line := range u.Ignored {
 		b.WriteString("Router: " + line + ".\n")
@@ -1231,24 +1218,9 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		cfg.Admin = newAdminLogin(srv, st.ConsoleURL)
 	}
 	port := &routerPort{srv: srv, addr: st.Listen, cfg: cfg, poll: console.DefaultFollowInterval, out: os.Stderr}
-	// This port's servers are the MySQL and MariaDB ones: a PostgreSQL
-	// server's copy is read through pg-router.
-	notPostgres := func(id string) bool { return !srv.SourceIsPostgres(id) }
-	// The copies from the port feed, with or without a status address:
-	// statements read them either way.
-	feed := newFeedMirror(st.Feed, srv, notPostgres)
-	if feed != nil {
-		fctx, stopFeed := context.WithCancel(ctx)
-		feedDone := make(chan struct{})
-		go func() { defer close(feedDone); feed.run(fctx) }()
-		// Once the port is done: rounds still running are stopped and
-		// waited for, so none is cut by the process ending under it (a
-		// stopped round leaves a download the next start goes on with).
-		defer func() { stopFeed(); <-feedDone }()
-	}
 	if st.MetricsAddr != "" {
 		last := &routerCopySnapshots{}
-		ready := &portReadiness{drain: st.drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last, feed: feed}
+		ready := &portReadiness{drain: st.drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last}
 		// /status guarded by its token, or this machine only (#3637).
 		stopMetrics, err := startRouterMetrics(st.MetricsAddr, map[string]http.Handler{
 			"GET " + routerStatusPath: resolveCopyAgesFirst(srv.ResolveCopyAges, routerStatusHandler(st, srv.RouterNumbers, last)),
@@ -1262,6 +1234,9 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 			// Kept up until the drain is over: /readyz says not ready
 			// through it.
 			defer stopMetrics()
+			// This port's servers are the MySQL and MariaDB ones: a
+			// PostgreSQL server's copy is read through pg-router.
+			notPostgres := func(id string) bool { return !srv.SourceIsPostgres(id) }
 			go followCopyStates(ctx, srv.CopyStates, notPostgres, routerCopySnapshotEvery, last, copySnapshotMetric())
 		}
 	}
@@ -1271,7 +1246,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		ServersFile: st.ServersFile, ServersExists: statErr == nil, Servers: srv.ServerCount(),
 		PortFile: routerPortFile(st), Token: st.Token != "", MaxWait: st.MaxWait, Ignored: routerIgnoredEnv(), InContainer: inContainer(),
 		StatementTable: st.StatementTable, MetricsAddr: st.MetricsAddr, TLS: st.TLS, TLSPending: st.pendingCert != nil,
-		DrainTimeout: st.DrainTimeout, Feed: st.Feed.on(),
+		DrainTimeout: st.DrainTimeout,
 	}))
 	if p := st.TLS.ValidityProblem(time.Now()); p != "" {
 		// In the log as well: the startup lines are plain text on stderr.
@@ -1280,7 +1255,6 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 	fmt.Fprint(os.Stderr, routerFreshnessLine(console.SQLModeSetting()))
 	fmt.Fprint(os.Stderr, routerFreshServersLine(srv.FreshServerNames(), pool.Workers, pool.FreshWorkers))
 	fmt.Fprint(os.Stderr, routerAdminLine(st.ConsoleURL))
-	fmt.Fprint(os.Stderr, feedMirrorStartLine(st.Feed, "BINTRAIL_ROUTER_PORT_FEED_S3", os.Getenv("BINTRAIL_PORT_FEED_S3") != ""))
 	fmt.Fprint(os.Stderr, certLine)
 	fmt.Fprint(os.Stderr, awsKeysLine)
 	// The files are followed until the port is done, its stop included.

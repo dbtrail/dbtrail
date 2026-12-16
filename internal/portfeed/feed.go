@@ -116,24 +116,15 @@ func segments(prefix string) []string {
 // A server id that cannot be one path segment of its own is refused: the
 // root of one server must never be inside another's, or hold the feed's own
 // objects.
-func (f *Feed) Root(serverID string) (string, error) { return RootOf(f.prefix, serverID) }
-
-// RootOf is Feed.Root for a prefix given as ParseURL returns it: what a
-// reader of the feed (the routers' mirror, #3585) asks for, the same key a
-// feed writes.
-func RootOf(prefix, serverID string) (string, error) {
+func (f *Feed) Root(serverID string) (string, error) {
 	if err := checkServerID(serverID); err != nil {
 		return "", err
 	}
-	if prefix == "" {
+	if f.prefix == "" {
 		return serverID, nil
 	}
-	return prefix + "/" + serverID, nil
+	return f.prefix + "/" + serverID, nil
 }
-
-// ParseURL is the bucket and the key prefix of a feed's s3:// URL, cleaned as
-// New cleans it: s3://b/feed/ and s3://b//feed are s3://b/feed.
-func ParseURL(raw string) (bucket, prefix string, err error) { return parseURL(raw) }
 
 func checkServerID(id string) error {
 	bad := id == "" || len(id) > 128 || id[0] == '.' || id[0] == '_'
