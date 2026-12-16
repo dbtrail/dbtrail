@@ -1024,6 +1024,27 @@
 # Read by: router.
 #router-drain-timeout = 20s
 
+# The S3 prefix the capture service publishes each server's newest snapshot to
+# (watch's port-feed-s3). Set with router-port-feed-dir, the router keeps its
+# own copy of each of its servers on its own disk, brought from
+# <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and reads
+# SQL on the copy only from those copies, never from the state folder. A
+# server with no copy yet is answered by its source where the port forwards,
+# and /readyz says not ready while a server with a snapshot published has
+# none. The servers file, the port's settings and its certificate are still
+# read from the state folder. port-feed-s3 alone does not turn this on.
+# Default: off: the copies are read from the state folder.
+# Read by: router.
+#router-port-feed-s3 = s3://acme-dbtrail/port-feed/
+
+# With router-port-feed-s3: the folder on this machine's own disk for the
+# copies, a full path outside the state folder, one folder per server. Up to
+# two snapshots per server are kept, plus one being downloaded, and 1 GB is
+# always left free.
+# Default: none: required with router-port-feed-s3.
+# Read by: router.
+#router-port-feed-dir = /var/lib/dbtrail-router/copies
+
 # When true, the router keeps a table of every statement shape each side
 # answered (how many times, how long, how many failed; values blanked but
 # table and column names kept) and publishes it on the metrics address'
@@ -1145,6 +1166,27 @@
 # Default: 30s.
 # Read by: pg-router.
 #pg-router-drain-timeout = 20s
+
+# The S3 prefix the capture service publishes each server's newest snapshot to
+# (watch's port-feed-s3). Set with pg-router-port-feed-dir, the PostgreSQL
+# router keeps its own copy of each of its servers on its own disk, brought
+# from <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and
+# reads SQL on the copy only from those copies, never from the state folder. A
+# server with no copy yet is answered by its source where the port forwards,
+# and /readyz says not ready while a server with a snapshot published has
+# none. The servers file, the port's settings and its certificate are still
+# read from the state folder. port-feed-s3 alone does not turn this on.
+# Default: off: the copies are read from the state folder.
+# Read by: pg-router.
+#pg-router-port-feed-s3 = s3://acme-dbtrail/port-feed/
+
+# With pg-router-port-feed-s3: the folder on this machine's own disk for the
+# copies, a full path outside the state folder, one folder per server. Up to
+# two snapshots per server are kept, plus one being downloaded, and 1 GB is
+# always left free.
+# Default: none: required with pg-router-port-feed-s3.
+# Read by: pg-router.
+#pg-router-port-feed-dir = /var/lib/dbtrail-router/copies
 
 # How long a report in the PostgreSQL router waits, when another runs on the
 # copy, for the machine to have memory available for both, up to 1m, written
