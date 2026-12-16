@@ -338,7 +338,10 @@ func (f *feedMirror) pass(ctx context.Context) {
 func (f *feedMirror) sweep(want, held map[string]bool) {
 	entries, err := os.ReadDir(f.set.Dir)
 	if err != nil {
-		return // the folder not made yet; run said why
+		if !errors.Is(err, os.ErrNotExist) { // not made yet: run said why
+			warnCopyMirrorSweepOnce(f.set.Dir, "port feed mirror: the folder of the copies cannot be read, so copies no server uses are not removed", err.Error())
+		}
+		return
 	}
 	if why := ownFolder(f.set.Dir); why != "" {
 		warnCopyMirrorSweepOnce(f.set.Dir, "port feed mirror: copies no server uses are not removed, because the folder that holds them cannot be trusted", why)
