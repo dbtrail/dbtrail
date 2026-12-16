@@ -76,11 +76,15 @@ func TestPublish_liveS3RoundTrip(t *testing.T) {
 		if i > 0 && (res.FilesCopied != 2 || res.CopyFallbacks != 0) {
 			t.Errorf("publish %s copied %d with %d fallbacks, want the 2 unchanged tables copied inside the bucket", v, res.FilesCopied, res.CopyFallbacks)
 		}
+		// What the routers poll (#3585, PR 5), through the same path.
+		if name, found, err := ReadNewest(ctx, store, root); err != nil || !found || name != names[i] {
+			t.Errorf("ReadNewest after %s = %q %v %v, want %s", v, name, found, err, names[i])
+		}
 		src, err := copymirror.OpenS3(ctx, srcURL, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		mr, err := copymirror.Sync(ctx, copymirror.Config{Dir: dir, Source: src, SourceName: srcURL, Headroom: -1})
+		mr, err := copymirror.Sync(ctx, copymirror.Config{Dir: dir, Source: src, SourceName: srcURL, Headroom: -1, KeepTarget: true})
 		if err != nil {
 			t.Fatalf("mirror after %s: %v (%+v)", v, err, mr)
 		}
@@ -94,6 +98,18 @@ func TestPublish_liveS3RoundTrip(t *testing.T) {
 	bucketRoot, _ := store.ListDirs(ctx, root+"/")
 	if strings.Join(bucketRoot, ",") != strings.Join(names[1:], ",") {
 		t.Errorf("the root holds %v, want %v", bucketRoot, names[1:])
+	}
+	// A root nothing was published to reads as nothing published; a bucket
+	// that does not exist is an error, never "nothing published".
+	if name, found, err := ReadNewest(ctx, store, root+"-nothing-here"); err != nil || found || name != "" {
+		t.Errorf("ReadNewest on an empty root = %q %v %v, want not found", name, found, err)
+	}
+	if nb, err := OpenS3(ctx, "dbtrail-no-such-bucket-3585-"+strings.ToLower(time.Now().UTC().Format("20060102150405"))); err == nil {
+		_, found, err := ReadNewest(ctx, nb, "feed/x")
+		t.Logf("ReadNewest on a bucket that does not exist: found=%v err=%v", found, err)
+		if err == nil {
+			t.Error("a bucket that does not exist reads as nothing published")
+		}
 	}
 	ptr, _, err := storageGet(ctx, store, root+"/_NEWEST")
 	if err != nil || strings.TrimSpace(ptr) != names[2] {
