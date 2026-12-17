@@ -900,22 +900,32 @@ func TestProbeBloomSkip_panicOnTheBlockReadAfterAWrongGuess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	x := bloom.XXH64{}.Sum64([]byte("nope"))
+	// A key whose block under the wrong guess differs from its real
+	// block in some row group, so a read happens outside the guessed ones.
+	var key string
 	real := map[int64]bool{}
-	differs := false
-	for _, r := range filterRegions(t, b) {
-		br := bytes.NewReader(b[r[0] : r[0]+r[1]])
-		var h format.BloomFilterHeader
-		if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(br)).Decode(&h); err != nil {
-			t.Fatal(err)
+	for i := 0; key == "" && i < 1000; i++ {
+		k := "nope-" + strconv.Itoa(i)
+		x := bloom.XXH64{}.Sum64([]byte(k))
+		offs := map[int64]bool{}
+		differs := false
+		for _, r := range filterRegions(t, b) {
+			br := bytes.NewReader(b[r[0] : r[0]+r[1]])
+			var h format.BloomFilterHeader
+			if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(br)).Decode(&h); err != nil {
+				t.Fatal(err)
+			}
+			hdr := r[1] - int64(br.Len())
+			n := int64(h.NumBytes)
+			offs[r[0]+hdr+splitBlockOffset(n, x)] = true
+			differs = differs || splitBlockOffset(n, x) != splitBlockOffset(n+32, x)
 		}
-		hdr := r[1] - int64(br.Len())
-		n := int64(h.NumBytes)
-		real[r[0]+hdr+splitBlockOffset(n, x)] = true
-		differs = differs || splitBlockOffset(n, x) != splitBlockOffset(n+32, x)
+		if differs {
+			key, real = k, offs
+		}
 	}
-	if !differs {
-		t.Fatal("fixture: the wrong guess reads the same blocks; pick another key")
+	if key == "" {
+		t.Fatal("fixture: no key reads a different block under the wrong guess")
 	}
 	// Move every page 32 bytes later in the footer only: each filter
 	// region looks 32 bytes longer, so the guess is one block too big and
@@ -944,11 +954,11 @@ func TestProbeBloomSkip_panicOnTheBlockReadAfterAWrongGuess(t *testing.T) {
 	out = append(out, "PAR1"...)
 	f := newFakeS3()
 	f.put("bkt/x/events.parquet", out)
-	if skip, err := probeBloomSkipSafe(context.Background(), f, "s3://bkt/x/events.parquet", []string{"nope"}, false); err != nil || !skip {
+	if skip, err := probeBloomSkipSafe(context.Background(), f, "s3://bkt/x/events.parquet", []string{key}, false); err != nil || !skip {
 		t.Fatalf("without a panic: skip = %v, err = %v; want a skip (the header corrects the guess)", skip, err)
 	}
 	f.panicAtOffsets = real
-	skip, err := probeBloomSkipSafe(context.Background(), f, "s3://bkt/x/events.parquet", []string{"nope"}, false)
+	skip, err := probeBloomSkipSafe(context.Background(), f, "s3://bkt/x/events.parquet", []string{key}, false)
 	if skip || err == nil || !strings.Contains(err.Error(), "panicked") {
 		t.Errorf("skip = %v, err = %v; want a download and a panic error", skip, err)
 	}
