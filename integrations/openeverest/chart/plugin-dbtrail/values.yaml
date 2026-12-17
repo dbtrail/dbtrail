@@ -35,8 +35,11 @@ dbtrail:
   # The OpenEverest cluster name of the cluster DBTrail runs in: instances of
   # other clusters are not matched to its servers.
   k8sCluster: main
-  # The namespace and the port's Service, for the connection line.
-  namespace: dbtrail
+  # DBTrail's namespace: where its saved host names without a namespace
+  # resolve, and the connection line's. Empty: read from url
+  # (<name>.<namespace>.svc...), else unknown, and such matches are unsure.
+  namespace: ""
+  # The port's Service, for the connection line.
   portHost: ""
   # The publication DBTrail reads on PostgreSQL.
   publication: bintrail_pub
@@ -56,5 +59,8 @@ resources:
 # How the checks connect to the database (they send its password, so never in
 # plain text): verify checks the server against the CA the database
 # publishes, and does not connect when it publishes none; encrypt requires
-# TLS without verifying the server.
+# TLS without verifying the server. encrypt protects against someone who
+# only listens, not against someone in the middle: on MySQL such a server can
+# take the database's password (on PostgreSQL the password and its md5 hash
+# are refused, and SCRAM does not hand it over).
 databaseTLS: verify

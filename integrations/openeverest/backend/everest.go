@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,7 +14,8 @@ import (
 	"time"
 )
 
-const everestRequestTimeout = 10 * time.Second
+// everestRequestTimeout bounds each call to the Everest API (a var for tests).
+var everestRequestTimeout = 5 * time.Second
 
 // everestAPIURL is the Everest API the backend calls with the user's token.
 func everestAPIURL() string {
@@ -72,7 +74,8 @@ type everestClient struct {
 }
 
 func newEverestClient(baseURL string) *everestClient {
-	return &everestClient{baseURL: baseURL, http: &http.Client{Timeout: everestRequestTimeout}}
+	// Each call carries its own deadline (get), read when it is made.
+	return &everestClient{baseURL: baseURL, http: &http.Client{}}
 }
 
 func (c *everestClient) instancePath(ref instanceRef) string {
@@ -81,8 +84,10 @@ func (c *everestClient) instancePath(ref instanceRef) string {
 }
 
 // get calls the Everest API as the user, so the user's own permissions
-// decide what the plugin may read.
-func (c *everestClient) get(ctx context.Context, token, apiURL string, out any) error {
+// decide what the plugin may read. step names what is read, for the error.
+func (c *everestClient) get(ctx context.Context, token, apiURL, step string, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, everestRequestTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return err
@@ -91,8 +96,12 @@ func (c *everestClient) get(ctx context.Context, token, apiURL string, out any) 
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// The token travels in a header, never in the URL this error names.
-		log.Printf("everest API: %v", err)
-		return &statusError{status: http.StatusBadGateway, message: "the OpenEverest API does not answer"}
+		log.Printf("everest API, %s: %v", step, err)
+		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+			return &statusError{status: http.StatusGatewayTimeout,
+				message: fmt.Sprintf("the OpenEverest API did not answer within %s while reading %s", everestRequestTimeout, step)}
+		}
+		return &statusError{status: http.StatusBadGateway, message: "the OpenEverest API does not answer (reading " + step + ")"}
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -102,17 +111,19 @@ func (c *everestClient) get(ctx context.Context, token, apiURL string, out any) 
 		return &statusError{status: resp.StatusCode, message: http.StatusText(resp.StatusCode)}
 	default:
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return &statusError{status: http.StatusBadGateway, message: fmt.Sprintf("the OpenEverest API answered %d", resp.StatusCode)}
+		log.Printf("everest API, %s: HTTP %d", step, resp.StatusCode)
+		return &statusError{status: http.StatusBadGateway, message: fmt.Sprintf("the OpenEverest API answered %d while reading %s", resp.StatusCode, step)}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out); err != nil {
-		return &statusError{status: http.StatusBadGateway, message: "the OpenEverest API sent an answer that does not decode"}
+		log.Printf("everest API, %s: %v", step, err)
+		return &statusError{status: http.StatusBadGateway, message: "the OpenEverest API sent an answer that does not decode (reading " + step + ")"}
 	}
 	return nil
 }
 
 func (c *everestClient) getInstance(ctx context.Context, token string, ref instanceRef) (*instance, error) {
 	var in instance
-	if err := c.get(ctx, token, c.instancePath(ref), &in); err != nil {
+	if err := c.get(ctx, token, c.instancePath(ref), "the instance", &in); err != nil {
 		return nil, err
 	}
 	return &in, nil
@@ -120,7 +131,7 @@ func (c *everestClient) getInstance(ctx context.Context, token string, ref insta
 
 func (c *everestClient) getConnection(ctx context.Context, token string, ref instanceRef) (*connection, error) {
 	var conn connection
-	if err := c.get(ctx, token, c.instancePath(ref)+"/connection", &conn); err != nil {
+	if err := c.get(ctx, token, c.instancePath(ref)+"/connection", "its connection details", &conn); err != nil {
 		return nil, err
 	}
 	return &conn, nil

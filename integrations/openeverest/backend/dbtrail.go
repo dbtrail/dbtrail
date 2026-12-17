@@ -279,19 +279,13 @@ func matchServers(servers []dbtrailServer, t matchTarget) (out []dbtrailServer, 
 		if sp != port {
 			continue
 		}
+		// A server that captures another database of the same PostgreSQL
+		// instance does not capture this one, however many there are.
+		if t.family == familyPostgres && t.database != "" && s.SourceDatabase != "" && s.SourceDatabase != t.database {
+			continue
+		}
 		out = append(out, s)
 		unsure = unsure || guess
-	}
-	if t.family == familyPostgres && t.database != "" && len(out) > 1 {
-		var same []dbtrailServer
-		for _, s := range out {
-			if s.SourceDatabase == t.database {
-				same = append(same, s)
-			}
-		}
-		if len(same) > 0 {
-			out = same
-		}
 	}
 	return out, unsure
 }

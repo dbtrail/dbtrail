@@ -246,8 +246,10 @@ func caPool(pem string) (*x509.CertPool, error) {
 // mysqlDSN builds the driver config for conn. Verified, it registers a TLS
 // config with the driver and returns its name, to deregister after use (the
 // driver keeps them in a global map). Encrypted, it uses the driver's
-// skip-verify: TLS, never plain. Clear-text password authentication is off
-// either way.
+// skip-verify: TLS, never plain. The mysql_clear_password plugin is off
+// either way, but over TLS the driver still sends the password itself to a
+// caching_sha2_password full authentication: unverified, a server in the
+// middle can take it. That is the price of encrypt, said in the README.
 func mysqlDSN(conn *connection, encrypt bool) (dsn, tlsName string, err error) {
 	cfg := mysql.NewConfig()
 	cfg.User = conn.Username
@@ -330,11 +332,14 @@ func pgURL(conn *connection, database string, encrypt bool) string {
 	}
 	q := url.Values{}
 	if encrypt {
+		// The server is not verified: whoever answers may be someone else,
+		// so neither the password nor its md5 hash (replayable) is sent.
 		q.Set("sslmode", "require")
+		q.Set("require_auth", "!password,!md5")
 	} else {
 		q.Set("sslmode", "verify-full")
+		q.Set("require_auth", "!password")
 	}
-	q.Set("require_auth", "!password")
 	q.Set("connect_timeout", strconv.Itoa(int(probeTimeout/time.Second)))
 	q.Set("application_name", "openeverest-dbtrail-plugin")
 	u.RawQuery = q.Encode()
@@ -368,10 +373,10 @@ func pgConfig(conn *connection, encrypt bool) (*pgx.ConnConfig, error) {
 		}
 		cfg.TLSConfig = &tls.Config{RootCAs: pool, ServerName: conn.Host, MinVersion: tls.VersionTLS12}
 	}
+	// require and verify-full leave pgx no fallback to plain text.
 	if cfg.TLSConfig == nil {
 		return nil, errors.New("no TLS configured for the checks")
 	}
-	cfg.Fallbacks = nil
 	return cfg, nil
 }
 

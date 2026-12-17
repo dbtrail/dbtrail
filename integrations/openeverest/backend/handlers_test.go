@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeEverest answers the two Everest API calls for instance db in ns, in
@@ -445,9 +449,11 @@ func TestStatusEmptyPublication(t *testing.T) {
 }
 
 func TestProbeFailureBadCA(t *testing.T) {
-	got := probeFailure(errBadCA, true, "")
-	if strings.Contains(got, "databaseTLS") || !strings.Contains(got, "does not parse") {
-		t.Errorf("bad CA: %q", got)
+	for _, e := range []error{errBadCA, errNoCA} {
+		// Said as is: no advice, no "could not be read" prefix.
+		if got := probeFailure(fmt.Errorf("probe: %w", e), true, ""); got != "probe: "+e.Error() {
+			t.Errorf("%v: %q", e, got)
+		}
 	}
 }
 
@@ -492,7 +498,7 @@ func TestStatusCAThatDoesNotVerify(t *testing.T) {
 	h.srv.probeMySQL = func(_ context.Context, _ *connection, encrypt bool) (map[string]string, error) {
 		gotEncrypt = encrypt
 		if !encrypt {
-			return nil, errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority (possibly because of \"crypto/rsa: verification error\")")
+			return nil, &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
 		}
 		return goodMySQL(), nil
 	}
@@ -539,12 +545,128 @@ func TestProbeFailureWords(t *testing.T) {
 	if got := probeFailure(timeout, true, ""); !strings.HasPrefix(got, "its settings could not be read: ") {
 		t.Errorf("timeout with a CA: %q", got)
 	}
-	cert := errors.New("x509: certificate signed by unknown authority")
+	cert := fmt.Errorf("connect: %w", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}})
 	if got := probeFailure(cert, false, ""); !strings.HasPrefix(got, "its settings could not be read: ") {
 		t.Errorf("cert error with no CA given: %q", got)
 	}
 	if got := probeFailure(cert, true, ""); !strings.Contains(got, "does not verify") {
 		t.Errorf("cert error with a CA: %q", got)
+	}
+	host := fmt.Errorf("connect: %w", x509.HostnameError{Host: "db"})
+	if got := probeFailure(host, true, ""); !strings.Contains(got, "does not verify") {
+		t.Errorf("hostname error: %q", got)
+	}
+	// A server that asks for a client certificate: no advice to turn
+	// verification off, which would not help.
+	clientCert := fmt.Errorf("remote error: %w", tls.AlertError(116))
+	if got := probeFailure(clientCert, true, ""); strings.Contains(got, "databaseTLS") {
+		t.Errorf("client certificate required: %q", got)
+	}
+	// A message that only mentions certificates is not a verification failure.
+	if got := probeFailure(errors.New("certificate required by server"), true, ""); strings.Contains(got, "databaseTLS") {
+		t.Errorf("the word certificate: %q", got)
+	}
+	if got := probeFailure(fmt.Errorf("query: %w", context.DeadlineExceeded), true, ""); !strings.Contains(got, "did not answer within 5s") {
+		t.Errorf("deadline: %q", got)
+	}
+}
+
+func TestRedact(t *testing.T) {
+	if got := redact("denied for secret-pw here", "secret-pw"); got != "denied for [password] here" {
+		t.Errorf("long: %q", got)
+	}
+	short := redact("Access denied for user 'root' (using password: YES) a", "a")
+	if strings.Contains(short, "Access denied") {
+		t.Errorf("short password: the driver's message was kept: %q", short)
+	}
+	if got := redact("no password in here", "abc"); got != "no password in here" {
+		t.Errorf("absent: %q", got)
+	}
+	if got := redact("x", ""); got != "x" {
+		t.Errorf("empty: %q", got)
+	}
+}
+
+func TestStatusShortPasswordOut(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.ev.conn["password"] = "pw1"
+	h.srv.probeMySQL = func(context.Context, *connection, bool) (map[string]string, error) {
+		return nil, errors.New("Error 1045: denied with pw1")
+	}
+	_, _, body := h.status(t, "namespace=ns&instance=db", "tok")
+	if strings.Contains(body, "pw1") || strings.Contains(body, "1045") {
+		t.Fatalf("answer: %s", body)
+	}
+}
+
+func TestStatusPostgresOtherDatabases(t *testing.T) {
+	for _, servers := range [][]dbtrailServer{
+		{{ID: "o", Name: "billing", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "billing"}},
+		{
+			{ID: "o", Name: "billing", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "billing"},
+			{ID: "p", Name: "audit", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "audit"},
+		},
+	} {
+		h := newHarness(t, "provider-percona-postgresql")
+		h.srv.family = familyPostgres
+		h.ev.conn = map[string]string{"host": "pg-primary.ns.svc", "username": "postgres", "password": "pw-long-enough", "database": "shop", "ca.crt": "published-ca"}
+		h.dt.servers = servers
+		_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+		if d := resp.DBTrail; d.Registered || d.Ambiguous || d.Server != nil {
+			t.Fatalf("%d server(s) of other databases: %+v", len(servers), d)
+		}
+	}
+}
+
+func TestStatusEverestTimeout(t *testing.T) {
+	old := everestRequestTimeout
+	everestRequestTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { everestRequestTimeout = old })
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/connection") {
+			time.Sleep(500 * time.Millisecond)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"providerRef": map[string]any{"name": "percona-xtradb-cluster"}}})
+	}))
+	t.Cleanup(slow.Close)
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.srv.everest = newEverestClient(slow.URL)
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	if !strings.Contains(resp.Capture.Reason, "did not answer within 100ms while reading its connection details") {
+		t.Fatalf("reason: %q", resp.Capture.Reason)
+	}
+}
+
+func TestServiceNamespace(t *testing.T) {
+	cases := map[string]string{
+		"dbtrail.dbtrail.svc.cluster.local": "dbtrail",
+		"dbtrail.tools.svc":                 "tools",
+		"dbtrail.tools":                     "tools",
+		"DBTrail.Tools.svc.cluster.local.":  "tools",
+		"dbtrail":                           "",
+		"10.0.0.1":                          "",
+		"dbtrail.example.com":               "",
+		"a.b.c.d":                           "",
+	}
+	for host, want := range cases {
+		if got := serviceNamespace(host); got != want {
+			t.Errorf("serviceNamespace(%q) = %q, want %q", host, got, want)
+		}
+	}
+	t.Setenv("DBTRAIL_URL", "http://dbtrail.tools.svc.cluster.local:8090")
+	t.Setenv("DBTRAIL_PASSWORD", "pw")
+	t.Setenv("DBTRAIL_NAMESPACE", "")
+	if s, err := config(); err != nil || s.namespace != "tools" {
+		t.Fatalf("from the URL: %v %+v", err, s)
+	}
+	t.Setenv("DBTRAIL_NAMESPACE", "set")
+	if s, err := config(); err != nil || s.namespace != "set" {
+		t.Fatalf("explicit: %v %+v", err, s)
+	}
+	t.Setenv("DBTRAIL_NAMESPACE", "")
+	t.Setenv("DBTRAIL_URL", "http://10.43.0.5:8090")
+	if s, err := config(); err != nil || s.namespace != "" {
+		t.Fatalf("an IP: %v %+v", err, s)
 	}
 }
 

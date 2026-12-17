@@ -90,10 +90,13 @@ server.
 ## Matching a database to a DBTrail server
 
 - A saved server matches when it captures from the same Service and port. A
-  host saved without a namespace is DBTrail's namespace (`dbtrail.namespace`);
-  if that is unknown, the match is reported as unsure.
+  host saved without a namespace is DBTrail's namespace (`dbtrail.namespace`,
+  else read from `dbtrail.url`); if that is unknown, the match is reported as
+  unsure.
+- On PostgreSQL, a server that captures another database of the instance is
+  not a match.
 - When more than one server may capture the database, the tab names them and
-  shows no state or port line. On PostgreSQL the database narrows them first.
+  shows no state or port line.
 - An instance of another OpenEverest cluster than DBTrail's
   (`dbtrail.k8sCluster`, default `main`) is not matched.
 - A database recorded under another host name (an IP address, another cluster
@@ -111,10 +114,17 @@ server.
   reaches DBTrail's web interface over plain http inside the cluster, as the
   DBTrail charts expose it.
 - The checks send the database's password, so they never connect in plain
-  text, and never use clear-text password authentication. With
-  `databaseTLS: verify` (the default) they verify the server against the CA
-  the database publishes, and with no CA they do not connect: the tab says to
-  set `databaseTLS: encrypt`, which requires TLS without verifying the server.
+  text. With `databaseTLS: verify` (the default) they verify the server
+  against the CA the database publishes, and with no CA they do not connect:
+  the tab says to set `databaseTLS: encrypt`, which requires TLS without
+  verifying the server.
+- `encrypt` protects against someone who only listens, not against someone in
+  the middle. On MySQL the driver sends the password inside that unverified
+  TLS (caching_sha2_password), so a server in the middle can take it. On
+  PostgreSQL the password and its md5 hash are refused (`require_auth`), and
+  SCRAM does not hand the password over. The CA that would verify the XtraDB
+  Cluster server (`<name>-ssl-internal`) is not published to the plugin: the
+  Everest Secrets API returns no Secret data.
 
 ## Develop
 

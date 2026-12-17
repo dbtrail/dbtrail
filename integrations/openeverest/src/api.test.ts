@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { clusterOf, getStatus, notRecordedText, otherFamilyText, stateWords, unsupportedText } from './api';
+import {
+  ambiguousText,
+  clusterOf,
+  getStatus,
+  notRecordedText,
+  otherFamilyText,
+  stateWords,
+  unsupportedText,
+} from './api';
 
 describe('stateWords', () => {
   it('calls only running and pending healthy', () => {
@@ -61,5 +69,16 @@ describe('notRecordedText', () => {
     expect(t).toContain('another host name');
     expect(t).toContain('server list');
     expect(notRecordedText(undefined)).toContain("this database's address");
+  });
+});
+
+describe('ambiguousText', () => {
+  it('says "more than one" only when there is more than one', () => {
+    expect(ambiguousText(['a', 'b'])).toContain('More than one');
+    expect(ambiguousText(['a', 'b'])).toContain('a, b');
+    const one = ambiguousText(['shop']);
+    expect(one).not.toContain('More than one');
+    expect(one).toContain('shop');
+    expect(one).toContain('dbtrail.namespace');
   });
 });

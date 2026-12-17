@@ -17,6 +17,7 @@ import {
   Typography,
 } from '@mui/material';
 import {
+  ambiguousText,
   Check,
   getStatus,
   notRecordedText,
@@ -162,10 +163,7 @@ const DBTrailCard = ({ status }: { status: StatusResponse }) => {
     body = <Alert severity="warning">{d.error}</Alert>;
   } else if (d.ambiguous) {
     body = (
-      <Alert severity="warning">
-        More than one DBTrail server may record this database ({(d.candidates ?? []).join(', ')}), so this tab
-        does not say which one does, or show its state. Check them in DBTrail's server list.
-      </Alert>
+      <Alert severity="warning">{ambiguousText(d.candidates ?? [])}</Alert>
     );
   } else if (!d.registered || !d.server) {
     body = (

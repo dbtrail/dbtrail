@@ -91,6 +91,17 @@ export const notRecordedText = (address: string | undefined): string =>
   'domain, or a single node of it. Check DBTrail\'s server list (dbtrail server list in the DBTrail pod) ' +
   'before adding it with dbtrail server add.';
 
+// ambiguousText is what the tab says when it cannot tell which saved server
+// records this database: several match, or one does by a host name whose
+// namespace is unknown.
+export const ambiguousText = (candidates: string[]): string =>
+  candidates.length > 1
+    ? `More than one DBTrail server may record this database (${candidates.join(', ')}), so this tab ` +
+      "does not say which one does, or show its state. Check them in DBTrail's server list."
+    : `The DBTrail server ${candidates[0] ?? ''} may record this database: it was saved with a host name ` +
+      "that names no namespace, and DBTrail's namespace is not set in the plugin (dbtrail.namespace). " +
+      "This tab does not show its state. Check it in DBTrail's server list.";
+
 // unsupportedText is what the tab says on a database DBTrail does not record.
 export const unsupportedText = (provider: string): string =>
   `DBTrail does not record this kind of database (provider ${provider || 'unknown'}).`;

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -115,6 +116,10 @@ func TestPGConfigTLS(t *testing.T) {
 		if strings.Contains(u, "prefer") || strings.Contains(u, "disable") || strings.Contains(u, "allow") {
 			t.Errorf("encrypt %v: a mode that can fall back to plain: %s", encrypt, u)
 		}
+		// Unverified, the md5 hash is refused too: it can be replayed.
+		if md5 := strings.Contains(u, "%21md5"); md5 != encrypt {
+			t.Errorf("encrypt %v: md5 refused %v: %s", encrypt, md5, u)
+		}
 	}
 }
 
@@ -187,7 +192,7 @@ func TestMySQLNoPlainFallback(t *testing.T) {
 			go func(c net.Conn) {
 				defer c.Close()
 				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-				_, _ = c.Write(mysqlHandshakeNoTLS())
+				_, _ = c.Write(mysqlHandshake(false))
 				n, _ := c.Read(make([]byte, 512))
 				plain <- n
 			}(c)
@@ -210,9 +215,9 @@ func TestMySQLNoPlainFallback(t *testing.T) {
 	}
 }
 
-// mysqlHandshakeNoTLS is a protocol 10 handshake whose capabilities lack
-// CLIENT_SSL.
-func mysqlHandshakeNoTLS() []byte {
+// mysqlHandshake is a protocol 10 handshake, offering TLS (CLIENT_SSL) when
+// withTLS.
+func mysqlHandshake(withTLS bool) []byte {
 	const (
 		clientLongPassword   = 0x00000001
 		clientProtocol41     = 0x00000200
@@ -223,6 +228,9 @@ func mysqlHandshakeNoTLS() []byte {
 		capabilitiesWithoutS = clientLongPassword | clientProtocol41 | clientSecureConn | clientPluginAuth | clientConnectWithDB | clientTransactions
 	)
 	caps := uint32(capabilitiesWithoutS)
+	if withTLS {
+		caps |= 0x00000800 // CLIENT_SSL
+	}
 	var p []byte
 	p = append(p, 10)
 	p = append(p, []byte("8.4.8-test")...)
@@ -242,4 +250,151 @@ func mysqlHandshakeNoTLS() []byte {
 	p = append(p, 0)
 	header := []byte{byte(len(p)), byte(len(p) >> 8), byte(len(p) >> 16), 0}
 	return append(header, p...)
+}
+
+// testPKI is a CA and a server certificate it signed for 127.0.0.1.
+type testPKI struct {
+	caPEM  string
+	server tls.Certificate
+}
+
+func newTestPKI(t *testing.T) testPKI {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, _ := x509.ParseCertificate(caDER)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "db"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testPKI{
+		caPEM:  string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})),
+		server: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
+	}
+}
+
+// tlsServer accepts one connection at a time, runs greet (the protocol's own
+// way to start TLS), then the TLS handshake with cert, and reports whether
+// the handshake succeeded.
+func tlsServer(t *testing.T, cert tls.Certificate, greet func(net.Conn) error) (addr string, handshakes chan error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	handshakes = make(chan error, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				if err := greet(c); err != nil {
+					handshakes <- err
+					return
+				}
+				tc := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}})
+				err := tc.Handshake()
+				handshakes <- err
+				if err == nil {
+					_, _ = tc.Read(make([]byte, 512))
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), handshakes
+}
+
+// pgGreet answers a PostgreSQL SSLRequest with S.
+func pgGreet(c net.Conn) error {
+	if _, err := io.ReadFull(c, make([]byte, 8)); err != nil {
+		return err
+	}
+	_, err := c.Write([]byte("S"))
+	return err
+}
+
+// mysqlGreet sends a handshake that offers TLS and reads the client's
+// SSLRequest packet.
+func mysqlGreet(c net.Conn) error {
+	if _, err := c.Write(mysqlHandshake(true)); err != nil {
+		return err
+	}
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return err
+	}
+	n := int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16
+	_, err := io.ReadFull(c, make([]byte, n))
+	return err
+}
+
+func TestPGVerifyRejectsAnotherCA(t *testing.T) {
+	trusted, other := newTestPKI(t), newTestPKI(t)
+	addr, hs := tlsServer(t, other.server, pgGreet)
+	host, port, _ := net.SplitHostPort(addr)
+	conn := &connection{Host: host, Port: port, Username: "u", Password: "secret-password", CA: trusted.caPEM}
+	_, err := probePostgres(context.Background(), conn, "bintrail_pub", false)
+	if err == nil || !certFailure(err) {
+		t.Fatalf("a server signed by another CA: %v", err)
+	}
+	if herr := <-hs; herr == nil {
+		t.Fatal("the TLS handshake succeeded")
+	}
+	if got := probeFailure(err, true, conn.Password); !strings.Contains(got, "does not verify") {
+		t.Errorf("reason: %q", got)
+	}
+
+	// The same server, verified against its own CA: the handshake succeeds.
+	conn.CA = other.caPEM
+	_, _ = probePostgres(context.Background(), conn, "bintrail_pub", false)
+	if herr := <-hs; herr != nil {
+		t.Fatalf("a server signed by the CA it publishes: %v", herr)
+	}
+}
+
+func TestMySQLVerifyRejectsAnotherCA(t *testing.T) {
+	trusted, other := newTestPKI(t), newTestPKI(t)
+	addr, hs := tlsServer(t, other.server, mysqlGreet)
+	host, port, _ := net.SplitHostPort(addr)
+	conn := &connection{Host: host, Port: port, Username: "u", Password: "secret-password", CA: trusted.caPEM}
+	_, err := probeMySQL(context.Background(), conn, false)
+	if err == nil || !certFailure(err) {
+		t.Fatalf("a server signed by another CA: %v", err)
+	}
+	if herr := <-hs; herr == nil {
+		t.Fatal("the TLS handshake succeeded")
+	}
+
+	conn.CA = other.caPEM
+	_, _ = probeMySQL(context.Background(), conn, false)
+	if herr := <-hs; herr != nil {
+		t.Fatalf("a server signed by the CA it publishes: %v", herr)
+	}
 }

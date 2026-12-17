@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,20 @@ func newMux(s *server) *http.ServeMux {
 	return mux
 }
 
+// serviceName is a Service reached by name.namespace, with or without
+// .svc and .svc.cluster.local.
+var serviceName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?\.([a-z0-9]([-a-z0-9]*[a-z0-9])?)(\.svc(\.cluster\.local)?)?\.?$`)
+
+// serviceNamespace is the namespace in a Service host name, "" when the host
+// does not say (a bare name, an IP address, another domain).
+func serviceNamespace(host string) string {
+	m := serviceName.FindStringSubmatch(strings.ToLower(host))
+	if m == nil {
+		return ""
+	}
+	return m[2]
+}
+
 // config reads the environment the chart sets.
 func config() (*server, error) {
 	s := &server{
@@ -103,6 +118,9 @@ func config() (*server, error) {
 		if u.User != nil {
 			// It would be logged and shown in errors; the login comes from DBTRAIL_PASSWORD.
 			return nil, errors.New("DBTRAIL_URL must not carry a login; the password goes in DBTRAIL_PASSWORD")
+		}
+		if s.namespace == "" {
+			s.namespace = serviceNamespace(u.Hostname())
 		}
 		password := os.Getenv("DBTRAIL_PASSWORD")
 		if password == "" {

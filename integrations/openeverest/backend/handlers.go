@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -191,25 +193,43 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // certFailure says whether err is the server's certificate failing
 // verification against the CA the plugin was given.
+// Only the verification of the server's certificate counts: a server that
+// asks for a client certificate, or any other TLS alert, is not one, and
+// turning verification off would not fix it.
 func certFailure(err error) bool {
-	var verr *tls.CertificateVerificationError
-	if errors.As(err, &verr) {
-		return true
+	var (
+		verr *tls.CertificateVerificationError
+		uerr x509.UnknownAuthorityError
+		herr x509.HostnameError
+		ierr x509.CertificateInvalidError
+	)
+	return errors.As(err, &verr) || errors.As(err, &uerr) || errors.As(err, &herr) || errors.As(err, &ierr)
+}
+
+// minRedactable is the shortest password replaced inside a driver's message.
+// A shorter one could match ordinary words, so the whole message goes.
+const minRedactable = 8
+
+// redact keeps the database's password out of a driver's message.
+func redact(msg, password string) string {
+	if password == "" || !strings.Contains(msg, password) {
+		return msg
 	}
-	m := err.Error()
-	return strings.Contains(m, "x509:") || strings.Contains(m, "certificate") || strings.Contains(m, "verification error")
+	if len(password) < minRedactable {
+		return "the database refused the connection or the query (its message is left out: it may carry the password)"
+	}
+	return strings.ReplaceAll(msg, password, "[password]")
 }
 
 // probeFailure is why the settings could not be read, for the tab. The
 // database's password never appears in it, whatever a driver put in err.
 func probeFailure(err error, verifying bool, password string) string {
-	msg := err.Error()
-	if password != "" {
-		msg = strings.ReplaceAll(msg, password, "[password]")
-	}
+	msg := redact(err.Error(), password)
 	switch {
 	case errors.Is(err, errBadCA), errors.Is(err, errNoCA):
 		return msg
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Sprintf("the database did not answer within %s, so its settings were not read", probeTimeout)
 	case verifying && certFailure(err):
 		return "the CA certificate this database publishes does not verify the certificate its server presents (" +
 			msg + "). Set databaseTLS: encrypt in the plugin's values to read its settings over TLS without verifying the server."

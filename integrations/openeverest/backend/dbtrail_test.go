@@ -99,7 +99,7 @@ func TestMatchServers(t *testing.T) {
 		t.Errorf("postgres, database shop: %s", names(got))
 	}
 	pt.database = "nowhere"
-	if got, _ := matchServers(pg, pt); names(got) != "pg,pg-billing" {
+	if got, _ := matchServers(pg, pt); len(got) != 0 {
 		t.Errorf("postgres, a database none captures: %s", names(got))
 	}
 	pt.port = "6432"
