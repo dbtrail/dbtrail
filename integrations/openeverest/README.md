@@ -113,9 +113,11 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
   it (a Role in DBTrail's namespace, `resourceNames` that one Secret). It
   creates no Secret and reads no other.
 - If DBTrail's user already exists with every grant, nothing changes. If only
-  part of it exists because a click stopped midway, the plan says so and
-  makes only what is missing. A login that exists with no password in the
-  Secret was made elsewhere: the tab names it and gives it no grants. A
+  part of it exists, and the Secret holds the password of that part, the
+  plan takes it as one this button made and makes only what is missing. That
+  password is not checked against the database: if the login was made or
+  changed by hand, drop it first. A login that exists with no password in
+  the Secret was made elsewhere: the tab names it and gives it no grants. A
   `dbtrail` or `dbtrail_fwd` MySQL account for another host is left alone
   too.
 - A second button, with its own confirmation, sets new passwords. The plan

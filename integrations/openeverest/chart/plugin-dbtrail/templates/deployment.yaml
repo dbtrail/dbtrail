@@ -18,6 +18,8 @@ spec:
     metadata:
       labels: {{- include "plugin-dbtrail.labels" . | nindent 8 }}
     spec:
+      # Outlasts a running click (backend/main.go shutdownGrace, 55s).
+      terminationGracePeriodSeconds: 60
       {{- if .Values.dbtrail.logins.enabled }}
       # Only for the get and patch of DBTrail's logins Secret (logins-rbac.yaml).
       serviceAccountName: {{ include "plugin-dbtrail.fullname" . }}

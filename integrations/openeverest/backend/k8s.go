@@ -45,6 +45,8 @@ var (
 	errSecretMissing = errors.New("secret missing")
 	// errSecretForbidden: the plugin may not read or change it.
 	errSecretForbidden = errors.New("secret forbidden")
+	// errK8sNoAnswer: the request got no answer; a write may still land.
+	errK8sNoAnswer = errors.New("the Kubernetes API does not answer")
 	// errSecretConflict: it changed since it was read.
 	errSecretConflict = errors.New("secret changed meanwhile")
 )
@@ -108,7 +110,7 @@ func (k *k8sSecrets) do(ctx context.Context, method, contentType string, body []
 	resp, err := k.http.Do(req)
 	if err != nil {
 		log.Printf("kubernetes %s %s: %v", method, k.where(), err)
-		return nil, fmt.Errorf("the Kubernetes API does not answer: %w", err)
+		return nil, fmt.Errorf("%w: %w", errK8sNoAnswer, err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))

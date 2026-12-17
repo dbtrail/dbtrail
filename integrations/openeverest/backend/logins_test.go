@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
@@ -28,9 +30,11 @@ type fakeStore struct {
 	rv        int
 	getErr    error
 	setErr    error
-	lostErr   error // set writes, then answers with this, once
-	failGetAt int   // the get call (1-based) that fails with getErr; 0: all
-	ignoreRV  bool  // accept any resourceVersion, as if the API did not check
+	lostErr   error            // set writes, then answers with this, once
+	failGetAt int              // the get call (1-based) that fails with getErr; 0: all
+	ignoreRV  bool             // accept any resourceVersion, as if the API did not check
+	conflicts int              // the next sets answer 409, as if another key changed
+	beforeSet func(*fakeStore) // runs once, under the lock, before the next set
 	gets      int
 	sets      int
 }
@@ -52,8 +56,17 @@ func (f *fakeStore) get(context.Context) (map[string][]byte, string, error) {
 func (f *fakeStore) set(_ context.Context, rv, key string, value []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if b := f.beforeSet; b != nil {
+		f.beforeSet = nil
+		b(f)
+	}
 	if f.setErr != nil {
 		return f.setErr
+	}
+	if f.conflicts > 0 {
+		f.conflicts--
+		f.rv++ // another key changed
+		return errSecretConflict
 	}
 	if rv != fmt.Sprint(f.rv) && !f.ignoreRV {
 		return errSecretConflict
@@ -96,6 +109,7 @@ type fakeLoginDB struct {
 	block    chan struct{} // run waits on it, when set
 	lastSeen string        // the statement run was on when it failed
 	onRun    func()        // called when run starts, when set
+	family   string        // familyPostgres: one transaction
 }
 
 func (f *fakeLoginDB) state(context.Context, []string) (loginState, error) {
@@ -115,7 +129,7 @@ func (f *fakeLoginDB) run(_ context.Context, stmts []string) (int, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	pg := len(stmts) > 0 && strings.Contains(strings.Join(stmts, ";"), " ROLE ")
+	pg := f.family == familyPostgres
 	saved := [3][]string{append([]string(nil), f.capHosts...), append([]string(nil), f.fwdHosts...), append([]string(nil), f.ran...)}
 	fail := func(i int, err error) (int, error) {
 		if pg && !errors.Is(err, errCommit) {
@@ -163,7 +177,7 @@ func (f *fakeLoginDB) close() {}
 func loginHarness(t *testing.T, provider string) (*harness, *fakeStore, *fakeLoginDB) {
 	h := newHarness(t, provider)
 	store := &fakeStore{data: map[string][]byte{}}
-	db := &fakeLoginDB{failAt: -1}
+	db := &fakeLoginDB{failAt: -1, family: providerFamily(provider)}
 	h.srv.logins = store
 	h.srv.loginsSecret = "dbtrail-openeverest-logins"
 	h.srv.release = "dbtrail"
@@ -496,8 +510,9 @@ func TestLoginFailures(t *testing.T) {
 	}{
 		{"mysql refused first", "percona-xtradb-cluster", false, 0, nil, "", "none", "none", "does not try another account"},
 		{"mysql timeout first", "percona-xtradb-cluster", false, 0, timeout, "", "new", "none", "The Secret keeps the new password of 'dbtrail'@'10.42.%'"},
+		{"mysql broken packet first", "percona-xtradb-cluster", false, 0, mysql.ErrPktSync, "", "new", "none", "is not known"},
 		{"mysql refused later", "percona-xtradb-cluster", false, 2, nil, "", "new", "none", "2 statement(s) before it ran"},
-		{"mysql timeout on the forward login", "percona-xtradb-cluster", false, 3, timeout, "", "new", "new", "'dbtrail_fwd'@'10.42.%'"},
+		{"mysql timeout on the forward login", "percona-xtradb-cluster", false, 3, timeout, "", "new", "new", "The 3 statement(s) before it ran. Whether that statement was applied is not known. The Secret keeps the new password of 'dbtrail_fwd'@'10.42.%'"},
 		{"mysql rotation timeout first", "percona-xtradb-cluster", true, 0, timeout, both, "new", "old", "is not known"},
 		{"mysql rotation refused second", "percona-xtradb-cluster", true, 1, nil, both, "new", "old", "1 statement(s) before it ran"},
 		{"pg refused", "provider-percona-postgresql", false, 1, pgDenied, "", "none", "none", "rolled back"},
@@ -505,6 +520,7 @@ func TestLoginFailures(t *testing.T) {
 		{"pg rotation refused", "provider-percona-postgresql", true, 0, pgDenied, both, "old", "old", "rolled back"},
 		{"pg commit unknown", "provider-percona-postgresql", false, 4, commit, "", "new", "none", "Whether the COMMIT applied is not known"},
 		{"pg commit rolled back", "provider-percona-postgresql", false, 4, pgx.ErrTxCommitRollback, "", "none", "none", "rolled back"},
+		{"pg commit answered by the server", "provider-percona-postgresql", false, 4, fmt.Errorf("%w: %w", errCommit, &pgconn.PgError{Code: "40001"}), "", "none", "none", "rolled back"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -560,7 +576,7 @@ func TestLoginSecretWriteLost(t *testing.T) {
 		}
 		store.lostErr = fmt.Errorf("patch: %w", context.DeadlineExceeded)
 		code, _, body := h.planAndRun(t, "shop", false, false)
-		if code != http.StatusBadGateway || !strings.Contains(body, "did not answer") || strings.Contains(body, "is not known") || len(db.ran) != 0 || store.value("ns.db") != held {
+		if code != http.StatusBadGateway || !strings.Contains(body, "did not answer") || !strings.Contains(body, "can still land") || strings.Contains(body, "could not be checked") || len(db.ran) != 0 || store.value("ns.db") != held {
 			t.Fatalf("held %q: %d %s; ran %v; Secret %q", held, code, body, db.ran, store.value("ns.db"))
 		}
 	}
@@ -568,7 +584,7 @@ func TestLoginSecretWriteLost(t *testing.T) {
 	h, store, _ := loginHarness(t, "percona-xtradb-cluster")
 	store.lostErr = errors.New("connection reset")
 	store.getErr, store.failGetAt = errors.New("api down"), 3
-	if code, _, body := h.planAndRun(t, "shop", false, false); code != http.StatusBadGateway || !strings.Contains(body, "Whether the key ns.db changed is not known") {
+	if code, _, body := h.planAndRun(t, "shop", false, false); code != http.StatusBadGateway || !strings.Contains(body, "writing DBTrail's logins Secret failed (connection reset)") || !strings.Contains(body, "The Secret key ns.db could not be checked or put back") || !strings.Contains(body, "can still land") {
 		t.Fatalf("%d %s", code, body)
 	}
 }
@@ -600,7 +616,7 @@ func TestLoginRestoreFails(t *testing.T) {
 	// The plan's get, the click's get, then the restore's get fails.
 	store.getErr, store.failGetAt = errors.New("api down"), 3
 	code, _, body := h.planAndRun(t, "shop", false, false)
-	if code != http.StatusBadGateway || !strings.Contains(body, "The Secret key ns.db could not be put back") || !strings.Contains(body, "Rotate the passwords") {
+	if code != http.StatusBadGateway || !strings.Contains(body, "The Secret key ns.db could not be put back") || !strings.Contains(body, "whether to create DBTrail's user or rotate") {
 		t.Fatalf("%d %s", code, body)
 	}
 }
@@ -623,7 +639,8 @@ func TestLoginConcurrentClicks(t *testing.T) {
 		store.ignoreRV = ignoreRV
 		_, p, _ := h.loginPlan(t, "namespace=ns&instance=db&schemas=shop")
 		started := make(chan struct{})
-		db.onRun = func() { close(started) }
+		var once sync.Once
+		db.onRun = func() { once.Do(func() { close(started) }) }
 		db.block = make(chan struct{})
 		first := make(chan int, 1)
 		go func() {
@@ -631,7 +648,24 @@ func TestLoginConcurrentClicks(t *testing.T) {
 			first <- code
 		}()
 		<-started // the first click holds the database, its statements waiting
-		code, _, body := h.loginRun(t, loginRequest{Schemas: []string{"shop"}, Confirm: p.Digest})
+		type answer struct {
+			code int
+			body string
+		}
+		second := make(chan answer, 1)
+		go func() {
+			code, _, body := h.loginRun(t, loginRequest{Schemas: []string{"shop"}, Confirm: p.Digest})
+			second <- answer{code, body}
+		}()
+		var code int
+		var body string
+		select {
+		case a := <-second:
+			code, body = a.code, a.body
+		case <-time.After(5 * time.Second):
+			close(db.block)
+			t.Fatalf("ignoreRV %v: the second click waited for the first instead of being refused", ignoreRV)
+		}
 		if code != http.StatusConflict || !strings.Contains(body, "another click on this database is running") {
 			t.Fatalf("ignoreRV %v: second click %d %s", ignoreRV, code, body)
 		}
@@ -755,7 +789,7 @@ func TestLoginRestoreKeepsAnotherWriter(t *testing.T) {
 		store.mu.Unlock()
 	}
 	code, _, body := h.planAndRun(t, "shop", false, false)
-	if code != http.StatusBadGateway || store.value("ns.db") != "another writer" || !strings.Contains(body, "changed since this request wrote it") {
+	if code != http.StatusBadGateway || store.value("ns.db") != "another writer" || !strings.Contains(body, "someone changed it") {
 		t.Fatalf("%d %s; Secret %q", code, body, store.value("ns.db"))
 	}
 }
@@ -789,5 +823,170 @@ func TestLoginCompleteRefusesForeignLogin(t *testing.T) {
 				t.Fatalf("%d %s; ran %v, sets %d", code, body, db.ran, store.sets)
 			}
 		})
+	}
+}
+
+// The errors a click can end with, in the shapes the drivers return them.
+func TestUnknownOutcome(t *testing.T) {
+	opErr := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}
+	for _, tc := range []struct {
+		name, family string
+		err          error
+		unknown      bool
+	}{
+		{"mysql server answer", familyMySQL, &mysql.MySQLError{Number: 1396, Message: "Operation CREATE USER failed"}, false},
+		{"mysql wrapped server answer", familyMySQL, fmt.Errorf("exec: %w", &mysql.MySQLError{Number: 1227}), false},
+		{"mysql invalid connection", familyMySQL, mysql.ErrInvalidConn, true},
+		{"mysql packet sync", familyMySQL, mysql.ErrPktSync, true},
+		{"mysql packet sync mul", familyMySQL, mysql.ErrPktSyncMul, true},
+		{"mysql malformed packet", familyMySQL, mysql.ErrMalformPkt, true},
+		{"mysql net error", familyMySQL, opErr, true},
+		{"mysql deadline", familyMySQL, context.DeadlineExceeded, true},
+		{"mysql anything else", familyMySQL, errors.New("something new"), true},
+		{"pg error before COMMIT", familyPostgres, &pgconn.PgError{Code: "42501"}, false},
+		{"pg net error before COMMIT", familyPostgres, opErr, false},
+		{"pg COMMIT lost", familyPostgres, fmt.Errorf("%w: %w", errCommit, opErr), true},
+		{"pg COMMIT answered", familyPostgres, fmt.Errorf("%w: %w", errCommit, &pgconn.PgError{Code: "40001"}), false},
+		{"pg COMMIT rolled back", familyPostgres, pgx.ErrTxCommitRollback, false},
+	} {
+		if got := unknownOutcome(tc.family, tc.err); got != tc.unknown {
+			t.Errorf("%s: unknown %v, want %v", tc.name, got, tc.unknown)
+		}
+	}
+}
+
+// fakeTx is the part of a pgx transaction runInTx uses.
+type fakeTx struct {
+	pgx.Tx
+	failAt     int
+	execErr    error
+	commitErr  error
+	execs      int
+	rolledBack bool
+	rollbackOK bool // the rollback had a live context with a deadline
+}
+
+func (f *fakeTx) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+	if f.execs == f.failAt {
+		return pgconn.CommandTag{}, f.execErr
+	}
+	f.execs++
+	return pgconn.CommandTag{}, nil
+}
+
+func (f *fakeTx) Commit(context.Context) error { return f.commitErr }
+
+func (f *fakeTx) Rollback(ctx context.Context) error {
+	_, hasDeadline := ctx.Deadline()
+	f.rolledBack, f.rollbackOK = true, hasDeadline && ctx.Err() == nil
+	return nil
+}
+
+func TestRunInTx(t *testing.T) {
+	stmts := []string{"a", "b", "c"}
+	opErr := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}
+	for _, tc := range []struct {
+		name    string
+		tx      *fakeTx
+		ran     int
+		unknown bool
+		failed  bool
+	}{
+		{"all ran", &fakeTx{failAt: -1}, 3, false, false},
+		{"statement refused", &fakeTx{failAt: 1, execErr: &pgconn.PgError{Code: "42501"}}, 1, false, true},
+		{"COMMIT lost", &fakeTx{failAt: -1, commitErr: opErr}, 3, true, true},
+		{"COMMIT answered", &fakeTx{failAt: -1, commitErr: &pgconn.PgError{Code: "40001"}}, 3, false, true},
+		{"COMMIT rolled back", &fakeTx{failAt: -1, commitErr: pgx.ErrTxCommitRollback}, 3, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A cancelled click: the rollback still gets its own deadline.
+			ctx, cancel := context.WithCancel(context.Background())
+			if tc.tx.execErr != nil {
+				cancel()
+			}
+			defer cancel()
+			ran, err := runInTx(ctx, func(context.Context) (pgx.Tx, error) { return tc.tx, nil }, stmts)
+			if ran != tc.ran || (err != nil) != tc.failed || (err != nil && unknownOutcome(familyPostgres, err) != tc.unknown) {
+				t.Fatalf("ran %d, err %v (unknown %v)", ran, err, err != nil && unknownOutcome(familyPostgres, err))
+			}
+			if tc.tx.execErr != nil && (!tc.tx.rolledBack || !tc.tx.rollbackOK) {
+				t.Fatalf("rollback: called %v, with a live deadline %v", tc.tx.rolledBack, tc.tx.rollbackOK)
+			}
+		})
+	}
+	if _, err := runInTx(context.Background(), func(context.Context) (pgx.Tx, error) { return nil, opErr }, stmts); unknownOutcome(familyPostgres, err) {
+		t.Error("a BEGIN that failed is unknown")
+	}
+}
+
+// deadlineWriter records the write deadline the handler sets.
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (d *deadlineWriter) SetWriteDeadline(t time.Time) error { d.deadline = t; return nil }
+
+func TestLoginWriteDeadline(t *testing.T) {
+	h, _, _ := loginHarness(t, "percona-xtradb-cluster")
+	_, p, _ := h.loginPlan(t, "namespace=ns&instance=db&schemas=shop")
+	b, _ := json.Marshal(loginRequest{Schemas: []string{"shop"}, Confirm: p.Digest})
+	req := httptest.NewRequest(http.MethodPost, "/api/logins?namespace=ns&instance=db", strings.NewReader(string(b)))
+	req.Header.Set("Authorization", "Bearer tok")
+	w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	start := time.Now()
+	newMux(h.srv).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.deadline.Before(start.Add(createDeadline-time.Second)) || w.deadline.After(time.Now().Add(createDeadline)) {
+		t.Fatalf("code %d, deadline %v after the start (want about %v)", w.Code, w.deadline.Sub(start), createDeadline)
+	}
+	if createDeadline < statusDeadline+sqlDeadline+2*k8sCallTimeout || shutdownGrace <= createDeadline || shutdownGrace >= 60*time.Second {
+		t.Fatalf("createDeadline %v, shutdownGrace %v: a click must fit both, and the chart's 60s grace must outlast them", createDeadline, shutdownGrace)
+	}
+}
+
+// The Secret's resourceVersion moves when any key changes: a conflict is
+// checked again on this database's key.
+func TestLoginSecretConflictRetried(t *testing.T) {
+	// Another key changed between the plan and the click.
+	h, store, _ := loginHarness(t, "percona-xtradb-cluster")
+	_, p, _ := h.loginPlan(t, "namespace=ns&instance=db&schemas=shop")
+	store.conflicts = 1
+	if code, _, body := h.loginRun(t, loginRequest{Schemas: []string{"shop"}, Confirm: p.Digest}); code != http.StatusOK || len(keptPasswords([]byte(store.value("ns.db")))[captureUser]) != 32 {
+		t.Fatalf("%d %s", code, body)
+	}
+	// This database's key changed: refused.
+	h, store, db := loginHarness(t, "percona-xtradb-cluster")
+	_, p, _ = h.loginPlan(t, "namespace=ns&instance=db&schemas=shop")
+	store.beforeSet = func(f *fakeStore) { f.data["ns.db"], f.rv = []byte("[client]\nuser=dbtrail\n"), f.rv+1 }
+	if code, _, body := h.loginRun(t, loginRequest{Schemas: []string{"shop"}, Confirm: p.Digest}); code != http.StatusConflict || !strings.Contains(body, "changed while this ran") || len(db.ran) != 0 {
+		t.Fatalf("%d %s", code, body)
+	}
+	// Two conflicts while putting the key back after a failure: it is put back.
+	h, store, db = loginHarness(t, "percona-xtradb-cluster")
+	db.failAt = 0
+	db.onRun = func() { store.mu.Lock(); store.conflicts = 2; store.mu.Unlock() }
+	if code, _, body := h.planAndRun(t, "shop", false, false); code != http.StatusBadGateway || strings.Contains(body, "could not be put back") || store.value("ns.db") != "" {
+		t.Fatalf("%d %s; Secret %q", code, body, store.value("ns.db"))
+	}
+	// Conflicts every time: it says so.
+	h, store, db = loginHarness(t, "percona-xtradb-cluster")
+	db.failAt = 0
+	db.onRun = func() { store.mu.Lock(); store.conflicts = 3; store.mu.Unlock() }
+	if code, _, body := h.planAndRun(t, "shop", false, false); code != http.StatusBadGateway || !strings.Contains(body, "could not be put back") {
+		t.Fatalf("%d %s", code, body)
+	}
+}
+
+// A PostgreSQL "complete" sets no password: an unknown COMMIT does not
+// claim one is kept, and the Secret is left as it was.
+func TestLoginPGCompleteUnknown(t *testing.T) {
+	h, store, db := loginHarness(t, "provider-percona-postgresql")
+	const held = "[client]\nuser=dbtrail\npassword=kept-capture-password-0123456789\n"
+	store.data["ns.db"] = []byte(held)
+	db.capHosts = []string{""}
+	db.failAt, db.failErr = 4, fmt.Errorf("%w: %w", errCommit, errors.New("connection reset"))
+	code, p, body := h.planAndRun(t, "public", false, false)
+	if code != http.StatusBadGateway || !strings.Contains(body, "Whether the COMMIT applied is not known") || strings.Contains(body, "keeps the new password") || store.value("ns.db") != held {
+		t.Fatalf("%d %+v %s; Secret %q", code, p, body, store.value("ns.db"))
 	}
 }

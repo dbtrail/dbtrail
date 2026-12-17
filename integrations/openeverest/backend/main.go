@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -16,9 +17,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -205,5 +208,25 @@ func main() {
 		dbtrailURL = s.dbtrail.base
 	}
 	log.Printf("plugin-dbtrail listening on %s (everest API: %s, DBTrail: %s)", addr, s.everest.baseURL, dbtrailURL)
-	log.Fatal(srv.ListenAndServe())
+	// On SIGTERM, let a click that is running finish: it may be between
+	// writing the Secret and running its statements.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	select {
+	case err := <-errc:
+		log.Fatal(err)
+	case <-ctx.Done():
+	}
+	log.Printf("plugin-dbtrail stopping: waiting up to %s for running requests", shutdownGrace)
+	sctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		log.Printf("plugin-dbtrail: requests still running at shutdown: %v", err)
+	}
 }
+
+// shutdownGrace outlasts a click; the chart's terminationGracePeriodSeconds
+// (60) outlasts it.
+const shutdownGrace = createDeadline + 5*time.Second

@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The "Create DBTrail's user" button: one login for DBTrail on a database
@@ -377,7 +377,7 @@ func (s *server) secretTrouble(err error) error {
 		return loginError(http.StatusPreconditionFailed, fmt.Sprintf(
 			"the plugin may not read or change the Secret %s. Turn on dbtrail.logins.enabled in the plugin's chart, which adds that one permission, "+
 				"and check that its dbtrail.namespace and dbtrail.release name DBTrail's installation.", s.logins.where()))
-	case errors.Is(err, errSecretConflict):
+	case errors.Is(err, errSecretConflict), errors.Is(err, errKeyChanged):
 		return loginError(http.StatusConflict, "DBTrail's logins Secret changed while this ran: look at the plan again")
 	}
 	return loginError(http.StatusBadGateway, err.Error())
@@ -523,7 +523,7 @@ func (s *server) plan(ctx context.Context, t *loginTarget, db loginDB) (*planned
 		Command: registerCommand(t.family, s.namespace, s.release, s.loginsSecret, t.key, t.ref.name, pgDatabase(t.conn), t.req.Schemas),
 	}
 	if action == actionComplete {
-		p.Notes = append(p.Notes, "DBTrail's user exists only in part on this database (an earlier click stopped midway): this makes only what is missing.")
+		p.Notes = append(p.Notes, "DBTrail's user exists only in part on this database. The part that exists is taken as one this button made, because the Secret holds its password; that password is not checked against the database. If the login was made or changed by hand, drop it first. This makes only what is missing.")
 	}
 	if action == actionRotate {
 		p.Notes = append(p.Notes, "New passwords lock DBTrail out until it gets them: change them in DBTrail too (dbtrail server edit, from the Secret), or capture stops at its next connection.")
@@ -596,16 +596,55 @@ func tryLockKey(key string) (unlock func(), ok bool) {
 // answered leaves the statement in flight unknown.
 func unknownOutcome(family string, err error) bool {
 	if family == familyPostgres {
-		return errors.Is(err, errCommit)
+		// A server's answer to the COMMIT (a PgError) is a rollback.
+		var pgErr *pgconn.PgError
+		return errors.Is(err, errCommit) && !errors.As(err, &pgErr)
 	}
+	// Only a server's answer is definitive; anything else (a connection
+	// lost, a deadline, a broken packet) may have come after it applied.
 	var myErr *mysql.MySQLError
-	if errors.As(err, &myErr) {
-		return false
-	}
-	var nerr net.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, driver.ErrBadConn) || errors.Is(err, mysql.ErrInvalidConn) || errors.As(err, &nerr)
+	return !errors.As(err, &myErr)
 }
+
+// noAnswer says whether a Secret write got no answer at all.
+func noAnswer(err error) bool {
+	var nerr net.Error
+	return errors.Is(err, errK8sNoAnswer) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &nerr)
+}
+
+// errKeyChanged: the key of this database changed since it was read.
+var errKeyChanged = errors.New("the key changed meanwhile")
+
+// writeKey sets key to value if it still holds want (present or not, as
+// hasWant says). The Secret's resourceVersion covers every key, so a
+// conflict is checked again on this key alone, up to three times. rv ""
+// reads the Secret first; a key that already holds value is left alone.
+func (s *server) writeKey(ctx context.Context, rv, key string, want []byte, hasWant bool, value []byte) error {
+	for attempt := 1; ; attempt++ {
+		if rv == "" {
+			data, r, err := s.logins.get(ctx)
+			if err != nil {
+				return err
+			}
+			cur, has := data[key]
+			if has == (value != nil) && string(cur) == string(value) {
+				return nil
+			}
+			if has != hasWant || string(cur) != string(want) {
+				return errKeyChanged
+			}
+			rv = r
+		}
+		err := s.logins.set(ctx, rv, key, value)
+		if !errors.Is(err, errSecretConflict) || attempt == 3 {
+			return err
+		}
+		rv = ""
+	}
+}
+
+// replanAdvice is what to do when the Secret may not match the database.
+const replanAdvice = "Look at the plan again: it says whether to create DBTrail's user or rotate its passwords."
 
 // errCommit marks a COMMIT that failed: whether it applied is unknown.
 var errCommit = errors.New("COMMIT failed")
@@ -708,17 +747,23 @@ func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
 	if !had {
 		restoreTo = nil
 	}
-	if err := s.logins.set(ctx, pl.rv, t.key, file); err != nil {
-		if errors.Is(err, errSecretConflict) || errors.Is(err, errSecretForbidden) || errors.Is(err, errSecretMissing) {
+	if err := s.writeKey(ctx, pl.rv, t.key, old, had, file); err != nil {
+		if errors.Is(err, errSecretConflict) || errors.Is(err, errKeyChanged) || errors.Is(err, errSecretForbidden) || errors.Is(err, errSecretMissing) {
 			writeError(w, s.secretTrouble(err))
 			return
 		}
-		// The answer was lost: the write may have landed. Nothing ran on
-		// the database, so put the key back if it holds what this wrote.
-		msg := fmt.Sprintf("writing DBTrail's logins Secret did not answer (%v); nothing was run on the database.", err)
-		if rerr := s.restoreSecret(t.key, file, restoreTo); rerr != nil {
-			msg += fmt.Sprintf(" Whether the key %s changed is not known (%v): look at the plan again.", t.key, rerr)
+		// The write may have landed, or may land later. Nothing ran on the
+		// database, so put the key back if it holds what this wrote.
+		how := "failed"
+		if noAnswer(err) {
+			how = "did not answer"
 		}
+		msg := fmt.Sprintf("writing DBTrail's logins Secret %s (%v); nothing was run on the database.", how, err)
+		if rerr := s.restoreSecret(t.key, file, restoreTo); rerr != nil {
+			log.Printf("logins %s: the Secret could not be checked after a failed write: %v", t.key, rerr)
+			msg += fmt.Sprintf(" The Secret key %s could not be checked or put back (%v): it may hold passwords the database does not have.", t.key, rerr)
+		}
+		msg += " A write that failed this way can still land: in a minute, " + strings.ToLower(replanAdvice[:1]) + replanAdvice[1:]
 		writeError(w, loginError(http.StatusBadGateway, msg))
 		return
 	}
@@ -777,13 +822,20 @@ func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case unknown && t.family == familyPostgres:
-		msg += " Whether the COMMIT applied is not known: the new password stays in the Secret. Look at the plan again before anything else."
+		msg += " Whether the COMMIT applied is not known."
+		if changed {
+			msg += " The Secret keeps the new password, which the database may or may not have."
+		}
+		msg += " " + replanAdvice
 	case unknown:
+		if ran > 0 {
+			msg += fmt.Sprintf(" The %d statement(s) before it ran.", ran)
+		}
 		msg += " Whether that statement was applied is not known."
 		if x := stmts[min(ran, len(stmts)-1)]; ran < len(stmts) && x.sets != "" {
 			msg += fmt.Sprintf(" The Secret keeps the new password of %s, which the database may or may not have.", loginName(t.family, x.sets, host))
 		}
-		msg += " Look at the plan again before anything else."
+		msg += " " + replanAdvice
 	case t.family == familyPostgres:
 		msg += " Nothing was changed: the transaction was rolled back."
 	case ran > 0:
@@ -791,35 +843,36 @@ func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Put the Secret back to what the database may hold, unless someone
-	// else changed it since this wrote it.
+	// else changed the key since this wrote it.
 	restore := restoreTo
 	if changed {
-		restore, _ = defaultsFile(t.family, t.conn, keep)
+		f, ferr := defaultsFile(t.family, t.conn, keep)
+		if ferr != nil {
+			// Never remove the key on this: it keeps what this click wrote.
+			log.Printf("logins %s: the Secret could not be rewritten: %v", t.key, ferr)
+			msg += fmt.Sprintf(" The Secret key %s keeps what this click wrote (%v): it may hold a password the database does not have. %s", t.key, ferr, replanAdvice)
+			writeError(w, loginError(http.StatusBadGateway, msg))
+			return
+		}
+		restore = f
 	}
 	if rerr := s.restoreSecret(t.key, file, restore); rerr != nil {
 		log.Printf("logins %s: the Secret could not be put back: %v", t.key, rerr)
-		msg += fmt.Sprintf(" The Secret key %s could not be put back (%v): it may hold a password the database does not have. Rotate the passwords to set them again.", t.key, rerr)
+		msg += fmt.Sprintf(" The Secret key %s could not be put back (%v): it may hold a password the database does not have. %s", t.key, rerr, replanAdvice)
 	}
 	writeError(w, loginError(http.StatusBadGateway, msg))
 }
 
-// restoreSecret writes value back to key if it still holds what this
-// request wrote.
+// restoreSecret sets key to value if it holds what this request wrote (or
+// already holds value).
 func (s *server) restoreSecret(key string, wrote, value []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), k8sCallTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*k8sCallTimeout)
 	defer cancel()
-	data, rv, err := s.logins.get(ctx)
-	if err != nil {
-		return err
+	err := s.writeKey(ctx, "", key, wrote, true, value)
+	if errors.Is(err, errKeyChanged) {
+		return errors.New("the key holds neither what this click wrote nor what it should hold: someone changed it")
 	}
-	cur, has := data[key]
-	if string(cur) == string(value) && has == (value != nil) {
-		return nil // already what it should hold
-	}
-	if string(cur) != string(wrote) {
-		return errors.New("it changed since this request wrote it")
-	}
-	return s.logins.set(ctx, rv, key, value)
+	return err
 }
 
 // redactAll keeps every secret of a click out of a driver's message: the
@@ -944,19 +997,29 @@ COALESCE((SELECT has_database_privilege($1, current_database(), 'CONNECT') WHERE
 }
 
 func (p *pgLoginDB) run(ctx context.Context, stmts []string) (int, error) {
-	tx, err := p.c.Begin(ctx)
+	return runInTx(ctx, p.c.Begin, stmts)
+}
+
+// runInTx runs the statements in one transaction. A COMMIT the server
+// answered with an error, or pgx's ErrTxCommitRollback, rolled back; any
+// other COMMIT failure is errCommit, an unknown outcome.
+func runInTx(ctx context.Context, begin func(context.Context) (pgx.Tx, error), stmts []string) (int, error) {
+	tx, err := begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	for i, st := range stmts {
 		if _, err := tx.Exec(ctx, st); err != nil {
-			_ = tx.Rollback(context.Background())
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeTimeout)
+			_ = tx.Rollback(rctx) // the server rolls back on its own too
+			cancel()
 			return i, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		if errors.Is(err, pgx.ErrTxCommitRollback) {
-			return len(stmts), err // the server rolled it back: definitive
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) {
+			return len(stmts), err
 		}
 		return len(stmts), fmt.Errorf("%w: %w", errCommit, err)
 	}
