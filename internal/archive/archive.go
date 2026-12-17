@@ -148,8 +148,8 @@ func ArchivePartition(ctx context.Context, db *sql.DB, dbName, partition, output
 // of them took 190 ms instead of 422 ms at 2 threads on local disk, and
 // 0.9 s instead of 1.8 s at 8 threads from S3 with --ultrafast, for files
 // 3.3% larger. The default S3 read downloads whole files first, so it gains
-// nothing there. Files written before this have no filter and are read as
-// before; a scan may mix both.
+// nothing there and downloads 3.3% more. Files written before this have no
+// filter and are read as before; a scan may mix both.
 var ArchiveBloomColumns = []string{"pk_values"}
 
 // archiveWriterConfig is the Parquet writer an archive file of partition is
