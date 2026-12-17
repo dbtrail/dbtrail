@@ -618,10 +618,21 @@ What it does on 1,000,000-event hour files (9 row groups each), DuckDB 1.5.6, `b
 | Local disk | 8 | 242 ms | 190 ms |
 | S3, `--ultrafast` | 2 | 5.0 s | 2.2 s |
 | S3, `--ultrafast` | 8 | 1.8 s | 0.9 s |
-| S3, default | 2 | 1.85 s | 1.85 s |
-| S3, default | 8 | 1.82 s | 2.00 s |
 
-Each hour file is 3.3% larger (1.25 MB on a 38 MB file). The default S3 read downloads each file whole before DuckDB opens it, so there the filter saves nothing and the download is 3.3% bigger; the difference at 8 threads is within the spread of those runs (1.8 to 3.5 s). A row changed in every hour gains less, since most row groups do hold it: 604 ms instead of 694 ms at 2 threads on local disk.
+Each hour file is 3.3% larger (1.25 MB on a 38 MB file). A row changed in every hour gains less, since most row groups do hold it: 604 ms instead of 694 ms at 2 threads on local disk.
+
+The default S3 read (without `--ultrafast`) downloads each hour file whole before DuckDB opens it, so DuckDB's own use of the filter saves nothing there. Instead, for a read by key (`--pk`, or `--pks` when every key is ruled out), DBTrail first reads each file's footer with a ranged GET, then for every row group the filter header and the one 32-byte block of the filter the key hashes to, and does not download a file whose filters rule the key out in every row group. A file without a filter, a row group without one, or any footer or filter that cannot be read or does not parse is downloaded as before. Measured on 24 hour files of 1,000,000 events (9 row groups each), same region, `bintrail query --pk` over the day, median of 5 (11 for the last row):
+
+| Key | Threads | Before | After | Files downloaded |
+|---|---|---|---|---|
+| Changed in 2 of the 24 hours | 2 | 5.06 s | 1.17 s | 3 (one false positive) |
+| Changed in 2 of the 24 hours | 8 | 5.08 s | 1.20 s | 3 |
+| Not in the archive | 2 | 5.05 s | 0.47 s | 0 |
+| Not in the archive | 8 | 5.06 s | 0.57 s | 0 |
+| In every hour, last row group | 2 | 5.24 s | 5.28 s | 24 |
+| In every hour, last row group | 8 | 5.13 s | 5.26 s | 24 |
+
+With half of the hours written before the filter existed, those hours are always downloaded: the row changed in 2 hours took 3.1 s instead of 5.0 s.
 
 Baselines do not carry the filter. They are written in primary-key order, so min/max already leaves one candidate row group per key. Measured on a 2,000,000-row baseline: a filter on `id` made the file 11% larger, a lookup of an existing key took the same time and read more bytes, and a lookup of a missing key saved 0.3 ms.
 
@@ -646,7 +657,7 @@ FROM parquet_bloom_probe('events.parquet', 'pk_values', '42');
 
 3. **Reduce file count**: Scanning thousands of small files is slower than fewer large ones. If you have many hourly partitions archived, consider the Hive partition filters (`event_date`, `event_hour`) to narrow the scan.
 
-4. **Profile PK lookups**: Parquet has no indexes. A lookup by `pk_values = '...'` skips the row groups whose bloom filter rules the key out (see below) and reads the rest, and it reads every file in the range. Combine it with a time range to limit the files:
+4. **Profile PK lookups**: Parquet has no indexes. A lookup by `pk_values = '...'` skips the row groups whose bloom filter rules the key out (see above) and reads the rest, and it reads every file in the range. Combine it with a time range to limit the files:
 
    ```sql
    EXPLAIN ANALYZE

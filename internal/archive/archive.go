@@ -147,9 +147,10 @@ func ArchivePartition(ctx context.Context, db *sql.DB, dbName, partition, output
 // DuckDB 1.5.6): `bintrail query --pk` over 8 hours for a row changed in one
 // of them took 190 ms instead of 422 ms at 2 threads on local disk, and
 // 0.9 s instead of 1.8 s at 8 threads from S3 with --ultrafast, for files
-// 3.3% larger. The default S3 read downloads whole files first, so it gains
-// nothing there and downloads 3.3% more. Files written before this have no
-// filter and are read as before; a scan may mix both.
+// 3.3% larger. The default S3 read downloads whole files, and uses the filter
+// to skip downloading the files it rules out (#3672, parquetquery
+// bloomGatedDownload). Files written before this have no filter and are read
+// as before; a scan may mix both.
 var ArchiveBloomColumns = []string{"pk_values"}
 
 // archiveWriterConfig is the Parquet writer an archive file of partition is
