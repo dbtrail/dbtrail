@@ -349,6 +349,12 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 				writeJSONError(w, http.StatusForbidden, monitoringReadOnlyMessage)
 				return
 			}
+			if monitoringRouteRefused(r.URL.Path) {
+				denied := r.WithContext(ctx)
+				recordConsoleDeny(denied, "authz.denied", "", map[string]string{"reason": "monitoring_token_row_data"})
+				writeJSONError(w, http.StatusForbidden, monitoringRowDataMessage)
+				return
+			}
 			admit(ctx)
 			return
 		}

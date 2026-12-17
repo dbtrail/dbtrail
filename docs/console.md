@@ -2699,8 +2699,9 @@ A running server accepts it on the next login; no restart needed.
 
 A program that only watches capture (a dashboard, an alerting script, a
 Kubernetes operator plugin) does not need the access token, which can do
-everything. Give it a monitoring token instead: it reads the server list and
-each server's capture state, and nothing else.
+everything. Give it a monitoring token instead: it reads what the
+`servers:read` and `status:read` permissions read, such as the server list
+and each server's capture state, and cannot change anything.
 
 ```console
 $ export BINTRAIL_CONSOLE_MONITORING_TOKEN="$(openssl rand -hex 32)"
@@ -2720,9 +2721,14 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   are ignored; a file of more than one line is not a token.
 - It holds two permissions, `servers:read` and `status:read`, and only for
   `GET` requests under `/api/`. Any other method gets `403`, and so does a
-  route outside those permissions (events, row data, SQL, settings, the
-  managed MCP token). `GET /api/capabilities` reports `auth_kind:
-  "monitoring"` and those two permissions.
+  route outside those permissions (events, SQL, snapshot downloads,
+  settings, the managed MCP token). `GET /api/capabilities` reports
+  `auth_kind: "monitoring"` and those two permissions.
+- `servers:read` covers more than the two routes above: the server
+  registry, snapshot and copy-job listings, verification results and the
+  like. One route inside it returns row values,
+  `GET /api/servers/{id}/verify/explain`, and it is refused to this token
+  with `403`.
 - It is accepted only as an `Authorization: Bearer` header. A cookie carrying
   it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it.
 - It is not a way to administer the web interface: it does not count as a
@@ -2733,8 +2739,8 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   read, an empty file, both variables set) is a warning at startup and the
   monitoring token stays off; the rest of DBTrail, capture included, starts
   as usual.
-- Only its SHA-256 is kept in memory. Audit records name its requests
-  `monitoring-token`.
+- The web interface compares SHA-256 digests of it and never writes it to
+  disk. Audit records name its requests `monitoring-token`.
 
 ### External login providers
 

@@ -193,6 +193,41 @@ func TestMonitoringTokenDeniedBeyondItsGrant(t *testing.T) {
 	}
 }
 
+// TestMonitoringTokenRefusedRowDataInsideItsGrant: verify/explain is
+// servers:read but answers with row values, so this token is refused it with
+// its own message. The message is what is asserted: this console has no
+// verify controller, so the handler alone would also answer 403.
+func TestMonitoringTokenRefusedRowDataInsideItsGrant(t *testing.T) {
+	sink := installFakeSink(t)
+	srv, id := newMonitoringServer(t)
+	for _, path := range []string{
+		"/api/servers/" + id + "/verify/explain?schema=app&table=orders",
+		"/api/servers/" + id + "/verify/explain/",
+		"/api/servers/other-id/verify/explain",
+	} {
+		rec := monDo(t, srv, "GET", path, monTestToken, "")
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), monitoringRowDataMessage) {
+			t.Errorf("GET %s = %d body=%s, want 403 with the row-data refusal", path, rec.Code, rec.Body)
+		}
+	}
+	evs := sink.all()
+	if len(evs) != 3 || evs[0].Actor != monitoringTokenActor || evs[0].Detail["reason"] != "monitoring_token_row_data" {
+		t.Errorf("audit events = %+v, want 3 row-data refusals by %s", evs, monitoringTokenActor)
+	}
+	// Its siblings stay on the grant: the refusal is this one route, not a
+	// prefix.
+	for _, path := range []string{"/api/servers/" + id + "/verify", "/api/servers/" + id + "/verify/history"} {
+		rec := monDo(t, srv, "GET", path, monTestToken, "")
+		if strings.Contains(rec.Body.String(), monitoringRowDataMessage) {
+			t.Errorf("GET %s got the row-data refusal: %s", path, rec.Body)
+		}
+	}
+	// The access token is not affected.
+	if rec := monDo(t, srv, "GET", "/api/servers/"+id+"/verify/explain", monTestAccess, ""); strings.Contains(rec.Body.String(), monitoringRowDataMessage) {
+		t.Errorf("the access token got the monitoring refusal: %s", rec.Body)
+	}
+}
+
 // TestMonitoringTokenOnlyReads: every method but GET is refused before the
 // route is looked up, including routes its policy would allow (POST
 // /api/servers/test is servers:read and dials the address in its body) and the

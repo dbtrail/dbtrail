@@ -30,6 +30,8 @@ import (
 //     permission-free auth verbs (logout, password change) stay closed to it.
 //   - With a fixed policy of servers:read and status:read, enforced per route
 //     by authzMiddleware like any scoped session's.
+//   - Kept off GET /api/servers/{id}/verify/explain, which is servers:read but
+//     answers with row values (monitoringRefusedRoutes).
 //   - It authenticates as its own kind (authKindMonitoring), never as
 //     authKindToken: the first-password branch of POST /api/auth/password
 //     trusts authKindToken alone, and that trust belongs to the operator.
@@ -121,3 +123,27 @@ func monitoringMethodAllowed(method string) bool {
 // monitoringReadOnlyMessage is the 403 a monitoring token gets for any method
 // but GET.
 const monitoringReadOnlyMessage = "forbidden: the monitoring token only reads (GET requests)"
+
+// monitoringRefusedRoutes are GET routes inside the token's permissions that
+// it is still refused. GET /api/servers/{id}/verify/explain sits on
+// servers:read but answers with the rows that differ between a snapshot and
+// the index (VerifyExplanation.Diffs), and starts that work on the daemon
+// when it is not cached. Row values are not capture status, so this one
+// credential is kept off it without moving the route's tier, which every
+// other servers:read policy shares.
+var monitoringRefusedRoutes = []string{"/api/servers/{}/verify/explain"}
+
+// monitoringRouteRefused reports whether path is one of monitoringRefusedRoutes,
+// matched by segments like apiRoutePerms (a placeholder never spans depths).
+func monitoringRouteRefused(path string) bool {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	for _, p := range monitoringRefusedRoutes {
+		if segmentsMatch(p, segs) {
+			return true
+		}
+	}
+	return false
+}
+
+// monitoringRowDataMessage is the 403 for a monitoringRefusedRoutes route.
+const monitoringRowDataMessage = "forbidden: the monitoring token does not read row data"
