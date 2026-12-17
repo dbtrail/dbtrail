@@ -136,12 +136,30 @@ func ArchivePartition(ctx context.Context, db *sql.DB, dbName, partition, output
 	return ArchivePartitionChecked(ctx, db, dbName, partition, outputPath, compression, nil)
 }
 
+// ArchiveBloomColumns are the columns an archive file carries a split-block
+// bloom filter on, at baseline.DefaultBloomBitsPerValue bits per value (#3657).
+//
+// A file is written in event_id order, so the events of one row are spread
+// over the whole hour and the min/max of pk_values in every row group covers
+// almost the full key range: min/max cannot skip a row group for a
+// `pk_values = ?` lookup, and the filter can. DuckDB checks it for `=` only,
+// not for `IN (...)`. Measured on 1,000,000-event hour files (9 row groups,
+// DuckDB 1.5.6): `bintrail query --pk` over 8 hours for a row changed in one
+// of them took 190 ms instead of 422 ms at 2 threads on local disk, and
+// 0.9 s instead of 1.8 s at 8 threads from S3 with --ultrafast, for files
+// 3.3% larger. The default S3 read downloads whole files first, so it gains
+// nothing there. Files written before this have no filter and are read as
+// before; a scan may mix both.
+var ArchiveBloomColumns = []string{"pk_values"}
+
 // archiveWriterConfig is the Parquet writer an archive file of partition is
-// written with: row groups of baseline.DefaultRowGroupSize (#3655).
+// written with: row groups of baseline.DefaultRowGroupSize (#3655) and a bloom
+// filter on ArchiveBloomColumns (#3657).
 func archiveWriterConfig(partition, compression string, now time.Time) baseline.WriterConfig {
 	return baseline.WriterConfig{
 		Compression:  compression,
 		RowGroupSize: baseline.DefaultRowGroupSize,
+		BloomFilters: ArchiveBloomColumns,
 		Metadata: map[string]string{
 			"bintrail.archive.partition": partition,
 			"bintrail.archive.timestamp": now.UTC().Format(time.RFC3339),
