@@ -311,13 +311,24 @@ func probeRowGroup(ctx context.Context, read func(context.Context, int64, int64)
 	var hdrBuf []byte
 	spec := make([][]byte, len(hashes))
 	eg, egCtx := errgroup.WithContext(ctx)
-	eg.Go(func() (err error) {
+	// Each read runs in its own goroutine, so each needs its own recover.
+	goSafe := func(fn func() error) {
+		eg.Go(func() (err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("bloom probe panicked: %v", p)
+				}
+			}()
+			return fn()
+		})
+	}
+	goSafe(func() (err error) {
 		hdrBuf, err = read(egCtx, off, min(regionLen, bloomHeaderRead))
 		return err
 	})
 	if guessed {
 		for i, x := range hashes {
-			eg.Go(func() error {
+			goSafe(func() error {
 				// A failed guess is not an error: the block is read again
 				// below if the header disagrees with it.
 				spec[i], _ = read(egCtx, off+guessHdr+splitBlockOffset(guessN, x), bloom.BlockSize)
