@@ -311,9 +311,9 @@ port:
 ## A history store of your own
 
 Instead of the `dbtrail-history-0` pod, the history can live on a server you
-already run. The history store is a MySQL 8.0 or newer, so this server must be
-one. Choose before the first `server add`: changing it later does not move the
-history. Make the Secret before the install:
+already run. That server must run the engine of the chart's own history store
+(the image in `historyStore.image`), version 8.0 or newer. Choose before the
+first `server add`: changing it later does not move the history. Make the Secret before the install:
 
 ```bash
 kubectl create namespace dbtrail
@@ -329,8 +329,9 @@ historyStore:
   externalDsnSecret: dbtrail-index
 ```
 
-**On Amazon RDS for MySQL with Multi-AZ** (a standby in another zone that
-takes over when the primary fails), in the same VPC as the cluster:
+**On Amazon RDS with Multi-AZ** (a standby in another zone that takes over
+when the primary fails), with the engine of `historyStore.image`, in the same
+VPC as the cluster:
 
 - Network: let TCP 3306 into the instance's security group from the cluster
   security group, the one EKS gives its managed nodes
