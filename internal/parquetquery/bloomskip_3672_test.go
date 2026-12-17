@@ -49,6 +49,9 @@ type fakeS3 struct {
 	ignoreRange bool
 	// afterRanged runs after each ranged GET, under the lock.
 	afterRanged func(f *fakeS3, key string)
+	// panicAtRanged panics on the ranged GET of that number (1: the
+	// footer, 2 and up: the filters).
+	panicAtRanged int
 }
 
 func newFakeS3() *fakeS3 {
@@ -97,6 +100,11 @@ func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func
 		return whole(), nil
 	}
 	f.ranged++
+	if f.ranged == f.panicAtRanged {
+		f.mu.Unlock()
+		defer f.mu.Lock()
+		panic("fake S3 panic")
+	}
 	if f.afterRanged != nil {
 		defer f.afterRanged(f, k)
 	}
@@ -642,5 +650,24 @@ func TestParseContentRange(t *testing.T) {
 		if (err == nil) != tc.ok || (tc.ok && (first != tc.first || last != tc.last || n != tc.n)) {
 			t.Errorf("parseContentRange(%q) = %d, %d, %d, %v", tc.in, first, last, n, err)
 		}
+	}
+}
+
+// A panic while probing (the footer read, or a filter read in its own
+// goroutine) is an error, so the file is downloaded and the process lives:
+// the console and the capture daemon share one process in `watch`.
+func TestProbeBloomSkip_panicIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	rel := writeKeyHour(t, dir, "10", 1, []string{"1", "2", "3"}, keyHourOpts{bloom: true, rowGroupSize: 1})
+	for _, at := range []int{1, 2, 4} {
+		t.Run(fmt.Sprintf("ranged GET %d", at), func(t *testing.T) {
+			f := newFakeS3()
+			urls := s3Fixture(t, f, dir, rel)
+			f.panicAtRanged = at
+			skip, err := probeBloomSkipSafe(context.Background(), f, urls[0], []string{"nope"}, false)
+			if skip || err == nil || !strings.Contains(err.Error(), "panicked") {
+				t.Errorf("skip = %v, err = %v; want a download and a panic error", skip, err)
+			}
+		})
 	}
 }

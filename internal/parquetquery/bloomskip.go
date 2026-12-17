@@ -255,7 +255,14 @@ func probeBloomSkip(ctx context.Context, g s3ObjectGetter, s3URL string, keys []
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(maxConcurrentFilterGets)
 	for i, r := range regions {
-		eg.Go(func() error {
+		eg.Go(func() (err error) {
+			// Its own recover: a panic in this goroutine would not reach
+			// probeBloomSkipSafe's.
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("row group %d: bloom probe panicked: %v", i, p)
+				}
+			}()
 			buf, err := getRange(egCtx, g, bucket, key, r.off, r.n, etag)
 			if err != nil {
 				return err
