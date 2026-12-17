@@ -635,3 +635,43 @@ func TestRun_writesTextDictionaries(t *testing.T) {
 		}
 	}
 }
+
+// A column with both a dictionary and a bloom filter (#3657) gets both: the
+// filter is there in every row group and holds every value the file holds.
+// No writer asks for both today; this pins that asking would not lose the
+// filter.
+func TestTextDictionary_withBloomFilter(t *testing.T) {
+	cols := []Column{
+		{Name: "id", MySQLType: "int", ParquetType: MysqlToParquetNode("int")},
+		{Name: "name", MySQLType: "varchar", ParquetType: MysqlToParquetNode("varchar")},
+	}
+	path := filepath.Join(t.TempDir(), "t.parquet")
+	w, err := NewWriter(path, cols, WriterConfig{Compression: "zstd", RowGroupSize: 500, TextDictionary: true, BloomFilters: []string{"name"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2000 {
+		if err := w.WriteRow([]string{strconv.Itoa(i), "n" + strconv.Itoa(i%7)}, []bool{false, false}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := dictColumns(t, path); !slices.Equal(got, []string{"name"}) {
+		t.Fatalf("dictionary columns %v, want [name]", got)
+	}
+	pf := openParquetFile(t, path)
+	leaf, _ := pf.Schema().Lookup("name")
+	for g, rg := range pf.RowGroups() {
+		bf := rg.ColumnChunks()[leaf.ColumnIndex].BloomFilter()
+		if bf == nil {
+			t.Fatalf("row group %d: no bloom filter on name", g)
+		}
+		for k := range 7 {
+			if ok, err := bf.Check(parquet.ValueOf("n" + strconv.Itoa(k))); err != nil || !ok {
+				t.Fatalf("row group %d: the filter misses n%d (%v, %v)", g, k, ok, err)
+			}
+		}
+	}
+}
