@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,6 +63,30 @@ type WriterConfig struct {
 	// DefaultBloomBitsPerValue). Empty: no bloom filter is written.
 	BloomFilters      []string
 	BloomBitsPerValue uint
+	// TextDictionary writes a MySQL table's CHAR, VARCHAR, ENUM and SET
+	// columns with a dictionary when their values repeat (#3656): the
+	// writer holds the table's first rows, up to mysqlDictionarySampleRows
+	// or mysqlDictionarySampleBytes, and gives a dictionary to each such
+	// column whose distinct values are at most half of its values that are
+	// not NULL (the rule PGWriter applies to a PostgreSQL table's text
+	// columns). The choice holds for the whole file. The logical type does
+	// not change: a reader sees the same optional string either way.
+	//
+	// Without a dictionary the Parquet library writes a string
+	// DELTA_LENGTH_BYTE_ARRAY, which DuckDB decodes value by value; with one
+	// it compares and groups the dictionary's indices. Measured on a
+	// 2,000,000-row table of skewed values (DuckDB 1.5.6, groups of
+	// DefaultRowGroupSize rows, two threads): WHERE status = '...' took
+	// 0.005 s instead of 0.018 s, GROUP BY status 0.057 s instead of 0.080
+	// s, and the file was 5.9% smaller. A column with a value per row
+	// would grow (an email column by 39%), which is what the rule keeps out;
+	// in that measurement the size broke even at about four values in five
+	// distinct.
+	//
+	// The baseline of a MySQL table and a table reconstruct rewrites turn it
+	// on. The event archive, the BYOS and buffer files, a refresh's pairs
+	// and every PostgreSQL writer leave it off.
+	TextDictionary bool
 }
 
 // DefaultBloomBitsPerValue is the bloom filter size per value when a
@@ -80,6 +105,14 @@ type Writer struct {
 	// zero-date sentinel, so a legacy table with DEFAULT '0000-00-00' (the
 	// sentinel in every row) emits one warning per column, not per row.
 	zeroDateWarned map[int]bool
+
+	// With WriterConfig.TextDictionary and a candidate column, the file
+	// opens (pw set) once the sample (dictSample) is over: until then the
+	// schema and the options wait here, and dict marks the candidates.
+	group parquet.Group
+	opts  []parquet.WriterOption
+	dict  []bool
+	dictSample
 }
 
 // NewWriter creates a new Parquet writer for the given table.
@@ -112,11 +145,8 @@ func NewWriter(path string, cols []Column, cfg WriterConfig) (*Writer, error) {
 		}
 		group[c.Name] = c.ParquetType
 	}
-	schema := parquet.NewSchema("row", group)
-
-	// Build writer options.
+	// Build writer options; the schema goes first when the file opens.
 	opts := []parquet.WriterOption{
-		schema,
 		parquet.MaxRowsPerRowGroup(int64(cfg.RowGroupSize)),
 	}
 	for k, v := range cfg.Metadata {
@@ -137,14 +167,47 @@ func NewWriter(path string, cols []Column, cfg WriterConfig) (*Writer, error) {
 		opts = append(opts, parquet.BloomFilters(filters...))
 	}
 
-	pw := parquet.NewWriter(f, opts...)
-	return &Writer{
-		pw:             pw,
+	w := &Writer{
 		file:           f,
 		parquetCols:    parquetCols,
 		mysqlOrder:     mysqlOrder,
 		zeroDateWarned: make(map[int]bool),
-	}, nil
+		group:          group,
+		opts:           opts,
+	}
+	if cfg.TextDictionary {
+		dict := make([]bool, len(parquetCols))
+		distinct := make([]map[string]struct{}, len(parquetCols))
+		for i, c := range parquetCols {
+			if dictionaryCandidate(c) {
+				dict[i], distinct[i] = true, map[string]struct{}{}
+			}
+		}
+		if slices.Contains(dict, true) {
+			w.dict = dict
+			w.dictSample = dictSample{maxRows: mysqlDictionarySampleRows, maxBytes: mysqlDictionarySampleBytes,
+				distinct: distinct, overflow: make([]bool, len(parquetCols)), nonNull: make([]int, len(parquetCols))}
+			return w, nil
+		}
+	}
+	if err := w.open(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
+// open gives each candidate column the sample picked its dictionary node,
+// opens the file and writes what the sample held. Without a sample it only
+// opens the file.
+func (w *Writer) open() error {
+	for i, c := range w.parquetCols {
+		if w.dict != nil && w.dict[i] && w.dictionary(i) {
+			w.group[c.Name] = dictionaryStringNode()
+		}
+	}
+	w.pw = parquet.NewWriter(w.file, append([]parquet.WriterOption{parquet.NewSchema("row", w.group)}, w.opts...)...)
+	return w.release(w.pw)
 }
 
 // WriteRow converts a row of string values (in MySQL column order) into a
@@ -201,6 +264,15 @@ func (w *Writer) WriteRow(values []string, nulls []bool) error {
 		}
 		row[parquetIdx] = v
 	}
+	if w.pw == nil {
+		if !w.add(row) {
+			return nil
+		}
+		if err := w.open(); err != nil {
+			return fmt.Errorf("write parquet rows: %w", err)
+		}
+		return nil
+	}
 	_, err := w.pw.WriteRows([]parquet.Row{row})
 	return err
 }
@@ -210,11 +282,22 @@ func (w *Writer) WriteRow(values []string, nulls []bool) error {
 // into the file footer at Close — so it can carry values only known once all
 // rows have been seen (e.g. the row count and content digest, #633).
 func (w *Writer) SetMetadata(key, value string) {
+	if w.pw == nil {
+		w.setMetadata(key, value)
+		return
+	}
 	w.pw.SetKeyValueMetadata(key, value)
 }
 
-// Close flushes and closes the Parquet writer and the underlying file.
+// Close flushes and closes the Parquet writer and the underlying file: a
+// table of fewer rows than the sample is written here.
 func (w *Writer) Close() error {
+	if w.pw == nil {
+		if err := w.open(); err != nil {
+			w.file.Close()
+			return fmt.Errorf("write parquet rows: %w", err)
+		}
+	}
 	if err := w.pw.Close(); err != nil {
 		w.file.Close()
 		return fmt.Errorf("close parquet writer: %w", err)

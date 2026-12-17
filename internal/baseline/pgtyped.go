@@ -875,18 +875,11 @@ type PGWriter struct {
 	cols        []pgWriterColumn
 	sourceOrder []int
 	// Until the file is opened (pw nil): the schema without the text
-	// columns' nodes, the rows held, each text column's values seen.
-	group     parquet.Group
-	opts      []parquet.WriterOption
-	held      []parquet.Row
-	heldBytes int
-	// distinct are a text column's values seen, nil once there are too
-	// many for a dictionary (overflow) and for a stored column; nonNull
-	// counts its values that are not NULL.
-	distinct []map[string]struct{}
-	overflow []bool
-	nonNull  []int
-	md       map[string]string
+	// columns' nodes, and the sample (dictSample): the rows held, each
+	// text column's values seen; a stored column is not a candidate.
+	group parquet.Group
+	opts  []parquet.WriterOption
+	dictSample
 }
 
 type pgWriterColumn struct {
@@ -980,8 +973,9 @@ func NewPGWriter(path string, names []string, typed map[string]string, cfg Write
 	if codec := resolveCodec(cfg.Compression); codec != nil {
 		opts = append(opts, parquet.Compression(codec))
 	}
-	w := &PGWriter{file: f, cols: wcols, sourceOrder: order, group: group, opts: opts, distinct: distinct,
-		overflow: make([]bool, len(sorted)), nonNull: make([]int, len(sorted))}
+	w := &PGWriter{file: f, cols: wcols, sourceOrder: order, group: group, opts: opts, dictSample: dictSample{
+		maxRows: pgDictionarySampleRows, maxBytes: pgDictionarySampleBytes, distinct: distinct,
+		overflow: make([]bool, len(sorted)), nonNull: make([]int, len(sorted))}}
 	hasText := slices.ContainsFunc(wcols, func(c pgWriterColumn) bool { return c.kind == 0 })
 	if len(typed) == 0 || !hasText {
 		// Every column text, which gets no dictionary, or none: nothing
@@ -1002,7 +996,7 @@ func NewPGWriter(path string, names []string, typed map[string]string, cfg Write
 func (w *PGWriter) pgDictionaryColumns() []bool {
 	out := make([]bool, len(w.cols))
 	for i, c := range w.cols {
-		out[i] = c.kind == 0 && !w.overflow[i] && float64(len(w.distinct[i])) <= pgDictionaryMaxDistinct*float64(max(w.nonNull[i], 1))
+		out[i] = c.kind == 0 && w.dictionary(i)
 	}
 	return out
 }
@@ -1022,16 +1016,7 @@ func (w *PGWriter) open() error {
 		}
 	}
 	w.pw = parquet.NewWriter(w.file, append([]parquet.WriterOption{parquet.NewSchema("row", w.group)}, w.opts...)...)
-	for k, v := range w.md {
-		w.pw.SetKeyValueMetadata(k, v)
-	}
-	held := w.held
-	w.held, w.distinct, w.md, w.heldBytes = nil, nil, nil, 0
-	if len(held) == 0 {
-		return nil
-	}
-	_, err := w.pw.WriteRows(held)
-	return err
+	return w.release(w.pw)
 }
 
 // WriteRow writes one row, its values in the table's order. A value of a
@@ -1060,39 +1045,7 @@ func (w *PGWriter) WriteRow(values []string, nulls []bool) error {
 		row[i] = v.Level(0, 1, i)
 	}
 	if w.pw == nil {
-		// What the row holds counts whatever the column: every value's
-		// cell and the bytes it holds besides (a text's, a UUID's, a wide
-		// DECIMAL's), the column typed or text, with a dictionary to come
-		// or not.
-		w.heldBytes += pgHeldRowBytes + len(row)*pgHeldCellBytes
-		for i, d := range w.distinct {
-			if row[i].IsNull() {
-				continue
-			}
-			switch row[i].Kind() {
-			case parquet.ByteArray, parquet.FixedLenByteArray:
-				w.heldBytes += len(row[i].ByteArray())
-			}
-			if d == nil {
-				// Typed, or a text column past a dictionary.
-				continue
-			}
-			v := row[i].ByteArray()
-			w.nonNull[i]++
-			n := len(d)
-			d[string(v)] = struct{}{}
-			if len(d) > n {
-				// A value new to the count: the copy it keeps, and its key.
-				w.heldBytes += len(v) + pgDistinctKeyBytes
-			}
-			if float64(len(d)) > pgDictionaryMaxDistinct*pgDictionarySampleRows {
-				// More than any sample takes: no dictionary, and no
-				// more values kept to count.
-				w.distinct[i], w.overflow[i] = nil, true
-			}
-		}
-		w.held = append(w.held, row)
-		if len(w.held) < pgDictionarySampleRows && w.heldBytes < pgDictionarySampleBytes {
+		if !w.add(row) {
 			return nil
 		}
 		return w.open()
@@ -1104,10 +1057,7 @@ func (w *PGWriter) WriteRow(values []string, nulls []bool) error {
 // SetMetadata is Writer.SetMetadata.
 func (w *PGWriter) SetMetadata(key, value string) {
 	if w.pw == nil {
-		if w.md == nil {
-			w.md = map[string]string{}
-		}
-		w.md[key] = value
+		w.setMetadata(key, value)
 		return
 	}
 	w.pw.SetKeyValueMetadata(key, value)

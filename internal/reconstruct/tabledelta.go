@@ -1255,7 +1255,7 @@ func writeTableDelta(ctx context.Context, in tableDeltaInput) (st deltaPairStats
 	if err != nil {
 		return st, err
 	}
-	w, err := newParquetTableWriter(upsertsPath, upsCols, md, false)
+	w, err := newParquetTableWriter(upsertsPath, upsCols, md, false, false)
 	if err != nil {
 		return st, err
 	}
