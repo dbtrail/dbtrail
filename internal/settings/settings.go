@@ -263,6 +263,8 @@ var table = []Entry{
 	// The console daemon (serve, watch).
 	{Env: "BINTRAIL_CONSOLE_LISTEN"},
 	{Env: "BINTRAIL_CONSOLE_TOKEN", Secret: true},
+	{Env: "BINTRAIL_CONSOLE_MONITORING_TOKEN", Secret: true},
+	{Env: "BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE"},
 	{Env: "BINTRAIL_CONSOLE_URL"},
 	{Env: "BINTRAIL_CONSOLE_SERVERS"},
 	{Env: "BINTRAIL_CONSOLE_AUTH"},
