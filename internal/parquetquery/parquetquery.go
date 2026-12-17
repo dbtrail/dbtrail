@@ -132,61 +132,7 @@ func FetchWithTuning(ctx context.Context, opts query.Options, source string, tun
 			return fetchS3Direct(ctx, db, files, region, maxSize, opts)
 		}
 
-		dl := newS3Downloader(s3Client)
-
-		// Pipeline: prefetch up to maxInFlightDownloads files in parallel
-		// while DuckDB queries the current one. Queries remain strictly
-		// sequential — only one DuckDB query is active at a time, so peak
-		// RAM (DuckDB's per-query working set) is unchanged from a serial
-		// implementation. Peak temp files on disk at any instant:
-		// maxInFlightDownloads + 1 (one being queried, the rest buffered
-		// as completed prefetches).
-		const maxInFlightDownloads = 2
-		slots := make([]chan dlResult, len(files))
-		for i := range slots {
-			slots[i] = make(chan dlResult, 1)
-		}
-		dlCtx, cancelDl := context.WithCancel(ctx)
-		defer cancelDl()
-		go prefetchAll(dlCtx, files, slots, maxInFlightDownloads, dl.download)
-
-		var results []query.ResultRow
-		for i := range files {
-			dr, ok := <-slots[i]
-			if !ok {
-				// Slot closed without a value (download canceled); stop.
-				break
-			}
-			if dr.err != nil {
-				cancelDl()
-				drainSlots(slots[i+1:])
-				return nil, fmt.Errorf("download archive file %s: %w", dr.src, dr.err)
-			}
-
-			fileResults, qErr := queryLocalFile(ctx, db, dr.path, dr.src, opts)
-			removeTempFile(dr.path)
-			if qErr != nil {
-				cancelDl()
-				drainSlots(slots[i+1:])
-				return nil, qErr
-			}
-			results = append(results, fileResults...)
-			slog.Debug("queried archive file", "file", dr.src, "rows", len(fileResults))
-
-			// Per-file early termination: stop as soon as no remaining file
-			// can produce a row earlier than what we already have.
-			if opts.Limit > 0 && len(results) >= opts.Limit && i+1 < len(files) {
-				if canTerminateEarly(results, files[i+1:], opts.Limit, opts.Order, opts.ExtraArchiveHours) {
-					slog.Debug("early termination: collected enough results",
-						"collected", len(results), "limit", opts.Limit,
-						"remaining_files", len(files)-i-1)
-					cancelDl()
-					drainSlots(slots[i+1:])
-					break
-				}
-			}
-		}
-		return results, nil
+		return fetchS3Downloaded(ctx, db, s3Client, files, opts)
 	}
 
 	glob := buildGlob(source)
@@ -202,6 +148,84 @@ func FetchWithTuning(ctx context.Context, opts query.Options, source string, tun
 	}
 	defer rows.Close()
 	return scanRows(rows)
+}
+
+// fetchS3Downloaded is the default S3 read: download each file of files (in
+// hour order) to a temporary file and query it with DuckDB, one at a time.
+// For a read by key (opts.PKValues or opts.PKValuesIn), a file whose pk_values
+// bloom filters exclude every key is not downloaded and counts as a file that
+// returned no rows (#3672, bloomGatedDownload).
+func fetchS3Downloaded(ctx context.Context, db *sql.DB, client s3ObjectGetter, files []string, opts query.Options) ([]query.ResultRow, error) {
+	dl := newS3Downloader(client)
+
+	// Pipeline: prefetch up to maxInFlightDownloads files in parallel
+	// while DuckDB queries the current one. Queries remain strictly
+	// sequential — only one DuckDB query is active at a time, so peak
+	// RAM (DuckDB's per-query working set) is unchanged from a serial
+	// implementation. Peak temp files on disk at any instant:
+	// maxInFlightDownloads + 1 (one being queried, the rest buffered
+	// as completed prefetches).
+	const maxInFlightDownloads = 2
+	slots := make([]chan dlResult, len(files))
+	for i := range slots {
+		slots[i] = make(chan dlResult, 1)
+	}
+	dlCtx, cancelDl := context.WithCancel(ctx)
+	download := dl.download
+	waitProbes := func() {}
+	if keys := bloomKeys(opts); len(keys) > 0 {
+		download, waitProbes = bloomGatedDownload(dlCtx, client, files, keys, opts.QueryHash != "", dl.download)
+	}
+	defer func() {
+		cancelDl()
+		waitProbes()
+	}()
+	go prefetchAll(dlCtx, files, slots, maxInFlightDownloads, download)
+
+	var results []query.ResultRow
+	for i := range files {
+		dr, ok := <-slots[i]
+		if !ok {
+			// Slot closed without a value (download canceled); stop.
+			break
+		}
+		var fileResults []query.ResultRow
+		switch {
+		case errors.Is(dr.err, errBloomSkip):
+			// Read as a file that returned no rows, so the early
+			// termination below sees the same thing a download would.
+			slog.Debug("skipped archive file: its bloom filters exclude the key", "file", dr.src)
+		case dr.err != nil:
+			cancelDl()
+			drainSlots(slots[i+1:])
+			return nil, fmt.Errorf("download archive file %s: %w", dr.src, dr.err)
+		default:
+			var qErr error
+			fileResults, qErr = queryLocalFile(ctx, db, dr.path, dr.src, opts)
+			removeTempFile(dr.path)
+			if qErr != nil {
+				cancelDl()
+				drainSlots(slots[i+1:])
+				return nil, qErr
+			}
+			results = append(results, fileResults...)
+			slog.Debug("queried archive file", "file", dr.src, "rows", len(fileResults))
+		}
+
+		// Per-file early termination: stop as soon as no remaining file
+		// can produce a row earlier than what we already have.
+		if opts.Limit > 0 && len(results) >= opts.Limit && i+1 < len(files) {
+			if canTerminateEarly(results, files[i+1:], opts.Limit, opts.Order, opts.ExtraArchiveHours) {
+				slog.Debug("early termination: collected enough results",
+					"collected", len(results), "limit", opts.Limit,
+					"remaining_files", len(files)-i-1)
+				cancelDl()
+				drainSlots(slots[i+1:])
+				break
+			}
+		}
+	}
+	return results, nil
 }
 
 // fetchS3Direct reads the S3 archive files directly through DuckDB's httpfs
@@ -619,10 +643,10 @@ var s3BaseHasParquet = func(ctx context.Context, client *s3.Client, bucket, pref
 // s3Downloader holds a reusable S3 client to avoid re-creating AWS config
 // on every file download.
 type s3Downloader struct {
-	client *s3.Client
+	client s3ObjectGetter
 }
 
-func newS3Downloader(client *s3.Client) *s3Downloader {
+func newS3Downloader(client s3ObjectGetter) *s3Downloader {
 	return &s3Downloader{client: client}
 }
 
