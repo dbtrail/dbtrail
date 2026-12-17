@@ -2718,7 +2718,12 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE` naming a file that holds it (a
   Kubernetes Secret mounted as a file). There is no flag, so the value never
   shows in the process list. Spaces and a trailing newline around the value
-  are ignored; a file of more than one line is not a token.
+  are ignored. The value itself is printable ASCII with no spaces: a value
+  with a space inside it (`Bearer abc` pasted whole), a byte-order mark or a
+  control character is not a token, nor is a file of more than one line.
+- It is read once, at start. Changing it (rotating the Secret, editing the
+  file) takes effect at the next restart, and until then the old value keeps
+  working.
 - It holds two permissions, `servers:read` and `status:read`, and only for
   `GET` requests under `/api/`. Any other method gets `403`, and so does a
   route outside those permissions (events, SQL, snapshot downloads,
@@ -2726,19 +2731,28 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   `auth_kind: "monitoring"` and those two permissions.
 - `servers:read` covers more than the two routes above: the server
   registry, snapshot and copy-job listings, verification results and the
-  like. One route inside it returns row values,
-  `GET /api/servers/{id}/verify/explain`, and it is refused to this token
-  with `403`.
+  like. Two routes inside it are refused to this token with `403`:
+  `GET /api/servers/{id}/verify/explain`, which returns row values, and
+  `GET /api/servers/{id}/baseline/estimate`, which queries the source
+  database's catalog on every call, so a dashboard polling it would load
+  production.
 - It is accepted only as an `Authorization: Bearer` header. A cookie carrying
   it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it.
 - It is not a way to administer the web interface: it does not count as a
   credential for a non-loopback bind and does not close first-run setup.
-- The web interface refuses to start when the monitoring token equals the
-  access token (`--token` / `BINTRAIL_CONSOLE_TOKEN`), because that value
-  would get full access. A value that cannot be used (a file that cannot be
-  read, an empty file, both variables set) is a warning at startup and the
-  monitoring token stays off; the rest of DBTrail, capture included, starts
-  as usual.
+- When the monitoring token equals the access token (`--token` /
+  `BINTRAIL_CONSOLE_TOKEN`) or the managed MCP token, the web interface does
+  not start, and under `watch` that means capture does not start either.
+  That value would get more than read access (full access, or the MCP
+  tools' row data), and a program meant to be read-only would hold it.
+- A value that cannot be used (a file that cannot be read, an empty file,
+  both variables set, a character a token cannot have) is a warning in the
+  log at startup and the monitoring token stays off; the rest of DBTrail,
+  capture included, starts as usual. `GET /api/capabilities` keeps saying so
+  to a full-access session after the log has scrolled away:
+  `auth.monitoring_token` is `"on"`, `"off"` (none set) or
+  `"invalid: <reason>"`. A scoped session, the monitoring token included, is
+  not told.
 - The web interface compares SHA-256 digests of it and never writes it to
   disk. Audit records name its requests `monitoring-token`.
 

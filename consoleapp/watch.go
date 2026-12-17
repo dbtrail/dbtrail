@@ -93,6 +93,7 @@ var (
 	upConsoleListen         string
 	upConsoleToken          string
 	upMonitoringToken       string // BINTRAIL_CONSOLE_MONITORING_TOKEN(_FILE); no flag
+	upMonTokenProblem       string // why a set monitoring token is off
 	upConsoleBaselineDir    string
 	upConsoleBaselineS3     string
 	upConsoleBaselineRetain string
@@ -1358,7 +1359,7 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	// The read-only monitoring token: environment or file only, no flag. A
 	// value that cannot be used is warned about and left off; this process
 	// captures, and must not stop over it (readMonitoringToken).
-	upMonitoringToken = readMonitoringToken(cmd.ErrOrStderr())
+	upMonitoringToken, upMonTokenProblem = resolveMonitoringToken()
 	if !cmd.Flags().Changed("baseline-dir") {
 		if v := os.Getenv("BINTRAIL_CONSOLE_BASELINE_DIR"); v != "" {
 			upConsoleBaselineDir = v
@@ -2498,6 +2499,8 @@ type consoleOpts struct {
 	PGRouterToken string
 	// MonitoringToken is console.Config.MonitoringToken (monitoring_token.go).
 	MonitoringToken string
+	// MonitoringTokenProblem is console.Config.MonitoringTokenProblem.
+	MonitoringTokenProblem string
 	// FillsCopyMirrors is console.Config.FillsCopyMirrors.
 	FillsCopyMirrors bool
 	// CopyMirror is console.Config.CopyMirror.
@@ -2534,6 +2537,8 @@ func upConsoleOpts() consoleOpts {
 		PGRouterURL:      upPGRouterURL,
 		PGRouterURLError: upPGRouterURLError,
 		PGRouterToken:    upPGRouterToken,
+		// Why a monitoring token that was set is off.
+		MonitoringTokenProblem: upMonTokenProblem,
 	}
 }
 
@@ -2619,7 +2624,8 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		Listen:         opts.Listen,
 		Token:          opts.Token,
 		// The read-only monitoring token (monitoring_token.go).
-		MonitoringToken: opts.MonitoringToken,
+		MonitoringToken:        opts.MonitoringToken,
+		MonitoringTokenProblem: opts.MonitoringTokenProblem,
 		// What this daemon's own capture watches (#1802).
 		BootCaptureFilter: bootCaptureFilter(),
 		// The Overview asks the source whether capture is caught up (#1794).

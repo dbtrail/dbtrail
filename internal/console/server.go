@@ -87,10 +87,15 @@ type Config struct {
 	// MonitoringToken is an OPT-IN read-only credential for monitoring
 	// programs (monitoring_token.go): accepted as a Bearer on GET /api routes
 	// with servers:read and status:read, and nothing else. Empty turns it
-	// off. New refuses a value equal to Token, and one with spaces or line
-	// breaks. It is not a credential for the bind policy: it does not make a
+	// off. New refuses a value equal to Token or the managed MCP token, and
+	// one with spaces or line breaks. It is not a credential for the bind policy: it does not make a
 	// non-loopback bind legal and does not close first-run setup.
 	MonitoringToken string
+	// MonitoringTokenProblem is why a monitoring token that was set is off
+	// ("" when none was set or it is in use), reported to full-access
+	// sessions by GET /api/capabilities. The caller found the problem and
+	// left MonitoringToken empty.
+	MonitoringTokenProblem string
 	// LocalAccessPath, when set, makes New write a LocalAccess file there: a
 	// token generated for this run plus the address to reach it, for commands
 	// on this machine (see LocalAccess). Empty writes nothing and accepts no
@@ -601,6 +606,8 @@ type Server struct {
 	// monitoring is the read-only monitoring token, nil when none is set.
 	// Written once by New, read-only afterwards.
 	monitoring *monitoringToken
+	// monitoringProblem is Config.MonitoringTokenProblem; written by New only.
+	monitoringProblem string
 	// localToken is the LocalAccess token of this run, accepted by
 	// tokenMiddleware only while localAccessPath, the file it was written to,
 	// is set; both "" when there is none.
@@ -1024,6 +1031,7 @@ func New(cfg Config) (*Server, error) {
 		listen:                  listen,
 		token:                   token,
 		monitoring:              monitoring,
+		monitoringProblem:       cfg.MonitoringTokenProblem,
 		denyTables:              cfg.DenyTables,
 		redactCols:              cfg.RedactColumns,
 		profileActive:           profileActive,
@@ -1079,6 +1087,11 @@ func New(cfg Config) (*Server, error) {
 	// every caller that passes no registry).
 	s.drafts = NewDraftStore(DefaultConnectDraftPath(s.cm.reg.Path()))
 	s.managedTok.initFromDisk(mcpTokenPath, mcpTokFile)
+	// A monitoring token equal to the managed MCP token would also open /mcp,
+	// whose tools serve row data. Refused like the access-token case.
+	if s.monitoring != nil && s.managedTok.digestEquals(s.monitoring.sum[:]) {
+		return nil, errMonitoringTokenIsMCPToken
+	}
 	s.cm.hideBoot = cfg.HideBoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
 	s.bootSourceFlavor = cfg.BootSourceFlavor
@@ -1181,9 +1194,10 @@ func New(cfg Config) (*Server, error) {
 			s.localToken, s.localAccessPath = tok, cfg.LocalAccessPath
 		}
 	}
-	// The local token is random per run, so this cannot happen by chance;
-	// it can only happen by copying the local access file's token into the
-	// monitoring token. Same refusal as for the access token, same reason.
+	// The local token is made new at every start, so a monitoring token set
+	// beforehand cannot equal it today. The check is kept for tests and for a
+	// local token that one day outlives a restart: that value gets full
+	// access, so the same refusal as for the access token applies.
 	if s.localToken != "" && s.monitoring.matches(s.localToken) {
 		return nil, errMonitoringTokenIsLocalToken
 	}

@@ -30,8 +30,9 @@ import (
 //     permission-free auth verbs (logout, password change) stay closed to it.
 //   - With a fixed policy of servers:read and status:read, enforced per route
 //     by authzMiddleware like any scoped session's.
-//   - Kept off GET /api/servers/{id}/verify/explain, which is servers:read but
-//     answers with row values (monitoringRefusedRoutes).
+//   - Kept off two GET routes servers:read reaches: verify/explain, which
+//     answers with row values, and baseline/estimate, which queries the
+//     source database on every call (monitoringRefusedRoutes).
 //   - It authenticates as its own kind (authKindMonitoring), never as
 //     authKindToken: the first-password branch of POST /api/auth/password
 //     trusts authKindToken alone, and that trust belongs to the operator.
@@ -54,6 +55,11 @@ const monitoringTokenActor = "monitoring-token"
 // full access, and the operator who set it believing it read-only would not
 // know.
 var errMonitoringTokenIsAccessToken = errors.New("the monitoring token (BINTRAIL_CONSOLE_MONITORING_TOKEN) is the same as the access token (--token / BINTRAIL_CONSOLE_TOKEN): a request carrying it would get full access, not read-only access. Set a different value")
+
+// errMonitoringTokenIsMCPToken is the same refusal for the managed MCP token:
+// /mcp would accept the value with its read tools, which serve row data, so a
+// monitoring program holding it would read far more than capture status.
+var errMonitoringTokenIsMCPToken = errors.New("the monitoring token (BINTRAIL_CONSOLE_MONITORING_TOKEN) is the same as the managed MCP token: /mcp would accept it and serve row data, not read-only status. Set a different value")
 
 // errMonitoringTokenIsLocalToken is the same refusal for the token New makes
 // for commands on this machine (LocalAccess), which also gets full access.
@@ -124,26 +130,70 @@ func monitoringMethodAllowed(method string) bool {
 // but GET.
 const monitoringReadOnlyMessage = "forbidden: the monitoring token only reads (GET requests)"
 
-// monitoringRefusedRoutes are GET routes inside the token's permissions that
-// it is still refused. GET /api/servers/{id}/verify/explain sits on
-// servers:read but answers with the rows that differ between a snapshot and
-// the index (VerifyExplanation.Diffs), and starts that work on the daemon
-// when it is not cached. Row values are not capture status, so this one
-// credential is kept off it without moving the route's tier, which every
-// other servers:read policy shares.
-var monitoringRefusedRoutes = []string{"/api/servers/{}/verify/explain"}
-
-// monitoringRouteRefused reports whether path is one of monitoringRefusedRoutes,
-// matched by segments like apiRoutePerms (a placeholder never spans depths).
-func monitoringRouteRefused(path string) bool {
-	segs := strings.Split(strings.Trim(path, "/"), "/")
-	for _, p := range monitoringRefusedRoutes {
-		if segmentsMatch(p, segs) {
-			return true
-		}
-	}
-	return false
+// monitoringRefusal is a GET route inside the token's permissions that it is
+// still refused, with its own answer and audit reason. The route keeps its
+// tier for every other policy that holds the same permission; only this
+// credential is kept off it.
+type monitoringRefusal struct {
+	pattern string // apiRoutePerms syntax: "{}" is one path segment
+	message string
+	reason  string // audit Detail["reason"]
 }
 
-// monitoringRowDataMessage is the 403 for a monitoringRefusedRoutes route.
-const monitoringRowDataMessage = "forbidden: the monitoring token does not read row data"
+// monitoringRefusedRoutes are the routes a monitoring program has no business
+// with even though servers:read reaches them:
+//
+//   - verify/explain answers with the rows that differ between a snapshot and
+//     the index (VerifyExplanation.Diffs), and starts that work on the daemon
+//     when it is not cached. Row values are not capture status.
+//   - baseline/estimate reads the SOURCE's catalog on every call
+//     (information_schema table counts and sizes). A dashboard polling it
+//     would put that query on the production database at the dashboard's
+//     rate.
+var monitoringRefusedRoutes = []monitoringRefusal{
+	{"/api/servers/{}/verify/explain", "forbidden: the monitoring token does not read row data", "monitoring_token_row_data"},
+	{"/api/servers/{}/baseline/estimate", "forbidden: the monitoring token does not query the source database (this route reads the source's catalog on every call)", "monitoring_token_source_query"},
+}
+
+// monitoringRouteRefusal returns the refusal for path, if it is one of
+// monitoringRefusedRoutes, matched by segments like apiRoutePerms (a
+// placeholder never spans depths). path is the decoded URL path, so an
+// encoded slash ("verify%2Fexplain") matches the route it spells.
+func monitoringRouteRefusal(path string) (monitoringRefusal, bool) {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	for _, rr := range monitoringRefusedRoutes {
+		if segmentsMatch(rr.pattern, segs) {
+			return rr, true
+		}
+	}
+	return monitoringRefusal{}, false
+}
+
+// monitoringPermissionMessage is authzMiddleware's 403 for the monitoring
+// token on a route outside its grant: it has no role, so "your role lacks"
+// would send its operator looking for one.
+func monitoringPermissionMessage(perm ext.Permission) string {
+	return "forbidden: the monitoring token holds only servers:read and status:read; this route needs " + string(perm)
+}
+
+// digestEquals reports whether the managed MCP token's current value has the
+// SHA-256 sum. New uses it to refuse a monitoring token equal to the managed
+// MCP token, which /mcp would accept with its read tools over row data.
+func (m *managedMCPToken) digestEquals(sum []byte) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.digest != nil && subtle.ConstantTimeCompare(m.digest, sum) == 1
+}
+
+// monitoringTokenState is what GET /api/capabilities reports about the
+// monitoring token to a full-access session: "on", "off" (none set), or
+// "invalid: <reason>" (one was set and cannot be used, so it is off).
+func (s *Server) monitoringTokenState() string {
+	switch {
+	case s.monitoring != nil:
+		return "on"
+	case s.monitoringProblem != "":
+		return "invalid: " + s.monitoringProblem
+	}
+	return "off"
+}

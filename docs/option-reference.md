@@ -639,7 +639,7 @@ A fixed access token of your own choosing, for scripts and automation; people lo
 
 ### `console-monitoring-token`
 
-A read-only token for monitoring programs, sent as a bearer token: GET requests under /api/ with the servers:read and status:read permissions only (the server list, each server's capture state), refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. The web interface refuses to start when it equals console-token. Secret.
+A read-only token for monitoring programs, sent as a bearer token: GET requests under /api/ with the servers:read and status:read permissions only (such as the server list and each server's capture state), refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start: a change takes effect at the next restart, and the old value works until then. When it equals console-token or the managed MCP token, the web interface does not start, and under watch neither does capture. A value that cannot be used (a space or a character that is not printable ASCII inside it, among others) is a startup warning and the token stays off. Secret.
 
 - Default: none: no monitoring token.
 - Example: `console-monitoring-token = REPLACE_WITH_A_LONG_RANDOM_TOKEN`
@@ -649,7 +649,7 @@ A read-only token for monitoring programs, sent as a bearer token: GET requests 
 
 ### `console-monitoring-token-file`
 
-File that holds console-monitoring-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. A file that cannot be used is a startup warning and the monitoring token stays off.
+File that holds console-monitoring-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is a startup warning and the monitoring token stays off.
 
 - Default: none.
 - Example: `console-monitoring-token-file = /run/secrets/monitoring_token`

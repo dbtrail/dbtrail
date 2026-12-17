@@ -1,14 +1,18 @@
 package console
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dbtrail/dbtrail/ext"
@@ -27,35 +31,59 @@ const (
 	monTestToken    = "mon-0123456789abcdef"
 	monTestAccess   = "access-tok"
 	monTestHost     = "127.0.0.1:8090"
-	monForbiddenMsg = "forbidden: your role lacks the "
+	monForbiddenMsg = "forbidden: the monitoring token holds only servers:read and status:read; this route needs "
+	// monTestDSNSecret is the registry server's index password: no answer
+	// to the monitoring token may carry it.
+	monTestDSNSecret = "mon-dsn-secret-pw"
 )
+
+// countingVerifyCtrl records Explain calls, so a test can tell a refused
+// request from one whose handler ran.
+type countingVerifyCtrl struct {
+	stubVerifyCtrl
+	explains atomic.Int32
+}
+
+func (c *countingVerifyCtrl) Explain(serverID, schema, table string) (*VerifyExplanation, error) {
+	c.explains.Add(1)
+	return &VerifyExplanation{Schema: schema, Table: table}, nil
+}
 
 // newMonitoringServer is a watch-shaped console (a monitor controller, so
 // GET /api/servers/{id}/monitor answers) with one registry server, an access
 // token and the monitoring token. It returns the server and the entry's id.
 func newMonitoringServer(t *testing.T) (*Server, string) {
 	t.Helper()
+	srv, id, _ := newMonitoringServerVerify(t)
+	return srv, id
+}
+
+// newMonitoringServerVerify is newMonitoringServer with its verify controller.
+func newMonitoringServerVerify(t *testing.T) (*Server, string, *countingVerifyCtrl) {
+	t.Helper()
 	clearStores(t)
 	reg, err := LoadRegistry(filepath.Join(t.TempDir(), "console-servers.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := reg.Add(ServerEntry{Name: "prod", DSN: "u:p@tcp(127.0.0.1:9)/bintrail_index"})
+	e, err := reg.Add(ServerEntry{Name: "prod", DSN: "u:" + monTestDSNSecret + "@tcp(127.0.0.1:9)/bintrail_index"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	vc := &countingVerifyCtrl{stubVerifyCtrl: stubVerifyCtrl{status: VerifyStatus{State: "idle"}}}
 	srv, err := New(Config{
 		Listen:          monTestHost,
 		Token:           monTestAccess,
 		MonitoringToken: monTestToken,
 		Registry:        reg,
 		MonitorCtrl:     &stubMonitorCtrl{},
+		VerifyCtrl:      vc,
 		AuthPath:        filepath.Join(t.TempDir(), "auth.yaml"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return srv, e.ID
+	return srv, e.ID, vc
 }
 
 // monDo sends one request with the given bearer (none when "").
@@ -152,7 +180,7 @@ func TestMonitoringTokenReadsTheTwoRoutes(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), id) {
 		t.Errorf("GET /api/servers body does not list server %s: %s", id, rec.Body)
 	}
-	if strings.Contains(rec.Body.String(), "u:p@") {
+	if strings.Contains(rec.Body.String(), monTestDSNSecret) {
 		t.Errorf("GET /api/servers leaked the stored DSN's credentials: %s", rec.Body)
 	}
 
@@ -165,102 +193,269 @@ func TestMonitoringTokenReadsTheTwoRoutes(t *testing.T) {
 	}
 }
 
-// TestMonitoringTokenDeniedBeyondItsGrant: routes outside servers:read and
-// status:read are refused by the policy, with the permission named. The
-// message is asserted, not only the code: GET /api/servers/{id}/monitor on a
-// console without a monitor controller is also a 403, from the handler.
-func TestMonitoringTokenDeniedBeyondItsGrant(t *testing.T) {
+// monitoringReviewedRoutes are the GET routes the monitoring token's grant
+// reaches and that it is let through to. Each was looked at for what it
+// serves: capture status, the registry (masked), snapshot and job state,
+// verdicts and names, never row values or a credential. A route added to
+// apiRoutePerms on servers:read or status:read fails
+// TestMonitoringTokenRouteTableIsReviewed until it is put here or in
+// monitoringRefusedRoutes.
+var monitoringReviewedRoutes = []string{
+	"/api/status",
+	"/api/coverage",
+	"/api/capture-status",
+	"/api/capacity",
+	"/api/series",
+	"/api/uncaptured-tables",
+	"/api/servers/{}/monitor",
+	"/api/servers/{}/first-run",
+	"/api/servers/{}/baseline",
+	"/api/servers/{}/baseline/restore",
+	"/api/servers/{}/copy-jobs",
+	"/api/servers/{}/sql-export",
+	"/api/servers/{}/schema-snapshot",
+	"/api/servers/{}/verify",
+	"/api/servers/{}/verify/history",
+	"/api/servers/{}",
+	"/api/servers",
+	"/api/baselines",
+	"/api/servers/{}/backup-schedule",
+	"/api/baselines/files",
+	"/api/servers/{}/hidden",
+	"/api/capabilities",
+}
+
+// monitoringGrantReaches reports whether the token's policy lets a route
+// with this permission through authzMiddleware.
+func monitoringGrantReaches(p ext.Permission) bool {
+	return p == permAny || slices.Contains(monitoringPermissions, p)
+}
+
+// TestMonitoringTokenRouteTableIsReviewed walks every row of apiRoutePerms
+// and drives each through the real handler with the monitoring token:
+//
+//   - a non-GET row: the read-only 403, whatever its permission;
+//   - a GET row outside the grant: authzMiddleware's 403 naming the
+//     permission;
+//   - a GET row inside the grant: listed in monitoringRefusedRoutes (its own
+//     403) or in monitoringReviewedRoutes (let through: no refusal of either
+//     kind, and the answer never carries the server's index password).
+//
+// A GET row inside the grant that is in neither list fails: a new route
+// reachable by this token has to be decided on, not inherited.
+func TestMonitoringTokenRouteTableIsReviewed(t *testing.T) {
 	srv, id := newMonitoringServer(t)
+	refused := map[string]monitoringRefusal{}
+	for _, rr := range monitoringRefusedRoutes {
+		refused[rr.pattern] = rr
+	}
+	reviewed := map[string]bool{}
+	for _, p := range monitoringReviewedRoutes {
+		if reviewed[p] {
+			t.Errorf("%s is listed twice in monitoringReviewedRoutes", p)
+		}
+		if _, both := refused[p]; both {
+			t.Errorf("%s is both reviewed and refused", p)
+		}
+		reviewed[p] = true
+	}
+	used := map[string]bool{}
+
+	for _, rp := range apiRoutePerms {
+		path := strings.ReplaceAll(rp.pattern, "{}", id)
+		if rp.method != http.MethodGet {
+			rec := monDo(t, srv, rp.method, path, monTestToken, `{}`)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), monitoringReadOnlyMessage) {
+				t.Errorf("%s %s = %d %s, want the read-only 403", rp.method, rp.pattern, rec.Code, rec.Body)
+			}
+			continue
+		}
+		rec := monDo(t, srv, "GET", path, monTestToken, "")
+		body := rec.Body.String()
+		if !monitoringGrantReaches(rp.perm) {
+			if rec.Code != http.StatusForbidden || !strings.Contains(body, monForbiddenMsg+string(rp.perm)) {
+				t.Errorf("GET %s (%s) = %d %s, want the authz 403 naming %s", rp.pattern, rp.perm, rec.Code, body, rp.perm)
+			}
+			continue
+		}
+		used[rp.pattern] = true
+		if rr, ok := refused[rp.pattern]; ok {
+			if rec.Code != http.StatusForbidden || !strings.Contains(body, rr.message) {
+				t.Errorf("GET %s = %d %s, want its own refusal %q", rp.pattern, rec.Code, body, rr.message)
+			}
+			continue
+		}
+		if !reviewed[rp.pattern] {
+			t.Errorf("new route reachable by the monitoring token: GET %s (%s). Decide: add it to monitoringReviewedRoutes or monitoringRefusedRoutes", rp.pattern, rp.perm)
+			continue
+		}
+		if strings.Contains(body, monForbiddenMsg) || strings.Contains(body, monitoringReadOnlyMessage) {
+			t.Errorf("GET %s was refused to the monitoring token: %d %s", rp.pattern, rec.Code, body)
+		}
+		for _, rr := range monitoringRefusedRoutes {
+			if strings.Contains(body, rr.message) {
+				t.Errorf("GET %s got another route's refusal: %s", rp.pattern, body)
+			}
+		}
+		if strings.Contains(body, monTestDSNSecret) {
+			t.Errorf("GET %s answered the monitoring token with the index password: %s", rp.pattern, body)
+		}
+	}
+	for _, p := range monitoringReviewedRoutes {
+		if !used[p] {
+			t.Errorf("monitoringReviewedRoutes lists %s, which is not a GET route the grant reaches", p)
+		}
+	}
+	for _, rr := range monitoringRefusedRoutes {
+		if !used[rr.pattern] {
+			t.Errorf("monitoringRefusedRoutes lists %s, which is not a GET route the grant reaches", rr.pattern)
+		}
+	}
+
+	// The prefix-matched extension subtrees are not rows of the table.
 	for _, c := range []struct{ path, perm string }{
-		{"/api/events", string(ext.PermQueryExecute)},
-		{"/api/schemas", string(ext.PermQueryExecute)},
-		{"/api/schema-changes", string(ext.PermQueryExecute)},
-		{"/api/baselines/download", string(ext.PermQueryExecute)},
-		{"/api/servers/" + id + "/sql-export/download", string(ext.PermQueryExecute)},
-		{"/api/reconstruct", string(ext.PermReconstructExecute)},
-		{"/api/sql", string(ext.PermSQLExecute)},
-		{"/api/mcp-token", string(ext.PermSettingsRead)},
-		{"/api/flashback", string(ext.PermSettingsRead)},
-		{"/api/storage", string(ext.PermSettingsRead)},
-		{"/api/servers/draft", string(ext.PermServersWrite)},
 		{"/api/ext-settings/some-panel/", string(ext.PermSettingsRead)},
 		{"/api/ext/some-view/", string(ext.PermExtViewRead)},
 	} {
 		rec := monDo(t, srv, "GET", c.path, monTestToken, "")
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), monForbiddenMsg+c.perm) {
-			t.Errorf("GET %s = %d body=%s, want 403 naming %s", c.path, rec.Code, rec.Body, c.perm)
+			t.Errorf("GET %s = %d %s, want the authz 403 naming %s", c.path, rec.Code, rec.Body, c.perm)
 		}
 	}
-}
 
-// TestMonitoringTokenRefusedRowDataInsideItsGrant: verify/explain is
-// servers:read but answers with row values, so this token is refused it with
-// its own message. The message is what is asserted: this console has no
-// verify controller, so the handler alone would also answer 403.
-func TestMonitoringTokenRefusedRowDataInsideItsGrant(t *testing.T) {
-	sink := installFakeSink(t)
-	srv, id := newMonitoringServer(t)
-	for _, path := range []string{
-		"/api/servers/" + id + "/verify/explain?schema=app&table=orders",
-		"/api/servers/" + id + "/verify/explain/",
-		"/api/servers/other-id/verify/explain",
-	} {
-		rec := monDo(t, srv, "GET", path, monTestToken, "")
-		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), monitoringRowDataMessage) {
-			t.Errorf("GET %s = %d body=%s, want 403 with the row-data refusal", path, rec.Code, rec.Body)
-		}
+	// Nothing the walk did changed what the token holds: the policy pointer
+	// is shared by every request.
+	got := slices.Clone(srv.monitoring.policy.Permissions)
+	slices.Sort(got)
+	want := slices.Clone(monitoringPermissions)
+	slices.Sort(want)
+	if !slices.Equal(got, want) || srv.monitoring.policy.Profile != "" || srv.monitoring.policy.Restrictions != nil {
+		t.Errorf("monitoring policy after the walk = %+v, want exactly %v and no data scope", srv.monitoring.policy, want)
 	}
-	evs := sink.all()
-	if len(evs) != 3 || evs[0].Actor != monitoringTokenActor || evs[0].Detail["reason"] != "monitoring_token_row_data" {
-		t.Errorf("audit events = %+v, want 3 row-data refusals by %s", evs, monitoringTokenActor)
-	}
-	// Its siblings stay on the grant: the refusal is this one route, not a
-	// prefix.
-	for _, path := range []string{"/api/servers/" + id + "/verify", "/api/servers/" + id + "/verify/history"} {
-		rec := monDo(t, srv, "GET", path, monTestToken, "")
-		if strings.Contains(rec.Body.String(), monitoringRowDataMessage) {
-			t.Errorf("GET %s got the row-data refusal: %s", path, rec.Body)
-		}
-	}
-	// The access token is not affected.
-	if rec := monDo(t, srv, "GET", "/api/servers/"+id+"/verify/explain", monTestAccess, ""); strings.Contains(rec.Body.String(), monitoringRowDataMessage) {
-		t.Errorf("the access token got the monitoring refusal: %s", rec.Body)
-	}
-}
 
-// TestMonitoringTokenOnlyReads: every method but GET is refused before the
-// route is looked up, including routes its policy would allow (POST
-// /api/servers/test is servers:read and dials the address in its body) and the
-// permission-free auth verbs.
-func TestMonitoringTokenOnlyReads(t *testing.T) {
-	srv, id := newMonitoringServer(t)
-	authFile := srv.authPath
-	for _, c := range []struct{ method, path, body string }{
-		{"POST", "/api/servers", `{"name":"x","dsn":"u:p@tcp(h:3306)/db"}`},
-		{"POST", "/api/servers/test", `{"dsn":"u:p@tcp(10.0.0.1:3306)/db"}`},
-		{"POST", "/api/servers/" + id + "/test", `{}`},
-		{"PUT", "/api/servers/" + id, `{"name":"y"}`},
-		{"DELETE", "/api/servers/" + id, ""},
-		{"POST", "/api/servers/" + id + "/monitor/start", `{}`},
-		{"POST", "/api/mcp-token", `{}`},
-		{"POST", "/api/auth/logout", `{}`},
-		{"POST", "/api/auth/password", `{"current_password":"","new_password":"a-long-enough-password-1"}`},
-		{"HEAD", "/api/servers", ""},
-	} {
-		rec := monDo(t, srv, c.method, c.path, monTestToken, c.body)
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("%s %s = %d body=%s, want 403", c.method, c.path, rec.Code, rec.Body)
-			continue
-		}
-		if c.method != "HEAD" && !strings.Contains(rec.Body.String(), monitoringReadOnlyMessage) {
-			t.Errorf("%s %s body=%s, want the read-only refusal", c.method, c.path, rec.Body)
-		}
-	}
+	// The refused writes left no trace.
 	if _, ok := srv.cm.reg.Get(id); !ok {
-		t.Error("the registry server is gone after a refused DELETE")
+		t.Error("the registry server is gone after the refused writes")
 	}
-	if _, err := os.Stat(authFile); !os.IsNotExist(err) {
-		t.Errorf("a refused first-password request left a login file at %s (stat err = %v)", authFile, err)
+	if _, err := os.Stat(srv.authPath); !os.IsNotExist(err) {
+		t.Errorf("a refused password request left a login file at %s (stat err = %v)", srv.authPath, err)
+	}
+	if rec := monDo(t, srv, "HEAD", "/api/servers", monTestToken, ""); rec.Code != http.StatusForbidden {
+		t.Errorf("HEAD /api/servers = %d, want 403", rec.Code)
+	}
+}
+
+// TestMonitoringTokenRefusedRoutes: each refused route answers with its own
+// message and audit reason, under every spelling of its path, and its
+// handler never runs. Its siblings and the access token are unaffected.
+func TestMonitoringTokenRefusedRoutes(t *testing.T) {
+	sink := installFakeSink(t)
+	srv, id, vc := newMonitoringServerVerify(t)
+	q := "?schema=app&table=orders"
+	for _, c := range []struct{ path, reason string }{
+		{"/api/servers/" + id + "/verify/explain" + q, "monitoring_token_row_data"},
+		{"/api/servers/" + id + "/verify/explain/" + q, "monitoring_token_row_data"},
+		{"/api/servers/" + id + "/verify%2Fexplain" + q, "monitoring_token_row_data"},
+		{"/api/servers/" + id + "%2Fverify/explain" + q, "monitoring_token_row_data"},
+		{"/api/servers/other-id/verify/explain" + q, "monitoring_token_row_data"},
+		{"/api/servers/" + id + "/baseline/estimate", "monitoring_token_source_query"},
+		{"/api/servers/" + id + "/baseline%2Festimate", "monitoring_token_source_query"},
+	} {
+		before := len(sink.all())
+		rec := monDo(t, srv, "GET", c.path, monTestToken, "")
+		rr, _ := monitoringRouteRefusal(strings.SplitN(strings.ReplaceAll(c.path, "%2F", "/"), "?", 2)[0])
+		if rec.Code != http.StatusForbidden || rr.reason != c.reason || !strings.Contains(rec.Body.String(), rr.message) {
+			t.Errorf("GET %s = %d %s, want 403 with the %s refusal", c.path, rec.Code, rec.Body, c.reason)
+		}
+		evs := sink.all()
+		if len(evs) != before+1 || evs[len(evs)-1].Actor != monitoringTokenActor || evs[len(evs)-1].Detail["reason"] != c.reason {
+			t.Errorf("GET %s audit events = %+v, want one %s by %s", c.path, evs[before:], c.reason, monitoringTokenActor)
+		}
+	}
+	// Paths the mux cleans are redirected before any handler, the
+	// refusal's included; following the redirect lands on the refusal.
+	for _, p := range []string{"/api/servers/" + id + "/verify/explain/." + q, "/api/servers/" + id + "/./verify/explain" + q} {
+		rec := monDo(t, srv, "GET", p, monTestToken, "")
+		if rec.Code == http.StatusOK {
+			t.Errorf("GET %s = 200 %s, want a redirect or a refusal", p, rec.Body)
+		}
+	}
+	if n := vc.explains.Load(); n != 0 {
+		t.Fatalf("the explain handler ran %d times for the monitoring token", n)
+	}
+
+	// Siblings stay on the grant.
+	for _, path := range []string{"/api/servers/" + id + "/verify", "/api/servers/" + id + "/verify/history", "/api/servers/" + id + "/baseline"} {
+		rec := monDo(t, srv, "GET", path, monTestToken, "")
+		for _, rr := range monitoringRefusedRoutes {
+			if strings.Contains(rec.Body.String(), rr.message) {
+				t.Errorf("GET %s got a refusal meant for %s: %s", path, rr.pattern, rec.Body)
+			}
+		}
+	}
+	// The access token reaches the handler: the counter above can count.
+	if rec := monDo(t, srv, "GET", "/api/servers/"+id+"/verify/explain"+q, monTestAccess, ""); rec.Code != http.StatusOK || vc.explains.Load() != 1 {
+		t.Errorf("access token GET verify/explain = %d %s, explains = %d; want 200 and the handler run once", rec.Code, rec.Body, vc.explains.Load())
+	}
+}
+
+// TestMonitoringTokenIsNotAPortPassword: with the MySQL port on, the
+// monitoring token is none of the passwords the port accepts, for any
+// username, with or without an access token.
+func TestMonitoringTokenIsNotAPortPassword(t *testing.T) {
+	for _, mode := range []string{"with access token", "password only"} {
+		t.Run(mode, func(t *testing.T) {
+			clearStores(t)
+			reg, err := LoadRegistry(filepath.Join(t.TempDir(), "console-servers.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := reg.Add(ServerEntry{Name: "prod", DSN: "u:p@tcp(127.0.0.1:9)/bintrail_index"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{
+				Listen:          monTestHost,
+				MonitoringToken: monTestToken,
+				Registry:        reg,
+				FlashbackPath:   filepath.Join(t.TempDir(), "state", FlashbackFileName),
+				AuthPath:        filepath.Join(t.TempDir(), "auth.yaml"),
+			}
+			if mode == "with access token" {
+				cfg.Token = monTestAccess
+			}
+			srv, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv.ManageFlashback(&fakeFlashbackControl{fail: map[string]error{}})
+			bearer := monTestAccess
+			if cfg.Token == "" {
+				if bearer, _, err = srv.sessions.Issue(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if rec := monDo(t, srv, "PUT", "/api/flashback", bearer, `{"enabled":true}`); rec.Code != http.StatusOK {
+				t.Fatalf("turning the port on = %d %s", rec.Code, rec.Body)
+			}
+			if len(srv.FlashbackPasswords()) == 0 {
+				t.Fatal("the port is on and accepts no password: the check below would prove nothing")
+			}
+			if slices.Contains(srv.FlashbackPasswords(), monTestToken) {
+				t.Error("FlashbackPasswords() holds the monitoring token")
+			}
+			for _, u := range []string{"", "root", "prod", e.ID, "default", monTestToken} {
+				if pws, _ := srv.FlashbackPasswordsFor(u); slices.Contains(pws, monTestToken) {
+					t.Errorf("FlashbackPasswordsFor(%q) holds the monitoring token", u)
+				}
+				if pw, ok, _ := srv.MonitorPasswordFor(u); ok && pw == monTestToken {
+					t.Errorf("MonitorPasswordFor(%q) is the monitoring token", u)
+				}
+			}
+			if slices.Contains(srv.AllFlashbackPasswords(), monTestToken) {
+				t.Error("AllFlashbackPasswords() holds the monitoring token")
+			}
+		})
 	}
 }
 
@@ -436,6 +631,101 @@ func TestMonitoringTokenLeavesOtherCredentialsAlone(t *testing.T) {
 	for _, p := range ext.AllPermissions() {
 		if !caps.Permissions[string(p)] {
 			t.Errorf("access token lost %s beside a monitoring token", p)
+		}
+	}
+}
+
+// TestMonitoringTokenEqualToMCPTokenRefusesToStart: /mcp would accept the
+// managed MCP token's value with its row-data tools, so a monitoring token
+// equal to it is refused like one equal to the access token. A different
+// managed token starts fine.
+func TestMonitoringTokenEqualToMCPTokenRefusesToStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console-mcp-token.yaml")
+	mcpTok, _, err := GenerateMCPToken(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = New(Config{Listen: monTestHost, Token: monTestAccess, MonitoringToken: mcpTok, MCPTokenPath: path, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	if !errors.Is(err, errMonitoringTokenIsMCPToken) {
+		t.Fatalf("New with monitoring token == managed MCP token: err = %v, want errMonitoringTokenIsMCPToken", err)
+	}
+	if _, err := New(Config{Listen: monTestHost, Token: monTestAccess, MonitoringToken: monTestToken, MCPTokenPath: path, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")}); err != nil {
+		t.Fatalf("New with a monitoring token beside a different MCP token: %v", err)
+	}
+}
+
+// TestMonitoringTokenStateInCapabilities: a full-access session reads whether
+// the monitoring token is on, off or set-but-invalid; a scoped session, the
+// monitoring token itself included, is not told.
+func TestMonitoringTokenStateInCapabilities(t *testing.T) {
+	state := func(t *testing.T, srv *Server, bearer string) (string, bool) {
+		t.Helper()
+		rec := monDo(t, srv, "GET", "/api/capabilities", bearer, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/capabilities = %d %s", rec.Code, rec.Body)
+		}
+		var caps struct {
+			Auth map[string]any `json:"auth"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &caps); err != nil {
+			t.Fatal(err)
+		}
+		v, ok := caps.Auth["monitoring_token"].(string)
+		return v, ok
+	}
+
+	srv, _ := newMonitoringServer(t)
+	if got, _ := state(t, srv, monTestAccess); got != "on" {
+		t.Errorf("access token sees monitoring_token = %q, want on", got)
+	}
+	if got, present := state(t, srv, monTestToken); present {
+		t.Errorf("the monitoring token sees monitoring_token = %q, want it omitted", got)
+	}
+	scoped, _, err := srv.sessions.IssueWithPolicy("viewer", &ext.AccessPolicy{Permissions: []ext.Permission{ext.PermStatusRead}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, present := state(t, srv, scoped); present {
+		t.Errorf("a scoped session sees monitoring_token = %q, want it omitted", got)
+	}
+
+	off, err := New(Config{Listen: monTestHost, Token: monTestAccess, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := state(t, off, monTestAccess); got != "off" {
+		t.Errorf("no monitoring token: monitoring_token = %q, want off", got)
+	}
+
+	bad, err := New(Config{Listen: monTestHost, Token: monTestAccess, MonitoringTokenProblem: "BINTRAIL_CONSOLE_MONITORING_TOKEN holds more than one line", AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := state(t, bad, monTestAccess); got != "invalid: BINTRAIL_CONSOLE_MONITORING_TOKEN holds more than one line" {
+		t.Errorf("invalid monitoring token: monitoring_token = %q, want the reason", got)
+	}
+}
+
+// TestMonitoringTokenRefusalsAreLogged: both refusals tokenMiddleware makes
+// for this token leave a warning in the log, as authzMiddleware's do, so an
+// operator reading the log sees a misbehaving monitoring program.
+func TestMonitoringTokenRefusalsAreLogged(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	srv, id := newMonitoringServer(t)
+	monDo(t, srv, "POST", "/api/servers", monTestToken, `{}`)
+	monDo(t, srv, "GET", "/api/servers/"+id+"/baseline/estimate", monTestToken, "")
+	log := buf.String()
+	for _, want := range []string{
+		"monitoring token refused a non-GET request",
+		"monitoring token refused a route it is kept off",
+		"reason=monitoring_token_source_query",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log lacks %q:\n%s", want, log)
 		}
 	}
 }

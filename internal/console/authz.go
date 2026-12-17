@@ -415,6 +415,10 @@ func (s *Server) authzMiddleware(next http.Handler) http.Handler {
 		}
 		slog.Warn("console: request denied by session policy", "method", r.Method, "path", r.URL.Path, "missing_permission", string(perm))
 		recordConsoleDeny(r, "authz.denied", string(perm), nil)
+		if authKindFrom(r.Context()) == authKindMonitoring {
+			writeJSONError(w, http.StatusForbidden, monitoringPermissionMessage(perm))
+			return
+		}
 		writeJSONError(w, http.StatusForbidden, "forbidden: your role lacks the "+string(perm)+" permission")
 	})
 }

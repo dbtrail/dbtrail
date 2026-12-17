@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,23 +37,30 @@ func writeTokenFile(t *testing.T, content string) string {
 
 func TestReadMonitoringToken(t *testing.T) {
 	cases := []struct {
-		name      string
-		env, file string // file is the file's CONTENT; "" = no file variable
-		noFile    bool   // the file variable names a path that does not exist
-		want      string
-		warnHas   string // "" = no warning expected
+		name       string
+		env, file  string // file is the file's CONTENT; "" = no file variable
+		noFile     bool   // the file variable names a path that does not exist
+		want       string
+		problemHas string // "" = no problem expected
 	}{
 		{name: "nothing set", want: ""},
 		{name: "env value", env: "mon-tok", want: "mon-tok"},
 		{name: "env value with spaces and newline around it", env: "  mon-tok \n", want: "mon-tok"},
 		{name: "file with a trailing newline", file: "mon-tok\n", want: "mon-tok"},
 		{name: "file with spaces and CRLF around it", file: "  mon-tok\r\n", want: "mon-tok"},
-		{name: "env of spaces only", env: "   ", warnHas: monitoringTokenEnv + " holds only spaces"},
-		{name: "env of two lines", env: "a\nb", warnHas: "more than one line"},
-		{name: "empty file", file: "\n", warnHas: "holds no token"},
-		{name: "file of two lines", file: "a\nb\n", warnHas: "more than one line"},
-		{name: "file that cannot be read", noFile: true, warnHas: monitoringTokenFileEnv + " names a file that cannot be read"},
-		{name: "both set", env: "x", file: "y", warnHas: "both " + monitoringTokenEnv + " and " + monitoringTokenFileEnv},
+		{name: "env of spaces only", env: "   ", problemHas: monitoringTokenEnv + " holds only spaces"},
+		{name: "env of two lines", env: "a\nb", problemHas: "more than one line"},
+		{name: "empty file", file: "\n", problemHas: "holds no token"},
+		{name: "file of two lines", file: "a\nb\n", problemHas: "more than one line"},
+		{name: "file that cannot be read", noFile: true, problemHas: monitoringTokenFileEnv + " names a file that cannot be read"},
+		{name: "both set", env: "x", file: "y", problemHas: "both " + monitoringTokenEnv + " and " + monitoringTokenFileEnv},
+		{name: "env with a space inside", env: "mon tok", problemHas: monitoringTokenEnv + " (console-monitoring-token in dbtrail.cnf) holds a character"},
+		{name: "env copied with its header word", env: "Bearer mon-tok", problemHas: monitoringTokenEnv + " (console-monitoring-token in dbtrail.cnf) holds a character"},
+		{name: "env with a tab inside", env: "mon\ttok", problemHas: "U+0009"},
+		{name: "file with a byte-order mark", file: "\ufeffmon-tok\n", problemHas: "the file " + monitoringTokenFileEnv + " names"},
+		{name: "file with a NUL byte", file: "mon\x00tok\n", problemHas: "U+0000"},
+		{name: "file with a non-ASCII letter", file: "mön-tok\n", problemHas: "U+00F6"},
+		{name: "file with a space inside", file: "mon tok\n", problemHas: "U+0020"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -66,56 +74,111 @@ func TestReadMonitoringToken(t *testing.T) {
 			case c.file != "":
 				t.Setenv(monitoringTokenFileEnv, writeTokenFile(t, c.file))
 			}
-			var warn bytes.Buffer
-			got := readMonitoringToken(&warn)
+			got, problem := readMonitoringToken()
 			if got != c.want {
 				t.Errorf("token = %q, want %q", got, c.want)
 			}
-			if c.warnHas == "" {
-				if warn.Len() != 0 {
-					t.Errorf("unexpected warning: %s", warn.String())
+			if c.problemHas == "" {
+				if problem != "" {
+					t.Errorf("unexpected problem: %s", problem)
 				}
 				return
 			}
-			if !strings.Contains(warn.String(), c.warnHas) || !strings.Contains(warn.String(), "starts without a monitoring token") {
-				t.Errorf("warning = %q, want it to contain %q and say the token is off", warn.String(), c.warnHas)
+			if got != "" || !strings.Contains(problem, c.problemHas) {
+				t.Errorf("token %q, problem %q; want no token and a problem containing %q", got, problem, c.problemHas)
 			}
 		})
 	}
 }
 
+// TestResolveMonitoringTokenLogsTheProblem: a value that cannot be used is a
+// slog warning that names the reason, and nothing is logged when none is set.
+func TestResolveMonitoringTokenLogsTheProblem(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	clearMonitoringEnv(t)
+	if tok, problem := resolveMonitoringToken(); tok != "" || problem != "" || buf.Len() != 0 {
+		t.Fatalf("nothing set: (%q, %q), log %q; want nothing", tok, problem, buf.String())
+	}
+	t.Setenv(monitoringTokenEnv, "Bearer mon-tok")
+	tok, problem := resolveMonitoringToken()
+	if tok != "" || problem == "" {
+		t.Fatalf("(%q, %q), want off with a problem", tok, problem)
+	}
+	log := buf.String()
+	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "monitoring token is set but cannot be used") || !strings.Contains(log, monitoringTokenEnv) {
+		t.Errorf("log = %q, want a WARN naming the token and %s", log, monitoringTokenEnv)
+	}
+}
+
 // TestWatchHandsTheMonitoringTokenToTheConsole drives watch's chain: the file
-// variable -> resolveUpConsoleEnv -> upConsoleOpts -> upConsoleConfig.
+// variable -> resolveUpConsoleEnv -> upConsoleOpts -> upConsoleConfig, for a
+// usable value and for one that is not (off, with its reason carried along).
 func TestWatchHandsTheMonitoringTokenToTheConsole(t *testing.T) {
 	clearConsoleEnv(t)
 	clearMonitoringEnv(t)
-	saved := upMonitoringToken
-	t.Cleanup(func() { upMonitoringToken = saved })
+	saved, savedProblem := upMonitoringToken, upMonTokenProblem
+	t.Cleanup(func() { upMonitoringToken, upMonTokenProblem = saved, savedProblem })
+	const dsn = "user:pass@tcp(127.0.0.1:3306)/binlog_index"
 
 	t.Setenv(monitoringTokenFileEnv, writeTokenFile(t, "watch-mon-tok\n"))
 	if err := resolveUpConsoleEnv(&cobra.Command{}); err != nil {
 		t.Fatalf("resolveUpConsoleEnv: %v", err)
 	}
 	opts := upConsoleOpts()
-	if opts.MonitoringToken != "watch-mon-tok" {
-		t.Fatalf("consoleOpts.MonitoringToken = %q, want watch-mon-tok", opts.MonitoringToken)
+	if opts.MonitoringToken != "watch-mon-tok" || opts.MonitoringTokenProblem != "" {
+		t.Fatalf("consoleOpts = (%q, %q), want (watch-mon-tok, \"\")", opts.MonitoringToken, opts.MonitoringTokenProblem)
 	}
+	cfg, err := upConsoleConfig(nil, dsn, opts, nil)
+	if err != nil {
+		t.Fatalf("upConsoleConfig: %v", err)
+	}
+	if cfg.MonitoringToken != "watch-mon-tok" || cfg.MonitoringTokenProblem != "" {
+		t.Fatalf("console.Config = (%q, %q), want (watch-mon-tok, \"\")", cfg.MonitoringToken, cfg.MonitoringTokenProblem)
+	}
+
+	// An unusable value leaves the token off with its reason; resolving does
+	// not fail (watch captures, and must start).
+	t.Setenv(monitoringTokenFileEnv, writeTokenFile(t, "Bearer watch-mon-tok\n"))
+	if err := resolveUpConsoleEnv(&cobra.Command{}); err != nil {
+		t.Fatalf("resolveUpConsoleEnv with an unusable token: %v, want the token off only", err)
+	}
+	opts = upConsoleOpts()
+	cfg, err = upConsoleConfig(nil, dsn, opts, nil)
+	if err != nil {
+		t.Fatalf("upConsoleConfig: %v", err)
+	}
+	if cfg.MonitoringToken != "" || !strings.Contains(cfg.MonitoringTokenProblem, monitoringTokenFileEnv) {
+		t.Fatalf("console.Config = (%q, %q), want off with a reason naming %s", cfg.MonitoringToken, cfg.MonitoringTokenProblem, monitoringTokenFileEnv)
+	}
+}
+
+// TestWatchRefusesAMonitoringTokenEqualToTheAccessToken pins that watch does
+// not start, capture included, when the two values are equal. Intended: the
+// program holding the "read-only" value would otherwise hold full access, and
+// a warning in a log nobody reads would not tell its operator.
+func TestWatchRefusesAMonitoringTokenEqualToTheAccessToken(t *testing.T) {
+	clearConsoleEnv(t)
+	clearMonitoringEnv(t)
+	saved, savedTok := upMonitoringToken, upConsoleToken
+	t.Cleanup(func() { upMonitoringToken, upConsoleToken = saved, savedTok })
+	t.Setenv("BINTRAIL_CONSOLE_TOKEN", "shared-value")
+	t.Setenv(monitoringTokenEnv, "shared-value")
+	if err := resolveUpConsoleEnv(&cobra.Command{}); err != nil {
+		t.Fatalf("resolveUpConsoleEnv: %v", err)
+	}
+	opts := upConsoleOpts()
+	opts.AuthFile = filepath.Join(t.TempDir(), "auth.yaml")
+	opts.ServersFile = filepath.Join(t.TempDir(), "servers.yaml")
 	cfg, err := upConsoleConfig(nil, "user:pass@tcp(127.0.0.1:3306)/binlog_index", opts, nil)
 	if err != nil {
 		t.Fatalf("upConsoleConfig: %v", err)
 	}
-	if cfg.MonitoringToken != "watch-mon-tok" {
-		t.Fatalf("console.Config.MonitoringToken = %q, want watch-mon-tok", cfg.MonitoringToken)
-	}
-
-	// An unusable value is a warning and the token stays off; resolving does
-	// not fail (watch captures, and must start).
-	t.Setenv(monitoringTokenFileEnv, filepath.Join(t.TempDir(), "missing"))
-	if err := resolveUpConsoleEnv(&cobra.Command{}); err != nil {
-		t.Fatalf("resolveUpConsoleEnv with an unreadable token file: %v, want a warning only", err)
-	}
-	if upMonitoringToken != "" {
-		t.Fatalf("upMonitoringToken = %q after an unreadable file, want off", upMonitoringToken)
+	if _, err := console.New(cfg); err == nil || !strings.Contains(err.Error(), "same as the access token") {
+		t.Fatalf("console.New = %v, want the refusal that stops watch", err)
 	}
 }
 
