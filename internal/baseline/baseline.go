@@ -411,6 +411,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				Compression:  compression,
 				RowGroupSize: rowGroupSize,
 				Metadata:     md,
+				// The repeating text columns of a MySQL table get a
+				// dictionary (#3656).
+				TextDictionary: true,
 			}
 
 			n, err := processTable(ctx, tf, outPath, writerCfg)

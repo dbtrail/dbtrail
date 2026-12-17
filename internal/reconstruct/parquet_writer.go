@@ -79,11 +79,15 @@ type parquetTableWriter struct {
 // so reconstruct.FindBaseline discovers it by the same glob.
 // pg says the file is a PostgreSQL server's: its row groups are
 // pgParquetWriterRowGroupSize rows, a MySQL server's ParquetWriterRowGroupSize.
-func newParquetTableWriter(path string, cols []baseline.Column, md map[string]string, pg bool) (*parquetTableWriter, error) {
+// textDict is baseline.WriterConfig.TextDictionary: on for a table this
+// package rewrites whole for a MySQL server, off for a tail's or a pair's
+// upserts (#3656).
+func newParquetTableWriter(path string, cols []baseline.Column, md map[string]string, textDict, pg bool) (*parquetTableWriter, error) {
 	w, err := baseline.NewWriter(path, cols, baseline.WriterConfig{
-		Compression:  ParquetWriterCompression,
-		RowGroupSize: parquetWriterRowGroupSize(pg),
-		Metadata:     md,
+		Compression:    ParquetWriterCompression,
+		RowGroupSize:   parquetWriterRowGroupSize(pg),
+		Metadata:       md,
+		TextDictionary: textDict,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create baseline parquet writer %s: %w", path, err)
@@ -299,7 +303,7 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 	}
 
 	path := filepath.Join(in.SnapshotDir, in.Schema, in.Table+".parquet")
-	w, err := newParquetTableWriter(path, cols, md, in.PG)
+	w, err := newParquetTableWriter(path, cols, md, !in.PG, in.PG)
 	if err != nil {
 		return err
 	}

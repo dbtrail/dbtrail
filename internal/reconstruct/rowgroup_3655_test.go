@@ -66,7 +66,7 @@ func TestNewParquetTableWriter_rowGroupsBySource(t *testing.T) {
 		{true, fmt.Sprint([]int64{int64(rows)})},
 	} {
 		path := filepath.Join(t.TempDir(), "orders.parquet")
-		w, err := newParquetTableWriter(path, cols, nil, tc.pg)
+		w, err := newParquetTableWriter(path, cols, nil, false, tc.pg)
 		if err != nil {
 			t.Fatal(err)
 		}

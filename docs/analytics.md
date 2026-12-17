@@ -304,7 +304,11 @@ files and the snapshot files alike. bintrail writes text with the
 its place in such a column after a NULL. The next value comes back
 with the start of the one after it glued on, or empty. In the check, a
 `row_after` read as `{"id": 5, ...}{"id": 1, "big"` and the next row's as an
-empty string. Seen with Spark 3.5.5 and 4.0.0. DuckDB, Athena and Spark with
+empty string. Seen with Spark 3.5.5 and 4.0.0. A MySQL table's snapshot
+file writes its CHAR, VARCHAR, ENUM and SET columns with a dictionary when
+their values repeat, but every other text column, and every text column of
+the archive files, still uses `DELTA_LENGTH_BYTE_ARRAY`, so the setting is
+needed for these files either way. DuckDB, Athena and Spark with
 this setting read the same files correctly. Reads are slower with it, so for
 the tables as they are now, read the Iceberg export instead: its files are
 written with a different library and Spark reads them correctly with the

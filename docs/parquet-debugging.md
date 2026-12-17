@@ -535,6 +535,38 @@ SELECT * FROM parquet_metadata('/mnt/archives/bintrail_id=abc123de-0000-0000-000
 
 Shows row group count, row counts per group, compression codec, and sizes. This helps diagnose performance issues — many small row groups or uncompressed files can slow queries.
 
+### Text column encodings in snapshot files
+
+In a MySQL table's snapshot file (written by `bintrail baseline`, a full
+backup, or a table that reconstruct rewrites), a CHAR, VARCHAR, ENUM or SET
+column whose values repeat is written with a dictionary (`RLE_DICTIONARY`).
+The writer reads the table's first rows, up to 100,000 rows or 16 MB of
+them, whichever comes first, and gives a column a dictionary when its
+distinct values are at most half of its non-NULL values. A column that is
+NULL in every row read gets none. The choice holds for the whole file. Every
+other text column is written with `DELTA_LENGTH_BYTE_ARRAY`, as are the
+archive files, the files of a refresh (`.upserts`, `.posdel`) and older
+snapshot files.
+
+The encoding does not change the column's type: DuckDB reads it as
+`VARCHAR` either way, and one table's chain can mix files written with and
+without dictionaries. To see which columns got one:
+
+```sql
+SELECT path_in_schema, encodings
+FROM parquet_metadata('/data/baselines/2026-12-16T00-00-00Z/shop/orders.parquet')
+WHERE row_group_id = 0;
+```
+
+A dictionary makes filters and groupings on such a column faster: on a
+2,000,000-row table, `WHERE status = 'refunded'` took 0.005 s instead of
+0.018 s and `GROUP BY status` 0.057 s instead of 0.080 s, with DuckDB 1.5.6
+on two threads. It usually makes the file smaller too (5.9% in that test),
+because each row stores a small index instead of the text. A column whose
+values repeat in the first rows and almost never after keeps its dictionary
+and comes out larger than without one: 21% for that column in the same
+test.
+
 These functions also work with S3 paths (after loading `httpfs`):
 
 ```sql
