@@ -343,7 +343,9 @@ func TestFetchS3Downloaded_skipsFilesTheFilterRulesOut(t *testing.T) {
 		writeKeyHour(t, dir, "12", 200, []string{"9", "7"}, keyHourOpts{}), // written before #3657
 		writeKeyHour(t, dir, "13", 300, []string{"7", "Ab"}, keyHourOpts{bloom: true}),
 	}
-	h := func(hour string) string { return "bkt/arch/bintrail_id=u/event_date=2026-12-16/event_hour=" + hour + "/events.parquet" }
+	h := func(hour string) string {
+		return "bkt/arch/bintrail_id=u/event_date=2026-12-16/event_hour=" + hour + "/events.parquet"
+	}
 
 	for _, tc := range []struct {
 		name       string
