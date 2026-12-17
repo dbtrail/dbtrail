@@ -56,6 +56,8 @@ type fakeS3 struct {
 	// panicAtRanged panics on the ranged GET of that number (1: the
 	// footer, 2 and up: the filters).
 	panicAtRanged int
+	// panicAtOffsets panics on a ranged GET starting at one of these.
+	panicAtOffsets map[int64]bool
 }
 
 func newFakeS3() *fakeS3 {
@@ -108,6 +110,15 @@ func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func
 		f.mu.Unlock()
 		defer f.mu.Lock()
 		panic("fake S3 panic")
+	}
+	if f.panicAtOffsets != nil {
+		if a, _, ok := strings.Cut(strings.TrimPrefix(*in.Range, "bytes="), "-"); ok {
+			if off, err := strconv.ParseInt(a, 10, 64); err == nil && f.panicAtOffsets[off] {
+				f.mu.Unlock()
+				defer f.mu.Lock()
+				panic("fake S3 panic")
+			}
+		}
 	}
 	if f.afterRanged != nil {
 		defer f.afterRanged(f, k)
@@ -875,5 +886,70 @@ func TestProbeBloomSkip_smallFileFromTheFooterRead(t *testing.T) {
 	}
 	if _, ranged := f.totals(); ranged != 2 {
 		t.Errorf("%d ranged GETs, want 2 (one footer read per probe)", ranged)
+	}
+}
+
+// A panic on the block read the header forces when the layout guess was
+// wrong: that read runs in the row group's goroutine, outside the parallel
+// header and guessed-block reads, so it needs that goroutine's recover.
+func TestProbeBloomSkip_panicOnTheBlockReadAfterAWrongGuess(t *testing.T) {
+	dir := t.TempDir()
+	rel := writeKeyHour(t, dir, "10", 1, bigKeys(20000), keyHourOpts{bloom: true, rowGroupSize: 5000})
+	path := filepath.Join(dir, rel)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := bloom.XXH64{}.Sum64([]byte("nope"))
+	real := map[int64]bool{}
+	differs := false
+	for _, r := range filterRegions(t, b) {
+		br := bytes.NewReader(b[r[0] : r[0]+r[1]])
+		var h format.BloomFilterHeader
+		if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(br)).Decode(&h); err != nil {
+			t.Fatal(err)
+		}
+		hdr := r[1] - int64(br.Len())
+		n := int64(h.NumBytes)
+		real[r[0]+hdr+splitBlockOffset(n, x)] = true
+		differs = differs || splitBlockOffset(n, x) != splitBlockOffset(n+32, x)
+	}
+	if !differs {
+		t.Fatal("fixture: the wrong guess reads the same blocks; pick another key")
+	}
+	// Move every page 32 bytes later in the footer only: each filter
+	// region looks 32 bytes longer, so the guess is one block too big and
+	// the header sends the read elsewhere.
+	n := int64(binary.LittleEndian.Uint32(b[len(b)-8:]))
+	start := int64(len(b)) - 8 - n
+	var md format.FileMetaData
+	if err := thrift.Unmarshal(&thrift.CompactProtocol{}, b[start:int64(len(b))-8], &md); err != nil {
+		t.Fatal(err)
+	}
+	for i := range md.RowGroups {
+		for j := range md.RowGroups[i].Columns {
+			c := &md.RowGroups[i].Columns[j].MetaData
+			c.DataPageOffset += 32
+			if c.DictionaryPageOffset > 0 {
+				c.DictionaryPageOffset += 32
+			}
+		}
+	}
+	footer, err := thrift.Marshal(&thrift.CompactProtocol{}, &md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := append(slices.Clone(b[:start]), footer...)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(footer)))
+	out = append(out, "PAR1"...)
+	f := newFakeS3()
+	f.put("bkt/x/events.parquet", out)
+	if skip, err := probeBloomSkipSafe(context.Background(), f, "s3://bkt/x/events.parquet", []string{"nope"}, false); err != nil || !skip {
+		t.Fatalf("without a panic: skip = %v, err = %v; want a skip (the header corrects the guess)", skip, err)
+	}
+	f.panicAtOffsets = real
+	skip, err := probeBloomSkipSafe(context.Background(), f, "s3://bkt/x/events.parquet", []string{"nope"}, false)
+	if skip || err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Errorf("skip = %v, err = %v; want a download and a panic error", skip, err)
 	}
 }
