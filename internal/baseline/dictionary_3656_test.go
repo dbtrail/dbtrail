@@ -480,7 +480,7 @@ func TestTableDeltaState_dictionaryAndPlainInOneChain(t *testing.T) {
 	const rows = 3000
 	status := []string{"paid", "shipped", "refunded"}
 	for _, tc := range []struct {
-		name                string
+		name                  string
 		baseDict, upsertsDict bool
 	}{
 		{"dictionary base, plain pair", true, false},
