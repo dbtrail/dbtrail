@@ -175,7 +175,7 @@ func writeKeyHour(t *testing.T, dir, hour string, firstID int, keys []string, o 
 		t.Fatalf("NewWriter: %v", err)
 	}
 	for i, k := range keys {
-		ts := fmt.Sprintf("2026-12-16 %s:%02d:%02d", hour, i/60, i%60)
+		ts := fmt.Sprintf("2026-12-16 %s:%02d:%02d", hour, (i/60)%60, i%60)
 		vals := []string{strconv.Itoa(firstID + i), "binlog.000001", "100", "200", ts, "", "", "mydb", "orders", "2", k, "", "", `{"id":1}`, "1", "", "", ""}
 		nulls := []bool{false, false, false, false, false, true, true, false, false, false, false, true, true, false, false, true, true, true}
 		if o.noQueryHash {
@@ -276,6 +276,16 @@ func fetchLocalIDs(t *testing.T, dir string, opts query.Options) []uint64 {
 		t.Fatalf("Fetch %+v: %v", opts, err)
 	}
 	return eventIDs(rows)
+}
+
+// bigKeys returns "1".."n": enough events that the file outgrows the
+// footer read, so the probe has to make filter reads of its own.
+func bigKeys(n int) []string {
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = strconv.Itoa(i + 1)
+	}
+	return keys
 }
 
 func skipWithoutCGO(t *testing.T) {
@@ -478,7 +488,7 @@ func TestProbeBloomSkip_keepsFilesWithoutQueryHashForADigestRead(t *testing.T) {
 func TestFetchS3Downloaded_probeFailureDownloads(t *testing.T) {
 	skipWithoutCGO(t)
 	dir := t.TempDir()
-	rel := writeKeyHour(t, dir, "10", 1, []string{"1", "2", "3"}, keyHourOpts{bloom: true})
+	rel := writeKeyHour(t, dir, "10", 1, bigKeys(20000), keyHourOpts{bloom: true, rowGroupSize: 5000})
 	for _, tc := range []struct {
 		name  string
 		setup func(f *fakeS3)
@@ -665,7 +675,7 @@ func TestParseContentRange(t *testing.T) {
 // the console and the capture daemon share one process in `watch`.
 func TestProbeBloomSkip_panicIsAnError(t *testing.T) {
 	dir := t.TempDir()
-	rel := writeKeyHour(t, dir, "10", 1, []string{"1", "2", "3"}, keyHourOpts{bloom: true, rowGroupSize: 1})
+	rel := writeKeyHour(t, dir, "10", 1, bigKeys(20000), keyHourOpts{bloom: true, rowGroupSize: 5000})
 	for _, at := range []int{1, 2, 4} {
 		t.Run(fmt.Sprintf("ranged GET %d", at), func(t *testing.T) {
 			f := newFakeS3()
@@ -846,5 +856,23 @@ func TestGuessBloomLayout(t *testing.T) {
 	}
 	if _, _, ok := guessBloomLayout(5); ok {
 		t.Error("a 5-byte region has no layout")
+	}
+}
+
+// A file that fits in the footer read is probed from that one GET.
+func TestProbeBloomSkip_smallFileFromTheFooterRead(t *testing.T) {
+	dir := t.TempDir()
+	rel := writeKeyHour(t, dir, "10", 1, []string{"1", "2", "3"}, keyHourOpts{bloom: true, rowGroupSize: 1})
+	f := newFakeS3()
+	urls := s3Fixture(t, f, dir, rel)
+	ctx := context.Background()
+	if skip, err := probeBloomSkip(ctx, f, urls[0], []string{"nope"}, false); err != nil || !skip {
+		t.Errorf("absent key: skip = %v, err = %v; want a skip", skip, err)
+	}
+	if skip, err := probeBloomSkip(ctx, f, urls[0], []string{"3"}, false); err != nil || skip {
+		t.Errorf("key in the last row group: skip = %v, err = %v; want a download", skip, err)
+	}
+	if _, ranged := f.totals(); ranged != 2 {
+		t.Errorf("%d ranged GETs, want 2 (one footer read per probe)", ranged)
 	}
 }
