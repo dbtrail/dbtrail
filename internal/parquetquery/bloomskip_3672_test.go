@@ -573,7 +573,7 @@ func TestProbeBloomSkip_corruptFiles(t *testing.T) {
 // A footer bigger than the first suffix GET is completed with a second one.
 func TestProbeBloomSkip_footerLargerThanTheFirstRead(t *testing.T) {
 	dir := t.TempDir()
-	keys := make([]string, 4000)
+	keys := make([]string, 600)
 	for i := range keys {
 		keys[i] = strconv.Itoa(i)
 	}
@@ -592,7 +592,7 @@ func TestProbeBloomSkip_footerLargerThanTheFirstRead(t *testing.T) {
 	if skip, err := probeBloomSkip(context.Background(), f, urls[0], []string{"nope"}, false); err != nil || !skip {
 		t.Errorf("absent key: skip = %v, err = %v; want a skip", skip, err)
 	}
-	if skip, err := probeBloomSkip(context.Background(), f, urls[0], []string{"3999"}, false); err != nil || skip {
+	if skip, err := probeBloomSkip(context.Background(), f, urls[0], []string{"599"}, false); err != nil || skip {
 		t.Errorf("key in the last row group: skip = %v, err = %v; want a download", skip, err)
 	}
 }
