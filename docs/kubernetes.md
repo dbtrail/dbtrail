@@ -391,7 +391,11 @@ DBTrail 0.171.0, while the source took 50 changes a second:
   The instance refused connections for about 16 of those seconds; capture then
   waits 15 seconds before it tries again.
 - Port 3309 and the web interface kept answering: a client that connected
-  twice a second never got an error.
+  twice a second never got an error, and a `SELECT COUNT(*)` as the server's
+  own user kept up with the source. A client that asked for the copy alone
+  (`<server>@copy`) got the copy as of capture's last write, and for about 2
+  seconds of each failover a count from the copy's previous refresh, a few
+  minutes older.
 - No pod restarted. The pod's log says, once per failover:
 
   ```
@@ -402,9 +406,10 @@ DBTrail 0.171.0, while the source took 50 changes a second:
 - 50,749 inserts, updates and deletes on the source; 50,749 in the history,
   none twice, and replaying the history gave the source's table row for row.
 
-A failover restarts the old primary, which ends the old session and frees its
-capture lock, so the wait for TCP keepalive described under
-[When something stops](#when-something-stops) did not happen.
+After a failover the endpoint points to the standby, which holds no session
+from before, so capture took its lock again at once. This does not shorten the
+wait described under [When something stops](#when-something-stops), which is
+for a DBTrail node that dies while the history store stays up.
 
 **Passwords of your own, or Argo CD.** Helm reads the Secret back from the
 cluster on every upgrade. A tool that renders the chart without the cluster

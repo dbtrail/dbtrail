@@ -362,7 +362,8 @@ changes a second:
   then waits 15 seconds before it tries again. The replication slot kept the
   changes of that time, and none was lost.
 - Port 5433 and the web interface kept answering: a client that connected
-  twice a second never got an error.
+  twice a second never got an error, and its `SELECT count(*)` kept up with
+  the source.
 - No pod restarted. The pod's log says, once per failover:
 
   ```
