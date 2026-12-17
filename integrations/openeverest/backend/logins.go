@@ -25,7 +25,6 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The "Create DBTrail's user" button: one login for DBTrail on a database
@@ -36,9 +35,9 @@ import (
 // the digest of that exact SQL. The passwords are made here, written to
 // DBTrail's logins Secret, and never sent to the browser or the log.
 //
-// One process: the chart runs one replica (deployment.yaml), and keyLock
-// serialises clicks on one database in it. The Secret's resourceVersion
-// guards against any other writer.
+// One process: the chart runs one replica (deployment.yaml), and keyLocks
+// refuses a second click on one database while one runs. The Secret's
+// resourceVersion guards against any other writer.
 
 const (
 	captureUser = "dbtrail"
@@ -50,6 +49,9 @@ const (
 	// sqlDeadline bounds the statements of one click, apart from the time
 	// the answer has left: cutting them midway would leave an unknown state.
 	sqlDeadline = 15 * time.Second
+	// createDeadline bounds a whole click: the plan, the statements and a
+	// restore of the Secret (a read and a write).
+	createDeadline = statusDeadline + sqlDeadline + 3*k8sCallTimeout
 )
 
 var (
@@ -470,7 +472,8 @@ func (s *server) plan(ctx context.Context, t *loginTarget, db loginDB) (*planned
 	}
 	capAt, fwdAt := slices.Contains(st.capHosts, host), slices.Contains(st.fwdHosts, host)
 	all := capAt && st.grantsOK && (t.family == familyPostgres || fwdAt)
-	inSecret := len(data[t.key]) > 0
+	kept := keptPasswords(data[t.key])
+	inSecret := kept[captureUser] != "" && (t.family == familyPostgres || kept[forwardUser] != "")
 
 	action := actionCreate
 	switch {
@@ -488,6 +491,23 @@ func (s *server) plan(ctx context.Context, t *loginTarget, db loginDB) (*planned
 	case capAt || fwdAt:
 		action = actionComplete
 	}
+	// A login that exists but whose password the Secret does not hold was
+	// made elsewhere: giving it REPLICATION and the other grants would hand
+	// them to an account someone else knows the password of.
+	if action == actionComplete {
+		var foreign []string
+		if capAt && kept[captureUser] == "" {
+			foreign = append(foreign, loginName(t.family, captureUser, host))
+		}
+		if fwdAt && kept[forwardUser] == "" {
+			foreign = append(foreign, loginName(t.family, forwardUser, host))
+		}
+		if len(foreign) > 0 {
+			return nil, loginError(http.StatusConflict, fmt.Sprintf(
+				"%s already exists on this database and the Secret holds no password for it, so it was made elsewhere: this button does not give it grants. "+
+					"Drop it and create DBTrail's user here, or give it the grants by hand.", strings.Join(foreign, " and ")))
+		}
+	}
 
 	masked := map[string]string{captureUser: passwordMask, forwardUser: passwordMask}
 	stmts := buildStatements(t.family, action, host, pgDatabase(t.conn), t.req.Schemas, st, masked)
@@ -503,10 +523,7 @@ func (s *server) plan(ctx context.Context, t *loginTarget, db loginDB) (*planned
 		Command: registerCommand(t.family, s.namespace, s.release, s.loginsSecret, t.key, t.ref.name, pgDatabase(t.conn), t.req.Schemas),
 	}
 	if action == actionComplete {
-		p.Notes = append(p.Notes, "DBTrail's user exists only in part on this database (an earlier click stopped midway, or it was made elsewhere): this makes only what is missing.")
-		if !inSecret {
-			p.Notes = append(p.Notes, "The password of a login that already exists is not known here: after this, rotate the passwords to keep them in the Secret.")
-		}
+		p.Notes = append(p.Notes, "DBTrail's user exists only in part on this database (an earlier click stopped midway): this makes only what is missing.")
 	}
 	if action == actionRotate {
 		p.Notes = append(p.Notes, "New passwords lock DBTrail out until it gets them: change them in DBTrail too (dbtrail server edit, from the Secret), or capture stops at its next connection.")
@@ -557,29 +574,36 @@ func (s *server) handleLoginPlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, pl.plan)
 }
 
-// keyLocks serialises clicks on one database within this process.
+// keyLocks holds one click per database within this process: a second
+// click while one runs is refused, never queued.
 var keyLocks sync.Map
 
-func lockKey(key string) func() {
-	m, _ := keyLocks.LoadOrStore(key, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+func tryLockKey(key string) (unlock func(), ok bool) {
+	m, _ := keyLocks.LoadOrStore(key, make(chan struct{}, 1))
+	sem := m.(chan struct{})
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+		return nil, false
+	}
 }
 
 // unknownOutcome says whether a failed run may still have changed the
-// database: a connection lost or a deadline hit before the server
-// answered, or a failed COMMIT.
-func unknownOutcome(err error) bool {
-	var (
-		myErr *mysql.MySQLError
-		pgErr *pgconn.PgError
-	)
-	if errors.As(err, &myErr) || errors.As(err, &pgErr) {
+// database. PostgreSQL runs one transaction: only a failed COMMIT is
+// unknown, anything before it rolled back. MySQL runs statement by
+// statement: a connection lost or a deadline hit before the server
+// answered leaves the statement in flight unknown.
+func unknownOutcome(family string, err error) bool {
+	if family == familyPostgres {
 		return errors.Is(err, errCommit)
 	}
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) {
+		return false
+	}
 	var nerr net.Error
-	return errors.Is(err, errCommit) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
 		errors.Is(err, driver.ErrBadConn) || errors.Is(err, mysql.ErrInvalidConn) || errors.As(err, &nerr)
 }
 
@@ -588,6 +612,11 @@ var errCommit = errors.New("COMMIT failed")
 
 // POST /api/logins?k8sCluster=&namespace=&instance= with a loginRequest.
 func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
+	// The server's write timeout is shorter than the plan, the statements
+	// and a restore of the Secret together.
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(createDeadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		log.Printf("logins: the answer's write deadline could not be extended: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), statusDeadline)
 	defer cancel()
 	var req loginRequest
@@ -600,7 +629,12 @@ func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	defer lockKey(t.key)()
+	unlock, ok := tryLockKey(t.key)
+	if !ok {
+		writeError(w, loginError(http.StatusConflict, "another click on this database is running: wait for it, then look at the plan again"))
+		return
+	}
+	defer unlock()
 	db, err := s.openLoginDB(ctx, t.family, t.conn, s.skipCAVerify, s.mysqlUserHost)
 	if err != nil {
 		writeError(w, loginError(http.StatusBadGateway, probeFailure(err, !s.skipCAVerify, t.conn.Password)))
@@ -670,8 +704,22 @@ func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, loginError(http.StatusConflict, err.Error()))
 		return
 	}
+	restoreTo := old
+	if !had {
+		restoreTo = nil
+	}
 	if err := s.logins.set(ctx, pl.rv, t.key, file); err != nil {
-		writeError(w, s.secretTrouble(err))
+		if errors.Is(err, errSecretConflict) || errors.Is(err, errSecretForbidden) || errors.Is(err, errSecretMissing) {
+			writeError(w, s.secretTrouble(err))
+			return
+		}
+		// The answer was lost: the write may have landed. Nothing ran on
+		// the database, so put the key back if it holds what this wrote.
+		msg := fmt.Sprintf("writing DBTrail's logins Secret did not answer (%v); nothing was run on the database.", err)
+		if rerr := s.restoreSecret(t.key, file, restoreTo); rerr != nil {
+			msg += fmt.Sprintf(" Whether the key %s changed is not known (%v): look at the plan again.", t.key, rerr)
+		}
+		writeError(w, loginError(http.StatusBadGateway, msg))
 		return
 	}
 
@@ -708,37 +756,44 @@ func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
 	msg := fmt.Sprintf("the login OpenEverest publishes for this database could not run %q: %s. The plugin does not try another account.", failed, reason)
 	log.Printf("logins %s: statement %d failed: %s", t.key, ran+1, reason)
 
-	// What the database holds now decides what the Secret keeps.
-	var keep map[string]string
+	// What the database may hold now decides what the Secret keeps: the
+	// passwords of the statements that ran, and of the one in flight when
+	// its outcome is unknown; the old ones for the rest.
+	unknown := unknownOutcome(t.family, err)
+	done := ran
+	if t.family == familyPostgres {
+		done = 0 // rolled back
+		if unknown {
+			done = len(stmts)
+		}
+	} else if unknown && ran < len(stmts) {
+		done = ran + 1
+	}
+	keep, changed := keptPasswords(old), false
+	for _, x := range stmts[:done] {
+		if x.sets != "" {
+			keep[x.sets], changed = newPW[x.sets], true
+		}
+	}
 	switch {
-	case unknownOutcome(err):
-		// It may have applied: keep the new passwords.
-		msg += " Whether it was applied is not known: the new passwords stay in the Secret. Look at the plan again before anything else."
-		writeError(w, loginError(http.StatusBadGateway, msg))
-		return
+	case unknown && t.family == familyPostgres:
+		msg += " Whether the COMMIT applied is not known: the new password stays in the Secret. Look at the plan again before anything else."
+	case unknown:
+		msg += " Whether that statement was applied is not known."
+		if x := stmts[min(ran, len(stmts)-1)]; ran < len(stmts) && x.sets != "" {
+			msg += fmt.Sprintf(" The Secret keeps the new password of %s, which the database may or may not have.", loginName(t.family, x.sets, host))
+		}
+		msg += " Look at the plan again before anything else."
 	case t.family == familyPostgres:
 		msg += " Nothing was changed: the transaction was rolled back."
-	default:
-		// MySQL runs statement by statement: the passwords of the statements
-		// that ran are on the database, the others are not.
-		keep = keptPasswords(old)
-		for _, x := range stmts[:ran] {
-			if x.sets != "" {
-				keep[x.sets] = newPW[x.sets]
-			}
-		}
-		if ran > 0 {
-			msg += fmt.Sprintf(" The %d statement(s) before it ran; the Secret keeps the passwords they set.", ran)
-		}
+	case ran > 0:
+		msg += fmt.Sprintf(" The %d statement(s) before it ran; the Secret keeps the passwords they set.", ran)
 	}
 
-	// Put the Secret back to what the database holds, unless someone else
-	// changed it since this wrote it.
-	restore := old
-	if !had {
-		restore = nil
-	}
-	if len(keep) > 0 {
+	// Put the Secret back to what the database may hold, unless someone
+	// else changed it since this wrote it.
+	restore := restoreTo
+	if changed {
 		restore, _ = defaultsFile(t.family, t.conn, keep)
 	}
 	if rerr := s.restoreSecret(t.key, file, restore); rerr != nil {
@@ -757,11 +812,12 @@ func (s *server) restoreSecret(key string, wrote, value []byte) error {
 	if err != nil {
 		return err
 	}
-	if string(data[key]) != string(wrote) {
-		return errors.New("it changed since this request wrote it")
+	cur, has := data[key]
+	if string(cur) == string(value) && has == (value != nil) {
+		return nil // already what it should hold
 	}
-	if string(value) == string(wrote) {
-		return nil
+	if string(cur) != string(wrote) {
+		return errors.New("it changed since this request wrote it")
 	}
 	return s.logins.set(ctx, rv, key, value)
 }
@@ -899,6 +955,9 @@ func (p *pgLoginDB) run(ctx context.Context, stmts []string) (int, error) {
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
+		if errors.Is(err, pgx.ErrTxCommitRollback) {
+			return len(stmts), err // the server rolled it back: definitive
+		}
 		return len(stmts), fmt.Errorf("%w: %w", errCommit, err)
 	}
 	return len(stmts), nil
@@ -944,4 +1003,12 @@ func openLoginDB(ctx context.Context, family string, conn *connection, encrypt b
 		return &pgLoginDB{c: c}, nil
 	}
 	return nil, errors.New("unknown database family")
+}
+
+// loginName is how the database names a login, for messages.
+func loginName(family, user, host string) string {
+	if family == familyMySQL {
+		return fmt.Sprintf("'%s'@'%s'", user, host)
+	}
+	return "the role " + user
 }

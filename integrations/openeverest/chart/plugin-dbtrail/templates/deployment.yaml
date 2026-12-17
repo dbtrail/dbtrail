@@ -7,9 +7,11 @@ metadata:
   name: {{ include "plugin-dbtrail.fullname" . }}
   labels: {{- include "plugin-dbtrail.labels" . | nindent 4 }}
 spec:
-  # One replica, always: the "Create DBTrail's user" button serialises clicks on
+  # One replica, always: the "Create DBTrail's user" button allows one click at a time on
   # a database with a lock in the process (backend/logins.go).
   replicas: 1
+  # Recreate, so an upgrade never runs two copies (and two locks) at once.
+  strategy: {type: Recreate}
   selector:
     matchLabels: {{- include "plugin-dbtrail.labels" . | nindent 6 }}
   template:

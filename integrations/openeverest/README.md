@@ -113,16 +113,17 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
   it (a Role in DBTrail's namespace, `resourceNames` that one Secret). It
   creates no Secret and reads no other.
 - If DBTrail's user already exists with every grant, nothing changes. If only
-  part of it exists (a click that stopped midway, or a login made by hand),
-  the plan says so and makes only what is missing. A `dbtrail` or
-  `dbtrail_fwd` MySQL account for another host is left alone: the tab names
-  it and stops.
+  part of it exists because a click stopped midway, the plan says so and
+  makes only what is missing. A login that exists with no password in the
+  Secret was made elsewhere: the tab names it and gives it no grants. A
+  `dbtrail` or `dbtrail_fwd` MySQL account for another host is left alone
+  too.
 - A second button, with its own confirmation, sets new passwords. The plan
   warns first that DBTrail needs them too (`dbtrail server edit`); rotating
   logins the Secret holds no password for needs one more confirmation.
-- Two clicks on the same database run one after the other, and the Secret is
-  written only if nobody changed it since the plan read it. The chart runs
-  one replica of the backend for that reason.
+- A second click on the same database while one runs is refused, and the
+  Secret is written only if nobody changed it since the plan read it. The
+  chart runs one replica of the backend for that reason.
 - If a statement fails, the Secret keeps only the passwords the database
   has. If the outcome is unknown (the connection dropped, or a PostgreSQL
   `COMMIT` failed), the new passwords stay in the Secret and the tab says so.
