@@ -355,6 +355,57 @@ Choose before the first server is added: changing it later does not move the
 history. Keep it in the file: an upgrade without it starts a new, empty history
 store of the chart's own.
 
+**On Amazon RDS for MySQL with Multi-AZ** (a standby in another zone that
+takes over when the primary fails), in the same VPC as the cluster:
+
+- Network: let TCP 3306 into the instance's security group from the cluster
+  security group, the one EKS gives its managed nodes
+  (`aws eks describe-cluster --name <cluster> --query cluster.resourcesVpcConfig.clusterSecurityGroupId`).
+  The instance does not need to be publicly accessible.
+- IAM: nothing. DBTrail logs in with the password in the DSN.
+- A user of its own. DBTrail creates the database named in the DSN, and one
+  more for each server you add, so it needs these privileges on all databases:
+
+  ```sql
+  CREATE USER 'dbtrail_idx'@'%' IDENTIFIED BY '<password>';
+  GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX,
+    CREATE TEMPORARY TABLES, LOCK TABLES, CREATE VIEW, SHOW VIEW, REFERENCES
+    ON *.* TO 'dbtrail_idx'@'%';
+  ```
+
+- In the DSN, the instance's endpoint, never the address of one of its hosts:
+  after a failover the endpoint's name points to the new primary.
+  `dbtrail_idx:<password>@tcp(<instance>.<id>.<region>.rds.amazonaws.com:3306)/bintrail_index`.
+  The connection is not encrypted: RDS for MySQL 8.4 does not require it by
+  default (`require_secure_transport` is off), and the DSN has no setting for
+  the RDS certificate authority.
+- Two installs can share one instance, each with its own database in the DSN
+  and its own server names.
+
+A forced failover (`aws rds reboot-db-instance --force-failover`), measured
+twice with each chart on EKS 1.37 and RDS for MySQL 8.4.13 (db.t4g.medium),
+DBTrail 0.171.0, while the source took 50 changes a second:
+
+- Capture stopped writing for about 32 seconds and started again by itself,
+  40 seconds after the failover was asked for. It caught up within 2 seconds.
+  The instance refused connections for about 16 of those seconds; capture then
+  waits 15 seconds before it tries again.
+- Port 3309 and the web interface kept answering: a client that connected
+  twice a second never got an error.
+- No pod restarted. The pod's log says, once per failover:
+
+  ```
+  level=ERROR msg="this process lost its capture lock: it stops writing to this index and waits to take the lock back"
+  level=WARN msg="could not start capture again after losing the capture lock; retrying" ... delay=15s error="failed to connect to MySQL server: ... connect: connection refused"
+  ```
+
+- 50,749 inserts, updates and deletes on the source; 50,749 in the history,
+  none twice, and replaying the history gave the source's table row for row.
+
+A failover restarts the old primary, which ends the old session and frees its
+capture lock, so the wait for TCP keepalive described under
+[When something stops](#when-something-stops) did not happen.
+
 **Passwords of your own, or Argo CD.** Helm reads the Secret back from the
 cluster on every upgrade. A tool that renders the chart without the cluster
 would make new passwords each time, so give it a Secret of yours, with the keys

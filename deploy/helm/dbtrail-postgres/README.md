@@ -308,6 +308,71 @@ port:
 - Going from 0 to port pods (or back) is an upgrade that moves the port: it
   is closed until the new pods are ready.
 
+## A history store of your own
+
+Instead of the `dbtrail-history-0` pod, the history can live on a server you
+already run. The history store is a MySQL 8.0 or newer, so this server must be
+one. Choose before the first `server add`: changing it later does not move the
+history. Make the Secret before the install:
+
+```bash
+kubectl create namespace dbtrail
+kubectl -n dbtrail create secret generic dbtrail-index \
+  --from-literal=INDEX_DSN='user:password@tcp(host:3306)/bintrail_index'
+```
+
+and name it in `my-values.yaml`, where it must stay (an upgrade without it
+starts a new, empty history store of the chart's own):
+
+```yaml
+historyStore:
+  externalDsnSecret: dbtrail-index
+```
+
+**On Amazon RDS for MySQL with Multi-AZ** (a standby in another zone that
+takes over when the primary fails), in the same VPC as the cluster:
+
+- Network: let TCP 3306 into the instance's security group from the cluster
+  security group, the one EKS gives its managed nodes
+  (`aws eks describe-cluster --name <cluster> --query cluster.resourcesVpcConfig.clusterSecurityGroupId`).
+  The instance does not need to be publicly accessible.
+- IAM: nothing. DBTrail logs in with the password in the DSN.
+- A user of its own. DBTrail creates the database named in the DSN, and one
+  more for each server you add, so it needs these privileges on all databases:
+
+  ```sql
+  CREATE USER 'dbtrail_idx'@'%' IDENTIFIED BY '<password>';
+  GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX,
+    CREATE TEMPORARY TABLES, LOCK TABLES, CREATE VIEW, SHOW VIEW, REFERENCES
+    ON *.* TO 'dbtrail_idx'@'%';
+  ```
+
+- In the DSN, the instance's endpoint, never the address of one of its hosts:
+  after a failover the endpoint's name points to the new primary. The
+  connection is not encrypted: RDS does not require it by default for version
+  8.4, and the DSN has no setting for the RDS certificate authority.
+
+A forced failover (`aws rds reboot-db-instance --force-failover`), measured
+twice on EKS 1.37 with DBTrail 0.171.0, PostgreSQL 17 as the source taking 50
+changes a second:
+
+- Capture stopped writing for about 32 seconds and started again by itself,
+  40 seconds after the failover was asked for. It caught up within 2 seconds.
+  The history store refused connections for about 16 of those seconds; capture
+  then waits 15 seconds before it tries again. The replication slot kept the
+  changes of that time, and none was lost.
+- Port 5433 and the web interface kept answering: a client that connected
+  twice a second never got an error.
+- No pod restarted. The pod's log says, once per failover:
+
+  ```
+  level=ERROR msg="this process lost its capture lock: it stops writing to this index and waits to take the lock back"
+  level=WARN msg="could not start capture again after losing the capture lock; retrying" ... delay=15s
+  ```
+
+- 50,760 inserts, updates and deletes on the source; 50,760 in the history,
+  none twice, and replaying the history gave the source's table row for row.
+
 ## Upgrade and uninstall
 
 Take the newest release as above, then:
