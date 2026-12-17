@@ -174,10 +174,8 @@ func configLogins(s *server, store func(namespace, name string) (secretStore, er
 	if !dnsLabel.MatchString(s.release) {
 		return fmt.Errorf("DBTrail's release %q is not a Kubernetes name", s.release)
 	}
-	s.loginsSecret = strings.TrimSpace(os.Getenv("DBTRAIL_LOGINS_SECRET"))
-	if s.loginsSecret == "" {
-		s.loginsSecret = s.release + "-openeverest-logins"
-	}
+	// The name the chart's Role grants, and DBTrail's chart makes.
+	s.loginsSecret = s.release + "-openeverest-logins"
 	st, err := store(s.namespace, s.loginsSecret)
 	if err != nil {
 		return err

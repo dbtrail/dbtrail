@@ -53,8 +53,9 @@ dbtrail:
   # Needs dbtrail.namespace and dbtrail.release set.
   logins:
     enabled: false
-    # The host of the MySQL accounts it creates: the pod network of the
-    # cluster (10.42.% on k3s) narrows who may try them.
+    # The host of the MySQL accounts it creates. Behind HAProxy or a router
+    # MySQL sees the proxy's address, so a narrower host protects little:
+    # the 32 random characters of the password are what keeps others out.
     mysqlUserHost: "%"
   # The publication DBTrail reads on PostgreSQL.
   publication: bintrail_pub

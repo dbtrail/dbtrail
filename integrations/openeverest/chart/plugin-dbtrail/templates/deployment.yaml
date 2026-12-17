@@ -7,6 +7,8 @@ metadata:
   name: {{ include "plugin-dbtrail.fullname" . }}
   labels: {{- include "plugin-dbtrail.labels" . | nindent 4 }}
 spec:
+  # One replica, always: the "Create DBTrail's user" button serialises clicks on
+  # a database with a lock in the process (backend/logins.go).
   replicas: 1
   selector:
     matchLabels: {{- include "plugin-dbtrail.labels" . | nindent 6 }}

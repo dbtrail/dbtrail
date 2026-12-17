@@ -29,10 +29,13 @@ const (
 
 // secretStore reads and writes keys of one Secret.
 type secretStore interface {
-	// get returns the Secret's data; errSecretMissing when it does not exist.
-	get(ctx context.Context) (map[string][]byte, error)
-	// set writes one key (value nil removes it), leaving the others.
-	set(ctx context.Context, key string, value []byte) error
+	// get returns the Secret's data and its resourceVersion;
+	// errSecretMissing when it does not exist.
+	get(ctx context.Context) (map[string][]byte, string, error)
+	// set writes one key (value nil removes it), leaving the others, only
+	// if the Secret is still at resourceVersion rv: errSecretConflict when
+	// someone changed it since it was read.
+	set(ctx context.Context, rv, key string, value []byte) error
 	// where names the Secret, for messages.
 	where() string
 }
@@ -42,6 +45,8 @@ var (
 	errSecretMissing = errors.New("secret missing")
 	// errSecretForbidden: the plugin may not read or change it.
 	errSecretForbidden = errors.New("secret forbidden")
+	// errSecretConflict: it changed since it was read.
+	errSecretConflict = errors.New("secret changed meanwhile")
 )
 
 // k8sSecrets is a secretStore on the Kubernetes API, with the pod's
@@ -112,6 +117,8 @@ func (k *k8sSecrets) do(ctx context.Context, method, contentType string, body []
 		return data, nil
 	case http.StatusNotFound:
 		return nil, errSecretMissing
+	case http.StatusConflict:
+		return nil, errSecretConflict
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return nil, errSecretForbidden
 	}
@@ -120,29 +127,40 @@ func (k *k8sSecrets) do(ctx context.Context, method, contentType string, body []
 	return nil, fmt.Errorf("the Kubernetes API answered %d for the Secret %s", resp.StatusCode, k.where())
 }
 
-func (k *k8sSecrets) get(ctx context.Context) (map[string][]byte, error) {
+func (k *k8sSecrets) get(ctx context.Context) (map[string][]byte, string, error) {
 	body, err := k.do(ctx, http.MethodGet, "", nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var s struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
 		Data map[string][]byte `json:"data"`
 	}
 	if err := json.Unmarshal(body, &s); err != nil {
-		return nil, errors.New("the Kubernetes API sent a Secret that does not decode")
+		return nil, "", errors.New("the Kubernetes API sent a Secret that does not decode")
 	}
 	if s.Data == nil {
 		s.Data = map[string][]byte{}
 	}
-	return s.Data, nil
+	return s.Data, s.Metadata.ResourceVersion, nil
 }
 
-func (k *k8sSecrets) set(ctx context.Context, key string, value []byte) error {
+// set patches one key with the Secret's resourceVersion as a precondition:
+// the API refuses it (409) when the Secret changed since rv was read.
+func (k *k8sSecrets) set(ctx context.Context, rv, key string, value []byte) error {
+	if rv == "" {
+		return errors.New("no resourceVersion to write the Secret against")
+	}
 	var v any // JSON null removes the key in a merge patch
 	if value != nil {
 		v = base64.StdEncoding.EncodeToString(value)
 	}
-	patch, err := json.Marshal(map[string]any{"data": map[string]any{key: v}})
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"resourceVersion": rv},
+		"data":     map[string]any{key: v},
+	})
 	if err != nil {
 		return err
 	}

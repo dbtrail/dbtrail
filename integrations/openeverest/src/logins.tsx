@@ -3,10 +3,12 @@ import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
   Stack,
   TextField,
   Typography,
@@ -30,6 +32,14 @@ const Code = ({ text }: { text: string }) => (
   </Box>
 );
 
+// runLabel is the confirming button's words for a plan.
+export const runLabel = (plan: LoginPlan): string =>
+  plan.action === 'rotate'
+    ? 'Run it: set new passwords'
+    : plan.action === 'complete'
+      ? 'Run it: make what is missing'
+      : 'Run it: create the user';
+
 // LoginButton creates DBTrail's user on the database after showing the exact
 // SQL (passwords masked) and asking for a confirmation. The passwords never
 // reach the browser: they go to DBTrail's logins Secret.
@@ -40,13 +50,16 @@ export const LoginButton = ({ pluginFetch, k8sCluster, namespace, instanceName, 
   const [result, setResult] = useState<LoginPlan | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [unkept, setUnkept] = useState(false);
+  const [rotating, setRotating] = useState(false);
 
   const show = async (rotate: boolean) => {
     setBusy(true);
     setError('');
     setResult(null);
+    setRotating(rotate);
     try {
-      setPlan(await getLoginPlan(pluginFetch, k8sCluster, namespace, instanceName, splitSchemas(schemas), rotate));
+      setPlan(await getLoginPlan(pluginFetch, k8sCluster, namespace, instanceName, splitSchemas(schemas), rotate, rotate && unkept));
     } catch (e) {
       setPlan(null);
       setError((e as Error).message);
@@ -60,7 +73,7 @@ export const LoginButton = ({ pluginFetch, k8sCluster, namespace, instanceName, 
     setBusy(true);
     setError('');
     try {
-      setResult(await runLoginPlan(pluginFetch, k8sCluster, namespace, instanceName, splitSchemas(schemas), plan));
+      setResult(await runLoginPlan(pluginFetch, k8sCluster, namespace, instanceName, splitSchemas(schemas), plan, plan.rotate && unkept));
       setPlan(null);
     } catch (e) {
       setError((e as Error).message);
@@ -74,7 +87,11 @@ export const LoginButton = ({ pluginFetch, k8sCluster, namespace, instanceName, 
     setPlan(null);
     setResult(null);
     setError('');
+    setUnkept(false);
+    setRotating(false);
   };
+
+  const runnable = plan !== null && plan.action !== 'nothing';
 
   return (
     <>
@@ -101,23 +118,41 @@ export const LoginButton = ({ pluginFetch, k8sCluster, namespace, instanceName, 
                 setPlan(null);
               }}
             />
+            {rotating && !plan?.in_secret ? (
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={unkept}
+                    onChange={(e) => {
+                      setUnkept(e.target.checked);
+                      setPlan(null);
+                    }}
+                  />
+                }
+                label="Rotate even if the Secret holds no password for these logins (whatever uses them stops working)"
+              />
+            ) : null}
             {error ? <Alert severity="error">{error}</Alert> : null}
-            {plan && plan.exists && !plan.rotate ? (
+            {plan && plan.action === 'nothing' ? (
               <Alert severity="info">
-                DBTrail's user already exists on this database
+                DBTrail's user already exists on this database, with its grants
                 {plan.in_secret ? ', and its password is in the Secret' : ', and its password is not in the Secret'}.
                 Nothing will be created. To give it new passwords, rotate them.
               </Alert>
             ) : null}
-            {plan && !(plan.exists && !plan.rotate) ? (
+            {runnable && plan ? (
               <>
                 <Typography variant="body2">
                   This SQL will run on the database, with generated passwords where it says &lt;generated&gt;:
                 </Typography>
                 <Code text={plan.sql} />
-                {plan.note ? <Alert severity="info">{plan.note}</Alert> : null}
               </>
             ) : null}
+            {plan?.notes?.map((n) => (
+              <Alert key={n} severity={plan.action === 'rotate' ? 'warning' : 'info'}>
+                {n}
+              </Alert>
+            ))}
             {result ? (
               <>
                 <Alert severity="success">{result.done}</Alert>
@@ -129,18 +164,18 @@ export const LoginButton = ({ pluginFetch, k8sCluster, namespace, instanceName, 
         </DialogContent>
         <DialogActions>
           <Button onClick={close}>Close</Button>
-          {plan && plan.exists && !plan.rotate ? (
+          {plan && plan.action === 'nothing' ? (
             <Button disabled={busy} onClick={() => void show(true)}>
               Show the rotation SQL
             </Button>
           ) : null}
-          {!plan || (plan.exists && !plan.rotate) ? (
-            <Button disabled={busy || splitSchemas(schemas).length === 0} onClick={() => void show(false)}>
-              Show the SQL
+          {runnable && plan ? (
+            <Button variant="contained" color="warning" disabled={busy} onClick={() => void run()}>
+              {runLabel(plan)}
             </Button>
           ) : (
-            <Button variant="contained" color="warning" disabled={busy} onClick={() => void run()}>
-              {plan.rotate ? 'Run it: set new passwords' : 'Run it: create the user'}
+            <Button disabled={busy || splitSchemas(schemas).length === 0} onClick={() => void show(rotating)}>
+              Show the SQL
             </Button>
           )}
         </DialogActions>

@@ -131,13 +131,14 @@ export const stateWords = (state: string): { text: string; good: boolean } => {
 export interface LoginPlan {
   key: string;
   secret: string;
+  action: 'create' | 'complete' | 'nothing' | 'rotate';
   exists: boolean;
   in_secret: boolean;
   rotate: boolean;
   sql: string;
   digest: string;
   command: string;
-  note?: string;
+  notes?: string[];
   done?: string;
 }
 
@@ -162,11 +163,13 @@ export const getLoginPlan = async (
   namespace: string,
   instance: string,
   schemas: string[],
-  rotate: boolean
+  rotate: boolean,
+  rotateUnkept = false
 ): Promise<LoginPlan> => {
   const params = instanceQuery(k8sCluster, namespace, instance);
   params.set('schemas', schemas.join(','));
   if (rotate) params.set('rotate', '1');
+  if (rotateUnkept) params.set('rotate_unkept', '1');
   const response = await pluginFetch(`/api/logins?${params}`);
   if (!response.ok) throw await failure(response);
   return response.json();
@@ -178,12 +181,13 @@ export const runLoginPlan = async (
   namespace: string,
   instance: string,
   schemas: string[],
-  plan: LoginPlan
+  plan: LoginPlan,
+  rotateUnkept = false
 ): Promise<LoginPlan> => {
   const response = await pluginFetch(`/api/logins?${instanceQuery(k8sCluster, namespace, instance)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ schemas, rotate: plan.rotate, confirm: plan.digest }),
+    body: JSON.stringify({ schemas, rotate: plan.rotate, rotate_unkept: rotateUnkept, confirm: plan.digest }),
   });
   if (!response.ok) throw await failure(response);
   return response.json();

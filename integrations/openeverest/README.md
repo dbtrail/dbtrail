@@ -112,14 +112,33 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
 - DBTrail's chart makes that Secret empty; the plugin may only get and patch
   it (a Role in DBTrail's namespace, `resourceNames` that one Secret). It
   creates no Secret and reads no other.
-- If DBTrail's user already exists, nothing changes. A second button, with
-  its own confirmation, sets new passwords.
+- If DBTrail's user already exists with every grant, nothing changes. If only
+  part of it exists (a click that stopped midway, or a login made by hand),
+  the plan says so and makes only what is missing. A `dbtrail` or
+  `dbtrail_fwd` MySQL account for another host is left alone: the tab names
+  it and stops.
+- A second button, with its own confirmation, sets new passwords. The plan
+  warns first that DBTrail needs them too (`dbtrail server edit`); rotating
+  logins the Secret holds no password for needs one more confirmation.
+- Two clicks on the same database run one after the other, and the Secret is
+  written only if nobody changed it since the plan read it. The chart runs
+  one replica of the backend for that reason.
+- If a statement fails, the Secret keeps only the passwords the database
+  has. If the outcome is unknown (the connection dropped, or a PostgreSQL
+  `COMMIT` failed), the new passwords stay in the Secret and the tab says so.
 - The tab then shows the command that reads the Secret into
   `dbtrail server add` in DBTrail's pod. On PostgreSQL, check the host in the
   Secret first: capture needs the primary, and the host OpenEverest publishes
-  may be a pooler.
+  may be a pooler. `GRANT SELECT ON ALL TABLES` covers the tables that exist
+  when it runs.
 - MySQL accounts are created for the host `dbtrail.logins.mysqlUserHost`
-  (`%` by default); set it to the cluster's pod network to narrow it.
+  (`%` by default). Behind HAProxy or a router, MySQL sees the proxy's
+  address, so a narrower host protects little; the 32 random characters of
+  the password are what keeps others out.
+- The Secret belongs to DBTrail's Helm release. `helm upgrade --force`
+  replaces it and drops the passwords in it; reinstalling DBTrail under
+  another release name makes a new, empty one. Rotate the passwords after
+  either to write them again.
 
 ## Matching a database to a DBTrail server
 

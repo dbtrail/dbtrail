@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -14,21 +15,30 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The "Create DBTrail's user" button: one login for DBTrail on a database
 // OpenEverest runs (and, on MySQL, the forwarding login of DBTrail's port),
 // with the grants DBTrail's chart READMEs and "server add" ask for. Nothing
 // else: no setting, no publication, no ALTER SYSTEM. The SQL is shown first
-// with the password masked, and runs only after a confirmation that names
-// that exact SQL. The passwords are made here, written to DBTrail's logins
-// Secret, and never sent to the browser or the log.
+// with the passwords masked, and runs only with a confirmation that carries
+// the digest of that exact SQL. The passwords are made here, written to
+// DBTrail's logins Secret, and never sent to the browser or the log.
+//
+// One process: the chart runs one replica (deployment.yaml), and keyLock
+// serialises clicks on one database in it. The Secret's resourceVersion
+// guards against any other writer.
 
 const (
 	captureUser = "dbtrail"
@@ -37,6 +47,9 @@ const (
 	passwordMask = "<generated>"
 	// scramIterations is PostgreSQL's default for SCRAM-SHA-256.
 	scramIterations = 4096
+	// sqlDeadline bounds the statements of one click, apart from the time
+	// the answer has left: cutting them midway would leave an unknown state.
+	sqlDeadline = 15 * time.Second
 )
 
 var (
@@ -54,15 +67,27 @@ type loginRequest struct {
 	Schemas []string `json:"schemas"`
 	// Rotate sets new passwords for logins that exist.
 	Rotate bool `json:"rotate"`
+	// RotateUnkept rotates although the Secret holds no password for this
+	// database (the logins were made elsewhere): confirmed apart.
+	RotateUnkept bool `json:"rotate_unkept"`
 	// Confirm is the plan's digest the user confirmed (POST only).
 	Confirm string `json:"confirm"`
 }
+
+// What a plan does.
+const (
+	actionCreate   = "create"   // no login yet
+	actionComplete = "complete" // part of it exists: make what is missing
+	actionNothing  = "nothing"  // all there
+	actionRotate   = "rotate"   // new passwords for the logins
+)
 
 // loginPlan is what the tab shows before the click, and after it.
 type loginPlan struct {
 	// Key is the Secret key the logins go to: <namespace>.<instance>.
 	Key    string `json:"key"`
 	Secret string `json:"secret"`
+	Action string `json:"action"`
 	// Exists: the capture login already exists on the database.
 	Exists bool `json:"exists"`
 	// InSecret: the Secret already holds this database's logins.
@@ -73,77 +98,152 @@ type loginPlan struct {
 	Digest string `json:"digest"`
 	// Command registers the database in DBTrail from the Secret.
 	Command string `json:"command"`
-	// Note is a caveat the tab shows with the plan.
-	Note string `json:"note,omitempty"`
+	// Notes are caveats the tab shows with the plan, before the click.
+	Notes []string `json:"notes,omitempty"`
 	// Done is set after the click: what was run.
 	Done string `json:"done,omitempty"`
 }
 
+// loginState is what exists on the database.
+type loginState struct {
+	// capHosts and fwdHosts are the hosts of the MySQL accounts dbtrail and
+	// dbtrail_fwd ("" for PostgreSQL, where a role has none).
+	capHosts []string
+	fwdHosts []string
+	// grantsOK: every grant the plan makes is there (at the configured host).
+	grantsOK bool
+	// replication: PostgreSQL's role has REPLICATION.
+	replication bool
+}
+
 // loginDB runs the button's statements on the database.
 type loginDB interface {
-	// exists says whether the capture login exists.
-	exists(ctx context.Context) (bool, error)
+	// state reads which logins and grants exist, for these schemas.
+	state(ctx context.Context, schemas []string) (loginState, error)
 	// run executes the statements in order; ran says how many succeeded.
+	// For PostgreSQL they are one transaction.
 	run(ctx context.Context, stmts []string) (ran int, err error)
 	close()
 }
 
-// loginStatements is the SQL for family, with passwords (masked when the
-// passwords are passwordMask). database is PostgreSQL's database.
-func loginStatements(family, mysqlHost, database string, schemas []string, rotate bool, capPW, fwdPW string) []string {
-	var s []string
+// stmt is one statement, and the login whose password it sets (if any).
+type stmt struct {
+	sql  string
+	sets string
+}
+
+// mysqlDBPattern escapes a database name for a database-level GRANT, where
+// _ and % are wildcards.
+func mysqlDBPattern(name string) string {
+	return strings.NewReplacer(`\`, `\\`, `_`, `\_`, `%`, `\%`).Replace(name)
+}
+
+// buildStatements is the SQL of a plan. pw maps a login to its password (or
+// to passwordMask); missing are the logins to create on a "complete".
+func buildStatements(family, action, mysqlHost, database string, schemas []string, st loginState, pw map[string]string) []stmt {
+	var s []stmt
+	add := func(sets, f string, a ...any) { s = append(s, stmt{sql: fmt.Sprintf(f, a...), sets: sets}) }
 	switch family {
 	case familyMySQL:
-		cap := fmt.Sprintf("'%s'@'%s'", captureUser, mysqlHost)
-		fwd := fmt.Sprintf("'%s'@'%s'", forwardUser, mysqlHost)
-		if rotate {
-			return []string{
-				fmt.Sprintf("ALTER USER %s IDENTIFIED BY '%s'", cap, capPW),
-				fmt.Sprintf("ALTER USER %s IDENTIFIED BY '%s'", fwd, fwdPW),
-			}
+		acct := func(u string) string { return fmt.Sprintf("'%s'@'%s'", u, mysqlHost) }
+		if action == actionRotate {
+			add(captureUser, "ALTER USER %s IDENTIFIED BY '%s'", acct(captureUser), pw[captureUser])
+			add(forwardUser, "ALTER USER %s IDENTIFIED BY '%s'", acct(forwardUser), pw[forwardUser])
+			return s
 		}
-		s = append(s,
-			fmt.Sprintf("CREATE USER %s IDENTIFIED BY '%s'", cap, capPW),
-			fmt.Sprintf("GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO %s", cap))
-		for _, sc := range schemas {
-			s = append(s, fmt.Sprintf("GRANT SELECT, SHOW VIEW ON `%s`.* TO %s", sc, cap))
+		create := "CREATE USER %s IDENTIFIED BY '%s'"
+		if action == actionComplete {
+			create = "CREATE USER IF NOT EXISTS %s IDENTIFIED BY '%s'"
 		}
-		s = append(s, fmt.Sprintf("CREATE USER %s IDENTIFIED BY '%s'", fwd, fwdPW))
+		if action == actionCreate || !slices.Contains(st.capHosts, mysqlHost) {
+			add(captureUser, create, acct(captureUser), pw[captureUser])
+		}
+		add("", "GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO %s", acct(captureUser))
 		for _, sc := range schemas {
-			s = append(s, fmt.Sprintf("GRANT SELECT ON `%s`.* TO %s", sc, fwd))
+			add("", "GRANT SELECT, SHOW VIEW ON `%s`.* TO %s", mysqlDBPattern(sc), acct(captureUser))
+		}
+		if action == actionCreate || !slices.Contains(st.fwdHosts, mysqlHost) {
+			add(forwardUser, create, acct(forwardUser), pw[forwardUser])
+		}
+		for _, sc := range schemas {
+			add("", "GRANT SELECT ON `%s`.* TO %s", mysqlDBPattern(sc), acct(forwardUser))
 		}
 	case familyPostgres:
-		if rotate {
-			return []string{fmt.Sprintf("ALTER ROLE %s WITH PASSWORD '%s'", captureUser, capPW)}
+		switch action {
+		case actionRotate:
+			add(captureUser, "ALTER ROLE %s WITH PASSWORD '%s'", captureUser, pw[captureUser])
+			return s
+		case actionCreate:
+			add(captureUser, "CREATE ROLE %s WITH LOGIN REPLICATION PASSWORD '%s'", captureUser, pw[captureUser])
+		case actionComplete:
+			if !st.replication {
+				add("", "ALTER ROLE %s WITH REPLICATION", captureUser)
+			}
 		}
-		s = append(s,
-			fmt.Sprintf("CREATE ROLE %s WITH LOGIN REPLICATION PASSWORD '%s'", captureUser, capPW),
-			fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO %s", pgIdent(database), captureUser))
+		add("", "GRANT CONNECT ON DATABASE %s TO %s", pgIdent(database), captureUser)
 		for _, sc := range schemas {
-			s = append(s,
-				fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s", pgIdent(sc), captureUser),
-				fmt.Sprintf("GRANT SELECT ON ALL TABLES IN SCHEMA %s TO %s", pgIdent(sc), captureUser))
+			add("", "GRANT USAGE ON SCHEMA %s TO %s", pgIdent(sc), captureUser)
+			add("", "GRANT SELECT ON ALL TABLES IN SCHEMA %s TO %s", pgIdent(sc), captureUser)
 		}
 	}
 	return s
 }
 
-// planDigest binds a confirmation to the SQL the user saw.
-func planDigest(key, sqlText string, rotate bool) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%v\x00%s", key, rotate, sqlText)))
+func sqlText(ss []stmt) string {
+	var b strings.Builder
+	for _, x := range ss {
+		b.WriteString(x.sql)
+		b.WriteString(";\n")
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// planDigest binds a confirmation to everything the click acts on.
+func planDigest(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:16])
 }
 
-// newPassword is 32 letters and digits from crypto/rand: nothing to quote.
+// newPassword is 32 characters from crypto/rand, with upper and lower case
+// letters, digits and a '-' or '.', which MySQL's validate_password asks
+// for; none of them needs quoting in SQL, an option file or a shell.
 func newPassword() (string, error) {
-	const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-	b := make([]byte, 32)
-	for i := range b {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
+	pick := func(set string) (byte, error) {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		if err != nil {
+			return 0, err
+		}
+		return set[n.Int64()], nil
+	}
+	const (
+		upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		lower = "abcdefghijkmnopqrstuvwxyz"
+		digit = "23456789"
+		other = "-."
+	)
+	b := make([]byte, 0, 32)
+	for _, set := range []string{upper, lower, digit, other} {
+		c, err := pick(set)
 		if err != nil {
 			return "", err
 		}
-		b[i] = chars[n.Int64()]
+		b = append(b, c)
+	}
+	for len(b) < 32 {
+		c, err := pick(upper + lower + digit)
+		if err != nil {
+			return "", err
+		}
+		b = append(b, c)
+	}
+	// Shuffle, so the four classes are not always first.
+	for i := len(b) - 1; i > 0; i-- {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return "", err
+		}
+		j := n.Int64()
+		b[i], b[j] = b[j], b[i]
 	}
 	return string(b), nil
 }
@@ -167,18 +267,46 @@ func scramVerifier(password string, salt []byte) (string, error) {
 	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", scramIterations, b64(salt), b64(stored[:]), b64(serverKey)), nil
 }
 
-// defaultsFile is the option file "dbtrail server add --defaults-file" reads.
-func defaultsFile(family string, conn *connection, capPW, fwdPW string) []byte {
+// defaultsFile is the option file "dbtrail server add --defaults-file"
+// reads. pws holds the passwords known (a login without one gets no
+// password line).
+func defaultsFile(family string, conn *connection, pws map[string]string) ([]byte, error) {
+	for _, r := range conn.Host + conn.Port {
+		if r < 0x20 || r == 0x7f {
+			return nil, errors.New("the database's host or port has a control character")
+		}
+	}
 	port := conn.Port
 	if port == "" {
 		port = defaultPort(family)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "[client]\nhost=%s\nport=%s\nuser=%s\npassword=%s\n", conn.Host, port, captureUser, capPW)
-	if family == familyMySQL {
-		fmt.Fprintf(&b, "[dbtrail-forward]\nuser=%s\npassword=%s\n", forwardUser, fwdPW)
+	fmt.Fprintf(&b, "[client]\nhost=%s\nport=%s\nuser=%s\n", conn.Host, port, captureUser)
+	if p := pws[captureUser]; p != "" {
+		fmt.Fprintf(&b, "password=%s\n", p)
 	}
-	return []byte(b.String())
+	if family == familyMySQL {
+		fmt.Fprintf(&b, "[dbtrail-forward]\nuser=%s\n", forwardUser)
+		if p := pws[forwardUser]; p != "" {
+			fmt.Fprintf(&b, "password=%s\n", p)
+		}
+	}
+	return []byte(b.String()), nil
+}
+
+// keptPasswords reads the passwords of an option file defaultsFile wrote.
+func keptPasswords(file []byte) map[string]string {
+	out := map[string]string{}
+	user := ""
+	for _, line := range strings.Split(string(file), "\n") {
+		if v, ok := strings.CutPrefix(line, "user="); ok {
+			user = v
+		}
+		if v, ok := strings.CutPrefix(line, "password="); ok && user != "" {
+			out[user] = v
+		}
+	}
+	return out
 }
 
 // registerCommand reads the Secret key into "dbtrail server add".
@@ -240,11 +368,15 @@ func (s *server) secretTrouble(err error) error {
 	switch {
 	case errors.Is(err, errSecretMissing):
 		return loginError(http.StatusPreconditionFailed, fmt.Sprintf(
-			"DBTrail's logins Secret %s does not exist. Turn it on in DBTrail's chart: helm upgrade %s <DBTrail's chart> -n %s --reuse-values --set openeverest.logins.enabled=true",
+			"DBTrail's logins Secret %s does not exist. Turn it on in DBTrail's chart (helm upgrade %s <DBTrail's chart> -n %s --reuse-values --set openeverest.logins.enabled=true), "+
+				"or check that the plugin's dbtrail.namespace and dbtrail.release name that installation.",
 			s.logins.where(), s.release, s.namespace))
 	case errors.Is(err, errSecretForbidden):
 		return loginError(http.StatusPreconditionFailed, fmt.Sprintf(
-			"the plugin may not read or change the Secret %s. Turn on dbtrail.logins.enabled in the plugin's chart, which adds that one permission.", s.logins.where()))
+			"the plugin may not read or change the Secret %s. Turn on dbtrail.logins.enabled in the plugin's chart, which adds that one permission, "+
+				"and check that its dbtrail.namespace and dbtrail.release name DBTrail's installation.", s.logins.where()))
+	case errors.Is(err, errSecretConflict):
+		return loginError(http.StatusConflict, "DBTrail's logins Secret changed while this ran: look at the plan again")
 	}
 	return loginError(http.StatusBadGateway, err.Error())
 }
@@ -261,6 +393,9 @@ func (s *server) loginSetup(r *http.Request, req loginRequest) (*loginTarget, er
 	ref, err := parseInstanceRef(r)
 	if err != nil {
 		return nil, err
+	}
+	if ref.k8sCluster != s.k8sCluster {
+		return nil, loginError(http.StatusBadRequest, "this database runs in another cluster than the DBTrail this plugin uses")
 	}
 	in, err := s.everest.getInstance(r.Context(), token, ref)
 	if err != nil {
@@ -293,43 +428,117 @@ func (s *server) loginSetup(r *http.Request, req loginRequest) (*loginTarget, er
 	return &loginTarget{ref: ref, family: family, conn: conn, req: req, key: ref.namespace + "." + ref.name}, nil
 }
 
+// planned is a plan with what the click needs to run it.
+type planned struct {
+	plan  *loginPlan
+	state loginState
+	data  map[string][]byte
+	rv    string
+}
+
 // plan builds what the tab shows: the SQL with masked passwords.
-func (s *server) plan(ctx context.Context, t *loginTarget, db loginDB) (*loginPlan, map[string][]byte, error) {
-	data, err := s.logins.get(ctx)
+func (s *server) plan(ctx context.Context, t *loginTarget, db loginDB) (*planned, error) {
+	data, rv, err := s.logins.get(ctx)
 	if err != nil {
-		return nil, nil, s.secretTrouble(err)
+		return nil, s.secretTrouble(err)
 	}
-	exists, err := db.exists(ctx)
+	st, err := db.state(ctx, t.req.Schemas)
 	if err != nil {
-		return nil, nil, loginError(http.StatusBadGateway, "whether DBTrail's user exists could not be read: "+probeFailure(err, !s.skipCAVerify, t.conn.Password))
+		return nil, loginError(http.StatusBadGateway, "which of DBTrail's logins exist could not be read: "+probeFailure(err, !s.skipCAVerify, t.conn.Password))
 	}
-	stmts := loginStatements(t.family, s.mysqlUserHost, pgDatabase(t.conn), t.req.Schemas, t.req.Rotate, passwordMask, passwordMask)
-	sqlText := strings.Join(stmts, ";\n") + ";"
+	host := s.mysqlUserHost
+	if t.family == familyPostgres {
+		host = ""
+	}
+	// MySQL: a dbtrail or dbtrail_fwd account for another host may be one
+	// DBTrail already uses; this button does not touch it.
+	var others []string
+	for _, u := range []struct {
+		name  string
+		hosts []string
+	}{{captureUser, st.capHosts}, {forwardUser, st.fwdHosts}} {
+		for _, h := range u.hosts {
+			if h != host {
+				others = append(others, fmt.Sprintf("'%s'@'%s'", u.name, h))
+			}
+		}
+	}
+	if len(others) > 0 {
+		return nil, loginError(http.StatusConflict, fmt.Sprintf(
+			"the database has %s, for another host than this plugin's (%s): it may be a login DBTrail already uses, so this button does not touch it",
+			strings.Join(others, ", "), host))
+	}
+	capAt, fwdAt := slices.Contains(st.capHosts, host), slices.Contains(st.fwdHosts, host)
+	all := capAt && st.grantsOK && (t.family == familyPostgres || fwdAt)
+	inSecret := len(data[t.key]) > 0
+
+	action := actionCreate
+	switch {
+	case t.req.Rotate && !capAt:
+		return nil, loginError(http.StatusConflict, "DBTrail's user does not exist on this database: create it first")
+	case t.req.Rotate && t.family == familyMySQL && !fwdAt:
+		return nil, loginError(http.StatusConflict, "dbtrail_fwd does not exist on this database: complete DBTrail's user first")
+	case t.req.Rotate && !inSecret && !t.req.RotateUnkept:
+		return nil, loginError(http.StatusConflict, "the Secret holds no password for this database's logins, so they were made elsewhere and something may use them: "+
+			"rotating them breaks that. Confirm rotating logins the Secret does not hold to go on.")
+	case t.req.Rotate:
+		action = actionRotate
+	case all:
+		action = actionNothing
+	case capAt || fwdAt:
+		action = actionComplete
+	}
+
+	masked := map[string]string{captureUser: passwordMask, forwardUser: passwordMask}
+	stmts := buildStatements(t.family, action, host, pgDatabase(t.conn), t.req.Schemas, st, masked)
+	text := sqlText(stmts)
+	if action == actionNothing {
+		text = ""
+	}
 	p := &loginPlan{
-		Key: t.key, Secret: s.logins.where(), Exists: exists, Rotate: t.req.Rotate,
-		InSecret: len(data[t.key]) > 0,
-		SQL:      sqlText,
-		Digest:   planDigest(t.key, sqlText, t.req.Rotate),
-		Command:  registerCommand(t.family, s.namespace, s.release, s.loginsSecret, t.key, t.ref.name, pgDatabase(t.conn), t.req.Schemas),
+		Key: t.key, Secret: s.logins.where(), Action: action, Exists: capAt, Rotate: t.req.Rotate,
+		InSecret: inSecret, SQL: text,
+		Digest: planDigest(t.ref.k8sCluster, t.key, t.conn.Host, t.conn.Port, action,
+			fmt.Sprint(t.req.Rotate), fmt.Sprint(t.req.RotateUnkept), text),
+		Command: registerCommand(t.family, s.namespace, s.release, s.loginsSecret, t.key, t.ref.name, pgDatabase(t.conn), t.req.Schemas),
+	}
+	if action == actionComplete {
+		p.Notes = append(p.Notes, "DBTrail's user exists only in part on this database (an earlier click stopped midway, or it was made elsewhere): this makes only what is missing.")
+		if !inSecret {
+			p.Notes = append(p.Notes, "The password of a login that already exists is not known here: after this, rotate the passwords to keep them in the Secret.")
+		}
+	}
+	if action == actionRotate {
+		p.Notes = append(p.Notes, "New passwords lock DBTrail out until it gets them: change them in DBTrail too (dbtrail server edit, from the Secret), or capture stops at its next connection.")
+		if t.family == familyPostgres {
+			p.Notes = append(p.Notes, "PostgreSQL keeps open sessions; new ones need the new password.")
+		}
 	}
 	if t.family == familyPostgres {
-		p.Note = "The PostgreSQL password is sent as a SCRAM-SHA-256 verifier, not in clear text. Capture needs the primary, not a pooler: check the host in the Secret before adding the database."
+		p.Notes = append(p.Notes,
+			"The password is sent as a SCRAM-SHA-256 verifier, not in clear text.",
+			"GRANT SELECT ON ALL TABLES covers the tables that exist now; a table made later needs its own GRANT.",
+			"Capture needs the primary, not a pooler: check the host in the Secret before adding the database.")
 	}
-	return p, data, nil
+	return &planned{plan: p, state: st, data: data, rv: rv}, nil
+}
+
+func parseLoginQuery(r *http.Request) loginRequest {
+	q := r.URL.Query()
+	req := loginRequest{Rotate: q.Get("rotate") == "1", RotateUnkept: q.Get("rotate_unkept") == "1"}
+	for _, sc := range strings.Split(q.Get("schemas"), ",") {
+		if sc = strings.TrimSpace(sc); sc != "" {
+			req.Schemas = append(req.Schemas, sc)
+		}
+	}
+	return req
 }
 
 // GET /api/logins?k8sCluster=&namespace=&instance=&schemas=a,b&rotate=1
 func (s *server) handleLoginPlan(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), statusDeadline)
 	defer cancel()
-	q := r.URL.Query()
-	req := loginRequest{Rotate: q.Get("rotate") == "1"}
-	for _, sc := range strings.Split(q.Get("schemas"), ",") {
-		if sc = strings.TrimSpace(sc); sc != "" {
-			req.Schemas = append(req.Schemas, sc)
-		}
-	}
-	t, err := s.loginSetup(r.WithContext(ctx), req)
+	t, err := s.loginSetup(r.WithContext(ctx), parseLoginQuery(r))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -340,13 +549,42 @@ func (s *server) handleLoginPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer db.close()
-	p, _, err := s.plan(ctx, t, db)
+	pl, err := s.plan(ctx, t, db)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, p)
+	writeJSON(w, http.StatusOK, pl.plan)
 }
+
+// keyLocks serialises clicks on one database within this process.
+var keyLocks sync.Map
+
+func lockKey(key string) func() {
+	m, _ := keyLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// unknownOutcome says whether a failed run may still have changed the
+// database: a connection lost or a deadline hit before the server
+// answered, or a failed COMMIT.
+func unknownOutcome(err error) bool {
+	var (
+		myErr *mysql.MySQLError
+		pgErr *pgconn.PgError
+	)
+	if errors.As(err, &myErr) || errors.As(err, &pgErr) {
+		return errors.Is(err, errCommit)
+	}
+	var nerr net.Error
+	return errors.Is(err, errCommit) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, driver.ErrBadConn) || errors.Is(err, mysql.ErrInvalidConn) || errors.As(err, &nerr)
+}
+
+// errCommit marks a COMMIT that failed: whether it applied is unknown.
+var errCommit = errors.New("COMMIT failed")
 
 // POST /api/logins?k8sCluster=&namespace=&instance= with a loginRequest.
 func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
@@ -362,103 +600,190 @@ func (s *server) handleLoginCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	defer lockKey(t.key)()
 	db, err := s.openLoginDB(ctx, t.family, t.conn, s.skipCAVerify, s.mysqlUserHost)
 	if err != nil {
 		writeError(w, loginError(http.StatusBadGateway, probeFailure(err, !s.skipCAVerify, t.conn.Password)))
 		return
 	}
 	defer db.close()
-	p, data, err := s.plan(ctx, t, db)
+	pl, err := s.plan(ctx, t, db)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	p := pl.plan
 	if req.Confirm == "" || req.Confirm != p.Digest {
 		writeError(w, loginError(http.StatusConflict, "the SQL to run is not the SQL you confirmed (the database or the request changed): look at it again"))
 		return
 	}
-	switch {
-	case !req.Rotate && p.Exists:
-		// Idempotent: an existing login is left as it is.
-		p.Done = "DBTrail's user already exists on this database: nothing was changed. To give it a new password, use the rotate button."
+	if p.Action == actionNothing {
+		p.Done = "DBTrail's user already exists on this database, with its grants: nothing was changed. To give it new passwords, rotate them."
 		writeJSON(w, http.StatusOK, p)
 		return
-	case req.Rotate && !p.Exists:
-		writeError(w, loginError(http.StatusConflict, "DBTrail's user does not exist on this database: create it first"))
-		return
 	}
 
-	capPW, err := newPassword()
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	fwdPW, err := newPassword()
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	capSQL := capPW
+	host := s.mysqlUserHost
 	if t.family == familyPostgres {
-		salt := make([]byte, 16)
-		if _, err := rand.Read(salt); err != nil {
+		host = ""
+	}
+	// New passwords for the logins this run sets.
+	newPW := map[string]string{}
+	sqlPW := map[string]string{}
+	for _, x := range buildStatements(t.family, p.Action, host, pgDatabase(t.conn), req.Schemas, pl.state, map[string]string{captureUser: "x", forwardUser: "x"}) {
+		if x.sets == "" {
+			continue
+		}
+		pw, err := newPassword()
+		if err != nil {
 			writeError(w, err)
 			return
 		}
-		if capSQL, err = scramVerifier(capPW, salt); err != nil {
-			writeError(w, err)
-			return
+		newPW[x.sets], sqlPW[x.sets] = pw, pw
+		if t.family == familyPostgres {
+			salt := make([]byte, 16)
+			if _, err := rand.Read(salt); err != nil {
+				writeError(w, err)
+				return
+			}
+			if sqlPW[x.sets], err = scramVerifier(pw, salt); err != nil {
+				writeError(w, err)
+				return
+			}
 		}
 	}
-	stmts := loginStatements(t.family, s.mysqlUserHost, pgDatabase(t.conn), req.Schemas, req.Rotate, capSQL, fwdPW)
+	stmts := buildStatements(t.family, p.Action, host, pgDatabase(t.conn), req.Schemas, pl.state, sqlPW)
+	secrets := []string{t.conn.Password}
+	for u := range newPW {
+		secrets = append(secrets, newPW[u], sqlPW[u])
+	}
 
-	// The Secret first: a password the database has is never one nobody
-	// kept. If the SQL then fails, the Secret goes back to what it held.
-	old, had := data[t.key]
-	if err := s.logins.set(ctx, t.key, defaultsFile(t.family, t.conn, capPW, fwdPW)); err != nil {
+	// The Secret first, against the resourceVersion the plan read: a
+	// password the database has is never one nobody kept.
+	old, had := pl.data[t.key]
+	written := keptPasswords(old)
+	for u, pw := range newPW {
+		written[u] = pw
+	}
+	file, err := defaultsFile(t.family, t.conn, written)
+	if err != nil {
+		writeError(w, loginError(http.StatusConflict, err.Error()))
+		return
+	}
+	if err := s.logins.set(ctx, pl.rv, t.key, file); err != nil {
 		writeError(w, s.secretTrouble(err))
 		return
 	}
-	ran, err := db.run(ctx, stmts)
-	if err != nil {
-		// Nothing applied (PostgreSQL rolls the transaction back; MySQL
-		// failed on the first statement): the Secret goes back. Otherwise
-		// a password the database now has is kept in it.
-		applied := t.family == familyMySQL && ran > 0
-		if !applied {
-			var restore []byte
-			if had {
-				restore = old
-			}
-			if rerr := s.logins.set(context.Background(), t.key, restore); rerr != nil {
-				log.Printf("logins %s: the Secret could not be put back after a failed statement: %v", t.key, rerr)
-			}
+
+	// The statements get their own deadline: the answer running out of time
+	// must not cut them midway.
+	sqlCtx, sqlCancel := context.WithTimeout(context.WithoutCancel(ctx), sqlDeadline)
+	defer sqlCancel()
+	sqls := make([]string, len(stmts))
+	for i, x := range stmts {
+		sqls[i] = x.sql
+	}
+	ran, err := db.run(sqlCtx, sqls)
+	if err == nil {
+		p.InSecret, p.Exists = true, true
+		switch p.Action {
+		case actionRotate:
+			p.Done = "New passwords were set and written to the Secret. Change them in DBTrail too (dbtrail server edit), or capture stops at its next connection."
+		case actionComplete:
+			p.Done = "What was missing of DBTrail's user was made, and the passwords set were written to the Secret."
+		default:
+			p.Done = "DBTrail's user was created and its password written to the Secret. Add the database to DBTrail with the command below."
 		}
-		masked := loginStatements(t.family, s.mysqlUserHost, pgDatabase(t.conn), req.Schemas, req.Rotate, passwordMask, passwordMask)
-		failed := "COMMIT"
-		if ran < len(masked) {
-			failed = masked[ran]
-		}
-		msg := fmt.Sprintf("the login OpenEverest publishes for this database could not run %q: %s. The plugin does not try another account.",
-			failed, redact(err, t.conn.Password))
-		if t.family == familyPostgres {
-			msg += " Nothing was changed: the transaction was rolled back."
-		} else if applied {
-			msg += fmt.Sprintf(" The %d statement(s) before it ran, and the password they set is in the Secret.", ran)
-		}
-		log.Printf("logins %s: statement %d failed: %s", t.key, ran+1, redact(err, t.conn.Password))
-		writeError(w, loginError(http.StatusBadGateway, msg))
+		log.Printf("logins %s: %d statement(s) ran (%s)", t.key, len(stmts), p.Action)
+		writeJSON(w, http.StatusOK, p)
 		return
 	}
-	p.InSecret = true
-	p.Exists = true
-	if req.Rotate {
-		p.Done = "New passwords were set and written to the Secret. Change them in DBTrail too (dbtrail server edit), or capture stops at its next connection."
-	} else {
-		p.Done = "DBTrail's user was created and its password written to the Secret. Add the database to DBTrail with the command below."
+
+	failed := "COMMIT"
+	if ran < len(stmts) {
+		failed = sqlText([]stmt{buildStatements(t.family, p.Action, host, pgDatabase(t.conn), req.Schemas, pl.state,
+			map[string]string{captureUser: passwordMask, forwardUser: passwordMask})[ran]})
 	}
-	log.Printf("logins %s: %d statement(s) ran (rotate %v)", t.key, len(stmts), req.Rotate)
-	writeJSON(w, http.StatusOK, p)
+	reason := redactAll(err, secrets)
+	msg := fmt.Sprintf("the login OpenEverest publishes for this database could not run %q: %s. The plugin does not try another account.", failed, reason)
+	log.Printf("logins %s: statement %d failed: %s", t.key, ran+1, reason)
+
+	// What the database holds now decides what the Secret keeps.
+	var keep map[string]string
+	switch {
+	case unknownOutcome(err):
+		// It may have applied: keep the new passwords.
+		msg += " Whether it was applied is not known: the new passwords stay in the Secret. Look at the plan again before anything else."
+		writeError(w, loginError(http.StatusBadGateway, msg))
+		return
+	case t.family == familyPostgres:
+		msg += " Nothing was changed: the transaction was rolled back."
+	default:
+		// MySQL runs statement by statement: the passwords of the statements
+		// that ran are on the database, the others are not.
+		keep = keptPasswords(old)
+		for _, x := range stmts[:ran] {
+			if x.sets != "" {
+				keep[x.sets] = newPW[x.sets]
+			}
+		}
+		if ran > 0 {
+			msg += fmt.Sprintf(" The %d statement(s) before it ran; the Secret keeps the passwords they set.", ran)
+		}
+	}
+
+	// Put the Secret back to what the database holds, unless someone else
+	// changed it since this wrote it.
+	restore := old
+	if !had {
+		restore = nil
+	}
+	if len(keep) > 0 {
+		restore, _ = defaultsFile(t.family, t.conn, keep)
+	}
+	if rerr := s.restoreSecret(t.key, file, restore); rerr != nil {
+		log.Printf("logins %s: the Secret could not be put back: %v", t.key, rerr)
+		msg += fmt.Sprintf(" The Secret key %s could not be put back (%v): it may hold a password the database does not have. Rotate the passwords to set them again.", t.key, rerr)
+	}
+	writeError(w, loginError(http.StatusBadGateway, msg))
+}
+
+// restoreSecret writes value back to key if it still holds what this
+// request wrote.
+func (s *server) restoreSecret(key string, wrote, value []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), k8sCallTimeout)
+	defer cancel()
+	data, rv, err := s.logins.get(ctx)
+	if err != nil {
+		return err
+	}
+	if string(data[key]) != string(wrote) {
+		return errors.New("it changed since this request wrote it")
+	}
+	if string(value) == string(wrote) {
+		return nil
+	}
+	return s.logins.set(ctx, rv, key, value)
+}
+
+// redactAll keeps every secret of a click out of a driver's message: the
+// admin password, the new passwords and the verifiers.
+func redactAll(err error, secrets []string) string {
+	msg := err.Error()
+	for _, sec := range secrets {
+		if sec == "" || !strings.Contains(msg, sec) {
+			continue
+		}
+		if len(sec) < minRedactable {
+			out := "the driver's message is withheld because it could contain a password"
+			if d := safeDetail(err); d != "" {
+				out += " (" + d + ")"
+			}
+			return out
+		}
+		msg = strings.ReplaceAll(msg, sec, "[password]")
+	}
+	return msg
 }
 
 // mysqlLoginDB runs the button's statements on MySQL.
@@ -468,10 +793,55 @@ type mysqlLoginDB struct {
 	tls  string
 }
 
-func (m *mysqlLoginDB) exists(ctx context.Context) (bool, error) {
+func (m *mysqlLoginDB) hosts(ctx context.Context, user string) ([]string, error) {
+	rows, err := m.db.QueryContext(ctx, "SELECT host FROM mysql.user WHERE user = ? ORDER BY host", user)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func (m *mysqlLoginDB) state(ctx context.Context, schemas []string) (loginState, error) {
+	var st loginState
+	var err error
+	if st.capHosts, err = m.hosts(ctx, captureUser); err != nil {
+		return st, err
+	}
+	if st.fwdHosts, err = m.hosts(ctx, forwardUser); err != nil {
+		return st, err
+	}
+	if !slices.Contains(st.capHosts, m.host) || !slices.Contains(st.fwdHosts, m.host) {
+		return st, nil
+	}
+	// Every grant the plan makes, at the configured host.
 	var n int
-	err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mysql.user WHERE user = ? AND host = ?", captureUser, m.host).Scan(&n)
-	return n > 0, err
+	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM mysql.user WHERE user = ? AND host = ?
+AND Repl_slave_priv = 'Y' AND Repl_client_priv = 'Y' AND Reload_priv = 'Y' AND Process_priv = 'Y'`, captureUser, m.host).Scan(&n); err != nil || n == 0 {
+		return st, err
+	}
+	if err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mysql.global_grants WHERE USER = ? AND HOST = ? AND PRIV = 'BACKUP_ADMIN'", captureUser, m.host).Scan(&n); err != nil || n == 0 {
+		return st, err
+	}
+	for _, sc := range schemas {
+		db := mysqlDBPattern(sc)
+		if err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mysql.db WHERE user = ? AND host = ? AND db = ? AND Select_priv = 'Y' AND Show_view_priv = 'Y'", captureUser, m.host, db).Scan(&n); err != nil || n == 0 {
+			return st, err
+		}
+		if err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mysql.db WHERE user = ? AND host = ? AND db = ? AND Select_priv = 'Y'", forwardUser, m.host, db).Scan(&n); err != nil || n == 0 {
+			return st, err
+		}
+	}
+	st.grantsOK = true
+	return st, nil
 }
 
 func (m *mysqlLoginDB) run(ctx context.Context, stmts []string) (int, error) {
@@ -493,10 +863,28 @@ func (m *mysqlLoginDB) close() {
 // pgLoginDB runs the button's statements on PostgreSQL, in one transaction.
 type pgLoginDB struct{ c *pgx.Conn }
 
-func (p *pgLoginDB) exists(ctx context.Context) (bool, error) {
-	var ok bool
-	err := p.c.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)", captureUser).Scan(&ok)
-	return ok, err
+func (p *pgLoginDB) state(ctx context.Context, schemas []string) (loginState, error) {
+	var st loginState
+	var exists, repl, connect bool
+	err := p.c.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1),
+COALESCE((SELECT rolreplication FROM pg_roles WHERE rolname = $1), false),
+COALESCE((SELECT has_database_privilege($1, current_database(), 'CONNECT') WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)), false)`, captureUser).Scan(&exists, &repl, &connect)
+	if err != nil || !exists {
+		return st, err
+	}
+	st.capHosts = []string{""}
+	st.replication = repl
+	if !repl || !connect {
+		return st, nil
+	}
+	for _, sc := range schemas {
+		var usage bool
+		if err := p.c.QueryRow(ctx, "SELECT COALESCE((SELECT has_schema_privilege($1, nspname, 'USAGE') FROM pg_namespace WHERE nspname = $2), false)", captureUser, sc).Scan(&usage); err != nil || !usage {
+			return st, err
+		}
+	}
+	st.grantsOK = true
+	return st, nil
 }
 
 func (p *pgLoginDB) run(ctx context.Context, stmts []string) (int, error) {
@@ -507,12 +895,11 @@ func (p *pgLoginDB) run(ctx context.Context, stmts []string) (int, error) {
 	for i, st := range stmts {
 		if _, err := tx.Exec(ctx, st); err != nil {
 			_ = tx.Rollback(context.Background())
-			// Nothing stays: the transaction is rolled back.
 			return i, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return len(stmts), err
+		return len(stmts), fmt.Errorf("%w: %w", errCommit, err)
 	}
 	return len(stmts), nil
 }
