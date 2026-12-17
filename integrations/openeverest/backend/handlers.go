@@ -57,6 +57,13 @@ type server struct {
 	// probe functions, replaced in tests.
 	probeMySQL    func(ctx context.Context, conn *connection, encrypt bool) (map[string]string, error)
 	probePostgres func(ctx context.Context, conn *connection, publication string, encrypt bool) (pgProbe, error)
+
+	// The "Create DBTrail's user" button; logins is nil when it is off.
+	logins        secretStore
+	loginsSecret  string
+	release       string
+	mysqlUserHost string
+	openLoginDB   func(ctx context.Context, family string, conn *connection, encrypt bool, mysqlHost string) (loginDB, error)
 }
 
 type captureView struct {

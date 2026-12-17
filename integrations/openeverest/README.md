@@ -10,7 +10,9 @@ it shows:
   that capture;
 - the command that reaches DBTrail's port for it, from a pod of the cluster.
 
-It only reads. It changes nothing in the database and nothing in DBTrail.
+It reads, and changes nothing in DBTrail. It never changes a database's
+settings. With `dbtrail.logins.enabled`, one button writes to the database: it
+creates DBTrail's user there (see [DBTrail's user](#dbtrails-user)).
 
 **Status:** a prototype for OpenEverest **2.0.0-alpha.1**, whose plugin API can
 still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/3465).
@@ -87,6 +89,38 @@ server presents (signed by the CA of `<name>-ssl-internal`), and the tab says
 so. With `databaseTLS: encrypt` the checks use TLS without verifying the
 server.
 
+## DBTrail's user
+
+With `dbtrail.logins.enabled` in this chart and `openeverest.logins.enabled` in
+DBTrail's chart, the tab has a **Create DBTrail's user** button.
+
+- It shows the exact SQL first, with `<generated>` where the passwords go, and
+  runs it only after a second click. That SQL creates the login DBTrail
+  captures with (`dbtrail`) and its grants, the same as DBTrail's chart
+  README asks for; on MySQL also `dbtrail_fwd`, the login DBTrail's port
+  forwards reads with. It changes no setting: no `wal_level`, binary log
+  setting, publication or `ALTER SYSTEM`.
+- It runs as the login OpenEverest publishes for the database, read with the
+  user's own token (`read-connection`). If that login may not create users,
+  the tab says which statement failed; the plugin tries no other account.
+- The passwords are made by the plugin and written to the Secret
+  `<release>-openeverest-logins` in DBTrail's namespace, one key per database
+  (`<namespace>.<instance>`), as an option file for
+  `dbtrail server add --defaults-file`. They never reach the browser or the
+  log. On PostgreSQL the server gets a SCRAM-SHA-256 verifier, not the
+  password.
+- DBTrail's chart makes that Secret empty; the plugin may only get and patch
+  it (a Role in DBTrail's namespace, `resourceNames` that one Secret). It
+  creates no Secret and reads no other.
+- If DBTrail's user already exists, nothing changes. A second button, with
+  its own confirmation, sets new passwords.
+- The tab then shows the command that reads the Secret into
+  `dbtrail server add` in DBTrail's pod. On PostgreSQL, check the host in the
+  Secret first: capture needs the primary, and the host OpenEverest publishes
+  may be a pooler.
+- MySQL accounts are created for the host `dbtrail.logins.mysqlUserHost`
+  (`%` by default); set it to the cluster's pod network to narrow it.
+
 ## Matching a database to a DBTrail server
 
 - A saved server matches when it captures from the same Service and port. A
@@ -110,8 +144,8 @@ server.
 - The admin login gives the plugin full power over DBTrail, for every user who
   can open the tab. A token scoped to these reads is needed before this is more
   than a prototype.
-- It does not register a database in DBTrail, create DBTrail's users, or change
-  a database's settings. Those are open questions in #3465.
+- It does not register a database in DBTrail or change a database's settings,
+  and never will change the settings (#3465).
 - The chart adds no NetworkPolicy and no `imagePullSecrets`, and the plugin
   reaches DBTrail's web interface over plain http inside the cluster, as the
   DBTrail charts expose it.

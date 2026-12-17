@@ -125,3 +125,66 @@ export const stateWords = (state: string): { text: string; good: boolean } => {
       return { text: state || 'Unknown', good: false };
   }
 };
+
+// The "Create DBTrail's user" button: the plan the backend shows before the
+// click (SQL with masked passwords) and the answer after it.
+export interface LoginPlan {
+  key: string;
+  secret: string;
+  exists: boolean;
+  in_secret: boolean;
+  rotate: boolean;
+  sql: string;
+  digest: string;
+  command: string;
+  note?: string;
+  done?: string;
+}
+
+const instanceQuery = (k8sCluster: string, namespace: string, instance: string) =>
+  new URLSearchParams({ k8sCluster, namespace, instance });
+
+const failure = async (response: Response) => {
+  const body = await response.json().catch(() => null);
+  return new Error(body && typeof body.error === 'string' ? body.error : `HTTP ${response.status}`);
+};
+
+// splitSchemas reads the schemas field: names separated by commas or spaces.
+export const splitSchemas = (text: string): string[] =>
+  text
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s !== '');
+
+export const getLoginPlan = async (
+  pluginFetch: PluginFetch,
+  k8sCluster: string,
+  namespace: string,
+  instance: string,
+  schemas: string[],
+  rotate: boolean
+): Promise<LoginPlan> => {
+  const params = instanceQuery(k8sCluster, namespace, instance);
+  params.set('schemas', schemas.join(','));
+  if (rotate) params.set('rotate', '1');
+  const response = await pluginFetch(`/api/logins?${params}`);
+  if (!response.ok) throw await failure(response);
+  return response.json();
+};
+
+export const runLoginPlan = async (
+  pluginFetch: PluginFetch,
+  k8sCluster: string,
+  namespace: string,
+  instance: string,
+  schemas: string[],
+  plan: LoginPlan
+): Promise<LoginPlan> => {
+  const response = await pluginFetch(`/api/logins?${instanceQuery(k8sCluster, namespace, instance)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ schemas, rotate: plan.rotate, confirm: plan.digest }),
+  });
+  if (!response.ok) throw await failure(response);
+  return response.json();
+};

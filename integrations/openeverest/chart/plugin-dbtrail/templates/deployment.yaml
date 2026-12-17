@@ -14,7 +14,13 @@ spec:
     metadata:
       labels: {{- include "plugin-dbtrail.labels" . | nindent 8 }}
     spec:
+      {{- if .Values.dbtrail.logins.enabled }}
+      # Only for the get and patch of DBTrail's logins Secret (logins-rbac.yaml).
+      serviceAccountName: {{ include "plugin-dbtrail.fullname" . }}
+      automountServiceAccountToken: true
+      {{- else }}
       automountServiceAccountToken: false
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -40,6 +46,9 @@ spec:
             - {name: DBTRAIL_K8S_CLUSTER, value: {{ .Values.dbtrail.k8sCluster | quote }}}
             - {name: DBTRAIL_PORT_HOST, value: {{ .Values.dbtrail.portHost | quote }}}
             - {name: DBTRAIL_USER, value: {{ .Values.dbtrail.user | quote }}}
+            - {name: DBTRAIL_RELEASE, value: {{ .Values.dbtrail.release | quote }}}
+            - {name: DBTRAIL_LOGINS, value: {{ .Values.dbtrail.logins.enabled | quote }}}
+            - {name: DBTRAIL_MYSQL_USER_HOST, value: {{ .Values.dbtrail.logins.mysqlUserHost | quote }}}
             - name: DBTRAIL_PASSWORD
               valueFrom:
                 secretKeyRef:

@@ -61,6 +61,8 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /main.js", handleBundle)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/logins", s.handleLoginPlan)
+	mux.HandleFunc("POST /api/logins", s.handleLoginCreate)
 	return mux
 }
 
@@ -87,6 +89,7 @@ func config() (*server, error) {
 		portHost:      strings.TrimSpace(os.Getenv("DBTRAIL_PORT_HOST")),
 		publication:   strings.TrimSpace(os.Getenv("DBTRAIL_PUBLICATION")),
 		k8sCluster:    strings.TrimSpace(os.Getenv("DBTRAIL_K8S_CLUSTER")),
+		release:       strings.TrimSpace(os.Getenv("DBTRAIL_RELEASE")),
 		probeMySQL:    probeMySQL,
 		probePostgres: probePostgres,
 	}
@@ -137,8 +140,50 @@ func config() (*server, error) {
 			user = "admin"
 		}
 		s.dbtrail = newDBTrailClient(base, user, password)
+		if s.release == "" {
+			// DBTrail's charts name its web interface's Service after the release.
+			s.release = strings.SplitN(strings.ToLower(u.Hostname()), ".", 2)[0]
+		}
+	}
+	if err := configLogins(s, newK8sSecretsStore); err != nil {
+		return nil, err
 	}
 	return s, nil
+}
+
+// newK8sSecretsStore is the Secret store of a running pod (a var for tests).
+var newK8sSecretsStore = func(namespace, name string) (secretStore, error) { return newK8sSecrets(namespace, name) }
+
+// configLogins sets up the "Create DBTrail's user" button when the chart
+// turns it on (DBTRAIL_LOGINS=true).
+func configLogins(s *server, store func(namespace, name string) (secretStore, error)) error {
+	s.openLoginDB = openLoginDB
+	s.mysqlUserHost = strings.TrimSpace(os.Getenv("DBTRAIL_MYSQL_USER_HOST"))
+	if s.mysqlUserHost == "" {
+		s.mysqlUserHost = "%"
+	}
+	if !mysqlHostPattern.MatchString(s.mysqlUserHost) {
+		return fmt.Errorf("DBTRAIL_MYSQL_USER_HOST %q is not a plain host pattern", s.mysqlUserHost)
+	}
+	if os.Getenv("DBTRAIL_LOGINS") != "true" {
+		return nil
+	}
+	if s.dbtrail == nil || s.namespace == "" || s.release == "" {
+		return errors.New("DBTRAIL_LOGINS needs DBTRAIL_URL and DBTrail's namespace and release (dbtrail.namespace, dbtrail.release)")
+	}
+	if !dnsLabel.MatchString(s.release) {
+		return fmt.Errorf("DBTrail's release %q is not a Kubernetes name", s.release)
+	}
+	s.loginsSecret = strings.TrimSpace(os.Getenv("DBTRAIL_LOGINS_SECRET"))
+	if s.loginsSecret == "" {
+		s.loginsSecret = s.release + "-openeverest-logins"
+	}
+	st, err := store(s.namespace, s.loginsSecret)
+	if err != nil {
+		return err
+	}
+	s.logins = st
+	return nil
 }
 
 func main() {
