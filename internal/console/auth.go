@@ -236,6 +236,10 @@ const (
 	authKindNone authKind = iota
 	authKindToken
 	authKindSession
+	// authKindMonitoring is the read-only monitoring token
+	// (monitoring_token.go). Its own kind, never authKindToken: the
+	// first-password branch trusts authKindToken as the operator.
+	authKindMonitoring
 )
 
 type authKindCtxKey struct{}
@@ -330,6 +334,22 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 		if !viaCookie && s.localAccessPath != "" && s.localToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.localToken)) == 1 {
 			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindToken)
 			admit(context.WithValue(ctx, localCLICtxKey{}, true))
+			return
+		}
+		// The read-only monitoring token: a Bearer only, like the LocalAccess
+		// token, and with a fixed policy so authzMiddleware enforces it. New
+		// refuses a value equal to either token above, so the order of these
+		// checks never decides what a request may do.
+		if !viaCookie && s.monitoring.matches(got) {
+			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindMonitoring)
+			ctx = context.WithValue(ctx, policyCtxKey{}, s.monitoring.policy)
+			if !monitoringMethodAllowed(r.Method) {
+				denied := r.WithContext(ctx)
+				recordConsoleDeny(denied, "authz.denied", "", map[string]string{"reason": "monitoring_token_read_only"})
+				writeJSONError(w, http.StatusForbidden, monitoringReadOnlyMessage)
+				return
+			}
+			admit(ctx)
 			return
 		}
 		if identity, policy, ok := s.sessions.Lookup(got); ok {

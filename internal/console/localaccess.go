@@ -54,6 +54,10 @@ func localAccessURL(listen string, tls bool) string {
 	return scheme + "://" + displayHost(listen)
 }
 
+// makeLocalToken is how New makes the token of one run: newLocalToken, or a
+// fixed value in a test that needs to know it in advance.
+var makeLocalToken = newLocalToken
+
 // newLocalToken makes the token of one run.
 func newLocalToken() (string, error) {
 	raw := make([]byte, 32)

@@ -200,7 +200,7 @@ type capabilitiesResponse struct {
 // "how did I log in" goes stale across reloads.
 type authCapsInfo struct {
 	PasswordSet bool   `json:"password_set"`
-	AuthKind    string `json:"auth_kind"` // "token" | "session"
+	AuthKind    string `json:"auth_kind"` // "token" | "session" | "monitoring"
 }
 
 // extensionViewDTO is the wire view of one console surface contributed by an
@@ -228,8 +228,11 @@ type extensionViewDTO struct {
 // queries (events/status), which resolveOr 502s properly.
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	kind := "token"
-	if authKindFrom(r.Context()) == authKindSession {
+	switch authKindFrom(r.Context()) {
+	case authKindSession:
 		kind = "session"
+	case authKindMonitoring:
+		kind = "monitoring"
 	}
 	resp := capabilitiesResponse{
 		Monitor:         s.monitorCtrl != nil,

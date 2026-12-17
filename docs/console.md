@@ -2345,6 +2345,8 @@ server's statements instead of serving without it.
 - `BINTRAIL_INDEX_DSN` — same as `--index-dsn` (shared with other commands).
 - `BINTRAIL_CONSOLE_LISTEN` — same as `--listen`.
 - `BINTRAIL_CONSOLE_TOKEN` — same as `--token`.
+- `BINTRAIL_CONSOLE_MONITORING_TOKEN` (or `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE`,
+  a file holding it): the read-only [monitoring token](#monitoring-token). No flag.
 - `BINTRAIL_CONSOLE_BASELINE_DIR` — same as `--baseline-dir`.
 - `BINTRAIL_CONSOLE_BASELINE_S3` — same as `--baseline-s3`.
 - `BINTRAIL_CONSOLE_SERVERS` — same as `--servers-file`.
@@ -2692,6 +2694,47 @@ A running server accepts it on the next login; no restart needed.
 - Off-loopback password logins over plain HTTP are warned about at startup:
   use `--tls-cert`/`--tls-key` or terminate TLS at a reverse proxy (with
   `--allowed-hosts`).
+
+### Monitoring token
+
+A program that only watches capture (a dashboard, an alerting script, a
+Kubernetes operator plugin) does not need the access token, which can do
+everything. Give it a monitoring token instead: it reads the server list and
+each server's capture state, and nothing else.
+
+```console
+$ export BINTRAIL_CONSOLE_MONITORING_TOKEN="$(openssl rand -hex 32)"
+$ bintrail-console watch ...   # or serve
+
+# from the monitoring program
+$ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
+    http://127.0.0.1:8090/api/servers
+$ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
+    http://127.0.0.1:8090/api/servers/<id>/monitor
+```
+
+- Set it with `BINTRAIL_CONSOLE_MONITORING_TOKEN`, or with
+  `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE` naming a file that holds it (a
+  Kubernetes Secret mounted as a file). There is no flag, so the value never
+  shows in the process list. Spaces and a trailing newline around the value
+  are ignored; a file of more than one line is not a token.
+- It holds two permissions, `servers:read` and `status:read`, and only for
+  `GET` requests under `/api/`. Any other method gets `403`, and so does a
+  route outside those permissions (events, row data, SQL, settings, the
+  managed MCP token). `GET /api/capabilities` reports `auth_kind:
+  "monitoring"` and those two permissions.
+- It is accepted only as an `Authorization: Bearer` header. A cookie carrying
+  it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it.
+- It is not a way to administer the web interface: it does not count as a
+  credential for a non-loopback bind and does not close first-run setup.
+- The web interface refuses to start when the monitoring token equals the
+  access token (`--token` / `BINTRAIL_CONSOLE_TOKEN`), because that value
+  would get full access. A value that cannot be used (a file that cannot be
+  read, an empty file, both variables set) is a warning at startup and the
+  monitoring token stays off; the rest of DBTrail, capture included, starts
+  as usual.
+- Only its SHA-256 is kept in memory. Audit records name its requests
+  `monitoring-token`.
 
 ### External login providers
 
