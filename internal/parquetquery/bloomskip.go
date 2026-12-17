@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,8 +28,9 @@ import (
 // The default S3 read downloads each archive file whole before DuckDB opens
 // it, so DuckDB's own use of the pk_values bloom filter (#3657) saves nothing
 // there: the bytes are already transferred. For a read by key, this file asks
-// the filters first, with ranged GETs (the footer, then one filter per row
-// group), and a file whose every row group rules out every requested key is
+// the filters first, with ranged GETs (the footer, then per row group the
+// filter header and, per key, the one 32-byte block of the filter the check
+// reads), and a file whose every row group rules out every requested key is
 // not downloaded. Such a file would return no row for the key, since the
 // `pk_values = ?` (or `IN`) predicate is ANDed with every other filter.
 //
@@ -58,7 +60,7 @@ const (
 	bloomMaxFooter       = 16 << 20
 	bloomMaxFilterRegion = 64 << 20
 	// maxConcurrentBloomProbes bounds the files probed at once; each probe
-	// runs up to maxConcurrentFilterGets filter GETs at once.
+	// reads up to maxConcurrentFilterGets row groups' filters at once.
 	maxConcurrentBloomProbes = 16
 	maxConcurrentFilterGets  = 8
 )
@@ -251,6 +253,14 @@ func probeBloomSkip(ctx context.Context, g s3ObjectGetter, s3URL string, keys []
 	for i, k := range keys {
 		hashes[i] = bloom.XXH64{}.Sum64([]byte(k))
 	}
+	// read serves a range from the footer GET when it already holds it (a
+	// small file), and with a ranged GET otherwise.
+	read := func(ctx context.Context, off, n int64) ([]byte, error) {
+		if off >= tailStart && off+n <= total {
+			return tail[off-tailStart : off-tailStart+n], nil
+		}
+		return getRange(ctx, g, bucket, key, off, n, etag)
+	}
 	errMaybe := errors.New("a row group may hold a key")
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(maxConcurrentFilterGets)
@@ -263,11 +273,7 @@ func probeBloomSkip(ctx context.Context, g s3ObjectGetter, s3URL string, keys []
 					err = fmt.Errorf("row group %d: bloom probe panicked: %v", i, p)
 				}
 			}()
-			buf, err := getRange(egCtx, g, bucket, key, r.off, r.n, etag)
-			if err != nil {
-				return err
-			}
-			excluded, err := filterExcludesAll(buf, hashes)
+			excluded, err := probeRowGroup(egCtx, read, r.off, r.n, hashes)
 			if err != nil {
 				return fmt.Errorf("row group %d: %w", i, err)
 			}
@@ -287,12 +293,43 @@ func probeBloomSkip(ctx context.Context, g s3ObjectGetter, s3URL string, keys []
 	}
 }
 
-// filterExcludesAll decodes one bloom filter region (the thrift header and
-// the bitset after it) and reports whether the filter rules out every hash.
-// The hash is XXH64 of the value's plain bytes, which is what parquet-go's
-// writer inserts for a BYTE_ARRAY column and what the Parquet spec defines.
-func filterExcludesAll(region []byte, hashes []uint64) (bool, error) {
-	br := bytes.NewReader(region)
+// bloomHeaderRead is how much of a filter region is read for its header: a
+// split-block header is about 15 bytes.
+const bloomHeaderRead = 64
+
+// probeRowGroup reports whether one row group's filter, whose header starts
+// at off in a region of regionLen bytes, rules out every hash. It reads the
+// header and, for each hash, only the 32-byte block parquet-go's check reads.
+//
+// parquet-go writes the filter right before the row group's pages, so the
+// region is usually exactly the header plus the bitset: the layout is guessed
+// from regionLen and the blocks are read at the same time as the header. The
+// header decides; when it does not match the guess, the blocks are read again
+// at the offsets it gives.
+func probeRowGroup(ctx context.Context, read func(context.Context, int64, int64) ([]byte, error), off, regionLen int64, hashes []uint64) (bool, error) {
+	guessHdr, guessN, guessed := guessBloomLayout(regionLen)
+	var hdrBuf []byte
+	spec := make([][]byte, len(hashes))
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() (err error) {
+		hdrBuf, err = read(egCtx, off, min(regionLen, bloomHeaderRead))
+		return err
+	})
+	if guessed {
+		for i, x := range hashes {
+			eg.Go(func() error {
+				// A failed guess is not an error: the block is read again
+				// below if the header disagrees with it.
+				spec[i], _ = read(egCtx, off+guessHdr+splitBlockOffset(guessN, x), bloom.BlockSize)
+				return nil
+			})
+		}
+	}
+	if err := eg.Wait(); err != nil {
+		return false, err
+	}
+
+	br := bytes.NewReader(hdrBuf)
 	var h format.BloomFilterHeader
 	if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(br)).Decode(&h); err != nil {
 		return false, fmt.Errorf("decode bloom filter header: %w", err)
@@ -300,14 +337,22 @@ func filterExcludesAll(region []byte, hashes []uint64) (bool, error) {
 	if h.Algorithm.Block == nil || h.Hash.XxHash == nil || h.Compression.Uncompressed == nil {
 		return false, errors.New("bloom filter is not an uncompressed split-block xxHash filter")
 	}
-	hdr := int64(len(region) - br.Len())
+	hdr := int64(len(hdrBuf) - br.Len())
 	n := int64(h.NumBytes)
-	if n <= 0 || n%bloom.BlockSize != 0 || hdr+n > int64(len(region)) {
-		return false, fmt.Errorf("bloom filter of %d bytes does not fit its %d-byte region", n, len(region)-int(hdr))
+	if n <= 0 || n%bloom.BlockSize != 0 || hdr+n > regionLen {
+		return false, fmt.Errorf("bloom filter of %d bytes does not fit its %d-byte region", n, regionLen-hdr)
 	}
-	bits := bytes.NewReader(region[hdr : hdr+n])
-	for _, x := range hashes {
-		maybe, err := bloom.CheckSplitBlock(bits, n, x)
+	useSpec := guessed && hdr == guessHdr && n == guessN
+	for i, x := range hashes {
+		bo := splitBlockOffset(n, x)
+		block := spec[i]
+		if !useSpec || len(block) != bloom.BlockSize {
+			var err error
+			if block, err = read(ctx, off+hdr+bo, bloom.BlockSize); err != nil {
+				return false, err
+			}
+		}
+		maybe, err := bloom.CheckSplitBlock(blockAt{off: bo, b: block}, n, x)
 		if err != nil {
 			return false, err
 		}
@@ -316,6 +361,58 @@ func filterExcludesAll(region []byte, hashes []uint64) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// guessBloomLayout returns the header length and bitset size of a split-block
+// filter that fills regionLen bytes exactly, if one does.
+func guessBloomLayout(regionLen int64) (hdr, n int64, ok bool) {
+	for l := int64(1); l <= bloomHeaderRead && l < regionLen; l++ {
+		n := regionLen - l
+		if n%bloom.BlockSize != 0 || n > math.MaxInt32 {
+			continue
+		}
+		b, err := thrift.Marshal(&thrift.CompactProtocol{}, &format.BloomFilterHeader{
+			NumBytes:    int32(n),
+			Algorithm:   format.BloomFilterAlgorithm{Block: &format.SplitBlockAlgorithm{}},
+			Hash:        format.BloomFilterHash{XxHash: &format.XxHash{}},
+			Compression: format.BloomFilterCompression{Uncompressed: &format.BloomFilterUncompressed{}},
+		})
+		if err == nil && int64(len(b)) == l {
+			return l, n, true
+		}
+	}
+	return 0, 0, false
+}
+
+// splitBlockOffset is the offset, inside a bitset of n bytes, of the block
+// bloom.CheckSplitBlock reads for hash x. It asks CheckSplitBlock itself, so
+// the block selection is parquet-go's, not a copy of it.
+func splitBlockOffset(n int64, x uint64) int64 {
+	var r offsetRecorder
+	bloom.CheckSplitBlock(&r, n, x)
+	return r.off
+}
+
+// offsetRecorder is an io.ReaderAt that records where it was read.
+type offsetRecorder struct{ off int64 }
+
+func (r *offsetRecorder) ReadAt(p []byte, off int64) (int, error) {
+	r.off = off
+	clear(p)
+	return len(p), nil
+}
+
+// blockAt is an io.ReaderAt holding one block of a bitset at off.
+type blockAt struct {
+	off int64
+	b   []byte
+}
+
+func (r blockAt) ReadAt(p []byte, off int64) (int, error) {
+	if off != r.off || len(p) != len(r.b) {
+		return 0, fmt.Errorf("bloom block read at %d+%d, holding %d+%d", off, len(p), r.off, len(r.b))
+	}
+	return copy(p, r.b), nil
 }
 
 // getSuffix reads the last n bytes of an object (all of it when shorter) and

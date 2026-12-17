@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/bloom"
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 
@@ -42,6 +43,9 @@ type fakeS3 struct {
 	etags   map[string]string
 	full    map[string]int // whole-object GETs per "bucket/key"
 	ranged  int
+	// rangedBytes records the length of every ranged GET after the first
+	// (the footer) of each object, i.e. the filter reads.
+	rangedBytes []int64
 	// rangedErr, when set, answers every ranged GET with an error.
 	rangedErr error
 	// ignoreRange answers a ranged GET with the whole object and no
@@ -128,6 +132,9 @@ func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func
 		first, _ = strconv.ParseInt(a, 10, 64)
 		last, _ = strconv.ParseInt(b, 10, 64)
 		last = min(last, total-1)
+	}
+	if !strings.HasPrefix(rng, "-") {
+		f.rangedBytes = append(f.rangedBytes, last-first+1)
 	}
 	return &s3.GetObjectOutput{
 		Body:         io.NopCloser(bytes.NewReader(obj[first : last+1])),
@@ -669,5 +676,175 @@ func TestProbeBloomSkip_panicIsAnError(t *testing.T) {
 				t.Errorf("skip = %v, err = %v; want a download and a panic error", skip, err)
 			}
 		})
+	}
+}
+
+// filterExcludesAll is the full-filter check the probe must agree with: it
+// decodes a whole filter region (header and bitset) and asks parquet-go's
+// CheckSplitBlock over the whole bitset whether it rules out every hash.
+func filterExcludesAll(region []byte, hashes []uint64) (bool, error) {
+	br := bytes.NewReader(region)
+	var h format.BloomFilterHeader
+	if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(br)).Decode(&h); err != nil {
+		return false, err
+	}
+	hdr := int64(len(region) - br.Len())
+	n := int64(h.NumBytes)
+	if hdr+n > int64(len(region)) {
+		return false, fmt.Errorf("filter of %d bytes past its %d-byte region", n, len(region))
+	}
+	bits := bytes.NewReader(region[hdr : hdr+n])
+	for _, x := range hashes {
+		if maybe, err := bloom.CheckSplitBlock(bits, n, x); err != nil || maybe {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// filterRegions returns each row group's pk_values filter region of the
+// parquet file b: from the filter offset to the next page offset.
+func filterRegions(t *testing.T, b []byte) [][2]int64 {
+	t.Helper()
+	n := int64(binary.LittleEndian.Uint32(b[len(b)-8:]))
+	var md format.FileMetaData
+	if err := thrift.Unmarshal(&thrift.CompactProtocol{}, b[int64(len(b))-8-n:len(b)-8], &md); err != nil {
+		t.Fatal(err)
+	}
+	var out [][2]int64
+	for _, rg := range md.RowGroups {
+		var off, end int64
+		for _, c := range rg.Columns {
+			if c.MetaData.BloomFilterOffset > 0 {
+				off = c.MetaData.BloomFilterOffset
+			}
+		}
+		end = int64(len(b))
+		for _, c := range rg.Columns {
+			for _, o := range []int64{c.MetaData.DictionaryPageOffset, c.MetaData.DataPageOffset} {
+				if o > off && o < end {
+					end = o
+				}
+			}
+		}
+		out = append(out, [2]int64{off, end - off})
+	}
+	return out
+}
+
+// The 32-byte probe and the full-filter check give the same verdict, row
+// group by row group, for the escaped, Unicode, case and near-miss keys; and
+// they still agree when the region is not exactly header plus bitset (the
+// layout guess misses and the blocks are read again at the header's offsets).
+func TestProbeRowGroup_agreesWithTheFullFilter(t *testing.T) {
+	dir := t.TempDir()
+	keys := append(slices.Clone(bloomTestKeys), "")
+	var many []string
+	for i := range 2000 {
+		many = append(many, strconv.Itoa(i))
+	}
+	probes := append(slices.Clone(keys), "43", "ab", "AB", " x", "1|a|b", `1|a\\|b`, "line1", "ñandu|2", "Ñandú|2", "42 ", "7\x00", "1999", "2000", "-1")
+	for _, tc := range []struct {
+		name string
+		keys []string
+		rg   int
+	}{
+		{"fixture keys, groups of 7", slices.Repeat(keys, 3), 7},
+		{"2000 keys, groups of 500", many, 500},
+		{"2000 keys, one group", many, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := writeKeyHour(t, dir, "10", 1, tc.keys, keyHourOpts{bloom: true, rowGroupSize: tc.rg})
+			b, err := os.ReadFile(filepath.Join(dir, rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func(_ context.Context, off, n int64) ([]byte, error) {
+				if off < 0 || off+n > int64(len(b)) {
+					return nil, fmt.Errorf("read %d+%d past %d", off, n, len(b))
+				}
+				return b[off : off+n], nil
+			}
+			agreeExcluded, agreeMaybe := 0, 0
+			for _, r := range filterRegions(t, b) {
+				for _, k := range append(probes, tc.keys[:3]...) {
+					hashes := []uint64{bloom.XXH64{}.Sum64([]byte(k))}
+					want, err := filterExcludesAll(b[r[0]:r[0]+r[1]], hashes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Exact region, a region 32 bytes too long (the guess
+					// reads blocks one block off), and one 5 bytes too long
+					// (no guess at all).
+					for _, extra := range []int64{0, 32, 5} {
+						got, err := probeRowGroup(context.Background(), read, r[0], r[1]+extra, hashes)
+						if err != nil {
+							t.Fatalf("key %q extra %d: %v", k, extra, err)
+						}
+						if got != want {
+							t.Errorf("key %q region %v extra %d: 32-byte probe excluded = %v, full filter = %v", k, r, extra, got, want)
+						}
+					}
+					if want {
+						agreeExcluded++
+					} else {
+						agreeMaybe++
+					}
+				}
+			}
+			if agreeExcluded == 0 || agreeMaybe == 0 {
+				t.Errorf("excluded %d, maybe %d: the comparison must see both answers", agreeExcluded, agreeMaybe)
+			}
+		})
+	}
+}
+
+// The probe reads 32-byte blocks and short headers, never a whole filter.
+func TestProbeBloomSkip_readsBlocksNotFilters(t *testing.T) {
+	dir := t.TempDir()
+	var many []string
+	for i := range 20000 {
+		many = append(many, strconv.Itoa(i))
+	}
+	rel := writeKeyHour(t, dir, "10", 1, many, keyHourOpts{bloom: true, rowGroupSize: 5000})
+	if st, err := os.Stat(filepath.Join(dir, rel)); err != nil || st.Size() <= 2*bloomFooterTail {
+		t.Fatalf("fixture must be well over the footer read (%d bytes): %v %v", bloomFooterTail, st, err)
+	}
+	f := newFakeS3()
+	urls := s3Fixture(t, f, dir, rel)
+	if skip, err := probeBloomSkip(context.Background(), f, urls[0], []string{"nope", "nada"}, false); err != nil || !skip {
+		t.Fatalf("skip = %v, err = %v; want a skip", skip, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// 4 row groups: one header read and two block reads each.
+	if len(f.rangedBytes) != 12 {
+		t.Errorf("%d filter reads %v, want 12", len(f.rangedBytes), f.rangedBytes)
+	}
+	for _, n := range f.rangedBytes {
+		if n > bloomHeaderRead {
+			t.Errorf("a filter read of %d bytes; the filter is %d bytes per group and must not be read whole", n, 5000*10/8)
+		}
+	}
+}
+
+func TestGuessBloomLayout(t *testing.T) {
+	for _, n := range []int64{32, 64, 1024, 153600, 1 << 20, 8 << 20} {
+		b, err := thrift.Marshal(&thrift.CompactProtocol{}, &format.BloomFilterHeader{
+			NumBytes:    int32(n),
+			Algorithm:   format.BloomFilterAlgorithm{Block: &format.SplitBlockAlgorithm{}},
+			Hash:        format.BloomFilterHash{XxHash: &format.XxHash{}},
+			Compression: format.BloomFilterCompression{Uncompressed: &format.BloomFilterUncompressed{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hdr, got, ok := guessBloomLayout(int64(len(b)) + n)
+		if !ok || hdr != int64(len(b)) || got != n {
+			t.Errorf("bitset %d: guess = %d, %d, %v; want %d, %d", n, hdr, got, ok, len(b), n)
+		}
+	}
+	if _, _, ok := guessBloomLayout(5); ok {
+		t.Error("a 5-byte region has no layout")
 	}
 }
