@@ -122,10 +122,9 @@ func dictColumns(t *testing.T, path string) []string {
 func TestTextDictionary_repeatingCharVarcharEnumSet(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.parquet")
 	writeDictTable(t, path, 1000, DefaultRowGroupSize, true)
-	// gone is all NULL: no value at all is within the rule (as PGWriter's).
-	// email has a value per row; price, at, doc, body and raw repeat but
-	// are not candidates.
-	if got, want := dictColumns(t, path), []string{"code", "gone", "kind", "status", "tags"}; !slices.Equal(got, want) {
+	// gone is all NULL: the sample saw no value of it. email has a value
+	// per row; price, at, doc, body and raw repeat but are not candidates.
+	if got, want := dictColumns(t, path), []string{"code", "kind", "status", "tags"}; !slices.Equal(got, want) {
 		t.Fatalf("dictionary columns %v, want %v", got, want)
 	}
 }
@@ -287,8 +286,8 @@ func TestTextDictionary_emptyAndOneRow(t *testing.T) {
 			}
 		}
 		if rows == 1 {
-			if got, want := dictColumns(t, path), []string{"gone"}; !slices.Equal(got, want) {
-				t.Errorf("one row: dictionary columns %v, want %v", got, want)
+			if got := dictColumns(t, path); len(got) != 0 {
+				t.Errorf("one row: dictionary columns %v, want none", got)
 			}
 			if got := queryRows(t, "", "SELECT status, email FROM read_parquet('"+path+"')"); !slices.Equal(got, []string{"email=user0@example.com status=paid"}) {
 				t.Errorf("one row read back as %v", got)
@@ -331,7 +330,7 @@ func TestTextDictionary_afterTheSample(t *testing.T) {
 	if got := rowGroupRows(t, path); !slices.Equal(got, slices.Repeat([]int64{100}, 10)) {
 		t.Fatalf("row groups %v, want ten of 100", got)
 	}
-	if got, want := dictColumns(t, path), []string{"code", "gone", "kind", "status", "tags"}; !slices.Equal(got, want) {
+	if got, want := dictColumns(t, path), []string{"code", "kind", "status", "tags"}; !slices.Equal(got, want) {
 		t.Fatalf("dictionary columns %v, want %v", got, want)
 	}
 	pf := openParquetFile(t, path)
@@ -433,6 +432,42 @@ func TestTextDictionary_repeatsOnlyInTheSample(t *testing.T) {
 	want := queryRows(t, "", "SELECT count(*) AS n, count(DISTINCT phase) AS d, max(phase) AS m FROM read_parquet('"+off+"')")
 	if !slices.Equal(got, want) || len(got) != 1 {
 		t.Fatalf("read back %v, want %v", got, want)
+	}
+}
+
+// A column NULL in every row the sample read gets no dictionary, whatever
+// comes after: a column added late, with values only in the rows the
+// sample did not read, would otherwise keep a dictionary for values that
+// may all differ.
+func TestTextDictionary_nullInTheSample(t *testing.T) {
+	ddl := "CREATE TABLE `a` (\n  `id` int NOT NULL,\n  `k` varchar(8) DEFAULT NULL,\n  `added` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n"
+	cols, err := ParseSchemaText(ddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "a.parquet")
+	w, err := NewWriter(path, cols, WriterConfig{Compression: "zstd", RowGroupSize: 1000, TextDictionary: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.maxRows = 500
+	for i := range 3000 {
+		added, null := "", true
+		if i >= 500 {
+			added, null = fmt.Sprintf("v-%d", i), false
+		}
+		if err := w.WriteRow([]string{strconv.Itoa(i), "k" + strconv.Itoa(i%3), added}, []bool{false, false, null}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := dictColumns(t, path); !slices.Equal(got, []string{"k"}) {
+		t.Fatalf("dictionary columns %v, want [k]", got)
+	}
+	if got := queryRows(t, "", "SELECT count(added) AS n, count(DISTINCT added) AS d FROM read_parquet('"+path+"')"); !slices.Equal(got, []string{"d=2500 n=2500"}) {
+		t.Fatalf("added read back as %v", got)
 	}
 }
 

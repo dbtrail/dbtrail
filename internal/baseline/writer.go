@@ -66,10 +66,11 @@ type WriterConfig struct {
 	// TextDictionary writes a MySQL table's CHAR, VARCHAR, ENUM and SET
 	// columns with a dictionary when their values repeat (#3656): the
 	// writer holds the table's first rows, up to mysqlDictionarySampleRows
-	// or mysqlDictionarySampleBytes, and gives a dictionary to each such
-	// column whose distinct values are at most half of its values that are
-	// not NULL (the rule PGWriter applies to a PostgreSQL table's text
-	// columns). The choice holds for the whole file. The logical type does
+	// or mysqlDictionarySampleBytes, whichever comes first, and gives a
+	// dictionary to each such column whose distinct values are at most half
+	// of its values that are not NULL (the rule PGWriter applies to a
+	// PostgreSQL table's text columns) and that has at least one value in
+	// the sample. The choice holds for the whole file. The logical type does
 	// not change: a reader sees the same optional string either way.
 	//
 	// Without a dictionary the Parquet library writes a string
@@ -200,9 +201,15 @@ func NewWriter(path string, cols []Column, cfg WriterConfig) (*Writer, error) {
 // open gives each candidate column the sample picked its dictionary node,
 // opens the file and writes what the sample held. Without a sample it only
 // opens the file.
+//
+// A column the sample holds no value of gets none, unlike in PGWriter: in a
+// MySQL dump, read in key order, that is typically a column added late,
+// NULL in the old rows the sample read and with any values at all only in
+// the new ones after it. A column NULL in the whole file has no values to
+// encode, so it loses nothing.
 func (w *Writer) open() error {
 	for i, c := range w.parquetCols {
-		if w.dict != nil && w.dict[i] && w.dictionary(i) {
+		if w.dict != nil && w.dict[i] && w.nonNull[i] > 0 && w.dictionary(i) {
 			w.group[c.Name] = dictionaryStringNode()
 		}
 	}

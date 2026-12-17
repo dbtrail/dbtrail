@@ -540,9 +540,10 @@ Shows row group count, row counts per group, compression codec, and sizes. This 
 In a MySQL table's snapshot file (written by `bintrail baseline`, a full
 backup, or a table that reconstruct rewrites), a CHAR, VARCHAR, ENUM or SET
 column whose values repeat is written with a dictionary (`RLE_DICTIONARY`).
-The writer reads the table's first 100,000 rows (fewer for wide rows, up to
-16 MB) and gives a column a dictionary when its distinct values are at most
-half of its non-NULL values. The choice holds for the whole file. Every
+The writer reads the table's first rows, up to 100,000 rows or 16 MB of
+them, whichever comes first, and gives a column a dictionary when its
+distinct values are at most half of its non-NULL values. A column that is
+NULL in every row read gets none. The choice holds for the whole file. Every
 other text column is written with `DELTA_LENGTH_BYTE_ARRAY`, as are the
 archive files, the files of a refresh (`.upserts`, `.posdel`) and older
 snapshot files.
