@@ -57,7 +57,16 @@ type WriterConfig struct {
 	Compression  string            // "zstd", "snappy", "gzip", "none"
 	RowGroupSize int               // rows per row group
 	Metadata     map[string]string // key-value pairs written to Parquet file metadata
+	// BloomFilters names the columns that get a split-block bloom filter in
+	// every row group, sized at BloomBitsPerValue bits per value (0 means
+	// DefaultBloomBitsPerValue). Empty: no bloom filter is written.
+	BloomFilters      []string
+	BloomBitsPerValue uint
 }
+
+// DefaultBloomBitsPerValue is the bloom filter size per value when a
+// WriterConfig asks for filters without a size.
+const DefaultBloomBitsPerValue = 10
 
 // Writer wraps a parquet.Writer for a single table's output file.
 type Writer struct {
@@ -115,6 +124,17 @@ func NewWriter(path string, cols []Column, cfg WriterConfig) (*Writer, error) {
 	}
 	if codec := resolveCodec(cfg.Compression); codec != nil {
 		opts = append(opts, parquet.Compression(codec))
+	}
+	if len(cfg.BloomFilters) > 0 {
+		bits := cfg.BloomBitsPerValue
+		if bits == 0 {
+			bits = DefaultBloomBitsPerValue
+		}
+		filters := make([]parquet.BloomFilterColumn, len(cfg.BloomFilters))
+		for i, name := range cfg.BloomFilters {
+			filters[i] = parquet.SplitBlockFilter(bits, name)
+		}
+		opts = append(opts, parquet.BloomFilters(filters...))
 	}
 
 	pw := parquet.NewWriter(f, opts...)
