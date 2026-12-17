@@ -136,6 +136,20 @@ func ArchivePartition(ctx context.Context, db *sql.DB, dbName, partition, output
 	return ArchivePartitionChecked(ctx, db, dbName, partition, outputPath, compression, nil)
 }
 
+// archiveWriterConfig is the Parquet writer an archive file of partition is
+// written with: row groups of baseline.DefaultRowGroupSize (#3655).
+func archiveWriterConfig(partition, compression string, now time.Time) baseline.WriterConfig {
+	return baseline.WriterConfig{
+		Compression:  compression,
+		RowGroupSize: baseline.DefaultRowGroupSize,
+		Metadata: map[string]string{
+			"bintrail.archive.partition": partition,
+			"bintrail.archive.timestamp": now.UTC().Format(time.RFC3339),
+			"bintrail.archive.version":   "1.0.0",
+		},
+	}
+}
+
 // ArchivePartitionChecked is ArchivePartition with a last question before the
 // rename: when beforeRename returns an error, the finished temp file is
 // removed instead of put in place, and that error is returned. Rotation asks
@@ -143,17 +157,7 @@ func ArchivePartition(ctx context.Context, db *sql.DB, dbName, partition, output
 // another rotation's archive.
 func ArchivePartitionChecked(ctx context.Context, db *sql.DB, dbName, partition, outputPath, compression string, beforeRename func(context.Context) error) (Stats, error) {
 	tmpPath := outputPath + ".tmp"
-	cfg := baseline.WriterConfig{
-		Compression:  compression,
-		RowGroupSize: 500_000,
-		Metadata: map[string]string{
-			"bintrail.archive.partition": partition,
-			"bintrail.archive.timestamp": time.Now().UTC().Format(time.RFC3339),
-			"bintrail.archive.version":   "1.0.0",
-		},
-	}
-
-	w, err := baseline.NewWriter(tmpPath, BinlogEventColumns, cfg)
+	w, err := baseline.NewWriter(tmpPath, BinlogEventColumns, archiveWriterConfig(partition, compression, time.Now()))
 	if err != nil {
 		return Stats{}, fmt.Errorf("create parquet writer: %w", err)
 	}

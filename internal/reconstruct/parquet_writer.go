@@ -28,10 +28,26 @@ import (
 // point of #1169 is that the emitted snapshot is indistinguishable from a
 // mydumper-sourced one, and a snapshot chain whose files alternate codecs run to
 // run is a needless source of "why is this one different".
+//
+// pgParquetWriterRowGroupSize is the row group of the files this package
+// writes for a PostgreSQL server (a table rewritten in Go before it is retyped,
+// a tail's upserts): 500,000, what they were written with before #3655 lowered
+// the MySQL one to baseline.DefaultRowGroupSize. PostgreSQL's sizes are its
+// own to change.
 const (
-	ParquetWriterCompression  = "zstd"
-	ParquetWriterRowGroupSize = 500_000
+	ParquetWriterCompression    = "zstd"
+	ParquetWriterRowGroupSize   = baseline.DefaultRowGroupSize
+	pgParquetWriterRowGroupSize = 500_000
 )
+
+// parquetWriterRowGroupSize is the row group of a file this package writes
+// with baseline.NewWriter for a PostgreSQL server (pg) or a MySQL one.
+func parquetWriterRowGroupSize(pg bool) int {
+	if pg {
+		return pgParquetWriterRowGroupSize
+	}
+	return ParquetWriterRowGroupSize
+}
 
 // parquetTableWriter writes one table of a reconstructed baseline snapshot.
 //
@@ -61,10 +77,12 @@ type parquetTableWriter struct {
 // newParquetTableWriter creates the table's Parquet file under snapshotDir,
 // laid out exactly where baseline.Run puts it (<snapshot>/<db>/<table>.parquet)
 // so reconstruct.FindBaseline discovers it by the same glob.
-func newParquetTableWriter(path string, cols []baseline.Column, md map[string]string) (*parquetTableWriter, error) {
+// pg says the file is a PostgreSQL server's: its row groups are
+// pgParquetWriterRowGroupSize rows, a MySQL server's ParquetWriterRowGroupSize.
+func newParquetTableWriter(path string, cols []baseline.Column, md map[string]string, pg bool) (*parquetTableWriter, error) {
 	w, err := baseline.NewWriter(path, cols, baseline.WriterConfig{
 		Compression:  ParquetWriterCompression,
-		RowGroupSize: ParquetWriterRowGroupSize,
+		RowGroupSize: parquetWriterRowGroupSize(pg),
 		Metadata:     md,
 	})
 	if err != nil {
@@ -281,7 +299,7 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 	}
 
 	path := filepath.Join(in.SnapshotDir, in.Schema, in.Table+".parquet")
-	w, err := newParquetTableWriter(path, cols, md)
+	w, err := newParquetTableWriter(path, cols, md, in.PG)
 	if err != nil {
 		return err
 	}

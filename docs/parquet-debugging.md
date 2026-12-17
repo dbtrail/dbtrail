@@ -577,7 +577,7 @@ To see whether pushdown is happening, check the `EXPLAIN ANALYZE` output for `PA
 
 1. **Add time range filters**: Always include `event_timestamp` (or Hive partition key) bounds. Without them, DuckDB reads every Parquet file.
 
-2. **Check row group size**: Archives written with very small row groups (< 10,000 rows) produce excessive per-group overhead. The default `--row-group-size` in DBTrail is large enough to avoid this. Check with `parquet_metadata()`.
+2. **Check row group size**: Archives written with very small row groups (< 10,000 rows) produce excessive per-group overhead. DBTrail writes 122,880 rows per group, DuckDB's own default (files written before that have 500,000), which avoids this. Check with `parquet_metadata()`.
 
 3. **Reduce file count**: Scanning thousands of small files is slower than fewer large ones. If you have many hourly partitions archived, consider the Hive partition filters (`event_date`, `event_hour`) to narrow the scan.
 

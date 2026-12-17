@@ -489,7 +489,7 @@ func writeLegacyPair(t *testing.T, base string, chainStart time.Time, cut query.
 		t.Fatal(err)
 	}
 	cols, _ := baseline.ParseSchemaText(bmeta.CreateTableSQL)
-	uw, err := newParquetTableWriter(stem+baseline.TableDeltaUpsertsSuffix, cols, md)
+	uw, err := newParquetTableWriter(stem+baseline.TableDeltaUpsertsSuffix, cols, md, false)
 	if err != nil {
 		t.Fatal(err)
 	}
