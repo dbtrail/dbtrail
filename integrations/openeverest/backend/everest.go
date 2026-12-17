@@ -85,8 +85,8 @@ func (c *everestClient) instancePath(ref instanceRef) string {
 
 // get calls the Everest API as the user, so the user's own permissions
 // decide what the plugin may read. step names what is read, for the error.
-func (c *everestClient) get(ctx context.Context, token, apiURL, step string, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, everestRequestTimeout)
+func (c *everestClient) get(parent context.Context, token, apiURL, step string, out any) error {
+	ctx, cancel := context.WithTimeout(parent, everestRequestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
@@ -97,6 +97,10 @@ func (c *everestClient) get(ctx context.Context, token, apiURL, step string, out
 	if err != nil {
 		// The token travels in a header, never in the URL this error names.
 		log.Printf("everest API, %s: %v", step, err)
+		if parent.Err() != nil {
+			// The answer's own time ran out, not this call's.
+			return &statusError{status: http.StatusGatewayTimeout, message: errPluginTimeout.Error() + ", reading " + step + " from the OpenEverest API"}
+		}
 		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
 			return &statusError{status: http.StatusGatewayTimeout,
 				message: fmt.Sprintf("the OpenEverest API did not answer within %s while reading %s", everestRequestTimeout, step)}

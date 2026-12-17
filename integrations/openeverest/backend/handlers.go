@@ -13,6 +13,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const defaultK8sCluster = "main"
@@ -140,6 +143,10 @@ func parseInstanceRef(r *http.Request) (instanceRef, error) {
 // statusDeadline bounds one status answer, under the server's WriteTimeout.
 const statusDeadline = 20 * time.Second
 
+// errPluginTimeout is the plugin running out of the time it gives one answer,
+// as opposed to a slow database, Everest API or DBTrail.
+var errPluginTimeout = fmt.Errorf("the plugin ran out of the %s it gives one answer", statusDeadline)
+
 // GET /api/status?k8sCluster=&namespace=&instance=
 //
 // What the DBTrail tab shows for one instance: whether its settings let
@@ -210,21 +217,53 @@ func certFailure(err error) bool {
 // A shorter one could match ordinary words, so the whole message goes.
 const minRedactable = 8
 
-// redact keeps the database's password out of a driver's message.
-func redact(msg, password string) string {
+// redact keeps the database's password out of a driver's message. A
+// password too short to replace safely withholds the whole message, keeping
+// only fields that cannot carry it (safeDetail).
+func redact(err error, password string) string {
+	msg := err.Error()
 	if password == "" || !strings.Contains(msg, password) {
 		return msg
 	}
 	if len(password) < minRedactable {
-		return "the database refused the connection or the query (its message is left out: it may carry the password)"
+		out := "the driver's message is withheld because it could contain the password"
+		if d := safeDetail(err); d != "" {
+			out += " (" + d + ")"
+		}
+		return out
 	}
 	return strings.ReplaceAll(msg, password, "[password]")
+}
+
+// safeDetail is what can be said of err without its text: where it could
+// not connect, the server's error number or SQLSTATE, or a TLS alert.
+func safeDetail(err error) string {
+	var (
+		op    *net.OpError
+		myErr *mysql.MySQLError
+		pgErr *pgconn.PgError
+		alert tls.AlertError
+	)
+	switch {
+	case errors.As(err, &myErr):
+		return fmt.Sprintf("server error %d", myErr.Number)
+	case errors.As(err, &pgErr):
+		return "SQLSTATE " + pgErr.Code
+	case errors.As(err, &alert):
+		return "TLS alert: " + alert.Error()
+	case errors.As(err, &op):
+		if op.Addr != nil {
+			return "could not reach " + op.Addr.String()
+		}
+		return "could not reach the database"
+	}
+	return ""
 }
 
 // probeFailure is why the settings could not be read, for the tab. The
 // database's password never appears in it, whatever a driver put in err.
 func probeFailure(err error, verifying bool, password string) string {
-	msg := redact(err.Error(), password)
+	msg := redact(err, password)
 	switch {
 	case errors.Is(err, errBadCA), errors.Is(err, errNoCA):
 		return msg
@@ -233,6 +272,15 @@ func probeFailure(err error, verifying bool, password string) string {
 	case verifying && certFailure(err):
 		return "the CA certificate this database publishes does not verify the certificate its server presents (" +
 			msg + "). Set databaseTLS: encrypt in the plugin's values to read its settings over TLS without verifying the server."
+	case !verifying && strings.Contains(err.Error(), "server requested md5 authentication"),
+		!verifying && strings.Contains(err.Error(), "server requested password authentication"):
+		// pgx's require_auth refusal: encrypt does not send a password, or
+		// its replayable md5 hash, to a server it has not verified.
+		return "the database asks for password or md5 authentication, which databaseTLS: encrypt does not send to an unverified server. " +
+			"Publish a CA for it and use databaseTLS: verify, or move the role to SCRAM (password_encryption = scram-sha-256, then set its password again)."
+	case !verifying && strings.Contains(err.Error(), "channel binding required"):
+		return "the database (or a pooler in front of it, such as pgBouncer) does not offer SCRAM with channel binding, which databaseTLS: encrypt requires. " +
+			"Publish a CA for it and use databaseTLS: verify."
 	}
 	return "its settings could not be read: " + msg
 }
@@ -271,6 +319,9 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 	}
 	if err != nil {
 		v.Reason = probeFailure(err, !encrypt, conn.Password)
+		if ctx.Err() != nil {
+			v.Reason = errPluginTimeout.Error() + " (reading the database's settings)"
+		}
 		log.Printf("settings of %s/%s/%s: %s", ref.k8sCluster, ref.namespace, ref.name, v.Reason)
 		return v
 	}
@@ -313,7 +364,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	found, unsure := matchServers(servers, matchTarget{
 		host: conn.Host, port: conn.Port, family: family,
-		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: conn.Database,
+		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: pgDatabase(conn),
 	})
 	if len(found) == 0 {
 		return v

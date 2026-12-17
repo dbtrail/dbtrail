@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -121,6 +122,11 @@ func config() (*server, error) {
 		}
 		if s.namespace == "" {
 			s.namespace = serviceNamespace(u.Hostname())
+		}
+		if s.namespace == "" && !strings.Contains(u.Hostname(), ".") && net.ParseIP(u.Hostname()) == nil {
+			// A bare Service name resolves in the plugin's own namespace
+			// (POD_NAMESPACE, from the downward API).
+			s.namespace = strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
 		}
 		password := os.Getenv("DBTRAIL_PASSWORD")
 		if password == "" {

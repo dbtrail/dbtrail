@@ -28,7 +28,9 @@ plugin:
 # deploy/helm/dbtrail-postgres in the DBTrail repository). Empty url: the tab
 # only checks the database's settings.
 dbtrail:
-  # Its web interface, by a Service name its chart accepts.
+  # Its web interface: the URL must name DBTrail's Service, as
+  # http://<release>.<namespace>.svc.cluster.local:8090 (a name its chart
+  # accepts, and where the plugin reads DBTrail's namespace from).
   url: ""
   # mysql or postgres: the family that installation records.
   family: ""
@@ -60,7 +62,9 @@ resources:
 # plain text): verify checks the server against the CA the database
 # publishes, and does not connect when it publishes none; encrypt requires
 # TLS without verifying the server. encrypt protects against someone who
-# only listens, not against someone in the middle: on MySQL such a server can
-# take the database's password (on PostgreSQL the password and its md5 hash
-# are refused, and SCRAM does not hand it over).
+# only listens, not against someone in the middle. On MySQL such a server can
+# take the database's password. On PostgreSQL the password and its md5 hash
+# are refused and SCRAM must use channel binding (channel_binding=require),
+# so a relayed login fails; that also fails through pgBouncer, or with a
+# server without SCRAM-SHA-256-PLUS: use verify there.
 databaseTLS: verify

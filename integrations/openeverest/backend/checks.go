@@ -334,8 +334,12 @@ func pgURL(conn *connection, database string, encrypt bool) string {
 	if encrypt {
 		// The server is not verified: whoever answers may be someone else,
 		// so neither the password nor its md5 hash (replayable) is sent.
+		// Channel binding ties SCRAM to this TLS session, so a server in the
+		// middle cannot relay the exchange and keep the session. It needs
+		// SCRAM-SHA-256-PLUS end to end: no pgBouncer in between.
 		q.Set("sslmode", "require")
 		q.Set("require_auth", "!password,!md5")
+		q.Set("channel_binding", "require")
 	} else {
 		q.Set("sslmode", "verify-full")
 		q.Set("require_auth", "!password")

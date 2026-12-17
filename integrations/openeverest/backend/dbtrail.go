@@ -112,7 +112,7 @@ func (c *dbtrailClient) session(ctx context.Context) (*http.Cookie, error) {
 	case <-call.done:
 		return call.cookie, call.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, fmt.Errorf("%w, waiting for the login to DBTrail's web interface", errPluginTimeout)
 	}
 }
 
@@ -168,6 +168,9 @@ func (c *dbtrailClient) get(ctx context.Context, path string, out any) error {
 		resp, err := c.http.Do(req)
 		if err != nil {
 			log.Printf("dbtrail GET %s: %v", path, err)
+			if ctx.Err() != nil {
+				return fmt.Errorf("%w, waiting for DBTrail's web interface", errPluginTimeout)
+			}
 			return fmt.Errorf("DBTrail's web interface does not answer at %s", c.base)
 		}
 		if resp.StatusCode == http.StatusUnauthorized {

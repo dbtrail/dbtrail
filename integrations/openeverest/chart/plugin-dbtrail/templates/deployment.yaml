@@ -29,6 +29,8 @@ spec:
             {{- with .Values.everestAPIURL }}
             - {name: EVEREST_API_URL, value: {{ . | quote }}}
             {{- end }}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             - {name: DBTRAIL_PUBLICATION, value: {{ .Values.dbtrail.publication | quote }}}
             - {name: DBTRAIL_DB_TLS, value: {{ .Values.databaseTLS | quote }}}
             {{- if .Values.dbtrail.url }}

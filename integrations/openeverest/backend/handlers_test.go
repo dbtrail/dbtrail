@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // fakeEverest answers the two Everest API calls for instance db in ns, in
@@ -572,18 +576,42 @@ func TestProbeFailureWords(t *testing.T) {
 }
 
 func TestRedact(t *testing.T) {
-	if got := redact("denied for secret-pw here", "secret-pw"); got != "denied for [password] here" {
+	if got := redact(errors.New("denied for secret-pw here"), "secret-pw"); got != "denied for [password] here" {
 		t.Errorf("long: %q", got)
 	}
-	short := redact("Access denied for user 'root' (using password: YES) a", "a")
-	if strings.Contains(short, "Access denied") {
-		t.Errorf("short password: the driver's message was kept: %q", short)
+	short := redact(errors.New("Access denied for user 'root' (using password: YES) a"), "a")
+	if strings.Contains(short, "Access denied") || !strings.Contains(short, "withheld because it could contain the password") {
+		t.Errorf("short password: %q", short)
 	}
-	if got := redact("no password in here", "abc"); got != "no password in here" {
+	if got := redact(errors.New("no password in here"), "abc"); got != "no password in here" {
 		t.Errorf("absent: %q", got)
 	}
-	if got := redact("x", ""); got != "x" {
+	if got := redact(errors.New("x"), ""); got != "x" {
 		t.Errorf("empty: %q", got)
+	}
+}
+
+// With a short password, only fields that cannot carry it are kept.
+func TestSafeDetail(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.ParseIP("10.0.0.9"), Port: 3306}
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{&mysql.MySQLError{Number: 1045, Message: "denied with ab1"}, "server error 1045"},
+		{fmt.Errorf("connect: %w", &pgconn.PgError{Code: "28P01", Message: "ab1"}), "SQLSTATE 28P01"},
+		{fmt.Errorf("handshake for ab1: %w", tls.AlertError(116)), "TLS alert: "},
+		{&net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: errors.New("ab1 refused")}, "could not reach 10.0.0.9:3306"},
+		{errors.New("plain ab1"), ""},
+	}
+	for _, tc := range cases {
+		got := redact(tc.err, "ab1")
+		if strings.Contains(got, "ab1") {
+			t.Errorf("%v: the password got through: %q", tc.err, got)
+		}
+		if tc.want != "" && !strings.Contains(got, "("+tc.want) {
+			t.Errorf("%v: %q, want detail %q", tc.err, got, tc.want)
+		}
 	}
 }
 
@@ -591,11 +619,50 @@ func TestStatusShortPasswordOut(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	h.ev.conn["password"] = "pw1"
 	h.srv.probeMySQL = func(context.Context, *connection, bool) (map[string]string, error) {
-		return nil, errors.New("Error 1045: denied with pw1")
+		return nil, &mysql.MySQLError{Number: 1045, Message: "Access denied, pw1"}
 	}
-	_, _, body := h.status(t, "namespace=ns&instance=db", "tok")
-	if strings.Contains(body, "pw1") || strings.Contains(body, "1045") {
+	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	if strings.Contains(body, "pw1") || !strings.Contains(resp.Capture.Reason, "server error 1045") || !strings.Contains(resp.Capture.Reason, "withheld") {
 		t.Fatalf("answer: %s", body)
+	}
+}
+
+// pgx's refusals in encrypt mode get a message of their own, with what to do.
+func TestProbeFailureEncryptRefusals(t *testing.T) {
+	md5 := errors.New(`failed to connect: authentication method requirement "!password,!md5" failed: server requested md5 authentication`)
+	if got := probeFailure(md5, false, ""); !strings.Contains(got, "move the role to SCRAM") || !strings.Contains(got, "databaseTLS: verify") {
+		t.Errorf("md5: %q", got)
+	}
+	cb := errors.New("failed to connect: channel binding check failed: channel binding required but server did not authenticate using channel binding")
+	if got := probeFailure(cb, false, ""); !strings.Contains(got, "pgBouncer") || !strings.Contains(got, "databaseTLS: verify") {
+		t.Errorf("channel binding: %q", got)
+	}
+	// Verified, the same words are not taken for these refusals.
+	if got := probeFailure(md5, true, ""); strings.Contains(got, "SCRAM") {
+		t.Errorf("md5 under verify: %q", got)
+	}
+}
+
+func TestStatusPluginOutOfTime(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.srv.probeMySQL = func(ctx context.Context, _ *connection, _ bool) (map[string]string, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	conn := &connection{Host: "db", CA: "x", Password: "longer-password"}
+	v := h.srv.capture(ctx, instanceRef{k8sCluster: "main", namespace: "ns", name: "db"}, familyMySQL, "percona-xtradb-cluster", conn)
+	if !strings.Contains(v.Reason, "plugin ran out") || strings.Contains(v.Reason, "database did not answer") {
+		t.Fatalf("reason: %q", v.Reason)
+	}
+
+	// The Everest API, with the answer's own time already gone.
+	done, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	_, err := h.srv.everest.getInstance(done, "tok", instanceRef{k8sCluster: "main", namespace: "ns", name: "db"})
+	if err == nil || !strings.Contains(err.Error(), "plugin ran out") {
+		t.Fatalf("everest: %v", err)
 	}
 }
 
@@ -615,6 +682,29 @@ func TestStatusPostgresOtherDatabases(t *testing.T) {
 		if d := resp.DBTrail; d.Registered || d.Ambiguous || d.Server != nil {
 			t.Fatalf("%d server(s) of other databases: %+v", len(servers), d)
 		}
+
+		// The control: the same servers plus one of this database match it.
+		h.dt.servers = append(servers, dbtrailServer{ID: "s", Name: "shop", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "shop"})
+		_, resp, _ = h.status(t, "namespace=ns&instance=db", "tok")
+		if d := resp.DBTrail; !d.Registered || d.Ambiguous || d.Server == nil || d.Server.Name != "shop" {
+			t.Fatalf("with a server of this database: %+v", d)
+		}
+	}
+}
+
+// With no database published, the checks ran in postgres, and the match
+// uses the same database.
+func TestStatusPostgresDefaultDatabase(t *testing.T) {
+	h := newHarness(t, "provider-percona-postgresql")
+	h.srv.family = familyPostgres
+	h.ev.conn = map[string]string{"host": "pg-primary.ns.svc", "username": "postgres", "password": "pw-long-enough", "ca.crt": "published-ca"}
+	h.dt.servers = []dbtrailServer{
+		{ID: "o", Name: "billing", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "billing"},
+		{ID: "p", Name: "main-db", HasSource: true, SourceHost: "pg-primary.ns.svc", SourceDatabase: "postgres"},
+	}
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	if d := resp.DBTrail; d.Server == nil || d.Server.Name != "main-db" || resp.Capture.Database != "postgres" {
+		t.Fatalf("default database: %+v / %+v", d, resp.Capture)
 	}
 }
 
@@ -665,8 +755,18 @@ func TestServiceNamespace(t *testing.T) {
 	}
 	t.Setenv("DBTRAIL_NAMESPACE", "")
 	t.Setenv("DBTRAIL_URL", "http://10.43.0.5:8090")
+	t.Setenv("POD_NAMESPACE", "everest-system")
 	if s, err := config(); err != nil || s.namespace != "" {
 		t.Fatalf("an IP: %v %+v", err, s)
+	}
+	// A bare Service name resolves in the plugin's own namespace.
+	t.Setenv("DBTRAIL_URL", "http://dbtrail:8090")
+	if s, err := config(); err != nil || s.namespace != "everest-system" {
+		t.Fatalf("a bare Service name: %v %+v", err, s)
+	}
+	t.Setenv("DBTRAIL_URL", "http://dbtrail.example.com:8090")
+	if s, err := config(); err != nil || s.namespace != "" {
+		t.Fatalf("another domain: %v %+v", err, s)
 	}
 }
 

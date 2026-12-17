@@ -90,9 +90,11 @@ server.
 ## Matching a database to a DBTrail server
 
 - A saved server matches when it captures from the same Service and port. A
-  host saved without a namespace is DBTrail's namespace (`dbtrail.namespace`,
-  else read from `dbtrail.url`); if that is unknown, the match is reported as
-  unsure.
+  host saved without a namespace is DBTrail's namespace: `dbtrail.namespace`,
+  which is empty by default (it used to be `dbtrail`); empty, it is read from
+  `dbtrail.url` (`<release>.<namespace>.svc...`), or is the plugin's own
+  namespace when the URL names a bare Service. If it is still unknown, the
+  match is reported as unsure. The URL must name DBTrail's Service.
 - On PostgreSQL, a server that captures another database of the instance is
   not a match.
 - When more than one server may capture the database, the tab names them and
@@ -122,9 +124,13 @@ server.
   the middle. On MySQL the driver sends the password inside that unverified
   TLS (caching_sha2_password), so a server in the middle can take it. On
   PostgreSQL the password and its md5 hash are refused (`require_auth`), and
-  SCRAM does not hand the password over. The CA that would verify the XtraDB
-  Cluster server (`<name>-ssl-internal`) is not published to the plugin: the
-  Everest Secrets API returns no Secret data.
+  SCRAM must use channel binding (`channel_binding=require`): without it, a
+  server in the middle could relay the SCRAM exchange and keep an open
+  session, though not the password. Channel binding needs
+  SCRAM-SHA-256-PLUS end to end, so encrypt fails through pgBouncer and with
+  servers that do not offer it; use `verify` there. The CA that would verify
+  the XtraDB Cluster server (`<name>-ssl-internal`) is not published to the
+  plugin: the Everest Secrets API returns no Secret data.
 
 ## Develop
 

@@ -77,7 +77,7 @@ func TestSessionFirstCallerCancelled(t *testing.T) {
 	c := newDBTrailClient(f.server(t).URL, "admin", "pw")
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := c.servers(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.servers(ctx); !errors.Is(err, errPluginTimeout) {
 		t.Fatalf("the first caller: %v", err)
 	}
 	// The login it started goes on, for whoever comes next.

@@ -94,6 +94,10 @@ func TestPGConfigTLS(t *testing.T) {
 	if enc.TLSConfig == nil || len(enc.Fallbacks) != 0 {
 		t.Errorf("encrypt: TLS %v, fallbacks %d", enc.TLSConfig != nil, len(enc.Fallbacks))
 	}
+	// What pgx parsed, not the URL string.
+	if enc.RequireAuth != "!password,!md5" || enc.ChannelBinding != "require" {
+		t.Errorf("encrypt: require_auth %q, channel_binding %q", enc.RequireAuth, enc.ChannelBinding)
+	}
 	if enc.User != "u@x" || enc.Password != "p/a:s?s#" || enc.Database != "my db" || enc.Host != "db-primary.ns.svc" || enc.Port != 5432 {
 		t.Errorf("encrypt: %s@%s:%d/%s", enc.User, enc.Host, enc.Port, enc.Database)
 	}
@@ -106,6 +110,9 @@ func TestPGConfigTLS(t *testing.T) {
 	}
 	if ver.TLSConfig == nil || ver.TLSConfig.InsecureSkipVerify || ver.TLSConfig.RootCAs == nil || ver.TLSConfig.ServerName != "db-primary.ns.svc" || len(ver.Fallbacks) != 0 {
 		t.Errorf("verify: %+v, fallbacks %d", ver.TLSConfig, len(ver.Fallbacks))
+	}
+	if ver.RequireAuth != "!password" || ver.ChannelBinding == "require" {
+		t.Errorf("verify: require_auth %q, channel_binding %q", ver.RequireAuth, ver.ChannelBinding)
 	}
 
 	for _, encrypt := range []bool{false, true} {
@@ -258,7 +265,11 @@ type testPKI struct {
 	server tls.Certificate
 }
 
-func newTestPKI(t *testing.T) testPKI {
+func newTestPKI(t *testing.T) testPKI { return newTestPKIFor(t, "") }
+
+// newTestPKIFor signs the server certificate for dnsName, or for 127.0.0.1
+// when dnsName is "".
+func newTestPKIFor(t *testing.T, dnsName string) testPKI {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -284,6 +295,9 @@ func newTestPKI(t *testing.T) testPKI {
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		KeyUsage:    x509.KeyUsageDigitalSignature,
+	}
+	if dnsName != "" {
+		tmpl.IPAddresses, tmpl.DNSNames = nil, []string{dnsName}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
 	if err != nil {
@@ -396,5 +410,33 @@ func TestMySQLVerifyRejectsAnotherCA(t *testing.T) {
 	_, _ = probeMySQL(context.Background(), conn, false)
 	if herr := <-hs; herr != nil {
 		t.Fatalf("a server signed by the CA it publishes: %v", herr)
+	}
+}
+
+// A certificate the trusted CA signed for another host is refused too: the
+// checks verify the name (verify-full), not only the chain (verify-ca).
+func TestVerifyRejectsAnotherHost(t *testing.T) {
+	pki := newTestPKIFor(t, "other.example")
+	for _, tc := range []struct {
+		name  string
+		greet func(net.Conn) error
+		probe func(*connection) error
+	}{
+		{"postgres", pgGreet, func(c *connection) error {
+			_, err := probePostgres(context.Background(), c, "bintrail_pub", false)
+			return err
+		}},
+		{"mysql", mysqlGreet, func(c *connection) error { _, err := probeMySQL(context.Background(), c, false); return err }},
+	} {
+		addr, hs := tlsServer(t, pki.server, tc.greet)
+		host, port, _ := net.SplitHostPort(addr)
+		err := tc.probe(&connection{Host: host, Port: port, Username: "u", Password: "secret-password", CA: pki.caPEM})
+		var herr x509.HostnameError
+		if err == nil || !errors.As(err, &herr) {
+			t.Fatalf("%s: a certificate for another host: %v", tc.name, err)
+		}
+		if e := <-hs; e == nil {
+			t.Fatalf("%s: the TLS handshake succeeded", tc.name)
+		}
 	}
 }
