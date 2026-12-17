@@ -367,7 +367,7 @@ takes over when the primary fails), in the same VPC as the cluster:
   more for each server you add, so it needs these privileges on all databases:
 
   ```sql
-  CREATE USER 'dbtrail_idx'@'%' IDENTIFIED BY '<password>';
+  CREATE USER 'dbtrail_idx'@'%' IDENTIFIED BY <choose a password>;
   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX,
     CREATE TEMPORARY TABLES, LOCK TABLES, CREATE VIEW, SHOW VIEW, REFERENCES
     ON *.* TO 'dbtrail_idx'@'%';
