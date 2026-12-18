@@ -71,42 +71,45 @@ func (f *fakeEverest) handler() http.Handler {
 	return mux
 }
 
-// fakeDBTrail is DBTrail's web interface: a login, the servers and a monitor.
+// fakeDBTrail is DBTrail's web interface as the monitoring token sees it:
+// a Bearer token on GET requests only, the servers and a monitor.
 type fakeDBTrail struct {
-	password    string
+	token       string
 	servers     []dbtrailServer
-	logins      atomic.Int32
-	expire      atomic.Bool // the next servers call finds the session expired
+	requests    atomic.Int32
 	monitorDown bool
+	// misuse records a request the plugin must never send: a cookie, a
+	// login, or another method than GET.
+	misuse atomic.Value
 }
 
 func (f *fakeDBTrail) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body["username"] != "admin" || body["password"] != f.password {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
+	authed := func(w http.ResponseWriter, r *http.Request) bool {
+		f.requests.Add(1)
+		if r.Method != http.MethodGet || len(r.Cookies()) > 0 {
+			f.misuse.Store(r.Method + " " + r.URL.Path + " cookies=" + fmt.Sprint(len(r.Cookies())))
 		}
-		f.logins.Add(1)
-		http.SetCookie(w, &http.Cookie{Name: "bintrail_session", Value: "s1"})
-		w.WriteHeader(http.StatusOK)
-	})
-	authed := func(r *http.Request) bool {
-		c, err := r.Cookie("bintrail_session")
-		return err == nil && c.Value == "s1"
-	}
-	mux.HandleFunc("GET /api/servers", func(w http.ResponseWriter, r *http.Request) {
-		if !authed(r) || f.expire.Swap(false) {
+		if r.Header.Get("Authorization") != "Bearer "+f.token {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized: missing or invalid token"}`))
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		f.misuse.Store("login " + r.Method)
+		w.WriteHeader(http.StatusForbidden)
+	})
+	mux.HandleFunc("/api/servers", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"servers": f.servers})
 	})
-	mux.HandleFunc("GET /api/servers/{id}/monitor", func(w http.ResponseWriter, r *http.Request) {
-		if !authed(r) {
-			w.WriteHeader(http.StatusUnauthorized)
+	mux.HandleFunc("/api/servers/{id}/monitor", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
 			return
 		}
 		if f.monitorDown {
@@ -116,6 +119,15 @@ func (f *fakeDBTrail) handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"monitor": map[string]string{"state": "running", "since": "2026-12-16T10:00:00Z"}})
 	})
 	return mux
+}
+
+// checkNoMisuse fails t when the plugin sent DBTrail anything but a GET
+// with its token.
+func (f *fakeDBTrail) checkNoMisuse(t *testing.T) {
+	t.Helper()
+	if m := f.misuse.Load(); m != nil {
+		t.Errorf("the plugin sent DBTrail %v", m)
+	}
 }
 
 type harness struct {
@@ -130,17 +142,18 @@ func newHarness(t *testing.T, provider string) *harness {
 		ev: &fakeEverest{provider: provider, token: "tok", conn: map[string]string{
 			"host": "db-haproxy.ns.svc.cluster.local", "port": "3306", "username": "root", "password": "secret-pw", "ca.crt": "published-ca",
 		}},
-		dt: &fakeDBTrail{password: "web-pw", servers: []dbtrailServer{
+		dt: &fakeDBTrail{token: "mon-tok-1234", servers: []dbtrailServer{
 			{ID: "id1", Name: "shop", HasSource: true, SourceHost: "db-haproxy.ns.svc"},
 		}},
 	}
+	t.Cleanup(func() { h.dt.checkNoMisuse(t) })
 	es := httptest.NewServer(h.ev.handler())
 	t.Cleanup(es.Close)
 	ds := httptest.NewServer(h.dt.handler())
 	t.Cleanup(ds.Close)
 	h.srv = &server{
 		everest:     newEverestClient(es.URL),
-		dbtrail:     newDBTrailClient(ds.URL, "admin", "web-pw"),
+		dbtrail:     newDBTrailClient(ds.URL, "mon-tok-1234"),
 		family:      familyMySQL,
 		namespace:   "dbtrail",
 		portHost:    "dbtrail-mysql",
@@ -189,30 +202,24 @@ func TestStatusRegisteredAndReady(t *testing.T) {
 	if d.PortLine != "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p" {
 		t.Errorf("port line: %s", d.PortLine)
 	}
-	for _, secret := range []string{"secret-pw", "web-pw"} {
+	for _, secret := range []string{"secret-pw", "mon-tok-1234"} {
 		if strings.Contains(body, secret) {
 			t.Errorf("the answer carries a password: %s", body)
 		}
 	}
 }
 
-func TestStatusSessionReused(t *testing.T) {
+// Each answer costs DBTrail two GETs with the token (the servers, then the
+// matched one's monitor), and nothing else: no login, no cookie.
+func TestStatusTokenOnly(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	for i := 0; i < 3; i++ {
 		if code, _, body := h.status(t, "namespace=ns&instance=db", "tok"); code != http.StatusOK {
 			t.Fatalf("code %d: %s", code, body)
 		}
 	}
-	if n := h.dt.logins.Load(); n != 1 {
-		t.Errorf("logins = %d, want 1", n)
-	}
-	h.dt.expire.Store(true)
-	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
-	if !resp.DBTrail.Registered {
-		t.Fatalf("after the session expired: %+v", resp.DBTrail)
-	}
-	if n := h.dt.logins.Load(); n != 2 {
-		t.Errorf("logins = %d, want 2", n)
+	if n := h.dt.requests.Load(); n != 6 {
+		t.Errorf("requests to DBTrail = %d, want 6", n)
 	}
 }
 
@@ -267,13 +274,33 @@ func TestStatusProbeFails(t *testing.T) {
 	}
 }
 
-func TestStatusDBTrailLoginRefused(t *testing.T) {
+// A token DBTrail refuses reaches the tab as the 401 advice, after one
+// request: asking again with the same token cannot help.
+func TestStatusDBTrailTokenRefused(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
-	h.dt.password = "changed"
-	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
-	if resp.DBTrail.Registered || !strings.Contains(resp.DBTrail.Error, "refused") {
-		t.Fatalf("dbtrail: %+v", resp.DBTrail)
+	h.dt.token = "rotated"
+	h.srv.dbtrail.namespace, h.srv.dbtrail.release = "dbtrail", "dbtrail"
+	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	d := resp.DBTrail
+	if d.Registered || !strings.Contains(d.Error, "refused the plugin's monitoring token") {
+		t.Fatalf("dbtrail: %+v", d)
 	}
+	for _, want := range []string{
+		"kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d",
+		"0.171.0 and earlier do not",
+		"dbtrail.tokenSecret",
+	} {
+		if !strings.Contains(d.Error, want) {
+			t.Errorf("the 401 advice lacks %q: %s", want, d.Error)
+		}
+	}
+	if strings.Contains(body, "mon-tok-1234") {
+		t.Errorf("the answer carries the token: %s", body)
+	}
+	if n := h.dt.requests.Load(); n != 1 {
+		t.Errorf("requests to DBTrail = %d, want 1", n)
+	}
+	t.Logf("tab text: %s", d.Error)
 }
 
 func TestStatusNoDBTrailConfigured(t *testing.T) {
@@ -405,7 +432,7 @@ func TestStatusOtherCluster(t *testing.T) {
 	}
 }
 
-func TestStatusConcurrentLoginOnce(t *testing.T) {
+func TestStatusConcurrent(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	done := make(chan int, 8)
 	for i := 0; i < 8; i++ {
@@ -418,9 +445,6 @@ func TestStatusConcurrentLoginOnce(t *testing.T) {
 		if code := <-done; code != http.StatusOK {
 			t.Errorf("code %d", code)
 		}
-	}
-	if n := h.dt.logins.Load(); n != 1 {
-		t.Errorf("logins = %d, want 1 for 8 callers at once", n)
 	}
 }
 
@@ -469,11 +493,13 @@ func TestProbeFailureBadCA(t *testing.T) {
 
 func TestConfig(t *testing.T) {
 	t.Setenv("DBTRAIL_URL", "http://dbtrail.dbtrail.svc:8090")
-	t.Setenv("DBTRAIL_PASSWORD", "")
-	if _, err := config(); err == nil {
-		t.Error("a DBTrail URL with no password was accepted")
-	}
+	t.Setenv("DBTRAIL_TOKEN", "")
+	// The admin password of an older chart is no way in.
 	t.Setenv("DBTRAIL_PASSWORD", "pw")
+	if _, err := config(); err == nil || !strings.Contains(err.Error(), "DBTRAIL_TOKEN is empty") {
+		t.Errorf("a DBTrail URL with no token: %v", err)
+	}
+	t.Setenv("DBTRAIL_TOKEN", "tok")
 	t.Setenv("DBTRAIL_FAMILY", "oracle")
 	if _, err := config(); err == nil {
 		t.Error("family oracle accepted")
@@ -485,8 +511,12 @@ func TestConfig(t *testing.T) {
 	}
 	t.Setenv("DBTRAIL_PUBLICATION", "")
 	s, err := config()
-	if err != nil || s.publication != "bintrail_pub" || s.dbtrail == nil || s.dbtrail.user != "admin" || s.k8sCluster != "main" {
+	if err != nil || s.publication != "bintrail_pub" || s.dbtrail == nil || s.dbtrail.token != "tok" || s.k8sCluster != "main" {
 		t.Fatalf("config: %v %+v", err, s)
+	}
+	// The 401 advice names DBTrail's namespace and release, read from the URL.
+	if s.dbtrail.namespace != "dbtrail" || s.dbtrail.release != "dbtrail" {
+		t.Errorf("namespace %q release %q", s.dbtrail.namespace, s.dbtrail.release)
 	}
 	t.Setenv("DBTRAIL_K8S_CLUSTER", "east")
 	if s, err := config(); err != nil || s.k8sCluster != "east" {
@@ -750,7 +780,7 @@ func TestServiceNamespace(t *testing.T) {
 		}
 	}
 	t.Setenv("DBTRAIL_URL", "http://dbtrail.tools.svc.cluster.local:8090")
-	t.Setenv("DBTRAIL_PASSWORD", "pw")
+	t.Setenv("DBTRAIL_TOKEN", "tok")
 	t.Setenv("DBTRAIL_NAMESPACE", "")
 	if s, err := config(); err != nil || s.namespace != "tools" {
 		t.Fatalf("from the URL: %v %+v", err, s)
@@ -762,8 +792,11 @@ func TestServiceNamespace(t *testing.T) {
 	t.Setenv("DBTRAIL_NAMESPACE", "")
 	t.Setenv("DBTRAIL_URL", "http://10.43.0.5:8090")
 	t.Setenv("POD_NAMESPACE", "everest-system")
-	if s, err := config(); err != nil || s.namespace != "" {
+	if s, err := config(); err != nil || s.namespace != "" || s.release != "" {
 		t.Fatalf("an IP: %v %+v", err, s)
+	} else if cmd := s.dbtrail.readTokenCommand(); !strings.Contains(cmd, "get secret '<release>'") {
+		// Not "10", the first part of the address.
+		t.Errorf("the 401 command: %s", cmd)
 	}
 	// A bare Service name resolves in the plugin's own namespace.
 	t.Setenv("DBTRAIL_URL", "http://dbtrail:8090")

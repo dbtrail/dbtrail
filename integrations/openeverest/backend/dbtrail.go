@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,15 +12,11 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const dbtrailRequestTimeout = 5 * time.Second
-
-// sessionCookie is the session cookie of DBTrail's web interface. It is
-// named bintrail_session, or bintrail_session_<port> off its default port.
-const sessionCookie = "bintrail_session"
 
 // dbtrailServer is the part of a saved server (GET /api/servers) the plugin
 // reads. The web interface never sends passwords there.
@@ -43,148 +38,129 @@ type monitorStatus struct {
 	Since     string `json:"since,omitempty"`
 }
 
-// dbtrailClient logs in to DBTrail's web interface with its admin login and
-// keeps the session. Only reads are sent.
+// dbtrailClient reads DBTrail's web interface with its read-only monitoring
+// token, sent as Authorization: Bearer on every request. The token holds
+// servers:read and status:read and only GET requests, which is all the
+// plugin sends. There is no login and no session.
 type dbtrailClient struct {
-	base     string
-	user     string
-	password string
-	http     *http.Client
-
-	mu     sync.Mutex
-	cookie *http.Cookie
-	// logging is the login in flight, which every caller that needs a
-	// session waits for (single flight): one login at a time, outside mu.
-	logging *loginCall
+	base  string
+	token string
+	// namespace and release name DBTrail's installation, for the command
+	// that reads its token in the 401 message ("" when unknown).
+	namespace, release string
+	http               *http.Client
 }
 
-type loginCall struct {
-	done   chan struct{}
-	cookie *http.Cookie
-	err    error
-}
-
-func newDBTrailClient(base, user, password string) *dbtrailClient {
+func newDBTrailClient(base, token string) *dbtrailClient {
 	return &dbtrailClient{
-		base:     strings.TrimRight(base, "/"),
-		user:     user,
-		password: password,
-		http:     &http.Client{Timeout: dbtrailRequestTimeout},
+		base:  strings.TrimRight(base, "/"),
+		token: token,
+		http:  &http.Client{Timeout: dbtrailRequestTimeout},
 	}
 }
 
-// errDBTrailLogin is a login the web interface refused.
-var errDBTrailLogin = errors.New("DBTrail's web interface refused the plugin's login")
+// errDBTrailToken is the web interface refusing the token (HTTP 401).
+var errDBTrailToken = errors.New("DBTrail's web interface refused the plugin's monitoring token")
 
-// errDBTrailSession is a fresh session the web interface still refused.
-var errDBTrailSession = errors.New("DBTrail's web interface refused the plugin's session right after logging in")
-
-// session returns the kept session, or logs in. Concurrent callers share
-// one login, which runs with a deadline of its own so that one caller
-// giving up does not fail the others; each waits only as long as its ctx.
-func (c *dbtrailClient) session(ctx context.Context) (*http.Cookie, error) {
-	c.mu.Lock()
-	if c.cookie != nil {
-		ck := c.cookie
-		c.mu.Unlock()
-		return ck, nil
+// monitoringToken checks the token the plugin was given and returns it
+// without the spaces and line breaks around it: a value read from a file
+// usually ends in a line break, and DBTrail trims its own copy the same way.
+// A token with a space, a control character or a non-ASCII character inside
+// it could never be sent as an HTTP header, or never match.
+func monitoringToken(value string) (string, error) {
+	t := strings.TrimSpace(value)
+	if t == "" {
+		return "", errors.New("DBTRAIL_URL is set and DBTRAIL_TOKEN is empty: the plugin needs DBTrail's monitoring token " +
+			"(the key monitoring-token of the Secret of DBTrail's chart, copied into the plugin's Secret dbtrail.tokenSecret)")
 	}
-	call := c.logging
-	if call == nil {
-		call = &loginCall{done: make(chan struct{})}
-		c.logging = call
-		go func() {
-			lctx, cancel := context.WithTimeout(context.Background(), dbtrailRequestTimeout)
-			defer cancel()
-			ck, err := c.login(lctx)
-			c.mu.Lock()
-			call.cookie, call.err = ck, err
-			if err == nil {
-				c.cookie = ck
-			}
-			c.logging = nil
-			c.mu.Unlock()
-			close(call.done)
-		}()
+	for _, r := range t {
+		if r <= ' ' || r >= utf8.RuneSelf || r == 0x7f {
+			return "", errors.New("DBTRAIL_TOKEN has a space, a line break or a character other than printable ASCII inside it; " +
+				"DBTrail's monitoring token is one word of letters and digits")
+		}
 	}
-	c.mu.Unlock()
-	select {
-	case <-call.done:
-		return call.cookie, call.err
-	case <-ctx.Done():
-		return nil, fmt.Errorf("%w, waiting for the login to DBTrail's web interface", errPluginTimeout)
-	}
+	return t, nil
 }
 
-// drop forgets ck when it is still the kept session.
-func (c *dbtrailClient) drop(ck *http.Cookie) {
-	c.mu.Lock()
-	if c.cookie == ck {
-		c.cookie = nil
+// readTokenCommand is the command that prints DBTrail's monitoring token,
+// with placeholders for what the plugin does not know.
+func (c *dbtrailClient) readTokenCommand() string {
+	ns, rel := c.namespace, c.release
+	if ns == "" {
+		ns = "<namespace>"
 	}
-	c.mu.Unlock()
+	if rel == "" {
+		rel = "<release>"
+	}
+	return fmt.Sprintf("kubectl -n %s get secret %s -o jsonpath='{.data.monitoring-token}' | base64 -d", shellWord(ns), shellWord(rel))
 }
 
-func (c *dbtrailClient) login(ctx context.Context) (*http.Cookie, error) {
-	body, err := json.Marshal(map[string]string{"username": c.user, "password": c.password})
+// tokenRefused is the 401 message. A wrong token and a DBTrail too old to
+// know the monitoring token answer the same 401, so it names both.
+func (c *dbtrailClient) tokenRefused() error {
+	return fmt.Errorf("%w (HTTP 401). Either the token in the plugin's Secret (dbtrail.tokenSecret) is not DBTrail's, "+
+		"or this DBTrail does not support the monitoring token yet: 0.171.0 and earlier do not, so upgrade DBTrail. "+
+		"Read DBTrail's token with: %s "+
+		"(the Secret is named after DBTrail's release unless its chart sets existingSecret). "+
+		"If it prints nothing, DBTrail's Secret has no monitoring token: upgrade DBTrail's chart, or add the key to your own Secret. "+
+		"Put the value in the plugin's Secret and restart the plugin.",
+		errDBTrailToken, c.readTokenCommand())
+}
+
+// consoleMessage is the "error" field of a web interface's JSON error,
+// cut to one line of a few hundred characters; "" when there is none.
+func consoleMessage(body io.Reader) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.NewDecoder(io.LimitReader(body, 1<<14)).Decode(&e) != nil {
+		return ""
+	}
+	msg := strings.Join(strings.Fields(e.Error), " ")
+	if len(msg) > 300 {
+		msg = strings.ToValidUTF8(msg[:300], "") + "..."
+	}
+	return msg
+}
+
+// get reads path with the token. A 401 is final: the token does not change
+// while the plugin runs, so asking again would only be refused again.
+func (c *dbtrailClient) get(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/auth/login", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		log.Printf("dbtrail login: %v", err)
-		return nil, fmt.Errorf("DBTrail's web interface does not answer at %s", c.base)
+		// The URL is the configured one; the error is the transport's and
+		// carries no header, so the token never reaches the log.
+		log.Printf("dbtrail GET %s: %v", path, err)
+		switch {
+		case ctx.Err() != nil:
+			return fmt.Errorf("%w, waiting for DBTrail's web interface", errPluginTimeout)
+		case certFailure(err):
+			return fmt.Errorf("DBTrail's web interface at %s presents a certificate the plugin does not trust, so the plugin did not send it the token", c.base)
+		}
+		return fmt.Errorf("DBTrail's web interface does not answer at %s", c.base)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w (HTTP %d)", errDBTrailLogin, resp.StatusCode)
-	}
-	for _, ck := range resp.Cookies() {
-		if (ck.Name == sessionCookie || strings.HasPrefix(ck.Name, sessionCookie+"_")) && ck.Value != "" {
-			return &http.Cookie{Name: ck.Name, Value: ck.Value}, nil
-		}
-	}
-	return nil, fmt.Errorf("%w: it opened no session", errDBTrailLogin)
-}
-
-// get reads path, logging in first, and again once if the session expired.
-func (c *dbtrailClient) get(ctx context.Context, path string, out any) error {
-	for attempt := 0; attempt < 2; attempt++ {
-		ck, err := c.session(ctx)
-		if err != nil {
-			return err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
-		if err != nil {
-			return err
-		}
-		req.AddCookie(ck)
-		resp, err := c.http.Do(req)
-		if err != nil {
-			log.Printf("dbtrail GET %s: %v", path, err)
-			if ctx.Err() != nil {
-				return fmt.Errorf("%w, waiting for DBTrail's web interface", errPluginTimeout)
-			}
-			return fmt.Errorf("DBTrail's web interface does not answer at %s", c.base)
-		}
-		if resp.StatusCode == http.StatusUnauthorized {
-			resp.Body.Close()
-			c.drop(ck)
-			continue
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("DBTrail's web interface answered %d to %s", resp.StatusCode, path)
-		}
+	switch resp.StatusCode {
+	case http.StatusOK:
 		return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out)
+	case http.StatusUnauthorized:
+		return c.tokenRefused()
 	}
-	return errDBTrailSession
+	msg := consoleMessage(resp.Body)
+	text := fmt.Sprintf("DBTrail's web interface answered %d to GET %s", resp.StatusCode, path)
+	if msg != "" {
+		text += ": " + msg
+	}
+	if resp.StatusCode == http.StatusNotFound && path == "/api/servers" {
+		text += ". Check that dbtrail.url names DBTrail's web interface"
+	}
+	return errors.New(text)
 }
 
 func (c *dbtrailClient) servers(ctx context.Context) ([]dbtrailServer, error) {

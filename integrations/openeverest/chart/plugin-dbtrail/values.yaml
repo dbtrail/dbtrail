@@ -59,12 +59,13 @@ dbtrail:
     mysqlUserHost: "%"
   # The publication DBTrail reads on PostgreSQL.
   publication: bintrail_pub
-  user: admin
-  # A Secret in this release's namespace with the web interface's password
-  # (a copy of key web-password of the Secret "dbtrail" of DBTrail's chart).
-  passwordSecret:
-    name: dbtrail-web
-    key: web-password
+  # A Secret in this release's namespace with DBTrail's read-only monitoring
+  # token: a copy of the key monitoring-token of the Secret of DBTrail's chart
+  # (named after DBTrail's release). The plugin reads DBTrail with it and
+  # with nothing else; it has no permission on DBTrail's Secrets.
+  tokenSecret:
+    name: dbtrail-monitoring
+    key: monitoring-token
 
 everestAPIURL: ""
 

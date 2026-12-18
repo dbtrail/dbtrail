@@ -16,6 +16,8 @@ export interface StatusResponse {
   capture: {
     checked: boolean;
     reason?: string;
+    // The technical text behind reason (a TLS verification error).
+    detail?: string;
     database?: string;
     ready: boolean;
     checks: Check[];

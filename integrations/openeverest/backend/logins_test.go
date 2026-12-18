@@ -755,7 +755,7 @@ func TestConfigLogins(t *testing.T) {
 	store := func(ns, name string) (secretStore, error) { got = [2]string{ns, name}; return &fakeStore{}, nil }
 	t.Setenv("DBTRAIL_LOGINS", "true")
 	t.Setenv("DBTRAIL_MYSQL_USER_HOST", "")
-	s := &server{dbtrail: newDBTrailClient("http://x", "admin", "pw"), namespace: "dbtrail", release: "dbtrail"}
+	s := &server{dbtrail: newDBTrailClient("http://x", "tok"), namespace: "dbtrail", release: "dbtrail"}
 	if err := configLogins(s, store); err != nil || s.logins == nil || got != [2]string{"dbtrail", "dbtrail-openeverest-logins"} || s.mysqlUserHost != "%" {
 		t.Fatalf("%v %+v %v", err, s, got)
 	}

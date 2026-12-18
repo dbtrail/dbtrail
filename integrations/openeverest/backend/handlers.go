@@ -70,7 +70,10 @@ type server struct {
 type captureView struct {
 	// Checked is false when the settings could not be read; Reason says why.
 	Checked  bool    `json:"checked"`
-	Reason   string  `json:"reason,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	// Detail is the technical text behind Reason (a TLS verification
+	// error), shown folded; the database's password is never in it.
+	Detail   string  `json:"detail,omitempty"`
 	Database string  `json:"database,omitempty"`
 	Ready    bool    `json:"ready"`
 	Checks   []check `json:"checks"`
@@ -295,18 +298,41 @@ func safeDetail(err error) string {
 	return ""
 }
 
-// probeFailure is why the settings could not be read, for the tab. The
-// database's password never appears in it, whatever a driver put in err.
+// probeFailure is why the settings could not be read, in one line (the
+// logins button's errors): probeFailureDetail's sentence, then its detail.
 func probeFailure(err error, verifying bool, password string) string {
+	return probeFailureJoin(probeFailureDetail(err, verifying, password))
+}
+
+// probeFailureJoin puts a sentence and its detail on one line.
+func probeFailureJoin(reason, detail string) string {
+	if detail == "" {
+		return reason
+	}
+	return reason + " (" + detail + ")"
+}
+
+// probeFailureDetail is why the settings could not be read, for the tab: a
+// plain sentence, and, apart, a driver's technical text the tab folds away
+// ("" when the sentence says it all). The database's password never appears
+// in either, whatever a driver put in err.
+func probeFailureDetail(err error, verifying bool, password string) (reason, detail string) {
 	msg := redact(err, password)
 	switch {
 	case errors.Is(err, errBadCA), errors.Is(err, errNoCA):
-		return msg
+		return msg, ""
 	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Sprintf("the database did not answer within %s, so its settings were not read", probeTimeout)
+		return fmt.Sprintf("the database did not answer within %s, so its settings were not read", probeTimeout), ""
 	case verifying && certFailure(err):
-		return "the CA certificate this database publishes does not verify the certificate its server presents (" +
-			msg + "). Set databaseTLS: encrypt in the plugin's values to read its settings over TLS without verifying the server."
+		return "the plugin could not confirm this database's identity: the CA certificate it publishes does not verify the certificate its server presents. " +
+			"Set databaseTLS: encrypt in the plugin's values to read its settings over TLS without checking the server's identity.", msg
+	}
+	return probeFailureText(err, verifying, msg), ""
+}
+
+// probeFailureText is the rest of probeFailureDetail's sentences.
+func probeFailureText(err error, verifying bool, msg string) string {
+	switch {
 	case !verifying && strings.Contains(err.Error(), "server requested md5 authentication"),
 		!verifying && strings.Contains(err.Error(), "server requested password authentication"):
 		// pgx's require_auth refusal: encrypt does not send a password, or
@@ -353,11 +379,11 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 		}
 	}
 	if err != nil {
-		v.Reason = probeFailure(err, !encrypt, conn.Password)
+		v.Reason, v.Detail = probeFailureDetail(err, !encrypt, conn.Password)
 		if ctx.Err() != nil {
-			v.Reason = errPluginTimeout.Error() + " (reading the database's settings)"
+			v.Reason, v.Detail = errPluginTimeout.Error()+" (reading the database's settings)", ""
 		}
-		log.Printf("settings of %s/%s/%s: %s", ref.k8sCluster, ref.namespace, ref.name, v.Reason)
+		log.Printf("settings of %s/%s/%s: %s", ref.k8sCluster, ref.namespace, ref.name, probeFailureJoin(v.Reason, v.Detail))
 		return v
 	}
 	v.Checked = true

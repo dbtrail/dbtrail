@@ -2,7 +2,9 @@
 // OpenEverest: it serves the plugin's UI bundle and, for one database
 // OpenEverest runs, whether DBTrail can capture it and whether it does.
 //
-// It only reads. It changes nothing in the database and nothing in DBTrail.
+// It reads DBTrail with its read-only monitoring token and changes nothing
+// in DBTrail. It changes no database setting; the optional "Create
+// DBTrail's user" button (logins.go) creates DBTrail's login on a database.
 package main
 
 import (
@@ -123,8 +125,8 @@ func config() (*server, error) {
 			return nil, errors.New("DBTRAIL_URL must be an http or https URL of DBTrail's web interface")
 		}
 		if u.User != nil {
-			// It would be logged and shown in errors; the login comes from DBTRAIL_PASSWORD.
-			return nil, errors.New("DBTRAIL_URL must not carry a login; the password goes in DBTRAIL_PASSWORD")
+			// It would be logged and shown in errors.
+			return nil, errors.New("DBTRAIL_URL must not carry a login; the plugin reads DBTrail with the monitoring token in DBTRAIL_TOKEN")
 		}
 		if s.namespace == "" {
 			s.namespace = serviceNamespace(u.Hostname())
@@ -134,19 +136,22 @@ func config() (*server, error) {
 			// (POD_NAMESPACE, from the downward API).
 			s.namespace = strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
 		}
-		password := os.Getenv("DBTRAIL_PASSWORD")
-		if password == "" {
-			return nil, errors.New("DBTRAIL_URL is set and DBTRAIL_PASSWORD is empty: the plugin cannot log in to DBTrail")
+		token, err := monitoringToken(os.Getenv("DBTRAIL_TOKEN"))
+		if err != nil {
+			return nil, err
 		}
-		user := strings.TrimSpace(os.Getenv("DBTRAIL_USER"))
-		if user == "" {
-			user = "admin"
+		if os.Getenv("DBTRAIL_PASSWORD") != "" {
+			// An older chart's admin password: never used, and said so,
+			// so nobody believes the plugin still logs in with it.
+			log.Print("DBTRAIL_PASSWORD is set and ignored: the plugin reads DBTrail with the monitoring token only")
 		}
-		s.dbtrail = newDBTrailClient(base, user, password)
-		if s.release == "" {
-			// DBTrail's charts name its web interface's Service after the release.
+		if s.release == "" && net.ParseIP(u.Hostname()) == nil {
+			// DBTrail's charts name its web interface's Service after the
+			// release. An IP address names no Service, so no release.
 			s.release = strings.SplitN(strings.ToLower(u.Hostname()), ".", 2)[0]
 		}
+		s.dbtrail = newDBTrailClient(base, token)
+		s.dbtrail.namespace, s.dbtrail.release = s.namespace, s.release
 	}
 	if err := configLogins(s, newK8sSecretsStore); err != nil {
 		return nil, err

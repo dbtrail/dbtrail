@@ -1,6 +1,9 @@
 {{- if and .Values.dbtrail.url (not (has .Values.dbtrail.family (list "mysql" "postgres"))) }}
 {{- fail "dbtrail.family must be mysql or postgres when dbtrail.url is set" }}
 {{- end }}
+{{- if or .Values.dbtrail.passwordSecret .Values.dbtrail.user }}
+{{- fail "dbtrail.passwordSecret and dbtrail.user are gone: the plugin reads DBTrail with its read-only monitoring token, set in dbtrail.tokenSecret (see the README)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -51,15 +54,15 @@ spec:
             - {name: DBTRAIL_NAMESPACE, value: {{ .Values.dbtrail.namespace | quote }}}
             - {name: DBTRAIL_K8S_CLUSTER, value: {{ .Values.dbtrail.k8sCluster | quote }}}
             - {name: DBTRAIL_PORT_HOST, value: {{ .Values.dbtrail.portHost | quote }}}
-            - {name: DBTRAIL_USER, value: {{ .Values.dbtrail.user | quote }}}
             - {name: DBTRAIL_RELEASE, value: {{ .Values.dbtrail.release | quote }}}
             - {name: DBTRAIL_LOGINS, value: {{ .Values.dbtrail.logins.enabled | quote }}}
             - {name: DBTRAIL_MYSQL_USER_HOST, value: {{ .Values.dbtrail.logins.mysqlUserHost | quote }}}
-            - name: DBTRAIL_PASSWORD
+            # DBTrail's read-only monitoring token, never its admin password.
+            - name: DBTRAIL_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.dbtrail.passwordSecret.name }}
-                  key: {{ .Values.dbtrail.passwordSecret.key }}
+                  name: {{ .Values.dbtrail.tokenSecret.name }}
+                  key: {{ .Values.dbtrail.tokenSecret.key }}
             {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: http}

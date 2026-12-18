@@ -23,8 +23,15 @@ still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/34
 OpenEverest UI (DBTrail tab) -> everest-server (plugin proxy, user's token) -> plugin backend
 plugin backend -> Everest API, as the user: the Instance, and its connection details
 plugin backend -> the database: its settings (read only)
-plugin backend -> DBTrail's web interface: GET /api/servers, GET /api/servers/{id}/monitor
+plugin backend -> DBTrail's web interface, with its read-only monitoring token:
+                  GET /api/servers, GET /api/servers/{id}/monitor
 ```
+
+- Those two GET requests are all the plugin sends to DBTrail. It sends them
+  with DBTrail's monitoring token (`Authorization: Bearer`), which may only
+  read the server list and capture state: DBTrail refuses it any other
+  method, and the routes that return row data or query a source database.
+  The plugin never logs in to DBTrail and never holds its admin password.
 
 - The Instance and its connection details are read with the caller's own
   token, so a user sees the tab only for databases OpenEverest lets them read,
@@ -39,13 +46,28 @@ plugin backend -> DBTrail's web interface: GET /api/servers, GET /api/servers/{i
 ## Install
 
 You need OpenEverest 2.0.0-alpha.1 and, for the DBTrail half, DBTrail installed
-with its Helm chart from this repository. The plugin logs in to DBTrail's web
-interface as `admin`. Copy that password into the plugin's namespace:
+with its Helm chart from this repository, in a release that has the web
+interface's monitoring token: DBTrail 0.171.0 and earlier do not. DBTrail's
+chart makes the token in its Secret (named after its release), under the key
+`monitoring-token`. Copy it into the plugin's namespace, through a pipe so it
+never appears on a command line:
 
 ```bash
-kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.web-password}' | base64 -d \
-  | kubectl -n everest-system create secret generic dbtrail-web --from-file=web-password=/dev/stdin
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d \
+  | kubectl -n everest-system create secret generic dbtrail-monitoring --from-file=monitoring-token=/dev/stdin
 ```
+
+If the first command prints nothing, DBTrail's Secret has no
+`monitoring-token`: upgrade DBTrail's chart, or, with your own Secret
+(`existingSecret`), add the key to it and restart DBTrail's pod. The plugin's
+chart reads the copy from `dbtrail.tokenSecret` (by default the Secret
+`dbtrail-monitoring`, key `monitoring-token`).
+
+The plugin gets a copy, and no permission to read Secrets in DBTrail's
+namespace: reading the one with the token would also let it read the
+passwords next to it. After DBTrail's token changes, copy it again and
+restart the plugin. If DBTrail refuses the token, the tab says so and shows
+the command above.
 
 Build the image (from this directory):
 
@@ -170,14 +192,17 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
 
 ## Limits of the prototype
 
-- The admin login gives the plugin full power over DBTrail, for every user who
-  can open the tab. A token scoped to these reads is needed before this is more
-  than a prototype.
+- Every user who can open the tab sees, for the databases OpenEverest lets
+  them read, what the monitoring token reads: whether DBTrail records the
+  database and the state of that capture. The token reads the same for every
+  user; the tab never asks DBTrail for anything else.
 - It does not register a database in DBTrail or change a database's settings,
   and never will change the settings (#3465).
 - The chart adds no NetworkPolicy and no `imagePullSecrets`, and the plugin
   reaches DBTrail's web interface over plain http inside the cluster, as the
-  DBTrail charts expose it.
+  DBTrail charts expose it, so the monitoring token crosses the cluster's
+  network unencrypted. With an https `dbtrail.url` whose certificate the
+  plugin does not trust, it sends nothing and the tab says so.
 - The checks send the database's password, so they never connect in plain
   text. With `databaseTLS: verify` (the default) they verify the server
   against the CA the database publishes, and with no CA they do not connect:

@@ -67,7 +67,7 @@ const CheckRow = ({ c }: { c: Check }) => (
   </TableRow>
 );
 
-const CaptureCard = ({ status }: { status: StatusResponse }) => {
+export const CaptureCard = ({ status }: { status: StatusResponse }) => {
   const { capture } = status;
   return (
     <Card variant="outlined">
@@ -83,7 +83,20 @@ const CaptureCard = ({ status }: { status: StatusResponse }) => {
           ) : null}
         </Stack>
         {!capture.checked ? (
-          <Alert severity="info">Its settings were not checked: {capture.reason}</Alert>
+          <Alert severity="info">
+            Its settings were not checked: {capture.reason}
+            {capture.detail ? (
+              <Box component="details" sx={{ mt: 1 }}>
+                <summary>Technical detail</summary>
+                <Box
+                  component="pre"
+                  sx={{ m: 0, mt: 0.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}
+                >
+                  {capture.detail}
+                </Box>
+              </Box>
+            ) : null}
+          </Alert>
         ) : (
           <>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
