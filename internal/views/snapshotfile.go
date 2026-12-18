@@ -185,6 +185,7 @@ func SnapshotScopedInput(ts time.Time, tables []BaselineTable) Input {
 		Follow:           FollowNone,
 		SnapshotScoped:   true,
 		Baselines:        tables,
+		Comments:         true,
 	}
 }
 

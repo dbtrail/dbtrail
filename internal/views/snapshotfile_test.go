@@ -68,6 +68,14 @@ func TestWriteSuccessMarker_publishesTheSnapshotViewsFile(t *testing.T) {
 	if status != "kept" {
 		t.Errorf("state view read %q; want \"kept\"", status)
 	}
+	// The file describes its view, and says the history is not in it.
+	var comment sql.NullString
+	if err := db.QueryRow(`SELECT comment FROM duckdb_views() WHERE schema_name = 'shop' AND view_name = 'orders'`).Scan(&comment); err != nil {
+		t.Fatalf("read the view's comment: %v", err)
+	}
+	if !strings.Contains(comment.String, "The change history is not in this file.") {
+		t.Errorf("state view comment = %q", comment.String)
+	}
 }
 
 // TestWriteSuccessMarker_skipsANonSnapshotDirectory pins the same decline
