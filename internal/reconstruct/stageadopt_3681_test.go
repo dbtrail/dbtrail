@@ -887,6 +887,8 @@ func TestAdoptStagedBase_chainStillAtTheFullRead_3681(t *testing.T) {
 	base1 := filepath.Join(r.root, SnapshotDirName(r.min(1)), "mydb", "orders.parquet")
 	if _, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base1, PKCols: pkColsIntID(), At: r.min(1)}); !errors.Is(err, ErrRewriteRefused) || !strings.Contains(err.Error(), "full read's own place") {
 		t.Fatalf("PlanRewrite over a chain at the full read: %v, want a refusal naming the full read", err)
+	} else {
+		t.Logf("full-read refusal: %v", err)
 	}
 	requireKeyIndexRoom(t, r.stages)
 	stage, err := StageRewrite(context.Background(), planUnchecked(t, base1, pkColsIntID()), StageConfig{Root: r.stages})

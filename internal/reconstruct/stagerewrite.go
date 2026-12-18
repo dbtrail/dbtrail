@@ -140,6 +140,16 @@ func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error)
 	if len(in.PKCols) == 0 {
 		return nil, refuseRewrite("the table has no primary key")
 	}
+	fi, err := os.Stat(in.BasePath)
+	if err != nil {
+		return nil, fmt.Errorf("size %s: %w", in.BasePath, err)
+	}
+	// First, before any read: most tables are under it, and a job asks
+	// every table at every refresh.
+	if fi.Size() < RewriteMinBase {
+		return nil, refuseRewrite("the table's file holds %d bytes, under the %d a rewrite is staged for; the refresh rewrites it",
+			fi.Size(), RewriteMinBase)
+	}
 	bmeta, err := baseline.ReadParquetMetadata(in.BasePath)
 	if err != nil {
 		return nil, fmt.Errorf("read the footer of %s: %w", in.BasePath, err)
@@ -163,14 +173,6 @@ func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error)
 	}
 	if len(mixed) > 0 {
 		return nil, refuseRewrite("the table's file stores column(s) %s as text", strings.Join(mixed, ", "))
-	}
-	fi, err := os.Stat(in.BasePath)
-	if err != nil {
-		return nil, fmt.Errorf("size %s: %w", in.BasePath, err)
-	}
-	if fi.Size() < RewriteMinBase {
-		return nil, refuseRewrite("the table's file holds %d bytes, under the %d a rewrite is staged for; the refresh rewrites it",
-			fi.Size(), RewriteMinBase)
 	}
 	d, why, err := readTableDeltaReason(ctx, in.BasePath, bmeta)
 	if err != nil {

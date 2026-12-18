@@ -241,6 +241,7 @@ func TestPlanRewrite_baseFloor_3681(t *testing.T) {
 	if !errors.Is(err, ErrRewriteRefused) || !strings.Contains(err.Error(), "under the") {
 		t.Errorf("a base one byte under the floor: %v, want a refusal", err)
 	}
+	t.Logf("floor refusal: %v", err)
 }
 
 // A newest pair older than the lag bound at At is refused: the stage would
@@ -257,6 +258,7 @@ func TestPlanRewrite_lag_3681(t *testing.T) {
 		if !errors.Is(err, ErrRewriteRefused) || !strings.Contains(err.Error(), "adopted only within") {
 			t.Errorf("%s: %v, want a lag refusal", name, err)
 		}
+		t.Logf("%s: %v", name, err)
 	}
 	planned := func(name string, err error) {
 		t.Helper()
@@ -352,5 +354,22 @@ func TestPairAtFullRead_edges_3681(t *testing.T) {
 		if pairAtFullRead(b, p) {
 			t.Errorf("%s: still at the read", name)
 		}
+	}
+}
+
+// The texts RewriteDue writes, on sizes of a real table, for the log and
+// the job's report: printed with -v.
+func TestRewriteDue_texts_3681(t *testing.T) {
+	for _, c := range []struct {
+		s ChainSize
+		f float64
+	}{
+		{ChainSize{Upserts: 800 << 20, Pairs: 900 << 20, Base: 40 << 30, UpsertsLine: 1 << 30}, RewriteTriggerFraction},
+		{ChainSize{Upserts: 800 << 20, Pairs: 900 << 20, Base: 40 << 30, UpsertsLine: 1 << 30}, 1},
+		{ChainSize{Upserts: 1100 << 20, Pairs: 1200 << 20, Base: 40 << 30, UpsertsLine: 1 << 30}, 1},
+		{ChainSize{Upserts: 1 << 30, Pairs: 3 << 30, Base: 8 << 30, UpsertsLine: 0}, RewriteTriggerFraction},
+		{ChainSize{Upserts: 1 << 30, Pairs: 3 << 30, Base: 8 << 30, UpsertsLine: 0}, 1},
+	} {
+		t.Logf("fraction %.1f, %+v: %q", c.f, c.s, RewriteDue(c.s, c.f))
 	}
 }
