@@ -33,8 +33,9 @@ type rewriteStageCall struct {
 
 type rewriteStub struct {
 	mu    sync.Mutex
-	calls []rewriteStageCall
-	plans []string
+	calls  []rewriteStageCall
+	plans  []string
+	floors []time.Time
 	// notDue is the tables PlanRewrite finds not due yet; refused those it
 	// refuses.
 	notDue, refused map[string]bool
@@ -115,6 +116,7 @@ func rewriteRig(t *testing.T, tables ...string) (*baselineSupervisor, refreshReq
 	planRewrite = func(_ context.Context, in reconstruct.RewritePlanInput) (*reconstruct.RewritePlan, error) {
 		rs.mu.Lock()
 		rs.plans = append(rs.plans, in.Table)
+		rs.floors = append(rs.floors, in.ChainStartFloor)
 		notDue, refused := rs.notDue[in.Table], rs.refused[in.Table]
 		rs.mu.Unlock()
 		if in.MaxLag <= 0 {
@@ -649,4 +651,65 @@ func TestRewriteJob_oneRunPerFolder(t *testing.T) {
 	}
 	close(rs.release)
 	sup.postRefresh.Wait()
+}
+
+// The daemon's own entry point, as the schedule and the interval loop call
+// it (with no TableDeltas on the request): the cycle sweeps the staging root
+// at its top, hands its fold the staged root and the lag bound of its
+// interval, and once the refresh is done the job runs, planning with the
+// chain start line that fold used.
+func TestTriggerRefresh_wiresTheRewriteJob(t *testing.T) {
+	for _, flag := range []bool{true, false} {
+		t.Run(fmt.Sprintf("flag=%v", flag), func(t *testing.T) {
+			folds := probeFolds(t)
+			mark := indexMark{events: 100, schemaChanges: 7}
+			stubIndexMark(t, &mark, true)
+			stubBucketListing(t)
+			stubCoverage(t, true, true)
+			stubLiveFloor(t, time.Now().Add(-12*time.Hour), true)
+			stubReadsFrom(t, chainStart, nil)
+			sup, req, rs := rewriteRig(t, "orders")
+			t.Cleanup(sup.postRefresh.Wait)
+			sup.rewriteJob = flag
+			sup.retainInForce = func() time.Duration { return 12 * time.Hour }
+			req.TableDeltas = false
+			unfinished := filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders", reconstruct.SnapshotDirName(chainStart)+"-000000")
+			if err := os.MkdirAll(unfinished, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const interval = 5 * time.Minute
+			if _, err := sup.TriggerRefresh(req, interval); err != nil {
+				t.Fatal(err)
+			}
+			waitForTerminalState(t, func() console.BaselineStatus { return sup.RefreshStatus("s") })
+			sup.postRefresh.Wait()
+			if _, err := os.Stat(unfinished); !os.IsNotExist(err) {
+				t.Error("the cycle did not sweep an unfinished stage")
+			}
+			cfgs := folds.all()
+			if len(cfgs) != 1 {
+				t.Fatalf("folded %d times", len(cfgs))
+			}
+			if !flag {
+				if cfgs[0].StagedRoot != "" || cfgs[0].RewriteMaxLag != 0 || len(rs.Plans()) != 0 {
+					t.Errorf("flag off: StagedRoot %q, RewriteMaxLag %s, plans %v", cfgs[0].StagedRoot, cfgs[0].RewriteMaxLag, rs.Plans())
+				}
+				return
+			}
+			lag, _ := rewriteMaxLagFor(interval)
+			if cfgs[0].StagedRoot != rewriteDirFor(req.BaselineDir) || cfgs[0].RewriteMaxLag != lag {
+				t.Errorf("the fold got StagedRoot %q, RewriteMaxLag %s; want %s, %s",
+					cfgs[0].StagedRoot, cfgs[0].RewriteMaxLag, rewriteDirFor(req.BaselineDir), lag)
+			}
+			if got := stagedTables(rs.Calls()); len(got) != 1 {
+				t.Fatalf("the job staged %v after the refresh, want orders", got)
+			}
+			rs.mu.Lock()
+			floors := append([]time.Time(nil), rs.floors...)
+			rs.mu.Unlock()
+			if cfgs[0].ChainStartFloor.IsZero() || len(floors) != 1 || !floors[0].Equal(cfgs[0].ChainStartFloor) {
+				t.Errorf("the job planned with chain start line %v, the refresh folded with %s", floors, cfgs[0].ChainStartFloor)
+			}
+		})
+	}
 }

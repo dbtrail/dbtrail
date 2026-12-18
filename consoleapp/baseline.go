@@ -194,6 +194,10 @@ type baselineSupervisor struct {
 	rewriteRuns  map[string]bool
 	rewriteLive  map[string]bool
 	rewriteRetry map[string]time.Time
+	// rewriteFloor is, per server id, the ChainStartFloor the last refresh
+	// cycle folded with: the job plans with it, so a chain the refresh is
+	// about to end for its start is not staged. Guarded by mu.
+	rewriteFloor map[string]time.Time
 	// postRefresh counts the goroutines that run what follows a refresh
 	// (the compaction's scan, the resolved pairs), which outlive the
 	// refresh's own status: a test waits on it before it restores a seam

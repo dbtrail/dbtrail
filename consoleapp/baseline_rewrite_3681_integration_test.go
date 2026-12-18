@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/reconstruct"
 	"github.com/dbtrail/dbtrail/internal/testutil"
@@ -222,9 +223,36 @@ func TestIntegrationRewriteJob_stagesAndTheNextRefreshAdopts_3681(t *testing.T) 
 	}
 
 	ev(400, at(31), 2, "1", `{"id":1,"status":"A2"}`)
-	rep := refresh(root, at(32), true, 0)
+	// The adopting refresh is the daemon's own cycle (runRefresh): its sweep
+	// keeps the finished stage, it hands the fold the staged root, and its
+	// published line says what it took. Its own size line is set out of reach,
+	// so only the stage can end the chain.
+	big := func() int64 { return 1 << 40 }
+	sup.sqlChainLine.Store(&big)
+	stubLiveFloor(t, h0.Add(-48*time.Hour), true)
+	logs := captureSlogFor(t)
+	sup.mu.Lock()
+	sup.refreshes["s"] = &console.BaselineStatus{State: "running"}
+	sup.mu.Unlock()
+	sup.runRefresh(req, at(32), interval)
+	if st := sup.RefreshStatus("s"); st.State != "succeeded" {
+		t.Fatalf("the adopting refresh: %+v", st)
+	}
+	repMu.Lock()
+	rep := lastReports[0]
+	repMu.Unlock()
 	if rep.DeltaStagedAdopted != stage {
 		t.Fatalf("the refresh after the job took %q, want the stage %s", rep.DeltaStagedAdopted, stage)
+	}
+	var published string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "baseline refresh: published") {
+			published = l
+		}
+	}
+	t.Logf("published line: %s", published)
+	if !strings.Contains(published, "staged_rewrites_taken=1") {
+		t.Errorf("the published line does not say the stage was taken: %q", published)
 	}
 	// The reference rewrites the table in line (an upserts line of one
 	// byte), as a refresh without the job does.
@@ -235,3 +263,4 @@ func TestIntegrationRewriteJob_stagesAndTheNextRefreshAdopts_3681(t *testing.T) 
 		t.Fatalf("after the adoption the table holds %v, the in-line rewrite %v, want %v", got, gotRef, want)
 	}
 }
+

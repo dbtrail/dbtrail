@@ -343,8 +343,11 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 		return fail("the table's key could not be read", err)
 	}
 	maxUp, maxRes, resolved := s.chainLines(req)
+	s.mu.Lock()
+	floor := s.rewriteFloor[req.ServerID]
+	s.mu.Unlock()
 	plan, err := planRewrite(s.ctx, reconstruct.RewritePlanInput{
-		Schema: c.schema, Table: c.table, BasePath: c.base, PKCols: cols, At: rewriteNow(),
+		Schema: c.schema, Table: c.table, BasePath: c.base, PKCols: cols, At: rewriteNow(), ChainStartFloor: floor,
 		MaxLag: lag, MaxChainUpserts: maxUp, MaxResolvedChainUpserts: maxRes, ChainResolved: resolved,
 	})
 	switch {

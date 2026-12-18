@@ -372,6 +372,16 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 		req.ChainStartFloor = s.chainStartFloor(req, at, interval)
 	}
 	if s.tableDeltas {
+		// For the rewrite job that runs after this cycle (#3681): the same
+		// line, so it does not stage a chain this rule ends.
+		s.mu.Lock()
+		if s.rewriteFloor == nil {
+			s.rewriteFloor = map[string]time.Time{}
+		}
+		s.rewriteFloor[req.ServerID] = req.ChainStartFloor
+		s.mu.Unlock()
+	}
+	if s.tableDeltas {
 		req.MaxChainUpserts, req.MaxResolvedChainUpserts, req.ChainResolved = s.chainLines(req)
 		req.StagedRoot, req.RewriteMaxLag = s.rewriteStaging(req, interval)
 	}
