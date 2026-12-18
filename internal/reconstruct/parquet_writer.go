@@ -826,6 +826,22 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 		}
 		return s, false, nil
 	}
+	if strings.EqualFold(strings.TrimSpace(col.MySQLType), "bit") {
+		// A BIT value from a row image is a number (go-mysql decodes BIT as an
+		// integer); the dump, and so the baseline, holds the column's bytes.
+		// Written as the number's text, 6 was stored as "6" (0x36) next to
+		// dump rows holding 0x06 (#3690). Text and bytes (a baseline row
+		// passing through) keep the handling below.
+		switch v.(type) {
+		case string, []byte:
+		default:
+			b, ok := baseline.BitBytes(v, col.DeclaredType)
+			if !ok {
+				return "", false, fmt.Errorf("column %q (%s): value %v (%T) has no exact BIT bytes, so the table is not published with it", col.Name, col.DeclaredType, v, v)
+			}
+			return "0x" + hex.EncodeToString(b), false, nil
+		}
+	}
 	switch t := v.(type) {
 	case string:
 		return t, false, nil
