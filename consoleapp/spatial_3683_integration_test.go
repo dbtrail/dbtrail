@@ -72,11 +72,12 @@ func TestIntegrationSpatialStaysOnMySQL(t *testing.T) {
 	}
 	// The list is the source's own: every function name in the spatial
 	// categories of its help tables that does not start with ST_ (matched by
-	// prefix) is on it. The JSON functions and the topics that are not
-	// functions (GEOMETRY HIERARCHY, SPATIAL INDEXES, ...) sit under the same
-	// root category on MySQL 8.0 and 8.4, and are left out.
+	// prefix) is on it. On MySQL 8.0.46 and 8.4.13 they are the categories
+	// under Spatial Functions (Geometry Constructors, MBR Functions, ...);
+	// the JSON functions and operators the help data files under MBR
+	// Functions are left out.
 	helpRows, err := srcDB.Query(`WITH RECURSIVE cats AS (
-		  SELECT help_category_id FROM mysql.help_category WHERE name = 'Geographic Features'
+		  SELECT help_category_id FROM mysql.help_category WHERE name = 'Spatial Functions'
 		  UNION ALL
 		  SELECT c.help_category_id FROM mysql.help_category c JOIN cats p ON c.parent_category_id = p.help_category_id)
 		SELECT DISTINCT t.name FROM mysql.help_topic t JOIN cats USING (help_category_id)`)
