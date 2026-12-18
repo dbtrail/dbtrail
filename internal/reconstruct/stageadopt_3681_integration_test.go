@@ -190,6 +190,7 @@ func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 		if !errors.As(err, &gap) {
 			t.Fatalf("the refresh over a rotated hour failed with something other than the gap: %v", err)
 		}
+		t.Logf("refused with the gap: %v", err)
 		if _, serr := os.Stat(filepath.Join(stage, "shop", "orders.parquet")); serr != nil {
 			t.Fatalf("a refused adopting refresh removed the stage: %v", serr)
 		}
@@ -198,5 +199,6 @@ func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 			t.Fatalf("%d reports", len(reps))
 		}
 		check(t, []string{"1=A2", "3=S2", "4=D"}, "published over the rotated hour", at(64))
+		t.Logf("published, adopted %q", reps[0].DeltaStagedAdopted)
 	}
 }
