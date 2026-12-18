@@ -478,10 +478,10 @@ func TestStagedRoot_onlyOnThePeriodicRefresh(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name          string
-		deltas, flag  bool
-		dir           string
-		interval      time.Duration
+		name         string
+		deltas, flag bool
+		dir          string
+		interval     time.Duration
 	}{
 		{"flag off", true, false, dir, rewriteTestInterval},
 		{"deltas off", false, true, dir, rewriteTestInterval},
@@ -562,8 +562,14 @@ func TestSweepRewriteStaging(t *testing.T) {
 		name string
 		set  func(*baselineSupervisor, *refreshRequest) time.Duration
 	}{
-		{"flag off", func(s *baselineSupervisor, _ *refreshRequest) time.Duration { s.rewriteJob = false; return rewriteTestInterval }},
-		{"deltas off", func(_ *baselineSupervisor, r *refreshRequest) time.Duration { r.TableDeltas = false; return rewriteTestInterval }},
+		{"flag off", func(s *baselineSupervisor, _ *refreshRequest) time.Duration {
+			s.rewriteJob = false
+			return rewriteTestInterval
+		}},
+		{"deltas off", func(_ *baselineSupervisor, r *refreshRequest) time.Duration {
+			r.TableDeltas = false
+			return rewriteTestInterval
+		}},
 		{"a day apart", func(*baselineSupervisor, *refreshRequest) time.Duration { return 24 * time.Hour }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -609,4 +615,3 @@ func TestSweepRewriteStaging(t *testing.T) {
 		}
 	})
 }
-
