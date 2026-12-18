@@ -73,7 +73,9 @@ jobs:
           load: true
           push: false
       - name: Start the image once
-        run: bash integrations/openeverest/smoke-image.sh openeverest-plugin:dry-run "${{ matrix.arch }}"
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: bash integrations/openeverest/smoke-image.sh openeverest-plugin:dry-run "$ARCH"
 
   dry-run-chart:
     if: github.event_name == 'pull_request'
@@ -103,17 +105,26 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
     steps:
+      # Every later checkout uses refs/tags/<tag>, never the bare name: a
+      # branch named like a tag must not be built and published. Here the
+      # name must be a release tag and must exist as a tag in this repository.
       - id: v
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "::error::\"$TAG\" is not a release tag such as v0.173.0"
             exit 1
           fi
+          version="${BASH_REMATCH[1]}"
+          if ! git ls-remote --exit-code "$REPO_URL" "refs/tags/$TAG" >/dev/null; then
+            echo "::error::there is no tag $TAG in this repository"
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # Each arch builds on its own runner and pushes an untagged image by digest;
   # `merge` tags the two digests as one multi-arch image (the pattern of
@@ -133,10 +144,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The tag's tree; checkout fails if the tag does not exist. A tag
-          # older than the plugin has no integrations/openeverest, and the
-          # build fails there.
-          ref: ${{ needs.version.outputs.tag }}
+          # The tag's tree, by its full ref. A tag older than the plugin has
+          # no integrations/openeverest, and the build fails there.
+          ref: refs/tags/${{ needs.version.outputs.tag }}
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
@@ -165,12 +175,13 @@ jobs:
       - name: Start the pushed image once
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected build digest: '$DIGEST'"; exit 1; }
-          bash integrations/openeverest/smoke-image.sh "${IMAGE}@${DIGEST}" "${{ matrix.arch }}"
-          mkdir -p "${{ runner.temp }}/digests"
-          touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
+          bash integrations/openeverest/smoke-image.sh "${IMAGE}@${DIGEST}" "$ARCH"
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -246,7 +257,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.version.outputs.tag }}
+          ref: refs/tags/${{ needs.version.outputs.tag }}
           persist-credentials: false
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
