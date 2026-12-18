@@ -2753,7 +2753,9 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   capture included, starts as usual. `GET /api/capabilities` keeps saying so
   to a full-access session after the log has scrolled away:
   `auth.monitoring_token` is `"on"`, `"off"` (none set) or
-  `"invalid: <reason>"`. A scoped session, the monitoring token included, is
+  `"invalid: <reason>"`, and while it is off a request refused with a Bearer
+  token that matches nothing logs a warning naming the reason, at most once
+  a minute. A scoped session, the monitoring token included, is
   not told.
 - The web interface compares SHA-256 digests of it and never writes it to
   disk. Audit records name its requests `monitoring-token`.

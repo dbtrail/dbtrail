@@ -428,9 +428,64 @@ done
 for k in BINTRAIL_CONSOLE_MONITORING_TOKEN BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE; do
   refused "console.env: $k is not set here: the web interface reads the monitoring token from the key monitoring-token of the Secret" --set console.env.$k=x
 done
-has "$notes" "get secret t -o jsonpath='{.data.monitoring-token}' | base64 -d; echo"
-hasnot "$notes" "monitoring-token: "
+has "$notes" "get secret t -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || echo 'the Secret has no key monitoring-token: the monitoring token is off' >&2"
+if grep -qE '^[[:space:]]*monitoring-token: ' <<<"$notes"; then fail "the notes hold a monitoring-token data line"; fi
 has "$(helm template t "$tmp/c" --set existingSecret=mine --show-only templates/notes.yaml)" "get secret mine -o jsonpath='{.data.monitoring-token}'"
+# An upgrade keeps the key, and adds it to a Secret made before it: the
+# Secret rendered with lookup replaced by what it would read back.
+upg() { # upg <dir> <dict args>
+  rm -rf "${tmp:?}/$1"; cp -R "$chart" "$tmp/$1"
+  sed -i.bak 's|(lookup "v1" "Secret" .Release.Namespace .Release.Name).data|(dict '"$2"')|' "$tmp/$1/templates/secret.yaml"
+  grep -qF "(dict $2)" "$tmp/$1/templates/secret.yaml" || fail "upg: the lookup in secret.yaml was not replaced"
+  helm template t "$tmp/$1" --show-only templates/secret.yaml
+}
+u=$(upg up1 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y"')
+for w in "index-password: aW5k" "web-password: d2Vi" "port-password: cG9y"; do count "$u" "$w" 1; done
+[[ "$(sed -n 's/^  monitoring-token: //p' <<<"$u" | base64 -d)" =~ ^[A-Za-z0-9]{32}$ ]] || fail "an upgrade from a Secret without monitoring-token does not add one of 32 letters and digits"
+u=$(upg up2 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y" "monitoring-token" "bW9u"')
+count "$u" "  monitoring-token: bW9u" 1
+# The words after install name the key and never hold its value, and the
+# command says so when the key is missing instead of printing an empty line.
+notes_src=$(cat "$chart/templates/NOTES.txt")
+hasnot "$notes_src" "lookup"
+hasnot "$notes_src" "b64dec"
+monline=$(grep -F "{.data.monitoring-token}" <<<"$notes" | sed 's/^ *//')
+mkdir -p "$tmp/bin"; printf '#!/bin/sh\nprintf %%s "$FAKE"\n' >"$tmp/bin/kubectl"; chmod +x "$tmp/bin/kubectl"
+out=$(FAKE=$(printf 'tok123' | base64) PATH="$tmp/bin:$PATH" sh -c "$monline" 2>&1) || true
+[ "$out" = tok123 ] || fail "the notes' command with the key prints '$out', not the token"
+out=$(FAKE='' PATH="$tmp/bin:$PATH" sh -c "$monline" 2>/dev/null) || true
+[ -z "$out" ] || fail "the notes' command without the key prints '$out' on standard output"
+out=$(FAKE='' PATH="$tmp/bin:$PATH" sh -c "$monline" 2>&1 >/dev/null) || true
+[ "$out" = "the Secret has no key monitoring-token: the monitoring token is off" ] || fail "the notes' command without the key says '$out'"
+# The variables only the chart sets are ones DBTrail reads.
+for v in $only_here; do
+  [[ $v == BINTRAIL_* ]] || continue
+  grep -rqF --include='*.go' --exclude='*_test.go' "\"$v\"" ../../consoleapp ../../internal || fail "$v is read by nothing in consoleapp or internal"
+done
+# The Secret's files are 0440: readable by the containers' group.
+count "$all" "fsGroup: 999" 2
+count "$ext" "fsGroup: 999" 1
+# A Secret of yours whose monitoring-token is one of its passwords is refused
+# where lookup reads the cluster (helm template cannot: lookup replaced here).
+ck() { # ck <dict args> <helm args...>: render with existingSecret's lookup given
+  local d=$1; shift
+  rm -rf "${tmp:?}/ck"; cp -R "$chart" "$tmp/ck"
+  sed -i.bak 's|(lookup "v1" "Secret" .Release.Namespace .Values.existingSecret).data|(dict '"$d"')|' "$tmp/ck/templates/checks.yaml"
+  grep -qF "(dict $d)" "$tmp/ck/templates/checks.yaml" || fail "ck: the lookup in checks.yaml was not replaced"
+  helm template t "$tmp/ck" "$@" 2>&1
+}
+pw='"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y"'
+for kv in index-password:aW5k web-password:d2ViCg== port-password:cG9y; do
+  if out=$(ck "$pw \"monitoring-token\" \"${kv#*:}\"" --set existingSecret=mine); then
+    fail "existingSecret with monitoring-token equal to ${kv%%:*} renders"
+  else
+    grep -qF "existingSecret: the key monitoring-token of the Secret mine is the same as its ${kv%%:*}" <<<"$out" || fail "monitoring-token equal to ${kv%%:*} is refused without saying so: $out"
+    said="${said:-}$out"$'\n'
+  fi
+done
+ck "$pw \"monitoring-token\" \"bW9u\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a monitoring-token of its own is refused"
+ck "$pw" --set existingSecret=mine >/dev/null || fail "existingSecret without monitoring-token is refused"
+ck "$pw \"monitoring-token\" \"cG9y\"" >/dev/null || fail "the chart's own Secret is checked as if it were existingSecret"
 # With replicas, only dbtrail-0 reaches 9091 of the router pods; every pod the
 # MySQL port. Off with port.networkPolicy false, none with 0.
 np=$(doc "$(helm template t "$chart" --set port.replicas=1)" NetworkPolicy t-port-routers)

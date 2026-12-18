@@ -366,6 +366,9 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 			admit(ctx)
 			return
 		}
+		if !viaCookie {
+			s.noteUnmatchedBearer()
+		}
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing or invalid token")
 	})
 }

@@ -140,7 +140,7 @@ spec:
             {{- end }}
             {{- include "dbtrail.memoryLimitEnv" (dict "name" "console" "resources" .Values.console.resources) | nindent 12 }}
             {{- include "dbtrail.env" (merge (deepCopy (.Values.console.env | default dict)) $console) | nindent 12 }}
-            # The read-only monitoring token (docs/kubernetes.md), from the
+            # The read-only monitoring token (README.md), from the
             # Secret's key monitoring-token. Not in console.env: set both
             # ways, the web interface would turn the token off.
             - name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE
