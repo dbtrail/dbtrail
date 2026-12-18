@@ -200,7 +200,10 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		after := reasons()
 		t.Logf("%s\n  source:      %v %v\n  routed port: %v %v %v (veto +%d, copy_refused +%d)", c.stmt, want, wantErr, sides, got, err,
 			after["veto"]-before["veto"], after["copy_refused"]-before["copy_refused"])
-		if c.by != "" {
+		if c.by != "" && !(len(c.args) > 0 && wantErr != nil) {
+			// A prepared statement the source refuses to prepare never
+			// reaches the router: no veto is counted for it.
+			//
 			// Held by a veto, before the copy is tried. Which veto is the
 			// readrouter.Veto check above: the port reads the statement with
 			// the same list. The copy that fails on a call and hands it to
@@ -285,10 +288,11 @@ func spatialNamesMatchMySQL(t *testing.T, srcDB *sql.DB) {
 	if len(arity) != len(readrouter.SpatialFunctionNames()) {
 		t.Errorf("the veto lists %v; this test counts the arguments of %d names", readrouter.SpatialFunctionNames(), len(arity))
 	}
-	// MariaDB's names are no function of MySQL 8: 1305 whatever the count.
+	// MariaDB's names are no function of MySQL 8: 1305 whatever the count,
+	// or 1064 for the two its grammar reserves as words (CONTAINS, SRID).
 	for _, name := range readrouter.MariaDBSpatialFunctionNames() {
-		if _, err := srcDB.Exec("SELECT " + name + "(NULL)"); mysqlCode(err) != 1305 {
-			t.Errorf("SELECT %s(NULL) on MySQL: %v, want 1305 (a function it does not have)", name, err)
+		if _, err := srcDB.Exec("SELECT " + name + "(NULL)"); mysqlCode(err) != 1305 && mysqlCode(err) != 1064 {
+			t.Errorf("SELECT %s(NULL) on MySQL: %v, want 1305 or 1064 (a function it does not have)", name, err)
 		}
 	}
 	// The list is the source's own: every function name in the spatial
