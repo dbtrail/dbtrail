@@ -319,6 +319,17 @@ func TestTableDeltaCompactReason_1718(t *testing.T) {
 		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%s: reason = %q, want it to contain %q", c.name, got, c.want)
 		}
+		// The same case through the hard reasons alone (#3681): the same
+		// text, except the size rule and S3 (checked by the caller), which
+		// it never gives.
+		hard := chainHardReason(c.prev, c.gap, at, !c.noAnchor, c.reserved, time.Time{}, time.Time{})
+		wantHard := got
+		if c.want == "passed 50%" || c.want == "S3" {
+			wantHard = ""
+		}
+		if hard != wantHard {
+			t.Errorf("%s: hard reason = %q, want %q", c.name, hard, wantHard)
+		}
 	}
 }
 

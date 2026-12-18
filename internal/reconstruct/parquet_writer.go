@@ -382,7 +382,8 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 		for i, c := range in.PKCols {
 			keys[i] = c.Name
 		}
-		keyidx.WriteBeside(ctx, in.Schema, in.Table, path, keys, in.DuckDBTuning)
+		res := keyidx.WriteBeside(ctx, in.Schema, in.Table, path, keys, in.DuckDBTuning)
+		rep.keyIndex = &res
 	}
 	// A PostgreSQL table's own key index (#3085): it holds each key's text,
 	// whether the file stores the key as text or as a number.
