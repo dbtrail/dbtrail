@@ -170,6 +170,8 @@ var vetoes = []struct {
 	name string
 	re   *regexp.Regexp
 }{
+	// First, so a statement it holds is said to be held by it (spatialnames.go).
+	{vetoSpatial, spatialCall},
 	{"GROUP_CONCAT", regexp.MustCompile(`(?i)\bgroup_concat` + callOpen)}, // MySQL cuts at group_concat_max_len
 	// NOW(), CURDATE(), UTC_TIMESTAMP() and UTC_DATE() the copy has with
 	// MySQL's values (sqlsandbox's macros, #2611), next to no arithmetic but

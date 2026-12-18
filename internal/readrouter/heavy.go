@@ -19,7 +19,7 @@ package readrouter
 // MySQL stops and the copy may not, JSON, MATCH, BINARY, COLLATE, a CAST to
 // SIGNED or UNSIGNED, DIV, a date read from text, a DATEDIFF or
 // TIMESTAMPDIFF the copy is not sent as its macro, a DATE_ADD or an AVG the
-// rewrite refuses), and RAND and UUID. Nor an AVG of what the copy does not
+// rewrite refuses, a spatial function), and RAND and UUID. Nor an AVG of what the copy does not
 // average as MySQL does (text, a date, an expression whose type on the copy may
 // not be MySQL's): the copy's macro refuses it as the statement is prepared
 // (sqlsandbox.AvgRefusal). A veto added to the list is held to by default: it

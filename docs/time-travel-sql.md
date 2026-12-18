@@ -717,7 +717,11 @@ The decision, in order, for every statement:
    `FROM_UNIXTIME` and outside the rule below, an `AVG` outside the rule below and MariaDB's `MEDIAN`, a whole number written from
    9223372036854775808 up, `RAND`, user and system
    variables, locking reads, `information_schema`, full-text `MATCH`,
-   JSON functions and the `->`/`->>` operators, a backslash inside a string
+   JSON functions and the `->`/`->>` operators, MySQL's spatial functions
+   (every `ST_` function, `Point`, `LineString`, `Polygon`, `MultiPoint`,
+   `MultiLineString`, `MultiPolygon`, `GeomCollection`, `GeometryCollection`
+   and the `MBR` functions: the copy holds a spatial column as MySQL's stored
+   bytes in a plain `BLOB`), a backslash inside a string
    literal, optimizer hints), and a backtick-quoted name the port will not
    rewrite for the copy (see "Two things are translated" below): **MySQL**.
    So are three spellings the copy always refuses, so that it is not tried
@@ -1092,7 +1096,7 @@ The decision, in order, for every statement:
    string, a backslash in a string, `||`, `^`, `--`, `#`, `$...$`, a word the
    copy reserves, a variable, `USER()` and the other session functions,
    `FOUND_ROWS`, the clock forms above, `RAND`, a locking read, `INTO`, the
-   system schemas, `WITH RECURSIVE`, JSON, `MATCH`, `REGEXP`, `SOUNDS LIKE`,
+   system schemas, `WITH RECURSIVE`, JSON, spatial functions, `MATCH`, `REGEXP`, `SOUNDS LIKE`,
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
    functions the copy is not sent as its own. So is an `AVG`, anywhere in

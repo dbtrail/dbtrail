@@ -230,6 +230,9 @@ func TestVeto_everyVetoStillFiresOnBacktickStatements(t *testing.T) {
 		"SELECT SUBSTRING(`name`, 0, 2) FROM `t`":           vetoSubstring,
 		"SELECT LEFT(`name`, -1) FROM `t`":                  vetoLeftRight,
 		"SELECT RIGHT(`t`.`name`, `n`) FROM `t`":            vetoLeftRight,
+		"SELECT `ST_AsText` (`g`) FROM `t`":                 vetoSpatial,
+		"SELECT `db`.`Point`(`x`, `y`) FROM `t`":            vetoSpatial,
+		"SELECT `st_name`, `point` FROM `t`":                "",
 	}
 	seen := map[string]bool{}
 	for stmt, want := range cases {
