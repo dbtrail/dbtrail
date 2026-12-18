@@ -74,7 +74,7 @@ func TestReadMonitoringToken(t *testing.T) {
 			case c.file != "":
 				t.Setenv(monitoringTokenFileEnv, writeTokenFile(t, c.file))
 			}
-			got, problem := readMonitoringToken()
+			got, source, problem := readMonitoringToken()
 			if got != c.want {
 				t.Errorf("token = %q, want %q", got, c.want)
 			}
@@ -82,10 +82,23 @@ func TestReadMonitoringToken(t *testing.T) {
 				if problem != "" {
 					t.Errorf("unexpected problem: %s", problem)
 				}
+				if got == "" && source != "" {
+					t.Errorf("nothing set, source = %q, want \"\"", source)
+				}
 				return
 			}
 			if got != "" || !strings.Contains(problem, c.problemHas) {
 				t.Errorf("token %q, problem %q; want no token and a problem containing %q", got, problem, c.problemHas)
+			}
+			// Every problem starts with where the value came from, its
+			// dbtrail.cnf key included: the file when _FILE is set, else the
+			// variable.
+			wantSource := monitoringTokenEnv + " (console-monitoring-token in dbtrail.cnf)"
+			if c.file != "" || c.noFile {
+				wantSource = "the file " + monitoringTokenFileEnv + " names (console-monitoring-token-file in dbtrail.cnf)"
+			}
+			if source != wantSource || !strings.HasPrefix(problem, wantSource) {
+				t.Errorf("source %q, problem %q; want both to name %q", source, problem, wantSource)
 			}
 		})
 	}
@@ -100,17 +113,19 @@ func TestResolveMonitoringTokenLogsTheProblem(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	clearMonitoringEnv(t)
-	if tok, problem := resolveMonitoringToken(); tok != "" || problem != "" || buf.Len() != 0 {
+	if tok, _, problem := resolveMonitoringToken(); tok != "" || problem != "" || buf.Len() != 0 {
 		t.Fatalf("nothing set: (%q, %q), log %q; want nothing", tok, problem, buf.String())
 	}
 	t.Setenv(monitoringTokenEnv, "Bearer mon-tok")
-	tok, problem := resolveMonitoringToken()
+	tok, _, problem := resolveMonitoringToken()
 	if tok != "" || problem == "" {
 		t.Fatalf("(%q, %q), want off with a problem", tok, problem)
 	}
+	// ERROR, so --log-level error still shows a credential the operator set
+	// and DBTrail turned off.
 	log := buf.String()
-	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "monitoring token is set but cannot be used") || !strings.Contains(log, monitoringTokenEnv) {
-		t.Errorf("log = %q, want a WARN naming the token and %s", log, monitoringTokenEnv)
+	if !strings.Contains(log, "level=ERROR") || !strings.Contains(log, "monitoring token is set but cannot be used") || !strings.Contains(log, monitoringTokenEnv) {
+		t.Errorf("log = %q, want an ERROR naming the token and %s", log, monitoringTokenEnv)
 	}
 }
 
@@ -120,8 +135,8 @@ func TestResolveMonitoringTokenLogsTheProblem(t *testing.T) {
 func TestWatchHandsTheMonitoringTokenToTheConsole(t *testing.T) {
 	clearConsoleEnv(t)
 	clearMonitoringEnv(t)
-	saved, savedProblem := upMonitoringToken, upMonTokenProblem
-	t.Cleanup(func() { upMonitoringToken, upMonTokenProblem = saved, savedProblem })
+	saved, savedProblem, savedSource := upMonitoringToken, upMonTokenProblem, upMonTokenSource
+	t.Cleanup(func() { upMonitoringToken, upMonTokenProblem, upMonTokenSource = saved, savedProblem, savedSource })
 	const dsn = "user:pass@tcp(127.0.0.1:3306)/binlog_index"
 
 	t.Setenv(monitoringTokenFileEnv, writeTokenFile(t, "watch-mon-tok\n"))
@@ -138,6 +153,9 @@ func TestWatchHandsTheMonitoringTokenToTheConsole(t *testing.T) {
 	}
 	if cfg.MonitoringToken != "watch-mon-tok" || cfg.MonitoringTokenProblem != "" {
 		t.Fatalf("console.Config = (%q, %q), want (watch-mon-tok, \"\")", cfg.MonitoringToken, cfg.MonitoringTokenProblem)
+	}
+	if !strings.Contains(cfg.MonitoringTokenSource, monitoringTokenFileEnv) {
+		t.Fatalf("console.Config.MonitoringTokenSource = %q, want it to name %s", cfg.MonitoringTokenSource, monitoringTokenFileEnv)
 	}
 
 	// An unusable value leaves the token off with its reason; resolving does
@@ -177,8 +195,14 @@ func TestWatchRefusesAMonitoringTokenEqualToTheAccessToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upConsoleConfig: %v", err)
 	}
-	if _, err := console.New(cfg); err == nil || !strings.Contains(err.Error(), "same as the access token") {
+	_, err = console.New(cfg)
+	if err == nil || !strings.Contains(err.Error(), "same as the access token") {
 		t.Fatalf("console.New = %v, want the refusal that stops watch", err)
+	}
+	// The refusal names where the value came from, so the operator edits
+	// the right place.
+	if !strings.Contains(err.Error(), "the monitoring token from "+monitoringTokenEnv+" (console-monitoring-token in dbtrail.cnf)") {
+		t.Errorf("refusal %q does not name the variable the value came from", err)
 	}
 }
 

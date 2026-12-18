@@ -19,39 +19,44 @@ const (
 	monitoringTokenFileEnv = "BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE"
 )
 
-// readMonitoringToken returns the monitoring token, and "" for both when none
-// is set.
+// readMonitoringToken returns the monitoring token and where it was read
+// from, and "" for all three when none is set.
 //
 // A value that cannot be used (an unreadable file, an empty one, two lines,
 // both names set, or a character that is not printable ASCII: a space inside
 // it, a byte-order mark, a control character) comes back as token "" and the
-// reason in problem, naming where the value came from. The token is then off.
-// It is never a reason to stop: the process that reads it may also be the
-// one capturing changes, and capture must not stop over a monitoring
-// credential, the rule the managed MCP token and the router's status token
-// follow. console.New refuses a value with spaces, so a value that reached
-// it with one inside would stop `watch` entirely; this check keeps that from
-// happening.
+// reason in problem, which starts with where the value came from. The token
+// is then off. It is never a reason to stop: the process that reads it may
+// also be the one capturing changes, and capture must not stop over a
+// monitoring credential, the rule the managed MCP token and the router's
+// status token follow. console.New refuses a value with spaces, so a value
+// that reached it with one inside would stop `watch` entirely; this check
+// keeps that from happening.
 //
 // A usable value equal to the access token or the managed MCP token is a
-// different case, and console.New refuses to start on it: that value would
-// get more than read access.
-func readMonitoringToken() (token, problem string) {
+// different case, and console.New refuses to start on it, naming source:
+// that value would get more than read access.
+func readMonitoringToken() (token, source, problem string) {
+	source = monitoringTokenSource()
 	tok, err := readStatusToken(monitoringTokenEnv, monitoringTokenFileEnv)
 	if err != nil {
-		return "", err.Error()
+		// readStatusToken is shared with the router status tokens and its
+		// messages stay as they are; the source is said in front of them.
+		return "", source, source + ": " + err.Error()
 	}
 	if tok == "" {
-		return "", ""
+		return "", "", ""
 	}
 	if i := strings.IndexFunc(tok, func(r rune) bool { return r < 0x21 || r > 0x7e }); i >= 0 {
 		r := []rune(tok[i:])[0]
-		return "", fmt.Sprintf("%s holds a character a token cannot have (%U at byte %d): a token is printable ASCII with no spaces", monitoringTokenSource(), r, i)
+		return "", source, fmt.Sprintf("%s holds a character a token cannot have (%U at byte %d): a token is printable ASCII with no spaces", source, r, i)
 	}
-	return tok, ""
+	return tok, source, ""
 }
 
-// monitoringTokenSource names where the value was read from, for a warning.
+// monitoringTokenSource names where the value is read from: the file the
+// _FILE variable names when it is set (it is read first), else the variable.
+// Each comes with its dbtrail.cnf key, the other place the same name is set.
 func monitoringTokenSource() string {
 	if os.Getenv(monitoringTokenFileEnv) != "" {
 		return "the file " + monitoringTokenFileEnv + " names (console-monitoring-token-file in dbtrail.cnf)"
@@ -60,15 +65,17 @@ func monitoringTokenSource() string {
 }
 
 // resolveMonitoringToken reads the token and logs why it is off when a value
-// was set but cannot be used. The problem is also handed to the web
-// interface (console.Config.MonitoringTokenProblem), which reports it to
-// full-access sessions in GET /api/capabilities, so the operator can find it
-// after the startup log has scrolled away.
-func resolveMonitoringToken() (token, problem string) {
-	token, problem = readMonitoringToken()
+// was set but cannot be used. Error, not Warn: the operator set a credential
+// and DBTrail turned it off, the same level the console gives a managed MCP
+// token file it cannot read, so --log-level error still shows it. The
+// problem is also handed to the web interface (console.Config.
+// MonitoringTokenProblem), which reports it to full-access sessions in GET
+// /api/capabilities after the startup log has scrolled away.
+func resolveMonitoringToken() (token, source, problem string) {
+	token, source, problem = readMonitoringToken()
 	if problem != "" {
-		slog.Warn("console: the monitoring token is set but cannot be used, so it is off: programs that send it get 401 until it is corrected and DBTrail restarts; everything else starts as usual",
+		slog.Error("console: the monitoring token is set but cannot be used, so it is off: programs that send it get 401 until it is corrected and DBTrail restarts; everything else starts as usual",
 			"reason", problem)
 	}
-	return token, problem
+	return token, source, problem
 }

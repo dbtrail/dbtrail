@@ -94,6 +94,7 @@ var (
 	upConsoleToken          string
 	upMonitoringToken       string // BINTRAIL_CONSOLE_MONITORING_TOKEN(_FILE); no flag
 	upMonTokenProblem       string // why a set monitoring token is off
+	upMonTokenSource        string // where the monitoring token was read from
 	upConsoleBaselineDir    string
 	upConsoleBaselineS3     string
 	upConsoleBaselineRetain string
@@ -1359,7 +1360,7 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	// The read-only monitoring token: environment or file only, no flag. A
 	// value that cannot be used is warned about and left off; this process
 	// captures, and must not stop over it (readMonitoringToken).
-	upMonitoringToken, upMonTokenProblem = resolveMonitoringToken()
+	upMonitoringToken, upMonTokenSource, upMonTokenProblem = resolveMonitoringToken()
 	if !cmd.Flags().Changed("baseline-dir") {
 		if v := os.Getenv("BINTRAIL_CONSOLE_BASELINE_DIR"); v != "" {
 			upConsoleBaselineDir = v
@@ -2501,6 +2502,8 @@ type consoleOpts struct {
 	MonitoringToken string
 	// MonitoringTokenProblem is console.Config.MonitoringTokenProblem.
 	MonitoringTokenProblem string
+	// MonitoringTokenSource is console.Config.MonitoringTokenSource.
+	MonitoringTokenSource string
 	// FillsCopyMirrors is console.Config.FillsCopyMirrors.
 	FillsCopyMirrors bool
 	// CopyMirror is console.Config.CopyMirror.
@@ -2537,8 +2540,9 @@ func upConsoleOpts() consoleOpts {
 		PGRouterURL:      upPGRouterURL,
 		PGRouterURLError: upPGRouterURLError,
 		PGRouterToken:    upPGRouterToken,
-		// Why a monitoring token that was set is off.
+		// Why a monitoring token that was set is off, and where it was read.
 		MonitoringTokenProblem: upMonTokenProblem,
+		MonitoringTokenSource:  upMonTokenSource,
 	}
 }
 
@@ -2626,6 +2630,7 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		// The read-only monitoring token (monitoring_token.go).
 		MonitoringToken:        opts.MonitoringToken,
 		MonitoringTokenProblem: opts.MonitoringTokenProblem,
+		MonitoringTokenSource:  opts.MonitoringTokenSource,
 		// What this daemon's own capture watches (#1802).
 		BootCaptureFilter: bootCaptureFilter(),
 		// The Overview asks the source whether capture is caught up (#1794).

@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -54,16 +56,31 @@ const monitoringTokenActor = "monitoring-token"
 // token first, so a request carrying the shared value would be let in with
 // full access, and the operator who set it believing it read-only would not
 // know.
-var errMonitoringTokenIsAccessToken = errors.New("the monitoring token (BINTRAIL_CONSOLE_MONITORING_TOKEN) is the same as the access token (--token / BINTRAIL_CONSOLE_TOKEN): a request carrying it would get full access, not read-only access. Set a different value")
+var errMonitoringTokenIsAccessToken = errors.New("it is the same as the access token (--token / BINTRAIL_CONSOLE_TOKEN): a request carrying it would get full access, not read-only access. Set a different value")
 
 // errMonitoringTokenIsMCPToken is the same refusal for the managed MCP token:
 // /mcp would accept the value with its read tools, which serve row data, so a
 // monitoring program holding it would read far more than capture status.
-var errMonitoringTokenIsMCPToken = errors.New("the monitoring token (BINTRAIL_CONSOLE_MONITORING_TOKEN) is the same as the managed MCP token: /mcp would accept it and serve row data, not read-only status. Set a different value")
+var errMonitoringTokenIsMCPToken = errors.New("it is the same as the managed MCP token: /mcp would accept it and serve row data, not read-only status. Set a different value")
 
 // errMonitoringTokenIsLocalToken is the same refusal for the token New makes
 // for commands on this machine (LocalAccess), which also gets full access.
-var errMonitoringTokenIsLocalToken = errors.New("the monitoring token (BINTRAIL_CONSOLE_MONITORING_TOKEN) is the same as the token for commands on this machine: a request carrying it would get full access, not read-only access. Set a different value")
+var errMonitoringTokenIsLocalToken = errors.New("it is the same as the token for commands on this machine: a request carrying it would get full access, not read-only access. Set a different value")
+
+// defaultMonitoringTokenSource names the value when the caller of New did not
+// say where it came from (Config.MonitoringTokenSource).
+const defaultMonitoringTokenSource = "BINTRAIL_CONSOLE_MONITORING_TOKEN"
+
+// monitoringStartError is New's refusal to start over the monitoring token,
+// naming where the value came from (the variable, the file the _FILE
+// variable names, or the dbtrail.cnf key), so the operator edits the right
+// place. errors.Is still finds the sentinel.
+func monitoringStartError(source string, err error) error {
+	if source == "" {
+		source = defaultMonitoringTokenSource
+	}
+	return fmt.Errorf("the monitoring token from %s: %w", source, err)
+}
 
 // errMonitoringTokenSpaces refuses a value with spaces or line breaks around
 // or inside it. An HTTP client trims the header value it sends, so a token
@@ -71,7 +88,11 @@ var errMonitoringTokenIsLocalToken = errors.New("the monitoring token (BINTRAIL_
 // never match, and the program would get 401 with nothing saying why. The
 // command-line layer trims a value read from the environment or a file before
 // it gets here; this guards every other caller of New.
-var errMonitoringTokenSpaces = errors.New("the monitoring token has spaces or line breaks in it: a token is one word on one line")
+var errMonitoringTokenSpaces = errors.New("it has spaces or line breaks in it: a token is one word on one line")
+
+// monitoringNoRouteMessage is the 404 for a monitoring-token GET to a path
+// that is no /api route (a typo in the program's configuration).
+const monitoringNoRouteMessage = "no such route: the monitoring token reads GET /api/servers and GET /api/servers/{id}/monitor, among other servers:read and status:read routes"
 
 // monitoringToken is the configured monitoring token: its SHA-256 digest
 // (the value itself is not kept, the same as the managed MCP token) and the
@@ -155,14 +176,31 @@ var monitoringRefusedRoutes = []monitoringRefusal{
 	{"/api/servers/{}/baseline/estimate", "forbidden: the monitoring token does not query the source database (this route reads the source's catalog on every call)", "monitoring_token_source_query"},
 }
 
-// monitoringRouteRefusal returns the refusal for path, if it is one of
-// monitoringRefusedRoutes, matched by segments like apiRoutePerms (a
-// placeholder never spans depths). path is the decoded URL path, so an
-// encoded slash ("verify%2Fexplain") matches the route it spells.
-func monitoringRouteRefusal(path string) (monitoringRefusal, bool) {
-	segs := strings.Split(strings.Trim(path, "/"), "/")
+// monitoringRouteRefusal returns the refusal for the request's path, if it is
+// one of monitoringRefusedRoutes, matched by segments like apiRoutePerms (a
+// placeholder never spans depths).
+//
+// An encoded slash can be read two ways, and the router and this check must
+// not disagree, so both are tried:
+//   - the decoded path, where "verify%2Fexplain" is two segments and spells
+//     the route;
+//   - the escaped path split on real slashes, each segment then unescaped,
+//     the way http.ServeMux matches: there "a%2Fb" is ONE id segment, so
+//     /api/servers/a%2Fb/verify/explain reaches the explain handler with id
+//     "a/b". The decoded path alone would count it as six segments and let
+//     it through.
+func monitoringRouteRefusal(u *url.URL) (monitoringRefusal, bool) {
+	decoded := strings.Split(strings.Trim(u.Path, "/"), "/")
+	var routed []string
+	for _, seg := range strings.Split(strings.Trim(u.EscapedPath(), "/"), "/") {
+		s, err := url.PathUnescape(seg)
+		if err != nil {
+			s = seg
+		}
+		routed = append(routed, s)
+	}
 	for _, rr := range monitoringRefusedRoutes {
-		if segmentsMatch(rr.pattern, segs) {
+		if segmentsMatch(rr.pattern, decoded) || segmentsMatch(rr.pattern, routed) {
 			return rr, true
 		}
 	}

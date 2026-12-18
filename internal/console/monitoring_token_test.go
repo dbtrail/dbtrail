@@ -35,6 +35,11 @@ const (
 	// monTestDSNSecret is the registry server's index password: no answer
 	// to the monitoring token may carry it.
 	monTestDSNSecret = "mon-dsn-secret-pw"
+	// monTestSourceSecret and monTestRouteSecret are the passwords of the
+	// server's capture account and forwarding account: no answer to the
+	// monitoring token may carry them either.
+	monTestSourceSecret = "mon-source-secret-pw"
+	monTestRouteSecret  = "mon-route-secret-pw"
 )
 
 // countingVerifyCtrl records Explain calls, so a test can tell a refused
@@ -66,7 +71,12 @@ func newMonitoringServerVerify(t *testing.T) (*Server, string, *countingVerifyCt
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := reg.Add(ServerEntry{Name: "prod", DSN: "u:" + monTestDSNSecret + "@tcp(127.0.0.1:9)/bintrail_index"})
+	e, err := reg.Add(ServerEntry{
+		Name:      "prod",
+		DSN:       "u:" + monTestDSNSecret + "@tcp(127.0.0.1:9)/bintrail_index",
+		SourceDSN: "repl:" + monTestSourceSecret + "@tcp(127.0.0.1:9)/",
+		RouteDSN:  "fwd:" + monTestRouteSecret + "@tcp(127.0.0.1:9)/app",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,6 +235,22 @@ var monitoringReviewedRoutes = []string{
 	"/api/capabilities",
 }
 
+// monitoringReviewedAnswer200 are the reviewed routes that answer 200 on the
+// test server, which has no live database: the leak check below reads a real
+// answer on these, not an error page. The others answer an error there (the
+// index or the source cannot be reached), and their status is logged.
+var monitoringReviewedAnswer200 = []string{
+	"/api/servers",
+	"/api/servers/{}",
+	"/api/servers/{}/monitor",
+	"/api/servers/{}/first-run",
+	"/api/capabilities",
+	"/api/capture-status",
+	"/api/servers/{}/hidden",
+	"/api/servers/{}/backup-schedule",
+	"/api/servers/{}/verify",
+}
+
 // monitoringGrantReaches reports whether the token's policy lets a route
 // with this permission through authzMiddleware.
 func monitoringGrantReaches(p ext.Permission) bool {
@@ -297,13 +323,26 @@ func TestMonitoringTokenRouteTableIsReviewed(t *testing.T) {
 				t.Errorf("GET %s got another route's refusal: %s", rp.pattern, body)
 			}
 		}
-		if strings.Contains(body, monTestDSNSecret) {
-			t.Errorf("GET %s answered the monitoring token with the index password: %s", rp.pattern, body)
+		t.Logf("reviewed GET %s answered the monitoring token %d", rp.pattern, rec.Code)
+		if slices.Contains(monitoringReviewedAnswer200, rp.pattern) && rec.Code != http.StatusOK {
+			t.Errorf("GET %s = %d %s, want 200: the leak check needs a real answer", rp.pattern, rec.Code, body)
+		}
+		// The index, capture and forwarding passwords, the access token and
+		// the monitoring token itself.
+		for _, secret := range []string{monTestDSNSecret, monTestSourceSecret, monTestRouteSecret, monTestAccess, monTestToken} {
+			if strings.Contains(body, secret) {
+				t.Errorf("GET %s answered the monitoring token with the secret %q: %s", rp.pattern, secret, body)
+			}
 		}
 	}
 	for _, p := range monitoringReviewedRoutes {
 		if !used[p] {
 			t.Errorf("monitoringReviewedRoutes lists %s, which is not a GET route the grant reaches", p)
+		}
+	}
+	for _, p := range monitoringReviewedAnswer200 {
+		if !reviewed[p] {
+			t.Errorf("monitoringReviewedAnswer200 lists %s, which is not a reviewed route", p)
 		}
 	}
 	for _, rr := range monitoringRefusedRoutes {
@@ -360,10 +399,20 @@ func TestMonitoringTokenRefusedRoutes(t *testing.T) {
 		{"/api/servers/other-id/verify/explain" + q, "monitoring_token_row_data"},
 		{"/api/servers/" + id + "/baseline/estimate", "monitoring_token_source_query"},
 		{"/api/servers/" + id + "/baseline%2Festimate", "monitoring_token_source_query"},
+		// An encoded slash INSIDE the id: http.ServeMux routes it as one
+		// segment (id "a/b"), so the explain handler would run; the decoded
+		// path alone counts six segments and would not match.
+		{"/api/servers/a%2Fb/verify/explain" + q, "monitoring_token_row_data"},
+		{"/api/servers/a%2Fb/baseline/estimate", "monitoring_token_source_query"},
 	} {
 		before := len(sink.all())
 		rec := monDo(t, srv, "GET", c.path, monTestToken, "")
-		rr, _ := monitoringRouteRefusal(strings.SplitN(strings.ReplaceAll(c.path, "%2F", "/"), "?", 2)[0])
+		var rr monitoringRefusal
+		for _, x := range monitoringRefusedRoutes {
+			if x.reason == c.reason {
+				rr = x
+			}
+		}
 		if rec.Code != http.StatusForbidden || rr.reason != c.reason || !strings.Contains(rec.Body.String(), rr.message) {
 			t.Errorf("GET %s = %d %s, want 403 with the %s refusal", c.path, rec.Code, rec.Body, c.reason)
 		}
@@ -726,6 +775,109 @@ func TestMonitoringTokenRefusalsAreLogged(t *testing.T) {
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("log lacks %q:\n%s", want, log)
+		}
+	}
+	// authzMiddleware's permission denial names who was denied.
+	buf.Reset()
+	monDo(t, srv, "GET", "/api/events", monTestToken, "")
+	log = buf.String()
+	for _, want := range []string{"request denied by session policy", "missing_permission=query:execute", "actor=" + monitoringTokenActor} {
+		if !strings.Contains(log, want) {
+			t.Errorf("permission-denial log lacks %q:\n%s", want, log)
+		}
+	}
+}
+
+// TestMonitoringTokenTypoRouteIs404: a GET to a path that is no /api route
+// (a typo in the program's configuration) answers the monitoring token 404
+// with what it can read, logs a WARN naming it, and keeps the audit row. The
+// handler never runs (fail closed). Every other scoped session keeps the 403
+// and the ERROR it had: for them an unclassified path is a route someone
+// forgot to classify.
+func TestMonitoringTokenTypoRouteIs404(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	sink := installFakeSink(t)
+
+	srv, id := newMonitoringServer(t)
+	for _, path := range []string{"/api/server", "/api/servers/" + id + "/monitors", "/api/servers/" + id + "/monitor/extra/depth"} {
+		before := len(sink.all())
+		rec := monDo(t, srv, "GET", path, monTestToken, "")
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), monitoringNoRouteMessage) {
+			t.Errorf("monitoring token GET %s = %d %s, want 404 with the no-route message", path, rec.Code, rec.Body)
+		}
+		evs := sink.all()
+		if len(evs) != before+1 || evs[len(evs)-1].Actor != monitoringTokenActor || evs[len(evs)-1].Detail["reason"] != "unclassified_route" {
+			t.Errorf("GET %s audit = %+v, want one unclassified_route row by %s", path, evs[before:], monitoringTokenActor)
+		}
+	}
+	log := buf.String()
+	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "monitoring token asked for a path that is no /api route") || !strings.Contains(log, "actor="+monitoringTokenActor) {
+		t.Errorf("log = %q, want a WARN naming the monitoring token", log)
+	}
+	if strings.Contains(log, "unclassified /api route refused for a scoped session") {
+		t.Errorf("the monitoring token's typo was logged as the scoped-session ERROR: %s", log)
+	}
+
+	// Another scoped session: unchanged, 403 and the ERROR.
+	buf.Reset()
+	scoped, _, err := srv.sessions.IssueWithPolicy("viewer", &ext.AccessPolicy{Permissions: []ext.Permission{ext.PermServersRead}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := monDo(t, srv, "GET", "/api/server", scoped, "")
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "no authorization policy") {
+		t.Errorf("scoped session GET /api/server = %d %s, want the 403 it always had", rec.Code, rec.Body)
+	}
+	if !strings.Contains(buf.String(), "level=ERROR") || !strings.Contains(buf.String(), "unclassified /api route refused for a scoped session") {
+		t.Errorf("scoped session log = %q, want the ERROR it always had", buf.String())
+	}
+}
+
+// TestMonitoringTokenStartRefusalsNameTheSource: every refusal to start names
+// where the value came from, as the caller of New said it (the variable, the
+// file, the dbtrail.cnf key), and BINTRAIL_CONSOLE_MONITORING_TOKEN when the
+// caller said nothing.
+func TestMonitoringTokenStartRefusalsNameTheSource(t *testing.T) {
+	const src = "the file BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE names (console-monitoring-token-file in dbtrail.cnf)"
+	mcpPath := filepath.Join(t.TempDir(), "console-mcp-token.yaml")
+	mcpTok, _, err := GenerateMCPToken(mcpPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := makeLocalToken
+	t.Cleanup(func() { makeLocalToken = saved })
+	makeLocalToken = func() (string, error) { return "local-equal-tok", nil }
+
+	for _, c := range []struct {
+		name string
+		cfg  Config
+		want error
+	}{
+		{"access token", Config{Token: "same-value", MonitoringToken: "same-value"}, errMonitoringTokenIsAccessToken},
+		{"MCP token", Config{Token: monTestAccess, MonitoringToken: mcpTok, MCPTokenPath: mcpPath}, errMonitoringTokenIsMCPToken},
+		{"local token", Config{Token: monTestAccess, MonitoringToken: "local-equal-tok", LocalAccessPath: filepath.Join(t.TempDir(), LocalAccessFileName)}, errMonitoringTokenIsLocalToken},
+		{"spaces", Config{Token: monTestAccess, MonitoringToken: "a b"}, errMonitoringTokenSpaces},
+	} {
+		for _, source := range []string{src, ""} {
+			cfg := c.cfg
+			cfg.Listen = monTestHost
+			cfg.AuthPath = filepath.Join(t.TempDir(), "auth.yaml")
+			cfg.MonitoringTokenSource = source
+			_, err := New(cfg)
+			if !errors.Is(err, c.want) {
+				t.Errorf("%s, source %q: err = %v, want %v", c.name, source, err, c.want)
+				continue
+			}
+			wantSource := source
+			if wantSource == "" {
+				wantSource = "BINTRAIL_CONSOLE_MONITORING_TOKEN"
+			}
+			if !strings.HasPrefix(err.Error(), "the monitoring token from "+wantSource+": ") {
+				t.Errorf("%s: refusal %q does not start with the source %q", c.name, err, wantSource)
+			}
 		}
 	}
 }

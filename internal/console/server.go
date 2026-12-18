@@ -96,6 +96,10 @@ type Config struct {
 	// sessions by GET /api/capabilities. The caller found the problem and
 	// left MonitoringToken empty.
 	MonitoringTokenProblem string
+	// MonitoringTokenSource names where MonitoringToken was read from (the
+	// variable, the file its _FILE variable names, the dbtrail.cnf key), for
+	// New's refusals to start. "" names BINTRAIL_CONSOLE_MONITORING_TOKEN.
+	MonitoringTokenSource string
 	// LocalAccessPath, when set, makes New write a LocalAccess file there: a
 	// token generated for this run plus the address to reach it, for commands
 	// on this machine (see LocalAccess). Empty writes nothing and accepts no
@@ -981,7 +985,7 @@ func New(cfg Config) (*Server, error) {
 	// as the access token, and the operator who set it believes it reads only.
 	monitoring, err := newMonitoringToken(cfg.MonitoringToken, token)
 	if err != nil {
-		return nil, err
+		return nil, monitoringStartError(cfg.MonitoringTokenSource, err)
 	}
 	// A missing auth file is the EXPECTED first-run state (browser setup creates
 	// it). Only warn about a missing explicit --auth-file when setup is NOT the
@@ -1090,7 +1094,7 @@ func New(cfg Config) (*Server, error) {
 	// A monitoring token equal to the managed MCP token would also open /mcp,
 	// whose tools serve row data. Refused like the access-token case.
 	if s.monitoring != nil && s.managedTok.digestEquals(s.monitoring.sum[:]) {
-		return nil, errMonitoringTokenIsMCPToken
+		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsMCPToken)
 	}
 	s.cm.hideBoot = cfg.HideBoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
@@ -1199,7 +1203,7 @@ func New(cfg Config) (*Server, error) {
 	// local token that one day outlives a restart: that value gets full
 	// access, so the same refusal as for the access token applies.
 	if s.localToken != "" && s.monitoring.matches(s.localToken) {
-		return nil, errMonitoringTokenIsLocalToken
+		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsLocalToken)
 	}
 	return s, nil
 }

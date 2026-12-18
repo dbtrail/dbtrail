@@ -2727,7 +2727,8 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
 - It holds two permissions, `servers:read` and `status:read`, and only for
   `GET` requests under `/api/`. Any other method gets `403`, and so does a
   route outside those permissions (events, SQL, snapshot downloads,
-  settings, the managed MCP token). `GET /api/capabilities` reports
+  settings, the managed MCP token). A path that is no `/api/` route (a typo
+  such as `/api/server`) gets `404`. `GET /api/capabilities` reports
   `auth_kind: "monitoring"` and those two permissions.
 - `servers:read` covers more than the two routes above: the server
   registry, snapshot and copy-job listings, verification results and the
@@ -2746,8 +2747,9 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   That value would get more than read access (full access, or the MCP
   tools' row data), and a program meant to be read-only would hold it.
 - A value that cannot be used (a file that cannot be read, an empty file,
-  both variables set, a character a token cannot have) is a warning in the
-  log at startup and the monitoring token stays off; the rest of DBTrail,
+  both variables set, a character a token cannot have) is an error in the
+  log at startup, naming where the value came from, and the monitoring token
+  stays off; the rest of DBTrail,
   capture included, starts as usual. `GET /api/capabilities` keeps saying so
   to a full-access session after the log has scrolled away:
   `auth.monitoring_token` is `"on"`, `"off"` (none set) or

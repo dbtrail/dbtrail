@@ -345,13 +345,13 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindMonitoring)
 			ctx = context.WithValue(ctx, policyCtxKey{}, s.monitoring.policy)
 			if !monitoringMethodAllowed(r.Method) {
-				slog.Warn("console: monitoring token refused a non-GET request (it only reads)", "method", r.Method, "path", r.URL.Path)
+				slog.Warn("console: monitoring token refused a non-GET request (it only reads)", "method", r.Method, "path", r.URL.Path, "actor", monitoringTokenActor)
 				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": "monitoring_token_read_only"})
 				writeJSONError(w, http.StatusForbidden, monitoringReadOnlyMessage)
 				return
 			}
-			if rr, refused := monitoringRouteRefusal(r.URL.Path); refused {
-				slog.Warn("console: monitoring token refused a route it is kept off", "method", r.Method, "path", r.URL.Path, "reason", rr.reason)
+			if rr, refused := monitoringRouteRefusal(r.URL); refused {
+				slog.Warn("console: monitoring token refused a route it is kept off", "method", r.Method, "path", r.URL.Path, "reason", rr.reason, "actor", monitoringTokenActor)
 				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": rr.reason})
 				writeJSONError(w, http.StatusForbidden, rr.message)
 				return
