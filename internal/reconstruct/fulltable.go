@@ -23,6 +23,7 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/ddltext"
@@ -461,6 +462,10 @@ type TableReport struct {
 	// checks COUNT(*) against it.
 	RowsWritten int64
 	Files       []string
+	// keyIndex is what keyidx.WriteBeside returned for the file the merge
+	// wrote, nil when it built none (wantKeyIndex). Read by the rewrite
+	// stage (#3681), which records it.
+	keyIndex *keyidx.Result
 	// PsqlCopy locates the data inside a psql output's one file, for a
 	// loader that cannot hand the whole file to psql: a COPY's rows follow
 	// its statement inline, which only psql's own reader splits off. Nil for

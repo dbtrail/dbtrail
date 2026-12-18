@@ -16,6 +16,7 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
+	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/query"
@@ -250,6 +251,9 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 				seen[kind.pkValues(i)] = i
 			}
 			root, stages := t.TempDir(), t.TempDir()
+			if kind.name == "int" {
+				requireKeyIndexRoom(t, stages)
+			}
 			t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 			model := map[int]modelValue{}
 			// fromBase marks a key whose live row is the base file's own, not
@@ -399,6 +403,16 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 				if s.Seq != plan.Seq() || s.Rows != int64(len(model)) || !s.Verdict.Match || !s.RowCountChecked {
 					fail("sidecar after window %d: %+v (plan seq %d, model %d rows)", w, s, plan.Seq(), len(model))
 				}
+				// An integer key gets its index, written by the stage and
+				// bound to B' where B' ended up; any other key gets none.
+				if wantIdx := map[bool]string{true: "written", false: "not_applicable"}[kind.name == "int"]; s.KeyIndex != wantIdx {
+					fail("sidecar after window %d: key index %q (%s), want %q", w, s.KeyIndex, s.KeyIndexReason, wantIdx)
+				}
+				if kind.name == "int" {
+					if bound, err := keyidx.Bound(bPath); err != nil || !bound {
+						fail("after window %d: B''s key index is not bound to it (%v, %v)", w, bound, err)
+					}
+				}
 				// The refresh that takes B' looks the window's keys up in it
 				// (lookupBasePositions: the key index for an integer key, a
 				// read of the key columns otherwise), spelled as the binlog
@@ -417,8 +431,10 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 				if err != nil || len(pos) != len(live) {
 					fail("after window %d: %d live keys looked up in B' found %d rows (path %s, err %v)", w, len(live), len(pos), st.Path, err)
 				}
-				if kind.name == "int" && len(live) > 0 && st.Path != "index" {
-					fail("after window %d: an integer key was looked up through %q, not the rewritten file's key index", w, st.Path)
+				// Through the index the stage wrote: the lookup builds a
+				// missing one itself, so Built says which it used.
+				if kind.name == "int" && len(live) > 0 && (st.Path != "index" || st.Built != 0) {
+					fail("after window %d: an integer key was looked up through %q (built %d), not the index the stage wrote", w, st.Path, st.Built)
 				}
 				if len(gone) > 0 {
 					pos, st, err := lookupBasePositions(context.Background(), bPath, "mydb", "orders", kind.pk, gone, duckdbutil.Tuning{})
@@ -593,5 +609,43 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 	}
 	if s := readStaged(t, dir); s.Rows != 7 {
 		t.Errorf("B' holds %d rows, want 7", s.Rows)
+	}
+	// The comparison hashes each row, and DuckDB hashes -0.0 and 0.0 alike,
+	// so a lost sign would pass it: the dangerous values are read from B'
+	// literally. BIT comes from a row image as a number and is stored today
+	// as that number's text (#3690); CHAR keeps no padding; TIME keeps its
+	// sign.
+	db2 := stateDB(t)
+	var f32 float32
+	var f64 float64
+	var bit []byte
+	var tm, ch string
+	if err := db2.QueryRow("SELECT f, d, b, tm, ch FROM read_parquet('"+strings.ReplaceAll(kept, "'", "''")+"') WHERE id = 8").Scan(&f32, &f64, &bit, &tm, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if !math.Signbit(float64(f32)) || !math.Signbit(f64) || f32 != 0 || f64 != 0 {
+		t.Errorf("-0 lost its sign in B': float %v double %v", f32, f64)
+	}
+	if string(bit) != "255" || tm != "-838:59:59" || ch != "abcde" {
+		t.Errorf("row 8 in B': bit %x, time %q, char %q", bit, tm, ch)
+	}
+	if err := db2.QueryRow("SELECT b, ch FROM read_parquet('"+strings.ReplaceAll(kept, "'", "''")+"') WHERE id = 1").Scan(&bit, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if string(bit) != "6" || ch != "xy" {
+		t.Errorf("row 1 in B': bit %x, char %q", bit, ch)
+	}
+	// The same chain rewritten by the refresh itself (an empty window past
+	// the upserts line): B' must be that file, row for row.
+	third, rep3, err := deltaWindow(t, root, second, t0.Add(2*time.Minute), changeMap(), t0.Add(3*time.Minute), cut(300),
+		func(p *tableDeltaPublish) { p.cfg.MaxChainUpserts = 1 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep3.DeltaCompacted == "" {
+		t.Fatal("fixture: the refresh did not rewrite the table")
+	}
+	if got, want := normRows(t, kept, nil), normRows(t, third, nil); !slices.Equal(got, want) {
+		t.Errorf("B' differs from the refresh's own rewrite:\n%s", diffRows(got, want))
 	}
 }

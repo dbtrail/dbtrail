@@ -253,6 +253,7 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 	if pairN.EventMark != "mark-2" || pairN.CutEventID != 502 || pairN.LastEventID != 402 || pairN.DDLMark != "ddl-2" {
 		t.Fatalf("the fixture's pair N does not carry its marks: %+v", pairN)
 	}
+	requireKeyIndexRoom(t, stages)
 	dir, plan, err := planAndStage(t, base, pkColsIntID(), t0.Add(3*time.Minute), stages)
 	if err != nil {
 		t.Fatal(err)
@@ -298,6 +299,9 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 	// The key index is bound to B' where B' ends up, after the rename.
 	if bound, err := keyidx.Bound(bPath); err != nil || !bound {
 		t.Errorf("the key index beside B' is not bound to it: %v %v", bound, err)
+	}
+	if s.KeyIndex != "written" || s.KeyIndexReason != "" {
+		t.Errorf("sidecar key index = %q (%q), want written", s.KeyIndex, s.KeyIndexReason)
 	}
 	s := readStaged(t, dir)
 	// The checksum is the manifest's (CRC-32C, the standard check value

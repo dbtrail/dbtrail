@@ -197,7 +197,10 @@ type StagedRewrite struct {
 	// Seq and SeqLo are pair N's: SeqLo < Seq when pair N is a range pair.
 	Seq   int `json:"seq"`
 	SeqLo int `json:"seq_lo"`
-	// PairUpserts is pair N's upserts file as the plan listed it.
+	// PairUpserts is pair N's upserts file as the plan listed it. Only its
+	// base name is part of the lineage: a quiet refresh carries the same
+	// chain into every new snapshot, so the directory changes and the pair
+	// does not.
 	PairUpserts       string    `json:"pair_upserts"`
 	BinlogFile        string    `json:"binlog_file"`
 	BinlogPos         int64     `json:"binlog_pos"`
@@ -216,8 +219,15 @@ type StagedRewrite struct {
 	Size int64  `json:"size"`
 	// CRC32C is the rewritten file's CRC-32C as the snapshot manifest spells it
 	// (baselineintegrity.CRC32CFile: 8 lowercase hex digits).
-	CRC32C   string       `json:"crc32c"`
-	Rows     int64        `json:"rows"`
+	CRC32C string `json:"crc32c"`
+	// KeyIndex is what became of B''s key index: "written" (bound to B'),
+	// "not_applicable" (the table's key is not one the index holds, such as a
+	// non-integer key), "skipped" (a decision of the moment, such as too
+	// little disk; KeyIndexReason says which) or "not_written" (the build
+	// failed; the log says why). Only "written" leaves an index in the stage.
+	KeyIndex       string `json:"key_index"`
+	KeyIndexReason string `json:"key_index_reason,omitempty"`
+	Rows           int64        `json:"rows"`
 	Verdict  StateVerdict `json:"verdict"`
 	Finished time.Time    `json:"finished_at"`
 }
@@ -245,7 +255,12 @@ var (
 // finds by listing), only with baseline.SuccessMarker present and the sidecar
 // readable, and it checks the size and CRC-32C of B' against the sidecar before
 // it links B' into a snapshot: the snapshot's manifest certifies whatever
-// bytes it is given, and B' shares no inode with an earlier snapshot.
+// bytes it is given, and B' shares no inode with an earlier snapshot. A stage
+// of the right lineage whose B' was damaged after it finished still answers
+// ErrRewriteStaged here, so a stage that fails the size or CRC check at
+// adoption is removed by step 3 (with a Warn). The same check covers the one
+// finished stage this code can leave that is not durable: a rename whose
+// directory sync failed and whose removal failed too.
 func StageDir(root string, plan *RewritePlan) string {
 	name := SnapshotDirName(plan.ChainStart()) + fmt.Sprintf("-%06d", plan.Seq())
 	return filepath.Join(root, plan.Schema, plan.Table, name)
@@ -253,8 +268,8 @@ func StageDir(root string, plan *RewritePlan) string {
 
 // StageRewrite folds the plan's base and pinned chain into B', compares the
 // two, and returns the finished stage directory, which holds
-// <schema>/<table>.parquet, its key index, StagedMarkerFile and
-// baseline.SuccessMarker.
+// <schema>/<table>.parquet, StagedMarkerFile and baseline.SuccessMarker, and
+// B''s key index when one was written (the sidecar's KeyIndex says).
 //
 // The work is done in a locked working directory beside the final one (same
 // filesystem), made by newWorkDir in <Root>/<schema>/<table>/, and renamed
@@ -268,7 +283,8 @@ func StageDir(root string, plan *RewritePlan) string {
 // Two calls over the same chain and pair both fold; the first rename wins
 // and the second returns ErrRewriteStaged and removes its own work. A
 // finished stage under the same name that is NOT of this chain (its sidecar
-// names another lineage) is removed and the stage is done anew.
+// names another lineage) is an error and is left in place: this plan may be
+// the stale one. An unfinished directory under the name is removed.
 func StageRewrite(ctx context.Context, plan *RewritePlan, cfg StageConfig) (string, error) {
 	if plan == nil || plan.delta == nil {
 		return "", errors.New("stage a rewrite: no plan")
@@ -340,7 +356,7 @@ type stageLineage struct {
 	BaseAnchor              string
 	BaseSize                int64
 	Seq, SeqLo              int
-	PairUpserts, BinlogFile string
+	PairName, BinlogFile    string
 	BinlogPos               int64
 	LastEventID, CutEventID uint64
 }
@@ -349,7 +365,7 @@ func planLineage(plan *RewritePlan) stageLineage {
 	d, last := plan.delta, plan.delta.Chain.Last()
 	return stageLineage{
 		ChainStart: d.Meta.DeltaChainStart.UTC(), BaseAnchor: baseAnchorString(plan.BaseMeta), BaseSize: plan.BaseSize,
-		Seq: last.Seq, SeqLo: last.SeqLo, PairUpserts: last.Upserts, BinlogFile: d.Meta.BinlogFile,
+		Seq: last.Seq, SeqLo: last.SeqLo, PairName: filepath.Base(last.Upserts), BinlogFile: d.Meta.BinlogFile,
 		BinlogPos: d.Meta.BinlogPos, LastEventID: d.Meta.LastEventID, CutEventID: d.Meta.CutEventID,
 	}
 }
@@ -357,7 +373,7 @@ func planLineage(plan *RewritePlan) stageLineage {
 func (s StagedRewrite) lineage() stageLineage {
 	return stageLineage{
 		ChainStart: s.ChainStart.UTC(), BaseAnchor: s.BaseAnchor, BaseSize: s.BaseSize, Seq: s.Seq, SeqLo: s.SeqLo,
-		PairUpserts: s.PairUpserts, BinlogFile: s.BinlogFile, BinlogPos: s.BinlogPos,
+		PairName: filepath.Base(s.PairUpserts), BinlogFile: s.BinlogFile, BinlogPos: s.BinlogPos,
 		LastEventID: s.LastEventID, CutEventID: s.CutEventID,
 	}
 }
@@ -381,8 +397,10 @@ func ReadStagedRewrite(dir string) (StagedRewrite, error) {
 //   - No _SUCCESS: not a directory this code leaves (it renames only finished
 //     work); removed when clean is set, and false.
 //   - Finished, of this chain and pair: true.
-//   - Finished, of another lineage under the same name: removed when clean
-//     is set (Warn naming both), and false; an error otherwise.
+//   - Finished, of another lineage under the same name: an error naming
+//     both, and the stage is left in place. The plan may be the stale one;
+//     the job that calls this (step 4) knows the table's current chain and
+//     removes stages of other chains.
 //   - Any stat or read that fails for another reason: an error, never "already
 //     staged".
 func existingStage(dir string, plan *RewritePlan, clean bool) (bool, error) {
@@ -391,18 +409,15 @@ func existingStage(dir string, plan *RewritePlan, clean bool) (bool, error) {
 	} else if err != nil {
 		return false, fmt.Errorf("stage a rewrite: %w", err)
 	}
-	remove := func(why string, args ...any) (bool, error) {
+	if _, err := os.Stat(filepath.Join(dir, baseline.SuccessMarker)); errors.Is(err, os.ErrNotExist) {
 		if !clean {
-			return false, fmt.Errorf("stage a rewrite: %s is there and %s", dir, why)
+			return false, fmt.Errorf("stage a rewrite: %s is there and it is unfinished", dir)
 		}
-		slog.Warn("removing a rewrite stage under this chain's name: "+why, append([]any{"dir", dir}, args...)...)
+		slog.Warn("removing an unfinished rewrite stage under this chain's name", "dir", dir)
 		if err := os.RemoveAll(dir); err != nil {
 			return false, fmt.Errorf("stage a rewrite: remove %s: %w", dir, err)
 		}
 		return false, nil
-	}
-	if _, err := os.Stat(filepath.Join(dir, baseline.SuccessMarker)); errors.Is(err, os.ErrNotExist) {
-		return remove("it is unfinished")
 	} else if err != nil {
 		return false, fmt.Errorf("stage a rewrite: %w", err)
 	}
@@ -411,7 +426,8 @@ func existingStage(dir string, plan *RewritePlan, clean bool) (bool, error) {
 		return false, fmt.Errorf("stage a rewrite: a finished stage is there and its sidecar cannot be read: %w", err)
 	}
 	if got, want := s.lineage(), planLineage(plan); got != want {
-		return remove("it was folded from another chain", "stage", fmt.Sprintf("%+v", got), "plan", fmt.Sprintf("%+v", want))
+		return false, fmt.Errorf("stage a rewrite: %s holds a finished stage of another chain (stage %+v, plan %+v); it is left in place",
+			dir, got, want)
 	}
 	return true, nil
 }
@@ -421,6 +437,16 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	d := plan.delta
 	if err := baselineintegrity.ValidateLocalFileOnce(plan.BasePath); err != nil {
 		return nil, err
+	}
+	// The pairs too: their bytes are folded into B' and certified afresh by
+	// the snapshot that takes it, and the comparison reads the same bytes on
+	// both sides, so it cannot see a damaged value in them.
+	for _, f := range d.Chain.Files {
+		for _, p := range []string{f.Posdel, f.Upserts} {
+			if err := baselineintegrity.ValidateLocalFileOnce(p); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// The base with the pinned chain applied, in the stage's own directory:
 	// the space asked for covers it, and it goes with the stage on failure.
@@ -462,7 +488,16 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	stageBeforeCleanup(materialized)
 	cleanup()
 	if _, err := os.Stat(materialized); !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("the base with its chain applied could not be removed from the stage (%s): %v", materialized, err)
+		why := "it is still there"
+		if err != nil {
+			why = err.Error()
+		}
+		return nil, fmt.Errorf("the base with its chain applied could not be removed from the stage (%s): %s", materialized, why)
+	}
+	// The chain read during the fold is the one planned: pair N's footer and
+	// the chain's size as the plan saw them.
+	if err := checkChainUnchanged(d); err != nil {
+		return nil, err
 	}
 	rel := filepath.Join(plan.Schema, plan.Table+".parquet")
 	out := filepath.Join(dir, rel)
@@ -499,6 +534,10 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 			return nil, fmt.Errorf("sync the rewritten file's key index: %w", err)
 		}
 	}
+	keyIndex, keyIndexReason, err := keyIndexOutcome(out, rep.keyIndex)
+	if err != nil {
+		return nil, err
+	}
 	fi, err := os.Stat(out)
 	if err != nil {
 		return nil, err
@@ -517,7 +556,8 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 		BinlogFile: d.Meta.BinlogFile, BinlogPos: d.Meta.BinlogPos, EventMark: d.Meta.EventMark,
 		CutEventID: d.Meta.CutEventID, LastEventID: d.Meta.LastEventID, SnapshotTimestamp: d.Meta.SnapshotTimestamp,
 		DeltaRows: d.Meta.DeltaRows, RowCountChecked: rowCountChecked,
-		File: rel, Size: fi.Size(), CRC32C: sum, Rows: verdict.Right.Rows, Verdict: verdict,
+		File: rel, Size: fi.Size(), CRC32C: sum, KeyIndex: keyIndex, KeyIndexReason: keyIndexReason,
+		Rows: verdict.Right.Rows, Verdict: verdict,
 		Finished: time.Now().UTC(),
 	}
 	// What the footer of B' says is what the sidecar says: the refresh
@@ -565,6 +605,57 @@ func checkStagedFooter(path string, s *StagedRewrite) error {
 		}
 	}
 	return nil
+}
+
+// checkChainUnchanged re-reads pair N's footer and the size of every file of
+// the pinned chain, and requires them to be what the plan read.
+func checkChainUnchanged(d *tableDelta) error {
+	last := d.Chain.Last()
+	m, err := baseline.ReadParquetMetadata(last.Upserts)
+	if err != nil {
+		return fmt.Errorf("read back the footer of pair %d: %w", last.Seq, err)
+	}
+	if m.DeltaSeq != d.Meta.DeltaSeq || !m.DeltaChainStart.Equal(d.Meta.DeltaChainStart) || m.BinlogFile != d.Meta.BinlogFile ||
+		m.BinlogPos != d.Meta.BinlogPos || m.LastEventID != d.Meta.LastEventID || m.CutEventID != d.Meta.CutEventID ||
+		m.EventMark != d.Meta.EventMark || m.DeltaRows != d.Meta.DeltaRows || !m.SnapshotTimestamp.Equal(d.Meta.SnapshotTimestamp) {
+		return fmt.Errorf("pair %d changed while the stage was folded: its footer is not the one planned", last.Seq)
+	}
+	var total int64
+	for _, f := range d.Chain.Files {
+		for _, p := range []string{f.Posdel, f.Upserts} {
+			fi, err := os.Stat(p)
+			if err != nil {
+				return fmt.Errorf("size the chain's file %s: %w", p, err)
+			}
+			total += fi.Size()
+		}
+	}
+	if total != d.PairSize {
+		return fmt.Errorf("the chain changed while the stage was folded: its files hold %d bytes, and the plan read %d", total, d.PairSize)
+	}
+	return nil
+}
+
+// keyIndexOutcome names what became of B''s key index (StagedRewrite.KeyIndex)
+// from the writer's result: nil when the writer builds none for the table.
+func keyIndexOutcome(out string, res *keyidx.Result) (string, string, error) {
+	if res == nil {
+		return "not_applicable", "the writer builds no key index for this table", nil
+	}
+	bound, err := keyidx.Bound(out)
+	if err != nil {
+		return "", "", fmt.Errorf("check the key index beside the rewritten file: %w", err)
+	}
+	switch {
+	case bound:
+		return "written", "", nil
+	case res.Skipped != "" && !res.Warn:
+		// A property of the table (keyidx's own split): the same every time.
+		return "not_applicable", res.Skipped, nil
+	case res.Skipped != "":
+		return "skipped", res.Skipped, nil
+	}
+	return "not_written", "the build failed; the log says why", nil
 }
 
 // compareStage compares the base with the pinned chain against B', in a
