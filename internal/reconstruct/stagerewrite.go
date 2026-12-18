@@ -563,10 +563,6 @@ func checkStagedFooter(path string, s *StagedRewrite) error {
 	return nil
 }
 
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
 
 // compareStage compares the base with the pinned chain against B', in a
 // DuckDB session of its own with DuckDB's byte-wise collation.
