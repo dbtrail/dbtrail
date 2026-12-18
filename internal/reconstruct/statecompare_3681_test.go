@@ -3,8 +3,14 @@ package reconstruct
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/duckdbutil"
+	"github.com/dbtrail/dbtrail/internal/query"
 )
 
 // stateDB opens an in-memory DuckDB and runs setup in it.
@@ -25,9 +31,9 @@ func stateDB(t *testing.T, setup ...string) *sql.DB {
 	return db
 }
 
-func compareStates(t *testing.T, db *sql.DB, cols, keys []string, buckets int) StateVerdict {
+func compareStates(t *testing.T, db *sql.DB, keys []string) StateVerdict {
 	t.Helper()
-	v, err := CompareTableStates(context.Background(), db, "SELECT * FROM l", "SELECT * FROM r", cols, keys, buckets)
+	v, err := CompareTableStates(context.Background(), db, "SELECT * FROM l", "SELECT * FROM r", keys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,87 +44,108 @@ func TestCompareTableStates_3681(t *testing.T) {
 	type tc struct {
 		name         string
 		ddl          string // the column list of both tables
+		rddl         string // the right table's, when it differs
 		left, right  string // VALUES bodies, "" for no rows
-		cols, keys   []string
+		keys         []string
 		match        bool
 		reasonPrefix string
 	}
+	id := []string{"id"}
 	cases := []tc{
-		{name: "both empty", ddl: "id INT, v VARCHAR", cols: []string{"id", "v"}, keys: []string{"id"}, match: true},
-		{name: "one side empty", ddl: "id INT, v VARCHAR", left: "(1,'a')", cols: []string{"id", "v"}, keys: []string{"id"}, reasonPrefix: "the states hold 1 and 0 rows"},
-		{name: "one equal row", ddl: "id INT, v VARCHAR", left: "(1,'a')", right: "(1,'a')", cols: []string{"id", "v"}, keys: []string{"id"}, match: true},
-		{name: "same rows in another order", ddl: "id INT, v VARCHAR", left: "(1,'a'),(2,'b'),(3,'c')", right: "(3,'c'),(1,'a'),(2,'b')", cols: []string{"id", "v"}, keys: []string{"id"}, match: true},
-		{name: "one value changed", ddl: "id INT, v VARCHAR", left: "(1,'a'),(2,'b')", right: "(1,'a'),(2,'B')", cols: []string{"id", "v"}, keys: []string{"id"}, reasonPrefix: "the states hold the same number of rows (2) with different contents"},
-		{name: "NULL is not empty", ddl: "id INT, v VARCHAR", left: "(1,NULL)", right: "(1,'')", cols: []string{"id", "v"}, keys: []string{"id"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "empty is not '0'", ddl: "id INT, v VARCHAR", left: "(1,'')", right: "(1,'0')", cols: []string{"id", "v"}, keys: []string{"id"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "column boundary", ddl: "id INT, a VARCHAR, b VARCHAR", left: "(1,'ab','c')", right: "(1,'a','bc')", cols: []string{"id", "a", "b"}, keys: []string{"id"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "NULL moved between columns", ddl: "id INT, a VARCHAR, b VARCHAR", left: "(1,NULL,'x')", right: "(1,'x',NULL)", cols: []string{"id", "a", "b"}, keys: []string{"id"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "a key twice on the right", ddl: "id INT, v VARCHAR", left: "(1,'a'),(2,'b')", right: "(1,'a'),(1,'a')", cols: []string{"id", "v"}, keys: []string{"id"}, reasonPrefix: "the right state holds a key more than once (2 rows, 1 distinct keys)"},
-		{name: "a key twice on the left", ddl: "id INT, v VARCHAR", left: "(1,'a'),(1,'b')", right: "(1,'a'),(2,'b')", cols: []string{"id", "v"}, keys: []string{"id"}, reasonPrefix: "the left state holds a key more than once"},
-		{name: "the same key twice on both sides", ddl: "id INT, v VARCHAR", left: "(1,'a'),(1,'a')", right: "(1,'a'),(1,'a')", cols: []string{"id", "v"}, keys: []string{"id"}, reasonPrefix: "the left state holds a key more than once"},
-		{name: "composite key", ddl: "a INT, b VARCHAR, v INT", left: "(1,'x',1),(1,'y',2),(2,'x',3)", right: "(2,'x',3),(1,'y',2),(1,'x',1)", cols: []string{"a", "b", "v"}, keys: []string{"a", "b"}, match: true},
-		{name: "composite key repeated", ddl: "a INT, b VARCHAR, v INT", left: "(1,'x',1),(1,'y',2)", right: "(1,'x',1),(1,'x',2)", cols: []string{"a", "b", "v"}, keys: []string{"a", "b"}, reasonPrefix: "the right state holds a key more than once"},
-		{name: "text key case", ddl: "k VARCHAR, v INT", left: "('a',1)", right: "('A',1)", cols: []string{"k", "v"}, keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "text key composed and decomposed", ddl: "k VARCHAR, v INT", left: "('\u00e9',1)", right: "('e\u0301',1)", cols: []string{"k", "v"}, keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "text key trailing space", ddl: "k VARCHAR, v INT", left: "('a',1),('a ',2)", right: "('a',1),('a ',2)", cols: []string{"k", "v"}, keys: []string{"k"}, match: true},
-		{name: "text key trailing space differs", ddl: "k VARCHAR, v INT", left: "('a ',1)", right: "('a',1)", cols: []string{"k", "v"}, keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "text key with pipe and backslash", ddl: "k VARCHAR, v INT", left: "('a|b',1),('a\\b',2)", right: "('a\\b',2),('a|b',1)", cols: []string{"k", "v"}, keys: []string{"k"}, match: true},
-		{name: "varbinary trailing zero is data", ddl: "k BLOB, v INT", left: "('\\x01'::BLOB,1)", right: "('\\x01\\x00'::BLOB,1)", cols: []string{"k", "v"}, keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "decimal of one type", ddl: "id INT, d DECIMAL(38,30)", left: "(1,1.10)", right: "(1,1.1)", cols: []string{"id", "d"}, keys: []string{"id"}, match: true},
-		{name: "decimal changed", ddl: "id INT, d DECIMAL(38,30)", left: "(1,1.10)", right: "(1,1.100000000000000000000000000001)", cols: []string{"id", "d"}, keys: []string{"id"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "enum", ddl: "id INT, e ENUM('x','y')", left: "(1,'x'),(2,'y')", right: "(2,'y'),(1,'x')", cols: []string{"id", "e"}, keys: []string{"id"}, match: true},
-		{name: "enum changed", ddl: "id INT, e ENUM('x','y')", left: "(1,'x')", right: "(1,'y')", cols: []string{"id", "e"}, keys: []string{"id"}, reasonPrefix: "the states hold the same number of rows"},
-		{name: "names with a quote and a dot", ddl: `"i""d" INT, "a.b" VARCHAR`, left: "(1,'x')", right: "(1,'x')", cols: []string{`i"d`, "a.b"}, keys: []string{`i"d`}, match: true},
+		{name: "both empty", ddl: "id INT, v VARCHAR", keys: id, match: true},
+		{name: "one side empty", ddl: "id INT, v VARCHAR", left: "(1,'a')", keys: id, reasonPrefix: "the states hold 1 and 0 rows"},
+		{name: "one equal row", ddl: "id INT, v VARCHAR", left: "(1,'a')", right: "(1,'a')", keys: id, match: true},
+		{name: "same rows in another order", ddl: "id INT, v VARCHAR", left: "(1,'a'),(2,'b'),(3,'c')", right: "(3,'c'),(1,'a'),(2,'b')", keys: id, match: true},
+		{name: "one value changed", ddl: "id INT, v VARCHAR", left: "(1,'a'),(2,'b')", right: "(1,'a'),(2,'B')", keys: id, reasonPrefix: "the states hold the same number of rows (2) with different contents"},
+		{name: "NULL is not empty", ddl: "id INT, v VARCHAR", left: "(1,NULL)", right: "(1,'')", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "empty is not '0'", ddl: "id INT, v VARCHAR", left: "(1,'')", right: "(1,'0')", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "column boundary", ddl: "id INT, a VARCHAR, b VARCHAR", left: "(1,'ab','c')", right: "(1,'a','bc')", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "NULL moved between columns", ddl: "id INT, a VARCHAR, b VARCHAR", left: "(1,NULL,'x')", right: "(1,'x',NULL)", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "a key twice on the right", ddl: "id INT, v VARCHAR", left: "(1,'a'),(2,'b')", right: "(1,'a'),(1,'a')", keys: id, reasonPrefix: "the right state holds a key more than once (2 rows, 1 distinct keys)"},
+		{name: "a key twice on the left", ddl: "id INT, v VARCHAR", left: "(1,'a'),(1,'b')", right: "(1,'a'),(2,'b')", keys: id, reasonPrefix: "the left state holds a key more than once"},
+		{name: "the same key twice on both sides", ddl: "id INT, v VARCHAR", left: "(1,'a'),(1,'a')", right: "(1,'a'),(1,'a')", keys: id, reasonPrefix: "the left state holds a key more than once"},
+		{name: "composite key", ddl: "a INT, b VARCHAR, v INT", left: "(1,'x',1),(1,'y',2),(2,'x',3)", right: "(2,'x',3),(1,'y',2),(1,'x',1)", keys: []string{"a", "b"}, match: true},
+		{name: "composite key repeated", ddl: "a INT, b VARCHAR, v INT", left: "(1,'x',1),(1,'y',2)", right: "(1,'x',1),(1,'x',2)", keys: []string{"a", "b"}, reasonPrefix: "the right state holds a key more than once"},
+		{name: "text key case", ddl: "k VARCHAR, v INT", left: "('a',1)", right: "('A',1)", keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
+		{name: "text key composed and decomposed", ddl: "k VARCHAR, v INT", left: "('\u00e9',1)", right: "('e\u0301',1)", keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
+		{name: "text keys that differ by a trailing space", ddl: "k VARCHAR, v INT", left: "('a',1),('a ',2)", right: "('a ',2),('a',1)", keys: []string{"k"}, match: true},
+		{name: "text key trailing space differs", ddl: "k VARCHAR, v INT", left: "('a ',1)", right: "('a',1)", keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
+		{name: "text key with pipe and backslash", ddl: "k VARCHAR, v INT", left: "('a|b',1),('a\\b',2)", right: "('a\\b',2),('a|b',1)", keys: []string{"k"}, match: true},
+		{name: "blob trailing zero is data", ddl: "k BLOB, v INT", left: "('\\x01'::BLOB,1)", right: "('\\x01\\x00'::BLOB,1)", keys: []string{"k"}, reasonPrefix: "the states hold the same number of rows"},
+		{name: "decimal text is compared as text", ddl: "id INT, d VARCHAR", left: "(1,'1.10')", right: "(1,'1.1')", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "decimal of one type", ddl: "id INT, d DECIMAL(38,30)", left: "(1,1.10)", right: "(1,1.1)", keys: id, match: true},
+		{name: "decimal changed in its last digit", ddl: "id INT, d DECIMAL(38,30)", left: "(1,1.10)", right: "(1,1.100000000000000000000000000001)", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "enum changed", ddl: "id INT, e ENUM('x','y')", left: "(1,'x')", right: "(1,'y')", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "names with a quote, a dot and reserved words", ddl: `"i""d" INT, "a.b" VARCHAR, "select" INT, "order" INT`, left: "(1,'x',2,3)", right: "(1,'x',2,3)", keys: []string{`i"d`}, match: true},
+		{name: "reserved word changed", ddl: `id INT, "select" INT`, left: "(1,2)", right: "(1,3)", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "a column named like the alias is the column", ddl: "id INT, bintrail_state VARCHAR", left: "(1,'x')", right: "(1,'y')", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "columns in another order", ddl: "id INT, a VARCHAR, b INT", rddl: "b INT, a VARCHAR, id INT", left: "(1,'x',10),(2,'y',20)", right: "(20,'y',2),(10,'x',1)", keys: id, match: true},
+		{name: "an extra column", ddl: "id INT, a VARCHAR", rddl: "id INT, a VARCHAR, extra INT", left: "(1,'x')", right: "(1,'x',NULL)", keys: id, reasonPrefix: "the states have different columns: a VARCHAR, id INTEGER against a VARCHAR, extra INTEGER, id INTEGER"},
+		{name: "a missing column", ddl: "id INT, a VARCHAR", rddl: "id INT", left: "(1,NULL)", right: "(1)", keys: id, reasonPrefix: "the states have different columns"},
+		{name: "a column of another type with the same values", ddl: "id INT, n INT", rddl: "id INT, n BIGINT", left: "(1,5)", right: "(1,5)", keys: id, reasonPrefix: "the states have different columns: id INTEGER, n INTEGER against id INTEGER, n BIGINT"},
+		{name: "text against bytes", ddl: "id INT, b VARCHAR", rddl: "id INT, b BLOB", left: "(1,'ab')", right: "(1,'ab'::BLOB)", keys: id, reasonPrefix: "the states have different columns"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			setup := []string{"CREATE TABLE l (" + c.ddl + ")", "CREATE TABLE r (" + c.ddl + ")"}
+			rddl := c.rddl
+			if rddl == "" {
+				rddl = c.ddl
+			}
+			setup := []string{"CREATE TABLE l (" + c.ddl + ")", "CREATE TABLE r (" + rddl + ")"}
 			if c.left != "" {
 				setup = append(setup, "INSERT INTO l VALUES "+c.left)
 			}
 			if c.right != "" {
 				setup = append(setup, "INSERT INTO r VALUES "+c.right)
 			}
-			db := stateDB(t, setup...)
-			for _, buckets := range []int{1, 3} {
-				v := compareStates(t, db, c.cols, c.keys, buckets)
-				if v.Match != c.match || !strings.HasPrefix(v.Reason, c.reasonPrefix) {
-					t.Fatalf("buckets %d: match %v reason %q, want match %v reason %q…\n left %+v\n right %+v",
-						buckets, v.Match, v.Reason, c.match, c.reasonPrefix, v.Left, v.Right)
-				}
+			v := compareStates(t, stateDB(t, setup...), c.keys)
+			if v.Match != c.match || !strings.HasPrefix(v.Reason, c.reasonPrefix) {
+				t.Fatalf("match %v reason %q, want match %v reason %q…\n left %+v\n right %+v",
+					v.Match, v.Reason, c.match, c.reasonPrefix, v.Left, v.Right)
 			}
 		})
 	}
 }
 
-// Columns are hashed by name, so the order each side declares them in does
-// not matter, and a relation with a column the caller did not name is
-// measured over the named ones.
-func TestCompareTableStatesColumnOrder_3681(t *testing.T) {
-	db := stateDB(t,
-		"CREATE TABLE l (id INT, a VARCHAR, b INT)",
-		"CREATE TABLE r (b INT, extra INT, a VARCHAR, id INT)",
-		"INSERT INTO l VALUES (1,'x',10),(2,'y',20)",
-		"INSERT INTO r VALUES (20,7,'y',2),(10,8,'x',1)")
-	if v := compareStates(t, db, []string{"b", "id", "a"}, []string{"id"}, 1); !v.Match {
-		t.Fatalf("same rows in another column order: %+v", v)
+// The verdict alone, over made-up fingerprints: a difference in either sum
+// is a difference (no data can be made to collide one 64-bit hash), and the
+// checks run in the order of their reasons.
+func TestStateVerdict_3681(t *testing.T) {
+	cols := []string{"id INTEGER"}
+	same := StateFingerprint{Columns: cols, Rows: 2, Keys: 2, Sum: "10", SaltedSum: "20"}
+	for _, c := range []struct {
+		name string
+		l, r StateFingerprint
+		want string
+	}{
+		{"equal", same, same, ""},
+		{"only the salted sum differs", same, StateFingerprint{Columns: cols, Rows: 2, Keys: 2, Sum: "10", SaltedSum: "21"}, "the states hold the same number of rows (2) with different contents"},
+		{"only the sum differs", same, StateFingerprint{Columns: cols, Rows: 2, Keys: 2, Sum: "11", SaltedSum: "20"}, "the states hold the same number of rows (2) with different contents"},
+		{"a key twice on both sides names the left", StateFingerprint{Columns: cols, Rows: 2, Keys: 1}, StateFingerprint{Columns: cols, Rows: 3, Keys: 1}, "the left state holds a key more than once (2 rows, 1 distinct keys)"},
+		{"columns before keys", StateFingerprint{Columns: cols, Rows: 2, Keys: 1}, StateFingerprint{Columns: []string{"id BIGINT"}, Rows: 2, Keys: 2}, "the states have different columns: id INTEGER against id BIGINT"},
+		{"rows", same, StateFingerprint{Columns: cols, Rows: 3, Keys: 3, Sum: "10", SaltedSum: "20"}, "the states hold 2 and 3 rows"},
+	} {
+		match, reason := stateVerdict(c.l, c.r)
+		if match != (c.want == "") || reason != c.want {
+			t.Errorf("%s: match %v reason %q, want %q", c.name, match, reason, c.want)
+		}
 	}
 }
 
 // The sum is what keeps two equal rows from cancelling: under an XOR the
-// states {A, B, B} and {A, C, C} would measure the same.
+// states {A, B, B} and {A, C, C} would measure the same. And the salted hash
+// is a second hash, not the first one again.
 func TestStateFingerprintSumsDoNotCancel_3681(t *testing.T) {
 	db := stateDB(t,
 		"CREATE TABLE l (id INT, v VARCHAR)", "CREATE TABLE r (id INT, v VARCHAR)",
 		"INSERT INTO l VALUES (1,'a'),(2,'b'),(2,'b')",
 		"INSERT INTO r VALUES (1,'a'),(3,'c'),(3,'c')")
 	ctx := context.Background()
-	cols, keys := []string{"id", "v"}, []string{"id"}
-	l, err := stateFingerprint(ctx, db, "SELECT * FROM l", cols, keys, 1)
+	l, err := stateFingerprint(ctx, db, "SELECT * FROM l", []string{"id"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := stateFingerprint(ctx, db, "SELECT * FROM r", cols, keys, 1)
+	r, err := stateFingerprint(ctx, db, "SELECT * FROM r", []string{"id"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,8 +157,8 @@ func TestStateFingerprintSumsDoNotCancel_3681(t *testing.T) {
 	}
 }
 
-// The sum of the row hashes is exact: DuckDB sums UBIGINT into HUGEINT, so
-// a large table cannot wrap it around.
+// The code relies on DuckDB summing the 64-bit row hashes into a 128-bit
+// integer, so a large table cannot wrap the sum around. This pins that.
 func TestStateFingerprintSumIsHugeint_3681(t *testing.T) {
 	db := stateDB(t)
 	var typ string
@@ -143,49 +170,110 @@ func TestStateFingerprintSumIsHugeint_3681(t *testing.T) {
 	}
 }
 
-// Counting the distinct keys in buckets gives the count in one pass.
-func TestStateFingerprintBucketsCountTheSameKeys_3681(t *testing.T) {
+func TestStateFingerprintCountsKeys_3681(t *testing.T) {
 	db := stateDB(t,
 		"CREATE TABLE l AS SELECT i AS id, i % 7 AS g, 'v' || i AS v FROM range(100000) t(i)",
 		"INSERT INTO l SELECT * FROM l WHERE id % 1000 = 0")
+	f, err := stateFingerprint(context.Background(), db, "SELECT * FROM l", []string{"id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Rows != 100100 || f.Keys != 100000 {
+		t.Fatalf("%+v, want 100100 rows and 100000 keys", f)
+	}
+	g, err := stateFingerprint(context.Background(), db, "SELECT * FROM l", []string{"g", "id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Keys != 100000 {
+		t.Fatalf("a composite key counted %d keys, want 100000", g.Keys)
+	}
+}
+
+func TestCompareTableStatesRefuses_3681(t *testing.T) {
+	db := stateDB(t, "CREATE TABLE l (id INT)", "CREATE TABLE r (id INT)")
 	ctx := context.Background()
-	var want StateFingerprint
-	for _, buckets := range []int{1, 2, 7, 64} {
-		f, err := stateFingerprint(ctx, db, "SELECT * FROM l", []string{"g", "id", "v"}, []string{"id"}, buckets)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if f.Rows != 100100 || f.Keys != 100000 {
-			t.Fatalf("buckets %d: %+v, want 100100 rows and 100000 keys", buckets, f)
-		}
-		if buckets == 1 {
-			want = f
-		} else if f != want {
-			t.Fatalf("buckets %d measured %+v, one bucket %+v", buckets, f, want)
+	for _, c := range []struct {
+		name        string
+		left, right string
+		keys        []string
+		want        string
+	}{
+		{"no keys", "SELECT * FROM l", "SELECT * FROM r", nil, "no key columns"},
+		{"a key that is not a column", "SELECT * FROM l", "SELECT * FROM r", []string{"other"}, `key column "other" is not a column of the state`},
+		{"a key the right side lacks", "SELECT * FROM l", "SELECT 1 AS other", []string{"id"}, "measure the right state"},
+		{"a relation that does not bind", "SELECT * FROM l", "SELECT * FROM missing", []string{"id"}, "measure the right state"},
+	} {
+		if _, err := CompareTableStates(ctx, db, c.left, c.right, c.keys); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want an error saying %q", c.name, err, c.want)
 		}
 	}
 }
 
-func TestCompareTableStatesRefusesBadColumns_3681(t *testing.T) {
-	db := stateDB(t, "CREATE TABLE l (id INT)", "CREATE TABLE r (id INT)")
-	ctx := context.Background()
-	for _, c := range []struct {
-		name       string
-		cols, keys []string
-		want       string
-	}{
-		{"no columns", nil, []string{"id"}, "no columns"},
-		{"no keys", []string{"id"}, nil, "no key columns"},
-		{"a key that is not a column", []string{"id"}, []string{"ID"}, `key column "ID" is not a column`},
-		{"a column twice", []string{"id", "id"}, []string{"id"}, `column "id" is listed twice`},
-	} {
-		if _, err := CompareTableStates(ctx, db, "SELECT * FROM l", "SELECT * FROM r", c.cols, c.keys, 1); err == nil || !strings.Contains(err.Error(), c.want) {
-			t.Fatalf("%s: %v, want an error saying %q", c.name, err, c.want)
-		}
+// The comparator over the states it exists for: the base with a real delta
+// chain beside it, read through chainStateSQL, against the file a rewrite
+// writes from it (materializeBaseWithDelta), and against three broken
+// versions of that file.
+func TestCompareTableStatesOverARealChain_3681(t *testing.T) {
+	noCompaction(t)
+	rows, nulls := zooRows()
+	src := writeZooBaseline(t, rows, nulls)
+	root := t.TempDir()
+	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	cut := func(pos uint32) *query.BinlogPos { return &query.BinlogPos{File: "binlog.000007", Pos: pos} }
+	first, _, err := deltaWindow(t, root, src, t0, changeMap(ins(9, "nine"), upd(1, "one-v2")), t0.Add(time.Minute), cut(100), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// A relation that does not have a named column is an error, never a
-	// match over what it has.
-	if _, err := CompareTableStates(ctx, db, "SELECT * FROM l", "SELECT * FROM r", []string{"id", "missing"}, []string{"id"}, 1); err == nil {
-		t.Fatal("a column neither side has was measured without an error")
+	second, _, err := deltaWindow(t, root, first, t0.Add(time.Minute), changeMap(upd(9, "nine-v2"), del(2), ins(10, "ten"), upd(1, "one-v3")), t0.Add(2*time.Minute), cut(200), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bmeta, err := baseline.ReadParquetMetadata(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := readTableDelta(context.Background(), second, bmeta)
+	if err != nil || d == nil || len(d.Chain.Files) < 2 {
+		t.Fatalf("no chain of two pairs beside %s: %v %+v", second, err, d)
+	}
+	rewritten, cleanup, err := materializeBaseWithDelta(context.Background(), second, d, duckdbutil.Tuning{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+
+	db := stateDB(t)
+	lit := func(p string) string { return "'" + strings.ReplaceAll(p, "'", "''") + "'" }
+	left := chainStateSQL(second, d)
+	keys := []string{"id"}
+	v, err := CompareTableStates(context.Background(), db, left, "SELECT * FROM read_parquet("+lit(rewritten)+")", keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.Match || v.Left.Rows != 4 {
+		t.Fatalf("the rewrite of a chain against the chain: %+v", v)
+	}
+
+	broken := func(name, sel string) string {
+		p := rewritten + "." + name + ".parquet"
+		if _, err := db.Exec(fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET)", fmt.Sprintf(sel, "read_parquet("+lit(rewritten)+")"), lit(p))); err != nil {
+			t.Fatal(err)
+		}
+		return "SELECT * FROM read_parquet(" + lit(p) + ")"
+	}
+	for _, c := range []struct{ name, sel, want string }{
+		{"a row dropped", "SELECT * FROM %s WHERE id <> 9", "the states hold 4 and 3 rows"},
+		{"a row repeated", "SELECT * FROM %[1]s UNION ALL SELECT * FROM %[1]s WHERE id = 9", "the right state holds a key more than once (5 rows, 4 distinct keys)"},
+		{"a value changed", "SELECT * REPLACE (CASE WHEN id = 9 THEN 'nine-v1' ELSE name END AS name) FROM %s", "the states hold the same number of rows (4) with different contents"},
+		{"a column added", "SELECT *, 0 AS extra FROM %s", "the states have different columns"},
+	} {
+		v, err := CompareTableStates(context.Background(), db, left, broken(strings.ReplaceAll(c.name, " ", "-"), c.sel), keys)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if v.Match || !strings.HasPrefix(v.Reason, c.want) {
+			t.Errorf("%s: match %v reason %q, want %q", c.name, v.Match, v.Reason, c.want)
+		}
 	}
 }
