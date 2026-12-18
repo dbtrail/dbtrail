@@ -41,6 +41,17 @@ const (
 	// tailFollowTimeout bounds one update; one that runs out keeps what it
 	// folded (the cursor moves with every page) and publishes nothing.
 	tailFollowTimeout = 30 * time.Second
+	// tailRelistEvery is how often the follower lists the copy for a cut
+	// newer than the one statements last read (#3682). A table's tail is
+	// pruned to a newer cut only when an update is over it, and the follower
+	// only knew the cuts statements read: between two statements a refresh
+	// every minute published cuts it never saw, so the tail held every change
+	// since the cut the last statement read and stopped over its budget. On
+	// a table at 3,000 changes a second, read every 5 minutes, that was
+	// 500,000 keys about 160 s after each statement. Seconds, not one listing
+	// per update: a refresh publishes at most once a minute, and the listing
+	// reads the snapshot directories.
+	tailRelistEvery = 10 * time.Second
 )
 
 // tailPublish is what the follower last published, and what statements asked
@@ -98,6 +109,13 @@ type tailPublish struct {
 	prevOn   bool
 	prev     map[string]tailPrev
 	pubDrops uint64
+	// relist lists the copy's tables at its newest snapshot, as a statement
+	// reads them (followNewestCuts); nil: the follower follows the cuts
+	// statements read, and only those. relistedAt is when the last listing
+	// began.
+	relist      func(context.Context) ([]views.BaselineTable, error)
+	relistEvery time.Duration
+	relistedAt  time.Time
 }
 
 type tailAsk struct {
@@ -107,7 +125,55 @@ type tailAsk struct {
 
 func newTailPublish() tailPublish {
 	return tailPublish{every: tailFollowEvery, idle: tailFollowIdle, deadline: tailFollowTimeout,
-		wake: make(chan struct{}, 1), pubCh: make(chan struct{})}
+		relistEvery: tailRelistEvery, wake: make(chan struct{}, 1), pubCh: make(chan struct{})}
+}
+
+// setRelist sets how the follower lists the copy (followNewestCuts).
+func (k *tailKeeper) setRelist(relist func(context.Context) ([]views.BaselineTable, error)) {
+	k.pub.mu.Lock()
+	k.pub.relist = relist
+	k.pub.mu.Unlock()
+}
+
+// followNewestCuts moves each table statements asked for onto the cut the
+// copy's newest snapshot has for it, as if a statement had read it there, so
+// the next update prunes its tail to that cut (or builds it there) instead of
+// folding every change since the cut the last statement read (#3682). At most
+// once per relistEvery, and only for tables already asked for: a listing
+// never adds a tail no statement wanted. An ask recorded after the listing
+// began is the statement's own and stays. When it was asked is not moved:
+// a table no statement reads still leaves the follower after idle. A listing
+// that fails changes nothing; the next one is tried relistEvery later.
+func (k *tailKeeper) followNewestCuts(ctx context.Context) {
+	p := &k.pub
+	p.mu.Lock()
+	due := p.relist != nil && len(p.asked) > 0 && (p.relistedAt.IsZero() || k.now().Sub(p.relistedAt) >= p.relistEvery)
+	relist := p.relist
+	if due {
+		p.relistedAt = k.now()
+	}
+	began := p.relistedAt
+	p.mu.Unlock()
+	if !due {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, baselineListTimeout)
+	tables, err := relist(ctx)
+	cancel()
+	if err != nil {
+		slog.Debug("Engine Routing: listing the copy for newer cuts failed; the tails follow the cuts statements read", "error", err)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, t := range tables {
+		key := tailKey(t.Schema, t.Table)
+		a, ok := p.asked[key]
+		if !ok || !a.at.Before(began) || tailCutOf(a.table) == tailCutOf(t) {
+			continue
+		}
+		p.asked[key] = tailAsk{table: t, at: a.at}
+	}
 }
 
 // wakeFollower ends the follower's pause now, so its next update starts as
@@ -455,6 +521,7 @@ func (k *tailKeeper) runFollower() {
 			stopped()
 			return
 		}
+		k.followNewestCuts(k.life)
 		if !k.followOnce(k.life, p.deadline) {
 			return
 		}
