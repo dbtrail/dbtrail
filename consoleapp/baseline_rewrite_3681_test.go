@@ -628,3 +628,25 @@ func TestCountReuse_countsStagedRewritesTaken(t *testing.T) {
 		t.Errorf("stagedAdopted = %d, want 1", got.stagedAdopted)
 	}
 }
+
+// One run per folder: a refresh that lands while a run stages one table does
+// not start a second run, which would plan the folder's other tables beside
+// it (and give up on each at the lane).
+func TestRewriteJob_oneRunPerFolder(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "items", "orders")
+	rs.entered, rs.release = make(chan struct{}, 2), make(chan struct{})
+	sup.maybeRewrite(req, rewriteTestInterval)
+	select {
+	case <-rs.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stage never started")
+	}
+	before := len(rs.Plans())
+	sup.maybeRewrite(req, rewriteTestInterval)
+	time.Sleep(100 * time.Millisecond) // a second run would have planned by now
+	if after := len(rs.Plans()); after != before {
+		t.Errorf("a second run planned %v beside the first", rs.Plans()[before:])
+	}
+	close(rs.release)
+	sup.postRefresh.Wait()
+}
