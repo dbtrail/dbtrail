@@ -119,16 +119,16 @@ func TestDBTrailClientAnswers(t *testing.T) {
 		},
 		{
 			name: "403 says the console's words", path: "/api/servers", status: 403,
-			body: `{"error":"forbidden: the monitoring token holds only servers:read and status:read; this route needs settings:read"}`,
-			call: func(c *dbtrailClient) error { _, err := c.servers(context.Background()); return err },
-			want: []string{"answered 403 to GET /api/servers: forbidden: the monitoring token holds only servers:read"},
+			body:    `{"error":"forbidden: the monitoring token holds only servers:read and status:read; this route needs settings:read"}`,
+			call:    func(c *dbtrailClient) error { _, err := c.servers(context.Background()); return err },
+			want:    []string{"answered 403 to GET /api/servers: forbidden: the monitoring token holds only servers:read"},
 			wantNot: []string{"0.171.0", "dbtrail.url"}, requests: 1,
 		},
 		{
 			name: "404 on the servers points at the URL", path: "/api/servers", status: 404,
-			body: "404 page not found",
-			call: func(c *dbtrailClient) error { _, err := c.servers(context.Background()); return err },
-			want: []string{"answered 404 to GET /api/servers", "Check that dbtrail.url names DBTrail's web interface"},
+			body:     "404 page not found",
+			call:     func(c *dbtrailClient) error { _, err := c.servers(context.Background()); return err },
+			want:     []string{"answered 404 to GET /api/servers", "Check that dbtrail.url names DBTrail's web interface"},
 			requests: 1,
 		},
 		{

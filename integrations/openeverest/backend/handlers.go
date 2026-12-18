@@ -69,8 +69,8 @@ type server struct {
 
 type captureView struct {
 	// Checked is false when the settings could not be read; Reason says why.
-	Checked  bool    `json:"checked"`
-	Reason string `json:"reason,omitempty"`
+	Checked bool   `json:"checked"`
+	Reason  string `json:"reason,omitempty"`
 	// Detail is the technical text behind Reason (a TLS verification
 	// error), shown folded; the database's password is never in it.
 	Detail   string  `json:"detail,omitempty"`
