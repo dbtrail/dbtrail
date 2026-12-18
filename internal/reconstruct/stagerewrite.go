@@ -211,7 +211,7 @@ func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error)
 	return &RewritePlan{
 		Schema: in.Schema, Table: in.Table, BasePath: in.BasePath,
 		BaseMeta: bmeta, BaseSize: fi.Size(), PKCols: in.PKCols, delta: d,
-		Due:         RewriteDue(chainSize(d, fi.Size(), line), RewriteTriggerFraction),
+		Due:         RewriteDue(sizeOfChain(d, fi.Size(), line), RewriteTriggerFraction),
 		UpsertsLine: line, LineResolved: resolved,
 	}, nil
 }

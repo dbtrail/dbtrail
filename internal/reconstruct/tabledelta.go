@@ -328,7 +328,7 @@ func chainCompactReason(prev *tableDelta, baseSize int64, capGap *CaptureGap, at
 	}
 	// The two size rules, through the function a rewrite outside the refresh
 	// asks at its own share of the lines (#3681), so the two cannot disagree.
-	return RewriteDue(chainSize(prev, baseSize, maxUpserts), 1)
+	return RewriteDue(sizeOfChain(prev, baseSize, maxUpserts), 1)
 }
 
 // chainHardReason is chainCompactReason without its two size rules (the

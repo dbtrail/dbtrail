@@ -75,7 +75,7 @@ func RewriteDue(s ChainSize, fraction float64) string {
 				(s.Upserts+(1<<20)-1)>>20, s.UpsertsLine>>20)
 		}
 		return fmt.Sprintf("the changes beside the table (%d MB) passed %d%% of %d MB, the most a refresh leaves beside a table for SQL on the copy",
-			(s.Upserts+(1<<20)-1)>>20, percent(fraction), s.UpsertsLine>>20)
+			(s.Upserts+(1<<20)-1)>>20, sharePercent(fraction), s.UpsertsLine>>20)
 	}
 	if s.Pairs >= tableDeltaMinCompactBytes && float64(s.Pairs) > fraction*tableDeltaMaxFraction*float64(s.Base) {
 		if fraction == 1 {
@@ -83,16 +83,16 @@ func RewriteDue(s ChainSize, fraction float64) string {
 				s.Pairs, int(tableDeltaMaxFraction*100), s.Base)
 		}
 		return fmt.Sprintf("the changes beside the table (%d bytes) passed %d%% of the %d%% of the table (%d bytes) a refresh allows",
-			s.Pairs, percent(fraction), int(tableDeltaMaxFraction*100), s.Base)
+			s.Pairs, sharePercent(fraction), int(tableDeltaMaxFraction*100), s.Base)
 	}
 	return ""
 }
 
-func percent(f float64) int { return int(math.Round(f * 100)) }
+func sharePercent(f float64) int { return int(math.Round(f * 100)) }
 
-// chainSize is the ChainSize of prev over a base of baseSize bytes, under the
+// sizeOfChain is the ChainSize of prev over a base of baseSize bytes, under the
 // upserts line line.
-func chainSize(prev *tableDelta, baseSize, line int64) ChainSize {
+func sizeOfChain(prev *tableDelta, baseSize, line int64) ChainSize {
 	return ChainSize{Upserts: prev.ChainUpsertsSize, Pairs: prev.PairSize, Base: baseSize, UpsertsLine: line}
 }
 
