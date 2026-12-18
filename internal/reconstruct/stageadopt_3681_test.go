@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,12 +75,15 @@ func adoptAfter(anchor baseline.DumpMetadata, pos uint64) bool {
 }
 
 // window is the fold of the events after anchor up to cut: the last event
-// per key, as the fold keeps it.
+// per key, as the fold keeps it. Fresh rows each time, as a fetch returns
+// them: the writers add their own columns to the rows they are given.
 func (r *adoptRig) window(anchor baseline.DumpMetadata, cut uint64) map[string]*query.ResultRow {
 	m := map[string]*query.ResultRow{}
 	for _, e := range r.events {
 		if adoptAfter(anchor, e.pos) && e.pos <= cut {
-			m[e.row.PKValues] = e.row
+			row := *e.row
+			row.RowBefore, row.RowAfter = maps.Clone(e.row.RowBefore), maps.Clone(e.row.RowAfter)
+			m[e.row.PKValues] = &row
 		}
 	}
 	return m
