@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // testCA is a self-signed CA certificate in PEM.
@@ -437,6 +439,34 @@ func TestVerifyRejectsAnotherHost(t *testing.T) {
 		}
 		if e := <-hs; e == nil {
 			t.Fatalf("%s: the TLS handshake succeeded", tc.name)
+		}
+	}
+}
+
+// The checks' DSN has local-file access off in both TLS modes. This module
+// cannot use the core's config package, whose guard exempts it on the
+// strength of this test.
+func TestMySQLDSNLocalFileOff(t *testing.T) {
+	base := connection{Host: "db.ns.svc", Username: "root", Password: "pw"}
+	withCA := base
+	withCA.CA = testCA(t)
+	for _, tc := range []struct {
+		conn    connection
+		encrypt bool
+	}{{base, true}, {withCA, false}} {
+		dsn, name, err := mysqlDSN(&tc.conn, tc.encrypt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name != "" {
+			mysql.DeregisterTLSConfig(name)
+		}
+		cfg, err := mysql.ParseDSN(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.AllowAllFiles || cfg.AllowCleartextPasswords {
+			t.Errorf("encrypt %v: allowAllFiles %v, cleartext %v", tc.encrypt, cfg.AllowAllFiles, cfg.AllowCleartextPasswords)
 		}
 	}
 }

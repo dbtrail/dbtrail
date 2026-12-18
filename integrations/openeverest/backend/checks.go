@@ -290,6 +290,8 @@ func mysqlDSN(conn *connection, encrypt bool) (dsn, tlsName string, err error) {
 	cfg.Timeout = probeTimeout
 	cfg.ReadTimeout = probeTimeout
 	cfg.AllowCleartextPasswords = false
+	// The checks never load a local file: the server may not ask for one.
+	cfg.AllowAllFiles = false
 	if encrypt {
 		cfg.TLSConfig = "skip-verify"
 		return cfg.FormatDSN(), "", nil

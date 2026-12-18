@@ -53,7 +53,13 @@ func TestLocalFileAccessIsAlwaysOff(t *testing.T) {
 func TestEveryMySQLConnectionGoesThroughThisPackage(t *testing.T) {
 	root := filepath.Join("..", "..")
 	sep := string(filepath.Separator)
-	exempt := []string{filepath.Join("internal", "config") + sep, filepath.Join("internal", "testutil") + sep}
+	exempt := []string{
+		filepath.Join("internal", "config") + sep, filepath.Join("internal", "testutil") + sep,
+		// A Go module of its own, which cannot import this package. It builds
+		// its DSN from mysql.NewConfig, never from a DSN it is given, and its
+		// own TestMySQLDSNLocalFileOff pins local-file access off.
+		filepath.Join("integrations", "openeverest", "backend") + sep,
+	}
 	var scanned int
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
