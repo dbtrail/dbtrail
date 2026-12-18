@@ -37,9 +37,16 @@ const ResolvedDirName = ".resolved"
 // adopts it (#1723).
 const CompactDirName = ".compact"
 
+// RewriteDirName is the directory beside a server's snapshots where the
+// rewrite job stages a table folded with its chain until a refresh adopts it
+// (#3681): "<root>/.rewrite/<schema>/<table>/<chain start>-<seq>/". Its own
+// root, not ".compact": the compaction's sweep removes every unfinished
+// directory there at each cycle, a live rewrite's included.
+const RewriteDirName = ".rewrite"
+
 // isDaemonWorkDir says whether path is one of the directories the watch
 // daemon keeps directly under a snapshots root for its own work: staged
-// compactions and resolved pairs. Neither is part of a snapshot.
+// compactions, staged rewrites and resolved pairs. None is part of a snapshot.
 //
 // Under a ROOT only. When root is itself a snapshot (the daemon uploads one
 // snapshot at a time), what sits directly under it is a schema, and a schema
@@ -52,7 +59,7 @@ func isDaemonWorkDir(root, path string) bool {
 		return false
 	}
 	name := filepath.Base(path)
-	return name == CompactDirName || name == ResolvedDirName
+	return name == CompactDirName || name == ResolvedDirName || name == RewriteDirName
 }
 
 // rootIsSnapshot reports whether root is itself a snapshot directory, told

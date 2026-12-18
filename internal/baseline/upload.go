@@ -557,7 +557,7 @@ func snapshotDirsWithSuccess(outputDir string) ([]string, error) {
 // (.last-prune.json, .cleanup-waiting.json, .resent-unconfirmed.json and the
 // rest, with their .tmp- files), the locks (.prune.lock, .current.lock), the
 // staging names of a prune or a discard (.<snapshot>.pruning,
-// .<snapshot>.discarding), the daemon's work directories (.resolved,
+// .<snapshot>.discarding), the daemon's work directories (.resolved, .rewrite,
 // .compact), and any added later: a rule by name instead of a list, so a new
 // mark cannot reach the bucket for want of an entry here. A snapshot's own
 // name never starts with a dot, and neither does anything an operator puts

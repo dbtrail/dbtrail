@@ -115,6 +115,33 @@ func (g *heavyGate) acquire(ctx context.Context, lane heavyLane, onWait func()) 
 	}, nil
 }
 
+// tryAcquire takes lane only if it is free now, by the same rule acquire
+// waits on, and never waits: ok is false, with nothing held, when it is
+// busy. For a job that is not worth waiting for (the background rewrite,
+// #3681), which then does not start: a snapshot fold waiting for its lane
+// makes the check lane busy too, so such a job never gets in its way.
+func (g *heavyGate) tryAcquire(lane heavyLane) (release func(), ok bool) {
+	if g.unbounded {
+		return func() {}, true
+	}
+	g.mu.Lock()
+	if !g.freeLocked(lane) {
+		g.mu.Unlock()
+		return nil, false
+	}
+	g.held[lane] = true
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.held[lane] = false
+			g.broadcastLocked()
+			g.mu.Unlock()
+		})
+	}, true
+}
+
 func (g *heavyGate) freeLocked(lane heavyLane) bool {
 	if lane == laneSnapshot {
 		return !g.held[laneSnapshot]
