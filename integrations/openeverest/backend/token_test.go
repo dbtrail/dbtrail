@@ -273,7 +273,7 @@ func TestProbeFailureDetailCertificate(t *testing.T) {
 func TestStatusCertificateDetail(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	h.srv.probeMySQL = func(context.Context, *connection, bool) (map[string]string, error) {
-		return nil, fmt.Errorf("tls: %w", &tls.CertificateVerificationError{Err: x509.HostnameError{Host: "db"}})
+		return nil, fmt.Errorf("tls: %w", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}})
 	}
 	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
 	c := resp.Capture
