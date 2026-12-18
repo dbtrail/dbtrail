@@ -158,7 +158,7 @@ func spatialCast(blanked string) bool {
 // text the veto list reads, a backtick-quoted name is written in double
 // quotes, and it may hold a parenthesis or a comma (`a)b`, `a,b`) that is no
 // part of the call. scan refuses a name that holds a double quote, and
-// blanks every string literal to '', so a double quote always opens a name
+// blanks every string literal to two single quotes, so a double quote always opens a name
 // that the next one closes. The shared closingBody and topLevelArgs are left
 // as they are: the checks that use them read other calls.
 func quotedClosingBody(s string, i int) (string, bool) {
