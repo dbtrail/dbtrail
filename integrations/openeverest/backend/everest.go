@@ -59,28 +59,61 @@ type instance struct {
 	} `json:"spec"`
 }
 
-// pgBouncerOn says whether the instance runs a pgBouncer proxy with at least
-// one replica (spec.components.proxy). Anything it cannot read is "no".
-func (in *instance) pgBouncerOn() bool {
-	if in == nil || len(in.Spec.Components) == 0 {
-		return false
+// pooler is whether an instance runs a pgBouncer proxy.
+type pooler int
+
+const (
+	poolerNo pooler = iota
+	poolerYes
+	// poolerUnknown: spec.components has a shape the plugin cannot read, so
+	// it cannot tell whether the published host is a pooler.
+	poolerUnknown
+)
+
+// pgBouncer says whether the instance runs a pgBouncer proxy with at least
+// one replica (spec.components.proxy). No components or no proxy is "no", as
+// is a pgBouncer with zero replicas; a proxy of another type, or a field it
+// cannot read, is "unknown", and logged: guessing "no" would show a DBTrail
+// that records from the primary as not recording, with nothing to say why.
+func (in *instance) pgBouncer() pooler {
+	if in == nil {
+		return poolerNo
 	}
-	var c struct {
-		Proxy *struct {
-			Type     string `json:"type"`
-			Replicas *int64 `json:"replicas"`
-		} `json:"proxy"`
+	raw := in.Spec.Components
+	if len(raw) == 0 || string(raw) == "null" {
+		return poolerNo
 	}
-	if err := json.Unmarshal(in.Spec.Components, &c); err != nil {
-		// Said in the log: otherwise a DBTrail that records from the primary
-		// shows as not recording, with nothing to say why.
-		log.Printf("instance spec.components not read, so no primary is derived behind a pooler: %v", err)
-		return false
+	unknown := func(why string) pooler {
+		log.Printf("instance spec.components not read (%s), so the plugin cannot tell whether its published host is a pgBouncer pooler", why)
+		return poolerUnknown
 	}
-	if c.Proxy == nil || c.Proxy.Replicas == nil {
-		return false
+	var c map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return unknown("not an object")
 	}
-	return strings.EqualFold(strings.TrimSpace(c.Proxy.Type), "pgbouncer") && *c.Proxy.Replicas >= 1
+	proxy, ok := c["proxy"]
+	if !ok || string(proxy) == "null" {
+		return poolerNo
+	}
+	var p map[string]json.RawMessage
+	if err := json.Unmarshal(proxy, &p); err != nil {
+		return unknown("proxy is not an object")
+	}
+	var typ string
+	if err := json.Unmarshal(p["type"], &typ); err != nil {
+		return unknown("proxy.type is not a string")
+	}
+	if !strings.EqualFold(strings.TrimSpace(typ), "pgbouncer") {
+		return unknown(fmt.Sprintf("proxy.type is %q, not pgbouncer", typ))
+	}
+	var replicas *int64
+	if err := json.Unmarshal(p["replicas"], &replicas); err != nil || replicas == nil {
+		return unknown("proxy.replicas is missing or not a whole number")
+	}
+	if *replicas >= 1 {
+		return poolerYes
+	}
+	return poolerNo
 }
 
 // connection is what the Everest API publishes to connect to an instance.
@@ -139,7 +172,18 @@ func (c *everestClient) get(parent context.Context, token, apiURL, step string, 
 	case http.StatusOK:
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return &statusError{status: resp.StatusCode, message: http.StatusText(resp.StatusCode)}
+		// Named as the OpenEverest API's answer, so it is not taken for
+		// DBTrail refusing the plugin's monitoring token.
+		var msg string
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			msg = "the OpenEverest API did not accept your session (HTTP 401) while reading " + step + ": sign in to OpenEverest again"
+		case http.StatusForbidden:
+			msg = "the OpenEverest API does not let you read " + step + " (HTTP 403)"
+		default:
+			msg = "the OpenEverest API found no " + strings.TrimPrefix(strings.TrimPrefix(step, "the "), "its ") + " (HTTP 404)"
+		}
+		return &statusError{status: resp.StatusCode, message: msg}
 	default:
 		_, _ = io.Copy(io.Discard, resp.Body)
 		log.Printf("everest API, %s: HTTP %d", step, resp.StatusCode)

@@ -7,10 +7,27 @@ export interface Check {
   level: 'required' | 'recommended';
   ok: boolean;
   fix?: string;
+  // The setting does not exist on this server's version.
+  na?: boolean;
+}
+
+export interface ServerState {
+  id: string;
+  name: string;
+  state: string;
+  last_error?: string;
+  since?: string;
+  // DBTrail's own fields: a failed capture it retries by itself, and the
+  // startup step a pending one is in.
+  retrying?: boolean;
+  phase?: string;
+  phase_detail?: string;
 }
 
 export interface StatusResponse {
   provider: string;
+  // The instance names no provider at all.
+  no_provider?: boolean;
   family: '' | 'mysql' | 'postgres';
   supported: boolean;
   capture: {
@@ -18,7 +35,11 @@ export interface StatusResponse {
     reason?: string;
     // The technical text behind reason (a TLS verification error).
     detail?: string;
+    // Not read because the user may not read the connection details.
+    not_allowed?: boolean;
     database?: string;
+    // OpenEverest publishes no database name: the checks used postgres.
+    database_assumed?: boolean;
     ready: boolean;
     checks: Check[];
   };
@@ -27,17 +48,17 @@ export interface StatusResponse {
     family?: string;
     other_family?: boolean;
     other_cluster?: boolean;
+    instance_cluster?: string;
+    dbtrail_cluster?: string;
     error?: string;
     address?: string;
     primary_address?: string;
+    pooler_unknown?: boolean;
+    database?: string;
+    database_assumed?: boolean;
+    other_databases?: string[];
     registered: boolean;
-    server?: {
-      id: string;
-      name: string;
-      state: string;
-      last_error?: string;
-      since?: string;
-    };
+    server?: ServerState;
     ambiguous?: boolean;
     candidates?: string[];
     port_line?: string;
@@ -90,17 +111,70 @@ export const otherFamilyText = (family: StatusResponse['family']): string => {
 // adding it is not the only way out. primary is set when the published
 // address is a pgBouncer pooler: DBTrail records from the primary behind it,
 // so a server saved with the pooler's address would not record.
-export const notRecordedText = (address: string | undefined, primary?: string): string =>
-  (primary
-    ? `No DBTrail server records this database's primary, ${primary}` +
+export interface NotRecordedMore {
+  // spec.components could not be read: the published address may be a
+  // pgBouncer pooler, so it is not suggested as the address to add.
+  poolerUnknown?: boolean;
+  // The PostgreSQL database looked up, and the databases DBTrail records on
+  // the same host and port instead.
+  database?: string;
+  databaseAssumed?: boolean;
+  otherDatabases?: string[];
+}
+
+export const notRecordedText = (
+  address: string | undefined,
+  primary?: string,
+  more: NotRecordedMore = {}
+): string => {
+  const others = more.otherDatabases ?? [];
+  let text: string;
+  if (others.length > 0 && more.database) {
+    text =
+      `DBTrail records ${address ? `the address ${address}` : "this database's address"} for ` +
+      `${others.length > 1 ? 'databases' : 'database'} ${others.join(', ')}; not for ${more.database}. ` +
+      (more.databaseAssumed
+        ? `OpenEverest publishes no database name for this instance, so ${more.database} was assumed. `
+        : '');
+  } else if (primary) {
+    text =
+      `No DBTrail server records this database's primary, ${primary}` +
       (address ? `, or the address OpenEverest publishes, ${address}` : '') +
       '. DBTrail records a PostgreSQL database from its primary, not from the pgBouncer pooler ' +
       'OpenEverest publishes, because logical replication does not go through pgBouncer. ' +
-      `Add it with the primary's address (${primary}). `
-    : `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. `) +
-  'It may be recorded under another host name for the same database: an IP address, another cluster ' +
-  'domain, or a single node of it. Check DBTrail\'s server list (dbtrail server list in the DBTrail pod) ' +
-  'before adding it with dbtrail server add.';
+      `Add it with the primary's address (${primary}). `;
+  } else if (more.poolerUnknown) {
+    text =
+      `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. ` +
+      'The plugin could not read whether this address is a pgBouncer pooler, and DBTrail records a ' +
+      "PostgreSQL database from its primary, not from a pooler: find the primary's address before adding it. ";
+  } else {
+    text = `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. `;
+  }
+  return (
+    text +
+    'It may be recorded under another host name for the same database: an IP address, another cluster ' +
+    "domain, or a single node of it. Check DBTrail's server list (dbtrail server list in the DBTrail pod) " +
+    'before adding it with dbtrail server add.'
+  );
+};
+
+// poolerUnknownText is the warning when a Percona PostgreSQL instance's
+// spec.components could not be read.
+export const poolerUnknownText =
+  "This instance's spec.components could not be read, so the tab cannot tell whether the address " +
+  'OpenEverest publishes is a pgBouncer pooler or the primary. The plugin log says what it could not read.';
+
+// otherClusterText names both clusters and the setting that sets DBTrail's.
+export const otherClusterText = (instanceCluster?: string, dbtrailCluster?: string): string =>
+  `Not recorded here: this database runs in the OpenEverest cluster ${instanceCluster || '(unknown)'}, ` +
+  `and the DBTrail this plugin uses runs in ${dbtrailCluster || '(unknown)'} ` +
+  "(the plugin's dbtrail.k8sCluster setting). DBTrail reaches databases of its own cluster only.";
+
+// noProviderText is the tab on an instance that names no provider.
+export const noProviderText =
+  'The instance reports no provider (its spec.providerRef.name is empty), so the tab cannot tell what kind of ' +
+  'database it is. The plugin log has the instance name.';
 
 // ambiguousText is what the tab says when it cannot tell which saved server
 // records this database: several match, or one does by a host name whose
@@ -118,20 +192,41 @@ export const unsupportedText = (provider: string): string =>
   `DBTrail does not record this kind of database (provider ${provider || 'unknown'}).`;
 
 // stateWords says a capture state in words, and whether it is healthy.
-export const stateWords = (state: string): { text: string; good: boolean } => {
+// The fields are DBTrail's MonitorStatus: a failed capture with retrying is
+// retried by DBTrail; without it, it waits for a manual start. phase names
+// the startup step a pending capture is in.
+export const stateWords = (
+  state: string,
+  retrying = false,
+  phase = '',
+  phaseDetail = ''
+): { text: string; good: boolean } => {
   switch (state) {
     case 'running':
       return { text: 'Capturing', good: true };
     case 'pending':
-      return { text: 'Starting', good: true };
+      if (phase === 'resume_cleanup_waiting') {
+        return {
+          text:
+            'Starting, waiting for an earlier cleanup on the index server to end' +
+            (phaseDetail ? ` (${phaseDetail})` : ''),
+          good: false,
+        };
+      }
+      if (phase === 'resume_cleanup') {
+        return { text: 'Starting: removing events a replay would index twice', good: true };
+      }
+      return { text: phase ? `Starting (${phase})` : 'Starting', good: true };
+    case 'failed':
+      return retrying
+        ? { text: 'Failing, DBTrail retries by itself', good: false }
+        : { text: 'Stopped after a failure: it needs a manual start in DBTrail', good: false };
     case 'stopped':
       return { text: 'Stopped', good: false };
     case 'stalled':
       return { text: 'Stalled: no progress for minutes', good: false };
     case 'lost_position':
       return { text: 'Lost its place in the log: part of the history is missing', good: false };
-    case 'failed':
-      return { text: 'Failing, retrying', good: false };
     default:
       return { text: state || 'Unknown', good: false };
   }

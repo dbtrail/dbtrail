@@ -38,21 +38,21 @@ func TestPGPrimaryHost(t *testing.T) {
 		{"type in other case and spaces", pg, `{"proxy":{"type":" PgBouncer ","replicas":1}}`, nil, "shop-pg-primary.ns.svc"},
 		{"pgbouncer, zero replicas", pg, `{"proxy":{"type":"pgbouncer","replicas":0}}`, nil, ""},
 		{"pgbouncer, negative replicas", pg, `{"proxy":{"type":"pgbouncer","replicas":-1}}`, nil, ""},
-		{"pgbouncer, replicas missing", pg, `{"proxy":{"type":"pgbouncer"}}`, nil, ""},
-		{"pgbouncer, replicas null", pg, `{"proxy":{"type":"pgbouncer","replicas":null}}`, nil, ""},
+		{"pgbouncer, replicas missing", pg, `{"proxy":{"type":"pgbouncer"}}`, nil, "?"},
+		{"pgbouncer, replicas null", pg, `{"proxy":{"type":"pgbouncer","replicas":null}}`, nil, "?"},
 		{"no proxy block", pg, `{"engine":{"replicas":1}}`, nil, ""},
 		{"proxy null", pg, `{"proxy":null}`, nil, ""},
 		{"no components", pg, ``, nil, ""},
-		{"another proxy type", pg, `{"proxy":{"type":"haproxy","replicas":1}}`, nil, ""},
-		{"empty proxy type", pg, `{"proxy":{"type":"","replicas":1}}`, nil, ""},
-		{"proxy type with pgbouncer inside", pg, `{"proxy":{"type":"pgbouncer-ha","replicas":1}}`, nil, ""},
+		{"another proxy type", pg, `{"proxy":{"type":"haproxy","replicas":1}}`, nil, "?"},
+		{"empty proxy type", pg, `{"proxy":{"type":"","replicas":1}}`, nil, "?"},
+		{"proxy type with pgbouncer inside", pg, `{"proxy":{"type":"pgbouncer-ha","replicas":1}}`, nil, "?"},
 		// A shape this plugin does not know turns the derivation off; it
 		// must not fail the instance (instanceFrom fails the test if it does).
-		{"replicas as a string", pg, `{"proxy":{"type":"pgbouncer","replicas":"1"}}`, nil, ""},
-		{"replicas as a fraction", pg, `{"proxy":{"type":"pgbouncer","replicas":1.5}}`, nil, ""},
-		{"type as a number", pg, `{"proxy":{"type":7,"replicas":1}}`, nil, ""},
-		{"components as a list", pg, `[{"name":"proxy","type":"pgbouncer","replicas":1}]`, nil, ""},
-		{"proxy as a string", pg, `{"proxy":"pgbouncer"}`, nil, ""},
+		{"replicas as a string", pg, `{"proxy":{"type":"pgbouncer","replicas":"1"}}`, nil, "?"},
+		{"replicas as a fraction", pg, `{"proxy":{"type":"pgbouncer","replicas":1.5}}`, nil, "?"},
+		{"type as a number", pg, `{"proxy":{"type":7,"replicas":1}}`, nil, "?"},
+		{"components as a list", pg, `[{"name":"proxy","type":"pgbouncer","replicas":1}]`, nil, "?"},
+		{"proxy as a string", pg, `{"proxy":"pgbouncer"}`, nil, "?"},
 		// Postgres from another operator names its primary otherwise.
 		{"CloudNativePG", "provider-cloudnative-pg", `{"proxy":{"type":"pgbouncer","replicas":1}}`, nil, ""},
 		{"MySQL family", "percona-xtradb-cluster", `{"proxy":{"type":"pgbouncer","replicas":1}}`, nil, ""},
@@ -71,12 +71,20 @@ func TestPGPrimaryHost(t *testing.T) {
 		if tc.ref != nil {
 			r = *tc.ref
 		}
-		if got := pgPrimaryHost(tc.provider, instanceFrom(t, tc.provider, tc.components), r); got != tc.want {
+		// "?" is unknown: spec.components could not be read.
+		got, unknown := pgPrimaryHost(tc.provider, instanceFrom(t, tc.provider, tc.components), r)
+		if unknown {
+			if got != "" {
+				t.Errorf("%s: unknown with a host %q", tc.name, got)
+			}
+			got = "?"
+		}
+		if got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	if got := pgPrimaryHost(pg, nil, ref); got != "" {
-		t.Errorf("no instance: got %q", got)
+	if got, unknown := pgPrimaryHost(pg, nil, ref); got != "" || unknown {
+		t.Errorf("no instance: got %q, %v", got, unknown)
 	}
 }
 
@@ -93,8 +101,8 @@ func TestPGPrimaryHostLogsUnreadableComponents(t *testing.T) {
 	if buf.Len() != 0 {
 		t.Fatalf("logged for a block it reads: %s", buf.String())
 	}
-	if got := pgPrimaryHost(pg, instanceFrom(t, pg, `{"proxy":{"type":"pgbouncer","replicas":"1"}}`), ref); got != "" {
-		t.Fatalf("derived %q from an unreadable block", got)
+	if got, unknown := pgPrimaryHost(pg, instanceFrom(t, pg, `{"proxy":{"type":"pgbouncer","replicas":"1"}}`), ref); got != "" || !unknown {
+		t.Fatalf("derived %q (unknown %v) from an unreadable block", got, unknown)
 	}
 	if !strings.Contains(buf.String(), "spec.components not read") {
 		t.Fatalf("nothing logged for an unreadable block: %q", buf.String())

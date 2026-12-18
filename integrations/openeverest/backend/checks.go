@@ -41,6 +41,19 @@ type check struct {
 	Level string `json:"level"`
 	OK    bool   `json:"ok"`
 	Fix   string `json:"fix,omitempty"`
+	// NA: the setting does not exist on this server's version, so there is
+	// nothing to change (OK, so ready() is not held back by it).
+	NA bool `json:"na,omitempty"`
+}
+
+// notAvailableHave is what a check says of a setting its server's version
+// does not have.
+const notAvailableHave = "not available on this version"
+
+// notAvailable turns c into a setting the server's version does not have.
+func notAvailable(c check) check {
+	c.Have, c.OK, c.NA, c.Fix = notAvailableHave, true, true, ""
+	return c
 }
 
 // ready says whether every required check passed.
@@ -90,6 +103,17 @@ func evalMySQL(vars map[string]string, provider string) []check {
 		setting(vars, "binlog_row_image", "FULL", levelRequired),
 		setting(vars, "gtid_mode", "ON", gtidLevel),
 		setting(vars, "enforce_gtid_consistency", "ON", gtidLevel),
+	}
+	// MariaDB has no gtid_mode or enforce_gtid_consistency: its GTIDs are
+	// always on. Said so, rather than advising a setting it does not have.
+	// Only when the server does not report them: a MySQL that does not is
+	// still "(not reported)".
+	if provider == "mariadb" || strings.Contains(strings.ToLower(vars["version"]), "mariadb") {
+		for i := 3; i <= 4; i++ {
+			if _, ok := vars[checks[i].Name]; !ok {
+				checks[i] = notAvailable(checks[i])
+			}
+		}
 	}
 	// SHOW VARIABLES says ON; SELECT @@log_bin says 1.
 	if v, ok := vars["log_bin"]; ok && strings.TrimSpace(v) == "1" {
@@ -162,6 +186,9 @@ func evalPostgres(p pgProbe, publication string) []check {
 	if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); ok && err == nil {
 		keep.OK = n >= 0
 	}
+	if ver, err := strconv.Atoi(strings.TrimSpace(vars["server_version_num"])); !ok && err == nil && ver < 130000 {
+		keep = notAvailable(keep)
+	}
 	checks = append(checks, keep)
 
 	pub := check{
@@ -211,11 +238,11 @@ func evalPostgres(p pgProbe, publication string) []check {
 // mysqlVariables are the variables evalMySQL reads.
 var mysqlVariables = []string{
 	"log_bin", "binlog_format", "binlog_row_image", "gtid_mode",
-	"enforce_gtid_consistency", "binlog_expire_logs_seconds",
+	"enforce_gtid_consistency", "binlog_expire_logs_seconds", "version",
 }
 
 // pgSettings are the settings evalPostgres reads.
-var pgSettings = []string{"wal_level", "max_replication_slots", "max_wal_senders", "max_slot_wal_keep_size"}
+var pgSettings = []string{"wal_level", "max_replication_slots", "max_wal_senders", "max_slot_wal_keep_size", "server_version_num"}
 
 // tlsSeq names each TLS config registered with the MySQL driver.
 var tlsSeq atomic.Uint64

@@ -45,11 +45,14 @@ plugin backend -> DBTrail's web interface, with its read-only monitoring token:
 ## Install
 
 You need OpenEverest 2.0.0-alpha.1 and, for the DBTrail half, DBTrail installed
-with its Helm chart from this repository, in a release that has the web
-interface's monitoring token: DBTrail 0.171.0 and earlier do not. DBTrail's
-chart makes the token in its Secret (named after its release), under the key
-`monitoring-token`. Copy it into the plugin's namespace, through a pipe so it
-never appears on a command line:
+with its Helm chart from this repository. The chart and the image must both
+come from the DBTrail release that adds the web interface's monitoring token
+to the chart (dbtrail/dbtrail#3685): that chart makes the token in its Secret
+(named after its release) under the key `monitoring-token` and hands it to the
+web interface, and that image reads it. A newer image under an older chart has
+no token to read, and DBTrail 0.171.0 and earlier have neither. Copy the token
+into the plugin's namespace, through a pipe so it never appears on a command
+line:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d \
@@ -60,7 +63,10 @@ If the first command prints nothing, DBTrail's Secret has no
 `monitoring-token`: upgrade DBTrail's chart, or, with your own Secret
 (`existingSecret`), add the key to it and restart DBTrail's pod. The plugin's
 chart reads the copy from `dbtrail.tokenSecret` (by default the Secret
-`dbtrail-monitoring`, key `monitoring-token`).
+`dbtrail-monitoring`, key `monitoring-token`). Make that Secret before
+installing the plugin with a `dbtrail.url`: without it the plugin's pod does
+not start (Kubernetes reports `CreateContainerConfigError`, naming the
+missing Secret).
 
 The plugin gets a copy, and no permission to read Secrets in DBTrail's
 namespace: reading the one with the token would also let it read the
@@ -183,4 +189,8 @@ as DBTrail's Kubernetes docs show: [MySQL](../../docs/kubernetes.md#a-user-in-yo
 ```bash
 cd backend && go test -race ./...
 npm ci && npm test && npm run build   # writes backend/dist/main.js
+bash chart/test.sh                    # needs helm
 ```
+
+CI runs the three (`.github/workflows/openeverest-plugin.yml`) when anything
+under `integrations/openeverest/` changes.

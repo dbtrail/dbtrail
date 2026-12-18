@@ -34,6 +34,10 @@ type fakeEverest struct {
 	cluster    string
 	// components, when set, is sent as the instance's spec.components.
 	components any
+	// instStatus, when set, is the instance's answer.
+	instStatus int
+	// seen is the token of the last request that reached it.
+	seen atomic.Value
 }
 
 func (f *fakeEverest) handler() http.Handler {
@@ -47,6 +51,7 @@ func (f *fakeEverest) handler() http.Handler {
 			w.WriteHeader(http.StatusNotFound)
 			return false
 		}
+		f.seen.Store(r.Header.Get("Authorization"))
 		if r.Header.Get("Authorization") != "Bearer "+f.token {
 			w.WriteHeader(http.StatusUnauthorized)
 			return false
@@ -55,6 +60,10 @@ func (f *fakeEverest) handler() http.Handler {
 	}
 	mux.HandleFunc("GET /v1/clusters/{cluster}/namespaces/ns/instances/db", func(w http.ResponseWriter, r *http.Request) {
 		if !ok(w, r) {
+			return
+		}
+		if f.instStatus != 0 {
+			w.WriteHeader(f.instStatus)
 			return
 		}
 		spec := map[string]any{"providerRef": map[string]any{"name": f.provider}}

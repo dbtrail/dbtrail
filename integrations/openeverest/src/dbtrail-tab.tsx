@@ -20,8 +20,11 @@ import {
   ambiguousText,
   Check,
   getStatus,
+  noProviderText,
   notRecordedText,
+  otherClusterText,
   otherFamilyText,
+  poolerUnknownText,
   stateWords,
   StatusResponse,
   unsupportedText,
@@ -46,7 +49,9 @@ const CheckRow = ({ c }: { c: Check }) => (
     <TableCell>{c.have}</TableCell>
     <TableCell>{c.want}</TableCell>
     <TableCell>
-      {c.ok ? (
+      {c.na ? (
+        <Chip size="small" label="Not available" />
+      ) : c.ok ? (
         <Chip size="small" color="success" label="OK" />
       ) : (
         <Chip
@@ -82,7 +87,9 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
           ) : null}
         </Stack>
         {!capture.checked ? (
-          <Alert severity="info">
+          // Info only when the user may not read them; any other reason is a
+          // problem to look at.
+          <Alert severity={capture.not_allowed ? 'info' : 'warning'}>
             Its settings were not checked: {capture.reason}
             {capture.detail ? (
               <Box component="details" sx={{ mt: 1 }}>
@@ -103,6 +110,12 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
               {capture.database ? ` (database ${capture.database})` : ''}. Change what is not OK in
               this database's configuration. This tab only reads: it changes nothing.
             </Typography>
+            {capture.database_assumed ? (
+              <Alert severity="info" sx={{ mb: 1 }}>
+                OpenEverest publishes no database name for this instance, so the checks used the database{' '}
+                {capture.database}. The publication DBTrail reads may live in another database.
+              </Alert>
+            ) : null}
             <Table size="small">
               <TableHead>
                 <TableRow>
@@ -126,8 +139,18 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
   );
 };
 
-const PortLine = ({ line }: { line: string }) => {
-  const [copied, setCopied] = useState(false);
+export const PortLine = ({ line }: { line: string }) => {
+  const [copied, setCopied] = useState<'no' | 'yes' | 'failed'>('no');
+  const copy = async () => {
+    try {
+      // No clipboard outside a secure context (plain http): said, not silent.
+      if (!navigator.clipboard) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(line);
+      setCopied('yes');
+    } catch {
+      setCopied('failed');
+    }
+  };
   return (
     <Box sx={{ mt: 1 }}>
       <Typography variant="body2" sx={{ mb: 0.5 }}>
@@ -144,12 +167,17 @@ const PortLine = ({ line }: { line: string }) => {
           size="small"
           variant="outlined"
           onClick={() => {
-            void navigator.clipboard?.writeText(line).then(() => setCopied(true));
+            void copy();
           }}
         >
-          {copied ? 'Copied' : 'Copy'}
+          {copied === 'yes' ? 'Copied' : 'Copy'}
         </Button>
       </Stack>
+      {copied === 'failed' ? (
+        <Typography variant="body2" color="error" sx={{ mt: 0.5 }}>
+          The browser did not let the tab copy it: select the line and copy it by hand.
+        </Typography>
+      ) : null}
     </Box>
   );
 };
@@ -167,11 +195,7 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
   } else if (d.other_family) {
     body = <Alert severity="info">{otherFamilyText(status.family)}</Alert>;
   } else if (d.other_cluster) {
-    body = (
-      <Alert severity="info">
-        Not recorded here: this database runs in another cluster than the DBTrail this plugin uses.
-      </Alert>
-    );
+    body = <Alert severity="info">{otherClusterText(d.instance_cluster, d.dbtrail_cluster)}</Alert>;
   } else if (d.error && !d.registered) {
     body = <Alert severity="warning">{d.error}</Alert>;
   } else if (d.ambiguous) {
@@ -180,16 +204,24 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
     );
   } else if (!d.registered || !d.server) {
     body = (
-      <Alert severity="info">
-        {notRecordedText(d.address, d.primary_address)} (
-        <a href={DOCS_URL} target="_blank" rel="noreferrer">
-          docs
-        </a>
-        )
-      </Alert>
+      <>
+        <Alert severity="info">
+          {notRecordedText(d.address, d.primary_address, {
+            poolerUnknown: d.pooler_unknown,
+            database: d.database,
+            databaseAssumed: d.database_assumed,
+            otherDatabases: d.other_databases,
+          })}{' '}
+          (
+          <a href={DOCS_URL} target="_blank" rel="noreferrer">
+            docs
+          </a>
+          )
+        </Alert>
+      </>
     );
   } else {
-    const words = stateWords(d.server.state);
+    const words = stateWords(d.server.state, d.server.retrying, d.server.phase, d.server.phase_detail);
     body = (
       <>
         <Stack direction="row" spacing={1} alignItems="center">
@@ -223,6 +255,11 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
         <Typography variant="h6" sx={{ mb: 1 }}>
           DBTrail
         </Typography>
+        {d.pooler_unknown ? (
+          <Alert severity="warning" sx={{ mb: 1 }}>
+            {poolerUnknownText}
+          </Alert>
+        ) : null}
         {body}
       </CardContent>
     </Card>
@@ -246,15 +283,15 @@ export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }:
   if (query.isError) {
     return (
       <Alert severity="error" sx={{ m: 2 }}>
-        DBTrail status could not be read: {query.error.message}
+        The DBTrail tab could not load: {query.error.message}
       </Alert>
     );
   }
   const status = query.data;
   if (!status.supported) {
     return (
-      <Alert severity="info" sx={{ m: 2 }}>
-        {unsupportedText(status.provider)}
+      <Alert severity={status.no_provider ? 'warning' : 'info'} sx={{ m: 2 }}>
+        {status.no_provider ? noProviderText : unsupportedText(status.provider)}
       </Alert>
     );
   }

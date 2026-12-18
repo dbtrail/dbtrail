@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Lints and renders the plugin's chart, and checks what must and must not
+# render. Needs helm. Run from anywhere; exits 1 and says what it found.
+set -euo pipefail
+cd "$(dirname "$0")"
+chart=plugin-dbtrail
+bad=0
+fail() { echo "FAIL: $*" >&2; bad=1; }
+
+has() { grep -qF -- "$2" <<<"$1" || fail "not rendered: $2"; }
+hasnot() { if grep -qF -- "$2" <<<"$1"; then fail "rendered and must not be: $2"; fi; }
+count() { local n; n=$(grep -cF -- "$2" <<<"$1") || true; [ "$n" = "$3" ] || fail "\"$2\" rendered $n times, not $3"; }
+# refused <words> <helm args...>: the render fails and says words.
+refused() {
+  local want=$1 out; shift
+  if out=$(helm template t "$chart" "$@" 2>&1); then
+    fail "rendered with $*"
+  elif ! grep -qF -- "$want" <<<"$out"; then
+    fail "refused $* without saying \"$want\": $out"
+  fi
+}
+
+helm version --short
+url=(--set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 --set dbtrail.family=mysql)
+helm lint --strict "$chart" "${url[@]}"
+
+plain=$(helm template t "$chart")
+all=$(helm template t "$chart" "${url[@]}")
+own=$(helm template t "$chart" "${url[@]}" --set dbtrail.tokenSecret.name=mine --set dbtrail.tokenSecret.key=tok)
+
+# The monitoring token, from the plugin's own Secret, and never a password.
+token='            - name: DBTRAIL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dbtrail-monitoring
+                  key: monitoring-token'
+has "$all" "$token"
+has "$own" "${token//dbtrail-monitoring/mine}"
+has "$own" "                  key: tok"
+count "$all" "DBTRAIL_TOKEN" 1
+# Without dbtrail.url there is no DBTrail to read: no token either.
+hasnot "$plain" "DBTRAIL_TOKEN"
+for r in "$plain" "$all" "$own"; do
+  for w in DBTRAIL_PASSWORD DBTRAIL_USER web-password DBTRAIL_LOGINS DBTRAIL_MYSQL_USER_HOST openeverest-logins; do
+    hasnot "$r" "$w"
+  done
+  # No Kubernetes credentials and no access to Kubernetes.
+  count "$r" "automountServiceAccountToken: false" 1
+  hasnot "$r" "automountServiceAccountToken: true"
+  hasnot "$r" "serviceAccountName"
+  for k in ServiceAccount Role RoleBinding ClusterRole ClusterRoleBinding Secret; do
+    if grep -qx "kind: $k" <<<"$r"; then fail "renders a $k"; fi
+  done
+  count "$r" "replicas: 1" 1
+  # The Plugin object asks OpenEverest for reads only.
+  verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$r" | sort -u | tr '\n' ' ')
+  [ "$verbs" = "read read-connection " ] || fail "the Plugin's permissions are not read-only: $verbs"
+done
+
+# Values that are gone refuse to render, and say where to look.
+refused "dbtrail.passwordSecret and dbtrail.user are gone" "${url[@]}" --set dbtrail.user=admin
+refused "dbtrail.passwordSecret and dbtrail.user are gone" "${url[@]}" --set dbtrail.passwordSecret.name=dbtrail-web
+refused "dbtrail.logins is gone" "${url[@]}" --set dbtrail.logins.enabled=true
+refused "dbtrail.logins is gone" "${url[@]}" --set dbtrail.logins.enabled=false
+refused "dbtrail.logins is gone" --set dbtrail.logins.mysqlUserHost=%
+refused "dbtrail.family must be mysql or postgres" --set dbtrail.url=http://dbtrail.dbtrail.svc:8090
+
+[ "$bad" = 0 ] && echo "chart OK"
+exit "$bad"

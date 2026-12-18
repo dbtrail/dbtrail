@@ -3,7 +3,9 @@ import {
   ambiguousText,
   clusterOf,
   getStatus,
+  noProviderText,
   notRecordedText,
+  otherClusterText,
   otherFamilyText,
   stateWords,
   unsupportedText,
@@ -94,5 +96,63 @@ describe('ambiguousText', () => {
     expect(one).not.toContain('More than one');
     expect(one).toContain('shop');
     expect(one).toContain('dbtrail.namespace');
+  });
+});
+
+describe('stateWords, DBTrail fields', () => {
+  it('reads retrying on a failed capture', () => {
+    const retrying = stateWords('failed', true);
+    expect(retrying.text).toBe('Failing, DBTrail retries by itself');
+    const stopped = stateWords('failed', false);
+    expect(stopped.text).toContain('needs a manual start');
+    expect(stopped.text).not.toContain('retr');
+    expect(stateWords('failed').text).toContain('needs a manual start');
+  });
+
+  it('reads the phase of a pending capture', () => {
+    const waiting = stateWords('pending', false, 'resume_cleanup_waiting', 'connection 812, running for 14m0s');
+    expect(waiting.text).toContain('waiting for an earlier cleanup');
+    expect(waiting.text).toContain('(connection 812, running for 14m0s)');
+    expect(waiting.good).toBe(false);
+    expect(stateWords('pending', false, 'resume_cleanup').text).toContain('removing events');
+    expect(stateWords('pending', false, 'something_new').text).toBe('Starting (something_new)');
+    expect(stateWords('pending').text).toBe('Starting');
+  });
+});
+
+describe('notRecordedText, the rest', () => {
+  it('with spec.components unreadable, does not suggest the published address', () => {
+    const t = notRecordedText('shop-pg-pgbouncer.ns.svc:5432', undefined, { poolerUnknown: true });
+    expect(t).toContain('could not read whether this address is a pgBouncer pooler');
+    expect(t).not.toContain('Add it with');
+    expect(t).toContain("find the primary's address before adding it");
+  });
+
+  it('names the databases recorded on the same address', () => {
+    const t = notRecordedText('db.ns.svc:5432', undefined, {
+      database: 'postgres',
+      databaseAssumed: true,
+      otherDatabases: ['audit', 'billing'],
+    });
+    expect(t).toContain('DBTrail records the address db.ns.svc:5432 for databases audit, billing; not for postgres.');
+    expect(t).toContain('OpenEverest publishes no database name for this instance, so postgres was assumed.');
+    expect(t).not.toContain('No DBTrail server records');
+    const one = notRecordedText('db.ns.svc:5432', undefined, { database: 'shop', otherDatabases: ['billing'] });
+    expect(one).toContain('for database billing; not for shop.');
+    expect(one).not.toContain('was assumed');
+  });
+});
+
+describe('cluster and provider texts', () => {
+  it('names both clusters and the setting', () => {
+    const t = otherClusterText('east', 'main');
+    expect(t).toContain('OpenEverest cluster east');
+    expect(t).toContain('runs in main');
+    expect(t).toContain('dbtrail.k8sCluster');
+  });
+
+  it('says an instance reports no provider, not that it is unsupported', () => {
+    expect(noProviderText).toContain('reports no provider');
+    expect(noProviderText).not.toContain('does not record this kind');
   });
 });

@@ -2,7 +2,7 @@ import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { StatusResponse } from './api';
-import { CaptureCard, DBTrailCard } from './dbtrail-tab';
+import { CaptureCard, DBTrailCard, PortLine } from './dbtrail-tab';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -110,5 +110,131 @@ describe('DBTrailCard, a database not recorded', () => {
     });
     expect(text).toContain('No DBTrail server records the address shop-pg-primary.ns.svc:5432');
     expect(text).not.toContain('pgBouncer');
+  });
+});
+
+describe('DBTrailCard, recorded', () => {
+  it('ambiguous: names the candidates and shows no state', async () => {
+    const text = await show({ configured: true, registered: true, ambiguous: true, candidates: ['shop', 'shop-2'] });
+    expect(text).toContain('More than one DBTrail server may record this database (shop, shop-2)');
+    expect(text).not.toContain('Recorded as');
+  });
+
+  it('recorded and running: the state and the port line', async () => {
+    const text = await show({
+      configured: true,
+      registered: true,
+      server: { id: '1', name: 'shop', state: 'running', since: '2026-12-16T10:00:00Z' },
+      port_line: 'kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p',
+    });
+    expect(text).toContain('Recorded as shop');
+    expect(text).toContain('Capturing');
+    expect(text).toContain('-P 3309 -u shop -p');
+    expect(text).not.toContain('could not be read');
+  });
+
+  it('recorded but its state unreadable: says so, with the error', async () => {
+    const text = await show({
+      configured: true,
+      registered: true,
+      server: { id: '1', name: 'shop', state: 'unknown' },
+      error: "DBTrail's web interface answered 500 to GET /api/servers/1/monitor",
+    });
+    expect(text).toContain('Recorded as shop');
+    expect(text).toContain("Its capture state could not be read: DBTrail's web interface answered 500");
+    expect(text).not.toContain('Capturing');
+  });
+
+  it('failed and not retrying: needs a manual start', async () => {
+    const text = await show({
+      configured: true,
+      registered: true,
+      server: { id: '1', name: 'shop', state: 'failed', retrying: false, last_error: 'access denied' },
+    });
+    expect(text).toContain('Stopped after a failure: it needs a manual start in DBTrail');
+  });
+
+  it('another cluster: names both and the setting', async () => {
+    const text = await show({ configured: true, registered: false, other_cluster: true, instance_cluster: 'east', dbtrail_cluster: 'main' });
+    expect(text).toContain('OpenEverest cluster east');
+    expect(text).toContain('dbtrail.k8sCluster');
+  });
+
+  it('pooler unknown: warns, and does not suggest the published address', async () => {
+    const text = await show({ configured: true, registered: false, pooler_unknown: true, address: 'db-pgbouncer.ns.svc:5432' });
+    expect(text).toContain("This instance's spec.components could not be read");
+    expect(text).not.toContain('Add it with');
+  });
+});
+
+describe('CaptureCard, severity and rows', () => {
+  it('a failure to check is a warning; only "you may not read" is info', async () => {
+    let el = await showCapture({ checked: false, ready: false, checks: [], reason: 'the connection details could not be read' });
+    expect(el.querySelector('.MuiAlert-standardWarning')).not.toBeNull();
+    expect(el.querySelector('.MuiAlert-standardInfo')).toBeNull();
+    await act(async () => root?.unmount());
+    host?.remove();
+    el = await showCapture({ checked: false, ready: false, checks: [], reason: 'you may not read', not_allowed: true });
+    expect(el.querySelector('.MuiAlert-standardInfo')).not.toBeNull();
+    expect(el.querySelector('.MuiAlert-standardWarning')).toBeNull();
+  });
+
+  it('a setting this version lacks reads "Not available", with no fix', async () => {
+    const el = await showCapture({
+      checked: true,
+      ready: true,
+      checks: [{ name: 'gtid_mode', have: 'not available on this version', want: 'ON', level: 'recommended', ok: true, na: true }],
+    });
+    expect(el.textContent).toContain('Not available');
+    expect(el.textContent).not.toContain('gtid_mode = ON');
+    expect(el.textContent).not.toMatch(/\bOK\b/);
+  });
+
+  it('says postgres was assumed', async () => {
+    const el = await showCapture({ checked: true, ready: true, checks: [], database: 'postgres', database_assumed: true });
+    expect(el.textContent).toContain('OpenEverest publishes no database name for this instance, so the checks used the database postgres');
+  });
+});
+
+describe('PortLine, copy', () => {
+  const render = async () => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<PortLine line="mysql -h x -P 3309" />));
+    const button = host.querySelector('button');
+    await act(async () => button?.click());
+    return host.textContent ?? '';
+  };
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  afterEach(() => {
+    if (original) Object.defineProperty(navigator, 'clipboard', original);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  });
+
+  it('a refused copy says so', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error('denied')) },
+    });
+    const text = await render();
+    expect(text).toContain('select the line and copy it by hand');
+    expect(text).not.toContain('Copied');
+  });
+
+  it('no clipboard (plain http) says so', async () => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    expect(await render()).toContain('select the line and copy it by hand');
+  });
+
+  it('a copy that works says Copied', async () => {
+    let got = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (s: string) => { got = s; } },
+    });
+    const text = await render();
+    expect(text).toContain('Copied');
+    expect(got).toBe('mysql -h x -P 3309');
   });
 });

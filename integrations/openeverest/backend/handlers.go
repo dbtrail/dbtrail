@@ -70,8 +70,14 @@ type captureView struct {
 	Reason  string `json:"reason,omitempty"`
 	// Detail is the technical text behind Reason (a TLS verification
 	// error), shown folded; the database's password is never in it.
-	Detail   string  `json:"detail,omitempty"`
-	Database string  `json:"database,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	// NotAllowed: the settings were not read because the user may not read
+	// the connection details. Every other reason is a problem to look at.
+	NotAllowed bool   `json:"not_allowed,omitempty"`
+	Database   string `json:"database,omitempty"`
+	// DatabaseAssumed: OpenEverest publishes no database name, so the
+	// PostgreSQL checks used postgres.
+	DatabaseAssumed bool `json:"database_assumed,omitempty"`
 	Ready    bool    `json:"ready"`
 	Checks   []check `json:"checks"`
 }
@@ -82,6 +88,10 @@ type serverView struct {
 	State     string `json:"state"`
 	LastError string `json:"last_error,omitempty"`
 	Since     string `json:"since,omitempty"`
+	// Retrying, Phase and PhaseDetail are DBTrail's, passed on as they come.
+	Retrying    bool   `json:"retrying,omitempty"`
+	Phase       string `json:"phase,omitempty"`
+	PhaseDetail string `json:"phase_detail,omitempty"`
 }
 
 type dbtrailView struct {
@@ -91,8 +101,23 @@ type dbtrailView struct {
 	OtherFamily bool `json:"other_family,omitempty"`
 	// OtherCluster: the instance runs in another Kubernetes cluster than
 	// this DBTrail, so it is not matched to a server here.
-	OtherCluster bool   `json:"other_cluster,omitempty"`
-	Error        string `json:"error,omitempty"`
+	OtherCluster bool `json:"other_cluster,omitempty"`
+	// InstanceCluster and DBTrailCluster name both clusters when they
+	// differ (DBTrailCluster is the plugin's dbtrail.k8sCluster).
+	InstanceCluster string `json:"instance_cluster,omitempty"`
+	DBTrailCluster  string `json:"dbtrail_cluster,omitempty"`
+	Error           string `json:"error,omitempty"`
+	// PoolerUnknown: a Percona PostgreSQL instance whose spec.components
+	// cannot be read, so whether its published host is a pgBouncer pooler
+	// is not known.
+	PoolerUnknown bool `json:"pooler_unknown,omitempty"`
+	// Database is the PostgreSQL database looked up (the published one,
+	// else postgres, DatabaseAssumed), and OtherDatabases the databases
+	// DBTrail records on the same host and port instead, when no server
+	// matched only because of the database.
+	Database        string   `json:"database,omitempty"`
+	DatabaseAssumed bool     `json:"database_assumed,omitempty"`
+	OtherDatabases  []string `json:"other_databases,omitempty"`
 	// Address is the host:port the instance was looked up by.
 	Address string `json:"address,omitempty"`
 	// PrimaryAddress is the primary's host:port, also looked up, when the
@@ -109,7 +134,10 @@ type dbtrailView struct {
 }
 
 type statusResponse struct {
-	Provider  string      `json:"provider"`
+	Provider string `json:"provider"`
+	// NoProvider: the instance names no provider (an empty
+	// spec.providerRef.name), as opposed to one DBTrail does not record.
+	NoProvider bool        `json:"no_provider,omitempty"`
 	Family    string      `json:"family"`
 	Supported bool        `json:"supported"`
 	Capture   captureView `json:"capture"`
@@ -184,10 +212,16 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := statusResponse{Provider: in.Spec.ProviderRef.Name}
+	resp := statusResponse{Provider: strings.TrimSpace(in.Spec.ProviderRef.Name)}
 	resp.Family = providerFamily(resp.Provider)
 	resp.Supported = resp.Family != ""
 	resp.Capture.Checks = []check{}
+	if resp.Provider == "" {
+		// Not "unsupported": the instance names no provider at all, which
+		// the Everest API should never send.
+		log.Printf("instance %s/%s/%s reports no provider (spec.providerRef.name is empty)", ref.k8sCluster, ref.namespace, ref.name)
+		resp.NoProvider = true
+	}
 	if !resp.Supported {
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -198,14 +232,21 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, conn)
 	case isStatus(err, http.StatusForbidden):
+		// The one reason that is not a problem: the user's own permissions.
 		resp.Capture.Reason = "you may not read this database's connection details, so its settings were not checked"
+		resp.Capture.NotAllowed = true
 	case isStatus(err, http.StatusNotFound):
-		resp.Capture.Reason = "the database publishes no connection details yet"
+		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
+		resp.Capture.Reason = "the OpenEverest API answered 404 for this database's connection details: the database may publish none yet, " +
+			"or this OpenEverest version may not have that endpoint, so its settings were not checked"
 	default:
 		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
 		resp.Capture.Reason = "the connection details could not be read: " + err.Error()
 	}
-	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, pgPrimaryHost(resp.Provider, in, ref))
+	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
+	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary)
+	d := &resp.DBTrail
+	d.PoolerUnknown = poolerUnknown && d.Configured && !d.OtherFamily && !d.OtherCluster
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -220,16 +261,25 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // (openeverest/openeverest#3493), and it stays this narrow on purpose: one
 // provider, one derived name, used only to match DBTrail servers. The
 // settings check keeps the published host, which works through pgBouncer.
-func pgPrimaryHost(provider string, in *instance, ref instanceRef) string {
-	if provider != "provider-percona-postgresql" || !in.pgBouncerOn() {
-		return ""
+//
+// unknown is true when the instance's spec.components cannot be read, so
+// whether the published host is a pooler is not known.
+func pgPrimaryHost(provider string, in *instance, ref instanceRef) (host string, unknown bool) {
+	if provider != "provider-percona-postgresql" {
+		return "", false
+	}
+	switch in.pgBouncer() {
+	case poolerUnknown:
+		return "", true
+	case poolerNo:
+		return "", false
 	}
 	svc := ref.name + "-primary"
 	if len(svc) > 63 || !dnsLabel.MatchString(svc) {
 		// Not a Service name: nothing to derive.
-		return ""
+		return "", false
 	}
-	return svc + "." + ref.namespace + ".svc"
+	return svc + "." + ref.namespace + ".svc", false
 }
 
 // certFailure says whether err is the server's certificate failing
@@ -362,7 +412,7 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 			v.Checks = evalMySQL(vars, provider)
 		}
 	case familyPostgres:
-		v.Database = pgDatabase(conn)
+		v.Database, v.DatabaseAssumed = pgDatabase(conn), conn.Database == ""
 		var p pgProbe
 		if p, err = s.probePostgres(ctx, conn, s.publication, encrypt); err == nil {
 			v.Checks = evalPostgres(p, s.publication)
@@ -398,6 +448,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	if ref.k8sCluster != s.k8sCluster {
 		// DBTrail resolves Service names in its own cluster only.
 		v.OtherCluster = true
+		v.InstanceCluster, v.DBTrailCluster = ref.k8sCluster, s.k8sCluster
 		return v
 	}
 	if conn == nil || conn.Host == "" {
@@ -434,6 +485,19 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		unsure = unsure || moreUnsure
 	}
 	if len(found) == 0 {
+		if family == familyPostgres {
+			// Recorded on this host and port, but for other databases: say
+			// which, rather than that nothing records the address.
+			v.Database, v.DatabaseAssumed = target.database, conn.Database == ""
+			others := otherDatabases(servers, target)
+			if primaryHost != "" {
+				target.host = conn.Host
+				others = append(others, otherDatabases(servers, target)...)
+				slices.Sort(others)
+				others = slices.Compact(others)
+			}
+			v.OtherDatabases = others
+		}
 		return v
 	}
 	v.Registered = true
@@ -455,6 +519,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		v.Error = err.Error()
 	} else {
 		v.Server.State, v.Server.LastError, v.Server.Since = st.State, st.LastError, st.Since
+		v.Server.Retrying, v.Server.Phase, v.Server.PhaseDetail = st.Retrying, st.Phase, st.PhaseDetail
 	}
 	v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
 	return v

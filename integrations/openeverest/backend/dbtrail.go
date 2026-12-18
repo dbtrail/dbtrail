@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,10 +33,18 @@ type dbtrailServer struct {
 }
 
 // monitorStatus is a server's capture state (GET /api/servers/{id}/monitor).
+// The fields are DBTrail's MonitorStatus (internal/console/monitor.go).
 type monitorStatus struct {
 	State     string `json:"state"`
 	LastError string `json:"last_error,omitempty"`
 	Since     string `json:"since,omitempty"`
+	// Retrying: a failed capture DBTrail retries by itself. False on a
+	// failed one, it gave up or never started: it waits for a manual start.
+	Retrying bool `json:"retrying,omitempty"`
+	// Phase names the startup step a pending capture is in, PhaseDetail
+	// qualifies it.
+	Phase       string `json:"phase,omitempty"`
+	PhaseDetail string `json:"phase_detail,omitempty"`
 }
 
 // dbtrailClient reads DBTrail's web interface with its read-only monitoring
@@ -55,8 +64,19 @@ func newDBTrailClient(base, token string) *dbtrailClient {
 	return &dbtrailClient{
 		base:  strings.TrimRight(base, "/"),
 		token: token,
-		http:  &http.Client{Timeout: dbtrailRequestTimeout},
+		http: &http.Client{
+			Timeout: dbtrailRequestTimeout,
+			// A redirect is answered, not followed: the token goes only to
+			// dbtrail.url, and the tab says where DBTrail pointed instead.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
+}
+
+// notAPI is a 200 that is not DBTrail's web interface answering: another
+// service behind dbtrail.url, or a proxy's page.
+func (c *dbtrailClient) notAPI(path string) error {
+	return fmt.Errorf("DBTrail's web interface at %s answered something that is not its API to GET %s: check that dbtrail.url names DBTrail's web interface", c.base, path)
 }
 
 // errDBTrailToken is the web interface refusing the token (HTTP 401).
@@ -146,11 +166,25 @@ func (c *dbtrailClient) get(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("DBTrail's web interface does not answer at %s", c.base)
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out)
-	case http.StatusUnauthorized:
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out); err != nil {
+			log.Printf("dbtrail GET %s: the answer does not decode: %v", path, err)
+			return c.notAPI(path)
+		}
+		return nil
+	case resp.StatusCode == http.StatusUnauthorized:
 		return c.tokenRefused()
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		where := strings.Join(strings.Fields(resp.Header.Get("Location")), "")
+		if len(where) > 200 {
+			where = strings.ToValidUTF8(where[:200], "") + "..."
+		}
+		text := fmt.Sprintf("DBTrail's web interface at %s answered GET %s with a redirect (HTTP %d)", c.base, path, resp.StatusCode)
+		if where != "" {
+			text += " to " + where
+		}
+		return errors.New(text + ". The plugin does not follow redirects, so its token goes only to dbtrail.url: set dbtrail.url to DBTrail's web interface itself")
 	}
 	msg := consoleMessage(resp.Body)
 	text := fmt.Sprintf("DBTrail's web interface answered %d to GET %s", resp.StatusCode, path)
@@ -164,21 +198,36 @@ func (c *dbtrailClient) get(ctx context.Context, path string, out any) error {
 }
 
 func (c *dbtrailClient) servers(ctx context.Context) ([]dbtrailServer, error) {
-	var out struct {
-		Servers []dbtrailServer `json:"servers"`
-	}
-	if err := c.get(ctx, "/api/servers", &out); err != nil {
+	// An answer without "servers" is not DBTrail's list, and must not read
+	// as a DBTrail that records nothing.
+	var raw map[string]json.RawMessage
+	if err := c.get(ctx, "/api/servers", &raw); err != nil {
 		return nil, err
 	}
-	return out.Servers, nil
+	list, ok := raw["servers"]
+	if !ok {
+		return nil, c.notAPI("/api/servers")
+	}
+	var servers []dbtrailServer
+	if err := json.Unmarshal(list, &servers); err != nil {
+		log.Printf("dbtrail GET /api/servers: %v", err)
+		return nil, c.notAPI("/api/servers")
+	}
+	return servers, nil
 }
 
 func (c *dbtrailClient) monitor(ctx context.Context, id string) (monitorStatus, error) {
+	path := "/api/servers/" + url.PathEscape(id) + "/monitor"
 	var out struct {
-		Monitor monitorStatus `json:"monitor"`
+		Monitor *monitorStatus `json:"monitor"`
 	}
-	err := c.get(ctx, "/api/servers/"+url.PathEscape(id)+"/monitor", &out)
-	return out.Monitor, err
+	if err := c.get(ctx, path, &out); err != nil {
+		return monitorStatus{}, err
+	}
+	if out.Monitor == nil {
+		return monitorStatus{}, c.notAPI(path)
+	}
+	return *out.Monitor, nil
 }
 
 // normHost reduces a host to compare it: lower case, no trailing dot, and a
@@ -269,7 +318,27 @@ func matchServers(servers []dbtrailServer, t matchTarget) (out []dbtrailServer, 
 	return out, unsure
 }
 
-var plainWord = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+// otherDatabases are the databases of the saved PostgreSQL servers that
+// capture from the target's host and port but another database, sorted and
+// without repeats: the ones matchServers leaves out only for the database.
+func otherDatabases(servers []dbtrailServer, t matchTarget) []string {
+	if t.family != familyPostgres || t.database == "" {
+		return nil
+	}
+	everyDB := t
+	everyDB.database = ""
+	found, _ := matchServers(servers, everyDB)
+	var out []string
+	for _, s := range found {
+		if s.SourceDatabase != "" && s.SourceDatabase != t.database && !slices.Contains(out, s.SourceDatabase) {
+			out = append(out, s.SourceDatabase)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+var plainWord =regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // shellWord quotes s for a POSIX shell when it needs it.
 func shellWord(s string) string {
