@@ -722,6 +722,15 @@ type Input struct {
 	// The producer validates it with ValidateDatabaseName; the generator quotes
 	// it wherever it is written.
 	Database string
+
+	// Comments adds a COMMENT ON statement for every view the file defines,
+	// and for the events view's main columns, after the last view
+	// (writeViewComments). For the files a person loads into their own
+	// DuckDB: `bintrail views`, the download, the copy beside each snapshot.
+	// Off for a render that Go code executes per statement (the SQL panel,
+	// the port), where it would add statements that can fail and nothing that
+	// reads them.
+	Comments bool
 }
 
 // ViewSet names a subset of the views an Input defines.
@@ -831,7 +840,9 @@ func Generate(in Input) string {
 	if in.LiveIndex != nil && in.OnlyViews.wants(eventsViewName) {
 		writeLivePreamble(&b, in)
 	}
-	writeEventsView(&b, in, stateSurvives)
+	events := writeEventsView(&b, in, stateSurvives)
+	// Last, after every view: see writeViewComments.
+	writeViewComments(&b, in, events)
 	return b.String()
 }
 
@@ -1198,6 +1209,12 @@ func writeHeader(b *strings.Builder, in Input) {
 	b.WriteString("--\n")
 	b.WriteString("-- Nothing here writes: every view is a read over Parquet files you already own.\n")
 	b.WriteString("--\n")
+	if in.Comments {
+		b.WriteString("-- The COMMENT statements at the end describe each view, for tools and\n")
+		b.WriteString("-- assistants that read DuckDB comments. They run after every view is\n")
+		b.WriteString("-- created, so one that fails costs no view.\n")
+		b.WriteString("--\n")
+	}
 
 	// The path choice is stated where the paths are listed, and only when a
 	// choice was made over a real listing: portable routing names an archive
