@@ -87,7 +87,9 @@ func TestStageRewrite_anotherChainUnderTheSameName_3681(t *testing.T) {
 		{"base size", func(s *StagedRewrite) { s.BaseSize++ }},
 		{"seq", func(s *StagedRewrite) { s.Seq++ }},
 		{"seq lo", func(s *StagedRewrite) { s.SeqLo++ }},
-		{"pair name", func(s *StagedRewrite) { s.PairUpserts = filepath.Join(filepath.Dir(s.PairUpserts), "orders.000009.upserts.parquet") }},
+		{"pair name", func(s *StagedRewrite) {
+			s.PairUpserts = filepath.Join(filepath.Dir(s.PairUpserts), "orders.000009.upserts.parquet")
+		}},
 		{"binlog file", func(s *StagedRewrite) { s.BinlogFile = "binlog.000010" }},
 		{"binlog position", func(s *StagedRewrite) { s.BinlogPos++ }},
 		{"cut event id", func(s *StagedRewrite) { s.CutEventID++ }},

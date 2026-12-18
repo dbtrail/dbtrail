@@ -16,8 +16,8 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
-	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
@@ -410,7 +410,7 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 				}
 				if kind.name == "int" {
 					if bound, err := keyidx.Bound(bPath); err != nil || !bound {
-						fail("after window %d: B''s key index is not bound to it (%v, %v)", w, bound, err)
+						fail("after window %d: the key index of B' is not bound to it (%v, %v)", w, bound, err)
 					}
 				}
 				// The refresh that takes B' looks the window's keys up in it

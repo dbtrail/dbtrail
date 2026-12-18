@@ -300,10 +300,10 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 	if bound, err := keyidx.Bound(bPath); err != nil || !bound {
 		t.Errorf("the key index beside B' is not bound to it: %v %v", bound, err)
 	}
+	s := readStaged(t, dir)
 	if s.KeyIndex != "written" || s.KeyIndexReason != "" {
 		t.Errorf("sidecar key index = %q (%q), want written", s.KeyIndex, s.KeyIndexReason)
 	}
-	s := readStaged(t, dir)
 	// The checksum is the manifest's (CRC-32C, the standard check value
 	// pinned so the polynomial cannot drift unnoticed).
 	vec := filepath.Join(t.TempDir(), "check")

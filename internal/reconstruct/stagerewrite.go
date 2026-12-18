@@ -220,16 +220,16 @@ type StagedRewrite struct {
 	// CRC32C is the rewritten file's CRC-32C as the snapshot manifest spells it
 	// (baselineintegrity.CRC32CFile: 8 lowercase hex digits).
 	CRC32C string `json:"crc32c"`
-	// KeyIndex is what became of B''s key index: "written" (bound to B'),
+	// KeyIndex is what became of the key index of B': "written" (bound to B'),
 	// "not_applicable" (the table's key is not one the index holds, such as a
 	// non-integer key), "skipped" (a decision of the moment, such as too
 	// little disk; KeyIndexReason says which) or "not_written" (the build
 	// failed; the log says why). Only "written" leaves an index in the stage.
-	KeyIndex       string `json:"key_index"`
-	KeyIndexReason string `json:"key_index_reason,omitempty"`
+	KeyIndex       string       `json:"key_index"`
+	KeyIndexReason string       `json:"key_index_reason,omitempty"`
 	Rows           int64        `json:"rows"`
-	Verdict  StateVerdict `json:"verdict"`
-	Finished time.Time    `json:"finished_at"`
+	Verdict        StateVerdict `json:"verdict"`
+	Finished       time.Time    `json:"finished_at"`
 }
 
 // Test seams. Production never reassigns them.
@@ -269,7 +269,7 @@ func StageDir(root string, plan *RewritePlan) string {
 // StageRewrite folds the plan's base and pinned chain into B', compares the
 // two, and returns the finished stage directory, which holds
 // <schema>/<table>.parquet, StagedMarkerFile and baseline.SuccessMarker, and
-// B''s key index when one was written (the sidecar's KeyIndex says).
+// the key index of B' when one was written (the sidecar's KeyIndex says).
 //
 // The work is done in a locked working directory beside the final one (same
 // filesystem), made by newWorkDir in <Root>/<schema>/<table>/, and renamed
@@ -636,7 +636,7 @@ func checkChainUnchanged(d *tableDelta) error {
 	return nil
 }
 
-// keyIndexOutcome names what became of B''s key index (StagedRewrite.KeyIndex)
+// keyIndexOutcome names what became of the key index of B' (StagedRewrite.KeyIndex)
 // from the writer's result: nil when the writer builds none for the table.
 func keyIndexOutcome(out string, res *keyidx.Result) (string, string, error) {
 	if res == nil {
