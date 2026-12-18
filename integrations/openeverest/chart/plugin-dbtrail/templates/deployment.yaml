@@ -1,0 +1,67 @@
+{{- if and .Values.dbtrail.url (not (has .Values.dbtrail.family (list "mysql" "postgres"))) }}
+{{- fail "dbtrail.family must be mysql or postgres when dbtrail.url is set" }}
+{{- end }}
+{{- if or .Values.dbtrail.passwordSecret .Values.dbtrail.user }}
+{{- fail "dbtrail.passwordSecret and dbtrail.user are gone: the plugin reads DBTrail with its read-only monitoring token, set in dbtrail.tokenSecret (see the README)" }}
+{{- end }}
+{{- if .Values.dbtrail.logins }}
+{{- fail "dbtrail.logins is gone: the plugin only reads, and DBTrail's login on a database is created by hand (see the README)" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "plugin-dbtrail.fullname" . }}
+  labels: {{- include "plugin-dbtrail.labels" . | nindent 4 }}
+spec:
+  # It only reads; one replica is enough.
+  replicas: 1
+  selector:
+    matchLabels: {{- include "plugin-dbtrail.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "plugin-dbtrail.labels" . | nindent 8 }}
+    spec:
+      # No Kubernetes credentials: it reads the Everest API with the user's
+      # token and DBTrail with the monitoring token, nothing else.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: backend
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            {{- with .Values.everestAPIURL }}
+            - {name: EVEREST_API_URL, value: {{ . | quote }}}
+            {{- end }}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - {name: DBTRAIL_PUBLICATION, value: {{ .Values.dbtrail.publication | quote }}}
+            - {name: DBTRAIL_DB_TLS, value: {{ .Values.databaseTLS | quote }}}
+            {{- if .Values.dbtrail.url }}
+            - {name: DBTRAIL_URL, value: {{ .Values.dbtrail.url | quote }}}
+            - {name: DBTRAIL_FAMILY, value: {{ .Values.dbtrail.family | quote }}}
+            - {name: DBTRAIL_NAMESPACE, value: {{ .Values.dbtrail.namespace | quote }}}
+            - {name: DBTRAIL_K8S_CLUSTER, value: {{ .Values.dbtrail.k8sCluster | quote }}}
+            - {name: DBTRAIL_PORT_HOST, value: {{ .Values.dbtrail.portHost | quote }}}
+            - {name: DBTRAIL_RELEASE, value: {{ .Values.dbtrail.release | quote }}}
+            # DBTrail's read-only monitoring token, never its admin password.
+            - name: DBTRAIL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.dbtrail.tokenSecret.name }}
+                  key: {{ .Values.dbtrail.tokenSecret.key }}
+            {{- end }}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources: {{- toYaml .Values.resources | nindent 12 }}

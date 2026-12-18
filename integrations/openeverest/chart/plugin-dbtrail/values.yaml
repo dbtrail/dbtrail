@@ -1,0 +1,74 @@
+image:
+  repository: ghcr.io/dbtrail/openeverest-plugin
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  port: 8080
+
+plugin:
+  displayName: "DBTrail"
+  description: "Whether DBTrail can record a database, and whether it does."
+  vendor: "DBTrail"
+  enabled: true
+  bundlePath: "/main.js"
+  compatibleUiContractVersions: "^18.0.0"
+  extensionPoints:
+    - type: clusterDetailTab
+      path: dbtrail
+      label: DBTrail
+      providers:
+        - percona-xtradb-cluster
+        - percona-server-mysql
+        - mariadb
+        - provider-percona-postgresql
+        - provider-cloudnative-pg
+
+# The DBTrail installed with its Helm chart (deploy/helm/dbtrail or
+# deploy/helm/dbtrail-postgres in the DBTrail repository). Empty url: the tab
+# only checks the database's settings.
+dbtrail:
+  # Its web interface: the URL must name DBTrail's Service, as
+  # http://<release>.<namespace>.svc.cluster.local:8090 (a name its chart
+  # accepts, and where the plugin reads DBTrail's namespace from).
+  url: ""
+  # mysql or postgres: the family that installation records.
+  family: ""
+  # The OpenEverest cluster name of the cluster DBTrail runs in: instances of
+  # other clusters are not matched to its servers.
+  k8sCluster: main
+  # DBTrail's namespace: where its saved host names without a namespace
+  # resolve, and the connection line's. Empty: read from url
+  # (<name>.<namespace>.svc...), else unknown, and such matches are unsure.
+  namespace: ""
+  # The port's Service, for the connection line.
+  portHost: ""
+  # DBTrail's Helm release name (its Service and pod names start with it).
+  # Empty: the first part of url's host.
+  release: ""
+  # The publication DBTrail reads on PostgreSQL.
+  publication: bintrail_pub
+  # A Secret in this release's namespace with DBTrail's read-only monitoring
+  # token: a copy of the key monitoring-token of the Secret of DBTrail's chart
+  # (named after DBTrail's release). The plugin reads DBTrail with it and
+  # with nothing else; it has no permission on DBTrail's Secrets.
+  tokenSecret:
+    name: dbtrail-monitoring
+    key: monitoring-token
+
+everestAPIURL: ""
+
+resources:
+  limits: {cpu: 200m, memory: 128Mi}
+  requests: {cpu: 20m, memory: 32Mi}
+
+# How the checks connect to the database (they send its password, so never in
+# plain text): verify checks the server against the CA the database
+# publishes, and does not connect when it publishes none; encrypt requires
+# TLS without verifying the server. encrypt protects against someone who
+# only listens, not against someone in the middle. On MySQL such a server can
+# take the database's password. On PostgreSQL the password and its md5 hash
+# are refused and SCRAM must use channel binding (channel_binding=require),
+# so a relayed login fails; that also fails through pgBouncer, or with a
+# server without SCRAM-SHA-256-PLUS: use verify there.
+databaseTLS: verify

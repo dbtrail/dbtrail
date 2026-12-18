@@ -1,0 +1,551 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+const defaultK8sCluster = "main"
+
+const (
+	familyMySQL    = "mysql"
+	familyPostgres = "postgres"
+)
+
+// providerFamily maps an OpenEverest provider to the database family DBTrail
+// captures from it, "" for one it does not.
+func providerFamily(provider string) string {
+	switch provider {
+	case "percona-xtradb-cluster", "percona-server-mysql", "mariadb":
+		return familyMySQL
+	case "provider-percona-postgresql", "provider-cloudnative-pg":
+		return familyPostgres
+	}
+	return ""
+}
+
+type server struct {
+	everest *everestClient
+	dbtrail *dbtrailClient
+	// family is the database family the configured DBTrail serves: one
+	// installation serves one.
+	family    string
+	namespace string
+	// k8sCluster is the OpenEverest cluster name of the cluster DBTrail runs in.
+	k8sCluster  string
+	portHost    string
+	publication string
+	// skipCAVerify: the checks require TLS and do not verify the server
+	// (DBTRAIL_DB_TLS=encrypt), for a database that publishes no CA, or one
+	// whose published CA does not verify its own server. Off, they verify
+	// against the published CA, and without one they do not connect.
+	skipCAVerify bool
+
+	// probe functions, replaced in tests.
+	probeMySQL    func(ctx context.Context, conn *connection, encrypt bool) (map[string]string, error)
+	probePostgres func(ctx context.Context, conn *connection, publication string, encrypt bool) (pgProbe, error)
+
+	// release is DBTrail's Helm release, for the command that reads its
+	// monitoring token.
+	release string
+}
+
+type captureView struct {
+	// Checked is false when the settings could not be read; Reason says why.
+	Checked bool   `json:"checked"`
+	Reason  string `json:"reason,omitempty"`
+	// Detail is the technical text behind Reason (a TLS verification
+	// error), shown folded; the database's password is never in it.
+	Detail string `json:"detail,omitempty"`
+	// NotAllowed: the settings were not read because the user may not read
+	// the connection details. Every other reason is a problem to look at.
+	NotAllowed bool   `json:"not_allowed,omitempty"`
+	Database   string `json:"database,omitempty"`
+	// DatabaseAssumed: OpenEverest publishes no database name, so the
+	// PostgreSQL checks used postgres.
+	DatabaseAssumed bool    `json:"database_assumed,omitempty"`
+	Ready           bool    `json:"ready"`
+	Checks          []check `json:"checks"`
+}
+
+type serverView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	State     string `json:"state"`
+	LastError string `json:"last_error,omitempty"`
+	Since     string `json:"since,omitempty"`
+	// Retrying, Phase and PhaseDetail are DBTrail's, passed on as they come.
+	Retrying    bool   `json:"retrying,omitempty"`
+	Phase       string `json:"phase,omitempty"`
+	PhaseDetail string `json:"phase_detail,omitempty"`
+}
+
+type dbtrailView struct {
+	Configured bool   `json:"configured"`
+	Family     string `json:"family,omitempty"`
+	// OtherFamily: this DBTrail serves the other family of databases.
+	OtherFamily bool `json:"other_family,omitempty"`
+	// OtherCluster: the instance runs in another Kubernetes cluster than
+	// this DBTrail, so it is not matched to a server here.
+	OtherCluster bool `json:"other_cluster,omitempty"`
+	// InstanceCluster and DBTrailCluster name both clusters when they
+	// differ (DBTrailCluster is the plugin's dbtrail.k8sCluster).
+	InstanceCluster string `json:"instance_cluster,omitempty"`
+	DBTrailCluster  string `json:"dbtrail_cluster,omitempty"`
+	Error           string `json:"error,omitempty"`
+	// PoolerUnknown: a Percona PostgreSQL instance whose spec.components
+	// cannot be read, so whether its published host is a pgBouncer pooler
+	// is not known.
+	PoolerUnknown bool `json:"pooler_unknown,omitempty"`
+	// Database is the PostgreSQL database looked up (the published one,
+	// else postgres, DatabaseAssumed), and OtherDatabases the databases
+	// DBTrail records on the same host and port instead, when no server
+	// matched only because of the database.
+	Database        string   `json:"database,omitempty"`
+	DatabaseAssumed bool     `json:"database_assumed,omitempty"`
+	OtherDatabases  []string `json:"other_databases,omitempty"`
+	// PrimaryOtherDatabases is the same for PrimaryAddress, the primary
+	// behind a published pooler.
+	PrimaryOtherDatabases []string `json:"primary_other_databases,omitempty"`
+	// Address is the host:port the instance was looked up by.
+	Address string `json:"address,omitempty"`
+	// PrimaryAddress is the primary's host:port, also looked up, when the
+	// published Address is a pgBouncer pooler (pgPrimaryHost).
+	PrimaryAddress string      `json:"primary_address,omitempty"`
+	Registered     bool        `json:"registered"`
+	Server         *serverView `json:"server,omitempty"`
+	// Ambiguous: more than one saved server may capture this instance (or
+	// one may, by a host whose namespace is unknown). Then Candidates names
+	// them, and no state or port line is shown for any.
+	Ambiguous  bool     `json:"ambiguous,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
+	PortLine   string   `json:"port_line,omitempty"`
+}
+
+type statusResponse struct {
+	Provider string `json:"provider"`
+	// NoProvider: the instance names no provider (an empty
+	// spec.providerRef.name), as opposed to one DBTrail does not record.
+	NoProvider bool        `json:"no_provider,omitempty"`
+	Family     string      `json:"family"`
+	Supported  bool        `json:"supported"`
+	Capture    captureView `json:"capture"`
+	DBTrail    dbtrailView `json:"dbtrail"`
+}
+
+// userToken is the caller's OpenEverest token, which everest-server passes
+// on to plugin backends.
+func userToken(r *http.Request) (string, error) {
+	if v := r.Header.Get("X-Everest-User"); v != "" {
+		return v, nil
+	}
+	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && token != "" {
+		return token, nil
+	}
+	return "", &statusError{status: http.StatusUnauthorized, message: "missing auth token"}
+}
+
+var (
+	dnsLabel     = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	dnsSubdomain = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+)
+
+func parseInstanceRef(r *http.Request) (instanceRef, error) {
+	q := r.URL.Query()
+	ref := instanceRef{k8sCluster: q.Get("k8sCluster"), namespace: q.Get("namespace"), name: q.Get("instance")}
+	if ref.k8sCluster == "" {
+		ref.k8sCluster = defaultK8sCluster
+	}
+	bad := func(m string) error { return &statusError{status: http.StatusBadRequest, message: m} }
+	switch {
+	case len(ref.k8sCluster) > 253 || !dnsSubdomain.MatchString(ref.k8sCluster):
+		return ref, bad("invalid k8sCluster")
+	case len(ref.namespace) > 63 || !dnsLabel.MatchString(ref.namespace):
+		return ref, bad("invalid namespace")
+	case len(ref.name) > 253 || !dnsSubdomain.MatchString(ref.name):
+		return ref, bad("invalid instance")
+	}
+	return ref, nil
+}
+
+// statusDeadline bounds one status answer, under the server's WriteTimeout.
+const statusDeadline = 20 * time.Second
+
+// errPluginTimeout is the plugin running out of the time it gives one answer,
+// as opposed to a slow database, Everest API or DBTrail.
+var errPluginTimeout = fmt.Errorf("the plugin ran out of the %s it gives one answer", statusDeadline)
+
+// GET /api/status?k8sCluster=&namespace=&instance=
+//
+// What the DBTrail tab shows for one instance: whether its settings let
+// DBTrail capture, and whether the configured DBTrail captures it. The
+// instance is read with the caller's token, so a caller sees only instances
+// OpenEverest lets them read.
+func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), statusDeadline)
+	defer cancel()
+	token, err := userToken(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	ref, err := parseInstanceRef(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	in, err := s.everest.getInstance(ctx, token, ref)
+	if err != nil {
+		log.Printf("instance %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
+		writeError(w, err)
+		return
+	}
+
+	resp := statusResponse{Provider: strings.TrimSpace(in.Spec.ProviderRef.Name)}
+	resp.Family = providerFamily(resp.Provider)
+	resp.Supported = resp.Family != ""
+	resp.Capture.Checks = []check{}
+	if resp.Provider == "" {
+		// Not "unsupported": the instance names no provider at all, which
+		// the Everest API should never send.
+		log.Printf("instance %s/%s/%s reports no provider (spec.providerRef.name is empty)", ref.k8sCluster, ref.namespace, ref.name)
+		resp.NoProvider = true
+	}
+	if !resp.Supported {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	conn, err := s.everest.getConnection(ctx, token, ref)
+	switch {
+	case err == nil:
+		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, conn)
+	case isStatus(err, http.StatusForbidden):
+		// The one reason that is not a problem: the user's own permissions.
+		resp.Capture.Reason = "you may not read this database's connection details, so its settings were not checked"
+		resp.Capture.NotAllowed = true
+	case isStatus(err, http.StatusNotFound):
+		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
+		resp.Capture.Reason = "the OpenEverest API answered 404 for this database's connection details: the database may publish none yet, " +
+			"or this OpenEverest version may not have that endpoint, so its settings were not checked"
+	default:
+		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
+		resp.Capture.Reason = "the connection details could not be read: " + err.Error()
+	}
+	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
+	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// pgPrimaryHost is the primary's Service of a Percona PostgreSQL instance
+// whose published host is its pgBouncer pooler, "" otherwise.
+//
+// With the proxy on, OpenEverest publishes <name>-pgbouncer.<ns>.svc, but
+// DBTrail records from <name>-primary.<ns>.svc: logical replication does not
+// go through pgBouncer. The Instance publishes no primary address, so this
+// derives it from the Percona operator's Service naming. It is a stopgap
+// until OpenEverest publishes the primary endpoint
+// (openeverest/openeverest#3493), and it stays this narrow on purpose: one
+// provider, one derived name, used only to match DBTrail servers. The
+// settings check keeps the published host, which works through pgBouncer.
+//
+// unknown is true when the instance's spec.components cannot be read, so
+// whether the published host is a pooler is not known. The primary is
+// derived then too: matching on it can only add a server that records this
+// database, and the tab warns only when nothing matched.
+func pgPrimaryHost(provider string, in *instance, ref instanceRef) (host string, unknown bool) {
+	if provider != "provider-percona-postgresql" {
+		return "", false
+	}
+	p := in.pgBouncer()
+	if p == poolerNo {
+		return "", false
+	}
+	unknown = p == poolerUnknown
+	svc := ref.name + "-primary"
+	if len(svc) > 63 || !dnsLabel.MatchString(svc) {
+		// Not a Service name: nothing to derive.
+		return "", unknown
+	}
+	return svc + "." + ref.namespace + ".svc", unknown
+}
+
+// certFailure says whether err is the server's certificate failing
+// verification against the CA the plugin was given.
+// Only the verification of the server's certificate counts: a server that
+// asks for a client certificate, or any other TLS alert, is not one, and
+// turning verification off would not fix it.
+func certFailure(err error) bool {
+	var (
+		verr *tls.CertificateVerificationError
+		uerr x509.UnknownAuthorityError
+		herr x509.HostnameError
+		ierr x509.CertificateInvalidError
+	)
+	return errors.As(err, &verr) || errors.As(err, &uerr) || errors.As(err, &herr) || errors.As(err, &ierr)
+}
+
+// minRedactable is the shortest password replaced inside a driver's message.
+// A shorter one could match ordinary words, so the whole message goes.
+const minRedactable = 8
+
+// redact keeps the database's password out of a driver's message. A
+// password too short to replace safely withholds the whole message, keeping
+// only fields that cannot carry it (safeDetail).
+func redact(err error, password string) string {
+	msg := err.Error()
+	if password == "" || !strings.Contains(msg, password) {
+		return msg
+	}
+	if len(password) < minRedactable {
+		out := "the driver's message is withheld because it could contain the password"
+		if d := safeDetail(err); d != "" {
+			out += " (" + d + ")"
+		}
+		return out
+	}
+	return strings.ReplaceAll(msg, password, "[password]")
+}
+
+// safeDetail is what can be said of err without its text: where it could
+// not connect, the server's error number or SQLSTATE, or a TLS alert.
+func safeDetail(err error) string {
+	var (
+		op    *net.OpError
+		myErr *mysql.MySQLError
+		pgErr *pgconn.PgError
+		alert tls.AlertError
+	)
+	switch {
+	case errors.As(err, &myErr):
+		return fmt.Sprintf("server error %d", myErr.Number)
+	case errors.As(err, &pgErr):
+		return "SQLSTATE " + pgErr.Code
+	case errors.As(err, &alert):
+		return "TLS alert: " + alert.Error()
+	case errors.As(err, &op):
+		if op.Addr != nil {
+			return "could not reach " + op.Addr.String()
+		}
+		return "could not reach the database"
+	}
+	return ""
+}
+
+// probeFailureJoin puts a sentence and its detail on one line.
+func probeFailureJoin(reason, detail string) string {
+	if detail == "" {
+		return reason
+	}
+	return reason + " (" + detail + ")"
+}
+
+// probeFailureDetail is why the settings could not be read, for the tab: a
+// plain sentence, and, apart, a driver's technical text the tab folds away
+// ("" when the sentence says it all). The database's password never appears
+// in either, whatever a driver put in err.
+func probeFailureDetail(err error, verifying bool, password string) (reason, detail string) {
+	msg := redact(err, password)
+	switch {
+	case errors.Is(err, errBadCA), errors.Is(err, errNoCA):
+		return msg, ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Sprintf("the database did not answer within %s, so its settings were not read", probeTimeout), ""
+	case verifying && certFailure(err):
+		return "the plugin could not confirm this database's identity: the CA certificate it publishes does not verify the certificate its server presents. " +
+			"Set databaseTLS: encrypt in the plugin's values to read its settings over TLS without checking the server's identity.", msg
+	}
+	return probeFailureText(err, verifying, msg), ""
+}
+
+// probeFailureText is the rest of probeFailureDetail's sentences.
+func probeFailureText(err error, verifying bool, msg string) string {
+	switch {
+	case !verifying && strings.Contains(err.Error(), "server requested md5 authentication"),
+		!verifying && strings.Contains(err.Error(), "server requested password authentication"):
+		// pgx's require_auth refusal: encrypt does not send a password, or
+		// its replayable md5 hash, to a server it has not verified.
+		return "the database asks for password or md5 authentication, which databaseTLS: encrypt does not send to an unverified server. " +
+			"Publish a CA for it and use databaseTLS: verify, or move the role to SCRAM (password_encryption = scram-sha-256, then set its password again)."
+	case !verifying && strings.Contains(err.Error(), "channel binding required"):
+		return "the database (or a pooler in front of it, such as pgBouncer) does not offer SCRAM with channel binding, which databaseTLS: encrypt requires. " +
+			"Publish a CA for it and use databaseTLS: verify."
+	}
+	return "its settings could not be read: " + msg
+}
+
+func isStatus(err error, status int) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.status == status
+}
+
+// capture runs the read-only checks of the instance's settings.
+func (s *server) capture(ctx context.Context, ref instanceRef, family, provider string, conn *connection) captureView {
+	v := captureView{Checks: []check{}}
+	if conn.Host == "" {
+		v.Reason = "the database publishes no host to connect to"
+		return v
+	}
+	encrypt := s.skipCAVerify
+	if !encrypt && conn.CA == "" {
+		// Never in plain text, and nothing to verify against: no connection.
+		v.Reason = errNoCA.Error()
+		return v
+	}
+	var err error
+	switch family {
+	case familyMySQL:
+		var vars map[string]string
+		if vars, err = s.probeMySQL(ctx, conn, encrypt); err == nil {
+			v.Checks = evalMySQL(vars, provider)
+		}
+	case familyPostgres:
+		v.Database, v.DatabaseAssumed = pgDatabase(conn), conn.Database == ""
+		var p pgProbe
+		if p, err = s.probePostgres(ctx, conn, s.publication, encrypt); err == nil {
+			v.Checks = evalPostgres(p, s.publication)
+		}
+	}
+	if err != nil {
+		v.Reason, v.Detail = probeFailureDetail(err, !encrypt, conn.Password)
+		if ctx.Err() != nil {
+			v.Reason, v.Detail = errPluginTimeout.Error()+" (reading the database's settings)", ""
+		}
+		log.Printf("settings of %s/%s/%s: %s", ref.k8sCluster, ref.namespace, ref.name, probeFailureJoin(v.Reason, v.Detail))
+		return v
+	}
+	v.Checked = true
+	v.Ready = ready(v.Checks)
+	return v
+}
+
+// dbtrailState says whether the configured DBTrail captures the instance.
+// conn is nil when its connection details could not be read: then the
+// instance cannot be matched to a saved server. primaryHost, when not "", is
+// the primary behind a published pooler (pgPrimaryHost): a server saved with
+// it matches too. poolerUnknown is pgPrimaryHost's: it is warned about only
+// when no server matched.
+func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family string, conn *connection, primaryHost string, poolerUnknown bool) dbtrailView {
+	v := dbtrailView{Configured: s.dbtrail != nil, Family: s.family}
+	if s.dbtrail == nil {
+		return v
+	}
+	if s.family != "" && s.family != family {
+		v.OtherFamily = true
+		return v
+	}
+	if ref.k8sCluster != s.k8sCluster {
+		// DBTrail resolves Service names in its own cluster only.
+		v.OtherCluster = true
+		v.InstanceCluster, v.DBTrailCluster = ref.k8sCluster, s.k8sCluster
+		return v
+	}
+	if conn == nil || conn.Host == "" {
+		v.Error = "without the database's address, it cannot be matched to a DBTrail server"
+		return v
+	}
+	port := conn.Port
+	if port == "" {
+		port = defaultPort(family)
+	}
+	v.Address = net.JoinHostPort(conn.Host, port)
+	servers, err := s.dbtrail.servers(ctx)
+	if err != nil {
+		log.Printf("dbtrail servers: %v", err)
+		v.Error = err.Error()
+		return v
+	}
+	target := matchTarget{
+		host: conn.Host, port: conn.Port, family: family,
+		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: pgDatabase(conn),
+	}
+	found, unsure := matchServers(servers, target)
+	if primaryHost != "" && normHost(primaryHost, ref.namespace) != normHost(conn.Host, ref.namespace) {
+		// The published host is a pooler: a server that records from the
+		// primary behind it records this database too.
+		v.PrimaryAddress = net.JoinHostPort(primaryHost, port)
+		target.host = primaryHost
+		more, moreUnsure := matchServers(servers, target)
+		for _, m := range more {
+			if !slices.ContainsFunc(found, func(f dbtrailServer) bool { return f.ID == m.ID }) {
+				found = append(found, m)
+			}
+		}
+		unsure = unsure || moreUnsure
+	}
+	if len(found) == 0 {
+		if family == familyPostgres {
+			// Recorded on this host and port, but for other databases: say
+			// which, rather than that nothing records the address.
+			// Each address apart, so the tab names the one they were
+			// found on: the published address, or the primary behind it.
+			v.Database, v.DatabaseAssumed = target.database, conn.Database == ""
+			target.host = conn.Host
+			v.OtherDatabases = otherDatabases(servers, target)
+			if v.PrimaryAddress != "" {
+				target.host = primaryHost
+				v.PrimaryOtherDatabases = otherDatabases(servers, target)
+			}
+		}
+		if poolerUnknown {
+			// Only when nothing matched: a server found on the published
+			// host or the derived primary needs no warning.
+			v.PoolerUnknown = true
+		}
+		return v
+	}
+	v.Registered = true
+	if len(found) > 1 || unsure {
+		// Which one captures this instance is not known: name them, and
+		// show no one's state or port line as if it were this instance's.
+		v.Ambiguous = true
+		for _, f := range found {
+			v.Candidates = append(v.Candidates, f.Name)
+		}
+		return v
+	}
+	only := found[0]
+	v.Server = &serverView{ID: only.ID, Name: only.Name}
+	st, err := s.dbtrail.monitor(ctx, only.ID)
+	if err != nil {
+		log.Printf("dbtrail monitor %s: %v", only.ID, err)
+		v.Server.State = "unknown"
+		v.Error = err.Error()
+	} else {
+		v.Server.State, v.Server.LastError, v.Server.Since = st.State, st.LastError, st.Since
+		v.Server.Retrying, v.Server.Phase, v.Server.PhaseDetail = st.Retrying, st.Phase, st.PhaseDetail
+	}
+	v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
+	return v
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	var se *statusError
+	if errors.As(err, &se) {
+		writeJSON(w, se.status, map[string]string{"error": se.message})
+		return
+	}
+	log.Printf("internal error: %v", err)
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+}

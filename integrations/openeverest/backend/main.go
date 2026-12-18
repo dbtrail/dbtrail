@@ -1,0 +1,198 @@
+// Command plugin-dbtrail is the backend of the DBTrail plugin for
+// OpenEverest: it serves the plugin's UI bundle and, for one database
+// OpenEverest runs, whether DBTrail can capture it and whether it does.
+//
+// It only reads: the database's settings, and DBTrail with its read-only
+// monitoring token. It changes nothing in the database and nothing in
+// DBTrail, and holds no Kubernetes credentials.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// dist holds main.js, the UI bundle the build copies in (and .gitkeep, so
+// the package builds before that).
+//
+//go:embed all:dist
+var distFS embed.FS
+
+var (
+	bundleOnce sync.Once
+	bundle     []byte
+	bundleETag string
+)
+
+// GET /main.js: a stable URL, revalidated by a content ETag.
+func handleBundle(w http.ResponseWriter, r *http.Request) {
+	bundleOnce.Do(func() {
+		if b, err := distFS.ReadFile("dist/main.js"); err == nil {
+			sum := sha256.Sum256(b)
+			bundle, bundleETag = b, `"`+hex.EncodeToString(sum[:])+`"`
+		}
+	})
+	if bundle == nil {
+		http.Error(w, "bundle not built", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", bundleETag)
+	if r.Header.Get("If-None-Match") == bundleETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_, _ = w.Write(bundle)
+}
+
+func newMux(s *server) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /main.js", handleBundle)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	return mux
+}
+
+// serviceName is a Service reached by name.namespace, with or without
+// .svc and .svc.cluster.local.
+var serviceName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?\.([a-z0-9]([-a-z0-9]*[a-z0-9])?)(\.svc(\.cluster\.local)?)?\.?$`)
+
+// serviceNamespace is the namespace in a Service host name, "" when the host
+// does not say (a bare name, an IP address, another domain).
+func serviceNamespace(host string) string {
+	m := serviceName.FindStringSubmatch(strings.ToLower(host))
+	if m == nil {
+		return ""
+	}
+	return m[2]
+}
+
+// config reads the environment the chart sets.
+func config() (*server, error) {
+	s := &server{
+		everest:       newEverestClient(everestAPIURL()),
+		family:        strings.TrimSpace(os.Getenv("DBTRAIL_FAMILY")),
+		namespace:     strings.TrimSpace(os.Getenv("DBTRAIL_NAMESPACE")),
+		portHost:      strings.TrimSpace(os.Getenv("DBTRAIL_PORT_HOST")),
+		publication:   strings.TrimSpace(os.Getenv("DBTRAIL_PUBLICATION")),
+		k8sCluster:    strings.TrimSpace(os.Getenv("DBTRAIL_K8S_CLUSTER")),
+		release:       strings.TrimSpace(os.Getenv("DBTRAIL_RELEASE")),
+		probeMySQL:    probeMySQL,
+		probePostgres: probePostgres,
+	}
+	if s.k8sCluster == "" {
+		s.k8sCluster = defaultK8sCluster
+	}
+	if s.publication == "" {
+		s.publication = "bintrail_pub"
+	}
+	if !publicationName.MatchString(s.publication) {
+		return nil, fmt.Errorf("DBTRAIL_PUBLICATION %q is not a plain lower-case name", s.publication)
+	}
+	switch tlsMode := strings.TrimSpace(os.Getenv("DBTRAIL_DB_TLS")); tlsMode {
+	case "", "verify":
+	case "encrypt":
+		s.skipCAVerify = true
+	default:
+		return nil, fmt.Errorf("DBTRAIL_DB_TLS must be verify or encrypt, not %q", tlsMode)
+	}
+	switch s.family {
+	case "", familyMySQL, familyPostgres:
+	default:
+		return nil, fmt.Errorf("DBTRAIL_FAMILY must be %s or %s, not %q", familyMySQL, familyPostgres, s.family)
+	}
+	if base := strings.TrimSpace(os.Getenv("DBTRAIL_URL")); base != "" {
+		u, err := url.Parse(base)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, errors.New("DBTRAIL_URL must be an http or https URL of DBTrail's web interface")
+		}
+		if u.User != nil {
+			// It would be logged and shown in errors.
+			return nil, errors.New("DBTRAIL_URL must not carry a login; the plugin reads DBTrail with the monitoring token in DBTRAIL_TOKEN")
+		}
+		if s.namespace == "" {
+			s.namespace = serviceNamespace(u.Hostname())
+		}
+		if s.namespace == "" && !strings.Contains(u.Hostname(), ".") && net.ParseIP(u.Hostname()) == nil {
+			// A bare Service name resolves in the plugin's own namespace
+			// (POD_NAMESPACE, from the downward API).
+			s.namespace = strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+		}
+		token, err := monitoringToken(os.Getenv("DBTRAIL_TOKEN"))
+		if err != nil {
+			return nil, err
+		}
+		if os.Getenv("DBTRAIL_PASSWORD") != "" {
+			// An older chart's admin password: never used, and said so,
+			// so nobody believes the plugin still logs in with it.
+			log.Print("DBTRAIL_PASSWORD is set and ignored: the plugin reads DBTrail with the monitoring token only")
+		}
+		if s.release == "" && net.ParseIP(u.Hostname()) == nil {
+			// DBTrail's charts name its web interface's Service after the
+			// release. An IP address names no Service, so no release.
+			s.release = strings.SplitN(strings.ToLower(u.Hostname()), ".", 2)[0]
+		}
+		s.dbtrail = newDBTrailClient(base, token)
+		s.dbtrail.namespace, s.dbtrail.release = s.namespace, s.release
+	}
+	return s, nil
+}
+
+func main() {
+	s, err := config()
+	if err != nil {
+		log.Fatal(err)
+	}
+	addr := ":8080"
+	if p := os.Getenv("PORT"); p != "" {
+		addr = ":" + p
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newMux(s),
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	dbtrailURL := "none"
+	if s.dbtrail != nil {
+		dbtrailURL = s.dbtrail.base
+	}
+	log.Printf("plugin-dbtrail listening on %s (everest API: %s, DBTrail: %s)", addr, s.everest.baseURL, dbtrailURL)
+	// On SIGTERM, let the reads that are running finish.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	select {
+	case err := <-errc:
+		log.Fatal(err)
+	case <-ctx.Done():
+	}
+	log.Printf("plugin-dbtrail stopping: waiting up to %s for running requests", shutdownGrace)
+	sctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		log.Printf("plugin-dbtrail: requests still running at shutdown: %v", err)
+	}
+}
+
+// shutdownGrace outlasts one answer; Kubernetes' default
+// terminationGracePeriodSeconds (30) outlasts it.
+const shutdownGrace = statusDeadline + 5*time.Second
