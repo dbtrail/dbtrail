@@ -615,3 +615,16 @@ func TestSweepRewriteStaging(t *testing.T) {
 		}
 	})
 }
+
+// The refresh's published line says how many tables it wrote from a rewrite
+// staged outside it, read off the per-table reports.
+func TestCountReuse_countsStagedRewritesTaken(t *testing.T) {
+	got := countReuse([]*reconstruct.TableReport{
+		{Schema: "shop", Table: "orders", DeltaStagedAdopted: "/b/.rewrite/shop/orders/x"},
+		{Schema: "shop", Table: "items"},
+		nil,
+	})
+	if got.stagedAdopted != 1 {
+		t.Errorf("stagedAdopted = %d, want 1", got.stagedAdopted)
+	}
+}

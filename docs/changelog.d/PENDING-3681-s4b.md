@@ -1,0 +1,1 @@
+- Baseline rewrite (#3681, step 4b): with a hidden flag, a background job rewrites a table whose changes grew large outside the refresh, and the next refresh uses it. Off by default.

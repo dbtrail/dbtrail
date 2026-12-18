@@ -628,6 +628,11 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 	case req.CarryForwardUnchanged && strings.HasPrefix(baselineFoldSource(req), "s3://"):
 		pub = append(pub, "reuse_unchanged", "not applicable: the previous snapshot is read from S3, and reusing a file means linking it on disk")
 	}
+	if reuse.stagedAdopted > 0 {
+		// Tables written from a rewrite the job staged outside the refresh
+		// (#3681), in place of a rewrite inside it.
+		pub = append(pub, "staged_rewrites_taken", reuse.stagedAdopted)
+	}
 	pub = append(pub, refreshStallArgs(took, *req.laneWait, stallBefore, stallAfter)...)
 	slog.Info("baseline refresh: published", pub...)
 	// ONE value for both, deliberately. Built twice, the sample this run leaves
@@ -2139,6 +2144,9 @@ type reuseTally struct {
 	slowestCarried bool
 	// pg: a table of a PostgreSQL source was published (TableReport.PG).
 	pg bool
+	// stagedAdopted counts the tables whose base was a rewrite staged outside
+	// the refresh (#3681, TableReport.DeltaStagedAdopted).
+	stagedAdopted int
 }
 
 // countReuse tallies the tables a fold published by reusing the previous
@@ -2161,6 +2169,9 @@ func countReuse(reports []*reconstruct.TableReport) (tally reuseTally) {
 		tally.pg = tally.pg || rep.PG
 		if rep.PGChainFault != "" {
 			tally.chainFaults++
+		}
+		if rep.DeltaStagedAdopted != "" {
+			tally.stagedAdopted++
 		}
 		if rep.CarriedForward {
 			tally.reused++
