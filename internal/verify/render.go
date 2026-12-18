@@ -236,7 +236,6 @@ func fixedBinaryWidth(columnType string) int {
 	return temporalPrecision(columnType)
 }
 
-
 // isZeroDateSentinel reports whether b is MySQL's all-zero date pseudo-NULL
 // sentinel ('0000-00-00', '0000-00-00 00:00:00', or the '.000000' fractional
 // variant) rendered for a DATE/DATETIME/TIMESTAMP column. Mirrors

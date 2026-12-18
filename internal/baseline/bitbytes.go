@@ -30,11 +30,12 @@ import (
 // A value wider than the declared width is never truncated: it renders at its
 // own width, so a divergent value still differs.
 func BitBytes(v any, declared string) ([]byte, bool) {
-	width := bitByteWidth(declared)
-	if width == 0 {
+	m := bitLength(declared)
+	if m == 0 {
 		return nil, false
 	}
-	u, ok := bitUint(v, width == 8)
+	width := (m + 7) / 8
+	u, ok := bitUint(v, m == 64)
 	if !ok {
 		return nil, false
 	}
@@ -46,9 +47,9 @@ func BitBytes(v any, declared string) ([]byte, bool) {
 	return buf[8-width:], true
 }
 
-// bitByteWidth is ceil(M/8) for a "bit(M)" declaration, 1 for a bare "bit",
-// and 0 when the declaration is not a BIT or M is outside MySQL's 1..64.
-func bitByteWidth(declared string) int {
+// bitLength is M for a "bit(M)" declaration, 1 for a bare "bit", and 0 when
+// the declaration is not a BIT or M is outside MySQL's 1..64.
+func bitLength(declared string) int {
 	token, args, _, _ := splitDeclaredType(strings.ToLower(strings.TrimSpace(declared)))
 	if token != "bit" {
 		return 0
@@ -61,7 +62,7 @@ func bitByteWidth(declared string) int {
 	if err != nil || m < 1 || m > 64 {
 		return 0
 	}
-	return (m + 7) / 8
+	return m
 }
 
 // bitUint reads an exact integer out of the shapes a row image can carry for
