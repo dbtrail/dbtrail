@@ -146,6 +146,18 @@ func WriteSnapshotViews(ctx context.Context, snapshotDir string) error {
 // name does not parse, or it holds no tables); that is a decline, not an
 // error.
 func GenerateSnapshotViews(ctx context.Context, snapshotDir, root string) (string, bool, error) {
+	return generateSnapshotViews(ctx, snapshotDir, root, true)
+}
+
+// GenerateSnapshotViewsToRun is GenerateSnapshotViews for a caller that
+// EXECUTES the text instead of handing it to a person: the same views with no
+// COMMENT statements (Input.Comments), so nothing that can fail rides along
+// in a session nobody reads the descriptions of.
+func GenerateSnapshotViewsToRun(ctx context.Context, snapshotDir, root string) (string, bool, error) {
+	return generateSnapshotViews(ctx, snapshotDir, root, false)
+}
+
+func generateSnapshotViews(ctx context.Context, snapshotDir, root string, comments bool) (string, bool, error) {
 	ts, ok := snapshotdir.ParseTime(filepath.Base(snapshotDir))
 	if !ok {
 		return "", false, nil
@@ -158,6 +170,7 @@ func GenerateSnapshotViews(ctx context.Context, snapshotDir, root string) (strin
 		return "", false, nil
 	}
 	in := SnapshotScopedInput(ts, tables)
+	in.Comments = comments
 	// Decimals from the LOCAL files, before the respell: the map is keyed by
 	// the path as passed, and the local files are the ones actually here.
 	// Best-effort for the same reason the CLI's resolver is: types make the

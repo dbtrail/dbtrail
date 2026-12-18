@@ -194,6 +194,10 @@ func TestDashboardsAPI_s3OnlyServerGetsAFileThatReadsTheBucket_2014(t *testing.T
 	if doc.State != "s3" || doc.S3 != "s3://b/"+prefix || doc.Snapshot != "2026-10-02 06:00:00" || doc.Tables != 2 || !doc.Follows {
 		t.Fatalf("doc = %+v", doc)
 	}
+	// The card's SQL is pasted into a tool, not loaded as the file: no comments.
+	if strings.Contains(doc.ViewsSQL, "COMMENT ON") {
+		t.Errorf("views_sql carries COMMENT statements:\n%s", doc.ViewsSQL)
+	}
 	for _, want := range []string{`glob('s3://b/` + prefix + `*/_SUCCESS')`, `CREATE OR REPLACE VIEW "demo"."prices"`, `CREATE OR REPLACE VIEW "demo"."orders"`, "PROVIDER credential_chain"} {
 		if !strings.Contains(doc.ViewsSQL, want) {
 			t.Errorf("views_sql lacks %s:\n%s", want, doc.ViewsSQL)

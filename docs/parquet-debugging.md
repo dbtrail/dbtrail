@@ -168,8 +168,11 @@ Those names are gone; regenerate the file and use the source names.
 
 The file ends with `COMMENT ON VIEW` and `COMMENT ON COLUMN` statements. They
 say what each view holds: a table view has the rows at one point in time and
-no history, and a deleted row is found in `events` as a `DELETE` with the old
-row in `row_before`. The `events` columns you filter on (`event_type`,
+no history, and a row removed by a `DELETE` statement is found in `events` as a
+`DELETE` with the old row in `row_before` (rows removed by `TRUNCATE`, or by a
+foreign-key cascade on a source that does not log the cascaded rows, are not
+there). When `events` reads only the archives, or only the index, the comments
+say what it may be missing. The `events` columns you filter on (`event_type`,
 `schema_name`, `table_name`, `pk_values`, the JSON row images) say how to read
 them. Tools and assistants that read DuckDB comments to write SQL pick these
 up; you can read them yourself:
