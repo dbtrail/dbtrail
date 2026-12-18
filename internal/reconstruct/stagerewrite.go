@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
+	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
@@ -205,6 +207,10 @@ type StagedRewrite struct {
 	SnapshotTimestamp time.Time `json:"snapshot_timestamp"`
 	// DeltaRows is pair N's row count, -1 when it carries none.
 	DeltaRows int64 `json:"delta_rows"`
+	// RowCountChecked says B''s row count was checked against pair N's: false
+	// when pair N carries none (written by a build before the count), and
+	// the comparison with the chain was then the only check of the rows.
+	RowCountChecked bool `json:"row_count_checked"`
 	// File is B', relative to the stage directory.
 	File string `json:"file"`
 	Size int64  `json:"size"`
@@ -218,15 +224,25 @@ type StagedRewrite struct {
 
 // Test seams. Production never reassigns them.
 var (
-	// stageAfterWrite runs on B' once the writer has closed it: a test
-	// damages the file here to show the comparison refuses it.
-	stageAfterWrite = func(path string) error { return nil }
+	// stageAfterWrite runs on B' and the writer's report once the writer has
+	// closed it: a test damages either here to show the checks refuse it.
+	stageAfterWrite = func(path string, rep *TableReport) error { return nil }
 	// stageBeforeCompare runs on the stage's working directory right before
 	// the comparison.
 	stageBeforeCompare = func(dir string) {}
+	// stageLostRename runs when another call's stage took the final name
+	// between this call's first look and its rename.
+	stageLostRename = func() {}
 )
 
 // StageDir is the directory a finished stage of plan goes to under root.
+//
+// The contract with the refresh that takes a stage (step 3): it adopts only
+// a directory named by StageDir for the table's current chain (never one it
+// finds by listing), only with baseline.SuccessMarker present and the sidecar
+// readable, and it checks B''s size and CRC-32C against the sidecar before
+// it links B' into a snapshot: the snapshot's manifest certifies whatever
+// bytes it is given, and B' shares no inode with an earlier snapshot.
 func StageDir(root string, plan *RewritePlan) string {
 	name := SnapshotDirName(plan.ChainStart()) + fmt.Sprintf("-%06d", plan.Seq())
 	return filepath.Join(root, plan.Schema, plan.Table, name)
@@ -238,13 +254,18 @@ func StageDir(root string, plan *RewritePlan) string {
 // baseline.SuccessMarker.
 //
 // The work is done in a locked working directory beside the final one (same
-// filesystem) and renamed into place once _SUCCESS is written in it, so a
-// directory under the final name is always finished. The lock is
-// newWorkDir's, but SweepDeadWorkDirs only looks in the system's temporary
-// directory: what a killed process leaves under cfg.Root stays until a sweep
-// of the staging root (sweepWorkDirs over it) removes it. Two calls over the same chain and pair both
-// fold; the first rename wins and the second returns ErrRewriteStaged and
-// removes its own work.
+// filesystem), made by newWorkDir in <Root>/<schema>/<table>/, and renamed
+// into place once B', the sidecar and _SUCCESS are written and synced in it,
+// so a directory under the final name is always finished. What a killed
+// process leaves is that working directory, still under
+// <Root>/<schema>/<table>/: SweepDeadWorkDirs looks only in the system's
+// temporary directory, and sweepWorkDirs lists one directory level, so the
+// job that calls this (step 4) sweeps each <Root>/<schema>/<table>/ with it.
+//
+// Two calls over the same chain and pair both fold; the first rename wins
+// and the second returns ErrRewriteStaged and removes its own work. A
+// finished stage under the same name that is NOT of this chain (its sidecar
+// names another lineage) is removed and the stage is done anew.
 func StageRewrite(ctx context.Context, plan *RewritePlan, cfg StageConfig) (string, error) {
 	if plan == nil || plan.delta == nil {
 		return "", errors.New("stage a rewrite: no plan")
@@ -253,7 +274,7 @@ func StageRewrite(ctx context.Context, plan *RewritePlan, cfg StageConfig) (stri
 		return "", errors.New("stage a rewrite: no staging root")
 	}
 	final := StageDir(cfg.Root, plan)
-	if done, err := finishedStage(final); err != nil {
+	if done, err := existingStage(final, plan, true); err != nil {
 		return "", err
 	} else if done {
 		return "", fmt.Errorf("%w: %s", ErrRewriteStaged, final)
@@ -271,39 +292,125 @@ func StageRewrite(ctx context.Context, plan *RewritePlan, cfg StageConfig) (stri
 	if err != nil {
 		return "", fmt.Errorf("stage a rewrite: %w", err)
 	}
+	removeWork := func() {
+		if err := work.remove(); err != nil {
+			slog.Warn("could not remove the working directory of a rewrite stage; it takes disk until the staging root is swept",
+				"schema", plan.Schema, "table", plan.Table, "dir", work.path, "error", err)
+		}
+	}
 	if _, err := stageInto(ctx, plan, cfg, work.path); err != nil {
-		_ = work.remove()
+		removeWork()
 		return "", fmt.Errorf("stage the rewrite of %s.%s at pair %d: %w", plan.Schema, plan.Table, plan.Seq(), err)
 	}
 	if err := os.Rename(work.path, final); err != nil {
-		_ = work.remove()
-		if done, _ := finishedStage(final); done {
+		removeWork()
+		// Another call of the same chain may have moved its stage there
+		// first. Asked without removing: what is there now is not this
+		// call's to clean up.
+		done, ferr := existingStage(final, plan, false)
+		if ferr == nil && done {
+			stageLostRename()
 			return "", fmt.Errorf("%w: %s", ErrRewriteStaged, final)
 		}
-		return "", fmt.Errorf("stage the rewrite of %s.%s: move the stage into place: %w", plan.Schema, plan.Table, err)
+		return "", fmt.Errorf("stage the rewrite of %s.%s: move the stage into place: %w",
+			plan.Schema, plan.Table, errors.Join(err, ferr))
+	}
+	// The rename is made durable before the stage is called finished.
+	if err := fsyncFile(parent); err != nil {
+		removeWork()
+		// Not durable, so not offered.
+		if rerr := os.RemoveAll(final); rerr != nil {
+			slog.Warn("could not remove a rewrite stage whose directory could not be synced", "dir", final, "error", rerr)
+		}
+		return "", fmt.Errorf("stage the rewrite of %s.%s: sync the staging directory: %w", plan.Schema, plan.Table, err)
 	}
 	// The path is gone from under the lock: remove() removes nothing and
 	// lets go of the lock.
-	_ = work.remove()
+	removeWork()
 	return final, nil
 }
 
-// finishedStage says whether dir is a finished stage. A directory under the
-// final name without _SUCCESS is not one this code leaves (it renames only
-// finished work), so it is removed.
-func finishedStage(dir string) (bool, error) {
+// stageLineage is what names a stage's chain and pair: the fields a sidecar
+// must match for a stage under StageDir's name to be the plan's.
+type stageLineage struct {
+	ChainStart              time.Time
+	BaseAnchor              string
+	BaseSize                int64
+	Seq, SeqLo              int
+	PairUpserts, BinlogFile string
+	BinlogPos               int64
+	LastEventID, CutEventID uint64
+}
+
+func planLineage(plan *RewritePlan) stageLineage {
+	d, last := plan.delta, plan.delta.Chain.Last()
+	return stageLineage{
+		ChainStart: d.Meta.DeltaChainStart.UTC(), BaseAnchor: baseAnchorString(plan.BaseMeta), BaseSize: plan.BaseSize,
+		Seq: last.Seq, SeqLo: last.SeqLo, PairUpserts: last.Upserts, BinlogFile: d.Meta.BinlogFile,
+		BinlogPos: d.Meta.BinlogPos, LastEventID: d.Meta.LastEventID, CutEventID: d.Meta.CutEventID,
+	}
+}
+
+func (s StagedRewrite) lineage() stageLineage {
+	return stageLineage{
+		ChainStart: s.ChainStart.UTC(), BaseAnchor: s.BaseAnchor, BaseSize: s.BaseSize, Seq: s.Seq, SeqLo: s.SeqLo,
+		PairUpserts: s.PairUpserts, BinlogFile: s.BinlogFile, BinlogPos: s.BinlogPos,
+		LastEventID: s.LastEventID, CutEventID: s.CutEventID,
+	}
+}
+
+// ReadStagedRewrite reads the sidecar of the stage in dir.
+func ReadStagedRewrite(dir string) (StagedRewrite, error) {
+	var s StagedRewrite
+	b, err := os.ReadFile(filepath.Join(dir, StagedMarkerFile))
+	if err != nil {
+		return s, err
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		return s, fmt.Errorf("read %s: %w", filepath.Join(dir, StagedMarkerFile), err)
+	}
+	return s, nil
+}
+
+// existingStage says whether dir already holds a finished stage of plan.
+//
+//   - Nothing there: false.
+//   - No _SUCCESS: not a directory this code leaves (it renames only finished
+//     work); removed when clean is set, and false.
+//   - Finished, of this chain and pair: true.
+//   - Finished, of another lineage under the same name: removed when clean
+//     is set (Warn naming both), and false; an error otherwise.
+//   - Any stat or read that fails for another reason: an error, never "already
+//     staged".
+func existingStage(dir string, plan *RewritePlan, clean bool) (bool, error) {
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	} else if err != nil {
 		return false, fmt.Errorf("stage a rewrite: %w", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, baseline.SuccessMarker)); err == nil {
-		return true, nil
+	remove := func(why string, args ...any) (bool, error) {
+		if !clean {
+			return false, fmt.Errorf("stage a rewrite: %s is there and %s", dir, why)
+		}
+		slog.Warn("removing a rewrite stage under this chain's name: "+why, append([]any{"dir", dir}, args...)...)
+		if err := os.RemoveAll(dir); err != nil {
+			return false, fmt.Errorf("stage a rewrite: remove %s: %w", dir, err)
+		}
+		return false, nil
 	}
-	if err := os.RemoveAll(dir); err != nil {
-		return false, fmt.Errorf("stage a rewrite: remove an unfinished stage %s: %w", dir, err)
+	if _, err := os.Stat(filepath.Join(dir, baseline.SuccessMarker)); errors.Is(err, os.ErrNotExist) {
+		return remove("it is unfinished")
+	} else if err != nil {
+		return false, fmt.Errorf("stage a rewrite: %w", err)
 	}
-	return false, nil
+	s, err := ReadStagedRewrite(dir)
+	if err != nil {
+		return false, fmt.Errorf("stage a rewrite: a finished stage is there and its sidecar cannot be read: %w", err)
+	}
+	if got, want := s.lineage(), planLineage(plan); got != want {
+		return remove("it was folded from another chain", "stage", fmt.Sprintf("%+v", got), "plan", fmt.Sprintf("%+v", want))
+	}
+	return true, nil
 }
 
 // stageInto does the work in dir: B', the comparison, the sidecar, _SUCCESS.
@@ -318,6 +425,7 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	if err != nil {
 		return nil, fmt.Errorf("materialize the base with its chain: %w", err)
 	}
+	materialized := filepath.Dir(local)
 	defer cleanup()
 
 	// The footer a rewrite at pair N's cut would stamp, mirroring
@@ -346,10 +454,15 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	if err := mergeBaselineIntoParquet(ctx, in, rep); err != nil {
 		return nil, fmt.Errorf("write the rewritten file: %w", err)
 	}
+	// The copy is inside the stage: one left behind would be renamed into
+	// place with it, so a removal that fails fails the stage.
 	cleanup()
+	if _, err := os.Stat(materialized); !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("the base with its chain applied could not be removed from the stage (%s): %v", materialized, err)
+	}
 	rel := filepath.Join(plan.Schema, plan.Table+".parquet")
 	out := filepath.Join(dir, rel)
-	if err := stageAfterWrite(out); err != nil {
+	if err := stageAfterWrite(out, rep); err != nil {
 		return nil, err
 	}
 
@@ -361,11 +474,26 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	if !verdict.Match {
 		return nil, fmt.Errorf("the rewritten file does not hold what its chain holds: %s", verdict.Reason)
 	}
-	if d.Meta.DeltaRows >= 0 && verdict.Right.Rows != d.Meta.DeltaRows {
+	rowCountChecked := d.Meta.DeltaRows >= 0
+	if rowCountChecked && verdict.Right.Rows != d.Meta.DeltaRows {
 		return nil, fmt.Errorf("the rewritten file holds %d rows, and pair %d records %d", verdict.Right.Rows, d.Meta.DeltaSeq, d.Meta.DeltaRows)
+	}
+	if !rowCountChecked {
+		slog.Info("rewrite stage: the chain's newest pair records no row count, so the rewritten file's rows were checked against the chain only",
+			"schema", plan.Schema, "table", plan.Table, "seq", d.Meta.DeltaSeq)
 	}
 	if rep.RowsWritten != verdict.Right.Rows {
 		return nil, fmt.Errorf("the writer reports %d rows and the rewritten file holds %d", rep.RowsWritten, verdict.Right.Rows)
+	}
+	// Durable before anything says the stage is finished: the file, and
+	// its key index when one was written.
+	if err := fsyncFile(out); err != nil {
+		return nil, fmt.Errorf("sync the rewritten file: %w", err)
+	}
+	if ix := keyidx.PathFor(out); fileExists(ix) {
+		if err := fsyncFile(ix); err != nil {
+			return nil, fmt.Errorf("sync the rewritten file's key index: %w", err)
+		}
 	}
 	fi, err := os.Stat(out)
 	if err != nil {
@@ -384,9 +512,14 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 		Seq: lastPair.Seq, SeqLo: lastPair.SeqLo, PairUpserts: lastPair.Upserts,
 		BinlogFile: d.Meta.BinlogFile, BinlogPos: d.Meta.BinlogPos, EventMark: d.Meta.EventMark,
 		CutEventID: d.Meta.CutEventID, LastEventID: d.Meta.LastEventID, SnapshotTimestamp: d.Meta.SnapshotTimestamp,
-		DeltaRows: d.Meta.DeltaRows,
+		DeltaRows: d.Meta.DeltaRows, RowCountChecked: rowCountChecked,
 		File:      rel, Size: fi.Size(), CRC32C: sum, Rows: verdict.Right.Rows, Verdict: verdict,
 		Finished: time.Now().UTC(),
+	}
+	// What B''s own footer says is what the sidecar says: the refresh that
+	// takes B' resumes from the footer, and checks the sidecar.
+	if err := checkStagedFooter(out, s); err != nil {
+		return nil, err
 	}
 	body, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
@@ -399,7 +532,40 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	if err := writeFileSynced(filepath.Join(dir, baseline.SuccessMarker), nil); err != nil {
 		return nil, err
 	}
+	if err := fsyncFile(dir); err != nil {
+		return nil, fmt.Errorf("sync the stage: %w", err)
+	}
 	return s, nil
+}
+
+// checkStagedFooter re-reads B''s footer and requires the anchor, ids, event
+// mark and time it carries to be the ones the sidecar records.
+func checkStagedFooter(path string, s *StagedRewrite) error {
+	m, err := baseline.ReadParquetMetadata(path)
+	if err != nil {
+		return fmt.Errorf("read back the rewritten file's footer: %w", err)
+	}
+	for _, c := range []struct {
+		name      string
+		got, want any
+	}{
+		{"binlog file", m.BinlogFile, s.BinlogFile},
+		{"binlog position", m.BinlogPos, s.BinlogPos},
+		{"last event id", m.LastEventID, s.LastEventID},
+		{"cut event id", m.CutEventID, s.CutEventID},
+		{"event mark", m.EventMark, s.EventMark},
+		{"snapshot time", m.SnapshotTimestamp.UTC(), s.SnapshotTimestamp.UTC()},
+	} {
+		if c.got != c.want {
+			return fmt.Errorf("the rewritten file's footer records %s %v, and the chain's newest pair %v", c.name, c.got, c.want)
+		}
+	}
+	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // compareStage compares the base with the pinned chain against B', in a

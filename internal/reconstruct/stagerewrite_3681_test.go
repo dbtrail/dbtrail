@@ -125,7 +125,7 @@ func normRows(t *testing.T, path string, fixedBinary map[string]bool) []string {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query("SELECT * FROM read_parquet('" + strings.ReplaceAll(path, "'", "''") + "')")
+	rows, err := db.Query("SELECT * FROM read_parquet('" + strings.ReplaceAll(duckdbutil.FileGlob(path), "'", "''") + "')")
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
@@ -295,8 +295,9 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 	if !got.SnapshotTimestamp.Equal(t0.Add(2 * time.Minute)) {
 		t.Errorf("B' snapshot time = %s, want pair N's %s", got.SnapshotTimestamp, t0.Add(2*time.Minute))
 	}
-	if _, err := os.Stat(keyidx.PathFor(bPath)); err != nil {
-		t.Errorf("no key index beside B': %v", err)
+	// The key index is bound to B' where B' ends up, after the rename.
+	if bound, err := keyidx.Bound(bPath); err != nil || !bound {
+		t.Errorf("the key index beside B' is not bound to it: %v %v", bound, err)
 	}
 	s := readStaged(t, dir)
 	// The checksum is the manifest's (CRC-32C, the standard check value
@@ -317,7 +318,7 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 	fi, _ := os.Stat(base)
 	if s.Seq != 1 || s.SeqLo != 1 || s.BaseAnchor != baseAnchorString(bmeta) || s.BaseSize != fi.Size() ||
 		!s.ChainStart.Equal(pairN.DeltaChainStart) || s.Size != size || s.CRC32C != sum || s.Rows != 4 || !s.Verdict.Match ||
-		s.BinlogPos != 200 || s.EventMark != "mark-2" || s.CutEventID != 502 || s.DeltaRows != 4 || s.File != filepath.Join("mydb", "orders.parquet") {
+		s.BinlogPos != 200 || !s.RowCountChecked || s.EventMark != "mark-2" || s.CutEventID != 502 || s.DeltaRows != 4 || s.File != filepath.Join("mydb", "orders.parquet") {
 		t.Errorf("sidecar = %+v", s)
 	}
 	if want := StageDir(stages, plan); dir != want || filepath.Base(dir) != SnapshotDirName(t0)+"-000001" {
@@ -369,12 +370,20 @@ func TestPlanRewrite_refusals_3681(t *testing.T) {
 	if err := plan(RewritePlanInput{BasePath: chained}); err != nil {
 		t.Fatalf("the chain itself: %v", err)
 	}
-	// Past both size rules: still planned.
+	// Past both size rules (the share of the base and the upserts line), as
+	// the refresh judges them: still planned.
 	noSizeFloor(t)
 	prevFrac := tableDeltaMaxFraction
 	tableDeltaMaxFraction = 1e-9
-	if err := plan(RewritePlanInput{BasePath: chained}); err != nil {
-		t.Errorf("a chain past the size rule was refused: %v", err)
+	sized, err := PlanRewrite(ctx, RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: chained, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	if err != nil {
+		t.Errorf("a chain past the size rules was refused: %v", err)
+	} else {
+		frac := chainCompactReason(sized.delta, sized.BaseSize, nil, t0.Add(time.Hour), true, "", time.Time{}, time.Time{}, 0)
+		line := chainCompactReason(sized.delta, 1<<40, nil, t0.Add(time.Hour), true, "", time.Time{}, time.Time{}, 1)
+		if !strings.Contains(frac, "% of the table") || !strings.Contains(line, "the most a refresh leaves beside a table") {
+			t.Errorf("the fixture is not past the size rules the refresh applies: share %q, line %q", frac, line)
+		}
 	}
 	tableDeltaMaxFraction = prevFrac
 
@@ -523,7 +532,7 @@ func TestStageRewrite_damagedFileIsRefused_3681(t *testing.T) {
 			prevWrite, prevCompare := stageAfterWrite, stageBeforeCompare
 			t.Cleanup(func() { stageAfterWrite, stageBeforeCompare = prevWrite, prevCompare })
 			damaged, compared := false, false
-			stageAfterWrite = func(path string) error {
+			stageAfterWrite = func(path string, _ *TableReport) error {
 				c.damage(t, path)
 				damaged = true
 				return nil
@@ -792,6 +801,25 @@ func TestStageRewrite_twoAtOnce_3681(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Both calls pass the first look before either compares, so one of them
+	// reaches the rename after the other's stage took the name.
+	prevCompare, prevLost := stageBeforeCompare, stageLostRename
+	t.Cleanup(func() { stageBeforeCompare, stageLostRename = prevCompare, prevLost })
+	var barrier sync.WaitGroup
+	barrier.Add(2)
+	stageBeforeCompare = func(string) {
+		barrier.Done()
+		done := make(chan struct{})
+		go func() { barrier.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+			t.Error("the other stage never reached the comparison")
+		}
+	}
+	var lost int
+	var lostMu sync.Mutex
+	stageLostRename = func() { lostMu.Lock(); lost++; lostMu.Unlock() }
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	dirs := make([]string, 2)
@@ -817,9 +845,10 @@ func TestStageRewrite_twoAtOnce_3681(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 	}
-	if ok != 1 || staged != 1 {
-		t.Fatalf("ok=%d staged=%d errs=%v", ok, staged, errs)
+	if ok != 1 || staged != 1 || lost != 1 {
+		t.Fatalf("ok=%d staged=%d lost renames=%d errs=%v", ok, staged, lost, errs)
 	}
+	stageBeforeCompare, stageLostRename = prevCompare, prevLost
 	if got := dirEntries(t, filepath.Join(stages, "mydb", "orders")); len(got) != 1 {
 		t.Errorf("staging directory holds %v, want the one stage", got)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/query"
@@ -225,7 +227,11 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 	noCompaction(t)
 	seed := modelSeed(t)
 	const windows = 200
-	stageAt := map[int]bool{4: true, 17: true, 46: true, 101: true, 150: true, windows: true}
+	// Window 100 is forced to rewrite the table in the refresh (the upserts
+	// line), so the stage after it folds a base the writer wrote under a
+	// chain of one empty pair, and the one after that a chain of two.
+	const rewriteAt = 100
+	stageAt := map[int]bool{1: true, 4: true, 17: true, 46: true, rewriteAt: true, rewriteAt + 1: true, 150: true, windows: true}
 	for ki, kind := range modelKinds() {
 		t.Run(kind.name, func(t *testing.T) {
 			kseed := seed + int64(ki)
@@ -246,37 +252,47 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 			root, stages := t.TempDir(), t.TempDir()
 			t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 			model := map[int]modelValue{}
+			// fromBase marks a key whose live row is the base file's own, not
+			// one a pair of the current chain wrote.
+			fromBase := map[int]bool{}
 			var baseRows []map[string]string
 			for i := range kind.size {
 				if rng.Intn(2) == 0 {
 					mv := randomValue(rng)
 					model[i] = mv
+					fromBase[i] = true
 					baseRows = append(baseRows, kind.rowText(i, mv))
 				}
 			}
 			base := writeBaseAt(t, root, t0, kind.create(), baseRows, nil)
 			prevTime := t0
-
-			// What the windows exercised, counted so the test cannot pass
-			// over a run that never reached the cases it is about.
-			var emptyWindows, deletedThenInserted, updatedAcrossStage int
-			deletedEver := map[int]bool{}
-			lastUpdate := map[int]int{}
-			stagedSince := func(from, to int) bool {
-				for s := range stageAt {
-					if s >= from && s < to {
-						return true
-					}
+			modelRows := func() []string {
+				var out []string
+				for i, mv := range model {
+					out = append(out, kind.rowNorm(i, mv))
 				}
-				return false
+				slices.Sort(out)
+				return out
 			}
 
+			// What the run exercised, counted so the test cannot pass over a
+			// run that never reached the cases it is about. A primary key
+			// change is a DELETE of the old key and an INSERT of the new one
+			// in the change map a fold builds, so those two cover it.
+			c := map[string]int{}
+			deletedIn := map[int]int{}  // key -> window it was last deleted in
+			insertedIn := map[int]int{} // key -> window it was last inserted in
+			touched := map[int]map[int]bool{}
+			wantSeq, wantStart := -1, t0
+			lastPairChanged := false
+
 			for w := 1; w <= windows; w++ {
+				before := modelRows()
 				changes := map[string]*query.ResultRow{}
 				fold := &foldResult{Changes: changes}
 				ops := rng.Intn(7)
 				if ops == 0 {
-					emptyWindows++
+					c["empty windows"]++
 				}
 				for range ops {
 					i := rng.Intn(kind.size)
@@ -288,33 +304,68 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 						model[i] = mv
 						changes[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventInsert, RowAfter: kind.rowImage(i, mv)}
 						fold.Inserts++
-						if deletedEver[i] {
-							deletedThenInserted++
+						if d, ok := deletedIn[i]; ok && d < w {
+							c["keys deleted in one window and inserted in a later one"]++
 						}
+						insertedIn[i] = w
 					case rng.Intn(10) < 6:
 						mv := randomValue(rng)
 						model[i] = mv
 						changes[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventUpdate, RowAfter: kind.rowImage(i, mv)}
 						fold.Updates++
-						if prev, ok := lastUpdate[i]; ok && stagedSince(prev, w) {
-							updatedAcrossStage++
+						if fromBase[i] {
+							c["base rows updated by a pair"]++
 						}
-						lastUpdate[i] = w
 					default:
 						delete(model, i)
 						changes[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventDelete}
 						fold.Deletes++
-						deletedEver[i] = true
+						if fromBase[i] {
+							c["base rows deleted by a pair"]++
+						}
+						if ins, ok := insertedIn[i]; ok && ins < w {
+							c["keys inserted in one pair and deleted in a later one"]++
+						}
+						deletedIn[i] = w
 					}
+					fromBase[i] = false
+					if touched[i] == nil {
+						touched[i] = map[int]bool{}
+					}
+					touched[i][w] = true
 				}
 				fold.Total = fold.Inserts + fold.Updates + fold.Deletes
 				at := t0.Add(time.Duration(w) * time.Minute)
-				nb, _, err := deltaWindow(t, root, base, prevTime, changes, at, &query.BinlogPos{File: "binlog.000009", Pos: uint64(1000 * w)},
-					func(p *tableDeltaPublish) { p.pkCols, p.fold = kind.pk, fold })
+				nb, rep, err := deltaWindow(t, root, base, prevTime, changes, at, &query.BinlogPos{File: "binlog.000009", Pos: uint64(1000 * w)},
+					func(p *tableDeltaPublish) {
+						p.pkCols, p.fold = kind.pk, fold
+						if w == rewriteAt {
+							p.cfg.MaxChainUpserts = 1
+						}
+					})
 				if err != nil {
 					fail("window %d: %v", w, err)
 				}
 				base, prevTime = nb, at
+				switch {
+				case rep.DeltaCompacted != "":
+					// Rewritten in the refresh: every live row is now the
+					// new base's, and a new chain starts at this run.
+					if w != rewriteAt {
+						fail("window %d was rewritten in the refresh (%s); only window %d should be", w, rep.DeltaCompacted, rewriteAt)
+					}
+					for i := range model {
+						fromBase[i] = true
+					}
+					touched = map[int]map[int]bool{}
+					wantSeq, wantStart, lastPairChanged = 0, at, false
+				case rep.DeltaPairWritten:
+					wantSeq = rep.DeltaSeq
+					lastPairChanged = !slices.Equal(before, modelRows())
+				}
+				if w == rewriteAt && rep.DeltaCompacted == "" {
+					fail("window %d was not rewritten in the refresh", w)
+				}
 				if !stageAt[w] {
 					continue
 				}
@@ -322,26 +373,76 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 				if err != nil {
 					fail("stage after window %d: %v", w, err)
 				}
-				var want []string
-				for i, mv := range model {
-					want = append(want, kind.rowNorm(i, mv))
+				if plan.Seq() != wantSeq || !plan.ChainStart().Equal(wantStart) {
+					fail("plan after window %d: seq %d, chain start %s; want %d, %s", w, plan.Seq(), plan.ChainStart(), wantSeq, wantStart)
 				}
-				slices.Sort(want)
-				got := normRows(t, filepath.Join(dir, "mydb", "orders.parquet"), kind.fixed)
+				bmeta, err := baseline.ReadParquetMetadata(base)
+				if err != nil {
+					fail("%v", err)
+				}
+				if bmeta.Producer == SnapshotProducerReconstruct {
+					c["stages over a base the writer wrote"]++
+				}
+				if len(plan.delta.Chain.Files) == 1 {
+					c["stages over a chain of one pair"]++
+				}
+				if lastPairChanged {
+					c["stages whose pair N changed the state"]++
+				}
+				want := modelRows()
+				bPath := filepath.Join(dir, "mydb", "orders.parquet")
+				got := normRows(t, bPath, kind.fixed)
 				if !slices.Equal(got, want) {
 					fail("B' after window %d differs from the model:\n%s", w, diffRows(got, want))
 				}
 				s := readStaged(t, dir)
-				if s.Seq != plan.Seq() || s.Rows != int64(len(model)) || !s.Verdict.Match {
+				if s.Seq != plan.Seq() || s.Rows != int64(len(model)) || !s.Verdict.Match || !s.RowCountChecked {
 					fail("sidecar after window %d: %+v (plan seq %d, model %d rows)", w, s, plan.Seq(), len(model))
 				}
+				// The refresh that takes B' looks the window's keys up in it
+				// (lookupBasePositions: the key index for an integer key, a
+				// read of the key columns otherwise), spelled as the binlog
+				// parser spells them. Every live key is found once, and no
+				// deleted or never-written one is.
+				live, gone := map[string]*query.ResultRow{}, map[string]*query.ResultRow{}
+				for i := range kind.size {
+					pk := kind.pkValues(i)
+					if _, ok := model[i]; ok {
+						live[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventUpdate}
+					} else {
+						gone[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventDelete}
+					}
+				}
+				pos, st, err := lookupBasePositions(context.Background(), bPath, "mydb", "orders", kind.pk, live, duckdbutil.Tuning{})
+				if err != nil || len(pos) != len(live) {
+					fail("after window %d: %d live keys looked up in B' found %d rows (path %s, err %v)", w, len(live), len(pos), st.Path, err)
+				}
+				if kind.name == "int" && len(live) > 0 && st.Path != "index" {
+					fail("after window %d: an integer key was looked up through %q, not B''s key index", w, st.Path)
+				}
+				if len(gone) > 0 {
+					pos, st, err := lookupBasePositions(context.Background(), bPath, "mydb", "orders", kind.pk, gone, duckdbutil.Tuning{})
+					if err != nil || len(pos) != 0 {
+						fail("after window %d: %d keys not in the model found %d rows in B' (path %s, err %v)", w, len(gone), len(pos), st.Path, err)
+					}
+				}
 			}
-			if emptyWindows == 0 || deletedThenInserted == 0 || updatedAcrossStage == 0 {
-				fail("the run did not reach every case: %d empty windows, %d keys deleted then inserted again, %d keys updated before and after a stage",
-					emptyWindows, deletedThenInserted, updatedAcrossStage)
+			for _, k := range touched {
+				if len(k) >= 3 {
+					c["keys touched in three or more pairs of one chain"]++
+				}
 			}
-			t.Logf("seed %d: %d windows, %d empty, %d keys deleted then inserted again, %d updated before and after a stage, %d rows at the end",
-				kseed, windows, emptyWindows, deletedThenInserted, updatedAcrossStage, len(model))
+			for _, name := range []string{
+				"empty windows", "keys deleted in one window and inserted in a later one", "base rows updated by a pair",
+				"base rows deleted by a pair", "keys inserted in one pair and deleted in a later one",
+				"keys touched in three or more pairs of one chain", "stages over a base the writer wrote",
+				"stages over a chain of one pair", "stages whose pair N changed the state",
+			} {
+				if c[name] == 0 {
+					fail("the run did not reach a case: no %s (%v)", name, c)
+				}
+			}
+			t.Logf("seed %d: %d windows, %d rows at the end: %v", kseed, windows, len(model), c)
 		})
 	}
 }
@@ -382,6 +483,13 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 		"  `e` enum('a','b','c d') DEFAULT NULL,\n" +
 		"  `u` bigint unsigned DEFAULT NULL,\n" +
 		"  `t` text,\n" +
+		"  `b` bit(8) DEFAULT NULL,\n" +
+		"  `st` set('a','b','c') DEFAULT NULL,\n" +
+		"  `tm` time(6) DEFAULT NULL,\n" +
+		"  `yr` year DEFAULT NULL,\n" +
+		"  `dd` date DEFAULT NULL,\n" +
+		"  `bl` blob,\n" +
+		"  `ch` char(5) DEFAULT NULL,\n" +
 		"  PRIMARY KEY (`id`)\n" +
 		") ENGINE=InnoDB;\n"
 	root, stages := t.TempDir(), t.TempDir()
@@ -389,14 +497,17 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 	base := writeBaseAt(t, root, t0, create, []map[string]string{
 		{"id": "1", "dec": "12345678901234567890123456789012345.123456789012345678901234567890", "fb": "0x4142000000000000",
 			"vb": "0xaabb0000", "j": `{"a": 1, "b": [1, 2]}`, "dt": "2026-01-02 03:04:05.123456", "ts": "2026-01-02 03:04:05.000001",
-			"f": "1.5", "d": "-2.25e-300", "e": "c d", "u": "18446744073709551615", "t": "line1\nline2"},
+			"f": "1.5", "d": "-2.25e-300", "e": "c d", "u": "18446744073709551615", "t": "line1\nline2",
+			"b": "0x05", "st": "a,c", "tm": "838:59:59.000000", "yr": "2026", "dd": "2026-01-02", "bl": "0xaa0000", "ch": "ab"},
 		{"id": "2"},
 		{"id": "3", "dec": "-0.000000000000000000000000000001", "fb": "0x0000000000000000", "vb": "0x00", "j": `"str"`,
-			"dt": "1000-01-01 00:00:00", "ts": "1970-01-01 00:00:01", "f": "0.1", "d": "0.1", "e": "a", "u": "0", "t": ""},
+			"dt": "1000-01-01 00:00:00", "ts": "1970-01-01 00:00:01", "f": "0.1", "d": "0.1", "e": "a", "u": "0", "t": "",
+			"b": "0x00", "st": "", "tm": "-00:00:01", "yr": "1901", "dd": "1000-01-01", "bl": "0x00", "ch": ""},
 		{"id": "4", "dec": "1.100000000000000000000000000000", "j": "null", "f": "3.4028235e+38", "d": "1.7976931348623157e+308"},
 	}, nil)
 	img := func(id int, vals map[string]any) map[string]any {
-		r := map[string]any{"id": float64(id), "dec": nil, "fb": nil, "vb": nil, "j": nil, "dt": nil, "ts": nil, "f": nil, "d": nil, "e": nil, "u": nil, "t": nil}
+		r := map[string]any{"id": float64(id), "dec": nil, "fb": nil, "vb": nil, "j": nil, "dt": nil, "ts": nil, "f": nil, "d": nil, "e": nil, "u": nil, "t": nil,
+			"b": nil, "st": nil, "tm": nil, "yr": nil, "dd": nil, "bl": nil, "ch": nil}
 		for k, v := range vals {
 			r[k] = v
 		}
@@ -413,9 +524,13 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 	w1 := changeMap(
 		row(1, event.EventUpdate, map[string]any{"dec": "0.000000000000000000000000000001", "fb": []byte{0x41, 0x42}, "vb": []byte{0xaa, 0, 0},
 			"j": `{"x": null}`, "dt": "2026-02-03 04:05:06.000007", "ts": "2026-02-03 04:05:06", "f": float64(0.1), "d": float64(0.1),
-			"e": "b", "u": "18446744073709551614", "t": "ü|\\"}),
+			"e": "b", "u": "18446744073709551614", "t": "ü|\\",
+			// A row image carries BIT as a number and CHAR without its pad.
+			"b": float64(6), "st": "b", "tm": "12:34:56.000001", "yr": float64(2027), "dd": "2026-03-04", "bl": []byte{0xbb, 0}, "ch": "xy"}),
 		row(5, event.EventInsert, map[string]any{"dec": "-99999999999999999999999999999999999.999999999999999999999999999999",
-			"fb": []byte{0xff, 0, 0xff}, "vb": []byte{}, "j": "[]", "dt": "9999-12-31 23:59:59.999999", "f": float64(-0), "d": float64(1e-320), "e": "c d"}),
+			"fb": []byte{0xff, 0, 0xff}, "vb": []byte{}, "j": "[]", "dt": "9999-12-31 23:59:59.999999", "f": math.Copysign(0, -1),
+			"d": math.Copysign(0, -1), "e": "c d", "b": float64(255), "st": "a,b,c", "tm": "-838:59:59", "yr": float64(2155), "dd": "9999-12-31",
+			"bl": []byte{0, 0}, "ch": "abcde"}),
 		row(6, event.EventInsert, nil),
 	)
 	first, _, err := deltaWindow(t, root, base, t0, w1, t0.Add(time.Minute), cut(100), nil)
@@ -436,7 +551,7 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 	kept := filepath.Join(t.TempDir(), "bprime.parquet")
 	prev := stageAfterWrite
 	t.Cleanup(func() { stageAfterWrite = prev })
-	stageAfterWrite = func(path string) error {
+	stageAfterWrite = func(path string, _ *TableReport) error {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -464,6 +579,11 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 		if !v.Match {
 			t.Errorf("column %s (%s) does not round-trip: %s; left %v right %v", c.Name, c.DeclaredType, v.Reason, v.Left.Columns, v.Right.Columns)
 		}
+	}
+	// What B' holds for the columns a row image spells differently from a
+	// dump, logged as read: the report says what the writer does with them.
+	for _, r := range normRows(t, kept, nil) {
+		t.Logf("B' row: %s", r)
 	}
 	if dir == "" {
 		return
