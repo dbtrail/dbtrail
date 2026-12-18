@@ -1,0 +1,472 @@
+package reconstruct
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/metadata"
+	"github.com/dbtrail/dbtrail/internal/query"
+)
+
+// The randomized model test of #3681 (asked for on #1735, 2026-10-07): a
+// chain of windows of random inserts, updates and deletes, published the way
+// a refresh publishes them, against a plain key -> row map. At several points
+// the chain is planned and staged, and B' must hold exactly what the map
+// holds. The comparator inside the stage only proves B' equals the chain as
+// the state SQL reads it; this test is what proves the chain (and so B') is
+// the table.
+//
+// The keys are spelled the way the binlog parser spells them
+// (event.BuildPKValues over the row image), and the base the way a dump
+// writes it. Text keys assume a binary collation: under one that folds case
+// or accents MySQL never holds "abc" and "ABC" as two keys at once, so the
+// byte-distinct set is the harder case.
+
+// modelKind is one primary-key shape over the table
+// (<key columns>, v varchar(40), n int).
+type modelKind struct {
+	name   string
+	keyDDL string // the key's column lines and PRIMARY KEY, inside CREATE TABLE
+	pk     []metadata.ColumnMeta
+	size   int
+	// text is key i as a dump writes it, by column; image is key i as a row
+	// image carries it (BINARY(n) without its trailing zero bytes); norm is
+	// key i as normRows spells it.
+	text  func(i int) map[string]string
+	image func(i int) map[string]any
+	norm  func(i int) map[string]string
+	// fixed names the fixed BINARY(n) columns.
+	fixed map[string]bool
+}
+
+func (k modelKind) create() string {
+	return "CREATE TABLE `orders` (\n" + k.keyDDL + "\n  `v` varchar(40) DEFAULT NULL,\n  `n` int DEFAULT NULL,\n  PRIMARY KEY (" + k.pkList() + ")\n) ENGINE=InnoDB;\n"
+}
+
+func (k modelKind) pkList() string {
+	q := make([]string, len(k.pk))
+	for i, c := range k.pk {
+		q[i] = "`" + c.Name + "`"
+	}
+	return strings.Join(q, ",")
+}
+
+var modelTextKeys = []string{
+	"abc", "ABC", "Abc", "\u00e9", "e\u0301", "x", "x ", "x  ", " x", "a|b", `a\b`, `a\|b`, "|", `\`,
+	"日本", "O'Brien", `"q"`, "", "naïve", "na\u0131ve",
+}
+
+func modelKinds() []modelKind {
+	binKey := func(i int) []byte {
+		switch i % 4 {
+		case 0:
+			return []byte{byte(0x80 | i), 0, 0, 0} // not UTF-8: spelled 0x… in pk_values
+		case 1:
+			return []byte{byte(0x41 + i%26), 0, 0, 0} // "A": spelled as text
+		case 2:
+			return []byte{0xab, byte(i), 0, 0}
+		default:
+			return []byte{0xcd, 0, byte(i), 0xff} // a zero inside, none trailing
+		}
+	}
+	strip := func(b []byte) []byte { return []byte(strings.TrimRight(string(b), "\x00")) }
+	dec := func(i int) string {
+		c := (i - 15) * 25
+		sign := ""
+		if c < 0 {
+			sign, c = "-", -c
+		}
+		return fmt.Sprintf("%s%d.%02d", sign, c/100, c%100)
+	}
+	enum := []string{"red", "green", "blue", "x y", "p|q", "zz"}
+	composite := []string{"x", "X", "x ", "x|y", `x\y`, "\u00e9"}
+	return []modelKind{
+		{
+			name: "int", keyDDL: "  `id` int NOT NULL,", size: 40,
+			pk:    []metadata.ColumnMeta{{Name: "id", OrdinalPosition: 1, IsPK: true, DataType: "int"}},
+			text:  func(i int) map[string]string { return map[string]string{"id": strconv.Itoa(i + 1)} },
+			image: func(i int) map[string]any { return map[string]any{"id": float64(i + 1)} },
+			norm:  func(i int) map[string]string { return map[string]string{"id": strconv.Itoa(i + 1)} },
+		},
+		{
+			name: "composite", keyDDL: "  `a` int NOT NULL,\n  `b` varchar(10) NOT NULL,", size: 4 * len(composite),
+			pk: []metadata.ColumnMeta{
+				{Name: "a", OrdinalPosition: 1, IsPK: true, DataType: "int"},
+				{Name: "b", OrdinalPosition: 2, IsPK: true, DataType: "varchar"},
+			},
+			text: func(i int) map[string]string {
+				return map[string]string{"a": strconv.Itoa(i % 4), "b": composite[i/4]}
+			},
+			image: func(i int) map[string]any { return map[string]any{"a": float64(i % 4), "b": composite[i/4]} },
+			norm: func(i int) map[string]string {
+				return map[string]string{"a": strconv.Itoa(i % 4), "b": composite[i/4]}
+			},
+		},
+		{
+			name: "text", keyDDL: "  `k` varchar(40) NOT NULL,", size: len(modelTextKeys),
+			pk:    []metadata.ColumnMeta{{Name: "k", OrdinalPosition: 1, IsPK: true, DataType: "varchar"}},
+			text:  func(i int) map[string]string { return map[string]string{"k": modelTextKeys[i]} },
+			image: func(i int) map[string]any { return map[string]any{"k": modelTextKeys[i]} },
+			norm:  func(i int) map[string]string { return map[string]string{"k": modelTextKeys[i]} },
+		},
+		{
+			name: "binary(4)", keyDDL: "  `k` binary(4) NOT NULL,", size: 32,
+			pk:    []metadata.ColumnMeta{{Name: "k", OrdinalPosition: 1, IsPK: true, DataType: "binary", ColumnType: "binary(4)"}},
+			text:  func(i int) map[string]string { return map[string]string{"k": "0x" + hex.EncodeToString(binKey(i))} },
+			image: func(i int) map[string]any { return map[string]any{"k": strip(binKey(i))} },
+			norm:  func(i int) map[string]string { return map[string]string{"k": "0x" + hex.EncodeToString(strip(binKey(i)))} },
+			fixed: map[string]bool{"k": true},
+		},
+		{
+			name: "decimal", keyDDL: "  `k` decimal(10,2) NOT NULL,", size: 31,
+			pk:    []metadata.ColumnMeta{{Name: "k", OrdinalPosition: 1, IsPK: true, DataType: "decimal", ColumnType: "decimal(10,2)"}},
+			text:  func(i int) map[string]string { return map[string]string{"k": dec(i)} },
+			image: func(i int) map[string]any { return map[string]any{"k": dec(i)} },
+			norm:  func(i int) map[string]string { return map[string]string{"k": dec(i)} },
+		},
+		{
+			name: "enum", keyDDL: "  `k` enum('red','green','blue','x y','p|q','zz') NOT NULL,", size: len(enum),
+			pk:    []metadata.ColumnMeta{{Name: "k", OrdinalPosition: 1, IsPK: true, DataType: "enum", ColumnType: "enum('red','green','blue','x y','p|q','zz')"}},
+			text:  func(i int) map[string]string { return map[string]string{"k": enum[i]} },
+			image: func(i int) map[string]any { return map[string]any{"k": enum[i]} },
+			norm:  func(i int) map[string]string { return map[string]string{"k": enum[i]} },
+		},
+	}
+}
+
+// modelValue is a row's non-key columns; nil is NULL.
+type modelValue struct {
+	v *string
+	n *int
+}
+
+var modelStrings = []string{"", "0", "a|b", "ü", "NULL", "x ", "line\nbreak"}
+
+func randomValue(rng *rand.Rand) modelValue {
+	var mv modelValue
+	if rng.Intn(5) != 0 {
+		s := modelStrings[rng.Intn(len(modelStrings))]
+		if rng.Intn(2) == 0 {
+			s = fmt.Sprintf("v%d", rng.Intn(1000))
+		}
+		mv.v = &s
+	}
+	if rng.Intn(5) != 0 {
+		n := rng.Intn(2001) - 1000
+		mv.n = &n
+	}
+	return mv
+}
+
+func (k modelKind) rowText(i int, mv modelValue) map[string]string {
+	r := k.text(i)
+	if mv.v != nil {
+		r["v"] = *mv.v
+	}
+	if mv.n != nil {
+		r["n"] = strconv.Itoa(*mv.n)
+	}
+	return r
+}
+
+func (k modelKind) rowImage(i int, mv modelValue) map[string]any {
+	r := k.image(i)
+	r["v"], r["n"] = nil, nil
+	if mv.v != nil {
+		r["v"] = *mv.v
+	}
+	if mv.n != nil {
+		r["n"] = float64(*mv.n)
+	}
+	return r
+}
+
+func (k modelKind) rowNorm(i int, mv modelValue) string {
+	r := k.norm(i)
+	r["v"], r["n"] = "<NULL>", "<NULL>"
+	if mv.v != nil {
+		r["v"] = *mv.v
+	}
+	if mv.n != nil {
+		r["n"] = strconv.Itoa(*mv.n)
+	}
+	return rowString(r)
+}
+
+func (k modelKind) pkValues(i int) string { return event.BuildPKValues(k.pk, k.image(i)) }
+
+// modelSeed is the seed of TestStageRewrite_randomizedModel_3681; set
+// BINTRAIL_STAGE_SEED to replay one.
+func modelSeed(t *testing.T) int64 {
+	if s := os.Getenv("BINTRAIL_STAGE_SEED"); s != "" {
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	return 3681
+}
+
+func TestStageRewrite_randomizedModel_3681(t *testing.T) {
+	noCompaction(t)
+	seed := modelSeed(t)
+	const windows = 60
+	stageAt := map[int]bool{4: true, 17: true, 31: true, 46: true, windows: true}
+	for ki, kind := range modelKinds() {
+		t.Run(kind.name, func(t *testing.T) {
+			kseed := seed + int64(ki)
+			rng := rand.New(rand.NewSource(kseed))
+			fail := func(format string, args ...any) {
+				t.Helper()
+				t.Fatalf("seed %d (replay with BINTRAIL_STAGE_SEED=%d): %s", kseed, seed, fmt.Sprintf(format, args...))
+			}
+			// Keys come from the kinds' own lists; two that spell the same
+			// pk_values would be one key to the chain and two to the model.
+			seen := map[string]int{}
+			for i := range kind.size {
+				if j, dup := seen[kind.pkValues(i)]; dup {
+					fail("keys %d and %d spell the same pk_values %q", i, j, kind.pkValues(i))
+				}
+				seen[kind.pkValues(i)] = i
+			}
+			root, stages := t.TempDir(), t.TempDir()
+			t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+			model := map[int]modelValue{}
+			var baseRows []map[string]string
+			for i := range kind.size {
+				if rng.Intn(2) == 0 {
+					mv := randomValue(rng)
+					model[i] = mv
+					baseRows = append(baseRows, kind.rowText(i, mv))
+				}
+			}
+			base := writeBaseAt(t, root, t0, kind.create(), baseRows, nil)
+			prevTime := t0
+
+			// What the windows exercised, counted so the test cannot pass
+			// over a run that never reached the cases it is about.
+			var emptyWindows, deletedThenInserted, updatedAcrossStage int
+			deletedEver := map[int]bool{}
+			lastUpdate := map[int]int{}
+			stagedSince := func(from, to int) bool {
+				for s := range stageAt {
+					if s >= from && s < to {
+						return true
+					}
+				}
+				return false
+			}
+
+			for w := 1; w <= windows; w++ {
+				changes := map[string]*query.ResultRow{}
+				fold := &foldResult{Changes: changes}
+				ops := rng.Intn(7)
+				if ops == 0 {
+					emptyWindows++
+				}
+				for range ops {
+					i := rng.Intn(kind.size)
+					pk := kind.pkValues(i)
+					_, present := model[i]
+					switch {
+					case !present:
+						mv := randomValue(rng)
+						model[i] = mv
+						changes[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventInsert, RowAfter: kind.rowImage(i, mv)}
+						fold.Inserts++
+						if deletedEver[i] {
+							deletedThenInserted++
+						}
+					case rng.Intn(10) < 6:
+						mv := randomValue(rng)
+						model[i] = mv
+						changes[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventUpdate, RowAfter: kind.rowImage(i, mv)}
+						fold.Updates++
+						if prev, ok := lastUpdate[i]; ok && stagedSince(prev, w) {
+							updatedAcrossStage++
+						}
+						lastUpdate[i] = w
+					default:
+						delete(model, i)
+						changes[pk] = &query.ResultRow{PKValues: pk, EventType: event.EventDelete}
+						fold.Deletes++
+						deletedEver[i] = true
+					}
+				}
+				fold.Total = fold.Inserts + fold.Updates + fold.Deletes
+				at := t0.Add(time.Duration(w) * time.Minute)
+				nb, _, err := deltaWindow(t, root, base, prevTime, changes, at, &query.BinlogPos{File: "binlog.000009", Pos: uint64(1000 * w)},
+					func(p *tableDeltaPublish) { p.pkCols, p.fold = kind.pk, fold })
+				if err != nil {
+					fail("window %d: %v", w, err)
+				}
+				base, prevTime = nb, at
+				if !stageAt[w] {
+					continue
+				}
+				dir, plan, err := planAndStage(t, base, kind.pk, at.Add(time.Minute), stages)
+				if err != nil {
+					fail("stage after window %d: %v", w, err)
+				}
+				var want []string
+				for i, mv := range model {
+					want = append(want, kind.rowNorm(i, mv))
+				}
+				slices.Sort(want)
+				got := normRows(t, filepath.Join(dir, "mydb", "orders.parquet"), kind.fixed)
+				if !slices.Equal(got, want) {
+					fail("B' after window %d differs from the model:\n%s", w, diffRows(got, want))
+				}
+				s := readStaged(t, dir)
+				if s.Seq != plan.Seq() || s.Rows != int64(len(model)) || !s.Verdict.Match {
+					fail("sidecar after window %d: %+v (plan seq %d, model %d rows)", w, s, plan.Seq(), len(model))
+				}
+			}
+			if emptyWindows == 0 || deletedThenInserted == 0 || updatedAcrossStage == 0 {
+				fail("the run did not reach every case: %d empty windows, %d keys deleted then inserted again, %d keys updated before and after a stage",
+					emptyWindows, deletedThenInserted, updatedAcrossStage)
+			}
+			t.Logf("seed %d: %d windows, %d empty, %d keys deleted then inserted again, %d updated before and after a stage, %d rows at the end",
+				kseed, windows, emptyWindows, deletedThenInserted, updatedAcrossStage, len(model))
+		})
+	}
+}
+
+// diffRows names the rows only one side holds.
+func diffRows(got, want []string) string {
+	var b strings.Builder
+	for _, r := range got {
+		if !slices.Contains(want, r) {
+			fmt.Fprintf(&b, "  only in B':    %q\n", r)
+		}
+	}
+	for _, r := range want {
+		if !slices.Contains(got, r) {
+			fmt.Fprintf(&b, "  only in model: %q\n", r)
+		}
+	}
+	return b.String()
+}
+
+// The writer round trip: every type a refresh's writer re-renders, with
+// NULLs, through base + chain -> B', must match its chain under the
+// comparator, which normalizes nothing. A mismatch here is a value the
+// writer spells differently from how it was stored, and the test names the
+// column.
+func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
+	noCompaction(t)
+	const create = "CREATE TABLE `orders` (\n" +
+		"  `id` int NOT NULL,\n" +
+		"  `dec` decimal(65,30) DEFAULT NULL,\n" +
+		"  `fb` binary(8) DEFAULT NULL,\n" +
+		"  `vb` varbinary(8) DEFAULT NULL,\n" +
+		"  `j` json DEFAULT NULL,\n" +
+		"  `dt` datetime(6) DEFAULT NULL,\n" +
+		"  `ts` timestamp(6) NULL DEFAULT NULL,\n" +
+		"  `f` float DEFAULT NULL,\n" +
+		"  `d` double DEFAULT NULL,\n" +
+		"  `e` enum('a','b','c d') DEFAULT NULL,\n" +
+		"  `u` bigint unsigned DEFAULT NULL,\n" +
+		"  `t` text,\n" +
+		"  PRIMARY KEY (`id`)\n" +
+		") ENGINE=InnoDB;\n"
+	root, stages := t.TempDir(), t.TempDir()
+	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	base := writeBaseAt(t, root, t0, create, []map[string]string{
+		{"id": "1", "dec": "12345678901234567890123456789012345.123456789012345678901234567890", "fb": "0x4142000000000000",
+			"vb": "0xaabb0000", "j": `{"a": 1, "b": [1, 2]}`, "dt": "2026-01-02 03:04:05.123456", "ts": "2026-01-02 03:04:05.000001",
+			"f": "1.5", "d": "-2.25e-300", "e": "c d", "u": "18446744073709551615", "t": "line1\nline2"},
+		{"id": "2"},
+		{"id": "3", "dec": "-0.000000000000000000000000000001", "fb": "0x0000000000000000", "vb": "0x00", "j": `"str"`,
+			"dt": "1000-01-01 00:00:00", "ts": "1970-01-01 00:00:01", "f": "0.1", "d": "0.1", "e": "a", "u": "0", "t": ""},
+		{"id": "4", "dec": "1.100000000000000000000000000000", "j": "null", "f": "3.4028235e+38", "d": "1.7976931348623157e+308"},
+	}, nil)
+	img := func(id int, vals map[string]any) map[string]any {
+		r := map[string]any{"id": float64(id), "dec": nil, "fb": nil, "vb": nil, "j": nil, "dt": nil, "ts": nil, "f": nil, "d": nil, "e": nil, "u": nil, "t": nil}
+		for k, v := range vals {
+			r[k] = v
+		}
+		return r
+	}
+	row := func(id int, et event.EventType, vals map[string]any) *query.ResultRow {
+		r := &query.ResultRow{PKValues: pkStrForInt(id), EventType: et}
+		if et != event.EventDelete {
+			r.RowAfter = img(id, vals)
+		}
+		return r
+	}
+	cut := func(pos uint64) *query.BinlogPos { return &query.BinlogPos{File: "binlog.000009", Pos: pos} }
+	w1 := changeMap(
+		row(1, event.EventUpdate, map[string]any{"dec": "0.000000000000000000000000000001", "fb": []byte{0x41, 0x42}, "vb": []byte{0xaa, 0, 0},
+			"j": `{"x": null}`, "dt": "2026-02-03 04:05:06.000007", "ts": "2026-02-03 04:05:06", "f": float64(0.1), "d": float64(0.1),
+			"e": "b", "u": "18446744073709551614", "t": "ü|\\"}),
+		row(5, event.EventInsert, map[string]any{"dec": "-99999999999999999999999999999999999.999999999999999999999999999999",
+			"fb": []byte{0xff, 0, 0xff}, "vb": []byte{}, "j": "[]", "dt": "9999-12-31 23:59:59.999999", "f": float64(-0), "d": float64(1e-320), "e": "c d"}),
+		row(6, event.EventInsert, nil),
+	)
+	first, _, err := deltaWindow(t, root, base, t0, w1, t0.Add(time.Minute), cut(100), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2 := changeMap(
+		row(2, event.EventUpdate, map[string]any{"t": "", "j": `{"k": "v"}`, "vb": []byte{0, 0}}),
+		row(5, event.EventUpdate, map[string]any{"fb": []byte{0x01}, "f": float64(16777217), "d": float64(0.30000000000000004)}),
+		row(6, event.EventDelete, nil),
+		row(7, event.EventInsert, map[string]any{"e": "a", "u": float64(42), "dec": "7"}),
+	)
+	second, _, err := deltaWindow(t, root, first, t0.Add(time.Minute), w2, t0.Add(2*time.Minute), cut(200), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep a copy of B' whatever the verdict, so a mismatch can be named.
+	kept := filepath.Join(t.TempDir(), "bprime.parquet")
+	prev := stageAfterWrite
+	t.Cleanup(func() { stageAfterWrite = prev })
+	stageAfterWrite = func(path string) error {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(kept, b, 0o644)
+	}
+	dir, plan, err := planAndStage(t, second, pkColsIntID(), t0.Add(time.Hour), stages)
+	if err != nil {
+		t.Errorf("stage: %v", err)
+	}
+	// Column by column, the same comparison: which columns differ, if any.
+	db := stateDB(t)
+	left := baseWithChainSQL(second, plan.delta)
+	right := "SELECT * FROM read_parquet('" + kept + "')"
+	cols, _ := baseline.ParseSchemaText(create)
+	for _, c := range cols {
+		if c.Name == "id" {
+			continue
+		}
+		pick := func(rel string) string { return "SELECT id, " + quoteIdent(c.Name) + " FROM (" + rel + ")" }
+		v, err := CompareTableStates(context.Background(), db, pick(left), pick(right), []string{"id"})
+		if err != nil {
+			t.Fatalf("column %s: %v", c.Name, err)
+		}
+		if !v.Match {
+			t.Errorf("column %s (%s) does not round-trip: %s; left %v right %v", c.Name, c.DeclaredType, v.Reason, v.Left.Columns, v.Right.Columns)
+		}
+	}
+	if dir == "" {
+		return
+	}
+	if s := readStaged(t, dir); s.Rows != 6 {
+		t.Errorf("B' holds %d rows, want 6", s.Rows)
+	}
+}
