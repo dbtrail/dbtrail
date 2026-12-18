@@ -103,7 +103,7 @@ func TestBitColumns_copyMatchesMySQL_3690(t *testing.T) {
 
 	// A full table file.
 	at := fold(false)
-	compareBitCopy(t, ctx, sourceDB, root, sourceName, at, "full file")
+	compareBitCopy(t, ctx, sourceDB, root, sourceName, at, "full file", false)
 
 	// More changes, written as a table delta over that file.
 	time.Sleep(1100 * time.Millisecond)
@@ -116,7 +116,7 @@ func TestBitColumns_copyMatchesMySQL_3690(t *testing.T) {
 	testutil.MustExec(t, sourceDB, `UPDATE bt SET b1 = 0, b8 = 1, b9 = 0, b64 = 9223372036854775807 WHERE id = 4`)
 	indexBinlog(t, ctx, sourceDB, indexDB, res, sourceName, binlogFile2)
 	at = fold(true)
-	compareBitCopy(t, ctx, sourceDB, root, sourceName, at, "table delta")
+	compareBitCopy(t, ctx, sourceDB, root, sourceName, at, "table delta", true)
 }
 
 func writeBitBaseline(t *testing.T, sourceDB *sql.DB, root, dbName string, at time.Time, file string, pos uint32) {
@@ -238,7 +238,7 @@ func sortedIDs(m map[int][][]byte) []int { return slices.Sorted(maps.Keys(m)) }
 
 // compareBitCopy reads the newest copy of bt (through its table delta chain
 // when one is beside it) and compares every BIT value with MySQL's bytes.
-func compareBitCopy(t *testing.T, ctx context.Context, sourceDB *sql.DB, root, dbName string, at time.Time, label string) {
+func compareBitCopy(t *testing.T, ctx context.Context, sourceDB *sql.DB, root, dbName string, at time.Time, label string, wantChain bool) {
 	t.Helper()
 	base, _, _, err := reconstruct.FindBaseline(ctx, root, dbName, "bt", at)
 	if err != nil {
@@ -269,7 +269,7 @@ func compareBitCopy(t *testing.T, ctx context.Context, sourceDB *sql.DB, root, d
 		}
 		t.Logf("%s: row %d copy %x, MySQL %x", label, id, got[id], want[id])
 	}
-	if chain != nil {
-		t.Logf("%s: read through a table delta chain", label)
+	if (chain != nil) != wantChain {
+		t.Errorf("%s: read through a table delta chain: %v, want %v", label, chain != nil, wantChain)
 	}
 }
