@@ -10,9 +10,8 @@ it shows:
   that capture;
 - the command that reaches DBTrail's port for it, from a pod of the cluster.
 
-It reads, and changes nothing in DBTrail. It never changes a database's
-settings. With `dbtrail.logins.enabled`, one button writes to the database: it
-creates DBTrail's user there (see [DBTrail's user](#dbtrails-user)).
+It only reads. It changes nothing in DBTrail and nothing in the database, and
+its pod holds no Kubernetes credentials.
 
 **Status:** a prototype for OpenEverest **2.0.0-alpha.1**, whose plugin API can
 still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/3465).
@@ -111,60 +110,11 @@ server presents (signed by the CA of `<name>-ssl-internal`), and the tab says
 so. With `databaseTLS: encrypt` the checks use TLS without verifying the
 server.
 
-## DBTrail's user
+## DBTrail's login on a database
 
-With `dbtrail.logins.enabled` in this chart and `openeverest.logins.enabled` in
-DBTrail's chart, the tab has a **Create DBTrail's user** button.
-
-- It shows the exact SQL first, with `<generated>` where the passwords go, and
-  runs it only after a second click. That SQL creates the login DBTrail
-  captures with (`dbtrail`) and its grants, the same as DBTrail's chart
-  README asks for; on MySQL also `dbtrail_fwd`, the login DBTrail's port
-  forwards reads with. It changes no setting: no `wal_level`, binary log
-  setting, publication or `ALTER SYSTEM`.
-- It runs as the login OpenEverest publishes for the database, read with the
-  user's own token (`read-connection`). If that login may not create users,
-  the tab says which statement failed; the plugin tries no other account.
-- The passwords are made by the plugin and written to the Secret
-  `<release>-openeverest-logins` in DBTrail's namespace, one key per database
-  (`<namespace>.<instance>`), as an option file for
-  `dbtrail server add --defaults-file`. They never reach the browser or the
-  log. On PostgreSQL the server gets a SCRAM-SHA-256 verifier, not the
-  password.
-- DBTrail's chart makes that Secret empty; the plugin may only get and patch
-  it (a Role in DBTrail's namespace, `resourceNames` that one Secret). It
-  creates no Secret and reads no other.
-- If DBTrail's user already exists with every grant, nothing changes. If only
-  part of it exists, and the Secret holds the password of that part, the
-  plan takes it as one this button made and makes only what is missing. That
-  password is not checked against the database: if the login was made or
-  changed by hand, drop it first. A login that exists with no password in
-  the Secret was made elsewhere: the tab names it and gives it no grants. A
-  `dbtrail` or `dbtrail_fwd` MySQL account for another host is left alone
-  too.
-- A second button, with its own confirmation, sets new passwords. The plan
-  warns first that DBTrail needs them too (`dbtrail server edit`); rotating
-  logins the Secret holds no password for needs one more confirmation.
-- A second click on the same database while one runs is refused, and the
-  Secret is written only if nobody changed it since the plan read it. The
-  chart runs one replica of the backend for that reason.
-- If a statement fails, the Secret keeps only the passwords the database
-  has. If the outcome is unknown (the connection dropped, or a PostgreSQL
-  `COMMIT` failed), the new passwords stay in the Secret and the tab says so.
-- The tab then shows the command that reads the Secret into
-  `dbtrail server add` in DBTrail's pod. On PostgreSQL, check the host in the
-  Secret first: capture needs the primary, and the host OpenEverest publishes
-  may be a pooler (on Percona PostgreSQL, change `<name>-pgbouncer` to
-  `<name>-primary`). `GRANT SELECT ON ALL TABLES` covers the tables that exist
-  when it runs.
-- MySQL accounts are created for the host `dbtrail.logins.mysqlUserHost`
-  (`%` by default). Behind HAProxy or a router, MySQL sees the proxy's
-  address, so a narrower host protects little; the 32 random characters of
-  the password are what keeps others out.
-- The Secret belongs to DBTrail's Helm release. `helm upgrade --force`
-  replaces it and drops the passwords in it; reinstalling DBTrail under
-  another release name makes a new, empty one. Rotate the passwords after
-  either to write them again.
+The plugin creates no login. Create DBTrail's login on the database by hand,
+as DBTrail's Kubernetes docs show: [MySQL](../../docs/kubernetes.md#a-user-in-your-mysql),
+[PostgreSQL](../../deploy/helm/dbtrail-postgres/README.md#your-postgresql).
 
 ## Matching a database to a DBTrail server
 
@@ -224,7 +174,7 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
   publish it. The plugin does not read the operator's own Secrets for it: it
   reads only what the user's OpenEverest permissions allow. It is used only to
   match DBTrail servers, and only for `provider-percona-postgresql`; the
-  settings check and the logins button use the published host, which works
+  settings check uses the published host, which works
   through pgBouncer. This stays until OpenEverest publishes the primary
   endpoint (openeverest/openeverest#3493).
 

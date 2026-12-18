@@ -421,16 +421,5 @@ hasnot "$notes" "deployment/"
 bash check-version.sh || fail "Chart.yaml is not the newest release of docs/CHANGELOG.md"
 bash check-version_test.sh >/dev/null || fail "check-version_test.sh failed: run it to see which case"
 
-# The OpenEverest plugin's logins Secret: off by default; on, one empty Secret
-# kept by uninstall, which the plugin fills (integrations/openeverest).
-hasnot "$all" "openeverest-logins"
-oe=$(helm template t "$chart" --set openeverest.logins.enabled=true)
-count "$oe" "name: t-openeverest-logins" 1
-count "$oe" "kind: Secret" $(( $(grep -cF "kind: Secret" <<<"$all") + 1 ))
-oedoc=$(awk '/^# Source: .*openeverest-logins.yaml/{p=1} p&&/^---/{p=0} p' <<<"$oe")
-has "$oedoc" "helm.sh/resource-policy: keep"
-if grep -q "^data:" <<<"$oedoc"; then fail "the logins Secret renders data: an upgrade would wipe what the plugin wrote"; fi
-if helm template t "$chart" --set openeverest.logins.enabled=yes >/dev/null 2>&1; then fail "openeverest.logins.enabled accepted a string"; fi
-
 [ "$bad" = 0 ] && echo "chart OK"
 exit "$bad"

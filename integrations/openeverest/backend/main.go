@@ -2,9 +2,9 @@
 // OpenEverest: it serves the plugin's UI bundle and, for one database
 // OpenEverest runs, whether DBTrail can capture it and whether it does.
 //
-// It reads DBTrail with its read-only monitoring token and changes nothing
-// in DBTrail. It changes no database setting; the optional "Create
-// DBTrail's user" button (logins.go) creates DBTrail's login on a database.
+// It only reads: the database's settings, and DBTrail with its read-only
+// monitoring token. It changes nothing in the database and nothing in
+// DBTrail, and holds no Kubernetes credentials.
 package main
 
 import (
@@ -66,8 +66,6 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /main.js", handleBundle)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("GET /api/status", s.handleStatus)
-	mux.HandleFunc("GET /api/logins", s.handleLoginPlan)
-	mux.HandleFunc("POST /api/logins", s.handleLoginCreate)
 	return mux
 }
 
@@ -153,43 +151,7 @@ func config() (*server, error) {
 		s.dbtrail = newDBTrailClient(base, token)
 		s.dbtrail.namespace, s.dbtrail.release = s.namespace, s.release
 	}
-	if err := configLogins(s, newK8sSecretsStore); err != nil {
-		return nil, err
-	}
 	return s, nil
-}
-
-// newK8sSecretsStore is the Secret store of a running pod (a var for tests).
-var newK8sSecretsStore = func(namespace, name string) (secretStore, error) { return newK8sSecrets(namespace, name) }
-
-// configLogins sets up the "Create DBTrail's user" button when the chart
-// turns it on (DBTRAIL_LOGINS=true).
-func configLogins(s *server, store func(namespace, name string) (secretStore, error)) error {
-	s.openLoginDB = openLoginDB
-	s.mysqlUserHost = strings.TrimSpace(os.Getenv("DBTRAIL_MYSQL_USER_HOST"))
-	if s.mysqlUserHost == "" {
-		s.mysqlUserHost = "%"
-	}
-	if !mysqlHostPattern.MatchString(s.mysqlUserHost) {
-		return fmt.Errorf("DBTRAIL_MYSQL_USER_HOST %q is not a plain host pattern", s.mysqlUserHost)
-	}
-	if os.Getenv("DBTRAIL_LOGINS") != "true" {
-		return nil
-	}
-	if s.dbtrail == nil || s.namespace == "" || s.release == "" {
-		return errors.New("DBTRAIL_LOGINS needs DBTRAIL_URL and DBTrail's namespace and release (dbtrail.namespace, dbtrail.release)")
-	}
-	if !dnsLabel.MatchString(s.release) {
-		return fmt.Errorf("DBTrail's release %q is not a Kubernetes name", s.release)
-	}
-	// The name the chart's Role grants, and DBTrail's chart makes.
-	s.loginsSecret = s.release + "-openeverest-logins"
-	st, err := store(s.namespace, s.loginsSecret)
-	if err != nil {
-		return err
-	}
-	s.logins = st
-	return nil
 }
 
 func main() {
@@ -213,8 +175,7 @@ func main() {
 		dbtrailURL = s.dbtrail.base
 	}
 	log.Printf("plugin-dbtrail listening on %s (everest API: %s, DBTrail: %s)", addr, s.everest.baseURL, dbtrailURL)
-	// On SIGTERM, let a click that is running finish: it may be between
-	// writing the Secret and running its statements.
+	// On SIGTERM, let the reads that are running finish.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	errc := make(chan error, 1)
@@ -232,6 +193,6 @@ func main() {
 	}
 }
 
-// shutdownGrace outlasts a click; the chart's terminationGracePeriodSeconds
-// (60) outlasts it.
-const shutdownGrace = createDeadline + 5*time.Second
+// shutdownGrace outlasts one answer; Kubernetes' default
+// terminationGracePeriodSeconds (30) outlasts it.
+const shutdownGrace = statusDeadline + 5*time.Second

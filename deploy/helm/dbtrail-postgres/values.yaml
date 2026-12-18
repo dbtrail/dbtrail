@@ -138,10 +138,3 @@ server:
 # and the budget changes nothing.
 podDisruptionBudget:
   enabled: false
-
-# Off by default. On: an empty Secret, <release>-openeverest-logins, where the
-# DBTrail plugin for OpenEverest keeps the database logins it creates
-# (integrations/openeverest). The plugin can only read and change that Secret.
-openeverest:
-  logins:
-    enabled: false

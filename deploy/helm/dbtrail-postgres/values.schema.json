@@ -13,17 +13,6 @@
       }
     },
     "existingSecret": {"type": "string"},
-    "openeverest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "logins": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {"enabled": {"type": "boolean"}}
-        }
-      }
-    },
     "console": {
       "type": "object",
       "additionalProperties": false,

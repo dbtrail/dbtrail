@@ -26,7 +26,6 @@ import {
   StatusResponse,
   unsupportedText,
 } from './api';
-import { LoginButton } from './logins';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
 
@@ -263,17 +262,6 @@ export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }:
     <Stack spacing={2} sx={{ p: 2 }}>
       <CaptureCard status={status} />
       <DBTrailCard status={status} />
-      {status.family !== '' && status.dbtrail.configured && !status.dbtrail.other_family && !status.dbtrail.other_cluster ? (
-        <Box>
-          <LoginButton
-            pluginFetch={pluginFetch}
-            k8sCluster={k8sCluster}
-            namespace={namespace}
-            instanceName={instanceName}
-            family={status.family}
-          />
-        </Box>
-      ) : null}
     </Stack>
   );
 };

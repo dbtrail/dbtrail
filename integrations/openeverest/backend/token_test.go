@@ -257,7 +257,7 @@ func TestProbeFailureDetailCertificate(t *testing.T) {
 	if !strings.Contains(detail, "x509") || !strings.Contains(detail, "[password]") || strings.Contains(detail, "hunter2-long-pw") {
 		t.Errorf("detail: %q", detail)
 	}
-	// On one line (the logins button), the sentence comes first.
+	// On one line (the log), the sentence comes first.
 	if one := probeFailure(cert, true, "hunter2-long-pw"); !strings.HasPrefix(one, reason+" (") || strings.Contains(one, "hunter2") {
 		t.Errorf("one line: %q", one)
 	}

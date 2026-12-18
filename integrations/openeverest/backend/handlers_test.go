@@ -19,6 +19,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// probeFailure is probeFailureDetail on one line, as the log has it.
+func probeFailure(err error, verifying bool, password string) string {
+	return probeFailureJoin(probeFailureDetail(err, verifying, password))
+}
+
 // fakeEverest answers the two Everest API calls for instance db in ns, in
 // cluster ("main" when empty).
 type fakeEverest struct {

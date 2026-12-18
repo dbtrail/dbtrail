@@ -46,17 +46,6 @@ dbtrail:
   # DBTrail's Helm release name (its Service and pod names start with it).
   # Empty: the first part of url's host.
   release: ""
-  # The "Create DBTrail's user" button. Off by default. On, the plugin gets
-  # and patches one Secret, <release>-openeverest-logins in DBTrail's
-  # namespace, which DBTrail's chart makes empty with
-  # openeverest.logins.enabled; it can create no Secret and read no other.
-  # Needs dbtrail.namespace and dbtrail.release set.
-  logins:
-    enabled: false
-    # The host of the MySQL accounts it creates. Behind HAProxy or a router
-    # MySQL sees the proxy's address, so a narrower host protects little:
-    # the 32 random characters of the password are what keeps others out.
-    mysqlUserHost: "%"
   # The publication DBTrail reads on PostgreSQL.
   publication: bintrail_pub
   # A Secret in this release's namespace with DBTrail's read-only monitoring

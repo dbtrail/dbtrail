@@ -2,15 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   ambiguousText,
   clusterOf,
-  getLoginPlan,
   getStatus,
   notRecordedText,
   otherFamilyText,
-  runLoginPlan,
-  splitSchemas,
   stateWords,
   unsupportedText,
-  type LoginPlan,
 } from './api';
 
 describe('stateWords', () => {
@@ -98,29 +94,5 @@ describe('ambiguousText', () => {
     expect(one).not.toContain('More than one');
     expect(one).toContain('shop');
     expect(one).toContain('dbtrail.namespace');
-  });
-});
-
-describe('logins', () => {
-  it('splits the schemas field', () => {
-    expect(splitSchemas(' shop, billing  audit,,')).toEqual(['shop', 'billing', 'audit']);
-    expect(splitSchemas('   ')).toEqual([]);
-  });
-
-  it('asks for the plan and sends back only the digest it confirmed', async () => {
-    const calls: { path: string; init?: RequestInit }[] = [];
-    const plan: LoginPlan = { key: 'ns.db', secret: 'dbtrail/x', action: 'rotate', exists: true, in_secret: false, rotate: true, sql: 's', digest: 'abc', command: 'c' };
-    const fetchOK = async (path: string, init?: RequestInit) => {
-      calls.push({ path, init });
-      return new Response(JSON.stringify(plan), { status: 200 });
-    };
-    await getLoginPlan(fetchOK, 'main', 'ns', 'db', ['a', 'b'], true, true);
-    expect(calls[0].path).toBe('/api/logins?k8sCluster=main&namespace=ns&instance=db&schemas=a%2Cb&rotate=1&rotate_unkept=1');
-    await runLoginPlan(fetchOK, 'main', 'ns', 'db', ['a'], plan, true);
-    expect(calls[1].init?.method).toBe('POST');
-    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ schemas: ['a'], rotate: true, rotate_unkept: true, confirm: 'abc' });
-
-    const fetch412 = async () => new Response(JSON.stringify({ error: 'turn on openeverest.logins.enabled' }), { status: 412 });
-    await expect(getLoginPlan(fetch412, 'main', 'ns', 'db', ['a'], false)).rejects.toThrow('openeverest.logins.enabled');
   });
 });

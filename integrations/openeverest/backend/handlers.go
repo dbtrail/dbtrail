@@ -59,12 +59,9 @@ type server struct {
 	probeMySQL    func(ctx context.Context, conn *connection, encrypt bool) (map[string]string, error)
 	probePostgres func(ctx context.Context, conn *connection, publication string, encrypt bool) (pgProbe, error)
 
-	// The "Create DBTrail's user" button; logins is nil when it is off.
-	logins        secretStore
-	loginsSecret  string
-	release       string
-	mysqlUserHost string
-	openLoginDB   func(ctx context.Context, family string, conn *connection, encrypt bool, mysqlHost string) (loginDB, error)
+	// release is DBTrail's Helm release, for the command that reads its
+	// monitoring token.
+	release string
 }
 
 type captureView struct {
@@ -222,8 +219,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // until OpenEverest publishes the primary endpoint
 // (openeverest/openeverest#3493), and it stays this narrow on purpose: one
 // provider, one derived name, used only to match DBTrail servers. The
-// settings check and the logins button keep the published host, which works
-// through pgBouncer.
+// settings check keeps the published host, which works through pgBouncer.
 func pgPrimaryHost(provider string, in *instance, ref instanceRef) string {
 	if provider != "provider-percona-postgresql" || !in.pgBouncerOn() {
 		return ""
@@ -296,12 +292,6 @@ func safeDetail(err error) string {
 		return "could not reach the database"
 	}
 	return ""
-}
-
-// probeFailure is why the settings could not be read, in one line (the
-// logins button's errors): probeFailureDetail's sentence, then its detail.
-func probeFailure(err error, verifying bool, password string) string {
-	return probeFailureJoin(probeFailureDetail(err, verifying, password))
 }
 
 // probeFailureJoin puts a sentence and its detail on one line.
