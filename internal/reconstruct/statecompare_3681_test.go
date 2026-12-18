@@ -220,7 +220,7 @@ func TestCompareTableStatesOverARealChain_3681(t *testing.T) {
 	src := writeZooBaseline(t, rows, nulls)
 	root := t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	cut := func(pos uint32) *query.BinlogPos { return &query.BinlogPos{File: "binlog.000007", Pos: pos} }
+	cut := func(pos uint64) *query.BinlogPos { return &query.BinlogPos{File: "binlog.000007", Pos: pos} }
 	first, _, err := deltaWindow(t, root, src, t0, changeMap(ins(9, "nine"), upd(1, "one-v2")), t0.Add(time.Minute), cut(100), nil)
 	if err != nil {
 		t.Fatal(err)
