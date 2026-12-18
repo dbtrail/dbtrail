@@ -227,7 +227,7 @@ func (s *baselineSupervisor) TriggerRefresh(req refreshRequest, interval time.Du
 		// And a table whose chain grew near the line where the next refresh
 		// would write it in full is written outside the refresh (#3681), in
 		// no slot either; the refresh after takes it.
-		s.maybeRewrite(req, interval)
+		s.maybeRewrite(req)
 	}()
 	return since, nil
 }
@@ -372,18 +372,23 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 		req.ChainStartFloor = s.chainStartFloor(req, at, interval)
 	}
 	if s.tableDeltas {
+		req.MaxChainUpserts, req.MaxResolvedChainUpserts, req.ChainResolved = s.chainLines(req)
+		req.StagedRoot, req.RewriteMaxLag = s.rewriteStaging(req, interval)
+	}
+	if s.tableDeltas {
 		// For the rewrite job that runs after this cycle (#3681): the same
-		// line, so it does not stage a chain this rule ends.
+		// chain start line, so it does not stage a chain this rule ends, and
+		// the same lag bound the fold adopts by.
 		s.mu.Lock()
 		if s.rewriteFloor == nil {
 			s.rewriteFloor = map[string]time.Time{}
 		}
 		s.rewriteFloor[req.ServerID] = req.ChainStartFloor
+		if s.rewriteLag == nil {
+			s.rewriteLag = map[string]time.Duration{}
+		}
+		s.rewriteLag[req.ServerID] = req.RewriteMaxLag
 		s.mu.Unlock()
-	}
-	if s.tableDeltas {
-		req.MaxChainUpserts, req.MaxResolvedChainUpserts, req.ChainResolved = s.chainLines(req)
-		req.StagedRoot, req.RewriteMaxLag = s.rewriteStaging(req, interval)
 	}
 
 	// Read and REMOVED in one step, before anything below can fail. Every exit

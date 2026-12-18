@@ -102,8 +102,24 @@ func (s *baselineSupervisor) rewriteStaging(req refreshRequest, interval time.Du
 		return "", 0
 	}
 	root := rewriteDirFor(req.BaselineDir)
+	if root == "" {
+		return "", 0
+	}
 	lag, ok := rewriteMaxLagFor(interval)
-	if root == "" || !ok {
+	if !ok || lag <= 0 {
+		// Said once per server: every cycle at this interval is the same.
+		s.mu.Lock()
+		said := s.rewriteNoBound[req.ServerID]
+		if s.rewriteNoBound == nil {
+			s.rewriteNoBound = map[string]bool{}
+		}
+		s.rewriteNoBound[req.ServerID] = true
+		s.mu.Unlock()
+		if !said {
+			slog.Info("rewrite job: off for this server; at this refresh interval no rewrite staged outside the refresh could be taken in time, so tables are rewritten in the refresh as before",
+				"server", req.ServerName, "id", req.ServerID, "interval", interval.String(),
+				"bound", fmt.Sprintf("an interval plus %s must stay under %s", rewriteJobAllowance, reconstruct.TableDeltaMaxAge))
+		}
 		return "", 0
 	}
 	return root, lag
@@ -164,15 +180,20 @@ func rewriteTableKey(folder, schema, table string) string {
 // folder, after a refresh. Quiet when there is nothing to do. The run is on
 // its own goroutine: it can take minutes, and the refresh's own goroutine
 // still has the cleanup after the publish to run.
-func (s *baselineSupervisor) maybeRewrite(req refreshRequest, interval time.Duration) {
+func (s *baselineSupervisor) maybeRewrite(req refreshRequest) {
 	// On the refresh's goroutine: a panic here would end the process, which
 	// is also the capture.
 	defer s.recoverRewrite(req)
 	if !s.rewriteJob || !req.TableDeltas || rewriteDirFor(req.BaselineDir) == "" || s.ctx.Err() != nil {
 		return
 	}
-	lag, ok := rewriteMaxLagFor(interval)
-	if !ok {
+	// The bound the cycle handed its fold (rewriteStaging), so the plan and
+	// the adoption judge a stage by one value. None recorded, or none at this
+	// interval: no stage could be taken, so none is made.
+	s.mu.Lock()
+	lag := s.rewriteLag[req.ServerID]
+	s.mu.Unlock()
+	if lag <= 0 {
 		return
 	}
 	// The stages are written into the folder, and a folder another server

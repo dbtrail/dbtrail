@@ -198,6 +198,13 @@ type baselineSupervisor struct {
 	// cycle folded with: the job plans with it, so a chain the refresh is
 	// about to end for its start is not staged. Guarded by mu.
 	rewriteFloor map[string]time.Time
+	// rewriteLag is, per server id, the RewriteMaxLag the last refresh cycle
+	// handed its fold, computed once from its interval (rewriteStaging): the
+	// job plans with this same value, so a stage it makes is judged by the
+	// bound the adoption uses. rewriteNoBound names the servers already told
+	// their interval leaves no bound. Both guarded by mu.
+	rewriteLag     map[string]time.Duration
+	rewriteNoBound map[string]bool
 	// postRefresh counts the goroutines that run what follows a refresh
 	// (the compaction's scan, the resolved pairs), which outlive the
 	// refresh's own status: a test waits on it before it restores a seam
