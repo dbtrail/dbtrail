@@ -37,11 +37,9 @@ func TestVetoSpatial_calls(t *testing.T) {
 		"SELECT ST_AsText\v(g) FROM t",
 		"SELECT ST_AsText/**/(g) FROM t",
 		"SELECT ST_AsText /* why */ (g) FROM t",
-		// Quoted and qualified.
-		"SELECT `ST_AsText`(g) FROM t",
-		"SELECT `ST_AsText` (g) FROM t",
+		// Qualified, the qualifier bare or quoted.
 		"SELECT db.ST_AsText(g) FROM t",
-		"SELECT `db`.`ST_X`(g) FROM t",
+		"SELECT `db`.ST_X(g) FROM t",
 		"SELECT db . ST_SRID(g) FROM t",
 		// Anywhere in the statement.
 		"SELECT id FROM t WHERE ST_Contains(a, b)",
@@ -64,7 +62,7 @@ func TestVetoSpatial_calls(t *testing.T) {
 			"SELECT "+name+"(a, b) FROM t",
 			"SELECT "+strings.ToLower(name)+"(a, b) FROM t",
 			"SELECT "+strings.ToUpper(name)+" (a, b) FROM t",
-			"SELECT `"+name+"`(a, b) FROM t")
+			"SELECT `db`."+name+"(a, b) FROM t")
 	}
 	for _, stmt := range cases {
 		if got := Veto(stmt); got != vetoSpatial {
@@ -82,6 +80,39 @@ func TestVetoSpatial_calls(t *testing.T) {
 	}
 	if heavyRelaxes[vetoSpatial] {
 		t.Errorf("heavyRelaxes lets an expensive statement past %q", vetoSpatial)
+	}
+}
+
+// A backtick-quoted name before a parenthesis is MySQL's function
+// (`ST_AsText` (g) is ST_AsText(g) on MySQL 8.0.46 and 8.4.13). Such a
+// statement is held on MySQL by the veto on every quoted name before a
+// parenthesis (vetoNameCall), which is read before the list; the list's own
+// pattern holds it too, for the day that veto is narrowed.
+func TestVetoSpatial_quotedName(t *testing.T) {
+	for _, stmt := range []string{
+		"SELECT `ST_AsText`(g) FROM t",
+		"SELECT `ST_AsText` (g) FROM t",
+		"SELECT `db`.`ST_X`(g) FROM t",
+		"SELECT `Point`(1, 2) FROM t",
+		"SELECT `mbrwithin` (a, b) FROM t",
+	} {
+		for _, hard := range []bool{false, true} {
+			if got := vetoOpts(stmt, portOpts, hard); got != vetoNameCall {
+				t.Errorf("vetoOpts(%q, heavy=%v) = %q, want %q", stmt, hard, got, vetoNameCall)
+			}
+		}
+		if !spatialCall.MatchString(scan(stmt).blankedCopy) {
+			t.Errorf("%q: the spatial pattern does not match %q", stmt, scan(stmt).blankedCopy)
+		}
+	}
+	for _, stmt := range []string{
+		"SELECT `my point`(a) FROM t",
+		"SELECT `a st_x` (a) FROM t",
+		"SELECT `pointx`(a) FROM t",
+	} {
+		if spatialCall.MatchString(scan(stmt).blankedCopy) {
+			t.Errorf("%q: the spatial pattern matches %q", stmt, scan(stmt).blankedCopy)
+		}
 	}
 }
 
@@ -128,8 +159,6 @@ func TestVetoSpatial_notCalls(t *testing.T) {
 		"SELECT mbrcontains2(a, b) FROM t",
 		"SELECT pointx(a) FROM t",
 		"SELECT xst_astext(a) FROM t",
-		"SELECT `my point`(a) FROM t",
-		"SELECT `a st_x` (a) FROM t",
 		"SELECT a$point(a) FROM t",
 	} {
 		if got := Veto(stmt); got != "" {

@@ -21,7 +21,6 @@ func TestRouter_spatialCallStaysOnMySQL(t *testing.T) {
 		{"SELECT id, ST_SRID(g) FROM t WHERE k LIKE 'x%'", false},
 		{"WITH c AS (SELECT ST_AsWKB(g) AS w FROM t) SELECT w FROM c", false},
 		{"SELECT id FROM t WHERE MBRContains(g, Point(1, 2))", false},
-		{"SELECT `ST_AsText` (g) FROM t", false},
 		{"SELECT ST_AsText(g) FROM t WHERE id > ?", true},
 		{"SELECT id FROM (SELECT id, ST_SRID(g) AS s FROM t WHERE k = ?) d", true},
 	} {
