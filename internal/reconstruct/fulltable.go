@@ -271,6 +271,14 @@ type FullTableConfig struct {
 	// to adopt (#1723): "<CompactDir>/<schema>/<table>/<chain start>/", one
 	// complete range pair plus a _SUCCESS marker. Empty: nothing is adopted.
 	CompactDir string
+	// StagedRoot is where a rewrite staged outside the refresh waits for a
+	// refresh to take it (#3681, StageRewrite):
+	// "<StagedRoot>/<schema>/<table>/<chain start>-<seq>/". A table whose
+	// current chain has a stage there that passes every check
+	// (adoptStagedBase) is folded from that stage's file instead of from its
+	// base and chain, and starts a new chain over it. Empty: nothing is
+	// adopted and nothing under it is touched.
+	StagedRoot string
 	// ChainStartFloor ends a chain of deltas that started at or before it
 	// (#1904): the table is written in full again, and a new chain starts at
 	// At. A reader of a table with a chain fetches events from the chain's
@@ -574,6 +582,11 @@ type TableReport struct {
 	// DeltaCompactedRange is "<lo>-<hi>" when this run adopted a compaction
 	// job's range pair in place of the chain's first pairs (#1723).
 	DeltaCompactedRange string
+	// DeltaStagedAdopted is the stage directory this run took the table's
+	// base from (#3681, FullTableConfig.StagedRoot), when it did: the table
+	// was folded from a rewrite staged outside the refresh, not from its
+	// previous base and chain. Empty otherwise.
+	DeltaStagedAdopted string
 
 	// The refresh's arithmetic (#2505), filled by a refresh with table
 	// deltas that wrote a pair or rewrote the table, and ArithmeticChecked
@@ -1653,14 +1666,19 @@ func ReconstructTable(
 	// the delta's own anchor, because the delta already holds everything
 	// before it. With deltas off the delta is never read, so the fetch starts
 	// at the base's anchor and the run rewrites the table from the base alone.
-	var prevDelta *tableDelta
-	fetchSince, anchorMeta := snapshotTime, bmeta
-	if cfg.TableDeltas && cfg.OutputFormat == OutputFormatParquet && !strings.HasPrefix(baselinePath, "s3://") {
-		if prevDelta, err = readTableDelta(ctx, baselinePath, bmeta); err != nil {
-			return nil, err
-		}
-		fetchSince, anchorMeta = fetchFloor(snapshotTime, bmeta, prevDelta)
+	//
+	// A rewrite staged outside the refresh (#3681) can take the place of the
+	// base and its chain here (resumeTable, adoptStagedBase). The window-wide
+	// refusals below keep the window the table had before that: the base's
+	// time, anchor and DDL mark (refuseSince, refuseMeta), so a stage cannot
+	// narrow what is refused. Everything else reads the adopted file.
+	refuseSince, refuseMeta := snapshotTime, bmeta
+	res, err := resumeTable(ctx, cfg, schema, table, overridden, baselinePath, snapshotTime, bmeta)
+	if err != nil {
+		return nil, err
 	}
+	baselinePath, snapshotTime, bmeta = res.basePath, res.snapshotTime, res.bmeta
+	prevDelta, fetchSince, anchorMeta := res.prev, res.fetchSince, res.anchorMeta
 
 	// Whether this table's window is read by id instead of by binlog position
 	// (#3497, idwindow.go). A read that fails reads by position, as before.
@@ -1752,7 +1770,10 @@ func ReconstructTable(
 	// the BASE's, the start of everything this run replays whether or not it
 	// resumes from a delta, and the cut is the run's (nil outside Parquet
 	// mode). The mark comes from the same footer as the anchor it qualifies.
-	ddlWin := DDLWindow{Since: snapshotTime, Until: cfg.At, Anchor: AnchorOf(bmeta), Cut: cfg.cut, Mark: ParseDDLMark(bmeta.DDLMark)}
+	// With a staged rewrite adopted (#3681), still the window before it: the
+	// base's, not the staged file's (refuseMeta), so the refusals are exactly
+	// the ones the table had without the stage.
+	ddlWin := DDLWindow{Since: refuseSince, Until: cfg.At, Anchor: AnchorOf(refuseMeta), Cut: cfg.cut, Mark: ParseDDLMark(refuseMeta.DDLMark)}
 	// createSQL is the CREATE TABLE this run publishes: the backup's, or the
 	// backup's with the columns added inside the window (#3520), which added
 	// then fills in.
@@ -1949,7 +1970,9 @@ func ReconstructTable(
 	// proceeds over a known permanent loss, and a Parquet snapshot published
 	// that way must carry the fact in its own metadata (#1170). A log line
 	// cannot: the artifact outlives the terminal.
-	capGap, err := CheckCaptureGapStatus(ctx, db, schema, table, snapshotTime, cfg.At, cfg.AllowGaps)
+	// From the base's time even when a staged rewrite was adopted (#3681):
+	// the same window as the DDL checks above.
+	capGap, err := CheckCaptureGapStatus(ctx, db, schema, table, refuseSince, cfg.At, cfg.AllowGaps)
 	if err != nil {
 		return nil, err
 	}
@@ -2169,9 +2192,10 @@ func ReconstructTable(
 			basePath: baselinePath, chainStart: snapshotTime, baseMeta: bmeta, anchorMeta: anchorMeta,
 			prev: prevDelta, fold: fold, capGap: capGap, pkCols: pkCols,
 			currentGenerated: generatedByName(tm.Columns), streamCaptured: captured,
-			repeats: idw.repeats,
-			ddlMark: stampMark,
-			added:   added,
+			repeats:       idw.repeats,
+			ddlMark:       stampMark,
+			added:         added,
+			stagedAdopted: res.staged,
 		}, rep)
 		if err != nil {
 			return nil, err

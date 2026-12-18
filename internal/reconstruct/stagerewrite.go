@@ -251,8 +251,9 @@ var (
 // StageDir is the directory a finished stage of plan goes to under root.
 //
 // The contract with the refresh that takes a stage (step 3): it adopts only
-// a directory named by StageDir for the table's current chain (never one it
-// finds by listing), only with baseline.SuccessMarker present and the sidecar
+// a directory named by StageDir for the table's current chain (it lists the
+// table's staging directory to clean it, and takes only a name that is
+// exactly stageDirName of that chain and a pair it holds), only with baseline.SuccessMarker present and the sidecar
 // readable, and it checks the size and CRC-32C of B' against the sidecar before
 // it links B' into a snapshot: the snapshot's manifest certifies whatever
 // bytes it is given, and B' shares no inode with an earlier snapshot. A stage
@@ -262,8 +263,7 @@ var (
 // finished stage this code can leave that is not durable: a rename whose
 // directory sync failed and whose removal failed too.
 func StageDir(root string, plan *RewritePlan) string {
-	name := SnapshotDirName(plan.ChainStart()) + fmt.Sprintf("-%06d", plan.Seq())
-	return filepath.Join(root, plan.Schema, plan.Table, name)
+	return filepath.Join(root, plan.Schema, plan.Table, stageDirName(plan.ChainStart(), plan.Seq()))
 }
 
 // StageRewrite folds the plan's base and pinned chain into B', compares the

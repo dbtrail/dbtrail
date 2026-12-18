@@ -1,0 +1,675 @@
+package reconstruct
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/keyidx"
+	"github.com/dbtrail/dbtrail/internal/query"
+	"github.com/dbtrail/dbtrail/internal/status"
+)
+
+// Tests of the refresh taking a staged rewrite (#3681, step 3). A small
+// model stands in for the index: every change is an event at a binlog
+// position, and a refresh folds the events after the anchor resumeTable
+// hands it, up to its cut, the way the fetch in ReconstructTable does. Each
+// published table is compared with one rewrite of the original base over
+// every event up to the same cut: a refresh that resumes from the wrong
+// place, or over the wrong file, publishes another table.
+
+const adoptBinlog = "binlog.000009"
+
+type adoptEvent struct {
+	pos uint64
+	row *query.ResultRow
+}
+
+type adoptRig struct {
+	t              *testing.T
+	root, stages   string
+	t0             time.Time
+	base0          string
+	events         []adoptEvent
+	compactDir     string
+	overridden     bool
+	floor          time.Time
+	beforePublish  func(snapDir string)
+	lastResume     tableResume
+	lastSnapDir    string
+	lastPublishErr error
+}
+
+func newAdoptRig(t *testing.T) *adoptRig {
+	t.Helper()
+	noCompaction(t)
+	r := &adoptRig{t: t, root: t.TempDir(), stages: t.TempDir(), t0: time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)}
+	r.base0 = writeStampedBaseline(t, r.root, r.t0)
+	return r
+}
+
+func (r *adoptRig) min(n int) time.Time { return r.t0.Add(time.Duration(n) * time.Minute) }
+
+func (r *adoptRig) add(pos uint64, row *query.ResultRow) {
+	r.events = append(r.events, adoptEvent{pos: pos, row: row})
+}
+
+// after says an event at pos is past anchor: the base's anchor is in an
+// earlier binlog file than every event.
+func adoptAfter(anchor baseline.DumpMetadata, pos uint64) bool {
+	switch {
+	case anchor.BinlogFile < adoptBinlog:
+		return true
+	case anchor.BinlogFile > adoptBinlog:
+		return false
+	}
+	return pos > uint64(anchor.BinlogPos)
+}
+
+// window is the fold of the events after anchor up to cut: the last event
+// per key, as the fold keeps it.
+func (r *adoptRig) window(anchor baseline.DumpMetadata, cut uint64) map[string]*query.ResultRow {
+	m := map[string]*query.ResultRow{}
+	for _, e := range r.events {
+		if adoptAfter(anchor, e.pos) && e.pos <= cut {
+			m[e.row.PKValues] = e.row
+		}
+	}
+	return m
+}
+
+// refresh does what ReconstructTable does around the publish of one table
+// with deltas on: find the newest snapshot, resume (resumeTable, the code
+// under test), fold the window from the anchor it returns, publish.
+func (r *adoptRig) refresh(at time.Time, cut uint64, staged bool) (string, *TableReport, error) {
+	t := r.t
+	t.Helper()
+	ctx := context.Background()
+	path, snapTime, _, err := FindBaseline(ctx, r.root, "mydb", "orders", at)
+	if err != nil {
+		t.Fatalf("FindBaseline(%s): %v", at, err)
+	}
+	bmeta, err := baseline.ReadParquetMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapDir := filepath.Join(r.root, SnapshotDirName(at))
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := FullTableConfig{At: at, OutputFormat: OutputFormatParquet, TableDeltas: true, snapshotDir: snapDir,
+		cut: &query.BinlogPos{File: adoptBinlog, Pos: cut}, CompactDir: r.compactDir, ChainStartFloor: r.floor}
+	if staged {
+		cfg.StagedRoot = r.stages
+	}
+	res, err := resumeTable(ctx, cfg, "mydb", "orders", r.overridden, path, snapTime, bmeta)
+	if err != nil {
+		return "", nil, err
+	}
+	r.lastResume, r.lastSnapDir = res, snapDir
+	if r.beforePublish != nil {
+		r.beforePublish(snapDir)
+	}
+	rep := newTableReport("mydb", "orders")
+	err = publishWithTableDelta(ctx, tableDeltaPublish{
+		cfg: cfg, schema: "mydb", table: "orders",
+		basePath: res.basePath, chainStart: res.snapshotTime, baseMeta: res.bmeta, anchorMeta: res.anchorMeta,
+		prev: res.prev, fold: foldOf(r.window(res.anchorMeta, cut)), pkCols: pkColsIntID(), streamCaptured: true,
+		stagedAdopted: res.staged,
+	}, rep)
+	r.lastPublishErr = err
+	if err != nil {
+		// The run's snapshot is not published.
+		if rerr := os.RemoveAll(snapDir); rerr != nil {
+			t.Fatal(rerr)
+		}
+		return "", rep, err
+	}
+	return filepath.Join(snapDir, "mydb", "orders.parquet"), rep, nil
+}
+
+func (r *adoptRig) mustRefresh(at time.Time, cut uint64, staged bool) (string, *TableReport) {
+	r.t.Helper()
+	nb, rep, err := r.refresh(at, cut, staged)
+	if err != nil {
+		r.t.Fatalf("refresh at %s: %v", at, err)
+	}
+	return nb, rep
+}
+
+// model is the table after every event up to cut, as one rewrite of the
+// original base writes it.
+func (r *adoptRig) model(cut uint64, at time.Time) []string {
+	r.t.Helper()
+	all := baseline.DumpMetadata{BinlogFile: "binlog.000001"}
+	_, file, _ := emitSnapshot(r.t, r.base0, r.window(all, cut), &query.BinlogPos{File: adoptBinlog, Pos: cut}, at)
+	return normRows(r.t, file, nil)
+}
+
+// checkModel requires the table published at base (with its chain) to be
+// the model at cut.
+func (r *adoptRig) checkModel(base string, cut uint64, at time.Time, when string) {
+	r.t.Helper()
+	got := normRows(r.t, materializedState(r.t, base), nil)
+	if want := r.model(cut, at); !slices.Equal(got, want) {
+		r.t.Fatalf("%s: the table is not the model at %d:\n%s", when, cut, diffRows(got, want))
+	}
+}
+
+// stage stages the chain of the snapshot written at snapAt.
+func (r *adoptRig) stage(snapAt time.Time) string {
+	r.t.Helper()
+	requireKeyIndexRoom(r.t, r.stages)
+	base := filepath.Join(r.root, SnapshotDirName(snapAt), "mydb", "orders.parquet")
+	dir, _, err := planAndStage(r.t, base, pkColsIntID(), snapAt, r.stages)
+	if err != nil {
+		r.t.Fatalf("stage: %v", err)
+	}
+	return dir
+}
+
+// adoptFixture: a base at t0, pairs 0, 1 and 2 at t0+1m, +2m and +3m (cuts
+// 100, 200, 300), a stage at pair 1, and events after pair 2 for the next
+// refresh, at t0+4m with cut 400.
+func adoptFixture(t *testing.T) (*adoptRig, string) {
+	t.Helper()
+	r := newAdoptRig(t)
+	r.add(50, ins(9, "nine"))
+	r.add(60, upd(1, "one-v2"))
+	r.mustRefresh(r.min(1), 100, false)
+	r.add(150, upd(9, "nine-v2"))
+	r.add(160, del(2))
+	r.add(170, ins(10, "ten"))
+	r.mustRefresh(r.min(2), 200, false)
+	stage := r.stage(r.min(2))
+	r.add(250, upd(10, "ten-v2"))
+	r.add(260, ins(11, "eleven"))
+	r.add(270, del(9))
+	r.mustRefresh(r.min(3), 300, false)
+	r.add(350, upd(1, "one-v3"))
+	r.add(360, ins(2, "two-again"))
+	return r, stage
+}
+
+func stagedFile(dir string) string { return filepath.Join(dir, "mydb", "orders.parquet") }
+
+func mustExist(t *testing.T, path string, want bool) {
+	t.Helper()
+	_, err := os.Stat(path)
+	if got := err == nil; got != want {
+		t.Fatalf("%s exists = %v, want %v (err %v)", path, got, want, err)
+	}
+}
+
+// logHas reports whether a captured log line at level holds every part.
+func logHas(buf *bytes.Buffer, level string, parts ...string) bool {
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if !strings.Contains(line, "level="+level) {
+			continue
+		}
+		ok := true
+		for _, p := range parts {
+			ok = ok && strings.Contains(line, p)
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// The refresh takes the stage: B' carried in (linked, with its key index),
+// pair 0 of a new chain over it holds the window from pair 1's cut, the table
+// is the model, and the stage stays until the next refresh.
+func TestAdoptStagedBase_happyPath_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	s := readStaged(t, stage)
+	buf := captureLogs(t)
+	nb, rep := r.mustRefresh(r.min(4), 400, true)
+
+	// The five together, as resumeTable hands them to the rest of the run.
+	res := r.lastResume
+	bPath := stagedFile(stage)
+	if res.staged != stage || res.basePath != bPath || res.prev != nil ||
+		!res.snapshotTime.Equal(r.min(2)) || !res.bmeta.SnapshotTimestamp.Equal(r.min(2)) ||
+		!res.fetchSince.Equal(r.min(2)) || res.anchorMeta.BinlogFile != adoptBinlog || res.anchorMeta.BinlogPos != 200 {
+		t.Fatalf("resume = base %s time %s prev %v since %s anchor %s:%d staged %q; want B' at pair 1's time and anchor",
+			res.basePath, res.snapshotTime, res.prev != nil, res.fetchSince, res.anchorMeta.BinlogFile, res.anchorMeta.BinlogPos, res.staged)
+	}
+	if rep.DeltaStagedAdopted != stage || !rep.TableDelta || !rep.DeltaPairWritten || rep.DeltaSeq != 0 || rep.DeltaCompacted != "" {
+		t.Fatalf("report = %+v, want pair 0 over the adopted stage", rep)
+	}
+	if !rep.ArithmeticChecked || len(rep.ArithmeticProblems) != 0 {
+		t.Fatalf("the refresh's arithmetic did not close over the adopted base: %v", rep.ArithmeticProblems)
+	}
+	r.checkModel(nb, 400, r.min(4), "after the adoption")
+
+	// B' is the new snapshot's base, linked, with its key index.
+	a, _ := os.Stat(bPath)
+	b, _ := os.Stat(nb)
+	if !os.SameFile(a, b) {
+		t.Fatalf("the published base is not the stage's file")
+	}
+	if s.KeyIndex == "written" {
+		if bound, err := keyidx.Bound(nb); err != nil || !bound {
+			t.Fatalf("the key index of B' did not travel with it: %v %v", bound, err)
+		}
+	}
+	// Pair 0's footer: stamped at this refresh (never at B''s time), a chain
+	// that starts at pair 1's time, over B''s anchor and size, and the CREATE
+	// TABLE read as of the original base, not as of the stage.
+	_, ups := baseline.TableDeltaPaths(nb, 0)
+	pm, err := baseline.ReadParquetMetadata(ups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pm.SnapshotTimestamp.Equal(r.min(4)) || !pm.DeltaChainStart.Equal(r.min(2)) ||
+		pm.DeltaBaseAnchor != adoptBinlog+":200" || pm.DeltaBaseSize != s.Size || pm.BinlogPos != 400 {
+		t.Fatalf("pair 0 footer: time %s chain %s base %s/%d pos %d", pm.SnapshotTimestamp, pm.DeltaChainStart, pm.DeltaBaseAnchor, pm.DeltaBaseSize, pm.BinlogPos)
+	}
+	if !pm.CreateTableAsOf.Equal(r.t0) {
+		t.Fatalf("pair 0 records the CREATE TABLE as of %s, want the original base's %s", pm.CreateTableAsOf, r.t0)
+	}
+	if _, since, _, err := FindBaseline(context.Background(), r.root, "mydb", "orders", r.min(4)); err != nil || !since.Equal(r.min(2)) {
+		t.Fatalf("FindBaseline after the adoption: %s %v; want the new chain's start %s", since, err, r.min(2))
+	}
+	mustExist(t, stage, true)
+	if strings.Contains(buf.String(), "had none") {
+		t.Fatalf("the adoption said the table had no chain:\n%s", buf)
+	}
+	if !logHas(buf, "INFO", "rewritten base adopted", stage) {
+		t.Fatalf("no adoption line:\n%s", buf)
+	}
+	if logHas(buf, "WARN") {
+		t.Fatalf("a warning on the adopting refresh:\n%s", buf)
+	}
+}
+
+// After the adoption, window after window: the table is the model at every
+// cut, the stage goes at the next refresh at Info (it was taken), and the
+// chain over B' grows.
+func TestAdoptStagedBase_windowsAfterAdoption_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	r.mustRefresh(r.min(4), 400, true)
+	buf := captureLogs(t)
+	steps := [][]*query.ResultRow{
+		{upd(11, "eleven-v2"), del(1)},
+		{},
+		{ins(1, "one-back"), ins(12, "twelve"), del(10)},
+		{upd(12, "twelve-v2"), upd(2, "two-v2"), del(3)},
+		{ins(3, "three-back")},
+	}
+	for i, evs := range steps {
+		cut := uint64(500 + 100*i)
+		for j, e := range evs {
+			r.add(cut-50+uint64(j), e)
+		}
+		at := r.min(5 + i)
+		nb, rep := r.mustRefresh(at, cut, true)
+		if rep.DeltaStagedAdopted != "" {
+			t.Fatalf("window %d adopted %s again", i, rep.DeltaStagedAdopted)
+		}
+		r.checkModel(nb, cut, at, fmt.Sprintf("window %d", i))
+		if i == 0 {
+			mustExist(t, stage, false)
+			if !logHas(buf, "INFO", "staged rewrite removed", "it was adopted") {
+				t.Fatalf("the stage taken was not removed at Info:\n%s", buf)
+			}
+			if logHas(buf, "WARN") {
+				t.Fatalf("a warning after the adoption:\n%s", buf)
+			}
+		}
+	}
+}
+
+// Every check that refuses a stage: the stage is removed with a Warn that
+// says why, and the table is published as without it (pair 3 of the same
+// chain), and is the model.
+func TestAdoptStagedBase_refusals_3681(t *testing.T) {
+	edit := func(f func(*StagedRewrite)) func(*testing.T, *adoptRig, string) {
+		return func(t *testing.T, _ *adoptRig, dir string) {
+			s := readStaged(t, dir)
+			f(&s)
+			writeSidecar(t, dir, s)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		damage func(*testing.T, *adoptRig, string)
+		reason string
+	}{
+		{"no _SUCCESS", func(t *testing.T, _ *adoptRig, dir string) {
+			if err := os.Remove(filepath.Join(dir, baseline.SuccessMarker)); err != nil {
+				t.Fatal(err)
+			}
+		}, "it is not finished"},
+		{"sidecar unreadable", func(t *testing.T, _ *adoptRig, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, StagedMarkerFile), []byte("{not json"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "its sidecar cannot be read"},
+		{"sidecar of another table", edit(func(s *StagedRewrite) { s.Table = "Orders" }), "its sidecar names table mydb.Orders"},
+		{"size", edit(func(s *StagedRewrite) { s.Size++ }), "and its sidecar says"},
+		{"crc", edit(func(s *StagedRewrite) { s.CRC32C = "00000000" }), "CRC-32C is"},
+		{"footer", edit(func(s *StagedRewrite) { s.EventMark = "another-mark" }), "event mark"},
+		{"chain start in the sidecar", edit(func(s *StagedRewrite) { s.ChainStart = s.ChainStart.Add(time.Second) }), "its sidecar names chain"},
+		{"base anchor", edit(func(s *StagedRewrite) { s.BaseAnchor = "binlog.000007:5" }), "folded from another base"},
+		{"base size", edit(func(s *StagedRewrite) { s.BaseSize++ }), "folded from another base"},
+		{"pair anchor", edit(func(s *StagedRewrite) { s.BinlogPos = 199 }), "the chain's pair 1 records"},
+		{"chain start in the name", func(t *testing.T, r *adoptRig, dir string) {
+			other := filepath.Join(filepath.Dir(dir), stageDirName(r.t0.Add(-time.Hour), 1))
+			if err := os.Rename(dir, other); err != nil {
+				t.Fatal(err)
+			}
+		}, "it is of another chain"},
+		{"pair past the chain", func(t *testing.T, r *adoptRig, dir string) {
+			other := filepath.Join(filepath.Dir(dir), stageDirName(r.t0, 5))
+			if err := os.Rename(dir, other); err != nil {
+				t.Fatal(err)
+			}
+		}, "it names pair 5, and the table's chain ends at pair 2"},
+		{"lag", func(t *testing.T, _ *adoptRig, _ string) {
+			prev := rewriteMaxLag
+			rewriteMaxLag = time.Minute
+			t.Cleanup(func() { rewriteMaxLag = prev })
+		}, "at most 1m0s before it is taken"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, stage := adoptFixture(t)
+			c.damage(t, r, stage)
+			buf := captureLogs(t)
+			nb, rep := r.mustRefresh(r.min(4), 400, true)
+			if rep.DeltaStagedAdopted != "" || r.lastResume.staged != "" {
+				t.Fatalf("adopted %s", rep.DeltaStagedAdopted)
+			}
+			if rep.DeltaSeq != 3 || !rep.DeltaPairWritten || rep.DeltaCompacted != "" {
+				t.Fatalf("report = %+v, want pair 3 of the same chain", rep)
+			}
+			r.checkModel(nb, 400, r.min(4), "after the refusal")
+			if es := dirEntries(t, filepath.Dir(stage)); len(es) != 0 {
+				t.Fatalf("the staging directory still holds %v", es)
+			}
+			if !logHas(buf, "WARN", "staged rewrite removed, not adopted", c.reason) {
+				t.Fatalf("no Warn naming %q:\n%s", c.reason, buf)
+			}
+		})
+	}
+}
+
+// Where a stage is not looked for at all, it is left alone and nothing is
+// said: no staging root, a table read again alone, a PostgreSQL footer.
+func TestAdoptStagedBase_notLookedFor_3681(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		run  func(*testing.T, *adoptRig) tableResume
+	}{
+		{"no staging root", func(t *testing.T, r *adoptRig) tableResume {
+			r.mustRefresh(r.min(4), 400, false)
+			return r.lastResume
+		}},
+		{"overridden", func(t *testing.T, r *adoptRig) tableResume {
+			r.overridden = true
+			r.mustRefresh(r.min(4), 400, true)
+			return r.lastResume
+		}},
+		{"postgres footer", func(t *testing.T, r *adoptRig) tableResume {
+			path, at, _, err := FindBaseline(context.Background(), r.root, "mydb", "orders", r.min(4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bmeta, err := baseline.ReadParquetMetadata(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bmeta.LSN = 42
+			cfg := FullTableConfig{At: r.min(4), OutputFormat: OutputFormatParquet, TableDeltas: true, StagedRoot: r.stages}
+			res, err := resumeTable(context.Background(), cfg, "mydb", "orders", false, path, at, bmeta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, stage := adoptFixture(t)
+			buf := captureLogs(t)
+			res := c.run(t, r)
+			if res.staged != "" || res.prev == nil || res.anchorMeta.BinlogPos != 300 {
+				t.Fatalf("resume = staged %q prev %v anchor %d; want the chain's newest pair", res.staged, res.prev != nil, res.anchorMeta.BinlogPos)
+			}
+			mustExist(t, stagedFile(stage), true)
+			if strings.Contains(buf.String(), "staged rewrite") {
+				t.Fatalf("a stage that was not looked for was spoken of:\n%s", buf)
+			}
+		})
+	}
+}
+
+// Pair N folded into a range pair by a minor compaction after it was staged:
+// still the chain's state at N, so still adopted.
+func TestAdoptStagedBase_rangePair_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	r.compactDir = t.TempDir()
+	base := filepath.Join(r.root, SnapshotDirName(r.min(3)), "mydb", "orders.parquet")
+	chain, err := baseline.ListTableDelta(context.Background(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := CompactionDir(r.compactDir, "mydb", "orders", r.t0)
+	if _, err := CompactTableDeltaMinor(context.Background(), base, chain, 0, 2, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, baseline.SuccessMarker), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The compaction is taken by a refresh that does not look for stages.
+	_, rep := r.mustRefresh(r.min(4), 400, false)
+	if rep.DeltaCompactedRange != "0-2" {
+		t.Fatalf("fixture: compaction not adopted: %+v", rep)
+	}
+	r.add(450, upd(11, "eleven-v2"))
+	nb, rep := r.mustRefresh(r.min(5), 500, true)
+	if rep.DeltaStagedAdopted != stage || rep.DeltaSeq != 0 {
+		t.Fatalf("report = %+v, want the stage at pair 1 (inside range 0-2) adopted", rep)
+	}
+	r.checkModel(nb, 500, r.min(5), "after the adoption over a range pair")
+}
+
+// A rewrite in the refresh between the stage and the next refresh starts a
+// new chain: the stage is of the old one and is removed.
+func TestAdoptStagedBase_inlineRewriteInBetween_3681(t *testing.T) {
+	r := newAdoptRig(t)
+	r.add(50, ins(9, "nine"))
+	r.mustRefresh(r.min(1), 100, false)
+	r.add(150, del(2))
+	r.mustRefresh(r.min(2), 200, false)
+	stage := r.stage(r.min(2))
+	r.add(250, upd(9, "nine-v2"))
+	// The chain started at t0, at the floor: this refresh writes the table in full.
+	r.floor = r.t0
+	_, rep := r.mustRefresh(r.min(3), 300, false)
+	if rep.DeltaCompacted == "" || rep.DeltaStagedAdopted != "" {
+		t.Fatalf("fixture: report = %+v, want a rewrite in the refresh without the stage", rep)
+	}
+	r.floor = time.Time{}
+	r.add(350, ins(12, "twelve"))
+	buf := captureLogs(t)
+	nb, rep := r.mustRefresh(r.min(4), 400, true)
+	if rep.DeltaStagedAdopted != "" {
+		t.Fatalf("a stage of an ended chain was adopted")
+	}
+	r.checkModel(nb, 400, r.min(4), "after the rewrite in between")
+	mustExist(t, stage, false)
+	if !logHas(buf, "WARN", "it is of another chain") {
+		t.Fatalf("no Warn for the stage of another chain:\n%s", buf)
+	}
+}
+
+// A rule that ends chains still runs after an adoption: here the floor is
+// past pair 1's time, where the chain an adoption starts would begin, so the
+// table is written in full in the refresh, from B' and the window after it.
+// The refresh after that removes the stage at Info: the base it reads was
+// folded from B'.
+func TestAdoptStagedBase_hardReasonAfterAdoption_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	r.floor = r.min(3) // after B''s time (pair 1, min 2): the new chain would start at or before it
+	nb, rep := r.mustRefresh(r.min(4), 400, true)
+	if rep.DeltaStagedAdopted != stage || rep.DeltaCompacted == "" || !strings.Contains(rep.DeltaCompacted, "too close to the oldest events") {
+		t.Fatalf("report = %+v, want the stage adopted and the table then written in full", rep)
+	}
+	r.checkModel(nb, 400, r.min(4), "after the rewrite from B'")
+	r.floor = time.Time{}
+	buf := captureLogs(t)
+	r.add(450, del(11))
+	nb, _ = r.mustRefresh(r.min(5), 500, true)
+	r.checkModel(nb, 500, r.min(5), "the refresh after")
+	mustExist(t, stage, false)
+	if !logHas(buf, "INFO", "it was adopted") || logHas(buf, "WARN") {
+		t.Fatalf("the stage a rewrite was folded from was not removed at Info:\n%s", buf)
+	}
+}
+
+// The adopting refresh fails after B' is carried into its snapshot: the stage
+// stays, and the next refresh takes it.
+func TestAdoptStagedBase_failedAdoptionKeepsTheStage_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	r.beforePublish = func(snapDir string) {
+		// A directory where pair 0's upserts file goes: the pair cannot be
+		// written, after the base is carried.
+		_, ups := baseline.TableDeltaPaths(filepath.Join(snapDir, "mydb", "orders.parquet"), 0)
+		if err := os.MkdirAll(ups, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := r.refresh(r.min(4), 400, true); err == nil {
+		t.Fatal("fixture: the adopting refresh did not fail")
+	}
+	if r.lastResume.staged != stage {
+		t.Fatalf("fixture: the failed refresh had not adopted the stage")
+	}
+	mustExist(t, stagedFile(stage), true)
+	r.beforePublish = nil
+	r.add(450, ins(13, "thirteen"))
+	nb, rep := r.mustRefresh(r.min(5), 500, true)
+	if rep.DeltaStagedAdopted != stage {
+		t.Fatalf("report = %+v, want the stage adopted by the refresh after the failure", rep)
+	}
+	r.checkModel(nb, 500, r.min(5), "after the retried adoption")
+}
+
+// Two stages of the chain: the later pair is taken, the earlier one removed
+// at Info. A stage at the chain's newest pair is taken too.
+func TestAdoptStagedBase_latestOfTwo_3681(t *testing.T) {
+	r, stage1 := adoptFixture(t)
+	stage2 := r.stage(r.min(3))
+	buf := captureLogs(t)
+	nb, rep := r.mustRefresh(r.min(4), 400, true)
+	if rep.DeltaStagedAdopted != stage2 || r.lastResume.anchorMeta.BinlogPos != 300 {
+		t.Fatalf("adopted %q from %d, want %s", rep.DeltaStagedAdopted, r.lastResume.anchorMeta.BinlogPos, stage2)
+	}
+	r.checkModel(nb, 400, r.min(4), "after taking the later stage")
+	mustExist(t, stage1, false)
+	mustExist(t, stage2, true)
+	if !logHas(buf, "INFO", "a stage of the same chain at pair 2 is taken instead") || logHas(buf, "WARN") {
+		t.Fatalf("the earlier stage was not removed at Info:\n%s", buf)
+	}
+}
+
+// Names in the table's staging directory that are not a stage's are never
+// touched: the working directory of a stage being built lives there.
+func TestAdoptStagedBase_leavesOtherNames_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	parent := filepath.Dir(stage)
+	others := []string{
+		"bintrail-compact-v2-host-123",
+		SnapshotDirName(r.t0) + "-1",
+		SnapshotDirName(r.t0) + "-0000001",
+		strings.ReplaceAll(SnapshotDirName(r.t0), "-", ":") + "-000001",
+	}
+	for _, o := range others {
+		if err := os.MkdirAll(filepath.Join(parent, o), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(parent, "stray-file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, rep := r.mustRefresh(r.min(4), 400, true)
+	if rep.DeltaStagedAdopted != stage {
+		t.Fatalf("report = %+v", rep)
+	}
+	for _, o := range append(others, "stray-file") {
+		mustExist(t, filepath.Join(parent, o), true)
+	}
+}
+
+// The name a refresh adopts is the name StageDir gives: UTC, the snapshot
+// directory's time format, six digits.
+func TestStageDirName_isStageDirs_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	base := filepath.Join(r.root, SnapshotDirName(r.min(3)), "mydb", "orders.parquet")
+	plan := mustPlan(t, base, r.t0)
+	if got, want := StageDir(r.stages, plan), filepath.Join(r.stages, "mydb", "orders", stageDirName(plan.ChainStart(), plan.Seq())); got != want {
+		t.Fatalf("StageDir = %s, stageDirName gives %s", got, want)
+	}
+	if filepath.Base(stage) != "2026-05-01T12-00-00Z-000001" {
+		t.Fatalf("stage name = %s", filepath.Base(stage))
+	}
+	bogota := time.FixedZone("UTC-5", -5*3600)
+	at := time.Date(2026, 5, 1, 7, 0, 0, 0, bogota)
+	for _, c := range []struct {
+		seq  int
+		want string
+	}{{0, "2026-05-01T12-00-00Z-000000"}, {7, "2026-05-01T12-00-00Z-000007"}, {999999, "2026-05-01T12-00-00Z-999999"}} {
+		if got := stageDirName(at, c.seq); got != c.want {
+			t.Errorf("stageDirName(%s, %d) = %s, want %s", at, c.seq, got, c.want)
+		}
+		start, seq, ok := parseStageDirName(c.want)
+		if !ok || !start.Equal(at) || seq != c.seq {
+			t.Errorf("parseStageDirName(%s) = %s %d %v", c.want, start, seq, ok)
+		}
+	}
+	for _, bad := range []string{"", "-000001", "2026-05-01T12-00-00Z", "2026-05-01T12-00-00Z-00001", "2026-05-01T12-00-00Z-0000001",
+		"2026-05-01T12-00-00Z-00000a", "2026-05-01T12:00:00Z-000001", "2026-05-01T07-00-00-05-00-000001", "bintrail-compact-v2-x-000001"} {
+		if _, _, ok := parseStageDirName(bad); ok {
+			t.Errorf("parseStageDirName(%q) took it as a stage", bad)
+		}
+	}
+}
+
+// The chain an adoption starts begins at pair N's time, at most rewriteMaxLag
+// before the refresh. For the lines the daemon draws (status.RefreshRule.Line)
+// over the retention the rotation panel calls comfortable with deltas on
+// (consoleapp.minRetainForTableDeltas: an interval, an hour and an interval,
+// plus an hour) and longer ones, that start is after the line: an adopted B'
+// is not written in full again at once for its start. At the bare minimum
+// retention the line sits about one interval before the refresh, so it ends
+// any chain older than that, an adopted one included: the table is then
+// written in full from B' (TestAdoptStagedBase_hardReasonAfterAdoption_3681),
+// correct and with nothing saved.
+func TestRewriteMaxLag_belowTheChainFloor_3681(t *testing.T) {
+	at := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	for _, interval := range []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute} {
+		comfortable := interval + status.CycleMargin(interval) + time.Hour
+		for _, retain := range []time.Duration{comfortable, 24 * time.Hour, 7 * 24 * time.Hour} {
+			rule := status.RefreshRule{Retain: retain, Interval: interval, DropsAfter: retain}
+			line, ok := rule.Line(at.Add(-retain), at)
+			if !ok {
+				t.Fatalf("interval %s retain %s: no line", interval, retain)
+			}
+			if why := chainHardReason(nil, nil, at, true, "", line, at.Add(-rewriteMaxLag)); why != "" {
+				t.Errorf("interval %s retain %s (line %s): an adopted base at the most lag is ended at once: %s", interval, retain, line, why)
+			}
+		}
+	}
+	if rewriteMaxLag >= tableDeltaMaxAge {
+		t.Errorf("rewriteMaxLag %s is not below the chain age rule %s", rewriteMaxLag, tableDeltaMaxAge)
+	}
+}
