@@ -881,7 +881,18 @@ func TestAdoptStagedBase_chainStillAtTheFullRead_3681(t *testing.T) {
 		baseline.MetaKeySnapshotProducer: baseline.ProducerDump,
 	})
 	r.mustRefresh(r.min(1), 0, false)
-	stage := r.stage(r.min(1))
+	// PlanRewrite refuses this chain (step 4a, the same predicate), so the
+	// stage is made from an unchecked plan: a stage left by a build before
+	// that refusal, which the adoption must still turn down.
+	base1 := filepath.Join(r.root, SnapshotDirName(r.min(1)), "mydb", "orders.parquet")
+	if _, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base1, PKCols: pkColsIntID(), At: r.min(1)}); !errors.Is(err, ErrRewriteRefused) || !strings.Contains(err.Error(), "full read's own place") {
+		t.Fatalf("PlanRewrite over a chain at the full read: %v, want a refusal naming the full read", err)
+	}
+	requireKeyIndexRoom(t, r.stages)
+	stage, err := StageRewrite(context.Background(), planUnchecked(t, base1, pkColsIntID()), StageConfig{Root: r.stages})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
 	if s := readStaged(t, stage); s.BinlogFile != "binlog.000007" || s.BinlogPos != 4 || s.CutEventID != 0 {
 		t.Fatalf("fixture: pair 0 is not at the read's place: %+v", s)
 	}
