@@ -180,6 +180,20 @@ type baselineSupervisor struct {
 	// has looked at the resolved pairs before folding (TriggerRefresh).
 	// Guarded by mu.
 	resolvedSinceStart map[string]bool
+	// rewriteJob is --baseline-rewrite-job (#3681): a table whose chain
+	// passed RewriteTriggerFraction of the refresh's size lines is folded
+	// outside the refresh (maybeRewrite), and the refresh takes the result.
+	// Off by default.
+	rewriteJob bool
+	// rewriteRuns is the snapshot folders a rewrite run is working in, by
+	// absolute path: one run per folder, which rewrites one table at a time.
+	// rewriteLive is the table staging directories (<root>/<schema>/<table>)
+	// that run is staging into right now, which the sweep leaves alone.
+	// rewriteRetry is when a table whose stage failed may be tried again,
+	// keyed by rewriteTableKey. All guarded by mu; nil until first used.
+	rewriteRuns  map[string]bool
+	rewriteLive  map[string]bool
+	rewriteRetry map[string]time.Time
 	// postRefresh counts the goroutines that run what follows a refresh
 	// (the compaction's scan, the resolved pairs), which outlive the
 	// refresh's own status: a test waits on it before it restores a seam

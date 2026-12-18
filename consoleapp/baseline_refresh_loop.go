@@ -95,6 +95,13 @@ type refreshRequest struct {
 	// ChainResolved is FullTableConfig.ChainResolved for this cycle
 	// (baselineSupervisor.chainResolved).
 	ChainResolved func(string, *baseline.TableDeltaChain) bool
+	// StagedRoot and RewriteMaxLag are FullTableConfig's for this cycle
+	// (#3681): where a table rewritten outside the refresh waits to be taken,
+	// and how old its pair may be. Set by runRefresh only, with table deltas
+	// and --baseline-rewrite-job on (rewriteStaging): a restore, an SQL
+	// export and a read of some tables build no such request.
+	StagedRoot    string
+	RewriteMaxLag time.Duration
 	// SourceDSN, Schemas and SourcePostgres are the server's source and its
 	// snapshot scope, which the update asks for the tables created after
 	// the snapshot it starts from (#1993, checkNewTables). Empty SourceDSN:
@@ -217,6 +224,10 @@ func (s *baselineSupervisor) TriggerRefresh(req refreshRequest, interval time.Du
 		// And the chains of the snapshot just published are merged into the
 		// pairs the console's statements read (#2231), in no slot at all.
 		s.maybeResolve(req)
+		// And a table whose chain grew near the line where the next refresh
+		// would write it in full is written outside the refresh (#3681), in
+		// no slot either; the refresh after takes it.
+		s.maybeRewrite(req, interval)
 	}()
 	return since, nil
 }
@@ -278,6 +289,7 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 	// would keep it forever. Moved above the gate for exactly that reason.
 	sweepDiscardedSnapshots(req)
 	sweepCompactStaging(req)
+	s.sweepRewriteStaging(req, interval)
 
 	// A read of some tables (#2640) comes before the mark and the instant
 	// below, so the fold's target is after the read. It is journaled by this
@@ -360,13 +372,8 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 		req.ChainStartFloor = s.chainStartFloor(req, at, interval)
 	}
 	if s.tableDeltas {
-		if line := s.sqlChainLine.Load(); line != nil {
-			req.MaxChainUpserts = (*line)() / 2
-		}
-		if limit := s.sqlChainLimit.Load(); limit != nil {
-			req.MaxResolvedChainUpserts = (*limit)() / 2
-			req.ChainResolved = s.chainResolved(req)
-		}
+		req.MaxChainUpserts, req.MaxResolvedChainUpserts, req.ChainResolved = s.chainLines(req)
+		req.StagedRoot, req.RewriteMaxLag = s.rewriteStaging(req, interval)
 	}
 
 	// Read and REMOVED in one step, before anything below can fail. Every exit
@@ -2082,6 +2089,8 @@ func refreshFoldConfig(req refreshRequest, at time.Time, tableList []string) rec
 		MaxChainUpserts:         req.MaxChainUpserts,
 		MaxResolvedChainUpserts: req.MaxResolvedChainUpserts,
 		ChainResolved:           req.ChainResolved,
+		StagedRoot:              stagedRootFor(req),
+		RewriteMaxLag:           req.RewriteMaxLag,
 		CompactDir:              compactDirFor(req.BaselineDir),
 		Parallelism:             daemonFoldParallelism,
 		WarnEventThreshold:      daemonFoldWarnEventThreshold,
