@@ -103,7 +103,12 @@ func TestVetoSpatial_calls(t *testing.T) {
 		"SELECT mbrcontains2(a, b) FROM t",
 		"SELECT MBREqual(a, b) FROM t",
 	}
-	for _, name := range append(append([]string(nil), mysqlSpatialNonST...), mariadbSpatialNonST...) {
+	// Every name the code lists, and every name written out above: a name
+	// dropped from the code's list fails one way, a name the code adds that
+	// the pattern does not match fails the other.
+	names := append(append(SpatialFunctionNames(), MariaDBSpatialFunctionNames()...), mysqlSpatialNonST...)
+	names = append(names, mariadbSpatialNonST...)
+	for _, name := range names {
 		cases = append(cases,
 			"SELECT "+name+"(a, b) FROM t",
 			"SELECT "+strings.ToLower(name)+"(a, b) FROM t",
@@ -116,10 +121,39 @@ func TestVetoSpatial_calls(t *testing.T) {
 	if heavyRelaxes[vetoSpatial] {
 		t.Errorf("heavyRelaxes lets an expensive statement past %q", vetoSpatial)
 	}
-	for _, name := range mariadbSpatialNonST {
+	// The code's lists are the ones written out here (MBREqual, matched by
+	// the MBR prefix, is on no list of the code).
+	inCode := map[string]bool{}
+	for _, name := range append(SpatialFunctionNames(), MariaDBSpatialFunctionNames()...) {
+		inCode[name] = true
 		if strings.EqualFold(name, "length") || strings.EqualFold(name, "x") || strings.EqualFold(name, "y") {
-			t.Errorf("%s is on the MariaDB list: it is left out on purpose (spatialnames.go)", name)
+			t.Errorf("%s is on a list: it is left out on purpose (spatialnames.go)", name)
 		}
+	}
+	written := 0
+	for _, name := range append(append([]string(nil), mysqlSpatialNonST...), mariadbSpatialNonST...) {
+		if name == "MBREqual" {
+			continue
+		}
+		written++
+		if !inCode[name] {
+			t.Errorf("%s is written out in this test but on no list of the code", name)
+		}
+	}
+	if written != len(inCode) {
+		t.Errorf("the code lists %d names, this test writes out %d", len(inCode), written)
+	}
+}
+
+// The column list of a CTE or a derived table named after a spatial
+// function is held too: a cost accepted on purpose (spatialnames.go), the
+// source answering it as the copy would have. X and Y are the exception.
+func TestVetoSpatial_tableNamedLikeAFunction(t *testing.T) {
+	for _, stmt := range []string{
+		"WITH area(n) AS (SELECT 1) SELECT n FROM area",
+		"SELECT v FROM (SELECT k FROM t) AS envelope(v)",
+	} {
+		spatialHeld(t, stmt)
 	}
 }
 
@@ -145,6 +179,22 @@ func TestVetoSpatial_casts(t *testing.T) {
 		"SELECT CAST(CAST(g AS POINT) AS CHAR) FROM t",
 		"SELECT * FROM (SELECT CONVERT(g, MULTIPOINT) AS m FROM t) d",
 		"SELECT CAST(g AS POINT) FROM t WHERE k = ?",
+		// A comment anywhere in the cast: MySQL skips it.
+		"SELECT CAST(g AS/**/POINT) FROM t",
+		"SELECT CAST(g AS -- c\nPOINT) FROM t",
+		"SELECT CAST(g AS POINT /* c */) FROM t",
+		"SELECT CONVERT(g, /* c */ POLYGON) FROM t",
+		// Expressions and more than one call.
+		"SELECT CONVERT(IF(a, g, h), POINT) FROM t",
+		"SELECT CONVERT(COALESCE(g, h), POINT) FROM t",
+		"SELECT CAST(CAST(g AS CHAR) AS POINT) FROM t",
+		"SELECT CAST(a AS CHAR), CONVERT(g, POINT) FROM t",
+		// A backtick-quoted name holding a comma or a parenthesis is one
+		// word: it does not end the call or split its arguments.
+		"SELECT CONVERT(`a,b`, POINT) FROM t",
+		"SELECT CAST(`a)b` AS POINT) FROM t",
+		"SELECT CAST(`a(b` AS POINT) FROM t",
+		"SELECT CONVERT(`t`.`x,y`, MULTIPOINT) FROM t",
 	}
 	for _, stmt := range cases {
 		if !spatialCast(scan(stmt).blankedCopy) {
@@ -164,6 +214,9 @@ func TestVetoSpatial_casts(t *testing.T) {
 		"SELECT CAST(a AS pointx) FROM t",
 		"SELECT mycast(a AS point) FROM t",
 		"SELECT CAST(a AS point",
+		// A quoted name that only looks like a cast's end.
+		"SELECT CAST(`x AS point` AS CHAR) FROM t",
+		"SELECT CONVERT(a, `point`) FROM t",
 	} {
 		if spatialCast(scan(stmt).blankedCopy) {
 			t.Errorf("spatialCast(%q) = true", stmt)
@@ -217,6 +270,8 @@ func TestVetoSpatial_quotedName(t *testing.T) {
 func TestVetoSpatial_namedFirst(t *testing.T) {
 	for _, stmt := range []string{
 		"SELECT GROUP_CONCAT(ST_AsText(g)) FROM t",
+		"SELECT GROUP_CONCAT(CAST(g AS POINT)) FROM t",
+		"SELECT CONVERT(g, POINT) FROM t WHERE name LIKE 'a%'",
 		"SELECT ST_AsText(g) FROM t WHERE name LIKE 'a%'",
 		"SELECT ST_AsText(g) FROM t UNION SELECT ST_AsText(g) FROM u",
 	} {

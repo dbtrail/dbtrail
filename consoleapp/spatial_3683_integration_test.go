@@ -154,6 +154,13 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		// by starts the reason the router's veto list names for the
 		// statement; "" for one the copy may answer.
 		by string
+		// anySide: no veto, and either side may answer (the copy fails on
+		// it and hands it to the source); the rows must be the source's.
+		anySide bool
+		// refusedOnMariaDB: on a MariaDB source the copy is tried and fails
+		// (copy_refused), which is what keeps it right: a copy that gains a
+		// function of that name shows here.
+		refusedOnMariaDB bool
 	}{
 		{stmt: "SELECT side, id, ST_AsText(g) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, ST_AsWKB(g) FROM places", by: bySpatial},
@@ -182,12 +189,16 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		{stmt: "SELECT side, id, CAST(g AS POINT) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, CAST(g AS GEOMETRYCOLLECTION) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, CONVERT(g, POINT) FROM places", by: bySpatial},
-		{stmt: "SELECT side, id, CONVERT(g, POLYGON) FROM places WHERE side <> ?", args: []any{"x"}, by: bySpatial},
+		{stmt: "SELECT side, id, CONVERT(g, POINT) FROM places WHERE side <> ?", args: []any{"x"}, by: bySpatial},
 		// MariaDB's names without a prefix (MySQL refuses them: 1305).
 		{stmt: "SELECT side, id, AsText(g) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, Contains(g, g), Within(g, g) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, GLength(g), SRID(g) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, MBREqual(g, g) FROM places", by: bySpatial},
+		// Left off the list on purpose (spatialnames.go): X and Y, which the
+		// copy's engine does not have, and LENGTH, the string function.
+		{stmt: "SELECT side, id, X(g), Y(g) FROM places", anySide: true, refusedOnMariaDB: true},
+		{stmt: "SELECT side, id, LENGTH(g) FROM places", anySide: true},
 		// No spatial function: the copy answers, with the source's bytes.
 		{stmt: "SELECT side, id, g FROM places"},
 	} {
@@ -200,6 +211,14 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		after := reasons()
 		t.Logf("%s\n  source:      %v %v\n  routed port: %v %v %v (veto +%d, copy_refused +%d)", c.stmt, want, wantErr, sides, got, err,
 			after["veto"]-before["veto"], after["copy_refused"]-before["copy_refused"])
+		if len(c.args) > 0 && wantErr != nil && !mariadb {
+			// Every prepared statement here runs on MySQL; MariaDB refuses
+			// some of them as it prepares them (a cast to a spatial type).
+			t.Errorf("%s (prepared) on the source: %v; the test needs MySQL to run it", c.stmt, wantErr)
+		}
+		if c.refusedOnMariaDB && mariadb && after["copy_refused"]-before["copy_refused"] != 1 {
+			t.Errorf("%s through the port: reasons %v, before %v; want the copy tried and refused once (the copy's engine has no such function)", c.stmt, after, before)
+		}
 		if c.by != "" && !(len(c.args) > 0 && wantErr != nil) {
 			// A prepared statement the source refuses to prepare never
 			// reaches the router: no veto is counted for it.
@@ -226,8 +245,30 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 			if hs["live"] || ha["copy_hint"]-hb["copy_hint"] != 1 {
 				t.Errorf("%s with the copy hint: sides %v, copy_hint +%d; want the copy's answer or its refusal", c.stmt, hs, ha["copy_hint"]-hb["copy_hint"])
 			}
-			if cs["live"] || (cerr == nil && !cs["copy"]) {
-				t.Errorf("%s as %s@copy: sides %v, err %v; want the copy's answer or its refusal", c.stmt, ent.ID, cs, cerr)
+			if cs["live"] {
+				t.Errorf("%s as %s@copy: answered by %v, want the copy", c.stmt, ent.ID, cs)
+			}
+			switch {
+			case c.by == "" && !c.anySide:
+				// The copy can answer it: both ask for the copy and get it,
+				// with the source's rows.
+				if cerr != nil || !cs["copy"] || strings.Join(cg, "\n") != strings.Join(want, "\n") {
+					t.Errorf("%s as %s@copy: %v %v %v, want the copy's answer, %v", c.stmt, ent.ID, cs, cg, cerr, want)
+				}
+				if herr != nil || !hs["copy"] || strings.Join(hg, "\n") != strings.Join(want, "\n") {
+					t.Errorf("%s with the copy hint: %v %v %v, want the copy's answer, %v", c.stmt, hs, hg, herr, want)
+				}
+			default:
+				// The copy may refuse it, in its own words: an error of the
+				// server's (a code), never a login or connection failure.
+				for _, e := range []error{herr, cerr} {
+					if e != nil && (mysqlCode(e) == 0 || mysqlCode(e) == 1045) {
+						t.Errorf("%s asking for the copy: %v, want the copy's own answer or error", c.stmt, e)
+					}
+				}
+				if cerr == nil && !cs["copy"] {
+					t.Errorf("%s as %s@copy: %v, want the copy's answer", c.stmt, ent.ID, cs)
+				}
 			}
 		}
 		if wantErr != nil {
@@ -242,6 +283,7 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 			continue
 		}
 		switch {
+		case c.anySide:
 		case c.by != "" && (sides["copy"] || !sides["live"]):
 			t.Errorf("%s through the port: answered by %v, want the source alone", c.stmt, sides)
 		case c.by == "" && (!sides["copy"] || sides["live"]):
@@ -291,8 +333,12 @@ func spatialNamesMatchMySQL(t *testing.T, srcDB *sql.DB) {
 	// MariaDB's names are no function of MySQL 8: 1305 whatever the count,
 	// or 1064 for the two its grammar reserves as words (CONTAINS, SRID).
 	for _, name := range readrouter.MariaDBSpatialFunctionNames() {
-		if _, err := srcDB.Exec("SELECT " + name + "(NULL)"); mysqlCode(err) != 1305 && mysqlCode(err) != 1064 {
-			t.Errorf("SELECT %s(NULL) on MySQL: %v, want 1305 or 1064 (a function it does not have)", name, err)
+		want := uint16(1305)
+		if name == "Contains" || name == "SRID" {
+			want = 1064
+		}
+		if _, err := srcDB.Exec("SELECT " + name + "(NULL)"); mysqlCode(err) != want {
+			t.Errorf("SELECT %s(NULL) on MySQL: %v, want %d (a function it does not have)", name, err, want)
 		}
 	}
 	// The list is the source's own: every function name in the spatial
@@ -332,6 +378,18 @@ func spatialNamesMatchMySQL(t *testing.T, srcDB *sql.DB) {
 // in that category.
 func spatialNamesMatchMariaDB(t *testing.T, srcDB *sql.DB) {
 	t.Helper()
+	// Each MariaDB name is a function there: called with one NULL it is not
+	// "does not exist" (1305), nor a syntax error (1064), nor a stored
+	// function (1630); a wrong argument count (1582) still names a function.
+	for _, name := range readrouter.MariaDBSpatialFunctionNames() {
+		_, err := srcDB.Exec("SELECT " + name + "(NULL)")
+		switch code := mysqlCode(err); {
+		case err != nil && code == 0:
+			t.Fatalf("SELECT %s(NULL): %v", name, err)
+		case code == 1305 || code == 1064 || code == 1630:
+			t.Errorf("SELECT %s(NULL) on MariaDB: %v, want a function it has", name, err)
+		}
+	}
 	topics := helpTopics(t, srcDB, "Geographic Features")
 	listed := map[string]bool{}
 	for _, name := range append(readrouter.SpatialFunctionNames(), readrouter.MariaDBSpatialFunctionNames()...) {

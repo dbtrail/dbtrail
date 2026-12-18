@@ -16,8 +16,11 @@ import (
 // a GEOMETRY, not a BLOB, and the bytes are not WKB), so the copy's refusal
 // handed it to the source and no client saw another answer. The veto does not
 // rely on that failure: an engine or an extension whose function of the same
-// name takes the bytes would answer otherwise without an error. It is not
-// relaxed for an expensive statement (heavyRelaxes).
+// name takes the bytes would answer otherwise without an error. The one
+// exception is MariaDB's X and Y, left off the list (mariadbSpatialNames):
+// for those two the copy's failure is the guard, and the integration tests
+// count it, so a copy that gains a function x or y is caught there. It is
+// not relaxed for an expensive statement (heavyRelaxes).
 const vetoSpatial = "spatial function or cast to a spatial type (ST_*, Point, MBR*, CAST AS POINT, ...): answered by the source, the copy holds geometry as plain bytes"
 
 // spatialNames are MySQL's spatial functions whose names do not start with
@@ -42,19 +45,27 @@ var spatialNames = []string{
 // prefix that MySQL 8 does not have (MySQL's own are in spatialNames): the
 // names of the "Geographic Features" help category of MariaDB 10.11.20 and
 // 11.4.14, both the same, without the topics that are not functions and
-// three names left out on purpose (below).
-// LENGTH is left out: it is the string function on both servers (MariaDB's
-// spatial length is GLENGTH), held to its own rules (LengthVeto). So are X
-// and Y: x(a, b) is also a table name with its column list (FROM (...) AS
-// x(a, b), WITH x(n) AS ...), which the copy answers as MySQL does, and the
-// copy's engine has no function x or y, so a MariaDB X(g) fails there and
-// goes to the source (measured on DuckDB 1.5.6).
+// without X and Y (below). TestIntegrationSpatialStaysOnSourceMariaDB
+// compares the list with that category on every MariaDB the CI runs (10.11,
+// 11.4, 11.8 and 12.3).
+//
+// X and Y are left out: x(a, b) is also a table name with its column list
+// (FROM (...) AS x(a, b), WITH x(n) AS ...), which the copy answers as the
+// source does, and the copy's engine has no function x or y, so a MariaDB
+// X(g) fails there and goes to the source (measured on DuckDB 1.5.6). The
+// same cost is accepted on purpose for every other name: a CTE or a derived
+// table named after one of them with its column list (WITH area(n) AS ...)
+// is held on the source, which answers it as the copy would have. LENGTH is
+// not on the list either: it is no spatial function, but the string function
+// on both servers (MariaDB's spatial length is GLENGTH), held to its own
+// rules (LengthVeto).
 //
 // They are vetoed whatever the source, since the router does not know which
 // it is. On MySQL that costs nothing: none is a function there (MySQL 8.0.46
-// and 8.4.13 answer 1305, measured by the MySQL test), so a statement calling
-// one either fails on MySQL whatever the router does, or calls a stored
-// function of that name, which the copy cannot run either.
+// and 8.4.13 answer 1305, or a syntax error, 1064, for CONTAINS and SRID,
+// which its grammar reserves; measured by the MySQL test), so a statement
+// calling one either fails on MySQL whatever the router does, or calls a
+// stored function of that name, which the copy cannot run either.
 var mariadbSpatialNames = []string{
 	"Area", "AsBinary", "AsText", "AsWKB", "AsWKT", "Boundary", "Buffer", "Centroid",
 	"Contains", "ConvexHull", "Crosses", "Dimension", "Disjoint", "EndPoint", "Envelope",
@@ -128,16 +139,82 @@ var (
 // MySQL's own error.
 func spatialCast(blanked string) bool {
 	for _, l := range callsOf(castOpen, blanked) {
-		body, ok := closingBody(blanked, l[1])
+		body, ok := quotedClosingBody(blanked, l[1])
 		if !ok {
 			continue
 		}
 		if castToSpatial.MatchString(body) {
 			return true
 		}
-		if args, ok := topLevelArgs(body); ok && len(args) == 2 && spatialTypeArg.MatchString(strings.TrimSpace(args[1])) {
+		if args, ok := quotedTopLevelArgs(body); ok && len(args) == 2 && spatialTypeArg.MatchString(strings.TrimSpace(args[1])) {
 			return true
 		}
 	}
 	return false
+}
+
+// quotedClosingBody is closingBody (the text from i to the parenthesis that
+// closes the one before i) reading a double-quoted name as one word: in the
+// text the veto list reads, a backtick-quoted name is written in double
+// quotes, and it may hold a parenthesis or a comma (`a)b`, `a,b`) that is no
+// part of the call. scan refuses a name that holds a double quote, and
+// blanks every string literal to '', so a double quote always opens a name
+// that the next one closes. The shared closingBody and topLevelArgs are left
+// as they are: the checks that use them read other calls.
+func quotedClosingBody(s string, i int) (string, bool) {
+	depth := 1
+	for j := i; j < len(s); j++ {
+		switch s[j] {
+		case '"':
+			k := strings.IndexByte(s[j+1:], '"')
+			if k < 0 {
+				return "", false
+			}
+			j += k + 1
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				return s[i:j], true
+			}
+		}
+	}
+	return "", false
+}
+
+// quotedTopLevelArgs is topLevelArgs (a call's body split at the commas
+// outside parentheses, each argument trimmed) reading a double-quoted name
+// as one word, as quotedClosingBody does.
+func quotedTopLevelArgs(body string) ([]string, bool) {
+	if strings.TrimSpace(body) == "" {
+		return nil, true
+	}
+	var args []string
+	depth, start := 0, 0
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '"':
+			k := strings.IndexByte(body[i+1:], '"')
+			if k < 0 {
+				return nil, false
+			}
+			i += k + 1
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				args = append(args, strings.TrimSpace(body[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	args = append(args, strings.TrimSpace(body[start:]))
+	for _, a := range args {
+		if a == "" {
+			return nil, false
+		}
+	}
+	return args, true
 }

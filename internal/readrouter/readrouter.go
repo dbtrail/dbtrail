@@ -172,9 +172,13 @@ var vetoes = []struct {
 }{
 	// First on the list, so a statement with a spatial call and another of
 	// these constructs is said to be held by the spatial one
-	// (spatialnames.go). The checks vetoOpts makes before the list (an
-	// executable comment or a hint, a literal the copy reads otherwise, a
-	// quoted name before a parenthesis) still name their own reason.
+	// (spatialnames.go); a cast to a spatial type is checked right before
+	// the list for the same reason. The checks vetoOpts makes before both
+	// still name their own reason: an executable comment or an optimizer
+	// hint, a literal or a name the copy would read otherwise (a
+	// double-quoted string, a backslash inside a string, a hexadecimal
+	// literal, a backtick-quoted name before a parenthesis, ...), and a
+	// space character outside ASCII.
 	{vetoSpatial, spatialCall},
 	{"GROUP_CONCAT", regexp.MustCompile(`(?i)\bgroup_concat` + callOpen)}, // MySQL cuts at group_concat_max_len
 	// NOW(), CURDATE(), UTC_TIMESTAMP() and UTC_DATE() the copy has with
@@ -351,6 +355,13 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 		// as a space, as the copy does, where MySQL reads another statement.
 		return vetoSpaceOutsideASCII
 	}
+	if spatialCast(sc.blankedCopy) {
+		// The spatial veto's other half (spatialnames.go): a cast to a
+		// spatial type, held whatever the plan, as the calls are. Before the
+		// list, so a statement that also holds one of its constructs is said
+		// to be held by the spatial veto, as a spatial call is.
+		return vetoSpatial
+	}
 	for _, v := range vetoes {
 		if heavy && heavyRelaxes[v.name] {
 			continue
@@ -383,11 +394,6 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 		if re.MatchString(sc.blankedCopy) {
 			return v.name
 		}
-	}
-	if spatialCast(sc.blankedCopy) {
-		// The spatial veto's other half (spatialnames.go): a cast to a
-		// spatial type, held whatever the plan, as the calls are.
-		return vetoSpatial
 	}
 	if why := copyMacroVeto(sc.blankedCopy); why != "" {
 		return why
