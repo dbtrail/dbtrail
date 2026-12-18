@@ -156,7 +156,7 @@ func TestReconstructParquet_adoptsStagedRewrite_3681(t *testing.T) {
 // An hour rotated out of the index, unarchived, inside the window an
 // adoption reads again: the table is refused with the gap, or published with
 // every event; never folded short over the hole. A refused refresh keeps the
-// stage.
+// stage, and the lag bound removes it.
 func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 	h0 := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
 	at := func(m int) time.Time { return h0.Add(time.Duration(m) * time.Minute) }
@@ -194,6 +194,18 @@ func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 		if _, serr := os.Stat(filepath.Join(stage, "shop", "orders.parquet")); serr != nil {
 			t.Fatalf("a refused adopting refresh removed the stage: %v", serr)
 		}
+		// The refusal does not repeat for ever: once pair 1 is older than
+		// rewriteMaxLag the stage is removed, and the table is folded from
+		// its chain, as without the stage, which does not read the hole.
+		ev(600, at(65).Add(30*time.Second), 1, "5", `{"id":5,"status":"E"}`)
+		reps, err := run(at(66), true)
+		if err != nil || len(reps) != 1 || reps[0].DeltaStagedAdopted != "" {
+			t.Fatalf("the refresh past the lag: %v (%d reports)", err, len(reps))
+		}
+		if _, serr := os.Stat(stage); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("the stage past the lag is still there: %v", serr)
+		}
+		check(t, []string{"1=A2", "3=S2", "4=D", "5=E"}, "past the lag", at(66))
 	default:
 		if len(reps) != 1 {
 			t.Fatalf("%d reports", len(reps))
