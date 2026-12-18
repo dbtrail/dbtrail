@@ -9,8 +9,11 @@ fail() { echo "FAIL: $*" >&2; bad=1; }
 
 repo="$(mktemp -d)"
 trap 'rm -rf "$repo"' EXIT
+# An identity for the commit and the annotated tag: CI runners have none.
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 git -C "$repo" init -q
-git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+git -C "$repo" commit -q --allow-empty -m one
 git -C "$repo" tag v1.2.3
 git -C "$repo" tag -a -m pre v1.2.5-rc.1
 git -C "$repo" branch v1.2.4
