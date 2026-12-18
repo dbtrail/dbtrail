@@ -200,7 +200,11 @@ type capabilitiesResponse struct {
 // "how did I log in" goes stale across reloads.
 type authCapsInfo struct {
 	PasswordSet bool   `json:"password_set"`
-	AuthKind    string `json:"auth_kind"` // "token" | "session"
+	AuthKind    string `json:"auth_kind"` // "token" | "session" | "monitoring"
+	// MonitoringToken is the read-only monitoring token's state ("on", "off",
+	// "invalid: <reason>"), reported to full-access sessions only: a scoped
+	// session, the monitoring token itself included, gets it omitted.
+	MonitoringToken string `json:"monitoring_token,omitempty"`
 }
 
 // extensionViewDTO is the wire view of one console surface contributed by an
@@ -228,8 +232,11 @@ type extensionViewDTO struct {
 // queries (events/status), which resolveOr 502s properly.
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	kind := "token"
-	if authKindFrom(r.Context()) == authKindSession {
+	switch authKindFrom(r.Context()) {
+	case authKindSession:
 		kind = "session"
+	case authKindMonitoring:
+		kind = "monitoring"
 	}
 	resp := capabilitiesResponse{
 		Monitor:         s.monitorCtrl != nil,
@@ -258,6 +265,9 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		// vocabulary (the common case), never a blank source.
 		Source:  sourceMySQL,
 		Install: installKind(),
+	}
+	if policyFrom(r.Context()) == nil {
+		resp.Auth.MonitoringToken = s.monitoringTokenState()
 	}
 	if b, err := s.resolve(r); err == nil {
 		// A per-session data profile refuses reconstruct/cascade (baseline reads

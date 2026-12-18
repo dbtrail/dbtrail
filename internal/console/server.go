@@ -84,6 +84,22 @@ type Config struct {
 	// with no token and no password, a loopback bind (or AllowSetup) enters
 	// first-run setup, and a non-loopback bind is refused.
 	Token string
+	// MonitoringToken is an OPT-IN read-only credential for monitoring
+	// programs (monitoring_token.go): accepted as a Bearer on GET /api routes
+	// with servers:read and status:read, and nothing else. Empty turns it
+	// off. New refuses a value equal to Token or the managed MCP token, and
+	// one with spaces or line breaks. It is not a credential for the bind policy: it does not make a
+	// non-loopback bind legal and does not close first-run setup.
+	MonitoringToken string
+	// MonitoringTokenProblem is why a monitoring token that was set is off
+	// ("" when none was set or it is in use), reported to full-access
+	// sessions by GET /api/capabilities. The caller found the problem and
+	// left MonitoringToken empty.
+	MonitoringTokenProblem string
+	// MonitoringTokenSource names where MonitoringToken was read from (the
+	// variable, the file its _FILE variable names, the dbtrail.cnf key), for
+	// New's refusals to start. "" names BINTRAIL_CONSOLE_MONITORING_TOKEN.
+	MonitoringTokenSource string
 	// LocalAccessPath, when set, makes New write a LocalAccess file there: a
 	// token generated for this run plus the address to reach it, for commands
 	// on this machine (see LocalAccess). Empty writes nothing and accepts no
@@ -591,6 +607,11 @@ type Server struct {
 
 	listen string
 	token  string
+	// monitoring is the read-only monitoring token, nil when none is set.
+	// Written once by New, read-only afterwards.
+	monitoring *monitoringToken
+	// monitoringProblem is Config.MonitoringTokenProblem; written by New only.
+	monitoringProblem string
 	// localToken is the LocalAccess token of this run, accepted by
 	// tokenMiddleware only while localAccessPath, the file it was written to,
 	// is set; both "" when there is none.
@@ -956,6 +977,16 @@ func New(cfg Config) (*Server, error) {
 	if noCredential && !willSetup && ext.ConsoleAuth() == nil {
 		return nil, bindRefusal(listen, cfg.TokenFlag, cfg.AllowSetupFlag)
 	}
+	// The read-only monitoring token. Deliberately checked AFTER the bind
+	// policy above and kept out of noCredential: it is not a credential that
+	// can administer the console, so it neither legalizes a non-loopback bind
+	// nor closes first-run setup. A value equal to the access token is a
+	// refusal to start, not a warning: that value already gets full access
+	// as the access token, and the operator who set it believes it reads only.
+	monitoring, err := newMonitoringToken(cfg.MonitoringToken, token)
+	if err != nil {
+		return nil, monitoringStartError(cfg.MonitoringTokenSource, err)
+	}
 	// A missing auth file is the EXPECTED first-run state (browser setup creates
 	// it). Only warn about a missing explicit --auth-file when setup is NOT the
 	// path — i.e. a token is configured (password login genuinely disabled until
@@ -1003,6 +1034,8 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		listen:                  listen,
 		token:                   token,
+		monitoring:              monitoring,
+		monitoringProblem:       cfg.MonitoringTokenProblem,
 		denyTables:              cfg.DenyTables,
 		redactCols:              cfg.RedactColumns,
 		profileActive:           profileActive,
@@ -1058,6 +1091,11 @@ func New(cfg Config) (*Server, error) {
 	// every caller that passes no registry).
 	s.drafts = NewDraftStore(DefaultConnectDraftPath(s.cm.reg.Path()))
 	s.managedTok.initFromDisk(mcpTokenPath, mcpTokFile)
+	// A monitoring token equal to the managed MCP token would also open /mcp,
+	// whose tools serve row data. Refused like the access-token case.
+	if s.monitoring != nil && s.managedTok.digestEquals(s.monitoring.sum[:]) {
+		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsMCPToken)
+	}
 	s.cm.hideBoot = cfg.HideBoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
 	s.bootSourceFlavor = cfg.BootSourceFlavor
@@ -1153,12 +1191,19 @@ func New(cfg Config) (*Server, error) {
 	s.applySQLFresh()
 	if cfg.LocalAccessPath != "" {
 		// Made here, written by Serve once the port is open (publishLocalAccess).
-		tok, err := newLocalToken()
+		tok, err := makeLocalToken()
 		if err != nil {
 			slog.Warn("no token could be made for commands on this machine; `bintrail-console server` and the like will need BINTRAIL_CONSOLE_TOKEN", "error", err.Error())
 		} else {
 			s.localToken, s.localAccessPath = tok, cfg.LocalAccessPath
 		}
+	}
+	// The local token is made new at every start, so a monitoring token set
+	// beforehand cannot equal it today. The check is kept for tests and for a
+	// local token that one day outlives a restart: that value gets full
+	// access, so the same refusal as for the access token applies.
+	if s.localToken != "" && s.monitoring.matches(s.localToken) {
+		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsLocalToken)
 	}
 	return s, nil
 }

@@ -524,6 +524,20 @@ var docs = map[string]Doc{
 		Example: "REPLACE_WITH_A_LONG_RANDOM_TOKEN",
 		ReadBy:  "watch, serve, router, pg-router, dbtrail",
 	},
+	"BINTRAIL_CONSOLE_MONITORING_TOKEN": {
+		Group:   "console",
+		Text:    "A read-only token for monitoring programs, sent as a bearer token: GET requests under /api/ with the servers:read and status:read permissions only (such as the server list and each server's capture state), refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start: a change takes effect at the next restart, and the old value works until then. When it equals console-token or the managed MCP token, the web interface does not start, and under watch neither does capture. A value that cannot be used (a space or a character that is not printable ASCII inside it, among others) is a startup warning and the token stays off. Secret.",
+		Default: "none: no monitoring token",
+		Example: "REPLACE_WITH_A_LONG_RANDOM_TOKEN",
+		ReadBy:  "watch, serve",
+	},
+	"BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE": {
+		Group:   "console",
+		Text:    "File that holds console-monitoring-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is a startup warning and the monitoring token stays off.",
+		Default: "none",
+		Example: "/run/secrets/monitoring_token",
+		ReadBy:  "watch, serve",
+	},
 	"BINTRAIL_CONSOLE_URL": {
 		Group:   "console",
 		Text:    "The address people actually open the web interface at, when it is not the address it listens on (for example a container listening on 8090 behind a different published port). It only changes the address printed in the startup message; nothing listens, redirects or builds links from it.",
