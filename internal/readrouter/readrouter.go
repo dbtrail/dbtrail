@@ -170,7 +170,11 @@ var vetoes = []struct {
 	name string
 	re   *regexp.Regexp
 }{
-	// First, so a statement it holds is said to be held by it (spatialnames.go).
+	// First on the list, so a statement with a spatial call and another of
+	// these constructs is said to be held by the spatial one
+	// (spatialnames.go). The checks vetoOpts makes before the list (an
+	// executable comment or a hint, a literal the copy reads otherwise, a
+	// quoted name before a parenthesis) still name their own reason.
 	{vetoSpatial, spatialCall},
 	{"GROUP_CONCAT", regexp.MustCompile(`(?i)\bgroup_concat` + callOpen)}, // MySQL cuts at group_concat_max_len
 	// NOW(), CURDATE(), UTC_TIMESTAMP() and UTC_DATE() the copy has with
@@ -379,6 +383,11 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 		if re.MatchString(sc.blankedCopy) {
 			return v.name
 		}
+	}
+	if spatialCast(sc.blankedCopy) {
+		// The spatial veto's other half (spatialnames.go): a cast to a
+		// spatial type, held whatever the plan, as the calls are.
+		return vetoSpatial
 	}
 	if why := copyMacroVeto(sc.blankedCopy); why != "" {
 		return why

@@ -23,6 +23,9 @@ func TestRouter_spatialCallStaysOnMySQL(t *testing.T) {
 		{"SELECT id FROM t WHERE MBRContains(g, Point(1, 2))", false},
 		{"SELECT ST_AsText(g) FROM t WHERE id > ?", true},
 		{"SELECT id FROM (SELECT id, ST_SRID(g) AS s FROM t WHERE k = ?) d", true},
+		{"SELECT CAST(g AS POINT) FROM t", false},
+		{"SELECT CONVERT(g, POLYGON) FROM t WHERE k = ?", true},
+		{"SELECT AsText(g), GLength(g) FROM t", false},
 	} {
 		var logs bytes.Buffer
 		h := NewHandler(nil, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -53,7 +56,7 @@ func TestRouter_spatialCallStaysOnMySQL(t *testing.T) {
 		if len(observed) != 1 || observed[0] != "mysql/veto" {
 			t.Errorf("%s: observed %v, want mysql/veto", c.stmt, observed)
 		}
-		if want := `reason="veto: spatial function (ST_*, Point, MBR*, ...): answered by MySQL`; !strings.Contains(logs.String(), want) {
+		if want := `reason="veto: spatial function or cast to a spatial type (ST_*, Point, MBR*, CAST AS POINT, ...): answered by the source`; !strings.Contains(logs.String(), want) {
 			t.Errorf("%s: the forward's reason is not the spatial veto; log:\n%s", c.stmt, logs.String())
 		}
 	}
