@@ -251,8 +251,9 @@ var (
 // StageDir is the directory a finished stage of plan goes to under root.
 //
 // The contract with the refresh that takes a stage (step 3): it adopts only
-// a directory named by StageDir for the table's current chain (never one it
-// finds by listing), only with baseline.SuccessMarker present and the sidecar
+// a directory named by StageDir for the table's current chain (it lists the
+// table's staging directory to clean it, and takes only a name that is
+// exactly stageDirName of that chain and a pair it holds), only with baseline.SuccessMarker present and the sidecar
 // readable, and it checks the size and CRC-32C of B' against the sidecar before
 // it links B' into a snapshot: the snapshot's manifest certifies whatever
 // bytes it is given, and B' shares no inode with an earlier snapshot. A stage
@@ -262,8 +263,7 @@ var (
 // finished stage this code can leave that is not durable: a rename whose
 // directory sync failed and whose removal failed too.
 func StageDir(root string, plan *RewritePlan) string {
-	name := SnapshotDirName(plan.ChainStart()) + fmt.Sprintf("-%06d", plan.Seq())
-	return filepath.Join(root, plan.Schema, plan.Table, name)
+	return filepath.Join(root, plan.Schema, plan.Table, stageDirName(plan.ChainStart(), plan.Seq()))
 }
 
 // StageRewrite folds the plan's base and pinned chain into B', compares the
@@ -380,15 +380,11 @@ func (s StagedRewrite) lineage() stageLineage {
 
 // ReadStagedRewrite reads the sidecar of the stage in dir.
 func ReadStagedRewrite(dir string) (StagedRewrite, error) {
-	var s StagedRewrite
 	b, err := os.ReadFile(filepath.Join(dir, StagedMarkerFile))
 	if err != nil {
-		return s, err
+		return StagedRewrite{}, err
 	}
-	if err := json.Unmarshal(b, &s); err != nil {
-		return s, fmt.Errorf("read %s: %w", filepath.Join(dir, StagedMarkerFile), err)
-	}
-	return s, nil
+	return decodeStagedRewrite(dir, b)
 }
 
 // existingStage says whether dir already holds a finished stage of plan.
@@ -589,6 +585,12 @@ func checkStagedFooter(path string, s *StagedRewrite) error {
 	if err != nil {
 		return fmt.Errorf("read back the rewritten file's footer: %w", err)
 	}
+	return compareStagedFooter(m, s)
+}
+
+// compareStagedFooter requires the footer m of a stage's file to record the
+// anchor and time the sidecar s records (pair N's).
+func compareStagedFooter(m baseline.DumpMetadata, s *StagedRewrite) error {
 	for _, c := range []struct {
 		name      string
 		got, want any
