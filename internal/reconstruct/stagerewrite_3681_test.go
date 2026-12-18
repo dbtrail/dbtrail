@@ -351,7 +351,7 @@ func TestPlanRewrite_refusals_3681(t *testing.T) {
 			in.PKCols = pkColsIntID()
 		}
 		if in.At.IsZero() {
-			in.At = t0.Add(time.Hour)
+			in.At = t0.Add(5 * time.Minute)
 		}
 		_, err := PlanRewrite(ctx, in)
 		return err
@@ -379,7 +379,7 @@ func TestPlanRewrite_refusals_3681(t *testing.T) {
 	noSizeFloor(t)
 	prevFrac := tableDeltaMaxFraction
 	tableDeltaMaxFraction = 1e-9
-	sized, err := PlanRewrite(ctx, RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: chained, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	sized, err := PlanRewrite(ctx, RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: chained, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Errorf("a chain past the size rules was refused: %v", err)
 	} else {
@@ -455,7 +455,7 @@ func TestStageRewrite_diskRefusal_3681(t *testing.T) {
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	base := stageZooChain(t, root, t0, nil)
-	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,7 +550,7 @@ func TestStageRewrite_damagedFileIsRefused_3681(t *testing.T) {
 					}
 				}
 			}
-			dir, plan, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
+			dir, plan, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), stages)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
@@ -590,7 +590,7 @@ func TestStageRewrite_pairRowCountIsChecked_3681(t *testing.T) {
 	if d == nil || d.Meta.DeltaRows != 5 {
 		t.Fatalf("fixture: pair N records %+v", d)
 	}
-	_, _, err = planAndStage(t, second, pkColsIntID(), t0.Add(time.Hour), stages)
+	_, _, err = planAndStage(t, second, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err == nil || !strings.Contains(err.Error(), "holds 4 rows, and pair 1 records 5") {
 		t.Fatalf("err = %v, want the row count refusal", err)
 	}
@@ -607,7 +607,7 @@ func TestStageRewrite_pinsTheChain_3681(t *testing.T) {
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	base := stageZooChain(t, root, t0, nil) // pairs 0 and 1
-	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +647,7 @@ func TestStageRewrite_pinsTheChain_3681(t *testing.T) {
 		t.Errorf("sidecar seq = %d, want 1", s.Seq)
 	}
 	// Planned now, pair 2 is in.
-	dir2, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), t.TempDir())
+	dir2, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -669,7 +669,7 @@ func TestStageRewrite_emptyStates_3681(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dir, _, err := planAndStage(t, nb, pkColsIntID(), t0.Add(time.Hour), t.TempDir())
+		dir, _, err := planAndStage(t, nb, pkColsIntID(), t0.Add(5*time.Minute), t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -692,7 +692,7 @@ func TestStageRewrite_emptyStates_3681(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dir, _, err := planAndStage(t, b, pkColsIntID(), t0.Add(time.Hour), t.TempDir())
+		dir, _, err := planAndStage(t, b, pkColsIntID(), t0.Add(5*time.Minute), t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -707,7 +707,7 @@ func TestStageRewrite_emptyStates_3681(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dir, _, err := planAndStage(t, a, pkColsIntID(), t0.Add(time.Hour), t.TempDir())
+		dir, _, err := planAndStage(t, a, pkColsIntID(), t0.Add(5*time.Minute), t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -762,7 +762,7 @@ func TestStageRewrite_rangePair_3681(t *testing.T) {
 	if rep.DeltaCompactedRange != "0-3" || c == nil || len(c.Files) != 1 || !c.Last().Range() {
 		t.Fatalf("fixture: the chain is not one range pair: %+v %+v", rep, c)
 	}
-	dir, _, err := planAndStage(t, nb, pkColsIntID(), at.Add(time.Hour), stages)
+	dir, _, err := planAndStage(t, nb, pkColsIntID(), at.Add(time.Minute), stages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -801,7 +801,7 @@ func TestStageRewrite_twoAtOnce_3681(t *testing.T) {
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	base := stageZooChain(t, root, t0, nil)
-	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
