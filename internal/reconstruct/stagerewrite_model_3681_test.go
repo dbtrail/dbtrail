@@ -3,6 +3,7 @@ package reconstruct
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -374,6 +375,14 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 					continue
 				}
 				dir, plan, err := planAndStage(t, base, kind.pk, at.Add(time.Minute), stages)
+				if errors.Is(err, ErrRewriteStaged) {
+					// The windows since the last stage were quiet: the chain
+					// was carried into newer snapshots unchanged, and the
+					// stage made then is this plan's. It must still hold
+					// the model's state.
+					dir, err = StageDir(stages, plan), nil
+					c["stages already there after quiet windows"]++
+				}
 				if err != nil {
 					fail("stage after window %d: %v", w, err)
 				}
