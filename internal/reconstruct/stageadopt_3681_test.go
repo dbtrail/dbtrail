@@ -611,9 +611,12 @@ func TestAdoptStagedBase_failedAdoptionRemovesTheStage_3681(t *testing.T) {
 		}
 	}
 	buf := captureLogs(t)
-	_, _, err := r.refresh(r.min(4), 400, true)
+	_, frep, err := r.refresh(r.min(4), 400, true)
 	if err == nil {
 		t.Fatal("fixture: the adopting refresh did not fail")
+	}
+	if frep.DeltaStagedAdopted != "" || logHas(buf, "INFO", "rewritten base adopted") {
+		t.Fatalf("a failed refresh said it adopted the stage (report %q):\n%s", frep.DeltaStagedAdopted, buf)
 	}
 	if r.lastResume.staged != stage {
 		t.Fatalf("fixture: the failed refresh had not adopted the stage")
