@@ -837,7 +837,8 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 		default:
 			b, ok := baseline.BitBytes(v, col.DeclaredType)
 			if !ok {
-				return "", false, fmt.Errorf("column %q (%s): value %v (%T) has no exact BIT bytes, so the table is not published with it", col.Name, col.DeclaredType, v, v)
+				return "", false, fmt.Errorf("the captured %s value %v is not a whole number that fits the column, so it has no exact bytes and the table is not published with it; %s",
+					col.DeclaredType, v, bitRemedy)
 			}
 			return "0x" + hex.EncodeToString(b), false, nil
 		}
@@ -897,6 +898,10 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 		return fmt.Sprintf("%v", t), false, nil
 	}
 }
+
+// bitRemedy is what to do when a captured BIT value has no exact bytes: the
+// copy can only start again after it.
+const bitRemedy = "take a new snapshot of the table (`bintrail dump`, then `bintrail baseline`, or Create backup in the console) so the copy starts after that change"
 
 // integerTypeTokens names the MySQL types convertValue parses with ParseInt /
 // ParseUint, i.e. the ones for which a float rendering must not carry a decimal

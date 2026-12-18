@@ -3,6 +3,7 @@ package reconstruct
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -131,9 +132,24 @@ func TestRenderBaselineValue_bit_3690(t *testing.T) {
 			}
 		})
 	}
+	// A refusal, as the writer reports it: the table, the column, its type,
+	// the value and what to do.
+	w, err := newParquetTableWriter(filepath.Join(t.TempDir(), "t.parquet"), bitTableCols(t, "bit(8)"), nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Discard()
 	for _, in := range []any{json.Number("5.5"), json.Number("-1"), float64(1<<53 + 2), true} {
-		if got, _, err := renderBaselineValue(bit8, in); err == nil || !strings.Contains(err.Error(), `"b"`) {
-			t.Errorf("%v (%T): rendered %q, err %v; want a refusal naming the column", in, in, got, err)
+		err := w.WriteRow(map[string]any{"id": json.Number("1"), "b": in}, "shop", "flags")
+		if err == nil {
+			t.Errorf("%v (%T): written; want a refusal", in, in)
+			continue
 		}
+		for _, want := range []string{`shop.flags column "b"`, "bit(8)", fmt.Sprint(in), "bintrail baseline"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%v (%T): %q does not say %q", in, in, err, want)
+			}
+		}
+		t.Logf("refusal: %v", err)
 	}
 }
