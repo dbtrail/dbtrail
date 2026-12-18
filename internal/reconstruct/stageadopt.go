@@ -162,12 +162,13 @@ type stageEntry struct {
 //
 //  1. it is finished (baseline.SuccessMarker), its sidecar reads and names
 //     this table and B' where a stage puts it, and B''s size and footer are
-//     the sidecar's (a PostgreSQL footer is not);
+//     the sidecar's;
 //  2. B''s CRC-32C is the sidecar's (the snapshot that takes B' certifies
 //     whatever bytes it is given);
 //  3. it is of this lineage: the chain's start, the base's anchor and size
 //     are the sidecar's, and the chain still holds pair N, whole or inside a
-//     range pair a minor compaction wrote;
+//     range pair a minor compaction wrote; and pair N is not still the place
+//     of the full read the base is (resumesFromFullRead);
 //  4. pair N is no older than rewriteMaxLag at cfg.At, and not after it.
 //
 // A stage that fails a check is removed with a Warn naming why: nothing makes
@@ -305,6 +306,14 @@ func checkStage(cfg FullTableConfig, schema, table string, st stageEntry, bmeta 
 	if why := chainHoldsPair(prev, s); why != "" {
 		return nil, why
 	}
+	// A chain whose pair N still names the full read's own place (its
+	// windows were empty) holds nothing B' could save, and the refresh
+	// without the stage resumes from the read itself, which is what decides
+	// reading the window by id or waiting for capture to pass the read
+	// (#3497, resumesFromFullRead). B' is a fold's file and would end that.
+	if resumesFromFullRead(bmeta, baseline.DumpMetadata{BinlogFile: s.BinlogFile, BinlogPos: s.BinlogPos, CutEventID: s.CutEventID, EventMark: s.EventMark}) {
+		return nil, "its pair is still the full read's own place, so there is nothing to save and the refresh resumes from the read"
+	}
 	// 4. Lag.
 	if lag := cfg.At.Sub(s.SnapshotTimestamp); lag < 0 || lag > rewriteMaxLag {
 		return nil, fmt.Sprintf("its pair was written at %s, %s from this refresh's %s (at most %s before it is taken)",
@@ -319,15 +328,13 @@ func checkStage(cfg FullTableConfig, schema, table string, st stageEntry, bmeta 
 	if fi.Size() != s.Size {
 		return nil, fmt.Sprintf("its file holds %d bytes, and its sidecar says %d", fi.Size(), s.Size)
 	}
+	// The CREATE TABLE and the source flavor are not compared here: B' of
+	// this lineage was folded from this base (anchor and size above), and the
+	// CRC below says its bytes are the ones written then. PlanRewrite refuses
+	// a PostgreSQL base, and the stage copies the base's CREATE TABLE.
 	meta, err := baseline.ReadParquetMetadata(path)
 	if err != nil {
 		return nil, "its file's footer cannot be read (" + err.Error() + ")"
-	}
-	switch {
-	case meta.LSN != 0 || meta.PGRelation != "":
-		return nil, "its file is a PostgreSQL server's"
-	case meta.CreateTableSQL != bmeta.CreateTableSQL:
-		return nil, "its file records another CREATE TABLE than the table's base"
 	}
 	if err := checkStagedFooter(path, &s); err != nil {
 		return nil, err.Error()

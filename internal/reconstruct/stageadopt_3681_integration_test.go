@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,5 +213,67 @@ func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 		}
 		check(t, []string{"1=A2", "3=S2", "4=D"}, "published over the rotated hour", at(64))
 		t.Logf("published, adopted %q", reps[0].DeltaStagedAdopted)
+	}
+}
+
+// The refusals over the window keep the window the table had before the
+// stage: from the chain's start, not from pair N. A TRUNCATE between the base
+// and pair 1 that the index records only after pair 1 was written (capture
+// behind), or a capture loss stamped there, refuses the adopting refresh as
+// it refuses the refresh without the stage; checked from pair 1 they would be
+// outside the window, and the adopted table would keep rows the TRUNCATE
+// removed, or hide the loss.
+func TestReconstructParquet_adoptionKeepsTheRefusalWindow_3681(t *testing.T) {
+	for _, c := range []struct {
+		name, want string
+		record     func(t *testing.T, x adoptIndex, at func(int) time.Time)
+	}{
+		{"a TRUNCATE recorded late", "TRUNCATE", func(t *testing.T, x adoptIndex, at func(int) time.Time) {
+			testutil.MustExec(t, x.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query)
+				VALUES (?, 'binlog.000001', 250, 'shop', 'orders', 'TRUNCATE TABLE', 'TRUNCATE TABLE orders')`,
+				at(16).Format("2006-01-02 15:04:05"))
+		}},
+		{"a capture loss stamped late", "purged", func(t *testing.T, x adoptIndex, at func(int) time.Time) {
+			testutil.MustExec(t, x.db, `INSERT INTO stream_state
+				(id, mode, binlog_file, binlog_position, gtid_set, events_indexed, last_checkpoint, server_id, gap_lost_at, gap_lost_detail)
+				VALUES (1, 'position', 'binlog.000001', 900, '', 4, NOW(), 1, ?, ?)`,
+				at(12).Format("2006-01-02 15:04:05"), "source binlogs purged before the stream caught up")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h0 := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
+			at := func(m int) time.Time { return h0.Add(time.Duration(m) * time.Minute) }
+			x := newAdoptIndex(t, h0)
+			mustRun := func(a time.Time) {
+				t.Helper()
+				if _, err := x.run(a, false); err != nil {
+					t.Fatalf("ReconstructTables(at=%s): %v", a.Format(time.RFC3339), err)
+				}
+			}
+			x.ev(100, at(5), 2, "1", `{"id":1,"status":"A"}`)
+			mustRun(at(10))
+			x.ev(300, at(15), 3, "2", "")
+			mustRun(at(20))
+			stage := stageNewest(t, x.root, x.stages, at(20))
+			x.ev(500, at(25), 1, "4", `{"id":4,"status":"D"}`)
+			mustRun(at(30))
+			c.record(t, x, at)
+			x.ev(700, at(31), 2, "1", `{"id":1,"status":"A2"}`)
+			if _, err := x.run(at(32), false); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("fixture: the refresh without the stage is not refused for %q: %v", c.want, err)
+			}
+			// Another instant: a refused run may leave its folder behind.
+			reps, err := x.run(at(33), true)
+			if err == nil {
+				t.Fatalf("the adopting refresh was not refused (adopted %q)", reps[0].DeltaStagedAdopted)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("the adopting refresh was refused for another reason than %q: %v", c.want, err)
+			}
+			t.Logf("refused: %v", err)
+			if _, serr := os.Stat(filepath.Join(stage, "shop", "orders.parquet")); serr != nil {
+				t.Fatalf("a refused refresh removed the stage: %v", serr)
+			}
+		})
 	}
 }

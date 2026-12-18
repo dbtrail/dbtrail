@@ -110,7 +110,11 @@ func (r *adoptRig) refresh(at time.Time, cut uint64, staged bool) (string, *Tabl
 		t.Fatal(err)
 	}
 	cfg := FullTableConfig{At: at, OutputFormat: OutputFormatParquet, TableDeltas: true, snapshotDir: snapDir,
-		cut: &query.BinlogPos{File: adoptBinlog, Pos: cut}, CompactDir: r.compactDir, ChainStartFloor: r.floor, AllowGaps: r.allowGaps}
+		CompactDir: r.compactDir, ChainStartFloor: r.floor, AllowGaps: r.allowGaps}
+	if cut > 0 {
+		// Zero: an index that held no change, so the run has no cut.
+		cfg.cut = &query.BinlogPos{File: adoptBinlog, Pos: cut}
+	}
 	if staged {
 		cfg.StagedRoot = r.stages
 	}
@@ -361,6 +365,7 @@ func TestAdoptStagedBase_refusals_3681(t *testing.T) {
 			}
 		}, "its sidecar cannot be read"},
 		{"sidecar of another table", edit(func(s *StagedRewrite) { s.Table = "Orders" }), "its sidecar names table mydb.Orders"},
+		{"sidecar names another file", edit(func(s *StagedRewrite) { s.File = filepath.Join("mydb", "other.parquet") }), "its sidecar names file"},
 		{"size", edit(func(s *StagedRewrite) { s.Size++ }), "and its sidecar says"},
 		{"crc", edit(func(s *StagedRewrite) { s.CRC32C = "00000000" }), "CRC-32C is"},
 		{"footer", edit(func(s *StagedRewrite) { s.EventMark = "another-mark" }), "event mark"},
@@ -683,4 +688,74 @@ func TestRewriteMaxLag_belowTheChainFloor_3681(t *testing.T) {
 	if rewriteMaxLag >= tableDeltaMaxAge {
 		t.Errorf("rewriteMaxLag %s is not below the chain age rule %s", rewriteMaxLag, tableDeltaMaxAge)
 	}
+}
+
+// A stage whose pair is after the refresh's instant is not taken: pair N
+// would be past what the refresh may fold. A refresh reads the newest
+// snapshot at or before its instant, whose pairs are not after it, so this
+// is asked of checkStage directly.
+func TestAdoptStagedBase_pairAfterTheRefresh_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	base := filepath.Join(r.root, SnapshotDirName(r.min(3)), "mydb", "orders.parquet")
+	bmeta, err := baseline.ReadParquetMetadata(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := readTableDelta(context.Background(), base, bmeta)
+	if err != nil || prev == nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, seq, ok := parseStageDirName(filepath.Base(stage))
+	if !ok {
+		t.Fatal("fixture: the stage's name does not parse")
+	}
+	st := stageEntry{dir: stage, start: start, seq: seq}
+	if a, why := checkStage(FullTableConfig{At: r.min(4)}, "mydb", "orders", st, bmeta, fi, prev); a == nil {
+		t.Fatalf("control: the stage is refused at min 4: %s", why)
+	}
+	a, why := checkStage(FullTableConfig{At: r.min(1)}, "mydb", "orders", st, bmeta, fi, prev)
+	if a != nil || !strings.Contains(why, "-1m0s from this refresh's") {
+		t.Fatalf("a stage of a pair after the refresh: adopted=%v why=%q", a != nil, why)
+	}
+}
+
+// A chain over a full read whose pair is still the read's own place (its
+// windows held nothing: the run had no cut) is not taken: B' would hold
+// nothing more than the read, and the refresh without it resumes from the
+// read itself (resumesFromFullRead), which a fold's file would end.
+func TestAdoptStagedBase_chainStillAtTheFullRead_3681(t *testing.T) {
+	noCompaction(t)
+	r := &adoptRig{t: t, root: t.TempDir(), stages: t.TempDir(), t0: time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)}
+	zrows, znulls := zooRows()
+	var rows []map[string]string
+	for i, row := range zrows {
+		m := map[string]string{}
+		for j, c := range zooColumns(t) {
+			if !znulls[i][j] {
+				m[c.Name] = row[j]
+			}
+		}
+		rows = append(rows, m)
+	}
+	r.base0 = writeBaseAt(t, r.root, r.t0, zooCreateTableSQL, rows, map[string]string{
+		baseline.MetaKeySnapshotProducer: baseline.ProducerDump,
+	})
+	r.mustRefresh(r.min(1), 0, false)
+	stage := r.stage(r.min(1))
+	if s := readStaged(t, stage); s.BinlogFile != "binlog.000007" || s.BinlogPos != 4 || s.CutEventID != 0 {
+		t.Fatalf("fixture: pair 0 is not at the read's place: %+v", s)
+	}
+	buf := captureLogs(t)
+	_, rep := r.mustRefresh(r.min(2), 0, true)
+	if rep.DeltaStagedAdopted != "" || r.lastResume.bmeta.Producer != baseline.ProducerDump || r.lastResume.anchorMeta.BinlogPos != 4 {
+		t.Fatalf("adopted %q; resume producer %q anchor %d", rep.DeltaStagedAdopted, r.lastResume.bmeta.Producer, r.lastResume.anchorMeta.BinlogPos)
+	}
+	if !logHas(buf, "WARN", "the full read's own place") {
+		t.Fatalf("no Warn naming the full read:\n%s", buf)
+	}
+	mustExist(t, stage, false)
 }

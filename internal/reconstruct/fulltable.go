@@ -278,6 +278,13 @@ type FullTableConfig struct {
 	// (adoptStagedBase) is folded from that stage's file instead of from its
 	// base and chain, and starts a new chain over it. Empty: nothing is
 	// adopted and nothing under it is touched.
+	//
+	// Two things the caller owes it. It is on the filesystem of the
+	// snapshots: the stage's file is linked into the new snapshot, and across
+	// filesystems it is copied whole inside the refresh, without its key
+	// index. And it is set only on a refresh of the newest snapshot: a run at
+	// an earlier --at reads an older chain, and removes, as not of that
+	// chain, stages of the current one. Ignored under AllowGaps.
 	StagedRoot string
 	// ChainStartFloor ends a chain of deltas that started at or before it
 	// (#1904): the table is written in full again, and a new chain starts at
