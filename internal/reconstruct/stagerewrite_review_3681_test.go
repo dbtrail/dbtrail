@@ -332,19 +332,23 @@ func TestStageRewrite_materializedCopyLeftFailsTheStage_3681(t *testing.T) {
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	base := stageZooChain(t, root, t0, nil)
 	prev := stageBeforeCleanup
-	var locked string
 	t.Cleanup(func() {
 		stageBeforeCleanup = prev
-		if locked != "" {
-			_ = os.Chmod(locked, 0o755)
-		}
+		// Wherever the locked directory ended up (a broken check renames it
+		// into place), give every directory back its write bit so the
+		// temporary directory can be removed.
+		_ = filepath.WalkDir(stages, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
 	})
 	stageBeforeCleanup = func(materialized string) {
 		// Its entries cannot be unlinked, so it stays.
 		if err := os.Chmod(materialized, 0o555); err != nil {
 			t.Error(err)
 		}
-		locked = materialized
 	}
 	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
 	if err == nil || !strings.Contains(err.Error(), "could not be removed from the stage") {
