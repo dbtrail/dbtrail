@@ -214,11 +214,16 @@ func TestMergeBaselineIntoParquet_pagedWritesTheSameBytes(t *testing.T) {
 	}
 }
 
-// The default page is the writer's row group, so a page of a file this
-// package wrote is whole row groups.
+// The default page is the 500,000 rows the files of a MySQL server were
+// written with before #3655, not the writer's row group of today: the page
+// bounds the read's memory, and lowering the writer's group must not shrink
+// it, which would decode an older file's groups several times over.
 func TestScanPageRowsDefault(t *testing.T) {
-	if scanPageRows != ParquetWriterRowGroupSize {
-		t.Fatalf("scanPageRows = %d, want the writer's row group (%d)", scanPageRows, ParquetWriterRowGroupSize)
+	if scanPageRows != 500_000 {
+		t.Fatalf("scanPageRows = %d, want 500000", scanPageRows)
+	}
+	if ParquetWriterRowGroupSize == scanPageRows {
+		t.Fatalf("the writer's row group is the page again (%d): a test of the writer's size would not see the page move", scanPageRows)
 	}
 }
 

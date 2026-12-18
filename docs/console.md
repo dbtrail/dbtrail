@@ -2240,52 +2240,6 @@ read before; the daemon log names each server and what was moved. The change his
 a server whose change log is only in S3, statements over the tables work and
 `events` is not offered.
 
-#### Publishing snapshots for the port's replicas
-
-Off unless `--port-feed-s3` (or `BINTRAIL_PORT_FEED_S3`) names an S3 prefix.
-With it, `watch` publishes a server's newest snapshot to that prefix after
-each snapshot update and each full read it makes: the updates of a server's
-schedule, those of `--baseline-refresh-interval`, and a full read. A server
-this daemon makes no snapshots for is not published; without a refresh
-interval, the daemon says so when it starts. Routers on other machines can
-then keep a copy of their own with the same mirror described above. It is separate from backups:
-the backup upload keeps its own destination and schedule.
-
-- **Where.** `<prefix>/<server id>/<snapshot>/`, with `<prefix>/<server id>/_NEWEST`
-  naming the newest one. The prefix must be used for nothing else: `watch`
-  refuses one that overlaps a backup destination, and one whose folder holds
-  snapshots it did not publish.
-- **What it sends.** A table file whose checksum is the same as in the
-  snapshot published before is copied from that snapshot by S3 itself, so its
-  bytes do not leave the machine. Only the files that changed are uploaded. A copy is
-  still one request, billed like an upload; the daemon log line
-  `port feed: snapshot published` gives the counts of each kind.
-- **In what order.** The snapshot is marked incomplete first, its files go
-  next, then its checksums and its completion mark, and `_NEWEST` last. A
-  reader never takes a snapshot that is half sent, and a publish cut short
-  (network, permissions, a restart) leaves the previous one in place.
-- **What it keeps.** The two newest complete snapshots of each server, and
-  every complete snapshot younger than `--port-feed-keep-for`
-  (`BINTRAIL_PORT_FEED_KEEP_FOR`, 30 minutes by default, counted from when
-  the snapshot became complete in the bucket), so that a replica
-  copying a large snapshot from nothing can finish before it is removed.
-  Each kept snapshot is a full copy in the bucket: with updates every 5
-  minutes, the default keeps about 7 per server (an estimate). Raise it for
-  very large copies or slow networks. `0` keeps only the newest two. An older one, or what a cut publish left, is hidden first (its
-  completion mark is removed) and then deleted.
-- **When it fails.** The capture and the updates go on. Each request to the
-  bucket has a time limit (2 minutes, plus a second per MiB for a file
-  upload), and a publish still running after 15 minutes is said in the log
-  every 15 minutes, since the other servers' publishes wait for it. The daemon log says
-  so at error level under `port feed`, once an hour while it lasts, and
-  again when it works. The next update tries again. The metrics
-  `bintrail_port_feed_last_published_timestamp_seconds` and
-  `bintrail_port_feed_rounds_total{outcome="failed"}` say the same.
-- **A removed server.** Nothing more is published for it. Its folder in the
-  prefix is not deleted.
-
-The routers do not read this prefix yet.
-
 The API behind it is `POST /api/sql` with `{"sql": "..."}` (JSON result, or CSV
 with `?format=csv`), and `GET /api/sql` for the list of tables, the copy's age
 and the limits. Both need `sql:execute`.
@@ -2391,6 +2345,8 @@ server's statements instead of serving without it.
 - `BINTRAIL_INDEX_DSN` — same as `--index-dsn` (shared with other commands).
 - `BINTRAIL_CONSOLE_LISTEN` — same as `--listen`.
 - `BINTRAIL_CONSOLE_TOKEN` — same as `--token`.
+- `BINTRAIL_CONSOLE_MONITORING_TOKEN` (or `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE`,
+  a file holding it): the read-only [monitoring token](#monitoring-token). No flag.
 - `BINTRAIL_CONSOLE_BASELINE_DIR` — same as `--baseline-dir`.
 - `BINTRAIL_CONSOLE_BASELINE_S3` — same as `--baseline-s3`.
 - `BINTRAIL_CONSOLE_SERVERS` — same as `--servers-file`.
@@ -2738,6 +2694,72 @@ A running server accepts it on the next login; no restart needed.
 - Off-loopback password logins over plain HTTP are warned about at startup:
   use `--tls-cert`/`--tls-key` or terminate TLS at a reverse proxy (with
   `--allowed-hosts`).
+
+### Monitoring token
+
+A program that only watches capture (a dashboard, an alerting script, a
+Kubernetes operator plugin) does not need the access token, which can do
+everything. Give it a monitoring token instead: it reads what the
+`servers:read` and `status:read` permissions read, such as the server list
+and each server's capture state, and cannot change anything.
+
+```console
+$ export BINTRAIL_CONSOLE_MONITORING_TOKEN="$(openssl rand -hex 32)"
+$ bintrail-console watch ...   # or serve
+
+# from the monitoring program
+$ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
+    http://127.0.0.1:8090/api/servers
+$ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
+    http://127.0.0.1:8090/api/servers/<id>/monitor
+```
+
+- Set it with `BINTRAIL_CONSOLE_MONITORING_TOKEN`, or with
+  `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE` naming a file that holds it (a
+  Kubernetes Secret mounted as a file). There is no flag, so the value never
+  shows in the process list. Spaces and a trailing newline around the value
+  are ignored. The value itself is printable ASCII with no spaces: a value
+  with a space inside it (`Bearer abc` pasted whole), a byte-order mark or a
+  control character is not a token, nor is a file of more than one line.
+- It is read once, at start. Changing it (rotating the Secret, editing the
+  file) takes effect at the next restart, and until then the old value keeps
+  working.
+- It holds two permissions, `servers:read` and `status:read`, and only for
+  `GET` requests under `/api/`. Any other method gets `403`, and so does a
+  route outside those permissions (events, SQL, snapshot downloads,
+  settings, the managed MCP token). A path that is no `/api/` route (a typo
+  such as `/api/server`) gets `404`. `GET /api/capabilities` reports
+  `auth_kind: "monitoring"` and those two permissions.
+- `servers:read` covers more than the two routes above: the server
+  registry, snapshot and copy-job listings, verification results and the
+  like. Two routes inside it are refused to this token with `403`:
+  `GET /api/servers/{id}/verify/explain`, which returns row values, and
+  `GET /api/servers/{id}/baseline/estimate`, which queries the source
+  database's catalog on every call, so a dashboard polling it would load
+  production.
+- It is accepted only as an `Authorization: Bearer` header. A cookie carrying
+  it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it.
+- It is not a way to administer the web interface: it does not count as a
+  credential for a non-loopback bind and does not close first-run setup.
+- When the monitoring token equals the access token (`--token` /
+  `BINTRAIL_CONSOLE_TOKEN`) or the managed MCP token, the web interface does
+  not start, and under `watch` that means capture does not start either.
+  That value would get more than read access (full access, or the MCP
+  tools' row data), and a program meant to be read-only would hold it.
+- A value that cannot be used (a file that cannot be read, an empty file,
+  both variables set, a character a token cannot have) is an error in the
+  log at startup, naming where the value came from, and the monitoring token
+  stays off; the rest of DBTrail,
+  capture included, starts as usual. `GET /api/capabilities` keeps saying so
+  to a full-access session after the log has scrolled away:
+  `auth.monitoring_token` is `"on"`, `"off"` (none set) or
+  `"invalid: <reason>"`, and while it is off a request refused with a Bearer
+  token that matches nothing logs an error naming the reason (a browser tab
+  whose session expired sends one too), at most once
+  a minute. A scoped session, the monitoring token included, is
+  not told.
+- The web interface compares SHA-256 digests of it and never writes it to
+  disk. Audit records name its requests `monitoring-token`.
 
 ### External login providers
 

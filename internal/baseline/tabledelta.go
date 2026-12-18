@@ -1358,7 +1358,7 @@ func WriteTableDeltaPair(base string, seq int, cols []Column, md map[string]stri
 	if _, err := WritePosdel(posdel, md, dead); err != nil {
 		return err
 	}
-	uw, err := NewWriter(upsPath, upsCols, WriterConfig{Compression: "zstd", RowGroupSize: 500_000, Metadata: md})
+	uw, err := NewWriter(upsPath, upsCols, WriterConfig{Compression: "zstd", RowGroupSize: DefaultRowGroupSize, Metadata: md})
 	if err != nil {
 		return err
 	}
@@ -1379,7 +1379,7 @@ func WritePosdel(path string, md map[string]string, dead []int64) (n int64, retE
 	if err != nil {
 		return 0, fmt.Errorf("internal: posdel schema: %w", err)
 	}
-	pw, err := NewWriter(path, posCols, WriterConfig{Compression: "zstd", RowGroupSize: 500_000, Metadata: md})
+	pw, err := NewWriter(path, posCols, WriterConfig{Compression: "zstd", RowGroupSize: DefaultRowGroupSize, Metadata: md})
 	if err != nil {
 		return 0, fmt.Errorf("create table delta %s: %w", path, err)
 	}

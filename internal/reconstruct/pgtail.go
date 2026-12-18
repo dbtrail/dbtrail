@@ -637,7 +637,7 @@ func (t *PGTail) write(path string, keys []string) (rows int64, retErr error) {
 	tmp := path + ".tmp"
 	w, err := newParquetTableWriter(tmp, upsCols, map[string]string{
 		baseline.MetaKeyLastEventID: fmt.Sprint(t.fold.LastEventID),
-	})
+	}, false, true)
 	if err != nil {
 		return 0, err
 	}

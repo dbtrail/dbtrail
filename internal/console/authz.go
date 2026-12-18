@@ -402,6 +402,17 @@ func (s *Server) authzMiddleware(next http.Handler) http.Handler {
 		}
 		perm, classified := permForRoute(r.Method, r.URL.Path)
 		if !classified {
+			// The monitoring token is a program polling fixed URLs: an
+			// unclassified path from it is a typo in its configuration (GET
+			// /api/server), not a route someone forgot to classify, so it
+			// answers what the program got wrong and logs a warning instead of
+			// an error. Still fail closed: the handler never runs.
+			if authKindFrom(r.Context()) == authKindMonitoring {
+				slog.Warn("console: monitoring token asked for a path that is no /api route", "method", r.Method, "path", r.URL.Path, "actor", consoleActor(r))
+				recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": "unclassified_route"})
+				writeJSONError(w, http.StatusNotFound, monitoringNoRouteMessage)
+				return
+			}
 			// Every /api route must be classified; an omission must not silently
 			// grant a scoped session access it was never evaluated for.
 			slog.Error("console: unclassified /api route refused for a scoped session (fail closed)", "method", r.Method, "path", r.URL.Path)
@@ -413,8 +424,12 @@ func (s *Server) authzMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		slog.Warn("console: request denied by session policy", "method", r.Method, "path", r.URL.Path, "missing_permission", string(perm))
+		slog.Warn("console: request denied by session policy", "method", r.Method, "path", r.URL.Path, "missing_permission", string(perm), "actor", consoleActor(r))
 		recordConsoleDeny(r, "authz.denied", string(perm), nil)
+		if authKindFrom(r.Context()) == authKindMonitoring {
+			writeJSONError(w, http.StatusForbidden, monitoringPermissionMessage(perm))
+			return
+		}
 		writeJSONError(w, http.StatusForbidden, "forbidden: your role lacks the "+string(perm)+" permission")
 	})
 }

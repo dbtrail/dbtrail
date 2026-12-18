@@ -310,24 +310,6 @@ When a scheduled snapshot update is refused for tables changed by a statement th
 - Environment variable: `BINTRAIL_BASELINE_REREAD_REFUSED_TABLES`
 - Read by: watch.
 
-### `port-feed-s3`
-
-An S3 prefix of its own where watch publishes a server's newest snapshot, for the SQL port's replicas to copy to their own disk, under &lt;prefix&gt;/&lt;server id&gt;/: after each snapshot update and each full read this daemon makes (scheduled updates, the refresh interval, a full read). A server this daemon makes no snapshots for is not published. Only the files whose checksum changed are sent; the others are copied by S3 from the snapshot before. Older snapshots are removed (see BINTRAIL_PORT_FEED_KEEP_FOR), so it must never be a backup destination: watch refuses a prefix that overlaps one.
-
-- Default: off: nothing is published.
-- Example: `port-feed-s3 = s3://acme-dbtrail/port-feed/`
-- Environment variable: `BINTRAIL_PORT_FEED_S3`
-- Read by: watch.
-
-### `port-feed-keep-for`
-
-With BINTRAIL_PORT_FEED_S3: besides the newest 2, every snapshot of a server younger than this stays in the prefix, so a replica copying a large snapshot from nothing can finish before it is removed. Each kept snapshot is a full copy in the bucket: with updates every 5 minutes, 30m keeps about 7 per server (an estimate). Raise it for very large copies or slow networks. 0 keeps only the newest 2.
-
-- Default: 30m.
-- Example: `port-feed-keep-for = 6h`
-- Environment variable: `BINTRAIL_PORT_FEED_KEEP_FOR`
-- Read by: watch.
-
 ### `key-index`
 
 During a snapshot refresh that writes table deltas, finds the changed rows through a small key index file kept beside each table (&lt;table&gt;.keyidx), building it when missing, instead of scanning the whole table file. 0, false, no or off turns it off: every refresh scans the file and no key index is built.
@@ -654,6 +636,25 @@ A fixed access token of your own choosing, for scripts and automation; people lo
 - Environment variable: `BINTRAIL_CONSOLE_TOKEN`
 - Read by: watch, serve, router, pg-router, dbtrail.
 - Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
+### `console-monitoring-token`
+
+A read-only token for monitoring programs, sent as a bearer token: GET requests under /api/ with the servers:read and status:read permissions only (such as the server list and each server's capture state), refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start: a change takes effect at the next restart, and the old value works until then. When it equals console-token or the managed MCP token, the web interface does not start, and under watch neither does capture. A value that cannot be used (a space or a character that is not printable ASCII inside it, among others) is a startup warning and the token stays off. Secret.
+
+- Default: none: no monitoring token.
+- Example: `console-monitoring-token = REPLACE_WITH_A_LONG_RANDOM_TOKEN`
+- Environment variable: `BINTRAIL_CONSOLE_MONITORING_TOKEN`
+- Read by: watch, serve.
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
+### `console-monitoring-token-file`
+
+File that holds console-monitoring-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is a startup warning and the monitoring token stays off.
+
+- Default: none.
+- Example: `console-monitoring-token-file = /run/secrets/monitoring_token`
+- Environment variable: `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE`
+- Read by: watch, serve.
 
 ### `console-url`
 
@@ -1021,24 +1022,6 @@ When the router is stopped (SIGTERM), how long the statements still running have
 - Environment variable: `BINTRAIL_ROUTER_DRAIN_TIMEOUT`
 - Read by: router.
 
-### `router-port-feed-s3`
-
-The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_ROUTER_PORT_FEED_DIR, the router keeps its own copy of each of its servers on its own disk, brought from &lt;prefix&gt;/&lt;server id&gt;/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.
-
-- Default: off: the copies are read from the state folder.
-- Example: `router-port-feed-s3 = s3://acme-dbtrail/port-feed/`
-- Environment variable: `BINTRAIL_ROUTER_PORT_FEED_S3`
-- Read by: router.
-
-### `router-port-feed-dir`
-
-With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
-
-- Default: none: required with BINTRAIL_ROUTER_PORT_FEED_S3.
-- Example: `router-port-feed-dir = /var/lib/dbtrail-router/copies`
-- Environment variable: `BINTRAIL_ROUTER_PORT_FEED_DIR`
-- Read by: router.
-
 ### `router-statement-table`
 
 When true, the router keeps a table of every statement shape each side answered (how many times, how long, how many failed; values blanked but table and column names kept) and publishes it on the metrics address' /status. Whoever reaches that address, with router-status-token when one is set, can read the table and column names your clients query.
@@ -1165,24 +1148,6 @@ When the PostgreSQL router is stopped (SIGTERM), how long the statements still r
 - Default: 30s.
 - Example: `pg-router-drain-timeout = 20s`
 - Environment variable: `BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT`
-- Read by: pg-router.
-
-### `pg-router-port-feed-s3`
-
-The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_PG_ROUTER_PORT_FEED_DIR, the PostgreSQL router keeps its own copy of each of its servers on its own disk, brought from &lt;prefix&gt;/&lt;server id&gt;/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.
-
-- Default: off: the copies are read from the state folder.
-- Example: `pg-router-port-feed-s3 = s3://acme-dbtrail/port-feed/`
-- Environment variable: `BINTRAIL_PG_ROUTER_PORT_FEED_S3`
-- Read by: pg-router.
-
-### `pg-router-port-feed-dir`
-
-With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.
-
-- Default: none: required with BINTRAIL_PG_ROUTER_PORT_FEED_S3.
-- Example: `pg-router-port-feed-dir = /var/lib/dbtrail-pg-router/copies`
-- Environment variable: `BINTRAIL_PG_ROUTER_PORT_FEED_DIR`
 - Read by: pg-router.
 
 ### `pg-router-memory-wait`

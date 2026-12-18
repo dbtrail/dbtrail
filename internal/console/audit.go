@@ -38,6 +38,9 @@ func consoleActor(r *http.Request) string {
 	if local, _ := r.Context().Value(localCLICtxKey{}).(bool); local {
 		return localCLIActor
 	}
+	if authKindFrom(r.Context()) == authKindMonitoring {
+		return monitoringTokenActor
+	}
 	if authKindFrom(r.Context()) != authKindSession {
 		return tokenActor
 	}

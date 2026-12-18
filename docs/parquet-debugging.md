@@ -164,6 +164,26 @@ ambiguous between the database and the schema and the load stops with
 Before #2013 the views were called `state_<schema>_<table>` (`state_shop_orders`).
 Those names are gone; regenerate the file and use the source names.
 
+### Comments on the views
+
+The file ends with `COMMENT ON VIEW` and `COMMENT ON COLUMN` statements. They
+say what each view holds: a table view has the rows at one point in time and
+no history, and a row removed by a `DELETE` statement is found in `events` as a
+`DELETE` with the old row in `row_before` (rows removed by `TRUNCATE`, or by a
+foreign-key cascade on a source that does not log the cascaded rows, are not
+there). When `events` reads only the archives, or only the index, the comments
+say what it may be missing. The `events` columns you filter on (`event_type`,
+`schema_name`, `table_name`, `pk_values`, the JSON row images) say how to read
+them. Tools and assistants that read DuckDB comments to write SQL pick these
+up; you can read them yourself:
+
+```sql
+SELECT schema_name, view_name, comment FROM duckdb_views() WHERE comment IS NOT NULL;
+SELECT table_name, column_name, comment FROM duckdb_columns() WHERE comment IS NOT NULL;
+```
+
+They run after every view is created, so a comment that fails costs no view.
+
 ### Several servers in one DuckDB session
 
 A view is named after its schema and table, not after its server. Load the
@@ -535,6 +555,38 @@ SELECT * FROM parquet_metadata('/mnt/archives/bintrail_id=abc123de-0000-0000-000
 
 Shows row group count, row counts per group, compression codec, and sizes. This helps diagnose performance issues — many small row groups or uncompressed files can slow queries.
 
+### Text column encodings in snapshot files
+
+In a MySQL table's snapshot file (written by `bintrail baseline`, a full
+backup, or a table that reconstruct rewrites), a CHAR, VARCHAR, ENUM or SET
+column whose values repeat is written with a dictionary (`RLE_DICTIONARY`).
+The writer reads the table's first rows, up to 100,000 rows or 16 MB of
+them, whichever comes first, and gives a column a dictionary when its
+distinct values are at most half of its non-NULL values. A column that is
+NULL in every row read gets none. The choice holds for the whole file. Every
+other text column is written with `DELTA_LENGTH_BYTE_ARRAY`, as are the
+archive files, the files of a refresh (`.upserts`, `.posdel`) and older
+snapshot files.
+
+The encoding does not change the column's type: DuckDB reads it as
+`VARCHAR` either way, and one table's chain can mix files written with and
+without dictionaries. To see which columns got one:
+
+```sql
+SELECT path_in_schema, encodings
+FROM parquet_metadata('/data/baselines/2026-12-16T00-00-00Z/shop/orders.parquet')
+WHERE row_group_id = 0;
+```
+
+A dictionary makes filters and groupings on such a column faster: on a
+2,000,000-row table, `WHERE status = 'refunded'` took 0.005 s instead of
+0.018 s and `GROUP BY status` 0.057 s instead of 0.080 s, with DuckDB 1.5.6
+on two threads. It usually makes the file smaller too (5.9% in that test),
+because each row stores a small index instead of the text. A column whose
+values repeat in the first rows and almost never after keeps its dictionary
+and comes out larger than without one: 21% for that column in the same
+test.
+
 These functions also work with S3 paths (after loading `httpfs`):
 
 ```sql
@@ -566,22 +618,66 @@ DuckDB pushes certain filters into the Parquet reader so it can skip entire row 
 | `event_timestamp >= ?` / `<= ?` | Yes | Effective when data is sorted by timestamp (DBTrail writes in timestamp order) |
 | `schema_name = ?` | Yes | Pushed as a predicate on the string column |
 | `table_name = ?` | Yes | Same as above |
-| `pk_values = ?` | Partial | Pushed down, but row groups contain many distinct PKs so few groups are skipped |
+| `pk_values = ?` | Yes, through the bloom filter | Min/max cannot skip groups here (every group holds keys from the whole range), but archive files carry a bloom filter on `pk_values` and DuckDB skips each group whose filter says the key is absent. Files written before the filter was added are scanned in full |
+| `pk_values IN (...)` | Partial | DuckDB 1.5.6 does not check the bloom filter for `IN`, so every group of every file in the range is read |
 | `event_type = ?` | Yes | Small cardinality (0/1/2) — effective at skipping groups with only one type |
 | `json_contains(changed_columns, ?)` | No | Function call — evaluated post-scan |
 | Hive partition keys (`event_date`, `event_hour`) | Yes | DuckDB skips entire files that don't match |
 
 To see whether pushdown is happening, check the `EXPLAIN ANALYZE` output for `PARQUET_SCAN` filters vs. `FILTER` operators above it. Filters listed in the `PARQUET_SCAN` node are pushed down; filters in a separate `FILTER` node are applied post-scan.
 
+### Bloom filter on `pk_values`
+
+Archive files written by `bintrail rotate` carry a split-block bloom filter on `pk_values` in every row group, at 10 bits per value. A file's events are in `event_id` order, so the events for one row are spread across the whole hour and the min/max statistics of `pk_values` cannot rule out any row group. The bloom filter can: for `pk_values = '...'`, DuckDB reads each group's filter and skips the group when the key is not in it. The filter does not change results, only how much is read. A false positive (about 1% at 10 bits per value) means a group is read for nothing.
+
+What it does on 1,000,000-event hour files (9 row groups each), DuckDB 1.5.6, `bintrail query --pk` over 8 archived hours for a row changed in one of them:
+
+| Where the archive is | Threads | Without filter | With filter |
+|---|---|---|---|
+| Local disk | 2 | 422 ms | 190 ms |
+| Local disk | 8 | 242 ms | 190 ms |
+| S3, `--ultrafast` | 2 | 5.0 s | 2.2 s |
+| S3, `--ultrafast` | 8 | 1.8 s | 0.9 s |
+
+Each hour file is 3.3% larger (1.25 MB on a 38 MB file). A row changed in every hour gains less, since most row groups do hold it: 604 ms instead of 694 ms at 2 threads on local disk.
+
+The default S3 read (without `--ultrafast`) downloads each hour file whole before DuckDB opens it, so DuckDB's own use of the filter saves nothing there. Instead, for a read by key (`--pk`, or `--pks` when every key is ruled out), DBTrail first reads each file's footer with a ranged GET, then for every row group the filter header and the one 32-byte block of the filter the key hashes to, and does not download a file whose filters rule the key out in every row group. A file without a filter, a row group without one, or any footer or filter that cannot be read or does not parse is downloaded as before. Measured on 24 hour files of 1,000,000 events (9 row groups each), same region, `bintrail query --pk` over the day, median of 5 (11 for the last row):
+
+| Key | Threads | Before | After | Files downloaded |
+|---|---|---|---|---|
+| Changed in 2 of the 24 hours | 2 | 5.06 s | 1.17 s | 3 (one false positive) |
+| Changed in 2 of the 24 hours | 8 | 5.08 s | 1.20 s | 3 |
+| Not in the archive | 2 | 5.05 s | 0.47 s | 0 |
+| Not in the archive | 8 | 5.06 s | 0.57 s | 0 |
+| In every hour, last row group | 2 | 5.24 s | 5.28 s | 24 |
+| In every hour, last row group | 8 | 5.13 s | 5.26 s | 24 |
+
+With half of the hours written before the filter existed, those hours are always downloaded: the row changed in 2 hours took 3.1 s instead of 5.0 s.
+
+Baselines do not carry the filter. They are written in primary-key order, so min/max already leaves one candidate row group per key. Measured on a 2,000,000-row baseline: a filter on `id` made the file 11% larger, a lookup of an existing key took the same time and read more bytes, and a lookup of a missing key saved 0.3 ms.
+
+Check whether a file has the filter, and what it says for one key:
+
+```sql
+-- bloom_filter_offset is NULL in files written before the filter was added
+SELECT row_group_id, bloom_filter_offset
+FROM parquet_metadata('events.parquet')
+WHERE path_in_schema = 'pk_values';
+
+-- true: the key is certainly not in that row group, which DuckDB skips
+SELECT row_group_id, bloom_filter_excludes
+FROM parquet_bloom_probe('events.parquet', 'pk_values', '42');
+```
+
 ### Tips for diagnosing slow queries
 
 1. **Add time range filters**: Always include `event_timestamp` (or Hive partition key) bounds. Without them, DuckDB reads every Parquet file.
 
-2. **Check row group size**: Archives written with very small row groups (< 10,000 rows) produce excessive per-group overhead. The default `--row-group-size` in DBTrail is large enough to avoid this. Check with `parquet_metadata()`.
+2. **Check row group size**: Archives written with very small row groups (< 10,000 rows) produce excessive per-group overhead. DBTrail writes 122,880 rows per group, DuckDB's own default (files written before that have 500,000), which avoids this. Check with `parquet_metadata()`.
 
 3. **Reduce file count**: Scanning thousands of small files is slower than fewer large ones. If you have many hourly partitions archived, consider the Hive partition filters (`event_date`, `event_hour`) to narrow the scan.
 
-4. **Profile PK lookups**: PK lookups (`pk_values = '...'`) can't use an index (Parquet has no indexes), so they scan all row groups. Combine with a time range to limit the scan:
+4. **Profile PK lookups**: Parquet has no indexes. A lookup by `pk_values = '...'` skips the row groups whose bloom filter rules the key out (see above) and reads the rest, and it reads every file in the range. Combine it with a time range to limit the files:
 
    ```sql
    EXPLAIN ANALYZE

@@ -257,7 +257,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 
 	rowGroupSize := cfg.RowGroupSize
 	if rowGroupSize <= 0 {
-		rowGroupSize = 500_000
+		rowGroupSize = DefaultRowGroupSize
 	}
 	compression := cfg.Compression
 	if compression == "" {
@@ -411,6 +411,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				Compression:  compression,
 				RowGroupSize: rowGroupSize,
 				Metadata:     md,
+				// The repeating text columns of a MySQL table get a
+				// dictionary (#3656).
+				TextDictionary: true,
 			}
 
 			n, err := processTable(ctx, tf, outPath, writerCfg)

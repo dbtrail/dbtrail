@@ -184,7 +184,7 @@ func paged2207(t *testing.T, st state2207, tuning duckdbutil.Tuning) {
 	defer ddb.Close()
 	applyDuckDBTuning(context.Background(), ddb, tuning)
 	lit := "'" + strings.ReplaceAll(st.Tables[0].Base, "'", "''") + "'"
-	const page = ParquetWriterRowGroupSize
+	const page = defaultScanPageRows
 	pageQ := func(lo int) string {
 		return fmt.Sprintf("SELECT * EXCLUDE (file_row_number) FROM read_parquet(%s, file_row_number = true) WHERE file_row_number >= %d AND file_row_number < %d", lit, lo, lo+page)
 	}

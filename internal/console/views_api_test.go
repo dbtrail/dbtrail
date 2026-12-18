@@ -43,7 +43,9 @@ func TestViewsAPI_servesADownloadableSQLFile(t *testing.T) {
 	}
 
 	sql := string(body)
-	for _, want := range []string{`CREATE OR REPLACE VIEW "shop"."orders"`, `CREATE OR REPLACE VIEW "shop"."users"`} {
+	for _, want := range []string{`CREATE OR REPLACE VIEW "shop"."orders"`, `CREATE OR REPLACE VIEW "shop"."users"`,
+		// The download is a file a person loads: it describes its views.
+		`COMMENT ON VIEW "shop"."orders" IS`, `COMMENT ON VIEW "shop"."users" IS`} {
 		if !strings.Contains(sql, want) {
 			t.Errorf("generated SQL is missing %s:\n%s", want, sql)
 		}

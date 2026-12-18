@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
@@ -101,32 +100,6 @@ func (r *Registry) CopyMirrorDir(entry ServerEntry) string {
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSuffix(entry.BaselineS3, "/")))
 	return filepath.Join(r.CopyMirrorRoot(), entry.ID, hex.EncodeToString(sum[:8]))
-}
-
-// PortFeedMirrorDir is the folder a router keeps server id's copy in, brought
-// from the port feed (#3585): <root>/<id>. "" when root is "" or the id
-// cannot be one folder name (plainPathSegment, as CopyMirrorDir refuses it):
-// the router then has no copy of that server, and never reads another
-// folder in its place.
-func PortFeedMirrorDir(root, id string) string {
-	if root == "" || !plainPathSegment(id) {
-		return ""
-	}
-	return filepath.Join(root, id)
-}
-
-// RegistryServerIDs is the ids of the servers in the registry, sorted: the
-// servers a router that reads the port feed keeps a copy of (#3585).
-func (s *Server) RegistryServerIDs() []string {
-	if s == nil || s.cm == nil || s.cm.reg == nil {
-		return nil
-	}
-	var out []string
-	for _, e := range s.cm.reg.List() {
-		out = append(out, e.ID)
-	}
-	slices.Sort(out)
-	return out
 }
 
 // CopyMirrorOff reports whether entry's mirror is switched off: it would have

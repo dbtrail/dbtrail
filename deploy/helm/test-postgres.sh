@@ -177,7 +177,7 @@ while read -r o; do has "$all" "- $o"; done <<<"$options"
 
 # Every environment variable the chart sets by a fixed name is one of the
 # compose file's, or on this list.
-only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST "
+only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE "
 for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$all" | sort -u); do
   grep -q "^      $v: " "$compose" || [[ "$only_here" == *" $v "* ]] || fail "$v is not in $compose"
 done
@@ -292,7 +292,7 @@ done
 # The PostgreSQL port in pods of its own (port.replicas, #3585).
 # doc <render> <kind> <name>: that one object of the render.
 doc() { awk -v k="kind: $2" -v n="  name: $3" 'BEGIN { RS = "\n---\n" } index($0, k "\n") && index($0, "\n" n "\n")' <<<"$1"; }
-nopw() { grep -v -- '-password: ' <<<"$1"; }
+nopw() { grep -v -e '-password: ' -e '^  monitoring-token: ' <<<"$1"; }
 # 0, the default, renders as before: the same as nothing set, the router in
 # dbtrail-0 with its status on 127.0.0.1, and nothing of the router pods.
 r0=$(helm template t "$chart" --set port.replicas=0)
@@ -398,6 +398,97 @@ hasnot "$all" "$tok"
 hasnot "$r1" "router-token"
 hasnot "$r1" "router_status_token"
 if grep -qE 'secretName: t$|index-password' <<<"$dep"; then fail "a router pod mounts the Secret with the index password"; fi
+# The read-only monitoring token: a key of the Secret, made and read back like
+# the passwords, sent to the web interface only as a file from a volume of its
+# own that is optional (a Secret of yours without the key starts all the same,
+# with the token off), never to a router.
+mon=/run/monitoring-token/monitoring-token
+monmount="- {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}"
+has "$secret_tpl" '"port-password" "monitoring-token" }}'
+count "$all" "  monitoring-token: " 1
+montok=$(sed -n 's/^  monitoring-token: //p' <<<"$all" | base64 -d)
+[[ "$montok" =~ ^[A-Za-z0-9]{32}$ ]] || fail "the monitoring token is not 32 letters and digits"
+for m in "all:t:$all" "ext:mine:$ext" "replicas:t:$(helm template t "$chart" --set port.replicas=2)"; do
+  label=${m%%:*}; rest=${m#*:}; sname=${rest%%:*}; r=${rest#*:}
+  count "$r" "BINTRAIL_CONSOLE_MONITORING_TOKEN" 1
+  count "$r" "$monmount" 1
+  count "$r" "optional: true" 1
+  sts=$(doc "$r" StatefulSet t)
+  c=$(ctr "$sts" console)
+  grep -A1 'name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: $mon" || fail "$label: the web interface does not read the monitoring token file"
+  grep -qF -- "$monmount" <<<"$c" || fail "$label: the web interface does not mount the monitoring token"
+  v=$(ctr "$sts" monitoring-token)
+  for w in "secretName: $sname" "optional: true" "defaultMode: 0440" "- {key: monitoring-token, path: monitoring-token}"; do
+    grep -qF -- "$w" <<<"$v" || fail "$label: the monitoring token's volume has no \"$w\""
+  done
+  for k in router web-login status-token; do
+    if grep -qF monitoring <<<"$(ctr "$sts" $k)"; then fail "$label: $k sees the monitoring token"; fi
+  done
+  if grep -qF monitoring <<<"$(doc "$r" Deployment t-router)"; then fail "$label: the router pods see the monitoring token"; fi
+done
+for k in BINTRAIL_CONSOLE_MONITORING_TOKEN BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE; do
+  refused "console.env: $k is not set here: the web interface reads the monitoring token from the key monitoring-token of the Secret" --set console.env.$k=x
+done
+has "$notes" "get secret t -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || { echo 'no monitoring-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }"
+if grep -qE '^[[:space:]]*monitoring-token: ' <<<"$notes"; then fail "the notes hold a monitoring-token data line"; fi
+has "$(helm template t "$tmp/c" --set existingSecret=mine --show-only templates/notes.yaml)" "get secret mine -o jsonpath='{.data.monitoring-token}'"
+# An upgrade keeps the key, and adds it to a Secret made before it: the
+# Secret rendered with lookup replaced by what it would read back.
+upg() { # upg <dir> <dict args>
+  rm -rf "${tmp:?}/$1"; cp -R "$chart" "$tmp/$1"
+  sed -i.bak 's|(lookup "v1" "Secret" .Release.Namespace .Release.Name).data|(dict '"$2"')|' "$tmp/$1/templates/secret.yaml"
+  grep -qF "(dict $2)" "$tmp/$1/templates/secret.yaml" || fail "upg: the lookup in secret.yaml was not replaced"
+  helm template t "$tmp/$1" --show-only templates/secret.yaml
+}
+u=$(upg up1 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y"')
+for w in "index-password: aW5k" "web-password: d2Vi" "port-password: cG9y"; do count "$u" "$w" 1; done
+[[ "$(sed -n 's/^  monitoring-token: //p' <<<"$u" | base64 -d)" =~ ^[A-Za-z0-9]{32}$ ]] || fail "an upgrade from a Secret without monitoring-token does not add one of 32 letters and digits"
+u=$(upg up2 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y" "monitoring-token" "bW9u"')
+count "$u" "  monitoring-token: bW9u" 1
+# The words after install name the key and never hold its value, and the
+# command says so when the key is missing instead of printing an empty line.
+notes_src=$(cat "$chart/templates/NOTES.txt")
+hasnot "$notes_src" "lookup"
+hasnot "$notes_src" "b64dec"
+monline=$(grep -F "{.data.monitoring-token}" <<<"$notes" | sed 's/^ *//')
+mkdir -p "$tmp/bin"; printf '#!/bin/sh\n[ -n "$KFAIL" ] && { echo "error: secrets is forbidden" >&2; exit 1; }\nprintf %%s "$FAKE"\n' >"$tmp/bin/kubectl"; chmod +x "$tmp/bin/kubectl"
+monmsg="no monitoring-token read: the Secret has no such key (the token is off), or kubectl failed above"
+# notesrun <FAKE> <KFAIL>: sets so (stdout), se (stderr) and rc of the notes' command.
+notesrun() { rc=0; so=$(FAKE=$1 KFAIL=$2 PATH="$tmp/bin:$PATH" sh -c "$monline" 2>"$tmp/se") || rc=$?; se=$(cat "$tmp/se"); }
+notesrun "$(printf 'tok123' | base64)" ""
+[ "$so" = tok123 ] && [ "$rc" = 0 ] && [ -z "$se" ] || fail "the notes' command with the key: stdout '$so', exit $rc, stderr '$se'"
+notesrun "" ""
+[ -z "$so" ] && [ "$rc" != 0 ] && [ "$se" = "$monmsg" ] || fail "the notes' command without the key: stdout '$so', exit $rc, stderr '$se'"
+notesrun "" 1
+[ -z "$so" ] && [ "$rc" != 0 ] && [ "$se" = "error: secrets is forbidden"$'\n'"$monmsg" ] || fail "the notes' command when kubectl fails: stdout '$so', exit $rc, stderr '$se'"
+# The variables only the chart sets are ones DBTrail reads.
+for v in $only_here; do
+  [[ $v == BINTRAIL_* ]] || continue
+  grep -rqF --include='*.go' --exclude='*_test.go' "\"$v\"" ../../consoleapp ../../internal || fail "$v is read by nothing in consoleapp or internal"
+done
+# The Secret's files are 0440: readable by the containers' group.
+count "$all" "fsGroup: 999" 2
+count "$ext" "fsGroup: 999" 1
+# A Secret of yours whose monitoring-token is one of its passwords is refused
+# where lookup reads the cluster (helm template cannot: lookup replaced here).
+ck() { # ck <dict args> <helm args...>: render with existingSecret's lookup given
+  local d=$1; shift
+  rm -rf "${tmp:?}/ck"; cp -R "$chart" "$tmp/ck"
+  sed -i.bak 's|(lookup "v1" "Secret" .Release.Namespace .Values.existingSecret).data|(dict '"$d"')|' "$tmp/ck/templates/checks.yaml"
+  grep -qF "(dict $d)" "$tmp/ck/templates/checks.yaml" || fail "ck: the lookup in checks.yaml was not replaced"
+  helm template t "$tmp/ck" "$@" 2>&1
+}
+pw='"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y"'
+for kv in index-password:aW5k web-password:d2ViCg== port-password:cG9y; do
+  if out=$(ck "$pw \"monitoring-token\" \"${kv#*:}\"" --set existingSecret=mine); then
+    fail "existingSecret with monitoring-token equal to ${kv%%:*} renders"
+  else
+    grep -qF "existingSecret: the key monitoring-token of the Secret mine is the same as its ${kv%%:*}" <<<"$out" || fail "monitoring-token equal to ${kv%%:*} is refused without saying so: $out"
+  fi
+done
+ck "$pw \"monitoring-token\" \"bW9u\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a monitoring-token of its own is refused"
+ck "$pw" --set existingSecret=mine >/dev/null || fail "existingSecret without monitoring-token is refused"
+ck "$pw \"monitoring-token\" \"cG9y\"" >/dev/null || fail "the chart's own Secret is checked as if it were existingSecret"
 # The certificate: the chart's own, one for every router pod, for the port's
 # Service names, its key the certificate's.
 csec=$(doc "$r1" Secret t-port-tls)

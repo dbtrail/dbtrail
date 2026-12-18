@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -153,7 +152,6 @@ func addPGRouterFlags(cmd *cobra.Command) {
 	f.Int64("scan-rows", pgshim.DefaultScanRows, "With a server's forwarding user, a statement the copy answers as PostgreSQL does goes to the copy when a sequential scan in its plan on the source (any Seq Scan node, at any depth) is estimated at this many rows or more, whatever its cost. 0 turns this rule off. Env BINTRAIL_PG_ROUTER_SCAN_ROWS.")
 	f.String("max-wait", "", "How long a statement waits for its turn when every worker is busy, e.g. 30s or 2m; past it the client gets an error (53000) to run it again, and the statement is not sent to the source. Empty or 0: no limit of its own, and the five minutes one statement may take, its wait included, is what ends it. Env BINTRAIL_PG_ROUTER_MAX_WAIT.")
 	f.String("drain-timeout", defaultDrainTimeout.String(), "When the router is stopped (SIGTERM), how long the statements still running have to finish, e.g. 30s or 2m. It first reports itself not ready (/readyz), takes no new connections and tells the idle ones the server is shutting down (57P01); past this time each statement still running is stopped and its client gets 57P01 (admin_shutdown). 0: stop them at once, still with 57P01. A second SIGTERM stops them at once too. Whatever stops the router (docker compose's stop_grace_period, Kubernetes' terminationGracePeriodSeconds, systemd's TimeoutStopSec) must wait a few seconds longer than this. Env BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT.")
-	addFeedMirrorFlags(cmd, "BINTRAIL_PG_ROUTER_PORT_FEED_S3", "BINTRAIL_PG_ROUTER_PORT_FEED_DIR")
 	f.Int("sql-port-max-rows", defaultPGRouterMaxRows, "Most rows one statement returns; a result with more is refused, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
 }
 
@@ -197,9 +195,6 @@ type pgRouterSettings struct {
 	// DrainTimeout is how long running statements have to finish when the
 	// router is stopped (port_drain.go, #3585).
 	DrainTimeout time.Duration
-	// Feed is where the router brings its copies from (port_feed_mirror.go,
-	// #3585); off, it reads them from the state folder.
-	Feed feedMirrorSettings
 }
 
 // pgRouterSettingsFrom resolves the flags with the environment, a flag
@@ -244,10 +239,6 @@ func pgRouterSettingsFrom(cmd *cobra.Command) (pgRouterSettings, error) {
 	}
 	if st.ServersFile == "" {
 		st.ServersFile = console.DefaultRegistryPath()
-	}
-	var feedErr error
-	if st.Feed, feedErr = feedMirrorFromFlags(cmd, "BINTRAIL_PG_ROUTER_PORT_FEED_S3", "BINTRAIL_PG_ROUTER_PORT_FEED_DIR", filepath.Dir(st.ServersFile)); feedErr != nil {
-		return st, feedErr
 	}
 	listenName := "--listen"
 	if !f.Changed("listen") && os.Getenv("BINTRAIL_PG_ROUTER_LISTEN") != "" {
@@ -505,7 +496,7 @@ func pgRouterStartupLines(st pgRouterSettings, memory, memoryFrom string, memory
 	}
 	b.WriteString(drainLine("PostgreSQL router", st.DrainTimeout, "57P01 (admin_shutdown)"))
 	if st.StatusAddr != "" {
-		fmt.Fprintf(&b, "PostgreSQL router: http://%s%s answers 200 while the port is open and the PostgreSQL servers' copies can be read here %s, and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", st.StatusAddr, readyzPath, readyzCopiesWords(st.Feed.on()))
+		fmt.Fprintf(&b, "PostgreSQL router: http://%s%s answers 200 while the port is open and the PostgreSQL servers' copies can be read here (one that cannot among others is only logged), and 503 with the reasons when it cannot or the router is stopping: point a load balancer's or Kubernetes' readiness check at it.\n", st.StatusAddr, readyzPath)
 	}
 	return b.String()
 }
@@ -553,7 +544,7 @@ func pgSharedSettings(st pgRouterSettings) routerSettings {
 	return routerSettings{
 		Token: st.Token, ServersFile: st.ServersFile, AuthFile: st.AuthFile, MCPTokenFile: st.MCPTokenFile,
 		SQLMemory: st.SQLMemory, SQLPortMaxRows: st.SQLPortMaxRows, MaxWait: st.MaxWait,
-		WorkerSpillRoom: pgWorkerSpillRoom, Feed: st.Feed,
+		WorkerSpillRoom: pgWorkerSpillRoom,
 	}
 }
 
@@ -655,24 +646,10 @@ func runPGRouter(cmd *cobra.Command, _ []string) error {
 	startPGPortStatusLog(ctx, func() map[string]pgRouterServerNumbers { return routes.doc(st.Listen).Servers }, srv.ServerName)
 	port := &pgRouterPort{srv: srv, addr: st.Listen, maxConns: st.MaxConns, poll: console.DefaultFollowInterval, out: os.Stderr, tls: served.Config,
 		sources: newPGSourceSlots(st.MaxSourceConns), routes: routes, cost: &st.Cost, lanes: lanes, drain: drain}
-	// The copies from the port feed, with or without a status address:
-	// statements read them either way. This port's servers are the
-	// PostgreSQL ones.
-	feed := newFeedMirror(st.Feed, srv, srv.SourceIsPostgres)
-	if feed != nil {
-		fctx, stopFeed := context.WithCancel(ctx)
-		feedDone := make(chan struct{})
-		go func() { defer close(feedDone); feed.run(fctx) }()
-		// Once the port is done: rounds still running are stopped and
-		// waited for, so none is cut by the process ending under it (a
-		// stopped round leaves a download the next start goes on with).
-		defer func() { stopFeed(); <-feedDone }()
-	}
-	fmt.Fprint(os.Stderr, feedMirrorStartLine(st.Feed, "BINTRAIL_PG_ROUTER_PORT_FEED_S3", os.Getenv("BINTRAIL_PORT_FEED_S3") != ""))
 	if st.StatusAddr != "" {
 		last := &routerCopySnapshots{}
 		routes.copies = last
-		ready := &portReadiness{drain: drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last, feed: feed}
+		ready := &portReadiness{drain: drain, listening: port.listening, settingsReadAt: srv.FollowedFilesReadAt, copies: last}
 		// Kept up until the drain is over: /readyz says not ready through it.
 		defer startPGRouterStatus(st.StatusAddr, map[string]http.Handler{
 			"GET " + routerStatusPath: pgRouterStatusHandler(routes, st.Listen),

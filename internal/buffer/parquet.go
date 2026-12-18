@@ -24,7 +24,7 @@ func WriteParquet(rows []query.ResultRow, outputPath, compression string) (int64
 
 	cfg := baseline.WriterConfig{
 		Compression:  compression,
-		RowGroupSize: 500_000,
+		RowGroupSize: baseline.DefaultRowGroupSize,
 		Metadata: map[string]string{
 			"bintrail.buffer.timestamp": time.Now().UTC().Format(time.RFC3339),
 			"bintrail.buffer.version":   "1.0.0",

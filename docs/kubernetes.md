@@ -181,6 +181,63 @@ A password changed in the web interface stays, and the Secret then holds the old
 one. Behind an Ingress, terminate TLS there and name its host in
 `console.allowedHosts`.
 
+**A read-only token for monitoring programs.** A program that watches capture
+(a dashboard, an operator's plugin) does not need the `admin` login. The key
+`monitoring-token` of the Secret reads the server list and each server's
+capture state, and nothing else: `GET` requests only, no row data
+([Monitoring token](console.md#monitoring-token)). A program in the cluster
+takes it with a `secretKeyRef` to that key and sends it as
+`Authorization: Bearer <token>` to
+`http://dbtrail.dbtrail.svc.cluster.local:8090/api/servers`. To read it:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || { echo 'no monitoring-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+```
+
+- The chart makes it with the passwords and keeps it the same way: an upgrade
+  reads it back, and uninstall leaves it. An upgrade from a chart without it
+  adds it and restarts `dbtrail-0`.
+- Only the web interface reads it, once, at start. After a change to the key,
+  restart `dbtrail-0`: `kubectl -n dbtrail rollout restart statefulset/dbtrail`.
+- The chart and the image come from the same release. An `image.tag` older
+  than the first release with the monitoring token ignores the variable
+  without a word, and programs get `401`.
+- With `helm template` or Argo CD and no `existingSecret`, the token changes
+  at every sync like the passwords, and the web interface keeps the old one
+  until `dbtrail-0` restarts: programs get `401` until then.
+- With `existingSecret` the key is optional. Without it `dbtrail-0` starts as
+  usual, its log has an error saying the token file cannot be read, and the
+  token is off (`GET /api/capabilities` says `invalid`). Give it a value of its
+  own: helm install and upgrade refuse one that repeats a password of the
+  same Secret.
+- It is not set in `console.env` (refused) or `console.envFromSecret`: set two
+  ways, the web interface turns it off.
+- The chart's NetworkPolicy covers only the router pods, so a program in
+  another namespace reaches port 8090. Where your cluster denies that by
+  default, allow the program's namespace (`monitoring` here). A policy that
+  selects `dbtrail-0` lets in only what some policy allows: in a cluster that
+  does not deny by default, this one alone would close `dbtrail-0`'s other
+  ports (the MySQL port, the metrics) to every other pod.
+
+  ```yaml
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: {name: dbtrail-monitoring, namespace: dbtrail}
+  spec:
+    podSelector:
+      matchLabels: {app.kubernetes.io/instance: dbtrail, app.kubernetes.io/component: server}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels: {kubernetes.io/metadata.name: monitoring}
+        ports:
+          - {port: 8090, protocol: TCP}
+  ```
+- Under a cluster domain other than `cluster.local`, name the host the
+  program uses in `console.allowedHosts`: the web interface answers `403` to a
+  name it does not know.
+
 **Several routers.** The web interface can read the status of every pod that
 serves the port and add them up: set `BINTRAIL_CONSOLE_ROUTER_URL` (and
 `BINTRAIL_CONSOLE_PG_ROUTER_URL` for PostgreSQL) to `dns+http://<service>:9091`,
@@ -355,6 +412,62 @@ Choose before the first server is added: changing it later does not move the
 history. Keep it in the file: an upgrade without it starts a new, empty history
 store of the chart's own.
 
+**On Amazon RDS for MySQL with Multi-AZ** (a standby in another zone that
+takes over when the primary fails), in the same VPC as the cluster:
+
+- Network: let TCP 3306 into the instance's security group from the cluster
+  security group, the one EKS gives its managed nodes
+  (`aws eks describe-cluster --name <cluster> --query cluster.resourcesVpcConfig.clusterSecurityGroupId`).
+  The instance does not need to be publicly accessible.
+- IAM: nothing. DBTrail logs in with the password in the DSN.
+- A user of its own. DBTrail creates the database named in the DSN, and one
+  more for each server you add, so it needs these privileges on all databases:
+
+  ```sql
+  CREATE USER 'dbtrail_idx'@'%' IDENTIFIED BY <choose a password>;
+  GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX,
+    CREATE TEMPORARY TABLES, LOCK TABLES, CREATE VIEW, SHOW VIEW, REFERENCES
+    ON *.* TO 'dbtrail_idx'@'%';
+  ```
+
+- In the DSN, the instance's endpoint, never the address of one of its hosts:
+  after a failover the endpoint's name points to the new primary.
+  `dbtrail_idx:<password>@tcp(<instance>.<id>.<region>.rds.amazonaws.com:3306)/bintrail_index`.
+  The connection is not encrypted: RDS for MySQL 8.4 does not require it by
+  default (`require_secure_transport` is off), and the DSN has no setting for
+  the RDS certificate authority.
+- Two installs can share one instance, each with its own database in the DSN
+  and its own server names.
+
+A forced failover (`aws rds reboot-db-instance --force-failover`), measured
+twice with each chart on EKS 1.37 and RDS for MySQL 8.4.13 (db.t4g.medium),
+DBTrail 0.171.0, while the source took 50 changes a second:
+
+- Capture stopped writing for about 32 seconds and started again by itself,
+  40 seconds after the failover was asked for. It caught up within 2 seconds.
+  The instance refused connections for about 16 of those seconds; capture then
+  waits 15 seconds before it tries again.
+- Port 3309 and the web interface kept answering: a client that connected
+  twice a second never got an error, and a `SELECT COUNT(*)` as the server's
+  own user kept up with the source. A client that asked for the copy alone
+  (`<server>@copy`) got the copy as of capture's last write, and for about 2
+  seconds of each failover a count from the copy's previous refresh, a few
+  minutes older.
+- No pod restarted. The pod's log says, once per failover:
+
+  ```
+  level=ERROR msg="this process lost its capture lock: it stops writing to this index and waits to take the lock back"
+  level=WARN msg="could not start capture again after losing the capture lock; retrying" ... delay=15s error="failed to connect to MySQL server: ... connect: connection refused"
+  ```
+
+- 50,749 inserts, updates and deletes on the source; 50,749 in the history,
+  none twice, and replaying the history gave the source's table row for row.
+
+After a failover the endpoint points to the standby, which holds no session
+from before, so capture took its lock again at once. This does not shorten the
+wait described under [When something stops](#when-something-stops), which is
+for a DBTrail node that dies while the history store stays up.
+
 **Passwords of your own, or Argo CD.** Helm reads the Secret back from the
 cluster on every upgrade. A tool that renders the chart without the cluster
 would make new passwords each time, so give it a Secret of yours, with the keys
@@ -370,7 +483,9 @@ Make each value with `--from-literal`: a value read from a file that ends in a
 line break keeps that line break, and the password then does not work. To move
 an existing install to a Secret of yours, its `index-password` must be the one
 already in the `dbtrail` Secret: the history store took it on its first start
-and does not change it.
+and does not change it. The key `monitoring-token` is optional (the
+monitoring token above is then off); to add it:
+`--from-literal=monitoring-token="$(openssl rand -hex 32)"`.
 
 The router's status token needs nothing: it is a file `dbtrail-0` makes on its
 volume, not something the chart renders, so every sync leaves it as it is.

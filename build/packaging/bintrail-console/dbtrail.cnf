@@ -323,29 +323,6 @@
 # Read by: watch.
 #baseline-reread-refused-tables = false
 
-# An S3 prefix of its own where watch publishes a server's newest snapshot,
-# for the SQL port's replicas to copy to their own disk, under
-# <prefix>/<server id>/: after each snapshot update and each full read this
-# daemon makes (scheduled updates, the refresh interval, a full read). A
-# server this daemon makes no snapshots for is not published. Only the files
-# whose checksum changed are sent; the others are copied by S3 from the
-# snapshot before. Older snapshots are removed (see port-feed-keep-for), so it
-# must never be a backup destination: watch refuses a prefix that overlaps
-# one.
-# Default: off: nothing is published.
-# Read by: watch.
-#port-feed-s3 = s3://acme-dbtrail/port-feed/
-
-# With port-feed-s3: besides the newest 2, every snapshot of a server younger
-# than this stays in the prefix, so a replica copying a large snapshot from
-# nothing can finish before it is removed. Each kept snapshot is a full copy
-# in the bucket: with updates every 5 minutes, 30m keeps about 7 per server
-# (an estimate). Raise it for very large copies or slow networks. 0 keeps only
-# the newest 2.
-# Default: 30m.
-# Read by: watch.
-#port-feed-keep-for = 6h
-
 # During a snapshot refresh that writes table deltas, finds the changed rows
 # through a small key index file kept beside each table (<table>.keyidx),
 # building it when missing, instead of scanning the whole table file. 0,
@@ -670,6 +647,30 @@
 # Read by: watch, serve, router, pg-router, dbtrail.
 # It holds a secret: keep this file readable by DBTrail only.
 #console-token = REPLACE_WITH_A_LONG_RANDOM_TOKEN
+
+# A read-only token for monitoring programs, sent as a bearer token: GET
+# requests under /api/ with the servers:read and status:read permissions only
+# (such as the server list and each server's capture state), refused by /mcp,
+# the session cookie and the MySQL and PostgreSQL ports. It does not count as
+# authentication for a non-local address. Read once at start: a change takes
+# effect at the next restart, and the old value works until then. When it
+# equals console-token or the managed MCP token, the web interface does not
+# start, and under watch neither does capture. A value that cannot be used (a
+# space or a character that is not printable ASCII inside it, among others) is
+# a startup warning and the token stays off. Secret.
+# Default: none: no monitoring token.
+# Read by: watch, serve.
+# It holds a secret: keep this file readable by DBTrail only.
+#console-monitoring-token = REPLACE_WITH_A_LONG_RANDOM_TOKEN
+
+# File that holds console-monitoring-token, for a token kept out of the
+# environment such as a mounted Kubernetes Secret (spaces and line ends around
+# it are ignored). Set one of the two, not both. Read once at start, so
+# rotating the Secret takes effect at the next restart. A file that cannot be
+# used is a startup warning and the monitoring token stays off.
+# Default: none.
+# Read by: watch, serve.
+#console-monitoring-token-file = /run/secrets/monitoring_token
 
 # The address people actually open the web interface at, when it is not the
 # address it listens on (for example a container listening on 8090 behind a
@@ -1024,28 +1025,6 @@
 # Read by: router.
 #router-drain-timeout = 20s
 
-# The S3 prefix the capture service publishes each server's newest snapshot to
-# (watch's port-feed-s3). Set with router-port-feed-dir, the router keeps its
-# own copy of each of its servers on its own disk, brought from
-# <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and reads
-# SQL on the copy only from those copies, never from the state folder. A
-# server with no copy yet is answered by its source where the port forwards,
-# and /readyz says not ready while a server with a snapshot published has
-# none. The servers file, the port's settings and its certificate are still
-# read from the state folder. port-feed-s3 alone does not turn this on.
-# Default: off: the copies are read from the state folder.
-# Read by: router.
-#router-port-feed-s3 = s3://acme-dbtrail/port-feed/
-
-# With router-port-feed-s3: the folder on this machine's own disk for the
-# copies, a full path outside the state folder, one folder per server. A
-# folder of its own: not the one the other router (MySQL or PostgreSQL) keeps
-# its copies in. Up to two snapshots per server are kept, plus one being
-# downloaded, and 1 GB is always left free.
-# Default: none: required with router-port-feed-s3.
-# Read by: router.
-#router-port-feed-dir = /var/lib/dbtrail-router/copies
-
 # When true, the router keeps a table of every statement shape each side
 # answered (how many times, how long, how many failed; values blanked but
 # table and column names kept) and publishes it on the metrics address'
@@ -1167,28 +1146,6 @@
 # Default: 30s.
 # Read by: pg-router.
 #pg-router-drain-timeout = 20s
-
-# The S3 prefix the capture service publishes each server's newest snapshot to
-# (watch's port-feed-s3). Set with pg-router-port-feed-dir, the PostgreSQL
-# router keeps its own copy of each of its servers on its own disk, brought
-# from <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and
-# reads SQL on the copy only from those copies, never from the state folder. A
-# server with no copy yet is answered by its source where the port forwards,
-# and /readyz says not ready while a server with a snapshot published has
-# none. The servers file, the port's settings and its certificate are still
-# read from the state folder. port-feed-s3 alone does not turn this on.
-# Default: off: the copies are read from the state folder.
-# Read by: pg-router.
-#pg-router-port-feed-s3 = s3://acme-dbtrail/port-feed/
-
-# With pg-router-port-feed-s3: the folder on this machine's own disk for the
-# copies, a full path outside the state folder, one folder per server. A
-# folder of its own: not the one the other router (MySQL or PostgreSQL) keeps
-# its copies in. Up to two snapshots per server are kept, plus one being
-# downloaded, and 1 GB is always left free.
-# Default: none: required with pg-router-port-feed-s3.
-# Read by: pg-router.
-#pg-router-port-feed-dir = /var/lib/dbtrail-pg-router/copies
 
 # How long a report in the PostgreSQL router waits, when another runs on the
 # copy, for the machine to have memory available for both, up to 1m, written

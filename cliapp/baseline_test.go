@@ -73,7 +73,7 @@ func TestBaselineCmd_defaults(t *testing.T) {
 		want string
 	}{
 		{"compression", "zstd"},
-		{"row-group-size", "500000"},
+		{"row-group-size", "122880"},
 	}
 	for _, tc := range cases {
 		f := baselineCmd.Flag(tc.flag)

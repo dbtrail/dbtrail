@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -236,6 +237,10 @@ const (
 	authKindNone authKind = iota
 	authKindToken
 	authKindSession
+	// authKindMonitoring is the read-only monitoring token
+	// (monitoring_token.go). Its own kind, never authKindToken: the
+	// first-password branch trusts authKindToken as the operator.
+	authKindMonitoring
 )
 
 type authKindCtxKey struct{}
@@ -332,12 +337,37 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 			admit(context.WithValue(ctx, localCLICtxKey{}, true))
 			return
 		}
+		// The read-only monitoring token: a Bearer only, like the LocalAccess
+		// token, and with a fixed policy so authzMiddleware enforces it. New
+		// refuses a value equal to either token above, so the order of these
+		// checks never decides what a request may do.
+		if !viaCookie && s.monitoring.matches(got) {
+			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindMonitoring)
+			ctx = context.WithValue(ctx, policyCtxKey{}, s.monitoring.policy)
+			if !monitoringMethodAllowed(r.Method) {
+				slog.Warn("console: monitoring token refused a non-GET request (it only reads)", "method", r.Method, "path", r.URL.Path, "actor", monitoringTokenActor)
+				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": "monitoring_token_read_only"})
+				writeJSONError(w, http.StatusForbidden, monitoringReadOnlyMessage)
+				return
+			}
+			if rr, refused := monitoringRouteRefusal(r.URL); refused {
+				slog.Warn("console: monitoring token refused a route it is kept off", "method", r.Method, "path", r.URL.Path, "reason", rr.reason, "actor", monitoringTokenActor)
+				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": rr.reason})
+				writeJSONError(w, http.StatusForbidden, rr.message)
+				return
+			}
+			admit(ctx)
+			return
+		}
 		if identity, policy, ok := s.sessions.Lookup(got); ok {
 			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindSession)
 			ctx = context.WithValue(ctx, policyCtxKey{}, policy)
 			ctx = context.WithValue(ctx, identityCtxKey{}, identity)
 			admit(ctx)
 			return
+		}
+		if !viaCookie {
+			s.noteUnmatchedBearer()
 		}
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing or invalid token")
 	})

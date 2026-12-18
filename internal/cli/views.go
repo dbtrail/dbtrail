@@ -326,6 +326,7 @@ func runViews(cmd *cobra.Command, _ []string) error {
 		in.S3Endpoint = ep
 	}
 
+	in.Comments = true
 	sql := views.Generate(in)
 	if err := writeViewsOutput(cmd, sql); err != nil {
 		return err

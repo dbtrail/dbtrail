@@ -201,7 +201,7 @@ func TestTail_overThePublishedState(t *testing.T) {
 		cols, _ := baseline.ParseSchemaText(tailOrdersDDL)
 		upsCols, _ := baseline.TableDeltaColumns(cols)
 		upserts := filepath.Join(d, "orders.000000.upserts")
-		w, err := newParquetTableWriter(upserts, upsCols, map[string]string{})
+		w, err := newParquetTableWriter(upserts, upsCols, map[string]string{}, false, false)
 		if err != nil {
 			t.Fatal(err)
 		}

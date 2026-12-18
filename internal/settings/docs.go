@@ -279,20 +279,6 @@ var docs = map[string]Doc{
 		Example: "false",
 		ReadBy:  "watch",
 	},
-	"BINTRAIL_PORT_FEED_S3": {
-		Group:   "archives",
-		Text:    "An S3 prefix of its own where watch publishes a server's newest snapshot, for the SQL port's replicas to copy to their own disk, under <prefix>/<server id>/: after each snapshot update and each full read this daemon makes (scheduled updates, the refresh interval, a full read). A server this daemon makes no snapshots for is not published. Only the files whose checksum changed are sent; the others are copied by S3 from the snapshot before. Older snapshots are removed (see BINTRAIL_PORT_FEED_KEEP_FOR), so it must never be a backup destination: watch refuses a prefix that overlaps one.",
-		Default: "off: nothing is published",
-		Example: "s3://acme-dbtrail/port-feed/",
-		ReadBy:  "watch",
-	},
-	"BINTRAIL_PORT_FEED_KEEP_FOR": {
-		Group:   "archives",
-		Text:    "With BINTRAIL_PORT_FEED_S3: besides the newest 2, every snapshot of a server younger than this stays in the prefix, so a replica copying a large snapshot from nothing can finish before it is removed. Each kept snapshot is a full copy in the bucket: with updates every 5 minutes, 30m keeps about 7 per server (an estimate). Raise it for very large copies or slow networks. 0 keeps only the newest 2.",
-		Default: "30m",
-		Example: "6h",
-		ReadBy:  "watch",
-	},
 	"BINTRAIL_BASELINE_REREAD_REFUSED_TABLES": {
 		Group:   "archives",
 		Text:    "When a scheduled snapshot update is refused for tables changed by a statement that leaves no row changes to apply (a TRUNCATE, a table dropped and created again, a change of its columns), watch reads only those tables again from the source and brings every table to one point, instead of reading the whole server. A table refused again before an update goes through, and a read that ends without a snapshot, take the full read as before, at most once a day, except a read that ran out of disk space, since a full read needs that space too. Set false to always take the full read.",
@@ -537,6 +523,20 @@ var docs = map[string]Doc{
 		Default: "none (no token; never generated)",
 		Example: "REPLACE_WITH_A_LONG_RANDOM_TOKEN",
 		ReadBy:  "watch, serve, router, pg-router, dbtrail",
+	},
+	"BINTRAIL_CONSOLE_MONITORING_TOKEN": {
+		Group:   "console",
+		Text:    "A read-only token for monitoring programs, sent as a bearer token: GET requests under /api/ with the servers:read and status:read permissions only (such as the server list and each server's capture state), refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start: a change takes effect at the next restart, and the old value works until then. When it equals console-token or the managed MCP token, the web interface does not start, and under watch neither does capture. A value that cannot be used (a space or a character that is not printable ASCII inside it, among others) is a startup warning and the token stays off. Secret.",
+		Default: "none: no monitoring token",
+		Example: "REPLACE_WITH_A_LONG_RANDOM_TOKEN",
+		ReadBy:  "watch, serve",
+	},
+	"BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE": {
+		Group:   "console",
+		Text:    "File that holds console-monitoring-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is a startup warning and the monitoring token stays off.",
+		Default: "none",
+		Example: "/run/secrets/monitoring_token",
+		ReadBy:  "watch, serve",
 	},
 	"BINTRAIL_CONSOLE_URL": {
 		Group:   "console",
@@ -797,20 +797,6 @@ var docs = map[string]Doc{
 		Example: "512",
 		ReadBy:  "router",
 	},
-	"BINTRAIL_ROUTER_PORT_FEED_S3": {
-		Group:   "router",
-		Text:    "The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_ROUTER_PORT_FEED_DIR, the router keeps its own copy of each of its servers on its own disk, brought from <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.",
-		Default: "off: the copies are read from the state folder",
-		Example: "s3://acme-dbtrail/port-feed/",
-		ReadBy:  "router",
-	},
-	"BINTRAIL_ROUTER_PORT_FEED_DIR": {
-		Group:   "router",
-		Text:    "With BINTRAIL_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
-		Default: "none: required with BINTRAIL_ROUTER_PORT_FEED_S3",
-		Example: "/var/lib/dbtrail-router/copies",
-		ReadBy:  "router",
-	},
 	"BINTRAIL_ROUTER_DRAIN_TIMEOUT": {
 		Group:   "router",
 		Text:    "When the router is stopped (SIGTERM), how long the statements still running have to finish, written with a unit like 30s or 2m. It first reports itself not ready on /readyz, takes no new connections and closes the idle ones; past this time each statement still running is stopped and its client gets error 1053 (server shutdown). 0 stops them at once, still with 1053. A bare number other than 0 is refused. Keep it a few seconds under the time whatever stops the router waits before it kills it: 40s in the Docker Compose stack (stop_grace_period), 45s under the packages' systemd unit (TimeoutStopSec), 60s in the Helm charts; raise those first to go past 30s.",
@@ -886,20 +872,6 @@ var docs = map[string]Doc{
 		Text:    "How many CPU threads each statement on the copy may use in the PostgreSQL router, 1 to 16, or auto. auto shares the vCPUs the router may use (a container's CPU limit included) among the workers, rounded up, and the one kept for short statements gets as many: 2 each on 8 vCPUs with 4 workers, 4 with 2. A number is used exactly as it is.",
 		Default: "auto",
 		Example: "4",
-		ReadBy:  "pg-router",
-	},
-	"BINTRAIL_PG_ROUTER_PORT_FEED_S3": {
-		Group:   "pgrouter",
-		Text:    "The S3 prefix the capture service publishes each server's newest snapshot to (watch's BINTRAIL_PORT_FEED_S3). Set with BINTRAIL_PG_ROUTER_PORT_FEED_DIR, the PostgreSQL router keeps its own copy of each of its servers on its own disk, brought from <prefix>/<server id>/, checks for a new snapshot every 20 seconds, and reads SQL on the copy only from those copies, never from the state folder. A server with no copy yet is answered by its source where the port forwards, and /readyz says not ready while a server with a snapshot published has none. The servers file, the port's settings and its certificate are still read from the state folder. BINTRAIL_PORT_FEED_S3 alone does not turn this on.",
-		Default: "off: the copies are read from the state folder",
-		Example: "s3://acme-dbtrail/port-feed/",
-		ReadBy:  "pg-router",
-	},
-	"BINTRAIL_PG_ROUTER_PORT_FEED_DIR": {
-		Group:   "pgrouter",
-		Text:    "With BINTRAIL_PG_ROUTER_PORT_FEED_S3: the folder on this machine's own disk for the copies, a full path outside the state folder, one folder per server. A folder of its own: not the one the other router (MySQL or PostgreSQL) keeps its copies in. Up to two snapshots per server are kept, plus one being downloaded, and 1 GB is always left free.",
-		Default: "none: required with BINTRAIL_PG_ROUTER_PORT_FEED_S3",
-		Example: "/var/lib/dbtrail-pg-router/copies",
 		ReadBy:  "pg-router",
 	},
 	"BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT": {

@@ -320,6 +320,31 @@ func tableDeltaCompactReason(prev *tableDelta, basePath string, baseSize int64, 
 // chain is ended so SQL on the copy keeps reading the newest copy (#2210).
 // Zero: no such rule.
 func chainCompactReason(prev *tableDelta, baseSize int64, capGap *CaptureGap, at time.Time, hasAnchor bool, reserved string, chainFloor, newStart time.Time, maxUpserts int64) string {
+	if why := chainHardReason(prev, capGap, at, hasAnchor, reserved, chainFloor, newStart); why != "" {
+		return why
+	}
+	if prev == nil {
+		return ""
+	}
+	if maxUpserts > 0 && prev.ChainUpsertsSize > maxUpserts {
+		// #2210: keep the chain a statement over this table merges short, so
+		// SQL on the copy reads it quickly from the newest copy.
+		return fmt.Sprintf("the changes beside the table (%d MB) passed %d MB, the most a refresh leaves beside a table for SQL on the copy",
+			(prev.ChainUpsertsSize+(1<<20)-1)>>20, maxUpserts>>20)
+	}
+	if prev.PairSize >= tableDeltaMinCompactBytes && float64(prev.PairSize) > tableDeltaMaxFraction*float64(baseSize) {
+		return fmt.Sprintf("the changes beside the table (%d bytes) passed %d%% of the table (%d bytes)",
+			prev.PairSize, int(tableDeltaMaxFraction*100), baseSize)
+	}
+	return ""
+}
+
+// chainHardReason is chainCompactReason without its two size rules (the
+// upserts line and the share of the base): the reasons a chain must end that
+// no amount of waiting or rewriting elsewhere removes. A rewrite staged
+// outside the refresh (#3681, StageRewrite) is refused on these and exists
+// for the size rules.
+func chainHardReason(prev *tableDelta, capGap *CaptureGap, at time.Time, hasAnchor bool, reserved string, chainFloor, newStart time.Time) string {
 	switch {
 	case !hasAnchor:
 		// A delta with no anchor cannot be resumed from, so the next run would
@@ -356,16 +381,6 @@ func chainCompactReason(prev *tableDelta, baseSize int64, capGap *CaptureGap, at
 		// events at that start, and a quiet table would ride the chain there.
 		return fmt.Sprintf("the chain started at %s, too close to the oldest events the index keeps (chains that start at or before %s are ended)",
 			prev.Meta.DeltaChainStart.UTC().Format(time.RFC3339), chainFloor.UTC().Format(time.RFC3339))
-	}
-	if maxUpserts > 0 && prev.ChainUpsertsSize > maxUpserts {
-		// #2210: keep the chain a statement over this table merges short, so
-		// SQL on the copy reads it quickly from the newest copy.
-		return fmt.Sprintf("the changes beside the table (%d MB) passed %d MB, the most a refresh leaves beside a table for SQL on the copy",
-			(prev.ChainUpsertsSize+(1<<20)-1)>>20, maxUpserts>>20)
-	}
-	if prev.PairSize >= tableDeltaMinCompactBytes && float64(prev.PairSize) > tableDeltaMaxFraction*float64(baseSize) {
-		return fmt.Sprintf("the changes beside the table (%d bytes) passed %d%% of the table (%d bytes)",
-			prev.PairSize, int(tableDeltaMaxFraction*100), baseSize)
 	}
 	return ""
 }
@@ -1255,7 +1270,7 @@ func writeTableDelta(ctx context.Context, in tableDeltaInput) (st deltaPairStats
 	if err != nil {
 		return st, err
 	}
-	w, err := newParquetTableWriter(upsertsPath, upsCols, md)
+	w, err := newParquetTableWriter(upsertsPath, upsCols, md, false, false)
 	if err != nil {
 		return st, err
 	}
@@ -1390,33 +1405,40 @@ func materializeBaseWithDelta(ctx context.Context, basePath string, d *tableDelt
 	defer ddb.Close()
 	applyDuckDBTuning(ctx, ddb, tuning)
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	// file is a path DuckDB reads: a pattern that names that one file.
-	file := func(s string) string { return lit(duckdbutil.FileGlob(s)) }
-	var state string
-	if d.Legacy {
-		state = baseline.LegacyTableDeltaStateSQL(file(basePath), file(d.Chain.LegacyPosdel), file(d.Chain.LegacyUpserts), "")
-	} else {
-		// Exact file lists, not the glob: the chain is in hand, a list of
-		// literal paths never over-matches, and union_by_name over a
-		// neighbouring table's pair (a table named "<stem>.000001x") would
-		// otherwise merge its COLUMNS into the state at bind time before
-		// the name filter drops its rows.
-		var posdels, upserts []string
-		for _, f := range d.Chain.Files {
-			posdels = append(posdels, file(f.Posdel))
-			upserts = append(upserts, file(f.Upserts))
-		}
-		// The merge's form of the state, not the views': the window the
-		// views read the newest version of a key through fails under this
-		// session's memory limit on a long chain (baseline.TableDeltaLatestSQL).
-		state = baseline.TableDeltaMergeStateSQL(file(basePath), "["+strings.Join(posdels, ", ")+"]", "["+strings.Join(upserts, ", ")+"]", basePath)
-	}
+	state := baseWithChainSQL(basePath, d)
 	q := fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s')", state, lit(tmpPath), ParquetWriterCompression)
 	if _, err := ddb.ExecContext(ctx, q); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("apply the table delta to its base: %w", localWriteErr(err))
 	}
 	return tmpPath, cleanup, nil
+}
+
+// baseWithChainSQL is the state of the table file at basePath with its delta d
+// applied, as one SQL relation over the chain's exact files: what
+// materializeBaseWithDelta writes, and what a rewrite of the table is
+// compared against (#3681).
+func baseWithChainSQL(basePath string, d *tableDelta) string {
+	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	// file is a path DuckDB reads: a pattern that names that one file.
+	file := func(s string) string { return lit(duckdbutil.FileGlob(s)) }
+	if d.Legacy {
+		return baseline.LegacyTableDeltaStateSQL(file(basePath), file(d.Chain.LegacyPosdel), file(d.Chain.LegacyUpserts), "")
+	}
+	// Exact file lists, not the glob: the chain is in hand, a list of
+	// literal paths never over-matches, and union_by_name over a
+	// neighbouring table's pair (a table named "<stem>.000001x") would
+	// otherwise merge its COLUMNS into the state at bind time before
+	// the name filter drops its rows.
+	var posdels, upserts []string
+	for _, f := range d.Chain.Files {
+		posdels = append(posdels, file(f.Posdel))
+		upserts = append(upserts, file(f.Upserts))
+	}
+	// The merge's form of the state, not the views': the window the
+	// views read the newest version of a key through fails under this
+	// session's memory limit on a long chain (baseline.TableDeltaLatestSQL).
+	return baseline.TableDeltaMergeStateSQL(file(basePath), "["+strings.Join(posdels, ", ")+"]", "["+strings.Join(upserts, ", ")+"]", basePath)
 }
 
 // tableDeltaPublish is everything ReconstructTable knows by the time it

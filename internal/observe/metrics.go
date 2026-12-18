@@ -535,33 +535,3 @@ func (m *IndexMetrics) Set(snap IndexSnapshot, now time.Time) {
 	indexGapHours.WithLabelValues(s).Set(float64(snap.GapHours))
 	indexStorageBytes.WithLabelValues(s, "parquet").Set(float64(snap.ParquetBytes))
 }
-
-// portFeedLastPublished is when each server's port feed last had its newest
-// snapshot published (#3585): the moment a round moved _NEWEST, or found it
-// already naming the local newest. A round that fails leaves it where it
-// was, so an alert on its age catches a feed that stopped, whatever the
-// cause. Labelled by server id, one series per server.
-var portFeedLastPublished = promauto.NewGaugeVec(prometheus.GaugeOpts{
-	Namespace: "bintrail",
-	Subsystem: "port_feed",
-	Name:      "last_published_timestamp_seconds",
-	Help:      "Unix time at which the server's newest local snapshot was last seen whole in the port feed prefix.",
-}, []string{"server"})
-
-// portFeedRounds counts the port feed's rounds by outcome, a fixed set:
-// published, up_to_date, local_behind, nothing, failed.
-var portFeedRounds = promauto.NewCounterVec(prometheus.CounterOpts{
-	Namespace: "bintrail",
-	Subsystem: "port_feed",
-	Name:      "rounds_total",
-	Help:      "Port feed rounds by server and outcome (published, up_to_date, local_behind, nothing, failed).",
-}, []string{"server", "outcome"})
-
-// PortFeedRound records one port feed round. at is set for an outcome that
-// leaves the newest local snapshot in the prefix; zero leaves the gauge.
-func PortFeedRound(server, outcome string, at time.Time) {
-	portFeedRounds.WithLabelValues(server, outcome).Inc()
-	if !at.IsZero() {
-		portFeedLastPublished.WithLabelValues(server).Set(float64(at.Unix()))
-	}
-}

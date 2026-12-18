@@ -30,11 +30,6 @@ import (
 //     for all of them, and failing them all would close the port for every
 //     server over one. That one is in the log and in /status
 //     (copies_unreadable).
-//   - with the router's copies from the port feed (port_feed_mirror.go),
-//     every server with a snapshot published there has a readable copy
-//     here, and every copy here can be read: a router with no copy of a
-//     server would send that server's heavy reports to its source, and each
-//     router has its own.
 //
 // The reasons are fixed sentences with counts and ages only, never a
 // server's name or an error's text: the address asks for no password, and
@@ -62,21 +57,13 @@ type portReadiness struct {
 	// settingsReadAt is console.Server.FollowedFilesReadAt.
 	settingsReadAt func() time.Time
 	copies         *routerCopySnapshots
-	// feed is the router's copies from the port feed (port_feed_mirror.go),
-	// nil when it reads them from the state folder. Set, every server's
-	// copy counts on its own: each router has its own, so one that cannot
-	// be read here is this router's fault, not every router's.
-	feed *feedMirror
-	now  func() time.Time
+	now            func() time.Time
 }
 
 // portReadyDoc is the /readyz answer.
 type portReadyDoc struct {
 	Ready   bool     `json:"ready"`
 	Reasons []string `json:"reasons,omitempty"`
-	// Notes say what does not stop the router from being ready and is still
-	// worth reading (port_feed_mirror.go): a server with nothing published.
-	Notes []string `json:"notes,omitempty"`
 }
 
 // check says whether the router is ready, and when not, why.
@@ -109,17 +96,13 @@ func (r *portReadiness) check() portReadyDoc {
 	// carry paths and other internals. Which server and why are in the
 	// router's log (followCopyStates).
 	switch n := len(unreadable); {
-	case n == 0 || (readable > 0 && r.feed == nil):
-	case r.feed != nil:
-		why = append(why, fmt.Sprintf("%s with a copy here: the copy cannot be read; see the router's log", countOfServers(n)))
+	case n == 0 || readable > 0:
 	case n == 1:
 		why = append(why, "the one copy with a snapshot cannot be read here; see the router's log")
 	default:
 		why = append(why, fmt.Sprintf("none of the %d copies with a snapshot can be read here; see the router's log", n))
 	}
-	reasons, notes := r.feed.readiness(now())
-	why = append(why, reasons...)
-	return portReadyDoc{Ready: len(why) == 0, Reasons: why, Notes: notes}
+	return portReadyDoc{Ready: len(why) == 0, Reasons: why}
 }
 
 func (r *portReadiness) handler() http.Handler {

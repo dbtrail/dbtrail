@@ -29,6 +29,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/parquetquery"
 	"github.com/dbtrail/dbtrail/internal/query"
@@ -461,6 +462,10 @@ type TableReport struct {
 	// checks COUNT(*) against it.
 	RowsWritten int64
 	Files       []string
+	// keyIndex is what keyidx.WriteBeside returned for the file the merge
+	// wrote, nil when it built none (wantKeyIndex). Read by the rewrite
+	// stage (#3681), which records it.
+	keyIndex *keyidx.Result
 	// PsqlCopy locates the data inside a psql output's one file, for a
 	// loader that cannot hand the whole file to psql: a COPY's rows follow
 	// its statement inline, which only psql's own reader splits off. Nil for
@@ -2931,12 +2936,17 @@ func mergeSpilledPasses(ctx context.Context, ddb *sql.DB, in mergeCore, emit fun
 // for (#2207). duckdb-go runs a query to a materialized result, so one
 // SELECT * over the file held the whole table, decoded, in memory that
 // DuckDB's memory_limit does not cover; on a large table that was most of a
-// rewrite's peak. A page is the Parquet writer's row group (500,000 rows); a
-// file DuckDB wrote (a base with its chain applied, a download) has groups of
-// about 122,880 rows, so a page spans a few. Zero or less reads the file in
-// one query.
+// rewrite's peak. A page is 500,000 rows, the row group files of a MySQL
+// server were written with before #3655; a file written since, or by DuckDB
+// (a base with its chain applied, a download), has groups of 122,880 rows,
+// so a page spans a few. It is its own number, not the writer's: it bounds
+// the read's memory, and every file already written has 500,000-row groups,
+// which a smaller page would decode several times over. Zero or less reads
+// the file in one query.
 // A variable so tests can page a small file.
-var scanPageRows int64 = ParquetWriterRowGroupSize
+var scanPageRows int64 = defaultScanPageRows
+
+const defaultScanPageRows = 500_000
 
 // scanBaselinePass streams the local baseline Parquet once and applies
 // changes to it. owns, when set, limits the pass to the baseline rows whose

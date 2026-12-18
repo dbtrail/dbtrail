@@ -240,9 +240,8 @@ func uploadWithOps(ctx context.Context, outputDir, prefix string, retry bool, op
 		}
 		// The key index beside a table (#2496) and a build's .tmp stay
 		// local: a refresh never looks a base up on S3, the S3 listing
-		// selects .parquet, and the index is rebuilt from the base. So does
-		// a crashed views publish's staging file (below).
-		if SnapshotEntryLocalOnly(d.Name()) {
+		// selects .parquet, and the index is rebuilt from the base.
+		if isKeyIndexArtifact(d.Name()) {
 			return nil
 		}
 		// Every OTHER non-regular entry is RESOLVED, not skipped. An operator
@@ -298,7 +297,9 @@ func uploadWithOps(ctx context.Context, outputDir, prefix string, retry bool, op
 		// A crashed publish's staging leftover is not snapshot data; the
 		// writer sweeps them on its next run, and the walk must not ship one
 		// meanwhile (its content is the same wrong-paths artifact as above).
-		// SnapshotEntryLocalOnly, above, already returned for it.
+		if strings.HasPrefix(d.Name(), snapshotViewsTempPrefix) {
+			return nil
+		}
 		job := func(ctx context.Context) (bool, error) {
 			return true, upload(ctx, path)
 		}
@@ -615,16 +616,6 @@ func isPointerArtifact(root, path string, d fs.DirEntry) bool {
 // snapshot data. It is a local mutex; it means nothing in S3.
 func isPointerLock(root, path string) bool {
 	return filepath.Dir(path) == filepath.Clean(root) && filepath.Base(path) == pointerLockName
-}
-
-// SnapshotEntryLocalOnly reports whether a file met inside a snapshot
-// directory, by its base name, stays on this machine whoever sends the
-// snapshot: a key index or its build's temporary file, and a crashed views
-// publish's staging file. The backup upload above and the port feed
-// (internal/portfeed) both ask it, so the two cannot drift apart on what a
-// snapshot's data is.
-func SnapshotEntryLocalOnly(name string) bool {
-	return isKeyIndexArtifact(name) || strings.HasPrefix(name, snapshotViewsTempPrefix)
 }
 
 // isKeyIndexArtifact reports a key index (#2496) or a key index build's

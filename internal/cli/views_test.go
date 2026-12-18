@@ -153,6 +153,9 @@ func TestRunViews_baselinesOnlyNeedsNoIndex(t *testing.T) {
 	if !strings.Contains(out, `CREATE OR REPLACE VIEW "wp"."wp_posts"`) {
 		t.Errorf("no state view for the snapshot's table in:\n%s", out)
 	}
+	if !strings.Contains(out, `COMMENT ON VIEW "wp"."wp_posts" IS`) {
+		t.Errorf("the file does not describe its view:\n%s", out)
+	}
 	// The events view reads an archive source and there is none, so it must
 	// not be defined. Asserting its ABSENCE alone would pass on a file that
 	// defines nothing at all, which is why the state view is checked above.

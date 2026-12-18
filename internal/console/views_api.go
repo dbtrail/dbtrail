@@ -573,6 +573,7 @@ func (s *Server) handleViewsSQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	in.Comments = true
 	sqlText := views.Generate(in)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	// A distinct name for the portable file. Both are downloads of "the schema

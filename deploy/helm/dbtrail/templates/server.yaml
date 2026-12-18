@@ -134,6 +134,11 @@ spec:
               value: root:$(INDEX_PASSWORD)@tcp({{ $name }}-history:3306)/bintrail_index
             {{- end }}
             {{- include "dbtrail.env" (merge (deepCopy (.Values.console.env | default dict)) $console) | nindent 12 }}
+            # The read-only monitoring token (docs/kubernetes.md), from the
+            # Secret's key monitoring-token. Not in console.env: set both
+            # ways, the web interface would turn the token off.
+            - name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE
+              value: /run/monitoring-token/monitoring-token
           {{- with .Values.console.envFromSecret }}
           envFrom:
             - secretRef: {name: {{ . }}}
@@ -164,6 +169,7 @@ spec:
             {{- toYaml .Values.console.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
+            - {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}
         {{- if not $replicas }}
         {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
         {{- end }}
@@ -177,6 +183,16 @@ spec:
             defaultMode: 0440
             items:
               - {key: web-password, path: web-password}
+        # The monitoring token, for the web interface only. Optional: a
+        # Secret of yours without the key monitoring-token starts all the
+        # same, with the token off and an error in the log that says why.
+        - name: monitoring-token
+          secret:
+            secretName: {{ include "dbtrail.secret" . }}
+            defaultMode: 0440
+            optional: true
+            items:
+              - {key: monitoring-token, path: monitoring-token}
 {{- if $replicas }}
 ---
 {{- /* The MySQL port in pods of their own (port.replicas): the port stays open

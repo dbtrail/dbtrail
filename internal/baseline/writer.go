@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,12 +33,66 @@ import (
 // by a NULL and must still fail loud.
 var errZeroDate = errors.New("zero date sentinel (mydumper pseudo-NULL)")
 
+// DefaultRowGroupSize is the rows per row group of the Parquet files written
+// for a MySQL or MariaDB server when nothing else asks for a size: the
+// baseline (`bintrail baseline --row-group-size` and the daemon's full
+// backups), the table deltas of a refresh (.upserts and .posdel), a table
+// rewritten by reconstruct, the event archive, and the BYOS and buffer
+// writers (#3655). It is DuckDB's own default, so the files DuckDB writes
+// (a resolved state, a compacted chain) and these come out alike.
+//
+// DuckDB splits a Parquet scan across threads by row group: with 500,000 rows
+// per group a table under 500,000 rows was one group and one thread, and a
+// key lookup read a whole 500,000-row group. Measured on a 2,000,000-row
+// table (DuckDB 1.5.6): a lookup by primary key took 0.004 s instead of
+// 0.023 s at 2 and at 8 threads, a GROUP BY 1.8 times less at 8 threads and
+// the same at 2, for a file 0.4% larger.
+//
+// Nothing reads a row group's size: files written with 500,000-row groups
+// before this stay readable, and a chain may mix them with newer ones.
+// PostgreSQL's writers keep their own sizes.
+const DefaultRowGroupSize = 122_880
+
 // WriterConfig carries Parquet writer options.
 type WriterConfig struct {
 	Compression  string            // "zstd", "snappy", "gzip", "none"
 	RowGroupSize int               // rows per row group
 	Metadata     map[string]string // key-value pairs written to Parquet file metadata
+	// BloomFilters names the columns that get a split-block bloom filter in
+	// every row group, sized at BloomBitsPerValue bits per value (0 means
+	// DefaultBloomBitsPerValue). Empty: no bloom filter is written.
+	BloomFilters      []string
+	BloomBitsPerValue uint
+	// TextDictionary writes a MySQL table's CHAR, VARCHAR, ENUM and SET
+	// columns with a dictionary when their values repeat (#3656): the
+	// writer holds the table's first rows, up to mysqlDictionarySampleRows
+	// or mysqlDictionarySampleBytes, whichever comes first, and gives a
+	// dictionary to each such column whose distinct values are at most half
+	// of its values that are not NULL (the rule PGWriter applies to a
+	// PostgreSQL table's text columns) and that has at least one value in
+	// the sample. The choice holds for the whole file. The logical type does
+	// not change: a reader sees the same optional string either way.
+	//
+	// Without a dictionary the Parquet library writes a string
+	// DELTA_LENGTH_BYTE_ARRAY, which DuckDB decodes value by value; with one
+	// it compares and groups the dictionary's indices. Measured on a
+	// 2,000,000-row table of skewed values (DuckDB 1.5.6, groups of
+	// DefaultRowGroupSize rows, two threads): WHERE status = '...' took
+	// 0.005 s instead of 0.018 s, GROUP BY status 0.057 s instead of 0.080
+	// s, and the file was 5.9% smaller. A column with a value per row
+	// would grow (an email column by 39%), which is what the rule keeps out;
+	// in that measurement the size broke even at about four values in five
+	// distinct.
+	//
+	// The baseline of a MySQL table and a table reconstruct rewrites turn it
+	// on. The event archive, the BYOS and buffer files, a refresh's pairs
+	// and every PostgreSQL writer leave it off.
+	TextDictionary bool
 }
+
+// DefaultBloomBitsPerValue is the bloom filter size per value when a
+// WriterConfig asks for filters without a size.
+const DefaultBloomBitsPerValue = 10
 
 // Writer wraps a parquet.Writer for a single table's output file.
 type Writer struct {
@@ -51,6 +106,14 @@ type Writer struct {
 	// zero-date sentinel, so a legacy table with DEFAULT '0000-00-00' (the
 	// sentinel in every row) emits one warning per column, not per row.
 	zeroDateWarned map[int]bool
+
+	// With WriterConfig.TextDictionary and a candidate column, the file
+	// opens (pw set) once the sample (dictSample) is over: until then the
+	// schema and the options wait here, and dict marks the candidates.
+	group parquet.Group
+	opts  []parquet.WriterOption
+	dict  []bool
+	dictSample
 }
 
 // NewWriter creates a new Parquet writer for the given table.
@@ -83,11 +146,8 @@ func NewWriter(path string, cols []Column, cfg WriterConfig) (*Writer, error) {
 		}
 		group[c.Name] = c.ParquetType
 	}
-	schema := parquet.NewSchema("row", group)
-
-	// Build writer options.
+	// Build writer options; the schema goes first when the file opens.
 	opts := []parquet.WriterOption{
-		schema,
 		parquet.MaxRowsPerRowGroup(int64(cfg.RowGroupSize)),
 	}
 	for k, v := range cfg.Metadata {
@@ -96,15 +156,65 @@ func NewWriter(path string, cols []Column, cfg WriterConfig) (*Writer, error) {
 	if codec := resolveCodec(cfg.Compression); codec != nil {
 		opts = append(opts, parquet.Compression(codec))
 	}
+	if len(cfg.BloomFilters) > 0 {
+		bits := cfg.BloomBitsPerValue
+		if bits == 0 {
+			bits = DefaultBloomBitsPerValue
+		}
+		filters := make([]parquet.BloomFilterColumn, len(cfg.BloomFilters))
+		for i, name := range cfg.BloomFilters {
+			filters[i] = parquet.SplitBlockFilter(bits, name)
+		}
+		opts = append(opts, parquet.BloomFilters(filters...))
+	}
 
-	pw := parquet.NewWriter(f, opts...)
-	return &Writer{
-		pw:             pw,
+	w := &Writer{
 		file:           f,
 		parquetCols:    parquetCols,
 		mysqlOrder:     mysqlOrder,
 		zeroDateWarned: make(map[int]bool),
-	}, nil
+		group:          group,
+		opts:           opts,
+	}
+	if cfg.TextDictionary {
+		dict := make([]bool, len(parquetCols))
+		distinct := make([]map[string]struct{}, len(parquetCols))
+		for i, c := range parquetCols {
+			if dictionaryCandidate(c) {
+				dict[i], distinct[i] = true, map[string]struct{}{}
+			}
+		}
+		if slices.Contains(dict, true) {
+			w.dict = dict
+			w.dictSample = dictSample{maxRows: mysqlDictionarySampleRows, maxBytes: mysqlDictionarySampleBytes,
+				distinct: distinct, overflow: make([]bool, len(parquetCols)), nonNull: make([]int, len(parquetCols))}
+			return w, nil
+		}
+	}
+	if err := w.open(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
+// open gives each candidate column the sample picked its dictionary node,
+// opens the file and writes what the sample held. Without a sample it only
+// opens the file.
+//
+// A column the sample holds no value of gets none, unlike in PGWriter: in a
+// MySQL dump, read in key order, that is typically a column added late,
+// NULL in the old rows the sample read and with any values at all only in
+// the new ones after it. A column NULL in the whole file has no values to
+// encode, so it loses nothing.
+func (w *Writer) open() error {
+	for i, c := range w.parquetCols {
+		if w.dict != nil && w.dict[i] && w.nonNull[i] > 0 && w.dictionary(i) {
+			w.group[c.Name] = dictionaryStringNode()
+		}
+	}
+	w.pw = parquet.NewWriter(w.file, append([]parquet.WriterOption{parquet.NewSchema("row", w.group)}, w.opts...)...)
+	return w.release(w.pw)
 }
 
 // WriteRow converts a row of string values (in MySQL column order) into a
@@ -161,6 +271,15 @@ func (w *Writer) WriteRow(values []string, nulls []bool) error {
 		}
 		row[parquetIdx] = v
 	}
+	if w.pw == nil {
+		if !w.add(row) {
+			return nil
+		}
+		if err := w.open(); err != nil {
+			return fmt.Errorf("write parquet rows: %w", err)
+		}
+		return nil
+	}
 	_, err := w.pw.WriteRows([]parquet.Row{row})
 	return err
 }
@@ -170,11 +289,22 @@ func (w *Writer) WriteRow(values []string, nulls []bool) error {
 // into the file footer at Close — so it can carry values only known once all
 // rows have been seen (e.g. the row count and content digest, #633).
 func (w *Writer) SetMetadata(key, value string) {
+	if w.pw == nil {
+		w.setMetadata(key, value)
+		return
+	}
 	w.pw.SetKeyValueMetadata(key, value)
 }
 
-// Close flushes and closes the Parquet writer and the underlying file.
+// Close flushes and closes the Parquet writer and the underlying file: a
+// table of fewer rows than the sample is written here.
 func (w *Writer) Close() error {
+	if w.pw == nil {
+		if err := w.open(); err != nil {
+			w.file.Close()
+			return fmt.Errorf("write parquet rows: %w", err)
+		}
+	}
 	if err := w.pw.Close(); err != nil {
 		w.file.Close()
 		return fmt.Errorf("close parquet writer: %w", err)

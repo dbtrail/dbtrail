@@ -13,6 +13,25 @@
 {{- fail (printf "%s.env: DBTRAIL_MEMORY_LIMIT is not set here: it is the container's memory limit, read from %s.resources.limits.memory; for the Go memory limit set GOMEMLIMIT" $part $part) }}
 {{- end }}
 {{- end }}
+{{- range $k := list "BINTRAIL_CONSOLE_MONITORING_TOKEN" "BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here: the web interface reads the monitoring token from the key monitoring-token of the Secret (existingSecret for one of yours)" $k) }}
+{{- end }}
+{{- end }}
+{{- /* A Secret of yours whose monitoring-token is one of its passwords would
+hand a program meant to only read a password. Checked where the cluster can
+be read (helm install and upgrade); helm template and Argo CD cannot. */ -}}
+{{- if .Values.existingSecret }}
+{{- $mine := (lookup "v1" "Secret" .Release.Namespace .Values.existingSecret).data | default dict }}
+{{- $mon := index $mine "monitoring-token" | default "" | b64dec | trim }}
+{{- if $mon }}
+{{- range $k := list "index-password" "web-password" "port-password" }}
+{{- if eq $mon (index $mine $k | default "" | b64dec | trim) }}
+{{- fail (printf "existingSecret: the key monitoring-token of the Secret %s is the same as its %s: a program given the read-only monitoring token would hold that password. Give monitoring-token a value of its own" $.Values.existingSecret $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if ne (include "dbtrail.portReplicas" .) "0" }}
 {{- if hasKey (.Values.router.env | default dict) "BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT" }}
 {{- fail "router.env: BINTRAIL_PG_ROUTER_DRAIN_TIMEOUT is not set here with port.replicas: set port.drainTimeoutSeconds, which also gives the router pods the time to finish it" }}

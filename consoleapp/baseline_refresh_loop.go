@@ -210,15 +210,6 @@ func (s *baselineSupervisor) TriggerRefresh(req refreshRequest, interval time.Du
 		}
 		// The zero instant: the cycle stamps its own, after the mark read.
 		s.runRefresh(req, time.Time{}, interval)
-		// The port feed (#3585) after every cycle, a skipped one too: it
-		// publishes the newest local snapshot when the prefix does not have
-		// it yet, so a cycle with nothing new is also the retry of a publish
-		// that failed. Kick only queues the round; the upload runs in the
-		// feed's own goroutine, outside this server's slot (released above)
-		// and outside s.mu, and never holds up the next cycle or the capture.
-		if s.portFeed != nil {
-			s.portFeed.Kick(req.ServerID, req.ServerName, req.BaselineDir)
-		}
 		// After the refresh has released its slot: a chain that grew long
 		// is merged by the compaction job, which claims the slot for itself
 		// (#1723). Never inside the refresh's own time.
