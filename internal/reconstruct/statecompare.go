@@ -58,7 +58,10 @@ type StateVerdict struct {
 //
 // Each side is read twice: once for the row count and the two sums, once
 // for the distinct keys, counted with a GROUP BY that DuckDB can spill to
-// its temporary directory.
+// its temporary directory. db must compare text as bytes (DuckDB's default
+// collation): under a collation that folds case, as the console's SQL
+// sandbox sets, 'a' and 'A' are one key and a good state is refused as
+// holding a key twice.
 func CompareTableStates(ctx context.Context, db *sql.DB, left, right string, keys []string) (StateVerdict, error) {
 	if len(keys) == 0 {
 		return StateVerdict{}, errors.New("compare table states: no key columns")
@@ -98,8 +101,9 @@ func stateVerdict(l, r StateFingerprint) (bool, string) {
 // stateSalt is the constant field the second hash starts from.
 const stateSalt = "'bintrail-state-salt'"
 
-// stateAlias names the relation in the statements below. A table column of
-// the same name is still read as the column: the tests pin it.
+// stateAlias names the relation in the statements below. A key column of
+// the same name is still grouped as the column, not as the row the alias
+// names: the tests pin it.
 const stateAlias = "bintrail_state"
 
 func stateFingerprint(ctx context.Context, db *sql.DB, relation string, keys []string) (StateFingerprint, error) {

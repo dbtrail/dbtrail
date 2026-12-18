@@ -78,7 +78,8 @@ func TestCompareTableStates_3681(t *testing.T) {
 		{name: "enum changed", ddl: "id INT, e ENUM('x','y')", left: "(1,'x')", right: "(1,'y')", keys: id, reasonPrefix: "the states hold the same number of rows"},
 		{name: "names with a quote, a dot and reserved words", ddl: `"i""d" INT, "a.b" VARCHAR, "select" INT, "order" INT`, left: "(1,'x',2,3)", right: "(1,'x',2,3)", keys: []string{`i"d`}, match: true},
 		{name: "reserved word changed", ddl: `id INT, "select" INT`, left: "(1,2)", right: "(1,3)", keys: id, reasonPrefix: "the states hold the same number of rows"},
-		{name: "a column named like the alias is the column", ddl: "id INT, bintrail_state VARCHAR", left: "(1,'x')", right: "(1,'y')", keys: id, reasonPrefix: "the states hold the same number of rows"},
+		{name: "a key named like the alias is the column", ddl: "bintrail_state VARCHAR, v INT", left: "('k',1),('j',2)", right: "('k',1),('k',2)", keys: []string{"bintrail_state"}, reasonPrefix: "the right state holds a key more than once (2 rows, 1 distinct keys)"},
+		{name: "column names that differ by case", ddl: "id INT, v INT", rddl: `id INT, "V" INT`, left: "(1,2)", right: "(1,2)", keys: id, reasonPrefix: "the states have different columns: id INTEGER, v INTEGER against V INTEGER, id INTEGER"},
 		{name: "columns in another order", ddl: "id INT, a VARCHAR, b INT", rddl: "b INT, a VARCHAR, id INT", left: "(1,'x',10),(2,'y',20)", right: "(20,'y',2),(10,'x',1)", keys: id, match: true},
 		{name: "an extra column", ddl: "id INT, a VARCHAR", rddl: "id INT, a VARCHAR, extra INT", left: "(1,'x')", right: "(1,'x',NULL)", keys: id, reasonPrefix: "the states have different columns: a VARCHAR, id INTEGER against a VARCHAR, extra INTEGER, id INTEGER"},
 		{name: "a missing column", ddl: "id INT, a VARCHAR", rddl: "id INT", left: "(1,NULL)", right: "(1)", keys: id, reasonPrefix: "the states have different columns"},
@@ -201,6 +202,7 @@ func TestCompareTableStatesRefuses_3681(t *testing.T) {
 	}{
 		{"no keys", "SELECT * FROM l", "SELECT * FROM r", nil, "no key columns"},
 		{"a key that is not a column", "SELECT * FROM l", "SELECT * FROM r", []string{"other"}, `key column "other" is not a column of the state`},
+		{"a key named in another case", "SELECT * FROM l", "SELECT * FROM r", []string{"ID"}, `key column "ID" is not a column of the state`},
 		{"a key the right side lacks", "SELECT * FROM l", "SELECT 1 AS other", []string{"id"}, "measure the right state"},
 		{"a relation that does not bind", "SELECT * FROM l", "SELECT * FROM missing", []string{"id"}, "measure the right state"},
 	} {
@@ -251,8 +253,31 @@ func TestCompareTableStatesOverARealChain_3681(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !v.Match || v.Left.Rows != 4 {
+	if !v.Match {
 		t.Fatalf("the rewrite of a chain against the chain: %+v", v)
+	}
+	// Both pairs were applied: the second pair's changes are in the state,
+	// so the match is over the chain and not over its first pair.
+	got, err := db.Query("SELECT CAST(id AS BIGINT), coalesce(name, '<null>') FROM (" + left + ") ORDER BY 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state []string
+	for got.Next() {
+		var id int64
+		var name string
+		if err := got.Scan(&id, &name); err != nil {
+			t.Fatal(err)
+		}
+		state = append(state, fmt.Sprintf("%d=%s", id, name))
+	}
+	got.Close()
+	if want := "1=one-v3 3=<null> 9=nine-v2 10=ten"; strings.Join(state, " ") != want {
+		t.Fatalf("the state of the chain is %q, want %q", strings.Join(state, " "), want)
+	}
+	// The likeliest wrong rewrite: the base with no chain applied.
+	if v, err := CompareTableStates(context.Background(), db, left, "SELECT * FROM read_parquet("+lit(second)+")", keys); err != nil || v.Match || v.Reason != "the states hold 4 and 3 rows" {
+		t.Fatalf("the base alone against its chain: %v %+v", err, v)
 	}
 
 	broken := func(name, sel string) string {
