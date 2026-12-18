@@ -32,7 +32,7 @@ type rewriteStageCall struct {
 }
 
 type rewriteStub struct {
-	mu    sync.Mutex
+	mu     sync.Mutex
 	calls  []rewriteStageCall
 	plans  []string
 	floors []time.Time

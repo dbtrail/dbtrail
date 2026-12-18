@@ -263,4 +263,3 @@ func TestIntegrationRewriteJob_stagesAndTheNextRefreshAdopts_3681(t *testing.T) 
 		t.Fatalf("after the adoption the table holds %v, the in-line rewrite %v, want %v", got, gotRef, want)
 	}
 }
-
