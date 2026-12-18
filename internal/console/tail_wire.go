@@ -205,15 +205,7 @@ func (s *Server) tailKeeperFor(id string, b *bundle) *tailKeeper {
 func (s *Server) tailRelister(b *bundle) func(context.Context) ([]views.BaselineTable, error) {
 	return func(ctx context.Context) ([]views.BaselineTable, error) {
 		in, err := s.buildViewsInput(ctx, b, sqlStateTablesRequest)
-		switch {
-		case err != nil:
-			return nil, err
-		case in.BaselineUnreadable > 0:
-			// The snapshot it could not read may be the newest: a partial
-			// listing is not one to follow.
-			return nil, fmt.Errorf("%d snapshot directories could not be read", in.BaselineUnreadable)
-		}
-		return in.Baselines, nil
+		return in.Baselines, err
 	}
 }
 

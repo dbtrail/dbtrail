@@ -117,8 +117,11 @@ type tailPublish struct {
 	relistEvery time.Duration
 	relistedAt  time.Time
 	// relistErr is the last listing's error, "" when it listed: a failure
-	// is said once, not every relistEvery.
+	// is said once, not every relistEvery. relistOff is set when a listing
+	// panicked: setRelist, which every statement calls, does not set it
+	// again.
 	relistErr string
+	relistOff bool
 }
 
 type tailAsk struct {
@@ -134,7 +137,9 @@ func newTailPublish() tailPublish {
 // setRelist sets how the follower lists the copy (followNewestCuts).
 func (k *tailKeeper) setRelist(relist func(context.Context) ([]views.BaselineTable, error)) {
 	k.pub.mu.Lock()
-	k.pub.relist = relist
+	if !k.pub.relistOff {
+		k.pub.relist = relist
+	}
 	k.pub.mu.Unlock()
 }
 
@@ -147,15 +152,18 @@ func (k *tailKeeper) setRelist(relist func(context.Context) ([]views.BaselineTab
 //     listing never adds a tail no statement wanted.
 //   - Only forward: the listed cut's snapshot must be later than the asked
 //     one's, both as their directories say (snapshotOfCut). A listing that
-//     read an older snapshot (the newest briefly unreadable, a bundle that
-//     lists another location) moves nothing back.
+//     read an older snapshot (the newest unreadable, a bundle that lists
+//     another location) moves nothing back, so a listing that skipped
+//     directories it could not read is followed for what it did read.
 //   - An ask recorded after the listing began is the statement's own and
 //     stays. When a table was asked is not moved: one no statement reads
 //     still leaves the follower after idle.
 //   - A listing that fails or panics moves nothing. A failure is said once
 //     (and again when it changes, and when listing works again): while it
 //     lasts the tails follow the cuts statements read, as before #3682. A
-//     panic turns the listing off for this keeper, so the updates go on.
+//     panic turns the listing off for this keeper (relistOff), so the
+//     updates go on; a listing slower than tailSlowUpdate is said, since
+//     the next update waits for it.
 func (k *tailKeeper) followNewestCuts(ctx context.Context) {
 	p := &k.pub
 	p.mu.Lock()
@@ -170,13 +178,18 @@ func (k *tailKeeper) followNewestCuts(ctx context.Context) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, baselineListTimeout)
+	start := time.Now()
 	tables, stack, err := relistRecovered(ctx, relist)
+	took := time.Since(start)
 	cancel()
+	if took >= tailSlowUpdate {
+		slog.Info("Engine Routing: listing the copy for newer snapshots was slow; the tails' next update waited for it", "took", took)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch {
 	case stack != "":
-		p.relist = nil
+		p.relist, p.relistOff, p.relistErr = nil, true, ""
 		slog.Error("Engine Routing: listing the copy for newer snapshots panicked; the tails follow the snapshots statements read until the process restarts",
 			"error", err, "stack", stack)
 		return

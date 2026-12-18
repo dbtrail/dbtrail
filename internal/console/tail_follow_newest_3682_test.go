@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -275,26 +276,37 @@ func TestTailFollowerFollowsTheNewestCut(t *testing.T) {
 	})
 
 	t.Run("a listing that fails moves nothing, and is said once until it lists again", func(t *testing.T) {
+		logs := captureSlog(t)
+		said := func(what string) int { return strings.Count(logs.String(), what) }
+		const failed, back = "the copy could not be listed for newer snapshots", "the copy is listed for newer snapshots again"
 		l := &listing{tables: one(ordersB), err: errors.New("disk gone")}
 		c := started(t, l)
 		c.k.followNewestCuts(ctx)
+		c.tick(tailRelistEvery)
+		c.k.followNewestCuts(ctx)
+		if n := said(failed); n != 1 {
+			t.Fatalf("the same failure twice was said %d times, want once", n)
+		}
+		set(l, one(ordersB), errors.New("disk on fire"))
+		c.tick(tailRelistEvery)
+		c.k.followNewestCuts(ctx)
+		if n := said(failed); n != 2 {
+			t.Fatalf("another failure was said %d times in all, want 2", n)
+		}
+		set(l, one(ordersB), errors.New("disk gone"))
 		if got := askedCut(c.k, ko); got != tailCutOf(ordersA) {
 			t.Fatalf("a failed listing moved the ask: %q", got)
-		}
-		c.k.pub.mu.Lock()
-		said := c.k.pub.relistErr
-		c.k.pub.mu.Unlock()
-		if said != "disk gone" {
-			t.Fatalf("the failure is not on record to be said once: %q", said)
 		}
 		set(l, one(ordersB), nil)
 		c.tick(tailRelistEvery)
 		c.k.followNewestCuts(ctx)
-		c.k.pub.mu.Lock()
-		said = c.k.pub.relistErr
-		c.k.pub.mu.Unlock()
-		if said != "" || askedCut(c.k, ko) != tailCutOf(ordersB) {
-			t.Fatalf("listing again: error on record %q, ask %q", said, askedCut(c.k, ko))
+		if said(back) != 1 || askedCut(c.k, ko) != tailCutOf(ordersB) {
+			t.Fatalf("listing again: said %d times, ask %q", said(back), askedCut(c.k, ko))
+		}
+		c.tick(tailRelistEvery)
+		c.k.followNewestCuts(ctx)
+		if said(back) != 1 {
+			t.Fatalf("listing that keeps working was said %d times, want once", said(back))
 		}
 	})
 
@@ -307,6 +319,13 @@ func TestTailFollowerFollowsTheNewestCut(t *testing.T) {
 		c.k.pub.mu.Unlock()
 		if !off || askedCut(c.k, ko) != tailCutOf(ordersA) {
 			t.Fatalf("after a panic: listing off %v, ask %q", off, askedCut(c.k, ko))
+		}
+		// Every statement sets the listing (tailKeeperFor): it stays off.
+		c.k.setRelist(relistOf(l))
+		c.tick(tailRelistEvery)
+		c.k.followNewestCuts(ctx)
+		if n := calls(l); n != 1 {
+			t.Fatalf("%d listings: a statement turned a listing that panicked back on", n)
 		}
 		c.f.add("orders", "3")
 		if !c.k.followOnce(ctx, time.Minute) {
@@ -343,8 +362,8 @@ func TestTailFollowerFollowsTheNewestCut(t *testing.T) {
 
 // The follower lists the copy with the request a statement naming no events
 // lists it with: the same tables, spelled the same, so the cut it moves a
-// tail to is the cut the next statement asks for. And a listing that could
-// not read every snapshot directory is not followed.
+// tail to is the cut the next statement asks for, here over real snapshot
+// directories.
 func TestTailRelisterListsWhatAStatementReads_3682(t *testing.T) {
 	ctx := context.Background()
 	f := newSQLFixture(t, nil, false)
@@ -361,19 +380,38 @@ func TestTailRelisterListsWhatAStatementReads_3682(t *testing.T) {
 		t.Fatalf("the follower's listing is not a statement's:\n got  %+v\n want %+v", got, in.Baselines)
 	}
 
-	newer := filepath.Join(f.root, snapshotdir.Name(time.Now().Add(time.Hour)))
-	if err := os.MkdirAll(filepath.Join(newer, "shop"), 0o755); err != nil {
+
+	// A refresh publishes a newer snapshot (the base linked into it, as a
+	// refresh links it) and no statement reads it: the follower moves the
+	// ask onto exactly the cut the next statement asks for.
+	k := newTailKeeper(&fakeIndex{}, t.TempDir(), tailBudget{Keys: 3}, time.Minute, time.Hour)
+	t.Cleanup(k.close)
+	read := in.Baselines[:1]
+	s := &Server{}
+	s.statementTails(ctx, k, read, read)
+	k.settle()
+	newer := filepath.Join(f.root, snapshotdir.Name(time.Now().UTC().Truncate(time.Second)), "shop")
+	if err := os.MkdirAll(newer, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(newer, 0); err != nil {
+	if err := os.Link(filepath.Join(f.schemaDir, "orders.parquet"), filepath.Join(newer, "orders.parquet")); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Chmod(newer, 0o755) })
-	if _, err := os.ReadDir(newer); err == nil {
-		t.Skip("this user reads a directory with no permissions (root): nothing is left unreadable")
+	next, _, err := f.s.sqlViewsFor(ctx, b, "SELECT status FROM shop.orders", time.Time{})
+	if err != nil || len(next.Baselines) == 0 || tailCutOf(next.Baselines[0]) == tailCutOf(read[0]) {
+		t.Fatalf("the next statement's listing: %v %+v", err, next.Baselines)
 	}
-	if tables, err := f.s.tailRelister(b)(ctx); err == nil {
-		t.Fatalf("a listing with an unreadable snapshot directory was followed: %+v", tables)
+	if _, ok := snapshotOfCut(tailCutOf(next.Baselines[0])); !ok {
+		t.Fatalf("the snapshot of a real cut cannot be told: %q", tailCutOf(next.Baselines[0]))
+	}
+	time.Sleep(time.Millisecond) // the ask is before the listing
+	k.setRelist(f.s.tailRelister(b))
+	k.followNewestCuts(ctx)
+	k.pub.mu.Lock()
+	a := k.pub.asked[tailKey(read[0].Schema, read[0].Table)]
+	k.pub.mu.Unlock()
+	if tailCutOf(a.table) != tailCutOf(next.Baselines[0]) {
+		t.Fatalf("the follower moved the ask to %q, the next statement asks for %q", tailCutOf(a.table), tailCutOf(next.Baselines[0]))
 	}
 }
 
