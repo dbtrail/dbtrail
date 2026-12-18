@@ -77,9 +77,9 @@ type captureView struct {
 	Database   string `json:"database,omitempty"`
 	// DatabaseAssumed: OpenEverest publishes no database name, so the
 	// PostgreSQL checks used postgres.
-	DatabaseAssumed bool `json:"database_assumed,omitempty"`
-	Ready    bool    `json:"ready"`
-	Checks   []check `json:"checks"`
+	DatabaseAssumed bool    `json:"database_assumed,omitempty"`
+	Ready           bool    `json:"ready"`
+	Checks          []check `json:"checks"`
 }
 
 type serverView struct {
@@ -138,10 +138,10 @@ type statusResponse struct {
 	// NoProvider: the instance names no provider (an empty
 	// spec.providerRef.name), as opposed to one DBTrail does not record.
 	NoProvider bool        `json:"no_provider,omitempty"`
-	Family    string      `json:"family"`
-	Supported bool        `json:"supported"`
-	Capture   captureView `json:"capture"`
-	DBTrail   dbtrailView `json:"dbtrail"`
+	Family     string      `json:"family"`
+	Supported  bool        `json:"supported"`
+	Capture    captureView `json:"capture"`
+	DBTrail    dbtrailView `json:"dbtrail"`
 }
 
 // userToken is the caller's OpenEverest token, which everest-server passes

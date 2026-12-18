@@ -338,7 +338,7 @@ func otherDatabases(servers []dbtrailServer, t matchTarget) []string {
 	return out
 }
 
-var plainWord =regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // shellWord quotes s for a POSIX shell when it needs it.
 func shellWord(s string) string {

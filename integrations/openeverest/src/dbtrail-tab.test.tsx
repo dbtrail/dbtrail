@@ -185,9 +185,9 @@ describe('CaptureCard, severity and rows', () => {
       ready: true,
       checks: [{ name: 'gtid_mode', have: 'not available on this version', want: 'ON', level: 'recommended', ok: true, na: true }],
     });
-    expect(el.textContent).toContain('Not available');
+    const chips = Array.from(el.querySelectorAll('.MuiChip-label')).map((c) => c.textContent);
+    expect(chips).toEqual(['Ready', 'Not available']);
     expect(el.textContent).not.toContain('gtid_mode = ON');
-    expect(el.textContent).not.toMatch(/\bOK\b/);
   });
 
   it('says postgres was assumed', async () => {

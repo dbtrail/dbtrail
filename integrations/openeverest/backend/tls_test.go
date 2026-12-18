@@ -458,10 +458,11 @@ func TestMySQLDSNLocalFileOff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Parsed while its TLS config is still registered.
+		cfg, err := mysql.ParseDSN(dsn)
 		if name != "" {
 			mysql.DeregisterTLSConfig(name)
 		}
-		cfg, err := mysql.ParseDSN(dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
