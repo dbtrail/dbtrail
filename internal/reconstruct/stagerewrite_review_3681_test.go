@@ -187,8 +187,9 @@ func TestStageRewrite_cancelledLeavesNothing_3681(t *testing.T) {
 	prev := stageBeforeCompare
 	t.Cleanup(func() { stageBeforeCompare = prev })
 	stageBeforeCompare = func(string) { cancel() }
-	if _, err := StageRewrite(ctx, plan, StageConfig{Root: stages}); err == nil {
-		t.Fatal("a cancelled stage succeeded")
+	_, err = StageRewrite(ctx, plan, StageConfig{Root: stages})
+	if !errors.Is(err, context.Canceled) && (err == nil || !strings.Contains(err.Error(), "context canceled")) {
+		t.Fatalf("err = %v, want the cancellation", err)
 	}
 	if got := dirEntries(t, filepath.Join(stages, "mydb", "orders")); len(got) != 0 {
 		t.Errorf("a cancelled stage left %v", got)
@@ -214,7 +215,7 @@ func TestStageRewrite_writerRowCountIsChecked_3681(t *testing.T) {
 	}
 }
 
-// B''s footer is read back and must say what the sidecar says: a file whose
+// The footer of B' is read back and must say what the sidecar says: a file whose
 // rows match but whose footer lost its anchor is refused.
 func TestStageRewrite_footerIsReadBack_3681(t *testing.T) {
 	noCompaction(t)
@@ -321,4 +322,44 @@ func TestStageRewrite_namesWithQuotesAndGlobs_3681(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A materialized copy that cannot be removed from the stage fails it: it
+// would be renamed into place beside B'.
+func TestStageRewrite_materializedCopyLeftFailsTheStage_3681(t *testing.T) {
+	noCompaction(t)
+	root, stages := t.TempDir(), t.TempDir()
+	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	base := stageZooChain(t, root, t0, nil)
+	prev := stageBeforeCleanup
+	var locked string
+	t.Cleanup(func() {
+		stageBeforeCleanup = prev
+		if locked != "" {
+			_ = os.Chmod(locked, 0o755)
+		}
+	})
+	stageBeforeCleanup = func(materialized string) {
+		// Its entries cannot be unlinked, so it stays.
+		if err := os.Chmod(materialized, 0o555); err != nil {
+			t.Error(err)
+		}
+		locked = materialized
+	}
+	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
+	if err == nil || !strings.Contains(err.Error(), "could not be removed from the stage") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(StageDir(stages, mustPlan(t, base, t0))); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a failed stage is under the final name: %v", err)
+	}
+}
+
+func mustPlan(t *testing.T, base string, t0 time.Time) *RewritePlan {
+	t.Helper()
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
 }

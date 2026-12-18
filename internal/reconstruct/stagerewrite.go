@@ -207,14 +207,14 @@ type StagedRewrite struct {
 	SnapshotTimestamp time.Time `json:"snapshot_timestamp"`
 	// DeltaRows is pair N's row count, -1 when it carries none.
 	DeltaRows int64 `json:"delta_rows"`
-	// RowCountChecked says B''s row count was checked against pair N's: false
+	// RowCountChecked says the rewritten file's row count was checked against pair N's: false
 	// when pair N carries none (written by a build before the count), and
 	// the comparison with the chain was then the only check of the rows.
 	RowCountChecked bool `json:"row_count_checked"`
 	// File is B', relative to the stage directory.
 	File string `json:"file"`
 	Size int64  `json:"size"`
-	// CRC32C is B''s CRC-32C as the snapshot manifest spells it
+	// CRC32C is the rewritten file's CRC-32C as the snapshot manifest spells it
 	// (baselineintegrity.CRC32CFile: 8 lowercase hex digits).
 	CRC32C   string       `json:"crc32c"`
 	Rows     int64        `json:"rows"`
@@ -233,6 +233,9 @@ var (
 	// stageLostRename runs when another call's stage took the final name
 	// between this call's first look and its rename.
 	stageLostRename = func() {}
+	// stageBeforeCleanup runs before the materialized copy is removed: a
+	// test makes the removal fail here.
+	stageBeforeCleanup = func(materialized string) {}
 )
 
 // StageDir is the directory a finished stage of plan goes to under root.
@@ -240,7 +243,7 @@ var (
 // The contract with the refresh that takes a stage (step 3): it adopts only
 // a directory named by StageDir for the table's current chain (never one it
 // finds by listing), only with baseline.SuccessMarker present and the sidecar
-// readable, and it checks B''s size and CRC-32C against the sidecar before
+// readable, and it checks the size and CRC-32C of B' against the sidecar before
 // it links B' into a snapshot: the snapshot's manifest certifies whatever
 // bytes it is given, and B' shares no inode with an earlier snapshot.
 func StageDir(root string, plan *RewritePlan) string {
@@ -456,6 +459,7 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	}
 	// The copy is inside the stage: one left behind would be renamed into
 	// place with it, so a removal that fails fails the stage.
+	stageBeforeCleanup(materialized)
 	cleanup()
 	if _, err := os.Stat(materialized); !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("the base with its chain applied could not be removed from the stage (%s): %v", materialized, err)
@@ -513,11 +517,11 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 		BinlogFile: d.Meta.BinlogFile, BinlogPos: d.Meta.BinlogPos, EventMark: d.Meta.EventMark,
 		CutEventID: d.Meta.CutEventID, LastEventID: d.Meta.LastEventID, SnapshotTimestamp: d.Meta.SnapshotTimestamp,
 		DeltaRows: d.Meta.DeltaRows, RowCountChecked: rowCountChecked,
-		File:      rel, Size: fi.Size(), CRC32C: sum, Rows: verdict.Right.Rows, Verdict: verdict,
+		File: rel, Size: fi.Size(), CRC32C: sum, Rows: verdict.Right.Rows, Verdict: verdict,
 		Finished: time.Now().UTC(),
 	}
-	// What B''s own footer says is what the sidecar says: the refresh that
-	// takes B' resumes from the footer, and checks the sidecar.
+	// What the footer of B' says is what the sidecar says: the refresh
+	// that takes B' resumes from the footer, and checks the sidecar.
 	if err := checkStagedFooter(out, s); err != nil {
 		return nil, err
 	}
@@ -538,7 +542,7 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	return s, nil
 }
 
-// checkStagedFooter re-reads B''s footer and requires the anchor, ids, event
+// checkStagedFooter re-reads the footer of B' and requires the anchor, ids, event
 // mark and time it carries to be the ones the sidecar records.
 func checkStagedFooter(path string, s *StagedRewrite) error {
 	m, err := baseline.ReadParquetMetadata(path)
@@ -562,7 +566,6 @@ func checkStagedFooter(path string, s *StagedRewrite) error {
 	}
 	return nil
 }
-
 
 // compareStage compares the base with the pinned chain against B', in a
 // DuckDB session of its own with DuckDB's byte-wise collation.

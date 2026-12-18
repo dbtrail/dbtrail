@@ -418,7 +418,7 @@ func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 					fail("after window %d: %d live keys looked up in B' found %d rows (path %s, err %v)", w, len(live), len(pos), st.Path, err)
 				}
 				if kind.name == "int" && len(live) > 0 && st.Path != "index" {
-					fail("after window %d: an integer key was looked up through %q, not B''s key index", w, st.Path)
+					fail("after window %d: an integer key was looked up through %q, not the rewritten file's key index", w, st.Path)
 				}
 				if len(gone) > 0 {
 					pos, st, err := lookupBasePositions(context.Background(), bPath, "mydb", "orders", kind.pk, gone, duckdbutil.Tuning{})
@@ -532,6 +532,9 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 			"d": math.Copysign(0, -1), "e": "c d", "b": float64(255), "st": "a,b,c", "tm": "-838:59:59", "yr": float64(2155), "dd": "9999-12-31",
 			"bl": []byte{0, 0}, "ch": "abcde"}),
 		row(6, event.EventInsert, nil),
+		// No later pair touches row 8: these values reach B' as written.
+		row(8, event.EventInsert, map[string]any{"f": math.Copysign(0, -1), "d": math.Copysign(0, -1), "b": float64(255), "st": "a,b,c",
+			"tm": "-838:59:59", "yr": float64(2155), "dd": "9999-12-31", "bl": []byte{0, 0}, "ch": "abcde", "fb": []byte{0xff, 0, 0xff}}),
 	)
 	first, _, err := deltaWindow(t, root, base, t0, w1, t0.Add(time.Minute), cut(100), nil)
 	if err != nil {
@@ -588,7 +591,7 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 	if dir == "" {
 		return
 	}
-	if s := readStaged(t, dir); s.Rows != 6 {
-		t.Errorf("B' holds %d rows, want 6", s.Rows)
+	if s := readStaged(t, dir); s.Rows != 7 {
+		t.Errorf("B' holds %d rows, want 7", s.Rows)
 	}
 }

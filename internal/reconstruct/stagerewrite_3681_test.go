@@ -220,7 +220,7 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 		p.fold.LastEventID = uint64(400 + n)
 		p.ddlMark = fmt.Sprintf("ddl-%d", n)
 	}
-	// A dump's footer, so the source read is on record and B''s count of
+	// A dump's footer, so the source read is on record and the rewritten file's count of
 	// folds since it can be checked.
 	zrows, znulls := zooRows()
 	var rows []map[string]string
