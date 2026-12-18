@@ -1390,33 +1390,40 @@ func materializeBaseWithDelta(ctx context.Context, basePath string, d *tableDelt
 	defer ddb.Close()
 	applyDuckDBTuning(ctx, ddb, tuning)
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	// file is a path DuckDB reads: a pattern that names that one file.
-	file := func(s string) string { return lit(duckdbutil.FileGlob(s)) }
-	var state string
-	if d.Legacy {
-		state = baseline.LegacyTableDeltaStateSQL(file(basePath), file(d.Chain.LegacyPosdel), file(d.Chain.LegacyUpserts), "")
-	} else {
-		// Exact file lists, not the glob: the chain is in hand, a list of
-		// literal paths never over-matches, and union_by_name over a
-		// neighbouring table's pair (a table named "<stem>.000001x") would
-		// otherwise merge its COLUMNS into the state at bind time before
-		// the name filter drops its rows.
-		var posdels, upserts []string
-		for _, f := range d.Chain.Files {
-			posdels = append(posdels, file(f.Posdel))
-			upserts = append(upserts, file(f.Upserts))
-		}
-		// The merge's form of the state, not the views': the window the
-		// views read the newest version of a key through fails under this
-		// session's memory limit on a long chain (baseline.TableDeltaLatestSQL).
-		state = baseline.TableDeltaMergeStateSQL(file(basePath), "["+strings.Join(posdels, ", ")+"]", "["+strings.Join(upserts, ", ")+"]", basePath)
-	}
+	state := baseWithChainSQL(basePath, d)
 	q := fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s')", state, lit(tmpPath), ParquetWriterCompression)
 	if _, err := ddb.ExecContext(ctx, q); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("apply the table delta to its base: %w", localWriteErr(err))
 	}
 	return tmpPath, cleanup, nil
+}
+
+// baseWithChainSQL is the state of the table file at basePath with its delta d
+// applied, as one SQL relation over the chain's exact files: what
+// materializeBaseWithDelta writes, and what a rewrite of the table is
+// compared against (#3681).
+func baseWithChainSQL(basePath string, d *tableDelta) string {
+	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	// file is a path DuckDB reads: a pattern that names that one file.
+	file := func(s string) string { return lit(duckdbutil.FileGlob(s)) }
+	if d.Legacy {
+		return baseline.LegacyTableDeltaStateSQL(file(basePath), file(d.Chain.LegacyPosdel), file(d.Chain.LegacyUpserts), "")
+	}
+	// Exact file lists, not the glob: the chain is in hand, a list of
+	// literal paths never over-matches, and union_by_name over a
+	// neighbouring table's pair (a table named "<stem>.000001x") would
+	// otherwise merge its COLUMNS into the state at bind time before
+	// the name filter drops its rows.
+	var posdels, upserts []string
+	for _, f := range d.Chain.Files {
+		posdels = append(posdels, file(f.Posdel))
+		upserts = append(upserts, file(f.Upserts))
+	}
+	// The merge's form of the state, not the views': the window the
+	// views read the newest version of a key through fails under this
+	// session's memory limit on a long chain (baseline.TableDeltaLatestSQL).
+	return baseline.TableDeltaMergeStateSQL(file(basePath), "["+strings.Join(posdels, ", ")+"]", "["+strings.Join(upserts, ", ")+"]", basePath)
 }
 
 // tableDeltaPublish is everything ReconstructTable knows by the time it
