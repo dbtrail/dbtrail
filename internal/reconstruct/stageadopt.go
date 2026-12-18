@@ -24,7 +24,7 @@ import (
 // folded in, stamped as a rewrite at pair N's cut would be. A refresh that
 // adopts it changes five things together, and nothing else: the base path,
 // the base footer, the base time (pair N's), the chain (none: B' holds it),
-// and so the fetch floor, from B''s own footer, which is pair N's anchor. The
+// and so the fetch floor, from the footer of B', which is pair N's anchor. The
 // window it then reads runs from pair N's cut to this refresh's: the pairs of
 // the chain after N are read again from the index, not carried. Publication
 // is the ordinary one over a base with no chain (publishWithTableDelta with
@@ -139,8 +139,8 @@ func resumeTable(ctx context.Context, cfg FullTableConfig, schema, table string,
 	return r, nil
 }
 
-// stagedBase is a stage that passed every check: its directory, B' and B''s
-// footer.
+// stagedBase is a stage that passed every check: its directory, B' and the footer
+// of B'.
 type stagedBase struct {
 	dir, path string
 	meta      baseline.DumpMetadata
@@ -161,9 +161,9 @@ type stageEntry struct {
 // the chain's newest, and only when:
 //
 //  1. it is finished (baseline.SuccessMarker), its sidecar reads and names
-//     this table and B' where a stage puts it, and B''s size and footer are
+//     this table and B' where a stage puts it, and the size and footer of B' are
 //     the sidecar's;
-//  2. B''s CRC-32C is the sidecar's (the snapshot that takes B' certifies
+//  2. the CRC-32C of B' is the sidecar's (the snapshot that takes B' certifies
 //     whatever bytes it is given);
 //  3. it is of this lineage: the chain's start, the base's anchor and size
 //     are the sidecar's, and the chain still holds pair N, whole or inside a
