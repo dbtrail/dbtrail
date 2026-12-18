@@ -451,8 +451,16 @@ func TestStatusConcurrent(t *testing.T) {
 	done := make(chan int, 8)
 	for i := 0; i < 8; i++ {
 		go func() {
-			code, _, _ := h.status(t, "namespace=ns&instance=db", "tok")
-			done <- code
+			// The code is sent even if the request fails; h.status is not
+			// used here, since a t.Fatalf in this goroutine would end it
+			// before the send and leave the loop below waiting forever.
+			code := -1
+			defer func() { done <- code }()
+			req := httptest.NewRequest(http.MethodGet, "/api/status?namespace=ns&instance=db", nil)
+			req.Header.Set("Authorization", "Bearer tok")
+			rec := httptest.NewRecorder()
+			newMux(h.srv).ServeHTTP(rec, req)
+			code = rec.Code
 		}()
 	}
 	for i := 0; i < 8; i++ {

@@ -110,7 +110,13 @@ helm install plugin-dbtrail chart/plugin-dbtrail -n everest-system \
   --set dbtrail.portHost=dbtrail-mysql.dbtrail.svc.cluster.local
 ```
 
-On 2.0.0-alpha.1 with `provider-percona-xtradb-cluster` 0.5.1, the CA the
+The tab knows XtraDB Cluster by its Provider name, `percona-xtradb-cluster`
+(the `spec.providerRef.name` of its instances); the Helm chart that installs
+that provider is named `provider-percona-xtradb-cluster`. PostgreSQL's
+Provider is `provider-percona-postgresql`: OpenEverest's provider names do not
+share a prefix.
+
+On 2.0.0-alpha.1 with the `provider-percona-xtradb-cluster` chart 0.5.1, the CA the
 instance publishes (from `<name>-ssl`) does not verify the certificate its
 server presents (signed by the CA of `<name>-ssl-internal`), and the tab says
 so. With `databaseTLS: encrypt` the checks use TLS without verifying the

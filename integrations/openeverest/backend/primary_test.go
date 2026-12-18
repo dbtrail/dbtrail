@@ -74,8 +74,9 @@ func TestPGPrimaryHost(t *testing.T) {
 		// "?" is unknown: spec.components could not be read.
 		got, unknown := pgPrimaryHost(tc.provider, instanceFrom(t, tc.provider, tc.components), r)
 		if unknown {
-			if got != "" {
-				t.Errorf("%s: unknown with a host %q", tc.name, got)
+			// Unknown still derives the primary, under the same name guard.
+			if want := r.name + "-primary." + r.namespace + ".svc"; got != want {
+				t.Errorf("%s: unknown, derived %q, want %q", tc.name, got, want)
 			}
 			got = "?"
 		}
@@ -101,8 +102,13 @@ func TestPGPrimaryHostLogsUnreadableComponents(t *testing.T) {
 	if buf.Len() != 0 {
 		t.Fatalf("logged for a block it reads: %s", buf.String())
 	}
-	if got, unknown := pgPrimaryHost(pg, instanceFrom(t, pg, `{"proxy":{"type":"pgbouncer","replicas":"1"}}`), ref); got != "" || !unknown {
+	if got, unknown := pgPrimaryHost(pg, instanceFrom(t, pg, `{"proxy":{"type":"pgbouncer","replicas":"1"}}`), ref); got != "db-primary.ns.svc" || !unknown {
 		t.Fatalf("derived %q (unknown %v) from an unreadable block", got, unknown)
+	}
+	// The name guard holds when unknown too.
+	long := instanceRef{k8sCluster: "main", namespace: "ns", name: strings.Repeat("a", 56)}
+	if got, unknown := pgPrimaryHost(pg, instanceFrom(t, pg, `{"proxy":{"type":"pgbouncer","replicas":"1"}}`), long); got != "" || !unknown {
+		t.Fatalf("long name, unknown: %q %v", got, unknown)
 	}
 	if !strings.Contains(buf.String(), "spec.components not read") {
 		t.Fatalf("nothing logged for an unreadable block: %q", buf.String())

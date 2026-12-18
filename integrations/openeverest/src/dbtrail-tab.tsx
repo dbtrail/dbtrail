@@ -211,6 +211,7 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
             database: d.database,
             databaseAssumed: d.database_assumed,
             otherDatabases: d.other_databases,
+            primaryOtherDatabases: d.primary_other_databases,
           })}{' '}
           (
           <a href={DOCS_URL} target="_blank" rel="noreferrer">

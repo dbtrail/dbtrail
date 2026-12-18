@@ -57,6 +57,7 @@ export interface StatusResponse {
     database?: string;
     database_assumed?: boolean;
     other_databases?: string[];
+    primary_other_databases?: string[];
     registered: boolean;
     server?: ServerState;
     ambiguous?: boolean;
@@ -109,47 +110,62 @@ export const otherFamilyText = (family: StatusResponse['family']): string => {
 // notRecordedText is what the tab says when no DBTrail server captures this
 // database's address. It may still be recorded under another host name, so
 // adding it is not the only way out. primary is set when the published
-// address is a pgBouncer pooler: DBTrail records from the primary behind it,
-// so a server saved with the pooler's address would not record.
+// address is (or, poolerUnknown, may be) a pgBouncer pooler: DBTrail records
+// from the primary behind it, so a server saved with the pooler's address
+// would not record.
 export interface NotRecordedMore {
   // spec.components could not be read: the published address may be a
   // pgBouncer pooler, so it is not suggested as the address to add.
   poolerUnknown?: boolean;
-  // The PostgreSQL database looked up, and the databases DBTrail records on
-  // the same host and port instead.
+  // The PostgreSQL database looked up, and the databases DBTrail records
+  // instead on the published address (otherDatabases) and on the primary
+  // (primaryOtherDatabases), each as the backend found them.
   database?: string;
   databaseAssumed?: boolean;
   otherDatabases?: string[];
+  primaryOtherDatabases?: string[];
 }
+
+const databasesWord = (dbs: string[]) => `${dbs.length > 1 ? 'databases' : 'database'} ${dbs.join(', ')}`;
 
 export const notRecordedText = (
   address: string | undefined,
   primary?: string,
   more: NotRecordedMore = {}
 ): string => {
-  const others = more.otherDatabases ?? [];
-  let text: string;
-  if (others.length > 0 && more.database) {
-    text =
-      `DBTrail records ${address ? `the address ${address}` : "this database's address"} for ` +
-      `${others.length > 1 ? 'databases' : 'database'} ${others.join(', ')}; not for ${more.database}. ` +
-      (more.databaseAssumed
-        ? `OpenEverest publishes no database name for this instance, so ${more.database} was assumed. `
-        : '');
+  const published = address ? `the address ${address}` : "this database's address";
+  const onPublished = more.database ? (more.otherDatabases ?? []) : [];
+  const onPrimary = more.database && primary ? (more.primaryOtherDatabases ?? []) : [];
+  let text = '';
+  // What DBTrail records instead, on the address it was found on.
+  if (onPrimary.length > 0) {
+    text += `DBTrail records this database's primary, ${primary}, for ${databasesWord(onPrimary)}; not for ${more.database}. `;
+  }
+  if (onPublished.length > 0) {
+    text += `DBTrail records ${published} for ${databasesWord(onPublished)}; not for ${more.database}. `;
+  }
+  if (text !== '' && more.databaseAssumed) {
+    text += `OpenEverest publishes no database name for this instance, so ${more.database} was assumed. `;
+  }
+  if (more.poolerUnknown) {
+    if (text === '') text = `No DBTrail server records ${published}. `;
+    text +=
+      'The plugin could not read whether this address is a pgBouncer pooler, and DBTrail records a ' +
+      'PostgreSQL database from its primary, not from a pooler: find the primary\'s address before adding it' +
+      (primary ? ` (on the Percona operator, ${primary}). ` : '. ');
   } else if (primary) {
-    text =
-      `No DBTrail server records this database's primary, ${primary}` +
-      (address ? `, or the address OpenEverest publishes, ${address}` : '') +
-      '. DBTrail records a PostgreSQL database from its primary, not from the pgBouncer pooler ' +
+    if (text === '') {
+      text =
+        `No DBTrail server records this database's primary, ${primary}` +
+        (address ? `, or the address OpenEverest publishes, ${address}` : '') +
+        '. ';
+    }
+    text +=
+      'DBTrail records a PostgreSQL database from its primary, not from the pgBouncer pooler ' +
       'OpenEverest publishes, because logical replication does not go through pgBouncer. ' +
       `Add it with the primary's address (${primary}). `;
-  } else if (more.poolerUnknown) {
-    text =
-      `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. ` +
-      'The plugin could not read whether this address is a pgBouncer pooler, and DBTrail records a ' +
-      "PostgreSQL database from its primary, not from a pooler: find the primary's address before adding it. ";
-  } else {
-    text = `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. `;
+  } else if (text === '') {
+    text = `No DBTrail server records ${published}. `;
   }
   return (
     text +

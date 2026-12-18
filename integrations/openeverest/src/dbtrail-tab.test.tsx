@@ -115,9 +115,20 @@ describe('DBTrailCard, a database not recorded', () => {
 
 describe('DBTrailCard, recorded', () => {
   it('ambiguous: names the candidates and shows no state', async () => {
-    const text = await show({ configured: true, registered: true, ambiguous: true, candidates: ['shop', 'shop-2'] });
+    // A server and a port line are sent too, so "no state shown" is tested,
+    // not just absent from the input.
+    const text = await show({
+      configured: true,
+      registered: true,
+      ambiguous: true,
+      candidates: ['shop', 'shop-2'],
+      server: { id: '1', name: 'shop', state: 'running' },
+      port_line: 'mysql -h dbtrail-mysql -P 3309 -u shop -p',
+    });
     expect(text).toContain('More than one DBTrail server may record this database (shop, shop-2)');
     expect(text).not.toContain('Recorded as');
+    expect(text).not.toContain('Capturing');
+    expect(text).not.toContain('-P 3309');
   });
 
   it('recorded and running: the state and the port line', async () => {

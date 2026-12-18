@@ -133,8 +133,19 @@ func TestTokenNeverLogged(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	h.srv.dbtrail = newDBTrailClient(s.URL, tok)
 	h.status(t, "namespace=ns&instance=db", "tok")
-	if buf.Len() == 0 {
-		t.Fatal("nothing was logged, so the test proves nothing")
+	// A 401 through the handler too.
+	s401 := httptest.NewServer((&tokenServer{status: map[string]int{"/api/servers": 401}}).handler())
+	defer s401.Close()
+	h.srv.dbtrail = newDBTrailClient(s401.URL, tok)
+	h.status(t, "namespace=ns&instance=db", "tok")
+	// The client's own lines, not just any line: without them the test
+	// proves nothing about what the client logs.
+	if n := strings.Count(buf.String(), "dbtrail GET /api/servers"); n < 2 {
+		t.Fatalf("the client logged %d line(s) of its own, want one per failed connection: %q", n, buf.String())
+	}
+	// And the handler's line for a 401, which carries the client's error.
+	if !strings.Contains(buf.String(), "dbtrail servers: DBTrail's web interface refused the plugin's monitoring token") {
+		t.Fatalf("no 401 line from the handler: %q", buf.String())
 	}
 	if strings.Contains(buf.String(), tok) {
 		t.Fatalf("the token is in the log: %s", buf.String())
@@ -313,8 +324,20 @@ func TestStatusPGPoolerUnknown(t *testing.T) {
 	} {
 		h := pgHarness(t, comp)
 		_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
-		if d := resp.DBTrail; !d.PoolerUnknown || d.PrimaryAddress != "" || d.Registered {
-			t.Errorf("%v: %+v", comp, d)
+		// Nothing matched: warned, with the derived primary.
+		if d := resp.DBTrail; !d.PoolerUnknown || d.PrimaryAddress != "db-primary.ns.svc:5432" || d.Registered {
+			t.Errorf("%v, nothing matched: %+v", comp, d)
+		}
+		// A server on the derived primary matches, and then no warning.
+		h.dt.servers = []dbtrailServer{{ID: "p", Name: "shop", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "shop"}}
+		_, resp, _ = h.status(t, "namespace=ns&instance=db", "tok")
+		if d := resp.DBTrail; d.PoolerUnknown || !d.Registered || d.Server == nil || d.Server.Name != "shop" {
+			t.Errorf("%v, recorded on the primary: %+v", comp, d)
+		}
+		// Recorded on the published host: no warning either.
+		h.dt.servers = []dbtrailServer{{ID: "b", Name: "shop-b", HasSource: true, SourceHost: "db-pgbouncer.ns.svc", SourceDatabase: "shop"}}
+		if _, resp, _ = h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PoolerUnknown || !resp.DBTrail.Registered {
+			t.Errorf("%v, recorded on the published host: %+v", comp, resp.DBTrail)
 		}
 	}
 	for _, comp := range []any{pgbouncerOn, map[string]any{"proxy": map[string]any{"type": "pgbouncer", "replicas": 0}}, nil} {
@@ -372,5 +395,26 @@ func TestChecksNotAvailable(t *testing.T) {
 		if c := pg(v); c.NA || c.OK || c.Have != notReported {
 			t.Errorf("pg %q: %+v", v, c)
 		}
+	}
+}
+
+// Behind a pooler, the databases DBTrail records instead are said on the
+// address they were found on: the published pooler or the primary.
+func TestStatusPGOtherDatabasesPerAddress(t *testing.T) {
+	h := pgHarness(t, pgbouncerOn)
+	h.dt.servers = []dbtrailServer{
+		{ID: "1", Name: "orders", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "orders"},
+		{ID: "2", Name: "old", HasSource: true, SourceHost: "db-pgbouncer.ns.svc", SourceDatabase: "legacy"},
+	}
+	_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+	d := resp.DBTrail
+	if d.Registered || d.Database != "shop" || d.PrimaryAddress != "db-primary.ns.svc:5432" ||
+		strings.Join(d.PrimaryOtherDatabases, ",") != "orders" || strings.Join(d.OtherDatabases, ",") != "legacy" {
+		t.Fatalf("dbtrail: %+v", d)
+	}
+	// Only on the primary: nothing said of the pooler.
+	h.dt.servers = h.dt.servers[:1]
+	if _, resp, _ = h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.OtherDatabases != nil || strings.Join(resp.DBTrail.PrimaryOtherDatabases, ",") != "orders" {
+		t.Fatalf("primary only: %+v", resp.DBTrail)
 	}
 }

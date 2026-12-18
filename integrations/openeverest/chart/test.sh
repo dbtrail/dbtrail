@@ -34,9 +34,15 @@ token='            - name: DBTRAIL_TOKEN
                 secretKeyRef:
                   name: dbtrail-monitoring
                   key: monitoring-token'
-has "$all" "$token"
-has "$own" "${token//dbtrail-monitoring/mine}"
-has "$own" "                  key: tok"
+# The whole block, as one string: grep -F with a multi-line needle would
+# match any one of its lines (valueFrom: is in POD_NAMESPACE too).
+hasblock() { [[ "$1" == *"$2"* ]] || fail "not rendered as one block: $2"; }
+hasblock "$all" "$token"
+own_token=${token//dbtrail-monitoring/mine}
+own_token=${own_token//key: monitoring-token/key: tok}
+hasblock "$own" "$own_token"
+# The checker itself: a block that differs in one line is not found.
+if [[ "$own" == *"$token"* ]]; then fail "tokenSecret.name=mine still renders dbtrail-monitoring"; fi
 count "$all" "DBTRAIL_TOKEN" 1
 # Without dbtrail.url there is no DBTrail to read: no token either.
 hasnot "$plain" "DBTRAIL_TOKEN"

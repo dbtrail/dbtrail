@@ -118,6 +118,9 @@ type dbtrailView struct {
 	Database        string   `json:"database,omitempty"`
 	DatabaseAssumed bool     `json:"database_assumed,omitempty"`
 	OtherDatabases  []string `json:"other_databases,omitempty"`
+	// PrimaryOtherDatabases is the same for PrimaryAddress, the primary
+	// behind a published pooler.
+	PrimaryOtherDatabases []string `json:"primary_other_databases,omitempty"`
 	// Address is the host:port the instance was looked up by.
 	Address string `json:"address,omitempty"`
 	// PrimaryAddress is the primary's host:port, also looked up, when the
@@ -244,9 +247,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		resp.Capture.Reason = "the connection details could not be read: " + err.Error()
 	}
 	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
-	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary)
-	d := &resp.DBTrail
-	d.PoolerUnknown = poolerUnknown && d.Configured && !d.OtherFamily && !d.OtherCluster
+	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -263,23 +264,24 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // settings check keeps the published host, which works through pgBouncer.
 //
 // unknown is true when the instance's spec.components cannot be read, so
-// whether the published host is a pooler is not known.
+// whether the published host is a pooler is not known. The primary is
+// derived then too: matching on it can only add a server that records this
+// database, and the tab warns only when nothing matched.
 func pgPrimaryHost(provider string, in *instance, ref instanceRef) (host string, unknown bool) {
 	if provider != "provider-percona-postgresql" {
 		return "", false
 	}
-	switch in.pgBouncer() {
-	case poolerUnknown:
-		return "", true
-	case poolerNo:
+	p := in.pgBouncer()
+	if p == poolerNo {
 		return "", false
 	}
+	unknown = p == poolerUnknown
 	svc := ref.name + "-primary"
 	if len(svc) > 63 || !dnsLabel.MatchString(svc) {
 		// Not a Service name: nothing to derive.
-		return "", false
+		return "", unknown
 	}
-	return svc + "." + ref.namespace + ".svc", false
+	return svc + "." + ref.namespace + ".svc", unknown
 }
 
 // certFailure says whether err is the server's certificate failing
@@ -435,8 +437,9 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 // conn is nil when its connection details could not be read: then the
 // instance cannot be matched to a saved server. primaryHost, when not "", is
 // the primary behind a published pooler (pgPrimaryHost): a server saved with
-// it matches too.
-func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family string, conn *connection, primaryHost string) dbtrailView {
+// it matches too. poolerUnknown is pgPrimaryHost's: it is warned about only
+// when no server matched.
+func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family string, conn *connection, primaryHost string, poolerUnknown bool) dbtrailView {
 	v := dbtrailView{Configured: s.dbtrail != nil, Family: s.family}
 	if s.dbtrail == nil {
 		return v
@@ -488,15 +491,20 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		if family == familyPostgres {
 			// Recorded on this host and port, but for other databases: say
 			// which, rather than that nothing records the address.
+			// Each address apart, so the tab names the one they were
+			// found on: the published address, or the primary behind it.
 			v.Database, v.DatabaseAssumed = target.database, conn.Database == ""
-			others := otherDatabases(servers, target)
-			if primaryHost != "" {
-				target.host = conn.Host
-				others = append(others, otherDatabases(servers, target)...)
-				slices.Sort(others)
-				others = slices.Compact(others)
+			target.host = conn.Host
+			v.OtherDatabases = otherDatabases(servers, target)
+			if v.PrimaryAddress != "" {
+				target.host = primaryHost
+				v.PrimaryOtherDatabases = otherDatabases(servers, target)
 			}
-			v.OtherDatabases = others
+		}
+		if poolerUnknown {
+			// Only when nothing matched: a server found on the published
+			// host or the derived primary needs no warning.
+			v.PoolerUnknown = true
 		}
 		return v
 	}

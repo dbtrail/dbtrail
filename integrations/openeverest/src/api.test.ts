@@ -156,3 +156,29 @@ describe('cluster and provider texts', () => {
     expect(noProviderText).not.toContain('does not record this kind');
   });
 });
+
+describe('notRecordedText behind a pooler, other databases', () => {
+  const pooler = 'shop-pgbouncer.ns.svc:5432';
+  const primary = 'shop-primary.ns.svc:5432';
+
+  it('found on the primary: names the primary, never the pooler, and keeps the hint', () => {
+    const t = notRecordedText(pooler, primary, { database: 'shop', primaryOtherDatabases: ['orders'] });
+    expect(t).toContain(`DBTrail records this database's primary, ${primary}, for database orders; not for shop.`);
+    expect(t).not.toContain(`the address ${pooler} for`);
+    expect(t).toContain(`Add it with the primary's address (${primary}).`);
+  });
+
+  it('a list given only for the published address is said on it, with the hint', () => {
+    const t = notRecordedText(pooler, primary, { database: 'shop', otherDatabases: ['legacy'] });
+    expect(t).toContain(`DBTrail records the address ${pooler} for database legacy; not for shop.`);
+    expect(t).not.toContain("primary, shop-primary.ns.svc:5432, for");
+    expect(t).toContain(`Add it with the primary's address (${primary}).`);
+  });
+
+  it('pooler unknown with a derived primary: no hint to add the published address', () => {
+    const t = notRecordedText(pooler, primary, { poolerUnknown: true });
+    expect(t).toContain('could not read whether this address is a pgBouncer pooler');
+    expect(t).toContain(`(on the Percona operator, ${primary})`);
+    expect(t).not.toContain('Add it with');
+  });
+});
