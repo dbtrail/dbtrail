@@ -142,7 +142,7 @@ const PortLine = ({ line }: { line: string }) => {
   );
 };
 
-const DBTrailCard = ({ status }: { status: StatusResponse }) => {
+export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
   const d = status.dbtrail;
   let body;
   if (!d.configured) {
@@ -169,7 +169,7 @@ const DBTrailCard = ({ status }: { status: StatusResponse }) => {
   } else if (!d.registered || !d.server) {
     body = (
       <Alert severity="info">
-        {notRecordedText(d.address)} (
+        {notRecordedText(d.address, d.primary_address)} (
         <a href={DOCS_URL} target="_blank" rel="noreferrer">
           docs
         </a>

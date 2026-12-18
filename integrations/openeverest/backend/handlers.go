@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -93,9 +94,12 @@ type dbtrailView struct {
 	OtherCluster bool   `json:"other_cluster,omitempty"`
 	Error        string `json:"error,omitempty"`
 	// Address is the host:port the instance was looked up by.
-	Address    string      `json:"address,omitempty"`
-	Registered bool        `json:"registered"`
-	Server     *serverView `json:"server,omitempty"`
+	Address string `json:"address,omitempty"`
+	// PrimaryAddress is the primary's host:port, also looked up, when the
+	// published Address is a pgBouncer pooler (pgPrimaryHost).
+	PrimaryAddress string      `json:"primary_address,omitempty"`
+	Registered     bool        `json:"registered"`
+	Server         *serverView `json:"server,omitempty"`
 	// Ambiguous: more than one saved server may capture this instance (or
 	// one may, by a host whose namespace is unknown). Then Candidates names
 	// them, and no state or port line is shown for any.
@@ -201,8 +205,32 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
 		resp.Capture.Reason = "the connection details could not be read: " + err.Error()
 	}
-	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn)
+	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, pgPrimaryHost(resp.Provider, in, ref))
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// pgPrimaryHost is the primary's Service of a Percona PostgreSQL instance
+// whose published host is its pgBouncer pooler, "" otherwise.
+//
+// With the proxy on, OpenEverest publishes <name>-pgbouncer.<ns>.svc, but
+// DBTrail records from <name>-primary.<ns>.svc: logical replication does not
+// go through pgBouncer. The Instance publishes no primary address, so this
+// derives it from the Percona operator's Service naming. It is a stopgap
+// until OpenEverest publishes the primary endpoint
+// (openeverest/openeverest#3493), and it stays this narrow on purpose: one
+// provider, one derived name, used only to match DBTrail servers. The
+// settings check and the logins button keep the published host, which works
+// through pgBouncer.
+func pgPrimaryHost(provider string, in *instance, ref instanceRef) string {
+	if provider != "provider-percona-postgresql" || !in.pgBouncerOn() {
+		return ""
+	}
+	svc := ref.name + "-primary"
+	if len(svc) > 63 || !dnsLabel.MatchString(svc) {
+		// Not a Service name: nothing to derive.
+		return ""
+	}
+	return svc + "." + ref.namespace + ".svc"
 }
 
 // certFailure says whether err is the server's certificate failing
@@ -339,8 +367,10 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 
 // dbtrailState says whether the configured DBTrail captures the instance.
 // conn is nil when its connection details could not be read: then the
-// instance cannot be matched to a saved server.
-func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family string, conn *connection) dbtrailView {
+// instance cannot be matched to a saved server. primaryHost, when not "", is
+// the primary behind a published pooler (pgPrimaryHost): a server saved with
+// it matches too.
+func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family string, conn *connection, primaryHost string) dbtrailView {
 	v := dbtrailView{Configured: s.dbtrail != nil, Family: s.family}
 	if s.dbtrail == nil {
 		return v
@@ -369,10 +399,24 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		v.Error = err.Error()
 		return v
 	}
-	found, unsure := matchServers(servers, matchTarget{
+	target := matchTarget{
 		host: conn.Host, port: conn.Port, family: family,
 		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: pgDatabase(conn),
-	})
+	}
+	found, unsure := matchServers(servers, target)
+	if primaryHost != "" && normHost(primaryHost, ref.namespace) != normHost(conn.Host, ref.namespace) {
+		// The published host is a pooler: a server that records from the
+		// primary behind it records this database too.
+		v.PrimaryAddress = net.JoinHostPort(primaryHost, port)
+		target.host = primaryHost
+		more, moreUnsure := matchServers(servers, target)
+		for _, m := range more {
+			if !slices.ContainsFunc(found, func(f dbtrailServer) bool { return f.ID == m.ID }) {
+				found = append(found, m)
+			}
+		}
+		unsure = unsure || moreUnsure
+	}
 	if len(found) == 0 {
 		return v
 	}

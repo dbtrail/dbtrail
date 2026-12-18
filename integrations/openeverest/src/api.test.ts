@@ -73,6 +73,20 @@ describe('notRecordedText', () => {
     expect(t).toContain('another host name');
     expect(t).toContain('server list');
     expect(notRecordedText(undefined)).toContain("this database's address");
+    expect(t).not.toContain('primary');
+    expect(t).not.toContain('pgBouncer');
+  });
+
+  it('behind a pooler, names the primary and says why the pooler does not record', () => {
+    const t = notRecordedText('shop-pg-pgbouncer.ns.svc:5432', 'shop-pg-primary.ns.svc:5432');
+    expect(t).toContain("this database's primary, shop-pg-primary.ns.svc:5432");
+    expect(t).toContain('the address OpenEverest publishes, shop-pg-pgbouncer.ns.svc:5432');
+    expect(t).toContain('not from the pgBouncer pooler');
+    expect(t).toContain("Add it with the primary's address (shop-pg-primary.ns.svc:5432)");
+    expect(t).toContain('server list');
+    const noAddress = notRecordedText(undefined, 'shop-pg-primary.ns.svc:5432');
+    expect(noAddress).toContain('primary, shop-pg-primary.ns.svc:5432.');
+    expect(noAddress).not.toContain('or the address OpenEverest publishes');
   });
 });
 

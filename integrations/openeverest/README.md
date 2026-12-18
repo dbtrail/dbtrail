@@ -132,7 +132,8 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
 - The tab then shows the command that reads the Secret into
   `dbtrail server add` in DBTrail's pod. On PostgreSQL, check the host in the
   Secret first: capture needs the primary, and the host OpenEverest publishes
-  may be a pooler. `GRANT SELECT ON ALL TABLES` covers the tables that exist
+  may be a pooler (on Percona PostgreSQL, change `<name>-pgbouncer` to
+  `<name>-primary`). `GRANT SELECT ON ALL TABLES` covers the tables that exist
   when it runs.
 - MySQL accounts are created for the host `dbtrail.logins.mysqlUserHost`
   (`%` by default). Behind HAProxy or a router, MySQL sees the proxy's
@@ -157,6 +158,12 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
   shows no state or port line.
 - An instance of another OpenEverest cluster than DBTrail's
   (`dbtrail.k8sCluster`, default `main`) is not matched.
+- On a Percona PostgreSQL instance with a pgBouncer proxy (one replica or
+  more, the OpenEverest default), the host OpenEverest publishes is the
+  pooler, `<name>-pgbouncer.<namespace>.svc`, while DBTrail records from the
+  primary, `<name>-primary.<namespace>.svc`: logical replication does not go
+  through pgBouncer. A server saved with either matches, on the published
+  port. When neither does, the tab names the primary as the address to add.
 - A database recorded under another host name (an IP address, another cluster
   domain, a single node) is not found; the tab says to check DBTrail's server
   list before adding it.
@@ -187,6 +194,14 @@ DBTrail's chart, the tab has a **Create DBTrail's user** button.
   servers that do not offer it; use `verify` there. The CA that would verify
   the XtraDB Cluster server (`<name>-ssl-internal`) is not published to the
   plugin: the Everest Secrets API returns no Secret data.
+- The primary's name behind a pgBouncer pooler is derived from the Percona
+  operator's Service naming (`<name>-primary`), because the Instance does not
+  publish it. The plugin does not read the operator's own Secrets for it: it
+  reads only what the user's OpenEverest permissions allow. It is used only to
+  match DBTrail servers, and only for `provider-percona-postgresql`; the
+  settings check and the logins button use the published host, which works
+  through pgBouncer. This stays until OpenEverest publishes the primary
+  endpoint (openeverest/openeverest#3493).
 
 ## Develop
 

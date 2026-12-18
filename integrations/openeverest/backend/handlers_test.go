@@ -27,6 +27,8 @@ type fakeEverest struct {
 	conn       map[string]string
 	token      string
 	cluster    string
+	// components, when set, is sent as the instance's spec.components.
+	components any
 }
 
 func (f *fakeEverest) handler() http.Handler {
@@ -50,7 +52,11 @@ func (f *fakeEverest) handler() http.Handler {
 		if !ok(w, r) {
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"providerRef": map[string]any{"name": f.provider}}})
+		spec := map[string]any{"providerRef": map[string]any{"name": f.provider}}
+		if f.components != nil {
+			spec["components"] = f.components
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"spec": spec})
 	})
 	mux.HandleFunc("GET /v1/clusters/{cluster}/namespaces/ns/instances/db/connection", func(w http.ResponseWriter, r *http.Request) {
 		if !ok(w, r) {

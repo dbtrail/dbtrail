@@ -27,6 +27,7 @@ export interface StatusResponse {
     other_cluster?: boolean;
     error?: string;
     address?: string;
+    primary_address?: string;
     registered: boolean;
     server?: {
       id: string;
@@ -84,9 +85,17 @@ export const otherFamilyText = (family: StatusResponse['family']): string => {
 
 // notRecordedText is what the tab says when no DBTrail server captures this
 // database's address. It may still be recorded under another host name, so
-// adding it is not the only way out.
-export const notRecordedText = (address: string | undefined): string =>
-  `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. ` +
+// adding it is not the only way out. primary is set when the published
+// address is a pgBouncer pooler: DBTrail records from the primary behind it,
+// so a server saved with the pooler's address would not record.
+export const notRecordedText = (address: string | undefined, primary?: string): string =>
+  (primary
+    ? `No DBTrail server records this database's primary, ${primary}` +
+      (address ? `, or the address OpenEverest publishes, ${address}` : '') +
+      '. DBTrail records a PostgreSQL database from its primary, not from the pgBouncer pooler ' +
+      'OpenEverest publishes, because logical replication does not go through pgBouncer. ' +
+      `Add it with the primary's address (${primary}). `
+    : `No DBTrail server records ${address ? `the address ${address}` : "this database's address"}. `) +
   'It may be recorded under another host name for the same database: an IP address, another cluster ' +
   'domain, or a single node of it. Check DBTrail\'s server list (dbtrail server list in the DBTrail pod) ' +
   'before adding it with dbtrail server add.';

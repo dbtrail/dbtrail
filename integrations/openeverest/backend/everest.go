@@ -53,7 +53,34 @@ type instance struct {
 		ProviderRef struct {
 			Name string `json:"name"`
 		} `json:"providerRef"`
+		// Components is kept raw and read by pgBouncerOn: a shape this
+		// plugin does not know must not fail the whole instance.
+		Components json.RawMessage `json:"components"`
 	} `json:"spec"`
+}
+
+// pgBouncerOn says whether the instance runs a pgBouncer proxy with at least
+// one replica (spec.components.proxy). Anything it cannot read is "no".
+func (in *instance) pgBouncerOn() bool {
+	if in == nil || len(in.Spec.Components) == 0 {
+		return false
+	}
+	var c struct {
+		Proxy *struct {
+			Type     string `json:"type"`
+			Replicas *int64 `json:"replicas"`
+		} `json:"proxy"`
+	}
+	if err := json.Unmarshal(in.Spec.Components, &c); err != nil {
+		// Said in the log: otherwise a DBTrail that records from the primary
+		// shows as not recording, with nothing to say why.
+		log.Printf("instance spec.components not read, so no primary is derived behind a pooler: %v", err)
+		return false
+	}
+	if c.Proxy == nil || c.Proxy.Replicas == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(c.Proxy.Type), "pgbouncer") && *c.Proxy.Replicas >= 1
 }
 
 // connection is what the Everest API publishes to connect to an instance.
