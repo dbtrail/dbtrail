@@ -41,6 +41,17 @@ const (
 	// tailFollowTimeout bounds one update; one that runs out keeps what it
 	// folded (the cursor moves with every page) and publishes nothing.
 	tailFollowTimeout = 30 * time.Second
+	// tailRelistEvery is how often the follower lists the copy for a cut
+	// newer than the one statements last read (#3682). A table's tail is
+	// pruned to a newer cut only when an update is over it, and the follower
+	// only knew the cuts statements read: between two statements a refresh
+	// every minute published cuts it never saw, so the tail held every change
+	// since the cut the last statement read and stopped over its budget. On
+	// a table at 3,000 changes a second, read every 5 minutes, that was
+	// 500,000 keys about 160 s after each statement. Seconds, not one listing
+	// per update: a refresh publishes at most once a minute, and the listing
+	// reads the snapshot directories.
+	tailRelistEvery = 10 * time.Second
 )
 
 // tailPublish is what the follower last published, and what statements asked
@@ -98,6 +109,19 @@ type tailPublish struct {
 	prevOn   bool
 	prev     map[string]tailPrev
 	pubDrops uint64
+	// relist lists the copy's tables at its newest snapshot, as a statement
+	// reads them (followNewestCuts); nil: the follower follows the cuts
+	// statements read, and only those (a PostgreSQL keeper sets none). relistedAt is when the last listing
+	// began.
+	relist      func(context.Context) ([]views.BaselineTable, error)
+	relistEvery time.Duration
+	relistedAt  time.Time
+	// relistErr is the last listing's error, "" when it listed: a failure
+	// is said once, not every relistEvery. relistOff is set when a listing
+	// panicked: setRelist, which every statement calls, does not set it
+	// again.
+	relistErr string
+	relistOff bool
 }
 
 type tailAsk struct {
@@ -107,7 +131,111 @@ type tailAsk struct {
 
 func newTailPublish() tailPublish {
 	return tailPublish{every: tailFollowEvery, idle: tailFollowIdle, deadline: tailFollowTimeout,
-		wake: make(chan struct{}, 1), pubCh: make(chan struct{})}
+		relistEvery: tailRelistEvery, wake: make(chan struct{}, 1), pubCh: make(chan struct{})}
+}
+
+// setRelist sets how the follower lists the copy (followNewestCuts).
+func (k *tailKeeper) setRelist(relist func(context.Context) ([]views.BaselineTable, error)) {
+	k.pub.mu.Lock()
+	if !k.pub.relistOff {
+		k.pub.relist = relist
+	}
+	k.pub.mu.Unlock()
+}
+
+// followNewestCuts moves each table statements asked for onto the cut the
+// copy's newest snapshot has for it, as if a statement had read it there, so
+// the next update prunes its tail to that cut (or builds it there) instead of
+// folding every change since the cut the last statement read (#3682).
+//
+//   - At most once per relistEvery, and only for tables already asked for: a
+//     listing never adds a tail no statement wanted.
+//   - Only forward: the listed cut's snapshot must be later than the asked
+//     one's, both as their directories say (snapshotOfCut). A listing that
+//     read an older snapshot (the newest unreadable, a bundle that lists
+//     another location) moves nothing back, so a listing that skipped
+//     directories it could not read is followed for what it did read.
+//   - An ask recorded after the listing began is the statement's own and
+//     stays. When a table was asked is not moved: one no statement reads
+//     still leaves the follower after idle.
+//   - A listing that fails or panics moves nothing. A failure is said once
+//     (and again when it changes, and when listing works again): while it
+//     lasts the tails follow the cuts statements read, as before #3682. A
+//     panic turns the listing off for this keeper (relistOff), so the
+//     updates go on; a listing slower than tailSlowUpdate is said, since
+//     the next update waits for it.
+func (k *tailKeeper) followNewestCuts(ctx context.Context) {
+	p := &k.pub
+	p.mu.Lock()
+	due := p.relist != nil && len(p.asked) > 0 && (p.relistedAt.IsZero() || k.now().Sub(p.relistedAt) >= p.relistEvery)
+	relist := p.relist
+	if due {
+		p.relistedAt = k.now()
+	}
+	began := p.relistedAt
+	p.mu.Unlock()
+	if !due {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, baselineListTimeout)
+	start := time.Now()
+	tables, stack, err := relistRecovered(ctx, relist)
+	took := time.Since(start)
+	cancel()
+	if took >= tailSlowUpdate {
+		slog.Info("Engine Routing: listing the copy for newer snapshots was slow; the tails' next update waited for it", "took", took)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case stack != "":
+		p.relist, p.relistOff, p.relistErr = nil, true, ""
+		slog.Error("Engine Routing: listing the copy for newer snapshots panicked; the tails follow the snapshots statements read until the process restarts",
+			"error", err, "stack", stack)
+		return
+	case err != nil:
+		if k.life.Err() != nil {
+			return
+		}
+		if err.Error() != p.relistErr {
+			slog.Warn("Engine Routing: the copy could not be listed for newer snapshots; until it can, a table's tail follows the snapshot the last statement read, and a busy table's tail can stop over its budget between statements",
+				"error", err)
+		}
+		p.relistErr = err.Error()
+		return
+	case p.relistErr != "":
+		slog.Info("Engine Routing: the copy is listed for newer snapshots again")
+		p.relistErr = ""
+	}
+	for _, t := range tables {
+		key := tailKey(t.Schema, t.Table)
+		a, ok := p.asked[key]
+		if !ok || !a.at.Before(began) || !cutIsNewer(tailCutOf(t), tailCutOf(a.table)) {
+			continue
+		}
+		p.asked[key] = tailAsk{table: t, at: a.at}
+	}
+}
+
+// cutIsNewer says whether cut is in a later snapshot than than, as their
+// directories say; false when either cannot be told.
+func cutIsNewer(cut, than string) bool {
+	at, ok := snapshotOfCut(cut)
+	was, wasOK := snapshotOfCut(than)
+	return ok && wasOK && at.After(was)
+}
+
+// relistRecovered calls relist, and turns a panic into an error with its
+// stack: relist runs on the follower's goroutine, whose own recover would
+// stop every update.
+func relistRecovered(ctx context.Context, relist func(context.Context) ([]views.BaselineTable, error)) (tables []views.BaselineTable, stack string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			tables, stack, err = nil, string(debug.Stack()), fmt.Errorf("panic: %v", r)
+		}
+	}()
+	tables, err = relist(ctx)
+	return tables, "", err
 }
 
 // wakeFollower ends the follower's pause now, so its next update starts as
@@ -458,6 +586,9 @@ func (k *tailKeeper) runFollower() {
 		if !k.followOnce(k.life, p.deadline) {
 			return
 		}
+		// After the update, never before it: a statement that woke the
+		// follower waits for that update, not for a listing.
+		k.followNewestCuts(k.life)
 		p.mu.Lock()
 		if p.pubGen > 0 && p.views != nil {
 			p.panics = 0

@@ -173,6 +173,9 @@ func (s *Server) tailKeeperFor(id string, b *bundle) *tailKeeper {
 		// a tail of a table capture no longer records would claim changes
 		// it cannot see.
 		if src, ok := old.src.(*indexTailSource); ok && src.b.db == b.db && src.capturesKey == capturesKey {
+			// The listing reads this bundle, the newest: its copy's
+			// location is the one statements read now.
+			old.setRelist(s.tailRelister(b))
 			s.tails.mu.Unlock()
 			return old
 		}
@@ -181,6 +184,7 @@ func (s *Server) tailKeeperFor(id string, b *bundle) *tailKeeper {
 	src.capturesKey = capturesKey
 	k := newTailKeeper(src, os.TempDir(), tailBudgetFromEnv(), tailKeepOld, tailIdle)
 	k.pub.auto, k.pub.prevOn = true, true
+	k.setRelist(s.tailRelister(b))
 	if s.tails.by == nil {
 		s.tails.by = map[string]*tailKeeper{}
 	}
@@ -193,6 +197,16 @@ func (s *Server) tailKeeperFor(id string, b *bundle) *tailKeeper {
 		old.removeDirAfter(tailKeepOld)
 	}
 	return k
+}
+
+// tailRelister lists b's copy at its newest snapshot the way a statement on
+// the port that names no events lists it (sqlViewsFor, the same request), for the follower to
+// move the tails onto a newer cut with no statement (followNewestCuts).
+func (s *Server) tailRelister(b *bundle) func(context.Context) ([]views.BaselineTable, error) {
+	return func(ctx context.Context) ([]views.BaselineTable, error) {
+		in, err := s.buildViewsInput(ctx, b, sqlStateTablesRequest)
+		return in.Baselines, err
+	}
 }
 
 // tailCaptures is which tables capture records for server id, as the watch

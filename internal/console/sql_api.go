@@ -2799,6 +2799,13 @@ func dirCoversConfig(copyDirs, files []string) (dir, file string, covered bool) 
 	return "", "", false
 }
 
+// sqlStateTablesRequest lists the copy for a statement that names no events
+// (sqlViewsFor). The tail follower lists it with the same request
+// (tailRelister), so the snapshot it moves the tails to is the one statements
+// read, spelled the same: a cut spelled otherwise would never be the one a
+// statement asks for.
+var sqlStateTablesRequest = viewsRequest{PinSnapshot: true, OmitEvents: true, StateOnly: true, ForStatement: true, LocalCopy: true, ApplyHidden: true}
+
 // sqlViewsFor resolves the views the worker installs for one statement, the
 // way /api/views.sql resolves them: local paths (never the portable S3
 // spellings), the state views pinned to the snapshot that exists now, no
@@ -2821,7 +2828,8 @@ func (s *Server) sqlViewsFor(ctx context.Context, b *bundle, statement string, a
 	// fixed cost per statement, paid by every statement. A copy that gives
 	// no state view this way (no snapshot, or every table in a schema
 	// DuckDB keeps for itself) falls through to the archive, as before.
-	tablesOnly := viewsRequest{PinSnapshot: true, OmitEvents: true, StateOnly: true, ForStatement: true, LocalCopy: true, SnapshotAt: at, ApplyHidden: true}
+	tablesOnly := sqlStateTablesRequest
+	tablesOnly.SnapshotAt = at
 	if !sqlMentionsEvents(statement) {
 		in, err = s.buildViewsInput(ctx, b, tablesOnly)
 		if err == nil && in.RendersAnyView() {
