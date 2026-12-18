@@ -25,7 +25,7 @@ Web interface: http://127.0.0.1:8090, user admin, while this runs:
 
 A read-only token for monitoring programs (GET /api/servers, sent as Authorization: Bearer):
 
-  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || echo 'the Secret has no key monitoring-token: the monitoring token is off' >&2
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || { echo 'no monitoring-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
 
 MySQL port, from the cluster: {{ .Release.Name }}-mysql.{{ .Release.Namespace }}.svc.cluster.local:3309. The
 user shop@copy reads the copy alone (shop sends light reads to your MySQL).

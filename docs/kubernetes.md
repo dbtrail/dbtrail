@@ -191,7 +191,7 @@ takes it with a `secretKeyRef` to that key and sends it as
 `http://dbtrail.dbtrail.svc.cluster.local:8090/api/servers`. To read it:
 
 ```bash
-kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || echo 'the Secret has no key monitoring-token: the monitoring token is off' >&2
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || { echo 'no monitoring-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
 ```
 
 - The chart makes it with the passwords and keeps it the same way: an upgrade

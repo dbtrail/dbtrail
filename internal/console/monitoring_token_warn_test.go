@@ -32,7 +32,7 @@ func newMonitoringOffServer(t *testing.T, problem string) *Server {
 
 // TestMonitoringTokenOffWarnsOnUnmatchedBearer: with the monitoring token off
 // because of a problem, a Bearer that matches nothing gets the usual 401 and
-// one WARN naming the problem, never the value sent. More within the minute
+// one ERROR naming the problem, never the value sent. More within the minute
 // stay quiet; one after it warns again.
 func TestMonitoringTokenOffWarnsOnUnmatchedBearer(t *testing.T) {
 	buf := captureSlog(t)
@@ -48,7 +48,7 @@ func TestMonitoringTokenOffWarnsOnUnmatchedBearer(t *testing.T) {
 	if strings.Count(log, monOffWarnText) != 1 {
 		t.Fatalf("want one warning, log:\n%s", log)
 	}
-	for _, want := range []string{"level=WARN", monOffProblem} {
+	for _, want := range []string{"level=ERROR", monOffProblem, "browser tab whose session expired"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("log lacks %q:\n%s", want, log)
 		}

@@ -2754,7 +2754,8 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   to a full-access session after the log has scrolled away:
   `auth.monitoring_token` is `"on"`, `"off"` (none set) or
   `"invalid: <reason>"`, and while it is off a request refused with a Bearer
-  token that matches nothing logs a warning naming the reason, at most once
+  token that matches nothing logs an error naming the reason (a browser tab
+  whose session expired sends one too), at most once
   a minute. A scoped session, the monitoring token included, is
   not told.
 - The web interface compares SHA-256 digests of it and never writes it to
