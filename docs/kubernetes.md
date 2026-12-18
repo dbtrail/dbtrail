@@ -181,6 +181,63 @@ A password changed in the web interface stays, and the Secret then holds the old
 one. Behind an Ingress, terminate TLS there and name its host in
 `console.allowedHosts`.
 
+**A read-only token for monitoring programs.** A program that watches capture
+(a dashboard, an operator's plugin) does not need the `admin` login. The key
+`monitoring-token` of the Secret reads the server list and each server's
+capture state, and nothing else: `GET` requests only, no row data
+([Monitoring token](console.md#monitoring-token)). A program in the cluster
+takes it with a `secretKeyRef` to that key and sends it as
+`Authorization: Bearer <token>` to
+`http://dbtrail.dbtrail.svc.cluster.local:8090/api/servers`. To read it:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || { echo 'no monitoring-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+```
+
+- The chart makes it with the passwords and keeps it the same way: an upgrade
+  reads it back, and uninstall leaves it. An upgrade from a chart without it
+  adds it and restarts `dbtrail-0`.
+- Only the web interface reads it, once, at start. After a change to the key,
+  restart `dbtrail-0`: `kubectl -n dbtrail rollout restart statefulset/dbtrail`.
+- The chart and the image come from the same release. An `image.tag` older
+  than the first release with the monitoring token ignores the variable
+  without a word, and programs get `401`.
+- With `helm template` or Argo CD and no `existingSecret`, the token changes
+  at every sync like the passwords, and the web interface keeps the old one
+  until `dbtrail-0` restarts: programs get `401` until then.
+- With `existingSecret` the key is optional. Without it `dbtrail-0` starts as
+  usual, its log has an error saying the token file cannot be read, and the
+  token is off (`GET /api/capabilities` says `invalid`). Give it a value of its
+  own: helm install and upgrade refuse one that repeats a password of the
+  same Secret.
+- It is not set in `console.env` (refused) or `console.envFromSecret`: set two
+  ways, the web interface turns it off.
+- The chart's NetworkPolicy covers only the router pods, so a program in
+  another namespace reaches port 8090. Where your cluster denies that by
+  default, allow the program's namespace (`monitoring` here). A policy that
+  selects `dbtrail-0` lets in only what some policy allows: in a cluster that
+  does not deny by default, this one alone would close `dbtrail-0`'s other
+  ports (the MySQL port, the metrics) to every other pod.
+
+  ```yaml
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata: {name: dbtrail-monitoring, namespace: dbtrail}
+  spec:
+    podSelector:
+      matchLabels: {app.kubernetes.io/instance: dbtrail, app.kubernetes.io/component: server}
+    policyTypes: [Ingress]
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels: {kubernetes.io/metadata.name: monitoring}
+        ports:
+          - {port: 8090, protocol: TCP}
+  ```
+- Under a cluster domain other than `cluster.local`, name the host the
+  program uses in `console.allowedHosts`: the web interface answers `403` to a
+  name it does not know.
+
 **Several routers.** The web interface can read the status of every pod that
 serves the port and add them up: set `BINTRAIL_CONSOLE_ROUTER_URL` (and
 `BINTRAIL_CONSOLE_PG_ROUTER_URL` for PostgreSQL) to `dns+http://<service>:9091`,
@@ -426,7 +483,9 @@ Make each value with `--from-literal`: a value read from a file that ends in a
 line break keeps that line break, and the password then does not work. To move
 an existing install to a Secret of yours, its `index-password` must be the one
 already in the `dbtrail` Secret: the history store took it on its first start
-and does not change it.
+and does not change it. The key `monitoring-token` is optional (the
+monitoring token above is then off); to add it:
+`--from-literal=monitoring-token="$(openssl rand -hex 32)"`.
 
 The router's status token needs nothing: it is a file `dbtrail-0` makes on its
 volume, not something the chart renders, so every sync leaves it as it is.

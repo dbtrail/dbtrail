@@ -5,10 +5,13 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/dbtrail/dbtrail/ext"
 )
@@ -234,4 +237,49 @@ func (s *Server) monitoringTokenState() string {
 		return "invalid: " + s.monitoringProblem
 	}
 	return "off"
+}
+
+// monitoringOffWarnEvery is how often, at most, noteUnmatchedBearer logs.
+const monitoringOffWarnEvery = time.Minute
+
+// warnGate lets one event through per interval. mu guards last and nothing
+// else; it is taken with no other lock held, so it has no lock order. Two
+// requests that race: one sets last and logs, the other sees it and does not.
+type warnGate struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// allow reports whether an event at now may go through: the first one, and
+// then one at least every after the last that did.
+func (g *warnGate) allow(now time.Time, every time.Duration) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.last.IsZero() && now.Sub(g.last) < every {
+		return false
+	}
+	g.last = now
+	return true
+}
+
+// noteUnmatchedBearer runs when tokenMiddleware refuses a Bearer token that
+// matches no credential. While a monitoring token that was set is off
+// (monitoringProblem), such a request may be a monitoring program sending
+// the value the operator meant to configure: the startup log said why it is
+// off, but that line has long scrolled away when the program's 401s are
+// looked into. So it is said again, at most once a minute, at the startup
+// line's level (Error, shown with --log-level error). The 401 itself is
+// unchanged, and the value sent is never logged. A browser tab whose
+// session expired sends one too (the web interface uses its session as a
+// Bearer), which the message says. With no monitoring token
+// set at all there is nothing to say: a wrong Bearer is just a wrong Bearer.
+func (s *Server) noteUnmatchedBearer() {
+	if s.monitoringProblem == "" {
+		return
+	}
+	if !s.monitoringOffWarn.allow(time.Now(), monitoringOffWarnEvery) {
+		return
+	}
+	slog.Error("console: refused a Bearer token that matches no credential while the monitoring token is off: if a monitoring program sent it, this is why it gets 401; it may also be a browser tab whose session expired, since the web interface sends its session as a Bearer token (said at most once a minute)",
+		"monitoring_token_problem", s.monitoringProblem)
 }

@@ -612,6 +612,8 @@ type Server struct {
 	monitoring *monitoringToken
 	// monitoringProblem is Config.MonitoringTokenProblem; written by New only.
 	monitoringProblem string
+	// monitoringOffWarn limits noteUnmatchedBearer to one line a minute.
+	monitoringOffWarn warnGate
 	// localToken is the LocalAccess token of this run, accepted by
 	// tokenMiddleware only while localAccessPath, the file it was written to,
 	// is set; both "" when there is none.
