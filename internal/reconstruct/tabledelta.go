@@ -320,6 +320,31 @@ func tableDeltaCompactReason(prev *tableDelta, basePath string, baseSize int64, 
 // chain is ended so SQL on the copy keeps reading the newest copy (#2210).
 // Zero: no such rule.
 func chainCompactReason(prev *tableDelta, baseSize int64, capGap *CaptureGap, at time.Time, hasAnchor bool, reserved string, chainFloor, newStart time.Time, maxUpserts int64) string {
+	if why := chainHardReason(prev, capGap, at, hasAnchor, reserved, chainFloor, newStart); why != "" {
+		return why
+	}
+	if prev == nil {
+		return ""
+	}
+	if maxUpserts > 0 && prev.ChainUpsertsSize > maxUpserts {
+		// #2210: keep the chain a statement over this table merges short, so
+		// SQL on the copy reads it quickly from the newest copy.
+		return fmt.Sprintf("the changes beside the table (%d MB) passed %d MB, the most a refresh leaves beside a table for SQL on the copy",
+			(prev.ChainUpsertsSize+(1<<20)-1)>>20, maxUpserts>>20)
+	}
+	if prev.PairSize >= tableDeltaMinCompactBytes && float64(prev.PairSize) > tableDeltaMaxFraction*float64(baseSize) {
+		return fmt.Sprintf("the changes beside the table (%d bytes) passed %d%% of the table (%d bytes)",
+			prev.PairSize, int(tableDeltaMaxFraction*100), baseSize)
+	}
+	return ""
+}
+
+// chainHardReason is chainCompactReason without its two size rules (the
+// upserts line and the share of the base): the reasons a chain must end that
+// no amount of waiting or rewriting elsewhere removes. A rewrite staged
+// outside the refresh (#3681, StageRewrite) is refused on these and exists
+// for the size rules.
+func chainHardReason(prev *tableDelta, capGap *CaptureGap, at time.Time, hasAnchor bool, reserved string, chainFloor, newStart time.Time) string {
 	switch {
 	case !hasAnchor:
 		// A delta with no anchor cannot be resumed from, so the next run would
@@ -356,16 +381,6 @@ func chainCompactReason(prev *tableDelta, baseSize int64, capGap *CaptureGap, at
 		// events at that start, and a quiet table would ride the chain there.
 		return fmt.Sprintf("the chain started at %s, too close to the oldest events the index keeps (chains that start at or before %s are ended)",
 			prev.Meta.DeltaChainStart.UTC().Format(time.RFC3339), chainFloor.UTC().Format(time.RFC3339))
-	}
-	if maxUpserts > 0 && prev.ChainUpsertsSize > maxUpserts {
-		// #2210: keep the chain a statement over this table merges short, so
-		// SQL on the copy reads it quickly from the newest copy.
-		return fmt.Sprintf("the changes beside the table (%d MB) passed %d MB, the most a refresh leaves beside a table for SQL on the copy",
-			(prev.ChainUpsertsSize+(1<<20)-1)>>20, maxUpserts>>20)
-	}
-	if prev.PairSize >= tableDeltaMinCompactBytes && float64(prev.PairSize) > tableDeltaMaxFraction*float64(baseSize) {
-		return fmt.Sprintf("the changes beside the table (%d bytes) passed %d%% of the table (%d bytes)",
-			prev.PairSize, int(tableDeltaMaxFraction*100), baseSize)
 	}
 	return ""
 }
