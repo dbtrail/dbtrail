@@ -23,6 +23,10 @@ Web interface: http://127.0.0.1:8090, user admin, while this runs:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8090
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.web-password}' | base64 -d
 
+A read-only token for monitoring programs (GET /api/servers, sent as Authorization: Bearer):
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.monitoring-token}' | base64 -d; echo
+
 MySQL port, from the cluster: {{ .Release.Name }}-mysql.{{ .Release.Namespace }}.svc.cluster.local:3309. The
 user shop@copy reads the copy alone (shop sends light reads to your MySQL).
 For an application or a BI tool, connect as shop: shop@copy refuses some

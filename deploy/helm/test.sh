@@ -98,7 +98,7 @@ while read -r o; do has "$all" "- $o"; done <<<"$options"
 
 # Every environment variable the chart sets by a fixed name is one of the
 # compose file's, or on this list.
-only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST "
+only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE "
 for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$all" | sort -u); do
   grep -q "^      $v: " "$compose" || [[ "$only_here" == *" $v "* ]] || fail "$v is not in $compose"
 done
@@ -195,7 +195,7 @@ done
 # The MySQL port in pods of its own (port.replicas, #3585).
 # doc <render> <kind> <name>: that one object of the render.
 doc() { awk -v k="kind: $2" -v n="  name: $3" 'BEGIN { RS = "\n---\n" } index($0, k "\n") && index($0, "\n" n "\n")' <<<"$1"; }
-nopw() { grep -v -- '-password: ' <<<"$1"; }
+nopw() { grep -v -e '-password: ' -e '^  monitoring-token: ' <<<"$1"; }
 # 0, the default, renders as before: the same as nothing set, the router in
 # dbtrail-0, and nothing of the router pods.
 r0=$(helm template t "$chart" --set port.replicas=0)
@@ -397,6 +397,40 @@ printf '\n' > "$tmp/vol/router-status-token"; sh -c "${init//\/var\/lib\/bintrai
 [ "$(wc -c < "$tmp/vol/router-status-token" | tr -d ' ')" = 48 ] || fail "a status token file holding only a newline was kept: the router would refuse every reader forever"
 for k in BINTRAIL_ROUTER_STATUS_TOKEN BINTRAIL_ROUTER_STATUS_TOKEN_FILE; do refused "router.env: $k is not set here" --set router.env.$k=x; done
 for k in BINTRAIL_CONSOLE_ROUTER_TOKEN BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE; do refused "console.env: $k is not set here" --set console.env.$k=x; done
+# The read-only monitoring token: a key of the Secret, made and read back like
+# the passwords, sent to the web interface only as a file from a volume of its
+# own that is optional (a Secret of yours without the key starts all the same,
+# with the token off), never to a router.
+mon=/run/monitoring-token/monitoring-token
+monmount="- {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}"
+has "$secret_tpl" '"port-password" "monitoring-token" }}'
+count "$all" "  monitoring-token: " 1
+montok=$(sed -n 's/^  monitoring-token: //p' <<<"$all" | base64 -d)
+[[ "$montok" =~ ^[A-Za-z0-9]{32}$ ]] || fail "the monitoring token is not 32 letters and digits"
+for m in "all:t:$all" "ext:mine:$ext" "replicas:t:$(helm template t "$chart" --set port.replicas=2)"; do
+  label=${m%%:*}; rest=${m#*:}; sname=${rest%%:*}; r=${rest#*:}
+  count "$r" "BINTRAIL_CONSOLE_MONITORING_TOKEN" 1
+  count "$r" "$monmount" 1
+  count "$r" "optional: true" 1
+  sts=$(doc "$r" StatefulSet t)
+  c=$(ctr "$sts" console)
+  grep -A1 'name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: $mon" || fail "$label: the web interface does not read the monitoring token file"
+  grep -qF -- "$monmount" <<<"$c" || fail "$label: the web interface does not mount the monitoring token"
+  v=$(ctr "$sts" monitoring-token)
+  for w in "secretName: $sname" "optional: true" "defaultMode: 0440" "- {key: monitoring-token, path: monitoring-token}"; do
+    grep -qF -- "$w" <<<"$v" || fail "$label: the monitoring token's volume has no \"$w\""
+  done
+  for k in router web-login status-token; do
+    if grep -qF monitoring <<<"$(ctr "$sts" $k)"; then fail "$label: $k sees the monitoring token"; fi
+  done
+  if grep -qF monitoring <<<"$(doc "$r" Deployment t-router)"; then fail "$label: the router pods see the monitoring token"; fi
+done
+for k in BINTRAIL_CONSOLE_MONITORING_TOKEN BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE; do
+  refused "console.env: $k is not set here: the web interface reads the monitoring token from the key monitoring-token of the Secret" --set console.env.$k=x
+done
+has "$notes" "get secret t -o jsonpath='{.data.monitoring-token}' | base64 -d; echo"
+hasnot "$notes" "monitoring-token: "
+has "$(helm template t "$tmp/c" --set existingSecret=mine --show-only templates/notes.yaml)" "get secret mine -o jsonpath='{.data.monitoring-token}'"
 # With replicas, only dbtrail-0 reaches 9091 of the router pods; every pod the
 # MySQL port. Off with port.networkPolicy false, none with 0.
 np=$(doc "$(helm template t "$chart" --set port.replicas=1)" NetworkPolicy t-port-routers)

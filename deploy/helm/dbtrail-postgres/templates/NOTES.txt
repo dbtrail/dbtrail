@@ -24,6 +24,10 @@ Web interface: http://127.0.0.1:8090, user admin, while this runs:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 8090
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.web-password}' | base64 -d
 
+A read-only token for monitoring programs (GET /api/servers, sent as Authorization: Bearer):
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.monitoring-token}' | base64 -d; echo
+
 PostgreSQL port, from the cluster: {{ .Release.Name }}-postgres.{{ .Release.Namespace }}.svc.cluster.local:5433.
 The password, then psql in a pod of its own:
 
