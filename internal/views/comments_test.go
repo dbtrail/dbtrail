@@ -208,12 +208,15 @@ func TestViewComments_readBackInDuckDB(t *testing.T) {
 				where = strings.Replace(where, "'"+fam.schema+"'", "'"+map[bool]string{false: "shop", true: "public"}[fam.pg]+"'", 1)
 				evRef := in.viewRef(eventsViewName)
 				var amount float64
-				var pk, typ string
-				if err := db.QueryRow(`SELECT CAST(row_before->>'amount' AS DECIMAL(18,2)), pk_values, event_type FROM `+evRef+` `+where).Scan(&amount, &pk, &typ); err != nil {
+				var pk, typ, tsType string
+				var code int
+				if err := db.QueryRow(`SELECT CAST(row_before->>'amount' AS DECIMAL(18,2)), pk_values, event_type, event_type_code, typeof(event_timestamp) FROM `+evRef+` `+where).Scan(&amount, &pk, &typ, &code, &tsType); err != nil {
 					t.Fatalf("[%s] the comment's WHERE (%s) did not run: %v", database, where, err)
 				}
-				if amount != 19.99 || typ != "DELETE" || pk != v[10] {
-					t.Errorf("[%s] read %v, %q, %q", database, amount, pk, typ)
+				// What the column comments claim: a DELETE is 'DELETE' and 3,
+				// and event_timestamp is a timestamp with time zone.
+				if amount != 19.99 || typ != "DELETE" || code != 3 || pk != v[10] || tsType != "TIMESTAMP WITH TIME ZONE" {
+					t.Errorf("[%s] read %v, %q, %q, %d, %s", database, amount, pk, typ, code, tsType)
 				}
 			}
 		})
@@ -389,5 +392,19 @@ func TestViewComments_failingCommentCostsNoView(t *testing.T) {
 		if err := db.QueryRow(q).Scan(&c); err != nil || c != 1 {
 			t.Errorf("%s after a failed COMMENT: %d, %v", q, c, err)
 		}
+	}
+}
+
+// With a leg over the index the events view is not archives-only, and its
+// comment does not say it is.
+func TestViewComments_liveLegWording(t *testing.T) {
+	in := Input{ArchiveSources: []string{"/a/bintrail_id=x"}, Comments: true,
+		LiveIndex: &LiveIndex{Host: "h", Port: 3306, Database: "d", User: "u"}}
+	if out := Generate(in); !strings.Contains(out, `COMMENT ON VIEW "events"`) || strings.Contains(out, "archived changes only") {
+		t.Errorf("events comment with a live leg:\n%s", out)
+	}
+	in.LiveIndex = nil
+	if out := Generate(in); !strings.Contains(out, "archived changes only") {
+		t.Errorf("archives-only events comment does not say so:\n%s", out)
 	}
 }
