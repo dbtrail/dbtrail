@@ -368,7 +368,7 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 	defer release()
 	cfg := reconstruct.StageConfig{Root: root, SpaceCheck: newDiskSpaceCheck(), DuckDBTuning: rewriteTuning()}
 	slog.Info("rewrite job: rewriting a table outside the refresh", "server", req.ServerName, "table", name,
-		"why", plan.Due, "base_bytes", plan.BaseSize, "pair", plan.Seq())
+		"why", plan.Due, "base_bytes", plan.BaseSize)
 	started := time.Now()
 	dir, err := stageRewrite(soloLaneCtx(s.ctx, laneCheck), plan, cfg)
 	switch {
@@ -385,7 +385,7 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 	delete(s.rewriteRetry, key)
 	s.mu.Unlock()
 	slog.Info("rewrite job: table rewritten outside the refresh; the next refresh takes it as the table's base",
-		"server", req.ServerName, "table", name, "stage", dir, "pair", plan.Seq(), "took_ms", time.Since(started).Milliseconds())
+		"server", req.ServerName, "table", name, "stage", dir, "took_ms", time.Since(started).Milliseconds())
 	return true
 }
 

@@ -1,0 +1,612 @@
+package consoleapp
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/duckdbutil"
+	"github.com/dbtrail/dbtrail/internal/metadata"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
+)
+
+// The rewrite job (#3681, step 4b): a table whose chain is due is staged
+// outside the refresh, under the coordination rules of the resolved pairs
+// job, in the check lane taken only when free.
+
+const rewriteTestInterval = 15 * time.Minute
+
+type rewriteStageCall struct {
+	table  string
+	cfg    reconstruct.StageConfig
+	tuning duckdbutil.Tuning // what the ctx carried
+}
+
+type rewriteStub struct {
+	mu    sync.Mutex
+	calls []rewriteStageCall
+	plans []string
+	// notDue is the tables PlanRewrite finds not due yet; refused those it
+	// refuses.
+	notDue, refused map[string]bool
+	err             error // what StageRewrite returns
+	panic           bool
+	// entered, when set, receives each stage as it starts, which then waits
+	// for release.
+	entered, release chan struct{}
+}
+
+func (rs *rewriteStub) Calls() []rewriteStageCall {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return append([]rewriteStageCall(nil), rs.calls...)
+}
+
+func (rs *rewriteStub) Plans() []string {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return append([]string(nil), rs.plans...)
+}
+
+// rewriteStageName is the stage directory StageRewrite names for the rig's
+// chains: chainStart at pair 1 (reconstruct's stageDirName).
+func rewriteStageName() string { return reconstruct.SnapshotDirName(chainStart) + "-000001" }
+
+// rewriteRig is a snapshots folder whose newest snapshot holds tables with a
+// chain of two pairs each, and the job's seams replaced: the chains listed,
+// their footer, the keys, the plan (due unless named) and the stage, which
+// writes a finished stage directory.
+func rewriteRig(t *testing.T, tables ...string) (*baselineSupervisor, refreshRequest, *rewriteStub) {
+	t.Helper()
+	local := t.TempDir()
+	newest := filepath.Join(local, reconstruct.SnapshotDirName(chainStart.Add(time.Hour)))
+	listed := map[string]*baseline.TableDeltaChain{}
+	for _, table := range tables {
+		base := filepath.Join(newest, "shop", table+".parquet")
+		if err := os.MkdirAll(filepath.Dir(base), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(base, []byte("rows"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c := &baseline.TableDeltaChain{}
+		for i := range 2 {
+			posdel, upserts := baseline.TableDeltaPaths(base, i)
+			c.Files = append(c.Files, baseline.TableDeltaFile{Seq: i, SeqLo: i, Posdel: posdel, Upserts: upserts})
+		}
+		listed[base] = c
+	}
+	if err := os.WriteFile(filepath.Join(newest, baseline.SuccessMarker), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rs := &rewriteStub{notDue: map[string]bool{}, refused: map[string]bool{}}
+	prevList, prevFooter, prevPK, prevPlan, prevStage, prevMin, prevBudget, prevRetry :=
+		listSnapshotChains, readChainFooter, rewritePKCols, planRewrite, stageRewrite, reconstruct.RewriteMinBase, processBudget, rewriteRetryEvery
+	t.Cleanup(func() {
+		listSnapshotChains, readChainFooter, rewritePKCols, planRewrite, stageRewrite = prevList, prevFooter, prevPK, prevPlan, prevStage
+		reconstruct.RewriteMinBase, processBudget, rewriteRetryEvery = prevMin, prevBudget, prevRetry
+	})
+	reconstruct.RewriteMinBase = 1
+	b, _ := budgetFor(8<<30, 4)
+	processBudget = func() (heavyBudget, bool) { return b, true }
+	listSnapshotChains = func(_ context.Context, snapDir string) (map[string]*baseline.TableDeltaChain, error) {
+		if snapDir != newest {
+			t.Errorf("chains listed for %s, want the newest snapshot %s", snapDir, newest)
+		}
+		return listed, nil
+	}
+	readChainFooter = func(string) (baseline.DumpMetadata, error) {
+		return baseline.DumpMetadata{DeltaChainStart: chainStart}, nil
+	}
+	rewritePKCols = func(context.Context, string) (func(string, string) ([]metadata.ColumnMeta, error), func(), error) {
+		return func(string, string) ([]metadata.ColumnMeta, error) {
+			return []metadata.ColumnMeta{{Name: "id", DataType: "int"}}, nil
+		}, func() {}, nil
+	}
+	planRewrite = func(_ context.Context, in reconstruct.RewritePlanInput) (*reconstruct.RewritePlan, error) {
+		rs.mu.Lock()
+		rs.plans = append(rs.plans, in.Table)
+		notDue, refused := rs.notDue[in.Table], rs.refused[in.Table]
+		rs.mu.Unlock()
+		if in.MaxLag <= 0 {
+			t.Errorf("planned %s with no lag bound", in.Table)
+		}
+		if refused {
+			return nil, fmt.Errorf("%w: a hard reason", reconstruct.ErrRewriteRefused)
+		}
+		p := &reconstruct.RewritePlan{Schema: in.Schema, Table: in.Table, BasePath: in.BasePath}
+		if !notDue {
+			p.Due = "past 70% of the line"
+		}
+		return p, nil
+	}
+	stageRewrite = func(ctx context.Context, plan *reconstruct.RewritePlan, cfg reconstruct.StageConfig) (string, error) {
+		rs.mu.Lock()
+		rs.calls = append(rs.calls, rewriteStageCall{table: plan.Table, cfg: cfg, tuning: duckdbutil.DefaultTuningFor(ctx)})
+		err, boom := rs.err, rs.panic
+		rs.mu.Unlock()
+		if rs.entered != nil {
+			rs.entered <- struct{}{}
+			<-rs.release
+		}
+		if boom {
+			panic("boom in the stage")
+		}
+		if err != nil {
+			return "", err
+		}
+		dir := filepath.Join(cfg.Root, plan.Schema, plan.Table, rewriteStageName())
+		writeSnapshotFiles(t, dir, baseline.SuccessMarker)
+		return dir, nil
+	}
+	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
+	sup.gate = newHeavyGate()
+	sup.tableDeltas, sup.rewriteJob = true, true
+	return sup, refreshRequest{ServerID: "s", ServerName: "s", BaselineDir: local, TableDeltas: true}, rs
+}
+
+func stagedTables(calls []rewriteStageCall) []string {
+	var out []string
+	for _, c := range calls {
+		out = append(out, c.table)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestRewriteJob_stagesTheDueTablesInTheCheckBudget(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders", "items", "quiet")
+	rs.notDue["quiet"] = true
+	sup.maybeRewrite(req, rewriteTestInterval)
+	sup.postRefresh.Wait()
+	calls := rs.Calls()
+	if got := stagedTables(calls); strings.Join(got, ",") != "items,orders" {
+		t.Fatalf("staged %v, want items and orders (quiet is not due)", got)
+	}
+	b, _ := processBudget()
+	root := filepath.Join(resolveFolder(req.BaselineDir), baseline.RewriteDirName)
+	for _, c := range calls {
+		if c.cfg.Root != root {
+			t.Errorf("%s staged under %s, want %s", c.table, c.cfg.Root, root)
+		}
+		// The check lane's budget for one session, never the snapshot lane's
+		// and never DuckDB's 4 GB default.
+		if c.cfg.DuckDBTuning != b.checkSolo || c.tuning != b.checkSolo {
+			t.Errorf("%s staged with %+v (ctx %+v), want the check lane's %+v", c.table, c.cfg.DuckDBTuning, c.tuning, b.checkSolo)
+		}
+		if c.cfg.SpaceCheck == nil {
+			t.Errorf("%s staged with no disk check", c.table)
+		}
+	}
+	// A stage of the chain is waiting: the next run does not make another.
+	sup.maybeRewrite(req, rewriteTestInterval)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 2 {
+		t.Errorf("a second run staged again: %d stages", n)
+	}
+}
+
+// The disk check handed to StageRewrite is the snapshots' one: it refuses
+// when the folder's disk cannot hold what the stage asks for.
+func TestRewriteJob_diskCheckRefusesAndWaitsAnHour(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders")
+	prevDisk := diskSpaceFn
+	t.Cleanup(func() { diskSpaceFn = prevDisk })
+	diskSpaceFn = func(string) (uint64, uint64, error) { return 10 << 20, 100 << 30, nil }
+	rs.err = nil
+	stageWithCheck := stageRewrite
+	stageRewrite = func(ctx context.Context, plan *reconstruct.RewritePlan, cfg reconstruct.StageConfig) (string, error) {
+		if cfg.SpaceCheck == nil {
+			return stageWithCheck(ctx, plan, cfg)
+		}
+		if err := cfg.SpaceCheck(cfg.Root, 2<<30); err != nil {
+			rs.mu.Lock()
+			rs.calls = append(rs.calls, rewriteStageCall{table: plan.Table, cfg: cfg})
+			rs.mu.Unlock()
+			return "", fmt.Errorf("stage the rewrite: %w", err)
+		}
+		return stageWithCheck(ctx, plan, cfg)
+	}
+	sup.maybeRewrite(req, rewriteTestInterval)
+	sup.postRefresh.Wait()
+	if _, err := os.Stat(filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders", rewriteStageName())); err == nil {
+		t.Fatal("staged with no room on the disk")
+	}
+	key := rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")
+	sup.mu.Lock()
+	until := sup.rewriteRetry[key]
+	sup.mu.Unlock()
+	if d := time.Until(until); d < 50*time.Minute {
+		t.Fatalf("a disk refusal is tried again in %s, want about an hour", d)
+	}
+	n := len(rs.Calls())
+	sup.maybeRewrite(req, rewriteTestInterval)
+	sup.postRefresh.Wait()
+	if len(rs.Calls()) != n {
+		t.Error("the table was tried again before its wait ended")
+	}
+}
+
+func TestRewriteJob_offWithoutTheFlagDeltasOrABound(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		set      func(*baselineSupervisor, *refreshRequest)
+		interval time.Duration
+	}{
+		{"flag off", func(s *baselineSupervisor, _ *refreshRequest) { s.rewriteJob = false }, rewriteTestInterval},
+		{"deltas off", func(_ *baselineSupervisor, r *refreshRequest) { r.TableDeltas = false }, rewriteTestInterval},
+		{"a bucket", func(_ *baselineSupervisor, r *refreshRequest) { r.BaselineDir = "s3://b/p" }, rewriteTestInterval},
+		{"a day apart", func(*baselineSupervisor, *refreshRequest) {}, reconstruct.TableDeltaMaxAge},
+		{"no interval", func(*baselineSupervisor, *refreshRequest) {}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sup, req, rs := rewriteRig(t, "orders")
+			tc.set(sup, &req)
+			sup.maybeRewrite(req, tc.interval)
+			sup.postRefresh.Wait()
+			if len(rs.Plans()) != 0 || len(rs.Calls()) != 0 {
+				t.Errorf("planned %v and staged %v", rs.Plans(), stagedTables(rs.Calls()))
+			}
+		})
+	}
+}
+
+// It stands aside for a compaction of the server and for a resolve pass of
+// the folder, which merge nearly the same files.
+func TestRewriteJob_standsAsideForCompactionAndResolve(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*baselineSupervisor, refreshRequest)
+	}{
+		{"compaction", func(s *baselineSupervisor, r refreshRequest) {
+			s.compacts[r.ServerID] = &console.BaselineStatus{State: "running"}
+		}},
+		{"resolve", func(s *baselineSupervisor, r refreshRequest) { s.resolving[resolveFolder(r.BaselineDir)] = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sup, req, rs := rewriteRig(t, "orders")
+			tc.set(sup, req)
+			sup.maybeRewrite(req, rewriteTestInterval)
+			sup.postRefresh.Wait()
+			if len(rs.Plans()) != 0 {
+				t.Errorf("planned %v while a %s ran", rs.Plans(), tc.name)
+			}
+		})
+	}
+}
+
+// A job that cannot get the check lane at once does not start: the table is
+// rewritten in the refresh, as before.
+func TestRewriteJob_doesNotStartWithoutTheLane(t *testing.T) {
+	for _, lane := range []heavyLane{laneCheck, laneSnapshot} {
+		t.Run(fmt.Sprint(lane), func(t *testing.T) {
+			sup, req, rs := rewriteRig(t, "orders")
+			rel := mustAcquire(t, sup.gate, lane)
+			done := make(chan struct{})
+			go func() {
+				sup.maybeRewrite(req, rewriteTestInterval)
+				sup.postRefresh.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the job waited for the lane")
+			}
+			rel()
+			if len(rs.Calls()) != 0 {
+				t.Errorf("staged %v without the lane", stagedTables(rs.Calls()))
+			}
+		})
+	}
+}
+
+// While a stage runs: maybeRewrite has returned (the refresh's goroutine goes
+// on), a refresh's fold gets the snapshot lane at once, a check table waits,
+// the folder's cleanup is held, a second run does not start, and the sweep
+// leaves the table's staging directory alone.
+func TestRewriteJob_whileAStageRuns(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders")
+	rs.entered, rs.release = make(chan struct{}, 1), make(chan struct{})
+	returned := make(chan struct{})
+	go func() { sup.maybeRewrite(req, rewriteTestInterval); close(returned) }()
+	select {
+	case <-rs.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stage never started")
+	}
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("maybeRewrite held the refresh's goroutine for the stage")
+	}
+	got, _ := acquireAsync(t, sup.gate, context.Background(), laneSnapshot, nil)
+	within(t, got, "a refresh's fold while the job stages")()
+	check, _ := acquireAsync(t, sup.gate, context.Background(), laneCheck, nil)
+	notYet(t, check, "a check table while the job stages")
+	if r := baseline.Reading(req.BaselineDir); r == "" {
+		t.Error("the folder's cleanup is not held while the job reads its snapshot")
+	}
+	sup.maybeRewrite(req, rewriteTestInterval)
+	tableDir := filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders")
+	unfinished := filepath.Join(tableDir, reconstruct.SnapshotDirName(chainStart)+"-000000")
+	if err := os.MkdirAll(unfinished, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sup.sweepRewriteStaging(req, rewriteTestInterval)
+	if _, err := os.Stat(unfinished); err != nil {
+		t.Error("the sweep removed a directory of the table the job is staging")
+	}
+	close(rs.release)
+	sup.postRefresh.Wait()
+	within(t, check, "the check table after the job")()
+	if n := len(rs.Calls()); n != 1 {
+		t.Errorf("%d stages, want 1: a second run started beside the first", n)
+	}
+	if r := baseline.Reading(req.BaselineDir); r != "" {
+		t.Errorf("the folder's cleanup is still held after the job: %s", r)
+	}
+	sup.mu.Lock()
+	defer sup.mu.Unlock()
+	if len(sup.rewriteRuns) != 0 || len(sup.rewriteLive) != 0 {
+		t.Errorf("claims left after the run: runs %v, tables %v", sup.rewriteRuns, sup.rewriteLive)
+	}
+}
+
+// A panic in a stage is logged and ends the run; nothing stays claimed, the
+// folder's cleanup is let go, and the next run stages again.
+func TestRewriteJob_panicLeavesNothingStuck(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders")
+	rs.panic = true
+	sup.maybeRewrite(req, rewriteTestInterval)
+	sup.postRefresh.Wait()
+	if r := baseline.Reading(req.BaselineDir); r != "" {
+		t.Errorf("the folder's cleanup is still held after a panic: %s", r)
+	}
+	sup.mu.Lock()
+	runs, live := len(sup.rewriteRuns), len(sup.rewriteLive)
+	sup.mu.Unlock()
+	if runs != 0 || live != 0 {
+		t.Fatalf("claims left after a panic: %d runs, %d tables", runs, live)
+	}
+	if rel, ok := sup.gate.tryAcquire(laneCheck); !ok {
+		t.Fatal("the check lane is still held after a panic")
+	} else {
+		rel()
+	}
+	rs.mu.Lock()
+	rs.panic = false
+	rs.mu.Unlock()
+	sup.maybeRewrite(req, rewriteTestInterval)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 2 {
+		t.Errorf("%d stages, want 2: the run after a panic did not stage", n)
+	}
+}
+
+// A stage of the same chain and pair already there is not a failure; a hard
+// refusal is not tried, and neither waits an hour.
+func TestRewriteJob_stagedAlreadyAndRefusedAreNoFailure(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders", "items")
+	rs.refused["items"] = true
+	rs.err = fmt.Errorf("%w: there", reconstruct.ErrRewriteStaged)
+	sup.maybeRewrite(req, rewriteTestInterval)
+	sup.postRefresh.Wait()
+	if got := stagedTables(rs.Calls()); strings.Join(got, ",") != "orders" {
+		t.Fatalf("staged %v, want orders only (items is refused)", got)
+	}
+	sup.mu.Lock()
+	n := len(sup.rewriteRetry)
+	sup.mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d tables wait to be tried again", n)
+	}
+}
+
+// The bound on a stage's age (FullTableConfig.RewriteMaxLag) from the refresh
+// interval: a stage made right after one refresh and finished within the
+// job's allowance is taken by the next, and the window the adopting refresh
+// reads stays inside what the index must keep for table deltas.
+func TestRewriteMaxLagFor_fitsTheIntervalAndTheRetention(t *testing.T) {
+	for _, iv := range []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute,
+		time.Hour, 6 * time.Hour, 12 * time.Hour, 23 * time.Hour} {
+		lag, ok := rewriteMaxLagFor(iv)
+		if !ok {
+			t.Errorf("%s: no bound", iv)
+			continue
+		}
+		if lag < iv+rewriteJobAllowance || lag < reconstruct.DefaultRewriteMaxLag {
+			t.Errorf("%s: bound %s, under one interval plus the job's %s", iv, lag, rewriteJobAllowance)
+		}
+		must, _, ok := minRetainForTableDeltas(iv)
+		if !ok || lag >= must {
+			t.Errorf("%s: bound %s, not under the retention table deltas need (%s)", iv, lag, must)
+		}
+		if lag >= reconstruct.TableDeltaMaxAge {
+			t.Errorf("%s: bound %s, past the chain age rule", iv, lag)
+		}
+	}
+	// The default of 15 minutes would leave a 15-minute refresh no room for
+	// the stage itself.
+	if lag, _ := rewriteMaxLagFor(15 * time.Minute); lag <= 15*time.Minute+5*time.Minute {
+		t.Errorf("a 15-minute refresh gets a bound of %s, too short for a five-minute stage", lag)
+	}
+	for _, iv := range []time.Duration{0, -time.Minute, reconstruct.TableDeltaMaxAge, 48 * time.Hour} {
+		if lag, ok := rewriteMaxLagFor(iv); ok {
+			t.Errorf("%s: bound %s, want none", iv, lag)
+		}
+	}
+}
+
+// The staged root reaches only the periodic refresh's fold, with table deltas
+// and the flag on, over a local folder the fold reads.
+func TestStagedRoot_onlyOnThePeriodicRefresh(t *testing.T) {
+	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
+	dir := t.TempDir()
+	req := refreshRequest{ServerID: "s", BaselineDir: dir, TableDeltas: true}
+	at := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+
+	sup.tableDeltas, sup.rewriteJob = true, true
+	root, lag := sup.rewriteStaging(req, rewriteTestInterval)
+	if root != rewriteDirFor(dir) || lag <= 0 {
+		t.Fatalf("rewriteStaging = %q %s with deltas and the flag on", root, lag)
+	}
+	want, _ := rewriteMaxLagFor(rewriteTestInterval)
+	if lag != want {
+		t.Errorf("lag %s, want %s from the interval", lag, want)
+	}
+	req.StagedRoot, req.RewriteMaxLag = root, lag
+	cfg := refreshFoldConfig(req, at, []string{"shop.orders"})
+	if cfg.StagedRoot != root || cfg.RewriteMaxLag != lag {
+		t.Errorf("the fold got StagedRoot %q, RewriteMaxLag %s", cfg.StagedRoot, cfg.RewriteMaxLag)
+	}
+	// A fold that reads the bucket takes none: the stages were folded from
+	// the local copy.
+	s3 := req
+	s3.BaselineS3, s3.FoldSource = "s3://b/p", "s3://b/p"
+	if got := refreshFoldConfig(s3, at, nil).StagedRoot; got != "" {
+		t.Errorf("a fold from the bucket got StagedRoot %q", got)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		deltas, flag  bool
+		dir           string
+		interval      time.Duration
+	}{
+		{"flag off", true, false, dir, rewriteTestInterval},
+		{"deltas off", false, true, dir, rewriteTestInterval},
+		{"a bucket", true, true, "s3://b/p", rewriteTestInterval},
+		{"a day apart", true, true, dir, 24 * time.Hour},
+	} {
+		sup.tableDeltas, sup.rewriteJob = tc.deltas, tc.flag
+		r := req
+		r.BaselineDir = tc.dir
+		if root, lag := sup.rewriteStaging(r, tc.interval); root != "" || lag != 0 {
+			t.Errorf("%s: rewriteStaging = %q %s", tc.name, root, lag)
+		}
+	}
+	// A restore builds its own request, which never carries it.
+	rr := restoreFoldRequest(console.BaselineRestoreRequest{ServerID: "s", BaselineDir: dir})
+	if got := refreshFoldConfig(rr, at, nil); got.StagedRoot != "" || got.RewriteMaxLag != 0 {
+		t.Errorf("a restore's fold got StagedRoot %q, RewriteMaxLag %s", got.StagedRoot, got.RewriteMaxLag)
+	}
+}
+
+// The sweep: what no refresh will take goes, what one may take and what a
+// live job writes stays.
+func TestSweepRewriteStaging(t *testing.T) {
+	host, _ := os.Hostname()
+	mk := func(t *testing.T, p string, files ...string) string {
+		t.Helper()
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(p, f), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	type layout struct {
+		finished, unfinished, old, other, dead, held, gone string
+	}
+	build := func(t *testing.T) (*baselineSupervisor, refreshRequest, layout, func()) {
+		sup, req, _ := rewriteRig(t, "orders")
+		tableDir := filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders")
+		var l layout
+		l.finished = mk(t, filepath.Join(tableDir, rewriteStageName()), baseline.SuccessMarker)
+		l.unfinished = mk(t, filepath.Join(tableDir, reconstruct.SnapshotDirName(chainStart)+"-000000"))
+		l.old = mk(t, filepath.Join(tableDir, reconstruct.SnapshotDirName(chainStart.Add(-time.Hour))+"-000003"), baseline.SuccessMarker)
+		past := time.Now().Add(-3 * time.Hour)
+		if err := os.Chtimes(l.old, past, past); err != nil {
+			t.Fatal(err)
+		}
+		l.other = mk(t, filepath.Join(tableDir, "notes"))
+		l.dead = mk(t, filepath.Join(tableDir, "bintrail-compact-v2-"+host+"-111"), "b.parquet")
+		l.held = mk(t, filepath.Join(tableDir, "bintrail-compact-v2-"+host+"-222"), "b.parquet")
+		f, err := os.Open(l.held)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		l.gone = mk(t, filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "dropped", rewriteStageName()), baseline.SuccessMarker)
+		return sup, req, l, func() { f.Close() }
+	}
+
+	t.Run("on", func(t *testing.T) {
+		sup, req, l, unlock := build(t)
+		defer unlock()
+		sup.sweepRewriteStaging(req, rewriteTestInterval)
+		for p, want := range map[string]bool{l.finished: true, l.unfinished: false, l.old: false, l.other: true,
+			l.dead: false, l.held: true, l.gone: false} {
+			if exists(p) != want {
+				t.Errorf("%s: kept %v, want %v", filepath.Base(p), exists(p), want)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		set  func(*baselineSupervisor, *refreshRequest) time.Duration
+	}{
+		{"flag off", func(s *baselineSupervisor, _ *refreshRequest) time.Duration { s.rewriteJob = false; return rewriteTestInterval }},
+		{"deltas off", func(_ *baselineSupervisor, r *refreshRequest) time.Duration { r.TableDeltas = false; return rewriteTestInterval }},
+		{"a day apart", func(*baselineSupervisor, *refreshRequest) time.Duration { return 24 * time.Hour }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sup, req, l, unlock := build(t)
+			defer unlock()
+			iv := tc.set(sup, &req)
+			sup.sweepRewriteStaging(req, iv)
+			for p, want := range map[string]bool{l.finished: false, l.unfinished: false, l.old: false,
+				l.dead: false, l.held: true, l.gone: false} {
+				if exists(p) != want {
+					t.Errorf("%s: kept %v, want %v", filepath.Base(p), exists(p), want)
+				}
+			}
+		})
+	}
+	t.Run("a live job's table", func(t *testing.T) {
+		sup, req, l, unlock := build(t)
+		defer unlock()
+		sup.rewriteJob = false
+		tableDir := filepath.Dir(l.finished)
+		if !sup.claimRewriteTable(tableDir) {
+			t.Fatal("claim refused")
+		}
+		sup.sweepRewriteStaging(req, rewriteTestInterval)
+		sup.releaseRewriteTable(tableDir)
+		for _, p := range []string{l.finished, l.unfinished, l.old, l.dead} {
+			if !exists(p) {
+				t.Errorf("%s removed from a table a job is staging", filepath.Base(p))
+			}
+		}
+		if exists(l.gone) {
+			t.Error("the other table's stage was kept")
+		}
+	})
+	// Nothing left: the root goes too.
+	t.Run("empty root", func(t *testing.T) {
+		sup, req, _ := rewriteRig(t, "orders")
+		root := mk(t, filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders"))
+		sup.rewriteJob = false
+		sup.sweepRewriteStaging(req, rewriteTestInterval)
+		if exists(filepath.Dir(filepath.Dir(root))) {
+			t.Error("an empty staging root was kept")
+		}
+	})
+}
+
