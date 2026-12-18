@@ -592,7 +592,11 @@ type TableReport struct {
 	// DeltaStagedAdopted is the stage directory this run took the table's
 	// base from (#3681, FullTableConfig.StagedRoot), when it did: the table
 	// was folded from a rewrite staged outside the refresh, not from its
-	// previous base and chain. Empty otherwise.
+	// previous base and chain. Empty otherwise. It says what this table's
+	// fold did, not that the snapshot was published: it is meaningful only
+	// when the whole run returned no error, since another table can still
+	// leave the snapshot incomplete (the stage then stays, and the next
+	// refresh takes it again).
 	DeltaStagedAdopted string
 
 	// The refresh's arithmetic (#2505), filled by a refresh with table
@@ -915,6 +919,10 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	}
 	parquetMode := cfg.OutputFormat == OutputFormatParquet
 	psqlMode := cfg.OutputFormat == OutputFormatPsql
+	if why := stagedRootIgnored(cfg); why != "" {
+		slog.Warn("staged rewrites are not looked for in this run: "+why,
+			"staged_root", cfg.StagedRoot)
+	}
 
 	// The checks that need nothing but the configuration come first, before
 	// anything on disk changes (#2684): a run refused by one of them leaves
@@ -1531,7 +1539,7 @@ func ReconstructTable(
 	archSources []string,
 	resolver *metadata.Resolver,
 	dbName string,
-) (*TableReport, error) {
+) (_ *TableReport, retErr error) {
 	start := time.Now()
 	rep := newTableReport(schema, table)
 
@@ -1678,11 +1686,18 @@ func ReconstructTable(
 	// base and its chain here (resumeTable, adoptStagedBase). The window-wide
 	// refusals below keep the window the table had before that: the base's
 	// time, anchor and DDL mark (refuseSince, refuseMeta), so a stage cannot
-	// narrow what is refused. Everything else reads the adopted file.
+	// narrow what is refused, and the base's producer decides whether a
+	// change of source server is asked about, so a stage cannot widen it
+	// either. Everything else reads the adopted file.
 	refuseSince, refuseMeta := snapshotTime, bmeta
 	res, err := resumeTable(ctx, cfg, schema, table, overridden, baselinePath, snapshotTime, bmeta)
 	if err != nil {
 		return nil, err
+	}
+	if res.staged != "" {
+		// A refusal or failure after the adoption names the stage, and the
+		// stage goes: the next refresh runs as it would without it.
+		defer func() { retErr = failedAdoption(retErr, res, schema, table) }()
 	}
 	baselinePath, snapshotTime, bmeta = res.basePath, res.snapshotTime, res.bmeta
 	prevDelta, fetchSince, anchorMeta := res.prev, res.fetchSince, res.anchorMeta
@@ -1809,7 +1824,8 @@ func ReconstructTable(
 		}
 		// Names against the latest snapshot, less the columns proven to have
 		// been added after the target (#1675). Unproven, they stay and refuse.
-		namesTM, unplaced := foldNamesAtTarget(ctx, db, cfg, bmeta, tm, asOf, schema, table)
+		// From the table's own base, like the refusals (refuseMeta, #3681).
+		namesTM, unplaced := foldNamesAtTarget(ctx, db, cfg, refuseMeta, tm, asOf, schema, table)
 		if err := checkBaselineSchemaCurrent(createSQL, namesTM, typesTM, schema, table); err != nil {
 			// Columns added inside the window are filled in, not read from
 			// the source again, when the index proves what they hold (#3520).
@@ -1957,7 +1973,11 @@ func ReconstructTable(
 	// A window read by id compares no positions, so a capture that moved to
 	// another node of the same Galera cluster (a restart behind a proxy) is
 	// no reason to refuse it (#3586); a change to any other server still is.
-	if anchorMeta.Producer == baseline.ProducerReconstruct {
+	// Asked of the table's own base (refuseMeta), not of a staged rewrite it
+	// adopted (#3681): B' is stamped as a refresh's file whatever its base
+	// was, and over a dump's chain this check would then run where the
+	// refresh without the stage never runs it.
+	if refuseMeta.Producer == baseline.ProducerReconstruct {
 		until := time.Time{}
 		if m := ParseEventMark(anchorMeta.EventMark); boundedAt && m != nil && m.ServerUUID != "" {
 			until = cfg.At

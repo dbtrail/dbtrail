@@ -155,19 +155,22 @@ func TestReconstructParquet_adoptsStagedRewrite_3681(t *testing.T) {
 }
 
 // An hour rotated out of the index, unarchived, inside the window an
-// adoption reads again: the table is refused with the gap, or published with
-// every event; never folded short over the hole. A refused refresh keeps the
-// stage, and the lag bound removes it.
+// adoption reads again: the table is refused with the gap, never folded short
+// over the hole. The refusal names the stage and both starts of the window,
+// the stage is removed, and the next refresh, folding the table from its
+// chain as without the stage, reads no hole and publishes it whole.
 func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 	h0 := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
 	at := func(m int) time.Time { return h0.Add(time.Duration(m) * time.Minute) }
 	x := newAdoptIndex(t, h0)
 	ev, check, run, root, stages := x.ev, x.check, x.run, x.root, x.stages
-	mustRun := func(a time.Time, staged bool) {
+	mustRun := func(a time.Time, staged bool) []*reconstruct.TableReport {
 		t.Helper()
-		if _, err := run(a, staged); err != nil {
-			t.Fatalf("ReconstructTables(at=%s): %v", a.Format(time.RFC3339), err)
+		reps, err := run(a, staged)
+		if err != nil || len(reps) != 1 {
+			t.Fatalf("ReconstructTables(at=%s): %d reports, %v", a.Format(time.RFC3339), len(reps), err)
 		}
+		return reps
 	}
 	ev(100, at(35), 2, "1", `{"id":1,"status":"A"}`)
 	mustRun(at(40), false)
@@ -184,36 +187,27 @@ func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 		t.Fatalf("drop the partition of %s: %v", h0, err)
 	}
 	ev(500, at(63).Add(30*time.Second), 2, "3", `{"id":3,"status":"S2"}`)
-	reps, err := run(at(64), true)
+	_, err := run(at(64), true)
 	var gap *query.GapError
-	switch {
-	case err != nil:
-		if !errors.As(err, &gap) {
-			t.Fatalf("the refresh over a rotated hour failed with something other than the gap: %v", err)
-		}
-		t.Logf("refused with the gap: %v", err)
-		if _, serr := os.Stat(filepath.Join(stage, "shop", "orders.parquet")); serr != nil {
-			t.Fatalf("a refused adopting refresh removed the stage: %v", serr)
-		}
-		// The refusal does not repeat for ever: once pair 1 is older than
-		// rewriteMaxLag the stage is removed, and the table is folded from
-		// its chain, as without the stage, which does not read the hole.
-		ev(600, at(65).Add(30*time.Second), 1, "5", `{"id":5,"status":"E"}`)
-		reps, err := run(at(66), true)
-		if err != nil || len(reps) != 1 || reps[0].DeltaStagedAdopted != "" {
-			t.Fatalf("the refresh past the lag: %v (%d reports)", err, len(reps))
-		}
-		if _, serr := os.Stat(stage); !errors.Is(serr, os.ErrNotExist) {
-			t.Fatalf("the stage past the lag is still there: %v", serr)
-		}
-		check(t, []string{"1=A2", "3=S2", "4=D", "5=E"}, "past the lag", at(66))
-	default:
-		if len(reps) != 1 {
-			t.Fatalf("%d reports", len(reps))
-		}
-		check(t, []string{"1=A2", "3=S2", "4=D"}, "published over the rotated hour", at(64))
-		t.Logf("published, adopted %q", reps[0].DeltaStagedAdopted)
+	if !errors.As(err, &gap) {
+		t.Fatalf("the adopting refresh over a rotated hour: %v, want the gap", err)
 	}
+	for _, want := range []string{stage, "read the changes from " + at(50).Format(time.RFC3339),
+		"reads them from " + at(63).Format(time.RFC3339), "the stage is removed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	t.Logf("refused: %v", err)
+	if _, serr := os.Stat(stage); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("the stage of a refused adoption is still there: %v", serr)
+	}
+	ev(600, at(64).Add(30*time.Second), 1, "5", `{"id":5,"status":"E"}`)
+	reps := mustRun(at(65), true)
+	if reps[0].DeltaStagedAdopted != "" {
+		t.Fatalf("the refresh after adopted %q", reps[0].DeltaStagedAdopted)
+	}
+	check(t, []string{"1=A2", "3=S2", "4=D", "5=E"}, "the refresh after the refusal", at(65))
 }
 
 // The refusals over the window keep the window the table had before the
@@ -222,7 +216,7 @@ func TestReconstructParquet_adoptionOverARotatedHour_3681(t *testing.T) {
 // behind), or a capture loss stamped there, refuses the adopting refresh as
 // it refuses the refresh without the stage; checked from pair 1 they would be
 // outside the window, and the adopted table would keep rows the TRUNCATE
-// removed, or hide the loss.
+// removed, or hide the loss. The refused adoption removes the stage.
 func TestReconstructParquet_adoptionKeepsTheRefusalWindow_3681(t *testing.T) {
 	for _, c := range []struct {
 		name, want string
@@ -271,8 +265,152 @@ func TestReconstructParquet_adoptionKeepsTheRefusalWindow_3681(t *testing.T) {
 				t.Fatalf("the adopting refresh was refused for another reason than %q: %v", c.want, err)
 			}
 			t.Logf("refused: %v", err)
-			if _, serr := os.Stat(filepath.Join(stage, "shop", "orders.parquet")); serr != nil {
-				t.Fatalf("a refused refresh removed the stage: %v", serr)
+			if !strings.Contains(err.Error(), stage) {
+				t.Fatalf("the refusal does not name the stage it adopted: %v", err)
+			}
+			// A refused adoption removes the stage: the next refresh is
+			// refused as the refresh without it is, for the same reason.
+			if _, serr := os.Stat(stage); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("the stage of a refused adoption is still there: %v", serr)
+			}
+			if _, err := x.run(at(34), true); err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "staged rewrite") {
+				t.Fatalf("the refresh after: %v, want the refusal for %q without a stage", err, c.want)
+			}
+		})
+	}
+}
+
+// adoptByIDRig is renumberRig with deltas on (a dump, pair 0 at T folding
+// event 10) plus pair 1 at T+1h, whose window holds two changes of one row
+// whose ids and positions disagree: id 18 at binlog.000009:5000, id 20 at
+// binlog.000007:300. Read by id (#3497) the row ends D; by position, Z.
+// stages holds a stage of pair 1.
+func adoptByIDRig(t *testing.T, stage bool) (r *floorRig, T time.Time, stages, dir string) {
+	t.Helper()
+	r, T = renumberRig(t, true, false)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 18, 5000, T.Add(12*time.Minute), "2", `{"id":2,"status":"Z"}`)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 20, 300, T.Add(10*time.Minute), "2", `{"id":2,"status":"D"}`)
+	base, _, err := r.refreshErr(T.Add(time.Hour), true, false)
+	if err != nil {
+		t.Fatalf("pair 1: %v", err)
+	}
+	if got := cutIDOf(t, base, true); got != 20 {
+		t.Fatalf("fixture: pair 1's cut by id = %d, want 20", got)
+	}
+	if got, want := lagState(t, base, true), []string{"1=A", "2=D", "3=shipped"}; !equalStrings(got, want) {
+		t.Fatalf("fixture: pair 1 published %v, want %v", got, want)
+	}
+	stages = t.TempDir()
+	if stage {
+		dir = stageNewest(t, r.root, stages, T.Add(time.Hour))
+	}
+	return r, T, stages, dir
+}
+
+// An adoption over a chain read by id (#3497): the window from pair 1 is read
+// by id from pair 1's cut by id. A change capture indexed after that cut
+// whose position sorts before pair 1's anchor (another node's lower-numbered
+// file) is applied, the changes pair 1 already holds are not applied again,
+// and pair 0 of the new chain records the run's cut by id.
+func TestReconstructParquet_adoptionReadsTheWindowByID_3681(t *testing.T) {
+	r, T, stages, stage := adoptByIDRig(t, true)
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 30, 1000, T.Add(62*time.Minute), "3", `{"id":3,"status":"late"}`)
+	base, rep, err := r.refreshWith(T.Add(65*time.Minute), true, false, func(c *reconstruct.FullTableConfig) { c.StagedRoot = stages })
+	if err != nil {
+		t.Fatalf("adopting refresh: %v", err)
+	}
+	if rep.DeltaStagedAdopted != stage || rep.DeltaSeq != 0 {
+		t.Fatalf("report = %+v, want the stage adopted", rep)
+	}
+	// By position from the anchor of B' (binlog.000009:5100) event 30 is before
+	// it and 3 stays shipped; event 18, applied again after 20, makes 2 Z.
+	if got, want := lagState(t, base, true), []string{"1=A", "2=D", "3=late"}; !equalStrings(got, want) {
+		t.Fatalf("published %v, want %v", got, want)
+	}
+	if got := cutIDOf(t, base, true); got != 30 {
+		t.Fatalf("pair 0's cut by id = %d, want the run's 30", got)
+	}
+}
+
+// A change of source server recorded after pair N, over a chain whose base
+// a refresh did not write (here a file that names no producer, as a dump
+// read by an older build): the refresh without the stage does not ask about
+// it, and the adopting refresh does not either, though B' is a refresh's
+// file. Both publish the same table.
+func TestReconstructParquet_adoptionOverADumpChainAfterAServerChange_3681(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without the stage", true: "with the stage"}[staged], func(t *testing.T) {
+			r, T, stages, stage := adoptByIDRig(t, staged)
+			testutil.MustExec(t, r.db, serverChangeSQL, "server_uuid", uuidA, uuidB, T.Add(62*time.Minute).Unix())
+			insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 30, 6000, T.Add(63*time.Minute), "3", `{"id":3,"status":"after"}`)
+			base, rep, err := r.refreshWith(T.Add(65*time.Minute), true, false, func(c *reconstruct.FullTableConfig) {
+				if staged {
+					c.StagedRoot = stages
+				}
+			})
+			if err != nil {
+				t.Fatalf("refresh after the server change: %v", err)
+			}
+			if rep.DeltaStagedAdopted != stage {
+				t.Fatalf("adopted %q, want %q", rep.DeltaStagedAdopted, stage)
+			}
+			if got, want := lagState(t, base, true), []string{"1=A", "2=D", "3=after"}; !equalStrings(got, want) {
+				t.Fatalf("published %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A column added between the base and pair 1 that the index records only
+// after pair 1 was written (#3520): the refresh plans the column from the
+// base's window, with or without a stage, rewrites the table, and publishes
+// the same rows with the column filled in.
+func TestFold_addedColumnOverAnAdoptedBase_3681(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	for _, staged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without the stage", true: "with the stage"}[staged], func(t *testing.T) {
+			f := newFold3520(t)
+			stages := t.TempDir()
+			run := func(at time.Duration, withStage bool) []*reconstruct.TableReport {
+				t.Helper()
+				cfg := reconstruct.FullTableConfig{
+					IndexDSN: f.dsn, BaselineSrc: f.root, Tables: []string{"shop.orders"},
+					At: f.h0.Add(at), OutputDir: f.root, OutputFormat: reconstruct.OutputFormatParquet, TableDeltas: true,
+				}
+				if withStage {
+					cfg.StagedRoot = stages
+				}
+				reps, failures, err := reconstruct.ReconstructTablesDetailed(context.Background(), cfg)
+				if err != nil || len(failures) > 0 || len(reps) != 1 {
+					t.Fatalf("run at %s: err=%v failures=%+v reports=%d", at, err, failures, len(reps))
+				}
+				return reps
+			}
+			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"status":"b1"}`)
+			run(8*time.Minute, false)
+			f.event(t, 9*time.Minute, 300, 2, "1", `{"id":1,"status":"a1"}`)
+			testutil.InsertEvent(t, f.db, "binlog.000001", 500, 600, f.stamp(9*time.Minute+30*time.Second), nil,
+				"shop", "other", 1, "1", nil, nil, []byte(`{"id":1}`))
+			run(12*time.Minute, false)
+			stage := ""
+			if staged {
+				stage = stageNewest(t, f.root, stages, f.h0.Add(12*time.Minute))
+			}
+			// The ADD, at binlog.000001:450 inside pair 1's window, recorded now.
+			f.ddl(t, 9*time.Minute+45*time.Second, 450, addFlag3520, 2)
+			f.snapshot(t, 2, 9*time.Minute+45*time.Second, true)
+			f.event(t, 13*time.Minute, 700, 2, "3", `{"id":3,"flag":9,"status":"c-after"}`)
+			reps := run(14*time.Minute, staged)
+			if reps[0].DeltaStagedAdopted != stage || !strings.Contains(reps[0].DeltaCompacted, "flag added") {
+				t.Fatalf("report: adopted %q, compacted %q; want %q and the table rewritten for the column",
+					reps[0].DeltaStagedAdopted, reps[0].DeltaCompacted, stage)
+			}
+			got, create := f.state(t, 14*time.Minute)
+			if want := []string{"1=5/a1", "2=5/b1", "3=9/c-after", "4=5/d"}; !equalStrings(got, want) {
+				t.Fatalf("state = %v, want %v", got, want)
+			}
+			if !strings.Contains(create, "`flag` int NOT NULL DEFAULT '5'") {
+				t.Fatalf("published CREATE TABLE lacks flag:\n%s", create)
 			}
 		})
 	}

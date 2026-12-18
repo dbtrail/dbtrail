@@ -380,15 +380,11 @@ func (s StagedRewrite) lineage() stageLineage {
 
 // ReadStagedRewrite reads the sidecar of the stage in dir.
 func ReadStagedRewrite(dir string) (StagedRewrite, error) {
-	var s StagedRewrite
 	b, err := os.ReadFile(filepath.Join(dir, StagedMarkerFile))
 	if err != nil {
-		return s, err
+		return StagedRewrite{}, err
 	}
-	if err := json.Unmarshal(b, &s); err != nil {
-		return s, fmt.Errorf("read %s: %w", filepath.Join(dir, StagedMarkerFile), err)
-	}
-	return s, nil
+	return decodeStagedRewrite(dir, b)
 }
 
 // existingStage says whether dir already holds a finished stage of plan.
@@ -589,6 +585,12 @@ func checkStagedFooter(path string, s *StagedRewrite) error {
 	if err != nil {
 		return fmt.Errorf("read back the rewritten file's footer: %w", err)
 	}
+	return compareStagedFooter(m, s)
+}
+
+// compareStagedFooter requires the footer m of a stage's file to record the
+// anchor and time the sidecar s records (pair N's).
+func compareStagedFooter(m baseline.DumpMetadata, s *StagedRewrite) error {
 	for _, c := range []struct {
 		name      string
 		got, want any

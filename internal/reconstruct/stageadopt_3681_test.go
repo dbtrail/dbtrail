@@ -3,16 +3,19 @@ package reconstruct
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
 	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/query"
 	"github.com/dbtrail/dbtrail/internal/status"
@@ -133,6 +136,8 @@ func (r *adoptRig) refresh(at time.Time, cut uint64, staged bool) (string, *Tabl
 		prev: res.prev, fold: foldOf(r.window(res.anchorMeta, cut)), pkCols: pkColsIntID(), streamCaptured: true,
 		stagedAdopted: res.staged,
 	}, rep)
+	// What ReconstructTable does with a failure after an adoption.
+	err = failedAdoption(err, res, "mydb", "orders")
 	r.lastPublishErr = err
 	if err != nil {
 		// The run's snapshot is not published.
@@ -266,10 +271,11 @@ func TestAdoptStagedBase_happyPath_3681(t *testing.T) {
 	if !os.SameFile(a, b) {
 		t.Fatalf("the published base is not the stage's file")
 	}
-	if s.KeyIndex == "written" {
-		if bound, err := keyidx.Bound(nb); err != nil || !bound {
-			t.Fatalf("the key index of B' did not travel with it: %v %v", bound, err)
-		}
+	if s.KeyIndex != "written" {
+		t.Fatalf("fixture: the stage wrote no key index (%q)", s.KeyIndex)
+	}
+	if bound, err := keyidx.Bound(nb); err != nil || !bound {
+		t.Fatalf("the key index of B' did not travel with it: %v %v", bound, err)
 	}
 	// Pair 0's footer: stamped at this refresh (never at B''s time), a chain
 	// that starts at pair 1's time, over B''s anchor and size, and the CREATE
@@ -315,6 +321,10 @@ func TestAdoptStagedBase_windowsAfterAdoption_3681(t *testing.T) {
 		{upd(12, "twelve-v2"), upd(2, "two-v2"), del(3)},
 		{ins(3, "three-back")},
 	}
+	// The chain over B' starts at pair 0, written at min 4 with cut 400. An
+	// empty window over a chain writes no pair: the next one resumes from
+	// the last pair written.
+	lastSeq, lastCut := 0, uint64(400)
 	for i, evs := range steps {
 		cut := uint64(500 + 100*i)
 		for j, e := range evs {
@@ -326,6 +336,26 @@ func TestAdoptStagedBase_windowsAfterAdoption_3681(t *testing.T) {
 			t.Fatalf("window %d adopted %s again", i, rep.DeltaStagedAdopted)
 		}
 		r.checkModel(nb, cut, at, fmt.Sprintf("window %d", i))
+		if got := r.lastResume.anchorMeta; got.BinlogFile != adoptBinlog || uint64(got.BinlogPos) != lastCut {
+			t.Fatalf("window %d resumed from %s:%d, want the last pair's cut %d", i, got.BinlogFile, got.BinlogPos, lastCut)
+		}
+		if rep.DeltaCompacted != "" {
+			t.Fatalf("window %d rewrote the table: %s", i, rep.DeltaCompacted)
+		}
+		if len(evs) > 0 {
+			lastSeq, lastCut = lastSeq+1, cut
+			if !rep.DeltaPairWritten || rep.DeltaSeq != lastSeq {
+				t.Fatalf("window %d: pair written %v seq %d, want pair %d", i, rep.DeltaPairWritten, rep.DeltaSeq, lastSeq)
+			}
+			if !rep.ArithmeticChecked || len(rep.ArithmeticProblems) != 0 {
+				t.Fatalf("window %d: arithmetic checked %v, problems %v", i, rep.ArithmeticChecked, rep.ArithmeticProblems)
+			}
+		} else if rep.DeltaPairWritten {
+			t.Fatalf("window %d is empty and wrote pair %d", i, rep.DeltaSeq)
+		}
+		if _, since, _, err := FindBaseline(context.Background(), r.root, "mydb", "orders", at); err != nil || !since.Equal(r.min(2)) {
+			t.Fatalf("window %d: the chain starts at %s (%v), want pair 1's time %s", i, since, err, r.min(2))
+		}
 		if i == 0 {
 			mustExist(t, stage, false)
 			if !logHas(buf, "INFO", "staged rewrite removed", "it was adopted") {
@@ -364,6 +394,16 @@ func TestAdoptStagedBase_refusals_3681(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "its sidecar cannot be read"},
+		{"sidecar missing", func(t *testing.T, _ *adoptRig, dir string) {
+			if err := os.Remove(filepath.Join(dir, StagedMarkerFile)); err != nil {
+				t.Fatal(err)
+			}
+		}, "its sidecar cannot be read"},
+		{"file missing", func(t *testing.T, _ *adoptRig, dir string) {
+			if err := os.Remove(stagedFile(dir)); err != nil {
+				t.Fatal(err)
+			}
+		}, "its file is not there"},
 		{"sidecar of another table", edit(func(s *StagedRewrite) { s.Table = "Orders" }), "its sidecar names table mydb.Orders"},
 		{"sidecar names another file", edit(func(s *StagedRewrite) { s.File = filepath.Join("mydb", "other.parquet") }), "its sidecar names file"},
 		{"size", edit(func(s *StagedRewrite) { s.Size++ }), "and its sidecar says"},
@@ -523,8 +563,8 @@ func TestAdoptStagedBase_inlineRewriteInBetween_3681(t *testing.T) {
 	}
 	r.checkModel(nb, 400, r.min(4), "after the rewrite in between")
 	mustExist(t, stage, false)
-	if !logHas(buf, "WARN", "it is of another chain") {
-		t.Fatalf("no Warn for the stage of another chain:\n%s", buf)
+	if !logHas(buf, "WARN", "the chain it was built for was ended while the stage was built") {
+		t.Fatalf("no Warn for the stage of an ended chain:\n%s", buf)
 	}
 }
 
@@ -536,11 +576,15 @@ func TestAdoptStagedBase_inlineRewriteInBetween_3681(t *testing.T) {
 func TestAdoptStagedBase_hardReasonAfterAdoption_3681(t *testing.T) {
 	r, stage := adoptFixture(t)
 	r.floor = r.min(3) // after B''s time (pair 1, min 2): the new chain would start at or before it
+	buf0 := captureLogs(t)
 	nb, rep := r.mustRefresh(r.min(4), 400, true)
 	if rep.DeltaStagedAdopted != stage || rep.DeltaCompacted == "" || !strings.Contains(rep.DeltaCompacted, "too close to the oldest events") {
 		t.Fatalf("report = %+v, want the stage adopted and the table then written in full", rep)
 	}
 	r.checkModel(nb, 400, r.min(4), "after the rewrite from B'")
+	if !logHas(buf0, "INFO", "rewritten base adopted", stage, "rewritten=true") {
+		t.Fatalf("no adoption line for the table written in full from B':\n%s", buf0)
+	}
 	r.floor = time.Time{}
 	buf := captureLogs(t)
 	r.add(450, del(11))
@@ -552,9 +596,11 @@ func TestAdoptStagedBase_hardReasonAfterAdoption_3681(t *testing.T) {
 	}
 }
 
-// The adopting refresh fails after B' is carried into its snapshot: the stage
-// stays, and the next refresh takes it.
-func TestAdoptStagedBase_failedAdoptionKeepsTheStage_3681(t *testing.T) {
+// The adopting refresh fails after B' is carried into its snapshot, and
+// returns: the error names the stage and both starts of the window, the
+// stage is removed with a Warn naming the error, and the next refresh folds
+// the table as it would without the stage (pair 3 of the same chain).
+func TestAdoptStagedBase_failedAdoptionRemovesTheStage_3681(t *testing.T) {
 	r, stage := adoptFixture(t)
 	r.beforePublish = func(snapDir string) {
 		// A directory where pair 0's upserts file goes: the pair cannot be
@@ -564,20 +610,97 @@ func TestAdoptStagedBase_failedAdoptionKeepsTheStage_3681(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := r.refresh(r.min(4), 400, true); err == nil {
+	buf := captureLogs(t)
+	_, _, err := r.refresh(r.min(4), 400, true)
+	if err == nil {
 		t.Fatal("fixture: the adopting refresh did not fail")
 	}
 	if r.lastResume.staged != stage {
 		t.Fatalf("fixture: the failed refresh had not adopted the stage")
 	}
-	mustExist(t, stagedFile(stage), true)
+	for _, want := range []string{stage, "read the changes from " + r.min(2).Format(time.RFC3339),
+		"reads them from " + r.min(3).Format(time.RFC3339), "the stage is removed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not say %q: %v", want, err)
+		}
+	}
+	mustExist(t, stage, false)
+	if !logHas(buf, "WARN", "the refresh that adopted it failed", stage) {
+		t.Fatalf("no Warn naming the failure:\n%s", buf)
+	}
 	r.beforePublish = nil
 	r.add(450, ins(13, "thirteen"))
 	nb, rep := r.mustRefresh(r.min(5), 500, true)
-	if rep.DeltaStagedAdopted != stage {
-		t.Fatalf("report = %+v, want the stage adopted by the refresh after the failure", rep)
+	if rep.DeltaStagedAdopted != "" || rep.DeltaSeq != 3 {
+		t.Fatalf("report = %+v, want pair 3 of the same chain, as without the stage", rep)
 	}
-	r.checkModel(nb, 500, r.min(5), "after the retried adoption")
+	r.checkModel(nb, 500, r.min(5), "the refresh after the failure")
+}
+
+// The process ends after B' is carried into the adopting refresh's snapshot
+// and before it is published, so no error path runs: the snapshot is left
+// incomplete, the stage stays, and the next refresh takes it.
+func TestAdoptStagedBase_crashBetweenCarryAndPublish_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	ctx := context.Background()
+	at := r.min(4)
+	path, snapTime, _, err := FindBaseline(ctx, r.root, "mydb", "orders", at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bmeta, err := baseline.ReadParquetMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapDir := filepath.Join(r.root, SnapshotDirName(at))
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := baseline.WriteIncompleteMarker(snapDir); err != nil {
+		t.Fatal(err)
+	}
+	cfg := FullTableConfig{At: at, OutputFormat: OutputFormatParquet, TableDeltas: true, snapshotDir: snapDir, StagedRoot: r.stages}
+	res, err := resumeTable(ctx, cfg, "mydb", "orders", false, path, snapTime, bmeta)
+	if err != nil || res.staged != stage {
+		t.Fatalf("fixture: resume adopted %q: %v", res.staged, err)
+	}
+	if _, err := carryForward(ctx, res.basePath, snapDir, "mydb", "orders"); err != nil {
+		t.Fatal(err)
+	}
+	// The process ends here.
+	mustExist(t, stagedFile(stage), true)
+	r.add(450, ins(13, "thirteen"))
+	nb, rep := r.mustRefresh(r.min(5), 500, true)
+	if rep.DeltaStagedAdopted != stage || rep.DeltaSeq != 0 {
+		t.Fatalf("report = %+v, want the stage adopted by the refresh after the crash", rep)
+	}
+	r.checkModel(nb, 500, r.min(5), "after the adoption retried")
+}
+
+// A run that was stopped is no finding on the stage: kept, and said so.
+func TestFailedAdoption_stoppedKeepsTheStage_3681(t *testing.T) {
+	dir := t.TempDir()
+	res := tableResume{staged: dir}
+	for _, stop := range []error{context.Canceled, context.DeadlineExceeded} {
+		err := failedAdoption(fmt.Errorf("fold: %w", stop), res, "mydb", "orders")
+		if !errors.Is(err, stop) || !strings.Contains(err.Error(), "which is kept") {
+			t.Fatalf("%v: %v", stop, err)
+		}
+		mustExist(t, dir, true)
+	}
+	if err := failedAdoption(nil, res, "mydb", "orders"); err != nil {
+		t.Fatalf("no error: %v", err)
+	}
+	plain := errors.New("x")
+	if err := failedAdoption(plain, tableResume{}, "mydb", "orders"); err != plain {
+		t.Fatalf("no stage: the error changed to %v", err)
+	}
+	mustExist(t, dir, true)
+	gap := &query.GapError{}
+	if err := failedAdoption(fmt.Errorf("fetch: %w", gap), res, "mydb", "orders"); !errors.As(err, &gap) {
+		t.Fatalf("the wrapped error lost its type: %v", err)
+	}
+	mustExist(t, dir, false)
 }
 
 // Two stages of the chain: the later pair is taken, the earlier one removed
@@ -714,11 +837,11 @@ func TestAdoptStagedBase_pairAfterTheRefresh_3681(t *testing.T) {
 		t.Fatal("fixture: the stage's name does not parse")
 	}
 	st := stageEntry{dir: stage, start: start, seq: seq}
-	if a, why := checkStage(FullTableConfig{At: r.min(4)}, "mydb", "orders", st, bmeta, fi, prev); a == nil {
+	if a, why, _ := checkStage(context.Background(), FullTableConfig{At: r.min(4)}, "mydb", "orders", st, bmeta, fi, prev); a == nil {
 		t.Fatalf("control: the stage is refused at min 4: %s", why)
 	}
-	a, why := checkStage(FullTableConfig{At: r.min(1)}, "mydb", "orders", st, bmeta, fi, prev)
-	if a != nil || !strings.Contains(why, "-1m0s from this refresh's") {
+	a, why, keep := checkStage(context.Background(), FullTableConfig{At: r.min(1)}, "mydb", "orders", st, bmeta, fi, prev)
+	if a != nil || keep || !strings.Contains(why, "-1m0s from this refresh's") {
 		t.Fatalf("a stage of a pair after the refresh: adopted=%v why=%q", a != nil, why)
 	}
 }
@@ -758,4 +881,292 @@ func TestAdoptStagedBase_chainStillAtTheFullRead_3681(t *testing.T) {
 		t.Fatalf("no Warn naming the full read:\n%s", buf)
 	}
 	mustExist(t, stage, false)
+}
+
+// failRead makes the seam read of path fail with an I/O error, for the test.
+func failRead[T any](t *testing.T, seam *func(string) (T, error), path string) (restore func()) {
+	t.Helper()
+	prev := *seam
+	*seam = func(p string) (T, error) {
+		if p == path {
+			var zero T
+			return zero, &os.PathError{Op: "read", Path: p, Err: syscall.EIO}
+		}
+		return prev(p)
+	}
+	restore = func() { *seam = prev }
+	t.Cleanup(restore)
+	return restore
+}
+
+// A read that fails for another reason than the file not being there is no
+// finding on the stage: it is kept with a Warn naming the error, the table is
+// folded as without it (pair 3), and the next refresh, the read working
+// again, takes it.
+func TestAdoptStagedBase_unreadableKeepsTheStage_3681(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fail func(*testing.T, *adoptRig, string) func()
+	}{
+		{"_SUCCESS", func(t *testing.T, _ *adoptRig, dir string) func() {
+			return failRead(t, &stageStat, filepath.Join(dir, baseline.SuccessMarker))
+		}},
+		{"sidecar", func(t *testing.T, _ *adoptRig, dir string) func() {
+			return failRead(t, &stageReadFile, filepath.Join(dir, StagedMarkerFile))
+		}},
+		{"size of B'", func(t *testing.T, _ *adoptRig, dir string) func() {
+			return failRead(t, &stageStat, stagedFile(dir))
+		}},
+		{"bytes of B'", func(t *testing.T, _ *adoptRig, dir string) func() {
+			return failRead(t, &stageOpen, stagedFile(dir))
+		}},
+		{"footer of B'", func(t *testing.T, _ *adoptRig, dir string) func() {
+			return failRead(t, &stageFooter, stagedFile(dir))
+		}},
+		{"the chain's pair", func(t *testing.T, r *adoptRig, _ string) func() {
+			base := filepath.Join(r.root, SnapshotDirName(r.min(3)), "mydb", "orders.parquet")
+			_, ups := baseline.TableDeltaPaths(base, 1)
+			return failRead(t, &stageFooter, ups)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, stage := adoptFixture(t)
+			restore := c.fail(t, r, stage)
+			buf := captureLogs(t)
+			nb, rep := r.mustRefresh(r.min(4), 400, true)
+			if rep.DeltaStagedAdopted != "" || rep.DeltaSeq != 3 {
+				t.Fatalf("report = %+v, want pair 3 of the same chain", rep)
+			}
+			r.checkModel(nb, 400, r.min(4), "with the stage unreadable")
+			mustExist(t, stagedFile(stage), true)
+			if !logHas(buf, "WARN", "staged rewrite kept, not adopted", "input/output error") {
+				t.Fatalf("no Warn naming the read error:\n%s", buf)
+			}
+			if logHas(buf, "WARN", "staged rewrite removed") {
+				t.Fatalf("an unreadable stage was removed:\n%s", buf)
+			}
+			restore()
+			r.add(450, ins(13, "thirteen"))
+			nb, rep = r.mustRefresh(r.min(5), 500, true)
+			if rep.DeltaStagedAdopted != stage {
+				t.Fatalf("the read working again, the stage was not adopted: %+v", rep)
+			}
+			r.checkModel(nb, 500, r.min(5), "adopted once readable")
+		})
+	}
+}
+
+// A run stopped while it reads the bytes of B' keeps the stage.
+func TestCheckStage_stoppedKeepsTheStage_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	base := filepath.Join(r.root, SnapshotDirName(r.min(3)), "mydb", "orders.parquet")
+	bmeta, err := baseline.ReadParquetMetadata(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := readTableDelta(context.Background(), base, bmeta)
+	if err != nil || prev == nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, seq, _ := parseStageDirName(filepath.Base(stage))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a, why, keep := checkStage(ctx, FullTableConfig{At: r.min(4)}, "mydb", "orders", stageEntry{dir: stage, start: start, seq: seq}, bmeta, fi, prev)
+	if a != nil || !keep || !strings.Contains(why, "context canceled") {
+		t.Fatalf("adopted %v keep %v why %q", a != nil, keep, why)
+	}
+}
+
+// stageCRC32C, read a few bytes at a time, is baselineintegrity.CRC32CFile.
+func TestStageCRC32C_isTheIntegrityCRC_3681(t *testing.T) {
+	_, stage := adoptFixture(t)
+	path := stagedFile(stage)
+	want, err := baselineintegrity.CRC32CFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := stageCRCChunk
+	t.Cleanup(func() { stageCRCChunk = prev })
+	for _, n := range []int{1, 7, 4096, prev} {
+		stageCRCChunk = n
+		got, err := stageCRC32C(context.Background(), path)
+		if err != nil || got != want {
+			t.Fatalf("chunk %d: %s %v, want %s", n, got, err, want)
+		}
+	}
+	if s := readStaged(t, stage); s.CRC32C != want {
+		t.Fatalf("the sidecar records %s, the integrity CRC is %s", s.CRC32C, want)
+	}
+}
+
+// A stage that cannot be removed is said at Warn, with what it was being
+// removed for; "removed" is said only of one that was.
+func TestAdoptStagedBase_removalFails_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	edit := readStaged(t, stage)
+	edit.CRC32C = "00000000"
+	writeSidecar(t, stage, edit)
+	prev := stageRemoveAll
+	stageRemoveAll = func(string) error { return &os.PathError{Op: "unlinkat", Path: stage, Err: syscall.EBUSY} }
+	t.Cleanup(func() { stageRemoveAll = prev })
+	buf := captureLogs(t)
+	nb, rep := r.mustRefresh(r.min(4), 400, true)
+	if rep.DeltaStagedAdopted != "" || rep.DeltaSeq != 3 {
+		t.Fatalf("report = %+v", rep)
+	}
+	r.checkModel(nb, 400, r.min(4), "with the stage not removable")
+	if !logHas(buf, "WARN", "could not remove a staged rewrite", "schema=mydb", "table=orders", "CRC-32C is", "device or resource busy") {
+		t.Fatalf("no Warn for the failed removal:\n%s", buf)
+	}
+	if logHas(buf, "WARN", "staged rewrite removed") {
+		t.Fatalf("a stage that was not removed was said removed:\n%s", buf)
+	}
+	mustExist(t, stage, true)
+}
+
+// A stage of another chain whose sidecar does not read: the reason says so,
+// not only "another chain", and it is removed at Warn.
+func TestAdoptStagedBase_otherChainUnreadableSidecar_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	other := filepath.Join(filepath.Dir(stage), stageDirName(r.t0.Add(-time.Hour), 1))
+	if err := os.Rename(stage, other); err != nil {
+		t.Fatal(err)
+	}
+	failRead(t, &stageReadFile, filepath.Join(other, StagedMarkerFile))
+	buf := captureLogs(t)
+	r.mustRefresh(r.min(4), 400, true)
+	if !logHas(buf, "WARN", "staged rewrite removed, not adopted", "its sidecar cannot be read to tell whether it was adopted", "input/output error") {
+		t.Fatalf("the reason does not name the sidecar's error:\n%s", buf)
+	}
+	mustExist(t, other, false)
+}
+
+// B' copied, not linked (StagedRoot on another filesystem): adopted all the
+// same, said at Warn, and without a key index beside the new base, which a
+// copy cannot carry. The times are not whole seconds, which the footers
+// round: the refresh after still knows the stage was adopted (Info, no Warn).
+func TestAdoptStagedBase_copiedAcrossFilesystems_3681(t *testing.T) {
+	r := newAdoptRig(t)
+	frac := func(n int, ms int) time.Time { return r.min(n).Add(time.Duration(ms) * time.Millisecond) }
+	r.add(50, ins(9, "nine"))
+	r.mustRefresh(frac(1, 300), 100, false)
+	r.add(150, del(2))
+	r.mustRefresh(frac(2, 400), 200, false)
+	stage := r.stage(frac(2, 400))
+	r.add(250, upd(9, "nine-v2"))
+	prevLink := linkFile
+	linkFile = func(string, string) error { return syscall.EXDEV }
+	t.Cleanup(func() { linkFile = prevLink })
+	buf := captureLogs(t)
+	nb, rep := r.mustRefresh(frac(4, 700), 300, true)
+	linkFile = prevLink
+	if rep.DeltaStagedAdopted != stage {
+		t.Fatalf("report = %+v, want the stage adopted", rep)
+	}
+	r.checkModel(nb, 300, frac(4, 700), "after the copied adoption")
+	a, _ := os.Stat(stagedFile(stage))
+	b, _ := os.Stat(nb)
+	if os.SameFile(a, b) {
+		t.Fatal("fixture: the base was linked")
+	}
+	if bound, err := keyidx.Bound(nb); err == nil && bound {
+		t.Fatal("a key index is bound beside a copied base")
+	}
+	if !logHas(buf, "WARN", "staged rewrite copied across filesystems", stage) {
+		t.Fatalf("no Warn for the copy:\n%s", buf)
+	}
+	buf2 := captureLogs(t)
+	r.add(350, ins(12, "twelve"))
+	nb, _ = r.mustRefresh(frac(5, 100), 400, true)
+	r.checkModel(nb, 400, frac(5, 100), "the refresh after")
+	mustExist(t, stage, false)
+	if !logHas(buf2, "INFO", "staged rewrite removed", "it was adopted") || logHas(buf2, "WARN") {
+		t.Fatalf("the copied stage was not removed at Info:\n%s", buf2)
+	}
+}
+
+// A quiet table: the stage is at the chain's newest pair and nothing changed
+// since. Adopted, pair 0 empty over it, the table the model; the refresh with
+// changes after it folds them and removes the stage at Info.
+func TestAdoptStagedBase_quietTable_3681(t *testing.T) {
+	r, stage1 := adoptFixture(t)
+	stage2 := r.stage(r.min(3))
+	nb, rep := r.mustRefresh(r.min(4), 300, true)
+	if rep.DeltaStagedAdopted != stage2 || rep.DeltaSeq != 0 {
+		t.Fatalf("report = %+v, want the stage at the newest pair adopted", rep)
+	}
+	if rep.ArithmeticChecked && len(rep.ArithmeticProblems) != 0 {
+		t.Fatalf("arithmetic: %v", rep.ArithmeticProblems)
+	}
+	r.checkModel(nb, 300, r.min(4), "the quiet adoption")
+	mustExist(t, stage1, false)
+	buf := captureLogs(t)
+	nb, rep = r.mustRefresh(r.min(5), 400, true)
+	if rep.DeltaStagedAdopted != "" || !rep.ArithmeticChecked || len(rep.ArithmeticProblems) != 0 {
+		t.Fatalf("the refresh after: %+v", rep)
+	}
+	r.checkModel(nb, 400, r.min(5), "the refresh after the quiet adoption")
+	mustExist(t, stage2, false)
+	if !logHas(buf, "INFO", "staged rewrite removed", "it was adopted") || logHas(buf, "WARN") {
+		t.Fatalf("the stage was not removed at Info:\n%s", buf)
+	}
+}
+
+// The lag is pair N's age, not the chain's: a chain that started longer ago
+// than rewriteMaxLag is adopted when its pair N is younger than that.
+func TestAdoptStagedBase_lagIsThePairs_3681(t *testing.T) {
+	r, stage := adoptFixture(t)
+	prev := rewriteMaxLag
+	rewriteMaxLag = 3 * time.Minute // the chain started 4 minutes before the refresh, pair 1 2 minutes
+	t.Cleanup(func() { rewriteMaxLag = prev })
+	nb, rep := r.mustRefresh(r.min(4), 400, true)
+	if rep.DeltaStagedAdopted != stage {
+		t.Fatalf("report = %+v, want the stage adopted", rep)
+	}
+	r.checkModel(nb, 400, r.min(4), "adopted under a short lag")
+}
+
+// A run with StagedRoot set where no table can take a stage says why once.
+func TestStagedRootIgnored_3681(t *testing.T) {
+	ok := FullTableConfig{StagedRoot: "/s", TableDeltas: true, OutputFormat: OutputFormatParquet, BaselineSrc: "/b"}
+	if why := stagedRootIgnored(ok); why != "" {
+		t.Fatalf("a run that looks for stages: %q", why)
+	}
+	none := ok
+	none.StagedRoot = ""
+	none.AllowGaps = true
+	if why := stagedRootIgnored(none); why != "" {
+		t.Fatalf("no StagedRoot: %q", why)
+	}
+	for _, c := range []struct {
+		name string
+		edit func(*FullTableConfig)
+		want string
+	}{
+		{"deltas off", func(c *FullTableConfig) { c.TableDeltas = false }, "table deltas are off"},
+		{"mydumper", func(c *FullTableConfig) { c.OutputFormat = OutputFormatMydumper }, "writes mydumper"},
+		{"s3", func(c *FullTableConfig) { c.BaselineSrc = "s3://b/p" }, "read from S3"},
+		{"gaps", func(c *FullTableConfig) { c.AllowGaps = true }, "accepts gaps"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := ok
+			c.edit(&cfg)
+			if why := stagedRootIgnored(cfg); !strings.Contains(why, c.want) {
+				t.Fatalf("why = %q, want %q", why, c.want)
+			}
+			// Through the run: said before the index is reached.
+			cfg.IndexDSN, cfg.Tables, cfg.OutputDir = "nobody:x@tcp(127.0.0.1:1)/none", []string{"mydb.orders"}, t.TempDir()
+			buf := captureLogs(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = ReconstructTables(ctx, cfg)
+			if !logHas(buf, "WARN", "staged rewrites are not looked for in this run", c.want) {
+				t.Fatalf("no Warn from the run:\n%s", buf)
+			}
+		})
+	}
 }
