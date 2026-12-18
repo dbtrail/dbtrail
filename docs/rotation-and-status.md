@@ -733,7 +733,7 @@ Total events (est.): 987654
 
 **Restore Coverage** follows the Archives section: the earliest/latest indexed event, live + archived event totals, the **index size** on disk (`binlog_events`), and the schema-change count.
 
-**Summary** (printed last, when `index_state` has rows) — groups files by server identity and aggregates counts:
+**Summary** (when `index_state` has rows) — groups files by server identity and aggregates counts:
 
 ```
 === Summary ===
