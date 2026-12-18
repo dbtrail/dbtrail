@@ -164,7 +164,7 @@ func TestViewComments_readBackInDuckDB(t *testing.T) {
 				writePGPair(t, base, map[string]string{"2": ""})
 				tables = append(tables, pgPairTable(base, "orders"))
 			}
-			for _, database := range []string{"", "Prod DB"} {
+			for _, database := range []string{"", "prod_db"} {
 				in := Input{
 					GeneratedAt: time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC), Version: "test",
 					ArchiveSources: []string{src}, BaselineSource: baseRoot,
@@ -214,9 +214,14 @@ func TestViewComments_readBackInDuckDB(t *testing.T) {
 					t.Fatalf("[%s] the comment's WHERE (%s) did not run: %v", database, where, err)
 				}
 				// What the column comments claim: a DELETE is 'DELETE' and 3,
-				// and event_timestamp is a timestamp with time zone.
+				// event_timestamp is a timestamp with time zone, and
+				// commit_time one without.
 				if amount != 19.99 || typ != "DELETE" || code != 3 || pk != v[10] || tsType != "TIMESTAMP WITH TIME ZONE" {
 					t.Errorf("[%s] read %v, %q, %q, %d, %s", database, amount, pk, typ, code, tsType)
+				}
+				var ctType string
+				if err := db.QueryRow(`SELECT typeof(commit_time) FROM ` + evRef + ` LIMIT 1`).Scan(&ctType); err != nil || ctType != "TIMESTAMP" {
+					t.Errorf("[%s] commit_time is %s (%v), want TIMESTAMP", database, ctType, err)
 				}
 			}
 		})

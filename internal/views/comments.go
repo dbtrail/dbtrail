@@ -40,7 +40,8 @@ var eventColumnComments = map[string]string{
 	"event_type_code": "Numeric form of event_type: 1 INSERT, 2 UPDATE, 3 DELETE.",
 	"pk_values": "Primary key of the changed row, as text. A key of several columns joins " +
 		"the values in key column order with '|', and a '|' or '\\' inside a value is " +
-		"preceded by '\\'. Compare it as text, for example pk_values = '42' or pk_values = '7|2'.",
+		"preceded by '\\'. Compare it as text, for example pk_values = '42' or pk_values = '7|2'. " +
+		"Empty when no primary key was known for the table.",
 	"changed_columns": "For an UPDATE, a JSON array of the names of the columns whose value changed. " +
 		"NULL for an INSERT or a DELETE, and when it could not be worked out.",
 	"row_before": "The row before the change, as a JSON object of column name to value: " +
@@ -51,8 +52,8 @@ var eventColumnComments = map[string]string{
 	"row_after": "The row after the change, as a JSON object of column name to value: " +
 		"the new row for an INSERT, the new values for an UPDATE, NULL for a DELETE. " +
 		"Read it like row_before: row_after->>'column_name' returns text.",
-	"commit_time": "When the change's transaction committed, to the microsecond, if the source " +
-		"records it; NULL otherwise. Use event_timestamp to filter by time.",
+	"commit_time": "When the change's transaction committed, to the microsecond, as a UTC timestamp " +
+		"without time zone, if the source records it; NULL otherwise. Use event_timestamp to filter by time.",
 }
 
 // eventCommentColumns lists, in the view's column order, the output columns a
