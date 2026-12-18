@@ -107,8 +107,8 @@ type tableResume struct {
 // rewrite in place of the two when one passes every check (#3681), and
 // decides where the fetch resumes. Only a run with table deltas, writing
 // Parquet, over a local base reads a chain; only such a run, with StagedRoot
-// set, on a table not read again alone (overridden) and not a PostgreSQL one,
-// looks for a stage.
+// set and AllowGaps off, on a table not read again alone (overridden) and not
+// a PostgreSQL one, looks for a stage.
 func resumeTable(ctx context.Context, cfg FullTableConfig, schema, table string, overridden bool,
 	basePath string, snapshotTime time.Time, bmeta baseline.DumpMetadata) (tableResume, error) {
 	r := tableResume{basePath: basePath, snapshotTime: snapshotTime, bmeta: bmeta, fetchSince: snapshotTime, anchorMeta: bmeta}
@@ -120,7 +120,10 @@ func resumeTable(ctx context.Context, cfg FullTableConfig, schema, table string,
 		return r, err
 	}
 	r.prev = prev
-	if cfg.StagedRoot != "" && !overridden && bmeta.LSN == 0 && bmeta.PGRelation == "" {
+	// Not under AllowGaps: the window from pair N is read again from the
+	// index, and a gap accepted there would drop events the chain holds,
+	// which the refresh without the stage keeps.
+	if cfg.StagedRoot != "" && !overridden && !cfg.AllowGaps && bmeta.LSN == 0 && bmeta.PGRelation == "" {
 		if a := adoptStagedBase(cfg, schema, table, basePath, bmeta, prev); a != nil {
 			// The five together: a base taken without its own anchor, or with
 			// the old chain still beside it, folds a window twice or not at all.

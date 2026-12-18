@@ -41,6 +41,7 @@ type adoptRig struct {
 	events         []adoptEvent
 	compactDir     string
 	overridden     bool
+	allowGaps      bool
 	floor          time.Time
 	beforePublish  func(snapDir string)
 	lastResume     tableResume
@@ -109,7 +110,7 @@ func (r *adoptRig) refresh(at time.Time, cut uint64, staged bool) (string, *Tabl
 		t.Fatal(err)
 	}
 	cfg := FullTableConfig{At: at, OutputFormat: OutputFormatParquet, TableDeltas: true, snapshotDir: snapDir,
-		cut: &query.BinlogPos{File: adoptBinlog, Pos: cut}, CompactDir: r.compactDir, ChainStartFloor: r.floor}
+		cut: &query.BinlogPos{File: adoptBinlog, Pos: cut}, CompactDir: r.compactDir, ChainStartFloor: r.floor, AllowGaps: r.allowGaps}
 	if staged {
 		cfg.StagedRoot = r.stages
 	}
@@ -408,7 +409,8 @@ func TestAdoptStagedBase_refusals_3681(t *testing.T) {
 }
 
 // Where a stage is not looked for at all, it is left alone and nothing is
-// said: no staging root, a table read again alone, a PostgreSQL footer.
+// said: no staging root, a run that accepts gaps, a table read again alone, a
+// PostgreSQL footer.
 func TestAdoptStagedBase_notLookedFor_3681(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -416,6 +418,11 @@ func TestAdoptStagedBase_notLookedFor_3681(t *testing.T) {
 	}{
 		{"no staging root", func(t *testing.T, r *adoptRig) tableResume {
 			r.mustRefresh(r.min(4), 400, false)
+			return r.lastResume
+		}},
+		{"gaps allowed", func(t *testing.T, r *adoptRig) tableResume {
+			r.allowGaps = true
+			r.mustRefresh(r.min(4), 400, true)
 			return r.lastResume
 		}},
 		{"overridden", func(t *testing.T, r *adoptRig) tableResume {
