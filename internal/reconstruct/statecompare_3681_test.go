@@ -211,7 +211,7 @@ func TestCompareTableStatesRefuses_3681(t *testing.T) {
 }
 
 // The comparator over the states it exists for: the base with a real delta
-// chain beside it, read through chainStateSQL, against the file a rewrite
+// chain beside it, read through baseWithChainSQL, against the file a rewrite
 // writes from it (materializeBaseWithDelta), and against three broken
 // versions of that file.
 func TestCompareTableStatesOverARealChain_3681(t *testing.T) {
@@ -245,7 +245,7 @@ func TestCompareTableStatesOverARealChain_3681(t *testing.T) {
 
 	db := stateDB(t)
 	lit := func(p string) string { return "'" + strings.ReplaceAll(p, "'", "''") + "'" }
-	left := chainStateSQL(second, d)
+	left := baseWithChainSQL(second, d)
 	keys := []string{"id"}
 	v, err := CompareTableStates(context.Background(), db, left, "SELECT * FROM read_parquet("+lit(rewritten)+")", keys)
 	if err != nil {

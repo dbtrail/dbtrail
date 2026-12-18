@@ -1390,7 +1390,7 @@ func materializeBaseWithDelta(ctx context.Context, basePath string, d *tableDelt
 	defer ddb.Close()
 	applyDuckDBTuning(ctx, ddb, tuning)
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	state := chainStateSQL(basePath, d)
+	state := baseWithChainSQL(basePath, d)
 	q := fmt.Sprintf("COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION '%s')", state, lit(tmpPath), ParquetWriterCompression)
 	if _, err := ddb.ExecContext(ctx, q); err != nil {
 		cleanup()
@@ -1399,11 +1399,11 @@ func materializeBaseWithDelta(ctx context.Context, basePath string, d *tableDelt
 	return tmpPath, cleanup, nil
 }
 
-// chainStateSQL is the state of the table file at basePath with its delta d
+// baseWithChainSQL is the state of the table file at basePath with its delta d
 // applied, as one SQL relation over the chain's exact files: what
 // materializeBaseWithDelta writes, and what a rewrite of the table is
 // compared against (#3681).
-func chainStateSQL(basePath string, d *tableDelta) string {
+func baseWithChainSQL(basePath string, d *tableDelta) string {
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	// file is a path DuckDB reads: a pattern that names that one file.
 	file := func(s string) string { return lit(duckdbutil.FileGlob(s)) }

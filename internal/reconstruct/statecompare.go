@@ -15,12 +15,12 @@ import (
 // the table's base by a later refresh. A wrong fold publishes a snapshot
 // with a valid _SUCCESS and a fresh digest, and nothing downstream reads the
 // table against its chain again, so the job compares the two states itself
-// before it offers the result: the base with its chain (chainStateSQL) and
+// before it offers the result: the base with its chain (baseWithChainSQL) and
 // the file it wrote. This file is that comparison, and nothing calls it yet.
 //
 // What it can and cannot see. It catches a writer that drops, repeats,
 // truncates or changes rows, adds or drops a column, or changes a column's
-// type. It does not judge how a chain is read: chainStateSQL is the same
+// type. It does not judge how a chain is read: baseWithChainSQL is the same
 // statement the rewrite writes its file from, so a wrong reading of the chain
 // is on both sides. And it compares values as the two relations type them:
 // a writer that spells a value differently (a DECIMAL kept as text, "1.10"
