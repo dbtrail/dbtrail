@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests release-tag.sh against a repository made here, so it needs no
-# network: it holds the tag v1.2.3, the tag v1.2.5-rc.1, and a BRANCH named
-# v1.2.4, which must not pass for a tag. Needs git.
+# network: it holds the lightweight tag v1.2.3, the annotated tags v1.2.6
+# (the kind a release makes) and v1.2.5-rc.1, and a BRANCH named v1.2.4,
+# which must not pass for a tag. Needs git.
 set -euo pipefail
 cd "$(dirname "$0")"
 bad=0
@@ -15,6 +16,7 @@ export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 git -C "$repo" init -q
 git -C "$repo" commit -q --allow-empty -m one
 git -C "$repo" tag v1.2.3
+git -C "$repo" tag -a -m r v1.2.6
 git -C "$repo" tag -a -m pre v1.2.5-rc.1
 git -C "$repo" branch v1.2.4
 
@@ -38,6 +40,7 @@ refused() {
 }
 
 accepted v1.2.3 1.2.3
+accepted v1.2.6 1.2.6
 refused "is not a release tag" 1.2.3
 refused "is not a release tag" v1.2
 refused "is not a release tag" "v1.2.3 "

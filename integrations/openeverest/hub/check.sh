@@ -3,8 +3,11 @@
 # agree everywhere they are written, and that the entry's directory is what
 # the hub accepts:
 #   - the image: the workflow's IMAGE, package.sh, values.yaml;
+#   - the chart's name: Chart.yaml's, the entry's directory, the formula's
+#     metadata.name and its spec.install.helm.releaseName;
 #   - the chart: the workflow's CHART_REPO plus Chart.yaml's name, the
-#     formula's chart ref, every oci:// line of the entry's README;
+#     formula's chart ref, every oci:// reference of the entry's README, of
+#     the plugin's README and of hub/SUBMITTING.md;
 #   - the version: the formula's, and every --version of the entry's README;
 #   - the entry's directory holds only formula.yaml, README.md and images,
 #     and the formula's icon is one of them.
@@ -14,9 +17,18 @@ set -euo pipefail
 root="${1:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 wf="$root/.github/workflows/openeverest-plugin-publish.yml"
 oe="$root/integrations/openeverest"
-entry="$oe/hub/extensions/plugins/plugin-dbtrail"
+plugins="$oe/hub/extensions/plugins"
 bad=0
 fail() { echo "check: $*" >&2; bad=1; }
+
+# The entry: the one directory under hub/extensions/plugins/.
+entries=()
+for d in "$plugins"/*/; do [ -d "$d" ] && entries+=("${d%/}"); done
+if [ "${#entries[@]}" != 1 ]; then
+  echo "check: expected one entry directory in $plugins, found ${#entries[@]}" >&2
+  exit 1
+fi
+entry=${entries[0]}
 
 # The image.
 image=$(yq '.env.IMAGE' "$wf")
@@ -26,15 +38,30 @@ values_image=$(yq '.image.repository' "$oe/chart/plugin-dbtrail/values.yaml")
 [ "$pkg_image" = "$image" ] || fail "package.sh checks image \"$pkg_image\", the workflow pushes \"$image\""
 [ "$values_image" = "$image" ] || fail "values.yaml installs \"$values_image\", the workflow pushes \"$image\""
 
+# The chart's name.
+name=$(yq '.name' "$oe/chart/plugin-dbtrail/Chart.yaml")
+[ "$(basename "$entry")" = "$name" ] || fail "the entry's directory is \"$(basename "$entry")\", the chart is \"$name\""
+meta_name=$(yq '.metadata.name' "$entry/formula.yaml")
+[ "$meta_name" = "$name" ] || fail "formula.yaml's metadata.name is \"$meta_name\", the chart is \"$name\""
+release=$(yq '.spec.install.helm.releaseName' "$entry/formula.yaml")
+[ "$release" = "$name" ] || fail "formula.yaml's releaseName is \"$release\", the chart is \"$name\""
+
 # The chart.
-chart="$(yq '.env.CHART_REPO' "$wf")/$(yq '.name' "$oe/chart/plugin-dbtrail/Chart.yaml")"
+chart="$(yq '.env.CHART_REPO' "$wf")/$name"
 formula_ref=$(yq '.spec.artifacts.chart.channels.stable.ref' "$entry/formula.yaml")
 [ "$formula_ref" = "$chart" ] || fail "formula.yaml points at \"$formula_ref\", the workflow pushes \"$chart\""
-refs=$(grep -oE 'oci://[^ `]+' "$entry/README.md" | sort -u)
-[ -n "$refs" ] || fail "the entry's README names no oci:// chart"
-while IFS= read -r r; do
-  [ -z "$r" ] || [ "$r" = "$chart" ] || fail "the entry's README names \"$r\", the workflow pushes \"$chart\""
-done <<<"$refs"
+for doc in "$entry/README.md" "$oe/README.md" "$oe/hub/SUBMITTING.md"; do
+  rel=${doc#"$root"/}
+  # grep exits 1 when nothing matches; the check below reports that.
+  refs=$(grep -oE 'oci://[^ `"]+' "$doc" | sort -u || true)
+  if [ -z "$refs" ]; then
+    fail "$rel names no oci:// chart"
+    continue
+  fi
+  while IFS= read -r r; do
+    [ "$r" = "$chart" ] || fail "$rel names \"$r\", the workflow pushes \"$chart\""
+  done <<<"$refs"
+done
 
 # The version.
 version=$(yq '.spec.artifacts.chart.channels.stable.version' "$entry/formula.yaml")

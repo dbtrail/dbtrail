@@ -43,12 +43,17 @@ port=$(docker port "$name" 8080/tcp | head -1 | sed 's/.*://')
 base="http://127.0.0.1:$port"
 
 ok=
+last=
 for _ in $(seq 1 30); do
   running || die "the container stopped before answering /healthz"
-  if [ "$(curl -fsS --max-time 2 "$base/healthz" 2>/dev/null)" = ok ]; then ok=1; break; fi
+  # Keep curl's own words: the last one says why /healthz never answered.
+  if body=$(curl -fsS --max-time 2 "$base/healthz" 2>/tmp/"$name".err) && [ "$body" = ok ]; then ok=1; break; fi
+  # A missing file must not end the script before the message below says why.
+  last="$(cat /tmp/"$name".err 2>/dev/null || echo "curl left no error text")${body:+ (answered: $body)}"
   sleep 1
 done
-[ -n "$ok" ] || die "/healthz did not answer ok within 30 seconds"
+rm -f /tmp/"$name".err
+[ -n "$ok" ] || die "/healthz did not answer ok within 30 seconds; last try: ${last:-no error text}"
 
 code=$(curl -sS --max-time 5 -o /tmp/"$name".js -w '%{http_code}' "$base/main.js")
 [ "$code" = 200 ] || die "/main.js answered $code: the tab's bundle is not in the image"

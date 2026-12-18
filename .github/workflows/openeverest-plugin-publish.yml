@@ -103,6 +103,8 @@ jobs:
         run: bash integrations/openeverest/release-tag_test.sh
       - name: Test chart/package.sh
         run: bash integrations/openeverest/chart/package_test.sh
+      - name: Test hub/check.sh
+        run: bash integrations/openeverest/hub/check_test.sh
       - name: Names and versions agree, and the hub entry is what the hub accepts
         run: bash integrations/openeverest/hub/check.sh
       - name: Rehearse the release's package and push against a local registry
@@ -111,8 +113,15 @@ jobs:
         run: |
           set -euo pipefail
           tgz=$(bash integrations/openeverest/chart/package.sh 0.0.0 "$RUNNER_TEMP/chart")
-          digest=$(bash integrations/openeverest/chart/push.sh "$tgz" oci://localhost:5000/charts 0.0.0)
-          echo "rehearsal: pushed and read back at $digest"
+          ref=$(bash integrations/openeverest/chart/push.sh "$tgz" oci://localhost:5000/charts 0.0.0)
+          # The string the release job signs must name what the registry
+          # holds: localhost:5000/charts/plugin-dbtrail@sha256:...
+          [[ "$ref" =~ ^localhost:5000/charts/plugin-dbtrail@sha256:[0-9a-f]{64}$ ]] || { echo "push.sh printed \"$ref\""; exit 1; }
+          repo=${ref%@*}
+          curl -fsS -I -o /dev/null \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+            "http://${repo%%/*}/v2/${repo#*/}/manifests/${ref#*@}"
+          echo "rehearsal: the registry holds $ref"
 
   # ---- Release tags and manual runs: publish ------------------------------
 
@@ -305,5 +314,6 @@ jobs:
           set -euo pipefail
           tgz=$(bash integrations/openeverest/chart/package.sh "$VERSION" "$RUNNER_TEMP/chart")
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
-          DIGEST=$(bash integrations/openeverest/chart/push.sh "$tgz" "$CHART_REPO" "$VERSION")
-          cosign sign --yes "${CHART_REPO#oci://}/plugin-dbtrail@${DIGEST}"
+          # push.sh prints the exact registry/path/name@digest it read back.
+          signed=$(bash integrations/openeverest/chart/push.sh "$tgz" "$CHART_REPO" "$VERSION")
+          cosign sign --yes "$signed"

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Pushes a chart package made by package.sh to an OCI registry, reads the
 # digest the registry gave it, and checks that the registry now serves that
-# version at that digest. Prints the digest, for signing. The release job and
-# the pull-request rehearsal (against a registry on localhost) both run it.
+# version at that digest. Prints the reference it checked,
+# registry/path/<chart name>@sha256:..., the exact string to sign. The
+# release job and the pull-request rehearsal (against a registry on
+# localhost) both run it.
 #
 # Usage: chart/push.sh <tgz> <oci://registry/path> <X.Y.Z>
 #   PLAIN_HTTP=1 talks to the registry over http (the local rehearsal only).
@@ -34,7 +36,9 @@ digest=$(sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p' <<<"$out")
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "helm push printed no digest"
 
 # Read it back from the registry: the version, and the digest it is served at.
-ref="$repo/$(helm show chart "$tgz" | sed -nE 's/^name: *//p')"
+name=$(helm show chart "$tgz" | sed -nE 's/^name: *//p')
+[ -n "$name" ] || die "$tgz has no chart name"
+ref="$repo/$name"
 if ! back=$(helm show chart "$ref" --version "$version" "${http[@]}" 2>&1); then
   echo "$back" >&2
   die "$ref version $version cannot be read back after the push"
@@ -43,4 +47,4 @@ grep -qx "version: $version" <<<"$back" || die "$ref version $version reads back
 grep -qx "Digest: $digest" <<<"$back" || die "$ref version $version is not served at $digest"
 
 echo "push: $ref:$version is at $digest" >&2
-echo "$digest"
+echo "${ref#oci://}@$digest"
