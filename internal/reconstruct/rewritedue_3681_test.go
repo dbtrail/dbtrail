@@ -228,8 +228,8 @@ func TestPlanRewrite_baseFloor_3681(t *testing.T) {
 	}
 	prev := RewriteMinBase
 	t.Cleanup(func() { RewriteMinBase = prev })
-	if prev != 512<<20 {
-		t.Errorf("the package default was changed: TestMain sets it to 0, the floor is 512 MiB")
+	if shippedRewriteMinBase != 512<<20 {
+		t.Errorf("RewriteMinBase ships as %d, want 512 MiB", shippedRewriteMinBase)
 	}
 	at := t0.Add(5 * time.Minute)
 	RewriteMinBase = fi.Size()
