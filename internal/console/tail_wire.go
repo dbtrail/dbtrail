@@ -200,12 +200,20 @@ func (s *Server) tailKeeperFor(id string, b *bundle) *tailKeeper {
 }
 
 // tailRelister lists b's copy at its newest snapshot the way a statement on
-// the port that names no events lists it (sqlViewsFor), for the follower to
+// the port that names no events lists it (sqlViewsFor, the same request), for the follower to
 // move the tails onto a newer cut with no statement (followNewestCuts).
 func (s *Server) tailRelister(b *bundle) func(context.Context) ([]views.BaselineTable, error) {
 	return func(ctx context.Context) ([]views.BaselineTable, error) {
-		in, err := s.buildViewsInput(ctx, b, viewsRequest{PinSnapshot: true, OmitEvents: true, StateOnly: true, ForStatement: true, LocalCopy: true, ApplyHidden: true})
-		return in.Baselines, err
+		in, err := s.buildViewsInput(ctx, b, sqlStateTablesRequest)
+		switch {
+		case err != nil:
+			return nil, err
+		case in.BaselineUnreadable > 0:
+			// The snapshot it could not read may be the newest: a partial
+			// listing is not one to follow.
+			return nil, fmt.Errorf("%d snapshot directories could not be read", in.BaselineUnreadable)
+		}
+		return in.Baselines, nil
 	}
 }
 

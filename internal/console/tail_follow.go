@@ -111,11 +111,14 @@ type tailPublish struct {
 	pubDrops uint64
 	// relist lists the copy's tables at its newest snapshot, as a statement
 	// reads them (followNewestCuts); nil: the follower follows the cuts
-	// statements read, and only those. relistedAt is when the last listing
+	// statements read, and only those (a PostgreSQL keeper sets none). relistedAt is when the last listing
 	// began.
 	relist      func(context.Context) ([]views.BaselineTable, error)
 	relistEvery time.Duration
 	relistedAt  time.Time
+	// relistErr is the last listing's error, "" when it listed: a failure
+	// is said once, not every relistEvery.
+	relistErr string
 }
 
 type tailAsk struct {
@@ -138,12 +141,21 @@ func (k *tailKeeper) setRelist(relist func(context.Context) ([]views.BaselineTab
 // followNewestCuts moves each table statements asked for onto the cut the
 // copy's newest snapshot has for it, as if a statement had read it there, so
 // the next update prunes its tail to that cut (or builds it there) instead of
-// folding every change since the cut the last statement read (#3682). At most
-// once per relistEvery, and only for tables already asked for: a listing
-// never adds a tail no statement wanted. An ask recorded after the listing
-// began is the statement's own and stays. When it was asked is not moved:
-// a table no statement reads still leaves the follower after idle. A listing
-// that fails changes nothing; the next one is tried relistEvery later.
+// folding every change since the cut the last statement read (#3682).
+//
+//   - At most once per relistEvery, and only for tables already asked for: a
+//     listing never adds a tail no statement wanted.
+//   - Only forward: the listed cut's snapshot must be later than the asked
+//     one's, both as their directories say (snapshotOfCut). A listing that
+//     read an older snapshot (the newest briefly unreadable, a bundle that
+//     lists another location) moves nothing back.
+//   - An ask recorded after the listing began is the statement's own and
+//     stays. When a table was asked is not moved: one no statement reads
+//     still leaves the follower after idle.
+//   - A listing that fails or panics moves nothing. A failure is said once
+//     (and again when it changes, and when listing works again): while it
+//     lasts the tails follow the cuts statements read, as before #3682. A
+//     panic turns the listing off for this keeper, so the updates go on.
 func (k *tailKeeper) followNewestCuts(ctx context.Context) {
 	p := &k.pub
 	p.mu.Lock()
@@ -158,22 +170,59 @@ func (k *tailKeeper) followNewestCuts(ctx context.Context) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, baselineListTimeout)
-	tables, err := relist(ctx)
+	tables, stack, err := relistRecovered(ctx, relist)
 	cancel()
-	if err != nil {
-		slog.Debug("Engine Routing: listing the copy for newer cuts failed; the tails follow the cuts statements read", "error", err)
-		return
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	switch {
+	case stack != "":
+		p.relist = nil
+		slog.Error("Engine Routing: listing the copy for newer snapshots panicked; the tails follow the snapshots statements read until the process restarts",
+			"error", err, "stack", stack)
+		return
+	case err != nil:
+		if k.life.Err() != nil {
+			return
+		}
+		if err.Error() != p.relistErr {
+			slog.Warn("Engine Routing: the copy could not be listed for newer snapshots; until it can, a table's tail follows the snapshot the last statement read, and a busy table's tail can stop over its budget between statements",
+				"error", err)
+		}
+		p.relistErr = err.Error()
+		return
+	case p.relistErr != "":
+		slog.Info("Engine Routing: the copy is listed for newer snapshots again")
+		p.relistErr = ""
+	}
 	for _, t := range tables {
 		key := tailKey(t.Schema, t.Table)
 		a, ok := p.asked[key]
-		if !ok || !a.at.Before(began) || tailCutOf(a.table) == tailCutOf(t) {
+		if !ok || !a.at.Before(began) || !cutIsNewer(tailCutOf(t), tailCutOf(a.table)) {
 			continue
 		}
 		p.asked[key] = tailAsk{table: t, at: a.at}
 	}
+}
+
+// cutIsNewer says whether cut is in a later snapshot than than, as their
+// directories say; false when either cannot be told.
+func cutIsNewer(cut, than string) bool {
+	at, ok := snapshotOfCut(cut)
+	was, wasOK := snapshotOfCut(than)
+	return ok && wasOK && at.After(was)
+}
+
+// relistRecovered calls relist, and turns a panic into an error with its
+// stack: relist runs on the follower's goroutine, whose own recover would
+// stop every update.
+func relistRecovered(ctx context.Context, relist func(context.Context) ([]views.BaselineTable, error)) (tables []views.BaselineTable, stack string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			tables, stack, err = nil, string(debug.Stack()), fmt.Errorf("panic: %v", r)
+		}
+	}()
+	tables, err = relist(ctx)
+	return tables, "", err
 }
 
 // wakeFollower ends the follower's pause now, so its next update starts as
@@ -521,10 +570,12 @@ func (k *tailKeeper) runFollower() {
 			stopped()
 			return
 		}
-		k.followNewestCuts(k.life)
 		if !k.followOnce(k.life, p.deadline) {
 			return
 		}
+		// After the update, never before it: a statement that woke the
+		// follower waits for that update, not for a listing.
+		k.followNewestCuts(k.life)
 		p.mu.Lock()
 		if p.pubGen > 0 && p.views != nil {
 			p.panics = 0
