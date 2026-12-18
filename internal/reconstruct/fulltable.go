@@ -286,6 +286,19 @@ type FullTableConfig struct {
 	// an earlier --at reads an older chain, and removes, as not of that
 	// chain, stages of the current one. Ignored under AllowGaps.
 	StagedRoot string
+	// RewriteMaxLag is the most a staged rewrite's pair N may be older than
+	// the refresh that adopts it (At); past it the stage is removed and the
+	// table folds as it would without it. Zero: DefaultRewriteMaxLag.
+	//
+	// From below it must exceed one refresh interval plus the time the job
+	// takes to stage the table's rewrite, or a stage is born too old to be
+	// adopted. From above it must stay well below how long the index keeps
+	// events (the adopting refresh reads its window from pair N's time) and
+	// below ChainStartFloor's distance and the chain age rule. The daemon sets
+	// it from its refresh interval. PlanRewrite refuses a chain whose pair N
+	// is already past it (RewritePlanInput.MaxLag, which should be the same
+	// value).
+	RewriteMaxLag time.Duration
 	// ChainStartFloor ends a chain of deltas that started at or before it
 	// (#1904): the table is written in full again, and a new chain starts at
 	// At. A reader of a table with a chain fetches events from the chain's
