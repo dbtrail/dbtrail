@@ -1246,6 +1246,50 @@ func TestAdoptStagedBase_unreadableAndOld_3681(t *testing.T) {
 	}
 }
 
+// A stage whose sidecar does not read is judged by its directory's age
+// against the configured lag bound (FullTableConfig.RewriteMaxLag), not the
+// default: 16 minutes old under a 30-minute bound is kept, 3 minutes old
+// under a 2-minute bound is removed.
+func TestAdoptStagedBase_unreadableAgeUsesConfiguredLag_3681(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		age  time.Duration
+		lag  time.Duration
+		kept bool
+		log  []string
+	}{
+		{"older than the default, within the config", 16 * time.Minute, 30 * time.Minute, true, []string{"WARN", "staged rewrite kept"}},
+		{"within the default, past the config", 3 * time.Minute, 2 * time.Minute, false, []string{"WARN", "staged rewrite removed", "at most 2m0s"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, stage := adoptFixture(t)
+			base := filepath.Join(r.root, SnapshotDirName(r.min(3)), "mydb", "orders.parquet")
+			bmeta, err := baseline.ReadParquetMetadata(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prevDelta, err := readTableDelta(context.Background(), base, bmeta)
+			if err != nil || prevDelta == nil {
+				t.Fatal(err)
+			}
+			old := r.min(4).Add(-c.age)
+			if err := os.Chtimes(stage, old, old); err != nil {
+				t.Fatal(err)
+			}
+			failRead(t, &stageReadFile, filepath.Join(stage, StagedMarkerFile))
+			buf := captureLogs(t)
+			cfg := FullTableConfig{At: r.min(4), StagedRoot: r.stages, RewriteMaxLag: c.lag}
+			if a := adoptStagedBase(context.Background(), cfg, "mydb", "orders", base, bmeta, prevDelta); a != nil {
+				t.Fatal("a stage whose sidecar does not read was adopted")
+			}
+			mustExist(t, stage, c.kept)
+			if !logHas(buf, c.log[0], c.log[1:]...) {
+				t.Fatalf("no %s naming %q:\n%s", c.log[0], c.log[1:], buf)
+			}
+		})
+	}
+}
+
 // The chain's own pair does not read, and the stage's pair is past the lag:
 // the lag, read from the sidecar, decides first, and the stage is removed.
 func TestAdoptStagedBase_unreadablePairPastTheLag_3681(t *testing.T) {
