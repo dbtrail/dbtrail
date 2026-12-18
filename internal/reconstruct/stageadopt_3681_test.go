@@ -1102,8 +1102,10 @@ func TestAdoptStagedBase_quietTable_3681(t *testing.T) {
 	if rep.DeltaStagedAdopted != stage2 || rep.DeltaSeq != 0 {
 		t.Fatalf("report = %+v, want the stage at the newest pair adopted", rep)
 	}
-	if rep.ArithmeticChecked && len(rep.ArithmeticProblems) != 0 {
-		t.Fatalf("arithmetic: %v", rep.ArithmeticProblems)
+	// Pair 0 is written empty (a chain's start marker), and its arithmetic,
+	// nothing in and nothing out, closes.
+	if !rep.DeltaPairWritten || !rep.ArithmeticChecked || len(rep.ArithmeticProblems) != 0 {
+		t.Fatalf("pair written %v, arithmetic checked %v, problems %v", rep.DeltaPairWritten, rep.ArithmeticChecked, rep.ArithmeticProblems)
 	}
 	r.checkModel(nb, 300, r.min(4), "the quiet adoption")
 	mustExist(t, stage1, false)
