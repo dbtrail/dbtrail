@@ -222,8 +222,8 @@ func modelSeed(t *testing.T) int64 {
 func TestStageRewrite_randomizedModel_3681(t *testing.T) {
 	noCompaction(t)
 	seed := modelSeed(t)
-	const windows = 60
-	stageAt := map[int]bool{4: true, 17: true, 31: true, 46: true, windows: true}
+	const windows = 200
+	stageAt := map[int]bool{4: true, 17: true, 46: true, 101: true, 150: true, windows: true}
 	for ki, kind := range modelKinds() {
 		t.Run(kind.name, func(t *testing.T) {
 			kseed := seed + int64(ki)

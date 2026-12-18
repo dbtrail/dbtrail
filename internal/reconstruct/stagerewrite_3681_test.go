@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/baselineintegrity"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/keyidx"
 	"github.com/dbtrail/dbtrail/internal/metadata"
@@ -232,7 +233,13 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 		}
 		rows = append(rows, m)
 	}
-	dump := writeBaseAt(t, root, t0, zooCreateTableSQL, rows, map[string]string{baseline.MetaKeySnapshotProducer: baseline.ProducerDump})
+	// And a lock mode and a capture gap line, which B' must carry: dropping
+	// the gap line would publish a knowingly incomplete table as a clean one.
+	dump := writeBaseAt(t, root, t0, zooCreateTableSQL, rows, map[string]string{
+		baseline.MetaKeySnapshotProducer: baseline.ProducerDump,
+		baseline.MetaKeyLockMode:         "test-lock-mode",
+		baseline.MetaKeyCaptureGap:       "2026-04-30T00:00:00Z: a test gap",
+	})
 	base := stageChainOver(t, root, dump, t0, mark)
 	bmeta, err := baseline.ReadParquetMetadata(base)
 	if err != nil {
@@ -278,7 +285,8 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 		{"delta seq (a table file)", got.DeltaSeq, -1},
 		{"last dump at", got.LastDumpAt, wantRead.At},
 		{"fold generation", got.FoldGeneration, wantRead.Folds},
-		{"lock mode", got.LockMode, bmeta.LockMode},
+		{"lock mode", got.LockMode, "test-lock-mode"},
+		{"capture gap", got.CaptureGap, "2026-04-30T00:00:00Z: a test gap"},
 	} {
 		if fmt.Sprint(c.got) != fmt.Sprint(c.want) {
 			t.Errorf("B' footer %s = %v, want %v", c.name, c.got, c.want)
@@ -291,10 +299,21 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 		t.Errorf("no key index beside B': %v", err)
 	}
 	s := readStaged(t, dir)
-	size, sum, err := fileCRC32C(bPath)
+	// The checksum is the manifest's (CRC-32C, the standard check value
+	// pinned so the polynomial cannot drift unnoticed).
+	vec := filepath.Join(t.TempDir(), "check")
+	if err := os.WriteFile(vec, []byte("123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := baselineintegrity.CRC32CFile(vec); err != nil || got != "e3069283" {
+		t.Fatalf("CRC-32C of the check string = %q, %v; want e3069283", got, err)
+	}
+	sum, err := baselineintegrity.CRC32CFile(bPath)
 	if err != nil {
 		t.Fatal(err)
 	}
+	bfi, _ := os.Stat(bPath)
+	size := bfi.Size()
 	fi, _ := os.Stat(base)
 	if s.Seq != 1 || s.SeqLo != 1 || s.BaseAnchor != baseAnchorString(bmeta) || s.BaseSize != fi.Size() ||
 		!s.ChainStart.Equal(pairN.DeltaChainStart) || s.Size != size || s.CRC32C != sum || s.Rows != 4 || !s.Verdict.Match ||

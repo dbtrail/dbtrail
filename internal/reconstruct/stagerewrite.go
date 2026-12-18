@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,9 +206,11 @@ type StagedRewrite struct {
 	// DeltaRows is pair N's row count, -1 when it carries none.
 	DeltaRows int64 `json:"delta_rows"`
 	// File is B', relative to the stage directory.
-	File     string       `json:"file"`
-	Size     int64        `json:"size"`
-	CRC32C   uint32       `json:"crc32c"`
+	File string `json:"file"`
+	Size int64  `json:"size"`
+	// CRC32C is B''s CRC-32C as the snapshot manifest spells it
+	// (baselineintegrity.CRC32CFile: 8 lowercase hex digits).
+	CRC32C   string       `json:"crc32c"`
 	Rows     int64        `json:"rows"`
 	Verdict  StateVerdict `json:"verdict"`
 	Finished time.Time    `json:"finished_at"`
@@ -238,9 +238,11 @@ func StageDir(root string, plan *RewritePlan) string {
 // baseline.SuccessMarker.
 //
 // The work is done in a locked working directory beside the final one (same
-// filesystem; a killed process leaves it to the sweep, see workdir.go) and
-// renamed into place once _SUCCESS is written in it, so a directory under the
-// final name is always finished. Two calls over the same chain and pair both
+// filesystem) and renamed into place once _SUCCESS is written in it, so a
+// directory under the final name is always finished. The lock is
+// newWorkDir's, but SweepDeadWorkDirs only looks in the system's temporary
+// directory: what a killed process leaves under cfg.Root stays until a sweep
+// of the staging root (sweepWorkDirs over it) removes it. Two calls over the same chain and pair both
 // fold; the first rename wins and the second returns ErrRewriteStaged and
 // removes its own work.
 func StageRewrite(ctx context.Context, plan *RewritePlan, cfg StageConfig) (string, error) {
@@ -324,10 +326,6 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	// time is pair N's own and never the clock, the CREATE TABLE is the
 	// base's, and the source read is counted to pair N (foldedFromChain).
 	_, anchor := fetchFloor(d.Meta.SnapshotTimestamp, plan.BaseMeta, d)
-	if d.Meta.CaptureGap != "" {
-		// Pairs inherit the base's line; a pair's line is the newer one.
-		anchor.CaptureGap = d.Meta.CaptureGap
-	}
 	last := d.Meta
 	in := mergeInput{
 		LocalBaselinePath: local,
@@ -369,9 +367,15 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 	if rep.RowsWritten != verdict.Right.Rows {
 		return nil, fmt.Errorf("the writer reports %d rows and the rewritten file holds %d", rep.RowsWritten, verdict.Right.Rows)
 	}
-	size, sum, err := fileCRC32C(out)
+	fi, err := os.Stat(out)
 	if err != nil {
 		return nil, err
+	}
+	// The manifest's own checksum and spelling, so the stage's and the
+	// snapshot's can be compared as they are.
+	sum, err := baselineintegrity.CRC32CFile(out)
+	if err != nil {
+		return nil, fmt.Errorf("checksum the rewritten file: %w", err)
 	}
 	lastPair := d.Chain.Last()
 	s := &StagedRewrite{
@@ -381,7 +385,7 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 		BinlogFile: d.Meta.BinlogFile, BinlogPos: d.Meta.BinlogPos, EventMark: d.Meta.EventMark,
 		CutEventID: d.Meta.CutEventID, LastEventID: d.Meta.LastEventID, SnapshotTimestamp: d.Meta.SnapshotTimestamp,
 		DeltaRows: d.Meta.DeltaRows,
-		File:      rel, Size: size, CRC32C: sum, Rows: verdict.Right.Rows, Verdict: verdict,
+		File:      rel, Size: fi.Size(), CRC32C: sum, Rows: verdict.Right.Rows, Verdict: verdict,
 		Finished: time.Now().UTC(),
 	}
 	body, err := json.MarshalIndent(s, "", "  ")
@@ -413,21 +417,6 @@ func compareStage(ctx context.Context, plan *RewritePlan, bPath string, tuning d
 	}
 	lit := "'" + strings.ReplaceAll(duckdbutil.FileGlob(bPath), "'", "''") + "'"
 	return CompareTableStates(ctx, ddb, baseWithChainSQL(plan.BasePath, plan.delta), "SELECT * FROM read_parquet("+lit+")", keys)
-}
-
-// fileCRC32C is the size and CRC-32C (Castagnoli) of the file at path.
-func fileCRC32C(path string) (int64, uint32, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer f.Close()
-	h := crc32.New(crc32.MakeTable(crc32.Castagnoli))
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return 0, 0, fmt.Errorf("checksum %s: %w", path, err)
-	}
-	return n, h.Sum32(), nil
 }
 
 // writeFileSynced writes body to path and syncs it before it returns.
