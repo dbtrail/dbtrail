@@ -125,7 +125,9 @@ func modelKinds() []modelKind {
 			pk:    []metadata.ColumnMeta{{Name: "k", OrdinalPosition: 1, IsPK: true, DataType: "binary", ColumnType: "binary(4)"}},
 			text:  func(i int) map[string]string { return map[string]string{"k": "0x" + hex.EncodeToString(binKey(i))} },
 			image: func(i int) map[string]any { return map[string]any{"k": strip(binKey(i))} },
-			norm:  func(i int) map[string]string { return map[string]string{"k": "0x" + hex.EncodeToString(strip(binKey(i)))} },
+			norm: func(i int) map[string]string {
+				return map[string]string{"k": "0x" + hex.EncodeToString(strip(binKey(i)))}
+			},
 			fixed: map[string]bool{"k": true},
 		},
 		{
