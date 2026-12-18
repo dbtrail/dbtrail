@@ -19,6 +19,20 @@ which pushes:
 
 both signed with cosign. The first tag that contains the plugin is the one
 after v0.172.0. For an existing tag, run the workflow by hand with that tag.
+Pre-release tags (`v*-*`) publish nothing.
+
+Submit to the hub only after a run where every job is green. The image is
+signed before it gets its `<X.Y.Z>` tag, so a failed signature leaves no
+`<X.Y.Z>` image. The chart is different: in OCI it must be pushed before it
+can be signed, so if the `chart` job fails at the signature, version
+`<X.Y.Z>` is already in the registry, unsigned. Re-run the failed jobs: the
+`chart` job packages, pushes the same version again and signs what it
+pushed.
+
+Pushing the same chart version again replaces it on a plain OCI registry
+(checked with `registry:2`: the push succeeds, and the version then reads
+back at the new digest). This was not tried on ghcr.io, where nothing is
+published before a release.
 
 ## 2. Make both packages public (once)
 

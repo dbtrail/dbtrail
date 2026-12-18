@@ -1941,6 +1941,12 @@ jobs:
       - name: shellcheck the scripts that run the integration tests
         # -S warning: the two older scripts carry info/style notes only.
         run: shellcheck -S warning scripts/mysql-integration-shard.sh scripts/test-mysql-integration-collect.sh scripts/integration-by-name.sh scripts/pgcompare-split.sh
+      - name: shellcheck the OpenEverest plugin's release scripts (openeverest-plugin-publish.yml)
+        run: >-
+          shellcheck integrations/openeverest/release-tag.sh integrations/openeverest/release-tag_test.sh
+          integrations/openeverest/smoke-image.sh integrations/openeverest/hub/check.sh
+          integrations/openeverest/chart/package.sh integrations/openeverest/chart/package_test.sh
+          integrations/openeverest/chart/push.sh
       - name: Test images come from the mirror, not Docker Hub (ci.yml, managed-pg-smoke.yml)
         run: bash scripts/check-test-image-registry.sh
       - name: What counts as a release commit (ci.yml release-commit, release-wait-for-ci.sh)

@@ -6,7 +6,8 @@
 # it names that image and that version, and exits 1 when it does not.
 #
 # Usage: chart/package.sh <X.Y.Z> <out-dir>
-#   X.Y.Z without the tag's "v"; a pre-release such as 0.8.0-rc.1 is accepted.
+#   X.Y.Z without the tag's "v". A pre-release such as 0.8.0-rc.1 is refused:
+#   the release workflow does not publish pre-releases either.
 #   Writes <out-dir>/plugin-dbtrail-<X.Y.Z>.tgz.
 # Needs helm and yq (mikefarah, v4).
 set -euo pipefail
@@ -19,8 +20,8 @@ die() { echo "package: $*" >&2; exit 1; }
 
 [ -n "$version" ] || die "no version given (usage: package.sh <X.Y.Z> <out-dir>)"
 [ -n "$out" ] || die "no output directory given (usage: package.sh <X.Y.Z> <out-dir>)"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
-  die "\"$version\" is not a version such as 0.173.0 (no \"v\", no spaces)"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+  die "\"$version\" is not a version such as 0.173.0 (no \"v\", no spaces, no pre-release)"
 # Another program named yq exists, with another syntax; it would fail later
 # with a less clear message, or write something else.
 yq --version 2>&1 | grep -q mikefarah || die "needs yq from github.com/mikefarah/yq (v4)"

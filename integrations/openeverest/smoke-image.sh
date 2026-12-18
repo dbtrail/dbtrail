@@ -24,14 +24,27 @@ user=$(docker image inspect --format '{{.Config.User}}' "$ref")
 case "$user" in "" | 0 | 0:* | root | root:*) die "$ref runs as \"$user\", not a non-root user" ;; esac
 
 name="oe-plugin-smoke-$$"
-docker run -d --rm --name "$name" -p 127.0.0.1::8080 "$ref" >/dev/null
-trap 'docker logs "$name" >&2 2>&1 || true; docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+# No --rm: a container that crashes must stay, so its log can be shown.
+docker run -d --name "$name" -p 127.0.0.1::8080 "$ref" >/dev/null
+cleanup() {
+  local rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "smoke: the container's log:" >&2
+    docker logs "$name" >&2 2>&1 || echo "smoke: could not read the log of $name" >&2
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || echo "smoke: could not remove $name" >&2
+  exit "$rc"
+}
+trap cleanup EXIT
+running() { [ "$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; }
+running || die "the container stopped right after it started"
 port=$(docker port "$name" 8080/tcp | head -1 | sed 's/.*://')
 [ -n "$port" ] || die "no published port"
 base="http://127.0.0.1:$port"
 
 ok=
 for _ in $(seq 1 30); do
+  running || die "the container stopped before answering /healthz"
   if [ "$(curl -fsS --max-time 2 "$base/healthz" 2>/dev/null)" = ok ]; then ok=1; break; fi
   sleep 1
 done

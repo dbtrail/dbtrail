@@ -8,12 +8,16 @@
 #
 # Triggered by the v* tag push itself, as demo-image.yml is, and not by
 # `release: published`: the GitHub release is created with GITHUB_TOKEN, and
-# events made with that token do not start other workflows. A manual run
-# takes an existing tag, so it can never publish a branch build.
+# events made with that token do not start other workflows. Pre-release tags
+# (v*-*) do not start it. A manual run takes an existing release tag
+# (release-tag.sh), and every checkout uses refs/tags/<tag>, so a branch is
+# never built or published in a tag's place.
 #
-# On a pull request that touches the plugin it only builds: both images, with
-# no push and no login, each started once by smoke-image.sh, and the chart
-# packaged and checked. Nothing is pushed then.
+# On a pull request that touches the plugin it publishes nothing: it builds
+# both images with no push and no login and starts each once, tests the
+# scripts below, and rehearses the chart's push and read-back against a
+# registry on localhost with the same script the release job runs. The merge
+# of the two images into one multi-arch image is not rehearsed.
 #
 # The image and the chart package are created PRIVATE on their first push
 # and need a one-time switch to public on GitHub before anyone can pull them
@@ -22,13 +26,13 @@ name: openeverest-plugin-publish
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!v*-*"]
   pull_request:
     paths: ['integrations/openeverest/**', '.github/workflows/openeverest-plugin-publish.yml']
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing v* tag to publish (e.g. v0.173.0)"
+        description: "Existing release tag to publish (e.g. v0.173.0)"
         required: true
         type: string
 
@@ -46,7 +50,7 @@ env:
   CHART_REPO: oci://ghcr.io/dbtrail/charts
 
 jobs:
-  # ---- Pull requests: build and check, push nothing ----------------------
+  # ---- Pull requests: build, test and rehearse, publish nothing -----------
 
   dry-run-image:
     if: github.event_name == 'pull_request'
@@ -82,6 +86,12 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
+    services:
+      # The rehearsal's registry, from the same mirror as ci.yml's test
+      # images (Docker Hub limits pulls).
+      registry:
+        image: mirror.gcr.io/library/registry:2
+        ports: ["5000:5000"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -89,10 +99,20 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.22.1
+      - name: Test release-tag.sh
+        run: bash integrations/openeverest/release-tag_test.sh
       - name: Test chart/package.sh
         run: bash integrations/openeverest/chart/package_test.sh
-      - name: Package the chart as a release would
-        run: bash integrations/openeverest/chart/package.sh 0.0.0-dry-run "$RUNNER_TEMP/chart"
+      - name: Names and versions agree, and the hub entry is what the hub accepts
+        run: bash integrations/openeverest/hub/check.sh
+      - name: Rehearse the release's package and push against a local registry
+        env:
+          PLAIN_HTTP: "1"
+        run: |
+          set -euo pipefail
+          tgz=$(bash integrations/openeverest/chart/package.sh 0.0.0 "$RUNNER_TEMP/chart")
+          digest=$(bash integrations/openeverest/chart/push.sh "$tgz" oci://localhost:5000/charts 0.0.0)
+          echo "rehearsal: pushed and read back at $digest"
 
   # ---- Release tags and manual runs: publish ------------------------------
 
@@ -105,29 +125,23 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
     steps:
-      # Every later checkout uses refs/tags/<tag>, never the bare name: a
-      # branch named like a tag must not be built and published. Here the
-      # name must be a release tag and must exist as a tag in this repository.
+      # The script comes from the ref that started the run, the same ref the
+      # workflow file itself comes from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: v
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::\"$TAG\" is not a release tag such as v0.173.0"
-            exit 1
-          fi
-          version="${BASH_REMATCH[1]}"
-          if ! git ls-remote --exit-code "$REPO_URL" "refs/tags/$TAG" >/dev/null; then
-            echo "::error::there is no tag $TAG in this repository"
-            exit 1
-          fi
+          version=$(bash integrations/openeverest/release-tag.sh "$TAG" "$REPO_URL")
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # Each arch builds on its own runner and pushes an untagged image by digest;
-  # `merge` tags the two digests as one multi-arch image (the pattern of
+  # `merge` joins the two digests into one multi-arch image (the pattern of
   # demo-image.yml). Nothing is tagged unless both images started.
   build:
     needs: version
@@ -149,6 +163,11 @@ jobs:
           ref: refs/tags/${{ needs.version.outputs.tag }}
           persist-credentials: false
 
+      # On a manual run github.sha and github.ref are the branch the run was
+      # started from: the labels take the tag's commit and version instead.
+      - id: rev
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -161,6 +180,9 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.rev.outputs.sha }}
 
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -190,14 +212,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The multi-arch image is signed BEFORE it gets its version tag: it is made
+  # under a tag of this run, checked, signed, and only then tagged <X.Y.Z>.
+  # A signing failure leaves no <X.Y.Z> image behind.
   merge:
     needs: [version, build]
     runs-on: ubuntu-22.04
     permissions:
       packages: write # push the multi-arch image to ghcr.io
       id-token: write # cosign keyless signing via GitHub OIDC
-    outputs:
-      digest: ${{ steps.sign.outputs.digest }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -215,7 +238,7 @@ jobs:
 
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
 
-      - name: Tag both images as one
+      - name: Join, check, sign, then tag
         working-directory: ${{ runner.temp }}/digests
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -224,29 +247,29 @@ jobs:
           shopt -s failglob
           files=(*)
           [[ ${#files[@]} -eq 2 ]] || { echo "expected two digests, got ${#files[@]}: ${files[*]}"; exit 1; }
+          staging="${IMAGE}:run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           # shellcheck disable=SC2046
-          docker buildx imagetools create -t "${IMAGE}:${VERSION}" $(printf "${IMAGE}@sha256:%s " "${files[@]}")
-
-      - name: Check both arches and sign
-        id: sign
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          PLATFORMS=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" \
+          docker buildx imagetools create -t "$staging" $(printf "${IMAGE}@sha256:%s " "${files[@]}")
+          PLATFORMS=$(docker buildx imagetools inspect "$staging" \
             --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')
           echo "manifest platforms: ${PLATFORMS}"
           for want in linux/amd64 linux/arm64; do
-            case " ${PLATFORMS} " in *" ${want} "*) ;; *) echo "published image is missing ${want}"; exit 1 ;; esac
+            case " ${PLATFORMS} " in *" ${want} "*) ;; *) echo "the image is missing ${want}"; exit 1 ;; esac
           done
-          DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" \
-            --format '{{json .Manifest.Digest}}' | tr -d '"')
+          DIGEST=$(docker buildx imagetools inspect "$staging" --format '{{json .Manifest.Digest}}' | tr -d '"')
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected index digest: '$DIGEST'"; exit 1; }
           cosign sign --yes "${IMAGE}@${DIGEST}"
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          # One source index: the tag points at that same index, which the
+          # check below confirms, so the signature covers what <X.Y.Z> names.
+          docker buildx imagetools create -t "${IMAGE}:${VERSION}" "${IMAGE}@${DIGEST}"
+          TAGGED=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          [ "$TAGGED" = "$DIGEST" ] || { echo "${IMAGE}:${VERSION} is $TAGGED, not the signed $DIGEST"; exit 1; }
+          echo "${IMAGE}:${VERSION} is the signed $DIGEST"
 
   # The chart goes out after its image: a published chart always names an
-  # image that exists.
+  # image that exists. In OCI the chart must be pushed before it can be
+  # signed; if signing fails, the version is already pushed unsigned and the
+  # job is red (SUBMITTING.md: submit only after a green run).
   chart:
     needs: [version, merge]
     runs-on: ubuntu-22.04
@@ -282,10 +305,5 @@ jobs:
           set -euo pipefail
           tgz=$(bash integrations/openeverest/chart/package.sh "$VERSION" "$RUNNER_TEMP/chart")
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
-          out=$(helm push "$tgz" "$CHART_REPO" 2>&1)
-          echo "$out"
-          DIGEST=$(sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p' <<<"$out")
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "helm push printed no digest"; exit 1; }
-          ref="${CHART_REPO#oci://}/plugin-dbtrail"
-          cosign sign --yes "${ref}@${DIGEST}"
-          helm show chart "${CHART_REPO}/plugin-dbtrail" --version "$VERSION"
+          DIGEST=$(bash integrations/openeverest/chart/push.sh "$tgz" "$CHART_REPO" "$VERSION")
+          cosign sign --yes "${CHART_REPO#oci://}/plugin-dbtrail@${DIGEST}"
