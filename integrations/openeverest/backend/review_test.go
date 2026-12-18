@@ -285,6 +285,16 @@ func TestStatusPGDatabaseAssumed(t *testing.T) {
 	if d := resp.DBTrail; d.DatabaseAssumed || d.Database != "shop" || strings.Join(d.OtherDatabases, ",") != "audit,billing" || resp.Capture.DatabaseAssumed {
 		t.Fatalf("published: %+v %+v", d, resp.Capture)
 	}
+	// With DBTrail's namespace unknown, a host saved with no namespace is a
+	// guess, and a guess is not named as a database DBTrail records.
+	h.srv.namespace = ""
+	h.dt.servers = []dbtrailServer{
+		{ID: "1", Name: "billing", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "billing"},
+		{ID: "6", Name: "guess", HasSource: true, SourceHost: "db-primary", SourceDatabase: "guessed"},
+	}
+	if _, resp, _ = h.status(t, "namespace=ns&instance=db", "tok"); strings.Join(resp.DBTrail.OtherDatabases, ",") != "billing" {
+		t.Fatalf("unsure: %+v", resp.DBTrail)
+	}
 	// MySQL never names databases.
 	m := newHarness(t, "percona-xtradb-cluster")
 	m.dt.servers = nil

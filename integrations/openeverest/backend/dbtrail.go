@@ -327,10 +327,12 @@ func otherDatabases(servers []dbtrailServer, t matchTarget) []string {
 	}
 	everyDB := t
 	everyDB.database = ""
-	found, _ := matchServers(servers, everyDB)
 	var out []string
-	for _, s := range found {
-		if s.SourceDatabase != "" && s.SourceDatabase != t.database && !slices.Contains(out, s.SourceDatabase) {
+	for _, s := range servers {
+		// One server at a time: a match that is only a guess (a host with no
+		// namespace while DBTrail's is unknown) is not said as a fact.
+		found, unsure := matchServers([]dbtrailServer{s}, everyDB)
+		if len(found) == 1 && !unsure && s.SourceDatabase != "" && s.SourceDatabase != t.database && !slices.Contains(out, s.SourceDatabase) {
 			out = append(out, s.SourceDatabase)
 		}
 	}
