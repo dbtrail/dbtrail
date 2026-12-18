@@ -993,6 +993,7 @@ jobs:
             TestIntegrationSQLCompareCopyWordsMariaDB \
             TestIntegrationSQLCompareBacktickNamesMariaDB \
             TestIntegrationSQLCompareLengthFunctionsMariaDB \
+            TestIntegrationSpatialStaysOnSourceMariaDB \
             TestTakeSnapshot_pkLessVersionedTableRefused_mariadb \
             TestIntegrationReplicaCheckMariaDB \
             TestBuild_MariaDBVersionRow \
