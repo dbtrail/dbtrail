@@ -1516,7 +1516,7 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 	defer func() {
 		if retErr == nil && p.stagedAdopted != "" {
 			rep.DeltaStagedAdopted = p.stagedAdopted
-			slog.Info("rewritten base adopted: the table is published from the rewrite staged outside the refresh",
+			slog.Info("staged rewrite adopted: the table is written from it, and is published with the snapshot",
 				"schema", p.schema, "table", p.table, "stage", p.stagedAdopted,
 				"chain_start", p.chainStart.UTC().Format(time.RFC3339), "rewritten", rep.DeltaCompacted != "")
 		}

@@ -55,7 +55,9 @@ import (
 // It bounds two things. The window an adopting refresh reads from the index
 // starts at pair N's time, so this is how much more than an ordinary refresh
 // it reads; and a stage the refresh could not read (kept, see checkStage)
-// stays at most this long.
+// stays at most this long: past it the stage is removed by its pair's time
+// when its sidecar reads, and by its directory's age (unreadableStage: the
+// time its last file was written, which is after pair N's) when it does not.
 //
 // From below: it must outlast building a stage of the largest table plus one
 // refresh interval, or a large table (the reason stages exist) is never
@@ -187,17 +189,18 @@ func resumeTable(ctx context.Context, cfg FullTableConfig, schema, table string,
 // has anyway. The stage is removed with a Warn naming err: the next refresh
 // folds the table exactly as it would without the stage, instead of
 // failing the same way until rewriteMaxLag. A run that was stopped
-// (canceled, or past its deadline) is no finding on the stage, which is
-// kept. err as it is when nil or when no stage was taken.
+// (canceled, or past its deadline, by err or by ctx: a driver that fails on
+// a closed connection does not always say why) is no finding on the stage,
+// which is kept. err as it is when nil or when no stage was taken.
 //
 // A stage therefore outlives an adoption only when the process ends between
 // carrying B' and publishing, with no error returned: the next refresh then
 // takes it again.
-func failedAdoption(err error, res tableResume, schema, table string) error {
+func failedAdoption(ctx context.Context, err error, res tableResume, schema, table string) error {
 	if err == nil || res.staged == "" {
 		return err
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%w (the table's base was taken from the staged rewrite %s, which is kept: the run was stopped, not refused)",
 			err, res.staged)
 	}
@@ -245,8 +248,9 @@ type stageEntry struct {
 // sidecar or a B' that is not there, a sidecar that does not parse) is
 // removed with a Warn naming why: nothing makes it pass later. A stage that
 // could not be read (any other error from the filesystem, or the run
-// stopped) is kept with a Warn naming the error, and looked at again by the
-// next refresh; rewriteMaxLag ends it if it never reads. A stage of another
+// stopped) is kept with a Warn naming the error (an Info when the run was
+// stopped), and looked at again by the next refresh; rewriteMaxLag ends it
+// if it never reads (see rewriteMaxLag for how its age is told). A stage of another
 // chain, or of a pair the chain does not hold, is removed, at Info when it is
 // the one the table's base was taken from (the refresh after an adoption: its
 // chain starts at the stage's pair, so the stage is of another chain by
@@ -305,7 +309,10 @@ func adoptStagedBase(ctx context.Context, cfg FullTableConfig, schema, table, ba
 	}
 	a, why, keep := checkStage(ctx, cfg, schema, table, *pick, bmeta, baseInfo, prev)
 	if a == nil {
-		if keep {
+		if keep && ctx.Err() != nil {
+			slog.Info("staged rewrite kept: the run was stopped while it was checked",
+				"schema", schema, "table", table, "stage", pick.dir, "reason", why)
+		} else if keep {
 			slog.Warn("staged rewrite kept, not adopted: it could not be read; the table is folded as it would be without it, and the next refresh looks again",
 				"schema", schema, "table", table, "stage", pick.dir, "reason", why)
 		} else {
@@ -393,11 +400,14 @@ func checkStage(ctx context.Context, cfg FullTableConfig, schema, table string, 
 			// a stage left (or it was damaged since): nothing will finish it.
 			return nil, "it is not finished (" + err.Error() + ")", false
 		}
-		return nil, "its _SUCCESS cannot be read (" + err.Error() + ")", true
+		return unreadableStage(cfg, st, "its _SUCCESS cannot be read ("+err.Error()+")")
 	}
 	s, bad, err := readSidecar(st.dir)
 	if err != nil {
-		return nil, "its sidecar cannot be read (" + err.Error() + ")", !bad
+		if bad {
+			return nil, "its sidecar cannot be read (" + err.Error() + ")", false
+		}
+		return unreadableStage(cfg, st, "its sidecar cannot be read ("+err.Error()+")")
 	}
 	want := filepath.Join(schema, table+".parquet")
 	switch {
@@ -415,6 +425,13 @@ func checkStage(ctx context.Context, cfg FullTableConfig, schema, table string, 
 		return nil, fmt.Sprintf("it was folded from another base (anchor %s, %d bytes; the table's base is %s, %d bytes)",
 			s.BaseAnchor, s.BaseSize, baseAnchorString(bmeta), baseInfo.Size()), false
 	}
+	// 4. Lag, from the sidecar alone: ahead of every read that can keep the
+	// stage (the chain's pair, B'), so a stage that never reads is still
+	// removed once its pair is past the bound.
+	if lag := cfg.At.Sub(s.SnapshotTimestamp); lag < 0 || lag > rewriteMaxLag {
+		return nil, fmt.Sprintf("its pair was written at %s, %s from this refresh's %s (at most %s before it is taken)",
+			s.SnapshotTimestamp.UTC().Format(time.RFC3339), lag.Round(time.Second), cfg.At.UTC().Format(time.RFC3339), rewriteMaxLag), false
+	}
 	if why, keep := chainHoldsPair(prev, s); why != "" {
 		return nil, why, keep
 	}
@@ -425,11 +442,6 @@ func checkStage(ctx context.Context, cfg FullTableConfig, schema, table string, 
 	// (#3497, resumesFromFullRead). B' is a fold's file and would end that.
 	if resumesFromFullRead(bmeta, baseline.DumpMetadata{BinlogFile: s.BinlogFile, BinlogPos: s.BinlogPos, CutEventID: s.CutEventID, EventMark: s.EventMark}) {
 		return nil, "its pair is still the full read's own place, so there is nothing to save and the refresh resumes from the read", false
-	}
-	// 4. Lag.
-	if lag := cfg.At.Sub(s.SnapshotTimestamp); lag < 0 || lag > rewriteMaxLag {
-		return nil, fmt.Sprintf("its pair was written at %s, %s from this refresh's %s (at most %s before it is taken)",
-			s.SnapshotTimestamp.UTC().Format(time.RFC3339), lag.Round(time.Second), cfg.At.UTC().Format(time.RFC3339), rewriteMaxLag), false
 	}
 	// 1 and 2. The file is the sidecar's: its size, then its bytes.
 	path := filepath.Join(st.dir, s.File)
@@ -462,6 +474,24 @@ func checkStage(ctx context.Context, cfg FullTableConfig, schema, table string, 
 		return nil, err.Error(), false
 	}
 	return &stagedBase{dir: st.dir, path: path, meta: meta}, "", false
+}
+
+// unreadableStage is checkStage's answer for a stage whose _SUCCESS or
+// sidecar could not be read, before its pair's time is known: kept, unless
+// the stage directory itself is older than rewriteMaxLag at cfg.At (its pair
+// is older still: a stage is written after its pair), when it is removed.
+// A directory whose age cannot be read either is kept: nothing is known of
+// it, and the next refresh asks again.
+func unreadableStage(cfg FullTableConfig, st stageEntry, why string) (*stagedBase, string, bool) {
+	fi, err := stageStat(st.dir)
+	if err != nil {
+		return nil, why + "; its directory's age cannot be read either (" + err.Error() + ")", true
+	}
+	if age := cfg.At.Sub(fi.ModTime()); age > rewriteMaxLag {
+		return nil, fmt.Sprintf("%s, and it was written %s before this refresh (at most %s before it is taken)",
+			why, age.Round(time.Second), rewriteMaxLag), false
+	}
+	return nil, why, true
 }
 
 // stageCRC32C is baselineintegrity.CRC32CFile (CRC-32C, Castagnoli, as eight

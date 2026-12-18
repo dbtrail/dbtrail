@@ -1697,7 +1697,7 @@ func ReconstructTable(
 	if res.staged != "" {
 		// A refusal or failure after the adoption names the stage, and the
 		// stage goes: the next refresh runs as it would without it.
-		defer func() { retErr = failedAdoption(retErr, res, schema, table) }()
+		defer func() { retErr = failedAdoption(ctx, retErr, res, schema, table) }()
 	}
 	baselinePath, snapshotTime, bmeta = res.basePath, res.snapshotTime, res.bmeta
 	prevDelta, fetchSince, anchorMeta := res.prev, res.fetchSince, res.anchorMeta

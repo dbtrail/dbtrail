@@ -26,6 +26,7 @@ import (
 
 type adoptIndex struct {
 	db           *sql.DB
+	dsn          string
 	root, stages string
 	ev           func(start uint64, at time.Time, evType uint8, pk, after string)
 	check        func(t *testing.T, want []string, when string, at time.Time)
@@ -46,7 +47,7 @@ func newAdoptIndex(t *testing.T, h0 time.Time) adoptIndex {
 	dsn := testutil.BaseDSN() + "/" + dbName
 	const schema = "shop"
 	seedOrdersSnapshot(t, db, schema, h0)
-	x := adoptIndex{db: db, root: t.TempDir(), stages: t.TempDir()}
+	x := adoptIndex{db: db, dsn: dsn, root: t.TempDir(), stages: t.TempDir()}
 	seedSourceBaseline(t, x.root, h0, schema)
 	x.ev = func(start uint64, at time.Time, evType uint8, pk, after string) {
 		var afterJSON, before []byte
@@ -414,6 +415,83 @@ func TestFold_addedColumnOverAnAdoptedBase_3681(t *testing.T) {
 			if !strings.Contains(create, "`flag` int NOT NULL DEFAULT '5'") {
 				t.Fatalf("published CREATE TABLE lacks flag:\n%s", create)
 			}
+		})
+	}
+}
+
+// The other direction of the source-change gate (C1): over a base a refresh
+// wrote (Producer reconstruct), the change of source server is asked about
+// from where the fetch starts, and an adoption starts it earlier, at pair N.
+// A change recorded late (after the refresh that wrote the pair after N had
+// already looked) inside [pair N, the newest pair] is not seen by the refresh
+// without the stage, which reads from the newest pair, and refuses the
+// adopting one, which reads from pair N: the same as a refresh right after
+// pair N would have, since that is the window it reads again. The refusal
+// names the stage and removes it, and the next refresh publishes the table
+// the refresh without the stage publishes.
+func TestReconstructParquet_adoptionWidensTheSourceCheck_3681(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without the stage", true: "with the stage"}[staged], func(t *testing.T) {
+			h0 := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
+			at := func(m int) time.Time { return h0.Add(time.Duration(m) * time.Minute) }
+			x := newAdoptIndex(t, h0)
+			run := func(a time.Time, stagedRoot bool, floor time.Time) ([]*reconstruct.TableReport, error) {
+				cfg := reconstruct.FullTableConfig{
+					IndexDSN: x.dsn, BaselineSrc: x.root, Tables: []string{"shop.orders"},
+					At: a, OutputDir: x.root, OutputFormat: reconstruct.OutputFormatParquet, TableDeltas: true,
+					ChainStartFloor: floor,
+				}
+				if stagedRoot {
+					cfg.StagedRoot = x.stages
+				}
+				return reconstruct.ReconstructTables(context.Background(), cfg)
+			}
+			must := func(a time.Time, stagedRoot bool, floor time.Time) *reconstruct.TableReport {
+				t.Helper()
+				reps, err := run(a, stagedRoot, floor)
+				if err != nil || len(reps) != 1 {
+					t.Fatalf("ReconstructTables(at=%s): %d reports, %v", a.Format(time.RFC3339), len(reps), err)
+				}
+				return reps[0]
+			}
+			x.ev(100, at(5), 2, "1", `{"id":1,"status":"A"}`)
+			must(at(10), false, time.Time{})
+			// The floor past the chain's start: the table is written in full by
+			// the refresh, and its base is a refresh's from here on.
+			x.ev(200, at(12), 3, "2", "")
+			if rep := must(at(15), false, at(1)); rep.DeltaCompacted == "" {
+				t.Fatalf("fixture: the table was not rewritten: %+v", rep)
+			}
+			x.ev(300, at(17), 1, "4", `{"id":4,"status":"D"}`)
+			must(at(20), false, time.Time{}) // pair 1
+			stage := ""
+			if staged {
+				stage = stageNewest(t, x.root, x.stages, at(20))
+			}
+			x.ev(400, at(23), 2, "1", `{"id":1,"status":"A2"}`)
+			must(at(25), false, time.Time{}) // pair 2
+			// Recorded now, stamped between pair 1 and pair 2.
+			testutil.MustExec(t, x.db, `INSERT INTO bintrail_server_changes (bintrail_id, field_changed, old_value, new_value, detected_at)
+				VALUES ('b1', 'server_uuid', ?, ?, FROM_UNIXTIME(?))`, uuidA, uuidB, at(22).Unix())
+			x.ev(500, at(26), 1, "5", `{"id":5,"status":"E"}`)
+			want := []string{"1=A2", "3=shipped", "4=D", "5=E"}
+			if !staged {
+				must(at(28), false, time.Time{})
+				x.check(t, want, "without the stage", at(28))
+				return
+			}
+			_, err := run(at(28), true, time.Time{})
+			if !errors.Is(err, reconstruct.ErrBinlogRenumbered) || !strings.Contains(err.Error(), stage) {
+				t.Fatalf("the adopting refresh: %v, want the source-replaced refusal naming the stage", err)
+			}
+			t.Logf("refused: %v", err)
+			if _, serr := os.Stat(stage); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("the stage of a refused adoption is still there: %v", serr)
+			}
+			if rep := must(at(29), true, time.Time{}); rep.DeltaStagedAdopted != "" {
+				t.Fatalf("the refresh after adopted %q", rep.DeltaStagedAdopted)
+			}
+			x.check(t, want, "the refresh after the refusal", at(29))
 		})
 	}
 }
