@@ -750,6 +750,16 @@ Files with a NULL `bintrail_id` are grouped under `Server (unknown)`. This is co
 
 The row counts in the partitions section are **estimates** from `information_schema.PARTITIONS.TABLE_ROWS`. InnoDB doesn't maintain exact row counts, so these are good approximations for capacity planning but not for exact totals. For turning these estimates into a disk forecast, see [Capacity Planning](./capacity.md).
 
+**DuckDB extensions (this machine)** (printed last by `bintrail status`) says whether DuckDB's `spatial` extension file is on the machine where the command runs, and where it looked:
+
+```
+=== DuckDB extensions (this machine) ===
+  spatial: not installed: looked for /home/dbtrail/.duckdb/extensions/v1.5.6/linux_arm64/spatial.duckdb_extension (folder from HOME)
+  Nothing in this version loads them; listed for information only.
+```
+
+The folder is DuckDB's own layout: `~/.duckdb/extensions/<DuckDB version>/<platform>/`, or the folder named by `BINTRAIL_DUCKDB_EXTENSION_DIR` (an absolute path) in place of `~/.duckdb/extensions`. The line only reads the last 512 bytes of the file, where DuckDB records the platform and the DuckDB version the extension was built for. It downloads nothing and loads nothing, and a file built for another platform or another DuckDB version is reported as one that cannot be loaded. The JSON output carries the same result under `duckdb_extensions`. `bintrail doctor` prints the same finding as a line of its own (`DuckDB spatial extension`), as a pass when the file is there and a skipped line otherwise, so it never changes the warning count or the exit code. Both describe the machine and the user that ran the command, which is not always the machine that runs DBTrail.
+
 ---
 
 ## Full Lifecycle Diagram

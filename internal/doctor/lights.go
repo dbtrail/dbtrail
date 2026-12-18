@@ -60,6 +60,7 @@ var checkLights = map[string]string{
 	BufferPoolCheckName:            LightOther,
 	SnapshotExpiryCheckName:        LightOther,
 	FullReadDiskCheckName:          LightOther,
+	SpatialExtensionCheckName:      LightOther,
 	ObjectLockCheckName:            LightOther,
 	proxySQLRulesCheckName:         LightOther,
 	ExtensionPanicCheckName:        LightOther,

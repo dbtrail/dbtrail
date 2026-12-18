@@ -476,6 +476,15 @@ Any non-empty value stops DuckDB from downloading and loading its AWS extension 
 - Environment variable: `BINTRAIL_DUCKDB_NO_AWS_EXT`
 - Read by: every program that reads S3 through DuckDB: watch, serve, router, pg-router, bintrail, bintrail-pg, bintrail-mcp. `bintrail-mcp` takes it from its own environment, never from the file.
 
+### `duckdb-extension-dir`
+
+The folder where DuckDB extension files are looked for, the same folder DuckDB's own extension_directory setting names: a file is expected at &lt;folder&gt;/&lt;DuckDB version&gt;/&lt;platform&gt;/&lt;name&gt;.duckdb_extension. It must be an absolute path; a relative one, or one starting with ~, is refused. Today only `bintrail doctor` and `bintrail status` read it, to say whether the spatial extension file is there; nothing loads an extension from this folder yet.
+
+- Default: ~/.duckdb/extensions of the user running the program.
+- Example: `duckdb-extension-dir = /var/lib/dbtrail/duckdb-extensions`
+- Environment variable: `BINTRAIL_DUCKDB_EXTENSION_DIR`
+- Read by: bintrail (doctor, status); bintrail-pg (status).
+
 ### `recover-max-bytes`
 
 The recover command refuses to write a reversal (undo) SQL script whose estimated row data is bigger than this, so a recovery over large BLOB or TEXT columns does not run the machine out of memory. 0 means no limit. The web interface has its own fixed limit and ignores this.

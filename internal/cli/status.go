@@ -18,6 +18,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/cliutil"
 	"github.com/dbtrail/dbtrail/internal/config"
+	"github.com/dbtrail/dbtrail/internal/duckdbext"
 	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/rotation"
 	"github.com/dbtrail/dbtrail/internal/status"
@@ -153,6 +154,9 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	// start, and nothing records the per-table scope capture may run with, so
 	// it names what was left out and claims no coverage count (#1802).
 	data.TableCapture = status.LoadTableCapture(cmd.Context(), db).WithFilter(status.CaptureFilter{})
+	// DuckDB's spatial extension file on THIS machine (#3683): a file check,
+	// no download and no load. Informational; nothing uses it yet.
+	data.Extensions = statusExtensions()
 	// An index with nothing in it is the shape an operator reaches by running
 	// the CLI with the daemon's own env file (#1731): the events are in the
 	// per-source database the control plane provisioned, not in the one the
@@ -453,4 +457,10 @@ func continuityFailure(stream *status.StreamStateInfo, streamErr error) error {
 			stream.GapLostAt.Time.Format(status.TSFmt))
 	}
 	return nil
+}
+
+// statusExtensions is what `bintrail status` reports about DuckDB extension
+// files on the machine it runs on (#3683).
+func statusExtensions() []duckdbext.Result {
+	return []duckdbext.Result{duckdbext.Probe("spatial")}
 }

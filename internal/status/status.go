@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/dbtrail/dbtrail/internal/duckdbext"
 	"github.com/dbtrail/dbtrail/internal/event"
 )
 
@@ -869,6 +870,12 @@ type StatusData struct {
 	// refuses, the text report included: this section is the one place the
 	// text report consults TableVisible.
 	TableCapture *TableCapture `json:"-"`
+	// Extensions is what `bintrail status` found about DuckDB extension files
+	// on the machine it runs on (#3683), or nil when the caller did not look:
+	// the console and the MCP status tool do not, because the file that
+	// matters is on the host that runs the copy, which need not be theirs.
+	// Informational only; nothing loads these extensions yet.
+	Extensions []duckdbext.Result `json:"-"`
 }
 
 // BaselineInfo holds metadata about a discovered baseline Parquet file.
@@ -1043,6 +1050,21 @@ func (d *StatusData) Write(w io.Writer) {
 		writeBaselinesUnavailable(w, d.BaselinesErr)
 	}
 	writeBaselines(w, d.Baselines)
+	writeExtensions(w, d.Extensions)
+}
+
+// writeExtensions prints what was found about DuckDB extension files on this
+// machine (#3683), one line each, or nothing when the caller did not look.
+func writeExtensions(w io.Writer, exts []duckdbext.Result) {
+	if len(exts) == 0 {
+		return
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "=== DuckDB extensions (this machine) ===")
+	for _, e := range exts {
+		fmt.Fprintf(w, "  %s: %s\n", e.Name, e.Summary())
+	}
+	fmt.Fprintln(w, "  Nothing in this version loads them; listed for information only.")
 }
 
 // writeBaselinesUnavailable renders a visible Baselines block when the
@@ -1103,7 +1125,7 @@ func (d *StatusData) WriteJSON(w io.Writer) error {
 		v := d.TableCapture.View(d.TableVisible)
 		tables = &v
 	}
-	return writeStatusJSONFull(w, d.Files, d.Parts, d.Archives, d.Coverage, d.Servers, d.Stream, d.Baselines, d.BaselinesUnavailable, d.StreamErr, d.ArchivesErr, d.CoverageErr, tables, d.TableVisible, d.Retention)
+	return writeStatusJSONFull(w, d.Files, d.Parts, d.Archives, d.Coverage, d.Servers, d.Stream, d.Baselines, d.BaselinesUnavailable, d.StreamErr, d.ArchivesErr, d.CoverageErr, tables, d.TableVisible, d.Extensions, d.Retention)
 }
 
 // WriteStatus writes a multi-section status report (Servers, Stream, Indexed Files, Partitions, Archives, Coverage, Summary) to w.
@@ -1565,12 +1587,12 @@ func Truncate(s string, n int) string {
 
 // WriteStatusJSON writes the status data as a JSON object to w.
 func WriteStatusJSON(w io.Writer, files []IndexStateRow, parts []PartitionStat, archives *ArchiveStats, coverage *CoverageInfo, servers []ServerInfo, stream *StreamStateInfo) error {
-	return writeStatusJSONFull(w, files, parts, archives, coverage, servers, stream, nil, false, nil, nil, nil, nil, nil)
+	return writeStatusJSONFull(w, files, parts, archives, coverage, servers, stream, nil, false, nil, nil, nil, nil, nil, nil)
 }
 
 // tableVisible scopes the capture-health table names (#1452); nil renders the
 // ledger verbatim. See StatusData.TableVisible.
-func writeStatusJSONFull(w io.Writer, files []IndexStateRow, parts []PartitionStat, archives *ArchiveStats, coverage *CoverageInfo, servers []ServerInfo, stream *StreamStateInfo, baselines []BaselineInfo, baselinesUnavailable bool, streamErr, archivesErr, coverageErr error, tables *TableCaptureView, tableVisible func(schema, table string) bool, retentions ...*RetentionInfo) error {
+func writeStatusJSONFull(w io.Writer, files []IndexStateRow, parts []PartitionStat, archives *ArchiveStats, coverage *CoverageInfo, servers []ServerInfo, stream *StreamStateInfo, baselines []BaselineInfo, baselinesUnavailable bool, streamErr, archivesErr, coverageErr error, tables *TableCaptureView, tableVisible func(schema, table string) bool, extensions []duckdbext.Result, retentions ...*RetentionInfo) error {
 	var retention *RetentionInfo
 	if len(retentions) > 0 {
 		retention = retentions[0]
@@ -1832,6 +1854,10 @@ func writeStatusJSONFull(w io.Writer, files []IndexStateRow, parts []PartitionSt
 		// leaves out (#1802), already scoped to the reader. Absent when the
 		// caller did not load it.
 		TableCapture *TableCaptureView `json:"table_capture,omitempty"`
+		// DuckDBExtensions: what `bintrail status` found about DuckDB
+		// extension files on its own machine (#3683). Absent when the caller
+		// did not look.
+		DuckDBExtensions []duckdbext.Result `json:"duckdb_extensions,omitempty"`
 	}
 
 	jf := make([]jsonFile, len(files))
@@ -1884,7 +1910,7 @@ func writeStatusJSONFull(w io.Writer, files []IndexStateRow, parts []PartitionSt
 		js = append(js, srv)
 	}
 
-	out := jsonSummary{Servers: js, Files: jf, Parts: jp, Total: total, Retention: retention, TableCapture: tables}
+	out := jsonSummary{Servers: js, Files: jf, Parts: jp, Total: total, Retention: retention, TableCapture: tables, DuckDBExtensions: extensions}
 	if stream != nil {
 		jstr := &jsonStream{
 			Mode:           stream.Mode,
