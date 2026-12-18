@@ -186,7 +186,12 @@ func rowString(m map[string]string) string {
 // newest table file (with a chain of two pairs).
 func stageZooChain(t *testing.T, root string, t0 time.Time, mutate func(*tableDeltaPublish)) string {
 	t.Helper()
-	base := writeStampedBaseline(t, root, t0)
+	return stageChainOver(t, root, writeStampedBaseline(t, root, t0), t0, mutate)
+}
+
+// stageChainOver is stageZooChain over a zoo base already written at t0.
+func stageChainOver(t *testing.T, root, base string, t0 time.Time, mutate func(*tableDeltaPublish)) string {
+	t.Helper()
 	cut := func(pos uint64) *query.BinlogPos { return &query.BinlogPos{File: "binlog.000009", Pos: pos} }
 	first, _, err := deltaWindow(t, root, base, t0, changeMap(ins(9, "nine"), upd(1, "one-v2")), t0.Add(time.Minute), cut(100), mutate)
 	if err != nil {
@@ -214,7 +219,21 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 		p.fold.LastEventID = uint64(400 + n)
 		p.ddlMark = fmt.Sprintf("ddl-%d", n)
 	}
-	base := stageZooChain(t, root, t0, mark)
+	// A dump's footer, so the source read is on record and B''s count of
+	// folds since it can be checked.
+	zrows, znulls := zooRows()
+	var rows []map[string]string
+	for i, r := range zrows {
+		m := map[string]string{}
+		for j, c := range zooColumns(t) {
+			if !znulls[i][j] {
+				m[c.Name] = r[j]
+			}
+		}
+		rows = append(rows, m)
+	}
+	dump := writeBaseAt(t, root, t0, zooCreateTableSQL, rows, map[string]string{baseline.MetaKeySnapshotProducer: baseline.ProducerDump})
+	base := stageChainOver(t, root, dump, t0, mark)
 	bmeta, err := baseline.ReadParquetMetadata(base)
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +256,9 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRead := baseline.ChainSourceRead(bmeta, &pairN).Next()
+	if !wantRead.Known() || wantRead.Folds != 3 {
+		t.Fatalf("fixture: the source read is %+v, want known and three folds (two pairs, then B')", wantRead)
+	}
 	for _, c := range []struct {
 		name      string
 		got, want any
