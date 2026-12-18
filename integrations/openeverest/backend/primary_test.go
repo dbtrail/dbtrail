@@ -200,9 +200,9 @@ func TestStatusPGPoolerNoDerivation(t *testing.T) {
 		{"proxy with zero replicas", "provider-percona-postgresql", familyPostgres, map[string]any{"proxy": map[string]any{"type": "pgbouncer", "replicas": 0}}},
 		{"no proxy block", "provider-percona-postgresql", familyPostgres, map[string]any{"engine": map[string]any{"replicas": 1}}},
 		{"no components", "provider-percona-postgresql", familyPostgres, nil},
-		{"proxy of another type", "provider-percona-postgresql", familyPostgres, map[string]any{"proxy": map[string]any{"type": "haproxy", "replicas": 1}}},
-		{"replicas as a string", "provider-percona-postgresql", familyPostgres, map[string]any{"proxy": map[string]any{"type": "pgbouncer", "replicas": "1"}}},
-		{"components as a list", "provider-percona-postgresql", familyPostgres, []any{map[string]any{"type": "pgbouncer", "replicas": 1}}},
+		// A spec.components the plugin cannot read (another proxy type,
+		// replicas as a string, a list) is "unknown", which derives the
+		// primary on purpose: TestStatusPGPoolerUnknown.
 		{"CloudNativePG", "provider-cloudnative-pg", familyPostgres, pgbouncerOn},
 		{"MySQL", "percona-xtradb-cluster", familyMySQL, pgbouncerOn},
 	}
