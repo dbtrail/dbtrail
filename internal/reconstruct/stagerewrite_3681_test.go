@@ -184,7 +184,7 @@ func rowString(m map[string]string) string {
 
 // zooChain writes the zoo base and two windows over it, and returns the
 // newest table file (with a chain of two pairs).
-func zooChain(t *testing.T, root string, t0 time.Time, mutate func(*tableDeltaPublish)) string {
+func stageZooChain(t *testing.T, root string, t0 time.Time, mutate func(*tableDeltaPublish)) string {
 	t.Helper()
 	base := writeStampedBaseline(t, root, t0)
 	cut := func(pos uint64) *query.BinlogPos { return &query.BinlogPos{File: "binlog.000009", Pos: pos} }
@@ -214,7 +214,7 @@ func TestStageRewrite_footerIsPairN_3681(t *testing.T) {
 		p.fold.LastEventID = uint64(400 + n)
 		p.ddlMark = fmt.Sprintf("ddl-%d", n)
 	}
-	base := zooChain(t, root, t0, mark)
+	base := stageZooChain(t, root, t0, mark)
 	bmeta, err := baseline.ReadParquetMetadata(base)
 	if err != nil {
 		t.Fatal(err)
@@ -321,7 +321,7 @@ func TestPlanRewrite_refusals_3681(t *testing.T) {
 	refused("S3", plan(RewritePlanInput{BasePath: "s3://bucket/x/mydb/orders.parquet"}), "S3")
 
 	root := t.TempDir()
-	chained := zooChain(t, root, t0, nil)
+	chained := stageZooChain(t, root, t0, nil)
 	refused("no key", plan(RewritePlanInput{BasePath: chained, PKCols: []metadata.ColumnMeta{}}), "no primary key")
 	refused("age", plan(RewritePlanInput{BasePath: chained, At: t0.Add(25 * time.Hour)}), "old")
 	refused("chain floor", plan(RewritePlanInput{BasePath: chained, ChainStartFloor: t0}), "too close to the oldest events")
@@ -380,7 +380,7 @@ func TestPlanRewrite_refusals_3681(t *testing.T) {
 
 	// Half a pair: the chain is set aside.
 	halfRoot := t.TempDir()
-	half := zooChain(t, halfRoot, t0, nil)
+	half := stageZooChain(t, halfRoot, t0, nil)
 	_, ups := baseline.TableDeltaPaths(half, 1)
 	if err := os.Remove(ups); err != nil {
 		t.Fatal(err)
@@ -400,7 +400,7 @@ func TestStageRewrite_diskRefusal_3681(t *testing.T) {
 	noCompaction(t)
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	base := zooChain(t, root, t0, nil)
+	base := stageZooChain(t, root, t0, nil)
 	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
@@ -478,7 +478,7 @@ func TestStageRewrite_damagedFileIsRefused_3681(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root, stages := t.TempDir(), t.TempDir()
-			base := zooChain(t, root, t0, nil)
+			base := stageZooChain(t, root, t0, nil)
 			prevWrite, prevCompare := stageAfterWrite, stageBeforeCompare
 			t.Cleanup(func() { stageAfterWrite, stageBeforeCompare = prevWrite, prevCompare })
 			damaged, compared := false, false
@@ -552,7 +552,7 @@ func TestStageRewrite_pinsTheChain_3681(t *testing.T) {
 	noCompaction(t)
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	base := zooChain(t, root, t0, nil) // pairs 0 and 1
+	base := stageZooChain(t, root, t0, nil) // pairs 0 and 1
 	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
@@ -746,7 +746,7 @@ func TestStageRewrite_twoAtOnce_3681(t *testing.T) {
 	noCompaction(t)
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	base := zooChain(t, root, t0, nil)
+	base := stageZooChain(t, root, t0, nil)
 	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
