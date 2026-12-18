@@ -33,9 +33,14 @@ import (
 //
 // Who touches a stage directory, and with what lock: StageRewrite (step 4's
 // job) is the only writer of a finished name, and it writes one only by an
-// atomic rename of finished work; the refresh's goroutine for that one table
-// is the only remover. The two never edit the same file. A refresh lists the
-// table's staging directory once, adopts only a directory whose name is
+// atomic rename of finished work; the only other thing it removes under a
+// final name is a directory without _SUCCESS, which a refresh never adopts.
+// The refresh's goroutine for that one table is the only remover of a
+// finished stage. No lock is shared: the rename is what makes a stage appear
+// whole, and two refreshes of one table do not run at once. A stage renamed
+// into place after the refresh listed the directory is seen by the next one.
+// A refresh lists the table's staging directory once, adopts only a directory
+// whose name is
 // stageDirName for the table's current chain and pair, and leaves every name
 // that is not stage-shaped alone: StageRewrite's working directories live in
 // the same directory, locked, while it folds.
