@@ -380,7 +380,6 @@ func TestTailRelisterListsWhatAStatementReads_3682(t *testing.T) {
 		t.Fatalf("the follower's listing is not a statement's:\n got  %+v\n want %+v", got, in.Baselines)
 	}
 
-
 	// A refresh publishes a newer snapshot (the base linked into it, as a
 	// refresh links it) and no statement reads it: the follower moves the
 	// ask onto exactly the cut the next statement asks for.
