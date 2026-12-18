@@ -310,11 +310,13 @@ func adoptByIDRig(t *testing.T, stage bool) (r *floorRig, T time.Time, stages, d
 // An adoption over a chain read by id (#3497): the window from pair 1 is read
 // by id from pair 1's cut by id. A change capture indexed after that cut
 // whose position sorts before pair 1's anchor (another node's lower-numbered
-// file) is applied, the changes pair 1 already holds are not applied again,
-// and pair 0 of the new chain records the run's cut by id.
+// file) is applied, the row pair 1 holds stays as pair 1 left it, and pair 0
+// of the new chain records the run's cut by id.
 func TestReconstructParquet_adoptionReadsTheWindowByID_3681(t *testing.T) {
 	r, T, stages, stage := adoptByIDRig(t, true)
-	insertEventAt(t, r.db, r.schema, "orders", "binlog.000007", 30, 1000, T.Add(62*time.Minute), "3", `{"id":3,"status":"late"}`)
+	// Another node's file, numbered below every file pair 1 saw: by position
+	// it sorts before pair 1's anchor, by id it is after pair 1's cut.
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000005", 30, 900, T.Add(62*time.Minute), "3", `{"id":3,"status":"late"}`)
 	base, rep, err := r.refreshWith(T.Add(65*time.Minute), true, false, func(c *reconstruct.FullTableConfig) { c.StagedRoot = stages })
 	if err != nil {
 		t.Fatalf("adopting refresh: %v", err)
@@ -322,8 +324,8 @@ func TestReconstructParquet_adoptionReadsTheWindowByID_3681(t *testing.T) {
 	if rep.DeltaStagedAdopted != stage || rep.DeltaSeq != 0 {
 		t.Fatalf("report = %+v, want the stage adopted", rep)
 	}
-	// By position from the anchor of B' (binlog.000009:5100) event 30 is before
-	// it and 3 stays shipped; event 18, applied again after 20, makes 2 Z.
+	// Read by position from the anchor of B', event 30 is before it: 3 would
+	// stay shipped, or the read be refused.
 	if got, want := lagState(t, base, true), []string{"1=A", "2=D", "3=late"}; !equalStrings(got, want) {
 		t.Fatalf("published %v, want %v", got, want)
 	}
