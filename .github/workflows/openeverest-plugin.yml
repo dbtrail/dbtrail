@@ -1,0 +1,71 @@
+# Tests the DBTrail plugin for OpenEverest (integrations/openeverest): its Go
+# backend (a module of its own, which the root `go test ./...` does not
+# reach), its React tab, and its Helm chart. It runs only when the plugin or
+# this file changes.
+name: openeverest-plugin
+
+on:
+  push:
+    branches: [main]
+    paths: ['integrations/openeverest/**', '.github/workflows/openeverest-plugin.yml']
+  pull_request:
+    paths: ['integrations/openeverest/**', '.github/workflows/openeverest-plugin.yml']
+
+concurrency:
+  group: openeverest-plugin-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: integrations/openeverest/backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: integrations/openeverest/backend/go.mod
+          cache-dependency-path: integrations/openeverest/backend/go.sum
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "not gofmt-ed: $out"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -race -count=1 ./...
+
+  frontend:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: integrations/openeverest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      # tsc, then the bundle the backend embeds.
+      - run: npm run build
+
+  chart:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.1
+      - name: Lint, render, and refuse removed values
+        run: bash integrations/openeverest/chart/test.sh

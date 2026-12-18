@@ -45,7 +45,8 @@ func OpenSnapshotCopy(ctx context.Context, runner *sqlsandbox.Runner, snapshotDi
 	if err != nil {
 		return nil, err
 	}
-	script, ok, err := views.GenerateSnapshotViews(ctx, abs, filepath.ToSlash(abs))
+	// ToRun: the sandbox executes the script, so it carries no comments.
+	script, ok, err := views.GenerateSnapshotViewsToRun(ctx, abs, filepath.ToSlash(abs))
 	if err != nil {
 		return nil, fmt.Errorf("views for %s: %w", abs, err)
 	}

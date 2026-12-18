@@ -10,6 +10,13 @@ image:
 # index-password, web-password and port-password. Needed with a tool that
 # renders the chart without reading the cluster (helm template, Argo CD): the
 # chart would make new passwords each time. index-password: letters and digits.
+# monitoring-token, the web interface's read-only token for monitoring
+# programs, is optional: without it the token is off (an error in the log
+# says so) and everything else starts as usual. Add it and restart dbtrail-0
+# to turn it on.
+# Without existingSecret, such a tool also makes a new monitoring token each
+# time, and the web interface reads it only when dbtrail-0 starts: programs
+# get 401 until then.
 existingSecret: ""
 
 # Capture, snapshots and the web interface.

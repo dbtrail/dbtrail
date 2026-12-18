@@ -164,6 +164,26 @@ ambiguous between the database and the schema and the load stops with
 Before #2013 the views were called `state_<schema>_<table>` (`state_shop_orders`).
 Those names are gone; regenerate the file and use the source names.
 
+### Comments on the views
+
+The file ends with `COMMENT ON VIEW` and `COMMENT ON COLUMN` statements. They
+say what each view holds: a table view has the rows at one point in time and
+no history, and a row removed by a `DELETE` statement is found in `events` as a
+`DELETE` with the old row in `row_before` (rows removed by `TRUNCATE`, or by a
+foreign-key cascade on a source that does not log the cascaded rows, are not
+there). When `events` reads only the archives, or only the index, the comments
+say what it may be missing. The `events` columns you filter on (`event_type`,
+`schema_name`, `table_name`, `pk_values`, the JSON row images) say how to read
+them. Tools and assistants that read DuckDB comments to write SQL pick these
+up; you can read them yourself:
+
+```sql
+SELECT schema_name, view_name, comment FROM duckdb_views() WHERE comment IS NOT NULL;
+SELECT table_name, column_name, comment FROM duckdb_columns() WHERE comment IS NOT NULL;
+```
+
+They run after every view is created, so a comment that fails costs no view.
+
 ### Several servers in one DuckDB session
 
 A view is named after its schema and table, not after its server. Load the

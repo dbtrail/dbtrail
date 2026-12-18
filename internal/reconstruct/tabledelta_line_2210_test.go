@@ -31,6 +31,10 @@ func TestChainCompactReason_line(t *testing.T) {
 	if got := reason(24<<20 - 1); !strings.Contains(got, "(24 MB) passed 23 MB, the most a refresh leaves beside a table for SQL on the copy") {
 		t.Errorf("past the line: %q", got)
 	}
+	// The line is a size rule, not a hard reason (#3681).
+	if got := chainHardReason(prev, nil, at, true, "", time.Time{}, time.Time{}); got != "" {
+		t.Errorf("hard reason past the line: %q", got)
+	}
 }
 
 // Through real windows: the rule weighs every pair's upserts, not the last

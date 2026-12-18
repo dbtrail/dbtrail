@@ -52,6 +52,10 @@ func TestTableDeltaCompactReason_chainStartFloor(t *testing.T) {
 		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%s: reason = %q, want it to contain %q (%s)", c.name, got, c.want, c.why)
 		}
+		// A floor is a hard reason (#3681): the same text without the size rules.
+		if hard := chainHardReason(c.prev, nil, at, true, "", c.floor, start); hard != got {
+			t.Errorf("%s: hard reason = %q, want %q", c.name, hard, got)
+		}
 	}
 }
 

@@ -1,0 +1,382 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const dbtrailRequestTimeout = 5 * time.Second
+
+// dbtrailServer is the part of a saved server (GET /api/servers) the plugin
+// reads. The web interface never sends passwords there.
+type dbtrailServer struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Flavor     string `json:"flavor"`
+	HasSource  bool   `json:"has_source"`
+	SourceHost string `json:"source_host"`
+	SourcePort string `json:"source_port"`
+	// SourceDatabase is the database a PostgreSQL server captures from.
+	SourceDatabase string `json:"source_database"`
+}
+
+// monitorStatus is a server's capture state (GET /api/servers/{id}/monitor).
+// The fields are DBTrail's MonitorStatus (internal/console/monitor.go).
+type monitorStatus struct {
+	State     string `json:"state"`
+	LastError string `json:"last_error,omitempty"`
+	Since     string `json:"since,omitempty"`
+	// Retrying: a failed capture DBTrail retries by itself. False on a
+	// failed one, it gave up or never started: it waits for a manual start.
+	Retrying bool `json:"retrying,omitempty"`
+	// Phase names the startup step a pending capture is in, PhaseDetail
+	// qualifies it.
+	Phase       string `json:"phase,omitempty"`
+	PhaseDetail string `json:"phase_detail,omitempty"`
+}
+
+// dbtrailClient reads DBTrail's web interface with its read-only monitoring
+// token, sent as Authorization: Bearer on every request. The token holds
+// servers:read and status:read and only GET requests, which is all the
+// plugin sends. There is no login and no session.
+type dbtrailClient struct {
+	base  string
+	token string
+	// namespace and release name DBTrail's installation, for the command
+	// that reads its token in the 401 message ("" when unknown).
+	namespace, release string
+	http               *http.Client
+}
+
+func newDBTrailClient(base, token string) *dbtrailClient {
+	return &dbtrailClient{
+		base:  strings.TrimRight(base, "/"),
+		token: token,
+		http: &http.Client{
+			Timeout: dbtrailRequestTimeout,
+			// A redirect is answered, not followed: the token goes only to
+			// dbtrail.url, and the tab says where DBTrail pointed instead.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
+// notAPI is a 200 that is not DBTrail's web interface answering: another
+// service behind dbtrail.url, or a proxy's page.
+func (c *dbtrailClient) notAPI(path string) error {
+	return fmt.Errorf("DBTrail's web interface at %s answered something that is not its API to GET %s: check that dbtrail.url names DBTrail's web interface", c.base, path)
+}
+
+// errDBTrailToken is the web interface refusing the token (HTTP 401).
+var errDBTrailToken = errors.New("DBTrail's web interface refused the plugin's monitoring token")
+
+// monitoringToken checks the token the plugin was given and returns it
+// without the spaces and line breaks around it: a value read from a file
+// usually ends in a line break, and DBTrail trims its own copy the same way.
+// A token with a space, a control character or a non-ASCII character inside
+// it could never be sent as an HTTP header, or never match.
+func monitoringToken(value string) (string, error) {
+	t := strings.TrimSpace(value)
+	if t == "" {
+		return "", errors.New("DBTRAIL_URL is set and DBTRAIL_TOKEN is empty: the plugin needs DBTrail's monitoring token " +
+			"(the key monitoring-token of the Secret of DBTrail's chart, copied into the plugin's Secret dbtrail.tokenSecret)")
+	}
+	for _, r := range t {
+		if r <= ' ' || r >= utf8.RuneSelf || r == 0x7f {
+			return "", errors.New("DBTRAIL_TOKEN has a space, a line break or a character other than printable ASCII inside it; " +
+				"DBTrail's monitoring token is one word of letters and digits")
+		}
+	}
+	return t, nil
+}
+
+// readTokenCommand is the command that prints DBTrail's monitoring token,
+// with placeholders for what the plugin does not know.
+func (c *dbtrailClient) readTokenCommand() string {
+	ns, rel := c.namespace, c.release
+	if ns == "" {
+		ns = "<namespace>"
+	}
+	if rel == "" {
+		rel = "<release>"
+	}
+	return fmt.Sprintf("kubectl -n %s get secret %s -o jsonpath='{.data.monitoring-token}' | base64 -d", shellWord(ns), shellWord(rel))
+}
+
+// tokenRefused is the 401 message. A wrong token and a DBTrail too old to
+// know the monitoring token answer the same 401, so it names both.
+func (c *dbtrailClient) tokenRefused() error {
+	return fmt.Errorf("%w (HTTP 401). Either the token in the plugin's Secret (dbtrail.tokenSecret) is not DBTrail's, "+
+		"or this DBTrail does not support the monitoring token yet: 0.171.0 and earlier do not, so upgrade DBTrail. "+
+		"Read DBTrail's token with: %s "+
+		"(the Secret is named after DBTrail's release unless its chart sets existingSecret). "+
+		"If it prints nothing, DBTrail's Secret has no monitoring token: upgrade DBTrail's chart, or add the key to your own Secret. "+
+		"Put the value in the plugin's Secret and restart the plugin.",
+		errDBTrailToken, c.readTokenCommand())
+}
+
+// consoleMessage is the "error" field of a web interface's JSON error,
+// cut to one line of a few hundred characters; "" when there is none.
+func consoleMessage(body io.Reader) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.NewDecoder(io.LimitReader(body, 1<<14)).Decode(&e) != nil {
+		return ""
+	}
+	msg := strings.Join(strings.Fields(e.Error), " ")
+	if len(msg) > 300 {
+		msg = strings.ToValidUTF8(msg[:300], "") + "..."
+	}
+	return msg
+}
+
+// get reads path with the token. A 401 is final: the token does not change
+// while the plugin runs, so asking again would only be refused again.
+func (c *dbtrailClient) get(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		// The URL is the configured one; the error is the transport's and
+		// carries no header, so the token never reaches the log.
+		log.Printf("dbtrail GET %s: %v", path, err)
+		switch {
+		case ctx.Err() != nil:
+			return fmt.Errorf("%w, waiting for DBTrail's web interface", errPluginTimeout)
+		case certFailure(err):
+			return fmt.Errorf("DBTrail's web interface at %s presents a certificate the plugin does not trust, so the plugin did not send it the token", c.base)
+		}
+		return fmt.Errorf("DBTrail's web interface does not answer at %s", c.base)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out); err != nil {
+			log.Printf("dbtrail GET %s: the answer does not decode: %v", path, err)
+			return c.notAPI(path)
+		}
+		return nil
+	case resp.StatusCode == http.StatusUnauthorized:
+		return c.tokenRefused()
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		where := strings.Join(strings.Fields(resp.Header.Get("Location")), "")
+		if len(where) > 200 {
+			where = strings.ToValidUTF8(where[:200], "") + "..."
+		}
+		text := fmt.Sprintf("DBTrail's web interface at %s answered GET %s with a redirect (HTTP %d)", c.base, path, resp.StatusCode)
+		if where != "" {
+			text += " to " + where
+		}
+		return errors.New(text + ". The plugin does not follow redirects, so its token goes only to dbtrail.url: set dbtrail.url to DBTrail's web interface itself")
+	}
+	msg := consoleMessage(resp.Body)
+	text := fmt.Sprintf("DBTrail's web interface answered %d to GET %s", resp.StatusCode, path)
+	if msg != "" {
+		text += ": " + msg
+	}
+	if resp.StatusCode == http.StatusNotFound && path == "/api/servers" {
+		text += ". Check that dbtrail.url names DBTrail's web interface"
+	}
+	return errors.New(text)
+}
+
+func (c *dbtrailClient) servers(ctx context.Context) ([]dbtrailServer, error) {
+	// An answer without "servers" is not DBTrail's list, and must not read
+	// as a DBTrail that records nothing.
+	var raw map[string]json.RawMessage
+	if err := c.get(ctx, "/api/servers", &raw); err != nil {
+		return nil, err
+	}
+	list, ok := raw["servers"]
+	if !ok {
+		return nil, c.notAPI("/api/servers")
+	}
+	var servers []dbtrailServer
+	if err := json.Unmarshal(list, &servers); err != nil {
+		log.Printf("dbtrail GET /api/servers: %v", err)
+		return nil, c.notAPI("/api/servers")
+	}
+	return servers, nil
+}
+
+func (c *dbtrailClient) monitor(ctx context.Context, id string) (monitorStatus, error) {
+	path := "/api/servers/" + url.PathEscape(id) + "/monitor"
+	var out struct {
+		Monitor *monitorStatus `json:"monitor"`
+	}
+	if err := c.get(ctx, path, &out); err != nil {
+		return monitorStatus{}, err
+	}
+	if out.Monitor == nil {
+		return monitorStatus{}, c.notAPI(path)
+	}
+	return *out.Monitor, nil
+}
+
+// normHost reduces a host to compare it: lower case, no trailing dot, and a
+// Service name without the cluster suffix, so the forms one Service is
+// reached by compare equal. A name with no dot is taken as a Service in ns.
+func normHost(host, ns string) string {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || net.ParseIP(strings.Trim(h, "[]")) != nil {
+		return h
+	}
+	h = strings.TrimSuffix(h, ".cluster.local")
+	h = strings.TrimSuffix(h, ".svc")
+	if !strings.Contains(h, ".") && ns != "" {
+		h += "." + strings.ToLower(ns)
+	}
+	return h
+}
+
+func defaultPort(family string) string {
+	if family == familyPostgres {
+		return "5432"
+	}
+	return "3306"
+}
+
+// qualified says whether a host names its namespace (or is an address).
+func qualified(host string) bool {
+	h := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	return strings.Contains(h, ".") || net.ParseIP(strings.Trim(h, "[]")) != nil
+}
+
+// matchTarget is the instance a saved server is compared with.
+type matchTarget struct {
+	host, port, family string
+	// instanceNS is the instance's namespace, which completes an unqualified
+	// host OpenEverest publishes for it.
+	instanceNS string
+	// dbtrailNS is DBTrail's namespace, which completes an unqualified host
+	// saved in DBTrail (DBTrail's pods resolve it there). "" when unknown.
+	dbtrailNS string
+	// database narrows PostgreSQL servers: capture is per database.
+	database string
+}
+
+// matchServers returns the saved servers that capture from the target's
+// host:port. unsure is true when a saved host has no namespace and DBTrail's
+// is unknown, so the match is a guess.
+func matchServers(servers []dbtrailServer, t matchTarget) (out []dbtrailServer, unsure bool) {
+	want := normHost(t.host, t.instanceNS)
+	if want == "" {
+		return nil, false
+	}
+	port := t.port
+	if port == "" {
+		port = defaultPort(t.family)
+	}
+	for _, s := range servers {
+		if !s.HasSource {
+			continue
+		}
+		guess := false
+		got := normHost(s.SourceHost, t.dbtrailNS)
+		if !qualified(s.SourceHost) && t.dbtrailNS == "" {
+			// Its namespace is DBTrail's, which is unknown: compare names.
+			got = normHost(s.SourceHost, "")
+			guess = got != "" && strings.SplitN(want, ".", 2)[0] == got
+			if !guess {
+				continue
+			}
+		} else if got != want {
+			continue
+		}
+		sp := s.SourcePort
+		if sp == "" {
+			sp = defaultPort(t.family)
+		}
+		if sp != port {
+			continue
+		}
+		// A server that captures another database of the same PostgreSQL
+		// instance does not capture this one, however many there are.
+		if t.family == familyPostgres && t.database != "" && s.SourceDatabase != "" && s.SourceDatabase != t.database {
+			continue
+		}
+		out = append(out, s)
+		unsure = unsure || guess
+	}
+	return out, unsure
+}
+
+// otherDatabases are the databases of the saved PostgreSQL servers that
+// capture from the target's host and port but another database, sorted and
+// without repeats: the ones matchServers leaves out only for the database.
+func otherDatabases(servers []dbtrailServer, t matchTarget) []string {
+	if t.family != familyPostgres || t.database == "" {
+		return nil
+	}
+	everyDB := t
+	everyDB.database = ""
+	var out []string
+	for _, s := range servers {
+		// One server at a time: a match that is only a guess (a host with no
+		// namespace while DBTrail's is unknown) is not said as a fact.
+		found, unsure := matchServers([]dbtrailServer{s}, everyDB)
+		if len(found) == 1 && !unsure && s.SourceDatabase != "" && s.SourceDatabase != t.database && !slices.Contains(out, s.SourceDatabase) {
+			out = append(out, s.SourceDatabase)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// shellWord quotes s for a POSIX shell when it needs it.
+func shellWord(s string) string {
+	if plainWord.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// conninfoValue quotes a libpq connection string value when it needs it.
+func conninfoValue(s string) string {
+	if plainWord.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", `\'`) + "'"
+}
+
+// portLine is the client command that reaches DBTrail's port for server,
+// from a pod of the cluster, as the DBTrail docs print it for Kubernetes.
+func portLine(family, namespace, portHost, server string) string {
+	if namespace == "" {
+		namespace = "<namespace>"
+	}
+	switch family {
+	case familyPostgres:
+		if portHost == "" {
+			portHost = "<release>-postgres"
+		}
+		conninfo := fmt.Sprintf("host=%s port=5433 dbname=%s user=dbtrail_connect sslmode=require", conninfoValue(portHost), conninfoValue(server))
+		return fmt.Sprintf("kubectl -n %s run psql --rm -it --image=postgres:17 -- psql %s", shellWord(namespace), shellWord(conninfo))
+	case familyMySQL:
+		if portHost == "" {
+			portHost = "<release>-mysql"
+		}
+		return fmt.Sprintf("kubectl -n %s run client --rm -it --image=mysql:8.4.9 -- mysql -h %s -P 3309 -u %s -p",
+			shellWord(namespace), shellWord(portHost), shellWord(server))
+	}
+	return ""
+}
