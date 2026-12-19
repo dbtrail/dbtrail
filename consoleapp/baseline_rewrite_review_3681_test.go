@@ -670,8 +670,10 @@ func TestRewriteJob_aLastingFailureWarnsOncePerStreak(t *testing.T) {
 // when neither is set; and only the job asked for with table deltas off says
 // so at boot.
 func TestRewriteJobFlag_reachesTheSupervisor(t *testing.T) {
-	prevJob, prevDeltas := upBaselineRewriteJob, upBaselineTableDeltas
-	t.Cleanup(func() { upBaselineRewriteJob, upBaselineTableDeltas = prevJob, prevDeltas })
+	prevJob, prevDeltas, prevAsked := upBaselineRewriteJob, upBaselineTableDeltas, upBaselineRewriteJobAsked
+	t.Cleanup(func() {
+		upBaselineRewriteJob, upBaselineTableDeltas, upBaselineRewriteJobAsked = prevJob, prevDeltas, prevAsked
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	for _, tc := range []struct {
@@ -705,16 +707,18 @@ func TestRewriteJobFlag_reachesTheSupervisor(t *testing.T) {
 			if got := newBaselineSupervisorFromConfig(ctx, t.TempDir(), nil).rewriteJob; got != tc.want {
 				t.Errorf("rewriteJob = %v, want %v (env %q, flag %q)", got, tc.want, tc.env, tc.flag)
 			}
-			if asked := tc.env != "" || tc.flag != ""; upBaselineRewriteJobAsked != asked {
+			asked := tc.env != "" || tc.flag != ""
+			if upBaselineRewriteJobAsked != asked {
 				t.Errorf("asked = %v, want %v (env %q, flag %q)", upBaselineRewriteJobAsked, asked, tc.env, tc.flag)
+			}
+			if got := newBaselineSupervisorFromConfig(ctx, t.TempDir(), nil).rewriteJobAsked; got != asked {
+				t.Errorf("supervisor rewriteJobAsked = %v, want %v", got, asked)
 			}
 		})
 	}
 	// The boot Warn is for an operator who asked for the job with table
 	// deltas off. On by default, the job is not asked for by someone who only
 	// turned table deltas off, and warning them about it would be noise.
-	prevAsked := upBaselineRewriteJobAsked
-	t.Cleanup(func() { upBaselineRewriteJobAsked = prevAsked })
 	for _, tc := range []struct {
 		job, asked, deltas, warn bool
 	}{

@@ -396,7 +396,13 @@ func (s *baselineSupervisor) rewriteStaging(req refreshRequest, interval time.Du
 		s.rewriteNoBound[key] = true
 		s.mu.Unlock()
 		if !said {
-			slog.Warn("rewrite job: not run after refreshes at this interval: no rewrite staged outside the refresh could be taken in time, so these refreshes rewrite tables as before; refreshes of the server at a shorter interval are not affected",
+			// Warn when the operator asked for the job; on by default it is
+			// news, not a problem: these refreshes run as they always have.
+			level := slog.LevelInfo
+			if s.rewriteJobAsked {
+				level = slog.LevelWarn
+			}
+			slog.Log(context.Background(), level, "rewrite job: not run after refreshes at this interval: no rewrite staged outside the refresh could be taken in time, so these refreshes rewrite tables as before; refreshes of the server at a shorter interval are not affected",
 				"server", req.ServerName, "id", req.ServerID, "interval", interval.String(),
 				"bound", fmt.Sprintf("an interval plus %s must stay under %s", rewriteJobAllowance, reconstruct.TableDeltaMaxAge))
 		}

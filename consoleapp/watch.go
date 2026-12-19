@@ -1293,6 +1293,7 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 	sup.reg = reg
 	sup.tableDeltas = upBaselineTableDeltas
 	sup.rewriteJob = upBaselineRewriteJob
+	sup.rewriteJobAsked = upBaselineRewriteJobAsked
 	if line := rewriteJobBootLine(upBaselineRewriteJob && upBaselineRewriteJobAsked, upBaselineTableDeltas); line != "" {
 		slog.Warn(line)
 	}
