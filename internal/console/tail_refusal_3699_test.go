@@ -1,8 +1,10 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -244,4 +246,72 @@ func TestTailRefusal_3699(t *testing.T) {
 		}
 		assertHeldIsCounted(t, k)
 	})
+}
+
+// keysPanicTail panics at its second Keys: the build's own judge asks once
+// for its one page, install asks again.
+type keysPanicTail struct {
+	tailTable
+	n int
+}
+
+func (t *keysPanicTail) Keys() int {
+	if t.n++; t.n >= 2 {
+		panic("Keys at install")
+	}
+	return t.tailTable.Keys()
+}
+
+// keysPanicIndex hands out keysPanicTail tails.
+type keysPanicIndex struct{ *fakeIndex }
+
+func (f *keysPanicIndex) Start(ctx context.Context, t views.BaselineTable) (tailTable, string, error) {
+	tail, why, err := f.fakeIndex.Start(ctx, t)
+	if tail == nil {
+		return tail, why, err
+	}
+	return &keysPanicTail{tailTable: tail}, why, err
+}
+
+// lockedBuffer is a log destination a build goroutine writes to.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestTailBuild_panicAfterInstallIsSaid_3699: a panic once install took the
+// build out of builds is recovered by the build's goroutine, whose failBuild
+// finds it no longer current. It must still be said, at Error, with its
+// stack: before, nothing was logged.
+func TestTailBuild_panicAfterInstallIsSaid_3699(t *testing.T) {
+	logs := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	f := &fakeIndex{}
+	f.add("orders", "1")
+	k := newTailKeeper(&keysPanicIndex{f}, t.TempDir(), tailBudget{Keys: 100}, time.Minute, time.Hour)
+	k.retryMin, k.retryMax = 0, 0
+	if _, err := k.refresh(context.Background(), []views.BaselineTable{keeperTable("orders")}); err != nil {
+		t.Fatal(err)
+	}
+	k.settle()
+	out := logs.String()
+	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "after its build was installed") ||
+		!strings.Contains(out, "Keys at install") || !strings.Contains(out, "stack=") {
+		t.Fatalf("a panic after install was not said at Error with its stack; logs:\n%s", out)
+	}
 }

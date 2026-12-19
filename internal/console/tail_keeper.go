@@ -907,9 +907,11 @@ func (k *tailKeeper) retryWait(n int) time.Duration {
 }
 
 // install puts a finished build in, under k.mu: the tail it replaces is
-// dropped, a refusal stands until the table's next cut (one for want of
-// room in the bytes budget, on a keeper with roomRetry, until a later try
-// finds the room: roomRetryDue).
+// dropped, a refusal stands until the table's next cut or until no statement
+// asks for the table for idle (forgetIdle), when the next one builds it
+// again: on purpose, since some refusals pass (a budget other tails held, a
+// slow read). One for want of room in the bytes budget, on a keeper with
+// roomRetry, also ends when a later try finds the room (roomRetryDue).
 func (k *tailKeeper) install(key string, e *tailEntry) {
 	delete(k.builds, key)
 	k.drop(k.tables[key])
@@ -974,6 +976,13 @@ func (k *tailKeeper) failBuild(key string, b *tailBuild, t views.BaselineTable, 
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if !k.current(key, b) {
+		if stack != "" {
+			// A panic once the build was installed (install takes it out of
+			// builds first) or no longer wanted: nothing below says it, and
+			// it would never be seen.
+			slog.Error("Engine Routing: a table's tail stopped on a panic after its build was installed or no longer wanted",
+				"table", t.Schema+"."+t.Table, "error", err, "stack", stack)
+		}
 		if k.builds[key] == b {
 			delete(k.builds, key)
 		}
