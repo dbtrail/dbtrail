@@ -661,9 +661,11 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 		}
 		for key, evs := range byTable {
 			e := entries[key]
-			if e == nil {
+			if e == nil || e.refused != "" {
 				// Forgotten by an earlier table's judge in this page, to
-				// make room for it (makeRoomLocked).
+				// make room for it (makeRoomLocked), or refused by a later
+				// event of this page (another case of its name): a refused
+				// tail is let go (refuse).
 				continue
 			}
 			if err := e.tail.Apply(evs); err != nil {
@@ -905,9 +907,11 @@ func (k *tailKeeper) retryWait(n int) time.Duration {
 }
 
 // install puts a finished build in, under k.mu: the tail it replaces is
-// dropped, a refusal stands until the table's next cut (one for want of
-// room in the bytes budget, on a keeper with roomRetry, until a later try
-// finds the room: roomRetryDue).
+// dropped, a refusal stands until the table's next cut or until no statement
+// asks for the table for idle (forgetIdle), when the next one builds it
+// again: on purpose, since some refusals pass (a budget other tails held, a
+// slow read). One for want of room in the bytes budget, on a keeper with
+// roomRetry, also ends when a later try finds the room (roomRetryDue).
 func (k *tailKeeper) install(key string, e *tailEntry) {
 	delete(k.builds, key)
 	k.drop(k.tables[key])
@@ -927,7 +931,7 @@ func (k *tailKeeper) install(key string, e *tailEntry) {
 		// again now, under the lock, against what they hold.
 		why, judged = k.overBudgetLocked(key, e.tail), true
 	}
-	if judged && why != "" && e.tail.Keys() <= k.budget.Keys {
+	if judged && why != "" && e.tail != nil && e.tail.Keys() <= k.budget.Keys {
 		// Over a budget with its keys within theirs: the bytes budget
 		// (judge asks the keys first).
 		e.roomNeed = e.tail.Bytes()
@@ -972,6 +976,13 @@ func (k *tailKeeper) failBuild(key string, b *tailBuild, t views.BaselineTable, 
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if !k.current(key, b) {
+		if stack != "" {
+			// A panic once the build was installed (install takes it out of
+			// builds first) or no longer wanted: nothing below says it, and
+			// it would never be seen.
+			slog.Error("Engine Routing: a table's tail stopped on a panic after its build was installed or no longer wanted",
+				"table", t.Schema+"."+t.Table, "error", err, "stack", stack)
+		}
 		if k.builds[key] == b {
 			delete(k.builds, key)
 		}
@@ -1343,7 +1354,8 @@ func (k *tailKeeper) keysBudgetWhy() string {
 }
 
 // heldBytesLocked is the heap the tails of every table but except hold,
-// frozen ones included (they are served), refused ones not (they hold none).
+// frozen ones included (they are served), refused ones not (they hold none:
+// refuse lets the tail go).
 func (k *tailKeeper) heldBytesLocked(except string) int64 {
 	var n int64
 	for key, e := range k.tables {
@@ -1356,12 +1368,21 @@ func (k *tailKeeper) heldBytesLocked(except string) int64 {
 
 // refuse ends e's tail for why, said once: statements over the table read
 // its copy as of its snapshot until its next one, or until a later try
-// finds the room it was refused for (roomRetryDue).
+// finds the room it was refused for (roomRetryDue). The tail is let go and
+// its files retired (#3699): nothing reads a refused tail, and the bytes
+// budget counts none for it (heldBytesLocked), so one kept would be memory
+// held that no budget sees. Callers read what they need of the tail before
+// (install: roomNeed). A frozen tail refused (a build's catch-up froze it,
+// then met another case of its name) is no longer frozen: install would
+// otherwise take the budget that froze it for the reason, over a tail that
+// is gone.
 func (k *tailKeeper) refuse(e *tailEntry, why string) {
 	if e.refused != "" {
 		return
 	}
 	e.refused = why
+	e.tail, e.frozen, e.frozenWhy = nil, false, ""
+	k.retire(e)
 	slog.Info("Engine Routing: a table has no tail; statements over it read the copy as of its snapshot",
 		"table", e.table.Schema+"."+e.table.Table, "reason", why)
 }
