@@ -141,7 +141,7 @@ func TestSharedFolderProbe(t *testing.T) {
 	p := filepath.Join(shared, "v1.5.6", "linux_arm64", "spatial.duckdb_extension")
 
 	r := Probe("spatial", Options{Engine: arm})
-	want := "not installed: looked for " + p + "; DBTrail's installer without Docker puts the build for DuckDB v1.5.6 on linux_arm64 in this folder only for the programs of its packages, in /usr/bin, and only when it knows that DuckDB version; folder from the shared folder " + shared
+	want := "not installed: looked for " + p + "; DBTrail's installer without Docker puts the build for DuckDB v1.5.6 on linux_arm64 in this folder only for the programs of its packages, in /usr/bin, and only when it knows that DuckDB version. If its step \"Adding DuckDB's spatial extension\" said to run the installer again (no network, a full disk), doing that adds the file; folder from the shared folder " + shared
 	if r.State != StateMissing || r.Summary() != want {
 		t.Errorf("missing:\n got %s\nwant %s", r.Summary(), want)
 	}

@@ -163,17 +163,24 @@ func TestDefaultPathIsWhereDuckDBLooks(t *testing.T) {
 }
 
 // TestLoadsAnInstalledFile is for a machine install-server.sh set up: with
-// DBTRAIL_SPATIAL_LOAD_DIR naming the folder it wrote as duckdb-extension-dir,
-// the probe says found and DuckDB's own LOAD, with downloads off, takes the
-// file and runs a spatial function. Skipped when the variable is not set.
+// DBTRAIL_SPATIAL_LOAD_DIR naming the folder it wrote, taken as the shared
+// folder (the path DBTrail's programs take there, not an override), the
+// probe says found there and DuckDB's own LOAD, with downloads off, takes
+// the file and runs a spatial function. Skipped when the variable is not set.
 func TestLoadsAnInstalledFile(t *testing.T) {
 	dir := os.Getenv("DBTRAIL_SPATIAL_LOAD_DIR")
 	if dir == "" {
 		t.Skip("DBTRAIL_SPATIAL_LOAD_DIR is not set")
 	}
-	t.Setenv(duckdbext.DirEnv, dir)
-	if r := duckdbext.Probe("spatial", duckdbext.Options{Engine: Identify()}); r.State != duckdbext.StateFound {
+	t.Setenv(duckdbext.DirEnv, "")
+	prev := duckdbext.SetSystemDir(dir)
+	t.Cleanup(func() { duckdbext.SetSystemDir(prev) })
+	r := duckdbext.Probe("spatial", duckdbext.Options{Engine: Identify()})
+	if r.State != duckdbext.StateFound {
 		t.Fatalf("probe: %s", r.Summary())
+	}
+	if !strings.HasPrefix(r.From, duckdbext.FromSystem+" ") {
+		t.Fatalf("found it from %q, not from the shared folder", r.From)
 	}
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
@@ -194,5 +201,5 @@ func TestLoadsAnInstalledFile(t *testing.T) {
 	if got != "POINT (1 2)" {
 		t.Fatalf("ST_AsText(ST_Point(1, 2)) = %q", got)
 	}
-	t.Logf("loaded from %s: %s", dir, got)
+	t.Logf("%s; loaded from %s: %s", r.Summary(), r.From, got)
 }

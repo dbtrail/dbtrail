@@ -152,6 +152,12 @@ func TestServerSpatial_localFailures(t *testing.T) {
 			if r.exists(spatialPath(t, "linux_amd64")) {
 				t.Errorf("a file was left where doctor looks")
 			}
+			if strings.Contains(r.out, "stub failure") {
+				t.Errorf("a command's own words reached the screen:\n%s", r.out)
+			}
+			if l := spatialLog(t, r); !strings.Contains(l, "warning: "+c.says) {
+				t.Errorf("the install log does not have the warning below the separator:\n%s", l)
+			}
 			if l := leftovers(t, r.root); len(l) > 0 {
 				t.Errorf("left behind: %v", l)
 			}
@@ -362,4 +368,171 @@ func TestServerSpatial_readsAReleaseBuild(t *testing.T) {
 	if run, err := exec.Command(bin).Output(); err != nil || string(run) != goModEngine(t) {
 		t.Errorf("the program itself says %q, %v", run, err)
 	}
+}
+
+// spatialLog is what the install log holds below the spatial step's last
+// separator line.
+func spatialLog(t *testing.T, r serverRun) string {
+	t.Helper()
+	log := r.file(t, "var/log/dbtrail-install.log")
+	i := strings.LastIndex(log, "\n== spatial extension ==\n")
+	if i < 0 {
+		t.Fatalf("the install log has no spatial separator:\n%s", log)
+	}
+	return log[i:]
+}
+
+// Failures of the folder step's own commands, and a /var or /var/lib that
+// is not root's alone: each one is said, the install log has the same words
+// below the step's separator, and the installation finishes.
+func TestServerSpatial_folderFailures(t *testing.T) {
+	const where = "(why is in /var/log/dbtrail-install.log, below the last line == spatial extension ==)"
+	gone := func(a, why string) string {
+		return a + " is not a folder only root can change (" + why + "), so DuckDB's spatial extension was not put in /var/lib/dbtrail-duckdb."
+	}
+	dir := filepath.Dir(spatialPath(t, "linux_amd64"))
+	for _, c := range []struct {
+		name  string
+		rerun bool // over a folder a first run made
+		setup func(t *testing.T, root string)
+		env   string
+		says  string
+		later bool // says a re-run adds it
+	}{
+		{name: "the modes cannot be set", rerun: true, env: "STUB_FAIL_CHMOD=0755",
+			says: "could not set the modes in /var/lib/dbtrail-duckdb " + where + ", so DuckDB's spatial extension was not added.", later: true},
+		{name: "the folder cannot be made", env: "STUB_FAIL_INSTALL=dbtrail-duckdb",
+			says: "could not make the folder /var/lib/dbtrail-duckdb " + where + ", so DuckDB's spatial extension was not added.", later: true},
+		{name: "the version's folder cannot be made", env: "STUB_FAIL_INSTALL=dbtrail-duckdb/v",
+			says: "could not make the folder " + dir + " " + where + ", so DuckDB's spatial extension " + goModEngine(t) + " was not added.", later: true},
+		{name: "the platform's folder cannot be made", env: "STUB_FAIL_INSTALL=/linux_amd64",
+			says: "could not make the folder " + dir + " " + where + ", so DuckDB's spatial extension " + goModEngine(t) + " was not added.", later: true},
+		{name: "the folder cannot be listed", rerun: true, env: "STUB_FAIL_FIND=dbtrail-duckdb",
+			says: "this installer keeps /var/lib/dbtrail-duckdb for DuckDB's spatial extension and only root may change anything there, but it found /var/lib/dbtrail-duckdb (it could not be listed; why is in /var/log/dbtrail-install.log, below the last line == spatial extension ==), so the extension was not added."},
+		{name: "/var is another account's", env: "STUB_FOREIGN=/var",
+			setup: func(t *testing.T, root string) { os.Chmod(filepath.Join(root, "var"), 0o755) },
+			says:  gone("/var", "owner uid 1234, mode 755")},
+		{name: "the group can write /var/lib",
+			setup: func(t *testing.T, root string) {
+				vl := filepath.Join(root, "var/lib")
+				os.MkdirAll(vl, 0o755)
+				os.Chmod(vl, 0o775)
+			},
+			says: gone("/var/lib", "owner uid 0, mode 775")},
+		{name: "/var/lib is a link",
+			setup: func(t *testing.T, root string) {
+				real := filepath.Join(root, "var/lib.real")
+				os.MkdirAll(real, 0o755)
+				if err := os.Symlink(real, filepath.Join(root, "var/lib")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: gone("/var/lib", "a link")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := newServerRoot(t)
+			if c.rerun {
+				mustInstall(t, root)
+			}
+			if c.setup != nil {
+				c.setup(t, root)
+			}
+			r := mustInstall(t, root, c.env)
+			if !strings.Contains(r.out, c.says) {
+				t.Errorf("does not say %q:\n%s", c.says, r.out)
+			}
+			if c.later != strings.Contains(r.out, spatialLater) {
+				t.Errorf("says a re-run adds it: %v, want %v:\n%s", !c.later, c.later, r.out)
+			}
+			if !strings.Contains(r.out, spatialSummary) {
+				t.Errorf("the end does not repeat that the step warned:\n%s", r.out)
+			}
+			if l := spatialLog(t, r); !strings.Contains(l, "warning: "+c.says) {
+				t.Errorf("the install log does not have the warning %q below the separator:\n%s", c.says, l)
+			}
+			if strings.Contains(r.out, "stub failure") {
+				t.Errorf("a command's own words reached the screen:\n%s", r.out)
+			}
+			if !c.rerun && r.exists(spatialPath(t, "linux_amd64")) {
+				t.Errorf("the extension was added anyway")
+			}
+			noBanned(t, r)
+		})
+	}
+	// What a run that was cut short left cannot be removed: a note, and the
+	// step goes on.
+	t.Run("leftovers cannot be removed", func(t *testing.T) {
+		root := newServerRoot(t)
+		mustInstall(t, root)
+		left := filepath.Join(root, dir, ".spatial.duckdb_extension.Aa1Bb2")
+		putFile(t, left, "half")
+		r := mustInstall(t, root, "STUB_FAIL_FIND=.spatial.duckdb_extension.??????")
+		says := "could not remove what a run that was cut short left in /var/lib/dbtrail-duckdb " + where
+		if !strings.Contains(r.out, says) {
+			t.Errorf("does not say %q:\n%s", says, r.out)
+		}
+		if !strings.Contains(r.out, "not downloaded again") {
+			t.Errorf("the step did not go on:\n%s", r.out)
+		}
+		if l := spatialLog(t, r); !strings.Contains(l, says) {
+			t.Errorf("the install log does not have the note:\n%s", l)
+		}
+	})
+}
+
+// A file already there whose SHA-256 cannot be read is replaced, and the
+// note says it could not be read, not that it was another build.
+func TestServerSpatial_anUnreadableFileThere(t *testing.T) {
+	root := newServerRoot(t)
+	putFile(t, filepath.Join(root, spatialPath(t, "linux_amd64")), "old")
+	r := mustInstall(t, root, "STUB_SPATIAL_SHA_FAIL_FOR=spatial.duckdb_extension")
+	says := "DuckDB's spatial extension " + goModEngine(t) + " put in " + filepath.Dir(spatialPath(t, "linux_amd64")) + " in place of what was there, whose SHA-256 could not be read (why is in /var/log/dbtrail-install.log, below the last line == spatial extension ==)"
+	if !strings.Contains(r.out, says) || strings.Contains(r.out, "which was not that build") {
+		t.Errorf("does not say %q:\n%s", says, r.out)
+	}
+	if strings.Contains(r.out, "Input/output error") {
+		t.Errorf("sha256sum's own words reached the screen:\n%s", r.out)
+	}
+	if !strings.Contains(spatialLog(t, r), "Input/output error") {
+		t.Errorf("sha256sum's own words are not in the install log")
+	}
+	mustFind(t, r, "linux_amd64")
+}
+
+// The step's words go to the install log as well as the screen, below its
+// separator: a warning and the lines after it, and a note.
+func TestServerSpatial_theLogHasTheWords(t *testing.T) {
+	r := mustInstall(t, newServerRoot(t), "STUB_SPATIAL_ANSWER=503")
+	l := spatialLog(t, r)
+	for _, want := range []string{
+		"warning: DuckDB's extension repository answered HTTP 503 for https://extensions.duckdb.org/" + goModEngine(t) + "/linux_amd64/spatial.duckdb_extension.gz, so DuckDB's spatial extension was not added.",
+		spatialLater,
+		spatialFile,
+	} {
+		if !strings.Contains(l, want) {
+			t.Errorf("the install log does not have %q:\n%s", want, l)
+		}
+	}
+	ok := mustInstall(t, newServerRoot(t))
+	if l := spatialLog(t, ok); !strings.Contains(l, "DuckDB's spatial extension "+goModEngine(t)+", in "+filepath.Dir(spatialPath(t, "linux_amd64"))) {
+		t.Errorf("the install log does not have where the extension was put:\n%s", l)
+	}
+}
+
+// /usr/bin/bintrail on another DuckDB this installer knows, whose download
+// is not that build: a warning about bintrail, and nothing says DBTrail runs
+// without the extension, which the services' program has.
+func TestServerSpatial_bintrailOnAnotherKnownDuckDB(t *testing.T) {
+	other := otherBindings(t)
+	v := engineOf(t, other)
+	key := "SPATIAL_SHA_" + strings.ReplaceAll(v, ".", "_") + "_linux_amd64"
+	r := mustInstall(t, newServerRoot(t), "STUB_BINDINGS_CLI="+other, key+"="+strings.Repeat("0", 64))
+	says := "the file at https://extensions.duckdb.org/" + v + "/linux_amd64/spatial.duckdb_extension.gz is not the build of DuckDB's spatial extension this installer has the SHA-256 of"
+	if !strings.Contains(r.out, says) {
+		t.Errorf("does not say %q:\n%s", says, r.out)
+	}
+	if strings.Contains(r.out, "DBTrail runs without it") {
+		t.Errorf("says DBTrail runs without the extension, which the services have:\n%s", r.out)
+	}
+	mustFind(t, r, "linux_amd64")
 }

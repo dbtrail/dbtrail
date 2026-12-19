@@ -31,7 +31,7 @@ const (
 	spatialLater = "DBTrail runs without it. To add it later, run this installer again; nothing needs to be undone first."
 	// spatialSummary is the line at the end of an installation whose spatial
 	// step warned.
-	spatialSummary = `DuckDB's spatial extension: the step "Adding DuckDB's spatial extension" above printed warnings; see them there.`
+	spatialSummary = `DuckDB's spatial extension: the step "Adding DuckDB's spatial extension" above printed warnings; see them above, or in /var/log/dbtrail-install.log below the last line == spatial extension ==.`
 	spatialFile    = "On a machine without internet: download https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz elsewhere, copy it here, and run the installer with DBTRAIL_SPATIAL_FILE=<that file> after sudo."
 )
 
@@ -348,7 +348,7 @@ func TestServerSpatial_eachProgramCounts(t *testing.T) {
 
 	// The services' program on a DuckDB with no SHA-256 here.
 	r = mustInstall(t, newServerRoot(t), "STUB_BINDINGS="+other, "STUB_BINDINGS_CLI="+goModBindings(t))
-	says = "DBTrail 0.130.0 links DuckDB " + engineOf(t, other) + ", and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added. An installer that knows DuckDB " + engineOf(t, other) + " is needed; the one published with v0.130.0 is https://raw.githubusercontent.com/dbtrail/dbtrail/v0.130.0/install-server.sh."
+	says = "DBTrail 0.130.0 links DuckDB " + engineOf(t, other) + ", and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added. An installer that knows DuckDB " + engineOf(t, other) + " is needed; the one published with v0.130.0 is https://raw.githubusercontent.com/dbtrail/dbtrail/v0.130.0/install-server.sh (an installer published before this step existed does not add the extension at all)."
 	if !strings.Contains(r.out, says) {
 		t.Errorf("does not say %q:\n%s", says, r.out)
 	}
@@ -666,6 +666,12 @@ func TestServerSpatial_theFolder(t *testing.T) {
 		}
 		if strings.Contains(r.out, spatialLater) || countLines(r.calls, spatialURL(t, "linux_amd64")) != 0 {
 			t.Errorf("downloaded, or says a re-run helps:\n%s", r.out)
+		}
+		// The shell's own words about a list that was never made.
+		for _, raw := range []string{"cannot open", "No such file"} {
+			if strings.Contains(r.out, raw) {
+				t.Errorf("the output has %q:\n%s", raw, r.out)
+			}
 		}
 		noBanned(t, r)
 	}

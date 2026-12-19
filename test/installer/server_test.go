@@ -80,6 +80,7 @@ exec /usr/bin/head "$@"
 	"mktemp": failingStub("mktemp"),
 	"rm":     failingStub("rm"),
 	"wc":     failingStub("wc"),
+	"find":   failingStub("find"),
 	"uname": `#!/bin/sh
 [ "$1" = -m ] && { echo "${STUB_ARCH:-x86_64}"; exit 0; }
 exec /bin/uname "$@"
@@ -215,8 +216,10 @@ for a in "$@"; do last=$a; done
 touch "$STUB_DIR/account-$last"
 `,
 	// install as a user who is not root: the owner and group are logged
-	// and left out, the mode is kept.
+	// and left out, the mode is kept. STUB_FAIL_INSTALL fails a call whose
+	// arguments hold it.
 	"install": `#!/bin/sh
+if [ -n "${STUB_FAIL_INSTALL:-}" ]; then case "$*" in *"$STUB_FAIL_INSTALL"*) echo "install: stub failure for $*" >&2; exit 1 ;; esac; fi
 out=""
 while [ $# -gt 0 ]; do
   case "$1" in -o|-g) echo "install $1 $2 (for ${*##* })" >> "$STUB_LOG"; shift 2 ;; *) out="$out '$1'"; shift ;; esac
@@ -245,6 +248,8 @@ case "${1##*/}" in
   # reads as the one install-server.sh has, any other file as itself.
   *spatial*)
     [ -n "${STUB_SPATIAL_SHA_FAIL:-}" ] && { echo "sha256sum: $1: Input/output error" >&2; exit 1; }
+    # STUB_SPATIAL_SHA_FAIL_FOR: only for a file of that name.
+    [ "${1##*/}" = "${STUB_SPATIAL_SHA_FAIL_FOR:-}" ] && { echo "sha256sum: $1: Input/output error" >&2; exit 1; }
     v=$(/usr/bin/sha256sum "$1" | cut -d' ' -f1)
     [ "$v" = "$STUB_SPATIAL_REAL_amd64" ] && v=$STUB_SPATIAL_PIN_amd64
     [ "$v" = "$STUB_SPATIAL_REAL_arm64" ] && v=$STUB_SPATIAL_PIN_arm64

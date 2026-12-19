@@ -502,11 +502,13 @@ func missingReason(path string, l location) string {
 		return "it is a link to " + target + ", which does not exist"
 	}
 	if strings.HasPrefix(l.from, FromSystem+" ") {
-		// Not "run the installer again": it adds the file only for the
-		// programs its packages put in /usr/bin, and only for a DuckDB
-		// version it has the SHA-256 of, so for a program built elsewhere, or
-		// linking a DuckDB it does not know, a re-run adds nothing.
-		return fmt.Sprintf("DBTrail's installer without Docker puts the build for DuckDB %s on %s in this folder only for the programs of its packages, in /usr/bin, and only when it knows that DuckDB version", l.engine.Version, l.engine.Platform)
+		// "Run the installer again" only where its step said so itself: it
+		// adds the file only for the programs its packages put in /usr/bin,
+		// and only for a DuckDB version it has the SHA-256 of, so for a
+		// program built elsewhere, or linking a DuckDB it does not know, a
+		// re-run adds nothing; after no network or a full disk, it does, and
+		// those are the warnings that end with "run this installer again".
+		return fmt.Sprintf("DBTrail's installer without Docker puts the build for DuckDB %s on %s in this folder only for the programs of its packages, in /usr/bin, and only when it knows that DuckDB version. If its step \"Adding DuckDB's spatial extension\" said to run the installer again (no network, a full disk), doing that adds the file", l.engine.Version, l.engine.Platform)
 	}
 	if l.from == FromHome {
 		return sharedIgnored()

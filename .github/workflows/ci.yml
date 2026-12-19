@@ -272,7 +272,9 @@ jobs:
             spatial:
               - 'install-server.sh'
               - 'test/installer/spatial_fingerprints_3683_test.go'
+              - 'test/installer/server_spatial_3683_test.go'
               - 'internal/duckdbext/testdata/**'
+              - '.github/workflows/ci.yml'
             data:
               - '**/*.go'
               - 'go.mod'
