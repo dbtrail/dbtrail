@@ -127,11 +127,17 @@ func (s *baselineSupervisor) noteStaged(key string, chainStart time.Time, seq in
 // stageDiscarded says whether the stage the job made last of key's chain is
 // gone with no refresh having taken it: the refresh found it too old or
 // failing a check and removed it, or the sweep did. The pending mark is
-// dropped either way.
-func (s *baselineSupervisor) stageDiscarded(key, tableDir string, chainStart time.Time) bool {
+// dropped either way. While a refresh of the server runs nothing is decided:
+// it may have taken the stage and not yet published (noteAdoptions), and the
+// job runs alongside the next refresh.
+func (s *baselineSupervisor) stageDiscarded(serverID, key, tableDir string, chainStart time.Time) bool {
 	s.mu.Lock()
 	h, ok := s.rewriteHolds[key]
-	if !ok || !h.pending || !h.chainStart.Equal(chainStart) {
+	refreshing := false
+	if st, has := s.refreshes[serverID]; has && st.State == "running" {
+		refreshing = true
+	}
+	if !ok || !h.pending || !h.chainStart.Equal(chainStart) || refreshing {
 		s.mu.Unlock()
 		return false
 	}
@@ -663,7 +669,7 @@ func (s *baselineSupervisor) runRewrite(req refreshRequest, folder string, cyc r
 		tableDir := filepath.Join(root, c.schema, c.table)
 		// The stage made last is gone and no refresh took it: rewriting the
 		// table again at once would likely make one that goes the same way.
-		if s.stageDiscarded(key, tableDir, c.chainStart) {
+		if s.stageDiscarded(req.ServerID, key, tableDir, c.chainStart) {
 			wait := s.holdRewrite(key, c.chainStart, c.seq, false)
 			slog.Warn("rewrite job: a stage the job made was removed without a refresh taking it (the refresh's own Warn, \"staged rewrite removed, not adopted\", says why: too old, or a check it failed); the job waits before rewriting the table again",
 				"server", req.ServerName, "table", c.schema+"."+c.table, "again_in", wait.String())

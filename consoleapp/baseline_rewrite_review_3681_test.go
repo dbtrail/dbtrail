@@ -527,9 +527,30 @@ func TestRewriteJob_aDiscardedStageWaits(t *testing.T) {
 	if err := os.RemoveAll(tableDir); err != nil {
 		t.Fatal(err)
 	}
+	// A refresh of the server running alongside may have taken the stage
+	// and not published yet: nothing is decided, the mark waits.
+	sup.mu.Lock()
+	if sup.refreshes == nil {
+		sup.refreshes = map[string]*console.BaselineStatus{}
+	}
+	sup.refreshes[req.ServerID] = &console.BaselineStatus{State: "running"}
+	sup.mu.Unlock()
 	sup.maybeRewrite(req)
 	sup.postRefresh.Wait()
-	if n := len(rs.Calls()); n != 1 {
+	if strings.Contains(logs.String(), "removed without a refresh taking it") {
+		t.Fatalf("a stage gone while a refresh runs was counted as a discard:\n%s", logs.String())
+	}
+	sup.mu.Lock()
+	delete(sup.refreshes, req.ServerID)
+	sup.rewriteHolds[rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")] = rewriteHold{chainStart: chainStart, pending: true, pendingSeq: 1}
+	sup.mu.Unlock()
+	if err := os.RemoveAll(tableDir); err != nil {
+		t.Fatal(err)
+	}
+	callsBefore := len(rs.Calls())
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != callsBefore {
 		t.Fatalf("a discarded stage was rewritten again at once (%d stages)", n)
 	}
 	if !strings.Contains(logs.String(), "removed without a refresh taking it") || !strings.Contains(logs.String(), "level=WARN") {
@@ -546,7 +567,7 @@ func TestRewriteJob_aDiscardedStageWaits(t *testing.T) {
 	expireHold(sup, key)
 	sup.maybeRewrite(req)
 	sup.postRefresh.Wait()
-	if n := len(rs.Calls()); n != 2 {
+	if n := len(rs.Calls()); n != callsBefore+1 {
 		t.Fatalf("not staged after the wait (%d stages)", n)
 	}
 	taken := req
@@ -558,7 +579,7 @@ func TestRewriteJob_aDiscardedStageWaits(t *testing.T) {
 	before := strings.Count(logs.String(), "removed without a refresh taking it")
 	sup.maybeRewrite(req)
 	sup.postRefresh.Wait()
-	if n := len(rs.Calls()); n != 3 || strings.Count(logs.String(), "removed without a refresh taking it") != before {
+	if n := len(rs.Calls()); n != callsBefore+2 || strings.Count(logs.String(), "removed without a refresh taking it") != before {
 		t.Fatalf("a stage taken by an unpublished run was counted as a discard (%d stages)", n)
 	}
 }
