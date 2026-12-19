@@ -118,6 +118,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 	// The read-only monitoring token: environment or file only, no flag.
 	monitoringToken, monitoringSource, monitoringProblem := resolveMonitoringToken()
+	// The history token, the same way.
+	historyToken, historySource, historyProblem := resolveHistoryToken()
 	if !cmd.Flags().Changed("baseline-dir") {
 		if v := os.Getenv("BINTRAIL_CONSOLE_BASELINE_DIR"); v != "" {
 			conBaselineDir = v
@@ -265,6 +267,10 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// and where it was read from, for New's refusals.
 		MonitoringTokenProblem: monitoringProblem,
 		MonitoringTokenSource:  monitoringSource,
+		// The history token, the same way (history_token.go).
+		HistoryToken:        historyToken,
+		HistoryTokenProblem: historyProblem,
+		HistoryTokenSource:  historySource,
 
 		NoArchive:     conNoArchive || conProfile != "",
 		DenyTables:    denyTables,

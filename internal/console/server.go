@@ -100,6 +100,21 @@ type Config struct {
 	// variable, the file its _FILE variable names, the dbtrail.cnf key), for
 	// New's refusals to start. "" names BINTRAIL_CONSOLE_MONITORING_TOKEN.
 	MonitoringTokenSource string
+	// HistoryToken is an OPT-IN credential for a program that shows change
+	// history and generates undo SQL (history_token.go): accepted as a Bearer
+	// on a fixed list of /api routes only. It reads row data for every
+	// registered server. Empty turns it off. New refuses a value equal to
+	// Token, the managed MCP token or the local token; one equal to
+	// MonitoringToken or with spaces in it is turned off instead (history
+	// problem in /api/capabilities). It is not a credential for the bind
+	// policy.
+	HistoryToken string
+	// HistoryTokenProblem is why a history token that was set is off, the
+	// same as MonitoringTokenProblem.
+	HistoryTokenProblem string
+	// HistoryTokenSource names where HistoryToken was read from, for New's
+	// refusals to start. "" names BINTRAIL_CONSOLE_HISTORY_TOKEN.
+	HistoryTokenSource string
 	// LocalAccessPath, when set, makes New write a LocalAccess file there: a
 	// token generated for this run plus the address to reach it, for commands
 	// on this machine (see LocalAccess). Empty writes nothing and accepts no
@@ -614,6 +629,13 @@ type Server struct {
 	monitoringProblem string
 	// monitoringOffWarn limits noteUnmatchedBearer to one line a minute.
 	monitoringOffWarn warnGate
+	// history is the history token, nil when none is set. Written once by
+	// New, read-only afterwards.
+	history *historyToken
+	// historyProblem is Config.HistoryTokenProblem; written by New only.
+	historyProblem string
+	// historyOffWarn limits noteUnmatchedBearerHistory to one line a minute.
+	historyOffWarn warnGate
 	// localToken is the LocalAccess token of this run, accepted by
 	// tokenMiddleware only while localAccessPath, the file it was written to,
 	// is set; both "" when there is none.
@@ -989,6 +1011,28 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, monitoringStartError(cfg.MonitoringTokenSource, err)
 	}
+	// The history token. Equal to the access token is a refusal to start
+	// (newHistoryToken), as for the managed MCP and local tokens below: that
+	// value would get more than the operator meant. Every other problem turns
+	// the history token OFF, with an error in the log and the reason in
+	// /api/capabilities, and the process starts: under watch it also
+	// captures, and an optional token must never stop capture. Equal to the
+	// monitoring token is one of those: tokenMiddleware checks the monitoring
+	// token first, so the value would get less, never more.
+	historyProblem := cfg.HistoryTokenProblem
+	history, err := newHistoryToken(cfg.HistoryToken, token)
+	switch {
+	case errors.Is(err, errHistoryTokenIsAccessToken):
+		return nil, historyStartError(cfg.HistoryTokenSource, err)
+	case err != nil:
+		history, historyProblem = nil, historyStartError(cfg.HistoryTokenSource, err).Error()
+	case history.sameAs(monitoring):
+		history, historyProblem = nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsMonitoringToken).Error()
+	}
+	if history == nil && historyProblem != "" && historyProblem != cfg.HistoryTokenProblem {
+		slog.Error("console: the history token cannot be used, so it is off: programs that send it get 401 or the monitoring token's answers until it is corrected and DBTrail restarts; everything else starts as usual",
+			"reason", historyProblem)
+	}
 	// A missing auth file is the EXPECTED first-run state (browser setup creates
 	// it). Only warn about a missing explicit --auth-file when setup is NOT the
 	// path — i.e. a token is configured (password login genuinely disabled until
@@ -1038,6 +1082,8 @@ func New(cfg Config) (*Server, error) {
 		token:                   token,
 		monitoring:              monitoring,
 		monitoringProblem:       cfg.MonitoringTokenProblem,
+		history:                 history,
+		historyProblem:          historyProblem,
 		denyTables:              cfg.DenyTables,
 		redactCols:              cfg.RedactColumns,
 		profileActive:           profileActive,
@@ -1097,6 +1143,9 @@ func New(cfg Config) (*Server, error) {
 	// whose tools serve row data. Refused like the access-token case.
 	if s.monitoring != nil && s.managedTok.digestEquals(s.monitoring.sum[:]) {
 		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsMCPToken)
+	}
+	if s.history != nil && s.managedTok.digestEquals(s.history.sum[:]) {
+		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsMCPToken)
 	}
 	s.cm.hideBoot = cfg.HideBoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
@@ -1206,6 +1255,9 @@ func New(cfg Config) (*Server, error) {
 	// access, so the same refusal as for the access token applies.
 	if s.localToken != "" && s.monitoring.matches(s.localToken) {
 		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsLocalToken)
+	}
+	if s.localToken != "" && s.history.matches(s.localToken) {
+		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsLocalToken)
 	}
 	return s, nil
 }

@@ -17,6 +17,12 @@ image:
 # Without existingSecret, such a tool also makes a new monitoring token each
 # time, and the web interface reads it only when dbtrail-0 starts: programs
 # get 401 until then.
+# history-token, the web interface's token for a program that reads change
+# history and writes undo SQL, is optional too: without it the token is off
+# and nothing is logged. A pod start step turns it off, with the reason in
+# the log, when it repeats a password or monitoring-token of the Secret. With
+# helm template or Argo CD and no existingSecret it is made anew at every
+# sync, like monitoring-token, and takes effect when dbtrail-0 is recreated.
 existingSecret: ""
 
 # Capture, snapshots and the web interface.

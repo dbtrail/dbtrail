@@ -657,7 +657,7 @@ A fixed access token of your own choosing, for scripts and automation; people lo
 
 ### `console-monitoring-token`
 
-A read-only token for monitoring programs, sent as a bearer token: GET requests under /api/ with the servers:read and status:read permissions only (such as the server list and each server's capture state), refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start: a change takes effect at the next restart, and the old value works until then. When it equals console-token or the managed MCP token, the web interface does not start, and under watch neither does capture. A value that cannot be used (a space or a character that is not printable ASCII inside it, among others) is a startup warning and the token stays off. Secret.
+A read-only token for monitoring programs, sent as a bearer token: GET requests under /api/ with the servers:read and status:read permissions only (such as the server list and each server's capture state), refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start: a change takes effect at the next restart, and the old value works until then. When it equals console-token, the managed MCP token or the token DBTrail makes for commands on this machine, the web interface does not start, and under watch neither does capture. A value that cannot be used (a space or a character that is not printable ASCII inside it, among others) is an error in the startup log and the token stays off. Secret.
 
 - Default: none: no monitoring token.
 - Example: `console-monitoring-token = REPLACE_WITH_A_LONG_RANDOM_TOKEN`
@@ -667,11 +667,30 @@ A read-only token for monitoring programs, sent as a bearer token: GET requests 
 
 ### `console-monitoring-token-file`
 
-File that holds console-monitoring-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is a startup warning and the monitoring token stays off.
+File that holds console-monitoring-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is an error in the startup log and the monitoring token stays off.
 
 - Default: none.
 - Example: `console-monitoring-token-file = /run/secrets/monitoring_token`
 - Environment variable: `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE`
+- Read by: watch, serve.
+
+### `console-history-token`
+
+A token for a program that shows change history and writes undo SQL, sent as a bearer token. It reads row data (the before and after values of every change) for every registered server, on a fixed list of routes: GET /api/servers, /api/events, /api/events/head, /api/schema-changes, /api/schemas, /api/coverage and POST /api/recover, which writes SQL and never runs it. Every other request gets 403. The program picks the server with the X-Bintrail-Server header, and with no header it reads the default server. Refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start. When it equals console-token, the managed MCP token or the token DBTrail makes for commands on this machine, the web interface does not start, and under watch neither does capture. When it equals console-monitoring-token, or cannot be used, the startup log has an error, the history token stays off, everything else starts, and GET /api/capabilities says why. Secret.
+
+- Default: none: no history token.
+- Example: `console-history-token = REPLACE_WITH_A_LONG_RANDOM_TOKEN`
+- Environment variable: `BINTRAIL_CONSOLE_HISTORY_TOKEN`
+- Read by: watch, serve.
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
+### `console-history-token-file`
+
+File that holds console-history-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so a new value takes effect at the next restart; under the Kubernetes charts a step at pod start copies it, so a change to the Secret takes effect when the pod is recreated, not when only the container restarts. A file that cannot be used is an error in the startup log and the history token stays off. The Kubernetes charts turn the token off by writing a file of the same name ending in .off instead of the file: when the file is missing and that .off file is beside it, the token is off, logging nothing when the .off file is empty and a reason otherwise. Its contents are never shown: a token file renamed by hand to .off turns the token off with a reason that names the file only.
+
+- Default: none.
+- Example: `console-history-token-file = /run/secrets/history_token`
+- Environment variable: `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE`
 - Read by: watch, serve.
 
 ### `console-url`

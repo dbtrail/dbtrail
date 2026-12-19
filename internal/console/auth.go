@@ -241,6 +241,10 @@ const (
 	// (monitoring_token.go). Its own kind, never authKindToken: the
 	// first-password branch trusts authKindToken as the operator.
 	authKindMonitoring
+	// authKindHistory is the history token (history_token.go): row history
+	// and recover SQL on a fixed list of routes. Its own kind, never
+	// authKindToken, for the same reason.
+	authKindHistory
 )
 
 type authKindCtxKey struct{}
@@ -359,6 +363,24 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 			admit(ctx)
 			return
 		}
+		// The history token: a Bearer only, and only on the routes of
+		// historyAllowedRoutes, checked here before the route is looked up.
+		// Its fixed policy makes authzMiddleware a second check. New refuses
+		// a value equal to the access or local token and turns the history
+		// token off when it equals the monitoring token, so the order of these checks
+		// never decides what a request may do.
+		if !viaCookie && s.history.matches(got) {
+			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindHistory)
+			ctx = context.WithValue(ctx, policyCtxKey{}, s.history.policy)
+			if !historyRouteAllowed(r.Method, r.URL) {
+				slog.Warn("console: history token refused a route outside its list", "method", r.Method, "path", r.URL.Path, "actor", historyTokenActor)
+				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": "history_token_route"})
+				writeJSONError(w, http.StatusForbidden, historyRouteMessage)
+				return
+			}
+			admit(ctx)
+			return
+		}
 		if identity, policy, ok := s.sessions.Lookup(got); ok {
 			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindSession)
 			ctx = context.WithValue(ctx, policyCtxKey{}, policy)
@@ -368,6 +390,7 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 		}
 		if !viaCookie {
 			s.noteUnmatchedBearer()
+			s.noteUnmatchedBearerHistory()
 		}
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing or invalid token")
 	})

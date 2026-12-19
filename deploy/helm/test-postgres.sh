@@ -48,16 +48,16 @@ count "$all" "updateStrategy: {type: RollingUpdate}" 2
 count "$ext" "updateStrategy: {type: RollingUpdate}" 1
 yaml=$(grep -v '^[[:space:]]*#' <<<"$all")
 for w in OnDelete Parallel maxUnavailable partition; do hasnot "$yaml" "$w"; done
-# Nothing runs as root: two pods, four containers (web-login, console, router,
-# history store) in $all; one pod and three containers in $ext.
+# Nothing runs as root: two pods, five containers (web-login, history-check, console, router,
+# history store) in $all; one pod and four containers in $ext.
 count "$all" "runAsNonRoot: true" 2
 count "$ext" "runAsNonRoot: true" 1
 count "$all" "runAsUser: 999" 2
 count "$ext" "runAsUser: 999" 1
-count "$all" 'drop: ["ALL"]' 4
-count "$ext" 'drop: ["ALL"]' 3
-count "$all" "allowPrivilegeEscalation: false" 4
-count "$ext" "allowPrivilegeEscalation: false" 3
+count "$all" 'drop: ["ALL"]' 5
+count "$ext" 'drop: ["ALL"]' 4
+count "$all" "allowPrivilegeEscalation: false" 5
+count "$ext" "allowPrivilegeEscalation: false" 4
 # Two minutes of TCP keepalive in the history store's pod.
 count "$all" "{name: net.ipv4.tcp_keepalive_time, value: \"60\"}" 1
 count "$all" "{name: net.ipv4.tcp_keepalive_intvl, value: \"10\"}" 1
@@ -177,7 +177,7 @@ while read -r o; do has "$all" "- $o"; done <<<"$options"
 
 # Every environment variable the chart sets by a fixed name is one of the
 # compose file's, or on this list.
-only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE "
+only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE "
 for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$all" | sort -u); do
   grep -q "^      $v: " "$compose" || [[ "$only_here" == *" $v "* ]] || fail "$v is not in $compose"
 done
@@ -292,7 +292,7 @@ done
 # The PostgreSQL port in pods of its own (port.replicas, #3585).
 # doc <render> <kind> <name>: that one object of the render.
 doc() { awk -v k="kind: $2" -v n="  name: $3" 'BEGIN { RS = "\n---\n" } index($0, k "\n") && index($0, "\n" n "\n")' <<<"$1"; }
-nopw() { grep -v -e '-password: ' -e '^  monitoring-token: ' <<<"$1"; }
+nopw() { grep -v -e '-password: ' -e '^  monitoring-token: ' -e '^  history-token: ' <<<"$1"; }
 # 0, the default, renders as before: the same as nothing set, the router in
 # dbtrail-0 with its status on 127.0.0.1, and nothing of the router pods.
 r0=$(helm template t "$chart" --set port.replicas=0)
@@ -404,7 +404,7 @@ if grep -qE 'secretName: t$|index-password' <<<"$dep"; then fail "a router pod m
 # with the token off), never to a router.
 mon=/run/monitoring-token/monitoring-token
 monmount="- {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}"
-has "$secret_tpl" '"port-password" "monitoring-token" }}'
+has "$secret_tpl" '"port-password" "monitoring-token" "history-token" }}'
 count "$all" "  monitoring-token: " 1
 montok=$(sed -n 's/^  monitoring-token: //p' <<<"$all" | base64 -d)
 [[ "$montok" =~ ^[A-Za-z0-9]{32}$ ]] || fail "the monitoring token is not 32 letters and digits"
@@ -412,7 +412,7 @@ for m in "all:t:$all" "ext:mine:$ext" "replicas:t:$(helm template t "$chart" --s
   label=${m%%:*}; rest=${m#*:}; sname=${rest%%:*}; r=${rest#*:}
   count "$r" "BINTRAIL_CONSOLE_MONITORING_TOKEN" 1
   count "$r" "$monmount" 1
-  count "$r" "optional: true" 1
+  count "$r" "optional: true" 2
   sts=$(doc "$r" StatefulSet t)
   c=$(ctr "$sts" console)
   grep -A1 'name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: $mon" || fail "$label: the web interface does not read the monitoring token file"
@@ -489,6 +489,116 @@ done
 ck "$pw \"monitoring-token\" \"bW9u\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a monitoring-token of its own is refused"
 ck "$pw" --set existingSecret=mine >/dev/null || fail "existingSecret without monitoring-token is refused"
 ck "$pw \"monitoring-token\" \"cG9y\"" >/dev/null || fail "the chart's own Secret is checked as if it were existingSecret"
+# The history token: the same shape as the monitoring token, with its own key,
+# volume and file, for the web interface only, never for a router.
+hist=/run/history-token/history-token
+histmount="- {name: history-token, mountPath: /run/history-token, readOnly: true}"
+has "$secret_tpl" '"monitoring-token" "history-token" }}'
+count "$all" "  history-token: " 1
+histtok=$(sed -n 's/^  history-token: //p' <<<"$all" | base64 -d)
+[[ "$histtok" =~ ^[A-Za-z0-9]{32}$ ]] || fail "the history token is not 32 letters and digits"
+[ "$histtok" != "$montok" ] || fail "the history token is the monitoring token"
+for m in "all:t:$all" "ext:mine:$ext" "replicas:t:$(helm template t "$chart" --set port.replicas=2)"; do
+  label=${m%%:*}; rest=${m#*:}; sname=${rest%%:*}; r=${rest#*:}
+  count "$r" "BINTRAIL_CONSOLE_HISTORY_TOKEN" 1
+  count "$r" "$histmount" 1
+  sts=$(doc "$r" StatefulSet t)
+  c=$(ctr "$sts" console)
+  grep -A1 'name: BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: $hist" || fail "$label: the web interface does not read the history token file"
+  grep -qF -- "$histmount" <<<"$c" || fail "$label: the web interface does not mount the history token"
+  v=$(ctr "$sts" history-token)
+  grep -qF -- "emptyDir: {medium: Memory, sizeLimit: 1Mi}" <<<"$v" || fail "$label: the history token's volume is not a memory emptyDir"
+  v=$(ctr "$sts" history-secret)
+  for w in "secretName: $sname" "optional: true" "defaultMode: 0440"; do
+    grep -qF -- "$w" <<<"$v" || fail "$label: the history-secret volume has no \"$w\""
+  done
+  hc=$(ctr "$sts" history-check)
+  for w in "- {name: history-secret, mountPath: /run/history-secret, readOnly: true}" "- {name: history-token, mountPath: /run/history-token}" "allowPrivilegeEscalation: false"; do
+    grep -qF -- "$w" <<<"$hc" || fail "$label: the history-check step has no \"$w\""
+  done
+  # Only the history-check step mounts the Secret's keys this way.
+  for k in console router web-login status-token; do
+    if grep -qF history-secret <<<"$(ctr "$sts" $k)"; then fail "$label: $k mounts the history-secret volume"; fi
+  done
+  for k in router web-login status-token; do
+    if grep -qF history-token <<<"$(ctr "$sts" $k)"; then fail "$label: $k sees the history token"; fi
+  done
+  if grep -qF history-token <<<"$(doc "$r" Deployment t-router)"; then fail "$label: the router pods see the history token"; fi
+done
+for k in BINTRAIL_CONSOLE_HISTORY_TOKEN BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE; do
+  refused "console.env: $k is not set here: the web interface reads the history token from the key history-token of the Secret" --set console.env.$k=x
+done
+has "$notes" "get secret t -o jsonpath='{.data.history-token}' | base64 -d | grep . || { echo 'no history-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }"
+has "$notes" "sends X-Bintrail-Server"
+if grep -qE '^[[:space:]]*history-token: ' <<<"$notes"; then fail "the notes hold a history-token data line"; fi
+has "$(helm template t "$tmp/c" --set existingSecret=mine --show-only templates/notes.yaml)" "get secret mine -o jsonpath='{.data.history-token}'"
+# An upgrade keeps the key, and adds it to a Secret made before it.
+u=$(upg up3 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y" "monitoring-token" "bW9u"')
+count "$u" "  monitoring-token: bW9u" 1
+[[ "$(sed -n 's/^  history-token: //p' <<<"$u" | base64 -d)" =~ ^[A-Za-z0-9]{32}$ ]] || fail "an upgrade from a Secret without history-token does not add one of 32 letters and digits"
+u=$(upg up4 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y" "monitoring-token" "bW9u" "history-token" "aGlz"')
+count "$u" "  history-token: aGlz" 1
+count "$u" "  monitoring-token: bW9u" 1
+# The notes' command, with the key, without it, and when kubectl fails.
+histline=$(grep -F "{.data.history-token}" <<<"$notes" | sed 's/^ *//')
+histmsg="no history-token read: the Secret has no such key (the token is off), or kubectl failed above"
+histrun() { rc=0; so=$(FAKE=$1 KFAIL=$2 PATH="$tmp/bin:$PATH" sh -c "$histline" 2>"$tmp/se") || rc=$?; se=$(cat "$tmp/se"); }
+histrun "$(printf 'hist123' | base64)" ""
+[ "$so" = hist123 ] && [ "$rc" = 0 ] && [ -z "$se" ] || fail "the notes' history command with the key: stdout '$so', exit $rc, stderr '$se'"
+histrun "" ""
+[ -z "$so" ] && [ "$rc" != 0 ] && [ "$se" = "$histmsg" ] || fail "the notes' history command without the key: stdout '$so', exit $rc, stderr '$se'"
+histrun "" 1
+[ -z "$so" ] && [ "$rc" != 0 ] && [ "$se" = "error: secrets is forbidden"$'\n'"$histmsg" ] || fail "the notes' history command when kubectl fails: stdout '$so', exit $rc, stderr '$se'"
+# A Secret of yours whose history-token is one of its passwords or its
+# monitoring-token is refused where lookup reads the cluster.
+for kv in index-password:aW5k web-password:d2ViCg== port-password:cG9y monitoring-token:bW9u; do
+  if out=$(ck "$pw \"monitoring-token\" \"bW9u\" \"history-token\" \"${kv#*:}\"" --set existingSecret=mine); then
+    fail "existingSecret with history-token equal to ${kv%%:*} renders"
+  else
+    grep -qF "existingSecret: the key history-token of the Secret mine is the same as its ${kv%%:*}" <<<"$out" || fail "history-token equal to ${kv%%:*} is refused without saying so: $out"
+  fi
+done
+ck "$pw \"monitoring-token\" \"bW9u\" \"history-token\" \"aGlz\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a history-token of its own is refused"
+ck "$pw \"history-token\" \"aGlz\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a history-token and no monitoring-token is refused"
+ck "$pw \"history-token\" \"cG9y\"" >/dev/null || fail "the chart's own Secret is checked for history-token as if it were existingSecret"
+# The history-check step's script, run against fixture files: the token is
+# handed over only when it is set and of its own, and otherwise the .off file
+# says why (empty when the key is not set). It always exits 0, and the reason
+# names the key, never its value.
+hcs=$(ctr "$(doc "$all" StatefulSet t)" history-check | awk '/^            - \|$/ { on = 1; next } on && /^          [a-z]/ { exit } on { sub(/^              /, ""); print }')
+[ -n "$hcs" ] || fail "the history-check step's script was not found"
+hcrun() { # hcrun <key=value>...: a Secret with those keys; sets hrc, htok, hoff
+  rm -rf "${tmp:?}/hs" "$tmp/hd"; mkdir -p "$tmp/hs" "$tmp/hd"
+  printf 'stale\n' > "$tmp/hd/history-token.off"; printf 'stale\n' > "$tmp/hd/history-token"
+  local kv; for kv in "$@"; do printf '%s' "${kv#*=}" > "$tmp/hs/${kv%%=*}"; done
+  local s=${hcs//\/run\/history-secret/$tmp/hs}; s=${s//\/run\/history-token/$tmp/hd}
+  hrc=0; sh -c "$s" || hrc=$?
+  htok=$(cat "$tmp/hd/history-token" 2>/dev/null || echo "<none>"); hoff=$(cat "$tmp/hd/history-token.off" 2>/dev/null || echo "<none>")
+}
+pws="index-password=Qz1nd9 web-password=Qz2wb9 port-password=Qz3pt9 monitoring-token=Qz4mn9"
+hcrun $pws "history-token=hist-tok"
+[ "$hrc" = 0 ] && [ "$htok" = hist-tok ] && [ "$hoff" = "<none>" ] || fail "history-check, a token of its own: exit $hrc, token '$htok', off '$hoff'"
+hcrun $pws
+[ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ -f "$tmp/hd/history-token.off" ] && [ ! -s "$tmp/hd/history-token.off" ] || fail "history-check, no key: exit $hrc, token '$htok', off '$hoff', want an empty .off"
+hcrun $pws "history-token= "
+[ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "empty-value" ] || fail "history-check, an empty key: exit $hrc, token '$htok', off '$hoff'"
+for k in index-password web-password port-password monitoring-token; do
+  v=${pws#*$k=}; v=${v%% *}
+  hcrun $pws "history-token=$v"$'\n'
+  [ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "same-as:$k" ] || fail "history-check, equal to $k: exit $hrc, token '$htok', off '$hoff'"
+  [[ "$hoff" != *"$v"* ]] || fail "history-check, equal to $k: the reason holds the value"
+done
+# Without the other keys (a Secret of yours with history-token only).
+hcrun "history-token=hist-tok"
+[ "$hrc" = 0 ] && [ "$htok" = hist-tok ] && [ "$hoff" = "<none>" ] || fail "history-check, only history-token: exit $hrc, token '$htok', off '$hoff'"
+# A key with "history" in its name but not history-token (a typo in a Secret
+# of yours): the code names the key, never its value.
+for mk in history_token historyToken History-Token; do
+  hcrun $pws "$mk=Qz5mis9"
+  [ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "misnamed-key:$mk" ] || fail "history-check, misnamed key $mk: exit $hrc, token '$htok', off '$hoff'"
+done
+hcrun $pws "history-token=hist-tok" "history_token=Qz5mis9"
+[ "$hoff" = "<none>" ] && [ "$htok" = hist-tok ] || fail "history-check, history-token beside a misnamed key: token '$htok', off '$hoff'"
 # The certificate: the chart's own, one for every router pod, for the port's
 # Service names, its key the certificate's.
 csec=$(doc "$r1" Secret t-port-tls)

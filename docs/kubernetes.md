@@ -238,6 +238,49 @@ kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | b
   program uses in `console.allowedHosts`: the web interface answers `403` to a
   name it does not know.
 
+**A token for a program that reads change history.** The key `history-token`
+of the Secret reads the change history of the databases DBTrail captures and
+writes the SQL that undoes a change, on a fixed list of routes
+([History token](console.md#history-token)). It reads row data for every
+server the web interface knows, so give it only to a program that sends
+`X-Bintrail-Server` with the id of the database it shows, on every request;
+without the header a request reads the default server. A program in the
+cluster takes it with a `secretKeyRef` to that key and sends it as
+`Authorization: Bearer <token>`. To read it:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d | grep . || { echo 'no history-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+```
+
+The chart makes it and keeps it like `monitoring-token`: an upgrade adds it and
+restarts `dbtrail-0`, and it is not set in `console.env`. A step that runs
+when the pod starts (`history-check`) is the only one that reads the
+`history-token` key: it hands the token to the web interface when the key is
+set and has a value of its own, and turns the token off otherwise. Then the
+web interface starts as usual, its log has an error, and
+`GET /api/capabilities` reports `auth.history_token` as `invalid: <reason>`:
+
+- the key is equal to a password of the same Secret or to its
+  `monitoring-token` (the reason names the key, never its value);
+- the key is empty;
+- with `existingSecret`, the Secret has no `history-token` key but has another
+  key with "history" in its name, such as `history_token` (the reason names
+  that key).
+
+With `existingSecret` and no key with "history" in its name, the token is off
+and nothing is logged (`"off"`). helm install and upgrade also refuse a
+`history-token` equal to a password or to `monitoring-token` before anything
+starts; helm template and Argo CD cannot run that check, and the pod start
+check covers them.
+
+- The token is copied when the pod starts, so a change to the key takes
+  effect when `dbtrail-0` is recreated
+  (`kubectl -n dbtrail rollout restart statefulset/dbtrail`), not when only
+  its web interface container restarts.
+- With `helm template` or Argo CD and no `existingSecret`, the token changes
+  at every sync like `monitoring-token`, and the web interface keeps the old
+  one until `dbtrail-0` is recreated: programs get `401` until then.
+
 **Several routers.** The web interface can read the status of every pod that
 serves the port and add them up: set `BINTRAIL_CONSOLE_ROUTER_URL` (and
 `BINTRAIL_CONSOLE_PG_ROUTER_URL` for PostgreSQL) to `dns+http://<service>:9091`,
@@ -485,7 +528,9 @@ an existing install to a Secret of yours, its `index-password` must be the one
 already in the `dbtrail` Secret: the history store took it on its first start
 and does not change it. The key `monitoring-token` is optional (the
 monitoring token above is then off); to add it:
-`--from-literal=monitoring-token="$(openssl rand -hex 32)"`.
+`--from-literal=monitoring-token="$(openssl rand -hex 32)"`. The key `history-token`
+is optional the same way:
+`--from-literal=history-token="$(openssl rand -hex 32)"`.
 
 The router's status token needs nothing: it is a file `dbtrail-0` makes on its
 volume, not something the chart renders, so every sync leaves it as it is.

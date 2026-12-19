@@ -2347,6 +2347,9 @@ server's statements instead of serving without it.
 - `BINTRAIL_CONSOLE_TOKEN` — same as `--token`.
 - `BINTRAIL_CONSOLE_MONITORING_TOKEN` (or `BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE`,
   a file holding it): the read-only [monitoring token](#monitoring-token). No flag.
+- `BINTRAIL_CONSOLE_HISTORY_TOKEN` (or `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE`):
+  the [history token](#history-token), which reads change history and writes
+  undo SQL. No flag.
 - `BINTRAIL_CONSOLE_BASELINE_DIR` — same as `--baseline-dir`.
 - `BINTRAIL_CONSOLE_BASELINE_S3` — same as `--baseline-s3`.
 - `BINTRAIL_CONSOLE_SERVERS` — same as `--servers-file`.
@@ -2742,7 +2745,8 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
 - It is not a way to administer the web interface: it does not count as a
   credential for a non-loopback bind and does not close first-run setup.
 - When the monitoring token equals the access token (`--token` /
-  `BINTRAIL_CONSOLE_TOKEN`) or the managed MCP token, the web interface does
+  `BINTRAIL_CONSOLE_TOKEN`), the managed MCP token or the token for commands
+  on this machine, the web interface does
   not start, and under `watch` that means capture does not start either.
   That value would get more than read access (full access, or the MCP
   tools' row data), and a program meant to be read-only would hold it.
@@ -2760,6 +2764,66 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
   not told.
 - The web interface compares SHA-256 digests of it and never writes it to
   disk. Audit records name its requests `monitoring-token`.
+
+### History token
+
+A program that shows one database's change history and writes the SQL that
+undoes a change (an operator's plugin, for example) does not need the access
+token either. Give it a history token. Unlike the monitoring token, this one
+reads row data: the before and after values of every captured change, for
+every server the web interface has registered.
+
+```console
+$ export BINTRAIL_CONSOLE_HISTORY_TOKEN="$(openssl rand -hex 32)"
+$ bintrail-console watch ...   # or serve
+
+# from the program: find the server's id, then read its history
+$ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
+    http://127.0.0.1:8090/api/servers
+$ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
+    -H "X-Bintrail-Server: <id>" \
+    "http://127.0.0.1:8090/api/events?schema=shop&table=orders&limit=50"
+```
+
+- It reaches these routes and no others: `GET /api/servers`,
+  `GET /api/events`, `GET /api/events/head`, `GET /api/schema-changes`,
+  `GET /api/schemas`, `GET /api/coverage` and `POST /api/recover`, which
+  returns SQL and never runs it. Every other request gets `403`, including
+  `POST /api/recover-cascade`, `/api/sql`, any other method on these paths,
+  and a path spelled with an encoded slash.
+- The server is chosen per request with the `X-Bintrail-Server` header.
+  Without the header the request reads the default server. The token itself
+  is not tied to one server: the program that holds it is responsible for
+  sending the id of the database it shows, on every request.
+- Set it with `BINTRAIL_CONSOLE_HISTORY_TOKEN`, or with
+  `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE` naming a file that holds it. There is
+  no flag. It is read once, at start. The same value rules as the monitoring
+  token apply.
+- When it equals the access token, the managed MCP token or the token for
+  commands on this machine, the web interface does not start, and under
+  `watch` that means capture does not start either: that value would get
+  more than history access.
+- When it equals the monitoring token, or cannot be used (a file that cannot
+  be read, an empty file, a character a token cannot have), the startup log
+  has an error, the history token stays off and everything else starts,
+  capture included. A request carrying a value equal to the monitoring token
+  is answered as the monitoring token. `GET /api/capabilities` reports
+  `auth.history_token` (`"on"`, `"off"` or `"invalid: <reason>"`) to a
+  full-access session.
+- The Kubernetes charts turn the token off by writing a file of the same name
+  ending in `.off` instead of the file `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE`
+  names (see [Kubernetes](kubernetes.md)). When the file is missing and that
+  `.off` file is beside it, the token is off: an empty `.off` file logs
+  nothing and reports `"off"`, and one holding a code the charts write is
+  reported as `"invalid: <reason>"`. Its contents are never shown: a token
+  file renamed by hand to `.off` turns the token off with a reason that names
+  the file only. A missing file with no `.off` beside it is still an error.
+- It is accepted only as an `Authorization: Bearer` header. A cookie carrying
+  it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it. It does not
+  count as a credential for a non-loopback bind and does not close first-run
+  setup.
+- Audit records name its requests `history-token`, including the
+  `query.run` and `recover.generate` records of the routes it reads.
 
 ### External login providers
 
