@@ -49,6 +49,8 @@ func refreshRigFor(t *testing.T, sup *baselineSupervisor) *foldProbe {
 // and waits for it and for the job after it.
 func cycle(t *testing.T, sup *baselineSupervisor, req refreshRequest, interval time.Duration) console.BaselineStatus {
 	t.Helper()
+	// As the daemon builds it: the cycle decides what the job gets.
+	req.TableDeltas, req.rewriteOut = false, nil
 	if _, err := sup.TriggerRefresh(req, interval); err != nil {
 		t.Fatal(err)
 	}
@@ -384,5 +386,26 @@ func TestRewriteJob_saysOnceItDoesNotRunOnABucket(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "its snapshots are not in a local folder"); n != 1 || len(rs.Plans()) != 0 {
 		t.Errorf("%d lines, plans %v; want one line and no plan", n, rs.Plans())
+	}
+}
+
+// The staging directory that cannot be read for a reason other than not
+// being there (here: the folder is a file, so the path is not a directory)
+// is a Warn, not silence; one that is simply not there is quiet.
+func TestSweepRewriteStaging_anUnreadableRootWarns(t *testing.T) {
+	logs := captureSlogFor(t)
+	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
+	sup.tableDeltas, sup.rewriteJob = true, true
+	sup.sweepRewriteStaging(refreshRequest{ServerID: "s", ServerName: "s", BaselineDir: t.TempDir(), TableDeltas: true}, rewriteTestInterval)
+	if strings.Contains(logs.String(), "staging directory") {
+		t.Fatalf("a staging directory that is not there was reported: %s", logs.String())
+	}
+	file := filepath.Join(t.TempDir(), "snapshots")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sup.sweepRewriteStaging(refreshRequest{ServerID: "s", ServerName: "s", BaselineDir: file, TableDeltas: true}, rewriteTestInterval)
+	if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "could not read the staging directory") {
+		t.Fatalf("no Warn for an unreadable staging directory: %s", out)
 	}
 }

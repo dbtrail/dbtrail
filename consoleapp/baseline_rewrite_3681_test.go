@@ -746,7 +746,9 @@ func TestTriggerRefresh_wiresTheRewriteJob(t *testing.T) {
 			t.Cleanup(sup.postRefresh.Wait)
 			sup.rewriteJob = flag
 			sup.retainInForce = func() time.Duration { return 12 * time.Hour }
-			req.TableDeltas = false
+			// As the daemon builds it: no TableDeltas and nothing decided for
+			// the job yet; the cycle decides that.
+			req.TableDeltas, req.rewriteOut = false, nil
 			unfinished := filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders", reconstruct.SnapshotDirName(chainStart)+"-000000")
 			if err := os.MkdirAll(unfinished, 0o755); err != nil {
 				t.Fatal(err)
