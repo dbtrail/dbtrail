@@ -1,10 +1,13 @@
 // Command plugin-dbtrail is the backend of the DBTrail plugin for
 // OpenEverest: it serves the plugin's UI bundle and, for one database
-// OpenEverest runs, whether DBTrail can capture it and whether it does.
+// OpenEverest runs, whether DBTrail can capture it and whether it does, and,
+// with DBTrail's history token, its recent changes and the SQL that undoes
+// some of them.
 //
-// It only reads: the database's settings, and DBTrail with its read-only
-// monitoring token. It changes nothing in the database and nothing in
-// DBTrail, and holds no Kubernetes credentials.
+// It only reads: the database's settings, DBTrail's capture state with its
+// read-only monitoring token, and, when a history token is set, the change
+// history and generated undo SQL. It runs no SQL on the database, changes
+// nothing in DBTrail, and holds no Kubernetes credentials.
 package main
 
 import (
@@ -66,6 +69,8 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /main.js", handleBundle)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/history/events", s.handleHistoryEvents)
+	mux.HandleFunc("POST /api/history/undo", s.handleHistoryUndo)
 	return mux
 }
 
@@ -150,6 +155,18 @@ func config() (*server, error) {
 		}
 		s.dbtrail = newDBTrailClient(base, token)
 		s.dbtrail.namespace, s.dbtrail.release = s.namespace, s.release
+		value, present := os.LookupEnv("DBTRAIL_HISTORY_TOKEN")
+		if history, problem := historyToken(value, present, token); history != "" {
+			s.history = newHistoryClient(base, history)
+			s.history.namespace, s.history.release = s.namespace, s.release
+		} else if problem != "" {
+			// The status card keeps working; the history view says why.
+			log.Printf("history view off: %s", problem)
+			s.historyProblem = problem
+		}
+	} else if _, present := os.LookupEnv("DBTRAIL_HISTORY_TOKEN"); present {
+		log.Printf("history view off: %s", errHistoryOff)
+		s.historyProblem = errHistoryOff.Error()
 	}
 	return s, nil
 }

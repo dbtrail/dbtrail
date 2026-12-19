@@ -8,7 +8,7 @@ service:
 
 plugin:
   displayName: "DBTrail"
-  description: "Whether DBTrail can record a database, and whether it does."
+  description: "Whether DBTrail can record a database, whether it does, and, with a history token, its recent changes and the SQL that undoes them."
   vendor: "DBTrail"
   enabled: true
   bundlePath: "/main.js"
@@ -55,6 +55,15 @@ dbtrail:
   tokenSecret:
     name: dbtrail-monitoring
     key: monitoring-token
+  # Optional: a Secret in this release's namespace with DBTrail's history
+  # token, a copy of the key history-token of the Secret of DBTrail's chart.
+  # With it the tab has a History view: the database's recent changes and
+  # the SQL that undoes the ones a user selects (generated, never run).
+  # Empty name: no History view. The token reads the history of every
+  # database DBTrail records; see the README before setting it.
+  historyTokenSecret:
+    name: ""
+    key: history-token
 
 everestAPIURL: ""
 

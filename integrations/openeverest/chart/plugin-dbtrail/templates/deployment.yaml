@@ -7,6 +7,17 @@
 {{- if .Values.dbtrail.logins }}
 {{- fail "dbtrail.logins is gone: the plugin only reads, and DBTrail's login on a database is created by hand (see the README)" }}
 {{- end }}
+{{- with .Values.dbtrail.historyTokenSecret }}
+{{- if and .name (not $.Values.dbtrail.url) }}
+{{- fail "dbtrail.historyTokenSecret needs dbtrail.url: the History view reads DBTrail's web interface" }}
+{{- end }}
+{{- if and .name (not .key) }}
+{{- fail "dbtrail.historyTokenSecret.key is empty: name the key of the Secret that holds the history token" }}
+{{- end }}
+{{- if and .name (eq .name $.Values.dbtrail.tokenSecret.name) (eq .key $.Values.dbtrail.tokenSecret.key) }}
+{{- fail "dbtrail.historyTokenSecret names the monitoring token's key: copy the key history-token of DBTrail's Secret into its own key" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,7 +33,8 @@ spec:
       labels: {{- include "plugin-dbtrail.labels" . | nindent 8 }}
     spec:
       # No Kubernetes credentials: it reads the Everest API with the user's
-      # token and DBTrail with the monitoring token, nothing else.
+      # token and DBTrail with the monitoring token (and, when set, the history
+      # token), nothing else.
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -55,6 +67,15 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.dbtrail.tokenSecret.name }}
                   key: {{ .Values.dbtrail.tokenSecret.key }}
+            {{- with .Values.dbtrail.historyTokenSecret.name }}
+            # DBTrail's history token, for the History view: it reads row
+            # history and generates undo SQL, never runs it.
+            - name: DBTRAIL_HISTORY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.dbtrail.historyTokenSecret.key }}
+            {{- end }}
             {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: http}

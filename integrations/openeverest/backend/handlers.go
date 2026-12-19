@@ -62,6 +62,11 @@ type server struct {
 	// release is DBTrail's Helm release, for the command that reads its
 	// monitoring token.
 	release string
+
+	// history reads change history with DBTrail's history token; nil when
+	// the plugin has none, or one it cannot use (historyProblem says why).
+	history        *historyClient
+	historyProblem string
 }
 
 type captureView struct {
@@ -145,6 +150,9 @@ type statusResponse struct {
 	Supported  bool        `json:"supported"`
 	Capture    captureView `json:"capture"`
 	DBTrail    dbtrailView `json:"dbtrail"`
+	// History says whether the history view is set up, apart from the
+	// instance: it is the plugin's own setting.
+	History historyView `json:"history"`
 }
 
 // userToken is the caller's OpenEverest token, which everest-server passes
@@ -216,6 +224,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := statusResponse{Provider: strings.TrimSpace(in.Spec.ProviderRef.Name)}
+	resp.History = s.historyState()
 	resp.Family = providerFamily(resp.Provider)
 	resp.Supported = resp.Family != ""
 	resp.Capture.Checks = []check{}
@@ -469,24 +478,9 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		v.Error = err.Error()
 		return v
 	}
-	target := matchTarget{
-		host: conn.Host, port: conn.Port, family: family,
-		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: pgDatabase(conn),
-	}
-	found, unsure := matchServers(servers, target)
-	if primaryHost != "" && normHost(primaryHost, ref.namespace) != normHost(conn.Host, ref.namespace) {
-		// The published host is a pooler: a server that records from the
-		// primary behind it records this database too.
-		v.PrimaryAddress = net.JoinHostPort(primaryHost, port)
-		target.host = primaryHost
-		more, moreUnsure := matchServers(servers, target)
-		for _, m := range more {
-			if !slices.ContainsFunc(found, func(f dbtrailServer) bool { return f.ID == m.ID }) {
-				found = append(found, m)
-			}
-		}
-		unsure = unsure || moreUnsure
-	}
+	m := s.matchInstance(servers, ref, family, conn, primaryHost)
+	found, unsure, target := m.found, m.unsure, m.target
+	v.PrimaryAddress = m.primaryAddress
 	if len(found) == 0 {
 		if family == familyPostgres {
 			// Recorded on this host and port, but for other databases: say
@@ -531,6 +525,51 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
 	return v
+}
+
+// instanceMatch is what matchInstance found for one instance.
+type instanceMatch struct {
+	found []dbtrailServer
+	// unsure: a saved host names no namespace and DBTrail's is unknown, so
+	// a match is a guess.
+	unsure bool
+	// target is the instance as compared, with its published host.
+	target matchTarget
+	// primaryAddress is the primary's host:port, also compared, when the
+	// published host is a pgBouncer pooler ("" otherwise).
+	primaryAddress string
+}
+
+// matchInstance finds the saved servers that record the instance: those
+// that capture from its published host and port, and, when primaryHost is
+// set (pgPrimaryHost), those that capture from the primary behind it. The
+// status card and the history view both decide with it, so they can never
+// name different servers for one database. conn.Host must not be "".
+func (s *server) matchInstance(servers []dbtrailServer, ref instanceRef, family string, conn *connection, primaryHost string) instanceMatch {
+	port := conn.Port
+	if port == "" {
+		port = defaultPort(family)
+	}
+	m := instanceMatch{target: matchTarget{
+		host: conn.Host, port: conn.Port, family: family,
+		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: pgDatabase(conn),
+	}}
+	m.found, m.unsure = matchServers(servers, m.target)
+	if primaryHost != "" && normHost(primaryHost, ref.namespace) != normHost(conn.Host, ref.namespace) {
+		// The published host is a pooler: a server that records from the
+		// primary behind it records this database too.
+		m.primaryAddress = net.JoinHostPort(primaryHost, port)
+		primary := m.target
+		primary.host = primaryHost
+		more, moreUnsure := matchServers(servers, primary)
+		for _, f := range more {
+			if !slices.ContainsFunc(m.found, func(g dbtrailServer) bool { return g.ID == f.ID }) {
+				m.found = append(m.found, f)
+			}
+		}
+		m.unsure = m.unsure || moreUnsure
+	}
+	return m
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
