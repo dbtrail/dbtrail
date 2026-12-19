@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -629,10 +630,19 @@ func TestAdoptStagedBase_failedAdoptionRemovesTheStage_3681(t *testing.T) {
 	}
 	// Typed, so a job that stages rewrites knows not to stage this chain at
 	// this pair again.
+	// The chain and pair, read from the footer of the newest pair of the
+	// snapshot the stage was made from, not from the stage's name.
+	chain, cerr := baseline.ListTableDelta(context.Background(), filepath.Join(r.root, SnapshotDirName(r.min(2)), "mydb", "orders.parquet"))
+	if cerr != nil || chain == nil || len(chain.Files) == 0 {
+		t.Fatalf("fixture: the stage's chain: %v", cerr)
+	}
+	pairN, ferr := baseline.ReadParquetMetadata(chain.Last().Upserts)
+	if ferr != nil || pairN.DeltaChainStart.IsZero() {
+		t.Fatalf("fixture: pair N's footer: %v", ferr)
+	}
 	var ae *StagedAdoptionError
-	wantStart, wantSeq, _ := parseStageDirName(filepath.Base(stage))
-	if !errors.As(err, &ae) || ae.Schema != "mydb" || ae.Table != "orders" || !ae.ChainStart.Equal(wantStart) || ae.Seq != wantSeq || wantStart.IsZero() {
-		t.Errorf("the failure is %#v, want a StagedAdoptionError of mydb.orders at %s pair %d", ae, wantStart, wantSeq)
+	if !errors.As(err, &ae) || ae.Schema != "mydb" || ae.Table != "orders" || !ae.ChainStart.Equal(pairN.DeltaChainStart) || ae.Seq != pairN.DeltaSeq {
+		t.Errorf("the failure is %#v, want a StagedAdoptionError of mydb.orders at %s pair %d", ae, pairN.DeltaChainStart, pairN.DeltaSeq)
 	}
 	mustExist(t, stage, false)
 	if !logHas(buf, "WARN", "the refresh that adopted it failed", stage) {
@@ -1338,5 +1348,47 @@ func TestAdoptStagedBase_stoppedWhileChecked_3681(t *testing.T) {
 	mustExist(t, stagedFile(stage), true)
 	if !logHas(buf, "INFO", "staged rewrite kept: the run was stopped", "context canceled") || logHas(buf, "WARN") {
 		t.Fatalf("want one Info and no Warn:\n%s", buf)
+	}
+}
+
+// A panic in a table's run after it adopted a stage: the stage is removed as
+// for a failure, and the panic goes on carrying the StagedAdoptionError, which
+// the table's failure keeps (recoverTableFold), so a job that stages rewrites
+// reads it.
+func TestGuardAdoption_aPanicAfterTheAdoption_3681(t *testing.T) {
+	stage := filepath.Join(t.TempDir(), SnapshotDirName(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))+"-000002")
+	if err := os.MkdirAll(filepath.Join(stage, "mydb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := tableResume{staged: stage}
+	var mu sync.Mutex
+	var errs []error
+	var failures []TableFailure
+	func() {
+		defer recoverTableFold("mydb", "orders", &mu, &errs, &failures)
+		_ = func() (err error) {
+			defer guardAdoption(context.Background(), &err, res, "mydb", "orders")
+			panic("boom after the adoption")
+		}()
+	}()
+	mustExist(t, stage, false)
+	if len(failures) != 1 {
+		t.Fatalf("failures = %v", failures)
+	}
+	var ae *StagedAdoptionError
+	if !errors.As(failures[0].Err, &ae) || ae.Seq != 2 || !strings.Contains(failures[0].Err.Error(), "boom after the adoption") {
+		t.Fatalf("the table's failure is %v, want the StagedAdoptionError of pair 2 naming the panic", failures[0].Err)
+	}
+	// No panic: the error is failedAdoption's, as before.
+	stage2 := stage + "x"
+	if err := os.MkdirAll(stage2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := func() (err error) {
+		defer guardAdoption(context.Background(), &err, tableResume{staged: stage2}, "mydb", "orders")
+		return errors.New("pair 0 cannot be written")
+	}()
+	if !errors.As(err, &ae) {
+		t.Fatalf("err = %v", err)
 	}
 }

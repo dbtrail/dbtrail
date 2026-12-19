@@ -63,7 +63,12 @@ func (rs *rewriteStub) Plans() []string {
 
 // rewriteStageName is the stage directory StageRewrite names for the rig's
 // chains: chainStart at pair 1 (reconstruct's stageDirName).
-func rewriteStageName() string { return reconstruct.SnapshotDirName(chainStart) + "-000001" }
+func rewriteStageName() string { return rewriteStageNameAt(1) }
+
+// rewriteStageNameAt is the stage directory of the rig's chain at pair seq.
+func rewriteStageNameAt(seq int) string {
+	return reconstruct.SnapshotDirName(chainStart) + fmt.Sprintf("-%06d", seq)
+}
 
 // rewriteRig is a snapshots folder whose newest snapshot holds tables with a
 // chain of two pairs each, and the job's seams replaced: the chains listed,
@@ -140,7 +145,7 @@ func rewriteRig(t *testing.T, tables ...string) (*baselineSupervisor, refreshReq
 	stageRewrite = func(ctx context.Context, plan *reconstruct.RewritePlan, cfg reconstruct.StageConfig) (string, error) {
 		rs.mu.Lock()
 		rs.calls = append(rs.calls, rewriteStageCall{table: plan.Table, cfg: cfg, tuning: duckdbutil.DefaultTuningFor(ctx)})
-		err, boom := rs.err, rs.panic
+		err, boom, seq := rs.err, rs.panic, rs.seq
 		rs.mu.Unlock()
 		if rs.entered != nil {
 			rs.entered <- struct{}{}
@@ -152,7 +157,7 @@ func rewriteRig(t *testing.T, tables ...string) (*baselineSupervisor, refreshReq
 		if err != nil {
 			return "", err
 		}
-		dir := filepath.Join(cfg.Root, plan.Schema, plan.Table, rewriteStageName())
+		dir := filepath.Join(cfg.Root, plan.Schema, plan.Table, rewriteStageNameAt(seq))
 		writeSnapshotFiles(t, dir, baseline.SuccessMarker)
 		return dir, nil
 	}

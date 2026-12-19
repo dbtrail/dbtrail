@@ -218,6 +218,18 @@ func failedAdoption(ctx context.Context, err error, res tableResume, schema, tab
 	}
 }
 
+// guardAdoption is deferred by a table's run once it took its base from a
+// stage: it turns the run's error into failedAdoption's, and a panic as well,
+// which would otherwise leave the stage in place for the next refresh to take
+// and fail on the same way. The panic goes on (recoverTableFold logs its
+// stack and fails the table), carrying the StagedAdoptionError.
+func guardAdoption(ctx context.Context, retErr *error, res tableResume, schema, table string) {
+	if r := recover(); r != nil {
+		panic(failedAdoption(ctx, fmt.Errorf("internal error: %v", r), res, schema, table))
+	}
+	*retErr = failedAdoption(ctx, *retErr, res, schema, table)
+}
+
 // StagedAdoptionError is a table's failure in a refresh that took its base
 // from a staged rewrite, which failedAdoption removed: the stage of chain
 // ChainStart at pair Seq. A job that stages rewrites reads it (errors.As) so

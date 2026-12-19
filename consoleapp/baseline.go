@@ -207,6 +207,9 @@ type baselineSupervisor struct {
 	// rewriteBlocked counts, per server id, the cycles in a row its job could
 	// not run (noteRewriteBlocked).
 	rewriteBlocked map[string]int
+	// rewriteWarned names the folder+cause pairs already warned about in a
+	// row (warnRewriteOnce).
+	rewriteWarned map[string]bool
 	// postRefresh counts the goroutines that run what follows a refresh
 	// (the compaction's scan, the resolved pairs), which outlive the
 	// refresh's own status: a test waits on it before it restores a seam

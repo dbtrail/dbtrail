@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/reconstruct"
 )
 
@@ -77,11 +81,16 @@ func TestTriggerRefresh_aFailedAdoptionIsNotStagedAgain(t *testing.T) {
 			errors.New("1 table failed")
 	}
 	req.TableDeltas = false
+	logs := captureSlogDebug(t)
 	if st := cycle(t, sup, req, rewriteTestInterval); st.State != "failed" {
 		t.Fatalf("the refresh = %+v, want failed", st)
 	}
 	if n := len(rs.Calls()); n != 0 {
 		t.Fatalf("the job staged the chain at the pair whose stage the refresh failed on (%d stages)", n)
+	}
+	// The job did run after the refresh, and left the table for that reason.
+	if !strings.Contains(logs.String(), "at pair 1 was found wrong or failed the refresh that took it") {
+		t.Fatalf("the job did not look at the table after the failed refresh:\n%s", logs.String())
 	}
 	key := rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")
 	// Not by the wait alone: at the same pair it is not staged after it either.
@@ -317,6 +326,20 @@ func TestRewriteJob_saysOnceWhenItCannotRunForCycles(t *testing.T) {
 		sup.resolving = map[string]bool{}
 		sup.mu.Unlock()
 	}
+	// The run before still going is the job running: never counted.
+	sup.mu.Lock()
+	sup.rewriteRuns = map[string]bool{folder: true}
+	sup.mu.Unlock()
+	for range rewriteBlockedWarnAfter + 2 {
+		sup.maybeRewrite(req)
+	}
+	sup.mu.Lock()
+	sup.rewriteRuns = nil
+	n := sup.rewriteBlocked[req.ServerID]
+	sup.mu.Unlock()
+	if n != 0 || strings.Contains(logs.String(), warned) {
+		t.Fatalf("a run still going counted %d cycles toward the Warn", n)
+	}
 	block(rewriteBlockedWarnAfter - 1)
 	if strings.Contains(logs.String(), warned) {
 		t.Fatalf("warned before %d cycles in a row", rewriteBlockedWarnAfter)
@@ -331,6 +354,9 @@ func TestRewriteJob_saysOnceWhenItCannotRunForCycles(t *testing.T) {
 	sup.postRefresh.Wait()
 	sup.mu.Lock()
 	left := sup.rewriteBlocked[req.ServerID]
+	// As if the next refresh took that stage and published it: removing it
+	// below is then no discard.
+	sup.rewriteHolds = nil
 	sup.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("a run that ran left the count at %d", left)
@@ -407,5 +433,263 @@ func TestSweepRewriteStaging_anUnreadableRootWarns(t *testing.T) {
 	sup.sweepRewriteStaging(refreshRequest{ServerID: "s", ServerName: "s", BaselineDir: file, TableDeltas: true}, rewriteTestInterval)
 	if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "could not read the staging directory") {
 		t.Fatalf("no Warn for an unreadable staging directory: %s", out)
+	}
+}
+
+// captureSlogDebug is captureSlogFor at Debug.
+func captureSlogDebug(t *testing.T) *lockedWriter {
+	t.Helper()
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	lw := &lockedWriter{}
+	slog.SetDefault(slog.New(slog.NewTextHandler(lw, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	return lw
+}
+
+// The failure count outlives a stage that was made: an adoption that fails,
+// a stage made at the next pair once the wait is over, and that stage's
+// adoption failing too waits two hours, not one. A refresh that takes the
+// table's stage and publishes ends the count.
+func TestTriggerRefresh_aFailedAdoptionAfterAStageWaitsLonger(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders")
+	refreshRigFor(t, sup)
+	prevFold := foldTables
+	t.Cleanup(func() { foldTables = prevFold })
+	var foldMu sync.Mutex
+	failSeq := 1 // 0: the fold takes the stage and publishes
+	foldTables = func(_ context.Context, cfg reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
+		foldMu.Lock()
+		seq := failSeq
+		foldMu.Unlock()
+		if seq == 0 {
+			return []*reconstruct.TableReport{{Schema: "shop", Table: "orders", DeltaStagedAdopted: "the stage"}}, nil, nil
+		}
+		return nil, []reconstruct.TableFailure{{Schema: "shop", Table: "orders", Err: &reconstruct.StagedAdoptionError{
+			Schema: "shop", Table: "orders", ChainStart: chainStart, Seq: seq, Err: errors.New("pair 0 cannot be written")}}}, errors.New("1 table failed")
+	}
+	key := rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")
+	hold := func() rewriteHold {
+		sup.mu.Lock()
+		defer sup.mu.Unlock()
+		return sup.rewriteHolds[key]
+	}
+	cycle(t, sup, req, rewriteTestInterval)
+	if w := time.Until(hold().until); w < 50*time.Minute || w > time.Hour {
+		t.Fatalf("after the first failed adoption the table waits %s, want about an hour", w)
+	}
+	expireHold(sup, key)
+	rs.mu.Lock()
+	rs.seq = 2
+	rs.mu.Unlock()
+	jobReq := req
+	jobReq.rewriteOut = &rewriteCycle{lag: time.Hour}
+	sup.maybeRewrite(jobReq)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 1 {
+		t.Fatalf("the next pair was not staged (%d stages)", n)
+	}
+	if h := hold(); h.failures != 1 || !h.until.IsZero() {
+		t.Fatalf("after a stage was made the hold is %+v, want the count kept and no wait", h)
+	}
+	foldMu.Lock()
+	failSeq = 2
+	foldMu.Unlock()
+	cycle(t, sup, req, rewriteTestInterval)
+	if w := time.Until(hold().until); w < 110*time.Minute || w > 2*time.Hour {
+		t.Fatalf("the second failed adoption in a row waits %s, want about two hours", w)
+	}
+	foldMu.Lock()
+	failSeq = 0
+	foldMu.Unlock()
+	expireHold(sup, key)
+	cycle(t, sup, req, rewriteTestInterval)
+	sup.mu.Lock()
+	h, left := sup.rewriteHolds[key]
+	sup.mu.Unlock()
+	if left && h.failures != 0 {
+		t.Fatalf("a published adoption left the count: %+v", h)
+	}
+}
+
+// A stage the job made that is gone with no refresh having taken it (the
+// refresh found it too old, or failing a check, and removed it) counts as a
+// failure: the job says so and waits instead of rewriting the table again at
+// once. A stage a refresh took in a run that did not publish is no discard.
+func TestRewriteJob_aDiscardedStageWaits(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders")
+	logs := captureSlogFor(t)
+	tableDir := filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders")
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 1 {
+		t.Fatalf("fixture: %d stages", n)
+	}
+	if err := os.RemoveAll(tableDir); err != nil {
+		t.Fatal(err)
+	}
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 1 {
+		t.Fatalf("a discarded stage was rewritten again at once (%d stages)", n)
+	}
+	if !strings.Contains(logs.String(), "removed without a refresh taking it") || !strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("no Warn naming the discard:\n%s", logs.String())
+	}
+	key := rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")
+	sup.mu.Lock()
+	w := time.Until(sup.rewriteHolds[key].until)
+	sup.mu.Unlock()
+	if w < 50*time.Minute {
+		t.Fatalf("after a discard the table waits %s, want about an hour", w)
+	}
+	// Taken by a refresh whose run did not publish: not a discard.
+	expireHold(sup, key)
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 2 {
+		t.Fatalf("not staged after the wait (%d stages)", n)
+	}
+	taken := req
+	taken.StagedRoot = rewriteDirFor(req.BaselineDir)
+	sup.noteAdoptions(taken, []*reconstruct.TableReport{{Schema: "shop", Table: "orders", DeltaStagedAdopted: "the stage"}}, false)
+	if err := os.RemoveAll(tableDir); err != nil {
+		t.Fatal(err)
+	}
+	before := strings.Count(logs.String(), "removed without a refresh taking it")
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 3 || strings.Count(logs.String(), "removed without a refresh taking it") != before {
+		t.Fatalf("a stage taken by an unpublished run was counted as a discard (%d stages)", n)
+	}
+}
+
+// A panic in the run's own goroutine, outside any table (here: listing the
+// chains): the folder's read and claims are released, the folder waits like
+// after a failure, and a clean run after the wait clears it.
+func TestRewriteJob_aPanicInTheRunFreesEverything(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders")
+	prevList := listSnapshotChains
+	listSnapshotChains = func(context.Context, string) (map[string]*baseline.TableDeltaChain, error) {
+		panic("boom listing the chains")
+	}
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if r := baseline.Reading(req.BaselineDir); r != "" {
+		t.Errorf("the folder's cleanup is still held: %s", r)
+	}
+	folder := resolveFolder(req.BaselineDir)
+	sup.mu.Lock()
+	runs, live := len(sup.rewriteRuns), len(sup.rewriteLive)
+	wait := time.Until(sup.rewriteHolds[folder].until)
+	sup.mu.Unlock()
+	if runs != 0 || live != 0 {
+		t.Fatalf("claims left after a panic: %d runs, %d tables", runs, live)
+	}
+	if wait < 50*time.Minute || wait > time.Hour {
+		t.Fatalf("after a panic the folder waits %s, want about an hour", wait)
+	}
+	listSnapshotChains = prevList
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if len(rs.Plans()) != 0 {
+		t.Fatalf("planned before the wait was over: %v", rs.Plans())
+	}
+	expireHold(sup, folder)
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if len(rs.Plans()) != 1 {
+		t.Fatalf("not planned after the wait: %v", rs.Plans())
+	}
+	sup.mu.Lock()
+	_, still := sup.rewriteHolds[folder]
+	sup.mu.Unlock()
+	if still {
+		t.Error("a clean run left the folder's wait in place")
+	}
+}
+
+// A cause that lasts (the index's keys cannot be read) is a Warn once per
+// streak, not at every run; a run that runs starts a new streak.
+func TestRewriteJob_aLastingFailureWarnsOncePerStreak(t *testing.T) {
+	sup, req, _ := rewriteRig(t, "orders")
+	logs := captureSlogFor(t)
+	prevPK := rewritePKCols
+	t.Cleanup(func() { rewritePKCols = prevPK })
+	rewritePKCols = func(context.Context, string) (func(string, string) ([]metadata.ColumnMeta, error), func(), error) {
+		return nil, nil, errors.New("the index is down")
+	}
+	const said = "could not read the tables' keys from the index"
+	for range 3 {
+		sup.maybeRewrite(req)
+		sup.postRefresh.Wait()
+	}
+	if n := strings.Count(logs.String(), said); n != 1 {
+		t.Fatalf("%d Warns in one streak, want 1", n)
+	}
+	rewritePKCols = prevPK
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	rewritePKCols = func(context.Context, string) (func(string, string) ([]metadata.ColumnMeta, error), func(), error) {
+		return nil, nil, errors.New("the index is down again")
+	}
+	os.RemoveAll(rewriteDirFor(req.BaselineDir))
+	sup.mu.Lock()
+	sup.rewriteHolds = nil
+	sup.mu.Unlock()
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if n := strings.Count(logs.String(), said); n != 2 {
+		t.Fatalf("%d Warns, want a second one for the new streak", n)
+	}
+}
+
+// The flag reaches the supervisor: BINTRAIL_BASELINE_REWRITE_JOB or
+// --baseline-rewrite-job (the flag wins over the env both ways) sets
+// upBaselineRewriteJob, which newBaselineSupervisorFromConfig carries; and
+// the job asked for with table deltas off says so at boot.
+func TestRewriteJobFlag_reachesTheSupervisor(t *testing.T) {
+	prevJob, prevDeltas := upBaselineRewriteJob, upBaselineTableDeltas
+	t.Cleanup(func() { upBaselineRewriteJob, upBaselineTableDeltas = prevJob, prevDeltas })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	for _, tc := range []struct {
+		name, env, flag string
+		want            bool
+	}{
+		{"default", "", "", false},
+		{"env on", "true", "", true},
+		{"env 1", "1", "", true},
+		{"env off", "false", "", false},
+		{"env typo", "ture", "", false},
+		{"flag on", "", "true", true},
+		{"env on, flag off", "true", "false", false},
+		{"env off, flag on", "false", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upBaselineRewriteJob, upBaselineTableDeltas = false, true
+			t.Setenv("BINTRAIL_BASELINE_REWRITE_JOB", tc.env)
+			cmd := &cobra.Command{Use: "watch"}
+			cmd.Flags().BoolVar(&upBaselineRewriteJob, "baseline-rewrite-job", false, "")
+			if tc.flag != "" {
+				if err := cmd.Flags().Set("baseline-rewrite-job", tc.flag); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := resolveUpConsoleEnv(cmd); err != nil {
+				t.Fatalf("resolveUpConsoleEnv: %v", err)
+			}
+			if got := newBaselineSupervisorFromConfig(ctx, t.TempDir(), nil).rewriteJob; got != tc.want {
+				t.Errorf("rewriteJob = %v, want %v (env %q, flag %q)", got, tc.want, tc.env, tc.flag)
+			}
+		})
+	}
+	for _, deltas := range []bool{false, true} {
+		logs := captureSlogFor(t)
+		upBaselineRewriteJob, upBaselineTableDeltas = true, deltas
+		newBaselineSupervisorFromConfig(ctx, t.TempDir(), nil)
+		warned := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "--baseline-rewrite-job is on but table deltas are off")
+		if warned != !deltas {
+			t.Errorf("deltas %v: boot Warn %v:\n%s", deltas, warned, logs.String())
+		}
 	}
 }

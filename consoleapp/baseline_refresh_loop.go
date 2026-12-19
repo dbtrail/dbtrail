@@ -2227,6 +2227,7 @@ func (s *baselineSupervisor) foldSnapshot(req refreshRequest, at time.Time, tabl
 	tables, refused, reuse, err = foldOutcome(tableList, reports, failures, runErr)
 	// A stage this fold took and failed on is not staged again (#3681).
 	s.noteFailedAdoptions(req, failures)
+	s.noteAdoptions(req, reports, err == nil)
 	// Which tables refused, and why, from the rule the command line prints
 	// (#1653). Attached to the error, which is what reaches the status and
 	// the run history.

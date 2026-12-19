@@ -891,6 +891,15 @@ func recoverTableFold(schema, table string, mu *sync.Mutex, errs *[]error, failu
 		"the run will fail without publishing. Please report this with the stack recorded here.",
 		"schema", schema, "table", table, "panic", r, "stack", string(debug.Stack()))
 	err := fmt.Errorf("%s.%s: internal error: %v", schema, table, r)
+	// A panic after a stage was adopted carries the stage's failure
+	// (guardAdoption): kept in the chain, so a job that stages rewrites reads
+	// it.
+	if pe, ok := r.(error); ok {
+		var ae *StagedAdoptionError
+		if errors.As(pe, &ae) {
+			err = fmt.Errorf("%s.%s: internal error: %w", schema, table, pe)
+		}
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	*errs = append(*errs, err)
@@ -1709,8 +1718,9 @@ func ReconstructTable(
 	}
 	if res.staged != "" {
 		// A refusal or failure after the adoption names the stage, and the
-		// stage goes: the next refresh runs as it would without it.
-		defer func() { retErr = failedAdoption(ctx, retErr, res, schema, table) }()
+		// stage goes: the next refresh runs as it would without it. A panic
+		// too (guardAdoption).
+		defer guardAdoption(ctx, &retErr, res, schema, table)
 	}
 	baselinePath, snapshotTime, bmeta = res.basePath, res.snapshotTime, res.bmeta
 	prevDelta, fetchSince, anchorMeta := res.prev, res.fetchSince, res.anchorMeta
