@@ -2,6 +2,7 @@ package console
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -14,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
 
 	"github.com/dbtrail/dbtrail/ext"
 	"github.com/dbtrail/dbtrail/internal/audittest"
@@ -539,31 +542,51 @@ func TestHistoryTokenDenialIsAudited(t *testing.T) {
 	}
 }
 
+// historyBootServer is newBootServer with the history token set.
+func historyBootServer(t *testing.T, db *sql.DB) *Server {
+	t.Helper()
+	s := newBootServer(db)
+	h, err := newHistoryToken(histTestToken, s.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.history = h
+	return s
+}
+
 // TestHistoryTokenDataRoutesAreAudited drives GET /api/events and POST
 // /api/recover through the whole handler chain with the history token: both
-// answer 200 and emit query.run and recover.generate under historyTokenActor.
+// answer 200 with the row's values (the fixed policy withholds nothing) and
+// emit query.run and recover.generate under historyTokenActor.
 func TestHistoryTokenDataRoutesAreAudited(t *testing.T) {
 	rec := audittest.Install(t)
 	for _, c := range []struct {
 		method, path, body, action string
+		check                      func(t *testing.T, body []byte)
 	}{
-		{"GET", "/api/events?schema=app&table=users", "", "query.run"},
-		{"POST", "/api/recover", `{"schema":"app","table":"users"}`, "recover.generate"},
+		{"GET", "/api/events?schema=app&table=users", "", "query.run", func(t *testing.T, body []byte) {
+			var er eventsResponse
+			if err := json.Unmarshal(body, &er); err != nil || er.Count != 1 || !strings.Contains(string(body), `"email":"a@x"`) {
+				t.Errorf("events body = %s (err %v), want the one row with its values", body, err)
+			}
+		}},
+		{"POST", "/api/recover", `{"schema":"app","table":"users"}`, "recover.generate", func(t *testing.T, body []byte) {
+			var rr recoverResponse
+			if err := json.Unmarshal(body, &rr); err != nil || !strings.Contains(rr.SQL, "DELETE") || !strings.Contains(rr.SQL, "users") || rr.StatementCount != 1 {
+				t.Errorf("recover body = %s (err %v), want one DELETE on users that undoes the INSERT", body, err)
+			}
+		}},
 	} {
 		db, mock, closeDB := newSQLMock(t)
 		mock.ExpectQuery("FROM binlog_events").WillReturnRows(auditEventRow(t))
-		s := newBootServer(db)
-		h, err := newHistoryToken(histTestToken, s.token)
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.history = h
+		s := historyBootServer(t, db)
 		before := len(rec.Events())
 		w := histDo(t, s, c.method, c.path, histTestToken, "", c.body)
 		closeDB()
 		if w.Code != http.StatusOK {
 			t.Fatalf("%s %s = %d %s, want 200", c.method, c.path, w.Code, w.Body)
 		}
+		c.check(t, w.Body.Bytes())
 		var got []ext.AuditEvent
 		for _, ev := range rec.Events()[before:] {
 			if ev.Action == c.action {
@@ -573,6 +596,30 @@ func TestHistoryTokenDataRoutesAreAudited(t *testing.T) {
 		if len(got) != 1 || got[0].Actor != historyTokenActor || got[0].Surface != "console" {
 			t.Errorf("%s %s audit = %+v, want one %s by %q", c.method, c.path, got, c.action, historyTokenActor)
 		}
+	}
+}
+
+// TestHistoryTokenReadsHeadAndSchemas: two more allowed routes answered 200
+// through the whole chain with the history token, on a mocked index.
+func TestHistoryTokenReadsHeadAndSchemas(t *testing.T) {
+	db, mock, closeDB := newSQLMock(t)
+	defer closeDB()
+	mock.ExpectQuery(`SELECT COALESCE\(MAX\(event_id\), 0\) FROM binlog_events`).
+		WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(uint64(42)))
+	s := historyBootServer(t, db)
+	w := histDo(t, s, "GET", "/api/events/head", histTestToken, "", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "42") {
+		t.Errorf("GET /api/events/head = %d %s, want 200 naming event 42", w.Code, w.Body)
+	}
+
+	db2, mock2, closeDB2 := newSQLMock(t)
+	defer closeDB2()
+	mock2.ExpectQuery("SELECT DISTINCT schema_name FROM binlog_events").
+		WillReturnRows(sqlmock.NewRows([]string{"schema_name"}).AddRow("app"))
+	s2 := historyBootServer(t, db2)
+	w = histDo(t, s2, "GET", "/api/schemas", histTestToken, "", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"app"`) {
+		t.Errorf("GET /api/schemas = %d %s, want 200 listing app", w.Code, w.Body)
 	}
 }
 
@@ -600,7 +647,7 @@ func TestHistoryTokenOffWarnsOnUnmatchedBearer(t *testing.T) {
 	}
 }
 
-// TestHistoryPermissionsAreSorted is a guard on the policy itself: exactly
+// TestHistoryPermissionsAreTheFour is a guard on the policy itself: exactly
 // the four tiers the allowed routes sit on, nothing administrative.
 func TestHistoryPermissionsAreTheFour(t *testing.T) {
 	got := make([]string, 0, len(historyPermissions))
