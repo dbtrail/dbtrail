@@ -132,6 +132,13 @@ func TestRenderBaselineValue_bit_3690(t *testing.T) {
 			}
 		})
 	}
+	// A PostgreSQL column typed bit never reaches the BIT branch: a number
+	// there is refused as PostgreSQL's, not turned into bytes. A string
+	// would pass either branch unchanged, so this is the case that tells.
+	pgBit := baseline.Column{Name: "b", MySQLType: "bit", DeclaredType: "bit(8)", RawText: true}
+	if got, _, err := renderBaselineValue(pgBit, json.Number("1")); err == nil || !strings.Contains(err.Error(), "where PostgreSQL text was expected") {
+		t.Errorf("PostgreSQL bit column with a number: rendered %q, err %v; want the PostgreSQL refusal", got, err)
+	}
 	// A refusal, as the writer reports it: the table, the column, its type,
 	// the value and what to do.
 	w, err := newParquetTableWriter(filepath.Join(t.TempDir(), "t.parquet"), bitTableCols(t, "bit(8)"), nil, true, false)

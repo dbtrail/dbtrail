@@ -3,6 +3,7 @@ package reconstruct
 import (
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -619,6 +620,13 @@ func (t *Tail) write(path string, keys []string) (rows int64, retErr error) {
 			return 0, err
 		}
 		if err := w.WriteRow(row, t.schema, t.table); err != nil {
+			// A value the copy has no exact form for is the same at every
+			// write: a refusal, so the tail ends and says why once, instead
+			// of an error retried at every statement (#3690).
+			var uv *unwritableValue
+			if errors.As(err, &uv) {
+				return 0, &TailRefusal{err.Error()}
+			}
 			return 0, err
 		}
 	}

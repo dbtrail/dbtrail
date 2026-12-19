@@ -822,7 +822,7 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 		// mydumper writer does.
 		s, ok := v.(string)
 		if !ok || !metadata.IsMariaDBFixedText(dt, s) {
-			return "", false, fmt.Errorf("column %q (%s): value %q has no correct %s form, so the table is not published with it: %s", col.Name, dt, fmt.Sprint(v), dt, mariaDBFixedRemedy)
+			return "", false, &unwritableValue{fmt.Sprintf("column %q (%s): value %q has no correct %s form, so the table is not published with it: %s", col.Name, dt, fmt.Sprint(v), dt, mariaDBFixedRemedy)}
 		}
 		return s, false, nil
 	}
@@ -837,8 +837,8 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 		default:
 			b, ok := baseline.BitBytes(v, col.DeclaredType)
 			if !ok {
-				return "", false, fmt.Errorf("the captured %s value %v is not a whole number that fits the column, so it has no exact bytes and the table is not published with it; %s",
-					col.DeclaredType, v, bitRemedy)
+				return "", false, &unwritableValue{fmt.Sprintf("the captured %s value %v has no exact bytes (it is not an exact whole number from 0 to 2^64-1; a negative number is read as its 64 bits only in a BIT(64) column); %s",
+					col.DeclaredType, v, bitRemedy)}
 			}
 			return "0x" + hex.EncodeToString(b), false, nil
 		}
@@ -899,9 +899,20 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 	}
 }
 
-// bitRemedy is what to do when a captured BIT value has no exact bytes: the
-// copy can only start again after it.
-const bitRemedy = "take a new snapshot of the table (`bintrail dump`, then `bintrail baseline`, or Create backup in the console) so the copy starts after that change"
+// bitRemedy is what a captured BIT value with no exact bytes means and what
+// to do: a refresh cycle publishes all of a server's tables or none (a
+// failed table fails the run), so one such value freezes every table of the
+// server, and the copy can only start again after it.
+const bitRemedy = "until this table has a new snapshot taken after that change (`bintrail dump`, then `bintrail baseline`, or Create backup in the console), " +
+	"every baseline refresh of this server publishes nothing, so all of its tables stay at their last published snapshot"
+
+// unwritableValue is a captured value the copy has no exact form for (a BIT
+// number with no exact bytes, a damaged MariaDB UUID/INET). It does not
+// change at the next write, so a caller that retries (the live tail) takes it
+// as a refusal rather than an error to try again.
+type unwritableValue struct{ msg string }
+
+func (e *unwritableValue) Error() string { return e.msg }
 
 // integerTypeTokens names the MySQL types convertValue parses with ParseInt /
 // ParseUint, i.e. the ones for which a float rendering must not carry a decimal
