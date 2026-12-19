@@ -15,15 +15,16 @@ package readrouter
 // one that needs what only the live server has (a variable, the session's
 // user, database or clock, FOUND_ROWS, a locking read, INTO, the system
 // schemas), or that the copy cannot run as MySQL means it (REGEXP, SOUNDS
-// LIKE, GROUP_CONCAT, whose second argument the copy reads as a separator, a recursion
-// MySQL stops and the copy may not, JSON, MATCH, BINARY, COLLATE, a CAST to
-// SIGNED or UNSIGNED, DIV, a date read from text, a DATEDIFF or
+// LIKE, GROUP_CONCAT, whose second argument the copy reads as a separator, a
+// recursion MySQL stops and the copy may not, JSON, MATCH, BINARY, COLLATE, a
+// CAST to SIGNED or UNSIGNED, DIV, a date read from text, a DATEDIFF or
 // TIMESTAMPDIFF the copy is not sent as its macro, a DATE_ADD or an AVG the
-// rewrite refuses), and RAND and UUID. Nor an AVG of what the copy does not
-// average as MySQL does (text, a date, an expression whose type on the copy may
-// not be MySQL's): the copy's macro refuses it as the statement is prepared
-// (sqlsandbox.AvgRefusal). A veto added to the list is held to by default: it
-// is relaxed only once it is named here.
+// rewrite refuses, a spatial function or a cast to a spatial type), and RAND
+// and UUID. Nor an AVG of what the copy does not average as MySQL does (text,
+// a date, an expression whose type on the copy may not be MySQL's): the
+// copy's macro refuses it as the statement is prepared (sqlsandbox.AvgRefusal).
+// A veto added to the list is held to by default: it is relaxed only once it
+// is named here.
 
 // heavyRelaxes are the names on the veto list (vetoes) an expensive
 // statement is let past. A LIKE is let past in vetoOpts, where REGEXP,

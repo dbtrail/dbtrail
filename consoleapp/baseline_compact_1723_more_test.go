@@ -201,7 +201,13 @@ func TestCompactJob_repeatedFailureIsOneRecord(t *testing.T) {
 	run := func() console.BaselineStatus {
 		t.Helper()
 		sup.maybeCompact(req)
-		return waitCompact(t, sup, "s")
+		st := waitCompact(t, sup, "s")
+		// The job records its end and then, on the same goroutine, writes
+		// the resolved pairs (maybeResolve). A maybeCompact that lands
+		// while they are written stands aside (TriggerCompact), starts
+		// nothing, and the status read next is still this run's.
+		sup.postRefresh.Wait()
+		return st
 	}
 	run()
 	first := sup.history.List("s")

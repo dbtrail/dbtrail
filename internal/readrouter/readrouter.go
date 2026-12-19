@@ -170,6 +170,16 @@ var vetoes = []struct {
 	name string
 	re   *regexp.Regexp
 }{
+	// First on the list, so a statement with a spatial call and another of
+	// these constructs is said to be held by the spatial one
+	// (spatialnames.go); a cast to a spatial type is checked right before
+	// the list for the same reason. The checks vetoOpts makes before both
+	// still name their own reason: an executable comment or an optimizer
+	// hint, a literal or a name the copy would read otherwise (a
+	// double-quoted string, a backslash inside a string, a hexadecimal
+	// literal, a backtick-quoted name before a parenthesis, ...), and a
+	// space character outside ASCII.
+	{vetoSpatial, spatialCall},
 	{"GROUP_CONCAT", regexp.MustCompile(`(?i)\bgroup_concat` + callOpen)}, // MySQL cuts at group_concat_max_len
 	// NOW(), CURDATE(), UTC_TIMESTAMP() and UTC_DATE() the copy has with
 	// MySQL's values (sqlsandbox's macros, #2611), next to no arithmetic but
@@ -344,6 +354,13 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 		// Before the list: every check after this one reads the character
 		// as a space, as the copy does, where MySQL reads another statement.
 		return vetoSpaceOutsideASCII
+	}
+	if spatialCast(sc.blankedCopy) {
+		// The spatial veto's other half (spatialnames.go): a cast to a
+		// spatial type, held whatever the plan, as the calls are. Before the
+		// list, so a statement that also holds one of its constructs is said
+		// to be held by the spatial veto, as a spatial call is.
+		return vetoSpatial
 	}
 	for _, v := range vetoes {
 		if heavy && heavyRelaxes[v.name] {

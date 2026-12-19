@@ -71,6 +71,20 @@ type RewritePlanInput struct {
 	// at or before it is ended in the refresh, so it is not staged. Zero: no
 	// such rule.
 	ChainStartFloor time.Time
+	// MaxLag is FullTableConfig.RewriteMaxLag: a chain whose newest pair was
+	// written longer than this before At is refused, because the stage would
+	// be older than the adoption accepts before it is even finished (a quiet
+	// table: a window with no change writes no pair). Zero:
+	// DefaultRewriteMaxLag.
+	MaxLag time.Duration
+	// MaxChainUpserts, MaxResolvedChainUpserts and ChainResolved are the
+	// FullTableConfig fields of the same names, the refresh's upserts line
+	// and the line of a table read through its resolved pair. They decide
+	// RewritePlan.Due and RewritePlan.UpsertsLine exactly as the refresh
+	// chooses its line (chainUpsertsLine).
+	MaxChainUpserts         int64
+	MaxResolvedChainUpserts int64
+	ChainResolved           func(basePath string, chain *baseline.TableDeltaChain) bool
 }
 
 // RewritePlan is a table's base and its chain, read once and pinned.
@@ -80,6 +94,17 @@ type RewritePlan struct {
 	BaseMeta      baseline.DumpMetadata
 	BaseSize      int64
 	PKCols        []metadata.ColumnMeta
+	// Due is why the chain is due for a rewrite outside the refresh:
+	// RewriteDue at RewriteTriggerFraction over the chain, the base and
+	// UpsertsLine. Empty: not due yet, and a job leaves the table alone. A
+	// plan is made whether or not the chain is due; the refusals are only
+	// about whether a stage could be made and used.
+	Due string
+	// UpsertsLine is the upserts line the refresh applies to this table, and
+	// LineResolved whether it is the resolved pair's line
+	// (MaxResolvedChainUpserts).
+	UpsertsLine  int64
+	LineResolved bool
 	// delta is the chain as PlanRewrite listed it: its Files are the only
 	// pair files StageRewrite reads, and its Meta is pair N's footer.
 	delta *tableDelta
@@ -103,14 +128,27 @@ func refuseRewrite(format string, args ...any) error {
 // CREATE TABLE on its file, a base that stores a binary column as text, no
 // usable chain (none, set aside, or the older one-pair layout), and every
 // other reason a chain must end that is not about its size
-// (chainHardReason). The size rules are what a stage is for, so they are not
-// looked at.
+// (chainHardReason). Refused too, because the stage could never be adopted:
+// a base under RewriteMinBase, a chain whose newest pair still names the full
+// read the base is, and a newest pair older than MaxLag at At. The size rules
+// never refuse: they are what a stage is for, and the plan says through Due
+// whether the chain is past RewriteTriggerFraction of them.
 func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error) {
 	if strings.HasPrefix(in.BasePath, "s3://") {
 		return nil, refuseRewrite("the table's file is read from S3")
 	}
 	if len(in.PKCols) == 0 {
 		return nil, refuseRewrite("the table has no primary key")
+	}
+	fi, err := os.Stat(in.BasePath)
+	if err != nil {
+		return nil, fmt.Errorf("size %s: %w", in.BasePath, err)
+	}
+	// First, before any read: most tables are under it, and a job asks
+	// every table at every refresh.
+	if fi.Size() < RewriteMinBase {
+		return nil, refuseRewrite("the table's file holds %d bytes, under the %d a rewrite is staged for; the refresh rewrites it",
+			fi.Size(), RewriteMinBase)
 	}
 	bmeta, err := baseline.ReadParquetMetadata(in.BasePath)
 	if err != nil {
@@ -135,10 +173,6 @@ func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error)
 	}
 	if len(mixed) > 0 {
 		return nil, refuseRewrite("the table's file stores column(s) %s as text", strings.Join(mixed, ", "))
-	}
-	fi, err := os.Stat(in.BasePath)
-	if err != nil {
-		return nil, fmt.Errorf("size %s: %w", in.BasePath, err)
 	}
 	d, why, err := readTableDeltaReason(ctx, in.BasePath, bmeta)
 	if err != nil {
@@ -165,9 +199,22 @@ func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error)
 	case len(d.Chain.Files) == 0:
 		return nil, refuseRewrite("the chain beside the table has no pairs")
 	}
+	// Stages that would be born dead: the adoption refuses both (checkStage),
+	// through the same functions.
+	if pairAtFullRead(bmeta, d.Meta) {
+		return nil, refuseRewrite("the chain's newest pair is still the full read's own place: it holds no change, and the refresh resumes from the read")
+	}
+	bound := rewriteLagBound(in.MaxLag)
+	if lag, past := pairPastLag(at, d.Meta.SnapshotTimestamp, bound); past {
+		return nil, refuseRewrite("the chain's newest pair was written at %s, %s before %s, and a stage is adopted only within %s of its pair",
+			d.Meta.SnapshotTimestamp.UTC().Format(time.RFC3339), lag.Round(time.Second), at.UTC().Format(time.RFC3339), bound)
+	}
+	line, resolved := upsertsLineFor(in.MaxChainUpserts, in.MaxResolvedChainUpserts, in.ChainResolved, in.BasePath, d)
 	return &RewritePlan{
 		Schema: in.Schema, Table: in.Table, BasePath: in.BasePath,
 		BaseMeta: bmeta, BaseSize: fi.Size(), PKCols: in.PKCols, delta: d,
+		Due:         RewriteDue(sizeOfChain(d, fi.Size(), line), RewriteTriggerFraction),
+		UpsertsLine: line, LineResolved: resolved,
 	}, nil
 }
 
@@ -251,8 +298,9 @@ var (
 // StageDir is the directory a finished stage of plan goes to under root.
 //
 // The contract with the refresh that takes a stage (step 3): it adopts only
-// a directory named by StageDir for the table's current chain (never one it
-// finds by listing), only with baseline.SuccessMarker present and the sidecar
+// a directory named by StageDir for the table's current chain (it lists the
+// table's staging directory to clean it, and takes only a name that is
+// exactly stageDirName of that chain and a pair it holds), only with baseline.SuccessMarker present and the sidecar
 // readable, and it checks the size and CRC-32C of B' against the sidecar before
 // it links B' into a snapshot: the snapshot's manifest certifies whatever
 // bytes it is given, and B' shares no inode with an earlier snapshot. A stage
@@ -262,8 +310,7 @@ var (
 // finished stage this code can leave that is not durable: a rename whose
 // directory sync failed and whose removal failed too.
 func StageDir(root string, plan *RewritePlan) string {
-	name := SnapshotDirName(plan.ChainStart()) + fmt.Sprintf("-%06d", plan.Seq())
-	return filepath.Join(root, plan.Schema, plan.Table, name)
+	return filepath.Join(root, plan.Schema, plan.Table, stageDirName(plan.ChainStart(), plan.Seq()))
 }
 
 // StageRewrite folds the plan's base and pinned chain into B', compares the
@@ -380,15 +427,11 @@ func (s StagedRewrite) lineage() stageLineage {
 
 // ReadStagedRewrite reads the sidecar of the stage in dir.
 func ReadStagedRewrite(dir string) (StagedRewrite, error) {
-	var s StagedRewrite
 	b, err := os.ReadFile(filepath.Join(dir, StagedMarkerFile))
 	if err != nil {
-		return s, err
+		return StagedRewrite{}, err
 	}
-	if err := json.Unmarshal(b, &s); err != nil {
-		return s, fmt.Errorf("read %s: %w", filepath.Join(dir, StagedMarkerFile), err)
-	}
-	return s, nil
+	return decodeStagedRewrite(dir, b)
 }
 
 // existingStage says whether dir already holds a finished stage of plan.
@@ -589,6 +632,12 @@ func checkStagedFooter(path string, s *StagedRewrite) error {
 	if err != nil {
 		return fmt.Errorf("read back the rewritten file's footer: %w", err)
 	}
+	return compareStagedFooter(m, s)
+}
+
+// compareStagedFooter requires the footer m of a stage's file to record the
+// anchor and time the sidecar s records (pair N's).
+func compareStagedFooter(m baseline.DumpMetadata, s *StagedRewrite) error {
 	for _, c := range []struct {
 		name      string
 		got, want any
