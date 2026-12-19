@@ -374,15 +374,22 @@ func TestPlanRewrite_refusals_3681(t *testing.T) {
 	if err := plan(RewritePlanInput{BasePath: chained}); err != nil {
 		t.Fatalf("the chain itself: %v", err)
 	}
-	// Past the size rules as the refresh judges them (the share of the base,
-	// then the upserts line): refused, since the next refresh rewrites the
-	// table in line and the stage would be thrown away (#3681 step 5).
+	// Past both size rules (the share of the base and the upserts line), as
+	// the refresh judges them: still planned.
 	noSizeFloor(t)
 	prevFrac := tableDeltaMaxFraction
 	tableDeltaMaxFraction = 1e-9
-	refused("past the share", plan(RewritePlanInput{BasePath: chained}), "the next refresh rewrites the table itself")
+	sized, err := PlanRewrite(ctx, RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: chained, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
+	if err != nil {
+		t.Errorf("a chain past the size rules was refused: %v", err)
+	} else {
+		frac := chainCompactReason(sized.delta, sized.BaseSize, nil, t0.Add(time.Hour), true, "", time.Time{}, time.Time{}, 0)
+		line := chainCompactReason(sized.delta, 1<<40, nil, t0.Add(time.Hour), true, "", time.Time{}, time.Time{}, 1)
+		if !strings.Contains(frac, "% of the table") || !strings.Contains(line, "the most a refresh leaves beside a table") {
+			t.Errorf("the fixture is not past the size rules the refresh applies: share %q, line %q", frac, line)
+		}
+	}
 	tableDeltaMaxFraction = prevFrac
-	refused("past the line", plan(RewritePlanInput{BasePath: chained, MaxChainUpserts: 1}), "the most a refresh leaves beside a table")
 
 	refused("no chain", plan(RewritePlanInput{BasePath: writeStampedBaseline(t, t.TempDir(), t0)}), "no chain")
 

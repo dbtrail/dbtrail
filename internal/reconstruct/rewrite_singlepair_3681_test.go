@@ -1,7 +1,6 @@
 package reconstruct
 
 import (
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -121,41 +120,62 @@ func TestTableDelta_singlePairChainGoesPastTheOrdinaryLine_3681(t *testing.T) {
 	}
 }
 
-// The rewrite job does not stage a chain the next refresh rewrites in line:
-// that refresh ends the chain and the stage would be thrown away. Past the
-// line at 1 is refused, exactly at it is not (strictly greater), and the
-// share rule refuses the same way.
-func TestPlanRewrite_refusesAChainTheRefreshRewrites_3681(t *testing.T) {
-	noCompaction(t)
-	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	base := stageZooChain(t, t.TempDir(), t0, nil)
-	at := t0.Add(5 * time.Minute)
-	probe, err := planOver(t, base, RewritePlanInput{At: at})
+// The path measured in #3681 step 5, end to end: a staged rewrite is adopted
+// with a chain of one pair already past the ordinary line. The next refresh
+// keeps it (the resolved line applies, though no resolved pair exists), the
+// job's plan weighs it against that same line, and once the chain has a
+// second pair and no resolved pair the ordinary line ends it again.
+func TestAdoptStagedBase_onePairAfterAdoptionKeepsTheResolvedLine_3681(t *testing.T) {
+	r, _ := adoptFixture(t)
+	const ordinary, resolved = 1, 1 << 40
+	r.config = func(c *FullTableConfig) { c.MaxChainUpserts, c.MaxResolvedChainUpserts = ordinary, resolved }
+	adopted, rep := r.mustRefresh(r.min(4), 400, true)
+	if rep.DeltaStagedAdopted == "" {
+		t.Fatal("fixture: the stage was not adopted")
+	}
+	chainOf := func(base string) *tableDelta {
+		bmeta, err := baseline.ReadParquetMetadata(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := readTableDelta(t.Context(), base, bmeta)
+		if err != nil || d == nil {
+			t.Fatalf("chain beside %s: d=%v err=%v", base, d, err)
+		}
+		return d
+	}
+	d := chainOf(adopted)
+	if len(d.Chain.Files) != 1 || d.ChainUpsertsSize <= ordinary {
+		t.Fatalf("fixture: the adoption left %d pairs with %d bytes of upserts, want one pair past the ordinary line", len(d.Chain.Files), d.ChainUpsertsSize)
+	}
+
+	// The job's plan over the adopted chain: the resolved line, not due.
+	prevMin := RewriteMinBase
+	t.Cleanup(func() { RewriteMinBase = prevMin })
+	RewriteMinBase = 0
+	plan, err := PlanRewrite(t.Context(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: adopted, PKCols: pkColsIntID(),
+		At: r.min(4), MaxChainUpserts: ordinary, MaxResolvedChainUpserts: resolved})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("plan over the adopted chain: %v", err)
 	}
-	u := probe.delta.ChainUpsertsSize
-	_, err = planOver(t, base, RewritePlanInput{At: at, MaxChainUpserts: u - 1})
-	if !errors.Is(err, ErrRewriteRefused) || !strings.Contains(err.Error(), "the next refresh rewrites the table itself") ||
-		!strings.Contains(err.Error(), "the most a refresh leaves beside a table") {
-		t.Fatalf("one byte past the line: %v, want a refusal naming the refresh's reason", err)
+	if plan.UpsertsLine != resolved || !plan.LineResolved || plan.Due != "" {
+		t.Fatalf("plan over the adopted chain: line %d resolved %v due %q, want the resolved line and not due", plan.UpsertsLine, plan.LineResolved, plan.Due)
 	}
-	p, err := planOver(t, base, RewritePlanInput{At: at, MaxChainUpserts: u})
-	if err != nil || p.Due == "" {
-		t.Fatalf("exactly at the line: plan %v err %v, want a due plan", p, err)
+
+	r.add(450, upd(11, "eleven-v2"))
+	nb, rep := r.mustRefresh(r.min(5), 500, true)
+	if rep.DeltaCompacted != "" {
+		t.Fatalf("the refresh after the adoption rewrote the table: %s", rep.DeltaCompacted)
 	}
-	// The zoo chain is two pairs: the resolved pair's line applies only when
-	// the daemon answers for it.
-	yes := func(string, *baseline.TableDeltaChain) bool { return true }
-	if _, err := planOver(t, base, RewritePlanInput{At: at, MaxChainUpserts: u - 1, MaxResolvedChainUpserts: 1 << 40, ChainResolved: yes}); err != nil {
-		t.Fatalf("past the ordinary line, under the resolved one: %v", err)
+	if !rep.DeltaPairWritten || len(chainOf(nb).Chain.Files) != 2 {
+		t.Fatalf("the refresh after the adoption: pair written %v, want a second pair", rep.DeltaPairWritten)
 	}
-	noSizeFloor(t)
-	prevFrac := tableDeltaMaxFraction
-	t.Cleanup(func() { tableDeltaMaxFraction = prevFrac })
-	tableDeltaMaxFraction = float64(probe.delta.PairSize) / (1.01 * float64(probe.BaseSize)) // pairs > share
-	_, err = planOver(t, base, RewritePlanInput{At: at})
-	if !errors.Is(err, ErrRewriteRefused) || !strings.Contains(err.Error(), "of the table") {
-		t.Fatalf("past the share: %v, want a refusal naming the share rule", err)
+	r.checkModel(nb, 500, r.min(5), "after the adoption")
+
+	r.add(550, ins(12, "twelve"))
+	nb, rep = r.mustRefresh(r.min(6), 600, true)
+	if !strings.Contains(rep.DeltaCompacted, "the most a refresh leaves beside a table for SQL on the copy") {
+		t.Fatalf("two pairs with no resolved pair past the ordinary line: %q, want the ordinary line's rewrite", rep.DeltaCompacted)
 	}
+	r.checkModel(nb, 600, r.min(6), "the rewrite in line")
 }
