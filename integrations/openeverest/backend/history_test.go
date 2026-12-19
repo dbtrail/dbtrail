@@ -822,7 +822,15 @@ func TestHistoryUndoOneChangePerRow(t *testing.T) {
 		{"no row key, same table", []undoEvent{
 			ev("2026-12-19T10:00:00Z|1", "shop", "log", ""),
 			ev("2026-12-19T10:00:01Z|2", "shop", "log", ""),
-		}, http.StatusBadRequest, "The selected changes to shop.log carry no row key"},
+		}, http.StatusBadRequest, "A selected change to shop.log carries no row key"},
+		{"no row key, then a keyed change of that table", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "log", ""),
+			ev("2026-12-19T10:00:01Z|2", "shop", "log", "5"),
+		}, http.StatusBadRequest, "A selected change to shop.log carries no row key"},
+		{"a keyed change, then one without a key", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "log", "5"),
+			ev("2026-12-19T10:00:01Z|2", "shop", "log", ""),
+		}, http.StatusBadRequest, "A selected change to shop.log carries no row key"},
 		{"the same change twice", []undoEvent{
 			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7"),
 			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7"),

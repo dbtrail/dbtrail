@@ -193,6 +193,9 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
   if (!configured) return <HistoryNotSetUp history={history} />;
 
   const apply = () => {
+    // The same filters on the first page are the same query: ask again, so
+    // "reload the list" reloads it.
+    if (cursors.length === 0 && JSON.stringify(draft) === JSON.stringify(applied)) void page.refetch();
     setApplied(draft);
     setCursors([]);
     setSelected(new Map());
@@ -335,12 +338,18 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
           ) : null}
           <Stack direction="row" spacing={1}>
             {cursors.length > 0 ? (
-              <Button size="small" onClick={() => setCursors(cursors.slice(0, -1))}>
+              <Button size="small" onClick={() => {
+                  setCursors(cursors.slice(0, -1));
+                  undo.reset();
+                }}>
                 Newer changes
               </Button>
             ) : null}
             {page.data.has_more && page.data.next_before ? (
-              <Button size="small" onClick={() => setCursors([...cursors, page.data.next_before as string])}>
+              <Button size="small" onClick={() => {
+                  setCursors([...cursors, page.data.next_before as string]);
+                  undo.reset();
+                }}>
                 Older changes
               </Button>
             ) : null}

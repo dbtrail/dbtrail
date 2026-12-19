@@ -627,7 +627,9 @@ func parseUndo(w http.ResponseWriter, r *http.Request) ([]undoEvent, string, err
 		id uint64
 	}
 	var list []keyed
-	seen, rows := map[string]bool{}, map[string]bool{}
+	// rows holds each selected row; tables, per table, whether a selected
+	// change there has no row key (true) or only keyed ones (false).
+	seen, rows, tables := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, e := range req.Events {
 		t, id, ok := historyAnchor(e.Anchor)
 		if !ok {
@@ -647,14 +649,17 @@ func parseUndo(w http.ResponseWriter, r *http.Request) ([]undoEvent, string, err
 			continue
 		}
 		seen[e.Anchor] = true
-		row := e.Schema + "\x00" + e.Table + "\x00" + e.PKValues
+		table := e.Schema + "\x00" + e.Table
+		row := table + "\x00" + e.PKValues
+		keyless, tableSeen := tables[table]
+		if tableSeen && (keyless || e.PKValues == "") {
+			// A change without a row key (a table without a primary key)
+			// may be to any row of its table, keyed or not.
+			return nil, "", bad(fmt.Sprintf("A selected change to %s.%s carries no row key, so the plugin cannot tell which row it is to. "+
+				"Select it without other changes to that table, or use Restore in the DBTrail console.", e.Schema, e.Table))
+		}
+		tables[table] = keyless || e.PKValues == ""
 		if rows[row] {
-			if e.PKValues == "" {
-				// A table without a primary key: DBTrail lists all its rows
-				// with the same empty key, so the two may be to one row.
-				return nil, "", bad(fmt.Sprintf("The selected changes to %s.%s carry no row key, so the plugin cannot tell whether they are to one row. "+
-					"Select one of them at a time, or use Restore in the DBTrail console.", e.Schema, e.Table))
-			}
 			return nil, "", bad(errSameRow)
 		}
 		rows[row] = true

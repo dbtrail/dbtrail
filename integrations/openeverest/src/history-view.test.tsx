@@ -161,7 +161,7 @@ describe('HistoryView', () => {
     expect(sql?.textContent).toContain('BEGIN;');
     const text = el.textContent ?? '';
     expect(text).toContain('Nothing was run.');
-    expect(text).toContain('Undoing a change puts the whole row back to how it was before that change, including any later changes to that row.');
+    expect(text).toContain('Undoing an older change can overwrite later changes to that row, or match no row and change nothing (0 rows affected).');
     expect(text).toContain('If one transaction fails, the ones above it are already applied. Check the table before running the rest again.');
     expect(text).toContain('check it');
     expect(button(el, 'Copy')).toBeTruthy();

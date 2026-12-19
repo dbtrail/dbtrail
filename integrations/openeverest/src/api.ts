@@ -418,8 +418,8 @@ export const historyNotSetUpText =
 // undoNoteText goes above every undo script.
 export const undoNoteText =
   'Nothing was run. This is the SQL that would undo the selected changes, newest first, each change in its own ' +
-  'transaction. Undoing a change puts the whole row back to how it was before that change, including any later ' +
-  'changes to that row. If one transaction fails, the ones above it are already applied. Check the table before ' +
+  'transaction. Undoing an older change can overwrite later changes to that row, or match no row and change nothing ' +
+  '(0 rows affected). To undo several changes to one row, use Restore in the DBTrail console. If one transaction fails, the ones above it are already applied. Check the table before ' +
   'running the rest again. Review it, and run it yourself on the database only if it is what you want.';
 
 // rowKey names the row a change is to. Changes without a row key (a table
@@ -472,8 +472,8 @@ export const newerChangeText = (selected: HistoryEvent, newer: HistoryEvent): st
     : `a row of ${table} (the table has no row key, so it may be the selected change's row)`;
   return (
     `The list shows a newer change to ${row} (${anchorTime(newer.anchor)}, ${newer.event_type}) that is not selected. ` +
-    `Undoing the selected change from ${anchorTime(selected.anchor)} puts the row back to how it was before it, so the ` +
-    'newer change is undone too.'
+    `Undoing the selected change from ${anchorTime(selected.anchor)} can overwrite the newer change, or match no row and ` +
+    'change nothing (0 rows affected). To undo both, use Restore in the DBTrail console.'
   );
 };
 

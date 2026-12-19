@@ -149,10 +149,13 @@ the plugin has no way to run it.
 
 What the undo SQL does, before you run it:
 
-- Undoing a change puts the whole row back to how it was before that change,
-  including any later changes to that row. When the list shows a newer change
-  to a selected row that is not selected, the History view names it next to
-  the SQL.
+- Undoing an older change can overwrite later changes to that row, or match
+  no row and change nothing (0 rows affected): the statement finds the row by
+  its key, or by all its columns when the table has no primary key, and a later
+  DELETE or key change leaves nothing to match. When the list shows a newer
+  change to a selected row that is not selected, the History view names it
+  next to the SQL. To undo several changes to one row, use Restore in the
+  DBTrail console.
 - One change per row. Each change is undone by its own request to DBTrail,
   and the plugin cannot tell the order two changes to one row were applied in
   (two can share a timestamp, which is when a statement started). A change to
