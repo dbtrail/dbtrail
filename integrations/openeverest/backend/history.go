@@ -676,8 +676,15 @@ func (s *server) handleHistoryUndo(w http.ResponseWriter, r *http.Request) {
 		var out struct {
 			SQL            *string  `json:"sql"`
 			StatementCount int      `json:"statement_count"`
+			RowCount       *int     `json:"row_count"`
 			Warnings       []string `json:"warnings"`
 			Notes          []string `json:"notes"`
+			// Set when the change cascaded through foreign keys and the
+			// script also repairs what the cascade changed.
+			CascadeDetected bool `json:"cascade_detected"`
+			VictimCount     int  `json:"victim_count"`
+			SetNullCount    int  `json:"set_null_count"`
+			KeyRestoreCount int  `json:"key_restore_count"`
 		}
 		body := map[string]string{"schema": e.Schema, "table": e.Table, "event": e.Anchor}
 		if err := s.history.do(ctx, http.MethodPost, "/api/recover", hs.id, nil, body, &out); err != nil {
@@ -686,11 +693,24 @@ func (s *server) handleHistoryUndo(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		if out.SQL == nil {
+		if out.SQL == nil || out.RowCount == nil {
 			writeError(w, s.history.notAPI("POST /api/recover"))
 			return
 		}
 		label := e.Schema + "." + e.Table + " at " + e.Anchor
+		if *out.RowCount == 0 {
+			// DBTrail no longer finds the change: its script undoes nothing,
+			// and a script for the rest must not read as the whole undo.
+			writeError(w, &statusError{status: http.StatusConflict, message: fmt.Sprintf("DBTrail did not find the selected change on %s "+
+				"(it may have left the index since the list was read), so no undo SQL was generated for the selection. "+
+				"Show the list again and select the changes again", label)})
+			return
+		}
+		if out.CascadeDetected {
+			resp.Notes = append(resp.Notes, fmt.Sprintf("%s: the database also changed related rows by itself, through foreign key rules (ON DELETE or ON UPDATE). "+
+				"The script also puts back %d related row(s), %d foreign key value(s) set to NULL and %d rewritten foreign key value(s).",
+				label, out.VictimCount, out.SetNullCount, out.KeyRestoreCount))
+		}
 		fmt.Fprintf(&sql, "\n-- Change on %s\n%s", sqlComment(label), *out.SQL)
 		if !strings.HasSuffix(*out.SQL, "\n") {
 			sql.WriteString("\n")

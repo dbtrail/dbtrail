@@ -87,7 +87,19 @@ for k in ServiceAccount Role RoleBinding ClusterRole ClusterRoleBinding Secret; 
 done
 refused "dbtrail.historyTokenSecret needs dbtrail.url" --set dbtrail.historyTokenSecret.name=dbtrail-history
 refused "names the monitoring token's key" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-monitoring --set dbtrail.historyTokenSecret.key=monitoring-token
-refused "dbtrail.historyTokenSecret.key is empty" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-history --set dbtrail.historyTokenSecret.key=
+# A release upgraded with --reuse-values from a chart without the value has
+# none: it renders, with no history token, and naming just the Secret then
+# uses the default key.
+old=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret=null) || fail "no historyTokenSecret value does not render"
+hasnot "$old" "DBTRAIL_HISTORY_TOKEN"
+hasblock "$old" "$token"
+nokey=$(mktemp)
+printf "dbtrail:\n  historyTokenSecret:\n    key: null\n" > "$nokey"
+old_named=$(helm template t "$chart" "${url[@]}" -f "$nokey" --set dbtrail.historyTokenSecret.name=dbtrail-history) || fail "a name alone does not render"
+rm -f "$nokey"
+hasblock "$old_named" "$hist_block"
+empty_key=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-history --set dbtrail.historyTokenSecret.key=) || fail "an empty key does not render"
+hasblock "$empty_key" "$hist_block"
 
 # Values that are gone refuse to render, and say where to look.
 refused "dbtrail.passwordSecret and dbtrail.user are gone" "${url[@]}" --set dbtrail.user=admin

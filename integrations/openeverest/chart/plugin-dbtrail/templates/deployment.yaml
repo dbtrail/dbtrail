@@ -7,14 +7,16 @@
 {{- if .Values.dbtrail.logins }}
 {{- fail "dbtrail.logins is gone: the plugin only reads, and DBTrail's login on a database is created by hand (see the README)" }}
 {{- end }}
-{{- with .Values.dbtrail.historyTokenSecret }}
-{{- if and .name (not $.Values.dbtrail.url) }}
+{{- /* A release upgraded with --reuse-values from a chart without
+historyTokenSecret has no such value (off), or only the name the upgrade
+sets: the key then defaults to history-token. */}}
+{{- $hts := .Values.dbtrail.historyTokenSecret }}
+{{- $htsKey := $hts.key | default "history-token" }}
+{{- if $hts.name }}
+{{- if not .Values.dbtrail.url }}
 {{- fail "dbtrail.historyTokenSecret needs dbtrail.url: the History view reads DBTrail's web interface" }}
 {{- end }}
-{{- if and .name (not .key) }}
-{{- fail "dbtrail.historyTokenSecret.key is empty: name the key of the Secret that holds the history token" }}
-{{- end }}
-{{- if and .name (eq .name $.Values.dbtrail.tokenSecret.name) (eq .key $.Values.dbtrail.tokenSecret.key) }}
+{{- if and (eq $hts.name .Values.dbtrail.tokenSecret.name) (eq $htsKey .Values.dbtrail.tokenSecret.key) }}
 {{- fail "dbtrail.historyTokenSecret names the monitoring token's key: copy the key history-token of DBTrail's Secret into its own key" }}
 {{- end }}
 {{- end }}
@@ -67,14 +69,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.dbtrail.tokenSecret.name }}
                   key: {{ .Values.dbtrail.tokenSecret.key }}
-            {{- with .Values.dbtrail.historyTokenSecret.name }}
+            {{- with $hts.name }}
             # DBTrail's history token, for the History view: it reads row
             # history and generates undo SQL, never runs it.
             - name: DBTRAIL_HISTORY_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ . }}
-                  key: {{ $.Values.dbtrail.historyTokenSecret.key }}
+                  key: {{ $htsKey }}
             {{- end }}
             {{- end }}
           readinessProbe:

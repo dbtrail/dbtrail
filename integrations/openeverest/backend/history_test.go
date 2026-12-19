@@ -723,3 +723,57 @@ func TestRowColumns(t *testing.T) {
 		t.Fatalf("code %d: %s", code, body)
 	}
 }
+
+// A change DBTrail no longer finds fails the whole undo; a cascade is said.
+func TestHistoryUndoNotFoundAndCascade(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.dt.history.recoverEmpty = "2026-12-19T10:00:00Z|1"
+	out := h.undoBody(t, "tok", undoJSON(
+		undoEvent{Anchor: "2026-12-19T11:00:00Z|2", Schema: "shop", Table: "orders"},
+		undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders"},
+	), http.StatusConflict)
+	if msg := errorOf(t, out); !strings.Contains(msg, "DBTrail did not find the selected change on shop.orders at 2026-12-19T10:00:00Z|1") || strings.Contains(out, "BEGIN") {
+		t.Fatalf("%s", out)
+	}
+	h.dt.history.recoverEmpty = ""
+	h.dt.history.recoverCascade = "2026-12-19T10:00:00Z|1"
+	code, resp, body := h.undo(t, instanceQuery, "tok", undoJSON(undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders"}), nil)
+	if code != http.StatusOK || len(resp.Notes) != 1 ||
+		!strings.Contains(resp.Notes[0], "shop.orders at 2026-12-19T10:00:00Z|1: the database also changed related rows by itself") ||
+		!strings.Contains(resp.Notes[0], "2 related row(s), 1 foreign key value(s) set to NULL and 0 rewritten") {
+		t.Fatalf("code %d: %s", code, body)
+	}
+	t.Logf("cascade note: %s", resp.Notes[0])
+}
+
+// The backend's refusals are screen text: printed whole, to be read.
+func TestHistoryScreenTexts(t *testing.T) {
+	show := func(name string, set func(h *harness), undo bool) {
+		h := newHarness(t, "percona-xtradb-cluster")
+		set(h)
+		var code int
+		var body string
+		if undo {
+			code, _, body = h.undo(t, instanceQuery, "tok", undoJSON(undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders"}), nil)
+		} else {
+			code, _, body = h.historyGet(t, instanceQuery, "tok", nil)
+		}
+		t.Logf("%s (HTTP %d): %s", name, code, errorOf(t, body))
+	}
+	show("no match", func(h *harness) { h.dt.servers = nil }, false)
+	show("ambiguous", func(h *harness) {
+		h.dt.servers = append(h.dt.servers, dbtrailServer{ID: "id3", Name: "shop-again", HasSource: true, SourceHost: "db-haproxy.ns.svc"})
+	}, false)
+	show("a guess", func(h *harness) {
+		h.srv.namespace = ""
+		h.dt.servers = []dbtrailServer{{ID: "id1", Name: "shop", HasSource: true, SourceHost: "db-haproxy"}}
+	}, false)
+	show("connection forbidden", func(h *harness) { h.ev.connStatus = http.StatusForbidden }, false)
+	show("other cluster", func(h *harness) { h.srv.k8sCluster = "east" }, false)
+	show("DBTrail 401", func(h *harness) { h.dt.historyToken = "another" }, false)
+	show("DBTrail 403", func(h *harness) {
+		h.dt.history.status, h.dt.history.msg = http.StatusForbidden, "forbidden: the history token only calls ..."
+	}, false)
+	show("not set up", func(h *harness) { h.srv.history = nil }, false)
+	show("undo not found", func(h *harness) { h.dt.history.recoverEmpty = "2026-12-19T10:00:00Z|1" }, true)
+}

@@ -116,9 +116,11 @@ type history struct {
 	// status, when set, is the answer to every history request, with msg.
 	status int
 	msg    string
-	// recoverFail is an event whose recover answers 500.
-	recoverFail string
-	calls       []historyCall
+	// recoverFail is an event whose recover answers 500, recoverEmpty one
+	// DBTrail no longer finds, recoverCascade one that cascaded.
+	recoverFail, recoverEmpty, recoverCascade string
+
+	calls []historyCall
 }
 
 // historyCall is one history request the plugin sent.
@@ -240,11 +242,25 @@ func (f *fakeDBTrail) handler() http.Handler {
 		}
 		ev, _ := c.body["event"].(string)
 		f.history.mu.Lock()
-		fail := f.history.recoverFail
+		fail, empty, cascade := f.history.recoverFail, f.history.recoverEmpty, f.history.recoverCascade
 		f.history.mu.Unlock()
 		if ev != "" && ev == fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"the index is down"}`))
+			return
+		}
+		if ev != "" && ev == empty {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sql": "-- No events matched the specified criteria.\n", "statement_count": 0, "row_count": 0,
+				"warnings": []string{"The selected event was not found."},
+			})
+			return
+		}
+		if ev != "" && ev == cascade {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sql": "BEGIN;\nCOMMIT;\n", "statement_count": 4, "row_count": 1,
+				"cascade_detected": true, "victim_count": 2, "set_null_count": 1, "key_restore_count": 0,
+			})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{

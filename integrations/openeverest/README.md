@@ -225,6 +225,10 @@ as DBTrail's Kubernetes docs show: [MySQL](../../docs/kubernetes.md#a-user-in-yo
   included. OpenEverest has no permission of its own for "read the history";
   the plugin uses `read-connection` as the closest one. The plugin has no
   roles or profiles of its own.
+- Undo SQL for several changes is one request to DBTrail per change, one
+  after another, inside the 20 seconds the plugin gives one answer. On a slow
+  index, 20 changes can run out of that time; the tab then says so and shows
+  no script. Select fewer.
 - It does not register a database in DBTrail or change a database's settings,
   and never will change the settings (#3465).
 - The chart adds no NetworkPolicy and no `imagePullSecrets`, and the plugin
