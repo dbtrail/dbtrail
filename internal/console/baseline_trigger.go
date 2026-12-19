@@ -266,6 +266,10 @@ type BaselineStatus struct {
 	Carried int `json:"carried,omitempty"`
 	// ChainFaults: see BaselineRunRecord.ChainFaults.
 	ChainFaults int `json:"chain_faults,omitempty"`
+	// StagedRewrites (refresh only, #3681) counts the tables this run took
+	// from a rewrite the background job prepared, in place of rewriting
+	// them itself. They are among the refreshed tables, not the reused ones.
+	StagedRewrites int `json:"staged_rewrites,omitempty"`
 	// CarriedCopied narrows Carried to the reuses that fell back to a full
 	// byte copy (no hard link, so no disk saved). Without the split the UI
 	// confirmed a disk saving the daemon log denied (#1578).

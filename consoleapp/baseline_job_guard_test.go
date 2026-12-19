@@ -261,7 +261,7 @@ func TestRecoverBaselineJob_doesNotRewriteAFinishedRun(t *testing.T) {
 func TestRecoverBaselineJob_reportsNothingFromAPanickedRun(t *testing.T) {
 	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
 	sup.refreshes["a"] = &console.BaselineStatus{State: "running", Since: nowStamp(),
-		Tables: 7, Refused: 1, Carried: 3, CarriedCopied: 2, Uploaded: 4, Rows: 12000, Bytes: 5}
+		Tables: 7, Refused: 1, Carried: 3, CarriedCopied: 2, Uploaded: 4, Rows: 12000, Bytes: 5, StagedRewrites: 2}
 
 	func() {
 		defer sup.recoverBaselineJob(baselineJobRefresh, "a", "srv")
@@ -273,7 +273,7 @@ func TestRecoverBaselineJob_reportsNothingFromAPanickedRun(t *testing.T) {
 		t.Fatalf("state = %q, want failed", got.State)
 	}
 	if got.Tables != 0 || got.Refused != 0 || got.Carried != 0 || got.CarriedCopied != 0 ||
-		got.Uploaded != 0 || got.Rows != 0 || got.Bytes != 0 {
+		got.Uploaded != 0 || got.Rows != 0 || got.Bytes != 0 || got.StagedRewrites != 0 {
 		t.Fatalf("counts survived the panic guard: %+v; a partial count reads as progress", got)
 	}
 }

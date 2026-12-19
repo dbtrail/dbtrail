@@ -1914,6 +1914,7 @@ func applyFoldStatus(st *console.BaselineStatus, tables, refused int, reuse reus
 	st.Carried = reuse.reused
 	st.CarriedCopied = reuse.copied
 	st.ChainFaults = reuse.chainFaults
+	st.StagedRewrites = reuse.stagedAdopted
 	// Set on BOTH branches, never left from a previous run: this is what the
 	// scheduled watcher reads to decide whether a full backup is still owed,
 	// and a stale true there is a skipped backup.

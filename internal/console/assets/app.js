@@ -10378,6 +10378,14 @@ function s3CopiedNote(n) {
   return n ? ", " + n + " unchanged and copied inside S3 without being downloaded" : "";
 }
 
+// stagedRewritesNote qualifies the refreshed count with the tables the run
+// took from a rewrite prepared in the background (#3681): without it, a
+// refresh that skipped a long rewrite and one that did it inside the run read
+// the same.
+function stagedRewritesNote(n) {
+  return n > 0 ? " (" + n + " from a rewrite prepared in the background)" : "";
+}
+
 function reusedCopiedNote(copied) {
   if (!copied) return "";
   return " (" + copied + " of them written in full, which saved no disk; DBTrail's log says why)";
@@ -10727,7 +10735,7 @@ function baselineRefreshNote(rf) {
       const reused = rf.carried || 0;
       const rewritten = Math.max(0, (rf.tables || 0) - reused - (rf.s3_copied || 0));
       text = "Automatic refresh" + (when ? " at " + when : "") + ": " +
-        rewritten + " table(s) refreshed" +
+        rewritten + " table(s) refreshed" + stagedRewritesNote(rf.staged_rewrites || 0) +
         (reused ? ", " + reused + " unchanged and reused" + reusedCopiedNote(rf.carried_copied || 0) : "") +
         s3CopiedNote(rf.s3_copied || 0) + ".";
       break;
