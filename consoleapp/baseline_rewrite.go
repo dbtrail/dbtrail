@@ -40,9 +40,154 @@ import (
 // snapshot it reads. One run per folder, one table at a time.
 
 // rewriteRetryEvery is how long a table whose stage failed waits before it is
-// tried again: a stage reads and writes the whole table, and a cause such as
-// a full disk does not go away between two refreshes. A var for the tests.
-var rewriteRetryEvery = time.Hour
+// tried again the first time: a stage reads and writes the whole table, and a
+// cause such as a full disk does not go away between two refreshes. Each
+// failure in a row of the same chain doubles the wait, up to
+// rewriteRetryCap. Vars for the tests.
+var (
+	rewriteRetryEvery = time.Hour
+	rewriteRetryCap   = 24 * time.Hour
+)
+
+// rewriteBlockedWarnAfter is how many refresh cycles in a row a server's job
+// may be kept from running (the check lane busy, or a compaction or resolve
+// of the folder) before it says so once at Warn.
+const rewriteBlockedWarnAfter = 6
+
+// rewriteHold is what keeps the job from staging one table again for a while:
+// failures of its chain in a row and the instant it may try again, and, for
+// a stage that cannot be right at this pair (an integrity finding, or a
+// stage the refresh took and failed on), the pair it must not stage again.
+// A hold belongs to its chain: a new chain starts clean.
+type rewriteHold struct {
+	chainStart time.Time
+	failures   int
+	until      time.Time
+	blocked    bool
+	seq        int
+}
+
+// rewriteBackoff is the wait after the n-th failure in a row (n >= 1).
+func rewriteBackoff(n int) time.Duration {
+	d := rewriteRetryEvery
+	for i := 1; i < n && d < rewriteRetryCap; i++ {
+		d *= 2
+	}
+	return min(d, rewriteRetryCap)
+}
+
+// holdRewrite records one failure of key's chain: the next try waits
+// rewriteBackoff, and blocked also keeps the job off pair seq of that chain
+// for good. Returns the wait.
+func (s *baselineSupervisor) holdRewrite(key string, chainStart time.Time, seq int, blocked bool) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rewriteHolds == nil {
+		s.rewriteHolds = map[string]rewriteHold{}
+	}
+	h := s.rewriteHolds[key]
+	if !h.chainStart.Equal(chainStart) {
+		h = rewriteHold{chainStart: chainStart}
+	}
+	h.failures++
+	wait := rewriteBackoff(h.failures)
+	h.until = time.Now().Add(wait)
+	if blocked {
+		h.blocked, h.seq = true, seq
+	}
+	s.rewriteHolds[key] = h
+	return wait
+}
+
+// rewriteHeld says why key's chain at pair seq is not staged now, "" when it
+// may be. A hold of another chain is dropped.
+func (s *baselineSupervisor) rewriteHeld(key string, chainStart time.Time, seq int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h, ok := s.rewriteHolds[key]
+	if !ok {
+		return ""
+	}
+	if !h.chainStart.Equal(chainStart) {
+		delete(s.rewriteHolds, key)
+		return ""
+	}
+	if h.blocked && h.seq == seq {
+		return fmt.Sprintf("a stage of this chain at pair %d was found wrong or failed the refresh that took it; the job waits for a new pair", seq)
+	}
+	if wait := time.Until(h.until); wait > 0 {
+		return fmt.Sprintf("waiting %s after %d failure(s) in a row", wait.Round(time.Second), h.failures)
+	}
+	return ""
+}
+
+// noteFailedAdoptions reads a refresh's table failures for stages it took and
+// failed on (reconstruct.StagedAdoptionError): the job must not stage the same
+// chain at the same pair again, which the next refresh would take and fail on
+// the same way.
+func (s *baselineSupervisor) noteFailedAdoptions(req refreshRequest, failures []reconstruct.TableFailure) {
+	if stagedRootFor(req) == "" {
+		return
+	}
+	folder := resolveFolder(req.BaselineDir)
+	for _, f := range failures {
+		var ae *reconstruct.StagedAdoptionError
+		if !errors.As(f.Err, &ae) {
+			continue
+		}
+		wait := s.holdRewrite(rewriteTableKey(folder, ae.Schema, ae.Table), ae.ChainStart, ae.Seq, true)
+		slog.Warn("rewrite job: the refresh that took a staged rewrite failed; the job does not stage this chain at this pair again, and waits before the next pair",
+			"server", req.ServerName, "table", ae.Schema+"."+ae.Table, "seq", ae.Seq, "again_in", wait.String(), "error", f.Err)
+	}
+}
+
+// noteRewriteBlocked counts a cycle whose job could not run, and says so once
+// at Warn when it is the rewriteBlockedWarnAfter-th in a row.
+func (s *baselineSupervisor) noteRewriteBlocked(req refreshRequest, why string) {
+	s.mu.Lock()
+	if s.rewriteBlocked == nil {
+		s.rewriteBlocked = map[string]int{}
+	}
+	s.rewriteBlocked[req.ServerID]++
+	n := s.rewriteBlocked[req.ServerID]
+	s.mu.Unlock()
+	slog.Debug("rewrite job: not run this cycle", "server", req.ServerName, "id", req.ServerID, "why", why, "in_a_row", n)
+	if n == rewriteBlockedWarnAfter {
+		slog.Warn("rewrite job: could not run after several refreshes in a row; tables are rewritten in the refresh as before until it can",
+			"server", req.ServerName, "id", req.ServerID, "cycles_in_a_row", n, "why", why)
+	}
+}
+
+// noteRewriteRan ends a server's count of cycles in a row the job could not run.
+func (s *baselineSupervisor) noteRewriteRan(req refreshRequest) {
+	s.mu.Lock()
+	delete(s.rewriteBlocked, req.ServerID)
+	s.mu.Unlock()
+}
+
+// rewriteCycle is what one refresh cycle decided for the rewrite job that runs
+// right after it on the same goroutine (refreshRequest.rewriteOut): the lag
+// bound it handed its fold and its chain start line, so the job plans with
+// the values of the refresh that will take its stage's neighbor, not with
+// another cadence's.
+type rewriteCycle struct {
+	lag   time.Duration
+	floor time.Time
+}
+
+// rewriteRefused is the shared folder refusal (#1684) for req's server: the
+// stages are written into the folder, and a folder another server writes too
+// may hold its chains. Nil where no registry or entry is known.
+func (s *baselineSupervisor) rewriteRefused(req refreshRequest) error {
+	if s.reg == nil {
+		return nil
+	}
+	e, ok := s.reg.Get(req.ServerID)
+	if !ok {
+		return nil
+	}
+	return s.reg.WriteRefusal(e)
+}
 
 // rewriteJobAllowance is the time a stage of the largest table is expected
 // to take, added to the refresh interval to give rewriteMaxLagFor. The
@@ -96,32 +241,44 @@ func rewriteMaxLagFor(interval time.Duration) (time.Duration, bool) {
 
 // rewriteStaging is the StagedRoot and RewriteMaxLag of a refresh every
 // interval: set only with table deltas and the rewrite job on, over a local
-// folder, and when rewriteMaxLagFor has a bound.
+// folder no other server writes, for a periodic update (not a read of some
+// tables again), and when rewriteMaxLagFor has a bound. A bound is recorded
+// as the server's largest (rewriteLagSeen), which the sweep keeps stages by.
 func (s *baselineSupervisor) rewriteStaging(req refreshRequest, interval time.Duration) (string, time.Duration) {
-	if !s.tableDeltas || !s.rewriteJob {
+	if !s.tableDeltas || !s.rewriteJob || req.Reread != nil {
 		return "", 0
 	}
 	root := rewriteDirFor(req.BaselineDir)
-	if root == "" {
+	if root == "" || s.rewriteRefused(req) != nil {
 		return "", 0
 	}
 	lag, ok := rewriteMaxLagFor(interval)
+	key := req.ServerID + "\x00" + interval.String()
 	if !ok || lag <= 0 {
-		// Said once per server: every cycle at this interval is the same.
+		// Said once per server and interval: every cycle at this interval is
+		// the same, and a server refreshed at two cadences is told about the
+		// one with no bound only.
 		s.mu.Lock()
-		said := s.rewriteNoBound[req.ServerID]
+		said := s.rewriteNoBound[key]
 		if s.rewriteNoBound == nil {
 			s.rewriteNoBound = map[string]bool{}
 		}
-		s.rewriteNoBound[req.ServerID] = true
+		s.rewriteNoBound[key] = true
 		s.mu.Unlock()
 		if !said {
-			slog.Info("rewrite job: off for this server; at this refresh interval no rewrite staged outside the refresh could be taken in time, so tables are rewritten in the refresh as before",
+			slog.Warn("rewrite job: not run after refreshes at this interval: no rewrite staged outside the refresh could be taken in time, so these refreshes rewrite tables as before; refreshes of the server at a shorter interval are not affected",
 				"server", req.ServerName, "id", req.ServerID, "interval", interval.String(),
 				"bound", fmt.Sprintf("an interval plus %s must stay under %s", rewriteJobAllowance, reconstruct.TableDeltaMaxAge))
 		}
 		return "", 0
 	}
+	s.mu.Lock()
+	delete(s.rewriteNoBound, key)
+	if s.rewriteLagSeen == nil {
+		s.rewriteLagSeen = map[string]time.Duration{}
+	}
+	s.rewriteLagSeen[req.ServerID] = max(s.rewriteLagSeen[req.ServerID], lag)
+	s.mu.Unlock()
 	return root, lag
 }
 
@@ -171,7 +328,8 @@ func (s *baselineSupervisor) releaseRewriteTable(tableDir string) {
 	s.mu.Unlock()
 }
 
-// rewriteTableKey names one table of one folder in rewriteRetry.
+// rewriteTableKey names one table of one folder in rewriteHolds. A folder's
+// own key (the folder alone) holds its whole job after a panic.
 func rewriteTableKey(folder, schema, table string) string {
 	return folder + "\x00" + schema + "\x00" + table
 }
@@ -181,82 +339,154 @@ func rewriteTableKey(folder, schema, table string) string {
 // its own goroutine: it can take minutes, and the refresh's own goroutine
 // still has the cleanup after the publish to run.
 func (s *baselineSupervisor) maybeRewrite(req refreshRequest) {
+	folder := ""
 	// On the refresh's goroutine: a panic here would end the process, which
 	// is also the capture.
-	defer s.recoverRewrite(req)
-	if !s.rewriteJob || !req.TableDeltas || rewriteDirFor(req.BaselineDir) == "" || s.ctx.Err() != nil {
+	defer func() { s.recoverRewrite(req, folder) }()
+	if !s.rewriteJob || !req.TableDeltas || s.ctx.Err() != nil {
 		return
 	}
-	// The bound the cycle handed its fold (rewriteStaging), so the plan and
-	// the adoption judge a stage by one value. None recorded, or none at this
-	// interval: no stage could be taken, so none is made.
-	s.mu.Lock()
-	lag := s.rewriteLag[req.ServerID]
-	s.mu.Unlock()
-	if lag <= 0 {
+	if rewriteDirFor(req.BaselineDir) == "" {
+		s.rewriteNoFolderOnce(req)
 		return
 	}
-	// The stages are written into the folder, and a folder another server
-	// writes too may hold its chains (#1684): the compaction's refusal.
-	if s.reg != nil {
-		if e, ok := s.reg.Get(req.ServerID); ok {
-			if err := s.reg.WriteRefusal(e); err != nil {
-				slog.Debug("rewrite job: not started", "server", req.ServerName, "id", req.ServerID, "error", err)
-				return
-			}
-		}
+	// The bound and the line of the cycle that just ran (rewriteStaging), so
+	// the plan and the adoption judge a stage by one value. None: no stage
+	// could be taken after this cycle, so none is made.
+	var cyc rewriteCycle
+	if req.rewriteOut != nil {
+		cyc = *req.rewriteOut
 	}
-	folder := resolveFolder(req.BaselineDir)
+	if cyc.lag <= 0 {
+		slog.Debug("rewrite job: not run, this refresh had no lag bound for a staged rewrite", "server", req.ServerName, "id", req.ServerID)
+		return
+	}
+	if err := s.rewriteRefused(req); err != nil {
+		slog.Debug("rewrite job: not started", "server", req.ServerName, "id", req.ServerID, "error", err)
+		return
+	}
+	f := resolveFolder(req.BaselineDir)
 	s.mu.Lock()
 	// A compaction or a resolve pass of this folder merges nearly the same
 	// files: the run stands aside, and the refresh after looks again.
 	compacting := s.compacts[req.ServerID] != nil && s.compacts[req.ServerID].State == "running"
-	if compacting || s.resolving[folder] || s.rewriteRuns[folder] {
+	why := ""
+	switch {
+	case compacting:
+		why = "a compaction of the server is running"
+	case s.resolving[f]:
+		why = "a resolve pass of the folder is running"
+	case s.rewriteRuns[f]:
+		why = "the previous rewrite run of the folder is still running"
+	}
+	held := time.Until(s.rewriteHolds[f].until)
+	if why != "" || held > 0 {
 		s.mu.Unlock()
+		if why != "" {
+			s.noteRewriteBlocked(req, why)
+		} else {
+			slog.Debug("rewrite job: not run, waiting after an internal error", "server", req.ServerName, "again_in", held.Round(time.Second).String())
+		}
 		return
 	}
 	if s.rewriteRuns == nil {
 		s.rewriteRuns = map[string]bool{}
 	}
-	s.rewriteRuns[folder] = true
+	s.rewriteRuns[f] = true
 	s.mu.Unlock()
+	folder = f
+	// Until the goroutine owns them, the claim and the read are this
+	// frame's: a panic before the launch must not leave the folder claimed
+	// and its cleanup held for good.
+	launched := false
+	var endRead func()
+	defer func() {
+		if launched {
+			return
+		}
+		if endRead != nil {
+			endRead()
+		}
+		s.mu.Lock()
+		delete(s.rewriteRuns, f)
+		s.mu.Unlock()
+	}()
 	// Before the goroutine, so no cleanup lands between this refresh's own
 	// read ending and the run's beginning.
-	endRead := baseline.BeginRead(req.BaselineDir, "a table's rewrite outside the refresh")
+	endRead = baseline.BeginRead(req.BaselineDir, "a table's rewrite outside the refresh")
+	rewriteBeforeLaunch()
 	s.postRefresh.Add(1)
+	launched = true
 	go func() {
 		defer s.postRefresh.Done()
 		defer endRead()
 		defer func() {
 			s.mu.Lock()
-			delete(s.rewriteRuns, folder)
+			delete(s.rewriteRuns, f)
 			s.mu.Unlock()
 		}()
-		defer s.recoverRewrite(req)
-		s.runRewrite(req, folder, lag)
+		defer func() { s.recoverRewrite(req, f) }()
+		s.runRewrite(req, f, cyc)
 	}()
 }
 
-// recoverRewrite is the job's guard: a panic is logged with its stack and
-// ends the run. The job holds no slot to free; its claims are released by
-// their own defers, which run after this one.
-func (s *baselineSupervisor) recoverRewrite(req refreshRequest) {
-	if r := recover(); r != nil {
-		slog.Error("rewrite job: the job hit an internal error and stopped. Capture and the web interface keep running, and "+
-			"tables are rewritten in the refresh as before. Please report this with the stack recorded here.",
-			"server", req.ServerName, "id", req.ServerID, "panic", r, "stack", string(debug.Stack()))
+// rewriteBeforeLaunch runs between the read taken for a run and the run's
+// goroutine. A seam for the tests.
+var rewriteBeforeLaunch = func() {}
+
+// rewriteNoFolderOnce says once per server that the job, asked for, does not
+// run for it: its snapshots are not in a local folder.
+func (s *baselineSupervisor) rewriteNoFolderOnce(req refreshRequest) {
+	s.mu.Lock()
+	said := s.rewriteNoFolder[req.ServerID]
+	if s.rewriteNoFolder == nil {
+		s.rewriteNoFolder = map[string]bool{}
 	}
+	s.rewriteNoFolder[req.ServerID] = true
+	s.mu.Unlock()
+	if !said {
+		slog.Info("rewrite job: not run for this server: its snapshots are not in a local folder, and stages are written beside them",
+			"server", req.ServerName, "id", req.ServerID, "dir", req.BaselineDir)
+	}
+}
+
+// rewriteJobBootLine is the line watch prints at startup when the job is
+// asked for and cannot run on any server, "" otherwise.
+func rewriteJobBootLine(rewriteJob, tableDeltas bool) string {
+	if rewriteJob && !tableDeltas {
+		return "--baseline-rewrite-job is on but table deltas are off, so no table is rewritten outside the refresh; it needs --baseline-table-deltas"
+	}
+	return ""
+}
+
+// recoverRewrite is the job's guard: a panic is logged with its stack and
+// ends the run. Like a failure, it holds the folder's job back
+// (rewriteBackoff), so a panic that repeats is not a stack every cycle. The
+// claims are released by their own defers.
+func (s *baselineSupervisor) recoverRewrite(req refreshRequest, folder string) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	wait := time.Duration(0)
+	if folder != "" {
+		wait = s.holdRewrite(folder, time.Time{}, 0, false)
+	}
+	slog.Error("rewrite job: the job hit an internal error and stopped. Capture and the web interface keep running, and "+
+		"tables are rewritten in the refresh as before. Please report this with the stack recorded here.",
+		"server", req.ServerName, "id", req.ServerID, "again_in", wait.String(), "panic", r, "stack", string(debug.Stack()))
 }
 
 // rewriteCandidate is one chain of the newest snapshot the run looks at.
 type rewriteCandidate struct {
 	base, schema, table string
 	chainStart          time.Time
+	seq                 int
 }
 
 // runRewrite is one run: every table of the newest local snapshot with a
 // chain of its own, one at a time.
-func (s *baselineSupervisor) runRewrite(req refreshRequest, folder string, lag time.Duration) {
+func (s *baselineSupervisor) runRewrite(req refreshRequest, folder string, cyc rewriteCycle) {
 	root := filepath.Join(folder, baseline.RewriteDirName)
 	at, _, err := reconstruct.NewestSnapshot(s.ctx, req.BaselineDir)
 	if err != nil {
@@ -290,18 +520,19 @@ func (s *baselineSupervisor) runRewrite(req refreshRequest, folder string, lag t
 		if err != nil || um.DeltaChainStart.IsZero() {
 			continue // the refresh sets such a chain aside
 		}
-		due = append(due, rewriteCandidate{base: base, schema: schema, table: table, chainStart: um.DeltaChainStart})
+		due = append(due, rewriteCandidate{base: base, schema: schema, table: table, chainStart: um.DeltaChainStart, seq: um.DeltaSeq})
 	}
 	// A wait belongs to the chain that earned it: a table with no chain any
 	// more loses its entry.
 	s.mu.Lock()
-	for key := range s.rewriteRetry {
+	for key := range s.rewriteHolds {
 		if strings.HasPrefix(key, folder+"\x00") && !keep[key] {
-			delete(s.rewriteRetry, key)
+			delete(s.rewriteHolds, key)
 		}
 	}
 	s.mu.Unlock()
 	if len(due) == 0 {
+		s.noteRewriteRan(req)
 		return
 	}
 	sort.Slice(due, func(i, j int) bool { return due[i].base < due[j].base })
@@ -311,10 +542,8 @@ func (s *baselineSupervisor) runRewrite(req refreshRequest, folder string, lag t
 			return
 		}
 		key := rewriteTableKey(folder, c.schema, c.table)
-		s.mu.Lock()
-		wait := time.Until(s.rewriteRetry[key])
-		s.mu.Unlock()
-		if wait > 0 {
+		if why := s.rewriteHeld(key, c.chainStart, c.seq); why != "" {
+			slog.Debug("rewrite job: table not staged", "server", req.ServerName, "table", c.schema+"."+c.table, "why", why)
 			continue
 		}
 		tableDir := filepath.Join(root, c.schema, c.table)
@@ -333,30 +562,38 @@ func (s *baselineSupervisor) runRewrite(req refreshRequest, folder string, lag t
 			defer closeIdx()
 			pk = lookup
 		}
-		if !s.rewriteTable(req, root, tableDir, key, c, lag, pk) {
+		if !s.rewriteTable(req, root, tableDir, key, c, cyc, pk) {
 			return
 		}
 	}
+	s.noteRewriteRan(req)
 }
 
 // rewriteTable plans and, when due, stages one table. False ends the run: the
-// check lane is busy, and the job gives way.
-func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, key string, c rewriteCandidate, lag time.Duration,
-	pk func(schema, table string) ([]metadata.ColumnMeta, error)) bool {
+// check lane is busy and the job gives way, the daemon is stopping, or the
+// table's stage panicked.
+func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, key string, c rewriteCandidate, cyc rewriteCycle,
+	pk func(schema, table string) ([]metadata.ColumnMeta, error)) (goOn bool) {
 	if !s.claimRewriteTable(tableDir) {
 		return true // the sweep is in it; the next run looks again
 	}
 	defer s.releaseRewriteTable(tableDir)
 	name := c.schema + "." + c.table
-	fail := func(what string, err error) bool {
-		s.mu.Lock()
-		if s.rewriteRetry == nil {
-			s.rewriteRetry = map[string]time.Time{}
+	// A panic in one table's stage is a failure of that table: held back like
+	// one, so it is not a stack every cycle, and the run ends.
+	defer func() {
+		if r := recover(); r != nil {
+			wait := s.holdRewrite(key, c.chainStart, c.seq, false)
+			slog.Error("rewrite job: the table's rewrite hit an internal error and stopped. Capture and the web interface keep running, and "+
+				"the refresh rewrites the table as before. Please report this with the stack recorded here.",
+				"server", req.ServerName, "table", name, "again_in", wait.String(), "panic", r, "stack", string(debug.Stack()))
+			goOn = false
 		}
-		s.rewriteRetry[key] = time.Now().Add(rewriteRetryEvery)
-		s.mu.Unlock()
+	}()
+	fail := func(what string, err error) bool {
+		wait := s.holdRewrite(key, c.chainStart, c.seq, false)
 		slog.Warn("rewrite job: "+what+"; the refresh rewrites the table as before, and the job tries again later",
-			"server", req.ServerName, "table", name, "again_in", rewriteRetryEvery.String(), "error", err)
+			"server", req.ServerName, "table", name, "again_in", wait.String(), "error", err)
 		return true
 	}
 	cols, err := pk(c.schema, c.table)
@@ -364,12 +601,9 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 		return fail("the table's key could not be read", err)
 	}
 	maxUp, maxRes, resolved := s.chainLines(req)
-	s.mu.Lock()
-	floor := s.rewriteFloor[req.ServerID]
-	s.mu.Unlock()
 	plan, err := planRewrite(s.ctx, reconstruct.RewritePlanInput{
-		Schema: c.schema, Table: c.table, BasePath: c.base, PKCols: cols, At: rewriteNow(), ChainStartFloor: floor,
-		MaxLag: lag, MaxChainUpserts: maxUp, MaxResolvedChainUpserts: maxRes, ChainResolved: resolved,
+		Schema: c.schema, Table: c.table, BasePath: c.base, PKCols: cols, At: rewriteNow(), ChainStartFloor: cyc.floor,
+		MaxLag: cyc.lag, MaxChainUpserts: maxUp, MaxResolvedChainUpserts: maxRes, ChainResolved: resolved,
 	})
 	switch {
 	case errors.Is(err, reconstruct.ErrRewriteRefused):
@@ -385,8 +619,7 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 	}
 	release, ok := s.heavy().tryAcquire(laneCheck)
 	if !ok {
-		slog.Info("rewrite job: not started, a snapshot update or a check is running; the refresh rewrites the table as before if it must",
-			"server", req.ServerName, "table", name)
+		s.noteRewriteBlocked(req, "a snapshot update or a check held the check lane")
 		return false
 	}
 	defer release()
@@ -400,13 +633,19 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 		return true
 	case err != nil && s.ctx.Err() != nil:
 		return false
+	case errors.Is(err, reconstruct.ErrRewriteMismatch):
+		wait := s.holdRewrite(key, c.chainStart, c.seq, true)
+		slog.Error("rewrite job: integrity finding: the table's rewrite does not match what its chain holds, so it was not staged. "+
+			"The refresh rewrites the table as before; the job does not stage this chain at this pair again. Please report this.",
+			"server", req.ServerName, "table", name, "seq", c.seq, "next_pair_not_before", wait.String(), "error", err)
+		return true
 	case err != nil && foldDiskRefused(err):
 		return fail("not enough disk for the table's rewrite", err)
 	case err != nil:
 		return fail("the table's rewrite failed", err)
 	}
 	s.mu.Lock()
-	delete(s.rewriteRetry, key)
+	delete(s.rewriteHolds, key)
 	s.mu.Unlock()
 	slog.Info("rewrite job: table rewritten outside the refresh; the next refresh takes it as the table's base",
 		"server", req.ServerName, "table", name, "stage", dir, "took_ms", time.Since(started).Milliseconds())
@@ -469,12 +708,13 @@ func loadRewritePKCols(ctx context.Context, dsn string) (func(schema, table stri
 // compaction's sweep, and also with the job off: a stage left by a daemon
 // that ran with it on would otherwise take disk for good.
 //
-//   - Table deltas off, the job off, or no lag bound at this interval: no
-//     refresh takes a stage, so everything goes.
+//   - Table deltas off or the job off: no refresh takes a stage, so
+//     everything goes.
 //   - Otherwise, a table not in the newest snapshot loses its directory; in
 //     the others, a working directory no process holds (a killed job's), a
 //     stage-named directory with no _SUCCESS, and a finished stage older than
-//     the lag bound (its pair is older still, so no refresh would take it).
+//     the largest lag bound of the server's cadences (its pair is older
+//     still, so no refresh would take it).
 //
 // A table directory the job is staging into is left alone (claimRewriteTable),
 // and so is a working directory a live process holds (its lock). Names that
@@ -485,10 +725,28 @@ func (s *baselineSupervisor) sweepRewriteStaging(req refreshRequest, interval ti
 		return
 	}
 	if _, err := os.Stat(root); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("rewrite job: could not read the staging directory; stages there are not swept", "dir", root, "error", err)
+		}
 		return
 	}
-	lag, lagOK := rewriteMaxLagFor(interval)
-	all := !req.TableDeltas || !s.rewriteJob || !lagOK
+	// A folder another server writes too is not this server's to sweep.
+	if err := s.rewriteRefused(req); err != nil {
+		slog.Debug("rewrite job: staging directory not swept", "server", req.ServerName, "dir", root, "error", err)
+		return
+	}
+	// A stage is kept while any cadence of the server could take it: by the
+	// largest bound one has handed its fold. A cycle at an interval with no
+	// bound of its own does not decide for the others; with no bound recorded
+	// at all (a daemon that has not refreshed at a short interval yet), a
+	// stage is kept until the chain age rule, past which no bound reaches.
+	s.mu.Lock()
+	lag := s.rewriteLagSeen[req.ServerID]
+	s.mu.Unlock()
+	if lag <= 0 {
+		lag = reconstruct.TableDeltaMaxAge
+	}
+	all := !req.TableDeltas || !s.rewriteJob
 	var keep map[string]bool
 	if !all {
 		_, tables, err := reconstruct.NewestSnapshot(s.ctx, req.BaselineDir)

@@ -189,22 +189,24 @@ type baselineSupervisor struct {
 	// absolute path: one run per folder, which rewrites one table at a time.
 	// rewriteLive is the table staging directories (<root>/<schema>/<table>)
 	// that run is staging into right now, which the sweep leaves alone.
-	// rewriteRetry is when a table whose stage failed may be tried again,
-	// keyed by rewriteTableKey. All guarded by mu; nil until first used.
+	// These and the rewrite maps below are guarded by mu; nil until first
+	// used.
 	rewriteRuns  map[string]bool
 	rewriteLive  map[string]bool
-	rewriteRetry map[string]time.Time
-	// rewriteFloor is, per server id, the ChainStartFloor the last refresh
-	// cycle folded with: the job plans with it, so a chain the refresh is
-	// about to end for its start is not staged. Guarded by mu.
-	rewriteFloor map[string]time.Time
-	// rewriteLag is, per server id, the RewriteMaxLag the last refresh cycle
-	// handed its fold, computed once from its interval (rewriteStaging): the
-	// job plans with this same value, so a stage it makes is judged by the
-	// bound the adoption uses. rewriteNoBound names the servers already told
-	// their interval leaves no bound. Both guarded by mu.
-	rewriteLag     map[string]time.Duration
-	rewriteNoBound map[string]bool
+	// rewriteHolds keeps the job off a table (folder+schema+table key) or a
+	// whole folder (folder key) for a while after failures (rewriteHold).
+	rewriteHolds map[string]rewriteHold
+	// rewriteLagSeen is, per server id, the largest lag bound any of its
+	// refresh cadences handed its fold: the sweep keeps stages by it.
+	rewriteLagSeen map[string]time.Duration
+	// rewriteNoBound names the server+interval pairs already told the
+	// interval leaves no bound; rewriteNoFolder the servers told their
+	// snapshots are not in a local folder.
+	rewriteNoBound  map[string]bool
+	rewriteNoFolder map[string]bool
+	// rewriteBlocked counts, per server id, the cycles in a row its job could
+	// not run (noteRewriteBlocked).
+	rewriteBlocked map[string]int
 	// postRefresh counts the goroutines that run what follows a refresh
 	// (the compaction's scan, the resolved pairs), which outlive the
 	// refresh's own status: a test waits on it before it restores a seam

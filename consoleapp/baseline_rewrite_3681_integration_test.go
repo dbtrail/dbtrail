@@ -193,8 +193,9 @@ func TestIntegrationRewriteJob_stagesAndTheNextRefreshAdopts_3681(t *testing.T) 
 	// The bound a cycle at this interval records for the job (the folds
 	// above are driven without runRefresh, which records it).
 	lag, _ := rewriteMaxLagFor(interval)
-	sup.rewriteLag = map[string]time.Duration{"s": lag}
-	sup.maybeRewrite(req)
+	jobReq := req
+	jobReq.rewriteOut = &rewriteCycle{lag: lag}
+	sup.maybeRewrite(jobReq)
 	select {
 	case <-entered:
 	case <-time.After(30 * time.Second):

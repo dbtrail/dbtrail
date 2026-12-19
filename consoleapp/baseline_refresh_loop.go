@@ -98,8 +98,9 @@ type refreshRequest struct {
 	// StagedRoot and RewriteMaxLag are FullTableConfig's for this cycle
 	// (#3681): where a table rewritten outside the refresh waits to be taken,
 	// and how old its pair may be. Set by runRefresh only, with table deltas
-	// and --baseline-rewrite-job on (rewriteStaging): a restore, an SQL
-	// export and a read of some tables build no such request.
+	// and --baseline-rewrite-job on (rewriteStaging): a restore and an SQL
+	// export build no such request, and rewriteStaging sets none for a read
+	// of some tables again (Reread).
 	StagedRoot    string
 	RewriteMaxLag time.Duration
 	// SourceDSN, Schemas and SourcePostgres are the server's source and its
@@ -122,6 +123,9 @@ type refreshRequest struct {
 	// behind another server is not what an update costs, and UpdateSeconds
 	// feeds the #1721 model that picks between an update and a full read.
 	laneWait *time.Duration
+	// rewriteOut, when set, receives what runRefresh decided for the
+	// rewrite job that runs after it (rewriteCycle); TriggerRefresh sets it.
+	rewriteOut *rewriteCycle
 	// PlanNewTables, set by the backup schedule, decides what happens to the
 	// tables a published update left out (#1993): it is handed every one of
 	// them and returns a console.NewTablesAction* value and, for a refusal,
@@ -215,6 +219,8 @@ func (s *baselineSupervisor) TriggerRefresh(req refreshRequest, interval time.Du
 		if first {
 			s.maybeResolve(req)
 		}
+		// What the cycle decides for the rewrite job that runs after it.
+		req.rewriteOut = &rewriteCycle{}
 		// The zero instant: the cycle stamps its own, after the mark read.
 		s.runRefresh(req, time.Time{}, interval)
 		// After the refresh has released its slot: a chain that grew long
@@ -375,20 +381,11 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 		req.MaxChainUpserts, req.MaxResolvedChainUpserts, req.ChainResolved = s.chainLines(req)
 		req.StagedRoot, req.RewriteMaxLag = s.rewriteStaging(req, interval)
 	}
-	if s.tableDeltas {
-		// For the rewrite job that runs after this cycle (#3681): the same
-		// chain start line, so it does not stage a chain this rule ends, and
-		// the same lag bound the fold adopts by.
-		s.mu.Lock()
-		if s.rewriteFloor == nil {
-			s.rewriteFloor = map[string]time.Time{}
-		}
-		s.rewriteFloor[req.ServerID] = req.ChainStartFloor
-		if s.rewriteLag == nil {
-			s.rewriteLag = map[string]time.Duration{}
-		}
-		s.rewriteLag[req.ServerID] = req.RewriteMaxLag
-		s.mu.Unlock()
+	if req.rewriteOut != nil {
+		// For the rewrite job that runs right after this cycle (#3681): the
+		// same chain start line, so it does not stage a chain this rule
+		// ends, and the same lag bound the fold adopts by.
+		*req.rewriteOut = rewriteCycle{lag: req.RewriteMaxLag, floor: req.ChainStartFloor}
 	}
 
 	// Read and REMOVED in one step, before anything below can fail. Every exit
@@ -2228,6 +2225,8 @@ func (s *baselineSupervisor) foldSnapshot(req refreshRequest, at time.Time, tabl
 		return foldTables(reconstruct.WithPGSourceShapes(laneCtx(s.ctx, laneSnapshot), req.pgSourceShapes), refreshFoldConfig(req, at, tableList))
 	}()
 	tables, refused, reuse, err = foldOutcome(tableList, reports, failures, runErr)
+	// A stage this fold took and failed on is not staged again (#3681).
+	s.noteFailedAdoptions(req, failures)
 	// Which tables refused, and why, from the rule the command line prints
 	// (#1653). Attached to the error, which is what reaches the status and
 	// the run history.

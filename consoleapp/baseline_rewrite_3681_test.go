@@ -42,6 +42,8 @@ type rewriteStub struct {
 	notDue, refused map[string]bool
 	err             error // what StageRewrite returns
 	panic           bool
+	// seq is the newest pair the chains' footer records.
+	seq int
 	// entered, when set, receives each stage as it starts, which then waits
 	// for release.
 	entered, release chan struct{}
@@ -90,12 +92,12 @@ func rewriteRig(t *testing.T, tables ...string) (*baselineSupervisor, refreshReq
 	if err := os.WriteFile(filepath.Join(newest, baseline.SuccessMarker), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rs := &rewriteStub{notDue: map[string]bool{}, refused: map[string]bool{}}
-	prevList, prevFooter, prevPK, prevPlan, prevStage, prevMin, prevBudget, prevRetry :=
-		listSnapshotChains, readChainFooter, rewritePKCols, planRewrite, stageRewrite, reconstruct.RewriteMinBase, processBudget, rewriteRetryEvery
+	rs := &rewriteStub{notDue: map[string]bool{}, refused: map[string]bool{}, seq: 1}
+	prevList, prevFooter, prevPK, prevPlan, prevStage, prevMin, prevBudget, prevRetry, prevCap :=
+		listSnapshotChains, readChainFooter, rewritePKCols, planRewrite, stageRewrite, reconstruct.RewriteMinBase, processBudget, rewriteRetryEvery, rewriteRetryCap
 	t.Cleanup(func() {
 		listSnapshotChains, readChainFooter, rewritePKCols, planRewrite, stageRewrite = prevList, prevFooter, prevPK, prevPlan, prevStage
-		reconstruct.RewriteMinBase, processBudget, rewriteRetryEvery = prevMin, prevBudget, prevRetry
+		reconstruct.RewriteMinBase, processBudget, rewriteRetryEvery, rewriteRetryCap = prevMin, prevBudget, prevRetry, prevCap
 	})
 	reconstruct.RewriteMinBase = 1
 	b, _ := budgetFor(8<<30, 4)
@@ -107,7 +109,9 @@ func rewriteRig(t *testing.T, tables ...string) (*baselineSupervisor, refreshReq
 		return listed, nil
 	}
 	readChainFooter = func(string) (baseline.DumpMetadata, error) {
-		return baseline.DumpMetadata{DeltaChainStart: chainStart}, nil
+		rs.mu.Lock()
+		defer rs.mu.Unlock()
+		return baseline.DumpMetadata{DeltaChainStart: chainStart, DeltaSeq: rs.seq}, nil
 	}
 	rewritePKCols = func(context.Context, string) (func(string, string) ([]metadata.ColumnMeta, error), func(), error) {
 		return func(string, string) ([]metadata.ColumnMeta, error) {
@@ -155,10 +159,11 @@ func rewriteRig(t *testing.T, tables ...string) (*baselineSupervisor, refreshReq
 	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
 	sup.gate = newHeavyGate()
 	sup.tableDeltas, sup.rewriteJob = true, true
-	// What the cycle before the job records (rewriteStaging).
+	// What the cycle before the job decided (rewriteStaging).
 	lag, _ := rewriteMaxLagFor(rewriteTestInterval)
-	sup.rewriteLag = map[string]time.Duration{"s": lag}
-	return sup, refreshRequest{ServerID: "s", ServerName: "s", BaselineDir: local, TableDeltas: true}, rs
+	req := refreshRequest{ServerID: "s", ServerName: "s", BaselineDir: local, TableDeltas: true,
+		rewriteOut: &rewriteCycle{lag: lag}}
+	return sup, req, rs
 }
 
 func stagedTables(calls []rewriteStageCall) []string {
@@ -229,10 +234,12 @@ func TestRewriteJob_diskCheckRefusesAndWaitsAnHour(t *testing.T) {
 		t.Fatal("staged with no room on the disk")
 	}
 	key := rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")
-	sup.mu.Lock()
-	until := sup.rewriteRetry[key]
-	sup.mu.Unlock()
-	if d := time.Until(until); d < 50*time.Minute {
+	until := func() time.Duration {
+		sup.mu.Lock()
+		defer sup.mu.Unlock()
+		return time.Until(sup.rewriteHolds[key].until)
+	}
+	if d := until(); d < 50*time.Minute || d > time.Hour {
 		t.Fatalf("a disk refusal is tried again in %s, want about an hour", d)
 	}
 	n := len(rs.Calls())
@@ -241,6 +248,29 @@ func TestRewriteJob_diskCheckRefusesAndWaitsAnHour(t *testing.T) {
 	if len(rs.Calls()) != n {
 		t.Error("the table was tried again before its wait ended")
 	}
+	// Once the wait is over, the same refusal again waits twice as long, at
+	// the next pair too: the wait belongs to the chain.
+	expireHold(sup, key)
+	rs.mu.Lock()
+	rs.seq = 2
+	rs.mu.Unlock()
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if len(rs.Calls()) != n+1 {
+		t.Fatal("the table was not tried again after its wait")
+	}
+	if d := until(); d < 110*time.Minute || d > 2*time.Hour {
+		t.Fatalf("a second refusal in a row is tried again in %s, want about two hours", d)
+	}
+}
+
+// expireHold ends the wait of key's hold, as the passing of time would.
+func expireHold(sup *baselineSupervisor, key string) {
+	sup.mu.Lock()
+	defer sup.mu.Unlock()
+	h := sup.rewriteHolds[key]
+	h.until = time.Now().Add(-time.Second)
+	sup.rewriteHolds[key] = h
 }
 
 func TestRewriteJob_offWithoutTheFlagDeltasOrABound(t *testing.T) {
@@ -252,9 +282,9 @@ func TestRewriteJob_offWithoutTheFlagDeltasOrABound(t *testing.T) {
 		{"flag off", func(s *baselineSupervisor, _ *refreshRequest) { s.rewriteJob = false }, rewriteTestInterval},
 		{"deltas off", func(_ *baselineSupervisor, r *refreshRequest) { r.TableDeltas = false }, rewriteTestInterval},
 		{"a bucket", func(_ *baselineSupervisor, r *refreshRequest) { r.BaselineDir = "s3://b/p" }, rewriteTestInterval},
-		{"no bound recorded by a cycle", func(s *baselineSupervisor, _ *refreshRequest) { delete(s.rewriteLag, "s") }, 0},
-		{"a zero bound", func(s *baselineSupervisor, _ *refreshRequest) { s.rewriteLag["s"] = 0 }, 0},
-		{"a negative bound", func(s *baselineSupervisor, _ *refreshRequest) { s.rewriteLag["s"] = -time.Minute }, 0},
+		{"no cycle before it", func(_ *baselineSupervisor, r *refreshRequest) { r.rewriteOut = nil }, 0},
+		{"a zero bound", func(_ *baselineSupervisor, r *refreshRequest) { r.rewriteOut = &rewriteCycle{} }, 0},
+		{"a negative bound", func(_ *baselineSupervisor, r *refreshRequest) { r.rewriteOut = &rewriteCycle{lag: -time.Minute} }, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sup, req, rs := rewriteRig(t, "orders")
@@ -394,10 +424,25 @@ func TestRewriteJob_panicLeavesNothingStuck(t *testing.T) {
 	rs.mu.Lock()
 	rs.panic = false
 	rs.mu.Unlock()
+	// Held back like a failure: a panic that repeats is not a stack every
+	// cycle.
+	sup.maybeRewrite(req)
+	sup.postRefresh.Wait()
+	if n := len(rs.Calls()); n != 1 {
+		t.Fatalf("%d stages, want 1: the table was tried again right after a panic", n)
+	}
+	key := rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")
+	sup.mu.Lock()
+	wait := time.Until(sup.rewriteHolds[key].until)
+	sup.mu.Unlock()
+	if wait < 50*time.Minute {
+		t.Fatalf("after a panic the table waits %s, want about an hour", wait)
+	}
+	expireHold(sup, key)
 	sup.maybeRewrite(req)
 	sup.postRefresh.Wait()
 	if n := len(rs.Calls()); n != 2 {
-		t.Errorf("%d stages, want 2: the run after a panic did not stage", n)
+		t.Errorf("%d stages, want 2: the run after the wait did not stage", n)
 	}
 }
 
@@ -413,7 +458,7 @@ func TestRewriteJob_stagedAlreadyAndRefusedAreNoFailure(t *testing.T) {
 		t.Fatalf("staged %v, want orders only (items is refused)", got)
 	}
 	sup.mu.Lock()
-	n := len(sup.rewriteRetry)
+	n := len(sup.rewriteHolds)
 	sup.mu.Unlock()
 	if n != 0 {
 		t.Errorf("%d tables wait to be tried again", n)
@@ -728,29 +773,40 @@ func TestTriggerRefresh_wiresTheRewriteJob(t *testing.T) {
 }
 
 // An interval that leaves no bound (a day apart or more) turns the job off for
-// the server and says so once, not at every cycle.
-func TestRewriteStaging_noBoundIsSaidOnce(t *testing.T) {
+// An interval that leaves no bound (a day apart or more) keeps the job off
+// after those refreshes and says so once per server and interval, at Warn:
+// the operator asked for the job. Another interval of the same server with a
+// bound is not affected, and is not told the job is off.
+func TestRewriteStaging_noBoundIsSaidOncePerInterval(t *testing.T) {
 	logs := captureSlogFor(t)
 	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
 	sup.tableDeltas, sup.rewriteJob = true, true
 	req := refreshRequest{ServerID: "s", ServerName: "shop", BaselineDir: t.TempDir()}
+	const said = "rewrite job: not run after refreshes at this interval"
 	for range 3 {
 		if root, lag := sup.rewriteStaging(req, 24*time.Hour); root != "" || lag != 0 {
 			t.Fatalf("rewriteStaging = %q %s at a day apart", root, lag)
 		}
+		if root, lag := sup.rewriteStaging(req, rewriteTestInterval); root == "" || lag <= 0 {
+			t.Fatalf("rewriteStaging = %q %s at %s", root, lag, rewriteTestInterval)
+		}
 	}
 	out := logs.String()
 	t.Logf("%s", out)
-	if n := strings.Count(out, "rewrite job: off for this server"); n != 1 {
+	if n := strings.Count(out, said); n != 1 {
 		t.Errorf("said %d times, want once", n)
 	}
-	if !strings.Contains(out, "interval=24h0m0s") {
-		t.Errorf("the line does not name the interval: %s", out)
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "interval=24h0m0s") {
+		t.Errorf("the line is not a Warn naming the interval: %s", out)
 	}
-	// Another server is told too.
+	if strings.Contains(out, "interval=15m0s") {
+		t.Errorf("the interval with a bound was told the job is off: %s", out)
+	}
+	// Another long interval of the same server, and another server, are told.
+	sup.rewriteStaging(req, 48*time.Hour)
 	req.ServerID = "t"
 	sup.rewriteStaging(req, 24*time.Hour)
-	if n := strings.Count(logs.String(), "rewrite job: off for this server"); n != 2 {
-		t.Errorf("a second server was not told: %d lines", n)
+	if n := strings.Count(logs.String(), said); n != 3 {
+		t.Errorf("%d lines, want one per server and interval (3)", n)
 	}
 }

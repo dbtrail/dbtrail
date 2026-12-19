@@ -1,6 +1,9 @@
 package reconstruct
 
-import "time"
+import (
+	"log/slog"
+	"time"
+)
 
 // What the rewrite job (#3681, step 4) needs to sweep its staging root
 // without reading the stage builder's internals.
@@ -11,7 +14,7 @@ import "time"
 // does anything that is not a working directory. Never an error: what it
 // cannot list or remove is logged and left.
 func SweepStageWorkDirs(dir string) {
-	sweepWorkDirs(dir, workDirHost(), time.Now().Add(-workDirLegacyIdle))
+	sweepWorkDirsIn(dir, "the rewrite staging directory "+dir, slog.LevelDebug, workDirHost(), time.Now().Add(-workDirLegacyIdle))
 }
 
 // ParseStageDirName reads the name of a finished stage's directory

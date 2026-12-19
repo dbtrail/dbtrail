@@ -627,6 +627,13 @@ func TestAdoptStagedBase_failedAdoptionRemovesTheStage_3681(t *testing.T) {
 			t.Errorf("the error does not say %q: %v", want, err)
 		}
 	}
+	// Typed, so a job that stages rewrites knows not to stage this chain at
+	// this pair again.
+	var ae *StagedAdoptionError
+	wantStart, wantSeq, _ := parseStageDirName(filepath.Base(stage))
+	if !errors.As(err, &ae) || ae.Schema != "mydb" || ae.Table != "orders" || !ae.ChainStart.Equal(wantStart) || ae.Seq != wantSeq || wantStart.IsZero() {
+		t.Errorf("the failure is %#v, want a StagedAdoptionError of mydb.orders at %s pair %d", ae, wantStart, wantSeq)
+	}
 	mustExist(t, stage, false)
 	if !logHas(buf, "WARN", "the refresh that adopted it failed", stage) {
 		t.Fatalf("no Warn naming the failure:\n%s", buf)

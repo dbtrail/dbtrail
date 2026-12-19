@@ -1286,6 +1286,9 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 	sup.reg = reg
 	sup.tableDeltas = upBaselineTableDeltas
 	sup.rewriteJob = upBaselineRewriteJob
+	if line := rewriteJobBootLine(upBaselineRewriteJob, upBaselineTableDeltas); line != "" {
+		slog.Warn(line)
+	}
 	sup.rereadRefused = upBaselineRereadRefused
 	// The key index switch (BINTRAIL_KEY_INDEX, #2496) says its state once
 	// per process, the first time it is read. Read here, because every

@@ -52,6 +52,13 @@ var ErrRewriteRefused = errors.New("the table's rewrite cannot be staged")
 // left behind by this call.
 var ErrRewriteStaged = errors.New("a stage of this chain at this pair is already there")
 
+// ErrRewriteMismatch is wrapped by StageRewrite's integrity findings: the
+// rewritten file does not hold what its chain holds, or its row count is not
+// the one the chain's newest pair or the writer records. Not a passing
+// failure: staging the same chain at the same pair again reads the same files
+// and finds the same thing, so a job does not retry it.
+var ErrRewriteMismatch = errors.New("integrity finding")
+
 // StagedMarkerFile is the sidecar a finished stage carries beside B'.
 const StagedMarkerFile = "_STAGED.json"
 
@@ -441,9 +448,9 @@ func ReadStagedRewrite(dir string) (StagedRewrite, error) {
 //     work); removed when clean is set, and false.
 //   - Finished, of this chain and pair: true.
 //   - Finished, of another lineage under the same name: an error naming
-//     both, and the stage is left in place. The plan may be the stale one;
-//     the job that calls this (step 4) knows the table's current chain and
-//     removes stages of other chains.
+//     both, and the stage is left in place. The plan may be the stale one.
+//     No refresh adopts a stage whose lineage is not its chain's, and the
+//     job's sweep removes the stage once it is older than the lag bound.
 //   - Any stat or read that fails for another reason: an error, never "already
 //     staged".
 func existingStage(dir string, plan *RewritePlan, clean bool) (bool, error) {
@@ -554,18 +561,18 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 		return nil, fmt.Errorf("compare the rewritten file with its chain: %w", err)
 	}
 	if !verdict.Match {
-		return nil, fmt.Errorf("the rewritten file does not hold what its chain holds: %s", verdict.Reason)
+		return nil, fmt.Errorf("%w: the rewritten file does not hold what its chain holds: %s", ErrRewriteMismatch, verdict.Reason)
 	}
 	rowCountChecked := d.Meta.DeltaRows >= 0
 	if rowCountChecked && verdict.Right.Rows != d.Meta.DeltaRows {
-		return nil, fmt.Errorf("the rewritten file holds %d rows, and pair %d records %d", verdict.Right.Rows, d.Meta.DeltaSeq, d.Meta.DeltaRows)
+		return nil, fmt.Errorf("%w: the rewritten file holds %d rows, and pair %d records %d", ErrRewriteMismatch, verdict.Right.Rows, d.Meta.DeltaSeq, d.Meta.DeltaRows)
 	}
 	if !rowCountChecked {
 		slog.Info("rewrite stage: the chain's newest pair records no row count, so the rewritten file's rows were checked against the chain only",
 			"schema", plan.Schema, "table", plan.Table, "seq", d.Meta.DeltaSeq)
 	}
 	if rep.RowsWritten != verdict.Right.Rows {
-		return nil, fmt.Errorf("the writer reports %d rows and the rewritten file holds %d", rep.RowsWritten, verdict.Right.Rows)
+		return nil, fmt.Errorf("%w: the writer reports %d rows and the rewritten file holds %d", ErrRewriteMismatch, rep.RowsWritten, verdict.Right.Rows)
 	}
 	// Durable before anything says the stage is finished: the file, and
 	// its key index when one was written.
