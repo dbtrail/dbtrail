@@ -179,6 +179,7 @@ jobs:
       data: ${{ steps.filter.outputs.data }}
       consoleit: ${{ steps.filter.outputs.consoleit }}
       consolego: ${{ steps.filter.outputs.consolego }}
+      spatial: ${{ steps.filter.outputs.spatial }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
@@ -211,6 +212,12 @@ jobs:
               - 'scripts/pull-test-images.sh'
               # Every Go job downloads its modules with it.
               - 'scripts/go-mod-download.sh'
+              # test/installer runs it in a stand-in machine: a change to it
+              # alone has to run those tests. The footers are what the
+              # spatial extension's network check compares DuckDB's files
+              # with, and that check runs in the unit job.
+              - 'install-server.sh'
+              - 'internal/duckdbext/testdata/**'
               # The MySQL regression gate's reviewed answers and its fixed
               # dump (#2814): a pull request that changes only those must run
               # the gate, or the answers could be rewritten with nothing
@@ -260,6 +267,14 @@ jobs:
             consolego:
               - 'internal/console/**/*.go'
               - '!internal/console/assets_*_test.go'
+            # What the spatial extension's SHA-256 lines are checked against
+            # DuckDB's own files for (the unit job, with the network).
+            spatial:
+              - 'install-server.sh'
+              - 'test/installer/spatial_fingerprints_3683_test.go'
+              - 'test/installer/server_spatial_3683_test.go'
+              - 'internal/duckdbext/testdata/**'
+              - '.github/workflows/ci.yml'
             data:
               - '**/*.go'
               - 'go.mod'
@@ -297,6 +312,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The checkout has no tags. test/installer reads the newest release's
+      # go.mod from its tag (users run install-server.sh from main against
+      # that release, so main must keep the spatial extension's SHA-256 lines
+      # for the DuckDB it links), so that one tag and its commit are fetched.
+      - name: Fetch the newest release tag
+        run: |
+          tag=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          [ -n "$tag" ] || { echo "no release tag on origin" >&2; exit 1; }
+          git fetch --depth=1 --no-tags origin "refs/tags/$tag:refs/tags/$tag"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -368,6 +393,18 @@ jobs:
         # these runners, so a slow runner fails it on time alone. 20 minutes
         # leaves room; a hung test is still stopped.
         run: go test ./... -race -count=1 -timeout 20m
+
+      # install-server.sh's SHA-256 lines against DuckDB's own files (about
+      # 56 MB from extensions.duckdb.org): nightly and on main, since DuckDB
+      # may publish a new build for a version it already has, and on a pull
+      # request that changes the lines or what they are checked with. The
+      # release workflow runs it again before anything is published.
+      - name: The spatial extension's SHA-256 lines match DuckDB's files
+        if: github.event_name != 'pull_request' || needs.changes.outputs.spatial == 'true'
+        run: |
+          set -o pipefail
+          go test -tags spatial_fingerprints ./test/installer/ -run '^TestSpatialFingerprintsMatchDuckDB$' -count=1 -v | tee /tmp/spatial-fingerprints.log
+          grep -q -- '--- PASS: TestSpatialFingerprintsMatchDuckDB ' /tmp/spatial-fingerprints.log || { echo "TestSpatialFingerprintsMatchDuckDB did not run and pass" >&2; exit 1; }
 
   # The MySQL integration suite, split in shards that run side by side.
   # It used to be ONE job per MySQL version running every package one at a

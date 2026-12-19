@@ -515,9 +515,11 @@
 # only `bintrail doctor` and `bintrail status` read it, to say whether the
 # spatial extension file is there; nothing loads an extension from this folder
 # yet.
-# Default: ~/.duckdb/extensions of the user running the program.
+# Default: /var/lib/dbtrail-duckdb on Linux when that folder exists (DBTrail's
+# installer makes it and puts the spatial extension there), else
+# ~/.duckdb/extensions of the user running the program.
 # Read by: bintrail (doctor, status).
-#duckdb-extension-dir = /var/lib/dbtrail/duckdb-extensions
+#duckdb-extension-dir = /srv/duckdb-extensions
 
 # The recover command refuses to write a reversal (undo) SQL script whose
 # estimated row data is bigger than this, so a recovery over large BLOB or

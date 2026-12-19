@@ -25,15 +25,68 @@ import (
 // serverStubs are the stand-ins on PATH. Each one logs "name args" to
 // $STUB_LOG. The history store's own programs are inside the fake download.
 var serverStubs = map[string]string{
+	// The program a package puts in /usr/bin, carrying its modules'
+	// versions as text the way a Go binary does: duckdb-go-bindings at
+	// BINDINGS, or no such line when BINDINGS is empty.
+	"prog.sh": `put_prog() {
+  mkdir -p "$DBTRAIL_ROOT/usr/bin"
+  { printf 'ELF stand-in\0path\tgithub.com/dbtrail/dbtrail/cmd/%s\n' "$1"
+    [ -n "$2" ] && printf 'dep\tgithub.com/duckdb/duckdb-go-bindings\t%s\th1:x=\ndep\tgithub.com/duckdb/duckdb-go-bindings/lib/linux-amd64\t%s\th1:y=\n' "$2" "$2"
+    printf '\0more of the program\n'; } > "$DBTRAIL_ROOT/usr/bin/$1"
+  chmod 0755 "$DBTRAIL_ROOT/usr/bin/$1"
+}
+# bintrail-console's (STUB_BINDINGS; STUB_NO_PROGRAM: none at all) and
+# bintrail's (STUB_BINDINGS_CLI, else the same).
+put_console() { [ -n "$STUB_NO_PROGRAM" ] || put_prog bintrail-console "$STUB_BINDINGS"; }
+put_cli() { put_prog bintrail "${STUB_BINDINGS_CLI-$STUB_BINDINGS}"; }
+`,
 	"id": `#!/bin/sh
 [ "$1" = -u ] && { echo "${STUB_UID:-0}"; exit 0; }
 exec /usr/bin/id "$@"
 `,
+	// stat -c '%u ...': the owner reads as the one id -u says (root) unless
+	// the path, under DBTRAIL_ROOT, is in STUB_FOREIGN (another account's):
+	// the tests do not run as root and cannot give a file to another
+	// account. Everything else is the real stat.
+	"stat": `#!/bin/sh
+if [ "$1" = -c ]; then
+  if [ "${2%% *}" = %u ]; then
+    u=${STUB_UID:-0}
+    for f in $STUB_FOREIGN; do [ "$3" = "$DBTRAIL_ROOT$f" ] && u=1234; done
+    rest=$(/usr/bin/stat -c "${2#%u }" "$3") || exit 1
+    out="$u $rest"
+  else
+    out=$(/usr/bin/stat -c "$2" "$3") || exit 1
+  fi
+  # STUB_STAT_TRANSLATED: the words a German stat prints for %F, unless
+  # LC_ALL=C asks for the untranslated ones, as the real one does.
+  if [ -n "${STUB_STAT_TRANSLATED:-}" ] && [ "${LC_ALL:-}" != C ]; then
+    out=$(printf '%s' "$out" | sed 's/regular empty file/reguläre leere Datei/; s/regular file/reguläre Datei/; s/directory/Verzeichnis/; s/symbolic link/symbolische Verknüpfung/')
+  fi
+  echo "$out"; exit 0
+fi
+exec /usr/bin/stat "$@"
+`,
+	// head -c N is recorded, so a test can see the cap a copy was made with;
+	// STUB_FAIL_HEAD fails a call whose arguments hold it, as a full disk
+	// would.
+	"head": `#!/bin/sh
+[ "$1" = -c ] && echo "head $*" >> "$STUB_LOG"
+if [ -n "${STUB_FAIL_HEAD:-}" ]; then case "$*" in *"$STUB_FAIL_HEAD"*) cat > /dev/null; echo "head: error writing 'standard output': No space left on device" >&2; exit 1 ;; esac; fi
+exec /usr/bin/head "$@"
+`,
+	"mv":     failingStub("mv"),
+	"chmod":  failingStub("chmod"),
+	"mktemp": failingStub("mktemp"),
+	"rm":     failingStub("rm"),
+	"wc":     failingStub("wc"),
+	"find":   failingStub("find"),
 	"uname": `#!/bin/sh
 [ "$1" = -m ] && { echo "${STUB_ARCH:-x86_64}"; exit 0; }
 exec /bin/uname "$@"
 `,
 	"apt-get": `#!/bin/sh
+. "$STUB_DIR/bin/prog.sh"
 echo "apt-get $*" >> "$STUB_LOG"
 echo "needrestart=${NEEDRESTART_SUSPEND:-unset} for apt-get $1" >> "$STUB_LOG"
 # A package that moves /etc/mysql/my.cnf, as mariadb-common does.
@@ -42,13 +95,15 @@ for a in "$@"; do
 case "$a" in
   */bintrail_*.deb)
     # apt does not move a package back to an older version under -y.
-    [ -z "$STUB_BINTRAIL_NEWER" ] || { echo "E: Packages were downgraded and -y was used without --allow-downgrades."; exit 100; } ;;
+    [ -z "$STUB_BINTRAIL_NEWER" ] || { echo "E: Packages were downgraded and -y was used without --allow-downgrades."; exit 100; }
+    put_cli ;;
   *bintrail-console_*.deb)
     # What the package's postinstall does with its settings file.
     if [ ! -e "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env" ]; then
       mkdir -p "$DBTRAIL_ROOT/etc/bintrail"
       install -m 0600 "$ENV_TEMPLATE" "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env"
-    fi ;;
+    fi
+    put_console ;;
 esac
 done
 exit 0
@@ -77,6 +132,7 @@ exit 0
 	// root, so a re-run sees what the first run installed. STUB_RPM_HAVE
 	// names what the system came with.
 	"rpm": `#!/bin/sh
+. "$STUB_DIR/bin/prog.sh"
 echo "rpm $*" >> "$STUB_LOG"
 db="$DBTRAIL_ROOT/var/lib/rpm-stub"; mkdir -p "$db"
 for p in $STUB_RPM_HAVE; do [ -e "$db/$p" ] || : > "$db/$p"; done
@@ -91,11 +147,13 @@ case "$1" in
           if [ ! -e "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env" ]; then
             mkdir -p "$DBTRAIL_ROOT/etc/bintrail"
             install -m 0600 "$ENV_TEMPLATE" "$DBTRAIL_ROOT/etc/bintrail/bintrail-console.env"
-          fi ;;
+          fi
+          put_console ;;
         bintrail_*.rpm)
           # rpm does not either, without --oldpackage.
           [ -z "$STUB_BINTRAIL_NEWER" ] || { echo "package bintrail-9.9.9 (which is newer than this one) is already installed"; exit 1; }
-          v=${a##*/bintrail_}; printf '%s' "${v%%_linux*}" > "$db/bintrail" ;;
+          v=${a##*/bintrail_}; printf '%s' "${v%%_linux*}" > "$db/bintrail"
+          put_cli ;;
         mydumper-*.rpm)
           : > "$db/mydumper"
           mkdir -p "$DBTRAIL_ROOT/usr/bin"
@@ -158,8 +216,10 @@ for a in "$@"; do last=$a; done
 touch "$STUB_DIR/account-$last"
 `,
 	// install as a user who is not root: the owner and group are logged
-	// and left out, the mode is kept.
+	// and left out, the mode is kept. STUB_FAIL_INSTALL fails a call whose
+	// arguments hold it.
 	"install": `#!/bin/sh
+if [ -n "${STUB_FAIL_INSTALL:-}" ]; then case "$*" in *"$STUB_FAIL_INSTALL"*) echo "install: stub failure for $*" >&2; exit 1 ;; esac; fi
 out=""
 while [ $# -gt 0 ]; do
   case "$1" in -o|-g) echo "install $1 $2 (for ${*##* })" >> "$STUB_LOG"; shift 2 ;; *) out="$out '$1'"; shift ;; esac
@@ -184,6 +244,16 @@ exit 0
 	// the refusal).
 	"sha256sum": `#!/bin/sh
 case "${1##*/}" in
+  # The spatial extension's sums are real: the stand-in file's own sum
+  # reads as the one install-server.sh has, any other file as itself.
+  *spatial*)
+    [ -n "${STUB_SPATIAL_SHA_FAIL:-}" ] && { echo "sha256sum: $1: Input/output error" >&2; exit 1; }
+    # STUB_SPATIAL_SHA_FAIL_FOR: only for a file of that name.
+    [ "${1##*/}" = "${STUB_SPATIAL_SHA_FAIL_FOR:-}" ] && { echo "sha256sum: $1: Input/output error" >&2; exit 1; }
+    v=$(/usr/bin/sha256sum "$1" | cut -d' ' -f1)
+    [ "$v" = "$STUB_SPATIAL_REAL_amd64" ] && v=$STUB_SPATIAL_PIN_amd64
+    [ "$v" = "$STUB_SPATIAL_REAL_arm64" ] && v=$STUB_SPATIAL_PIN_arm64
+    echo "$v  $1"; exit 0 ;;
   *hs.tar.xz) v=$STUB_SHA_HS ;;
   *mydumper*) v=$STUB_SHA_MYD ;;
   *) v=$STUB_SHA_PKG ;;
@@ -194,7 +264,7 @@ echo "$v  $1"
 echo "curlflags $*" >> "$STUB_LOG"
 out=""; url=""; wfmt=""
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out=$2; shift 2;; -w) wfmt=$2; shift 2;; --max-time|--retry|--proto|--connect-timeout|--speed-limit|--speed-time) shift 2;; -*) shift;; *) url=$1; shift;; esac
+  case "$1" in -o) out=$2; shift 2;; -w) wfmt=$2; shift 2;; --max-time|--retry|--retry-delay|--max-filesize|--proto|--connect-timeout|--speed-limit|--speed-time) shift 2;; -*) shift;; *) url=$1; shift;; esac
 done
 echo "curl $url" >> "$STUB_LOG"
 case "$url" in
@@ -217,10 +287,36 @@ case "$url" in
       *) [ -n "$wfmt" ] && printf '%s' "$a"; echo "curl: (22) The requested URL returned error: $a" >&2; exit 22 ;;
     esac ;;
   */api/healthz) [ -n "$STUB_NOT_HEALTHY" ] && exit 7; exit 0 ;;
+  # DuckDB's spatial extension. STUB_SPATIAL_ANSWER: 200 (the stand-in for
+  # the URL's platform), offline (no name for the host), 404, cut (part of
+  # the file, then the connection drops), full (the disk is full), huge
+  # (larger than --max-filesize) or html (a proxy's page, with HTTP 200).
+  https://extensions.duckdb.org/v*/linux_*/spatial.duckdb_extension.gz)
+    p=${url%/spatial.duckdb_extension.gz}; p=${p##*/}
+    case "${STUB_SPATIAL_ANSWER:-200}" in
+      200) cp "$STUB_DIR/spatial-$p.gz" "$out"; printf 200; exit 0 ;;
+      offline) echo "curl: (6) Could not resolve host: extensions.duckdb.org" >&2; printf 000; exit 6 ;;
+      cut) head -c 100 "$STUB_DIR/spatial-$p.gz" > "$out"; printf 200; echo "curl: (18) transfer closed" >&2; exit 18 ;;
+      full) : > "$out"; printf 200; echo "curl: (23) Failure writing output to destination" >&2; exit 23 ;;
+      huge) printf 200; echo "curl: (63) Maximum file size exceeded" >&2; exit 63 ;;
+      html) echo '<html><body>Access denied by the proxy</body></html>' > "$out"; printf 200; exit 0 ;;
+      *) printf '%s' "$STUB_SPATIAL_ANSWER"; echo "curl: (22) The requested URL returned error: $STUB_SPATIAL_ANSWER" >&2; exit 22 ;;
+    esac ;;
   *) exit 22 ;;
 esac
 exit 0
 `,
+}
+
+// failingStub is the real NAME, except that a call whose arguments hold
+// STUB_FAIL_<NAME> (upper case) fails, the way a full or read-only disk
+// would make it fail.
+func failingStub(name string) string {
+	v := "STUB_FAIL_" + strings.ToUpper(name)
+	return "#!/bin/sh\n" +
+		"if [ -n \"${" + v + ":-}\" ]; then case \"$*\" in *\"$" + v + "\"*) echo \"" + name + ": stub failure for $*\" >&2; exit 1 ;; esac; fi\n" +
+		"for d in /usr/bin /bin; do [ -x \"$d/" + name + "\" ] && exec \"$d/" + name + "\" \"$@\"; done\n" +
+		"exit 127\n"
 }
 
 // The history store's programs inside the fake download. mysqld refuses to
@@ -382,7 +478,8 @@ func installServer(t *testing.T, root string, env ...string) serverRun {
 		"STUB_SHA_MYD=" + pinned(t, "MYD_SHA_jammy_amd64"),
 		"HS_TARBALL=" + tarball,
 		"ENV_TEMPLATE=" + filepath.Join(repo, "build/packaging/bintrail-console/bintrail-console.env"),
-	}, env...)
+		"STUB_BINDINGS=" + goModBindings(t),
+	}, append(spatialStubEnv(t, dir), env...)...)
 	out, err := cmd.CombinedOutput()
 	calls, _ := os.ReadFile(log)
 	return serverRun{out: string(out), failed: err != nil, root: root, calls: string(calls), stub: dir}

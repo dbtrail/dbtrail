@@ -37,6 +37,10 @@ func runDoctorCmd(t *testing.T, format string) string {
 // command, naming the path it looked for. With nothing there it is a skipped
 // line; with this build's file there, a pass.
 func TestDoctorCommandReportsTheSpatialExtension(t *testing.T) {
+	// The home folder is what this test is about: no shared folder, even on
+	// a machine that has a /var/lib/dbtrail-duckdb.
+	sharedPrev := duckdbext.SetSystemDir("")
+	t.Cleanup(func() { duckdbext.SetSystemDir(sharedPrev) })
 	base := t.TempDir()
 	t.Setenv(duckdbext.DirEnv, base)
 	eng := engine.Identify()
@@ -94,6 +98,10 @@ func TestDoctorCommandReportsTheSpatialExtension(t *testing.T) {
 // one skip and nothing else; the warning and failure counts, which scripts
 // read, are the same as a report without it.
 func TestDoctorSpatialLineMovesNoWarningOrFailure(t *testing.T) {
+	// The home folder is what this test is about: no shared folder, even on
+	// a machine that has a /var/lib/dbtrail-duckdb.
+	sharedPrev := duckdbext.SetSystemDir("")
+	t.Cleanup(func() { duckdbext.SetSystemDir(sharedPrev) })
 	for _, setup := range []func(t *testing.T){
 		// The file missing, then the folder not decidable.
 		func(t *testing.T) { t.Setenv(duckdbext.DirEnv, t.TempDir()) },
@@ -137,6 +145,10 @@ func counts(r doctor.Report) [5]int {
 // reaches the probe, and a bad value there is reported as that line of the
 // file, not as an environment variable nobody set.
 func TestSpatialProbeNamesTheOptionFile(t *testing.T) {
+	// The home folder is what this test is about: no shared folder, even on
+	// a machine that has a /var/lib/dbtrail-duckdb.
+	sharedPrev := duckdbext.SetSystemDir("")
+	t.Cleanup(func() { duckdbext.SetSystemDir(sharedPrev) })
 	t.Setenv(duckdbext.DirEnv, "")
 	os.Unsetenv(duckdbext.DirEnv)
 	cnf := func(value string) string {
@@ -191,6 +203,10 @@ func TestSpatialProbeNamesTheOptionFile(t *testing.T) {
 // TestStatusAsksForTheSpatialExtension: this binary hands the shared status
 // command the probe (bintrail-pg does not; see its own test).
 func TestStatusAsksForTheSpatialExtension(t *testing.T) {
+	// The home folder is what this test is about: no shared folder, even on
+	// a machine that has a /var/lib/dbtrail-duckdb.
+	sharedPrev := duckdbext.SetSystemDir("")
+	t.Cleanup(func() { duckdbext.SetSystemDir(sharedPrev) })
 	if cli.StatusExtensions == nil {
 		t.Fatal("cli.StatusExtensions is not set by the core binary")
 	}

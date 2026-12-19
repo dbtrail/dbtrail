@@ -38,6 +38,10 @@ func TestEnsureWritableHome(t *testing.T) {
 // to the temporary folder, duckdbext.BaseDir refuses it, naming both folders,
 // instead of reporting a cache folder as where extensions are installed.
 func TestEnsureWritableHomeTellsTheExtensionProbe(t *testing.T) {
+	// The home folder is what this test is about: no shared folder, even on
+	// a machine that has a /var/lib/dbtrail-duckdb.
+	sharedPrev := duckdbext.SetSystemDir("")
+	t.Cleanup(func() { duckdbext.SetSystemDir(sharedPrev) })
 	t.Cleanup(func() { duckdbext.NoteHomeMoved("", "") })
 	t.Setenv(duckdbext.DirEnv, "")
 	os.Unsetenv(duckdbext.DirEnv)
