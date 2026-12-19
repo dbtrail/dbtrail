@@ -210,7 +210,7 @@ func TestSQLTextMemo_skippedIsNotNamed_3643(t *testing.T) {
 	if sql != checks[1].sql() {
 		t.Fatalf("plan = %q", sql)
 	}
-	m.record(p, &sqlsandbox.QueryError{Message: checks[0].what + " " + checks[1].what + " is not answered by the copy", Check: true})
+	m.record(p, &sqlsandbox.QueryError{Message: checks[0].what + " is not answered by the copy; " + checks[1].what + " is not answered by the copy", Check: true})
 	if _, sql := m.plan(in, a.script, g, false); sql != sqlsandbox.DeclineSQL("true", checks[1].what) {
 		t.Errorf("after the decline of the check that ran: %q, want it remembered", sql)
 	}
