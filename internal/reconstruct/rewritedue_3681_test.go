@@ -39,9 +39,9 @@ func planUnchecked(t *testing.T, base string, pk []metadata.ColumnMeta) *Rewrite
 // byte past it is.
 func TestRewriteDue_edges_3681(t *testing.T) {
 	noFloor := tableDeltaMinCompactBytes
-	const line = 100_000_000 // 0.7 × line is exactly 70,000,000 in float64
-	if RewriteTriggerFraction*float64(line) != 70_000_000 {
-		t.Fatalf("fixture: 0.7 × %d = %v", line, RewriteTriggerFraction*float64(line))
+	const line = 100_000_000 // 0.5 × line is exactly 50,000,000 in float64
+	if RewriteTriggerFraction*float64(line) != 50_000_000 {
+		t.Fatalf("fixture: %v × %d = %v", RewriteTriggerFraction, line, RewriteTriggerFraction*float64(line))
 	}
 	huge := int64(1 << 50) // a base the share rule never reaches
 	cases := []struct {
@@ -54,17 +54,17 @@ func TestRewriteDue_edges_3681(t *testing.T) {
 		// The upserts line.
 		{"line, at 1.0, exactly at", ChainSize{Upserts: line, Pairs: line, Base: huge, UpsertsLine: line}, 1, false, ""},
 		{"line, at 1.0, one past", ChainSize{Upserts: line + 1, Pairs: line + 1, Base: huge, UpsertsLine: line}, 1, true, "passed 95 MB, the most a refresh leaves"},
-		{"line, at 0.7, one under", ChainSize{Upserts: 69_999_999, Pairs: 69_999_999, Base: huge, UpsertsLine: line}, RewriteTriggerFraction, false, ""},
-		{"line, at 0.7, exactly at", ChainSize{Upserts: 70_000_000, Pairs: 70_000_000, Base: huge, UpsertsLine: line}, RewriteTriggerFraction, false, ""},
-		{"line, at 0.7, one past", ChainSize{Upserts: 70_000_001, Pairs: 70_000_001, Base: huge, UpsertsLine: line}, RewriteTriggerFraction, true, "passed 70% of 95 MB"},
+		{"line, at 0.5, one under", ChainSize{Upserts: 49_999_999, Pairs: 49_999_999, Base: huge, UpsertsLine: line}, RewriteTriggerFraction, false, ""},
+		{"line, at 0.5, exactly at", ChainSize{Upserts: 50_000_000, Pairs: 50_000_000, Base: huge, UpsertsLine: line}, RewriteTriggerFraction, false, ""},
+		{"line, at 0.5, one past", ChainSize{Upserts: 50_000_001, Pairs: 50_000_001, Base: huge, UpsertsLine: line}, RewriteTriggerFraction, true, "passed 50% of 95 MB"},
 		{"no line (zero)", ChainSize{Upserts: huge, Pairs: 1, Base: huge, UpsertsLine: 0}, RewriteTriggerFraction, false, ""},
 		{"no line (negative)", ChainSize{Upserts: huge, Pairs: 1, Base: huge, UpsertsLine: -1}, 1, false, ""},
-		// The share of the base: half at 1.0, 35% at 0.7.
+		// The share of the base: half at 1.0, 25% at 0.5.
 		{"share, at 1.0, exactly half", ChainSize{Pairs: 50_000_000, Base: 100_000_000}, 1, false, ""},
 		{"share, at 1.0, one past half", ChainSize{Pairs: 50_000_001, Base: 100_000_000}, 1, true, "passed 50% of the table (100000000 bytes)"},
-		{"share, at 0.7, one under", ChainSize{Pairs: 34_999_999, Base: 100_000_000}, RewriteTriggerFraction, false, ""},
-		{"share, at 0.7, exactly at", ChainSize{Pairs: 35_000_000, Base: 100_000_000}, RewriteTriggerFraction, false, ""},
-		{"share, at 0.7, one past", ChainSize{Pairs: 35_000_001, Base: 100_000_000}, RewriteTriggerFraction, true, "passed 70% of the 50% of the table (100000000 bytes)"},
+		{"share, at 0.5, one under", ChainSize{Pairs: 24_999_999, Base: 100_000_000}, RewriteTriggerFraction, false, ""},
+		{"share, at 0.5, exactly at", ChainSize{Pairs: 25_000_000, Base: 100_000_000}, RewriteTriggerFraction, false, ""},
+		{"share, at 0.5, one past", ChainSize{Pairs: 25_000_001, Base: 100_000_000}, RewriteTriggerFraction, true, "passed 50% of the 50% of the table (100000000 bytes)"},
 		// The floor under which the share rule never applies, at both fractions.
 		{"share, under the floor", ChainSize{Pairs: noFloor - 1, Base: 1}, RewriteTriggerFraction, false, ""},
 		{"share, at the floor", ChainSize{Pairs: noFloor, Base: 1}, RewriteTriggerFraction, true, "of the table"},
@@ -148,22 +148,22 @@ func TestPlanRewrite_due_3681(t *testing.T) {
 	if u < 10 {
 		t.Fatalf("fixture: the chain's upserts are %d bytes", u)
 	}
-	// The ordinary line: due once the upserts pass 0.7 of it, while the
+	// The ordinary line: due once the upserts pass RewriteTriggerFraction of it, while the
 	// refresh itself (1.0) is not yet past it.
-	early := int64(float64(u)/RewriteTriggerFraction) - 1 // 0.7 × early < u <= early
+	early := int64(float64(u)/RewriteTriggerFraction) - 1 // fraction × early < u <= early
 	late := int64(math.Ceil(float64(u)/RewriteTriggerFraction)) + 1
 	p, err := planOver(t, base, RewritePlanInput{At: at, MaxChainUpserts: early})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Due == "" || !strings.Contains(p.Due, "70%") || p.UpsertsLine != early || p.LineResolved {
-		t.Errorf("past 0.7 of the line: Due %q line %d resolved %v", p.Due, p.UpsertsLine, p.LineResolved)
+	if p.Due == "" || !strings.Contains(p.Due, "50%") || p.UpsertsLine != early || p.LineResolved {
+		t.Errorf("past the fraction of the line: Due %q line %d resolved %v", p.Due, p.UpsertsLine, p.LineResolved)
 	}
 	if r := RewriteDue(ChainSize{Upserts: u, Pairs: p.delta.PairSize, Base: p.BaseSize, UpsertsLine: early}, 1); r != "" {
 		t.Errorf("fixture: the refresh would already rewrite: %q", r)
 	}
 	if p, err := planOver(t, base, RewritePlanInput{At: at, MaxChainUpserts: late}); err != nil || p.Due != "" {
-		t.Errorf("under 0.7 of the line: Due %q err %v", p.Due, err)
+		t.Errorf("under the fraction of the line: Due %q err %v", p.Due, err)
 	}
 
 	// The resolved pair's line replaces it when ChainResolved answers for the
@@ -180,10 +180,10 @@ func TestPlanRewrite_due_3681(t *testing.T) {
 	if p.Due != "" || p.UpsertsLine != late || !p.LineResolved || len(asked) != 1 || asked[0] != base {
 		t.Errorf("resolved line: Due %q line %d resolved %v asked %v", p.Due, p.UpsertsLine, p.LineResolved, asked)
 	}
-	// Past 0.7 of the resolved line too.
+	// Past the fraction of the resolved line too.
 	p, err = planOver(t, base, RewritePlanInput{At: at, MaxChainUpserts: early / 2, MaxResolvedChainUpserts: early, ChainResolved: resolvedYes})
 	if err != nil || p.Due == "" || p.UpsertsLine != early || !p.LineResolved {
-		t.Errorf("past 0.7 of the resolved line: Due %q line %d resolved %v err %v", p.Due, p.UpsertsLine, p.LineResolved, err)
+		t.Errorf("past the fraction of the resolved line: Due %q line %d resolved %v err %v", p.Due, p.UpsertsLine, p.LineResolved, err)
 	}
 	for name, in := range map[string]RewritePlanInput{
 		"ChainResolved says no": {MaxChainUpserts: early, MaxResolvedChainUpserts: late, ChainResolved: func(string, *baseline.TableDeltaChain) bool { return false }},
@@ -198,21 +198,21 @@ func TestPlanRewrite_due_3681(t *testing.T) {
 		}
 	}
 
-	// The share rule, with no upserts line: due once the chain passes 0.7 of
+	// The share rule, with no upserts line: due once the chain passes the fraction of
 	// the share, while the refresh's share is not yet passed.
 	noSizeFloor(t)
 	pairs, bsize := float64(probe.delta.PairSize), float64(probe.BaseSize)
 	prevFrac := tableDeltaMaxFraction
 	t.Cleanup(func() { tableDeltaMaxFraction = prevFrac })
-	tableDeltaMaxFraction = pairs / (0.85 * bsize) // 0.7 × share < pairs < share
+	tableDeltaMaxFraction = pairs / (0.85 * bsize) // fraction × share < pairs < share
 	if p, err := planOver(t, base, RewritePlanInput{At: at}); err != nil || !strings.Contains(p.Due, "of the table") {
-		t.Errorf("past 0.7 of the share: Due %q err %v", p.Due, err)
+		t.Errorf("past the fraction of the share: Due %q err %v", p.Due, err)
 	} else if r := RewriteDue(ChainSize{Pairs: p.delta.PairSize, Base: p.BaseSize}, 1); r != "" {
 		t.Errorf("fixture: the refresh would already rewrite: %q", r)
 	}
-	tableDeltaMaxFraction = pairs / (0.6 * bsize) // pairs < 0.7 × share
+	tableDeltaMaxFraction = pairs / (0.4 * bsize) // pairs < fraction × share
 	if p, err := planOver(t, base, RewritePlanInput{At: at}); err != nil || p.Due != "" {
-		t.Errorf("under 0.7 of the share: Due %q err %v", p.Due, err)
+		t.Errorf("under the fraction of the share: Due %q err %v", p.Due, err)
 	}
 }
 

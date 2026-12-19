@@ -183,7 +183,7 @@ type baselineSupervisor struct {
 	// rewriteJob is --baseline-rewrite-job (#3681): a table whose chain
 	// passed RewriteTriggerFraction of the refresh's size lines is folded
 	// outside the refresh (maybeRewrite), and the refresh takes the result.
-	// Off by default.
+	// On by default.
 	rewriteJob bool
 	// rewriteRuns is the snapshot folders a rewrite run is working in, by
 	// absolute path: one run per folder, which rewrites one table at a time.

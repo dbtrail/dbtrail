@@ -28,7 +28,7 @@ import (
 // refresh after takes it as the table's base (FullTableConfig.StagedRoot) and
 // reads only the window since the stage's pair from the index.
 //
-// Off unless --baseline-rewrite-job is given. Like the resolved pairs, it
+// On by default; --baseline-rewrite-job=false turns it off. Like the resolved pairs, it
 // takes no job slot: it reads a finished snapshot and writes only under its
 // own root, so a refresh, a full read or a restore never waits for it. It
 // stands aside for a compaction or a resolve pass of the same folder, which
@@ -586,7 +586,10 @@ func (s *baselineSupervisor) rewriteNoFolderOnce(req refreshRequest) {
 }
 
 // rewriteJobBootLine is the line watch prints at startup when the job is
-// asked for and cannot run on any server, "" otherwise.
+// asked for and cannot run on any server, "" otherwise. Its caller passes
+// rewriteJob true only when the flag or the environment variable turned the
+// job on: on by default, it would otherwise warn everyone who turned table
+// deltas off about a job they never asked for.
 // rewriteJobFlag is the watch flag that turns the job on, spelled once.
 const rewriteJobFlag = "baseline-rewrite-job"
 
