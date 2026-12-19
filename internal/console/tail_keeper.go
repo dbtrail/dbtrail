@@ -551,6 +551,14 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 		began := k.now()
 		e := k.entryFor(key, t, changed[key])
 		pruned += k.now().Sub(began)
+		if r := k.tables[key]; r != nil && r.refused != "" {
+			// Asked for too (#3699): its refusal stands while statements
+			// ask, until its next cut, instead of being forgotten after
+			// idle and built again from the index to be refused again.
+			// Read from the map, not e: a table whose definition changed
+			// has its refusal there and no entry from entryFor.
+			r.used = k.now()
+		}
 		if e == nil || e.refused != "" {
 			continue
 		}
@@ -661,9 +669,11 @@ func (k *tailKeeper) fold(ctx context.Context, src tailSource, entries map[strin
 		}
 		for key, evs := range byTable {
 			e := entries[key]
-			if e == nil {
+			if e == nil || e.refused != "" {
 				// Forgotten by an earlier table's judge in this page, to
-				// make room for it (makeRoomLocked).
+				// make room for it (makeRoomLocked), or refused by a later
+				// event of this page (another case of its name): a refused
+				// tail is let go (refuse).
 				continue
 			}
 			if err := e.tail.Apply(evs); err != nil {
@@ -1343,7 +1353,8 @@ func (k *tailKeeper) keysBudgetWhy() string {
 }
 
 // heldBytesLocked is the heap the tails of every table but except hold,
-// frozen ones included (they are served), refused ones not (they hold none).
+// frozen ones included (they are served), refused ones not (they hold none:
+// refuse lets the tail go).
 func (k *tailKeeper) heldBytesLocked(except string) int64 {
 	var n int64
 	for key, e := range k.tables {
@@ -1356,12 +1367,18 @@ func (k *tailKeeper) heldBytesLocked(except string) int64 {
 
 // refuse ends e's tail for why, said once: statements over the table read
 // its copy as of its snapshot until its next one, or until a later try
-// finds the room it was refused for (roomRetryDue).
+// finds the room it was refused for (roomRetryDue). The tail is let go and
+// its files retired (#3699): nothing reads a refused tail, and the bytes
+// budget counts none for it (heldBytesLocked), so one kept would be memory
+// held that no budget sees. Callers read what they need of the tail before
+// (install: roomNeed).
 func (k *tailKeeper) refuse(e *tailEntry, why string) {
 	if e.refused != "" {
 		return
 	}
 	e.refused = why
+	e.tail = nil
+	k.retire(e)
 	slog.Info("Engine Routing: a table has no tail; statements over it read the copy as of its snapshot",
 		"table", e.table.Schema+"."+e.table.Table, "reason", why)
 }
