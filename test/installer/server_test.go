@@ -49,16 +49,21 @@ exec /usr/bin/id "$@"
 	// the tests do not run as root and cannot give a file to another
 	// account. Everything else is the real stat.
 	"stat": `#!/bin/sh
-if [ "$1" = -c ] && [ "${2%% *}" = %u ]; then
-  u=${STUB_UID:-0}
-  for f in $STUB_FOREIGN; do [ "$3" = "$DBTRAIL_ROOT$f" ] && u=1234; done
-  rest=$(/usr/bin/stat -c "${2#%u }" "$3") || exit 1
+if [ "$1" = -c ]; then
+  if [ "${2%% *}" = %u ]; then
+    u=${STUB_UID:-0}
+    for f in $STUB_FOREIGN; do [ "$3" = "$DBTRAIL_ROOT$f" ] && u=1234; done
+    rest=$(/usr/bin/stat -c "${2#%u }" "$3") || exit 1
+    out="$u $rest"
+  else
+    out=$(/usr/bin/stat -c "$2" "$3") || exit 1
+  fi
   # STUB_STAT_TRANSLATED: the words a German stat prints for %F, unless
   # LC_ALL=C asks for the untranslated ones, as the real one does.
   if [ -n "${STUB_STAT_TRANSLATED:-}" ] && [ "${LC_ALL:-}" != C ]; then
-    rest=$(printf '%s' "$rest" | sed 's/regular empty file/reguläre leere Datei/; s/regular file/reguläre Datei/; s/directory/Verzeichnis/; s/symbolic link/symbolische Verknüpfung/')
+    out=$(printf '%s' "$out" | sed 's/regular empty file/reguläre leere Datei/; s/regular file/reguläre Datei/; s/directory/Verzeichnis/; s/symbolic link/symbolische Verknüpfung/')
   fi
-  echo "$u $rest"; exit 0
+  echo "$out"; exit 0
 fi
 exec /usr/bin/stat "$@"
 `,
@@ -74,6 +79,7 @@ exec /usr/bin/head "$@"
 	"chmod":  failingStub("chmod"),
 	"mktemp": failingStub("mktemp"),
 	"rm":     failingStub("rm"),
+	"wc":     failingStub("wc"),
 	"uname": `#!/bin/sh
 [ "$1" = -m ] && { echo "${STUB_ARCH:-x86_64}"; exit 0; }
 exec /bin/uname "$@"

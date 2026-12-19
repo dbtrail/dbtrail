@@ -133,6 +133,7 @@ func TestServerSpatial_localFailures(t *testing.T) {
 	}{
 		{"the sum cannot be computed", "STUB_SPATIAL_SHA_FAIL=1", "could not compute the SHA-256 of what was written to " + dir + " (why is in "},
 		{"chmod fails", "STUB_FAIL_CHMOD=" + tmp, "could not make DuckDB's spatial extension readable by every account in " + dir + " (why is in "},
+		{"the size cannot be read back", "STUB_FAIL_WC=-c", "could not read back what was written to " + dir + " (why is in "},
 		{"mv fails", "STUB_FAIL_MV=" + tmp, "could not move DuckDB's spatial extension into " + dir + " (why is in "},
 		{"mktemp fails", "STUB_FAIL_MKTEMP=" + tmp, "could not write in " + dir + " (why is in "},
 		{"the disk fills while unpacking", "STUB_FAIL_HEAD=-c 268435457", "could not write DuckDB's spatial extension to " + dir + " (is the disk full? df -h /var/lib), so it was not added."},
@@ -178,15 +179,14 @@ func TestServerSpatial_localFailures(t *testing.T) {
 	})
 }
 
-// A failure the step does not check (a leftover of an interrupted run that
-// cannot be removed) does not stop the installation: the step is called as
-// `spatial_install || true`, the end text is printed, and the extension is
-// still added.
+// A failure the step does not check does not stop the installation. The
+// step is called as `spatial_install || true`, and set -e still applies
+// inside it otherwise: here the removal of the step's own marker files in
+// its working folder fails, which the step does not check (rm -f of files
+// that are not there succeeds; nothing else can make it fail but the folder
+// itself). The end text is printed, and the extension is still added.
 func TestServerSpatial_anUncheckedFailureDoesNotStopTheInstall(t *testing.T) {
-	root := newServerRoot(t)
-	stale := filepath.Join(root, filepath.Dir(spatialPath(t, "linux_amd64")), ".spatial.duckdb_extension.Ab12Cd")
-	putFile(t, stale, "half of an unpacked file")
-	r := installServer(t, root, "STUB_FAIL_RM=.spatial.duckdb_extension.Ab12Cd")
+	r := installServer(t, newServerRoot(t), "STUB_FAIL_RM=spatial.unpack-failed")
 	if r.failed || !serverUpRE.MatchString(r.out) {
 		t.Fatalf("the installation stopped:\n%s", r.out)
 	}
