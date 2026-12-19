@@ -577,7 +577,7 @@ main() {
   fi
   note "answering at $URL"
   # The spatial step's warnings scrolled away by now; one line says to look.
-  [ -z "$SPATIAL_WARNED" ] || warn "DuckDB's spatial extension: see the warnings under \"Adding DuckDB's spatial extension\" above (DBTrail runs without it)."
+  [ -z "$SPATIAL_WARNED" ] || warn "DuckDB's spatial extension: the step \"Adding DuckDB's spatial extension\" above printed warnings; see them there."
 
   next_steps
 }
@@ -977,7 +977,7 @@ spatial_install() {
   # The install log holds every step's words; this step's start below one
   # line of its own, which its warnings name.
   printf '\n== spatial extension ==\n' >> "$LOG"
-  SP_WHERE="$LOG, below the line == spatial extension =="
+  SP_WHERE="$LOG, below the last line == spatial extension =="
   if [ "${DBTRAIL_SKIP_SPATIAL:-}" = 1 ]; then
     note "not added: DBTRAIL_SKIP_SPATIAL=1"
     return 0
@@ -1002,7 +1002,7 @@ spatial_install() {
     v=$(spatial_engine_of "$R$prog") || v=""
     if [ -z "$v" ]; then
       known=""
-      spatial_gone "could not tell which DuckDB $(spatial_who "$prog") links (what was read is in $SP_WHERE), so DuckDB's spatial extension was not added for it."
+      spatial_for "$prog" "could not tell which DuckDB $(spatial_who "$prog") links (what was read is in $SP_WHERE), so DuckDB's spatial extension was not added for it."
       continue
     fi
     case " $need " in *" $v "*) continue ;; esac
@@ -1122,7 +1122,7 @@ spatial_one() {
   eval "want=\${SPATIAL_SHA_$key:-}"
   if [ -z "$want" ]; then
     if [ "$2" = /usr/bin/bintrail ]; then
-      spatial_gone "/usr/bin/bintrail links DuckDB $v, and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added for it. That bintrail is not the $VERSION this installer installs (a newer package put there by hand, most likely)."
+      spatial_for "$2" "/usr/bin/bintrail links DuckDB $v, and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added for it. That bintrail is not the $VERSION this installer installs (a newer package put there by hand, most likely)."
     else
       spatial_gone "DBTrail $VERSION links DuckDB $v, and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added. An installer that knows DuckDB $v is needed; the one published with $REF is https://raw.githubusercontent.com/dbtrail/dbtrail/$REF/install-server.sh."
     fi
@@ -1276,6 +1276,19 @@ spatial_later() {
   warn "$1"
   note "DBTrail runs without it. To add it later, run this installer again; nothing needs to be undone first."
   [ -z "$url" ] || note "On a machine without internet: download $url elsewhere, copy it here, and run the installer with DBTRAIL_SPATIAL_FILE=<that file> after sudo."
+}
+
+# spatial_for PROGRAM MESSAGE: a failure a re-run would not fix, about one
+# program. About /usr/bin/bintrail alone it is only the warning: the
+# services' program may have its build, so "DBTrail runs without it" would
+# not be true.
+spatial_for() {
+  if [ "$1" = /usr/bin/bintrail ]; then
+    SPATIAL_WARNED=1
+    warn "$2"
+  else
+    spatial_gone "$2"
+  fi
 }
 
 # spatial_gone MESSAGE: the warning, for a failure a re-run would not fix.

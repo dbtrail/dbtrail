@@ -213,8 +213,11 @@ jobs:
               # Every Go job downloads its modules with it.
               - 'scripts/go-mod-download.sh'
               # test/installer runs it in a stand-in machine: a change to it
-              # alone has to run those tests.
+              # alone has to run those tests. The footers are what the
+              # spatial extension's network check compares DuckDB's files
+              # with, and that check runs in the unit job.
               - 'install-server.sh'
+              - 'internal/duckdbext/testdata/**'
               # The MySQL regression gate's reviewed answers and its fixed
               # dump (#2814): a pull request that changes only those must run
               # the gate, or the answers could be rewritten with nothing

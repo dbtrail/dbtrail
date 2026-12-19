@@ -31,7 +31,7 @@ const (
 	spatialLater = "DBTrail runs without it. To add it later, run this installer again; nothing needs to be undone first."
 	// spatialSummary is the line at the end of an installation whose spatial
 	// step warned.
-	spatialSummary = `DuckDB's spatial extension: see the warnings under "Adding DuckDB's spatial extension" above (DBTrail runs without it).`
+	spatialSummary = `DuckDB's spatial extension: the step "Adding DuckDB's spatial extension" above printed warnings; see them there.`
 	spatialFile    = "On a machine without internet: download https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz elsewhere, copy it here, and run the installer with DBTRAIL_SPATIAL_FILE=<that file> after sudo."
 )
 
@@ -340,6 +340,10 @@ func TestServerSpatial_eachProgramCounts(t *testing.T) {
 	if strings.Contains(r.out, "raw.githubusercontent.com") {
 		t.Errorf("sends the operator to this release's installer for a program it did not install:\n%s", r.out)
 	}
+	// The services' build is there, so nothing says DBTrail runs without it.
+	if strings.Contains(r.out, "DBTrail runs without it") {
+		t.Errorf("says DBTrail runs without the extension, which the services have:\n%s", r.out)
+	}
 	mustFind(t, r, "linux_amd64")
 
 	// The services' program on a DuckDB with no SHA-256 here.
@@ -444,6 +448,9 @@ func TestServerSpatial_unusedBuildsAreRemoved(t *testing.T) {
 	}
 	if !strings.Contains(r.out, "could not tell which DuckDB /usr/bin/bintrail links (what was read is in") {
 		t.Errorf("does not say bintrail's DuckDB is unknown:\n%s", r.out)
+	}
+	if strings.Contains(r.out, "DBTrail runs without it") {
+		t.Errorf("says DBTrail runs without the extension, which the services have:\n%s", r.out)
 	}
 	r = mustInstall(t, root)
 	if _, err := os.Stat(filepath.Dir(filepath.Dir(old))); err == nil {

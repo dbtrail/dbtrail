@@ -143,7 +143,7 @@ func TestServerSpatial_localFailures(t *testing.T) {
 			if !strings.Contains(r.out, c.says) || !strings.Contains(r.out, spatialLater) {
 				t.Errorf("no warning saying %q and how to add it later:\n%s", c.says, r.out)
 			}
-			if strings.Contains(c.says, "(why is in ") && !strings.Contains(r.out, "/var/log/dbtrail-install.log, below the line == spatial extension ==)") {
+			if strings.Contains(c.says, "(why is in ") && !strings.Contains(r.out, "/var/log/dbtrail-install.log, below the last line == spatial extension ==)") {
 				t.Errorf("does not say where in the log the reason is:\n%s", r.out)
 			}
 			if strings.Contains(r.out, "integer expression expected") || strings.Contains(r.out, "DuckDB may have published") {
@@ -217,6 +217,9 @@ func TestServerSpatial_leftoversAndAHandInstalledBintrail(t *testing.T) {
 	r = mustInstall(t, root, "STUB_BINTRAIL_NEWER=1")
 	if !strings.Contains(r.out, "/usr/bin/bintrail links DuckDB "+engineOf(t, other)+", and this installer has no SHA-256") {
 		t.Errorf("the hand-installed bintrail's DuckDB is not named:\n%s", r.out)
+	}
+	if strings.Contains(r.out, "DBTrail runs without it") {
+		t.Errorf("says DBTrail runs without the extension, which the services have:\n%s", r.out)
 	}
 	if _, err := os.Stat(its); err != nil || strings.Contains(r.out, "removed "+spatialBase+"/"+engineOf(t, other)) {
 		t.Errorf("the build the hand-installed bintrail links was removed:\n%s", r.out)
