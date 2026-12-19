@@ -292,6 +292,15 @@ When watch refreshes a snapshot, a table that changed keeps its previous file an
 - Environment variable: `BINTRAIL_BASELINE_TABLE_DELTAS`
 - Read by: watch.
 
+### `baseline-rewrite-job`
+
+With table deltas on, a table whose changes grew close to the point where a refresh writes it again in full is written again in the background, between refreshes, and the next refresh takes that file as the table's base instead of rewriting the table itself. Off until it is measured; it does nothing with table deltas off.
+
+- Default: off.
+- Example: `baseline-rewrite-job = true`
+- Environment variable: `BINTRAIL_BASELINE_REWRITE_JOB`
+- Read by: watch.
+
 ### `baseline-carry-forward-unchanged`
 
 When watch refreshes a snapshot and a table had no changes, the new snapshot reuses the previous file (a hard link where possible) instead of writing it again. Disk usage figures then count shared space. Set false to stop this; to rewrite every table, BINTRAIL_BASELINE_TABLE_DELTAS must be off too.
