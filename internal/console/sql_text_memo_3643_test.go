@@ -89,7 +89,10 @@ func declineOf(guards []sqlTextGuard, check bool) error {
 func TestSQLTextMemo_answers_3643(t *testing.T) {
 	c := newMemoCase(t, t.TempDir(), "orders")
 	g := c.guards(colRefs("country"))
-	full := sqlTextDeclineSQL(g)
+	full := sqlTextChecks(g)[0].sql()
+	if len(sqlTextChecks(g)) != 1 {
+		t.Fatalf("the case needs one check")
+	}
 
 	t.Run("nothing found", func(t *testing.T) {
 		var m sqlTextMemo
@@ -154,8 +157,8 @@ func TestSQLTextMemo_key_3643(t *testing.T) {
 
 	var m sqlTextMemo
 	learned(&m)
-	if reads(&m, c.in, strings.Replace(c.script, "17:40:53Z", "17:45:00Z", 1)+"-- another comment\n", g, false) {
-		t.Errorf("a script that differs only in its comment lines was read again")
+	if reads(&m, c.in, "-- another header line\n\n"+strings.Replace(c.script, "17:40:53Z", "17:45:00Z", 1), g, false) {
+		t.Errorf("a script that differs only in the comment block it opens with was read again")
 	}
 	if !reads(&m, c.in, c.script+"SET x = 1;\n", g, false) {
 		t.Errorf("a script that differs in a statement was not read again")
@@ -351,12 +354,14 @@ func TestSQL_realWorkerTextMemo_3643(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sent atomic.Int64
-	runner := checkCountingRunner{sandboxRunner{sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}, Limits: sqlsandbox.Limits{Timeout: 60 * time.Second}})}, &sent}
+	var after func()
+	runner := checkCountingRunner{sandboxRunner{sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}, Limits: sqlsandbox.Limits{Timeout: 60 * time.Second}})}, &sent, &after}
 	f := newSQLFixture(t, runner, false)
 	const create = "CREATE TABLE `%s` (\n  `id` int NOT NULL,\n  `country` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n"
 	writeSQLStarTable(t, f.root, "clean", fmt.Sprintf(create, "clean"), []string{"1", "a_b"})
 	writeSQLStarTable(t, f.root, "accent", fmt.Sprintf(create, "accent"), []string{"1", "Perú"})
+	writeSQLStarTable(t, f.root, "late", fmt.Sprintf(create, "late"), []string{"1", "abc"})
 	run := func(stmt string) (string, error) {
 		t.Helper()
 		sess := sqlsandbox.Session{StrictStar: true, Types: readrouter.ShapeOf(stmt)}
@@ -406,6 +411,27 @@ func TestSQL_realWorkerTextMemo_3643(t *testing.T) {
 	if _, err := run(count); !sqlsandbox.DeclinedValue(err) || scans() != 4 {
 		t.Errorf("after the file was written again: %v (scans %d), want a decline from a new read", err, scans())
 	}
+
+	// A check left out as remembered, and the table written again while
+	// the statement read it: nothing checked what it read, so it is
+	// declined; the next one reads again, over the new file.
+	const late = "SELECT count(*) FROM shop.late WHERE country = 'x'"
+	if _, err := run(late); err != nil {
+		t.Fatalf("late: %v", err)
+	}
+	before := scans()
+	after = func() {
+		after = nil
+		time.Sleep(10 * time.Millisecond)
+		writeSQLStarTable(t, f.root, "late", fmt.Sprintf(create, "late"), []string{"1", "abcd"})
+	}
+	_, err = run(late)
+	if !sqlsandbox.DeclinedValue(err) || !strings.Contains(err.Error(), "the files of shop.late changed while the statement read them") || scans() != before {
+		t.Errorf("a remembered check whose file changed during the statement: %v (scans %d, want %d), want a decline", err, scans(), before)
+	}
+	if _, err := run(late); err != nil || scans() != before+1 {
+		t.Errorf("the next statement: %v (scans %d), want an answer from a new read", err, scans())
+	}
 }
 
 // checkCountingRunner is the real runner, counting the text checks that read
@@ -414,6 +440,10 @@ func TestSQL_realWorkerTextMemo_3643(t *testing.T) {
 type checkCountingRunner struct {
 	sandboxRunner
 	sent *atomic.Int64
+	// after, when it holds a func, runs once a statement has run, before
+	// runSQL reads its end: a file written again then is one written while
+	// the statement read it.
+	after *func()
 }
 
 func (r checkCountingRunner) Reserve(ctx context.Context, user string) (sqlSlot, error) {
@@ -421,12 +451,13 @@ func (r checkCountingRunner) Reserve(ctx context.Context, user string) (sqlSlot,
 	if err != nil {
 		return nil, err
 	}
-	return checkCountingSlot{slot, r.sent}, nil
+	return checkCountingSlot{slot, r.sent, r.after}, nil
 }
 
 type checkCountingSlot struct {
 	sqlSlot
-	sent *atomic.Int64
+	sent  *atomic.Int64
+	after *func()
 }
 
 func (s checkCountingSlot) Run(ctx context.Context, job sqlsandbox.Job) (sqlsandbox.Result, error) {
@@ -439,5 +470,17 @@ func (s checkCountingSlot) Run(ctx context.Context, job sqlsandbox.Job) (sqlsand
 			return script, err
 		}
 	}
-	return s.sqlSlot.Run(ctx, job)
+	res, err := s.sqlSlot.Run(ctx, job)
+	if s.after != nil && *s.after != nil {
+		(*s.after)()
+	}
+	return res, err
+}
+
+// sqlTextScriptFor is the end of the views script plan writes for guards with
+// nothing remembered: what a test of the checks' text reads.
+func sqlTextScriptFor(guards []sqlTextGuard) string {
+	var m sqlTextMemo
+	_, script := m.plan(views.Input{}, "", guards, false)
+	return script
 }

@@ -97,3 +97,12 @@ func DeclinedBy(err error, what string) bool {
 	var q *QueryError
 	return errors.As(err, &q) && q.Check && strings.Contains(q.Message, what+" "+valueDeclinedMark)
 }
+
+// DeclineError is a decline the console raises itself, for a check whose
+// answer it knows without running it (#3643): what then ends with the same
+// mark as DeclineSQL's, so DeclinedValue and DeclinedBy read it as they read
+// the engine's, and read routing sends the statement to MySQL as the copy's
+// decision.
+func DeclineError(what string) error {
+	return &QueryError{Message: what + " " + valueDeclinedMark, Check: true}
+}

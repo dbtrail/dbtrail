@@ -3,7 +3,10 @@ package console
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"hash"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -20,8 +23,8 @@ import (
 // cannot change while the files under the view do not.
 //
 // What an answer depends on is its key (sqlTextPlanned.key): the views script
-// the check runs after, without its comment lines (the header says when it
-// was generated); the check itself (its view, columns and patterns); whether
+// the check runs after, without the comment block it opens with (which says
+// when it was generated); the check itself (its view, columns and patterns); whether
 // the session reads under PostgreSQL's rules; and every file the checked view
 // reads (views.Input.StateFiles), each by its path and its identity on disk
 // (baseFileID: device, inode, size, time of last write). A refresh publishes
@@ -40,6 +43,12 @@ import (
 // the statement fails as it did). Any other end of the run (memory run out,
 // time, a file replaced while it was read) is not an answer and is not
 // remembered.
+//
+// A check left out as remembered is not left unchecked: after the statement,
+// its files are looked at again, and if they are not the ones remembered the
+// statement ends declined (sqlsandbox.DeclineError), so under routing MySQL
+// answers it. The files of a check that ran and changed during the run make
+// an answer that is not stored.
 //
 // Safe for concurrent use; mu guards entries and tick, and is never held
 // while a file is looked at or a statement runs. Two statements that miss at
@@ -73,11 +82,35 @@ type sqlTextPlanned struct {
 	files, ids []string
 	// forced: a remembered decline, raised without reading.
 	forced bool
+	// skipped: remembered as finding nothing, so left out of the script.
+	// Its files are looked at again after the run (record): the statement
+	// read them, and nothing checked what it read if they changed.
+	skipped bool
 }
 
-// sqlTextPlan is the checks a statement's script holds, in its order.
+// sqlTextPlan is the checks a statement's script holds, in its order, with
+// the ones left out of it as remembered (sqlTextPlanned.skipped).
 type sqlTextPlan struct {
 	checks []sqlTextPlanned
+}
+
+// counts is how many checks the plan left out, raised without a read and
+// handed to the worker to read, for the statement's log line.
+func (p *sqlTextPlan) counts() (skipped, forced, run int) {
+	if p == nil {
+		return 0, 0, 0
+	}
+	for _, pc := range p.checks {
+		switch {
+		case pc.skipped:
+			skipped++
+		case pc.forced:
+			forced++
+		default:
+			run++
+		}
+	}
+	return skipped, forced, run
 }
 
 // plan writes the end of a views script that runs guards' checks, leaving out
@@ -111,16 +144,16 @@ func (m *sqlTextMemo) plan(in views.Input, script string, guards []sqlTextGuard,
 		}
 		if pc.key != "" {
 			if declined, ok := m.lookup(pc.key); ok {
-				if !declined {
-					continue
-				}
-				pc.forced = true
+				pc.skipped, pc.forced = !declined, declined
 			}
 		}
 		p.checks = append(p.checks, pc)
-		if pc.forced {
+		switch {
+		case pc.skipped:
+			continue
+		case pc.forced:
 			b.WriteString(sqlsandbox.DeclineSQL("true", c.what))
-			break
+			return p, b.String()
 		}
 		m.scans.Add(1)
 		b.WriteString(c.sql())
@@ -134,39 +167,62 @@ func (m *sqlTextMemo) plan(in views.Input, script string, guards []sqlTextGuard,
 // value. Anything else is not an answer. Only a check whose files are still
 // the ones it was planned over is remembered: a refresh between the plan and
 // the read would store the new files' answer under the old ones.
-func (m *sqlTextMemo) record(p *sqlTextPlan, err error) {
+//
+// It returns the statement's error, or, for a statement that ended with none,
+// a decline when the files of a check it left out as remembered are not the
+// ones remembered any more: the statement read files no check looked at, and
+// under routing MySQL answers it, as for a value found.
+func (m *sqlTextMemo) record(p *sqlTextPlan, err error) error {
 	if p == nil || len(p.checks) == 0 {
-		return
+		return err
 	}
 	declined := -1
 	if err != nil {
 		found := 0
 		for i, pc := range p.checks {
-			if sqlsandbox.DeclinedBy(err, pc.check.what) {
+			if !pc.skipped && sqlsandbox.DeclinedBy(err, pc.check.what) {
 				declined, found = i, found+1
 			}
 		}
 		if found != 1 {
-			return
+			var q *sqlsandbox.QueryError
+			if errors.As(err, &q) && q.Check {
+				slog.Debug("console: a text check's answer is not remembered: the error does not name exactly one of the statement's checks",
+					"checks_named", found)
+			}
+			return err
 		}
-	} else if p.checks[len(p.checks)-1].forced {
-		// A decline raised without a read cannot end in no error: whatever
-		// ran, it was not these checks.
-		return
+	} else {
+		if p.checks[len(p.checks)-1].forced {
+			// A decline raised without a read cannot end in no error: whatever
+			// ran, it was not these checks.
+			return err
+		}
+		for _, pc := range p.checks {
+			if pc.skipped && !slices.Equal(sqlTextFileIDs(pc.files), pc.ids) {
+				slog.Debug("console: a statement read files that changed after their text check was remembered; it is declined", "view", pc.check.view)
+				return sqlsandbox.DeclineError(fmt.Sprintf("the files of %s changed while the statement read them, after their text was last checked,", pc.check.label))
+			}
+		}
 	}
 	for i, pc := range p.checks {
 		if declined >= 0 && i > declined {
 			break
 		}
-		if pc.forced {
-			// Raised without a read: nothing new to remember.
+		if pc.forced || pc.skipped {
+			// Nothing new to remember.
 			continue
 		}
-		if pc.key == "" || !slices.Equal(sqlTextFileIDs(pc.files), pc.ids) {
+		if pc.key == "" {
+			continue
+		}
+		if !slices.Equal(sqlTextFileIDs(pc.files), pc.ids) {
+			slog.Debug("console: a text check's answer is not remembered: its files changed during the statement", "view", pc.check.view)
 			continue
 		}
 		m.store(pc.key, i == declined)
 	}
+	return err
 }
 
 func (m *sqlTextMemo) lookup(key string) (declined, ok bool) {
@@ -215,19 +271,16 @@ func sqlTextFileIDs(files []string) []string {
 	return ids
 }
 
-// sqlTextScriptDigest is the views script without its comment lines, with
-// the session's rules: what a check's answer depends on besides its own text
-// and its files. The comments say when and by which build the script was
-// generated, which changes nothing a view reads.
+// sqlTextScriptDigest is the views script without the comment block it
+// opens with, with the session's rules: what a check's answer depends on
+// besides its own text and its files. That block (views.Generate's header)
+// says when and by which build the script was generated, which changes
+// nothing a view reads. Every line after it is kept as it is, comments
+// included: a line that starts with -- further down can be inside a quoted
+// name or string, which is what the view reads.
 func sqlTextScriptDigest(script string, postgresRules bool) string {
 	h := sha256.New()
-	for line := range strings.SplitSeq(script, "\n") {
-		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "--") {
-			continue
-		}
-		h.Write([]byte(line))
-		h.Write([]byte{'\n'})
-	}
+	h.Write([]byte(sqlTextWithoutHeader(script)))
 	if postgresRules {
 		h.Write([]byte("\x00postgres rules"))
 	}

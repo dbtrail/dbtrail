@@ -221,27 +221,19 @@ func sqlTextCheck(narrowed views.Input, refs sqlsandbox.Refs) (string, []sqlText
 	return "", guards
 }
 
-// sqlTextDeclineSQL is the end of a routed statement's views script that
-// declines the statement when a guarded column holds a value that does not
-// qualify (sqlsandbox.DeclineSQL): one statement per view, which reads each
-// guarded column once and stops at the first such value. "" with no guard.
-func sqlTextDeclineSQL(guards []sqlTextGuard) string {
-	var b strings.Builder
-	for _, c := range sqlTextChecks(guards) {
-		b.WriteString(c.sql())
-	}
-	return b.String()
-}
-
-// sqlTextViewCheck is one statement of sqlTextDeclineSQL: the check of one
-// view, as sqlsandbox.DeclineSQL(cond, what).
+// sqlTextViewCheck is the check of one view at the end of a routed
+// statement's views script, as sqlsandbox.DeclineSQL(cond, what): it declines
+// the statement when a guarded column holds a value that does not qualify,
+// reading each guarded column once and stopping at the first such value.
+// label is the table's name as the check's text gives it.
 type sqlTextViewCheck struct {
-	view, cond, what string
+	view, label, cond, what string
 }
 
 func (c sqlTextViewCheck) sql() string { return sqlsandbox.DeclineSQL(c.cond, c.what) }
 
-// sqlTextChecks is sqlTextDeclineSQL's statements, in its order.
+// sqlTextChecks is one check per view the guards name, in their order; the
+// script runs them in this order (sqlTextMemo.plan writes it).
 func sqlTextChecks(guards []sqlTextGuard) []sqlTextViewCheck {
 	var order []string
 	byView := map[string][]sqlTextGuard{}
@@ -274,7 +266,7 @@ func sqlTextChecks(guards []sqlTextGuard) []sqlTextViewCheck {
 		}
 		what := fmt.Sprintf("a value in %s (%s) that the copy compares another way than MySQL (%s)",
 			byView[view][0].label, strings.Join(cols, ", "), strings.Join(kinds, "; "))
-		out = append(out, sqlTextViewCheck{view: view, cond: "EXISTS (SELECT 1 FROM " + view + " WHERE " + strings.Join(conds, " OR ") + ")", what: what})
+		out = append(out, sqlTextViewCheck{view: view, label: byView[view][0].label, cond: "EXISTS (SELECT 1 FROM " + view + " WHERE " + strings.Join(conds, " OR ") + ")", what: what})
 	}
 	return out
 }

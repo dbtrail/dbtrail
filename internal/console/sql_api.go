@@ -1740,7 +1740,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	if viewsRefusal == nil {
 		// What the text checks found, for the next statement over the
 		// same files (#3643).
-		s.sqlTextMemo.record(textPlan, err)
+		// A statement that read files changed since a check was left out
+		// as remembered ends declined.
+		err = s.sqlTextMemo.record(textPlan, err)
 	}
 	if err != nil {
 		if viewsRefusal != nil {
@@ -1784,8 +1786,12 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 		parent.add(*first)
 	}
 	parent.Wall = time.Since(wallStart)
+	// The text checks (#3643): left out as remembered, raised without a
+	// read, read.
+	textSkipped, textForced, textRun := textPlan.counts()
 	slog.Debug("console: sql statement phases", "user", user, "events", sqlMentionsEvents(statement),
-		"views_sql_bytes", len(viewsSQL), "phases_ms", sqlPhasesMS(parent, res.Phases))
+		"views_sql_bytes", len(viewsSQL), "phases_ms", sqlPhasesMS(parent, res.Phases),
+		"text_checks_skipped", textSkipped, "text_checks_forced", textForced, "text_checks_run", textRun)
 	for phase, d := range sqlPhases(parent, res.Phases) {
 		observe.ObserveSQLStatementPhase(phase, d)
 	}
