@@ -276,12 +276,13 @@ services:
         key=$$(printf '%s_%s' "$$v" "$$plat" | tr . _)
         eval "want=\$${SPATIAL_SHA_$$key:-}"
         # No SHA-256 for this version: nothing of it can be checked, so
-        # whatever an earlier run left for it goes.
+        # whatever an earlier run left for it goes, and the last line says so.
         if [ -z "$$want" ]; then
+          gonev=
           if [ -e "$$top/$$v" ] && rm -rf "$$top/$$v"; then
-            echo "removed $$v from the volume dbtrail-duckdb: this docker-compose.yml cannot check it"
+            gonev=" What an earlier run left for $$v was removed, since it could not be checked."
           fi
-          no "this image's DBTrail links DuckDB $$v, and this docker-compose.yml has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The docker-compose.yml of the release you run has it (docs/docker.md, Upgrading the stack)."
+          no "this image's DBTrail links DuckDB $$v, and this docker-compose.yml has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The docker-compose.yml of the release you run has it (docs/docker.md, Upgrading the stack).$$gonev"
         fi
         dir=$$top/$$v/$$plat
         file=$$dir/spatial.duckdb_extension

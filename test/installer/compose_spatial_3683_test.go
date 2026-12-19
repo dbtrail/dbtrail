@@ -527,11 +527,9 @@ func TestComposeSpatial_uncheckedFilesAreSaid(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(r.vol, "v9.9.10")); err == nil {
 		t.Error("a build with no SHA-256 here was left in the volume")
 	}
-	if !strings.Contains(r.out, "removed v9.9.10 from the volume dbtrail-duckdb: this docker-compose.yml cannot check it\n") {
-		t.Errorf("the removal is not said:\n%s", r.out)
-	}
-	if !strings.HasSuffix(r.lastLine(t), "(docs/docker.md, Upgrading the stack). "+spatialRuns) {
-		t.Errorf("last line: %s", r.lastLine(t))
+	// install.sh shows the last line only, so the removal is said there.
+	if got, want := r.lastLine(t), spatialLast+"warning: this image's DBTrail links DuckDB v9.9.10, and this docker-compose.yml has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The docker-compose.yml of the release you run has it (docs/docker.md, Upgrading the stack). What an earlier run left for v9.9.10 was removed, since it could not be checked. "+spatialRuns; got != want {
+		t.Errorf("last line:\n got %s\nwant %s", got, want)
 	}
 	r = runSpatial(t, sha(raw), spatialEnv{noBind: true, body: gz, prep: func(vol string) {
 		p := extPath(vol, "v1.0.0", "linux_amd64")
@@ -1012,7 +1010,7 @@ func TestInstaller_saysHowTheSpatialDownloadEnded(t *testing.T) {
 		{"made, not started yet", []string{"STUB_SPATIAL_STATE=false 0 0001-01-01T00:00:00Z", "STUB_SPATIAL_LOG=" + warned}, going},
 		{"ended without a word", []string{"STUB_SPATIAL_STATE=false 137 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_LOG=" + warned, "STUB_SPATIAL_RUN=removed DuckDB's spatial extension v1.0.0: this image's DBTrail links DuckDB v9.9.9"},
 			"!  the download of DuckDB's spatial extension ended without saying how (exit 137). To see why: cd %DIR% && docker compose logs duckdb-spatial"},
-		{"compose v1, no ps -a", []string{"STUB_PS_NO_ALL=1", "STUB_SPATIAL_STATE=false 0 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_RUN=" + added}, addedLine},
+		{"ps -a refused", []string{"STUB_PS_NO_ALL=1", "STUB_SPATIAL_STATE=false 0 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_RUN=" + added}, addedLine},
 		{"no container", []string{"STUB_SPATIAL_CID=", "STUB_SPATIAL_LOG=" + added},
 			"!  could not tell how the download of DuckDB's spatial extension went. To see it: cd %DIR% && docker compose logs duckdb-spatial"},
 		{"docker inspect fails", []string{"STUB_SPATIAL_STATE=", "STUB_SPATIAL_LOG=" + added},

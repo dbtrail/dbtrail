@@ -836,8 +836,8 @@ fi
 # one. Running (or not started yet): still downloading, with the command
 # that shows its end. Ended: only the lines since it last started are read,
 # and their last marked line says how it ended; none means it died before
-# saying (out of memory, say), and its exit code is named. Compose v1 has no
-# `ps -a`; its `ps` lists ended containers too. An installation for
+# saying (out of memory, say), and its exit code is named. If `ps -a` is
+# refused (an older Compose), plain `ps` is asked. An installation for
 # PostgreSQL servers does not download it, and nothing is said.
 if [ -n "$SPATIAL" ] && [ "$FOR" = mysql ]; then
   sp_logs="cd ${DIR} && ${COMPOSE} logs duckdb-spatial"

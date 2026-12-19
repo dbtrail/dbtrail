@@ -22,8 +22,7 @@ import (
 // config --images` prints STUB_IMAGES; `docker compose config -q` fails with
 // STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. The
 // duckdb-spatial service's container (#3683): `docker compose ps -q` prints
-// STUB_SPATIAL_CID, and `ps -a` fails as compose v1's does with
-// STUB_PS_NO_ALL; `docker inspect` prints STUB_SPATIAL_STATE ("running
+// STUB_SPATIAL_CID, and `ps -a` is refused with STUB_PS_NO_ALL; `docker inspect` prints STUB_SPATIAL_STATE ("running
 // exit-code started-at") or fails when it is empty; `docker logs --since T`
 // prints STUB_SPATIAL_RUN, the lines of the run that started at T, when T is
 // STUB_SPATIAL_SINCE, and the whole log, STUB_SPATIAL_LOG, otherwise. Unset,
