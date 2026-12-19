@@ -38,9 +38,9 @@ func assertHeldIsCounted(t *testing.T, k *tailKeeper) {
 }
 
 // TestTailRefusal_3699: a refused tail lets its memory go, so the budget
-// counts what is held; and the refusal stands while statements ask for the
-// table, until its next cut, instead of being forgotten after idle and built
-// again from the index to be refused again.
+// counts what is held. The refusal itself is still forgotten after idle, as
+// before: some refusals pass (a budget others held, a slow read), and that is
+// their retry.
 func TestTailRefusal_3699(t *testing.T) {
 	ctx := context.Background()
 	orders, customers := keeperTable("orders"), keeperTable("customers")
@@ -85,8 +85,13 @@ func TestTailRefusal_3699(t *testing.T) {
 		f := &fakeIndex{}
 		k, before := refusedAtWrite(t, f, tailBudget{Keys: 100, Bytes: 2500})
 		assertHeldIsCounted(t, k)
-		// Its 2000 bytes are free: another table's 2000 fit, and the tails
-		// together stay within 2500.
+		// Its files stay while a statement may still read them (keepOld).
+		if err := statChain(t, before[ko], false); err != nil {
+			t.Errorf("a refused tail's file was removed at once: %v", err)
+		}
+		// Another table's 2000 bytes are admitted (they were before the fix
+		// too, the budget counting none for orders); what the fix changes is
+		// that the tails then really hold within 2500: assertHeldIsCounted.
 		f.add("customers", "1")
 		f.add("customers", "2")
 		if got := settled(t, ctx, k, orders, customers); len(got) != 1 || fileKeys(t, got[kc].Paths) != 2 {
@@ -128,42 +133,6 @@ func TestTailRefusal_3699(t *testing.T) {
 		}
 	})
 
-	t.Run("a refusal stands while statements ask, past idle, with no new read of the index", func(t *testing.T) {
-		f := &fakeIndex{}
-		k, _ := refusedAtWrite(t, f, tailBudget{Keys: 100})
-		refused, fills := k.tables[ko], f.fills
-		for range 6 { // two hours, past the hour of idle
-			clock = clock.Add(20 * time.Minute)
-			if got := settled(t, ctx, k, orders); len(got) != 0 {
-				t.Fatalf("a refused table served again over the same cut: %+v", got[ko])
-			}
-			if k.tables[ko] != refused || k.builds[ko] != nil {
-				t.Fatalf("the refusal was forgotten and the tail built again (entry %p, was %p; build %+v)", k.tables[ko], refused, k.builds[ko])
-			}
-		}
-		if f.fills != fills {
-			t.Fatalf("the index was read %d more times for a refused table", f.fills-fills)
-		}
-	})
-
-	t.Run("a refusal over a changed definition stands while statements ask", func(t *testing.T) {
-		f := &fakeIndex{changed: map[string]string{ko: "ALTER TABLE"}}
-		f.add("orders", "1")
-		k := newKeeper(f, tailBudget{Keys: 100})
-		settled(t, ctx, k, orders)
-		refused := k.tables[ko]
-		if refused == nil || refused.refused != "ALTER TABLE" {
-			t.Fatalf("not refused: %+v", refused)
-		}
-		for range 6 {
-			clock = clock.Add(20 * time.Minute)
-			settled(t, ctx, k, orders)
-			if k.tables[ko] != refused {
-				t.Fatal("the refusal was forgotten and made again (and said again)")
-			}
-		}
-	})
-
 	t.Run("a refused table no statement asks for is forgotten", func(t *testing.T) {
 		for _, byTidy := range []bool{false, true} {
 			f := &fakeIndex{}
@@ -178,6 +147,46 @@ func TestTailRefusal_3699(t *testing.T) {
 			if _, ok := k.tables[ko]; ok {
 				t.Fatalf("tidy %v: a refusal no statement asked for is kept", byTidy)
 			}
+		}
+	})
+
+	t.Run("a build's catch-up that froze its tail, then met another case of its name, is refused for the case", func(t *testing.T) {
+		gate := make(chan struct{})
+		f := &fakeIndex{fillGate: map[string]chan struct{}{ko: gate}}
+		f.add("orders", "1")
+		k := newKeeper(f, tailBudget{Keys: 2})
+		k.src = &foldingIndex{f}
+		if _, err := k.refresh(ctx, []views.BaselineTable{orders}); err != nil { // the build reads up to event 1
+			t.Fatal(err)
+		}
+		f.add("orders", "2")
+		f.add("orders", "3") // the catch-up's first page: 3 keys, over 2, frozen
+		f.add("Orders", "4") // its second page: another case of the name
+		if _, err := k.refresh(ctx, []views.BaselineTable{customers}); err != nil { // moves the cursor to 4
+			t.Fatal(err)
+		}
+		close(gate)
+		k.settle()
+		k.mu.Lock()
+		e, b := k.tables[ko], k.builds[ko]
+		k.mu.Unlock()
+		if e == nil {
+			t.Fatalf("the build was not installed (build %+v)", b)
+		}
+		if !strings.Contains(e.refused, "another case") || e.frozen || e.tail != nil {
+			t.Fatalf("refused %q, frozen %v, tail %v; want refused for the case, not frozen, its tail let go", e.refused, e.frozen, e.tail)
+		}
+		assertHeldIsCounted(t, k)
+	})
+
+	t.Run("install over a frozen entry with no tail does not panic", func(t *testing.T) {
+		k := newKeeper(&fakeIndex{}, tailBudget{Keys: 100})
+		e := &tailEntry{table: orders, cut: tailCutOf(orders), frozen: true, frozenWhy: "over a budget", refused: "the index names it in another case than its copy"}
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		k.install(ko, e)
+		if e.refused == "" || e.tail != nil {
+			t.Fatalf("refused %q tail %v", e.refused, e.tail)
 		}
 	})
 

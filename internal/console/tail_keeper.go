@@ -551,14 +551,6 @@ func (k *tailKeeper) refreshLocked(ctx context.Context, tables []views.BaselineT
 		began := k.now()
 		e := k.entryFor(key, t, changed[key])
 		pruned += k.now().Sub(began)
-		if r := k.tables[key]; r != nil && r.refused != "" {
-			// Asked for too (#3699): its refusal stands while statements
-			// ask, until its next cut, instead of being forgotten after
-			// idle and built again from the index to be refused again.
-			// Read from the map, not e: a table whose definition changed
-			// has its refusal there and no entry from entryFor.
-			r.used = k.now()
-		}
 		if e == nil || e.refused != "" {
 			continue
 		}
@@ -937,7 +929,7 @@ func (k *tailKeeper) install(key string, e *tailEntry) {
 		// again now, under the lock, against what they hold.
 		why, judged = k.overBudgetLocked(key, e.tail), true
 	}
-	if judged && why != "" && e.tail.Keys() <= k.budget.Keys {
+	if judged && why != "" && e.tail != nil && e.tail.Keys() <= k.budget.Keys {
 		// Over a budget with its keys within theirs: the bytes budget
 		// (judge asks the keys first).
 		e.roomNeed = e.tail.Bytes()
@@ -1371,13 +1363,16 @@ func (k *tailKeeper) heldBytesLocked(except string) int64 {
 // its files retired (#3699): nothing reads a refused tail, and the bytes
 // budget counts none for it (heldBytesLocked), so one kept would be memory
 // held that no budget sees. Callers read what they need of the tail before
-// (install: roomNeed).
+// (install: roomNeed). A frozen tail refused (a build's catch-up froze it,
+// then met another case of its name) is no longer frozen: install would
+// otherwise take the budget that froze it for the reason, over a tail that
+// is gone.
 func (k *tailKeeper) refuse(e *tailEntry, why string) {
 	if e.refused != "" {
 		return
 	}
 	e.refused = why
-	e.tail = nil
+	e.tail, e.frozen, e.frozenWhy = nil, false, ""
 	k.retire(e)
 	slog.Info("Engine Routing: a table has no tail; statements over it read the copy as of its snapshot",
 		"table", e.table.Schema+"."+e.table.Table, "reason", why)
