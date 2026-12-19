@@ -147,6 +147,30 @@ newest first, each change in its own transaction, and shows it in a read-only
 box with a Copy button. Nothing is run: there is no button that runs SQL, and
 the plugin has no way to run it.
 
+What the undo SQL does, before you run it:
+
+- Undoing a change puts the whole row back to how it was before that change,
+  including any later changes to that row. When the list shows a newer change
+  to a selected row that is not selected, the History view names it next to
+  the SQL.
+- One change per row. Each change is undone by its own request to DBTrail,
+  and the plugin cannot tell the order two changes to one row were applied in
+  (two can share a timestamp, which is when a statement started). A change to
+  a row that already has a selected change cannot be selected, and the plugin
+  refuses such a request. To undo several changes to one row in the right
+  order, use Restore in the DBTrail console. Changes to a table without a
+  primary key count as one row per table. An UPDATE that changed a row's key
+  is listed under its old key, so the plugin sees the row before it and after
+  it as two rows.
+- Each change is its own transaction. If one fails, the ones above it are
+  already applied: check the table before running the rest again.
+- If DBTrail writes no statement for a selected change (for example a row of a
+  MariaDB system-versioned table it skips), or no longer finds it, the plugin
+  generates nothing for the selection and says which change and why.
+- The list carries the DBTrail server it was read from. If the server that
+  records the database is a different one when you generate the SQL, the
+  plugin refuses and asks you to reload the list.
+
 It needs DBTrail's history token, from a DBTrail release after 0.172.0
 (0.172.0 and earlier have none). DBTrail's chart keeps it in its release
 Secret under the key `history-token`. Copy it into the plugin's namespace

@@ -32,6 +32,10 @@ import {
   InstanceRef,
   keyOnlyText,
   MAX_UNDO,
+  newerChanges,
+  pressShowText,
+  rowKey,
+  sameRowText,
   undoNoteText,
 } from './api';
 
@@ -169,6 +173,9 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
   const [cursors, setCursors] = useState<string[]>([]);
   const [open, setOpen] = useState<string | null>(null);
   const [selected, setSelected] = useState<Map<string, HistoryEvent>>(new Map());
+  // The DBTrail server the selected changes were listed from. The undo
+  // sends it, and the plugin refuses if it no longer records the database.
+  const [selServer, setSelServer] = useState('');
   const before = cursors.length > 0 ? cursors[cursors.length - 1] : undefined;
   const configured = history?.configured === true;
 
@@ -179,7 +186,8 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
     retry: false,
   });
   const undo = useMutation({
-    mutationFn: (events: HistoryEvent[]) => generateUndo(pluginFetch, instance, events),
+    mutationFn: ({ server, events }: { server: string; events: HistoryEvent[] }) =>
+      generateUndo(pluginFetch, instance, server, events),
   });
 
   if (!configured) return <HistoryNotSetUp history={history} />;
@@ -191,13 +199,23 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
     setOpen(null);
     undo.reset();
   };
+  const listServer = page.isSuccess ? page.data.server_id : '';
   const toggle = (e: HistoryEvent) => {
-    const next = new Map(selected);
+    // A list read from another server than the selection's starts a new
+    // selection: one undo is for one server's changes.
+    const next = selServer === listServer ? new Map(selected) : new Map<string, HistoryEvent>();
     if (next.has(e.anchor)) next.delete(e.anchor);
     else next.set(e.anchor, e);
     setSelected(next);
+    setSelServer(listServer);
     undo.reset();
   };
+  // The selection as this list sees it: none when it was made on a list
+  // from another server, so no box of this list is held by it.
+  const onList = selServer === listServer ? selected : new Map<string, HistoryEvent>();
+  const selectedRows = new Set([...onList.values()].map(rowKey));
+  const rowTaken = (e: HistoryEvent) => !onList.has(e.anchor) && selectedRows.has(rowKey(e));
+  const edited = JSON.stringify(draft) !== JSON.stringify(applied);
   const set = (k: keyof HistoryFilters) => (ev: { target: { value: string } }) =>
     setDraft({ ...draft, [k]: ev.target.value });
   const shrink = { inputLabel: { shrink: true } };
@@ -225,6 +243,11 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
         <Button variant="outlined" onClick={apply}>
           Show
         </Button>
+        {edited ? (
+          <Typography variant="body2" color="text.secondary">
+            {pressShowText}
+          </Typography>
+        ) : null}
       </Stack>
 
       {page.isPending ? (
@@ -265,7 +288,7 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
               <TableBody>
                 {page.data.events.map((e) => {
                   const isOpen = open === e.anchor;
-                  const isSelected = selected.has(e.anchor);
+                  const isSelected = onList.has(e.anchor);
                   return (
                     <Fragment key={e.anchor}>
                       <TableRow>
@@ -273,7 +296,7 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
                           <Checkbox
                             size="small"
                             checked={isSelected}
-                            disabled={!isSelected && selected.size >= MAX_UNDO}
+                            disabled={!isSelected && (onList.size >= MAX_UNDO || rowTaken(e))}
                             onChange={() => toggle(e)}
                             slotProps={{ input: { 'aria-label': `select the change at ${e.anchor}` } }}
                           />
@@ -305,6 +328,11 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
               </TableBody>
             </Table>
           )}
+          {page.data.events.some(rowTaken) ? (
+            <Typography variant="body2" color="text.secondary">
+              {sameRowText}
+            </Typography>
+          ) : null}
           <Stack direction="row" spacing={1}>
             {cursors.length > 0 ? (
               <Button size="small" onClick={() => setCursors(cursors.slice(0, -1))}>
@@ -324,7 +352,7 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
         <Button
           variant="contained"
           disabled={selected.size === 0 || undo.isPending}
-          onClick={() => undo.mutate([...selected.values()])}
+          onClick={() => undo.mutate({ server: selServer, events: [...selected.values()] })}
         >
           Generate undo SQL{selected.size > 0 ? ` (${selected.size})` : ''}
         </Button>
@@ -339,6 +367,11 @@ export const HistoryView = ({ pluginFetch, instance, history }: Props) => {
       {undo.isSuccess ? (
         <Stack spacing={1}>
           <Alert severity="info">{undoNoteText}</Alert>
+          {newerChanges(page.isSuccess ? page.data.events : [], [...selected.values()]).map((w, i) => (
+            <Alert severity="warning" key={`newer-${i}`}>
+              {w}
+            </Alert>
+          ))}
           {(undo.data.warnings ?? []).map((w) => (
             <Alert severity="warning" key={w}>
               {w}

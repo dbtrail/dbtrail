@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const instanceQuery = "namespace=ns&instance=db"
@@ -103,6 +106,9 @@ func TestHistoryEventsPinsServer(t *testing.T) {
 	}
 	if strings.Contains(body, "billing_secret") || strings.Contains(body, "default_server") {
 		t.Fatalf("another server's rows: %s", body)
+	}
+	if resp.ServerID != "id1" {
+		t.Errorf("server id %q", resp.ServerID)
 	}
 	if resp.Server != "shop" || resp.Family != familyMySQL || len(resp.Events) != 1 || resp.Events[0].TableName != "orders" {
 		t.Fatalf("answer: %+v", resp)
@@ -282,6 +288,16 @@ func TestHistoryEventsNoSingleMatch(t *testing.T) {
 			}
 			if strings.Contains(body, "billing_secret") || strings.Contains(body, "default_server") {
 				t.Fatalf("another database's rows: %s", body)
+			}
+			h.noHistoryAsked(t)
+			// The undo route refuses the same way, even with the id of
+			// another server in its body.
+			for _, server := range []string{"id1", "id2", ""} {
+				code, _, body = h.undo(t, instanceQuery, "tok", undoJSONFrom(server, undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders", PKValues: "1"}),
+					map[string]string{"X-Bintrail-Server": "id2"})
+				if code != c.code || !strings.Contains(errorOf(t, body), c.want) {
+					t.Fatalf("undo with %q: code %d: %s", server, code, body)
+				}
 			}
 			h.noHistoryAsked(t)
 		})
@@ -465,21 +481,25 @@ func TestHistoryEventsPostgres(t *testing.T) {
 	}
 }
 
-func undoJSON(events ...undoEvent) string {
-	b, _ := json.Marshal(map[string]any{"events": events})
+// undoJSON is the tab's undo body for a list read from the harness's
+// server, id1.
+func undoJSON(events ...undoEvent) string { return undoJSONFrom("id1", events...) }
+
+func undoJSONFrom(server string, events ...undoEvent) string {
+	b, _ := json.Marshal(map[string]any{"server_id": server, "events": events})
 	return string(b)
 }
 
-// The undo script: newest first, each change once, always for the matched
+// The undo script: changes to different rows newest first, each change once, always for the matched
 // server, whatever the client sends; and it is only text.
 func TestHistoryUndo(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	twoServers(h)
-	body := `{"server":"id2","X-Bintrail-Server":"id2","events":[` +
-		`{"anchor":"2026-12-19T10:00:00.5Z|7","schema":"shop","table":"orders","server":"id2"},` +
-		`{"anchor":"2026-12-19T11:00:00Z|3","schema":"shop","table":"items"},` +
-		`{"anchor":"2026-12-19T10:00:00.5Z|8","schema":"shop","table":"orders"},` +
-		`{"anchor":"2026-12-19T11:00:00Z|3","schema":"shop","table":"items"}]}`
+	body := `{"server_id":"id1","server":"id2","X-Bintrail-Server":"id2","events":[` +
+		`{"anchor":"2026-12-19T10:00:00.5Z|7","schema":"shop","table":"orders","pk_values":"7","server":"id2"},` +
+		`{"anchor":"2026-12-19T11:00:00Z|3","schema":"shop","table":"items","pk_values":"7"},` +
+		`{"anchor":"2026-12-19T10:00:00.5Z|8","schema":"shop","table":"orders","pk_values":"8"},` +
+		`{"anchor":"2026-12-19T11:00:00Z|3","schema":"shop","table":"items","pk_values":"7"}]}`
 	code, resp, out := h.undo(t, instanceQuery+"&server=id2", "tok", body, map[string]string{"X-Bintrail-Server": "id2"})
 	if code != http.StatusOK {
 		t.Fatalf("code %d: %s", code, out)
@@ -517,7 +537,7 @@ func TestHistoryUndoBadRequests(t *testing.T) {
 	ok := undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders"}
 	many := make([]undoEvent, historyMaxUndo+1)
 	for i := range many {
-		many[i] = undoEvent{Anchor: fmt.Sprintf("2026-12-19T10:00:00Z|%d", i+1), Schema: "shop", Table: "orders"}
+		many[i] = undoEvent{Anchor: fmt.Sprintf("2026-12-19T10:00:00Z|%d", i+1), Schema: "shop", Table: "orders", PKValues: fmt.Sprint(i + 1)}
 	}
 	for _, c := range []struct{ name, body, want string }{
 		{"empty body", ``, "not a list of changes"},
@@ -550,8 +570,8 @@ func TestHistoryUndoAllOrNothing(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	h.dt.history.recoverFail = "2026-12-19T10:00:00Z|1"
 	out := h.undoBody(t, "tok", undoJSON(
-		undoEvent{Anchor: "2026-12-19T11:00:00Z|2", Schema: "shop", Table: "orders"},
-		undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders"},
+		undoEvent{Anchor: "2026-12-19T11:00:00Z|2", Schema: "shop", Table: "orders", PKValues: "2"},
+		undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders", PKValues: "1"},
 	), http.StatusBadGateway)
 	if !strings.Contains(errorOf(t, out), "answered 500 to POST /api/recover: the index is down") || strings.Contains(out, "BEGIN") {
 		t.Fatalf("%s", out)
@@ -729,8 +749,8 @@ func TestHistoryUndoNotFoundAndCascade(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	h.dt.history.recoverEmpty = "2026-12-19T10:00:00Z|1"
 	out := h.undoBody(t, "tok", undoJSON(
-		undoEvent{Anchor: "2026-12-19T11:00:00Z|2", Schema: "shop", Table: "orders"},
-		undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders"},
+		undoEvent{Anchor: "2026-12-19T11:00:00Z|2", Schema: "shop", Table: "orders", PKValues: "2"},
+		undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders", PKValues: "1"},
 	), http.StatusConflict)
 	if msg := errorOf(t, out); !strings.Contains(msg, "DBTrail did not find the selected change on shop.orders at 2026-12-19T10:00:00Z|1") || strings.Contains(out, "BEGIN") {
 		t.Fatalf("%s", out)
@@ -776,4 +796,207 @@ func TestHistoryScreenTexts(t *testing.T) {
 	}, false)
 	show("not set up", func(h *harness) { h.srv.history = nil }, false)
 	show("undo not found", func(h *harness) { h.dt.history.recoverEmpty = "2026-12-19T10:00:00Z|1" }, true)
+}
+
+// Two selected changes to one row are refused: the plugin cannot tell the
+// order the database applied them in. Other rows go through.
+func TestHistoryUndoOneChangePerRow(t *testing.T) {
+	ev := func(anchor, schema, table, pk string) undoEvent {
+		return undoEvent{Anchor: anchor, Schema: schema, Table: table, PKValues: pk}
+	}
+	for _, c := range []struct {
+		name   string
+		events []undoEvent
+		code   int
+		want   string
+	}{
+		{"one row twice", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7"),
+			ev("2026-12-19T10:00:00Z|2", "shop", "orders", "7"),
+		}, http.StatusBadRequest, errSameRow},
+		{"one row twice, among others", []undoEvent{
+			ev("2026-12-19T09:00:00Z|5", "shop", "items", "7"),
+			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7|a"),
+			ev("2026-12-19T11:00:00Z|9", "shop", "orders", "7|a"),
+		}, http.StatusBadRequest, errSameRow},
+		{"no row key, same table", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "log", ""),
+			ev("2026-12-19T10:00:01Z|2", "shop", "log", ""),
+		}, http.StatusBadRequest, "The selected changes to shop.log carry no row key"},
+		{"the same change twice", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7"),
+			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7"),
+		}, http.StatusOK, ""},
+		{"same key, other table", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7"),
+			ev("2026-12-19T10:00:00Z|2", "shop", "items", "7"),
+		}, http.StatusOK, ""},
+		{"same key, other schema", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7"),
+			ev("2026-12-19T10:00:00Z|2", "shop2", "orders", "7"),
+		}, http.StatusOK, ""},
+		{"keys of two columns", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "orders", "7|a"),
+			ev("2026-12-19T10:00:00Z|2", "shop", "orders", "7|b"),
+		}, http.StatusOK, ""},
+		{"no row key, one change each", []undoEvent{
+			ev("2026-12-19T10:00:00Z|1", "shop", "log", ""),
+			ev("2026-12-19T10:00:00Z|2", "shop", "log2", ""),
+		}, http.StatusOK, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "percona-xtradb-cluster")
+			code, resp, body := h.undo(t, instanceQuery, "tok", undoJSON(c.events...), nil)
+			if code != c.code {
+				t.Fatalf("code %d: %s", code, body)
+			}
+			if c.code != http.StatusOK {
+				if msg := errorOf(t, body); !strings.Contains(msg, c.want) {
+					t.Fatalf("%s", msg)
+				}
+				h.noHistoryAsked(t)
+				t.Logf("refusal: %s", errorOf(t, body))
+				return
+			}
+			if want := len(slices.CompactFunc(slices.Clone(c.events), func(a, b undoEvent) bool { return a.Anchor == b.Anchor })); resp.Changes != want {
+				t.Errorf("changes %d, want %d", resp.Changes, want)
+			}
+		})
+	}
+}
+
+// An undo for a list read from another DBTrail server than the one that
+// records the database now is refused; the plugin asks nothing of either.
+func TestHistoryUndoServerChanged(t *testing.T) {
+	one := undoEvent{Anchor: "2026-12-19T10:00:00Z|1", Schema: "shop", Table: "orders", PKValues: "1"}
+	for _, c := range []struct {
+		name   string
+		server string
+		set    func(h *harness)
+	}{
+		{"another server's id", "id2", nil},
+		{"no id", "", nil},
+		{"an id with a space", "id1 ", nil},
+		{"the server was replaced", "id1", func(h *harness) {
+			h.dt.servers = []dbtrailServer{{ID: "id9", Name: "shop", HasSource: true, SourceHost: "db-haproxy.ns.svc"}}
+			h.dt.history.events["id9"] = []map[string]any{}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "percona-xtradb-cluster")
+			twoServers(h)
+			if c.set != nil {
+				c.set(h)
+			}
+			code, _, body := h.undo(t, instanceQuery, "tok", undoJSONFrom(c.server, one), nil)
+			if code != http.StatusConflict || errorOf(t, body) != "the DBTrail server for this database changed; reload the list" {
+				t.Fatalf("code %d: %s", code, body)
+			}
+			h.noHistoryAsked(t)
+		})
+	}
+	// The id the list carries is the one the undo goes to.
+	h := newHarness(t, "percona-xtradb-cluster")
+	twoServers(h)
+	_, page, _ := h.historyGet(t, instanceQuery, "tok", nil)
+	code, _, body := h.undo(t, instanceQuery, "tok", undoJSONFrom(page.ServerID, one), nil)
+	if code != http.StatusOK {
+		t.Fatalf("code %d: %s", code, body)
+	}
+}
+
+// A change DBTrail finds and writes no statement for fails the whole undo,
+// with DBTrail's reason.
+func TestHistoryUndoNoStatement(t *testing.T) {
+	const skipped = "2026-12-19T10:00:00Z|1"
+	for _, c := range []struct {
+		name, raw string
+		want      string
+	}{
+		{"system-versioned", `{"sql":"BEGIN;\n\n-- [1] reverse UPDATE on shop.orders pk=1 at 2026-12-19 10:00:00\n` +
+			`-- skipped, system-versioned table: a history version, not the current row\nCOMMIT;\n","statement_count":0,"row_count":1}`,
+			"DBTrail cannot undo the selected change on shop.orders at 2026-12-19T10:00:00Z|1: skipped, system-versioned table: a history version, not the current row. No undo SQL"},
+		{"reason in the warnings", `{"sql":"BEGIN;\nCOMMIT;\n","statement_count":0,"row_count":1,"warnings":["nothing to reverse."]}`,
+			"10:00:00Z|1: nothing to reverse. No undo SQL"},
+		{"no reason", `{"sql":"","statement_count":0,"row_count":1}`,
+			"DBTrail wrote no statement for it and gave no reason. No undo SQL"},
+		{"no statement count", `{"sql":"BEGIN;\nCOMMIT;\n","row_count":1}`, "DBTrail wrote no statement for it"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, "percona-xtradb-cluster")
+			h.dt.history.recoverRaw = map[string]string{skipped: c.raw}
+			out := h.undoBody(t, "tok", undoJSON(
+				undoEvent{Anchor: "2026-12-19T11:00:00Z|2", Schema: "shop", Table: "orders", PKValues: "2"},
+				undoEvent{Anchor: skipped, Schema: "shop", Table: "orders", PKValues: "1"},
+			), http.StatusConflict)
+			msg := errorOf(t, out)
+			if !strings.Contains(msg, c.want) || strings.Contains(out, "BEGIN") {
+				t.Fatalf("%s", msg)
+			}
+			t.Logf("refusal: %s", msg)
+		})
+	}
+}
+
+// A 200 from DBTrail without the script or its row count is not its answer.
+func TestHistoryUndoNotAPI(t *testing.T) {
+	const ev = "2026-12-19T10:00:00Z|1"
+	for _, raw := range []string{
+		`{}`,
+		`{"statement_count":1,"row_count":1}`,
+		`{"sql":"BEGIN;\nCOMMIT;\n","statement_count":1}`,
+		`{"sql":null,"row_count":1}`,
+		`{"servers":[]}`,
+	} {
+		h := newHarness(t, "percona-xtradb-cluster")
+		h.dt.history.recoverRaw = map[string]string{ev: raw}
+		out := h.undoBody(t, "tok", undoJSON(undoEvent{Anchor: ev, Schema: "shop", Table: "orders", PKValues: "1"}), http.StatusBadGateway)
+		if !strings.Contains(errorOf(t, out), "is not its API to POST /api/recover") {
+			t.Errorf("%s: %s", raw, out)
+		}
+	}
+}
+
+// More changes with no cursor to ask for them is not DBTrail's answer: the
+// list would end there with no sign of the rest.
+func TestHistoryEventsMoreWithoutCursor(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.dt.history.eventsRaw = `{"events":[],"has_more":true}`
+	code, _, body := h.historyGet(t, instanceQuery, "tok", nil)
+	if code != http.StatusBadGateway || !strings.Contains(errorOf(t, body), "is not its API to GET /api/events") {
+		t.Fatalf("code %d: %s", code, body)
+	}
+	h.dt.history.eventsRaw = `{"events":[],"has_more":true,"next_before":"2026-12-19T10:00:00Z|1"}`
+	code, resp, body := h.historyGet(t, instanceQuery, "tok", nil)
+	if code != http.StatusOK || !resp.HasMore || resp.NextBefore != "2026-12-19T10:00:00Z|1" {
+		t.Fatalf("code %d: %s", code, body)
+	}
+	h.dt.history.eventsRaw = `{"events":[],"has_more":false}`
+	if code, resp, body = h.historyGet(t, instanceQuery, "tok", nil); code != http.StatusOK || resp.HasMore {
+		t.Fatalf("code %d: %s", code, body)
+	}
+}
+
+// DBTrail answering after the plugin's deadline is a 504 that says so.
+func TestHistoryTimeout(t *testing.T) {
+	// The handler holds the answer until the test ends: a POST whose body
+	// it does not read never sees the client leave.
+	release := make(chan struct{})
+	ds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer ds.Close()
+	defer close(release)
+	c := newHistoryClient(ds.URL, "hist")
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var out map[string]any
+	err := c.do(ctx, http.MethodPost, "/api/recover", "id1", nil, map[string]string{"event": "x"}, &out)
+	var se *statusError
+	if !errors.As(err, &se) || se.status != http.StatusGatewayTimeout || !strings.Contains(se.message, "waiting for DBTrail's web interface") {
+		t.Fatalf("%v", err)
+	}
 }

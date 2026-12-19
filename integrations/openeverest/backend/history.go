@@ -506,7 +506,11 @@ func toHistoryEvent(e dbtrailEvent) (historyEvent, bool) {
 
 // historyEventsResponse is the tab's page of changes.
 type historyEventsResponse struct {
-	Server     string         `json:"server"`
+	Server string `json:"server"`
+	// ServerID is the DBTrail server the list was read from. The tab sends
+	// it back with an undo, which is refused if the plugin now matches
+	// another server: the selected changes would be another database's.
+	ServerID   string         `json:"server_id"`
 	Family     string         `json:"family"`
 	Events     []historyEvent `json:"events"`
 	HasMore    bool           `json:"has_more"`
@@ -551,6 +555,13 @@ func (s *server) handleHistoryEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.history.notAPI("GET /api/events"))
 		return
 	}
+	if page.HasMore && page.NextBefore == "" {
+		// More changes and no way to ask for them: the list would end
+		// there with no sign of the rest.
+		log.Printf("dbtrail GET /api/events: has_more without next_before")
+		writeError(w, s.history.notAPI("GET /api/events"))
+		return
+	}
 	events := make([]historyEvent, 0, len(*page.Events))
 	for _, e := range *page.Events {
 		ev, ok := toHistoryEvent(e)
@@ -562,21 +573,26 @@ func (s *server) handleHistoryEvents(w http.ResponseWriter, r *http.Request) {
 		events = append(events, ev)
 	}
 	writeJSON(w, http.StatusOK, historyEventsResponse{
-		Server: hs.name, Family: hs.family, Events: events,
+		Server: hs.name, ServerID: hs.id, Family: hs.family, Events: events,
 		HasMore: page.HasMore, NextBefore: page.NextBefore, Warnings: page.Warnings, Notes: page.Notes,
 	})
 }
 
-// undoRequest is the tab's POST /api/history/undo body: the changes the user
-// selected, each named by DBTrail's anchor with its schema and table.
+// undoRequest is the tab's POST /api/history/undo body: the DBTrail server
+// the list was read from, and the changes the user selected, each named by
+// DBTrail's anchor with its schema, table and row key.
 type undoRequest struct {
-	Events []undoEvent `json:"events"`
+	ServerID string      `json:"server_id"`
+	Events   []undoEvent `json:"events"`
 }
 
 type undoEvent struct {
 	Anchor string `json:"anchor"`
 	Schema string `json:"schema"`
 	Table  string `json:"table"`
+	// PKValues is the row's key as DBTrail lists it. It only tells two
+	// selected changes to one row apart; it is not sent to DBTrail.
+	PKValues string `json:"pk_values"`
 }
 
 // undoResponse is the undo script. Nothing in it was run.
@@ -588,13 +604,22 @@ type undoResponse struct {
 	Notes          []string `json:"notes,omitempty"`
 }
 
-// parseUndo reads and checks the tab's undo request, and returns its
-// changes newest first, each once.
-func parseUndo(w http.ResponseWriter, r *http.Request) ([]undoEvent, error) {
+// errSameRow is the refusal of two selected changes to one row. Each change
+// is undone by its own DBTrail call, and the plugin cannot tell their order:
+// two changes to one row can share a timestamp, which is when a statement
+// started, not the order the database applied them in. DBTrail orders the
+// changes of one script by the binary log, so one Restore there undoes them
+// in the right order.
+const errSameRow = "Select one change per row. To undo several changes to one row in the right order, use Restore in the DBTrail console."
+
+// parseUndo reads and checks the tab's undo request, and returns the server
+// the tab read its list from and the changes, each once, one per row, newest
+// first.
+func parseUndo(w http.ResponseWriter, r *http.Request) ([]undoEvent, string, error) {
 	bad := func(m string) error { return &statusError{status: http.StatusBadRequest, message: m} }
 	var req undoRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, historyMaxRequest)).Decode(&req); err != nil {
-		return nil, bad("the undo request is not a list of changes")
+		return nil, "", bad("the undo request is not a list of changes")
 	}
 	type keyed struct {
 		e  undoEvent
@@ -602,35 +627,48 @@ func parseUndo(w http.ResponseWriter, r *http.Request) ([]undoEvent, error) {
 		id uint64
 	}
 	var list []keyed
-	seen := map[string]bool{}
+	seen, rows := map[string]bool{}, map[string]bool{}
 	for _, e := range req.Events {
 		t, id, ok := historyAnchor(e.Anchor)
 		if !ok {
-			return nil, bad("a selected change is not named the way DBTrail names it")
+			return nil, "", bad("a selected change is not named the way DBTrail names it")
 		}
 		if e.Schema == "" || e.Table == "" {
-			return nil, bad("a selected change has no schema or table")
+			return nil, "", bad("a selected change has no schema or table")
 		}
 		if err := historyName("schema", e.Schema); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if err := historyName("table", e.Table); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if seen[e.Anchor] {
 			// Selected twice, undone once.
 			continue
 		}
 		seen[e.Anchor] = true
+		row := e.Schema + "\x00" + e.Table + "\x00" + e.PKValues
+		if rows[row] {
+			if e.PKValues == "" {
+				// A table without a primary key: DBTrail lists all its rows
+				// with the same empty key, so the two may be to one row.
+				return nil, "", bad(fmt.Sprintf("The selected changes to %s.%s carry no row key, so the plugin cannot tell whether they are to one row. "+
+					"Select one of them at a time, or use Restore in the DBTrail console.", e.Schema, e.Table))
+			}
+			return nil, "", bad(errSameRow)
+		}
+		rows[row] = true
 		list = append(list, keyed{e, t, id})
 	}
 	switch {
 	case len(list) == 0:
-		return nil, bad("select at least one change to undo")
+		return nil, "", bad("select at least one change to undo")
 	case len(list) > historyMaxUndo:
-		return nil, bad(fmt.Sprintf("select at most %d changes to undo at once", historyMaxUndo))
+		return nil, "", bad(fmt.Sprintf("select at most %d changes to undo at once", historyMaxUndo))
 	}
-	// The newest change is undone first, as DBTrail orders one script.
+	// Each change is to another row (above), so their order matters only
+	// through foreign keys and unique keys: newest first, by the time
+	// DBTrail recorded.
 	slices.SortFunc(list, func(a, b keyed) int {
 		if c := b.t.Compare(a.t); c != 0 {
 			return c
@@ -641,7 +679,7 @@ func parseUndo(w http.ResponseWriter, r *http.Request) ([]undoEvent, error) {
 	for i, k := range list {
 		out[i] = k.e
 	}
-	return out, nil
+	return out, req.ServerID, nil
 }
 
 // POST /api/history/undo?k8sCluster=&namespace=&instance=
@@ -656,7 +694,7 @@ func (s *server) handleHistoryUndo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &statusError{status: http.StatusServiceUnavailable, message: historyNotSetUp})
 		return
 	}
-	events, err := parseUndo(w, r)
+	events, listServer, err := parseUndo(w, r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -664,6 +702,14 @@ func (s *server) handleHistoryUndo(w http.ResponseWriter, r *http.Request) {
 	hs, err := s.resolveHistoryServer(ctx, r)
 	if err != nil {
 		writeError(w, err)
+		return
+	}
+	if listServer != hs.id {
+		// The list was read from another DBTrail server than the one that
+		// records this database now (a server added, removed or edited
+		// since): its changes are not this database's. The undo is still
+		// asked of hs.id only, never of the id the tab sent.
+		writeError(w, &statusError{status: http.StatusConflict, message: "the DBTrail server for this database changed; reload the list"})
 		return
 	}
 	var (
@@ -706,6 +752,15 @@ func (s *server) handleHistoryUndo(w http.ResponseWriter, r *http.Request) {
 				"Show the list again and select the changes again", label)})
 			return
 		}
+		if out.StatementCount == 0 {
+			// DBTrail found the change and wrote no statement for it (a
+			// MariaDB system-versioned table, for one): its script undoes
+			// nothing, and a script for the rest must not read as the
+			// whole undo.
+			writeError(w, &statusError{status: http.StatusConflict, message: fmt.Sprintf("DBTrail cannot undo the selected change on %s: %s. "+
+				"No undo SQL was generated for the selection; select the other changes without it", label, noStatementReason(*out.SQL, out.Warnings))})
+			return
+		}
 		if out.CascadeDetected {
 			resp.Notes = append(resp.Notes, fmt.Sprintf("%s: the database also changed related rows by itself, through foreign key rules (ON DELETE or ON UPDATE). "+
 				"The script also puts back %d related row(s), %d foreign key value(s) set to NULL and %d rewritten foreign key value(s).",
@@ -725,6 +780,25 @@ func (s *server) handleHistoryUndo(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.SQL, resp.Changes = sql.String(), len(events)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// noStatementReason is DBTrail's reason for writing no statement for a
+// change: the script's "-- skipped" or "-- ERROR" lines, else its warnings.
+func noStatementReason(sql string, warnings []string) string {
+	var reasons []string
+	for line := range strings.Lines(sql) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "-- skipped") || strings.HasPrefix(line, "-- ERROR") {
+			reasons = append(reasons, strings.TrimSpace(strings.TrimPrefix(line, "--")))
+		}
+	}
+	if len(reasons) == 0 {
+		reasons = warnings
+	}
+	if len(reasons) == 0 {
+		return "DBTrail wrote no statement for it and gave no reason"
+	}
+	return strings.TrimRight(strings.Join(reasons, "; "), ". ")
 }
 
 // sqlComment keeps a name on its comment line: a line break in it would end

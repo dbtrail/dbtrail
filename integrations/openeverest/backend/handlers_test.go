@@ -119,6 +119,8 @@ type history struct {
 	// recoverFail is an event whose recover answers 500, recoverEmpty one
 	// DBTrail no longer finds, recoverCascade one that cascaded.
 	recoverFail, recoverEmpty, recoverCascade string
+	// recoverRaw is the whole answer to the recover of an event.
+	recoverRaw map[string]string
 
 	calls []historyCall
 }
@@ -243,7 +245,12 @@ func (f *fakeDBTrail) handler() http.Handler {
 		ev, _ := c.body["event"].(string)
 		f.history.mu.Lock()
 		fail, empty, cascade := f.history.recoverFail, f.history.recoverEmpty, f.history.recoverCascade
+		raw, rawSet := f.history.recoverRaw[ev]
 		f.history.mu.Unlock()
+		if rawSet {
+			_, _ = w.Write([]byte(raw))
+			return
+		}
 		if ev != "" && ev == fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"the index is down"}`))

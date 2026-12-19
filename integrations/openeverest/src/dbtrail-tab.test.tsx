@@ -1,8 +1,9 @@
 import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { StatusResponse } from './api';
-import { CaptureCard, DBTrailCard, PortLine } from './dbtrail-tab';
+import type { HistoryState, StatusResponse } from './api';
+import { CaptureCard, DBTrailCard, DBTrailTab, PortLine } from './dbtrail-tab';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -247,5 +248,71 @@ describe('PortLine, copy', () => {
     const text = await render();
     expect(text).toContain('Copied');
     expect(got).toBe('mysql -h x -P 3309');
+  });
+});
+
+describe('DBTrailTab, History', () => {
+  // openHistory renders the whole tab on a backend that answers the status
+  // with history, clicks History, and returns the tab and the paths asked.
+  const openHistory = async (history: HistoryState | undefined) => {
+    const asked: string[] = [];
+    const status: StatusResponse = {
+      provider: 'percona-xtradb-cluster',
+      family: 'mysql',
+      supported: true,
+      capture: { checked: true, ready: true, checks: [] },
+      dbtrail: { configured: true, registered: true },
+      history,
+    };
+    const pluginFetch = async (path: string): Promise<Response> => {
+      asked.push(path);
+      const body = path.startsWith('/api/status')
+        ? status
+        : { server: 'shop', server_id: 'id1', family: 'mysql', events: [], has_more: false };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const client = new QueryClient();
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 0));
+        });
+      }
+    };
+    await act(async () =>
+      root?.render(
+        <QueryClientProvider client={client}>
+          <DBTrailTab pluginFetch={pluginFetch} k8sCluster="main" namespace="ns" instanceName="db" />
+        </QueryClientProvider>
+      )
+    );
+    await settle();
+    const tab = [...host.querySelectorAll('[role="tab"]')].find((t) => t.textContent === 'History') as HTMLElement;
+    expect(tab).toBeTruthy();
+    await act(async () => tab.click());
+    await settle();
+    return { el: host, asked };
+  };
+
+  it('passes the history state the status carries to the History view', async () => {
+    const { el, asked } = await openHistory({ configured: true });
+    expect(el.textContent).toContain('Recorded by DBTrail as shop');
+    expect(asked.some((p) => p.startsWith('/api/history/events?k8sCluster=main&namespace=ns&instance=db'))).toBe(true);
+  });
+
+  it('shows the set-up steps, and the token problem, when the status says history is off', async () => {
+    const { el, asked } = await openHistory({ configured: false, problem: 'the history token in the Secret is empty' });
+    expect(el.textContent).toContain('The History view is not set up');
+    expect(el.textContent).toContain('the history token in the Secret is empty');
+    expect(asked.some((p) => p.startsWith('/api/history'))).toBe(false);
+  });
+
+  it('treats a status without history as not set up', async () => {
+    const { el, asked } = await openHistory(undefined);
+    expect(el.textContent).toContain('The History view is not set up');
+    expect(asked.some((p) => p.startsWith('/api/history'))).toBe(false);
   });
 });

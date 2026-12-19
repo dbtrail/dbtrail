@@ -286,6 +286,8 @@ export interface HistoryEvent {
 
 export interface HistoryPage {
   server: string;
+  // The DBTrail server the list was read from; an undo sends it back.
+  server_id: string;
   family: string;
   events: HistoryEvent[];
   has_more: boolean;
@@ -366,9 +368,12 @@ export const getHistory = async (
   return response.json();
 };
 
+// generateUndo asks for the SQL that undoes events, listed from the DBTrail
+// server serverId.
 export const generateUndo = async (
   pluginFetch: PluginFetch,
   ref: InstanceRef,
+  serverId: string,
   events: HistoryEvent[]
 ): Promise<UndoResponse> => {
   const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
@@ -376,7 +381,13 @@ export const generateUndo = async (
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      events: events.map((e) => ({ anchor: e.anchor, schema: e.schema_name, table: e.table_name })),
+      server_id: serverId,
+      events: events.map((e) => ({
+        anchor: e.anchor,
+        schema: e.schema_name,
+        table: e.table_name,
+        pk_values: e.pk_values ?? '',
+      })),
     }),
   });
   if (!response.ok) throw await failure(response);
@@ -407,7 +418,78 @@ export const historyNotSetUpText =
 // undoNoteText goes above every undo script.
 export const undoNoteText =
   'Nothing was run. This is the SQL that would undo the selected changes, newest first, each change in its own ' +
-  'transaction. Review it, and run it yourself on the database only if it is what you want.';
+  'transaction. Undoing a change puts the whole row back to how it was before that change, including any later ' +
+  'changes to that row. If one transaction fails, the ones above it are already applied. Check the table before ' +
+  'running the rest again. Review it, and run it yourself on the database only if it is what you want.';
+
+// rowKey names the row a change is to. Changes without a row key (a table
+// without a primary key) count as one row per table: they may be to one row.
+export const rowKey = (e: HistoryEvent): string => `${e.schema_name}\u0000${e.table_name}\u0000${e.pk_values ?? ''}`;
+
+// sameRowText is said next to the changes that cannot be selected because
+// another change to their row is.
+export const sameRowText =
+  'One change per row: a change to a row that already has a selected change cannot be selected (changes without ' +
+  'a row key count as one row per table). To undo several changes to one row in the right order, use Restore in ' +
+  'the DBTrail console.';
+
+// pressShowText is said when the filters were edited and not applied.
+export const pressShowText = 'Press Show to apply';
+
+// anchorParts splits an anchor into its whole seconds (in milliseconds),
+// the digits below the second, and the event id, so two anchors compare in the
+// order DBTrail lists them. null when it is not an anchor.
+const anchorParts = (anchor: string): { ms: number; frac: string; id: string } | null => {
+  const bar = anchor.lastIndexOf('|');
+  if (bar < 0) return null;
+  const m = /^(.*?)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$/.exec(anchor.slice(0, bar));
+  const id = anchor.slice(bar + 1);
+  if (!m || !/^\d+$/.test(id)) return null;
+  const ms = Date.parse(m[1] + m[3]);
+  if (Number.isNaN(ms)) return null;
+  return { ms, frac: (m[2] ?? '').padEnd(9, '0'), id: id.replace(/^0+(?=\d)/, '') };
+};
+
+// isNewer says whether the change named a was recorded after the one named
+// b. An anchor that cannot be read counts as newer: the warning it leads to
+// is better shown once too often than missed.
+export const isNewer = (a: string, b: string): boolean => {
+  const x = anchorParts(a);
+  const y = anchorParts(b);
+  if (!x || !y) return true;
+  if (x.ms !== y.ms) return x.ms > y.ms;
+  if (x.frac !== y.frac) return x.frac > y.frac;
+  if (x.id.length !== y.id.length) return x.id.length > y.id.length;
+  return x.id > y.id;
+};
+
+// newerChangeText warns that undoing selected also undoes newer, a later
+// change to the same row that is in the list and not selected.
+export const newerChangeText = (selected: HistoryEvent, newer: HistoryEvent): string => {
+  const table = `${selected.schema_name}.${selected.table_name}`;
+  const row = selected.pk_values
+    ? `the row of ${table} with key ${selected.pk_values}`
+    : `a row of ${table} (the table has no row key, so it may be the selected change's row)`;
+  return (
+    `The list shows a newer change to ${row} (${anchorTime(newer.anchor)}, ${newer.event_type}) that is not selected. ` +
+    `Undoing the selected change from ${anchorTime(selected.anchor)} puts the row back to how it was before it, so the ` +
+    'newer change is undone too.'
+  );
+};
+
+// newerChanges lists the warnings for every selected change that a newer,
+// unselected change to its row in the loaded list would be undone with.
+export const newerChanges = (listed: HistoryEvent[], selected: HistoryEvent[]): string[] => {
+  const picked = new Set(selected.map((e) => e.anchor));
+  const out: string[] = [];
+  for (const s of selected) {
+    const newer = listed.filter(
+      (e) => !picked.has(e.anchor) && rowKey(e) === rowKey(s) && isNewer(e.anchor, s.anchor)
+    );
+    for (const n of newer) out.push(newerChangeText(s, n));
+  }
+  return out;
+};
 
 // keyOnlyText explains an earlier row that holds only its key (PostgreSQL,
 // a table whose REPLICA IDENTITY is not FULL).
