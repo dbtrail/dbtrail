@@ -299,7 +299,7 @@ func TestSQLTextMemo_boundedAndConcurrent_3643(t *testing.T) {
 	var m sqlTextMemo
 	for i := range sqlTextMemoMax + 10 {
 		m.store(fmt.Sprint(i), false)
-		if i == 5 {
+		if i == sqlTextMemoMax-1 {
 			m.lookup("0") // keep the first one in use
 		}
 	}
