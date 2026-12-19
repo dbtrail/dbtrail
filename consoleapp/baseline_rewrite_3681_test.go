@@ -600,12 +600,36 @@ func TestSweepRewriteStaging(t *testing.T) {
 		return sup, req, l, func() { f.Close() }
 	}
 
-	t.Run("on", func(t *testing.T) {
+	// On, after a cycle at the rig's interval recorded its bound: and a cycle
+	// a day apart (no bound of its own) sweeps by that same recorded bound,
+	// so it does not remove a stage the short cadence would take.
+	for _, iv := range []time.Duration{rewriteTestInterval, 24 * time.Hour} {
+		t.Run("on, swept at "+iv.String(), func(t *testing.T) {
+			sup, req, l, unlock := build(t)
+			defer unlock()
+			sup.rewriteStaging(req, rewriteTestInterval)
+			sup.sweepRewriteStaging(req, iv)
+			for p, want := range map[string]bool{l.finished: true, l.unfinished: false, l.old: false, l.other: true,
+				l.dead: false, l.held: true, l.gone: false} {
+				if exists(p) != want {
+					t.Errorf("%s: kept %v, want %v", filepath.Base(p), exists(p), want)
+				}
+			}
+		})
+	}
+	// No bound recorded yet (no short cycle since the daemon started): a
+	// finished stage is kept until the chain age rule, past which no bound of
+	// any cadence reaches.
+	t.Run("on, no bound recorded", func(t *testing.T) {
 		sup, req, l, unlock := build(t)
 		defer unlock()
-		sup.sweepRewriteStaging(req, rewriteTestInterval)
-		for p, want := range map[string]bool{l.finished: true, l.unfinished: false, l.old: false, l.other: true,
-			l.dead: false, l.held: true, l.gone: false} {
+		ancient := mk(t, filepath.Join(filepath.Dir(l.finished), reconstruct.SnapshotDirName(chainStart.Add(-2*time.Hour))+"-000002"), baseline.SuccessMarker)
+		past := time.Now().Add(-reconstruct.TableDeltaMaxAge - time.Hour)
+		if err := os.Chtimes(ancient, past, past); err != nil {
+			t.Fatal(err)
+		}
+		sup.sweepRewriteStaging(req, 24*time.Hour)
+		for p, want := range map[string]bool{l.finished: true, l.old: true, ancient: false, l.unfinished: false, l.gone: false} {
 			if exists(p) != want {
 				t.Errorf("%s: kept %v, want %v", filepath.Base(p), exists(p), want)
 			}
@@ -623,7 +647,6 @@ func TestSweepRewriteStaging(t *testing.T) {
 			r.TableDeltas = false
 			return rewriteTestInterval
 		}},
-		{"a day apart", func(*baselineSupervisor, *refreshRequest) time.Duration { return 24 * time.Hour }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sup, req, l, unlock := build(t)

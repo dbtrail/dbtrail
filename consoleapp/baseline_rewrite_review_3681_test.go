@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"context"
 	"errors"
+	"sync"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,8 +24,18 @@ import (
 func refreshRigFor(t *testing.T, sup *baselineSupervisor) *foldProbe {
 	t.Helper()
 	folds := probeFolds(t)
-	mark := indexMark{events: 100, schemaChanges: 7}
-	stubIndexMark(t, &mark, true)
+	// The index moves before every read of its mark, so no cycle is skipped
+	// for nothing having been indexed.
+	mark := &indexMark{events: 100, schemaChanges: 7}
+	prevMark := readIndexMark
+	t.Cleanup(func() { readIndexMark = prevMark })
+	var markMu sync.Mutex
+	readIndexMark = func(context.Context, string) (indexMark, error) {
+		markMu.Lock()
+		defer markMu.Unlock()
+		mark.events++
+		return *mark, nil
+	}
 	stubBucketListing(t)
 	stubCoverage(t, true, true)
 	stubLiveFloor(t, time.Now().Add(-12*time.Hour), true)
@@ -60,7 +71,8 @@ func TestTriggerRefresh_aFailedAdoptionIsNotStagedAgain(t *testing.T) {
 			t.Error("the fold was handed no staged root")
 		}
 		return nil, []reconstruct.TableFailure{{Schema: "shop", Table: "orders", Err: fmt.Errorf("fold: %w",
-			&reconstruct.StagedAdoptionError{Schema: "shop", Table: "orders", ChainStart: chainStart, Seq: 1, Err: errors.New("pair 0 cannot be written")})}}, nil
+			&reconstruct.StagedAdoptionError{Schema: "shop", Table: "orders", ChainStart: chainStart, Seq: 1, Err: errors.New("pair 0 cannot be written")})}},
+			errors.New("1 table failed")
 	}
 	req.TableDeltas = false
 	if st := cycle(t, sup, req, rewriteTestInterval); st.State != "failed" {

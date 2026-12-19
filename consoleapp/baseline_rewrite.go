@@ -341,8 +341,9 @@ func rewriteTableKey(folder, schema, table string) string {
 func (s *baselineSupervisor) maybeRewrite(req refreshRequest) {
 	folder := ""
 	// On the refresh's goroutine: a panic here would end the process, which
-	// is also the capture.
-	defer func() { s.recoverRewrite(req, folder) }()
+	// is also the capture. Called directly by defer (recover works only
+	// there); folder is read when it runs.
+	defer s.recoverRewrite(req, &folder)
 	if !s.rewriteJob || !req.TableDeltas || s.ctx.Err() != nil {
 		return
 	}
@@ -425,7 +426,7 @@ func (s *baselineSupervisor) maybeRewrite(req refreshRequest) {
 			delete(s.rewriteRuns, f)
 			s.mu.Unlock()
 		}()
-		defer func() { s.recoverRewrite(req, f) }()
+		defer s.recoverRewrite(req, &f)
 		s.runRewrite(req, f, cyc)
 	}()
 }
@@ -463,14 +464,14 @@ func rewriteJobBootLine(rewriteJob, tableDeltas bool) string {
 // ends the run. Like a failure, it holds the folder's job back
 // (rewriteBackoff), so a panic that repeats is not a stack every cycle. The
 // claims are released by their own defers.
-func (s *baselineSupervisor) recoverRewrite(req refreshRequest, folder string) {
+func (s *baselineSupervisor) recoverRewrite(req refreshRequest, folder *string) {
 	r := recover()
 	if r == nil {
 		return
 	}
 	wait := time.Duration(0)
-	if folder != "" {
-		wait = s.holdRewrite(folder, time.Time{}, 0, false)
+	if *folder != "" {
+		wait = s.holdRewrite(*folder, time.Time{}, 0, false)
 	}
 	slog.Error("rewrite job: the job hit an internal error and stopped. Capture and the web interface keep running, and "+
 		"tables are rewritten in the refresh as before. Please report this with the stack recorded here.",
