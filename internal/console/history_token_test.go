@@ -113,7 +113,8 @@ func TestHistoryTokenOffWhenEmpty(t *testing.T) {
 }
 
 // TestHistoryTokenEqualToAnotherCredentialRefusesToStart: equal to any of the
-// four other credentials, New refuses and names where the value came from.
+// three credentials that would over-grant (access, MCP, local), New refuses
+// and names where the value came from.
 // A different value of each starts fine.
 func TestHistoryTokenEqualToAnotherCredentialRefusesToStart(t *testing.T) {
 	saved := makeLocalToken

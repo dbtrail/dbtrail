@@ -2810,12 +2810,14 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
   is answered as the monitoring token. `GET /api/capabilities` reports
   `auth.history_token` (`"on"`, `"off"` or `"invalid: <reason>"`) to a
   full-access session.
-- When the file `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE` names is missing and a
-  file of the same name ending in `.off` is beside it, the token is off on
-  purpose: an empty `.off` file logs nothing and reports `"off"`, and a line
-  in it is the reason reported as `"invalid: <reason>"`. The Kubernetes charts
-  write one at pod start (see [Kubernetes](kubernetes.md)). A missing file
-  with no `.off` beside it is still an error.
+- The Kubernetes charts turn the token off by writing a file of the same name
+  ending in `.off` instead of the file `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE`
+  names (see [Kubernetes](kubernetes.md)). When the file is missing and that
+  `.off` file is beside it, the token is off: an empty `.off` file logs
+  nothing and reports `"off"`, and one holding a code the charts write is
+  reported as `"invalid: <reason>"`. Its contents are never shown: a token
+  file renamed by hand to `.off` turns the token off with a reason that names
+  the file only. A missing file with no `.off` beside it is still an error.
 - It is accepted only as an `Authorization: Bearer` header. A cookie carrying
   it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it. It does not
   count as a credential for a non-loopback bind and does not close first-run

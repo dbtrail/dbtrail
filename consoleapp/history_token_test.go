@@ -242,8 +242,16 @@ func TestReadHistoryTokenOffFile(t *testing.T) {
 		{name: "missing, no .off", wantProblem: historyTokenFileEnv + " names a file that cannot be read"},
 		{name: "missing, empty .off", off: histPtr("")},
 		{name: "missing, .off of one newline", off: histPtr("\n")},
-		{name: "missing, .off with a reason", off: histPtr("the key history-token of the Secret is the same as its web-password: give history-token a value of its own\n"), wantProblem: "the key history-token of the Secret is the same as its web-password: give history-token a value of its own"},
-		{name: "missing, .off with control bytes", off: histPtr("bad\x1b[31m reason\x00\n"), wantProblem: "bad [31m reason"},
+		{name: "missing, .off same-as", off: histPtr("same-as:web-password\n"), wantProblem: "the key history-token of the Secret is the same as its web-password: give history-token a value of its own"},
+		{name: "missing, .off same-as each key", off: histPtr("same-as:monitoring-token"), wantProblem: "the same as its monitoring-token"},
+		{name: "missing, .off empty-value", off: histPtr("empty-value\n"), wantProblem: "the key history-token of the Secret is empty"},
+		{name: "missing, .off copy-failed", off: histPtr("copy-failed\n"), wantProblem: "could not be copied"},
+		{name: "missing, .off misnamed key", off: histPtr("misnamed-key:history_token\n"), wantProblem: "has no key history-token but has history_token"},
+		{name: "missing, .off same-as an unknown key", off: histPtr("same-as:Qz7x\n"), wantProblem: "turned off by "},
+		{name: "missing, .off misnamed key that is no key name", off: histPtr("misnamed-key:history token=x\n"), wantProblem: "turned off by "},
+		{name: "missing, .off misnamed key without history", off: histPtr("misnamed-key:Qz7abc\n"), wantProblem: "turned off by "},
+		{name: "missing, .off with free text", off: histPtr("the key history-token of the Secret is the same as its web-password\n"), wantProblem: "turned off by "},
+		{name: "missing, .off with control bytes", off: histPtr("bad\x1b[31m reason\x00\n"), wantProblem: "turned off by "},
 		{name: "token and .off both there", token: histPtr("hist-tok\n"), off: histPtr("stale reason\n"), wantTok: "hist-tok"},
 		{name: "token there, no .off", token: histPtr("hist-tok\n"), wantTok: "hist-tok"},
 	} {
@@ -433,5 +441,57 @@ func TestServeShowsAnUnusableHistoryTokenFile(t *testing.T) {
 	want := "invalid: the file " + historyTokenFileEnv + " names (console-history-token-file in dbtrail.cnf): " + historyTokenFileEnv + " names a file that cannot be read"
 	if !strings.HasPrefix(caps.Auth.HistoryToken, want) {
 		t.Errorf("history_token = %q, want it to start with %q", caps.Auth.HistoryToken, want)
+	}
+}
+
+// TestHistoryTokenOffFileNeverShowsItsBytes: an operator who turns the token
+// off by renaming the token file to .off has the token in it. The value
+// reaches neither the problem, the log, /api/capabilities, nor the reminder
+// an unmatched Bearer logs.
+func TestHistoryTokenOffFileNeverShowsItsBytes(t *testing.T) {
+	const secret = "Qz0aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0p"
+	if len(secret) != 64 {
+		t.Fatalf("fixture is %d bytes, want 64", len(secret))
+	}
+	for _, content := range []string{secret + "\n", "misnamed-key:" + secret, "same-as:" + secret, secret[:32] + " " + secret[32:]} {
+		clearConsoleEnv(t)
+		clearMonitoringEnv(t)
+		clearHistoryEnv(t)
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		p := filepath.Join(t.TempDir(), "history-token")
+		if err := os.WriteFile(p+".off", []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(historyTokenFileEnv, p)
+		tok, source, problem := resolveHistoryToken()
+		if tok != "" || !strings.Contains(problem, "turned off by "+p+".off") {
+			t.Errorf("%q: (%q, %q), want off and a reason naming the file", content, tok, problem)
+		}
+		srv, err := console.New(console.Config{Listen: "127.0.0.1:8090", Token: "access-value", HistoryTokenProblem: problem, HistoryTokenSource: source, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		do := func(path, bearer string) string {
+			req := httptest.NewRequest("GET", "http://127.0.0.1:8090"+path, nil)
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			return rec.Body.String()
+		}
+		caps := do("/api/capabilities", "access-value")
+		if !strings.Contains(caps, "invalid: ") {
+			t.Errorf("%q: capabilities %s, want the token invalid", content, caps)
+		}
+		do("/api/events", "some-other-value")
+		slog.SetDefault(prev)
+		for _, part := range []string{secret, secret[:32], secret[32:]} {
+			for where, s := range map[string]string{"problem": problem, "capabilities": caps, "log": buf.String()} {
+				if strings.Contains(s, part) {
+					t.Errorf("%q: the %s holds the file's bytes %q", content, where, part)
+				}
+			}
+		}
 	}
 }

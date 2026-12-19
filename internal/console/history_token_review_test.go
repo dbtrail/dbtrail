@@ -176,7 +176,7 @@ func TestHistoryTokenServerSelection(t *testing.T) {
 		srv.cm.mu.Unlock()
 	}
 	set(prod, 2, "prod@x")
-	set(stage, 1, "stage@x")
+	set(stage, 2, "stage@x")
 
 	for _, c := range []struct{ header, want, notWant string }{
 		{stage, "stage@x", "prod@x"},
@@ -188,6 +188,12 @@ func TestHistoryTokenServerSelection(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(body, c.want) || strings.Contains(body, c.notWant) {
 			t.Errorf("GET /api/events with %s %q = %d %s, want only %s", serverHeader, c.header, rec.Code, body, c.want)
 		}
+	}
+	// The header picks the server for the undo SQL too: the statement is
+	// built from the chosen server's row.
+	rec := histDo(t, srv, "POST", "/api/recover", histTestToken, stage, `{"schema":"app","table":"users"}`)
+	if body := rec.Body.String(); rec.Code != http.StatusOK || !strings.Contains(body, "DELETE") || !strings.Contains(body, "stage@x") || strings.Contains(body, "prod@x") {
+		t.Errorf("POST /api/recover with %s %q = %d %s, want undo SQL from stage's row only", serverHeader, stage, rec.Code, body)
 	}
 	for _, unknown := range []string{"no-such-id", stage + "x", bootServerID} {
 		rec := histDo(t, srv, "GET", "/api/events?schema=app&table=users", histTestToken, unknown, "")

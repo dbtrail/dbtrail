@@ -117,9 +117,11 @@ spec:
           # passwords and its monitoring-token. checks.yaml does the same when
           # helm reads the cluster, which helm template and Argo CD do not. It never
           # fails the pod. The web interface gets the token only when the key is
-          # set and has a value of its own; otherwise it gets history-token.off,
-          # empty when the key is not set (the token is off and nothing is
-          # logged) or saying why it is off. Key names only, never a value.
+          # set and has a value of its own; otherwise it gets history-token.off:
+          # empty when the Secret has no key with "history" in its name (the
+          # token is off and nothing is logged), or one code the web interface
+          # turns into the reason (misnamed-key:<key>, empty-value,
+          # same-as:<key>, copy-failed). Key names only, never a value.
           image: {{ include "dbtrail.image" . }}
           command: ["/bin/sh", "-c"]
           args:
@@ -128,15 +130,19 @@ spec:
               rm -f "$d/history-token" "$d/history-token.off" "$d/.history-token"
               rd() { tr -d ' \t\r\n' < "$1" 2>/dev/null; }
               off() { if [ -n "$1" ]; then printf '%s\n' "$1"; fi > "$d/history-token.off"; exit 0; }
-              [ -e "$s/history-token" ] || off ""
+              if [ ! -e "$s/history-token" ]; then
+                for f in "$s"/*; do
+                  k=${f##*/}
+                  case "$k" in *[Hh][Ii][Ss][Tt][Oo][Rr][Yy]*) off "misnamed-key:$k" ;; esac
+                done
+                off ""
+              fi
               h=$(rd "$s/history-token")
-              [ -n "$h" ] || off "the key history-token of the Secret is empty"
+              [ -n "$h" ] || off "empty-value"
               for k in index-password web-password port-password monitoring-token; do
-                if [ -e "$s/$k" ] && [ "$h" = "$(rd "$s/$k")" ]; then
-                  off "the key history-token of the Secret is the same as its $k: give history-token a value of its own"
-                fi
+                if [ -e "$s/$k" ] && [ "$h" = "$(rd "$s/$k")" ]; then off "same-as:$k"; fi
               done
-              cp "$s/history-token" "$d/.history-token" && mv "$d/.history-token" "$d/history-token" || off "the key history-token could not be copied for the web interface"
+              cp "$s/history-token" "$d/.history-token" && mv "$d/.history-token" "$d/history-token" || off "copy-failed"
               exit 0
           securityContext:
             {{- include "dbtrail.containerSecurity" . | nindent 12 }}

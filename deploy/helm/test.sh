@@ -580,16 +580,24 @@ hcrun $pws "history-token=hist-tok"
 hcrun $pws
 [ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ -f "$tmp/hd/history-token.off" ] && [ ! -s "$tmp/hd/history-token.off" ] || fail "history-check, no key: exit $hrc, token '$htok', off '$hoff', want an empty .off"
 hcrun $pws "history-token= "
-[ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "the key history-token of the Secret is empty" ] || fail "history-check, an empty key: exit $hrc, token '$htok', off '$hoff'"
+[ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "empty-value" ] || fail "history-check, an empty key: exit $hrc, token '$htok', off '$hoff'"
 for k in index-password web-password port-password monitoring-token; do
   v=${pws#*$k=}; v=${v%% *}
   hcrun $pws "history-token=$v"$'\n'
-  [ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [[ "$hoff" == "the key history-token of the Secret is the same as its $k:"* ]] || fail "history-check, equal to $k: exit $hrc, token '$htok', off '$hoff'"
+  [ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "same-as:$k" ] || fail "history-check, equal to $k: exit $hrc, token '$htok', off '$hoff'"
   [[ "$hoff" != *"$v"* ]] || fail "history-check, equal to $k: the reason holds the value"
 done
 # Without the other keys (a Secret of yours with history-token only).
 hcrun "history-token=hist-tok"
 [ "$hrc" = 0 ] && [ "$htok" = hist-tok ] && [ "$hoff" = "<none>" ] || fail "history-check, only history-token: exit $hrc, token '$htok', off '$hoff'"
+# A key with "history" in its name but not history-token (a typo in a Secret
+# of yours): the code names the key, never its value.
+for mk in history_token historyToken History-Token; do
+  hcrun $pws "$mk=Qz5mis9"
+  [ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "misnamed-key:$mk" ] || fail "history-check, misnamed key $mk: exit $hrc, token '$htok', off '$hoff'"
+done
+hcrun $pws "history-token=hist-tok" "history_token=Qz5mis9"
+[ "$hoff" = "<none>" ] && [ "$htok" = hist-tok ] || fail "history-check, history-token beside a misnamed key: token '$htok', off '$hoff'"
 # With replicas, only dbtrail-0 reaches 9091 of the router pods; every pod the
 # MySQL port. Off with port.networkPolicy false, none with 0.
 np=$(doc "$(helm template t "$chart" --set port.replicas=1)" NetworkPolicy t-port-routers)

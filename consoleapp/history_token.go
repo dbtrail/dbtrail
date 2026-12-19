@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -73,16 +74,56 @@ func resolveHistoryToken() (token, source, problem string) {
 }
 
 // historyTokenOffSuffix names the file that says the history token is off on
-// purpose, beside the file BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE names. The
-// Kubernetes charts write it at pod start (their history-check step) instead
-// of the token: empty when the Secret has no history-token key, so the token
-// is off and nothing is logged, or one line saying why it is off. Only a
-// missing token file WITH this file beside it is read this way: a typo in a
-// hand-written path still reads as a file that cannot be read.
+// purpose, beside the file BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE names. It is
+// the Kubernetes charts' mechanism: their history-check step writes it at pod
+// start instead of the token, empty when the Secret has no history-token key
+// (the token is off and nothing is logged), or one CODE saying why
+// (historyOffReasons). Only a missing token file WITH this file beside it is
+// read this way: a typo in a hand-written path still reads as a file that
+// cannot be read.
 const historyTokenOffSuffix = ".off"
 
+// historyOffKeys are the Secret keys a same-as code may name.
+var historyOffKeys = []string{"index-password", "web-password", "port-password", "monitoring-token"}
+
+// historyOffReason turns the code an .off file holds into a sentence. The
+// file's bytes are never shown: an operator who turned the token off by
+// renaming the token file to .off has the token in it, and the reason
+// reaches the log and /api/capabilities. A code this build does not know
+// gets a sentence that names the file only.
+func historyOffReason(code, offFile string) string {
+	switch code {
+	case "empty-value":
+		return "the key history-token of the Secret is empty"
+	case "copy-failed":
+		return "the key history-token could not be copied for the web interface"
+	}
+	if k, ok := strings.CutPrefix(code, "same-as:"); ok && slices.Contains(historyOffKeys, k) {
+		return "the key history-token of the Secret is the same as its " + k + ": give history-token a value of its own"
+	}
+	if k, ok := strings.CutPrefix(code, "misnamed-key:"); ok && historyKeyName(k) {
+		return "the Secret has no key history-token but has " + k + ": rename that key to history-token"
+	}
+	return "turned off by " + offFile
+}
+
+// historyKeyName reports whether k reads as a misspelled history-token key
+// name: a Kubernetes Secret key (letters, digits, '-', '_', '.') of at most
+// 64 bytes with "history" in it.
+func historyKeyName(k string) bool {
+	if k == "" || len(k) > 64 || !strings.Contains(strings.ToLower(k), "history") {
+		return false
+	}
+	for _, r := range k {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 // historyTokenOff reports whether the token file is missing and its .off
-// file is there, and the reason that file holds ("" = not configured).
+// file is there, and the reason to show ("" = not configured).
 func historyTokenOff(file string) (reason string, off bool) {
 	if _, err := os.Stat(file); !errors.Is(err, fs.ErrNotExist) {
 		return "", false
@@ -91,16 +132,9 @@ func historyTokenOff(file string) (reason string, off bool) {
 	if err != nil {
 		return "", false
 	}
-	// One line of printable text, cut short: it reaches a log line and
-	// /api/capabilities.
-	reason = strings.Map(func(r rune) rune {
-		if r < 0x20 || r > 0x7e {
-			return ' '
-		}
-		return r
-	}, strings.TrimSpace(string(data)))
-	if len(reason) > 300 {
-		reason = reason[:300]
+	code := strings.TrimSpace(string(data))
+	if code == "" {
+		return "", true
 	}
-	return reason, true
+	return historyOffReason(code, file+historyTokenOffSuffix), true
 }

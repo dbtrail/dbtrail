@@ -253,23 +253,33 @@ kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base
 ```
 
 The chart makes it and keeps it like `monitoring-token`: an upgrade adds it and
-restarts `dbtrail-0`, the web interface reads it once at start, and it is not
-set in `console.env`. Only a step that runs when the pod starts
-(`history-check`) mounts the Secret's keys: it hands the token to the web
-interface when the key is set and has a value of its own, and turns the token
-off otherwise. Then the web interface starts as usual, its log has an error,
-and `GET /api/capabilities` reports `auth.history_token` as
-`invalid: <reason>`:
+restarts `dbtrail-0`, and it is not set in `console.env`. A step that runs
+when the pod starts (`history-check`) is the only one that reads the
+`history-token` key: it hands the token to the web interface when the key is
+set and has a value of its own, and turns the token off otherwise. Then the
+web interface starts as usual, its log has an error, and
+`GET /api/capabilities` reports `auth.history_token` as `invalid: <reason>`:
 
 - the key is equal to a password of the same Secret or to its
   `monitoring-token` (the reason names the key, never its value);
-- the key is empty.
+- the key is empty;
+- with `existingSecret`, the Secret has no `history-token` key but has another
+  key with "history" in its name, such as `history_token` (the reason names
+  that key).
 
-With `existingSecret` and no `history-token` key, the token is off and nothing
-is logged (`"off"`). helm install and upgrade also refuse a `history-token`
-equal to a password or to `monitoring-token` before anything starts; helm
-template and Argo CD cannot run that check, and the pod start check covers
-them.
+With `existingSecret` and no key with "history" in its name, the token is off
+and nothing is logged (`"off"`). helm install and upgrade also refuse a
+`history-token` equal to a password or to `monitoring-token` before anything
+starts; helm template and Argo CD cannot run that check, and the pod start
+check covers them.
+
+- The token is copied when the pod starts, so a change to the key takes
+  effect when `dbtrail-0` is recreated
+  (`kubectl -n dbtrail rollout restart statefulset/dbtrail`), not when only
+  its web interface container restarts.
+- With `helm template` or Argo CD and no `existingSecret`, the token changes
+  at every sync like `monitoring-token`, and the web interface keeps the old
+  one until `dbtrail-0` is recreated: programs get `401` until then.
 
 **Several routers.** The web interface can read the status of every pod that
 serves the port and add them up: set `BINTRAIL_CONSOLE_ROUTER_URL` (and

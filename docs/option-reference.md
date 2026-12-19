@@ -686,7 +686,7 @@ A token for a program that shows change history and writes undo SQL, sent as a b
 
 ### `console-history-token-file`
 
-File that holds console-history-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is an error in the startup log and the history token stays off. When the file is missing and a file of the same name ending in .off is beside it, the token is off on purpose: an empty .off file logs nothing, and one line in it is the reason shown. The Kubernetes charts write it at pod start.
+File that holds console-history-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so a new value takes effect at the next restart; under the Kubernetes charts a step at pod start copies it, so a change to the Secret takes effect when the pod is recreated, not when only the container restarts. A file that cannot be used is an error in the startup log and the history token stays off. The Kubernetes charts turn the token off by writing a file of the same name ending in .off instead of the file: when the file is missing and that .off file is beside it, the token is off, logging nothing when the .off file is empty and a reason otherwise. Its contents are never shown: a token file renamed by hand to .off turns the token off with a reason that names the file only.
 
 - Default: none.
 - Example: `console-history-token-file = /run/secrets/history_token`

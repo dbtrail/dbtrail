@@ -19,7 +19,9 @@ image:
 # history-token, the web interface's token for a program that reads change
 # history and writes undo SQL, is optional too: without it the token is off
 # and nothing is logged. A pod start step turns it off, with the reason in
-# the log, when it repeats a password or monitoring-token of the Secret.
+# the log, when it repeats a password or monitoring-token of the Secret. With
+# helm template or Argo CD and no existingSecret it is made anew at every
+# sync, like monitoring-token, and takes effect when dbtrail-0 is recreated.
 # With such a tool and port.replicas, name a Secret of yours in port.tlsSecret
 # as well.
 existingSecret: ""
