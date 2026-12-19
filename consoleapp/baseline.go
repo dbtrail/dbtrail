@@ -191,8 +191,8 @@ type baselineSupervisor struct {
 	// that run is staging into right now, which the sweep leaves alone.
 	// These and the rewrite maps below are guarded by mu; nil until first
 	// used.
-	rewriteRuns  map[string]bool
-	rewriteLive  map[string]bool
+	rewriteRuns map[string]bool
+	rewriteLive map[string]bool
 	// rewriteHolds keeps the job off a table (folder+schema+table key) or a
 	// whole folder (folder key) for a while after failures (rewriteHold).
 	rewriteHolds map[string]rewriteHold
