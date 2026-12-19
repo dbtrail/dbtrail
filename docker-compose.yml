@@ -61,7 +61,7 @@
 # instead of leaving you to diff two files (#1529). It is passed to the
 # console service below through the YAML anchor, so there is one number to
 # bump: raise it whenever this file gains wiring a running stack would need.
-x-bintrail-compose-version: &compose_version 16
+x-bintrail-compose-version: &compose_version 17
 
 volumes:
   bintrail-index-data:    # MySQL 8.4 datadir — the forensic record (NEW volume:
@@ -76,6 +76,10 @@ volumes:
                           # in bintrail-index-secret.
   bintrail-state:         # bintrail runtime state (saved console servers,
                           # archive staging, baseline snapshots, …).
+  dbtrail-duckdb:         # DuckDB's spatial extension, downloaded from DuckDB
+                          # by the duckdb-spatial service below (#3683). Only
+                          # that service writes it; the others read it. Losing
+                          # it costs a download on the next `up`.
   bintrail-dump:          # transient mydumper output for the `baseline`
                           # profile (its snapshot/ dir is recreated from
                           # scratch every run — never store anything here).
@@ -157,6 +161,155 @@ services:
     volumes:
       - bintrail-index-secret:/secret
       - bintrail-router-token:/router-token
+
+  # ── DuckDB's spatial extension (one-shot) ────────────────
+  # Puts DuckDB's spatial extension, which DuckDB needs for map columns
+  # (geometry types), in the dbtrail-duckdb volume, which bintrail, router and
+  # pg-router mount read-only where they look for it (/var/lib/dbtrail-duckdb).
+  # It is downloaded from DuckDB's own repository, extensions.duckdb.org, for
+  # the DuckDB version the image links, and kept only when its SHA-256 is one
+  # of the SPATIAL_SHA_ lines below, the same lines as install-server.sh's
+  # (test/installer holds the two equal). It is not in the image: DuckDB
+  # publishes it, and each installation downloads it from there.
+  #
+  # Nothing waits for this service and it always ends with exit code 0:
+  # without the extension DBTrail runs as before, and the programs look for
+  # the file each time, so one that arrives later is found with no restart.
+  # Its last line says how it ended:
+  #   docker compose logs duckdb-spatial
+  # It runs again on every `docker compose up -d`. With the file already in
+  # place it downloads nothing, so a restart needs no network. To run it on
+  # its own (after a network problem, say):  docker compose up duckdb-spatial
+  # A run that reads its DuckDB version removes the builds for the others.
+  #
+  # The volume is this service's alone, so it puts right what it finds there
+  # instead of refusing: links, leftovers of a run cut short and files with a
+  # second name are removed, and everything is made root's, folders 0755 and
+  # files 0644. It runs as root for that; the services that read the volume
+  # run as user 999 and cannot write it.
+  #
+  # DBTRAIL_SKIP_SPATIAL=1 in .env: nothing is downloaded. Behind a proxy:
+  # containers get the proxy of ~/.docker/config.json ("proxies"), not the
+  # one of your shell. With no internet at all, docs/docker.md shows how to
+  # copy a file downloaded elsewhere into the volume.
+  duckdb-spatial:
+    image: ghcr.io/dbtrail/bintrail-console:${BINTRAIL_TAG:-latest}
+    user: "0:0"
+    environment:
+      DBTRAIL_SKIP_SPATIAL: ${DBTRAIL_SKIP_SPATIAL:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        top=/var/lib/dbtrail-duckdb
+        prog=/usr/local/bin/bintrail-console
+        base=https://extensions.duckdb.org
+        max=268435456
+        SPATIAL_SHA_v1_5_6_linux_amd64=bcaa2dd6b967b20985bf34aef3f9f1c04621d81546580cf6ee897c388bdd67c0
+        SPATIAL_SHA_v1_5_6_linux_arm64=96b8d4b5d735e9ebe91da7badee4328dfbd07068ce4885d1d9b6de8c22370b14
+        logs="docker compose logs duckdb-spatial"
+        again="To try again: docker compose up duckdb-spatial"
+        # Every way out says one last line, the only one that starts with
+        # "spatial extension: " (install.sh reads it), and exits 0.
+        ok() { echo "spatial extension: $$1"; exit 0; }
+        no() { echo "spatial extension: warning: $$1 DBTrail runs without it.$${2:+ $$2}"; exit 0; }
+        # The DuckDB version a duckdb-go-bindings version stands for, as
+        # install-server.sh reads it (test/installer holds the two equal).
+        duckdb_of() {
+          m=$${1#v0.}; m=$${m%%.*}
+          case "$$m" in ''|0*|*[!0-9]*) return 1 ;; esac
+          [ "$${#m}" -ge 5 ] && [ "$${#m}" -le 6 ] || return 1
+          printf 'v%s.%s.%s' "$$((m / 10000))" "$$((m / 100 % 100))" "$$((m % 100))"
+        }
+        [ "$${DBTRAIL_SKIP_SPATIAL:-}" = 1 ] && ok "not added: DBTRAIL_SKIP_SPATIAL=1 is set."
+        arch=$$(uname -m)
+        case "$$arch" in
+          x86_64|amd64) plat=linux_amd64 ;;
+          aarch64|arm64) plat=linux_arm64 ;;
+          *) no "DuckDB publishes no build of DuckDB's spatial extension for this machine ($$arch), so it was not added." ;;
+        esac
+        # The volume is this service's: what does not belong goes, the rest
+        # is made root's, folders 0755 and files 0644.
+        mkdir -p "$$top" &&
+          find "$$top" -mindepth 1 \( -type l -o \( ! -type d ! -type f \) -o \( -type f -name '.spatial.*' \) -o \( -type f -links +1 \) \) -exec rm -f {} + &&
+          chown -R 0:0 "$$top" &&
+          find "$$top" -type d -exec chmod 0755 {} + &&
+          find "$$top" -type f -exec chmod 0644 {} + ||
+          no "could not put the volume dbtrail-duckdb in order (the words are in: $$logs), so DuckDB's spatial extension was not added." "$$again"
+        tab=$$(printf '\t')
+        b=$$(LC_ALL=C grep -a -o -m 1 "github.com/duckdb/duckdb-go-bindings$${tab}v0\.[0-9]*\.[0-9]*" "$$prog" | head -n 1 | cut -f 2)
+        v=$$(duckdb_of "$$b") || no "could not tell which DuckDB this image's DBTrail links (read: \"$$b\"), so DuckDB's spatial extension was not added."
+        for d in "$$top"/v*; do
+          [ -e "$$d" ] || continue
+          [ "$${d##*/}" = "$$v" ] && continue
+          if rm -rf "$$d"; then
+            echo "removed DuckDB's spatial extension $${d##*/}: this image's DBTrail links DuckDB $$v"
+          else
+            echo "could not remove DuckDB's spatial extension $${d##*/}, which this image's DBTrail does not use (the words are above)"
+          fi
+        done
+        key=$$(printf '%s_%s' "$$v" "$$plat" | tr . _)
+        eval "want=\$${SPATIAL_SHA_$$key:-}"
+        [ -n "$$want" ] || no "this image's DBTrail links DuckDB $$v, and this docker-compose.yml has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The docker-compose.yml of the release you run has it (docs/docker.md, Upgrading the stack)."
+        dir=$$top/$$v/$$plat
+        file=$$dir/spatial.duckdb_extension
+        for d in "$$top/$$v" "$$dir"; do
+          [ -d "$$d" ] || { rm -f "$$d" && mkdir -m 0755 "$$d"; } || no "could not make the folder $$d (the words are in: $$logs), so DuckDB's spatial extension was not added." "$$again"
+        done
+        if [ -f "$$file" ] && [ "$$(sha256sum < "$$file" | cut -d ' ' -f 1)" = "$$want" ]; then
+          ok "DuckDB $$v's build for $$plat is already in place, checked against its SHA-256; not downloaded again."
+        fi
+        # Only a file checked against its SHA-256 stays: another one goes
+        # now, so a download that fails below leaves nothing unchecked.
+        if [ -e "$$file" ]; then
+          if rm -rf "$$file"; then
+            echo "removed the file in $$dir, which is not the build this docker-compose.yml has the SHA-256 of"
+          else
+            echo "spatial extension: warning: could not remove the file in $$dir, which is not the build this docker-compose.yml has the SHA-256 of (the words are in: $$logs), so DuckDB may load it. To remove it: docker compose down, then docker volume rm with the name docker volume ls shows for dbtrail-duckdb."
+            exit 0
+          fi
+        fi
+        url=$$base/$$v/$$plat/spatial.duckdb_extension.gz
+        gz=$$(mktemp "$$dir/.spatial.download.XXXXXX") && flag=$$(mktemp "$$dir/.spatial.flag.XXXXXX") ||
+          no "could not write in the volume dbtrail-duckdb (is the disk full?), so DuckDB's spatial extension was not added." "$$again"
+        gone() { rm -f "$$gz" "$$flag" "$${tmp:-}"; no "$$@"; }
+        # wget's exit code goes through a file: sh has no pipefail. head
+        # stops at max + 1 bytes, so anything larger is caught below.
+        { wget -nv --timeout=20 --tries=3 -O - "$$url" || echo "$$?" > "$$flag"; } | head -c "$$((max + 1))" > "$$gz" ||
+          gone "could not write the download to the volume dbtrail-duckdb (is the disk full?), so DuckDB's spatial extension was not added." "$$again"
+        size=$$(wc -c < "$$gz" | tr -d ' ')
+        case "$$size" in ''|*[!0-9]*) gone "could not read back the download in the volume dbtrail-duckdb (the words are in: $$logs), so DuckDB's spatial extension was not added." "$$again" ;; esac
+        [ "$$size" -le "$$max" ] ||
+          gone "the file at $$url is larger than $$((max / 1048576)) MB, which is not DuckDB's spatial extension, so it was not added."
+        case "$$(cat "$$flag")" in
+          '') ;;
+          8) gone "DuckDB's extension repository answered $$url with an error (wget's words are in: $$logs), so DuckDB's spatial extension was not added." "$$again" ;;
+          3) gone "could not write the download to the volume dbtrail-duckdb (is the disk full?), so DuckDB's spatial extension was not added." "$$again" ;;
+          *) gone "could not download $$url (wget's words are in: $$logs; no network from the container, a proxy in the way, or a connection cut short), so DuckDB's spatial extension was not added." "$$again" ;;
+        esac
+        [ "$$(head -c 2 "$$gz" | od -An -tx1 | tr -d ' \n')" = 1f8b ] ||
+          gone "the answer from $$url is not a gzip file (a proxy's page, most likely), so DuckDB's spatial extension was not added." "$$again"
+        tmp=$$(mktemp "$$dir/.spatial.duckdb_extension.XXXXXX") ||
+          gone "could not write in the volume dbtrail-duckdb (is the disk full?), so DuckDB's spatial extension was not added." "$$again"
+        { gzip -dc < "$$gz" || echo bad > "$$flag"; } | head -c "$$((max + 1))" > "$$tmp" ||
+          gone "could not write DuckDB's spatial extension to the volume dbtrail-duckdb (is the disk full?), so it was not added." "$$again"
+        size=$$(wc -c < "$$tmp" | tr -d ' ')
+        case "$$size" in ''|*[!0-9]*) gone "could not read back what was unpacked in the volume dbtrail-duckdb (the words are in: $$logs), so DuckDB's spatial extension was not added." "$$again" ;; esac
+        [ "$$size" -le "$$max" ] ||
+          gone "$$url unpacks to more than $$((max / 1048576)) MB, which is not DuckDB's spatial extension, so it was not added."
+        [ ! -s "$$flag" ] ||
+          gone "$$url is not a whole gzip file (cut short, or damaged), so DuckDB's spatial extension was not added." "$$again"
+        got=$$(sha256sum < "$$tmp" | cut -d ' ' -f 1)
+        case "$$got" in
+          ''|*[!0-9a-f]*) gone "could not compute the SHA-256 of what was unpacked in the volume dbtrail-duckdb (the words are in: $$logs), so DuckDB's spatial extension was not added." "$$again" ;;
+        esac
+        [ "$$got" = "$$want" ] ||
+          gone "the file at $$url is not the build of DuckDB's spatial extension this docker-compose.yml has the SHA-256 of (its SHA-256, unpacked, is $$got; that one is $$want), so it was not added. DuckDB may have published a new build for $$v; the docker-compose.yml of a newer release may know it."
+        chmod 0644 "$$tmp" && mv -fT "$$tmp" "$$file" ||
+          gone "could not move DuckDB's spatial extension into $$dir (the words are in: $$logs), so it was not added." "$$again"
+        rm -f "$$gz" "$$flag"
+        ok "DuckDB $$v's build for $$plat added, from $$base, checked against its SHA-256."
+    volumes:
+      - dbtrail-duckdb:/var/lib/dbtrail-duckdb
 
   # ── Index MySQL 8.4 (the forensic record) ────────────────
   # Stores binlog_events, schema_snapshots, and stream_state. Pinned to an
@@ -587,6 +740,9 @@ services:
       - bintrail-state:/var/lib/bintrail
       - bintrail-index-secret:/run/secret:ro
       - bintrail-router-token:/run/router-token:ro   # the pg-router's status token (#3585)
+      # DuckDB's spatial extension (#3683), read-only: the duckdb-spatial
+      # service above fills it, and only root may change what is there.
+      - dbtrail-duckdb:/var/lib/dbtrail-duckdb:ro
       # Read-only mount of the SAME named volume index-mysql writes its
       # datadir to (#948). `doctor`'s disk-capacity check needs an OS-level
       # `statfs` to measure free space — there is no SQL equivalent
@@ -863,6 +1019,7 @@ services:
       # this service never mounts bintrail-index-secret, which holds the
       # index password.
       - bintrail-router-token:/run/router-token:ro
+      - dbtrail-duckdb:/var/lib/dbtrail-duckdb:ro   # DuckDB's spatial extension, see duckdb-spatial
     depends_on:
       index-init:
         condition: service_completed_successfully
@@ -1086,6 +1243,7 @@ services:
       # The status token (#3585), in a volume of its own: this service never
       # mounts bintrail-index-secret, which holds the index password.
       - bintrail-router-token:/run/router-token:ro
+      - dbtrail-duckdb:/var/lib/dbtrail-duckdb:ro   # DuckDB's spatial extension, see duckdb-spatial
     depends_on:
       index-init:
         condition: service_completed_successfully

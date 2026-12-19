@@ -94,11 +94,13 @@ func TestComposeRouter_agreesWithTheCaptureService(t *testing.T) {
 	// Beside it, the option file's folder (#2671), like every DBTrail
 	// service's (TestCompose_everyServiceMountsTheOptionFile), and the
 	// status token's own volume, read-only (#3637): never the index
-	// password's.
+	// password's. And DuckDB's spatial extension, read-only (#3683).
 	const tokenMount = "bintrail-router-token:/run/router-token:ro"
-	if captureTarget == "" || len(router.Volumes) != 3 || !slices.Contains(router.Volumes, composeVolume+":"+captureTarget+":ro") ||
-		!slices.Contains(router.Volumes, composeOptionFileMount) || !slices.Contains(router.Volumes, tokenMount) {
-		t.Errorf("the router's volumes are %v, want only %s:%s:ro, %s and %s", router.Volumes, composeVolume, captureTarget, composeOptionFileMount, tokenMount)
+	const spatialMount = "dbtrail-duckdb:/var/lib/dbtrail-duckdb:ro"
+	if captureTarget == "" || len(router.Volumes) != 4 || !slices.Contains(router.Volumes, composeVolume+":"+captureTarget+":ro") ||
+		!slices.Contains(router.Volumes, composeOptionFileMount) || !slices.Contains(router.Volumes, tokenMount) ||
+		!slices.Contains(router.Volumes, spatialMount) {
+		t.Errorf("the router's volumes are %v, want only %s:%s:ro, %s, %s and %s", router.Volumes, composeVolume, captureTarget, composeOptionFileMount, tokenMount, spatialMount)
 	}
 	// It listens where the file publishes, on the host's loopback: the MySQL
 	// port, 3309, which only this service serves (#2341). Two services
