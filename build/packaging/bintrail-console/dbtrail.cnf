@@ -507,7 +507,7 @@
 # spatial extension file is there; nothing loads an extension from this folder
 # yet.
 # Default: ~/.duckdb/extensions of the user running the program.
-# Read by: bintrail (doctor, status); bintrail-pg (status).
+# Read by: bintrail (doctor, status).
 #duckdb-extension-dir = /var/lib/dbtrail/duckdb-extensions
 
 # The recover command refuses to write a reversal (undo) SQL script whose

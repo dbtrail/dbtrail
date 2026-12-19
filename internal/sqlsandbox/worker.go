@@ -328,6 +328,13 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			return sessionErr("%s: %v", stmt, err)
 		}
 	}
+	// An extension the copy is to use (#3683) is not loaded here yet. When
+	// it is, its folder comes in the job from the parent (childEnv drops the
+	// variable that names it), and the SET extension_directory and LOAD go
+	// before the restrictions below: whether LOAD still works after
+	// enable_external_access = false or lock_configuration is to be verified
+	// against the engine, not assumed.
+	//
 	// Then the restrictions, then the views, then the lock. The views are
 	// installed AFTER external access is restricted so an installed view can
 	// only ever reach the copy directories, and BEFORE the lock because the

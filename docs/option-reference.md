@@ -483,7 +483,7 @@ The folder where DuckDB extension files are looked for, the same folder DuckDB's
 - Default: ~/.duckdb/extensions of the user running the program.
 - Example: `duckdb-extension-dir = /var/lib/dbtrail/duckdb-extensions`
 - Environment variable: `BINTRAIL_DUCKDB_EXTENSION_DIR`
-- Read by: bintrail (doctor, status); bintrail-pg (status).
+- Read by: bintrail (doctor, status).
 
 ### `recover-max-bytes`
 

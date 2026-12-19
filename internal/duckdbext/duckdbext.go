@@ -1,7 +1,9 @@
 // Package duckdbext answers where a DuckDB extension file is expected on this
-// machine and whether the one there could be loaded, without loading it,
-// downloading it, or opening anything but a throwaway in-memory engine to ask
-// its version and platform.
+// machine and whether the one there could be loaded, without loading it or
+// downloading it. It is plain Go and links no DuckDB: the engine's version
+// and platform come in as an Engine, which package duckdbext/engine asks the
+// linked engine for, so a package that only prints a Result (status, doctor)
+// does not link the engine for it.
 //
 // The layout is DuckDB's own: <base>/<engine version>/<platform>/<name>.duckdb_extension,
 // where <base> is DuckDB's extension_directory setting, or ~/.duckdb/extensions
@@ -15,34 +17,33 @@
 //
 // A SQL worker (internal/sqlsandbox) runs with a scrubbed environment that
 // keeps HOME but drops DirEnv, so whatever loads an extension there must
-// resolve the folder in the parent process and hand it over; it cannot
-// re-read DirEnv in the worker.
+// resolve the folder in the parent process and hand it over in the worker's
+// request; it cannot re-read DirEnv in the worker.
 package duckdbext
 
 import (
-	"bytes"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
-
-	_ "github.com/duckdb/duckdb-go/v2" // the engine whose version and platform the folder is named after
 )
 
 // DirEnv overrides the base folder (DuckDB's extension_directory). It must be
 // an absolute path: a relative one would resolve against whatever folder each
 // process starts in, and a service and a terminal start in different ones.
+// dbtrail.cnf sets it as duckdb-extension-dir.
 const DirEnv = "BINTRAIL_DUCKDB_EXTENSION_DIR"
 
-// Where the base folder came from, as Result.From reports it.
-const (
-	FromEnv  = DirEnv
-	FromHome = "HOME"
-)
+// FromHome is Result.From when the base folder is $HOME/.duckdb/extensions.
+const FromHome = "HOME"
+
+// envOrigin is what a value of DirEnv is said to come from when the caller
+// does not know more (Options.DirOrigin).
+const envOrigin = "the environment variable " + DirEnv
 
 // footerSize is the trailer DuckDB reads from every extension file: 256 bytes
 // of metadata in eight 32-byte fields, then a 256-byte signature. DuckDB
@@ -53,11 +54,12 @@ const (
 	fieldSize  = 32
 )
 
-// Offsets of the metadata fields inside the footer, measured on the official
-// spatial builds for linux_arm64 and linux_amd64 of DuckDB 1.5.6. Each field
-// is NUL-padded text; DuckDB reads them in reverse order.
+// Offsets of the metadata fields inside the footer, as the official spatial
+// builds for linux_arm64 and linux_amd64 of DuckDB 1.5.6 lay them out
+// (testdata/ holds their last 512 bytes). Each field is NUL-padded text;
+// DuckDB reads them in reverse order.
 const (
-	offABI        = 3 * fieldSize // "CPP", "C_STRUCT", ...
+	offABI        = 3 * fieldSize // "CPP", "C_STRUCT", "C_STRUCT_UNSTABLE"
 	offExtVersion = 4 * fieldSize // the extension's own version, e.g. "04270fe"
 	offEngine     = 5 * fieldSize // the DuckDB version it was built for, e.g. "v1.5.6"
 	offPlatform   = 6 * fieldSize // e.g. "linux_arm64"
@@ -67,86 +69,121 @@ const (
 // magic is the value DuckDB expects in the last metadata field.
 const magic = "4"
 
-// engineIdentity asks the linked engine for its version and platform. A test
-// replaces it to stand for another build.
-var engineIdentity = queryEngine
-
-func queryEngine() (version, platform string, err error) {
-	db, err := sql.Open("duckdb", "")
-	if err != nil {
-		return "", "", fmt.Errorf("open an in-memory DuckDB: %w", err)
-	}
-	defer db.Close()
-	if err := db.QueryRow("SELECT version()").Scan(&version); err != nil {
-		return "", "", fmt.Errorf("read the DuckDB version: %w", err)
-	}
-	if err := db.QueryRow("PRAGMA platform").Scan(&platform); err != nil {
-		return "", "", fmt.Errorf("read the DuckDB platform: %w", err)
-	}
-	if version == "" || platform == "" {
-		return "", "", fmt.Errorf("DuckDB answered an empty version (%q) or platform (%q)", version, platform)
-	}
-	return version, platform, nil
+// Engine is the linked DuckDB's version ("v1.5.6") and platform
+// ("linux_arm64"), or why they could not be read.
+type Engine struct {
+	Version, Platform string
+	Err               error
 }
 
-// Platform is the platform DuckDB names its extension folders and files
-// after on this build (linux_amd64, linux_arm64, osx_arm64, ...), as the
-// linked engine reports it. A file built for another platform is refused by
-// DuckDB at LOAD.
-func Platform() (string, error) {
-	_, p, err := engineIdentity()
-	return p, err
+func (e Engine) check() error {
+	switch {
+	case e.Err != nil:
+		return fmt.Errorf("the DuckDB engine could not be asked for its version and platform: %s", firstLine(e.Err))
+	case e.Version == "" || e.Platform == "":
+		return fmt.Errorf("the DuckDB engine reported an empty version (%q) or platform (%q)", e.Version, e.Platform)
+	}
+	return nil
 }
 
-// Version is the DuckDB version of the linked engine ("v1.5.6"), the folder
-// name between the base folder and the platform.
-func Version() (string, error) {
-	v, _, err := engineIdentity()
-	return v, err
+// Options is what a probe needs from its caller.
+type Options struct {
+	Engine Engine
+	// DirOrigin names where DirEnv's value came from, in words for a
+	// sentence ("line 4 of /etc/dbtrail/dbtrail.cnf (duckdb-extension-dir)",
+	// what cli.Origin says). Empty means the environment variable.
+	DirOrigin string
 }
+
+func (o Options) dirOrigin() string {
+	if o.DirOrigin != "" {
+		return o.DirOrigin
+	}
+	return envOrigin
+}
+
+// homeMoved records that duckdbutil.LoadHTTPFS pointed HOME at a temporary
+// folder because the real one could not be used. That folder is where this
+// process lets DuckDB cache what it downloads, not where an extension is
+// installed, so BaseDir refuses it instead of reporting it.
+var homeMoved struct {
+	sync.Mutex
+	from, to string
+}
+
+// NoteHomeMoved is called by whatever repoints HOME (duckdbutil), before it
+// does: from is the HOME it found, to the folder it sets.
+func NoteHomeMoved(from, to string) {
+	homeMoved.Lock()
+	defer homeMoved.Unlock()
+	homeMoved.from, homeMoved.to = from, to
+}
+
+// movedHome is the HOME this process found before moving it, and true, when
+// home is the folder it moved HOME to.
+func movedHome(home string) (string, bool) {
+	homeMoved.Lock()
+	defer homeMoved.Unlock()
+	if homeMoved.to == "" || filepath.Clean(home) != filepath.Clean(homeMoved.to) {
+		return "", false
+	}
+	return homeMoved.from, true
+}
+
+// setHint ends every refusal: how to name a folder instead.
+const setHint = "set " + DirEnv + " (duckdb-extension-dir in dbtrail.cnf) to an absolute folder"
 
 // BaseDir is the folder DuckDB's extension_directory would name: DirEnv when
-// it is set, else $HOME/.duckdb/extensions. from says which (FromEnv or
-// FromHome). It fails rather than guess: with no usable home folder DuckDB
-// itself looks under /.duckdb, and a process that has called
-// duckdbutil.LoadHTTPFS has moved HOME to a temporary folder, neither of
-// which is a place anything installs an extension to.
-func BaseDir() (dir, from string, err error) {
-	if raw, ok := os.LookupEnv(DirEnv); ok && strings.TrimSpace(raw) != "" {
-		d, err := cleanOverride(raw)
-		return d, FromEnv, err
+// it is set, else $HOME/.duckdb/extensions. from is Result.From: dirOrigin
+// for DirEnv (empty: "the environment variable ..."), FromHome otherwise. It
+// fails rather than guess: with no usable home folder DuckDB itself looks
+// under /.duckdb, and a process whose HOME duckdbutil.LoadHTTPFS moved to a
+// temporary folder would look there; neither is a place anything installs an
+// extension to.
+func BaseDir(dirOrigin string) (dir, from string, err error) {
+	if dirOrigin == "" {
+		dirOrigin = envOrigin
+	}
+	if raw, ok := os.LookupEnv(DirEnv); ok && raw != "" {
+		d, err := cleanOverride(raw, dirOrigin)
+		return d, dirOrigin, err
 	}
 	home := os.Getenv("HOME")
 	if strings.TrimSpace(home) == "" {
-		return "", FromHome, fmt.Errorf("HOME is not set, so there is no default folder; set %s to an absolute folder", DirEnv)
+		return "", FromHome, errors.New("HOME is not set, so there is no default folder; " + setHint)
+	}
+	if was, ok := movedHome(home); ok {
+		return "", FromHome, fmt.Errorf("HOME was moved by this process to the temporary folder %s because %q could not be used, and extensions are not installed there; %s", home, was, setHint)
 	}
 	fi, err := os.Stat(home)
 	switch {
 	case err != nil:
-		return "", FromHome, fmt.Errorf("the home folder %s cannot be used (%s); set %s to an absolute folder", home, firstLine(err), DirEnv)
+		return "", FromHome, fmt.Errorf("the home folder %s cannot be used (%s); %s", home, cause(err), setHint)
 	case !fi.IsDir():
-		return "", FromHome, fmt.Errorf("the home folder %s is not a folder; set %s to an absolute folder", home, DirEnv)
+		return "", FromHome, fmt.Errorf("the home folder %s is not a folder; %s", home, setHint)
 	}
 	return filepath.Join(home, ".duckdb", "extensions"), FromHome, nil
 }
 
-func cleanOverride(raw string) (string, error) {
+func cleanOverride(raw, origin string) (string, error) {
 	d := strings.TrimSpace(raw)
 	switch {
+	case d == "":
+		return "", fmt.Errorf("%s holds only spaces; give an absolute folder, or leave it unset to use the home folder", origin)
 	case strings.ContainsAny(d, "\r\n"):
-		return "", fmt.Errorf("%s holds more than one line; it must be one absolute folder", DirEnv)
+		return "", fmt.Errorf("%s holds more than one line; it must be one absolute folder", origin)
 	case strings.HasPrefix(d, "~"):
-		return "", fmt.Errorf("%s is %q: ~ is not expanded there; write the full path", DirEnv, d)
+		return "", fmt.Errorf("%s is %q: ~ is not expanded there; write the full path", origin, d)
 	case !filepath.IsAbs(d):
-		return "", fmt.Errorf("%s is %q, a relative path; it must be absolute, because a service and a terminal start in different folders", DirEnv, d)
+		return "", fmt.Errorf("%s is %q, a relative path; it must be absolute, because a service and a terminal start in different folders", origin, d)
 	}
 	return filepath.Clean(d), nil
 }
 
 // Dir is the folder this build's engine looks in for extension files:
 // BaseDir()/<version>/<platform>.
-func Dir() (string, error) {
-	l, err := locate()
+func Dir(o Options) (string, error) {
+	l, err := locate(o)
 	return l.dir, err
 }
 
@@ -154,11 +191,11 @@ func Dir() (string, error) {
 // Dir()/spatial.duckdb_extension. name is an extension name as DuckDB spells
 // it on disk: lowercase letters, digits and underscores; anything else
 // (empty, uppercase, a space, a slash) is refused rather than folded.
-func Path(name string) (string, error) {
+func Path(name string, o Options) (string, error) {
 	if err := checkName(name); err != nil {
 		return "", err
 	}
-	l, err := locate()
+	l, err := locate(o)
 	if err != nil {
 		return "", err
 	}
@@ -178,19 +215,19 @@ func checkName(name string) error {
 }
 
 type location struct {
-	dir, from, version, platform string
+	base, dir, from string
+	engine          Engine
 }
 
-func locate() (location, error) {
-	base, from, err := BaseDir()
+func locate(o Options) (location, error) {
+	base, from, err := BaseDir(o.dirOrigin())
 	if err != nil {
 		return location{from: from}, err
 	}
-	version, platform, err := engineIdentity()
-	if err != nil {
+	if err := o.Engine.check(); err != nil {
 		return location{from: from}, err
 	}
-	return location{dir: filepath.Join(base, version, platform), from: from, version: version, platform: platform}, nil
+	return location{base: base, dir: filepath.Join(base, o.Engine.Version, o.Engine.Platform), from: from, engine: o.Engine}, nil
 }
 
 // State is what Probe found.
@@ -198,16 +235,17 @@ type State string
 
 const (
 	// StateFound: a readable file whose footer names this build's platform
-	// and engine version. Its signature is not checked, so this says the file
-	// is the right one, not that LOAD will accept it.
+	// and, where DuckDB requires it, its engine version. Its signature is not
+	// checked, so this says the file is the right one, not that LOAD will
+	// accept it.
 	StateFound State = "found"
 	// StateMissing: nothing at the path, or a link to nothing.
 	StateMissing State = "missing"
 	// StateUnreadable: something is there and could not be read.
 	StateUnreadable State = "unreadable"
-	// StateUnusable: something is there that DuckDB would refuse: a folder, a
-	// file too short or without the footer, or one built for another platform
-	// or engine version.
+	// StateUnusable: something is there that DuckDB would refuse: a folder,
+	// a file under a path part that is a file, a file too short or without
+	// the footer, or one built for another platform or engine version.
 	StateUnusable State = "unusable"
 	// StateUnknown: where to look could not be decided (see Reason).
 	StateUnknown State = "unknown"
@@ -219,7 +257,8 @@ type Result struct {
 	State State  `json:"state"`
 	// Path is the file looked for; empty when State is StateUnknown.
 	Path string `json:"path,omitempty"`
-	// From names what decided the base folder: DirEnv or HOME.
+	// From names what decided the base folder: HOME, or where the
+	// duckdb-extension-dir value came from.
 	From string `json:"from,omitempty"`
 	// Platform and EngineVersion are what the file's footer says it was
 	// built for, when a footer was read.
@@ -232,13 +271,13 @@ type Result struct {
 // Probe looks for extension name's file and reads its footer (the last 512
 // bytes, never the whole file). It never downloads, loads or writes
 // anything, and every failure is a State, not an error.
-func Probe(name string) Result {
+func Probe(name string, o Options) Result {
 	r := Result{Name: name}
 	if err := checkName(name); err != nil {
 		r.State, r.Reason = StateUnknown, err.Error()
 		return r
 	}
-	l, err := locate()
+	l, err := locate(o)
 	r.From = l.from
 	if err != nil {
 		r.State, r.Reason = StateUnknown, firstLine(err)
@@ -252,12 +291,18 @@ func Probe(name string) Result {
 func probeFile(r *Result, l location) {
 	fi, err := os.Stat(r.Path)
 	switch {
-	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
-		r.State = StateMissing
-		if li, lerr := os.Lstat(r.Path); lerr == nil && li.Mode()&os.ModeSymlink != 0 {
-			target, _ := os.Readlink(r.Path)
-			r.Reason = "it is a link to " + target + ", which does not exist"
+	case errors.Is(err, syscall.ENOTDIR):
+		r.State, r.Reason = StateUnusable, "a part of this path is a file, not a folder"
+		if part := fileOnTheWay(r.Path); part != "" {
+			r.Reason += ": " + part
 		}
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		r.State = StateMissing
+		r.Reason = missingReason(r.Path, l)
+		return
+	case errors.Is(err, fs.ErrPermission):
+		r.State, r.Reason = StateUnreadable, deniedReason(r.Path)
 		return
 	case err != nil:
 		r.State, r.Reason = StateUnreadable, cause(err)
@@ -272,6 +317,9 @@ func probeFile(r *Result, l location) {
 	f, err := os.Open(r.Path)
 	if err != nil {
 		r.State, r.Reason = StateUnreadable, cause(err)
+		if errors.Is(err, fs.ErrPermission) {
+			r.Reason = "this user may not read the file (" + cause(err) + ")"
+		}
 		return
 	}
 	defer f.Close()
@@ -280,12 +328,18 @@ func probeFile(r *Result, l location) {
 		r.State, r.Reason = StateUnreadable, cause(err)
 		return
 	}
+	judgeFooter(r, footer, l.engine)
+}
+
+// judgeFooter grades a footer against the engine, as DuckDB's LOAD does
+// before it checks the signature.
+func judgeFooter(r *Result, footer []byte, e Engine) {
 	field := func(off int) string {
 		b := footer[off : off+fieldSize]
-		if i := bytes.IndexByte(b, 0); i >= 0 {
+		if i := strings.IndexByte(string(b), 0); i >= 0 {
 			b = b[:i]
 		}
-		return string(b)
+		return printable(string(b))
 	}
 	if field(offMagic) != magic {
 		r.State, r.Reason = StateUnusable, "it has no DuckDB extension footer"
@@ -293,48 +347,122 @@ func probeFile(r *Result, l location) {
 	}
 	r.Platform, r.EngineVersion = field(offPlatform), field(offEngine)
 	abi := field(offABI)
-	switch {
-	case r.Platform != l.platform:
-		r.State, r.Reason = StateUnusable, fmt.Sprintf("it was built for %s and this build is %s", r.Platform, l.platform)
-	case (abi == "" || abi == "CPP") && r.EngineVersion != l.version:
-		r.State, r.Reason = StateUnusable, fmt.Sprintf("it was built for DuckDB %s and this build runs %s", r.EngineVersion, l.version)
-	case abi != "" && abi != "CPP":
-		// A C API extension carries the C API version there, which DuckDB
-		// compares by its own rules; not repeated here.
-		r.State, r.Reason = StateFound, fmt.Sprintf("a %s extension: its DuckDB version (%s) was not compared", abi, r.EngineVersion)
-	default:
+	if r.Platform != e.Platform {
+		r.State, r.Reason = StateUnusable, fmt.Sprintf("it was built for %s and this build is %s", r.Platform, e.Platform)
+		return
+	}
+	switch abi {
+	case "", "CPP", "C_STRUCT_UNSTABLE":
+		// A C++ extension, and one on the unstable C API, load only into
+		// the exact DuckDB version they were built for. An empty type is
+		// how files from before the field existed read.
+		if r.EngineVersion != e.Version {
+			r.State, r.Reason = StateUnusable, fmt.Sprintf("it was built for DuckDB %s and this build runs %s", r.EngineVersion, e.Version)
+			return
+		}
 		r.State = StateFound
+	case "C_STRUCT":
+		// The stable C API: the field holds the C API version, which DuckDB
+		// compares by its own rules; not repeated here.
+		r.State, r.Reason = StateFound, fmt.Sprintf("a C_STRUCT extension: its DuckDB version (%s) was not compared", r.EngineVersion)
+	default:
+		r.State, r.Reason = StateUnusable, fmt.Sprintf("its footer names an extension type DuckDB does not know (%q)", abi)
 	}
 }
 
-// Summary is the one-line account doctor and status print, e.g. "found at
-// /home/u/.duckdb/extensions/v1.5.6/linux_arm64/spatial.duckdb_extension
-// (folder from HOME)".
-func (r Result) Summary() string {
-	from := ""
-	if r.From != "" {
-		from = " (folder from " + r.From + ")"
+// printable replaces control and non-ASCII bytes, so a footer field never
+// prints as anything but one line of text.
+func printable(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c < 0x20 || c > 0x7e {
+			b[i] = '?'
+		}
 	}
+	return string(b)
+}
+
+// missingReason says more than "not there" when there is more to say: a
+// link to nothing, or a folder of the caller's own that does not exist.
+func missingReason(path string, l location) string {
+	if li, err := os.Lstat(path); err == nil && li.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "it is a link that could not be read (" + cause(err) + ")"
+		}
+		return "it is a link to " + target + ", which does not exist"
+	}
+	if l.from != FromHome {
+		if _, err := os.Stat(l.base); errors.Is(err, fs.ErrNotExist) {
+			return "the folder " + l.base + " does not exist"
+		}
+	}
+	return ""
+}
+
+// fileOnTheWay is the first part of path, from the top, that exists and is
+// not a folder; "" when none is found.
+func fileOnTheWay(path string) string {
+	for _, p := range prefixes(path) {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return ""
+		}
+		if !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// deniedReason names the folder that keeps this user out of path: the parent
+// of the first part, from the top, that cannot be looked at.
+func deniedReason(path string) string {
+	for _, p := range prefixes(path) {
+		if _, err := os.Stat(p); errors.Is(err, fs.ErrPermission) {
+			return "the folder " + filepath.Dir(p) + " does not let this user in (permission denied)"
+		}
+	}
+	return "permission denied"
+}
+
+// prefixes is every path from the first folder under the root down to path.
+func prefixes(path string) []string {
+	var out []string
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if filepath.Dir(p) == p {
+			break
+		}
+		out = append([]string{p}, out...)
+	}
+	return out
+}
+
+// Summary is the one-line account doctor and status print, e.g. "found at
+// /home/u/.duckdb/extensions/v1.5.6/linux_arm64/spatial.duckdb_extension;
+// folder from HOME".
+func (r Result) Summary() string {
+	var s string
 	switch r.State {
 	case StateFound:
-		s := "found at " + r.Path + from
-		if r.Reason != "" {
-			s += "; " + r.Reason
-		}
-		return s
+		s = "found at " + r.Path
 	case StateMissing:
-		s := "not installed: looked for " + r.Path + from
-		if r.Reason != "" {
-			s += "; " + r.Reason
-		}
-		return s
+		s = "not installed: looked for " + r.Path
 	case StateUnreadable:
-		return r.Path + from + " cannot be read: " + r.Reason
+		s = r.Path + " cannot be read"
 	case StateUnusable:
-		return r.Path + from + " cannot be loaded: " + r.Reason
+		s = r.Path + " cannot be loaded"
 	default:
 		return "not checked: " + r.Reason
 	}
+	if r.Reason != "" {
+		sep := "; "
+		if r.State == StateUnreadable || r.State == StateUnusable {
+			sep = ": "
+		}
+		s += sep + r.Reason
+	}
+	return s + "; folder from " + r.From
 }
 
 // cause is an error without the path a *fs.PathError repeats: the summary

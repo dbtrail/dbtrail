@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -25,11 +26,30 @@ func TestCheckSpatialExtension(t *testing.T) {
 		if got.Name != SpatialExtensionCheckName || got.Status != c.want {
 			t.Errorf("%s: %s/%s, want %s", c.r.State, got.Name, got.Status, c.want)
 		}
-		if !strings.HasPrefix(got.Detail, c.r.Summary()) || !strings.Contains(got.Detail, "on this machine") || !strings.Contains(got.Detail, "for information only") {
+		if !strings.HasPrefix(got.Detail, c.r.Summary()) || !strings.Contains(got.Detail, "for information only") {
+			t.Errorf("%s: detail %q", c.r.State, got.Detail)
+		}
+		// "not checked" must not go on to say it checked.
+		if checked := strings.Contains(got.Detail, "Checked on this machine"); checked == (c.r.State == duckdbext.StateUnknown) {
 			t.Errorf("%s: detail %q", c.r.State, got.Detail)
 		}
 		if got.Remediation != "" || got.Optional {
 			t.Errorf("%s: an informational line carries a remediation or an optional flag: %+v", c.r.State, got)
 		}
+	}
+}
+
+// TestBuildHasNoSpatialLine: the line is doctor's own, added with the
+// opt-in checks; doctor.Build also feeds `up` and the web interface, which
+// run elsewhere than the extension would be looked for.
+func TestBuildHasNoSpatialLine(t *testing.T) {
+	rep := Build(context.Background(), "nouser:nopass@tcp(127.0.0.1:1)/", "", "", 0)
+	for _, c := range rep.Checks {
+		if c.Name == SpatialExtensionCheckName {
+			t.Fatalf("doctor.Build carries %q", c.Name)
+		}
+	}
+	if len(rep.Checks) == 0 {
+		t.Fatal("Build returned no checks; the guard is not reading a report")
 	}
 }

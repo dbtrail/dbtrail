@@ -22,7 +22,7 @@ func TestStatusExtensionsSection(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{
 		"=== DuckDB extensions (this machine) ===",
-		"  spatial: not installed: looked for " + p + " (folder from HOME)",
+		"  spatial: not installed: looked for " + p + "; folder from HOME",
 		"for information only",
 	} {
 		if !strings.Contains(out, want) {
@@ -58,5 +58,34 @@ func TestStatusExtensionsSection(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "duckdb_extensions") {
 		t.Errorf("a caller that did not look emitted the field:\n%s", buf.String())
+	}
+}
+
+// TestStatusExtensionsJSONUnknown: a probe that could not decide where to
+// look carries no path, and says where the value came from and why.
+func TestStatusExtensionsJSONUnknown(t *testing.T) {
+	r := duckdbext.Result{Name: "spatial", State: duckdbext.StateUnknown, From: "line 4 of /etc/dbtrail/dbtrail.cnf (duckdb-extension-dir)",
+		Reason: `line 4 of /etc/dbtrail/dbtrail.cnf (duckdb-extension-dir) is "ext", a relative path`}
+	var buf bytes.Buffer
+	if err := (&StatusData{Extensions: []duckdbext.Result{r}}).WriteJSON(&buf); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Exts []map[string]any `json:"duckdb_extensions"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Exts) != 1 {
+		t.Fatalf("%s", buf.String())
+	}
+	e := got.Exts[0]
+	if _, hasPath := e["path"]; hasPath || e["state"] != "unknown" || e["from"] != r.From || e["reason"] != r.Reason {
+		t.Fatalf("duckdb_extensions[0] = %v", e)
+	}
+	buf.Reset()
+	(&StatusData{Extensions: []duckdbext.Result{r}}).Write(&buf)
+	if !strings.Contains(buf.String(), "  spatial: not checked: "+r.Reason+"\n") {
+		t.Fatalf("text:\n%s", buf.String())
 	}
 }

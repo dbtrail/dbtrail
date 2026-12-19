@@ -2739,6 +2739,13 @@ func (r *Runner) Close() {
 // them, and a scrubbed environment is one less thing a query could read
 // back (DuckDB 1.4.5 has no getenv function, but the rule does not depend on
 // that staying true).
+//
+// BINTRAIL_DUCKDB_EXTENSION_DIR is not kept either (#3683). A worker that is
+// to load an extension gets the folder resolved in this, the parent,
+// process (duckdbext.BaseDir with the engine's version and platform) and
+// passed in its request, never re-read from the environment here. HOME is
+// kept but may already be the temporary folder duckdbutil.LoadHTTPFS moved
+// it to, which duckdbext refuses as an extension folder.
 func childEnv() []string {
 	keep := map[string]bool{"PATH": true, "HOME": true, "TMPDIR": true, "TMP": true, "TEMP": true,
 		"SYSTEMROOT": true, "USERPROFILE": true,

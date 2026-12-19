@@ -17,7 +17,6 @@ import (
 	"github.com/dbtrail/dbtrail/internal/cliutil"
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/doctor"
-	"github.com/dbtrail/dbtrail/internal/duckdbext"
 	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/rotation"
 )
@@ -123,7 +122,7 @@ func doctorOptInChecks(baselineS3, baselineRegion string, every time.Duration, s
 // doctor.Build, which also feeds `bintrail up` and the web interface, for the
 // same reason as the disk check: it describes the machine doctor runs on.
 func spatialExtensionCheck(context.Context) doctor.CheckResult {
-	return doctor.CheckSpatialExtension(duckdbext.Probe("spatial"))
+	return doctor.CheckSpatialExtension(probeSpatial())
 }
 
 // fullReadDiskCheck is the disk a full read needs (#2259; advisory, never
