@@ -57,6 +57,11 @@ if [ "$1" = -c ] && [ "${2%% *}" = %u ]; then
 fi
 exec /usr/bin/stat "$@"
 `,
+	// head -c N is recorded, so a test can see the cap a copy was made with.
+	"head": `#!/bin/sh
+[ "$1" = -c ] && echo "head $*" >> "$STUB_LOG"
+exec /usr/bin/head "$@"
+`,
 	"uname": `#!/bin/sh
 [ "$1" = -m ] && { echo "${STUB_ARCH:-x86_64}"; exit 0; }
 exec /bin/uname "$@"

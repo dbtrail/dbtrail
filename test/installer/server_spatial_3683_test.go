@@ -576,6 +576,11 @@ func TestServerSpatial_aFileOfYourOwn(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("the given file was removed: %v", err)
 		}
+		// Packed or not, the copy is capped one byte past 256 MB, so a huge
+		// file is refused without filling the disk first.
+		if countLines(r.calls, "head -c 268435457") != 1 {
+			t.Errorf("%s: not copied with a cap of 256 MB + 1 byte:\n%s", p, r.calls)
+		}
 		mustFind(t, r, "linux_amd64")
 	}
 	bad := filepath.Join(stub, "bad.gz")
