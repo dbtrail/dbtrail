@@ -126,8 +126,8 @@ func (s *baselineSupervisor) noteStaged(key string, chainStart time.Time, seq in
 
 // stageDiscarded says whether the stage the job made last of key's chain is
 // gone with no refresh having taken it: the refresh found it too old or
-// failing a check and removed it, or the sweep did. The pending mark is
-// dropped either way. While a refresh of the server runs nothing is decided:
+// failing a check and removed it, or the sweep did. A stage still there
+// keeps the mark. While a refresh of the server runs nothing is decided:
 // it may have taken the stage and not yet published (noteAdoptions), and the
 // job runs alongside the next refresh.
 func (s *baselineSupervisor) stageDiscarded(serverID, key, tableDir string, chainStart time.Time) bool {
@@ -142,10 +142,21 @@ func (s *baselineSupervisor) stageDiscarded(serverID, key, tableDir string, chai
 		return false
 	}
 	seq := h.pendingSeq
+	s.mu.Unlock()
+	// Still there (a refresh at another cadence, or a reread, did not look
+	// for it): the mark stays for the refresh that does.
+	if stagedAtPair(tableDir, chainStart, seq) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h, ok = s.rewriteHolds[key]
+	if !ok || !h.pending || h.pendingSeq != seq || !h.chainStart.Equal(chainStart) {
+		return false
+	}
 	h.pending = false
 	s.rewriteHolds[key] = h
-	s.mu.Unlock()
-	return !stagedAtPair(tableDir, chainStart, seq)
+	return true
 }
 
 // stagedAtPair says whether tableDir holds a finished stage of the chain that

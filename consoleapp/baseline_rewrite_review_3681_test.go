@@ -714,3 +714,43 @@ func TestRewriteJobFlag_reachesTheSupervisor(t *testing.T) {
 		}
 	}
 }
+
+// Through the daemon's own path (TriggerRefresh, the job launched by the
+// refresh): a stage made after the first refresh, still there after a second
+// one that did not take it, and gone after a third one that did not take it
+// either, is counted as discarded once, with the job's Warn and a wait.
+func TestTriggerRefresh_aStageTheRefreshDropsWaits(t *testing.T) {
+	sup, req, rs := rewriteRig(t, "orders")
+	refreshRigFor(t, sup)
+	logs := captureSlogFor(t)
+	prevFold := foldTables
+	t.Cleanup(func() { foldTables = prevFold })
+	foldTables = func(context.Context, reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
+		return []*reconstruct.TableReport{{Schema: "shop", Table: "orders"}}, nil, nil
+	}
+	const said = "removed without a refresh taking it"
+	cycle(t, sup, req, rewriteTestInterval)
+	if n := len(rs.Calls()); n != 1 {
+		t.Fatalf("fixture: %d stages after the first refresh", n)
+	}
+	// Not taken, still there: the job leaves it and keeps watching it.
+	cycle(t, sup, req, rewriteTestInterval)
+	if n := len(rs.Calls()); n != 1 || strings.Contains(logs.String(), said) {
+		t.Fatalf("a stage still there was counted or remade (%d stages)", n)
+	}
+	// Dropped by the refresh (as checkStage does for a stage too old).
+	if err := os.RemoveAll(filepath.Join(rewriteDirFor(req.BaselineDir), "shop", "orders")); err != nil {
+		t.Fatal(err)
+	}
+	cycle(t, sup, req, rewriteTestInterval)
+	if n := len(rs.Calls()); n != 1 || strings.Count(logs.String(), said) != 1 {
+		t.Fatalf("after the stage was dropped: %d stages, %d Warns; want no new stage and one Warn\n%s", n, strings.Count(logs.String(), said), logs.String())
+	}
+	key := rewriteTableKey(resolveFolder(req.BaselineDir), "shop", "orders")
+	sup.mu.Lock()
+	w := time.Until(sup.rewriteHolds[key].until)
+	sup.mu.Unlock()
+	if w < 50*time.Minute || w > time.Hour {
+		t.Fatalf("the table waits %s, want about an hour", w)
+	}
+}
