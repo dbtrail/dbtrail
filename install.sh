@@ -790,6 +790,20 @@ if [ -z "$ready" ]; then
   exit 1
 fi
 
+# DuckDB's spatial extension (#3683): the stack's duckdb-spatial service
+# downloads it while the stack starts, and nothing waits for it. Its last
+# line, read once here, says how that ended; a download still going is
+# named with the command that shows its end. A compose file from before the
+# service has none of this, and nothing is said.
+if $COMPOSE config --services 2>/dev/null | grep -qx duckdb-spatial; then
+  sp=$($COMPOSE logs --no-color duckdb-spatial 2>/dev/null | grep -o 'spatial extension: .*' | tail -n 1)
+  case "$sp" in
+    "spatial extension: warning: "*) warn "DuckDB's spatial extension: ${sp#spatial extension: warning: }" ;;
+    "spatial extension: "*) say "${DIM}    DuckDB's spatial extension: ${sp#spatial extension: }${RST}" ;;
+    *) say "${DIM}    DuckDB's spatial extension is still downloading. To see how it ends: cd ${DIR} && ${COMPOSE} logs duckdb-spatial${RST}" ;;
+  esac
+fi
+
 # ── 5. next steps: the whole point of this script ───────────────────────
 # Short on purpose: three steps to copy and paste, then one line each for the
 # browser, where the history is, and the page with the rest (stop, upgrade,

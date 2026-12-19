@@ -360,6 +360,71 @@ honest limits:
   Detect that with the stream-lag/error alerting rules on the metrics
   endpoint above, or `bintrail status --fail-on-gap` from cron.
 
+### DuckDB's spatial extension
+
+DuckDB needs its `spatial` extension for map columns (geometry types). The
+image does not carry it: the `duckdb-spatial` service downloads it from
+DuckDB's own repository, `extensions.duckdb.org` (27 to 29 MB, 73 to 81 MB
+once unpacked, depending on the architecture), into the `dbtrail-duckdb`
+volume. It downloads the build for the DuckDB version the image links and
+keeps it only when its SHA-256 is one the compose file has, the same list
+`install-server.sh` uses. `bintrail`, `router` and `pg-router` mount that
+volume read-only at `/var/lib/dbtrail-duckdb`, where DBTrail looks for the
+file, so there is nothing to configure.
+
+The service runs on every `docker compose up -d` and then stops. When the
+right file is already in the volume it downloads nothing, so a restart needs
+no network. When it cannot add the file (no network, a proxy, a DuckDB
+version the compose file has no SHA-256 for), it says why in its last line
+and stops: nothing waits for it, and DBTrail runs as before. To see how its
+last run ended, and to run it again:
+
+```bash
+docker compose logs duckdb-spatial
+docker compose up duckdb-spatial
+```
+
+A few things to know:
+
+- **Upgrades.** A new release can link a newer DuckDB. Its compose file has
+  the SHA-256 for it, which is one more reason to take the compose file on
+  every upgrade ([Upgrading the stack](#upgrading-the-stack)). The service
+  removes the builds for DuckDB versions the image does not link.
+- **Proxies.** Containers do not use the proxy of your shell. Docker gives them
+  the one set under `proxies` in `~/.docker/config.json` of the user who runs
+  `docker compose`.
+- **Not wanted.** `DBTRAIL_SKIP_SPATIAL=1` in `.env` and the service downloads
+  nothing.
+- **The volume is the service's.** It runs as root, removes what does not
+  belong there (links, leftovers of a run cut short, a file that is not a
+  checked build, the builds for other DuckDB versions), and gives what stays
+  to root, folders 0755 and files 0644. The services that read it run as user 999 and cannot
+  change it.
+
+**With no internet on this machine**, download the file elsewhere and copy it
+into the volume. The service's warning names the DuckDB version and the
+platform (`v1.5.6` and `linux_amd64` below are examples). On a machine with
+internet:
+
+```bash
+curl -fsSLO https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz
+```
+
+Copy the file next to `docker-compose.yml`, then, in that folder:
+
+```bash
+docker compose run --rm --no-deps \
+  -v "$PWD/spatial.duckdb_extension.gz:/tmp/spatial.gz:ro" \
+  --entrypoint sh duckdb-spatial -c \
+  'mkdir -p /var/lib/dbtrail-duckdb/v1.5.6/linux_amd64 &&
+   gzip -dc /tmp/spatial.gz > /var/lib/dbtrail-duckdb/v1.5.6/linux_amd64/spatial.duckdb_extension'
+docker compose up duckdb-spatial
+```
+
+The second command checks the file against its SHA-256. It says
+`already in place` when the file is the right one, and removes it when it is
+not.
+
 ### The bundled index MySQL 8.4
 
 The bundled index is **MySQL 8.4 LTS**, pinned to an exact minor tag. The
@@ -1096,6 +1161,7 @@ surface, use the demo image ([demo.md](./demo.md)).
 | `ROUTER_STATUS_TOKEN_FILE` | compose `router` and `bintrail` services (optional) | Path, inside both containers, of the file that holds the router's status token (default `/run/router-token/router_status_token`, made by `index-init`) |
 | `ROUTER_URL` | compose (optional) | Where the web interface reads the router's numbers to show them on its MySQL clients page (default `http://router:9091`, the `router` service; set empty to show nothing about a router) |
 | `INDEX_MYSQL_ROOT_PASSWORD` | compose (optional) | Pin the bundled index root password (set *before* first boot; default: randomly generated into the `bintrail-index-secret` volume) |
+| `DBTRAIL_SKIP_SPATIAL` | compose `duckdb-spatial` service (optional) | `1`: DuckDB's spatial extension is not downloaded ([DuckDB's spatial extension](#duckdbs-spatial-extension)) |
 | `BINTRAIL_TAG` | compose (optional) | Image tag to run (default `latest`): the release version without the `v` (`0.130.0`). The install script writes the version it installed |
 | `BASELINE_SOURCE_DSN` | compose `baseline` profile | Source MySQL to snapshot (default: `SOURCE_DSN`) |
 | `BASELINE_SCHEMAS` | compose `baseline` profile | Comma-separated schemas to snapshot (default: `SCHEMAS`; empty = all user schemas, system schemas excluded) |

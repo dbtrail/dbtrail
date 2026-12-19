@@ -20,7 +20,9 @@ import (
 // `docker compose pull` also writes down the BINTRAIL_TAG line .env holds at
 // that moment, so a test sees what the pull was run with. `docker compose
 // config --images` prints STUB_IMAGES; `docker compose config -q` fails with
-// STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. `compose pull`
+// STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. `docker compose
+// config --services` prints STUB_SERVICES, one per word, and `docker compose
+// logs` prints STUB_SPATIAL_LOG (the duckdb-spatial service's log, #3683). `compose pull`
 // and `compose up` print what the real ones print, the stack's container
 // names (index-mysql, router) on stdout and stderr, and fail with
 // STUB_PULL_FAIL and STUB_UP_FAIL. STUB_PULL_SLEEP and STUB_UP_SLEEP make
@@ -48,7 +50,9 @@ case "$1 $2" in
                 [ -n "$STUB_UP_SLEEP" ] && sleep "$STUB_UP_SLEEP"
                 [ -n "$STUB_UP_FAIL" ] && { echo "Error: container dbtrail-index-mysql-1 is unhealthy" >&2; exit 1; } ;;
   "compose config") [ "$3" = --images ] && [ -n "$STUB_IMAGES" ] && printf '%s\n' "$STUB_IMAGES"
+                    [ "$3" = --services ] && [ -n "$STUB_SERVICES" ] && printf '%s\n' $STUB_SERVICES
                     [ "$3" = -q ] && [ -n "$STUB_CONFIG_FAIL" ] && exit 1 ;;
+  "compose logs") [ -n "$STUB_SPATIAL_LOG" ] && printf '%s\n' "$STUB_SPATIAL_LOG" ;;
 esac
 [ "$1" = run ] && [ -n "$STUB_RUN_FAIL" ] && exit 1
 exit 0
@@ -554,11 +558,12 @@ func TestCompose_pgRouterService(t *testing.T) {
 	}
 	// The state volume read-only, and the option file's folder (#2671).
 	// And the status token's own volume, read-only (#3585): never the index
-	// password's.
-	if len(svc.Volumes) != 3 || !slices.Contains(svc.Volumes, "bintrail-state:/var/lib/bintrail:ro") ||
+	// password's. And DuckDB's spatial extension, read-only (#3683).
+	if len(svc.Volumes) != 4 || !slices.Contains(svc.Volumes, "bintrail-state:/var/lib/bintrail:ro") ||
 		!slices.Contains(svc.Volumes, "./dbtrail-config:/etc/dbtrail-config") ||
-		!slices.Contains(svc.Volumes, "bintrail-router-token:/run/router-token:ro") {
-		t.Errorf("volumes = %v, want the state volume read-only, the option file's folder and the status token's volume read-only", svc.Volumes)
+		!slices.Contains(svc.Volumes, "bintrail-router-token:/run/router-token:ro") ||
+		!slices.Contains(svc.Volumes, "dbtrail-duckdb:/var/lib/dbtrail-duckdb:ro") {
+		t.Errorf("volumes = %v, want the state volume read-only, the option file's folder, the status token's volume read-only and DuckDB's spatial extension's read-only", svc.Volumes)
 	}
 }
 
