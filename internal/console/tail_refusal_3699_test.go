@@ -159,10 +159,13 @@ func TestTailRefusal_3699(t *testing.T) {
 		if _, err := k.refresh(ctx, []views.BaselineTable{orders}); err != nil { // the build reads up to event 1
 			t.Fatal(err)
 		}
+		// The catch-up's first page (2, 3: three keys, over 2) freezes the
+		// tail; its second (4) is another case of the name.
 		f.add("orders", "2")
-		f.add("orders", "3") // the catch-up's first page: 3 keys, over 2, frozen
-		f.add("Orders", "4") // its second page: another case of the name
-		if _, err := k.refresh(ctx, []views.BaselineTable{customers}); err != nil { // moves the cursor to 4
+		f.add("orders", "3")
+		f.add("Orders", "4")
+		// Another table's statement moves the cursor to 4.
+		if _, err := k.refresh(ctx, []views.BaselineTable{customers}); err != nil {
 			t.Fatal(err)
 		}
 		close(gate)
