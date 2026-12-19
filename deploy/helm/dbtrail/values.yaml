@@ -18,8 +18,9 @@ image:
 # time, and the web interface reads it only when dbtrail-0 starts: programs
 # get 401 until then.
 # history-token, the web interface's token for a program that reads change
-# history and writes undo SQL, is optional the same way, with the same
-# caveats.
+# history and writes undo SQL, is optional too: without it the token is off
+# and nothing is logged. A pod start step turns it off, with the reason in
+# the log, when it repeats a password or monitoring-token of the Secret.
 existingSecret: ""
 
 # Capture, snapshots and the web interface.

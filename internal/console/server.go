@@ -104,8 +104,9 @@ type Config struct {
 	// history and generates undo SQL (history_token.go): accepted as a Bearer
 	// on a fixed list of /api routes only. It reads row data for every
 	// registered server. Empty turns it off. New refuses a value equal to
-	// Token, the managed MCP token, the local token or MonitoringToken, and
-	// one with spaces or line breaks. It is not a credential for the bind
+	// Token, the managed MCP token or the local token; one equal to
+	// MonitoringToken or with spaces in it is turned off instead (history
+	// problem in /api/capabilities). It is not a credential for the bind
 	// policy.
 	HistoryToken string
 	// HistoryTokenProblem is why a history token that was set is off, the
@@ -1010,16 +1011,27 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, monitoringStartError(cfg.MonitoringTokenSource, err)
 	}
-	// The history token, checked the same way and for the same reasons. Equal
-	// to the monitoring token is refused too: the monitoring token is checked
-	// first in tokenMiddleware, so the history program would get 403 on every
-	// call with nothing saying why.
+	// The history token. Equal to the access token is a refusal to start
+	// (newHistoryToken), as for the managed MCP and local tokens below: that
+	// value would get more than the operator meant. Every other problem turns
+	// the history token OFF, with an error in the log and the reason in
+	// /api/capabilities, and the process starts: under watch it also
+	// captures, and an optional token must never stop capture. Equal to the
+	// monitoring token is one of those: tokenMiddleware checks the monitoring
+	// token first, so the value would get less, never more.
+	historyProblem := cfg.HistoryTokenProblem
 	history, err := newHistoryToken(cfg.HistoryToken, token)
-	if err != nil {
+	switch {
+	case errors.Is(err, errHistoryTokenIsAccessToken):
 		return nil, historyStartError(cfg.HistoryTokenSource, err)
+	case err != nil:
+		history, historyProblem = nil, historyStartError(cfg.HistoryTokenSource, err).Error()
+	case history.sameAs(monitoring):
+		history, historyProblem = nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsMonitoringToken).Error()
 	}
-	if history.sameAs(monitoring) {
-		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsMonitoringToken)
+	if history == nil && historyProblem != "" && historyProblem != cfg.HistoryTokenProblem {
+		slog.Error("console: the history token cannot be used, so it is off: programs that send it get 401 or the monitoring token's answers until it is corrected and DBTrail restarts; everything else starts as usual",
+			"reason", historyProblem)
 	}
 	// A missing auth file is the EXPECTED first-run state (browser setup creates
 	// it). Only warn about a missing explicit --auth-file when setup is NOT the
@@ -1071,7 +1083,7 @@ func New(cfg Config) (*Server, error) {
 		monitoring:              monitoring,
 		monitoringProblem:       cfg.MonitoringTokenProblem,
 		history:                 history,
-		historyProblem:          cfg.HistoryTokenProblem,
+		historyProblem:          historyProblem,
 		denyTables:              cfg.DenyTables,
 		redactCols:              cfg.RedactColumns,
 		profileActive:           profileActive,

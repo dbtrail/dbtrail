@@ -46,8 +46,8 @@ be read (helm install and upgrade); helm template and Argo CD cannot. */ -}}
 {{- end }}
 {{- /* The same for history-token, which reads row history: equal to a
 password or to monitoring-token, a program given one would hold the other.
-The web interface also refuses to start on a history token equal to the
-monitoring token; this says it before the pod starts. */ -}}
+helm template and Argo CD cannot run this check (lookup reads nothing
+there); the history-check step at pod start covers them. */ -}}
 {{- if .Values.existingSecret }}
 {{- $mine := (lookup "v1" "Secret" .Release.Namespace .Values.existingSecret).data | default dict }}
 {{- $hist := index $mine "history-token" | default "" | b64dec | trim }}

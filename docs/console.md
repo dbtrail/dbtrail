@@ -2745,7 +2745,8 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
 - It is not a way to administer the web interface: it does not count as a
   credential for a non-loopback bind and does not close first-run setup.
 - When the monitoring token equals the access token (`--token` /
-  `BINTRAIL_CONSOLE_TOKEN`) or the managed MCP token, the web interface does
+  `BINTRAIL_CONSOLE_TOKEN`), the managed MCP token or the token for commands
+  on this machine, the web interface does
   not start, and under `watch` that means capture does not start either.
   That value would get more than read access (full access, or the MCP
   tools' row data), and a program meant to be read-only would hold it.
@@ -2798,12 +2799,23 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
   `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE` naming a file that holds it. There is
   no flag. It is read once, at start. The same value rules as the monitoring
   token apply.
-- When it equals the access token, the managed MCP token, the token for
-  commands on this machine or the monitoring token, the web interface does
-  not start, and under `watch` that means capture does not start either. A
-  value that cannot be used is an error in the startup log and the token
-  stays off; `GET /api/capabilities` reports `auth.history_token` (`"on"`,
-  `"off"` or `"invalid: <reason>"`) to a full-access session.
+- When it equals the access token, the managed MCP token or the token for
+  commands on this machine, the web interface does not start, and under
+  `watch` that means capture does not start either: that value would get
+  more than history access.
+- When it equals the monitoring token, or cannot be used (a file that cannot
+  be read, an empty file, a character a token cannot have), the startup log
+  has an error, the history token stays off and everything else starts,
+  capture included. A request carrying a value equal to the monitoring token
+  is answered as the monitoring token. `GET /api/capabilities` reports
+  `auth.history_token` (`"on"`, `"off"` or `"invalid: <reason>"`) to a
+  full-access session.
+- When the file `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE` names is missing and a
+  file of the same name ending in `.off` is beside it, the token is off on
+  purpose: an empty `.off` file logs nothing and reports `"off"`, and a line
+  in it is the reason reported as `"invalid: <reason>"`. The Kubernetes charts
+  write one at pod start (see [Kubernetes](kubernetes.md)). A missing file
+  with no `.off` beside it is still an error.
 - It is accepted only as an `Authorization: Bearer` header. A cookie carrying
   it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it. It does not
   count as a credential for a non-loopback bind and does not close first-run

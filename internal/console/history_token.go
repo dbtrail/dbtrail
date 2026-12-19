@@ -33,7 +33,10 @@ import (
 //     Everything else, including POST /api/recover-cascade and /api/sql, is
 //     refused before the route is looked up. A list of routes, not a
 //     permission and a method: a new route added later on query:execute does
-//     not become reachable by this token by accident.
+//     not become reachable by this token by accident. POST
+//     /api/recover-cascade is kept off by this list ONLY: it needs
+//     recover:execute, which the policy holds, so the second check below
+//     would let it through.
 //   - With a fixed policy (historyPermissions) that authzMiddleware enforces
 //     as a second check, so a route listed here by mistake on a tier the
 //     token does not hold is still refused.
@@ -112,20 +115,20 @@ type historyToken struct {
 	policy *ext.AccessPolicy
 }
 
-// errHistoryTokenIsAccessToken, errHistoryTokenIsMCPToken,
-// errHistoryTokenIsLocalToken and errHistoryTokenIsMonitoringToken are New's
-// refusals to start when the history token equals another credential. A
-// request carrying a shared value would be let in by whichever credential is
-// checked first, so the program would get more (or less) than the operator
-// meant, and nothing would say so.
+// errHistoryTokenIsAccessToken, errHistoryTokenIsMCPToken and
+// errHistoryTokenIsLocalToken are New's refusals to start: a request
+// carrying the shared value would get more than history access, and nothing
+// would say so. errHistoryTokenIsMonitoringToken is not a refusal: that value
+// is let in as the monitoring token, which grants less, so New turns the
+// history token off and starts (an optional token never stops capture).
 var (
 	errHistoryTokenIsAccessToken     = errors.New("it is the same as the access token (--token / BINTRAIL_CONSOLE_TOKEN): a request carrying it would get full access, not history access. Set a different value")
 	errHistoryTokenIsMCPToken        = errors.New("it is the same as the managed MCP token: /mcp would accept it too. Set a different value")
 	errHistoryTokenIsLocalToken      = errors.New("it is the same as the token for commands on this machine: a request carrying it would get full access, not history access. Set a different value")
-	errHistoryTokenIsMonitoringToken = errors.New("it is the same as the monitoring token (BINTRAIL_CONSOLE_MONITORING_TOKEN): one value cannot be both a monitoring token and a history token. Set a different value")
+	errHistoryTokenIsMonitoringToken = errors.New("it is the same as the monitoring token (BINTRAIL_CONSOLE_MONITORING_TOKEN): a request carrying it is let in as the monitoring token, so the history token is off. Set a different value")
 )
 
-// errHistoryTokenSpaces refuses a value with spaces or line breaks in it, for
+// errHistoryTokenSpaces turns off a value with spaces or line breaks in it, for
 // the same reason as errMonitoringTokenSpaces: an HTTP client trims the header
 // it sends, so such a value could never match.
 var errHistoryTokenSpaces = errors.New("it has spaces or line breaks in it: a token is one word on one line")

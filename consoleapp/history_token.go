@@ -1,7 +1,9 @@
 package consoleapp
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"strings"
@@ -21,10 +23,19 @@ const (
 // "" for all three when none is set. It follows readMonitoringToken: a value
 // that cannot be used comes back as token "" and the reason in problem, and
 // the token is off. It is never a reason to stop, since the process that
-// reads it may also be the one capturing changes. A usable value equal to
-// another credential is refused by console.New instead.
+// reads it may also be the one capturing changes. A usable value equal to the
+// access, MCP or local token is refused by console.New, and one equal to the
+// monitoring token is turned off there.
 func readHistoryToken() (token, source, problem string) {
 	source = historyTokenSource()
+	if f := os.Getenv(historyTokenFileEnv); f != "" && os.Getenv(historyTokenEnv) == "" {
+		if reason, off := historyTokenOff(f); off {
+			if reason == "" {
+				return "", "", ""
+			}
+			return "", source, source + ": " + reason
+		}
+	}
 	tok, err := readStatusToken(historyTokenEnv, historyTokenFileEnv)
 	if err != nil {
 		return "", source, source + ": " + err.Error()
@@ -59,4 +70,37 @@ func resolveHistoryToken() (token, source, problem string) {
 			"reason", problem)
 	}
 	return token, source, problem
+}
+
+// historyTokenOffSuffix names the file that says the history token is off on
+// purpose, beside the file BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE names. The
+// Kubernetes charts write it at pod start (their history-check step) instead
+// of the token: empty when the Secret has no history-token key, so the token
+// is off and nothing is logged, or one line saying why it is off. Only a
+// missing token file WITH this file beside it is read this way: a typo in a
+// hand-written path still reads as a file that cannot be read.
+const historyTokenOffSuffix = ".off"
+
+// historyTokenOff reports whether the token file is missing and its .off
+// file is there, and the reason that file holds ("" = not configured).
+func historyTokenOff(file string) (reason string, off bool) {
+	if _, err := os.Stat(file); !errors.Is(err, fs.ErrNotExist) {
+		return "", false
+	}
+	data, err := os.ReadFile(file + historyTokenOffSuffix)
+	if err != nil {
+		return "", false
+	}
+	// One line of printable text, cut short: it reaches a log line and
+	// /api/capabilities.
+	reason = strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(string(data)))
+	if len(reason) > 300 {
+		reason = reason[:300]
+	}
+	return reason, true
 }

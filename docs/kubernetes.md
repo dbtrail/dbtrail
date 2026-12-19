@@ -252,12 +252,24 @@ cluster takes it with a `secretKeyRef` to that key and sends it as
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d | grep . || { echo 'no history-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
 ```
 
-The chart makes it, keeps it and mounts it the same way as `monitoring-token`,
-and the same notes apply: an upgrade adds it and restarts `dbtrail-0`, the web
-interface reads it once at start, it is not set in `console.env`, and with
-`existingSecret` the key is optional. Give it a value of its own: helm install
-and upgrade refuse one that repeats a password or `monitoring-token` of the
-same Secret.
+The chart makes it and keeps it like `monitoring-token`: an upgrade adds it and
+restarts `dbtrail-0`, the web interface reads it once at start, and it is not
+set in `console.env`. Only a step that runs when the pod starts
+(`history-check`) mounts the Secret's keys: it hands the token to the web
+interface when the key is set and has a value of its own, and turns the token
+off otherwise. Then the web interface starts as usual, its log has an error,
+and `GET /api/capabilities` reports `auth.history_token` as
+`invalid: <reason>`:
+
+- the key is equal to a password of the same Secret or to its
+  `monitoring-token` (the reason names the key, never its value);
+- the key is empty.
+
+With `existingSecret` and no `history-token` key, the token is off and nothing
+is logged (`"off"`). helm install and upgrade also refuse a `history-token`
+equal to a password or to `monitoring-token` before anything starts; helm
+template and Argo CD cannot run that check, and the pod start check covers
+them.
 
 **Several routers.** The web interface can read the status of every pod that
 serves the port and add them up: set `BINTRAIL_CONSOLE_ROUTER_URL` (and

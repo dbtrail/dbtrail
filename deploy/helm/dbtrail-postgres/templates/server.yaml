@@ -112,6 +112,37 @@ spec:
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
             - {name: secret, mountPath: /run/secret, readOnly: true}
+        - name: history-check
+          # The history token, checked at pod start against the Secret's
+          # passwords and its monitoring-token. checks.yaml does the same when
+          # helm reads the cluster, which helm template and Argo CD do not. It never
+          # fails the pod. The web interface gets the token only when the key is
+          # set and has a value of its own; otherwise it gets history-token.off,
+          # empty when the key is not set (the token is off and nothing is
+          # logged) or saying why it is off. Key names only, never a value.
+          image: {{ include "dbtrail.image" . }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              s=/run/history-secret; d=/run/history-token
+              rm -f "$d/history-token" "$d/history-token.off" "$d/.history-token"
+              rd() { tr -d ' \t\r\n' < "$1" 2>/dev/null; }
+              off() { if [ -n "$1" ]; then printf '%s\n' "$1"; fi > "$d/history-token.off"; exit 0; }
+              [ -e "$s/history-token" ] || off ""
+              h=$(rd "$s/history-token")
+              [ -n "$h" ] || off "the key history-token of the Secret is empty"
+              for k in index-password web-password port-password monitoring-token; do
+                if [ -e "$s/$k" ] && [ "$h" = "$(rd "$s/$k")" ]; then
+                  off "the key history-token of the Secret is the same as its $k: give history-token a value of its own"
+                fi
+              done
+              cp "$s/history-token" "$d/.history-token" && mv "$d/.history-token" "$d/history-token" || off "the key history-token could not be copied for the web interface"
+              exit 0
+          securityContext:
+            {{- include "dbtrail.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: history-secret, mountPath: /run/history-secret, readOnly: true}
+            - {name: history-token, mountPath: /run/history-token}
       containers:
         - name: console
           image: {{ include "dbtrail.image" . }}
@@ -145,8 +176,8 @@ spec:
             # ways, the web interface would turn the token off.
             - name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE
               value: /run/monitoring-token/monitoring-token
-            # The history token (change history and undo SQL), the same way
-            # from the Secret's key history-token.
+            # The history token (change history and undo SQL), from the file
+            # the history-check step writes (history-token.off when it is off).
             - name: BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE
               value: /run/history-token/history-token
           {{- with .Values.console.envFromSecret }}
@@ -204,15 +235,17 @@ spec:
             optional: true
             items:
               - {key: monitoring-token, path: monitoring-token}
-        # The history token, for the web interface only, optional the same
-        # way: without the key history-token the token is off.
+        # The history token, for the web interface only: written by the
+        # history-check step from the Secret, which only that step mounts
+        # (optional: a Secret of yours without the key starts all the same,
+        # with the token off and nothing logged).
         - name: history-token
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: history-secret
           secret:
             secretName: {{ include "dbtrail.secret" . }}
             defaultMode: 0440
             optional: true
-            items:
-              - {key: history-token, path: history-token}
         {{- if and $tls (not $replicas) }}
         {{- include "dbtrail.portTLSVolume" . | nindent 8 }}
         {{- end }}

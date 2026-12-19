@@ -48,16 +48,16 @@ count "$all" "updateStrategy: {type: RollingUpdate}" 2
 count "$ext" "updateStrategy: {type: RollingUpdate}" 1
 yaml=$(grep -v '^[[:space:]]*#' <<<"$all")
 for w in OnDelete Parallel maxUnavailable partition; do hasnot "$yaml" "$w"; done
-# Nothing runs as root: two pods, four containers (web-login, console, router,
-# history store) in $all; one pod and three containers in $ext.
+# Nothing runs as root: two pods, five containers (web-login, history-check, console, router,
+# history store) in $all; one pod and four containers in $ext.
 count "$all" "runAsNonRoot: true" 2
 count "$ext" "runAsNonRoot: true" 1
 count "$all" "runAsUser: 999" 2
 count "$ext" "runAsUser: 999" 1
-count "$all" 'drop: ["ALL"]' 4
-count "$ext" 'drop: ["ALL"]' 3
-count "$all" "allowPrivilegeEscalation: false" 4
-count "$ext" "allowPrivilegeEscalation: false" 3
+count "$all" 'drop: ["ALL"]' 5
+count "$ext" 'drop: ["ALL"]' 4
+count "$all" "allowPrivilegeEscalation: false" 5
+count "$ext" "allowPrivilegeEscalation: false" 4
 # Two minutes of TCP keepalive in the history store's pod.
 count "$all" "{name: net.ipv4.tcp_keepalive_time, value: \"60\"}" 1
 count "$all" "{name: net.ipv4.tcp_keepalive_intvl, value: \"10\"}" 1
@@ -507,8 +507,18 @@ for m in "all:t:$all" "ext:mine:$ext" "replicas:t:$(helm template t "$chart" --s
   grep -A1 'name: BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: $hist" || fail "$label: the web interface does not read the history token file"
   grep -qF -- "$histmount" <<<"$c" || fail "$label: the web interface does not mount the history token"
   v=$(ctr "$sts" history-token)
-  for w in "secretName: $sname" "optional: true" "defaultMode: 0440" "- {key: history-token, path: history-token}"; do
-    grep -qF -- "$w" <<<"$v" || fail "$label: the history token's volume has no \"$w\""
+  grep -qF -- "emptyDir: {medium: Memory, sizeLimit: 1Mi}" <<<"$v" || fail "$label: the history token's volume is not a memory emptyDir"
+  v=$(ctr "$sts" history-secret)
+  for w in "secretName: $sname" "optional: true" "defaultMode: 0440"; do
+    grep -qF -- "$w" <<<"$v" || fail "$label: the history-secret volume has no \"$w\""
+  done
+  hc=$(ctr "$sts" history-check)
+  for w in "- {name: history-secret, mountPath: /run/history-secret, readOnly: true}" "- {name: history-token, mountPath: /run/history-token}" "allowPrivilegeEscalation: false"; do
+    grep -qF -- "$w" <<<"$hc" || fail "$label: the history-check step has no \"$w\""
+  done
+  # Only the history-check step mounts the Secret's keys this way.
+  for k in console router web-login status-token; do
+    if grep -qF history-secret <<<"$(ctr "$sts" $k)"; then fail "$label: $k mounts the history-secret volume"; fi
   done
   for k in router web-login status-token; do
     if grep -qF history-token <<<"$(ctr "$sts" $k)"; then fail "$label: $k sees the history token"; fi
@@ -551,6 +561,36 @@ done
 ck "$pw \"monitoring-token\" \"bW9u\" \"history-token\" \"aGlz\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a history-token of its own is refused"
 ck "$pw \"history-token\" \"aGlz\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a history-token and no monitoring-token is refused"
 ck "$pw \"history-token\" \"cG9y\"" >/dev/null || fail "the chart's own Secret is checked for history-token as if it were existingSecret"
+# The history-check step's script, run against fixture files: the token is
+# handed over only when it is set and of its own, and otherwise the .off file
+# says why (empty when the key is not set). It always exits 0, and the reason
+# names the key, never its value.
+hcs=$(ctr "$(doc "$all" StatefulSet t)" history-check | awk '/^            - \|$/ { on = 1; next } on && /^          [a-z]/ { exit } on { sub(/^              /, ""); print }')
+[ -n "$hcs" ] || fail "the history-check step's script was not found"
+hcrun() { # hcrun <key=value>...: a Secret with those keys; sets hrc, htok, hoff
+  rm -rf "${tmp:?}/hs" "$tmp/hd"; mkdir -p "$tmp/hs" "$tmp/hd"
+  printf 'stale\n' > "$tmp/hd/history-token.off"; printf 'stale\n' > "$tmp/hd/history-token"
+  local kv; for kv in "$@"; do printf '%s' "${kv#*=}" > "$tmp/hs/${kv%%=*}"; done
+  local s=${hcs//\/run\/history-secret/$tmp/hs}; s=${s//\/run\/history-token/$tmp/hd}
+  hrc=0; sh -c "$s" || hrc=$?
+  htok=$(cat "$tmp/hd/history-token" 2>/dev/null || echo "<none>"); hoff=$(cat "$tmp/hd/history-token.off" 2>/dev/null || echo "<none>")
+}
+pws="index-password=Qz1nd9 web-password=Qz2wb9 port-password=Qz3pt9 monitoring-token=Qz4mn9"
+hcrun $pws "history-token=hist-tok"
+[ "$hrc" = 0 ] && [ "$htok" = hist-tok ] && [ "$hoff" = "<none>" ] || fail "history-check, a token of its own: exit $hrc, token '$htok', off '$hoff'"
+hcrun $pws
+[ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ -f "$tmp/hd/history-token.off" ] && [ ! -s "$tmp/hd/history-token.off" ] || fail "history-check, no key: exit $hrc, token '$htok', off '$hoff', want an empty .off"
+hcrun $pws "history-token= "
+[ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [ "$hoff" = "the key history-token of the Secret is empty" ] || fail "history-check, an empty key: exit $hrc, token '$htok', off '$hoff'"
+for k in index-password web-password port-password monitoring-token; do
+  v=${pws#*$k=}; v=${v%% *}
+  hcrun $pws "history-token=$v"$'\n'
+  [ "$hrc" = 0 ] && [ "$htok" = "<none>" ] && [[ "$hoff" == "the key history-token of the Secret is the same as its $k:"* ]] || fail "history-check, equal to $k: exit $hrc, token '$htok', off '$hoff'"
+  [[ "$hoff" != *"$v"* ]] || fail "history-check, equal to $k: the reason holds the value"
+done
+# Without the other keys (a Secret of yours with history-token only).
+hcrun "history-token=hist-tok"
+[ "$hrc" = 0 ] && [ "$htok" = hist-tok ] && [ "$hoff" = "<none>" ] || fail "history-check, only history-token: exit $hrc, token '$htok', off '$hoff'"
 # The certificate: the chart's own, one for every router pod, for the port's
 # Service names, its key the certificate's.
 csec=$(doc "$r1" Secret t-port-tls)

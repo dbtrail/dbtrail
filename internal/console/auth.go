@@ -366,7 +366,8 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 		// The history token: a Bearer only, and only on the routes of
 		// historyAllowedRoutes, checked here before the route is looked up.
 		// Its fixed policy makes authzMiddleware a second check. New refuses
-		// a value equal to any credential above, so the order of these checks
+		// a value equal to the access or local token and turns the history
+		// token off when it equals the monitoring token, so the order of these checks
 		// never decides what a request may do.
 		if !viaCookie && s.history.matches(got) {
 			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindHistory)

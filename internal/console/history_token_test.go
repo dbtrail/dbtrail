@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,8 +24,9 @@ import (
 )
 
 // The history token (history_token.go). Edge cases, one test each: empty
-// value (off), equal to the access, MCP, local or monitoring token (refused
-// at start, naming the source), spaces or line breaks (refused at start),
+// value (off), equal to the access, MCP or local token (refused at start,
+// naming the source), equal to the monitoring token or with spaces or line
+// breaks (off, the process starts, the reason in capabilities and the log),
 // every allowed route (let through, the handler runs), every other route of
 // the table and every other method (403 before routing), recover-cascade and
 // /api/sql (403), encoded-slash and trailing-slash spellings, the session
@@ -130,7 +132,6 @@ func TestHistoryTokenEqualToAnotherCredentialRefusesToStart(t *testing.T) {
 		want error
 	}{
 		{"access token", Config{Token: "same-value", HistoryToken: "same-value"}, errHistoryTokenIsAccessToken},
-		{"monitoring token", Config{Token: monTestAccess, MonitoringToken: "same-value", HistoryToken: "same-value"}, errHistoryTokenIsMonitoringToken},
 		{"MCP token", Config{Token: monTestAccess, HistoryToken: mcpTok, MCPTokenPath: mcpPath}, errHistoryTokenIsMCPToken},
 		{"local token", Config{Token: monTestAccess, HistoryToken: "local-equal-tok", LocalAccessPath: filepath.Join(t.TempDir(), LocalAccessFileName)}, errHistoryTokenIsLocalToken},
 	} {
@@ -161,12 +162,60 @@ func TestHistoryTokenEqualToAnotherCredentialRefusesToStart(t *testing.T) {
 	}
 }
 
-func TestHistoryTokenWithSpacesRefusesToStart(t *testing.T) {
+// TestHistoryTokenEqualToMonitoringOrWithSpacesIsOff: a history token equal
+// to the monitoring token, or with spaces in it, turns the history token off
+// and the web interface starts. The log has an error without the value,
+// capabilities says why, and a request carrying the value is answered as the
+// monitoring token (or 401), never with history.
+func TestHistoryTokenEqualToMonitoringOrWithSpacesIsOff(t *testing.T) {
+	const source = "BINTRAIL_CONSOLE_HISTORY_TOKEN (console-history-token in dbtrail.cnf)"
+	cases := []struct {
+		name, value, mon, reason string
+		wantCode                 int
+	}{
+		{"equal to the monitoring token", "Qz7samevalue9", "Qz7samevalue9", "same as the monitoring token", http.StatusForbidden},
+	}
 	for _, v := range []string{" " + histTestToken, histTestToken + "\n", histTestToken + "\r\n", "hist tok", "hist\ttok", "two\nlines", " "} {
-		_, err := New(Config{Listen: histTestHost, Token: monTestAccess, HistoryToken: v, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
-		if !errors.Is(err, errHistoryTokenSpaces) {
-			t.Errorf("New with history token %q: err = %v, want errHistoryTokenSpaces", v, err)
-		}
+		cases = append(cases, struct {
+			name, value, mon, reason string
+			wantCode                 int
+		}{"spaces " + strconv.Quote(v), v, monTestToken, errHistoryTokenSpaces.Error(), http.StatusUnauthorized})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureLog(t)
+			srv, err := New(Config{Listen: histTestHost, Token: monTestAccess, MonitoringToken: c.mon, HistoryToken: c.value, HistoryTokenSource: source, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+			if err != nil {
+				t.Fatalf("New = %v, want it to start with the history token off", err)
+			}
+			if srv.history != nil {
+				t.Fatal("the history token is on")
+			}
+			state := srv.historyTokenState()
+			if !strings.HasPrefix(state, "invalid: the history token from "+source+": ") || !strings.Contains(state, c.reason) {
+				t.Errorf("history_token = %q, want invalid naming the source and %q", state, c.reason)
+			}
+			log := buf.String()
+			if !strings.Contains(log, "level=ERROR") || !strings.Contains(log, "history token cannot be used, so it is off") || !strings.Contains(log, c.reason) {
+				t.Errorf("log = %q, want an ERROR with the reason", log)
+			}
+			if trimmed := strings.TrimSpace(c.value); trimmed != "" && strings.Contains(log, trimmed) {
+				t.Errorf("the log holds the value %q", trimmed)
+			}
+			bearer := strings.TrimSpace(c.value)
+			if bearer == "" || strings.ContainsAny(bearer, " \t\n") {
+				bearer = histTestToken
+			}
+			rec := histDo(t, srv, "GET", "/api/events", bearer, "", "")
+			if rec.Code != c.wantCode {
+				t.Errorf("GET /api/events with the value = %d %s, want %d", rec.Code, rec.Body, c.wantCode)
+			}
+		})
+	}
+	// The access token still refuses to start: that value would get more.
+	_, err := New(Config{Listen: histTestHost, Token: "same-value", MonitoringToken: monTestToken, HistoryToken: "same-value", AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	if !errors.Is(err, errHistoryTokenIsAccessToken) {
+		t.Fatalf("New with the history token equal to the access token = %v, want the refusal", err)
 	}
 }
 
@@ -222,6 +271,21 @@ func TestHistoryRouteAllowed(t *testing.T) {
 		{"PUT", "/api/recover", false},
 		{"DELETE", "/api/recover", false},
 		{"POST", "/api/servers", false},
+		// A query string is not part of the path.
+		{"GET", "/api/events?schema=app&table=users", true},
+		{"GET", "/api/events/head?x=1", true},
+		// The same prefix as an allowed route is another route.
+		{"GET", "/api/events-x", false},
+		{"GET", "/api/events/head/x", false},
+		{"GET", "/api/serversx", false},
+		{"GET", "/api/schemas-x", false},
+		// An encoded "?" is part of the path, not a query string.
+		{"GET", "/api/events%3Fx", false},
+		// A ".." segment is never cleaned here (the outer router redirects
+		// it first): as sent, it matches no row.
+		{"GET", "/api/sql/../events", false},
+		{"GET", "/api/events/../sql", false},
+		{"POST", "/api/events/%2e%2e/recover", false},
 	}
 	for _, c := range cases {
 		u, err := url.Parse("http://" + histTestHost + c.rawPath)
