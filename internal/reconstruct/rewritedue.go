@@ -97,15 +97,32 @@ func sizeOfChain(prev *tableDelta, baseSize, line int64) ChainSize {
 }
 
 // upsertsLineFor is chainUpsertsLine over its inputs: maxUpserts, or
-// maxResolved when it is above maxUpserts (which is above zero) and resolved
-// answers for the chain beside basePath. The refresh (chainUpsertsLine) and
+// maxResolved when it is above maxUpserts (which is above zero) and the
+// chain beside basePath is read as one pair: resolved answers for it, or it
+// is one pair already (singlePairChain). The refresh (chainUpsertsLine) and
 // PlanRewrite both ask it.
 func upsertsLineFor(maxUpserts, maxResolved int64, resolved func(string, *baseline.TableDeltaChain) bool,
 	basePath string, prev *tableDelta) (line int64, isResolved bool) {
-	if prev == nil || resolved == nil || maxUpserts <= 0 || maxResolved <= maxUpserts || !resolved(basePath, prev.Chain) {
+	if prev == nil || maxUpserts <= 0 || maxResolved <= maxUpserts {
 		return maxUpserts, false
 	}
-	return maxResolved, true
+	if singlePairChain(prev.Chain) || (resolved != nil && resolved(basePath, prev.Chain)) {
+		return maxResolved, true
+	}
+	return maxUpserts, false
+}
+
+// singlePairChain says whether chain is one numbered pair. A statement reads
+// such a chain the way it reads a resolved pair (the views' one-pair state,
+// #2231): its rows are the newest versions already, so it is held to the
+// resolved pair's line, and no resolved pair is ever written for it
+// (baseline.ResolvedTableDeltaPaths needs two). Without this, the chain a
+// staged rewrite is adopted with (#3681), one pair holding the minutes the
+// stage took, passed the ordinary line at once and the next refresh rewrote
+// the table in line, which is what the stage was for. The older one-pair
+// layout (Legacy) is read another way and keeps the ordinary line.
+func singlePairChain(chain *baseline.TableDeltaChain) bool {
+	return chain != nil && !chain.Legacy && len(chain.Files) == 1
 }
 
 // rewriteLagBound is the lag bound d asks for: d, or the default when d is

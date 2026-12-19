@@ -137,9 +137,12 @@ func refuseRewrite(format string, args ...any) error {
 // other reason a chain must end that is not about its size
 // (chainHardReason). Refused too, because the stage could never be adopted:
 // a base under RewriteMinBase, a chain whose newest pair still names the full
-// read the base is, and a newest pair older than MaxLag at At. The size rules
-// never refuse: they are what a stage is for, and the plan says through Due
-// whether the chain is past RewriteTriggerFraction of them.
+// read the base is, a newest pair older than MaxLag at At, and a chain
+// already past the refresh's own size lines (RewriteDue at 1), which the
+// next refresh rewrites in line before a stage could be adopted. Below those
+// lines the size rules never refuse: they are what a stage is for, and the
+// plan says through Due whether the chain is past RewriteTriggerFraction of
+// them.
 func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error) {
 	if strings.HasPrefix(in.BasePath, "s3://") {
 		return nil, refuseRewrite("the table's file is read from S3")
@@ -217,10 +220,17 @@ func PlanRewrite(ctx context.Context, in RewritePlanInput) (*RewritePlan, error)
 			d.Meta.SnapshotTimestamp.UTC().Format(time.RFC3339), lag.Round(time.Second), at.UTC().Format(time.RFC3339), bound)
 	}
 	line, resolved := upsertsLineFor(in.MaxChainUpserts, in.MaxResolvedChainUpserts, in.ChainResolved, in.BasePath, d)
+	size := sizeOfChain(d, fi.Size(), line)
+	// A chain already past the refresh's own line is rewritten in line by the
+	// next refresh, which ends this chain: a stage of it would be thrown away
+	// for being of another chain, after minutes of work beside that rewrite.
+	if r := RewriteDue(size, 1); r != "" {
+		return nil, refuseRewrite("the next refresh rewrites the table itself: %s", r)
+	}
 	return &RewritePlan{
 		Schema: in.Schema, Table: in.Table, BasePath: in.BasePath,
 		BaseMeta: bmeta, BaseSize: fi.Size(), PKCols: in.PKCols, delta: d,
-		Due:         RewriteDue(sizeOfChain(d, fi.Size(), line), RewriteTriggerFraction),
+		Due:         RewriteDue(size, RewriteTriggerFraction),
 		UpsertsLine: line, LineResolved: resolved,
 	}, nil
 }
