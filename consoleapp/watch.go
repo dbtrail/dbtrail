@@ -105,10 +105,7 @@ var (
 	upBaselineCarryForward  bool
 	upBaselineTableDeltas   bool
 	upBaselineRewriteJob    bool
-	// upBaselineRewriteJobAsked: the flag or BINTRAIL_BASELINE_REWRITE_JOB
-	// was set, rather than the job being on by default (rewriteJobBootLine).
-	upBaselineRewriteJobAsked bool
-	upBaselineRereadRefused   bool
+	upBaselineRereadRefused bool
 	upConsoleServersFile    string
 	upConsoleAuthFile       string
 	upConsoleMCPTokenFile   string
@@ -225,6 +222,10 @@ var (
 	// validation, read at the phase-3 start sites (the cobra-accumulator
 	// pattern; the parsing and the loop itself live in internal/rotation).
 	upRotationCfg rotation.Settings
+
+	// upBaselineRewriteJobAsked: the flag or BINTRAIL_BASELINE_REWRITE_JOB
+	// was set, rather than the job being on by default (rewriteJobBootLine).
+	upBaselineRewriteJobAsked bool
 )
 
 // watchEnvBindings maps watch's flags to their BINTRAIL_ environment
