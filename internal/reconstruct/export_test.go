@@ -114,3 +114,11 @@ func ResetWaitWarnsForTest() {
 	defer waitWarnMu.Unlock()
 	clear(waitWarned)
 }
+
+// SetAfterAdoptionHookForTest runs fn in a table's run right after it took
+// its base from a stage (#3681), so an external test can panic there.
+func SetAfterAdoptionHookForTest(fn func(schema, table string)) (restore func()) {
+	prev := afterAdoptionHook
+	afterAdoptionHook = fn
+	return func() { afterAdoptionHook = prev }
+}

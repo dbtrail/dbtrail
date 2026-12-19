@@ -856,6 +856,10 @@ func ReconstructTables(ctx context.Context, cfg FullTableConfig) ([]*TableReport
 // stage on demand. Written by tests only; production never reassigns it.
 var foldOneTable = ReconstructTable
 
+// afterAdoptionHook, nil outside tests, runs in a table's run right after it
+// took its base from a stage, so a test can fail the run there.
+var afterAdoptionHook func(schema, table string)
+
 // recoverTableFold turns a panic in one table's fold into that table's
 // FAILURE, instead of letting it end the process.
 //
@@ -1721,6 +1725,9 @@ func ReconstructTable(
 		// stage goes: the next refresh runs as it would without it. A panic
 		// too (guardAdoption).
 		defer guardAdoption(ctx, &retErr, res, schema, table)
+		if afterAdoptionHook != nil {
+			afterAdoptionHook(schema, table)
+		}
 	}
 	baselinePath, snapshotTime, bmeta = res.basePath, res.snapshotTime, res.bmeta
 	prevDelta, fetchSince, anchorMeta := res.prev, res.fetchSince, res.anchorMeta
