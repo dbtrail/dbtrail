@@ -77,7 +77,8 @@ volumes:
   bintrail-state:         # bintrail runtime state (saved console servers,
                           # archive staging, baseline snapshots, …).
   dbtrail-duckdb:         # DuckDB's spatial extension, downloaded from DuckDB
-                          # by the duckdb-spatial service below (#3683). Only
+                          # by the duckdb-spatial service below (#3683), for
+                          # a later version to load (none does yet). Only
                           # that service writes it; the others read it. Losing
                           # it costs a download on the next `up`.
   bintrail-dump:          # transient mydumper output for the `baseline`
@@ -172,9 +173,10 @@ services:
   # (test/installer holds the two equal). It is not in the image: DuckDB
   # publishes it, and each installation downloads it from there.
   #
-  # Nothing waits for this service and it always ends with exit code 0:
-  # without the extension DBTrail runs as before, and the programs look for
-  # the file each time, so one that arrives later is found with no restart.
+  # Nothing in this version loads the extension yet: this puts it in place
+  # for the version that will. Nothing waits for this service and it always
+  # ends with exit code 0, and the programs look for the file each time, so
+  # one that arrives later is found with no restart.
   # Its last line says how it ended:
   #   docker compose logs duckdb-spatial
   # It runs again on every `docker compose up -d`. With the file already in
@@ -188,7 +190,8 @@ services:
   # files 0644. It runs as root for that; the services that read the volume
   # run as user 999 and cannot write it.
   #
-  # DBTRAIL_SKIP_SPATIAL=1 in .env: nothing is downloaded. Behind a proxy:
+  # DBTRAIL_SKIP_SPATIAL=1 in .env: nothing is downloaded (an installation
+  # for PostgreSQL servers writes it there); 0 or unset: it is. Behind a proxy:
   # containers get the proxy of ~/.docker/config.json ("proxies"), not the
   # one of your shell. With no internet at all, docs/docker.md shows how to
   # copy a file downloaded elsewhere into the volume.
@@ -208,10 +211,24 @@ services:
         SPATIAL_SHA_v1_5_6_linux_arm64=96b8d4b5d735e9ebe91da7badee4328dfbd07068ce4885d1d9b6de8c22370b14
         logs="docker compose logs duckdb-spatial"
         again="To try again: docker compose up duckdb-spatial"
+        empty="To empty it: docker compose run --rm --no-deps --entrypoint sh duckdb-spatial -c 'rm -rf /var/lib/dbtrail-duckdb/*'"
         # Every way out says one last line, the only one that starts with
         # "spatial extension: " (install.sh reads it), and exits 0.
         ok() { echo "spatial extension: $$1"; exit 0; }
-        no() { echo "spatial extension: warning: $$1 DBTrail runs without it.$${2:+ $$2}"; exit 0; }
+        # held: the volume holds an extension file DuckDB may load: one for
+        # this image's DuckDB, or any while that version is not known.
+        v=
+        held() { find "$$top/$$v" -type f -name spatial.duckdb_extension 2>/dev/null | grep -q .; }
+        # A warning says what is left: nothing, or a file this run did not
+        # check.
+        no() {
+          if held; then
+            echo "spatial extension: warning: $$1 What the volume dbtrail-duckdb already holds was left there unchecked, and DuckDB may load it. $$empty"
+          else
+            echo "spatial extension: warning: $$1 DBTrail runs without it.$${2:+ $$2}"
+          fi
+          exit 0
+        }
         # The DuckDB version a duckdb-go-bindings version stands for, as
         # install-server.sh reads it (test/installer holds the two equal).
         duckdb_of() {
@@ -220,7 +237,16 @@ services:
           [ "$${#m}" -ge 5 ] && [ "$${#m}" -le 6 ] || return 1
           printf 'v%s.%s.%s' "$$((m / 10000))" "$$((m / 100 % 100))" "$$((m % 100))"
         }
-        [ "$${DBTRAIL_SKIP_SPATIAL:-}" = 1 ] && ok "not added: DBTRAIL_SKIP_SPATIAL=1 is set."
+        # 1 or 0, as install-server.sh takes it; anything else downloads
+        # nothing, since it may have been meant as 1.
+        case "$${DBTRAIL_SKIP_SPATIAL:-}" in
+          ''|0) ;;
+          1)
+            held && ok "not added: DBTRAIL_SKIP_SPATIAL=1 is set. The volume dbtrail-duckdb still holds what an earlier run put there, and DuckDB may load it. $$empty"
+            ok "not added: DBTRAIL_SKIP_SPATIAL=1 is set." ;;
+          *) no "DBTRAIL_SKIP_SPATIAL is \"$$DBTRAIL_SKIP_SPATIAL\", and it takes 1 (do not download) or 0, so DuckDB's spatial extension was not downloaded." ;;
+        esac
+        command -v wget > /dev/null || no "this image has no wget, so DuckDB's spatial extension was not downloaded."
         arch=$$(uname -m)
         case "$$arch" in
           x86_64|amd64) plat=linux_amd64 ;;
@@ -249,7 +275,14 @@ services:
         done
         key=$$(printf '%s_%s' "$$v" "$$plat" | tr . _)
         eval "want=\$${SPATIAL_SHA_$$key:-}"
-        [ -n "$$want" ] || no "this image's DBTrail links DuckDB $$v, and this docker-compose.yml has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The docker-compose.yml of the release you run has it (docs/docker.md, Upgrading the stack)."
+        # No SHA-256 for this version: nothing of it can be checked, so
+        # whatever an earlier run left for it goes.
+        if [ -z "$$want" ]; then
+          if [ -e "$$top/$$v" ] && rm -rf "$$top/$$v"; then
+            echo "removed $$v from the volume dbtrail-duckdb: this docker-compose.yml cannot check it"
+          fi
+          no "this image's DBTrail links DuckDB $$v, and this docker-compose.yml has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The docker-compose.yml of the release you run has it (docs/docker.md, Upgrading the stack)."
+        fi
         dir=$$top/$$v/$$plat
         file=$$dir/spatial.duckdb_extension
         for d in "$$top/$$v" "$$dir"; do

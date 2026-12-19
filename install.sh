@@ -22,6 +22,9 @@
 #                    for PostgreSQL servers (install-postgres.sh sets it), with
 #                    no other database named; mysql (the default): for MySQL
 #                    and MariaDB servers. The stack installed is the same.
+#   DBTRAIL_SKIP_SPATIAL  1: do not download DuckDB's spatial extension; 0 or
+#                    unset: do. Saved to .env, so later starts keep it. An
+#                    installation for PostgreSQL servers saves 1.
 #
 # No root needed beyond whatever your Docker setup already requires.
 
@@ -53,6 +56,15 @@ case "$FOR" in
     STORE="DBTrail's history store" ;;
   *) printf 'ERROR: DBTRAIL_FOR is "%s"; it takes postgres or mysql.\n' "$FOR" >&2; exit 1 ;;
 esac
+# DBTRAIL_SKIP_SPATIAL takes 1 or 0, as in install-server.sh (#3683). An
+# installation for PostgreSQL servers does not download DuckDB's spatial
+# extension whatever it says (below).
+if [ "$FOR" = mysql ]; then
+  case "${DBTRAIL_SKIP_SPATIAL:-}" in
+    ''|0|1) ;;
+    *) printf 'ERROR: DBTRAIL_SKIP_SPATIAL is "%s"; it takes 1 (do not download DuckDB'"'"'s spatial extension) or 0. Nothing was installed.\n' "$DBTRAIL_SKIP_SPATIAL" >&2; exit 1 ;;
+  esac
+fi
 
 # ── color capability detection ──────────────────────────────────────────
 # Four tiers so the sunset gradient degrades gracefully: 24-bit truecolor →
@@ -696,6 +708,33 @@ if [ "$FOR" = postgres ] && [ -n "${FRESH:-}" ] && grep -q 'PG_ROUTER_GOMEMLIMIT
   fi
 fi
 
+# ── DuckDB's spatial extension (#3683) ──────────────────────────────────
+# The duckdb-spatial service downloads it on every start unless
+# DBTRAIL_SKIP_SPATIAL=1, which compose reads from .env. So the value goes
+# there: one set in this shell is saved, unless .env already has one (left as
+# it is), so a later `docker compose up` keeps it. An installation for
+# PostgreSQL servers saves 1 and says nothing of it, as install-server.sh
+# does not download it either, and this shell's value is dropped so compose
+# reads .env's. A compose file without the service gets no line.
+SPATIAL=""
+grep -q '^  duckdb-spatial:$' docker-compose.yml && SPATIAL=1
+if [ -n "$SPATIAL" ]; then
+  sp_skip=""
+  if [ "$FOR" = postgres ]; then
+    sp_skip=1
+    unset DBTRAIL_SKIP_SPATIAL
+  elif [ -n "${DBTRAIL_SKIP_SPATIAL:-}" ]; then
+    sp_skip=$DBTRAIL_SKIP_SPATIAL
+  fi
+  if [ -n "$sp_skip" ] && env_has DBTRAIL_SKIP_SPATIAL; then
+    [ "$FOR" = postgres ] || say "${DIM}    DBTRAIL_SKIP_SPATIAL is already in .env, so it was left as you set it; the value in this shell lasts for this run only${RST}"
+  elif [ -n "$sp_skip" ]; then
+    if [ -s .env ] && [ -n "$(tail -c 1 .env)" ]; then printf '\n' >> .env; fi
+    printf 'DBTRAIL_SKIP_SPATIAL=%s\n' "$sp_skip" >> .env || die "Couldn't write ${DIR}/.env."
+    [ "$FOR" = postgres ] || say "${DIM}    DBTRAIL_SKIP_SPATIAL=${sp_skip} written to .env${RST}"
+  fi
+fi
+
 # The dbtrail command, beside docker-compose.yml. Fetched on every run: it is
 # ours, holds nothing of the person's, and an older one may not know an option
 # the container has. Without it the install still works, from the browser.
@@ -791,16 +830,36 @@ if [ -z "$ready" ]; then
 fi
 
 # DuckDB's spatial extension (#3683): the stack's duckdb-spatial service
-# downloads it while the stack starts, and nothing waits for it. Its last
-# line, read once here, says how that ended; a download still going is
-# named with the command that shows its end. A compose file from before the
-# service has none of this, and nothing is said.
-if $COMPOSE config --services 2>/dev/null | grep -qx duckdb-spatial; then
-  sp=$($COMPOSE logs --no-color duckdb-spatial 2>/dev/null | grep -o 'spatial extension: .*' | tail -n 1)
-  case "$sp" in
-    "spatial extension: warning: "*) warn "DuckDB's spatial extension: ${sp#spatial extension: warning: }" ;;
-    "spatial extension: "*) say "${DIM}    DuckDB's spatial extension: ${sp#spatial extension: }${RST}" ;;
-    *) say "${DIM}    DuckDB's spatial extension is still downloading. To see how it ends: cd ${DIR} && ${COMPOSE} logs duckdb-spatial${RST}" ;;
+# downloads it while the stack starts, and nothing waits for it. Its state
+# is asked first: `up -d` starts the SAME container again on every run, so
+# its log holds every run, and its last line may be the end of an earlier
+# one. Running (or not started yet): still downloading, with the command
+# that shows its end. Ended: only the lines since it last started are read,
+# and their last marked line says how it ended; none means it died before
+# saying (out of memory, say), and its exit code is named. Compose v1 has no
+# `ps -a`; its `ps` lists ended containers too. An installation for
+# PostgreSQL servers does not download it, and nothing is said.
+if [ -n "$SPATIAL" ] && [ "$FOR" = mysql ]; then
+  sp_logs="cd ${DIR} && ${COMPOSE} logs duckdb-spatial"
+  sp_cid=$($COMPOSE ps -a -q duckdb-spatial 2>/dev/null | head -n 1)
+  [ -n "$sp_cid" ] || sp_cid=$($COMPOSE ps -q duckdb-spatial 2>/dev/null | head -n 1)
+  sp_state=""
+  if [ -n "$sp_cid" ]; then
+    sp_state=$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}} {{.State.StartedAt}}' "$sp_cid" 2>/dev/null) || sp_state=""
+  fi
+  sp_run=${sp_state%% *}; sp_rest=${sp_state#* }; sp_code=${sp_rest%% *}; sp_since=${sp_rest#* }
+  sp=""
+  case "$sp_run $sp_since" in
+    "true "*|"false 0001-"*) sp_run=going ;;
+    "false "????-*) sp=$(docker logs --since "$sp_since" "$sp_cid" 2>&1 | grep -o 'spatial extension: .*' | tail -n 1) ;;
+    *) sp_run="" ;;
+  esac
+  case "$sp_run:$sp" in
+    going:*) say "${DIM}    DuckDB's spatial extension is still downloading. To see how it ends: ${sp_logs}${RST}" ;;
+    :*) warn "could not tell how the download of DuckDB's spatial extension went. To see it: ${sp_logs}" ;;
+    *"spatial extension: warning: "*) warn "DuckDB's spatial extension: ${sp#spatial extension: warning: }" ;;
+    *"spatial extension: "*) say "${DIM}    DuckDB's spatial extension: ${sp#spatial extension: }${RST}" ;;
+    *) warn "the download of DuckDB's spatial extension ended without saying how (exit ${sp_code}). To see why: ${sp_logs}" ;;
   esac
 fi
 

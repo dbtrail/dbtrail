@@ -20,9 +20,15 @@ import (
 // `docker compose pull` also writes down the BINTRAIL_TAG line .env holds at
 // that moment, so a test sees what the pull was run with. `docker compose
 // config --images` prints STUB_IMAGES; `docker compose config -q` fails with
-// STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. `docker compose
-// config --services` prints STUB_SERVICES, one per word, and `docker compose
-// logs` prints STUB_SPATIAL_LOG (the duckdb-spatial service's log, #3683). `compose pull`
+// STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. The
+// duckdb-spatial service's container (#3683): `docker compose ps -q` prints
+// STUB_SPATIAL_CID, and `ps -a` fails as compose v1's does with
+// STUB_PS_NO_ALL; `docker inspect` prints STUB_SPATIAL_STATE ("running
+// exit-code started-at") or fails when it is empty; `docker logs --since T`
+// prints STUB_SPATIAL_RUN, the lines of the run that started at T, when T is
+// STUB_SPATIAL_SINCE, and the whole log, STUB_SPATIAL_LOG, otherwise. Unset,
+// they play a run that ended having added the file (spatialDefaults); set
+// empty, they are empty. `compose pull`
 // and `compose up` print what the real ones print, the stack's container
 // names (index-mysql, router) on stdout and stderr, and fail with
 // STUB_PULL_FAIL and STUB_UP_FAIL. STUB_PULL_SLEEP and STUB_UP_SLEEP make
@@ -50,9 +56,21 @@ case "$1 $2" in
                 [ -n "$STUB_UP_SLEEP" ] && sleep "$STUB_UP_SLEEP"
                 [ -n "$STUB_UP_FAIL" ] && { echo "Error: container dbtrail-index-mysql-1 is unhealthy" >&2; exit 1; } ;;
   "compose config") [ "$3" = --images ] && [ -n "$STUB_IMAGES" ] && printf '%s\n' "$STUB_IMAGES"
-                    [ "$3" = --services ] && [ -n "$STUB_SERVICES" ] && printf '%s\n' $STUB_SERVICES
                     [ "$3" = -q ] && [ -n "$STUB_CONFIG_FAIL" ] && exit 1 ;;
-  "compose logs") [ -n "$STUB_SPATIAL_LOG" ] && printf '%s\n' "$STUB_SPATIAL_LOG" ;;
+  "compose ps") [ "$3" = -a ] && [ -n "$STUB_PS_NO_ALL" ] && { echo "No such option: -a" >&2; exit 1; }
+                [ -n "${STUB_SPATIAL_CID-0a1b2c}" ] && printf '%s\n' "${STUB_SPATIAL_CID-0a1b2c}" ;;
+esac
+: "${STUB_SPATIAL_SINCE=2026-12-19T15:00:00.123456789Z}"
+: "${STUB_SPATIAL_STATE=false 0 $STUB_SPATIAL_SINCE}"
+: "${STUB_SPATIAL_RUN=spatial extension: DuckDB v1.5.6's build for linux_amd64 added, from https://extensions.duckdb.org, checked against its SHA-256.}"
+case "$1" in
+  inspect) [ -n "$STUB_SPATIAL_STATE" ] || { echo "Error: No such object" >&2; exit 1; }
+           printf '%s\n' "$STUB_SPATIAL_STATE" ;;
+  logs) if [ "$2" = --since ] && [ "$3" = "$STUB_SPATIAL_SINCE" ]; then
+          [ -n "$STUB_SPATIAL_RUN" ] && printf '%s\n' "$STUB_SPATIAL_RUN"
+        else
+          [ -n "$STUB_SPATIAL_LOG" ] && printf '%s\n' "$STUB_SPATIAL_LOG"
+        fi ;;
 esac
 [ "$1" = run ] && [ -n "$STUB_RUN_FAIL" ] && exit 1
 exit 0

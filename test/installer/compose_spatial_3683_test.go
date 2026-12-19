@@ -3,6 +3,7 @@ package installer
 import (
 	"bytes"
 	"crypto/rand"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -102,8 +103,14 @@ type spatialEnv struct {
 	wgetExit string // wget fails with this exit code
 	max      string // the script's size cap, when not its own
 	skip     bool   // DBTRAIL_SKIP_SPATIAL=1
+	skipAs   string // DBTRAIL_SKIP_SPATIAL set to this, when not empty
 	chownBad bool   // chown fails
-	prep     func(vol string)
+	// failCmd fails, the way a real one does, when one of its arguments
+	// holds failArg (or always, with failArg empty); otherwise the real
+	// command runs.
+	failCmd, failArg string
+	noWget           bool // the image has no wget
+	prep             func(vol string)
 }
 
 type spatialRun struct {
@@ -188,6 +195,42 @@ echo "$STUB_ARCH"
 exit 0
 `,
 	}
+	if e.failCmd != "" {
+		real, err := exec.LookPath(e.failCmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stubs[e.failCmd] = `#!/bin/sh
+for a in "$@"; do
+  case "$a" in *"$FAIL_ARG"*) echo "` + e.failCmd + `: $a: Permission denied" >&2; exit 1 ;; esac
+done
+[ $# -eq 0 ] && [ -z "$FAIL_ARG" ] && { echo "` + e.failCmd + `: Input/output error" >&2; exit 1; }
+exec ` + real + ` "$@"
+`
+	}
+	path := bin + ":/usr/bin:/bin"
+	if e.noWget {
+		delete(stubs, "wget")
+		// The machine's own programs, all but wget.
+		sys := filepath.Join(tmp, "sys")
+		mustDo(t, os.Mkdir(sys, 0o755))
+		for _, d := range []string{"/usr/bin", "/bin"} {
+			ents, err := os.ReadDir(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, en := range ents {
+				if en.Name() == "wget" {
+					continue
+				}
+				if _, err := os.Lstat(filepath.Join(sys, en.Name())); err == nil {
+					continue
+				}
+				mustDo(t, os.Symlink(filepath.Join(d, en.Name()), filepath.Join(sys, en.Name())))
+			}
+		}
+		path = bin + ":" + sys
+	}
 	for name, s := range stubs {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(s), 0o755); err != nil {
 			t.Fatal(err)
@@ -209,7 +252,8 @@ exit 0
 	}
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = []string{
-		"PATH=" + bin + ":/usr/bin:/bin",
+		"PATH=" + path,
+		"FAIL_ARG=" + e.failArg,
 		"HOME=" + tmp,
 		"WGET_LOG=" + wgetLog,
 		"WGET_BODY=" + served,
@@ -218,6 +262,9 @@ exit 0
 	}
 	if e.skip {
 		cmd.Env = append(cmd.Env, "DBTRAIL_SKIP_SPATIAL=1")
+	}
+	if e.skipAs != "" {
+		cmd.Env = append(cmd.Env, "DBTRAIL_SKIP_SPATIAL="+e.skipAs)
 	}
 	if e.chownBad {
 		cmd.Env = append(cmd.Env, "CHOWN_FAIL=1")
@@ -261,6 +308,15 @@ func volumeLeftovers(t *testing.T, vol string) []string {
 		return nil
 	})
 	return out
+}
+
+// mustDo fails the test when a step of its preparation fails, so a
+// preparation that did not happen is never read as the script's doing.
+func mustDo(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func extPath(vol, engine, plat string) string {
@@ -313,8 +369,8 @@ func TestComposeSpatial_alreadyInPlaceIsNotDownloaded(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	r := runSpatial(t, sha(raw), spatialEnv{body: gz, prep: func(vol string) {
 		p := extPath(vol, fakeEngine, "linux_amd64")
-		os.MkdirAll(filepath.Dir(p), 0o755)
-		os.WriteFile(p, raw, 0o644)
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, raw, 0o644))
 	}})
 	if got, want := r.lastLine(t), spatialLast+"DuckDB v9.9.9's build for linux_amd64 is already in place, checked against its SHA-256; not downloaded again."; got != want {
 		t.Errorf("last line:\n got %s\nwant %s", got, want)
@@ -328,8 +384,8 @@ func TestComposeSpatial_anotherFileInPlaceIsReplaced(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	r := runSpatial(t, sha(raw), spatialEnv{body: gz, prep: func(vol string) {
 		p := extPath(vol, fakeEngine, "linux_amd64")
-		os.MkdirAll(filepath.Dir(p), 0o755)
-		os.WriteFile(p, []byte("an older build"), 0o644)
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, []byte("an older build"), 0o644))
 	}})
 	if !strings.HasSuffix(r.lastLine(t), " added, from https://extensions.duckdb.org, checked against its SHA-256.") {
 		t.Errorf("not added")
@@ -344,8 +400,8 @@ func TestComposeSpatial_anotherFileInPlaceIsReplaced(t *testing.T) {
 	// what stays in the volume is a checked file or nothing.
 	r = runSpatial(t, sha(raw), spatialEnv{wgetExit: "4", prep: func(vol string) {
 		p := extPath(vol, fakeEngine, "linux_amd64")
-		os.MkdirAll(filepath.Dir(p), 0o755)
-		os.WriteFile(p, []byte("an older build"), 0o644)
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, []byte("an older build"), 0o644))
 	}})
 	if !strings.HasPrefix(r.lastLine(t), spatialLast+"warning: could not download ") {
 		t.Errorf("no warning")
@@ -412,10 +468,12 @@ func TestComposeSpatial_failuresWarnAndLeaveNothing(t *testing.T) {
 	}
 }
 
+const spatialEmpty = "To empty it: docker compose run --rm --no-deps --entrypoint sh duckdb-spatial -c 'rm -rf /var/lib/dbtrail-duckdb/*'"
+
 func TestComposeSpatial_skip(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	r := runSpatial(t, sha(raw), spatialEnv{skip: true, body: gz, prep: func(vol string) {
-		os.MkdirAll(filepath.Join(vol, "v1.0.0"), 0o755)
+		mustDo(t, os.MkdirAll(filepath.Join(vol, "v1.0.0"), 0o755))
 	}})
 	if got := r.lastLine(t); got != spatialLast+"not added: DBTRAIL_SKIP_SPATIAL=1 is set." {
 		t.Errorf("last line: %s", got)
@@ -426,6 +484,252 @@ func TestComposeSpatial_skip(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.vol, "v1.0.0")); err != nil {
 		t.Error("a skipped run changed the volume")
 	}
+	// A file an earlier run put there stays, and the line says so, with the
+	// command that empties the volume.
+	r = runSpatial(t, sha(raw), spatialEnv{skip: true, body: gz, prep: func(vol string) {
+		p := extPath(vol, fakeEngine, "linux_amd64")
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, raw, 0o644))
+	}})
+	if got, want := r.lastLine(t), spatialLast+"not added: DBTRAIL_SKIP_SPATIAL=1 is set. The volume dbtrail-duckdb still holds what an earlier run put there, and DuckDB may load it. "+spatialEmpty; got != want {
+		t.Errorf("last line:\n got %s\nwant %s", got, want)
+	}
+	if _, err := os.Stat(extPath(r.vol, fakeEngine, "linux_amd64")); err != nil {
+		t.Error("a skipped run removed the file")
+	}
+	// 0 downloads; any other value downloads nothing, since it may have
+	// been meant as 1, as install-server.sh refuses it.
+	r = runSpatial(t, sha(raw), spatialEnv{skipAs: "0", body: gz})
+	if !strings.HasSuffix(r.lastLine(t), " added, from https://extensions.duckdb.org, checked against its SHA-256.") {
+		t.Error("DBTRAIL_SKIP_SPATIAL=0 did not add it")
+	}
+	for _, v := range []string{"yes", "true", " 1"} {
+		r = runSpatial(t, sha(raw), spatialEnv{skipAs: v, body: gz})
+		if got, want := r.lastLine(t), spatialLast+`warning: DBTRAIL_SKIP_SPATIAL is "`+v+`", and it takes 1 (do not download) or 0, so DuckDB's spatial extension was not downloaded. `+spatialRuns; got != want {
+			t.Errorf("%q, last line:\n got %s\nwant %s", v, got, want)
+		}
+		if len(r.wgetCalls(t)) != 0 || r.exit != 0 {
+			t.Errorf("%q: wget asked for %v, exit %d", v, r.wgetCalls(t), r.exit)
+		}
+	}
+}
+
+// What a run cannot check does not stay quietly: a version with no SHA-256
+// here loses its files, and a run that cannot read its version says the
+// volume's files were left unchecked, with the command that empties it.
+func TestComposeSpatial_uncheckedFilesAreSaid(t *testing.T) {
+	raw, gz := fakeExtension(t)
+	r := runSpatial(t, sha(raw), spatialEnv{bindings: "v0.90910.0", body: gz, prep: func(vol string) {
+		p := extPath(vol, "v9.9.10", "linux_amd64")
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, []byte("never checked"), 0o644))
+	}})
+	if _, err := os.Lstat(filepath.Join(r.vol, "v9.9.10")); err == nil {
+		t.Error("a build with no SHA-256 here was left in the volume")
+	}
+	if !strings.Contains(r.out, "removed v9.9.10 from the volume dbtrail-duckdb: this docker-compose.yml cannot check it\n") {
+		t.Errorf("the removal is not said:\n%s", r.out)
+	}
+	if !strings.HasSuffix(r.lastLine(t), "(docs/docker.md, Upgrading the stack). "+spatialRuns) {
+		t.Errorf("last line: %s", r.lastLine(t))
+	}
+	r = runSpatial(t, sha(raw), spatialEnv{noBind: true, body: gz, prep: func(vol string) {
+		p := extPath(vol, "v1.0.0", "linux_amd64")
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, []byte("old"), 0o644))
+	}})
+	if got, want := r.lastLine(t), spatialLast+`warning: could not tell which DuckDB this image's DBTrail links (read: ""), so DuckDB's spatial extension was not added. What the volume dbtrail-duckdb already holds was left there unchecked, and DuckDB may load it. `+spatialEmpty; got != want {
+		t.Errorf("last line:\n got %s\nwant %s", got, want)
+	}
+	if _, err := os.Stat(extPath(r.vol, "v1.0.0", "linux_amd64")); err != nil {
+		t.Error("the file was removed by a run that could not read its version")
+	}
+}
+
+// The script downloads with wget: the console image's base installs it on
+// Debian and nothing removes it, and an image without it is said as such,
+// not as a network problem.
+func TestComposeSpatial_wget(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "build", "Dockerfile.console-base"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	if !regexp.MustCompile(`(?m)^FROM debian:`).MatchString(text) {
+		t.Error("build/Dockerfile.console-base is not built on Debian, whose wget, gzip, od and sha256sum the script uses")
+	}
+	if !regexp.MustCompile(`apt-get install[^;]*\bwget\b`).MatchString(text) {
+		t.Error("build/Dockerfile.console-base does not install wget")
+	}
+	if regexp.MustCompile(`(?m)(purge|apt-get remove|autoremove|dpkg -r|rm [^;]*wget)`).MatchString(text) {
+		t.Error("build/Dockerfile.console-base removes something, and wget may go with it")
+	}
+	for _, f := range []string{"Dockerfile.bintrail-console", "Dockerfile.bintrail-console.goreleaser"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "build", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !regexp.MustCompile(`(?m)^FROM ghcr\.io/dbtrail/bintrail-console-base:`).Match(b) {
+			t.Errorf("%s is not built on the console base image", f)
+		}
+	}
+	raw, gz := fakeExtension(t)
+	r := runSpatial(t, sha(raw), spatialEnv{noWget: true, body: gz})
+	if got, want := r.lastLine(t), spatialLast+"warning: this image has no wget, so DuckDB's spatial extension was not downloaded. "+spatialRuns; got != want {
+		t.Errorf("last line:\n got %s\nwant %s", got, want)
+	}
+}
+
+// A real answer past the cap: the stand-in wget and gzip are cut off by
+// head mid-write (SIGPIPE), and the line still says what was too large.
+func TestComposeSpatial_largeAnswersStopAtTheCap(t *testing.T) {
+	raw, _ := fakeExtension(t)
+	big := make([]byte, 2<<20)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	url := "https://extensions.duckdb.org/v9.9.9/linux_amd64/spatial.duckdb_extension.gz"
+	for _, tc := range []struct {
+		body []byte
+		want string
+	}{
+		{big, "warning: the file at " + url + " is larger than 1 MB, which is not DuckDB's spatial extension, so it was not added. " + spatialRuns},
+		{gzipped(t, make([]byte, 4<<20)), "warning: " + url + " unpacks to more than 1 MB, which is not DuckDB's spatial extension, so it was not added. " + spatialRuns},
+	} {
+		r := runSpatial(t, sha(raw), spatialEnv{body: tc.body, max: "1048576"})
+		if got := r.lastLine(t); got != spatialLast+tc.want {
+			t.Errorf("last line:\n got %s\nwant %s", got, spatialLast+tc.want)
+		}
+		if r.exit != 0 {
+			t.Errorf("exit %d", r.exit)
+		}
+		if l := volumeLeftovers(t, r.vol); len(l) != 0 {
+			t.Errorf("left behind: %v", l)
+		}
+	}
+}
+
+// With the DuckDB this repository builds against (go.mod), the script
+// checks against install-server.sh's SHA-256 for it, and names it.
+func TestComposeSpatial_realVersion(t *testing.T) {
+	mod, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*github\.com/duckdb/duckdb-go-bindings (v0\.(\d+)\.\d+)`).FindSubmatch(mod)
+	if m == nil {
+		t.Fatal("go.mod has no duckdb-go-bindings line")
+	}
+	n := 0
+	for _, c := range string(m[2]) {
+		n = n*10 + int(c-'0')
+	}
+	engine := fmt.Sprintf("v%d.%d.%d", n/10000, n/100%100, n%100)
+	server, err := os.ReadFile(filepath.Join("..", "..", "install-server.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "SPATIAL_SHA_" + strings.ReplaceAll(engine, ".", "_") + "_linux_amd64="
+	sm := regexp.MustCompile(`(?m)^` + key + `([0-9a-f]{64})$`).FindSubmatch(server)
+	if sm == nil {
+		t.Fatalf("install-server.sh has no %s line", key)
+	}
+	// The SHA-256 runSpatial adds is for the stand-in v9.9.9 only; this run
+	// reads the real lines.
+	raw, otherGz := fakeExtension(t)
+	r := runSpatial(t, sha(raw), spatialEnv{bindings: string(m[1]), body: otherGz})
+	got := r.lastLine(t)
+	url := "https://extensions.duckdb.org/" + engine + "/linux_amd64/spatial.duckdb_extension.gz"
+	if !strings.Contains(got, "warning: the file at "+url+" is not the build") || !strings.Contains(got, "; that one is "+string(sm[1])+"), so it was not added.") {
+		t.Errorf("the line does not name %s and install-server.sh's SHA-256 for it:\n%s", engine, got)
+	}
+	if calls := r.wgetCalls(t); !slices.Equal(calls, []string{url}) {
+		t.Errorf("wget was asked for %v", calls)
+	}
+}
+
+// When a command the script runs fails, the run still ends with exit code 0
+// and a last line that says which step failed, and leaves nothing behind.
+func TestComposeSpatial_commandsThatFail(t *testing.T) {
+	raw, gz := fakeExtension(t)
+	logs := "(the words are in: docker compose logs duckdb-spatial)"
+	for _, tc := range []struct {
+		name, cmd, arg string
+		bad            bool // a file that is not the build sits where it goes
+		want           string
+	}{
+		{name: "the file that is not the build cannot be removed", cmd: "rm", arg: "spatial.duckdb_extension", bad: true},
+		{name: "a folder", cmd: "mkdir", arg: "/v9.9.9",
+			want: "warning: could not make the folder %VOL%/v9.9.9 " + logs + ", so DuckDB's spatial extension was not added. " + spatialRuns + " " + spatialAgain},
+		{name: "a temporary file", cmd: "mktemp",
+			want: "warning: could not write in the volume dbtrail-duckdb (is the disk full?), so DuckDB's spatial extension was not added. " + spatialRuns + " " + spatialAgain},
+		{name: "reading the download back", cmd: "wc",
+			want: "warning: could not read back the download in the volume dbtrail-duckdb " + logs + ", so DuckDB's spatial extension was not added. " + spatialRuns + " " + spatialAgain},
+		{name: "the SHA-256", cmd: "sha256sum",
+			want: "warning: could not compute the SHA-256 of what was unpacked in the volume dbtrail-duckdb " + logs + ", so DuckDB's spatial extension was not added. " + spatialRuns + " " + spatialAgain},
+		{name: "the move into place", cmd: "mv",
+			want: "warning: could not move DuckDB's spatial extension into %VOL%/v9.9.9/linux_amd64 " + logs + ", so it was not added. " + spatialRuns + " " + spatialAgain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := spatialEnv{body: gz, failCmd: tc.cmd, failArg: tc.arg}
+			if tc.bad {
+				e.prep = func(vol string) {
+					p := extPath(vol, fakeEngine, "linux_amd64")
+					mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+					mustDo(t, os.WriteFile(p, []byte("an older build"), 0o644))
+				}
+			}
+			r := runSpatial(t, sha(raw), e)
+			if r.exit != 0 {
+				t.Errorf("exit %d: the service must always end with 0", r.exit)
+			}
+			got := r.lastLine(t)
+			if tc.bad {
+				want := spatialLast + "warning: could not remove the file in " + filepath.Join(r.vol, fakeEngine, "linux_amd64") + ", which is not the build this docker-compose.yml has the SHA-256 of " + logs + ", so DuckDB may load it. To remove it: docker compose down, then docker volume rm with the name docker volume ls shows for dbtrail-duckdb."
+				if got != want {
+					t.Errorf("last line:\n got %s\nwant %s", got, want)
+				}
+				if strings.Contains(got, spatialRuns) {
+					t.Error("a file DuckDB may load is said to be absent")
+				}
+				if len(r.wgetCalls(t)) != 0 {
+					t.Errorf("wget was asked for %v", r.wgetCalls(t))
+				}
+				return
+			}
+			if want := spatialLast + strings.ReplaceAll(tc.want, "%VOL%", r.vol); got != want {
+				t.Errorf("last line:\n got %s\nwant %s", got, want)
+			}
+			if _, err := os.Stat(extPath(r.vol, fakeEngine, "linux_amd64")); err == nil {
+				t.Error("an extension was put in place")
+			}
+			if l := volumeLeftovers(t, r.vol); len(l) != 0 {
+				t.Errorf("left behind: %v", l)
+			}
+		})
+	}
+	// An old build that cannot be removed is said, and the run goes on.
+	r := runSpatial(t, sha(raw), spatialEnv{body: gz, failCmd: "rm", failArg: "v1.0.0", prep: func(vol string) {
+		p := extPath(vol, "v1.0.0", "linux_amd64")
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, []byte("old"), 0o644))
+	}})
+	if !strings.Contains(r.out, "could not remove DuckDB's spatial extension v1.0.0, which this image's DBTrail does not use (the words are above)\n") {
+		t.Errorf("the failed removal is not said:\n%s", r.out)
+	}
+	if !strings.HasSuffix(r.lastLine(t), " added, from https://extensions.duckdb.org, checked against its SHA-256.") {
+		t.Error("the run did not go on")
+	}
+	// Then the download fails: that old build is not one this image's
+	// DuckDB loads, so nothing is said to be left for it to load.
+	r = runSpatial(t, sha(raw), spatialEnv{wgetExit: "4", failCmd: "rm", failArg: "v1.0.0", prep: func(vol string) {
+		p := extPath(vol, "v1.0.0", "linux_amd64")
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, []byte("old"), 0o644))
+	}})
+	if got := r.lastLine(t); !strings.HasSuffix(got, " "+spatialRuns+" "+spatialAgain) {
+		t.Errorf("last line: %s", got)
+	}
 }
 
 // Builds for other DuckDB versions go, but only once the version is known:
@@ -435,8 +739,8 @@ func TestComposeSpatial_prunesOnlyWhenTheVersionIsKnown(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	old := func(vol string) {
 		p := extPath(vol, "v1.0.0", "linux_amd64")
-		os.MkdirAll(filepath.Dir(p), 0o755)
-		os.WriteFile(p, []byte("old"), 0o644)
+		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustDo(t, os.WriteFile(p, []byte("old"), 0o644))
 	}
 	r := runSpatial(t, sha(raw), spatialEnv{body: gz, prep: old})
 	if _, err := os.Stat(filepath.Join(r.vol, "v1.0.0")); err == nil {
@@ -462,16 +766,16 @@ func TestComposeSpatial_prunesOnlyWhenTheVersionIsKnown(t *testing.T) {
 func TestComposeSpatial_putsTheVolumeInOrder(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	r := runSpatial(t, sha(raw), spatialEnv{body: gz, prep: func(vol string) {
-		os.Symlink("/etc", filepath.Join(vol, "a-link"))
-		os.WriteFile(filepath.Join(vol, ".spatial.duckdb_extension.abc123"), []byte("cut short"), 0o600)
+		mustDo(t, os.Symlink("/etc", filepath.Join(vol, "a-link")))
+		mustDo(t, os.WriteFile(filepath.Join(vol, ".spatial.duckdb_extension.abc123"), []byte("cut short"), 0o600))
 		// A file where the version's folder goes, under a folder others can write.
-		os.Mkdir(filepath.Join(vol, "wide"), 0o777)
-		os.Chmod(filepath.Join(vol, "wide"), 0o777)
-		os.WriteFile(filepath.Join(vol, "wide", "loose"), []byte("x"), 0o666)
-		os.Chmod(filepath.Join(vol, "wide", "loose"), 0o666)
-		os.WriteFile(filepath.Join(vol, "one"), []byte("two names"), 0o644)
-		os.Link(filepath.Join(vol, "one"), filepath.Join(vol, "two"))
-		os.WriteFile(filepath.Join(vol, fakeEngine), []byte("a file where a folder goes"), 0o644)
+		mustDo(t, os.Mkdir(filepath.Join(vol, "wide"), 0o777))
+		mustDo(t, os.Chmod(filepath.Join(vol, "wide"), 0o777))
+		mustDo(t, os.WriteFile(filepath.Join(vol, "wide", "loose"), []byte("x"), 0o666))
+		mustDo(t, os.Chmod(filepath.Join(vol, "wide", "loose"), 0o666))
+		mustDo(t, os.WriteFile(filepath.Join(vol, "one"), []byte("two names"), 0o644))
+		mustDo(t, os.Link(filepath.Join(vol, "one"), filepath.Join(vol, "two")))
+		mustDo(t, os.WriteFile(filepath.Join(vol, fakeEngine), []byte("a file where a folder goes"), 0o644))
 	}})
 	if !strings.HasSuffix(r.lastLine(t), " added, from https://extensions.duckdb.org, checked against its SHA-256.") {
 		t.Fatal("not added")
@@ -499,7 +803,7 @@ func TestComposeSpatial_putsTheVolumeInOrder(t *testing.T) {
 func TestComposeSpatial_aFolderWhereTheFileGoes(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	r := runSpatial(t, sha(raw), spatialEnv{body: gz, prep: func(vol string) {
-		os.MkdirAll(filepath.Join(extPath(vol, fakeEngine, "linux_amd64"), "inside"), 0o755)
+		mustDo(t, os.MkdirAll(filepath.Join(extPath(vol, fakeEngine, "linux_amd64"), "inside"), 0o755))
 	}})
 	if b, err := os.ReadFile(extPath(r.vol, fakeEngine, "linux_amd64")); err != nil || !bytes.Equal(b, raw) {
 		t.Fatalf("the extension is not in place: %v", err)
@@ -601,8 +905,10 @@ func TestComposeSpatial_wiring(t *testing.T) {
 	if svc.User != "0:0" {
 		t.Errorf("%s runs as %q: it must be root, to own the volume", spatialService, svc.User)
 	}
-	if svc.Image == "" || svc.Image != doc.Services["bintrail"].Image {
-		t.Errorf("%s runs %q and bintrail %q: the DuckDB version is read from the program it runs with", spatialService, svc.Image, doc.Services["bintrail"].Image)
+	for _, name := range []string{"bintrail", "router", "pg-router"} {
+		if svc.Image == "" || svc.Image != doc.Services[name].Image {
+			t.Errorf("%s runs %q and %s %q: the DuckDB version is read from the program it runs with", spatialService, svc.Image, name, doc.Services[name].Image)
+		}
 	}
 	if svc.Restart != "" && svc.Restart != "no" {
 		t.Errorf("%s restarts (%s): it runs once per up", spatialService, svc.Restart)
@@ -685,27 +991,41 @@ func spatialWarningLog(t *testing.T) string {
 func TestInstaller_saysHowTheSpatialDownloadEnded(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	added := runSpatial(t, sha(raw), spatialEnv{body: gz, prep: func(vol string) {
-		os.MkdirAll(filepath.Join(vol, "v1.0.0"), 0o755)
+		mustDo(t, os.MkdirAll(filepath.Join(vol, "v1.0.0"), 0o755))
 	}}).out
 	warned := spatialWarningLog(t)
+	since := "2026-12-19T15:04:05.123456789Z"
+	addedLine := "    DuckDB's spatial extension: DuckDB v9.9.9's build for linux_amd64 added, from https://extensions.duckdb.org, checked against its SHA-256."
+	going := "    DuckDB's spatial extension is still downloading. To see how it ends: cd %DIR% && docker compose logs duckdb-spatial"
 	for _, tc := range []struct {
-		name, log, want string
+		name string
+		env  []string
+		want string
 	}{
-		{"added", added, "    DuckDB's spatial extension: DuckDB v9.9.9's build for linux_amd64 added, from https://extensions.duckdb.org, checked against its SHA-256."},
-		{"compose v1's prefix", prefixed(added, "dbtrail_duckdb-spatial_1  | "), "    DuckDB's spatial extension: DuckDB v9.9.9's build for linux_amd64 added, from https://extensions.duckdb.org, checked against its SHA-256."},
-		{"warned", warned, "!  DuckDB's spatial extension: could not download https://extensions.duckdb.org/v9.9.9/linux_amd64/spatial.duckdb_extension.gz (wget's words are in: docker compose logs duckdb-spatial; no network from the container, a proxy in the way, or a connection cut short), so DuckDB's spatial extension was not added. DBTrail runs without it. To try again: docker compose up duckdb-spatial"},
-		{"still going", "removed DuckDB's spatial extension v1.0.0: this image's DBTrail links DuckDB v9.9.9", "    DuckDB's spatial extension is still downloading. To see how it ends: cd "},
+		{"added", []string{"STUB_SPATIAL_STATE=false 0 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_RUN=" + added}, addedLine},
+		{"warned", []string{"STUB_SPATIAL_STATE=false 0 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_RUN=" + warned},
+			"!  DuckDB's spatial extension: could not download https://extensions.duckdb.org/v9.9.9/linux_amd64/spatial.duckdb_extension.gz (wget's words are in: docker compose logs duckdb-spatial; no network from the container, a proxy in the way, or a connection cut short), so DuckDB's spatial extension was not added. DBTrail runs without it. To try again: docker compose up duckdb-spatial"},
+		// `up -d` starts the same container again: its log holds the run
+		// before, and only the run that started last is read.
+		{"two runs, the last one added it", []string{"STUB_SPATIAL_STATE=false 0 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_LOG=" + added + warned, "STUB_SPATIAL_RUN=" + added}, addedLine},
+		{"two runs, the last one still going", []string{"STUB_SPATIAL_STATE=true 0 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_LOG=" + warned, "STUB_SPATIAL_RUN=" + warned}, going},
+		{"made, not started yet", []string{"STUB_SPATIAL_STATE=false 0 0001-01-01T00:00:00Z", "STUB_SPATIAL_LOG=" + warned}, going},
+		{"ended without a word", []string{"STUB_SPATIAL_STATE=false 137 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_LOG=" + warned, "STUB_SPATIAL_RUN=removed DuckDB's spatial extension v1.0.0: this image's DBTrail links DuckDB v9.9.9"},
+			"!  the download of DuckDB's spatial extension ended without saying how (exit 137). To see why: cd %DIR% && docker compose logs duckdb-spatial"},
+		{"compose v1, no ps -a", []string{"STUB_PS_NO_ALL=1", "STUB_SPATIAL_STATE=false 0 " + since, "STUB_SPATIAL_SINCE=" + since, "STUB_SPATIAL_RUN=" + added}, addedLine},
+		{"no container", []string{"STUB_SPATIAL_CID=", "STUB_SPATIAL_LOG=" + added},
+			"!  could not tell how the download of DuckDB's spatial extension went. To see it: cd %DIR% && docker compose logs duckdb-spatial"},
+		{"docker inspect fails", []string{"STUB_SPATIAL_STATE=", "STUB_SPATIAL_LOG=" + added},
+			"!  could not tell how the download of DuckDB's spatial extension went. To see it: cd %DIR% && docker compose logs duckdb-spatial"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := install(t, "STUB_SERVICES=index-init duckdb-spatial bintrail", "STUB_SPATIAL_LOG="+tc.log)
+			r := install(t, tc.env...)
 			if r.failed || !isUp(r.out) {
 				t.Fatalf("the install did not finish:\n%s", r.out)
 			}
-			if !strings.Contains(r.out, tc.want) {
-				t.Errorf("want %q in:\n%s", tc.want, r.out)
-			}
-			if tc.name == "still going" && !strings.Contains(r.out, "cd "+r.dir+" && docker compose logs duckdb-spatial") {
-				t.Errorf("the command to see its end is not said:\n%s", r.out)
+			want := strings.ReplaceAll(tc.want, "%DIR%", r.dir)
+			if !strings.Contains(r.out, want+"\n") {
+				t.Errorf("want %q in:\n%s", want, r.out)
 			}
 			for _, h := range sentenceHits(t, r.out, r.dir) {
 				t.Errorf("banned in a sentence the installer prints: %s", h)
@@ -721,28 +1041,122 @@ func TestInstaller_saysHowTheSpatialDownloadEnded(t *testing.T) {
 			}
 		})
 	}
-	// The PostgreSQL path says it with its own words too.
-	r := installScript(t, "install-postgres.sh", nil, "STUB_SERVICES=duckdb-spatial", "STUB_SPATIAL_LOG="+warned)
-	if !strings.Contains(r.out, "!  DuckDB's spatial extension: could not download") {
-		t.Errorf("the PostgreSQL path does not say it:\n%s", r.out)
-	}
-	for _, h := range sentenceHits(t, r.out, r.dir) {
-		t.Errorf("banned in a sentence the PostgreSQL installer prints: %s", h)
+}
+
+// An installation for PostgreSQL servers does not download DuckDB's spatial
+// extension and says nothing of it: .env gets DBTRAIL_SKIP_SPATIAL=1, which
+// a later `docker compose up` reads too.
+func TestInstaller_postgresSkipsTheSpatialDownload(t *testing.T) {
+	for _, tc := range []struct {
+		name, envFile, want string
+		env                 []string
+	}{
+		{name: "fresh", want: "DBTRAIL_SKIP_SPATIAL=1\n"},
+		{name: "0 in this shell", env: []string{"DBTRAIL_SKIP_SPATIAL=0"}, want: "DBTRAIL_SKIP_SPATIAL=1\n"},
+		{name: "a value that is not 1 or 0", env: []string{"DBTRAIL_SKIP_SPATIAL=yes"}, want: "DBTRAIL_SKIP_SPATIAL=1\n"},
+		{name: "already in .env", envFile: "DBTRAIL_SKIP_SPATIAL=0\n", want: "DBTRAIL_SKIP_SPATIAL=0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var prep func(string)
+			if tc.envFile != "" {
+				prep = func(dir string) { mustDo(t, os.WriteFile(filepath.Join(dir, ".env"), []byte(tc.envFile), 0o600)) }
+			}
+			env := append([]string{"STUB_SPATIAL_RUN=spatial extension: warning: x"}, tc.env...)
+			r := installScript(t, "install-postgres.sh", prep, env...)
+			if r.failed || !isUp(r.out) {
+				t.Fatalf("the install did not finish:\n%s", r.out)
+			}
+			// The test's own folder name has the word; what the installer
+			// says must not.
+			if strings.Contains(strings.ToLower(strings.ReplaceAll(r.out, r.dir, "")), "spatial") {
+				t.Errorf("the PostgreSQL path speaks of the spatial extension:\n%s", r.out)
+			}
+			b, err := os.ReadFile(filepath.Join(r.dir, ".env"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lines []string
+			for _, l := range strings.Split(string(b), "\n") {
+				if strings.HasPrefix(l, "DBTRAIL_SKIP_SPATIAL") {
+					lines = append(lines, l+"\n")
+				}
+			}
+			if strings.Join(lines, "") != tc.want {
+				t.Errorf(".env has %q, want %q:\n%s", lines, tc.want, b)
+			}
+		})
 	}
 }
 
-func prefixed(log, p string) string {
-	var out []string
-	for _, l := range strings.Split(strings.TrimRight(log, "\n"), "\n") {
-		out = append(out, p+l)
+// For MySQL servers, DBTRAIL_SKIP_SPATIAL set in the shell is saved to .env,
+// so the duckdb-spatial service reads it on every later start too; one
+// already in .env is left as it is; anything but 1 or 0 stops the install.
+func TestInstaller_skipSpatialGoesToEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name, envFile, want, say string
+		env                      []string
+	}{
+		{name: "unset", want: ""},
+		{name: "1", env: []string{"DBTRAIL_SKIP_SPATIAL=1"}, want: "DBTRAIL_SKIP_SPATIAL=1\n", say: "    DBTRAIL_SKIP_SPATIAL=1 written to .env\n"},
+		{name: "0", env: []string{"DBTRAIL_SKIP_SPATIAL=0"}, want: "DBTRAIL_SKIP_SPATIAL=0\n", say: "    DBTRAIL_SKIP_SPATIAL=0 written to .env\n"},
+		{name: "already in .env", envFile: "export DBTRAIL_SKIP_SPATIAL=0", env: []string{"DBTRAIL_SKIP_SPATIAL=1"}, want: "export DBTRAIL_SKIP_SPATIAL=0\n",
+			say: "    DBTRAIL_SKIP_SPATIAL is already in .env, so it was left as you set it; the value in this shell lasts for this run only\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var prep func(string)
+			if tc.envFile != "" {
+				prep = func(dir string) { mustDo(t, os.WriteFile(filepath.Join(dir, ".env"), []byte(tc.envFile), 0o600)) }
+			}
+			r := installWith(t, prep, tc.env...)
+			if r.failed || !isUp(r.out) {
+				t.Fatalf("the install did not finish:\n%s", r.out)
+			}
+			b, _ := os.ReadFile(filepath.Join(r.dir, ".env"))
+			var lines []string
+			for _, l := range strings.Split(string(b), "\n") {
+				if strings.Contains(l, "DBTRAIL_SKIP_SPATIAL") {
+					lines = append(lines, l+"\n")
+				}
+			}
+			if strings.Join(lines, "") != tc.want {
+				t.Errorf(".env has %q, want %q:\n%s", lines, tc.want, b)
+			}
+			if tc.say != "" && !strings.Contains(r.out, tc.say) {
+				t.Errorf("want %q in:\n%s", tc.say, r.out)
+			}
+			for _, h := range sentenceHits(t, r.out, r.dir) {
+				t.Errorf("banned in a sentence the installer prints: %s", h)
+			}
+		})
 	}
-	return strings.Join(out, "\n")
+	r := install(t, "DBTRAIL_SKIP_SPATIAL=yes")
+	if !r.failed || !strings.Contains(r.out, `ERROR: DBTRAIL_SKIP_SPATIAL is "yes"; it takes 1 (do not download DuckDB's spatial extension) or 0. Nothing was installed.`) {
+		t.Errorf("a value that is not 1 or 0 did not stop the install:\n%s", r.out)
+	}
+	if strings.Contains(r.calls, "compose") {
+		t.Errorf("Docker was asked to do something:\n%s", r.calls)
+	}
 }
 
-// A compose file from before the service has none, and nothing is said.
+// A compose file from before the service has none: nothing is said and
+// nothing is written.
 func TestInstaller_noSpatialLineWithoutTheService(t *testing.T) {
-	r := install(t, "STUB_SERVICES=index-init bintrail", "STUB_SPATIAL_LOG=spatial extension: warning: x")
-	if strings.Contains(r.out, "spatial") {
-		t.Errorf("a stack without the service is told about it:\n%s", r.out)
+	b, err := os.ReadFile(filepath.Join("..", "..", "docker-compose.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	i, j := strings.Index(text, "  # ── DuckDB's spatial extension (one-shot)"), strings.Index(text, "  # ── Index MySQL 8.4")
+	if i < 0 || j < i {
+		t.Fatal("the duckdb-spatial block is not where this test cuts it out")
+	}
+	old := filepath.Join(t.TempDir(), "docker-compose.yml")
+	mustDo(t, os.WriteFile(old, []byte(text[:i]+text[j:]), 0o644))
+	r := install(t, "COMPOSE_SRC="+old, "DBTRAIL_SKIP_SPATIAL=1", "STUB_SPATIAL_RUN=spatial extension: warning: x")
+	if strings.Contains(strings.ToLower(strings.ReplaceAll(r.out, r.dir, "")), "spatial") || strings.Contains(r.calls, "duckdb-spatial") {
+		t.Errorf("a stack without the service is told about it:\n%s\n%s", r.out, r.calls)
+	}
+	if b, _ := os.ReadFile(filepath.Join(r.dir, ".env")); strings.Contains(string(b), "SPATIAL") {
+		t.Errorf(".env got a line for a service it does not have:\n%s", b)
 	}
 }
