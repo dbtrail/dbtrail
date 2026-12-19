@@ -22,6 +22,9 @@
 #                    for PostgreSQL servers (install-postgres.sh sets it), with
 #                    no other database named; mysql (the default): for MySQL
 #                    and MariaDB servers. The stack installed is the same.
+#   DBTRAIL_SKIP_SPATIAL  1: do not download DuckDB's spatial extension; 0 or
+#                    unset: do. Saved to .env, so later starts keep it. An
+#                    installation for PostgreSQL servers saves 1.
 #
 # No root needed beyond whatever your Docker setup already requires.
 
@@ -53,6 +56,15 @@ case "$FOR" in
     STORE="DBTrail's history store" ;;
   *) printf 'ERROR: DBTRAIL_FOR is "%s"; it takes postgres or mysql.\n' "$FOR" >&2; exit 1 ;;
 esac
+# DBTRAIL_SKIP_SPATIAL takes 1 or 0, as in install-server.sh (#3683). An
+# installation for PostgreSQL servers saves 1 to .env, unless .env already
+# sets it (below), whatever this shell says.
+if [ "$FOR" = mysql ]; then
+  case "${DBTRAIL_SKIP_SPATIAL:-}" in
+    ''|0|1) ;;
+    *) printf 'ERROR: DBTRAIL_SKIP_SPATIAL is "%s"; it takes 1 (do not download DuckDB'"'"'s spatial extension) or 0. Nothing was installed.\n' "$DBTRAIL_SKIP_SPATIAL" >&2; exit 1 ;;
+  esac
+fi
 
 # ── color capability detection ──────────────────────────────────────────
 # Four tiers so the sunset gradient degrades gracefully: 24-bit truecolor →
@@ -696,6 +708,37 @@ if [ "$FOR" = postgres ] && [ -n "${FRESH:-}" ] && grep -q 'PG_ROUTER_GOMEMLIMIT
   fi
 fi
 
+# ── DuckDB's spatial extension (#3683) ──────────────────────────────────
+# The duckdb-spatial service downloads it on every start unless
+# DBTRAIL_SKIP_SPATIAL=1, which compose reads from .env. So the value goes
+# there: one set in this shell is saved, unless .env already has one (left as
+# it is), so a later `docker compose up` keeps it. An installation for
+# PostgreSQL servers saves 1 and says nothing of it, as install-server.sh
+# does not download it either, and this shell's value is dropped so compose
+# reads .env's; a value other than 1 already in .env is kept, and said. A compose file without the service gets no line.
+SPATIAL=""
+grep -q '^  duckdb-spatial:$' docker-compose.yml && SPATIAL=1
+if [ -n "$SPATIAL" ]; then
+  sp_skip=""
+  if [ "$FOR" = postgres ]; then
+    sp_skip=1
+    unset DBTRAIL_SKIP_SPATIAL
+  elif [ -n "${DBTRAIL_SKIP_SPATIAL:-}" ]; then
+    sp_skip=$DBTRAIL_SKIP_SPATIAL
+  fi
+  if [ -n "$sp_skip" ] && env_has DBTRAIL_SKIP_SPATIAL && [ "$FOR" = postgres ]; then
+    # Its value as compose reads it: the last line, without quotes.
+    sp_env=$(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}DBTRAIL_SKIP_SPATIAL[[:space:]]*[=:][[:space:]]*//p' .env | tail -n 1 | tr -d "\"' \r")
+    [ "$sp_env" = 1 ] || say "${DIM}    DBTRAIL_SKIP_SPATIAL is \"${sp_env}\" in .env, so DuckDB's spatial extension is downloaded each time the stack starts; 1 there stops that${RST}"
+  elif [ -n "$sp_skip" ] && env_has DBTRAIL_SKIP_SPATIAL; then
+    say "${DIM}    DBTRAIL_SKIP_SPATIAL is already in .env, so it was left as you set it; the value in this shell lasts for this run only${RST}"
+  elif [ -n "$sp_skip" ]; then
+    if [ -s .env ] && [ -n "$(tail -c 1 .env)" ]; then printf '\n' >> .env; fi
+    printf 'DBTRAIL_SKIP_SPATIAL=%s\n' "$sp_skip" >> .env || die "Couldn't write ${DIR}/.env."
+    [ "$FOR" = postgres ] || say "${DIM}    DBTRAIL_SKIP_SPATIAL=${sp_skip} written to .env${RST}"
+  fi
+fi
+
 # The dbtrail command, beside docker-compose.yml. Fetched on every run: it is
 # ours, holds nothing of the person's, and an older one may not know an option
 # the container has. Without it the install still works, from the browser.
@@ -788,6 +831,52 @@ if [ -z "$ready" ]; then
   say  "    ${B}cd ${DIR} && ${COMPOSE} logs -f bintrail${RST}"
   say  "Once DBTrail answers, open ${CONSOLE_URL}"
   exit 1
+fi
+
+# DuckDB's spatial extension (#3683): the stack's duckdb-spatial service
+# downloads it while the stack starts, and nothing waits for it. Its state
+# is asked first. Running: still downloading, with the command that shows
+# its end. Made and never started: the command that starts it. Ended: `up -d`
+# starts the SAME container again on every run, so its log holds every run;
+# each run begins with a "spatial extension run:" line, and only the lines
+# after the last one are read. Their last marked line says how it ended;
+# none means it died before saying (out of memory, say), and its exit code
+# is named. A log Docker will not give (a logging driver that keeps none,
+# say) is said with Docker's words. If `ps -a` is refused (an older
+# Compose), plain `ps` is asked. An installation for PostgreSQL servers
+# does not download it, and nothing is said.
+if [ -n "$SPATIAL" ] && [ "$FOR" = mysql ]; then
+  sp_logs="cd ${DIR} && ${COMPOSE} logs duckdb-spatial"
+  sp_cid=$($COMPOSE ps -a -q duckdb-spatial 2>/dev/null | head -n 1)
+  [ -n "$sp_cid" ] || sp_cid=$($COMPOSE ps -q duckdb-spatial 2>/dev/null | head -n 1)
+  sp_state=""
+  if [ -n "$sp_cid" ]; then
+    sp_state=$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}} {{.State.StartedAt}}' "$sp_cid" 2>/dev/null) || sp_state=""
+  fi
+  sp_run=${sp_state%% *}; sp_rest=${sp_state#* }; sp_code=${sp_rest%% *}; sp_since=${sp_rest#* }
+  sp=""
+  case "$sp_run $sp_since" in
+    "true "*) sp_run=going ;;
+    "false 0001-"*) sp_run=made ;;
+    "false "????-*)
+      if sp_log=$(docker logs "$sp_cid" 2>&1); then
+        sp=$(printf '%s\n' "$sp_log" | awk '/spatial extension run: /{l=""} { i=index($0, "spatial extension: "); if (i) l=substr($0, i) } END{print l}')
+      else
+        sp_run=unread
+        sp_log=$(printf '%s\n' "$sp_log" | head -n 1)
+        sp_log=${sp_log#Error response from daemon: }
+      fi ;;
+    *) sp_run="" ;;
+  esac
+  case "$sp_run:$sp" in
+    going:*) say "${DIM}    DuckDB's spatial extension is still downloading. To see how it ends: ${sp_logs}${RST}" ;;
+    made:*) warn "the download of DuckDB's spatial extension has not started. To start it: cd ${DIR} && ${COMPOSE} up duckdb-spatial" ;;
+    unread:*) warn "could not read how the download of DuckDB's spatial extension went (Docker said: ${sp_log}). To see it: ${sp_logs}" ;;
+    :*) warn "could not tell how the download of DuckDB's spatial extension went. To see it: ${sp_logs}" ;;
+    *"spatial extension: warning: "*) warn "DuckDB's spatial extension: ${sp#spatial extension: warning: }" ;;
+    *"spatial extension: "*) say "${DIM}    DuckDB's spatial extension: ${sp#spatial extension: }${RST}" ;;
+    *) warn "the download of DuckDB's spatial extension ended without saying how (exit ${sp_code}). To see why: ${sp_logs}" ;;
+  esac
 fi
 
 # ── 5. next steps: the whole point of this script ───────────────────────

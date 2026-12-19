@@ -502,13 +502,18 @@ func missingReason(path string, l location) string {
 		return "it is a link to " + target + ", which does not exist"
 	}
 	if strings.HasPrefix(l.from, FromSystem+" ") {
-		// "Run the installer again" only where its step said so itself: it
-		// adds the file only for the programs its packages put in /usr/bin,
-		// and only for a DuckDB version it has the SHA-256 of, so for a
-		// program built elsewhere, or linking a DuckDB it does not know, a
-		// re-run adds nothing; after no network or a full disk, it does, and
-		// those are the warnings that end with "run this installer again".
-		return fmt.Sprintf("DBTrail's installer without Docker puts the build for DuckDB %s on %s in this folder only for the programs of its packages, in /usr/bin, and only when it knows that DuckDB version. If its step \"Adding DuckDB's spatial extension\" said to run the installer again (no network, a full disk), doing that adds the file", l.engine.Version, l.engine.Platform)
+		// Two things fill this folder, and this process cannot tell which
+		// one it runs under, so the sentence names both. Without Docker,
+		// install-server.sh adds the file only for the programs its packages
+		// put in /usr/bin, and only for a DuckDB version it has the SHA-256
+		// of, so "run the installer again" is said only where its step said
+		// so itself (no network, a full disk). With Docker Compose, the
+		// folder is the dbtrail-duckdb volume, which the duckdb-spatial
+		// service fills for its image (docker-compose.yml), and its log says
+		// how its last run ended; it runs on every start, so a file it is
+		// still downloading reads as missing. DBTRAIL_SKIP_SPATIAL=1 stops
+		// both.
+		return fmt.Sprintf("DBTrail puts the build for DuckDB %s on %s in this folder only when it knows that DuckDB version, and not with DBTRAIL_SKIP_SPATIAL=1. Without Docker, its installer does, for the programs of its packages, in /usr/bin; if its step \"Adding DuckDB's spatial extension\" said to run the installer again (no network, a full disk), doing that adds the file. With Docker Compose, the stack's duckdb-spatial service does, for its image, each time the stack starts, and it may still be downloading: docker compose logs duckdb-spatial says how its last run ended, and docker compose up duckdb-spatial runs it again", l.engine.Version, l.engine.Platform)
 	}
 	if l.from == FromHome {
 		return sharedIgnored()

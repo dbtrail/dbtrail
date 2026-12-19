@@ -20,7 +20,15 @@ import (
 // `docker compose pull` also writes down the BINTRAIL_TAG line .env holds at
 // that moment, so a test sees what the pull was run with. `docker compose
 // config --images` prints STUB_IMAGES; `docker compose config -q` fails with
-// STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. `compose pull`
+// STUB_CONFIG_FAIL; `docker run` fails with STUB_RUN_FAIL. The
+// duckdb-spatial service's container (#3683): `docker compose ps -q` prints
+// STUB_SPATIAL_CID, and `ps -a` is refused with STUB_PS_NO_ALL; `docker
+// inspect` prints STUB_SPATIAL_STATE ("running exit-code started-at") or
+// fails when it is empty; `docker logs` prints STUB_SPATIAL_LOG, every run's
+// lines, or fails as Docker does with a logging driver that keeps none when
+// STUB_LOGS_FAIL is set. Unset, they play one run that ended having added
+// the file; set empty, they are empty. `compose up` writes down the
+// DBTRAIL_SKIP_SPATIAL it was run with. `compose pull`
 // and `compose up` print what the real ones print, the stack's container
 // names (index-mysql, router) on stdout and stderr, and fail with
 // STUB_PULL_FAIL and STUB_UP_FAIL. STUB_PULL_SLEEP and STUB_UP_SLEEP make
@@ -44,11 +52,23 @@ case "$1 $2" in
                   [ -n "$STUB_PULL_SLEEP" ] && sleep "$STUB_PULL_SLEEP"
                   echo "pull finished" >> "$STUB_LOG"
                   [ -n "$STUB_PULL_FAIL" ] && { echo "Error response from daemon: index-mysql manifest unknown" >&2; exit 1; } ;;
-  "compose up") echo " Container dbtrail-index-mysql-1  Started"; echo " Container dbtrail-router-1  Started" >&2
+  "compose up") echo "the up sees DBTRAIL_SKIP_SPATIAL=${DBTRAIL_SKIP_SPATIAL-unset}" >> "$STUB_LOG"
+                echo " Container dbtrail-index-mysql-1  Started"; echo " Container dbtrail-router-1  Started" >&2
                 [ -n "$STUB_UP_SLEEP" ] && sleep "$STUB_UP_SLEEP"
                 [ -n "$STUB_UP_FAIL" ] && { echo "Error: container dbtrail-index-mysql-1 is unhealthy" >&2; exit 1; } ;;
   "compose config") [ "$3" = --images ] && [ -n "$STUB_IMAGES" ] && printf '%s\n' "$STUB_IMAGES"
                     [ "$3" = -q ] && [ -n "$STUB_CONFIG_FAIL" ] && exit 1 ;;
+  "compose ps") [ "$3" = -a ] && [ -n "$STUB_PS_NO_ALL" ] && { echo "No such option: -a" >&2; exit 1; }
+                [ -n "${STUB_SPATIAL_CID-0a1b2c}" ] && printf '%s\n' "${STUB_SPATIAL_CID-0a1b2c}" ;;
+esac
+: "${STUB_SPATIAL_STATE=false 0 2026-12-19T15:00:00.123456789Z}"
+: "${STUB_SPATIAL_LOG=spatial extension run: 2026-12-19T15:00:00Z
+spatial extension: DuckDB v1.5.6's build for linux_amd64 added, from https://extensions.duckdb.org, checked against its SHA-256.}"
+case "$1" in
+  inspect) [ -n "$STUB_SPATIAL_STATE" ] || { echo "Error: No such object" >&2; exit 1; }
+           printf '%s\n' "$STUB_SPATIAL_STATE" ;;
+  logs) [ -n "$STUB_LOGS_FAIL" ] && { echo "Error response from daemon: configured logging driver does not support reading" >&2; exit 1; }
+        [ -n "$STUB_SPATIAL_LOG" ] && printf '%s\n' "$STUB_SPATIAL_LOG" ;;
 esac
 [ "$1" = run ] && [ -n "$STUB_RUN_FAIL" ] && exit 1
 exit 0
@@ -554,11 +574,12 @@ func TestCompose_pgRouterService(t *testing.T) {
 	}
 	// The state volume read-only, and the option file's folder (#2671).
 	// And the status token's own volume, read-only (#3585): never the index
-	// password's.
-	if len(svc.Volumes) != 3 || !slices.Contains(svc.Volumes, "bintrail-state:/var/lib/bintrail:ro") ||
+	// password's. And DuckDB's spatial extension, read-only (#3683).
+	if len(svc.Volumes) != 4 || !slices.Contains(svc.Volumes, "bintrail-state:/var/lib/bintrail:ro") ||
 		!slices.Contains(svc.Volumes, "./dbtrail-config:/etc/dbtrail-config") ||
-		!slices.Contains(svc.Volumes, "bintrail-router-token:/run/router-token:ro") {
-		t.Errorf("volumes = %v, want the state volume read-only, the option file's folder and the status token's volume read-only", svc.Volumes)
+		!slices.Contains(svc.Volumes, "bintrail-router-token:/run/router-token:ro") ||
+		!slices.Contains(svc.Volumes, "dbtrail-duckdb:/var/lib/dbtrail-duckdb:ro") {
+		t.Errorf("volumes = %v, want the state volume read-only, the option file's folder, the status token's volume read-only and DuckDB's spatial extension's read-only", svc.Volumes)
 	}
 }
 
