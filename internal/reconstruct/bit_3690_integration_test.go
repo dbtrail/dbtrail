@@ -117,6 +117,43 @@ func TestBitColumns_copyMatchesMySQL_3690(t *testing.T) {
 	indexBinlog(t, ctx, sourceDB, indexDB, res, sourceName, binlogFile2)
 	at = fold(true)
 	compareBitCopy(t, ctx, sourceDB, root, sourceName, at, "table delta", true)
+
+	// A captured BIT value with no exact bytes FAILS the table: one
+	// TableFailure naming the column, so the refresh publishes nothing,
+	// never a table set aside or skipped while the others publish. MySQL
+	// never sends a fractional BIT, so the value is put in the index by hand.
+	time.Sleep(1100 * time.Millisecond)
+	testutil.MustExec(t, sourceDB, "FLUSH BINARY LOGS")
+	binlogFile3, _, err := config.CurrentBinlogPosition(sourceDB)
+	if err != nil {
+		t.Fatalf("CurrentBinlogPosition: %v", err)
+	}
+	testutil.MustExec(t, sourceDB, `UPDATE bt SET b8 = 7 WHERE id = 5`)
+	indexBinlog(t, ctx, sourceDB, indexDB, res, sourceName, binlogFile3)
+	res3, err := indexDB.Exec(`UPDATE binlog_events SET row_after = JSON_SET(row_after, '$.b8', 5.5)
+		WHERE table_name = 'bt' AND binlog_file = ?`, binlogFile3)
+	if err != nil {
+		t.Fatalf("corrupt the indexed value: %v", err)
+	}
+	if n, _ := res3.RowsAffected(); n != 1 {
+		t.Fatalf("corrupted %d indexed events, want 1", n)
+	}
+	reports, failures, err := reconstruct.ReconstructTablesDetailed(ctx, reconstruct.FullTableConfig{
+		IndexDSN: testutil.BaseDSN() + "/" + indexName, BaselineSrc: root, Tables: []string{sourceName + ".bt"},
+		At: time.Now().UTC().Add(time.Second), OutputDir: root, OutputFormat: reconstruct.OutputFormatParquet, TableDeltas: true,
+	})
+	if err == nil || len(failures) != 1 || failures[0].Table != "bt" {
+		t.Fatalf("refresh over a BIT value with no exact bytes: err %v, failures %+v; want exactly one failure of bt", err, failures)
+	}
+	if msg := failures[0].Err.Error(); !strings.Contains(msg, `column "b8"`) || !strings.Contains(msg, "has no exact bytes") {
+		t.Errorf("the failure does not name the column and the reason: %s", msg)
+	}
+	for _, r := range reports {
+		if r.Table == "bt" {
+			t.Errorf("bt has a report (left out: %q) next to its failure; a refused table must fail, not be set aside", r.LeftOut)
+		}
+	}
+	t.Logf("refused refresh: %v", failures[0].Err)
 }
 
 func writeBitBaseline(t *testing.T, sourceDB *sql.DB, root, dbName string, at time.Time, file string, pos uint32) {

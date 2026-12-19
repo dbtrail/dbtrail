@@ -822,7 +822,8 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 		// mydumper writer does.
 		s, ok := v.(string)
 		if !ok || !metadata.IsMariaDBFixedText(dt, s) {
-			return "", false, &unwritableValue{fmt.Sprintf("column %q (%s): value %q has no correct %s form, so the table is not published with it: %s", col.Name, dt, fmt.Sprint(v), dt, mariaDBFixedRemedy)}
+			return "", false, &unwritableValue{fmt.Sprintf("the captured %s value %q has no correct %s form; until this table has a new snapshot, %s; %s",
+				dt, fmt.Sprint(v), dt, refreshFreezeScope, mariaDBFixedRemedy)}
 		}
 		return s, false, nil
 	}
@@ -904,7 +905,11 @@ func renderBaselineValue(col baseline.Column, v any) (text string, isNull bool, 
 // failed table fails the run), so one such value freezes every table of the
 // server, and the copy can only start again after it.
 const bitRemedy = "until this table has a new snapshot taken after that change (`bintrail dump`, then `bintrail baseline`, or Create backup in the console), " +
-	"every baseline refresh of this server publishes nothing, so all of its tables stay at their last published snapshot"
+	refreshFreezeScope
+
+// refreshFreezeScope is what a refused table does to a baseline refresh: the
+// cycle publishes all of a server's tables or none, so it publishes none.
+const refreshFreezeScope = "every baseline refresh of this server publishes nothing, so all of its tables stay at their last published snapshot"
 
 // unwritableValue is a captured value the copy has no exact form for (a BIT
 // number with no exact bytes, a damaged MariaDB UUID/INET). It does not

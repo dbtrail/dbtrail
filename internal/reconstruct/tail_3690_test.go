@@ -50,6 +50,13 @@ func TestTail_unwritableValueIsARefusal_3690(t *testing.T) {
 			if !strings.Contains(r.Reason, `shop.t column "v"`) || !strings.Contains(r.Reason, tc.want) {
 				t.Errorf("reason %q does not name the column and say %q", r.Reason, tc.want)
 			}
+			// The scope: a refused table makes the whole refresh publish nothing.
+			if !strings.Contains(r.Reason, "every baseline refresh of this server publishes nothing") {
+				t.Errorf("reason %q does not say that every refresh of the server publishes nothing", r.Reason)
+			}
+			if n := strings.Count(r.Reason, `column "v"`); n != 1 {
+				t.Errorf("reason %q names the column %d times, want once", r.Reason, n)
+			}
 			t.Logf("refusal: %s", r.Reason)
 		})
 	}
