@@ -94,8 +94,19 @@ func TestRenderBaselineValue_MariaDBFixedTypes(t *testing.T) {
 		{"inet6", "0:0:0:0:0:0:0:1"}, // not the text the server prints
 		{"uuid", "123E4567-E89B-12D3-A456-426614174000"},
 	} {
-		if text, _, err := renderBaselineValue(col(c.dt), c.v); err == nil || !strings.Contains(err.Error(), `"c"`) {
-			t.Errorf("%s %q rendered as %q (%v), want a refusal naming the column", c.dt, c.v, text, err)
+		// Through the writer, which names the table and column (#3695).
+		cols, perr := baseline.ParseSchemaText("CREATE TABLE `t` (\n  `c` " + c.dt + " DEFAULT NULL\n);\n")
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		w, werr := newParquetTableWriter(filepath.Join(t.TempDir(), "t.parquet"), cols, nil, true, false)
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		err := w.WriteRow(map[string]any{"c": c.v}, "db", "t")
+		_ = w.Discard()
+		if err == nil || !strings.Contains(err.Error(), `db.t column "c"`) {
+			t.Errorf("%s %q: %v, want a refusal naming the column", c.dt, c.v, err)
 		} else if !strings.Contains(err.Error(), "bintrail dump") || !strings.Contains(err.Error(), "bintrail baseline") {
 			t.Errorf("%s refusal does not name the remedy (a new snapshot with bintrail dump + bintrail baseline): %v", c.dt, err)
 		}
