@@ -226,6 +226,23 @@ func sqlTextCheck(narrowed views.Input, refs sqlsandbox.Refs) (string, []sqlText
 // qualify (sqlsandbox.DeclineSQL): one statement per view, which reads each
 // guarded column once and stops at the first such value. "" with no guard.
 func sqlTextDeclineSQL(guards []sqlTextGuard) string {
+	var b strings.Builder
+	for _, c := range sqlTextChecks(guards) {
+		b.WriteString(c.sql())
+	}
+	return b.String()
+}
+
+// sqlTextViewCheck is one statement of sqlTextDeclineSQL: the check of one
+// view, as sqlsandbox.DeclineSQL(cond, what).
+type sqlTextViewCheck struct {
+	view, cond, what string
+}
+
+func (c sqlTextViewCheck) sql() string { return sqlsandbox.DeclineSQL(c.cond, c.what) }
+
+// sqlTextChecks is sqlTextDeclineSQL's statements, in its order.
+func sqlTextChecks(guards []sqlTextGuard) []sqlTextViewCheck {
 	var order []string
 	byView := map[string][]sqlTextGuard{}
 	for _, g := range guards {
@@ -234,7 +251,7 @@ func sqlTextDeclineSQL(guards []sqlTextGuard) string {
 		}
 		byView[g.view] = append(byView[g.view], g)
 	}
-	var b strings.Builder
+	var out []sqlTextViewCheck
 	for _, view := range order {
 		var conds, cols, kinds []string
 		text, zero := false, false
@@ -257,7 +274,7 @@ func sqlTextDeclineSQL(guards []sqlTextGuard) string {
 		}
 		what := fmt.Sprintf("a value in %s (%s) that the copy compares another way than MySQL (%s)",
 			byView[view][0].label, strings.Join(cols, ", "), strings.Join(kinds, "; "))
-		b.WriteString(sqlsandbox.DeclineSQL("EXISTS (SELECT 1 FROM "+view+" WHERE "+strings.Join(conds, " OR ")+")", what))
+		out = append(out, sqlTextViewCheck{view: view, cond: "EXISTS (SELECT 1 FROM " + view + " WHERE " + strings.Join(conds, " OR ") + ")", what: what})
 	}
-	return b.String()
+	return out
 }

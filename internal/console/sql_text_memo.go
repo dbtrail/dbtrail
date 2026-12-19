@@ -1,0 +1,259 @@
+package console
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"hash"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
+	"github.com/dbtrail/dbtrail/internal/views"
+)
+
+// sqlTextMemo remembers what a routed statement's text checks (#2533) found,
+// so a statement over the same files does not read them again (#3643). A
+// check reads every value of a column through a view: 100 ms and more over a
+// table of millions of rows, on every routed statement, for an answer that
+// cannot change while the files under the view do not.
+//
+// What an answer depends on is its key (sqlTextPlanned.key): the views script
+// the check runs after, without its comment lines (the header says when it
+// was generated); the check itself (its view, columns and patterns); whether
+// the session reads under PostgreSQL's rules; and every file the checked view
+// reads (views.Input.StateFiles), each by its path and its identity on disk
+// (baseFileID: device, inode, size, time of last write). A refresh publishes
+// new files and a resolved pair can be written again under the same name;
+// either is a new key. A view that reads a file it does not name, or one that
+// is not local (S3, a following view, a chain read through a glob), is not
+// remembered: its check runs every time, as before.
+//
+// Fresh mode: a table's tail is one more file of its view, so a new tail is a
+// new key. The memo saves little there and never answers for rows that came
+// after it.
+//
+// Both answers are remembered: no value found (the check is left out of the
+// script) and a value found, which the copy then declines without reading
+// (sqlsandbox.DeclineSQL over a condition that holds, with the same text, so
+// the statement fails as it did). Any other end of the run (memory run out,
+// time, a file replaced while it was read) is not an answer and is not
+// remembered.
+//
+// Safe for concurrent use; mu guards entries and tick, and is never held
+// while a file is looked at or a statement runs. Two statements that miss at
+// once both read, and both store the same answer.
+type sqlTextMemo struct {
+	mu      sync.Mutex
+	entries map[string]sqlTextMemoEntry
+	tick    uint64
+	// scans counts the checks handed to a worker to read: what the memo
+	// saves, for a test to see.
+	scans atomic.Int64
+}
+
+// sqlTextMemoMax bounds the memo: a key is a table's files under one shape of
+// check, and a server with this many distinct ones in use at once reads some
+// of them again.
+const sqlTextMemoMax = 1024
+
+type sqlTextMemoEntry struct {
+	declined bool
+	used     uint64
+}
+
+// sqlTextPlanned is one check of a statement's script, as the memo planned it.
+type sqlTextPlanned struct {
+	check sqlTextViewCheck
+	// key is "" when the answer is not remembered.
+	key string
+	// files and ids are what key was made of: the view's files and their
+	// identities when the plan was made, compared again after the run.
+	files, ids []string
+	// forced: a remembered decline, raised without reading.
+	forced bool
+}
+
+// sqlTextPlan is the checks a statement's script holds, in its order.
+type sqlTextPlan struct {
+	checks []sqlTextPlanned
+}
+
+// plan writes the end of a views script that runs guards' checks, leaving out
+// each one remembered as finding nothing and raising, without a read, the first
+// one remembered as finding a value. in is the input script was generated
+// from. The plan goes back to record with the statement's error.
+//
+// The order is today's: the checks run one after another and the first value
+// found ends the statement with its check's text, so a check before a
+// remembered decline still runs, and nothing after it does.
+func (m *sqlTextMemo) plan(in views.Input, script string, guards []sqlTextGuard, postgresRules bool) (*sqlTextPlan, string) {
+	checks := sqlTextChecks(guards)
+	if len(checks) == 0 {
+		return nil, ""
+	}
+	tables := map[string]views.BaselineTable{}
+	for _, sv := range in.SelectedStateViews() {
+		tables[sv.Ref] = sv.Table
+	}
+	base := sqlTextScriptDigest(script, postgresRules)
+	p := &sqlTextPlan{}
+	var b strings.Builder
+	for _, c := range checks {
+		pc := sqlTextPlanned{check: c}
+		if t, ok := tables[c.view]; ok {
+			if files, ok := in.StateFiles(t); ok {
+				if ids := sqlTextFileIDs(files); ids != nil {
+					pc.key, pc.files, pc.ids = sqlTextKey(base, c, files, ids), files, ids
+				}
+			}
+		}
+		if pc.key != "" {
+			if declined, ok := m.lookup(pc.key); ok {
+				if !declined {
+					continue
+				}
+				pc.forced = true
+			}
+		}
+		p.checks = append(p.checks, pc)
+		if pc.forced {
+			b.WriteString(sqlsandbox.DeclineSQL("true", c.what))
+			break
+		}
+		m.scans.Add(1)
+		b.WriteString(c.sql())
+	}
+	return p, b.String()
+}
+
+// record remembers what the checks of p found, from err, the statement's end:
+// nil, every check found nothing; a decline one of them raised
+// (sqlsandbox.DeclinedBy), the ones before it found nothing and it found a
+// value. Anything else is not an answer. Only a check whose files are still
+// the ones it was planned over is remembered: a refresh between the plan and
+// the read would store the new files' answer under the old ones.
+func (m *sqlTextMemo) record(p *sqlTextPlan, err error) {
+	if p == nil || len(p.checks) == 0 {
+		return
+	}
+	declined := -1
+	if err != nil {
+		found := 0
+		for i, pc := range p.checks {
+			if sqlsandbox.DeclinedBy(err, pc.check.what) {
+				declined, found = i, found+1
+			}
+		}
+		if found != 1 {
+			return
+		}
+	} else if p.checks[len(p.checks)-1].forced {
+		// A decline raised without a read cannot end in no error: whatever
+		// ran, it was not these checks.
+		return
+	}
+	for i, pc := range p.checks {
+		if declined >= 0 && i > declined {
+			break
+		}
+		if pc.forced {
+			// Raised without a read: nothing new to remember.
+			continue
+		}
+		if pc.key == "" || !slices.Equal(sqlTextFileIDs(pc.files), pc.ids) {
+			continue
+		}
+		m.store(pc.key, i == declined)
+	}
+}
+
+func (m *sqlTextMemo) lookup(key string) (declined, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[key]
+	if ok {
+		m.tick++
+		e.used = m.tick
+		m.entries[key] = e
+	}
+	return e.declined, ok
+}
+
+func (m *sqlTextMemo) store(key string, declined bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.entries == nil {
+		m.entries = map[string]sqlTextMemoEntry{}
+	}
+	if _, ok := m.entries[key]; !ok && len(m.entries) >= sqlTextMemoMax {
+		// The least recently used goes: one pass over a bounded map, only
+		// when a new key arrives at a full memo.
+		oldest, at := "", uint64(0)
+		for k, e := range m.entries {
+			if oldest == "" || e.used < at {
+				oldest, at = k, e.used
+			}
+		}
+		delete(m.entries, oldest)
+	}
+	m.tick++
+	m.entries[key] = sqlTextMemoEntry{declined: declined, used: m.tick}
+}
+
+// sqlTextFileIDs is each file's identity on disk (baseFileID), nil when one
+// cannot be read: an answer over a file that cannot be told apart from its
+// next version is not remembered.
+func sqlTextFileIDs(files []string) []string {
+	ids := make([]string, len(files))
+	for i, f := range files {
+		if ids[i] = baseFileID(f); ids[i] == "" {
+			return nil
+		}
+	}
+	return ids
+}
+
+// sqlTextScriptDigest is the views script without its comment lines, with
+// the session's rules: what a check's answer depends on besides its own text
+// and its files. The comments say when and by which build the script was
+// generated, which changes nothing a view reads.
+func sqlTextScriptDigest(script string, postgresRules bool) string {
+	h := sha256.New()
+	for line := range strings.SplitSeq(script, "\n") {
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "--") {
+			continue
+		}
+		h.Write([]byte(line))
+		h.Write([]byte{'\n'})
+	}
+	if postgresRules {
+		h.Write([]byte("\x00postgres rules"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// sqlTextKey is one check's key: the script's digest, the check, and its
+// view's files. Each part is written with its length, so no two lists of
+// parts write the same bytes.
+func sqlTextKey(script string, c sqlTextViewCheck, files, ids []string) string {
+	h := sha256.New()
+	for _, s := range []string{script, c.view, c.cond, c.what} {
+		writeSQLTextKeyPart(h, s)
+	}
+	for i := range files {
+		writeSQLTextKeyPart(h, files[i])
+		writeSQLTextKeyPart(h, ids[i])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeSQLTextKeyPart(h hash.Hash, s string) {
+	var n [8]byte
+	for i, l := 0, uint64(len(s)); i < 8; i++ {
+		n[i] = byte(l >> (8 * i))
+	}
+	h.Write(n[:])
+	h.Write([]byte(s))
+}

@@ -792,6 +792,9 @@ type Server struct {
 	// sleeps is time the views_for and wall phases must see and view_build
 	// must not (#2504).
 	sqlViewsForHook func()
+	// sqlTextMemo remembers what a routed statement's text checks found
+	// over a set of files (#3643).
+	sqlTextMemo sqlTextMemo
 	// archiveFetcher reads one archive source for the browsing endpoints —
 	// parquetquery.Fetch in production, injectable so a test can pin the
 	// seam a mock DB cannot see: sqlmock never reports a SURPLUS query, so

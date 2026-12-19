@@ -87,3 +87,13 @@ const declineMarker = "\n-- copy checks (#2533)\n"
 func DeclineSQL(cond, what string) string {
 	return declineMarker + "SELECT CASE WHEN " + cond + " THEN error('" + strings.ReplaceAll(what+" "+valueDeclinedMark, "'", "''") + "') END;\n"
 }
+
+// DeclinedBy reports whether err is the decline of the check
+// DeclineSQL(cond, what) wrote, raised while the checks ran (QueryError.Check,
+// #3643): what the caller needs to remember which check declined. A statement
+// that raises the same text itself (error('...') is DuckDB SQL a client can
+// write) is not one.
+func DeclinedBy(err error, what string) bool {
+	var q *QueryError
+	return errors.As(err, &q) && q.Check && strings.Contains(q.Message, what+" "+valueDeclinedMark)
+}

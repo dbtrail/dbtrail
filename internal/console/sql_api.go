@@ -1385,6 +1385,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	// time on a copy of a hundred tables. CopyDirs stay the whole copy's: they
 	// bound what the worker may read, the script only what it defines.
 	var viewsSQL string
+	// textPlan is what the text checks at the end of the script were planned
+	// from (sqlTextMemo, #3643), nil when it holds none.
+	var textPlan *sqlTextPlan
 	// viewsRefusal is ViewsFor's own refusal (the session's time zone, or its
 	// StrictStar): its error reaches the runner as a worker failure, so the
 	// reason is kept here and returned instead.
@@ -1412,7 +1415,8 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			}
 			narrowed := in
 			narrowed.OnlyViews = sqlWantedViews(in, refs)
-			textDecline := ""
+			textPlan = nil
+			var textGuards []sqlTextGuard
 			waived = ""
 			// relaxed says whether a refusal over how the copy computes or
 			// prints a value is let past (sqlsandbox.Session.HeavyOnCopy),
@@ -1660,8 +1664,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				}
 				// The guards run for an expensive statement too: they cost a
 				// scan, and an answer they let through is MySQL's, which
-				// heavy_on_copy must not count as one that may differ.
-				textDecline = sqlTextDeclineSQL(guards)
+				// heavy_on_copy must not count as one that may differ. Written
+				// at the end of the script, over the views as generated.
+				textGuards = guards
 			}
 			// What the MySQL port sends is read as MySQL's text (#2829).
 			// Under routing a statement the copy cannot print as MySQL is
@@ -1707,7 +1712,12 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			if sess.TrimPadded {
 				narrowed.Baselines = views.WithPaddingTrimmed(narrowed.Baselines)
 			}
-			viewsSQL = views.Generate(narrowed) + sqlUsedSchema(in, narrowed.OnlyViews, schema) + textDecline
+			script := views.Generate(narrowed) + sqlUsedSchema(in, narrowed.OnlyViews, schema)
+			// The text checks, but for what the memo already knows of
+			// these files (#3643).
+			var textDecline string
+			textPlan, textDecline = s.sqlTextMemo.plan(narrowed, script, textGuards, sess.PostgresRules)
+			viewsSQL = script + textDecline
 			return viewsSQL, nil
 		},
 		SQL:     statement,
@@ -1727,6 +1737,11 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	}
 	ran = true
 	res, err := slot.Run(ctx, job)
+	if viewsRefusal == nil {
+		// What the text checks found, for the next statement over the
+		// same files (#3643).
+		s.sqlTextMemo.record(textPlan, err)
+	}
 	if err != nil {
 		if viewsRefusal != nil {
 			if *heavy != nil {

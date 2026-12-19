@@ -760,6 +760,10 @@ type QueryError struct {
 	// (#3514). MySQL answers that with "No database selected" (1046); the
 	// MySQL port does too. Message is still the copy's own text.
 	NoDatabase bool
+	// Check: the error is from the checks that end the views script
+	// (DeclineSQL), which ran before the statement (#3643). Message is
+	// DuckDB's text as for any other error.
+	Check bool
 }
 
 func (e *QueryError) Error() string { return e.Message }
@@ -789,7 +793,7 @@ func ranWrittenOrder(joinOrder string) bool {
 // engine's (errQuery): its text, and the join order it ran in, which the
 // retry in the order written reads (oomretry.go).
 func engineError(out wireResult, spill spillSpec, noSpill error) *QueryError {
-	return &QueryError{Message: spillCapMessage(out.Error.Message, spill, noSpill), ranWrittenOrder: ranWrittenOrder(out.JoinOrder), NoDatabase: out.NoDatabase}
+	return &QueryError{Message: spillCapMessage(out.Error.Message, spill, noSpill), ranWrittenOrder: ranWrittenOrder(out.JoinOrder), NoDatabase: out.NoDatabase, Check: out.CheckFailed}
 }
 
 // TimeoutError: the worker ran past Limits.Timeout and was killed.
