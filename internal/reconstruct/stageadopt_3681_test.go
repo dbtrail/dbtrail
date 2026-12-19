@@ -48,6 +48,8 @@ type adoptRig struct {
 	allowGaps      bool
 	floor          time.Time
 	beforePublish  func(snapDir string)
+	// config changes each refresh's FullTableConfig before it runs.
+	config         func(*FullTableConfig)
 	lastResume     tableResume
 	lastSnapDir    string
 	lastPublishErr error
@@ -121,6 +123,9 @@ func (r *adoptRig) refresh(at time.Time, cut uint64, staged bool) (string, *Tabl
 	}
 	if staged {
 		cfg.StagedRoot = r.stages
+	}
+	if r.config != nil {
+		r.config(&cfg)
 	}
 	res, err := resumeTable(ctx, cfg, "mydb", "orders", r.overridden, path, snapTime, bmeta)
 	if err != nil {
