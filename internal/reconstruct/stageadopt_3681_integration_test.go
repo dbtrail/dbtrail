@@ -495,3 +495,30 @@ func TestReconstructParquet_adoptionWidensTheSourceCheck_3681(t *testing.T) {
 		})
 	}
 }
+
+// A panic in a table's run after it took its base from a stage, through the
+// real fold: the table fails with the StagedAdoptionError (naming the panic)
+// and the stage is gone, so the next refresh runs as it would without it
+// instead of taking the same stage again.
+func TestReconstructParquet_aPanicAfterTheAdoptionRemovesTheStage_3681(t *testing.T) {
+	r, T, stages, stage := adoptByIDRig(t, true)
+	restore := reconstruct.SetAfterAdoptionHookForTest(func(string, string) { panic("boom after the adoption") })
+	defer restore()
+	insertEventAt(t, r.db, r.schema, "orders", "binlog.000009", 30, 6000, T.Add(62*time.Minute), "3", `{"id":3,"status":"late"}`)
+	cfg := reconstruct.FullTableConfig{
+		IndexDSN: r.dsn, BaselineSrc: r.root, Tables: []string{r.schema + ".orders"},
+		At: T.Add(65 * time.Minute), OutputDir: r.root, OutputFormat: reconstruct.OutputFormatParquet,
+		TableDeltas: true, StagedRoot: stages,
+	}
+	_, failures, _ := reconstruct.ReconstructTablesDetailed(r.ctx, cfg)
+	if len(failures) != 1 {
+		t.Fatalf("failures = %+v, want the table failed", failures)
+	}
+	var ae *reconstruct.StagedAdoptionError
+	if !errors.As(failures[0].Err, &ae) || ae.Table != "orders" || !strings.Contains(failures[0].Err.Error(), "boom after the adoption") {
+		t.Fatalf("the table's failure is %v, want a StagedAdoptionError naming the panic", failures[0].Err)
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("the stage %s is still there (err %v)", stage, err)
+	}
+}

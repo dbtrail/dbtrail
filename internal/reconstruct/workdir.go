@@ -1,6 +1,7 @@
 package reconstruct
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"os"
@@ -247,16 +248,24 @@ func ResetWorkDirSweepForTest() { workDirSweep = sync.Once{} }
 // when a removal fails; it says in one line how many directories it left for
 // being another host's or another user's.
 func sweepWorkDirs(parent, host string, legacyCutoff time.Time) {
+	sweepWorkDirsIn(parent, "the temporary directory", slog.LevelInfo, host, legacyCutoff)
+}
+
+// sweepWorkDirsIn is sweepWorkDirs over parent, named place in what it logs,
+// with the line about directories left to another host or user at
+// othersLevel: a sweep that runs every cycle over the same place says it at
+// Debug, so the same finding is not an Info line every few minutes.
+func sweepWorkDirsIn(parent, place string, othersLevel slog.Level, host string, legacyCutoff time.Time) {
 	entries, err := os.ReadDir(parent)
 	if err != nil {
-		slog.Warn("reconstruct: could not list the temporary directory, so working directories a stopped process left there were not looked for",
+		slog.Warn("reconstruct: could not list "+place+", so working directories a stopped process left there were not looked for",
 			"dir", parent, "error", err)
 		return
 	}
 	otherHost, otherUser := 0, 0
 	defer func() {
 		if otherHost+otherUser > 0 {
-			slog.Info("reconstruct: working directories in the temporary directory were left alone: they are another host's or another user's to remove",
+			slog.Log(context.Background(), othersLevel, "reconstruct: working directories in "+place+" were left alone: they are another host's or another user's to remove",
 				"dir", parent, "another_host", otherHost, "another_user", otherUser)
 		}
 	}()
@@ -288,7 +297,7 @@ func sweepWorkDirs(parent, host string, legacyCutoff time.Time) {
 			// Held: a live process uses it. Gone: nothing to do. Any other
 			// failure cannot tell it is unused, so it stays too.
 			if !errors.Is(lockErr, errWorkDirHeld) && !errors.Is(lockErr, errWorkDirGone) {
-				slog.Warn("reconstruct: a working directory in the temporary directory was kept, because its lock could not be asked for: "+
+				slog.Warn("reconstruct: a working directory in "+place+" was kept, because its lock could not be asked for: "+
 					"whether a process still uses it is not known; if none does, it can be removed by hand",
 					"dir", dir, "error", lockErr)
 			}

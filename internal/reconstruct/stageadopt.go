@@ -209,10 +209,42 @@ func failedAdoption(ctx context.Context, err error, res tableResume, schema, tab
 	removeStage(res.staged, schema, table, slog.LevelWarn,
 		"staged rewrite removed: the refresh that adopted it failed, and the next refresh folds the table as it would without it",
 		err.Error())
-	return fmt.Errorf("%w (this refresh took the table's base from the staged rewrite %s and read the changes from %s, "+
-		"where the refresh without it reads them from %s; the stage is removed, so the next refresh runs without it)",
-		err, res.staged, res.fetchSince.UTC().Format(time.RFC3339), res.unstagedSince.UTC().Format(time.RFC3339))
+	chainStart, seq, _ := parseStageDirName(filepath.Base(res.staged))
+	return &StagedAdoptionError{
+		Schema: schema, Table: table, ChainStart: chainStart, Seq: seq,
+		Err: fmt.Errorf("%w (this refresh took the table's base from the staged rewrite %s and read the changes from %s, "+
+			"where the refresh without it reads them from %s; the stage is removed, so the next refresh runs without it)",
+			err, res.staged, res.fetchSince.UTC().Format(time.RFC3339), res.unstagedSince.UTC().Format(time.RFC3339)),
+	}
 }
+
+// guardAdoption is deferred by a table's run once it took its base from a
+// stage: it turns the run's error into failedAdoption's, and a panic as well,
+// which would otherwise leave the stage in place for the next refresh to take
+// and fail on the same way. The panic goes on (recoverTableFold logs its
+// stack and fails the table), carrying the StagedAdoptionError.
+func guardAdoption(ctx context.Context, retErr *error, res tableResume, schema, table string) {
+	if r := recover(); r != nil {
+		panic(failedAdoption(ctx, fmt.Errorf("internal error: %v", r), res, schema, table))
+	}
+	*retErr = failedAdoption(ctx, *retErr, res, schema, table)
+}
+
+// StagedAdoptionError is a table's failure in a refresh that took its base
+// from a staged rewrite, which failedAdoption removed: the stage of chain
+// ChainStart at pair Seq. A job that stages rewrites reads it (errors.As) so
+// it does not stage the same chain at the same pair again, which the next
+// refresh would take and fail on the same way. Err is the failure, with the
+// stage and the two read windows named.
+type StagedAdoptionError struct {
+	Schema, Table string
+	ChainStart    time.Time
+	Seq           int
+	Err           error
+}
+
+func (e *StagedAdoptionError) Error() string { return e.Err.Error() }
+func (e *StagedAdoptionError) Unwrap() error { return e.Err }
 
 // stagedBase is a stage that passed every check: its directory, B' and the footer
 // of B'.

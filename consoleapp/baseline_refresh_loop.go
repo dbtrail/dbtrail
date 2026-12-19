@@ -95,6 +95,14 @@ type refreshRequest struct {
 	// ChainResolved is FullTableConfig.ChainResolved for this cycle
 	// (baselineSupervisor.chainResolved).
 	ChainResolved func(string, *baseline.TableDeltaChain) bool
+	// StagedRoot and RewriteMaxLag are FullTableConfig's for this cycle
+	// (#3681): where a table rewritten outside the refresh waits to be taken,
+	// and how old its pair may be. Set by runRefresh only, with table deltas
+	// and --baseline-rewrite-job on (rewriteStaging): a restore and an SQL
+	// export build no such request, and rewriteStaging sets none for a read
+	// of some tables again (Reread).
+	StagedRoot    string
+	RewriteMaxLag time.Duration
 	// SourceDSN, Schemas and SourcePostgres are the server's source and its
 	// snapshot scope, which the update asks for the tables created after
 	// the snapshot it starts from (#1993, checkNewTables). Empty SourceDSN:
@@ -115,6 +123,9 @@ type refreshRequest struct {
 	// behind another server is not what an update costs, and UpdateSeconds
 	// feeds the #1721 model that picks between an update and a full read.
 	laneWait *time.Duration
+	// rewriteOut, when set, receives what runRefresh decided for the
+	// rewrite job that runs after it (rewriteCycle); TriggerRefresh sets it.
+	rewriteOut *rewriteCycle
 	// PlanNewTables, set by the backup schedule, decides what happens to the
 	// tables a published update left out (#1993): it is handed every one of
 	// them and returns a console.NewTablesAction* value and, for a refusal,
@@ -208,6 +219,8 @@ func (s *baselineSupervisor) TriggerRefresh(req refreshRequest, interval time.Du
 		if first {
 			s.maybeResolve(req)
 		}
+		// What the cycle decides for the rewrite job that runs after it.
+		req.rewriteOut = &rewriteCycle{}
 		// The zero instant: the cycle stamps its own, after the mark read.
 		s.runRefresh(req, time.Time{}, interval)
 		// After the refresh has released its slot: a chain that grew long
@@ -217,6 +230,10 @@ func (s *baselineSupervisor) TriggerRefresh(req refreshRequest, interval time.Du
 		// And the chains of the snapshot just published are merged into the
 		// pairs the console's statements read (#2231), in no slot at all.
 		s.maybeResolve(req)
+		// And a table whose chain grew near the line where the next refresh
+		// would write it in full is written outside the refresh (#3681), in
+		// no slot either; the refresh after takes it.
+		s.maybeRewrite(req)
 	}()
 	return since, nil
 }
@@ -278,6 +295,7 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 	// would keep it forever. Moved above the gate for exactly that reason.
 	sweepDiscardedSnapshots(req)
 	sweepCompactStaging(req)
+	s.sweepRewriteStaging(req, interval)
 
 	// A read of some tables (#2640) comes before the mark and the instant
 	// below, so the fold's target is after the read. It is journaled by this
@@ -360,13 +378,14 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 		req.ChainStartFloor = s.chainStartFloor(req, at, interval)
 	}
 	if s.tableDeltas {
-		if line := s.sqlChainLine.Load(); line != nil {
-			req.MaxChainUpserts = (*line)() / 2
-		}
-		if limit := s.sqlChainLimit.Load(); limit != nil {
-			req.MaxResolvedChainUpserts = (*limit)() / 2
-			req.ChainResolved = s.chainResolved(req)
-		}
+		req.MaxChainUpserts, req.MaxResolvedChainUpserts, req.ChainResolved = s.chainLines(req)
+		req.StagedRoot, req.RewriteMaxLag = s.rewriteStaging(req, interval)
+	}
+	if req.rewriteOut != nil {
+		// For the rewrite job that runs right after this cycle (#3681): the
+		// same chain start line, so it does not stage a chain this rule
+		// ends, and the same lag bound the fold adopts by.
+		*req.rewriteOut = rewriteCycle{lag: req.RewriteMaxLag, floor: req.ChainStartFloor}
 	}
 
 	// Read and REMOVED in one step, before anything below can fail. Every exit
@@ -620,6 +639,11 @@ func (s *baselineSupervisor) runRefresh(req refreshRequest, at time.Time, interv
 	switch {
 	case req.CarryForwardUnchanged && strings.HasPrefix(baselineFoldSource(req), "s3://"):
 		pub = append(pub, "reuse_unchanged", "not applicable: the previous snapshot is read from S3, and reusing a file means linking it on disk")
+	}
+	if reuse.stagedAdopted > 0 {
+		// Tables written from a rewrite the job staged outside the refresh
+		// (#3681), in place of a rewrite inside it.
+		pub = append(pub, "staged_rewrites_taken", reuse.stagedAdopted)
 	}
 	pub = append(pub, refreshStallArgs(took, *req.laneWait, stallBefore, stallAfter)...)
 	slog.Info("baseline refresh: published", pub...)
@@ -2082,6 +2106,8 @@ func refreshFoldConfig(req refreshRequest, at time.Time, tableList []string) rec
 		MaxChainUpserts:         req.MaxChainUpserts,
 		MaxResolvedChainUpserts: req.MaxResolvedChainUpserts,
 		ChainResolved:           req.ChainResolved,
+		StagedRoot:              stagedRootFor(req),
+		RewriteMaxLag:           req.RewriteMaxLag,
 		CompactDir:              compactDirFor(req.BaselineDir),
 		Parallelism:             daemonFoldParallelism,
 		WarnEventThreshold:      daemonFoldWarnEventThreshold,
@@ -2130,6 +2156,9 @@ type reuseTally struct {
 	slowestCarried bool
 	// pg: a table of a PostgreSQL source was published (TableReport.PG).
 	pg bool
+	// stagedAdopted counts the tables whose base was a rewrite staged outside
+	// the refresh (#3681, TableReport.DeltaStagedAdopted).
+	stagedAdopted int
 }
 
 // countReuse tallies the tables a fold published by reusing the previous
@@ -2152,6 +2181,9 @@ func countReuse(reports []*reconstruct.TableReport) (tally reuseTally) {
 		tally.pg = tally.pg || rep.PG
 		if rep.PGChainFault != "" {
 			tally.chainFaults++
+		}
+		if rep.DeltaStagedAdopted != "" {
+			tally.stagedAdopted++
 		}
 		if rep.CarriedForward {
 			tally.reused++
@@ -2193,6 +2225,9 @@ func (s *baselineSupervisor) foldSnapshot(req refreshRequest, at time.Time, tabl
 		return foldTables(reconstruct.WithPGSourceShapes(laneCtx(s.ctx, laneSnapshot), req.pgSourceShapes), refreshFoldConfig(req, at, tableList))
 	}()
 	tables, refused, reuse, err = foldOutcome(tableList, reports, failures, runErr)
+	// A stage this fold took and failed on is not staged again (#3681).
+	s.noteFailedAdoptions(req, failures)
+	s.noteAdoptions(req, reports, err == nil)
 	// Which tables refused, and why, from the rule the command line prints
 	// (#1653). Attached to the error, which is what reaches the status and
 	// the run history.
@@ -2337,7 +2372,7 @@ func startBaselineRefreshLoop(ctx context.Context, reg *console.Registry, sup *b
 		// Unreachable from watch.go, which builds the supervisor whenever this
 		// interval is set. Kept so a future caller that forgets fails loudly
 		// instead of running a console with a flag that is silently inert.
-		return fmt.Errorf("internal: --baseline-refresh-interval was set without a baseline supervisor")
+		return fmt.Errorf("internal: --baseline-refresh-interval was set without a snapshot supervisor")
 	}
 	targets, skipped, shared := baselineRefreshTargets(registryEntries(reg), globalDSN, globalBaselineDir)
 	logSkippedRefreshTargets(skipped, shared)

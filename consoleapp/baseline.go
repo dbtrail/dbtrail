@@ -180,6 +180,36 @@ type baselineSupervisor struct {
 	// has looked at the resolved pairs before folding (TriggerRefresh).
 	// Guarded by mu.
 	resolvedSinceStart map[string]bool
+	// rewriteJob is --baseline-rewrite-job (#3681): a table whose chain
+	// passed RewriteTriggerFraction of the refresh's size lines is folded
+	// outside the refresh (maybeRewrite), and the refresh takes the result.
+	// Off by default.
+	rewriteJob bool
+	// rewriteRuns is the snapshot folders a rewrite run is working in, by
+	// absolute path: one run per folder, which rewrites one table at a time.
+	// rewriteLive is the table staging directories (<root>/<schema>/<table>)
+	// that run is staging into right now, which the sweep leaves alone.
+	// These and the rewrite maps below are guarded by mu; nil until first
+	// used.
+	rewriteRuns map[string]bool
+	rewriteLive map[string]bool
+	// rewriteHolds keeps the job off a table (folder+schema+table key) or a
+	// whole folder (folder key) for a while after failures (rewriteHold).
+	rewriteHolds map[string]rewriteHold
+	// rewriteLagSeen is, per server id, the largest lag bound any of its
+	// refresh cadences handed its fold: the sweep keeps stages by it.
+	rewriteLagSeen map[string]time.Duration
+	// rewriteNoBound names the server+interval pairs already told the
+	// interval leaves no bound; rewriteNoFolder the servers told their
+	// snapshots are not in a local folder.
+	rewriteNoBound  map[string]bool
+	rewriteNoFolder map[string]bool
+	// rewriteBlocked counts, per server id, the cycles in a row its job could
+	// not run (noteRewriteBlocked).
+	rewriteBlocked map[string]int
+	// rewriteWarned names the folder+cause pairs already warned about in a
+	// row (warnRewriteOnce).
+	rewriteWarned map[string]bool
 	// postRefresh counts the goroutines that run what follows a refresh
 	// (the compaction's scan, the resolved pairs), which outlive the
 	// refresh's own status: a test waits on it before it restores a seam

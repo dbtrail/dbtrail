@@ -144,6 +144,8 @@ func TestUpload_leavesTheDaemonsWorkDirectoriesOut(t *testing.T) {
 		filepath.Join(root, ResolvedDirName, "2026-10-04T12-00-03Z", "shop", "orders.000000-000001.upserts"),
 		filepath.Join(root, ResolvedDirName, "2026-10-04T12-00-03Z", "shop", ".work-1", "orders.000000-000001.upserts.tmp"),
 		filepath.Join(root, CompactDirName, "shop", "orders", "2026-10-04T00-00-00Z", "orders.000000-000014.upserts"),
+		filepath.Join(root, RewriteDirName, "shop", "orders", "20261004T000000Z-000014", "shop", "orders.parquet"),
+		filepath.Join(root, RewriteDirName, "shop", "orders", "20261004T000000Z-000014", SuccessMarker),
 		filepath.Join(snap, "shop", CompactDirName, "kept.parquet"),
 	} {
 		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
@@ -160,7 +162,8 @@ func TestUpload_leavesTheDaemonsWorkDirectoriesOut(t *testing.T) {
 	sent := map[string]bool{}
 	for key := range b.objects {
 		sent[key] = true
-		if strings.HasPrefix(key, "p/"+ResolvedDirName+"/") || strings.HasPrefix(key, "p/"+CompactDirName+"/") {
+		if strings.HasPrefix(key, "p/"+ResolvedDirName+"/") || strings.HasPrefix(key, "p/"+CompactDirName+"/") ||
+			strings.HasPrefix(key, "p/"+RewriteDirName+"/") {
 			t.Errorf("uploaded the daemon's own work: %s", key)
 		}
 	}
@@ -178,7 +181,7 @@ func TestUpload_leavesTheDaemonsWorkDirectoriesOut(t *testing.T) {
 func TestUpload_aSchemaNamedLikeAWorkDirectoryIsUploaded(t *testing.T) {
 	root := t.TempDir()
 	snap := mkUploadSnapshot(t, root, "2026-10-04T12-00-03Z")
-	for _, schema := range []string{ResolvedDirName, CompactDirName} {
+	for _, schema := range []string{ResolvedDirName, CompactDirName, RewriteDirName} {
 		f := filepath.Join(snap, schema, "orders.parquet")
 		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
 			t.Fatal(err)
@@ -191,7 +194,7 @@ func TestUpload_aSchemaNamedLikeAWorkDirectoryIsUploaded(t *testing.T) {
 	if _, err := uploadWithOps(context.Background(), snap, "p/2026-10-04T12-00-03Z", false, lockedOps(b.ops())); err != nil {
 		t.Fatal(err)
 	}
-	for _, schema := range []string{"shop", ResolvedDirName, CompactDirName} {
+	for _, schema := range []string{"shop", ResolvedDirName, CompactDirName, RewriteDirName} {
 		if key := "p/2026-10-04T12-00-03Z/" + schema + "/orders.parquet"; b.objects[key] == nil {
 			t.Errorf("%s was not uploaded", key)
 		}

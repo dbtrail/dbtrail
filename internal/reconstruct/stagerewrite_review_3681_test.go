@@ -336,7 +336,7 @@ func TestStageRewrite_writerRowCountIsChecked_3681(t *testing.T) {
 	t.Cleanup(func() { stageAfterWrite = prev })
 	stageAfterWrite = func(_ string, rep *TableReport) error { rep.RowsWritten++; return nil }
 	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), stages)
-	if err == nil || !strings.Contains(err.Error(), "the writer reports 5 rows and the rewritten file holds 4") {
+	if err == nil || !strings.Contains(err.Error(), "the writer reports 5 rows and the rewritten file holds 4") || !errors.Is(err, ErrRewriteMismatch) {
 		t.Fatalf("err = %v", err)
 	}
 	if got := dirEntries(t, filepath.Join(stages, "mydb", "orders")); len(got) != 0 {

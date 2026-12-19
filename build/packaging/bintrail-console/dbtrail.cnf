@@ -303,6 +303,15 @@
 # Read by: watch.
 #baseline-table-deltas = false
 
+# With table deltas on, a table whose changes grew close to the point where a
+# refresh writes it again in full is written again in the background, between
+# refreshes, and the next refresh takes that file as the table's base instead
+# of rewriting the table itself. Off until it is measured; it does nothing
+# with table deltas off.
+# Default: off.
+# Read by: watch.
+#baseline-rewrite-job = true
+
 # When watch refreshes a snapshot and a table had no changes, the new snapshot
 # reuses the previous file (a hard link where possible) instead of writing it
 # again. Disk usage figures then count shared space. Set false to stop this;

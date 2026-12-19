@@ -272,6 +272,13 @@ var docs = map[string]Doc{
 		Example: "false",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_BASELINE_REWRITE_JOB": {
+		Group:   "archives",
+		Text:    "With table deltas on, a table whose changes grew close to the point where a refresh writes it again in full is written again in the background, between refreshes, and the next refresh takes that file as the table's base instead of rewriting the table itself. Off until it is measured; it does nothing with table deltas off.",
+		Default: "off",
+		Example: "true",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_BASELINE_CARRY_FORWARD_UNCHANGED": {
 		Group:   "archives",
 		Text:    "When watch refreshes a snapshot and a table had no changes, the new snapshot reuses the previous file (a hard link where possible) instead of writing it again. Disk usage figures then count shared space. Set false to stop this; to rewrite every table, BINTRAIL_BASELINE_TABLE_DELTAS must be off too.",
