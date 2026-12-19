@@ -268,6 +268,9 @@ func TestServerSpatial_aFreshInstallPutsItWhereDoctorLooks(t *testing.T) {
 			if strings.Contains(r.out, "!  ") {
 				t.Errorf("a clean install printed a warning:\n%s", r.out)
 			}
+			if strings.Contains(r.out, "not downloaded again") {
+				t.Errorf("handled the one DuckDB both programs link twice:\n%s", r.out)
+			}
 			if l := leftovers(t, r.root); len(l) > 0 {
 				t.Errorf("left behind: %v", l)
 			}
