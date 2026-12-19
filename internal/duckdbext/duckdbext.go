@@ -15,6 +15,13 @@
 // the same <base> as extension_directory, so a session that sets
 // extension_directory to BaseDir() looks in exactly the folder Dir() reports.
 //
+// Between the override and the home folder comes SystemDir, on Linux, when
+// that folder exists: install-server.sh puts the extension there, root's and
+// readable by every account, so the services (user bintrail), root and a
+// terminal user all find the same file with nothing to configure. It is
+// looked at on every call, never cached, so a process started before the
+// installer made it finds it without a restart.
+//
 // A SQL worker (internal/sqlsandbox) runs with a scrubbed environment that
 // keeps HOME but drops DirEnv, so whatever loads an extension there must
 // resolve the folder in the parent process and hand it over in the worker's
@@ -27,6 +34,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,6 +48,61 @@ const DirEnv = "BINTRAIL_DUCKDB_EXTENSION_DIR"
 
 // FromHome is Result.From when the base folder is $HOME/.duckdb/extensions.
 const FromHome = "HOME"
+
+// SystemDir is the shared folder install-server.sh fills with DuckDB's
+// spatial extension, in DuckDB's layout, for every DuckDB version a DBTrail
+// program on the machine links.
+const SystemDir = "/var/lib/dbtrail-duckdb"
+
+// FromSystem starts Result.From when the base folder is the shared one; the
+// folder follows it ("the shared folder /var/lib/dbtrail-duckdb").
+const FromSystem = "the shared folder"
+
+// systemDir is the shared folder this process looks for: SystemDir on Linux,
+// none elsewhere, or what SetSystemDir set.
+var systemDir = struct {
+	sync.Mutex
+	dir string
+}{dir: defaultSystemDir()}
+
+func defaultSystemDir() string {
+	if runtime.GOOS == "linux" {
+		return SystemDir
+	}
+	return ""
+}
+
+// SetSystemDir makes BaseDir look for the shared folder at dir instead of
+// SystemDir ("" for none) and returns what it looked at before. It is for
+// tests, in this package and others, that must not depend on whether the
+// machine running them has a /var/lib/dbtrail-duckdb.
+func SetSystemDir(dir string) (previous string) {
+	systemDir.Lock()
+	defer systemDir.Unlock()
+	previous, systemDir.dir = systemDir.dir, dir
+	return previous
+}
+
+// sharedDir is the shared folder and true when BaseDir uses it: it is a
+// folder, or it is there and this user may not look at it (the probe then
+// says so, naming the folder that keeps it out). Anything else in its place,
+// or nothing, and the home folder is used.
+func sharedDir() (string, bool) {
+	systemDir.Lock()
+	dir := systemDir.dir
+	systemDir.Unlock()
+	if dir == "" {
+		return "", false
+	}
+	fi, err := os.Stat(dir)
+	switch {
+	case err == nil:
+		return dir, fi.IsDir()
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return "", false
+	}
+	return dir, true
+}
 
 // envOrigin is what a value of DirEnv is said to come from when the caller
 // does not know more (Options.DirOrigin).
@@ -129,8 +192,10 @@ func movedHome(home string) (string, bool) {
 const setHint = "set " + DirEnv + " (duckdb-extension-dir in dbtrail.cnf) to an absolute folder"
 
 // BaseDir is the folder DuckDB's extension_directory would name: DirEnv when
-// it is set, else $HOME/.duckdb/extensions. from is Result.From: dirOrigin
-// for DirEnv (empty: "the environment variable ..."), FromHome otherwise.
+// it is set, else the shared folder (SystemDir) when it exists, else
+// $HOME/.duckdb/extensions. from is Result.From: dirOrigin for DirEnv (empty:
+// "the environment variable ..."), FromSystem and the folder for the shared
+// one, FromHome otherwise.
 // An empty DirEnv counts as unset, as every variable here does (compose
 // passes ${NAME:-}), unless dirOrigin names where it came from: a caller
 // names an origin for an empty value only when something wrote it on
@@ -148,6 +213,9 @@ func BaseDir(dirOrigin string) (dir, from string, err error) {
 	if raw, ok := os.LookupEnv(DirEnv); ok && (raw != "" || named) {
 		d, err := cleanOverride(raw, dirOrigin)
 		return d, dirOrigin, err
+	}
+	if d, ok := sharedDir(); ok {
+		return d, FromSystem + " " + d, nil
 	}
 	home := os.Getenv("HOME")
 	if strings.TrimSpace(home) == "" {
@@ -398,6 +466,9 @@ func missingReason(path string, l location) string {
 			return "it is a link that could not be read (" + cause(err) + ")"
 		}
 		return "it is a link to " + target + ", which does not exist"
+	}
+	if strings.HasPrefix(l.from, FromSystem+" ") {
+		return "DBTrail's installer adds it to this folder, for the DuckDB version of each DBTrail program on the machine; run it again to add it"
 	}
 	if l.from != FromHome {
 		if li, err := os.Lstat(l.base); err == nil && li.Mode()&os.ModeSymlink != 0 {

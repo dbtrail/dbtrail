@@ -27,6 +27,11 @@
 #                    (user:password@tcp(host:3306)/bintrail_index). The history
 #                    store is then not set up. INDEX_DSN takes the DSN itself,
 #                    but on the command line ps and sudo's log show it.
+#   DBTRAIL_SKIP_SPATIAL  1: do not download DuckDB's spatial extension.
+#   DBTRAIL_SPATIAL_FILE  a copy of that extension already on this machine,
+#                    for one without internet: the .gz from DuckDB's address
+#                    (the warning names it) or the file it unpacks to. It is
+#                    checked against the same SHA-256 as a download.
 #   DBTRAIL_ROOT     for tests only: a folder that stands in for /.
 #
 # Supported here: Ubuntu 22.04 and 24.04, Debian 12, Amazon Linux 2023, and
@@ -61,6 +66,18 @@ MYD_SHA_bookworm_amd64=9120840af0fe40172fb10ea5edbed4a303f54194049c880744f92eb55
 MYD_SHA_bookworm_arm64=c0839b1cfbc543c0851e82978abba57dcd2c2ce83aa2dc6a792b2fd0f13e3532
 MYD_SHA_el9_amd64=94f1bb8ed69a8aef16d59476600401dfe8b8a272b31ca733e714768dc25eb77b
 MYD_SHA_el9_arm64=5defd3dd37f13c9e9e05538b20247cfdfa0f47fae9b52dcd0de08084790b44e6
+# DuckDB's spatial extension, for MySQL and MariaDB servers (#3683), is
+# downloaded at install time from DuckDB's own extension repository, for the
+# DuckDB version each installed DBTrail program links. One line per DuckDB
+# version and platform: the SHA-256 of the unpacked file, the one that stays
+# on disk (a re-run compares it, and it does not change if the same build is
+# compressed again). test/installer checks that go.mod's DuckDB has its two
+# lines and, with the network tag, that each line matches DuckDB's file.
+# Measured on the official files of 2026-09-27 (linux_amd64 81 MB unpacked,
+# linux_arm64 73 MB).
+SPATIAL_URL=https://extensions.duckdb.org
+SPATIAL_SHA_v1_5_6_linux_amd64=bcaa2dd6b967b20985bf34aef3f9f1c04621d81546580cf6ee897c388bdd67c0
+SPATIAL_SHA_v1_5_6_linux_arm64=96b8d4b5d735e9ebe91da7badee4328dfbd07068ce4885d1d9b6de8c22370b14
 
 RELEASE_API="https://api.github.com/repos/dbtrail/dbtrail/releases/latest"
 RELEASES="https://github.com/dbtrail/dbtrail/releases/download"
@@ -84,6 +101,14 @@ DROPIN=$R/etc/systemd/system/bintrail-console.service.d/history-store.conf
 # The Go memory limit of each service, a drop-in of its own (go_memory).
 GOMEM_CONF=go-memory.conf
 LOG=$R/var/log/dbtrail-install.log
+# The folder DBTrail's programs look in for DuckDB extensions when it exists
+# (internal/duckdbext.SystemDir), in DuckDB's layout:
+# <version>/<platform>/spatial.duckdb_extension. This installer owns all of
+# it: root's, folders 0755, files 0644.
+SPATIAL_DIR=/var/lib/dbtrail-duckdb
+# The programs whose DuckDB the extension must fit, where the packages put
+# them (build/.goreleaser.yaml; test/installer holds the two together).
+SPATIAL_PROGS="/usr/bin/bintrail-console /usr/bin/bintrail"
 
 # ── words ───────────────────────────────────────────────────────────────
 FOR="${DBTRAIL_FOR:-mysql}"
@@ -400,6 +425,18 @@ main() {
     Run this installer without INDEX_DSN, or see: $DOCS"
     fi
   fi
+  if [ "$FOR" = postgres ] && { [ -n "${DBTRAIL_SPATIAL_FILE:-}" ] || [ -n "${DBTRAIL_SKIP_SPATIAL:-}" ]; }; then
+    note "DBTRAIL_SPATIAL_FILE and DBTRAIL_SKIP_SPATIAL are ignored: this installation does not add DuckDB's spatial extension"
+  fi
+  if [ "$FOR" = mysql ]; then
+    case "${DBTRAIL_SKIP_SPATIAL:-}" in
+      ''|0|1) ;;
+      *) die "DBTRAIL_SKIP_SPATIAL is \"$DBTRAIL_SKIP_SPATIAL\"; it takes 1 (do not download DuckDB's spatial extension) or 0. Nothing was installed." ;;
+    esac
+    if [ "${DBTRAIL_SKIP_SPATIAL:-}" = 1 ] && [ -n "${DBTRAIL_SPATIAL_FILE:-}" ]; then
+      die "DBTRAIL_SKIP_SPATIAL=1 and DBTRAIL_SPATIAL_FILE are both set; give one. Nothing was installed."
+    fi
+  fi
   existing=$(env_dsn)
 
   # ── 2. which version ──────────────────────────────────────────────────
@@ -495,6 +532,8 @@ main() {
   # ── 6. mydumper, for the first copy of a MySQL ─────────────────────────
   if [ "$FOR" = mysql ]; then
     mydumper_install
+    # DuckDB's spatial extension: optional, so never a reason to stop.
+    spatial_install || true
   fi
 
   keep_mysql_config
@@ -922,6 +961,305 @@ mydumper_install() {
   missing=$(ldd "$R/usr/bin/mydumper" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
   [ -z "$missing" ] || die "mydumper cannot run: this machine has no ${missing% }."
   note "mydumper $MYD_VERSION"
+}
+
+# spatial_install puts DuckDB's spatial extension in SPATIAL_DIR, the folder
+# DBTrail's programs look in when it exists, once for each DuckDB version an
+# installed DBTrail program links. DBTrail runs without it, so nothing here
+# stops the installation: every problem is a warning. Called as
+# `spatial_install || true`, where set -e does not apply, so every step
+# checks its own result.
+spatial_install() {
+  step "Adding DuckDB's spatial extension"
+  if [ "${DBTRAIL_SKIP_SPATIAL:-}" = 1 ]; then
+    note "not added: DBTRAIL_SKIP_SPATIAL=1"
+    return 0
+  fi
+  plat=linux_$ARCH
+  top=$R$SPATIAL_DIR
+  url=""
+  spatial_folder || return 0
+  # Which DuckDB each program links, read from the program itself, with no
+  # network: a Go program carries the versions of its modules as text, and
+  # the engine's is duckdb-go-bindings' (v0.10506.0 is DuckDB v1.5.6). The
+  # bintrail package may be another version than the services' (one newer,
+  # installed by hand, is left as it is), so each counts.
+  need=""
+  known=1
+  for prog in $SPATIAL_PROGS; do
+    if [ ! -e "$R$prog" ]; then
+      # The services' program is always there after step 4; bintrail is
+      # missing when apt or rpm refused it, as step 4 said.
+      [ "$prog" = /usr/bin/bintrail ] && continue
+    fi
+    v=$(spatial_engine_of "$R$prog") || v=""
+    if [ -z "$v" ]; then
+      known=""
+      spatial_gone "could not tell which DuckDB $(spatial_who "$prog") links (what was read is in $LOG), so DuckDB's spatial extension was not added for it."
+      continue
+    fi
+    case " $need " in *" $v "*) continue ;; esac
+    need="$need $v"
+    spatial_one "$v" "$prog"
+  done
+  spatial_prune
+}
+
+# spatial_who PROGRAM names a program in a sentence.
+spatial_who() {
+  if [ "$1" = /usr/bin/bintrail ]; then printf '%s' "$1"; else printf 'DBTrail %s' "$VERSION"; fi
+}
+
+# spatial_engine_of FILE prints the DuckDB version the Go program FILE links.
+spatial_engine_of() {
+  tab=$(printf '\t')
+  b=$(LC_ALL=C grep -a -o -m 1 "github.com/duckdb/duckdb-go-bindings${tab}v0\.[0-9]*\.[0-9]*" "$1" 2>> "$LOG" | head -n 1 | cut -f 2)
+  duckdb_of "$b" && return 0
+  printf '\nno duckdb-go-bindings version in %s (read: "%s")\n' "$1" "$b" >> "$LOG"
+  return 1
+}
+
+# duckdb_of V prints the DuckDB version a duckdb-go-bindings version stands
+# for: v0.10506.0 is DuckDB v1.5.6 (the minor component, as go.mod says
+# above the pin).
+duckdb_of() {
+  m=${1#v0.}; m=${m%%.*}
+  case "$m" in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "${#m}" -ge 5 ] && [ "${#m}" -le 6 ] || return 1
+  printf 'v%s.%s.%s' "$((m / 10000))" "$((m / 100 % 100))" "$((m % 100))"
+}
+
+# spatial_stat PATH sets SU (owner uid), SM (mode, octal) and SF (the file
+# type, "directory", "regular file", "symbolic link"...) without following a
+# link.
+spatial_stat() {
+  info=$(stat -c '%u %a %F' "$1" 2>> "$LOG") || return 1
+  SU=${info%% *}; rest=${info#* }; SM=${rest%% *}; SF=${rest#* }
+}
+
+# spatial_folder makes SPATIAL_DIR, or makes sure only root could have put
+# anything in it, then sets its folders to 0755 and its files to 0644. It
+# refuses, and the extension is not added, when the folder or anything in it
+# belongs to another account, can be written by group or others, or is a
+# link, and when /var or /var/lib could be changed by another account: such
+# a file could be swapped after the check, or kept open for writing by an
+# account that once could write it.
+spatial_folder() {
+  me=$(id -u)
+  for a in /var /var/lib; do
+    if ! spatial_stat "$R$a" || [ "$SF" != directory ] || [ "$SU" != "$me" ] || [ $((0$SM & 022)) -ne 0 ]; then
+      spatial_gone "$a is not a folder only root can change (owner uid ${SU:-unknown}, mode ${SM:-unknown}, ${SF:-unknown}), so DuckDB's spatial extension was not put in $SPATIAL_DIR."
+      return 1
+    fi
+  done
+  if [ ! -e "$top" ] && [ ! -L "$top" ]; then
+    if ! install -d -m 0755 "$top" 2>> "$LOG"; then
+      spatial_later "could not make the folder $SPATIAL_DIR (why is at the end of $LOG), so DuckDB's spatial extension was not added."
+      return 1
+    fi
+    return 0
+  fi
+  bad=""
+  if [ -L "$top" ]; then
+    bad="$SPATIAL_DIR itself, a link"
+  elif [ ! -d "$top" ]; then
+    bad="$SPATIAL_DIR itself, which is not a folder"
+  fi
+  [ -n "$bad" ] || find "$top" 2>> "$LOG" > "$WORK/spatial.list" || bad="$SPATIAL_DIR (it could not be listed; why is at the end of $LOG)"
+  while [ -z "$bad" ] && IFS= read -r p; do
+    shown=${p#"$R"}
+    if ! spatial_stat "$p"; then
+      bad="$shown (it could not be looked at; why is at the end of $LOG)"
+    elif [ "$SF" = "symbolic link" ]; then
+      bad="$shown, a link"
+    elif [ "$SF" != directory ] && [ "$SF" != "regular file" ] && [ "$SF" != "regular empty file" ]; then
+      bad="$shown, a $SF"
+    elif [ "$SU" != "$me" ]; then
+      bad="$shown, owned by uid $SU"
+    elif [ $((0$SM & 022)) -ne 0 ]; then
+      bad="$shown, which group or others can write (mode $SM)"
+    fi
+  done < "$WORK/spatial.list"
+  rm -f "$WORK/spatial.list"
+  if [ -n "$bad" ]; then
+    spatial_gone "this installer keeps $SPATIAL_DIR for DuckDB's spatial extension and only root may change anything there, but it found $bad, so the extension was not added. To let the installer start the folder over:  sudo rm -rf $SPATIAL_DIR  then run it again."
+    return 1
+  fi
+  # What a run that was cut short left (an unpacked file is 73 to 81 MB),
+  # then the modes this installer gives everything in the folder.
+  find "$top" -type f -name '.spatial.duckdb_extension.??????' -exec rm -f {} + 2>> "$LOG"
+  if ! { find "$top" -type d -exec chmod 0755 {} + && find "$top" -type f -exec chmod 0644 {} +; } 2>> "$LOG"; then
+    spatial_later "could not set the modes in $SPATIAL_DIR (why is at the end of $LOG), so DuckDB's spatial extension was not added."
+    return 1
+  fi
+}
+
+# spatial_one VERSION PROGRAM puts the extension built for DuckDB VERSION in
+# its folder, unless the right file is there already.
+spatial_one() {
+  v=$1
+  dir=$SPATIAL_DIR/$v/$plat
+  file=$R$dir/spatial.duckdb_extension
+  url=$SPATIAL_URL/$v/$plat/spatial.duckdb_extension.gz
+  key=$(printf '%s_%s' "$v" "$plat" | tr . _)
+  eval "want=\${SPATIAL_SHA_$key:-}"
+  if [ -z "$want" ]; then
+    if [ "$2" = /usr/bin/bintrail ]; then
+      spatial_gone "/usr/bin/bintrail links DuckDB $v, and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added for it. That bintrail is not the $VERSION this installer installs (a newer package put there by hand, most likely)."
+    else
+      spatial_gone "DBTrail $VERSION links DuckDB $v, and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added. An installer that knows DuckDB $v is needed: the one published with $REF, https://raw.githubusercontent.com/dbtrail/dbtrail/$REF/install-server.sh, if it is newer than this one."
+    fi
+    return 0
+  fi
+  if ! { { [ -d "$R$SPATIAL_DIR/$v" ] || install -d -m 0755 "$R$SPATIAL_DIR/$v"; } && { [ -d "$R$dir" ] || install -d -m 0755 "$R$dir"; }; } 2>> "$LOG"; then
+    spatial_later "could not make the folder $dir (why is at the end of $LOG), so DuckDB's spatial extension $v was not added."
+    return 0
+  fi
+  if [ -f "$file" ] && [ "$(sha_of "$file")" = "$want" ]; then
+    note "DuckDB's spatial extension $v is already in $dir, the build this installer has the SHA-256 of; not downloaded again"
+    return 0
+  fi
+  src=${DBTRAIL_SPATIAL_FILE:-}
+  if [ -n "$src" ]; then
+    if [ ! -f "$src" ] || [ ! -r "$src" ]; then
+      spatial_later "DBTRAIL_SPATIAL_FILE names $src, which is not a file this installer can read, so DuckDB's spatial extension was not added."
+      return 0
+    fi
+    from=$src; gz=$src
+  else
+    from=$url; gz=$WORK/spatial-$v.gz
+    if ! spatial_fetch "$url" "$gz"; then
+      case "$SP_WHY" in
+        full) spatial_later "could not write the download to ${WORK#"$R"} (is the disk full? df -h /var/tmp), so DuckDB's spatial extension was not added." ;;
+        big) spatial_gone "the file at $url is larger than $((SPATIAL_MAX / 1048576)) MB, which is not DuckDB's spatial extension, so it was not added." ;;
+        gone)
+          case "$SP_CODE" in
+            404|410) spatial_gone "DuckDB's extension repository has no file at $url (HTTP $SP_CODE), so DuckDB's spatial extension was not added." ;;
+            *) spatial_later "DuckDB's extension repository answered HTTP $SP_CODE for $url, so DuckDB's spatial extension was not added." ;;
+          esac ;;
+        *) spatial_later "could not download $url (curl's words are in $LOG: no network to ${SPATIAL_URL#https://}, a proxy in the way, or a connection cut short), so DuckDB's spatial extension was not added." ;;
+      esac
+      rm -f "$gz"
+      return 0
+    fi
+  fi
+  # Unpacked beside its final place, so the move into it is one rename, and
+  # never more than SPATIAL_MAX: what is written is not checked yet.
+  tmp=$(mktemp "$R$dir/.spatial.duckdb_extension.XXXXXX" 2>> "$LOG") || tmp=""
+  if [ -z "$tmp" ]; then
+    spatial_later "could not write in $dir (why is at the end of $LOG), so DuckDB's spatial extension was not added."
+    return 0
+  fi
+  bad=$WORK/spatial.unpack-failed
+  rm -f "$bad" "$bad.write"
+  if [ "$(head -c 2 "$gz" | od -An -tx1 | tr -d ' \n')" = 1f8b ]; then
+    { gzip -dc < "$gz" 2>> "$LOG" || : > "$bad"; } | head -c "$((SPATIAL_MAX + 1))" > "$tmp" || : > "$bad.write"
+  elif [ -z "${DBTRAIL_SPATIAL_FILE:-}" ]; then
+    # DuckDB serves the extension gzipped: anything else came from something
+    # in between.
+    rm -f "$tmp" "$gz"
+    spatial_later "the answer from $url is not a gzip file (a proxy's page, most likely), so DuckDB's spatial extension was not added."
+    return 0
+  else
+    head -c "$((SPATIAL_MAX + 1))" < "$gz" > "$tmp" 2>> "$LOG" || : > "$bad.write"
+  fi
+  [ -n "${DBTRAIL_SPATIAL_FILE:-}" ] || rm -f "$gz"
+  size=$(wc -c < "$tmp" | tr -d ' ')
+  if [ -e "$bad.write" ]; then
+    rm -f "$tmp" "$bad" "$bad.write"
+    spatial_later "could not write DuckDB's spatial extension to $dir (is the disk full? df -h /var/lib), so it was not added."
+    return 0
+  fi
+  if [ "$size" -gt "$SPATIAL_MAX" ]; then
+    rm -f "$tmp" "$bad"
+    spatial_later "$from unpacks to more than $((SPATIAL_MAX / 1048576)) MB, which is not DuckDB's spatial extension, so it was not added."
+    return 0
+  fi
+  if [ -e "$bad" ]; then
+    rm -f "$tmp" "$bad"
+    spatial_later "$from is not a whole gzip file (cut short, or damaged; gzip's words are in $LOG), so DuckDB's spatial extension was not added."
+    return 0
+  fi
+  got=$(sha_of "$tmp")
+  if [ "$got" != "$want" ]; then
+    rm -f "$tmp"
+    if [ -n "${DBTRAIL_SPATIAL_FILE:-}" ]; then
+      spatial_later "$from is not the build of DuckDB's spatial extension for DuckDB $v on $plat that this installer has the SHA-256 of (its SHA-256, unpacked, is $got; that one is $want), so it was not added."
+    else
+      spatial_gone "the file at $url is not the build of DuckDB's spatial extension this installer has the SHA-256 of (its SHA-256, unpacked, is $got; that one is $want), so it was not added. DuckDB may have published a new build for $v; an installer that knows it is needed."
+    fi
+    return 0
+  fi
+  chmod 0644 "$tmp"
+  replaced=""
+  [ -e "$file" ] && replaced=1
+  [ -d "$file" ] && rm -rf "$file" 2>> "$LOG"
+  if ! mv -fT "$tmp" "$file" 2>> "$LOG"; then
+    rm -f "$tmp"
+    spatial_later "could not move DuckDB's spatial extension into $dir (why is at the end of $LOG), so it was not added."
+    return 0
+  fi
+  if [ -n "$replaced" ]; then
+    note "DuckDB's spatial extension $v put in $dir in place of what was there, which was not that build"
+  else
+    note "DuckDB's spatial extension $v, in $dir"
+  fi
+  note "from ${DBTRAIL_SPATIAL_FILE:-$SPATIAL_URL}, checked against the SHA-256 this installer has for it"
+}
+
+# spatial_prune removes the builds for DuckDB versions no installed DBTrail
+# program links, and says so. Only when every program's version is known:
+# otherwise one of them may need a build that looks unused.
+spatial_prune() {
+  [ -n "$known" ] || return 0
+  for d in "$top"/v*; do
+    [ -d "$d" ] || continue
+    v=${d##*/}
+    case "$v" in v[0-9]*.[0-9]*.[0-9]*) ;; *) continue ;; esac
+    case " $need " in *" $v "*) continue ;; esac
+    if rm -rf "$d" 2>> "$LOG"; then
+      note "removed $SPATIAL_DIR/$v: no DBTrail program here links DuckDB $v"
+    else
+      warn "could not remove $SPATIAL_DIR/$v, the extension for DuckDB $v, which no DBTrail program here links (why is at the end of $LOG)."
+    fi
+  done
+}
+
+# SPATIAL_MAX is the most an unpacked spatial extension may weigh (the
+# builds of DuckDB 1.5.6 are 73 and 81 MB).
+SPATIAL_MAX=268435456
+
+# spatial_later MESSAGE: the warning, then how to add the extension later.
+spatial_later() {
+  warn "$1"
+  note "DBTrail runs without it. To add it later, run this installer again; nothing needs to be undone first."
+  [ -z "$url" ] || note "On a machine without internet: download $url elsewhere, copy it here, and run the installer with DBTRAIL_SPATIAL_FILE=<that file> after sudo."
+}
+
+# spatial_gone MESSAGE: the warning, for a failure a re-run would not fix.
+spatial_gone() {
+  warn "$1"
+  note "DBTrail runs without it."
+}
+
+# spatial_fetch URL FILE downloads the extension. SP_WHY says how it failed:
+# full (the file could not be written), gone (an HTTP error, in SP_CODE), big
+# (larger than SPATIAL_MAX) or net (anything else: no route, no name, a
+# timeout, a proxy). A network that drops every packet costs about a minute,
+# not an hour.
+spatial_fetch() {
+  sp_rc=0
+  SP_CODE=$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
+    --retry 2 --retry-delay 5 --max-filesize "$SPATIAL_MAX" -w '%{http_code}' "$1" -o "$2" 2>> "$LOG") || sp_rc=$?
+  [ "$sp_rc" = 0 ] && return 0
+  printf 'curl exit %s, HTTP %s, for %s\n' "$sp_rc" "$SP_CODE" "$1" >> "$LOG"
+  case "$sp_rc" in
+    23) SP_WHY=full ;;
+    22) SP_WHY=gone ;;
+    63) SP_WHY=big ;;
+    *) SP_WHY=net ;;
+  esac
+  return 1
 }
 
 # next_steps is the end text: three steps to copy and paste, then one line

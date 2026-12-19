@@ -18,6 +18,10 @@ import (
 // only when the binary set StatusExtensions (the core one does); with it nil
 // (bintrail-pg) neither the section nor the JSON field appears.
 func TestRunStatus_extensionsOnlyWhenTheBinaryAsks(t *testing.T) {
+	// The home folder is what this test is about: no shared folder, even on
+	// a machine that has a /var/lib/dbtrail-duckdb.
+	sharedPrev := duckdbext.SetSystemDir("")
+	t.Cleanup(func() { duckdbext.SetSystemDir(sharedPrev) })
 	ctx := context.Background()
 	index, name := testutil.CreateTestDB(t)
 	if err := indexer.CreateIndexTables(ctx, index, 4, false, nil); err != nil {

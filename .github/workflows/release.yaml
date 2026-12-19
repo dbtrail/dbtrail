@@ -134,6 +134,13 @@ jobs:
         if: needs.main-ci-passed.outputs.vouched-by != 'main'
         run: go test ./... -count=1
 
+      # Always: every SHA-256 line install-server.sh has for DuckDB's spatial
+      # extension must match DuckDB's own file, or a server installed from
+      # this tag gets a warning instead of the extension. Downloads about
+      # 28 MB per line from extensions.duckdb.org.
+      - name: The spatial extension's SHA-256 lines match DuckDB's files
+        run: go test -tags spatial_fingerprints ./test/installer/ -run TestSpatialFingerprintsMatchDuckDB -count=1 -v
+
       # Always, whoever vouched for the tree: the Helm chart in this tag must
       # install this release. The release commit sets Chart.yaml's version
       # and appVersion; main's CI does not run on that commit, so this is

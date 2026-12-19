@@ -415,8 +415,8 @@ var docs = map[string]Doc{
 	"BINTRAIL_DUCKDB_EXTENSION_DIR": {
 		Group:   "queries",
 		Text:    "The folder where DuckDB extension files are looked for, the same folder DuckDB's own extension_directory setting names: a file is expected at <folder>/<DuckDB version>/<platform>/<name>.duckdb_extension. It must be an absolute path; a relative one, or one starting with ~, is refused. Today only `bintrail doctor` and `bintrail status` read it, to say whether the spatial extension file is there; nothing loads an extension from this folder yet.",
-		Default: "~/.duckdb/extensions of the user running the program",
-		Example: "/var/lib/dbtrail/duckdb-extensions",
+		Default: "/var/lib/dbtrail-duckdb on Linux when that folder exists (DBTrail's installer makes it and puts the spatial extension there), else ~/.duckdb/extensions of the user running the program",
+		Example: "/srv/duckdb-extensions",
 		ReadBy:  "bintrail (doctor, status)",
 	},
 	"BINTRAIL_RECOVER_MAX_BYTES": {

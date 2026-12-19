@@ -262,7 +262,12 @@ What it does, in order, and what it prints for each step:
    carries; on the dnf systems, mydumper's build for RHEL 9, which also runs on
    Amazon Linux),
    unless a mydumper 0.18.1 or newer is already on the machine.
-6. Starts `bintrail-console` and waits until the web interface answers. Then it
+6. For MySQL servers, downloads DuckDB's `spatial` extension from
+   `extensions.duckdb.org` (27 to 29 MB, 73 to 81 MB once unpacked, depending
+   on the architecture) into `/var/lib/dbtrail-duckdb`, where DBTrail looks
+   for it, and checks it against the SHA-256 the installer has for that
+   DuckDB version. `DBTRAIL_SKIP_SPATIAL=1` skips it.
+7. Starts `bintrail-console` and waits until the web interface answers. Then it
    prints the five next steps, as commands to paste (`sudo dbtrail server add`,
    `sudo dbtrail snapshot run`, `sudo dbtrail port status`), with the browser
    as the other way.
@@ -325,6 +330,9 @@ The installer can be run again at any time, as is. A re-run:
 
 - installs the newest release of `bintrail-console` (`apt` or `rpm` upgrades
   it, and the package restarts the services that were running);
+- keeps DuckDB's spatial extension when the file in place is the right build,
+  downloads it otherwise, and removes builds for DuckDB versions no installed
+  program uses;
 - keeps the history store, its data, its port and both passwords. If the
   settings file lost its `BINTRAIL_INDEX_DSN` line (a purge of the package),
   DBTrail's account on the history store gets a new password and the line is
@@ -385,7 +393,7 @@ To remove everything, the history too, run the commands above, then:
 ```sh
 sudo apt-get purge bintrail-console
 sudo apt-get purge bintrail
-sudo rm -rf /var/lib/dbtrail-history /etc/dbtrail-history /var/lib/bintrail
+sudo rm -rf /var/lib/dbtrail-history /etc/dbtrail-history /var/lib/bintrail /var/lib/dbtrail-duckdb
 sudo userdel dbtrail-history
 ```
 

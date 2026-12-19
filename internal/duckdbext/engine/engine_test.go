@@ -4,8 +4,11 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -28,6 +31,42 @@ func TestIdentifyIsTheLinkedEngine(t *testing.T) {
 	}
 	if again := Identify(); again != e {
 		t.Errorf("a second call answered %+v, not the first %+v", again, e)
+	}
+}
+
+// TestTheProgramNamesItsEngine: install-server.sh learns which DuckDB a
+// release links by finding "github.com/duckdb/duckdb-go-bindings<TAB>v0.N.P"
+// in the installed program, with no network, and reading v0.10506.0 as
+// v1.5.6. A Go program built with go build carries its modules' versions as
+// that text (a go test binary does not, so this builds one): a small
+// program that links this engine, as the released ones do, must carry text
+// that maps to the version the engine itself reports.
+func TestTheProgramNamesItsEngine(t *testing.T) {
+	prog := filepath.Join(t.TempDir(), "printengine")
+	build := exec.Command("go", "build", "-o", prog, "./testdata/printengine")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	out, err := exec.Command(prog).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reported := strings.TrimSpace(string(out))
+	b, err := os.ReadFile(prog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile("github\\.com/duckdb/duckdb-go-bindings\tv0\\.([0-9]*)\\.[0-9]*").FindSubmatch(b)
+	if m == nil {
+		t.Fatalf("a program built with this engine carries no duckdb-go-bindings version as text, so the installer cannot learn its DuckDB")
+	}
+	minor, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := "v" + strconv.Itoa(minor/10000) + "." + strconv.Itoa(minor/100%100) + "." + strconv.Itoa(minor%100)
+	if got != reported || reported != Identify().Version {
+		t.Errorf("the program says %q, read as DuckDB %s; it reports %s, and this test's engine %s", m[0], got, reported, Identify().Version)
 	}
 }
 
@@ -107,6 +146,10 @@ func TestPathIsWhereDuckDBLooks(t *testing.T) {
 // nothing set in the session, DuckDB looks under $HOME exactly where Path()
 // says.
 func TestDefaultPathIsWhereDuckDBLooks(t *testing.T) {
+	// The home folder is what this test is about: no shared folder, even on
+	// a machine that has a /var/lib/dbtrail-duckdb.
+	sharedPrev := duckdbext.SetSystemDir("")
+	t.Cleanup(func() { duckdbext.SetSystemDir(sharedPrev) })
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(duckdbext.DirEnv, "")
 	os.Unsetenv(duckdbext.DirEnv)
@@ -117,4 +160,39 @@ func TestDefaultPathIsWhereDuckDBLooks(t *testing.T) {
 	if err := loadError(t); !strings.Contains(err.Error(), `"`+want+`"`) {
 		t.Fatalf("DuckDB looked somewhere else than %s:\n%v", want, err)
 	}
+}
+
+// TestLoadsAnInstalledFile is for a machine install-server.sh set up: with
+// DBTRAIL_SPATIAL_LOAD_DIR naming the folder it wrote as duckdb-extension-dir,
+// the probe says found and DuckDB's own LOAD, with downloads off, takes the
+// file and runs a spatial function. Skipped when the variable is not set.
+func TestLoadsAnInstalledFile(t *testing.T) {
+	dir := os.Getenv("DBTRAIL_SPATIAL_LOAD_DIR")
+	if dir == "" {
+		t.Skip("DBTRAIL_SPATIAL_LOAD_DIR is not set")
+	}
+	t.Setenv(duckdbext.DirEnv, dir)
+	if r := duckdbext.Probe("spatial", duckdbext.Options{Engine: Identify()}); r.State != duckdbext.StateFound {
+		t.Fatalf("probe: %s", r.Summary())
+	}
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, s := range []string{"SET autoinstall_known_extensions = false", "SET autoload_known_extensions = false",
+		"SET extension_directory = '" + strings.ReplaceAll(dir, "'", "''") + "'", "LOAD spatial"} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	var got string
+	if err := db.QueryRow("SELECT ST_AsText(ST_Point(1, 2))").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "POINT (1 2)" {
+		t.Fatalf("ST_AsText(ST_Point(1, 2)) = %q", got)
+	}
+	t.Logf("loaded from %s: %s", dir, got)
 }

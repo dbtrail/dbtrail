@@ -1,0 +1,172 @@
+package duckdbext
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// The tests of this package that expect the home folder must not depend on
+// whether the machine running them has a /var/lib/dbtrail-duckdb: none is
+// looked for unless a test names one.
+func TestMain(m *testing.M) {
+	SetSystemDir("")
+	os.Exit(m.Run())
+}
+
+// useShared makes dir the shared folder for this test, with a home folder
+// of its own and no override.
+func useShared(t *testing.T, dir string) (home string) {
+	t.Helper()
+	prev := SetSystemDir(dir)
+	t.Cleanup(func() { SetSystemDir(prev) })
+	home = t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(DirEnv, "")
+	os.Unsetenv(DirEnv)
+	return home
+}
+
+func TestSharedFolderDefault(t *testing.T) {
+	want := ""
+	if runtime.GOOS == "linux" {
+		want = SystemDir
+	}
+	if got := defaultSystemDir(); got != want {
+		t.Errorf("on %s the shared folder is %q, want %q", runtime.GOOS, got, want)
+	}
+	if SystemDir != "/var/lib/dbtrail-duckdb" {
+		t.Errorf("SystemDir is %s; install-server.sh fills /var/lib/dbtrail-duckdb", SystemDir)
+	}
+}
+
+// BaseDir's order: the override, then the shared folder when it is there,
+// then the home folder.
+func TestSharedFolderOrder(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, "dbtrail-duckdb")
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	asShared := "the shared folder " + shared
+
+	t.Run("it exists", func(t *testing.T) {
+		useShared(t, shared)
+		d, from, err := BaseDir("")
+		if err != nil || d != shared || from != asShared {
+			t.Fatalf("BaseDir = %q, %q, %v; want %s from %q", d, from, err, shared, asShared)
+		}
+	})
+	t.Run("the override comes first", func(t *testing.T) {
+		useShared(t, shared)
+		own := t.TempDir()
+		t.Setenv(DirEnv, own)
+		if d, from, err := BaseDir(""); err != nil || d != own || from != envOrigin {
+			t.Fatalf("BaseDir = %q, %q, %v; want %s", d, from, err, own)
+		}
+		if d, from, _ := BaseDir("line 4 of /etc/dbtrail/dbtrail.cnf (duckdb-extension-dir)"); d != own || !strings.HasPrefix(from, "line 4") {
+			t.Fatalf("from the option file: %q, %q", d, from)
+		}
+	})
+	t.Run("an empty line of the option file is still refused", func(t *testing.T) {
+		useShared(t, shared)
+		t.Setenv(DirEnv, "")
+		_, from, err := BaseDir("line 4 of /etc/dbtrail/dbtrail.cnf (duckdb-extension-dir)")
+		if err == nil || !strings.HasPrefix(from, "line 4") {
+			t.Fatalf("BaseDir = %q, %v; want the empty line refused", from, err)
+		}
+	})
+	t.Run("not there", func(t *testing.T) {
+		home := useShared(t, filepath.Join(root, "nothing"))
+		if d, from, err := BaseDir(""); err != nil || d != filepath.Join(home, ".duckdb", "extensions") || from != FromHome {
+			t.Fatalf("BaseDir = %q, %q, %v; want the home folder", d, from, err)
+		}
+	})
+	t.Run("a file in its place", func(t *testing.T) {
+		f := filepath.Join(root, "a-file")
+		os.WriteFile(f, []byte("x"), 0o644)
+		home := useShared(t, f)
+		if d, from, _ := BaseDir(""); d != filepath.Join(home, ".duckdb", "extensions") || from != FromHome {
+			t.Fatalf("BaseDir = %q, %q; want the home folder", d, from)
+		}
+	})
+	t.Run("a link to a folder", func(t *testing.T) {
+		l := filepath.Join(root, "link")
+		if err := os.Symlink(shared, l); err != nil {
+			t.Fatal(err)
+		}
+		useShared(t, l)
+		if d, from, _ := BaseDir(""); d != l || from != "the shared folder "+l {
+			t.Fatalf("BaseDir = %q, %q; want %s", d, from, l)
+		}
+	})
+	t.Run("HOME moved to a temporary folder", func(t *testing.T) {
+		home := useShared(t, shared)
+		NoteHomeMoved("/home/x", home)
+		t.Cleanup(func() { NoteHomeMoved("", "") })
+		if d, _, err := BaseDir(""); err != nil || d != shared {
+			t.Fatalf("BaseDir = %q, %v; want the shared folder, which a moved HOME does not change", d, err)
+		}
+	})
+	t.Run("HOME unset", func(t *testing.T) {
+		useShared(t, shared)
+		t.Setenv("HOME", "")
+		if d, _, err := BaseDir(""); err != nil || d != shared {
+			t.Fatalf("BaseDir = %q, %v; want the shared folder", d, err)
+		}
+	})
+	t.Run("made while the process runs", func(t *testing.T) {
+		later := filepath.Join(root, "later")
+		home := useShared(t, later)
+		if d, _, _ := BaseDir(""); d != filepath.Join(home, ".duckdb", "extensions") {
+			t.Fatalf("before: %q", d)
+		}
+		if err := os.Mkdir(later, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if d, _, _ := BaseDir(""); d != later {
+			t.Fatalf("after the folder was made: %q, want %s with no restart", d, later)
+		}
+	})
+}
+
+func TestSharedFolderProbe(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "dbtrail-duckdb")
+	os.Mkdir(shared, 0o755)
+	useShared(t, shared)
+	p := filepath.Join(shared, "v1.5.6", "linux_arm64", "spatial.duckdb_extension")
+
+	r := Probe("spatial", Options{Engine: arm})
+	want := "not installed: looked for " + p + "; DBTrail's installer adds it to this folder, for the DuckDB version of each DBTrail program on the machine; run it again to add it; folder from the shared folder " + shared
+	if r.State != StateMissing || r.Summary() != want {
+		t.Errorf("missing:\n got %s\nwant %s", r.Summary(), want)
+	}
+	t.Logf("doctor and status say: %s", r.Summary())
+
+	extFile(t, p, 4096, "4", "linux_arm64", "v1.5.6", "CPP")
+	r = Probe("spatial", Options{Engine: arm})
+	if r.State != StateFound || r.Summary() != "found at "+p+"; folder from the shared folder "+shared {
+		t.Errorf("found: %s", r.Summary())
+	}
+	t.Logf("doctor and status say: %s", r.Summary())
+}
+
+// A shared folder this user may not look into is used, and the probe says
+// which folder keeps the user out, instead of quietly looking in HOME.
+func TestSharedFolderOutOfReach(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every folder, so no folder can keep it out")
+	}
+	closed := filepath.Join(t.TempDir(), "closed")
+	shared := filepath.Join(closed, "dbtrail-duckdb")
+	os.MkdirAll(shared, 0o755)
+	os.Chmod(closed, 0o000)
+	t.Cleanup(func() { os.Chmod(closed, 0o755) })
+	useShared(t, shared)
+	r := Probe("spatial", Options{Engine: arm})
+	if r.State != StateUnreadable || !strings.Contains(r.Reason, "the folder "+closed+" does not let this user in") {
+		t.Errorf("Probe = %+v", r)
+	}
+}
