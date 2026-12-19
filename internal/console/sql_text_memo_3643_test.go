@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -349,7 +350,8 @@ func TestSQL_realWorkerTextMemo_3643(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := sandboxRunner{sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}, Limits: sqlsandbox.Limits{Timeout: 60 * time.Second}})}
+	var sent atomic.Int64
+	runner := checkCountingRunner{sandboxRunner{sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}, Limits: sqlsandbox.Limits{Timeout: 60 * time.Second}})}, &sent}
 	f := newSQLFixture(t, runner, false)
 	const create = "CREATE TABLE `%s` (\n  `id` int NOT NULL,\n  `country` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n"
@@ -361,7 +363,15 @@ func TestSQL_realWorkerTextMemo_3643(t *testing.T) {
 		out, err := f.s.runSQL(context.Background(), f.s.cm.boot, "u", stmt, "", 0, sess)
 		return fmt.Sprint(out.Result.Columns, out.Result.Rows), err
 	}
-	scans := func() int64 { return f.s.sqlTextMemo.scans.Load() }
+	// The checks that read, counted in the script the worker was sent, and
+	// the memo's own count of them, which must agree.
+	scans := func() int64 {
+		t.Helper()
+		if a, b := f.s.sqlTextMemo.scans.Load(), sent.Load(); a != b {
+			t.Errorf("the memo counts %d reads, the worker was sent %d", a, b)
+		}
+		return sent.Load()
+	}
 
 	const count = "SELECT count(*) FROM shop.clean WHERE country = 'x'"
 	rows1, err := run(count)
@@ -396,4 +406,38 @@ func TestSQL_realWorkerTextMemo_3643(t *testing.T) {
 	if _, err := run(count); !sqlsandbox.DeclinedValue(err) || scans() != 4 {
 		t.Errorf("after the file was written again: %v (scans %d), want a decline from a new read", err, scans())
 	}
+}
+
+// checkCountingRunner is the real runner, counting the text checks that read
+// (sqlTextViewCheck.cond, an EXISTS over a view) in each script it sends a
+// worker: what reaches DuckDB, not what the memo planned.
+type checkCountingRunner struct {
+	sandboxRunner
+	sent *atomic.Int64
+}
+
+func (r checkCountingRunner) Reserve(ctx context.Context, user string) (sqlSlot, error) {
+	slot, err := r.sandboxRunner.Reserve(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	return checkCountingSlot{slot, r.sent}, nil
+}
+
+type checkCountingSlot struct {
+	sqlSlot
+	sent *atomic.Int64
+}
+
+func (s checkCountingSlot) Run(ctx context.Context, job sqlsandbox.Job) (sqlsandbox.Result, error) {
+	if viewsFor := job.ViewsFor; viewsFor != nil {
+		job.ViewsFor = func(refs sqlsandbox.Refs) (string, error) {
+			script, err := viewsFor(refs)
+			if _, checks, ok := strings.Cut(script, "\n-- copy checks (#2533)\n"); ok {
+				s.sent.Add(int64(strings.Count(checks, "EXISTS (SELECT 1 FROM ")))
+			}
+			return script, err
+		}
+	}
+	return s.sqlSlot.Run(ctx, job)
 }
