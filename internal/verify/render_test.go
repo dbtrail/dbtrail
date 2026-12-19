@@ -348,6 +348,11 @@ func TestRenderCell_BitRendersSourceBytes(t *testing.T) {
 		{"bit(12) value 5 pads to 2 bytes", json.Number("5"), bit("bit(12)"), []byte{0x00, 0x05}},
 		{"bit(64) max value", json.Number("18446744073709551615"), bit("bit(64)"),
 			[]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+		// An event indexed before #497 kept go-mysql's signed int64: for
+		// BIT(64) the same 64 bits, so it renders as the source's bytes.
+		{"bit(64) negative from before #497", json.Number("-1"), bit("bit(64)"),
+			[]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+		{"negative in a narrower column falls back", json.Number("-1"), bit("bit(8)"), []byte("-1")},
 		// A value wider than the declared width is never truncated — a genuine
 		// divergence must still differ.
 		{"value wider than declared width", json.Number("300"), bit("bit(1)"), []byte{0x01, 0x2c}},

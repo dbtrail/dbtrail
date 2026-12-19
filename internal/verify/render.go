@@ -6,16 +6,14 @@ package verify
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"math"
-	"math/bits"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/latin1"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 )
@@ -194,28 +192,14 @@ func temporalPrecision(columnType string) int {
 
 // renderBitBytes renders a numeric BIT value as the raw byte string MySQL's
 // text protocol (and mydumper, hence the baseline Parquet) carries for a
-// BIT(M) column: ceil(M/8) bytes, big-endian, zero-padded at the front. The
-// declared width comes from ColumnType ("bit(12)" → 2 bytes). ok=false — the
-// caller falls back to the generic decimal rendering, which the deferred gate
-// reports as unresolved — when the width is unavailable (pre-#212 snapshot
-// with an empty ColumnType) or the value is not an exact non-negative
-// integer. A value wider than the declared width is never truncated: it
-// renders at its natural width, so a genuinely divergent value still differs.
+// BIT(M) column, through baseline.BitBytes: the same conversion the copy's
+// writer uses (#3690), so verify and the copy cannot disagree on a BIT value.
+// ok=false (the caller falls back to the generic decimal rendering, which the
+// deferred gate reports as unresolved) when the width is unavailable
+// (pre-#212 snapshot with an empty ColumnType) or the value is not an exact
+// integer. A value wider than the declared width is never truncated.
 func renderBitBytes(v any, col metadata.ColumnMeta) ([]byte, bool) {
-	u, ok := bitUint(v)
-	if !ok {
-		return nil, false
-	}
-	width := bitByteWidth(col.ColumnType)
-	if width == 0 {
-		return nil, false
-	}
-	if need := max((bits.Len64(u)+7)/8, 1); need > width {
-		width = need
-	}
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], u)
-	return buf[8-width:], true
+	return baseline.BitBytes(v, col.ColumnType)
 }
 
 // padFixedBinary right-pads b with 0x00 up to the declared width of a fixed
@@ -245,57 +229,11 @@ func padFixedBinary(b []byte, col metadata.ColumnMeta) []byte {
 
 // fixedBinaryWidth returns the declared byte width of a "binary(N)"
 // column-type declaration, 0 when unavailable. Reuses temporalPrecision's
-// parenthesized-integer extraction — same "(N)" shape (cf. bitByteWidth).
+// parenthesized-integer extraction — same "(N)" shape.
 // BINARY(0) is legal but reported as unavailable; its only value is the empty
 // string, which renders identically on both sides anyway.
 func fixedBinaryWidth(columnType string) int {
 	return temporalPrecision(columnType)
-}
-
-// bitByteWidth returns ceil(M/8) for a "bit(M)" column-type declaration, 0
-// when M is unavailable or outside MySQL's 1..64 range. Reuses
-// temporalPrecision's parenthesized-integer extraction — same "(N)" shape.
-func bitByteWidth(columnType string) int {
-	m := temporalPrecision(columnType)
-	if m < 1 || m > 64 {
-		return 0
-	}
-	return (m + 7) / 8
-}
-
-// bitUint extracts an exact non-negative integer from the value shapes an
-// event image can carry for a BIT column. Mirrors metadata's ordinalValue
-// conservatism: fractional, negative, beyond-exact-precision, and textual
-// values all report !ok.
-func bitUint(v any) (uint64, bool) {
-	switch n := v.(type) {
-	case json.Number:
-		u, err := strconv.ParseUint(n.String(), 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		return u, true
-	case int64:
-		if n < 0 {
-			return 0, false
-		}
-		return uint64(n), true
-	case uint64:
-		return n, true
-	case int32:
-		if n < 0 {
-			return 0, false
-		}
-		return uint64(n), true
-	case uint32:
-		return uint64(n), true
-	case float64:
-		if n < 0 || n != math.Trunc(n) || n > 1<<53 {
-			return 0, false
-		}
-		return uint64(n), true
-	}
-	return 0, false
 }
 
 // isZeroDateSentinel reports whether b is MySQL's all-zero date pseudo-NULL

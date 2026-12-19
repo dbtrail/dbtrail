@@ -1,6 +1,7 @@
 package reconstruct
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -621,9 +622,9 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 	}
 	// The comparison hashes each row, and DuckDB hashes -0.0 and 0.0 alike,
 	// so a lost sign would pass it: the dangerous values are read from B'
-	// literally. BIT comes from a row image as a number and is stored today
-	// as that number's text (#3690); CHAR keeps no padding; TIME keeps its
-	// sign.
+	// literally. BIT comes from a row image as a number and is stored as
+	// the column's bytes, as a dump stores it (#3690); CHAR keeps no padding;
+	// TIME keeps its sign.
 	db2 := stateDB(t)
 	var f32 float32
 	var f64 float64
@@ -635,13 +636,13 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 	if !math.Signbit(float64(f32)) || !math.Signbit(f64) || f32 != 0 || f64 != 0 {
 		t.Errorf("-0 lost its sign in B': float %v double %v", f32, f64)
 	}
-	if string(bit) != "255" || tm != "-838:59:59" || ch != "abcde" {
+	if !bytes.Equal(bit, []byte{0xff}) || tm != "-838:59:59" || ch != "abcde" {
 		t.Errorf("row 8 in B': bit %x, time %q, char %q", bit, tm, ch)
 	}
 	if err := db2.QueryRow("SELECT b, ch FROM read_parquet('"+strings.ReplaceAll(kept, "'", "''")+"') WHERE id = 1").Scan(&bit, &ch); err != nil {
 		t.Fatal(err)
 	}
-	if string(bit) != "6" || ch != "xy" {
+	if !bytes.Equal(bit, []byte{0x06}) || ch != "xy" {
 		t.Errorf("row 1 in B': bit %x, char %q", bit, ch)
 	}
 	// The same chain rewritten by the refresh itself (an empty window past

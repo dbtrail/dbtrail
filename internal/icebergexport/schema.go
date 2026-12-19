@@ -61,9 +61,10 @@ func columnKind(c baseline.Column) (kind, int, int, error) {
 	switch t {
 	case "bit":
 		// The baseline stores BIT as raw bytes and the row events store it as
-		// an unsigned integer; nothing in the tree reconciles the two yet, and
-		// guessing here would write one representation into the first load and
-		// another into every increment.
+		// an unsigned integer. baseline.BitBytes turns the integer into the
+		// baseline's bytes (the copy's writer and verify use it, #3690); this
+		// export does not use it yet, and guessing a representation here would
+		// write one form into the first load and another into every increment.
 		return 0, 0, 0, fmt.Errorf("column %q: BIT columns are not supported by the Iceberg export yet", c.Name)
 	case "tinyint", "smallint", "mediumint", "year":
 		return kindInt32, 0, 0, nil
