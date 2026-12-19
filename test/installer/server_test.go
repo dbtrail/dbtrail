@@ -53,15 +53,27 @@ if [ "$1" = -c ] && [ "${2%% *}" = %u ]; then
   u=${STUB_UID:-0}
   for f in $STUB_FOREIGN; do [ "$3" = "$DBTRAIL_ROOT$f" ] && u=1234; done
   rest=$(/usr/bin/stat -c "${2#%u }" "$3") || exit 1
+  # STUB_STAT_TRANSLATED: the words a German stat prints for %F, unless
+  # LC_ALL=C asks for the untranslated ones, as the real one does.
+  if [ -n "${STUB_STAT_TRANSLATED:-}" ] && [ "${LC_ALL:-}" != C ]; then
+    rest=$(printf '%s' "$rest" | sed 's/regular empty file/reguläre leere Datei/; s/regular file/reguläre Datei/; s/directory/Verzeichnis/; s/symbolic link/symbolische Verknüpfung/')
+  fi
   echo "$u $rest"; exit 0
 fi
 exec /usr/bin/stat "$@"
 `,
-	// head -c N is recorded, so a test can see the cap a copy was made with.
+	// head -c N is recorded, so a test can see the cap a copy was made with;
+	// STUB_FAIL_HEAD fails a call whose arguments hold it, as a full disk
+	// would.
 	"head": `#!/bin/sh
 [ "$1" = -c ] && echo "head $*" >> "$STUB_LOG"
+if [ -n "${STUB_FAIL_HEAD:-}" ]; then case "$*" in *"$STUB_FAIL_HEAD"*) cat > /dev/null; echo "head: error writing 'standard output': No space left on device" >&2; exit 1 ;; esac; fi
 exec /usr/bin/head "$@"
 `,
+	"mv":     failingStub("mv"),
+	"chmod":  failingStub("chmod"),
+	"mktemp": failingStub("mktemp"),
+	"rm":     failingStub("rm"),
 	"uname": `#!/bin/sh
 [ "$1" = -m ] && { echo "${STUB_ARCH:-x86_64}"; exit 0; }
 exec /bin/uname "$@"
@@ -226,6 +238,7 @@ case "${1##*/}" in
   # The spatial extension's sums are real: the stand-in file's own sum
   # reads as the one install-server.sh has, any other file as itself.
   *spatial*)
+    [ -n "${STUB_SPATIAL_SHA_FAIL:-}" ] && { echo "sha256sum: $1: Input/output error" >&2; exit 1; }
     v=$(/usr/bin/sha256sum "$1" | cut -d' ' -f1)
     [ "$v" = "$STUB_SPATIAL_REAL_amd64" ] && v=$STUB_SPATIAL_PIN_amd64
     [ "$v" = "$STUB_SPATIAL_REAL_arm64" ] && v=$STUB_SPATIAL_PIN_arm64
@@ -282,6 +295,17 @@ case "$url" in
 esac
 exit 0
 `,
+}
+
+// failingStub is the real NAME, except that a call whose arguments hold
+// STUB_FAIL_<NAME> (upper case) fails, the way a full or read-only disk
+// would make it fail.
+func failingStub(name string) string {
+	v := "STUB_FAIL_" + strings.ToUpper(name)
+	return "#!/bin/sh\n" +
+		"if [ -n \"${" + v + ":-}\" ]; then case \"$*\" in *\"$" + v + "\"*) echo \"" + name + ": stub failure for $*\" >&2; exit 1 ;; esac; fi\n" +
+		"for d in /usr/bin /bin; do [ -x \"$d/" + name + "\" ] && exec \"$d/" + name + "\" \"$@\"; done\n" +
+		"exit 127\n"
 }
 
 // The history store's programs inside the fake download. mysqld refuses to

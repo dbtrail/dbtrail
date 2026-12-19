@@ -29,7 +29,10 @@ import (
 const (
 	spatialBase  = "/var/lib/dbtrail-duckdb"
 	spatialLater = "DBTrail runs without it. To add it later, run this installer again; nothing needs to be undone first."
-	spatialFile  = "On a machine without internet: download https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz elsewhere, copy it here, and run the installer with DBTRAIL_SPATIAL_FILE=<that file> after sudo."
+	// spatialSummary is the line at the end of an installation whose spatial
+	// step warned.
+	spatialSummary = `DuckDB's spatial extension: see the warnings under "Adding DuckDB's spatial extension" above (DBTrail runs without it).`
+	spatialFile    = "On a machine without internet: download https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz elsewhere, copy it here, and run the installer with DBTRAIL_SPATIAL_FILE=<that file> after sudo."
 )
 
 var bindingsRE = regexp.MustCompile(`(?m)^\s*github\.com/duckdb/duckdb-go-bindings (v0\.(\d+)\.\d+)`)
@@ -84,6 +87,14 @@ func fingerprints(t *testing.T) map[string]string {
 	b, err := os.ReadFile(filepath.Join("..", "..", "install-server.sh"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// A line that starts like one and is not one (linux_amd46, v1_5,
+	// an extra word) would be skipped by the pattern below, and its build
+	// quietly never checked.
+	for _, l := range regexp.MustCompile(`(?m)^\s*SPATIAL_SHA_.*$`).FindAllString(string(b), -1) {
+		if !fingerprintRE.MatchString(l) {
+			t.Errorf("install-server.sh has %q, which is not SPATIAL_SHA_v<major>_<minor>_<patch>_linux_<amd64|arm64>=<sha256>", l)
+		}
 	}
 	out := map[string]string{}
 	for _, m := range fingerprintRE.FindAllStringSubmatch(string(b), -1) {
@@ -268,6 +279,9 @@ func TestServerSpatial_aFreshInstallPutsItWhereDoctorLooks(t *testing.T) {
 			if strings.Contains(r.out, "!  ") {
 				t.Errorf("a clean install printed a warning:\n%s", r.out)
 			}
+			if !strings.Contains(r.file(t, "var/log/dbtrail-install.log"), "\n== spatial extension ==\n") {
+				t.Errorf("the install log has no line where the step starts")
+			}
 			if strings.Contains(r.out, "not downloaded again") {
 				t.Errorf("handled the one DuckDB both programs link twice:\n%s", r.out)
 			}
@@ -330,7 +344,7 @@ func TestServerSpatial_eachProgramCounts(t *testing.T) {
 
 	// The services' program on a DuckDB with no SHA-256 here.
 	r = mustInstall(t, newServerRoot(t), "STUB_BINDINGS="+other, "STUB_BINDINGS_CLI="+goModBindings(t))
-	says = "DBTrail 0.130.0 links DuckDB " + engineOf(t, other) + ", and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added. An installer that knows DuckDB " + engineOf(t, other) + " is needed: the one published with v0.130.0, https://raw.githubusercontent.com/dbtrail/dbtrail/v0.130.0/install-server.sh, if it is newer than this one."
+	says = "DBTrail 0.130.0 links DuckDB " + engineOf(t, other) + ", and this installer has no SHA-256 of DuckDB's spatial extension for that version, so it was not added. An installer that knows DuckDB " + engineOf(t, other) + " is needed; the one published with v0.130.0 is https://raw.githubusercontent.com/dbtrail/dbtrail/v0.130.0/install-server.sh."
 	if !strings.Contains(r.out, says) {
 		t.Errorf("does not say %q:\n%s", says, r.out)
 	}
@@ -435,7 +449,7 @@ func TestServerSpatial_unusedBuildsAreRemoved(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(filepath.Dir(old))); err == nil {
 		t.Errorf("the build for v1.4.9 is still there")
 	}
-	if !strings.Contains(r.out, "removed /var/lib/dbtrail-duckdb/v1.4.9: no DBTrail program here links DuckDB v1.4.9") {
+	if !strings.Contains(r.out, "removed /var/lib/dbtrail-duckdb/v1.4.9: none of the programs DBTrail's packages put in /usr/bin links DuckDB v1.4.9") {
 		t.Errorf("does not say it removed it:\n%s", r.out)
 	}
 	if _, err := os.Stat(notes); err != nil {
@@ -473,6 +487,12 @@ func TestServerSpatial_failuresNeverStopTheInstall(t *testing.T) {
 			r := mustInstall(t, newServerRoot(t), c.env...)
 			if !strings.Contains(r.out, "!  ") || !strings.Contains(r.out, c.says) {
 				t.Errorf("no warning saying %q:\n%s", c.says, r.out)
+			}
+			// The step's warnings scroll away before the end, which repeats
+			// that there are some, after the step and before the next steps.
+			_, after, _ := strings.Cut(r.out, "==> Adding DuckDB's spatial extension")
+			if i, j := strings.Index(after, spatialSummary), strings.Index(after, "is up, as services of this machine"); i < 0 || j < 0 || i > j || strings.Count(r.out, spatialSummary) != 1 {
+				t.Errorf("the end does not say once, before the next steps, that the step warned:\n%s", r.out)
 			}
 			if c.later && (!strings.Contains(r.out, spatialLater) || !strings.Contains(r.out, spatialFile)) {
 				t.Errorf("the warning does not say how to add it later:\n%s", r.out)
@@ -720,7 +740,7 @@ func TestServerSpatial_theFolder(t *testing.T) {
 		root := newServerRoot(t)
 		os.MkdirAll(filepath.Join(root, "var/lib"), 0o755)
 		r := mustInstall(t, root, "STUB_FOREIGN=/var/lib")
-		if !strings.Contains(r.out, "/var/lib is not a folder only root can change (owner uid 1234, mode 755, directory), so DuckDB's spatial extension was not put in /var/lib/dbtrail-duckdb.") {
+		if !strings.Contains(r.out, "/var/lib is not a folder only root can change (owner uid 1234, mode 755), so DuckDB's spatial extension was not put in /var/lib/dbtrail-duckdb.") {
 			t.Errorf("no refusal:\n%s", r.out)
 		}
 		if r.exists(spatialBase) {

@@ -92,14 +92,16 @@ func TestSharedFolderOrder(t *testing.T) {
 			t.Fatalf("BaseDir = %q, %q; want the home folder", d, from)
 		}
 	})
+	// The installer refuses a link there, so the reader does not use one:
+	// the two never disagree about which folder is the shared one.
 	t.Run("a link to a folder", func(t *testing.T) {
 		l := filepath.Join(root, "link")
 		if err := os.Symlink(shared, l); err != nil {
 			t.Fatal(err)
 		}
-		useShared(t, l)
-		if d, from, _ := BaseDir(""); d != l || from != "the shared folder "+l {
-			t.Fatalf("BaseDir = %q, %q; want %s", d, from, l)
+		home := useShared(t, l)
+		if d, from, _ := BaseDir(""); d != filepath.Join(home, ".duckdb", "extensions") || from != FromHome {
+			t.Fatalf("BaseDir = %q, %q; want the home folder, not the link", d, from)
 		}
 	})
 	t.Run("HOME moved to a temporary folder", func(t *testing.T) {
@@ -139,7 +141,7 @@ func TestSharedFolderProbe(t *testing.T) {
 	p := filepath.Join(shared, "v1.5.6", "linux_arm64", "spatial.duckdb_extension")
 
 	r := Probe("spatial", Options{Engine: arm})
-	want := "not installed: looked for " + p + "; DBTrail's installer adds it to this folder, for the DuckDB version of each DBTrail program on the machine; run it again to add it; folder from the shared folder " + shared
+	want := "not installed: looked for " + p + "; DBTrail's installer without Docker puts the build for DuckDB v1.5.6 on linux_arm64 in this folder only for the programs of its packages, in /usr/bin, and only when it knows that DuckDB version; folder from the shared folder " + shared
 	if r.State != StateMissing || r.Summary() != want {
 		t.Errorf("missing:\n got %s\nwant %s", r.Summary(), want)
 	}
@@ -168,5 +170,43 @@ func TestSharedFolderOutOfReach(t *testing.T) {
 	r := Probe("spatial", Options{Engine: arm})
 	if r.State != StateUnreadable || !strings.Contains(r.Reason, "the folder "+closed+" does not let this user in") {
 		t.Errorf("Probe = %+v", r)
+	}
+}
+
+// The shared folder, once it is there, is where the file is looked for even
+// when it holds nothing for this engine and the home folder has the file:
+// it is where the installer would put it, and one place to look is easier
+// to explain than two. Deliberate, so pinned.
+func TestSharedFolderWinsWhenEmpty(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "dbtrail-duckdb")
+	os.Mkdir(shared, 0o755)
+	home := useShared(t, shared)
+	extFile(t, filepath.Join(home, ".duckdb", "extensions", "v1.5.6", "linux_arm64", "spatial.duckdb_extension"), 4096, "4", "linux_arm64", "v1.5.6", "CPP")
+	r := Probe("spatial", Options{Engine: arm})
+	if r.State != StateMissing || r.From != "the shared folder "+shared {
+		t.Errorf("Probe = %s; want missing from the shared folder", r.Summary())
+	}
+}
+
+// A link or a file where the shared folder goes is not used, and when the
+// file is then missing from the home folder the probe says why that folder
+// was not the shared one.
+func TestSharedFolderIgnoredIsSaid(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	os.Mkdir(real, 0o755)
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "file")
+	os.WriteFile(file, []byte("x"), 0o644)
+	for dir, why := range map[string]string{link: link + " is a link, so it was not used", file: file + " is not a folder, so it was not used"} {
+		useShared(t, dir)
+		r := Probe("spatial", Options{Engine: arm})
+		if r.State != StateMissing || r.From != FromHome || r.Reason != why {
+			t.Errorf("Probe = %+v; want missing from HOME because %q", r, why)
+		}
+		t.Logf("doctor and status say: %s", r.Summary())
 	}
 }

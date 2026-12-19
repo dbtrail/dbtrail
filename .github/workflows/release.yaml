@@ -139,7 +139,12 @@ jobs:
       # this tag gets a warning instead of the extension. Downloads about
       # 28 MB per line from extensions.duckdb.org.
       - name: The spatial extension's SHA-256 lines match DuckDB's files
-        run: go test -tags spatial_fingerprints ./test/installer/ -run TestSpatialFingerprintsMatchDuckDB -count=1 -v
+        # The grep: a renamed test, or a lost build tag, would otherwise run
+        # nothing and pass.
+        run: |
+          set -o pipefail
+          go test -tags spatial_fingerprints ./test/installer/ -run '^TestSpatialFingerprintsMatchDuckDB$' -count=1 -v | tee /tmp/spatial-fingerprints.log
+          grep -q -- '--- PASS: TestSpatialFingerprintsMatchDuckDB ' /tmp/spatial-fingerprints.log || { echo "TestSpatialFingerprintsMatchDuckDB did not run and pass" >&2; exit 1; }
 
       # Always, whoever vouched for the tree: the Helm chart in this tag must
       # install this release. The release commit sets Chart.yaml's version

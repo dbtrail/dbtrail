@@ -22,7 +22,11 @@ import (
 // release workflow, before anything is published, and by hand after adding
 // a line:
 //
-//	go test -tags spatial_fingerprints ./test/installer/ -run TestSpatialFingerprintsMatchDuckDB -count=1 -v
+//	go test -tags spatial_fingerprints ./test/installer/ -run '^TestSpatialFingerprintsMatchDuckDB$' -count=1 -v
+//
+// ci.yml runs it too, nightly and on main, and on a pull request that
+// changes install-server.sh: DuckDB may publish a new build of the extension
+// for a version it already has.
 func TestSpatialFingerprintsMatchDuckDB(t *testing.T) {
 	client := &http.Client{Timeout: 5 * time.Minute}
 	for key, want := range fingerprints(t) {
@@ -58,7 +62,10 @@ func TestSpatialFingerprintsMatchDuckDB(t *testing.T) {
 				t.Errorf("install-server.sh has %s for DuckDB %s on %s; DuckDB's file unpacks to %s", want, version, plat, got)
 			}
 			footer, err := os.ReadFile(filepath.Join("..", "..", "internal", "duckdbext", "testdata", "spatial-"+version+"-"+plat+".footer"))
-			if err == nil && string(footer) != string(tail) {
+			switch {
+			case err != nil:
+				t.Errorf("internal/duckdbext/testdata has no footer for this line (%v): add the last 512 bytes of the unpacked file there", err)
+			case string(footer) != string(tail):
 				t.Errorf("the last 512 bytes of DuckDB's file are not internal/duckdbext/testdata's")
 			}
 		})

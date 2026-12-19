@@ -20,7 +20,18 @@
 // readable by every account, so the services (user bintrail), root and a
 // terminal user all find the same file with nothing to configure. It is
 // looked at on every call, never cached, so a process started before the
-// installer made it finds it without a restart.
+// installer made it finds it without a restart. When it is there it wins over
+// the home folder even if it holds nothing for this engine: the probe then
+// says the file is missing from it, which is where the installer would put
+// it. A link, or anything but a folder, is not used (the installer refuses
+// such a folder too), and the probe says so when the file is then missing
+// from the home folder.
+//
+// For whatever comes to LOAD an extension from here: set DuckDB's
+// extension_directory to BaseDir() for that load only, never as the
+// session's general extension folder. httpfs and the other extensions DuckDB
+// installs on its own would then be written to, and looked for in, a folder
+// that only root may change.
 //
 // A SQL worker (internal/sqlsandbox) runs with a scrubbed environment that
 // keeps HOME but drops DirEnv, so whatever loads an extension there must
@@ -84,17 +95,15 @@ func SetSystemDir(dir string) (previous string) {
 }
 
 // sharedDir is the shared folder and true when BaseDir uses it: it is a
-// folder, or it is there and this user may not look at it (the probe then
-// says so, naming the folder that keeps it out). Anything else in its place,
-// or nothing, and the home folder is used.
+// folder (not a link to one), or it is there and this user may not look at
+// it (the probe then says so, naming the folder that keeps it out).
+// Anything else in its place, or nothing, and the home folder is used.
 func sharedDir() (string, bool) {
-	systemDir.Lock()
-	dir := systemDir.dir
-	systemDir.Unlock()
+	dir := sharedPath()
 	if dir == "" {
 		return "", false
 	}
-	fi, err := os.Stat(dir)
+	fi, err := os.Lstat(dir)
 	switch {
 	case err == nil:
 		return dir, fi.IsDir()
@@ -102,6 +111,31 @@ func sharedDir() (string, bool) {
 		return "", false
 	}
 	return dir, true
+}
+
+func sharedPath() string {
+	systemDir.Lock()
+	defer systemDir.Unlock()
+	return systemDir.dir
+}
+
+// sharedIgnored says why the shared folder, which is there, was not used:
+// "" when it is not there or was used.
+func sharedIgnored() string {
+	dir := sharedPath()
+	if dir == "" {
+		return ""
+	}
+	fi, err := os.Lstat(dir)
+	switch {
+	case err != nil:
+		return ""
+	case fi.Mode()&os.ModeSymlink != 0:
+		return dir + " is a link, so it was not used"
+	case !fi.IsDir():
+		return dir + " is not a folder, so it was not used"
+	}
+	return ""
 }
 
 // envOrigin is what a value of DirEnv is said to come from when the caller
@@ -468,7 +502,14 @@ func missingReason(path string, l location) string {
 		return "it is a link to " + target + ", which does not exist"
 	}
 	if strings.HasPrefix(l.from, FromSystem+" ") {
-		return "DBTrail's installer adds it to this folder, for the DuckDB version of each DBTrail program on the machine; run it again to add it"
+		// Not "run the installer again": it adds the file only for the
+		// programs its packages put in /usr/bin, and only for a DuckDB
+		// version it has the SHA-256 of, so for a program built elsewhere, or
+		// linking a DuckDB it does not know, a re-run adds nothing.
+		return fmt.Sprintf("DBTrail's installer without Docker puts the build for DuckDB %s on %s in this folder only for the programs of its packages, in /usr/bin, and only when it knows that DuckDB version", l.engine.Version, l.engine.Platform)
+	}
+	if l.from == FromHome {
+		return sharedIgnored()
 	}
 	if l.from != FromHome {
 		if li, err := os.Lstat(l.base); err == nil && li.Mode()&os.ModeSymlink != 0 {
