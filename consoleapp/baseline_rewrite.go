@@ -587,9 +587,12 @@ func (s *baselineSupervisor) rewriteNoFolderOnce(req refreshRequest) {
 
 // rewriteJobBootLine is the line watch prints at startup when the job is
 // asked for and cannot run on any server, "" otherwise.
+// rewriteJobFlag is the watch flag that turns the job on, spelled once.
+const rewriteJobFlag = "baseline-rewrite-job"
+
 func rewriteJobBootLine(rewriteJob, tableDeltas bool) string {
 	if rewriteJob && !tableDeltas {
-		return "--baseline-rewrite-job is on but table deltas are off, so no table is rewritten outside the refresh; it needs --baseline-table-deltas"
+		return "--" + rewriteJobFlag + " is on but table deltas are off, so no table is rewritten outside the refresh; it needs table deltas on"
 	}
 	return ""
 }

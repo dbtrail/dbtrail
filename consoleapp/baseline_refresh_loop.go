@@ -2372,7 +2372,7 @@ func startBaselineRefreshLoop(ctx context.Context, reg *console.Registry, sup *b
 		// Unreachable from watch.go, which builds the supervisor whenever this
 		// interval is set. Kept so a future caller that forgets fails loudly
 		// instead of running a console with a flag that is silently inert.
-		return fmt.Errorf("internal: --baseline-refresh-interval was set without a baseline supervisor")
+		return fmt.Errorf("internal: --baseline-refresh-interval was set without a snapshot supervisor")
 	}
 	targets, skipped, shared := baselineRefreshTargets(registryEntries(reg), globalDSN, globalBaselineDir)
 	logSkippedRefreshTargets(skipped, shared)

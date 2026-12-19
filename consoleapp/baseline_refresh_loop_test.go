@@ -87,7 +87,7 @@ func TestStartBaselineRefreshLoop_startupContract(t *testing.T) {
 	}{
 		{"disabled by default", sup, "", "", "", ""},
 		{"unparseable interval", sup, "sometimes", "d", "/b", "--baseline-refresh-interval"},
-		{"no supervisor wired", nil, "6h", "d", "/b", "without a baseline supervisor"},
+		{"no supervisor wired", nil, "6h", "d", "/b", "without a snapshot supervisor"},
 		{"nothing refreshable yet: warns, starts anyway", sup, "6h", "", "", ""},
 		{"configured", sup, "6h", "dsn", "/b", ""},
 		// The wiring, not the parser: minutes reach the loop only because the
