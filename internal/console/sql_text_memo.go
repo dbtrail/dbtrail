@@ -287,6 +287,20 @@ func sqlTextScriptDigest(script string, postgresRules bool) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// sqlTextWithoutHeader is script from its first line that is neither empty
+// nor a comment.
+func sqlTextWithoutHeader(script string) string {
+	rest := script
+	for rest != "" {
+		line, after, _ := strings.Cut(rest, "\n")
+		if t := strings.TrimSpace(line); t != "" && !strings.HasPrefix(t, "--") {
+			return rest
+		}
+		rest = after
+	}
+	return ""
+}
+
 // sqlTextKey is one check's key: the script's digest, the check, and its
 // view's files. Each part is written with its length, so no two lists of
 // parts write the same bytes.
