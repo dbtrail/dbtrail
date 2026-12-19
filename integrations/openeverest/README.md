@@ -80,6 +80,13 @@ Build the image (from this directory):
 docker build -t <registry>/openeverest-plugin:0.1.0 .
 ```
 
+Each DBTrail release tag from the first one after v0.172.0 also publishes
+the image, `ghcr.io/dbtrail/openeverest-plugin:<X.Y.Z>` (amd64 and arm64),
+and the chart, `oci://ghcr.io/dbtrail/charts/plugin-dbtrail` version
+`<X.Y.Z>`, which installs that image
+(`.github/workflows/openeverest-plugin-publish.yml`). The entry for the
+OpenEverest hub, and how to submit it, are in [`hub/`](hub/SUBMITTING.md).
+
 ### PostgreSQL
 
 DBTrail installed with `deploy/helm/dbtrail-postgres`. The tab checks

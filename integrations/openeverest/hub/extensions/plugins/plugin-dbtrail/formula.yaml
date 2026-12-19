@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=../../../schemas/formula-v1.json
+apiVersion: hub.openeverest.io/v1
+kind: Extension
+
+metadata:
+  name: plugin-dbtrail
+  type: plugin
+  displayName: "DBTrail"
+  icon: ./dbtrail-icon.svg
+  description: |
+    Adds a DBTrail tab to the page of a MySQL, MariaDB or PostgreSQL instance.
+    It shows whether DBTrail records the database, the state of that capture,
+    and which database settings capture needs. It only reads: it changes
+    nothing in the database or in DBTrail. Prototype for OpenEverest
+    2.0.0-alpha.1.
+  categories:
+    - database
+  keywords:
+    - dbtrail
+    - change-history
+    - mysql
+    - mariadb
+    - postgresql
+  homepage: https://dbtrail.com
+  sourceRepo: https://github.com/dbtrail/dbtrail
+  license: Apache-2.0
+  maturity: alpha
+  maintainers:
+    - name: "DBTrail"
+      github: "dbtrail"
+
+spec:
+  plugin:
+    contributes:
+      ui: true
+      backend: true
+      cli: false
+    extensionPoints:
+      - clusterDetailTab
+
+  artifacts:
+    chart:
+      defaultChannel: stable
+      channels:
+        stable:
+          ref: oci://ghcr.io/dbtrail/charts/plugin-dbtrail
+          version: "0.173.0"
+
+  install:
+    prerequisites:
+      - name: DBTrail
+        description: "DBTrail 0.172.0 or later, installed with its Helm chart, and its read-only monitoring token copied into everest-system as the Secret dbtrail-monitoring. Without DBTrail the tab only checks the database's settings."
+        installUrl: https://github.com/dbtrail/dbtrail/blob/main/integrations/openeverest/README.md
+    helm:
+      releaseName: plugin-dbtrail
+      namespace: everest-system
