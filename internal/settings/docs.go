@@ -552,6 +552,20 @@ var docs = map[string]Doc{
 		Example: "/run/secrets/monitoring_token",
 		ReadBy:  "watch, serve",
 	},
+	"BINTRAIL_CONSOLE_HISTORY_TOKEN": {
+		Group:   "console",
+		Text:    "A token for a program that shows change history and writes undo SQL, sent as a bearer token. It reads row data (the before and after values of every change) for every registered server, on a fixed list of routes: GET /api/servers, /api/events, /api/events/head, /api/schema-changes, /api/schemas, /api/coverage and POST /api/recover, which writes SQL and never runs it. Every other request gets 403. The program picks the server with the X-Bintrail-Server header, and with no header it reads the default server. Refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start. When it equals console-token, console-monitoring-token or the managed MCP token, the web interface does not start, and under watch neither does capture. A value that cannot be used is a startup warning and the token stays off. Secret.",
+		Default: "none: no history token",
+		Example: "REPLACE_WITH_A_LONG_RANDOM_TOKEN",
+		ReadBy:  "watch, serve",
+	},
+	"BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE": {
+		Group:   "console",
+		Text:    "File that holds console-history-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start, so rotating the Secret takes effect at the next restart. A file that cannot be used is a startup warning and the history token stays off.",
+		Default: "none",
+		Example: "/run/secrets/history_token",
+		ReadBy:  "watch, serve",
+	},
 	"BINTRAIL_CONSOLE_URL": {
 		Group:   "console",
 		Text:    "The address people actually open the web interface at, when it is not the address it listens on (for example a container listening on 8090 behind a different published port). It only changes the address printed in the startup message; nothing listens, redirects or builds links from it.",

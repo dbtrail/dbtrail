@@ -193,8 +193,22 @@ var monitoringRefusedRoutes = []monitoringRefusal{
 //     "a/b". The decoded path alone would count it as six segments and let
 //     it through.
 func monitoringRouteRefusal(u *url.URL) (monitoringRefusal, bool) {
-	decoded := strings.Split(strings.Trim(u.Path, "/"), "/")
-	var routed []string
+	decoded, routed := pathReadings(u)
+	for _, rr := range monitoringRefusedRoutes {
+		if segmentsMatch(rr.pattern, decoded) || segmentsMatch(rr.pattern, routed) {
+			return rr, true
+		}
+	}
+	return monitoringRefusal{}, false
+}
+
+// pathReadings returns the two readings of a request path that
+// monitoringRouteRefusal describes: the decoded path split on slashes, and
+// the escaped path split on real slashes with each segment then unescaped
+// (how http.ServeMux matches). Both drop leading and trailing slashes, like
+// permForRoute.
+func pathReadings(u *url.URL) (decoded, routed []string) {
+	decoded = strings.Split(strings.Trim(u.Path, "/"), "/")
 	for _, seg := range strings.Split(strings.Trim(u.EscapedPath(), "/"), "/") {
 		s, err := url.PathUnescape(seg)
 		if err != nil {
@@ -202,12 +216,7 @@ func monitoringRouteRefusal(u *url.URL) (monitoringRefusal, bool) {
 		}
 		routed = append(routed, s)
 	}
-	for _, rr := range monitoringRefusedRoutes {
-		if segmentsMatch(rr.pattern, decoded) || segmentsMatch(rr.pattern, routed) {
-			return rr, true
-		}
-	}
-	return monitoringRefusal{}, false
+	return decoded, routed
 }
 
 // monitoringPermissionMessage is authzMiddleware's 403 for the monitoring

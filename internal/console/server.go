@@ -100,6 +100,20 @@ type Config struct {
 	// variable, the file its _FILE variable names, the dbtrail.cnf key), for
 	// New's refusals to start. "" names BINTRAIL_CONSOLE_MONITORING_TOKEN.
 	MonitoringTokenSource string
+	// HistoryToken is an OPT-IN credential for a program that shows change
+	// history and generates undo SQL (history_token.go): accepted as a Bearer
+	// on a fixed list of /api routes only. It reads row data for every
+	// registered server. Empty turns it off. New refuses a value equal to
+	// Token, the managed MCP token, the local token or MonitoringToken, and
+	// one with spaces or line breaks. It is not a credential for the bind
+	// policy.
+	HistoryToken string
+	// HistoryTokenProblem is why a history token that was set is off, the
+	// same as MonitoringTokenProblem.
+	HistoryTokenProblem string
+	// HistoryTokenSource names where HistoryToken was read from, for New's
+	// refusals to start. "" names BINTRAIL_CONSOLE_HISTORY_TOKEN.
+	HistoryTokenSource string
 	// LocalAccessPath, when set, makes New write a LocalAccess file there: a
 	// token generated for this run plus the address to reach it, for commands
 	// on this machine (see LocalAccess). Empty writes nothing and accepts no
@@ -614,6 +628,13 @@ type Server struct {
 	monitoringProblem string
 	// monitoringOffWarn limits noteUnmatchedBearer to one line a minute.
 	monitoringOffWarn warnGate
+	// history is the history token, nil when none is set. Written once by
+	// New, read-only afterwards.
+	history *historyToken
+	// historyProblem is Config.HistoryTokenProblem; written by New only.
+	historyProblem string
+	// historyOffWarn limits noteUnmatchedBearerHistory to one line a minute.
+	historyOffWarn warnGate
 	// localToken is the LocalAccess token of this run, accepted by
 	// tokenMiddleware only while localAccessPath, the file it was written to,
 	// is set; both "" when there is none.
@@ -989,6 +1010,17 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, monitoringStartError(cfg.MonitoringTokenSource, err)
 	}
+	// The history token, checked the same way and for the same reasons. Equal
+	// to the monitoring token is refused too: the monitoring token is checked
+	// first in tokenMiddleware, so the history program would get 403 on every
+	// call with nothing saying why.
+	history, err := newHistoryToken(cfg.HistoryToken, token)
+	if err != nil {
+		return nil, historyStartError(cfg.HistoryTokenSource, err)
+	}
+	if history.sameAs(monitoring) {
+		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsMonitoringToken)
+	}
 	// A missing auth file is the EXPECTED first-run state (browser setup creates
 	// it). Only warn about a missing explicit --auth-file when setup is NOT the
 	// path — i.e. a token is configured (password login genuinely disabled until
@@ -1038,6 +1070,8 @@ func New(cfg Config) (*Server, error) {
 		token:                   token,
 		monitoring:              monitoring,
 		monitoringProblem:       cfg.MonitoringTokenProblem,
+		history:                 history,
+		historyProblem:          cfg.HistoryTokenProblem,
 		denyTables:              cfg.DenyTables,
 		redactCols:              cfg.RedactColumns,
 		profileActive:           profileActive,
@@ -1097,6 +1131,9 @@ func New(cfg Config) (*Server, error) {
 	// whose tools serve row data. Refused like the access-token case.
 	if s.monitoring != nil && s.managedTok.digestEquals(s.monitoring.sum[:]) {
 		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsMCPToken)
+	}
+	if s.history != nil && s.managedTok.digestEquals(s.history.sum[:]) {
+		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsMCPToken)
 	}
 	s.cm.hideBoot = cfg.HideBoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
@@ -1206,6 +1243,9 @@ func New(cfg Config) (*Server, error) {
 	// access, so the same refusal as for the access token applies.
 	if s.localToken != "" && s.monitoring.matches(s.localToken) {
 		return nil, monitoringStartError(cfg.MonitoringTokenSource, errMonitoringTokenIsLocalToken)
+	}
+	if s.localToken != "" && s.history.matches(s.localToken) {
+		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsLocalToken)
 	}
 	return s, nil
 }

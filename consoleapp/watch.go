@@ -95,6 +95,9 @@ var (
 	upMonitoringToken       string // BINTRAIL_CONSOLE_MONITORING_TOKEN(_FILE); no flag
 	upMonTokenProblem       string // why a set monitoring token is off
 	upMonTokenSource        string // where the monitoring token was read from
+	upHistoryToken          string // BINTRAIL_CONSOLE_HISTORY_TOKEN(_FILE); no flag
+	upHistTokenProblem      string // why a set history token is off
+	upHistTokenSource       string // where the history token was read from
 	upConsoleBaselineDir    string
 	upConsoleBaselineS3     string
 	upConsoleBaselineRetain string
@@ -1371,6 +1374,9 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	// value that cannot be used is warned about and left off; this process
 	// captures, and must not stop over it (readMonitoringToken).
 	upMonitoringToken, upMonTokenSource, upMonTokenProblem = resolveMonitoringToken()
+	// The history token, the same way: environment or file only, and a value
+	// that cannot be used leaves it off without stopping capture.
+	upHistoryToken, upHistTokenSource, upHistTokenProblem = resolveHistoryToken()
 	if !cmd.Flags().Changed("baseline-dir") {
 		if v := os.Getenv("BINTRAIL_CONSOLE_BASELINE_DIR"); v != "" {
 			upConsoleBaselineDir = v
@@ -2517,6 +2523,9 @@ type consoleOpts struct {
 	MonitoringTokenProblem string
 	// MonitoringTokenSource is console.Config.MonitoringTokenSource.
 	MonitoringTokenSource string
+	// HistoryToken, HistoryTokenProblem and HistoryTokenSource are the
+	// console.Config fields of the same names (history_token.go).
+	HistoryToken, HistoryTokenProblem, HistoryTokenSource string
 	// FillsCopyMirrors is console.Config.FillsCopyMirrors.
 	FillsCopyMirrors bool
 	// CopyMirror is console.Config.CopyMirror.
@@ -2556,6 +2565,9 @@ func upConsoleOpts() consoleOpts {
 		// Why a monitoring token that was set is off, and where it was read.
 		MonitoringTokenProblem: upMonTokenProblem,
 		MonitoringTokenSource:  upMonTokenSource,
+		HistoryToken:           upHistoryToken,
+		HistoryTokenProblem:    upHistTokenProblem,
+		HistoryTokenSource:     upHistTokenSource,
 	}
 }
 
@@ -2644,6 +2656,10 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		MonitoringToken:        opts.MonitoringToken,
 		MonitoringTokenProblem: opts.MonitoringTokenProblem,
 		MonitoringTokenSource:  opts.MonitoringTokenSource,
+		// The history token (history_token.go).
+		HistoryToken:        opts.HistoryToken,
+		HistoryTokenProblem: opts.HistoryTokenProblem,
+		HistoryTokenSource:  opts.HistoryTokenSource,
 		// What this daemon's own capture watches (#1802).
 		BootCaptureFilter: bootCaptureFilter(),
 		// The Overview asks the source whether capture is caught up (#1794).
