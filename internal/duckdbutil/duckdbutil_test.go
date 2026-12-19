@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	_ "github.com/duckdb/duckdb-go/v2"
+
+	"github.com/dbtrail/dbtrail/internal/duckdbext"
 )
 
 // TestEnsureWritableHome: a usable $HOME is left untouched (the normal case),
@@ -29,6 +31,25 @@ func TestEnsureWritableHome(t *testing.T) {
 	fi, err := os.Stat(h)
 	if err != nil || !fi.IsDir() {
 		t.Errorf("a broken $HOME must be repointed at an existing directory, got %q (stat err %v)", h, err)
+	}
+}
+
+// TestEnsureWritableHomeTellsTheExtensionProbe (#3683): after HOME is moved
+// to the temporary folder, duckdbext.BaseDir refuses it, naming both folders,
+// instead of reporting a cache folder as where extensions are installed.
+func TestEnsureWritableHomeTellsTheExtensionProbe(t *testing.T) {
+	t.Cleanup(func() { duckdbext.NoteHomeMoved("", "") })
+	t.Setenv(duckdbext.DirEnv, "")
+	os.Unsetenv(duckdbext.DirEnv)
+	broken := filepath.Join(t.TempDir(), "does-not-exist")
+	t.Setenv("HOME", broken)
+	ensureWritableHome()
+	if os.Getenv("HOME") == broken {
+		t.Fatal("HOME was not moved")
+	}
+	_, _, err := duckdbext.BaseDir("")
+	if err == nil || !strings.Contains(err.Error(), "moved by this process") || !strings.Contains(err.Error(), broken) {
+		t.Fatalf("BaseDir() after the move: %v", err)
 	}
 }
 

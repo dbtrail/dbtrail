@@ -499,6 +499,17 @@
 # its own environment, never from this file.
 #duckdb-no-aws-ext = 1
 
+# The folder where DuckDB extension files are looked for, the same folder
+# DuckDB's own extension_directory setting names: a file is expected at
+# <folder>/<DuckDB version>/<platform>/<name>.duckdb_extension. It must be an
+# absolute path; a relative one, or one starting with ~, is refused. Today
+# only `bintrail doctor` and `bintrail status` read it, to say whether the
+# spatial extension file is there; nothing loads an extension from this folder
+# yet.
+# Default: ~/.duckdb/extensions of the user running the program.
+# Read by: bintrail (doctor, status).
+#duckdb-extension-dir = /var/lib/dbtrail/duckdb-extensions
+
 # The recover command refuses to write a reversal (undo) SQL script whose
 # estimated row data is bigger than this, so a recovery over large BLOB or
 # TEXT columns does not run the machine out of memory. 0 means no limit. The

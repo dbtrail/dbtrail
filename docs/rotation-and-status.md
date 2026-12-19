@@ -733,7 +733,7 @@ Total events (est.): 987654
 
 **Restore Coverage** follows the Archives section: the earliest/latest indexed event, live + archived event totals, the **index size** on disk (`binlog_events`), and the schema-change count.
 
-**Summary** (printed last, when `index_state` has rows) — groups files by server identity and aggregates counts:
+**Summary** (when `index_state` has rows) — groups files by server identity and aggregates counts:
 
 ```
 === Summary ===
@@ -749,6 +749,16 @@ Server (unknown)
 Files with a NULL `bintrail_id` are grouped under `Server (unknown)`. This is common when a shared index database receives files from multiple DBTrail instances (e.g. one per replica), or when upgrading from a version predating the server identity feature.
 
 The row counts in the partitions section are **estimates** from `information_schema.PARTITIONS.TABLE_ROWS`. InnoDB doesn't maintain exact row counts, so these are good approximations for capacity planning but not for exact totals. For turning these estimates into a disk forecast, see [Capacity Planning](./capacity.md).
+
+**DuckDB extensions (this machine)** (printed by `bintrail status`, not by `bintrail-pg status`) says whether DuckDB's `spatial` extension file is on the machine where the command runs, and where it looked:
+
+```
+=== DuckDB extensions (this machine) ===
+  spatial: not installed: looked for /home/dbtrail/.duckdb/extensions/v1.5.6/linux_arm64/spatial.duckdb_extension; folder from HOME
+  Nothing in this version loads them; listed for information only.
+```
+
+The folder is DuckDB's own layout: `~/.duckdb/extensions/<DuckDB version>/<platform>/`, or the same layout under the folder set by `duckdb-extension-dir` in `dbtrail.cnf` or `BINTRAIL_DUCKDB_EXTENSION_DIR` (an absolute path); the line then says which of the two set it. The check reads only the last 512 bytes of the file, where DuckDB records the platform and the DuckDB version the extension was built for. It downloads nothing and loads nothing. A file built for another platform is reported as one that cannot be loaded, and so is one built for another DuckDB version, except for extensions on DuckDB's stable C API, whose version DuckDB compares by its own rules (the line says it was not compared). The JSON output carries the same result under `duckdb_extensions`. `bintrail doctor` prints the same finding as a line of its own (`DuckDB spatial extension`), as a pass when the file is there and a skipped line otherwise: the Passed or the Skipped count goes up by one, and the warning count and the exit code do not change. Both describe the machine and the user that ran the command, which is not always the machine that runs DBTrail.
 
 ---
 

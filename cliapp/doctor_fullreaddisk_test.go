@@ -51,8 +51,8 @@ func TestDoctorFullReadDiskWiring(t *testing.T) {
 	if expiry := strings.Index(out, doctor.SnapshotExpiryCheckName); expiry < 0 || expiry > strings.Index(out, doctor.FullReadDiskCheckName) {
 		t.Fatalf("the snapshot expiry check is missing or printed after the disk check:\n%s", out)
 	}
-	if n := len(doctorOptInChecks("", "", 0, "", badDSN, "")); n != 1 {
-		t.Fatalf("%d opt-in checks with no flags, want the disk check alone", n)
+	if n := len(doctorOptInChecks("", "", 0, "", badDSN, "")); n != 2 {
+		t.Fatalf("%d opt-in checks with no flags, want the disk check and the spatial extension line", n)
 	}
 }
 

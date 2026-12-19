@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/dbtrail/dbtrail/internal/duckdbext"
 	"github.com/dbtrail/dbtrail/internal/storage"
 )
 
@@ -66,6 +67,9 @@ func ensureWritableHome() {
 		}
 		dir = td
 	}
+	// Recorded first, so a probe for extension files (duckdbext.BaseDir)
+	// never reports this temporary folder as where extensions are installed.
+	duckdbext.NoteHomeMoved(os.Getenv("HOME"), dir)
 	if err := os.Setenv("HOME", dir); err != nil {
 		slog.Warn("duckdb: could not set HOME for extension install; S3 reads may fail", "dir", dir, "error", err)
 	}

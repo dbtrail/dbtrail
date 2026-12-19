@@ -405,6 +405,13 @@ var docs = map[string]Doc{
 		Example: "1",
 		ReadBy:  "every program that reads S3 through DuckDB: watch, serve, router, pg-router, bintrail, bintrail-pg, bintrail-mcp",
 	},
+	"BINTRAIL_DUCKDB_EXTENSION_DIR": {
+		Group:   "queries",
+		Text:    "The folder where DuckDB extension files are looked for, the same folder DuckDB's own extension_directory setting names: a file is expected at <folder>/<DuckDB version>/<platform>/<name>.duckdb_extension. It must be an absolute path; a relative one, or one starting with ~, is refused. Today only `bintrail doctor` and `bintrail status` read it, to say whether the spatial extension file is there; nothing loads an extension from this folder yet.",
+		Default: "~/.duckdb/extensions of the user running the program",
+		Example: "/var/lib/dbtrail/duckdb-extensions",
+		ReadBy:  "bintrail (doctor, status)",
+	},
 	"BINTRAIL_RECOVER_MAX_BYTES": {
 		Group:   "queries",
 		Text:    "The recover command refuses to write a reversal (undo) SQL script whose estimated row data is bigger than this, so a recovery over large BLOB or TEXT columns does not run the machine out of memory. 0 means no limit. The web interface has its own fixed limit and ignores this.",

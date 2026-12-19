@@ -163,12 +163,8 @@ func Origin(key string) string {
 	if v, ok := os.LookupEnv(key); !ok || v == "" {
 		return ""
 	}
-	option := key
-	if e, ok := settings.Lookup(key); ok {
-		option = e.Option()
-	}
-	if line, ok := FromOptionFile(key); ok {
-		return fmt.Sprintf("line %d of %s (%s)", line, optionFilePath, option)
+	if o, ok := OptionFileOrigin(key); ok {
+		return o
 	}
 	if FromEnvFile(key) {
 		if p := EnvFileUsed(); p != "" {
@@ -177,6 +173,23 @@ func Origin(key string) string {
 		return fmt.Sprintf("an env file (%s)", key)
 	}
 	return OriginEnvPrefix + key
+}
+
+// OptionFileOrigin is what Origin says for a value the option file set,
+// "line N of <file> (<option>)", whatever the value, empty included: Origin
+// says nothing about an empty value, because an empty variable is nothing
+// chosen (compose passes ${NAME:-}), but an empty line of the file is a
+// line someone wrote, and a caller that refuses it must be able to name it.
+func OptionFileOrigin(key string) (string, bool) {
+	line, ok := FromOptionFile(key)
+	if !ok {
+		return "", false
+	}
+	option := key
+	if e, ok := settings.Lookup(key); ok {
+		option = e.Option()
+	}
+	return fmt.Sprintf("line %d of %s (%s)", line, optionFilePath, option), true
 }
 
 // OriginEnvPrefix starts what Origin says for a value set in the

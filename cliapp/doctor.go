@@ -111,9 +111,18 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 // doctorOptInChecks are the checks `bintrail doctor` adds after the built-in
 // ones, in the order they print: the snapshot expiry check when
 // --baseline-s3 is given, then the full-read disk check, which is always
-// there (one skipped line without --staging-dir).
+// there (one skipped line without --staging-dir), then the line about
+// DuckDB's spatial extension file on this machine (#3683).
 func doctorOptInChecks(baselineS3, baselineRegion string, every time.Duration, stagingDir, sourceDSN, schemasCSV string) []func(context.Context) doctor.CheckResult {
-	return append(snapshotExpiryChecks(baselineS3, baselineRegion, every), fullReadDiskCheck(stagingDir, sourceDSN, schemasCSV))
+	return append(snapshotExpiryChecks(baselineS3, baselineRegion, every), fullReadDiskCheck(stagingDir, sourceDSN, schemasCSV), spatialExtensionCheck)
+}
+
+// spatialExtensionCheck is informational (#3683): PASS when the file is
+// there, SKIP otherwise, never a warning. It is added here and not in
+// doctor.Build, which also feeds `bintrail up` and the web interface, for the
+// same reason as the disk check: it describes the machine doctor runs on.
+func spatialExtensionCheck(context.Context) doctor.CheckResult {
+	return doctor.CheckSpatialExtension(probeSpatial())
 }
 
 // fullReadDiskCheck is the disk a full read needs (#2259; advisory, never
