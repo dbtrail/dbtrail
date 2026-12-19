@@ -241,6 +241,27 @@ kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | b
   program uses in `console.allowedHosts`: the web interface answers `403` to a
   name it does not know.
 
+**A token for a program that reads change history.** The key `history-token`
+of the Secret reads the change history of the databases DBTrail captures and
+writes the SQL that undoes a change, on a fixed list of routes
+([History token](../../../docs/console.md#history-token)). It reads row data for every
+server the web interface knows, so give it only to a program that sends
+`X-Bintrail-Server` with the id of the database it shows, on every request;
+without the header a request reads the default server. A program in the
+cluster takes it with a `secretKeyRef` to that key and sends it as
+`Authorization: Bearer <token>`. To read it:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d | grep . || { echo 'no history-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+```
+
+The chart makes it, keeps it and mounts it the same way as `monitoring-token`,
+and the same notes apply: an upgrade adds it and restarts `dbtrail-0`, the web
+interface reads it once at start, it is not set in `console.env`, and with
+`existingSecret` the key is optional. Give it a value of its own: helm install
+and upgrade refuse one that repeats a password or `monitoring-token` of the
+same Secret.
+
 ## Memory
 
 Each container has a memory limit (`resources` in `values.yaml`). Lower them

@@ -39,6 +39,26 @@ be read (helm install and upgrade); helm template and Argo CD cannot. */ -}}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- range $k := list "BINTRAIL_CONSOLE_HISTORY_TOKEN" "BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here: the web interface reads the history token from the key history-token of the Secret (existingSecret for one of yours)" $k) }}
+{{- end }}
+{{- end }}
+{{- /* The same for history-token, which reads row history: equal to a
+password or to monitoring-token, a program given one would hold the other.
+The web interface also refuses to start on a history token equal to the
+monitoring token; this says it before the pod starts. */ -}}
+{{- if .Values.existingSecret }}
+{{- $mine := (lookup "v1" "Secret" .Release.Namespace .Values.existingSecret).data | default dict }}
+{{- $hist := index $mine "history-token" | default "" | b64dec | trim }}
+{{- if $hist }}
+{{- range $k := list "index-password" "web-password" "port-password" "monitoring-token" }}
+{{- if eq $hist (index $mine $k | default "" | b64dec | trim) }}
+{{- fail (printf "existingSecret: the key history-token of the Secret %s is the same as its %s: a program given the history token would hold that one too. Give history-token a value of its own" $.Values.existingSecret $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if ne (include "dbtrail.portReplicas" .) "0" }}
 {{- if hasKey (.Values.router.env | default dict) "BINTRAIL_ROUTER_DRAIN_TIMEOUT" }}
 {{- fail "router.env: BINTRAIL_ROUTER_DRAIN_TIMEOUT is not set here with port.replicas: set port.drainTimeoutSeconds, which also gives the router pods the time to finish it" }}

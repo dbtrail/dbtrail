@@ -16,6 +16,9 @@ image:
 # Without existingSecret, such a tool also makes a new monitoring token each
 # time, and the web interface reads it only when dbtrail-0 starts: programs
 # get 401 until then.
+# history-token, the web interface's token for a program that reads change
+# history and writes undo SQL, is optional the same way, with the same
+# caveats.
 # With such a tool and port.replicas, name a Secret of yours in port.tlsSecret
 # as well.
 existingSecret: ""

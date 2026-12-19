@@ -238,6 +238,27 @@ kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | b
   program uses in `console.allowedHosts`: the web interface answers `403` to a
   name it does not know.
 
+**A token for a program that reads change history.** The key `history-token`
+of the Secret reads the change history of the databases DBTrail captures and
+writes the SQL that undoes a change, on a fixed list of routes
+([History token](console.md#history-token)). It reads row data for every
+server the web interface knows, so give it only to a program that sends
+`X-Bintrail-Server` with the id of the database it shows, on every request;
+without the header a request reads the default server. A program in the
+cluster takes it with a `secretKeyRef` to that key and sends it as
+`Authorization: Bearer <token>`. To read it:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d | grep . || { echo 'no history-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+```
+
+The chart makes it, keeps it and mounts it the same way as `monitoring-token`,
+and the same notes apply: an upgrade adds it and restarts `dbtrail-0`, the web
+interface reads it once at start, it is not set in `console.env`, and with
+`existingSecret` the key is optional. Give it a value of its own: helm install
+and upgrade refuse one that repeats a password or `monitoring-token` of the
+same Secret.
+
 **Several routers.** The web interface can read the status of every pod that
 serves the port and add them up: set `BINTRAIL_CONSOLE_ROUTER_URL` (and
 `BINTRAIL_CONSOLE_PG_ROUTER_URL` for PostgreSQL) to `dns+http://<service>:9091`,
@@ -485,7 +506,9 @@ an existing install to a Secret of yours, its `index-password` must be the one
 already in the `dbtrail` Secret: the history store took it on its first start
 and does not change it. The key `monitoring-token` is optional (the
 monitoring token above is then off); to add it:
-`--from-literal=monitoring-token="$(openssl rand -hex 32)"`.
+`--from-literal=monitoring-token="$(openssl rand -hex 32)"`. The key `history-token`
+is optional the same way:
+`--from-literal=history-token="$(openssl rand -hex 32)"`.
 
 The router's status token needs nothing: it is a file `dbtrail-0` makes on its
 volume, not something the chart renders, so every sync leaves it as it is.

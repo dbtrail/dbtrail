@@ -28,6 +28,11 @@ A read-only token for monitoring programs (GET /api/servers, sent as Authorizati
 
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.monitoring-token}' | base64 -d | grep . || { echo 'no monitoring-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
 
+A token for a program that reads change history and writes undo SQL. It reads the rows of every
+server, so give it only to a program that sends X-Bintrail-Server for the one it shows:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.history-token}' | base64 -d | grep . || { echo 'no history-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+
 PostgreSQL port, from the cluster: {{ .Release.Name }}-postgres.{{ .Release.Namespace }}.svc.cluster.local:5433.
 The password, then psql in a pod of its own:
 

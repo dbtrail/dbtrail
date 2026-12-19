@@ -145,6 +145,10 @@ spec:
             # ways, the web interface would turn the token off.
             - name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE
               value: /run/monitoring-token/monitoring-token
+            # The history token (change history and undo SQL), the same way
+            # from the Secret's key history-token.
+            - name: BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE
+              value: /run/history-token/history-token
           {{- with .Values.console.envFromSecret }}
           envFrom:
             - secretRef: {name: {{ . }}}
@@ -176,6 +180,7 @@ spec:
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
             - {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}
+            - {name: history-token, mountPath: /run/history-token, readOnly: true}
         {{- if not $replicas }}
         {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
         {{- end }}
@@ -199,6 +204,15 @@ spec:
             optional: true
             items:
               - {key: monitoring-token, path: monitoring-token}
+        # The history token, for the web interface only, optional the same
+        # way: without the key history-token the token is off.
+        - name: history-token
+          secret:
+            secretName: {{ include "dbtrail.secret" . }}
+            defaultMode: 0440
+            optional: true
+            items:
+              - {key: history-token, path: history-token}
         {{- if and $tls (not $replicas) }}
         {{- include "dbtrail.portTLSVolume" . | nindent 8 }}
         {{- end }}
