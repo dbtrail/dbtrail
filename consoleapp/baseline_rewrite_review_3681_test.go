@@ -3,11 +3,11 @@ package consoleapp
 import (
 	"context"
 	"errors"
-	"sync"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,7 +71,7 @@ func TestTriggerRefresh_aFailedAdoptionIsNotStagedAgain(t *testing.T) {
 			t.Error("the fold was handed no staged root")
 		}
 		return nil, []reconstruct.TableFailure{{Schema: "shop", Table: "orders", Err: fmt.Errorf("fold: %w",
-			&reconstruct.StagedAdoptionError{Schema: "shop", Table: "orders", ChainStart: chainStart, Seq: 1, Err: errors.New("pair 0 cannot be written")})}},
+				&reconstruct.StagedAdoptionError{Schema: "shop", Table: "orders", ChainStart: chainStart, Seq: 1, Err: errors.New("pair 0 cannot be written")})}},
 			errors.New("1 table failed")
 	}
 	req.TableDeltas = false
