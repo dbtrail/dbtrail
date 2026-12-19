@@ -1,0 +1,1 @@
+- Baseline rewrite (#3681, step 4a): one rule decides when a table's chain is due for a rewrite outside the refresh, and a rewrite that could never be used is not planned. Nothing runs it yet.

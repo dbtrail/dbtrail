@@ -586,7 +586,7 @@ func TestStageRewrite_writerRoundTrip_3681(t *testing.T) {
 		}
 		return os.WriteFile(kept, b, 0o644)
 	}
-	dir, plan, err := planAndStage(t, second, pkColsIntID(), t0.Add(time.Hour), stages)
+	dir, plan, err := planAndStage(t, second, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err != nil {
 		t.Errorf("stage: %v", err)
 	}

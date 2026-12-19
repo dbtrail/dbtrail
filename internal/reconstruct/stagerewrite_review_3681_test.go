@@ -37,7 +37,7 @@ func TestStageRewrite_baseIntegrity_3681(t *testing.T) {
 		t.Fatal(err)
 	}
 	baselineintegrity.ForgetVerified()
-	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestStageRewrite_anotherChainUnderTheSameName_3681(t *testing.T) {
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	base := stageZooChain(t, root, t0, nil)
-	dir, plan, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
+	dir, plan, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestStageRewrite_quietRefreshKeepsTheStage_3681(t *testing.T) {
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	s1 := stageZooChain(t, root, t0, nil)
-	dir, plan1, err := planAndStage(t, s1, pkColsIntID(), t0.Add(time.Hour), stages)
+	dir, plan1, err := planAndStage(t, s1, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestStageRewrite_quietRefreshKeepsTheStage_3681(t *testing.T) {
 	if rep.DeltaPairWritten || rep.DeltaCompacted != "" || s2 == s1 {
 		t.Fatalf("fixture: the refresh was not quiet (pair written %v, rewritten %q, base %s)", rep.DeltaPairWritten, rep.DeltaCompacted, s2)
 	}
-	plan2, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: s2, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan2, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: s2, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestStageRewrite_lostRenameToSomethingElse_3681(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			root, stages, others := t.TempDir(), t.TempDir(), t.TempDir()
 			base := stageZooChain(t, root, t0, nil)
-			other, plan, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), others)
+			other, plan, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), others)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -248,7 +248,7 @@ func TestStageRewrite_unfinishedDirectoryIsReplaced_3681(t *testing.T) {
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	base := stageZooChain(t, root, t0, nil)
-	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestStageRewrite_pairWithoutRowCount_3681(t *testing.T) {
 	if err != nil || d == nil || d.Meta.DeltaRows != -1 {
 		t.Fatalf("fixture: %+v %v", d, err)
 	}
-	dir, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
+	dir, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestStageRewrite_cancelledLeavesNothing_3681(t *testing.T) {
 	root, stages := t.TempDir(), t.TempDir()
 	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	base := stageZooChain(t, root, t0, nil)
-	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestStageRewrite_writerRowCountIsChecked_3681(t *testing.T) {
 	prev := stageAfterWrite
 	t.Cleanup(func() { stageAfterWrite = prev })
 	stageAfterWrite = func(_ string, rep *TableReport) error { rep.RowsWritten++; return nil }
-	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
+	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err == nil || !strings.Contains(err.Error(), "the writer reports 5 rows and the rewritten file holds 4") {
 		t.Fatalf("err = %v", err)
 	}
@@ -368,7 +368,7 @@ func TestStageRewrite_footerIsReadBack_3681(t *testing.T) {
 		}
 		return os.Rename(tmp, path)
 	}
-	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
+	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err == nil || !strings.Contains(err.Error(), "the rewritten file's footer records") {
 		t.Fatalf("err = %v, want the footer refusal", err)
 	}
@@ -438,7 +438,7 @@ func TestStageRewrite_namesWithQuotesAndGlobs_3681(t *testing.T) {
 			first := deltaWindowNamed(t, root, n.schema, n.table, base, t0, changeMap(ins(9, "nine"), del(2)), t0.Add(time.Minute), cut(100))
 			second := deltaWindowNamed(t, root, n.schema, n.table, first, t0.Add(time.Minute), changeMap(upd(9, "nine-v2")), t0.Add(2*time.Minute), cut(200))
 			want := normRows(t, materializedState(t, second), nil)
-			plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: n.schema, Table: n.table, BasePath: second, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+			plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: n.schema, Table: n.table, BasePath: second, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -482,7 +482,7 @@ func TestStageRewrite_materializedCopyLeftFailsTheStage_3681(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(time.Hour), stages)
+	_, _, err := planAndStage(t, base, pkColsIntID(), t0.Add(5*time.Minute), stages)
 	if err == nil || !strings.Contains(err.Error(), "could not be removed from the stage") || !strings.Contains(err.Error(), "it is still there") {
 		t.Fatalf("err = %v", err)
 	}
@@ -493,7 +493,7 @@ func TestStageRewrite_materializedCopyLeftFailsTheStage_3681(t *testing.T) {
 
 func mustPlan(t *testing.T, base string, t0 time.Time) *RewritePlan {
 	t.Helper()
-	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(time.Hour)})
+	plan, err := PlanRewrite(context.Background(), RewritePlanInput{Schema: "mydb", Table: "orders", BasePath: base, PKCols: pkColsIntID(), At: t0.Add(5*time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}

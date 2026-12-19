@@ -326,17 +326,9 @@ func chainCompactReason(prev *tableDelta, baseSize int64, capGap *CaptureGap, at
 	if prev == nil {
 		return ""
 	}
-	if maxUpserts > 0 && prev.ChainUpsertsSize > maxUpserts {
-		// #2210: keep the chain a statement over this table merges short, so
-		// SQL on the copy reads it quickly from the newest copy.
-		return fmt.Sprintf("the changes beside the table (%d MB) passed %d MB, the most a refresh leaves beside a table for SQL on the copy",
-			(prev.ChainUpsertsSize+(1<<20)-1)>>20, maxUpserts>>20)
-	}
-	if prev.PairSize >= tableDeltaMinCompactBytes && float64(prev.PairSize) > tableDeltaMaxFraction*float64(baseSize) {
-		return fmt.Sprintf("the changes beside the table (%d bytes) passed %d%% of the table (%d bytes)",
-			prev.PairSize, int(tableDeltaMaxFraction*100), baseSize)
-	}
-	return ""
+	// The two size rules, through the function a rewrite outside the refresh
+	// asks at its own share of the lines (#3681), so the two cannot disagree.
+	return RewriteDue(sizeOfChain(prev, baseSize, maxUpserts), 1)
 }
 
 // chainHardReason is chainCompactReason without its two size rules (the
@@ -1860,11 +1852,7 @@ func rowsBeforeChain(prev *tableDelta, baseRows func() int64) int64 {
 
 func chainUpsertsLine(p tableDeltaPublish) (line int64, resolved bool) {
 	c := p.cfg
-	if p.prev == nil || c.ChainResolved == nil || c.MaxChainUpserts <= 0 || c.MaxResolvedChainUpserts <= c.MaxChainUpserts ||
-		!c.ChainResolved(p.basePath, p.prev.Chain) {
-		return c.MaxChainUpserts, false
-	}
-	return c.MaxResolvedChainUpserts, true
+	return upsertsLineFor(c.MaxChainUpserts, c.MaxResolvedChainUpserts, c.ChainResolved, p.basePath, p.prev)
 }
 
 // warnChainOverLine says when the chain just published, this window's pair

@@ -49,8 +49,8 @@ import (
 // leaves every name that is not stage-shaped alone: StageRewrite's working
 // directories live in the same directory, locked, while it folds.
 
-// rewriteMaxLag is the most a staged rewrite's pair N may be older than the
-// refresh that adopts it (FullTableConfig.At). Past it the stage is removed.
+// rewriteMaxLag is the default of the most a staged rewrite's pair N may be
+// older than the refresh that adopts it (FullTableConfig.At). Past it the stage is removed.
 //
 // It bounds two things. The window an adopting refresh reads from the index
 // starts at pair N's time, so this is how much more than an ordinary refresh
@@ -66,8 +66,10 @@ import (
 // archives) and below where the daemon ends chains for their start
 // (FullTableConfig.ChainStartFloor, drawn from that retention; the chain an
 // adoption starts begins at pair N's time) and for their age
-// (tableDeltaMaxAge). A var so tests can reach the rule.
-var rewriteMaxLag = 15 * time.Minute
+// (tableDeltaMaxAge). FullTableConfig.RewriteMaxLag sets it; this var is the
+// value a zero there takes (DefaultRewriteMaxLag), a var so tests can reach
+// the rule.
+var rewriteMaxLag = DefaultRewriteMaxLag
 
 // Test seams over the reads and the removal of a stage. Production never
 // reassigns them: they let a test fail one read with an I/O error, which a
@@ -242,7 +244,8 @@ type stageEntry struct {
 //     are the sidecar's, and the chain still holds pair N, whole or inside a
 //     range pair a minor compaction wrote; and pair N is not still the place
 //     of the full read the base is (resumesFromFullRead);
-//  4. pair N is no older than rewriteMaxLag at cfg.At, and not after it.
+//  4. pair N is no older than the lag bound (cfg.RewriteMaxLag, or
+//     rewriteMaxLag when zero) at cfg.At, and not after it.
 //
 // A stage proven unusable (a check that compares and differs, a _SUCCESS, a
 // sidecar or a B' that is not there, a sidecar that does not parse) is
@@ -428,9 +431,10 @@ func checkStage(ctx context.Context, cfg FullTableConfig, schema, table string, 
 	// 4. Lag, from the sidecar alone: ahead of every read that can keep the
 	// stage (the chain's pair, B'), so a stage that never reads is still
 	// removed once its pair is past the bound.
-	if lag := cfg.At.Sub(s.SnapshotTimestamp); lag < 0 || lag > rewriteMaxLag {
+	bound := rewriteLagBound(cfg.RewriteMaxLag)
+	if lag, past := pairPastLag(cfg.At, s.SnapshotTimestamp, bound); lag < 0 || past {
 		return nil, fmt.Sprintf("its pair was written at %s, %s from this refresh's %s (at most %s before it is taken)",
-			s.SnapshotTimestamp.UTC().Format(time.RFC3339), lag.Round(time.Second), cfg.At.UTC().Format(time.RFC3339), rewriteMaxLag), false
+			s.SnapshotTimestamp.UTC().Format(time.RFC3339), lag.Round(time.Second), cfg.At.UTC().Format(time.RFC3339), bound), false
 	}
 	if why, keep := chainHoldsPair(prev, s); why != "" {
 		return nil, why, keep
@@ -440,7 +444,7 @@ func checkStage(ctx context.Context, cfg FullTableConfig, schema, table string, 
 	// without the stage resumes from the read itself, which is what decides
 	// reading the window by id or waiting for capture to pass the read
 	// (#3497, resumesFromFullRead). B' is a fold's file and would end that.
-	if resumesFromFullRead(bmeta, baseline.DumpMetadata{BinlogFile: s.BinlogFile, BinlogPos: s.BinlogPos, CutEventID: s.CutEventID, EventMark: s.EventMark}) {
+	if pairAtFullRead(bmeta, baseline.DumpMetadata{BinlogFile: s.BinlogFile, BinlogPos: s.BinlogPos, CutEventID: s.CutEventID, EventMark: s.EventMark}) {
 		return nil, "its pair is still the full read's own place, so there is nothing to save and the refresh resumes from the read", false
 	}
 	// 1 and 2. The file is the sidecar's: its size, then its bytes.
@@ -478,7 +482,7 @@ func checkStage(ctx context.Context, cfg FullTableConfig, schema, table string, 
 
 // unreadableStage is checkStage's answer for a stage whose _SUCCESS or
 // sidecar could not be read, before its pair's time is known: kept, unless
-// the stage directory itself is older than rewriteMaxLag at cfg.At (its pair
+// the stage directory itself is older than the lag bound at cfg.At (its pair
 // is older still: a stage is written after its pair), when it is removed.
 // A directory whose age cannot be read either is kept: nothing is known of
 // it, and the next refresh asks again.
@@ -487,9 +491,9 @@ func unreadableStage(cfg FullTableConfig, st stageEntry, why string) (*stagedBas
 	if err != nil {
 		return nil, why + "; its directory's age cannot be read either (" + err.Error() + ")", true
 	}
-	if age := cfg.At.Sub(fi.ModTime()); age > rewriteMaxLag {
+	if age, past := pairPastLag(cfg.At, fi.ModTime(), rewriteLagBound(cfg.RewriteMaxLag)); past {
 		return nil, fmt.Sprintf("%s, and it was written %s before this refresh (at most %s before it is taken)",
-			why, age.Round(time.Second), rewriteMaxLag), false
+			why, age.Round(time.Second), rewriteLagBound(cfg.RewriteMaxLag)), false
 	}
 	return nil, why, true
 }
