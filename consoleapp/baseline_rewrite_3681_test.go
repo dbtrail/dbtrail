@@ -216,6 +216,7 @@ func TestRewriteJob_stagesTheDueTablesInTheCheckBudget(t *testing.T) {
 // when the folder's disk cannot hold what the stage asks for.
 func TestRewriteJob_diskCheckRefusesAndWaitsAnHour(t *testing.T) {
 	sup, req, rs := rewriteRig(t, "orders")
+	logs := captureSlogFor(t)
 	prevDisk := diskSpaceFn
 	t.Cleanup(func() { diskSpaceFn = prevDisk })
 	diskSpaceFn = func(string) (uint64, uint64, error) { return 10 << 20, 100 << 30, nil }
@@ -246,6 +247,10 @@ func TestRewriteJob_diskCheckRefusesAndWaitsAnHour(t *testing.T) {
 	}
 	if d := until(); d < 50*time.Minute || d > time.Hour {
 		t.Fatalf("a disk refusal is tried again in %s, want about an hour", d)
+	}
+	// On by default, the refusal is news, not a fault: the refresh had room.
+	if lvl := levelOf(logs.String(), "not enough disk for the table's rewrite"); lvl != "INFO" {
+		t.Errorf("disk refusal at %q, want INFO when the job is on by default:\n%s", lvl, logs.String())
 	}
 	n := len(rs.Calls())
 	sup.maybeRewrite(req)
@@ -804,13 +809,14 @@ func TestTriggerRefresh_wiresTheRewriteJob(t *testing.T) {
 
 // An interval that leaves no bound (a day apart or more) turns the job off for
 // An interval that leaves no bound (a day apart or more) keeps the job off
-// after those refreshes and says so once per server and interval, at Warn:
-// the operator asked for the job. Another interval of the same server with a
+// after those refreshes and says so once per server and interval, at Warn
+// when the operator asked for the job and at Info when it is on by default
+// (a daily schedule is the console's default one). Another interval of the same server with a
 // bound is not affected, and is not told the job is off.
 func TestRewriteStaging_noBoundIsSaidOncePerInterval(t *testing.T) {
 	logs := captureSlogFor(t)
 	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
-	sup.tableDeltas, sup.rewriteJob = true, true
+	sup.tableDeltas, sup.rewriteJob, sup.rewriteJobAsked = true, true, true
 	req := refreshRequest{ServerID: "s", ServerName: "shop", BaselineDir: t.TempDir()}
 	const said = "rewrite job: not run after refreshes at this interval"
 	for range 3 {
@@ -838,5 +844,15 @@ func TestRewriteStaging_noBoundIsSaidOncePerInterval(t *testing.T) {
 	sup.rewriteStaging(req, 24*time.Hour)
 	if n := strings.Count(logs.String(), said); n != 3 {
 		t.Errorf("%d lines, want one per server and interval (3)", n)
+	}
+
+	// On by default, not asked for: the same line, at Info.
+	quiet := captureSlogFor(t)
+	sup.rewriteJobAsked = false
+	req.ServerID = "u"
+	sup.rewriteStaging(req, 24*time.Hour)
+	out = quiet.String()
+	if !strings.Contains(out, said) || !strings.Contains(out, "level=INFO") || strings.Contains(out, "level=WARN") {
+		t.Errorf("not asked for: want the line at Info only: %s", out)
 	}
 }

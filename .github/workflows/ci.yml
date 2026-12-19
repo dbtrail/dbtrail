@@ -218,6 +218,13 @@ jobs:
               # with, and that check runs in the unit job.
               - 'install-server.sh'
               - 'internal/duckdbext/testdata/**'
+              # test/installer runs install.sh with stand-ins and the
+              # duckdb-spatial service's script out of docker-compose.yml,
+              # and consoleapp reads the compose file's wiring: a change to
+              # either alone has to run those tests (#3683).
+              - 'install.sh'
+              - 'install-postgres.sh'
+              - 'docker-compose.yml'
               # The MySQL regression gate's reviewed answers and its fixed
               # dump (#2814): a pull request that changes only those must run
               # the gate, or the answers could be rewritten with nothing

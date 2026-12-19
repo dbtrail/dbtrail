@@ -28,6 +28,7 @@ func TestRunLines_countTablesCopiedInsideS3(t *testing.T) {
 		functionBody(t, js, "function baselineRefreshNote("),
 		functionBody(t, js, "function reusedCopiedNote("),
 		functionBody(t, js, "function s3CopiedNote("),
+		functionBody(t, js, "function stagedRewritesNote("),
 	}, "\n") + `
 const backupFoldError = (e) => e, budgetRefusedTail = () => "", utcLabel = (s) => s;
 const el = (tag, o) => ({ cls: o.class, text: o.text });

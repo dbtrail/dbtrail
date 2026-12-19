@@ -373,6 +373,19 @@ func TestRewriteJob_saysOnceWhenItCannotRunForCycles(t *testing.T) {
 	if n := strings.Count(logs.String(), warned); n != 2 || !strings.Contains(logs.String(), "held the check lane") {
 		t.Fatalf("%d Warn lines after the lane stayed busy, want 2:\n%s", n, logs.String())
 	}
+	// The rig's job is on by default, not asked for: the line is Info. Asked
+	// for, the same streak is a Warn.
+	if levelOf(logs.String(), warned) != "INFO" {
+		t.Errorf("on by default, the line is not at Info:\n%s", logs.String())
+	}
+	asked := captureSlogFor(t)
+	sup.mu.Lock()
+	sup.rewriteJobAsked, sup.rewriteBlocked = true, nil // a new streak
+	sup.mu.Unlock()
+	block(rewriteBlockedWarnAfter)
+	if levelOf(asked.String(), warned) != "WARN" {
+		t.Errorf("asked for, the line is not a Warn:\n%s", asked.String())
+	}
 }
 
 // A read of some tables again hands its fold no staged root: its window is
@@ -666,31 +679,36 @@ func TestRewriteJob_aLastingFailureWarnsOncePerStreak(t *testing.T) {
 
 // The flag reaches the supervisor: BINTRAIL_BASELINE_REWRITE_JOB or
 // --baseline-rewrite-job (the flag wins over the env both ways) sets
-// upBaselineRewriteJob, which newBaselineSupervisorFromConfig carries; and
-// the job asked for with table deltas off says so at boot.
+// upBaselineRewriteJob, which newBaselineSupervisorFromConfig carries, on
+// when neither is set; and only the job asked for with table deltas off says
+// so at boot.
 func TestRewriteJobFlag_reachesTheSupervisor(t *testing.T) {
-	prevJob, prevDeltas := upBaselineRewriteJob, upBaselineTableDeltas
-	t.Cleanup(func() { upBaselineRewriteJob, upBaselineTableDeltas = prevJob, prevDeltas })
+	prevJob, prevDeltas, prevAsked := upBaselineRewriteJob, upBaselineTableDeltas, upBaselineRewriteJobAsked
+	t.Cleanup(func() {
+		upBaselineRewriteJob, upBaselineTableDeltas, upBaselineRewriteJobAsked = prevJob, prevDeltas, prevAsked
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	for _, tc := range []struct {
 		name, env, flag string
 		want            bool
 	}{
-		{"default", "", "", false},
+		{"default", "", "", true},
 		{"env on", "true", "", true},
 		{"env 1", "1", "", true},
 		{"env off", "false", "", false},
-		{"env typo", "ture", "", false},
+		{"env 0", "0", "", false},
+		{"env typo keeps the default", "ture", "", true},
+		{"flag off", "", "false", false},
 		{"flag on", "", "true", true},
 		{"env on, flag off", "true", "false", false},
 		{"env off, flag on", "false", "true", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			upBaselineRewriteJob, upBaselineTableDeltas = false, true
+			upBaselineRewriteJob, upBaselineTableDeltas = true, true
 			t.Setenv("BINTRAIL_BASELINE_REWRITE_JOB", tc.env)
 			cmd := &cobra.Command{Use: "watch"}
-			cmd.Flags().BoolVar(&upBaselineRewriteJob, "baseline-rewrite-job", false, "")
+			cmd.Flags().BoolVar(&upBaselineRewriteJob, "baseline-rewrite-job", true, "")
 			if tc.flag != "" {
 				if err := cmd.Flags().Set("baseline-rewrite-job", tc.flag); err != nil {
 					t.Fatal(err)
@@ -702,16 +720,45 @@ func TestRewriteJobFlag_reachesTheSupervisor(t *testing.T) {
 			if got := newBaselineSupervisorFromConfig(ctx, t.TempDir(), nil).rewriteJob; got != tc.want {
 				t.Errorf("rewriteJob = %v, want %v (env %q, flag %q)", got, tc.want, tc.env, tc.flag)
 			}
+			asked := tc.env != "" || tc.flag != ""
+			if upBaselineRewriteJobAsked != asked {
+				t.Errorf("asked = %v, want %v (env %q, flag %q)", upBaselineRewriteJobAsked, asked, tc.env, tc.flag)
+			}
+			if got := newBaselineSupervisorFromConfig(ctx, t.TempDir(), nil).rewriteJobAsked; got != asked {
+				t.Errorf("supervisor rewriteJobAsked = %v, want %v", got, asked)
+			}
 		})
 	}
-	for _, deltas := range []bool{false, true} {
+	// The boot Warn is for an operator who asked for the job with table
+	// deltas off. On by default, the job is not asked for by someone who only
+	// turned table deltas off, and warning them about it would be noise.
+	for _, tc := range []struct {
+		job, asked, deltas, warn bool
+	}{
+		{job: true, asked: true, deltas: false, warn: true},
+		{job: true, asked: false, deltas: false, warn: false},
+		{job: true, asked: true, deltas: true, warn: false},
+		{job: true, asked: false, deltas: true, warn: false},
+		{job: false, asked: true, deltas: false, warn: false},
+	} {
 		logs := captureSlogFor(t)
-		upBaselineRewriteJob, upBaselineTableDeltas = true, deltas
+		upBaselineRewriteJob, upBaselineRewriteJobAsked, upBaselineTableDeltas = tc.job, tc.asked, tc.deltas
 		newBaselineSupervisorFromConfig(ctx, t.TempDir(), nil)
 		warned := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "--baseline-rewrite-job is on but table deltas are off")
-		if warned != !deltas {
-			t.Errorf("deltas %v: boot Warn %v:\n%s", deltas, warned, logs.String())
+		if warned != tc.warn {
+			t.Errorf("job %v asked %v deltas %v: boot Warn %v, want %v:\n%s", tc.job, tc.asked, tc.deltas, warned, tc.warn, logs.String())
 		}
+	}
+}
+
+// The real watch flag is on by default and no longer hidden (#3681).
+func TestRewriteJobFlag_onByDefault(t *testing.T) {
+	f := watchCmd.Flags().Lookup(rewriteJobFlag)
+	if f == nil {
+		t.Fatal("watch has no --" + rewriteJobFlag)
+	}
+	if f.DefValue != "true" || f.Hidden {
+		t.Errorf("--%s default %q hidden %v, want true and shown", rewriteJobFlag, f.DefValue, f.Hidden)
 	}
 }
 
@@ -753,4 +800,17 @@ func TestTriggerRefresh_aStageTheRefreshDropsWaits(t *testing.T) {
 	if w < 50*time.Minute || w > time.Hour {
 		t.Fatalf("the table waits %s, want about an hour", w)
 	}
+}
+
+// levelOf is the level of the first captured line holding text, "" if none.
+func levelOf(logs, text string) string {
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, text) {
+			if _, rest, ok := strings.Cut(l, "level="); ok {
+				lvl, _, _ := strings.Cut(rest, " ")
+				return lvl
+			}
+		}
+	}
+	return ""
 }

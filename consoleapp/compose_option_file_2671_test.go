@@ -20,7 +20,8 @@ const (
 
 // Every service that runs a DBTrail program reads the option file, so every
 // one mounts its folder. index-init runs only a shell over the index's
-// secret, and mounts nothing of DBTrail's.
+// secret, and duckdb-spatial only a shell that downloads DuckDB's spatial
+// extension (#3683); neither mounts anything of DBTrail's.
 func TestCompose_everyServiceMountsTheOptionFile(t *testing.T) {
 	data, err := os.ReadFile("../docker-compose.yml")
 	if err != nil {
@@ -40,7 +41,7 @@ func TestCompose_everyServiceMountsTheOptionFile(t *testing.T) {
 	}
 	seen := 0
 	for name, svc := range doc.Services {
-		if !strings.HasPrefix(svc.Image, "ghcr.io/dbtrail/") || name == "index-init" {
+		if !strings.HasPrefix(svc.Image, "ghcr.io/dbtrail/") || name == "index-init" || name == "duckdb-spatial" {
 			continue
 		}
 		seen++

@@ -294,10 +294,10 @@ When watch refreshes a snapshot, a table that changed keeps its previous file an
 
 ### `baseline-rewrite-job`
 
-With table deltas on, a table whose changes grew close to the point where a refresh writes it again in full is written again in the background, between refreshes, and the next refresh takes that file as the table's base instead of rewriting the table itself. Off until it is measured; it does nothing with table deltas off.
+With table deltas on, a table whose changes grew to half of the point where a refresh writes it again in full is written again in the background, between refreshes, and the next refresh takes that file as the table's base instead of rewriting the table itself, so the refresh does not stop for it. It needs free disk beside the snapshots of about twice the largest table. Set false to rewrite tables inside the refresh, as before; it does nothing with table deltas off.
 
-- Default: off.
-- Example: `baseline-rewrite-job = true`
+- Default: on.
+- Example: `baseline-rewrite-job = false`
 - Environment variable: `BINTRAIL_BASELINE_REWRITE_JOB`
 - Read by: watch.
 

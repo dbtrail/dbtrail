@@ -28,7 +28,7 @@ import (
 // refresh after takes it as the table's base (FullTableConfig.StagedRoot) and
 // reads only the window since the stage's pair from the index.
 //
-// Off unless --baseline-rewrite-job is given. Like the resolved pairs, it
+// On by default; --baseline-rewrite-job=false turns it off. Like the resolved pairs, it
 // takes no job slot: it reads a finished snapshot and writes only under its
 // own root, so a refresh, a full read or a restore never waits for it. It
 // stands aside for a compaction or a resolve pass of the same folder, which
@@ -264,8 +264,20 @@ func (s *baselineSupervisor) noteFailedAdoptions(req refreshRequest, failures []
 	}
 }
 
+// rewriteNewsLevel is the level of a line that says the job could not help
+// this time while the refresh goes on as before: Warn when the operator asked
+// for the job, Info when it is on by default, because then it is news about
+// a job they never turned on and not a fault (a disk with room for the
+// refresh but not for a stage, a busy daemon with several sources).
+func (s *baselineSupervisor) rewriteNewsLevel() slog.Level {
+	if s.rewriteJobAsked {
+		return slog.LevelWarn
+	}
+	return slog.LevelInfo
+}
+
 // noteRewriteBlocked counts a cycle whose job could not run, and says so once
-// at Warn when it is the rewriteBlockedWarnAfter-th in a row.
+// (at rewriteNewsLevel) when it is the rewriteBlockedWarnAfter-th in a row.
 func (s *baselineSupervisor) noteRewriteBlocked(req refreshRequest, why string) {
 	s.mu.Lock()
 	if s.rewriteBlocked == nil {
@@ -276,7 +288,7 @@ func (s *baselineSupervisor) noteRewriteBlocked(req refreshRequest, why string) 
 	s.mu.Unlock()
 	slog.Debug("rewrite job: not run this cycle", "server", req.ServerName, "id", req.ServerID, "why", why, "in_a_row", n)
 	if n == rewriteBlockedWarnAfter {
-		slog.Warn("rewrite job: could not run after several refreshes in a row; tables are rewritten in the refresh as before until it can",
+		slog.Log(context.Background(), s.rewriteNewsLevel(), "rewrite job: could not run after several refreshes in a row; tables are rewritten in the refresh as before until it can",
 			"server", req.ServerName, "id", req.ServerID, "cycles_in_a_row", n, "why", why)
 	}
 }
@@ -396,7 +408,7 @@ func (s *baselineSupervisor) rewriteStaging(req refreshRequest, interval time.Du
 		s.rewriteNoBound[key] = true
 		s.mu.Unlock()
 		if !said {
-			slog.Warn("rewrite job: not run after refreshes at this interval: no rewrite staged outside the refresh could be taken in time, so these refreshes rewrite tables as before; refreshes of the server at a shorter interval are not affected",
+			slog.Log(context.Background(), s.rewriteNewsLevel(), "rewrite job: not run after refreshes at this interval: no rewrite staged outside the refresh could be taken in time, so these refreshes rewrite tables as before; refreshes of the server at a shorter interval are not affected",
 				"server", req.ServerName, "id", req.ServerID, "interval", interval.String(),
 				"bound", fmt.Sprintf("an interval plus %s must stay under %s", rewriteJobAllowance, reconstruct.TableDeltaMaxAge))
 		}
@@ -586,7 +598,10 @@ func (s *baselineSupervisor) rewriteNoFolderOnce(req refreshRequest) {
 }
 
 // rewriteJobBootLine is the line watch prints at startup when the job is
-// asked for and cannot run on any server, "" otherwise.
+// asked for and cannot run on any server, "" otherwise. Its caller passes
+// rewriteJob true only when the flag or the environment variable turned the
+// job on: on by default, it would otherwise warn everyone who turned table
+// deltas off about a job they never asked for.
 // rewriteJobFlag is the watch flag that turns the job on, spelled once.
 const rewriteJobFlag = "baseline-rewrite-job"
 
@@ -735,12 +750,13 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 			goOn = false
 		}
 	}()
-	fail := func(what string, err error) bool {
+	failAt := func(level slog.Level, what string, err error) bool {
 		wait := s.holdRewrite(key, c.chainStart, c.seq, false)
-		slog.Warn("rewrite job: "+what+"; the refresh rewrites the table as before, and the job tries again later",
+		slog.Log(context.Background(), level, "rewrite job: "+what+"; the refresh rewrites the table as before, and the job tries again later",
 			"server", req.ServerName, "table", name, "again_in", wait.String(), "error", err)
 		return true
 	}
+	fail := func(what string, err error) bool { return failAt(slog.LevelWarn, what, err) }
 	cols, err := pk(c.schema, c.table)
 	if err != nil {
 		return fail("the table's key could not be read", err)
@@ -785,7 +801,10 @@ func (s *baselineSupervisor) rewriteTable(req refreshRequest, root, tableDir, ke
 			"server", req.ServerName, "table", name, "seq", c.seq, "next_pair_not_before", wait.String(), "error", err)
 		return true
 	case err != nil && foldDiskRefused(err):
-		return fail("not enough disk for the table's rewrite", err)
+		// The stage needs about twice the table free, more than the refresh
+		// that rewrites it in line: a disk can be fine for one and short for
+		// the other.
+		return failAt(s.rewriteNewsLevel(), "not enough disk for the table's rewrite", err)
 	case err != nil:
 		return fail("the table's rewrite failed", err)
 	}

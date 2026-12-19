@@ -21,8 +21,11 @@ import (
 // RewriteTriggerFraction is the share of the refresh's size lines at which a
 // chain is due for a rewrite outside the refresh (RewritePlan.Due): early
 // enough that the stage is ready before the refresh would rewrite the table
-// in line.
-const RewriteTriggerFraction = 0.7
+// in line. Half, not more: preparing a 50M-row table took about 6.7 minutes
+// from the start to the refresh that took it, and at 4,500 changes a second
+// that table's chain grew from 70% of the line to the line in that same time
+// (#3681), so a later start lost the race to the refresh.
+const RewriteTriggerFraction = 0.5
 
 // RewriteMinBase is the smallest table file a rewrite is staged for: below
 // it the refresh rewrites the table in line, as it always has, because the

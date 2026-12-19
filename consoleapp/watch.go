@@ -222,6 +222,10 @@ var (
 	// validation, read at the phase-3 start sites (the cobra-accumulator
 	// pattern; the parsing and the loop itself live in internal/rotation).
 	upRotationCfg rotation.Settings
+
+	// upBaselineRewriteJobAsked: the flag or BINTRAIL_BASELINE_REWRITE_JOB
+	// was set, rather than the job being on by default (rewriteJobBootLine).
+	upBaselineRewriteJobAsked bool
 )
 
 // watchEnvBindings maps watch's flags to their BINTRAIL_ environment
@@ -313,11 +317,11 @@ func init() {
 			"pair of small files beside it (<table>.000001.posdel, <table>.000001.upserts, then 000002, ...), linking the earlier pairs forward, and writes the table again in full when the chain's files together pass half of its size, the chain is a "+
 			"day old, or the chain's start comes close to the oldest events the index keeps. The generated DuckDB views read the chain; every other reader uses the table file and the index, as before. A snapshot written this way "+
 			"must not be read by a bintrail older than this one. Turning it off needs nothing else: the next refresh writes every table in full. A DuckDB view that follows the newest snapshot keeps working when a pair appears or goes away, except over a table whose schema it could not read, or when another table in the same schema is named after it plus a dot (orders and orders.old): the generated file names those, and they refuse once a pair appears, until the views are generated again.")
-	watchCmd.Flags().BoolVar(&upBaselineRewriteJob, rewriteJobFlag, false,
-		"Off by default, and hidden until it is measured. With table deltas on, a table whose changes grew to 70% of the "+
+	watchCmd.Flags().BoolVar(&upBaselineRewriteJob, rewriteJobFlag, true,
+		"On by default (=false, or BINTRAIL_BASELINE_REWRITE_JOB=false, turns it off). With table deltas on, a table whose changes grew to half of the "+
 			"line at which a refresh writes it again in full is written again in the background instead, between refreshes, and the next "+
-			"refresh takes that file as the table's base. Env BINTRAIL_BASELINE_REWRITE_JOB.")
-	_ = watchCmd.Flags().MarkHidden(rewriteJobFlag)
+			"refresh takes that file as the table's base, so the refresh does not stop for the rewrite. It needs free disk beside the "+
+			"snapshots of about twice the largest table, and does nothing with table deltas off.")
 	watchCmd.Flags().BoolVar(&upBaselineRereadRefused, "baseline-reread-refused-tables", true,
 		"On by default (=false, or the environment variable set to false, turns it off). When a scheduled "+
 			"snapshot update is refused for tables changed by a statement that leaves no row changes to apply (a TRUNCATE, a table dropped and "+
@@ -1289,7 +1293,8 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 	sup.reg = reg
 	sup.tableDeltas = upBaselineTableDeltas
 	sup.rewriteJob = upBaselineRewriteJob
-	if line := rewriteJobBootLine(upBaselineRewriteJob, upBaselineTableDeltas); line != "" {
+	sup.rewriteJobAsked = upBaselineRewriteJobAsked
+	if line := rewriteJobBootLine(upBaselineRewriteJob && upBaselineRewriteJobAsked, upBaselineTableDeltas); line != "" {
 		slog.Warn(line)
 	}
 	sup.rereadRefused = upBaselineRereadRefused
@@ -1400,7 +1405,9 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	if !cmd.Flags().Changed("baseline-table-deltas") {
 		upBaselineTableDeltas = envBoolOr("BINTRAIL_BASELINE_TABLE_DELTAS", upBaselineTableDeltas)
 	}
-	if !cmd.Flags().Changed(rewriteJobFlag) {
+	upBaselineRewriteJobAsked = cmd.Flags().Changed(rewriteJobFlag)
+	if !upBaselineRewriteJobAsked {
+		upBaselineRewriteJobAsked = strings.TrimSpace(os.Getenv("BINTRAIL_BASELINE_REWRITE_JOB")) != ""
 		upBaselineRewriteJob = envBoolOr("BINTRAIL_BASELINE_REWRITE_JOB", upBaselineRewriteJob)
 	}
 	if !cmd.Flags().Changed("baseline-reread-refused-tables") {
