@@ -110,7 +110,19 @@ func TestDoctorSpatialLineMovesNoWarningOrFailure(t *testing.T) {
 			return rep
 		}
 		with := doctorOptInChecks("", "", 0, "", unreachableDSN, "")
-		a, b := report(with), report(with[:len(with)-1])
+		// The spatial check is found by the name it reports, not by its
+		// place in the list, so a check added after it does not make this
+		// compare the wrong pair.
+		var without []func(context.Context) doctor.CheckResult
+		for _, c := range with {
+			if c(context.Background()).Name != doctor.SpatialExtensionCheckName {
+				without = append(without, c)
+			}
+		}
+		if len(without) != len(with)-1 {
+			t.Fatalf("%d of %d opt-in checks are not the spatial line, want exactly one to be", len(without), len(with))
+		}
+		a, b := report(with), report(without)
 		if a.Warnings != b.Warnings || a.Failed != b.Failed || a.Optional != b.Optional || a.Passed+a.Skipped != b.Passed+b.Skipped+1 || len(a.Checks) != len(b.Checks)+1 {
 			t.Fatalf("with the line %+v, without %+v", counts(a), counts(b))
 		}
@@ -144,6 +156,27 @@ func TestSpatialProbeNamesTheOptionFile(t *testing.T) {
 	if r.State != duckdbext.StateMissing || r.From != origin || !strings.HasPrefix(r.Path, dir+string(filepath.Separator)) {
 		t.Fatalf("from the file: %+v", r)
 	}
+
+	// A line with no value is a line somebody wrote: refused, naming it,
+	// never the home folder in silence. Spaces without quotes and a lone
+	// comment both leave the value empty.
+	for _, value := range []string{"", "    ", "# TODO"} {
+		p := cnf(value)
+		undo := cli.LoadOptionFileForTest(p)
+		r := probeSpatial()
+		undo()
+		origin := "line 2 of " + p + " (duckdb-extension-dir)"
+		if r.State != duckdbext.StateUnknown || r.From != origin || r.Path != "" || !strings.Contains(r.Reason, origin+" is empty") {
+			t.Fatalf("duckdb-extension-dir = %q in the file: %+v", value, r)
+		}
+	}
+	// The same empty value from the environment alone is nothing chosen.
+	t.Setenv(duckdbext.DirEnv, "")
+	t.Setenv("HOME", t.TempDir())
+	if r := probeSpatial(); r.State != duckdbext.StateMissing || r.From != duckdbext.FromHome {
+		t.Fatalf("an empty variable: %+v", r)
+	}
+	os.Unsetenv(duckdbext.DirEnv)
 
 	p = cnf("relative/ext")
 	undo = cli.LoadOptionFileForTest(p)

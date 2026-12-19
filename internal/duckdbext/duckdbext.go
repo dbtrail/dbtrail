@@ -91,15 +91,10 @@ type Options struct {
 	Engine Engine
 	// DirOrigin names where DirEnv's value came from, in words for a
 	// sentence ("line 4 of /etc/dbtrail/dbtrail.cnf (duckdb-extension-dir)",
-	// what cli.Origin says). Empty means the environment variable.
+	// what cli.Origin says). Empty means the environment variable. Passed
+	// to BaseDir as it is: a name given for an empty value makes BaseDir
+	// refuse it, so it must not be filled in here.
 	DirOrigin string
-}
-
-func (o Options) dirOrigin() string {
-	if o.DirOrigin != "" {
-		return o.DirOrigin
-	}
-	return envOrigin
 }
 
 // homeMoved records that duckdbutil.LoadHTTPFS pointed HOME at a temporary
@@ -135,16 +130,22 @@ const setHint = "set " + DirEnv + " (duckdb-extension-dir in dbtrail.cnf) to an 
 
 // BaseDir is the folder DuckDB's extension_directory would name: DirEnv when
 // it is set, else $HOME/.duckdb/extensions. from is Result.From: dirOrigin
-// for DirEnv (empty: "the environment variable ..."), FromHome otherwise. It
+// for DirEnv (empty: "the environment variable ..."), FromHome otherwise.
+// An empty DirEnv counts as unset, as every variable here does (compose
+// passes ${NAME:-}), unless dirOrigin names where it came from: a caller
+// names an origin for an empty value only when something wrote it on
+// purpose (a "duckdb-extension-dir =" line of dbtrail.cnf, see
+// cli.OptionFileOrigin), and that is refused, naming the line. It
 // fails rather than guess: with no usable home folder DuckDB itself looks
 // under /.duckdb, and a process whose HOME duckdbutil.LoadHTTPFS moved to a
 // temporary folder would look there; neither is a place anything installs an
 // extension to.
 func BaseDir(dirOrigin string) (dir, from string, err error) {
-	if dirOrigin == "" {
+	named := dirOrigin != ""
+	if !named {
 		dirOrigin = envOrigin
 	}
-	if raw, ok := os.LookupEnv(DirEnv); ok && raw != "" {
+	if raw, ok := os.LookupEnv(DirEnv); ok && (raw != "" || named) {
 		d, err := cleanOverride(raw, dirOrigin)
 		return d, dirOrigin, err
 	}
@@ -153,7 +154,11 @@ func BaseDir(dirOrigin string) (dir, from string, err error) {
 		return "", FromHome, errors.New("HOME is not set, so there is no default folder; " + setHint)
 	}
 	if was, ok := movedHome(home); ok {
-		return "", FromHome, fmt.Errorf("HOME was moved by this process to the temporary folder %s because %q could not be used, and extensions are not installed there; %s", home, was, setHint)
+		why := fmt.Sprintf("%q could not be used", was)
+		if was == "" {
+			why = "HOME was not set"
+		}
+		return "", FromHome, fmt.Errorf("HOME was moved by this process to the temporary folder %s because %s, and extensions are not installed there; %s", home, why, setHint)
 	}
 	fi, err := os.Stat(home)
 	switch {
@@ -168,6 +173,8 @@ func BaseDir(dirOrigin string) (dir, from string, err error) {
 func cleanOverride(raw, origin string) (string, error) {
 	d := strings.TrimSpace(raw)
 	switch {
+	case raw == "":
+		return "", fmt.Errorf("%s is empty; give an absolute folder, or remove the line to use the home folder", origin)
 	case d == "":
 		return "", fmt.Errorf("%s holds only spaces; give an absolute folder, or leave it unset to use the home folder", origin)
 	case strings.ContainsAny(d, "\r\n"):
@@ -220,7 +227,7 @@ type location struct {
 }
 
 func locate(o Options) (location, error) {
-	base, from, err := BaseDir(o.dirOrigin())
+	base, from, err := BaseDir(o.DirOrigin)
 	if err != nil {
 		return location{from: from}, err
 	}
@@ -393,6 +400,15 @@ func missingReason(path string, l location) string {
 		return "it is a link to " + target + ", which does not exist"
 	}
 	if l.from != FromHome {
+		if li, err := os.Lstat(l.base); err == nil && li.Mode()&os.ModeSymlink != 0 {
+			if _, err := os.Stat(l.base); errors.Is(err, fs.ErrNotExist) {
+				target, err := os.Readlink(l.base)
+				if err != nil {
+					return "the folder " + l.base + " is a link that could not be read (" + cause(err) + ")"
+				}
+				return "the folder " + l.base + " is a link to " + target + ", which does not exist"
+			}
+		}
 		if _, err := os.Stat(l.base); errors.Is(err, fs.ErrNotExist) {
 			return "the folder " + l.base + " does not exist"
 		}

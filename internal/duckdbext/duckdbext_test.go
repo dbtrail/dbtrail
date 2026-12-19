@@ -119,6 +119,8 @@ func TestBaseDir(t *testing.T) {
 		{name: "dot relative refused", env: "./ext", home: home, from: envOrigin, errHas: "relative"},
 		{name: "tilde refused", env: "~/ext", home: home, from: envOrigin, errHas: "~ is not expanded"},
 		{name: "two lines refused", env: "/a\n/b", home: home, from: envOrigin, errHas: "more than one line"},
+		{name: "empty line of the option file refused", env: "", origin: cnf, home: home, from: cnf, errHas: cnf + " is empty"},
+		{name: "blank line of the option file refused", env: "   ", origin: cnf, home: home, from: cnf, errHas: cnf + " holds only spaces"},
 		{name: "relative from the option file names its line", env: "ext", origin: cnf, home: home, from: cnf, errHas: cnf + ` is "ext", a relative path`},
 		{name: "no HOME", unsetEnv: true, home: "", from: FromHome, errHas: "HOME is not set"},
 		{name: "HOME does not exist", unsetEnv: true, home: filepath.Join(home, "gone"), from: FromHome, errHas: "gone cannot be used (no such file or directory)"},
@@ -166,10 +168,31 @@ func TestBaseDirRefusesAMovedHome(t *testing.T) {
 	if err == nil || from != FromHome || !strings.Contains(err.Error(), "moved by this process to the temporary folder") || !strings.Contains(err.Error(), `"/home/gone"`) {
 		t.Fatalf("BaseDir() with the moved HOME: %q, %v", from, err)
 	}
+	// HOME was not set at all when it was moved: say so, not `because ""`.
+	NoteHomeMoved("", tmp)
+	if _, _, err := BaseDir(""); err == nil || !strings.Contains(err.Error(), "because HOME was not set,") || strings.Contains(err.Error(), `""`) {
+		t.Fatalf("BaseDir() with a HOME moved from nothing: %v", err)
+	}
 	other := t.TempDir()
 	t.Setenv("HOME", other)
 	if d, _, err := BaseDir(""); err != nil || d != filepath.Join(other, ".duckdb", "extensions") {
 		t.Fatalf("another HOME: %q, %v", d, err)
+	}
+}
+
+// TestProbeEmptyDir goes through Probe, not BaseDir: the origin must reach
+// BaseDir as the caller gave it, or an empty variable with no origin would be
+// refused as if a line of dbtrail.cnf had set it.
+func TestProbeEmptyDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(DirEnv, "")
+	if r := Probe("spatial", Options{Engine: arm}); r.State != StateMissing || r.From != FromHome || !strings.HasPrefix(r.Path, home+"/") {
+		t.Fatalf("an empty variable, no origin: %+v", r)
+	}
+	const cnf = "line 7 of /etc/dbtrail/dbtrail.cnf (duckdb-extension-dir)"
+	if r := Probe("spatial", Options{Engine: arm, DirOrigin: cnf}); r.State != StateUnknown || r.From != cnf || r.Path != "" || !strings.HasPrefix(r.Reason, cnf+" is empty") {
+		t.Fatalf("an empty line of the file: %+v", r)
 	}
 }
 
@@ -224,6 +247,12 @@ func TestProbe(t *testing.T) {
 	}{
 		{name: "missing", setup: func(t *testing.T) {}, state: StateMissing},
 		{name: "own folder missing", setup: func(t *testing.T) { os.RemoveAll(base) }, state: StateMissing, reason: "the folder " + base + " does not exist"},
+		{name: "own folder is a link to nothing", setup: func(t *testing.T) {
+			os.RemoveAll(base)
+			if err := os.Symlink(base+"-gone", base); err != nil {
+				t.Fatal(err)
+			}
+		}, state: StateMissing, reason: "the folder " + base + " is a link to " + base + "-gone, which does not exist"},
 		{name: "found", setup: good, state: StateFound, wantFooter: true},
 		{name: "exactly 512 bytes", setup: func(t *testing.T) { extFile(t, path, 512, "4", "linux_arm64", "v1.5.6", "CPP") }, state: StateFound, wantFooter: true},
 		{name: "sparse 3 GiB file, only the tail is read", setup: func(t *testing.T) { extFile(t, path, 3<<30, "4", "linux_arm64", "v1.5.6", "CPP") }, state: StateFound, wantFooter: true},

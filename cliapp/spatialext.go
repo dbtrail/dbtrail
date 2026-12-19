@@ -11,7 +11,20 @@ import (
 // way the rest of the program names a setting's, so a value from
 // dbtrail.cnf is reported as that line of the file.
 func probeSpatial() duckdbext.Result {
-	return duckdbext.Probe("spatial", duckdbext.Options{Engine: engine.Identify(), DirOrigin: cli.Origin(duckdbext.DirEnv)})
+	return duckdbext.Probe("spatial", duckdbext.Options{Engine: engine.Identify(), DirOrigin: spatialDirOrigin()})
+}
+
+// spatialDirOrigin is cli.Origin, plus the line of dbtrail.cnf when that
+// line is empty ("duckdb-extension-dir =", or only a comment after it):
+// cli.Origin says nothing for an empty value, and duckdbext then treats it
+// as unset, which is right for an empty variable and wrong for a line
+// somebody wrote; with the line named, duckdbext refuses it.
+func spatialDirOrigin() string {
+	if o := cli.Origin(duckdbext.DirEnv); o != "" {
+		return o
+	}
+	o, _ := cli.OptionFileOrigin(duckdbext.DirEnv)
+	return o
 }
 
 func init() {
