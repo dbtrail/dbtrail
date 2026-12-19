@@ -373,6 +373,19 @@ func TestRewriteJob_saysOnceWhenItCannotRunForCycles(t *testing.T) {
 	if n := strings.Count(logs.String(), warned); n != 2 || !strings.Contains(logs.String(), "held the check lane") {
 		t.Fatalf("%d Warn lines after the lane stayed busy, want 2:\n%s", n, logs.String())
 	}
+	// The rig's job is on by default, not asked for: the line is Info. Asked
+	// for, the same streak is a Warn.
+	if levelOf(logs.String(), warned) != "INFO" {
+		t.Errorf("on by default, the line is not at Info:\n%s", logs.String())
+	}
+	asked := captureSlogFor(t)
+	sup.mu.Lock()
+	sup.rewriteJobAsked, sup.rewriteBlocked = true, nil // a new streak
+	sup.mu.Unlock()
+	block(rewriteBlockedWarnAfter)
+	if levelOf(asked.String(), warned) != "WARN" {
+		t.Errorf("asked for, the line is not a Warn:\n%s", asked.String())
+	}
 }
 
 // A read of some tables again hands its fold no staged root: its window is
@@ -787,4 +800,17 @@ func TestTriggerRefresh_aStageTheRefreshDropsWaits(t *testing.T) {
 	if w < 50*time.Minute || w > time.Hour {
 		t.Fatalf("the table waits %s, want about an hour", w)
 	}
+}
+
+// levelOf is the level of the first captured line holding text, "" if none.
+func levelOf(logs, text string) string {
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, text) {
+			if _, rest, ok := strings.Cut(l, "level="); ok {
+				lvl, _, _ := strings.Cut(rest, " ")
+				return lvl
+			}
+		}
+	}
+	return ""
 }

@@ -216,6 +216,7 @@ func TestRewriteJob_stagesTheDueTablesInTheCheckBudget(t *testing.T) {
 // when the folder's disk cannot hold what the stage asks for.
 func TestRewriteJob_diskCheckRefusesAndWaitsAnHour(t *testing.T) {
 	sup, req, rs := rewriteRig(t, "orders")
+	logs := captureSlogFor(t)
 	prevDisk := diskSpaceFn
 	t.Cleanup(func() { diskSpaceFn = prevDisk })
 	diskSpaceFn = func(string) (uint64, uint64, error) { return 10 << 20, 100 << 30, nil }
@@ -246,6 +247,10 @@ func TestRewriteJob_diskCheckRefusesAndWaitsAnHour(t *testing.T) {
 	}
 	if d := until(); d < 50*time.Minute || d > time.Hour {
 		t.Fatalf("a disk refusal is tried again in %s, want about an hour", d)
+	}
+	// On by default, the refusal is news, not a fault: the refresh had room.
+	if lvl := levelOf(logs.String(), "not enough disk for the table's rewrite"); lvl != "INFO" {
+		t.Errorf("disk refusal at %q, want INFO when the job is on by default:\n%s", lvl, logs.String())
 	}
 	n := len(rs.Calls())
 	sup.maybeRewrite(req)
