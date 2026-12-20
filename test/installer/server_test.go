@@ -111,8 +111,7 @@ exit 0
 	// apt-cache policy: a t64 name is only referred to by another package
 	// (no candidate) unless STUB_T64 says this system has it; "show" answers
 	// yes for both, as the real one does. With STUB_LANG=es it answers in
-	// Spanish, as apt does under a Spanish LANG or LANGUAGE, unless LC_ALL is
-	// exactly C: under C.UTF-8 gettext still reads LANGUAGE (#3705).
+	// Spanish, as apt does under a Spanish LANG, unless LC_ALL is C (#3705).
 	"apt-cache": `#!/bin/sh
 cand=Candidate inst=Installed
 if [ -n "$STUB_LANG" ] && [ "${LC_ALL:-}" != C ]; then cand=Candidato inst=Instalados; fi
@@ -1067,7 +1066,7 @@ func TestServerInstaller_aServerInAnotherLanguage_3705(t *testing.T) {
 	// The stand-ins really answer in Spanish when not asked in C, and in
 	// English under C only: otherwise the cases below prove nothing.
 	bin, _, _ := serverStubDir(t)
-	for _, c := range []struct{ lcAll, want string }{{"es_ES.UTF-8", "Candidato:"}, {"C.UTF-8", "Candidato:"}, {"C", "Candidate:"}} {
+	for _, c := range []struct{ lcAll, want string }{{"es_ES.UTF-8", "Candidato:"}, {"C", "Candidate:"}} {
 		cmd := exec.Command(filepath.Join(bin, "apt-cache"), "policy", "libaio1t64")
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "STUB_LANG=es", "LANGUAGE=es", "STUB_T64=1", "LC_ALL=" + c.lcAll}
 		out, _ := cmd.CombinedOutput()

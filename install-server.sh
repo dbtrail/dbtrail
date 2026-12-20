@@ -254,8 +254,7 @@ set_env_dsn() {
 # knows the name is not enough: it also knows a name that another package only
 # refers to (Ubuntu 22.04 with the PostgreSQL project's repository refers to
 # libaio1t64, which it cannot install). apt translates "Candidate:" under the
-# LANG sudo keeps, so it is asked in C (#3705): C and not C.UTF-8, because
-# only the C locale makes gettext ignore LANGUAGE.
+# LANG sudo keeps, so it is asked in C, which every system has (#3705).
 installable() {
   c=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p' | head -n 1)
   [ -n "$c" ] && [ "$c" != "(none)" ]
