@@ -2795,6 +2795,9 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
   returns SQL and never runs it. Every other request gets `403`, including
   `POST /api/recover-cascade`, `/api/sql`, any other method on these paths,
   and a path spelled with an encoded slash.
+  `GET /api/servers` answers it with a short view of each server (see
+  [Registration token](#registration-token)), without the index, storage,
+  TLS or account settings.
 - The server is chosen per request with the `X-Bintrail-Server` header.
   Without the header the request reads the default server. The token itself
   is not tied to one server: the program that holds it is responsible for
@@ -2856,28 +2859,42 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
 - `POST /api/servers` takes these fields only: `name`, `flavor`, `schemas`,
   `no_archive`, `local_copy`, `source_host`, `source_port`, `source_user`,
   `source_password`, `source_database`, `source_slot`,
-  `source_publication`, `source_server_id` and `ssl_mode`. Any other field,
-  in any letter case, is refused with `400`: no `source_dsn` to paste, no
-  index connection (its database is made on this DBTrail's own index server),
-  no forwarding account, no S3 store, no folder and no TLS file of this
-  machine. It needs `watch`; `serve` does not start capture and refuses it.
-- The database host must be a Kubernetes service name inside the cluster:
+  `source_publication` and `ssl_mode`. Any other field, in any letter case,
+  is refused with `400`: no `source_dsn` to paste, no index connection (its
+  database is made on this DBTrail's own index server), no forwarding
+  account, no S3 store, no folder, no TLS file of this machine, and no
+  `source_server_id` (DBTrail picks the replication id itself, so a caller
+  cannot pick one a running replica already uses). It needs `watch`; `serve`
+  does not start capture and refuses it.
+- The database host name must be a Kubernetes service name:
   `<service>.<namespace>.svc`, or `<service>.<namespace>.svc.cluster.local`
   with or without a final dot. Letter case does not matter. An IP address, a
   bare name, `localhost`, another domain (`a.b.svc.example.com`), a port
   written in the host, a socket path and more than one host are refused with
   `400`, before DBTrail connects to anything. The check reads the address
   capture itself connects to. A cluster whose domain is not `cluster.local`
-  uses the short form. `POST /api/servers/{id}/monitor/start` with this token
-  answers `403` for a server whose host is not such a name, so a server added
-  by hand with another address is started only by a person.
+  uses the short form. The check is on the name, not on where it leads: a
+  Service of type `ExternalName` is such a name and can still point outside
+  the cluster, so who may create Services in which namespace still matters.
+  `POST /api/servers/{id}/monitor/start` with this token answers `403` for a
+  server whose host is not such a name, so a server added by hand with
+  another address is started only by a person.
+- `GET /api/servers` lists, to this token and to the history token, only
+  each server's `id`, `name`, `flavor`, `has_source`, `source_host`,
+  `source_port`, `source_database` and `monitor_state`, plus `default_id`:
+  none of the index, storage, TLS or account settings. The answer to
+  `POST /api/servers` with this token is that same short view. A session
+  and the access token keep the full list.
 - Set it with `BINTRAIL_CONSOLE_REGISTRATION_TOKEN`, or with
   `BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE` naming a file that holds it.
   There is no flag. It is read once, at start, with the same value rules and
   the same `.off` file as the [history token](#history-token).
 - When it equals the access token, the managed MCP token, the token for
   commands on this machine or the history token, the web interface does not
-  start, and under `watch` neither does capture. When it equals the
+  start, and under `watch` neither does capture. Under the Kubernetes
+  charts this does not happen: their `registration-check` step at pod start
+  turns the token off instead, with the name of the key it matched. When it
+  equals the
   monitoring token, or cannot be used, the startup log has an error, the
   registration token stays off and everything else starts, capture included.
   `GET /api/capabilities` reports `auth.registration_token` (`"on"`, `"off"`
@@ -2885,7 +2902,16 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
 - It is accepted only as an `Authorization: Bearer` header. A cookie carrying
   it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it. It does not
   count as a credential for a non-loopback bind and does not close first-run
-  setup. Audit records name its requests `registration-token`.
+  setup.
+- Its refusals are audit records (`authz.denied`) by `registration-token`:
+  a route outside its list, and a start refused for a server outside the
+  cluster. Every refusal of `POST /api/servers` and of a start is also a
+  warning in the log with a fixed reason (`registration_fields`,
+  `registration_no_source`, `registration_needs_watch`,
+  `registration_not_in_cluster`) and the server's name or id, never the host
+  or a password. A server added or a capture started with it is a line in
+  the log naming `registration-token` and the server; it is not an audit
+  record.
 
 ### External login providers
 

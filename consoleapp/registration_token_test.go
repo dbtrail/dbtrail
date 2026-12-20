@@ -217,3 +217,34 @@ func TestServeHandsTheRegistrationTokenToTheConsole(t *testing.T) {
 		t.Fatalf("runServe = %v, want the refusal for a registration token equal to the access token", err)
 	}
 }
+
+// TestWatchRefusesARegistrationTokenEqualToTheAccessToken: watch does not
+// start, capture included, when the two values are equal.
+func TestWatchRefusesARegistrationTokenEqualToTheAccessToken(t *testing.T) {
+	clearConsoleEnv(t)
+	clearMonitoringEnv(t)
+	clearHistoryEnv(t)
+	clearRegistrationEnv(t)
+	saved, savedProblem, savedSource := upRegToken, upRegTokenProblem, upRegTokenSource
+	savedTok := upConsoleToken
+	t.Cleanup(func() {
+		upRegToken, upRegTokenProblem, upRegTokenSource = saved, savedProblem, savedSource
+		upConsoleToken = savedTok
+	})
+	t.Setenv("BINTRAIL_CONSOLE_TOKEN", "shared-value")
+	t.Setenv(registrationTokenEnv, "shared-value")
+	if err := resolveUpConsoleEnv(&cobra.Command{}); err != nil {
+		t.Fatalf("resolveUpConsoleEnv: %v", err)
+	}
+	opts := upConsoleOpts()
+	opts.AuthFile = filepath.Join(t.TempDir(), "auth.yaml")
+	opts.ServersFile = filepath.Join(t.TempDir(), "servers.yaml")
+	cfg, err := upConsoleConfig(nil, "user:pass@tcp(127.0.0.1:3306)/binlog_index", opts, nil)
+	if err != nil {
+		t.Fatalf("upConsoleConfig: %v", err)
+	}
+	_, err = console.New(cfg)
+	if err == nil || !strings.Contains(err.Error(), "the registration token from "+registrationTokenEnv+" (console-registration-token in dbtrail.cnf): it is the same as the access token") {
+		t.Fatalf("console.New = %v, want the refusal that stops watch", err)
+	}
+}

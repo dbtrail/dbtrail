@@ -191,6 +191,30 @@ type serversResponse struct {
 	DefaultID string `json:"default_id"`
 }
 
+// scopedServerDTO is a server as GET /api/servers lists it to the history
+// and registration tokens: the fields a program matches a database by and
+// the capture state, none of the storage, TLS or account settings.
+type scopedServerDTO struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Flavor         string `json:"flavor"`
+	HasSource      bool   `json:"has_source"`
+	SourceHost     string `json:"source_host,omitempty"`
+	SourcePort     string `json:"source_port,omitempty"`
+	SourceDatabase string `json:"source_database,omitempty"`
+	MonitorState   string `json:"monitor_state,omitempty"`
+}
+
+func scopedServerView(d serverDTO) scopedServerDTO {
+	return scopedServerDTO{ID: d.ID, Name: d.Name, Flavor: d.Flavor, HasSource: d.HasSource,
+		SourceHost: d.SourceHost, SourcePort: d.SourcePort, SourceDatabase: d.SourceDatabase, MonitorState: d.MonitorState}
+}
+
+type scopedServersResponse struct {
+	Servers   []scopedServerDTO `json:"servers"`
+	DefaultID string            `json:"default_id"`
+}
+
 // serverRequest is the JSON body for POST/PUT /api/servers and test probes.
 // Either a full dsn or the structured fields. Password is a *string so PUT
 // distinguishes "omitted = keep the stored password" from `"" = clear it`.
@@ -339,6 +363,15 @@ func (s *Server) handleServersList(w http.ResponseWriter, r *http.Request) {
 	for _, e := range s.cm.reg.List() {
 		out = append(out, s.entryDTO(e))
 	}
+	if k := authKindFrom(r.Context()); k == authKindRegistration || k == authKindHistory {
+		// A program's token: only what it matches a database by.
+		scoped := make([]scopedServerDTO, len(out))
+		for i, d := range out {
+			scoped[i] = scopedServerView(d)
+		}
+		writeJSON(w, http.StatusOK, scopedServersResponse{Servers: scoped, DefaultID: s.cm.defaultID()})
+		return
+	}
 	family, mixed := s.installationFamily()
 	writeJSON(w, http.StatusOK, serversResponse{Family: family, Mixed: mixed, Servers: out, DefaultID: s.cm.defaultID()})
 }
@@ -384,7 +417,7 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if msg := registrationCreateRefusal(body); msg != "" {
-			writeJSONError(w, http.StatusBadRequest, msg)
+			registrationRefused(w, http.StatusBadRequest, msg, reasonRegistrationFields, "", "")
 			return
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -394,13 +427,13 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.SourceHost) == "" {
 			// Without a source the index would be read as typed, and the
 			// builder would ask for an index host this token cannot send.
-			writeJSONError(w, http.StatusBadRequest, registrationNoSourceMessage)
+			registrationRefused(w, http.StatusBadRequest, registrationNoSourceMessage, reasonRegistrationNoSource, req.Name, "")
 			return
 		}
 		if s.monitorCtrl == nil {
 			// The same reason: with nothing to derive the index on, the
 			// builder would ask for one.
-			writeJSONError(w, http.StatusBadRequest, registrationNeedsWatchMessage)
+			registrationRefused(w, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, req.Name, "")
 			return
 		}
 	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -417,11 +450,11 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		// source must be in the cluster, on the address capture reads, and
 		// the index is made on this daemon's own index server.
 		if err := registrationSourceRefusal(entry.SourceFlavor(), entry.SourceDSN); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationNotInCluster, entry.Name, "")
 			return
 		}
 		if !deriveIndex {
-			writeJSONError(w, http.StatusBadRequest, registrationNeedsWatchMessage)
+			registrationRefused(w, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, entry.Name, "")
 			return
 		}
 	}
@@ -441,6 +474,11 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req))
 	if err != nil {
 		writeNewServerError(w, newEntryErrStatus(err), err)
+		return
+	}
+	if registration {
+		slog.Info("console: server added with the registration token", "actor", registrationTokenActor, "server", added.Name, "id", added.ID)
+		writeJSON(w, http.StatusCreated, scopedServerView(s.entryDTO(added)))
 		return
 	}
 	writeJSON(w, http.StatusCreated, s.entryDTO(added))
@@ -1299,7 +1337,8 @@ func (s *Server) handleMonitorStart(w http.ResponseWriter, r *http.Request) {
 	// inside the cluster (registration_token.go).
 	if authKindFrom(r.Context()) == authKindRegistration {
 		if err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN); err != nil {
-			writeJSONError(w, http.StatusForbidden, err.Error())
+			recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationNotInCluster})
+			registrationRefused(w, http.StatusForbidden, err.Error(), reasonRegistrationNotInCluster, e.Name, e.ID)
 			return
 		}
 	}
@@ -1345,6 +1384,9 @@ func (s *Server) handleMonitorStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("monitor: stream started", "server", e.Name, "id", e.ID)
+	if authKindFrom(r.Context()) == authKindRegistration {
+		slog.Info("console: capture started with the registration token", "actor", registrationTokenActor, "server", e.Name, "id", e.ID)
+	}
 	writeJSON(w, http.StatusOK, monitorStartResponse{
 		Doctor:  report,
 		Started: true,

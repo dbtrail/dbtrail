@@ -138,12 +138,32 @@ func (s *Server) noteUnmatchedBearerRegistration() {
 // archive_s3) and a pasted source_dsn, whose parameters (a PostgreSQL
 // service file, passfile or certificate path) would read files here. Keys
 // are matched exactly: encoding/json matches field names without regard to
-// case, so "Source_DSN" would otherwise reach SourceDSN.
+// case, so "Source_DSN" would otherwise reach SourceDSN. source_server_id is
+// out too: DBTrail picks the replication id itself, so a caller cannot pick
+// one a live replica already uses.
 var registrationFields = []string{
 	"name", "flavor", "schemas", "no_archive", "local_copy",
 	"source_host", "source_port", "source_user", "source_password",
-	"source_database", "source_slot", "source_publication", "source_server_id",
+	"source_database", "source_slot", "source_publication",
 	"ssl_mode",
+}
+
+// The fixed reason codes a registration-token refusal is logged with. The
+// log never carries the host or a credential: the code says which rule
+// refused.
+const (
+	reasonRegistrationFields       = "registration_fields"
+	reasonRegistrationNoSource     = "registration_no_source"
+	reasonRegistrationNeedsWatch   = "registration_needs_watch"
+	reasonRegistrationNotInCluster = "registration_not_in_cluster"
+)
+
+// registrationRefused answers a refusal of the registration token and logs
+// it with its reason code and the server's name and id when known.
+func registrationRefused(w http.ResponseWriter, status int, msg, reason, name, id string) {
+	slog.Warn("console: registration token refused", "actor", registrationTokenActor,
+		"reason", reason, "server", name, "id", id, "status", status)
+	writeJSONError(w, status, msg)
 }
 
 // registrationCreateRefusal checks the keys of a create body sent with the

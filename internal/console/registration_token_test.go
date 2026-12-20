@@ -537,6 +537,9 @@ func TestRegistrationTokenCreate(t *testing.T) {
 		{"too few labels", `{"source_host":"shop.svc.cluster.local","source_user":"repl","source_password":"pw"}`, "Kubernetes service name"},
 		{"port in the host", `{"source_host":"db.shop.svc:3306","source_user":"repl","source_password":"pw"}`, "Kubernetes service name"},
 		{"port not a number", `{"source_host":"db.shop.svc","source_port":"33x","source_user":"repl","source_password":"pw"}`, "port"},
+		{"mysql port that spells another address", `{"source_host":"db.shop.svc","source_port":")/x@tcp(evil.com","source_user":"repl","source_password":"pw"}`, ""},
+		{"postgres port that spells another host", `{"flavor":"postgres","source_host":"pg.shop.svc","source_port":"5432,evil.com","source_user":"repl","source_password":"pw","source_database":"app","source_slot":"s","source_publication":"p"}`, ""},
+		{"replication id", `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","source_server_id":4242}`, `\"source_server_id\"`},
 		{"empty host", `{"source_host":"","source_user":"repl","source_password":"pw"}`, "source_host"},
 		{"no source", `{"name":"x"}`, "source_host"},
 		{"two postgres hosts", `{"flavor":"postgres","source_host":"a.b.svc,evil.com","source_user":"repl","source_password":"pw","source_database":"app","source_slot":"s","source_publication":"p"}`, "one host"},
@@ -694,5 +697,202 @@ func TestRegistrationPermissionsAreTheTwo(t *testing.T) {
 	slices.Sort(got)
 	if want := []string{"servers:read", "servers:write"}; !slices.Equal(got, want) {
 		t.Errorf("registrationPermissions = %v, want %v", got, want)
+	}
+}
+
+// The registration token is not a bind credential and leaves first-run
+// setup as it is.
+func TestRegistrationTokenIsNotABindCredential(t *testing.T) {
+	_, err := New(Config{Listen: "0.0.0.0:8090", RegistrationToken: regTestToken, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	var refusal bindRefusalError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("non-loopback bind with only a registration token: err = %v, want the bind refusal", err)
+	}
+	srv, err := New(Config{Listen: regTestHost, RegistrationToken: regTestToken, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !srv.setupAllowed() {
+		t.Fatal("a registration token closed first-run setup")
+	}
+}
+
+// A registration Bearer beside a full-access session cookie gets the
+// registration rules, not the cookie's.
+func TestRegistrationBearerBesideAFullAccessCookie(t *testing.T) {
+	srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+	sess, _, err := srv.sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"source_host":"10.0.0.5","source_user":"repl","source_password":"pw","schemas":"shop"}`,
+		`{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop","baseline_dir":"` + t.TempDir() + `"}`,
+	} {
+		req := httptest.NewRequest("POST", "http://"+regTestHost+"/api/servers", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: sessionCookieNameFor(req), Value: sess})
+		req.Header.Set("Authorization", "Bearer "+regTestToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || srv.cm.reg.Len() != 0 {
+			t.Errorf("POST %s with the registration Bearer and the cookie = %d %s, %d saved; want the registration 400", body, rec.Code, rec.Body, srv.cm.reg.Len())
+		}
+	}
+}
+
+// monitor/start refuses a stored PostgreSQL server whose address moves out
+// of the cluster by a parameter or a second host.
+func TestRegistrationTokenMonitorStartPostgres(t *testing.T) {
+	ctrl := &stubMonitorCtrl{}
+	srv := newEmptyRegistrationServer(t, ctrl)
+	for _, dsn := range []string{
+		"postgres://repl:" + monTestSourceSecret + "@pg.shop.svc:5432/app?host=10.0.0.5",
+		"postgres://repl:" + monTestSourceSecret + "@pg.shop.svc:5432,10.0.0.5:5432/app",
+	} {
+		e, err := srv.cm.reg.Add(ServerEntry{Name: "pg-" + strconv.Itoa(srv.cm.reg.Len()), DSN: "u:p@tcp(127.0.0.1:9)/i", SourceDSN: dsn, Flavor: "postgres", SourceSlot: "s", SourcePublication: "p"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/monitor/start", regTestToken, "")
+		if rec.Code != http.StatusForbidden || slices.Contains(ctrl.started, e.ID) {
+			t.Errorf("start %q = %d %s, started %v; want 403, not started", dsn, rec.Code, rec.Body, ctrl.started)
+		}
+	}
+	// The same server with one in-cluster host starts.
+	e, err := srv.cm.reg.Add(ServerEntry{Name: "pg-ok", DSN: "u:p@tcp(127.0.0.1:9)/i", SourceDSN: "postgres://repl:" + monTestSourceSecret + "@pg.shop.svc:5432/app", Flavor: "postgres", SourceSlot: "s", SourcePublication: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/monitor/start", regTestToken, ""); rec.Code != http.StatusOK || !slices.Contains(ctrl.started, e.ID) {
+		t.Errorf("start of an in-cluster PostgreSQL server = %d %s, want 200 and started", rec.Code, rec.Body)
+	}
+}
+
+// GET /api/servers to the history and registration tokens lists only what a
+// program matches a database by; the access token keeps the full view.
+func TestRegistrationAndHistoryTokensReadAReducedServerList(t *testing.T) {
+	allowed := []string{"id", "name", "flavor", "has_source", "source_host", "source_port", "source_database", "monitor_state"}
+	srv, id := newRegistrationServer(t, nil)
+	decode := func(t *testing.T, bearer string) (map[string]json.RawMessage, []map[string]json.RawMessage) {
+		t.Helper()
+		rec := regDo(t, srv, "GET", "/api/servers", bearer, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/servers = %d %s", rec.Code, rec.Body)
+		}
+		var top map[string]json.RawMessage
+		var list struct {
+			Servers []map[string]json.RawMessage `json:"servers"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &top); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		return top, list.Servers
+	}
+	for _, tok := range []struct{ name, value string }{{"history", histTestToken}, {"registration", regTestToken}} {
+		t.Run(tok.name, func(t *testing.T) {
+			top, servers := decode(t, tok.value)
+			for k := range top {
+				if k != "servers" && k != "default_id" {
+					t.Errorf("top-level key %q in the reduced list", k)
+				}
+			}
+			if len(servers) != 1 {
+				t.Fatalf("servers = %v, want the one", servers)
+			}
+			for k := range servers[0] {
+				if !slices.Contains(allowed, k) {
+					t.Errorf("key %q in the reduced view", k)
+				}
+			}
+			for _, k := range []string{"id", "name", "flavor", "has_source", "source_host", "source_port"} {
+				if _, ok := servers[0][k]; !ok {
+					t.Errorf("the reduced view lacks %q: %v", k, servers[0])
+				}
+			}
+			if string(servers[0]["id"]) != strconv.Quote(id) || string(servers[0]["source_host"]) != `"db.shop.svc"` {
+				t.Errorf("reduced view = %v, want id %s and the source host", servers[0], id)
+			}
+		})
+	}
+	_, full := decode(t, monTestAccess)
+	for _, k := range []string{"host", "user", "route_host"} {
+		if _, ok := full[0][k]; !ok {
+			t.Errorf("the access token's view lost %q", k)
+		}
+	}
+	// The create answer to the registration token is the reduced view too.
+	empty := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+	rec := regDo(t, empty, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`)
+	var created map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s (%v)", rec.Code, rec.Body, err)
+	}
+	for k := range created {
+		if !slices.Contains(allowed, k) {
+			t.Errorf("key %q in the create answer to the registration token", k)
+		}
+	}
+}
+
+// Each refusal is logged with its reason code and no host; a refused start
+// is also an audit record; an add and a start that go through are logged.
+func TestRegistrationTokenOutcomesAreLogged(t *testing.T) {
+	sink := installFakeSink(t)
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	logged := func(t *testing.T, want ...string) {
+		t.Helper()
+		log := buf.String()
+		buf.Reset()
+		for _, w := range want {
+			if !strings.Contains(log, w) {
+				t.Errorf("log = %q, want %q", log, w)
+			}
+		}
+		for _, secret := range []string{"10.0.0.5", "evil.com", "db.shop.svc", monTestSourceSecret, `"pw"`, regTestToken} {
+			if strings.Contains(log, secret) {
+				t.Errorf("log holds %q: %q", secret, log)
+			}
+		}
+	}
+	actor := "actor=" + registrationTokenActor
+	srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+	regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","host":"evil.com"}`)
+	logged(t, actor, "reason="+reasonRegistrationFields)
+	regDo(t, srv, "POST", "/api/servers", regTestToken, `{"name":"x"}`)
+	logged(t, actor, "reason="+reasonRegistrationNoSource, "server=x")
+	regDo(t, srv, "POST", "/api/servers", regTestToken, `{"name":"x","source_host":"10.0.0.5","source_user":"repl","source_password":"pw"}`)
+	logged(t, actor, "reason="+reasonRegistrationNotInCluster, "server=x")
+	serve := newEmptyRegistrationServer(t, nil)
+	regDo(t, serve, "POST", "/api/servers", regTestToken, `{"name":"x","source_host":"db.shop.svc","source_user":"repl","source_password":"pw"}`)
+	logged(t, actor, "reason="+reasonRegistrationNeedsWatch)
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"name":"shop","source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	added := onlyEntry(t, srv)
+	logged(t, "server added with the registration token", actor, "id="+added.ID)
+
+	ctrl := &stubMonitorCtrl{}
+	started, id := newRegistrationServer(t, ctrl)
+	buf.Reset()
+	regDo(t, started, "POST", "/api/servers/"+id+"/monitor/start", regTestToken, "")
+	logged(t, "capture started with the registration token", actor, "id="+id)
+	out, err := started.cm.reg.Add(ServerEntry{Name: "outside", DSN: "u:p@tcp(127.0.0.1:9)/i", SourceDSN: "repl:" + monTestSourceSecret + "@tcp(10.0.0.5:3306)/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(sink.all())
+	regDo(t, started, "POST", "/api/servers/"+out.ID+"/monitor/start", regTestToken, "")
+	logged(t, actor, "reason="+reasonRegistrationNotInCluster, "id="+out.ID)
+	evs := sink.all()[before:]
+	if len(evs) != 1 || evs[0].Action != "authz.denied" || evs[0].Actor != registrationTokenActor || evs[0].Detail["reason"] != reasonRegistrationNotInCluster {
+		t.Errorf("audit events = %+v, want one authz.denied by %q with reason %q", evs, registrationTokenActor, reasonRegistrationNotInCluster)
 	}
 }
