@@ -253,9 +253,11 @@ set_env_dsn() {
 # installable PKG: apt has a version of PKG to install. Asking apt whether it
 # knows the name is not enough: it also knows a name that another package only
 # refers to (Ubuntu 22.04 with the PostgreSQL project's repository refers to
-# libaio1t64, which it cannot install).
+# libaio1t64, which it cannot install). apt translates "Candidate:" under the
+# LANG sudo keeps, so it is asked in C (#3705): C and not C.UTF-8, because
+# only the C locale makes gettext ignore LANGUAGE.
 installable() {
-  c=$(apt-cache policy "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p' | head -n 1)
+  c=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p' | head -n 1)
   [ -n "$c" ] && [ "$c" != "(none)" ]
 }
 
@@ -344,8 +346,10 @@ system_rpms() {
     note "nothing to install: $pkgs are already here"
     return 0
   fi
+  # Asked in C, as installable() is: the headings read below are dnf's English
+  # words, which it translates under the LANG sudo keeps (#3705).
   # shellcheck disable=SC2086
-  plan=$(dnf install --assumeno --setopt=install_weak_deps=False $need 2>&1 < /dev/null) || true
+  plan=$(LC_ALL=C dnf install --assumeno --setopt=install_weak_deps=False $need 2>&1 < /dev/null) || true
   printf '\n$ dnf install --assumeno %s\n%s\n' "$need" "$plan" >> "$LOG"
   # The plan's headings (Installing:, Upgrading:, Removing:, ...) end with a
   # colon; the packages are the lines that start with a space. A package that
