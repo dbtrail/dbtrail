@@ -68,6 +68,7 @@ func TestResolveCopyAges_forgetsARemovedServer_3644(t *testing.T) {
 	// An answer still in flight at the removal brings the record back; the
 	// next resolve drops it again, still without a word.
 	srv.copyAges.note(gone.ID, copyAnswer{side: "copy", ranAt: time.Now(), files: map[string][]string{t.TempDir() + "/2026-12-12T19-05-00Z": {"shop.orders"}}})
+	logs.Reset() // what noting the answer said; the resolve is what is read
 	srv.ResolveCopyAges(t.Context())
 	for _, id := range srv.copyAges.ids() {
 		if id == gone.ID {
