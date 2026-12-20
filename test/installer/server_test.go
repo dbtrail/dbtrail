@@ -110,11 +110,14 @@ exit 0
 `,
 	// apt-cache policy: a t64 name is only referred to by another package
 	// (no candidate) unless STUB_T64 says this system has it; "show" answers
-	// yes for both, as the real one does.
+	// yes for both, as the real one does. With STUB_LANG=es it answers in
+	// Spanish, as apt does under a Spanish LANG, unless LC_ALL is C (#3705).
 	"apt-cache": `#!/bin/sh
+cand=Candidate inst=Installed
+if [ -n "$STUB_LANG" ] && [ "${LC_ALL:-}" != C ]; then cand=Candidato inst=Instalados; fi
 case "$1 $2" in
-  "policy "*t64) echo "$2:"; echo "  Installed: (none)"; [ -n "$STUB_T64" ] && echo "  Candidate: 0.3.113-6" || echo "  Candidate: (none)" ;;
-  "policy "*) echo "$2:"; echo "  Installed: (none)"; echo "  Candidate: 1.0" ;;
+  "policy "*t64) echo "$2:"; echo "  $inst: (none)"; [ -n "$STUB_T64" ] && echo "  $cand: 0.3.113-6" || echo "  $cand: (none)" ;;
+  "policy "*) echo "$2:"; echo "  $inst: (none)"; echo "  $cand: 1.0" ;;
 esac
 exit 0
 `,
@@ -166,11 +169,21 @@ exit 0
 	// dnf --assumeno prints a plan in dnf's own layout: the packages asked
 	// for under Installing:, then whatever STUB_DNF_PLAN adds. dnf install
 	// -y records them as installed, and with STUB_DNF_WRITES_MYCNF writes
-	// /etc/my.cnf, as mariadb-connector-c-config would.
+	// /etc/my.cnf, as mariadb-connector-c-config would. With STUB_LANG=es
+	// the plan's headings are in Spanish unless LC_ALL is C and LANGUAGE is
+	// empty: dnf is Python, whose gettext reads LANGUAGE first even under C.
 	"dnf": `#!/bin/sh
 echo "dnf $*" >> "$STUB_LOG"
 case " $* " in
   *" --assumeno "*)
+    spanish() {
+      if [ -n "$STUB_LANG" ] && { [ -n "${LANGUAGE:-}" ] || [ "${LC_ALL:-}" != C ]; }; then
+        sed -e 's/^Installing dependencies:$/Instalando dependencias:/' -e 's/^Installing:$/Instalando:/' \
+          -e 's/^Upgrading:$/Actualizando:/' -e 's/^Removing:$/Eliminando:/' -e 's/^Downgrading:$/Revirtiendo:/' \
+          -e 's/^Transaction Summary$/Resumen de la transacción/'
+      else cat; fi
+    }
+    {
     echo "Dependencies resolved."
     echo "================================================================"
     echo " Package          Arch     Version      Repository     Size"
@@ -183,6 +196,7 @@ case " $* " in
     echo "================================================================"
     echo "Install  2 Packages"
     echo "Operation aborted."
+    } | spanish
     exit 1 ;;
 esac
 db="$DBTRAIL_ROOT/var/lib/rpm-stub"; mkdir -p "$db"
@@ -1038,9 +1052,89 @@ func TestServerInstaller_ubuntu2404TakesTheT64Packages(t *testing.T) {
 	if !strings.Contains(r.calls, "libaio1t64") || !strings.Contains(r.calls, "libglib2.0-0t64") {
 		t.Errorf("the t64 packages were not installed:\n%s", r.calls)
 	}
+	if !strings.Contains(r.calls, "libpcre3") {
+		t.Errorf("libpcre3 was not asked for:\n%s", r.calls)
+	}
 	r = mustInstall(t, newServerRoot(t))
 	if strings.Contains(r.calls, "t64") {
 		t.Errorf("t64 packages on a system without them:\n%s", r.calls)
+	}
+}
+
+// A server whose language is not English (#3705): sudo keeps the caller's
+// LANG, and apt and dnf translate the words the installer reads. The worst
+// case is set: LANG, LANGUAGE and LC_ALL all Spanish.
+var spanishServer = []string{"STUB_LANG=es", "LANG=es_ES.UTF-8", "LANGUAGE=es", "LC_ALL=es_ES.UTF-8"}
+
+func TestServerInstaller_aServerInAnotherLanguage_3705(t *testing.T) {
+	// The stand-ins really answer in Spanish when not asked in C, and in
+	// English under C only: otherwise the cases below prove nothing.
+	bin, _, _ := serverStubDir(t)
+	for _, c := range []struct{ lcAll, want string }{{"es_ES.UTF-8", "Candidato:"}, {"C", "Candidate:"}} {
+		cmd := exec.Command(filepath.Join(bin, "apt-cache"), "policy", "libaio1t64")
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "STUB_LANG=es", "LANGUAGE=es", "STUB_T64=1", "LC_ALL=" + c.lcAll}
+		out, _ := cmd.CombinedOutput()
+		if !strings.Contains(string(out), c.want) {
+			t.Fatalf("the apt-cache stand-in under LC_ALL=%s does not say %q:\n%s", c.lcAll, c.want, out)
+		}
+	}
+	spanishPlan := []string{"Instalando:", "Instalando dependencias:", "Resumen de la transacción"}
+	englishPlan := []string{"Installing:", "Installing dependencies:", "Transaction Summary"}
+	for _, c := range []struct {
+		lcAll, language string
+		want, gone      []string
+	}{
+		{"es_ES.UTF-8", "es", spanishPlan, []string{"Installing", "Transaction Summary"}},
+		{"C", "es", spanishPlan, []string{"Installing", "Transaction Summary"}},
+		{"C", "", englishPlan, []string{"Instalando"}},
+	} {
+		cmd := exec.Command(filepath.Join(bin, "dnf"), "install", "--assumeno", "libaio")
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "STUB_LANG=es", "LANGUAGE=" + c.language, "LC_ALL=" + c.lcAll,
+			"STUB_LOG=" + filepath.Join(t.TempDir(), "calls.log"), `STUB_DNF_PLAN=Installing dependencies:\n libffi    x86_64   3.4.2-8.el9   baseos   40 k`}
+		out, _ := cmd.CombinedOutput()
+		for _, w := range c.want {
+			if !strings.Contains(string(out), w) {
+				t.Fatalf("the dnf stand-in under LC_ALL=%s LANGUAGE=%s does not say %q:\n%s", c.lcAll, c.language, w, out)
+			}
+		}
+		for _, w := range c.gone {
+			if strings.Contains(string(out), w) {
+				t.Fatalf("the dnf stand-in under LC_ALL=%s LANGUAGE=%s still says %q:\n%s", c.lcAll, c.language, w, out)
+			}
+		}
+	}
+
+	t.Run("apt picks the t64 packages", func(t *testing.T) {
+		r := mustInstall(t, newServerRoot(t), append(spanishServer, "STUB_T64=1")...)
+		if !strings.Contains(r.calls, "libaio1t64") || !strings.Contains(r.calls, "libglib2.0-0t64") {
+			t.Errorf("the t64 packages were not asked for:\n%s", r.calls)
+		}
+		if regexp.MustCompile(`(?m) libaio1( |$)`).MatchString(r.calls) {
+			t.Errorf("libaio1, which Ubuntu 24.04 does not have, was asked for:\n%s", r.calls)
+		}
+		// installable also decides mydumper's libpcre3, which a wrong answer
+		// would leave out without a word.
+		if !strings.Contains(r.calls, "libpcre3") {
+			t.Errorf("libpcre3 was not asked for:\n%s", r.calls)
+		}
+	})
+	for _, c := range []struct {
+		name, plan string
+		refused    bool
+	}{
+		{"dnf installs a plan that only adds packages", `Installing dependencies:\n libffi    x86_64   3.4.2-8.el9   baseos   40 k`, false},
+		{"dnf refuses an upgrade", `Upgrading:\n openssl-libs     x86_64   1:3.5.9-1.el9_9   baseos   2.3 M`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := installServer(t, newAL2023Root(t), alEnv(t, "x86_64", append(spanishServer, "STUB_DNF_PLAN="+c.plan)...)...)
+			installed := strings.Contains(r.calls, "dnf install -y") || strings.Contains(r.calls, "rpm -U")
+			if !c.refused && (r.failed || !installed) {
+				t.Errorf("a plan that only adds packages was refused:\n%s", r.out)
+			}
+			if c.refused && (!strings.Contains(r.out, "dnf would also change packages already on this machine") || installed) {
+				t.Errorf("an upgrade was not refused before anything was installed:\n%s\ncalls:\n%s", r.out, r.calls)
+			}
+		})
 	}
 }
 
