@@ -210,6 +210,38 @@ func (c *copyAges) forget(id string) {
 	delete(c.by, id)
 }
 
+// ids are the servers with a record, answered or not.
+func (c *copyAges) ids() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.by))
+	for id := range c.by {
+		out = append(out, id)
+	}
+	return out
+}
+
+// forgetRemovedCopyAges drops the record of every server no longer in the
+// registry (#3644). TidyTails forgets a removed server only with its tail
+// keeper, and a server answered from its snapshots alone (fast mode) never
+// had one: its record stayed, and every resolve asked its index again and
+// logged that the index could not be reached. Run before resolving, so a
+// removed server is not asked about even once. The boot server is never in
+// the registry, so it is never taken for removed.
+func (s *Server) forgetRemovedCopyAges() {
+	if s.cm == nil || s.cm.reg == nil {
+		return
+	}
+	for _, id := range s.copyAges.ids() {
+		if id == bootServerID {
+			continue // never in the registry, so never removed from it
+		}
+		if _, ok := s.cm.reg.Get(id); !ok {
+			s.copyAges.forget(id)
+		}
+	}
+}
+
 // lastTailedRan is when the copy's newest answer for server id that read
 // every table it asked for with its tail ran; zero when none did.
 func (c *copyAges) lastTailedRan(id string) time.Time {
@@ -636,6 +668,7 @@ func (s *Server) ResolveCopyAges(ctx context.Context) {
 		return
 	}
 	defer s.copyAges.resolving.Unlock()
+	s.forgetRemovedCopyAges()
 	s.resolveCaptureSamples(ctx)
 	for id, sets := range s.copyAges.pendingFor() {
 		if ctx.Err() != nil {
