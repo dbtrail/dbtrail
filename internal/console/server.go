@@ -115,6 +115,21 @@ type Config struct {
 	// HistoryTokenSource names where HistoryToken was read from, for New's
 	// refusals to start. "" names BINTRAIL_CONSOLE_HISTORY_TOKEN.
 	HistoryTokenSource string
+	// RegistrationToken is an OPT-IN credential for a program that adds a
+	// database inside the same Kubernetes cluster and starts its capture
+	// (registration_token.go): accepted as a Bearer on GET and POST
+	// /api/servers and POST /api/servers/{id}/monitor/start only. Empty turns
+	// it off. New refuses a value equal to Token, the managed MCP token, the
+	// local token or HistoryToken; one equal to MonitoringToken or with spaces
+	// in it is turned off instead. It is not a credential for the bind policy.
+	RegistrationToken string
+	// RegistrationTokenProblem is why a registration token that was set is
+	// off, the same as HistoryTokenProblem.
+	RegistrationTokenProblem string
+	// RegistrationTokenSource names where RegistrationToken was read from,
+	// for New's refusals to start. "" names
+	// BINTRAIL_CONSOLE_REGISTRATION_TOKEN.
+	RegistrationTokenSource string
 	// LocalAccessPath, when set, makes New write a LocalAccess file there: a
 	// token generated for this run plus the address to reach it, for commands
 	// on this machine (see LocalAccess). Empty writes nothing and accepts no
@@ -631,11 +646,17 @@ type Server struct {
 	monitoringOffWarn warnGate
 	// history is the history token, nil when none is set. Written once by
 	// New, read-only afterwards.
-	history *historyToken
+	history *scopedToken
 	// historyProblem is Config.HistoryTokenProblem; written by New only.
 	historyProblem string
 	// historyOffWarn limits noteUnmatchedBearerHistory to one line a minute.
 	historyOffWarn warnGate
+	// registration is the registration token, nil when none is set; and
+	// registrationProblem and registrationOffWarn its history twins. Written
+	// once by New, read-only afterwards (the gate locks itself).
+	registration        *scopedToken
+	registrationProblem string
+	registrationOffWarn warnGate
 	// localToken is the LocalAccess token of this run, accepted by
 	// tokenMiddleware only while localAccessPath, the file it was written to,
 	// is set; both "" when there is none.
@@ -1036,6 +1057,26 @@ func New(cfg Config) (*Server, error) {
 		slog.Error("console: the history token cannot be used, so it is off: programs that send it get 401 or the monitoring token's answers until it is corrected and DBTrail restarts; everything else starts as usual",
 			"reason", historyProblem)
 	}
+	// The registration token, the same way. Equal to the access, managed MCP,
+	// local or history token refuses to start: that value would get more
+	// than registration. Equal to the monitoring token, or unusable, turns it
+	// off and the process starts.
+	registrationProblem := cfg.RegistrationTokenProblem
+	registration, err := newScopedToken(cfg.RegistrationToken, token, registrationPermissions, errRegistrationTokenIsAccessToken)
+	switch {
+	case errors.Is(err, errRegistrationTokenIsAccessToken):
+		return nil, registrationStartError(cfg.RegistrationTokenSource, err)
+	case err != nil:
+		registration, registrationProblem = nil, registrationStartError(cfg.RegistrationTokenSource, err).Error()
+	case registration.sameToken(history):
+		return nil, registrationStartError(cfg.RegistrationTokenSource, errRegistrationTokenIsHistoryToken)
+	case registration.sameAs(monitoring):
+		registration, registrationProblem = nil, registrationStartError(cfg.RegistrationTokenSource, errRegistrationTokenIsMonitoringToken).Error()
+	}
+	if registration == nil && registrationProblem != "" && registrationProblem != cfg.RegistrationTokenProblem {
+		slog.Error("console: the registration token cannot be used, so it is off: programs that send it get 401 or the monitoring token's answers until it is corrected and DBTrail restarts; everything else starts as usual",
+			"reason", registrationProblem)
+	}
 	// A missing auth file is the EXPECTED first-run state (browser setup creates
 	// it). Only warn about a missing explicit --auth-file when setup is NOT the
 	// path — i.e. a token is configured (password login genuinely disabled until
@@ -1087,6 +1128,8 @@ func New(cfg Config) (*Server, error) {
 		monitoringProblem:       cfg.MonitoringTokenProblem,
 		history:                 history,
 		historyProblem:          historyProblem,
+		registration:            registration,
+		registrationProblem:     registrationProblem,
 		denyTables:              cfg.DenyTables,
 		redactCols:              cfg.RedactColumns,
 		profileActive:           profileActive,
@@ -1149,6 +1192,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if s.history != nil && s.managedTok.digestEquals(s.history.sum[:]) {
 		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsMCPToken)
+	}
+	if s.registration != nil && s.managedTok.digestEquals(s.registration.sum[:]) {
+		return nil, registrationStartError(cfg.RegistrationTokenSource, errRegistrationTokenIsMCPToken)
 	}
 	s.cm.hideBoot = cfg.HideBoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
@@ -1261,6 +1307,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if s.localToken != "" && s.history.matches(s.localToken) {
 		return nil, historyStartError(cfg.HistoryTokenSource, errHistoryTokenIsLocalToken)
+	}
+	if s.localToken != "" && s.registration.matches(s.localToken) {
+		return nil, registrationStartError(cfg.RegistrationTokenSource, errRegistrationTokenIsLocalToken)
 	}
 	return s, nil
 }

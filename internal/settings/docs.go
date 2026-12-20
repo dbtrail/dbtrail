@@ -566,6 +566,20 @@ var docs = map[string]Doc{
 		Example: "/run/secrets/history_token",
 		ReadBy:  "watch, serve",
 	},
+	"BINTRAIL_CONSOLE_REGISTRATION_TOKEN": {
+		Group:   "console",
+		Text:    "A token for a program that adds a database running in the same Kubernetes cluster and starts its capture, sent as a bearer token, on GET /api/servers, POST /api/servers and POST /api/servers/{id}/monitor/start only. Every other request gets 403. POST /api/servers takes the source fields only (name, flavor, schemas, no_archive, local_copy, source_host, source_port, source_user, source_password, source_database, source_slot, source_publication, source_server_id, ssl_mode): the history store database is made on this DBTrail's own index server. The database host must be a Kubernetes service name, <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local; an IP address, another domain or more than one host is refused with 400, and starting a server whose host is not one gets 403. It reads no row data. Refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start. When it equals console-token, the managed MCP token, the token DBTrail makes for commands on this machine or console-history-token, the web interface does not start, and under watch neither does capture. When it equals console-monitoring-token, or cannot be used, the startup log has an error, the registration token stays off, everything else starts, and GET /api/capabilities says why. Secret.",
+		Default: "none: no registration token",
+		Example: "REPLACE_WITH_A_LONG_RANDOM_TOKEN",
+		ReadBy:  "watch, serve",
+	},
+	"BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE": {
+		Group:   "console",
+		Text:    "File that holds console-registration-token, for a token kept out of the environment such as a mounted Kubernetes Secret (spaces and line ends around it are ignored). Set one of the two, not both. Read once at start; under the Kubernetes charts a step at pod start copies it, so a change to the Secret takes effect when the pod is recreated. A file that cannot be used is an error in the startup log and the registration token stays off. Like console-history-token-file, a missing file with a file of the same name ending in .off beside it turns the token off, logging nothing when the .off file is empty and a reason otherwise, and its contents are never shown.",
+		Default: "none",
+		Example: "/run/secrets/registration_token",
+		ReadBy:  "watch, serve",
+	},
 	"BINTRAIL_CONSOLE_URL": {
 		Group:   "console",
 		Text:    "The address people actually open the web interface at, when it is not the address it listens on (for example a container listening on 8090 behind a different published port). It only changes the address printed in the startup message; nothing listens, redirects or builds links from it.",

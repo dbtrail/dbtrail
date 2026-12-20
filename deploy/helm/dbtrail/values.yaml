@@ -23,6 +23,9 @@ image:
 # the log, when it repeats a password or monitoring-token of the Secret. With
 # helm template or Argo CD and no existingSecret it is made anew at every
 # sync, like monitoring-token, and takes effect when dbtrail-0 is recreated.
+# registration-token, the token for a program that adds a database running
+# in the same cluster and starts its capture, is kept the same way. It must
+# also differ from history-token.
 existingSecret: ""
 
 # Capture, snapshots and the web interface.

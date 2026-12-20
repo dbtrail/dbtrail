@@ -48,16 +48,16 @@ count "$all" "updateStrategy: {type: RollingUpdate}" 2
 count "$ext" "updateStrategy: {type: RollingUpdate}" 1
 yaml=$(grep -v '^[[:space:]]*#' <<<"$all")
 for w in OnDelete Parallel maxUnavailable partition; do hasnot "$yaml" "$w"; done
-# Nothing runs as root: two pods, five containers (web-login, history-check, console, router,
-# history store) in $all; one pod and four containers in $ext.
+# Nothing runs as root: two pods, six containers (web-login, history-check, registration-check,
+# console, router, history store) in $all; one pod and five containers in $ext.
 count "$all" "runAsNonRoot: true" 2
 count "$ext" "runAsNonRoot: true" 1
 count "$all" "runAsUser: 999" 2
 count "$ext" "runAsUser: 999" 1
-count "$all" 'drop: ["ALL"]' 5
-count "$ext" 'drop: ["ALL"]' 4
-count "$all" "allowPrivilegeEscalation: false" 5
-count "$ext" "allowPrivilegeEscalation: false" 4
+count "$all" 'drop: ["ALL"]' 6
+count "$ext" 'drop: ["ALL"]' 5
+count "$all" "allowPrivilegeEscalation: false" 6
+count "$ext" "allowPrivilegeEscalation: false" 5
 # Two minutes of TCP keepalive in the history store's pod.
 count "$all" "{name: net.ipv4.tcp_keepalive_time, value: \"60\"}" 1
 count "$all" "{name: net.ipv4.tcp_keepalive_intvl, value: \"10\"}" 1
@@ -177,7 +177,7 @@ while read -r o; do has "$all" "- $o"; done <<<"$options"
 
 # Every environment variable the chart sets by a fixed name is one of the
 # compose file's, or on this list.
-only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE "
+only_here=" BINTRAIL_INDEX_DSN BINTRAIL_CONSOLE_ALLOWED_HOSTS INDEX_PASSWORD DBTRAIL_MEMORY_LIMIT BINTRAIL_K8S_NAMESPACE BINTRAIL_K8S_PORT_HOST BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE "
 for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$all" | sort -u); do
   grep -q "^      $v: " "$compose" || [[ "$only_here" == *" $v "* ]] || fail "$v is not in $compose"
 done
@@ -292,7 +292,7 @@ done
 # The PostgreSQL port in pods of its own (port.replicas, #3585).
 # doc <render> <kind> <name>: that one object of the render.
 doc() { awk -v k="kind: $2" -v n="  name: $3" 'BEGIN { RS = "\n---\n" } index($0, k "\n") && index($0, "\n" n "\n")' <<<"$1"; }
-nopw() { grep -v -e '-password: ' -e '^  monitoring-token: ' -e '^  history-token: ' <<<"$1"; }
+nopw() { grep -v -e '-password: ' -e '^  monitoring-token: ' -e '^  history-token: ' -e '^  registration-token: ' <<<"$1"; }
 # 0, the default, renders as before: the same as nothing set, the router in
 # dbtrail-0 with its status on 127.0.0.1, and nothing of the router pods.
 r0=$(helm template t "$chart" --set port.replicas=0)
@@ -404,7 +404,7 @@ if grep -qE 'secretName: t$|index-password' <<<"$dep"; then fail "a router pod m
 # with the token off), never to a router.
 mon=/run/monitoring-token/monitoring-token
 monmount="- {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}"
-has "$secret_tpl" '"port-password" "monitoring-token" "history-token" }}'
+has "$secret_tpl" '"port-password" "monitoring-token" "history-token" "registration-token" }}'
 count "$all" "  monitoring-token: " 1
 montok=$(sed -n 's/^  monitoring-token: //p' <<<"$all" | base64 -d)
 [[ "$montok" =~ ^[A-Za-z0-9]{32}$ ]] || fail "the monitoring token is not 32 letters and digits"
@@ -412,7 +412,7 @@ for m in "all:t:$all" "ext:mine:$ext" "replicas:t:$(helm template t "$chart" --s
   label=${m%%:*}; rest=${m#*:}; sname=${rest%%:*}; r=${rest#*:}
   count "$r" "BINTRAIL_CONSOLE_MONITORING_TOKEN" 1
   count "$r" "$monmount" 1
-  count "$r" "optional: true" 2
+  count "$r" "optional: true" 3
   sts=$(doc "$r" StatefulSet t)
   c=$(ctr "$sts" console)
   grep -A1 'name: BINTRAIL_CONSOLE_MONITORING_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: $mon" || fail "$label: the web interface does not read the monitoring token file"
@@ -493,7 +493,7 @@ ck "$pw \"monitoring-token\" \"cG9y\"" >/dev/null || fail "the chart's own Secre
 # volume and file, for the web interface only, never for a router.
 hist=/run/history-token/history-token
 histmount="- {name: history-token, mountPath: /run/history-token, readOnly: true}"
-has "$secret_tpl" '"monitoring-token" "history-token" }}'
+has "$secret_tpl" '"monitoring-token" "history-token" "registration-token" }}'
 count "$all" "  history-token: " 1
 histtok=$(sed -n 's/^  history-token: //p' <<<"$all" | base64 -d)
 [[ "$histtok" =~ ^[A-Za-z0-9]{32}$ ]] || fail "the history token is not 32 letters and digits"
@@ -599,6 +599,99 @@ for mk in history_token historyToken History-Token; do
 done
 hcrun $pws "history-token=hist-tok" "history_token=Qz5mis9"
 [ "$hoff" = "<none>" ] && [ "$htok" = hist-tok ] || fail "history-check, history-token beside a misnamed key: token '$htok', off '$hoff'"
+# The registration token: the history token's shape, with its own key,
+# volumes, file and registration-check step, for the web interface only.
+# The step also refuses a value equal to history-token.
+reg=/run/registration-token/registration-token
+regmount="- {name: registration-token, mountPath: /run/registration-token, readOnly: true}"
+has "$secret_tpl" '"history-token" "registration-token" }}'
+count "$all" "  registration-token: " 1
+regtok=$(sed -n 's/^  registration-token: //p' <<<"$all" | base64 -d)
+[[ "$regtok" =~ ^[A-Za-z0-9]{32}$ ]] || fail "the registration token is not 32 letters and digits"
+[ "$regtok" != "$montok" ] && [ "$regtok" != "$histtok" ] || fail "the registration token is the monitoring or the history token"
+for m in "all:t:$all" "ext:mine:$ext" "replicas:t:$(helm template t "$chart" --set port.replicas=2)"; do
+  label=${m%%:*}; rest=${m#*:}; sname=${rest%%:*}; r=${rest#*:}
+  count "$r" "BINTRAIL_CONSOLE_REGISTRATION_TOKEN" 1
+  count "$r" "$regmount" 1
+  sts=$(doc "$r" StatefulSet t)
+  c=$(ctr "$sts" console)
+  grep -A1 'name: BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE$' <<<"$c" | grep -qF -- "value: $reg" || fail "$label: the web interface does not read the registration token file"
+  grep -qF -- "$regmount" <<<"$c" || fail "$label: the web interface does not mount the registration token"
+  v=$(ctr "$sts" registration-token)
+  grep -qF -- "emptyDir: {medium: Memory, sizeLimit: 1Mi}" <<<"$v" || fail "$label: the registration token's volume is not a memory emptyDir"
+  v=$(ctr "$sts" registration-secret)
+  for w in "secretName: $sname" "optional: true" "defaultMode: 0440"; do
+    grep -qF -- "$w" <<<"$v" || fail "$label: the registration-secret volume has no \"$w\""
+  done
+  rc=$(ctr "$sts" registration-check)
+  for w in "- {name: registration-secret, mountPath: /run/registration-secret, readOnly: true}" "- {name: registration-token, mountPath: /run/registration-token}" "allowPrivilegeEscalation: false"; do
+    grep -qF -- "$w" <<<"$rc" || fail "$label: the registration-check step has no \"$w\""
+  done
+  for k in console router web-login status-token history-check; do
+    if grep -qF registration-secret <<<"$(ctr "$sts" $k)"; then fail "$label: $k mounts the registration-secret volume"; fi
+  done
+  for k in router web-login status-token history-check; do
+    if grep -qF registration-token <<<"$(ctr "$sts" $k)"; then fail "$label: $k sees the registration token"; fi
+  done
+  if grep -qF registration-token <<<"$(doc "$r" Deployment t-router)"; then fail "$label: the router pods see the registration token"; fi
+done
+for k in BINTRAIL_CONSOLE_REGISTRATION_TOKEN BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE; do
+  refused "console.env: $k is not set here: the web interface reads the registration token from the key registration-token of the Secret" --set console.env.$k=x
+done
+has "$notes" "get secret t -o jsonpath='{.data.registration-token}' | base64 -d | grep . || { echo 'no registration-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }"
+if grep -qE '^[[:space:]]*registration-token: ' <<<"$notes"; then fail "the notes hold a registration-token data line"; fi
+u=$(upg up5 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y" "monitoring-token" "bW9u" "history-token" "aGlz"')
+[[ "$(sed -n 's/^  registration-token: //p' <<<"$u" | base64 -d)" =~ ^[A-Za-z0-9]{32}$ ]] || fail "an upgrade from a Secret without registration-token does not add one of 32 letters and digits"
+u=$(upg up6 '"index-password" "aW5k" "web-password" "d2Vi" "port-password" "cG9y" "monitoring-token" "bW9u" "history-token" "aGlz" "registration-token" "cmVn"')
+count "$u" "  registration-token: cmVn" 1
+count "$u" "  history-token: aGlz" 1
+for kv in index-password:aW5k web-password:d2ViCg== port-password:cG9y monitoring-token:bW9u history-token:aGlz; do
+  if out=$(ck "$pw \"monitoring-token\" \"bW9u\" \"history-token\" \"aGlz\" \"registration-token\" \"${kv#*:}\"" --set existingSecret=mine); then
+    fail "existingSecret with registration-token equal to ${kv%%:*} renders"
+  else
+    grep -qF "existingSecret: the key registration-token of the Secret mine is the same as its ${kv%%:*}" <<<"$out" || fail "registration-token equal to ${kv%%:*} is refused without saying so: $out"
+  fi
+done
+ck "$pw \"monitoring-token\" \"bW9u\" \"history-token\" \"aGlz\" \"registration-token\" \"cmVn\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a registration-token of its own is refused"
+ck "$pw \"registration-token\" \"cmVn\"" --set existingSecret=mine >/dev/null || fail "existingSecret with a registration-token alone is refused"
+# The registration-check step's script, run against fixture files, the same
+# cases as history-check's, and history-token as one more key to differ from.
+rcs=$(ctr "$(doc "$all" StatefulSet t)" registration-check | awk '/^            - \|$/ { on = 1; next } on && /^          [a-z]/ { exit } on { sub(/^              /, ""); print }')
+[ -n "$rcs" ] || fail "the registration-check step's script was not found"
+rcrun() { # rcrun <key=value>...: sets rrc, rtok, roff
+  rm -rf "${tmp:?}/rs" "$tmp/rd"; mkdir -p "$tmp/rs" "$tmp/rd"
+  printf 'stale\n' > "$tmp/rd/registration-token.off"; printf 'stale\n' > "$tmp/rd/registration-token"
+  local kv; for kv in "$@"; do printf '%s' "${kv#*=}" > "$tmp/rs/${kv%%=*}"; done
+  local s=${rcs//\/run\/registration-secret/$tmp/rs}; s=${s//\/run\/registration-token/$tmp/rd}
+  rrc=0; sh -c "$s" || rrc=$?
+  rtok=$(cat "$tmp/rd/registration-token" 2>/dev/null || echo "<none>"); roff=$(cat "$tmp/rd/registration-token.off" 2>/dev/null || echo "<none>")
+}
+rpws="$pws history-token=Qz6hs9"
+rcrun $rpws "registration-token=reg-tok"
+[ "$rrc" = 0 ] && [ "$rtok" = reg-tok ] && [ "$roff" = "<none>" ] || fail "registration-check, a token of its own: exit $rrc, token '$rtok', off '$roff'"
+rcrun $rpws
+[ "$rrc" = 0 ] && [ "$rtok" = "<none>" ] && [ -f "$tmp/rd/registration-token.off" ] && [ ! -s "$tmp/rd/registration-token.off" ] || fail "registration-check, no key: exit $rrc, token '$rtok', off '$roff', want an empty .off"
+rcrun $rpws "registration-token= "
+[ "$rrc" = 0 ] && [ "$rtok" = "<none>" ] && [ "$roff" = "empty-value" ] || fail "registration-check, an empty key: exit $rrc, token '$rtok', off '$roff'"
+for k in index-password web-password port-password monitoring-token history-token; do
+  v=${rpws#*$k=}; v=${v%% *}
+  rcrun $rpws "registration-token=$v"$'\n'
+  [ "$rrc" = 0 ] && [ "$rtok" = "<none>" ] && [ "$roff" = "same-as:$k" ] || fail "registration-check, equal to $k: exit $rrc, token '$rtok', off '$roff'"
+  [[ "$roff" != *"$v"* ]] || fail "registration-check, equal to $k: the reason holds the value"
+done
+rcrun "registration-token=reg-tok"
+[ "$rrc" = 0 ] && [ "$rtok" = reg-tok ] && [ "$roff" = "<none>" ] || fail "registration-check, only registration-token: exit $rrc, token '$rtok', off '$roff'"
+for mk in registration_token registrationToken Registration-Token; do
+  rcrun $rpws "$mk=Qz7mis9"
+  [ "$rrc" = 0 ] && [ "$rtok" = "<none>" ] && [ "$roff" = "misnamed-key:$mk" ] || fail "registration-check, misnamed key $mk: exit $rrc, token '$rtok', off '$roff'"
+done
+# history_token is the other token's typo, not this one's: off and silent.
+rcrun $rpws "history_token=Qz7mis9"
+[ "$rrc" = 0 ] && [ "$rtok" = "<none>" ] && [ -f "$tmp/rd/registration-token.off" ] && [ ! -s "$tmp/rd/registration-token.off" ] || fail "registration-check, the history token's typo: token '$rtok', off '$roff'"
+# The history-check step does not read registration-token, and still hands its
+# own token over beside one.
+hcrun $pws "history-token=hist-tok" "registration-token=hist-tok"
+[ "$hrc" = 0 ] && [ "$htok" = hist-tok ] || fail "history-check beside a registration-token: token '$htok', off '$hoff'"
 # The certificate: the chart's own, one for every router pod, for the port's
 # Service names, its key the certificate's.
 csec=$(doc "$r1" Secret t-port-tls)

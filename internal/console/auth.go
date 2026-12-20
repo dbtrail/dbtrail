@@ -245,6 +245,10 @@ const (
 	// and recover SQL on a fixed list of routes. Its own kind, never
 	// authKindToken, for the same reason.
 	authKindHistory
+	// authKindRegistration is the registration token
+	// (registration_token.go): add a server inside the cluster and start
+	// its capture. Its own kind, never authKindToken.
+	authKindRegistration
 )
 
 type authKindCtxKey struct{}
@@ -381,6 +385,23 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 			admit(ctx)
 			return
 		}
+		// The registration token, the same way as the history token, on the
+		// routes of registrationAllowedRoutes. New refuses a value equal to the
+		// access, local or history token and turns it off when it equals the
+		// monitoring token, so the order of these checks never decides what a
+		// request may do.
+		if !viaCookie && s.registration.matches(got) {
+			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindRegistration)
+			ctx = context.WithValue(ctx, policyCtxKey{}, s.registration.policy)
+			if !routeListAllowed(registrationAllowedRoutes, r.Method, r.URL) {
+				slog.Warn("console: registration token refused a route outside its list", "method", r.Method, "path", r.URL.Path, "actor", registrationTokenActor)
+				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": "registration_token_route"})
+				writeJSONError(w, http.StatusForbidden, registrationRouteMessage)
+				return
+			}
+			admit(ctx)
+			return
+		}
 		if identity, policy, ok := s.sessions.Lookup(got); ok {
 			ctx := context.WithValue(r.Context(), authKindCtxKey{}, authKindSession)
 			ctx = context.WithValue(ctx, policyCtxKey{}, policy)
@@ -391,6 +412,7 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 		if !viaCookie {
 			s.noteUnmatchedBearer()
 			s.noteUnmatchedBearerHistory()
+			s.noteUnmatchedBearerRegistration()
 		}
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing or invalid token")
 	})

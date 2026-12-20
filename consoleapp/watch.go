@@ -98,6 +98,9 @@ var (
 	upHistoryToken          string // BINTRAIL_CONSOLE_HISTORY_TOKEN(_FILE); no flag
 	upHistTokenProblem      string // why a set history token is off
 	upHistTokenSource       string // where the history token was read from
+	upRegToken              string // BINTRAIL_CONSOLE_REGISTRATION_TOKEN(_FILE); no flag
+	upRegTokenProblem       string // why a set registration token is off
+	upRegTokenSource        string // where the registration token was read from
 	upConsoleBaselineDir    string
 	upConsoleBaselineS3     string
 	upConsoleBaselineRetain string
@@ -1382,6 +1385,8 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	// The history token, the same way: environment or file only, and a value
 	// that cannot be used leaves it off without stopping capture.
 	upHistoryToken, upHistTokenSource, upHistTokenProblem = resolveHistoryToken()
+	// The registration token, the same way.
+	upRegToken, upRegTokenSource, upRegTokenProblem = resolveRegistrationToken()
 	if !cmd.Flags().Changed("baseline-dir") {
 		if v := os.Getenv("BINTRAIL_CONSOLE_BASELINE_DIR"); v != "" {
 			upConsoleBaselineDir = v
@@ -2533,6 +2538,9 @@ type consoleOpts struct {
 	// HistoryToken, HistoryTokenProblem and HistoryTokenSource are the
 	// console.Config fields of the same names (history_token.go).
 	HistoryToken, HistoryTokenProblem, HistoryTokenSource string
+	// RegistrationToken, RegistrationTokenProblem and RegistrationTokenSource
+	// are the console.Config fields of the same names (registration_token.go).
+	RegistrationToken, RegistrationTokenProblem, RegistrationTokenSource string
 	// FillsCopyMirrors is console.Config.FillsCopyMirrors.
 	FillsCopyMirrors bool
 	// CopyMirror is console.Config.CopyMirror.
@@ -2570,11 +2578,14 @@ func upConsoleOpts() consoleOpts {
 		PGRouterURLError: upPGRouterURLError,
 		PGRouterToken:    upPGRouterToken,
 		// Why a monitoring token that was set is off, and where it was read.
-		MonitoringTokenProblem: upMonTokenProblem,
-		MonitoringTokenSource:  upMonTokenSource,
-		HistoryToken:           upHistoryToken,
-		HistoryTokenProblem:    upHistTokenProblem,
-		HistoryTokenSource:     upHistTokenSource,
+		MonitoringTokenProblem:   upMonTokenProblem,
+		MonitoringTokenSource:    upMonTokenSource,
+		HistoryToken:             upHistoryToken,
+		HistoryTokenProblem:      upHistTokenProblem,
+		HistoryTokenSource:       upHistTokenSource,
+		RegistrationToken:        upRegToken,
+		RegistrationTokenProblem: upRegTokenProblem,
+		RegistrationTokenSource:  upRegTokenSource,
 	}
 }
 
@@ -2667,6 +2678,10 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		HistoryToken:        opts.HistoryToken,
 		HistoryTokenProblem: opts.HistoryTokenProblem,
 		HistoryTokenSource:  opts.HistoryTokenSource,
+		// The registration token (registration_token.go).
+		RegistrationToken:        opts.RegistrationToken,
+		RegistrationTokenProblem: opts.RegistrationTokenProblem,
+		RegistrationTokenSource:  opts.RegistrationTokenSource,
 		// What this daemon's own capture watches (#1802).
 		BootCaptureFilter: bootCaptureFilter(),
 		// The Overview asks the source whether capture is caught up (#1794).

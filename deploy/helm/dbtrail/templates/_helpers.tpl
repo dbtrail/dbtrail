@@ -205,3 +205,49 @@ topologySpreadConstraints:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end }}
+
+{{- /* One optional token's check at pod start, for the history token and the
+registration token: an init container that hands <name>-token to the web
+interface only when the Secret's key is set and differs from each of
+.others, and writes <name>-token.off otherwise. checks.yaml does the same
+when helm reads the cluster, which helm template and Argo CD do not. It never
+fails the pod. The .off file is empty when the Secret has no key with <name>
+in its name (the token is off and nothing is logged), or one code the web
+interface turns into the reason (misnamed-key:<key>, empty-value,
+same-as:<key>, copy-failed). Key names only, never a value. Takes root,
+name ("history", "registration") and others (the keys it must differ from). */ -}}
+{{- define "dbtrail.tokenCheck" -}}
+{{- $n := .name }}
+{{- $glob := "" }}
+{{- range $c := splitList "" $n }}{{ $glob = printf "%s[%s%s]" $glob (upper $c) $c }}{{ end -}}
+- name: {{ $n }}-check
+  # The {{ $n }} token, checked at pod start against the Secret's
+  # {{ join ", " .others }} (dbtrail.tokenCheck in _helpers.tpl).
+  image: {{ include "dbtrail.image" .root }}
+  command: ["/bin/sh", "-c"]
+  args:
+    - |
+      s=/run/{{ $n }}-secret; d=/run/{{ $n }}-token
+      rm -f "$d/{{ $n }}-token" "$d/{{ $n }}-token.off" "$d/.{{ $n }}-token"
+      rd() { tr -d ' \t\r\n' < "$1" 2>/dev/null; }
+      off() { if [ -n "$1" ]; then printf '%s\n' "$1"; fi > "$d/{{ $n }}-token.off"; exit 0; }
+      if [ ! -e "$s/{{ $n }}-token" ]; then
+        for f in "$s"/*; do
+          k=${f##*/}
+          case "$k" in *{{ $glob }}*) off "misnamed-key:$k" ;; esac
+        done
+        off ""
+      fi
+      h=$(rd "$s/{{ $n }}-token")
+      [ -n "$h" ] || off "empty-value"
+      for k in {{ join " " .others }}; do
+        if [ -e "$s/$k" ] && [ "$h" = "$(rd "$s/$k")" ]; then off "same-as:$k"; fi
+      done
+      cp "$s/{{ $n }}-token" "$d/.{{ $n }}-token" && mv "$d/.{{ $n }}-token" "$d/{{ $n }}-token" || off "copy-failed"
+      exit 0
+  securityContext:
+    {{- include "dbtrail.containerSecurity" .root | nindent 4 }}
+  volumeMounts:
+    - {name: {{ $n }}-secret, mountPath: /run/{{ $n }}-secret, readOnly: true}
+    - {name: {{ $n }}-token, mountPath: /run/{{ $n }}-token}
+{{- end }}

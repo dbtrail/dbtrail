@@ -112,43 +112,11 @@ spec:
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
             - {name: secret, mountPath: /run/secret, readOnly: true}
-        - name: history-check
-          # The history token, checked at pod start against the Secret's
-          # passwords and its monitoring-token. checks.yaml does the same when
-          # helm reads the cluster, which helm template and Argo CD do not. It never
-          # fails the pod. The web interface gets the token only when the key is
-          # set and has a value of its own; otherwise it gets history-token.off:
-          # empty when the Secret has no key with "history" in its name (the
-          # token is off and nothing is logged), or one code the web interface
-          # turns into the reason (misnamed-key:<key>, empty-value,
-          # same-as:<key>, copy-failed). Key names only, never a value.
-          image: {{ include "dbtrail.image" . }}
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              s=/run/history-secret; d=/run/history-token
-              rm -f "$d/history-token" "$d/history-token.off" "$d/.history-token"
-              rd() { tr -d ' \t\r\n' < "$1" 2>/dev/null; }
-              off() { if [ -n "$1" ]; then printf '%s\n' "$1"; fi > "$d/history-token.off"; exit 0; }
-              if [ ! -e "$s/history-token" ]; then
-                for f in "$s"/*; do
-                  k=${f##*/}
-                  case "$k" in *[Hh][Ii][Ss][Tt][Oo][Rr][Yy]*) off "misnamed-key:$k" ;; esac
-                done
-                off ""
-              fi
-              h=$(rd "$s/history-token")
-              [ -n "$h" ] || off "empty-value"
-              for k in index-password web-password port-password monitoring-token; do
-                if [ -e "$s/$k" ] && [ "$h" = "$(rd "$s/$k")" ]; then off "same-as:$k"; fi
-              done
-              cp "$s/history-token" "$d/.history-token" && mv "$d/.history-token" "$d/history-token" || off "copy-failed"
-              exit 0
-          securityContext:
-            {{- include "dbtrail.containerSecurity" . | nindent 12 }}
-          volumeMounts:
-            - {name: history-secret, mountPath: /run/history-secret, readOnly: true}
-            - {name: history-token, mountPath: /run/history-token}
+        {{- /* The history token and the registration token, each checked at
+        pod start (dbtrail.tokenCheck). The registration token must also
+        differ from history-token. */}}
+        {{- include "dbtrail.tokenCheck" (dict "root" . "name" "history" "others" (list "index-password" "web-password" "port-password" "monitoring-token")) | nindent 8 }}
+        {{- include "dbtrail.tokenCheck" (dict "root" . "name" "registration" "others" (list "index-password" "web-password" "port-password" "monitoring-token" "history-token")) | nindent 8 }}
       containers:
         - name: console
           image: {{ include "dbtrail.image" . }}
@@ -186,6 +154,11 @@ spec:
             # the history-check step writes (history-token.off when it is off).
             - name: BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE
               value: /run/history-token/history-token
+            # The registration token (add a database inside the cluster and
+            # start its capture), from the file the registration-check step
+            # writes (registration-token.off when it is off).
+            - name: BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE
+              value: /run/registration-token/registration-token
           {{- with .Values.console.envFromSecret }}
           envFrom:
             - secretRef: {name: {{ . }}}
@@ -218,6 +191,7 @@ spec:
             - {name: state, mountPath: /var/lib/bintrail}
             - {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}
             - {name: history-token, mountPath: /run/history-token, readOnly: true}
+            - {name: registration-token, mountPath: /run/registration-token, readOnly: true}
         {{- if not $replicas }}
         {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
         {{- end }}
@@ -248,6 +222,15 @@ spec:
         - name: history-token
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: history-secret
+          secret:
+            secretName: {{ include "dbtrail.secret" . }}
+            defaultMode: 0440
+            optional: true
+        # The registration token, the same way: written by the
+        # registration-check step from the Secret, which only that step mounts.
+        - name: registration-token
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: registration-secret
           secret:
             secretName: {{ include "dbtrail.secret" . }}
             defaultMode: 0440

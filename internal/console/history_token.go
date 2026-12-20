@@ -59,10 +59,10 @@ var historyPermissions = []ext.Permission{
 // token.
 const historyTokenActor = "history-token"
 
-// historyRoute is one (method, path) the history token may call. pattern uses
-// apiRoutePerms syntax ("{}" is one path segment), though no route here has
-// a placeholder today.
-type historyRoute struct {
+// tokenRoute is one (method, path) a token with a route list (the history
+// token, the registration token) may call. pattern uses apiRoutePerms syntax
+// ("{}" is one path segment).
+type tokenRoute struct {
 	method  string
 	pattern string
 }
@@ -78,7 +78,7 @@ type historyRoute struct {
 //   - GET /api/coverage: which time range the index holds;
 //   - POST /api/recover: the SQL that undoes a set of changes. It generates
 //     SQL and never runs it.
-var historyAllowedRoutes = []historyRoute{
+var historyAllowedRoutes = []tokenRoute{
 	{http.MethodGet, "/api/servers"},
 	{http.MethodGet, "/api/events"},
 	{http.MethodGet, "/api/events/head"},
@@ -94,8 +94,21 @@ var historyAllowedRoutes = []historyRoute{
 // slash) is refused, since the check and the router could otherwise disagree
 // on which handler it reaches.
 func historyRouteAllowed(method string, u *url.URL) bool {
+	return routeListAllowed(historyAllowedRoutes, method, u)
+}
+
+// routeListAllowed reports whether method and u match a row of routes, with
+// both readings of the path matching the same row (historyRouteAllowed). A
+// "{}" segment never matches "." or "..": the router would clean such a path
+// to another route.
+func routeListAllowed(routes []tokenRoute, method string, u *url.URL) bool {
 	decoded, routed := pathReadings(u)
-	for _, hr := range historyAllowedRoutes {
+	for _, reading := range [][]string{decoded, routed} {
+		if slices.Contains(reading, ".") || slices.Contains(reading, "..") {
+			return false
+		}
+	}
+	for _, hr := range routes {
 		if hr.method == method && segmentsMatch(hr.pattern, decoded) && segmentsMatch(hr.pattern, routed) {
 			return true
 		}
@@ -106,11 +119,12 @@ func historyRouteAllowed(method string, u *url.URL) bool {
 // historyRouteMessage is the 403 for a route outside historyAllowedRoutes.
 const historyRouteMessage = "forbidden: the history token only calls GET /api/servers, /api/events, /api/events/head, /api/schema-changes, /api/schemas, /api/coverage and POST /api/recover"
 
-// historyToken is the configured history token: its SHA-256 digest (the value
+// scopedToken is a configured Bearer token with a fixed policy (the history
+// token, the registration token): its SHA-256 digest (the value
 // itself is not kept) and the policy every request it lets in carries. Both
 // fields are written once by New and only read afterwards, so no lock guards
 // them.
-type historyToken struct {
+type scopedToken struct {
 	sum    [sha256.Size]byte
 	policy *ext.AccessPolicy
 }
@@ -150,7 +164,14 @@ func historyStartError(source string, err error) error {
 // (the feature is off). accessToken is the operator's token, which the history
 // token must not equal. The other credentials are compared in New, where they
 // exist.
-func newHistoryToken(value, accessToken string) (*historyToken, error) {
+func newHistoryToken(value, accessToken string) (*scopedToken, error) {
+	return newScopedToken(value, accessToken, historyPermissions, errHistoryTokenIsAccessToken)
+}
+
+// newScopedToken is newHistoryToken for any token with a fixed policy perms:
+// nil when value is empty, errHistoryTokenSpaces for a value with spaces or
+// line breaks, isAccess when it equals accessToken.
+func newScopedToken(value, accessToken string, perms []ext.Permission, isAccess error) (*scopedToken, error) {
 	if value == "" {
 		return nil, nil
 	}
@@ -160,18 +181,18 @@ func newHistoryToken(value, accessToken string) (*historyToken, error) {
 		return nil, errHistoryTokenSpaces
 	}
 	if accessToken != "" && subtle.ConstantTimeCompare([]byte(value), []byte(accessToken)) == 1 {
-		return nil, errHistoryTokenIsAccessToken
+		return nil, isAccess
 	}
-	return &historyToken{
+	return &scopedToken{
 		sum:    sha256.Sum256([]byte(value)),
-		policy: &ext.AccessPolicy{Permissions: slices.Clone(historyPermissions)},
+		policy: &ext.AccessPolicy{Permissions: slices.Clone(perms)},
 	}, nil
 }
 
 // matches reports whether got is the history token. Nil-safe (no token
 // configured matches nothing). Digests are compared, so the comparison is
 // constant-time over equal 32-byte inputs whatever got's length.
-func (h *historyToken) matches(got string) bool {
+func (h *scopedToken) matches(got string) bool {
 	if h == nil || got == "" {
 		return false
 	}
@@ -209,6 +230,6 @@ func (s *Server) noteUnmatchedBearerHistory() {
 
 // sameAs reports whether the history token and the monitoring token hold the
 // same value. Nil-safe: either one unset is never the same.
-func (h *historyToken) sameAs(m *monitoringToken) bool {
+func (h *scopedToken) sameAs(m *monitoringToken) bool {
 	return h != nil && m != nil && subtle.ConstantTimeCompare(h.sum[:], m.sum[:]) == 1
 }

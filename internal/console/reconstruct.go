@@ -200,7 +200,7 @@ type capabilitiesResponse struct {
 // "how did I log in" goes stale across reloads.
 type authCapsInfo struct {
 	PasswordSet bool   `json:"password_set"`
-	AuthKind    string `json:"auth_kind"` // "token" | "session" | "monitoring" | "history"
+	AuthKind    string `json:"auth_kind"` // "token" | "session" | "monitoring" | "history" | "registration"
 	// MonitoringToken is the read-only monitoring token's state ("on", "off",
 	// "invalid: <reason>"), reported to full-access sessions only: a scoped
 	// session, the monitoring token itself included, gets it omitted.
@@ -208,6 +208,9 @@ type authCapsInfo struct {
 	// HistoryToken is the history token's state, reported the same way and
 	// to the same sessions as MonitoringToken.
 	HistoryToken string `json:"history_token,omitempty"`
+	// RegistrationToken is the registration token's state, reported the
+	// same way.
+	RegistrationToken string `json:"registration_token,omitempty"`
 }
 
 // extensionViewDTO is the wire view of one console surface contributed by an
@@ -242,6 +245,8 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		kind = "monitoring"
 	case authKindHistory:
 		kind = "history"
+	case authKindRegistration:
+		kind = "registration"
 	}
 	resp := capabilitiesResponse{
 		Monitor:         s.monitorCtrl != nil,
@@ -274,6 +279,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	if policyFrom(r.Context()) == nil {
 		resp.Auth.MonitoringToken = s.monitoringTokenState()
 		resp.Auth.HistoryToken = s.historyTokenState()
+		resp.Auth.RegistrationToken = s.registrationTokenState()
 	}
 	if b, err := s.resolve(r); err == nil {
 		// A per-session data profile refuses reconstruct/cascade (baseline reads
