@@ -90,7 +90,7 @@ func TestSQLTextDeclineSQL_zeroDate(t *testing.T) {
 		}
 	}
 	run := func(view string) error {
-		script := sqlTextDeclineSQL([]sqlTextGuard{
+		script := sqlTextScriptFor([]sqlTextGuard{
 			{view: `"` + view + `"`, label: "shop.orders", column: "note", pattern: sqlTextPrintable},
 			{view: `"` + view + `"`, label: "shop.orders", column: "made", zeroDate: true},
 		})

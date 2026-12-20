@@ -374,7 +374,9 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 	}
 	if strings.TrimSpace(checks) != "" {
 		if _, err := conn.ExecContext(ctx, checks); err != nil {
-			return wireResult{Error: &wireError{Kind: errQuery, Message: err.Error()}}
+			// Marked as the checks' (#3643): the parent remembers a decline
+			// by the check that raised it, never by text a statement can write.
+			return wireResult{Error: &wireError{Kind: errQuery, Message: err.Error()}, CheckFailed: true}
 		}
 	}
 	// A settings name qualified with a schema of the copy is the copy's

@@ -249,10 +249,11 @@ func TestSQLTextPatterns(t *testing.T) {
 	}
 }
 
-// The check as the script ends with it: one statement per view, over the
-// view's own name, each column cast to text.
-func TestSQLTextDeclineSQL(t *testing.T) {
-	got := sqlTextDeclineSQL([]sqlTextGuard{
+// The check as the script ends with it (sqlTextMemo.plan, with nothing
+// remembered): one statement per view, over the view's own name, each column
+// cast to text.
+func TestSQLTextChecksScript(t *testing.T) {
+	got := sqlTextScriptFor([]sqlTextGuard{
 		{view: `"shop"."people"`, label: "shop.people", column: "name", pattern: sqlTextSortable},
 		{view: `"shop"."people"`, label: "shop.people", column: `we"ird`, pattern: sqlTextPrintable},
 		{view: `"shop"."legacy"`, label: "shop.legacy", column: "ref", pattern: sqlTextPrintable},
@@ -269,7 +270,7 @@ func TestSQLTextDeclineSQL(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	if sqlTextDeclineSQL(nil) != "" {
+	if sqlTextScriptFor(nil) != "" {
 		t.Error("no guard should add nothing")
 	}
 }

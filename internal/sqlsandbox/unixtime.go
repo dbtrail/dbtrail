@@ -87,3 +87,22 @@ const declineMarker = "\n-- copy checks (#2533)\n"
 func DeclineSQL(cond, what string) string {
 	return declineMarker + "SELECT CASE WHEN " + cond + " THEN error('" + strings.ReplaceAll(what+" "+valueDeclinedMark, "'", "''") + "') END;\n"
 }
+
+// DeclinedBy reports whether err is the decline of the check
+// DeclineSQL(cond, what) wrote, raised while the checks ran (QueryError.Check,
+// #3643): what the caller needs to remember which check declined. A statement
+// that raises the same text itself (error('...') is DuckDB SQL a client can
+// write) is not one.
+func DeclinedBy(err error, what string) bool {
+	var q *QueryError
+	return errors.As(err, &q) && q.Check && strings.Contains(q.Message, what+" "+valueDeclinedMark)
+}
+
+// DeclineError is a decline the console raises itself, for a check whose
+// answer it knows without running it (#3643): what then ends with the same
+// mark as DeclineSQL's, so DeclinedValue and DeclinedBy read it as they read
+// the engine's, and read routing sends the statement to MySQL as the copy's
+// decision.
+func DeclineError(what string) error {
+	return &QueryError{Message: what + " " + valueDeclinedMark, Check: true}
+}
