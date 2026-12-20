@@ -152,10 +152,10 @@ var registrationFields = []string{
 // log never carries the host or a credential: the code says which rule
 // refused.
 const (
-	reasonRegistrationFields       = "registration_fields"
-	reasonRegistrationNoSource     = "registration_no_source"
-	reasonRegistrationNeedsWatch   = "registration_needs_watch"
-	reasonRegistrationNotInCluster = "registration_not_in_cluster"
+	reasonRegistrationFields        = "registration_fields"
+	reasonRegistrationNoSource      = "registration_no_source"
+	reasonRegistrationNeedsWatch    = "registration_needs_watch"
+	reasonRegistrationSourceRefused = "registration_source_refused"
 )
 
 // registrationRefused answers a refusal of the registration token and logs

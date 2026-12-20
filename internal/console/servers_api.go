@@ -192,8 +192,11 @@ type serversResponse struct {
 }
 
 // scopedServerDTO is a server as GET /api/servers lists it to the history
-// and registration tokens: the fields a program matches a database by and
-// the capture state, none of the storage, TLS or account settings.
+// and registration tokens: the fields the OpenEverest plugin's
+// dbtrailServer struct reads (the plugin itself lists servers with the
+// monitoring token, which keeps the full view), kept to that shape, plus
+// the capture state (set only under watch). None of the storage, TLS or
+// account settings.
 type scopedServerDTO struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
@@ -450,7 +453,7 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		// source must be in the cluster, on the address capture reads, and
 		// the index is made on this daemon's own index server.
 		if err := registrationSourceRefusal(entry.SourceFlavor(), entry.SourceDSN); err != nil {
-			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationNotInCluster, entry.Name, "")
+			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
 			return
 		}
 		if !deriveIndex {
@@ -1337,8 +1340,8 @@ func (s *Server) handleMonitorStart(w http.ResponseWriter, r *http.Request) {
 	// inside the cluster (registration_token.go).
 	if authKindFrom(r.Context()) == authKindRegistration {
 		if err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN); err != nil {
-			recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationNotInCluster})
-			registrationRefused(w, http.StatusForbidden, err.Error(), reasonRegistrationNotInCluster, e.Name, e.ID)
+			recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceRefused})
+			registrationRefused(w, http.StatusForbidden, err.Error(), reasonRegistrationSourceRefused, e.Name, e.ID)
 			return
 		}
 	}

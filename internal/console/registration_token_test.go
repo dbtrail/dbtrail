@@ -725,19 +725,29 @@ func TestRegistrationBearerBesideAFullAccessCookie(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, body := range []string{
-		`{"source_host":"10.0.0.5","source_user":"repl","source_password":"pw","schemas":"shop"}`,
-		`{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop","baseline_dir":"` + t.TempDir() + `"}`,
-	} {
+	send := func(body, bearer string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "http://"+regTestHost+"/api/servers", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(&http.Cookie{Name: sessionCookieNameFor(req), Value: sess})
-		req.Header.Set("Authorization", "Bearer "+regTestToken)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadRequest || srv.cm.reg.Len() != 0 {
+		return rec
+	}
+	withDir := `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop","baseline_dir":"` + t.TempDir() + `"}`
+	for _, body := range []string{
+		`{"source_host":"10.0.0.5","source_user":"repl","source_password":"pw","schemas":"shop"}`,
+		withDir,
+	} {
+		if rec := send(body, regTestToken); rec.Code != http.StatusBadRequest || srv.cm.reg.Len() != 0 {
 			t.Errorf("POST %s with the registration Bearer and the cookie = %d %s, %d saved; want the registration 400", body, rec.Code, rec.Body, srv.cm.reg.Len())
 		}
+	}
+	// The cookie alone is a full-access session: the same body is added.
+	if rec := send(withDir, ""); rec.Code != http.StatusCreated {
+		t.Errorf("POST with the cookie alone = %d %s, want 201", rec.Code, rec.Body)
 	}
 }
 
@@ -868,7 +878,7 @@ func TestRegistrationTokenOutcomesAreLogged(t *testing.T) {
 	regDo(t, srv, "POST", "/api/servers", regTestToken, `{"name":"x"}`)
 	logged(t, actor, "reason="+reasonRegistrationNoSource, "server=x")
 	regDo(t, srv, "POST", "/api/servers", regTestToken, `{"name":"x","source_host":"10.0.0.5","source_user":"repl","source_password":"pw"}`)
-	logged(t, actor, "reason="+reasonRegistrationNotInCluster, "server=x")
+	logged(t, actor, "reason="+reasonRegistrationSourceRefused, "server=x")
 	serve := newEmptyRegistrationServer(t, nil)
 	regDo(t, serve, "POST", "/api/servers", regTestToken, `{"name":"x","source_host":"db.shop.svc","source_user":"repl","source_password":"pw"}`)
 	logged(t, actor, "reason="+reasonRegistrationNeedsWatch)
@@ -890,9 +900,9 @@ func TestRegistrationTokenOutcomesAreLogged(t *testing.T) {
 	}
 	before := len(sink.all())
 	regDo(t, started, "POST", "/api/servers/"+out.ID+"/monitor/start", regTestToken, "")
-	logged(t, actor, "reason="+reasonRegistrationNotInCluster, "id="+out.ID)
+	logged(t, actor, "reason="+reasonRegistrationSourceRefused, "id="+out.ID)
 	evs := sink.all()[before:]
-	if len(evs) != 1 || evs[0].Action != "authz.denied" || evs[0].Actor != registrationTokenActor || evs[0].Detail["reason"] != reasonRegistrationNotInCluster {
-		t.Errorf("audit events = %+v, want one authz.denied by %q with reason %q", evs, registrationTokenActor, reasonRegistrationNotInCluster)
+	if len(evs) != 1 || evs[0].Action != "authz.denied" || evs[0].Actor != registrationTokenActor || evs[0].Detail["reason"] != reasonRegistrationSourceRefused {
+		t.Errorf("audit events = %+v, want one authz.denied by %q with reason %q", evs, registrationTokenActor, reasonRegistrationSourceRefused)
 	}
 }

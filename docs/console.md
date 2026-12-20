@@ -2882,7 +2882,8 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
 - `GET /api/servers` lists, to this token and to the history token, only
   each server's `id`, `name`, `flavor`, `has_source`, `source_host`,
   `source_port`, `source_database` and `monitor_state`, plus `default_id`:
-  none of the index, storage, TLS or account settings. The answer to
+  none of the index, storage, TLS or account settings (`monitor_state` only
+  under `watch`, where something captures). The answer to
   `POST /api/servers` with this token is that same short view. A session
   and the access token keep the full list.
 - Set it with `BINTRAIL_CONSOLE_REGISTRATION_TOKEN`, or with
@@ -2904,11 +2905,13 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   count as a credential for a non-loopback bind and does not close first-run
   setup.
 - Its refusals are audit records (`authz.denied`) by `registration-token`:
-  a route outside its list, and a start refused for a server outside the
-  cluster. Every refusal of `POST /api/servers` and of a start is also a
+  a route outside its list, and a start refused because the source address
+  breaks its rules. Each refusal by its own rules (a field outside the list,
+  no source, no capture under `serve`, a source address refused) of
+  `POST /api/servers` or of a start is also a
   warning in the log with a fixed reason (`registration_fields`,
   `registration_no_source`, `registration_needs_watch`,
-  `registration_not_in_cluster`) and the server's name or id, never the host
+  `registration_source_refused`) and the server's name or id, never the host
   or a password. A server added or a capture started with it is a line in
   the log naming `registration-token` and the server; it is not an audit
   record.
