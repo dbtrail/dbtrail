@@ -1,6 +1,7 @@
 package console
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,11 @@ func TestResolveCopyAges_forgetsARemovedServer_3644(t *testing.T) {
 		t.Fatal("the removed server has a tail keeper: this case is the one without")
 	}
 
-	logs := captureLog(t)
+	// From Debug up: the fault log says a server's fault at Warn once a
+	// minute and at Debug in between, and noting the snapshot-only answer
+	// above already took this minute's Warn. Any line naming the removed
+	// server means it was asked about.
+	logs := captureLogsAt(t, slog.LevelDebug)
 	srv.ResolveCopyAges(t.Context())
 
 	if strings.Contains(logs.String(), gone.ID) {
