@@ -226,12 +226,16 @@ func (c *copyAges) ids() []string {
 // keeper, and a server answered from its snapshots alone (fast mode) never
 // had one: its record stayed, and every resolve asked its index again and
 // logged that the index could not be reached. Run before resolving, so a
-// removed server is not asked about even once.
+// removed server is not asked about even once. The boot server is never in
+// the registry, so it is never taken for removed.
 func (s *Server) forgetRemovedCopyAges() {
 	if s.cm == nil || s.cm.reg == nil {
 		return
 	}
 	for _, id := range s.copyAges.ids() {
+		if id == bootServerID {
+			continue // never in the registry, so never removed from it
+		}
 		if _, ok := s.cm.reg.Get(id); !ok {
 			s.copyAges.forget(id)
 		}

@@ -34,10 +34,16 @@ func TestResolveCopyAges_forgetsARemovedServer_3644(t *testing.T) {
 	// so a resolve has nothing to ask its index.
 	srv.copyAges.note(kept.ID, copyAnswer{side: "copy", ranAt: now.Add(-time.Second), tailThrough: now.Add(-time.Second), allTailed: true})
 	srv.copyAges.captureRead(kept.ID, captureSample{readAt: now}, nil, "")
+	// The boot server is never in the registry: it is not a removed one.
+	srv.copyAges.note(bootServerID, copyAnswer{side: "copy", ranAt: now.Add(-time.Second), tailThrough: now.Add(-time.Second), allTailed: true})
+	srv.copyAges.captureRead(bootServerID, captureSample{readAt: now}, nil, "")
 	// gone: answered from a snapshot only, so its instant waits on the index.
-	srv.copyAges.note(gone.ID, copyAnswer{side: "copy", ranAt: now.Add(-time.Minute), files: map[string][]string{t.TempDir() + "/2026-12-12T19-00-00Z": {"shop.orders"}}})
+	srv.copyAges.note(gone.ID, copyAnswer{side: "copy", ok: true, ranAt: now.Add(-time.Minute), files: map[string][]string{t.TempDir() + "/2026-12-12T19-00-00Z": {"shop.orders"}}})
 	if due := srv.copyAges.captureDue(now); len(due) != 1 || due[0] != gone.ID {
 		t.Fatal("the removed server's record was not set up as one a resolve asks about")
+	}
+	if len(srv.copyAges.pendingFor()[gone.ID]) != 1 {
+		t.Fatal("the removed server's answer was not left waiting on its index")
 	}
 	if err := reg.Delete(gone.ID); err != nil {
 		t.Fatal(err)
@@ -47,9 +53,9 @@ func TestResolveCopyAges_forgetsARemovedServer_3644(t *testing.T) {
 	}
 
 	// From Debug up: the fault log says a server's fault at Warn once a
-	// minute and at Debug in between, and noting the snapshot-only answer
-	// above already took this minute's Warn. Any line naming the removed
-	// server means it was asked about.
+	// minute and at Debug in between, so the Warn alone depends on when the
+	// last one was. Any line naming the removed server means it was asked
+	// about, by its capture state or by its pending snapshot.
 	logs := captureLogsAt(t, slog.LevelDebug)
 	srv.ResolveCopyAges(t.Context())
 
@@ -61,14 +67,20 @@ func TestResolveCopyAges_forgetsARemovedServer_3644(t *testing.T) {
 			t.Error("the removed server kept its record")
 		}
 	}
+	if n := srv.copyAges.now(bootServerID); !n.known {
+		t.Errorf("the boot server, which is never in the registry, lost its record: %+v", n)
+	}
 	if n := srv.copyAges.now(kept.ID); !n.known {
 		t.Errorf("a server still registered lost its record: %+v", n)
 	}
 
 	// An answer still in flight at the removal brings the record back; the
 	// next resolve drops it again, still without a word.
-	srv.copyAges.note(gone.ID, copyAnswer{side: "copy", ranAt: time.Now(), files: map[string][]string{t.TempDir() + "/2026-12-12T19-05-00Z": {"shop.orders"}}})
-	logs.Reset() // what noting the answer said; the resolve is what is read
+	srv.copyAges.note(gone.ID, copyAnswer{side: "copy", ok: true, ranAt: time.Now(), files: map[string][]string{t.TempDir() + "/2026-12-12T19-05-00Z": {"shop.orders"}}})
+	if len(srv.copyAges.pendingFor()[gone.ID]) != 1 {
+		t.Fatal("the late answer was not left waiting on the index")
+	}
+	logs.Reset() // only what the resolve says is read
 	srv.ResolveCopyAges(t.Context())
 	for _, id := range srv.copyAges.ids() {
 		if id == gone.ID {
