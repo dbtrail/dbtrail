@@ -1739,10 +1739,14 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	res, err := slot.Run(ctx, job)
 	if viewsRefusal == nil {
 		// What the text checks found, for the next statement over the
-		// same files (#3643).
-		// A statement that read files changed since a check was left out
-		// as remembered ends declined.
-		err = s.sqlTextMemo.record(textPlan, err)
+		// same files (#3643). A statement that read files its checks did
+		// not ends declined, and what it returned is dropped.
+		//
+		// The slot is not asked about that decline (Job.KeepSlot): a run
+		// that ends with no error has given its slot back already, so a
+		// statement that runs again on the newest copy (runSQLVouched)
+		// waits for one in line.
+		res, err = sqlTextDeclinedRun(res, err, s.sqlTextMemo.record(textPlan, err))
 	}
 	if err != nil {
 		if viewsRefusal != nil {

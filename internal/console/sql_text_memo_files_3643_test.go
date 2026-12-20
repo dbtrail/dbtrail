@@ -156,7 +156,7 @@ func TestSQLTextMemo_skippedCheckLookedAtAgain_3643(t *testing.T) {
 	p, _ = m.plan(c.in, c.script, g, false)
 	c.write("changed")
 	err := m.record(p, nil)
-	if !sqlsandbox.DeclinedValue(err) || !strings.Contains(err.Error(), "the files of shop.orders changed while the statement read them") {
+	if !sqlsandbox.DeclinedValue(err) || !strings.Contains(err.Error(), "the files of shop.orders changed or could not be read while the statement ran") {
 		t.Fatalf("record = %v, want a decline", err)
 	}
 	if n := len(m.entries); n != 1 {

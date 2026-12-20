@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/views"
@@ -44,11 +45,12 @@ import (
 // time, a file replaced while it was read) is not an answer and is not
 // remembered.
 //
-// A check left out as remembered is not left unchecked: after the statement,
-// its files are looked at again, and if they are not the ones remembered the
-// statement ends declined (sqlsandbox.DeclineError), so under routing MySQL
-// answers it. The files of a check that ran and changed during the run make
-// an answer that is not stored.
+// After a statement that ended with no error, the files of every local check
+// are looked at again, the ones left out as remembered and the ones that
+// ran: if they changed or cannot be read, the statement read files no check
+// looked at, and it ends declined (sqlsandbox.DeclineError), so under
+// routing MySQL answers it; the next statement checks the files as they are.
+// A statement that ends declined stores no answer for files that changed.
 //
 // Safe for concurrent use; mu guards entries and tick, and is never held
 // while a file is looked at or a statement runs. Two statements that miss at
@@ -169,9 +171,11 @@ func (m *sqlTextMemo) plan(in views.Input, script string, guards []sqlTextGuard,
 // the read would store the new files' answer under the old ones.
 //
 // It returns the statement's error, or, for a statement that ended with none,
-// a decline when the files of a check it left out as remembered are not the
-// ones remembered any more: the statement read files no check looked at, and
-// under routing MySQL answers it, as for a value found.
+// a decline: when the files of a check, left out or run, are not the ones it
+// was planned over (the statement read files no check looked at), and when
+// the plan ended in a remembered decline (whatever ran, it was not these
+// checks). Under routing MySQL answers it, as for a value found. The
+// caller drops what the run returned (sqlTextDeclinedRun).
 func (m *sqlTextMemo) record(p *sqlTextPlan, err error) error {
 	if p == nil || len(p.checks) == 0 {
 		return err
@@ -193,16 +197,30 @@ func (m *sqlTextMemo) record(p *sqlTextPlan, err error) error {
 			return err
 		}
 	} else {
-		if p.checks[len(p.checks)-1].forced {
-			// A decline raised without a read cannot end in no error: whatever
-			// ran, it was not these checks.
-			return err
+		if last := p.checks[len(p.checks)-1]; last.forced {
+			// A decline raised without a read cannot end in no error:
+			// whatever ran, it was not these checks, and the answer
+			// remembered is a decline.
+			slog.Debug("console: a statement planned to decline ended with no error; it is declined", "view", last.check.view)
+			return sqlsandbox.DeclineError(last.check.what)
 		}
 		for _, pc := range p.checks {
-			if pc.skipped && !slices.Equal(sqlTextFileIDs(pc.files), pc.ids) {
-				slog.Debug("console: a statement read files that changed after their text check was remembered; it is declined", "view", pc.check.view)
-				return sqlsandbox.DeclineError(fmt.Sprintf("the files of %s changed while the statement read them, after their text was last checked,", pc.check.label))
+			if pc.key == "" {
+				// Not local, nothing to look at again (plan).
+				continue
 			}
+			ids := sqlTextFileIDs(pc.files)
+			if slices.Equal(ids, pc.ids) {
+				continue
+			}
+			// A check left out as remembered, or one that ran: either way
+			// the statement read files that are not the ones checked.
+			how := "changed"
+			if ids == nil {
+				how = "could not be read"
+			}
+			logSQLTextChanged(pc.check.view, how)
+			return sqlsandbox.DeclineError(sqlTextChangedWhat(pc.check.label))
 		}
 	}
 	for i, pc := range p.checks {
@@ -323,4 +341,44 @@ func writeSQLTextKeyPart(h hash.Hash, s string) {
 	}
 	h.Write(n[:])
 	h.Write([]byte(s))
+}
+
+// sqlTextChangedWhat is the decline of a statement that read the files of
+// the table label while they changed, or could not be read: the text check
+// was of other files, so its answer does not cover what the statement read.
+// The next statement checks the files as they are.
+func sqlTextChangedWhat(label string) string {
+	return fmt.Sprintf("the files of %s changed or could not be read while the statement ran (running it again reads them as they are now), so it", label)
+}
+
+// sqlTextChangedLoggedAt is when logSQLTextChanged last logged at info
+// level, in Unix nanoseconds.
+var sqlTextChangedLoggedAt atomic.Int64
+
+// logSQLTextChanged logs a statement declined because the files of view
+// changed or could not be read (how) while it ran: at info once a minute,
+// the rest at debug, as a refresh under a busy port can decline many.
+func logSQLTextChanged(view, how string) {
+	const msg = "console: a statement read files whose text was not checked; it is declined"
+	now := time.Now().UnixNano()
+	last := sqlTextChangedLoggedAt.Load()
+	if now-last >= int64(time.Minute) && sqlTextChangedLoggedAt.CompareAndSwap(last, now) {
+		slog.Info(msg+" (more of these this minute are logged at debug level)", "view", view, "files", how)
+		return
+	}
+	slog.Debug(msg, "view", view, "files", how)
+}
+
+// sqlTextDeclinedRun is the run's result after record: a run that ended with
+// no error and that record declined (err) is not answered, so a result it
+// spooled to a file is closed here, giving back its file and its share of
+// the disk; nothing else holds it.
+func sqlTextDeclinedRun(res sqlsandbox.Result, runErr, err error) (sqlsandbox.Result, error) {
+	if runErr == nil && err != nil {
+		if res.Spool != nil {
+			res.Spool.Close()
+		}
+		return sqlsandbox.Result{}, err
+	}
+	return res, err
 }

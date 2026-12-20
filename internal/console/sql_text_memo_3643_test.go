@@ -212,9 +212,32 @@ func TestSQLTextMemo_filesChangedDuringTheRead_3643(t *testing.T) {
 	var m sqlTextMemo
 	p, _ := m.plan(c.in, c.script, g, false)
 	c.write("refreshed while the check read")
-	m.record(p, nil)
+	err := m.record(p, nil)
 	if len(m.entries) != 0 {
 		t.Errorf("an answer was stored over files that changed during the read: %v", m.entries)
+	}
+	// The check read other files than the ones the statement went on to
+	// read: declined, as one left out would be.
+	if !sqlsandbox.DeclinedValue(err) || !strings.Contains(err.Error(), "the files of shop.orders changed or could not be read while the statement ran (running it again reads them as they are now)") {
+		t.Errorf("record = %v, want the decline of files that changed", err)
+	}
+
+	// A decline over files that changed during the read is not stored
+	// either: it was of other files.
+	p, _ = m.plan(c.in, c.script, g, false)
+	c.write("refreshed again, while the check read")
+	m.record(p, declineOf(g, true))
+	if len(m.entries) != 0 {
+		t.Errorf("a decline was stored over files that changed during the read: %v", m.entries)
+	}
+
+	// A file gone after the plan cannot be read: declined too.
+	p, _ = m.plan(c.in, c.script, g, false)
+	if err := os.Remove(c.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.record(p, nil); !sqlsandbox.DeclinedValue(err) {
+		t.Errorf("a file gone after the plan: record = %v, want a decline", err)
 	}
 }
 
@@ -426,7 +449,7 @@ func TestSQL_realWorkerTextMemo_3643(t *testing.T) {
 		writeSQLStarTable(t, f.root, "late", fmt.Sprintf(create, "late"), []string{"1", "abcd"})
 	}
 	_, err = run(late)
-	if !sqlsandbox.DeclinedValue(err) || !strings.Contains(err.Error(), "the files of shop.late changed while the statement read them") || scans() != before {
+	if !sqlsandbox.DeclinedValue(err) || !strings.Contains(err.Error(), "the files of shop.late changed or could not be read while the statement ran") || scans() != before {
 		t.Errorf("a remembered check whose file changed during the statement: %v (scans %d, want %d), want a decline", err, scans(), before)
 	}
 	if _, err := run(late); err != nil || scans() != before+1 {
