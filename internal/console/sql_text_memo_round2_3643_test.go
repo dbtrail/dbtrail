@@ -1,7 +1,9 @@
 package console
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,5 +224,28 @@ func TestSQL_realWorkerDeclinedSpool_3643(t *testing.T) {
 	}
 	if dirs := resultDirs(); len(dirs) != 0 {
 		t.Errorf("result folders left behind: %v", dirs)
+	}
+}
+
+// #3643: the decline of a statement whose files changed is logged at info
+// once a minute, naming the view and what happened to its files; the rest
+// at debug.
+func TestLogSQLTextChanged_3643(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+	sqlTextChangedLoggedAt.Store(0)
+	logSQLTextChanged(`"shop"."a"`, "changed")
+	logSQLTextChanged(`"shop"."b"`, "could not be read")
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("%d lines:\n%s", len(lines), buf.String())
+	}
+	if !strings.Contains(lines[0], "level=INFO") || !strings.Contains(lines[0], `shop`) || !strings.Contains(lines[0], "files=changed") {
+		t.Errorf("first: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "level=DEBUG") || !strings.Contains(lines[1], `files="could not be read"`) {
+		t.Errorf("second, within the minute: %s", lines[1])
 	}
 }
