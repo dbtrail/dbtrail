@@ -136,6 +136,9 @@ func TestSQLTextMemo_forcedEndsWithoutError_3643(t *testing.T) {
 // no result; one spooled to a file is closed, its folder removed.
 func TestSQLTextDeclinedRun_closesTheSpool_3643(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spool")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	sp, err := sqlsandbox.WriteSpool(dir, [][]any{{"1"}})
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +153,7 @@ func TestSQLTextDeclinedRun_closesTheSpool_3643(t *testing.T) {
 	}
 
 	// A run's own error, and a run left as it ended, keep what they had.
-	sp2, err := sqlsandbox.WriteSpool(filepath.Join(t.TempDir(), "spool"), [][]any{{"1"}})
+	sp2, err := sqlsandbox.WriteSpool(t.TempDir(), [][]any{{"1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
