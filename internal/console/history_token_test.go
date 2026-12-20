@@ -93,7 +93,7 @@ func histDo(t *testing.T, srv *Server, method, path, bearer, server, body string
 }
 
 func isHistoryAllowed(method, pattern string) bool {
-	return slices.Contains(historyAllowedRoutes, historyRoute{method, pattern})
+	return slices.Contains(historyAllowedRoutes, tokenRoute{method, pattern})
 }
 
 func TestHistoryTokenOffWhenEmpty(t *testing.T) {
@@ -306,7 +306,7 @@ func TestHistoryRouteAllowed(t *testing.T) {
 // and the special cases.
 func TestHistoryTokenRouteTable(t *testing.T) {
 	srv, id := newHistoryServer(t)
-	seen := map[historyRoute]bool{}
+	seen := map[tokenRoute]bool{}
 	for _, rp := range apiRoutePerms {
 		path := strings.ReplaceAll(rp.pattern, "{}", id)
 		body := ""
@@ -316,7 +316,7 @@ func TestHistoryTokenRouteTable(t *testing.T) {
 		rec := histDo(t, srv, rp.method, path, histTestToken, id, body)
 		got := rec.Body.String()
 		if isHistoryAllowed(rp.method, rp.pattern) {
-			seen[historyRoute{rp.method, rp.pattern}] = true
+			seen[tokenRoute{rp.method, rp.pattern}] = true
 			if rec.Code == http.StatusUnauthorized || rec.Code == http.StatusForbidden {
 				t.Errorf("%s %s = %d %s, want the request let through", rp.method, rp.pattern, rec.Code, got)
 			}

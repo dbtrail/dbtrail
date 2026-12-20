@@ -32,6 +32,11 @@ server, so give it only to a program that sends X-Bintrail-Server for the one it
 
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.history-token}' | base64 -d | grep . || { echo 'no history-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
 
+A token for a program that adds a database running in this cluster, by its service name
+(<service>.<namespace>.svc), and starts its capture. It reads no rows:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.registration-token}' | base64 -d | grep . || { echo 'no registration-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+
 MySQL port, from the cluster: {{ .Release.Name }}-mysql.{{ .Release.Namespace }}.svc.cluster.local:3309. The
 user shop@copy reads the copy alone (shop sends light reads to your MySQL).
 For an application or a BI tool, connect as shop: shop@copy refuses some

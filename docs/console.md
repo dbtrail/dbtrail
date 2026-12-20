@@ -2350,6 +2350,10 @@ server's statements instead of serving without it.
 - `BINTRAIL_CONSOLE_HISTORY_TOKEN` (or `BINTRAIL_CONSOLE_HISTORY_TOKEN_FILE`):
   the [history token](#history-token), which reads change history and writes
   undo SQL. No flag.
+- `BINTRAIL_CONSOLE_REGISTRATION_TOKEN` (or
+  `BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE`): the
+  [registration token](#registration-token), which adds a database inside
+  the same Kubernetes cluster and starts its capture. No flag.
 - `BINTRAIL_CONSOLE_BASELINE_DIR` — same as `--baseline-dir`.
 - `BINTRAIL_CONSOLE_BASELINE_S3` — same as `--baseline-s3`.
 - `BINTRAIL_CONSOLE_SERVERS` — same as `--servers-file`.
@@ -2824,6 +2828,64 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
   setup.
 - Audit records name its requests `history-token`, including the
   `query.run` and `recover.generate` records of the routes it reads.
+
+### Registration token
+
+A program that adds a database running in the same Kubernetes cluster and
+starts its capture (an operator's plugin, for example) can use a registration
+token instead of the access token. It reads no row data.
+
+```console
+$ export BINTRAIL_CONSOLE_REGISTRATION_TOKEN="$(openssl rand -hex 32)"
+$ bintrail-console watch ...
+
+# from the program: add the database, then start its capture
+$ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"name":"shop","source_host":"shop-db.shop.svc","source_port":"3306","source_user":"dbtrail","source_password":"..."}' \
+    http://127.0.0.1:8090/api/servers
+$ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN" \
+    http://127.0.0.1:8090/api/servers/<id>/monitor/start
+```
+
+- It reaches these routes and no others: `GET /api/servers`,
+  `POST /api/servers` and `POST /api/servers/{id}/monitor/start`. Every other
+  request gets `403`, including any other method on these paths (`PUT`,
+  `PATCH` and `DELETE /api/servers/{id}`), `/api/events`, and a path spelled
+  with an encoded slash, a doubled slash or a `.` or `..` segment.
+- `POST /api/servers` takes these fields only: `name`, `flavor`, `schemas`,
+  `no_archive`, `local_copy`, `source_host`, `source_port`, `source_user`,
+  `source_password`, `source_database`, `source_slot`,
+  `source_publication`, `source_server_id` and `ssl_mode`. Any other field,
+  in any letter case, is refused with `400`: no `source_dsn` to paste, no
+  index connection (its database is made on this DBTrail's own index server),
+  no forwarding account, no S3 store, no folder and no TLS file of this
+  machine. It needs `watch`; `serve` does not start capture and refuses it.
+- The database host must be a Kubernetes service name inside the cluster:
+  `<service>.<namespace>.svc`, or `<service>.<namespace>.svc.cluster.local`
+  with or without a final dot. Letter case does not matter. An IP address, a
+  bare name, `localhost`, another domain (`a.b.svc.example.com`), a port
+  written in the host, a socket path and more than one host are refused with
+  `400`, before DBTrail connects to anything. The check reads the address
+  capture itself connects to. A cluster whose domain is not `cluster.local`
+  uses the short form. `POST /api/servers/{id}/monitor/start` with this token
+  answers `403` for a server whose host is not such a name, so a server added
+  by hand with another address is started only by a person.
+- Set it with `BINTRAIL_CONSOLE_REGISTRATION_TOKEN`, or with
+  `BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE` naming a file that holds it.
+  There is no flag. It is read once, at start, with the same value rules and
+  the same `.off` file as the [history token](#history-token).
+- When it equals the access token, the managed MCP token, the token for
+  commands on this machine or the history token, the web interface does not
+  start, and under `watch` neither does capture. When it equals the
+  monitoring token, or cannot be used, the startup log has an error, the
+  registration token stays off and everything else starts, capture included.
+  `GET /api/capabilities` reports `auth.registration_token` (`"on"`, `"off"`
+  or `"invalid: <reason>"`) to a full-access session.
+- It is accepted only as an `Authorization: Bearer` header. A cookie carrying
+  it, `/mcp`, and the MySQL and PostgreSQL ports all refuse it. It does not
+  count as a credential for a non-loopback bind and does not close first-run
+  setup. Audit records name its requests `registration-token`.
 
 ### External login providers
 

@@ -374,7 +374,36 @@ func (s *Server) handleServersGet(w http.ResponseWriter, r *http.Request) {
 // "+ Add server" path: the DBA types only the source.
 func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 	var req serverRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	registration := authKindFrom(r.Context()) == authKindRegistration
+	if registration {
+		// The registration token: only the fields of registrationFields, read
+		// from the body's own keys (registration_token.go).
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeBodyDecodeError(w, err)
+			return
+		}
+		if msg := registrationCreateRefusal(body); msg != "" {
+			writeJSONError(w, http.StatusBadRequest, msg)
+			return
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeBodyDecodeError(w, err)
+			return
+		}
+		if strings.TrimSpace(req.SourceHost) == "" {
+			// Without a source the index would be read as typed, and the
+			// builder would ask for an index host this token cannot send.
+			writeJSONError(w, http.StatusBadRequest, registrationNoSourceMessage)
+			return
+		}
+		if s.monitorCtrl == nil {
+			// The same reason: with nothing to derive the index on, the
+			// builder would ask for one.
+			writeJSONError(w, http.StatusBadRequest, registrationNeedsWatchMessage)
+			return
+		}
+	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBodyDecodeError(w, err)
 		return
 	}
@@ -382,6 +411,19 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if registration {
+		// Before anything connects (pickReadableSchemas asks the source): the
+		// source must be in the cluster, on the address capture reads, and
+		// the index is made on this daemon's own index server.
+		if err := registrationSourceRefusal(entry.SourceFlavor(), entry.SourceDSN); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !deriveIndex {
+			writeJSONError(w, http.StatusBadRequest, registrationNeedsWatchMessage)
+			return
+		}
 	}
 	// No databases named: the ones its user can read, as the Connect check
 	// saves them. A source that cannot be asked, or whose user reads none,
@@ -1252,6 +1294,14 @@ func (s *Server) handleMonitorStart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest,
 			"this server has no source configured; set the source connection first")
 		return
+	}
+	// The registration token starts only a source it could have added: one
+	// inside the cluster (registration_token.go).
+	if authKindFrom(r.Context()) == authKindRegistration {
+		if err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN); err != nil {
+			writeJSONError(w, http.StatusForbidden, err.Error())
+			return
+		}
 	}
 
 	// A monitor start is an operator action whose outcome must be visible from

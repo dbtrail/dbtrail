@@ -434,6 +434,10 @@ func (s *Server) authzMiddleware(next http.Handler) http.Handler {
 			writeJSONError(w, http.StatusForbidden, "forbidden: the history token does not hold the "+string(perm)+" permission this route needs")
 			return
 		}
+		if authKindFrom(r.Context()) == authKindRegistration {
+			writeJSONError(w, http.StatusForbidden, "forbidden: the registration token does not hold the "+string(perm)+" permission this route needs")
+			return
+		}
 		writeJSONError(w, http.StatusForbidden, "forbidden: your role lacks the "+string(perm)+" permission")
 	})
 }

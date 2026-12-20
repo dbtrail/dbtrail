@@ -44,6 +44,9 @@ func consoleActor(r *http.Request) string {
 	if authKindFrom(r.Context()) == authKindHistory {
 		return historyTokenActor
 	}
+	if authKindFrom(r.Context()) == authKindRegistration {
+		return registrationTokenActor
+	}
 	if authKindFrom(r.Context()) != authKindSession {
 		return tokenActor
 	}

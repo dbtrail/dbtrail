@@ -120,6 +120,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 	monitoringToken, monitoringSource, monitoringProblem := resolveMonitoringToken()
 	// The history token, the same way.
 	historyToken, historySource, historyProblem := resolveHistoryToken()
+	// The registration token, the same way.
+	registrationToken, registrationSource, registrationProblem := resolveRegistrationToken()
 	if !cmd.Flags().Changed("baseline-dir") {
 		if v := os.Getenv("BINTRAIL_CONSOLE_BASELINE_DIR"); v != "" {
 			conBaselineDir = v
@@ -271,6 +273,10 @@ func runServe(cmd *cobra.Command, args []string) error {
 		HistoryToken:        historyToken,
 		HistoryTokenProblem: historyProblem,
 		HistoryTokenSource:  historySource,
+		// The registration token, the same way (registration_token.go).
+		RegistrationToken:        registrationToken,
+		RegistrationTokenProblem: registrationProblem,
+		RegistrationTokenSource:  registrationSource,
 
 		NoArchive:     conNoArchive || conProfile != "",
 		DenyTables:    denyTables,

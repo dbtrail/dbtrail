@@ -59,6 +59,25 @@ there); the history-check step at pod start covers them. */ -}}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- range $k := list "BINTRAIL_CONSOLE_REGISTRATION_TOKEN" "BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here: the web interface reads the registration token from the key registration-token of the Secret (existingSecret for one of yours)" $k) }}
+{{- end }}
+{{- end }}
+{{- /* The same for registration-token, which adds databases: it must also
+differ from history-token. The registration-check step at pod start covers
+helm template and Argo CD. */ -}}
+{{- if .Values.existingSecret }}
+{{- $mine := (lookup "v1" "Secret" .Release.Namespace .Values.existingSecret).data | default dict }}
+{{- $reg := index $mine "registration-token" | default "" | b64dec | trim }}
+{{- if $reg }}
+{{- range $k := list "index-password" "web-password" "port-password" "monitoring-token" "history-token" }}
+{{- if eq $reg (index $mine $k | default "" | b64dec | trim) }}
+{{- fail (printf "existingSecret: the key registration-token of the Secret %s is the same as its %s: a program given the registration token would hold that one too. Give registration-token a value of its own" $.Values.existingSecret $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if ne (include "dbtrail.portReplicas" .) "0" }}
 {{- if hasKey (.Values.router.env | default dict) "BINTRAIL_ROUTER_DRAIN_TIMEOUT" }}
 {{- fail "router.env: BINTRAIL_ROUTER_DRAIN_TIMEOUT is not set here with port.replicas: set port.drainTimeoutSeconds, which also gives the router pods the time to finish it" }}

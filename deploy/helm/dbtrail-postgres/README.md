@@ -284,6 +284,25 @@ check covers them.
   at every sync like `monitoring-token`, and the web interface keeps the old
   one until `dbtrail-0` is recreated: programs get `401` until then.
 
+**A token for a program that adds a database.** The key `registration-token`
+of the Secret adds a database running in the same cluster and starts its
+capture, on `GET /api/servers`, `POST /api/servers` and
+`POST /api/servers/{id}/monitor/start` only
+([Registration token](../../../docs/console.md#registration-token)). The database is
+named by its service, `<service>.<namespace>.svc` or
+`<service>.<namespace>.svc.cluster.local`; an IP address or a name outside
+the cluster is refused. It reads no rows. To read it:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d | grep . || { echo 'no registration-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
+```
+
+The chart makes it and keeps it like `history-token`, and a step at pod start
+(`registration-check`) checks it the same way, with one more key it must
+differ from: `history-token`. A Secret of yours without the key starts with
+the token off and nothing logged; a key with "registration" in its name, such
+as `registration_token`, is reported with its name.
+
 ## Memory
 
 Each container has a memory limit (`resources` in `values.yaml`). Lower them

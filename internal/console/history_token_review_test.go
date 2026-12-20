@@ -136,8 +136,8 @@ func TestHistoryTokenCleanedPaths(t *testing.T) {
 func TestHistoryTokenAuthzIsTheSecondCheck(t *testing.T) {
 	saved := historyAllowedRoutes
 	t.Cleanup(func() { historyAllowedRoutes = saved })
-	historyAllowedRoutes = append(append([]historyRoute(nil), saved...),
-		historyRoute{"GET", "/api/flashback"}, historyRoute{"POST", "/api/recover-cascade"})
+	historyAllowedRoutes = append(append([]tokenRoute(nil), saved...),
+		tokenRoute{"GET", "/api/flashback"}, tokenRoute{"POST", "/api/recover-cascade"})
 	srv, id := newHistoryServer(t)
 
 	rec := histDo(t, srv, "GET", "/api/flashback", histTestToken, id, "")
