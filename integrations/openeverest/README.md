@@ -8,10 +8,13 @@ it shows:
   not;
 - whether a DBTrail installed with its Helm chart records it, and the state of
   that capture;
-- the command that reaches DBTrail's port for it, from a pod of the cluster.
+- the command that reaches DBTrail's port for it, from a pod of the cluster;
+- optionally, a History view: its recent changes, and the SQL that undoes the
+  ones a user selects (see [History view](#history-view)).
 
-It only reads. It changes nothing in DBTrail and nothing in the database, and
-its pod holds no Kubernetes credentials.
+It only reads. It runs no SQL on the database, changes nothing in DBTrail,
+and its pod holds no Kubernetes credentials. The undo SQL is generated text;
+nothing in the plugin can run it.
 
 **Status:** a prototype for OpenEverest **2.0.0-alpha.1**, whose plugin API can
 still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/3465).
@@ -24,13 +27,18 @@ plugin backend -> Everest API, as the user: the Instance, and its connection det
 plugin backend -> the database: its settings (read only)
 plugin backend -> DBTrail's web interface, with its read-only monitoring token:
                   GET /api/servers, GET /api/servers/{id}/monitor
+plugin backend -> DBTrail's web interface, with its history token (only when set):
+                  GET /api/events, POST /api/recover, for one server
 ```
 
-- Those two GET requests are all the plugin sends to DBTrail. It sends them
-  with DBTrail's monitoring token (`Authorization: Bearer`), which may only
-  read the server list and capture state: DBTrail refuses it any other
-  method, and the routes that return row data or query a source database.
-  The plugin never logs in to DBTrail and never holds its admin password.
+- With the monitoring token the plugin sends those two GET requests only.
+  DBTrail lets that token read the server list and capture state, and
+  refuses it any other method, and the routes that return row data or query
+  a source database. The plugin never logs in to DBTrail and never holds its
+  admin password.
+- With the history token, set only for the History view, the plugin sends
+  `GET /api/events` and `POST /api/recover` and nothing else. `POST
+  /api/recover` generates SQL and never runs it.
 
 - The Instance and its connection details are read with the caller's own
   token, so a user sees the tab only for databases OpenEverest lets them read,
@@ -129,6 +137,80 @@ server presents (signed by the CA of `<name>-ssl-internal`), and the tab says
 so. With `databaseTLS: encrypt` the checks use TLS without verifying the
 server.
 
+## History view
+
+The tab's History view lists the recent changes of the database being viewed
+(time, table, type, changed columns, and the row before and after), with
+filters by schema, table, type and time. Select up to 20 changes and
+**Generate undo SQL**: the plugin asks DBTrail for the SQL that undoes them,
+newest first, each change in its own transaction, and shows it in a read-only
+box with a Copy button. Nothing is run: there is no button that runs SQL, and
+the plugin has no way to run it.
+
+What the undo SQL does, before you run it:
+
+- Undoing an older change can overwrite later changes to that row, or match
+  no row and change nothing (0 rows affected): the statement finds the row by
+  its key, or by all its columns when the table has no primary key, and a later
+  DELETE or key change leaves nothing to match. When the list shows a newer
+  change to a selected row that is not selected, the History view names it
+  next to the SQL. To undo several changes to one row, use Restore in the
+  DBTrail console.
+- One change per row. Each change is undone by its own request to DBTrail,
+  and the plugin cannot tell the order two changes to one row were applied in
+  (two can share a timestamp, which is when a statement started). A change to
+  a row that already has a selected change cannot be selected, and the plugin
+  refuses such a request. To undo several changes to one row in the right
+  order, use Restore in the DBTrail console. Changes to a table without a
+  primary key count as one row per table. An UPDATE that changed a row's key
+  is listed under its old key, so the plugin sees the row before it and after
+  it as two rows.
+- Each change is its own transaction. If one fails, the ones above it are
+  already applied: check the table before running the rest again.
+- If DBTrail writes no statement for a selected change (for example a row of a
+  MariaDB system-versioned table it skips), or no longer finds it, the plugin
+  generates nothing for the selection and says which change and why.
+- The list carries the DBTrail server it was read from. If the server that
+  records the database is a different one when you generate the SQL, the
+  plugin refuses and asks you to reload the list.
+
+It needs DBTrail's history token, from a DBTrail release after 0.172.0
+(0.172.0 and earlier have none). DBTrail's chart keeps it in its release
+Secret under the key `history-token`. Copy it into the plugin's namespace
+through a pipe, so it never appears on a command line:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
+  | kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin
+```
+
+Then set `dbtrail.historyTokenSecret.name` (the key defaults to
+`history-token`):
+
+```bash
+helm upgrade plugin-dbtrail chart/plugin-dbtrail -n everest-system --reuse-values \
+  --set dbtrail.historyTokenSecret.name=dbtrail-history
+```
+
+Without it the History view says it is not set up, with these steps. If the
+token in the Secret is empty, has a space inside, or is the monitoring token,
+the plugin does not use it, the status card keeps working, and the History
+view says why. If DBTrail refuses it, the History view says so and shows the
+command above.
+
+**The risk, plainly.** There is one history token for the whole plugin, and
+DBTrail does not tie it to a database: it reads the change history, row
+values included, of every database DBTrail records, and generates undo SQL
+for any of them. The plugin narrows each request: it reads the database and
+its connection details with the viewer's own OpenEverest token, matches them
+to exactly one DBTrail server, and sends that server's id itself on every
+request, ignoring any server the browser names. A database DBTrail does not
+record gets a "no DBTrail server records this database" answer, and one that
+more than one server may record gets a refusal; neither gets another
+database's rows. But anyone who holds the token itself, outside the plugin,
+can read every database's history. Keep it in a Secret that only the plugin
+reads, and do not reuse the Secret for anything else.
+
 ## DBTrail's login on a database
 
 The plugin creates no login. Create DBTrail's login on the database by hand,
@@ -164,13 +246,23 @@ as DBTrail's Kubernetes docs show: [MySQL](../../docs/kubernetes.md#a-user-in-yo
 - Every user who can open the tab sees, for the databases OpenEverest lets
   them read, what the monitoring token reads: whether DBTrail records the
   database and the state of that capture. The token reads the same for every
-  user; the tab never asks DBTrail for anything else.
+  user.
+- With a history token, every user who may read a database's connection
+  details in OpenEverest sees that database's change history, row values
+  included. OpenEverest has no permission of its own for "read the history";
+  the plugin uses `read-connection` as the closest one. The plugin has no
+  roles or profiles of its own.
+- Undo SQL for several changes is one request to DBTrail per change, one
+  after another, inside the 20 seconds the plugin gives one answer. On a slow
+  index, 20 changes can run out of that time; the tab then says so and shows
+  no script. Select fewer.
 - It does not register a database in DBTrail or change a database's settings,
   and never will change the settings (#3465).
 - The chart adds no NetworkPolicy and no `imagePullSecrets`, and the plugin
   reaches DBTrail's web interface over plain http inside the cluster, as the
-  DBTrail charts expose it, so the monitoring token crosses the cluster's
-  network unencrypted. With an https `dbtrail.url` whose certificate the
+  DBTrail charts expose it, so the monitoring token, and the history token and
+  the row history it reads when set, cross the cluster's network unencrypted.
+  With an https `dbtrail.url` whose certificate the
   plugin does not trust, it sends nothing and the tab says so.
 - The checks send the database's password, so they never connect in plain
   text. With `databaseTLS: verify` (the default) they verify the server

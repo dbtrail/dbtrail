@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,36 +88,192 @@ func (f *fakeEverest) handler() http.Handler {
 	return mux
 }
 
-// fakeDBTrail is DBTrail's web interface as the monitoring token sees it:
-// a Bearer token on GET requests only, the servers and a monitor.
+// fakeDBTrail is DBTrail's web interface as its two tokens see it: the
+// monitoring token may GET the servers and a monitor, the history token the
+// servers, the events and POST /api/recover (DBTrail's own lists are longer;
+// these are what the plugin may send with each). Anything else is misuse.
 type fakeDBTrail struct {
-	token       string
-	servers     []dbtrailServer
-	requests    atomic.Int32
-	monitorDown bool
+	token string
+	// historyToken is DBTrail's history token ("" when it has none).
+	historyToken string
+	servers      []dbtrailServer
+	requests     atomic.Int32
+	monitorDown  bool
 	// misuse records a request the plugin must never send: a cookie, a
-	// login, or another method than GET.
+	// login, a token on a route it may not call.
 	misuse atomic.Value
+	history
+}
+
+// history is the fake's change history, and what the plugin asked of it.
+type history struct {
+	mu sync.Mutex
+	// events by server id; the key "" is what DBTrail answers without
+	// X-Bintrail-Server (its default server).
+	events map[string][]map[string]any
+	// eventsRaw, when set, is the whole answer to GET /api/events.
+	eventsRaw string
+	// status, when set, is the answer to every history request, with msg.
+	status int
+	msg    string
+	// recoverFail is an event whose recover answers 500, recoverEmpty one
+	// DBTrail no longer finds, recoverCascade one that cascaded.
+	recoverFail, recoverEmpty, recoverCascade string
+	// recoverRaw is the whole answer to the recover of an event.
+	recoverRaw map[string]string
+
+	calls []historyCall
+}
+
+// historyCall is one history request the plugin sent.
+type historyCall struct {
+	method, path, server string
+	hasServer            bool
+	query                url.Values
+	body                 map[string]any
+}
+
+func (h *history) record(r *http.Request) historyCall {
+	c := historyCall{method: r.Method, path: r.URL.Path, query: r.URL.Query()}
+	c.server = r.Header.Get("X-Bintrail-Server")
+	_, c.hasServer = r.Header["X-Bintrail-Server"]
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&c.body)
+	}
+	h.mu.Lock()
+	h.calls = append(h.calls, c)
+	h.mu.Unlock()
+	return c
+}
+
+func (h *history) seen() []historyCall {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.calls)
 }
 
 func (f *fakeDBTrail) handler() http.Handler {
 	mux := http.NewServeMux()
+	monitoringRoutes := []string{"GET /api/servers", "GET /api/servers/{}/monitor"}
+	historyRoutes := []string{"GET /api/servers", "GET /api/events", "POST /api/recover"}
+	routeOf := func(r *http.Request) string {
+		p := r.URL.Path
+		if strings.HasPrefix(p, "/api/servers/") && strings.HasSuffix(p, "/monitor") {
+			p = "/api/servers/{}/monitor"
+		}
+		return r.Method + " " + p
+	}
 	authed := func(w http.ResponseWriter, r *http.Request) bool {
 		f.requests.Add(1)
-		if r.Method != http.MethodGet || len(r.Cookies()) > 0 {
+		if len(r.Cookies()) > 0 {
 			f.misuse.Store(r.Method + " " + r.URL.Path + " cookies=" + fmt.Sprint(len(r.Cookies())))
 		}
-		if r.Header.Get("Authorization") != "Bearer "+f.token {
+		auth := r.Header.Get("Authorization")
+		var allowed []string
+		switch {
+		case auth == "Bearer "+f.token:
+			allowed = monitoringRoutes
+		case f.historyToken != "" && auth == "Bearer "+f.historyToken:
+			allowed = historyRoutes
+		default:
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"unauthorized: missing or invalid token"}`))
 			return false
 		}
+		if !slices.Contains(allowed, routeOf(r)) {
+			f.misuse.Store("a token on " + routeOf(r))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+			return false
+		}
 		return true
 	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		f.misuse.Store("unknown route " + r.Method + " " + r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
 	mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		f.misuse.Store("login " + r.Method)
 		w.WriteHeader(http.StatusForbidden)
+	})
+	historyAnswer := func(w http.ResponseWriter, r *http.Request) (historyCall, bool) {
+		if !authed(w, r) {
+			return historyCall{}, false
+		}
+		c := f.history.record(r)
+		f.history.mu.Lock()
+		status, msg := f.history.status, f.history.msg
+		_, known := f.history.events[c.server]
+		f.history.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+			return c, false
+		}
+		if c.server != "" && !known {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"unknown server"}`))
+			return c, false
+		}
+		return c, true
+	}
+	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
+		c, ok := historyAnswer(w, r)
+		if !ok {
+			return
+		}
+		f.history.mu.Lock()
+		raw, rows := f.history.eventsRaw, f.history.events[c.server]
+		f.history.mu.Unlock()
+		if raw != "" {
+			_, _ = w.Write([]byte(raw))
+			return
+		}
+		if rows == nil {
+			rows = []map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"events": rows, "has_more": false, "warnings": []string{"a warning from DBTrail"}})
+	})
+	mux.HandleFunc("/api/recover", func(w http.ResponseWriter, r *http.Request) {
+		c, ok := historyAnswer(w, r)
+		if !ok {
+			return
+		}
+		ev, _ := c.body["event"].(string)
+		f.history.mu.Lock()
+		fail, empty, cascade := f.history.recoverFail, f.history.recoverEmpty, f.history.recoverCascade
+		raw, rawSet := f.history.recoverRaw[ev]
+		f.history.mu.Unlock()
+		if rawSet {
+			_, _ = w.Write([]byte(raw))
+			return
+		}
+		if ev != "" && ev == fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"the index is down"}`))
+			return
+		}
+		if ev != "" && ev == empty {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sql": "-- No events matched the specified criteria.\n", "statement_count": 0, "row_count": 0,
+				"warnings": []string{"The selected event was not found."},
+			})
+			return
+		}
+		if ev != "" && ev == cascade {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sql": "BEGIN;\nCOMMIT;\n", "statement_count": 4, "row_count": 1,
+				"cascade_detected": true, "victim_count": 2, "set_null_count": 1, "key_restore_count": 0,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sql":             "BEGIN;\n-- undo of " + ev + " on server " + c.server + "\nCOMMIT;\n",
+			"statement_count": 1, "row_count": 1, "warnings": []string{"check it"},
+		})
 	})
 	mux.HandleFunc("/api/servers", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
@@ -156,9 +315,14 @@ func newHarness(t *testing.T, provider string) *harness {
 		ev: &fakeEverest{provider: provider, token: "tok", conn: map[string]string{
 			"host": "db-haproxy.ns.svc.cluster.local", "port": "3306", "username": "root", "password": "secret-pw", "ca.crt": "published-ca",
 		}},
-		dt: &fakeDBTrail{token: "mon-tok-1234", servers: []dbtrailServer{
+		dt: &fakeDBTrail{token: "mon-tok-1234", historyToken: "hist-tok-5678", servers: []dbtrailServer{
 			{ID: "id1", Name: "shop", HasSource: true, SourceHost: "db-haproxy.ns.svc"},
 		}},
+	}
+	h.dt.history.events = map[string][]map[string]any{
+		"id1": {},
+		// DBTrail's default server: what it answers without the header.
+		"": {{"event_id": 9, "schema_name": "default_server", "table_name": "t", "event_type": "INSERT", "anchor": "2026-12-19T10:00:00Z|9"}},
 	}
 	t.Cleanup(func() { h.dt.checkNoMisuse(t) })
 	es := httptest.NewServer(h.ev.handler())
@@ -168,6 +332,7 @@ func newHarness(t *testing.T, provider string) *harness {
 	h.srv = &server{
 		everest:     newEverestClient(es.URL),
 		dbtrail:     newDBTrailClient(ds.URL, "mon-tok-1234"),
+		history:     newHistoryClient(ds.URL, "hist-tok-5678"),
 		family:      familyMySQL,
 		namespace:   "dbtrail",
 		portHost:    "dbtrail-mysql",

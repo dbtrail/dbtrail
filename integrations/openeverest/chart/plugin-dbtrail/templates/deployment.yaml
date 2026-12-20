@@ -7,6 +7,19 @@
 {{- if .Values.dbtrail.logins }}
 {{- fail "dbtrail.logins is gone: the plugin only reads, and DBTrail's login on a database is created by hand (see the README)" }}
 {{- end }}
+{{- /* A release upgraded with --reuse-values from a chart without
+historyTokenSecret has no such value (off), or only the name the upgrade
+sets: the key then defaults to history-token. */}}
+{{- $hts := .Values.dbtrail.historyTokenSecret }}
+{{- $htsKey := $hts.key | default "history-token" }}
+{{- if $hts.name }}
+{{- if not .Values.dbtrail.url }}
+{{- fail "dbtrail.historyTokenSecret needs dbtrail.url: the History view reads DBTrail's web interface" }}
+{{- end }}
+{{- if and (eq $hts.name .Values.dbtrail.tokenSecret.name) (eq $htsKey .Values.dbtrail.tokenSecret.key) }}
+{{- fail "dbtrail.historyTokenSecret names the monitoring token's key: copy the key history-token of DBTrail's Secret into its own key" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,7 +35,8 @@ spec:
       labels: {{- include "plugin-dbtrail.labels" . | nindent 8 }}
     spec:
       # No Kubernetes credentials: it reads the Everest API with the user's
-      # token and DBTrail with the monitoring token, nothing else.
+      # token and DBTrail with the monitoring token (and, when set, the history
+      # token), nothing else.
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -55,6 +69,15 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.dbtrail.tokenSecret.name }}
                   key: {{ .Values.dbtrail.tokenSecret.key }}
+            {{- with $hts.name }}
+            # DBTrail's history token, for the History view: it reads row
+            # history and generates undo SQL, never runs it.
+            - name: DBTRAIL_HISTORY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $htsKey }}
+            {{- end }}
             {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: http}

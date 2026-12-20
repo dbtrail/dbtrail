@@ -9,11 +9,13 @@ import {
   Chip,
   CircularProgress,
   Stack,
+  Tab,
   Table,
   TableBody,
   TableCell,
   TableHead,
   TableRow,
+  Tabs,
   Typography,
 } from '@mui/material';
 import {
@@ -29,6 +31,7 @@ import {
   StatusResponse,
   unsupportedText,
 } from './api';
+import { HistoryView } from './history-view';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
 
@@ -268,6 +271,7 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
 };
 
 export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props) => {
+  const [view, setView] = useState<'status' | 'history'>('status');
   const query = useQuery({
     queryKey: ['dbtrail-status', k8sCluster, namespace, instanceName],
     queryFn: () => getStatus(pluginFetch, k8sCluster, namespace, instanceName),
@@ -297,9 +301,23 @@ export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }:
     );
   }
   return (
-    <Stack spacing={2} sx={{ p: 2 }}>
-      <CaptureCard status={status} />
-      <DBTrailCard status={status} />
-    </Stack>
+    <Box sx={{ p: 2 }}>
+      <Tabs value={view} onChange={(_, v) => setView(v)} sx={{ mb: 2 }}>
+        <Tab value="status" label="Status" />
+        <Tab value="history" label="History" />
+      </Tabs>
+      {view === 'status' ? (
+        <Stack spacing={2}>
+          <CaptureCard status={status} />
+          <DBTrailCard status={status} />
+        </Stack>
+      ) : (
+        <HistoryView
+          pluginFetch={pluginFetch}
+          instance={{ k8sCluster, namespace, instance: instanceName }}
+          history={status.history}
+        />
+      )}
+    </Box>
   );
 };

@@ -23,6 +23,7 @@ refused() {
 helm version --short
 url=(--set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 --set dbtrail.family=mysql)
 helm lint --strict "$chart" "${url[@]}"
+helm lint --strict "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-history
 
 plain=$(helm template t "$chart")
 all=$(helm template t "$chart" "${url[@]}")
@@ -62,6 +63,43 @@ for r in "$plain" "$all" "$own"; do
   verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$r" | sort -u | tr '\n' ' ')
   [ "$verbs" = "read read-connection " ] || fail "the Plugin's permissions are not read-only: $verbs"
 done
+
+# The history token: off by default, from its own Secret when named.
+for r in "$plain" "$all" "$own"; do hasnot "$r" "DBTRAIL_HISTORY_TOKEN"; done
+hist=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-history)
+hist_block='            - name: DBTRAIL_HISTORY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dbtrail-history
+                  key: history-token'
+hasblock "$hist" "$hist_block"
+hasblock "$hist" "$token"
+count "$hist" "DBTRAIL_HISTORY_TOKEN" 1
+count "$hist" "DBTRAIL_TOKEN" 1
+hasnot "$hist" "optional"
+# The same Secret as the monitoring token, with its own key, is fine.
+same=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-monitoring)
+hasblock "$same" "${hist_block//dbtrail-history/dbtrail-monitoring}"
+verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$hist" | sort -u | tr '\n' ' ')
+[ "$verbs" = "read read-connection " ] || fail "with a history token, the Plugin's permissions are not read-only: $verbs"
+for k in ServiceAccount Role RoleBinding ClusterRole ClusterRoleBinding Secret; do
+  if grep -qx "kind: $k" <<<"$hist"; then fail "with a history token, renders a $k"; fi
+done
+refused "dbtrail.historyTokenSecret needs dbtrail.url" --set dbtrail.historyTokenSecret.name=dbtrail-history
+refused "names the monitoring token's key" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-monitoring --set dbtrail.historyTokenSecret.key=monitoring-token
+# A release upgraded with --reuse-values from a chart without the value has
+# none: it renders, with no history token, and naming just the Secret then
+# uses the default key.
+old=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret=null) || fail "no historyTokenSecret value does not render"
+hasnot "$old" "DBTRAIL_HISTORY_TOKEN"
+hasblock "$old" "$token"
+nokey=$(mktemp)
+printf "dbtrail:\n  historyTokenSecret:\n    key: null\n" > "$nokey"
+old_named=$(helm template t "$chart" "${url[@]}" -f "$nokey" --set dbtrail.historyTokenSecret.name=dbtrail-history) || fail "a name alone does not render"
+rm -f "$nokey"
+hasblock "$old_named" "$hist_block"
+empty_key=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-history --set dbtrail.historyTokenSecret.key=) || fail "an empty key does not render"
+hasblock "$empty_key" "$hist_block"
 
 # Values that are gone refuse to render, and say where to look.
 refused "dbtrail.passwordSecret and dbtrail.user are gone" "${url[@]}" --set dbtrail.user=admin

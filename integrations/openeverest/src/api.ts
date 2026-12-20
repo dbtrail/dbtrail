@@ -43,6 +43,9 @@ export interface StatusResponse {
     ready: boolean;
     checks: Check[];
   };
+  // The History view's setting: the plugin has a history token, or why the
+  // one it was given is not used.
+  history?: HistoryState;
   dbtrail: {
     configured: boolean;
     family?: string;
@@ -247,3 +250,249 @@ export const stateWords = (
       return { text: state || 'Unknown', good: false };
   }
 };
+
+// The History view: one database's recent changes, read by the plugin from
+// DBTrail with its history token, and the SQL that undoes some of them.
+
+export interface HistoryState {
+  configured: boolean;
+  problem?: string;
+}
+
+// One column of a row image. value is the column's JSON exactly as DBTrail
+// wrote it, as text: a number larger than 2^53 read as a number would be
+// rounded, and the tab would show another value.
+export interface HistoryColumn {
+  name: string;
+  value: string;
+}
+
+export interface HistoryEvent {
+  event_timestamp: string;
+  // DBTrail's name for the event, `<RFC 3339 time>|<event id>`.
+  anchor: string;
+  schema_name: string;
+  table_name: string;
+  event_type: string;
+  pk_values: string;
+  changed_columns: string[] | null;
+  row_before: HistoryColumn[] | null;
+  row_after: HistoryColumn[] | null;
+  // PostgreSQL only: "key_only" when the earlier row holds only its key,
+  // and the later row's columns PostgreSQL did not resend.
+  before_image?: string;
+  unchanged_columns?: string[];
+}
+
+export interface HistoryPage {
+  server: string;
+  // The DBTrail server the list was read from; an undo sends it back.
+  server_id: string;
+  family: string;
+  events: HistoryEvent[];
+  has_more: boolean;
+  next_before?: string;
+  warnings?: string[];
+  notes?: string[];
+}
+
+export interface UndoResponse {
+  sql: string;
+  changes: number;
+  statement_count: number;
+  warnings?: string[];
+  notes?: string[];
+}
+
+export type EventType = '' | 'INSERT' | 'UPDATE' | 'DELETE';
+
+// The filters as the user typed them; since and until are the browser's
+// datetime-local values, in the user's own time zone.
+export interface HistoryFilters {
+  schema: string;
+  table: string;
+  eventType: EventType;
+  since: string;
+  until: string;
+}
+
+export const emptyFilters: HistoryFilters = { schema: '', table: '', eventType: '', since: '', until: '' };
+
+// The most changes one undo script covers; the backend refuses more.
+export const MAX_UNDO = 20;
+
+// localTime turns a datetime-local value into an RFC 3339 time in UTC.
+// An empty value is no filter; a value that is not a time is an error, not a
+// filter silently dropped.
+export const localTime = (field: string, value: string): string => {
+  if (!value.trim()) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) throw new Error(`${field} is not a time`);
+  return d.toISOString().replace(/\.000Z$/, 'Z');
+};
+
+export interface InstanceRef {
+  k8sCluster: string;
+  namespace: string;
+  instance: string;
+}
+
+export const historyParams = (ref: InstanceRef, f: HistoryFilters, before?: string): URLSearchParams => {
+  const p = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
+  const schema = f.schema.trim();
+  const table = f.table.trim();
+  if (schema) p.set('schema', schema);
+  if (table) p.set('table', table);
+  if (f.eventType) p.set('event_type', f.eventType);
+  const since = localTime('From', f.since);
+  const until = localTime('To', f.until);
+  if (since) p.set('since', since);
+  if (until) p.set('until', until);
+  if (before) p.set('before', before);
+  return p;
+};
+
+const failure = async (response: Response): Promise<Error> => {
+  const body = await response.json().catch(() => null);
+  return new Error(body && typeof body.error === 'string' ? body.error : `HTTP ${response.status}`);
+};
+
+export const getHistory = async (
+  pluginFetch: PluginFetch,
+  ref: InstanceRef,
+  f: HistoryFilters,
+  before?: string
+): Promise<HistoryPage> => {
+  const response = await pluginFetch(`/api/history/events?${historyParams(ref, f, before)}`);
+  if (!response.ok) throw await failure(response);
+  return response.json();
+};
+
+// generateUndo asks for the SQL that undoes events, listed from the DBTrail
+// server serverId.
+export const generateUndo = async (
+  pluginFetch: PluginFetch,
+  ref: InstanceRef,
+  serverId: string,
+  events: HistoryEvent[]
+): Promise<UndoResponse> => {
+  const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
+  const response = await pluginFetch(`/api/history/undo?${params}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      server_id: serverId,
+      events: events.map((e) => ({
+        anchor: e.anchor,
+        schema: e.schema_name,
+        table: e.table_name,
+        pk_values: e.pk_values ?? '',
+      })),
+    }),
+  });
+  if (!response.ok) throw await failure(response);
+  return response.json();
+};
+
+// anchorTime is when the change happened, from its anchor (which carries its
+// zone, unlike event_timestamp), in the user's local time.
+export const anchorTime = (anchor: string): string => {
+  const d = new Date(anchor.split('|')[0]);
+  return Number.isNaN(d.getTime()) ? anchor : d.toLocaleString();
+};
+
+// historySetupSteps is what the History view shows when the plugin has no
+// history token. It names no kind of database: it is the same for all.
+export const historySetupSteps: string[] = [
+  "Copy DBTrail's history token into the plugin's namespace, through a pipe so it never appears on a command line: " +
+    "kubectl -n <dbtrail-namespace> get secret <dbtrail-release> -o jsonpath='{.data.history-token}' | base64 -d " +
+    '| kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin',
+  'Upgrade the plugin with --set dbtrail.historyTokenSecret.name=dbtrail-history.',
+  "Read the plugin's README first: anyone holding that token can read the change history of every database DBTrail records.",
+];
+
+export const historyNotSetUpText =
+  'The History view is not set up: the plugin has no DBTrail history token. Without it, the plugin reads only whether ' +
+  'DBTrail records this database.';
+
+// undoNoteText goes above every undo script.
+export const undoNoteText =
+  'Nothing was run. This is the SQL that would undo the selected changes, newest first, each change in its own ' +
+  'transaction. Undoing an older change can overwrite later changes to that row, or match no row and change nothing ' +
+  '(0 rows affected). To undo several changes to one row, use Restore in the DBTrail console. If one transaction fails, the ones above it are already applied. Check the table before ' +
+  'running the rest again. Review it, and run it yourself on the database only if it is what you want.';
+
+// rowKey names the row a change is to. Changes without a row key (a table
+// without a primary key) count as one row per table: they may be to one row.
+export const rowKey = (e: HistoryEvent): string => `${e.schema_name}\u0000${e.table_name}\u0000${e.pk_values ?? ''}`;
+
+// sameRowText is said next to the changes that cannot be selected because
+// another change to their row is.
+export const sameRowText =
+  'One change per row: a change to a row that already has a selected change cannot be selected (changes without ' +
+  'a row key count as one row per table). To undo several changes to one row in the right order, use Restore in ' +
+  'the DBTrail console.';
+
+// pressShowText is said when the filters were edited and not applied.
+export const pressShowText = 'Press Show to apply';
+
+// anchorParts splits an anchor into its whole seconds (in milliseconds),
+// the digits below the second, and the event id, so two anchors compare in the
+// order DBTrail lists them. null when it is not an anchor.
+const anchorParts = (anchor: string): { ms: number; frac: string; id: string } | null => {
+  const bar = anchor.lastIndexOf('|');
+  if (bar < 0) return null;
+  const m = /^(.*?)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$/.exec(anchor.slice(0, bar));
+  const id = anchor.slice(bar + 1);
+  if (!m || !/^\d+$/.test(id)) return null;
+  const ms = Date.parse(m[1] + m[3]);
+  if (Number.isNaN(ms)) return null;
+  return { ms, frac: (m[2] ?? '').padEnd(9, '0'), id: id.replace(/^0+(?=\d)/, '') };
+};
+
+// isNewer says whether the change named a was recorded after the one named
+// b. An anchor that cannot be read counts as newer: the warning it leads to
+// is better shown once too often than missed.
+export const isNewer = (a: string, b: string): boolean => {
+  const x = anchorParts(a);
+  const y = anchorParts(b);
+  if (!x || !y) return true;
+  if (x.ms !== y.ms) return x.ms > y.ms;
+  if (x.frac !== y.frac) return x.frac > y.frac;
+  if (x.id.length !== y.id.length) return x.id.length > y.id.length;
+  return x.id > y.id;
+};
+
+// newerChangeText warns that undoing selected also undoes newer, a later
+// change to the same row that is in the list and not selected.
+export const newerChangeText = (selected: HistoryEvent, newer: HistoryEvent): string => {
+  const table = `${selected.schema_name}.${selected.table_name}`;
+  const row = selected.pk_values
+    ? `the row of ${table} with key ${selected.pk_values}`
+    : `a row of ${table} (the table has no row key, so it may be the selected change's row)`;
+  return (
+    `The list shows a newer change to ${row} (${anchorTime(newer.anchor)}, ${newer.event_type}) that is not selected. ` +
+    `Undoing the selected change from ${anchorTime(selected.anchor)} can overwrite the newer change, or match no row and ` +
+    'change nothing (0 rows affected). To undo both, use Restore in the DBTrail console.'
+  );
+};
+
+// newerChanges lists the warnings for every selected change that a newer,
+// unselected change to its row in the loaded list would be undone with.
+export const newerChanges = (listed: HistoryEvent[], selected: HistoryEvent[]): string[] => {
+  const picked = new Set(selected.map((e) => e.anchor));
+  const out: string[] = [];
+  for (const s of selected) {
+    const newer = listed.filter(
+      (e) => !picked.has(e.anchor) && rowKey(e) === rowKey(s) && isNewer(e.anchor, s.anchor)
+    );
+    for (const n of newer) out.push(newerChangeText(s, n));
+  }
+  return out;
+};
+
+// keyOnlyText explains an earlier row that holds only its key (PostgreSQL,
+// a table whose REPLICA IDENTITY is not FULL).
+export const keyOnlyText =
+  'Only the key of the earlier row was recorded: the table does not keep its other columns for replication ' +
+  '(REPLICA IDENTITY is not FULL).';
