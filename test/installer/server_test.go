@@ -170,13 +170,14 @@ exit 0
 	// for under Installing:, then whatever STUB_DNF_PLAN adds. dnf install
 	// -y records them as installed, and with STUB_DNF_WRITES_MYCNF writes
 	// /etc/my.cnf, as mariadb-connector-c-config would. With STUB_LANG=es
-	// the plan's headings are in Spanish, as apt-cache's are above.
+	// the plan's headings are in Spanish unless LC_ALL is C and LANGUAGE is
+	// empty: dnf is Python, whose gettext reads LANGUAGE first even under C.
 	"dnf": `#!/bin/sh
 echo "dnf $*" >> "$STUB_LOG"
 case " $* " in
   *" --assumeno "*)
     spanish() {
-      if [ -n "$STUB_LANG" ] && [ "${LC_ALL:-}" != C ]; then
+      if [ -n "$STUB_LANG" ] && { [ -n "${LANGUAGE:-}" ] || [ "${LC_ALL:-}" != C ]; }; then
         sed -e 's/^Installing dependencies:$/Instalando dependencias:/' -e 's/^Installing:$/Instalando:/' \
           -e 's/^Upgrading:$/Actualizando:/' -e 's/^Removing:$/Eliminando:/' -e 's/^Downgrading:$/Revirtiendo:/' \
           -e 's/^Transaction Summary$/Resumen de la transacción/'
@@ -1051,6 +1052,9 @@ func TestServerInstaller_ubuntu2404TakesTheT64Packages(t *testing.T) {
 	if !strings.Contains(r.calls, "libaio1t64") || !strings.Contains(r.calls, "libglib2.0-0t64") {
 		t.Errorf("the t64 packages were not installed:\n%s", r.calls)
 	}
+	if !strings.Contains(r.calls, "libpcre3") {
+		t.Errorf("libpcre3 was not asked for:\n%s", r.calls)
+	}
 	r = mustInstall(t, newServerRoot(t))
 	if strings.Contains(r.calls, "t64") {
 		t.Errorf("t64 packages on a system without them:\n%s", r.calls)
@@ -1074,6 +1078,31 @@ func TestServerInstaller_aServerInAnotherLanguage_3705(t *testing.T) {
 			t.Fatalf("the apt-cache stand-in under LC_ALL=%s does not say %q:\n%s", c.lcAll, c.want, out)
 		}
 	}
+	spanishPlan := []string{"Instalando:", "Instalando dependencias:", "Resumen de la transacción"}
+	englishPlan := []string{"Installing:", "Installing dependencies:", "Transaction Summary"}
+	for _, c := range []struct {
+		lcAll, language string
+		want, gone      []string
+	}{
+		{"es_ES.UTF-8", "es", spanishPlan, []string{"Installing", "Transaction Summary"}},
+		{"C", "es", spanishPlan, []string{"Installing", "Transaction Summary"}},
+		{"C", "", englishPlan, []string{"Instalando"}},
+	} {
+		cmd := exec.Command(filepath.Join(bin, "dnf"), "install", "--assumeno", "libaio")
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "STUB_LANG=es", "LANGUAGE=" + c.language, "LC_ALL=" + c.lcAll,
+			"STUB_LOG=" + filepath.Join(t.TempDir(), "calls.log"), `STUB_DNF_PLAN=Installing dependencies:\n libffi    x86_64   3.4.2-8.el9   baseos   40 k`}
+		out, _ := cmd.CombinedOutput()
+		for _, w := range c.want {
+			if !strings.Contains(string(out), w) {
+				t.Fatalf("the dnf stand-in under LC_ALL=%s LANGUAGE=%s does not say %q:\n%s", c.lcAll, c.language, w, out)
+			}
+		}
+		for _, w := range c.gone {
+			if strings.Contains(string(out), w) {
+				t.Fatalf("the dnf stand-in under LC_ALL=%s LANGUAGE=%s still says %q:\n%s", c.lcAll, c.language, w, out)
+			}
+		}
+	}
 
 	t.Run("apt picks the t64 packages", func(t *testing.T) {
 		r := mustInstall(t, newServerRoot(t), append(spanishServer, "STUB_T64=1")...)
@@ -1082,6 +1111,11 @@ func TestServerInstaller_aServerInAnotherLanguage_3705(t *testing.T) {
 		}
 		if regexp.MustCompile(`(?m) libaio1( |$)`).MatchString(r.calls) {
 			t.Errorf("libaio1, which Ubuntu 24.04 does not have, was asked for:\n%s", r.calls)
+		}
+		// installable also decides mydumper's libpcre3, which a wrong answer
+		// would leave out without a word.
+		if !strings.Contains(r.calls, "libpcre3") {
+			t.Errorf("libpcre3 was not asked for:\n%s", r.calls)
 		}
 	})
 	for _, c := range []struct {

@@ -254,9 +254,10 @@ set_env_dsn() {
 # knows the name is not enough: it also knows a name that another package only
 # refers to (Ubuntu 22.04 with the PostgreSQL project's repository refers to
 # libaio1t64, which it cannot install). apt translates "Candidate:" under the
-# LANG sudo keeps, so it is asked in C, which every system has (#3705).
+# LANG sudo keeps, so it is asked in C, which every system has (#3705), with
+# LANGUAGE emptied as dnf needs it below.
 installable() {
-  c=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p' | head -n 1)
+  c=$(LANGUAGE= LC_ALL=C apt-cache policy "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p' | head -n 1)
   [ -n "$c" ] && [ "$c" != "(none)" ]
 }
 
@@ -346,9 +347,11 @@ system_rpms() {
     return 0
   fi
   # Asked in C, as installable() is: the headings read below are dnf's English
-  # words, which it translates under the LANG sudo keeps (#3705).
+  # words, which it translates under the LANG sudo keeps (#3705). dnf is
+  # Python, whose gettext reads LANGUAGE before LC_ALL even under C, and
+  # RHEL 9's sudoers keeps LANGUAGE: so it is emptied too.
   # shellcheck disable=SC2086
-  plan=$(LC_ALL=C dnf install --assumeno --setopt=install_weak_deps=False $need 2>&1 < /dev/null) || true
+  plan=$(LANGUAGE= LC_ALL=C dnf install --assumeno --setopt=install_weak_deps=False $need 2>&1 < /dev/null) || true
   printf '\n$ dnf install --assumeno %s\n%s\n' "$need" "$plan" >> "$LOG"
   # The plan's headings (Installing:, Upgrading:, Removing:, ...) end with a
   # colon; the packages are the lines that start with a space. A package that
