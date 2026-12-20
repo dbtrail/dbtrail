@@ -321,6 +321,54 @@ these files too; they were not run against them. Check a text column that
 holds NULLs before relying on one: the Spark failure above produces no error,
 only wrong text. Keep the table-deltas note in mind for the snapshot files.
 
+## Compared with Apache Iceberg
+
+The snapshot files work much like an Iceberg table, without the catalog and
+the metadata tree. Knowing where they meet and where they part tells you which
+one to point an engine at.
+
+**What they share:**
+
+- **Files are never changed in place.** A refresh, like an Iceberg commit,
+  writes new files and leaves the old ones as they were.
+- **Changes are merged when read.** A `.posdel` file plays the part of an
+  Iceberg position-delete file, and an `.upserts` file, with its tombstones,
+  the part of an equality-delete file plus a data file.
+- **Small files are folded back.** A chain of 16 deltas is merged into one,
+  and the [rewrite job](option-reference.md#baseline-rewrite-job) writes a
+  table again in full in the background, as Iceberg compaction does.
+- **One pointer names the current state.** `current/` locally and `_NEWEST`
+  on S3 do what the catalog's pointer to the table metadata does.
+- **An older snapshot stays readable** at the moment it was taken, until it
+  is pruned (**Keep by count** on the Snapshots page), as an Iceberg snapshot
+  does until it expires.
+
+**Where they part:**
+
+| | DBTrail snapshots | Iceberg |
+|---|---|---|
+| Metadata | One folder per snapshot, with `_SUCCESS`, a `_MANIFEST` of checksums and a writer signature. Found by its path. | Table metadata, manifest lists and manifests with column statistics. |
+| Catalog | None. A directory or a bucket is enough. | Needed to find a table and to commit to it. |
+| A snapshot covers | The whole database at one binlog position: every table is published, or none is. | One table per commit. |
+| Writers | [One per location](dump-and-baseline.md#one-writer-per-location), signed. | Several, with optimistic concurrency. |
+| Looking back | Any moment the index or the archives cover, row by row, with the SQL that undoes a change. | Per commit and per table, until old snapshots expire. |
+| A schema change | Refuses the refresh (`refused-ddl`) until a new full read. | Schema evolution, columns tracked by id. |
+| Partitioning | Snapshots unpartitioned; the change history in Hive folders. | Hidden partitioning. |
+| Read by another engine | It has to apply the delta chain itself; the views do it for DuckDB. | The engine applies the delete files. |
+
+**The bridge is `bintrail export iceberg`.** Each run commits one
+equality-delete file and one data file per table it changed, and after
+`--compact-after` delete files (default 10) it rewrites the table in a
+`replace` commit. Local, Glue and REST catalogs. In this release it has no
+schema evolution, its tables are unpartitioned, and it reads MySQL and MariaDB
+sources. See [Iceberg export](iceberg-export.md) and its
+[limits](iceberg-export.md#limits-in-this-release).
+
+**Why the files are not Iceberg to begin with:** recovery has to work with
+nothing but the files and DuckDB, so Iceberg is an output, not the storage.
+The reasoning is in
+[The archives are plain Parquet on purpose](parquet-debugging.md#the-archives-are-plain-parquet-on-purpose).
+
 ## What it is not
 
 Said in the same voice as the strengths. A copy you can trust is one whose
