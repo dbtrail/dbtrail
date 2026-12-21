@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -831,7 +830,7 @@ func TestPGMemoryGate_shortOnesWakeNobody_3446(t *testing.T) {
 
 // The log says the memory cannot be read once a minute.
 func TestPGMemoryGate_unreadableIsSaidOnceAMinute_3446(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	defer slog.SetDefault(old)

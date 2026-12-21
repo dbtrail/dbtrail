@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"regexp"
@@ -253,7 +252,7 @@ func TestSchemaSnapshotPanic_scrubsTheDSN(t *testing.T) {
 // the failure and logged nothing would still be a regression. Nothing else in
 // the file fails if the slog.Error is deleted.
 func TestRecoverSnapshotJob_logsTheStackAtErrorLevel(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })

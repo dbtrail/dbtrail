@@ -137,7 +137,7 @@ func TestFlashbackConnPanicEndsOnlyThatConnection(t *testing.T) {
 // The connection's own note is run after the log line (a connection that
 // asked its source for session tracking tells the port not to ask again).
 func TestFlashbackConnPanickedRunsTheConnectionsNote(t *testing.T) {
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	ran := 0
 	flashbackConnPanicked(slog.New(slog.NewTextHandler(&logs, nil)), &net.TCPAddr{IP: net.IPv4(10, 0, 0, 7), Port: 5123}, "boom", []byte("goroutine 9 [running]:\nsome.frame()"), func() { ran++ })
 	if ran != 1 {
@@ -155,7 +155,7 @@ func TestFlashbackConnPanickedRunsTheConnectionsNote(t *testing.T) {
 // per server, at warn level, saying what is missing, what follows from it and
 // that the rest works.
 func TestWarnSessionUntracked(t *testing.T) {
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	id := "srv-" + t.Name()
 	for range 3 {
@@ -192,7 +192,7 @@ func TestBindReadRouterSessionTracking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	id := "srv-" + t.Name()
 	bind := func() *readrouter.Forwarder {

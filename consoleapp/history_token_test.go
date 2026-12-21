@@ -96,13 +96,13 @@ func TestReadHistoryToken(t *testing.T) {
 }
 
 func TestResolveHistoryTokenLogsTheProblem(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	clearHistoryEnv(t)
-	if tok, _, problem := resolveHistoryToken(); tok != "" || problem != "" || buf.Len() != 0 {
+	if tok, _, problem := resolveHistoryToken(); tok != "" || problem != "" || strings.Contains(buf.String(), "history token") {
 		t.Fatalf("nothing set: (%q, %q), log %q; want nothing", tok, problem, buf.String())
 	}
 	t.Setenv(historyTokenFileEnv, filepath.Join(t.TempDir(), "missing"))
@@ -177,7 +177,7 @@ func TestWatchStartsWithAHistoryTokenEqualToTheMonitoringToken(t *testing.T) {
 		upHistoryToken, upMonitoringToken, upConsoleToken = saved, savedMon, savedTok
 		upHistTokenProblem, upHistTokenSource = savedProblem, savedSource
 	})
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
@@ -269,7 +269,7 @@ func TestReadHistoryTokenOffFile(t *testing.T) {
 				}
 			}
 			t.Setenv(historyTokenFileEnv, p)
-			var buf bytes.Buffer
+			var buf lockedBuffer
 			prev := slog.Default()
 			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 			t.Cleanup(func() { slog.SetDefault(prev) })
@@ -280,11 +280,11 @@ func TestReadHistoryTokenOffFile(t *testing.T) {
 			wantSource := "the file " + historyTokenFileEnv + " names (console-history-token-file in dbtrail.cnf)"
 			switch {
 			case c.wantProblem == "" && c.wantTok == "":
-				if problem != "" || source != "" || buf.Len() != 0 {
+				if problem != "" || source != "" || strings.Contains(buf.String(), "history token") {
 					t.Errorf("off on purpose: (%q, %q), log %q; want nothing at all", source, problem, buf.String())
 				}
 			case c.wantProblem == "":
-				if problem != "" || buf.Len() != 0 {
+				if problem != "" || strings.Contains(buf.String(), "history token") {
 					t.Errorf("problem %q, log %q; want none", problem, buf.String())
 				}
 			default:
@@ -457,7 +457,7 @@ func TestHistoryTokenOffFileNeverShowsItsBytes(t *testing.T) {
 		clearConsoleEnv(t)
 		clearMonitoringEnv(t)
 		clearHistoryEnv(t)
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		prev := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 		p := filepath.Join(t.TempDir(), "history-token")

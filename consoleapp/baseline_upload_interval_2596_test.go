@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -67,7 +66,7 @@ func TestRunRefresh_uploadInterval(t *testing.T) {
 
 			prev := slog.Default()
 			t.Cleanup(func() { slog.SetDefault(prev) })
-			var buf bytes.Buffer
+			var buf lockedBuffer
 			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 			sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
 			sup.history = openHistoryForTest(t)

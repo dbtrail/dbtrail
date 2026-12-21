@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"errors"
 	"log/slog"
 	"os"
@@ -125,7 +124,7 @@ func TestLoadConsoleRegistry_countsTheCommandLineWriter(t *testing.T) {
 // The shared-location skip is logged when it starts or its reason changes,
 // not on every interval; it is said again once it clears and comes back.
 func TestLogSkippedRefreshTargets_saysASharedSkipOncePerChange(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))

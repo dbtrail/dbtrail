@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -88,7 +87,7 @@ func runOneRefresh(t *testing.T, root string) string {
 	t.Helper()
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -397,7 +396,7 @@ func TestRunRefresh_reportsADeleteThatFailedAfterTheRename(t *testing.T) {
 
 	prevLog := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prevLog) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

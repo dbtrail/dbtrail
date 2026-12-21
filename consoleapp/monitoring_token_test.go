@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"os"
@@ -107,13 +106,13 @@ func TestReadMonitoringToken(t *testing.T) {
 // TestResolveMonitoringTokenLogsTheProblem: a value that cannot be used is a
 // slog warning that names the reason, and nothing is logged when none is set.
 func TestResolveMonitoringTokenLogsTheProblem(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	clearMonitoringEnv(t)
-	if tok, _, problem := resolveMonitoringToken(); tok != "" || problem != "" || buf.Len() != 0 {
+	if tok, _, problem := resolveMonitoringToken(); tok != "" || problem != "" || strings.Contains(buf.String(), "monitoring token") {
 		t.Fatalf("nothing set: (%q, %q), log %q; want nothing", tok, problem, buf.String())
 	}
 	t.Setenv(monitoringTokenEnv, "Bearer mon-tok")

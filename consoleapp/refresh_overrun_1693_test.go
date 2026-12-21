@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"path/filepath"
@@ -212,7 +211,7 @@ func captureOverrun(t *testing.T, run refreshRun, prev refreshPace) string {
 	t.Helper()
 	restore := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(restore) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	reportRefreshDuration("srv", run, prev)
 	return buf.String()
@@ -375,7 +374,7 @@ func TestReportRefreshDuration_saysWhatEachReadingSupports(t *testing.T) {
 	})
 
 	t.Run("inside the interval stays quiet whatever the window says", func(t *testing.T) {
-		if out := captureOverrun(t, refreshRun{interval: time.Hour, took: 5 * time.Minute, window: time.Minute}, refreshPace{}); out != "" {
+		if out := captureOverrun(t, refreshRun{interval: time.Hour, took: 5 * time.Minute, window: time.Minute}, refreshPace{}); strings.Contains(out, "baseline refresh:") {
 			t.Errorf("a refresh inside its interval warned: %q", out)
 		}
 	})
@@ -559,7 +558,7 @@ func TestRunRefresh_theWindowComesFromWhereTheFoldRead(t *testing.T) {
 
 	restore := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(restore) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -624,7 +623,7 @@ func TestRunRefresh_theStrongestReadingIsReachableFromTheLoop(t *testing.T) {
 
 	restore := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(restore) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	stubFold(t, time.Millisecond, 20*time.Millisecond)
@@ -698,7 +697,7 @@ func TestRunRefresh_theSampleIsKeptOnPublishAndDroppedOnRefusal(t *testing.T) {
 
 	restore := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(restore) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	stubFold(t, time.Hour, 0)

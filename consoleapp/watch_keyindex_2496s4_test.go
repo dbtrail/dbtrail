@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"reflect"
@@ -35,7 +34,7 @@ func TestNewBaselineSupervisorFromConfig_readsTheKeyIndexSwitch(t *testing.T) {
 		return true
 	}
 	t.Cleanup(func() { keyIndexSwitch = prev })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prevLog := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prevLog) })

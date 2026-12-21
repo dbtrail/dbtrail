@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -271,7 +270,7 @@ func TestConsoleTransport_noProxy(t *testing.T) {
 // The web interface's own limit (429) is not counted against the client on
 // the MySQL port either: the client may be the real admin.
 func TestAdminLogin_consoleLimitNotCounted(t *testing.T) {
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(prev)

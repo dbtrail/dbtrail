@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -380,7 +379,7 @@ func TestCopyMirror_commandLineServer(t *testing.T) {
 // round and not once for ever; a failure whose text carries numbers that
 // change each round is still one failure.
 func TestCopyMirrorReport_repeatsAreQuietAndStuckMirrorsAreNot(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	state := newCopyMirrorState()
 	clock := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
@@ -453,7 +452,7 @@ func TestCopyMirrorReport_repeatsAreQuietAndStuckMirrorsAreNot(t *testing.T) {
 // the ids S3 puts in every error must not make one failure look new each
 // round.
 func TestCopyMirrorReport_silentSourceAndRequestIDs(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	state := newCopyMirrorState()
 	tg := copyMirrorTarget{id: "abc", name: "shop", s3: "s3://bucket/a"}

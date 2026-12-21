@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -142,7 +141,7 @@ func TestWarnSessionDefaults(t *testing.T) {
 		}
 	}
 
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	// The once-per-server memory is the process's: an id of this run's own.
 	id := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
