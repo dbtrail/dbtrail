@@ -547,19 +547,26 @@ export const turnOnLostText =
   'The answer to the click did not arrive. DBTrail may have added this database and started recording it: ' +
   'the state above says whether it did. It is safe to press Turn on DBTrail again.';
 
+export const turnOnDeniedText = (status: number): string =>
+  `The request to turn on DBTrail was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
+
 export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<TurnOnResponse> => {
   const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
-  let ok: boolean;
-  let body: Partial<TurnOnResponse & { error: unknown }> | null;
+  let response: Response;
   try {
-    const response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
-    ok = response.ok;
-    body = await response.json();
+    response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
   } catch {
     throw new Error(turnOnLostText);
   }
-  if (ok && typeof body?.started === 'boolean') return body as TurnOnResponse;
-  throw new Error(!ok && typeof body?.error === 'string' && body.error ? body.error : turnOnLostText);
+  const body = await response.json().catch(() => null);
+  if (response.ok) {
+    if (typeof body?.started === 'boolean') return body;
+    throw new Error(turnOnLostText);
+  }
+  if (typeof body?.error === 'string' && body.error) throw new Error(body.error);
+  // Not the plugin's own answer: something in front of it.
+  if (response.status === 401 || response.status === 403) throw new Error(turnOnDeniedText(response.status));
+  throw new Error(`${turnOnLostText} (HTTP ${response.status})`);
 };
 
 // turnOnOffer is what the DBTrail card shows about the button: 'add' for a

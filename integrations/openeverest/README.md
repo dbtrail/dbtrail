@@ -307,8 +307,8 @@ OpenEverest for the user's own permissions (`GET /v1/permissions`, with their
 token) before it calls DBTrail to add or start anything, and refuses when the
 answer does not come or cannot be read. Without `update` the tab says so and
 shows no button. OpenEverest running without RBAC lets every user do both.
-Each click writes one line to the plugin's log: the user the token names, the
-database, and how it ended.
+Each click is in the plugin's log: the user the token names, the
+database, how it ended, and the failed checks and warnings.
 
 **The risk.** DBTrail stores that account's password and the change history,
 row values included, of every database the account can read on that server (on

@@ -81,6 +81,8 @@ export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
   );
 };
 
+const notRecorded = (r: TurnOnResponse) => !r.started && !r.already_on;
+
 interface Props {
   status: StatusResponse;
   // The click, held by the tab: its result outlives this card.
@@ -94,6 +96,8 @@ export const TurnOn = ({ status, click, reading }: Props) => {
   const [confirming, setConfirming] = useState(false);
   const offer = turnOnOffer(status);
   const running = click.isPending;
+  // It records now: a click that says it does not is of before.
+  const recording = status.dbtrail.server?.state === 'running';
   const button = (label: string, onClick: () => void) => (
     <Button variant="contained" size="small" disabled={running || (reading && !click.isIdle)} onClick={onClick}>
       {running ? 'Turning on' : label}
@@ -152,8 +156,8 @@ export const TurnOn = ({ status, click, reading }: Props) => {
   }
   return (
     <Stack spacing={1} sx={{ mt: 1 }} alignItems="stretch">
-      {click.isError ? <Alert severity="error">{click.error.message}</Alert> : null}
-      {click.isSuccess ? <TurnOnResult result={click.data} /> : null}
+      {click.isError && !recording ? <Alert severity="error">{click.error.message}</Alert> : null}
+      {click.isSuccess && !(recording && notRecorded(click.data)) ? <TurnOnResult result={click.data} /> : null}
       {action ? <Box>{action}</Box> : null}
     </Stack>
   );

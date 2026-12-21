@@ -1,9 +1,9 @@
 import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { StatusResponse, TurnOnResponse } from './api';
-import { turnOnLostText, turnOnOffer, turnOnResultText } from './api';
+import { turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
 import { DBTrailTab } from './dbtrail-tab';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -333,8 +333,7 @@ describe('Turn on DBTrail', () => {
 
   it.each<[string, () => Response]>([
     ['the request fails', () => { throw new TypeError('Failed to fetch'); }],
-    ['a proxy answers', () => new Response('<html>', { status: 504 })],
-    ['an error with no text of the plugin', () => new Response('{"message":"x"}', { status: 502 })],
+    ['a 200 cut short', () => new Response('{"started":tr', { status: 200 })],
     ['a 200 that does not decode', () => new Response('<html>', { status: 200 })],
     ['a 200 of something else', () => new Response('null', { status: 200 })],
     ['a 200 without the result', () => new Response('{}', { status: 200 })],
@@ -375,5 +374,64 @@ describe('Turn on DBTrail', () => {
     expect(t.el.textContent).toContain('already saved in DBTrail under another address, start it there instead: both would use the same slot');
     console.log(`postgres confirm: ${t.el.textContent}`);
     expect(turnOnResultText(started)).toContain('checks passed');
+  });
+
+  it.each<[number, string]>([
+    [504, '<html>'],
+    [502, '{"message":"x"}'],
+    [500, '{"error":""}'],
+    [404, 'null'],
+  ])('an answer that is not the plugin\'s keeps its status: %s', async (status, body) => {
+    const t = await open([absent()], () => new Response(body, { status }));
+    await press(t);
+    expect(t.el.querySelector('.MuiAlert-standardError')?.textContent).toBe(`${turnOnLostText} (HTTP ${status})`);
+  });
+
+  it.each([401, 403])('a refusal in front of the plugin is not "may have added": %s', async (status) => {
+    const t = await open([absent()], () => new Response('<html>', { status }));
+    await press(t);
+    expect(t.el.querySelector('.MuiAlert-standardError')?.textContent).toBe(turnOnDeniedText(status));
+    expect(turnOnDeniedText(status)).toContain(`was refused (HTTP ${status})`);
+    expect(turnOnDeniedText(status)).not.toContain('may have added');
+  });
+
+  it("the plugin's own 403 keeps its words", async () => {
+    const t = await open([absent()], () => new Response('{"error":"you need update"}', { status: 403 }));
+    await press(t);
+    expect(t.el.querySelector('.MuiAlert-standardError')?.textContent).toBe('you need update');
+  });
+
+  it('once it records, a result that says it does not is gone, and warnings of a start stay', async () => {
+    const failed = await open([absent(), present('running')], { started: false, added: true, server: 'db.ns', checks: [{ name: 'Grants' }] });
+    await press(failed);
+    expect(failed.el.textContent).toContain('Capturing');
+    expect(failed.el.textContent).not.toContain('not being recorded');
+    expect(failed.el.textContent).not.toContain('Grants');
+    await act(async () => root?.unmount());
+    const error = await open([absent(), present('running')], new Error('it is not being recorded'));
+    await press(error);
+    expect(error.el.textContent).not.toContain('not being recorded');
+    await act(async () => root?.unmount());
+    const warned = await open([absent(), present('running')], { ...started, warnings: [noKey] });
+    await press(warned);
+    expect(warned.el.textContent).toContain('Capturing');
+    expect(warned.el.textContent).toContain(noKey.detail);
+  });
+
+  it('offline, the click fails at once and is not sent later', async () => {
+    const t = await open([absent()], () => {
+      throw new TypeError('Failed to fetch');
+    });
+    await t.click('Turn on DBTrail');
+    await act(async () => onlineManager.setOnline(false));
+    try {
+      await t.click('Confirm and turn on');
+      expect(t.el.querySelector('.MuiAlert-standardError')?.textContent).toBe(turnOnLostText);
+      expect(t.posts().length).toBe(1);
+    } finally {
+      await act(async () => onlineManager.setOnline(true));
+    }
+    await settle();
+    expect(t.posts().length).toBe(1);
   });
 });

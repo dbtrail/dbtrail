@@ -296,6 +296,8 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   // that fails to load.
   const click = useMutation({
     mutationFn: () => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
+    // Offline it fails at once: paused, it would be sent later by itself.
+    networkMode: 'always',
     // Not awaited: the result shows at once.
     onSettled: () => void query.refetch(),
   });

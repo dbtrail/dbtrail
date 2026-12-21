@@ -608,6 +608,13 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("%s: server %q, added %t, started %t, already on %t, failed checks %d, warnings %d",
 		where, resp.Server, resp.Added, resp.Started, resp.AlreadyOn, len(resp.Checks), len(resp.Warnings))
+	// Quoted: DBTrail's texts have line breaks. The password is out already.
+	for _, c := range resp.Checks {
+		log.Printf("%s: failed check %q: %q", where, c.Name, c.Detail)
+	}
+	for _, c := range resp.Warnings {
+		log.Printf("%s: warning %q: %q", where, c.Name, c.Detail)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

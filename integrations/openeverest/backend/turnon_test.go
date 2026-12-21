@@ -1148,7 +1148,7 @@ func TestTurnOnsAreByInstance(t *testing.T) {
 // commands: a shell must hand it to dbtrail whole, as one argument, and never
 // as a flag. The plain ones stay plain.
 func TestTurnOnCommandsQuoteTheName(t *testing.T) {
-	for name, want := range map[string]string{
+	names := map[string]string{
 		"db.ns":           "db.ns",
 		"my shop":         "'my shop'",
 		"it's":            `'it'\''s'`,
@@ -1157,23 +1157,18 @@ func TestTurnOnCommandsQuoteTheName(t *testing.T) {
 		"`echo pwned`":    "'`echo pwned`'",
 		"-rf":             "-- -rf",
 		"--no-wait; x 'y": `-- '--no-wait; x '\''y'`,
-	} {
+	}
+	saved := func(name string) (*harness, *registrationCore) {
 		h, c := turnOnHarness(t, "percona-xtradb-cluster")
 		c.servers = []map[string]any{{"id": "a", "name": name, "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
+		return h, c
+	}
+	for name, want := range names {
+		h, _ := saved(name)
 		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
 		if code != 200 || !resp.Started || resp.SnapshotCommand != "dbtrail snapshot run "+want {
 			t.Errorf("%q: %d %s", name, code, body)
 		}
-
-		shortTurnOn(t, 300*time.Millisecond)
-		c.mu.Lock()
-		c.states["a"], c.startDelay = nil, 600*time.Millisecond
-		c.mu.Unlock()
-		_, _, body = h.turnOn(t, instanceQuery, "tok", "")
-		if msg := errorOf(t, body); !strings.Contains(msg, "run dbtrail server start "+want+" in the DBTrail pod") {
-			t.Errorf("%q: %s", name, msg)
-		}
-
 		wantArgs := "[snapshot][run][" + name + "]"
 		if strings.HasPrefix(name, "-") {
 			wantArgs = "[snapshot][run][--][" + name + "]"
@@ -1181,6 +1176,51 @@ func TestTurnOnCommandsQuoteTheName(t *testing.T) {
 		out, err := exec.Command("sh", "-c", `dbtrail() { printf '[%s]' "$@"; }; `+resp.SnapshotCommand).CombinedOutput()
 		if err != nil || string(out) != wantArgs {
 			t.Errorf("%q: a shell passes %s (%v), want %s", name, out, err, wantArgs)
+		}
+	}
+	// Only now: the clicks above keep the whole deadline.
+	shortTurnOn(t, 300*time.Millisecond)
+	for name, want := range names {
+		h, c := saved(name)
+		c.startDelay = 600 * time.Millisecond
+		_, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		if msg := errorOf(t, body); !strings.Contains(msg, "run dbtrail server start "+want+" in the DBTrail pod") {
+			t.Errorf("%q: %s", name, msg)
+		}
+	}
+}
+
+// The log names each failed check and warning, on one line each and without
+// the password; so does an error of the start.
+func TestTurnOnLogsTheChecks(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	h, c := turnOnHarness(t, "percona-xtradb-cluster")
+	const warn = `{"name":"Primary keys","status":"warn","detail":"shop.log has none\nusing secret-pw"}`
+	c.startRaw = `{"doctor":{"checks":[{"name":"Grants","status":"fail","detail":"missing for secret-pw"},` + warn + `]},"started":false,"monitor":{"state":"stopped"}}`
+	h.turnOn(t, instanceQuery, "tok", "")
+	for _, want := range []string{
+		`main/ns/db by "a user the token does not name": failed check "Grants": "missing for [password]"` + "\n",
+		`: warning "Primary keys": "shop.log has none\nusing [password]"` + "\n",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("%q is not in the log: %s", want, buf.String())
+		}
+	}
+	buf.Reset()
+	c.startRaw = `{"doctor":{"checks":[` + warn + `]},"started":true,"monitor":{"state":"pending"}}`
+	h.turnOn(t, instanceQuery, "tok", "")
+	if !strings.Contains(buf.String(), `: warning "Primary keys": `) || strings.Contains(buf.String(), "secret-pw") {
+		t.Errorf("a capture that started: %s", buf.String())
+	}
+
+	buf.Reset()
+	c.startStatus, c.startRaw = 500, `{"error":"cannot connect as root:secret-pw@db"}`
+	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	for where, got := range map[string]string{"answer": body, "log": buf.String()} {
+		if code != 502 || !strings.Contains(got, "cannot connect as root:[password]@db") || strings.Contains(got, "secret-pw") {
+			t.Errorf("%s of a start error: %d %s", where, code, got)
 		}
 	}
 }
