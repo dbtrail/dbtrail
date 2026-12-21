@@ -47,7 +47,7 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer src.Close()
+	t.Cleanup(func() { src.Close() }) // after the cleanups that use it
 	n := time.Now().UnixNano() % 1e9
 	schema, user := fmt.Sprintf("relogin_%d", n), fmt.Sprintf("relogin%d", n)
 	t.Cleanup(func() {
@@ -171,7 +171,8 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pg.Close(context.Background())
+	// Closed after the cleanups that use it.
+	t.Cleanup(func() { pg.Close(context.Background()) })
 	const slot, pub, tbl = "relogin_3465", "relogin_3465_pub", "relogin_3465_t"
 	exec := func(q string) {
 		t.Helper()
@@ -222,24 +223,21 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 	if err := reg.UpdateWith(id, func(e console.ServerEntry) (console.ServerEntry, bool) { e.DSN = derived; return e, true }); err != nil {
 		t.Fatal(err)
 	}
-	entry, _ := reg.Get(id)
-	if err := sup.Start(ctx, entry); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sup.Stop(context.Background(), id) })
 	idx, err := sql.Open("mysql", derived)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer idx.Close()
-	t.Cleanup(func() { testutil.MustExec(t, idx, "DROP DATABASE bintrail_idx_"+id) })
+	t.Cleanup(func() {
+		_ = sup.Stop(context.Background(), id)
+		_, _ = idx.Exec("DROP DATABASE IF EXISTS bintrail_idx_" + id)
+		idx.Close()
+	})
+	entry, _ := reg.Get(id)
+	if err := sup.Start(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
 	connected := func() bool { return sup.Status(id).SourceConnected }
 	waitRestart(t, "the first start", connected)
-	var before time.Time
-	restart := pg.QueryRow(ctx, "SELECT now()").Scan(&before)
-	if restart != nil {
-		t.Fatal(restart)
-	}
 	next := 0
 	insert := func() {
 		next++
