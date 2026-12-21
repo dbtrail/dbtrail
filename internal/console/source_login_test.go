@@ -465,7 +465,7 @@ func TestSourceLoginCallerLeaves(t *testing.T) {
 		req := httptest.NewRequest("POST", "http://"+regTestHost+"/api/servers/"+id+"/source-login", strings.NewReader(loginTestBody)).WithContext(ctx)
 		req.Header.Set("Authorization", "Bearer "+regTestToken)
 		req.Header.Set("Content-Type", "application/json")
-		srv.httpSrv.Handler.ServeHTTP(httptest.NewRecorder(), req)
+		srv.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	}
 	ctrl := &stubMonitorCtrl{}
 	srv, id := newLoginServer(t, ctrl, true)
