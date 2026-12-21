@@ -42,6 +42,11 @@ type scanned struct {
 	// occurred. All three are read from the client's text, before any
 	// rewrite.
 	doubleQuoted, backslash, hash bool
+	// nonASCIILiteral: a string literal (single or double quoted) held a
+	// byte outside ASCII, so its value may be a character the connection's
+	// collation compares in its own way (#3718). Read inside the literal
+	// only: a comment or a backtick name outside ASCII does not set it.
+	nonASCIILiteral bool
 	// spaceOutsideASCII: a character the copy takes for white space and
 	// MySQL for part of a name (copySpace) occurred outside comments,
 	// string literals and quoted names, or anywhere in a statement with a
@@ -405,8 +410,14 @@ func scan(stmt string) scanned {
 			j := i + 1
 			closed := false
 			for j < n {
+				if stmt[j] >= 0x80 {
+					sc.nonASCIILiteral = true
+				}
 				if stmt[j] == '\\' {
 					sc.backslash = true
+					if j+1 < n && stmt[j+1] >= 0x80 {
+						sc.nonASCIILiteral = true
+					}
 					j += 2
 					continue
 				}
