@@ -3,7 +3,7 @@ import { createRoot, Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { StatusResponse, TurnOnResponse } from './api';
-import { turnOnOffer } from './api';
+import { turnOnLostText, turnOnOffer, turnOnResultText } from './api';
 import { DBTrailTab } from './dbtrail-tab';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -79,29 +79,39 @@ const settle = async () => {
   }
 };
 
+// An Error is the plugin's own; a function answers as it likes, or throws.
+type Answer = TurnOnResponse | Error | Promise<TurnOnResponse> | (() => Response);
+
 // open renders the tab on a backend that answers the statuses in order (the
 // last one from then on) and every click with answer.
-const open = async (statuses: StatusResponse[], answer?: TurnOnResponse | Error | Promise<TurnOnResponse>) => {
+const open = async (statuses: (StatusResponse | Error)[], answer?: Answer) => {
   const calls: { path: string; method: string; body: unknown }[] = [];
   let asked = 0;
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   const pluginFetch = async (path: string, init?: RequestInit): Promise<Response> => {
     calls.push({ path, method: init?.method ?? 'GET', body: init?.body });
-    if (path.startsWith('/api/status')) return json(200, statuses[Math.min(asked++, statuses.length - 1)]);
+    if (path.startsWith('/api/status')) {
+      const s = statuses[Math.min(asked++, statuses.length - 1)];
+      return s instanceof Error ? json(502, { error: s.message }) : json(200, path.includes('instance=db2') ? absent() : s);
+    }
+    if (typeof answer === 'function') return answer();
     if (answer instanceof Error) return json(409, { error: answer.message });
     return json(200, await answer);
   };
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  await act(async () =>
-    root?.render(
-      <QueryClientProvider client={new QueryClient()}>
-        <DBTrailTab pluginFetch={pluginFetch} k8sCluster="main" namespace="ns" instanceName="db" />
-      </QueryClientProvider>
-    )
-  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const show = (instanceName: string) =>
+    act(async () =>
+      root?.render(
+        <QueryClientProvider client={client}>
+          <DBTrailTab pluginFetch={pluginFetch} k8sCluster="main" namespace="ns" instanceName={instanceName} />
+        </QueryClientProvider>
+      )
+    );
+  await show('db');
   await settle();
   const el = host;
   const button = (text: string) => [...el.querySelectorAll('button')].find((b) => b.textContent === text);
@@ -112,7 +122,7 @@ const open = async (statuses: StatusResponse[], answer?: TurnOnResponse | Error 
     await settle();
   };
   const posts = () => calls.filter((c) => c.path.startsWith('/api/turn-on'));
-  return { el, button, click, calls, posts };
+  return { el, button, click, calls, posts, show };
 };
 
 describe('Turn on DBTrail', () => {
@@ -238,5 +248,124 @@ describe('Turn on DBTrail', () => {
     const s = present('running');
     const t = await open([{ ...s, dbtrail: { ...s.dbtrail, port_refused: 'run dbtrail server forward-user shop --capture-account' } }]);
     expect(t.el.textContent).toContain("Reports cannot read the copy through DBTrail's port yet: run dbtrail server forward-user");
+  });
+
+  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending' };
+  const noKey = { name: 'Primary keys', detail: 'shop.log has no primary key', remediation: 'ALTER TABLE shop.log ADD PRIMARY KEY (id)' };
+  const press = async (t: Awaited<ReturnType<typeof open>>) => {
+    await t.click('Turn on DBTrail');
+    await t.click('Confirm and turn on');
+  };
+
+  it("a start with warnings lists them, and does not say plainly that the checks passed", async () => {
+    const t = await open([absent(), present('pending')], { ...started, warnings: [noKey] });
+    await press(t);
+    const text = t.el.textContent ?? '';
+    for (const want of ['starting to record this database as db.ns', 'warnings below', noKey.name, noKey.detail, noKey.remediation]) {
+      expect(text).toContain(want);
+    }
+    expect(text).not.toContain('checks passed');
+    expect(t.el.querySelector('.MuiAlert-standardWarning')).toBeTruthy();
+    expect(t.el.querySelector('.MuiAlert-standardSuccess')).toBeNull();
+    console.log(`warnings: ${text}`);
+  });
+
+  it('a start that failed shows its warnings apart from the failed checks', async () => {
+    const t = await open([absent()], { started: false, added: true, server: 'db.ns', checks: [{ name: 'Grants' }], warnings: [noKey] });
+    await press(t);
+    const text = t.el.textContent ?? '';
+    expect(text.indexOf('Grants')).toBeLessThan(text.indexOf('do not stop it from recording'));
+    expect(text.indexOf('do not stop it from recording')).toBeLessThan(text.indexOf(noKey.detail));
+  });
+
+  it('the result and the tab stay when the status cannot be read again', async () => {
+    const t = await open([absent(), new Error('DBTrail is away')], { ...started, warnings: [noKey] });
+    await press(t);
+    const text = t.el.textContent ?? '';
+    expect(text).toContain('starting to record this database as db.ns');
+    expect(text).toContain('The state could not be read again, so what is below may be old: DBTrail is away');
+    expect(text).not.toContain('could not load');
+    // What the card shows is from before the click: pressing again is safe.
+    expect(t.button('Turn on DBTrail')?.disabled).toBe(false);
+  });
+
+  it('a first status that fails still takes the whole tab', async () => {
+    const t = await open([new Error('DBTrail is away')]);
+    expect(t.el.textContent).toContain('The DBTrail tab could not load: DBTrail is away');
+  });
+
+  it('the result is there after a visit to History, and shows before the status is read again', async () => {
+    let release: () => void = () => undefined;
+    const t = await open([absent()], started);
+    const real = globalThis.Response.prototype.json;
+    // The next status stays unread until it is released.
+    const held = vi.spyOn(globalThis.Response.prototype, 'json').mockImplementation(async function (this: Response) {
+      const body = await real.call(this);
+      if (body && 'capture' in body) await new Promise<void>((r) => (release = r));
+      return body;
+    });
+    await press(t);
+    expect(t.el.textContent).toContain('starting to record this database as db.ns');
+    // The state shown is from before the click, so the button waits for it.
+    expect(t.button('Turn on DBTrail')?.disabled).toBe(true);
+    await act(async () => release());
+    await settle();
+    held.mockRestore();
+    expect(t.button('Turn on DBTrail')?.disabled).toBe(false);
+    await t.click('History');
+    expect(t.el.textContent).not.toContain('starting to record');
+    await t.click('Status');
+    expect(t.el.textContent).toContain('starting to record this database as db.ns');
+  });
+
+  it("another instance does not show this one's result", async () => {
+    let done: (r: TurnOnResponse) => void = () => undefined;
+    const t = await open([absent()], new Promise((r) => (done = r)));
+    await press(t);
+    await t.show('db2');
+    await settle();
+    expect(t.button('Turning on')).toBeUndefined();
+    await act(async () => done(started));
+    await settle();
+    expect(t.el.textContent).not.toContain('starting to record');
+    expect(t.button('Turn on DBTrail')?.disabled).toBe(false);
+  });
+
+  it.each<[string, () => Response]>([
+    ['the request fails', () => { throw new TypeError('Failed to fetch'); }],
+    ['a proxy answers', () => new Response('<html>', { status: 504 })],
+    ['an error with no text of the plugin', () => new Response('{"message":"x"}', { status: 502 })],
+    ['a 200 that does not decode', () => new Response('<html>', { status: 200 })],
+    ['a 200 of something else', () => new Response('null', { status: 200 })],
+    ['a 200 without the result', () => new Response('{}', { status: 200 })],
+  ])('an answer that did not arrive says DBTrail may have done it: %s', async (_, answer) => {
+    const t = await open([absent()], answer);
+    await press(t);
+    expect(t.el.querySelector('.MuiAlert-standardError')?.textContent).toBe(turnOnLostText);
+    expect(turnOnLostText).toContain('may have added');
+    expect(turnOnLostText).toContain('safe');
+  });
+
+  it.each<[string, string, string]>([
+    ['running', 'Info', 'its capture is on'],
+    ['pending', 'Info', 'its capture is on'],
+    ['stalled', 'Warning', 'Stalled: no progress for minutes'],
+    ['lost_position', 'Warning', 'Lost its place in the log'],
+    ['failed', 'Warning', 'Failing, DBTrail retries by itself'],
+    ['', 'Warning', 'Unknown'],
+  ])('already there, %s', async (state, severity, says) => {
+    const t = await open([absent()], { started: false, already_on: true, added: false, server: 'shop', state });
+    await press(t);
+    const alert = [...t.el.querySelectorAll(`.MuiAlert-standard${severity}`)].find((a) => a.textContent?.includes('already has'));
+    expect(alert?.textContent).toContain(says);
+    expect(alert?.textContent?.includes('capture is on')).toBe(severity === 'Info');
+  });
+
+  it('PostgreSQL: the confirmation names the slot another address would share', async () => {
+    const t = await open([absent('postgres')]);
+    await t.click('Turn on DBTrail');
+    expect(t.el.textContent).toContain('already saved in DBTrail under another address, start it there instead: both would use the same slot');
+    console.log(`postgres confirm: ${t.el.textContent}`);
+    expect(turnOnResultText(started)).toContain('checks passed');
   });
 });

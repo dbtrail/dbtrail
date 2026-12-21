@@ -18,6 +18,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -33,7 +34,14 @@ type permissions struct {
 	Permissions [][]string `json:"permissions"`
 }
 
-// allow reports whether the rules let their user do action on the instance.
+// readable reports whether every rule has the four fields. One that does not
+// is of a version this plugin does not know (a deny, for one), so none counts.
+func (p permissions) readable() bool {
+	return !slices.ContainsFunc(p.Permissions, func(r []string) bool { return len(r) != 4 })
+}
+
+// allow reports whether the rules, readable ones, let their user do action on
+// the instance.
 func (p permissions) allow(action string, ref instanceRef) bool {
 	object := ref.k8sCluster + "/" + ref.namespace + "/" + ref.name
 	covers := func(pattern, name string) bool {
@@ -41,7 +49,7 @@ func (p permissions) allow(action string, ref instanceRef) bool {
 		return err == nil && ok
 	}
 	for _, r := range p.Permissions {
-		if len(r) == 4 && covers(r[1], "instances") && covers(r[2], action) && covers(r[3], object) {
+		if covers(r[1], "instances") && covers(r[2], action) && covers(r[3], object) {
 			return true
 		}
 	}
@@ -60,8 +68,8 @@ func (s *server) mayTurnOn(ctx context.Context, token string, ref instanceRef) e
 		return wrapStatus(err, "whether you may turn on DBTrail for this database could not be checked: ", "")
 	}
 	switch {
-	case p.Enabled == nil:
-		log.Printf("everest API, permissions: the answer does not say whether they are enforced")
+	case p.Enabled == nil, !p.readable():
+		log.Printf("everest API, permissions: the answer does not say whether they are enforced, or has a rule without the four fields")
 		return badGateway("whether you may turn on DBTrail for this database could not be checked: the OpenEverest API sent a list of permissions the plugin cannot read")
 	case !*p.Enabled, p.allow("update", ref):
 		return nil

@@ -40,8 +40,9 @@ import (
 var turnOnDeadline = 25 * time.Second
 
 const (
-	// turnOnMaxAnswer bounds an answer of DBTrail's.
-	turnOnMaxAnswer = 1 << 20
+	// turnOnMaxAnswer bounds an answer of DBTrail's. A start names the
+	// tables without a key, so a server with very many makes a large one.
+	turnOnMaxAnswer = 8 << 20
 	// turnOnMaxMessage and turnOnMaxCheck bound, in bytes, an error of
 	// DBTrail's and one text of a check. DBTrail's refusals carry the GRANT
 	// to run, so they are longer than consoleMessage's.
@@ -409,8 +410,8 @@ func (c *registrationClient) tokenRefused() error {
 		shellWord(ns), shellWord(rel))
 }
 
-// errMaybeDone marks a call whose answer did not arrive: DBTrail may have
-// done what it was asked.
+// errMaybeDone marks a call whose answer did not arrive, or does not say how
+// it ended: DBTrail may have done what it was asked.
 var errMaybeDone = errors.New("no answer")
 
 // post sends body to path and decodes an answer of status want into out.
@@ -436,7 +437,7 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 			return fmt.Errorf("%w: %w", errMaybeDone, &statusError{status: http.StatusGatewayTimeout,
 				message: fmt.Sprintf("DBTrail did not answer within the %s the plugin gives one click", turnOnDeadline)})
 		}
-		return fmt.Errorf("%w: %w", errMaybeDone, badGateway("the connection to DBTrail's web interface at %s failed before it answered", c.base))
+		return fmt.Errorf("%w: %w", errMaybeDone, badGateway("the connection to DBTrail's web interface at %s failed before its answer arrived", c.base))
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -448,7 +449,7 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 		if errors.As(err, &op) && op.Op == "dial" && ctx.Err() == nil {
 			// It never connected, so nothing was sent.
 			log.Printf("dbtrail %s: %v", what, err)
-			return badGateway("DBTrail's web interface does not answer at %s", c.base)
+			return badGateway("DBTrail's web interface does not answer at %s, so nothing was sent", c.base)
 		}
 		return noAnswer(err)
 	}
@@ -458,10 +459,10 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 		return noAnswer(err)
 	}
 	switch {
-	case resp.StatusCode == want:
-		if len(data) > turnOnMaxAnswer || json.Unmarshal(data, out) != nil {
-			log.Printf("dbtrail %s: the answer (%d bytes) does not decode", what, len(data))
-			return c.notAPI(what)
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		if resp.StatusCode != want || len(data) > turnOnMaxAnswer || json.Unmarshal(data, out) != nil {
+			log.Printf("dbtrail %s: the answer (HTTP %d, %d bytes) does not decode", what, resp.StatusCode, len(data))
+			return c.unreadable(what)
 		}
 		return nil
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -474,6 +475,11 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 		Error string `json:"error"`
 	}
 	_ = json.Unmarshal(data, &e) // no JSON error: the status says it
+	if resp.StatusCode >= 500 && strings.TrimSpace(e.Error) == "" {
+		// Not DBTrail's refusal: a proxy's, or a DBTrail that broke halfway.
+		log.Printf("dbtrail %s: HTTP %d without DBTrail's error", what, resp.StatusCode)
+		return fmt.Errorf("%w: %w", errMaybeDone, badGateway("DBTrail's web interface at %s answered HTTP %d to %s and did not say why", c.base, resp.StatusCode, what))
+	}
 	// The password goes before the spaces and the end are cut, which could
 	// leave a part of it.
 	msg := cutText(strings.Join(strings.Fields(redactText(e.Error, password)), " "), turnOnMaxMessage)
@@ -490,8 +496,9 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 	return &statusError{status: status, message: text}
 }
 
-func (c *registrationClient) notAPI(what string) error {
-	return badGateway("DBTrail's web interface at %s answered something that is not its API to %s: check that dbtrail.url names DBTrail's web interface", c.base, what)
+// unreadable is an answer that says it went well and cannot be read.
+func (c *registrationClient) unreadable(what string) error {
+	return fmt.Errorf("%w: %w", errMaybeDone, badGateway("DBTrail's web interface at %s answered %s with something the plugin cannot read (check that dbtrail.url names it)", c.base, what))
 }
 
 // add adds a server and returns it as DBTrail saved it.
@@ -501,13 +508,13 @@ func (c *registrationClient) add(ctx context.Context, r registration) (dbtrailSe
 		return out, err
 	}
 	if out.ID == "" {
-		return out, c.notAPI("POST /api/servers")
+		return out, c.unreadable("POST /api/servers")
 	}
 	return out, nil
 }
 
 // failedCheck is one of DBTrail's checks that keeps the capture from
-// starting (DoctorCheck in internal/console/monitor.go).
+// starting, or warns (DoctorCheck in internal/console/monitor.go).
 type failedCheck struct {
 	Name        string `json:"name"`
 	Detail      string `json:"detail,omitempty"`
@@ -522,7 +529,8 @@ type startAnswer struct {
 	Doctor  struct {
 		Checks []struct {
 			failedCheck
-			Status string `json:"status"`
+			Status   string `json:"status"`
+			Optional bool   `json:"optional"`
 		} `json:"checks"`
 		FixBlock string   `json:"fix_block"`
 		FixNotes []string `json:"fix_notes"`
@@ -541,7 +549,7 @@ func (c *registrationClient) start(ctx context.Context, id, password string) (st
 		return out, err
 	}
 	if out.Started == nil {
-		return out, c.notAPI("POST " + path)
+		return out, c.unreadable("POST " + path)
 	}
 	return out, nil
 }
@@ -562,6 +570,9 @@ type turnOnResponse struct {
 	Checks   []failedCheck `json:"checks,omitempty"`
 	FixBlock string        `json:"fix_block,omitempty"`
 	FixNotes []string      `json:"fix_notes,omitempty"`
+	// Warnings are what the checks warned about, started or not: a table
+	// without a primary key, for one. The optional ones are left out.
+	Warnings []failedCheck `json:"warnings,omitempty"`
 }
 
 // POST /api/turn-on?k8sCluster=&namespace=&instance=
@@ -592,8 +603,8 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	log.Printf("%s: server %q, added %t, started %t, already on %t, failed checks %d",
-		where, resp.Server, resp.Added, resp.Started, resp.AlreadyOn, len(resp.Checks))
+	log.Printf("%s: server %q, added %t, started %t, already on %t, failed checks %d, warnings %d",
+		where, resp.Server, resp.Added, resp.Started, resp.AlreadyOn, len(resp.Checks), len(resp.Warnings))
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -677,7 +688,11 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 			}
 			saved = again
 		case errors.Is(err, errMaybeDone):
-			return none, wrapStatus(err, "", ". The database may have been added to DBTrail. "+turnOnAgain)
+			after := ". The database may have been added to DBTrail. " + turnOnAgain
+			if isStatus(err, http.StatusGatewayTimeout) {
+				after += " If it takes this long every time, add it with dbtrail server add in the DBTrail pod."
+			}
+			return none, wrapStatus(err, "", after)
 		default:
 			return none, err
 		}
@@ -705,20 +720,28 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 	}
 	ans, err := s.registration.start(ctx, saved.ID, conn.Password)
 	if errors.Is(err, errMaybeDone) {
-		return none, wrapStatus(err, had+". ", ", so its recording may or may not have started. "+turnOnAgain)
+		after := ", so its recording may or may not have started. " + turnOnAgain
+		if isStatus(err, http.StatusGatewayTimeout) {
+			after += " If it takes this long every time, run dbtrail server start " + saved.Name + " in the DBTrail pod."
+		}
+		return none, wrapStatus(err, had+". ", after)
 	}
 	if err != nil {
 		return none, wrapStatus(err, had+", but it is not being recorded. ", ". Pressing Turn on DBTrail again tries again")
 	}
 	resp.Started, resp.State = *ans.Started, ans.Monitor.State
-	if resp.Started {
-		return resp, nil
-	}
 	clean := func(v string) string { return cutText(redactText(v, conn.Password), turnOnMaxCheck) }
 	for _, c := range ans.Doctor.Checks {
-		if c.Status == "fail" {
-			resp.Checks = append(resp.Checks, failedCheck{Name: clean(c.Name), Detail: clean(c.Detail), Remediation: clean(c.Remediation)})
+		check := failedCheck{Name: clean(c.Name), Detail: clean(c.Detail), Remediation: clean(c.Remediation)}
+		switch {
+		case c.Status == "fail":
+			resp.Checks = append(resp.Checks, check)
+		case c.Status == "warn" && !c.Optional:
+			resp.Warnings = append(resp.Warnings, check)
 		}
+	}
+	if resp.Started {
+		return resp, nil
 	}
 	if len(resp.Checks) == 0 {
 		return fail(http.StatusBadGateway, "%s, but it is not being recorded: DBTrail did not start it and did not say why. DBTrail's log may", had)

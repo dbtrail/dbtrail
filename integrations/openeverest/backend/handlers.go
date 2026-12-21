@@ -208,7 +208,7 @@ const statusDeadline = 20 * time.Second
 
 // errPluginTimeout is the plugin running out of the time it gives one answer,
 // as opposed to a slow database, Everest API or DBTrail.
-var errPluginTimeout = fmt.Errorf("the plugin ran out of the %s it gives one answer", statusDeadline)
+var errPluginTimeout = errors.New("the plugin ran out of the time it gives one answer")
 
 // GET /api/status?k8sCluster=&namespace=&instance=
 //

@@ -535,13 +535,29 @@ export interface TurnOnResponse {
   checks?: FailedCheck[];
   fix_block?: string;
   fix_notes?: string[];
+  // What DBTrail's checks warned about, started or not.
+  warnings?: FailedCheck[];
 }
+
+// turnOnLostText is a click whose answer is not the plugin's: DBTrail may
+// have done it all.
+export const turnOnLostText =
+  'The answer to the click did not arrive. DBTrail may have added this database and started recording it: ' +
+  'the state above says whether it did. It is safe to press Turn on DBTrail again.';
 
 export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<TurnOnResponse> => {
   const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
-  const response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
-  if (!response.ok) throw await failure(response);
-  return response.json();
+  let ok: boolean;
+  let body: Partial<TurnOnResponse & { error: unknown }> | null;
+  try {
+    const response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
+    ok = response.ok;
+    body = await response.json();
+  } catch {
+    throw new Error(turnOnLostText);
+  }
+  if (ok && typeof body?.started === 'boolean') return body as TurnOnResponse;
+  throw new Error(!ok && typeof body?.error === 'string' && body.error ? body.error : turnOnLostText);
 };
 
 // turnOnOffer is what the DBTrail card shows about the button: 'add' for a
@@ -598,24 +614,36 @@ export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'
   ];
   if (status.family === 'postgres') {
     lines.push(
-      `DBTrail creates the replication slot ${t?.slot} on the database. The publication ${t?.publication} must already exist: DBTrail does not create it.`
+      `DBTrail creates the replication slot ${t?.slot} on the database. The publication ${t?.publication} must already exist: DBTrail does not create it. ` +
+        'If this database is already saved in DBTrail under another address, start it there instead: both would use the same slot.'
     );
   }
   lines.push('It then checks the database and records its changes from that moment on.');
   return lines;
 };
 
+// turnOnIsOn: an already_on capture that records, or is about to.
+export const turnOnIsOn = (r: TurnOnResponse): boolean => r.state === 'running' || r.state === 'pending';
+
 // turnOnResultText says how a click ended, for the three ways it can.
 export const turnOnResultText = (r: TurnOnResponse): string => {
   if (r.started) {
     return (
-      `DBTrail's checks passed and it is starting to record this database as ${r.server}; the state above says how that goes. ` +
+      (r.warnings?.length
+        ? `DBTrail is starting to record this database as ${r.server}, and its checks gave the warnings below: ` +
+          'a table they name may be left out of the history. '
+        : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
+      'The state above says how that goes. ' +
       'The copy that reports read needs a first full read, which this does not take: ' +
       `run dbtrail snapshot run ${r.server} in the DBTrail pod.`
     );
   }
   if (r.already_on) {
-    return `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`;
+    // The plugin answers already_on to a failed capture only when DBTrail
+    // retries it by itself.
+    return turnOnIsOn(r)
+      ? `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`
+      : `DBTrail already has this database as ${r.server}, and nothing was changed. Its capture: ${stateWords(r.state ?? '', true).text}.`;
   }
   return (
     (r.added ? `The database was added to DBTrail as ${r.server}, but it is not being recorded: ` : `DBTrail has this database as ${r.server}, and it is not being recorded: `) +

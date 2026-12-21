@@ -232,6 +232,8 @@ then:
    one fails, the tab shows it with its fix, and on PostgreSQL the block of
    commands DBTrail writes for it. The database is then in DBTrail and is not
    being recorded: fix it and press again.
+   When the checks pass with warnings (a table without a primary key, for one),
+   the capture starts and the tab lists them.
 
 Pressing twice does not add the database twice. A server DBTrail already has
 for it, stopped or given up on, is started with the settings saved in it.
@@ -292,6 +294,9 @@ helm upgrade plugin-dbtrail chart/plugin-dbtrail -n everest-system --reuse-value
   --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 ```
 
+The Secret and its key must exist before the upgrade: without them Kubernetes
+does not start the plugin's new pod (`CreateContainerConfigError`), and the tab
+goes on in the pod from before the upgrade only until that one is replaced.
 If the first command prints nothing, DBTrail's Secret has no such key. A token
 that is empty, has a space inside, or equals the monitoring or the history
 token is not used: the tab says why, and everything else keeps working.

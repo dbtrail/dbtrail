@@ -694,13 +694,13 @@ func TestTurnOnTimeouts(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.createDelay = 600 * time.Millisecond
 	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
-	if code != 504 || !strings.Contains(body, "may have been added") || !strings.Contains(body, "safe") {
+	if code != 504 || !strings.Contains(body, "may have been added") || !strings.Contains(body, "safe") || !strings.Contains(body, "dbtrail server add") {
 		t.Errorf("add: %d %s", code, body)
 	}
 	h, c = turnOnHarness(t, "percona-xtradb-cluster")
 	c.startDelay = 600 * time.Millisecond
 	code, _, body = h.turnOn(t, instanceQuery, "tok", "")
-	if code != 504 || !strings.Contains(body, "was added to DBTrail as db.ns") || !strings.Contains(body, "may or may not have started") {
+	if code != 504 || !strings.Contains(body, "was added to DBTrail as db.ns") || !strings.Contains(body, "may or may not have started") || !strings.Contains(body, "dbtrail server start db.ns") {
 		t.Errorf("start: %d %s", code, body)
 	}
 	t.Logf("tab text: %s", body)
@@ -792,8 +792,6 @@ func TestTurnOnDBTrailErrors(t *testing.T) {
 		{"401", nil, "zzz-wrong", 502, []string{"registration-token", "0.173.0 and earlier", "dbtrail.registrationTokenSecret"}, "zzz-wrong"},
 		{"500 on the start", func(c *registrationCore) { c.startStatus, c.startRaw = 500, `{"error":"doctor: no index"}` }, "", 502, []string{"was added to DBTrail as db.ns", "not being recorded", "doctor: no index", "again"}, ""},
 		{"403 on the start", func(c *registrationCore) { c.startStatus, c.startRaw = 403, `{"error":"only a service name"}` }, "", 502, []string{"was added", "only a service name"}, ""},
-		{"a start answer that is not DBTrail's", func(c *registrationCore) { c.startRaw = `{"ok":true}` }, "", 502, []string{"not its API"}, ""},
-		{"a start answer that is not JSON", func(c *registrationCore) { c.startRaw = `<html>` }, "", 502, []string{"not its API"}, ""},
 		{"not started and no failed check", func(c *registrationCore) {
 			c.startRaw = `{"doctor":{"checks":[]},"started":false,"monitor":{"state":"stopped"}}`
 		}, "", 502, []string{"did not say why"}, ""},
@@ -963,5 +961,184 @@ func TestStatusPortRefused(t *testing.T) {
 func TestTurnOnDeadlineFits(t *testing.T) {
 	if turnOnDeadline >= writeTimeout || shutdownGrace <= turnOnDeadline || shutdownGrace >= 30*time.Second {
 		t.Errorf("deadline %s, write timeout %s, shutdown grace %s", turnOnDeadline, writeTimeout, shutdownGrace)
+	}
+}
+
+// brokenAnswers are answers of DBTrail's, or of something in front of it,
+// that do not say whether it did what it was asked. ok is the status of its
+// own good answer.
+func brokenAnswers(ok int) map[string]func(w http.ResponseWriter) {
+	raw := func(status int, body string) func(w http.ResponseWriter) {
+		return func(w http.ResponseWriter) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	return map[string]func(w http.ResponseWriter){
+		"not JSON":             raw(ok, "<html>"),
+		"empty":                raw(ok, ""),
+		"null":                 raw(ok, "null"),
+		"without what matters": raw(ok, `{"ok":true}`),
+		"too large":            raw(ok, `{"id":"srv1","started":true,"x":"`+strings.Repeat("a", turnOnMaxAnswer)+`"}`),
+		"another 2xx":          raw(http.StatusAccepted, `{"id":"srv1","started":true}`),
+		"502 of a proxy":       raw(http.StatusBadGateway, "<html>bad gateway</html>"),
+		"500, no error field":  raw(http.StatusInternalServerError, `{"message":"x"}`),
+		"503, an empty error":  raw(http.StatusServiceUnavailable, `{"error":" "}`),
+		"cut in the middle": func(w http.ResponseWriter) {
+			w.Header().Set("Content-Length", "400")
+			w.WriteHeader(ok)
+			_, _ = w.Write([]byte(`{"id":"srv1",`))
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		},
+	}
+}
+
+// intercept answers one of DBTrail's routes with f, after DBTrail did it.
+func intercept(t *testing.T, h *harness, c *registrationCore, suffix string, f func(w http.ResponseWriter)) {
+	t.Helper()
+	core := c.handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, suffix) {
+			core.ServeHTTP(httptest.NewRecorder(), r)
+			f(w)
+			return
+		}
+		core.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	h.srv.dbtrail.base, h.srv.registration.base = ts.URL, ts.URL
+}
+
+// DBTrail did it and its answer cannot be read: the tab must not say it was
+// not done, and pressing again finds what was done.
+func TestTurnOnUnreadableAnswer(t *testing.T) {
+	for name, f := range brokenAnswers(http.StatusCreated) {
+		h, c := turnOnHarness(t, "percona-xtradb-cluster")
+		intercept(t, h, c, "/api/servers", f)
+		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		if code != http.StatusBadGateway || !strings.Contains(body, "may have been added to DBTrail") || !strings.Contains(body, "safe to press") {
+			t.Errorf("add, %s: %d %s", name, code, body)
+		}
+		t.Logf("add, %s: %s", name, body)
+		if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.Started || resp.Added {
+			t.Errorf("add, %s, pressed again: %d %s", name, code, body)
+		}
+		if servers, creates, _ := c.counts(); servers != 1 || creates != 1 {
+			t.Errorf("add, %s: %d servers, %d creates", name, servers, creates)
+		}
+	}
+	for name, f := range brokenAnswers(http.StatusOK) {
+		h, c := turnOnHarness(t, "percona-xtradb-cluster")
+		intercept(t, h, c, "/monitor/start", f)
+		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		if code != http.StatusBadGateway || !strings.Contains(body, "was added to DBTrail as db.ns") || !strings.Contains(body, "may or may not have started") || strings.Contains(body, "not being recorded") {
+			t.Errorf("start, %s: %d %s", name, code, body)
+		}
+		t.Logf("start, %s: %s", name, body)
+		if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.AlreadyOn {
+			t.Errorf("start, %s, pressed again: %d %s", name, code, body)
+		}
+	}
+}
+
+// A start answer over 1 MiB (a server with very many tables) is read.
+func TestTurnOnLargeAnswer(t *testing.T) {
+	h, c := turnOnHarness(t, "percona-xtradb-cluster")
+	c.startRaw = `{"doctor":{"checks":[{"name":"n","status":"warn","detail":"` + strings.Repeat("shop.t, ", 400_000) + `"}]},"started":true,"monitor":{"state":"pending"}}`
+	code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+	if code != 200 || !resp.Started || len(resp.Warnings) != 1 || len(body) > 3*turnOnMaxCheck {
+		t.Errorf("%d, %d bytes: %.300s", code, len(body), body)
+	}
+}
+
+// Nothing went out: the message does not say the database may be there.
+func TestTurnOnNeverConnected(t *testing.T) {
+	h, _ := turnOnHarness(t, "percona-xtradb-cluster")
+	ts := httptest.NewServer(http.NotFoundHandler())
+	h.srv.registration.base = ts.URL
+	ts.Close()
+	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	if code != http.StatusBadGateway || !strings.Contains(body, "nothing was sent") || strings.Contains(body, "may have been added") {
+		t.Errorf("%d %s", code, body)
+	}
+	t.Log(body)
+}
+
+// The warnings of DBTrail's checks reach the tab with a capture that starts
+// and with one that does not; the optional ones do not.
+func TestTurnOnWarnings(t *testing.T) {
+	const checks = `{"name":"Source MySQL connection","status":"pass","detail":"ok"},` +
+		`{"name":"Primary keys","status":"warn","detail":"shop.log has none, using secret-pw","remediation":"ALTER TABLE shop.log secret-pw"},` +
+		`{"name":"Statement text","status":"warn","optional":true,"detail":"off"},{"name":"Skipped","status":"skip"}`
+	for _, tc := range []struct{ name, raw string }{
+		{"started", `{"doctor":{"checks":[` + checks + `]},"started":true,"monitor":{"state":"pending"}}`},
+		{"not started", `{"doctor":{"checks":[` + checks + `,{"name":"Grants","status":"fail"}]},"started":false,"monitor":{"state":"stopped"}}`},
+	} {
+		h, c := turnOnHarness(t, "percona-xtradb-cluster")
+		c.startRaw = tc.raw
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		want := []failedCheck{{Name: "Primary keys", Detail: "shop.log has none, using [password]", Remediation: "ALTER TABLE shop.log [password]"}}
+		if code != 200 || !slices.Equal(resp.Warnings, want) || resp.Started != (tc.name == "started") || len(resp.Checks) != map[bool]int{true: 0, false: 1}[resp.Started] {
+			t.Errorf("%s: %d %s", tc.name, code, body)
+		}
+	}
+	h, _ := turnOnHarness(t, "percona-xtradb-cluster")
+	if _, resp, body := h.turnOn(t, instanceQuery, "tok", ""); !resp.Started || resp.Warnings != nil || strings.Contains(body, "warnings") {
+		t.Errorf("no warnings: %s", body)
+	}
+}
+
+// The password goes before anything is cut or its spaces are collapsed, so
+// no part of it is left, wherever it falls.
+func TestTurnOnRedactsBeforeCutting(t *testing.T) {
+	const password = "Zq7Kv  w9Xt2Lm"
+	leak := func(what, body string) {
+		t.Helper()
+		// JSON may write the message with escapes: the prefix has none.
+		if strings.Contains(body, password[:3]) {
+			t.Errorf("%s: a part of the password in %.200s ... %s", what, body, body[max(0, len(body)-200):])
+		}
+	}
+	for off := 1; off < len(password); off++ {
+		h, c := turnOnHarness(t, "percona-xtradb-cluster")
+		h.ev.conn["password"] = password
+		c.createStatus, c.createError = 400, strings.Repeat("a", turnOnMaxMessage-off)+password+strings.Repeat("b", 100)
+		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		if code != 400 || !strings.Contains(body, "aaa") {
+			t.Fatalf("%d %s", code, body)
+		}
+		leak(fmt.Sprintf("add error, %d bytes before the cut", off), body)
+
+		text, _ := json.Marshal(strings.Repeat("a", turnOnMaxCheck-off) + password + strings.Repeat("b", 100))
+		check := fmt.Sprintf(`"name":%[1]s,"detail":%[1]s,"remediation":%[1]s`, text)
+		h, c = turnOnHarness(t, "percona-xtradb-cluster")
+		h.ev.conn["password"] = password
+		c.startRaw = `{"doctor":{"checks":[{"status":"fail",` + check + `},{"status":"warn",` + check + `}],"fix_notes":[` + string(text) + `]},"started":false,"monitor":{"state":"stopped"}}`
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		if code != 200 || len(resp.Checks) != 1 || len(resp.Warnings) != 1 || len(resp.FixNotes) != 1 {
+			t.Fatalf("%d %.300s", code, body)
+		}
+		leak(fmt.Sprintf("check, %d bytes before the cut", off), body)
+	}
+}
+
+// One click per instance: a click on another one goes on.
+func TestTurnOnsAreByInstance(t *testing.T) {
+	h, _ := turnOnHarness(t, "percona-xtradb-cluster")
+	ref := instanceRef{k8sCluster: "main", namespace: "ns", name: "db"}
+	for _, other := range []instanceRef{{"main", "ns", "db2"}, {"main", "ns2", "db"}, {"east", "ns", "db"}} {
+		if !h.srv.turnOns.begin(other) {
+			t.Fatalf("%v was held", other)
+		}
+	}
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.Started {
+		t.Errorf("held by another instance: %d %s", code, body)
+	}
+	if !h.srv.turnOns.begin(ref) || h.srv.turnOns.begin(ref) {
+		t.Error("the instance's own turn")
+	}
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != http.StatusConflict || !strings.Contains(body, "already being turned on") {
+		t.Errorf("held by itself: %d %s", code, body)
 	}
 }

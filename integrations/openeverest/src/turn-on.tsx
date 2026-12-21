@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import type { UseMutationResult } from '@tanstack/react-query';
 import { Alert, Box, Button, Stack, Typography } from '@mui/material';
 import {
-  InstanceRef,
+  FailedCheck,
   StatusResponse,
-  turnOn,
   turnOnConfirmText,
+  turnOnIsOn,
   turnOnOffer,
   turnOnNotAllowedText,
   turnOnOffText,
@@ -17,33 +17,47 @@ import { CopyBox } from './history-view';
 
 const pre = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } as const;
 
-// TurnOnResult is how the last click ended. The failed checks are DBTrail's
-// own words; nothing they suggest was run.
+const CheckList = ({ checks }: { checks: FailedCheck[] }) => (
+  <>
+    {checks.map((c, i) => (
+      <Box key={`${i} ${c.name}`} sx={{ pl: 2 }}>
+        <Typography variant="body2">
+          <b>{c.name}</b>
+        </Typography>
+        {c.detail ? (
+          <Typography variant="body2" sx={pre}>
+            {c.detail}
+          </Typography>
+        ) : null}
+        {c.remediation ? (
+          <Typography variant="body2" color="text.secondary" sx={pre}>
+            {c.remediation}
+          </Typography>
+        ) : null}
+      </Box>
+    ))}
+  </>
+);
+
+// TurnOnResult is how the last click ended. The checks are DBTrail's own
+// words; nothing they suggest was run.
 export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
-  const checks = result.checks ?? [];
-  if (result.started || result.already_on) {
-    return <Alert severity={result.started ? 'success' : 'info'}>{turnOnResultText(result)}</Alert>;
+  const warnings = result.warnings ?? [];
+  if (result.already_on) {
+    return <Alert severity={turnOnIsOn(result) ? 'info' : 'warning'}>{turnOnResultText(result)}</Alert>;
+  }
+  if (result.started) {
+    return (
+      <Stack spacing={1}>
+        <Alert severity={warnings.length ? 'warning' : 'success'}>{turnOnResultText(result)}</Alert>
+        <CheckList checks={warnings} />
+      </Stack>
+    );
   }
   return (
     <Stack spacing={1}>
       <Alert severity="error">{turnOnResultText(result)}</Alert>
-      {checks.map((c, i) => (
-        <Box key={`${i} ${c.name}`} sx={{ pl: 2 }}>
-          <Typography variant="body2">
-            <b>{c.name}</b>
-          </Typography>
-          {c.detail ? (
-            <Typography variant="body2" sx={pre}>
-              {c.detail}
-            </Typography>
-          ) : null}
-          {c.remediation ? (
-            <Typography variant="body2" color="text.secondary" sx={pre}>
-              {c.remediation}
-            </Typography>
-          ) : null}
-        </Box>
-      ))}
+      <CheckList checks={result.checks ?? []} />
       {result.fix_block ? (
         <>
           <Typography variant="body2">
@@ -57,33 +71,31 @@ export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
           {n}
         </Typography>
       ))}
+      {warnings.length ? (
+        <>
+          <Alert severity="warning">DBTrail's checks also gave these warnings, which do not stop it from recording:</Alert>
+          <CheckList checks={warnings} />
+        </>
+      ) : null}
     </Stack>
   );
 };
 
 interface Props {
-  pluginFetch: (path: string, init?: RequestInit) => Promise<Response>;
-  instance: InstanceRef;
   status: StatusResponse;
-  // Reads the status again after a click, however it ended.
-  refresh: () => Promise<unknown>;
+  // The click, held by the tab: its result outlives this card.
+  click: UseMutationResult<TurnOnResponse, Error, void>;
+  // The status is being read again: after a click, the one shown is from
+  // before it.
+  reading: boolean;
 }
 
-export const TurnOn = ({ pluginFetch, instance, status, refresh }: Props) => {
+export const TurnOn = ({ status, click, reading }: Props) => {
   const [confirming, setConfirming] = useState(false);
-  const click = useMutation({
-    mutationFn: () => turnOn(pluginFetch, instance),
-    // The button stays off until the status is read again, so it is not
-    // offered on what was true before the click.
-    onSettled: async () => {
-      setConfirming(false);
-      await refresh();
-    },
-  });
   const offer = turnOnOffer(status);
   const running = click.isPending;
   const button = (label: string, onClick: () => void) => (
-    <Button variant="contained" size="small" disabled={running} onClick={onClick}>
+    <Button variant="contained" size="small" disabled={running || (reading && !click.isIdle)} onClick={onClick}>
       {running ? 'Turning on' : label}
     </Button>
   );
@@ -122,7 +134,10 @@ export const TurnOn = ({ pluginFetch, instance, status, refresh }: Props) => {
           </Typography>
         ))}
         <Stack direction="row" spacing={1}>
-          {button('Confirm and turn on', () => click.mutate())}
+          {button('Confirm and turn on', () => {
+            setConfirming(false);
+            click.mutate();
+          })}
           <Button size="small" onClick={() => setConfirming(false)}>
             Cancel
           </Button>
