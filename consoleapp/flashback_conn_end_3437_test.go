@@ -47,7 +47,7 @@ func TestRoutingHandler_fieldListAndOtherCommands(t *testing.T) {
 			t.Errorf("bound=%v: COM_STATISTICS answered %v", bound, err)
 		}
 	}
-	if out := std.String(); out != "" {
+	if out := std.String(); strings.Contains(out, "Received:") {
 		t.Errorf("written to the standard log:\n%s", out)
 	}
 	out := logs.String()

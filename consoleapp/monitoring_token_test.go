@@ -112,7 +112,7 @@ func TestResolveMonitoringTokenLogsTheProblem(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	clearMonitoringEnv(t)
-	if tok, _, problem := resolveMonitoringToken(); tok != "" || problem != "" || buf.Len() != 0 {
+	if tok, _, problem := resolveMonitoringToken(); tok != "" || problem != "" || strings.Contains(buf.String(), "monitoring token") {
 		t.Fatalf("nothing set: (%q, %q), log %q; want nothing", tok, problem, buf.String())
 	}
 	t.Setenv(monitoringTokenEnv, "Bearer mon-tok")

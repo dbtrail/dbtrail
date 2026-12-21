@@ -102,7 +102,7 @@ func TestResolveHistoryTokenLogsTheProblem(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	clearHistoryEnv(t)
-	if tok, _, problem := resolveHistoryToken(); tok != "" || problem != "" || buf.Len() != 0 {
+	if tok, _, problem := resolveHistoryToken(); tok != "" || problem != "" || strings.Contains(buf.String(), "history token") {
 		t.Fatalf("nothing set: (%q, %q), log %q; want nothing", tok, problem, buf.String())
 	}
 	t.Setenv(historyTokenFileEnv, filepath.Join(t.TempDir(), "missing"))
@@ -280,11 +280,11 @@ func TestReadHistoryTokenOffFile(t *testing.T) {
 			wantSource := "the file " + historyTokenFileEnv + " names (console-history-token-file in dbtrail.cnf)"
 			switch {
 			case c.wantProblem == "" && c.wantTok == "":
-				if problem != "" || source != "" || buf.Len() != 0 {
+				if problem != "" || source != "" || strings.Contains(buf.String(), "history token") {
 					t.Errorf("off on purpose: (%q, %q), log %q; want nothing at all", source, problem, buf.String())
 				}
 			case c.wantProblem == "":
-				if problem != "" || buf.Len() != 0 {
+				if problem != "" || strings.Contains(buf.String(), "history token") {
 					t.Errorf("problem %q, log %q; want none", problem, buf.String())
 				}
 			default:

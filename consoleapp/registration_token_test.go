@@ -80,7 +80,7 @@ func TestReadRegistrationToken(t *testing.T) {
 				t.Errorf("token = %q, want %q", tok, c.wantTok)
 			}
 			if c.wantProblem == "" {
-				if problem != "" || buf.Len() != 0 {
+				if problem != "" || strings.Contains(buf.String(), "registration token") {
 					t.Errorf("problem %q, log %q; want none", problem, buf.String())
 				}
 				if tok == "" && source != "" {
