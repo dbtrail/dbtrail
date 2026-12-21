@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -72,7 +71,7 @@ func TestReadRegistrationToken(t *testing.T) {
 				}
 				t.Setenv(registrationTokenFileEnv, p)
 			}
-			var buf bytes.Buffer
+			var buf lockedBuffer
 			prev := slog.Default()
 			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 			t.Cleanup(func() { slog.SetDefault(prev) })
@@ -138,7 +137,7 @@ func TestWatchHandsTheRegistrationTokenToTheConsole(t *testing.T) {
 
 	// Equal to the monitoring token: the web interface starts, the token off.
 	clearRegistrationEnv(t)
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })

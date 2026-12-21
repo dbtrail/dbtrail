@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"os"
@@ -107,7 +106,7 @@ func TestReadMonitoringToken(t *testing.T) {
 // TestResolveMonitoringTokenLogsTheProblem: a value that cannot be used is a
 // slog warning that names the reason, and nothing is logged when none is set.
 func TestResolveMonitoringTokenLogsTheProblem(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })

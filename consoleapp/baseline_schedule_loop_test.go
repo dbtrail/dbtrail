@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"github.com/dbtrail/dbtrail/internal/config"
@@ -758,7 +757,7 @@ func TestStartBackupScheduleLoop_namesReuse(t *testing.T) {
 		b, _, _ := newScheduleFixture(t, true)
 		b.carryDefault = want
 		b.sup.tableDeltas = !want // the other half, and never the same value
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		prev := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1099,7 +1098,7 @@ func TestBackupScheduler_tickSurvivesAPanic(t *testing.T) {
 func TestBackupScheduler_unreadableScheduleWarnsOnce(t *testing.T) {
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	b, reg, _ := newScheduleFixture(t, true)

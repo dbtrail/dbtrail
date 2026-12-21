@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -77,7 +76,7 @@ func TestLogFlashbackConnEnd(t *testing.T) {
 		{errors.New("invalid sequence 9 != 0"), "level=WARN msg=\"flashback: the port closed a client connection\" reason=\"invalid sequence 9 != 0\" user=u"},
 	}
 	for _, c := range cases {
-		var b bytes.Buffer
+		var b lockedBuffer
 		logFlashbackConnEnd(slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{Level: slog.LevelDebug})), "flashback connection ended", c.err, "user", "u")
 		out := b.String()
 		if c.want == "" {

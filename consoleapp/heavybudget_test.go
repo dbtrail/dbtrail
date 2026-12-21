@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"log/slog"
@@ -264,7 +263,7 @@ func TestBudgetFor_floorNote_2513(t *testing.T) {
 	if got := b.floorNote(); got != want {
 		t.Errorf("floor note:\n got %q\nwant %q", got, want)
 	}
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	logHeavyBudget(slog.New(slog.NewTextHandler(&buf, nil)), budget, 4, b)
 	line := buf.String()
 	for _, w := range []string{`msg="DuckDB memory and threads per session, from this process's memory budget and cores"`, "budget_mib=3276 cores=4 snapshot_work=512MiB", `floor="` + want + `"`} {

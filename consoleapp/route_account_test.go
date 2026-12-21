@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -135,7 +134,7 @@ func TestBindReadRouterSaysWhichAccountWasRefused(t *testing.T) {
 	}
 	// A DSN that sets its own tls= under a mode that demands TLS is said
 	// when the connection is bound.
-	var logged bytes.Buffer
+	var logged lockedBuffer
 	hh := shim.NewHandler(nil, nil)
 	hh.BindFreeSQL(routeTestFreeSQL{})
 	t.Cleanup(hh.Close)
@@ -233,7 +232,7 @@ func TestKillSourceThreads(t *testing.T) {
 // demands encryption is said once per server, as capture says it for its own
 // connection; never for a mode that demands nothing or a DSN with no tls=.
 func TestWarnDSNOverridesTLS(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
 	count := func() int { return strings.Count(buf.String(), "takes precedence over this server's TLS mode") }
 	// The "already said" memory is the process's: a fresh id per run, so

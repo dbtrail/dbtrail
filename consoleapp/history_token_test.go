@@ -96,7 +96,7 @@ func TestReadHistoryToken(t *testing.T) {
 }
 
 func TestResolveHistoryTokenLogsTheProblem(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
@@ -177,7 +177,7 @@ func TestWatchStartsWithAHistoryTokenEqualToTheMonitoringToken(t *testing.T) {
 		upHistoryToken, upMonitoringToken, upConsoleToken = saved, savedMon, savedTok
 		upHistTokenProblem, upHistTokenSource = savedProblem, savedSource
 	})
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
@@ -269,7 +269,7 @@ func TestReadHistoryTokenOffFile(t *testing.T) {
 				}
 			}
 			t.Setenv(historyTokenFileEnv, p)
-			var buf bytes.Buffer
+			var buf lockedBuffer
 			prev := slog.Default()
 			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 			t.Cleanup(func() { slog.SetDefault(prev) })
@@ -457,7 +457,7 @@ func TestHistoryTokenOffFileNeverShowsItsBytes(t *testing.T) {
 		clearConsoleEnv(t)
 		clearMonitoringEnv(t)
 		clearHistoryEnv(t)
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		prev := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 		p := filepath.Join(t.TempDir(), "history-token")

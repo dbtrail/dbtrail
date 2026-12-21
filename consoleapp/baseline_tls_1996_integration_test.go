@@ -3,7 +3,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -78,7 +77,7 @@ func TestFullReadPreChecks_UseTheSourceTLS(t *testing.T) {
 		}
 	})
 	t.Run("no-lock table count", func(t *testing.T) {
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		prev := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 		t.Cleanup(func() { slog.SetDefault(prev) })

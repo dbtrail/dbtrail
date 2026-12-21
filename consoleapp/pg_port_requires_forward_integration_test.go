@@ -3,7 +3,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -50,7 +49,7 @@ func TestIntegrationPGPortServesOnlyAServerThatForwards(t *testing.T) {
 	}
 
 	// The daemon's boot: one warning for the server, and nothing stops.
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	if n := warnPGPortNotServedAtBoot(f.owner, slog.New(slog.NewTextHandler(&logs, nil))); n != 1 {
 		t.Fatalf("named %d servers at boot, want 1:\n%s", n, logs.String())
 	}

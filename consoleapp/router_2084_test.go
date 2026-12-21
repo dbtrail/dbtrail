@@ -375,7 +375,8 @@ func startRouterSaying(t *testing.T, srv *console.Server, addr string) (bound fu
 	return rt.listening, stop, out.String
 }
 
-// lockedBuffer is a buffer the router writes to from its goroutine while
+// lockedBuffer is a buffer a goroutine writes to (the router, or slog, whose
+// default logger goroutines left by an earlier test still use) while
 // the test reads it.
 type lockedBuffer struct {
 	mu sync.Mutex
@@ -392,6 +393,18 @@ func (l *lockedBuffer) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
+}
+
+func (l *lockedBuffer) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Len()
+}
+
+func (l *lockedBuffer) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b.Reset()
 }
 
 func waitUntil(t *testing.T, what string, cond func() bool) {
@@ -811,7 +824,7 @@ func TestPortsNeverForwardWithTheCaptureAccount_2317(t *testing.T) {
 			if strings.Contains(tgt.ForwardDSN, "repl") || strings.Contains(tgt.ForwardDSN, "capturepw") {
 				t.Errorf("%s, %s: the port is handed the capture account: %q", port, name, tgt.ForwardDSN)
 			}
-			var logged bytes.Buffer
+			var logged lockedBuffer
 			h := shim.NewHandler(nil, nil)
 			h.BindFreeSQL(routeTestFreeSQL{})
 			t.Cleanup(h.Close)

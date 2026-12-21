@@ -638,7 +638,7 @@ func TestVerifyChildSessions(t *testing.T) {
 // the notice writes and the one the relay looks for are spelled in two
 // packages; this is where they must agree.
 func TestNoticeOnceCarriesTheOnceMarker(t *testing.T) {
-	var buf strings.Builder
+	var buf lockedBuffer
 	var n reconstruct.NoticeOnce
 	n.To(slog.New(slog.NewTextHandler(&buf, nil)))(slog.LevelWarn, "index also written", "mark", 7)
 	if !strings.Contains(buf.String(), " "+sqlsandbox.OnceMarker) {
