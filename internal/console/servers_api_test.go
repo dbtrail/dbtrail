@@ -544,6 +544,11 @@ type stubMonitorCtrl struct {
 	stopped   []string
 	startErr  error
 	unsaved   []ServerEntry // entries DoctorUnsaved was asked about
+	checked   []ServerEntry // entries Doctor was asked about
+	entries   []ServerEntry // entries Start was given
+	restart   func(id string) error // RestartCapture; nil starts it
+	restarted []string
+	onDoctor  func(ctx context.Context) // runs inside Doctor
 }
 
 func (c *stubMonitorCtrl) DeriveIndexDSN(entryID string) (string, error) {
@@ -555,7 +560,11 @@ func (c *stubMonitorCtrl) DeriveIndexDSN(entryID string) (string, error) {
 	}
 	return "mon:pw@tcp(idx:3306)/bintrail_idx_" + entryID, nil
 }
-func (c *stubMonitorCtrl) Doctor(_ context.Context, _ ServerEntry) (*DoctorReport, error) {
+func (c *stubMonitorCtrl) Doctor(ctx context.Context, e ServerEntry) (*DoctorReport, error) {
+	c.checked = append(c.checked, e)
+	if c.onDoctor != nil {
+		c.onDoctor(ctx)
+	}
 	if c.report != nil {
 		return c.report, nil
 	}
@@ -573,12 +582,21 @@ func (c *stubMonitorCtrl) Start(_ context.Context, e ServerEntry) error {
 		return c.startErr
 	}
 	c.started = append(c.started, e.ID)
+	c.entries = append(c.entries, e)
 	c.status = MonitorStatus{State: "running"}
 	return nil
 }
 func (c *stubMonitorCtrl) Stop(_ context.Context, id string) error {
 	c.stopped = append(c.stopped, id)
 	c.status = MonitorStatus{State: "stopped"}
+	return nil
+}
+func (c *stubMonitorCtrl) RestartCapture(_ context.Context, id string) error {
+	c.restarted = append(c.restarted, id)
+	if c.restart != nil {
+		return c.restart(id)
+	}
+	c.status = MonitorStatus{State: "pending", SourceConnected: true}
 	return nil
 }
 func (c *stubMonitorCtrl) Status(string) MonitorStatus {
@@ -642,6 +660,7 @@ func TestMonitorVerbsRefuseOnStandaloneConsole(t *testing.T) {
 		{"POST", "/api/servers/abc/monitor/start"},
 		{"POST", "/api/servers/abc/monitor/stop"},
 		{"GET", "/api/servers/abc/monitor"},
+		{"POST", "/api/servers/abc/source-login"},
 	} {
 		rec, body := doServersReq(t, srv, m.method, m.path, "{}")
 		if rec.Code != 403 {

@@ -136,6 +136,8 @@ var apiRoutePerms = []routePerm{
 	{"GET", "/api/servers/{}/first-run", ext.PermServersRead},
 	{"POST", "/api/servers/{}/monitor/start", ext.PermServersWrite},
 	{"POST", "/api/servers/{}/monitor/stop", ext.PermServersWrite},
+	// Changes the login a server is captured with and restarts its capture.
+	{"POST", "/api/servers/{}/source-login", ext.PermServersWrite},
 	// See the note above the maintenance block: this one restarts capture.
 	{"POST", "/api/servers/{}/schema-snapshot", ext.PermServersWrite},
 	{"GET", "/api/servers/{}/baseline", ext.PermServersRead},

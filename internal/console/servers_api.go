@@ -1343,14 +1343,8 @@ func (s *Server) handleMonitorStart(w http.ResponseWriter, r *http.Request) {
 			"this server has no source configured; set the source connection first")
 		return
 	}
-	// The registration token starts only a source it could have added: one
-	// inside the cluster (registration_token.go).
-	if authKindFrom(r.Context()) == authKindRegistration {
-		if err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN); err != nil {
-			recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceRefused})
-			registrationRefused(w, http.StatusForbidden, err.Error(), reasonRegistrationSourceRefused, e.Name, e.ID)
-			return
-		}
+	if authKindFrom(r.Context()) == authKindRegistration && !registrationMayUseSource(w, r, e) {
+		return
 	}
 
 	// A monitor start is an operator action whose outcome must be visible from

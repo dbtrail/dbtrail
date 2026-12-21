@@ -95,12 +95,12 @@ type startOutcome struct {
 // supervisor reconciles desired state at boot, so a crash on the next line
 // still resumes.
 func (s *Server) startEntry(ctx context.Context, e ServerEntry) error {
-	e.MonitorDesired = true
 	// Only the intent, on the entry as it is now (#2658): the checks before
 	// this can take a while, and a whole-entry write would undo a save made
 	// meanwhile.
 	if err := s.cm.reg.UpdateWith(e.ID, func(cur ServerEntry) (ServerEntry, bool) {
 		cur.MonitorDesired = true
+		e = cur // started as saved: its login may have changed since e was read
 		return cur, true
 	}); err != nil {
 		return err

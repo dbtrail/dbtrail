@@ -625,6 +625,7 @@ func (m *stubMonitor) Stop(_ context.Context, id string) error {
 	m.states[id] = console.MonitorStatus{State: "stopped"}
 	return m.stopErr
 }
+func (m *stubMonitor) RestartCapture(context.Context, string) error { return errors.New("stub") }
 func (m *stubMonitor) DiscardNew(context.Context, console.ServerEntry) error {
 	return errors.New("stub")
 }

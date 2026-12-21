@@ -1,6 +1,9 @@
 package console
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // This file defines the seam between the console (which renders and gates the
 // monitoring surface) and the control-plane supervisor (which actually runs
@@ -128,6 +131,10 @@ const MonitorErrSameReplicationID = "same_replication_id"
 // state stays running: Start does nothing for it, and Stop is what ends it.
 const MonitorErrSourceLost = "source_lost"
 
+// ErrCaptureStillStopping is RestartCapture's answer when the stream did not end
+// in time: capture starts again by itself, with what is saved, once it has.
+var ErrCaptureStillStopping = errors.New("the capture is still stopping; it starts again by itself, with the login saved now, once it has")
+
 // MonitorController is the control-plane supervisor as the console sees it.
 // All methods must be safe for concurrent use. Errors returned to handlers
 // are written into HTTP responses — implementations must pre-scrub DSN
@@ -156,6 +163,11 @@ type MonitorController interface {
 	// Stop cancels the entry's stream and releases its advisory lock.
 	// Idempotent for an already stopped entry.
 	Stop(ctx context.Context, entryID string) error
+	// RestartCapture ends entry id's stream and starts it again with what the
+	// registry holds, from its saved position. Unlike Stop it acknowledges no
+	// recorded capture loss. It does nothing for an entry whose capture is not
+	// wanted. After an error it keeps trying to start in the background.
+	RestartCapture(ctx context.Context, id string) error
 	// Status reports the entry's current monitor state.
 	Status(entryID string) MonitorStatus
 }

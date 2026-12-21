@@ -218,6 +218,12 @@ func TestRegistrationRouteAllowed(t *testing.T) {
 		{"GET", "/api/servers/", true}, // the same route to both readings
 		{"POST", "/api/servers/abc/monitor/start/", true},
 		{"POST", "/api/servers/abc/monitor/start?x=1", true},
+		{"POST", "/api/servers/abc/source-login", true},
+		{"GET", "/api/servers/abc/source-login", false},
+		{"PUT", "/api/servers/abc/source-login", false},
+		{"POST", "/api/servers//source-login", false},
+		{"POST", "/api/servers/a%2Fb/source-login", false},
+		{"POST", "/api/servers/../source-login", false},
 		// Method mismatches.
 		{"DELETE", "/api/servers/abc", false},
 		{"PUT", "/api/servers/abc", false},

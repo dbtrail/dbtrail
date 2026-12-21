@@ -73,6 +73,7 @@ var registeredAPIPatterns = []struct{ method, pattern string }{
 	{"DELETE", "/api/servers/{}/port-login"},
 	{"POST", "/api/servers/{}/monitor/start"},
 	{"POST", "/api/servers/{}/monitor/stop"},
+	{"POST", "/api/servers/{}/source-login"},
 	{"GET", "/api/servers/{}/monitor"},
 	{"GET", "/api/servers/{}/first-run"},
 	{"POST", "/api/servers/{}/baseline"},

@@ -38,6 +38,17 @@ func (c *cutRig) moved(field, cluster string) {
 }
 
 func TestIntegrationTail_clusterNodeChange_3586(t *testing.T) {
+	t.Run("a new user for the same server is no change of server", func(t *testing.T) {
+		for _, byID := range []bool{true, false} {
+			c := newCutRig(t, "binlog.000005", byID)
+			c.moved("username", "-")
+			c.set("1", "a", "binlog.000005", 300, c.at(1))
+			if got := c.settled(); got != "1=a" {
+				t.Fatalf("by id %v: the port reads %s, want 1=a", byID, got)
+			}
+		}
+	})
+
 	t.Run("a tail by id goes on across a restart that lands on another node of the cluster", func(t *testing.T) {
 		c := newCutRig(t, "binlog.000005", true)
 		c.set("1", "node1", "binlog.000005", 300, c.at(1))

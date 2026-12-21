@@ -1,0 +1,280 @@
+//go:build integration
+
+package consoleapp
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/testutil"
+)
+
+func setSource(t *testing.T, reg *console.Registry, id, dsn string) {
+	t.Helper()
+	if err := reg.UpdateWith(id, func(e console.ServerEntry) (console.ServerEntry, bool) { e.SourceDSN = dsn; return e, true }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// Against a real MySQL: capture goes on as the new user from where it was,
+// with every change once and the same identity; a recorded loss nobody
+// acknowledged stays so; a login that is refused shows as a failed capture,
+// and the previous one brings it back.
+func TestIntegrationRestartCaptureMySQL(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, bootName := testutil.CreateTestDB(t)
+	src, err := sql.Open("mysql", testutil.BaseDSN()+"/?parseTime=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	n := time.Now().UnixNano() % 1e9
+	schema, user := fmt.Sprintf("relogin_%d", n), fmt.Sprintf("relogin%d", n)
+	t.Cleanup(func() {
+		_, _ = src.Exec("DROP DATABASE IF EXISTS " + schema)
+		_, _ = src.Exec("DROP USER IF EXISTS '" + user + "'@'%'")
+	})
+	for _, q := range []string{
+		"CREATE DATABASE " + schema,
+		"CREATE TABLE " + schema + ".items (id INT PRIMARY KEY, qty INT)",
+		"CREATE USER '" + user + "'@'%' IDENTIFIED BY 'Min1-pass'",
+		"GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '" + user + "'@'%'",
+		"GRANT SELECT ON " + schema + ".* TO '" + user + "'@'%'",
+	} {
+		testutil.MustExec(t, src, q)
+	}
+	rootDSN := testutil.BaseDSN() + "/"
+	minDSN := user + ":Min1-pass" + rootDSN[strings.LastIndex(rootDSN, "@"):]
+
+	reg := testRegistryWithEntries(t, console.ServerEntry{Name: "relogin", DSN: "u:p@tcp(127.0.0.1:1)/x", SourceDSN: rootDSN, Schemas: schema, MonitorDesired: true})
+	id := reg.List()[0].ID
+	sup := newMonitorSupervisor(ctx, testutil.IntegrationDSN(bootName), reg, nil)
+	derived, err := sup.DeriveIndexDSN(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpdateWith(id, func(e console.ServerEntry) (console.ServerEntry, bool) { e.DSN = derived; return e, true }); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = src.Exec("DROP DATABASE IF EXISTS bintrail_idx_" + id) })
+	entry, _ := reg.Get(id)
+	if err := sup.Start(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sup.Stop(context.Background(), id) })
+	idx, err := sql.Open("mysql", derived)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	waitStreamLive(t, src, idx, schema, "items", "id")
+	str := func(q string, args ...any) string {
+		t.Helper()
+		var s sql.NullString
+		if err := idx.QueryRow(q, args...).Scan(&s); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return s.String
+	}
+	identity := str("SELECT GROUP_CONCAT(DISTINCT bintrail_id) FROM bintrail_servers")
+	testutil.MustExec(t, idx, "UPDATE stream_state SET gap_lost_at = UTC_TIMESTAMP(), gap_lost_detail = 'lost for the test', gap_acked_at = NULL WHERE id = 1")
+
+	testutil.MustExec(t, src, "INSERT INTO "+schema+".items VALUES (1, 1)")
+	setSource(t, reg, id, minDSN)
+	if err := sup.RestartCapture(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustExec(t, src, "INSERT INTO "+schema+".items VALUES (2, 1)")
+	once := func(pk string) bool {
+		return str("SELECT COUNT(*) FROM binlog_events WHERE schema_name = ? AND pk_values = ?", schema, pk) == "1"
+	}
+	waitFor(t, "the changes around the restart", func() bool { return once("1") && once("2") })
+	var dumps int
+	if err := src.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = ? AND COMMAND LIKE 'Binlog Dump%'", user).Scan(&dumps); err != nil || dumps != 1 {
+		t.Errorf("binary log readers of the new user = %d, %v; want 1", dumps, err)
+	}
+	if st := sup.Status(id); st.State != "lost_position" || st.LastError != "lost for the test" || !st.SourceConnected {
+		t.Errorf("status = %+v, want the recorded loss still raised", st)
+	}
+	if got := str("SELECT gap_acked_at FROM stream_state WHERE id = 1"); got != "" {
+		t.Errorf("the restart acknowledged the loss at %s", got)
+	}
+	if got := str("SELECT GROUP_CONCAT(DISTINCT bintrail_id) FROM bintrail_servers"); got != identity {
+		t.Errorf("identity %s became %s", identity, got)
+	}
+	if got := str("SELECT GROUP_CONCAT(field_changed) FROM bintrail_server_changes"); got != "username" {
+		t.Errorf("recorded changes of server = %q, want username alone (internal/console serverChangesSince leaves that one out)", got)
+	}
+
+	// A login the server refuses, then the one before.
+	setSource(t, reg, id, strings.Replace(minDSN, "Min1-pass", "wr0ng", 1))
+	if err := sup.RestartCapture(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the refused login to show", func() bool { return sup.Status(id).State == "failed" })
+	if st := sup.Status(id); !strings.Contains(st.LastError, "Access denied") || strings.Contains(st.LastError, "wr0ng") || st.SourceConnected {
+		t.Errorf("status = %+v", st)
+	}
+	setSource(t, reg, id, minDSN)
+	if err := sup.RestartCapture(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustExec(t, src, "INSERT INTO "+schema+".items VALUES (3, 1)")
+	waitFor(t, "a change after going back", func() bool { return once("3") })
+	for _, pk := range []string{"1", "2", "3"} {
+		if !once(pk) {
+			t.Errorf("change %s is not in the index exactly once", pk)
+		}
+	}
+}
+
+// Against a real PostgreSQL: the same slot is read as the new role, several
+// times in a row, with every change once; a role that may not replicate shows
+// as a failed capture.
+func TestIntegrationRestartCapturePostgres(t *testing.T) {
+	adminDSN := testutil.SkipIfNoPostgres(t)
+	testutil.SkipIfNoMySQL(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, bootName := testutil.CreateTestDB(t)
+	pg, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close(context.Background())
+	const slot, pub, tbl = "relogin_3465", "relogin_3465_pub", "relogin_3465_t"
+	exec := func(q string) {
+		t.Helper()
+		if _, err := pg.Exec(context.Background(), q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	dropAll := func() {
+		waitFor(t, "the slot to be free", func() bool {
+			_, err := pg.Exec(context.Background(), "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '"+slot+"'")
+			return err == nil
+		})
+		exec("DROP PUBLICATION IF EXISTS " + pub)
+		exec("DROP TABLE IF EXISTS " + tbl)
+		exec("DROP ROLE IF EXISTS relogin_min")
+		exec("DROP ROLE IF EXISTS relogin_norepl")
+	}
+	dropAll()
+	t.Cleanup(dropAll)
+	for _, q := range []string{
+		"CREATE TABLE " + tbl + " (id int PRIMARY KEY, v text)",
+		"ALTER TABLE " + tbl + " REPLICA IDENTITY FULL",
+		"CREATE PUBLICATION " + pub + " FOR TABLE " + tbl,
+		"CREATE ROLE relogin_min LOGIN REPLICATION PASSWORD 'p@ss:/?#% ñ'",
+		"CREATE ROLE relogin_norepl LOGIN PASSWORD 'x'",
+		"GRANT SELECT ON " + tbl + " TO relogin_min, relogin_norepl",
+	} {
+		exec(q)
+	}
+	as := func(user, pw string) string {
+		u, err := url.Parse(adminDSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.User = url.UserPassword(user, pw)
+		return u.String()
+	}
+	minDSN := as("relogin_min", "p@ss:/?#% ñ")
+
+	reg := testRegistryWithEntries(t, console.ServerEntry{Name: "relogin-pg", DSN: "u:p@tcp(127.0.0.1:1)/x", SourceDSN: adminDSN,
+		Flavor: console.FlavorPostgres, SourceSlot: slot, SourcePublication: pub, Schemas: "public", MonitorDesired: true})
+	id := reg.List()[0].ID
+	sup := newMonitorSupervisor(ctx, testutil.IntegrationDSN(bootName), reg, nil)
+	derived, err := sup.DeriveIndexDSN(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpdateWith(id, func(e console.ServerEntry) (console.ServerEntry, bool) { e.DSN = derived; return e, true }); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := reg.Get(id)
+	if err := sup.Start(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sup.Stop(context.Background(), id) })
+	idx, err := sql.Open("mysql", derived)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	t.Cleanup(func() { testutil.MustExec(t, idx, "DROP DATABASE bintrail_idx_"+id) })
+	connected := func() bool { return sup.Status(id).SourceConnected }
+	waitFor(t, "the first start", connected)
+	var before time.Time
+	restart := pg.QueryRow(ctx, "SELECT now()").Scan(&before)
+	if restart != nil {
+		t.Fatal(restart)
+	}
+	next := 0
+	insert := func() {
+		next++
+		exec(fmt.Sprintf("INSERT INTO %s VALUES (%d, 'x')", tbl, next))
+	}
+	count := func(id int) (n int) {
+		_ = idx.QueryRow("SELECT COUNT(*) FROM binlog_events WHERE table_name = ? AND pk_values = ?", tbl, fmt.Sprint(id)).Scan(&n)
+		return n
+	}
+	insert()
+	for i, dsn := range []string{minDSN, adminDSN, minDSN, minDSN} {
+		setSource(t, reg, id, dsn)
+		if err := sup.RestartCapture(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		insert()
+		waitFor(t, "the restarted capture", func() bool {
+			st := sup.Status(id)
+			if st.State == "failed" {
+				t.Fatalf("restart %d: %+v", i, st)
+			}
+			return st.SourceConnected
+		})
+		insert()
+	}
+	var user string
+	if err := pg.QueryRow(ctx, "SELECT a.usename FROM pg_replication_slots s JOIN pg_stat_activity a ON a.pid = s.active_pid WHERE s.slot_name = $1", slot).Scan(&user); err != nil || user != "relogin_min" {
+		t.Errorf("the slot is read as %q, %v; want relogin_min", user, err)
+	}
+
+	setSource(t, reg, id, as("relogin_norepl", "x"))
+	if err := sup.RestartCapture(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	insert()
+	waitFor(t, "the role that may not replicate to show", func() bool { return sup.Status(id).State == "failed" })
+	t.Logf("without REPLICATION: %s", sup.Status(id).LastError)
+	setSource(t, reg, id, minDSN)
+	if err := sup.RestartCapture(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the last change", func() bool { return count(next) > 0 })
+	for i := 1; i <= next; i++ {
+		if n := count(i); n != 1 {
+			t.Errorf("change %d is in the index %d times, want once", i, n)
+		}
+	}
+}

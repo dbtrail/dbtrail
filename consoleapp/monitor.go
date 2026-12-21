@@ -1437,10 +1437,70 @@ func (m *monitorSupervisor) ReloadSchema(ctx context.Context, e console.ServerEn
 		restore()
 		return false, fmt.Errorf("capture for this server was stopped and could not be restarted: %w", ctx.Err())
 	}
+	// As it is saved now: a login changed since the caller read e (RestartCapture)
+	// must not come back with this start.
+	if m.registry != nil {
+		if cur, ok := m.registry.Get(e.ID); ok {
+			e = cur
+		}
+	}
 	if err := m.Start(ctx, e); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// RestartCapture implements console.MonitorController: it ends entry id's
+// stream and starts it again with what the registry holds now, for a change
+// of the login the source is read with. Like ReloadSchema it does not go
+// through Stop, so a recorded capture loss, one recorded on the way
+// included, stays unacknowledged and Start raises it again.
+//
+// Unlike ReloadSchema the job stays in m.jobs until the new one replaces it,
+// under the lock (start's expect), so an operator's Stop or Start on the way
+// is seen; the entry is read after the old stream ended, so a server stopped,
+// edited or removed meanwhile is not started as it was.
+//
+// A start that fails is tried again in the background, as after a lost lock:
+// the capture ran before this call, and an index that does not answer for a
+// moment must not leave it stopped for good.
+func (m *monitorSupervisor) RestartCapture(ctx context.Context, id string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		job := m.jobs[id]
+		m.mu.Unlock()
+		if job != nil {
+			job.cancel()
+			t := time.NewTimer(monitorReloadDrainTimeout)
+			select {
+			case <-job.done:
+				t.Stop()
+			case <-t.C:
+				// It holds the capture lock until it ends. The wait goes on in
+				// the background, and the start with it.
+				m.restartAfterLoss(job, console.ServerEntry{ID: id}, console.ErrCaptureStillStopping.Error()+" (retrying)", 0)
+				return console.ErrCaptureStillStopping
+			}
+		}
+		e, ok := m.registry.Get(id)
+		if !ok || !e.MonitorDesired {
+			return nil // removed or stopped meanwhile
+		}
+		var reserved *monitorJob
+		err := m.start(ctx, e, job, &reserved)
+		switch {
+		case errors.Is(err, errNotCurrent), err == nil && reserved == nil:
+			// Somebody else started or stopped it since: its stream may run
+			// with the settings from before.
+			continue
+		case err != nil && reserved != nil:
+			m.restartAfterLoss(reserved, e, err.Error()+" (retrying)", lockLostBackoffBase)
+		}
+		return err
+	}
 }
 
 // Stop implements console.MonitorController. Idempotent; waits briefly for

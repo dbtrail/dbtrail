@@ -118,8 +118,9 @@ type Config struct {
 	// RegistrationToken is an OPT-IN credential for a program that adds a
 	// database inside the same Kubernetes cluster and starts its capture
 	// (registration_token.go): accepted as a Bearer on GET and POST
-	// /api/servers and POST /api/servers/{id}/monitor/start only. Empty turns
-	// it off. New refuses a value equal to Token, the managed MCP token, the
+	// /api/servers, POST /api/servers/{id}/monitor/start and
+	// POST /api/servers/{id}/source-login only. Empty turns it off. New refuses
+	// a value equal to Token, the managed MCP token, the
 	// local token or HistoryToken; one equal to MonitoringToken or with spaces
 	// in it is turned off instead. It is not a credential for the bind policy.
 	RegistrationToken string
@@ -579,6 +580,9 @@ type BaselineRefreshDefaults struct {
 // gates) lives in a connManager bundle resolved per request from the
 // X-Bintrail-Server header.
 type Server struct {
+	// sourceLogins holds the ids of the servers whose source login is being
+	// changed right now (source_login.go): one change per server at a time.
+	sourceLogins sync.Map
 	// pgStamps is each server's last stamp of its copy for the PostgreSQL
 	// port, by registry id (*pgStampMemo, PGCopyStamp).
 	pgStamps sync.Map
@@ -1449,6 +1453,7 @@ func (s *Server) buildHandler() http.Handler {
 	// (`bintrail-console watch`). The standalone console stays read-only.
 	api.HandleFunc("POST /api/servers/{id}/monitor/start", s.handleMonitorStart)
 	api.HandleFunc("POST /api/servers/{id}/monitor/stop", s.handleMonitorStop)
+	api.HandleFunc("POST /api/servers/{id}/source-login", s.handleSourceLogin)
 	api.HandleFunc("GET /api/servers/{id}/monitor", s.handleMonitorStatus)
 	api.HandleFunc("GET /api/servers/{id}/first-run", s.handleFirstRun)
 	// Baseline trigger: enqueue an in-process baseline (dump→convert→upload) for
