@@ -3261,6 +3261,12 @@ Refusals that change nothing:
   a forwarding user, and with another capture user it would start to: remove or
   change it first.
 
+Refusals a program has to tell apart carry a `code` beside the `error` text:
+`source_login_busy` (try again), `source_login_edited` (read the server again),
+`source_login_forwarding_user` (a person has to change the forwarding user),
+and with the registration token `registration_source_refused`,
+`registration_source_tls` and `registration_fields`.
+
 **What the checks do not ask.** For MySQL and MariaDB they pass when the user
 sees a table in any of the databases recorded, not in each one. They do not
 ask for `SHOW VIEW` or `BACKUP_ADMIN`, and a missing `RELOAD` or `PROCESS` is

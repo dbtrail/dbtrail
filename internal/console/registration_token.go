@@ -167,7 +167,7 @@ const (
 func registrationRefused(w http.ResponseWriter, status int, msg, reason, name, id string) {
 	slog.Warn("console: registration token refused", "actor", registrationTokenActor,
 		"reason", reason, "server", name, "id", id, "status", status)
-	writeJSONError(w, status, msg)
+	writeJSONErrorCode(w, status, msg, reason)
 }
 
 // registrationCreateRefusal checks the keys of a create body sent with the

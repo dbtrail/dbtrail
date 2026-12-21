@@ -60,6 +60,11 @@ func newLoginServer(t *testing.T, ctrl *stubMonitorCtrl, captured bool) (*Server
 	return srv, id
 }
 
+// hasCode reports whether a refusal carries the word a program decides by.
+func hasCode(rec *httptest.ResponseRecorder, code string) bool {
+	return strings.Contains(rec.Body.String(), `"code":"`+code+`"`)
+}
+
 // requireTLS makes the server one the registration token may change the login
 // of (sourceRequiresTLS).
 func requireTLS(t *testing.T, srv *Server, id string) {
@@ -420,7 +425,7 @@ func TestSourceLoginSomethingChangesMeanwhile(t *testing.T) {
 			edit(srv, id, func(e *ServerEntry) { e.SourceDSN = "other:pw@tcp(db2.shop.svc:3306)/" })
 		}
 		rec, _ := postLogin(t, srv, id, regTestToken, loginTestBody)
-		if rec.Code != http.StatusConflict || sourceOf(t, srv, id).SourceDSN != "other:pw@tcp(db2.shop.svc:3306)/" || len(ctrl.restarted) != 0 {
+		if rec.Code != http.StatusConflict || !hasCode(rec, "source_login_edited") || sourceOf(t, srv, id).SourceDSN != "other:pw@tcp(db2.shop.svc:3306)/" || len(ctrl.restarted) != 0 {
 			t.Errorf("= %d %s, saved %q", rec.Code, rec.Body, sourceOf(t, srv, id).SourceDSN)
 		}
 	})
@@ -518,7 +523,7 @@ func TestSourceLoginTwoAtOnce(t *testing.T) {
 		t.Fatalf("the first = %d, before its checks", code)
 	}
 	rec, _ := postLogin(t, srv, id, regTestToken, loginTestBody)
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "another change") {
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "another change") || !hasCode(rec, "source_login_busy") {
 		t.Errorf("the second = %d %s, want 409", rec.Code, rec.Body)
 	}
 	close(release)
@@ -809,7 +814,7 @@ func TestSourceLoginDoesNotMakeTheOldLoginTheForwardingOne(t *testing.T) {
 				}
 				for _, tok := range []string{regTestToken, monTestAccess} {
 					rec, _ := postLogin(t, srv, e.ID, tok, loginTestBody)
-					if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Remove or change the forwarding user first") {
+					if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Remove or change the forwarding user first") || !hasCode(rec, "source_login_forwarding_user") {
 						t.Errorf("= %d %s, want 409 naming the forwarding user", rec.Code, rec.Body)
 					}
 				}
@@ -866,7 +871,7 @@ func TestSourceLoginRegistrationTokenNeedsTLS(t *testing.T) {
 				if rec.Code != http.StatusOK {
 					t.Errorf("= %d %s, want 200", rec.Code, rec.Body)
 				}
-			} else if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "requires TLS") || !strings.Contains(log, "reason="+reasonRegistrationSourceTLS) ||
+			} else if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "requires TLS") || !hasCode(rec, "registration_source_tls") || !strings.Contains(log, "reason="+reasonRegistrationSourceTLS) ||
 				len(ctrl.checked) != 0 || sourceOf(t, srv, e.ID).SourceDSN != c.source {
 				t.Errorf("= %d %s, checks %d, want 403 before the checks; log %s", rec.Code, rec.Body, len(ctrl.checked), log)
 			}

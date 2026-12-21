@@ -60,6 +60,14 @@ const (
 	sourceLoginOther = "other"
 )
 
+// The "code" of the refusals a program treats each in its own way: try again,
+// read the server again, or ask a person.
+const (
+	sourceLoginBusy           = "source_login_busy"
+	sourceLoginEdited         = "source_login_edited"
+	sourceLoginForwardingUser = "source_login_forwarding_user"
+)
+
 // sourceLoginApplyTimeout bounds the change once the checks passed. It has a
 // context of its own: a closed browser must not leave the capture stopped.
 const sourceLoginApplyTimeout = 60 * time.Second
@@ -95,7 +103,7 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, busy := s.sourceLogins.LoadOrStore(e.ID, struct{}{}); busy {
-		writeJSONError(w, http.StatusConflict, "another change of this server's login is running; try again when it ends")
+		writeJSONErrorCode(w, http.StatusConflict, "another change of this server's login is running; try again when it ends", sourceLoginBusy)
 		return
 	}
 	defer s.sourceLogins.Delete(e.ID)
@@ -106,11 +114,11 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 		err = loginRouteRefusal(e, next.SourceDSN)
 	}
 	if err != nil {
-		status := http.StatusBadRequest
 		if errors.Is(err, errRouteWasCapture) {
-			status = http.StatusConflict
+			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginForwardingUser)
+			return
 		}
-		writeJSONError(w, status, err.Error())
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	hide := hideLogins(e, next)
@@ -151,11 +159,14 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if err != nil {
-		status := registryErrStatus(err)
-		if changed || errors.Is(err, errSourceEdited) {
-			status = http.StatusConflict
+		switch {
+		case errors.Is(err, errRouteWasCapture):
+			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginForwardingUser)
+		case changed || errors.Is(err, errSourceEdited):
+			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginEdited)
+		default:
+			writeJSONError(w, registryErrStatus(err), err.Error())
 		}
-		writeJSONError(w, status, err.Error())
 		return
 	}
 	out := sourceLoginResponse{Doctor: report}
