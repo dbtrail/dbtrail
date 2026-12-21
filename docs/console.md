@@ -2790,7 +2790,8 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
 ```
 
 - It reaches these routes and no others: `GET /api/servers`,
-  `GET /api/events`, `GET /api/events/head`, `GET /api/schema-changes`,
+  `POST /api/servers`, `POST /api/servers/{id}/monitor/start` and
+  `POST /api/servers/{id}/source-login`. Every other
   `GET /api/schemas`, `GET /api/coverage` and `POST /api/recover`, which
   returns SQL and never runs it. Every other request gets `403`, including
   `POST /api/recover-cascade`, `/api/sql`, any other method on these paths,
@@ -2852,7 +2853,8 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
 ```
 
 - It reaches these routes and no others: `GET /api/servers`,
-  `POST /api/servers` and `POST /api/servers/{id}/monitor/start`. Every other
+  `POST /api/servers`, `POST /api/servers/{id}/monitor/start` and
+  `POST /api/servers/{id}/source-login`. Every other
   request gets `403`, including any other method on these paths (`PUT`,
   `PATCH` and `DELETE /api/servers/{id}`), `/api/events`, and a path spelled
   with an encoded slash, a doubled slash or a `.` or `..` segment.
@@ -2885,6 +2887,15 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `POST /api/servers/{id}/monitor/start` with this token answers `403` for a
   server whose host is not such a name, so a server added by hand with
   another address is started only by a person.
+- `POST /api/servers/{id}/source-login` changes the user and password a
+  database is captured with ([below](#change-the-user-a-server-is-captured-with)).
+  This token gets `403` for a server whose host is not such a service name,
+  and for one whose saved source does not require TLS, before DBTrail
+  connects: the new password would otherwise go out in plain text. For
+  MySQL and MariaDB that is `ssl_mode` set to `required`, `verify-ca` or
+  `verify-identity`, so send it when the database is added; for PostgreSQL,
+  `sslmode=require`, `verify-ca` or `verify-full`, which a database added
+  with this token has already.
 - `GET /api/servers` lists, to this token and to the history token, only
   each server's `id`, `name`, `flavor`, `has_source`, `source_host`,
   `source_port`, `source_database` and `monitor_state`, plus `default_id`:
@@ -2911,14 +2922,16 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   count as a credential for a non-loopback bind and does not close first-run
   setup.
 - Its refusals are audit records (`authz.denied`) by `registration-token`:
-  a route outside its list, and a start refused because the source address
-  breaks its rules. Each refusal by its own rules (a field outside the list,
-  no source, no capture under `serve`, a source address refused) of
-  `POST /api/servers` or of a start is also a
+  a route outside its list, and a start or a change of login refused because
+  the source address breaks its rules or the source does not require TLS.
+  Each refusal by its own rules (a field outside the list, no source, no
+  capture under `serve`, a source address or its TLS refused) of
+  `POST /api/servers`, of a start or of a change of login is also a
   warning in the log with a fixed reason (`registration_fields`,
   `registration_no_source`, `registration_needs_watch`,
-  `registration_source_refused`) and the server's name or id, never the host
-  or a password. A server added or a capture started with it is a line in
+  `registration_source_refused`, `registration_source_tls`) and the server's
+  name or id, never the host
+  or a password. A server added, a capture started or a login changed with it is a line in
   the log naming `registration-token` and the server; it is not an audit
   record.
 
@@ -3199,6 +3212,61 @@ per server as `source` in [`/api/capabilities`](#api), derived from
   **probe failing** with the reason rather than disappearing. For an on-demand,
   always-live check, use `bintrail-pg doctor`.
 
+## Change the user a server is captured with
+
+`POST /api/servers/{id}/source-login` replaces the user and password of a
+saved server's source and restarts its capture with them. The address,
+database, TLS, slot, publication and list of databases stay as saved. It needs
+`bintrail-console watch`, and `servers:write` or the
+[registration token](#registration-token).
+
+```console
+$ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -d '{"user":"dbtrail","password":"..."}' \
+    http://127.0.0.1:8090/api/servers/<id>/source-login
+```
+
+It first runs the checks a start runs, with the new user. When a required one
+fails, nothing changes. Otherwise it saves the new login, ends the stream and
+starts it again from its saved position (for PostgreSQL, on the same slot),
+and waits up to about 8 seconds for it to reach the source. When capture does
+not start with the new login, the previous one is saved back and capture
+starts again with it. A server whose capture is stopped stays stopped, with
+the new login saved. Unlike stopping a server, this does not acknowledge a
+recorded loss of changes.
+
+Any status other than `200` means nothing changed. A `200` says how it ended:
+
+| Field | Meaning |
+|---|---|
+| `doctor` | The checks, as `monitor/start` returns them. `doctor.failed` above 0: refused, nothing changed. |
+| `login` | The login saved now: `new`, `old`, or `other` when somebody edited or removed the server meanwhile. |
+| `capturing` | Capture runs and has reached the source. `false` with `monitor.state` `pending`: it is still starting. |
+| `monitor` | The capture's state, as `GET /api/servers/{id}/monitor` returns it. |
+| `error` | What went wrong after the checks passed. Absent when nothing did. |
+| `forwarding_off` | `true` when the PostgreSQL port stopped sending this server's queries to the source as the capture user (see below). |
+
+The checks and the restart can take longer than a client waits. The change goes
+on when the client leaves after the checks passed; sending the same login again
+is safe, and `monitor_state` in `GET /api/servers` shows the capture.
+
+Refusals that change nothing:
+
+- `400`: any field other than `user` and `password`, one of them empty, a
+  MySQL user with a colon, a server with no source, a source this call cannot
+  edit safely (edit the server instead), or the user the port forwards with.
+- `409`: another change of the same server is running, the source was edited
+  while the checks ran, the server given on the command line, or a saved
+  forwarding user that is the current capture user. The port does not use such
+  a forwarding user, and with another capture user it would start to: remove or
+  change it first.
+
+**Forwarding.** A separate forwarding user is not touched. For PostgreSQL, the
+answer that lets the port forward as the capture user is given about one user,
+so a change to another user takes it back, as editing the source does. It stays
+off when the change fails and the previous login comes back: `forwarding_off`
+is `true` in both cases, and you turn it on again if you still want it.
+
 ## MCP endpoint
 
 The web interface serves the same six read-only MCP tools as
@@ -3390,6 +3458,7 @@ All endpoints return JSON except `GET /api/views.sql`, which serves a SQL file. 
 | `POST /api/servers/{id}/test`, `POST /api/servers/test` | Write-free reachability probe (short timeout): `{ok, server_version, dbname, latency_ms, has_index, schema_current}`. Accepts an unsaved candidate body; with `{id}`, a blank password merges the stored one. |
 | `POST /api/servers/{id}/monitor/start` | Supervisor only (403 on standalone `serve`): doctor preflight → on green, record intent + provision + stream. Returns `{doctor, started, monitor}`. |
 | `POST /api/servers/{id}/monitor/stop` | Supervisor only: clear intent, drain the stream (final checkpoint), release the advisory lock. |
+| `POST /api/servers/{id}/source-login` | Supervisor only (403 on standalone `serve`): change the user and password a saved server is captured with, after the startup checks, and restart its capture ([details](#change-the-user-a-server-is-captured-with)). Returns `{doctor, login, capturing, monitor, error, forwarding_off}`. |
 | `GET /api/servers/{id}/monitor` | Supervisor only: `{monitor: {state, last_error, since, source_connected, retrying, phase}}` — `stopped\|pending\|running\|stalled\|lost_position\|failed`. `phase` names a long startup step a `pending` stream is inside, currently only `resume_cleanup` (the pre-capture delete of changes a replayed window would save twice); absent when none is running. |
 | `GET /api/servers/{id}/first-run` | Supervisor only, servers with a source: `{complete, steps: [{name, state, detail, fix}], check_error}`, the Overview's Getting started list. `state` is `waiting\|running\|done\|failed`. Each capture step is done from evidence: the server's own index database exists, the supervisor reports `source_connected` for the latest run (reset when a run starts), a schema snapshot (MySQL only), a saved stream position, and a change in the index; a later step's evidence marks the earlier ones done, and the first step not done takes the supervisor's state. `complete` is true once a backup exists for the server. A first-backup step follows the capture steps: with its job's state when backups from the web interface are enabled and the server has its own baseline location, and as `waiting` with a `detail` and `fix` when backups are turned off for the daemon or the server has no baseline location of its own (#1677). It is left out only for a PostgreSQL server with no slot or publication (the server form refuses to save one), which cannot capture either. `complete` is the backup step being done (#1801). A backup ends the list whatever the capture steps are still doing, since seeing the first change is not something anyone can make happen; a backup step that FAILED is not a done one, so it keeps the list up. A capture step that failed deliberately does not, so a finished list never comes back days later: a dead stream is reported by the Overview's own "stopped updating" note, and capture failing before any backup exists keeps the list by the same rule. The server's own backup locations are read for a complete snapshot, at most once a minute per server since an S3 location is a listing over the network, so a backup made before a restart or from the command line ends the step, and one that cannot be read is reported on the step (`detail`) instead of counting as "no backup". The job's own state comes first: a backup that failed or is running outranks an older snapshot. `check_error` means the index database could not be read, and nothing is marked done from it. |
 | `GET /api/rotation` | Effective global rotation policy: `{retain, interval, add_future, source, enabled}`; `source` is `"override"` (saved in the web interface) or `"default"` (daemon `--rotate-*`). With table deltas on and a copy updated on a schedule of less than a day it also carries `deltas: {min_retain, recommended_retain, too_short, note}`: the shortest retention a `PUT` accepts, the one from which table deltas work on every update, whether the retention in use is below the shortest, and the sentence the form shows. |

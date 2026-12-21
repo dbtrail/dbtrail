@@ -159,6 +159,7 @@ const (
 	reasonRegistrationNoSource      = "registration_no_source"
 	reasonRegistrationNeedsWatch    = "registration_needs_watch"
 	reasonRegistrationSourceRefused = "registration_source_refused"
+	reasonRegistrationSourceTLS     = "registration_source_tls"
 )
 
 // registrationRefused answers a refusal of the registration token and logs

@@ -52,11 +52,21 @@ func newLoginServer(t *testing.T, ctrl *stubMonitorCtrl, captured bool) (*Server
 	t.Helper()
 	shortSourceLoginWaits(t)
 	srv, id := newRegistrationServer(t, ctrl)
+	requireTLS(t, srv, id)
 	if captured {
 		want(t, srv, id, true)
 		ctrl.status = MonitorStatus{State: "running", SourceConnected: true}
 	}
 	return srv, id
+}
+
+// requireTLS makes the server one the registration token may change the login
+// of (sourceRequiresTLS).
+func requireTLS(t *testing.T, srv *Server, id string) {
+	t.Helper()
+	if err := srv.cm.reg.UpdateWith(id, func(e ServerEntry) (ServerEntry, bool) { e.SSLMode = "required"; return e, true }); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func want(t *testing.T, srv *Server, id string, on bool) {
@@ -582,6 +592,7 @@ func TestSourceLoginChecksThatCannotRun(t *testing.T) {
 	ctrl := &failingDoctor{}
 	shortSourceLoginWaits(t)
 	srv, id := newRegistrationServer(t, ctrl)
+	requireTLS(t, srv, id)
 	want(t, srv, id, true)
 	rec, _ := postLogin(t, srv, id, regTestToken, loginTestBody)
 	if rec.Code != http.StatusInternalServerError || len(ctrl.restarted) != 0 || sourceOf(t, srv, id).SourceDSN != regTestSource {
@@ -629,7 +640,7 @@ func TestSourceLoginIsLogged(t *testing.T) {
 // PostgreSQL: the URL's other parts, the slot and the publication are kept. A
 // yes about forwarding with the capture account goes with the user it was
 // given about, as in PUT /api/servers/{id}; the answer says it. The way back
-// brings it back, and a new password for the same user keeps it.
+// does not give it back, and a new password for the same user keeps it.
 func TestSourceLoginPostgres(t *testing.T) {
 	const src = "postgres://admin:" + monTestSourceSecret + "@pg.shop.svc:5432/My-App?sslmode=require&application_name=a+b"
 	for _, c := range []struct {
@@ -639,7 +650,7 @@ func TestSourceLoginPostgres(t *testing.T) {
 		off, yes   bool
 	}{
 		{"another user", loginTestUser, false, "new", true, false},
-		{"another user, way back", loginTestUser, true, "old", false, true},
+		{"another user, way back", loginTestUser, true, "old", true, false},
 		{"same user, new password", "admin", false, "new", false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -663,7 +674,7 @@ func TestSourceLoginPostgres(t *testing.T) {
 				return nil
 			}
 			rec, out := postLogin(t, srv, e.ID, regTestToken, `{"user":"`+c.user+`","password":"`+loginTestPass+`"}`)
-			if rec.Code != 200 || out.Login != c.login || !out.Capturing || out.ForwardingOff != c.off || (out.Error != "") != c.fail {
+			if rec.Code != 200 || out.Login != c.login || !out.Capturing || out.ForwardingOff != c.off || (out.Error != "") != c.fail || strings.Contains(out.Error, "turn that on again") != c.fail {
 				t.Fatalf("answer = %d %s", rec.Code, rec.Body)
 			}
 			now := sourceOf(t, srv, e.ID)
@@ -692,7 +703,7 @@ func TestMonitorStartUsesTheSavedLogin(t *testing.T) {
 	srv, id := newLoginServer(t, ctrl, false)
 	ctrl.onDoctor = func(context.Context) {
 		ctrl.onDoctor = nil
-		if _, err := srv.swapSourceDSN(id, regTestSource, "min:pw@tcp(db.shop.svc:3306)/"); err != nil {
+		if _, _, err := srv.swapSourceDSN(id, regTestSource, "min:pw@tcp(db.shop.svc:3306)/", nil); err != nil {
 			t.Error(err)
 		}
 	}
@@ -713,5 +724,167 @@ func TestRegistrationRouteMessageNamesEveryRoute(t *testing.T) {
 	}
 	if !slices.Contains(registrationAllowedRoutes, tokenRoute{"POST", "/api/servers/{}/source-login"}) {
 		t.Error("the registration token cannot change a login")
+	}
+}
+
+// A yes about forwarding with the capture account that somebody takes back
+// while the login changes stays taken back when the change fails.
+func TestSourceLoginWayBackDoesNotForwardAgain(t *testing.T) {
+	ctrl := &stubMonitorCtrl{}
+	shortSourceLoginWaits(t)
+	srv := newEmptyRegistrationServer(t, ctrl)
+	e, err := srv.cm.reg.Add(ServerEntry{Name: "pg", DSN: "u:p@tcp(127.0.0.1:9)/i", Flavor: "postgres", MonitorDesired: true,
+		SourceDSN: "postgres://admin:x@pg.shop.svc:5432/app?sslmode=require", SourceSlot: "s", SourcePublication: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(on bool) {
+		if _, err := srv.cm.reg.SetForwardWithCaptureAccount(e.ID, on); err != nil {
+			t.Error(err)
+		}
+	}
+	set(true)
+	ctrl.onDoctor = func(context.Context) { set(false) }
+	ctrl.restart = func(string) error {
+		if len(ctrl.restarted) == 1 {
+			return errors.New("x")
+		}
+		ctrl.status = MonitorStatus{State: "running", SourceConnected: true}
+		return nil
+	}
+	_, out := postLogin(t, srv, e.ID, regTestToken, loginTestBody)
+	// It was off before the login was saved, so this change turned nothing off.
+	if out.Login != "old" || out.ForwardingOff || strings.Contains(out.Error, "turn that on again") {
+		t.Errorf("answer = %+v", out)
+	}
+	if now := sourceOf(t, srv, e.ID); now.ForwardWithCaptureAccount || pgForwardTargetOf(now).DSN != "" {
+		t.Errorf("the port forwards with the capture account again: %+v", now)
+	}
+}
+
+// A saved forwarding account that is the capture account is not used by the
+// port. Another capture login would make it one of its own, and the port would
+// send queries as the login being replaced: refused, before the checks and
+// again on the server as it is when the login is saved.
+func TestSourceLoginDoesNotMakeTheOldLoginTheForwardingOne(t *testing.T) {
+	const mySource, pgSource = "admin:x@tcp(db.shop.svc:3306)/", "postgres://admin:x@pg.shop.svc:5432/app?sslmode=require"
+	for _, c := range []struct{ name, flavor, source, route string }{
+		{"mysql", "", mySource, "admin:x@tcp(DB.shop.svc.:3306)/"},
+		{"postgres", "postgres", pgSource, "postgres://admin:x@pg.shop.svc/app"},
+	} {
+		for _, meanwhile := range []bool{false, true} {
+			t.Run(c.name+",meanwhile="+strconv.FormatBool(meanwhile), func(t *testing.T) {
+				ctrl := &stubMonitorCtrl{}
+				shortSourceLoginWaits(t)
+				srv := newEmptyRegistrationServer(t, ctrl)
+				entry := ServerEntry{Name: "s", DSN: "u:p@tcp(127.0.0.1:9)/i", Flavor: c.flavor, SourceDSN: c.source, SSLMode: "required", RouteDSN: c.route, MonitorDesired: true}
+				if c.flavor == "postgres" {
+					entry.SSLMode, entry.SourceSlot, entry.SourcePublication = "", "s", "p"
+				}
+				if meanwhile {
+					entry.RouteDSN = ""
+				}
+				e, err := srv.cm.reg.Add(entry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				uses := func(e ServerEntry) bool {
+					if e.IsPostgres() {
+						return pgForwardTargetOf(e).DSN != ""
+					}
+					dsn, _ := srv.flashbackForwardDSN(e.ID)
+					return dsn != ""
+				}
+				ctrl.onDoctor = func(context.Context) {
+					if err := srv.cm.reg.UpdateWith(e.ID, func(e ServerEntry) (ServerEntry, bool) { e.RouteDSN = c.route; return e, true }); err != nil {
+						t.Error(err)
+					}
+				}
+				if !meanwhile && uses(sourceOf(t, srv, e.ID)) {
+					t.Fatal("setup: the port already forwards with the capture account")
+				}
+				for _, tok := range []string{regTestToken, monTestAccess} {
+					rec, _ := postLogin(t, srv, e.ID, tok, loginTestBody)
+					if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Remove or change the forwarding user first") {
+						t.Errorf("= %d %s, want 409 naming the forwarding user", rec.Code, rec.Body)
+					}
+				}
+				now := sourceOf(t, srv, e.ID)
+				if now.SourceDSN != c.source || uses(now) || len(ctrl.restarted) != 0 || !meanwhile && len(ctrl.checked) != 0 {
+					t.Errorf("saved %q, forwards %v, checks %d, restarts %v", now.SourceDSN, uses(now), len(ctrl.checked), ctrl.restarted)
+				}
+				// A new password for the same user changes none of that.
+				ctrl.onDoctor = nil
+				if rec, _ := postLoginRaw(t, srv, e.ID, "admin", "y"); rec.Code != http.StatusOK || uses(sourceOf(t, srv, e.ID)) {
+					t.Errorf("same user = %d %s, forwards %v", rec.Code, rec.Body, uses(sourceOf(t, srv, e.ID)))
+				}
+			})
+		}
+	}
+}
+
+// The registration token sends no password to a source that may be read in
+// plain text, not even for the checks. A person's session does.
+func TestSourceLoginRegistrationTokenNeedsTLS(t *testing.T) {
+	const my, pg = "repl:x@tcp(db.shop.svc:3306)/", "postgres://repl:x@pg.shop.svc:5432/app"
+	for _, c := range []struct {
+		flavor, source, mode string
+		ok                   bool
+	}{
+		{"", my, "", false}, {"", my, "disabled", false}, {"", my, "preferred", false},
+		{"", my, "required", true}, {"mariadb", my, "verify-ca", true}, {"", my, "verify-identity", true},
+		{"mariadb", my, "preferred", false}, {"", my + "?tls=true", "", false}, // replication reads ssl_mode alone
+		{"", my + "?tls=false", "required", false}, {"", my + "?tls=preferred", "required", false},
+		{"", my + "?tls=preferred", "verify-identity", false}, {"", my + "?tls=skip-verify&allowFallbackToPlaintext=true", "required", false},
+		{"", my + "?allowFallbackToPlaintext=true", "required", false},
+		{"", my + "?tls=true", "required", true}, {"", my + "?tls=skip-verify", "required", true},
+		{"postgres", pg, "", false}, {"postgres", pg + "?sslmode=disable", "", false}, {"postgres", pg + "?sslmode=allow", "", false},
+		{"postgres", pg + "?sslmode=prefer", "", false}, {"postgres", pg + "?sslmode=", "", false}, {"postgres", pg + "?SSLMODE=require", "", false},
+		{"postgres", pg + "?sslmode=prefer&sslmode=require", "", false},
+		{"postgres", pg + "?sslmode=require", "", true}, {"postgres", pg + "?sslmode=verify-ca", "", true}, {"postgres", pg + "?sslmode=verify-full", "", true},
+	} {
+		t.Run(c.flavor+" "+c.source+" "+c.mode, func(t *testing.T) {
+			buf := captureLog(t)
+			ctrl := &stubMonitorCtrl{}
+			shortSourceLoginWaits(t)
+			srv := newEmptyRegistrationServer(t, ctrl)
+			entry := ServerEntry{Name: "s", DSN: "u:p@tcp(127.0.0.1:9)/i", Flavor: c.flavor, SourceDSN: c.source, SSLMode: c.mode}
+			if c.flavor == "postgres" {
+				entry.SourceSlot, entry.SourcePublication = "s", "p"
+			}
+			e, err := srv.cm.reg.Add(entry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, _ := postLogin(t, srv, e.ID, regTestToken, loginTestBody)
+			log := buf.String()
+			if c.ok {
+				if rec.Code != http.StatusOK {
+					t.Errorf("= %d %s, want 200", rec.Code, rec.Body)
+				}
+			} else if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "requires TLS") || !strings.Contains(log, "reason="+reasonRegistrationSourceTLS) ||
+				len(ctrl.checked) != 0 || sourceOf(t, srv, e.ID).SourceDSN != c.source {
+				t.Errorf("= %d %s, checks %d, want 403 before the checks; log %s", rec.Code, rec.Body, len(ctrl.checked), log)
+			}
+			if c.flavor == "postgres" && strings.Contains(rec.Body.String(), "MySQL") {
+				t.Errorf("the answer names MySQL: %s", rec.Body)
+			}
+			rec, _ = postLogin(t, srv, e.ID, monTestAccess, loginTestBody)
+			now := sourceOf(t, srv, e.ID)
+			if rec.Code != http.StatusOK || now.SSLMode != c.mode || !strings.HasSuffix(now.SourceDSN, c.source[strings.Index(c.source, "@"):]) {
+				t.Errorf("a session = %d %s, saved %q %q; want 200 and the TLS settings as they were", rec.Code, rec.Body, now.SourceDSN, now.SSLMode)
+			}
+		})
+	}
+	// Weakened while the checks ran: the login they passed with is not saved.
+	ctrl := &stubMonitorCtrl{}
+	srv, id := newLoginServer(t, ctrl, true)
+	ctrl.onDoctor = func(context.Context) {
+		if err := srv.cm.reg.UpdateWith(id, func(e ServerEntry) (ServerEntry, bool) { e.SSLMode = "disabled"; return e, true }); err != nil {
+			t.Error(err)
+		}
+	}
+	if rec, _ := postLogin(t, srv, id, regTestToken, loginTestBody); rec.Code != http.StatusConflict || sourceOf(t, srv, id).SourceDSN != regTestSource {
+		t.Errorf("TLS turned off meanwhile = %d %s, want 409", rec.Code, rec.Body)
 	}
 }

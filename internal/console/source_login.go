@@ -87,7 +87,7 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	registration := authKindFrom(r.Context()) == authKindRegistration
-	if registration && !registrationMayUseSource(w, r, e) {
+	if registration && !(registrationMayUseSource(w, r, e) && registrationMaySendLogin(w, r, e)) {
 		return
 	}
 	user, password, ok := readSourceLogin(w, r, e, registration)
@@ -103,12 +103,14 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 	next := e
 	var err error
 	if next.SourceDSN, err = sourceDSNWithLogin(e.SourceDSN, e.SourceFlavor(), user, password); err == nil {
-		// Only for its refusal: the forwarding user cannot become the capture
-		// account. The forwarding account itself is not touched.
-		_, err = buildRouteDSN(serverRequest{}, e.RouteDSN, e.SourceDSN, next.SourceDSN, e.SourceFlavor())
+		err = loginRouteRefusal(e, next.SourceDSN)
 	}
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, errRouteWasCapture) {
+			status = http.StatusConflict
+		}
+		writeJSONError(w, status, err.Error())
 		return
 	}
 	hide := hideLogins(e, next)
@@ -137,10 +139,20 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sourceLoginApplyTimeout)
 	defer cancel()
-	saved, err := s.swapSourceDSN(e.ID, e.SourceDSN, next.SourceDSN)
+	// The checks ran with e. What the login goes with is asked again on the
+	// server as it is now: its forwarding account may have changed since.
+	changed := false
+	was, saved, err := s.swapSourceDSN(e.ID, e.SourceDSN, next.SourceDSN, func(cur ServerEntry) error {
+		if cur.SourceSSL() != e.SourceSSL() {
+			return errSourceEdited
+		}
+		err := loginRouteRefusal(cur, next.SourceDSN)
+		changed = err != nil
+		return err
+	})
 	if err != nil {
 		status := registryErrStatus(err)
-		if errors.Is(err, errSourceEdited) {
+		if changed || errors.Is(err, errSourceEdited) {
 			status = http.StatusConflict
 		}
 		writeJSONError(w, status, err.Error())
@@ -160,14 +172,15 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 			out.Error = "capture did not start with the new login: " + err.Error()
 			slog.Error("monitor: capture did not start with the new source login; going back to the previous one",
 				"server", e.Name, "id", e.ID, "error", hide(err.Error()))
-			if _, err := s.swapSourceDSN(e.ID, next.SourceDSN, e.SourceDSN); err != nil {
-				out.Error += ". The previous login could not be saved back: " + err.Error()
-			} else if captureAnswerHolds(e) {
-				// The save above took the answer back with the user it was
-				// given about; this is that user again.
-				if _, err := s.cm.reg.SetForwardWithCaptureAccount(e.ID, true); err != nil {
-					out.Error += ". The answer about forwarding with the capture account could not be saved back: " + err.Error()
+			// An answer yes about forwarding with the capture account went with
+			// the login and is not given back: somebody may have taken it back
+			// meanwhile. ForwardingOff says so.
+			if _, _, err := s.swapSourceDSN(e.ID, next.SourceDSN, e.SourceDSN, nil); err != nil {
+				why := err.Error()
+				if errors.Is(err, errSourceEdited) {
+					why = "somebody edited the source meanwhile, and that edit stays"
 				}
+				out.Error += ". The previous login could not be saved back: " + why
 			}
 			// Whatever is saved now, the capture has to come back.
 			if err := s.restartCapture(ctx, e.ID); err != nil {
@@ -175,7 +188,7 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.answerSourceLogin(w, e, next, out, hide)
+	s.answerSourceLogin(w, was, next, out, hide)
 	if registration {
 		slog.Info("console: source login change sent with the registration token", "actor", registrationTokenActor, "server", e.Name, "id", e.ID)
 	}
@@ -193,7 +206,12 @@ func (s *Server) answerSourceLogin(w http.ResponseWriter, was, next ServerEntry,
 	default:
 		out.Login = sourceLoginOther
 	}
-	out.ForwardingOff = ok && pgForwardTargetOf(was).DSN != "" && pgForwardTargetOf(now).DSN == ""
+	if out.Doctor.Failed == 0 {
+		out.ForwardingOff = ok && pgForwardTargetOf(was).DSN != "" && pgForwardTargetOf(now).DSN == ""
+	}
+	if out.ForwardingOff && out.Error != "" {
+		out.Error += ". The port stopped sending this server's queries to the source as the capture account: turn that on again if it is still wanted"
+	}
 	out.Monitor = s.monitorCtrl.Status(was.ID)
 	out.Monitor.LastError = hide(out.Monitor.LastError)
 	out.Capturing = captureUp(out.Monitor)
@@ -207,35 +225,37 @@ func (s *Server) answerSourceLogin(w http.ResponseWriter, was, next ServerEntry,
 	writeJSON(w, http.StatusOK, out)
 }
 
-// swapSourceDSN saves to as entry id's source, only over from, and does what
-// an edit of the source does after its save (updateServer). It returns the
-// entry as saved.
-func (s *Server) swapSourceDSN(id, from, to string) (ServerEntry, error) {
-	var old ServerEntry
-	edited := false
+// swapSourceDSN saves to as entry id's source, only over from and when check
+// (nil: none) accepts the entry as it is now, and does what an edit of the
+// source does after its save (updateServer). It returns the entry before and
+// after.
+func (s *Server) swapSourceDSN(id, from, to string, check func(ServerEntry) error) (old, saved ServerEntry, err error) {
+	var refused error
 	if err := s.cm.reg.UpdateWith(id, func(cur ServerEntry) (ServerEntry, bool) {
 		old = cur
-		if edited = cur.SourceDSN != from; edited {
-			return cur, false
+		if cur.SourceDSN != from {
+			refused = errSourceEdited
+		} else if check != nil {
+			refused = check(cur)
 		}
 		cur.SourceDSN = to
-		return cur, true
+		return cur, refused == nil
 	}); err != nil {
-		return ServerEntry{}, err
+		return old, old, err
 	}
-	if edited {
-		return ServerEntry{}, errSourceEdited
+	if refused != nil {
+		return old, old, refused
 	}
 	// Read back: the registry settles fields of its own on a save.
 	saved, ok := s.cm.reg.Get(id)
 	if !ok {
-		return ServerEntry{}, ErrUnknownServer
+		return old, saved, ErrUnknownServer
 	}
 	if forwardChanged(old, saved) {
 		s.dropRoutedConns(id, "the account the port forwards with changed", forwardDSNOf(old), old.SourceSSL())
 	}
 	s.cm.rebuildDerived(saved)
-	return saved, nil
+	return old, saved, nil
 }
 
 // restartCapture restarts entry id's capture with what is saved and waits for
@@ -392,4 +412,80 @@ func hideLogins(entries ...ServerEntry) func(string) string {
 	}
 	plain := strings.NewReplacer(pairs...)
 	return func(text string) string { return plain.Replace(config.ScrubDSNText(text, dsns...)) }
+}
+
+// errRouteWasCapture refuses a change that would turn a forwarding account
+// the port does not use into one it does.
+var errRouteWasCapture = errors.New("this server's saved forwarding user is the user it is captured with, so the port does not forward with it; with another capture user the port would start to. Remove or change the forwarding user first; nothing was changed")
+
+// loginRouteRefusal is why e cannot be captured with the source to because of
+// its forwarding account, nil when it can. The new login may not be the
+// forwarding account, as in any edit of the source; and a forwarding account
+// that is the capture account may not become a separate one by this change,
+// which would have the port send queries as the login that is being replaced,
+// often an administrator's.
+func loginRouteRefusal(e ServerEntry, to string) error {
+	state := func(source string) routeState {
+		if e.IsPostgres() {
+			st, _ := pgRouteAccountState(e.RouteDSN, source)
+			return st
+		}
+		st, _ := routeAccountState(e.RouteDSN, source)
+		return st
+	}
+	if state(e.SourceDSN) == routeIsCapture && state(to) != routeIsCapture {
+		return errRouteWasCapture
+	}
+	_, err := buildRouteDSN(serverRequest{}, e.RouteDSN, e.SourceDSN, to, e.SourceFlavor())
+	return err
+}
+
+// registrationMaySendLogin holds the registration token to saved sources that
+// are always read over TLS: a server somebody added by hand may allow plain
+// text, and the checks would already send the new password over it. False:
+// the 403 is written, logged and audited.
+func registrationMaySendLogin(w http.ResponseWriter, r *http.Request, e ServerEntry) bool {
+	if sourceRequiresTLS(e) {
+		return true
+	}
+	fix := "set ssl_mode to required, verify-ca or verify-identity (and no weaker tls= in its source_dsn)"
+	if e.IsPostgres() {
+		fix = "set sslmode=require, verify-ca or verify-full in its source URL"
+	}
+	recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceTLS})
+	registrationRefused(w, http.StatusForbidden,
+		"the registration token changes the login only of a server whose source connection requires TLS: "+fix, reasonRegistrationSourceTLS, e.Name, e.ID)
+	return false
+}
+
+// sourceRequiresTLS reports whether every connection to e's source is
+// encrypted or fails. For MySQL and MariaDB two settings decide it: ssl_mode
+// (replication reads that one alone) and a tls= in the source, which wins
+// over it on the other connections (config.ConnectSSL).
+func sourceRequiresTLS(e ServerEntry) bool {
+	if e.IsPostgres() {
+		u, err := url.Parse(e.SourceDSN)
+		if err != nil {
+			return false
+		}
+		switch u.Query().Get("sslmode") {
+		case "require", "verify-ca", "verify-full":
+			return true
+		}
+		return false
+	}
+	switch e.SourceSSL().Mode {
+	case "required", "verify-ca", "verify-identity":
+	default:
+		return false
+	}
+	cfg, err := mysql.ParseDSN(e.SourceDSN)
+	if err != nil || cfg.AllowFallbackToPlaintext {
+		return false
+	}
+	switch cfg.TLSConfig {
+	case "", "true", "skip-verify":
+		return true
+	}
+	return false
 }
