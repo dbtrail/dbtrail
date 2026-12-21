@@ -128,7 +128,7 @@ const open = async (statuses: (StatusResponse | Error)[], answer?: Answer) => {
 describe('Turn on DBTrail', () => {
   it('names the account and says DBTrail keeps its password, before anything is sent', async () => {
     const confirm = vi.spyOn(window, 'confirm');
-    const t = await open([absent(), present('pending')], { started: true, added: true, server: 'db.ns', state: 'pending' });
+    const t = await open([absent(), present('pending')], { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'dbtrail snapshot run db.ns' });
     await t.click('Turn on DBTrail');
     const text = t.el.textContent ?? '';
     expect(text).toContain('DBTrail will connect to db-haproxy.ns.svc:3306 with the account root, the one OpenEverest publishes');
@@ -250,7 +250,7 @@ describe('Turn on DBTrail', () => {
     expect(t.el.textContent).toContain("Reports cannot read the copy through DBTrail's port yet: run dbtrail server forward-user");
   });
 
-  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending' };
+  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'dbtrail snapshot run db.ns' };
   const noKey = { name: 'Primary keys', detail: 'shop.log has no primary key', remediation: 'ALTER TABLE shop.log ADD PRIMARY KEY (id)' };
   const press = async (t: Awaited<ReturnType<typeof open>>) => {
     await t.click('Turn on DBTrail');
@@ -360,6 +360,14 @@ describe('Turn on DBTrail', () => {
     expect(alert?.textContent).toContain(says);
     expect(alert?.textContent?.includes('capture is on')).toBe(severity === 'Info');
   });
+
+  it('shows the command the plugin quoted, not one of its own', () => {
+    const command = "dbtrail snapshot run -- '-x; $(id)'";
+    const text = turnOnResultText({ ...started, server: '-x; $(id)', snapshot_command: command });
+    expect(text).toContain(`run ${command} in the DBTrail pod`);
+    expect(text.split('dbtrail snapshot run').length).toBe(2);
+  });
+
 
   it('PostgreSQL: the confirmation names the slot another address would share', async () => {
     const t = await open([absent('postgres')]);

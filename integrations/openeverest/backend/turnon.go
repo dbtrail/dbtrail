@@ -564,6 +564,9 @@ type turnOnResponse struct {
 	Added  bool   `json:"added"`
 	Server string `json:"server"`
 	State  string `json:"state,omitempty"`
+	// SnapshotCommand takes the first full read of the copy, which a start
+	// does not: a command to paste in the DBTrail pod.
+	SnapshotCommand string `json:"snapshot_command,omitempty"`
 	// Checks are the failed ones when it did not start; FixBlock is, on
 	// PostgreSQL, DBTrail's one block of SQL to paste, and FixNotes what the
 	// block leaves out. Nothing here was run.
@@ -722,7 +725,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 	if errors.Is(err, errMaybeDone) {
 		after := ", so its recording may or may not have started. " + turnOnAgain
 		if isStatus(err, http.StatusGatewayTimeout) {
-			after += " If it takes this long every time, run dbtrail server start " + saved.Name + " in the DBTrail pod."
+			after += " If it takes this long every time, run " + serverCommand("server start", saved.Name) + " in the DBTrail pod."
 		}
 		return none, wrapStatus(err, had+". ", after)
 	}
@@ -741,6 +744,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 		}
 	}
 	if resp.Started {
+		resp.SnapshotCommand = serverCommand("snapshot run", saved.Name)
 		return resp, nil
 	}
 	if len(resp.Checks) == 0 {
@@ -757,6 +761,15 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 		resp.FixNotes = append(resp.FixNotes, clean(n))
 	}
 	return resp, nil
+}
+
+// serverCommand is a dbtrail command on a saved server, to paste in a shell.
+// The name is quoted, and one that starts with a dash is not read as a flag.
+func serverCommand(verb, name string) string {
+	if strings.HasPrefix(name, "-") {
+		verb += " --"
+	}
+	return "dbtrail " + verb + " " + shellWord(name)
 }
 
 // primaryOf is pgPrimaryHost's host, "" off PostgreSQL behind a pooler.

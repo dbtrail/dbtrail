@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -1140,5 +1141,46 @@ func TestTurnOnsAreByInstance(t *testing.T) {
 	}
 	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != http.StatusConflict || !strings.Contains(body, "already being turned on") {
 		t.Errorf("held by itself: %d %s", code, body)
+	}
+}
+
+// A name of a saved server can hold anything, and people paste these
+// commands: a shell must hand it to dbtrail whole, as one argument, and never
+// as a flag. The plain ones stay plain.
+func TestTurnOnCommandsQuoteTheName(t *testing.T) {
+	for name, want := range map[string]string{
+		"db.ns":           "db.ns",
+		"my shop":         "'my shop'",
+		"it's":            `'it'\''s'`,
+		"a; echo pwned":   "'a; echo pwned'",
+		"$(echo pwned)":   "'$(echo pwned)'",
+		"`echo pwned`":    "'`echo pwned`'",
+		"-rf":             "-- -rf",
+		"--no-wait; x 'y": `-- '--no-wait; x '\''y'`,
+	} {
+		h, c := turnOnHarness(t, "percona-xtradb-cluster")
+		c.servers = []map[string]any{{"id": "a", "name": name, "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		if code != 200 || !resp.Started || resp.SnapshotCommand != "dbtrail snapshot run "+want {
+			t.Errorf("%q: %d %s", name, code, body)
+		}
+
+		shortTurnOn(t, 300*time.Millisecond)
+		c.mu.Lock()
+		c.states["a"], c.startDelay = nil, 600*time.Millisecond
+		c.mu.Unlock()
+		_, _, body = h.turnOn(t, instanceQuery, "tok", "")
+		if msg := errorOf(t, body); !strings.Contains(msg, "run dbtrail server start "+want+" in the DBTrail pod") {
+			t.Errorf("%q: %s", name, msg)
+		}
+
+		wantArgs := "[snapshot][run][" + name + "]"
+		if strings.HasPrefix(name, "-") {
+			wantArgs = "[snapshot][run][--][" + name + "]"
+		}
+		out, err := exec.Command("sh", "-c", `dbtrail() { printf '[%s]' "$@"; }; `+resp.SnapshotCommand).CombinedOutput()
+		if err != nil || string(out) != wantArgs {
+			t.Errorf("%q: a shell passes %s (%v), want %s", name, out, err, wantArgs)
+		}
 	}
 }

@@ -537,6 +537,8 @@ export interface TurnOnResponse {
   fix_notes?: string[];
   // What DBTrail's checks warned about, started or not.
   warnings?: FailedCheck[];
+  // The first full read of the copy, as a command ready to paste.
+  snapshot_command?: string;
 }
 
 // turnOnLostText is a click whose answer is not the plugin's: DBTrail may
@@ -635,7 +637,7 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
         : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
       'The state above says how that goes. ' +
       'The copy that reports read needs a first full read, which this does not take: ' +
-      `run dbtrail snapshot run ${r.server} in the DBTrail pod.`
+      `run ${r.snapshot_command} in the DBTrail pod.`
     );
   }
   if (r.already_on) {
