@@ -543,9 +543,9 @@ type stubMonitorCtrl struct {
 	started   []string
 	stopped   []string
 	startErr  error
-	unsaved   []ServerEntry // entries DoctorUnsaved was asked about
-	checked   []ServerEntry // entries Doctor was asked about
-	entries   []ServerEntry // entries Start was given
+	unsaved   []ServerEntry         // entries DoctorUnsaved was asked about
+	checked   []ServerEntry         // entries Doctor was asked about
+	entries   []ServerEntry         // entries Start was given
 	restart   func(id string) error // RestartCapture; nil starts it
 	restarted []string
 	onDoctor  func(ctx context.Context) // runs inside Doctor

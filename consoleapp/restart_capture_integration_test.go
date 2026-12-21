@@ -24,7 +24,7 @@ func setSource(t *testing.T, reg *console.Registry, id, dsn string) {
 	}
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
+func waitRestart(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		if cond() {
@@ -108,7 +108,7 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 	once := func(pk string) bool {
 		return str("SELECT COUNT(*) FROM binlog_events WHERE schema_name = ? AND pk_values = ?", schema, pk) == "1"
 	}
-	waitFor(t, "the changes around the restart", func() bool { return once("1") && once("2") })
+	waitRestart(t, "the changes around the restart", func() bool { return once("1") && once("2") })
 	var dumps int
 	if err := src.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = ? AND COMMAND LIKE 'Binlog Dump%'", user).Scan(&dumps); err != nil || dumps != 1 {
 		t.Errorf("binary log readers of the new user = %d, %v; want 1", dumps, err)
@@ -131,7 +131,7 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 	if err := sup.RestartCapture(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the refused login to show", func() bool { return sup.Status(id).State == "failed" })
+	waitRestart(t, "the refused login to show", func() bool { return sup.Status(id).State == "failed" })
 	if st := sup.Status(id); !strings.Contains(st.LastError, "Access denied") || strings.Contains(st.LastError, "wr0ng") || st.SourceConnected {
 		t.Errorf("status = %+v", st)
 	}
@@ -140,7 +140,7 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.MustExec(t, src, "INSERT INTO "+schema+".items VALUES (3, 1)")
-	waitFor(t, "a change after going back", func() bool { return once("3") })
+	waitRestart(t, "a change after going back", func() bool { return once("3") })
 	for _, pk := range []string{"1", "2", "3"} {
 		if !once(pk) {
 			t.Errorf("change %s is not in the index exactly once", pk)
@@ -170,7 +170,7 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 		}
 	}
 	dropAll := func() {
-		waitFor(t, "the slot to be free", func() bool {
+		waitRestart(t, "the slot to be free", func() bool {
 			_, err := pg.Exec(context.Background(), "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '"+slot+"'")
 			return err == nil
 		})
@@ -224,7 +224,7 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 	defer idx.Close()
 	t.Cleanup(func() { testutil.MustExec(t, idx, "DROP DATABASE bintrail_idx_"+id) })
 	connected := func() bool { return sup.Status(id).SourceConnected }
-	waitFor(t, "the first start", connected)
+	waitRestart(t, "the first start", connected)
 	var before time.Time
 	restart := pg.QueryRow(ctx, "SELECT now()").Scan(&before)
 	if restart != nil {
@@ -246,7 +246,7 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		insert()
-		waitFor(t, "the restarted capture", func() bool {
+		waitRestart(t, "the restarted capture", func() bool {
 			st := sup.Status(id)
 			if st.State == "failed" {
 				t.Fatalf("restart %d: %+v", i, st)
@@ -265,13 +265,13 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	insert()
-	waitFor(t, "the role that may not replicate to show", func() bool { return sup.Status(id).State == "failed" })
+	waitRestart(t, "the role that may not replicate to show", func() bool { return sup.Status(id).State == "failed" })
 	t.Logf("without REPLICATION: %s", sup.Status(id).LastError)
 	setSource(t, reg, id, minDSN)
 	if err := sup.RestartCapture(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the last change", func() bool { return count(next) > 0 })
+	waitRestart(t, "the last change", func() bool { return count(next) > 0 })
 	for i := 1; i <= next; i++ {
 		if n := count(i); n != 1 {
 			t.Errorf("change %d is in the index %d times, want once", i, n)
