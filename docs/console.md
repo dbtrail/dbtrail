@@ -3261,6 +3261,15 @@ Refusals that change nothing:
   a forwarding user, and with another capture user it would start to: remove or
   change it first.
 
+**What the checks do not ask.** For MySQL and MariaDB they pass when the user
+sees a table in any of the databases recorded, not in each one. They do not
+ask for `SHOW VIEW` or `BACKUP_ADMIN`, and a missing `RELOAD` or `PROCESS` is
+at most a warning: a snapshot is what fails later. For PostgreSQL a user that
+cannot read the tables is a warning, and one without `REPLICATION` passes the
+checks, fails to start and is taken back. Give the new user the grants of the
+[Quickstart](quickstart.md) or of
+[PostgreSQL sources](postgres.md#2-create-a-replication-user) first.
+
 **Forwarding.** A separate forwarding user is not touched. For PostgreSQL, the
 answer that lets the port forward as the capture user is given about one user,
 so a change to another user takes it back, as editing the source does. It stays
