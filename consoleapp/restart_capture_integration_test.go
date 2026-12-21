@@ -126,6 +126,16 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 		t.Errorf("recorded changes of server = %q, want username alone (internal/console serverChangesSince leaves that one out)", got)
 	}
 
+	// A reload of the schema asked for with the entry read before the change
+	// runs with the login saved now.
+	if reloaded, err := sup.ReloadSchema(ctx, entry); err != nil || !reloaded {
+		t.Fatalf("ReloadSchema: %v %v", reloaded, err)
+	}
+	waitRestart(t, "the reload to read as the new user", func() bool {
+		_ = src.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = ? AND COMMAND LIKE 'Binlog Dump%'", user).Scan(&dumps)
+		return dumps == 1 && sup.Status(id).SourceConnected
+	})
+
 	// A login the server refuses, then the one before.
 	setSource(t, reg, id, strings.Replace(minDSN, "Min1-pass", "wr0ng", 1))
 	if err := sup.RestartCapture(ctx, id); err != nil {

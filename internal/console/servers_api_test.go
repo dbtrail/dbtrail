@@ -591,7 +591,10 @@ func (c *stubMonitorCtrl) Stop(_ context.Context, id string) error {
 	c.status = MonitorStatus{State: "stopped"}
 	return nil
 }
-func (c *stubMonitorCtrl) RestartCapture(_ context.Context, id string) error {
+func (c *stubMonitorCtrl) RestartCapture(ctx context.Context, id string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	c.restarted = append(c.restarted, id)
 	if c.restart != nil {
 		return c.restart(id)
