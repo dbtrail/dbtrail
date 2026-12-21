@@ -144,7 +144,7 @@ func (h *Handler) copyHintSessionRefusal(ctx context.Context, stmt string) error
 		return copyHintRefusal("the session's settings on MySQL could not be read (" + shortErr(err) + "), and the copy does not answer under a guess")
 	}
 	why := rs.differs
-	if why == "" && rs.collationDiffers != "" && !readrouter.CollationFree(stmt) {
+	if why == "" && rs.collationBlocks(stmt) {
 		why = rs.collationDiffers
 	}
 	if why != "" {

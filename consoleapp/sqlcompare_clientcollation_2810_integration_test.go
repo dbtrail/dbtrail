@@ -159,9 +159,20 @@ func clientCollation(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mar
 	// Not s: a letter with an accent there keeps any statement reading it on
 	// MySQL.
 	const copyRead = "SELECT side, dt FROM ev ORDER BY k"
-	// copyReadText is copyRead with a string literal, which the copy answers
-	// only under a collation that compares as it does.
+	// copyReadText is copyRead with an ASCII string literal: the copy answers
+	// it under a collation that compares as it does, and since #3718 under
+	// the measured general_ci behavior too (equality and ordering against a
+	// column are alike there).
 	const copyReadText = "SELECT side, dt FROM ev WHERE side > '0' ORDER BY k"
+	// generalCI says the source's session has the measured _general_ci
+	// behavior, which the copy reads from the collation probe (11001).
+	generalCI := func(db *sql.DB) bool {
+		switch answerText(db, "SELECT @@collation_connection") {
+		case "utf8mb4_general_ci", "utf8mb3_general_ci":
+			return true
+		}
+		return false
+	}
 	// comparesAsCopy says the session on db compares literals as the copy
 	// is documented against (the port's own probe, its first four
 	// comparisons), whatever its collation is called: a MariaDB after 11.4
@@ -230,7 +241,7 @@ func clientCollation(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mar
 		if strings.ReplaceAll(got, "copy|", "live|") != want {
 			t.Errorf("%s: %q through the port:\n  got  %s\n  want %s, the source's own answer", label, copyRead, got, want)
 		}
-		if wantWho == "copy" && !comparesAsCopy(live) {
+		if wantWho == "copy" && !comparesAsCopy(live) && !generalCI(live) {
 			wantWho = "live"
 		}
 		got, want = answerText(port, copyReadText), answerText(live, copyReadText)
@@ -273,7 +284,9 @@ func clientCollation(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mar
 		live := openRaw(t, withCollation(liveDSN, c.collation))
 		wantWho := c.wantWho
 		if wantWho == "literal" {
-			wantWho = map[bool]string{true: "copy", false: "live"}[comparesAsCopy(live)]
+			// #3718: an ASCII literal is the copy's under a collation that
+			// compares as it does, and under the measured general_ci one.
+			wantWho = map[bool]string{true: "copy", false: "live"}[comparesAsCopy(live) || generalCI(live)]
 		}
 		got, want := answerText(port, c.stmt), answerText(live, c.stmt)
 		t.Logf("%-20s port %-70.200s %s (source %s)", c.collation, got, c.stmt, answerText(live, session))

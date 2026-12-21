@@ -830,11 +830,11 @@ func atoiAll(in []string) []int {
 // settings (StrictStar is the routing connection's own, always on).
 func settings(s sqlsandbox.Session) sqlsandbox.Session {
 	s.StrictStar = false
-	s.HeavyOnCopy = false // set with it for an expensive statement sent as text (heavy.go)
+	s.HeavyOnCopy = false      // set with it for an expensive statement sent as text (heavy.go)
 	s.JoinOrderByShape = false // the routing connection's own too (freesql.go)
 	s.ImpliedInFilters = false // and this (freesql.go)
-	s.MySQLClock = false  // set on every port session (sessionVars.session)
-	s.MySQLText = false   // so is this
+	s.MySQLClock = false       // set on every port session (sessionVars.session)
+	s.MySQLText = false        // so is this
 	s.Types = nil
 	return s
 }
@@ -1061,6 +1061,15 @@ func TestRoutedSession_collationKeepsOnlyTextOnMySQL_2836(t *testing.T) {
 			}
 			for _, stmt := range []string{withLiteral, withText} {
 				calls := rig.f.calls
+				// #3718: under the measured general_ci behavior (11001) the
+				// copy also answers withLiteral: its only literal is ASCII
+				// and the GROUP BY reads a column.
+				if tc.probe == "11001" && stmt == withLiteral {
+					if got := firstCell(t, rig.run(t, stmt)); got != "copy" {
+						t.Errorf("%q answered by %s, want the copy since #3718", stmt, got)
+					}
+					continue
+				}
 				if got := firstCell(t, rig.run(t, stmt)); got != "mysql" {
 					t.Errorf("%q answered by %s, want mysql", stmt, got)
 				}
@@ -1071,7 +1080,7 @@ func TestRoutedSession_collationKeepsOnlyTextOnMySQL_2836(t *testing.T) {
 					t.Errorf("%q observed %q, want mysql/session_differs", stmt, rig.last())
 				}
 			}
-			if !strings.Contains(rig.logs.String(), "with a string literal or a function that returns text") {
+			if !strings.Contains(rig.logs.String(), "whose text that collation can change") {
 				t.Errorf("the log does not say which statements the copy leaves to MySQL:\n%s", rig.logs.String())
 			}
 			if n := strings.Count(rig.logs.String(), "collation_connection compares otherwise"); n != 1 {

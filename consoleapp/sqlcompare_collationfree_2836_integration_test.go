@@ -117,10 +117,18 @@ func collationFree(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string) {
 		{"SELECT side, YEAR(d), MONTH(d) FROM ev WHERE k > 0 ORDER BY k", "copy"},
 
 		{"SELECT side, '10:47' < '1045' FROM ev WHERE k > 0 ORDER BY k", "live"},
-		{"SELECT side, s FROM ev WHERE k > 0 AND s > '1045' ORDER BY k", "live"},
+		{"SELECT side, '10:47' < MAX('1045') FROM ev WHERE k > 0 GROUP BY side ORDER BY side", "live"},     // a literal in disguise, #3718
+		{"SELECT side, CASE WHEN k > 0 THEN '10:47' ELSE '1045' END < '1045' FROM ev WHERE k > 0", "live"}, // a CASE holding literals, #3718
+		{"SELECT side, s FROM ev WHERE k > 0 AND s > '1045' ORDER BY k", "copy"},                           // a column anchors the ordering, #3718
+		{"SELECT side, 'a' = 'A', 'a' IN ('A') FROM ev WHERE k > 0 ORDER BY k", "copy"},                    // equality and IN between literals, #3718
+		{"SELECT side, s FROM ev WHERE k > 0 AND s = 'a' ORDER BY k", "copy"},                              // a selective filter, same rows as MySQL, #3718
+		{"SELECT side, s FROM ev WHERE k > 0 AND s LIKE '10%' ORDER BY k", "copy"},                         // LIKE, selective, #3718
 		{"SELECT side, CONCAT(n) FROM ev WHERE k > 0 ORDER BY k", "live"},
 		{"SELECT side, LOWER(s) AS x FROM ev WHERE k > 0 ORDER BY x, k", "live"},
-		{"SELECT side, d FROM ev WHERE k > 0 AND d > '2026-01-03' ORDER BY k", "live"},
+		{"SELECT side, N'10:47' < N'1045' FROM ev WHERE k > 0 ORDER BY k", "live"},                                 // a literal with an introducer anchors nothing, #3718
+		{"SELECT side, '10:47' AS x FROM ev WHERE k > 0 GROUP BY side, x HAVING x > '1045' ORDER BY side", "live"}, // an alias of a literal is not a column, #3718
+		{"SELECT side, '10:47' ñ FROM ev WHERE k > 0 GROUP BY side, ñ HAVING ñ > '1045' ORDER BY side", "live"},    // a Unicode alias without AS, #3718
+		{"SELECT side, d FROM ev WHERE k > 0 AND d > '2026-01-03' ORDER BY k", "copy"},                             // a column anchors the ordering, #3718
 	}
 	// MariaDB 11.4 and later turn a utf8mb4_general_ci handshake into
 	// utf8mb4_uca1400_ai_ci, which compares as the copy does: there the
