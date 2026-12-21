@@ -46,6 +46,8 @@ export interface StatusResponse {
   // The History view's setting: the plugin has a history token, or why the
   // one it was given is not used.
   history?: HistoryState;
+  // What the Turn on DBTrail button needs.
+  turn_on?: TurnOnState;
   dbtrail: {
     configured: boolean;
     family?: string;
@@ -66,6 +68,8 @@ export interface StatusResponse {
     ambiguous?: boolean;
     candidates?: string[];
     port_line?: string;
+    // Why DBTrail's PostgreSQL port does not serve this server.
+    port_refused?: string;
   };
 }
 
@@ -496,3 +500,162 @@ export const newerChanges = (listed: HistoryEvent[], selected: HistoryEvent[]): 
 export const keyOnlyText =
   'Only the key of the earlier row was recorded: the table does not keep its other columns for replication ' +
   '(REPLICA IDENTITY is not FULL).';
+
+// Turn on DBTrail: one click adds the database to DBTrail and starts
+// recording it, through the plugin's registration token.
+
+export interface TurnOnState {
+  configured: boolean;
+  problem?: string;
+  // Why this user may not turn DBTrail on for this database, added already
+  // or not: OpenEverest does not let them update it.
+  not_allowed?: string;
+  // Why this database cannot be added from the tab.
+  refusal?: string;
+  // What DBTrail would connect with and to. The password is never sent here.
+  account?: string;
+  address?: string;
+  // PostgreSQL: the slot DBTrail creates there, and the publication it needs.
+  slot?: string;
+  publication?: string;
+}
+
+export interface FailedCheck {
+  name: string;
+  detail?: string;
+  remediation?: string;
+}
+
+export interface TurnOnResponse {
+  started: boolean;
+  already_on?: boolean;
+  added: boolean;
+  server: string;
+  state?: string;
+  checks?: FailedCheck[];
+  fix_block?: string;
+  fix_notes?: string[];
+  // What DBTrail's checks warned about, started or not.
+  warnings?: FailedCheck[];
+  // The first full read of the copy, as a command ready to paste.
+  snapshot_command?: string;
+}
+
+// turnOnLostText is a click whose answer is not the plugin's: DBTrail may
+// have done it all.
+export const turnOnLostText =
+  'The answer to the click did not arrive. DBTrail may have added this database and started recording it: ' +
+  'the state above says whether it did. It is safe to press Turn on DBTrail again.';
+
+export const turnOnDeniedText = (status: number): string =>
+  `The request to turn on DBTrail was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
+
+export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<TurnOnResponse> => {
+  const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
+  let response: Response;
+  try {
+    response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
+  } catch {
+    throw new Error(turnOnLostText);
+  }
+  const body = await response.json().catch(() => null);
+  if (response.ok) {
+    if (typeof body?.started === 'boolean') return body;
+    throw new Error(turnOnLostText);
+  }
+  if (typeof body?.error === 'string' && body.error) throw new Error(body.error);
+  // Not the plugin's own answer: something in front of it.
+  if (response.status === 401 || response.status === 403) throw new Error(turnOnDeniedText(response.status));
+  throw new Error(`${turnOnLostText} (HTTP ${response.status})`);
+};
+
+// turnOnOffer is what the DBTrail card shows about the button: 'add' for a
+// database DBTrail does not have, 'start' for one it has and does not record
+// (stopped, or failed with no retry of its own), 'not-allowed', 'refused' and
+// 'off' for a
+// line that says why there is no button, and 'none' when the card already
+// says what is wrong, or nothing is.
+export const turnOnOffer = (status: StatusResponse): 'add' | 'start' | 'not-allowed' | 'refused' | 'off' | 'none' => {
+  const d = status.dbtrail;
+  const t = status.turn_on;
+  if (!t || !status.supported || !d.configured || d.other_family || d.other_cluster || d.ambiguous || d.error) return 'none';
+  let offer: 'add' | 'start' = 'add';
+  if (d.registered) {
+    const s = d.server;
+    if (!s || !(s.state === 'stopped' || (s.state === 'failed' && !s.retrying))) return 'none';
+    offer = 'start';
+  }
+  if (!t.configured) return 'off';
+  if (t.not_allowed) return 'not-allowed';
+  if (offer === 'start') return 'start';
+  if (t.refusal) return 'refused';
+  return t.account ? 'add' : 'none';
+};
+
+export const turnOnOffText = (problem?: string): string =>
+  problem
+    ? `Turn on DBTrail is off: ${problem}.`
+    : 'To add this database from here, set dbtrail.registrationTokenSecret in the plugin (see its README).';
+
+export const turnOnNotAllowedText = (why: string): string => `You cannot turn on DBTrail for this database: ${why}.`;
+
+export const turnOnRefusedText = (refusal: string): string => `This database cannot be added from here: ${refusal}.`;
+
+// turnOnConfirmText is what the user reads before the click that does it:
+// which account DBTrail connects with, and that it keeps the password. Each
+// line is one paragraph.
+export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'): string[] => {
+  const t = status.turn_on;
+  if (offer === 'start') {
+    const server = status.dbtrail.server;
+    return [
+      // DBTrail answers the same for both, so the text names both.
+      server?.state === 'stopped'
+        ? `DBTrail has this database as ${server.name}, and its capture is stopped: somebody stopped it, or it never started. This starts it again.`
+        : `DBTrail has this database as ${server?.name ?? ''}, and stopped retrying its capture after it failed. This starts it again.`,
+      'DBTrail checks the database first, and connects with the address, account, password and TLS mode already saved in it.',
+    ];
+  }
+  const lines = [
+    `DBTrail will connect to ${t?.address} with the account ${t?.account}, the one OpenEverest publishes for this database, ` +
+      'and will keep its password. The plugin does not store it.',
+    "It connects over TLS only, and does not check the server's certificate.",
+  ];
+  if (status.family === 'postgres') {
+    lines.push(
+      `DBTrail creates the replication slot ${t?.slot} on the database. The publication ${t?.publication} must already exist: DBTrail does not create it. ` +
+        'If this database is already saved in DBTrail under another address, start it there instead: both would use the same slot.'
+    );
+  }
+  lines.push('It then checks the database and records its changes from that moment on.');
+  return lines;
+};
+
+// turnOnIsOn: an already_on capture that records, or is about to.
+export const turnOnIsOn = (r: TurnOnResponse): boolean => r.state === 'running' || r.state === 'pending';
+
+// turnOnResultText says how a click ended, for the three ways it can.
+export const turnOnResultText = (r: TurnOnResponse): string => {
+  if (r.started) {
+    return (
+      (r.warnings?.length
+        ? `DBTrail is starting to record this database as ${r.server}, and its checks gave the warnings below: ` +
+          'a table they name may be left out of the history. '
+        : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
+      'The state above says how that goes. ' +
+      'The copy that reports read needs a first full read, which this does not take: ' +
+      `run ${r.snapshot_command} in the DBTrail pod.`
+    );
+  }
+  if (r.already_on) {
+    // The plugin answers already_on to a failed capture only when DBTrail
+    // retries it by itself.
+    return turnOnIsOn(r)
+      ? `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`
+      : `DBTrail already has this database as ${r.server}, and nothing was changed. Its capture: ${stateWords(r.state ?? '', true).text}.`;
+  }
+  return (
+    (r.added ? `The database was added to DBTrail as ${r.server}, but it is not being recorded: ` : `DBTrail has this database as ${r.server}, and it is not being recorded: `) +
+    'the checks below failed. Fix them on the database and press Turn on DBTrail again.'
+  );
+};

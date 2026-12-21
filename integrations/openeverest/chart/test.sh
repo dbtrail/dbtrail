@@ -24,6 +24,7 @@ helm version --short
 url=(--set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 --set dbtrail.family=mysql)
 helm lint --strict "$chart" "${url[@]}"
 helm lint --strict "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-history
+helm lint --strict "$chart" "${url[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 
 plain=$(helm template t "$chart")
 all=$(helm template t "$chart" "${url[@]}")
@@ -100,6 +101,38 @@ rm -f "$nokey"
 hasblock "$old_named" "$hist_block"
 empty_key=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-history --set dbtrail.historyTokenSecret.key=) || fail "an empty key does not render"
 hasblock "$empty_key" "$hist_block"
+
+# The registration token: off by default, from its own Secret when named.
+for r in "$plain" "$all" "$own" "$hist"; do hasnot "$r" "DBTRAIL_REGISTRATION_TOKEN"; done
+reg=$(helm template t "$chart" "${url[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-registration)
+reg_block='            - name: DBTRAIL_REGISTRATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dbtrail-registration
+                  key: registration-token'
+hasblock "$reg" "$reg_block"
+hasblock "$reg" "$token"
+hasnot "$reg" "DBTRAIL_HISTORY_TOKEN"
+count "$reg" "DBTRAIL_REGISTRATION_TOKEN" 1
+hasnot "$reg" "optional"
+# The three tokens as three keys of one Secret.
+three=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-monitoring --set dbtrail.registrationTokenSecret.name=dbtrail-monitoring)
+hasblock "$three" "$token"
+hasblock "$three" "${hist_block//dbtrail-history/dbtrail-monitoring}"
+hasblock "$three" "${reg_block//dbtrail-registration/dbtrail-monitoring}"
+verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$reg" | sort -u | tr '\n' ' ')
+[ "$verbs" = "read read-connection " ] || fail "with a registration token, the Plugin asks OpenEverest for more than reads: $verbs"
+for k in ServiceAccount Role RoleBinding ClusterRole ClusterRoleBinding Secret; do
+  if grep -qx "kind: $k" <<<"$reg"; then fail "with a registration token, renders a $k"; fi
+done
+refused "dbtrail.registrationTokenSecret needs dbtrail.url" --set dbtrail.registrationTokenSecret.name=dbtrail-registration
+refused "names the monitoring token's key" "${url[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-monitoring --set dbtrail.registrationTokenSecret.key=monitoring-token
+refused "names the history token's key" "${url[@]}" --set dbtrail.historyTokenSecret.name=h --set dbtrail.registrationTokenSecret.name=h --set dbtrail.registrationTokenSecret.key=history-token
+# From a chart without the value (--reuse-values), and a name with no key.
+old=$(helm template t "$chart" "${url[@]}" --set dbtrail.registrationTokenSecret=null) || fail "no registrationTokenSecret value does not render"
+hasnot "$old" "DBTRAIL_REGISTRATION_TOKEN"
+empty_key=$(helm template t "$chart" "${url[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-registration --set dbtrail.registrationTokenSecret.key=) || fail "an empty registration key does not render"
+hasblock "$empty_key" "$reg_block"
 
 # Values that are gone refuse to render, and say where to look.
 refused "dbtrail.passwordSecret and dbtrail.user are gone" "${url[@]}" --set dbtrail.user=admin

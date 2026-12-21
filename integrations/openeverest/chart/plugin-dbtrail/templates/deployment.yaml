@@ -5,7 +5,7 @@
 {{- fail "dbtrail.passwordSecret and dbtrail.user are gone: the plugin reads DBTrail with its read-only monitoring token, set in dbtrail.tokenSecret (see the README)" }}
 {{- end }}
 {{- if .Values.dbtrail.logins }}
-{{- fail "dbtrail.logins is gone: the plugin only reads, and DBTrail's login on a database is created by hand (see the README)" }}
+{{- fail "dbtrail.logins is gone: the plugin creates no login on a database (see the README)" }}
 {{- end }}
 {{- /* A release upgraded with --reuse-values from a chart without
 historyTokenSecret has no such value (off), or only the name the upgrade
@@ -20,13 +20,28 @@ sets: the key then defaults to history-token. */}}
 {{- fail "dbtrail.historyTokenSecret names the monitoring token's key: copy the key history-token of DBTrail's Secret into its own key" }}
 {{- end }}
 {{- end }}
+{{- /* registrationTokenSecret, the same way. */}}
+{{- $rts := .Values.dbtrail.registrationTokenSecret }}
+{{- $rtsKey := $rts.key | default "registration-token" }}
+{{- if $rts.name }}
+{{- if not .Values.dbtrail.url }}
+{{- fail "dbtrail.registrationTokenSecret needs dbtrail.url: Turn on DBTrail calls DBTrail's web interface" }}
+{{- end }}
+{{- if and (eq $rts.name .Values.dbtrail.tokenSecret.name) (eq $rtsKey .Values.dbtrail.tokenSecret.key) }}
+{{- fail "dbtrail.registrationTokenSecret names the monitoring token's key: copy the key registration-token of DBTrail's Secret into its own key" }}
+{{- end }}
+{{- if and (eq $rts.name ($hts.name | default "")) (eq $rtsKey $htsKey) }}
+{{- fail "dbtrail.registrationTokenSecret names the history token's key: copy the key registration-token of DBTrail's Secret into its own key" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "plugin-dbtrail.fullname" . }}
   labels: {{- include "plugin-dbtrail.labels" . | nindent 4 }}
 spec:
-  # It only reads; one replica is enough.
+  # One replica: it keeps no state, and one click at a time per database is
+  # counted in its memory.
   replicas: 1
   selector:
     matchLabels: {{- include "plugin-dbtrail.labels" . | nindent 6 }}
@@ -35,8 +50,8 @@ spec:
       labels: {{- include "plugin-dbtrail.labels" . | nindent 8 }}
     spec:
       # No Kubernetes credentials: it reads the Everest API with the user's
-      # token and DBTrail with the monitoring token (and, when set, the history
-      # token), nothing else.
+      # token and calls DBTrail with the monitoring token (and, when set, the
+      # history and registration tokens), nothing else.
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -77,6 +92,15 @@ spec:
                 secretKeyRef:
                   name: {{ . }}
                   key: {{ $htsKey }}
+            {{- end }}
+            {{- with $rts.name }}
+            # DBTrail's registration token, for Turn on DBTrail: it adds a
+            # database of this cluster and starts its capture.
+            - name: DBTRAIL_REGISTRATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $rtsKey }}
             {{- end }}
             {{- end }}
           readinessProbe:

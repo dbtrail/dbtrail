@@ -448,6 +448,13 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if registration && entry.SourceFlavor() == FlavorPostgres {
+		// Before the check below and the save, so both see what is stored.
+		if entry.SourceDSN, err = requirePGTLS(entry.SourceDSN); err != nil {
+			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
+			return
+		}
+	}
 	if registration {
 		// Before anything connects (pickReadableSchemas asks the source): the
 		// source must be in the cluster, on the address capture reads, and

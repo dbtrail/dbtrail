@@ -2866,6 +2866,12 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `source_server_id` (DBTrail picks the replication id itself, so a caller
   cannot pick one a running replica already uses). It needs `watch`; `serve`
   does not start capture and refuses it.
+- A PostgreSQL source added with this token is stored with `sslmode=require`
+  (there is no field for another mode): DBTrail connects to it encrypted, for
+  queries and for replication, or does not record it. `require` does not check
+  the server's certificate. `ssl_mode` is for MySQL and MariaDB, where
+  `required` does the same. A PostgreSQL server added with a login or with the
+  access token is stored as before.
 - The database host name must be a Kubernetes service name:
   `<service>.<namespace>.svc`, or `<service>.<namespace>.svc.cluster.local`
   with or without a final dot. Letter case does not matter. An IP address, a

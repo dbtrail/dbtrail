@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { ReactNode, useState } from 'react';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import {
   Alert,
   Box,
@@ -29,9 +29,11 @@ import {
   poolerUnknownText,
   stateWords,
   StatusResponse,
+  turnOn,
   unsupportedText,
 } from './api';
 import { HistoryView } from './history-view';
+import { TurnOn } from './turn-on';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
 
@@ -111,7 +113,7 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
               Read from the database just now
               {capture.database ? ` (database ${capture.database})` : ''}. Change what is not OK in
-              this database's configuration. This tab only reads: it changes nothing.
+              this database's configuration: this tab does not change it.
             </Typography>
             {capture.database_assumed ? (
               <Alert severity="info" sx={{ mb: 1 }}>
@@ -185,7 +187,7 @@ export const PortLine = ({ line }: { line: string }) => {
   );
 };
 
-export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
+export const DBTrailCard = ({ status, action }: { status: StatusResponse; action?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
   if (!d.configured) {
@@ -250,6 +252,11 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
           </Alert>
         ) : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
+        {d.port_refused ? (
+          <Alert severity="info" sx={{ mt: 1 }}>
+            Reports cannot read the copy through DBTrail's port yet: {d.port_refused}
+          </Alert>
+        ) : null}
       </>
     );
   }
@@ -265,17 +272,34 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
           </Alert>
         ) : null}
         {body}
+        {action}
       </CardContent>
     </Card>
   );
 };
 
-export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props) => {
+// One tab per instance: another one starts with no view, no click and no result
+// of this one.
+export const DBTrailTab = (props: Props) => (
+  <InstanceTab key={JSON.stringify([props.k8sCluster, props.namespace, props.instanceName])} {...props} />
+);
+
+const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props) => {
   const [view, setView] = useState<'status' | 'history'>('status');
   const query = useQuery({
     queryKey: ['dbtrail-status', k8sCluster, namespace, instanceName],
     queryFn: () => getStatus(pluginFetch, k8sCluster, namespace, instanceName),
     refetchInterval: 30_000,
+  });
+
+  // Held here, so its result stays through the History view and a status
+  // that fails to load.
+  const click = useMutation({
+    mutationFn: () => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
+    // Offline it fails at once: paused, it would be sent later by itself.
+    networkMode: 'always',
+    // Not awaited: the result shows at once.
+    onSettled: () => void query.refetch(),
   });
 
   if (query.isPending) {
@@ -285,7 +309,7 @@ export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }:
       </Box>
     );
   }
-  if (query.isError) {
+  if (query.isLoadingError) {
     return (
       <Alert severity="error" sx={{ m: 2 }}>
         The DBTrail tab could not load: {query.error.message}
@@ -306,10 +330,18 @@ export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }:
         <Tab value="status" label="Status" />
         <Tab value="history" label="History" />
       </Tabs>
+      {query.isError ? (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          The state could not be read again, so what is below may be old: {query.error.message}
+        </Alert>
+      ) : null}
       {view === 'status' ? (
         <Stack spacing={2}>
           <CaptureCard status={status} />
-          <DBTrailCard status={status} />
+          <DBTrailCard
+            status={status}
+            action={<TurnOn status={status} click={click} reading={query.isFetching} />}
+          />
         </Stack>
       ) : (
         <HistoryView

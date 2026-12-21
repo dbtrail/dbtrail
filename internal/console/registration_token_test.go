@@ -522,8 +522,8 @@ func TestRegistrationTokenCreate(t *testing.T) {
 		}
 		dsn := onlyEntry(t, srv).SourceDSN
 		u, err := url.Parse(dsn)
-		if err != nil || u.Hostname() != "pg.shop.svc" || u.RawQuery != "" {
-			t.Errorf("saved %q, want host pg.shop.svc and no query", dsn)
+		if err != nil || u.Hostname() != "pg.shop.svc" || u.Path != "/app?host=evil.com" || u.RawQuery != "sslmode=require" {
+			t.Errorf("saved %q, want host pg.shop.svc and only sslmode=require as the query", dsn)
 		}
 	})
 	refused := []struct{ name, body, want string }{
@@ -904,5 +904,140 @@ func TestRegistrationTokenOutcomesAreLogged(t *testing.T) {
 	evs := sink.all()[before:]
 	if len(evs) != 1 || evs[0].Action != "authz.denied" || evs[0].Actor != registrationTokenActor || evs[0].Detail["reason"] != reasonRegistrationSourceRefused {
 		t.Errorf("audit events = %+v, want one authz.denied by %q with reason %q", evs, registrationTokenActor, reasonRegistrationSourceRefused)
+	}
+}
+
+// A PostgreSQL source added with the registration token is stored with
+// sslmode=require; one added with the access token is stored as before, and
+// so are MySQL sources.
+func TestRegistrationTokenPostgresRequiresTLS(t *testing.T) {
+	const pg = `{"name":"x","flavor":"postgres","source_host":"PG.shop.svc","source_user":"re pl","source_password":"p@ss/w%rd ?&=","source_database":"app","source_slot":"s","source_publication":"p"}`
+	stored := func(token, body string) string {
+		t.Helper()
+		srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+		if rec := regDo(t, srv, "POST", "/api/servers", token, body); rec.Code != http.StatusCreated {
+			t.Fatalf("code=%d %s", rec.Code, rec.Body)
+		}
+		return onlyEntry(t, srv).SourceDSN
+	}
+	dsn := stored(regTestToken, pg)
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, _ := u.User.Password()
+	if u.RawQuery != "sslmode=require" || u.Host != "PG.shop.svc:5432" || u.Path != "/app" || u.User.Username() != "re pl" || pw != "p@ss/w%rd ?&=" {
+		t.Errorf("stored %q", dsn)
+	}
+	if host, port, err := pgSourceHost(dsn); err != nil || host != "PG.shop.svc" || port != "5432" {
+		t.Errorf("pgSourceHost: %q %q %v", host, port, err)
+	}
+	if err := registrationSourceRefusal(FlavorPostgres, dsn); err != nil {
+		t.Errorf("a start would refuse what the add stored: %v", err)
+	}
+	repl, err := PGReplDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ru, _ := url.Parse(repl); ru.Query().Get("sslmode") != "require" || ru.Query().Get("replication") != "database" {
+		t.Errorf("replication DSN %q", repl)
+	}
+	// The access token: as before, with no mode of its own.
+	if dsn := stored(monTestAccess, pg); strings.Contains(dsn, "sslmode") {
+		t.Errorf("access token stored %q", dsn)
+	}
+	const my = `{"name":"x","source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	if a, b := stored(regTestToken, my), stored(monTestAccess, my); a != b || strings.Contains(a, "sslmode") {
+		t.Errorf("mysql stored %q and %q", a, b)
+	}
+	if got, err := requirePGTLS("postgres://u:p@h.n.svc/db?sslmode=disable&application_name=x"); err != nil || got != "postgres://u:p@h.n.svc/db?application_name=x&sslmode=require" {
+		t.Errorf("%q %v", got, err)
+	}
+	if got, err := requirePGTLS(""); got != "" || err != nil {
+		t.Errorf("empty: %q %v", got, err)
+	}
+	if _, err := requirePGTLS("postgres://u:s3cret@h:%zz/db"); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("unreadable: %v", err)
+	}
+}
+
+// The bodies the OpenEverest plugin sends (registrationFor in
+// integrations/openeverest/backend/turnon.go, pinned there by
+// TestTurnOnMySQL, TestTurnOnMariaDBFlavor and TestTurnOnPostgres): each is
+// accepted, and stored so that the capture connects over TLS.
+func TestRegistrationTokenTakesThePluginsBodies(t *testing.T) {
+	for _, tc := range []struct{ flavor, body, sslMode string }{
+		{"mysql", `{"name":"db.ns","flavor":"mysql","source_host":"db-haproxy.ns.svc","source_port":"3306","source_user":"root","source_password":"secret-pw","ssl_mode":"required"}`, "required"},
+		{"mariadb", `{"name":"db.ns","flavor":"mariadb","source_host":"db.ns.svc","source_port":"3306","source_user":"root","source_password":"secret-pw","ssl_mode":"required"}`, "required"},
+		{"postgres", `{"name":"db.ns","flavor":"postgres","source_host":"db-rw.ns.svc","source_port":"5432","source_user":"postgres","source_password":"pg-secret-pw","source_database":"My-Shop","source_slot":"bintrail_my_shop","source_publication":"shop_pub"}`, ""},
+	} {
+		srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+		rec := regDo(t, srv, "POST", "/api/servers", regTestToken, tc.body)
+		if rec.Code != http.StatusCreated {
+			t.Errorf("%s: code=%d %s", tc.flavor, rec.Code, rec.Body)
+			continue
+		}
+		e := onlyEntry(t, srv)
+		if e.Name != "db.ns" || e.Flavor != tc.flavor || e.SSLMode != tc.sslMode {
+			t.Errorf("%s: stored name %q, flavor %q, ssl_mode %q", tc.flavor, e.Name, e.Flavor, e.SSLMode)
+		}
+		if tc.flavor == "postgres" {
+			u, err := url.Parse(e.SourceDSN)
+			if err != nil || u.Query().Get("sslmode") != "require" || u.Path != "/My-Shop" || e.SourceSlot != "bintrail_my_shop" || e.SourcePublication != "shop_pub" {
+				t.Errorf("postgres: %v, slot %q, publication %q", err, e.SourceSlot, e.SourcePublication)
+			}
+		}
+		// The names the plugin reads of the server it added.
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"id", "name", "flavor", "source_host", "source_port"} {
+			if s, _ := out[k].(string); s == "" {
+				t.Errorf("%s: no %s in %s", tc.flavor, k, rec.Body)
+			}
+		}
+	}
+}
+
+// The JSON names the OpenEverest plugin reads of a start DBTrail's checks
+// stopped (startAnswer in integrations/openeverest/backend/turnon.go).
+func TestMonitorStartAnswerKeepsThePluginsNames(t *testing.T) {
+	ctrl := &stubMonitorCtrl{status: MonitorStatus{State: "stopped"}, report: &DoctorReport{
+		Failed: 1, Warnings: 1, Optional: 1, FixBlock: "CREATE PUBLICATION p;", FixNotes: []string{"note"},
+		Checks: []DoctorCheck{
+			{Name: "Grants", Status: "fail", Detail: "d", Remediation: "r"},
+			{Name: "Primary keys", Status: "warn", Detail: "t has none"},
+			{Name: "Statement text", Status: "warn", Optional: true},
+		},
+	}}
+	srv, id := newRegistrationServer(t, ctrl)
+	rec := regDo(t, srv, "POST", "/api/servers/"+id+"/monitor/start", regTestToken, "{}")
+	if rec.Code != http.StatusOK || len(ctrl.started) != 0 {
+		t.Fatalf("%d %s, started %v", rec.Code, rec.Body, ctrl.started)
+	}
+	var out struct {
+		Started *bool
+		Doctor  map[string]json.RawMessage
+		Monitor map[string]any
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	var checks []map[string]any
+	if err := json.Unmarshal(out.Doctor["checks"], &checks); err != nil || len(checks) != 3 {
+		t.Fatalf("checks: %v in %s", err, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"started":false`) || string(out.Doctor["fix_block"]) != `"CREATE PUBLICATION p;"` || string(out.Doctor["fix_notes"]) != `["note"]` {
+		t.Errorf("answer %s", rec.Body)
+	}
+	if c := checks[0]; c["name"] != "Grants" || c["status"] != "fail" || c["detail"] != "d" || c["remediation"] != "r" {
+		t.Errorf("failed check %v", c)
+	}
+	if checks[1]["status"] != "warn" || checks[1]["optional"] != nil || checks[2]["optional"] != true {
+		t.Errorf("warnings %v and %v", checks[1], checks[2])
+	}
+	if out.Monitor["state"] != "stopped" {
+		t.Errorf("monitor %v", out.Monitor)
 	}
 }
