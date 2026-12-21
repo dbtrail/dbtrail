@@ -36,8 +36,8 @@ published with.
 - It reads DBTrail with DBTrail's read-only monitoring token, on two GET
   requests: the server list and one server's capture state.
 - Turn on DBTrail is off unless `dbtrail.registrationTokenSecret` is set. Then
-  anyone who may read a database's connection details can turn on its capture,
-  and DBTrail stores that account's password.
+  a user who may read an instance's connection details and update it can turn on
+  its capture, and DBTrail stores that account's password.
 
 ## Install
 

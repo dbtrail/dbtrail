@@ -7,6 +7,7 @@ import {
   turnOn,
   turnOnConfirmText,
   turnOnOffer,
+  turnOnNotAllowedText,
   turnOnOffText,
   turnOnRefusedText,
   TurnOnResponse,
@@ -91,6 +92,12 @@ export const TurnOn = ({ pluginFetch, instance, status, refresh }: Props) => {
     action = (
       <Typography variant="body2" color="text.secondary">
         {turnOnOffText(status.turn_on?.problem)}
+      </Typography>
+    );
+  } else if (offer === 'not-allowed') {
+    action = (
+      <Typography variant="body2" color="text.secondary">
+        {turnOnNotAllowedText(status.turn_on?.not_allowed ?? '')}
       </Typography>
     );
   } else if (offer === 'refused') {

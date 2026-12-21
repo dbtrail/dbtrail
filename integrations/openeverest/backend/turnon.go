@@ -6,7 +6,8 @@ package main
 // DBTrail connects with the account OpenEverest publishes in the instance's
 // connection details, and stores its password. The plugin reads those with
 // the user's own OpenEverest token, sends them to DBTrail once and keeps
-// nothing. The browser names the instance and nothing else: the request to
+// nothing. The user must be allowed to update the instance in OpenEverest
+// (permission.go). The browser names the instance and nothing else: the request to
 // DBTrail is built here from what OpenEverest publishes.
 //
 // Pressing twice makes one server. The plugin looks for the database in
@@ -60,6 +61,10 @@ type turnOnView struct {
 	Configured bool `json:"configured"`
 	// Problem says why a registration token that was given is not used.
 	Problem string `json:"problem,omitempty"`
+	// NotAllowed says why this user may not turn DBTrail on for this
+	// database: OpenEverest does not let them update it, or that could not
+	// be checked. It covers starting a server DBTrail has, too.
+	NotAllowed string `json:"not_allowed,omitempty"`
 	// Refusal says why this database cannot be added from the tab. A
 	// server DBTrail already has can still be started.
 	Refusal string `json:"refusal,omitempty"`
@@ -75,9 +80,13 @@ type turnOnView struct {
 
 // turnOnState is the button's part of the status answer. conn is nil when
 // the user may not read the connection details, or they could not be read.
-func (s *server) turnOnState(ref instanceRef, provider, family string, in *instance, conn *connection) turnOnView {
+func (s *server) turnOnState(ctx context.Context, token string, ref instanceRef, provider, family string, in *instance, conn *connection) turnOnView {
 	v := turnOnView{Configured: s.registration != nil, Problem: s.registrationProblem}
 	if s.registration == nil || s.dbtrail == nil || conn == nil || ref.k8sCluster != s.k8sCluster || (s.family != "" && s.family != family) {
+		return v
+	}
+	if err := s.mayTurnOn(ctx, token, ref); err != nil {
+		v.NotAllowed = refusalText(err)
 		return v
 	}
 	reg, refusal := s.registrationFor(ref, provider, family, in, conn)
@@ -296,7 +305,8 @@ func (s *server) registrationFor(ref instanceRef, provider, family string, in *i
 			return refuse("OpenEverest publishes no database name for this instance, and DBTrail records one PostgreSQL database per server. " +
 				"Add it with dbtrail server add -d <database>")
 		}
-		// No ssl_mode: DBTrail refuses it for PostgreSQL.
+		// No ssl_mode: DBTrail refuses it for PostgreSQL, and requires TLS
+		// for every PostgreSQL source its registration token adds.
 		r.Flavor, r.Database, r.Slot, r.Publication = "postgres", conn.Database, slotName(conn.Database), s.publication
 	default:
 		if proxy := mysqlProxy(in, service); proxy != "" {
@@ -573,8 +583,9 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	resp, err := s.turnOn(ctx, token, ref)
-	where := fmt.Sprintf("turn on: %s/%s/%s", ref.k8sCluster, ref.namespace, ref.name)
+	user := "a user OpenEverest did not confirm"
+	resp, err := s.turnOn(ctx, token, ref, &user)
+	where := fmt.Sprintf("turn on: %s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, user)
 	if err != nil {
 		// Worded for the tab, without the password.
 		log.Printf("%s: %v", where, err)
@@ -586,7 +597,8 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *server) turnOn(ctx context.Context, token string, ref instanceRef) (turnOnResponse, error) {
+// turnOn runs one click. It sets user once OpenEverest accepted the token.
+func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user *string) (turnOnResponse, error) {
 	var none turnOnResponse
 	fail := func(status int, format string, a ...any) (turnOnResponse, error) {
 		return none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
@@ -604,6 +616,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef) (tur
 	if err != nil {
 		return none, err
 	}
+	*user = tokenSubject(token)
 	provider := strings.TrimSpace(in.Spec.ProviderRef.Name)
 	family := providerFamily(provider)
 	switch {
@@ -621,7 +634,11 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef) (tur
 	if err != nil {
 		return none, err
 	}
-	// Only a user who may read the connection details gets this far, so no
+	// One check for the add and the start, before DBTrail is called at all.
+	if err := s.mayTurnOn(ctx, token, ref); err != nil {
+		return none, err
+	}
+	// Only a user who may turn it on gets this far, so no
 	// one else can hold an instance's turn.
 	if !s.turnOns.begin(ref) {
 		return fail(http.StatusConflict, "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded")

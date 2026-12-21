@@ -68,9 +68,9 @@ dbtrail:
   # token, a copy of the key registration-token of the Secret of DBTrail's
   # chart. With it the tab has a "Turn on DBTrail" button: it adds the database
   # to DBTrail with the account OpenEverest publishes for it, whose password
-  # DBTrail then stores, and starts recording it. Empty name: no button. Anyone
-  # who may read a database's connection details can press it; see the README
-  # before setting it.
+  # DBTrail then stores, and starts recording it. Empty name: no button. A user
+  # who may read a database's connection details and update it in OpenEverest can
+  # press it; see the README before setting it.
   registrationTokenSecret:
     name: ""
     key: registration-token

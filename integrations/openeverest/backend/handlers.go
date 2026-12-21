@@ -238,7 +238,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	resp := statusResponse{Provider: strings.TrimSpace(in.Spec.ProviderRef.Name)}
 	resp.History = s.historyState()
-	resp.TurnOn = s.turnOnState(instanceRef{}, "", "", nil, nil)
+	resp.TurnOn = s.turnOnState(ctx, token, instanceRef{}, "", "", nil, nil)
 	resp.Family = providerFamily(resp.Provider)
 	resp.Supported = resp.Family != ""
 	resp.Capture.Checks = []check{}
@@ -271,7 +271,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
 	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
-	resp.TurnOn = s.turnOnState(ref, resp.Provider, resp.Family, in, conn)
+	resp.TurnOn = s.turnOnState(ctx, token, ref, resp.Provider, resp.Family, in, conn)
 	writeJSON(w, http.StatusOK, resp)
 }
 

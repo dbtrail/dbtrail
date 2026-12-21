@@ -59,6 +59,9 @@ describe('turnOnOffer', () => {
     ['an error (DBTrail does not answer, the account is known)', change({ error: 'x' }), 'none'],
     ['refused', change({}, { refusal: 'no' }), 'refused'],
     ['refused, but already there and stopped', { ...present('stopped'), turn_on: { configured: true, refusal: 'no' } }, 'start'],
+    ['not allowed', change({}, { account: undefined, not_allowed: 'no' }), 'not-allowed'],
+    ['not allowed, there and stopped', { ...present('stopped'), turn_on: { configured: true, not_allowed: 'no' } }, 'not-allowed'],
+    ['not allowed, and running', { ...present('running'), turn_on: { configured: true, not_allowed: 'no' } }, 'none'],
     ['off', change({}, { configured: false }), 'off'],
     ['off and running', { ...present('running'), turn_on: { configured: false } }, 'none'],
     ['no account', change({}, { account: undefined }), 'none'],
@@ -120,7 +123,7 @@ describe('Turn on DBTrail', () => {
     const text = t.el.textContent ?? '';
     expect(text).toContain('DBTrail will connect to db-haproxy.ns.svc:3306 with the account root, the one OpenEverest publishes');
     expect(text).toContain('will keep its password');
-    expect(text).toContain("over TLS only, without checking the server's certificate");
+    expect(text).toContain("over TLS only, and does not check the server's certificate");
     expect(t.posts()).toEqual([]);
     console.log(`confirm: ${text}`);
 
@@ -170,7 +173,7 @@ describe('Turn on DBTrail', () => {
     const before = t.el.textContent ?? '';
     expect(before).toContain('DBTrail creates the replication slot bintrail_shop');
     expect(before).toContain('The publication bintrail_pub must already exist');
-    expect(before).toContain('without encryption when it does not');
+    expect(before).toContain("over TLS only, and does not check the server's certificate");
     await t.click('Confirm and turn on');
     const text = t.el.textContent ?? '';
     for (const want of [
@@ -190,8 +193,8 @@ describe('Turn on DBTrail', () => {
     console.log(`failed checks: ${text}`);
     // The second time it is there: the saved account is used.
     await t.click('Turn on DBTrail');
-    expect(t.el.textContent).toContain('already has this database as db.ns');
-    expect(t.el.textContent).toContain('already saved in DBTrail');
+    expect(t.el.textContent).toContain('has this database as db.ns, and its capture is stopped: somebody stopped it, or it never started. This starts it again.');
+    expect(t.el.textContent).toContain('password and TLS mode already saved in it');
   });
 
   it('shows an error from the plugin and reads the status again', async () => {
@@ -210,6 +213,19 @@ describe('Turn on DBTrail', () => {
     await act(async () => root?.unmount());
     const p = await open([{ ...absent(), turn_on: { configured: false, problem: 'the registration token is empty' } }]);
     expect(p.el.textContent).toContain('Turn on DBTrail is off: the registration token is empty.');
+  });
+
+  it('not allowed: says why, with no button', async () => {
+    const t = await open([{ ...absent(), turn_on: { configured: true, not_allowed: 'you do not have the permission' } }]);
+    expect(t.el.textContent).toContain('You cannot turn on DBTrail for this database: you do not have the permission.');
+    expect(t.button('Turn on DBTrail')).toBeUndefined();
+  });
+
+  it('a capture that gave up is told apart from a stopped one', async () => {
+    const t = await open([present('failed')]);
+    await t.click('Turn on DBTrail');
+    expect(t.el.textContent).toContain('stopped retrying its capture after it failed. This starts it again.');
+    expect(t.el.textContent).not.toContain('somebody stopped it');
   });
 
   it('refused: says why, with no button', async () => {

@@ -507,6 +507,9 @@ export const keyOnlyText =
 export interface TurnOnState {
   configured: boolean;
   problem?: string;
+  // Why this user may not turn DBTrail on for this database, added already
+  // or not: OpenEverest does not let them update it.
+  not_allowed?: string;
   // Why this database cannot be added from the tab.
   refusal?: string;
   // What DBTrail would connect with and to. The password is never sent here.
@@ -543,10 +546,11 @@ export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef): Promis
 
 // turnOnOffer is what the DBTrail card shows about the button: 'add' for a
 // database DBTrail does not have, 'start' for one it has and does not record
-// (stopped, or failed with no retry of its own), 'refused' and 'off' for a
+// (stopped, or failed with no retry of its own), 'not-allowed', 'refused' and
+// 'off' for a
 // line that says why there is no button, and 'none' when the card already
 // says what is wrong, or nothing is.
-export const turnOnOffer = (status: StatusResponse): 'add' | 'start' | 'refused' | 'off' | 'none' => {
+export const turnOnOffer = (status: StatusResponse): 'add' | 'start' | 'not-allowed' | 'refused' | 'off' | 'none' => {
   const d = status.dbtrail;
   const t = status.turn_on;
   if (!t || !status.supported || !d.configured || d.other_family || d.other_cluster || d.ambiguous || d.error) return 'none';
@@ -557,6 +561,7 @@ export const turnOnOffer = (status: StatusResponse): 'add' | 'start' | 'refused'
     offer = 'start';
   }
   if (!t.configured) return 'off';
+  if (t.not_allowed) return 'not-allowed';
   if (offer === 'start') return 'start';
   if (t.refusal) return 'refused';
   return t.account ? 'add' : 'none';
@@ -567,6 +572,8 @@ export const turnOnOffText = (problem?: string): string =>
     ? `Turn on DBTrail is off: ${problem}.`
     : 'To add this database from here, set dbtrail.registrationTokenSecret in the plugin (see its README).';
 
+export const turnOnNotAllowedText = (why: string): string => `You cannot turn on DBTrail for this database: ${why}.`;
+
 export const turnOnRefusedText = (refusal: string): string => `This database cannot be added from here: ${refusal}.`;
 
 // turnOnConfirmText is what the user reads before the click that does it:
@@ -575,22 +582,24 @@ export const turnOnRefusedText = (refusal: string): string => `This database can
 export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'): string[] => {
   const t = status.turn_on;
   if (offer === 'start') {
+    const server = status.dbtrail.server;
     return [
-      `DBTrail already has this database as ${status.dbtrail.server?.name ?? ''}. It checks the database and starts recording it, ` +
-        'with the account and password already saved in DBTrail.',
+      // DBTrail answers the same for both, so the text names both.
+      server?.state === 'stopped'
+        ? `DBTrail has this database as ${server.name}, and its capture is stopped: somebody stopped it, or it never started. This starts it again.`
+        : `DBTrail has this database as ${server?.name ?? ''}, and stopped retrying its capture after it failed. This starts it again.`,
+      'DBTrail checks the database first, and connects with the address, account, password and TLS mode already saved in it.',
     ];
   }
   const lines = [
     `DBTrail will connect to ${t?.address} with the account ${t?.account}, the one OpenEverest publishes for this database, ` +
       'and will keep its password. The plugin does not store it.',
+    "It connects over TLS only, and does not check the server's certificate.",
   ];
   if (status.family === 'postgres') {
     lines.push(
-      'It connects over TLS when the server offers it, without checking its certificate, and without encryption when it does not.',
       `DBTrail creates the replication slot ${t?.slot} on the database. The publication ${t?.publication} must already exist: DBTrail does not create it.`
     );
-  } else {
-    lines.push("It connects over TLS only, without checking the server's certificate.");
   }
   lines.push('It then checks the database and records its changes from that moment on.');
   return lines;

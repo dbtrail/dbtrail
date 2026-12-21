@@ -39,6 +39,10 @@ type fakeEverest struct {
 	components any
 	// instStatus, when set, is the instance's answer.
 	instStatus int
+	// perms is the whole answer to GET /v1/permissions (every action on every
+	// instance when empty), permStatus its status when set.
+	perms      string
+	permStatus int
 	// seen is the token of the last request that reached it.
 	seen atomic.Value
 }
@@ -61,6 +65,20 @@ func (f *fakeEverest) handler() http.Handler {
 		}
 		return true
 	}
+	mux.HandleFunc("GET /v1/permissions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+f.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if f.permStatus != 0 {
+			w.WriteHeader(f.permStatus)
+		}
+		if f.perms == "" {
+			_, _ = w.Write([]byte(`{"enabled":true,"permissions":[["alice","instances","*","*/*/*"]]}`))
+			return
+		}
+		_, _ = w.Write([]byte(f.perms))
+	})
 	mux.HandleFunc("GET /v1/clusters/{cluster}/namespaces/ns/instances/db", func(w http.ResponseWriter, r *http.Request) {
 		if !ok(w, r) {
 			return

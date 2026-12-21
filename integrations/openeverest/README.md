@@ -26,7 +26,8 @@ still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/34
 
 ```
 OpenEverest UI (DBTrail tab) -> everest-server (plugin proxy, user's token) -> plugin backend
-plugin backend -> Everest API, as the user: the Instance, and its connection details
+plugin backend -> Everest API, as the user: the Instance, and its connection details,
+                  and, for Turn on DBTrail, the user's own permissions
 plugin backend -> the database: its settings (read only)
 plugin backend -> DBTrail's web interface, with its read-only monitoring token:
                   GET /api/servers, GET /api/servers/{id}/monitor
@@ -233,7 +234,9 @@ then:
    being recorded: fix it and press again.
 
 Pressing twice does not add the database twice. A server DBTrail already has
-for it, stopped or given up on, is started with the account saved in it.
+for it, stopped or given up on, is started with the settings saved in it.
+DBTrail does not tell a server somebody stopped from one that never started,
+so the confirmation says the capture is stopped and that this starts it again.
 
 **The account.** DBTrail connects with the account OpenEverest publishes in the
 connection details, which is usually the administrator, and keeps its password.
@@ -245,16 +248,21 @@ DBTrail once, does not store it, and never logs it or shows it.
 - The address must be a Kubernetes service name. The plugin completes a bare
   name with the instance's namespace, and refuses an IP address or another
   domain.
-- On MySQL and MariaDB it requires TLS (`ssl_mode` `required`) and does not
-  check the server's certificate. A server without TLS is not added.
+- It connects over TLS only: `ssl_mode` `required` on MySQL and MariaDB,
+  `sslmode=require` on PostgreSQL. A server without TLS is not recorded: on
+  MySQL and MariaDB it is not added, and on PostgreSQL it is added, with its
+  password, and left stopped with the failed check shown.
+  **Neither checks the server's certificate**, so they protect against someone
+  who only listens, not against someone in the middle. This is less than the
+  plugin's own checks do by default (`databaseTLS: verify`), and the plugin has
+  no way yet to hand DBTrail the CA. To verify the certificate, add the
+  database in DBTrail's web interface instead: with the TLS mode `verify-ca`
+  and the CA file on MySQL and MariaDB, or with an address that carries
+  `sslmode=verify-full&sslrootcert=<file>` on PostgreSQL.
 - An XtraDB Cluster is recorded through its HAProxy Service, as in
   [DBTrail's Kubernetes docs](../../docs/kubernetes.md#add-it-and-take-the-first-copy).
   Behind ProxySQL, MySQL Router or a proxy the plugin cannot identify, it
   refuses: recording through those is not tested.
-- On PostgreSQL DBTrail uses TLS when the server offers it, without checking
-  its certificate, and **connects without encryption when the server does not
-  offer it**. A server added by its fields has no way to ask for more. To
-  require TLS, add it by hand with a `postgres://` URL that has `sslmode=`.
 - On a Percona PostgreSQL instance with pgBouncer it adds the primary,
   `<name>-primary.<namespace>.svc`, never the pooler. When the plugin cannot
   tell whether the address is a pooler, it refuses.
@@ -288,15 +296,21 @@ If the first command prints nothing, DBTrail's Secret has no such key. A token
 that is empty, has a space inside, or equals the monitoring or the history
 token is not used: the tab says why, and everything else keeps working.
 
-**The risk.** Anyone who may read a database's connection details in
-OpenEverest (`read-connection`) can press the button for it. DBTrail then
-stores that account's password and the change history, row values included, of
-every database the account can read on that server (on PostgreSQL, of the one
-database it names), and whoever can open DBTrail can read them. OpenEverest
-has no permission of its own for this. The
-token itself, outside the plugin, adds any database of the cluster to DBTrail
-for someone who has a login on it; it reads no row data. Keep it in a Secret
-only the plugin reads.
+**Who may press it.** A user who may read the database's connection details
+(`read-connection`) and update it (`update`) in OpenEverest. The plugin asks
+OpenEverest for the user's own permissions (`GET /v1/permissions`, with their
+token) before it calls DBTrail to add or start anything, and refuses when the
+answer does not come or cannot be read. Without `update` the tab says so and
+shows no button. OpenEverest running without RBAC lets every user do both.
+Each click writes one line to the plugin's log: the user the token names, the
+database, and how it ended.
+
+**The risk.** DBTrail stores that account's password and the change history,
+row values included, of every database the account can read on that server (on
+PostgreSQL, of the one database it names), and whoever can open DBTrail can
+read them. The token itself, outside the plugin, adds any database of the
+cluster to DBTrail for someone who has a login on it; it reads no row data.
+Keep it in a Secret only the plugin reads.
 
 A click has 25 seconds. When DBTrail takes longer (a server with many
 databases, or a slow one), the tab says the database may have been added:

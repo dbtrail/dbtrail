@@ -522,8 +522,8 @@ func TestRegistrationTokenCreate(t *testing.T) {
 		}
 		dsn := onlyEntry(t, srv).SourceDSN
 		u, err := url.Parse(dsn)
-		if err != nil || u.Hostname() != "pg.shop.svc" || u.RawQuery != "" {
-			t.Errorf("saved %q, want host pg.shop.svc and no query", dsn)
+		if err != nil || u.Hostname() != "pg.shop.svc" || u.Path != "/app?host=evil.com" || u.RawQuery != "sslmode=require" {
+			t.Errorf("saved %q, want host pg.shop.svc and only sslmode=require as the query", dsn)
 		}
 	})
 	refused := []struct{ name, body, want string }{
@@ -904,5 +904,59 @@ func TestRegistrationTokenOutcomesAreLogged(t *testing.T) {
 	evs := sink.all()[before:]
 	if len(evs) != 1 || evs[0].Action != "authz.denied" || evs[0].Actor != registrationTokenActor || evs[0].Detail["reason"] != reasonRegistrationSourceRefused {
 		t.Errorf("audit events = %+v, want one authz.denied by %q with reason %q", evs, registrationTokenActor, reasonRegistrationSourceRefused)
+	}
+}
+
+// A PostgreSQL source added with the registration token is stored with
+// sslmode=require; one added with the access token is stored as before, and
+// so are MySQL sources.
+func TestRegistrationTokenPostgresRequiresTLS(t *testing.T) {
+	const pg = `{"name":"x","flavor":"postgres","source_host":"PG.shop.svc","source_user":"re pl","source_password":"p@ss/w%rd ?&=","source_database":"app","source_slot":"s","source_publication":"p"}`
+	stored := func(token, body string) string {
+		t.Helper()
+		srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+		if rec := regDo(t, srv, "POST", "/api/servers", token, body); rec.Code != http.StatusCreated {
+			t.Fatalf("code=%d %s", rec.Code, rec.Body)
+		}
+		return onlyEntry(t, srv).SourceDSN
+	}
+	dsn := stored(regTestToken, pg)
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, _ := u.User.Password()
+	if u.RawQuery != "sslmode=require" || u.Host != "PG.shop.svc:5432" || u.Path != "/app" || u.User.Username() != "re pl" || pw != "p@ss/w%rd ?&=" {
+		t.Errorf("stored %q", dsn)
+	}
+	if host, port, err := pgSourceHost(dsn); err != nil || host != "PG.shop.svc" || port != "5432" {
+		t.Errorf("pgSourceHost: %q %q %v", host, port, err)
+	}
+	if err := registrationSourceRefusal(FlavorPostgres, dsn); err != nil {
+		t.Errorf("a start would refuse what the add stored: %v", err)
+	}
+	repl, err := PGReplDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ru, _ := url.Parse(repl); ru.Query().Get("sslmode") != "require" || ru.Query().Get("replication") != "database" {
+		t.Errorf("replication DSN %q", repl)
+	}
+	// The access token: as before, with no mode of its own.
+	if dsn := stored(monTestAccess, pg); strings.Contains(dsn, "sslmode") {
+		t.Errorf("access token stored %q", dsn)
+	}
+	const my = `{"name":"x","source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	if a, b := stored(regTestToken, my), stored(monTestAccess, my); a != b || strings.Contains(a, "sslmode") {
+		t.Errorf("mysql stored %q and %q", a, b)
+	}
+	if got, err := requirePGTLS("postgres://u:p@h.n.svc/db?sslmode=disable&application_name=x"); err != nil || got != "postgres://u:p@h.n.svc/db?application_name=x&sslmode=require" {
+		t.Errorf("%q %v", got, err)
+	}
+	if got, err := requirePGTLS(""); got != "" || err != nil {
+		t.Errorf("empty: %q %v", got, err)
+	}
+	if _, err := requirePGTLS("postgres://u:s3cret@h:%zz/db"); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("unreadable: %v", err)
 	}
 }
