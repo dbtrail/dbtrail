@@ -1,13 +1,17 @@
 // Command plugin-dbtrail is the backend of the DBTrail plugin for
 // OpenEverest: it serves the plugin's UI bundle and, for one database
-// OpenEverest runs, whether DBTrail can capture it and whether it does, and,
-// with DBTrail's history token, its recent changes and the SQL that undoes
-// some of them.
+// OpenEverest runs, whether DBTrail can capture it and whether it does. With
+// DBTrail's history token it also serves its recent changes and the SQL that
+// undoes some of them, and with DBTrail's registration token it adds the
+// database to DBTrail and starts recording it when a user asks (turnon.go).
 //
-// It only reads: the database's settings, DBTrail's capture state with its
+// It reads the database's settings, DBTrail's capture state with its
 // read-only monitoring token, and, when a history token is set, the change
-// history and generated undo SQL. It runs no SQL on the database, changes
-// nothing in DBTrail, and holds no Kubernetes credentials.
+// history and generated undo SQL. Adding a database and starting its capture is
+// all it changes in DBTrail, and only with a registration token. It changes
+// nothing in the database itself (on PostgreSQL, DBTrail then creates its
+// replication slot there), stores no password, and holds no Kubernetes
+// credentials.
 package main
 
 import (
@@ -71,6 +75,7 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/history/events", s.handleHistoryEvents)
 	mux.HandleFunc("POST /api/history/undo", s.handleHistoryUndo)
+	mux.HandleFunc("POST /api/turn-on", s.handleTurnOn)
 	return mux
 }
 
@@ -164,9 +169,26 @@ func config() (*server, error) {
 			log.Printf("history view off: %s", problem)
 			s.historyProblem = problem
 		}
-	} else if _, present := os.LookupEnv("DBTRAIL_HISTORY_TOKEN"); present {
-		log.Printf("history view off: %s", errHistoryOff)
-		s.historyProblem = errHistoryOff.Error()
+		if value, present := os.LookupEnv("DBTRAIL_REGISTRATION_TOKEN"); present {
+			registration, problem := registrationToken(value, present, token, os.Getenv("DBTRAIL_HISTORY_TOKEN"))
+			if problem != "" {
+				// Everything else keeps working; the tab says why.
+				log.Printf("turn on DBTrail off: %s", problem)
+				s.registrationProblem = problem
+			} else {
+				s.registration = newRegistrationClient(base, registration)
+				s.registration.namespace, s.registration.release = s.namespace, s.release
+			}
+		}
+	} else {
+		if _, present := os.LookupEnv("DBTRAIL_HISTORY_TOKEN"); present {
+			log.Printf("history view off: %s", errHistoryOff)
+			s.historyProblem = errHistoryOff.Error()
+		}
+		if _, present := os.LookupEnv("DBTRAIL_REGISTRATION_TOKEN"); present {
+			s.registrationProblem = "the plugin has a registration token and no DBTrail to use it with: set dbtrail.url"
+			log.Printf("turn on DBTrail off: %s", s.registrationProblem)
+		}
 	}
 	return s, nil
 }
@@ -184,7 +206,7 @@ func main() {
 		Addr:              addr,
 		Handler:           newMux(s),
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       120 * time.Second,
 	}
 	dbtrailURL := "none"
@@ -210,6 +232,10 @@ func main() {
 	}
 }
 
-// shutdownGrace outlasts one answer; Kubernetes' default
+// writeTimeout is how long the server has to write one answer; every handler's
+// own deadline is under it.
+const writeTimeout = 30 * time.Second
+
+// shutdownGrace outlasts one answer, a turn-on included; Kubernetes' default
 // terminationGracePeriodSeconds (30) outlasts it.
-const shutdownGrace = statusDeadline + 5*time.Second
+const shutdownGrace = 28 * time.Second

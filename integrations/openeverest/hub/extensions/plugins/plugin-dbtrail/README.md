@@ -5,8 +5,11 @@ database instance. The tab shows whether [DBTrail](https://dbtrail.com)
 records that database, the state of that capture, and which database
 settings capture needs.
 
-It only reads. It changes nothing in the database and nothing in DBTrail,
-and its pod holds no Kubernetes credentials.
+By default it only reads. In releases after 0.173.0, with DBTrail's optional
+registration token, it also has a button that adds the database to DBTrail and
+starts recording it, with the account OpenEverest publishes for that database.
+The plugin changes nothing in the database, and its pod holds no Kubernetes
+credentials.
 
 > Prototype for OpenEverest 2.0.0-alpha.1, whose plugin API can still change.
 
@@ -32,6 +35,9 @@ published with.
   connection details they may read (`read-connection`).
 - It reads DBTrail with DBTrail's read-only monitoring token, on two GET
   requests: the server list and one server's capture state.
+- Turn on DBTrail is off unless `dbtrail.registrationTokenSecret` is set. Then
+  a user who may read an instance's connection details and update it can turn on
+  its capture, and DBTrail stores that account's password.
 
 ## Install
 

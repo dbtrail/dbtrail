@@ -339,3 +339,24 @@ func pgSourceHost(dsn string) (host, port string, err error) {
 	}
 	return h, pt, nil
 }
+
+// requirePGTLS returns a PostgreSQL source URL with sslmode=require. A source
+// given by its fields carries no sslmode, which pgx reads as prefer: it goes
+// on in plain text when the server offers no TLS. The registration token has
+// no field for the mode, and its caller often sends an administrator's
+// account, so its sources are encrypted or not captured. require does not
+// check the server's certificate. PGReplDSN carries it to the replication
+// connection.
+func requirePGTLS(dsn string) (string, error) {
+	if dsn == "" {
+		return "", nil // no source: registrationSourceRefusal says it
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", errors.New("the source address could not be read")
+	}
+	q := u.Query()
+	q.Set("sslmode", "require")
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}

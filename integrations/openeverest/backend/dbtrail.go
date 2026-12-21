@@ -30,6 +30,10 @@ type dbtrailServer struct {
 	SourcePort string `json:"source_port"`
 	// SourceDatabase is the database a PostgreSQL server captures from.
 	SourceDatabase string `json:"source_database"`
+	// PGPortRefused is why DBTrail's PostgreSQL port does not serve the
+	// server ("" when it does): one added with the registration token has no
+	// answer yet to whether the port may forward to it.
+	PGPortRefused string `json:"pg_port_refused"`
 }
 
 // monitorStatus is a server's capture state (GET /api/servers/{id}/monitor).
