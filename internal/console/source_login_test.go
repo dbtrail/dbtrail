@@ -512,7 +512,11 @@ func TestSourceLoginTwoAtOnce(t *testing.T) {
 		rec, _ := postLogin(t, srv, id, regTestToken, loginTestBody)
 		first <- rec.Code
 	}()
-	<-in
+	select {
+	case <-in:
+	case code := <-first:
+		t.Fatalf("the first = %d, before its checks", code)
+	}
 	rec, _ := postLogin(t, srv, id, regTestToken, loginTestBody)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "another change") {
 		t.Errorf("the second = %d %s, want 409", rec.Code, rec.Body)
