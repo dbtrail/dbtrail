@@ -124,9 +124,16 @@ func TestRoutedSession_utf8mb3GeneralCIIsTheRestrictedPath_2917(t *testing.T) {
 		}
 	}
 	const withLiteral = "SELECT status, count(*) FROM t WHERE status = 'x' GROUP BY status"
+	// Since #3718 the copy answers this one too: its only literal is ASCII
+	// and the GROUP BY reads a column. What the collation can still change
+	// stays on MySQL.
+	if got := firstCell(t, rig.run(t, withLiteral)); got != "copy" {
+		t.Errorf("%q answered by %s (%s), want the copy since #3718\n%s", withLiteral, got, rig.last(), rig.logs.String())
+	}
+	const nonASCII = "SELECT status, count(*) FROM t WHERE status = 'señal' GROUP BY status"
 	calls := rig.f.calls
-	if got := firstCell(t, rig.run(t, withLiteral)); got != "mysql" || rig.last() != "mysql/session_differs" {
-		t.Errorf("%q answered by %s (%s), want mysql/session_differs", withLiteral, got, rig.last())
+	if got := firstCell(t, rig.run(t, nonASCII)); got != "mysql" || rig.last() != "mysql/session_differs" {
+		t.Errorf("%q answered by %s (%s), want mysql/session_differs", nonASCII, got, rig.last())
 	}
 	if rig.f.calls != calls {
 		t.Error("the copy was asked")

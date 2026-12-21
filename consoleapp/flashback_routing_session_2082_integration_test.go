@@ -105,6 +105,11 @@ const visitsScan = "SELECT side, seen_at, stamped, LENGTH(code), count(*) FROM v
 // connection's collation.
 const visitsScanLiteral = "SELECT side, seen_at, stamped, LENGTH(code), count(*) FROM visits WHERE side <> 'zz' GROUP BY side, seen_at, stamped, code ORDER BY seen_at"
 
+// visitsScanLiteralNonASCII is visitsScanLiteral with a byte outside ASCII in
+// its literal: under a general_ci connection the copy answers the ASCII one
+// (#3718) and MySQL this one.
+const visitsScanLiteralNonASCII = "SELECT side, seen_at, stamped, LENGTH(code), count(*) FROM visits WHERE side <> 'zzé' GROUP BY side, seen_at, stamped, code ORDER BY seen_at"
+
 // The same three rows as primary-key lookups, which MySQL always answers.
 func visitsByLookup(t *testing.T, c *sql.Conn) [][]string {
 	t.Helper()
@@ -482,9 +487,33 @@ func TestIntegrationFlashbackRoutedSessionSettings(t *testing.T) {
 			if strings.Contains(set, "COLLATE") {
 				scan = visitsScanLiteral
 			}
+			if strings.Contains(set, "general_ci") {
+				// #3718: ASCII literals no longer move the statement to
+				// MySQL under general_ci; one outside ASCII still does.
+				scan = visitsScanLiteralNonASCII
+			}
 			if got := connStrings(t, c, scan); sidesOf(got) == "copy" {
 				t.Errorf("after %s the copy answered", set)
 			}
+		}
+		// #3718: under general_ci the copy answers a statement whose literal
+		// is ASCII, and the filter really drops a row (the January visit).
+		// The reference is MySQL itself, not another session of the port.
+		const selective = "SELECT side, seen_at, stamped, LENGTH(code), count(*) FROM visits WHERE seen_at >= '2026-07-01' GROUP BY side, seen_at, stamped, code ORDER BY seen_at"
+		general := rig.conn(t, "")
+		must(t, general, "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci")
+		got := connStrings(t, general, selective)
+		if sidesOf(got) != "copy" {
+			t.Errorf("an ASCII literal under general_ci was answered by %q, want copy", sidesOf(got))
+		}
+		direct := directConn(t, rig.srcDSN)
+		must(t, direct, "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci")
+		onSource := connStrings(t, direct, selective)
+		if len(got) != 2 || len(onSource) != 2 {
+			t.Errorf("the filter did not drop the January visit: the port answered %d rows, the source %d, want 2 each", len(got), len(onSource))
+		}
+		if !reflect.DeepEqual(restOf(got), restOf(onSource)) {
+			t.Errorf("the copy under general_ci answered %v; MySQL itself answered %v", restOf(got), restOf(onSource))
 		}
 		// And the ones the copy reproduces.
 		for _, set := range []string{
@@ -801,10 +830,13 @@ func TestIntegrationFlashbackRoutedSessionMariaDB(t *testing.T) {
 		// LENGTH is a number the collation cannot change (#2918), so the
 		// copy still answers it, and its answer is MySQL's (scan checks).
 		rig.scan(t, d, "copy")
-		// With a string literal, which takes the connection's collation,
-		// MySQL answers.
-		if got := connStrings(t, d, visitsScanLiteral); sidesOf(got) != "live" {
-			t.Errorf("a statement with a string literal under utf8mb4_general_ci was answered by %q, want live", sidesOf(got))
+		// #3718: an ASCII literal no longer takes the statement to MySQL
+		// under general_ci; a byte outside ASCII still does.
+		if got := connStrings(t, d, visitsScanLiteral); sidesOf(got) != "copy" {
+			t.Errorf("an ASCII literal under utf8mb4_general_ci was answered by %q, want copy since #3718", sidesOf(got))
+		}
+		if got := connStrings(t, d, visitsScanLiteralNonASCII); sidesOf(got) != "live" {
+			t.Errorf("a non-ASCII literal under utf8mb4_general_ci was answered by %q, want live", sidesOf(got))
 		}
 	}
 	c := rig.conn(t, "")
