@@ -74,6 +74,14 @@ type routeSession struct {
 	// copy still answers a statement that collation cannot change
 	// (readrouter.CollationFree), and no other.
 	collationDiffers string
+	// collationGeneralCI: the probe answered 11001, the measured behavior of
+	// the _general_ci family (utf8mb4_general_ci, go-sql-driver's and
+	// PyMySQL's default, and utf8mb3_general_ci). The copy then also answers
+	// a statement whose literals are all ASCII where no ordering is decided
+	// between two texts of the connection (readrouter.CollationFreeASCII,
+	// #3718): equality and LIKE between ASCII literals were measured alike
+	// under both collations on MySQL 8.0 and 8.4; ordering was not.
+	collationGeneralCI bool
 	// narrowResults: character_set_results is utf8mb3 (#2917). MySQL sends
 	// every character below U+10000 as the bytes the copy's utf8mb4 holds,
 	// and a four-byte one as '?': an answer of the copy with one in a text
@@ -419,13 +427,28 @@ func sessionFromReadBack(cells []any, instants []time.Time, copyZone func(duckZo
 	if !collationReproducible(collation) {
 		// Last of the checks, so every other setting is reproduced: the
 		// copy may still answer what this collation cannot change.
+		rs.collationGeneralCI = collation == "11001"
 		rs.collationDiffers = "collation_connection = (not one that compares like utf8mb4_0900_ai_ci): " +
 			"the copy's text comparisons are documented against MySQL's default collation (utf8mb4_0900_ai_ci), and this connection compares otherwise, " +
-			"so a statement with a string literal, or a function that returns text, is MySQL's. " +
-			"utf8mb4_unicode_ci and utf8mb4_0900_ai_ci compare as the copy does; utf8mb4_general_ci (go-sql-driver's and PyMySQL's default, and MariaDB 10.11's for utf8mb4) and utf8mb3_general_ci (the MariaDB client's) do not: " +
-			"ask for utf8mb4_0900_ai_ci or utf8mb4_unicode_ci when connecting, or SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"
+			"so a statement whose text the connection's collation can change is MySQL's. " +
+			"Under utf8mb4_general_ci or utf8mb3_general_ci the copy also answers a statement whose string literals are all ASCII, " +
+			"except an ordering between two of the connection's own texts ('a' < 'B', a BETWEEN with a literal subject): those stay on MySQL. " +
+			"The trailing-space difference of a PAD SPACE collation ('a' = 'a ' true on MySQL, false on the copy) stays, as the port already accepts it for utf8mb4_unicode_ci. " +
+			"For everything else, ask for utf8mb4_0900_ai_ci or utf8mb4_unicode_ci when connecting (collation=utf8mb4_0900_ai_ci in the Go DSN, collation= in PyMySQL), or SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"
 	}
 	return rs, nil
+}
+
+// collationBlocks says whether the connection's collation sends this
+// statement to MySQL (#2836, #3718). It does not when nothing in the
+// statement takes that collation (CollationFree), nor, under the measured
+// _general_ci behavior, when every literal is ASCII and no ordering is
+// decided between two of the connection's own texts (CollationFreeASCII).
+func (rs routeSession) collationBlocks(stmt string) bool {
+	if rs.collationDiffers == "" || readrouter.CollationFree(stmt) {
+		return false
+	}
+	return !rs.collationGeneralCI || !readrouter.CollationFreeASCII(stmt)
 }
 
 // probeOffsets reads the zone probe's answer: n offsets in minutes. Nil (and
@@ -654,9 +677,9 @@ func (h *Handler) sessionKeepsCopyFromAnswering(ctx context.Context, stmt string
 	}
 	why, variable := rs.differs, rs.variable
 	headline := "Engine Routing: the copy does not answer on this connection while the source's session holds a setting it does not reproduce"
-	if why == "" && rs.collationDiffers != "" && !readrouter.CollationFree(stmt) {
+	if why == "" && rs.collationBlocks(stmt) {
 		why, variable = rs.collationDiffers, "collation_connection"
-		headline = "Engine Routing: the copy does not answer this connection's statements with a string literal or a function that returns text while its collation_connection compares otherwise; it answers the others"
+		headline = "Engine Routing: this connection's collation_connection compares otherwise, so the copy does not answer the statements whose text that collation can change; it answers the others (under a general_ci collation, ASCII-only literals do not change it, except an ordering between two of the connection's own texts and the trailing-space difference the port already accepts for PAD SPACE collations)"
 	}
 	if why == "" {
 		return ""

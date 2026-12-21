@@ -1196,7 +1196,7 @@ func (h *Handler) resultOverRowCap(ctx context.Context, d readrouter.Decision, s
 		return ""
 	}
 	rs, err := h.ensureSession(ctx)
-	if err != nil || rs.differs != "" || (rs.collationDiffers != "" && !readrouter.CollationFree(stmt)) {
+	if err != nil || rs.differs != "" || rs.collationBlocks(stmt) {
 		return ""
 	}
 	if limit := rs.vars.selectLimit; limit > 0 && limit <= uint64(rowCap) {
